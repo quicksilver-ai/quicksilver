@@ -1074,3 +1074,36 @@ test "ext_cabi: 30 qs_mlx_set_stream_cb_dispatches reports error pre-init and cl
     try std.testing.expectEqual(@as(u32, 8192), c_abi.qs_mlx_set_stream_cb_dispatches(0));
     try expectCleared();
 }
+
+test "ext_cabi: 31 qs_mlx_set_enable_tf32 / qs_mlx_get_enable_tf32 toggle, restore, and reject invalid values (#1369)" {
+    defer _ = c_abi.qs_mlx_set_enable_tf32(-1);
+
+    // Invalid values fail closed with fresh qs_ext_last_error() populated.
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_set_enable_tf32(2));
+    try expectFreshError();
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_set_enable_tf32(-2));
+    try expectFreshError();
+
+    // Valid values clear stale errors and round-trip through getter.
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_tf32(0));
+    try expectCleared();
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_get_enable_tf32());
+    try expectCleared();
+
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_tf32(1));
+    try expectCleared();
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 1), c_abi.qs_mlx_get_enable_tf32());
+    try expectCleared();
+
+    // -1 restores the qsenv default (enabled = 1 when MLX_ENABLE_TF32 is unset).
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_tf32(-1));
+    try expectCleared();
+    try std.testing.expectEqual(@as(c_int, 1), c_abi.qs_mlx_get_enable_tf32());
+}

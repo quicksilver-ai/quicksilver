@@ -3,12 +3,15 @@
 # Main and batch-branch pushes always run the full parity-cases.tsv table.
 id
 attention.bf16
+sdpa1345.prefill.f32.d128_causal
 matmul_1d.f32.mv_2d_1d_small_m
+matmul_f32.mn_nn_aligned
 addmm.bf16
 mlx_gather_mm
 mlx_segmented_mm
 mlx_block_masked_mm
 omlx.smoke.qlinear_f32
+qmm_f32.qmm_t_nax_bm64_al_b8_g64
 dequant.bf16
 omlx.qmm_b4.qmv_quad.m1_n64_k64_g64
 mlx_gather_qmm

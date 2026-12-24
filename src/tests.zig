@@ -17357,3 +17357,37 @@ test "port-1369-part2 #2: CPU-stream FFT matches MLX pocketfft r2c/c2r/c2c/fftbl
         try std.testing.expectEqual(@as(u64, 0x0adb74231b6f6bc4), hashF32(m.mlx_array_data_float32(back).?[0 .. H * W]));
     }
 }
+
+test "mlx_compat: #1369 single-owner MLX_ENABLE_TF32 and MLX_DISABLE_COMPILE follow qsenv and runtime overrides" {
+    const m = qs.mlx;
+    defer {
+        m.setEnableTf32Override(null);
+        m.setCompileEnabledOverride(null);
+        qs.config.resetForTest();
+    }
+
+    // Default qsenv: TF32 enabled, compile enabled.
+    try qs.config.setForTest(qs.EnvConfig{});
+    m.setEnableTf32Override(null);
+    m.setCompileEnabledOverride(null);
+    try std.testing.expectEqual(true, try m.effectiveEnableTf32());
+    try std.testing.expectEqual(true, try m.effectiveCompileEnabled());
+
+    // qsenv MLX_ENABLE_TF32=0 and MLX_DISABLE_COMPILE=1 take effect through the single owner.
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.mlx_enable_tf32, false).withOverride(.mlx_disable_compile, true));
+    try std.testing.expectEqual(false, try m.effectiveEnableTf32());
+    try std.testing.expectEqual(false, try m.effectiveCompileEnabled());
+
+    // Runtime overrides take precedence over env and null restores env.
+    m.setEnableTf32Override(true);
+    try std.testing.expectEqual(true, try m.effectiveEnableTf32());
+    m.setEnableTf32Override(null);
+    try std.testing.expectEqual(false, try m.effectiveEnableTf32());
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_enable_compile());
+    try std.testing.expectEqual(true, try m.effectiveCompileEnabled());
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_disable_compile());
+    try std.testing.expectEqual(false, try m.effectiveCompileEnabled());
+    m.setCompileEnabledOverride(null);
+    try std.testing.expectEqual(false, try m.effectiveCompileEnabled());
+}

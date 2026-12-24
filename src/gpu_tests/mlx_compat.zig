@@ -7943,3 +7943,142 @@ test "gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views" {
 
     try case.finish();
 }
+
+test "gpu: #1369 MLX_ENABLE_TF32=0 switches f32 matmul, qmm, and sdpa from NAX TF32 to full IEEE-754 f32" {
+    const m = qs.mlx;
+    defer {
+        m.setEnableTf32Override(null);
+        m.shutdown();
+    }
+
+    const ctx = try m.getContext();
+    const s = m.gpuStream();
+    const has_nax = ctx.dev.info.supportsNax();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1369_7f32 });
+    defer case.deinit();
+
+    // 1.0 + 2^-15: TF32 (10-bit mantissa) rounds this to 1.0; IEEE-754 f32 (23-bit mantissa) preserves it.
+    const eps: f32 = @as(f32, 1.0) / 32768.0;
+    const one_plus_eps: f32 = 1.0 + eps;
+
+    // 1. Float32 matmul (64x64 @ 64x64): routes through NAX when TF32=1, Steel f32 when TF32=0.
+    {
+        const n: usize = 64;
+        var a_vals: [n * n]f32 = @splat(one_plus_eps);
+        var b_vals: [n * n]f32 = @splat(one_plus_eps);
+        const a = (try case.mlxInput("tf32_mm_a", .float32, &.{ n, n }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &a_vals } })).mlx_arr.?;
+        const b = (try case.mlxInput("tf32_mm_b", .float32, &.{ n, n }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &b_vals } })).mlx_arr.?;
+
+        m.setEnableTf32Override(false);
+        var out_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_f32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&out_f32, a, b, s));
+        const val_f32 = m.mlx_array_data_float32(out_f32).?[0];
+        const want_f32: f32 = @as(f32, @floatFromInt(n)) * (one_plus_eps * one_plus_eps);
+        try std.testing.expect(@abs(val_f32 - want_f32) < 1e-5);
+
+        m.setEnableTf32Override(true);
+        var out_tf32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_tf32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&out_tf32, a, b, s));
+        const val_tf32 = m.mlx_array_data_float32(out_tf32).?[0];
+        if (has_nax) {
+            // NAX TF32 rounds 1 + 2^-15 -> 1.0, giving 64.0 (differs from 64.00390625).
+            try std.testing.expect(@abs(val_tf32 - 64.0) < 1e-5);
+            try std.testing.expect(@abs(val_f32 - val_tf32) > 1e-3);
+        } else {
+            try std.testing.expect(@abs(val_tf32 - want_f32) < 1e-5);
+        }
+    }
+
+    // 2. Float32 affine QMM (64x256 @ 256x256, 8-bit g64): NAX QMM when TF32=1, non-NAX f32 QMM when TF32=0.
+    {
+        const M: usize = 64;
+        const K: usize = 256;
+        const N: usize = 256;
+        const x_vals = try std.testing.allocator.alloc(f32, M * K);
+        defer std.testing.allocator.free(x_vals);
+        @memset(x_vals, one_plus_eps);
+        const w_vals = try std.testing.allocator.alloc(f32, N * K);
+        defer std.testing.allocator.free(w_vals);
+        @memset(w_vals, 1.0);
+        const x = (try case.mlxInput("tf32_qmm_x", .float32, &.{ M, K }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = x_vals } })).mlx_arr.?;
+        const wf = (try case.mlxInput("tf32_qmm_w", .float32, &.{ N, K }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = w_vals } })).mlx_arr.?;
+
+        var q_out = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(q_out);
+        const gs_opt: m.mlx_optional_int = .{ .value = 64, .has_value = true };
+        const bits_opt: m.mlx_optional_int = .{ .value = 8, .has_value = true };
+        const empty_gs = m.mlx_array_new();
+        defer _ = m.mlx_array_free(empty_gs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(&q_out, wf, gs_opt, bits_opt, "affine", empty_gs, s));
+        var qw = m.mlx_array_new();
+        var qs_arr = m.mlx_array_new();
+        var qb_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(qw);
+        defer _ = m.mlx_array_free(qs_arr);
+        defer _ = m.mlx_array_free(qb_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&qw, q_out, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&qs_arr, q_out, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&qb_arr, q_out, 2));
+
+        m.setEnableTf32Override(false);
+        var out_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_f32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&out_f32, x, qw, qs_arr, qb_arr, true, gs_opt, bits_opt, "affine", s));
+        const val_f32 = m.mlx_array_data_float32(out_f32).?[0];
+        const want_f32: f32 = @as(f32, @floatFromInt(K)) * one_plus_eps;
+        try std.testing.expect(@abs(val_f32 - want_f32) < 1e-5);
+
+        m.setEnableTf32Override(true);
+        var out_tf32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_tf32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&out_tf32, x, qw, qs_arr, qb_arr, true, gs_opt, bits_opt, "affine", s));
+        const val_tf32 = m.mlx_array_data_float32(out_tf32).?[0];
+        if (has_nax) {
+            try std.testing.expect(@abs(val_tf32 - 256.0) < 1e-5);
+            try std.testing.expect(@abs(val_f32 - val_tf32) > 1e-3);
+        } else {
+            try std.testing.expect(@abs(val_tf32 - want_f32) < 1e-5);
+        }
+    }
+
+    // 3. Float32 SDPA prefill (2x2x64x128 causal): NAX full attention when TF32=1, Steel f32 when TF32=0.
+    {
+        const total: usize = 2 * 2 * 64 * 128;
+        const qk_vals = try std.testing.allocator.alloc(f32, total);
+        defer std.testing.allocator.free(qk_vals);
+        @memset(qk_vals, 1.0);
+        const v_vals = try std.testing.allocator.alloc(f32, total);
+        defer std.testing.allocator.free(v_vals);
+        @memset(v_vals, one_plus_eps);
+
+        const q = (try case.mlxInput("tf32_sdpa_q", .float32, &.{ 2, 2, 64, 128 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = qk_vals } })).mlx_arr.?;
+        const k = (try case.mlxInput("tf32_sdpa_k", .float32, &.{ 2, 2, 64, 128 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = qk_vals } })).mlx_arr.?;
+        const v = (try case.mlxInput("tf32_sdpa_v", .float32, &.{ 2, 2, 64, 128 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = v_vals } })).mlx_arr.?;
+        const empty_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(empty_arr);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
+
+        m.setEnableTf32Override(false);
+        var out_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_f32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out_f32, q, k, v, scale, "causal", empty_arr, empty_arr, false, s));
+        const val_f32 = m.mlx_array_data_float32(out_f32).?[0];
+        try std.testing.expect(@abs(val_f32 - one_plus_eps) < 1e-6);
+
+        m.setEnableTf32Override(true);
+        var out_tf32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_tf32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out_tf32, q, k, v, scale, "causal", empty_arr, empty_arr, false, s));
+        const val_tf32 = m.mlx_array_data_float32(out_tf32).?[0];
+        if (has_nax) {
+            try std.testing.expect(@abs(val_tf32 - 1.0) < 1e-6);
+            try std.testing.expect(@abs(val_f32 - val_tf32) > 1e-5);
+        } else {
+            try std.testing.expect(@abs(val_tf32 - one_plus_eps) < 1e-6);
+        }
+    }
+
+    try case.finish();
+}

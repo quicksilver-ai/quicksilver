@@ -48,6 +48,8 @@ pub const Snapshot = struct {
     eager_v2: bool,
     unretained_cb: bool,
     strict_cow: bool,
+    mlx_enable_tf32: bool,
+    mlx_disable_compile: bool,
 };
 
 /// Single load-once state machine wrapping `qsenv.Memo(.libquicksilver)` plus the validated
@@ -107,6 +109,8 @@ pub const Memo = struct {
             .eager_v2 = cfg.get(.eager_v2),
             .unretained_cb = cfg.get(.unretained_cb),
             .strict_cow = cfg.get(.strict_cow),
+            .mlx_enable_tf32 = cfg.get(.mlx_enable_tf32),
+            .mlx_disable_compile = cfg.get(.mlx_disable_compile),
         };
     }
 
@@ -167,6 +171,18 @@ pub fn mathOrder() types.Error!types.MathOrder {
 pub fn strictCowCustomWrites() types.Error!bool {
     const memo = try loadProcessEnv();
     return memo.inner.cfg.get(.strict_cow);
+}
+
+/// Pre-object getter for `MLX_ENABLE_TF32`, loading the memo on first use.
+pub fn mlxEnableTf32() types.Error!bool {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.mlx_enable_tf32);
+}
+
+/// Pre-object getter for `MLX_DISABLE_COMPILE`, loading the memo on first use.
+pub fn mlxDisableCompile() types.Error!bool {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.mlx_disable_compile);
 }
 
 /// Returns the sticky environment diagnostic after ensuring the process memo has been loaded,

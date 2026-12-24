@@ -6940,6 +6940,7 @@ pub fn sdpaMlxMapWithOpts(
     has_sinks: bool,
     window_size: i32,
     force_fused: bool,
+    enable_tf32: bool,
 ) ?SdpaMlxBf16MapResult {
     const B = shape.B;
     const HQ = shape.H;
@@ -6951,7 +6952,7 @@ pub fn sdpaMlxMapWithOpts(
 
     const has_mask = is_causal or has_mask_arr;
     const has_extra = has_mask_arr or has_sinks or window_size > 0;
-    const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, has_sinks, window_size, false, force_fused, false);
+    const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, has_sinks, window_size, false, force_fused, enable_tf32);
     if (info.backend != .metal and choice != .unfused) return null;
 
     if (shape.dtype != .bfloat16) {
@@ -7027,7 +7028,7 @@ pub fn sdpaMlxMap(
     has_mask_arr: bool,
     force_fused: bool,
 ) ?SdpaMlxBf16MapResult {
-    return sdpaMlxMapWithOpts(info, shape, is_causal, has_mask_arr, false, -1, force_fused);
+    return sdpaMlxMapWithOpts(info, shape, is_causal, has_mask_arr, false, -1, force_fused, false);
 }
 
 /// Single dtype-aware SDPA kernel selector delegating to `sdpaMlxMap` (#1395).
@@ -7070,7 +7071,7 @@ pub fn sdpaMlxBf16MapWithOpts(
         .D = D,
         .V_D = D,
         .dtype = .bfloat16,
-    }, is_causal, has_mask_arr, has_sinks, window_size, force_fused);
+    }, is_causal, has_mask_arr, has_sinks, window_size, force_fused, false);
 }
 
 /// Single owner of bf16 `mlx_fast_scaled_dot_product_attention` kernel choice (including sinks and sliding window).

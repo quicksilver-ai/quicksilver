@@ -8727,7 +8727,51 @@ pub fn mlx_vector_string_free(vec: mlx_vector_string) callconv(.c) c_int {
 // Closures & compile (#1351: elementwise chain fusion + trace-once caching + enable/disable switch)
 const ClosureFn = *const fn (*mlx_vector_array, mlx_vector_array, ?*anyopaque) callconv(.c) c_int;
 
-var g_compile_enabled: std.atomic.Value(bool) = .init(true);
+/// Process-wide runtime override for `MLX_DISABLE_COMPILE` (`0` = unset/use env, `1` = disabled, `2` = enabled).
+var g_compile_override: std.atomic.Value(u8) = .init(0);
+
+/// Single owner for effective `mlx_compile` enablement (`#1369`): runtime `mlx_enable_compile` /
+/// `mlx_disable_compile` overrides take precedence; otherwise reads `MLX_DISABLE_COMPILE` once
+/// through `root.config.mlxDisableCompile()`.
+pub fn effectiveCompileEnabled() ext.Error!bool {
+    return switch (g_compile_override.load(.acquire)) {
+        1 => false,
+        2 => true,
+        else => !(try root.config.mlxDisableCompile()),
+    };
+}
+
+/// Set or clear runtime `mlx_compile` override (`null` restores `MLX_DISABLE_COMPILE` env default).
+pub fn setCompileEnabledOverride(enable: ?bool) void {
+    const code: u8 = if (enable) |v| (if (v) 2 else 1) else 0;
+    g_compile_override.store(code, .release);
+}
+
+/// Process-wide runtime override for `MLX_ENABLE_TF32` (`0` = unset/use env, `1` = disabled, `2` = enabled).
+var g_tf32_override: std.atomic.Value(u8) = .init(0);
+
+/// Single owner for effective `MLX_ENABLE_TF32` state across all float32 NAX/TF32 routes (#1369):
+/// runtime `qs_mlx_set_enable_tf32` overrides take precedence; otherwise reads `MLX_ENABLE_TF32`
+/// once through `root.config.mlxEnableTf32()`.
+pub fn effectiveEnableTf32() ext.Error!bool {
+    return switch (g_tf32_override.load(.acquire)) {
+        1 => false,
+        2 => true,
+        else => root.config.mlxEnableTf32(),
+    };
+}
+
+/// Hot-path reader used by MLX op routers once runtime/config is loaded; falls back to
+/// `qsenv.defaultValue(.mlx_enable_tf32)` (`true`) only if called outside initialized config.
+fn mlxEnableTf32() bool {
+    return effectiveEnableTf32() catch true;
+}
+
+/// Set or clear runtime `MLX_ENABLE_TF32` override (`null` restores `MLX_ENABLE_TF32` env default).
+pub fn setEnableTf32Override(enable: ?bool) void {
+    const code: u8 = if (enable) |v| (if (v) 2 else 1) else 0;
+    g_tf32_override.store(code, .release);
+}
 
 const MAX_CLOSURE_ARGS: usize = 32;
 const MAX_CACHED_ARGS: usize = 16;
@@ -9845,18 +9889,19 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
 }
 
 pub fn mlx_disable_compile() callconv(.c) c_int {
-    g_compile_enabled.store(false, .release);
+    setCompileEnabledOverride(false);
     return 0;
 }
 
 pub fn mlx_enable_compile() callconv(.c) c_int {
-    g_compile_enabled.store(true, .release);
+    setCompileEnabledOverride(true);
     return 0;
 }
 
 pub fn mlx_compile(res: *mlx_closure, fun: mlx_closure, shapeless: bool) callconv(.c) c_int {
     const inner: *ClosureBox = @ptrCast(@alignCast(fun.ctx orelse return failOp("mlx_compile", "invalid argument", &.{})));
-    if (!g_compile_enabled.load(.acquire)) {
+    const compile_on = effectiveCompileEnabled() catch |err_val| return failOpErr("mlx_compile", err_val, &.{});
+    if (!compile_on) {
         inner.retain();
         if (res.ctx != null) _ = mlx_closure_free(res.*);
         res.* = .{ .ctx = @ptrCast(inner) };
@@ -18253,7 +18298,7 @@ fn qmmStockForMode(
             .x_offset = x_off,
             .w_offset = w_off,
             .supports_nax = dev.info.supportsNax(),
-            .enable_tf32 = true,
+            .enable_tf32 = mlxEnableTf32(),
             .arch_gen = root.capability.archGen(dev.info.observation),
             .arch_size = root.capability.archSuffix(dev.info.observation),
             .gpu_cores = dev.info.gpuCoreCount(),
@@ -18538,6 +18583,7 @@ fn matmulStock(
         .transpose_a = at.transposed,
         .transpose_b = bt.transposed,
         .supports_nax = dev.supports_nax,
+        .enable_tf32 = mlxEnableTf32(),
         .arch_size = dev.arch_size,
         .has_c = c_opt != null,
         .alpha = alpha,
@@ -19013,7 +19059,7 @@ pub fn mlx_gather_mm(
             num_groups,
             b_trans,
             dev.info.supportsNax(),
-            true,
+            mlxEnableTf32(),
         );
         const off_dims = [_]i32{@intCast(num_groups)};
         const Runner = struct {
@@ -19272,6 +19318,7 @@ pub fn mlx_gather_qmm(
                 .has_lhs_indices = has_lhs_idx,
                 .has_rhs_indices = has_rhs_idx,
                 .supports_nax = supports_nax,
+                .enable_tf32 = mlxEnableTf32(),
             });
             switch (route) {
                 .rhs => |plan| {
@@ -19536,6 +19583,7 @@ fn convSteelMatmul(a: *ArrayBox, b: *ArrayBox, dims: []const i32, c: ConvMatmul)
         .transpose_a = false,
         .transpose_b = c.transpose_b,
         .supports_nax = dev.supports_nax,
+        .enable_tf32 = mlxEnableTf32(),
         .arch_size = dev.arch_size,
         .allow_unit_mn = true,
         .force_regular_non_nax = c.regular != null,
@@ -21089,6 +21137,7 @@ fn steelMatmulDirect(
         .transpose_a = false,
         .transpose_b = transpose_b,
         .supports_nax = dev.supports_nax,
+        .enable_tf32 = mlxEnableTf32(),
         .arch_size = dev.arch_size,
         .allow_m1 = true,
     });
@@ -21354,7 +21403,7 @@ fn runStockSdpaF16F32(
         has_sinks,
         @intCast(window_size),
         force_fused,
-        true,
+        mlxEnableTf32(),
     );
 
     // Stock MLX `scaled_dot_product_attention.cpp:1913-1934,2031`: full & split Steel/NAX kernels
@@ -21833,7 +21882,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
             .V_D = D,
             .dtype = native_dt,
         };
-        const mapped_n = ext.ops.sdpaMlxMapWithOpts(ctx_sdpa.dev.info, shape_n, is_causal, has_mask_arr, has_sinks, @intCast(window_size), force_fused) orelse
+        const mapped_n = ext.ops.sdpaMlxMapWithOpts(ctx_sdpa.dev.info, shape_n, is_causal, has_mask_arr, has_sinks, @intCast(window_size), force_fused, mlxEnableTf32()) orelse
             return failErr("mlx_fast_sdpa: unsupported SDPA shape");
         const kernel_n = switch (mapped_n) {
             .available => |k| k,
@@ -24195,7 +24244,7 @@ fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_arra
         .vectorized_g = g_typed.meta().ndim == 4,
         .has_mask = m_typed != null,
         .supports_nax = supports_nax,
-        .enable_tf32 = true,
+        .enable_tf32 = mlxEnableTf32(),
         .env_chunk = -1,
         .env_ckpt = 16,
         .env_fallback = false,
@@ -24438,7 +24487,7 @@ pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: m
         .transpose_b = b_lay.transposed,
         .segments_contiguous = seg_contig,
         .supports_nax = dev.info.supportsNax(),
-        .enable_tf32 = true,
+        .enable_tf32 = mlxEnableTf32(),
         .arch_size = root.mlx_nax_sdpa.stockArchChar(dev.info),
     });
 
@@ -25974,6 +26023,7 @@ fn mxfpGatherQmm(
             .has_lhs_indices = has_lhs,
             .has_rhs_indices = has_rhs,
             .supports_nax = supports_nax,
+            .enable_tf32 = mlxEnableTf32(),
         });
         switch (route) {
             .rhs => |plan| {

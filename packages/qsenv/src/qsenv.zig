@@ -131,6 +131,10 @@ pub const VarId = enum(usize) {
 
     // ── qsrv CLI memory budget (#1028) ───────────────────────────────────────
     qsrv_memory_budget_mb = 24,
+
+    // ── libquicksilver MLX compatibility toggles (#1369) ─────────────────────
+    mlx_enable_tf32 = 25,
+    mlx_disable_compile = 26,
 };
 
 pub const VarSpec = struct {
@@ -433,6 +437,26 @@ pub const TABLE = [_]VarSpec{
         .consumer = "packages/quickserve/src/main.zig",
         .doc = "Memory budget in MiB for `qsrv` (precedence: `--memory-budget-mb` > `QSRV_MEMORY_BUDGET_MB` > `serve.memory_budget_mb` > device `alloc_ceiling`; `0` = unset; narrow-only against device `alloc_ceiling`).",
     },
+    .{
+        .id = .mlx_enable_tf32,
+        .name = "MLX_ENABLE_TF32",
+        .kind = .bool_01,
+        .images = .{ .libquicksilver = true },
+        .default_bool = true,
+        .grammar_hint = "`0` \\| `1`",
+        .consumer = "src/mlx_compat/mlx.zig (effectiveEnableTf32)",
+        .doc = "Allow TF32 (NAX) execution for float32 ops in the `mlx_*` ABI (`1` = enabled, `0` = full IEEE-754 float32). Runtime `qs_mlx_set_enable_tf32` overrides take precedence.",
+    },
+    .{
+        .id = .mlx_disable_compile,
+        .name = "MLX_DISABLE_COMPILE",
+        .kind = .bool_01,
+        .images = .{ .libquicksilver = true },
+        .default_bool = false,
+        .grammar_hint = "`0` \\| `1`",
+        .consumer = "src/mlx_compat/mlx.zig (mlxCompileEnabled)",
+        .doc = "Disable `mlx_compile` graph capture and fusion in the `mlx_*` ABI (`1` = disabled, `0` = enabled). Runtime `mlx_enable_compile` / `mlx_disable_compile` calls take precedence.",
+    },
 };
 
 comptime {
@@ -608,6 +632,8 @@ pub const Config = struct {
     qpk_target_os: ?[]const u8 = defaultValue(.qpk_target_os),
     qpk_target_arch: ?[]const u8 = defaultValue(.qpk_target_arch),
     qsrv_memory_budget_mb: u64 = defaultValue(.qsrv_memory_budget_mb),
+    mlx_enable_tf32: bool = defaultValue(.mlx_enable_tf32),
+    mlx_disable_compile: bool = defaultValue(.mlx_disable_compile),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -715,6 +741,8 @@ pub const Config = struct {
             .qpk_target_os => cfg.qpk_target_os = parsed,
             .qpk_target_arch => cfg.qpk_target_arch = parsed,
             .qsrv_memory_budget_mb => cfg.qsrv_memory_budget_mb = parsed,
+            .mlx_enable_tf32 => cfg.mlx_enable_tf32 = parsed,
+            .mlx_disable_compile => cfg.mlx_disable_compile = parsed,
         }
     }
 
@@ -747,6 +775,8 @@ pub const Config = struct {
             .qpk_target_os => self.qpk_target_os,
             .qpk_target_arch => self.qpk_target_arch,
             .qsrv_memory_budget_mb => self.qsrv_memory_budget_mb,
+            .mlx_enable_tf32 => self.mlx_enable_tf32,
+            .mlx_disable_compile => self.mlx_disable_compile,
         };
     }
 
@@ -780,6 +810,8 @@ pub const Config = struct {
             .qpk_target_os => next.qpk_target_os = val,
             .qpk_target_arch => next.qpk_target_arch = val,
             .qsrv_memory_budget_mb => next.qsrv_memory_budget_mb = val,
+            .mlx_enable_tf32 => next.mlx_enable_tf32 = val,
+            .mlx_disable_compile => next.mlx_disable_compile = val,
         }
         return next;
     }

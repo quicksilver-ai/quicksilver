@@ -1217,6 +1217,26 @@ def scoped_selftest():
     print(f'selftest scoped mode: pass ({len(loaded)} smoke rows, {len(sel)} rows for mlx_softmax_axis)')
 
 
+# Float32 NAX-routed rows verified under `MLX_ENABLE_TF32=0` on both Stock MLX and Quicksilver
+# (covering matmul, quantized_matmul, SDPA full/masked/split, gather_mm, segmented_mm, gated_delta).
+TF32_OFF_ROW_IDS = (
+    'matmul_f32.mn_nn_aligned',
+    'matmul_f32.mn_nt_unaligned',
+    'matmul_f32.mn_splitk_tt_32x32',
+    'qmm_f32.qmm_t_nax_bm64_al_b8_g64',
+    'qmm_f32.qmm_t_nax_splitk_b2_g64',
+    'qmm_f32.qmm_n_nax_b4_g32',
+    'sdpa1345.prefill.f32.d128_causal',
+    'sdpa1345.prefill.f32.d256_causal',
+    'sdpa1345.prefill_mask.fmask.f32.d128',
+    'sdpa1345.split.f32.d128',
+    'gather_mm.rhs_nt.f32.3x70x70x37',
+    'segmented_mm.nn.f32.64x128x64',
+    'gated1369.chunk.f32.out',
+)
+TF32_OFF_ROW_SET = set(TF32_OFF_ROW_IDS)
+
+
 if __name__ == '__main__':
     test_map_text = inventory(rows)
     if sys.argv[1:] == ['--print']:
@@ -1229,6 +1249,9 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--check']:
         check_host_f64_ops(rows)
         load_smoke(ids, SMOKE)
+        missing_tf32 = sorted(TF32_OFF_ROW_SET - set(ids))
+        if missing_tf32:
+            sys.exit(f'TF32_OFF_ROW_IDS not found in parity-cases.tsv: {missing_tf32}')
         # Exercise boundary conditions even in jobs without a GPU.
         require_coverage(244, 256)
         require_coverage(247, 260)
@@ -1349,4 +1372,34 @@ if __name__ == '__main__':
             for line in lines_out:
                 print(f'{label}: {line}')
             any_failed |= arm_failed
+        # Verify MLX_ENABLE_TF32=0 matches Stock MLX bit-for-bit on NAX-routed float32 rows.
+        tf32_rows = [r for r in active_rows if r['id'] in TF32_OFF_ROW_SET]
+        if tf32_rows:
+            tf32_ids = [r['id'] for r in tf32_rows]
+            tf32_ledger = {k: v for k, v in active_ledger.items() if k in set(tf32_ids)}
+            tmp_tf32 = tmp / 'tf32'
+            tmp_tf32.mkdir()
+            (tmp_tf32 / 'trace.inc').write_text((tmp / 'trace.inc').read_text())
+            (tmp_tf32 / 'cases.inc').write_text(render(tf32_rows))
+            tf32_env = dict(clean, MLX_ENABLE_TF32='0')
+            tf32_ref, _, tf32_stock_device = run(
+                build(tmp_tf32, stock / 'include', stock / 'lib', 'mlxc', tag='-tf32'),
+                'mlxc',
+                tf32_env,
+                active_rows=tf32_rows,
+            )
+            for aot, lib in libs.items():
+                tf32_bin = build(tmp_tf32, headers, lib, 'quicksilver', tag=f'-tf32-aot-{aot}')
+                tf32_actual, _, tf32_native_device = run(
+                    tf32_bin,
+                    'quicksilver',
+                    tf32_env,
+                    active_rows=tf32_rows,
+                )
+                label = f'MLX_ENABLE_TF32=0, AOT {aot}'
+                tf32_failed = compare(tf32_ref, tf32_actual, tf32_stock_device, tf32_native_device, active_ids=tf32_ids)
+                lines_out, arm_failed = run_verdict(tf32_failed, tf32_actual, tf32_ledger, total_cases=len(tf32_rows))
+                for line in lines_out:
+                    print(f'{label}: {line}')
+                any_failed |= arm_failed
         sys.exit(any_failed)
