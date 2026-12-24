@@ -5275,19 +5275,53 @@ fn readsKvBox(box: *ArrayBox) bool {
     return isKvBox(box);
 }
 
-/// `copyBoxForWrite` for a slice update, which is how a cache starts and is written.
-fn copyCacheForWrite(src: *ArrayBox) ext.Error!*ArrayBox {
-    const kv_scope = kv_alloc.enter(kvRuleForWrite(src));
-    defer kv_alloc.leave(kv_scope);
-    return copyBoxForWrite(src);
-}
+/// Single owner of KV-cache exactness retention decisions across `mlx_compat` (`#1514`).
+/// Every operation that creates or copies an output array asks `KvPolicy` once for the output's
+/// `?kv_alloc.Rule` and binds it directly on `OutputSpec.kv_rule` (or `kv_alloc.enter` only for
+/// indirect lazy materialization / whole-copy helpers) so helper `castBox` temporaries never
+/// steal or drop exactness and split fast/fallback paths cannot diverge.
+const KvPolicy = struct {
+    /// Slice-update copy / materialize: `.born` for an unread zero fill, `.copy` for a whole KV array.
+    fn forWrite(src: *ArrayBox) ?kv_alloc.Rule {
+        if (src.lazyFillScalar()) |fill| return if (fill.bits == 0) .born else null;
+        if (src.mat_state.load(.acquire) != 0) return null;
+        return if (isWholeKvBox(src)) .copy else null;
+    }
 
-/// A slice update writes into `src`: `born` for a zero fill nobody has read yet, `copy` for a KV array.
-fn kvRuleForWrite(src: *ArrayBox) ?kv_alloc.Rule {
-    if (src.lazyFillScalar()) |fill| return if (fill.bits == 0) .born else null;
-    if (src.mat_state.load(.acquire) != 0) return null;
-    return if (isWholeKvBox(src)) .copy else null;
-}
+    /// Whole-array copy / contiguous: `.copy` iff `src` shows the whole KV buffer.
+    fn forWholeCopy(src: *ArrayBox) ?kv_alloc.Rule {
+        return if (isWholeKvBox(src)) .copy else null;
+    }
+
+    /// Pad of a whole KV array: `.pad` iff `src` shows the whole KV buffer.
+    fn forPad(src: *ArrayBox) ?kv_alloc.Rule {
+        return if (isWholeKvBox(src)) .pad else null;
+    }
+
+    /// Gather of whole rows (axis 0, single index, full trailing dims): `.rows` iff `src` is KV.
+    fn forGather(src: *ArrayBox, whole_rows: bool) ?kv_alloc.Rule {
+        return if (whole_rows and readsKvBox(src)) .rows else null;
+    }
+
+    /// Concatenate along an axis: `.grow` iff trailing non-empty unread zero-fill OR any raw
+    /// non-empty input (inspected BEFORE dtype casting) is a KV array. Shared by both fast
+    /// (`<= 256`) and fallback (`> 256`) concatenate paths.
+    fn forConcat(raw_items: []const mlx_array) ?kv_alloc.Rule {
+        if (raw_items.len >= 2) {
+            if (deviceBoxFromArr("concatenate_axis", raw_items[raw_items.len - 1])) |last| {
+                if (last.lazyFillScalar()) |fill| {
+                    if (fill.bits == 0 and last.meta().elemCount() != 0) return .grow;
+                }
+            }
+        }
+        for (raw_items) |a| {
+            const b_raw = deviceBoxFromArr("concatenate_axis", a) orelse continue;
+            if (b_raw.meta().elemCount() == 0) continue;
+            if (readsKvBox(b_raw)) return .grow;
+        }
+        return null;
+    }
+};
 
 fn allocFreshPooledBox(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Error!*ArrayBox {
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
@@ -6087,6 +6121,9 @@ const OutputSpec = struct {
     /// Strides, data_size and flags stock MLX gives this output (its `set_*_output_data` rules). Null: row contiguous.
     /// Later kernel choices read them, so a wrong layout changes bits of a later float reduction.
     layout: ?TensorLayout = null,
+    /// Explicit `#1514` KV exact-allocation rule for this output (overrides ambient `kv_alloc` TLS
+    /// scope so helper `castBox` temporaries cannot steal or lose exactness).
+    kv_rule: ?kv_alloc.Rule = null,
 
     fn apply(self: OutputSpec, box: *ArrayBox) void {
         const l = self.layout orelse return;
@@ -6274,7 +6311,8 @@ fn encodeOpImpl(
             for (alloc_specs, 0..) |spec, i| {
                 const tmp_t = try ext.Tensor.initContiguous(null, 0, null, spec.dims, spec.dt);
                 const need_bytes = pooledMinBytes(tmp_t.nbytes());
-                const kv = if (kv_rule) |rule| try acquireKvOutput(rt, rule, spec.dims, spec.dt, need_bytes) else null;
+                const eff_rule = spec.kv_rule orelse kv_rule;
+                const kv = if (eff_rule) |rule| try acquireKvOutput(rt, rule, spec.dims, spec.dt, need_bytes) else null;
                 if (rt.ctx.dev.env.kv_trace and kv == null and need_bytes >= kv_alloc.MIN_BYTES) traceKvReader(inputs, spec);
                 const pb = kv orelse try rt.pool.acquireForGpuTimeline(need_bytes);
                 alloc_out[i] = try wrapPooledBox(rt, pb, spec.dims, spec.dt);
@@ -12398,12 +12436,14 @@ fn copyBoxStock(src: *ArrayBox, target_dt: ext.DType, comptime count_as_cast: bo
 /// `DynamicSliceUpdate::eval_gpu`). It keeps `src`'s strides only when `src` is contiguous and holds every element
 /// once, so no two elements of the result share memory. Never write into `copyBoxStock`'s result: it keeps stride-0
 /// axes. Scatter, scatter_axis and masked_scatter copy row-major, as MLX does: `copyBoxContiguous`.
+/// Sole owner of KV exactness retention across all slice-update copy paths (`KvPolicy.forWrite`).
 fn copyBoxForWrite(src: *ArrayBox) ext.Error!*ArrayBox {
     const total = src.meta().elemCount();
     const dt = src.meta().dtype;
     if (total == 0) return allocOutputBox(src.meta().shapeSlice(), dt);
-    if (src.lazyFillScalar()) |fill| return allocFillBoxScalar(src.meta().shapeSlice(), fill.src_dt, dt, fill.bits);
+    if (src.lazyFillScalar()) |fill| return allocFillBoxScalarWithRule(src.meta().shapeSlice(), fill.src_dt, dt, fill.bits, KvPolicy.forWrite(src));
     try src.materializeIfLazy();
+    const kv_rule = KvPolicy.forWrite(src);
 
     const nd: usize = src.meta().ndim;
     const dst_tmp = try ext.Tensor.initContiguous(null, 0, null, src.meta().shapeSlice(), dt);
@@ -12431,7 +12471,7 @@ fn copyBoxForWrite(src: *ArrayBox) ext.Error!*ArrayBox {
             return stock_copy.encodeCopyInplace(ctx, enc, st, outs[0].outputTensor(), &pl);
         }
     };
-    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = dt, .layout = if (keep_layout) l else null }, Runner.run, .{ (try src.gpuTensor()), plan });
+    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = dt, .layout = if (keep_layout) l else null, .kv_rule = kv_rule }, Runner.run, .{ (try src.gpuTensor()), plan });
 }
 
 /// True when no two elements of `m` share memory. A broadcast (stride 0) or an overlapping view is not a
@@ -13280,7 +13320,7 @@ pub fn mlx_contiguous(res: *mlx_array, a: mlx_array, allow_col_major: bool, s: m
     {
         return mlx_array_set(res, a);
     }
-    const kv_scope = kv_alloc.enter(if (src.asDevice("contiguous")) |dev| (if (isWholeKvBox(dev)) .copy else null) else null);
+    const kv_scope = kv_alloc.enter(if (src.asDevice("contiguous")) |dev| KvPolicy.forWholeCopy(dev) else null);
     defer kv_alloc.leave(kv_scope);
     const out = copyLogicalContiguous(src) catch |err_val| return failOpErr("mlx_contiguous", err_val, &.{a});
     assignLogicalResult(res, out);
@@ -13305,7 +13345,7 @@ pub fn mlx_copy(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
         return 0;
     }
     const dev = src.asDevice("copy") orelse return failDeviceBox("mlx_copy", src.toArray());
-    const kv_scope = kv_alloc.enter(if (isWholeKvBox(dev)) .copy else null);
+    const kv_scope = kv_alloc.enter(KvPolicy.forWholeCopy(dev));
     defer kv_alloc.leave(kv_scope);
     const out = copyBoxStock(dev, dev.meta().dtype, false) catch |err_val| return failOpErr("mlx_copy", err_val, &.{a});
     assignResult(res, out);
@@ -13535,7 +13575,7 @@ pub fn mlx_slice_update(
         if (appendSliceUpdate(src, upd, st_p, sp_p, sr_p)) return 0;
         if (src.mat_state.load(.acquire) != 0) {
             // A source made only now belongs to nobody else, so it needs no second buffer.
-            const kv_scope = kv_alloc.enter(kvRuleForWrite(src));
+            const kv_scope = kv_alloc.enter(KvPolicy.forWrite(src));
             defer kv_alloc.leave(kv_scope);
             src.materializeIfLazy() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
             if (sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) return 0;
@@ -13559,7 +13599,7 @@ pub fn mlx_slice_update(
         return 0;
     }
 
-    const out = copyCacheForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
+    const out = copyBoxForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
     defer out.release();
 
     // Stock MLX SliceUpdate::eval_gpu (`indexing.cpp:740-757`): prepare_slice + copy_gpu_inplace(GeneralGeneral).
@@ -14156,13 +14196,8 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
         return 0;
     }
 
-    // `concatenate([keys, zeros])` is how a KV cache grows. Read it before the inputs are filled below.
-    const zero_tail = blk: {
-        if (vec.items.items.len < 2) break :blk false;
-        const last = deviceBoxFromArr("concatenate_axis", vec.items.items[vec.items.items.len - 1]).?;
-        const fill = last.lazyFillScalar() orelse break :blk false;
-        break :blk fill.bits == 0 and last.meta().elemCount() != 0;
-    };
+    // Decide KV exactness ONCE over raw inputs (before dtype casts) for both <=256 and >256 paths.
+    const concat_kv_rule = KvPolicy.forConcat(vec.items.items);
 
     // Stock MLX concatenate_gpu (`slicing.cpp:14-37`): copy each input into its disjoint output
     // slice via `copy_gpu_inplace(..., GeneralGeneral)` in ONE concurrent wave (zero inter-slice
@@ -14194,12 +14229,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
             n_active += 1;
             n_prep = n_active;
         }
-        const is_kv = zero_tail or for (in_boxes[0..n_active]) |ib| {
-            if (isKvBox(ib)) break true;
-        } else false;
-        const kv_scope = kv_alloc.enter(if (is_kv) .grow else null);
-        defer kv_alloc.leave(kv_scope);
-        var all_exact_weights = (!is_kv and tls_session == null and out_tmp.nbytes() >= 64 * 1024);
+        var all_exact_weights = (concat_kv_rule == null and tls_session == null and out_tmp.nbytes() >= 64 * 1024);
         if (all_exact_weights) {
             var n_exact: usize = 0;
             for (in_boxes[0..n_active]) |ib| {
@@ -14269,7 +14299,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                 return encodeConcatWave.run(ctx, enc, ins, outs[0].outputTensor(), nd_u, ax_u);
             }
         };
-        const out = encodeOpAlloc1(in_boxes[0..n_active], .{ .dims = out_dims[0..nd], .dt = out_dt }, RunnerBatch.run, .{ in_tensors[0..n_active], nd, ax }) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
+        const out = encodeOpAlloc1(in_boxes[0..n_active], .{ .dims = out_dims[0..nd], .dt = out_dt, .kv_rule = concat_kv_rule }, RunnerBatch.run, .{ in_tensors[0..n_active], nd, ax }) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
         assignResult(res, out);
         return 0;
     }
@@ -14320,7 +14350,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
             if (out_opt) |out| {
                 encodeOp(&.{b}, &.{out}, RunnerNext.run, .{ (b.gpuTensor() catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{})), out.outputTensor(), off_bytes, plan }) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
             } else {
-                out_opt = encodeOpAlloc1(&.{b}, .{ .dims = out_dims[0..nd], .dt = out_dt }, RunnerFirst.run, .{ (b.gpuTensor() catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{})), off_bytes, plan }) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
+                out_opt = encodeOpAlloc1(&.{b}, .{ .dims = out_dims[0..nd], .dt = out_dt, .kv_rule = concat_kv_rule }, RunnerFirst.run, .{ (b.gpuTensor() catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{})), off_bytes, plan }) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
             }
         }
         ax_off += @intCast(b.meta().shape[ax]);
@@ -14361,7 +14391,7 @@ fn materializeSliceUpdate(u: *const LazySliceUpdate) ext.Error!*ArrayBox {
         };
         box.retain();
     } else {
-        box = try copyCacheForWrite(u.src);
+        box = try copyBoxForWrite(u.src);
         errdefer box.release();
         try applySliceUpdate(box, first, nd);
     }
@@ -14988,6 +15018,10 @@ fn makeLazyFillBox(dims: []const i32, dt: ext.DType, bits: u64) ext.Error!*Array
 }
 
 fn allocFillBoxScalar(dims: []const i32, src_dt: ext.DType, dt: ext.DType, src_bits: u64) ext.Error!*ArrayBox {
+    return allocFillBoxScalarWithRule(dims, src_dt, dt, src_bits, null);
+}
+
+fn allocFillBoxScalarWithRule(dims: []const i32, src_dt: ext.DType, dt: ext.DType, src_bits: u64, kv_rule: ?kv_alloc.Rule) ext.Error!*ArrayBox {
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
     const total = tmp_t.elemCount();
     if (total == 0) return allocOutputBox(dims, dt);
@@ -14998,7 +15032,7 @@ fn allocFillBoxScalar(dims: []const i32, src_dt: ext.DType, dt: ext.DType, src_b
             return stock_copy.encodeFillScalar(ctx, enc, b, outs[0].outputTensor(), &pl);
         }
     };
-    return encodeOpAlloc1(&.{}, .{ .dims = dims, .dt = dt }, RunnerFill.run, .{ src_bits, plan });
+    return encodeOpAlloc1(&.{}, .{ .dims = dims, .dt = dt, .kv_rule = kv_rule }, RunnerFill.run, .{ src_bits, plan });
 }
 
 fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits_opt: ?u64) ext.Error!*ArrayBox {
@@ -16612,8 +16646,7 @@ pub fn mlx_pad(
         return padComplex64(res, src_lb, mode_id, out_dims[0..nd], low_arr[0..nd], pad_value, s);
     }
     const src = src_lb.asDevice("pad") orelse return failDeviceBox("mlx_pad", a);
-    const kv_scope = kv_alloc.enter(if (isWholeKvBox(src)) .pad else null);
-    defer kv_alloc.leave(kv_scope);
+    const pad_kv_rule = KvPolicy.forPad(src);
 
     var pad_src_dt: ext.DType = src.meta().dtype;
     var pad_bits: u64 = 0;
@@ -16678,7 +16711,7 @@ pub fn mlx_pad(
                 }
             }
         };
-        const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..nd], .dt = dt }, RunnerPadConst.run, .{ (src.gpuTensor() catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value })), pad_bits, fill_plan, copy_plan, low_off_bytes }) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
+        const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..nd], .dt = dt, .kv_rule = pad_kv_rule }, RunnerPadConst.run, .{ (src.gpuTensor() catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value })), pad_bits, fill_plan, copy_plan, low_off_bytes }) catch |err_val| return failOpErr("mlx_pad", err_val, &.{ a, pad_value });
         assignResult(res, out);
         return 0;
     }
@@ -21365,8 +21398,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
     // `keys[batch_indices]`: whole rows of a KV array. A gather inside a row is a read for attention, not a new cache.
     const whole_rows = n_idx == 1 and axes_i32[0] == 0 and slice_i32[0] == 1 and nd > 1 and
         std.mem.eql(i32, slice_i32[1..nd], src.meta().shape[1..nd]);
-    const kv_scope = kv_alloc.enter(if (whole_rows and readsKvBox(src)) .rows else null);
-    defer kv_alloc.leave(kv_scope);
+    const gather_kv_rule = KvPolicy.forGather(src, whole_rows);
 
     // Broadcast index arrays together (ops.cpp:3861)
     var b_dims: [ext.types.MAX_DIMS]c_int = @splat(1);
@@ -21482,7 +21514,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
     };
     const out = encodeOpAlloc1(
         in_boxes[0 .. 1 + n_idx],
-        .{ .dims = out_dims[0..out_nd], .dt = src.meta().dtype },
+        .{ .dims = out_dims[0..out_nd], .dt = src.meta().dtype, .kv_rule = gather_kv_rule },
         Runner.run,
         .{ in_tensors[0 .. 1 + n_idx], src_meta, idx_metas[0..n_idx], axes_i32[0..n_idx], slice_i32[0..nd], plan },
     ) catch |e| {

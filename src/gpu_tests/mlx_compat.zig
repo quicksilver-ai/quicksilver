@@ -3872,6 +3872,185 @@ test "gpu: #1514 a compiled function starts and grows a KV cache in page-exact b
     }
 }
 
+test "gpu: #1514 exact owner (1) empty slice update keeps KV array exact" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const ok = std.testing.expectEqual;
+    const shape = [_]c_int{ 1, 8, 1024, 128 }; // 2 MiB in f16 (>= 1 MiB)
+    var kv = m.mlx_array_new();
+    defer _ = m.mlx_array_free(kv);
+    try ok(@as(c_int, 0), m.qs_mlx_empty_exact(&kv, &shape, 4, .float16));
+    try std.testing.expect(m.arrayIsExact(kv));
+
+    var empty_upd = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty_upd);
+    try ok(@as(c_int, 0), m.mlx_zeros(&empty_upd, &[_]c_int{ 1, 8, 0, 128 }, 4, .float16, s));
+
+    const before = m.kvAllocStats();
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try ok(@as(c_int, 0), m.mlx_slice_update(
+        &out,
+        kv,
+        empty_upd,
+        &[_]c_int{ 0, 0, 16, 0 },
+        4,
+        &[_]c_int{ 1, 8, 16, 128 },
+        4,
+        &[_]c_int{ 1, 1, 1, 1 },
+        4,
+        s,
+    ));
+    try ok(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expect(m.arrayIsExact(out));
+    try ok(before.n_copy + 1, m.kvAllocStats().n_copy);
+}
+
+test "gpu: #1514 exact owner (2) slice_update add/max/min/prod and dynamic keep KV array exact" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const ok = std.testing.expectEqual;
+    const shape = [_]c_int{ 1, 8, 1024, 128 }; // 2 MiB in f16 (>= 1 MiB)
+    var kv = m.mlx_array_new();
+    defer _ = m.mlx_array_free(kv);
+    try ok(@as(c_int, 0), m.qs_mlx_empty_exact(&kv, &shape, 4, .float16));
+    try std.testing.expect(m.arrayIsExact(kv));
+
+    const one = test_operands.mlxValues(&.{1.0}, &.{}, .float32);
+    defer _ = m.mlx_array_free(one);
+    var upd = m.mlx_array_new();
+    defer _ = m.mlx_array_free(upd);
+    try ok(@as(c_int, 0), m.mlx_full(&upd, &[_]c_int{ 1, 8, 4, 128 }, 4, one, .float16, s));
+    var empty_upd = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty_upd);
+    try ok(@as(c_int, 0), m.mlx_zeros(&empty_upd, &[_]c_int{ 1, 8, 0, 128 }, 4, .float16, s));
+
+    const start = [_]c_int{ 0, 0, 0, 0 };
+    const stop = [_]c_int{ 1, 8, 4, 128 };
+    const stop_empty = [_]c_int{ 1, 8, 0, 128 };
+    const step = [_]c_int{ 1, 1, 1, 1 };
+
+    // Empty slice_update_add + non-empty add/max/min/prod
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try ok(@as(c_int, 0), m.mlx_slice_update_add(&out, kv, empty_upd, &start, 4, &stop_empty, 4, &step, 4, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expect(m.arrayIsExact(out));
+    }
+    const ops = [_]*const @TypeOf(m.mlx_slice_update_add){
+        &m.mlx_slice_update_add,
+        &m.mlx_slice_update_max,
+        &m.mlx_slice_update_min,
+        &m.mlx_slice_update_prod,
+    };
+    for (ops) |op_fn| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try ok(@as(c_int, 0), op_fn(&out, kv, upd, &start, 4, &stop, 4, &step, 4, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expect(m.arrayIsExact(out));
+    }
+    // Dynamic slice update
+    {
+        const st_f = test_operands.mlxValues(&.{0.0}, &.{1}, .float32);
+        defer _ = m.mlx_array_free(st_f);
+        var st_i = m.mlx_array_new();
+        defer _ = m.mlx_array_free(st_i);
+        try ok(@as(c_int, 0), m.mlx_astype(&st_i, st_f, .int32, s));
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try ok(@as(c_int, 0), m.mlx_slice_update_dynamic(&out, kv, upd, st_i, &[_]c_int{2}, 1, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expect(m.arrayIsExact(out));
+    }
+}
+
+test "gpu: #1514 exact owner (3) mixed-dtype concatenate keeps KV array exact" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const ok = std.testing.expectEqual;
+    var kv = m.mlx_array_new();
+    defer _ = m.mlx_array_free(kv);
+    try ok(@as(c_int, 0), m.qs_mlx_empty_exact(&kv, &[_]c_int{ 1, 8, 1024, 128 }, 4, .float16));
+    try std.testing.expect(m.arrayIsExact(kv));
+
+    const one = test_operands.mlxValues(&.{1.0}, &.{}, .float32);
+    defer _ = m.mlx_array_free(one);
+    var tail = m.mlx_array_new();
+    defer _ = m.mlx_array_free(tail);
+    try ok(@as(c_int, 0), m.mlx_full(&tail, &[_]c_int{ 1, 8, 64, 128 }, 4, one, .float32, s));
+    try ok(@as(c_int, 0), m.mlx_array_eval(tail));
+
+    const vec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ kv, tail }, 2);
+    defer _ = m.mlx_vector_array_free(vec);
+    const before = m.kvAllocStats();
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try ok(@as(c_int, 0), m.mlx_concatenate_axis(&out, vec, 2, s));
+    try ok(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expect(m.arrayIsExact(out));
+    try ok(before.n_grow + 1, m.kvAllocStats().n_grow);
+}
+
+test "gpu: #1514 exact owner (4) concatenate of >256 inputs keeps KV array exact" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const ok = std.testing.expectEqual;
+    var kv = m.mlx_array_new();
+    defer _ = m.mlx_array_free(kv);
+    try ok(@as(c_int, 0), m.qs_mlx_empty_exact(&kv, &[_]c_int{ 1, 8, 1024, 128 }, 4, .float16));
+    try std.testing.expect(m.arrayIsExact(kv));
+
+    const one = test_operands.mlxValues(&.{1.0}, &.{}, .float32);
+    defer _ = m.mlx_array_free(one);
+    var tiny = m.mlx_array_new();
+    defer _ = m.mlx_array_free(tiny);
+    try ok(@as(c_int, 0), m.mlx_full(&tiny, &[_]c_int{ 1, 8, 1, 128 }, 4, one, .float16, s));
+    try ok(@as(c_int, 0), m.mlx_array_eval(tiny));
+
+    var inputs: [257]m.mlx_array = undefined;
+    inputs[0] = kv;
+    for (inputs[1..]) |*slot| slot.* = tiny;
+    const vec = m.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = m.mlx_vector_array_free(vec);
+
+    const before = m.kvAllocStats();
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try ok(@as(c_int, 0), m.mlx_concatenate_axis(&out, vec, 2, s));
+    try ok(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expect(m.arrayIsExact(out));
+    try ok(before.n_grow + 1, m.kvAllocStats().n_grow);
+}
+
+test "gpu: #1514 exact owner (5) pad with large non-scalar pad_value does not leak exactness to temp cast" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const ok = std.testing.expectEqual;
+    var kv = m.mlx_array_new();
+    defer _ = m.mlx_array_free(kv);
+    try ok(@as(c_int, 0), m.qs_mlx_empty_exact(&kv, &[_]c_int{ 1, 8, 1024, 128 }, 4, .float16));
+    try std.testing.expect(m.arrayIsExact(kv));
+
+    // >= 1 MiB non-scalar pad_value of different dtype (f32 -> f16 cast inside mlx_pad).
+    const zero = test_operands.mlxValues(&.{0.0}, &.{}, .float32);
+    defer _ = m.mlx_array_free(zero);
+    var big_pad = m.mlx_array_new();
+    defer _ = m.mlx_array_free(big_pad);
+    try ok(@as(c_int, 0), m.mlx_full(&big_pad, &[_]c_int{ 1024, 512 }, 2, zero, .float32, s)); // 2 MiB f32 -> 1 MiB f16 cast
+    try ok(@as(c_int, 0), m.mlx_array_eval(big_pad));
+
+    const before = m.kvAllocStats();
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try ok(@as(c_int, 0), m.mlx_pad(&out, kv, &[_]c_int{2}, 1, &[_]c_int{64}, 1, &[_]c_int{0}, 1, big_pad, "constant", s));
+    try ok(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expect(m.arrayIsExact(out));
+    // Must count exactly 1 `.pad` allocation (the padded output), NOT 2 (the temp `pad_value` cast must stay pooled).
+    try ok(before.n_pad + 1, m.kvAllocStats().n_pad);
+}
+
 // Stock refuses this at the eval ("There is no Stream(gpu, N) in current thread."). Our streams accept every thread.
 test "gpu: #1484 two threads that work on one stream at once both get right values" {
     const m = qs.mlx;
