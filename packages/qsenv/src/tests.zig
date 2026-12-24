@@ -122,7 +122,6 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
         try std.testing.expectEqual(qsenv.Config.defaults.get(.math_order), cfg.get(.math_order));
         try std.testing.expectEqual(qsenv.Config.defaults.get(.warm_pool_mb), cfg.get(.warm_pool_mb));
         try std.testing.expectEqual(qsenv.Config.defaults.get(.trace_cuda), cfg.get(.trace_cuda));
-        try std.testing.expectEqual(qsenv.Config.defaults.get(.unretained_cb), cfg.get(.unretained_cb));
         try std.testing.expectEqual(qsenv.Config.defaults.get(.strict_cow), cfg.get(.strict_cow));
         try std.testing.expectEqual(true, cfg.get(.mlx_enable_tf32));
         try std.testing.expectEqual(false, cfg.get(.mlx_disable_compile));
@@ -194,7 +193,6 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
     // V2: bool_01 rows reject "true", " 1", "2".
     for ([_][]const u8{
         "QS_TRACE_CUDA",
-        "QUICKSILVER_UNRETAINED_CB",
         "QUICKSILVER_STRICT_COW",
         "MLX_ENABLE_TF32",
         "MLX_ENABLE_INT8_QMM",
@@ -224,7 +222,6 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     cl.set(.math_order, "mlx");
     cl.set(.warm_pool_mb, "128");
     cl.set(.trace_cuda, "1");
-    cl.set(.unretained_cb, "1");
     cl.set(.strict_cow, "1");
     cl.set(.mlx_enable_tf32, "0");
     cl.set(.mlx_enable_int8_qmm, "1");
@@ -236,7 +233,6 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     try std.testing.expectEqual(qsenv.MathOrder.mlx, cfg.get(.math_order));
     try std.testing.expectEqual(@as(u64, 128), cfg.get(.warm_pool_mb));
     try std.testing.expectEqual(true, cfg.get(.trace_cuda));
-    try std.testing.expectEqual(true, cfg.get(.unretained_cb));
     try std.testing.expectEqual(true, cfg.get(.strict_cow));
     try std.testing.expectEqual(false, cfg.get(.mlx_enable_tf32));
     try std.testing.expectEqual(true, cfg.get(.mlx_enable_int8_qmm));

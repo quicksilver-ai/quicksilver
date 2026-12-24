@@ -99,54 +99,53 @@ pub const VarId = enum(usize) {
     backend_path = 2,
     cuda_rms_threads = 3,
     trace_cuda = 4,
-    unretained_cb = 5,
-    strict_cow = 6,
+    strict_cow = 5,
 
     // ── libquickdevice / quickdevice CLI / qpk CLI ───────────────────────────
-    home = 7,
-    quickdevice_file = 8,
-    qpk_device = 9,
-    endpoint = 10,
-    quickpack_home = 11,
-    hf_token = 12,
-    path = 13,
+    home = 6,
+    quickdevice_file = 7,
+    qpk_device = 8,
+    endpoint = 9,
+    quickpack_home = 10,
+    hf_token = 11,
+    path = 12,
 
     // ── Host Python binding (documented in TABLE; read by host binding only) ─
-    quicksilver_lib = 14,
+    quicksilver_lib = 13,
 
     // ── Export-only child process outputs (qpk run) ──────────────────────────
-    qpk_device_id = 15,
-    qpk_endpoint = 16,
-    quickpack_root = 17,
-    qpk_runtime_lib = 18,
-    qpk_output_keys = 19,
+    qpk_device_id = 14,
+    qpk_endpoint = 15,
+    quickpack_root = 16,
+    qpk_runtime_lib = 17,
+    qpk_output_keys = 18,
 
     // ── qsrv CLI ─────────────────────────────────────────────────────────────
-    qsrv_recipe = 20,
+    qsrv_recipe = 19,
 
     // ── Ephemeral child-env target OS/arch carry-through (qpk run) ───────────
-    qpk_target_os = 21,
-    qpk_target_arch = 22,
+    qpk_target_os = 20,
+    qpk_target_arch = 21,
 
     // ── qsrv CLI memory budget (#1028) ───────────────────────────────────────
-    qsrv_memory_budget_mb = 23,
+    qsrv_memory_budget_mb = 22,
 
     // ── libquicksilver MLX compatibility toggles (#1369) ─────────────────────
-    mlx_enable_tf32 = 24,
-    mlx_disable_compile = 25,
+    mlx_enable_tf32 = 23,
+    mlx_disable_compile = 24,
 
     // ── libquicksilver Metal background pre-warm opt-out (#1477) ─────────────
-    no_prewarm = 26,
+    no_prewarm = 25,
 
     // ── libquicksilver KV cache buffers (#1514) ──────────────────────────────
-    kv_trace = 27,
-    kv_exact = 28,
+    kv_trace = 26,
+    kv_exact = 27,
 
     // ── libquicksilver capacity wait spin (#1452) ────────────────────────────
-    capacity_spin_us = 29,
+    capacity_spin_us = 28,
 
     // ── libquicksilver opt-in int8 quantized_matmul (#1501) ──────────────────
-    mlx_enable_int8_qmm = 30,
+    mlx_enable_int8_qmm = 29,
 };
 
 pub const VarSpec = struct {
@@ -234,16 +233,6 @@ pub const TABLE = [_]VarSpec{
         .grammar_hint = "`0` \\| `1`",
         .consumer = "src/ops.zig (rmsNorm CUDA trace)",
         .doc = "Log CUDA RMSNorm kernel width and thread selection once enabled.",
-    },
-    .{
-        .id = .unretained_cb,
-        .name = "QUICKSILVER_UNRETAINED_CB",
-        .kind = .bool_01,
-        .images = .{ .libquicksilver = true },
-        .default_bool = false,
-        .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/mlx_compat/mlx.zig (ActiveStream CBs)",
-        .doc = "Use unretained Metal command buffers for Hold-tracked streams (temporary toggle tracked for removal in #464 P2).",
     },
     .{
         .id = .strict_cow,
@@ -673,7 +662,6 @@ pub const Config = struct {
     backend_path: ?[]const u8 = defaultValue(.backend_path),
     cuda_rms_threads: []const u8 = defaultValue(.cuda_rms_threads),
     trace_cuda: bool = defaultValue(.trace_cuda),
-    unretained_cb: bool = defaultValue(.unretained_cb),
     strict_cow: bool = defaultValue(.strict_cow),
     home: ?[]const u8 = defaultValue(.home),
     quickdevice_file: ?[]const u8 = defaultValue(.quickdevice_file),
@@ -785,7 +773,6 @@ pub const Config = struct {
             .backend_path => cfg.backend_path = parsed,
             .cuda_rms_threads => cfg.cuda_rms_threads = parsed,
             .trace_cuda => cfg.trace_cuda = parsed,
-            .unretained_cb => cfg.unretained_cb = parsed,
             .strict_cow => cfg.strict_cow = parsed,
             .home => cfg.home = parsed,
             .quickdevice_file => cfg.quickdevice_file = parsed,
@@ -823,7 +810,6 @@ pub const Config = struct {
             .backend_path => self.backend_path,
             .cuda_rms_threads => self.cuda_rms_threads,
             .trace_cuda => self.trace_cuda,
-            .unretained_cb => self.unretained_cb,
             .strict_cow => self.strict_cow,
             .home => self.home,
             .quickdevice_file => self.quickdevice_file,
@@ -862,7 +848,6 @@ pub const Config = struct {
             .backend_path => next.backend_path = val,
             .cuda_rms_threads => next.cuda_rms_threads = val,
             .trace_cuda => next.trace_cuda = val,
-            .unretained_cb => next.unretained_cb = val,
             .strict_cow => next.strict_cow = val,
             .home => next.home = val,
             .quickdevice_file => next.quickdevice_file = val,

@@ -1479,7 +1479,6 @@ const ActiveStream = struct {
     session_early_kick_dispatches: u32 = 0,
     session_early_kicked: bool = false,
     session_total_dispatches: u32 = 0,
-    unretained_cb: bool = false,
     /// Set by `RuntimeOwner` teardown before draining active `RuntimeLease` readers so any
     /// waiter blocked on `open_cv` wakes immediately and releases its `RuntimeLease` (`#777` D1).
     shutting_down: std.atomic.Value(bool) = .init(false),
@@ -1515,7 +1514,6 @@ const ActiveStream = struct {
         queue: ext.Stream,
         residency_stream: ?ext.Stream,
         event: ext.Event,
-        unretained_cb: bool,
         hold_ctx: *ext.HoldContext,
         flush_policy: root.FlushPolicy,
     ) void {
@@ -1527,7 +1525,6 @@ const ActiveStream = struct {
         self.queue = queue;
         self.residency_stream = residency_stream;
         self.event = event;
-        self.unretained_cb = unretained_cb;
         self.hold_ctx = hold_ctx;
         self.owns_event = false;
         self.owns_test_hold_ctx = false;
@@ -2079,7 +2076,7 @@ const ActiveStream = struct {
             return;
         }
 
-        var cb = try ext.CommandBuffer.beginTimelineWithHoldContext(self.queue, self.unretained_cb, self.hold_ctx);
+        var cb = try ext.CommandBuffer.beginTimelineWithHoldContext(self.queue, false, self.hold_ctx);
         errdefer cb.release();
         // An MLX operation's wait blocks at once, as stock MLX's does. Native sessions keep the bounded spin.
         cb.wait_spin_ns = 0;
@@ -2151,7 +2148,7 @@ const ActiveStream = struct {
         try self.onExternalSessionAcquired();
         errdefer self.onExternalSessionReleased();
 
-        var cb = try ext.CommandBuffer.beginWithHoldContext(self.queue, self.unretained_cb, self.hold_ctx);
+        var cb = try ext.CommandBuffer.beginWithHoldContext(self.queue, false, self.hold_ctx);
         errdefer cb.release();
         const enc = if (use_concurrent)
             try cb.beginComputeConcurrent()
@@ -2232,7 +2229,7 @@ const ActiveStream = struct {
         }
 
         // Open replacement CB at `cur_ep + 1`.
-        var next_cb = ext.CommandBuffer.beginWithHoldContext(self.queue, self.unretained_cb, self.hold_ctx) catch |e| {
+        var next_cb = ext.CommandBuffer.beginWithHoldContext(self.queue, false, self.hold_ctx) catch |e| {
             self.clearOpenSlotLocked();
             self.onExternalSessionReleased();
             _ = std.c.pthread_cond_broadcast(&self.open_cv);
@@ -2780,7 +2777,6 @@ const Runtime = struct {
             self.ctx.queue,
             self.ctx.queue,
             stream_ev,
-            self.ctx.dev.env.unretained_cb,
             self.ctx.holdContext(),
             streamFlushPolicy(self.ctx.dev),
         );
@@ -36094,14 +36090,14 @@ pub const slice_a_test = struct {
             queue.vt.residencyCommit,
             &test_ledger,
         );
-        self.initInPlace(queue, null, event, false, hc, .defaults);
+        self.initInPlace(queue, null, event, hc, .defaults);
         self.owns_test_hold_ctx = true;
     }
 
     pub fn initInPlaceWithHoldContext(self: *EpochStream, queue: ext.Stream, event: ext.Event, hold_ctx: ?*ext.HoldContext) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         if (hold_ctx) |hc| {
-            self.initInPlace(queue, null, event, false, hc, .defaults);
+            self.initInPlace(queue, null, event, hc, .defaults);
         } else {
             const hc = try ext.HoldContext.createForQueue(
                 queue.raw,
@@ -36110,7 +36106,7 @@ pub const slice_a_test = struct {
                 queue.vt.residencyCommit,
                 &test_ledger,
             );
-            self.initInPlace(queue, null, event, false, hc, .defaults);
+            self.initInPlace(queue, null, event, hc, .defaults);
             self.owns_test_hold_ctx = true;
         }
     }
@@ -36129,7 +36125,7 @@ pub const slice_a_test = struct {
             queue.vt.residencyCommit,
             &test_ledger,
         );
-        self.initInPlace(queue, residency_stream, event, false, hc, .defaults);
+        self.initInPlace(queue, residency_stream, event, hc, .defaults);
         self.owns_test_hold_ctx = true;
     }
 
