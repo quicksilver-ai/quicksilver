@@ -5240,6 +5240,21 @@ fn allocExactHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     return wrapPooledBox(rt, pb, dims, dt);
 }
 
+/// Allocate an exact-sized unpooled device buffer (`UNPOOLED_CLASS`, `exact = false`) for
+/// GPU-filled static weight joins (`mlx_concatenate_axis` of loaded weights). Uses
+/// `acquireExactIdle` (`newBufferWithLength` on Metal) instead of `allocExactHostBox`'s anonymous
+/// `mmap` + `NoCopy`, so XNU charges GPU-written pages directly to `ri_phys_footprint` while
+/// keeping exact sizing (no SlabPool rounding) and immediate release on unload.
+fn allocExactGpuBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
+    const lease = try RuntimeOwner.acquireOrInit();
+    defer lease.release();
+    const rt = lease.rt;
+    const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
+    const logical_len = pooledMinBytes(tmp_t.nbytes());
+    const pb = try rt.pool.acquireExactIdle(logical_len);
+    return wrapPooledBox(rt, pb, dims, dt);
+}
+
 fn makeViewBox(parent: *ArrayBox, t: ext.Tensor) ext.Error!*ArrayBox {
     return makeViewBoxWithOffset(parent, t, 0);
 }
@@ -8068,6 +8083,10 @@ pub fn mlx_clear_cache() callconv(.c) c_int {
         const in_use = g_active_bytes.load(.monotonic) +| hc.inflightDeadBytes();
         rt.pool.trimForMemoryLimit(in_use +| clearCacheFloor(hc.budgetBytes()));
     }
+    // Commit any pending `MTLResidencySet` removals (`[r removeAllocation:]` from evicted
+    // pooled or `UNPOOLED_CLASS` buffers) so macOS reclaims freed Metal buffer pages immediately
+    // on model unload rather than waiting for the next command buffer commit.
+    rt.ctx.holdContext().commitResident();
     return 0;
 }
 
@@ -14582,7 +14601,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                     return encodeConcatWave.run(ctx, enc, ins, ot, nd_u, ax_u);
                 }
             };
-            const out = allocExactHostBox(out_dims[0..nd], out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
+            const out = allocExactGpuBox(out_dims[0..nd], out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
             encodeOp(in_boxes[0..n_active], &.{out}, RunnerExact.run, .{ in_tensors[0..n_active], out.outputTensor(), nd, ax }) catch {
                 out.release();
                 return failOp("mlx_concatenate_axis", "invalid argument", &.{});

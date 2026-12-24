@@ -3937,3 +3937,114 @@ test "gpu: NativeGraph replay of a verified custom kernel, then eager operations
     const got = m.mlx_array_data_uint32(z) orelse return error.NullHostData;
     for (0..N) |i| try std.testing.expectEqual(@as(u32, @intCast(3 * i + 1)), got[i]);
 }
+
+test "gpu: #1515 exact-weight mlx_concatenate_axis charges ri_phys_footprint and returns memory on free" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const Rusage = struct {
+        extern "c" fn proc_pid_rusage(pid: std.c.pid_t, flavor: c_int, buffer: *anyopaque) c_int;
+        extern "c" fn usleep(usec: c_uint) c_int;
+        fn readPhysFootprintBytes() !u64 {
+            var buf: [64]u64 = @splat(0);
+            if (proc_pid_rusage(std.c.getpid(), 4, @ptrCast(&buf)) != 0) return error.ProcPidRusageFailed;
+            // `struct rusage_info_v4.ri_phys_footprint` sits at byte offset 72 (index 9 of u64).
+            return buf[9];
+        }
+    };
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    // Two 64 MiB exact-weight inputs -> 128 MiB GPU-filled concatenated output.
+    const part_bytes: usize = 64 * 1024 * 1024;
+    const total_bytes: usize = 2 * part_bytes;
+    const h0 = try std.testing.allocator.alloc(u8, part_bytes);
+    defer std.testing.allocator.free(h0);
+    const h1 = try std.testing.allocator.alloc(u8, part_bytes);
+    defer std.testing.allocator.free(h1);
+    @memset(h0, 0x33);
+    @memset(h1, 0x44);
+
+    const sh = [_]c_int{ 64 * 1024, 1024 };
+    const w0 = m.mlx_array_new_data(h0.ptr, &sh, 2, .uint8);
+    defer _ = m.mlx_array_free(w0);
+    const w1 = m.mlx_array_new_data(h1.ptr, &sh, 2, .uint8);
+    defer _ = m.mlx_array_free(w1);
+    // Warm up the concat pipeline once on a tiny array and let Metal settle any transient
+    // compiler scratch before sampling `phys_before`.
+    {
+        var t0_buf = [_]u8{ 1, 2, 3, 4 };
+        const tsh = [_]c_int{4};
+        const t0 = m.mlx_array_new_data(&t0_buf, &tsh, 1, .uint8);
+        defer _ = m.mlx_array_free(t0);
+        const tv = m.mlx_vector_array_new_data(&[_]m.mlx_array{ t0, t0 }, 2);
+        defer _ = m.mlx_vector_array_free(tv);
+        var tc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&tc, tv, 0, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(tc));
+    }
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    _ = m.mlx_clear_cache();
+    _ = Rusage.usleep(300_000);
+
+    var active_before: usize = 0;
+    var cache_before: usize = 0;
+    _ = m.mlx_get_active_memory(&active_before);
+    _ = m.mlx_get_cache_memory(&cache_before);
+    const phys_before = try Rusage.readPhysFootprintBytes();
+
+    const vec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ w0, w1 }, 2);
+    defer _ = m.mlx_vector_array_free(vec);
+    var wcat = m.mlx_array_new();
+    var freed = false;
+    defer if (!freed) {
+        _ = m.mlx_array_free(wcat);
+    };
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&wcat, vec, 0, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(wcat));
+
+    // Measure BEFORE any CPU read of `wcat`: GPU-filled pages must already be charged to
+    // XNU `ri_phys_footprint` (anonymous `mmap` + `NoCopy` would add ~0 bytes here).
+    var active_after: usize = 0;
+    var cache_after: usize = 0;
+    _ = m.mlx_get_active_memory(&active_after);
+    _ = m.mlx_get_cache_memory(&cache_after);
+    const phys_after = try Rusage.readPhysFootprintBytes();
+
+    try std.testing.expectEqual(total_bytes, active_after - active_before);
+    try std.testing.expectEqual(cache_before, cache_after);
+    try std.testing.expect(phys_after >= phys_before + 96 * 1024 * 1024);
+
+    // Verify concatenated payload bytes.
+    const cp = m.mlx_array_data_uint8(wcat).?;
+    try std.testing.expectEqual(@as(u8, 0x33), cp[0]);
+    try std.testing.expectEqual(@as(u8, 0x33), cp[part_bytes - 1]);
+    try std.testing.expectEqual(@as(u8, 0x44), cp[part_bytes]);
+    try std.testing.expectEqual(@as(u8, 0x44), cp[total_bytes - 1]);
+
+    // Unload / free `wcat` + clear_cache (matching oMLX unload): must bypass SlabPool cache,
+    // commit pending `MTLResidencySet` removals, and return physical pages to macOS.
+    _ = m.mlx_array_free(wcat);
+    freed = true;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    _ = m.mlx_clear_cache();
+
+    var active_post: usize = 0;
+    var cache_post: usize = 0;
+    _ = m.mlx_get_active_memory(&active_post);
+    _ = m.mlx_get_cache_memory(&cache_post);
+    try std.testing.expectEqual(active_before, active_post);
+    try std.testing.expectEqual(cache_before, cache_post);
+
+    // Metal's IOKit buffer reaper reclaims released `MTLBuffer` pages asynchronously (~100 ms)
+    // once the `MTLResidencySet` removal is committed; poll up to 1.5 s.
+    var phys_post = try Rusage.readPhysFootprintBytes();
+    var tries: usize = 0;
+    while (phys_post + 96 * 1024 * 1024 > phys_after and tries < 30) : (tries += 1) {
+        _ = Rusage.usleep(50_000);
+        phys_post = try Rusage.readPhysFootprintBytes();
+    }
+    try std.testing.expect(phys_post + 96 * 1024 * 1024 <= phys_after);
+}
