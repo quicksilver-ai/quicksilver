@@ -1151,3 +1151,241 @@ test "gpu: mlx_device_info matches quickdevice observation and raw OS sysctls (#
     try std.testing.expectEqual(@as(usize, @intCast(ctx.dev.info.max_buffer_bytes)), got_max_buf);
     try std.testing.expectEqual(@as(usize, ctx.dev.info.shared_mem_per_block_bytes), got_tg_mem);
 }
+
+
+/// Host Q2-G64 reference + analytical per-element Higham floors matching `hostRefQ4G64`.
+fn hostRefQ2G64(
+    allocator: std.mem.Allocator,
+    x_bf16: []const u16,
+    w_q: []const u32,
+    scales: []const u16,
+    biases: []const u16,
+    out: []u16,
+    floors: []f32,
+    M: usize,
+    N: usize,
+    K: usize,
+) !void {
+    @setRuntimeSafety(false);
+    const ng64 = K / 64;
+    const k_words = K / 16;
+    const floor_coeff: f64 = 2.0 * @as(f64, test_operands.fp32Gamma(K)) + @as(f64, test_operands.BF16_1ULP_REL);
+
+    const w_row = try allocator.alloc(f32, K);
+    defer allocator.free(w_row);
+    for (0..N) |n| {
+        for (0..ng64) |g| {
+            const s_val = qs.bf16ToF32(scales[n * ng64 + g]);
+            const b_val = qs.bf16ToF32(biases[n * ng64 + g]);
+            const base_k = g * 64;
+            for (0..4) |w_off| {
+                const word = w_q[n * k_words + g * 4 + w_off];
+                inline for (0..16) |q_i| {
+                    const q: f32 = @floatFromInt((word >> @as(u5, @intCast(q_i * 2))) & 0x3);
+                    w_row[base_k + w_off * 16 + q_i] = q * s_val + b_val;
+                }
+            }
+        }
+        for (0..M) |m| {
+            var acc: f64 = 0.0;
+            var abs_sum: f64 = 0.0;
+            const xr = x_bf16[m * K ..][0..K];
+            for (0..K) |k| {
+                const term = @as(f64, qs.bf16ToF32(xr[k])) * @as(f64, w_row[k]);
+                acc += term;
+                abs_sum += @abs(term);
+            }
+            out[m * N + n] = qs.f32ToBf16(@floatCast(acc));
+            floors[m * N + n] = @floatCast(floor_coeff * abs_sum);
+        }
+    }
+}
+
+test "gpu: #667 quickgroup-nax qs_mlx_nax_qmm all 33 remaining Q4/Q2 kernels vs CPU f64" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    try requireNax(ctx.dev.info, "#667 quickgroup-nax qs_mlx_nax_qmm");
+    const LS = test_operands.LayoutSpec;
+    const qmm = qs.mlx_nax_qmm;
+    const dev_class = qmm.detectDeviceClass(ctx.dev);
+    const cores = qmm.gpuCoreCount(ctx.dev);
+
+    const QmmSpec = struct {
+        bits: u32,
+        M: u32,
+        N: u32,
+        K: u32,
+        x_unaligned2: bool,
+        mode: qmm.QmmDispatchMode,
+        expect_plan: qmm.DispatchPlan,
+        expect_split_k_gt1: bool = false,
+        expect_copy_x: bool = false,
+        seed: u64,
+    };
+
+    // SKU-independent N for qmm_int_nax split_k=2: 1.5*cores <= tiles_n <= 2.0*cores with M=35 (tiles_m=1), K=512.
+    const int_splitk_tiles_n: u32 = @max(@as(u32, 1), (3 * cores + 1) / 2);
+    const int_splitk_N: u32 = int_splitk_tiles_n * 64;
+
+    const specs = [_]QmmSpec{
+        // Q4 & Q2 qmv_quad_d64 (edge N=67 non-multiple of 64)
+        .{ .bits = 4, .M = 1, .N = 67, .K = 64, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_quad, .seed = 0x0667_5001 },
+        .{ .bits = 2, .M = 1, .N = 67, .K = 64, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_quad, .seed = 0x0667_5002 },
+        // Q4 & Q2 qmv_general (M=1, K%512!=0, edge N=37)
+        .{ .bits = 4, .M = 1, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_general, .seed = 0x0667_5003 },
+        .{ .bits = 2, .M = 1, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_general, .seed = 0x0667_5004 },
+        // Q4 & Q2 qmv_fast (M=1, K%512==0, edge N=37)
+        .{ .bits = 4, .M = 1, .N = 37, .K = 512, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_fast, .seed = 0x0667_5005 },
+        .{ .bits = 2, .M = 1, .N = 37, .K = 512, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_fast, .seed = 0x0667_5006 },
+        // Q4 qmv_wide_vec nv2,5,6,7 + unaligned u32_nv8
+        .{ .bits = 4, .M = 2, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_5007 },
+        .{ .bits = 4, .M = 5, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_5008 },
+        .{ .bits = 4, .M = 6, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_5009 },
+        .{ .bits = 4, .M = 7, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_500A },
+        .{ .bits = 4, .M = 5, .N = 37, .K = 192, .x_unaligned2 = true, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_500B },
+        // Q2 qmv_wide nv2..nv8 + unaligned u16_nv8
+        .{ .bits = 2, .M = 2, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_500C },
+        .{ .bits = 2, .M = 3, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_500D },
+        .{ .bits = 2, .M = 4, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_500E },
+        .{ .bits = 2, .M = 5, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_500F },
+        .{ .bits = 2, .M = 6, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_5010 },
+        .{ .bits = 2, .M = 7, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_5011 },
+        .{ .bits = 2, .M = 8, .N = 37, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_5012 },
+        .{ .bits = 2, .M = 5, .N = 37, .K = 192, .x_unaligned2 = true, .mode = .bf16, .expect_plan = .qmv_wide, .seed = 0x0667_5013 },
+        // Q4 & Q2 qmm_nax_tgp bm32_aln0, bm32_aln1, bm64_aln0, bm64_aln1
+        .{ .bits = 4, .M = 17, .N = 67, .K = 4160, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmm_nax_tgp, .seed = 0x0667_5014 },
+        .{ .bits = 4, .M = 17, .N = 64, .K = 4160, .x_unaligned2 = true, .mode = .bf16, .expect_plan = .qmm_nax_tgp, .seed = 0x0667_5015 },
+        .{ .bits = 4, .M = 35, .N = 67, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmm_nax_tgp, .seed = 0x0667_5016 },
+        .{ .bits = 4, .M = 35, .N = 64, .K = 192, .x_unaligned2 = true, .mode = .bf16, .expect_plan = .qmm_nax_tgp, .seed = 0x0667_5017 },
+        .{ .bits = 2, .M = 17, .N = 67, .K = 4160, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmm_nax_tgp, .seed = 0x0667_5018 },
+        .{ .bits = 2, .M = 17, .N = 64, .K = 4160, .x_unaligned2 = true, .mode = .bf16, .expect_plan = .qmm_nax_tgp, .seed = 0x0667_5019 },
+        .{ .bits = 2, .M = 35, .N = 67, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmm_nax_tgp, .seed = 0x0667_501A },
+        .{ .bits = 2, .M = 35, .N = 64, .K = 192, .x_unaligned2 = true, .mode = .bf16, .expect_plan = .qmm_nax_tgp, .seed = 0x0667_501B },
+        // Q2 qmm_nax_staged
+        .{ .bits = 2, .M = 35, .N = 64, .K = 192, .x_unaligned2 = false, .mode = .bf16, .expect_plan = .qmm_nax_staged, .seed = 0x0667_501C },
+        // Q4 & Q2 qmm_splitk_nax + qs_mlx_bf16_copy + qs_mlx_qmm_splitk_accum_bf16_f32
+        .{ .bits = 4, .M = 35, .N = 64, .K = 512, .x_unaligned2 = true, .mode = .bf16, .expect_plan = .qmm_splitk_nax, .expect_split_k_gt1 = true, .expect_copy_x = true, .seed = 0x0667_501D },
+        .{ .bits = 2, .M = 35, .N = 64, .K = 512, .x_unaligned2 = true, .mode = .bf16, .expect_plan = .qmm_splitk_nax, .expect_split_k_gt1 = true, .expect_copy_x = true, .seed = 0x0667_501E },
+        // Q4 qmm_int_nax split-K (qs_q4_g64_mlx_qmm_t_int_nax_splitk_bf16)
+        .{ .bits = 4, .M = 35, .N = int_splitk_N, .K = 512, .x_unaligned2 = false, .mode = .int8_auto, .expect_plan = .qmm_int_nax, .expect_split_k_gt1 = true, .seed = 0x0667_501F },
+    };
+
+    for (specs) |sp| {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = sp.seed });
+        defer case.deinit();
+
+        const M: usize = sp.M;
+        const N: usize = sp.N;
+        const K: usize = sp.K;
+        const pack: usize = 32 / sp.bits;
+        const KW: usize = K / pack;
+        const NG: usize = K / 64;
+
+        const MNK = struct { M: i32, N: i32, K: i32 };
+        const mnk: MNK = .{ .M = @intCast(M), .N = @intCast(N), .K = @intCast(K) };
+        const d = if (sp.M == 1)
+            try case.dimsAllow(mnk, .{ .one = &.{.M} })
+        else
+            try case.dims(mnk);
+        const kw_i32: i32 = @intCast(KW);
+        const ng_i32: i32 = @intCast(NG);
+
+        const sc_h = try alloc.alloc(u16, N * NG);
+        defer alloc.free(sc_h);
+        for (sc_h, 0..) |*v, i| v.* = qs.f32ToBf16(0.015 + 0.004 * @as(f32, @floatFromInt(i % 5)));
+
+        const x_pad_len: i32 = @intCast(M * K + (if (sp.x_unaligned2) @as(usize, 1) else @as(usize, 0)));
+        const x_op = try case.input("x", .bfloat16, if (sp.x_unaligned2) &.{x_pad_len} else &.{ d.M, d.K }, .{
+            .layout = .packed_no_contract,
+        });
+        var x_ten = x_op.tensor;
+        if (sp.x_unaligned2) {
+            x_ten = try x_op.tensor.subviewBytes(2, M * K * 2);
+            x_ten.ndim = 2;
+            x_ten.shape[0] = d.M;
+            x_ten.shape[1] = d.K;
+            x_ten.strides[0] = d.K;
+            x_ten.strides[1] = 1;
+        }
+        const wq_op = try case.input("wq", .uint32, &.{ d.N, kw_i32 }, .{
+            .layout = .packed_no_contract,
+        });
+        const sc_op = try case.input("sc", .bfloat16, &.{ d.N, ng_i32 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = sc_h },
+        });
+        const bi_op = try case.input("bi", .bfloat16, &.{ d.N, ng_i32 }, .{
+            .layout = .packed_no_contract,
+        });
+        const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{
+            .layout = .packed_no_contract,
+        });
+        const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{
+            .layout = .packed_no_contract,
+        });
+
+        const details = qmm.selectDispatchPlanDetailsWithMode(
+            dev_class,
+            ctx.dev.info.supportsNax(),
+            cores,
+            x_ten.byteOffset(),
+            wq_op.tensor.byteOffset(),
+            sc_op.tensor.byteOffset(),
+            sp.M,
+            sp.N,
+            sp.K,
+            sp.bits,
+            sp.mode,
+        );
+        try std.testing.expectEqual(sp.expect_plan, details.plan);
+        try std.testing.expectEqual(sp.expect_split_k_gt1, details.split_k > 1);
+        try std.testing.expectEqual(sp.expect_copy_x, details.copy_x);
+
+        const sb = qmm.scratchBytesNeededWithMode(
+            ctx.dev,
+            sp.M,
+            sp.N,
+            sp.K,
+            sp.bits,
+            x_ten.byteOffset(),
+            wq_op.tensor.byteOffset(),
+            sc_op.tensor.byteOffset(),
+            sp.mode,
+        );
+        const scratch_ten: ?qs.Tensor = if (sb > 0) (try case.scratch("scratch", .uint8, &.{@intCast(sb)}, .{
+            .layout = LS.packed_no_contract,
+        })).tensor else null;
+
+        for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            if (sp.bits == 4) {
+                try qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x_ten, wq_op.tensor, sc_op.tensor, bi_op.tensor, dst.tensor, sp.M, sp.N, sp.K, scratch_ten, sp.mode, .mlx);
+            } else {
+                try qmm.q2G64Mlx(ctx.dev, &ctx.pipelines, &enc, x_ten, wq_op.tensor, sc_op.tensor, bi_op.tensor, dst.tensor, sp.M, sp.N, sp.K, scratch_ten, .mlx);
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try y1.expectSameAs(u16, y2);
+
+        const xs_full = try x_op.logical(u16);
+        const xs = if (sp.x_unaligned2) xs_full[1 .. 1 + M * K] else xs_full;
+        const wqs = try wq_op.logical(u32);
+        const scs = try sc_op.logical(u16);
+        const bis = try bi_op.logical(u16);
+        const want = try alloc.alloc(u16, M * N);
+        defer alloc.free(want);
+        const fl = try alloc.alloc(f32, M * N);
+        defer alloc.free(fl);
+        if (sp.bits == 4) {
+            try hostRefQ4G64(alloc, xs, wqs, scs, bis, want, fl, M, N, K, sp.mode.int8Enabled());
+        } else {
+            try hostRefQ2G64(alloc, xs, wqs, scs, bis, want, fl, M, N, K);
+        }
+        try y1.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try y2.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try case.finish();
+    }
+}
