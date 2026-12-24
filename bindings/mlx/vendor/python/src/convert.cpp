@@ -279,21 +279,18 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
   }
 
   auto arr = a;
-  const void* data = nullptr;
+  void* data = nullptr;
   uint64_t byte_offset = 0;
   {
     nb::gil_scoped_release nogil;
     arr.eval();
+    // mlx-c binding: host pointer of the first element, once no GPU work uses it
+    data = mx::writable_data(arr);
   }
-  data = arr.data<void>(); // mlx-c binding: host pointer of the first element
 
   std::vector<size_t> shape(arr.shape().begin(), arr.shape().end());
   auto owner = nb::cast(arr);
-  // mlx-c binding: the export is read-only (nb::ro). mlx-c hands out const data pointers, and
-  // Quicksilver maps loaded weights read-only. The handle keeps the read-only flag through the
-  // conversion to the declared return type, so numpy views, DLPack tensors and pickled states
-  // are all read-only.
-  return nb::ndarray<NDParams...>(nb::ndarray<nb::ro, NDParams...>(
+  return nb::ndarray<NDParams...>(
       data,
       arr.ndim(),
       shape.data(),
@@ -303,7 +300,7 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
       device_type,
       device_id,
       '\0',
-      byte_offset));
+      byte_offset);
 }
 
 nb::ndarray<nb::numpy> mlx_to_np_array(const mx::array& a) {

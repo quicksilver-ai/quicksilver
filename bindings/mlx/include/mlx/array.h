@@ -221,6 +221,10 @@ class MLX_API array {
 /** src = slice_update(src, update, start, stop, strides). When no other array shares src's handle,
  * the call names that handle as both source and result, so the ABI library may donate src's
  * buffer. MLX decides this at eval, from the graph. */
+// mlx-c binding: the host memory of `a` for a caller that may write to it (numpy, memoryview,
+// DLPack). On Quicksilver it waits for GPU work that still reads the array, which `data()` does not.
+MLX_API void* writable_data(const array& a);
+
 MLX_API void slice_update_into(
     array& src,
     const array& update,

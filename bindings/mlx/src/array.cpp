@@ -178,6 +178,19 @@ void* array::ctx() const {
   return h_->a.ctx;
 }
 
+void* writable_data(const array& a) {
+  const void* p = a.data<void>();
+  if (a.size() == 0 || !bridge::exported("qs_mlx_array_writable_data")) {
+    return const_cast<void*>(p);
+  }
+  using Fn = int (*)(void**, void*);
+  static Fn fn =
+      reinterpret_cast<Fn>(bridge::require("qs_mlx_array_writable_data"));
+  void* out = nullptr;
+  bridge::check(fn(&out, bridge::H(a).ctx), "qs_mlx_array_writable_data");
+  return out;
+}
+
 void slice_update_into(
     array& src,
     const array& update,

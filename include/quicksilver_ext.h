@@ -143,6 +143,12 @@ int qs_mlx_quantized_matmul_global_scale(
     const char* mode,
     void* global_scale_ctx,
     void* stream_ctx);
+// Host pointer to an array's first element that the caller may write through. Waits until the GPU
+// work submitted so far no longer writes or reads the array's memory (`mlx_array_data_*` waits for
+// writes only). It cannot cover work submitted after it returns. `array_ctx` is the `.ctx` field of
+// an `mlx_array`; `*out` is NULL for an array without elements.
+// Returns 0 on success, -1 on error (null argument, immutable memory; sets `qs_ext_last_error()`).
+int qs_mlx_array_writable_data(void** out, void* array_ctx);
 
 // Stream-0 exclusive session holder contract:
 // While a thread holds an open `NativeDirectSession` or `NativeGraph` replay on stream 0,

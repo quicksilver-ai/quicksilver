@@ -86,18 +86,14 @@ struct buffer_info {
 
 extern "C" inline int getbuffer(PyObject* obj, Py_buffer* view, int flags) {
   std::memset(view, 0, sizeof(Py_buffer));
-  // mlx-c binding: the buffer is read-only. mlx-c hands out const data pointers, and Quicksilver
-  // maps loaded weights read-only. A writable request is refused, as PEP 3118 requires.
-  if ((flags & PyBUF_WRITABLE) == PyBUF_WRITABLE) {
-    PyErr_SetString(PyExc_BufferError, "mlx array buffers are read-only.");
-    return -1;
-  }
   auto a = nb::cast<mx::array>(nb::handle(obj));
 
   // Exceptions can not propagate through the buffer protocol.
+  void* data = nullptr;
   try {
     nb::gil_scoped_release nogil;
     a.eval();
+    data = mx::writable_data(a); // mlx-c binding: waits for GPU readers too
   } catch (const std::exception& e) {
     PyErr_SetString(PyExc_RuntimeError, e.what());
     return -1;
@@ -114,10 +110,10 @@ extern "C" inline int getbuffer(PyObject* obj, Py_buffer* view, int flags) {
   view->obj = obj;
   view->ndim = a.ndim();
   view->internal = info;
-  view->buf = const_cast<void*>(a.data<void>()); // Py_buffer::buf is not const
+  view->buf = data;
   view->itemsize = a.itemsize();
   view->len = a.nbytes();
-  view->readonly = 1;
+  view->readonly = false;
   if ((flags & PyBUF_FORMAT) == PyBUF_FORMAT) {
     view->format = const_cast<char*>(info->format.c_str());
   }
