@@ -13,7 +13,6 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
-const stock_kernel = @import("stock_kernel.zig");
 const stock_matmul_ext = @import("stock_matmul_ext.zig");
 const stock_route = @import("stock_route.zig");
 
@@ -336,12 +335,8 @@ pub fn encode(ctx: *root.Context, enc: *ext.Encoder, p: *const Plan, o: Operands
     // `add_gather_strides_and_shapes` (quantized.cpp:185-200).
     const nd: usize = o.lhs_indices.ndim;
     if (o.rhs_indices.ndim != nd or !std.mem.eql(i32, o.lhs_indices.shape[0..nd], o.rhs_indices.shape[0..nd])) return ext.Error.InvalidShape;
-    var strides: [2]stock_kernel.Strides = @splat(@splat(0));
-    @memcpy(strides[0][0..nd], o.lhs_indices.strides[0..nd]);
-    @memcpy(strides[1][0..nd], o.rhs_indices.strides[0..nd]);
-    const col = stock_kernel.collapse_contiguous_dims(2, o.lhs_indices.shape[0..nd], strides);
-    // The kernels read entry 0 of a scalar batch too: pass shape {1}, strides {0}.
-    const col_nd: usize = @max(col.ndim, 1);
+    const col = stock_route.collapseGatherIndexDims(o.lhs_indices.shape[0..nd], o.lhs_indices.strides[0..nd], o.rhs_indices.strides[0..nd]);
+    const col_nd: usize = col.ndim;
     const col_nd_i32: i32 = @intCast(col_nd);
     try enc.setValue(i32, &col_nd_i32, slot);
     slot = try setSlice(enc, i32, col.shape[0..col_nd], slot + 1);

@@ -3329,12 +3329,17 @@ static void f_rope_dynamic(const row *r) {
     RUN(mlx_fast_rope_dynamic(&y,x,r->dims[3],false,rope_base,1,offset,none,s));
     release(x); release(offset);
 }
-// Partial RoPE with dims = D - 8 (odd half_d for D = 22 -> dims = 14, half_d = 7) and non-unit scale 0.75.
-// param: 0 = NeoX, 1 = traditional.
+// Partial RoPE:
+// param 0: dims = D - 8, NeoX, scale 0.75; param 1: dims = D - 8, traditional, scale 0.75;
+// param 2: partial_rotary_factor 0.75 (dims = 3*D/4), NeoX, scale 1.0;
+// param 3: partial_rotary_factor 0.50 (dims = D/2), NeoX, scale 1.0.
 static void f_rope_partial(const row *r) {
     mlx_array x=in(r,0);
-    int dims=r->dims[3]-8;
-    RUN(mlx_fast_rope(&y,x,dims,r->param!=0,rope_base,0.75f,13,none,s));
+    int d=r->dims[3];
+    int dims=(r->param==2)?(3*d/4):(r->param==3)?(d/2):(d-8);
+    bool trad=(r->param==1);
+    float sc=(r->param<=1)?0.75f:1.f;
+    RUN(mlx_fast_rope(&y,x,dims,trad,rope_base,sc,13,none,s));
     release(x);
 }
 // Partial dynamic RoPE: param bit 0 = traditional, bit 1 = per-batch offsets (else broadcast scalar).
@@ -3369,12 +3374,18 @@ static mlx_array make_rope_freqs(int half_d) {
 }
 // Explicit-freqs static RoPE:
 // param 0: full dims, NeoX; param 1: partial dims (D-8), traditional, scale 0.75;
-// param 2: strided input ([B,S,H,D] swapaxes(1,2) -> [B,H,S,D]), full dims, NeoX.
+// param 2: strided input ([B,S,H,D] swapaxes(1,2) -> [B,H,S,D]), full dims, NeoX;
+// param 3: partial_rotary_factor 0.75 (dims = 3*D/4), contiguous, NeoX;
+// param 4: partial_rotary_factor 0.75 (dims = 3*D/4), strided swapaxes(1,2), NeoX;
+// param 5: partial_rotary_factor 0.50 (dims = D/2), contiguous, NeoX;
+// param 6: partial_rotary_factor 0.50 (dims = D/2), strided swapaxes(1,2), NeoX.
 static void f_rope_freqs(const row *r) {
-    int dims=(r->param==1)?(r->dims[3]-8):r->dims[3];
+    int d=r->dims[3];
+    int dims=(r->param==1)?(d-8):(r->param==3||r->param==4)?(3*d/4):(r->param==5||r->param==6)?(d/2):d;
+    bool strided=(r->param==2||r->param==4||r->param==6);
     mlx_array freqs=make_rope_freqs(dims/2);
     mlx_optional_float no_base={0,false};
-    if(r->param==2) {
+    if(strided) {
         note_input(r,r->dt);
         int raw_d[4]={r->dims[0],r->dims[2],r->dims[1],r->dims[3]};
         mlx_array x_raw=make(r->dt,raw_d,4,r->seeds[0]), x=mlx_array_new();
@@ -8054,6 +8065,31 @@ CLOSURE(swiglu_f32_closure)
     OP(o,mlx_astype,pr,dt);
     YIELD(o);
 CLOSURE_END
+// GPT-OSS / MiniMax SwigluOAI(gate, x, alpha, limit) (mlx_lm/models/activations.py:21-27):
+//   gate = minimum(gate, limit); x = clip(x, -limit, limit);
+//   return (x + 1.0) * (gate * sigmoid(alpha * gate)).
+typedef struct { float alpha, limit; } swiglu_oai_cfg;
+static int swiglu_oai_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    const swiglu_oai_cfg *cfg=(const swiglu_oai_cfg*)payload;
+    pool p={0}; mlx_array outs[2]; size_t count=0;
+    ARG(gate,0); ARG(x,1);
+    PY_SCALAR(lim,gate,cfg->limit);
+    PY_SCALAR(nlim,gate,-cfg->limit);
+    PY_SCALAR(one,gate,1.0f);
+    PY_SCALAR(alpha,gate,cfg->alpha);
+    OP(g,mlx_minimum,gate,lim);
+    OP(x_cl,mlx_clip,x,nlim,lim);
+    OP(x_p1,mlx_add,x_cl,one);
+    OP(ag,mlx_multiply,alpha,g);
+    OP(sg,mlx_sigmoid,ag);
+    OP(glu,mlx_multiply,g,sg);
+    OP(o,mlx_multiply,x_p1,glu);
+    YIELD(o);
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_data(outs,count);
+    drain(&p);
+    return 0;
+}
 #undef ARG
 #undef OP
 #undef YIELD
@@ -8061,9 +8097,9 @@ CLOSURE_END
 #undef CLOSURE_END
 #undef PY_SCALAR
 // Compile fn (shapeless as at its Python site), apply it to args and emit output `which`.
-static void run_compiled(const row *r,int (*fn)(mlx_vector_array*,const mlx_vector_array,void*),
-                         bool shapeless,const mlx_array *args,int count,int which) {
-    mlx_closure eager=mlx_closure_new_func_payload(fn,NULL,NULL),compiled={0};
+static void run_compiled_payload(const row *r,int (*fn)(mlx_vector_array*,const mlx_vector_array,void*),
+                                 void *payload,bool shapeless,const mlx_array *args,int count,int which) {
+    mlx_closure eager=mlx_closure_new_func_payload(fn,payload,NULL),compiled={0};
     OK(mlx_compile(&compiled,eager,shapeless));
     OK(mlx_closure_free(eager));
     mlx_vector_array inputs=mlx_vector_array_new_data(args,count),outputs=mlx_vector_array_new();
@@ -8073,6 +8109,10 @@ static void run_compiled(const row *r,int (*fn)(mlx_vector_array*,const mlx_vect
     OK(mlx_vector_array_free(outputs));
     OK(mlx_closure_free(compiled));
     for(int k=0;k<count;k++) release(args[k]);
+}
+static void run_compiled(const row *r,int (*fn)(mlx_vector_array*,const mlx_vector_array,void*),
+                         bool shapeless,const mlx_array *args,int count,int which) {
+    run_compiled_payload(r,fn,NULL,shapeless,args,count,which);
 }
 // Per-head vectors of the row's last dim (seeds[k]).
 static mlx_array signed_heads(const row *r,int k) {
@@ -8120,6 +8160,37 @@ static void f_compile_hard_tanh(const row *r) { run_compiled(r,hard_tanh_closure
 static void f_compile_celu1(const row *r) { run_compiled(r,celu1_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
 static void f_compile_swiglu_f32(const row *r) {
     run_compiled(r,swiglu_f32_closure,true,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
+}
+// Mixed-sign values in [-10, 10] so SwigluOAI exercises both clamped and unclamped regions.
+static float swiglu_oai_value(size_t i,int seed) { return signed_value(i,seed)*5.0f; }
+// param: 0 = default (1.702, 7.0), 1 = custom captured (1.5, 5.0), 2 = broadcast (..., 1) x (..., cols) with (1.702, 7.0).
+static void f_compile_swiglu_oai(const row *r) {
+    note_input(r,r->dt);
+    swiglu_oai_cfg cfg=(r->param==1)?(swiglu_oai_cfg){1.5f,5.0f}:(swiglu_oai_cfg){1.702f,7.0f};
+    int gdims[6];
+    for(int d=0;d<r->rank;d++) gdims[d]=r->dims[d];
+    if(r->param==2 && r->rank>=2) gdims[r->rank-1]=1;
+    mlx_array gate=make_with(r->dt,gdims,r->rank,r->seeds[0],swiglu_oai_value);
+    mlx_array x=make_with(r->dt,r->dims,r->rank,r->seeds[1],swiglu_oai_value);
+    run_compiled_payload(r,swiglu_oai_closure,&cfg,true,(mlx_array[]){gate,x},2,0);
+}
+// Edge matrix (15x15 = 225): NaN/-NaN/payload NaN, -0.0/+0.0, +/-1, +/-limit, +/-(limit+-0.5), +/-inf.
+// param: 0 = default (1.702, 7.0), 1 = custom captured (1.5, 5.0).
+static void f_compile_swiglu_oai_edges(const row *r) {
+    note_input(r,r->dt);
+    swiglu_oai_cfg cfg=(r->param==1)?(swiglu_oai_cfg){1.5f,5.0f}:(swiglu_oai_cfg){1.702f,7.0f};
+    const float qnan=order_val_at(6),nnan=order_val_at(7),pnan=order_val_at(8),lim=cfg.limit;
+    const float vals[15]={
+        -INFINITY,-(lim+0.5f),-lim,-(lim-0.5f),-1.f,-0.f,0.f,1.f,
+        lim-0.5f,lim,lim+0.5f,INFINITY,qnan,nnan,pnan
+    };
+    int n=r->dims[0];
+    float *gv=malloc((size_t)n*sizeof(float)),*xv=malloc((size_t)n*sizeof(float));
+    for(int i=0;i<n;i++){ gv[i]=vals[(i/15)%15]; xv[i]=vals[i%15]; }
+    mlx_array gate=make_float_bits(r->dt,r->dims,1,gv,(size_t)n);
+    mlx_array x=make_float_bits(r->dt,r->dims,1,xv,(size_t)n);
+    free(gv); free(xv);
+    run_compiled_payload(r,swiglu_oai_closure,&cfg,true,(mlx_array[]){gate,x},2,0);
 }
 
 typedef struct { mlx_array *w; int calls; } trace_cap_ctx;

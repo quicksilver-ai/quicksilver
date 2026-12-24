@@ -9077,6 +9077,7 @@ fn replayOp(
     raw_b: ?*ArrayBox,
 ) ext.Error!*ArrayBox {
     var out_arr = mlx_array_new();
+    errdefer _ = mlx_array_free(out_arr);
     const s = mlx_default_gpu_stream_new();
     const a_arr = arrFromBox(raw_a);
     const rc: c_int = switch (op) {
@@ -9265,6 +9266,7 @@ fn dispatchFusedGdnGBetaInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.Tw
 fn dispatchFusedChainInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchResult) ext.Error!*ArrayBox {
     if (m.kind == .gdn_g) return dispatchFusedGdnGInputs(ext_inputs, m);
     var out_arr = mlx_array_new();
+    errdefer _ = mlx_array_free(out_arr);
     const in0 = ext_inputs[m.in0];
     const rc: c_int = switch (m.kind) {
         .silu => runStockUnary("compiled_silu", .FusedSilu, &out_arr, arrFromBox(in0), true),
@@ -9289,6 +9291,14 @@ fn dispatchFusedChainInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.Match
             const in1 = ext_inputs[m.in1.?];
             const bin_op = m.kind.stockBinaryOp().?;
             break :blk runStockBinaryDirect("mlx_compile_binary", &out_arr, in0, in1, m.dtype, bin_op);
+        },
+        .swiglu_oai => blk: {
+            const in1 = ext_inputs[m.in1.?];
+            break :blk runStockBinaryDirectWithParams("mlx_compile_binary", &out_arr, in0, in1, m.dtype, .fused_swiglu_oai, .{
+                .p0 = m.scalar0_bits,
+                .p1 = m.scalar1_bits,
+                .p2 = m.scalar2_bits,
+            });
         },
         .gdn_g, .gdn_g_beta => unreachable,
     };
@@ -11098,6 +11108,9 @@ fn copyBoxContiguous(src: *ArrayBox) ext.Error!*ArrayBox {
 
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor) ext.Error!void {
+            if (comptime @import("builtin").is_test) {
+                _ = g_copy_box_dispatches_for_test.fetchAdd(1, .monotonic);
+            }
             return encodeTensorCopy(ctx, enc, st, outs[0].outputTensor());
         }
     };
@@ -11132,6 +11145,7 @@ fn ensureContiguousLogical(src: *LogicalBox) ext.Error!*LogicalBox {
 
 var g_cast_any_dispatches_for_test: std.atomic.Value(u64) = .init(0);
 var g_cast_box_dispatches_for_test: std.atomic.Value(u64) = .init(0);
+var g_copy_box_dispatches_for_test: std.atomic.Value(u64) = .init(0);
 
 pub fn castAnyDispatchCountForTest() u64 {
     comptime {
@@ -11145,6 +11159,13 @@ pub fn castBoxDispatchCountForTest() u64 {
         if (!@import("builtin").is_test) @compileError("castBoxDispatchCountForTest is test-only");
     }
     return g_cast_box_dispatches_for_test.load(.monotonic);
+}
+
+pub fn copyBoxDispatchCountForTest() u64 {
+    comptime {
+        if (!@import("builtin").is_test) @compileError("copyBoxDispatchCountForTest is test-only");
+    }
+    return g_copy_box_dispatches_for_test.load(.monotonic);
 }
 
 fn castBox(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
@@ -15079,6 +15100,18 @@ fn runStockBinaryDirect(
     dt: ext.DType,
     bin_op: stock_binary.BinaryOp,
 ) c_int {
+    return runStockBinaryDirectWithParams(op_name, res, ab, bb, dt, bin_op, .{});
+}
+
+fn runStockBinaryDirectWithParams(
+    op_name: []const u8,
+    res: *mlx_array,
+    ab: *ArrayBox,
+    bb: *ArrayBox,
+    dt: ext.DType,
+    bin_op: stock_binary.BinaryOp,
+    extra_params: stock_binary.BinaryExtraParams,
+) c_int {
     const ops_arr = [_]mlx_array{ arrFromBox(ab), arrFromBox(bb) };
     const bc = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return failOpErr(op_name, err_val, &ops_arr);
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt) catch |err_val| return failOpErr(op_name, err_val, &ops_arr);
@@ -15090,7 +15123,7 @@ fn runStockBinaryDirect(
     }
     const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
     const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
-    const plan = stock_binary.planBinary(
+    var plan = stock_binary.planBinary(
         bin_op,
         dt,
         bc.ndim,
@@ -15101,6 +15134,7 @@ fn runStockBinaryDirect(
         binaryLayout(lb),
         total,
     ) orelse return failOp(op_name, "invalid argument", &ops_arr);
+    plan.extra_params = extra_params;
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan) ext.Error!void {
             return stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
@@ -20502,29 +20536,24 @@ fn runRopeImpl(
         dispatch_ndim -= 1;
     }
 
+    const dims_u32: u32 = @intCast(dims);
+    const is_partial: bool = dims_u32 < D;
     const out_strides: [3]i64 = .{ mat_size, @intCast(D), 1 };
     var strides: [3]i64 = out_strides;
     var hs_transpose: bool = false;
     var src_owned: ?*ArrayBox = null;
     defer if (src_owned) |so| so.release();
-    var prealloc_out: ?*ArrayBox = null;
-    defer if (prealloc_out) |po| po.release();
 
-    const src_box: *ArrayBox = if (@as(u32, @intCast(dims)) < D) blk_p: {
-        // Partial RoPE: copy input to output so [dims..D) stay intact, then rotate [0..dims) from a read-only source.
-        const sc = ensureContiguousBox(xb) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
-        src_owned = sc;
-        prealloc_out = copyBoxContiguous(sc) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
-        break :blk_p sc;
-    } else if (xb.meta().isRowContiguous()) blk_c: {
+    const src_box: *ArrayBox = if (xb.meta().isRowContiguous()) blk_c: {
         break :blk_c xb;
-    } else if (dispatch_ndim == 3 or nd == 2) blk_3d: {
+    } else if ((!is_partial or xb.meta().strides[nd - 1] >= 0) and (dispatch_ndim == 3 or nd == 2)) blk_3d: {
         strides = if (nd == 2)
             .{ mat_size, xb.meta().strides[0], xb.meta().strides[1] }
         else
             .{ xb.meta().strides[nd - 3], xb.meta().strides[nd - 2], xb.meta().strides[nd - 1] };
         break :blk_3d xb;
-    } else if (nd == 4 and
+    } else if ((!is_partial or xb.meta().strides[nd - 1] >= 0) and
+        nd == 4 and
         xb.meta().strides[0] == @as(i64, T) * @as(i64, N) * @as(i64, D) and
         xb.meta().strides[1] == @as(i64, D) and
         xb.meta().strides[2] == @as(i64, N) * @as(i64, D))
@@ -20537,6 +20566,39 @@ fn runRopeImpl(
         src_owned = sc;
         break :blk_gen sc;
     };
+
+    var tail_plan: ?stock_copy.CopyPlan = null;
+    var tail_src_off_bytes: usize = 0;
+    var tail_dst_off_bytes: usize = 0;
+    if (is_partial) {
+        // Out-of-place partial RoPE: rotate [0..dims) directly into `out` and copy only
+        // the unrotated tail [dims..D) via Stock MLX's GeneralGeneral copy kernel.
+        var tail_shape: [ext.types.MAX_DIMS]i32 = undefined;
+        @memcpy(tail_shape[0..nd], xb.meta().shape[0..nd]);
+        tail_shape[nd - 1] = @intCast(D - dims_u32);
+        var out_full_strides: [ext.types.MAX_DIMS]i64 = undefined;
+        out_full_strides[nd - 1] = 1;
+        var di: usize = nd - 1;
+        while (di > 0) : (di -= 1) {
+            out_full_strides[di - 1] = out_full_strides[di] * @as(i64, xb.meta().shape[di]);
+        }
+        const elem_bs = work_dt.byteSize();
+        const src_last_stride: usize = @intCast(src_box.meta().strides[nd - 1]);
+        const src_off_elems = std.math.mul(usize, @as(usize, dims_u32), src_last_stride) catch return failOp("mlx_fast_rope", "shape mismatch", &.{x});
+        tail_src_off_bytes = std.math.mul(usize, src_off_elems, elem_bs) catch return failOp("mlx_fast_rope", "shape mismatch", &.{x});
+        tail_dst_off_bytes = std.math.mul(usize, @as(usize, dims_u32), elem_bs) catch return failOp("mlx_fast_rope", "shape mismatch", &.{x});
+        tail_plan = stock_copy.planCopy(
+            work_dt,
+            work_dt,
+            tail_shape[0..nd],
+            src_box.meta().strides[0..nd],
+            out_full_strides[0..nd],
+            src_box.layout().data_size,
+            xb.meta().elemCount(),
+            .GeneralGeneral,
+            false,
+        ) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
+    }
 
     const single: bool = !large and xb.meta().isRowContiguous() and T == 1 and
         (off_i32 == null or off_i32.?.meta().elemCount() == 1);
@@ -20577,16 +20639,12 @@ fn runRopeImpl(
         xt: ext.Tensor,
         off_t: ?ext.Tensor,
         freq_t: ?ext.Tensor,
+        tail_plan: ?stock_copy.CopyPlan,
+        tail_src_off_bytes: usize,
+        tail_dst_off_bytes: usize,
 
         fn runAlloc(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, d: @This()) ext.Error!void {
-            return runWithOut(ctx, enc, outs[0].outputTensor(), d);
-        }
-
-        fn runPrealloc(ctx: *root.Context, enc: *ext.Encoder, out_t: ext.Tensor, d: @This()) ext.Error!void {
-            return runWithOut(ctx, enc, out_t, d);
-        }
-
-        fn runWithOut(ctx: *root.Context, enc: *ext.Encoder, out_t: ext.Tensor, d: @This()) ext.Error!void {
+            const out_t = outs[0].outputTensor();
             const pso = try ctx.pipelines.getOrCompileStaticFc(
                 ctx.dev,
                 .msl,
@@ -20629,6 +20687,17 @@ fn runRopeImpl(
                 const tg_y: u32 = @min(gy, @max(1, 256 / tg_x));
                 try enc.dispatchThreads(.{ gx, gy, gz }, .{ tg_x, tg_y, 1 });
             }
+            // Partial RoPE writes [0..dims) above and copies [dims..D) below into disjoint,
+            // >=4-byte aligned ranges of `out_t`, so no intra-encoder barrier is required.
+            if (d.tail_plan) |tpl| {
+                try stock_copy.encodeCopyInplace(
+                    ctx,
+                    enc,
+                    try d.xt.advanceBytes(d.tail_src_off_bytes),
+                    try out_t.advanceBytes(d.tail_dst_off_bytes),
+                    &tpl,
+                );
+            }
         }
     };
 
@@ -20651,6 +20720,9 @@ fn runRopeImpl(
         .xt = xt,
         .off_t = off_t_opt,
         .freq_t = freq_t_opt,
+        .tail_plan = tail_plan,
+        .tail_src_off_bytes = tail_src_off_bytes,
+        .tail_dst_off_bytes = tail_dst_off_bytes,
     };
 
     var ins_buf: [3]*ArrayBox = undefined;
@@ -20666,11 +20738,7 @@ fn runRopeImpl(
         n_ins += 1;
     }
 
-    const out: *ArrayBox = if (prealloc_out) |po| blk_po: {
-        encodeOp(ins_buf[0..n_ins], &.{po}, RopeDispatch.runPrealloc, .{ po.outputTensor(), disp }) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
-        prealloc_out = null;
-        break :blk_po po;
-    } else encodeOpAlloc1(ins_buf[0..n_ins], rope_spec, RopeDispatch.runAlloc, .{disp}) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
+    const out: *ArrayBox = encodeOpAlloc1(ins_buf[0..n_ins], rope_spec, RopeDispatch.runAlloc, .{disp}) catch |err_val| return failOpErr("mlx_fast_rope", err_val, &.{x});
     defer out.release();
 
     if (work_dt != xb_raw.meta().dtype) {

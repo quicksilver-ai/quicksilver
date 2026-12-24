@@ -128,6 +128,32 @@ fn fileExistsBeneath(a: std.mem.Allocator, root_fd: fsopen.Fd, dir_rel: []const 
     return true;
 }
 
+fn dirHasSha256Sidecar(a: std.mem.Allocator, dir_fd: fsopen.Fd) bool {
+    var it = fsopen.iterate(a, dir_fd) catch return false;
+    defer it.deinit();
+    while (it.next() catch return false) |ent| {
+        if (shouldSkipWalkDir(ent.name)) continue;
+        if (ent.kind == .file and std.mem.endsWith(u8, ent.name, ".sha256") and
+            !std.mem.eql(u8, ent.name, "MANIFEST.sha256"))
+        {
+            return true;
+        }
+        if (ent.kind == .directory) {
+            var sub = fsopen.openDirBeneath(a, dir_fd, ent.name) catch continue;
+            defer sub.close();
+            if (fileExistsBeneath(a, sub.fd, ".", "quickpack.yaml")) continue;
+            if (dirHasSha256Sidecar(a, sub.fd)) return true;
+        }
+    }
+    return false;
+}
+
+fn hasSha256SidecarBeneath(a: std.mem.Allocator, root_fd: fsopen.Fd, dir_rel: []const u8) bool {
+    var dh = fsopen.openDirBeneath(a, root_fd, dir_rel) catch return false;
+    defer dh.close();
+    return dirHasSha256Sidecar(a, dh.fd);
+}
+
 fn isDirBeneath(a: std.mem.Allocator, root_fd: fsopen.Fd, rel: []const u8) bool {
     if (std.mem.eql(u8, rel, ".") or rel.len == 0) return true;
     var dh = fsopen.openDirBeneath(a, root_fd, rel) catch return false;
@@ -1222,9 +1248,9 @@ pub fn checkRepoPackageDeps(
             }
 
             // 4c. Unused check (must match at least one import, test imports included, or R4 ref).
-            // An outside `kernels:` pin of a package that commits its copy (MANIFEST.sha256) has no import to find.
+            // An outside `kernels:` pin of a package that commits its copy (per-file `*.sha256` sidecars) has no import to find.
             const committed_pin = std.mem.eql(u8, dep.section, "kernels") and !dep.isInTree() and
-                fileExistsBeneath(a, repo_fd, rec.dir_rel, "MANIFEST.sha256");
+                hasSha256SidecarBeneath(a, repo_fd, rec.dir_rel);
             if (!committed_pin and !rec.all_refs.contains(dep.key)) {
                 logFail(
                     opts.quiet,
@@ -1675,7 +1701,7 @@ test "package-deps-check: A1 missing, unused, no-manifest, range, zon-unused (ca
             \\    rev: abc
             \\
         );
-        if (committed) try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/MANIFEST.sha256", "");
+        if (committed) try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/vendor/k.h.sha256", "");
         var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
         defer repo.close();
         const got = checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts);

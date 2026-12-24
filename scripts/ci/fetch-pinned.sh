@@ -126,6 +126,34 @@ if [ ! -f "$pins_file" ] || [ ! -r "$pins_file" ]; then
   exit 2
 fi
 
+validate_archive_url_list() {
+  local raw="$1" rest="$1" item seen="|"
+  if [ -z "$raw" ] || [[ "$raw" == ,* ]] || [[ "$raw" == *, ]] || [[ "$raw" == *,,* ]]; then
+    return 1
+  fi
+  while [ -n "$rest" ]; do
+    if [[ "$rest" == *,* ]]; then
+      item="${rest%%,*}"
+      rest="${rest#*,}"
+    else
+      item="$rest"
+      rest=""
+    fi
+    case "$item" in
+      https://*) ;;
+      *) return 1 ;;
+    esac
+    case "$item" in
+      *[[:space:]]*) return 1 ;;
+    esac
+    case "$seen" in
+      *"|${item}|"*) return 1 ;;
+    esac
+    seen="${seen}${item}|"
+  done
+  return 0
+}
+
 validate_metal_pair_list() {
   local raw="$1" seen="," item rest="$1"
   if [ -z "$raw" ] || [[ "$raw" == ,* ]] || [[ "$raw" == *, ]] || [[ "$raw" == *,,* ]]; then
@@ -271,13 +299,10 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
   fi
   case "$c3" in
     archive)
-      case "$c4" in
-        https://*) ;;
-        *)
-          echo "fetch-pinned: ${pins_file}:${line_no}: archive source URL must start with https:// (got: $c4)" >&2
-          exit 2
-          ;;
-      esac
+      if ! validate_archive_url_list "$c4"; then
+        echo "fetch-pinned: ${pins_file}:${line_no}: archive source URL must start with https:// (unique comma-separated list, got: $c4)" >&2
+        exit 2
+      fi
       if [ "${#c5}" -ne 64 ] || [[ ! "$c5" =~ ^[0-9a-f]{64}$ ]]; then
         echo "fetch-pinned: ${pins_file}:${line_no}: archive SHA256 must be 64 lowercase hex characters (got: '$c5')" >&2
         exit 2
@@ -1031,7 +1056,19 @@ if [ "$kind" = "runner-label" ]; then
   exit 2
 fi
 
-url="$source_val"
+urls=()
+url_rest="$source_val"
+while [ -n "$url_rest" ]; do
+  if [[ "$url_rest" == *,* ]]; then
+    urls+=("${url_rest%%,*}")
+    url_rest="${url_rest#*,}"
+  else
+    urls+=("$url_rest")
+    url_rest=""
+  fi
+done
+num_urls="${#urls[@]}"
+url="${urls[0]}"
 sha256="$pin_val"
 
 url_path="${url%%\?*}"
@@ -1185,29 +1222,49 @@ if [ -n "$cache_file" ]; then
 fi
 
 max_attempts=3
+if [ "$num_urls" -ge 3 ]; then
+  max_attempts=$((num_urls + 1))
+fi
 actual=""
 last_failure="download"
+last_url="$url"
 verified=0
+: > "$dl_target"
 for attempt in $(seq 1 "$max_attempts"); do
-  : > "$dl_target"
-  curl -fsSL --proto '=https' --tlsv1.2 \
-      --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 \
-      --speed-limit 1024 --speed-time 30 --max-time 600 \
-      -o "$dl_target" -- "$url" &
+  url_idx=$(((attempt - 1) % num_urls))
+  cur_url="${urls[$url_idx]}"
+  last_url="$cur_url"
+  curl_args=(
+    -fsSL --proto '=https' --tlsv1.2
+    --retry 4 --retry-all-errors --retry-delay 2 --connect-timeout 15
+    --speed-limit 131072 --speed-time 20 --max-time 180
+  )
+  if [ -s "$dl_target" ]; then
+    curl_args+=(-C -)
+  fi
+  curl "${curl_args[@]}" -o "$dl_target" -- "$cur_url" &
   curl_pid=$!
-  if wait "$curl_pid"; then
-    curl_pid=""
+  curl_rc=0
+  wait "$curl_pid" || curl_rc=$?
+  curl_pid=""
+  if [ "$curl_rc" -eq 0 ]; then
     actual="$(compute_sha256 "$dl_target")"
     if [ "$actual" = "$sha256" ]; then
       verified=1
       break
     fi
     last_failure="sha256"
-    echo "fetch-pinned: attempt ${attempt}/${max_attempts}: SHA256 mismatch for $pin_name ($url: expected $sha256, got $actual)" >&2
+    echo "fetch-pinned: attempt ${attempt}/${max_attempts}: SHA256 mismatch for $pin_name ($cur_url: expected $sha256, got $actual)" >&2
+    # Corrupt or mismatched bytes must never poison a subsequent resumed attempt.
+    : > "$dl_target"
   else
-    curl_pid=""
     last_failure="download"
-    echo "fetch-pinned: attempt ${attempt}/${max_attempts}: download failed for $pin_name ($url)" >&2
+    echo "fetch-pinned: attempt ${attempt}/${max_attempts}: download failed (curl rc=${curl_rc}) for $pin_name ($cur_url)" >&2
+    # Reset partial file if server refused HTTP Range (rc=33) or offset was invalid (rc=36);
+    # otherwise retain bytes so the next attempt/mirror resumes with -C -.
+    if [ "$curl_rc" -eq 33 ] || [ "$curl_rc" -eq 36 ]; then
+      : > "$dl_target"
+    fi
   fi
   if [ "$attempt" -lt "$max_attempts" ]; then
     sleep 1
@@ -1216,9 +1273,9 @@ done
 
 if [ "$verified" -ne 1 ]; then
   if [ "$last_failure" = "sha256" ]; then
-    echo "fetch-pinned: failed after ${max_attempts} attempts for $pin_name ($url; last SHA256 mismatch: expected $sha256, got $actual)" >&2
+    echo "fetch-pinned: failed after ${max_attempts} attempts for $pin_name ($last_url; last SHA256 mismatch: expected $sha256, got $actual)" >&2
   else
-    echo "fetch-pinned: failed after ${max_attempts} attempts for $pin_name ($url; last attempt download failed)" >&2
+    echo "fetch-pinned: failed after ${max_attempts} attempts for $pin_name ($last_url; last attempt download failed)" >&2
   fi
   exit 1
 fi

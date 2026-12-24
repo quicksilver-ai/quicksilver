@@ -1,0 +1,5 @@
+id = qs_mlx_nax_qmm
+backends = metal
+modes = precise, mlx_stock
+metal_std = metal4_0
+source = kg_nax.QMM_MSL

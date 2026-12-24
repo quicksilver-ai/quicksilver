@@ -16,6 +16,7 @@ const metal_units = @import("metal_units");
 const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
+const stock_kernel = @import("stock_kernel.zig");
 
 pub const QuantMode = enum {
     affine,
@@ -94,6 +95,28 @@ pub const KernelName = struct {
         return k;
     }
 };
+
+/// Collapses contiguous dimensions of broadcast `(lhs_indices, rhs_indices)` exactly as Stock MLX
+/// 0.33.0's `add_gather_strides_and_shapes` (`mlx/backend/metal/quantized.cpp:186-200`).
+/// A 0-D scalar batch normalizes to `ndim = 1, shape = {1}, strides = {0}, {0}` so Metal receives
+/// non-empty parameter buffers and `adjust_matrix_offsets` takes its `batch_ndims == 1` fast path.
+pub fn collapseGatherIndexDims(
+    shape: []const i32,
+    lhs_strides: []const i64,
+    rhs_strides: []const i64,
+) stock_kernel.Collapsed(2) {
+    if (shape.len == 0) {
+        return .{
+            .ndim = 1,
+            .shape = @splat(1),
+            .strides = @splat(@splat(0)),
+        };
+    }
+    var st: [2]stock_kernel.Strides = @splat(@splat(0));
+    @memcpy(st[0][0..shape.len], lhs_strides[0..shape.len]);
+    @memcpy(st[1][0..shape.len], rhs_strides[0..shape.len]);
+    return stock_kernel.collapse_contiguous_dims(2, shape, st);
+}
 
 fn typeName(dtype: FloatDType) []const u8 {
     return switch (dtype) {

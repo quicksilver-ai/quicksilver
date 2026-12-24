@@ -1,0 +1,5 @@
+id = kg_fusion_head_pick
+backends = metal,cuda,hip,rdna4_hsa
+modes = precise
+metal_std = metal3_2
+source = kg_fusion_standalone_msl.HEAD_PICK_MSL

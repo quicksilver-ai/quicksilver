@@ -467,6 +467,7 @@ pub const elemPsoDispatchCountForTest = raw.elemPsoDispatchCountForTest;
 pub const copyContigDispatchCountForTest = raw.copyContigDispatchCountForTest;
 pub const concatRowsDispatchCountForTest = raw.concatRowsDispatchCountForTest;
 pub const lastSliceUpdateOpPlanNdimForTest = raw.lastSliceUpdateOpPlanNdimForTest;
+pub const copyBoxDispatchCountForTest = raw.copyBoxDispatchCountForTest;
 pub const mlx_reshape = Wrap("mlx_reshape", raw.mlx_reshape).call;
 pub const mlx_transpose_axes = Wrap("mlx_transpose_axes", raw.mlx_transpose_axes).call;
 pub const mlx_transpose = Wrap("mlx_transpose", raw.mlx_transpose).call;

@@ -181,6 +181,7 @@ pub fn preflight(
     const root_from = try manifest.formatRootFromAlloc(a, m.name);
     defer a.free(root_from);
     for (m.deps.items) |*dep| {
+        if (dep.optional) continue;
         if (!dep.matchesEndpoint(triple.backend)) continue;
         const entry = sec.findEntry(dep.name) orelse return error.IncompleteLockfile;
         if (entry.kind != dep.kind or entry.source != dep.source or !entry.hasRequester(root_from))
@@ -324,6 +325,7 @@ pub fn preflight(
                 defer if (child_m_opt) |*cm| cm.deinit();
                 if (child_m_opt) |*child_m| {
                     for (child_m.deps.items) |*child_dep| {
+                        if (child_dep.optional) continue;
                         if (!child_dep.matchesEndpoint(triple.backend)) continue;
                         const base_id = try manifest.baseIdentitySha256(a, child_dep);
                         defer a.free(base_id);

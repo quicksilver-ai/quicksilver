@@ -1,0 +1,5 @@
+id = kg_formats_quant
+backends = metal,cuda,hip,rdna4_hsa
+modes = precise
+metal_std = metal3_2
+source = kg_formats_msl.FORMATS_QUANT_MSL

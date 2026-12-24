@@ -288,10 +288,11 @@ FORMS = {
     'compile_log_sigmoid': (1, ANY, None), 'compile_softsign': (1, ANY, None),
     'compile_mish': (1, ANY, None), 'compile_hardswish': (1, ANY, None),
     'compile_hard_tanh': (1, ANY, None), 'compile_celu1': (1, ANY, None), 'compile_swiglu_f32': (2, ANY, None),
+    'compile_swiglu_oai': (2, ANY, (0, 1, 2)), 'compile_swiglu_oai_edges': (0, (1, 1), (0, 1)),
     'compile_trace_once': (1, ANY, (0, 1, 2)),
     'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), 'int'),
-    'rope_partial': (1, (4, 4), (0, 1)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
-    'rope_freqs': (1, (4, 4), (0, 1, 2)), 'rope_dynamic_freqs': (1, (4, 4), (0, 1, 2, 3)),
+    'rope_partial': (1, (4, 4), (0, 1, 2, 3)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
+    'rope_freqs': (1, (4, 4), (0, 1, 2, 3, 4, 5, 6)), 'rope_dynamic_freqs': (1, (4, 4), (0, 1, 2, 3)),
     'reduce_mlx_bf16': (0, (2, 3), (0, 1, 2, 3)),
     'stock_binary_1362': (2, (0, 4), tuple(range(18))),
     'stock_indexing_1369': (2, (1, 4), tuple(range(16))),
@@ -506,6 +507,8 @@ def load_host_dependent(path=HOST_DEPENDENT):
 
 LEDGER = here/'parity-known-red.tsv'
 LEDGER_COLUMNS = ['id', 'issue', 'quicksilver_sha256']
+STOCK_REF = here/'parity-stock-reference.tsv'
+STOCK_REF_COLUMNS = ['id', 'issue', 'ref_sha256', 'host_ref']
 
 
 def parse_ledger(lines, ids):
@@ -543,10 +546,75 @@ def load_ledger(ids, path=LEDGER):
     return parse_ledger(text[:-1].split('\n'), ids)
 
 
+def parse_stock_reference(lines, ids, ledger_ids=()):
+    """Host-computed ground-truth sha256 digests for rows where stock MLX itself can be wrong on
+    some chips: id -> (issue, ref_sha256, host_ref). No device list and no tolerance: if stock
+    equals ref_sha256 the row is compared strictly as usual; if stock differs from ref_sha256,
+    stock is broken on this chip and the row is reported as 'stock wrong here' (never as passed).
+    Every entry must name a `host:...` computation and cannot overlap parity-known-red.tsv."""
+    for line in lines:
+        if '\r' in line or not line:
+            sys.exit(f'{STOCK_REF.name}: lines end in \\n, with no \\r and no blank line')
+    lines = [line for line in lines if not line.startswith('#')]
+    if not lines or lines[0].split('\t') != STOCK_REF_COLUMNS:
+        sys.exit(f'{STOCK_REF.name}: the header must be: ' + '\t'.join(STOCK_REF_COLUMNS))
+    refs = {}
+    for line in lines[1:]:
+        cols = line.split('\t')
+        if len(cols) == 4 and ',' in cols[2]:
+            sys.exit(f'{STOCK_REF.name}: one host sha256 per row: {line!r}')
+        if (len(cols) != 4 or cols[0] in refs or not re.fullmatch(r'#[1-9][0-9]*', cols[1])
+                or not re.fullmatch(r'[0-9a-f]{64}', cols[2])
+                or not cols[3].startswith('host:') or len(cols[3]) <= len('host:')):
+            sys.exit(f'{STOCK_REF.name}: expected a new id, issue #N, one sha256 and host:<ref>: {line!r}')
+        refs[cols[0]] = (cols[1], cols[2], cols[3])
+    if set(refs) - set(ids):
+        sys.exit(f'{STOCK_REF.name}: ids not in the table: {sorted(set(refs) - set(ids))}')
+    overlap = sorted(set(refs) & set(ledger_ids))
+    if overlap:
+        sys.exit(f'{STOCK_REF.name}: ids overlap {LEDGER.name}: {overlap}')
+    return refs
+
+
+def load_stock_reference(ids, ledger_ids=(), path=STOCK_REF):
+    """parse_stock_reference() on the stock-reference file: regular file, LF only, ends in \\n."""
+    if path.is_symlink() or not path.is_file():
+        sys.exit(f'{path.name}: must be a regular file, not a symlink or missing')
+    text = path.read_bytes().decode()
+    if not text.endswith('\n'):
+        sys.exit(f'{path.name}: lines end in \\n, with no \\r and no blank line')
+    return parse_stock_reference(text[:-1].split('\n'), ids, ledger_ids=ledger_ids)
+
+
 def digest(output):
     """A provider's output for one row, metadata included, as a sha256 hex digest."""
     meta, data = output
     return hashlib.sha256(meta.encode() + b'\0' + data).hexdigest()
+
+
+def apply_stock_reference(failed, ref, actual, stock_ref):
+    """Check listed rows against their host-computed ground-truth sha256.
+    - Stock == ref_sha256: keep in strict comparison as today (differs -> problem).
+    - Stock != ref_sha256: only when both providers returned matching non-empty metadata and byte
+      length without refusal (i.e. a byte comparison, never a refusal or metadata/length mismatch),
+      report the row as 'stock wrong here' (never counted as passed/identical) and exclude it from
+      strict_failed. Any refusal, wrong shape/dtype, or wrong length stays a hard failure."""
+    stock_wrong = []
+    stock_wrong_ids = set()
+    for name, (issue, want_sha, _host_ref) in stock_ref.items():
+        if name not in ref or name not in actual:
+            continue
+        ref_meta, ref_data = ref[name]
+        qs_meta, qs_data = actual[name]
+        if 'error' in (ref_meta, qs_meta) or ref_meta != qs_meta or len(ref_data) != len(qs_data) or not ref_data:
+            continue
+        stock_sha = digest(ref[name])
+        if stock_sha != want_sha:
+            qs_sha = digest(actual[name])
+            stock_wrong.append((name, issue, want_sha, stock_sha, qs_sha))
+            stock_wrong_ids.add(name)
+    strict_failed = [(name, msg) for name, msg in failed if name not in stock_wrong_ids]
+    return stock_wrong, strict_failed
 
 
 def apply_ledger(failed, actual, ledger):
@@ -615,21 +683,32 @@ def select_scoped_rows(all_rows, smoke_ids, scope_exports, scope_row_ids):
     return selected
 
 
-def run_verdict(failed, actual, ledger, total_cases=None):
-    """The run's report lines and exit status. The ledger judges every row that fails. Identical
-    and known red rows are counted apart, and only a problem fails the run."""
-    known, problems = apply_ledger(failed, actual, ledger)
-    lines = [f'{name} known red ({issue}), bytes as recorded' for name, issue in known]
+def run_verdict(failed, actual, ledger, total_cases=None, ref=None, stock_ref=None, chip='unknown'):
+    """The run's report lines and exit status. Stock-reference rows where stock differs from the
+    host-computed ground truth are reported as 'stock wrong here' (never counted as identical).
+    All other rows are judged strictly by compare() and the ledger."""
+    stock_wrong, strict_failed = apply_stock_reference(failed, ref or {}, actual, stock_ref or {})
+    known, problems = apply_ledger(strict_failed, actual, ledger)
+    lines = []
+    for name, issue, want_sha, stock_sha, qs_sha in stock_wrong:
+        tag = 'stock wrong here' if qs_sha == want_sha else 'stock wrong, ours wrong too'
+        lines.append(
+            f'{name} {tag} ({issue}, chip={chip}): expected host sha256 {want_sha}, '
+            f'stock sha256 {stock_sha}, quicksilver sha256 {qs_sha}'
+        )
+    lines += [f'{name} known red ({issue}), bytes as recorded' for name, issue in known]
     lines += [f'{name} {message}' for name, message in problems]
-    counts = f'{len(known)} known red; {len(problems)} problems'
+    wrong_part = f'{len(stock_wrong)} stock wrong here; ' if stock_wrong else ''
+    counts = f'{wrong_part}{len(known)} known red; {len(problems)} problems'
     n_cases = len(ids) if total_cases is None else total_cases
-    identical = n_cases - len(failed)
+    identical = n_cases - len(stock_wrong) - len(strict_failed)
     return lines + [f'{identical} of {n_cases} identical cases; {counts}'], bool(problems)
 
 
 rows = load_table()
 ids = [r['id'] for r in rows]
 ledger = load_ledger(ids)
+stock_reference = load_stock_reference(ids, ledger_ids=ledger)
 smoke_ids = load_smoke(ids)
 load_host_dependent()
 
@@ -1158,11 +1237,16 @@ def ledger_selftest():
 
 
 def scoped_selftest():
-    """Verify smoke table validation and scoped row selection / ledger isolation without a GPU."""
-    # Checked-in smoke table must load and stay concise (~50 rows across operations).
+    """Verify smoke/canary table validation and scoped row selection / ledger isolation without a GPU."""
+    # Checked-in smoke/canary table must load, stay concise (~50-80 rows), and cover required canary families.
     loaded = load_smoke(ids, SMOKE)
-    if len(loaded) < 40 or len(loaded) > 80:
-        sys.exit(f'selftest smoke count out of expected ~50 range: {len(loaded)}')
+    if len(loaded) < 40 or len(loaded) > 85:
+        sys.exit(f'selftest smoke count out of expected 40..85 range: {len(loaded)}')
+    by_id = {r['id']: r for r in rows}
+    canary_forms = {by_id[rid]['form'] for rid in loaded}
+    for req_form in ('compile_softplus', 'compile_relu', 'compile_swiglu', 'compile_gelu', 'slice', 'sort_stock', 'fft_1369'):
+        if req_form not in canary_forms:
+            sys.exit(f'selftest smoke/canary table missing required family form {req_form!r}')
     # Selecting one family export yields smoke union all rows for that export, in table order.
     sel = select_scoped_rows(rows, loaded, ['mlx_softmax_axis'], [])
     sel_ids = [r['id'] for r in sel]
@@ -1218,6 +1302,139 @@ def scoped_selftest():
     print(f'selftest scoped mode: pass ({len(loaded)} smoke rows, {len(sel)} rows for mlx_softmax_axis)')
 
 
+def stock_ref_selftest():
+    """Verify both directions of parity-stock-reference.tsv and all parser guards without a GPU."""
+    # Checked-in file must load and contain the 11 scan 3x133 8-bit rows.
+    checked = load_stock_reference(ids, ledger_ids=ledger, path=STOCK_REF)
+    if len(checked) < 11:
+        sys.exit(f'selftest stock_ref: expected at least 11 rows in {STOCK_REF.name}, got {len(checked)}')
+    a, b = ids[0], ids[1]
+    right_out = ('1,4,3,133', b'\x01\x02\x03\x04')
+    bad_stock_out = ('1,4,3,133', b'\x42\x02\x03\x04')
+    bad_qs_out = ('1,4,3,133', b'\x00\x02\x03\x04')
+    want_sha = digest(right_out)
+    bad_stock_sha = digest(bad_stock_out)
+    sref = {a: ('#1471', want_sha, 'host:test')}
+    chip = 'Apple M1 Ultra / Apple7 / applegpu_g13d'
+
+    # Direction 1a: stock == right answer AND quicksilver == stock -> identical, 0 problems.
+    lines_out, failed_flag = run_verdict(
+        [], {a: right_out}, {}, total_cases=1, ref={a: right_out}, stock_ref=sref, chip=chip
+    )
+    if failed_flag or lines_out != ['1 of 1 identical cases; 0 known red; 0 problems']:
+        sys.exit(f'selftest stock_ref dir1a (stock right, qs right): unexpected {lines_out}, failed={failed_flag}')
+    print('selftest stock_ref dir1a (stock right, qs right): pass')
+
+    # Direction 1b: stock == right answer AND quicksilver != stock -> MUST FAIL strictly as today.
+    lines_out, failed_flag = run_verdict(
+        [(a, '1 of 4 bytes differ')], {a: bad_qs_out}, {}, total_cases=1,
+        ref={a: right_out}, stock_ref=sref, chip=chip,
+    )
+    if not failed_flag or '0 of 1 identical cases; 0 known red; 1 problems' not in lines_out[-1]:
+        sys.exit(f'selftest stock_ref dir1b (stock right, qs wrong): unexpected {lines_out}, failed={failed_flag}')
+    print(f'selftest stock_ref dir1b (stock right, qs wrong): caught: {lines_out[0]}')
+
+    # Direction 2a: stock != right answer AND quicksilver == right answer -> 'stock wrong here', NOT identical, 0 problems.
+    lines_out, failed_flag = run_verdict(
+        [(a, '1 of 4 bytes differ')], {a: right_out}, {}, total_cases=1,
+        ref={a: bad_stock_out}, stock_ref=sref, chip=chip,
+    )
+    joined = '\n'.join(lines_out)
+    if (failed_flag or '0 of 1 identical cases; 1 stock wrong here; 0 known red; 0 problems' not in lines_out[-1]
+            or 'stock wrong here (' not in joined or 'ours wrong too' in joined
+            or chip not in joined or a not in joined or want_sha not in joined or bad_stock_sha not in joined):
+        sys.exit(f'selftest stock_ref dir2a (stock wrong, qs right): unexpected {lines_out}, failed={failed_flag}')
+    print(f'selftest stock_ref dir2a (stock wrong, qs right): pass ({lines_out[-1]})')
+
+    # Direction 2b: both wrong (stock != right AND quicksilver != right, whether bytes differ or match) ->
+    # 'stock wrong, ours wrong too' with our hash, NOT identical, 0 problems.
+    bad_qs_sha = digest(bad_qs_out)
+    for label, qs_out, qs_sha, fl in [
+        ('both wrong differing bytes', bad_qs_out, bad_qs_sha, [(a, '1 of 4 bytes differ')]),
+        ('both wrong same bytes', bad_stock_out, bad_stock_sha, []),
+    ]:
+        lines_out, failed_flag = run_verdict(
+            fl, {a: qs_out}, {}, total_cases=1,
+            ref={a: bad_stock_out}, stock_ref=sref, chip=chip,
+        )
+        joined = '\n'.join(lines_out)
+        if (failed_flag or '0 of 1 identical cases; 1 stock wrong here; 0 known red; 0 problems' not in lines_out[-1]
+                or 'stock wrong, ours wrong too' not in joined or chip not in joined
+                or a not in joined or want_sha not in joined or bad_stock_sha not in joined or qs_sha not in joined):
+            sys.exit(f'selftest stock_ref dir2b ({label}): unexpected {lines_out}, failed={failed_flag}')
+        print(f'selftest stock_ref dir2b ({label}): pass ({lines_out[0]})')
+
+    # Direction 2c: stock != right answer BUT quicksilver refused, returned wrong shape/dtype, or wrong length -> MUST FAIL.
+    for label, qs_broken, fail_msg in [
+        ('qs refused', ('error', b''), 'quicksilver refused the call'),
+        ('qs wrong shape', ('5,4,3,133', b'\x00\x02\x03\x04'), 'metadata mismatch 1,4,3,133 5,4,3,133, 4 and 4 bytes'),
+        ('qs wrong length', ('1,4,3,133', b'\x00\x02'), 'metadata mismatch 1,4,3,133 1,4,3,133, 4 and 2 bytes'),
+    ]:
+        lines_out, failed_flag = run_verdict(
+            [(a, fail_msg)], {a: qs_broken}, {}, total_cases=1,
+            ref={a: bad_stock_out}, stock_ref=sref, chip=chip,
+        )
+        if not failed_flag or '0 of 1 identical cases; 0 known red; 1 problems' not in lines_out[-1]:
+            sys.exit(f'selftest stock_ref dir2c ({label}): unexpected {lines_out}, failed={failed_flag}')
+        print(f'selftest stock_ref dir2c ({label}): caught: {lines_out[0]}')
+
+    # Strictness: unlisted row b stays strict even when stock_ref has entry a.
+    lines_out, failed_flag = run_verdict(
+        [(b, '1 of 4 bytes differ')], {a: right_out, b: bad_qs_out}, {}, total_cases=2,
+        ref={a: right_out, b: bad_stock_out}, stock_ref=sref, chip=chip,
+    )
+    if not failed_flag or '1 of 2 identical cases; 0 known red; 1 problems' not in lines_out[-1]:
+        sys.exit(f'selftest stock_ref unlisted row: unexpected {lines_out}, failed={failed_flag}')
+    print('selftest stock_ref unlisted row stays strict: pass')
+
+    # Parser guards.
+    header = '\t'.join(STOCK_REF_COLUMNS)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        td = Path(tmpdir)
+        empty_p = td/'empty.tsv'
+        empty_p.write_text(header + '\n')
+        if load_stock_reference(ids, path=empty_p) != {}:
+            sys.exit('selftest stock_ref empty file failed')
+        link = td/'link.tsv'
+        link.symlink_to(empty_p)
+        bad_files = [
+            ('symlink', link, None, 'not a symlink'),
+            ('missing', td/'missing.tsv', None, 'not a symlink or missing'),
+            ('no trailing newline', td/'nonl.tsv', header, 'lines end in \\n'),
+            ('crlf', td/'crlf.tsv', f'{header}\r\n{a}\t#1\t{want_sha}\thost:x\r\n', 'no \\r'),
+            ('blank line', td/'blank.tsv', f'{header}\n\n{a}\t#1\t{want_sha}\thost:x\n', 'no blank line'),
+            ('bad header', td/'hdr.tsv', 'id\tissue\tsha256\n', 'the header must be'),
+            ('comma sha256', td/'comma.tsv', f'{header}\n{a}\t#1\t{want_sha},{bad_stock_sha}\thost:x\n', 'one host sha256'),
+            ('bad sha256', td/'sha.tsv', f'{header}\n{a}\t#1\tdeadbeef\thost:x\n', 'one sha256 and host:<ref>'),
+            ('bad issue', td/'iss.tsv', f'{header}\n{a}\t1471\t{want_sha}\thost:x\n', 'issue #N'),
+            ('non-host ref', td/'gpu.tsv', f'{header}\n{a}\t#1471\t{want_sha}\tm5:stock\n', 'host:<ref>'),
+            ('empty host ref', td/'emptyref.tsv', f'{header}\n{a}\t#1471\t{want_sha}\thost:\n', 'host:<ref>'),
+            ('unknown id', td/'unk.tsv', f'{header}\nno.such.row\t#1471\t{want_sha}\thost:x\n', 'ids not in the table'),
+            ('duplicate id', td/'dup.tsv', f'{header}\n{a}\t#1471\t{want_sha}\thost:x\n{a}\t#1471\t{want_sha}\thost:x\n', 'expected a new id'),
+        ]
+        for label, p, content, expect in bad_files:
+            if content is not None:
+                p.write_bytes(content.encode())
+            try:
+                load_stock_reference(ids, path=p)
+            except SystemExit as exc:
+                if expect not in str(exc):
+                    sys.exit(f'selftest stock_ref {label}: expected {expect!r}, got {exc}')
+                print(f'selftest stock_ref {label}: caught: {exc}')
+            else:
+                sys.exit(f'selftest stock_ref {label}: accepted invalid table')
+        overlap_p = td/'overlap.tsv'
+        overlap_p.write_text(f'{header}\n{a}\t#1471\t{want_sha}\thost:x\n')
+        try:
+            load_stock_reference(ids, ledger_ids=[a], path=overlap_p)
+        except SystemExit as exc:
+            if 'overlap' not in str(exc):
+                sys.exit(f'selftest stock_ref overlap: unexpected {exc}')
+            print(f'selftest stock_ref overlap: caught: {exc}')
+        else:
+            sys.exit('selftest stock_ref overlap: accepted overlapping ledger row')
+
+
 # Float32 NAX-routed rows verified under `MLX_ENABLE_TF32=0` on both Stock MLX and Quicksilver
 # (covering matmul, quantized_matmul, SDPA full/masked/split, gather_mm, segmented_mm, gated_delta).
 TF32_OFF_ROW_IDS = (
@@ -1267,6 +1484,7 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--selftest']:
         selftest()
         ledger_selftest()
+        stock_ref_selftest()
         scoped_selftest()
         sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == '--compile':
@@ -1283,6 +1501,7 @@ if __name__ == '__main__':
 
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument('--scoped', action='store_true')
+    ap.add_argument('--all-arms', action='store_true')
     ap.add_argument('--smoke-file', type=Path, default=SMOKE)
     ap.add_argument('--scope-exports', default='')
     ap.add_argument('--scope-rows', default='')
@@ -1291,27 +1510,43 @@ if __name__ == '__main__':
     if len(cli.pos) != 3 or (not cli.scoped and (cli.scope_exports or cli.scope_rows)):
         sys.exit(__doc__)
 
+    canary_ids = load_smoke(ids, cli.smoke_file)
     if cli.scoped:
-        active_smoke = load_smoke(ids, cli.smoke_file)
         scope_exps = [s.strip() for s in cli.scope_exports.split(',') if s.strip()]
         scope_rids = [s.strip() for s in cli.scope_rows.split(',') if s.strip()]
-        active_rows = select_scoped_rows(rows, active_smoke, scope_exps, scope_rids)
+        active_rows = select_scoped_rows(rows, canary_ids, scope_exps, scope_rids)
     else:
         active_rows = rows
     active_ids = [r['id'] for r in active_rows]
     active_id_set = set(active_ids)
     active_ledger = {k: v for k, v in ledger.items() if k in active_id_set}
+    active_stock_ref = {k: v for k, v in stock_reference.items() if k in active_id_set}
+    canary_id_set = set(canary_ids)
+    canary_rows = [r for r in active_rows if r['id'] in canary_id_set]
+    if len(canary_rows) != len(canary_ids):
+        sys.exit(f'Internal error: active_rows missed canary rows ({len(canary_rows)}/{len(canary_ids)})')
+    canary_ids = [r['id'] for r in canary_rows]
+    canary_ledger = {k: v for k, v in ledger.items() if k in canary_id_set}
+    canary_stock_ref = {k: v for k, v in stock_reference.items() if k in canary_id_set}
+    use_canary_arms = (not cli.all_arms) and (len(canary_rows) < len(active_rows))
     if cli.scoped:
         print(f'Scoped parity mode: running {len(active_rows)} of {len(rows)} rows '
-              f'(smoke={len(active_smoke)}, scope_exports={len(scope_exps)}, scope_rows={len(scope_rids)})')
+              f'(smoke={len(canary_ids)}, scope_exports={len(scope_exps)}, scope_rows={len(scope_rids)}, '
+              f'all_arms={cli.all_arms})')
+    elif not cli.all_arms:
+        print(f'Full 2-arm + 6-canary parity mode: {len(active_rows)} rows on unset (AOT on/off), '
+              f'{len(canary_rows)} canary rows on the other 6 math-order arms')
+    else:
+        print(f'Full 8-arm parity mode (--all-arms): {len(active_rows)} rows on all 8 arms')
 
     with tempfile.TemporaryDirectory() as path:
         tmp=Path(path)
         # Wrap the real calls after including the provider headers. Record even
         # macro-expanded scalar accessors, but never count unexecuted branches.
-        (tmp/'trace.inc').write_text('\n'.join(
+        trace_inc = '\n'.join(
             f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
-            for name in sorted(native))+'\n')
+            for name in sorted(native))+'\n'
+        (tmp/'trace.inc').write_text(trace_inc)
         (tmp/'cases.inc').write_text(render(active_rows))
         stock=Path(cli.pos[1]).resolve()
         # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c
@@ -1320,6 +1555,7 @@ if __name__ == '__main__':
             sys.exit(f'{stock} has no oracle.txt: build it with scripts/abi/oracle.sh')
         print((stock/'oracle.txt').read_text(), end='')
         cpu_brand, gpu_family, gpu_arch = host_hw_info()
+        chip = f'{cpu_brand} / {gpu_family} / {gpu_arch}'
         print(f'Host hardware: cpu={cpu_brand}, gpu_family={gpu_family}, gpu_arch={gpu_arch}')
         # The providers run with no tuning variables, so a local run tests what CI tests.
         tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
@@ -1332,33 +1568,53 @@ if __name__ == '__main__':
         dylib = lambda d: (d/'libquicksilver.dylib').read_bytes()
         if dylib(libs['on']) == dylib(libs['off']):
             sys.exit(f'{libs["off"]} holds the same libquicksilver as zig-out/lib; build it with -Dprecompile-metal=false')
-        binaries = {(aot, native_set): build(tmp,headers,lib,'quicksilver',
-                                             ('-DPARITY_NATIVE_ORDER=0',) if native_set else (),f'-aot-{aot}')
-                    for aot, lib in libs.items() for native_set in (False, True)}
-        # The mlx_* ABI always runs MLX's order, whatever the process default: quicksilver runs once
-        # per way to set that default (the environment, or the native qs_ext_set_math_order), each with
-        # the AOT metallibs on and off, and every run must equal MLX.
+        primary_binaries = {aot: build(tmp,headers,lib,'quicksilver',(),f'-aot-{aot}')
+                            for aot, lib in libs.items()}
+        if use_canary_arms:
+            ctmp = tmp/'canary'
+            ctmp.mkdir()
+            (ctmp/'trace.inc').write_text(trace_inc)
+            (ctmp/'cases.inc').write_text(render(canary_rows))
+            canary_binaries = {(aot, native_set): build(ctmp,headers,lib,'quicksilver',
+                                                        ('-DPARITY_NATIVE_ORDER=0',) if native_set else (),
+                                                        f'-canary-aot-{aot}')
+                               for aot, lib in libs.items() for native_set in (False, True)}
+            ns_binaries = {}
+        else:
+            canary_binaries = {}
+            ns_binaries = {aot: build(tmp,headers,lib,'quicksilver',('-DPARITY_NATIVE_ORDER=0',),f'-aot-{aot}')
+                           for aot, lib in libs.items()}
+        # The mlx_* ABI always runs MLX's order, whatever the process default (enforced statically by
+        # zigcheck MO-1/MO-2). Full rows run on the two arms whose compiled Metal code can differ
+        # (unset, AOT on & off); the other 6 math-order defaults run the canary set (or full rows
+        # under --all-arms on the daily scheduled main run).
         arms = [('QUICKSILVER_MATH_ORDER=unset', False, {}),
                 ('QUICKSILVER_MATH_ORDER=mlx', False, {'QUICKSILVER_MATH_ORDER': 'mlx'}),
                 ('QUICKSILVER_MATH_ORDER=fast_lossless', False, {'QUICKSILVER_MATH_ORDER': 'fast_lossless'}),
                 ('qs_ext_set_math_order(0)', True, {})]
         any_failed = False
-        expected_scoped_exports = {e for r in active_rows for e in r['exports'] if not scaffold(e)} & native
         for (name, native_set, order_env), aot in itertools.product(arms, libs):
-            actual,native_calls,native_device=run(binaries[aot, native_set],'quicksilver',dict(clean, **order_env),active_rows=active_rows)
-            label = f'{name}, AOT {aot}'
+            arm_is_canary = use_canary_arms and (name != 'QUICKSILVER_MATH_ORDER=unset')
+            if arm_is_canary:
+                arm_rows, arm_ids, arm_ledger, arm_stock_ref = canary_rows, canary_ids, canary_ledger, canary_stock_ref
+                arm_bin = canary_binaries[aot, native_set]
+            else:
+                arm_rows, arm_ids, arm_ledger, arm_stock_ref = active_rows, active_ids, active_ledger, active_stock_ref
+                arm_bin = ns_binaries[aot] if native_set else primary_binaries[aot]
+            actual,native_calls,native_device=run(arm_bin,'quicksilver',dict(clean, **order_env),active_rows=arm_rows)
+            label = f'{name}, AOT {aot}' + (f' (canary {len(arm_rows)}/{len(active_rows)} rows)' if arm_is_canary else '')
             print(f'{label}: quicksilver device: {native_device}')
-            failed = compare(ref, actual, stock_device, native_device, active_ids=active_ids)
+            failed = compare(ref, actual, stock_device, native_device, active_ids=arm_ids)
             both = stock_calls & native_calls
-            if cli.scoped:
-                print(f'{label}: scoped executed on both providers: {len(both)}/{len(native)} exports across {len(active_rows)}/{len(rows)} rows')
-                missing_scoped = sorted(expected_scoped_exports - both)
+            if cli.scoped or arm_is_canary:
+                mode_tag = 'canary' if arm_is_canary else 'scoped'
+                print(f'{label}: {mode_tag} executed on both providers: {len(both)}/{len(native)} exports across {len(arm_rows)}/{len(rows)} rows')
                 # Refused rows end early; only fail if a non-refused row's export was unreached.
-                refused_ids = {rid for rid, (m, _) in ref.items() if m == 'error'} | {rid for rid, (m, _) in actual.items() if m == 'error'}
-                required_scoped = {e for r in active_rows if r['id'] not in refused_ids for e in r['exports'] if not scaffold(e)} & native
-                missing_req = sorted(required_scoped - both)
+                refused_ids = {rid for rid in arm_ids if ref[rid][0] == 'error' or actual[rid][0] == 'error'}
+                required_arm = {e for r in arm_rows if r['id'] not in refused_ids for e in r['exports'] if not scaffold(e)} & native
+                missing_req = sorted(required_arm - both)
                 if missing_req:
-                    sys.exit(f'Scoped parity missed declared exports: {missing_req}')
+                    sys.exit(f'{mode_tag.capitalize()} parity missed declared exports: {missing_req}')
             else:
                 print(f'{label}: executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
                 print(f'{label}: unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
@@ -1369,7 +1625,10 @@ if __name__ == '__main__':
                           if 'stock comparison' in line.split('\t')[1]} & native
                 if mapped != both:
                     sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-            lines_out, arm_failed = run_verdict(failed, actual, active_ledger, total_cases=len(active_rows))
+            lines_out, arm_failed = run_verdict(
+                failed, actual, arm_ledger, total_cases=len(arm_rows),
+                ref=ref, stock_ref=arm_stock_ref, chip=chip,
+            )
             for line in lines_out:
                 print(f'{label}: {line}')
             any_failed |= arm_failed
