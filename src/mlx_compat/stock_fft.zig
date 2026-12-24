@@ -1926,9 +1926,7 @@ fn sliceGpuView(src: *LogicalBox, starts: []const i32, slice_shape: []const i32,
     const data_size_i64 = (high_idx - low_idx) + 1;
     if (data_size_i64 < 0) return ext.Error.InvalidShape;
     const data_size: usize = @intCast(data_size_i64);
-    const byte_delta: usize = if (elem_off >= 0)
-        std.math.mul(usize, @intCast(elem_off), sm.byteSize()) catch return ext.Error.InvalidShape
-    else
+    const byte_delta = std.math.cast(isize, @as(i128, elem_off) * @as(i128, sm.byteSize())) orelse
         return ext.Error.InvalidShape;
 
     var shp: [MAX_DIMS]i32 = @splat(0);
