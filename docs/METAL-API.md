@@ -1,6 +1,6 @@
 # Metal API scope after the Qwen4 port
 
-**Status:** scope page for quicksilver-ai/quicksilver main, checked against 0014d114 on 2026-12-21 (the ABI check link checked against b1cdfb51). We checked the symbol tables, the CI job sentence and the first-use links against cbcb65dc on 2026-12-22. We checked the native verification paragraph against the same commit, except its sentence on earlier local logs.
+**Status:** scope page for quicksilver-ai/quicksilver main, checked against 0014d114 on 2026-12-21 (the ABI check link checked against b1cdfb51). We checked the symbol tables, the CI job sentence and the first-use links against cbcb65dc on 2026-12-22. We checked the native verification paragraph against the same commit, except its sentence on earlier local logs. We checked the CI job sentence again against 45e44b56 on 2026-12-24.
 
 **Release decision:** protect the Qwen4 path and keep the current native API stable. Add new inference operations when a model or application needs them. Inference needs no additional package or runtime dependency. The [Metal backend policy](QWEN4-PORT.md#metal-backend-policy) owns the fallback rule.
 
@@ -15,7 +15,7 @@
 | [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) (owner) | Scope, signatures, tests and parity kind for each upstream name, plus a copy of the export status | [check-mlx-abi.sh](../scripts/check-mlx-abi.sh) fails when its export column differs from the exports, and [check-coverage-tsv.py](../scripts/abi/check-coverage-tsv.py) checks `parity_kind` against `parity.py`'s in-memory inventory. |
 | On-demand per-symbol test map (`python3 scripts/abi/parity.py --print`) | The test sources and parity cases for each export, computed from `exports.zig`, `scripts/abi/cases/*.tsv`, and the C test sources (not committed) | `parity.py --check` checks the map in memory and fails on any export with no test call or coverage drop. |
 
-CI runs these checks in the `macos-gpu` job ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when it runs).
+CI runs these checks in the `macos-ci` job ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when it runs).
 
 ## Scope actions
 
