@@ -1570,6 +1570,112 @@ pub const FileLock = struct {
     }
 };
 
+/// Opens single-component lock file `name` under `dir_fd` with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`.
+/// - `create_rw = true`: opens or creates (`0o600`) read-write for writers.
+/// - `create_rw = false`: opens read-only without creating (ROFS-safe); returns `null` if absent.
+/// Fails closed with `Error.IsSymlink` / `Error.NotRegular` on non-regular entries.
+pub fn openLockFileAt(allocator: Allocator, dir_fd: Fd, name: []const u8, create_rw: bool) Error!?Fd {
+    if (!isSafePathComponent(name)) return Error.PathEscape;
+    const name_z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(name_z);
+    const fd = if (create_rw)
+        std.posix.openatZ(dir_fd, name_z.ptr, .{
+            .ACCMODE = .RDWR,
+            .CREAT = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+            .NONBLOCK = true,
+        }, 0o600) catch |err| return mapPosixOpenErr(err)
+    else
+        std.posix.openatZ(dir_fd, name_z.ptr, .{
+            .ACCMODE = .RDONLY,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+            .NONBLOCK = true,
+        }, 0) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return mapPosixOpenErr(err),
+        };
+    errdefer _ = std.c.close(fd);
+
+    const st = try fstatFd(fd);
+    if (st.kind != .file) return Error.NotRegular;
+    return fd;
+}
+
+/// Non-blocking `flock(2)` attempt (`LOCK_NB`). Returns `true` if acquired, `false` if contended.
+pub fn flockTry(fd: Fd, exclusive: bool) Error!bool {
+    const op: c_int = (if (exclusive) LOCK_EX else LOCK_SH) | LOCK_NB;
+    while (true) {
+        const rc = c_sys.flock(fd, op);
+        if (rc == 0) return true;
+        const e = std.posix.errno(rc);
+        if (e == .INTR) continue;
+        if (e == .AGAIN) return false;
+        return mapErrno(e);
+    }
+}
+
+/// Blocking `flock(2)` acquisition (retries `EINTR`).
+pub fn flockBlocking(fd: Fd, exclusive: bool) Error!void {
+    const op: c_int = if (exclusive) LOCK_EX else LOCK_SH;
+    while (true) {
+        const rc = c_sys.flock(fd, op);
+        if (rc == 0) return;
+        const e = std.posix.errno(rc);
+        if (e == .INTR) continue;
+        return mapErrno(e);
+    }
+}
+
+/// Reads the PID line stored in a lock file via `pread` at offset 0.
+/// Returns `"unknown"` if the file is empty, unreadable, or contains non-digits.
+pub fn preadPidLine(fd: Fd, buf: []u8) []const u8 {
+    if (buf.len == 0) return "unknown";
+    const n_rc = std.c.pread(fd, buf.ptr, buf.len, 0);
+    if (n_rc <= 0) return "unknown";
+    const trimmed = std.mem.trim(u8, buf[0..@intCast(n_rc)], " \t\r\n");
+    if (trimmed.len == 0) return "unknown";
+    for (trimmed) |c| {
+        if (!std.ascii.isDigit(c)) return "unknown";
+    }
+    return trimmed;
+}
+
+/// Best-effort diagnostic write of the current process PID into an exclusively locked file.
+pub fn writePidLine(fd: Fd) void {
+    var buf: [32]u8 = undefined;
+    const pid = std.c.getpid();
+    const line = std.fmt.bufPrint(&buf, "{d}\n", .{pid}) catch return;
+    _ = std.c.ftruncate(fd, 0);
+    _ = std.c.pwrite(fd, line.ptr, line.len, 0);
+}
+
+/// Wraps an already-open `Fd` for `std.process.SpawnOptions.inherit_files` without exposing
+/// `std.Io.File` outside `fsopen`.
+pub fn asInheritFile(fd: Fd) std.Io.File {
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
+/// Opens a directory under `dir_fd` according to `policy`, returning `null` if absent (`ENOENT`).
+/// All other errors (including `IsSymlink`, `NotDir`, `PathEscape`, `AccessDenied`) propagate.
+pub fn openDirOptional(allocator: Allocator, dir_fd: Fd, path: []const u8, policy: Policy) Error!?Dir {
+    return openDir(allocator, dir_fd, path, policy) catch |err| switch (err) {
+        Error.NotFound => null,
+        else => return err,
+    };
+}
+
+/// Returns `true` if `name` exists under `dir_fd` (`lstat` / `O_NOFOLLOW`, any file type
+/// including symlinks/FIFOs), `false` if absent (`ENOENT`). Propagates other errors.
+pub fn existsNoFollowAt(allocator: Allocator, dir_fd: Fd, name: []const u8) Error!bool {
+    _ = statNoFollow(allocator, dir_fd, name) catch |err| switch (err) {
+        Error.NotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
 /// Opens (or creates `0o600`) single-component lock file `name` under `dir_fd` with
 /// `O_NOFOLLOW | O_CLOEXEC` and acquires an advisory `flock(2)`.
 /// Returns `null` ONLY for `.try_exclusive` when another holder holds a conflicting lock.

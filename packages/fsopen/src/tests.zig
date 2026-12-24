@@ -1154,3 +1154,39 @@ test "preadExact reads exact offsets, zero-length, and rejects short EOF (#1422)
     try std.testing.expectError(fsopen.Error.Io, fsopen.preadExact(f.fd, 10, &too_long));
     try std.testing.expectError(fsopen.Error.Io, fsopen.preadExact(f.fd, 16, too_long[0..1]));
 }
+
+test "openLockFileAt, flockTry, pid line, openDirOptional, and existsNoFollowAt (#1522)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root_rel);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_rel, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    // Missing dir & missing lock return null without creating anything.
+    try std.testing.expect((try fsopen.openDirOptional(a, root_dir.fd, "missing-dir", .{ .source = .project, .max_bytes = 0 })) == null);
+    try std.testing.expect(!(try fsopen.existsNoFollowAt(a, root_dir.fd, ".lock")));
+    try std.testing.expect((try fsopen.openLockFileAt(a, root_dir.fd, ".lock", false)) == null);
+
+    // Writer creates .lock, acquires LOCK_EX, writes PID; second fd sees contention.
+    const w_fd = (try fsopen.openLockFileAt(a, root_dir.fd, ".lock", true)).?;
+    defer _ = std.c.close(w_fd);
+    try std.testing.expect(try fsopen.existsNoFollowAt(a, root_dir.fd, ".lock"));
+    try std.testing.expect(try fsopen.flockTry(w_fd, true));
+    fsopen.writePidLine(w_fd);
+
+    const r_fd = (try fsopen.openLockFileAt(a, root_dir.fd, ".lock", false)).?;
+    defer _ = std.c.close(r_fd);
+    try std.testing.expect(!(try fsopen.flockTry(r_fd, false)));
+    try std.testing.expect(!(try fsopen.flockTry(r_fd, true)));
+
+    var pid_buf: [32]u8 = undefined;
+    const pid_str = fsopen.preadPidLine(r_fd, &pid_buf);
+    try std.testing.expect(pid_str.len > 0);
+
+    // Symlink at .lock must fail closed with IsSymlink.
+    try fsopen.createSymlinkAtZ(root_dir.fd, ".lock", ".sym-lock");
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.openLockFileAt(a, root_dir.fd, ".sym-lock", false));
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.openLockFileAt(a, root_dir.fd, ".sym-lock", true));
+}

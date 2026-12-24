@@ -399,6 +399,9 @@ pub const Args = struct {
     extra_env: []const ExtraEnvPair = &.{},
     /// Caller-built environment map, permitted ONLY for `.runner_script` / `.runner_argv` (`runner.zig`).
     script_env: ?*const std.process.Environ.Map = null,
+    /// Optional held project lock fd inherited across `exec` ONLY by `.hf_download` (`curl`)
+    /// so an orphaned download after `SIGKILL` continues holding `LOCK_EX` until it exits.
+    inherit_lock_fd: ?fsopen.Fd = null,
     /// Test-only deadline override (ignored in non-test builds).
     test_deadline_ms: ?u64 = null,
     /// Test-only: arm `test_deadline_ms` after the child writes its first stdout byte
@@ -1096,6 +1099,7 @@ fn spawnAndRun(
     return_nonzero_status: bool,
     allow_signal_status: bool,
     isolate_process_group: bool,
+    inherit_lock_fd: ?fsopen.Fd,
     stdout_mode: StdoutMode,
     max_entries: usize,
     deadline_ms: ?u64,
@@ -1110,6 +1114,12 @@ fn spawnAndRun(
     var sig_guard = ChildSignalGuard.install(own_pgid);
     defer sig_guard.restore();
 
+    var inherit_buf = [_]@TypeOf(fsopen.asInheritFile(0)){undefined};
+    const inherit_files = if (inherit_lock_fd) |lfd| blk_if: {
+        inherit_buf[0] = fsopen.asInheritFile(lfd);
+        break :blk_if inherit_buf[0..1];
+    } else inherit_buf[0..0];
+
     var child = std.process.spawn(io, .{
         .argv = argv,
         .environ_map = child_env,
@@ -1117,6 +1127,7 @@ fn spawnAndRun(
         .stdin = if (stdin_data != null) .pipe else if (inherit_stdin) .inherit else .ignore,
         .stdout = if (inherit_stdio) .inherit else .pipe,
         .stderr = if (inherit_stdio) .inherit else .pipe,
+        .inherit_files = inherit_files,
         .pgid = if (own_pgid) 0 else null,
     }) catch |err| switch (err) {
         error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.InvalidExe, error.IsDir, error.NotDir => return Error.ToolNotFound,
@@ -1705,6 +1716,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         return_nonzero,
         purpose == .runner_script or purpose == .runner_argv,
         spec.isolate_process_group,
+        if (purpose == .hf_download) args.inherit_lock_fd else null,
         effective_stdout_mode,
         effective_max_entries,
         deadline_ms,
@@ -1741,6 +1753,7 @@ test "error-path: spawnAndRun" {
             true,
             false,
             false,
+            null,
             .{ .bytes = 1024 },
             0,
             10_000,
@@ -1767,6 +1780,7 @@ test "error-path: spawnAndRun" {
                 true,
                 false,
                 false,
+                null,
                 .{ .bytes = 1024 },
                 0,
                 10_000,

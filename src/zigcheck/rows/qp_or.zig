@@ -18,13 +18,6 @@ pub const rows = [_]Row{
                 .remover = "none: idempotent cleanup delete",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "hasPendingRecovery" },
-                .name = "NotFound",
-                .count = 1,
-                .reason = "history dir absence (NotFound) means no pending recovery; all other errors return true to trigger recovery",
-                .remover = "none: recovery presence check owner",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "mapDirOpenErr" },
                 .name = "NotDir",
                 .count = 1,
@@ -691,25 +684,18 @@ pub const rows = [_]Row{
                 .remover = "none: recovery fail-closed unknown sentinel",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "hasPendingRecovery" },
-                .name = "catch",
-                .count = 1,
-                .reason = "returns true on any non-NotFound stat error so recovery runs and fails closed",
-                .remover = "none: fail-closed recovery trigger",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "hasPendingRecovery" },
-                .name = "switch_arm",
-                .count = 2,
-                .reason = "returns false only on NotFound and true on all other errors so recovery fails closed",
-                .remover = "none: fail-closed recovery trigger",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "openCommon" },
                 .name = "else_err",
                 .count = 2,
                 .reason = "records fsopen refusal error into FileRead.refused for typed caller inspection",
                 .remover = "none: Generation/ScanView three-way result owner",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/project_lock.zig", .decl = "readScoped" },
+                .name = "else_err",
+                .count = 1,
+                .reason = "single owner of unlocked mid-read lock-appeared retry: discards torn unlocked read error and retries once under LOCK_SH",
+                .remover = "none: project_lock readScoped retry owner",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "recoverTransaction" },

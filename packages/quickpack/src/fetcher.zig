@@ -316,6 +316,7 @@ fn downloadHfFileResumable(
     expected_size: ?u64,
     max_filesize: ?u64,
     tool_env: tools.EnvLookup,
+    lock_fd: ?fsopen.Fd,
 ) FetchError!void {
     const rel_part = try std.fmt.allocPrint(allocator, "{s}.part", .{rel_dest});
     defer allocator.free(rel_part);
@@ -342,6 +343,7 @@ fn downloadHfFileResumable(
             .max_filesize = max_filesize,
             .resume_partial = false,
             .env_lookup = tool_env,
+            .inherit_lock_fd = lock_fd,
         });
         try renameRelAt(allocator, partial_dir_fd, rel_part, rel_dest);
         return;
@@ -390,6 +392,7 @@ fn downloadHfFileResumable(
             .resume_partial = true,
             .out_status = &resume_status,
             .env_lookup = tool_env,
+            .inherit_lock_fd = lock_fd,
         });
         const resume_ok = switch (resume_status) {
             .exited => |code| code == 0,
@@ -406,6 +409,7 @@ fn downloadHfFileResumable(
                 .max_filesize = max_filesize,
                 .resume_partial = false,
                 .env_lookup = tool_env,
+                .inherit_lock_fd = lock_fd,
             });
         }
     } else {
@@ -415,6 +419,7 @@ fn downloadHfFileResumable(
             .max_filesize = max_filesize,
             .resume_partial = false,
             .env_lookup = tool_env,
+            .inherit_lock_fd = lock_fd,
         });
     }
 
@@ -429,6 +434,7 @@ fn downloadHfFileResumable(
                 .max_filesize = max_filesize,
                 .resume_partial = false,
                 .env_lookup = tool_env,
+                .inherit_lock_fd = lock_fd,
             });
             const got_retry = try sha256File(allocator, part_path);
             if (!std.ascii.eqlIgnoreCase(exp, &got_retry)) {
@@ -790,6 +796,8 @@ pub const InstallOptions = struct {
     /// Persistent root directory for resumable Hugging Face partial downloads outside transaction slots.
     /// Set to `HF_PARTIAL_ROOT` by `installTransactional`; standalone callers default to `<store_root>/.partial`.
     hf_partial_dir: ?[]const u8 = null,
+    /// Optional held project lock fd inherited by `.hf_download` (`curl`) children (#1522).
+    lock_fd: ?fsopen.Fd = null,
     /// Override `.quickpack` store root directory (defaults to `manifest.STORE_DIR`).
     store_root: []const u8 = manifest.STORE_DIR,
     /// Whether to execute resolved `build:` commands during install (`false` = fetch/scan/adapt only).
@@ -3424,12 +3432,12 @@ pub fn installDepWithOptions(
                         const spath = pf.source_path orelse pf.dest;
                         const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, sr, srev, spath });
                         defer allocator.free(dl_url);
-                        try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, null, HF_EXTRA_FILE_MAX_BYTES, options.tool_env);
+                        try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, null, HF_EXTRA_FILE_MAX_BYTES, options.tool_env, options.lock_fd);
                     } else {
                         const entry = tree_map.get(pf.dest).?;
                         const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, entry.fpath });
                         defer allocator.free(dl_url);
-                        try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, entry.max_filesize, entry.max_filesize, options.tool_env);
+                        try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, entry.max_filesize, entry.max_filesize, options.tool_env, options.lock_fd);
                     }
                 }
             } else {
@@ -3471,7 +3479,7 @@ pub fn installDepWithOptions(
                     const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, info.fpath });
                     defer allocator.free(dl_url);
 
-                    try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, rel_dest, dl_url, info.lfs_oid, info.max_filesize, info.max_filesize, options.tool_env);
+                    try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, rel_dest, dl_url, info.lfs_oid, info.max_filesize, info.max_filesize, options.tool_env, options.lock_fd);
                 }
                 if (matched_files == 0) {
                     return if (dep.subdir != null) FetchError.SubdirNotFound else FetchError.IoFailed;
@@ -5223,6 +5231,7 @@ const GraphResolver = struct {
                     .expected_fingerprint = self.options.expected_fingerprint,
                     .hf_api_base = self.options.hf_api_base,
                     .hf_partial_dir = self.options.hf_partial_dir,
+                    .lock_fd = self.options.lock_fd,
                     .store_root = cache_root,
                     .run_builds = false,
                     .enforce_approval = self.options.enforce_approval,
@@ -5307,6 +5316,7 @@ const GraphResolver = struct {
                     .expected_fingerprint = self.options.expected_fingerprint,
                     .hf_api_base = self.options.hf_api_base,
                     .hf_partial_dir = self.options.hf_partial_dir,
+                    .lock_fd = self.options.lock_fd,
                     .store_root = self.options.store_root,
                     .run_builds = self.options.run_builds,
                     .explicit_allow_builds = self.options.explicit_allow_builds,
@@ -6743,14 +6753,26 @@ fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
 
 // The lock inside the directory is authoritative during publication. The
 // project lock is a regular file so it remains portable through source control.
-/// Opens the project generation: recovers any interrupted transaction first,
-/// then reads `quickpack.lock` and `quickpack.yaml` bytes.
-pub fn openGeneration(a: Allocator, io: std.Io) !activation.Generation {
-    return activation.Generation.open(a, io, pkg_journal_cfg);
+/// Opens the project generation for writing: acquires exclusive `LOCK_EX` on
+/// `.qpk-history/.lock`, runs crash recovery if pending, then reads lock & manifest.
+pub fn openGenerationWrite(a: Allocator, io: std.Io) !activation.Generation {
+    return activation.Generation.openWrite(a, io, pkg_journal_cfg);
 }
 
-/// Opens a read-only `ScanView` for `qpk scan` (runs crash recovery first, refuses
-/// bad history, preserves a refused live store for HIGH finding reporting).
+/// Opens the project generation read-only: acquires shared `LOCK_SH` on
+/// `.qpk-history/.lock` (when present, ROFS-safe), NEVER runs recovery (returns
+/// `RecoveryRequired` if pending/journal exists), then reads lock & manifest.
+pub fn openGenerationRead(a: Allocator, io: std.Io) !activation.Generation {
+    return activation.Generation.openRead(a, io, pkg_journal_cfg);
+}
+
+/// Recovers any interrupted project transaction under exclusive `LOCK_EX` (`qpk recover`).
+pub fn recoverProject(a: Allocator, io: std.Io) !bool {
+    return activation.Generation.recover(a, io, pkg_journal_cfg);
+}
+
+/// Opens a read-only `ScanView` for `qpk scan` (acquires `LOCK_SH` when present,
+/// NEVER runs recovery, preserves a refused live store for HIGH finding reporting).
 pub fn openScanView(a: Allocator, io: std.Io) !activation.ScanView {
     return activation.Generation.openScanView(a, io, pkg_journal_cfg);
 }
@@ -7763,7 +7785,7 @@ pub fn installTransactional(
     endpoint: []const u8,
     options: InstallOptions,
 ) !usize {
-    var owned_gen: ?activation.Generation = if (options.gen == null) try openGeneration(allocator, io) else null;
+    var owned_gen: ?activation.Generation = if (options.gen == null) try openGenerationWrite(allocator, io) else null;
     defer if (owned_gen) |*og| og.deinit();
     const gen: *activation.Generation = options.gen orelse &owned_gen.?;
 
@@ -7914,6 +7936,7 @@ pub fn installTransactional(
     var opts = options;
     opts.store_root = stage;
     opts.hf_partial_dir = HF_PARTIAL_ROOT;
+    opts.lock_fd = gen.lockFd();
     opts.enforce_approval = true;
     opts.target_triple = triple;
     opts.section_key = options.section_key orelse options.expected_section_key orelse section_key;
@@ -8212,7 +8235,7 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    var gen = try openGeneration(a, io);
+    var gen = try openGenerationWrite(a, io);
     defer gen.deinit();
     var opened_live = try store.Store.open(a, ".", .live);
     defer opened_live.deinit(a);
@@ -8551,7 +8574,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
         try tmp.dir.createDirPath(io, ".qpk-history/qpk-stage-empty/store");
         try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-stage-empty/store/.qpk-lock", .data = empty_lock_bytes });
         {
-            var g = try openGeneration(a, io);
+            var g = try openGenerationWrite(a, io);
             defer g.deinit();
             const res = g.publishWithHooks(
                 ".qpk-history/qpk-stage-empty/store",
@@ -8561,7 +8584,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
             try std.testing.expectEqual(error.InjectedCrash, res.err.?);
         }
         // Empty live store + zero-entry lock is valid -> recovery commits it.
-        var gen_ok = try openGeneration(a, io);
+        var gen_ok = try openGenerationWrite(a, io);
         defer gen_ok.deinit();
         const committed_lock = (try gen_ok.lock()).?;
         try std.testing.expectEqualStrings(empty_lock_bytes, committed_lock);
@@ -8579,7 +8602,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
         try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-stage-forged/store/libs/pkg_a/f.txt", .data = "ok\n" });
         try tmp.dir.writeFile(io, .{ .sub_path = ".qpk-history/qpk-stage-forged/store/.qpk-lock", .data = empty_lock_bytes });
         {
-            var g = try openGeneration(a, io);
+            var g = try openGenerationWrite(a, io);
             defer g.deinit();
             const res = g.publishWithHooks(
                 ".qpk-history/qpk-stage-forged/store",
@@ -8588,7 +8611,7 @@ test "#953 R1/R2: recovery (openGeneration) and rollback enforce section-exact s
             );
             try std.testing.expectEqual(error.InjectedCrash, res.err.?);
         }
-        var gen_rb = try openGeneration(a, io);
+        var gen_rb = try openGenerationWrite(a, io);
         defer gen_rb.deinit();
         const rolled_back_lock = (try gen_rb.lock()).?;
         try std.testing.expectEqualStrings(pkg_lock_bytes, rolled_back_lock);
@@ -9889,7 +9912,7 @@ test "error-path: computeHfPartialKey, regularFileSizeAt, unlinkFileIfExistsAt, 
             try renameRelAt(a, p_fd, "sub/tmp_a", "sub/tmp_b");
             try unlinkFileIfExistsAt(a, p_fd, "sub/tmp_b");
             try sweepStaleHfPartialsForRepo(a, pp_rel, rtag);
-            try downloadHfFileResumable(a, io_in, "demo", p_rel, p_fd, "sub/config.json", "http://127.0.0.1:1/unused", sha, payload.len, payload.len, .{});
+            try downloadHfFileResumable(a, io_in, "demo", p_rel, p_fd, "sub/config.json", "http://127.0.0.1:1/unused", sha, payload.len, payload.len, .{}, null);
         }
     }.runCheck, .{ io, tmp.dir, partial_parent_rel, partial_rel, partial_dir_handle.fd, &repo_tag, &payload_sha, &files, &pinned });
     try std.testing.expect(runs >= 2);
@@ -10132,4 +10155,34 @@ test "GraphResolver: Bug 4 companion — SemVer range edge whose group tier (a) 
     try std.testing.expect(resolver.walks_run >= 2);
     const picked = out_lock.findEntry("pkg_c") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(c1, picked.commit.?);
+}
+
+test "error-path: openGenerationWrite, openGenerationRead, recoverProject" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prev_cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(prev_cwd);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+    try fsopen.changeDirPath(gpa, tmp_abs);
+    defer fsopen.changeDirPath(gpa, prev_cwd) catch {};
+
+    const runs = try qsgate.run(struct {
+        fn runAll(a: Allocator, io_h: std.Io) !void {
+            {
+                var gw = try openGenerationWrite(a, io_h);
+                gw.deinit();
+            }
+            {
+                var gr = try openGenerationRead(a, io_h);
+                gr.deinit();
+            }
+            _ = try recoverProject(a, io_h);
+        }
+    }.runAll, .{io});
+    try std.testing.expect(runs >= 2);
 }
