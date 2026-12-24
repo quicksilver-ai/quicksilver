@@ -997,6 +997,9 @@ pub const DiagContext = struct {
     route: diag.Route = .completions,
     stream: bool = false,
     t_start_ns: i128 = 0,
+    t_start_wall_ns: ?i128 = null,
+    t_after_body_wall_ns: ?i128 = null,
+    timing: ?diag.RequestTiming = null,
     clock: diag.Clock = diag.Clock.monotonic(),
     footprint: diag.FootprintReader = diag.FootprintReader.system(),
     sink: ?*diag.LogSink = null,
@@ -1027,6 +1030,8 @@ pub const ActiveGeneration = struct {
     lp_ring: ?*stream_bridge.SpscLogprobRing(stream_bridge.RING_CAPACITY),
     prompt_len: u32,
     diag_ctx: DiagContext = .{},
+    t_after_submit_wall_ns: ?i128 = null,
+    t_first_wall_ns: ?i128 = null,
     t_first_ns: ?i128 = null,
     t_last_ns: ?i128 = null,
     completion_tokens: u32 = 0,
@@ -1124,12 +1129,19 @@ pub const ActiveGeneration = struct {
             };
         }
 
+        const t_before_submit_wall_ns = std.Io.Clock.awake.now(io).nanoseconds;
         const submit_verdict = host.submit(req_id, &qe_req, bridge.sink());
+        const t_after_submit_wall_ns = std.Io.Clock.awake.now(io).nanoseconds;
         if (!submit_verdict.isOk()) {
             if (tracker) |t| t.unregister(req_id);
             gpa.destroy(bridge);
             if (lp_ring_opt) |r| gpa.destroy(r);
             return .{ .err = mapVerdictError(submit_verdict) };
+        }
+
+        var final_diag = diag_ctx;
+        if (final_diag.timing) |*tm| {
+            tm.submit_ms = diag.elapsedMsNs(t_before_submit_wall_ns, t_after_submit_wall_ns);
         }
 
         return .{ .ok = .{
@@ -1141,13 +1153,17 @@ pub const ActiveGeneration = struct {
             .bridge = bridge,
             .lp_ring = lp_ring_opt,
             .prompt_len = prompt_len,
-            .diag_ctx = diag_ctx,
+            .diag_ctx = final_diag,
+            .t_after_submit_wall_ns = t_after_submit_wall_ns,
         } };
     }
 
     pub fn recordToken(self: *ActiveGeneration) void {
         const now = self.diag_ctx.clock.nowNs(self.io);
-        if (self.t_first_ns == null) self.t_first_ns = now;
+        if (self.t_first_ns == null) {
+            self.t_first_ns = now;
+            self.t_first_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+        }
         self.t_last_ns = now;
         self.completion_tokens += 1;
     }
@@ -1168,6 +1184,14 @@ pub const ActiveGeneration = struct {
     pub fn snapshotRecord(self: *const ActiveGeneration, t_end_ns: i128, peak_bytes: ?u64) diag.RequestRecord {
         const term = self.final_terminal orelse stream_bridge.TerminalState{};
         const pt = if (term.prompt_tokens > 0) term.prompt_tokens else self.prompt_len;
+        var timing_opt = self.diag_ctx.timing;
+        if (timing_opt) |*tm| {
+            if (self.t_first_wall_ns) |tfw| {
+                if (self.t_after_submit_wall_ns) |tsw| {
+                    tm.engine_ttft_ms = diag.elapsedMsNs(tsw, tfw);
+                }
+            }
+        }
         return .{
             .id = self.req_id,
             .route = self.diag_ctx.route,
@@ -1182,6 +1206,7 @@ pub const ActiveGeneration = struct {
             .t_end_ns = t_end_ns,
             .stats = term.stats,
             .peak_bytes = peak_bytes,
+            .timing = timing_opt,
         };
     }
 
@@ -1558,6 +1583,7 @@ pub fn handleCompletions(
     tracker: ?InflightTracker,
     diag_ctx: DiagContext,
 ) void {
+    const t_parse_start = std.Io.Clock.awake.now(io).nanoseconds;
     const parsed_res = parseCompletionRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
         respondError(req, arena, .{
             .status = .internal_server_error,
@@ -1566,6 +1592,7 @@ pub fn handleCompletions(
         });
         return;
     };
+    const t_after_parse = std.Io.Clock.awake.now(io).nanoseconds;
     const comp_req = switch (parsed_res) {
         .ok => |r| r,
         .err => |e| {
@@ -1606,6 +1633,7 @@ pub fn handleCompletions(
         }
         return;
     };
+    const t_after_tok = std.Io.Clock.awake.now(io).nanoseconds;
 
     if (prompt_tokens.len == 0) {
         respondError(req, arena, .{
@@ -1639,6 +1667,15 @@ pub fn handleCompletions(
     var req_diag = diag_ctx;
     req_diag.route = .completions;
     req_diag.stream = comp_req.stream;
+    req_diag.timing = .{
+        .body_ms = if (diag_ctx.t_start_wall_ns) |tsw|
+            (if (diag_ctx.t_after_body_wall_ns) |tbw| diag.elapsedMsNs(tsw, tbw) else 0.0)
+        else
+            0.0,
+        .parse_ms = diag.elapsedMsNs(t_parse_start, t_after_parse),
+        .template_ms = 0.0,
+        .tok_ms = diag.elapsedMsNs(t_after_parse, t_after_tok),
+    };
     var gen = switch (ActiveGeneration.start(
         io,
         gpa,
