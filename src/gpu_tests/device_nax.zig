@@ -982,7 +982,8 @@ test "gpu: D09 (#302) Apple M1-M4 never report supportsNax()" {
     try std.testing.expectEqual(expected_api, ctx.dev.info.api_version);
     try std.testing.expectEqual(qs.capability.metalLanguageVersion(obs_dev), ctx.dev.info.api_version);
 
-    const expected_nax = qs.capability.naxEligible(obs_dev);
+    const hidden = qs.backend.metal.naxHiddenForTest() orelse return error.InvalidEnvValue;
+    const expected_nax = !hidden and qs.capability.naxEligible(obs_dev);
     try std.testing.expectEqual(expected_nax, ctx.dev.info.supportsNax());
 
     if (qs.capability.appleFamily(obs_dev) < 10) {
