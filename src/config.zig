@@ -51,6 +51,7 @@ pub const Snapshot = struct {
     mlx_enable_tf32: bool,
     mlx_disable_compile: bool,
     kv_trace: bool,
+    kv_exact: bool,
 };
 
 /// Single load-once state machine wrapping `qsenv.Memo(.libquicksilver)` plus the validated
@@ -113,6 +114,7 @@ pub const Memo = struct {
             .mlx_enable_tf32 = cfg.get(.mlx_enable_tf32),
             .mlx_disable_compile = cfg.get(.mlx_disable_compile),
             .kv_trace = cfg.get(.kv_trace),
+            .kv_exact = cfg.get(.kv_exact),
         };
     }
 

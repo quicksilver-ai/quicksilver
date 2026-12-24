@@ -3692,6 +3692,21 @@ test "gpu: #1514 KV caches get page-exact buffers through start, growth, leave, 
         try H.exact(3 * 8 * 2304 * 128, start.kv_bytes);
     }
 
+    // A copy of the filled prefix or of one head is a temporary.
+    for ([_][4]c_int{ .{ 3, 8, 2050, 128 }, .{ 3, 1, 2304, 128 } }) |stop| {
+        var part = m.mlx_array_new();
+        defer _ = m.mlx_array_free(part);
+        try ok(@as(c_int, 0), m.mlx_slice(&part, k, &[_]c_int{ 0, 0, 0, 0 }, 4, &stop, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        var flat = m.mlx_array_new();
+        defer _ = m.mlx_array_free(flat);
+        try ok(@as(c_int, 0), m.mlx_contiguous(&flat, part, false, s));
+        var copy = m.mlx_array_new();
+        defer _ = m.mlx_array_free(copy);
+        try ok(@as(c_int, 0), m.mlx_copy(&copy, part, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(flat));
+        try H.exact(3 * 8 * 2304 * 128, start.kv_bytes);
+    }
+
     // `rows`: one of three requests leaves, while a write still waits because another handle holds the cache.
     {
         var held = m.mlx_array_new();

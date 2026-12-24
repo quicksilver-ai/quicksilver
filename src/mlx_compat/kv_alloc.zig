@@ -7,10 +7,11 @@
 //!   is merged from several requests.
 //! - `grow`: a concatenate whose last input is such a zero fill (`concatenate([keys, zeros])`), or whose input is KV.
 //! - `rows`: whole rows of a KV array are picked (`keys[batch_indices]`), when requests leave a batch.
-//! - `pad`, `copy`: a KV array is padded, or copied before a write.
+//! - `pad`, `copy`: a whole KV array is padded, or copied before a write. A copy of a part of one is a temporary.
 //!
 //! An operation that matches a rule opens a scope; the one place that allocates outputs asks the scope. Results under
-//! `MIN_BYTES` stay in the pool. A wrong match changes no value: it only costs an allocation where the pool could reuse one.
+//! `MIN_BYTES` stay in the pool. A wrong match changes no value, but it takes new pages each time
+//! it happens, where the pool could reuse a buffer. `QUICKSILVER_KV_EXACT=0` turns the rules off.
 
 const std = @import("std");
 const types = @import("../types.zig");

@@ -5084,7 +5084,7 @@ pub fn kvAllocStats() KvAllocStats {
 
 /// A page-exact buffer for an output that a KV rule matched, or null when it is small enough for the pool.
 fn acquireKvOutput(rt: *Runtime, rule: kv_alloc.Rule, dims: []const i32, dt: ext.DType, need_bytes: usize) ext.Error!?root.pool.PooledBuf {
-    if (need_bytes < kv_alloc.MIN_BYTES) return null;
+    if (need_bytes < kv_alloc.MIN_BYTES or !rt.ctx.dev.env.kv_exact) return null;
     const pb = try rt.pool.acquireExact(need_bytes, .idle);
     const class = if (root.pool.sizeClassFor(need_bytes)) |c| root.pool.CLASS_SIZES[c] else need_bytes;
     kv_alloc.note(rule, dims, dt, need_bytes, pb.capacity, class, rt.ctx.dev.env.kv_trace);
@@ -5104,6 +5104,12 @@ fn isKvBox(box: *ArrayBox) bool {
     };
 }
 
+/// True when `box` shows every element of its KV buffer. A copy of a part, such as one head or the filled prefix, is a
+/// temporary that can come at every step, so it stays in the pool.
+fn isWholeKvBox(box: *ArrayBox) bool {
+    return readsKvBox(box) and box.meta().elemCount() * box.meta().dtype.byteSize() == box.rootBox().meta().nbytes();
+}
+
 /// `isKvBox` for an operation about to read `box`. A cache with writes that still wait has no buffer yet, so they run first.
 fn readsKvBox(box: *ArrayBox) bool {
     if (box.mat_state.load(.acquire) != 0) {
@@ -5113,11 +5119,18 @@ fn readsKvBox(box: *ArrayBox) bool {
     return isKvBox(box);
 }
 
+/// `copyBoxForWrite` for a slice update, which is how a cache starts and is written.
+fn copyCacheForWrite(src: *ArrayBox) ext.Error!*ArrayBox {
+    const kv_scope = kv_alloc.enter(kvRuleForWrite(src));
+    defer kv_alloc.leave(kv_scope);
+    return copyBoxForWrite(src);
+}
+
 /// A slice update writes into `src`: `born` for a zero fill nobody has read yet, `copy` for a KV array.
 fn kvRuleForWrite(src: *ArrayBox) ?kv_alloc.Rule {
     if (src.lazyFillScalar()) |fill| return if (fill.bits == 0) .born else null;
     if (src.mat_state.load(.acquire) != 0) return null;
-    return if (isKvBox(src)) .copy else null;
+    return if (isWholeKvBox(src)) .copy else null;
 }
 
 fn allocFreshPooledBox(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Error!*ArrayBox {
@@ -13709,7 +13722,7 @@ pub fn mlx_contiguous(res: *mlx_array, a: mlx_array, allow_col_major: bool, s: m
     {
         return mlx_array_set(res, a);
     }
-    const kv_scope = kv_alloc.enter(if (src.asDevice("contiguous")) |dev| (if (readsKvBox(dev)) .copy else null) else null);
+    const kv_scope = kv_alloc.enter(if (src.asDevice("contiguous")) |dev| (if (isWholeKvBox(dev)) .copy else null) else null);
     defer kv_alloc.leave(kv_scope);
     const out = copyLogicalContiguous(src) catch |err_val| return failOpErr("mlx_contiguous", err_val, &.{a});
     assignLogicalResult(res, out);
@@ -13734,7 +13747,7 @@ pub fn mlx_copy(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
         return 0;
     }
     const dev = src.asDevice("copy") orelse return failDeviceBox("mlx_copy", src.toArray());
-    const kv_scope = kv_alloc.enter(if (readsKvBox(dev)) .copy else null);
+    const kv_scope = kv_alloc.enter(if (isWholeKvBox(dev)) .copy else null);
     defer kv_alloc.leave(kv_scope);
     const out = copyBoxStock(dev, dev.meta().dtype, false) catch |err_val| return failOpErr("mlx_copy", err_val, &.{a});
     assignResult(res, out);
@@ -13988,9 +14001,7 @@ pub fn mlx_slice_update(
         return 0;
     }
 
-    const kv_scope = kv_alloc.enter(kvRuleForWrite(src));
-    defer kv_alloc.leave(kv_scope);
-    const out = copyBoxForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
+    const out = copyCacheForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
     defer out.release();
 
     // Stock MLX SliceUpdate::eval_gpu (`indexing.cpp:740-757`): prepare_slice + copy_gpu_inplace(GeneralGeneral).
@@ -14783,9 +14794,7 @@ fn materializeSliceUpdate(u: *const LazySliceUpdate) ext.Error!*ArrayBox {
         };
         box.retain();
     } else {
-        const kv_scope = kv_alloc.enter(kvRuleForWrite(u.src));
-        defer kv_alloc.leave(kv_scope);
-        box = try copyBoxForWrite(u.src);
+        box = try copyCacheForWrite(u.src);
         errdefer box.release();
         try applySliceUpdate(box, first, nd);
     }
@@ -16906,7 +16915,7 @@ pub fn mlx_pad(
         return padComplex64(res, src_lb, mode_id, out_dims[0..nd], low_arr[0..nd], pad_value, s);
     }
     const src = src_lb.asDevice("pad") orelse return failDeviceBox("mlx_pad", a);
-    const kv_scope = kv_alloc.enter(if (readsKvBox(src)) .pad else null);
+    const kv_scope = kv_alloc.enter(if (isWholeKvBox(src)) .pad else null);
     defer kv_alloc.leave(kv_scope);
 
     var pad_src_dt: ext.DType = src.meta().dtype;
