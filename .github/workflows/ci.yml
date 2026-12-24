@@ -183,6 +183,8 @@ jobs:
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
+          scripts/ci/run-test --isolated scripts/ci/test-check-compat-suites.py -v
+          scripts/ci/run-test scripts/ci/check-compat-suites.py --check-static
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           python3 scripts/abi/gen_layout_cases.py --check
@@ -835,6 +837,8 @@ jobs:
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
+          scripts/ci/run-test --isolated scripts/ci/test-check-compat-suites.py -v
+          scripts/ci/run-test scripts/ci/check-compat-suites.py --check-static
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           python3 scripts/abi/gen_layout_cases.py --check

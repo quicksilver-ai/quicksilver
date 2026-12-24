@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: Apache-2.0
+# Tests of MLX 0.33.0's own Python tests that ask for something Quicksilver does not offer or does differently on purpose.
+# They may pass or fail. A test with wrong values never belongs here.
+test_id	reason
+test_array.py::TestArray::test_buffer_protocol_eval_error	checks that MLX is lazy or has a CPU backend
+test_array.py::TestArray::test_from_dlpack_torch_mps_copy_false_shares_updates	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_from_dlpack_torch_mps_copy_none_one_way_updates	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_from_dlpack_torch_mps_copy_true_copies	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_indexing_grad	gradients, vmap and distributed calls are not supported
+test_array.py::TestArray::test_mlx_dlpack_export_torch_update_writes_mlx_buffer	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_mlx_dlpack_exports_mps_tensor_to_torch	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_mlx_dlpack_exports_mps_tensor_to_torch_tensor	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_array_copies_dlpack_input	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_array_operand	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_asarray_copy_true_copies_dlpack_input	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_dlpack_bfloat16	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_dlpack_broadcast_stride	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_dlpack_data_offset	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_dlpack_different_dtype_argument_copies	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_dlpack_import	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_dlpack_matching_dtype_argument_shares_updates	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_dlpack_stepped_view	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_dlpack_strided_view	shares a Metal buffer with torch through DLPack
+test_array.py::TestArray::test_torch_mps_dlpack_zero_copy_one_way_updates	shares a Metal buffer with torch through DLPack
+test_array.py::TestVersion::test_version	reads the version text, which ends in +quicksilver here
+test_autograd.py::TestAutograd::test_autograd_types	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_auxiliary_values	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_captured	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_checkpoint_recurrence_memory	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_complex_abs_grad	a gradient test that stops earlier on another call
+test_autograd.py::TestAutograd::test_complex_exp_vjp	a gradient test that stops earlier on another call
+test_autograd.py::TestAutograd::test_complex_log_vjp	a gradient test that stops earlier on another call
+test_autograd.py::TestAutograd::test_complex_power_vjps	a gradient test that stops earlier on another call
+test_autograd.py::TestAutograd::test_complex_prod_vjp	a gradient test that stops earlier on another call
+test_autograd.py::TestAutograd::test_complex_unary_vjps	a gradient test that stops earlier on another call
+test_autograd.py::TestAutograd::test_complex_vjps	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_concatenate_vjps	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_conv_second_order_grad_with_padding	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_cummax_cummin_grad_vs_torch	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_cummax_grad	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_cummin_grad	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_cumprod_grad	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_custom_function	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_divmod_grads	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_eval_in_grad	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_flatten_unflatten_vjps	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_grad	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_grad_ids_pre_post	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_grad_kwargs	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_grad_scalars	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_grad_trees	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_grad_with_copies	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_grad_with_inplace_update	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_index_vjp_requires_stop_gradient	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_jvp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_jvp_comparison_tangent_dtype	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_jvp_through_bitwise_ops	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_jvp_with_constant_inputs	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_jvp_with_partly_traced_inputs	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_logcumsumexp_jvp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_logsumexp_grad	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_matmul_jvps	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_pad_value_grad	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_power_grad	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_put_along_axis_grads	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_reduce_jvp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_scatter_add_vjp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_scatter_max_vjp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_scatter_min_vjp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_scatter_vjp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_second_order_permutation_ops	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_slice_grads	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_slice_grads_single_element	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_slice_update_add_vjp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_slice_update_max_vjp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_slice_update_min_vjp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_slice_update_multiply_vjp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_sort_grad	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_split_against_slice	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_stop_gradient	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_stop_gradient_computed_indices	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_take_along_axis_complex_vjp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_tanh_second_derivative	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_topk_grad	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_transform_releases_captures	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_update_state	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_vjp	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_vjp_repeated_outputs	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_vjp_types	gradients, vmap and distributed calls are not supported
+test_autograd.py::TestAutograd::test_where_grad_nan_cotangent	gradients, vmap and distributed calls are not supported
+test_blas.py::TestBlas::test_addmm_grad	gradients, vmap and distributed calls are not supported
+test_blas.py::TestBlas::test_block_masked_matmul	takes a gradient on the way to something else
+test_blas.py::TestBlas::test_gather_matmul_grad	gradients, vmap and distributed calls are not supported
+test_blas.py::TestBlas::test_gather_matmul_index_vjp_requires_stop_gradient	gradients, vmap and distributed calls are not supported
+test_blas.py::TestBlas::test_gather_mm_sorted_vjp	gradients, vmap and distributed calls are not supported
+test_compile.py::TestCompile::test_compile_donates_input_buffer	checks that MLX is lazy or has a CPU backend
+test_compile.py::TestCompile::test_compile_fuse_siblings	turns an internal MLX tuning switch that this library does not have
+test_compile.py::TestCompile::test_compile_fuse_siblings_grad	gradients, vmap and distributed calls are not supported
+test_compile.py::TestCompile::test_compile_grad	gradients, vmap and distributed calls are not supported
+test_compile.py::TestCompile::test_compile_output_with_siblings	takes a gradient on the way to something else
+test_compile.py::TestCompile::test_compile_recompute	takes a gradient on the way to something else
+test_compile.py::TestCompile::test_compile_scalar_constant_output	takes a gradient on the way to something else
+test_compile.py::TestCompile::test_compile_shapeless_with_broadcast	takes a gradient on the way to something else
+test_compile.py::TestCompile::test_compile_simplify_masked_outer_merge	our graphs differ from MLX's: graph export is not supported
+test_compile.py::TestCompile::test_compile_two_input_grad	gradients, vmap and distributed calls are not supported
+test_compile.py::TestCompile::test_compile_vjp	gradients, vmap and distributed calls are not supported
+test_compile.py::TestCompile::test_enable_disable	our graphs differ from MLX's: graph export is not supported
+test_compile.py::TestCompile::test_shapeless_compile_unflatten_transforms	gradients, vmap and distributed calls are not supported
+test_compile.py::TestCompile::test_shared_broadcast	our graphs differ from MLX's: graph export is not supported
+test_compile.py::TestCompile::test_transform_over_eval_compiled	gradients, vmap and distributed calls are not supported
+test_compile.py::TestCompile::test_vjp_vjp_compiled	gradients, vmap and distributed calls are not supported
+test_compile.py::TestCompile::test_vmap_compiled	gradients, vmap and distributed calls are not supported
+test_config.py::TestConfig::test_scoped_update	turns an internal MLX tuning switch that this library does not have
+test_config.py::TestConfig::test_update	turns an internal MLX tuning switch that this library does not have
+test_conv.py::TestConv::test_basic_grad_shapes	gradients, vmap and distributed calls are not supported
+test_conv.py::TestConv::test_conv2d_winograd_batch_tiling	turns an internal MLX tuning switch that this library does not have
+test_conv.py::TestConv::test_conv2d_winograd_disable	turns an internal MLX tuning switch that this library does not have
+test_conv.py::TestConv::test_conv_depthwise_c_multiple_of_8	takes a gradient on the way to something else
+test_conv.py::TestConv::test_conv_general_flip_grad	gradients, vmap and distributed calls are not supported
+test_conv.py::TestConv::test_conv_grouped_c_per_group_8	takes a gradient on the way to something else
+test_conv.py::TestConv::test_conv_groups_grad	gradients, vmap and distributed calls are not supported
+test_conv.py::TestConv::test_large_filter_input_grad_bounds	gradients, vmap and distributed calls are not supported
+test_conv.py::TestConv::test_padding_input_grad	gradients, vmap and distributed calls are not supported
+test_conv.py::TestConv::test_torch_conv_1D_grad	gradients, vmap and distributed calls are not supported
+test_conv.py::TestConv::test_torch_conv_2D_grad	gradients, vmap and distributed calls are not supported
+test_conv.py::TestConv::test_torch_conv_3D_grad	gradients, vmap and distributed calls are not supported
+test_conv_transpose.py::TestConvTranspose::test_conv_transpose_unfold_tiling	turns an internal MLX tuning switch that this library does not have
+test_conv_transpose.py::TestConvTranspose::test_torch_conv_transpose_1D_grad	gradients, vmap and distributed calls are not supported
+test_conv_transpose.py::TestConvTranspose::test_torch_conv_transpose_2D_grad	gradients, vmap and distributed calls are not supported
+test_conv_transpose.py::TestConvTranspose::test_torch_conv_transpose_3D_grad	gradients, vmap and distributed calls are not supported
+test_eval.py::TestEval::test_async_eval_error_in_synchronize	checks that MLX is lazy or has a CPU backend
+test_eval.py::TestEval::test_async_eval_in_trace	takes a gradient on the way to something else
+test_eval.py::TestEval::test_donation_for_noops	checks that MLX is lazy or has a CPU backend
+test_eval.py::TestEval::test_empty_outputs	takes a gradient on the way to something else
+test_eval.py::TestEval::test_eval_exception_after_cross_stream_wait	checks that MLX is lazy or has a CPU backend
+test_eval.py::TestEval::test_multi_output_eval_during_transform	gradients, vmap and distributed calls are not supported
+test_eval.py::TestEval::test_retain_graph	takes a gradient on the way to something else
+test_export_import.py::TestExportImport::test_basic_export_import	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_control_flow	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_conv	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_conv_shapeless	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_custom_metal_kernel_with_math_mode	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_custom_metal_kernel_without_evaluation	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_import_custom_kernel	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_import_metadata	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_import_multi_with_constants	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_import_scatter_sum	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_import_shapeless	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_kwarg_ordering	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_matmul_shapeless_batch_and_mid_dim	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_matmul_shapeless_mid_dim	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_quantized_model	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_random_sample	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_scatter_gather	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_searchsorted	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_unflatten_shapeless	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_unique	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_variable_inputs	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_with_callback	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_export_with_kwargs	our graphs differ from MLX's: graph export is not supported
+test_export_import.py::TestExportImport::test_leaks	our graphs differ from MLX's: graph export is not supported
+test_fast.py::TestFast::test_cross_entropy_grad	gradients, vmap and distributed calls are not supported
+test_fast.py::TestFast::test_cross_entropy_grad_non_contiguous	gradients, vmap and distributed calls are not supported
+test_fast.py::TestFast::test_custom_function_metal_kernel_vmap_jvp	gradients, vmap and distributed calls are not supported
+test_fast.py::TestFast::test_fast_transforms	gradients, vmap and distributed calls are not supported
+test_fast.py::TestFast::test_layer_norm_grad	gradients, vmap and distributed calls are not supported
+test_fast.py::TestFast::test_layer_norm_grad_no_bias	gradients, vmap and distributed calls are not supported
+test_fast.py::TestFast::test_layer_norm_grad_no_params	gradients, vmap and distributed calls are not supported
+test_fast.py::TestFast::test_layer_norm_grad_params	gradients, vmap and distributed calls are not supported
+test_fast.py::TestFast::test_layer_norm_grad_shapeless	gradients, vmap and distributed calls are not supported
+test_fast.py::TestFast::test_rms_norm_grad	gradients, vmap and distributed calls are not supported
+test_fast.py::TestFast::test_rms_norm_grad_shapeless	gradients, vmap and distributed calls are not supported
+test_fast.py::TestFast::test_rope_grad	gradients, vmap and distributed calls are not supported
+test_fast_gated_delta.py::TestGatedDelta::test_gated_delta_chunk	turns an internal MLX tuning switch that this library does not have
+test_fast_gated_delta.py::TestGatedDelta::test_gated_delta_masked	needs MLX's lossy int8 path, which is off by default
+test_fast_gated_delta.py::TestGatedDelta::test_gated_delta_sequential	turns an internal MLX tuning switch that this library does not have
+test_fast_gated_delta.py::TestGatedDelta::test_gated_delta_simdgroup	turns an internal MLX tuning switch that this library does not have
+test_fast_gated_delta.py::TestGatedDelta::test_gated_delta_vjp	a gradient test that stops earlier on another call
+test_fast_sdpa.py::TestFastSDPA::test_sdpa_blocks_env_override	turns an internal MLX tuning switch that this library does not have
+test_fast_sdpa.py::TestFastSDPA::test_sdpa_fully_masked_row	takes a gradient on the way to something else
+test_fast_sdpa.py::TestFastSDPA::test_sdpa_grad	gradients, vmap and distributed calls are not supported
+test_fast_sdpa.py::TestFastSDPA::test_sdpa_grad_large_scores	a gradient test that stops earlier on another call
+test_fast_sdpa.py::TestFastSDPA::test_sdpa_grad_sinks_and_nested	gradients, vmap and distributed calls are not supported
+test_fast_sdpa.py::TestFastSDPA::test_sdpa_grad_small_cotangent	a gradient test that stops earlier on another call
+test_fast_sdpa.py::TestFastSDPA::test_sdpa_vector_head_dim_512	needs MLX's lossy int8 path, which is off by default
+test_fft.py::TestFFT::test_fft_grads	gradients, vmap and distributed calls are not supported
+test_fft.py::TestFFT::test_fft_jvp	gradients, vmap and distributed calls are not supported
+test_graph.py::TestGraph::test_to_dot	our graphs differ from MLX's: graph export is not supported
+test_linalg.py::TestLinalg::test_lu_factor_vjp	gradients, vmap and distributed calls are not supported
+test_load.py::TestLoad::test_async_load_npy_read_error_across_streams	checks that MLX is lazy or has a CPU backend
+test_load.py::TestLoad::test_failed_save_gguf_keeps_the_existing_file	saves GGUF files, which is not supported
+test_load.py::TestLoad::test_load_donation	checks that MLX is lazy or has a CPU backend
+test_load.py::TestLoad::test_load_npy_read_error	checks that MLX is lazy or has a CPU backend
+test_load.py::TestLoad::test_non_contiguous	saves GGUF files, which is not supported
+test_load.py::TestLoad::test_save_and_load_gguf	saves GGUF files, which is not supported
+test_load.py::TestLoad::test_save_and_load_gguf_metadata_arrays	saves GGUF files, which is not supported
+test_load.py::TestLoad::test_save_and_load_gguf_metadata_basic	saves GGUF files, which is not supported
+test_load.py::TestLoad::test_save_and_load_gguf_metadata_mixed	saves GGUF files, which is not supported
+test_losses.py::TestLosses::test_cross_entropy	takes a gradient on the way to something else
+test_memory.py::TestMemory::test_array_buffer_size	checks that MLX is lazy or has a CPU backend
+test_nn.py::TestBase::test_grad_of_module	gradients, vmap and distributed calls are not supported
+test_nn.py::TestBase::test_quantized_sharded_linear_construction	takes a gradient on the way to something else
+test_nn.py::TestLayers::test_elu	takes a gradient on the way to something else
+test_nn.py::TestLayers::test_gelu	takes a gradient on the way to something else
+test_ops.py::TestOps::test_bitwise_grad	gradients, vmap and distributed calls are not supported
+test_ops.py::TestOps::test_conjugate	takes a gradient on the way to something else
+test_ops.py::TestOps::test_hadamard_grad_vmap	gradients, vmap and distributed calls are not supported
+test_ops.py::TestOps::test_metal_sort_merge_buffer	turns an internal MLX tuning switch that this library does not have
+test_ops.py::TestOps::test_pad	takes a gradient on the way to something else
+test_ops.py::TestOps::test_searchsorted	takes a gradient on the way to something else
+test_ops.py::TestOps::test_stop_gradient	gradients, vmap and distributed calls are not supported
+test_optimizers.py::TestOptimizers::test_adamw_matches_pytorch	takes a gradient on the way to something else
+test_optimizers.py::TestOptimizers::test_compiled_optimizer	takes a gradient on the way to something else
+test_optimizers.py::TestSchedulers::test_multi_optimizer_with_empty_group	takes a gradient on the way to something else
+test_optimizers.py::TestSchedulers::test_multi_optimizer_with_parameterless_layers	takes a gradient on the way to something else
+test_quantized.py::TestQuantized::test_fp_qmm_non_multiple_of_32_vjp	gradients, vmap and distributed calls are not supported
+test_quantized.py::TestQuantized::test_fp_vjp_scales_throws	gradients, vmap and distributed calls are not supported
+test_quantized.py::TestQuantized::test_gather_matmul_grad	gradients, vmap and distributed calls are not supported
+test_quantized.py::TestQuantized::test_gather_qmm_grad	gradients, vmap and distributed calls are not supported
+test_quantized.py::TestQuantized::test_qmm_int8	needs MLX's lossy int8 path, which is off by default
+test_quantized.py::TestQuantized::test_qmm_jvp	gradients, vmap and distributed calls are not supported
+test_quantized.py::TestQuantized::test_qmm_vjp	gradients, vmap and distributed calls are not supported
+test_quantized.py::TestQuantized::test_vjp_scales_biases	gradients, vmap and distributed calls are not supported
+test_threads.py::TestThreads::test_concurrent_transforms	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_basics	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_binary	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_broadcast_axes_vmap	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_mismatch_input_sizes	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_signbit	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_tree	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_unary	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_argreduce	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_argsort	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_concatenate	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_const_func	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_conv	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_divmod	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_flatten	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_gather	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_indexing	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_inverse	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_masked_scatter	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_matmul	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_mean	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_pad	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_partition	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_put_along_axis	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_reduce	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_scatter	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_scatter_higher_rank	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_slice_update	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_sort	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_split_vmap	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_strided_slice_single_element	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_svd	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_take_along_axis	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_topk	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_tri_inverse	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_types	gradients, vmap and distributed calls are not supported
+test_vmap.py::TestVmap::test_vmap_view	gradients, vmap and distributed calls are not supported

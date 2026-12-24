@@ -31,7 +31,9 @@ scripts/check-mlx-stock-metal.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-
 scripts/check-package-graph.sh	ci:ci.yml:macos-ci:package-graph,ci:ci.yml:portable-tests-linux:package-graph	always	ci	-
 scripts/check-qpk-recovery.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/check-workflow-pipefail.rb	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
+scripts/ci/check-compat-suites.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/ci/check-package-graph-trigger.py	ci:ci.yml:pr-fast-gate	pull_request	ci	-
+scripts/ci/test-check-compat-suites.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/ci/test-ci-path-router.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/ci/test-fetch-pinned.sh	ci:ci.yml:macos-ci:gpu	always	ci	-
 scripts/ci/test-gpu-nax-trigger.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
