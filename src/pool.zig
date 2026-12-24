@@ -144,6 +144,47 @@ pub const PooledBuf = struct {
     from_pool: bool,
     /// Non-zero when acquired from the dedicated wide-buffer reserve (`wideReserveSet`).
     wide_gen: u64 = 0,
+    /// True iff acquired via `acquireExact` (page-exact long-lived path, #1514).
+    /// Distinguishes exact KV/explicit allocations from weights (`acquireExactIdle`) and >1 GiB slabs.
+    exact: bool = false,
+    /// Bytes requested by the caller (when tracked); `capacity -| requested` measures class padding waste.
+    requested: usize = 0,
+
+    /// Buffers watched by `KvUsage` for large-class padding diagnostics: pooled slabs >= `KV_WATCH_BYTES`.
+    fn isLargeClass(self: PooledBuf) bool {
+        return !self.exact and self.wide_gen == 0 and self.class_idx != UNPOOLED_CLASS and self.requested != 0 and self.capacity >= KV_WATCH_BYTES;
+    }
+};
+
+pub const KV_WATCH_BYTES: usize = 1024 * 1024;
+
+/// Live buffer accounting for the `#1514` page-exact KV path and large pooled classes.
+pub const KvUsage = struct {
+    kv_bytes: std.atomic.Value(usize) = .init(0),
+    kv_buffers: std.atomic.Value(usize) = .init(0),
+    /// Non-exact pooled slabs >= `KV_WATCH_BYTES`, and their class-rounding overhead (`capacity -| requested`).
+    large_bytes: std.atomic.Value(usize) = .init(0),
+    large_waste: std.atomic.Value(usize) = .init(0),
+
+    fn add(self: *KvUsage, pb: PooledBuf) void {
+        if (pb.exact) {
+            _ = self.kv_bytes.fetchAdd(pb.capacity, .monotonic);
+            _ = self.kv_buffers.fetchAdd(1, .monotonic);
+        } else if (pb.isLargeClass()) {
+            _ = self.large_bytes.fetchAdd(pb.capacity, .monotonic);
+            _ = self.large_waste.fetchAdd(pb.capacity -| pb.requested, .monotonic);
+        }
+    }
+
+    fn sub(self: *KvUsage, pb: PooledBuf) void {
+        if (pb.exact) {
+            _ = self.kv_bytes.fetchSub(pb.capacity, .monotonic);
+            _ = self.kv_buffers.fetchSub(1, .monotonic);
+        } else if (pb.isLargeClass()) {
+            _ = self.large_bytes.fetchSub(pb.capacity, .monotonic);
+            _ = self.large_waste.fetchSub(pb.capacity -| pb.requested, .monotonic);
+        }
+    }
 };
 
 pub const WideReserveStats = struct {
@@ -209,6 +250,7 @@ pub const SlabPool = struct {
     /// `setSlcBudget(bytes)` (core `SlabPool` never imports `quickdevice` or reads `QUICKSILVER_SLC_*`).
     slc_exclusive_bytes: usize = 0,
     live_pooled_bytes: usize = 0,
+    kv_usage: KvUsage = .{},
     backpressure_wait_count: u64 = 0,
     lru_counter: u64 = 0,
     buckets: [NUM_CLASSES]std.ArrayListUnmanaged(BucketEntry) = @splat(.empty),
@@ -534,15 +576,27 @@ pub const SlabPool = struct {
         };
     }
 
+    /// Acquire a page-exact unpooled GPU buffer (`UNPOOLED_CLASS`, `exact = true`, freed immediately
+    /// on release) with full `MemoryLedger` admission, headroom eviction, memory-limit backpressure
+    /// and wait, OOM retry, and `MTLResidencySet` registration (`#1514`).
+    /// Bypasses both the 37 size-class buckets and the wide-buffer reserve; rounds up to the device
+    /// page size (16 KiB on Apple Silicon, `WARM_PAGE_STRIDE` fallback) with overflow protection.
+    pub fn acquireExact(self: *SlabPool, min_bytes: usize, mode: AcquireMode) types.Error!PooledBuf {
+        const clamped = @max(min_bytes, types.MIN_METAL_BUFFER_LEN);
+        const page = self.dev.pageSize() catch WARM_PAGE_STRIDE;
+        const rounded = types.alignUpChecked(clamped, page) orelse return types.Error.OutOfMemory;
+        return self.acquireCounted(rounded, min_bytes, mode, true);
+    }
+
     /// Acquire a GPU-idle buffer for CPU host writes (LIFO idle scan, condition (b)).
     pub fn acquire(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, .idle);
+        return self.acquireCounted(min_bytes, min_bytes, .idle, false);
     }
 
     /// Acquire a GPU-idle buffer for non-timeline callers (sessions, `mlx_empty`, `NativeGraph.replay`,
     /// `llm.Step`, scheduler — condition (b): `open_holds == 0 and gpu_holds == 0`).
     pub fn acquireForGpu(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, .idle);
+        return self.acquireCounted(min_bytes, min_bytes, .idle, false);
     }
 
     /// Queue-order FIFO GPU acquire for timeline ops encoding into `ActiveStream`'s open CB in the
@@ -550,7 +604,21 @@ pub const SlabPool = struct {
     /// currently open CB (`open_holds == 0`) to avoid false barriers; without one, small classes allocate and
     /// larger ones fall back to oldest FIFO.
     pub fn acquireForGpuTimeline(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, .timeline);
+        return self.acquireCounted(min_bytes, min_bytes, .timeline, false);
+    }
+
+    fn acquireCounted(
+        self: *SlabPool,
+        alloc_min_bytes: usize,
+        requested_bytes: usize,
+        mode: AcquireMode,
+        is_exact: bool,
+    ) types.Error!PooledBuf {
+        var pb = try self.acquireImpl(alloc_min_bytes, mode, is_exact);
+        pb.exact = is_exact;
+        pb.requested = requested_bytes;
+        self.kv_usage.add(pb);
+        return pb;
     }
 
     /// Single owner predicate deciding whether a bucketed slab may be handed out now
@@ -653,9 +721,11 @@ pub const SlabPool = struct {
         return (ab.load(.monotonic) +| dead +| miss_bytes) > limit;
     }
 
-    fn computeMissEvictTargetLocked(self: *const SlabPool, class_opt: ?u8, miss_bytes: usize) usize {
+    fn computeMissEvictTargetLocked(self: *const SlabPool, class_opt: ?u8, miss_bytes: usize, is_exact: bool) usize {
         var target: usize = if (class_opt) |cidx|
             self.max_pool_bytes -| CLASS_SIZES[cidx]
+        else if (is_exact)
+            self.max_pool_bytes // Exact buffers never enter the pool, so they need no pool-cap trim.
         else
             @min(self.max_pool_bytes, UNPOOLED_TRIM_FLOOR_BYTES);
         if (self.memory_limit_ptr) |ml| {
@@ -673,8 +743,9 @@ pub const SlabPool = struct {
         self: *SlabPool,
         min_bytes: usize,
         mode: AcquireMode,
+        is_exact: bool,
     ) types.Error!PooledBuf {
-        const class_opt = sizeClassFor(min_bytes);
+        const class_opt: ?u8 = if (is_exact) null else sizeClassFor(min_bytes);
         var alloc_hc: ?*hold.HoldContext = null;
         defer if (alloc_hc) |hc| hc.unref();
 
@@ -701,7 +772,8 @@ pub const SlabPool = struct {
             }
 
             // Check the dedicated wide-buffer reserve (`qsWideReserve`) BEFORE eviction or fresh alloc.
-            const is_wide_req = (self.wide_floor > 0 and min_bytes >= self.wide_floor);
+            // Exact allocations (`is_exact`) bypass the wide reserve so they stay page-exact and unpooled.
+            const is_wide_req = !is_exact and (self.wide_floor > 0 and min_bytes >= self.wide_floor);
             if (is_wide_req) {
                 if (self.tryAcquireWideLocked(min_bytes, mode, is_faulted)) |hit| {
                     return hit;
@@ -714,7 +786,7 @@ pub const SlabPool = struct {
             // this miss's page-aligned charge (`#1028`).
             const miss_bytes = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
             const miss_charge = pageAlignedCharge(self.dev, miss_bytes);
-            var target = self.computeMissEvictTargetLocked(class_opt, miss_bytes);
+            var target = self.computeMissEvictTargetLocked(class_opt, miss_bytes, is_exact);
 
             const evict_target0 = target -| hc.inflightDeadBytes();
             if (self.live_pooled_bytes > evict_target0) {
@@ -781,7 +853,7 @@ pub const SlabPool = struct {
                         self.backpressure_wait_count += 1;
                     }
 
-                    target = self.computeMissEvictTargetLocked(class_opt, miss_bytes);
+                    target = self.computeMissEvictTargetLocked(class_opt, miss_bytes, is_exact);
 
                     if (class_opt) |cidx| {
                         if (self.tryPopFromBucketLocked(cidx, mode, hc.isFaulted())) |hit| {
@@ -833,6 +905,7 @@ pub const SlabPool = struct {
             .class_idx = class_opt orelse UNPOOLED_CLASS,
             .capacity = buf.len,
             .from_pool = false,
+            .exact = is_exact,
         };
     }
 
@@ -851,6 +924,7 @@ pub const SlabPool = struct {
         var local_pb = pb;
         var destroy_core = false;
         var freed_wide_bytes: usize = 0;
+        self.kv_usage.sub(pb);
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);

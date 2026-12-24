@@ -364,6 +364,216 @@ static int swiglu_oai_closure(mlx_vector_array *out,const mlx_vector_array in,vo
     return 0;
 }
 
+// Inkling 2 Mini's compiled functions (#1512): the capped gate, a gate with casts, and the scaled steps.
+CLOSURE(capped_gate)
+    ARG(gate,0); ARG(row_scale,1); ARG(cap,2); ARG(up,3);
+    OP(scale,mlx_astype,row_scale,MLX_BFLOAT16);
+    OP(gs,mlx_multiply,gate,scale);
+    OP(x,mlx_astype,gs,MLX_FLOAT32);
+    OP(q,mlx_divide,x,cap);
+    OP(th,mlx_tanh,q);
+    OP(soft,mlx_multiply,th,cap);
+    OP(sg,mlx_sigmoid,x);
+    OP(gated,mlx_multiply,soft,sg);
+    OP(us,mlx_multiply,up,scale);
+    OP(uf,mlx_astype,us,MLX_FLOAT32);
+    OP(pr,mlx_multiply,gated,uf);
+    OP(o,mlx_astype,pr,MLX_BFLOAT16);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(gated_cast)
+    ARG(a,0); ARG(b,1);
+    OP(af,mlx_astype,a,MLX_FLOAT32);
+    OP(bf,mlx_astype,b,MLX_FLOAT32);
+    OP(sg,mlx_sigmoid,bf);
+    OP(pr,mlx_multiply,af,sg);
+    OP(o,mlx_astype,pr,MLX_BFLOAT16);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(scale_twice)
+    ARG(a,0); ARG(b,1); ARG(c,2);
+    OP(bc,mlx_multiply,b,c);
+    OP(o,mlx_multiply,a,bc);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(scale_once)
+    ARG(a,0); ARG(b,1);
+    OP(o,mlx_multiply,a,b);
+    YIELD(o);
+CLOSURE_END
+
+// payload: the number of blocks x = nn.gelu_approx(x @ w), and whether what goes into the last one is a result too.
+typedef struct { int blocks; bool middle; } blocks_cfg;
+static int gelu_blocks(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    const blocks_cfg *cfg=(const blocks_cfg*)payload;
+    pool p={0}; mlx_array outs[2]; size_t count=0;
+    ARG(first,0); ARG(w,1);
+    mlx_array x=first,last=first;
+    for(int i=0;i<cfg->blocks;i++) {
+        last=x;
+        mlx_array xw=mlx_array_new();
+        OK(mlx_matmul(&xw,x,w,s));
+        x=gelu_approx_op(&p,xw);
+        release(xw);
+    }
+    YIELD(x);
+    if(cfg->middle) YIELD(last);
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_data(outs,count);
+    drain(&p);
+    return 0;
+}
+
+// Bodies of shapeless functions.
+CLOSURE(mean_last)
+    ARG(x,0);
+    OP(o,mlx_mean_axis,x,-1,false);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(var_first)
+    ARG(x,0);
+    OP(o,mlx_var_axis,x,0,true,0);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(std_last)
+    ARG(x,0);
+    OP(o,mlx_std_axis,x,-1,false,1);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(flatten_all)
+    ARG(x,0);
+    OP(o,mlx_flatten,x,0,-1);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(cumsum_all)
+    ARG(x,0);
+    OP(o,mlx_cumsum,x,false,true,(mlx_optional_dtype){0});
+    YIELD(o);
+CLOSURE_END
+
+// A reshape to the shape that x has while it is traced.
+CLOSURE(reshape_same)
+    ARG(x,0);
+    const int dims[]={mlx_array_dim(x,0),mlx_array_dim(x,1)};
+    OP(o,mlx_reshape,x,dims,2);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(roll_all)
+    ARG(x,0);
+    const int by[]={1};
+    OP(o,mlx_roll,x,by,1);
+    YIELD(o);
+CLOSURE_END
+
+// Bodies for which MLX builds no primitive, or only ones that a shapeless function takes.
+static mlx_array first_of(pool *pp,mlx_vector_array v) {
+    mlx_array o=mlx_array_new();
+    OK(mlx_vector_array_get(&o,v,0));
+    OK(mlx_vector_array_free(v));
+    keep(pp,o);
+    return o;
+}
+
+CLOSURE(slice_whole)
+    ARG(x,0);
+    int n[2]={mlx_array_dim(x,0),mlx_array_dim(x,1)};
+    OP(o,mlx_slice,x,(int[]){0,0},2,n,2,(int[]){1,1},2);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(view_same)
+    ARG(x,0);
+    OP(o,mlx_view,x,mlx_array_dtype(x));
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(topk_whole)
+    ARG(x,0);
+    OP(o,mlx_topk_axis,x,mlx_array_dim(x,1),1);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(flip_nothing)
+    ARG(x,0);
+    OP(o,mlx_flip_axes,x,NULL,0);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(roll_nothing)
+    ARG(x,0);
+    OP(o,mlx_roll_axes,x,NULL,0,NULL,0);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(pad_nothing)
+    ARG(x,0);
+    mlx_array zero=scalar_of(mlx_array_dtype(x),0); keep(&p,zero);
+    OP(o,mlx_pad,x,NULL,0,NULL,0,NULL,0,zero,"edge");
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(diag_of_matrix)
+    ARG(x,0);
+    OP(o,mlx_diag,x,0);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(split_in_one)
+    ARG(x,0);
+    mlx_vector_array v=mlx_vector_array_new();
+    OK(mlx_split(&v,x,1,0,s));
+    mlx_array o=first_of(&p,v);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(unstack_one)
+    ARG(x,0);
+    OP(e,mlx_expand_dims,x,0);
+    mlx_vector_array v=mlx_vector_array_new();
+    OK(mlx_unstack_axis(&v,e,0,s));
+    mlx_array o=first_of(&p,v);
+    YIELD(o);
+CLOSURE_END
+
+CLOSURE(meshgrid_dense)
+    ARG(x,0);
+    OP(f,mlx_flatten,x,0,-1);
+    mlx_vector_array both=mlx_vector_array_new_data((mlx_array[]){f,f},2),v=mlx_vector_array_new();
+    OK(mlx_meshgrid(&v,both,false,"ij",s));
+    OK(mlx_vector_array_free(both));
+    mlx_array o=first_of(&p,v);
+    YIELD(o);
+CLOSURE_END
+
+// A broadcast that is a result and is read by another operation of the function.
+CLOSURE(broadcast_and_reader)
+    ARG(x,0);
+    int to[3]={3,mlx_array_dim(x,0),mlx_array_dim(x,1)};
+    OP(b,mlx_broadcast_to,x,to,3);
+    OP(o,mlx_negative,b);
+    YIELD(b); YIELD(o);
+CLOSURE_END
+
+// payload: an array that is no argument.
+static int adds_captured(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    pool p={0}; mlx_array outs[2]; size_t count=0;
+    ARG(x,0);
+    OP(o,mlx_add,x,*(const mlx_array*)payload);
+    YIELD(o);
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_data(outs,count);
+    drain(&p);
+    return 0;
+}
+
 #undef ARG
 
 #undef OP
@@ -816,3 +1026,121 @@ static void f_compile_lazy_1369(const row *r) {
 }
 
 // Class D2 (#1468): complex64 binary ops + unary negative (GPU).
+
+// The row's dims with a last dim of 1, in float32.
+static mlx_array row_factor(const row *r,int k) {
+    int dims[6];
+    for(int i=0;i<r->rank;i++) dims[i]=i==r->rank-1?1:r->dims[i];
+    return make_with(MLX_FLOAT32,dims,r->rank,r->seeds[k],ramp_value);
+}
+
+// #1512. param: capped gate (0), gate with casts (1), two factors (2), one factor (3); 4..7 are the same, shapeless.
+// FORM: compile_chains_1512 seeds=3 rank=2..4 param=0..7
+static void f_compile_chains_1512(const row *r) {
+    bool shapeless=r->param>=4;
+    mlx_array cap=make_with(MLX_FLOAT32,(int[]){1},1,r->seeds[2],ramp_value);
+    if(r->param%4==0) {
+        run_compiled(r,capped_gate,shapeless,(mlx_array[]){signed_in(r,0),row_factor(r,2),cap,signed_in(r,1)},4,0);
+    } else if(r->param%4==1) {
+        release(cap);
+        run_compiled(r,gated_cast,shapeless,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
+    } else if(r->param%4==2) {
+        run_compiled(r,scale_twice,shapeless,(mlx_array[]){signed_in(r,0),row_factor(r,1),cap},3,0);
+    } else {
+        release(cap);
+        run_compiled(r,scale_once,shapeless,(mlx_array[]){signed_in(r,0),row_factor(r,1)},2,0);
+    }
+}
+
+// Weights that keep the values of 32 blocks in range.
+static float small_value(size_t i,int seed) { return signed_value(i,seed)/4; }
+
+// param: the number of blocks; negative: the value that goes into the last block, which is a result too.
+// FORM: compile_gelu_blocks seeds=2 rank=2..2 param=1,3,8,32,-3,-8,-32
+static void f_compile_gelu_blocks(const row *r) {
+    blocks_cfg cfg={r->param<0?-r->param:r->param,r->param<0};
+    int n=r->dims[1];
+    mlx_array w=make_with(r->dt,(int[]){n,n},2,r->seeds[1],small_value);
+    run_compiled_payload(r,gelu_blocks,&cfg,false,(mlx_array[]){signed_in(r,0),w},2,r->param<0);
+}
+
+// Traces a shapeless function with the row's shape and emits its result for the reversed shape.
+static void run_shapeless(const row *r,int (*fn)(mlx_vector_array*,const mlx_vector_array,void*)) {
+    int dims[6];
+    for(int i=0;i<r->rank;i++) dims[i]=r->dims[r->rank-1-i];
+    mlx_array a=signed_in(r,0),b=make_with(r->dt,dims,r->rank,r->seeds[1],signed_value);
+    mlx_closure eager=mlx_closure_new_func_payload(fn,NULL,NULL),compiled={0};
+    OK(mlx_compile(&compiled,eager,true));
+    OK(mlx_closure_free(eager));
+    mlx_vector_array first=mlx_vector_array_new_value(a),second=mlx_vector_array_new_value(b),out=mlx_vector_array_new();
+    OK(mlx_closure_apply(&out,compiled,first));
+    OK(mlx_closure_apply(&out,compiled,second));
+    RUN(mlx_vector_array_get(&y,out,0));
+    OK(mlx_vector_array_free(out)); OK(mlx_vector_array_free(second)); OK(mlx_vector_array_free(first));
+    OK(mlx_closure_free(compiled));
+    release(b); release(a);
+}
+
+// param: mean (0), var (1), std (2), flatten (3), cumsum without an axis (4), reshape to the traced shape (5); roll, which MLX
+// refuses at the first call (6).
+// FORM: compile_shapeless seeds=2 rank=2..2 param=0..6
+static void f_compile_shapeless(const row *r) {
+    if(r->param==0) run_shapeless(r,mean_last);
+    else if(r->param==1) run_shapeless(r,var_first);
+    else if(r->param==2) run_shapeless(r,std_last);
+    else if(r->param==3) run_shapeless(r,flatten_all);
+    else if(r->param==4) run_shapeless(r,cumsum_all);
+    else if(r->param==5) run_shapeless(r,reshape_same);
+    else {
+        mlx_array a=signed_in(r,0);
+        mlx_closure eager=mlx_closure_new_func_payload(roll_all,NULL,NULL),compiled={0};
+        OK(mlx_compile(&compiled,eager,true));
+        mlx_vector_array args=mlx_vector_array_new_value(a),out=mlx_vector_array_new();
+        REFUSAL(mlx_closure_apply(&out,compiled,args));
+        OK(mlx_vector_array_free(out)); OK(mlx_vector_array_free(args));
+        OK(mlx_closure_free(compiled)); OK(mlx_closure_free(eager));
+        release(a);
+    }
+}
+
+// param: whole slice (0), view as the same dtype (1), topk of everything (2), flip (3) and roll (4) without axes, edge pad
+// without widths (5), diag of a matrix (6), split in one part (7), unstack of one (8), dense meshgrid (9).
+// FORM: compile_shapeless_accepts seeds=2 rank=2..2 param=0..9
+static void f_compile_shapeless_accepts(const row *r) {
+    if(r->param==0) run_shapeless(r,slice_whole);
+    else if(r->param==1) run_shapeless(r,view_same);
+    else if(r->param==2) run_shapeless(r,topk_whole);
+    else if(r->param==3) run_shapeless(r,flip_nothing);
+    else if(r->param==4) run_shapeless(r,roll_nothing);
+    else if(r->param==5) run_shapeless(r,pad_nothing);
+    else if(r->param==6) run_shapeless(r,diag_of_matrix);
+    else if(r->param==7) run_shapeless(r,split_in_one);
+    else if(r->param==8) run_shapeless(r,unstack_one);
+    else run_shapeless(r,meshgrid_dense);
+}
+
+// param: the result to emit, the broadcast (0) or what reads it (1).
+// FORM: compile_broadcast_result seeds=1 rank=2..2 param=0,1
+static void f_compile_broadcast_result(const row *r) {
+    run_compiled(r,broadcast_and_reader,false,(mlx_array[]){signed_in(r,0)},1,r->param);
+}
+
+// b = a + 1 is captured. param: b is not evaluated, which MLX refuses (0); what was made from b is evaluated (1).
+// FORM: compile_captured seeds=1 rank=1..2 param=0,1
+static void f_compile_captured(const row *r) {
+    mlx_array a=signed_in(r,0),one=scalar_of(r->dt,1),b=mlx_array_new(),c=mlx_array_new();
+    OK(mlx_add(&b,a,one,s));
+    OK(mlx_multiply(&c,b,b,s));
+    if(r->param==1) OK(mlx_array_eval(c));
+    mlx_closure eager=mlx_closure_new_func_payload(adds_captured,&b,NULL),compiled={0};
+    OK(mlx_compile(&compiled,eager,false));
+    mlx_vector_array args=mlx_vector_array_new_value(a),out=mlx_vector_array_new();
+    if(r->param==0) REFUSAL(mlx_closure_apply(&out,compiled,args));
+    else {
+        OK(mlx_closure_apply(&out,compiled,args));
+        RUN(mlx_vector_array_get(&y,out,0));
+    }
+    OK(mlx_vector_array_free(out)); OK(mlx_vector_array_free(args));
+    OK(mlx_closure_free(compiled)); OK(mlx_closure_free(eager));
+    release(c); release(b); release(one); release(a);
+}

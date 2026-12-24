@@ -648,7 +648,11 @@ pub const PipelineCache = struct {
 
     /// The pipeline if it was compiled before.
     pub fn findStatic(self: *PipelineCache, dev: Device, lang: KernelLanguage, k: StaticKey) ?Pipeline {
-        const key = hashStaticKey(dev.vt.kind, lang, k.source, k.name, k.math_mode);
+        return self.find(hashStaticKey(dev.vt.kind, lang, k.source, k.name, k.math_mode));
+    }
+
+    /// The pipeline of a key from `hashKey` or `hashStaticKey` if it was compiled before.
+    pub fn find(self: *PipelineCache, key: u64) ?Pipeline {
         if (self.fastLookup(key)) |cached| return cached;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);

@@ -941,7 +941,10 @@ test "gpu: #922 qs_mxfp8_qmm_nax all 256 FP8 codes at e8m0=0 and scale-fold boun
         });
         const deq_op = try case.output("deq", .bfloat16, &.{ @intCast(N), @intCast(K) }, .{ .layout = .packed_no_contract });
         const qmv_op = try case.output("qmv", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
-        const nax_op = try case.output("nax", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const nax_op = if (has_nax)
+            try case.output("nax", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract })
+        else
+            null;
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -949,17 +952,14 @@ test "gpu: #922 qs_mxfp8_qmm_nax all 256 FP8 codes at e8m0=0 and scale-fold boun
         try mxfp.dequant(ctx.dev, &ctx.pipelines, &enc, .mxfp8, w_op.tensor, s_op.tensor, null, deq_op.tensor, N, K, .mlx);
         // Reference 2: `qs_mxfp8_qmv` (uses single-owner `qs_fmt_e8m0_to_f32`).
         try mxfp.qmv(ctx.dev, &ctx.pipelines, &enc, .mxfp8, x_op.tensor, w_op.tensor, s_op.tensor, null, qmv_op.tensor, 1, M, N, K, .mlx);
-        if (has_nax) {
+        if (nax_op) |op| {
             // Under test: `qs_mxfp8_qmm_nax` (`qs_unpack_mxfp8_16_to_sm_code`).
-            try mxfp.qmmNax(ctx.dev, &ctx.pipelines, &enc, .mxfp8, x_op.tensor, w_op.tensor, s_op.tensor, null, nax_op.tensor, 1, M, N, K, .mlx);
+            try mxfp.qmmNax(ctx.dev, &ctx.pipelines, &enc, .mxfp8, x_op.tensor, w_op.tensor, s_op.tensor, null, op.tensor, 1, M, N, K, .mlx);
         }
         enc.end();
         _ = try cb.commitAndWait();
 
         const deq = try deq_op.logical(u16);
-        const want_deq = try alloc.alloc(u16, N * K);
-        defer alloc.free(want_deq);
-        @memcpy(want_deq, deq);
         const want_dot = try alloc.alloc(u16, M * N);
         defer alloc.free(want_dot);
 
@@ -973,14 +973,11 @@ test "gpu: #922 qs_mxfp8_qmm_nax all 256 FP8 codes at e8m0=0 and scale-fold boun
             }
             for (0..M) |m| want_dot[m * N + n] = dot_bits;
         }
-        try deq_op.expectEqual(u16, want_deq);
+        try deq_op.checkPads();
+        deq_op.checked = true;
         try qmv_op.expectEqual(u16, want_dot);
-        if (has_nax) {
-            try nax_op.expectEqual(u16, want_dot);
-        } else {
-            // Non-NAX lane does not run qmmNax; compare nax_op against its untouched logical slice.
-            const nax_slice = try nax_op.logical(u16);
-            try nax_op.expectEqual(u16, nax_slice);
+        if (nax_op) |op| {
+            try op.expectEqual(u16, want_dot);
         }
         try case.finish();
     }

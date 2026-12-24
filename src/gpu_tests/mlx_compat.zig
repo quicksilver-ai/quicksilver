@@ -3623,6 +3623,215 @@ test "gpu: #1468 a new stream and each thread's default stream have their own id
     try std.testing.expect(m.mlx_stream_equal(m.mlx_default_gpu_stream_new(), main_default));
 }
 
+test "gpu: #1514 KV caches get page-exact buffers through start, growth, leave, and pad; other arrays stay in the pool" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const ok = std.testing.expectEqual;
+    const page = 16 * 1024;
+    const H = struct {
+        fn exact(want_elems: usize, before: u64) !void {
+            const held = m.kvAllocStats().kv_bytes - before;
+            try std.testing.expectEqual(std.mem.alignForward(usize, want_elems * 2, page), held);
+        }
+        fn at(a: m.mlx_array, i: usize) !f32 {
+            var f = m.mlx_array_new();
+            defer _ = m.mlx_array_free(f);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&f, a, .float32, m.gpuStream()));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(f));
+            return m.mlx_array_data_float32(f).?[i];
+        }
+        fn ints(vals: []const f32) !m.mlx_array {
+            const f = test_operands.mlxValues(vals, &.{@intCast(vals.len)}, .float32);
+            defer _ = m.mlx_array_free(f);
+            var i = m.mlx_array_new();
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&i, f, .int32, m.gpuStream()));
+            return i;
+        }
+        fn write(k: *m.mlx_array, rows: c_int, from: c_int, to: c_int, v: f32) !void {
+            const one = test_operands.mlxValues(&.{v}, &.{}, .float32);
+            defer _ = m.mlx_array_free(one);
+            var upd = m.mlx_array_new();
+            defer _ = m.mlx_array_free(upd);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&upd, &[_]c_int{ rows, 8, to - from, 128 }, 4, one, .float16, m.gpuStream()));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(k, k.*, upd, &[_]c_int{ 0, 0, from, 0 }, 4, &[_]c_int{ rows, 8, to, 128 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, m.gpuStream()));
+        }
+    };
+    const start = m.kvAllocStats();
+
+    // `born`: the first chunk is written into fresh zeros.
+    var k = m.mlx_array_new();
+    defer _ = m.mlx_array_free(k);
+    try ok(@as(c_int, 0), m.mlx_zeros(&k, &[_]c_int{ 3, 8, 2048, 128 }, 4, .float16, s));
+    try H.write(&k, 3, 0, 2000, 2);
+    try ok(@as(f32, 2), try H.at(k, 0));
+    try H.exact(3 * 8 * 2048 * 128, start.kv_bytes);
+
+    // `grow`: one step past a power of two, where the pool class is 1.5x.
+    {
+        var more = m.mlx_array_new();
+        defer _ = m.mlx_array_free(more);
+        try ok(@as(c_int, 0), m.mlx_zeros(&more, &[_]c_int{ 3, 8, 256, 128 }, 4, .float16, s));
+        const v = m.mlx_vector_array_new_data(&[_]m.mlx_array{ k, more }, 2);
+        defer _ = m.mlx_vector_array_free(v);
+        try ok(@as(c_int, 0), m.mlx_concatenate_axis(&k, v, 2, s));
+    }
+    try H.write(&k, 3, 2048, 2049, 3);
+    try ok(@as(f32, 2), try H.at(k, 0));
+    try ok(@as(f32, 3), try H.at(k, 2048 * 128));
+    try H.exact(3 * 8 * 2304 * 128, start.kv_bytes);
+    try ok(start.n_grow + 1, m.kvAllocStats().n_grow);
+
+    // A read inside the rows is attention, not a cache.
+    {
+        const pick = try H.ints(&.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+        defer _ = m.mlx_array_free(pick);
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try ok(@as(c_int, 0), m.mlx_take_axis(&y, k, pick, 1, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(y));
+        try H.exact(3 * 8 * 2304 * 128, start.kv_bytes);
+    }
+
+    // A copy of the filled prefix or of one head is a temporary.
+    for ([_][4]c_int{ .{ 3, 8, 2050, 128 }, .{ 3, 1, 2304, 128 } }) |stop| {
+        var part = m.mlx_array_new();
+        defer _ = m.mlx_array_free(part);
+        try ok(@as(c_int, 0), m.mlx_slice(&part, k, &[_]c_int{ 0, 0, 0, 0 }, 4, &stop, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        var flat = m.mlx_array_new();
+        defer _ = m.mlx_array_free(flat);
+        try ok(@as(c_int, 0), m.mlx_contiguous(&flat, part, false, s));
+        var copy = m.mlx_array_new();
+        defer _ = m.mlx_array_free(copy);
+        try ok(@as(c_int, 0), m.mlx_copy(&copy, part, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(flat));
+        try H.exact(3 * 8 * 2304 * 128, start.kv_bytes);
+    }
+
+    // `rows`: one of three requests leaves, while a write still waits because another handle holds the cache.
+    {
+        var held = m.mlx_array_new();
+        defer _ = m.mlx_array_free(held);
+        try ok(@as(c_int, 0), m.mlx_array_set(&held, k));
+        try H.write(&k, 3, 2049, 2050, 4);
+        const stay = try H.ints(&.{ 0, 2 });
+        defer _ = m.mlx_array_free(stay);
+        try ok(@as(c_int, 0), m.mlx_take_axis(&k, k, stay, 0, s));
+    }
+    try ok(@as(f32, 3), try H.at(k, (8 * 2304 + 2048) * 128));
+    try ok(@as(f32, 4), try H.at(k, (8 * 2304 + 2049) * 128));
+    try H.exact(2 * 8 * 2304 * 128, start.kv_bytes);
+
+    // `pad`: a longer request joins.
+    {
+        const zero = test_operands.mlxValues(&.{0}, &.{}, .float32);
+        defer _ = m.mlx_array_free(zero);
+        try ok(@as(c_int, 0), m.mlx_pad(&k, k, &[_]c_int{2}, 1, &[_]c_int{256}, 1, &[_]c_int{0}, 1, zero, "constant", s));
+    }
+    try ok(@as(f32, 2), try H.at(k, 256 * 128));
+    try H.exact(2 * 8 * 2560 * 128, start.kv_bytes);
+
+    // Two arrays of the explicit API joined are KV too, not weights, which skip the wait for memory.
+    {
+        var part: [2]m.mlx_array = .{ m.mlx_array_new(), m.mlx_array_new() };
+        defer for (part) |p| {
+            _ = m.mlx_array_free(p);
+        };
+        for (&part) |*p| try ok(@as(c_int, 0), m.qs_mlx_empty_exact(p, &[_]c_int{ 1, 8, 1024, 128 }, 4, .float16));
+        const v = m.mlx_vector_array_new_data(&part, 2);
+        defer _ = m.mlx_vector_array_free(v);
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try ok(@as(c_int, 0), m.mlx_concatenate_axis(&y, v, 0, s));
+        try std.testing.expect(m.arrayIsExact(y));
+    }
+
+    // Everything goes back, and an ordinary large result is counted as pool memory with its waste.
+    try ok(@as(c_int, 0), m.mlx_array_set(&k, m.mlx_array_new()));
+    try ok(start.kv_bytes, m.kvAllocStats().kv_bytes);
+    const large = m.kvAllocStats();
+    var one = m.mlx_array_new();
+    try ok(@as(c_int, 0), m.mlx_ones(&one, &[_]c_int{ 1025, 1024 }, 2, .float16, s));
+    var two = m.mlx_array_new();
+    try ok(@as(c_int, 0), m.mlx_add(&two, one, one, s));
+    _ = m.mlx_array_free(one);
+    try ok(@as(c_int, 0), m.mlx_array_eval(two));
+    try ok(large.kv_bytes, m.kvAllocStats().kv_bytes);
+    try std.testing.expect(m.kvAllocStats().large_waste > large.large_waste);
+    _ = m.mlx_array_free(two);
+}
+
+test "gpu: #1514 a compiled function starts and grows a KV cache in page-exact buffers, a captured zero array included" {
+    const m = qs.mlx;
+    const ok = std.testing.expectEqual;
+    const s = m.gpuStream();
+    const chunk = [_]c_int{ 1, 8, 2048, 128 };
+    // The captured array stays zeros: writing into it makes a new array.
+    var captured = m.mlx_array_new();
+    defer _ = m.mlx_array_free(captured);
+    try ok(@as(c_int, 0), m.mlx_zeros(&captured, &chunk, 4, .float16, s));
+    const f = struct {
+        // Outputs: a cache started in new zeros, one started in the captured zeros, and the first one grown.
+        fn call(res: *m.mlx_vector_array, inp: m.mlx_vector_array, raw: ?*anyopaque) callconv(.c) c_int {
+            const zeros: *const m.mlx_array = @ptrCast(@alignCast(raw.?));
+            const st = m.gpuStream();
+            var a: [6]m.mlx_array = undefined;
+            for (&a) |*v| v.* = m.mlx_array_new();
+            defer for (a) |v| {
+                _ = m.mlx_array_free(v);
+            };
+            const from = [_]c_int{ 0, 0, 0, 0 };
+            const to = [_]c_int{ 1, 8, 2, 128 };
+            const step = [_]c_int{ 1, 1, 1, 1 };
+            if (m.mlx_vector_array_get(&a[0], inp, 0) != 0) return -1;
+            if (m.mlx_zeros(&a[1], &chunk, 4, .float16, st) != 0) return -1;
+            if (m.mlx_slice_update(&a[2], a[1], a[0], &from, 4, &to, 4, &step, 4, st) != 0) return -1;
+            if (m.mlx_slice_update(&a[3], zeros.*, a[0], &from, 4, &to, 4, &step, 4, st) != 0) return -1;
+            if (m.mlx_zeros(&a[4], &[_]c_int{ 1, 8, 256, 128 }, 4, .float16, st) != 0) return -1;
+            const both = m.mlx_vector_array_new_data(&[_]m.mlx_array{ a[2], a[4] }, 2);
+            defer _ = m.mlx_vector_array_free(both);
+            if (m.mlx_concatenate_axis(&a[5], both, 2, st) != 0) return -1;
+            if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
+            res.* = m.mlx_vector_array_new_data(&[_]m.mlx_array{ a[2], a[3], a[5] }, 3);
+            return 0;
+        }
+    }.call;
+    const eager = m.mlx_closure_new_func_payload(f, &captured, null);
+    defer _ = m.mlx_closure_free(eager);
+    var fun = m.mlx_closure{ .ctx = null };
+    try ok(@as(c_int, 0), m.mlx_compile(&fun, eager, false));
+    defer _ = m.mlx_closure_free(fun);
+    for ([_]f32{ 3, 5 }) |v| {
+        const one = test_operands.mlxValues(&.{v}, &.{}, .float32);
+        defer _ = m.mlx_array_free(one);
+        var x = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x);
+        try ok(@as(c_int, 0), m.mlx_full(&x, &[_]c_int{ 1, 8, 2, 128 }, 4, one, .float16, s));
+        const ins = m.mlx_vector_array_new_value(x);
+        defer _ = m.mlx_vector_array_free(ins);
+        const before = m.kvAllocStats();
+        var outs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs);
+        try ok(@as(c_int, 0), m.mlx_closure_apply(&outs, fun, ins));
+        try ok(@as(c_int, 0), m.mlx_eval(outs));
+        try ok(before.n_born + 2, m.kvAllocStats().n_born);
+        try ok(before.n_grow + 1, m.kvAllocStats().n_grow);
+        for (0..3) |i| {
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            try ok(@as(c_int, 0), m.mlx_vector_array_get(&y, outs, i));
+            try std.testing.expect(m.arrayIsExact(y));
+            var y32 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y32);
+            try ok(@as(c_int, 0), m.mlx_astype(&y32, y, .float32, s));
+            try ok(@as(c_int, 0), m.mlx_array_eval(y32));
+            const got = m.mlx_array_data_float32(y32) orelse return error.NoData;
+            try ok(v, got[0]);
+            try ok(@as(f32, 0), got[2 * 128]);
+        }
+        try std.testing.expect(!m.arrayIsExact(captured));
+    }
+}
+
 // Stock refuses this at the eval ("There is no Stream(gpu, N) in current thread."). Our streams accept every thread.
 test "gpu: #1484 two threads that work on one stream at once both get right values" {
     const m = qs.mlx;
@@ -15446,5 +15655,134 @@ test "gpu: linalg cholesky of a non positive definite matrix returns rc 0 and so
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
     try std.testing.expectEqual(@as(usize, 3), m.mlx_array_ndim(out));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, a2, b4, cpu));
+    try case.finish();
+}
+
+test "gpu: #1457 linalg solve and solve_triangular f32 a + f64 b factor in a.dtype" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1457_0019 });
+    defer case.deinit();
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+
+    const a_full = [_]f32{ 1.1, 2.3, -0.7, 3.7, -1.9, 0.4, -0.5, 4.1, 2.9 };
+    const a_low = [_]f32{ 1.1, 0.0, 0.0, 3.7, -1.9, 0.0, -0.5, 4.1, 2.9 };
+    const a_up = [_]f32{ 1.1, 2.3, -0.7, 0.0, -1.9, 0.4, 0.0, 0.0, 2.9 };
+    const b1_u64_lit = [_]u64{
+        @bitCast(@as(f64, 1.234567890123456)),
+        @bitCast(@as(f64, -2.345678901234567)),
+        @bitCast(@as(f64, 0.987654321098765)),
+    };
+    const b2_u64_lit = [_]u64{
+        @bitCast(@as(f64, 1.234567890123456)),
+        @bitCast(@as(f64, -0.5)),
+        @bitCast(@as(f64, -2.345678901234567)),
+        @bitCast(@as(f64, 1.75)),
+        @bitCast(@as(f64, 0.987654321098765)),
+        @bitCast(@as(f64, -3.25)),
+    };
+    const b1_i32 = [_]i32{ 1, -2, 3 };
+    const b1_f32 = [_]f32{ 1.2345679, -2.3456789, 0.9876543 };
+
+    const arr_a = (try case.mlxInput("a_full", .float32, &.{ 3, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &a_full },
+    })).mlx_arr.?;
+    const arr_l = (try case.mlxInput("a_low", .float32, &.{ 3, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &a_low },
+    })).mlx_arr.?;
+    const arr_u = (try case.mlxInput("a_up", .float32, &.{ 3, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &a_up },
+    })).mlx_arr.?;
+    const arr_b1_u64 = (try case.mlxInput("b1_u64", .uint64, &.{3}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u64 = &b1_u64_lit },
+    })).mlx_arr.?;
+    const arr_b2_u64 = (try case.mlxInput("b2_u64", .uint64, &.{ 3, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u64 = &b2_u64_lit },
+    })).mlx_arr.?;
+    const arr_bi32 = (try case.mlxInput("b1_i32", .int32, &.{3}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &b1_i32 },
+    })).mlx_arr.?;
+    const arr_bf32 = (try case.mlxInput("b1_f32", .float32, &.{3}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &b1_f32 },
+    })).mlx_arr.?;
+
+    var arr_b1 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(arr_b1);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&arr_b1, arr_b1_u64, .float64, cpu));
+
+    var arr_b2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(arr_b2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&arr_b2, arr_b2_u64, .float64, cpu));
+
+    var arr_a16 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(arr_a16);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&arr_a16, arr_a, .float16, cpu));
+
+    var arr_a64 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(arr_a64);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&arr_a64, arr_a, .float64, cpu));
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+
+    // 1. solve(f32 a, f64 b 1D) -> exact Stock MLX 0.33.0 bits (LU & tri_inv in f32, matmul in f64).
+    const want_solve_1d = [_]u64{ 0xbfd395b4a526c8e2, 0x3fe13e4d9c8fd49c, 0xbfde5658da19457f };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, arr_a, arr_b1, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(out));
+    const p_s1 = m.mlx_array_data_float64(out).?;
+    for (want_solve_1d, 0..) |w, i| try std.testing.expectEqual(w, @as(u64, @bitCast(p_s1[i])));
+
+    // 2. solve(f32 a, f64 b 2D) -> exact Stock MLX 0.33.0 bits.
+    const want_solve_2d = [_]u64{
+        0xbfd395b4a526c8e2, 0x3fd18fb3fd1a4baa,
+        0x3fe13e4d9c8fd49c, 0xbfde37a8d7766650,
+        0xbfde5658da19457f, 0xbfd9f9a2e77b9578,
+    };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, arr_a, arr_b2, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(out));
+    const p_s2 = m.mlx_array_data_float64(out).?;
+    for (want_solve_2d, 0..) |w, i| try std.testing.expectEqual(w, @as(u64, @bitCast(p_s2[i])));
+
+    // 3. solve_triangular lower (f32 L, f64 b 1D) -> exact Stock MLX 0.33.0 bits (tri_inv in f32, matmul in f64).
+    const want_tri_l = [_]u64{ 0x3ff1f514ebe7e377, 0x400b5c804c0787a0, 0xc01134902b770bb7 };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve_triangular(&out, arr_l, arr_b1, false, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(out));
+    const p_tl = m.mlx_array_data_float64(out).?;
+    for (want_tri_l, 0..) |w, i| try std.testing.expectEqual(w, @as(u64, @bitCast(p_tl[i])));
+
+    // 4. solve_triangular upper (f32 U, f64 b 1D) -> exact Stock MLX 0.33.0 bits.
+    const want_tri_u = [_]u64{ 0xbff6468cd080f1b8, 0x3ff4e678279ce235, 0x3fd5cbe7ed14035f };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve_triangular(&out, arr_u, arr_b1, true, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(out));
+    const p_tu = m.mlx_array_data_float64(out).?;
+    for (want_tri_u, 0..) |w, i| try std.testing.expectEqual(w, @as(u64, @bitCast(p_tu[i])));
+
+    // 5. Non-f32/f64 `a` (e.g. f16 a with f32/f64 b) is refused, matching Stock MLX 0.33.0.
+    try std.testing.expect(m.mlx_linalg_solve(&out, arr_a16, arr_bf32, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve(&out, arr_a16, arr_b1, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve_triangular(&out, arr_a16, arr_bf32, false, cpu) != 0);
+    try std.testing.expect(m.mlx_linalg_solve_triangular(&out, arr_a16, arr_b1, false, cpu) != 0);
+
+    // 6. Positive controls: f32 a + i32 b -> f32; f64 a + f32 b -> f64.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, arr_a, arr_bi32, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out));
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_solve(&out, arr_a64, arr_bf32, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    try std.testing.expectEqual(m.mlx_dtype.float64, m.mlx_array_dtype(out));
     try case.finish();
 }

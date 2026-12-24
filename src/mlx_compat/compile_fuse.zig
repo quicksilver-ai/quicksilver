@@ -167,12 +167,15 @@ pub const CHAIN_KIND_COUNT: usize = @typeInfo(ChainKind).@"enum".field_names.len
 pub const StatsSnapshot = struct {
     fused_total: u64,
     unfused_total: u64,
+    /// Groups that ran in a kernel made from MLX's text.
+    generated_total: u64,
     fused_by_kind: [CHAIN_KIND_COUNT]u64,
 };
 
 const StatsAtomic = struct {
     fused_total: std.atomic.Value(u64) = .init(0),
     unfused_total: std.atomic.Value(u64) = .init(0),
+    generated_total: std.atomic.Value(u64) = .init(0),
     fused_by_kind: [CHAIN_KIND_COUNT]std.atomic.Value(u64) = @splat(.init(0)),
 };
 
@@ -187,6 +190,10 @@ pub fn recordUnfused() void {
     _ = g_stats.unfused_total.fetchAdd(1, .monotonic);
 }
 
+pub fn recordGenerated() void {
+    _ = g_stats.generated_total.fetchAdd(1, .monotonic);
+}
+
 pub fn statsSnapshot() StatsSnapshot {
     var by_kind: [CHAIN_KIND_COUNT]u64 = undefined;
     for (&g_stats.fused_by_kind, 0..) |*c, i| {
@@ -195,6 +202,7 @@ pub fn statsSnapshot() StatsSnapshot {
     return .{
         .fused_total = g_stats.fused_total.load(.monotonic),
         .unfused_total = g_stats.unfused_total.load(.monotonic),
+        .generated_total = g_stats.generated_total.load(.monotonic),
         .fused_by_kind = by_kind,
     };
 }
@@ -202,6 +210,7 @@ pub fn statsSnapshot() StatsSnapshot {
 pub fn resetStats() void {
     g_stats.fused_total.store(0, .monotonic);
     g_stats.unfused_total.store(0, .monotonic);
+    g_stats.generated_total.store(0, .monotonic);
     for (&g_stats.fused_by_kind) |*c| c.store(0, .monotonic);
 }
 
@@ -460,10 +469,12 @@ fn matchGeluApprox(nodes: []const TapeNode, idx: u16, dt: ext.DType) ?Operand {
             const v_op = du.rhs orelse continue;
             const u_op = du.lhs;
             if (u_op != .node or u_op.node >= du_op.node) continue;
-            if (v_op != .node or v_op.node >= du_op.node) continue;
-
-            const vn = nodes[v_op.node];
-            if (vn.op != .stop_gradient or vn.dtype != dt or !vn.lhs.eql(u_op)) continue;
+            // `compile_groups` removes the stop_gradient as MLX does, which leaves v = u.
+            if (!v_op.eql(u_op)) {
+                if (v_op != .node or v_op.node >= du_op.node) continue;
+                const vn = nodes[v_op.node];
+                if (vn.op != .stop_gradient or vn.dtype != dt or !vn.lhs.eql(u_op)) continue;
+            }
 
             // Check p1 = (0.5 * x) * v
             const x_op = matchHalfMulWith(nodes, p1_op, v_op, dt) orelse continue;

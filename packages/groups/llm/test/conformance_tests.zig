@@ -241,10 +241,10 @@ test "quickgroup-llm: host CPU reference gated (SwiGLU & GeGLU)" {
     try qs.llm_ref.gated(&pair, &out_sw, M, I, .silu);
     try qs.llm_ref.gated(&pair, &out_ge, M, I, .geglu);
 
-    // g=0 -> 0; g=-90 -> 0 (clamped); g=2 -> positive and finite.
+    // g=0 -> 0; g=-90 -> -0.0 (Stock MLX: sigmoid(-90)=+0.0, (-90)*+0.0=-0.0); g=2 -> positive and finite.
     try std.testing.expectEqual(qs.f32ToBf16(0.0), out_sw[0]);
     try std.testing.expect(qs.bf16ToF32(out_sw[1]) > 3.0);
-    try std.testing.expectEqual(qs.f32ToBf16(0.0), out_sw[2]);
+    try std.testing.expectEqual(@as(u16, 0x8000), out_sw[2]);
     try std.testing.expectEqual(qs.f32ToBf16(0.0), out_ge[0]);
     try std.testing.expect(qs.bf16ToF32(out_ge[1]) > 3.5);
     try std.testing.expectEqual(@as(f32, 0.0), qs.bf16ToF32(out_ge[2]));

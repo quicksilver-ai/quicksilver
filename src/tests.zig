@@ -9419,9 +9419,9 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try std.testing.expectEqual(qs.MathMode.precise, p_mm_fast.math_mode);
     try std.testing.expectEqual(p_mm_fast.raw, p_mm_mlx.raw);
     try qs.ops.mlx_abi.matmul(ctx.dev, &ctx.pipelines, &enc, mm_a, mm_b, mm_c, true, .fast_lossless);
-    // Site 6: ops.getGroupOpsSdpaPso
+    // Site 6: ops.getGroupOpsSdpaPso (native) + mlx_sdpa_stock (Stock MLX ABI)
     try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q_dec, k_dec, v_dec, o_dec, 0.125, false, 0, active_order);
-    try qs.ops.mlx_abi.sdpa(ctx.dev, &ctx.pipelines, &enc, q_dec, k_dec, v_dec, o_dec, 0.125, false, 0, qs.mlx.abi_order);
+    try qs.mlx_sdpa_stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, .{ .vector_1pass = .{ .csl = false } }, q_dec, k_dec, v_dec, o_dec, 0.125, .{});
     // Site 7 (MM-2b Site 2): ops.getNaxOpPso (both native orders share .mlx_safe; mlx_abi -> .mlx_stock)
     const p_nax_fast = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", .fast_lossless);
     const p_nax_mlx = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", active_order);
@@ -9497,7 +9497,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     for (expected_modes, 0..) |want, i| {
         try std.testing.expectEqual(want, Rec.entries[i].mode);
     }
-    // Site 6 isolation (#1345): native ops.sdpa keeps qs_dense_sdpa_mlx_bf16; mlx_abi.sdpa compiles vendored sdpa_vector.
+    // Site 6 isolation (#1345 / #1302): native ops.sdpa keeps qs_dense_sdpa_mlx_bf16; mlx_sdpa_stock compiles vendored sdpa_vector.
     try std.testing.expectEqualStrings("qs_dense_sdpa_mlx_bf16", Rec.entries[10].name);
     try std.testing.expectEqualStrings("sdpa_vector_bfloat16_t_64_64", Rec.entries[11].name);
 }
@@ -12511,9 +12511,9 @@ test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_s
         try std.testing.expectEqual(tc.want_sku, info_obs.skuTier());
         try std.testing.expectEqual(tc.want_gemm, qs.mlx_nax_gemm.detectDeviceClassFromInfo(info_obs));
         try std.testing.expectEqual(tc.want_qmm, qs.mlx_nax_qmm.detectDeviceClassFromInfo(info_obs));
-        try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_nax_sdpa.targetTgsForInfo(info_obs));
-        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info_obs, 8, 8, 1024));
-        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx_nax_sdpa.stockSdpa2PassBlocks(qs.mlx_nax_sdpa.stockArchChar(info_obs), 8, 1, 16384, -1, false));
+        try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_sdpa_stock.targetTgsForInfo(info_obs));
+        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx_sdpa_stock.stockShouldUseSdpa2Pass(qs.mlx_sdpa_stock.stockArchChar(info_obs), 8, 8, 1, 1024, -1, false));
+        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx_sdpa_stock.stockSdpa2PassBlocks(qs.mlx_sdpa_stock.stockArchChar(info_obs), 8, 1, 16384, -1, false));
 
         // 2. Name-only DeviceInfo fallback (headless mock path) agrees identically.
         var info_nm: qs.DeviceInfo = .{ .backend = .metal };
@@ -12522,9 +12522,9 @@ test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_s
         try std.testing.expectEqual(tc.want_sku, info_nm.skuTier());
         try std.testing.expectEqual(tc.want_gemm, qs.mlx_nax_gemm.detectDeviceClassFromInfo(info_nm));
         try std.testing.expectEqual(tc.want_qmm, qs.mlx_nax_qmm.detectDeviceClassFromInfo(info_nm));
-        try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_nax_sdpa.targetTgsForInfo(info_nm));
-        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info_nm, 8, 8, 1024));
-        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx_nax_sdpa.stockSdpa2PassBlocks(qs.mlx_nax_sdpa.stockArchChar(info_nm), 8, 1, 16384, -1, false));
+        try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_sdpa_stock.targetTgsForInfo(info_nm));
+        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx_sdpa_stock.stockShouldUseSdpa2Pass(qs.mlx_sdpa_stock.stockArchChar(info_nm), 8, 8, 1, 1024, -1, false));
+        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx_sdpa_stock.stockSdpa2PassBlocks(qs.mlx_sdpa_stock.stockArchChar(info_nm), 8, 1, 16384, -1, false));
     }
 }
 
@@ -14367,31 +14367,33 @@ fn sdpaTestDeviceInfo(name: []const u8, arch: []const u8, nax: bool) qs.backend.
     return info;
 }
 
-test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockSdpaF16F32" {
+test "mlx_sdpa_stock (#1302, #1345): single-owner stockSdpaChoice + plan + full branch matrix" {
     const stock = qs.mlx_sdpa_stock;
-    const Plan = stock.StockSdpaF16F32Plan;
+    const Plan = stock.StockSdpaPlan;
 
-    // 1. visible_keys (`scaled_dot_product_attention.cpp:712-718`, owned by `mlx_nax_sdpa.stockVisibleKeys`)
-    try std.testing.expectEqual(@as(u32, 4096), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 1, -1, false));
-    try std.testing.expectEqual(@as(u32, 512), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 1, 256, false));
-    try std.testing.expectEqual(@as(u32, 259), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 4, 256, true));
-    try std.testing.expectEqual(@as(u32, 515), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 4, 256, false));
+    // 1. visible_keys (`scaled_dot_product_attention.cpp:712-718`, owned by `mlx_sdpa_stock.stockVisibleKeys`)
+    try std.testing.expectEqual(@as(u32, 4096), stock.stockVisibleKeys(4096, 1, -1, false));
+    try std.testing.expectEqual(@as(u32, 512), stock.stockVisibleKeys(4096, 1, 256, false));
+    try std.testing.expectEqual(@as(u32, 259), stock.stockVisibleKeys(4096, 4, 256, true));
+    try std.testing.expectEqual(@as(u32, 515), stock.stockVisibleKeys(4096, 4, 256, false));
 
     const m5_max = sdpaTestDeviceInfo("Apple M5 Max", "applegpu_g17s", true);
+    const m5_base = sdpaTestDeviceInfo("Apple M5", "applegpu_g17g", true);
     const m4_max = sdpaTestDeviceInfo("Apple M4 Max", "applegpu_g16s", false);
+    const m3_ultra = sdpaTestDeviceInfo("Apple M3 Ultra", "applegpu_g15d", false);
     const pv_gpu = sdpaTestDeviceInfo("Apple Paravirtual device", "", false);
 
-    // 2. 2-pass blocks (single owner `mlx_nax_sdpa.stockSdpa2PassBlocks`)
-    try std.testing.expectEqual(@as(u32, 64), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('s', 4, 1, 4099, -1, false));
-    try std.testing.expectEqual(@as(u32, 128), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('s', 5, 1, 4099, -1, false));
-    try std.testing.expectEqual(@as(u32, 64), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('g', 4, 3, 4099, -1, false));
-    try std.testing.expectEqual(@as(u32, 32), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('g', 2, 1, 4099, -1, false));
-    try std.testing.expectEqual(@as(u32, 128), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('d', 3, 1, 4096, -1, true));
-    try std.testing.expectEqual(@as(u32, 128), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('d', 7, 1, 4096, -1, true));
-    try std.testing.expectEqual(@as(u32, 512), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('d', 7, 1, 16384, -1, true));
-    try std.testing.expectEqual(@as(u32, 512), qs.mlx_nax_sdpa.stockSdpa2PassBlocks('d', 8, 1, 16384, -1, true));
+    // 2. 2-pass blocks (single owner `mlx_sdpa_stock.stockSdpa2PassBlocks`)
+    try std.testing.expectEqual(@as(u32, 64), stock.stockSdpa2PassBlocks('s', 4, 1, 4099, -1, false));
+    try std.testing.expectEqual(@as(u32, 128), stock.stockSdpa2PassBlocks('s', 5, 1, 4099, -1, false));
+    try std.testing.expectEqual(@as(u32, 64), stock.stockSdpa2PassBlocks('g', 4, 3, 4099, -1, false));
+    try std.testing.expectEqual(@as(u32, 32), stock.stockSdpa2PassBlocks('g', 2, 1, 4099, -1, false));
+    try std.testing.expectEqual(@as(u32, 128), stock.stockSdpa2PassBlocks('d', 3, 1, 4096, -1, true));
+    try std.testing.expectEqual(@as(u32, 128), stock.stockSdpa2PassBlocks('d', 7, 1, 4096, -1, true));
+    try std.testing.expectEqual(@as(u32, 512), stock.stockSdpa2PassBlocks('d', 7, 1, 16384, -1, true));
+    try std.testing.expectEqual(@as(u32, 512), stock.stockSdpa2PassBlocks('d', 8, 1, 16384, -1, true));
 
-    const base_shape: qs.ops.StockSdpaShape = .{
+    const base_shape: stock.StockSdpaShape = .{
         .B = 1,
         .H = 24,
         .kvH = 8,
@@ -14404,14 +14406,14 @@ test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockS
 
     // 3. Llama 3.2 1-pass & 2-pass
     {
-        const p = stock.planStockSdpaF16F32(m5_max, base_shape, true, false, false, -1, false, true);
+        const p = stock.plan(m5_max, base_shape, .{ .is_causal = true });
         try std.testing.expectEqual(std.meta.Tag(Plan).vector_1pass, std.meta.activeTag(p));
         try std.testing.expect(!p.vector_1pass.csl);
     }
     {
         var sh = base_shape;
         sh.kL = 4099;
-        const p = stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true);
+        const p = stock.plan(m5_max, sh, .{ .is_causal = true });
         try std.testing.expectEqual(std.meta.Tag(Plan).vector_2pass, std.meta.activeTag(p));
         try std.testing.expectEqual(@as(u32, 64), p.vector_2pass.blocks);
     }
@@ -14421,7 +14423,7 @@ test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockS
         sh.H = 2;
         sh.kvH = 2;
         sh.kL = 4096;
-        const p = stock.planStockSdpaF16F32(m5_max, sh, false, false, false, 256, false, true);
+        const p = stock.plan(m5_max, sh, .{ .window_size = 256 });
         try std.testing.expectEqual(std.meta.Tag(Plan).vector_1pass, std.meta.activeTag(p));
     }
     // 5. Paravirtual (arch_gen=0 < 15 -> max_vector_rows=8) SQ=3, gqa=4 -> rows=12 > 8 -> split_steel!
@@ -14432,11 +14434,11 @@ test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockS
         sh.kvH = 2;
         sh.qL = 3;
         sh.kL = 4099;
-        const p_split = stock.planStockSdpaF16F32(pv_gpu, sh, true, false, false, -1, false, true);
+        const p_split = stock.plan(pv_gpu, sh, .{ .is_causal = true });
         try std.testing.expectEqual(std.meta.Tag(Plan).split_steel, std.meta.activeTag(p_split));
 
         sh.qL = 2;
-        const p_vec2 = stock.planStockSdpaF16F32(pv_gpu, sh, true, false, false, -1, false, true);
+        const p_vec2 = stock.plan(pv_gpu, sh, .{ .is_causal = true });
         try std.testing.expectEqual(std.meta.Tag(Plan).vector_2pass, std.meta.activeTag(p_vec2));
         try std.testing.expectEqual(@as(u32, 64), p_vec2.vector_2pass.blocks);
         try std.testing.expect(p_vec2.vector_2pass.csl);
@@ -14448,11 +14450,11 @@ test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockS
         sh.kvH = 2;
         sh.qL = 6;
         sh.kL = 256;
-        try std.testing.expectEqual(std.meta.Tag(Plan).split_nax, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
-        try std.testing.expectEqual(std.meta.Tag(Plan).split_steel, std.meta.activeTag(stock.planStockSdpaF16F32(m4_max, sh, true, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).split_nax, std.meta.activeTag(stock.plan(m5_max, sh, .{ .is_causal = true })));
+        try std.testing.expectEqual(std.meta.Tag(Plan).split_steel, std.meta.activeTag(stock.plan(m4_max, sh, .{ .is_causal = true })));
         sh.H = 8;
         sh.kvH = 1;
-        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.planStockSdpaF16F32(m4_max, sh, true, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.plan(m4_max, sh, .{ .is_causal = true })));
     }
     // 7. Sinks with SQ*gqa > 32 -> unfused (never vector!)
     {
@@ -14461,15 +14463,15 @@ test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockS
         sh.kvH = 2;
         sh.qL = 6;
         sh.kL = 64;
-        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, true, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.plan(m5_max, sh, .{ .is_causal = true, .has_sinks = true })));
     }
     // 8. Masked prefill SQ=16 -> full_nax on M5, full_steel on non-NAX
     {
         var sh = base_shape;
         sh.qL = 16;
         sh.kL = 64;
-        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, true, false, -1, false, true)));
-        try std.testing.expectEqual(std.meta.Tag(Plan).full_steel, std.meta.activeTag(stock.planStockSdpaF16F32(m4_max, sh, false, true, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.plan(m5_max, sh, .{ .has_arr_mask = true })));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_steel, std.meta.activeTag(stock.plan(m4_max, sh, .{ .has_arr_mask = true })));
     }
     // 9. D=72 prefill -> full_steel even on NAX; D=192 -> unfused; D=256 f16 SQ=512 BH=8 -> full_nax, f32 SQ=512 -> unfused, f32 SQ=1024 -> full_nax
     {
@@ -14478,33 +14480,37 @@ test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockS
         sh.kL = 67;
         sh.D = 72;
         sh.V_D = 72;
-        try std.testing.expectEqual(std.meta.Tag(Plan).full_steel, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_steel, std.meta.activeTag(stock.plan(m5_max, sh, .{ .is_causal = true })));
         sh.D = 192;
         sh.V_D = 192;
-        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.plan(m5_max, sh, .{ .is_causal = true })));
         sh.D = 256;
         sh.V_D = 256;
         sh.H = 8;
         sh.kvH = 2;
         sh.qL = 512;
         sh.kL = 512;
-        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.plan(m5_max, sh, .{ .is_causal = true })));
         sh.dtype = .float32;
-        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.plan(m5_max, sh, .{ .is_causal = true })));
         sh.qL = 1024;
         sh.kL = 1024;
-        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.plan(m5_max, sh, .{ .is_causal = true })));
     }
-    // 10. force_fused with SQ > SK causal -> refuse_force_fused
+    // 10. force_fused with SQ > SK causal -> refuse_force_fused; CPU stream -> unfused (or refuse_force_fused)
     {
         var sh = base_shape;
         sh.qL = 32;
         sh.kL = 16;
-        try std.testing.expectEqual(std.meta.Tag(Plan).refuse_force_fused, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, true, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).refuse_force_fused, std.meta.activeTag(stock.plan(m5_max, sh, .{ .is_causal = true, .force_fused = true })));
+        sh.qL = 16;
+        sh.kL = 16;
+        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.plan(m5_max, sh, .{ .is_gpu_stream = false })));
+        try std.testing.expectEqual(std.meta.Tag(Plan).refuse_force_fused, std.meta.activeTag(stock.plan(m5_max, sh, .{ .force_fused = true, .is_gpu_stream = false })));
     }
     // 11. pad96 (f16/bf16 D=72/80 qL=kL=512 non-causal on NAX) -> .full_nax_pad96 (#1468 Row 5).
     {
-        qs.ops.resetSdpaStockUnavailableCounts();
+        stock.resetSdpaStockUnavailableCounts();
         var sh = base_shape;
         sh.H = 8;
         sh.kvH = 8;
@@ -14513,12 +14519,12 @@ test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockS
         sh.D = 80;
         sh.V_D = 80;
         sh.dtype = .float16;
-        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax_pad96, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax_pad96, std.meta.activeTag(stock.plan(m5_max, sh, .{})));
         sh.D = 72;
         sh.V_D = 72;
         sh.dtype = .bfloat16;
-        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax_pad96, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, false, false, -1, false, true)));
-        try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.full_nax_pad96));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax_pad96, std.meta.activeTag(stock.plan(m5_max, sh, .{})));
+        try std.testing.expectEqual(@as(u64, 0), stock.sdpaStockUnavailableCount(.full_nax_pad96));
     }
     // 12. Asymmetric (96, 64) and (192, 128) head sizes (#1468 Row 5).
     {
@@ -14530,15 +14536,92 @@ test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockS
         sh.D = 192;
         sh.V_D = 128;
         sh.dtype = .bfloat16;
-        try std.testing.expectEqual(std.meta.Tag(Plan).vector_1pass, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).vector_1pass, std.meta.activeTag(stock.plan(m5_max, sh, .{})));
         sh.kL = 2048;
-        try std.testing.expectEqual(std.meta.Tag(Plan).vector_2pass, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).vector_2pass, std.meta.activeTag(stock.plan(m5_max, sh, .{})));
         sh.D = 96;
         sh.V_D = 64;
         sh.qL = 32;
         sh.kL = 64;
-        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
-        try std.testing.expectEqual(std.meta.Tag(Plan).full_steel, std.meta.activeTag(stock.planStockSdpaF16F32(m4_max, sh, true, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.plan(m5_max, sh, .{ .is_causal = true })));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_steel, std.meta.activeTag(stock.plan(m4_max, sh, .{ .is_causal = true })));
+    }
+    // 13. Exhaustive Cartesian branch matrix: single-pass `plan` MUST agree 1:1 with Stock MLX
+    //     Layer-1 (`forceFusedRefusalReason` + `stockSdpaChoice`) across every device, dtype,
+    //     head dim pair, GQA ratio, qL, kL, mask/causal/sinks/window/force_fused/tf32 combination.
+    {
+        const devs = [_]qs.device.DeviceInfo{ m5_max, m5_base, m4_max, m3_ultra, pv_gpu };
+        const dts = [_]qs.DType{ .float16, .bfloat16, .float32 };
+        const dims = [_][2]u32{
+            .{ 32, 32 },   .{ 64, 64 },   .{ 72, 72 },   .{ 80, 80 },
+            .{ 96, 96 },   .{ 96, 64 },   .{ 128, 128 }, .{ 192, 192 },
+            .{ 192, 128 }, .{ 256, 256 }, .{ 512, 512 },
+        };
+        const heads = [_][2]u32{ .{ 4, 4 }, .{ 8, 2 }, .{ 16, 2 }, .{ 8, 1 } };
+        const q_lens = [_]u32{ 1, 2, 6, 12, 512, 1024, 2048 };
+        const k_lens = [_]u32{ 8, 64, 128, 512, 1024, 2048, 8192 };
+        const mode_opts = [_]struct { causal: bool, mask: bool, sinks: bool, win: i32, ff: bool, tf32: bool }{
+            .{ .causal = false, .mask = false, .sinks = false, .win = -1, .ff = false, .tf32 = true },
+            .{ .causal = true, .mask = false, .sinks = false, .win = -1, .ff = false, .tf32 = true },
+            .{ .causal = false, .mask = true, .sinks = false, .win = -1, .ff = false, .tf32 = true },
+            .{ .causal = true, .mask = false, .sinks = true, .win = -1, .ff = false, .tf32 = true },
+            .{ .causal = true, .mask = false, .sinks = false, .win = 256, .ff = false, .tf32 = true },
+            .{ .causal = true, .mask = false, .sinks = false, .win = -1, .ff = true, .tf32 = true },
+            .{ .causal = true, .mask = false, .sinks = false, .win = -1, .ff = false, .tf32 = false },
+        };
+        for (devs) |dev_i| {
+            for (dts) |dt| {
+                for (dims) |dm| {
+                    for (heads) |hd| {
+                        for (q_lens) |ql| {
+                            for (k_lens) |kl| {
+                                const sh: stock.StockSdpaShape = .{
+                                    .B = 1,
+                                    .H = hd[0],
+                                    .kvH = hd[1],
+                                    .qL = ql,
+                                    .kL = kl,
+                                    .D = dm[0],
+                                    .V_D = dm[1],
+                                    .dtype = dt,
+                                };
+                                for (mode_opts) |mo| {
+                                    const p = stock.plan(dev_i, sh, .{
+                                        .is_causal = mo.causal,
+                                        .has_arr_mask = mo.mask,
+                                        .has_sinks = mo.sinks,
+                                        .window_size = mo.win,
+                                        .force_fused = mo.ff,
+                                        .enable_tf32 = mo.tf32,
+                                        .is_gpu_stream = true,
+                                    });
+                                    const has_mask = mo.causal or mo.mask;
+                                    if (mo.ff) {
+                                        if (stock.forceFusedRefusalReason(dev_i, sh, has_mask, mo.mask, mo.causal, mo.sinks, mo.win, false, mo.tf32)) |reason| {
+                                            try std.testing.expectEqual(std.meta.Tag(Plan).refuse_force_fused, std.meta.activeTag(p));
+                                            try std.testing.expectEqualStrings(reason, p.refuse_force_fused);
+                                            continue;
+                                        }
+                                    }
+                                    const ch = stock.stockSdpaChoice(dev_i, sh, has_mask, mo.mask, mo.causal, mo.sinks, mo.win, false, mo.ff, mo.tf32);
+                                    switch (ch) {
+                                        .unfused => try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(p)),
+                                        .split_nax => try std.testing.expect(std.meta.activeTag(p) == .split_nax or (std.meta.activeTag(p) == .unavailable and p.unavailable == .split_nax)),
+                                        .split_metal => try std.testing.expect(std.meta.activeTag(p) == .split_steel or (std.meta.activeTag(p) == .unavailable and p.unavailable == .split_metal)),
+                                        .vector_2pass => try std.testing.expect(std.meta.activeTag(p) == .vector_2pass or (std.meta.activeTag(p) == .unavailable and p.unavailable == .vector_2pass)),
+                                        .vector => try std.testing.expect(std.meta.activeTag(p) == .vector_1pass or (std.meta.activeTag(p) == .unavailable and p.unavailable == .vector)),
+                                        .full_nax => try std.testing.expect(std.meta.activeTag(p) == .full_nax or (std.meta.activeTag(p) == .unavailable and p.unavailable == .full_nax)),
+                                        .full_steel => try std.testing.expect(std.meta.activeTag(p) == .full_steel or (std.meta.activeTag(p) == .unavailable and p.unavailable == .full_steel)),
+                                        .full_blocked_d512 => try std.testing.expect(std.meta.activeTag(p) == .full_blocked_d512 or (std.meta.activeTag(p) == .unavailable and p.unavailable == .full_blocked_d512)),
+                                        .full_nax_pad96 => try std.testing.expect(std.meta.activeTag(p) == .full_nax_pad96 or (std.meta.activeTag(p) == .unavailable and p.unavailable == .full_nax_pad96)),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -17468,6 +17551,17 @@ test {
     _ = @import("memory_budget_owner_tests.zig");
 }
 
+test "mlx_compat: #1514 kv_alloc scope: take closes the rule until leave" {
+    const kv = qs.mlx.kv_alloc;
+    const outer = kv.enter(.grow);
+    defer kv.leave(outer);
+    const got = kv.take();
+    try std.testing.expectEqual(kv.Rule.grow, got.?);
+    try std.testing.expectEqual(@as(?kv.Rule, null), kv.take());
+    kv.leave(got);
+    try std.testing.expectEqual(kv.Rule.grow, kv.take().?);
+}
+
 test "random keys: one sequence per thread, seeding one leaves the others alone" {
     const RandomSequence = qs.mlx.RandomSequence;
     const T = struct {
@@ -18543,6 +18637,259 @@ test "mlx: #1457 single-array collapse_contiguous_dims, large binary vv2/vs2/sv2
         try std.testing.expectEqual(@as(?[2]u32, null), su.computeUnaryV2Grid(&.{ 4, 0 }, &.{ 1, 1 }, 1));
         try std.testing.expectEqual(@as(?[2]u32, null), su.computeUnaryV2Grid(&.{4}, &.{1}, 0));
     }
+}
+
+test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residency, backpressure, wide bypass, and free-on-release" {
+    const FakeExact = struct {
+        var dev_raw: u8 = 0;
+        var queue_raw: u8 = 0;
+        var adds: std.atomic.Value(usize) = .init(0);
+        var removes: std.atomic.Value(usize) = .init(0);
+        var flushes: std.atomic.Value(usize) = .init(0);
+        var freed_ptrs: std.atomic.Value(usize) = .init(0);
+        var alloc_lens_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+        var alloc_map: [64]struct { ptr: usize = 0, len: usize = 0 } = @splat(.{});
+
+        fn reset() void {
+            adds.store(0, .release);
+            removes.store(0, .release);
+            flushes.store(0, .release);
+            freed_ptrs.store(0, .release);
+            _ = std.c.pthread_mutex_lock(&alloc_lens_mu);
+            defer _ = std.c.pthread_mutex_unlock(&alloc_lens_mu);
+            alloc_map = @splat(.{});
+        }
+
+        fn resAdd(_: *anyopaque, _: *anyopaque) void {
+            _ = adds.fetchAdd(1, .monotonic);
+        }
+        fn resRemove(_: *anyopaque, _: *anyopaque) void {
+            _ = removes.fetchAdd(1, .monotonic);
+        }
+        fn resCommit(_: *anyopaque) void {}
+        fn flushCb(_: *anyopaque) void {
+            _ = flushes.fetchAdd(1, .acq_rel);
+        }
+
+        var fail_alloc: std.atomic.Value(bool) = .init(false);
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            if (fail_alloc.load(.acquire)) return qs.Error.OutOfMemory;
+            // Allocate metadata-only slice capped at 64 KiB backing while reporting logical `len`
+            // so 16+ MiB backpressure tests do not burn host RAM in headless unit tests.
+            const host_len = @min(len, 64 * 1024);
+            const slice = std.heap.c_allocator.alloc(u8, host_len) catch return qs.Error.OutOfMemory;
+            _ = std.c.pthread_mutex_lock(&alloc_lens_mu);
+            defer _ = std.c.pthread_mutex_unlock(&alloc_lens_mu);
+            for (&alloc_map) |*slot| {
+                if (slot.ptr == 0) {
+                    slot.* = .{ .ptr = @intFromPtr(slice.ptr), .len = host_len };
+                    break;
+                }
+            }
+            return .{ .raw = @ptrCast(slice.ptr), .host_ptr = slice.ptr, .len = len, .domain = domain };
+        }
+
+        fn bufRelease(raw: *anyopaque) void {
+            const addr = @intFromPtr(raw);
+            var host_len: usize = 0;
+            {
+                _ = std.c.pthread_mutex_lock(&alloc_lens_mu);
+                defer _ = std.c.pthread_mutex_unlock(&alloc_lens_mu);
+                for (&alloc_map) |*slot| {
+                    if (slot.ptr == addr) {
+                        host_len = slot.len;
+                        slot.* = .{};
+                        break;
+                    }
+                }
+            }
+            if (host_len > 0) {
+                const p: [*]u8 = @ptrCast(raw);
+                std.heap.c_allocator.free(p[0..host_len]);
+                _ = freed_ptrs.fetchAdd(1, .acq_rel);
+            }
+        }
+
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = resAdd,
+            .residencyRemove = resRemove,
+            .residencyCommit = resCommit,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+    FakeExact.reset();
+
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .page_size, 16 * 1024, .host);
+    try prof.setField(std.testing.allocator, .total_memory_bytes, 4 * 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 2 * 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 2 * 1024 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .unified_memory, true, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    const dev: qs.Device = .{
+        .vt = &FakeExact.vt,
+        .raw = @ptrCast(&FakeExact.dev_raw),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .matrix_accel = .none },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    const queue: qs.Stream = .{ .vt = &FakeExact.vt, .raw = @ptrCast(&FakeExact.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, FakeExact.resAdd, FakeExact.resRemove, FakeExact.resCommit, &facts.ledger);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    defer pool.deinit();
+
+    var active_bytes = std.atomic.Value(usize).init(0);
+    var memory_limit = std.atomic.Value(usize).init(512 * 1024 * 1024);
+    var flush_dummy: u8 = 0;
+    pool.setBackpressure(&active_bytes, &memory_limit, @ptrCast(&flush_dummy), &FakeExact.flushCb);
+
+    // 1. Page-exact rounding: 16 MiB + 1 byte -> 16 MiB + 16 KiB (NOT 24 MiB slab class).
+    const req1: usize = 16 * 1024 * 1024 + 1;
+    const expected1: usize = 16 * 1024 * 1024 + 16 * 1024;
+    const pb_exact = try pool.acquireExact(req1, .idle);
+    try std.testing.expect(pb_exact.exact);
+    try std.testing.expectEqual(qs.pool.UNPOOLED_CLASS, pb_exact.class_idx);
+    try std.testing.expect(!pb_exact.from_pool);
+    try std.testing.expectEqual(@as(u64, 0), pb_exact.wide_gen);
+    try std.testing.expectEqual(expected1, pb_exact.capacity);
+    try std.testing.expectEqual(req1, pb_exact.requested);
+    try std.testing.expectEqual(expected1, pool.kv_usage.kv_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), pool.kv_usage.kv_buffers.load(.monotonic));
+    try std.testing.expect(pb_exact.buf.isWired());
+    try std.testing.expectEqual(@as(u64, expected1), facts.ledger.snapshot().reserved);
+
+    // Normal acquire and acquireExactIdle (weights) keep exact == false.
+    const norm_req: usize = 1024 * 1024 + 1;
+    const pb_norm = try pool.acquireForGpu(norm_req);
+    try std.testing.expect(!pb_norm.exact);
+    try std.testing.expectEqual(@as(usize, 1536 * 1024), pb_norm.capacity);
+    try std.testing.expectEqual(norm_req, pb_norm.requested);
+    try std.testing.expectEqual(@as(usize, 1536 * 1024), pool.kv_usage.large_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1536 * 1024 - norm_req), pool.kv_usage.large_waste.load(.monotonic));
+    const pb_weight = try pool.acquireExactIdle(64 * 1024);
+    try std.testing.expect(!pb_weight.exact);
+    try std.testing.expectEqual(qs.pool.UNPOOLED_CLASS, pb_weight.class_idx);
+
+    // 2. Release of exact buffer frees immediately (never pooled in live_pooled_bytes) and releases ledger.
+    const freed_before = FakeExact.freed_ptrs.load(.acquire);
+    pool.release(pb_exact);
+    try std.testing.expectEqual(freed_before + 1, FakeExact.freed_ptrs.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, pb_norm.capacity + pb_weight.capacity), facts.ledger.snapshot().reserved);
+
+    // Releasing normal slab pools it and decrements large_* counters; releasing weight frees it.
+    pool.release(pb_norm);
+    pool.release(pb_weight);
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.large_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.large_waste.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1536 * 1024), pool.pooledBytes());
+
+    // 3. Memory-limit backpressure fires on large exact miss when active + miss > memory_limit.
+    active_bytes.store(500 * 1024 * 1024, .release);
+    const flushes_before = FakeExact.flushes.load(.acquire);
+    const pb_bp = try pool.acquireExact(20 * 1024 * 1024, .idle);
+    try std.testing.expect(pb_bp.exact);
+    try std.testing.expectEqual(@as(usize, 20 * 1024 * 1024), pb_bp.capacity);
+    try std.testing.expect(FakeExact.flushes.load(.acquire) >= flushes_before + 1);
+    // Pooled slab was evicted under memory pressure.
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+    pool.release(pb_bp);
+
+    // 4. Wide reserve bypass: exact acquire must not draw from wide_idle.
+    active_bytes.store(0, .release);
+    const arm_res = pool.wideReserveSet(1024 * 1024, &.{2 * 1024 * 1024});
+    try std.testing.expectEqual(@as(c_int, 0), arm_res.rc);
+    const pb_no_wide = try pool.acquireExact(1024 * 1024 + 4096, .idle);
+    try std.testing.expect(pb_no_wide.exact);
+    try std.testing.expectEqual(@as(u64, 0), pb_no_wide.wide_gen);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024 + 16 * 1024), pb_no_wide.capacity);
+    pool.release(pb_no_wide);
+    _ = pool.wideReserveSet(0, &.{});
+
+    // 5. Edge sizes (0, 16384, 16385, 32768), > 1 GiB request, alignUpChecked overflow, and failed alloc.
+    memory_limit.store(2 * 1024 * 1024 * 1024, .release);
+    const edge_cases = [_]struct { req: usize, want: usize }{
+        .{ .req = 0, .want = 16 * 1024 },
+        .{ .req = 16 * 1024, .want = 16 * 1024 },
+        .{ .req = 16 * 1024 + 1, .want = 32 * 1024 },
+        .{ .req = 32 * 1024, .want = 32 * 1024 },
+        .{ .req = 1024 * 1024 * 1024 + 4096, .want = 1024 * 1024 * 1024 + 16 * 1024 },
+    };
+    for (edge_cases) |ec| {
+        const pb = try pool.acquireExact(ec.req, .idle);
+        try std.testing.expect(pb.exact);
+        try std.testing.expectEqual(ec.want, pb.capacity);
+        try std.testing.expectEqual(ec.want, pool.kv_usage.kv_bytes.load(.monotonic));
+        try std.testing.expectEqual(@as(usize, 1), pool.kv_usage.kv_buffers.load(.monotonic));
+        pool.release(pb);
+        try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
+        try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    }
+
+    // Overflow in alignUpChecked returns OutOfMemory with zero ledger/kv_usage leak.
+    try std.testing.expectError(qs.Error.OutOfMemory, pool.acquireExact(std.math.maxInt(usize), .idle));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().reserved);
+
+    // Failed backend allocation returns OutOfMemory and leaves kv_usage & ledger at 0.
+    FakeExact.fail_alloc.store(true, .release);
+    defer FakeExact.fail_alloc.store(false, .release);
+    try std.testing.expectError(qs.Error.OutOfMemory, pool.acquireExact(64 * 1024, .idle));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.kv_usage.kv_buffers.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().reserved);
 }
 
 test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and passes inline-scalar patches to encReplayBatch" {

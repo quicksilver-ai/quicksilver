@@ -124,6 +124,8 @@ fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
     _ = run_flatten.addDepFileOutputArg("kernel_units.d");
     run_flatten.addArg("--preamble");
     run_flatten.addFileArg(b.path("src/mlx_compat/indexing_jit_preamble.metal"));
+    run_flatten.addArg("--preamble");
+    run_flatten.addFileArg(b.path("src/mlx_compat/compiled_jit_preamble.metal"));
     for (unit_paths.items) |up| {
         run_flatten.addFileArg(b.path(up));
         run_flatten.addFileInput(b.path(up[0 .. up.len - ".unit".len]));
@@ -1320,6 +1322,40 @@ fn addEnvPluginNegChecks(
     return step;
 }
 
+/// A name that is no exported `mlx_*` function, or one that `compile_recipes.zig` does not know, must stop the build. No call
+/// can find that out at run time.
+fn addMlxCompileNegChecks(b: *std.Build, qs_mod: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step {
+    const step = b.step("mlx-compile-neg-check", "Check that mx.compile refuses unknown C API names at compile time");
+    const wf = b.addWriteFiles();
+    for ([_]struct { name: []const u8, use: []const u8, refusal: ?[]const u8 }{
+        .{ .name = "known", .use = "@TypeOf(t.declared(qs.mlx, \"mlx_exp\")) == void or t.primitiveOf(\"mlx_arange\") != .Arange", .refusal = null },
+        .{ .name = "no-function", .use = "@TypeOf(t.declared(qs.mlx, \"mlx_no_such_function\")) == void", .refusal = "has no member named 'mlx_no_such_function'" },
+        .{ .name = "no-recipe", .use = "t.primitiveOf(\"mlx_no_such_function\") == .Matmul", .refusal = "compile_recipes.zig does not say what MLX builds for mlx_no_such_function" },
+    }) |case| {
+        const src = wf.add(b.fmt("mlx_compile_{s}.zig", .{case.name}), b.fmt(
+            \\const qs = @import("quicksilver");
+            \\const t = qs.mlx.compile_trace;
+            \\pub export fn qs_test_mlx_compile_name() bool {{
+            \\    return comptime ({s});
+            \\}}
+            \\
+        , .{case.use}));
+        const obj = b.addObject(.{
+            .name = b.fmt("mlx-compile-neg-{s}", .{case.name}),
+            .root_module = b.createModule(.{
+                .root_source_file = src,
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+            }),
+        });
+        if (case.refusal) |text| obj.expect_errors = .{ .contains = text };
+        step.dependOn(&obj.step);
+    }
+    return step;
+}
+
 /// Single helper wiring `src/zigcheck/` (std.zig.Ast owner-rule checker) into `test_step`.
 /// The runner walks the repo without declared file inputs, so it must NEVER be cached:
 /// leaves `stdio = .infer_from_args` with no output args, sets `has_side_effects = true`,
@@ -2125,6 +2161,29 @@ pub fn build(b: *std.Build) void {
     b.step("residency-hold-test", "Run residency hold-list, reuse-gate, and completion-handler unit tests").dependOn(&run_residency_hold.step);
 
     const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
+
+    // The grouping rules of `mx.compile` against MLX's own passes, which run on a stand-in for its array class.
+    const compile_groups_mod = b.createModule(.{
+        .root_source_file = b.path("src/mlx_compat/compile_groups_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
+    compile_groups_mod.addIncludePath(b.path("src/mlx_compat/compile_oracle"));
+    compile_groups_mod.addIncludePath(b.path("packages/mlx_stock_metal"));
+    for ([_][]const u8{
+        "src/mlx_compat/compile_oracle/oracle.cpp",
+        "packages/mlx_stock_metal/mlx/compile/trace.cpp",
+        "packages/mlx_stock_metal/mlx/compile/simplify.cpp",
+        "packages/mlx_stock_metal/mlx/compile/fuse.cpp",
+    }) |file| compile_groups_mod.addCSourceFile(.{ .file = b.path(file), .flags = &.{"-std=c++20"} });
+    const run_compile_groups = b.addRunArtifact(addQsTest(b, "mlx-compile-groups-test", compile_groups_mod, filters));
+    b.step("mlx-compile-groups-test", "Compare the grouping rules of mx.compile with MLX's own passes").dependOn(&run_compile_groups.step);
+    qs_test_step.dependOn(&run_compile_groups.step);
+    qs_test_step.dependOn(addMlxCompileNegChecks(b, qs_mod, target, optimize));
+    test_step.dependOn(&run_compile_groups.step);
     qs_test_step.dependOn(&run_cpu.step);
     qs_test_step.dependOn(&run_core_unit.step);
     qs_test_step.dependOn(&run_lifecycle_handle.step);

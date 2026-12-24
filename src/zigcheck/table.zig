@@ -446,6 +446,20 @@ pub const computed_allow = [_]Allow{
         .remover = "ZC2 / c_abi_symbols",
     },
     .{
+        .site = .{ .path = "src/mlx_compat/compile_trace.zig", .decl = "declared" },
+        .name = "@field",
+        .count = 2,
+        .reason = "comptime lookup of an exported function or its mx.compile recipe by the one C API name (#1351)",
+        .remover = "none: one lookup of a function by its C API name",
+    },
+    .{
+        .site = .{ .path = "src/mlx_compat/compile_trace.zig", .decl = "declares" },
+        .name = "@hasDecl",
+        .count = 1,
+        .reason = "comptime question whether an exported function has an mx.compile recipe (#1351)",
+        .remover = "none: one lookup of a function by its C API name",
+    },
+    .{
         .site = .{ .path = "src/test_operands.zig", .decl = "Case.dimsAllow" },
         .name = "@field",
         .count = 1,

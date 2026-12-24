@@ -121,7 +121,11 @@ pub const stock_sdpa_blocked = @import("stock_sdpa_blocked.zig");
 pub const stock_qqmm = @import("stock_qqmm.zig");
 pub const prewarm = @import("prewarm.zig");
 pub const compile_fuse = @import("compile_fuse.zig");
+pub const compile_groups = @import("compile_groups.zig");
+pub const compile_trace = @import("compile_trace.zig");
+pub const compile_kernel = @import("compile_kernel.zig");
 pub const order_window = @import("order_window.zig");
+pub const kv_alloc = @import("kv_alloc.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
 /// MLX's order, whatever the process default (`QUICKSILVER_MATH_ORDER`, `qs_ext_set_math_order`).
@@ -494,7 +498,17 @@ pub inline fn runApiCInt(
     var frame: ErrFrame = .{ .prev = tls_err_frame };
     tls_err_frame = &frame;
     defer tls_err_frame = frame.prev;
-    const rc = @call(.auto, impl, args);
+    const rc = blk: {
+        if (compile_trace.active) |t| {
+            // The one place that records calls for `mx.compile`.
+            if (comptime compile_trace.isRecorded(op, @TypeOf(impl))) break :blk t.record(op, impl, args);
+            if (compile_trace.refusal(op, args)) |text| break :blk failErr(text);
+        }
+        if (comptime Lineage.evaluates(op)) Lineage.evaluated();
+        const done = @call(.auto, impl, args);
+        if (comptime compile_trace.isRecorded(op, @TypeOf(impl)) or std.mem.eql(u8, op, "mlx_closure_apply")) if (done == 0) Lineage.note(args);
+        break :blk done;
+    };
     if (rc != 0) finalizeErrFrame(op, &frame, true);
     return rc;
 }
@@ -509,6 +523,7 @@ pub inline fn runApiCheck(
     var frame: ErrFrame = .{ .prev = tls_err_frame };
     tls_err_frame = &frame;
     defer tls_err_frame = frame.prev;
+    if (comptime Lineage.evaluates(op)) Lineage.evaluated();
     const res = @call(.auto, impl, args);
     if (is_err(res)) finalizeErrFrame(op, &frame, require_msg);
     return res;
@@ -532,6 +547,112 @@ pub inline fn runApiErrorUnion(
         return err;
     };
 }
+
+/// Which arrays an array was made from since the last evaluation, for MLX's refusal of a compiled function that captures what
+/// was made from its own argument. MLX walks the unevaluated graph; here nothing is left to walk, so calls note it, but only
+/// while functions are being compiled: from an `mlx_compile` or a trace until `WATCHED` evaluations without another. At other
+/// times a call pays one load. An evaluation of any array forgets all, where MLX forgets what went into that array. So a
+/// refusal can be missing, never wrong.
+pub const Lineage = struct {
+    /// The evaluations that had been counted.
+    era: u32 = 0,
+    /// `TOO_MANY` if there were more, or if one of them had too many.
+    n: u8 = 0,
+    from: [6]u64 = undefined,
+
+    const TOO_MANY = 255;
+    const WATCHED = 16;
+    var g_watched: std.atomic.Value(u32) = .init(0);
+    var g_era: std.atomic.Value(u32) = .init(1);
+    var g_next_id: std.atomic.Value(u64) = .init(1);
+
+    fn evaluates(comptime op: []const u8) bool {
+        for ([_][]const u8{ "mlx_eval", "mlx_async_eval", "mlx_array_eval", "mlx_array_item", "mlx_array_data", "mlx_array_tostring", "mlx_save" }) |p| {
+            if (std.mem.startsWith(u8, op, p)) return true;
+        }
+        return false;
+    }
+
+    pub fn watch() void {
+        g_watched.store(WATCHED, .monotonic);
+    }
+
+    pub fn forget() void {
+        g_watched.store(0, .monotonic);
+        _ = g_era.fetchAdd(1, .monotonic);
+    }
+
+    /// The last evaluation that counts makes all notes old, and none are taken after it.
+    fn evaluated() void {
+        const left = g_watched.load(.monotonic);
+        if (left == 0) return;
+        g_watched.store(left - 1, .monotonic);
+        _ = g_era.fetchAdd(1, .monotonic);
+    }
+
+    fn idOf(box: *ArrayBox) u64 {
+        const id = box.lineage_id.load(.monotonic);
+        if (id != 0) return id;
+        const fresh = g_next_id.fetchAdd(1, .monotonic);
+        return box.lineage_id.cmpxchgStrong(0, fresh, .monotonic, .monotonic) orelse fresh;
+    }
+
+    fn add(self: *Lineage, id: u64) void {
+        if (self.n == TOO_MANY) return;
+        for (self.from[0..self.n]) |x| if (x == id) return;
+        if (self.n == self.from.len) {
+            self.n = TOO_MANY;
+            return;
+        }
+        self.from[self.n] = id;
+        self.n += 1;
+    }
+
+    fn addArray(self: *Lineage, a: mlx_array) void {
+        if (self.n == TOO_MANY) return;
+        const box = compile_host.boxOf(a) orelse return;
+        if (box.storage == .empty) return;
+        if (box.lineage.era == self.era) {
+            if (box.lineage.n == TOO_MANY) {
+                self.n = TOO_MANY;
+                return;
+            }
+            for (box.lineage.from[0..box.lineage.n]) |id| self.add(id);
+        }
+        self.add(idOf(box));
+    }
+
+    /// `args` are those of a call that made arrays.
+    inline fn note(args: anytype) void {
+        if (g_watched.load(.monotonic) != 0) noteAll(args);
+    }
+
+    noinline fn noteAll(args: anytype) void {
+        var all: Lineage = .{ .era = g_era.load(.monotonic) };
+        inline for (args) |a| switch (@TypeOf(a)) {
+            mlx_array => all.addArray(a),
+            mlx_vector_array => for (compile_host.vectorItems(a)) |x| all.addArray(x),
+            else => {},
+        };
+        inline for (args) |a| switch (@TypeOf(a)) {
+            *mlx_array => all.give(a.*),
+            *mlx_vector_array => for (compile_host.vectorItems(a.*)) |x| all.give(x),
+            else => {},
+        };
+    }
+
+    /// A result that somebody else holds already is one of the arguments.
+    fn give(self: *const Lineage, a: mlx_array) void {
+        const box = compile_host.boxOf(a) orelse return;
+        if (box.cpuRefCount() == 1) box.lineage = self.*;
+    }
+
+    fn contains(box: *const ArrayBox, arg: *const ArrayBox) bool {
+        const id = arg.lineage_id.load(.monotonic);
+        if (id == 0 or box.lineage.n == TOO_MANY or box.lineage.era != g_era.load(.monotonic)) return false;
+        return std.mem.indexOfScalar(u64, box.lineage.from[0..box.lineage.n], id) != null;
+    }
+};
 
 pub fn failErr(msg: []const u8) c_int {
     writeFrameError(msg, null);
@@ -3319,8 +3440,14 @@ pub fn compileInBackground(key: root.PipelineCache.StaticKey) void {
     var name: [160]u8 = undefined;
     if (key.name.len > name.len) return;
     @memcpy(name[0..key.name.len], key.name);
-    const thread = std.Thread.spawn(.{}, Worker.run, .{ key.source, name, key.name.len, key.math_mode }) catch return;
+    _ = inBackground(Worker.run, .{ key.source, name, key.name.len, key.math_mode });
+}
+
+/// Runs a function on a thread of its own that nobody waits for. False if there is none to have.
+pub fn inBackground(comptime run: anytype, args: anytype) bool {
+    const thread = std.Thread.spawn(.{}, run, args) catch return false;
     thread.detach();
+    return true;
 }
 
 threadlocal var tls_session: ?*ActiveSession = null;
@@ -3539,8 +3666,10 @@ const LazyInitSpec = struct {
             scale: ?*ArrayBox,
         },
         quant_out: struct { group: *LazyQuantGroup, slot: u8 },
-        compile_node: struct { tape: *CompileTape, node_idx: u16 },
-        compile_arg: struct { tape: *CompileTape, arg_idx: u8, backing: *ArrayBox },
+        /// An array of a function that `compile_trace` records. It has no storage.
+        traced: struct { trace: *compile_trace.Trace, id: u32 },
+        /// The result of a call that runs in shape-only mode.
+        shape_only,
         file_load: FileLoadSpec,
         slice_update: LazySliceUpdate,
     },
@@ -3564,11 +3693,8 @@ const LazyInitSpec = struct {
                 if (n.scale) |b| b.release();
             },
             .quant_out => |q| q.group.release(),
-            .compile_node => |c| c.tape.release(),
-            .compile_arg => |ca| {
-                ca.tape.release();
-                ca.backing.release();
-            },
+            .traced => |t| t.trace.release(),
+            .shape_only => {},
             .file_load => |fl| fl.file.release(),
             .slice_update => |u| u.release(),
         }
@@ -4162,6 +4288,8 @@ pub const ArrayBox = struct {
     /// Stock MLX `data_size` and `flags` (`contiguous`, `row_contiguous`, `col_contiguous`).
     data_size: usize = 0,
     layout_flags: LayoutFlags = .{},
+    lineage: Lineage = .{},
+    lineage_id: std.atomic.Value(u64) = .init(0),
     /// Id of this array in the order window, if an operation that may be fused away wrote it; else 0. Clearing it rules the
     /// fusion out, because the window then never hears that the array was freed.
     value_id: std.atomic.Value(u32) = .init(0),
@@ -4172,13 +4300,13 @@ pub const ArrayBox = struct {
         } else |_| switch (self.logical_dtype) {
             .float64 => {
                 std.debug.assert(self._tensor_raw.dtype == .uint64);
-                std.debug.assert(self.mat_state.load(.acquire) == 0);
-                std.debug.assert(self.storage == .host_buf or self.storage == .view_of);
+                std.debug.assert(self.mat_state.load(.acquire) == 0 or compile_trace.shape_only != null);
+                std.debug.assert(self.storage == .host_buf or self.storage == .view_of or compile_trace.shape_only != null);
             },
             .complex64 => {
                 if (self.storage != .empty) {
                     std.debug.assert(self._tensor_raw.dtype == .uint64);
-                    std.debug.assert(self.mat_state.load(.acquire) == 0);
+                    std.debug.assert(self.mat_state.load(.acquire) == 0 or compile_trace.shape_only != null);
                 }
             },
             else => unreachable,
@@ -4189,7 +4317,7 @@ pub const ArrayBox = struct {
     /// the given layout (strides, data_size, flags).
     fn retagAsComplex64WithLayout(self: *ArrayBox, l: TensorLayout) *LogicalBox {
         std.debug.assert(self._tensor_raw.dtype == .uint64);
-        std.debug.assert(self.mat_state.load(.acquire) == 0);
+        std.debug.assert(self.mat_state.load(.acquire) == 0 or compile_trace.shape_only != null);
         self.logical_dtype = .complex64;
         self._tensor_raw.ndim = l.ndim;
         self._tensor_raw.shape = l.shape;
@@ -4225,8 +4353,13 @@ pub const ArrayBox = struct {
         self.layout_flags = LayoutFlags.forContiguous(self._tensor_raw.shapeSlice());
     }
 
-    inline fn toLogical(self: *ArrayBox) *LogicalBox {
+    pub inline fn toLogical(self: *ArrayBox) *LogicalBox {
         return @ptrCast(self);
+    }
+
+    /// The shape, as long as the array lives.
+    fn dimsSlice(self: *const ArrayBox) []const i32 {
+        return self._tensor_raw.shape[0..self._tensor_raw.ndim];
     }
 
     inline fn toLogicalConst(self: *const ArrayBox) *const LogicalBox {
@@ -4310,6 +4443,7 @@ pub const ArrayBox = struct {
     /// and syncs all `.view_of` relative byte offsets and backing handles.
     inline fn materializeIfLazy(self: *ArrayBox) ext.Error!void {
         if (self.mat_state.load(.acquire) == 0) return;
+        if (compile_trace.shape_only != null) return; // only a read of the bytes needs them, see `ensureHostReadableRaw`
         return self.materializeSlow();
     }
 
@@ -4421,8 +4555,7 @@ pub const ArrayBox = struct {
     }
 
     /// Single owner ensuring `real_box_in` is materialized and layout-compatible with `target_box`
-    /// before `target_box` adopts its buffer under `g_lazy_mat_mu` (used by both `materializeSlow`
-    /// and `bindLazyToReal`, #1478). MUST be called without `g_lazy_mat_mu` held so nested
+    /// before `target_box` adopts its buffer under `g_lazy_mat_mu` (#1478). MUST be called without `g_lazy_mat_mu` held so nested
     /// materialization (e.g. same-dtype `castBox` / `stop_gradient` returning a still-lazy box) or
     /// contiguous copy (when a sliced, transposed/col-contiguous, broadcast, or reversed input is
     /// bound to a lazy node's promised row-contiguous layout) never deadlocks or misinterprets strides.
@@ -4493,38 +4626,6 @@ pub const ArrayBox = struct {
         self.mat_state.store(0, .release);
     }
 
-    fn bindLazyToReal(self: *ArrayBox, real_box_in: *ArrayBox) ext.Error!void {
-        if (self.mat_state.load(.acquire) == 0) {
-            real_box_in.release();
-            return;
-        }
-        const real_box = try prepareRealBoxForLazyBind(self, real_box_in);
-        _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
-        if (self.mat_state.load(.acquire) == 0) {
-            _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
-            real_box.release();
-            return;
-        }
-        const spec = switch (self.storage) {
-            .lazy_init => |s| s,
-            else => {
-                _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
-                real_box.release();
-                return;
-            },
-        };
-        adoptMaterializedBackingLocked(&self._tensor_raw, real_box) catch |err| {
-            _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
-            real_box.release();
-            return err;
-        };
-        self.storage = .{ .view_of = .{ .parent = real_box, .rel_byte_offset = 0 } };
-        self.mat_state.store(0, .release);
-        _ = std.c.pthread_cond_broadcast(&g_lazy_mat_cond);
-        _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
-        spec.deinit();
-    }
-
     /// Owner helper for `.file_load` batch materialization: shape & dtype of a pending root.
     const FileLoadMeta = struct { dims: [ext.types.MAX_DIMS]i32, ndim: usize, dt: ext.DType };
     inline fn fileLoadMeta(self: *const ArrayBox) FileLoadMeta {
@@ -4575,36 +4676,30 @@ pub const ArrayBox = struct {
         return if (root_bytes >= rel_off_u64) root_bytes - rel_off_u64 else 0;
     }
 
-    fn makeCompileArgProxy(backing: *ArrayBox, tape: *CompileTape, arg_idx: u8) ext.Error!*ArrayBox {
-        const spec = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
-        tape.retain();
-        backing.retain();
-        spec.* = .{ .op = .{ .compile_arg = .{ .tape = tape, .arg_idx = arg_idx, .backing = backing } } };
-        const box = std.heap.c_allocator.create(ArrayBox) catch {
-            spec.deinit();
-            return ext.Error.OutOfMemory;
-        };
-        box.* = .{
-            ._tensor_raw = backing._tensor_raw.clearBacking(),
-            .storage = .{ .lazy_init = spec },
-            .mat_state = .init(1),
-            .logical_dtype = backing.logical_dtype,
-            .layout_flags = backing.layout_flags,
-            .data_size = backing.data_size,
-        };
-        box.syncStridesU();
-        return box;
-    }
-
-    fn compileArgOf(self: *const ArrayBox, tape: *const CompileTape) ?struct { arg_idx: u8, backing: *ArrayBox } {
+    /// The traced array that this box stands for, itself and not a view of one.
+    pub fn tracedValue(self: *const ArrayBox) ?struct { trace: *compile_trace.Trace, id: u32 } {
         if (self.mat_state.load(.acquire) == 0) return null;
         return switch (self.storage) {
             .lazy_init => |spec| switch (spec.op) {
-                .compile_arg => |ca| if (ca.tape == tape) .{ .arg_idx = ca.arg_idx, .backing = ca.backing } else null,
+                .traced => |t| .{ .trace = t.trace, .id = t.id },
                 else => null,
             },
             else => null,
         };
+    }
+
+    /// Whether a shape-only call must do without the bytes of this array: it or the array it views has none yet.
+    fn hasNoStorage(self: *const ArrayBox) bool {
+        if (self.mat_state.load(.acquire) == 0) return false;
+        return switch (self.rootBoxConst().storage) {
+            .lazy_init => |spec| spec.op == .traced or spec.op == .shape_only,
+            else => false,
+        };
+    }
+
+    pub fn hasSpec(self: *const ArrayBox, dt: mlx_dtype, shape: []const i32, any_shape: bool) bool {
+        if (self.logical_dtype != dt or self._tensor_raw.ndim != shape.len or self.storage == .empty) return false;
+        return any_shape or std.mem.eql(i32, self._tensor_raw.shape[0..shape.len], shape);
     }
 
     inline fn gpuTensor(self: *ArrayBox) ext.Error!ext.Tensor {
@@ -4619,7 +4714,7 @@ pub const ArrayBox = struct {
         if (self.logical_dtype == .complex64) {
             if (self.isHostOnlyBuf()) return ext.Error.InvalidDType;
             std.debug.assert(self._tensor_raw.dtype == .uint64);
-            std.debug.assert(self.mat_state.load(.acquire) == 0);
+            std.debug.assert(self.mat_state.load(.acquire) == 0 or compile_trace.shape_only != null);
             return self._tensor_raw;
         }
         return self.gpuTensor();
@@ -4632,12 +4727,16 @@ pub const ArrayBox = struct {
     }
 
     inline fn outputTensor(self: *const ArrayBox) ext.Tensor {
-        std.debug.assert(self.mat_state.load(.acquire) == 0);
+        std.debug.assert(self.mat_state.load(.acquire) == 0 or compile_trace.shape_only != null);
         std.debug.assert((toQsDType(self.logical_dtype) catch null) == self._tensor_raw.dtype);
         return self._tensor_raw;
     }
 
     inline fn hostPtrAfterEnsure(self: *const ArrayBox) ?[*]u8 {
+        if (compile_trace.shape_only) |so| if (self.mat_state.load(.acquire) != 0) {
+            so.read_data = true;
+            return null;
+        };
         std.debug.assert(self.mat_state.load(.acquire) == 0);
         return self._tensor_raw.hostPtr();
     }
@@ -4816,7 +4915,7 @@ pub const ArrayBox = struct {
         }
     }
 
-    fn retain(self: *ArrayBox) void {
+    pub fn retain(self: *ArrayBox) void {
         if (self.activeHold()) |h| {
             h.retain();
         } else {
@@ -4824,7 +4923,7 @@ pub const ArrayBox = struct {
         }
     }
 
-    fn release(self: *ArrayBox) void {
+    pub fn release(self: *ArrayBox) void {
         if (self.activeHold()) |h| {
             h.release();
         } else if (self.host_refs.fetchSub(1, .acq_rel) == 1) {
@@ -4961,7 +5060,16 @@ fn arrFromLogical(box: *LogicalBox) mlx_array {
 }
 
 fn ensureHostReadableRaw(box: *ArrayBox) ext.Error!void {
-    try box.materializeIfLazy();
+    if (compile_trace.shape_only) |so| {
+        if (box.mat_state.load(.acquire) != 0) {
+            // A constant has its bytes. Anything made from an argument has none.
+            if (!box.hasNoStorage()) box.materializeSlow() catch {};
+            if (box.mat_state.load(.acquire) != 0) {
+                so.read_data = true;
+                return ext.Error.NoBackingBuffer;
+            }
+        }
+    } else try box.materializeIfLazy();
     const rb = box.rootBox();
     if (tls_session) |sess| {
         if (sess.record_only) {
@@ -5047,6 +5155,89 @@ fn wrapPooledBox(
     box.assertDTypeInvariant();
     box.syncStridesU();
     return box;
+}
+
+/// `qs_mlx_kv_alloc_stats_t` of `include/quicksilver_ext.h`.
+pub const KvAllocStats = extern struct {
+    kv_bytes: u64 = 0,
+    kv_buffers: u64 = 0,
+    alloc_bytes: u64 = 0,
+    n_born: u64 = 0,
+    n_grow: u64 = 0,
+    n_rows: u64 = 0,
+    n_pad: u64 = 0,
+    n_copy: u64 = 0,
+    large_bytes: u64 = 0,
+    large_waste: u64 = 0,
+};
+
+pub fn kvAllocStats() KvAllocStats {
+    const lease = RuntimeOwner.tryAcquireExisting() orelse return .{};
+    defer lease.release();
+    const u = &lease.rt.pool.kv_usage;
+    return .{
+        .kv_bytes = u.kv_bytes.load(.monotonic),
+        .kv_buffers = u.kv_buffers.load(.monotonic),
+        .alloc_bytes = kv_alloc.allocBytes(),
+        .n_born = kv_alloc.allocs(.born),
+        .n_grow = kv_alloc.allocs(.grow),
+        .n_rows = kv_alloc.allocs(.rows),
+        .n_pad = kv_alloc.allocs(.pad),
+        .n_copy = kv_alloc.allocs(.copy),
+        .large_bytes = u.large_bytes.load(.monotonic),
+        .large_waste = u.large_waste.load(.monotonic),
+    };
+}
+
+/// A page-exact buffer for an output that a KV rule matched, or null when it is small enough for the pool.
+fn acquireKvOutput(rt: *Runtime, rule: kv_alloc.Rule, dims: []const i32, dt: ext.DType, need_bytes: usize) ext.Error!?root.pool.PooledBuf {
+    if (need_bytes < kv_alloc.MIN_BYTES or !rt.ctx.dev.env.kv_exact) return null;
+    const pb = try rt.pool.acquireExact(need_bytes, .idle);
+    const class = if (root.pool.sizeClassFor(need_bytes)) |c| root.pool.CLASS_SIZES[c] else need_bytes;
+    kv_alloc.note(rule, dims, dt, need_bytes, pb.capacity, class, rt.ctx.dev.env.kv_trace);
+    return pb;
+}
+
+/// With the trace on: a large pool output made from a KV array. Either it is a temporary, or a rule is missing.
+fn traceKvReader(inputs: []const *ArrayBox, spec: OutputSpec) void {
+    for (inputs) |ib| if (isKvBox(ib)) return kv_alloc.traceReader(ib.meta().shapeSlice(), spec.dims, spec.dt);
+}
+
+/// True for an array, or a view of one, that a KV rule gave its buffer.
+fn isKvBox(box: *ArrayBox) bool {
+    return switch (box.rootBox().storage) {
+        .pooled_buf => |p| p.pb.exact,
+        else => false,
+    };
+}
+
+/// True when `box` shows every element of its KV buffer. A copy of a part, such as one head or the filled prefix, is a
+/// temporary that can come at every step, so it stays in the pool.
+fn isWholeKvBox(box: *ArrayBox) bool {
+    return readsKvBox(box) and box.meta().elemCount() * box.meta().dtype.byteSize() == box.rootBox().meta().nbytes();
+}
+
+/// `isKvBox` for an operation about to read `box`. A cache with writes that still wait has no buffer yet, so they run first.
+fn readsKvBox(box: *ArrayBox) bool {
+    if (box.mat_state.load(.acquire) != 0) {
+        if (box.lazyFillScalar() != null) return false;
+        box.materializeIfLazy() catch return false; // The operation meets the same error and reports it.
+    }
+    return isKvBox(box);
+}
+
+/// `copyBoxForWrite` for a slice update, which is how a cache starts and is written.
+fn copyCacheForWrite(src: *ArrayBox) ext.Error!*ArrayBox {
+    const kv_scope = kv_alloc.enter(kvRuleForWrite(src));
+    defer kv_alloc.leave(kv_scope);
+    return copyBoxForWrite(src);
+}
+
+/// A slice update writes into `src`: `born` for a zero fill nobody has read yet, `copy` for a KV array.
+fn kvRuleForWrite(src: *ArrayBox) ?kv_alloc.Rule {
+    if (src.lazyFillScalar()) |fill| return if (fill.bits == 0) .born else null;
+    if (src.mat_state.load(.acquire) != 0) return null;
+    return if (isWholeKvBox(src)) .copy else null;
 }
 
 fn allocFreshPooledBox(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Error!*ArrayBox {
@@ -5240,6 +5431,21 @@ fn allocExactHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     return wrapPooledBox(rt, pb, dims, dt);
 }
 
+/// Allocate an exact-sized unpooled device buffer (`UNPOOLED_CLASS`, `exact = false`) for
+/// GPU-filled static weight joins (`mlx_concatenate_axis` of loaded weights). Uses
+/// `acquireExactIdle` (`newBufferWithLength` on Metal) instead of `allocExactHostBox`'s anonymous
+/// `mmap` + `NoCopy`, so XNU charges GPU-written pages directly to `ri_phys_footprint` while
+/// keeping exact sizing (no SlabPool rounding) and immediate release on unload.
+fn allocExactGpuBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
+    const lease = try RuntimeOwner.acquireOrInit();
+    defer lease.release();
+    const rt = lease.rt;
+    const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
+    const logical_len = pooledMinBytes(tmp_t.nbytes());
+    const pb = try rt.pool.acquireExactIdle(logical_len);
+    return wrapPooledBox(rt, pb, dims, dt);
+}
+
 fn makeViewBox(parent: *ArrayBox, t: ext.Tensor) ext.Error!*ArrayBox {
     return makeViewBoxWithOffset(parent, t, 0);
 }
@@ -5370,34 +5576,27 @@ fn makeLazyInitBox(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ext.Er
     return box;
 }
 
-fn makeLazyInitBoxWithLayout(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec, layout_opt: ?TensorLayout) ext.Error!*ArrayBox {
-    const box = try makeLazyInitBox(dims, dt, spec);
-    if (layout_opt) |l| {
-        if (l.flags.contiguous and l.data_size == box.meta().elemCount()) {
-            box.setOutputLayout(l);
-        }
-    }
-    return box;
-}
-
 /// Filling a lazy array never records. The capture session is suspended so the bytes land in real
 /// pooled buffers on stream 0, not a transient capture arena. The compile tape is suspended because
 /// the ops a fill runs (e.g. `random.normal`'s) belong to that array: recorded, they would leave it
 /// waiting on itself. Every path that fills an array enters this scope; nothing else may suspend either.
 const LazyFillScope = struct {
     session: ?*ActiveSession,
-    tape: ?*CompileTape,
+    trace: ?*compile_trace.Trace,
+    shape_only: ?*compile_trace.ShapeOnly,
 
-    fn enter() LazyFillScope {
-        const saved: LazyFillScope = .{ .session = tls_session, .tape = tls_compile_scope };
+    pub fn enter() LazyFillScope {
+        const saved: LazyFillScope = .{ .session = tls_session, .trace = compile_trace.active, .shape_only = compile_trace.shape_only };
         tls_session = null;
-        tls_compile_scope = null;
+        compile_trace.active = null;
+        compile_trace.shape_only = null;
         return saved;
     }
 
-    fn exit(self: LazyFillScope) void {
+    pub fn exit(self: LazyFillScope) void {
         tls_session = self.session;
-        tls_compile_scope = self.tape;
+        compile_trace.active = self.trace;
+        compile_trace.shape_only = self.shape_only;
     }
 };
 
@@ -5408,13 +5607,8 @@ fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ex
         .uniform => |u| materializeRandomUniform(dims, dt, u.key, u.low, u.high),
         .normal => |n| materializeRandomNormal(dims, dt, n.key, n.loc, n.scale),
         .quant_out => |q| materializeQuantSlot(q.group, q.slot),
-        .compile_node => |c| materializeCompileNode(c.tape, c.node_idx),
-        .compile_arg => |ca| blk: {
-            ca.tape.escaped = true;
-            try ca.backing.materializeIfLazy();
-            ca.backing.retain();
-            break :blk ca.backing;
-        },
+        .traced => |t| t.trace.evaluate(t.id),
+        .shape_only => ext.Error.NoBackingBuffer,
         .file_load => |fl| materializeOneFileLoad(dims, dt, fl),
         .slice_update => |*u| materializeSliceUpdate(u),
     };
@@ -5900,6 +6094,18 @@ fn encodeOpAllocN(
     return outs;
 }
 
+/// The results of an operation in shape-only mode: shape, dtype and layout, no storage.
+fn shapeOnlyOutputs(specs: []const OutputSpec, out: []*ArrayBox) ext.Error!void {
+    for (specs, out, 0..) |spec, *box, i| {
+        errdefer for (out[0..i]) |b| b.release();
+        const lazy = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
+        lazy.* = .{ .op = .shape_only };
+        errdefer lazy.deinit();
+        box.* = try makeLazyInitBox(spec.dims, spec.dt, lazy);
+        spec.apply(box.*);
+    }
+}
+
 fn encodeOpImpl(
     comptime has_alloc: bool,
     comptime allow_complex64: bool,
@@ -5913,6 +6119,12 @@ fn encodeOpImpl(
 ) ext.Error!void {
     if (comptime has_alloc) {
         std.debug.assert(outputs.len == 0 and alloc_specs.len == alloc_out.len);
+    }
+    const kv_rule = kv_alloc.take();
+    defer kv_alloc.leave(kv_rule);
+    if (compile_trace.shape_only != null) {
+        if (comptime has_alloc) try shapeOnlyOutputs(alloc_specs, alloc_out);
+        return;
     }
     try materializeFileLoadRoots(inputs);
     for (inputs) |ib| {
@@ -5988,7 +6200,9 @@ fn encodeOpImpl(
             for (alloc_specs, 0..) |spec, i| {
                 const tmp_t = try ext.Tensor.initContiguous(null, 0, null, spec.dims, spec.dt);
                 const need_bytes = pooledMinBytes(tmp_t.nbytes());
-                const pb = try rt.pool.acquireForGpuTimeline(need_bytes);
+                const kv = if (kv_rule) |rule| try acquireKvOutput(rt, rule, spec.dims, spec.dt, need_bytes) else null;
+                if (rt.ctx.dev.env.kv_trace and kv == null and need_bytes >= kv_alloc.MIN_BYTES) traceKvReader(inputs, spec);
+                const pb = kv orelse try rt.pool.acquireForGpuTimeline(need_bytes);
                 alloc_out[i] = try wrapPooledBox(rt, pb, spec.dims, spec.dt);
                 spec.apply(alloc_out[i]);
                 n_alloc = i + 1;
@@ -6158,6 +6372,7 @@ fn encodeCustomOp(
     args: anytype,
 ) ext.Error!void {
     std.debug.assert(out_specs.len == alloc_out.len);
+    if (compile_trace.shape_only != null) return shapeOnlyOutputs(out_specs, alloc_out);
     try materializeFileLoadRoots(inputs);
     for (inputs) |ib| try ib.materializeIfLazy();
     var n_alloc: usize = 0;
@@ -8068,6 +8283,10 @@ pub fn mlx_clear_cache() callconv(.c) c_int {
         const in_use = g_active_bytes.load(.monotonic) +| hc.inflightDeadBytes();
         rt.pool.trimForMemoryLimit(in_use +| clearCacheFloor(hc.budgetBytes()));
     }
+    // Commit any pending `MTLResidencySet` removals (`[r removeAllocation:]` from evicted
+    // pooled or `UNPOOLED_CLASS` buffers) so macOS reclaims freed Metal buffer pages immediately
+    // on model unload rather than waiting for the next command buffer commit.
+    rt.ctx.holdContext().commitResident();
     return 0;
 }
 
@@ -9495,83 +9714,6 @@ pub fn setEnableTf32Override(enable: ?bool) void {
     g_tf32_override.store(code, .release);
 }
 
-const MAX_CLOSURE_ARGS: usize = 32;
-const MAX_CACHED_ARGS: usize = 16;
-const MAX_CACHED_PLANS: usize = 16;
-const MAX_CACHED_OUTPUTS: usize = 8;
-
-const CompileCacheKey = struct {
-    n_args: u8,
-    dtypes: [MAX_CACHED_ARGS]ext.DType = @splat(.float32),
-    ndims: [MAX_CACHED_ARGS]u8 = @splat(0),
-    shapes: [MAX_CACHED_ARGS][ext.types.MAX_DIMS]i32 = @splat(@splat(0)),
-};
-
-const CachedExtSource = union(enum) {
-    arg: u8,
-    captured: *ArrayBox,
-};
-
-const CachedReplayOperand = union(enum) {
-    node: u16,
-    arg: u8,
-    captured: *ArrayBox,
-};
-
-const CachedReplayNode = struct {
-    op: compile_fuse.TapeOp,
-    dtype: ext.DType,
-    force_float: bool,
-    lhs: CachedReplayOperand,
-    rhs: ?CachedReplayOperand,
-};
-
-const CachedOutput = union(enum) {
-    node: u16,
-    arg: u8,
-    const_box: *ArrayBox,
-};
-
-const CachedCompilePlan = struct {
-    key: CompileCacheKey,
-    ext_sources: [compile_fuse.MAX_TAPE_INPUTS]CachedExtSource = undefined,
-    ext_len: usize = 0,
-    kind: union(enum) {
-        fused_one: compile_fuse.MatchResult,
-        fused_two: struct {
-            match: compile_fuse.TwoOutputMatch,
-            out0_is_g: bool,
-        },
-        replay: struct {
-            nodes: [compile_fuse.MAX_TAPE_NODES]CachedReplayNode = undefined,
-            node_len: usize = 0,
-            outputs: [MAX_CACHED_OUTPUTS]CachedOutput = undefined,
-            out_len: usize = 0,
-        },
-    },
-
-    fn deinit(self: *CachedCompilePlan) void {
-        for (self.ext_sources[0..self.ext_len]) |es| {
-            if (es == .captured) es.captured.release();
-        }
-        switch (self.kind) {
-            .fused_one, .fused_two => {},
-            .replay => |rp| {
-                for (rp.nodes[0..rp.node_len]) |rn| {
-                    if (rn.lhs == .captured) rn.lhs.captured.release();
-                    if (rn.rhs) |r| {
-                        if (r == .captured) r.captured.release();
-                    }
-                }
-                for (rp.outputs[0..rp.out_len]) |o| {
-                    if (o == .const_box) o.const_box.release();
-                }
-            },
-        }
-        std.heap.c_allocator.destroy(self);
-    }
-};
-
 const ClosureBox = struct {
     refcount: std.atomic.Value(u32) = .init(1),
     fun: ClosureFn,
@@ -9579,19 +9721,18 @@ const ClosureBox = struct {
     dtor: ?*const fn (?*anyopaque) callconv(.c) void,
     compiled_inner: ?*ClosureBox = null,
     shapeless: bool = false,
-    cache_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    plans: [MAX_CACHED_PLANS]?*CachedCompilePlan = @splat(null),
-    plan_len: usize = 0,
+    cache: compile_trace.Cache = .{},
 
     fn retain(self: *ClosureBox) void {
         _ = self.refcount.fetchAdd(1, .monotonic);
     }
+    /// Runs the function itself.
+    pub fn call(self: *ClosureBox, res: *mlx_vector_array, input: mlx_vector_array) c_int {
+        return mlx_closure_apply(res, .{ .ctx = @ptrCast(self) }, input);
+    }
     fn release(self: *ClosureBox) void {
         if (self.refcount.fetchSub(1, .acq_rel) == 1) {
-            for (self.plans[0..self.plan_len]) |maybe_p| {
-                if (maybe_p) |p| p.deinit();
-            }
-            _ = std.c.pthread_mutex_destroy(&self.cache_mu);
+            self.cache.deinit();
             if (self.compiled_inner) |inner| {
                 inner.release();
             } else if (self.dtor) |d| {
@@ -9600,123 +9741,7 @@ const ClosureBox = struct {
             std.heap.c_allocator.destroy(self);
         }
     }
-
-    fn lookupPlan(self: *ClosureBox, key: CompileCacheKey) ?*CachedCompilePlan {
-        _ = std.c.pthread_mutex_lock(&self.cache_mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.cache_mu);
-        for (self.plans[0..self.plan_len]) |maybe_p| {
-            const p = maybe_p orelse continue;
-            if (std.meta.eql(p.key, key)) return p;
-        }
-        return null;
-    }
-
-    fn insertPlan(self: *ClosureBox, plan: *CachedCompilePlan) void {
-        _ = std.c.pthread_mutex_lock(&self.cache_mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.cache_mu);
-        for (self.plans[0..self.plan_len]) |maybe_p| {
-            const p = maybe_p orelse continue;
-            if (std.meta.eql(p.key, plan.key)) {
-                plan.deinit();
-                return;
-            }
-        }
-        if (self.plan_len < MAX_CACHED_PLANS) {
-            self.plans[self.plan_len] = plan;
-            self.plan_len += 1;
-        } else {
-            plan.deinit();
-        }
-    }
 };
-
-const RecordedCompileNode = struct {
-    meta_node: compile_fuse.TapeNode,
-    raw_a: *ArrayBox,
-    raw_b: ?*ArrayBox = null,
-    arg_a: ?u8 = null,
-    arg_b: ?u8 = null,
-    out_box: *ArrayBox,
-    force_float: bool = false,
-};
-
-const CompileTape = struct {
-    refs: std.atomic.Value(usize) = .init(1),
-    closure_arg_ptrs: [MAX_CLOSURE_ARGS]usize = @splat(0),
-    closure_arg_len: usize = 0,
-    ext_inputs: [compile_fuse.MAX_TAPE_INPUTS]*ArrayBox = undefined,
-    ext_input_dtypes: [compile_fuse.MAX_TAPE_INPUTS]ext.DType = undefined,
-    ext_arg_idx: [compile_fuse.MAX_TAPE_INPUTS]?u8 = @splat(null),
-    ext_input_len: usize = 0,
-    nodes: [compile_fuse.MAX_TAPE_NODES]RecordedCompileNode = undefined,
-    node_len: usize = 0,
-    counted_unfused: bool = false,
-    escaped: bool = false,
-    torn_down: bool = false,
-
-    fn retain(self: *CompileTape) void {
-        _ = self.refs.fetchAdd(1, .monotonic);
-    }
-
-    fn release(self: *CompileTape) void {
-        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
-        self.releaseOwnedBoxes();
-        std.heap.c_allocator.destroy(self);
-    }
-
-    fn releaseOwnedBoxes(self: *CompileTape) void {
-        if (self.torn_down) return;
-        self.torn_down = true;
-        var i: usize = self.node_len;
-        while (i > 0) {
-            i -= 1;
-            self.nodes[i].raw_a.release();
-            if (self.nodes[i].raw_b) |rb| rb.release();
-            self.nodes[i].out_box.release();
-        }
-        for (self.ext_inputs[0..self.ext_input_len]) |inp| {
-            inp.release();
-        }
-        self.node_len = 0;
-        self.ext_input_len = 0;
-    }
-
-    fn isClosureArg(self: *const CompileTape, box: *const ArrayBox) bool {
-        if (box.compileArgOf(self) != null) return true;
-        const p = @intFromPtr(box);
-        for (self.closure_arg_ptrs[0..self.closure_arg_len]) |a| {
-            if (a == p) return true;
-        }
-        return false;
-    }
-
-    fn findNode(self: *const CompileTape, box: *const ArrayBox) ?u16 {
-        for (self.nodes[0..self.node_len], 0..) |n, i| {
-            if (n.out_box == box) return @intCast(i);
-        }
-        return null;
-    }
-
-    fn internInput(self: *CompileTape, box: *ArrayBox, arg_idx: ?u8) ?u16 {
-        for (self.ext_inputs[0..self.ext_input_len], 0..) |existing, i| {
-            if (arg_idx != null) {
-                if (self.ext_arg_idx[i] == arg_idx) return @intCast(i);
-            } else {
-                if (self.ext_arg_idx[i] == null and existing == box) return @intCast(i);
-            }
-        }
-        if (self.ext_input_len >= compile_fuse.MAX_TAPE_INPUTS) return null;
-        const id: u16 = @intCast(self.ext_input_len);
-        box.retain();
-        self.ext_inputs[self.ext_input_len] = box;
-        self.ext_input_dtypes[self.ext_input_len] = box.meta().dtype;
-        self.ext_arg_idx[self.ext_input_len] = arg_idx;
-        self.ext_input_len += 1;
-        return id;
-    }
-};
-
-threadlocal var tls_compile_scope: ?*CompileTape = null;
 
 fn tryReadConstScalarBits(box: *const ArrayBox, target_dt: ext.DType) ?u32 {
     if (box.meta().ndim != 0) return null;
@@ -9746,106 +9771,6 @@ fn tryReadConstScalarBits(box: *const ArrayBox, target_dt: ext.DType) ?u32 {
         .bool_ => if (ptr[0] != 0) 1.0 else 0.0,
     };
     return compile_fuse.f32ToDTypeBits(target_dt, val_f32);
-}
-
-fn boxRootIsTape(box: *const ArrayBox, tape: *const CompileTape) bool {
-    var cur = box;
-    while (true) {
-        switch (cur.storage) {
-            .view_of => |v| cur = v.parent,
-            .lazy_init => |spec| return switch (spec.op) {
-                .compile_node => |c| c.tape == tape,
-                .compile_arg => |ca| ca.tape == tape,
-                else => false,
-            },
-            else => return false,
-        }
-    }
-}
-
-fn classifyOperand(tape: *CompileTape, box: *ArrayBox, target_dt: ext.DType) ?compile_fuse.Operand {
-    if (tape.findNode(box)) |node_idx| {
-        return .{ .node = node_idx };
-    }
-    if (box.compileArgOf(tape)) |ca| {
-        const id = tape.internInput(ca.backing, ca.arg_idx) orelse return null;
-        return .{ .input = id };
-    }
-    // If `box` is a view (e.g. slice) of a recorded node or arg in this tape, materialize it first so
-    // it has a real GPU buffer and marks the tape as escaped (no trace-once caching).
-    if (box.mat_state.load(.acquire) != 0 and boxRootIsTape(box, tape)) {
-        box.materializeIfLazy() catch return null;
-        tape.escaped = true;
-    }
-    if (!tape.isClosureArg(box)) {
-        if (tryReadConstScalarBits(box, target_dt)) |bits| {
-            return .{ .scalar_bits = bits };
-        }
-    }
-    const id = tape.internInput(box, null) orelse return null;
-    return .{ .input = id };
-}
-
-fn bindLazyBoxToReal(lazy_box: *ArrayBox, real_box: *ArrayBox) ext.Error!void {
-    return lazy_box.bindLazyToReal(real_box);
-}
-
-fn replayOp(
-    op: compile_fuse.TapeOp,
-    dtype: ext.DType,
-    force_float: bool,
-    raw_a: *ArrayBox,
-    raw_b: ?*ArrayBox,
-) ext.Error!*ArrayBox {
-    var out_arr = mlx_array_new();
-    errdefer _ = mlx_array_free(out_arr);
-    const s = mlx_default_gpu_stream_new();
-    const a_arr = arrFromBox(raw_a);
-    const rc: c_int = switch (op) {
-        .sigmoid => runStockUnary("sigmoid", .Sigmoid, &out_arr, a_arr, true),
-        .tanh => runStockUnary("tanh", .Tanh, &out_arr, a_arr, true),
-        .erf => runStockUnary("erf", .Erf, &out_arr, a_arr, true),
-        .exp => runStockUnary("exp", .Exp, &out_arr, a_arr, true),
-        .abs => runStockUnary("abs", .Abs, &out_arr, a_arr, false),
-        .negative => runStockUnary("negative", .Negative, &out_arr, a_arr, false),
-        .square => runStockUnary("square", .Square, &out_arr, a_arr, false),
-        .stop_gradient => mlx_stop_gradient(&out_arr, a_arr, s),
-        .astype => mlx_astype(&out_arr, a_arr, fromQsDType(dtype), s),
-        .add => runBinaryOpEager("add", &out_arr, a_arr, arrFromBox(raw_b.?), 0, force_float),
-        .subtract => runBinaryOpEager("subtract", &out_arr, a_arr, arrFromBox(raw_b.?), 1, force_float),
-        .multiply => runBinaryOpEager("multiply", &out_arr, a_arr, arrFromBox(raw_b.?), 2, force_float),
-        .divide => runBinaryOpEager("divide", &out_arr, a_arr, arrFromBox(raw_b.?), 3, force_float),
-        .maximum => runBinaryOpEager("maximum", &out_arr, a_arr, arrFromBox(raw_b.?), 5, force_float),
-        .minimum => runBinaryOpEager("minimum", &out_arr, a_arr, arrFromBox(raw_b.?), 6, force_float),
-        .logaddexp => runBinaryOpEager("logaddexp", &out_arr, a_arr, arrFromBox(raw_b.?), 7, force_float),
-        .power => runBinaryOpEager("power", &out_arr, a_arr, arrFromBox(raw_b.?), 8, force_float),
-    };
-    if (rc != 0) return ext.Error.InvalidShape;
-    const box = deviceBoxFromArr("replayCompileNode", out_arr) orelse return ext.Error.InvalidShape;
-    return box;
-}
-
-fn replayCompileNode(n: RecordedCompileNode) ext.Error!*ArrayBox {
-    return replayOp(n.meta_node.op, n.meta_node.dtype, n.force_float, n.raw_a, n.raw_b);
-}
-
-fn materializeCompileNode(tape: *CompileTape, target_idx: u16) ext.Error!*ArrayBox {
-    if (tape.torn_down or target_idx >= tape.node_len) return ext.Error.InvalidShape;
-    tape.escaped = true;
-
-    if (!tape.counted_unfused) {
-        tape.counted_unfused = true;
-        compile_fuse.recordUnfused();
-    }
-
-    var i: usize = 0;
-    while (i < target_idx) : (i += 1) {
-        if (tape.nodes[i].out_box.mat_state.load(.acquire) != 0) {
-            const real_box = try replayCompileNode(tape.nodes[i]);
-            try bindLazyBoxToReal(tape.nodes[i].out_box, real_box);
-        }
-    }
-    return replayCompileNode(tape.nodes[target_idx]);
 }
 
 fn gdnKernelName(comptime with_beta: bool, a_dt: ext.DType, a_log_dt: ext.DType) ?[:0]const u8 {
@@ -9936,7 +9861,7 @@ fn dispatchFusedGdnGInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchR
     );
 }
 
-fn dispatchFusedGdnGBetaInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.TwoOutputMatch) ext.Error![2]*ArrayBox {
+fn dispatchFusedGdnGBeta(ext_inputs: []const *ArrayBox, m: compile_fuse.TwoOutputMatch) ext.Error![2]*ArrayBox {
     const a_log = ext_inputs[m.in_a_log];
     const c0 = ext_inputs[m.in_a_cand0];
     const c1 = ext_inputs[m.in_a_cand1];
@@ -9981,7 +9906,7 @@ fn dispatchFusedGdnGBetaInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.Tw
     );
 }
 
-fn dispatchFusedChainInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchResult) ext.Error!*ArrayBox {
+fn dispatchFusedChain(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchResult) ext.Error!*ArrayBox {
     if (m.kind == .gdn_g) return dispatchFusedGdnGInputs(ext_inputs, m);
     var out_arr = mlx_array_new();
     errdefer _ = mlx_array_free(out_arr);
@@ -10024,368 +9949,7 @@ fn dispatchFusedChainInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.Match
     return deviceBoxFromArr("dispatchFusedChain", out_arr) orelse ext.Error.InvalidShape;
 }
 
-fn fillCachedExtSources(plan: *CachedCompilePlan, tape: *const CompileTape) void {
-    plan.ext_len = tape.ext_input_len;
-    for (0..tape.ext_input_len) |i| {
-        if (tape.ext_arg_idx[i]) |arg_idx| {
-            plan.ext_sources[i] = .{ .arg = arg_idx };
-        } else {
-            tape.ext_inputs[i].retain();
-            plan.ext_sources[i] = .{ .captured = tape.ext_inputs[i] };
-        }
-    }
-}
-
-fn assignOutVecBoxes(res: *mlx_vector_array, boxes: []const *ArrayBox) c_int {
-    var arrs: [MAX_CACHED_OUTPUTS]mlx_array = undefined;
-    for (boxes, 0..) |b, i| arrs[i] = arrFromBox(b);
-    const nv = mlx_vector_array_new_data(&arrs, boxes.len);
-    if (nv.ctx == null) return failOp("mlx_closure_apply", "out of memory", &.{});
-    if (res.ctx != null) _ = mlx_vector_array_free(res.*);
-    res.* = nv;
-    return 0;
-}
-
-/// Returns `null` when a cached fused dispatch refuses the call's input layout (e.g. a transposed
-/// tensor with the same shape), signalling the caller to fall back to the trace/eager path.
-fn executeCachedPlan(plan: *const CachedCompilePlan, in_boxes: []const *ArrayBox, res: *mlx_vector_array) ?c_int {
-    var resolved_ext: [compile_fuse.MAX_TAPE_INPUTS]*ArrayBox = undefined;
-    for (0..plan.ext_len) |i| {
-        resolved_ext[i] = switch (plan.ext_sources[i]) {
-            .arg => |idx| in_boxes[idx],
-            .captured => |b| b,
-        };
-    }
-
-    switch (plan.kind) {
-        .fused_one => |m| {
-            const out_box = dispatchFusedChainInputs(resolved_ext[0..plan.ext_len], m) catch return null;
-            defer out_box.release();
-            compile_fuse.recordFused(m.kind);
-            return assignOutVecBoxes(res, &.{out_box});
-        },
-        .fused_two => |ft| {
-            const out_boxes = dispatchFusedGdnGBetaInputs(resolved_ext[0..plan.ext_len], ft.match) catch return null;
-            defer {
-                out_boxes[0].release();
-                out_boxes[1].release();
-            }
-            compile_fuse.recordFused(ft.match.kind);
-            const ordered: [2]*ArrayBox = if (ft.out0_is_g) .{ out_boxes[0], out_boxes[1] } else .{ out_boxes[1], out_boxes[0] };
-            return assignOutVecBoxes(res, &ordered);
-        },
-        .replay => |rp| {
-            if (rp.node_len > 0) compile_fuse.recordUnfused();
-            var node_outs: [compile_fuse.MAX_TAPE_NODES]*ArrayBox = undefined;
-            var built: usize = 0;
-            defer {
-                var k: usize = built;
-                while (k > 0) {
-                    k -= 1;
-                    node_outs[k].release();
-                }
-            }
-            for (0..rp.node_len) |i| {
-                const rn = rp.nodes[i];
-                const ra: *ArrayBox = switch (rn.lhs) {
-                    .node => |ni| node_outs[ni],
-                    .arg => |ai| in_boxes[ai],
-                    .captured => |b| b,
-                };
-                const rb: ?*ArrayBox = if (rn.rhs) |r| switch (r) {
-                    .node => |ni| node_outs[ni],
-                    .arg => |ai| in_boxes[ai],
-                    .captured => |b| b,
-                } else null;
-                var out_b = replayOp(rn.op, rn.dtype, rn.force_float, ra, rb) catch |err_val| return failOpErr("mlx_closure_apply", err_val, &.{});
-                const is_chained = (rn.lhs == .node or (rn.rhs != null and rn.rhs.? == .node));
-                if (is_chained and !out_b.meta().isRowContiguous()) {
-                    if (compiledReplayOutputLayout(rp.nodes[0 .. i + 1], i, in_boxes, out_b.meta().shapeSlice()) == null) {
-                        const rc_box = copyBoxContiguous(out_b) catch |err_val| {
-                            out_b.release();
-                            return failOpErr("mlx_closure_apply", err_val, &.{});
-                        };
-                        out_b.release();
-                        out_b = rc_box;
-                    }
-                }
-                node_outs[i] = out_b;
-                built = i + 1;
-            }
-            var outs: [MAX_CACHED_OUTPUTS]*ArrayBox = undefined;
-            for (0..rp.out_len) |oi| {
-                outs[oi] = switch (rp.outputs[oi]) {
-                    .node => |ni| node_outs[ni],
-                    .arg => |ai| in_boxes[ai],
-                    .const_box => |b| b,
-                };
-            }
-            return assignOutVecBoxes(res, outs[0..rp.out_len]);
-        },
-    }
-}
-
-fn finishCompileTape(
-    cb: *ClosureBox,
-    tape: *CompileTape,
-    closure_rc: c_int,
-    res: *mlx_vector_array,
-    maybe_key: ?CompileCacheKey,
-) c_int {
-    defer tape.releaseOwnedBoxes();
-
-    // Inspect outputs in `res`: unwrap direct `.compile_arg` proxies (so no proxy escapes) and
-    // record output mapping (`node`, `arg`, or `const_box`) for trace-once plan caching.
-    var out_kind: [MAX_CACHED_OUTPUTS]CachedOutput = undefined;
-    var out_len: usize = 0;
-    var outputs_cacheable = (closure_rc == 0 and maybe_key != null and res.ctx != null);
-    if (res.ctx) |rctx| {
-        const rvec: *VecArrayBox = @ptrCast(@alignCast(rctx));
-        if (rvec.items.items.len > MAX_CACHED_OUTPUTS) outputs_cacheable = false;
-        for (rvec.items.items, 0..) |*item, oi| {
-            const lb: *LogicalBox = @ptrCast(@alignCast(item.ctx orelse {
-                outputs_cacheable = false;
-                continue;
-            }));
-            const ob = lb.asAnyBox();
-            if (ob.compileArgOf(tape)) |ca| {
-                // Replace proxy in `res` with real backing box so no `.compile_arg` escapes.
-                ca.backing.retain();
-                ob.release();
-                item.* = arrFromBox(ca.backing);
-                if (oi < MAX_CACHED_OUTPUTS) {
-                    out_kind[oi] = .{ .arg = ca.arg_idx };
-                    out_len = oi + 1;
-                }
-            } else if (tape.findNode(ob)) |ni| {
-                if (oi < MAX_CACHED_OUTPUTS) {
-                    out_kind[oi] = .{ .node = ni };
-                    out_len = oi + 1;
-                }
-            } else {
-                // Any view derived from `tape` (e.g. slice/reshape of an arg or tape node)
-                // means an unrecorded view op ran on a traced value -> cannot cache.
-                if (boxRootIsTape(ob, tape)) {
-                    tape.escaped = true;
-                    outputs_cacheable = false;
-                }
-                if (ob.storage == .empty) outputs_cacheable = false;
-                if (toQsDType(ob.logical_dtype)) |_| {} else |_| outputs_cacheable = false;
-                if (oi < MAX_CACHED_OUTPUTS) {
-                    out_kind[oi] = .{ .const_box = ob };
-                    out_len = oi + 1;
-                }
-            }
-        }
-    }
-
-    if (cb.shapeless and outputs_cacheable) {
-        // A shapeless plan runs for other shapes. An array the trace made may have this call's shape
-        // (`zeros_like(x)`), so a plan that holds one is traced again on each call.
-        for (out_kind[0..out_len]) |k| if (k == .const_box) {
-            outputs_cacheable = false;
-        };
-        for (tape.nodes[0..tape.node_len]) |n| {
-            const held = [_]struct { box: ?*ArrayBox, arg: ?u8 }{ .{ .box = n.raw_a, .arg = n.arg_a }, .{ .box = n.raw_b, .arg = n.arg_b } };
-            for (held) |h| {
-                const b = h.box orelse continue;
-                if (h.arg == null and tape.findNode(b) == null and b.meta().elemCount() != 1) outputs_cacheable = false;
-            }
-        }
-    }
-
-    if (tape.node_len == 0) {
-        if (outputs_cacheable and !tape.escaped) {
-            if (maybe_key) |key| {
-                if (std.heap.c_allocator.create(CachedCompilePlan)) |plan| {
-                    plan.* = .{
-                        .key = key,
-                        .kind = .{ .replay = .{ .node_len = 0, .out_len = 0 } },
-                    };
-                    var ok = true;
-                    for (0..out_len) |oi| {
-                        plan.kind.replay.outputs[oi] = out_kind[oi];
-                        if (out_kind[oi] == .const_box) {
-                            const b = out_kind[oi].const_box;
-                            b.materializeIfLazy() catch {
-                                ok = false;
-                                break;
-                            };
-                            b.retain();
-                        }
-                        plan.kind.replay.out_len = oi + 1;
-                    }
-                    if (ok) {
-                        cb.insertPlan(plan);
-                    } else {
-                        plan.deinit();
-                    }
-                } else |_| {}
-            }
-        }
-        return closure_rc;
-    }
-
-    // Count internal tape references to each node's `out_box`: 1 for `nodes[i].out_box` itself
-    // plus every later node `j > i` whose `raw_a` or `raw_b` points to `nodes[i].out_box`.
-    var internal_refs: [compile_fuse.MAX_TAPE_NODES]u32 = @splat(0);
-    for (0..tape.node_len) |i| {
-        internal_refs[i] = 1;
-    }
-    for (0..tape.node_len) |j| {
-        if (tape.findNode(tape.nodes[j].raw_a)) |k| internal_refs[k] += 1;
-        if (tape.nodes[j].raw_b) |rb| {
-            if (tape.findNode(rb)) |k| internal_refs[k] += 1;
-        }
-    }
-
-    var live_indices: [compile_fuse.MAX_TAPE_NODES]u16 = undefined;
-    var live_count: usize = 0;
-    for (0..tape.node_len) |i| {
-        const ob = tape.nodes[i].out_box;
-        if (ob.mat_state.load(.acquire) != 0 and ob.refCount() > internal_refs[i]) {
-            live_indices[live_count] = @intCast(i);
-            live_count += 1;
-        }
-    }
-
-    if (live_count == 0) return closure_rc;
-
-    if (closure_rc == 0 and live_count == 1) {
-        var meta_nodes: [compile_fuse.MAX_TAPE_NODES]compile_fuse.TapeNode = undefined;
-        for (0..tape.node_len) |i| meta_nodes[i] = tape.nodes[i].meta_node;
-        const root_idx = live_indices[0];
-        if (compile_fuse.matchChain(
-            meta_nodes[0..tape.node_len],
-            root_idx,
-            tape.ext_input_dtypes[0..tape.ext_input_len],
-        )) |matched| {
-            if (dispatchFusedChainInputs(tape.ext_inputs[0..tape.ext_input_len], matched)) |real_box| {
-                bindLazyBoxToReal(tape.nodes[root_idx].out_box, real_box) catch |err_val| return failOpErr("finishCompileTape", err_val, &.{});
-                compile_fuse.recordFused(matched.kind);
-                if (outputs_cacheable and !tape.escaped and out_len == 1 and out_kind[0] == .node and out_kind[0].node == root_idx) {
-                    if (maybe_key) |key| {
-                        if (std.heap.c_allocator.create(CachedCompilePlan)) |plan| {
-                            plan.* = .{ .key = key, .kind = .{ .fused_one = matched } };
-                            fillCachedExtSources(plan, tape);
-                            cb.insertPlan(plan);
-                        } else |_| {}
-                    }
-                }
-                return 0;
-            } else |_| {}
-        }
-    } else if (closure_rc == 0 and live_count == 2) {
-        var meta_nodes: [compile_fuse.MAX_TAPE_NODES]compile_fuse.TapeNode = undefined;
-        for (0..tape.node_len) |i| meta_nodes[i] = tape.nodes[i].meta_node;
-        if (compile_fuse.matchTwoOutputChain(
-            meta_nodes[0..tape.node_len],
-            live_indices[0],
-            live_indices[1],
-            tape.ext_input_dtypes[0..tape.ext_input_len],
-        )) |matched2| {
-            if (dispatchFusedGdnGBetaInputs(tape.ext_inputs[0..tape.ext_input_len], matched2)) |real_boxes| {
-                bindLazyBoxToReal(tape.nodes[matched2.g_root].out_box, real_boxes[0]) catch |err_val| {
-                    real_boxes[1].release();
-                    return failOpErr("finishCompileTape", err_val, &.{});
-                };
-                bindLazyBoxToReal(tape.nodes[matched2.beta_root].out_box, real_boxes[1]) catch |err_val| return failOpErr("finishCompileTape", err_val, &.{});
-                compile_fuse.recordFused(matched2.kind);
-                if (outputs_cacheable and !tape.escaped and out_len == 2 and out_kind[0] == .node and out_kind[1] == .node) {
-                    const out0_g = (out_kind[0].node == matched2.g_root and out_kind[1].node == matched2.beta_root);
-                    const out0_b = (out_kind[0].node == matched2.beta_root and out_kind[1].node == matched2.g_root);
-                    if (out0_g or out0_b) {
-                        if (maybe_key) |key| {
-                            if (std.heap.c_allocator.create(CachedCompilePlan)) |plan| {
-                                plan.* = .{
-                                    .key = key,
-                                    .kind = .{ .fused_two = .{ .match = matched2, .out0_is_g = out0_g } },
-                                };
-                                fillCachedExtSources(plan, tape);
-                                cb.insertPlan(plan);
-                            } else |_| {}
-                        }
-                    }
-                }
-                return 0;
-            } else |_| {}
-        }
-    }
-
-    // Eager fallback: materialize every unmaterialized node up to the highest live index.
-    if (!tape.counted_unfused) {
-        tape.counted_unfused = true;
-        compile_fuse.recordUnfused();
-    }
-    const max_live = live_indices[live_count - 1];
-    for (0..@as(usize, max_live) + 1) |i| {
-        if (tape.nodes[i].out_box.mat_state.load(.acquire) != 0) {
-            const real_box = replayCompileNode(tape.nodes[i]) catch |err_val| return if (closure_rc != 0) closure_rc else failOpErr("finishCompileTape", err_val, &.{});
-            bindLazyBoxToReal(tape.nodes[i].out_box, real_box) catch |err_val| return if (closure_rc != 0) closure_rc else failOpErr("finishCompileTape", err_val, &.{});
-        }
-    }
-
-    // Cache unfused pure-tape plan so subsequent calls trace once and freeze captured/random tensors.
-    if (outputs_cacheable and !tape.escaped) {
-        if (maybe_key) |key| {
-            if (std.heap.c_allocator.create(CachedCompilePlan)) |plan| {
-                const n_cnt: usize = @as(usize, max_live) + 1;
-                plan.* = .{
-                    .key = key,
-                    .kind = .{ .replay = .{ .node_len = n_cnt, .out_len = out_len } },
-                };
-                for (0..n_cnt) |i| {
-                    const tn = tape.nodes[i];
-                    const lhs_op: CachedReplayOperand = if (tape.findNode(tn.raw_a)) |ni|
-                        .{ .node = ni }
-                    else if (tn.arg_a) |ai|
-                        .{ .arg = ai }
-                    else blk: {
-                        tn.raw_a.retain();
-                        break :blk .{ .captured = tn.raw_a };
-                    };
-                    const rhs_op: ?CachedReplayOperand = if (tn.raw_b) |rb|
-                        (if (tape.findNode(rb)) |ni|
-                            CachedReplayOperand{ .node = ni }
-                        else if (tn.arg_b) |bi|
-                            CachedReplayOperand{ .arg = bi }
-                        else blk: {
-                            rb.retain();
-                            break :blk CachedReplayOperand{ .captured = rb };
-                        })
-                    else
-                        null;
-                    plan.kind.replay.nodes[i] = .{
-                        .op = tn.meta_node.op,
-                        .dtype = tn.meta_node.dtype,
-                        .force_float = tn.force_float,
-                        .lhs = lhs_op,
-                        .rhs = rhs_op,
-                    };
-                }
-                plan.kind.replay.out_len = 0;
-                var out_ok = true;
-                for (0..out_len) |oi| {
-                    plan.kind.replay.outputs[oi] = out_kind[oi];
-                    if (out_kind[oi] == .const_box) {
-                        out_kind[oi].const_box.materializeIfLazy() catch {
-                            out_ok = false;
-                            break;
-                        };
-                        out_kind[oi].const_box.retain();
-                    }
-                    plan.kind.replay.out_len = oi + 1;
-                }
-                if (out_ok) {
-                    cb.insertPlan(plan);
-                } else {
-                    plan.deinit();
-                }
-            } else |_| {}
-        }
-    }
-    return closure_rc;
-}
+pub const CompiledContiguity = struct { contiguous: bool, negative_strides: bool, layout: ?TensorLayout };
 
 /// Stock MLX `compiled_check_contiguity` + `compiled_allocate_outputs` layout rule
 /// (`mlx/backend/common/compiled.h:64`, `mlx/backend/common/compiled.cpp:78-156`, #1494):
@@ -10393,7 +9957,8 @@ fn finishCompileTape(
 /// iff every non-scalar (`ndim > 0`) leaf input has `shape == out_shape` and either there is
 /// 1 such leaf (and it is contiguous) or > 1 such leaves (all row-contiguous or all
 /// col-contiguous). Otherwise allocate a row-contiguous output (`null`).
-fn compiledCheckContiguity(leaves: []const *const ArrayBox, out_shape: []const i32) ?TensorLayout {
+fn compiledCheckContiguity(leaves: []const *const ArrayBox, out_shape: []const i32) CompiledContiguity {
+    var negative = false;
     var all_contig = true;
     var all_row_contig = true;
     var all_col_contig = true;
@@ -10406,6 +9971,7 @@ fn compiledCheckContiguity(leaves: []const *const ArrayBox, out_shape: []const i
         const l = leaf.layout();
         if (l.ndim == 0) continue; // Stock `is_scalar(x)`: `x.ndim() == 0`
         non_scalar += 1;
+        for (l.strides[0..l.ndim]) |st| negative = negative or st < 0;
         const shape_eq = (l.ndim == out_shape.len and std.mem.eql(i32, l.shape[0..l.ndim], out_shape));
         all_contig = all_contig and l.flags.contiguous and shape_eq;
         all_row_contig = all_row_contig and l.flags.row_contiguous and shape_eq;
@@ -10420,262 +9986,342 @@ fn compiledCheckContiguity(leaves: []const *const ArrayBox, out_shape: []const i
         all_contig
     else
         (out_shape.len == 0);
-    return if (contiguous) rep_layout else null;
+    return .{ .contiguous = contiguous, .negative_strides = negative, .layout = if (contiguous) rep_layout else null };
 }
 
-fn compiledTapeOutputLayout(
-    tape: *const CompileTape,
-    raw_a: *const ArrayBox,
-    raw_b: ?*const ArrayBox,
-    out_shape: []const i32,
-    fallback: ?TensorLayout,
-) ?TensorLayout {
-    const a_node = tape.findNode(raw_a);
-    const b_node = if (raw_b) |rb| tape.findNode(rb) else null;
-    if (a_node == null and b_node == null) return fallback;
-
-    var stack: [compile_fuse.MAX_TAPE_NODES]u16 = undefined;
-    var sp: usize = 0;
-    var visited: u32 = 0;
-    var leaves: [compile_fuse.MAX_TAPE_NODES * 2]*const ArrayBox = undefined;
-    var leaf_len: usize = 0;
-
-    if (a_node) |ni| {
-        visited |= (@as(u32, 1) << @intCast(ni));
-        stack[sp] = ni;
-        sp += 1;
-    } else {
-        leaves[leaf_len] = raw_a;
-        leaf_len += 1;
-    }
-    if (b_node) |ni| {
-        const bit = @as(u32, 1) << @intCast(ni);
-        if ((visited & bit) == 0) {
-            visited |= bit;
-            stack[sp] = ni;
-            sp += 1;
-        }
-    } else if (raw_b) |rb| {
-        leaves[leaf_len] = rb;
-        leaf_len += 1;
+/// What `compile_trace` and `compile_recipes` need to know about arrays.
+pub const compile_host = struct {
+    pub const Vector = VecArrayBox;
+    /// What tells one default stream of the default device from another.
+    pub fn defaultStream() ?*anyopaque {
+        const cpu = g_default_dev_type == .cpu;
+        return StreamToken.defaults[@intFromBool(cpu)] orelse StreamToken.first(cpu);
     }
 
-    while (sp > 0) {
-        sp -= 1;
-        const n = tape.nodes[stack[sp]];
-        if (tape.findNode(n.raw_a)) |ni| {
-            const bit = @as(u32, 1) << @intCast(ni);
-            if ((visited & bit) == 0) {
-                visited |= bit;
-                stack[sp] = ni;
-                sp += 1;
-            }
-        } else if (leaf_len < leaves.len) {
-            leaves[leaf_len] = n.raw_a;
-            leaf_len += 1;
-        }
-        if (n.raw_b) |rb| {
-            if (tape.findNode(rb)) |ni| {
-                const bit = @as(u32, 1) << @intCast(ni);
-                if ((visited & bit) == 0) {
-                    visited |= bit;
-                    stack[sp] = ni;
-                    sp += 1;
-                }
-            } else if (leaf_len < leaves.len) {
-                leaves[leaf_len] = rb;
-                leaf_len += 1;
-            }
-        }
+    /// The kernel's owner has said that it writes into some of its inputs.
+    pub fn kernelWritesInputs(k: mlx_fast_metal_kernel) bool {
+        const kb: *const KernelBox = @ptrCast(@alignCast(k.ctx orelse return false));
+        return kb.write_inputs != 0;
     }
-    return compiledCheckContiguity(leaves[0..leaf_len], out_shape);
-}
 
-fn compiledReplayOutputLayout(
-    nodes: []const CachedReplayNode,
-    root_idx: usize,
-    in_boxes: []const *ArrayBox,
-    out_shape: []const i32,
-) ?TensorLayout {
-    var stack: [compile_fuse.MAX_TAPE_NODES]usize = undefined;
-    var sp: usize = 1;
-    stack[0] = root_idx;
-    var visited: u32 = (@as(u32, 1) << @intCast(root_idx));
-    var leaves: [compile_fuse.MAX_TAPE_NODES * 2]*const ArrayBox = undefined;
-    var leaf_len: usize = 0;
+    /// The box of an array of any dtype.
+    pub fn boxOf(a: mlx_array) ?*ArrayBox {
+        return (logicalBoxFromArrPub(a) orelse return null).asAnyBox();
+    }
+    pub const handleOf = arrFromBox;
+    pub const assign = assignResult;
+    pub const scalarBitsAs = tryReadConstScalarBits;
+    pub const runChain = dispatchFusedChain;
+    pub const runGdnPair = dispatchFusedGdnGBeta;
+    pub const promote = dtype_rules.promoteMlx;
 
-    while (sp > 0) {
-        sp -= 1;
-        const rn = nodes[stack[sp]];
-        switch (rn.lhs) {
-            .node => |ni| {
-                const bit = @as(u32, 1) << @intCast(ni);
-                if ((visited & bit) == 0) {
-                    visited |= bit;
-                    stack[sp] = ni;
-                    sp += 1;
-                }
+    pub const contiguity = compiledCheckContiguity;
+    pub const LazyFill = LazyFillScope;
+    pub const dependsOn = Lineage.contains;
+    pub const MAX_DIMS = ext.types.MAX_DIMS;
+
+    pub fn tensorOf(box: *ArrayBox) ext.Error!ext.Tensor {
+        return box.gpuTensorAllowComplex64();
+    }
+
+    /// The magnitude of complex numbers as complex numbers, which is MLX's `Abs`.
+    pub fn complexMagnitude(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+        return stock_fft.unaryComplex64(res, a, .Abs, s);
+    }
+
+    /// Runs `f` with the shared runtime's context, if there is a runtime.
+    pub fn withRuntime(a: anytype, b: anytype, comptime f: anytype) void {
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return;
+        defer lease.release();
+        f(a, b, &lease.rt.ctx);
+    }
+
+    /// Runs a group's kernel. False if there is no pipeline for it now.
+    pub fn runGenerated(k: *compile_kernel.Kernel, in: []const *ArrayBox, outs: []*ArrayBox) ext.Error!bool {
+        var shape: Shape = .{};
+        if (k.shape) |fixed| {
+            shape.ndim = fixed.len;
+            @memcpy(shape.dims[0..fixed.len], fixed);
+        } else {
+            var arrays: [compile_trace.MAX_GROUP_ARRAYS]mlx_array = undefined;
+            for (in, arrays[0..in.len]) |x, *a| a.* = arrFromBox(x);
+            shape = commonShape(arrays[0..in.len]) orelse return false;
+        }
+        const ac = try activeContext();
+        defer ac.release();
+        if (ac.ctx.dev.vt.kind != .metal) return false;
+        const d = k.plan(ac.ctx, in, shape.slice()) orelse return false;
+        var specs: [compile_trace.MAX_GROUP_ARRAYS]OutputSpec = undefined;
+        for (k.outputs, specs[0..k.outputs.len]) |o, *sp| sp.* = .{ .dims = shape.slice(), .dt = toQsDType(k.ops[o].dtype) catch .uint64, .layout = d.layout };
+        var bound: [compile_trace.MAX_GROUP_ARRAYS]*ArrayBox = undefined;
+        var n: usize = 0;
+        for (in, k.inputs) |x, spec| if (spec.constant == null) {
+            if (x.logical_dtype == .complex64 and x.isHostOnlyBuf()) return false;
+            try x.materializeIfLazy();
+            bound[n] = x;
+            n += 1;
+        };
+        try encodeOpImpl(true, true, bound[0..n], &.{}, specs[0..k.outputs.len], outs, null, encodeGenerated, .{ k, in, &d });
+        // A complex64 has an 8-byte carrier.
+        for (k.outputs, outs) |o, x| if (k.ops[o].dtype == .complex64) {
+            x.logical_dtype = .complex64;
+        };
+        return true;
+    }
+
+    fn encodeGenerated(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: *const compile_kernel.Kernel, in: []const *ArrayBox, d: *const compile_kernel.Kernel.Dispatch) ext.Error!void {
+        _ = ctx;
+        enc.setPipeline(d.pipe);
+        var slot: u32 = 0;
+        for (in, k.inputs) |x, spec| if (spec.constant == null) {
+            try enc.setTensorReadOnly(try tensorOf(x), slot);
+            slot += 1;
+        };
+        const nd = d.dims.ndim;
+        if (d.n_strided > 0) {
+            var packed_strides: [compile_kernel.Kernel.N * MAX_DIMS]i64 = undefined;
+            for (0..d.n_strided) |i| @memcpy(packed_strides[i * nd ..][0..nd], d.dims.strides[i + 1][0..nd]);
+            try enc.setBytes(&packed_strides, d.n_strided * nd * @sizeOf(i64), slot);
+            slot += 1;
+        }
+        for (outs) |x| {
+            try enc.setTensor(try tensorOf(x), slot);
+            slot += 1;
+        }
+        if (!d.v.contiguous) {
+            try enc.setBytes(&d.dims.shape, nd * @sizeOf(i32), slot);
+        } else if (d.v.large) {
+            const n: i64 = @intCast(d.data_size);
+            try enc.setValue(i64, &n, slot);
+        } else {
+            const n: i32 = @bitCast(@as(u32, @intCast(d.data_size)));
+            try enc.setValue(i32, &n, slot);
+        }
+        slot += 1;
+        if (d.v.dynamic()) {
+            const n: i32 = @intCast(nd);
+            try enc.setValue(i32, &n, slot);
+        }
+        const most = d.pipe.maxTotalThreadsPerThreadgroup();
+        if (d.v.contiguous) {
+            const threads = std.math.divCeil(u64, d.data_size, d.v.per_thread) catch unreachable;
+            const group: u32 = @intCast(@min(threads, most));
+            const grid: [3]u32 = if (d.v.large) .{ d.grid_2d[0], d.grid_2d[1], 1 } else .{ @intCast(threads), 1, 1 };
+            return enc.dispatchThreads(grid, .{ group, 1, 1 });
+        }
+        const dim0: u64 = @intCast(d.dims.shape[nd - 1]);
+        const dim1: u64 = if (nd > 1) @intCast(d.dims.shape[nd - 2]) else 1;
+        const grid: [3]u32 = .{ @intCast((dim0 + d.v.per_thread - 1) / d.v.per_thread), @intCast(dim1), @intCast(d.size / (dim0 * dim1)) };
+        if (most <= 512) return ext.Error.UnsupportedOperation;
+        return enc.dispatchThreads(grid, stock_binary.get_block_dims_common(grid[0], grid[1], grid[2], if (most == 1024) 10 else 9));
+    }
+    /// The bytes of an array of one element, widened.
+    pub fn oneElement(box: *ArrayBox) ?u64 {
+        ensureHostReadableRaw(box) catch return null;
+        const bytes = box.hostPtrAfterEnsure() orelse return null;
+        var bits: u64 = 0;
+        const n = box.toLogical().meta().byteSize();
+        @memcpy(std.mem.asBytes(&bits)[0..n], bytes[0..n]);
+        return bits;
+    }
+
+    /// `array(value, dt)`: a 0-D array with the value converted as C++ does.
+    pub fn scalarArray(value: f64, dt: mlx_dtype) mlx_array {
+        var bytes: [8]u8 = @splat(0);
+        const f: f32 = @floatCast(value);
+        switch (dt) {
+            .float64 => @memcpy(&bytes, std.mem.asBytes(&value)),
+            .float32 => @memcpy(bytes[0..4], std.mem.asBytes(&f)),
+            .bfloat16 => std.mem.writeInt(u16, bytes[0..2], compile_fuse.f32ToBf16Rne(f), .little),
+            .float16 => {
+                const half: f16 = @floatCast(value);
+                @memcpy(bytes[0..2], std.mem.asBytes(&half));
             },
-            .arg => |ai| if (leaf_len < leaves.len) {
-                leaves[leaf_len] = in_boxes[ai];
-                leaf_len += 1;
-            },
-            .captured => |b| if (leaf_len < leaves.len) {
-                leaves[leaf_len] = b;
-                leaf_len += 1;
-            },
+            .complex64 => @memcpy(bytes[0..4], std.mem.asBytes(&f)),
+            .bool_ => bytes[0] = @intFromBool(value != 0),
+            else => std.mem.writeInt(i64, &bytes, @intFromFloat(value), .little),
         }
-        if (rn.rhs) |r| {
-            switch (r) {
-                .node => |ni| {
-                    const bit = @as(u32, 1) << @intCast(ni);
-                    if ((visited & bit) == 0) {
-                        visited |= bit;
-                        stack[sp] = ni;
-                        sp += 1;
-                    }
-                },
-                .arg => |ai| if (leaf_len < leaves.len) {
-                    leaves[leaf_len] = in_boxes[ai];
-                    leaf_len += 1;
-                },
-                .captured => |b| if (leaf_len < leaves.len) {
-                    leaves[leaf_len] = b;
-                    leaf_len += 1;
-                },
+        return mlx_array_new_data(&bytes, null, 0, dt);
+    }
+
+    pub fn nextRandomKey() mlx_array {
+        const words = RandomSequence.next();
+        const sh = [_]c_int{2};
+        return mlx_array_new_data(&words, &sh, 1, .uint32);
+    }
+
+    /// Makes `res` a vector of the arrays, which it holds too.
+    pub fn setVector(res: *mlx_vector_array, items: []const mlx_array) c_int {
+        const v = mlx_vector_array_new_data(items.ptr, items.len);
+        if (v.ctx == null) return failErr("out of memory");
+        if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+        res.* = v;
+        return 0;
+    }
+
+    /// The shape of `matmul(a, b)`. Both fit.
+    pub fn matmulShape(a: mlx_array, b: mlx_array, out: *[MAX_DIMS]c_int) usize {
+        const sa = shapeOf(a);
+        const sb = shapeOf(b);
+        const la = sa.len -| 2;
+        const lb = sb.len -| 2;
+        var n = @max(la, lb);
+        @memset(out[0..n], 1);
+        for (sa[0..la], n - la..) |d, i| if (d != 1) {
+            out[i] = d;
+        };
+        for (sb[0..lb], n - lb..) |d, i| if (d != 1) {
+            out[i] = d;
+        };
+        if (sa.len > 1) {
+            out[n] = sa[sa.len - 2];
+            n += 1;
+        }
+        if (sb.len > 1) {
+            out[n] = sb[sb.len - 1];
+            n += 1;
+        }
+        return n;
+    }
+
+    pub fn retainKernel(k: mlx_fast_metal_kernel) void {
+        const kb: *KernelBox = @ptrCast(@alignCast(k.ctx orelse return));
+        _ = kb.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn copyConfig(c: mlx_fast_metal_kernel_config) ext.Error!mlx_fast_metal_kernel_config {
+        const from: *const ConfigBox = @ptrCast(@alignCast(c.ctx orelse return c));
+        const a = std.heap.c_allocator;
+        const own = mlx_fast_metal_kernel_config_new();
+        const to: *ConfigBox = @ptrCast(@alignCast(own.ctx orelse return ext.Error.OutOfMemory));
+        errdefer _ = mlx_fast_metal_kernel_config_free(own);
+        to.grid = from.grid;
+        to.tg = from.tg;
+        to.init_value = from.init_value;
+        to.verbose = from.verbose;
+        to.outputs.appendSlice(a, from.outputs.items) catch return ext.Error.OutOfMemory;
+        for (from.templates.items) |t| {
+            const name = a.dupe(u8, t.name) catch return ext.Error.OutOfMemory;
+            to.template_names.append(a, name) catch {
+                a.free(name);
+                return ext.Error.OutOfMemory;
+            };
+            to.templates.append(a, .{ .name = name, .value = t.value }) catch return ext.Error.OutOfMemory;
+        }
+        return own;
+    }
+
+    /// Gives an array the layout of a result of MLX's compiled kernel over `inputs`.
+    pub fn giveCompiledLayout(a: *mlx_array, inputs: []const mlx_array) c_int {
+        const box = boxOf(a.*).?;
+        if (box.layout_flags.row_contiguous) return 0;
+        var leaves: [compile_trace.MAX_GROUP_ARRAYS]*const ArrayBox = undefined;
+        for (inputs, leaves[0..inputs.len]) |in, *l| l.* = boxOf(in).?;
+        if (compiledCheckContiguity(leaves[0..inputs.len], box.layout().shapeSlice()).layout != null) return 0;
+        assignResult(a, copyBoxContiguous(box) catch |err| return failOpErr("mlx_closure_apply", err, &.{}));
+        return 0;
+    }
+
+    /// An array with a shape and a dtype and no storage, of a function that is traced.
+    pub fn makeTracedBox(trace: *compile_trace.Trace, id: u32, dims: []const i32, dt: mlx_dtype) ext.Error!*ArrayBox {
+        const spec = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
+        trace.retain();
+        spec.* = .{ .op = .{ .traced = .{ .trace = trace, .id = id } } };
+        errdefer spec.deinit();
+        // Dtypes that no kernel takes have an 8-byte carrier, as their arrays with storage.
+        const box = try makeLazyInitBox(dims, toQsDType(dt) catch .uint64, spec);
+        box.logical_dtype = dt;
+        return box;
+    }
+
+    /// The bytes of a 0-D array that can be read without waiting.
+    pub fn readyScalarBits(box: *const ArrayBox) ?u64 {
+        const meta = box.toLogicalConst().meta();
+        if (meta.ndim != 0 or box.mat_state.load(.acquire) != 0 or box.hasWriteEpochInActiveRuntime()) return null;
+        const bytes = box.hostPtrAfterEnsure() orelse return null;
+        var bits: u64 = 0;
+        const n = meta.byteSize();
+        @memcpy(std.mem.asBytes(&bits)[0..n], bytes[0..n]);
+        return bits;
+    }
+
+    pub fn vectorItems(vec: mlx_vector_array) []mlx_array {
+        const v: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return &.{}));
+        return v.items.items;
+    }
+
+    /// A vector of arrays that somebody else holds. It must not be freed or grown.
+    pub fn borrowedVector(items: []const mlx_array) VecArrayBox {
+        return .{ .items = .fromOwnedSlice(@constCast(items)) };
+    }
+
+    var g_empty_array: ArrayBox = .{ .logical_dtype = .float32 };
+    /// A handle without an array, as from `mlx_array_new`. It must not be freed.
+    pub fn emptyArray() mlx_array {
+        return arrFromBox(&g_empty_array);
+    }
+
+    pub fn isArray(a: mlx_array) bool {
+        const box = boxOf(a) orelse return false;
+        return box.storage != .empty;
+    }
+
+    pub fn shapeOf(a: mlx_array) []const i32 {
+        const box = boxOf(a).?;
+        return box.dimsSlice();
+    }
+
+    pub const Shape = struct {
+        dims: [ext.types.MAX_DIMS]c_int = @splat(0),
+        ndim: usize = 0,
+
+        pub fn slice(self: *const Shape) []const c_int {
+            return self.dims[0..self.ndim];
+        }
+    };
+
+    /// The shape that the arrays broadcast to. Null if there is none.
+    pub fn commonShape(arrays: []const mlx_array) ?Shape {
+        var out: Shape = .{};
+        for (arrays) |a| {
+            const dims = shapeOf(a);
+            if (dims.len > out.ndim) {
+                const more = dims.len - out.ndim;
+                std.mem.copyBackwards(c_int, out.dims[more..dims.len], out.dims[0..out.ndim]);
+                @memset(out.dims[0..more], 1);
+                out.ndim = dims.len;
+            }
+            for (dims, out.dims[out.ndim - dims.len .. out.ndim]) |d, *o| {
+                if (o.* == 1) o.* = d else if (d != 1 and d != o.*) return null;
             }
         }
+        return out;
     }
-    return compiledCheckContiguity(leaves[0..leaf_len], out_shape);
-}
 
-fn tryRecordCompileUnary(op: compile_fuse.TapeOp, res: *mlx_array, a: mlx_array) ?c_int {
-    const tape = tls_compile_scope orelse return null;
-    if (tape.node_len >= compile_fuse.MAX_TAPE_NODES) return null;
-    const ab = deviceBoxFromArr("compile_unary", a) orelse return null;
-    if (ab.storage == .empty) return null;
-    const dt = ab.meta().dtype;
-    const int_ok = (op == .abs or op == .negative or op == .square or op == .stop_gradient);
-    if (dt != .bfloat16 and dt != .float16 and dt != .float32 and !(int_ok and dt != .bool_)) return null;
-    if (ab.meta().elemCount() == 0) return null;
-    if (op == .stop_gradient and !ab.meta().isRowContiguous()) return null;
+    pub fn isInexact(dt: mlx_dtype) bool {
+        return switch (dt) {
+            .float16, .bfloat16, .float32, .float64, .complex64 => true,
+            else => false,
+        };
+    }
 
-    const ca = ab.compileArgOf(tape);
-    const raw_a = if (ca) |c| c.backing else ab;
-    const lhs_op = classifyOperand(tape, ab, dt) orelse return null;
-    const idx: u16 = @intCast(tape.node_len);
-
-    const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("tryRecordCompileUnary", err_val, &.{a});
-    tape.retain();
-    spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_layout = compiledTapeOutputLayout(tape, raw_a, null, ab.meta().shapeSlice(), ab.layout());
-    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dt, spec, out_layout) catch {
-        spec.deinit();
-        return failOp("tryRecordCompileUnary", "invalid argument", &.{a});
-    };
-    raw_a.retain();
-    out_box.retain();
-    tape.nodes[idx] = .{
-        .meta_node = .{ .op = op, .dtype = dt, .lhs = lhs_op, .rhs = null },
-        .raw_a = raw_a,
-        .raw_b = null,
-        .arg_a = if (ca) |c| c.arg_idx else null,
-        .arg_b = null,
-        .out_box = out_box,
-    };
-    tape.node_len += 1;
-    assignResult(res, out_box);
-    return 0;
-}
-
-fn tryRecordCompileAstype(res: *mlx_array, a: mlx_array, dst_dt: ext.DType) ?c_int {
-    const tape = tls_compile_scope orelse return null;
-    if (tape.node_len >= compile_fuse.MAX_TAPE_NODES) return null;
-    const ab = deviceBoxFromArr("compile_astype", a) orelse return null;
-    if (ab.storage == .empty) return null;
-    const src_dt = ab.meta().dtype;
-    if (ab.meta().elemCount() == 0) return null;
-
-    const ca = ab.compileArgOf(tape);
-    const raw_a = if (ca) |c| c.backing else ab;
-    const lhs_op = classifyOperand(tape, ab, src_dt) orelse return null;
-    const idx: u16 = @intCast(tape.node_len);
-
-    const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
-    tape.retain();
-    spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const out_layout = compiledTapeOutputLayout(tape, raw_a, null, ab.meta().shapeSlice(), ab.layout());
-    const out_box = makeLazyInitBoxWithLayout(ab.meta().shapeSlice(), dst_dt, spec, out_layout) catch |err_val| {
-        spec.deinit();
-        return failOpErr("mlx_astype", err_val, &.{a});
-    };
-    raw_a.retain();
-    out_box.retain();
-    tape.nodes[idx] = .{
-        .meta_node = .{ .op = .astype, .dtype = dst_dt, .lhs = lhs_op, .rhs = null },
-        .raw_a = raw_a,
-        .raw_b = null,
-        .arg_a = if (ca) |c| c.arg_idx else null,
-        .arg_b = null,
-        .out_box = out_box,
-    };
-    tape.node_len += 1;
-    assignResult(res, out_box);
-    return 0;
-}
-
-fn tryRecordCompileBinary(op: compile_fuse.TapeOp, force_float: bool, res: *mlx_array, a: mlx_array, b: mlx_array) ?c_int {
-    const tape = tls_compile_scope orelse return null;
-    if (tape.node_len >= compile_fuse.MAX_TAPE_NODES) return null;
-    const ab = deviceBoxFromArr("compile_binary", a) orelse return null;
-    const bb = deviceBoxFromArr("compile_binary", b) orelse return null;
-    if (ab.storage == .empty or bb.storage == .empty) return null;
-
-    var dt = dtype_rules.promote(ab.meta().dtype, bb.meta().dtype);
-    if (force_float and !isFloatDType(dt)) dt = .float32;
-    const int_ok = (op == .add or op == .subtract or op == .multiply or op == .maximum or op == .minimum);
-    if (dt != .bfloat16 and dt != .float16 and dt != .float32 and !(int_ok and dt != .bool_)) return null;
-
-    const bc = computeBroadcast2(ab.layout(), bb.layout()) catch return null;
-    const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt) catch return null;
-    const total = std.math.cast(u32, out_tmp.elemCount()) orelse return null;
-    if (total == 0) return null;
-
-    const ca = ab.compileArgOf(tape);
-    const cb_arg = bb.compileArgOf(tape);
-    const raw_a = if (ca) |c| c.backing else ab;
-    const raw_b = if (cb_arg) |c| c.backing else bb;
-    const lhs_op = classifyOperand(tape, ab, dt) orelse return null;
-    const rhs_op = classifyOperand(tape, bb, dt) orelse return null;
-    const idx: u16 = @intCast(tape.node_len);
-
-    const spec = std.heap.c_allocator.create(LazyInitSpec) catch |err_val| return failOpErr("tryRecordCompileBinary", err_val, &.{ a, b });
-    tape.retain();
-    spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
-    const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
-    const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
-    const bopt = stock_binary.get_binary_op_type(binaryLayout(la), binaryLayout(lb));
-    const out_layout = compiledTapeOutputLayout(tape, raw_a, raw_b, bc.shape[0..bc.ndim], binaryOutputLayout(bopt, la, lb));
-    const out_box = makeLazyInitBoxWithLayout(bc.shape[0..bc.ndim], dt, spec, out_layout) catch {
-        spec.deinit();
-        return failOp("tryRecordCompileBinary", "invalid argument", &.{ a, b });
-    };
-    raw_a.retain();
-    raw_b.retain();
-    out_box.retain();
-    tape.nodes[idx] = .{
-        .meta_node = .{ .op = op, .dtype = dt, .lhs = lhs_op, .rhs = rhs_op },
-        .raw_a = raw_a,
-        .raw_b = raw_b,
-        .arg_a = if (ca) |c| c.arg_idx else null,
-        .arg_b = if (cb_arg) |c| c.arg_idx else null,
-        .out_box = out_box,
-        .force_float = force_float,
-    };
-    tape.node_len += 1;
-    assignResult(res, out_box);
-    return 0;
-}
+    /// Sets `res` to the arrays in `which` slots.
+    pub fn assignOutVec(res: *mlx_vector_array, slots: []const mlx_array, which: []const u32) c_int {
+        const v = std.heap.c_allocator.create(VecArrayBox) catch return failErr("out of memory");
+        v.* = .{};
+        v.items.ensureTotalCapacityPrecise(std.heap.c_allocator, which.len) catch {
+            std.heap.c_allocator.destroy(v);
+            return failErr("out of memory");
+        };
+        for (which) |i| {
+            boxOf(slots[i]).?.retain();
+            v.items.appendAssumeCapacity(slots[i]);
+        }
+        if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+        res.* = .{ .ctx = @ptrCast(v) };
+        return 0;
+    }
+};
 
 pub fn mlx_closure_new_func_payload(
     fun: ClosureFn,
@@ -10700,10 +10346,10 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
     }));
     // Stock mlx-c (`closure.cpp:100`, `private/vector.h:48-53`) validates `input` before entering
     // the callback so a null `mlx_vector_array` handle never reaches user code.
-    const in_vec: *VecArrayBox = @ptrCast(@alignCast(input.ctx orelse {
+    if (input.ctx == null) {
         _ = failErr("expected a non-empty mlx_vector_array");
         return 1;
-    }));
+    }
     const inner = cb.compiled_inner orelse {
         // Stock mlx-c (`closure.cpp:45,78-79`) hands the callback a fresh empty vector (`mlx_vector_array_new_`).
         var call_res = mlx_vector_array_new();
@@ -10733,111 +10379,9 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
         return 0;
     };
 
-    // Nested compiled closures (e.g. `swiglu` calling `nn.silu`, `geglu` calling `nn.gelu_approx`)
-    // inline into the active outer tape so the entire chain fuses into one kernel.
-    if (tls_compile_scope != null) {
-        return mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, input);
-    }
-
-    // Extract device input boxes and build trace-once cache key (matching Stock MLX's signature).
-    var in_boxes: [MAX_CACHED_ARGS]*ArrayBox = undefined;
-    var n_in: usize = 0;
-    var maybe_key: ?CompileCacheKey = null;
-    if (in_vec.items.items.len <= MAX_CACHED_ARGS) {
-        var key: CompileCacheKey = .{ .n_args = @intCast(in_vec.items.items.len) };
-        var key_ok = true;
-        for (in_vec.items.items, 0..) |item, i| {
-            const lb: *LogicalBox = @ptrCast(@alignCast(item.ctx orelse {
-                key_ok = false;
-                break;
-            }));
-            const ab = lb.asAnyBox();
-            if (ab.storage == .empty) {
-                key_ok = false;
-                break;
-            }
-            const dt = toQsDType(ab.logical_dtype) catch {
-                key_ok = false;
-                break;
-            };
-            in_boxes[i] = ab;
-            key.dtypes[i] = dt;
-            key.ndims[i] = ab.meta().ndim;
-            if (!cb.shapeless) {
-                for (0..ab.meta().ndim) |d| key.shapes[i][d] = ab.meta().shape[d];
-            }
-        }
-        if (key_ok) {
-            n_in = in_vec.items.items.len;
-            maybe_key = key;
-        }
-    }
-
-    // Trace-once fast path: reuse cached plan without re-invoking the user closure.
-    if (maybe_key) |key| {
-        if (cb.lookupPlan(key)) |plan| {
-            if (executeCachedPlan(plan, in_boxes[0..n_in], res)) |cached_rc| {
-                return if (cached_rc == 0) 0 else 1;
-            }
-        }
-    }
-
-    const tape = std.heap.c_allocator.create(CompileTape) catch {
-        return mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, input);
-    };
-    tape.* = .{};
-    defer tape.release();
-
-    // Wrap closure inputs in lazy `.compile_arg` proxies so any unrecorded op touching an input
-    // marks `tape.escaped = true`, guaranteeing we only cache pure-tape / frozen-constant plans.
-    var proxy_vec: mlx_vector_array = .{ .ctx = null };
-    var call_input = input;
-    var proxies: [MAX_CACHED_ARGS]*ArrayBox = undefined;
-    var proxy_count: usize = 0;
-    defer {
-        for (proxies[0..proxy_count]) |p| p.release();
-        if (proxy_vec.ctx != null) _ = mlx_vector_array_free(proxy_vec);
-    }
-
-    if (maybe_key != null and n_in > 0) {
-        var proxy_arrs: [MAX_CACHED_ARGS]mlx_array = undefined;
-        var ok = true;
-        for (0..n_in) |i| {
-            const p = ArrayBox.makeCompileArgProxy(in_boxes[i], tape, @intCast(i)) catch {
-                ok = false;
-                break;
-            };
-            proxies[proxy_count] = p;
-            proxy_count += 1;
-            proxy_arrs[i] = arrFromBox(p);
-            tape.closure_arg_ptrs[i] = @intFromPtr(p);
-        }
-        if (ok) {
-            proxy_vec = mlx_vector_array_new_data(&proxy_arrs, n_in);
-            if (proxy_vec.ctx != null) {
-                tape.closure_arg_len = n_in;
-                call_input = proxy_vec;
-            } else {
-                clearRecoveredError();
-                tape.escaped = true;
-            }
-        } else {
-            tape.escaped = true;
-        }
-    } else {
-        const n = @min(in_vec.items.items.len, MAX_CLOSURE_ARGS);
-        for (0..n) |i| {
-            tape.closure_arg_ptrs[i] = @intFromPtr(in_vec.items.items[i].ctx);
-        }
-        tape.closure_arg_len = n;
-        tape.escaped = true;
-    }
-
-    tls_compile_scope = tape;
-    const rc = mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, call_input);
-    tls_compile_scope = null;
-    const fin_rc = finishCompileTape(cb, tape, rc, res, maybe_key);
-    return if (fin_rc == 0) 0 else 1;
+    // A compiled function inside a compiled function becomes a part of it, as in MLX.
+    if (compile_trace.active != null) return mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, input);
+    return if (compile_trace.apply(&cb.cache, cb.shapeless, res, input, inner) == 0) 0 else 1;
 }
 
 pub fn mlx_disable_compile() callconv(.c) c_int {
@@ -10859,6 +10403,7 @@ pub fn mlx_compile(res: *mlx_closure, fun: mlx_closure, shapeless: bool) callcon
         res.* = .{ .ctx = @ptrCast(inner) };
         return 0;
     }
+    Lineage.watch();
     const wrapper = std.heap.c_allocator.create(ClosureBox) catch |err_val| return failOpErr("mlx_compile", err_val, &.{});
     inner.retain();
     wrapper.* = .{
@@ -13634,6 +13179,8 @@ pub fn mlx_contiguous(res: *mlx_array, a: mlx_array, allow_col_major: bool, s: m
     {
         return mlx_array_set(res, a);
     }
+    const kv_scope = kv_alloc.enter(if (src.asDevice("contiguous")) |dev| (if (isWholeKvBox(dev)) .copy else null) else null);
+    defer kv_alloc.leave(kv_scope);
     const out = copyLogicalContiguous(src) catch |err_val| return failOpErr("mlx_contiguous", err_val, &.{a});
     assignLogicalResult(res, out);
     return 0;
@@ -13657,6 +13204,8 @@ pub fn mlx_copy(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
         return 0;
     }
     const dev = src.asDevice("copy") orelse return failDeviceBox("mlx_copy", src.toArray());
+    const kv_scope = kv_alloc.enter(if (isWholeKvBox(dev)) .copy else null);
+    defer kv_alloc.leave(kv_scope);
     const out = copyBoxStock(dev, dev.meta().dtype, false) catch |err_val| return failOpErr("mlx_copy", err_val, &.{a});
     assignResult(res, out);
     return 0;
@@ -13878,13 +13427,15 @@ pub fn mlx_slice_update(
         assignResult(res, out_empty);
         return 0;
     }
-    if (res.ctx != null and res.ctx == src_arr.ctx and !full_overwrite and tls_compile_scope == null and tls_session == null) {
+    if (res.ctx != null and res.ctx == src_arr.ctx and !full_overwrite and tls_session == null) {
         const st_p = start.?;
         const sp_p = stop.?;
         const sr_p = strides.?;
         if (appendSliceUpdate(src, upd, st_p, sp_p, sr_p)) return 0;
         if (src.mat_state.load(.acquire) != 0) {
             // A source made only now belongs to nobody else, so it needs no second buffer.
+            const kv_scope = kv_alloc.enter(kvRuleForWrite(src));
+            defer kv_alloc.leave(kv_scope);
             src.materializeIfLazy() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
             if (sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) return 0;
         }
@@ -13907,7 +13458,7 @@ pub fn mlx_slice_update(
         return 0;
     }
 
-    const out = copyBoxForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
+    const out = copyCacheForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
     defer out.release();
 
     // Stock MLX SliceUpdate::eval_gpu (`indexing.cpp:740-757`): prepare_slice + copy_gpu_inplace(GeneralGeneral).
@@ -14500,6 +14051,14 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
         return 0;
     }
 
+    // `concatenate([keys, zeros])` is how a KV cache grows. Read it before the inputs are filled below.
+    const zero_tail = blk: {
+        if (vec.items.items.len < 2) break :blk false;
+        const last = deviceBoxFromArr("concatenate_axis", vec.items.items[vec.items.items.len - 1]).?;
+        const fill = last.lazyFillScalar() orelse break :blk false;
+        break :blk fill.bits == 0 and last.meta().elemCount() != 0;
+    };
+
     // Stock MLX concatenate_gpu (`slicing.cpp:14-37`): copy each input into its disjoint output
     // slice via `copy_gpu_inplace(..., GeneralGeneral)` in ONE concurrent wave (zero inter-slice
     // barriers). Keep exact unpooled allocation when concatenating read-only/unpooled weight banks.
@@ -14530,14 +14089,19 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
             n_active += 1;
             n_prep = n_active;
         }
-        var all_exact_weights = (tls_session == null and out_tmp.nbytes() >= 64 * 1024);
+        const is_kv = zero_tail or for (in_boxes[0..n_active]) |ib| {
+            if (isKvBox(ib)) break true;
+        } else false;
+        const kv_scope = kv_alloc.enter(if (is_kv) .grow else null);
+        defer kv_alloc.leave(kv_scope);
+        var all_exact_weights = (!is_kv and tls_session == null and out_tmp.nbytes() >= 64 * 1024);
         if (all_exact_weights) {
             for (in_boxes[0..n_active]) |ib| {
                 const rb = ib.rootBox();
                 const is_exact_weight = switch (rb.storage) {
                     .managed_payload => true,
                     .borrowed => |bw| bw.read_only,
-                    .pooled_buf => |p| p.pb.class_idx == root.pool.UNPOOLED_CLASS,
+                    .pooled_buf => |p| p.pb.class_idx == root.pool.UNPOOLED_CLASS and !p.pb.exact,
                     .standalone_buf => |sb| sb.tracked_bytes > 0,
                     else => false,
                 };
@@ -14582,7 +14146,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                     return encodeConcatWave.run(ctx, enc, ins, ot, nd_u, ax_u);
                 }
             };
-            const out = allocExactHostBox(out_dims[0..nd], out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
+            const out = allocExactGpuBox(out_dims[0..nd], out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
             encodeOp(in_boxes[0..n_active], &.{out}, RunnerExact.run, .{ in_tensors[0..n_active], out.outputTensor(), nd, ax }) catch {
                 out.release();
                 return failOp("mlx_concatenate_axis", "invalid argument", &.{});
@@ -14687,7 +14251,7 @@ fn materializeSliceUpdate(u: *const LazySliceUpdate) ext.Error!*ArrayBox {
         };
         box.retain();
     } else {
-        box = try copyBoxForWrite(u.src);
+        box = try copyCacheForWrite(u.src);
         errdefer box.release();
         try applySliceUpdate(box, first, nd);
     }
@@ -14922,7 +14486,12 @@ pub fn mlx_unflatten(res: *mlx_array, a: mlx_array, axis: c_int, shape: ?[*]cons
     }
     if (infer != null and known <= 0) return failErr("[Unflatten] Cannot infer a dimension when the known size is zero.");
     const inferred: i64 = if (infer != null) @divTrunc(len, known) else 1;
-    if (known * inferred != len) return failErr("[Unflatten] Cannot unflatten the axis into the shape.");
+    if (known * inferred != len) {
+        var text: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&text);
+        for (new, 0..) |d, i| w.print("{s}{d}", .{ if (i > 0) "," else "", if (d == -1) inferred else d }) catch break;
+        return failErrFmt("[Unflatten] Cannot unflatten axis {d} with size {d} into shape ({s}).", .{ ax, len, w.buffered() });
+    }
     if (shape_num == 1) return mlx_array_set(res, a);
     if (nd - 1 + shape_num > ext.types.MAX_DIMS) return failErr("[unflatten] the result has too many dimensions");
     var dims: [ext.types.MAX_DIMS]c_int = undefined;
@@ -15322,6 +14891,59 @@ fn allocFillBoxScalar(dims: []const i32, src_dt: ext.DType, dt: ext.DType, src_b
 fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits_opt: ?u64) ext.Error!*ArrayBox {
     const bits: u64 = raw_bits_opt orelse fillBitsFromF64(dt, val_f64);
     return allocFillBoxScalar(dims, dt, dt, bits);
+}
+
+/// Explicit page-exact GPU array allocation (`#1514`): allocates an uninitialized GPU array
+/// backed by `SlabPool.acquireExact(..., .idle)` (`UNPOOLED_CLASS`, `PooledBuf.exact = true`,
+/// 16 KiB page-rounded, full ledger admission + backpressure + residency, freed on release).
+/// Refuses calls inside an active `NativeDirectSession` / capture session (`UnsupportedOperation`).
+pub fn qs_mlx_empty_exact(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype) callconv(.c) c_int {
+    if (tls_session != null) return failOpErr("qs_mlx_empty_exact", ext.Error.UnsupportedOperation, &.{});
+    if (shape_num > ext.types.MAX_DIMS) return failOp("qs_mlx_empty_exact", "ndim exceeds MAX_DIMS", &.{});
+    const dt = toQsDType(dtype) catch |err_val| return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    if (shape_num > 0) {
+        const sp = shape orelse return failOp("qs_mlx_empty_exact", "null shape pointer", &.{});
+        for (0..shape_num) |i| {
+            if (sp[i] < 0) return failOp("qs_mlx_empty_exact", "invalid argument", &.{});
+            dims[i] = @intCast(sp[i]);
+        }
+    }
+    const lease = RuntimeOwner.acquireOrInit() catch |err_val| return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    defer lease.release();
+    const rt = lease.rt;
+    const tmp_t = ext.Tensor.initContiguous(null, 0, null, dims[0..shape_num], dt) catch |err_val|
+        return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    const need_bytes = pooledMinBytes(tmp_t.nbytes());
+    const pb = rt.pool.acquireExact(need_bytes, .idle) catch |err_val|
+        return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    const out = wrapPooledBox(rt, pb, dims[0..shape_num], dt) catch |err_val|
+        return failOpErr("qs_mlx_empty_exact", err_val, &.{});
+    assignResult(res, out);
+    return 0;
+}
+
+/// Returns true iff `arr`'s backing buffer was allocated on the `#1514` page-exact path (`PooledBuf.exact`).
+pub fn arrayIsExact(arr: mlx_array) bool {
+    const box = deviceBoxFromArr("arrayIsExact", arr) orelse return false;
+    const rb = box.rootBox();
+    return switch (rb.storage) {
+        .pooled_buf => |p| p.pb.exact,
+        else => false,
+    };
+}
+
+/// Returns the backing GPU buffer capacity in bytes for `arr`, or `0` if not backed by a pooled/exact buffer.
+pub fn arrayBackingCapacityForTest(arr: mlx_array) usize {
+    comptime {
+        if (!builtin.is_test) @compileError("arrayBackingCapacityForTest is test-only");
+    }
+    const box = deviceBoxFromArr("arrayBackingCapacityForTest", arr) orelse return 0;
+    const rb = box.rootBox();
+    return switch (rb.storage) {
+        .pooled_buf => |p| p.pb.capacity,
+        else => 0,
+    };
 }
 
 /// Allocate an uninitialized pooled array with zero GPU fill dispatch.
@@ -16758,6 +16380,8 @@ pub fn mlx_pad(
         return padComplex64(res, src_lb, mode_id, out_dims[0..nd], low_arr[0..nd], pad_value, s);
     }
     const src = src_lb.asDevice("pad") orelse return failDeviceBox("mlx_pad", a);
+    const kv_scope = kv_alloc.enter(if (isWholeKvBox(src)) .pad else null);
+    defer kv_alloc.leave(kv_scope);
 
     var pad_src_dt: ext.DType = src.meta().dtype;
     var pad_bits: u64 = 0;
@@ -17019,9 +16643,6 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
     }
     const dev = ab.asDevice("astype") orelse return failDeviceBox("mlx_astype", ab.toArray());
     const dt = toQsDType(dtype) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
-    if (tls_compile_scope != null) {
-        if (tryRecordCompileAstype(res, a, dt)) |rc| return rc;
-    }
     const out = castBox(dev, dt) catch |err_val| return failOpErr("mlx_astype", err_val, &.{a});
     assignResult(res, out);
     return 0;
@@ -17140,9 +16761,6 @@ fn runHostF64Unary(comptime op_key: []const u8, comptime uop: HostF64UnaryOp, re
 pub fn mlx_exp(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Exp, s);
     if (mlx_array_dtype(a) == .float64) return runHostF64Unary("mlx_exp", .exp, res, a, s);
-    if (tls_compile_scope != null) {
-        if (tryRecordCompileUnary(.exp, res, a)) |rc| return rc;
-    }
     return runStockUnary("exp", .Exp, res, a, true);
 }
 pub fn mlx_log(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
@@ -17156,9 +16774,6 @@ pub fn mlx_log1p(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_in
 }
 pub fn mlx_tanh(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Tanh, s);
-    if (tls_compile_scope != null) {
-        if (tryRecordCompileUnary(.tanh, res, a)) |rc| return rc;
-    }
     return runStockUnary("tanh", .Tanh, res, a, true);
 }
 pub fn mlx_abs(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
@@ -17168,9 +16783,6 @@ pub fn mlx_abs(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int 
         defer _ = mlx_array_free(mag);
         if (stock_fft.unaryComplex64(&mag, a, .Abs, s) != 0) return failOpInner("mlx_abs", &.{a});
         return stock_fft.unaryComplex64(res, mag, .Real, s);
-    }
-    if (tls_compile_scope != null) {
-        if (tryRecordCompileUnary(.abs, res, a)) |rc| return rc;
     }
     return runStockUnary("abs", .Abs, res, a, false);
 }
@@ -17213,9 +16825,6 @@ pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c
     }
     const dev = ab.asDevice("negative") orelse return failOp("mlx_negative", "invalid argument", &.{a});
     if (dev.meta().dtype == .bool_) return failErr("[negative] Not supported for bool, use logical_not instead.");
-    if (tls_compile_scope != null) {
-        if (tryRecordCompileUnary(.negative, res, a)) |rc| return rc;
-    }
     return runStockUnary("negative", .Negative, res, a, false);
 }
 pub fn mlx_cos(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
@@ -17231,9 +16840,6 @@ pub fn mlx_sin(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int 
 pub fn mlx_square(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Square, s);
     if (mlx_array_dtype(a) == .float64) return runHostF64Unary("mlx_square", .square, res, a, s);
-    if (tls_compile_scope != null) {
-        if (tryRecordCompileUnary(.square, res, a)) |rc| return rc;
-    }
     return runStockUnary("square", .Square, res, a, false);
 }
 pub fn mlx_floor(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("floor", .Floor, res, a, false); }
@@ -17244,9 +16850,6 @@ pub fn mlx_log2(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
 }
 pub fn mlx_erf(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .float64) return runHostF64Unary("mlx_erf", .erf, res, a, s);
-    if (tls_compile_scope != null) {
-        if (tryRecordCompileUnary(.erf, res, a)) |rc| return rc;
-    }
     return runStockUnary("erf", .Erf, res, a, true);
 }
 pub fn mlx_expm1(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("expm1", .Expm1, res, a, true); }
@@ -17393,9 +16996,6 @@ pub fn mlx_stop_gradient(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(
     const src = logicalBoxFromArr("mlx_stop_gradient", a) orelse return failOp("mlx_stop_gradient", "null array handle", &.{a});
     if (src.isEmpty()) return failOp("mlx_stop_gradient", "empty array", &.{a});
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[stop_gradient] float64 is not supported on the GPU");
-    if (tls_compile_scope != null and src.meta().dtype != .float64 and src.meta().dtype != .complex64) {
-        if (tryRecordCompileUnary(.stop_gradient, res, a)) |rc| return rc;
-    }
     const view = makeLogicalView(src, src.layout()) catch |err_val| return failOpErr("mlx_stop_gradient", err_val, &.{a});
     assignLogicalResult(res, view);
     return 0;
@@ -17486,9 +17086,6 @@ pub fn mlx_logical_not(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c
 }
 
 pub fn mlx_sigmoid(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
-    if (tls_compile_scope != null) {
-        if (tryRecordCompileUnary(.sigmoid, res, a)) |rc| return rc;
-    }
     return runStockUnary("sigmoid", .Sigmoid, res, a, true);
 }
 
@@ -17551,20 +17148,6 @@ fn binaryOutputLayout(bopt: stock_binary.BinaryOpType, a: TensorLayout, b: Tenso
     };
 }
 
-fn compileTapeOpFromBinaryCode(op: u32) ?compile_fuse.TapeOp {
-    return switch (op) {
-        0 => .add,
-        1 => .subtract,
-        2 => .multiply,
-        3 => .divide,
-        5 => .maximum,
-        6 => .minimum,
-        7 => .logaddexp,
-        8 => .power,
-        else => null,
-    };
-}
-
 fn runStockBinaryDirect(
     op_name: []const u8,
     res: *mlx_array,
@@ -17620,16 +17203,8 @@ fn runStockBinaryDirectWithParams(
     return 0;
 }
 
-fn runBinaryOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float: bool) c_int {
-    if (tls_compile_scope != null) {
-        if (compileTapeOpFromBinaryCode(op)) |tape_op| {
-            if (tryRecordCompileBinary(tape_op, force_float, res, a, b)) |rc| return rc;
-        }
-    }
-    return runBinaryOpEager(op_name, res, a, b, op, force_float);
-}
 
-fn runBinaryOpEager(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float: bool) c_int {
+fn runBinaryOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float: bool) c_int {
     const ab_raw = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
     const bb_raw = deviceBoxFromArr(op_name, b) orelse return failDeviceBox(op_name, b);
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return failOp(op_name, "invalid argument", &.{ a, b });
@@ -21158,6 +20733,12 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
         slice_i32[d] = @intCast(sp[d]);
         slice_total *= @intCast(sp[d]);
     }
+
+    // `keys[batch_indices]`: whole rows of a KV array. A gather inside a row is a read for attention, not a new cache.
+    const whole_rows = n_idx == 1 and axes_i32[0] == 0 and slice_i32[0] == 1 and nd > 1 and
+        std.mem.eql(i32, slice_i32[1..nd], src.meta().shape[1..nd]);
+    const kv_scope = kv_alloc.enter(if (whole_rows and readsKvBox(src)) .rows else null);
+    defer kv_alloc.leave(kv_scope);
 
     // Broadcast index arrays together (ops.cpp:3861)
     var b_dims: [ext.types.MAX_DIMS]c_int = @splat(1);
@@ -25156,7 +24737,7 @@ pub fn mlx_gather_mm(
     defer ac.release();
     const dev = ac.ctx.dev;
     const arch_gen = root.capability.archGen(dev.info.observation);
-    const arch_size = root.mlx_nax_sdpa.stockArchChar(dev.info);
+    const arch_size = root.mlx_sdpa_stock.stockArchChar(dev.info);
 
     const out_elems: u64 = @as(u64, gi.count) * @as(u64, M) * @as(u64, N);
 
@@ -25538,7 +25119,7 @@ fn gatherQmm(qd: QuantDims, fp_mode: ?root.mlx_mxfp.Mode, o: GatherQmmOperands, 
         .supports_nax = info.supportsNax(),
         .enable_tf32 = mlxEnableTf32(),
         .arch_gen = root.capability.archGen(info.observation),
-        .arch_size = root.mlx_nax_sdpa.stockArchChar(info),
+        .arch_size = root.mlx_sdpa_stock.stockArchChar(info),
     });
 
     const Runner = struct {
@@ -27406,7 +26987,7 @@ fn makeSdpaFiniteMinArrayMlx(dt: mlx_dtype) mlx_array {
 
 /// Exact Stock MLX unfused SDPA fallback (`mlx/fast.cpp:835-926`) for device `bfloat16`,
 /// `float16` and `float32`: casts an additive mask and the sinks to the work dtype, then runs
-/// `runUnfusedSdpaCore` on the GPU stream.
+/// `runUnfusedSdpaCore` on `stream`.
 fn runUnfusedSdpaMlx(
     res: *mlx_array,
     qb: *ArrayBox,
@@ -27417,6 +26998,7 @@ fn runUnfusedSdpaMlx(
     window_size: c_int,
     mask_box_opt: ?*ArrayBox,
     sinks_box_opt: ?*ArrayBox,
+    stream: mlx_stream,
 ) c_int {
     const dt = qb.meta().dtype;
     var m_typed: ?*ArrayBox = null;
@@ -27443,7 +27025,7 @@ fn runUnfusedSdpaMlx(
         window_size,
         if (m_typed) |m| arrFromBox(m) else null,
         if (s_typed) |sb| arrFromBox(sb) else null,
-        mlx_default_gpu_stream_new(),
+        stream,
     );
 }
 
@@ -28101,28 +27683,33 @@ fn runStockSdpaF16F32(
     mb_raw: ?*ArrayBox,
     sb_raw: ?*ArrayBox,
     force_fused: bool,
+    stream: mlx_stream,
 ) c_int {
     const stock = root.mlx_sdpa_stock;
     const has_mask_arr = (mb_raw != null);
     const has_sinks = (sb_raw != null);
-    const choice = stock.planStockSdpaF16F32(
+    const shape: stock.StockSdpaShape = .{
+        .B = B,
+        .H = HQ,
+        .kvH = HKV,
+        .qL = SQ,
+        .kL = SK,
+        .D = D,
+        .V_D = V_D,
+        .dtype = work_dt,
+    };
+    const choice = stock.plan(
         ctx_sdpa.dev.info,
+        shape,
         .{
-            .B = B,
-            .H = HQ,
-            .kvH = HKV,
-            .qL = SQ,
-            .kL = SK,
-            .D = D,
-            .V_D = V_D,
-            .dtype = work_dt,
+            .is_causal = is_causal,
+            .has_arr_mask = has_mask_arr,
+            .has_sinks = has_sinks,
+            .window_size = @intCast(window_size),
+            .force_fused = force_fused,
+            .enable_tf32 = mlxEnableTf32(),
+            .is_gpu_stream = !isCpuStream(stream),
         },
-        is_causal,
-        has_mask_arr,
-        has_sinks,
-        @intCast(window_size),
-        force_fused,
-        mlxEnableTf32(),
     );
 
     // Handle choices that either fail closed or dispatch via higher-level MLX ops before
@@ -28135,7 +27722,7 @@ fn runStockSdpaF16F32(
         },
         // Intended: Stock MLX's own `ScaledDotProductAttention::use_fallback` selected unfused attention.
         .unfused => {
-            return runUnfusedSdpaMlx(res, qb_cast, kb_cast, vb_cast, scale, is_causal, window_size, mb_raw, sb_raw);
+            return runUnfusedSdpaMlx(res, qb_cast, kb_cast, vb_cast, scale, is_causal, window_size, mb_raw, sb_raw, stream);
         },
         .full_blocked_d512 => {
             return runBlockedSdpaD512Mlx(res, qb_cast, kb_cast, vb_cast, scale);
@@ -28144,7 +27731,7 @@ fn runStockSdpaF16F32(
             return runSdpaPad96NaxMlx(res, qb_cast, kb_cast, vb_cast, work_dt, B, HQ, SQ, D, scale, window_size);
         },
         .unavailable => |ch| {
-            ext.ops.recordSdpaStockUnavailable(ch);
+            stock.recordSdpaStockUnavailable(ch);
             return failStockKernel(ch.unavailableMessage(), error.UnsupportedOperation);
         },
         else => {},
@@ -28309,8 +27896,8 @@ fn runStockSdpaF16F32(
             const mt_opt: ?ext.Tensor = if (mask_ready) |m| (m.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})) else null;
             const st_opt: ?ext.Tensor = if (sinks_ready) |sb| (sb.gpuTensor() catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})) else null;
 
-            const use_1p: bool = switch (choice) {
-                .vector_1pass => |v1| stock.vector1PassFits(
+            const resolved_1p: ?stock.ResolvedVector1PassPso = switch (choice) {
+                .vector_1pass => |v1| stock.resolveVector1PassPso(
                     ctx_sdpa.dev,
                     &ctx_sdpa.pipelines,
                     work_dt,
@@ -28323,20 +27910,21 @@ fn runStockSdpaF16F32(
                     @intCast(window_size),
                     .mlx_abi,
                 ) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{}),
-                else => false,
+                else => null,
             };
 
-            if (use_1p) {
-                const csl = choice.vector_1pass.csl;
-                const RunnerVec1P = struct {
-                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, m_t: ?ext.Tensor, s_t: ?ext.Tensor, sc: f32, csl_b: bool, win: i32, ms: stock.VectorMaskStrides) ext.Error!void {
-                        return stock.dispatchVector1Pass(ctx.dev, &ctx.pipelines, enc, q_t, k_t, v_t, m_t, s_t, outs[0].outputTensor(), sc, csl_b, win, ms, .mlx_abi);
-                    }
-                };
-                const out = encodeOpAlloc1(ins[0..n_ins], sdpa_spec, RunnerVec1P.run, .{ qt, kt, vt, mt_opt, st_opt, scale, csl, @as(i32, @intCast(window_size)), vm_strides }) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
-                defer out.release();
-                assignRetained(res, out);
-                return 0;
+            if (resolved_1p) |r1p| {
+                if (r1p.fits_1024) {
+                    const RunnerVec1P = struct {
+                        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, pso: ext.Pipeline, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, m_t: ?ext.Tensor, s_t: ?ext.Tensor, sc: f32, ms: stock.VectorMaskStrides) ext.Error!void {
+                            return stock.dispatchVector1PassWithPso(ctx.dev, enc, pso, q_t, k_t, v_t, m_t, s_t, outs[0].outputTensor(), sc, ms);
+                        }
+                    };
+                    const out = encodeOpAlloc1(ins[0..n_ins], sdpa_spec, RunnerVec1P.run, .{ r1p.pso, qt, kt, vt, mt_opt, st_opt, scale, vm_strides }) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
+                    defer out.release();
+                    assignRetained(res, out);
+                    return 0;
+                }
             }
 
             const csl: bool = switch (choice) {
@@ -28345,7 +27933,7 @@ fn runStockSdpaF16F32(
                 else => unreachable,
             };
             const blocks: u32 = switch (choice) {
-                .vector_1pass => |v1| v1.fallback_2pass_blocks,
+                .vector_1pass => stock.fallback2PassBlocks(ctx_sdpa.dev.info, shape, is_causal, @intCast(window_size)),
                 .vector_2pass => |v2| v2.blocks,
                 else => unreachable,
             };
@@ -28382,7 +27970,7 @@ fn runStockSdpaF16F32(
             const wm: u32 = if (is_nax) 1 else choice.split_steel.wm;
             const wn: u32 = if (is_nax) choice.split_nax.wn else choice.split_steel.wn;
 
-            const scr = stock.scratchForSplit(B, HQ, SQ, blocks, D) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
+            const scr = (stock.scratch(choice, shape) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{})).?;
             const RunnerSplit = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, sc: f32, caus: bool, nax_b: bool, blks: u32, sblks: u32, rg: u32, bq_v: u32, bk_v: u32, wm_v: u32, wn_v: u32) ext.Error!void {
                     return stock.dispatchSplit(ctx.dev, &ctx.pipelines, enc, q_t, k_t, v_t, outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor(), outs[3].outputTensor(), sc, caus, nax_b, blks, sblks, rg, bq_v, bk_v, wm_v, wn_v, .mlx_abi);
@@ -28605,12 +28193,6 @@ fn runSdpaHostF64(
         return 0;
     }
 
-    // SDPA is an opaque primitive: never record its helper ops onto an active compile tape.
-    const saved_compile_scope = tls_compile_scope;
-    if (saved_compile_scope) |tape| tape.escaped = true;
-    tls_compile_scope = null;
-    defer tls_compile_scope = saved_compile_scope;
-
     var q64 = mlx_array_new();
     defer _ = mlx_array_free(q64);
     var k64 = mlx_array_new();
@@ -28766,13 +28348,6 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
         return 0;
     }
 
-    // SDPA is an opaque primitive: never record its internal unfused/blocked/pad96 helper ops
-    // onto an active `mlx_compile` elementwise tape.
-    const saved_compile_scope = tls_compile_scope;
-    if (saved_compile_scope) |tape| tape.escaped = true;
-    tls_compile_scope = null;
-    defer tls_compile_scope = saved_compile_scope;
-
     const ac_sdpa = activeContext() catch return failErr("mlx_fast_sdpa: failed to acquire active GPU context");
     defer ac_sdpa.release();
     const ctx_sdpa = ac_sdpa.ctx;
@@ -28789,7 +28364,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     // routes all float dtypes (`float16`, `bfloat16`, `float32`) and all head dimensions
     // (including D=512 and asymmetric D!=V_D) through `mlx_sdpa_stock`, failing closed
     // with the missing stock kernel name if a stock choice is unavailable.
-    return runStockSdpaF16F32(res, ctx_sdpa, qb_cast, kb_cast, vb_cast, work_dt, B, HQ, HKV, SQ, SK, D, V_D, scale, window_size, is_causal, mb_raw, sb_raw, force_fused);
+    return runStockSdpaF16F32(res, ctx_sdpa, qb_cast, kb_cast, vb_cast, work_dt, B, HQ, HKV, SQ, SK, D, V_D, scale, window_size, is_causal, mb_raw, sb_raw, force_fused, stream);
 }
 
 // ── Deterministic Threefry2x32-20 PRNG API ────────────────────────────────────
@@ -29707,6 +29282,7 @@ const KernelPsoEntry = struct {
 };
 
 const KernelBox = struct {
+    refs: std.atomic.Value(u32) = .init(1),
     name: []u8,
     input_names: [][]u8,
     output_names: [][]u8,
@@ -29893,6 +29469,7 @@ pub fn markFastMetalKernelAppliedForTest(kernel_ctx: ?*anyopaque) ext.Error!void
 
 pub fn mlx_fast_metal_kernel_free(k: mlx_fast_metal_kernel) callconv(.c) c_int {
     const kb: *KernelBox = @ptrCast(@alignCast(k.ctx orelse return 0));
+    if (kb.refs.fetchSub(1, .acq_rel) != 1) return 0;
     const a = std.heap.c_allocator;
     var it = kb.pso_cache.valueIterator();
     while (it.next()) |ep| a.destroy(ep.*);
@@ -31584,7 +31161,7 @@ pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: m
         .segments_contiguous = seg_contig,
         .supports_nax = dev.info.supportsNax(),
         .enable_tf32 = mlxEnableTf32(),
-        .arch_size = root.mlx_nax_sdpa.stockArchChar(dev.info),
+        .arch_size = root.mlx_sdpa_stock.stockArchChar(dev.info),
     });
 
     const Runner = struct {

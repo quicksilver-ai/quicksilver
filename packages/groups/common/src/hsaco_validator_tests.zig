@@ -714,7 +714,7 @@ test "hsaco_validator: F1 overflow cap, contract parser (10 cols), and PROVENANC
         hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\ta b\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
         hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\t1abc\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
         hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t4294967295\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
-        // CDNA3 requires explicit sgpr_count in 1..=104; RDNA refuses non-`-` sgpr_count.
+        // CDNA3 requires explicit sgpr_count in 1..=GFX942_SPEC.max_sgpr_count; RDNA refuses non-`-` sgpr_count.
         hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx942/a.s\tgfx942\tk_a\t0\t32\t16\t-\t64\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
         hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx942/a.s\tgfx942\tk_a\t0\t32\t16\t0\t64\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
         hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx942/a.s\tgfx942\tk_a\t0\t32\t16\t105\t64\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
@@ -1132,7 +1132,7 @@ test "hsaco_validator: gfx942 (CDNA 3) claim-table admission, standalone + combi
         hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, bad_wave32, true, null, &.{}),
     );
 
-    // SGPR contract discipline: gfx942 requires explicit sgpr_count in 1..=104; gfx1151 rejects non-null sgpr_count.
+    // SGPR contract discipline: gfx942 requires explicit sgpr_count in 1..=GFX942_SPEC.max_sgpr_count; gfx1151 rejects non-null sgpr_count.
     var missing_sgpr = contract_942;
     missing_sgpr.sgpr_count = null;
     try std.testing.expectError(
@@ -1146,7 +1146,7 @@ test "hsaco_validator: gfx942 (CDNA 3) claim-table admission, standalone + combi
         hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, bad_zero_sgpr, true, null, &.{}),
     );
     var bad_hi_sgpr = contract_942;
-    bad_hi_sgpr.sgpr_count = 105;
+    bad_hi_sgpr.sgpr_count = claims.GFX942_SPEC.max_sgpr_count + 1;
     try std.testing.expectError(
         HsacoError.MalformedContract,
         hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, bad_hi_sgpr, true, null, &.{}),
@@ -1309,4 +1309,256 @@ test "hsaco_validator: gfx942 (CDNA 3) claim-table admission, standalone + combi
             );
         }
     }
+}
+
+/// Replaces every `.args:` sequence block inside `AMDGPU Metadata` with `.args: []`
+/// (preserving all other keys, including leading `.agpr_count: 0` on gfx942).
+fn emptyAllMetadataArgsAlloc(allocator: std.mem.Allocator, json_bytes: []const u8) ![]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+
+    const root = &parsed.value.array.items[0].object;
+    const note_secs = &root.getPtr("NoteSections").?.array;
+    var rewritten: ?[]u8 = null;
+    defer if (rewritten) |buf| allocator.free(buf);
+
+    for (note_secs.items) |*ns_item| {
+        const notes = &ns_item.object.getPtr("NoteSection").?.object.getPtr("Notes").?.array;
+        for (notes.items) |*note_item| {
+            if (note_item.object.getPtr("AMDGPU Metadata")) |yaml_val| {
+                const yaml = yaml_val.string;
+                var out: std.ArrayList(u8) = .empty;
+                errdefer out.deinit(allocator);
+
+                var skipping_args = false;
+                var lines = std.mem.splitScalar(u8, yaml, '\n');
+                var first = true;
+                while (lines.next()) |line| {
+                    if (skipping_args) {
+                        var indent: usize = 0;
+                        while (indent < line.len and line[indent] == ' ') : (indent += 1) {}
+                        if (indent >= 6) continue;
+                        skipping_args = false;
+                    }
+                    if (!first) try out.append(allocator, '\n');
+                    first = false;
+                    if (std.mem.eql(u8, line, "  - .args:")) {
+                        try out.appendSlice(allocator, "  - .args: []");
+                        skipping_args = true;
+                    } else if (std.mem.eql(u8, line, "    .args:")) {
+                        try out.appendSlice(allocator, "    .args: []");
+                        skipping_args = true;
+                    } else {
+                        try out.appendSlice(allocator, line);
+                    }
+                }
+                rewritten = try out.toOwnedSlice(allocator);
+                yaml_val.* = .{ .string = rewritten.? };
+            }
+        }
+    }
+    try std.testing.expect(rewritten != null);
+    return serializeJson(allocator, parsed.value);
+}
+
+fn minimalMetadataYamlAlloc(
+    allocator: std.mem.Allocator,
+    chip_name: []const u8,
+    ka_size: u32,
+    sgpr_count: u32,
+    wave_size: u32,
+    is_cdna: bool,
+) ![]u8 {
+    const agpr_prefix = if (is_cdna) "  - .agpr_count:     0\n    .args: []\n" else "  - .args: []\n";
+    return std.fmt.allocPrint(
+        allocator,
+        "---\n" ++
+            "amdhsa.kernels:\n" ++
+            "{s}" ++
+            "    .group_segment_fixed_size: 0\n" ++
+            "    .kernarg_segment_align: 8\n" ++
+            "    .kernarg_segment_size: {d}\n" ++
+            "    .max_flat_workgroup_size: 256\n" ++
+            "    .name:           qs_zero_ka_probe\n" ++
+            "    .private_segment_fixed_size: 0\n" ++
+            "    .sgpr_count:     {d}\n" ++
+            "    .symbol:         qs_zero_ka_probe.kd\n" ++
+            "    .vgpr_count:     8\n" ++
+            "    .wavefront_size: {d}\n" ++
+            "amdhsa.target:   amdgcn-amd-amdhsa--{s}\n" ++
+            "amdhsa.version:\n" ++
+            "  - 1\n" ++
+            "  - 2\n" ++
+            "...\n",
+        .{ agpr_prefix, ka_size, sgpr_count, wave_size, chip_name },
+    );
+}
+
+test "hsaco_validator: #1344 Finding C — empty .args rejected when kernarg_segment_size > 0, accepted when == 0" {
+    const a = std.testing.allocator;
+
+    const contract_1201: hsaco.AsmKernelContract = .{
+        .rel_path = "kernels/gfx1201/qs_asm_fixture.s",
+        .chip = "gfx1201",
+        .entry = "qs_asm_fixture_noop",
+        .lds_bytes = 4096,
+        .kernarg_bytes = 32,
+        .vgpr_count = 16,
+        .wave_size = 32,
+        .fp_mode = .{
+            .round_mode_32 = 0,
+            .round_mode_16_64 = 0,
+            .denorm_mode_32 = 3,
+            .denorm_mode_16_64 = 3,
+            .ieee_mode = false,
+            .dx10_clamp = false,
+        },
+        .sgpr_inputs = .{ .kernarg_ptr = true, .wg_id_x = true },
+        .vgpr_inputs = .x,
+    };
+    const contract_942: hsaco.AsmKernelContract = .{
+        .rel_path = "kernels/gfx942/qs_asm_fixture.s",
+        .chip = "gfx942",
+        .entry = "qs_asm_fixture_noop",
+        .lds_bytes = 4096,
+        .kernarg_bytes = 32,
+        .vgpr_count = 16,
+        .sgpr_count = 24,
+        .wave_size = 64,
+        .fp_mode = .{
+            .round_mode_32 = 0,
+            .round_mode_16_64 = 0,
+            .denorm_mode_32 = 3,
+            .denorm_mode_16_64 = 3,
+            .ieee_mode = false,
+            .dx10_clamp = false,
+        },
+        .sgpr_inputs = .{ .kernarg_ptr = true, .wg_id_x = true },
+        .vgpr_inputs = .x,
+    };
+
+    const cases = [_]struct {
+        chip: []const u8,
+        spec: claims.ChipSpec,
+        wave: u32,
+        is_cdna: bool,
+        rel_json: []const u8,
+        comb_json: []const u8,
+        contract: hsaco.AsmKernelContract,
+    }{
+        .{
+            .chip = "gfx1151",
+            .spec = claims.GFX1151_SPEC,
+            .wave = 32,
+            .is_cdna = false,
+            .rel_json = FIXTURE_SMOKE_ET_REL_JSON,
+            .comb_json = FIXTURE_COMBINED_HSACO_JSON,
+            .contract = FIXTURE_CONTRACT,
+        },
+        .{
+            .chip = "gfx1201",
+            .spec = claims.GFX1201_SPEC,
+            .wave = 32,
+            .is_cdna = false,
+            .rel_json = FIXTURE_SMOKE_ET_REL_GFX1201_JSON,
+            .comb_json = FIXTURE_COMBINED_HSACO_GFX1201_JSON,
+            .contract = contract_1201,
+        },
+        .{
+            .chip = "gfx942",
+            .spec = claims.GFX942_SPEC,
+            .wave = 64,
+            .is_cdna = true,
+            .rel_json = FIXTURE_SMOKE_ET_REL_GFX942_JSON,
+            .comb_json = FIXTURE_COMBINED_HSACO_GFX942_JSON,
+            .contract = contract_942,
+        },
+    };
+
+    for (cases) |c| {
+        const empty_rel = try emptyAllMetadataArgsAlloc(a, c.rel_json);
+        defer a.free(empty_rel);
+        const empty_comb = try emptyAllMetadataArgsAlloc(a, c.comb_json);
+        defer a.free(empty_comb);
+
+        // cpp-relobj: .args: [] with kernarg_segment_size > 0 MUST reject MetadataMismatch.
+        try std.testing.expectError(
+            HsacoError.MetadataMismatch,
+            hsaco.validateCppRelocatableObjectJson(a, empty_rel, c.chip, &SMOKE_ENTRIES),
+        );
+
+        // combined: .args: [] in both combined and reference MUST reject MetadataMismatch.
+        try std.testing.expectError(
+            HsacoError.MetadataMismatch,
+            hsaco.validateHsacoJson(a, empty_comb, c.contract, true, empty_rel, &SMOKE_ENTRIES),
+        );
+
+        // Positive control: kernarg_segment_size == 0 with .args: [] MUST stay accepted.
+        const zero_ka_yaml = try minimalMetadataYamlAlloc(a, c.chip, 0, 16, c.wave, c.is_cdna);
+        defer a.free(zero_ka_yaml);
+        var parsed_ok = try hsaco.metadata.parseStrictYaml(a, zero_ka_yaml, c.spec);
+        defer parsed_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), parsed_ok.kernels.len);
+        try std.testing.expectEqual(@as(u32, 0), parsed_ok.kernels[0].kernarg_segment_size);
+        try std.testing.expectEqual(@as(usize, 0), parsed_ok.kernels[0].args.len);
+
+        // Direct parseStrictYaml negative control: kernarg_segment_size > 0 with .args: [].
+        const nonzero_ka_yaml = try minimalMetadataYamlAlloc(a, c.chip, 8, 16, c.wave, c.is_cdna);
+        defer a.free(nonzero_ka_yaml);
+        try std.testing.expectError(
+            HsacoError.MetadataMismatch,
+            hsaco.metadata.parseStrictYaml(a, nonzero_ka_yaml, c.spec),
+        );
+    }
+}
+
+test "hsaco_validator: #1344 Finding D — per-chip max_sgpr_count upper bound on gfx1151, gfx1201, and gfx942" {
+    const a = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(u32, 106), claims.GFX1151_SPEC.max_sgpr_count);
+    try std.testing.expectEqual(@as(u32, 106), claims.GFX1201_SPEC.max_sgpr_count);
+    try std.testing.expectEqual(@as(u32, 104), claims.GFX942_SPEC.max_sgpr_count);
+
+    // RDNA (gfx1151, gfx1201): ChipSpec.max_sgpr_count accepted, max_sgpr_count + 1 rejected.
+    const rdna_cases = [_]struct {
+        chip: []const u8,
+        spec: claims.ChipSpec,
+        rel_json: []const u8,
+    }{
+        .{ .chip = "gfx1151", .spec = claims.GFX1151_SPEC, .rel_json = FIXTURE_SMOKE_ET_REL_JSON },
+        .{ .chip = "gfx1201", .spec = claims.GFX1201_SPEC, .rel_json = FIXTURE_SMOKE_ET_REL_GFX1201_JSON },
+    };
+
+    for (rdna_cases) |rc| {
+        const at_max_str = try std.fmt.allocPrint(a, "    .sgpr_count:     {d}\\n", .{rc.spec.max_sgpr_count});
+        defer a.free(at_max_str);
+        const at_max = try replaceOnceAlloc(a, rc.rel_json, "    .sgpr_count:     23\\n", at_max_str);
+        defer a.free(at_max);
+        var ok = try hsaco.validateCppRelocatableObjectJson(a, at_max, rc.chip, &SMOKE_ENTRIES);
+        defer ok.deinit(a);
+        try std.testing.expectEqual(rc.spec.max_sgpr_count, ok.kernels[0].meta.sgpr_count);
+
+        const over_max_str = try std.fmt.allocPrint(a, "    .sgpr_count:     {d}\\n", .{rc.spec.max_sgpr_count + 1});
+        defer a.free(over_max_str);
+        const over_max = try replaceOnceAlloc(a, rc.rel_json, "    .sgpr_count:     23\\n", over_max_str);
+        defer a.free(over_max);
+        try std.testing.expectError(
+            HsacoError.MetadataMismatch,
+            hsaco.validateCppRelocatableObjectJson(a, over_max, rc.chip, &SMOKE_ENTRIES),
+        );
+    }
+
+    // CDNA3 (gfx942): metadata parser itself enforces ChipSpec.max_sgpr_count.
+    const cdna_at_max = try minimalMetadataYamlAlloc(a, "gfx942", 0, claims.GFX942_SPEC.max_sgpr_count, 64, true);
+    defer a.free(cdna_at_max);
+    var cdna_ok = try hsaco.metadata.parseStrictYaml(a, cdna_at_max, claims.GFX942_SPEC);
+    defer cdna_ok.deinit(a);
+    try std.testing.expectEqual(claims.GFX942_SPEC.max_sgpr_count, cdna_ok.kernels[0].sgpr_count);
+
+    const cdna_over_max = try minimalMetadataYamlAlloc(a, "gfx942", 0, claims.GFX942_SPEC.max_sgpr_count + 1, 64, true);
+    defer a.free(cdna_over_max);
+    try std.testing.expectError(
+        HsacoError.MetadataMismatch,
+        hsaco.metadata.parseStrictYaml(a, cdna_over_max, claims.GFX942_SPEC),
+    );
 }

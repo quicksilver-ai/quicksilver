@@ -131,11 +131,6 @@ pub const rows = [_]Row{
             .{ .path = "src/ops.zig", .decl = "bf16GemmNnRoute" },
             .{ .path = "src/ops.zig", .decl = "bf16GemmNnWithCaller" },
             .{ .path = "src/ops.zig", .decl = "dispatchBf16GemmNnDirect" },
-            .{ .path = "src/ops.zig", .decl = "sdpaMlxBf16" },
-            .{ .path = "src/ops.zig", .decl = "sdpaMlxBf16Masked" },
-            .{ .path = "src/ops.zig", .decl = "sdpaMlxBf16Kernel" },
-            .{ .path = "src/ops.zig", .decl = "sdpaMlxBf16KernelWithOpts" },
-            .{ .path = "src/ops.zig", .decl = "mlx_abi" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -145,12 +140,78 @@ pub const rows = [_]Row{
                     .{ .suffix = "_fallback" },
                     .{ .exact = "gatherDequantizeSelected" },
                     .{ .exact = "sdpaMlxBf16" },
+                    .{ .exact = "sdpaMlxBf16Masked" },
                     .{ .exact = "sdpaMlxBf16Kernel" },
                     .{ .exact = "sdpaMlxBf16KernelWithOpts" },
+                    .{ .exact = "sdpaMlxBf16Map" },
+                    .{ .exact = "sdpaMlxBf16MapWithOpts" },
+                    .{ .exact = "sdpaMlxMap" },
+                    .{ .exact = "sdpaMlxMapWithOpts" },
+                    .{ .exact = "sdpaMlxKernel" },
+                    .{ .exact = "SdpaMlxBf16Kernel" },
                 },
                 .exclude = &.{
                     .{ .exact = "use_fallback" },
                     .{ .exact = "env_fallback" },
+                },
+            },
+        },
+    },
+    .{
+        // Single Stock MLX SDPA chooser owner (#1302): only `src/mlx_sdpa_stock.zig` may define
+        // or reference Stock MLX SDPA routing/decision predicates outside tests. Both
+        // `mlx_fast_scaled_dot_product_attention` and stand-in hooks call `mlx_sdpa_stock.plan`,
+        // `mlx_sdpa_stock.scratch`, and `mlx_sdpa_stock.dispatchFused`.
+        .id = "SDPA-CHOOSER-1",
+        .added_by = "sdpa-single-chooser-1302",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/mlx_sdpa_stock.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/mlx_nax_sdpa.zig", .decl = "splitSdpaNaxDims" },
+                .name = "planSplitNax",
+                .count = 1,
+                .reason = "native splitSdpaMlxNax reuses single-owner split-NAX block calculation",
+                .remover = "none: native split-NAX shares block math with mlx_sdpa_stock",
+            },
+            .{
+                .site = .{ .path = "src/mlx_compat/stock_gated_delta.zig", .decl = "use_fallback" },
+                .name = "use_fallback",
+                .count = 1,
+                .reason = "GatedDeltaUpdate::use_fallback is a separate Stock MLX op, not SDPA",
+                .remover = "none: separate Stock MLX op",
+            },
+            .{
+                .site = .{ .path = "src/mlx_compat/stock_gated_delta.zig", .decl = "planGatedDelta" },
+                .name = "use_fallback",
+                .count = 1,
+                .reason = "GatedDeltaUpdate::use_fallback is a separate Stock MLX op, not SDPA",
+                .remover = "none: separate Stock MLX op",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "use_blocked_d512" },
+                    .{ .exact = "use_nax_split" },
+                    .{ .exact = "use_split" },
+                    .{ .exact = "forceFusedRefusalReason" },
+                    .{ .exact = "has_fused_kernel" },
+                    .{ .exact = "use_fallback" },
+                    .{ .exact = "stockSdpaChoice" },
+                    .{ .exact = "stockShouldUseSdpa2Pass" },
+                    .{ .exact = "stockSdpa2PassBlocks" },
+                    .{ .exact = "stockVisibleKeys" },
+                    .{ .exact = "planSplitNax" },
+                    .{ .exact = "planSplitSteel" },
+                    .{ .exact = "planFullSteel" },
+                    .{ .exact = "planStockSdpaF16F32" },
+                    .{ .exact = "shouldUseSplitNax" },
+                    .{ .exact = "shouldUseSplitNaxForInfo" },
+                    .{ .exact = "shouldUseMlxSdpa2Pass" },
                 },
             },
         },
@@ -433,5 +494,41 @@ test "MLX-FALLBACK-1 rejects silent *_fallback routes and legacy SDPA wrappers i
     defer st.deinit(a);
     try zc.rules.checkBytes(a, "src/mlx_sdpa_stock.zig", green_stock, &single, NO_ALLOW, &st, &rep);
     try zc.rules.checkBytes(a, "src/mlx_compat/stock_route.zig", green_test, &single, NO_ALLOW, &st, &rep);
+    try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+}
+
+test "live row SDPA-CHOOSER-1 (#1302): only mlx_sdpa_stock.zig owns Stock MLX SDPA routing" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const expectCleanParse = th.expectCleanParse;
+    const hasFindingId = th.hasFindingId;
+    const findLiveRow = th.findLiveRow;
+
+    const a = std.testing.allocator;
+    const row = findLiveRow("SDPA-CHOOSER-1") orelse return error.MissingSdpaChooser1Row;
+    try std.testing.expect(!row.include_tests);
+    const single = [_]zc.Row{row};
+
+    const reds = [_]struct { path: []const u8, src: []const u8 }{
+        .{ .path = "src/ops.zig", .src = "pub fn pick() bool { return use_split(); }\n" },
+        .{ .path = "src/mlx_compat/mlx.zig", .src = "fn pick() u8 { return stockSdpaChoice(); }\n" },
+        .{ .path = "src/mlx_nax_sdpa.zig", .src = "pub fn pick() bool { return shouldUseSplitNax(); }\n" },
+    };
+    for (reds) |c| {
+        try expectCleanParse(a, c.src);
+        var rep = try zc.checkSource(a, c.path, c.src, &single, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expect(hasFindingId(&rep, "SDPA-CHOOSER-1"));
+    }
+
+    const green_owner = "pub fn stockSdpaChoice() u8 { return if (use_split()) 1 else 0; }\n";
+    try expectCleanParse(a, green_owner);
+    var rep: zc.Report = .{};
+    defer rep.deinit(a);
+    var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st.deinit(a);
+    try zc.rules.checkBytes(a, "src/mlx_sdpa_stock.zig", green_owner, &single, NO_ALLOW, &st, &rep);
     try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
 }

@@ -65,9 +65,45 @@ inline fn fma(a: f32, b: f32, c: f32) f32 {
 }
 
 inline fn safeSigmoid(x: f32) f32 {
-    if (x >= 0.0) return 1.0 / (1.0 + @exp(-x));
-    const ex = @exp(x);
-    return ex / (1.0 + ex);
+    const tail: f32 = 1.0 / (1.0 + @exp(@abs(x)));
+    return if (x < 0.0) tail else 1.0 - tail;
+}
+
+inline fn bf16Round(v: f32) f32 {
+    return types.bf16ToF32(types.f32ToBf16(v));
+}
+
+inline fn mlxSigmoidBf16(x_u16: u16) u16 {
+    const x = types.bf16ToF32(x_u16);
+    const ax = bf16Round(@abs(x));
+    const ex = bf16Round(@exp(ax));
+    const den = bf16Round(1.0 + ex);
+    const y = bf16Round(1.0 / den);
+    return if (x < 0.0) types.f32ToBf16(y) else types.f32ToBf16(1.0 - y);
+}
+
+inline fn mlxSiluMulBf16(g_u16: u16, u_u16: u16) u16 {
+    const g = types.bf16ToF32(g_u16);
+    const u = types.bf16ToF32(u_u16);
+    const s = types.bf16ToF32(mlxSigmoidBf16(g_u16));
+    const silu = bf16Round(g * s);
+    return types.f32ToBf16(silu * u);
+}
+
+inline fn mlxGegluBf16(g_u16: u16, u_u16: u16) u16 {
+    const x = types.bf16ToF32(g_u16);
+    const t_lo: f32 = if (x < -10.0) -10.0 else x;
+    const t = bf16Round(if (t_lo > 10.0) 10.0 else t_lo);
+    // Exact 24-bit f32 cube rounded once to bf16, matching Stock MLX `Power()(t, 3)`.
+    const t3 = bf16Round((t * t) * t);
+    const k0 = bf16Round(0.044715);
+    const k1 = bf16Round(0.7978845608028654);
+    const inner = bf16Round(k1 * bf16Round(t + bf16Round(k0 * t3)));
+    const u_act = bf16Round(1.0 + bf16Round(safeTanh(inner)));
+    const p1 = bf16Round(bf16Round(0.5 * x) * u_act);
+    const p2 = bf16Round(bf16Round(0.5 * t) * bf16Round(u_act - u_act));
+    const gelu = bf16Round(p1 + p2);
+    return types.f32ToBf16(gelu * types.bf16ToF32(u_u16));
 }
 
 fn safeTanh(x: f32) f32 {
@@ -91,12 +127,16 @@ pub const ElemOp = enum { add, mul, silu_mul, sub, div };
 pub fn elemwise(comptime T: type, a: []const T, b: []const T, out: []T, op: ElemOp) Error!void {
     if (a.len != b.len or out.len != a.len) return Error.InvalidShape;
     for (a, b, out) |av, bv, *ov| {
+        if (T == u16 and op == .silu_mul) {
+            ov.* = mlxSiluMulBf16(av, bv);
+            continue;
+        }
         const fa = decode(T, av);
         const fb = decode(T, bv);
         const r: f32 = switch (op) {
             .add => fa + fb,
             .mul => fa * fb,
-            .silu_mul => (if (fa < -80.0) 0.0 else fa * safeSigmoid(fa)) * fb,
+            .silu_mul => (fa * safeSigmoid(fa)) * fb,
             .sub => fa - fb,
             .div => fa / fb,
         };
@@ -206,20 +246,12 @@ pub fn gated(pair: []const u16, out: []u16, rows: usize, i: usize, activation: G
     for (0..rows) |m| {
         const in_row = m * 2 * i;
         for (0..i) |c| {
-            const g = types.bf16ToF32(pair[in_row + c]);
-            const u = types.bf16ToF32(pair[in_row + i + c]);
-            const act: f32 = switch (activation) {
-                .silu => blk: {
-                    const silu = if (g < -80.0) @as(f32, 0.0) else g * safeSigmoid(g);
-                    break :blk silu * u;
-                },
-                .geglu => blk: {
-                    const gc = std.math.clamp(g, -20.0, 20.0);
-                    const cval = std.math.clamp(0.7978845608 * (gc + 0.044715 * gc * gc * gc), -15.0, 15.0);
-                    break :blk 0.5 * g * (1.0 + safeTanh(cval)) * u;
-                },
+            const g_u16 = pair[in_row + c];
+            const u_u16 = pair[in_row + i + c];
+            out[m * i + c] = switch (activation) {
+                .silu => mlxSiluMulBf16(g_u16, u_u16),
+                .geglu => mlxGegluBf16(g_u16, u_u16),
             };
-            out[m * i + c] = types.f32ToBf16(act);
         }
     }
 }

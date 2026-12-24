@@ -1,0 +1,1473 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `mlx_compile` records a function and runs its plan (#1351): every operation, MLX's groups, shapeless calls and refusals.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const m = qs.mlx;
+const test_operands = @import("qs_test_operands");
+
+const Array = m.mlx_array;
+const Vector = m.mlx_vector_array;
+const Fn = *const fn (*Vector, Vector, ?*anyopaque) callconv(.c) c_int;
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+
+fn ok(rc: c_int) !void {
+    if (rc != 0) return error.MlxCallFailed;
+}
+
+fn gpu() m.mlx_stream {
+    return m.mlx_default_gpu_stream_new();
+}
+
+/// Arrays that a test makes, freed together.
+const Pool = struct {
+    all: [256]Array = @splat(.{}),
+    n: usize = 0,
+
+    fn keep(self: *Pool, a: Array) Array {
+        self.all[self.n] = a;
+        self.n += 1;
+        return a;
+    }
+    fn deinit(self: *Pool) void {
+        for (self.all[0..self.n]) |a| _ = m.mlx_array_free(a);
+    }
+    fn of(self: *Pool, comptime T: type, values: []const T, shape: []const c_int, dt: m.mlx_dtype) Array {
+        return self.keep(test_operands.mlxElements(T, values, shape, dt));
+    }
+    /// `f32` values as `dt`.
+    fn as(self: *Pool, values: []const f32, shape: []const c_int, dt: m.mlx_dtype) !Array {
+        const x = self.of(f32, values, shape, .float32);
+        if (dt == .float32) return x;
+        var y: Array = .{};
+        try ok(m.mlx_astype(&y, x, dt, gpu()));
+        return self.keep(y);
+    }
+    /// The results of a call with these arguments.
+    fn apply(self: *Pool, f: m.mlx_closure, in: []const Array, out: []Array) !usize {
+        const args = m.mlx_vector_array_new_data(in.ptr, in.len);
+        defer _ = m.mlx_vector_array_free(args);
+        var res = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(res);
+        try ok(m.mlx_closure_apply(&res, f, args));
+        const n = m.mlx_vector_array_size(res);
+        for (out[0..n], 0..) |*o, i| {
+            var a: Array = .{};
+            try ok(m.mlx_vector_array_get(&a, res, i));
+            o.* = self.keep(a);
+        }
+        return n;
+    }
+};
+
+const Compiled = struct {
+    plain: m.mlx_closure,
+    compiled: m.mlx_closure,
+
+    fn init(f: Fn, payload: ?*anyopaque, shapeless: bool) !Compiled {
+        const plain = m.mlx_closure_new_func_payload(f, payload, null);
+        var c: m.mlx_closure = .{};
+        try ok(m.mlx_compile(&c, plain, shapeless));
+        return .{ .plain = plain, .compiled = c };
+    }
+    fn deinit(self: Compiled) void {
+        _ = m.mlx_closure_free(self.compiled);
+        _ = m.mlx_closure_free(self.plain);
+    }
+};
+
+/// The bytes in row-major order.
+fn bytesOf(p: *Pool, a: Array) ![]const u8 {
+    const cpu_only = m.mlx_array_dtype(a) == .float64 or m.mlx_array_dtype(a) == .complex64;
+    var dense: Array = .{};
+    try ok(m.mlx_contiguous(&dense, a, false, if (cpu_only) m.mlx_default_cpu_stream_new() else gpu()));
+    _ = p.keep(dense);
+    try ok(m.mlx_array_eval(dense));
+    const n = m.mlx_array_nbytes(dense);
+    if (n == 0) return &.{};
+    return (m.mlx_array_data_uint8(dense) orelse return error.NoData)[0..n];
+}
+
+fn sameArray(p: *Pool, want: Array, got: Array) !void {
+    try expectEqual(m.mlx_array_dtype(want), m.mlx_array_dtype(got));
+    const nd = m.mlx_array_ndim(want);
+    try std.testing.expectEqualSlices(c_int, m.mlx_array_shape(want)[0..nd], m.mlx_array_shape(got)[0..m.mlx_array_ndim(got)]);
+    try std.testing.expectEqualSlices(u8, try bytesOf(p, want), try bytesOf(p, got));
+}
+
+// ── Every operation ──────────────────────────────────────────────────────────
+
+/// One exported function as the whole body of a compiled function. `tail` are the arguments that are no arrays.
+fn Body(comptime name: []const u8, comptime n_in: usize, comptime tail: anytype, comptime on_cpu: bool) type {
+    const f = m.compile_trace.declared(m, name);
+    const Args = std.meta.ArgsTuple(@TypeOf(f));
+    return struct {
+        fn call(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+            var args: Args = undefined;
+            var given: [6]Array = @splat(.{});
+            var outs: [3]Array = @splat(.{});
+            var vec: Vector = .{};
+            defer for (given ++ outs) |a| {
+                _ = m.mlx_array_free(a);
+            };
+            defer if (vec.ctx != null) {
+                _ = m.mlx_vector_array_free(vec);
+            };
+            for (0..n_in) |i| if (m.mlx_vector_array_get(&given[i], in, i) != 0) return -1;
+            var rest: Vector = .{};
+            defer if (rest.ctx != null) {
+                _ = m.mlx_vector_array_free(rest);
+            };
+            comptime var next_in = 0;
+            comptime var next_out = 0;
+            comptime var next_tail = 0;
+            comptime var gives_vector = false;
+            comptime var takes_vector = false;
+            inline for (@typeInfo(Args).@"struct".field_types) |T| takes_vector = takes_vector or T == Vector;
+            inline for (@typeInfo(Args).@"struct".field_types, 0..) |T, i| switch (T) {
+                *Array => {
+                    args[i] = &outs[next_out];
+                    next_out += 1;
+                },
+                *Vector => {
+                    args[i] = &vec;
+                    gives_vector = true;
+                },
+                Array => {
+                    args[i] = if (next_in < n_in) given[next_in] else .{};
+                    next_in += 1;
+                },
+                Vector => {
+                    // All arrays that single parameters do not take.
+                    const singles = comptime blk: {
+                        var n: usize = 0;
+                        for (@typeInfo(Args).@"struct".field_types) |P| n += @intFromBool(P == Array);
+                        break :blk n;
+                    };
+                    const n = n_in - singles;
+                    rest = m.mlx_vector_array_new_data(given[next_in..].ptr, n);
+                    next_in += n;
+                    args[i] = rest;
+                },
+                m.mlx_stream => args[i] = if (on_cpu) m.mlx_default_cpu_stream_new() else gpu(),
+                else => {
+                    args[i] = tail[next_tail];
+                    next_tail += 1;
+                },
+            };
+            const rc = @call(.auto, f, args);
+            if (rc != 0) return rc;
+            if (gives_vector) return m.mlx_vector_array_set(res, vec);
+            const made = m.mlx_vector_array_new_data(&outs, next_out);
+            defer _ = m.mlx_vector_array_free(made);
+            return m.mlx_vector_array_set(res, made);
+        }
+    };
+}
+
+/// Inputs by letter.
+const Inputs = struct {
+    pool: Pool = .{},
+
+    fn get(self: *Inputs, letter: u8) !Array {
+        const p = &self.pool;
+        var v: [96]f32 = undefined;
+        for (&v, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 37 + 11) % 97)) - 48) / 24;
+        var w: [96]f32 = undefined;
+        for (&w, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 29 + 5) % 89)) + 1) / 95;
+        return switch (letter) {
+            'f' => p.as(v[0..24], &.{ 4, 6 }, .float32),
+            'g' => p.as(v[24..48], &.{ 4, 6 }, .float32),
+            't' => blk: { // not row contiguous
+                var x: Array = .{};
+                try ok(m.mlx_transpose(&x, try p.as(v[0..24], &.{ 6, 4 }, .float32), gpu()));
+                break :blk p.keep(x);
+            },
+            'p' => p.as(w[0..24], &.{ 4, 6 }, .float32),
+            'h' => p.as(v[0..24], &.{ 4, 6 }, .float16),
+            'u' => p.as(v[0..24], &.{ 4, 6 }, .bfloat16),
+            'n' => p.as(&.{ 3, 1, -2, 7, 0, 5, -4, 9, 2, 8, 6, -1, 4, 4, -9, 1, 0, 2, 3, 5, 7, -7, 1, 2 }, &.{ 4, 6 }, .int32),
+            'j' => p.as(&.{ 1, 3, 2, 5, 1, 2, 4, 3, 2, 1, 6, 1, 4, 4, 2, 1, 3, 2, 3, 5, 1, 2, 1, 2 }, &.{ 4, 6 }, .int32),
+            'b' => p.as(&.{ 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0 }, &.{ 4, 6 }, .bool_),
+            'i' => p.as(&.{ 2, 0, 3 }, &.{3}, .int32),
+            'I' => p.as(&.{ 1, 3, 0, 2, 2, 1, 3, 3, 0, 1, 2, 0 }, &.{ 2, 6 }, .int32),
+            'l' => p.as(&.{ 1, 2 }, &.{2}, .int32),
+            'v' => p.as(v[0..6], &.{6}, .float32),
+            'w' => p.as(v[6..12], &.{6}, .float32),
+            'o' => p.as(&.{ -1, -0.5, 0, 0.25, 1, 3 }, &.{6}, .float32),
+            'z' => p.as(&.{0.75}, &.{}, .float32),
+            'y' => p.as(v[0..12], &.{ 4, 3 }, .float32),
+            'Y' => p.as(v[12..24], &.{ 4, 3 }, .float32),
+            'q' => p.as(&.{ 4, 1, 0.5, 1, 5, 0.25, 0.5, 0.25, 6 }, &.{ 3, 3 }, .float32),
+            'Q' => p.as(&.{ 1, 2, 3 }, &.{ 3, 1 }, .float32),
+            'm' => p.as(v[0..24], &.{ 6, 4 }, .float32),
+            '3' => p.as(v[0..48], &.{ 2, 4, 6 }, .float32),
+            'M' => p.as(v[0..48], &.{ 2, 6, 4 }, .float32),
+            'G' => p.as(&.{ 1, 0 }, &.{2}, .int32),
+            'x' => p.as(&.{2}, &.{ 1, 1 }, .int32),
+            'C' => p.as(v[0..96], &.{ 1, 4, 4, 6 }, .float32),
+            'K' => p.as(v[0..48], &.{ 2, 2, 2, 6 }, .float32),
+            'k' => p.of(u32, &.{ 7, 99 }, &.{2}, .uint32),
+            'c' => p.of(f32, v[0..48], &.{ 4, 6 }, .complex64),
+            'P' => p.as(&.{ 0.1, 0.4, 0.2, 0.9, 0.5, 0.6 }, &.{6}, .float32),
+            else => unreachable,
+        };
+    }
+};
+
+fn d(comptime v: []const c_int) [*]const c_int {
+    return v.ptr;
+}
+
+const no_dtype: m.mlx_optional_dtype = .{};
+const no_float: m.mlx_optional_float = .{};
+const no_int: m.mlx_optional_int = .{};
+const G64: m.mlx_optional_int = .{ .value = 64, .has_value = true };
+
+/// A compiled call of the function gives what the function gives, on the first call and from the plan.
+fn check(comptime name: []const u8, comptime in: []const u8, comptime tail: anytype, comptime on_cpu: bool) !void {
+    errdefer std.debug.print("{s}({s})\n", .{ name, in });
+    // MLX's kernel for several operations uses faster functions than its kernel for one, so only separate ones compare.
+    m.compile_kernel.setWhenMissingForTest(.separate);
+    defer m.compile_kernel.setWhenMissingForTest(null);
+    var inputs: Inputs = .{};
+    defer inputs.pool.deinit();
+    var args: [in.len]Array = undefined;
+    for (&args, in) |*a, letter| a.* = try inputs.get(letter);
+    const c = try Compiled.init(&Body(name, in.len, tail, on_cpu).call, null, false);
+    defer c.deinit();
+    var want: [8]Array = undefined;
+    var got: [8]Array = undefined;
+    var text: [1024]u8 = undefined;
+    m.installErrorHandler();
+    _ = m.takeError(&text); // an earlier test may have left one
+    const n = inputs.pool.apply(c.plain, &args, &want) catch |err| {
+        // What a direct call refuses, a compiled one refuses with the same text.
+        try expectEqual(error.MlxCallFailed, err);
+        const refused = m.takeError(&text) orelse "";
+        return expectRefusal(c, &args, refused);
+    };
+    for (0..2) |_| {
+        try expectEqual(n, try inputs.pool.apply(c.compiled, &args, &got));
+        for (want[0..n], got[0..n]) |x, y| try sameArray(&inputs.pool, x, y);
+    }
+}
+
+fn checkEach(comptime names: []const []const u8, comptime ins: []const []const u8, comptime tail: anytype) !void {
+    inline for (names) |n| inline for (ins) |in| try check(n, in, tail, false);
+}
+
+const cases1 = .{
+    .{ "mlx_bitwise_invert", "n", .{} },
+    .{ "mlx_bitwise_invert", "b", .{} },
+    .{ "mlx_round", "f", .{0} },
+    .{ "mlx_round", "f", .{2} },
+    .{ "mlx_where", "bfg", .{} },
+    .{ "mlx_where", "bzu", .{} },
+    .{ "mlx_clip", "fzg", .{} },
+    .{ "mlx_nan_to_num", "f", .{ 0, no_float, no_float } },
+    .{ "mlx_isclose", "fg", .{ 1e-5, 1e-8, true } },
+    .{ "mlx_allclose", "ff", .{ 1e-5, 1e-8, false } },
+    .{ "mlx_array_equal", "ff", .{true} },
+    .{ "mlx_array_equal", "fv", .{false} },
+    .{ "mlx_astype", "f", .{.bfloat16} },
+    .{ "mlx_astype", "f", .{.float32} },
+    .{ "mlx_divmod", "nj", .{} },
+    .{ "mlx_view", "f", .{.int32} },
+    .{ "mlx_to_fp8", "f", .{} },
+};
+
+const cases2 = .{
+    .{ "mlx_softmax", "f", .{false} },
+    .{ "mlx_softmax", "u", .{true} },
+    .{ "mlx_softmax_axis", "f", .{ 0, false } },
+    .{ "mlx_softmax_axis", "u", .{ -1, true } },
+    .{ "mlx_softmax_axes", "3", .{ d(&.{ 0, 1 }), 2, false } },
+    .{ "mlx_number_of_elements", "f", .{ d(&.{1}), 1, true, .float32 } },
+};
+
+const cases3 = .{
+    .{ "mlx_reshape", "f", .{ d(&.{ 3, -1 }), 2 } },
+    .{ "mlx_reshape", "f", .{ d(&.{ 4, 6 }), 2 } },
+    .{ "mlx_flatten", "3", .{ 0, 1 } },
+    .{ "mlx_unflatten", "f", .{ 1, d(&.{ 2, 3 }), 2 } },
+    .{ "mlx_expand_dims", "f", .{1} },
+    .{ "mlx_expand_dims_axes", "f", .{ d(&.{ 0, 3 }), 2 } },
+    .{ "mlx_squeeze_axis", "Q", .{1} },
+    .{ "mlx_squeeze_axes", "Q", .{ d(&.{-1}), 1 } },
+    .{ "mlx_moveaxis", "3", .{ 0, 2 } },
+    .{ "mlx_moveaxis", "3", .{ 1, 1 } },
+    .{ "mlx_swapaxes", "3", .{ 0, 2 } },
+    .{ "mlx_transpose_axes", "3", .{ d(&.{ 2, 0, 1 }), 3 } },
+    .{ "mlx_broadcast_to", "v", .{ d(&.{ 3, 6 }), 2 } },
+    .{ "mlx_broadcast_arrays", "fvz", .{} },
+    .{ "mlx_meshgrid", "vP", .{ false, "xy" } },
+    .{ "mlx_meshgrid", "vP", .{ true, "ij" } },
+    .{ "mlx_atleast_1d", "z", .{} },
+    .{ "mlx_atleast_2d", "v", .{} },
+    .{ "mlx_atleast_3d", "v", .{} },
+    .{ "mlx_as_strided", "f", .{ d(&.{ 3, 4 }), 2, &[_]i64{ 6, 1 }, 2, 1 } },
+    .{ "mlx_contiguous", "t", .{false} },
+    .{ "mlx_repeat_axis", "f", .{ 3, 1 } },
+    .{ "mlx_repeat_axis", "f", .{ 0, 1 } },
+    .{ "mlx_repeat", "f", .{2} },
+    .{ "mlx_tile", "f", .{ d(&.{ 2, 1, 3 }), 3 } },
+    .{ "mlx_take_axis", "fi", .{0} },
+    .{ "mlx_take_axis", "3i", .{1} },
+    .{ "mlx_take", "fi", .{} },
+    .{ "mlx_take_along_axis", "fI", .{0} },
+    .{ "mlx_put_along_axis", "fIz", .{0} },
+    .{ "mlx_scatter_add_axis", "fIz", .{0} },
+    .{ "mlx_gather", "fi", .{ d(&.{0}), 1, d(&.{ 1, 6 }), 2 } },
+    .{ "mlx_masked_scatter", "fbw", .{} },
+    .{ "mlx_diagonal", "f", .{ 1, 0, 1 } },
+    .{ "mlx_diagonal", "3", .{ 0, 2, 0 } },
+    .{ "mlx_diag", "v", .{1} },
+    .{ "mlx_diag", "f", .{0} },
+    .{ "mlx_trace", "f", .{} },
+    .{ "mlx_trace_axes", "f", .{ 0, 0, 1, .float32 } },
+    .{ "mlx_tril", "f", .{0} },
+    .{ "mlx_triu", "f", .{1} },
+    .{ "mlx_tri", "", .{ 4, 5, 1, .float32 } },
+    .{ "mlx_eye", "", .{ 3, 4, 1, .float32 } },
+    .{ "mlx_identity", "", .{ 3, .float32 } },
+    .{ "mlx_diff", "f", .{ 2, -1 } },
+    .{ "mlx_flip", "f", .{} },
+    .{ "mlx_flip_axis", "f", .{1} },
+    .{ "mlx_flip_axes", "f", .{ d(&.{0}), 1 } },
+    .{ "mlx_roll", "f", .{ d(&.{2}), 1 } },
+    .{ "mlx_roll_axis", "f", .{ d(&.{2}), 1, 1 } },
+    .{ "mlx_roll_axes", "f", .{ d(&.{ 1, 2 }), 2, d(&.{ 0, 1 }), 2 } },
+    .{ "mlx_slice", "f", .{ d(&.{ 1, 0 }), 2, d(&.{ 4, 6 }), 2, d(&.{ 1, 2 }), 2 } },
+    .{ "mlx_slice_dynamic", "fl", .{ d(&.{ 0, 1 }), 2, d(&.{ 2, 3 }), 2 } },
+    .{ "mlx_slice_update_dynamic", "fzl", .{ d(&.{ 0, 1 }), 2 } },
+    .{ "mlx_slice_update", "fz", .{ d(&.{ 1, 0 }), 2, d(&.{ 3, 6 }), 2, d(&.{ 1, 2 }), 2 } },
+    .{ "mlx_slice_update", "fn", .{ d(&.{ 0, 0 }), 2, d(&.{ 4, 6 }), 2, d(&.{ 1, 1 }), 2 } },
+    .{ "mlx_slice_update_add", "fg", .{ d(&.{ 0, 0 }), 2, d(&.{ 4, 6 }), 2, d(&.{ 1, 1 }), 2 } },
+    .{ "mlx_slice_update_add", "fz", .{ d(&.{ 0, 0 }), 2, d(&.{ 2, 6 }), 2, d(&.{ 1, 1 }), 2 } },
+    .{ "mlx_slice_update_max", "fz", .{ d(&.{ 0, 0 }), 2, d(&.{ 2, 6 }), 2, d(&.{ 1, 1 }), 2 } },
+    .{ "mlx_slice_update_min", "fz", .{ d(&.{ 0, 0 }), 2, d(&.{ 2, 6 }), 2, d(&.{ 1, 1 }), 2 } },
+    .{ "mlx_slice_update_prod", "fz", .{ d(&.{ 0, 0 }), 2, d(&.{ 2, 6 }), 2, d(&.{ 1, 1 }), 2 } },
+    .{ "mlx_concatenate", "fnu", .{} },
+    .{ "mlx_concatenate_axis", "fgu", .{1} },
+    .{ "mlx_concatenate_axis", "f", .{0} },
+    .{ "mlx_stack", "fg", .{} },
+    .{ "mlx_stack_axis", "fn", .{-1} },
+    .{ "mlx_split", "f", .{ 3, 1 } },
+    .{ "mlx_split_sections", "f", .{ d(&.{ 1, 4 }), 2, 1 } },
+    .{ "mlx_unstack", "f", .{} },
+    .{ "mlx_unstack_axis", "f", .{1} },
+    .{ "mlx_sort_axis", "f", .{1} },
+    .{ "mlx_argsort_axis", "n", .{0} },
+    .{ "mlx_partition", "f", .{3} },
+    .{ "mlx_partition_axis", "f", .{ 2, 1 } },
+    .{ "mlx_argpartition", "f", .{3} },
+    .{ "mlx_argpartition_axis", "f", .{ 2, 1 } },
+    .{ "mlx_topk", "f", .{3} },
+    .{ "mlx_topk_axis", "f", .{ 2, 1 } },
+    .{ "mlx_pad", "fz", .{ d(&.{ 0, 1 }), 2, d(&.{ 1, 0 }), 2, d(&.{ 0, 2 }), 2, "constant" } },
+    .{ "mlx_pad", "fz", .{ d(&.{ 0, 1 }), 2, d(&.{ 1, 0 }), 2, d(&.{ 0, 2 }), 2, "edge" } },
+    .{ "mlx_pad_symmetric", "fz", .{ 1, "constant" } },
+    .{ "mlx_searchsorted", "of", .{"left"} },
+    .{ "mlx_searchsorted", "on", .{"right"} },
+};
+
+const cases4 = .{
+    .{ "mlx_matmul", "fm", .{} },
+    .{ "mlx_matmul", "um", .{} },
+    .{ "mlx_matmul", "3v", .{} },
+    .{ "mlx_gather_mm", "3MGG", .{false} },
+    .{ "mlx_block_masked_mm", "fmxxx", .{32} },
+    .{ "mlx_addmm", "zfm", .{ 2, 0.5 } },
+    .{ "mlx_outer", "vw", .{} },
+    .{ "mlx_inner", "fg", .{} },
+    .{ "mlx_inner", "zf", .{} },
+    .{ "mlx_vecdot", "fg", .{-1} },
+    .{ "mlx_kron", "vf", .{} },
+    .{ "mlx_tensordot", "fg", .{ d(&.{0}), 1, d(&.{0}), 1 } },
+    .{ "mlx_tensordot_axis", "fm", .{1} },
+    .{ "mlx_einsum", "fm", .{"ij,jk->ik"} },
+    .{ "mlx_conv1d", "3K"[0..1] ++ "3", .{ 1, 0, 1, 1 } },
+    .{ "mlx_conv2d", "CK", .{ 1, 1, 0, 0, 1, 1, 1 } },
+    .{ "mlx_conv_general", "CK", .{ d(&.{ 1, 1 }), 2, d(&.{ 1, 0 }), 2, d(&.{ 0, 1 }), 2, d(&.{ 1, 1 }), 2, d(&.{ 1, 1 }), 2, 1, false } },
+    .{ "mlx_fast_rms_norm", "fv", .{1e-5} },
+    .{ "mlx_fast_rms_norm", "u", .{1e-5} },
+    .{ "mlx_fast_layer_norm", "fvw", .{1e-5} },
+    .{ "mlx_fast_layer_norm", "u", .{1e-5} },
+    .{ "mlx_linspace", "", .{ 0.1, 2.3, 7, .float32 } },
+    .{ "mlx_linspace", "", .{ 0.1, 2.3, 1, .float32 } },
+    .{ "mlx_linspace", "", .{ 0.1, 2.3, 1, .bfloat16 } },
+    .{ "mlx_linspace_endpoint", "", .{ -1.0, 2.0, 5, false, .bfloat16 } },
+    .{ "mlx_arange", "", .{ 0, 7, 2, .float32 } },
+    .{ "mlx_hamming", "", .{9} },
+    .{ "mlx_hanning", "", .{9} },
+    .{ "mlx_bartlett", "", .{9} },
+    .{ "mlx_blackman", "", .{9} },
+    .{ "mlx_hamming", "", .{1} },
+    .{ "mlx_full", "z", .{ d(&.{ 2, 3 }), 2, .bfloat16 } },
+    .{ "mlx_full_like", "fz", .{.float32} },
+    .{ "mlx_zeros", "", .{ d(&.{ 2, 3 }), 2, .int32 } },
+    .{ "mlx_random_bits", "k", .{ d(&.{ 4, 5 }), 2, 4 } },
+    .{ "mlx_random_uniform", "zok", .{ d(&.{ 4, 6 }), 2, .float32 } },
+    .{ "mlx_random_uniform", "zok", .{ d(&.{ 4, 6 }), 2, .bfloat16 } },
+    .{ "mlx_random_normal", "k", .{ d(&.{ 4, 6 }), 2, .float32, 0.5, 2 } },
+    .{ "mlx_random_normal", "k", .{ d(&.{ 4, 6 }), 2, .bfloat16, 0, 1 } },
+    .{ "mlx_random_normal_broadcast", "fpk", .{ d(&.{ 4, 6 }), 2, .float32 } },
+    .{ "mlx_random_normal", "k", .{ d(&.{ 4, 6 }), 2, .complex64, 0.5, 2 } },
+    .{ "mlx_random_normal_broadcast", "cck", .{ d(&.{ 4, 6 }), 2, .complex64 } },
+    .{ "mlx_random_truncated_normal", "zok", .{ d(&.{ 4, 6 }), 2, .float32 } },
+    .{ "mlx_random_bernoulli", "pk", .{ d(&.{ 4, 6 }), 2 } },
+    .{ "mlx_random_randint", "njk", .{ d(&.{ 4, 6 }), 2, .int32 } },
+    .{ "mlx_random_gumbel", "k", .{ d(&.{ 4, 6 }), 2, .float32 } },
+    .{ "mlx_random_laplace", "k", .{ d(&.{ 4, 6 }), 2, .float32, 0.5, 2 } },
+    .{ "mlx_random_categorical", "fk", .{-1} },
+    .{ "mlx_random_categorical_shape", "vk", .{ 0, d(&.{5}), 1 } },
+    .{ "mlx_random_categorical_num_samples", "fk", .{ -1, 5 } },
+    .{ "mlx_random_permutation", "fk", .{0} },
+    .{ "mlx_random_permutation_arange", "k", .{7} },
+    .{ "mlx_random_split", "k", .{} },
+    .{ "mlx_random_split_num", "k", .{3} },
+    .{ "mlx_linalg_norm_l2", "f", .{ d(&.{1}), 1, true } },
+    .{ "mlx_linalg_norm_l2", "f", .{ null, 0, true } },
+    .{ "mlx_linalg_norm", "f", .{ 3.0, d(&.{1}), 1, false } },
+    .{ "mlx_linalg_norm", "f", .{ 0.0, d(&.{0}), 1, false } },
+    .{ "mlx_linalg_norm", "f", .{ std.math.inf(f64), d(&.{0}), 1, false } },
+    .{ "mlx_linalg_norm", "f", .{ 1.0, d(&.{ 0, 1 }), 2, false } },
+    .{ "mlx_linalg_norm", "f", .{ -std.math.inf(f64), d(&.{ 0, 1 }), 2, true } },
+    .{ "mlx_linalg_norm_matrix", "f", .{ "fro", d(&.{ 0, 1 }), 2, false } },
+    .{ "mlx_linalg_cross", "yY", .{-1} },
+    .{ "mlx_hadamard_transform", "m", .{no_float} },
+};
+
+const cases5 = .{
+    .{ "mlx_linalg_cholesky", "q", .{false} },
+    .{ "mlx_linalg_inv", "q", .{} },
+    .{ "mlx_linalg_tri_inv", "q", .{true} },
+    .{ "mlx_linalg_cholesky_inv", "q", .{false} },
+    .{ "mlx_linalg_solve", "qQ", .{} },
+    .{ "mlx_linalg_solve_triangular", "qQ", .{true} },
+    .{ "mlx_linalg_qr", "m", .{} },
+    .{ "mlx_linalg_svd", "f", .{true} },
+    .{ "mlx_linalg_svd", "m", .{false} },
+    .{ "mlx_linalg_lu", "q", .{} },
+    .{ "mlx_linalg_lu_factor", "q", .{} },
+    .{ "mlx_linalg_eigh", "q", .{"L"} },
+    .{ "mlx_linalg_eigvalsh", "q", .{"L"} },
+    .{ "mlx_linalg_eig", "q", .{} },
+    .{ "mlx_linalg_eigvals", "q", .{} },
+    .{ "mlx_linalg_pinv", "f", .{} },
+    .{ "mlx_linalg_det", "q", .{} },
+    .{ "mlx_linalg_slogdet", "q", .{} },
+    .{ "mlx_linalg_norm", "f", .{ 2.0, d(&.{ 0, 1 }), 2, false } },
+    .{ "mlx_linalg_norm_matrix", "f", .{ "nuc", d(&.{ 0, 1 }), 2, true } },
+};
+
+test "gpu: #1351 compiled elementwise operations match direct calls" {
+    try checkEach(&.{ "mlx_exp", "mlx_tanh", "mlx_cos", "mlx_sin", "mlx_erf", "mlx_expm1", "mlx_arctan", "mlx_sinh", "mlx_cosh", "mlx_arcsinh", "mlx_sigmoid" }, &.{ "f", "u", "t", "n" }, .{});
+    try checkEach(&.{ "mlx_log", "mlx_log2", "mlx_log10", "mlx_log1p", "mlx_sqrt", "mlx_rsqrt", "mlx_arcsin", "mlx_arccos", "mlx_erfinv", "mlx_arctanh", "mlx_reciprocal", "mlx_degrees", "mlx_radians", "mlx_tan" }, &.{ "p", "j" }, .{});
+    try checkEach(&.{"mlx_arccosh"}, &.{"j"}, .{});
+    try checkEach(&.{ "mlx_abs", "mlx_sign", "mlx_negative", "mlx_square", "mlx_floor", "mlx_ceil", "mlx_trunc", "mlx_stop_gradient", "mlx_copy", "mlx_positive", "mlx_logical_not", "mlx_isnan", "mlx_isinf", "mlx_isposinf", "mlx_isneginf", "mlx_isfinite", "mlx_conjugate", "mlx_real", "mlx_imag" }, &.{ "f", "h", "n" }, .{});
+    try checkEach(&.{ "mlx_add", "mlx_subtract", "mlx_multiply", "mlx_divide", "mlx_maximum", "mlx_minimum", "mlx_logaddexp", "mlx_equal", "mlx_not_equal", "mlx_greater", "mlx_greater_equal", "mlx_less", "mlx_less_equal", "mlx_logical_and", "mlx_logical_or", "mlx_logical_xor", "mlx_arctan2" }, &.{ "fg", "fu", "un", "tz", "fv", "nj" }, .{});
+    try checkEach(&.{ "mlx_floor_divide", "mlx_remainder", "mlx_power" }, &.{ "pj", "jj", "pz" }, .{});
+    try checkEach(&.{ "mlx_exp", "mlx_log", "mlx_tanh", "mlx_sqrt", "mlx_abs", "mlx_real", "mlx_imag", "mlx_conjugate", "mlx_negative", "mlx_square", "mlx_isnan", "mlx_isinf", "mlx_isfinite" }, &.{"c"}, .{});
+    try checkEach(&.{ "mlx_add", "mlx_subtract", "mlx_multiply", "mlx_divide", "mlx_equal" }, &.{ "cc", "cf", "cz" }, .{});
+    try checkEach(&.{ "mlx_bitwise_and", "mlx_bitwise_or", "mlx_bitwise_xor", "mlx_left_shift", "mlx_right_shift" }, &.{ "jj", "bb" }, .{});
+    inline for (cases1) |c| try check(c[0], c[1], c[2], false);
+}
+
+test "gpu: #1351 compiled reductions match direct calls" {
+    const names = [_][]const u8{ "mlx_sum", "mlx_prod", "mlx_max", "mlx_min", "mlx_all", "mlx_any", "mlx_mean", "mlx_logsumexp", "mlx_median", "mlx_count_nonzero" };
+    inline for (names) |n| {
+        try checkEach(&.{n}, &.{ "f", "u" }, .{false});
+        try checkEach(&.{n ++ "_axis"}, &.{ "f", "t", "Q" }, .{ -1, true });
+        try checkEach(&.{n ++ "_axes"}, &.{ "3", "b" }, .{ d(&.{ 0, 1 }), 2, false });
+    }
+    try checkEach(&.{ "mlx_argmax", "mlx_argmin" }, &.{ "f", "u" }, .{false});
+    try checkEach(&.{ "mlx_argmax_axis", "mlx_argmin_axis" }, &.{ "f", "t", "Q" }, .{ -1, true });
+    try checkEach(&.{ "mlx_var", "mlx_std" }, &.{ "f", "u", "n" }, .{ false, 1 });
+    try checkEach(&.{ "mlx_var_axis", "mlx_std_axis" }, &.{ "f", "t" }, .{ 0, true, 0 });
+    try checkEach(&.{ "mlx_var_axes", "mlx_std_axes" }, &.{"3"}, .{ d(&.{ 0, 2 }), 2, false, 0 });
+    try checkEach(&.{ "mlx_cumsum_axis", "mlx_cumprod_axis" }, &.{ "f", "t" }, .{ 1, false, true, no_dtype });
+    try checkEach(&.{ "mlx_cumsum", "mlx_cumprod" }, &.{"f"}, .{ true, false, no_dtype });
+    try checkEach(&.{ "mlx_cummax", "mlx_cummin", "mlx_logcumsumexp" }, &.{"f"}, .{ false, true });
+    try checkEach(&.{ "mlx_cummax_axis", "mlx_cummin_axis", "mlx_logcumsumexp_axis" }, &.{"n"}, .{ 0, false, true });
+    inline for (cases2) |c| try check(c[0], c[1], c[2], false);
+}
+
+test "gpu: #1351 compiled shape and index operations match direct calls" {
+    try checkEach(&.{ "mlx_transpose", "mlx_zeros_like", "mlx_ones_like", "mlx_matrix_transpose", "mlx_sort", "mlx_argsort", "mlx_squeeze" }, &.{ "f", "n", "t" }, .{});
+    inline for (cases3) |c| try check(c[0], c[1], c[2], false);
+}
+
+test "gpu: #1351 compiled products, series, random numbers and norms match direct calls" {
+    inline for (cases4) |c| try check(c[0], c[1], c[2], false);
+}
+
+test "gpu: #1351 compiled linalg calls, whose shapes come from a rule, match direct calls" {
+    inline for (cases5) |c| try check(c[0], c[1], c[2], true);
+}
+
+// ── MLX's groups and kernels ─────────────────────────────────────────────────
+
+/// Small functions over the arguments, in the notation of a formula.
+const Calc = struct {
+    made: [1000]Array = @splat(.{}),
+    n: usize = 0,
+    failed: bool = false,
+
+    fn deinit(self: *Calc) void {
+        for (self.made[0..self.n]) |a| _ = m.mlx_array_free(a);
+    }
+    fn out(self: *Calc) *Array {
+        self.n += 1;
+        return &self.made[self.n - 1];
+    }
+    fn arg(self: *Calc, in: Vector, i: usize) Array {
+        const o = self.out();
+        self.failed = self.failed or m.mlx_vector_array_get(o, in, i) != 0;
+        return o.*;
+    }
+    fn num(self: *Calc, v: f32) Array {
+        const o = self.out();
+        o.* = test_operands.mlxElements(f32, &.{v}, &.{}, .float32);
+        return o.*;
+    }
+    /// A bf16 constant, as Python makes it for a bf16 array.
+    fn half(self: *Calc, v: f32) Array {
+        const bits = qs.f32ToBf16(v);
+        const o = self.out();
+        o.* = test_operands.mlxElements(u16, &.{bits}, &.{}, .bfloat16);
+        return o.*;
+    }
+    fn do(self: *Calc, comptime name: []const u8, args: anytype) Array {
+        const f = m.compile_trace.declared(m, name);
+        const o = self.out();
+        var full: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+        full[0] = o;
+        inline for (args, 1..) |a, i| full[i] = a;
+        full[args.len + 1] = gpu();
+        self.failed = self.failed or @call(.auto, f, full) != 0;
+        return o.*;
+    }
+    fn add(self: *Calc, a: Array, b: Array) Array {
+        return self.do("mlx_add", .{ a, b });
+    }
+    fn mul(self: *Calc, a: Array, b: Array) Array {
+        return self.do("mlx_multiply", .{ a, b });
+    }
+    fn give(self: *Calc, res: *Vector, results: []const Array) c_int {
+        defer self.deinit();
+        if (self.failed) return -1;
+        const v = m.mlx_vector_array_new_data(results.ptr, results.len);
+        defer _ = m.mlx_vector_array_free(v);
+        return m.mlx_vector_array_set(res, v);
+    }
+};
+
+fn stats() m.compile_fuse.StatsSnapshot {
+    return m.compile_fuse.statsSnapshot();
+}
+
+/// Runs `f` with MLX's kernels and with separate ones. The operations in `f` have the same bits in both.
+fn checkKernels(f: Fn, args: []const Array, shapeless: bool, kernels: u64) !void {
+    var pool: Pool = .{};
+    defer pool.deinit();
+    const c = try Compiled.init(f, null, shapeless);
+    defer c.deinit();
+    var want: [8]Array = undefined;
+    var got: [8]Array = undefined;
+    const n = try pool.apply(c.plain, args, &want);
+    m.compile_kernel.setWhenMissingForTest(.wait);
+    defer m.compile_kernel.setWhenMissingForTest(null);
+    for (0..2) |_| {
+        const before = stats();
+        try expectEqual(n, try pool.apply(c.compiled, args, &got));
+        try expectEqual(kernels, stats().generated_total - before.generated_total);
+        try expectEqual(before.unfused_total, stats().unfused_total);
+        for (want[0..n], got[0..n]) |x, y| try sameArray(&pool, x, y);
+    }
+}
+
+fn twoResults(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const a = c.arg(in, 0);
+    const b = c.arg(in, 1);
+    const sum = c.add(a, b);
+    const y = c.do("mlx_maximum", .{ c.do("mlx_abs", .{sum}), c.num(0.25) });
+    return c.give(res, &.{ y, c.do("mlx_negative", .{c.do("mlx_subtract", .{ sum, a })}) });
+}
+
+fn complexResult(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const y = c.mul(c.add(c.arg(in, 0), c.num(2)), c.arg(in, 1));
+    return c.give(res, &.{ c.do("mlx_negative", .{y}), c.do("mlx_real", .{y}) });
+}
+
+test "gpu: #1351 the kernel of a group reads every layout as MLX does" {
+    var pool: Pool = .{};
+    defer pool.deinit();
+    var v: [2 * 3 * 2 * 3 * 2 * 3 * 2]f32 = undefined;
+    for (&v, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 53 + 7) % 211)) - 100) / 16;
+    const s = gpu();
+    const dims = [_]c_int{ 2, 3, 2, 3, 2, 3, 2 };
+    for (1..dims.len + 1) |nd| {
+        var total: usize = 1;
+        for (dims[0..nd]) |x| total *= @intCast(x);
+        const a = pool.of(f32, v[0..total], dims[0..nd], .float32);
+        // The axes in another order give strides that no two dimensions share.
+        var from: [7]c_int = undefined;
+        var order: [7]c_int = undefined;
+        for (0..nd) |i| {
+            const j = if (i % 2 == 0 and i + 1 < nd) i + 1 else if (i % 2 == 1) i - 1 else i;
+            order[i] = @intCast(j);
+            from[j] = dims[i];
+        }
+        var b: Array = .{};
+        try ok(m.mlx_transpose_axes(&b, pool.of(f32, v[0..total], from[0..nd], .float32), &order, nd, s));
+        _ = pool.keep(b);
+        var reversed: Array = .{};
+        try ok(m.mlx_flip(&reversed, a, s));
+        _ = pool.keep(reversed);
+        const one = pool.of(f32, v[3..5], dims[nd - 1 .. nd][0..1], .float32);
+        try checkKernels(twoResults, &.{ a, a }, false, 1);
+        try checkKernels(twoResults, &.{ a, b }, false, 1);
+        try checkKernels(twoResults, &.{ b, b }, false, 1);
+        try checkKernels(twoResults, &.{ a, reversed }, false, 1);
+        if (dims[nd - 1] == 2) try checkKernels(twoResults, &.{ a, one }, true, 1);
+    }
+    const z = pool.of(f32, v[0..48], &.{ 4, 6 }, .complex64);
+    try checkKernels(complexResult, &.{ z, z }, false, 1);
+    // From 65,536 elements a thread handles several.
+    const many = try std.testing.allocator.alloc(f32, 70_001);
+    defer std.testing.allocator.free(many);
+    for (many, 0..) |*x, i| x.* = @floatFromInt(i % 1009);
+    inline for (.{ m.mlx_dtype.float32, .bfloat16, .int32, .uint8 }) |dt| {
+        const big = try pool.as(many, &.{70_001}, dt);
+        try checkKernels(twoResults, &.{ big, big }, false, 1);
+    }
+    const scalar = pool.of(f32, v[0..1], &.{}, .float32);
+    // Without a broadcast of the constant MLX's rules give two groups.
+    try checkKernels(twoResults, &.{ scalar, scalar }, false, 2);
+    const none = pool.of(f32, v[0..0], &.{ 0, 3 }, .float32);
+    const c = try Compiled.init(twoResults, null, false);
+    defer c.deinit();
+    var got: [2]Array = undefined;
+    try expectEqual(2, try pool.apply(c.compiled, &.{ none, none }, &got));
+    for (got) |x| try expectEqual(0, m.mlx_array_size(x));
+}
+
+fn onlyHere(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const x = c.arg(in, 0);
+    return c.give(res, &.{c.mul(c.add(c.mul(x, c.num(1351)), c.num(1512)), x)});
+}
+
+test "gpu: #1351 a kernel is built once for all functions and shapes with the same text" {
+    var pool: Pool = .{};
+    defer pool.deinit();
+    var v: [64]f32 = undefined;
+    for (&v, 0..) |*x, i| x.* = @floatFromInt(i);
+    var fs: [8]Compiled = undefined;
+    for (&fs) |*f| f.* = try Compiled.init(onlyHere, null, false);
+    defer for (fs) |f| f.deinit();
+    var got: [1]Array = undefined;
+    const builds = &m.compile_kernel.builds_total;
+    const before = builds.load(.monotonic);
+    // Nobody waits: these run the operations one by one, while one kernel is built.
+    for (fs, 1..) |f, n| _ = try pool.apply(f.compiled, &.{pool.of(f32, v[0 .. 4 * n], &.{ 4, @intCast(n) }, .float32)}, &got);
+    const kernels = stats().generated_total;
+    const x = pool.of(f32, v[0..60], &.{ 4, 15 }, .float32);
+    for (0..2000) |_| {
+        _ = try pool.apply(fs[0].compiled, &.{x}, &got);
+        if (stats().generated_total > kernels) break;
+        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
+    } else return error.NeverBuilt;
+    // A shape that nobody called with before takes it at once.
+    const y = pool.of(f32, v[0..52], &.{ 4, 13 }, .float32);
+    const used = stats().generated_total;
+    _ = try pool.apply(fs[5].compiled, &.{y}, &got);
+    try expectEqual(used + 1, stats().generated_total);
+    try expectEqual(before + 1, builds.load(.monotonic));
+    var want: [1]Array = undefined;
+    _ = try pool.apply(fs[5].plain, &.{y}, &want);
+    try sameArray(&pool, want[0], got[0]);
+}
+
+// Inkling 2 Mini's compiled functions (#1512). Their inputs are bf16 or f32 as in the model.
+
+/// The operations in the name of MLX's kernel, in its order: AsType, Broadcast, Multiply, AsType, Broadcast, Divide, Tanh,
+/// Multiply, Sigmoid, Multiply, Multiply, AsType, and the product back in bf16.
+fn cappedGate(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const scale = c.do("mlx_astype", .{ c.arg(in, 1), .bfloat16 });
+    const x = c.do("mlx_astype", .{ c.mul(c.arg(in, 0), scale), .float32 });
+    const cap = c.arg(in, 2);
+    const soft = c.mul(c.do("mlx_tanh", .{c.do("mlx_divide", .{ x, cap })}), cap);
+    const gated = c.mul(soft, c.do("mlx_sigmoid", .{x}));
+    const up = c.do("mlx_astype", .{ c.mul(c.arg(in, 3), scale), .float32 });
+    return c.give(res, &.{c.do("mlx_astype", .{ c.mul(gated, up), .bfloat16 })});
+}
+fn gatedCast(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const a = c.do("mlx_astype", .{ c.arg(in, 0), .float32 });
+    const b = c.do("mlx_sigmoid", .{c.do("mlx_astype", .{ c.arg(in, 1), .float32 })});
+    return c.give(res, &.{c.do("mlx_astype", .{ c.mul(a, b), .bfloat16 })});
+}
+fn scaleTwice(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    return c.give(res, &.{c.mul(c.arg(in, 0), c.mul(c.arg(in, 1), c.arg(in, 2)))});
+}
+fn scaleOnce(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    return c.give(res, &.{c.mul(c.arg(in, 0), c.arg(in, 1))});
+}
+
+test "gpu: #1512 the compiled functions of Inkling 2 Mini are one kernel each" {
+    var p: Pool = .{};
+    defer p.deinit();
+    var v: [120]f32 = undefined;
+    for (&v, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 53 + 7) % 119)) - 60) / 7;
+    const gate = try p.as(v[0..48], &.{ 2, 3, 8 }, .bfloat16);
+    const x = try p.as(v[48..96], &.{ 2, 3, 8 }, .bfloat16);
+    const row = try p.as(v[96..102], &.{ 2, 3, 1 }, .float32);
+    const f = try p.as(v[0..48], &.{ 2, 3, 8 }, .float32);
+    const one = try p.as(v[7..8], &.{1}, .float32);
+    for ([_]bool{ false, true }) |shapeless| {
+        // MLX counts the broadcasts of a shapeless function in the depth of a group, and splits this one.
+        try checkKernels(cappedGate, &.{ gate, row, one, x }, shapeless, if (shapeless) 2 else 1);
+        try checkKernels(gatedCast, &.{ gate, x }, shapeless, 1);
+        try checkKernels(scaleTwice, &.{ f, row, one }, shapeless, 1);
+        try checkKernels(scaleOnce, &.{ f, row }, shapeless, 1);
+    }
+}
+
+// ── Blocks, values out of the middle, and shapeless calls ────────────────────
+
+/// `n` times `nn.gelu_approx`. With `middle` also what goes into the last one.
+fn GeluBlocks(comptime n: usize, comptime middle: bool) type {
+    return struct {
+        fn call(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+            var c: Calc = .{};
+            var x = c.arg(in, 0);
+            var last = x;
+            for (0..n) |_| {
+                last = x;
+                const t = c.do("mlx_clip", .{ x, c.half(-10), c.half(10) });
+                const cube = c.do("mlx_power", .{ t, c.half(3) });
+                const u = c.add(c.half(1), c.do("mlx_tanh", .{c.mul(c.half(0.7978846), c.add(t, c.mul(c.half(0.044715), cube)))}));
+                const stop = c.do("mlx_stop_gradient", .{u});
+                x = c.add(c.mul(c.mul(c.half(0.5), x), stop), c.mul(c.mul(c.half(0.5), t), c.do("mlx_subtract", .{ u, stop })));
+            }
+            return c.give(res, if (middle) &.{ x, last } else &.{x});
+        }
+    };
+}
+
+/// How many kernels a function takes when each group has one, and that a second call is the same.
+fn kernelsOf(p: *Pool, f: Fn, args: []const Array, out: []Array) !struct { generated: u64, prebuilt: u64, separate: u64 } {
+    const c = try Compiled.init(f, null, false);
+    defer c.deinit();
+    m.compile_kernel.setWhenMissingForTest(.wait);
+    defer m.compile_kernel.setWhenMissingForTest(null);
+    const before = stats();
+    const n = try p.apply(c.compiled, args, out);
+    const after = stats();
+    var again: [8]Array = undefined;
+    try expectEqual(n, try p.apply(c.compiled, args, &again));
+    for (out[0..n], again[0..n]) |x, y| try sameArray(p, x, y);
+    return .{
+        .generated = after.generated_total - before.generated_total,
+        .prebuilt = after.fused_total - before.fused_total,
+        .separate = after.unfused_total - before.unfused_total,
+    };
+}
+
+test "gpu: #1351 compiled functions of 1, 3, 8 and 32 blocks, with a value out of the middle" {
+    var p: Pool = .{};
+    defer p.deinit();
+    var v: [64]f32 = undefined;
+    for (&v, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i)) - 30) / 9;
+    const x = try p.as(&v, &.{ 4, 16 }, .bfloat16);
+    inline for (.{ 1, 3, 8, 32 }) |n| {
+        var alone: [8]Array = undefined;
+        const c = try Compiled.init(&GeluBlocks(n, true).call, null, false);
+        defer c.deinit();
+        _ = try p.apply(c.plain, &.{x}, &alone);
+        var got: [8]Array = undefined;
+        inline for (.{ false, true }) |middle| {
+            const k = try kernelsOf(&p, &GeluBlocks(n, middle).call, &.{x}, &got);
+            try expectEqual(0, k.separate);
+            // MLX's depth limit of 11 bounds what a kernel holds.
+            try expect(k.generated + k.prebuilt >= 1 and k.generated + k.prebuilt <= 2 * n);
+            // bf16 results are the same in fused and in separate kernels for these functions.
+            try sameArray(&p, alone[0], got[0]);
+            if (middle) try sameArray(&p, alone[1], got[1]);
+        }
+    }
+}
+
+var g_calls: usize = 0;
+
+/// A shapeless compiled function gives what the function gives for each input, and is traced once.
+fn checkShapeless(f: Fn, inputs: []const Array) !void {
+    var p: Pool = .{};
+    defer p.deinit();
+    const c = try Compiled.init(f, null, true);
+    defer c.deinit();
+    var want: [4]Array = undefined;
+    var got: [4]Array = undefined;
+    g_calls = 0;
+    for (inputs) |x| _ = try p.apply(c.compiled, &.{x}, &got);
+    try expectEqual(1, g_calls);
+    for (inputs) |x| {
+        const n = try p.apply(c.plain, &.{x}, &want);
+        g_calls = 0;
+        try expectEqual(n, try p.apply(c.compiled, &.{x}, &got));
+        try expectEqual(0, g_calls);
+        for (want[0..n], got[0..n]) |a, b| try sameArray(&p, a, b);
+    }
+}
+
+const no_shape_rule = .{ .{ "mlx_roll", .{ d(&.{1}), 1 }, "Split" }, .{ "mlx_flip", .{}, "Slice" }, .{ "mlx_topk_axis", .{ 1, -1 }, "Slice" } };
+
+fn One(comptime name: []const u8, comptime tail: anytype) type {
+    return struct {
+        fn call(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+            g_calls += 1;
+            var c: Calc = .{};
+            return c.give(res, &.{c.do(name, .{c.arg(in, 0)} ++ tail)});
+        }
+    };
+}
+
+test "gpu: #1351 shapeless compiled calls use MLX's shape rules" {
+    m.compile_kernel.setWhenMissingForTest(.separate);
+    defer m.compile_kernel.setWhenMissingForTest(null);
+    var p: Pool = .{};
+    defer p.deinit();
+    var v: [64]f32 = undefined;
+    for (&v, 0..) |*x, i| x.* = (@as(f32, @floatFromInt((i * 37 + 11) % 61)) - 30) / 8;
+    const two = [_]Array{ p.of(f32, v[0..8], &.{ 2, 4 }, .float32), p.of(f32, v[0..16], &.{ 2, 8 }, .float32), p.of(f32, v[0..15], &.{ 5, 3 }, .float32), p.of(f32, v[0..4], &.{ 1, 4 }, .float32) };
+    inline for (.{ "mlx_mean_axis", "mlx_sum_axis", "mlx_max_axis", "mlx_logsumexp_axis", "mlx_all_axis", "mlx_argmax_axis" }) |n| {
+        try checkShapeless(&One(n, .{ -1, false }).call, &two);
+        try checkShapeless(&One(n, .{ 0, true }).call, &two);
+    }
+    inline for (.{ "mlx_var_axis", "mlx_std_axis" }) |n| try checkShapeless(&One(n, .{ -1, false, 0 }).call, &two);
+    try checkShapeless(&One("mlx_mean", .{false}).call, &two);
+    try checkShapeless(&One("mlx_flatten", .{ 0, -1 }).call, &two);
+    inline for (.{ "mlx_cumsum", "mlx_cumprod" }) |n| try checkShapeless(&One(n, .{ false, true, no_dtype }).call, &two);
+    inline for (.{ "mlx_cummax", "mlx_cummin", "mlx_logcumsumexp" }) |n| try checkShapeless(&One(n, .{ true, false }).call, &two);
+    try checkShapeless(&One("mlx_softmax_axis", .{ -1, false }).call, &two);
+    try checkShapeless(&One("mlx_sort_axis", .{-1}).call, &two);
+    try checkShapeless(&One("mlx_transpose", .{}).call, &two);
+    try checkShapeless(&One("mlx_reshape", .{ d(&.{ -1, 1 }), 2 }).call, &two);
+
+    // A reshape to the shape that the array has at trace time is no operation for MLX, for any later shape.
+    const c = try Compiled.init(&One("mlx_reshape", .{ d(&.{ 2, 3 }), 2 }).call, null, true);
+    defer c.deinit();
+    var got: [1]Array = undefined;
+    _ = try p.apply(c.compiled, &.{p.of(f32, v[0..6], &.{ 2, 3 }, .float32)}, &got);
+    _ = try p.apply(c.compiled, &.{p.of(f32, v[0..6], &.{ 3, 2 }, .float32)}, &got);
+    try std.testing.expectEqualSlices(c_int, &.{ 3, 2 }, m.mlx_array_shape(got[0])[0..2]);
+
+    // MLX has no shape rule for these, and refuses even the first call.
+    inline for (no_shape_rule) |x| {
+        const r = try Compiled.init(&One(x[0], x[1]).call, null, true);
+        defer r.deinit();
+        try expectRefusal(r, &.{two[0]}, "[Primitive::output_shapes] " ++ x[2] ++ " cannot infer output shapes.");
+    }
+}
+
+/// What MLX 0.33.0 builds from a primitive without a shape rule, by function, and the first such primitive. In a shapeless
+/// function it refuses these and nothing else.
+const refused_shapeless = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "mlx_view", "View" },                      .{ "mlx_as_strided", "AsStrided" },         .{ "mlx_eye", "Scatter" },
+    .{ "mlx_identity", "Scatter" },               .{ "mlx_diff", "Slice" },                   .{ "mlx_flip", "Slice" },
+    .{ "mlx_flip_axis", "Slice" },                .{ "mlx_flip_axes", "Slice" },              .{ "mlx_slice", "Slice" },
+    .{ "mlx_topk", "Slice" },                     .{ "mlx_topk_axis", "Slice" },              .{ "mlx_roll", "Split" },
+    .{ "mlx_roll_axis", "Split" },                .{ "mlx_roll_axes", "Split" },              .{ "mlx_split", "Split" },
+    .{ "mlx_split_sections", "Split" },           .{ "mlx_unstack", "Split" },                .{ "mlx_unstack_axis", "Split" },
+    .{ "mlx_linalg_cross", "Split" },             .{ "mlx_block_masked_mm", "BlockMaskedMM" }, .{ "mlx_random_bits", "RandomBits" },
+    .{ "mlx_random_uniform", "RandomBits" },      .{ "mlx_random_normal", "RandomBits" },     .{ "mlx_random_normal_broadcast", "RandomBits" },
+    .{ "mlx_random_truncated_normal", "RandomBits" }, .{ "mlx_random_bernoulli", "RandomBits" }, .{ "mlx_random_randint", "RandomBits" },
+    .{ "mlx_random_gumbel", "RandomBits" },       .{ "mlx_random_laplace", "RandomBits" },    .{ "mlx_random_categorical", "RandomBits" },
+    .{ "mlx_random_categorical_shape", "RandomBits" }, .{ "mlx_random_categorical_num_samples", "RandomBits" }, .{ "mlx_random_permutation", "RandomBits" },
+    .{ "mlx_random_permutation_arange", "RandomBits" }, .{ "mlx_random_split", "RandomBits" }, .{ "mlx_random_split_num", "RandomBits" },
+});
+
+/// A shapeless compiled call gives what the function gives, or the refusal of primitive `refused`.
+fn checkShapelessCase(comptime name: []const u8, comptime in: []const u8, comptime tail: anytype, refused: ?[]const u8) !void {
+    errdefer std.debug.print("shapeless {s}({s})\n", .{ name, in });
+    var inputs: Inputs = .{};
+    defer inputs.pool.deinit();
+    var args: [in.len]Array = undefined;
+    for (&args, in) |*a, letter| a.* = try inputs.get(letter);
+    const c = try Compiled.init(&Body(name, in.len, tail, false).call, null, true);
+    defer c.deinit();
+    if (refused) |primitive| {
+        var text: [96]u8 = undefined;
+        return expectRefusal(c, &args, try std.fmt.bufPrint(&text, "[Primitive::output_shapes] {s} cannot infer output shapes.", .{primitive}));
+    }
+    var want: [8]Array = undefined;
+    var got: [8]Array = undefined;
+    const n = try inputs.pool.apply(c.plain, &args, &want);
+    for (0..2) |_| {
+        try expectEqual(n, try inputs.pool.apply(c.compiled, &args, &got));
+        for (want[0..n], got[0..n]) |x, y| try sameArray(&inputs.pool, x, y);
+    }
+}
+
+const no_ints = d(&.{ 0, 0 });
+/// MLX builds nothing for these, or only primitives with a shape rule.
+const accepted_shapeless = .{
+    .{ "mlx_broadcast_arrays", "zf", .{} },
+    .{ "mlx_broadcast_arrays", "fz", .{} },
+    .{ "mlx_broadcast_arrays", "fv", .{} },
+    .{ "mlx_broadcast_arrays", "ff", .{} },
+    .{ "mlx_broadcast_arrays", "f", .{} },
+    .{ "mlx_slice", "f", .{ no_ints, 2, d(&.{ 4, 6 }), 2, d(&.{ 1, 1 }), 2 } },
+    .{ "mlx_view", "f", .{.float32} },
+    .{ "mlx_topk_axis", "f", .{ 6, 1 } },
+    .{ "mlx_flip_axes", "f", .{ no_ints, 0 } },
+    .{ "mlx_flip", "z", .{} },
+    .{ "mlx_roll_axes", "f", .{ no_ints, 0, no_ints, 0 } },
+    .{ "mlx_split", "f", .{ 1, 1 } },
+    .{ "mlx_split_sections", "f", .{ no_ints, 0, 1 } },
+    .{ "mlx_unstack_axis", "Q", .{1} },
+    .{ "mlx_diag", "f", .{1} },
+    .{ "mlx_diff", "f", .{ 0, 1 } },
+    .{ "mlx_pad", "fz", .{ no_ints, 0, no_ints, 0, no_ints, 0, "edge" } },
+    .{ "mlx_pad", "fz", .{ d(&.{ 0, 1 }), 2, no_ints, 2, no_ints, 2, "reflect" } },
+    .{ "mlx_pad", "fz", .{ d(&.{ 0, 1 }), 2, no_ints, 2, no_ints, 2, "symmetric" } },
+    .{ "mlx_pad_symmetric", "fz", .{ 0, "edge" } },
+};
+
+test "gpu: #1351 every operation in a shapeless function gives its result or MLX's refusal" {
+    m.compile_kernel.setWhenMissingForTest(.separate);
+    defer m.compile_kernel.setWhenMissingForTest(null);
+    @setEvalBranchQuota(100_000);
+    var failed: usize = 0;
+    inline for (.{ cases1, cases2, cases3, cases4 }) |cases| inline for (cases) |x| {
+        const pads = comptime std.mem.startsWith(u8, x[0], "mlx_pad");
+        const refused: ?[]const u8 = if (comptime std.mem.eql(u8, x[0], "mlx_diag") and std.mem.eql(u8, x[1], "v"))
+            "Scatter"
+        else if (pads) (if (comptime std.mem.eql(u8, x[2][x[2].len - 1], "constant")) "Pad" else "Slice") else refused_shapeless.get(x[0]);
+        checkShapelessCase(x[0], x[1], x[2], refused) catch |err| {
+            std.debug.print("{s}\n", .{@errorName(err)});
+            failed += 1;
+        };
+    };
+    inline for (accepted_shapeless) |x| checkShapelessCase(x[0], x[1], x[2], null) catch |err| {
+        std.debug.print("{s}\n", .{@errorName(err)});
+        failed += 1;
+    };
+    try expectEqual(0, failed);
+}
+
+/// `b = broadcast_to(x, [3, 4, 6])` and what reads it; `b` is a result too.
+fn broadcastAndReader(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const b = c.do("mlx_broadcast_to", .{ c.arg(in, 0), d(&.{ 3, 4, 6 }), 3 });
+    return c.give(res, &.{ b, c.do("mlx_negative", .{b}) });
+}
+/// A broadcast of a broadcast, both read, the second one a result.
+fn broadcastTwice(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const x = c.do("mlx_abs", .{c.arg(in, 0)});
+    const b = c.do("mlx_broadcast_to", .{ c.do("mlx_broadcast_to", .{ x, d(&.{ 1, 4, 6 }), 3 }), d(&.{ 3, 4, 6 }), 3 });
+    return c.give(res, &.{ c.add(b, b), b });
+}
+/// `broadcast_arrays`, both results and what reads both.
+fn broadcastPair(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const args = m.mlx_vector_array_new_data(&[_]Array{ c.arg(in, 0), c.arg(in, 1) }, 2);
+    defer _ = m.mlx_vector_array_free(args);
+    var both = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(both);
+    if (m.mlx_broadcast_arrays(&both, args, gpu()) != 0) return -1;
+    const x = c.arg(both, 0);
+    const y = c.arg(both, 1);
+    return c.give(res, &.{ x, c.mul(x, y), y });
+}
+
+test "gpu: #1351 a broadcast that is a result of the function can be in a group" {
+    defer m.compile_kernel.setWhenMissingForTest(null);
+    inline for (.{ .separate, .wait }) |mode| {
+        m.compile_kernel.setWhenMissingForTest(mode);
+        inline for (.{ .{ &broadcastAndReader, "v" }, .{ &broadcastAndReader, "z" }, .{ &broadcastTwice, "v" }, .{ &broadcastTwice, "t" }, .{ &broadcastPair, "zf" }, .{ &broadcastPair, "fv" }, .{ &broadcastPair, "vt" } }) |x| {
+            // MLX's shapeless kernel takes its shape from the inputs, not from the shape that `broadcast_to` was given.
+            for ([_]bool{ false, true }) |shapeless| {
+                if (shapeless and x[0] != &broadcastPair) continue;
+                errdefer std.debug.print("{s} {s} shapeless={}\n", .{ @tagName(mode), x[1], shapeless });
+                var inputs: Inputs = .{};
+                defer inputs.pool.deinit();
+                var args: [x[1].len]Array = undefined;
+                for (&args, x[1]) |*a, letter| a.* = try inputs.get(letter);
+                const c = try Compiled.init(x[0], null, shapeless);
+                defer c.deinit();
+                var want: [3]Array = undefined;
+                var got: [3]Array = undefined;
+                const n = try inputs.pool.apply(c.plain, &args, &want);
+                for (0..2) |_| {
+                    try expectEqual(n, try inputs.pool.apply(c.compiled, &args, &got));
+                    for (want[0..n], got[0..n]) |a, b| try sameArray(&inputs.pool, a, b);
+                }
+            }
+        }
+    }
+}
+
+/// The input `(((0 .. n) % 7) - 3) / 4` of MLX's own tests, or its last axis reversed in memory order when `transposed`.
+fn ramp(p: *Pool, dims: []const c_int, dt: m.mlx_dtype, transposed: bool) !Array {
+    var v: [256]f32 = undefined;
+    for (&v, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i % 7)) - 3) / 4;
+    var n: usize = 1;
+    for (dims) |x| n *= @intCast(x);
+    const x = try p.as(v[0..n], dims, dt);
+    if (!transposed) return x;
+    var flipped: Array = .{};
+    var packed_: Array = .{};
+    var back: Array = .{};
+    try ok(m.mlx_transpose(&flipped, x, gpu()));
+    _ = p.keep(flipped);
+    try ok(m.mlx_contiguous(&packed_, flipped, false, gpu()));
+    _ = p.keep(packed_);
+    try ok(m.mlx_transpose(&back, packed_, gpu()));
+    return p.keep(back);
+}
+
+/// `x.reshape(x.shape[0] * x.shape[1], -1)`.
+fn joinFirstTwo(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const x = c.arg(in, 0);
+    const dims = [_]c_int{ m.mlx_array_dim(x, 0) * m.mlx_array_dim(x, 1), -1 };
+    return c.give(res, &.{c.do("mlx_reshape", .{ x, &dims, 2 })});
+}
+
+/// `x * x.sum(-1, keepdims)`.
+fn TimesSum(comptime keepdims: bool) type {
+    return struct {
+        fn call(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+            g_calls += 1;
+            var c: Calc = .{};
+            const x = c.arg(in, 0);
+            return c.give(res, &.{c.mul(x, c.do("mlx_sum_axis", .{ x, -1, keepdims }))});
+        }
+    };
+}
+
+// The cases of MLX's `test_shapeless_compile_{scan,unflatten,unflatten_invalid_shape,with_reduction,with_reshape}`.
+test "gpu: #1351 shapeless compiled calls pass the cases of MLX's own tests" {
+    m.compile_kernel.setWhenMissingForTest(.separate);
+    defer m.compile_kernel.setWhenMissingForTest(null);
+    inline for (.{ 0, 1, -1 }) |axis| {
+        inline for (.{ false, true }) |reverse| inline for (.{ false, true }) |inclusive| {
+            var p: Pool = .{};
+            defer p.deinit();
+            var in: [4]Array = undefined;
+            for (&in, [_][2]c_int{ .{ 3, 4 }, .{ 5, 7 }, .{ 1, 2 }, .{ 2, 1 } }) |*x, dims| x.* = try ramp(&p, &dims, .float32, false);
+            inline for (.{ "mlx_cumsum_axis", "mlx_cumprod_axis" }) |n| try checkShapeless(&One(n, .{ axis, reverse, inclusive, no_dtype }).call, &in);
+            inline for (.{ "mlx_cummin_axis", "mlx_cummax_axis", "mlx_logcumsumexp_axis" }) |n| try checkShapeless(&One(n, .{ axis, reverse, inclusive }).call, &in);
+        };
+        inline for (.{ &[_]c_int{ 2, -1 }, &[_]c_int{ -1, 2 }, &[_]c_int{ 2, -1, 2 }, &[_]c_int{-1} }) |to| for ([_]bool{ false, true }) |transposed| {
+            var p: Pool = .{};
+            defer p.deinit();
+            var in: [5]Array = undefined;
+            for (&in, [_]c_int{ 8, 12, 4, 0, 8 }) |*x, n| {
+                var dims = [_]c_int{ 3, 3, 3 };
+                dims[if (axis < 0) 2 else axis] = n;
+                x.* = try ramp(&p, &dims, .float32, transposed);
+            }
+            try checkShapeless(&One("mlx_unflatten", .{ axis, to.ptr, to.len }).call, &in);
+        };
+    }
+    var p: Pool = .{};
+    defer p.deinit();
+    var got: [1]Array = undefined;
+    inline for (.{
+        .{ &[_]c_int{ 2, -1 }, [_]c_int{ 3, 9 }, "axis 0 with size 9 into shape (2,4)." },
+        .{ &[_]c_int{ 2, 4 }, [_]c_int{ 4, 12 }, "axis 0 with size 12 into shape (2,4)." },
+        .{ &[_]c_int{8}, [_]c_int{ 4, 12 }, "axis 0 with size 12 into shape (8)." },
+    }) |case| {
+        const c = try Compiled.init(&One("mlx_unflatten", .{ 0, case[0].ptr, case[0].len }).call, null, true);
+        defer c.deinit();
+        const eight = try ramp(&p, &.{8}, .int32, false);
+        _ = try p.apply(c.compiled, &.{eight}, &got);
+        for (case[1]) |n| try expectRefusal(c, &.{try ramp(&p, &.{n}, .int32, false)}, "[Unflatten] Cannot unflatten axis 0 with size ");
+        try expectRefusal(c, &.{try ramp(&p, &.{case[1][1]}, .int32, false)}, case[2]);
+        _ = try p.apply(c.compiled, &.{eight}, &got);
+    }
+    for ([_][2]c_int{ .{ 0, -1 }, .{ -1, 0 }, .{ -1, -1 } }) |to| {
+        var y: Array = .{};
+        try expect(m.mlx_unflatten(&y, try ramp(&p, &.{0}, .float32, false), 0, &to, 2, gpu()) != 0);
+    }
+
+    try checkShapeless(&TimesSum(true).call, &.{ try ramp(&p, &.{ 3, 2 }, .int32, false), try ramp(&p, &.{ 1, 2 }, .int32, false) });
+    try checkShapeless(&TimesSum(false).call, &.{try ramp(&p, &.{ 1, 2 }, .int32, false)});
+    // The reduced axis is 1 long only in a later call, in a dense array, a strided one and another dtype.
+    var strided: Array = .{};
+    try ok(m.mlx_slice(&strided, try ramp(&p, &.{ 1, 16 }, .float32, false), d(&.{ 0, 0 }), 2, d(&.{ 1, 16 }), 2, d(&.{ 1, 2 }), 2, gpu()));
+    _ = p.keep(strided);
+    const later = [_]Array{ try ramp(&p, &.{ 4, 8 }, .float32, false), try ramp(&p, &.{ 1, 8 }, .float32, false), strided };
+    try checkShapeless(&One("mlx_sum_axis", .{ 0, false }).call, &later);
+    try checkShapeless(&One("mlx_sum_axis", .{ 0, false }).call, &.{ try ramp(&p, &.{ 3, 4 }, .bool_, false), try ramp(&p, &.{ 1, 4 }, .bool_, false) });
+    try checkShapeless(&One("mlx_all_axis", .{ 0, false }).call, &.{ try ramp(&p, &.{ 3, 2 }, .float32, false), p.of(f32, &.{ -0.0, 1.5 }, &.{ 1, 2 }, .float32) });
+
+    const c = try Compiled.init(joinFirstTwo, null, true);
+    defer c.deinit();
+    for ([_]c_int{ 4, 8 }) |n| {
+        _ = try p.apply(c.compiled, &.{try ramp(&p, &.{ 2, 3, n }, .float32, false)}, &got);
+        try std.testing.expectEqualSlices(c_int, &.{ 6, n }, m.mlx_array_shape(got[0])[0..2]);
+    }
+    try expectRefusal(c, &.{try ramp(&p, &.{ 5, 5, 5 }, .float32, false)}, "reshape"); // the text of the direct call
+}
+
+fn expectRefusal(c: Compiled, in: []const Array, text: []const u8) !void {
+    const args = m.mlx_vector_array_new_data(in.ptr, in.len);
+    defer _ = m.mlx_vector_array_free(args);
+    var res = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(res);
+    m.installErrorHandler();
+    var buf: [1024]u8 = undefined;
+    _ = m.takeError(&buf);
+    try expect(m.mlx_closure_apply(&res, c.compiled, args) != 0);
+    const got = m.takeError(&buf) orelse "";
+    if (std.mem.indexOf(u8, got, text) == null) {
+        std.debug.print("want: {s}\ngot:  {s}\n", .{ text, got });
+        return error.WrongRefusal;
+    }
+}
+
+// ── What a program may write into ────────────────────────────────────────────
+
+const WRITTEN = 2048; // large enough for a buffer of its own
+
+/// `x[0:2] + v` written over the first two elements of `x`, by the call that takes the buffer of an array nobody else holds.
+fn writeFirstTwo(c: *Calc, x: Array, v: Array) Array {
+    const part = c.do("mlx_slice", .{ x, d(&.{0}), 1, d(&.{2}), 1, d(&.{1}), 1 });
+    return c.do("qsSliceUpdateDonate", .{ x, c.add(part, v), d(&.{0}), 1, d(&.{2}), 1, d(&.{1}), 1 });
+}
+
+fn writesCaptured(res: *Vector, in: Vector, payload: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const captured: *Array = @ptrCast(@alignCast(payload.?));
+    return c.give(res, &.{writeFirstTwo(&c, captured.*, c.arg(in, 0))});
+}
+fn writesArgument(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    return c.give(res, &.{writeFirstTwo(&c, c.arg(in, 0), c.arg(in, 1))});
+}
+/// Both the written array and what was made from it before.
+fn writesReadAgain(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const y = c.do("mlx_sort_axis", .{ c.arg(in, 0), 0 });
+    return c.give(res, &.{ writeFirstTwo(&c, y, c.arg(in, 1)), y, c.do("mlx_sort_axis", .{ y, 0 }) });
+}
+
+fn firstThree(a: Array) ![3]f32 {
+    try ok(m.mlx_array_eval(a));
+    return (m.mlx_array_data_float32(a) orelse return error.NoData)[0..3].*;
+}
+
+test "gpu: #1351 a compiled function never writes into a captured array, an argument or an array that is read again" {
+    var p: Pool = .{};
+    defer p.deinit();
+    const one = p.of(f32, &.{1}, &.{1}, .float32);
+    var got: [3]Array = undefined;
+    // Captured arrays that the program is the last to hold. The second is made from the argument before any function is
+    // compiled, which MLX refuses and we do not see: it must stay as it is all the same.
+    for ([_]bool{ false, true }) |from_argument| {
+        if (from_argument) m.compile_trace.forgetForTest();
+        var captured: Array = .{};
+        try ok(m.mlx_zeros(&captured, &[_]c_int{WRITTEN}, 1, .float32, gpu()));
+        if (from_argument) try ok(m.mlx_multiply(&captured, captured, one, gpu()));
+        if (!from_argument) try ok(m.mlx_array_eval(captured));
+        const f = try Compiled.init(writesCaptured, &captured, false);
+        defer f.deinit();
+        _ = try p.apply(f.compiled, &.{one}, &got);
+        try expectEqual([3]f32{ 1, 1, 0 }, try firstThree(got[0]));
+        _ = m.mlx_array_free(captured);
+        for (0..3) |_| {
+            _ = try p.apply(f.compiled, &.{one}, &got);
+            try expectEqual([3]f32{ 1, 1, 0 }, try firstThree(got[0]));
+        }
+    }
+    // An argument that only the caller's vector holds.
+    {
+        const f = try Compiled.init(writesArgument, null, false);
+        defer f.deinit();
+        var x: Array = .{};
+        try ok(m.mlx_zeros(&x, &[_]c_int{WRITTEN}, 1, .float32, gpu()));
+        try ok(m.mlx_array_eval(x));
+        const args = m.mlx_vector_array_new_data(&[_]Array{ x, one }, 2);
+        defer _ = m.mlx_vector_array_free(args);
+        _ = m.mlx_array_free(x);
+        for (0..3) |_| {
+            var res = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(res);
+            try ok(m.mlx_closure_apply(&res, f.compiled, args));
+            var y: Array = .{};
+            try ok(m.mlx_vector_array_get(&y, res, 0));
+            try expectEqual([3]f32{ 1, 1, 0 }, try firstThree(p.keep(y)));
+        }
+    }
+    // A result inside the program that another step or the caller reads.
+    {
+        const f = try Compiled.init(writesReadAgain, null, false);
+        defer f.deinit();
+        var x: Array = .{};
+        try ok(m.mlx_zeros(&x, &[_]c_int{WRITTEN}, 1, .float32, gpu()));
+        _ = p.keep(x);
+        for (0..2) |_| {
+            _ = try p.apply(f.compiled, &.{ x, one }, &got);
+            try expectEqual([3]f32{ 1, 1, 0 }, try firstThree(got[0]));
+            for (got[1..]) |y| try expectEqual([3]f32{ 0, 0, 0 }, try firstThree(y));
+        }
+    }
+}
+
+/// A sum of zeros with two values written over its start: the second step can take the first one's buffer.
+fn SumThenWrite(comptime write: []const u8, comptime read_again: bool) type {
+    return struct {
+        fn call(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+            var c: Calc = .{};
+            const y = c.do("mlx_cumsum_axis", .{ c.arg(in, 0), 0, false, true, no_dtype });
+            const z = c.do(write, .{ y, c.arg(in, 1), d(&.{0}), 1, d(&.{2}), 1, d(&.{1}), 1 });
+            return c.give(res, if (read_again) &.{ z, y } else &.{z});
+        }
+    };
+}
+
+test "gpu: #1351 a compiled function reuses the buffer of a result that nobody reads again, and no other" {
+    var p: Pool = .{};
+    defer p.deinit();
+    const N = 16 << 20;
+    var x: Array = .{};
+    try ok(m.mlx_zeros(&x, &[_]c_int{N}, 1, .float32, gpu()));
+    _ = p.keep(x);
+    try ok(m.mlx_array_eval(x));
+    const two = p.of(f32, &.{ 3, 4 }, &.{2}, .float32);
+    inline for (.{ "qsSliceUpdateDonate", "mlx_slice_update" }) |write| inline for (.{ false, true }) |read_again| {
+        const f = try Compiled.init(&SumThenWrite(write, read_again).call, null, false);
+        defer f.deinit();
+        for (0..2) |_| {
+            var before: usize = 0;
+            var peak: usize = 0;
+            var got: [2]Array = undefined;
+            try ok(m.mlx_synchronize(gpu()));
+            try ok(m.mlx_get_active_memory(&before));
+            try ok(m.mlx_reset_peak_memory());
+            const n = try p.apply(f.compiled, &.{ x, two }, &got);
+            try expectEqual([3]f32{ 3, 4, 0 }, try firstThree(got[0]));
+            if (n > 1) try expectEqual([3]f32{ 0, 0, 0 }, try firstThree(got[1]));
+            try ok(m.mlx_get_peak_memory(&peak));
+            const arrays = @as(f64, @floatFromInt(peak - before)) / (4 * N);
+            try std.testing.expectApproxEqAbs(if (read_again) 2.0 else 1.0, arrays, 0.1);
+        }
+    };
+}
+
+fn silu(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const cpu = m.mlx_default_cpu_stream_new();
+    const x = c.arg(in, 0);
+    const gate = c.out();
+    c.failed = c.failed or m.mlx_sigmoid(gate, x, cpu) != 0;
+    const y = c.out();
+    c.failed = c.failed or m.mlx_multiply(y, x, gate.*, cpu) != 0;
+    return c.give(res, &.{y.*});
+}
+
+test "gpu: #1351 a compiled function on the CPU stream takes no GPU kernel" {
+    var p: Pool = .{};
+    defer p.deinit();
+    const x = p.of(f32, &.{ -1, 0.5, 2 }, &.{3}, .float32);
+    var got: [1]Array = undefined;
+    const k = try kernelsOf(&p, silu, &.{x}, &got);
+    try expectEqual(0, k.prebuilt + k.generated);
+    try expectEqual(1, k.separate);
+}
+
+/// Counts its traces and asks for the default stream.
+fn onDefaultStream(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    g_calls += 1;
+    var c: Calc = .{};
+    var device: m.mlx_device = .{};
+    var stream: m.mlx_stream = .{};
+    if (m.mlx_get_default_device(&device) != 0 or m.mlx_get_default_stream(&stream, device) != 0) return 1;
+    const y = c.out();
+    c.failed = c.failed or m.mlx_exp(y, c.arg(in, 0), stream) != 0;
+    return c.give(res, &.{y.*});
+}
+
+test "gpu: #1351 a compiled function is traced again for another default stream" {
+    var p: Pool = .{};
+    defer p.deinit();
+    const x = p.of(f32, &.{ -1, 0.5, 2 }, &.{3}, .float32);
+    const f = try Compiled.init(onDefaultStream, null, false);
+    defer f.deinit();
+    var got: [1]Array = undefined;
+    const cpu = m.mlx_device_new_type(.cpu, 0);
+    defer _ = m.mlx_device_free(cpu);
+    const on_gpu = m.mlx_device_new_type(.gpu, 0);
+    defer _ = m.mlx_device_free(on_gpu);
+    defer _ = m.mlx_set_default_device(on_gpu);
+    g_calls = 0;
+    for ([_]struct { m.mlx_device, usize }{ .{ on_gpu, 1 }, .{ on_gpu, 1 }, .{ cpu, 2 }, .{ on_gpu, 2 }, .{ cpu, 2 } }) |call| {
+        try ok(m.mlx_set_default_device(call[0]));
+        _ = try p.apply(f.compiled, &.{x}, &got);
+        try expectEqual(call[1], g_calls);
+    }
+}
+
+fn runsKernel(res: *Vector, in: Vector, payload: ?*anyopaque) callconv(.c) c_int {
+    const k: *const m.mlx_fast_metal_kernel = @ptrCast(@alignCast(payload.?));
+    const config = m.mlx_fast_metal_kernel_config_new();
+    defer _ = m.mlx_fast_metal_kernel_config_free(config);
+    if (m.mlx_fast_metal_kernel_config_add_output_arg(config, &[_]c_int{WRITTEN}, 1, .float32) != 0) return 1;
+    if (m.mlx_fast_metal_kernel_config_set_grid(config, WRITTEN, 1, 1) != 0) return 1;
+    if (m.mlx_fast_metal_kernel_config_set_thread_group(config, 64, 1, 1) != 0) return 1;
+    return m.mlx_fast_metal_kernel_apply(res, k.*, in, config, gpu());
+}
+
+test "gpu: #1351 a kernel that writes into its inputs is refused in a compiled function" {
+    const in_names = m.mlx_vector_string_new_data(&.{"w"}, 1);
+    defer _ = m.mlx_vector_string_free(in_names);
+    const out_names = m.mlx_vector_string_new_data(&.{"y"}, 1);
+    defer _ = m.mlx_vector_string_free(out_names);
+    var k = m.mlx_fast_metal_kernel_new("compile_writes_input", in_names, out_names,
+        \\uint i = thread_position_in_grid.x;
+        \\((device float*)w)[i] = 9.0f;
+        \\y[i] = w[i];
+    , "", true, false);
+    defer _ = m.mlx_fast_metal_kernel_free(k);
+    try m.setFastMetalKernelWriteMask(k.ctx, 0b1);
+    var x: Array = .{};
+    try ok(m.mlx_zeros(&x, &[_]c_int{WRITTEN}, 1, .float32, gpu()));
+    defer _ = m.mlx_array_free(x);
+    const f = try Compiled.init(runsKernel, &k, false);
+    defer f.deinit();
+    try expectRefusal(f, &.{x}, "[compile] A kernel that writes into its inputs cannot be part of a compiled function.");
+    try expectEqual([3]f32{ 0, 0, 0 }, try firstThree(x));
+}
+
+// ── Refusals ─────────────────────────────────────────────────────────────────
+
+var g_captured: Array = .{};
+
+fn usesCaptured(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    return c.give(res, &.{c.add(c.arg(in, 0), g_captured)});
+}
+
+const UNCAPTURED = "[compile] Attempting to compile a function with uncaptured inputs is not allowed.";
+
+test "gpu: #1351 a compiled function must not capture what was made from its argument" {
+    var p: Pool = .{};
+    defer p.deinit();
+    var c: Calc = .{};
+    defer c.deinit();
+    var got: [1]Array = undefined;
+    const f = try Compiled.init(usesCaptured, null, false);
+    defer f.deinit();
+    const x = p.of(f32, &.{ 1, 2, 3 }, &.{3}, .float32);
+    const other = p.of(f32, &.{ 4, 5, 6 }, &.{3}, .float32);
+    // The argument itself, also an evaluated one.
+    g_captured = x;
+    try expectRefusal(f, &.{x}, UNCAPTURED);
+    // Two steps away and not evaluated.
+    const y = c.add(x, c.num(1));
+    g_captured = c.mul(y, c.num(2));
+    try expectRefusal(f, &.{x}, UNCAPTURED);
+    // MLX forgets how an array was made when it evaluates it or anything made from it.
+    g_captured = y;
+    const z = c.mul(y, c.num(2));
+    try ok(m.mlx_array_eval(z));
+    _ = try p.apply(f.compiled, &.{x}, &got);
+    try sameArray(&p, c.add(x, y), got[0]);
+    // An array that has nothing to do with the argument.
+    g_captured = c.add(other, c.num(1));
+    const g = try Compiled.init(usesCaptured, null, false);
+    defer g.deinit();
+    _ = try p.apply(g.compiled, &.{x}, &got);
+    try sameArray(&p, c.add(x, g_captured), got[0]);
+}
+
+var g_reads: enum { eval, async_eval, item, text } = .eval;
+var g_read_ok: bool = false;
+
+/// Reads a value while it is traced. A failure of the read is the function's failure.
+fn reads(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const x = c.arg(in, 0);
+    const y = c.add(x, x);
+    // What no argument goes into can be read, as in MLX.
+    const constant = c.add(c.num(1), c.num(2));
+    var three: f32 = 0;
+    g_read_ok = m.mlx_array_item_float32(&three, constant) == 0 and three == 3;
+    const vec = m.mlx_vector_array_new_value(y);
+    defer _ = m.mlx_vector_array_free(vec);
+    var v: f32 = 0;
+    var s = m.mlx_string_new();
+    defer _ = m.mlx_string_free(s);
+    const rc = switch (g_reads) {
+        .eval => m.mlx_eval(vec),
+        .async_eval => m.mlx_async_eval(vec),
+        .item => m.mlx_array_item_float32(&v, y),
+        .text => m.mlx_array_tostring(&s, y),
+    };
+    if (rc != 0) {
+        c.deinit();
+        return rc;
+    }
+    return c.give(res, &.{y});
+}
+
+test "gpu: #1351 the value of a traced array cannot be read" {
+    var p: Pool = .{};
+    defer p.deinit();
+    const x = p.of(f32, &.{2}, &.{}, .float32);
+    var buf: [1024]u8 = undefined;
+    for ([_]@TypeOf(g_reads){ .eval, .async_eval, .item, .text }) |how| {
+        g_reads = how;
+        const f = try Compiled.init(reads, null, false);
+        defer f.deinit();
+        const args = m.mlx_vector_array_new_value(x);
+        defer _ = m.mlx_vector_array_free(args);
+        var res = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(res);
+        _ = m.takeError(&buf);
+        try expect(m.mlx_closure_apply(&res, f.compiled, args) != 0);
+        try expect(g_read_ok);
+        const want = if (how == .async_eval) m.compile_trace.TRACED_ASYNC_EVAL else m.compile_trace.TRACED_EVAL;
+        try std.testing.expectEqualStrings(want, m.takeError(&buf) orelse "");
+    }
+}
+
+var g_leaked: Array = .{};
+
+fn leaks(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const y = c.add(c.arg(in, 0), c.num(1));
+    _ = m.mlx_array_set(&g_leaked, y);
+    return c.give(res, &.{c.mul(y, y)});
+}
+
+test "gpu: #1351 a traced array that leaves its function has no value" {
+    var p: Pool = .{};
+    defer p.deinit();
+    const f = try Compiled.init(leaks, null, false);
+    defer f.deinit();
+    var got: [1]Array = undefined;
+    _ = try p.apply(f.compiled, &.{p.of(f32, &.{ 1, 2 }, &.{2}, .float32)}, &got);
+    defer {
+        _ = m.mlx_array_free(g_leaked);
+        g_leaked = .{};
+    }
+    var buf: [1024]u8 = undefined;
+    _ = m.takeError(&buf);
+    try expect(m.mlx_array_eval(g_leaked) != 0);
+    const text = m.takeError(&buf) orelse "";
+    try expect(std.mem.indexOf(u8, text, "[eval] Attempting to eval an array without a primitive.") != null);
+}

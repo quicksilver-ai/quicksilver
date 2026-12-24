@@ -181,13 +181,12 @@ struct NaxBf16BiasAddStore {
 };
 
 /// Cooperative-tensor SiLU activation BF16 store epilogue (`.store` slot, `f32 -> bf16`).
-/// Computes `y_out[r, c] = bf16(acc / (1.0f + qs_exp_f32(-acc)))` with cooperative full-tile
-/// store and bounds-checked edge stores on partial tiles.
+/// Computes `y_out[r, c] = qs_silu_mlx_bf16(bf16(acc))` (#922 A05, MLX op chain) with
+/// cooperative full-tile store and bounds-checked edge stores on partial tiles.
 struct NaxBf16SiluStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const float s = v / (1.0f + qs_exp_f32(-v));
-        const qs_bf16 out = qs_f32_to_bf16_rne(s);
+        const qs_bf16 out = qs_nbf16_to_bf16(qs_silu_mlx_bf16(qs_f32_to_nbf16(v)));
         ctx.qs__op_y_out[ctx.col_idx] = out;
         return out;
     }
@@ -214,7 +213,7 @@ struct NaxBf16SiluStore {
             for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
                 if (cT.is_valid_element(i)) {
                     const float acc = cT[i];
-                    dT[i] = bfloat(acc / (1.0f + qs_exp_f32(-acc)));
+                    dT[i] = qs_silu_mlx_bf16(qs_f32_to_nbf16(acc));
                 }
             }
             metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tC(
@@ -247,7 +246,7 @@ struct NaxBf16SiluStore {
                         if (row < m_len && col < n_len) {
                             const float acc = cT[i];
                             y_ptr[(size_t)(m0 + row) * (size_t)N + (size_t)(n0 + col)] =
-                                bfloat(acc / (1.0f + qs_exp_f32(-acc)));
+                                qs_silu_mlx_bf16(qs_f32_to_nbf16(acc));
                         }
                     }
                 }
