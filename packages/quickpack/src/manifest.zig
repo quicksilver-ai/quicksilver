@@ -1144,6 +1144,39 @@ fn parseDepLimitsFromMap(m: *const qsyaml.Map) error{InvalidLimits}!DepLimits {
     return limits;
 }
 
+pub const PinnedFile = struct {
+    /// Relative destination path inside the installed HF weight directory (e.g. `tokenizer.json`).
+    dest: []u8,
+    /// Required lowercase 64-hex SHA-256 digest of the file's exact raw bytes.
+    sha256: [64]u8,
+    /// Optional external Hugging Face repository (`org/model`) when overlaid from another pinned HF pack.
+    /// Null means the file comes from this dependency's own HF repo & commit.
+    source_repo: ?[]u8 = null,
+    /// Required full commit SHA when `source_repo != null`.
+    source_rev: ?[]u8 = null,
+    /// Optional relative path inside `source_repo` when different from `dest` (defaults to `dest`).
+    source_path: ?[]u8 = null,
+
+    pub fn deinit(self: *PinnedFile, a: Allocator) void {
+        a.free(self.dest);
+        if (self.source_repo) |s| a.free(s);
+        if (self.source_rev) |s| a.free(s);
+        if (self.source_path) |s| a.free(s);
+    }
+
+    pub fn clone(self: *const PinnedFile, a: Allocator) Allocator.Error!PinnedFile {
+        var out: PinnedFile = .{
+            .dest = try a.dupe(u8, self.dest),
+            .sha256 = self.sha256,
+        };
+        errdefer out.deinit(a);
+        if (self.source_repo) |s| out.source_repo = try a.dupe(u8, s);
+        if (self.source_rev) |s| out.source_rev = try a.dupe(u8, s);
+        if (self.source_path) |s| out.source_path = try a.dupe(u8, s);
+        return out;
+    }
+};
+
 pub const DepSpec = struct {
     name: []u8,
     kind: DepKind = .asset,
@@ -1165,6 +1198,7 @@ pub const DepSpec = struct {
     adapter_overlay: ?adapter.AdapterOverlay = null,
     patches: std.ArrayListUnmanaged(PatchRef) = .empty,
     files: std.ArrayListUnmanaged([]u8) = .empty,
+    pinned_files: std.ArrayListUnmanaged(PinnedFile) = .empty,
     entrypoints: EntrypointMap = .empty,
 
     pub fn deinit(self: *DepSpec, a: Allocator) void {
@@ -1186,6 +1220,8 @@ pub const DepSpec = struct {
         self.patches.deinit(a);
         for (self.files.items) |f| a.free(f);
         self.files.deinit(a);
+        for (self.pinned_files.items) |*pf| pf.deinit(a);
+        self.pinned_files.deinit(a);
         deinitEntrypointMap(&self.entrypoints, a);
     }
 
@@ -1224,6 +1260,11 @@ pub const DepSpec = struct {
             const d = try a.dupe(u8, f);
             errdefer a.free(d);
             try out.files.append(a, d);
+        }
+        for (self.pinned_files.items) |*pf| {
+            var pfc = try pf.clone(a);
+            errdefer pfc.deinit(a);
+            try out.pinned_files.append(a, pfc);
         }
         var ep_it = self.entrypoints.iterator();
         while (ep_it.next()) |kv| {
@@ -1872,6 +1913,41 @@ pub const Manifest = struct {
                 if (d.files.items.len > 0) {
                     try w.writeAll("    files:\n");
                     try writeStringList(w, allocator, d.files.items, sort_lists);
+                } else if (d.pinned_files.items.len > 0) {
+                    try w.writeAll("    files:\n");
+                    const order = try allocator.alloc(usize, d.pinned_files.items.len);
+                    defer allocator.free(order);
+                    for (order, 0..) |*slot, i| slot.* = i;
+                    if (sort_lists) {
+                        std.mem.sort(usize, order, d.pinned_files.items, struct {
+                            fn lessThan(items: []const PinnedFile, x: usize, y: usize) bool {
+                                return std.mem.lessThan(u8, items[x].dest, items[y].dest);
+                            }
+                        }.lessThan);
+                    }
+                    for (order) |idx| {
+                        const pf = d.pinned_files.items[idx];
+                        try w.writeAll("      ");
+                        try qsyaml.writeScalar(w, pf.dest);
+                        if (pf.source_repo) |sr| {
+                            try w.writeAll(":\n        source: ");
+                            const src_uri = try std.fmt.allocPrint(allocator, "hf://{s}@{s}", .{ sr, pf.source_rev.? });
+                            defer allocator.free(src_uri);
+                            try qsyaml.writeScalar(w, src_uri);
+                            try w.writeAll("\n        sha256: ");
+                            try w.writeAll(&pf.sha256);
+                            try w.writeByte('\n');
+                            if (pf.source_path) |sp| {
+                                try w.writeAll("        path: ");
+                                try qsyaml.writeScalar(w, sp);
+                                try w.writeByte('\n');
+                            }
+                        } else {
+                            try w.writeAll(": ");
+                            try w.writeAll(&pf.sha256);
+                            try w.writeByte('\n');
+                        }
+                    }
                 }
                 if (d.entrypoints.count() > 0) {
                     try w.writeAll("    entrypoints:\n");
@@ -2044,16 +2120,33 @@ fn parseDepFromMap(
     if (entries.getOptionalList("patches", null) catch return error.InvalidPatch) |arr| {
         try parsePatchList(a, arr, &dep.patches);
     }
-    if (entries.getOptionalList("files", null) catch return error.InvalidManifest) |arr| {
-        if (from_shorthand) {
-            for (dep.files.items) |f| a.free(f);
-            dep.files.clearRetainingCapacity();
-        }
-        for (arr) |item| {
-            const fs = item.asString("files", null) catch return error.InvalidManifest;
-            const f_dup = try a.dupe(u8, fs);
-            errdefer a.free(f_dup);
-            try dep.files.append(a, f_dup);
+    if (entries.get("files")) |files_node| {
+        switch (files_node.*) {
+            .list => {
+                const arr = files_node.asList("files", null) catch return error.InvalidManifest;
+                if (from_shorthand) {
+                    for (dep.files.items) |f| a.free(f);
+                    dep.files.clearRetainingCapacity();
+                }
+                for (arr) |*item| {
+                    const fs = item.asString("files", null) catch return error.InvalidManifest;
+                    const f_dup = try a.dupe(u8, fs);
+                    errdefer a.free(f_dup);
+                    try dep.files.append(a, f_dup);
+                }
+            },
+            .map => |*fmap| {
+                if (dep.source != .hf) return error.InvalidManifest;
+                if (fmap.count() == 0) return error.InvalidManifest;
+                if (from_shorthand) {
+                    for (dep.files.items) |f| a.free(f);
+                    dep.files.clearRetainingCapacity();
+                    for (dep.pinned_files.items) |*pf| pf.deinit(a);
+                    dep.pinned_files.clearRetainingCapacity();
+                }
+                try parsePinnedFilesMap(a, fmap, &dep.pinned_files);
+            },
+            else => return error.InvalidManifest,
         }
     }
     const ep_map_opt = entries.getOptionalMap("entrypoints", null) catch return error.InvalidEntrypoint;
@@ -2086,6 +2179,87 @@ fn parseDepFromMap(
         try parseEntrypointsMap(a, ov_m, &dep.entrypoints);
     }
     return dep;
+}
+
+fn isSafePinnedFilePath(p: []const u8) bool {
+    if (!isSafeRelPath(p) or hasGitMetadataSegment(p)) return false;
+    if (std.mem.indexOfAny(u8, p, "*?[") != null) return false;
+    return true;
+}
+
+fn pinnedPathsOverlap(a_path: []const u8, b_path: []const u8) bool {
+    if (std.mem.eql(u8, a_path, b_path)) return true;
+    if (a_path.len < b_path.len and std.mem.startsWith(u8, b_path, a_path) and b_path[a_path.len] == '/') return true;
+    if (b_path.len < a_path.len and std.mem.startsWith(u8, a_path, b_path) and a_path[b_path.len] == '/') return true;
+    return false;
+}
+
+fn parseLowerSha256(raw: []const u8) error{InvalidSha256}![64]u8 {
+    if (!validDigest(raw)) return error.InvalidSha256;
+    var out: [64]u8 = undefined;
+    for (raw, 0..) |c, i| out[i] = std.ascii.toLower(c);
+    return out;
+}
+
+const PINNED_FILE_EXTRA_KEYS = [_][]const u8{ "source", "sha256", "path" };
+
+fn parsePinnedFilesMap(a: Allocator, fmap: *const qsyaml.Map, dst: *std.ArrayListUnmanaged(PinnedFile)) !void {
+    var it = fmap.entries.iterator();
+    while (it.next()) |kv| {
+        const dest_raw = kv.key_ptr.*;
+        if (!isSafePinnedFilePath(dest_raw)) return error.InvalidManifest;
+        for (dst.items) |existing| {
+            if (pinnedPathsOverlap(existing.dest, dest_raw)) return error.InvalidManifest;
+        }
+
+        switch (kv.value_ptr.*) {
+            .scalar => {
+                const sha_raw = kv.value_ptr.asString("files", null) catch return error.InvalidManifest;
+                const sha_lo = parseLowerSha256(sha_raw) catch return error.InvalidSha256;
+                const dest_dup = try a.dupe(u8, dest_raw);
+                errdefer a.free(dest_dup);
+                try dst.append(a, .{
+                    .dest = dest_dup,
+                    .sha256 = sha_lo,
+                });
+            },
+            .map => |*em| {
+                em.expectOnly(&PINNED_FILE_EXTRA_KEYS, null) catch return error.InvalidManifest;
+                const src_raw = em.getString("source", null) catch return error.InvalidManifest;
+                const sha_raw = em.getString("sha256", null) catch return error.InvalidManifest;
+                const sha_lo = parseLowerSha256(sha_raw) catch return error.InvalidSha256;
+                const src_path_opt = em.getOptionalString("path", null) catch return error.InvalidManifest;
+                if (src_path_opt) |sp| {
+                    if (!isSafePinnedFilePath(sp)) return error.InvalidManifest;
+                }
+
+                // Extra file `source` MUST be a commit-pinned `hf://org/repo@<40-hex>` URI.
+                if (!std.mem.startsWith(u8, src_raw, "hf://")) return error.InvalidManifest;
+                const rest = src_raw["hf://".len..];
+                if (std.mem.indexOf(u8, rest, "//") != null) return error.InvalidManifest;
+                const at = std.mem.lastIndexOfScalar(u8, rest, '@') orelse return error.InvalidManifest;
+                const repo = rest[0..at];
+                const rev = rest[at + 1 ..];
+                if (!isSafeRelPath(repo) or !isFullCommitSha(rev)) return error.InvalidManifest;
+                // Require `org/model` shape (exactly one `/`).
+                const slash = std.mem.indexOfScalar(u8, repo, '/') orelse return error.InvalidManifest;
+                if (slash == 0 or slash + 1 >= repo.len) return error.InvalidManifest;
+                if (std.mem.indexOfScalarPos(u8, repo, slash + 1, '/') != null) return error.InvalidManifest;
+
+                var pf: PinnedFile = .{
+                    .dest = try a.dupe(u8, dest_raw),
+                    .sha256 = sha_lo,
+                };
+                errdefer pf.deinit(a);
+                pf.source_repo = try a.dupe(u8, repo);
+                pf.source_rev = try a.alloc(u8, rev.len);
+                for (rev, 0..) |c, i| pf.source_rev.?[i] = std.ascii.toLower(c);
+                if (src_path_opt) |sp| pf.source_path = try a.dupe(u8, sp);
+                try dst.append(a, pf);
+            },
+            else => return error.InvalidManifest,
+        }
+    }
 }
 
 fn sanitizeName(a: Allocator, raw: []const u8) ![]u8 {
@@ -3096,6 +3270,26 @@ pub fn baseIdentityDigest(a: Allocator, dep: *const DepSpec) Allocator.Error![32
         hashTaggedU64(&h, "files", order.len);
         for (order) |idx| {
             hashField(&h, dep.files.items[idx]);
+        }
+    }
+
+    if (dep.pinned_files.items.len > 0) {
+        const order = try a.alloc(usize, dep.pinned_files.items.len);
+        defer a.free(order);
+        for (order, 0..) |*slot, i| slot.* = i;
+        std.mem.sort(usize, order, dep.pinned_files.items, struct {
+            fn lessThan(items: []const PinnedFile, x: usize, y: usize) bool {
+                return std.mem.lessThan(u8, items[x].dest, items[y].dest);
+            }
+        }.lessThan);
+        hashTaggedU64(&h, "pinned_files", order.len);
+        for (order) |idx| {
+            const pf = dep.pinned_files.items[idx];
+            hashField(&h, pf.dest);
+            hashField(&h, &pf.sha256);
+            hashField(&h, pf.source_repo orelse "");
+            hashField(&h, pf.source_rev orelse "");
+            hashField(&h, pf.source_path orelse "");
         }
     }
 
@@ -4809,5 +5003,34 @@ test "error-path: formatHumanSizeAlloc, DepSpec.formatSourceDisplayAlloc" {
             a.free(u);
         }
     }.runAll, .{w1});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: parsePinnedFilesMap, PinnedFile.clone" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    var doc = try qsyaml.parse(gpa,
+        \\config.json: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        \\tokenizer.json:
+        \\  source: hf://org/other@1111111111111111111111111111111111111111
+        \\  sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        \\  path: sub/tokenizer.json
+        \\
+    , .{});
+    defer doc.deinit();
+    const fmap = try doc.root.asMap("files", null);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator, m: *const qsyaml.Map) !void {
+            var list: std.ArrayListUnmanaged(PinnedFile) = .empty;
+            defer {
+                for (list.items) |*pf| pf.deinit(a);
+                list.deinit(a);
+            }
+            try parsePinnedFilesMap(a, m, &list);
+            var cloned = try PinnedFile.clone(&list.items[1], a);
+            cloned.deinit(a);
+        }
+    }.runCheck, .{fmap});
     try std.testing.expect(runs >= 2);
 }
