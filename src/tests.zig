@@ -5236,8 +5236,8 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .deviceInitDefault = devInit,
                 .deviceRelease = noopRel,
                 .deviceArchName = null,
-            .captureStart = null,
-            .captureStop = null,
+                .captureStart = null,
+                .captureStop = null,
                 .streamCreate = streamCreate,
                 .streamRelease = noopRel,
                 .residencyAdd = null,
@@ -11575,8 +11575,8 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
                 .deviceInitDefault = undefined,
                 .deviceRelease = undefined,
                 .deviceArchName = null,
-            .captureStart = null,
-            .captureStop = null,
+                .captureStart = null,
+                .captureStop = null,
                 .streamCreate = undefined,
                 .streamRelease = undefined,
                 .residencyAdd = null,
@@ -14595,7 +14595,7 @@ test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockS
         sh.kL = 16;
         try std.testing.expectEqual(std.meta.Tag(Plan).refuse_force_fused, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, true, true)));
     }
-    // 11. pad96 (f16 D=80 qL=kL=512 non-causal on NAX) -> .unfused and counted in sdpaStockUnavailableCount.
+    // 11. pad96 (f16/bf16 D=72/80 qL=kL=512 non-causal on NAX) -> .full_nax_pad96 (#1468 Row 5).
     {
         qs.ops.resetSdpaStockUnavailableCounts();
         var sh = base_shape;
@@ -14606,8 +14606,32 @@ test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockS
         sh.D = 80;
         sh.V_D = 80;
         sh.dtype = .float16;
-        try std.testing.expectEqual(std.meta.Tag(Plan).unfused, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, false, false, -1, false, true)));
-        try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.full_nax_pad96));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax_pad96, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, false, false, -1, false, true)));
+        sh.D = 72;
+        sh.V_D = 72;
+        sh.dtype = .bfloat16;
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax_pad96, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, false, false, -1, false, true)));
+        try std.testing.expectEqual(@as(u64, 0), qs.ops.sdpaStockUnavailableCount(.full_nax_pad96));
+    }
+    // 12. Asymmetric (96, 64) and (192, 128) head sizes (#1468 Row 5).
+    {
+        var sh = base_shape;
+        sh.H = 8;
+        sh.kvH = 4;
+        sh.qL = 1;
+        sh.kL = 128;
+        sh.D = 192;
+        sh.V_D = 128;
+        sh.dtype = .bfloat16;
+        try std.testing.expectEqual(std.meta.Tag(Plan).vector_1pass, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, false, false, -1, false, true)));
+        sh.kL = 2048;
+        try std.testing.expectEqual(std.meta.Tag(Plan).vector_2pass, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, false, false, false, -1, false, true)));
+        sh.D = 96;
+        sh.V_D = 64;
+        sh.qL = 32;
+        sh.kL = 64;
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_nax, std.meta.activeTag(stock.planStockSdpaF16F32(m5_max, sh, true, false, false, -1, false, true)));
+        try std.testing.expectEqual(std.meta.Tag(Plan).full_steel, std.meta.activeTag(stock.planStockSdpaF16F32(m4_max, sh, true, false, false, -1, false, true)));
     }
 }
 
@@ -14811,7 +14835,6 @@ test "stock_reduce (#1362): Stock MLX v0.33.0 reduction decision & kernel mappin
         try std.testing.expectEqual(sr.ReduceStrategy.col_looped, d_cloop.strategy);
         try std.testing.expectEqualStrings("col_reduce_looped_1_32_32_reduce_andbool_", sr.formatKernelName(&name_buf, d_cloop.strategy, d_cloop.op, d_cloop.in_type, d_cloop.large, d_cloop.kernel_ndim));
     }
-
 }
 
 test "stock_ternary (#1369): Select picks MLX 0.33.0's kernel, layout and grid" {
@@ -16055,8 +16078,8 @@ test "stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gathe
         try std.testing.expect(!p_mv.transpose_mat);
         try std.testing.expectEqualStrings("gemv_gather_bfloat16_bm4_bn1_sm1_sn32_tm4_tn4", p_mv.kernel_name.slice());
 
-        const a_bstr = [_]i64{ 4 * 64 };
-        const b_bstr = [_]i64{ 64 * 64 };
+        const a_bstr = [_]i64{4 * 64};
+        const b_bstr = [_]i64{64 * 64};
         const p_wide = sm.planGatherMmWide(.bfloat16, 4, 64, 64, 3, 64, 64, 0, 0, &a_bstr, &b_bstr, 17).?;
         try std.testing.expectEqualStrings("gemv_wide_gather_bfloat16_nv4_kl32", p_wide.kernel_name.slice());
 
@@ -17256,7 +17279,7 @@ test "stock_fft: complex64 GPU array is refused by uint64/generic GPU ops (never
     try std.testing.expect(qs.mlx.mlx_bitwise_xor(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_bitwise_invert(&out, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_left_shift(&out, c_arr, c_arr, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_sum(&out, c_arr, false, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_floor_divide(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_argmax(&out, c_arr, false, s) != 0);
     try std.testing.expect(qs.mlx.mlx_maximum(&out, c_arr, c_arr, s) != 0);
     qs.mlx.dropLatchedErrorUnless(false);

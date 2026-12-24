@@ -1283,14 +1283,6 @@ std::vector<array> quantize(const array & p0, std::optional<int> p1, std::option
   return r0.take();
 }
 
-// mlx_quantized_matmul
-array quantized_matmul(const array & p0, const array & p1, const array & p2, const std::optional<array> & p3, bool p4, std::optional<int> p5, std::optional<int> p6, const std::string & p7, const std::optional<array> & p8, StreamOrDevice p9) {
-  if (p8.has_value()) bridge::not_in_abi(__func__, "global_scale");
-  bridge::OutArray r0;
-  MLXC_CALL(mlx_quantized_matmul, r0.out(), bridge::H(p0), bridge::H(p1), bridge::H(p2), bridge::OA(p3), p4, mlx_optional_int{p5.value_or(0), p5.has_value()}, mlx_optional_int{p6.value_or(0), p6.has_value()}, p7.c_str(), bridge::S(p9));
-  return r0.take();
-}
-
 // mlx_radians
 array radians(const array & p0, StreamOrDevice p1) {
   bridge::OutArray r0;

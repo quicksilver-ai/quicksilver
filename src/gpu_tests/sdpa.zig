@@ -1774,7 +1774,7 @@ fn expectSdpaOwnerMatchesMlx(
     const k0 = qs.ops.sdpaMlxBf16Kernel(ctx.dev.info, b, hq, hkv, sq, sk, d, causal_modes[0], false, false).?;
     try std.testing.expectEqual(expected_tag, std.meta.activeTag(k0));
     const route0: qs.ops.SdpaMlxBf16Route = switch (k0) {
-        .unfused, .blocked_d512 => unreachable,
+        .unfused, .blocked_d512, .full_nax_pad96 => unreachable,
         .split_nax => .metal_split_nax,
         .split_steel => .metal_split_steel,
         .two_pass => .metal_two_pass,
@@ -1796,7 +1796,7 @@ fn expectSdpaOwnerMatchesMlx(
         const kernel = qs.ops.sdpaMlxBf16Kernel(ctx.dev.info, b, hq, hkv, sq, sk, d, causal, false, false).?;
         try std.testing.expectEqual(expected_tag, std.meta.activeTag(kernel));
         const route: qs.ops.SdpaMlxBf16Route = switch (kernel) {
-            .unfused, .blocked_d512 => unreachable,
+            .unfused, .blocked_d512, .full_nax_pad96 => unreachable,
             .split_nax => .metal_split_nax,
             .split_steel => .metal_split_steel,
             .two_pass => .metal_two_pass,
@@ -2349,7 +2349,7 @@ test "gpu: #1345 PR 2 float16 and float32 SDPA zero-cast proof and mask/sinks dt
     for ([_]qs.DType{ .float16, .float32 }) |dt| {
         for (cases, 0..) |sc, ci| {
             var tc = try test_operands.Case.init(&ctx, std.testing.allocator, .{
-                .seed = 0x1345_2000 + @as(u64, ci) * 17 + @intFromEnum(dt),
+                .seed = 0x1345_2000 + @as(u64, ci) * 17 + @backingInt(dt),
             });
             defer tc.deinit();
             const TdSpec = struct { B: i32, HQ: i32, HKV: i32, SQ: i32, SK: i32, D: i32 };
@@ -3834,4 +3834,305 @@ test "gpu: #1420 bf16 sinks dtype promotion refusal and D=256 backing-rows NaN p
         try std.testing.expectEqual(@as(usize, 0), nans_tight);
         try case.finish();
     }
+}
+
+fn readFloatAt(dt: qs.mlx.mlx_dtype, arr: qs.mlx.mlx_array, idx: usize) f32 {
+    return switch (dt) {
+        .float32 => qs.mlx.mlx_array_data_float32(arr).?[idx],
+        .float16 => @as(f32, @as(f16, @bitCast(qs.mlx.mlx_array_data_float16(arr).?[idx]))),
+        .bfloat16 => qs.bf16ToF32(qs.mlx.mlx_array_data_bfloat16(arr).?[idx]),
+        else => unreachable,
+    };
+}
+
+/// Independent f64 host reference for asymmetric SDPA `Q[B,HQ,SQ,D] x K[B,HKV,SK,D] x V[B,HKV,SK,VD] -> [B,HQ,SQ,VD]`.
+fn computeAsymSdpaRefSample(
+    q_f32: []const f32,
+    k_f32: []const f32,
+    v_f32: []const f32,
+    sinks_f32: ?[]const f32,
+    b: usize,
+    hq: usize,
+    hkv: usize,
+    sq: usize,
+    sk: usize,
+    d: usize,
+    vd: usize,
+    bi: usize,
+    hi: usize,
+    qi: usize,
+    vi: usize,
+    scale: f32,
+    causal: bool,
+    bool_mask: ?[]const bool,
+    scores_buf: []f64,
+) f32 {
+    _ = b;
+    const gqa = hq / hkv;
+    const kv_h = hi / gqa;
+    const max_k = if (causal) @min(sk, (sk - sq) + qi + 1) else sk;
+    const q_base = ((bi * hq + hi) * sq + qi) * d;
+    var m_max: f64 = -std.math.inf(f64);
+    for (0..sk) |ki| {
+        const masked = (ki >= max_k) or if (bool_mask) |bm| !bm[((bi * hq + hi) * sq + qi) * sk + ki] else false;
+        if (masked) {
+            scores_buf[ki] = -std.math.inf(f64);
+            continue;
+        }
+        const k_base = ((bi * hkv + kv_h) * sk + ki) * d;
+        var dot: f64 = 0.0;
+        for (0..d) |di| dot += @as(f64, q_f32[q_base + di]) * @as(f64, k_f32[k_base + di]);
+        const sc = dot * @as(f64, scale);
+        scores_buf[ki] = sc;
+        if (sc > m_max) m_max = sc;
+    }
+    if (sinks_f32) |sf| {
+        const sv: f64 = sf[hi];
+        if (sv > m_max) m_max = sv;
+    }
+    var denom: f64 = if (sinks_f32) |sf| @exp(@as(f64, sf[hi]) - m_max) else 0.0;
+    for (0..sk) |ki| {
+        if (std.math.isFinite(scores_buf[ki])) {
+            scores_buf[ki] = @exp(scores_buf[ki] - m_max);
+            denom += scores_buf[ki];
+        } else {
+            scores_buf[ki] = 0.0;
+        }
+    }
+    var acc: f64 = 0.0;
+    for (0..sk) |ki| {
+        if (scores_buf[ki] == 0.0) continue;
+        const v_base = ((bi * hkv + kv_h) * sk + ki) * vd;
+        acc += (scores_buf[ki] / denom) * @as(f64, v_f32[v_base + vi]);
+    }
+    return @floatCast(acc);
+}
+
+test "gpu: #1468 SDPA head sizes 72/80/192 and asymmetric (96,64)/(192,128) across bf16/f16/f32" {
+    const m = qs.mlx;
+    const alloc = std.testing.allocator;
+    const ctx = try m.getContext();
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    var case = try test_operands.Case.init(ctx, alloc, .{ .seed = 0x1468_5d9a });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .U1 = 1, .U2 = 1, .U3 = 1 }, .{ .one = &.{ .U1, .U2, .U3 }, .equal = &.{ .{ .U1, .U2 }, .{ .U1, .U3 }, .{ .U2, .U3 } } });
+
+    const CaseSpec = struct {
+        name: []const u8,
+        hq: usize,
+        hkv: usize,
+        sq: usize,
+        sk: usize,
+        d: usize,
+        vd: usize,
+        causal: bool,
+        use_bool_mask: bool = false,
+        use_sinks: bool = false,
+    };
+    const specs = [_]CaseSpec{
+        // D=72 & D=80: short full_steel, split, and NAX pad96 (SQ=512, SK=512).
+        .{ .name = "d72_short", .hq = 4, .hkv = 2, .sq = 8, .sk = 16, .d = 72, .vd = 72, .causal = true },
+        .{ .name = "d72_split", .hq = 2, .hkv = 1, .sq = 2, .sk = 1024, .d = 72, .vd = 72, .causal = true },
+        .{ .name = "d72_pad96", .hq = 2, .hkv = 1, .sq = 512, .sk = 512, .d = 72, .vd = 72, .causal = true },
+        .{ .name = "d80_short", .hq = 4, .hkv = 2, .sq = 8, .sk = 16, .d = 80, .vd = 80, .causal = false },
+        .{ .name = "d80_pad96", .hq = 2, .hkv = 1, .sq = 512, .sk = 512, .d = 80, .vd = 80, .causal = false },
+        // D=192: vector 1-pass, vector 2-pass, and prefill (full_steel / split_nax).
+        .{ .name = "d192_vec1p", .hq = 4, .hkv = 2, .sq = 1, .sk = 64, .d = 192, .vd = 192, .causal = false },
+        .{ .name = "d192_vec2p", .hq = 2, .hkv = 1, .sq = 2, .sk = 1024, .d = 192, .vd = 192, .causal = true },
+        .{ .name = "d192_prefill", .hq = 4, .hkv = 2, .sq = 16, .sk = 32, .d = 192, .vd = 192, .causal = true },
+        // Asymmetric (96, 64): vector 1p/2p, full_nax/full_steel causal + bool mask.
+        .{ .name = "asym_96_64_vec1p", .hq = 4, .hkv = 2, .sq = 1, .sk = 64, .d = 96, .vd = 64, .causal = false },
+        .{ .name = "asym_96_64_vec2p", .hq = 2, .hkv = 1, .sq = 2, .sk = 1024, .d = 96, .vd = 64, .causal = true },
+        .{ .name = "asym_96_64_full", .hq = 4, .hkv = 2, .sq = 16, .sk = 32, .d = 96, .vd = 64, .causal = true },
+        .{ .name = "asym_96_64_bmask", .hq = 2, .hkv = 1, .sq = 12, .sk = 24, .d = 96, .vd = 64, .causal = false, .use_bool_mask = true },
+        // Asymmetric (192, 128): vector 1p with sinks, vector 2p, and prefill unfused V_D=128.
+        .{ .name = "asym_192_128_vec1p", .hq = 4, .hkv = 2, .sq = 1, .sk = 64, .d = 192, .vd = 128, .causal = true, .use_sinks = true },
+        .{ .name = "asym_192_128_vec2p", .hq = 2, .hkv = 1, .sq = 2, .sk = 1024, .d = 192, .vd = 128, .causal = true },
+        .{ .name = "asym_192_128_prefill", .hq = 4, .hkv = 2, .sq = 16, .sk = 32, .d = 192, .vd = 128, .causal = true },
+    };
+    const dtypes = [_]struct { qs_dt: qs.DType, mlx_dt: m.mlx_dtype, tol: f32 }{
+        .{ .qs_dt = .bfloat16, .mlx_dt = .bfloat16, .tol = 2.5e-2 },
+        .{ .qs_dt = .float16, .mlx_dt = .float16, .tol = 8e-3 },
+        .{ .qs_dt = .float32, .mlx_dt = .float32, .tol = 5e-4 },
+    };
+
+    const scores_buf = try alloc.alloc(f64, 1024);
+    defer alloc.free(scores_buf);
+
+    for (specs, 0..) |sp, si| {
+        for (dtypes, 0..) |dt_info, di| {
+            // Skip f32 on the two 512x512 pad96 cases (pad96 is bf16/f16/f32, bf16+f16 exercise NAX pad96 quickly).
+            if (sp.sq == 512 and dt_info.qs_dt == .float32) continue;
+
+            const q_n = sp.hq * sp.sq * sp.d;
+            const k_n = sp.hkv * sp.sk * sp.d;
+            const v_n = sp.hkv * sp.sk * sp.vd;
+            const q_f32 = try alloc.alloc(f32, q_n);
+            defer alloc.free(q_f32);
+            const k_f32 = try alloc.alloc(f32, k_n);
+            defer alloc.free(k_f32);
+            const v_f32 = try alloc.alloc(f32, v_n);
+            defer alloc.free(v_f32);
+
+            for (0..q_n) |i| {
+                const raw = (@as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + si * 7 + di * 3) % 29)) - 14))) * 0.0625;
+                q_f32[i] = switch (dt_info.qs_dt) {
+                    .bfloat16 => qs.bf16ToF32(qs.f32ToBf16(raw)),
+                    .float16 => @as(f32, @as(f16, @floatCast(raw))),
+                    else => raw,
+                };
+            }
+            for (0..k_n) |i| {
+                const raw = (@as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + si * 11 + di * 5 + 3) % 29)) - 14))) * 0.0625;
+                k_f32[i] = switch (dt_info.qs_dt) {
+                    .bfloat16 => qs.bf16ToF32(qs.f32ToBf16(raw)),
+                    .float16 => @as(f32, @as(f16, @floatCast(raw))),
+                    else => raw,
+                };
+            }
+            for (0..v_n) |i| {
+                const raw = (@as(f32, @floatFromInt(@as(i32, @intCast((i * 19 + si * 5 + di * 7 + 9) % 29)) - 14))) * 0.0625;
+                v_f32[i] = switch (dt_info.qs_dt) {
+                    .bfloat16 => qs.bf16ToF32(qs.f32ToBf16(raw)),
+                    .float16 => @as(f32, @as(f16, @floatCast(raw))),
+                    else => raw,
+                };
+            }
+
+            var name_buf: [64]u8 = undefined;
+            const q_nm = std.fmt.bufPrint(&name_buf, "q_{s}_{d}", .{ sp.name, di }) catch unreachable;
+            const qa_f32 = (try case.mlxInput(q_nm, .float32, &.{ 1, @intCast(sp.hq), @intCast(sp.sq), @intCast(sp.d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = q_f32 } })).mlx_arr.?;
+            const k_nm = std.fmt.bufPrint(&name_buf, "k_{s}_{d}", .{ sp.name, di }) catch unreachable;
+            const ka_f32 = (try case.mlxInput(k_nm, .float32, &.{ 1, @intCast(sp.hkv), @intCast(sp.sk), @intCast(sp.d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = k_f32 } })).mlx_arr.?;
+            const v_nm = std.fmt.bufPrint(&name_buf, "v_{s}_{d}", .{ sp.name, di }) catch unreachable;
+            const va_f32 = (try case.mlxInput(v_nm, .float32, &.{ 1, @intCast(sp.hkv), @intCast(sp.sk), @intCast(sp.vd) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = v_f32 } })).mlx_arr.?;
+
+            var qa = m.mlx_array_new();
+            defer _ = m.mlx_array_free(qa);
+            var ka = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ka);
+            var va = m.mlx_array_new();
+            defer _ = m.mlx_array_free(va);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&qa, qa_f32, dt_info.mlx_dt, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&ka, ka_f32, dt_info.mlx_dt, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&va, va_f32, dt_info.mlx_dt, s));
+
+            var mask_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(mask_arr);
+            var bmask_host: ?[]bool = null;
+            defer if (bmask_host) |bm| alloc.free(bm);
+            if (sp.use_bool_mask) {
+                const mn = sp.hq * sp.sq * sp.sk;
+                const bm = try alloc.alloc(bool, mn);
+                bmask_host = bm;
+                const bm_u8 = try alloc.alloc(u8, mn);
+                defer alloc.free(bm_u8);
+                for (0..mn) |idx| {
+                    const qi = (idx / sp.sk) % sp.sq;
+                    const ki = idx % sp.sk;
+                    const keep = (ki <= sp.sk - sp.sq + qi) and (((ki + qi * 3 + 1) % 7) != 0);
+                    bm[idx] = keep;
+                    bm_u8[idx] = if (keep) 1 else 0;
+                }
+                const m_nm = std.fmt.bufPrint(&name_buf, "m_{s}_{d}", .{ sp.name, di }) catch unreachable;
+                const ma = (try case.mlxInput(m_nm, .bool_, &.{ 1, @intCast(sp.hq), @intCast(sp.sq), @intCast(sp.sk) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = bm_u8 } })).mlx_arr.?;
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_set(&mask_arr, ma));
+            }
+
+            var sinks_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(sinks_arr);
+            var sinks_host: ?[]f32 = null;
+            defer if (sinks_host) |sh| alloc.free(sh);
+            if (sp.use_sinks) {
+                const sh = try alloc.alloc(f32, sp.hq);
+                sinks_host = sh;
+                for (0..sp.hq) |hi| {
+                    const raw: f32 = -0.5 + 0.375 * @as(f32, @floatFromInt(hi));
+                    sh[hi] = switch (dt_info.qs_dt) {
+                        .bfloat16 => qs.bf16ToF32(qs.f32ToBf16(raw)),
+                        .float16 => @as(f32, @as(f16, @floatCast(raw))),
+                        else => raw,
+                    };
+                }
+                const s_nm = std.fmt.bufPrint(&name_buf, "sk_{s}_{d}", .{ sp.name, di }) catch unreachable;
+                const sa_f32 = (try case.mlxInput(s_nm, .float32, &.{@intCast(sp.hq)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = sh } })).mlx_arr.?;
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&sinks_arr, sa_f32, dt_info.mlx_dt, s));
+            }
+
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(sp.d)));
+            const mask_mode: [*:0]const u8 = if (sp.use_bool_mask) "array" else if (sp.causal) "causal" else "";
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(
+                &out,
+                qa,
+                ka,
+                va,
+                scale,
+                mask_mode,
+                if (sp.use_bool_mask) mask_arr else none,
+                if (sp.use_sinks) sinks_arr else none,
+                false,
+                s,
+            ));
+            var out_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out_c);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&out_c, out, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_c));
+            try std.testing.expectEqual(@as(usize, 4), m.mlx_array_ndim(out_c));
+            try std.testing.expectEqual(@as(c_int, 1), m.mlx_array_dim(out_c, 0));
+            try std.testing.expectEqual(@as(c_int, @intCast(sp.hq)), m.mlx_array_dim(out_c, 1));
+            try std.testing.expectEqual(@as(c_int, @intCast(sp.sq)), m.mlx_array_dim(out_c, 2));
+            try std.testing.expectEqual(@as(c_int, @intCast(sp.vd)), m.mlx_array_dim(out_c, 3));
+
+            const out_n = sp.hq * sp.sq * sp.vd;
+            // Verify every output element is finite.
+            for (0..out_n) |idx| {
+                const got = readFloatAt(dt_info.mlx_dt, out_c, idx);
+                try std.testing.expect(std.math.isFinite(got));
+            }
+            // Compare against independent f64 reference (all elements for small shapes, strided
+            // boundary+interior samples including first/last row and first/last V_D col for 512x512).
+            const row_step: usize = if (sp.sq > 32) 63 else 1;
+            const col_step: usize = if (sp.sq > 32) 7 else 1;
+            var hi: usize = 0;
+            while (hi < sp.hq) : (hi += 1) {
+                var qi: usize = 0;
+                while (qi < sp.sq) : (qi = if (qi + row_step >= sp.sq and qi + 1 < sp.sq) sp.sq - 1 else qi + row_step) {
+                    var vi: usize = 0;
+                    while (vi < sp.vd) : (vi = if (vi + col_step >= sp.vd and vi + 1 < sp.vd) sp.vd - 1 else vi + col_step) {
+                        const idx = (hi * sp.sq + qi) * sp.vd + vi;
+                        const got = readFloatAt(dt_info.mlx_dt, out_c, idx);
+                        const want = computeAsymSdpaRefSample(
+                            q_f32,
+                            k_f32,
+                            v_f32,
+                            sinks_host,
+                            1,
+                            sp.hq,
+                            sp.hkv,
+                            sp.sq,
+                            sp.sk,
+                            sp.d,
+                            sp.vd,
+                            0,
+                            hi,
+                            qi,
+                            vi,
+                            scale,
+                            sp.causal,
+                            bmask_host,
+                            scores_buf,
+                        );
+                        try std.testing.expectApproxEqAbs(want, got, dt_info.tol);
+                    }
+                }
+            }
+        }
+    }
+    try case.finish();
 }

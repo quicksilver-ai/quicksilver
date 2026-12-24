@@ -4148,6 +4148,40 @@ static void f_sdpa_unfused_edge(const row *r) {
     RUN(sdpa_call(q,k,v,scale,"array",mask,none,false));
     release(q); release(k); release(v); release(mask);
 }
+// Asymmetric head-dim SDPA (#1468): Q[B,2*HKV,SQ,D], K[B,HKV,SK,D], V[B,HKV,SK,V_D] -> [B,2*HKV,SQ,V_D].
+// param = V_D * 10000 + SQ * 10 + mode (0=nomask, 1=causal, 2=bool_mask, 3=causal+sinks).
+static void f_sdpa_asym(const row *r) {
+    const int *d=r->dims;
+    int mode=r->param%10, sq=(r->param/10)%1000, vd=r->param/10000;
+    int hq=d[1]*2, sk=d[2];
+    mlx_array k=signed_in(r,0);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    mlx_array v=make_with(r->dt,(int[]){d[0],d[1],sk,vd},4,r->seeds[2],signed_value);
+    mlx_array mask_arr=none, sinks=none;
+    const char *mm="";
+    if(mode==1 || mode==3) {
+        mm="causal";
+    } else if(mode==2) {
+        mm="array";
+        int mdims[4]={d[0],hq,sq,sk};
+        size_t mn=(size_t)d[0]*(size_t)hq*(size_t)sq*(size_t)sk;
+        unsigned char *bdata=malloc(mn);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            bdata[i]=((s_k <= sk - sq + s_q) && (((s_k + s_q*3 + (int)r->seeds[3]) % 17) != 0)) ? 1 : 0;
+        }
+        mask_arr=mlx_array_new_data(bdata,mdims,4,MLX_BOOL);
+        free(bdata);
+    }
+    if(mode==3) {
+        sinks=make_with(r->dt,&hq,1,r->seeds[3],sk>=1024 ? sdpa_sink_value : signed_value);
+    }
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(q,k,v,scale,mm,mask_arr,sinks,false));
+    release(q); release(k); release(v);
+    if(mode==2) release(mask_arr);
+    if(mode==3) release(sinks);
+}
 // Depthwise conv1d, kernel 4, stride 1, no padding, dilation param: x (1,L,C) is the row (seeds[0]);
 // w (C,4,1) seeds[1].
 static void f_conv1d_dw_k4(const row *r) {
@@ -7175,6 +7209,59 @@ static void f_stock_edges_1369(const row *r) {
             OK(mlx_io_writer_free(w));
             emit_bytes(r->id,m.data,m.len);
         }
+        release(a);
+    }
+}
+// Complex64 vecdot, flip, and sum parity rows (#1468): param 0..15.
+static void f_c64_vecdot_flip(const row *r) {
+    int p=r->param;
+    static const float av[12]={1.0f,2.0f, -2.0f,0.5f, 3.5f,-1.0f, 0.5f,4.0f, -1.5f,1.0f, 2.0f,-3.0f};
+    static const float bv[12]={-0.5f,1.0f, 1.5f,-2.5f, 2.0f,0.5f, -1.0f,2.0f, 3.0f,-0.5f, 0.25f,1.5f};
+    static const float rf[6]={-0.5f, 1.5f, 2.0f, -1.0f, 3.0f, 0.25f};
+    if(p==0) {
+        mlx_array a=mlx_array_new_data(av,(int[]){6},1,MLX_COMPLEX64);
+        mlx_array b=mlx_array_new_data(bv,(int[]){6},1,MLX_COMPLEX64);
+        RUN(mlx_vecdot(&y,a,b,-1,s));
+        release(a); release(b);
+    } else if(p==1 || p==2 || p==6) {
+        mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+        mlx_array b=mlx_array_new_data(bv,(int[]){2,3},2,MLX_COMPLEX64);
+        RUN(mlx_vecdot(&y,a,b,p==1 ? 0 : (p==2 ? 1 : -1),p==6 ? cpu_s : s));
+        release(a); release(b);
+    } else if(p==3) {
+        mlx_array a=mlx_array_new_data(av,(int[]){2,1,3},3,MLX_COMPLEX64);
+        mlx_array b=mlx_array_new_data(bv,(int[]){1,2,3},3,MLX_COMPLEX64);
+        RUN(mlx_vecdot(&y,a,b,-1,s));
+        release(a); release(b);
+    } else if(p==4 || p==5) {
+        mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+        mlx_array bf=mlx_array_new_data(rf,(int[]){2,3},2,MLX_FLOAT32);
+        if(p==4) RUN(mlx_vecdot(&y,a,bf,-1,s));
+        else RUN(mlx_vecdot(&y,bf,a,-1,s));
+        release(a); release(bf);
+    } else if(p>=7 && p<=10) {
+        mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+        if(p==7) RUN(mlx_flip(&y,a,s));
+        else if(p==8) RUN(mlx_flip_axis(&y,a,0,s));
+        else if(p==9) RUN(mlx_flip_axes(&y,a,(int[]){0,1},2,s));
+        else RUN(mlx_flip(&y,a,cpu_s));
+        release(a);
+    } else if(p==14) {
+        float *big=malloc(4096*2*sizeof(float));
+        for(int i=0;i<4096;i++) {
+            big[2*i]=(float)((i%17)-8)*0.25f;
+            big[2*i+1]=(float)(((i*3)%19)-9)*0.25f;
+        }
+        mlx_array a=mlx_array_new_data(big,(int[]){4096},1,MLX_COMPLEX64);
+        free(big);
+        RUN(mlx_sum(&y,a,false,s));
+        release(a);
+    } else {
+        mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+        if(p==11) RUN(mlx_sum(&y,a,false,s));
+        else if(p==12) RUN(mlx_sum_axis(&y,a,1,false,s));
+        else if(p==13) RUN(mlx_sum_axis(&y,a,0,true,s));
+        else RUN(mlx_sum(&y,a,false,cpu_s));
         release(a);
     }
 }

@@ -509,6 +509,60 @@ pub fn sdpaDims(qf: ArgFacts, kf: ArgFacts, vf: ArgFacts, of: ArgFacts) Error!Sd
     };
 }
 
+/// Shared validated 4D GQA SDPA dimensions allowing asymmetric value head dim
+/// (`Q [B, HQ, SQ, D]`, `K [B, HKV, SK, D]`, `V [B, HKV, SK, V_D]`, `O [B, HQ, SQ, V_D]`).
+pub const SdpaDimsAsym = struct {
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    V_D: u32,
+    q_elems: u64,
+    k_elems: u64,
+    v_elems: u64,
+    o_elems: u64,
+};
+
+/// Shared asymmetric SDPA shape validator (`Q [B, HQ, SQ, D]`, `K [B, HKV, SK, D]`,
+/// `V [B, HKV, SK, V_D]`, `O [B, HQ, SQ, V_D]`).
+pub fn sdpaDimsAsym(qf: ArgFacts, kf: ArgFacts, vf: ArgFacts, of: ArgFacts) Error!SdpaDimsAsym {
+    if (qf.ndim != 4 or kf.ndim != 4 or vf.ndim != 4 or of.ndim != 4) return Error.InvalidShape;
+
+    const B = try checkedDimU32(qf.shape[0]);
+    const HQ = try checkedDimU32(qf.shape[1]);
+    const SQ = try checkedDimU32(qf.shape[2]);
+    const D = try checkedPosDimU32(qf.shape[3]);
+    const HKV = try checkedPosDimU32(kf.shape[1]);
+    const SK = try checkedDimU32(kf.shape[2]);
+    const V_D = try checkedPosDimU32(vf.shape[3]);
+
+    if ((HQ % HKV) != 0) return Error.InvalidShape;
+    if (kf.shape[0] != qf.shape[0] or kf.shape[3] != qf.shape[3]) return Error.InvalidShape;
+    if (vf.shape[0] != kf.shape[0] or vf.shape[1] != kf.shape[1] or vf.shape[2] != kf.shape[2]) return Error.InvalidShape;
+    if (of.shape[0] != qf.shape[0] or of.shape[1] != qf.shape[1] or of.shape[2] != qf.shape[2] or of.shape[3] != vf.shape[3]) return Error.InvalidShape;
+
+    const q_elems = try checkedElemCount(qf);
+    const k_elems = try checkedElemCount(kf);
+    const v_elems = try checkedElemCount(vf);
+    const o_elems = try checkedElemCount(of);
+
+    return .{
+        .B = B,
+        .HQ = HQ,
+        .HKV = HKV,
+        .SQ = SQ,
+        .SK = SK,
+        .D = D,
+        .V_D = V_D,
+        .q_elems = q_elems,
+        .k_elems = k_elems,
+        .v_elems = v_elems,
+        .o_elems = o_elems,
+    };
+}
+
 /// True iff `f.byte_offset` is a multiple of `alignment` (`alignment > 0`).
 pub fn isByteOffsetAligned(f: ArgFacts, alignment: usize) bool {
     if (alignment == 0) return false;
@@ -855,7 +909,6 @@ pub fn validate(
 }
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
-
 
 fn makeFacts(
     dtype: DType,

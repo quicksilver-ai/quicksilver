@@ -156,6 +156,7 @@ comptime {
         checkSig("qs_mlx_fast_metal_kernel_set_write_mask", ext_h_c.qs_mlx_fast_metal_kernel_set_write_mask, c_abi.qs_mlx_fast_metal_kernel_set_write_mask),
         checkSig("qs_mlx_set_enable_tf32", ext_h_c.qs_mlx_set_enable_tf32, c_abi.qs_mlx_set_enable_tf32),
         checkSig("qs_mlx_get_enable_tf32", ext_h_c.qs_mlx_get_enable_tf32, c_abi.qs_mlx_get_enable_tf32),
+        checkSig("qs_mlx_quantized_matmul_global_scale", ext_h_c.qs_mlx_quantized_matmul_global_scale, c_abi.qs_mlx_quantized_matmul_global_scale),
         checkSig("qs_ext_arena_create", ext_h_c.qs_ext_arena_create, c_abi.qs_ext_arena_create),
         checkSig("qs_ext_arena_destroy", ext_h_c.qs_ext_arena_destroy, c_abi.qs_ext_arena_destroy),
         checkSig("qs_ext_arena_reset", ext_h_c.qs_ext_arena_reset, c_abi.qs_ext_arena_reset),
