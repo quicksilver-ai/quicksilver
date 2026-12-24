@@ -54,6 +54,10 @@ pub fn promote(a: ext.DType, b: ext.DType) ext.DType {
     return mlx.toQsDType(out) catch unreachable;
 }
 
+pub fn promoteMlx(a: mlx_dtype, b: mlx_dtype) mlx_dtype {
+    return table[@intCast(@intFromEnum(a))][@intCast(@intFromEnum(b))];
+}
+
 comptime {
     for (std.enums.values(ext.DType)) |a| for (std.enums.values(ext.DType)) |b| {
         const out = table[@intFromEnum(mlx.fromQsDType(a))][@intFromEnum(mlx.fromQsDType(b))];

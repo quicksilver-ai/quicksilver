@@ -961,6 +961,18 @@ const Walker = struct {
         if (action.restore_in_test) |prev| self.in_test = prev;
     }
 
+    fn isMethodCallToken(tree: *const Ast, tok: Ast.TokenIndex) bool {
+        const tag = tree.tokenTag(tok);
+        if (tag == .string_literal) {
+            var next = tok + 1;
+            if (next < tree.tokens.len and tree.tokenTag(next) == .comma) next += 1;
+            return next + 1 < tree.tokens.len and tree.tokenTag(next) == .r_paren and tree.tokenTag(next + 1) == .l_paren;
+        }
+        return tok > 0 and tok + 1 < tree.tokens.len and
+            tree.tokenTag(tok - 1) == .period and
+            tree.tokenTag(tok + 1) == .l_paren;
+    }
+
     fn evalNameRules(self: *Walker, pm_opt: ?*const ast.ParentMap) !void {
         if (!self.has_name_rule) return;
         var tokens = try ast.collectNameTokens(self.scratch, self.tree);
@@ -974,10 +986,18 @@ const Walker = struct {
                 if (!self.rowActiveHere(ri, in_test)) continue;
                 switch (row.rule) {
                     .names_only_in_owners => |spec| {
-                        if (spec.fn_decls_only and (nt.tok == 0 or self.tree.tokenTag(nt.tok - 1) != .keyword_fn)) {
-                            continue;
-                        }
-                        if (matchersMatch(spec.names, nt.name) and !matchersMatch(spec.exclude, nt.name)) {
+                        const hit_name = blk: {
+                            if (!spec.fn_decls_only or (nt.tok > 0 and self.tree.tokenTag(nt.tok - 1) == .keyword_fn)) {
+                                if (matchersMatch(spec.names, nt.name) and !matchersMatch(spec.exclude, nt.name)) {
+                                    break :blk true;
+                                }
+                            }
+                            if (spec.method_calls.len > 0 and listContains(spec.method_calls, nt.name) and isMethodCallToken(self.tree, nt.tok)) {
+                                break :blk true;
+                            }
+                            break :blk false;
+                        };
+                        if (hit_name) {
                             const msg = try std.fmt.allocPrint(self.allocator, "forbidden name '{s}' outside owner", .{nt.name});
                             defer self.allocator.free(msg);
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
@@ -2059,7 +2079,12 @@ const Walker = struct {
         const is_mlx_zig = std.mem.endsWith(u8, self.rel_path, "mlx_compat/mlx.zig");
         const is_api_zig = std.mem.endsWith(u8, self.rel_path, "mlx_compat/api.zig") or
             std.mem.endsWith(u8, self.rel_path, "mlx_compat/array_format.zig") or
-            std.mem.endsWith(u8, self.rel_path, "mlx_compat/dtype_rules.zig");
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/dtype_rules.zig") or
+            // Bodies of exports that `mlx.zig` forwards to; callers still enter through api.zig.
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/linalg.zig") or
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/ops_compositions.zig") or
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/random_ext.zig") or
+            std.mem.endsWith(u8, self.rel_path, "mlx_compat/stock_fft.zig");
         const in_mlx_compat = std.mem.startsWith(u8, self.rel_path, "src/mlx_compat/");
 
         // Collect all `c_int`-returning functions declared in `mlx.zig` by AST return type

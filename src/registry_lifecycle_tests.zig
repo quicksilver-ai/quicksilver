@@ -3539,6 +3539,8 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
         \\    strcpy(out, "applegpu_g17s");
         \\    return 13;
         \\}
+        \\static int m_cap_start(void* d, const char* path) { (void)d; (void)path; return 0; }
+        \\static void m_cap_stop(void* d) { (void)d; }
         \\static void m_res(void* s, void* b) { (void)s; (void)b; }
         \\static int m_set_bufs(void* e, void* const* b, const size_t* o, uint32_t s, uint32_t n) { (void)e; (void)b; (void)o; (void)s; (void)n; return 0; }
         \\static int m_kcomp_fc(void* d, uint8_t lg, const char* sr, size_t sl, const char* fn, int32_t mm, const QsBackendFnConstant* cs, uint32_t ncs, QsBackendCompiledKernel* o) { (void)d;(void)lg;(void)sr;(void)sl;(void)fn;(void)mm;(void)cs;(void)ncs;(void)o; return -1; }
@@ -3553,6 +3555,8 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
         \\    .device_init_default = m_dev_init,
         \\    .device_release = m_dev_rel,
         \\    .device_arch_name = m_arch_name,
+        \\    .capture_start = m_cap_start,
+        \\    .capture_stop = m_cap_stop,
         \\    .stream_create = s_out1,
         \\    .stream_release = s_rel,
         \\    .residency_add = m_res,

@@ -259,6 +259,10 @@ typedef struct QsBackendVTable {
     void (*device_release)(void* dev);
     // Optional (mandatory for QS_BACKEND_METAL): writes NUL-terminated architecture name, returns length or <0.
     int (*device_arch_name)(void* dev, char* out_buf, size_t cap);
+    // Optional (mandatory for QS_BACKEND_METAL): start/stop a GPU capture on `dev`.
+    // Empty or NULL `path` captures without an output URL; returns 0 on success, non-zero on error.
+    int (*capture_start)(void* dev, const char* path);
+    void (*capture_stop)(void* dev);
     int (*stream_create)(void* dev, void** out_stream);
     void (*stream_release)(void* stream);
 

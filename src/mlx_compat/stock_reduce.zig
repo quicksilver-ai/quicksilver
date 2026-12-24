@@ -13,7 +13,7 @@
 //!      `RowReduceArgs`, `ColReduceArgs`, `output_grid_for_col_reduce`,
 //!      `all_reduce_dispatch`, `row_reduce_general_dispatch`, `strided_reduce_general_dispatch`
 //!      (`mlx/backend/metal/reduce.cpp:20-965`)
-//! 2. Separate kernel-mapping & encoding step (`mapStockReduceUnit`, `encodeInitReduce`,
+//! 2. Separate kernel-mapping & encoding step (`encodeInitReduce`,
 //!    `encodeReduce`) that maps Stock's chosen kernel name to its vendored Metal unit and
 //!    validates every dispatch via `op_contract`.
 
@@ -664,18 +664,6 @@ pub fn formatKernelName(
     return buf[0..s.len :0];
 }
 
-// ---------------------------------------------------------------------------
-// Stage 2: Mapping Stock MLX's choice to vendored Quicksilver Metal units
-// ---------------------------------------------------------------------------
-
-pub fn mapStockReduceUnit(op: ReduceOp) metal_units.UnitId {
-    return switch (op) {
-        .sum, .prod => .kg_elem_mlx_reduce_sum_prod,
-        .min, .max => .kg_elem_mlx_reduce_minmax,
-        .and_, .or_ => .kg_elem_mlx_reduce_bool,
-    };
-}
-
 fn isValidKernelInDType(op: ReduceOp, in_dt: ext.DType) bool {
     return switch (op) {
         .sum, .prod, .min, .max => in_dt != .bool_,
@@ -971,7 +959,7 @@ fn encodeInitWithContract(
     const pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
         .msl,
-        metal_units.get(mapStockReduceUnit(op)).source,
+        metal_units.get(.kg_ops_mlx_all_reduce).source,
         kn,
         .mlx_stock,
         &.none,
@@ -1031,7 +1019,7 @@ fn encodePassWithContract(
     const pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
         .msl,
-        metal_units.get(mapStockReduceUnit(op)).source,
+        metal_units.get(.kg_ops_mlx_all_reduce).source,
         kn,
         .mlx_stock,
         &.none,

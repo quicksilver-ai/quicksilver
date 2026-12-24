@@ -2452,9 +2452,9 @@ test "gpu: op_contract stride-capable sliceUpdate and copyStrided accept strided
 
 // ============================================================================
 // #667 quickgroup-elem Slice 2 (#651): 18 previously untested movement kernels
-// (qs_where_{u8,u16,u64}, qs_arange_{bf16,f16,i32,u32}, qs_fill_{u8,u16},
+// (mlx_where {u8,u16,u64}, mlx_arange {bf16,f16,i32,u32}, qs_fill_{u8,u16},
 //  qs_pad_{u8,u64}, qs_elem_slice_update_{u8,u16,u32,u64},
-//  qs_dyn_slice_update_{u8,u16,u64})
+//  mlx_slice_update_dynamic {u8,u16,u32,u64})
 // ============================================================================
 
 fn elemSlice2EvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
@@ -2468,6 +2468,7 @@ fn elemSlice2EvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]c
         i32 => m.mlx_array_data_int32(arr),
         u32 => m.mlx_array_data_uint32(arr),
         u64 => m.mlx_array_data_uint64(arr),
+        f32 => m.mlx_array_data_float32(arr),
         else => @compileError("unsupported elemSlice2EvalAndRead type"),
     };
     try std.testing.expect(ptr != null);
@@ -2495,7 +2496,7 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
     const cond_bc_arr = try mlxLiteral(&case, "cond_bc", bool, .bool_, &.{ 3, 1, 5 }, &cond_bc, .default_inner_unit);
     const cond_ct_arr = try mlxLiteral(&case, "cond_ct", bool, .bool_, &.{15}, &cond_ct, .packed_no_contract);
 
-    // 1. qs_where_u8
+    // 1. mlx_where u8
     {
         var a_bc: [4 * 5]u8 = undefined;
         var b_bc: [3 * 4]u8 = undefined;
@@ -2526,7 +2527,7 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
         for (0..15) |i| try std.testing.expectEqual(if (cond_ct[i]) a_ct[i] else b_ct[i], got_ct[i]);
     }
 
-    // 2. qs_where_u16
+    // 2. mlx_where u16
     {
         var a_bc: [4 * 5]u16 = undefined;
         var b_bc: [3 * 4]u16 = undefined;
@@ -2545,7 +2546,7 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
         };
     }
 
-    // 3. qs_where_u64 (distinct upper and lower 32-bit halves)
+    // 3. mlx_where u64 (distinct upper and lower 32-bit halves)
     {
         var a_bc: [4 * 5]u64 = undefined;
         var b_bc: [3 * 4]u64 = undefined;
@@ -2615,7 +2616,7 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // 1. qs_arange_bf16: non-bf16-exact start/step so RNE differs from truncation on 3/14
+    // 1. mlx_arange bf16: non-bf16-exact start/step so RNE differs from truncation on 3/14
     //    elements, with exact quotient 14.0 so mlx_array_size == n kills floor+1 count bugs.
     //    Stock steps by bf16(start + step) - bf16(start), not by bf16(step). The reference rounds
     //    once from f32; on these inputs that equals stock's in-dtype kernel, and the arange.p6/p7
@@ -2638,7 +2639,7 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
         }
     }
 
-    // 2. qs_arange_f16: descending non-f16-exact step (10/13 differ from f16-via-bf16, 4/13 round up).
+    // 2. mlx_arange f16: descending non-f16-exact step (10/13 differ from f16-via-bf16, 4/13 round up).
     //    Stock steps by f16(start + step) - f16(start), not by f16(step). As in case 1, the
     //    reference rounds once from f32, which equals stock's kernel on these inputs.
     {
@@ -2659,7 +2660,7 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
         }
     }
 
-    // 3. qs_arange_i32: negative start and descending negative step (kills abs(start_i) mutant).
+    // 3. mlx_arange i32: negative start and descending negative step (kills abs(start_i) mutant).
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
@@ -2672,7 +2673,7 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
         }
     }
 
-    // 4. qs_arange_u32: > 2^31 start with non-unit step (kills float32-path precision loss and saturating signed cast).
+    // 4. mlx_arange u32: > 2^31 start with non-unit step (kills float32-path precision loss and saturating signed cast).
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
@@ -2871,7 +2872,7 @@ test "gpu: #667 qs_elem_slice2 elem_slice_update (u8, u16, u32, u64) stepped + t
     try case.finish();
 }
 
-test "gpu: #667 qs_elem_slice2 dyn_slice_update (u8, u16, u64) in-range, neg-wrap, clamp exact" {
+test "gpu: #667 #1369 dynamic slice & dynamic slice update (Stock MLX route, all widths, strided, broadcast, 4D)" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6672_0005 });
@@ -2881,8 +2882,8 @@ test "gpu: #667 qs_elem_slice2 dyn_slice_update (u8, u16, u64) in-range, neg-wra
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // 3D dst [2, 6, 7], upd [2, 2, 3] (transposed from [2, 3, 2] -> non-contiguous upd_strides),
-    // axes=[1, 2]. Exercises in-range [2, 3], negative wrap [-2, -4] -> [4, 3], and OOB clamp [-99, 99] -> [0, 4].
+    // 1. 3D dst [2, 6, 7], upd [2, 2, 3] (transposed from [2, 3, 2] -> non-contiguous upd_strides),
+    // axes=[1, 2], across u8/u16/u32/u64 + round-trip via mlx_slice_dynamic.
     const Helper = struct {
         fn run(case_ptr: *test_operands.Case, comptime T: type, dt: qs.DType, base_seed: u64, upd_seed: u64, stream: m.mlx_stream) !void {
             var dst_h: [2 * 6 * 7]T = undefined;
@@ -2904,25 +2905,31 @@ test "gpu: #667 qs_elem_slice2 dyn_slice_update (u8, u16, u64) in-range, neg-wra
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&upd_tr, upd_raw, &perm, 3, stream));
 
             const axes = [_]c_int{ 1, 2 };
-            const cases = [_]struct { starts: [2]i32, eff: [2]usize }{
-                .{ .starts = .{ 2, 3 }, .eff = .{ 2, 3 } },
-                .{ .starts = .{ -2, -4 }, .eff = .{ 4, 3 } },
-                .{ .starts = .{ -99, 99 }, .eff = .{ 0, 4 } },
-            };
-            for (cases) |tc| {
-                const st_arr = try mlxLiteral(case_ptr, "starts", i32, .int32, &.{2}, &tc.starts, .default_inner_unit);
+            const starts_list = [_][2]i32{ .{ 0, 0 }, .{ 2, 3 }, .{ 4, 4 } };
+            for (starts_list) |st| {
+                const st_arr = try mlxLiteral(case_ptr, "starts", i32, .int32, &.{2}, &st, .default_inner_unit);
 
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
                 try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_dynamic(&out, dst_arr, upd_tr, st_arr, &axes, 2, stream));
 
                 var ref = dst_h;
+                var sliced_ref: [2 * 2 * 3]T = undefined;
                 for (0..2) |b| for (0..2) |r| for (0..3) |c| {
-                    // upd_tr[b, r, c] == upd_h[b, c, r]
-                    ref[(b * 6 + (tc.eff[0] + r)) * 7 + (tc.eff[1] + c)] = upd_h[(b * 3 + c) * 2 + r];
+                    const uval = upd_h[(b * 3 + c) * 2 + r];
+                    ref[(b * 6 + (@as(usize, @intCast(st[0])) + r)) * 7 + (@as(usize, @intCast(st[1])) + c)] = uval;
+                    sliced_ref[(b * 2 + r) * 3 + c] = uval;
                 };
                 const got = try elemSlice2EvalAndRead(T, out, dst_h.len);
                 try std.testing.expectEqualSlices(T, &ref, got);
+
+                // Round-trip via mlx_slice_dynamic at the exact same dynamic start.
+                var sl = m.mlx_array_new();
+                defer _ = m.mlx_array_free(sl);
+                const sz = [_]c_int{ 2, 2, 3 };
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_dynamic(&sl, out, st_arr, &axes, 2, &sz, 3, stream));
+                const got_sl = try elemSlice2EvalAndRead(T, sl, sliced_ref.len);
+                try std.testing.expectEqualSlices(T, &sliced_ref, got_sl);
             }
         }
     };
@@ -2931,6 +2938,104 @@ test "gpu: #667 qs_elem_slice2 dyn_slice_update (u8, u16, u64) in-range, neg-wra
     try Helper.run(&case, u16, .uint16, 0x2100, 0xD400, s);
     try Helper.run(&case, u32, .uint32, 0x3000_0001, 0xE000_0005, s);
     try Helper.run(&case, u64, .uint64, 0x4000_0003, 0xF000_0007, s);
+
+    // 2. All 8 integer index dtypes in compute_dynamic_offset_<dtype> + non-contiguous start + transposed src/out.
+    {
+        var base_f32: [12]f32 = undefined;
+        for (&base_f32, 0..) |*v, i| v.* = @floatFromInt(i);
+        const x_arr = try mlxLiteral(&case, "x4x3", f32, .float32, &.{ 4, 3 }, &base_f32, .default_inner_unit);
+        const tr2 = [_]c_int{ 1, 0 };
+        var xt = m.mlx_array_new();
+        defer _ = m.mlx_array_free(xt);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&xt, x_arr, &tr2, 2, s)); // [3, 4], strides (1, 3)
+
+        const axes2 = [_]c_int{ 0, 1 };
+        const sz2 = [_]c_int{ 2, 2 };
+        const want_sl = [_]f32{ 7, 10, 8, 11 };
+
+        const st_i32_vals = [_]i32{ 1, 99, 2, 88 };
+        const st_base = try mlxLiteral(&case, "st_nc", i32, .int32, &.{4}, &st_i32_vals, .default_inner_unit);
+        inline for (.{
+            m.mlx_dtype.uint8,
+            m.mlx_dtype.uint16,
+            m.mlx_dtype.uint32,
+            m.mlx_dtype.uint64,
+            m.mlx_dtype.int8,
+            m.mlx_dtype.int16,
+            m.mlx_dtype.int32,
+            m.mlx_dtype.int64,
+        }) |idt| {
+            var st_full = m.mlx_array_new();
+            defer _ = m.mlx_array_free(st_full);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&st_full, st_base, idt, s));
+            var st_nc = m.mlx_array_new();
+            defer _ = m.mlx_array_free(st_nc);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&st_nc, st_full, &[_]c_int{0}, 1, &[_]c_int{4}, 1, &[_]c_int{2}, 1, s));
+
+            var sl = m.mlx_array_new();
+            defer _ = m.mlx_array_free(sl);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_dynamic(&sl, xt, st_nc, &axes2, 2, &sz2, 2, s));
+            const got_sl = try elemSlice2EvalAndRead(f32, sl, 4);
+            try std.testing.expectEqualSlices(f32, &want_sl, got_sl);
+        }
+
+        // Col-contiguous src in mlx_slice_update_dynamic preserves strides (1, 3) and updates the exact logical cells.
+        const u_vals = [_]f32{ 100, 101, 102, 103 };
+        const u_arr = try mlxLiteral(&case, "u2x2", f32, .float32, &.{ 2, 2 }, &u_vals, .default_inner_unit);
+        const st_i64 = [_]i64{ 1, 2 };
+        const st_arr = try mlxLiteral(&case, "st_i64", i64, .int64, &.{2}, &st_i64, .default_inner_unit);
+        var yt = m.mlx_array_new();
+        defer _ = m.mlx_array_free(yt);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_dynamic(&yt, xt, u_arr, st_arr, &axes2, 2, s));
+        var yt_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(yt_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&yt_c, yt, false, s));
+        const got_yt = try elemSlice2EvalAndRead(f32, yt_c, 12);
+        const want_yt = [_]f32{ 0, 3, 6, 9, 1, 4, 100, 101, 2, 5, 102, 103 };
+        try std.testing.expectEqualSlices(f32, &want_yt, got_yt);
+    }
+
+    // 3. 4D non-collapsible (ggn2_dynamic_copy) + broadcast scalar src (CopyType::Scalar) + fewer-dim broadcast upd.
+    {
+        var x4_h: [2 * 3 * 4 * 5]f32 = undefined;
+        for (&x4_h, 0..) |*v, i| v.* = @floatFromInt(i);
+        const x4 = try mlxLiteral(&case, "x4d", f32, .float32, &.{ 2, 3, 4, 5 }, &x4_h, .default_inner_unit);
+        const perm4 = [_]c_int{ 0, 2, 1, 3 };
+        var x4t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x4t);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&x4t, x4, &perm4, 4, s)); // [2, 4, 3, 5]
+
+        const st4_i32_h = [_]i32{ 1, 2, 1, 2 };
+        const st4_i32 = try mlxLiteral(&case, "st4", i32, .int32, &.{4}, &st4_i32_h, .default_inner_unit);
+        var st4 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(st4);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&st4, st4_i32, .int8, s));
+        const axes4 = [_]c_int{ 0, 1, 2, 3 };
+        const sz4 = [_]c_int{ 1, 2, 2, 2 };
+        var sl4 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sl4);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_dynamic(&sl4, x4t, st4, &axes4, 4, &sz4, 4, s));
+        const got_sl4 = try elemSlice2EvalAndRead(f32, sl4, 8);
+        const want_sl4 = [_]f32{ 92, 93, 112, 113, 97, 98, 117, 118 };
+        try std.testing.expectEqualSlices(f32, &want_sl4, got_sl4);
+
+        // Broadcast scalar src -> CopyType::Scalar into row-contiguous output, then update row 1 with 0D scalar update.
+        const five = [_]f32{5.0};
+        const sc5 = try mlxLiteral(&case, "sc5", f32, .float32, &.{}, &five, .default_inner_unit);
+        var bsrc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bsrc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&bsrc, sc5, &[_]c_int{ 2, 3 }, 2, s));
+        const nine = [_]f32{9.0};
+        const sc9 = try mlxLiteral(&case, "sc9", f32, .float32, &.{}, &nine, .default_inner_unit);
+        const st0d_h = [_]i32{1};
+        const st0d = try mlxLiteral(&case, "st0d", i32, .int32, &.{}, &st0d_h, .default_inner_unit);
+        var bout = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bout);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_dynamic(&bout, bsrc, sc9, st0d, &[_]c_int{-2}, 1, s));
+        const got_b = try elemSlice2EvalAndRead(f32, bout, 6);
+        try std.testing.expectEqualSlices(f32, &[_]f32{ 5, 5, 5, 9, 9, 9 }, got_b);
+    }
+
     try case.finish();
 }
 
@@ -2963,7 +3068,7 @@ test "gpu: #667 qs_elem_tail arange (i8, i16, i64, u8, u16, u64) positive/negati
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // 1. qs_arange_i8 (positive + negative step)
+    // 1. mlx_arange i8 (positive + negative step)
     {
         var a = m.mlx_array_new();
         var b = m.mlx_array_new();
@@ -2976,35 +3081,35 @@ test "gpu: #667 qs_elem_tail arange (i8, i16, i64, u8, u16, u64) positive/negati
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&b, 10.0, -8.0, -5.0, .int8, s));
         try std.testing.expectEqualSlices(i8, &.{ 10, 5, 0, -5 }, try elemTailRead(i8, b, 4));
     }
-    // 2. qs_arange_i16
+    // 2. mlx_arange i16
     {
         var a = m.mlx_array_new();
         defer _ = m.mlx_array_free(a);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&a, -1000.0, 1500.0, 500.0, .int16, s));
         try std.testing.expectEqualSlices(i16, &.{ -1000, -500, 0, 500, 1000 }, try elemTailRead(i16, a, 5));
     }
-    // 3. qs_arange_i64
+    // 3. mlx_arange i64
     {
         var a = m.mlx_array_new();
         defer _ = m.mlx_array_free(a);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&a, -1_000_000.0, 1_500_000.0, 500_000.0, .int64, s));
         try std.testing.expectEqualSlices(i64, &.{ -1_000_000, -500_000, 0, 500_000, 1_000_000 }, try elemTailRead(i64, a, 5));
     }
-    // 4. qs_arange_u8
+    // 4. mlx_arange u8
     {
         var a = m.mlx_array_new();
         defer _ = m.mlx_array_free(a);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&a, 5.0, 200.0, 39.0, .uint8, s));
         try std.testing.expectEqualSlices(u8, &.{ 5, 44, 83, 122, 161 }, try elemTailRead(u8, a, 5));
     }
-    // 5. qs_arange_u16
+    // 5. mlx_arange u16
     {
         var a = m.mlx_array_new();
         defer _ = m.mlx_array_free(a);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&a, 1000.0, 41000.0, 10000.0, .uint16, s));
         try std.testing.expectEqualSlices(u16, &.{ 1000, 11000, 21000, 31000 }, try elemTailRead(u16, a, 4));
     }
-    // 6. qs_arange_u64
+    // 6. mlx_arange u64
     {
         var a = m.mlx_array_new();
         defer _ = m.mlx_array_free(a);
@@ -3024,7 +3129,7 @@ test "gpu: #667 qs_elem_tail movement & tile (where_u32, pad_u32, tile_general_u
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // 1. qs_where_u32 (3-way broadcast [3,1,5] / [1,4,5] / [3,4,1] -> [3,4,5])
+    // 1. mlx_where u32 (3-way broadcast [3,1,5] / [1,4,5] / [3,4,1] -> [3,4,5])
     {
         var cond_h: [15]bool = undefined;
         for (&cond_h, 0..) |*v, i| v.* = ((i * 3 + 1) % 2) == 0;

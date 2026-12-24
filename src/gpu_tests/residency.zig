@@ -3582,7 +3582,7 @@ test "gpu: #1259 mlx_gather single-dispatch ReplayGraph/ActiveSession count" {
         try std.testing.expectEqual(@as(usize, 1), graph.cmdCount());
     }
 
-    // 2. Narrow int8 + int16 indices and transposed source/index: MUST each be 1 GPU dispatch.
+    // 2. int8 + int16 indices: stock casts to the common dtype first. Transposed source and index: 1 dispatch.
     const n8_host = [_]i8{ -1, 0, -4, 2 };
     const n16_host = [_]i16{ -2, 3, -6, 1 };
     const n_dims = [_]c_int{ 2, 2 };
@@ -3610,7 +3610,7 @@ test "gpu: #1259 mlx_gather single-dispatch ReplayGraph/ActiveSession count" {
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather(&out_rec, src, vec_narrow, &axes2, 2, &slice_narrow, 3, s));
         }
         rec_enc.end();
-        try std.testing.expectEqual(@as(usize, 1), graph.cmdCount());
+        try std.testing.expectEqual(@as(usize, 2), graph.cmdCount()); // the cast of int8 to int16, then the gather
     }
 
     var src_t = m.mlx_array_new();

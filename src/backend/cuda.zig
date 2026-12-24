@@ -474,7 +474,7 @@ fn noop(_: H) void {}
 
 pub const vtable: hal.VTable = .{
     .kind=.cuda,
-    .deviceInitDefault=init,.deviceRelease=deviceRelease,.deviceArchName=null,
+    .deviceInitDefault=init,.deviceRelease=deviceRelease,.deviceArchName=null,.captureStart=null,.captureStop=null,
     .streamCreate=streamCreate,.streamRelease=streamRelease,
     .residencyAdd=null,.residencyRemove=null,.residencyCommit=null,
     .bufferAlloc=bufferAlloc,.bufferWrapHostNoCopy=unsupportedWrap,

@@ -106,9 +106,10 @@ FORMS = {
     'var_empty': (0, (0, 0), (0, 1, 2, 3)), 'all_any_empty': (0, (0, 0), (0, 1, 2, 3)),
     'prod_all': (1, ANY, (0, 1)), 'prod_axis': (1, (2, 3), (0, 1, 2, 3)),
     'prod_axes': (1, (3, 3), tuple(range(8))), 'prod_empty': (0, (0, 0), 'dtype'),
-    'prod_special': (0, (2, 2), (0, 1)), 'stock_red': (1, (2, 4), tuple(range(12))),
+    'prod_special': (0, (2, 2), (0, 1)), 'stock_red': (1, (2, 4), tuple(range(15))),
     'reduce_new_refusals': (1, (3, 3), None),
     'slice_update_op': (2, (2, 2), tuple(range(24))),
+    'slice_update_op_tr': (2, (4, 4), tuple(range(8))),
     'slice_update_neg': (2, (2, 2), (0, 1)),
     'slice_update_op_special': (0, (2, 2), (0, 1, 2, 3)),
     'slice_update_op_nan_bits': (0, (2, 2), (0, 1, 2, 3)),
@@ -125,12 +126,28 @@ FORMS = {
     'cumprod_axis': (1, (2, 3), tuple(range(9))), 'cumprod': (1, ANY, tuple(range(5))),
     'cumprod_refusals': (1, (3, 3), None),
     'cumprod_near1': (1, (2, 3), (0, 1, 2)), 'cum_u64': (1, (2, 2), tuple(range(6))),
+    'hadamard': (1, ANY, tuple(range(7))), 'fftshift': (1, (2, 2), (0, 1, 2, 3, 10, 11, 12, 13)),
+    'fftfreq': (0, (1, 1), (0, 1, 2)), 'fft_hadamard_refusals': (1, (2, 2), None),
+    'fft_1369': (0, (1, 3), (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26)),
+    'conv': (2, (3, 5), 'int'), 'conv_refusals': (1, (4, 4), None),
+    'scan': (1, ANY, 'int'), 'scan_special': (1, (1, 1), (0, 1, 2, 3, 4)), 'scan_refusals': (1, (3, 3), None),
     'f64_binary': (2, (2, 2), tuple(range(7))), 'f64_binary_bcast': (2, (2, 2), None),
     'f64_binary_mixed': (2, (2, 2), (0, 1)), 'f64_binary_special': (0, (1, 1), (0, 1, 2)),
     'f64_negative': (1, (2, 2), None), 'f64_linspace': (0, (1, 1), (0, 1, 2)),
     'f64_zeros_like': (1, (2, 2), (0, 1, 2, 3)), 'f64_astype_from': (1, (2, 2), 'dtype'),
     'f64_astype_to': (1, (2, 2), None), 'f64_gpu_to_f64': (1, (2, 2), None),
-    'f64_views': (2, (2, 2), tuple(range(21))), 'f64_scalars': (0, (0, 0), None),
+    'f64_views': (2, (2, 2), tuple(range(28))), 'f64_scalars': (0, (0, 0), None),
+    'inf_preds': (1, (2, 2), (0, 1, 2, 3, 4, 5)),
+    'nan_to_num_op': (1, (2, 2), (0, 1, 2, 3)),
+    'diff_op': (1, (2, 3), tuple(range(8))),
+    'flip_op': (1, (1, 3), tuple(range(9))),
+    'median_op': (1, (1, 3), tuple(range(7))),
+    'matrix_transpose_op': (1, (2, 4), (0, 1)),
+    'atleast_op': (1, (1, 3), tuple(range(9))),
+    'tri_op': (0, (2, 2), (0, 8, 9, 10, 11, 12, 20, 30, 31)),
+    'diag_op': (1, (1, 2), (8, 9, 10, 11, 12, 30, 31, 32, 33)),
+    'diagonal_op': (1, (2, 3), tuple(range(7))),
+    'trace_op': (1, (2, 3), tuple(range(6))),
     'f64_load': (1, (2, 2), None),
     'f64_gpu_refusals': (1, (2, 2), None), 'f64_device_refusals': (1, (2, 2), None),
     'f64_full_pad': (1, (1, 1), (0, 1, 2)), 'f64_item_raw': (0, (0, 0), None),
@@ -140,12 +157,16 @@ FORMS = {
     'f64_power_layout': (2, (2, 3), tuple(range(7))), 'f64_tostring': (0, (0, 0), None),
     'thread_local_two_threads': (1, ANY, None), 'erfinv_grid': (0, (1, 1), None),
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
-    'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),
+    'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'metal_capture': (0, (0, 0), None), 'limits': (0, (0, 0), None),
     'error_handler': (1, ANY, None), 'compile_closure': (1, ANY, None), 'custom_kernel': (0, (1, 1), None), 'custom_kernel_exp': (1, (1, 1), None),
     'custom_bf16_precise_exp': (0, (1, 1), None), 'custom_bf16_math': (0, (1, 1), None),
     'compile_clear_cache_refusal': (0, (0, 0), None),
     'from_fp8': (1, ANY, None), 'clip': (1, ANY, None), 'array_equal': (2, ANY, None),
     'save_safetensors_suffix': (1, ANY, None),
+    'layout_strides': (1, (3, 3), tuple(range(9))), 'layout_sum': (1, (3, 3), tuple(range(9))),
+    'layout_value': (1, (3, 3), tuple(range(9))),
+    'save_npy': (1, ANY, (0, 1, 2)), 'save_npy_writer': (1, ANY, (0, 1, 2)), 'load_npy_reader': (1, ANY, (0, 1, 2)),
+    'safetensors_stream': (1, ANY, (0, 1, 2)), 'runtime_text': (0, (0, 0), None),
     'save_safetensors_empty_path': (1, ANY, None),
     'save_safetensors_header_key_order': (1, ANY, None),
     'save_safetensors_entry_field_order': (1, ANY, None),
@@ -158,6 +179,24 @@ FORMS = {
     'save_safetensors_empty_map': (0, (0, 0), None),
     'save_safetensors_error_handler_current': (1, ANY, None),
     'any_axes': (2, (2, 2), None), 'mean_axes': (1, (2, 2), None), 'where': (2, (2, 2), None),
+    'where_layout': (1, ANY, tuple(range(13)) + tuple(range(20, 33)) + tuple(range(40, 53))),
+    'where_strides': (1, ANY, tuple(range(13)) + tuple(range(20, 33)) + tuple(range(40, 53))),
+    'where_sum': (1, (2, 2), (0, 1)),
+    'where_edge': (0, (0, 0), (0, 1, 2)),
+    'arange_edge': (0, (0, 1), (0, 1, 2, 3)),
+    'logsumexp_layout': (1, (3, 3), tuple(range(8)) + tuple(range(10, 18)) + tuple(range(20, 28))),
+    'random_bits_key': (1, ANY, tuple(k*10 + w for k in range(3) for w in (1, 2, 4))),
+    'random_split_default': (1, ANY, (0, 1)), 'random_uniform_bounds': (1, (2, 2), (0, 1)),
+    'random_uniform_refusals': (0, (0, 0), None), 'random_randint_bounds': (1, ANY, tuple(range(5))),
+    'random_bernoulli': (1, (2, 2), tuple(range(5))), 'random_truncated_normal': (1, (2, 2), (0, 1)),
+    'random_gumbel': (1, ANY, None), 'random_laplace': (1, ANY, (0, 1, 2, 3)),
+    'random_permutation': (1, ANY, (0, 1, 2)),
+    'random_categorical_case': (2, ANY, tuple(range(6)) + tuple(range(10, 16))),
+    'searchsorted': (2, (1, 1), tuple(range(8)) + tuple(range(10, 18))),
+    'searchsorted_nan': (0, (1, 1), (0, 1)), 'searchsorted_refusals': (0, (0, 0), None),
+    'divmod': (2, ANY, tuple(k*20 + i for k in range(3) for i in range(11))),
+    'divmod_edge': (0, (0, 0), (0, 1, 2)), 'cross_entropy': (1, (0, 2), tuple(range(7))),
+    'cross_entropy_refusals': (0, (0, 0), None),
     'take': (2, (2, 2), None), 'take_axis': (2, (2, 2), None), 'take_along_axis': (2, (2, 2), None),
     'swapaxes': (1, (2, 2), None), 'transpose_axes': (1, (2, 2), None), 'expand_dims': (1, ANY, None),
     'expand_dims_axes': (1, (2, 3), (0, 1)), 'expand_dims_axes_strides': (1, (2, 3), (0, 1, 2)),
@@ -196,9 +235,13 @@ FORMS = {
     'bf16_edge_cast_i32': (0, (1, 1), None),
     'bf16_edge_binary': (0, (1, 1), (0, 2)),
     'bf16_edge_reduce': (0, (2, 2), (2, 3)),
-    'view': (1, ANY, None), 'pad': (1, (2, 2), None), 'argpartition_axis': (1, ANY, None),
+    'view': (1, ANY, None), 'pad': (1, (2, 2), None), 'argpartition_axis': (1, ANY, None), 'partition_axis': (1, ANY, None),
+    'partition_flat': (1, ANY, None), 'argpartition_flat': (1, ANY, None),
     'put_along_axis': (2, (2, 2), None), 'scatter_add_axis': (2, (2, 2), None),
     'slice_update_dynamic': (2, (2, 2), None),
+    'slice_dynamic': (1, (1, 4), tuple(range(10))),
+    'slice_update_dynamic_ext': (2, (1, 4), tuple(range(10))),
+    'slice_dynamic_refusals': (2, (2, 2), None),
     'random_bits_default': (1, ANY, (1, 2, 4)), 'random_split': (1, (1, 1), (0, 1)),
     'random_bits': (1, ANY, (1, 2, 4)), 'random_uniform': (1, ANY, None), 'random_normal': (1, ANY, None),
     'random_normal_affine': (1, ANY, None),
@@ -206,8 +249,21 @@ FORMS = {
     'random_normal_refusals': (1, (2, 2), None),
     'random_randint': (1, ANY, None), 'random_categorical': (2, (2, 2), None),
     'random_categorical_shape': (2, (2, 2), None), 'random_categorical_num_samples': (2, (2, 2), None),
-    'gather_mm': (2, (3, 3), None), 'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)),
-    'segmented_mm': (2, (2, 2), None), 'block_masked_mm': (2, (2, 2), 'int'), 'qqmm': (2, (2, 2), None),
+    'random_ext_1369': (2, (1, 2), tuple(range(8))),
+    'ops_misc_1369': (2, (1, 3), tuple(range(18))),
+    'windows_1369': (0, (0, 1), tuple(range(5))),
+    'tensor_ops_1369': (2, (2, 3), tuple(range(11))),
+    'unique_1369': (0, (2, 2), tuple(range(6))),
+    'linalg_cpu_1369': (0, (0, 2), tuple(range(45))),
+    'linalg_gpu_1369': (2, (1, 3), tuple(range(18))),
+    'linalg_refuse_1369': (1, (0, 0), (0,)),
+    'mvnormal_1369': (1, (0, 0), (0, 1)),
+    'stock_edges_1369': (0, (0, 0), tuple(range(16))),
+    'gather_mm': (2, (3, 3), None), 'gather_mm_ext': (2, (4, 4), tuple(range(10))),
+    'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)), 'gated_delta_stock': (4, (4, 4), 'int'),
+    'segmented_mm': (2, (2, 2), None), 'segmented_mm_ext': (2, (3, 3), tuple(range(6))),
+    'block_masked_mm': (2, (2, 2), 'int'), 'block_masked_mm_ext': (2, (4, 4), tuple(range(10))),
+    'qqmm': (2, (2, 2), None),
     'gather_qqmm': (2, (3, 3), None), 'gemv': (2, (2, 2), None),
     'matmul_mlx_nt': (2, (2, 2), (3, 7, 17, 37, 64, 128, 256, 4103)),
     'matmul_wide': (2, (3, 3), (37, 515, 4461, 65540)),
@@ -237,6 +293,8 @@ FORMS = {
     'rope_freqs': (1, (4, 4), (0, 1, 2)), 'rope_dynamic_freqs': (1, (4, 4), (0, 1, 2, 3)),
     'reduce_mlx_bf16': (0, (2, 3), (0, 1, 2, 3)),
     'stock_binary_1362': (2, (0, 4), tuple(range(18))),
+    'stock_indexing_1369': (2, (1, 4), tuple(range(16))),
+    'stock_indexing_refusals': (1, (2, 3), None),
     'softmax_last': (1, ANY, None), 'softmax_shifted': (1, (2, 4), (0, 1)),
     'softmax_multi': (1, (1, 4), (0, 1, 2, 3, 4, 5)),
     'sdpa': (3, (4, 4), None), 'sdpa_masked_sinks': (4, (4, 4), None),
@@ -244,7 +302,8 @@ FORMS = {
     'sdpa_prefill': (3, (4, 4), 'int'), 'sdpa_window': (3, (4, 4), 'int'),
     'sdpa_masked_vec': (4, (4, 4), (0, 1, 2, 3, 4)), 'sdpa_window_vec': (3, (4, 4), 'int'),
     'sdpa_sinks_gqa': (4, (4, 4), 'int'), 'sdpa_window_sinks': (4, (4, 4), 'int'),
-    'sdpa_prefill_masked': (4, (4, 4), 'int'), 'quantize': (1, (2, 2), (0, 1, 2)),
+    'sdpa_prefill_masked': (4, (4, 4), 'int'), 'sdpa_unfused_edge': (4, (4, 4), (0, 1)),
+    'quantize': (1, (2, 2), (0, 1, 2)),
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
     'gather_qmm_sorted': (2, (3, 3), tuple(range(16))),
     'gather_qmv': (2, (3, 3), tuple(range(13))),
@@ -281,10 +340,10 @@ FORMS.update({
     'quantize_b3g128': (1, (2, 2), (0, 1, 2)), 'qmm_b4g64': (2, (2, 2), QMM_N),
     'qlinear_b8g64': (3, (2, 2), (8,)), 'linear_bias': (3, (2, 2), (8,)),
     'gather_qmm_canary': (2, (3, 3), (128,)), 'gather_qmm_routes': (2, (3, 3), (1024, 2048)),
-    'sdpa_gqa8_causal': (3, (4, 4), (1, 4, 6, 12, 64, 512)),
+    'sdpa_gqa8_causal': (3, (4, 4), (1, 2, 4, 6, 12, 64, 512)),
     'sdpa_gqa4_causal': (3, (4, 4), (1, 12, 1024, 1025, 2048)),
     'sdpa_gqa1_causal': (3, (4, 4), (1025,)),
-    'sdpa_gqa8_nocausal': (3, (4, 4), (6, 12)),
+    'sdpa_gqa8_nocausal': (3, (4, 4), (4, 6, 12)),
     'sdpa_gqa8_masked': (4, (4, 4), (1, 6, 12)),
     'conv1d_dw_k4': (2, (3, 3), (1, 3)),
     'conv1d_spec': (2, (3, 3), tuple(range(14))),
@@ -331,7 +390,8 @@ def load_table(path=TABLE):
             fail(f'{rid}: no form {form} (generic, or f_{form} in parity.c)')
         if not all(DECIMAL.fullmatch(n) for n in seeds + dims) or any(int(s) > MAX_SEED for s in seeds):
             fail(f'{rid}: seeds and dims are decimal integers, seeds at most {MAX_SEED}')
-        if row['dtype'] != '-' and row['dtype'] not in BUILT or (row['dtype'] == '-') != (not dims):
+        built = BUILT + ['complex64'] if form == 'fft_1369' else BUILT  # make_fft_input builds complex64 itself
+        if row['dtype'] != '-' and row['dtype'] not in built or (row['dtype'] == '-') != (not dims):
             fail(f'{rid}: dtype is one of {BUILT}, and dtype and shape are both - or both set')
         if 0 in map(int, dims) or math.prod(map(int, dims)) > MAX_ELEMENTS:
             fail(f'{rid}: dims are positive, at most {MAX_ELEMENTS} elements')
@@ -572,14 +632,54 @@ smoke_ids = load_smoke(ids)
 load_host_dependent()
 
 
+def _extract_zig_fn_body(src, start):
+    """Extract the brace-balanced body of a Zig `pub fn` starting at `start` (skipping comments/strings)."""
+    i, n, depth, in_body = start, len(src), 0, False
+    while i < n:
+        c = src[i]
+        if c == '/' and i + 1 < n and src[i + 1] == '/':
+            nl = src.find('\n', i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if c == '\\' and i + 1 < n and src[i + 1] == '\\':
+            nl = src.find('\n', i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if c == '"' or c == "'":
+            q = c
+            i += 1
+            while i < n:
+                if src[i] == '\\':
+                    i += 2
+                    continue
+                if src[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == '{':
+            depth += 1
+            in_body = True
+        elif c == '}':
+            depth -= 1
+            if in_body and depth == 0:
+                return src[start:i + 1]
+        i += 1
+    return src[start:]
+
+
 def _mlx_zig_exported_bodies(mlx_zig_path=None):
     src = (Path(mlx_zig_path) if mlx_zig_path is not None else (root/'src/mlx_compat/mlx.zig')).read_text()
-    ms = list(re.finditer(r'pub fn (mlx_\w+)\(', src))
     bodies = {}
-    for i, m in enumerate(ms):
-        end = ms[i + 1].start() if i + 1 < len(ms) else len(src)
-        bodies[m.group(1)] = src[m.start():end]
+    for m in re.finditer(r'(?m)^pub fn (mlx_\w+)\(', src):
+        bodies[m.group(1)] = _extract_zig_fn_body(src, m.start())
     return bodies
+
+
+_F64_CREATOR_MARKERS = (
+    'allocHostF64Box(', 'allocHostF64BoxWithLayout(',
+    'mlx_array_new_double(', 'mlx_linspace_endpoint(',
+)
 
 
 _VIEW_MARKERS = (
@@ -590,14 +690,15 @@ _VIEW_MARKERS = (
 _COMPUTE_MARKERS = (
     'encode', 'ext.ops.', 'allocOutputBox', 'castBox', 'quantAdmit',
     'mlx_sort_', 'mlx_concatenate_', 'mlx_sum_', 'mlx_mean_', 'mlx_logsumexp',
-    'mlx_cumprod_', 'mlx_softmax_', 'mlx_take_', 'mlx_gather', 'mlx_maximum',
+    'mlx_cumprod_', 'mlx_cummin_', 'mlx_logcumsumexp_', 'mlx_softmax_', 'mlx_take_', 'mlx_gather', 'mlx_maximum',
     'mlx_minimum', 'mlx_fast_', 'mlx_random_', 'mlx_matmul', 'mlx_addmm',
     'mlx_topk', 'mlx_clip', 'mlx_median', 'mlx_repeat', 'mlx_tile',
     'mlx_scatter', 'mlx_put_along', 'mlx_where', 'mlx_block_masked',
     'mlx_quantized_matmul', 'mlx_dequantize', 'mlx_quantize', 'mlx_conv1d',
-    'mlx_segmented_mm', 'mlx_qqmm', 'mlx_cumsum', 'mlx_cummax', 'mlx_arg',
+    'mlx_segmented_mm', 'mlx_qqmm', 'mlx_cumsum', 'mlx_cummax', 'runScan(', 'mlx_arg',
     'mlx_multiply(', 'mlx_roll_axes(',
-    'LoadMapping',
+    'mlx_subtract(',
+    'LoadMapping', 'loadSafetensorsFrom', 'runStock', 'runArgReduce',
 )
 
 
@@ -654,6 +755,14 @@ def check_host_f64_ops(table_rows, tsv_path=None, mlx_zig_path=None, check_class
                         'mlx_array_strides', 'mlx_array_tostring', 'mlx_array_set_data', 'mlx_load'}
             or name.startswith('mlx_array_item_')
         }
+        required_creators = {
+            name for name in native
+            if any(k in bodies.get(name, '') for k in _F64_CREATOR_MARKERS)
+            or ('mlx_array_new_data(' in bodies.get(name, '') and '.float64' in bodies.get(name, ''))
+        }
+        missing_creators = sorted(required_creators - seen)
+        if missing_creators:
+            sys.exit(f'{tsv_path}: float64 creator ops missing from host_f64_ops.tsv: {missing_creators}')
         missing_class = sorted((required_views | required_meta_and_io) - seen)
         if missing_class:
             sys.exit(f'{tsv_path}: view/meta/io ops missing from host_f64_ops.tsv: {missing_class}')
@@ -973,11 +1082,13 @@ def selftest():
         # Negative checks for host_f64_ops.tsv parity & class-completeness cross-checks.
         real_f64_tsv = (root/'src/mlx_compat/host_f64_ops.tsv').read_text()
         dropped_moveaxis = '\n'.join(l for l in real_f64_tsv.splitlines() if not l.startswith('mlx_moveaxis\t')) + '\n'
+        dropped_zeros = '\n'.join(l for l in real_f64_tsv.splitlines() if not l.startswith('mlx_zeros\t')) + '\n'
         for label, body, expect in [
             ('uncovered f64 op', real_f64_tsv + 'mlx_exp\tunary\tf64\n', 'missing from CPU f64 parity rows'),
             ('uncovered data reader', real_f64_tsv + 'mlx_array_data_uint16\tdata\tf64\n', 'missing from CPU f64 parity rows'),
             ('exported op using host gate', real_f64_tsv + 'mlx_exp\tunary\thost\n', 'cannot use parity_gate=host'),
             ('missing view op', dropped_moveaxis, 'view/meta/io ops missing from host_f64_ops.tsv'),
+            ('missing creator op', dropped_zeros, 'float64 creator ops missing from host_f64_ops.tsv'),
         ]:
             fp = td/(label.replace(' ', '_') + '.tsv')
             fp.write_bytes(body.encode())

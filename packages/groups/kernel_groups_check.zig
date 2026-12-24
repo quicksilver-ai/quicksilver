@@ -1792,7 +1792,8 @@ fn parseMathModesCsv(a: std.mem.Allocator, csv: []const u8) ![][]u8 {
     while (it.next()) |tok| {
         if (!std.mem.eql(u8, tok, "fast") and
             !std.mem.eql(u8, tok, "precise") and
-            !std.mem.eql(u8, tok, "mlx_safe"))
+            !std.mem.eql(u8, tok, "mlx_safe") and
+            !std.mem.eql(u8, tok, "mlx_stock"))
         {
             return error.InvalidGeneratedManifest;
         }
