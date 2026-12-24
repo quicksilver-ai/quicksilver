@@ -560,14 +560,13 @@ jobs:
         run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.parity" --runner ci:ci.yml:macos-ci:parity --event "${{ github.event_name }}"
 
       # ---- Phase 3: macOS headless CPU unit tests & macOS Quickpack ----
-      - name: Headless unit tests (`test-macos`, `-Dprecompile-metal=false`, `QS_EAGER_V2=0` and `QS_EAGER_V2=1`)
+      - name: Headless unit tests (`test-macos`, `-Dprecompile-metal=false`)
         timeout-minutes: 20
         if: ${{ !cancelled() && steps.build-qpk.outcome == 'success' }}
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
         run: |
           zig build test-macos -Dprecompile-metal=false
-          QS_EAGER_V2=1 zig build qsenv-test qs-test registry-test eager-v2-toggle-test -Dprecompile-metal=false
 
       - name: Core headless read-only input verification tests (`verify-readonly-headless-test`, `-Dverify-readonly-inputs=true`, #1066)
         timeout-minutes: 15
@@ -830,10 +829,9 @@ jobs:
         run: |
           test "$(zig version)" = 0.17.1
           setarch "$(uname -m)" -R zig build registry-tsan-test -Dprecompile-metal=false
-          QS_EAGER_V2=1 setarch "$(uname -m)" -R zig build registry-tsan-test -Dprecompile-metal=false
           setarch "$(uname -m)" -R zig build slice-a-tsan-test -Dprecompile-metal=false
           setarch "$(uname -m)" -R zig build residency-tsan-test -Dprecompile-metal=false
-          QS_EAGER_V2=1 zig build residency-hold-test -Doptimize=ReleaseSafe -Dprecompile-metal=false
+          zig build residency-hold-test -Doptimize=ReleaseSafe -Dprecompile-metal=false
           setarch "$(uname -m)" -R zig build quickengine-tsan-test -Dprecompile-metal=false
           setarch "$(uname -m)" -R zig build quickserve quickserve-tsan-test quicktok-tsan-test quickserve-quicktok-test quickserve-quicktok-tsan-test -Dprecompile-metal=false
 

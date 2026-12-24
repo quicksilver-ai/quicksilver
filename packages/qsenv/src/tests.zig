@@ -121,7 +121,6 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
         const cfg = try qsenv.Config.initForImageFromLookup(img, EmptyLookup{}, EmptyLookup.lookup, &diag);
         try std.testing.expectEqual(qsenv.Config.defaults.get(.math_order), cfg.get(.math_order));
         try std.testing.expectEqual(qsenv.Config.defaults.get(.warm_pool_mb), cfg.get(.warm_pool_mb));
-        try std.testing.expectEqual(qsenv.Config.defaults.get(.eager_v2), cfg.get(.eager_v2));
         try std.testing.expectEqual(qsenv.Config.defaults.get(.trace_cuda), cfg.get(.trace_cuda));
         try std.testing.expectEqual(qsenv.Config.defaults.get(.unretained_cb), cfg.get(.unretained_cb));
         try std.testing.expectEqual(qsenv.Config.defaults.get(.strict_cow), cfg.get(.strict_cow));
@@ -164,7 +163,6 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
 
     // V2: bool_01 rows reject "true", " 1", "2".
     for ([_][]const u8{
-        "QS_EAGER_V2",
         "QS_TRACE_CUDA",
         "QUICKSILVER_UNRETAINED_CB",
         "QUICKSILVER_STRICT_COW",
@@ -193,7 +191,6 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     cl.set(.math_order, "mlx");
     cl.set(.warm_pool_mb, "128");
     cl.set(.trace_cuda, "1");
-    cl.set(.eager_v2, "1");
     cl.set(.unretained_cb, "1");
     cl.set(.strict_cow, "1");
     cl.set(.mlx_enable_tf32, "0");
@@ -205,7 +202,6 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     try std.testing.expectEqual(qsenv.MathOrder.mlx, cfg.get(.math_order));
     try std.testing.expectEqual(@as(u64, 128), cfg.get(.warm_pool_mb));
     try std.testing.expectEqual(true, cfg.get(.trace_cuda));
-    try std.testing.expectEqual(true, cfg.get(.eager_v2));
     try std.testing.expectEqual(true, cfg.get(.unretained_cb));
     try std.testing.expectEqual(true, cfg.get(.strict_cow));
     try std.testing.expectEqual(false, cfg.get(.mlx_enable_tf32));
@@ -233,15 +229,15 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
 
 test "qsenv.Config.withOverride returns an immutable copy without global mutable state" {
     const base = qsenv.Config.defaults;
-    try std.testing.expectEqual(false, base.get(.eager_v2));
+    try std.testing.expectEqual(false, base.get(.trace_cuda));
     try std.testing.expectEqual(qsenv.MathOrder.fast_lossless, base.get(.math_order));
     try std.testing.expectEqual(@as(u64, 64), base.get(.warm_pool_mb));
 
-    const updated = base.withOverride(.eager_v2, true).withOverride(.math_order, .mlx).withOverride(.warm_pool_mb, 256);
-    try std.testing.expectEqual(true, updated.get(.eager_v2));
+    const updated = base.withOverride(.trace_cuda, true).withOverride(.math_order, .mlx).withOverride(.warm_pool_mb, 256);
+    try std.testing.expectEqual(true, updated.get(.trace_cuda));
     try std.testing.expectEqual(qsenv.MathOrder.mlx, updated.get(.math_order));
     try std.testing.expectEqual(@as(u64, 256), updated.get(.warm_pool_mb));
-    try std.testing.expectEqual(false, base.get(.eager_v2));
+    try std.testing.expectEqual(false, base.get(.trace_cuda));
     try std.testing.expectEqual(qsenv.MathOrder.fast_lossless, base.get(.math_order));
     try std.testing.expectEqual(@as(u64, 64), base.get(.warm_pool_mb));
 }
@@ -250,7 +246,7 @@ test "qsenv.Config.initFromEnv resolves current process environment once" {
     var diag: qsenv.ParseDiagnostic = .{};
     const cfg = try qsenv.Config.initFromEnv(&diag);
     const cfg2 = try qsenv.Config.initFromEnv(&diag);
-    try std.testing.expectEqual(cfg.get(.eager_v2), cfg2.get(.eager_v2));
+    try std.testing.expectEqual(cfg.get(.trace_cuda), cfg2.get(.trace_cuda));
     try std.testing.expectEqual(cfg.get(.math_order), cfg2.get(.math_order));
     try std.testing.expectEqual(cfg.get(.warm_pool_mb), cfg2.get(.warm_pool_mb));
     try std.testing.expectEqualStrings("", diag.var_name);

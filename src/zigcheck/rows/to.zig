@@ -72,11 +72,11 @@ pub const rows = [_]Row{
                 .remover = "none: Metal residency refcount probe",
             },
             .{
-                .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" },
+                .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: T-P0-DEBUG-IMP (#481) primary stream uses lock-free encoder and cached IMP dispatch" },
                 .name = "allocBuffer",
                 .count = 1,
-                .reason = "low-level eager-v2 toggle probe",
-                .remover = "none: Metal eager-v2 probe",
+                .reason = "low-level Metal IMP dispatch probe",
+                .remover = "none: Metal IMP dispatch probe",
             },
             .{
                 .site = .{ .path = "src/gpu_tests/runtime.zig", .decl = "test:gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)" },

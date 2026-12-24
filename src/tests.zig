@@ -1388,11 +1388,11 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
         if (reg.SLOT_MAP.len != hal_slots) @compileError("SLOT_MAP must match hal.VTable slot count");
     }
 
-    // Single config-bits validator rejects every unknown bit and decodes EAGER_V2 cleanly.
-    try std.testing.expectEqual(false, try hal.backendConfigEagerV2(.{ .flags = 0 }));
-    try std.testing.expectEqual(true, try hal.backendConfigEagerV2(.{ .flags = hal.BACKEND_CONFIG_FLAG_EAGER_V2 }));
-    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.backendConfigEagerV2(.{ .flags = 1 << 1 }));
-    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.backendConfigEagerV2(.{ .flags = hal.BACKEND_CONFIG_FLAG_EAGER_V2 | (1 << 31) }));
+    // Single config-bits validator accepts flags == 0 and rejects every unknown/reserved bit.
+    try hal.validateBackendConfig(.{ .flags = 0 });
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.validateBackendConfig(.{ .flags = 1 << 0 }));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.validateBackendConfig(.{ .flags = 1 << 1 }));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, hal.validateBackendConfig(.{ .flags = 1 << 31 }));
 
     // T3 + T4: Recording C vtable observes every new slot and config flag through `makeDynamicVTable`,
     // and round-trips faithfully through `exportZigVTable`.
@@ -1455,7 +1455,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             const out_info = out_info_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             const out_dev = out_dev_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             dev_init_flags = cfg.flags;
-            if ((cfg.flags & ~reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            if (cfg.flags != 0) return reg.QS_BACKEND_INIT_ERR_CONFIG;
             out_info.backend = @backingInt(qs.BackendKind.metal);
             if (cfg.metal_language_version >= ((4 << 16) | 1)) {
                 out_info.os_at_least_macos_27 = 1;
@@ -1593,10 +1593,10 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     // 1. Config flags + unknown bit refusal through C trampoline.
     var info: qs.DeviceInfo = .{};
-    const dev_raw = try vt.deviceInitDefault(.{ .flags = hal.BACKEND_CONFIG_FLAG_EAGER_V2 }, &info);
+    const dev_raw = try vt.deviceInitDefault(.{ .flags = 0 }, &info);
     try std.testing.expectEqual(@as(usize, 0x1010), @intFromPtr(dev_raw));
     try std.testing.expectEqual(@as(usize, 1), Rec.dev_init_calls);
-    try std.testing.expectEqual(hal.BACKEND_CONFIG_FLAG_EAGER_V2, Rec.dev_init_flags);
+    try std.testing.expectEqual(@as(u32, 0), Rec.dev_init_flags);
     try std.testing.expectError(qs.Error.InvalidEnvValue, vt.deviceInitDefault(.{ .flags = 1 << 5 }, &info));
 
     // 2. All 8 new/forwarded slots observed through `makeDynamicVTable`.
@@ -6426,7 +6426,7 @@ test "#505: mlx.checkBinaryOpDType refuses bitwise and shift ops on float dtypes
     }
 }
 
-test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while sticky tgmem reset stays always-on" {
+test "P0a (#481): Encoder PSO dedup, lock-free live checks, and sticky tgmem reset are always-on" {
     const Hooks = struct {
         var fake_cb: u8 = 0;
         var fake_enc: u8 = 0;
@@ -6498,7 +6498,6 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     defer qs.device_facts.deinitForTest(facts_p0a);
     var init_dev = try qs.Device.initForTest(&vt, facts_p0a);
     defer init_dev.deinit();
-    const eager_v2 = init_dev.env.eager_v2;
     var pso_a_raw: u8 = 0;
     var pso_b_raw: u8 = 0;
     var stream_raw: u8 = 0;
@@ -6506,23 +6505,19 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&stream_raw) };
 
-    // Exercises the active process `QS_EAGER_V2` mode (`=0` baseline vs `=1` eager) in `quicksilver-test`;
-    // both modes + write-once conflict refusal are also tested in isolated fresh processes (`T-TOGGLE-1`).
     Hooks.reset();
-    qs.encoder.resetVerifyLiveStatsForTest();
     var cb = try qs.CommandBuffer.begin(stream, false);
     defer cb.release();
     const tt = qs.op_contract.mintTestTicket();
     {
         var enc = try cb.beginCompute();
         defer enc.end();
-        try std.testing.expectEqual(eager_v2, qs.device.isEagerV2Enabled());
         try std.testing.expectError(qs.Error.FunctionNotFound, enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
         try std.testing.expectError(qs.Error.BufferSlotOverflow, enc.setThreadgroupMemory(256, qs.types.MAX_METAL_BUFFERS));
 
         try enc.bindPipeline(tt, pso_a);
-        try enc.bindPipeline(tt, pso_a); // deduped when eager_v2=1, re-emitted when eager_v2=0
-        try std.testing.expectEqual(@as(usize, if (eager_v2) 1 else 2), Hooks.pso_calls);
+        try enc.bindPipeline(tt, pso_a); // consecutive identical PSO bind is deduplicated
+        try std.testing.expectEqual(@as(usize, 1), Hooks.pso_calls);
 
         // Dispatch 1 binds 16 KiB dynamic tgmem at index 0.
         try enc.setThreadgroupMemory(16384, 0);
@@ -6535,7 +6530,7 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
 
         // Switching to pso_b always resets stale slot 0 back to 0.
         try enc.bindPipeline(tt, pso_b);
-        try std.testing.expectEqual(@as(usize, if (eager_v2) 2 else 3), Hooks.pso_calls);
+        try std.testing.expectEqual(@as(usize, 2), Hooks.pso_calls);
         try std.testing.expectEqual(@as(usize, 1), Hooks.tgmem_zeros);
         try std.testing.expectEqual(@as(usize, 0), Hooks.last_tgmem_len);
         try std.testing.expectEqual(@as(u32, 0), Hooks.last_tgmem_idx);
@@ -6546,7 +6541,7 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         try enc.setThreadgroupMemory(4096, 2);
         try enc.bindPipeline(tt, pso_a);
-        try std.testing.expectEqual(@as(usize, if (eager_v2) 3 else 4), Hooks.pso_calls);
+        try std.testing.expectEqual(@as(usize, 3), Hooks.pso_calls);
         try std.testing.expectEqual(@as(usize, 2), Hooks.tgmem_zeros);
         try std.testing.expectEqual(@as(u32, 1), Hooks.last_tgmem_idx);
     }
@@ -6556,27 +6551,18 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
         var enc2 = try cb.beginCompute();
         defer enc2.end();
         try enc2.bindPipeline(tt, pso_a);
-        try std.testing.expectEqual(@as(usize, if (eager_v2) 4 else 5), Hooks.pso_calls);
+        try std.testing.expectEqual(@as(usize, 4), Hooks.pso_calls);
         try enc2.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
-    }
-
-    const vstats = qs.encoder.verifyLiveStatsForTest();
-    if (eager_v2) {
-        try std.testing.expect(vstats.fast_hits > 0);
-        try std.testing.expectEqual(@as(u64, 0), vstats.locked_hits);
-    } else {
-        try std.testing.expectEqual(@as(u64, 0), vstats.fast_hits);
-        try std.testing.expect(vstats.locked_hits > 0);
     }
 }
 
-test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EAGER_V2" {
+test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_TRACE_CUDA" {
     const CountingLookup = struct {
         val: ?[]const u8,
         calls: usize = 0,
 
         fn lookup(self: *@This(), name: [:0]const u8) ?[]const u8 {
-            if (std.mem.eql(u8, name, qs.config.envName(.eager_v2))) {
+            if (std.mem.eql(u8, name, qs.config.envName(.trace_cuda))) {
                 self.calls += 1;
                 return self.val;
             }
@@ -6589,20 +6575,20 @@ test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EA
     var ok_memo: qs.config.Memo = .{};
     const cfg1 = try ok_memo.loadFromLookup(&ok_lookup, CountingLookup.lookup);
     const cfg2 = try ok_memo.loadFromLookup(&ok_lookup, CountingLookup.lookup);
-    try std.testing.expectEqual(true, cfg1.get(.eager_v2));
-    try std.testing.expectEqual(true, cfg2.get(.eager_v2));
+    try std.testing.expectEqual(true, cfg1.get(.trace_cuda));
+    try std.testing.expectEqual(true, cfg2.get(.trace_cuda));
     try std.testing.expectEqual(@as(usize, 1), ok_lookup.calls);
     try std.testing.expectEqualStrings("", ok_memo.lastError());
 
     // 2. Malformed value fails closed with InvalidEnvValue, caches sticky error with 0 retries,
-    //    and names both QS_EAGER_V2 and accepted values ("0", "1").
+    //    and names both QS_TRACE_CUDA and accepted values ("0", "1").
     var bad_lookup: CountingLookup = .{ .val = "ture" };
     var bad_memo: qs.config.Memo = .{};
     try std.testing.expectError(qs.Error.InvalidEnvValue, bad_memo.loadFromLookup(&bad_lookup, CountingLookup.lookup));
     try std.testing.expectError(qs.Error.InvalidEnvValue, bad_memo.loadFromLookup(&bad_lookup, CountingLookup.lookup));
     try std.testing.expectEqual(@as(usize, 1), bad_lookup.calls);
     const diag = bad_memo.lastError();
-    try std.testing.expect(std.mem.indexOf(u8, diag, qs.config.envName(.eager_v2)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, qs.config.envName(.trace_cuda)) != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "ture") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"0\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"1\"") != null);

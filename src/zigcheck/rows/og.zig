@@ -125,29 +125,7 @@ pub const rows = [_]Row{
             .{ .path = "src/residency_hold_tests.zig" },
             .{ .path = "src/slice_a_epoch_tests.zig" },
         },
-        .allow = &.{
-            .{
-                .site = .{ .path = "src/eager_v2_toggle_test.zig", .decl = "MockHooks.cmdCommitAsync" },
-                .name = "cmdCommitAsync",
-                .count = 1,
-                .reason = "test mock vtable helper outside test block in test suite file",
-                .remover = "none: test-only mock helper",
-            },
-            .{
-                .site = .{ .path = "src/eager_v2_toggle_test.zig", .decl = "makeMockVTable" },
-                .name = "cmdCommitAsync",
-                .count = 2,
-                .reason = "test mock vtable helper outside test block in test suite file",
-                .remover = "none: test-only mock helper",
-            },
-            .{
-                .site = .{ .path = "src/eager_v2_toggle_test.zig", .decl = "makeMockVTable" },
-                .name = "cmdCommitAndWait",
-                .count = 1,
-                .reason = "test mock vtable helper outside test block in test suite file",
-                .remover = "none: test-only mock helper",
-            },
-        },
+        .allow = &.{},
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{
             .names = &.{

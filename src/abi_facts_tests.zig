@@ -655,12 +655,9 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
             @compileError("NUM_KINDS must equal BackendKind variant count");
         }
 
-        // ABI version, config flag, and command-status constants.
+        // ABI version and command-status constants.
         if (reg.QS_BACKEND_ABI_VERSION != c_backend.QS_BACKEND_ABI_VERSION) {
             @compileError("QS_BACKEND_ABI_VERSION mismatch between registry.zig and quicksilver_backend.h");
-        }
-        if (reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2 != c_backend.QS_BACKEND_CONFIG_FLAG_EAGER_V2) {
-            @compileError("QS_BACKEND_CONFIG_FLAG_EAGER_V2 mismatch");
         }
         if (hal.CMD_STATUS_NOT_TERMINAL != c_backend.QS_BACKEND_CMD_STATUS_NOT_TERMINAL) {
             @compileError("QS_BACKEND_CMD_STATUS_NOT_TERMINAL mismatch between backend.zig and quicksilver_backend.h");

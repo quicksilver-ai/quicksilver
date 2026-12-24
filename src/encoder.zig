@@ -298,7 +298,6 @@ fn onCmdBufCompletedTrampoline(ctx_raw: ?*anyopaque, status: c_int) callconv(.c)
 const CmdState = struct {
     phase: Phase = .recording,
     active_enc: Handle = Handle.invalid,
-    pipeline_set: bool = false,
     hold_ctx: *HoldContext = undefined,
     holds: HoldList = .{},
     user_completed_fn: ?hal.CmdCompletedFn = null,
@@ -355,37 +354,6 @@ const EncState = struct {
 
 var g_cmd_states: SlotTable(CmdState) = .{};
 var g_enc_states: SlotTable(EncState) = .{};
-
-pub const VerifyLiveStats = struct {
-    fast_hits: u64 = 0,
-    locked_hits: u64 = 0,
-};
-
-const TestVerifyStats = struct {
-    fast_hits: std.atomic.Value(u64) = .init(0),
-    locked_hits: std.atomic.Value(u64) = .init(0),
-};
-
-// Compiled ONLY in test binaries (`builtin.is_test`); zero bytes/symbols in library/CLI builds.
-var g_test_verify_stats: if (builtin.is_test) TestVerifyStats else void = if (builtin.is_test) .{} else {};
-
-pub fn resetVerifyLiveStatsForTest() void {
-    comptime {
-        if (!builtin.is_test) @compileError("resetVerifyLiveStatsForTest is test-only");
-    }
-    g_test_verify_stats.fast_hits.store(0, .release);
-    g_test_verify_stats.locked_hits.store(0, .release);
-}
-
-pub fn verifyLiveStatsForTest() VerifyLiveStats {
-    comptime {
-        if (!builtin.is_test) @compileError("verifyLiveStatsForTest is test-only");
-    }
-    return .{
-        .fast_hits = g_test_verify_stats.fast_hits.load(.acquire),
-        .locked_hits = g_test_verify_stats.locked_hits.load(.acquire),
-    };
-}
 
 pub fn cmdStatesLiveCountForTest() usize {
     comptime {
@@ -618,7 +586,6 @@ pub const CommandBuffer = struct {
         if (st.phase != .recording) return .busy;
         st.phase = .encoding;
         st.active_enc = Handle.invalid;
-        st.pipeline_set = false;
         if (comptime VERIFY_READONLY_INPUTS) {
             st.verify_concurrent = concurrent;
             if (st.verify_isolated) return .isolated_verify;
@@ -634,7 +601,6 @@ pub const CommandBuffer = struct {
     fn rollbackBeginEncoding(st: *CmdState, _: void) void {
         st.phase = .recording;
         st.active_enc = Handle.invalid;
-        st.pipeline_set = false;
     }
 
     fn beginComputeImpl(self: CommandBuffer, concurrent: bool) Error!Encoder {
@@ -667,7 +633,7 @@ pub const CommandBuffer = struct {
             .raw = enc,
             .handle = self.handle,
             .enc_handle = eh,
-            .cmd_holds = if (device.isEagerV2Enabled() and !DEBUG_VERIFY_HOLDS) holds_ptr else null,
+            .cmd_holds = if (!DEBUG_VERIFY_HOLDS) holds_ptr else null,
         };
     }
 
@@ -925,8 +891,8 @@ pub const Encoder = struct {
     bound_inline_mask: u32 = 0,
     bound_tgmem_mask: u32 = 0,
     dispatch_tgmem_mask: u32 = 0,
-    /// Direct-mapped repeat-bind cache + cached `CmdState.holds` pointer (populated only when
-    /// `QS_EAGER_V2=1` and `!DEBUG_VERIFY_HOLDS`, cleared on `end()`; `SlotTable` slabs never move).
+    /// Direct-mapped repeat-bind cache + cached `CmdState.holds` pointer (populated when
+    /// `!DEBUG_VERIFY_HOLDS`, cleared on `end()`; `SlotTable` slabs never move).
     cmd_holds: ?*HoldList = null,
     seen_holds: [16]?*Hold = @splat(null),
 
@@ -938,20 +904,7 @@ pub const Encoder = struct {
     staged_tgmem_idx: u32 = 0,
     staged_slots: [types.MAX_METAL_BUFFERS]StagedSlot = @splat(.{}),
 
-    const LiveCheck = enum {
-        active_with_pipe,
-        active_no_pipe,
-        wrong_state,
-    };
-
-    fn checkActiveLocked(st: *CmdState, eh: Handle) LiveCheck {
-        if (st.phase != .encoding or !st.active_enc.eql(eh)) return .wrong_state;
-        return if (st.pipeline_set) .active_with_pipe else .active_no_pipe;
-    }
-
-    fn markPipelineLocked(st: *CmdState, eh: Handle) bool {
-        if (st.phase != .encoding or !st.active_enc.eql(eh)) return false;
-        st.pipeline_set = true;
+    fn cmdStatePresentLocked(_: *CmdState, _: void) bool {
         return true;
     }
 
@@ -966,33 +919,17 @@ pub const Encoder = struct {
             if (self.recorder != null) return;
             return Error.EncoderBeginFailed;
         }
-        if (device.isEagerV2Enabled()) {
-            // Lock-free fast path (QS_EAGER_V2=1): `EncState` is acquired only in `beginComputeImpl`
-            // and retired ONLY on the caller thread (`Encoder.end` / `CommandBuffer.release`), with
-            // release/acquire publication on `SlotTable.meta`. Zero spinlock acquisitions on live binds.
-            if (comptime builtin.is_test) {
-                _ = g_test_verify_stats.fast_hits.fetchAdd(1, .monotonic);
-            }
-            if (g_enc_states.resolve(self.enc_handle)) |es| {
-                if (require_pipeline and !es.pipeline_set.load(.acquire)) return Error.FunctionNotFound;
-                return;
-            }
-            const res = g_cmd_states.withLocked(self.handle, self.enc_handle, checkActiveLocked) orelse return Error.UnsupportedOperation;
-            return switch (res) {
-                .wrong_state, .active_no_pipe, .active_with_pipe => Error.EncoderBeginFailed,
-            };
+        // Lock-free validation: `EncState` is acquired only in `beginComputeImpl` and retired ONLY
+        // on the caller thread (`Encoder.end` / `CommandBuffer.release`), with release/acquire
+        // publication on `SlotTable.meta`. Zero spinlock acquisitions on live binds.
+        if (g_enc_states.resolve(self.enc_handle)) |es| {
+            if (require_pipeline and !es.pipeline_set.load(.acquire)) return Error.FunctionNotFound;
+            return;
         }
-        // Baseline path (QS_EAGER_V2=0): locked SlotTable validation identical to `origin/main`
-        // (zero `g_enc_states.resolve`, zero atomics).
-        if (comptime builtin.is_test) {
-            _ = g_test_verify_stats.locked_hits.fetchAdd(1, .monotonic);
+        if (g_cmd_states.withLocked(self.handle, {}, cmdStatePresentLocked) == null) {
+            return Error.UnsupportedOperation;
         }
-        const res = g_cmd_states.withLocked(self.handle, self.enc_handle, checkActiveLocked) orelse return Error.UnsupportedOperation;
-        switch (res) {
-            .wrong_state => return Error.EncoderBeginFailed,
-            .active_no_pipe => if (require_pipeline) return Error.FunctionNotFound,
-            .active_with_pipe => {},
-        }
+        return Error.EncoderBeginFailed;
     }
 
     fn resetStaleTgmem(self: *Encoder, raw: *anyopaque) void {
@@ -1058,25 +995,14 @@ pub const Encoder = struct {
     pub fn setPipeline(self: *Encoder, pso: Pipeline) void {
         if (self.raw) |raw| {
             const switched = self.last_pso_raw != pso.raw;
-            if (device.isEagerV2Enabled()) {
-                const es = g_enc_states.resolve(self.enc_handle) orelse return;
-                if (switched) {
-                    // Always-on crash fix: clear stale dynamic tgmem slots on PSO switch.
-                    self.resetStaleTgmem(raw);
-                    self.vt.encSetKernel(raw, pso.raw);
-                    self.last_pso_raw = pso.raw;
-                }
-                es.pipeline_set.store(true, .release);
-            } else {
-                const ok = g_cmd_states.withLocked(self.handle, self.enc_handle, markPipelineLocked) orelse return;
-                if (!ok) return;
-                if (switched) {
-                    // Always-on crash fix: clear stale dynamic tgmem slots on PSO switch.
-                    self.resetStaleTgmem(raw);
-                }
+            const es = g_enc_states.resolve(self.enc_handle) orelse return;
+            if (switched) {
+                // Always-on crash fix: clear stale dynamic tgmem slots on PSO switch.
+                self.resetStaleTgmem(raw);
                 self.vt.encSetKernel(raw, pso.raw);
                 self.last_pso_raw = pso.raw;
             }
+            es.pipeline_set.store(true, .release);
         } else if (self.recorder == null) {
             return;
         }
@@ -1155,26 +1081,16 @@ pub const Encoder = struct {
     pub fn addHold(self: *const Encoder, h: *Hold) Error!void {
         if (self.raw == null) return;
         const AddCtx = struct { h: *Hold, buf: ?*anyopaque, graph: bool };
-        if (device.isEagerV2Enabled()) {
-            const st = g_cmd_states.resolve(self.handle) orelse return Error.UnsupportedOperation;
-            return CommandBuffer.addHoldLocked(st, AddCtx{ .h = h, .buf = null, .graph = false });
-        }
-        const res = g_cmd_states.withLocked(self.handle, AddCtx{ .h = h, .buf = null, .graph = false }, CommandBuffer.addHoldLocked) orelse
-            return Error.UnsupportedOperation;
-        return res;
+        const st = g_cmd_states.resolve(self.handle) orelse return Error.UnsupportedOperation;
+        return CommandBuffer.addHoldLocked(st, AddCtx{ .h = h, .buf = null, .graph = false });
     }
 
     /// Attach a resource `Hold` associated with a specific backend buffer handle (for `verify_graph`).
     pub fn addHoldForBuf(self: *const Encoder, h: *Hold, buf_raw: ?*anyopaque) Error!void {
         if (self.raw == null) return;
         const AddCtx = struct { h: *Hold, buf: ?*anyopaque, graph: bool };
-        if (device.isEagerV2Enabled()) {
-            const st = g_cmd_states.resolve(self.handle) orelse return Error.UnsupportedOperation;
-            return CommandBuffer.addHoldLocked(st, AddCtx{ .h = h, .buf = buf_raw, .graph = false });
-        }
-        const res = g_cmd_states.withLocked(self.handle, AddCtx{ .h = h, .buf = buf_raw, .graph = false }, CommandBuffer.addHoldLocked) orelse
-            return Error.UnsupportedOperation;
-        return res;
+        const st = g_cmd_states.resolve(self.handle) orelse return Error.UnsupportedOperation;
+        return CommandBuffer.addHoldLocked(st, AddCtx{ .h = h, .buf = buf_raw, .graph = false });
     }
 
     /// Attach a graph-level `Hold` covering static `.buffer` bindings encoded by `ReplayGraph.replay*`.
@@ -1451,7 +1367,6 @@ pub const Encoder = struct {
         const q = st.verify_queue_raw orelse return null;
         const cb = st.verify_cb_raw orelse return null;
         st.verify_cb_raw = null;
-        st.pipeline_set = false;
         return .{ .queue_raw = q, .cb_raw = cb, .hold_ctx = st.hold_ctx };
     }
 
@@ -1468,7 +1383,6 @@ pub const Encoder = struct {
     fn installVerifyCbLocked(st: *CmdState, next_cb: *anyopaque) void {
         if (comptime !VERIFY_READONLY_INPUTS) return;
         st.verify_cb_raw = next_cb;
-        st.pipeline_set = false;
     }
 
     fn installVerifyEncLocked(es: *EncState, next_enc: *anyopaque) void {
@@ -1589,7 +1503,6 @@ pub const Encoder = struct {
         if (st.phase != .encoding or !st.active_enc.eql(eh)) return false;
         st.phase = .recording;
         st.active_enc = Handle.invalid;
-        st.pipeline_set = false;
         return true;
     }
 

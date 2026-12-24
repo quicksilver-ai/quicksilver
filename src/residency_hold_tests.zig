@@ -3508,7 +3508,7 @@ test "residency rev3.0 B1 stress (TSan): foreign CB single-RMW release races Mem
     }
 }
 
-// ── Test 42 (Fast-path & mutant regression suite: kills mutants 1..6 under Debug and ReleaseSafe QS_EAGER_V2=1) ──
+// ── Test 42 (Fast-path & mutant regression suite: kills mutants 1..6 under Debug and ReleaseSafe) ──
 
 test "residency rev3.0 fast paths: foreign raise, deferred drop_epoch, depth cap, seen_holds collision, bloom dedup, foreign notify" {
     // 1. Kills mutant 1 (foreign CB bind skipping foreign_holds raise on fast path).
@@ -3601,7 +3601,7 @@ test "residency rev3.0 fast paths: foreign raise, deferred drop_epoch, depth cap
         }
     }
 
-    // 4. Kills mutant 4 (`seen_holds[slot] != null` false hit on hash collision; exercised in ReleaseSafe QS_EAGER_V2=1).
+    // 4. Kills mutant 4 (`seen_holds[slot] != null` false hit on hash collision; exercised in ReleaseSafe).
     {
         FakeBackend.reset();
         const hc = try createFakeHc();

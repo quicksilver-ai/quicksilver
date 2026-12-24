@@ -34,9 +34,8 @@ extern "C" {
 #define QS_BACKEND_ABI_VERSION 8u
 
 // Configuration flags passed to `device_init_default`.
-// Unknown/reserved bits MUST be refused with `QS_BACKEND_INIT_ERR_CONFIG`.
-#define QS_BACKEND_CONFIG_FLAG_EAGER_V2 (1u << 0)
-
+// Currently reserved (no flags defined); any non-zero bit MUST be refused with
+// `QS_BACKEND_INIT_ERR_CONFIG`.
 typedef struct QsBackendConfig {
     uint32_t flags;
     // Metal language version encoded as `(major << 16) | minor`.

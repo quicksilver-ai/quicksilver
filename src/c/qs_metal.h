@@ -37,7 +37,6 @@ extern "C" {
 #endif
 
 QS_HIDDEN const char* qs_metal_last_error(void);
-QS_HIDDEN int qs_metal_latch_eager_v2(int enabled);
 #ifdef QS_ENABLE_TEST_PROBES
 QS_HIDDEN void qs_metal_set_residency_refresh_ms_override(long ms);
 QS_HIDDEN void qs_metal_reset_eager_imp_hits(void);
