@@ -209,6 +209,24 @@ const BucketEntry = struct {
     lru_seq: u64,
 };
 
+const ExactBucketEntry = struct {
+    buf: buffer.Buffer,
+    capacity: usize,
+    lru_seq: u64,
+    /// `SlabPool.exact_seq` when this buffer was parked in `exact_idle`.
+    parked_seq: u64,
+};
+
+const EXACT_HISTORY_SLOTS: usize = 32;
+
+const ExactSizeTrack = struct {
+    size: usize = 0,
+    last_free_seq: u64 = 0,
+    last_alloc_seq: u64 = 0,
+    has_free: bool = false,
+    reused: bool = false,
+};
+
 /// Fault every host VM page of a host-visible unified-memory buffer so request #1 hits zero
 /// OS zero-fill page faults.
 fn touchBufferPages(buf: buffer.Buffer, page_size: usize) void {
@@ -254,6 +272,16 @@ pub const SlabPool = struct {
     backpressure_wait_count: u64 = 0,
     lru_counter: u64 = 0,
     buckets: [NUM_CLASSES]std.ArrayListUnmanaged(BucketEntry) = @splat(.empty),
+    /// Second KV page-exact path (`#1514`): demand-bounded same-size reuse list and
+    /// release-then-acquire history. Counted in `live_pooled_bytes`, drained by `clearCache`,
+    /// evicted ahead of `buckets` under pressure; never touches `buckets` or `wide_idle`.
+    exact_seq: u64 = 0,
+    exact_live: usize = 0,
+    exact_cur_high: usize = 0,
+    exact_prev_high: usize = 0,
+    exact_epoch_start_seq: u64 = 0,
+    exact_idle: std.ArrayListUnmanaged(ExactBucketEntry) = .empty,
+    exact_history: [EXACT_HISTORY_SLOTS]ExactSizeTrack = @splat(.{}),
     wide_floor: usize = 0,
     wide_total_buffers: usize = 0,
     wide_total_bytes: usize = 0,
@@ -412,6 +440,14 @@ pub const SlabPool = struct {
                 }
                 bucket.deinit(self.allocator);
             }
+            for (self.exact_idle.items) |*ent| {
+                self.deinitBucketSlabLocked(&ent.buf);
+            }
+            self.exact_idle.deinit(self.allocator);
+            self.exact_history = @splat(.{});
+            self.exact_cur_high = 0;
+            self.exact_prev_high = 0;
+            self.exact_epoch_start_seq = self.exact_seq;
             freed_wide_idle = self.wide_idle_bytes;
             self.wide_generation +%= 1;
             if (self.wide_generation == 0) self.wide_generation = 1;
@@ -454,6 +490,14 @@ pub const SlabPool = struct {
             }
             bucket.deinit(self.allocator);
         }
+        for (self.exact_idle.items) |*ent| {
+            self.deinitBucketSlabLocked(&ent.buf);
+        }
+        self.exact_idle.deinit(self.allocator);
+        self.exact_history = @splat(.{});
+        self.exact_cur_high = 0;
+        self.exact_prev_high = 0;
+        self.exact_epoch_start_seq = self.exact_seq;
         for (self.wide_idle.items) |*ent| {
             self.deinitBucketSlabLocked(&ent.buf);
         }
@@ -576,16 +620,170 @@ pub const SlabPool = struct {
         };
     }
 
-    /// Acquire a page-exact unpooled GPU buffer (`UNPOOLED_CLASS`, `exact = true`, freed immediately
-    /// on release) with full `MemoryLedger` admission, headroom eviction, memory-limit backpressure
-    /// and wait, OOM retry, and `MTLResidencySet` registration (`#1514`).
+    /// Acquire a page-exact GPU buffer (`UNPOOLED_CLASS`, `exact = true`) with demand-bounded
+    /// same-size reuse (`#1514`), full `MemoryLedger` admission, headroom eviction, memory-limit
+    /// backpressure and wait, OOM retry, and `MTLResidencySet` registration.
     /// Bypasses both the 37 size-class buckets and the wide-buffer reserve; rounds up to the device
     /// page size (16 KiB on Apple Silicon, `WARM_PAGE_STRIDE` fallback) with overflow protection.
+    /// A size earns reuse only when requested again AFTER a buffer of that size was freed within
+    /// the live-step window, so monotonically growing caches hold 0 parked bytes.
     pub fn acquireExact(self: *SlabPool, min_bytes: usize, mode: AcquireMode) types.Error!PooledBuf {
         const clamped = @max(min_bytes, types.MIN_METAL_BUFFER_LEN);
         const page = self.dev.pageSize() catch WARM_PAGE_STRIDE;
         const rounded = types.alignUpChecked(clamped, page) orelse return types.Error.OutOfMemory;
         return self.acquireCounted(rounded, min_bytes, mode, true);
+    }
+
+    inline fn exactWindowLocked(self: *const SlabPool) u64 {
+        const basis: u64 = @intCast(@max(self.exact_live, @max(self.exact_cur_high, self.exact_prev_high)));
+        return @max(basis *| 2, 4);
+    }
+
+    fn findExactTrackLocked(self: *SlabPool, size: usize) ?*ExactSizeTrack {
+        for (&self.exact_history) |*slot| {
+            if (slot.size == size) return slot;
+        }
+        return null;
+    }
+
+    fn findOrAllocExactTrackLocked(self: *SlabPool, size: usize) *ExactSizeTrack {
+        if (self.findExactTrackLocked(size)) |slot| return slot;
+        var victim: *ExactSizeTrack = &self.exact_history[0];
+        var oldest_seq: u64 = std.math.maxInt(u64);
+        for (&self.exact_history) |*slot| {
+            if (slot.size == 0) {
+                slot.* = .{ .size = size };
+                return slot;
+            }
+            const touch = @max(slot.last_alloc_seq, slot.last_free_seq);
+            if (touch < oldest_seq) {
+                oldest_seq = touch;
+                victim = slot;
+            }
+        }
+        victim.* = .{ .size = size };
+        return victim;
+    }
+
+    fn sweepExpiredExactLocked(self: *SlabPool, window: u64) void {
+        for (&self.exact_history) |*slot| {
+            if (slot.size == 0) continue;
+            const touch = @max(slot.last_alloc_seq, slot.last_free_seq);
+            if (self.exact_seq -| touch > window) {
+                slot.reused = false;
+                slot.has_free = false;
+            }
+        }
+        var i: usize = self.exact_idle.items.len;
+        while (i > 0) {
+            i -= 1;
+            const ent = self.exact_idle.items[i];
+            if (self.exact_seq -| ent.parked_seq > window) {
+                var expired = self.exact_idle.swapRemove(i);
+                self.live_pooled_bytes -= expired.capacity;
+                self.releaseSlabLocked(&expired.buf);
+            }
+        }
+    }
+
+    fn recordExactAcquireLocked(self: *SlabPool, size: usize, window: u64) void {
+        const slot = self.findOrAllocExactTrackLocked(size);
+        if (slot.has_free and (self.exact_seq -| slot.last_free_seq) <= window) {
+            slot.reused = true;
+        }
+        slot.last_alloc_seq = self.exact_seq;
+    }
+
+    fn tryPopExactLocked(
+        self: *SlabPool,
+        exact_bytes: usize,
+        mode: AcquireMode,
+        is_faulted: bool,
+    ) ?PooledBuf {
+        const items = self.exact_idle.items;
+        if (items.len == 0) return null;
+
+        if (mode == .idle) {
+            // LIFO scan: keeps the hot working set minimal so excess parked buffers age out
+            // cleanly when concurrency drops.
+            var i: usize = items.len;
+            while (i > 0) {
+                i -= 1;
+                if (items[i].capacity != exact_bytes) continue;
+                if (isSlabReusable(&items[i].buf, .idle, is_faulted)) {
+                    var ent = self.exact_idle.swapRemove(i);
+                    self.live_pooled_bytes -= ent.capacity;
+                    if (!ent.buf.isWired()) _ = ent.buf.wire();
+                    return .{
+                        .buf = ent.buf,
+                        .class_idx = UNPOOLED_CLASS,
+                        .capacity = ent.capacity,
+                        .from_pool = true,
+                        .exact = true,
+                    };
+                }
+            }
+            return null;
+        }
+
+        // Timeline mode: FIFO scan preferring `open_holds == 0` to avoid false open-CB barriers.
+        var first_reusable_idx: ?usize = null;
+        for (items, 0..) |ent, idx| {
+            if (ent.capacity != exact_bytes) continue;
+            if (!isSlabReusable(&ent.buf, mode, is_faulted)) continue;
+            if (first_reusable_idx == null) first_reusable_idx = idx;
+            if (hasZeroOpenHolds(&ent.buf)) {
+                var picked = self.exact_idle.orderedRemove(idx);
+                self.live_pooled_bytes -= picked.capacity;
+                if (!picked.buf.isWired()) _ = picked.buf.wire();
+                return .{
+                    .buf = picked.buf,
+                    .class_idx = UNPOOLED_CLASS,
+                    .capacity = picked.capacity,
+                    .from_pool = true,
+                    .exact = true,
+                };
+            }
+        }
+        const fallback_idx = first_reusable_idx orelse return null;
+        var fallback = self.exact_idle.orderedRemove(fallback_idx);
+        self.live_pooled_bytes -= fallback.capacity;
+        if (!fallback.buf.isWired()) _ = fallback.buf.wire();
+        return .{
+            .buf = fallback.buf,
+            .class_idx = UNPOOLED_CLASS,
+            .capacity = fallback.capacity,
+            .from_pool = true,
+            .exact = true,
+        };
+    }
+
+    fn drainExactIdleLocked(self: *SlabPool) void {
+        while (self.exact_idle.pop()) |ent_val| {
+            var ent = ent_val;
+            self.live_pooled_bytes -= ent.capacity;
+            self.releaseSlabLocked(&ent.buf);
+        }
+        self.exact_history = @splat(.{});
+        self.exact_prev_high = 0;
+        self.exact_cur_high = self.exact_live;
+        self.exact_epoch_start_seq = self.exact_seq;
+    }
+
+    fn evictOneExactSlabLocked(self: *SlabPool) bool {
+        if (self.exact_idle.items.len == 0) return false;
+        var best_idx: usize = 0;
+        var best_lru: u64 = self.exact_idle.items[0].lru_seq;
+        for (self.exact_idle.items[1..], 1..) |ent, idx| {
+            if (ent.lru_seq < best_lru) {
+                best_lru = ent.lru_seq;
+                best_idx = idx;
+            }
+        }
+        var ent = self.exact_idle.swapRemove(best_idx);
+        self.live_pooled_bytes -= ent.capacity;
+        self.releaseSlabLocked(&ent.buf);
+        return true;
     }
 
     /// Acquire a GPU-idle buffer for CPU host writes (LIFO idle scan, condition (b)).
@@ -725,7 +923,10 @@ pub const SlabPool = struct {
         var target: usize = if (class_opt) |cidx|
             self.max_pool_bytes -| CLASS_SIZES[cidx]
         else if (is_exact)
-            self.max_pool_bytes // Exact buffers never enter the pool, so they need no pool-cap trim.
+            if (miss_bytes <= MAX_POOLED_BYTES)
+                self.max_pool_bytes -| miss_bytes
+            else
+                self.max_pool_bytes // > 1 GiB exact buffers never enter `exact_idle`.
         else
             @min(self.max_pool_bytes, UNPOOLED_TRIM_FLOOR_BYTES);
         if (self.memory_limit_ptr) |ml| {
@@ -765,7 +966,27 @@ pub const SlabPool = struct {
             self.checked_out += 1;
             const is_faulted = hc.isFaulted();
 
-            if (class_opt) |cidx| {
+            if (is_exact) {
+                self.exact_seq += 1;
+                self.exact_live += 1;
+                if (self.exact_live > self.exact_cur_high) {
+                    self.exact_cur_high = self.exact_live;
+                }
+                const epoch_w = self.exactWindowLocked();
+                if (self.exact_seq -| self.exact_epoch_start_seq >= epoch_w) {
+                    self.exact_prev_high = self.exact_cur_high;
+                    self.exact_cur_high = self.exact_live;
+                    self.exact_epoch_start_seq = self.exact_seq;
+                }
+                const exact_w = self.exactWindowLocked();
+                self.sweepExpiredExactLocked(exact_w);
+                self.recordExactAcquireLocked(min_bytes, exact_w);
+                if (min_bytes <= MAX_POOLED_BYTES) {
+                    if (self.tryPopExactLocked(min_bytes, mode, is_faulted)) |hit| {
+                        return hit;
+                    }
+                }
+            } else if (class_opt) |cidx| {
                 if (self.tryPopFromBucketLocked(cidx, mode, is_faulted)) |hit| {
                     return hit;
                 }
@@ -818,10 +1039,18 @@ pub const SlabPool = struct {
                                     _ = std.c.pthread_mutex_lock(&self.mu);
                                     if (self.closed) {
                                         self.checked_out -= 1;
+                                        if (is_exact) {
+                                            std.debug.assert(self.exact_live > 0);
+                                            self.exact_live -= 1;
+                                        }
                                         destroy_core_on_exit = self.is_heap_core and (self.checked_out == 0);
                                         return types.Error.OutOfMemory;
                                     }
-                                    if (class_opt) |cidx| {
+                                    if (is_exact and min_bytes <= MAX_POOLED_BYTES) {
+                                        if (self.tryPopExactLocked(min_bytes, mode, hc.isFaulted())) |hit| {
+                                            return hit;
+                                        }
+                                    } else if (class_opt) |cidx| {
                                         if (self.tryPopFromBucketLocked(cidx, mode, hc.isFaulted())) |hit| {
                                             return hit;
                                         }
@@ -844,6 +1073,10 @@ pub const SlabPool = struct {
                     _ = std.c.pthread_mutex_lock(&self.mu);
                     if (self.closed) {
                         self.checked_out -= 1;
+                        if (is_exact) {
+                            std.debug.assert(self.exact_live > 0);
+                            self.exact_live -= 1;
+                        }
                         destroy_core_on_exit = self.is_heap_core and (self.checked_out == 0);
                         return types.Error.OutOfMemory;
                     }
@@ -855,7 +1088,11 @@ pub const SlabPool = struct {
 
                     target = self.computeMissEvictTargetLocked(class_opt, miss_bytes, is_exact);
 
-                    if (class_opt) |cidx| {
+                    if (is_exact and min_bytes <= MAX_POOLED_BYTES) {
+                        if (self.tryPopExactLocked(min_bytes, mode, hc.isFaulted())) |hit| {
+                            return hit;
+                        }
+                    } else if (class_opt) |cidx| {
                         if (self.tryPopFromBucketLocked(cidx, mode, hc.isFaulted())) |hit| {
                             return hit;
                         }
@@ -886,6 +1123,10 @@ pub const SlabPool = struct {
                 defer _ = std.c.pthread_mutex_unlock(&self.mu);
                 std.debug.assert(self.checked_out > 0);
                 self.checked_out -= 1;
+                if (is_exact) {
+                    std.debug.assert(self.exact_live > 0);
+                    self.exact_live -= 1;
+                }
                 destroy_core = self.is_heap_core and self.closed and (self.checked_out == 0);
             }
             if (destroy_core) self.destroyCore();
@@ -931,11 +1172,57 @@ pub const SlabPool = struct {
 
             std.debug.assert(self.checked_out > 0);
             self.checked_out -= 1;
+            if (local_pb.exact) {
+                std.debug.assert(self.exact_live > 0);
+                self.exact_live -= 1;
+                if (self.exact_live == 0) {
+                    self.exact_prev_high = self.exact_cur_high;
+                    self.exact_cur_high = 0;
+                    self.exact_epoch_start_seq = self.exact_seq;
+                }
+            }
 
             if (self.closed) {
                 if (local_pb.wide_gen != 0) freed_wide_bytes = local_pb.capacity;
                 self.releaseSlabLocked(&local_pb.buf);
                 destroy_core = self.is_heap_core and (self.checked_out == 0);
+            } else if (local_pb.exact) {
+                const exact_w = self.exactWindowLocked();
+                const slot = self.findOrAllocExactTrackLocked(local_pb.capacity);
+                slot.has_free = true;
+                slot.last_free_seq = self.exact_seq;
+
+                const can_park = local_pb.capacity <= MAX_POOLED_BYTES and
+                    local_pb.capacity <= self.max_pool_bytes and
+                    slot.reused and
+                    (self.exact_seq -| slot.last_alloc_seq) <= exact_w;
+
+                if (!can_park) {
+                    self.releaseSlabLocked(&local_pb.buf);
+                    return 0;
+                }
+
+                const target = self.max_pool_bytes - local_pb.capacity;
+                if (self.live_pooled_bytes > target) {
+                    self.evictToLimitLocked(target);
+                }
+                if (self.live_pooled_bytes > target) {
+                    self.releaseSlabLocked(&local_pb.buf);
+                    return 0;
+                }
+
+                self.lru_counter += 1;
+                self.exact_idle.append(self.allocator, .{
+                    .buf = local_pb.buf,
+                    .capacity = local_pb.capacity,
+                    .lru_seq = self.lru_counter,
+                    .parked_seq = self.exact_seq,
+                }) catch {
+                    self.releaseSlabLocked(&local_pb.buf);
+                    return 0;
+                };
+                self.live_pooled_bytes += local_pb.capacity;
+                return 0;
             } else if (local_pb.wide_gen != 0) {
                 if (local_pb.wide_gen == self.wide_generation) {
                     self.lru_counter += 1;
@@ -995,12 +1282,14 @@ pub const SlabPool = struct {
         return freed_wide_bytes;
     }
 
-    /// Evict all pooled buffers across every size-class bucket (busy slabs defer backend free and
-    /// residency eviction to their last `BufferHold` drop and are never purged while held).
+    /// Evict all pooled buffers across every size-class bucket and exact-reuse list
+    /// (busy slabs defer backend free and residency eviction to their last `BufferHold` drop
+    /// and are never purged while held).
     pub fn clearCache(self: *SlabPool) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
+        self.drainExactIdleLocked();
         for (&self.buckets) |*bucket| {
             while (bucket.pop()) |ent_val| {
                 var ent = ent_val;
@@ -1351,6 +1640,11 @@ pub const SlabPool = struct {
                 total +|= @intCast(ent.buf.len);
             }
         }
+        for (self.exact_idle.items) |ent| {
+            if (ent.buf.isWired() and isSlabSoleIdleForFree(&ent.buf)) {
+                total +|= @intCast(ent.buf.len);
+            }
+        }
         for (&self.buckets) |*bucket| {
             for (bucket.items) |ent| {
                 if (ent.buf.isWired() and isSlabSoleIdleForFree(&ent.buf)) {
@@ -1392,8 +1686,23 @@ pub const SlabPool = struct {
     }
 
     /// Evict one idle pooled slab's residency (never freeing the buffer or touching busy slabs)
-    /// in huge-first (`wide_idle` and `>= slc_exclusive_bytes` buckets), oldest-LRU order.
+    /// in exact-first, then huge-first (`wide_idle` and `>= slc_exclusive_bytes` buckets),
+    /// oldest-LRU order.
     fn evictOneIdleResidencyLocked(self: *SlabPool, huge_evict_min: usize) bool {
+        var best_exact_idx: ?usize = null;
+        var best_exact_lru: u64 = std.math.maxInt(u64);
+        for (self.exact_idle.items, 0..) |ent, idx| {
+            if (!ent.buf.isWired()) continue;
+            if (!isSlabSoleIdleForFree(&ent.buf)) continue;
+            if (ent.lru_seq < best_exact_lru) {
+                best_exact_lru = ent.lru_seq;
+                best_exact_idx = idx;
+            }
+        }
+        if (best_exact_idx) |idx| {
+            return self.exact_idle.items[idx].buf.evict().was_wired;
+        }
+
         var best_huge_is_wide = false;
         var best_huge_class: ?usize = null;
         var best_huge_idx: usize = 0;
@@ -1544,18 +1853,21 @@ pub const SlabPool = struct {
         return true;
     }
 
-    /// Evict pooled slabs in huge-first, oldest-LRU order until `allocHeadroom() >= need_bytes`
-    /// or no pooled slabs remain (`#1028`).
+    /// Evict pooled slabs (exact-reuse list first, then huge-first oldest-LRU size-class buckets)
+    /// until `allocHeadroom() >= need_bytes` or no pooled slabs remain (`#1028`, `#1514`).
     fn evictForAllocHeadroomLocked(self: *SlabPool, need_bytes: u64) void {
         const hc = self.alloc_hold_ctx;
         const huge_evict_min = self.hugeEvictThresholdLocked();
         while (hc.allocHeadroom() < need_bytes) {
+            if (self.evictOneExactSlabLocked()) continue;
             if (!self.evictOneBucketSlabLocked(huge_evict_min)) break;
         }
     }
 
-    /// Drain all pooled slabs across every size-class bucket (used on `#1028` OOM retry).
+    /// Drain all pooled slabs across the exact-reuse list and every size-class bucket
+    /// (used on `#1028` OOM retry).
     fn evictAllIdleLocked(self: *SlabPool) void {
+        self.drainExactIdleLocked();
         for (&self.buckets) |*bucket| {
             while (bucket.pop()) |ent_val| {
                 var ent = ent_val;
@@ -1566,14 +1878,13 @@ pub const SlabPool = struct {
     }
 
     /// Evict slabs until `live_pooled_bytes <= target_bytes`.
-    /// Two-pass policy: evict huge slabs (`>= 64 MiB`, e.g. transient prefill or KV-cache
-    /// growth slabs) in oldest-LRU order FIRST so boot-prewarmed / hot small decode slabs
-    /// (`4 KiB .. 16 MiB`) are never purged while dead huge slabs occupy the pool budget.
-    /// Busy slabs drop MemPool's ref and defer residency eviction + free to `BufferHold.drop`
-    /// without purging.
+    /// Evicts parked exact-reuse buffers first (oldest-LRU), then huge size-class slabs
+    /// (`>= 64 MiB`), then smaller size-class slabs so boot-prewarmed / hot decode slabs
+    /// are never displaced while parked exact buffers or dead huge slabs occupy the budget.
     fn evictToLimitLocked(self: *SlabPool, target_bytes: usize) void {
         const huge_evict_min = self.hugeEvictThresholdLocked();
         while (self.live_pooled_bytes > target_bytes) {
+            if (self.evictOneExactSlabLocked()) continue;
             if (!self.evictOneBucketSlabLocked(huge_evict_min)) break;
         }
     }
