@@ -107,7 +107,7 @@ struct Wave2AttnGateSigmoidMulHook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float av, QS_CONST_REF(CtxT) ctx) {
         const float gv = qs_bf16_to_f32(ctx.qs__op_gate_bshd[ctx.k_idx]);
-        return av * qs_sigmoid_f32(gv);
+        return av * qs_sigmoid_precise_f32(gv);
     }
 };
 

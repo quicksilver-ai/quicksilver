@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Portable C++14 Wave 2A Elementwise / Gating hooks for `qs_cores::MapCore` (Metal MSL, CUDA/NVPTX, AMD HIP, Host).
 // Zero standalone kernels: every op composes with existing `MapCore` and `smoke_bf16_hooks` (`Bf16ElemLoader`,
-// `ScaleF32Hook`, `StoreBf16Elem`) while reusing single-owner `qs_silu_f32`, `qs_sigmoid_f32`, `qs_softplus_f32`
+// `ScaleF32Hook`, `StoreBf16Elem`) while reusing single-owner `qs_silu_precise_f32`, `qs_sigmoid_precise_f32`, `qs_softplus_thresh20_precise_f32`
 // from `qs_kernel.h`.
 // Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
@@ -11,7 +11,7 @@ struct Wave2SiluF32Hook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float x, QS_CONST_REF(CtxT) ctx) {
         (void)ctx;
-        return qs_silu_f32(x);
+        return qs_silu_precise_f32(x);
     }
 };
 
@@ -19,7 +19,7 @@ struct Wave2TwoSigmoidF32Hook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float x, QS_CONST_REF(CtxT) ctx) {
         (void)ctx;
-        return 2.0f * qs_sigmoid_f32(x);
+        return 2.0f * qs_sigmoid_precise_f32(x);
     }
 };
 
@@ -32,7 +32,7 @@ struct Wave2SwigluSplitLoader {
         const qs_u64 base = (qs_u64)row * (qs_u64)(inter << 1u);
         const float g = qs_bf16_to_f32(ctx.qs__op_gate_up[base + (qs_u64)col]);
         const float u = qs_bf16_to_f32(ctx.qs__op_gate_up[base + (qs_u64)inter + (qs_u64)col]);
-        return qs_silu_f32(g) * u;
+        return qs_silu_precise_f32(g) * u;
     }
 };
 
@@ -46,7 +46,7 @@ struct Wave2ClampedSwigluLoader {
             g = qs_min_f32(g, limit);
             u = qs_clamp_f32(u, -limit, limit);
         }
-        return qs_silu_f32(g) * u;
+        return qs_silu_precise_f32(g) * u;
     }
 };
 
@@ -54,7 +54,7 @@ struct Wave2SharedExpertGateAddLoader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         const qs_u32 s = ctx.col_idx / ctx.qs__op_hidden;
-        const float g = qs_sigmoid_f32(qs_bf16_to_f32(ctx.qs__op_sg_logit[s]));
+        const float g = qs_sigmoid_precise_f32(qs_bf16_to_f32(ctx.qs__op_sg_logit[s]));
         return qs_bf16_to_f32(ctx.qs__op_routed[ctx.col_idx]) + g * qs_bf16_to_f32(ctx.qs__op_shared_down[ctx.col_idx]);
     }
 };
@@ -85,7 +85,7 @@ struct Wave2GdnCompactALoader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         const float av = qs_bf16_to_f32(ctx.qs__op_a_raw[ctx.col_idx]);
-        return -(qs_softplus_f32(av) + 0.05f);
+        return -(qs_softplus_thresh20_precise_f32(av) + 0.05f);
     }
 };
 
@@ -94,7 +94,7 @@ struct Wave2GdnCompactTeeStore {
     static QS_DEVICE QS_FORCEINLINE float apply(float g_val, QS_CONST_REF(CtxT) ctx) {
         const float bv = qs_bf16_to_f32(ctx.qs__op_b_raw[ctx.col_idx]);
         ctx.qs__op_g_out[ctx.col_idx] = g_val;
-        ctx.qs__op_beta_out[ctx.col_idx] = qs_sigmoid_f32(bv);
+        ctx.qs__op_beta_out[ctx.col_idx] = qs_sigmoid_precise_f32(bv);
         return g_val;
     }
 };
@@ -122,10 +122,10 @@ struct Wave2GdnHfGatesTeeStore {
             av = qs_bf16_to_f32(ctx.qs__op_a_or_ba[ctx.col_idx]);
             bv = b_sep_val;
         }
-        const float sp = qs_softplus_f32(av + qs_bf16_to_f32(ctx.qs__op_dt_bias[h]));
+        const float sp = qs_softplus_thresh20_precise_f32(av + qs_bf16_to_f32(ctx.qs__op_dt_bias[h]));
         const float g_val = -qs_exp_precise_f32(ctx.qs__op_a_log[h]) * sp;
         ctx.qs__op_g_out[ctx.col_idx] = g_val;
-        ctx.qs__op_beta_out[ctx.col_idx] = qs_sigmoid_f32(bv);
+        ctx.qs__op_beta_out[ctx.col_idx] = qs_sigmoid_precise_f32(bv);
         return g_val;
     }
 };

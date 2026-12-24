@@ -66,7 +66,7 @@ kernel void qs_rms_norm_bf16(
             if (tid == 0u) {
                 float total = 0.0f;
                 for (uint s = 0u; s < 8u; ++s) total += sg_sums[s];
-                sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+                sg_sums[0] = qs_rsqrt_f32(total / float(p.H) + p.eps);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const float inv_rms = sg_sums[0];
@@ -105,7 +105,7 @@ kernel void qs_rms_norm_bf16(
         if (tid == 0u) {
             float total = 0.0f;
             for (uint s = 0u; s < 8u; ++s) total += sg_sums[s];
-            sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+            sg_sums[0] = qs_rsqrt_f32(total / float(p.H) + p.eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float inv_rms = sg_sums[0];
@@ -147,7 +147,7 @@ kernel void qs_rms_norm_bf16(
     float total = 0.0f;
     if (tid == 0u) {
         for (uint s = 0; s < 8u; ++s) total += sg_sums[s];
-        sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+        sg_sums[0] = qs_rsqrt_f32(total / float(p.H) + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv_rms = sg_sums[0];
@@ -218,7 +218,7 @@ kernel void qs_rms_norm_mlx_bf16(
     acc = simd_sum(acc);
     float inv_rms;
     if (lsize <= 32u) {
-        inv_rms = simd_broadcast(metal::precise::rsqrt(acc / float(p.H) + p.eps), 0u);
+        inv_rms = simd_broadcast(qs_hw_precise_rsqrt_f32(acc / float(p.H) + p.eps), 0u);
     } else {
         if (sgi == 0u) local_sums[lane] = 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -227,7 +227,7 @@ kernel void qs_rms_norm_mlx_bf16(
         if (sgi == 0u) {
             const float total = simd_sum(local_sums[lane]);
             if (lane == 0u) {
-                local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+                local_inv_rms[0] = qs_hw_precise_rsqrt_f32(total / float(p.H) + p.eps);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -301,7 +301,7 @@ kernel void qs_rms_norm_f16(
     if (tid == 0u) {
         float total = 0.0f;
         for (uint s = 0u; s < 8u; ++s) total += sg_sums[s];
-        sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+        sg_sums[0] = qs_rsqrt_f32(total / float(p.H) + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv_rms = sg_sums[0];
@@ -353,7 +353,7 @@ kernel void qs_rms_norm_mlx_f16(
     acc = simd_sum(acc);
     float inv_rms;
     if (lsize <= 32u) {
-        inv_rms = simd_broadcast(metal::precise::rsqrt(acc / float(p.H) + p.eps), 0u);
+        inv_rms = simd_broadcast(qs_hw_precise_rsqrt_f32(acc / float(p.H) + p.eps), 0u);
     } else {
         if (sgi == 0u) local_sums[lane] = 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -362,7 +362,7 @@ kernel void qs_rms_norm_mlx_f16(
         if (sgi == 0u) {
             const float total = simd_sum(local_sums[lane]);
             if (lane == 0u) {
-                local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+                local_inv_rms[0] = qs_hw_precise_rsqrt_f32(total / float(p.H) + p.eps);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -418,7 +418,7 @@ kernel void qs_rms_norm_f32(
     if (tid == 0u) {
         float total = 0.0f;
         for (uint s = 0; s < 8u; ++s) total += sg_sums[s];
-        sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+        sg_sums[0] = qs_rsqrt_f32(total / float(p.H) + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv_rms = sg_sums[0];
@@ -474,7 +474,7 @@ kernel void qs_rms_norm_mlx_f32(
     if (sgi == 0u) {
         const float total = simd_sum(local_sums[lane]);
         if (lane == 0u) {
-            local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+            local_inv_rms[0] = qs_hw_precise_rsqrt_f32(total / float(p.H) + p.eps);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

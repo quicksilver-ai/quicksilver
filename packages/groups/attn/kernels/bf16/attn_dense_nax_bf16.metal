@@ -303,7 +303,7 @@ METAL_FUNC void dense_nax_bf16_impl(
       if (new_max[i] <= -1e30f) {
         factor[i] = 1.0f;
       } else {
-        factor[i] = fast::exp2(max_score[i] - new_max[i]);
+        factor[i] = qs_fast_exp2_f32(max_score[i] - new_max[i]);
         max_score[i] = new_max[i];
       }
       sum_score[i] = sum_score[i] * factor[i];
