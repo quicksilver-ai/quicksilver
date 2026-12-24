@@ -1714,6 +1714,77 @@ QS_FUNC QS_FORCEINLINE float4 qs_fmt_fp8_e4m3x4_to_f32x4(qs_u32 w) {
     const half2 p13 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w >> 8);
     return float4(float(p02.x), float(p13.x), float(p02.y), float(p13.y)) * 256.0f;
 }
+
+#if __METAL_VERSION__ >= 310
+// Metal 16-byte OCP MXFP8 (E4M3FN x UE8M0) -> 2 x uint4 (16 x bfloat16) threadgroup unpacker.
+// Folds the 2^8 E4M3 bias directly into the E8M0 power-of-two exponent when 0 < s_code < 247
+// (bit-exact for every normal scale in [2^-126, 2^119]); falls back to `qs_fmt_e8m0_to_f32` for
+// s_code == 0 (DAZ flush to +-0 matching Stock MLX) and s_code >= 247 / NaN.
+QS_FUNC QS_FORCEINLINE void qs_fmt_fp8_e4m3x16_e8m0_to_sm(
+    threadgroup uint4* dst_u4,
+    const device uchar* w_ptr,
+    uint s_code,
+    bool valid_n,
+    bool al4
+) {
+    if (valid_n) {
+        uint w0, w1, w2, w3;
+        if ((reinterpret_cast<ulong>(w_ptr) & 15ul) == 0ul) {
+            const uint4 wv = *reinterpret_cast<const device uint4*>(w_ptr);
+            w0 = wv.x;
+            w1 = wv.y;
+            w2 = wv.z;
+            w3 = wv.w;
+        } else if ((reinterpret_cast<ulong>(w_ptr) & 7ul) == 0ul) {
+            const uint2 wv0 = *reinterpret_cast<const device uint2*>(w_ptr);
+            const uint2 wv1 = *reinterpret_cast<const device uint2*>(w_ptr + 8u);
+            w0 = wv0.x;
+            w1 = wv0.y;
+            w2 = wv1.x;
+            w3 = wv1.y;
+        } else if (al4) {
+            const device uint* wp = reinterpret_cast<const device uint*>(w_ptr);
+            w0 = wp[0];
+            w1 = wp[1];
+            w2 = wp[2];
+            w3 = wp[3];
+        } else {
+            w0 = (uint)w_ptr[0] | ((uint)w_ptr[1] << 8u) | ((uint)w_ptr[2] << 16u) | ((uint)w_ptr[3] << 24u);
+            w1 = (uint)w_ptr[4] | ((uint)w_ptr[5] << 8u) | ((uint)w_ptr[6] << 16u) | ((uint)w_ptr[7] << 24u);
+            w2 = (uint)w_ptr[8] | ((uint)w_ptr[9] << 8u) | ((uint)w_ptr[10] << 16u) | ((uint)w_ptr[11] << 24u);
+            w3 = (uint)w_ptr[12] | ((uint)w_ptr[13] << 8u) | ((uint)w_ptr[14] << 16u) | ((uint)w_ptr[15] << 24u);
+        }
+        if (s_code > 0u && s_code < 247u) {
+            const float sc256 = qs_fmt_e8m0_to_f32(qs_u8(s_code + 8u));
+            const half2 p02_0 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w0);
+            const half2 p13_0 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w0 >> 8);
+            const half2 p02_1 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w1);
+            const half2 p13_1 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w1 >> 8);
+            const half2 p02_2 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w2);
+            const half2 p13_2 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w2 >> 8);
+            const half2 p02_3 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w3);
+            const half2 p13_3 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w3 >> 8);
+            const vec<bfloat, 4> b0 = vec<bfloat, 4>(float4(float(p02_0.x), float(p13_0.x), float(p02_0.y), float(p13_0.y)) * sc256);
+            const vec<bfloat, 4> b1 = vec<bfloat, 4>(float4(float(p02_1.x), float(p13_1.x), float(p02_1.y), float(p13_1.y)) * sc256);
+            const vec<bfloat, 4> b2 = vec<bfloat, 4>(float4(float(p02_2.x), float(p13_2.x), float(p02_2.y), float(p13_2.y)) * sc256);
+            const vec<bfloat, 4> b3 = vec<bfloat, 4>(float4(float(p02_3.x), float(p13_3.x), float(p02_3.y), float(p13_3.y)) * sc256);
+            dst_u4[0] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+            dst_u4[1] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
+        } else {
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_code));
+            const vec<bfloat, 4> b0 = vec<bfloat, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w0) * sc);
+            const vec<bfloat, 4> b1 = vec<bfloat, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w1) * sc);
+            const vec<bfloat, 4> b2 = vec<bfloat, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w2) * sc);
+            const vec<bfloat, 4> b3 = vec<bfloat, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w3) * sc);
+            dst_u4[0] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+            dst_u4[1] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
+        }
+    } else {
+        dst_u4[0] = uint4(0u);
+        dst_u4[1] = uint4(0u);
+    }
+}
+#endif
 #endif
 
 // Single-owner GGUF Q4_0 (18-byte block: f16 d + 16B split-half nibbles) decode primitives.
@@ -1759,6 +1830,148 @@ QS_FUNC QS_FORCEINLINE float qs_gguf_q8_0_decode_elem(
 ) {
     const float d = qs_gguf_q8_0_read_scale(blk_ptr);
     return qs_gguf_q8_0_decode_val((qs_i8)blk_ptr[2u + elem_in_blk], d);
+}
+
+// Single-owner MLX affine bitstream unpack & scalar/vector dequant primitives (#922 PR 1b).
+// Matches MLX contiguous LSB-first packing for bits in {2, 3, 4, 5, 6, 8}; for 2, 4, 8 a code
+// never crosses a 32-bit word boundary.
+QS_FUNC QS_FORCEINLINE qs_u32 qs_affine_unpack_bits(
+    QS_GLOBAL_CONST_PTR(qs_u32) w_row,
+    qs_u32 k,
+    qs_u32 bits,
+    qs_u32 mask
+) {
+    const qs_u32 bit_pos = k * bits;
+    const qs_u32 word_idx = bit_pos >> 5u;
+    const qs_u32 bit_off = bit_pos & 31u;
+    qs_u32 q = (w_row[word_idx] >> bit_off) & mask;
+    if (bit_off + bits > 32u) {
+        q |= (w_row[word_idx + 1u] << (32u - bit_off)) & mask;
+    }
+    return q;
+}
+
+// Non-FMA Stock MLX affine scalar dequant: `scale * float(q) + bias`.
+QS_FUNC QS_FORCEINLINE float qs_affine_dequant_f32(qs_u32 q, float scale, float bias) {
+    return scale * (float)q + bias;
+}
+
+// FMA affine scalar dequant: `fma(q, scale, bias)` (single rounding; matches NAX BF16 affine loaders).
+QS_FUNC QS_FORCEINLINE float qs_affine_dequant_fma_f32(float q, float scale, float bias) {
+    return qs_fma(q, scale, bias);
+}
+
+#if defined(__METAL_VERSION__)
+// Unpacks 8 LSB-first 4-bit unsigned codes from `uv` into two exact `float4` vectors via fp16 bias trick.
+QS_FUNC QS_FORCEINLINE void qs_affine_u32_q4_to_f32x4x2(
+    qs_u32 uv,
+    thread float4& q0,
+    thread float4& q1
+) {
+    const ushort4 q_mask = ushort4(0x6400u);
+    const half4 q_bias = half4(1024.0h);
+    const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
+    const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
+    q0 = float4(as_type<half4>(nl | q_mask) - q_bias);
+    q1 = float4(as_type<half4>(nh | q_mask) - q_bias);
+}
+
+// Unpacks 16 LSB-first 2-bit unsigned codes from `uv` into four exact `half4` vectors via fp16 bias trick.
+QS_FUNC QS_FORCEINLINE void qs_affine_u32_q2_to_half4x4(
+    qs_u32 uv,
+    thread half4& w0,
+    thread half4& w1,
+    thread half4& w2,
+    thread half4& w3
+) {
+    const ushort4 q_mask = ushort4(0x6400u);
+    const half4 q_bias = half4(1024.0h);
+    const ushort4 n0 = ushort4(uv,       uv >>  2, uv >>  4, uv >>  6) & ushort4(3u);
+    const ushort4 n1 = ushort4(uv >>  8, uv >> 10, uv >> 12, uv >> 14) & ushort4(3u);
+    const ushort4 n2 = ushort4(uv >> 16, uv >> 18, uv >> 20, uv >> 22) & ushort4(3u);
+    const ushort4 n3 = ushort4(uv >> 24, uv >> 26, uv >> 28, uv >> 30) & ushort4(3u);
+    w0 = as_type<half4>(n0 | q_mask) - q_bias;
+    w1 = as_type<half4>(n1 | q_mask) - q_bias;
+    w2 = as_type<half4>(n2 | q_mask) - q_bias;
+    w3 = as_type<half4>(n3 | q_mask) - q_bias;
+}
+
+// Unpacks 8 unsigned 8-bit codes from `(w0, w1)` into two exact `float4` vectors via fp16 bias trick.
+QS_FUNC QS_FORCEINLINE void qs_affine_u32x2_q8_to_f32x4x2(
+    qs_u32 w0,
+    qs_u32 w1,
+    thread float4& q0,
+    thread float4& q1
+) {
+    const ushort4 q_mask = ushort4(0x6400u);
+    const half4 q_bias = half4(1024.0h);
+    const uchar4 c0 = as_type<uchar4>(w0);
+    const uchar4 c1 = as_type<uchar4>(w1);
+    q0 = float4(as_type<half4>(ushort4(c0) | q_mask) - q_bias);
+    q1 = float4(as_type<half4>(ushort4(c1) | q_mask) - q_bias);
+}
+
+#if __METAL_VERSION__ >= 310
+// Dequantizes 8 packed 4-bit MLX affine weights into 8 packed bfloat16 values (`uint4`).
+QS_FUNC QS_FORCEINLINE uint4 qs_affine_q4_u32_to_bf16_u4(qs_u32 uv, float ws, float wb) {
+    float4 q0, q1;
+    qs_affine_u32_q4_to_f32x4x2(uv, q0, q1);
+    const vec<bfloat, 4> b0 = vec<bfloat, 4>(metal::fma(q0, ws, wb));
+    const vec<bfloat, 4> b1 = vec<bfloat, 4>(metal::fma(q1, ws, wb));
+    return uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+}
+
+// Dequantizes 8 packed 8-bit MLX affine weights into 8 packed bfloat16 values (`uint4`).
+QS_FUNC QS_FORCEINLINE uint4 qs_affine_q8_u32x2_to_bf16_u4(qs_u32 w0, qs_u32 w1, float ws, float wb) {
+    float4 q0, q1;
+    qs_affine_u32x2_q8_to_f32x4x2(w0, w1, q0, q1);
+    const vec<bfloat, 4> b0 = vec<bfloat, 4>(metal::fma(q0, ws, wb));
+    const vec<bfloat, 4> b1 = vec<bfloat, 4>(metal::fma(q1, ws, wb));
+    return uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+}
+
+// Dequantizes 16 packed 2-bit MLX affine weights into 16 packed bfloat16 values (`out0`, `out1`).
+QS_FUNC QS_FORCEINLINE void qs_affine_q2_u32_to_bf16_u4x2(
+    qs_u32 uv,
+    float ws,
+    float wb,
+    thread uint4& out0,
+    thread uint4& out1
+) {
+    half4 h0, h1, h2, h3;
+    qs_affine_u32_q2_to_half4x4(uv, h0, h1, h2, h3);
+    const vec<bfloat, 4> b0 = vec<bfloat, 4>(metal::fma(float4(h0), ws, wb));
+    const vec<bfloat, 4> b1 = vec<bfloat, 4>(metal::fma(float4(h1), ws, wb));
+    const vec<bfloat, 4> b2 = vec<bfloat, 4>(metal::fma(float4(h2), ws, wb));
+    const vec<bfloat, 4> b3 = vec<bfloat, 4>(metal::fma(float4(h3), ws, wb));
+    out0 = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+    out1 = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
+}
+
+// Single-owner packed-page affine KV dequant element (`D23`): `bfloat(float((w >> (u * bits)) & mask) * s + b)`.
+QS_FUNC QS_FORCEINLINE bfloat qs_affine_kv_dequant_bf16(
+    qs_u32 packed_word,
+    qs_u32 lane_in_word,
+    qs_u32 bits,
+    qs_u32 mask_bits,
+    float scale,
+    float bias
+) {
+    const qs_u32 q = (packed_word >> (lane_in_word * bits)) & mask_bits;
+    return bfloat(qs_affine_dequant_f32(q, scale, bias));
+}
+#endif
+#endif
+
+// Single-owner int8 per-channel attention dequant (`D24`): `float(q) * scale + mean`.
+QS_FUNC QS_FORCEINLINE float qs_int8_per_channel_dequant_f32(qs_i8 q, float scale, float mean) {
+    return (float)q * scale + mean;
+}
+
+// Single-owner HINT8_H256 packed block inline scale reader (`D25`): reads the 4-byte f32 scale
+// stored at byte offset 256 of a 260-byte HINT8_H256 block.
+QS_FUNC QS_FORCEINLINE float qs_hint8_h256_read_scale(QS_GLOBAL_CONST_PTR(qs_u8) blk_ptr) {
+    return *reinterpret_cast<QS_GLOBAL_CONST_PTR(float)>(blk_ptr + 256u);
 }
 
 // Single-owner GGUF Q4_K (144-byte super-block: f16 d, f16 dmin, 12B packed 6-bit scales/mins, 128B nibbles).
@@ -1952,6 +2165,30 @@ QS_UNUSED static constexpr qs_u16 qs_mxfp4_byte_to_i8x2[256] = {
     0xF800u, 0xF801u, 0xF802u, 0xF803u, 0xF804u, 0xF806u, 0xF808u, 0xF80Cu, 0xF800u, 0xF8FFu, 0xF8FEu, 0xF8FDu, 0xF8FCu, 0xF8FAu, 0xF8F8u, 0xF8F4u,
     0xF400u, 0xF401u, 0xF402u, 0xF403u, 0xF404u, 0xF406u, 0xF408u, 0xF40Cu, 0xF400u, 0xF4FFu, 0xF4FEu, 0xF4FDu, 0xF4FCu, 0xF4FAu, 0xF4F8u, 0xF4F4u
 };
+
+#if defined(__METAL_VERSION__)
+// Single-owner Metal 8-byte OCP MXFP4 (16 low-first E2M1 nibbles) -> 16 exact `2 * E2M1` int8
+// values packed as `uint4`, using 8 lookups into the 512B constant-cache `qs_mxfp4_byte_to_i8x2`.
+QS_FUNC QS_FORCEINLINE uint4 qs_fmt_mxfp4_u64_to_i8x16(ulong packed8) {
+    const uint2 u = as_type<uint2>(packed8);
+    const uchar4 v0 = as_type<uchar4>(u.x);
+    const uchar4 v1 = as_type<uchar4>(u.y);
+    const ushort p0 = qs_mxfp4_byte_to_i8x2[v0.x];
+    const ushort p1 = qs_mxfp4_byte_to_i8x2[v0.y];
+    const ushort p2 = qs_mxfp4_byte_to_i8x2[v0.z];
+    const ushort p3 = qs_mxfp4_byte_to_i8x2[v0.w];
+    const ushort p4 = qs_mxfp4_byte_to_i8x2[v1.x];
+    const ushort p5 = qs_mxfp4_byte_to_i8x2[v1.y];
+    const ushort p6 = qs_mxfp4_byte_to_i8x2[v1.z];
+    const ushort p7 = qs_mxfp4_byte_to_i8x2[v1.w];
+    return uint4(
+        as_type<uint>(ushort2(p0, p1)),
+        as_type<uint>(ushort2(p2, p3)),
+        as_type<uint>(ushort2(p4, p5)),
+        as_type<uint>(ushort2(p6, p7))
+    );
+}
+#endif
 
 // Locked #181/#111/#223 5-slot StorageRefs loader parameter block with per-slot expert/row strides.
 struct QsLoaderParams {

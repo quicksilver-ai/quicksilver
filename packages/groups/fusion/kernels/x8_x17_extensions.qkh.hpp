@@ -170,7 +170,11 @@ struct Int8PerChannelDequantLoader {
         const qs_u32 ch = idx % hd;
         const qs_u32 head = (idx / hd) % nh;
         const qs_u64 stat_idx = (qs_u64)head * (qs_u64)hd + (qs_u64)ch;
-        return (float)ctx.qs__op_q_i8[idx] * ctx.qs__op_ch_scales[stat_idx] + ctx.qs__op_ch_means[stat_idx];
+        return qs_int8_per_channel_dequant_f32(
+            ctx.qs__op_q_i8[idx],
+            ctx.qs__op_ch_scales[stat_idx],
+            ctx.qs__op_ch_means[stat_idx]
+        );
     }
 };
 
