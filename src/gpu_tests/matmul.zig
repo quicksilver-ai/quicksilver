@@ -2594,3 +2594,189 @@ test "gpu: #579 f32 mlx_matmul of a strided view of a keeps its batch stride" {
         try case.finish();
     }
 }
+
+test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_qmv_nax_bf16 vs CPU f64" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const LS = test_operands.LayoutSpec;
+    const alloc = std.testing.allocator;
+
+    // 1. qs_q4_g64_gemm_nax_smallm_bf16: M in [2..15], N >= 8192, K >= 64, .fast_lossless via ops.q4G64Gemm.
+    {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x0667_4200 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 5, .N = 8192, .K = 128, .KW = 16, .NG64 = 2 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const KW: usize = @intCast(d.KW);
+        const NG: usize = @intCast(d.NG64);
+
+        const sc_h = try alloc.alloc(u16, N * NG);
+        defer alloc.free(sc_h);
+        for (sc_h, 0..) |*v, i| v.* = qs.f32ToBf16(0.02 + 0.01 * @as(f32, @floatFromInt(i % 7)));
+
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{
+            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .fast_nax_smallm),
+        });
+        const wq = try case.input("wq", .uint32, &.{ d.N, d.KW }, .{
+            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .fast_nax_smallm),
+        });
+        const sc = try case.input("sc", .bfloat16, &.{ d.N, d.NG64 }, .{
+            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .fast_nax_smallm),
+            .set = .{ .literal_u16 = sc_h },
+        });
+        const bi = try case.input("bi", .bfloat16, &.{ d.N, d.NG64 }, .{
+            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .fast_nax_smallm),
+        });
+        const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{
+            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_nax_smallm),
+        });
+        const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{
+            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_nax_smallm),
+        });
+
+        for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, dst.tensor, .fast_lossless);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try y1.expectSameAs(u16, y2);
+
+        const xs = try x.logical(u16);
+        const wqs = try wq.logical(u32);
+        const scs = try sc.logical(u16);
+        const bis = try bi.logical(u16);
+        const want = try alloc.alloc(u16, M * N);
+        defer alloc.free(want);
+        const fl = try alloc.alloc(f32, M * N);
+        defer alloc.free(fl);
+        for (0..N) |ni| {
+            var w_row: [128]f32 = undefined;
+            for (0..KW) |kw| {
+                const word = wqs[ni * KW + kw];
+                const g = (kw * 8) / 64;
+                const s_v = qs.bf16ToF32(scs[ni * NG + g]);
+                const b_v = qs.bf16ToF32(bis[ni * NG + g]);
+                for (0..8) |sub| {
+                    const nib: u32 = (word >> @intCast(sub * 4)) & 0xF;
+                    w_row[kw * 8 + sub] = @as(f32, @floatFromInt(nib)) * s_v + b_v;
+                }
+            }
+            for (0..M) |mi| {
+                var acc: f64 = 0.0;
+                var abs_sum: f64 = 0.0;
+                for (0..K) |ki| {
+                    const term = @as(f64, qs.bf16ToF32(xs[mi * K + ki])) * @as(f64, w_row[ki]);
+                    acc += term;
+                    abs_sum += @abs(term);
+                }
+                want[mi * N + ni] = qs.f32ToBf16(@floatCast(acc));
+                fl[mi * N + ni] = @floatCast((2.0 * @as(f64, test_operands.fp32Gamma(K)) + @as(f64, test_operands.BF16_1ULP_REL)) * abs_sum);
+            }
+        }
+        try y1.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try y2.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try case.finish();
+    }
+
+    // 2. qs_q4_g64_mlx_qmv_nax_bf16: M in (8..16], N >= 512 (%32==0), K >= 1024 (%128==0), 16B aligned.
+    {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x0667_4201 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 11, .N = 512, .K = 1024, .KW = 128, .NG64 = 16 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const KW: usize = @intCast(d.KW);
+        const NG: usize = @intCast(d.NG64);
+
+        const sc_h = try alloc.alloc(u16, N * NG);
+        defer alloc.free(sc_h);
+        for (sc_h, 0..) |*v, i| v.* = qs.f32ToBf16(0.015 + 0.005 * @as(f32, @floatFromInt(i % 5)));
+
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{
+            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .x, .qmv_nax),
+        });
+        const wq = try case.input("wq", .uint32, &.{ d.N, d.KW }, .{
+            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .w_q, .qmv_nax),
+        });
+        const sc = try case.input("sc", .bfloat16, &.{ d.N, d.NG64 }, .{
+            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .scales, .qmv_nax),
+            .set = .{ .literal_u16 = sc_h },
+        });
+        const bi = try case.input("bi", .bfloat16, &.{ d.N, d.NG64 }, .{
+            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .biases, .qmv_nax),
+        });
+        const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{
+            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .y, .qmv_nax),
+        });
+        const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{
+            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .y, .qmv_nax),
+        });
+
+        for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.mlx_nax_qmm.q4G64Mlx(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                x.tensor,
+                wq.tensor,
+                sc.tensor,
+                bi.tensor,
+                dst.tensor,
+                @intCast(d.M),
+                @intCast(d.N),
+                @intCast(d.K),
+                null,
+                qs.mlx_nax_qmm.DEFAULT_DISPATCH_MODE,
+                .mlx,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try y1.expectSameAs(u16, y2);
+
+        const xs = try x.logical(u16);
+        const wqs = try wq.logical(u32);
+        const scs = try sc.logical(u16);
+        const bis = try bi.logical(u16);
+        const want = try alloc.alloc(u16, M * N);
+        defer alloc.free(want);
+        const fl = try alloc.alloc(f32, M * N);
+        defer alloc.free(fl);
+        for (0..N) |ni| {
+            var w_row: [1024]f32 = undefined;
+            for (0..KW) |kw| {
+                const word = wqs[ni * KW + kw];
+                const g = (kw * 8) / 64;
+                const s_v = qs.bf16ToF32(scs[ni * NG + g]);
+                const b_v = qs.bf16ToF32(bis[ni * NG + g]);
+                for (0..8) |sub| {
+                    const nib: u32 = (word >> @intCast(sub * 4)) & 0xF;
+                    w_row[kw * 8 + sub] = @as(f32, @floatFromInt(nib)) * s_v + b_v;
+                }
+            }
+            for (0..M) |mi| {
+                var acc: f64 = 0.0;
+                var abs_sum: f64 = 0.0;
+                for (0..K) |ki| {
+                    const term = @as(f64, qs.bf16ToF32(xs[mi * K + ki])) * @as(f64, w_row[ki]);
+                    acc += term;
+                    abs_sum += @abs(term);
+                }
+                want[mi * N + ni] = qs.f32ToBf16(@floatCast(acc));
+                fl[mi * N + ni] = @floatCast((2.0 * @as(f64, test_operands.fp32Gamma(K)) + @as(f64, test_operands.BF16_1ULP_REL)) * abs_sum);
+            }
+        }
+        try y1.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try y2.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try case.finish();
+    }
+}
