@@ -4,7 +4,9 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qf = @import("quickformats");
 const test_operands = @import("qs_test_operands");
+const common = @import("common.zig");
 const f32ToBf16 = qs.f32ToBf16;
 const bf16ToF32 = qs.bf16ToF32;
 
@@ -374,4 +376,516 @@ test "gpu: mxfp4 gather_qmm, qsRowQmv, qsGemmNtWiden, and uninit alloc parity" {
     uninit_b_ptr[0] = 7.5;
     try std.testing.expectEqual(@as(f32, 7.5), m.mlx_array_data_float32(uninit_b).?[0]);
     try case.finish();
+}
+
+
+fn dequantMxfpRow(mode: qs.mlx_mxfp.Mode, w_row_u32: []const u32, s_row: []const u8, gscale: f32, dst: []f32) void {
+    @setRuntimeSafety(false);
+    const K = dst.len;
+    const gs: usize = mode.groupSize();
+    const ng = K / gs;
+    switch (mode) {
+        .mxfp8 => {
+            for (0..ng) |g| {
+                const sc = qf.codecs.common.decodeE8M0(s_row[g]);
+                const base = g * 32;
+                for (0..8) |wi| {
+                    const word = w_row_u32[g * 8 + wi];
+                    inline for (0..4) |bi| {
+                        const byte: u8 = @truncate(word >> @as(u5, @intCast(bi * 8)));
+                        dst[base + wi * 4 + bi] = qf.codecs.float_fp8.decodeFp8E4M3(byte) * sc;
+                    }
+                }
+            }
+        },
+        .mxfp4 => {
+            for (0..ng) |g| {
+                const sc = qf.codecs.common.decodeE8M0(s_row[g]);
+                const base = g * 32;
+                for (0..4) |wi| {
+                    const word = w_row_u32[g * 4 + wi];
+                    inline for (0..8) |ni| {
+                        const nib: usize = @intCast((word >> @as(u5, @intCast(ni * 4))) & 0xF);
+                        dst[base + wi * 8 + ni] = qf.codecs.ocp_mx.E2M1_LUT[nib] * sc;
+                    }
+                }
+            }
+        },
+        .nvfp4 => {
+            for (0..ng) |g| {
+                const sc = qf.codecs.float_fp8.decodeFp8E4M3(s_row[g]) * gscale;
+                const base = g * 16;
+                for (0..2) |wi| {
+                    const word = w_row_u32[g * 2 + wi];
+                    inline for (0..8) |ni| {
+                        const nib: usize = @intCast((word >> @as(u5, @intCast(ni * 4))) & 0xF);
+                        dst[base + wi * 8 + ni] = qf.codecs.ocp_mx.E2M1_LUT[nib] * sc;
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn fillValidMxfpWeights(mode: qs.mlx_mxfp.Mode, w_out: []u32, s_out: []u8, seed: u64) void {
+    var rng = test_operands.Rng.init(seed);
+    switch (mode) {
+        .mxfp8 => {
+            for (w_out) |*w| {
+                var word: u32 = 0;
+                for (0..4) |bi| {
+                    // Finite non-NaN E4M3FN byte in moderate exponent range.
+                    const sign: u8 = @intCast((rng.nextU64() & 1) << 7);
+                    const exp: u8 = @intCast((3 + (rng.nextU64() % 6)) << 3);
+                    const man: u8 = @intCast(rng.nextU64() & 7);
+                    word |= @as(u32, sign | exp | man) << @intCast(bi * 8);
+                }
+                w.* = word;
+            }
+            for (s_out) |*s| s.* = @intCast(123 + (rng.nextU64() % 6));
+        },
+        .mxfp4 => {
+            for (w_out) |*w| w.* = @truncate(rng.nextU64());
+            for (s_out) |*s| s.* = @intCast(123 + (rng.nextU64() % 6));
+        },
+        .nvfp4 => {
+            for (w_out) |*w| w.* = @truncate(rng.nextU64());
+            // Positive finite E4M3FN scale bytes in [0.25, 2.0].
+            const valid_s = [_]u8{ 0x28, 0x30, 0x34, 0x38, 0x3C, 0x40 };
+            for (s_out) |*s| s.* = valid_s[rng.nextU64() % valid_s.len];
+        },
+    }
+}
+
+fn hostRefMxfpMatmul(
+    alloc: std.mem.Allocator,
+    mode: qs.mlx_mxfp.Mode,
+    x_bf16: []const u16,
+    w_u32: []const u32,
+    scales: []const u8,
+    gscale: f32,
+    out: []u16,
+    floors: []f32,
+    B: usize,
+    M: usize,
+    N: usize,
+    K: usize,
+) !void {
+    @setRuntimeSafety(false);
+    const Vec8 = @Vector(8, f32);
+    const pack_div: usize = 32 / mode.bits();
+    const kw = K / pack_div;
+    const ng = K / mode.groupSize();
+    const floor_coeff: f64 = 2.0 * @as(f64, test_operands.fp32Gamma(K)) + @as(f64, test_operands.BF16_1ULP_REL);
+
+    const x_f = try alloc.alloc(f32, B * M * K);
+    defer alloc.free(x_f);
+    for (x_bf16, 0..) |v, i| x_f[i] = bf16ToF32(v);
+
+    const w_row = try alloc.alloc(f32, K);
+    defer alloc.free(w_row);
+    for (0..B) |b| {
+        for (0..N) |n| {
+            const bn = b * N + n;
+            dequantMxfpRow(mode, w_u32[bn * kw ..][0..kw], scales[bn * ng ..][0..ng], gscale, w_row);
+            for (0..M) |m| {
+                const xr = x_f[(b * M + m) * K ..][0..K];
+                var v_acc: Vec8 = @splat(0.0);
+                var v_abs: Vec8 = @splat(0.0);
+                var k: usize = 0;
+                while (k < K) : (k += 8) {
+                    const xv: Vec8 = xr[k..][0..8].*;
+                    const wv: Vec8 = w_row[k..][0..8].*;
+                    v_acc = @mulAdd(Vec8, xv, wv, v_acc);
+                    v_abs += @abs(xv * wv);
+                }
+                out[(b * M + m) * N + n] = f32ToBf16(@reduce(.Add, v_acc));
+                floors[(b * M + m) * N + n] = @floatCast(floor_coeff * @as(f64, @reduce(.Add, v_abs)));
+            }
+        }
+    }
+}
+
+test "gpu: #667 quickgroup-nax qs_mxfp all 31 remaining QMV/QMM/gather/affine/widen kernels vs CPU f64" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    try common.requireNax(ctx.dev.info, "#667 quickgroup-nax qs_mxfp");
+    const mxfp = qs.mlx_mxfp;
+
+    // 1. All QMV & multi-row QMV kernels:
+    //    mxfp4 M=1..8 (8 kernels), mxfp8 M=1..10 (10 kernels), nvfp4 M=3 with & without global_scale (1 kernel).
+    const QmvCase = struct { mode: mxfp.Mode, B: u32, M: u32, N: u32, K: u32, use_gs: bool, seed: u64 };
+    var qmv_cases: [20]QmvCase = undefined;
+    var qi: usize = 0;
+    for (1..9) |m_val| {
+        const b_val: u32 = if (m_val == 2) 3 else 2;
+        qmv_cases[qi] = .{ .mode = .mxfp4, .B = b_val, .M = @intCast(m_val), .N = 37, .K = 64, .use_gs = false, .seed = 0x0667_7000 + qi };
+        qi += 1;
+    }
+    for (1..11) |m_val| {
+        const b_val: u32 = if (m_val == 2) 3 else 2;
+        qmv_cases[qi] = .{ .mode = .mxfp8, .B = b_val, .M = @intCast(m_val), .N = 37, .K = 64, .use_gs = false, .seed = 0x0667_7000 + qi };
+        qi += 1;
+    }
+    qmv_cases[qi] = .{ .mode = .nvfp4, .B = 2, .M = 3, .N = 37, .K = 64, .use_gs = false, .seed = 0x0667_7020 };
+    qi += 1;
+    qmv_cases[qi] = .{ .mode = .nvfp4, .B = 2, .M = 3, .N = 37, .K = 64, .use_gs = true, .seed = 0x0667_7021 };
+    qi += 1;
+
+    for (qmv_cases[0..qi]) |qc| {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = qc.seed });
+        defer case.deinit();
+        const BMNK = struct { B: i32, M: i32, N: i32, K: i32 };
+        const bmnk: BMNK = .{ .B = @intCast(qc.B), .M = @intCast(qc.M), .N = @intCast(qc.N), .K = @intCast(qc.K) };
+        const d = if (qc.M == 1)
+            try case.dimsAllow(bmnk, .{ .one = &.{.M} })
+        else
+            try case.dims(bmnk);
+
+        const B: usize = qc.B;
+        const M: usize = qc.M;
+        const N: usize = qc.N;
+        const K: usize = qc.K;
+        const kw: usize = K / (32 / qc.mode.bits());
+        const ng: usize = K / qc.mode.groupSize();
+
+        const w_h = try alloc.alloc(u32, B * N * kw);
+        defer alloc.free(w_h);
+        const s_h = try alloc.alloc(u8, B * N * ng);
+        defer alloc.free(s_h);
+        fillValidMxfpWeights(qc.mode, w_h, s_h, qc.seed ^ 0xA5A5);
+
+        const x_op = try case.input("x", .bfloat16, &.{ d.B, d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_op = try case.input("w", .uint32, &.{ d.B, d.N, @intCast(kw) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = w_h },
+        });
+        const s_op = try case.input("s", .uint8, &.{ d.B, d.N, @intCast(ng) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = s_h },
+        });
+        const gs_vals = [_]f32{ 1344.0, 1344.0, 1344.0, 1344.0 }; // 1344 / (448*6) = 0.5 exact
+        const gs_op_opt = if (qc.use_gs) try case.input("gs", .float32, &.{4}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &gs_vals },
+        }) else null;
+        const y1 = try case.output("y1", .bfloat16, &.{ d.B, d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y2 = try case.output("y2", .bfloat16, &.{ d.B, d.M, d.N }, .{ .layout = .packed_no_contract });
+
+        for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try mxfp.qmv(ctx.dev, &ctx.pipelines, &enc, qc.mode, x_op.tensor, w_op.tensor, s_op.tensor, if (gs_op_opt) |g| g.tensor else null, dst.tensor, qc.B, qc.M, qc.N, qc.K, .fast_lossless);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try y1.expectSameAs(u16, y2);
+
+        const gsc: f32 = if (qc.use_gs) (gs_vals[0] / (448.0 * 6.0)) else 1.0;
+        const want = try alloc.alloc(u16, B * M * N);
+        defer alloc.free(want);
+        const fl = try alloc.alloc(f32, B * M * N);
+        defer alloc.free(fl);
+        try hostRefMxfpMatmul(alloc, qc.mode, try x_op.logical(u16), w_h, s_h, gsc, want, fl, B, M, N, K);
+        try y1.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try y2.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try case.finish();
+    }
+
+    // 2. All 5 NAX QMM kernels:
+    //    qs_mxfp4_qmm_nax, qs_nvfp4_qmm_nax, qs_mxfp8_qmm_nax, qs_mxfp8_qmm_nax_64x128, qs_mxfp8_qmm_nax_128x64_bk64_8sg.
+    const QmmNaxCase = struct { mode: mxfp.Mode, M: u32, N: u32, K: u32, use_gs: bool, seed: u64 };
+    const nax_cases = [_]QmmNaxCase{
+        .{ .mode = .mxfp4, .M = 67, .N = 69, .K = 128, .use_gs = false, .seed = 0x0667_7101 },
+        .{ .mode = .nvfp4, .M = 67, .N = 69, .K = 128, .use_gs = true, .seed = 0x0667_7102 },
+        .{ .mode = .mxfp8, .M = 35, .N = 69, .K = 128, .use_gs = false, .seed = 0x0667_7103 },
+        // t64x128 = ceilDiv(67,64)*ceilDiv(10240,128) = 2*80 = 160 >= 160, M < 128 -> qs_mxfp8_qmm_nax_64x128
+        .{ .mode = .mxfp8, .M = 67, .N = 10240, .K = 64, .use_gs = false, .seed = 0x0667_7104 },
+        // t128x64 = ceilDiv(131,128)*ceilDiv(7680,64) = 2*120 = 240 >= 240, K%64==0 -> qs_mxfp8_qmm_nax_128x64_bk64_8sg
+        .{ .mode = .mxfp8, .M = 131, .N = 7680, .K = 64, .use_gs = false, .seed = 0x0667_7105 },
+    };
+    for (nax_cases) |nc| {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = nc.seed });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = @as(i32, @intCast(nc.M)), .N = @as(i32, @intCast(nc.N)), .K = @as(i32, @intCast(nc.K)) });
+        const M: usize = nc.M;
+        const N: usize = nc.N;
+        const K: usize = nc.K;
+        const kw: usize = K / (32 / nc.mode.bits());
+        const ng: usize = K / nc.mode.groupSize();
+
+        const w_h = try alloc.alloc(u32, N * kw);
+        defer alloc.free(w_h);
+        const s_h = try alloc.alloc(u8, N * ng);
+        defer alloc.free(s_h);
+        fillValidMxfpWeights(nc.mode, w_h, s_h, nc.seed ^ 0x5A5A);
+
+        const x_op = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_op = try case.input("w", .uint32, &.{ d.N, @intCast(kw) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = w_h },
+        });
+        const s_op = try case.input("s", .uint8, &.{ d.N, @intCast(ng) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = s_h },
+        });
+        const gs_vals = [_]f32{ 1344.0, 1344.0, 1344.0, 1344.0 };
+        const gs_op_opt = if (nc.use_gs) try case.input("gs", .float32, &.{4}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &gs_vals },
+        }) else null;
+        const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+
+        for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try mxfp.qmmNax(ctx.dev, &ctx.pipelines, &enc, nc.mode, x_op.tensor, w_op.tensor, s_op.tensor, if (gs_op_opt) |g| g.tensor else null, dst.tensor, 1, nc.M, nc.N, nc.K, .fast_lossless);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try y1.expectSameAs(u16, y2);
+
+        const gsc: f32 = if (nc.use_gs) (gs_vals[0] / (448.0 * 6.0)) else 1.0;
+        const want = try alloc.alloc(u16, M * N);
+        defer alloc.free(want);
+        const fl = try alloc.alloc(f32, M * N);
+        defer alloc.free(fl);
+        try hostRefMxfpMatmul(alloc, nc.mode, try x_op.logical(u16), w_h, s_h, gsc, want, fl, 1, M, N, K);
+        try y1.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try y2.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try case.finish();
+    }
+
+    // 3. All 3 gather_qmm kernels: qs_gather_qmm_{mxfp4,mxfp8,nvfp4}.
+    for ([_]mxfp.Mode{ .mxfp4, .mxfp8, .nvfp4 }, 0..) |mode, mi| {
+        const seed: u64 = 0x0667_7200 + mi;
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = seed });
+        defer case.deinit();
+        const d = try case.dims(.{ .E = 4, .MB = 3, .R = 2, .N = 37, .K = 64, .LB = 5 });
+        const E: usize = @intCast(d.E);
+        const MB: usize = @intCast(d.MB);
+        const R: usize = @intCast(d.R);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const LB: usize = @intCast(d.LB);
+        const kw: usize = K / (32 / mode.bits());
+        const ng: usize = K / mode.groupSize();
+
+        const w_h = try alloc.alloc(u32, E * N * kw);
+        defer alloc.free(w_h);
+        const s_h = try alloc.alloc(u8, E * N * ng);
+        defer alloc.free(s_h);
+        fillValidMxfpWeights(mode, w_h, s_h, seed ^ 0x33CC);
+
+        const lhs_vals = [_]u32{ 3, 0, 4 };
+        const rhs_vals = [_]u32{ 2, 0, 3 };
+        const gs_vals = [_]f32{ 1344.0, 2688.0, 672.0, 1344.0 };
+
+        const x_op = try case.input("x", .bfloat16, &.{ d.LB, d.R, d.K }, .{ .layout = .packed_no_contract });
+        const w_op = try case.input("w", .uint32, &.{ d.E, d.N, @intCast(kw) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = w_h } });
+        const s_op = try case.input("s", .uint8, &.{ d.E, d.N, @intCast(ng) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = s_h } });
+        const li_op = try case.input("li", .uint32, &.{d.MB}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &lhs_vals } });
+        const ri_op = try case.input("ri", .uint32, &.{d.MB}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &rhs_vals } });
+        const gs_op_opt = if (mode == .nvfp4) try case.input("gs", .float32, &.{d.E}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &gs_vals } }) else null;
+        const y1 = try case.output("y1", .bfloat16, &.{ d.MB, d.R, d.N }, .{ .layout = .packed_no_contract });
+        const y2 = try case.output("y2", .bfloat16, &.{ d.MB, d.R, d.N }, .{ .layout = .packed_no_contract });
+
+        const gparams: mxfp.QsMxfpGatherQmmParams = .{
+            .M_batch = @intCast(MB),
+            .R = @intCast(R),
+            .N = @intCast(N),
+            .K = @intCast(K),
+            .E = @intCast(E),
+            .lhs_batches = @intCast(LB),
+            .has_lhs_idx = 1,
+            .has_rhs_idx = 1,
+            .lhs_is_u32 = 1,
+            .rhs_is_u32 = 1,
+            .io_dtype = 1,
+            .has_global_scale = if (mode == .nvfp4) 1 else 0,
+        };
+        for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try mxfp.gatherQmm(ctx.dev, &ctx.pipelines, &enc, mode, x_op.tensor, w_op.tensor, s_op.tensor, li_op.tensor, ri_op.tensor, if (gs_op_opt) |g| g.tensor else null, dst.tensor, gparams, .fast_lossless);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try y1.expectSameAs(u16, y2);
+
+        const xs = try x_op.logical(u16);
+        const want = try alloc.alloc(u16, MB * R * N);
+        defer alloc.free(want);
+        const fl = try alloc.alloc(f32, MB * R * N);
+        defer alloc.free(fl);
+        const w_row = try alloc.alloc(f32, K);
+        defer alloc.free(w_row);
+        const floor_coeff: f64 = 2.0 * @as(f64, test_operands.fp32Gamma(K)) + @as(f64, test_operands.BF16_1ULP_REL);
+        for (0..MB) |bi| {
+            const lb = lhs_vals[bi];
+            const e = rhs_vals[bi];
+            const gsc: f32 = if (mode == .nvfp4) (gs_vals[e] / (448.0 * 6.0)) else 1.0;
+            for (0..N) |n| {
+                const en = e * N + n;
+                dequantMxfpRow(mode, w_h[en * kw ..][0..kw], s_h[en * ng ..][0..ng], gsc, w_row);
+                for (0..R) |r| {
+                    var acc: f64 = 0.0;
+                    var abs_sum: f64 = 0.0;
+                    for (0..K) |k| {
+                        const term = @as(f64, bf16ToF32(xs[(lb * R + r) * K + k])) * @as(f64, w_row[k]);
+                        acc += term;
+                        abs_sum += @abs(term);
+                    }
+                    want[(bi * R + r) * N + n] = f32ToBf16(@floatCast(acc));
+                    fl[(bi * R + r) * N + n] = @floatCast(floor_coeff * abs_sum);
+                }
+            }
+        }
+        try y1.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try y2.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try case.finish();
+    }
+
+    // 4. qs_affine_qmv_row_inv (bits=8 affine QMV, B=2, M=3, N=37, K=64, gs=32).
+    {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x0667_7301 });
+        defer case.deinit();
+        const d = try case.dims(.{ .B = 2, .M = 3, .N = 37, .K = 64, .GS = 32 });
+        const B: usize = @intCast(d.B);
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const GS: usize = @intCast(d.GS);
+        const KW: usize = K / 4;
+        const NG: usize = K / GS;
+
+        const sc_h = try alloc.alloc(u16, B * N * NG);
+        defer alloc.free(sc_h);
+        for (sc_h, 0..) |*v, i| v.* = f32ToBf16(0.005 + 0.002 * @as(f32, @floatFromInt(i % 5)));
+
+        const x_op = try case.input("x", .bfloat16, &.{ d.B, d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_op = try case.input("w", .uint32, &.{ d.B, d.N, @intCast(KW) }, .{ .layout = .packed_no_contract });
+        const s_op = try case.input("s", .bfloat16, &.{ d.B, d.N, @intCast(NG) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = sc_h } });
+        const b_op = try case.input("b", .bfloat16, &.{ d.B, d.N, @intCast(NG) }, .{ .layout = .packed_no_contract });
+        const y1 = try case.output("y1", .bfloat16, &.{ d.B, d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y2 = try case.output("y2", .bfloat16, &.{ d.B, d.M, d.N }, .{ .layout = .packed_no_contract });
+
+        for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try mxfp.affineQmvRowInv(ctx.dev, &ctx.pipelines, &enc, x_op.tensor, w_op.tensor, s_op.tensor, b_op.tensor, dst.tensor, @intCast(B), @intCast(M), @intCast(N), @intCast(K), @intCast(GS), .mlx);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try y1.expectSameAs(u16, y2);
+
+        const xs = try x_op.logical(u16);
+        const ws = try w_op.logical(u32);
+        const ss = try s_op.logical(u16);
+        const bs = try b_op.logical(u16);
+        const want = try alloc.alloc(u16, B * M * N);
+        defer alloc.free(want);
+        const fl = try alloc.alloc(f32, B * M * N);
+        defer alloc.free(fl);
+        const floor_coeff: f64 = 2.0 * @as(f64, test_operands.fp32Gamma(K)) + @as(f64, test_operands.BF16_1ULP_REL);
+        for (0..B) |b| {
+            for (0..N) |n| {
+                const bn = b * N + n;
+                for (0..M) |m| {
+                    var acc: f64 = 0.0;
+                    var abs_sum: f64 = 0.0;
+                    for (0..K) |k| {
+                        const g = k / GS;
+                        const q: u32 = (ws[bn * KW + (k >> 2)] >> @intCast((k & 3) * 8)) & 0xFF;
+                        const wv: f64 = @as(f64, @floatFromInt(q)) * @as(f64, bf16ToF32(ss[bn * NG + g])) + @as(f64, bf16ToF32(bs[bn * NG + g]));
+                        const term = @as(f64, bf16ToF32(xs[(b * M + m) * K + k])) * wv;
+                        acc += term;
+                        abs_sum += @abs(term);
+                    }
+                    want[(b * M + m) * N + n] = f32ToBf16(@floatCast(acc));
+                    fl[(b * M + m) * N + n] = @floatCast(floor_coeff * abs_sum);
+                }
+            }
+        }
+        try y1.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try y2.expectBf16Floors(want, fl, test_operands.BF16_2ULP_REL);
+        try case.finish();
+    }
+
+    // 5. All 4 remaining gemm_nt_widen kernels: f16, f32, mixed (bf16 x f16), and fallback (bf16 x f32).
+    const WidenCase = struct { a_dt: qs.DType, b_dt: qs.DType, kblk: u32, fallback: bool, seed: u64 };
+    const widen_cases = [_]WidenCase{
+        .{ .a_dt = .float16, .b_dt = .float16, .kblk = 32, .fallback = false, .seed = 0x0667_7401 },
+        .{ .a_dt = .float32, .b_dt = .float32, .kblk = 0, .fallback = false, .seed = 0x0667_7402 },
+        .{ .a_dt = .bfloat16, .b_dt = .float16, .kblk = 32, .fallback = false, .seed = 0x0667_7403 },
+        .{ .a_dt = .bfloat16, .b_dt = .float32, .kblk = 32, .fallback = true, .seed = 0x0667_7404 },
+    };
+    for (widen_cases) |wc| {
+        var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = wc.seed });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 67, .N = 69, .K = 72 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+
+        const a_op = try case.input("a", wc.a_dt, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const b_op = try case.input("b", wc.b_dt, &.{ d.N, d.K }, .{ .layout = .packed_no_contract });
+        const y1 = try case.output("y1", .float32, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y2 = try case.output("y2", .float32, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+
+        for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            if (wc.fallback) {
+                try mxfp.gemmNtWidenFallbackForTest(ctx.dev, &ctx.pipelines, &enc, a_op.tensor, b_op.tensor, dst.tensor, @intCast(M), @intCast(N), @intCast(K), wc.kblk, .fast_lossless);
+            } else {
+                try mxfp.gemmNtWiden(ctx.dev, &ctx.pipelines, &enc, a_op.tensor, b_op.tensor, dst.tensor, @intCast(M), @intCast(N), @intCast(K), wc.kblk, .fast_lossless);
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try y1.expectSameAs(f32, y2);
+
+        const a_f = try alloc.alloc(f32, M * K);
+        defer alloc.free(a_f);
+        switch (wc.a_dt) {
+            .float32 => @memcpy(a_f, try a_op.logical(f32)),
+            .bfloat16 => for (try a_op.logical(u16), 0..) |v, i| {
+                a_f[i] = bf16ToF32(v);
+            },
+            .float16 => for (try a_op.logical(u16), 0..) |v, i| {
+                const h: f16 = @bitCast(v);
+                a_f[i] = @floatCast(h);
+            },
+            else => unreachable,
+        }
+        const b_f = try alloc.alloc(f32, N * K);
+        defer alloc.free(b_f);
+        switch (wc.b_dt) {
+            .float32 => @memcpy(b_f, try b_op.logical(f32)),
+            .bfloat16 => for (try b_op.logical(u16), 0..) |v, i| {
+                b_f[i] = bf16ToF32(v);
+            },
+            .float16 => for (try b_op.logical(u16), 0..) |v, i| {
+                const h: f16 = @bitCast(v);
+                b_f[i] = @floatCast(h);
+            },
+            else => unreachable,
+        }
+        const want = try alloc.alloc(f32, M * N);
+        defer alloc.free(want);
+        for (0..M) |m| {
+            for (0..N) |n| {
+                var acc: f64 = 0.0;
+                for (0..K) |k| acc += @as(f64, a_f[m * K + k]) * @as(f64, b_f[n * K + k]);
+                want[m * N + n] = @floatCast(acc);
+            }
+        }
+        const tol: f32 = if (wc.a_dt == .float32 and wc.b_dt == .float32) 1e-3 else 5e-2;
+        try y1.expectNear(f32, want, tol, 2e-2);
+        try y2.expectNear(f32, want, tol, 2e-2);
+        try case.finish();
+    }
 }
