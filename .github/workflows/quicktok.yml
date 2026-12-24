@@ -29,6 +29,12 @@ name: Quicktok
       - 'scripts/ci/fetch-pinned.sh'
       - '.github/workflows/quicktok.yml'
   workflow_dispatch: {}
+  # ci.yml calls this for every full run. Only then does the Mac target run; pull requests and main use Linux.
+  workflow_call:
+    inputs:
+      mac:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,8 +49,15 @@ jobs:
     permissions: {}
     with:
       lanes: |
-        darwin-arm64 macos_arm64 xcode-27
         linux-arm64 linux_arm64 ubuntu-24.04-arm
+
+  route-mac:
+    if: ${{ inputs.mac }}
+    uses: ./.github/workflows/darkbloom-route.yml
+    permissions: {}
+    with:
+      lanes: |
+        darwin-arm64 macos_arm64 xcode-27
 
   seed-golden:
     name: Seed HF golden bundle & verify 100% template coverage (Linux)
@@ -130,16 +143,17 @@ jobs:
 
   verify:
     name: Native Zig quicktok & quickserve verify (${{ matrix.target }})
-    needs: [route, seed-golden]
+    needs: [route, route-mac, seed-golden]
+    if: ${{ !cancelled() && needs.route.result == 'success' && needs.seed-golden.result == 'success' && (!inputs.mac || needs.route-mac.result == 'success') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {runner: xcode-27, target: darwin-arm64, host: Darwin-arm64, zig: aarch64-macos}
-          - {runner: ubuntu-24.04, target: linux-x86_64, host: Linux-x86_64, zig: x86_64-linux}
-          - {runner: ubuntu-24.04-arm, target: linux-arm64, host: Linux-aarch64, zig: aarch64-linux}
-    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || matrix.runner }}
+        include: >-
+          ${{ fromJSON(inputs.mac
+          && '[{"runner":"xcode-27","target":"darwin-arm64","host":"Darwin-arm64","zig":"aarch64-macos"},{"runner":"ubuntu-24.04","target":"linux-x86_64","host":"Linux-x86_64","zig":"x86_64-linux"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","host":"Linux-aarch64","zig":"aarch64-linux"}]'
+          || '[{"runner":"ubuntu-24.04","target":"linux-x86_64","host":"Linux-x86_64","zig":"x86_64-linux"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","host":"Linux-aarch64","zig":"aarch64-linux"}]') }}
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

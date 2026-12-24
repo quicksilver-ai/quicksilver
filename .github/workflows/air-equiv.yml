@@ -1,28 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Metal AIR Equivalence
 
-# Runs on PRs only (no push-to-main trigger; #1340) whenever any input to the
-# build-emitted Metal unit dump, shared kernel headers, or the checker changes.
+# Called by ci.yml for every full run, so the merge batch checks it against main before the merge. Not run on a pull
+# request: it needs a Mac.
 "on":
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - 'packages/groups/**'
-      - 'packages/mlx_stock_metal/**'
-      - 'src/metal_units.zig'
-      - 'src/backend/math_mode.zig'
-      - 'scripts/qs_aot.zig'
-      - 'build.zig'
-      - 'scripts/check-llm-air-equiv.py'
-      - 'scripts/test-check-llm-air-equiv.py'
-      - 'scripts/ci/pins.tsv'
-      - 'scripts/ci/fetch-pinned.sh'
-      - '.github/workflows/air-equiv.yml'
-
-concurrency:
-  group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  workflow_call: {}
 
 permissions:
   contents: read
@@ -33,7 +15,6 @@ defaults:
 
 jobs:
   route:
-    if: ${{ github.event.pull_request.draft == false }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -44,7 +25,7 @@ jobs:
   air-equiv:
     name: Metal AIR equivalence (macOS)
     needs: [route]
-    if: ${{ !cancelled() && github.event.pull_request.draft == false }}
+    if: ${{ !cancelled() }}
     timeout-minutes: 15
     runs-on: ${{ (needs.route.result == 'success' && fromJSON(needs.route.outputs.routes)['air-equiv']) || 'ubuntu-24.04' }}
     env:
@@ -88,8 +69,9 @@ jobs:
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
-      - name: Check LLM Metal AIR equivalence against PR base
-        run: scripts/ci/run-test scripts/check-llm-air-equiv.py --baseline-rev "${{ github.event.pull_request.base.sha }}"
+      # On main itself the comparison is with the commit before the push, not with main.
+      - name: Check LLM Metal AIR equivalence against main
+        run: scripts/ci/run-test scripts/check-llm-air-equiv.py --base-ref "${{ github.ref == 'refs/heads/main' && 'HEAD^1' || 'origin/main' }}"
 
       - name: Run AIR equivalence checker unit and mutant tests
         run: scripts/ci/run-test scripts/test-check-llm-air-equiv.py -v
