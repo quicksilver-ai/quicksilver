@@ -369,7 +369,7 @@ pub fn allowEmptyVerifiedSection(has_resolution: bool, manifest_dep_count: usize
 pub fn formatHashMismatchDiagAlloc(a: Allocator, pkg_name: []const u8) Allocator.Error![]u8 {
     return std.fmt.allocPrint(
         a,
-        "qpk install: installed package '{s}' in .quickpack does not match quickpack.lock (HashMismatch); run `qpk verify` to inspect or `qpk clean && qpk install --frozen` to restore",
+        "qpk: installed package '{s}' in .quickpack does not match quickpack.lock (HashMismatch); run `qpk verify` to inspect or `qpk clean && qpk install --frozen` to restore",
         .{pkg_name},
     );
 }

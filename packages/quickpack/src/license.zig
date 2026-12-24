@@ -2088,6 +2088,60 @@ pub fn coverEntry(
     };
 }
 
+const PrimarySelection = struct {
+    spdx: []const u8,
+    category: LicenseCategory,
+    from_readme: bool,
+};
+
+/// Single-owner 4-step primary license selection shared by `finalizeReport` and `declaredLicense`:
+/// 1. Dual root `LICENSE-MIT` + `LICENSE-APACHE*` (or `LICENSE` MIT + `LICENSE-APACHE*`).
+/// 2. First non-source-header, non-README finding with a known license category.
+/// 3. First README frontmatter finding with a known license category.
+/// 4. First non-README finding (any category), falling back to the first finding overall.
+fn selectPrimaryLicense(
+    comptime FindingT: type,
+    findings: []const FindingT,
+    root_has_mit: bool,
+    root_has_apache: bool,
+    root_has_named_mit: bool,
+    root_has_named_apache: bool,
+) ?PrimarySelection {
+    if (root_has_mit and root_has_apache) {
+        const is_rust_dual = root_has_named_mit and root_has_named_apache;
+        return .{
+            .spdx = if (is_rust_dual) "MIT OR Apache-2.0" else "MIT AND Apache-2.0",
+            .category = .permissive,
+            .from_readme = false,
+        };
+    }
+    for (findings) |f| {
+        const from_hdr = if (@hasField(FindingT, "from_source_header")) f.from_source_header else false;
+        const cat = if (@hasField(FindingT, "category")) f.category else classifySpdx(f.spdx);
+        if (!from_hdr and !f.from_readme and cat != .unknown_or_missing) {
+            return .{ .spdx = f.spdx, .category = cat, .from_readme = false };
+        }
+    }
+    for (findings) |f| {
+        const cat = if (@hasField(FindingT, "category")) f.category else classifySpdx(f.spdx);
+        if (f.from_readme and cat != .unknown_or_missing) {
+            return .{ .spdx = f.spdx, .category = cat, .from_readme = true };
+        }
+    }
+    for (findings) |f| {
+        if (!f.from_readme) {
+            const cat = if (@hasField(FindingT, "category")) f.category else classifySpdx(f.spdx);
+            return .{ .spdx = f.spdx, .category = cat, .from_readme = false };
+        }
+    }
+    if (findings.len > 0) {
+        const f = findings[0];
+        const cat = if (@hasField(FindingT, "category")) f.category else classifySpdx(f.spdx);
+        return .{ .spdx = f.spdx, .category = cat, .from_readme = f.from_readme };
+    }
+    return null;
+}
+
 fn finalizeReport(
     allocator: Allocator,
     report: *LicenseReport,
@@ -2100,49 +2154,17 @@ fn finalizeReport(
 ) error{ OutOfMemory, LicenseAccountingMismatch }!void {
     try report.verifyAccounting();
 
-    // Determine primary license summary:
-    // - Rust-style `LICENSE-MIT` + `LICENSE-APACHE*` (with or without a generic `LICENSE`) -> `MIT OR Apache-2.0`.
-    // - Primary `LICENSE` (MIT) alongside `LICENSE-APACHE*` without `LICENSE-MIT` -> `MIT AND Apache-2.0`.
-    if (root_has_mit and root_has_apache) {
-        const is_rust_dual = root_has_named_mit and root_has_named_apache;
-        report.primary_license = try allocator.dupe(u8, if (is_rust_dual) "MIT OR Apache-2.0" else "MIT AND Apache-2.0");
-        report.primary_category = .permissive;
-        report.primary_from_readme = false;
-    }
-    if (report.primary_license == null) {
-        for (report.findings.items) |f| {
-            if (!f.from_source_header and !f.from_readme and f.category != .unknown_or_missing) {
-                report.primary_license = try allocator.dupe(u8, f.spdx);
-                report.primary_category = f.category;
-                report.primary_from_readme = false;
-                break;
-            }
-        }
-    }
-    if (report.primary_license == null) {
-        for (report.findings.items) |f| {
-            if (f.from_readme and f.category != .unknown_or_missing) {
-                report.primary_license = try allocator.dupe(u8, f.spdx);
-                report.primary_category = f.category;
-                report.primary_from_readme = true;
-                break;
-            }
-        }
-    }
-    if (report.primary_license == null) {
-        for (report.findings.items) |f| {
-            if (!f.from_readme) {
-                report.primary_license = try allocator.dupe(u8, f.spdx);
-                report.primary_category = f.category;
-                report.primary_from_readme = false;
-                break;
-            }
-        }
-    }
-    if (report.primary_license == null and report.findings.items.len > 0) {
-        report.primary_license = try allocator.dupe(u8, report.findings.items[0].spdx);
-        report.primary_category = report.findings.items[0].category;
-        report.primary_from_readme = report.findings.items[0].from_readme;
+    if (selectPrimaryLicense(
+        LicenseFinding,
+        report.findings.items,
+        root_has_mit,
+        root_has_apache,
+        root_has_named_mit,
+        root_has_named_apache,
+    )) |sel| {
+        report.primary_license = try allocator.dupe(u8, sel.spdx);
+        report.primary_category = sel.category;
+        report.primary_from_readme = sel.from_readme;
     }
     if (report.primary_license) |pl| {
         if (spdxRequiresAttribution(pl)) report.requires_attribution = true;
@@ -2574,41 +2596,16 @@ pub fn declaredLicense(allocator: Allocator, dir: *const store.Dir) DeclaredErro
         }
     }
 
-    if (root_has_mit and root_has_apache) {
-        const is_rust_dual = root_has_named_mit and root_has_named_apache;
-        out.primary = try allocator.dupe(u8, if (is_rust_dual) "MIT OR Apache-2.0" else "MIT AND Apache-2.0");
-        out.primary_from_readme = false;
-    }
-    if (out.primary == null) {
-        for (out.findings.items) |f| {
-            if (!f.from_readme and classifySpdx(f.spdx) != .unknown_or_missing) {
-                out.primary = try allocator.dupe(u8, f.spdx);
-                out.primary_from_readme = false;
-                break;
-            }
-        }
-    }
-    if (out.primary == null) {
-        for (out.findings.items) |f| {
-            if (f.from_readme and classifySpdx(f.spdx) != .unknown_or_missing) {
-                out.primary = try allocator.dupe(u8, f.spdx);
-                out.primary_from_readme = true;
-                break;
-            }
-        }
-    }
-    if (out.primary == null) {
-        for (out.findings.items) |f| {
-            if (!f.from_readme) {
-                out.primary = try allocator.dupe(u8, f.spdx);
-                out.primary_from_readme = false;
-                break;
-            }
-        }
-    }
-    if (out.primary == null and out.findings.items.len > 0) {
-        out.primary = try allocator.dupe(u8, out.findings.items[0].spdx);
-        out.primary_from_readme = out.findings.items[0].from_readme;
+    if (selectPrimaryLicense(
+        DeclaredFinding,
+        out.findings.items,
+        root_has_mit,
+        root_has_apache,
+        root_has_named_mit,
+        root_has_named_apache,
+    )) |sel| {
+        out.primary = try allocator.dupe(u8, sel.spdx);
+        out.primary_from_readme = sel.from_readme;
     }
 
     return out;

@@ -416,3 +416,15 @@ YAML
     "$qpk" verify --endpoint cpu --device profiles/dev-a.yaml
     "$qpk" install --frozen --allow-builds --endpoint cpu --device profiles/dev-a.yaml
 )
+
+# Fresh-user global `qpk list -g` / `status -g` must exit 0, print the empty
+# global summary, and create no files under `$QUICKPACK_HOME/global/`.
+fresh_global_home="$work/fresh-global-home"
+(
+    cd "$work"
+    QUICKPACK_HOME="$fresh_global_home" "$qpk" list -g >"$work/fresh-list-g.log" 2>&1
+    grep -Fq 'Global packages: none' "$work/fresh-list-g.log"
+    QUICKPACK_HOME="$fresh_global_home" "$qpk" status -g >"$work/fresh-status-g.log" 2>&1
+    grep -Fq 'Global packages: none' "$work/fresh-status-g.log"
+    test -z "$(ls -A "$fresh_global_home/global" 2>/dev/null || true)"
+)
