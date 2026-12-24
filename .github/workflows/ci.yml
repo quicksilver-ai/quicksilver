@@ -66,6 +66,7 @@ jobs:
             --head "${{ github.event.pull_request.head.sha }}" \
             --ref "${{ github.ref }}" \
             --repo-name "${{ github.repository }}" \
+            --head-repo "${{ github.event.pull_request.head.repo.full_name }}" \
             --check-batch-tree \
             --github-output "$GITHUB_OUTPUT"
 
@@ -707,8 +708,12 @@ jobs:
             echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "push" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
-            echo "::error::batch_tree_verified=true is only valid on push (event=${EVENT_NAME})"
+          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "pull_request" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on push or pull_request (event=${EVENT_NAME})"
+            failed=1
+          fi
+          if [ "$BATCH_TREE_VERIFIED" = "true" ] && [ "$RUN_BUILDS" != "false" ]; then
+            echo "::error::batch_tree_verified=true requires run_builds=false (run_builds=${RUN_BUILDS:-missing})"
             failed=1
           fi
           if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ] && [ "$BATCH_TREE_VERIFIED" != "true" ]; then
@@ -755,11 +760,13 @@ jobs:
               echo "::error::PR prerequisite pr-fast-gate did not succeed (result=${RES_FAST_GATE:-missing})"
               failed=1
             fi
-            if [ "$RUN_E_CHECKS" = "true" ] || [ "$RUN_E_CHECKS" = "false" ]; then
-              expect_pkg_graph="$RUN_E_CHECKS"
-            else
+            if [ "$RUN_E_CHECKS" != "true" ] && [ "$RUN_E_CHECKS" != "false" ]; then
               echo "::error::Invalid pr-fast-gate run_e_checks flag (${RUN_E_CHECKS:-missing})"
               failed=1
+            elif [ "$RUN_BUILDS" = "false" ]; then
+              expect_pkg_graph="false"
+            else
+              expect_pkg_graph="$RUN_E_CHECKS"
             fi
           else
             if [ "$RES_FAST_GATE" != "skipped" ]; then
@@ -1117,8 +1124,12 @@ jobs:
             echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "push" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
-            echo "::error::batch_tree_verified=true is only valid on push (event=${EVENT_NAME})"
+          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "pull_request" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on push or pull_request (event=${EVENT_NAME})"
+            failed=1
+          fi
+          if [ "$BATCH_TREE_VERIFIED" = "true" ] && [ "$RUN_BUILDS" != "false" ]; then
+            echo "::error::batch_tree_verified=true requires run_builds=false (run_builds=${RUN_BUILDS:-missing})"
             failed=1
           fi
           if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ] && [ "$BATCH_TREE_VERIFIED" != "true" ]; then

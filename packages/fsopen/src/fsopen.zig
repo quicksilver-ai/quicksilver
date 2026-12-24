@@ -783,6 +783,27 @@ pub fn readFdAlloc(allocator: Allocator, fd: Fd, max_bytes: usize) Error![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
+/// Reads exactly `dst.len` bytes from `fd` starting at `offset` via POSIX `pread`, without
+/// modifying the file descriptor's seek offset (safe to call concurrently from multiple threads
+/// on the same `fd`). Retries `EINTR` and loops on short reads; returns `Error.Io` on EOF before
+/// `dst.len` bytes are read or on any I/O error.
+pub fn preadExact(fd: Fd, offset: u64, dst: []u8) Error!void {
+    var done: usize = 0;
+    while (done < dst.len) {
+        const cur_off = std.math.add(u64, offset, @as(u64, @intCast(done))) catch return Error.Io;
+        const off_i64 = std.math.cast(i64, cur_off) orelse return Error.Io;
+        const remaining = dst.len - done;
+        const want: usize = @min(remaining, std.math.maxInt(i32));
+        const rc = std.c.pread(fd, dst.ptr + done, want, off_i64);
+        if (rc < 0) {
+            if (std.posix.errno(rc) == .INTR) continue;
+            return Error.Io;
+        }
+        if (rc == 0) return Error.Io;
+        done += @intCast(rc);
+    }
+}
+
 /// Opens and reads a whole regular file up to `policy.max_bytes`, failing with
 /// `Error.TooLarge` if the file exceeds `policy.max_bytes`.
 pub fn readAlloc(allocator: Allocator, anchor_fd: Fd, path: []const u8, policy: Policy) Error![]u8 {
@@ -963,6 +984,26 @@ pub fn mapFileReadOnly(file: *const File, len: usize) Error!MappedFile {
         0,
     ) catch return Error.Io;
     return .{ .data = mapped };
+}
+
+/// Allocates `len` bytes of read-write anonymous virtual memory (`MAP_PRIVATE | MAP_ANONYMOUS`),
+/// page-aligned for zero-copy Metal `newBufferWithBytesNoCopy` weight buffers (`#1422`).
+/// Caller must release with `unmapAnonymous`. Refuses `len == 0`.
+pub fn mapAnonymous(len: usize) Error![]align(std.heap.page_size_min) u8 {
+    if (len == 0) return Error.NotRegular;
+    return std.posix.mmap(
+        null,
+        len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    ) catch return Error.Io;
+}
+
+/// Releases an anonymous mapping created by `mapAnonymous`, returning physical pages to the OS.
+pub fn unmapAnonymous(buf: []align(std.heap.page_size_min) u8) void {
+    std.posix.munmap(buf);
 }
 
 /// Opens a regular file via `openFile`, refuses size 0 before mapping, and returns

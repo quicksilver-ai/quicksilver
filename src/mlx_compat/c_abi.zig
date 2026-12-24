@@ -363,6 +363,52 @@ fn implGetEnableTf32() AbiError!c_int {
     return if (enabled) 1 else 0;
 }
 
+fn implQuantizedMatmulGlobalScale(
+    res_ctx: ?*?*anyopaque,
+    x_ctx: ?*anyopaque,
+    w_ctx: ?*anyopaque,
+    scales_ctx: ?*anyopaque,
+    biases_ctx: ?*anyopaque,
+    transpose: bool,
+    has_group_size: bool,
+    group_size: c_int,
+    has_bits: bool,
+    bits: c_int,
+    mode: ?[*:0]const u8,
+    global_scale_ctx: ?*anyopaque,
+    stream_ctx: ?*anyopaque,
+) AbiError!c_int {
+    const out_slot = res_ctx orelse {
+        Err.set("qs_mlx_quantized_matmul_global_scale: null res_ctx");
+        return error.InvalidArg;
+    };
+    var out_arr: mlx.mlx_array = .{ .ctx = out_slot.* };
+    const rc = mlx.mlx_quantized_matmul_global_scale(
+        &out_arr,
+        .{ .ctx = x_ctx },
+        .{ .ctx = w_ctx },
+        .{ .ctx = scales_ctx },
+        .{ .ctx = biases_ctx },
+        transpose,
+        .{ .value = group_size, .has_value = has_group_size },
+        .{ .value = bits, .has_value = has_bits },
+        mode,
+        .{ .ctx = global_scale_ctx },
+        .{ .ctx = stream_ctx },
+    );
+    out_slot.* = out_arr.ctx;
+    if (rc != 0) {
+        var msg_buf: [512]u8 = undefined;
+        if (mlx.takeError(&msg_buf)) |msg| {
+            if (msg.len > 0) Err.set(msg) else Err.set("qs_mlx_quantized_matmul_global_scale: failed");
+        } else {
+            Err.set("qs_mlx_quantized_matmul_global_scale: failed");
+        }
+        return error.Failed;
+    }
+    return 0;
+}
+
 fn implSetMemoryBudget(budget_bytes: u64) u64 {
     return qs.device_facts.setProcessExternalBudget(budget_bytes);
 }
@@ -513,6 +559,29 @@ pub export fn qs_mlx_get_enable_tf32() callconv(.c) c_int {
     return Err.callOrDefault(c_int, "qs_mlx_get_enable_tf32", -1, implGetEnableTf32, .{});
 }
 
+pub export fn qs_mlx_quantized_matmul_global_scale(
+    res_ctx: ?*?*anyopaque,
+    x_ctx: ?*anyopaque,
+    w_ctx: ?*anyopaque,
+    scales_ctx: ?*anyopaque,
+    biases_ctx: ?*anyopaque,
+    transpose: bool,
+    has_group_size: bool,
+    group_size: c_int,
+    has_bits: bool,
+    bits: c_int,
+    mode: ?[*:0]const u8,
+    global_scale_ctx: ?*anyopaque,
+    stream_ctx: ?*anyopaque,
+) callconv(.c) c_int {
+    return Err.callStatus(
+        "qs_mlx_quantized_matmul_global_scale",
+        mapStatus,
+        implQuantizedMatmulGlobalScale,
+        .{ res_ctx, x_ctx, w_ctx, scales_ctx, biases_ctx, transpose, has_group_size, group_size, has_bits, bits, mode, global_scale_ctx, stream_ctx },
+    );
+}
+
 /// Exhaustive list of always-exported C-ABI functions enforced by `cabi_error.auditExports`
 /// and the build-time `ext-cabi-audit` binary symbol check.
 pub const exported_symbols = [_][]const u8{
@@ -548,6 +617,7 @@ pub const exported_symbols = [_][]const u8{
     "qs_mlx_fast_metal_kernel_set_write_mask",
     "qs_mlx_set_enable_tf32",
     "qs_mlx_get_enable_tf32",
+    "qs_mlx_quantized_matmul_global_scale",
 };
 
 /// Exhaustive list of `qs_*` prototypes declared in `include/quicksilver_ext.h`
@@ -566,6 +636,7 @@ pub const ext_header_symbols = [_][]const u8{
     "qs_mlx_fast_metal_kernel_set_write_mask",
     "qs_mlx_set_enable_tf32",
     "qs_mlx_get_enable_tf32",
+    "qs_mlx_quantized_matmul_global_scale",
     "qs_ext_arena_create",
     "qs_ext_arena_destroy",
     "qs_ext_arena_reset",

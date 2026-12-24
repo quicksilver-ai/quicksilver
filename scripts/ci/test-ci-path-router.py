@@ -346,18 +346,35 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_ROUTE_PKG": "skipped",
             "RES_PKG_GRAPH": "skipped",
         }
+        pr_batch_verified_mac = {
+            **base_mac,
+            "RUN_BUILDS": "false",
+            "BATCH_TREE_VERIFIED": "true",
+            "PARITY_SCOPE": "full",
+            "GPU_TEST_SCOPE": "full",
+            "RES_ROUTE": "skipped",
+            "RES_SEED": "skipped",
+            "RES_CPU": "skipped",
+            "RES_GPU": "skipped",
+            "RES_PARITY": "skipped",
+            "RES_ROUTE_PKG": "skipped",
+            "RES_PKG_GRAPH": "skipped",
+        }
         merge_group_mac = {**push_mac, "EVENT_NAME": "merge_group"}
 
-        # Happy paths: PR with package-graph run, PR with package-graph skip, docs-only PR, push, batch-verified push, merge_group.
+        # Happy paths: PR with package-graph run, PR with package-graph skip, docs-only PR,
+        # batch-verified PR (even with RUN_E_CHECKS=true), push, batch-verified push, merge_group.
         self.assertEqual(run_agg(macos_script, base_mac), 0)
         self.assertEqual(run_agg(macos_script, pr_skip_pkg_mac), 0)
         self.assertEqual(run_agg(macos_script, docs_mac), 0)
+        self.assertEqual(run_agg(macos_script, pr_batch_verified_mac), 0)
         self.assertEqual(run_agg(macos_script, push_mac), 0)
         self.assertEqual(run_agg(macos_script, push_batch_verified_mac), 0)
         self.assertEqual(run_agg(macos_script, merge_group_mac), 0)
 
         # Non-PR events must fail closed if parity_scope or gpu_test_scope is not `full`,
-        # or if batch_tree_verified is true on non-push, or if run_builds=false without batch_tree_verified=true.
+        # or if batch_tree_verified is true on non-push/non-PR, or if batch_tree_verified=true with run_builds=true,
+        # or if run_builds=false without batch_tree_verified=true.
         self.assertNotEqual(run_agg(macos_script, {**push_mac, "PARITY_SCOPE": "scoped"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**push_mac, "GPU_TEST_SCOPE": "scoped"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**merge_group_mac, "PARITY_SCOPE": "scoped"}), 0)
@@ -366,6 +383,8 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "EVENT_NAME": "merge_group"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "BATCH_TREE_VERIFIED": "false"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "BATCH_TREE_VERIFIED": "true"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**pr_batch_verified_mac, "RES_FAST_GATE": "skipped"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**pr_batch_verified_mac, "RES_CPU": "failure"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "BATCH_TREE_VERIFIED": ""}), 0)
 
         # ci-plan / macOS build parts fail-closed checks.
@@ -431,6 +450,10 @@ class CiPathRouterTests(unittest.TestCase):
             "RUN_BUILDS": "false",
             "RES_STATIC": "skipped",
         }
+        pr_batch_verified_lin = {
+            **docs_lin,
+            "BATCH_TREE_VERIFIED": "true",
+        }
         push_batch_verified_lin = {
             **docs_lin,
             "EVENT_NAME": "push",
@@ -439,7 +462,9 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(run_agg(linux_script, base_lin), 0)
         self.assertEqual(run_agg(linux_script, scoped_lin), 0)
         self.assertEqual(run_agg(linux_script, docs_lin), 0)
+        self.assertEqual(run_agg(linux_script, pr_batch_verified_lin), 0)
         self.assertEqual(run_agg(linux_script, push_batch_verified_lin), 0)
+        self.assertNotEqual(run_agg(linux_script, {**base_lin, "BATCH_TREE_VERIFIED": "true"}), 0)
         # Non-PR events with run_builds=true must fail closed if any RUN_LINUX_* flag is false.
         self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "EVENT_NAME": "push"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "EVENT_NAME": "merge_group"}), 0)
@@ -1163,6 +1188,110 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertFalse(ok_main_no_nax)
         ok_batch_no_nax, _ = mod.match_verified_batch_run(tree, batch_runs, lambda rid: batch_jobs, lambda sha: [], require_nax=False)
         self.assertTrue(ok_batch_no_nax)
+
+    def test_23_pull_request_batch_tree_reuse_and_fail_closed(self) -> None:
+        import importlib.util
+        import unittest.mock as mock
+
+        spec = importlib.util.spec_from_file_location("ci_path_router_mod23", ROUTER)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. decide() on pull_request with batch_tree_verified=True skips builds cleanly while non-push/non-PR ignores it.
+        p_pr = mod.decide(REPO_ROOT, "pull_request", ["src/ops.zig"], ["HEAD"], batch_tree_verified=True, batch_reason="ok")
+        self.assertFalse(p_pr["run_builds"], p_pr)
+        self.assertFalse(p_pr["docs_only"], p_pr)
+        self.assertTrue(p_pr["batch_tree_verified"], p_pr)
+        self.assertEqual(p_pr["parity_scope"], "full", p_pr)
+        self.assertEqual(p_pr["gpu_test_scope"], "full", p_pr)
+        for k in ("run_linux_quickpack", "run_linux_fsopen", "run_linux_tsan", "run_linux_mg1"):
+            self.assertFalse(p_pr[k], p_pr)
+
+        p_mg = mod.decide(REPO_ROOT, "merge_group", [], ["HEAD"], batch_tree_verified=True, batch_reason="ok")
+        self.assertTrue(p_mg["run_builds"], p_mg)
+        self.assertFalse(p_mg["batch_tree_verified"], p_mg)
+
+        # 2. verify_green_batch_for_tree() on pull_request checks HEAD^{tree} (merge tree), same repo,
+        # refs/pull/<N>/merge, green ci-batch/** push run, all BATCH_REQUIRED_JOBS, and gpu-nax-batch=success.
+        head_tree = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD^{tree}"], text=True
+        ).strip()
+        batch_sha = "b" * 40
+        other_tree = "0" * 40
+        repo_name = "quicksilver-ai/quicksilver"
+
+        def make_api(
+            *,
+            tree_id=head_tree,
+            branch="ci-batch/early-1485-a1b11e1c",
+            jobs_ok=True,
+            nax_state="success",
+        ):
+            def fake_api(_api_url, path, _token):
+                if "/actions/workflows/ci.yml/runs" in path:
+                    return {
+                        "workflow_runs": [
+                            {
+                                "id": 4242,
+                                "event": "push",
+                                "conclusion": "success",
+                                "head_branch": branch,
+                                "head_sha": batch_sha,
+                                "head_commit": {"tree_id": tree_id},
+                            }
+                        ]
+                    }
+                if "/actions/runs/4242/jobs" in path:
+                    return {
+                        "jobs": [
+                            {"name": n, "conclusion": ("success" if jobs_ok else "failure")}
+                            for n in mod.BATCH_REQUIRED_JOBS
+                        ]
+                    }
+                if f"/commits/{batch_sha}/statuses" in path:
+                    return (
+                        [{"context": mod.BATCH_NAX_CONTEXT, "state": nax_state}]
+                        if nax_state is not None
+                        else []
+                    )
+                return None
+
+            return fake_api
+
+        # Happy path: same repo, refs/pull/1485/merge, exact merge tree, required jobs + gpu-nax-batch green.
+        with mock.patch.object(mod, "_gh_api_json", side_effect=make_api()):
+            ok, reason = mod.verify_green_batch_for_tree(
+                REPO_ROOT, repo_name, "https://api.github.com", "tok",
+                "refs/pull/1485/merge", event="pull_request", head_repo=repo_name,
+            )
+        self.assertTrue(ok, reason)
+
+        # Negative mutants: every single one must fail closed.
+        cases = [
+            ("fork PR", dict(ref="refs/pull/1485/merge", head_repo="attacker/quicksilver"), make_api()),
+            ("missing head_repo", dict(ref="refs/pull/1485/merge", head_repo=""), make_api()),
+            ("non-merge ref", dict(ref="refs/pull/1485/head", head_repo=repo_name), make_api()),
+            ("branch ref on PR", dict(ref="refs/heads/feat", head_repo=repo_name), make_api()),
+            ("missing gpu-nax-batch", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(nax_state=None)),
+            ("pending gpu-nax-batch", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(nax_state="pending")),
+            ("failed gpu-nax-batch", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(nax_state="failure")),
+            ("mismatched tree", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(tree_id=other_tree)),
+            ("failed required job", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(jobs_ok=False)),
+            ("non-ci-batch push", dict(ref="refs/pull/1485/merge", head_repo=repo_name), make_api(branch="main")),
+        ]
+        for label, kw, api_fn in cases:
+            with self.subTest(mutant=label):
+                with mock.patch.object(mod, "_gh_api_json", side_effect=api_fn):
+                    mok, mreason = mod.verify_green_batch_for_tree(
+                        REPO_ROOT, repo_name, "https://api.github.com", "tok",
+                        kw["ref"], event="pull_request", head_repo=kw["head_repo"],
+                    )
+                self.assertFalse(mok, f"mutant {label!r} unexpectedly matched: {mreason}")
+
+        # 3. ci.yml passes --head-repo to ci-path-router.py in ci-plan.
+        ci_text = CI_YML.read_text(encoding="utf-8")
+        self.assertIn('--head-repo "${{ github.event.pull_request.head.repo.full_name }}"', ci_text)
 
 
 if __name__ == "__main__":

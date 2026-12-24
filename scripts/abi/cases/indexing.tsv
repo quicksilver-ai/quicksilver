@@ -515,3 +515,7 @@ stock_idx.gather_jit_nidx4.int32	mlx_vector_array_new_data+mlx_gather+mlx_vector
 stock_idx.refusals	mlx_vector_array_new_data+mlx_set_error_handler+mlx_put_along_axis+mlx_scatter_add_axis+mlx_scatter+mlx_scatter_add+mlx_take_along_axis+mlx_masked_scatter+mlx_vector_array_free	stock_indexing_refusals	-	float32	4x5	23
 where_sum.col.float32	mlx_dtype_size+mlx_transpose+mlx_where+mlx_sum	where_sum	0	float32	131x257	17
 where_sum.mixed.float32	mlx_dtype_size+mlx_transpose+mlx_where+mlx_sum	where_sum	1	float32	131x257	17
+taa.idx_bool.f32	mlx_take_along_axis	taa_nonint_1468	0	float32	3x3	7
+taa.idx_f32.f32	mlx_take_along_axis+mlx_astype	taa_nonint_1468	1	float32	3x3	11
+taa.idx_f16.f16	mlx_take_along_axis+mlx_astype	taa_nonint_1468	2	float16	3x3	13
+taa.idx_bf16.bf16	mlx_take_along_axis+mlx_astype	taa_nonint_1468	3	bfloat16	3x3	17
