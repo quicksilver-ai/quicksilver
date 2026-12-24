@@ -2664,10 +2664,18 @@ test "gpu: #1395 SDPA D=512/384 unfused, blocked_d512, and error-handler refusal
         defer _ = m.mlx_array_free(r_blk);
         try std.testing.expectEqual(@as(c_int, 0), m.testRunBlockedSdpaD512(&r_blk, qa, ka, va, scale));
 
-        // Tile-0 ([0..256]) has M >= 256 so direct steel_matmul and unfused SDPA match 0-ULP when GQA=1;
-        // for trailing M=1/M=4 (SQ=257), verify the trailing row against exact tile-0/1 values without
-        // routing through gemv/gemv_wide (on M5 Max NAX, steel_matmul M=1/M=4 uses fused_nax vs gemv).
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_blk));
+        // Verify blocked D=512 output uses Stock's `set_transposed_output` strides `{HQ*SQ*D, D, HQ*D, 1}` (#1457).
+        const blk_st = m.mlx_array_strides(r_blk);
+        try std.testing.expectEqual(@as(usize, @as(usize, hq) * sq * d), blk_st[0]);
+        try std.testing.expectEqual(@as(usize, d), blk_st[1]);
+        try std.testing.expectEqual(@as(usize, @as(usize, hq) * d), blk_st[2]);
+        try std.testing.expectEqual(@as(usize, 1), blk_st[3]);
+
+        // Materialize row-contiguous view for element-by-element comparison against `r_ref` / `r_last`.
+        var r_blk_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_blk_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&r_blk_c, r_blk, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_blk_c));
         if (hq == hkv and sq == 300) {
             const ones4 = [_]c_int{ 1, 1, 1, 1 };
             const tiles = [_][3]c_int{ .{ 0, 256, bc.t1_cols }, .{ 256, @intCast(sq), @intCast(sk) } };
@@ -2697,9 +2705,9 @@ test "gpu: #1395 SDPA D=512/384 unfused, blocked_d512, and error-handler refusal
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&r_ref, ref_vec, 2, s));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_ref));
             if (bc.bdt == .bfloat16) {
-                try std.testing.expectEqualSlices(u16, m.mlx_array_data_bfloat16(r_ref).?[0..q_n], m.mlx_array_data_bfloat16(r_blk).?[0..q_n]);
+                try std.testing.expectEqualSlices(u16, m.mlx_array_data_bfloat16(r_ref).?[0..q_n], m.mlx_array_data_bfloat16(r_blk_c).?[0..q_n]);
             } else {
-                try std.testing.expectEqualSlices(u16, @as([*]const u16, @ptrCast(m.mlx_array_data_float16(r_ref).?))[0..q_n], @as([*]const u16, @ptrCast(m.mlx_array_data_float16(r_blk).?))[0..q_n]);
+                try std.testing.expectEqualSlices(u16, @as([*]const u16, @ptrCast(m.mlx_array_data_float16(r_ref).?))[0..q_n], @as([*]const u16, @ptrCast(m.mlx_array_data_float16(r_blk_c).?))[0..q_n]);
             }
         } else {
             // SQ=257 (trailing M=4 or M=1): confirm all outputs finite and non-zero, and tile-1 row 256
@@ -2713,9 +2721,12 @@ test "gpu: #1395 SDPA D=512/384 unfused, blocked_d512, and error-handler refusal
             var r_last = m.mlx_array_new();
             defer _ = m.mlx_array_free(r_last);
             try std.testing.expectEqual(@as(c_int, 0), m.testRunBlockedSdpaD512(&r_last, q_last, ka, va, scale));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_last));
-            const got_all = m.mlx_array_data_bfloat16(r_blk).?[0..q_n];
-            const got_last = m.mlx_array_data_bfloat16(r_last).?[0 .. @as(usize, hq) * d];
+            var r_last_c = m.mlx_array_new();
+            defer _ = m.mlx_array_free(r_last_c);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&r_last_c, r_last, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(r_last_c));
+            const got_all = m.mlx_array_data_bfloat16(r_blk_c).?[0..q_n];
+            const got_last = m.mlx_array_data_bfloat16(r_last_c).?[0 .. @as(usize, hq) * d];
             for (0..hq) |hi| {
                 const row_off = (hi * sq + 256) * d;
                 try std.testing.expectEqualSlices(u16, got_last[hi * d .. (hi + 1) * d], got_all[row_off .. row_off + d]);

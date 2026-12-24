@@ -155,52 +155,38 @@ pub fn shapes_without_reduction_axes(in: ArrayMeta, axes: []const usize) ShapeVe
     return out;
 }
 
-/// Stock MLX v0.33.0 single-array `collapse_contiguous_dims` (`mlx/backend/common/utils.cpp:20-82`).
-pub fn collapse_contiguous_dims(in: ShapeVec, size_cap: i64) ShapeVec {
+/// Stock MLX v0.33.0 single-array `collapse_contiguous_dims(shape, strides, size_cap)`
+/// (`mlx/backend/common/utils.cpp:84-117`).
+/// Skips size-1 axes first, merges adjacent dimensions whenever `strides[i] * shape[i] == last_stride`
+/// and the product stays `<= size_cap`, and returns `shape = {1}, strides = {1}` when every axis
+/// of a non-empty shape has size 1.
+pub fn collapse_contiguous_dims_1(shape: []const i32, strides: []const i64, size_cap: i64) ShapeVec {
     var out: ShapeVec = .{};
-    if (in.len == 0) return out;
-
-    var to_collapse: [MAX_DIMS * 2 + 2]i32 = undefined;
-    var tc_len: usize = 0;
-
-    if (in.shape[0] != 1) {
-        to_collapse[tc_len] = 0;
-        tc_len += 1;
-    }
-    var size: i64 = in.shape[0];
-    for (1..in.len) |i| {
-        var contiguous = true;
-        size *= in.shape[i];
-        if (in.strides[i] * in.shape[i] != in.strides[i - 1] or size > size_cap) {
-            contiguous = false;
-            size = in.shape[i];
+    if (shape.len == 0) return out;
+    for (shape, strides) |s, st| {
+        if (s == 1) continue;
+        if (out.len == 0) {
+            out.push(s, st);
+            continue;
         }
-        if (!contiguous) {
-            to_collapse[tc_len] = -1;
-            tc_len += 1;
-        }
-        if (in.shape[i] != 1) {
-            to_collapse[tc_len] = @intCast(i);
-            tc_len += 1;
+        const prev_idx = out.len - 1;
+        const prod: i64 = @as(i64, out.shape[prev_idx]) * @as(i64, s);
+        if (st * @as(i64, s) != out.strides[prev_idx] or prod > size_cap) {
+            out.push(s, st);
+        } else {
+            out.shape[prev_idx] = @intCast(prod);
+            out.strides[prev_idx] = st;
         }
     }
-    to_collapse[tc_len] = -1;
-    tc_len += 1;
-
-    var i: usize = 0;
-    while (true) {
-        while (i < tc_len and to_collapse[i] == -1) : (i += 1) {}
-        if (i == tc_len) break;
-        var current_shape: i32 = in.shape[@intCast(to_collapse[i])];
-        var k: usize = i + 1;
-        while (to_collapse[k] != -1) : (k += 1) {
-            current_shape *= in.shape[@intCast(to_collapse[k])];
-        }
-        const last_axis: usize = @intCast(to_collapse[k - 1]);
-        out.push(current_shape, in.strides[last_axis]);
-        i = k + 1;
+    if (out.len == 0) {
+        out.push(1, 1);
     }
     return out;
+}
+
+/// Stock MLX v0.33.0 single-array `collapse_contiguous_dims` (`mlx/backend/common/utils.cpp:84-117`).
+pub fn collapse_contiguous_dims(in: ShapeVec, size_cap: i64) ShapeVec {
+    return collapse_contiguous_dims_1(in.shape[0..in.len], in.strides[0..in.len], size_cap);
 }
 
 /// Stock MLX v0.33.0 `get_reduction_plan(x, axes)` (`mlx/backend/common/reduce.cpp:29-154`).
@@ -361,15 +347,18 @@ pub fn remap_reduce_types(in_dt: ext.DType, op: ReduceOp) RemappedTypes {
 
 /// Stock MLX v0.33.0 `get_2d_grid_dims_common` (`mlx/backend/common/utils.cpp:156-179`).
 pub fn get_2d_grid_dims_common(shape: []const i32, strides: []const i64) ![3]u32 {
+    if (shape.len != strides.len) return ext.Error.InvalidShape;
     var grid_x: u64 = 1;
     var grid_y: u64 = 1;
     for (0..shape.len) |i| {
+        if (shape[i] <= 0) return ext.Error.InvalidShape;
         if (strides[i] == 0) continue;
         const dim: u64 = @intCast(shape[i]);
-        if (grid_x * dim < std.math.maxInt(u32)) {
-            grid_x *= dim;
+        const prod_x = std.math.mul(u64, grid_x, dim) catch null;
+        if (prod_x != null and prod_x.? < std.math.maxInt(u32)) {
+            grid_x = prod_x.?;
         } else {
-            grid_y *= dim;
+            grid_y = std.math.mul(u64, grid_y, dim) catch return ext.Error.InvalidShape;
         }
     }
     if (grid_y > std.math.maxInt(u32) or grid_x > std.math.maxInt(u32)) {

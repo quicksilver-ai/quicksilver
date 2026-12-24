@@ -2158,7 +2158,8 @@ fn slogdetTyped(comptime T: type, a: mlx_array, s: mlx_stream) !struct { sign: m
         detSmallTyped(T, src, n, batches, raw_buf);
         for (0..batches) |b| {
             const v = raw_buf[b];
-            sign_buf[b] = if (std.math.isNan(v)) v else if (v > 0) 1.0 else if (v < 0) -1.0 else 0.0;
+            // Match Stock MLX `linalg.cpp:811` (`sign(raw)` -> `cpu/unary_ops.h:98`): NaN yields 0.
+            sign_buf[b] = if (v > 0) 1.0 else if (v < 0) -1.0 else 0.0;
             log_buf[b] = cLog(T, @abs(v));
         }
     } else {

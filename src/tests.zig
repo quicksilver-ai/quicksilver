@@ -18152,3 +18152,141 @@ test "stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev t
     try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_gemv, g.unit);
     try std.testing.expect(std.mem.startsWith(u8, g.kernel_name.slice(), "gemv_t_complex64_"));
 }
+
+test "mlx: #1457 single-array collapse_contiguous_dims, large binary vv2/vs2/sv2, copy 2d grid, and neg-stride reduce plan" {
+    const sr = qs.mlx.stock_reduce;
+    const ss = qs.mlx.stock_sort;
+    const su = qs.mlx.stock_unary;
+    const sb = qs.mlx.stock_binary;
+    const sc = qs.mlx.stock_copy;
+    const sk = qs.mlx.stock_kernel;
+
+    // 1. Single-array collapse_contiguous_dims skips size-1 axes before merging adjacent dims
+    //    (Stock `mlx/backend/common/utils.cpp:84-117`).
+    {
+        const c = sr.collapse_contiguous_dims_1(&.{ 8, 3, 1, 5 }, &.{ 15, 5, 1, 1 }, std.math.maxInt(i32));
+        try std.testing.expectEqual(@as(usize, 1), c.len);
+        try std.testing.expectEqual(@as(i32, 120), c.shape[0]);
+        try std.testing.expectEqual(@as(i64, 1), c.strides[0]);
+
+        const c_all1 = sr.collapse_contiguous_dims_1(&.{ 1, 1, 1 }, &.{ 0, 5, 1 }, std.math.maxInt(i32));
+        try std.testing.expectEqual(@as(usize, 1), c_all1.len);
+        try std.testing.expectEqual(@as(i32, 1), c_all1.shape[0]);
+        try std.testing.expectEqual(@as(i64, 1), c_all1.strides[0]);
+
+        // Sort on axis 0 of [4, 8, 3, 1, 5] strides [120, 15, 5, 1, 1]: non-sort axes [8, 3, 1, 5]
+        // collapse to single dim [120] stride 1 -> contiguous `c_block_sort`.
+        const p_sort = try ss.planSort(
+            .float32,
+            &.{ 4, 8, 3, 1, 5 },
+            &.{ 120, 15, 5, 1, 1 },
+            &.{ 120, 15, 5, 1, 1 },
+            true,
+            0,
+            false,
+        );
+        try std.testing.expect(p_sort.contiguous);
+        try std.testing.expectEqualStrings("c_block_sort_float32_float32_bn32_tn4", p_sort.fnNameZ());
+
+        // Non-contiguous unary on [8, 3, 1, 5] strides [30, 10, 1, 2] collapses to [120] stride 2.
+        const p_un = try su.planUnary(.Exp, .float32, &.{ 8, 3, 1, 5 }, &.{ 30, 10, 1, 2 }, 120, 240, false);
+        try std.testing.expectEqual(@as(u32, 2), p_un.ndim);
+        try std.testing.expectEqual(@as(i32, 1), p_un.shape[0]);
+        try std.testing.expectEqual(@as(i32, 120), p_un.shape[1]);
+        try std.testing.expectEqual(@as(i64, 2), p_un.strides[1]);
+    }
+
+    // 2. Reduction on reversed outer axis [64, 128] strides [-128, 1] reducing axis 1 selects
+    //    `GeneralContiguousReduce` (row_reduce, no pre-copy); negative reduction axis selects `GeneralReduce`.
+    {
+        const m_outer_neg: sr.ArrayMeta = .{
+            .ndim = 2,
+            .shape = .{ 64, 128, 0, 0, 0, 0, 0, 0 },
+            .strides = .{ -128, 1, 0, 0, 0, 0, 0, 0 },
+            .size = 64 * 128,
+            .data_size = 64 * 128,
+            .nbytes = 64 * 128 * 4,
+            .dtype = .float32,
+            .contiguous = false,
+            .row_contiguous = false,
+        };
+        const p_ok = sr.get_reduction_plan(m_outer_neg, &.{1});
+        try std.testing.expectEqual(sr.ReductionPlanType.GeneralContiguousReduce, p_ok.plan_type);
+        const dec = sr.decideReduce(.sum, m_outer_neg, 64, &.{1}, p_ok);
+        try std.testing.expectEqual(sr.ReduceStrategy.row_looped, dec.strategy);
+
+        var m_red_neg = m_outer_neg;
+        m_red_neg.strides = .{ 128, -1, 0, 0, 0, 0, 0, 0 };
+        const p_gen = sr.get_reduction_plan(m_red_neg, &.{1});
+        try std.testing.expectEqual(sr.ReductionPlanType.GeneralReduce, p_gen.plan_type);
+    }
+
+    // 3. Binary ops with > UINT32_MAX elements select vv2_/vs2_/sv2_ with Stock 2D grid dims.
+    {
+        const big_total: u64 = @as(u64, 65536) * 65537; // 4,295,032,832 > u32::MAX
+        const big_shape = [_]i32{ 65536, 65537 };
+        const big_str = [_]i64{ 65537, 1 };
+        const scalar_str = [_]i64{ 0, 0 };
+        const vec_l: sb.ArrayLayout = .{ .data_size = big_total, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
+        const sca_l: sb.ArrayLayout = .{ .data_size = 1, .contiguous = true, .row_contiguous = false, .col_contiguous = false };
+
+        const p_vv2 = sb.planBinary(.add, .float32, 2, &big_shape, &big_str, &big_str, vec_l, vec_l, big_total).?;
+        try std.testing.expect(p_vv2.large);
+        try std.testing.expectEqual(@as(u32, 2), p_vv2.wpt);
+        try std.testing.expectEqualStrings("vv2_Addfloat32", p_vv2.fnNameZ());
+        try std.testing.expectEqual([2]u32{ 32768 * 65537, 1 }, p_vv2.grid_2d);
+
+        const p_vs2 = sb.planBinary(.add, .float32, 2, &big_shape, &big_str, &scalar_str, vec_l, sca_l, big_total).?;
+        try std.testing.expectEqualStrings("vs2_Addfloat32", p_vs2.fnNameZ());
+        try std.testing.expectEqual([2]u32{ 32768 * 65537, 1 }, p_vs2.grid_2d);
+
+        const p_sv2 = sb.planBinary(.add, .float32, 2, &big_shape, &scalar_str, &big_str, sca_l, vec_l, big_total).?;
+        try std.testing.expectEqualStrings("sv2_Addfloat32", p_sv2.fnNameZ());
+        try std.testing.expectEqual([2]u32{ 32768 * 65537, 1 }, p_sv2.grid_2d);
+
+        // True 2D split when total / wpt > UINT32_MAX: [131072, 65537] / 2 -> (65537, 65536).
+        const huge_total: u64 = @as(u64, 131072) * 65537;
+        const huge_shape = [_]i32{ 131072, 65537 };
+        const huge_l: sb.ArrayLayout = .{ .data_size = huge_total, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
+        const p_vv2_2d = sb.planBinary(.add, .float32, 2, &huge_shape, &big_str, &big_str, huge_l, huge_l, huge_total).?;
+        try std.testing.expectEqualStrings("vv2_Addfloat32", p_vv2_2d.fnNameZ());
+        try std.testing.expectEqual([2]u32{ 65537, 65536 }, p_vv2_2d.grid_2d);
+
+        const p_i64 = sb.planBinary(.add, .int64, 2, &big_shape, &big_str, &big_str, vec_l, vec_l, big_total).?;
+        try std.testing.expectEqualStrings("vv2_Addint64", p_i64.fnNameZ());
+        try std.testing.expectEqual([2]u32{ 65537, 65536 }, p_i64.grid_2d);
+
+        // Unfactorizable > u32::MAX int64 shape returns null cleanly.
+        const bad_shape = [_]i32{ std.math.maxInt(i32), std.math.maxInt(i32), 3 };
+        const bad_str = [_]i64{ 3 * @as(i64, std.math.maxInt(i32)), 3, 1 };
+        const bad_total: u64 = @as(u64, std.math.maxInt(i32)) * std.math.maxInt(i32) * 3;
+        const bad_l: sb.ArrayLayout = .{ .data_size = bad_total, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
+        try std.testing.expectEqual(@as(?sb.BinaryPlan, null), sb.planBinary(.add, .int64, 3, &bad_shape, &bad_str, &bad_str, bad_l, bad_l, bad_total));
+    }
+
+    // 4. stock_copy large v2/s2 uses stock_kernel.get_2d_grid_dims_divisor directly.
+    {
+        const big_total: u64 = @as(u64, 65536) * 65537;
+        const big_shape = [_]i32{ 65536, 65537 };
+        const big_str = [_]i64{ 65537, 1 };
+        const p_v2 = try sc.planCopy(.float32, .float16, &big_shape, &big_str, &big_str, big_total, big_total, .Vector, false);
+        try std.testing.expect(p_v2.large);
+        try std.testing.expectEqualStrings("v2_copyfloat32float16", p_v2.fnNameZ());
+        try std.testing.expectEqual(try sk.get_2d_grid_dims_divisor(&big_shape, &big_str, 4), p_v2.grid_2d);
+
+        const p_s2 = try sc.planCopy(.float32, .float32, &big_shape, &.{}, &.{}, 1, big_total, .Scalar, false);
+        try std.testing.expect(p_s2.large);
+        try std.testing.expectEqualStrings("s2_copyfloat32float32", p_s2.fnNameZ());
+        try std.testing.expectEqual(try sk.get_2d_grid_dims_divisor(&big_shape, &big_str, 2), p_s2.grid_2d);
+
+        const bad_shape = [_]i32{ std.math.maxInt(i32), std.math.maxInt(i32), 3 };
+        const bad_str = [_]i64{ 3 * @as(i64, std.math.maxInt(i32)), 3, 1 };
+        const bad_total: u64 = @as(u64, std.math.maxInt(i32)) * std.math.maxInt(i32) * 3;
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            sc.planCopy(.int64, .int64, &bad_shape, &bad_str, &bad_str, bad_total, bad_total, .Vector, false),
+        );
+        try std.testing.expectEqual(@as(?[2]u32, null), su.computeUnaryV2Grid(&.{ 4, 0 }, &.{ 1, 1 }, 1));
+        try std.testing.expectEqual(@as(?[2]u32, null), su.computeUnaryV2Grid(&.{4}, &.{1}, 0));
+    }
+}

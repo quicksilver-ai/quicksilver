@@ -5506,7 +5506,7 @@ pub fn ensureGpuComplex64Box(src: *LogicalBox) ext.Error!*LogicalBox {
                     rem /= dim;
                     off += @as(i64, @intCast(coord)) * sm.strides[ax];
                 }
-                dp[i] = sp[@intCast(off)];
+                dp[i] = (if (off >= 0) sp + @as(usize, @intCast(off)) else sp - @as(usize, @intCast(-off)))[0];
             }
         }
     }
@@ -5697,10 +5697,20 @@ fn copyHostF64Contiguous(src: *LogicalBox) ext.Error!*LogicalBox {
     return out;
 }
 
-/// Stock MLX `Copy::eval` (`mlx/backend/common/common.cpp:55`): shares the immutable host buffer
-/// with exact `shape`, `strides`, `data_size`, and `flags` (does NOT densify broadcast layouts).
+/// Allocates an independent host f64 buffer while preserving `src`'s contiguous/transposed/broadcast
+/// layout (so `mlx_copy` keeps Stock layout without aliasing under writable host/numpy views).
 fn copyHostF64PreserveLayout(src: *LogicalBox) ext.Error!*LogicalBox {
-    return makeLogicalView(src, src.layout());
+    const l = src.layout();
+    if (!l.flags.contiguous) return copyHostF64Contiguous(src);
+    const out = try allocHostF64BoxWithLayout(l);
+    errdefer out.release();
+    const ds = l.data_size;
+    if (ds > 0) {
+        const src_p: [*]const f64 = @ptrCast(@alignCast(src.hostPtrAfterEnsure().?));
+        const dst_p: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+        @memcpy(dst_p[0..ds], src_p[0..ds]);
+    }
+    return out;
 }
 
 fn assignResult(res: *mlx_array, out_box: *ArrayBox) void {
@@ -13582,36 +13592,35 @@ pub fn mlx_slice(
     var is_empty = false;
     for (0..nd) |d| {
         const dim: i64 = src.meta().shape[d];
-        const step: i64 = sr_p[d];
+        var step: i64 = sr_p[d];
         if (step == 0) return failOp("mlx_slice", "invalid slice step", &.{a});
+        var s0: i64 = undefined;
+        var len: i64 = undefined;
         if (step > 0) {
-            const s0 = clampSliceIdx(st_p[d], dim);
+            s0 = clampSliceIdx(st_p[d], dim);
             const s1 = clampSliceIdx(sp_p[d], dim);
-            const len: i64 = if (s1 > s0) @divTrunc((s1 - s0) + step - 1, step) else 0;
-            out_shape[d] = @intCast(len);
-            out_strides[d] = src.meta().strides[d] * step;
-            if (len == 0) {
-                is_empty = true;
-            } else {
-                elem_off += s0 * src.meta().strides[d];
-            }
+            len = if (s1 > s0) @divTrunc((s1 - s0) + step - 1, step) else 0;
         } else {
             any_neg_step = true;
-            var s0: i64 = st_p[d];
+            s0 = st_p[d];
             if (s0 < 0) s0 += dim;
             s0 = std.math.clamp(s0, -1, dim - 1);
             var s1: i64 = sp_p[d];
             if (s1 < 0) s1 += dim;
             s1 = std.math.clamp(s1, -1, dim - 1);
             const astep = -step;
-            const len: i64 = if (s0 > s1) @divTrunc((s0 - s1) + astep - 1, astep) else 0;
-            out_shape[d] = @intCast(len);
-            out_strides[d] = src.meta().strides[d] * step;
-            if (len == 0) {
-                is_empty = true;
-            } else {
-                elem_off += s0 * src.meta().strides[d];
-            }
+            len = if (s0 > s1) @divTrunc((s0 - s1) + astep - 1, astep) else 0;
+        }
+        // Match Stock `normalize_slice` (`ops.cpp:774-782`): simplify unused step on size-1 dims.
+        if (len == 1) {
+            step = if (step < 0 and s0 > 0) -1 else 1;
+        }
+        out_shape[d] = @intCast(len);
+        out_strides[d] = src.meta().strides[d] * step;
+        if (len == 0) {
+            is_empty = true;
+        } else {
+            elem_off += s0 * src.meta().strides[d];
         }
     }
 
@@ -13625,12 +13634,6 @@ pub fn mlx_slice(
 
     const new_layout = sliceViewLayout(src.layout(), out_shape[0..nd], out_strides[0..nd]);
     const view = makeLogicalViewWithOffset(src, new_layout, src.meta().dtype, byte_delta) catch |err_val| return failOpErr("mlx_slice", err_val, &.{a});
-    if (any_neg_step) {
-        defer view.release();
-        const mat = copyLogicalContiguous(view) catch |err_val| return failOpErr("mlx_slice", err_val, &.{a});
-        assignLogicalResult(res, mat);
-        return 0;
-    }
     assignLogicalResult(res, view);
     return 0;
 }
@@ -13710,7 +13713,7 @@ pub fn mlx_slice_update(
     var full_overwrite = true;
     for (0..nd) |d| {
         const dim: i64 = src.meta().shape[d];
-        const step: i64 = sr_p[d];
+        var step: i64 = sr_p[d];
         if (step == 0) {
             return failOp("mlx_slice_update", "ndim exceeds MAX_DIMS", &.{ src_arr, update_arr });
         }
@@ -13731,6 +13734,10 @@ pub fn mlx_slice_update(
             const astep = -step;
             len = if (s0 > s1) @divTrunc((s0 - s1) + astep - 1, astep) else 0;
             full_overwrite = false;
+        }
+        // Match Stock `normalize_slice` (`ops.cpp:774-782`): simplify unused step on size-1 dims.
+        if (len == 1) {
+            step = if (step < 0 and s0 > 0) -1 else 1;
         }
         const len_i32 = std.math.cast(i32, len) orelse return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
         slice_dims[d] = len_i32;
@@ -16286,7 +16293,13 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
         var bcast = mlx_array_new();
         defer _ = mlx_array_free(bcast);
         if (mlx_broadcast_to(&bcast, v_c64, shape, shape_num, s) != 0) return failOpInner("mlx_full", &.{val});
-        return mlx_copy(res, bcast, s);
+        const bcast_box = logicalBoxFromArr("mlx_full", bcast) orelse return failOp("mlx_full", "null array handle", &.{bcast});
+        const out = if (isCpuStream(s))
+            (copyHostComplex64Contiguous(bcast_box) catch |err_val| return failOpErr("mlx_full", err_val, &.{val}))
+        else
+            (stock_fft.copyComplex64ContiguousGpu(bcast_box) catch |err_val| return failOpErr("mlx_full", err_val, &.{val}));
+        assignLogicalResult(res, out);
+        return 0;
     }
     if (vb.meta().dtype == .complex64) {
         var v_cast = mlx_array_new();
@@ -17112,9 +17125,6 @@ pub fn mlx_abs(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int 
         if (stock_fft.unaryComplex64(&mag, a, .Abs, s) != 0) return failOpInner("mlx_abs", &.{a});
         return stock_fft.unaryComplex64(res, mag, .Real, s);
     }
-    const ab = deviceBoxFromArr("abs", a) orelse return failDeviceBox("mlx_abs", a);
-    if (ab.storage == .empty) return failOp("mlx_abs", "invalid argument", &.{a});
-    if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     if (tls_compile_scope != null) {
         if (tryRecordCompileUnary(.abs, res, a)) |rc| return rc;
     }
@@ -17130,9 +17140,6 @@ pub fn mlx_rsqrt(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_in
 }
 pub fn mlx_sign(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Sign, s);
-    const ab = deviceBoxFromArr("sign", a) orelse return failDeviceBox("mlx_sign", a);
-    if (ab.storage == .empty) return failOp("mlx_sign", "invalid argument", &.{a});
-    if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     return runStockUnary("sign", .Sign, res, a, false);
 }
 pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
@@ -17185,26 +17192,13 @@ pub fn mlx_sin(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int 
 }
 pub fn mlx_square(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Square, s);
-    const ab = deviceBoxFromArr("square", a) orelse return failDeviceBox("mlx_square", a);
-    if (ab.storage == .empty) return failOp("mlx_square", "invalid argument", &.{a});
-    if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
     if (tls_compile_scope != null) {
         if (tryRecordCompileUnary(.square, res, a)) |rc| return rc;
     }
     return runStockUnary("square", .Square, res, a, false);
 }
-pub fn mlx_floor(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("floor", a) orelse return failDeviceBox("mlx_floor", a);
-    if (ab.storage == .empty) return failOp("mlx_floor", "invalid argument", &.{a});
-    if (!isFloatDType(ab.meta().dtype)) return mlx_copy(res, a, s);
-    return runStockUnary("floor", .Floor, res, a, true);
-}
-pub fn mlx_ceil(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    const ab = deviceBoxFromArr("ceil", a) orelse return failDeviceBox("mlx_ceil", a);
-    if (ab.storage == .empty) return failOp("mlx_ceil", "invalid argument", &.{a});
-    if (!isFloatDType(ab.meta().dtype)) return mlx_copy(res, a, s);
-    return runStockUnary("ceil", .Ceil, res, a, true);
-}
+pub fn mlx_floor(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("floor", .Floor, res, a, false); }
+pub fn mlx_ceil(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int { return runStockUnary("ceil", .Ceil, res, a, false); }
 pub fn mlx_log2(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     if (mlx_array_dtype(a) == .complex64) return stock_fft.unaryComplex64(res, a, .Log2, s);
     return runStockUnary("log2", .Log2, res, a, true);
@@ -17555,7 +17549,7 @@ fn runStockBinaryDirectWithParams(
     const ops_arr = [_]mlx_array{ arrFromBox(ab), arrFromBox(bb) };
     const bc = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return failOpErr(op_name, err_val, &ops_arr);
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt) catch |err_val| return failOpErr(op_name, err_val, &ops_arr);
-    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return failOp(op_name, "invalid argument", &ops_arr);
+    const total: u64 = out_tmp.elemCount();
     if (total == 0) {
         const out_empty = allocOutputBox(bc.shape[0..bc.ndim], dt) catch |err_val| return failOpErr(op_name, err_val, &ops_arr);
         assignResult(res, out_empty);
@@ -18028,7 +18022,7 @@ fn runCompareOp(comptime op_name: []const u8, comptime op_key: []const u8, res: 
 
     const bc = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b });
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], .bool_) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b });
-    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return failOp(op_name, "invalid argument", &.{ a, b });
+    const total: u64 = out_tmp.elemCount();
     if (total == 0) {
         const out_empty = allocOutputBox(bc.shape[0..bc.ndim], .bool_) catch |err_val| return failOpErr(op_name, err_val, &.{ a, b });
         assignResult(res, out_empty);
@@ -18162,7 +18156,7 @@ fn runLogicalOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, s: mlx_str
     defer bb.release();
     const bc = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return failOpErr("runLogicalOp", err_val, &.{ a, b });
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], .bool_) catch |err_val| return failOpErr("runLogicalOp", err_val, &.{ a, b });
-    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return failOp("runLogicalOp", "invalid argument", &.{ a, b });
+    const total: u64 = out_tmp.elemCount();
     if (total == 0) {
         const out_empty = allocOutputBox(bc.shape[0..bc.ndim], .bool_) catch |err_val| return failOpErr("runLogicalOp", err_val, &.{ a, b });
         assignResult(res, out_empty);
@@ -18987,13 +18981,10 @@ fn runStockReduceAxes(
         return 0;
     }
 
-    // Materialize if any non-singleton stride is negative, or if Stock `get_reduction_plan` selects `GeneralReduce`.
-    var work_src: *ArrayBox = if (hasNegativeNonSingletonStride(src.meta()))
-        (ensureContiguousBox(src) catch |err_val| return failOpErr("runStockReduceAxes", err_val, &.{a}))
-    else blk_keep: {
-        src.retain();
-        break :blk_keep src;
-    };
+    // Stock `Reduce::eval_gpu`: do not pre-copy negative-stride inputs; only materialize
+    // when `get_reduction_plan` selects `GeneralReduce` (e.g., negative stride on a reduction axis).
+    var work_src: *ArrayBox = src;
+    work_src.retain();
     defer work_src.release();
 
     var in_meta = buildStockReduceMeta(work_src.layout(), work_src.meta().dtype);
@@ -27126,9 +27117,25 @@ fn runBlockedSdpaD512Mlx(
         }
     };
 
-    const blocks_vec = mlx_vector_array_new();
-    if (blocks_vec.ctx == null) return failErr("mlx_fast_sdpa: blocked d512 vector allocation failed");
-    defer _ = mlx_vector_array_free(blocks_vec);
+    // Stock `scaled_dot_product_attention.cpp:2036, 225-237`: allocate the output with
+    // `set_transposed_output` strides `{HQ * SQ * D, D, HQ * D, 1}` and copy each query block
+    // directly into `out_box` via `GeneralGeneral` copy instead of concatenating tiles.
+    const out_dims = [_]i32{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) };
+    const o_transposed_strides = [4]i64{
+        @as(i64, HQ) * @as(i64, SQ) * @as(i64, D),
+        @as(i64, D),
+        @as(i64, HQ) * @as(i64, D),
+        1,
+    };
+    const out_box = allocOutputBox(&out_dims, dt) catch return failErr("mlx_fast_sdpa: blocked d512 output allocation failed");
+    defer out_box.release();
+    out_box.setOutputLayout(denseLayout(&out_dims, &o_transposed_strides));
+
+    const CopyTileRunner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, st: ext.Tensor, dt_t: ext.Tensor, pl: stock_copy.CopyPlan) ext.Error!void {
+            return stock_copy.encodeCopyInplace(ctx, enc, st, dt_t, &pl);
+        }
+    };
 
     var q_offset: c_int = 0;
     while (q_offset < SQ) : (q_offset += block_rows) {
@@ -27210,14 +27217,30 @@ fn runBlockedSdpaD512Mlx(
         ) catch return failErr("mlx_fast_sdpa: blocked d512 probs@V steel_matmul failed");
         defer out_tile_box.release();
 
-        if (mlx_vector_array_append_value(blocks_vec, arrFromBox(out_tile_box)) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 tile append failed");
-        }
+        // 5. Copy tile directly into transposed `out_box` (`scaled_dot_product_attention.cpp:225-237`).
+        const out_elem_off: i64 = @as(i64, q_offset) * o_transposed_strides[2];
+        const out_byte_off = std.math.cast(isize, @as(i128, out_elem_off) * @as(i128, dt.byteSize())) orelse
+            return failErr("mlx_fast_sdpa: blocked d512 output offset overflow");
+        const copy_plan = stock_copy.planCopy(
+            dt,
+            dt,
+            &out_tile_dims,
+            out_tile_box.meta().stridesSlice(),
+            &o_transposed_strides,
+            out_tile_box.meta().elemCount(),
+            out_box.meta().elemCount(),
+            .GeneralGeneral,
+            false,
+        ) catch return failErr("mlx_fast_sdpa: blocked d512 output copy plan failed");
+        const dst_t = out_box.outputTensor().shiftBytes(out_byte_off) catch
+            return failErr("mlx_fast_sdpa: blocked d512 output shift failed");
+        const src_t = out_tile_box.gpuTensor() catch return failErr("mlx_fast_sdpa: blocked d512 tile tensor failed");
+        encodeOp(&.{out_tile_box}, &.{out_box}, CopyTileRunner.run, .{ src_t, dst_t, copy_plan }) catch
+            return failErr("mlx_fast_sdpa: blocked d512 output copy failed");
     }
 
-    if (mlx_concatenate_axis(res, blocks_vec, 2, s) != 0) {
-        return failErr("mlx_fast_sdpa: blocked d512 tile concatenate failed");
-    }
+    out_box.retain();
+    assignResult(res, out_box);
     return 0;
 }
 
@@ -28805,6 +28828,7 @@ pub fn mlx_searchsorted(res: *mlx_array, sorted_sequence: mlx_array, values: mlx
     const right = std.mem.eql(u8, side_s, "right");
     if (!right and !std.mem.eql(u8, side_s, "left")) return failErr("[searchsorted] Invalid side. Expected 'left' or 'right'.");
     if (a_raw.meta().ndim != 1) return failErr("[searchsorted] The sorted sequence must be 1-D.");
+    if (a_raw.meta().elemCount() > std.math.maxInt(u32)) return failErr("[searchsorted] The sorted sequence has more elements than the uint32 output can index.");
 
     const shape = v_raw.meta().shapeSlice();
     if (v_raw.meta().elemCount() == 0) {
