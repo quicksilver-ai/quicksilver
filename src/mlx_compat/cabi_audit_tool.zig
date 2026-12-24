@@ -430,9 +430,24 @@ fn isForbiddenMathSymbol(raw_name: []const u8) bool {
     return false;
 }
 
+fn hasUndefinedSymbol(nm_portable_output: []const u8, target: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, nm_portable_output, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        const sym = toks.next() orelse continue;
+        const kind = toks.next() orelse continue;
+        if (kind.len == 0) continue;
+        if ((kind[0] == 'U' or kind[0] == 'u') and std.mem.eql(u8, sym, target)) return true;
+    }
+    return false;
+}
+
 /// Inspects POSIX `nm -P` output (including local/private-external symbols such as `t`) and
 /// returns `error.ForbiddenDefinedMathSymbol` if any defined symbol matches `isForbiddenMathSymbol`.
 fn auditNoDefinedMathSymbols(nm_portable_output: []const u8, offending_out: *[]const u8) !void {
+    const thunk_suffix = "__thunk";
     var lines = std.mem.splitScalar(u8, nm_portable_output, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
@@ -443,6 +458,13 @@ fn auditNoDefinedMathSymbols(nm_portable_output: []const u8, offending_out: *[]c
         if (kind.len == 0) continue;
         // Undefined ('U'/'u') symbols resolve externally (e.g. from Apple libSystem) and are allowed.
         if (kind[0] == 'U' or kind[0] == 'u') continue;
+        // Zig's arm64 Mach-O linker emits local `t <sym>__thunk` range-extension branch islands
+        // targeting external `U <sym>` stubs (e.g. `__simd_log_d2__thunk` -> `U __simd_log_d2`).
+        // Accept only local `t` thunks whose base symbol is an undefined external reference.
+        if (kind[0] == 't' and std.mem.endsWith(u8, sym, thunk_suffix)) {
+            const base = sym[0 .. sym.len - thunk_suffix.len];
+            if (hasUndefinedSymbol(nm_portable_output, base)) continue;
+        }
         if (isForbiddenMathSymbol(sym)) {
             offending_out.* = sym;
             return error.ForbiddenDefinedMathSymbol;
@@ -460,6 +482,7 @@ test "cabi_audit_tool: auditNoDefinedMathSymbols rejects private/global math def
         \\___mulsc3 U 0 0
         \\___sincosf_stret U 0 0
         \\__simd_log_f4 U 0 0
+        \\__simd_log_f4__thunk t 80 0
         \\___extenddftf2 t 100 0
         \\___extendxftf2 t 200 0
         \\_mlx_add T 300 0
@@ -479,6 +502,8 @@ test "cabi_audit_tool: auditNoDefinedMathSymbols rejects private/global math def
         "___divdc3 t 100 0\n",
         "___muldc3 t 100 0\n",
         "__simd_log_f4 t 100 0\n",
+        "__simd_log_f4__thunk t 100 0\n",
+        "__simd_log_f4 U 0 0\n__simd_log_f4__thunk T 100 0\n",
         "___sincosf_stret t 100 0\n",
     };
     for (bad_cases) |nm_out| {
