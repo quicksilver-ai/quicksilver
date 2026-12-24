@@ -16,6 +16,7 @@ pub const ep1 = @import("ep1.zig");
 pub const twin_ns = @import("twin_ns.zig");
 pub const table = @import("table.zig");
 pub const resolved_graph = @import("resolved_graph.zig");
+pub const kernel_coverage = @import("kernel_coverage.zig");
 
 /// Identifies a file and optional dotted declaration path (e.g. `"Ledger.complete"`).
 pub const Site = struct {
@@ -460,6 +461,7 @@ pub fn checkTreeWithOptions(
         try rules.checkBytes(allocator, f.rel_path, f.bytes, rows, computed_allow, &state, &report);
     }
     try state.finalize(allocator, rows, computed_allow, &report);
+    try kernel_coverage.checkRepoFiles(allocator, files.items, &report);
     return report;
 }
 

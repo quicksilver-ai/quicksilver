@@ -62,6 +62,7 @@ pub const Unit = struct {
     aot: AotPolicy = .precompiled,
     jit_reason: ?[]const u8 = null,
     is_generated: bool = false,
+    is_stock_mlx: bool = false,
 };
 
 /// Single-owner mapping from `quickgroup_llm.UnitMathMode` to `MathMode`.
