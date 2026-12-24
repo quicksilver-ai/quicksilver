@@ -185,6 +185,8 @@ jobs:
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
+          python3 scripts/abi/parity.py --check
+          python3 scripts/abi/parity.py --selftest
           if [ "${CI_DOCS_ONLY:-false}" = "true" ]; then
             echo "docs-only PR: skipping zigcheck, package-deps-check, and fsopen-test builds"
           else
@@ -634,6 +636,8 @@ jobs:
           check_jit_alive
           python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check
           python3 -I bindings/mlx/tools/unexported.py --check
+          clang++ -std=c++20 -Wall -Werror bindings/mlx/tests/error_type_test.cpp -o "$RUNNER_TEMP/error_type_test"
+          "$RUNNER_TEMP/error_type_test"
           python3 scripts/abi/dtype-rules.py "$RUNNER_TEMP/oracle"
 
           if [ "$jit_reaped" -eq 0 ]; then
@@ -848,6 +852,8 @@ jobs:
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
+          python3 scripts/abi/parity.py --check
+          python3 scripts/abi/parity.py --selftest
           scripts/ci/run-test scripts/test-vl-d-c04.sh
 
       - name: Verify gate-runner receipts

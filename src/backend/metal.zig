@@ -115,6 +115,25 @@ const c_raw = struct {
         out_written_slots: ?*u32,
         out_has_written_slots: ?*u8,
     ) ?*anyopaque;
+    pub extern "c" fn qs_pipeline_compile_with_sha(
+        dev: ?*anyopaque,
+        source: [*]const u8,
+        source_len: usize,
+        precomputed_sha256: ?*const [32]u8,
+        fn_name: [*:0]const u8,
+        lang_ver: u32,
+        math_mode: c_int,
+        mtl_math_mode: u32,
+        mtl_fp_functions: u32,
+        macro_mask: u32,
+        constants: ?[*]const hal.FnConstant,
+        n_constants: u32,
+        out_max_tg_threads: ?*u32,
+        out_simd_width: ?*u32,
+        out_written_slots: ?*u32,
+        out_has_written_slots: ?*u8,
+        out_is_precompiled: ?*u8,
+    ) ?*anyopaque;
     pub extern "c" fn qs_pipeline_compile_metallib(
         dev: ?*anyopaque,
         metallib_bytes: [*]const u8,
@@ -275,6 +294,9 @@ else
 var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
 var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_precompiled_miss_logged: std.atomic.Value(u8) = .init(0);
+var g_static_sha_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_static_unit_shas: [metal_units.units.len][32]u8 = undefined;
+var g_static_unit_sha_ready: [metal_units.units.len]std.atomic.Value(u8) = @splat(.init(0));
 // Cached host Metal language version from the first observed device. Assumes a single
 // Metal device per process (Apple Silicon Macs expose one integrated GPU).
 var g_metal_lang_ver: std.atomic.Value(u32) = .init(0);
@@ -311,8 +333,45 @@ fn registerPrecompiledLibraries() void {
             }
             std.log.err("[quicksilver] failed to register precompiled metallib '{s}' (rc={d})", .{ entry.name, rc });
         }
+        // Seed the static-unit SHA cache directly from build-time precompiled digests so
+        // AOT-precompiled units never hash their MSL source at runtime.
+        for (metal_units.units, 0..) |u, idx| {
+            if (std.mem.eql(u8, u.name, entry.name)) {
+                if (g_static_unit_sha_ready[idx].load(.acquire) == 0) {
+                    _ = std.c.pthread_mutex_lock(&g_static_sha_mu);
+                    if (g_static_unit_sha_ready[idx].load(.monotonic) == 0) {
+                        g_static_unit_shas[idx] = entry.source_sha256;
+                        g_static_unit_sha_ready[idx].store(1, .release);
+                    }
+                    _ = std.c.pthread_mutex_unlock(&g_static_sha_mu);
+                }
+                break;
+            }
+        }
     }
     g_precompiled_registered.store(1, .release);
+}
+
+/// Returns a pointer to the cached SHA-256 digest for an immutable cataloged static unit
+/// matching `source` by exact `(ptr, len)` identity (computed at most once per process, or
+/// seeded at zero runtime cost from build-time `precompiled_metallibs.entries`). Returns `null`
+/// for dynamic / non-cataloged sources so mutable or reused heap buffers are always hashed fresh.
+fn staticUnitSha256(source: []const u8) ?*const [32]u8 {
+    for (metal_units.units, 0..) |u, idx| {
+        if (source.ptr == u.source.ptr and source.len == u.source.len) {
+            if (g_static_unit_sha_ready[idx].load(.acquire) != 0) {
+                return &g_static_unit_shas[idx];
+            }
+            _ = std.c.pthread_mutex_lock(&g_static_sha_mu);
+            defer _ = std.c.pthread_mutex_unlock(&g_static_sha_mu);
+            if (g_static_unit_sha_ready[idx].load(.monotonic) == 0) {
+                g_static_unit_shas[idx] = metal_units.sourceSha256(u.source);
+                g_static_unit_sha_ready[idx].store(1, .release);
+            }
+            return &g_static_unit_shas[idx];
+        }
+    }
+    return null;
 }
 
 /// Test-only lookup of raw build-time AOT `.metallib` bytes by shader filename (e.g. `"qs_ops.metal"`).
@@ -685,42 +744,6 @@ fn compileMslWith(
     );
 }
 
-fn compileMslPooled(
-    dev: ?*anyopaque,
-    source: [*]const u8,
-    source_len: usize,
-    fn_name: [*:0]const u8,
-    lang_ver: u32,
-    math_mode: c_int,
-    mtl_math_mode: u32,
-    mtl_fp_functions: u32,
-    macro_mask: u32,
-    constants: ?[*]const hal.FnConstant,
-    n_constants: u32,
-    out_max_tg_threads: ?*u32,
-    out_simd_width: ?*u32,
-    out_written_slots: ?*u32,
-    out_has_written_slots: ?*u8,
-) ?*anyopaque {
-    return C.call(.qs_pipeline_compile, .{
-        dev,
-        source,
-        source_len,
-        fn_name,
-        lang_ver,
-        math_mode,
-        mtl_math_mode,
-        mtl_fp_functions,
-        macro_mask,
-        constants,
-        n_constants,
-        out_max_tg_threads,
-        out_simd_width,
-        out_written_slots,
-        out_has_written_slots,
-    });
-}
-
 fn compileWithConstants(
     dev: *anyopaque,
     lang: hal.KernelLanguage,
@@ -739,22 +762,30 @@ fn compileWithConstants(
         .msl => blk: {
             registerPrecompiledLibraries();
             const resolved = try resolveSourceLangVer(dev, source);
-            const compiled = compileMslResolved(
-                compileMslPooled,
+            const co = math_mode_mod.metalCompileOptions(math_mode, resolved.metal_std);
+            const static_sha = staticUnitSha256(source);
+            var is_precompiled: u8 = 0;
+            const compiled = C.call(.qs_pipeline_compile_with_sha, .{
                 dev,
-                source,
-                fn_name_z,
-                resolved,
-                math_mode,
-                constants,
+                source.ptr,
+                source.len,
+                static_sha,
+                fn_name_z.ptr,
+                resolved.lang_ver,
+                @intFromEnum(math_mode),
+                @intFromEnum(co.metal_api_math_mode),
+                @intFromEnum(co.metal_fp_functions),
+                co.macro_mask,
+                cs_ptr,
+                @as(u32, @intCast(constants.len)),
                 &max_tg,
                 &simd_w,
                 &written_slots,
                 &has_written_slots,
-            );
+                &is_precompiled,
+            });
             if (compiled != null and comptime precompiled_metallibs.precompile_enabled) {
-                const hit = C.call(.qs_library_is_precompiled, .{ dev, source.ptr, source.len, resolved.lang_ver, @intFromEnum(math_mode) }) == 1;
-                _ = checkPrecompiledHitOrMiss(true, source, math_mode, hit, fn_name_z, comptime builtin.mode == .debug);
+                _ = checkPrecompiledHitOrMiss(true, source, math_mode, is_precompiled == 1, fn_name_z, comptime builtin.mode == .debug);
             }
             break :blk compiled;
         },
@@ -1562,4 +1593,18 @@ test "metal.copyH2D and copyD2H: reuse host_ptr and dst_len with zero qs_buffer_
     try std.testing.expectError(Error.InvalidShape, copyD2H(fake_stream, &readback, fake_buf, &backing, backing.len, 60));
     try std.testing.expectError(Error.BufferAllocFailed, copyH2D(fake_stream, fake_buf, null, backing.len, 0, &payload));
     try std.testing.expectError(Error.BufferAllocFailed, copyD2H(fake_stream, &readback, fake_buf, null, backing.len, 0));
+}
+
+test "metal.staticUnitSha256: caches exact digest for static units and returns null for dynamic copies" {
+    const unit_src = metal_units.get(.kg_ops_mlx_all_reduce).source;
+    const expected = metal_units.sourceSha256(unit_src);
+    const first = staticUnitSha256(unit_src) orelse return error.TestUnexpectedResult;
+    const second = staticUnitSha256(unit_src) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromPtr(first), @intFromPtr(second));
+    try std.testing.expectEqualSlices(u8, &expected, first);
+
+    // Heap copy with identical bytes MUST return null so dynamic/reused buffers are always hashed fresh.
+    const dup = try std.testing.allocator.dupe(u8, unit_src);
+    defer std.testing.allocator.free(dup);
+    try std.testing.expect(staticUnitSha256(dup) == null);
 }

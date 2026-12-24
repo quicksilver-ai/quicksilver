@@ -1,5 +1,6 @@
 // The bridge to the mlx-c ABI: symbol resolution, errors and value conversions (see bridge.h).
 #include "bridge.h"
+#include "error_type.h"
 
 #include <dlfcn.h>
 
@@ -95,7 +96,15 @@ void raise(const char* fn) {
   if (msg.empty()) {
     msg = std::string(fn) + " failed";
   }
-  throw std::runtime_error(msg);
+  switch (error_type(msg)) {
+    case ErrorType::out_of_range:
+      throw std::out_of_range(msg);
+    case ErrorType::runtime_error:
+      throw std::runtime_error(msg);
+    case ErrorType::invalid_argument:
+      break;
+  }
+  throw std::invalid_argument(msg);
 }
 
 void not_in_abi(const char* fn, const char* param) {
