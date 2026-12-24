@@ -294,9 +294,7 @@ QS_KERNEL qs_llm_moe_route_topk_bf16(
                 }
             }
         }
-        const float gmax = qs_simd_max_fast(have ? best : -3.402823466e+38f);
-        const qs_u32 cand = (have && best == gmax) ? (lane + (bslot << 5)) : 0xffffffffu;
-        const qs_u32 gidx = qs_min_u32(qs_simd_min_u32_fast(cand), E - 1u);
+        const qs_u32 gidx = qs_topk_simd32_pick_min_idx(best, lane, bslot, have, E);
         if ((gidx & 31u) == lane) {
             used_mask |= (qs_u16)(1u << (gidx >> 5));
         }
@@ -399,9 +397,7 @@ QS_KERNEL qs_llm_moe_route_topk_bf16_out_bf16(
                 }
             }
         }
-        const float gmax = qs_simd_max_fast(have ? best : -3.402823466e+38f);
-        const qs_u32 cand = (have && best == gmax) ? (lane + (bslot << 5)) : 0xffffffffu;
-        const qs_u32 gidx = qs_min_u32(qs_simd_min_u32_fast(cand), E - 1u);
+        const qs_u32 gidx = qs_topk_simd32_pick_min_idx(best, lane, bslot, have, E);
         if ((gidx & 31u) == lane) {
             used_mask |= (qs_u16)(1u << (gidx >> 5));
         }

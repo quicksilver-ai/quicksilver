@@ -111,9 +111,7 @@ QS_DEVICE QS_FORCEINLINE void qs_moe_router_select_and_store(
                 bslot = i;
             }
         }
-        const float gmax = simd_max(best);
-        const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
-        const uint gidx = metal::min(simd_min(cand), NE - 1u);
+        const uint gidx = qs_topk_simd32_pick_min_idx(best, lane, bslot, true, NE);
         if ((gidx % 32u) == lane) mine[gidx / 32u] = -INFINITY;
         if (lane == 0u) sel[r] = gidx;
     }

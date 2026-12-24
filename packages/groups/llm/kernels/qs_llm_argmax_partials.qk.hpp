@@ -30,26 +30,6 @@ QS_STATIC_ASSERT(sizeof(QsArgmaxPartialsParams) == 8, "QsArgmaxPartialsParams si
 QS_STATIC_ASSERT(QS_OFFSETOF(QsArgmaxPartialsParams, B) == 0, "QsArgmaxPartialsParams.B offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsArgmaxPartialsParams, N) == 4, "QsArgmaxPartialsParams.N offset");
 
-QS_FUNC QS_FORCEINLINE qs_u32 qs_argmax_partials_ord(qs_u32 bits) {
-    const qs_u32 mag = bits & 0x7fffffffu;
-    if (mag > 0x7f800000u) return 0u;
-    if (mag == 0u) return 0x80000000u;
-    return ((bits & 0x80000000u) != 0u) ? (~bits) : (bits ^ 0x80000000u);
-}
-
-QS_FUNC QS_FORCEINLINE bool qs_argmax_partials_beats(
-    qs_u32 ord_a,
-    qs_u32 id_a,
-    qs_u32 bits_a,
-    qs_u32 ord_b,
-    qs_u32 id_b,
-    qs_u32 bits_b
-) {
-    if (ord_a != ord_b) return ord_a > ord_b;
-    if (id_a != id_b) return id_a < id_b;
-    return bits_a < bits_b;
-}
-
 // Launch contract: `tg_x = 256`, `grid_x = B` (threadgroups), `N >= 1`.
 QS_KERNEL qs_llm_argmax_partials_f32(
     QS_BUF_IN(float, pval, 0),

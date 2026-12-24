@@ -311,7 +311,7 @@ struct SamplingTopkShardCore {
             const float v = unit_t ? raw : (raw / temp);
             if (isnan(v) || v == MASKED) continue;
             ++adm;
-            if (v > mx || (v == mx && int(col) < best_id)) {
+            if (qs_argmax_better_turbonax(v, int(col), mx, best_id)) {
                 mx = v;
                 best_id = int(col);
             }
@@ -323,7 +323,7 @@ struct SamplingTopkShardCore {
         for (uint off = 16u; off > 0u; off >>= 1) {
             const float om = simd_shuffle_xor(lmx, off);
             const int oi = simd_shuffle_xor(lbi, off);
-            if (om > lmx || (om == lmx && oi < lbi)) { lmx = om; lbi = oi; }
+            if (qs_argmax_better_turbonax(om, oi, lmx, lbi)) { lmx = om; lbi = oi; }
         }
         const float lmn = simd_min(mn);
         const uint ladm = simd_sum(adm);
@@ -343,7 +343,7 @@ struct SamplingTopkShardCore {
             uint gadm = 0u;
             for (uint s = 0u; s < 8u; ++s) {
                 gadm += sm->tg_adm[s];
-                if (sm->tg_mx[s] > gmx || (sm->tg_mx[s] == gmx && sm->tg_id[s] < gid)) {
+                if (qs_argmax_better_turbonax(sm->tg_mx[s], sm->tg_id[s], gmx, gid)) {
                     gmx = sm->tg_mx[s];
                     gid = sm->tg_id[s];
                 }
@@ -957,7 +957,7 @@ struct SamplingMassCore {
                 const float v = QsLogitReader<IS_BF16>::load(src, col);
                 if (isnan(v) || v == -INFINITY) continue;
                 ++adm;
-                if (v > mx || (v == mx && int(col) < best_id)) {
+                if (qs_argmax_better_turbonax(v, int(col), mx, best_id)) {
                     mx = v;
                     best_id = int(col);
                 }
@@ -970,7 +970,7 @@ struct SamplingMassCore {
                 const float v = QsLogitReader<IS_BF16>::load(src, col);
                 if (isnan(v) || v == -INFINITY) continue;
                 ++adm;
-                if (v > mx || (v == mx && int(col) < best_id)) {
+                if (qs_argmax_better_turbonax(v, int(col), mx, best_id)) {
                     if (mx > -INFINITY && v > mx) sum *= metal::exp(mx - v);
                     mx = v;
                     best_id = int(col);
@@ -986,7 +986,7 @@ struct SamplingMassCore {
                 if (isnan(raw) || raw == -INFINITY) continue;
                 const float v = raw / temp;
                 ++adm;
-                if (v > mx || (v == mx && int(col) < best_id)) {
+                if (qs_argmax_better_turbonax(v, int(col), mx, best_id)) {
                     if (mx > -INFINITY && v > mx) sum *= metal::exp(mx - v);
                     mx = v;
                     best_id = int(col);
@@ -1000,7 +1000,7 @@ struct SamplingMassCore {
         for (uint off = 16u; off > 0u; off >>= 1) {
             const float om = simd_shuffle_xor(smx, off);
             const int oi = simd_shuffle_xor(sbi, off);
-            if (om > smx || (om == smx && oi < sbi)) { smx = om; sbi = oi; }
+            if (qs_argmax_better_turbonax(om, oi, smx, sbi)) { smx = om; sbi = oi; }
         }
         float ssum = sampled && mx > -INFINITY ? (sum * metal::exp(mx - smx)) : 0.0f;
         if (sampled) ssum = simd_sum(ssum);
@@ -1021,7 +1021,7 @@ struct SamplingMassCore {
             uint gadm = sm->tg_adm[0];
             for (uint s = 1u; s < 8u; ++s) {
                 gadm += sm->tg_adm[s];
-                if (sm->tg_mx[s] > gmx || (sm->tg_mx[s] == gmx && sm->tg_id[s] < gid)) {
+                if (qs_argmax_better_turbonax(sm->tg_mx[s], sm->tg_id[s], gmx, gid)) {
                     gmx = sm->tg_mx[s];
                     gid = sm->tg_id[s];
                 }
