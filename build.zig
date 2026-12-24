@@ -1788,6 +1788,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+        },
     });
     const quicktok_mlx_serve_dir = b.option(
         []const u8,
@@ -2627,6 +2630,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "qslifecycle", .module = core_tsan.qslifecycle },
+        },
     });
     const qe_tsan_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickengine/src/tests.zig"),

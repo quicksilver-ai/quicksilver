@@ -68,11 +68,14 @@ const MockModel = struct {
     draft_calls: std.atomic.Value(u32) = .init(0),
     verify_calls: std.atomic.Value(u32) = .init(0),
     rewind_calls: std.atomic.Value(u32) = .init(0),
+    live_magic: std.atomic.Value(u64) = .init(live_magic_val),
 
     // Last opened model pointer (for single-threaded test inspection before close)
+    const live_magic_val: u64 = 0xE01A_11CE_CAFE_BEEF;
     var last_opened: std.atomic.Value(?*MockModel) = .init(null);
     var last_close_on_owner: std.atomic.Value(bool) = .init(false);
     var last_total_cross_thread: std.atomic.Value(u32) = .init(0);
+    var post_close_hook_calls: std.atomic.Value(u32) = .init(0);
 
     fn checkOwnerThread(self: *MockModel) void {
         if (std.Thread.getCurrentId() != self.owner_tid) {
@@ -199,6 +202,7 @@ const MockModel = struct {
     fn close(raw: *anyopaque) callconv(.c) void {
         const m = cast(raw);
         m.checkOwnerThread();
+        m.live_magic.store(0xDEAD_DEAD_DEAD_DEAD, .release);
         last_close_on_owner.store(std.Thread.getCurrentId() == m.owner_tid, .release);
         last_total_cross_thread.store(m.cross_thread_violations.load(.monotonic), .release);
         if (last_opened.load(.acquire) == m) {
@@ -441,6 +445,45 @@ const MockModel = struct {
         return prev;
     }
 
+    fn tokenize(raw: *anyopaque, text: abi.Str, _: bool, out: [*]u32, cap: usize) callconv(.c) usize {
+        const m = cast(raw);
+        if (m.live_magic.load(.acquire) != live_magic_val) {
+            _ = post_close_hook_calls.fetchAdd(1, .monotonic);
+            return 0;
+        }
+        const n = @min(text.len, cap);
+        for (0..n) |i| out[i] = @as(u32, @intCast(i + 1));
+        return n;
+    }
+
+    fn tokenBytes(raw: *anyopaque, _: u32) callconv(.c) abi.Str {
+        const m = cast(raw);
+        if (m.live_magic.load(.acquire) != live_magic_val) {
+            _ = post_close_hook_calls.fetchAdd(1, .monotonic);
+            return .{};
+        }
+        return abi.Str.of("tok");
+    }
+
+    fn chatTemplate(raw: *anyopaque) callconv(.c) abi.Str {
+        const m = cast(raw);
+        if (m.live_magic.load(.acquire) != live_magic_val) {
+            _ = post_close_hook_calls.fetchAdd(1, .monotonic);
+            return .{};
+        }
+        return abi.Str.of("{{ prompt }}");
+    }
+
+    fn reportJson(raw: *anyopaque, _: abi.Report, out: *abi.Str) callconv(.c) void {
+        const m = cast(raw);
+        if (m.live_magic.load(.acquire) != live_magic_val) {
+            _ = post_close_hook_calls.fetchAdd(1, .monotonic);
+            out.* = .{};
+            return;
+        }
+        out.* = abi.Str.of("{\"ok\":true}");
+    }
+
     const vtable: mv.QsModelVtable = .{
         .name = abi.Str.of("mock-qwen"),
         .model_version = abi.Str.of("0.1.0"),
@@ -458,6 +501,10 @@ const MockModel = struct {
         .verify_step = verifyStep,
         .memory_stats = memoryStats,
         .trim = trim,
+        .tokenize = tokenize,
+        .token_bytes = tokenBytes,
+        .chat_template = chatTemplate,
+        .report_json = reportJson,
     };
 };
 
@@ -2198,4 +2245,196 @@ test "#1028: EngineRuntime.open refuses over-budget models BEFORE calling vtable
     const handle = eng.open(&o_fit, &info, &v) orelse return error.OpenFailed;
     try std.testing.expect(MockModel.last_opened.load(.acquire) != null);
     eng.close(handle);
+}
+
+test "#409 E01: post-close calls, double close, and stale handle after slot reuse fail closed" {
+    ensureMockRegistered();
+    MockModel.post_close_hook_calls.store(0, .release);
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://nodraft"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const h1 = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+
+    // Live calls work before close.
+    var tok_buf: [8]u32 = @splat(0);
+    try std.testing.expectEqual(@as(usize, 4), eng.tokenize.?(h1, abi.Str.of("abcd"), false, &tok_buf, tok_buf.len));
+    try std.testing.expectEqualStrings("tok", abi.items(u8, eng.token_bytes.?(h1, 1)));
+    try std.testing.expectEqualStrings("{{ prompt }}", abi.items(u8, eng.chat_template.?(h1)));
+    var rep: abi.Str = .{};
+    eng.report_json.?(h1, .props, &rep);
+    try std.testing.expectEqualStrings("{\"ok\":true}", abi.items(u8, rep));
+
+    // Close once, then double-close: must be an idempotent no-op.
+    eng.close(h1);
+    eng.close(h1);
+
+    // Every C-ABI entry on stale `h1` must fail closed without dereferencing freed memory.
+    const prompt = [_]u32{ 1, 2, 3 };
+    const req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 2,
+        .sampling = .{ .temperature = 0.0 },
+    };
+    var col: CollectedReq = .{};
+    const sv = eng.submit(h1, 1, &req, col.sink());
+    try std.testing.expectEqual(abi.Verdict.Code.failed, sv.code);
+    try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, sv.why), "closed") != null);
+    try std.testing.expectEqual(@as(usize, 0), col.n_events);
+
+    eng.cancel(h1, 1);
+    var st: abi.Status = .{ .running = 99, .waiting = 99 };
+    eng.status(h1, &st);
+    try std.testing.expectEqual(@as(u32, 0), st.running);
+    try std.testing.expectEqual(@as(u32, 0), st.waiting);
+
+    var mem: abi.Memory = .{ .active = 99, .cache = 99, .peak = 99 };
+    eng.memory(h1, &mem);
+    try std.testing.expectEqual(@as(u64, 0), mem.active);
+    try std.testing.expectEqual(@as(u64, 0), mem.cache);
+    try std.testing.expectEqual(@as(u64, 0), mem.peak);
+
+    try std.testing.expectEqual(@as(u64, 0), eng.trim.?(h1, 4096));
+    try std.testing.expectEqual(@as(usize, 0), eng.tokenize.?(h1, abi.Str.of("abcd"), false, &tok_buf, tok_buf.len));
+    try std.testing.expectEqual(@as(usize, 0), eng.token_bytes.?(h1, 1).len);
+    try std.testing.expectEqual(@as(usize, 0), eng.chat_template.?(h1).len);
+    rep = abi.Str.of("sentinel");
+    eng.report_json.?(h1, .props, &rep);
+    try std.testing.expectEqual(@as(usize, 0), rep.len);
+
+    // Open a new engine `h2` reusing the freed slot at a bumped generation.
+    v = .{};
+    const h2 = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close(h2);
+    try std.testing.expect(h2 != h1);
+
+    // Stale `h1` must still fail closed and must NOT close or disturb live `h2`.
+    eng.close(h1);
+    try std.testing.expectEqual(@as(usize, 0), eng.tokenize.?(h1, abi.Str.of("abcd"), false, &tok_buf, tok_buf.len));
+    try std.testing.expectEqual(@as(usize, 4), eng.tokenize.?(h2, abi.Str.of("abcd"), false, &tok_buf, tok_buf.len));
+    var col2: CollectedReq = .{};
+    try std.testing.expect(eng.submit(h2, 42, &req, col2.sink()).isOk());
+    col2.waitFinished();
+    try std.testing.expectEqual(abi.Reason.length, col2.reason);
+    try std.testing.expectEqual(@as(u32, 0), MockModel.post_close_hook_calls.load(.acquire));
+}
+
+test "#409 E01 (TSan): concurrent submit/cancel/status/memory/trim/tokenize/report racing with double close" {
+    ensureMockRegistered();
+    MockModel.post_close_hook_calls.store(0, .release);
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://nodraft"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 4,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+
+    const NoopSink = struct {
+        fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+            const done_count: *std.atomic.Value(u32) = @ptrCast(@alignCast(ctx));
+            if (ev.kind == .finished) {
+                _ = done_count.fetchAdd(1, .release);
+            }
+            return .go;
+        }
+    };
+
+    const RaceCtx = struct {
+        eng: *const abi.Engine,
+        handle: *anyopaque,
+        go: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+        submitted_ok: std.atomic.Value(u32) = .init(0),
+        finished_seen: std.atomic.Value(u32) = .init(0),
+    };
+
+    const Reader = struct {
+        fn run(rc: *RaceCtx, tid: u64) void {
+            while (!rc.go.load(.acquire)) std.atomic.spinLoopHint();
+            const prompt = [_]u32{ 1, 2, 3, 4 };
+            const req: abi.Request = .{
+                .prompt = abi.span(u32, &prompt),
+                .max_tokens = 2,
+                .sampling = .{ .temperature = 0.0 },
+            };
+            const sink: abi.Sink = .{
+                .ctx = @ptrCast(&rc.finished_seen),
+                .event = NoopSink.onEvent,
+            };
+            var tok_buf: [8]u32 = @splat(0);
+            var st: abi.Status = .{};
+            var mem: abi.Memory = .{};
+            var rep: abi.Str = .{};
+
+            var iter: u64 = 0;
+            while (!rc.stop.load(.acquire) and iter < 400) : (iter += 1) {
+                const req_id = (tid << 32) | (iter + 1);
+                if (rc.eng.submit(rc.handle, req_id, &req, sink).isOk()) {
+                    _ = rc.submitted_ok.fetchAdd(1, .release);
+                    if ((iter & 1) == 0) rc.eng.cancel(rc.handle, req_id);
+                }
+                rc.eng.status(rc.handle, &st);
+                rc.eng.memory(rc.handle, &mem);
+                _ = rc.eng.trim.?(rc.handle, 1024);
+                _ = rc.eng.tokenize.?(rc.handle, abi.Str.of("race"), false, &tok_buf, tok_buf.len);
+                _ = rc.eng.token_bytes.?(rc.handle, 1);
+                _ = rc.eng.chat_template.?(rc.handle);
+                rc.eng.report_json.?(rc.handle, .props, &rep);
+            }
+        }
+    };
+
+    const Closer = struct {
+        fn run(rc: *RaceCtx) void {
+            while (!rc.go.load(.acquire)) std.atomic.spinLoopHint();
+            rc.eng.close(rc.handle);
+        }
+    };
+
+    for (0..8) |_| {
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        const h = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+
+        var rc: RaceCtx = .{ .eng = eng, .handle = h };
+        var readers: [4]std.Thread = undefined;
+        for (0..readers.len) |ri| {
+            readers[ri] = try std.Thread.spawn(.{}, Reader.run, .{ &rc, @as(u64, ri + 1) });
+        }
+        var closers: [2]std.Thread = undefined;
+        for (0..closers.len) |ci| {
+            closers[ci] = try std.Thread.spawn(.{}, Closer.run, .{&rc});
+        }
+
+        rc.go.store(true, .release);
+        for (&closers) |*c_th| c_th.join();
+        rc.stop.store(true, .release);
+        for (&readers) |*r_th| r_th.join();
+
+        try std.testing.expectEqual(rc.submitted_ok.load(.acquire), rc.finished_seen.load(.acquire));
+    }
+
+    try std.testing.expectEqual(@as(u32, 0), MockModel.post_close_hook_calls.load(.acquire));
 }
