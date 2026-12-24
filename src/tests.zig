@@ -17166,14 +17166,14 @@ test "stock_fft: complex64 GPU array is refused by uint64/generic GPU ops (never
     var out = qs.mlx.mlx_array_new();
     defer _ = qs.mlx.mlx_array_free(out);
 
-    try std.testing.expect(qs.mlx.mlx_add(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_floor_divide(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_bitwise_and(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_bitwise_xor(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_bitwise_invert(&out, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_left_shift(&out, c_arr, c_arr, s) != 0);
     try std.testing.expect(qs.mlx.mlx_sum(&out, c_arr, false, s) != 0);
     try std.testing.expect(qs.mlx.mlx_argmax(&out, c_arr, false, s) != 0);
-    try std.testing.expect(qs.mlx.mlx_maximum(&out, c_arr, c_arr, s) != 0);
+    try std.testing.expect(qs.mlx.mlx_remainder(&out, c_arr, c_arr, s) != 0);
     qs.mlx.dropLatchedErrorUnless(false);
 }
 

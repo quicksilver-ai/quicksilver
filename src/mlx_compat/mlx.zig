@@ -3169,6 +3169,7 @@ const LazyQuantGroup = struct {
             mode: root.mlx_mxfp.Mode,
             rows: u32,
             k: u32,
+            global_scale: ?*ArrayBox = null,
         },
     },
     out_boxes: [3]?*ArrayBox = @splat(null),
@@ -3177,6 +3178,10 @@ const LazyQuantGroup = struct {
     fn release(self: *LazyQuantGroup) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         if (self.input) |inp| inp.release();
+        switch (self.kind) {
+            .mxfp => |m| if (m.global_scale) |gs| gs.release(),
+            .affine => {},
+        }
         for (self.out_boxes[0..self.n_outs]) |ob_opt| {
             if (ob_opt) |ob| ob.release();
         }
@@ -4007,7 +4012,10 @@ pub const ArrayBox = struct {
                     // into real pooled buffers on stream 0 rather than transient capture arenas.
                     const saved_sess = tls_session;
                     tls_session = null;
-                    const real_res = materializeLazySpec(dims_copy[0..nd_copy], dt_copy, spec);
+                    const real_res: ext.Error!*ArrayBox = blk_prep: {
+                        const raw = materializeLazySpec(dims_copy[0..nd_copy], dt_copy, spec) catch |err| break :blk_prep err;
+                        break :blk_prep prepareRealBoxForLazyBind(rb, raw);
+                    };
                     tls_session = saved_sess;
 
                     _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
@@ -4025,6 +4033,8 @@ pub const ArrayBox = struct {
                         rb._tensor_raw.rebindBuffer(buf, real_t.hostPtr(), real_t.byteOffset(), real_t.owner)
                     else if (real_t.inlineBytes()) |ib|
                         rb._tensor_raw.withInline(ib)
+                    else if (rb.meta().elemCount() == 0)
+                        rb._tensor_raw.clearBacking()
                     else
                         ext.Error.NoBackingBuffer;
                     rb._tensor_raw = rebound catch |err| {
@@ -4055,6 +4065,37 @@ pub const ArrayBox = struct {
         }
     }
 
+    /// Ensures `real_box_in` is materialized and layout-compatible with `target_box` before
+    /// `target_box` adopts its buffer under `g_lazy_mat_mu`. MUST be called without `g_lazy_mat_mu`
+    /// held so nested materialization (e.g. same-dtype `castBox` / `stop_gradient` returning a
+    /// still-lazy `.fill`/`.uniform`/`.arange` box) or contiguous copy (when a broadcast/transposed
+    /// op produces a smaller backing than `target_box`'s promised contiguous layout) never deadlocks.
+    /// Takes ownership of one ref to `real_box_in` and returns an owned ref on success.
+    fn prepareRealBoxForLazyBind(target_box: *const ArrayBox, real_box_in: *ArrayBox) ext.Error!*ArrayBox {
+        if (real_box_in != target_box) {
+            real_box_in.materializeIfLazy() catch |err| {
+                real_box_in.release();
+                return err;
+            };
+        }
+        const nd: usize = target_box._tensor_raw.ndim;
+        const same_layout = (real_box_in.data_size == target_box.data_size and
+            real_box_in._tensor_raw.ndim == nd and
+            std.mem.eql(i64, real_box_in._tensor_raw.strides[0..nd], target_box._tensor_raw.strides[0..nd]));
+        const both_row_contig = (target_box.layout_flags.row_contiguous and
+            real_box_in.meta().isRowContiguous() and
+            real_box_in.data_size >= target_box.meta().elemCount());
+        if (!same_layout and !both_row_contig) {
+            const contig = copyBoxContiguous(real_box_in) catch |err| {
+                real_box_in.release();
+                return err;
+            };
+            real_box_in.release();
+            return contig;
+        }
+        return real_box_in;
+    }
+
     /// Requires `g_lazy_mat_mu` held. Syncs `self._tensor_raw` from materialized root `rb`
     /// plus `total_rel_offset` and publishes `self.mat_state = 0`.
     fn syncViewFromMaterializedRootLocked(self: *ArrayBox, rb: *const ArrayBox, total_rel_offset: usize) ext.Error!void {
@@ -4073,7 +4114,12 @@ pub const ArrayBox = struct {
         self.mat_state.store(0, .release);
     }
 
-    fn bindLazyToReal(self: *ArrayBox, real_box: *ArrayBox) ext.Error!void {
+    fn bindLazyToReal(self: *ArrayBox, real_box_in: *ArrayBox) ext.Error!void {
+        if (self.mat_state.load(.acquire) == 0) {
+            real_box_in.release();
+            return;
+        }
+        const real_box = try prepareRealBoxForLazyBind(self, real_box_in);
         _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
         if (self.mat_state.load(.acquire) == 0) {
             _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
@@ -4093,8 +4139,10 @@ pub const ArrayBox = struct {
             self._tensor_raw.rebindBuffer(buf, real_t.hostPtr(), real_t.byteOffset(), real_t.owner)
         else if (real_t.inlineBytes()) |ib|
             self._tensor_raw.withInline(ib)
+        else if (self.meta().elemCount() == 0)
+            self._tensor_raw.clearBacking()
         else
-            self._tensor_raw.clearBacking();
+            ext.Error.NoBackingBuffer;
         self._tensor_raw = rebound catch |err| {
             _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
             real_box.release();
@@ -4886,7 +4934,7 @@ fn materializeQuantSlot(group: *LazyQuantGroup, slot: u8) ext.Error!*ArrayBox {
                 break :blk {};
             },
             .mxfp => |m| blk: {
-                const outs = materializeMxfpQuantGroup(inp, m.mode, m.rows, m.k) catch |err| break :blk err;
+                const outs = materializeMxfpQuantGroup(inp, m.mode, m.rows, m.k, m.global_scale) catch |err| break :blk err;
                 res_boxes[0] = outs[0];
                 res_boxes[1] = outs[1];
                 break :blk {};
@@ -14749,7 +14797,7 @@ pub fn mlx_sign(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
 pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = logicalBoxFromArr("mlx_negative", a) orelse return failOp("mlx_negative", "invalid argument", &.{a});
     if (ab.isEmpty()) return failOp("mlx_negative", "invalid argument", &.{a});
-    if (ab.meta().dtype == .complex64) return failErr("[negative] complex64 is not supported");
+    if (ab.meta().dtype == .complex64) return stock_fft.unaryComplex64(res, a, .Negative, s);
     if (ab.meta().dtype == .float64) {
         if (!isCpuStream(s)) return failErr("[negative] float64 is not supported on the GPU");
         if (ab.meta().flags.contiguous) {
@@ -15435,7 +15483,17 @@ fn runBinaryOpLogical(comptime op_name: []const u8, res: *mlx_array, a: mlx_arra
     const bb = logicalBoxFromArr(op_name, b) orelse return failOp(op_name, "null array handle", &.{ a, b });
     if (ab.isEmpty() or bb.isEmpty()) return failOp(op_name, "empty array", &.{ a, b });
     if (ab.meta().dtype == .complex64 or bb.meta().dtype == .complex64) {
-        return failOp(op_name, "complex64 is not supported", &.{ a, b });
+        return switch (op) {
+            0 => stock_fft.binaryComplex64(.Add, res, a, b, s),
+            1 => stock_fft.binaryComplex64(.Subtract, res, a, b, s),
+            2 => stock_fft.binaryComplex64(.Multiply, res, a, b, s),
+            3 => stock_fft.binaryComplex64(.Divide, res, a, b, s),
+            5 => stock_fft.binaryComplex64(.Maximum, res, a, b, s),
+            6 => stock_fft.binaryComplex64(.Minimum, res, a, b, s),
+            7 => stock_fft.binaryComplex64(.LogAddExp, res, a, b, s),
+            8 => stock_fft.binaryComplex64(.Power, res, a, b, s),
+            else => failOp(op_name, "complex64 is not supported", &.{ a, b }),
+        };
     }
     if (ab.meta().dtype == .float64 or bb.meta().dtype == .float64) {
         if (!isCpuStream(s)) return failOp(op_name, "float64 is not supported on the GPU", &.{ a, b });
@@ -15473,7 +15531,12 @@ pub fn mlx_divide(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) ca
 pub fn mlx_floor_divide(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("floor_divide", res, a, b, 4, false); }
 pub fn mlx_maximum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_maximum", res, a, b, 5, false, s); }
 pub fn mlx_minimum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_minimum", res, a, b, 6, false, s); }
-pub fn mlx_logaddexp(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("logaddexp", res, a, b, 7, true); }
+pub fn mlx_logaddexp(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) {
+        return stock_fft.binaryComplex64(.LogAddExp, res, a, b, s);
+    }
+    return runBinaryOp("logaddexp", res, a, b, 7, true);
+}
 pub fn mlx_power(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_power", res, a, b, 8, false, s); }
 pub fn mlx_remainder(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("remainder", res, a, b, 9, false); }
 pub fn mlx_bitwise_and(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("bitwise_and", res, a, b, 10, false); }
@@ -15527,26 +15590,51 @@ fn runCompareOp(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, b: 
     return 0;
 }
 
-pub fn mlx_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) return stock_fft.binaryComplex64(.Equal, res, a, b, s);
     return runCompareOp("equal", res, a, b, 0);
 }
-pub fn mlx_greater(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_greater(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) return stock_fft.binaryComplex64(.Greater, res, a, b, s);
     return runCompareOp("greater", res, a, b, 1);
 }
-pub fn mlx_greater_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_greater_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) return stock_fft.binaryComplex64(.GreaterEqual, res, a, b, s);
     return runCompareOp("greater_equal", res, a, b, 2);
 }
-pub fn mlx_less(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_less(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) return stock_fft.binaryComplex64(.Less, res, a, b, s);
     return runCompareOp("less", res, a, b, 3);
 }
-pub fn mlx_less_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_less_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) return stock_fft.binaryComplex64(.LessEqual, res, a, b, s);
     return runCompareOp("less_equal", res, a, b, 4);
 }
-pub fn mlx_not_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_not_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) return stock_fft.binaryComplex64(.NotEqual, res, a, b, s);
     return runCompareOp("not_equal", res, a, b, 5);
 }
 
 pub fn mlx_array_equal(res: *mlx_array, a: mlx_array, b: mlx_array, equal_nan: bool, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) {
+        const ab_l = logicalBoxFromArrPub(a) orelse return failDeviceBox("mlx_array_equal", a);
+        const bb_l = logicalBoxFromArrPub(b) orelse return failDeviceBox("mlx_array_equal", b);
+        if (ab_l.isEmpty() or bb_l.isEmpty()) return failOp("mlx_array_equal", "empty array", &.{ a, b });
+        if (ab_l.meta().ndim != bb_l.meta().ndim or !std.mem.eql(i32, ab_l.meta().shapeSlice(), bb_l.meta().shapeSlice())) {
+            const f_arr = mlx_array_new_bool(false);
+            if (f_arr.ctx == null) return failOp("mlx_array_equal", "allocation failed", &.{ a, b });
+            assignResult(res, deviceBoxFromArr("array_equal", f_arr).?);
+            return 0;
+        }
+        var eq = mlx_array_new();
+        defer _ = mlx_array_free(eq);
+        const rc = if (equal_nan)
+            stock_fft.binaryComplex64(.NaNEqual, &eq, a, b, s)
+        else
+            stock_fft.binaryComplex64(.Equal, &eq, a, b, s);
+        if (rc != 0) return failOpInner("mlx_array_equal", &.{ a, b });
+        return mlx_all(res, eq, false, s);
+    }
     const ab = deviceBoxFromArr("array_equal", a) orelse return failDeviceBox("mlx_array_equal", a);
     const bb = deviceBoxFromArr("array_equal", b) orelse return failDeviceBox("mlx_array_equal", b);
     if (ab.storage == .empty or bb.storage == .empty) return failOp("mlx_array_equal", "empty array", &.{ a, b });
@@ -25642,11 +25730,31 @@ pub fn acquireRuntimeLeaseExistingForTest() ?RuntimeLease {
 
 // ── MXFP8 / MXFP4 / NVFP4, Row-Invariant QMV, Uninit Alloc, Widening NT GEMM ──
 
+fn prepareNvfp4GlobalScale(
+    comptime op_name: []const u8,
+    mode: root.mlx_mxfp.Mode,
+    global_scale: mlx_array,
+) union(enum) { none, box: *ArrayBox, err: c_int } {
+    const gs_box = deviceBoxFromArr(op_name, global_scale) orelse return .none;
+    if (gs_box.storage == .empty) return .none;
+    if (mode != .nvfp4) {
+        return .{ .err = failErr(op_name ++ ": global_scale is only supported for nvfp4") };
+    }
+    if (gs_box.meta().elemCount() != 1) {
+        return .{ .err = failErr(op_name ++ ": global_scale must be a scalar") };
+    }
+    const gs_f32 = castBox(gs_box, .float32) catch |e| return .{ .err = failOpErr(op_name, e, &.{global_scale}) };
+    defer gs_f32.release();
+    const gs_c = ensureContiguousBox(gs_f32) catch |e| return .{ .err = failOpErr(op_name, e, &.{global_scale}) };
+    return .{ .box = gs_c };
+}
+
 fn materializeMxfpQuantGroup(
     wb_raw: *ArrayBox,
     mode: root.mlx_mxfp.Mode,
     rows: u32,
     K: u32,
+    gs_c: ?*ArrayBox,
 ) ext.Error![2]*ArrayBox {
     const wb = try ensureContiguousBox(wb_raw);
     defer wb.release();
@@ -25668,6 +25776,7 @@ fn materializeMxfpQuantGroup(
     errdefer sc.release();
 
     if (rows > 0) {
+        const gs_t: ?ext.Tensor = if (gs_c) |gb| try gb.gpuTensor() else null;
         const Runner = struct {
             fn run(
                 ctx: *root.Context,
@@ -25676,13 +25785,18 @@ fn materializeMxfpQuantGroup(
                 xt: ext.Tensor,
                 qt: ext.Tensor,
                 st: ext.Tensor,
+                gt: ?ext.Tensor,
                 r: u32,
                 k: u32,
             ) ext.Error!void {
-                return root.mlx_mxfp.mlx_abi.quant(ctx.dev, &ctx.pipelines, enc, m, xt, qt, st, r, k, abi_order);
+                return root.mlx_mxfp.mlx_abi.quant(ctx.dev, &ctx.pipelines, enc, m, xt, qt, st, gt, r, k, abi_order);
             }
         };
-        try encodeOp(&.{wb}, &.{ wq, sc }, Runner.run, .{ mode, try wb.gpuTensor(), wq.outputTensor(), sc.outputTensor(), rows, K });
+        if (gs_c) |gb| {
+            try encodeOp(&.{ wb, gb }, &.{ wq, sc }, Runner.run, .{ mode, try wb.gpuTensor(), wq.outputTensor(), sc.outputTensor(), gs_t, rows, K });
+        } else {
+            try encodeOp(&.{wb}, &.{ wq, sc }, Runner.run, .{ mode, try wb.gpuTensor(), wq.outputTensor(), sc.outputTensor(), null, rows, K });
+        }
     }
     return .{ wq, sc };
 }
@@ -25695,9 +25809,12 @@ fn mxfpQuantize(
     mode: root.mlx_mxfp.Mode,
     global_scale: mlx_array,
 ) c_int {
-    if (deviceBoxFromArr("mxfpQuantize", global_scale)) |gs_box| {
-        if (gs_box.storage != .empty) return failErr("mlx_quantize: global_scale is unsupported");
-    }
+    var gs_c: ?*ArrayBox = switch (prepareNvfp4GlobalScale("mlx_quantize", mode, global_scale)) {
+        .none => null,
+        .box => |b| b,
+        .err => |rc| return rc,
+    };
+    defer if (gs_c) |gb| gb.release();
     const gs: u32 = mode.groupSize();
     const b: u32 = mode.bits();
     if (group_size.has_value and group_size.value != @as(c_int, @intCast(gs))) return failErr("mlx_quantize: invalid mxfp group_size");
@@ -25721,10 +25838,12 @@ fn mxfpQuantize(
 
         const group = std.heap.c_allocator.create(LazyQuantGroup) catch return failErr("mlx_quantize: OutOfMemory");
         wb_raw.retain();
+        const gs_owned = gs_c;
+        gs_c = null;
         group.* = .{
             .refs = .init(2),
             .input = wb_raw,
-            .kind = .{ .mxfp = .{ .mode = mode, .rows = rows, .k = K } },
+            .kind = .{ .mxfp = .{ .mode = mode, .rows = rows, .k = K, .global_scale = gs_owned } },
             .n_outs = 2,
         };
         const out_specs = [_]OutputSpec{
@@ -25763,7 +25882,7 @@ fn mxfpQuantize(
         return 0;
     }
 
-    const outs = materializeMxfpQuantGroup(wb_raw, mode, rows, K) catch |e| return failOpErr("mlx_quantize", e, &.{w});
+    const outs = materializeMxfpQuantGroup(wb_raw, mode, rows, K, gs_c) catch |e| return failOpErr("mlx_quantize", e, &.{w});
     defer {
         outs[0].release();
         outs[1].release();
@@ -25792,16 +25911,12 @@ fn mxfpDequantize(
     if (group_size.has_value and group_size.value != @as(c_int, @intCast(gs))) return failErr("mlx_dequantize: invalid mxfp group_size");
     if (bits.has_value and bits.value != @as(c_int, @intCast(b))) return failErr("mlx_dequantize: invalid mxfp bits");
 
-    var gs_c: ?*ArrayBox = null;
+    const gs_c: ?*ArrayBox = switch (prepareNvfp4GlobalScale("mlx_dequantize", mode, global_scale)) {
+        .none => null,
+        .box => |gb| gb,
+        .err => |rc| return rc,
+    };
     defer if (gs_c) |gb| gb.release();
-    if (deviceBoxFromArr("mxfpDequantize", global_scale)) |gs_box| {
-        if (gs_box.storage != .empty) {
-            if (mode != .nvfp4 or gs_box.meta().dtype != .float32 or gs_box.meta().elemCount() != 1) {
-                return failErr("mlx_dequantize: global_scale requires nvfp4 float32 scalar");
-            }
-            gs_c = ensureContiguousBox(gs_box) catch |e| return failOpErr("mlx_dequantize", e, &.{ w, scales });
-        }
-    }
 
     const wb_raw = deviceBoxFromArr("mxfpDequantize", w) orelse return failErr("mlx_dequantize: null weight");
     const sb_raw = deviceBoxFromArr("mxfpDequantize", scales) orelse return failErr("mlx_dequantize: null scales");
@@ -25877,11 +25992,18 @@ fn mxfpQuantizedMatmul(
     if (group_size.has_value and group_size.value != @as(c_int, @intCast(gs))) return failErr("mlx_quantized_matmul: invalid mxfp group_size");
     if (bits.has_value and bits.value != @as(c_int, @intCast(b))) return failErr("mlx_quantized_matmul: invalid mxfp bits");
 
-    const xb_raw = deviceBoxFromArr("mxfpQuantizedMatmul", x) orelse return failErr("mlx_quantized_matmul: null x");
+    const xb_in = deviceBoxFromArr("mxfpQuantizedMatmul", x) orelse return failErr("mlx_quantized_matmul: null x");
     const wb_raw = deviceBoxFromArr("mxfpQuantizedMatmul", w) orelse return failErr("mlx_quantized_matmul: null w");
     const sb_raw = deviceBoxFromArr("mxfpQuantizedMatmul", scales) orelse return failErr("mlx_quantized_matmul: null scales");
-    if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty) return failErr("mlx_quantized_matmul: empty input");
-    if (!isFloatDType(xb_raw.meta().dtype) or sb_raw.meta().dtype != .uint8) return failErr("mlx_quantized_matmul: invalid x/scales dtype");
+    if (xb_in.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty) return failErr("mlx_quantized_matmul: empty input");
+    if (sb_raw.meta().dtype != .uint8) return failErr("mlx_quantized_matmul: invalid x/scales dtype");
+    var x_cast_owned: ?*ArrayBox = null;
+    defer if (x_cast_owned) |xc| xc.release();
+    const xb_raw = if (isFloatDType(xb_in.meta().dtype)) xb_in else blk: {
+        const xc = castBox(xb_in, .float32) catch |e| return failOpErr("mlx_quantized_matmul", e, &.{ x, w, scales });
+        x_cast_owned = xc;
+        break :blk xc;
+    };
 
     const stock_fp_mode: ?stock_route.QuantMode = switch (mode) {
         .mxfp8 => .mxfp8,
@@ -25928,7 +26050,7 @@ fn mxfpQuantizedMatmul(
         defer _ = mlx_array_free(wd);
         const dt_opt = mlx_optional_dtype.some(fromQsDType(xb_raw.meta().dtype));
         if (mlx_dequantize(&wd, w, scales, .{ .ctx = null }, group_size, bits, mode_cstr, .{ .ctx = null }, dt_opt, s) != 0) return failOpInner("mlx_quantized_matmul", &.{ x, w, scales });
-        return mlx_matmul(res, x, wd, s);
+        return mlx_matmul(res, arrFromBox(xb_raw), wd, s);
     }
 
     const x_nd = xb_raw.meta().ndim;
