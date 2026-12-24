@@ -153,7 +153,7 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
     if (partial_st != null) {
         var remaining_other: usize = 0;
         {
-            var pdir = try fsopen.openDirBeneath(a, dir.fd, hf_partial_dir_name);
+            var pdir = try fsopen.openDirModeTolerantAt(a, dir.fd, hf_partial_dir_name, !dry_run);
             defer pdir.close();
             var stale_partials: std.ArrayListUnmanaged([]u8) = .empty;
             var pit = try fsopen.iterate(a, pdir.fd);

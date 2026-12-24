@@ -172,6 +172,24 @@ class Collection(unittest.TestCase):
         res14 = subprocess.run([QPK, "gc"], cwd=t14, capture_output=True)
         self.assertEqual(res14.returncode, 0, res14.stderr)
 
+    def test_item6_mode000_partial_dir_cleaned_and_slots_swept(self):
+        # Nested mode-000 directories inside `.qpk-history/.partial/hf-*` must NOT abort
+        # `qpk gc` before sweeping unreachable `qpk-*` slots.
+        partial_hf = self.history / ".partial" / "hf-deadbeef00000000-11111111111111111111111111111111"
+        deep = partial_hf / "locked" / "deep"
+        deep.mkdir(parents=True)
+        (deep / "payload.bin").write_bytes(b"locked-partial")
+        os.chmod(deep, 0o000)
+        os.chmod(partial_hf / "locked", 0o000)
+        try:
+            self.gc()
+            self.assertFalse((self.history / ".partial").exists())
+            self.assertFalse(self.orphan.exists())
+        finally:
+            for d in (partial_hf / "locked", deep):
+                if d.exists():
+                    os.chmod(d, 0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

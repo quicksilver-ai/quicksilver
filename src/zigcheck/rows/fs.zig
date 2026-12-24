@@ -479,7 +479,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
                 .name = "createDirPath",
-                .count = 8,
+                .count = 7,
                 .reason = "process-created staging, extraction, and store pruning directory operations",
                 .remover = "none: process-created staging/store lifecycle",
             },

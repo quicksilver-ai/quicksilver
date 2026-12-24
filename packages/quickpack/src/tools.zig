@@ -1603,7 +1603,13 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             }
             if (purpose == .hf_download) {
                 if (args.resume_partial) {
-                    try argv.appendSlice(allocator, &.{ "-C", "-" });
+                    // When `out_status` is set, body goes to `-o <out_path>` so stdout carries
+                    // only the 3-digit HTTP status code (e.g. "416" vs "503") for resume classification.
+                    const resume_flags: []const []const u8 = if (args.out_status != null)
+                        &.{ "-C", "-", "-w", "%{http_code}" }
+                    else
+                        &.{ "-C", "-" };
+                    try argv.appendSlice(allocator, resume_flags);
                 }
                 if (args.max_filesize) |sz| {
                     if (sz > 0) {
@@ -1695,13 +1701,15 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         spec.deadline_ms;
 
     const effective_stdin: ?[]const u8 = auth_cfg orelse (if (purpose == .git_publish) args.stdin_data else null);
-    const effective_stdout_mode: StdoutMode = switch (spec.stdout_mode) {
+    const capture_resume_http_code = purpose == .hf_download and args.resume_partial and args.out_status != null;
+    const effective_stdout_mode: StdoutMode = if (capture_resume_http_code)
+        .{ .bytes = 32 }
+    else switch (spec.stdout_mode) {
         .bytes => |cap| .{ .bytes = if (args.stdout_cap_override) |ov| @min(cap, ov) else cap },
         else => spec.stdout_mode,
     };
 
-    const return_nonzero = spec.return_nonzero_status or
-        (purpose == .hf_download and args.resume_partial and args.out_status != null);
+    const return_nonzero = spec.return_nonzero_status or capture_resume_http_code;
 
     return spawnAndRun(
         allocator,

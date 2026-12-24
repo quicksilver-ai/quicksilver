@@ -128,7 +128,7 @@ pub fn computeHfRepoTag(repo: []const u8, subdir: ?[]const u8) [16]u8 {
 /// Deterministic 32-hex partial staging directory key for a Hugging Face pack fetch,
 /// scoped to `(repo, rev, subdir, files, pinned_files)` so interrupted downloads resume
 /// in place without colliding across revisions or pin sets.
-fn computeHfPartialKey(
+pub fn computeHfPartialKey(
     allocator: Allocator,
     repo: []const u8,
     rev: []const u8,
@@ -220,12 +220,70 @@ fn unlinkFileIfExistsAt(allocator: Allocator, dir_fd: fsopen.Fd, rel_path: []con
     }
 }
 
-fn sweepStaleHfPartialsForRepo(allocator: Allocator, partial_parent: []const u8, repo_tag: *const [16]u8) FetchError!void {
+/// Computes the isolated relative `.part` path (`parts/<sha256(rel_dest)>.part`) inside
+/// an HF partial staging directory so in-flight `.part` files can never collide with real
+/// repository filenames (such as `foo.part` alongside `foo`).
+pub fn hfPartRelPath(rel_dest: []const u8) [6 + 64 + 5]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(rel_dest, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    var out: [6 + 64 + 5]u8 = undefined;
+    @memcpy(out[0..6], "parts/");
+    @memcpy(out[6..70], &hex);
+    @memcpy(out[70..75], ".part");
+    return out;
+}
+
+fn shouldResetPartialOnResumeFailure(status: tools.Status, http_code_raw: []const u8) bool {
+    const code = switch (status) {
+        .exited => |c| c,
+        else => return false,
+    };
+    // curl 33 = CURLE_RANGE_ERROR (server does not support byte ranges),
+    // curl 36 = CURLE_BAD_DOWNLOAD_RESUME (cannot resume at offset).
+    if (code == 33 or code == 36) return true;
+    // curl 22 = CURLE_HTTP_RETURNED_ERROR (-f): unlink and restart from byte 0 ONLY
+    // on HTTP 416 (Range Not Satisfiable); preserve `.part` on 5xx/429/401/403/404.
+    if (code == 22) {
+        const trimmed = std.mem.trim(u8, http_code_raw, " \t\r\n");
+        return std.mem.eql(u8, trimmed, "416");
+    }
+    // Preserve `.part` on ENOSPC/write error (23), partial transfer (18),
+    // timeout (28), SSL/network errors (35, 56, 6, 7), etc.
+    return false;
+}
+
+fn mapResumeFailureErr(status: tools.Status) FetchError {
+    return switch (status) {
+        .timed_out => FetchError.TimedOut,
+        .signaled, .stopped => FetchError.Signaled,
+        .exited, .unknown => FetchError.Exited,
+    };
+}
+
+fn verifyPartWithinCap(
+    allocator: Allocator,
+    dep_name: []const u8,
+    partial_dir_fd: fsopen.Fd,
+    rel_part: []const u8,
+    rel_dest: []const u8,
+    max_filesize: ?u64,
+) FetchError!void {
+    const cap = max_filesize orelse return;
+    const got_sz = (try regularFileSizeAt(allocator, partial_dir_fd, rel_part)) orelse return FetchError.IoFailed;
+    if (got_sz > cap) {
+        try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
+        std.debug.print(
+            "qpk: Hugging Face file '{s}' ({s}) exceeded max size ({d} > {d} bytes)\n",
+            .{ dep_name, rel_dest, got_sz, cap },
+        );
+        return FetchError.OutputTooLarge;
+    }
+}
+
+fn sweepStaleHfPartialsForRepo(allocator: Allocator, partial_parent_fd: fsopen.Fd, repo_tag: *const [16]u8) FetchError!void {
     const prefix = try std.fmt.allocPrint(allocator, "hf-{s}-", .{repo_tag});
     defer allocator.free(prefix);
-
-    var pdir = store.Dir.openPath(allocator, partial_parent) catch |err| return hashMapErr(err);
-    defer pdir.close();
 
     var stale: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
@@ -233,7 +291,7 @@ fn sweepStaleHfPartialsForRepo(allocator: Allocator, partial_parent: []const u8,
         stale.deinit(allocator);
     }
 
-    var it = fsopen.iterate(allocator, pdir.fd) catch |err| return hashMapFsErr(err);
+    var it = fsopen.iterate(allocator, partial_parent_fd) catch |err| return hashMapFsErr(err);
     defer it.deinit();
     while (it.next() catch |err| return hashMapFsErr(err)) |entry| {
         if (entry.kind != .directory) continue;
@@ -241,7 +299,7 @@ fn sweepStaleHfPartialsForRepo(allocator: Allocator, partial_parent: []const u8,
         try stale.append(allocator, try allocator.dupe(u8, entry.name));
     }
     for (stale.items) |name| {
-        _ = fsopen.removeTreeAt(allocator, pdir.fd, name) catch |err| return hashMapFsErr(err);
+        _ = fsopen.removeTreeAt(allocator, partial_parent_fd, name) catch |err| return hashMapFsErr(err);
     }
 }
 
@@ -294,14 +352,17 @@ fn extractHfTreeItem(dep_name: []const u8, rel_dest: []const u8, fpath: []const 
     };
 }
 
-/// Downloads a single Hugging Face file into `final_path` via `<final_path>.part` with:
+/// Downloads a single Hugging Face file into `<partial_dir>/tree/<rel_dest>` via isolated
+/// `<partial_dir>/parts/<sha256(rel_dest)>.part` with:
 /// - Files WITH a cryptographic `expected_sha256` (from `files:` pin map or HF `lfs.oid`):
-///   1. Skip when `rel_dest` is already present and passes SHA-256.
-///   2. Zero-network promote when `rel_part` is already complete and passes SHA-256.
-///   3. Byte-range resume (`curl -C -`) when a partial `rel_part` exists from an interrupted run.
-///   4. Automatic single clean retry from byte 0 if a resumed `.part` triggers a range error
-///      (e.g. HTTP 416) or fails SHA-256, failing closed with `HashMismatch` if the fresh download
-///      still mismatches.
+///   1. Skip when `tree/<rel_dest>` is already present and passes SHA-256.
+///   2. Zero-network promote when `parts/<sha>.part` is already complete and passes SHA-256.
+///   3. Byte-range resume (`curl -C -`) when a partial `.part` exists from an interrupted run.
+///   4. Automatic single clean retry from byte 0 ONLY on Range/resume errors (HTTP 416, curl 33/36)
+///      or SHA-256 mismatch of a resumed prefix; transient network/5xx/write/ENOSPC errors preserve
+///      `.part` intact so multi-GiB progress is never lost.
+///   5. Exact post-download `max_filesize` enforcement (independent of curl's redirect headroom
+///      or chunked-transfer handling).
 /// - Files WITHOUT a SHA-256 (unpinned non-LFS metadata in list-form `files:` packs):
 ///   always fetched cleanly from byte 0 (never trusted on size match alone).
 fn downloadHfFileResumable(
@@ -318,15 +379,24 @@ fn downloadHfFileResumable(
     tool_env: tools.EnvLookup,
     lock_fd: ?fsopen.Fd,
 ) FetchError!void {
-    const rel_part = try std.fmt.allocPrint(allocator, "{s}.part", .{rel_dest});
-    defer allocator.free(rel_part);
-    const final_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ partial_dir, rel_dest });
+    const rel_part_buf = hfPartRelPath(rel_dest);
+    const rel_part: []const u8 = &rel_part_buf;
+    const rel_final = try std.fmt.allocPrint(allocator, "tree/{s}", .{rel_dest});
+    defer allocator.free(rel_final);
+    const final_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ partial_dir, rel_final });
     defer allocator.free(final_path);
     const part_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ partial_dir, rel_part });
     defer allocator.free(part_path);
 
-    if (std.mem.lastIndexOfScalar(u8, rel_dest, '/')) |slash| {
-        var parent_d = fsopen.makeDirBeneath(allocator, partial_dir_fd, rel_dest[0..slash], .{
+    {
+        var parts_d = fsopen.makeDirBeneath(allocator, partial_dir_fd, "parts", .{
+            .source = .project,
+            .max_bytes = 0,
+        }) catch |err| return hashMapFsErr(err);
+        parts_d.close();
+    }
+    if (std.mem.lastIndexOfScalar(u8, rel_final, '/')) |slash| {
+        var parent_d = fsopen.makeDirBeneath(allocator, partial_dir_fd, rel_final[0..slash], .{
             .source = .project,
             .max_bytes = 0,
         }) catch |err| return hashMapFsErr(err);
@@ -335,7 +405,7 @@ fn downloadHfFileResumable(
 
     // Unpinned non-LFS file (no cryptographic hash): never skip or resume on size alone.
     if (expected_sha256 == null) {
-        try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_dest);
+        try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_final);
         try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
         try tools.runVoid(allocator, io, .hf_download, .{
             .url = dl_url,
@@ -345,19 +415,24 @@ fn downloadHfFileResumable(
             .env_lookup = tool_env,
             .inherit_lock_fd = lock_fd,
         });
-        try renameRelAt(allocator, partial_dir_fd, rel_part, rel_dest);
+        try verifyPartWithinCap(allocator, dep_name, partial_dir_fd, rel_part, rel_dest, max_filesize);
+        try renameRelAt(allocator, partial_dir_fd, rel_part, rel_final);
         return;
     }
     const exp = expected_sha256.?;
 
-    // Step 1: already-completed file in partial staging dir -> skip network only on SHA-256 match.
-    if (try regularFileSizeAt(allocator, partial_dir_fd, rel_dest)) |_| {
-        const got = try sha256File(allocator, final_path);
-        if (std.ascii.eqlIgnoreCase(exp, &got)) {
-            try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
-            return;
+    // Step 1: already-completed file in partial staging dir -> skip network only on SHA-256 match
+    // and cap compliance.
+    if (try regularFileSizeAt(allocator, partial_dir_fd, rel_final)) |done_sz| {
+        const within_cap = max_filesize == null or done_sz <= max_filesize.?;
+        if (within_cap) {
+            const got = try sha256File(allocator, final_path);
+            if (std.ascii.eqlIgnoreCase(exp, &got)) {
+                try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
+                return;
+            }
         }
-        try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_dest);
+        try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_final);
     }
 
     // Step 2: check existing `.part` file (promote if already complete; discard if oversized/corrupt).
@@ -365,11 +440,13 @@ fn downloadHfFileResumable(
     if (try regularFileSizeAt(allocator, partial_dir_fd, rel_part)) |part_sz| {
         if (part_sz == 0) {
             try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
+        } else if (max_filesize != null and part_sz > max_filesize.?) {
+            try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
         } else {
             if (expected_size == null or part_sz == expected_size.?) {
                 const got = try sha256File(allocator, part_path);
                 if (std.ascii.eqlIgnoreCase(exp, &got)) {
-                    try renameRelAt(allocator, partial_dir_fd, rel_part, rel_dest);
+                    try renameRelAt(allocator, partial_dir_fd, rel_part, rel_final);
                     return;
                 }
             }
@@ -385,7 +462,7 @@ fn downloadHfFileResumable(
     var did_resume = existing_part_size > 0;
     if (did_resume) {
         var resume_status: tools.Status = .{ .unknown = 0 };
-        try tools.runVoid(allocator, io, .hf_download, .{
+        var resume_res = try tools.run(allocator, io, .hf_download, .{
             .url = dl_url,
             .out_path = part_path,
             .max_filesize = max_filesize,
@@ -394,13 +471,17 @@ fn downloadHfFileResumable(
             .env_lookup = tool_env,
             .inherit_lock_fd = lock_fd,
         });
+        defer resume_res.deinit(allocator);
         const resume_ok = switch (resume_status) {
             .exited => |code| code == 0,
             else => false,
         };
         if (!resume_ok) {
-            // Resumed request failed (e.g. HTTP 416 or server without Range support):
-            // reset `.part` and retry once cleanly from byte 0.
+            if (!shouldResetPartialOnResumeFailure(resume_status, resume_res.stdout)) {
+                // Preserve `.part` on transient/5xx/write/ENOSPC errors!
+                return mapResumeFailureErr(resume_status);
+            }
+            // Range/resume error (HTTP 416, curl 33/36): reset `.part` and retry once from byte 0.
             try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
             did_resume = false;
             try tools.runVoid(allocator, io, .hf_download, .{
@@ -423,6 +504,10 @@ fn downloadHfFileResumable(
         });
     }
 
+    // Step 3b: enforce exact `max_filesize` cap post-download (never allow redirect headroom or
+    // chunked responses without Content-Length to exceed the exact byte cap).
+    try verifyPartWithinCap(allocator, dep_name, partial_dir_fd, rel_part, rel_dest, max_filesize);
+
     // Step 4: verify SHA-256 on `.part`; if a resumed prefix was corrupt, retry once cleanly from byte 0.
     const got = try sha256File(allocator, part_path);
     if (!std.ascii.eqlIgnoreCase(exp, &got)) {
@@ -436,6 +521,7 @@ fn downloadHfFileResumable(
                 .env_lookup = tool_env,
                 .inherit_lock_fd = lock_fd,
             });
+            try verifyPartWithinCap(allocator, dep_name, partial_dir_fd, rel_part, rel_dest, max_filesize);
             const got_retry = try sha256File(allocator, part_path);
             if (!std.ascii.eqlIgnoreCase(exp, &got_retry)) {
                 try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
@@ -449,8 +535,8 @@ fn downloadHfFileResumable(
         }
     }
 
-    // Step 5: atomically promote verified `.part` -> final file inside partial staging dir.
-    try renameRelAt(allocator, partial_dir_fd, rel_part, rel_dest);
+    // Step 5: atomically promote verified `.part` -> `tree/<rel_dest>` inside partial staging dir.
+    try renameRelAt(allocator, partial_dir_fd, rel_part, rel_final);
 }
 
 fn deleteRelTreeFsopen(allocator: Allocator, rel_path: []const u8) FetchError!void {
@@ -459,6 +545,17 @@ fn deleteRelTreeFsopen(allocator: Allocator, rel_path: []const u8) FetchError!vo
     var pdir = store.Dir.openPath(allocator, parent) catch |err| return hashMapErr(err);
     defer pdir.close();
     _ = fsopen.removeTreeAt(allocator, pdir.fd, leaf) catch |err| return hashMapFsErr(err);
+}
+
+fn movePartialTreeToInstall(allocator: Allocator, partial_dir_fd: fsopen.Fd, dst_rel: []const u8) FetchError!void {
+    try deleteRelTreeFsopen(allocator, dst_rel);
+    const dst_parent = parentDirOf(dst_rel);
+    const dst_leaf = std.fs.path.basename(dst_rel);
+    var dst_pdir = store.Dir.openPath(allocator, dst_parent) catch |err| return hashMapErr(err);
+    defer dst_pdir.close();
+    const dst_leaf_z = try allocator.dupeSentinel(u8, dst_leaf, 0);
+    defer allocator.free(dst_leaf_z);
+    fsopen.renameAtZ(partial_dir_fd, "tree", dst_pdir.fd, dst_leaf_z) catch return FetchError.IoFailed;
 }
 
 fn replaceDirFromStaging(allocator: Allocator, src_rel: []const u8, dst_rel: []const u8) FetchError!void {
@@ -3337,35 +3434,130 @@ pub fn installDepWithOptions(
 
             const repo_tag = computeHfRepoTag(repo, dep.subdir);
             const partial_key = try computeHfPartialKey(allocator, repo, rev, dep.subdir, dep.files.items, dep.pinned_files.items);
-            const partial_dir = try std.fmt.allocPrint(allocator, "{s}/hf-{s}-{s}", .{ partial_parent, repo_tag, partial_key });
+            const hf_name = try std.fmt.allocPrint(allocator, "hf-{s}-{s}", .{ repo_tag, partial_key });
+            defer allocator.free(hf_name);
+            const partial_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ partial_parent, hf_name });
             defer allocator.free(partial_dir);
-            cwd.createDirPath(io, partial_dir) catch return FetchError.IoFailed;
-            var partial_dir_handle = store.Dir.openPath(allocator, partial_dir) catch |err| return hashMapErr(err);
-            defer partial_dir_handle.close();
+            {
+                var partial_parent_dir = fsopen.ensureDirLeafNoFollow(allocator, partial_parent) catch |err| return hashMapFsErr(err);
+                defer partial_parent_dir.close();
+                var partial_dir_handle = fsopen.makeDirBeneath(allocator, partial_parent_dir.fd, hf_name, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                }) catch |err| return hashMapFsErr(err);
+                defer partial_dir_handle.close();
+                {
+                    var tree_d = fsopen.makeDirBeneath(allocator, partial_dir_handle.fd, "tree", .{
+                        .source = .project,
+                        .max_bytes = 0,
+                    }) catch |err| return hashMapFsErr(err);
+                    tree_d.close();
+                    var parts_d = fsopen.makeDirBeneath(allocator, partial_dir_handle.fd, "parts", .{
+                        .source = .project,
+                        .max_bytes = 0,
+                    }) catch |err| return hashMapFsErr(err);
+                    parts_d.close();
+                }
 
-            const subdir_prefix = if (dep.subdir) |sd|
-                try std.fmt.allocPrint(allocator, "{s}/", .{sd})
-            else
-                null;
-            defer if (subdir_prefix) |sp| allocator.free(sp);
+                const subdir_prefix = if (dep.subdir) |sd|
+                    try std.fmt.allocPrint(allocator, "{s}/", .{sd})
+                else
+                    null;
+                defer if (subdir_prefix) |sp| allocator.free(sp);
 
-            var need_main_tree = (dep.pinned_files.items.len == 0);
-            if (!need_main_tree) {
-                for (dep.pinned_files.items) |pf| {
-                    if (pf.source_repo == null) {
-                        need_main_tree = true;
-                        break;
+                var need_main_tree = (dep.pinned_files.items.len == 0);
+                if (!need_main_tree) {
+                    for (dep.pinned_files.items) |pf| {
+                        if (pf.source_repo == null) {
+                            need_main_tree = true;
+                            break;
+                        }
                     }
                 }
-            }
 
-            if (dep.pinned_files.items.len > 0) {
-                var parsed_opt: ?std.json.Parsed(std.json.Value) = null;
-                defer if (parsed_opt) |*p| p.deinit();
-                var tree_map: std.StringHashMapUnmanaged(HfTreeItem) = .empty;
-                defer tree_map.deinit(allocator);
+                if (dep.pinned_files.items.len > 0) {
+                    var parsed_opt: ?std.json.Parsed(std.json.Value) = null;
+                    defer if (parsed_opt) |*p| p.deinit();
+                    var tree_map: std.StringHashMapUnmanaged(HfTreeItem) = .empty;
+                    defer tree_map.deinit(allocator);
 
-                if (need_main_tree) {
+                    if (need_main_tree) {
+                        const api_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/tree/{s}?recursive=true", .{ hf_base, repo, rev });
+                        defer allocator.free(api_url);
+
+                        var tree_res = try tools.run(allocator, io, .hf_api, .{
+                            .url = api_url,
+                            .env_lookup = options.tool_env,
+                        });
+                        defer tree_res.deinit(allocator);
+
+                        parsed_opt = std.json.parseFromSlice(std.json.Value, allocator, tree_res.stdout, .{}) catch return FetchError.IoFailed;
+                        if (parsed_opt.?.value != .array) return FetchError.IoFailed;
+
+                        for (parsed_opt.?.value.array.items) |item| {
+                            if (item != .object) continue;
+                            const typ = item.object.get("type") orelse continue;
+                            if (typ != .string or !std.mem.eql(u8, typ.string, "file")) continue;
+                            const p_val = item.object.get("path") orelse continue;
+                            if (p_val != .string) continue;
+                            const fpath = p_val.string;
+                            if (!manifest.isSafeRelPath(fpath)) return FetchError.IoFailed;
+
+                            const rel_dest = if (subdir_prefix) |sp| blk_sub: {
+                                if (!std.mem.startsWith(u8, fpath, sp)) continue;
+                                const trimmed = fpath[sp.len..];
+                                if (!manifest.isSafeRelPath(trimmed)) return FetchError.PathEscape;
+                                break :blk_sub trimmed;
+                            } else fpath;
+
+                            // Defer strict LFS metadata check until we know the file is in `pinned_files`
+                            // so unrelated unpinned files in the upstream repo do not affect pinned fetches.
+                            var is_pinned = false;
+                            for (dep.pinned_files.items) |pf| {
+                                if (pf.source_repo == null and std.mem.eql(u8, pf.dest, rel_dest)) {
+                                    is_pinned = true;
+                                    break;
+                                }
+                            }
+                            if (!is_pinned) continue;
+
+                            const info = try extractHfTreeItem(dep.name, rel_dest, fpath, item.object);
+                            try tree_map.put(allocator, rel_dest, info);
+                        }
+                    }
+
+                    // Pre-validate that every pinned main-repo file exists in the tree and that any LFS
+                    // oid matches the manifest SHA-256 BEFORE downloading multi-GiB weights.
+                    for (dep.pinned_files.items) |pf| {
+                        if (pf.source_repo != null) continue;
+                        const entry = tree_map.get(pf.dest) orelse {
+                            std.debug.print("qpk: pinned Hugging Face file '{s}' not found in '{s}@{s}' for '{s}'\n", .{ pf.dest, repo, rev, dep.name });
+                            return FetchError.IoFailed;
+                        };
+                        if (entry.lfs_oid) |oid| {
+                            if (!std.ascii.eqlIgnoreCase(oid, &pf.sha256)) {
+                                std.debug.print("qpk: Hugging Face LFS oid mismatch for '{s}' ({s}): manifest pins {s}, commit has {s}\n", .{ dep.name, pf.dest, pf.sha256, oid });
+                                return FetchError.HashMismatch;
+                            }
+                        }
+                    }
+
+                    for (dep.pinned_files.items) |pf| {
+                        if (pf.source_repo) |sr| {
+                            const srev = pf.source_rev orelse return FetchError.MissingSourceField;
+                            const spath = pf.source_path orelse pf.dest;
+                            const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, sr, srev, spath });
+                            defer allocator.free(dl_url);
+                            try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, null, HF_EXTRA_FILE_MAX_BYTES, options.tool_env, options.lock_fd);
+                        } else {
+                            const entry = tree_map.get(pf.dest).?;
+                            const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, entry.fpath });
+                            defer allocator.free(dl_url);
+                            try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, entry.max_filesize, entry.max_filesize, options.tool_env, options.lock_fd);
+                        }
+                    }
+                } else {
+                    // Query Hugging Face recursive tree API for the file list at the immutable commit `rev`.
                     const api_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/tree/{s}?recursive=true", .{ hf_base, repo, rev });
                     defer allocator.free(api_url);
 
@@ -3375,10 +3567,12 @@ pub fn installDepWithOptions(
                     });
                     defer tree_res.deinit(allocator);
 
-                    parsed_opt = std.json.parseFromSlice(std.json.Value, allocator, tree_res.stdout, .{}) catch return FetchError.IoFailed;
-                    if (parsed_opt.?.value != .array) return FetchError.IoFailed;
+                    var parsed = std.json.parseFromSlice(std.json.Value, allocator, tree_res.stdout, .{}) catch return FetchError.IoFailed;
+                    defer parsed.deinit();
+                    if (parsed.value != .array) return FetchError.IoFailed;
 
-                    for (parsed_opt.?.value.array.items) |item| {
+                    var matched_files: usize = 0;
+                    for (parsed.value.array.items) |item| {
                         if (item != .object) continue;
                         const typ = item.object.get("type") orelse continue;
                         if (typ != .string or !std.mem.eql(u8, typ.string, "file")) continue;
@@ -3394,102 +3588,26 @@ pub fn installDepWithOptions(
                             break :blk_sub trimmed;
                         } else fpath;
 
-                        // Defer strict LFS metadata check until we know the file is in `pinned_files`
-                        // so unrelated unpinned files in the upstream repo do not affect pinned fetches.
-                        var is_pinned = false;
-                        for (dep.pinned_files.items) |pf| {
-                            if (pf.source_repo == null and std.mem.eql(u8, pf.dest, rel_dest)) {
-                                is_pinned = true;
-                                break;
-                            }
-                        }
-                        if (!is_pinned) continue;
+                        if (!matchesAnyPattern(dep.files.items, rel_dest)) continue;
+                        matched_files += 1;
 
                         const info = try extractHfTreeItem(dep.name, rel_dest, fpath, item.object);
-                        try tree_map.put(allocator, rel_dest, info);
-                    }
-                }
-
-                // Pre-validate that every pinned main-repo file exists in the tree and that any LFS
-                // oid matches the manifest SHA-256 BEFORE downloading multi-GiB weights.
-                for (dep.pinned_files.items) |pf| {
-                    if (pf.source_repo != null) continue;
-                    const entry = tree_map.get(pf.dest) orelse {
-                        std.debug.print("qpk: pinned Hugging Face file '{s}' not found in '{s}@{s}' for '{s}'\n", .{ pf.dest, repo, rev, dep.name });
-                        return FetchError.IoFailed;
-                    };
-                    if (entry.lfs_oid) |oid| {
-                        if (!std.ascii.eqlIgnoreCase(oid, &pf.sha256)) {
-                            std.debug.print("qpk: Hugging Face LFS oid mismatch for '{s}' ({s}): manifest pins {s}, commit has {s}\n", .{ dep.name, pf.dest, pf.sha256, oid });
-                            return FetchError.HashMismatch;
-                        }
-                    }
-                }
-
-                for (dep.pinned_files.items) |pf| {
-                    if (pf.source_repo) |sr| {
-                        const srev = pf.source_rev orelse return FetchError.MissingSourceField;
-                        const spath = pf.source_path orelse pf.dest;
-                        const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, sr, srev, spath });
+                        const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, info.fpath });
                         defer allocator.free(dl_url);
-                        try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, null, HF_EXTRA_FILE_MAX_BYTES, options.tool_env, options.lock_fd);
-                    } else {
-                        const entry = tree_map.get(pf.dest).?;
-                        const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, entry.fpath });
-                        defer allocator.free(dl_url);
-                        try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, pf.dest, dl_url, &pf.sha256, entry.max_filesize, entry.max_filesize, options.tool_env, options.lock_fd);
+
+                        try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, rel_dest, dl_url, info.lfs_oid, info.max_filesize, info.max_filesize, options.tool_env, options.lock_fd);
+                    }
+                    if (matched_files == 0) {
+                        return if (dep.subdir != null) FetchError.SubdirNotFound else FetchError.IoFailed;
                     }
                 }
-            } else {
-                // Query Hugging Face recursive tree API for the file list at the immutable commit `rev`.
-                const api_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/tree/{s}?recursive=true", .{ hf_base, repo, rev });
-                defer allocator.free(api_url);
 
-                var tree_res = try tools.run(allocator, io, .hf_api, .{
-                    .url = api_url,
-                    .env_lookup = options.tool_env,
-                });
-                defer tree_res.deinit(allocator);
-
-                var parsed = std.json.parseFromSlice(std.json.Value, allocator, tree_res.stdout, .{}) catch return FetchError.IoFailed;
-                defer parsed.deinit();
-                if (parsed.value != .array) return FetchError.IoFailed;
-
-                var matched_files: usize = 0;
-                for (parsed.value.array.items) |item| {
-                    if (item != .object) continue;
-                    const typ = item.object.get("type") orelse continue;
-                    if (typ != .string or !std.mem.eql(u8, typ.string, "file")) continue;
-                    const p_val = item.object.get("path") orelse continue;
-                    if (p_val != .string) continue;
-                    const fpath = p_val.string;
-                    if (!manifest.isSafeRelPath(fpath)) return FetchError.IoFailed;
-
-                    const rel_dest = if (subdir_prefix) |sp| blk_sub: {
-                        if (!std.mem.startsWith(u8, fpath, sp)) continue;
-                        const trimmed = fpath[sp.len..];
-                        if (!manifest.isSafeRelPath(trimmed)) return FetchError.PathEscape;
-                        break :blk_sub trimmed;
-                    } else fpath;
-
-                    if (!matchesAnyPattern(dep.files.items, rel_dest)) continue;
-                    matched_files += 1;
-
-                    const info = try extractHfTreeItem(dep.name, rel_dest, fpath, item.object);
-                    const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, info.fpath });
-                    defer allocator.free(dl_url);
-
-                    try downloadHfFileResumable(allocator, io, dep.name, partial_dir, partial_dir_handle.fd, rel_dest, dl_url, info.lfs_oid, info.max_filesize, info.max_filesize, options.tool_env, options.lock_fd);
-                }
-                if (matched_files == 0) {
-                    return if (dep.subdir != null) FetchError.SubdirNotFound else FetchError.IoFailed;
-                }
+                // Atomically move verified `tree/` out of the partial dir into `install_rel`
+                // (O(1) same-filesystem rename via no-follow `partial_dir_handle.fd`),
+                // then sweep this and any older abandoned partials for `(repo, subdir)`.
+                try movePartialTreeToInstall(allocator, partial_dir_handle.fd, install_rel);
+                try sweepStaleHfPartialsForRepo(allocator, partial_parent_dir.fd, &repo_tag);
             }
-
-            // Atomically move verified partial tree into `install_rel` (same filesystem -> O(1) rename),
-            // then sweep any older abandoned partials for this same `(repo, subdir)`.
-            try replaceDirFromStaging(allocator, partial_dir, install_rel);
-            try sweepStaleHfPartialsForRepo(allocator, partial_parent, &repo_tag);
             pruneEmptyDir(allocator, partial_parent);
 
             resolved_commit = try lowerHexAlloc(allocator, rev);
@@ -9863,7 +9981,7 @@ test "error-path: purgeWeightHistoryClones, detachWeight, pruneWeight, cloneStor
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: computeHfPartialKey, regularFileSizeAt, unlinkFileIfExistsAt, sweepStaleHfPartialsForRepo, renameRelAt, downloadHfFileResumable" {
+test "error-path: computeHfPartialKey, regularFileSizeAt, unlinkFileIfExistsAt, sweepStaleHfPartialsForRepo, renameRelAt, downloadHfFileResumable, movePartialTreeToInstall" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -9874,16 +9992,26 @@ test "error-path: computeHfPartialKey, regularFileSizeAt, unlinkFileIfExistsAt, 
     defer gpa.free(partial_parent_rel);
     const partial_rel = try std.fmt.allocPrint(gpa, "{s}/hf", .{partial_parent_rel});
     defer gpa.free(partial_rel);
+    const mv_src_rel = try std.fmt.allocPrint(gpa, "{s}/mv_src", .{partial_parent_rel});
+    defer gpa.free(mv_src_rel);
+    const mv_dst_rel = try std.fmt.allocPrint(gpa, "{s}/mv_dst", .{partial_parent_rel});
+    defer gpa.free(mv_dst_rel);
     const payload = "verified-hf-payload";
     var raw_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(payload, &raw_digest, .{});
     const payload_sha = std.fmt.bytesToHex(raw_digest, .lower);
     const repo_tag = computeHfRepoTag("org/model", null);
 
-    try tmp.dir.createDirPath(io, "hf/sub");
-    try tmp.dir.writeFile(io, .{ .sub_path = "hf/sub/config.json", .data = payload });
+    try tmp.dir.createDirPath(io, "hf/tree/sub");
+    try tmp.dir.createDirPath(io, "hf/parts");
+    try tmp.dir.createDirPath(io, "mv_src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf/tree/sub/config.json", .data = payload });
+    var partial_parent_handle = try store.Dir.openPath(gpa, partial_parent_rel);
+    defer partial_parent_handle.close();
     var partial_dir_handle = try store.Dir.openPath(gpa, partial_rel);
     defer partial_dir_handle.close();
+    var mv_src_handle = try store.Dir.openPath(gpa, mv_src_rel);
+    defer mv_src_handle.close();
 
     const files = [_][]u8{try gpa.dupe(u8, "a.json")};
     defer gpa.free(files[0]);
@@ -9898,23 +10026,27 @@ test "error-path: computeHfPartialKey, regularFileSizeAt, unlinkFileIfExistsAt, 
             a: Allocator,
             io_in: std.Io,
             d_dir: std.Io.Dir,
-            pp_rel: []const u8,
+            pp_fd: fsopen.Fd,
             p_rel: []const u8,
             p_fd: fsopen.Fd,
+            m_fd: fsopen.Fd,
+            m_dst: []const u8,
             rtag: *const [16]u8,
             sha: []const u8,
             fl: []const []u8,
             pf: []const manifest.PinnedFile,
         ) !void {
             _ = try computeHfPartialKey(a, "org/model", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null, fl, pf);
-            _ = try regularFileSizeAt(a, p_fd, "sub/config.json");
-            d_dir.writeFile(io_in, .{ .sub_path = "hf/sub/tmp_a", .data = "x" }) catch return error.IoFailed;
-            try renameRelAt(a, p_fd, "sub/tmp_a", "sub/tmp_b");
-            try unlinkFileIfExistsAt(a, p_fd, "sub/tmp_b");
-            try sweepStaleHfPartialsForRepo(a, pp_rel, rtag);
+            _ = try regularFileSizeAt(a, p_fd, "tree/sub/config.json");
+            d_dir.writeFile(io_in, .{ .sub_path = "hf/tree/sub/tmp_a", .data = "x" }) catch return error.IoFailed;
+            try renameRelAt(a, p_fd, "tree/sub/tmp_a", "tree/sub/tmp_b");
+            try unlinkFileIfExistsAt(a, p_fd, "tree/sub/tmp_b");
+            try sweepStaleHfPartialsForRepo(a, pp_fd, rtag);
             try downloadHfFileResumable(a, io_in, "demo", p_rel, p_fd, "sub/config.json", "http://127.0.0.1:1/unused", sha, payload.len, payload.len, .{}, null);
+            d_dir.createDirPath(io_in, "mv_src/tree") catch return error.IoFailed;
+            try movePartialTreeToInstall(a, m_fd, m_dst);
         }
-    }.runCheck, .{ io, tmp.dir, partial_parent_rel, partial_rel, partial_dir_handle.fd, &repo_tag, &payload_sha, &files, &pinned });
+    }.runCheck, .{ io, tmp.dir, partial_parent_handle.fd, partial_rel, partial_dir_handle.fd, mv_src_handle.fd, mv_dst_rel, &repo_tag, &payload_sha, &files, &pinned });
     try std.testing.expect(runs >= 2);
 }
 
