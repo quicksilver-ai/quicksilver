@@ -68,7 +68,8 @@ None. `TRANSCENDENTAL_ENTRIES` in `packages/groups/llm/root.zig` lists the kerne
 
 - Math mode: `mlx_safe`.
 - Router: `qs_llm_moe_route_topk_bf16` turns the logits into probabilities with softmax or a sigmoid. It ranks by probability plus `bias`. The returned weight does not contain the bias. The BF16 version ranks by logit plus `bias`, always uses softmax, and rounds each weight to BF16.
-- Router, both versions: a tie goes to the expert with the lowest index. With `renorm`, the `K` weights are divided by their sum. Then `route_scale` multiplies them.
+- Router, both versions: a tie goes to the expert with the lowest index. `route_scale` multiplies the weights.
+- Router with `renorm`: the weights are also divided by their sum, if the sum is above 0. The F32 version divides `route_scale` by the sum first and multiplies each weight by the result. The BF16 version rounds the sum to BF16 after every addition, divides each weight by it, and then multiplies by `route_scale`.
 - RoPE: sine and cosine come from `packages/groups/common/include/qs_rope_math.h`, which calculates with pairs of floats. Only the first `dims` values of a head are rotated (`rope_dims` in the cache kernel). The others pass through.
 - Attention: softmax runs in fp32, one key after the other. With `softcap > 0`, a score becomes `softcap * tanh(score / softcap)`.
 - `qs_llm_rmsnorm_residual_bf16` rounds the sum to BF16 first and normalizes the rounded values.
