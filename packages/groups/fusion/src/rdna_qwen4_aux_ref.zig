@@ -12,50 +12,24 @@ pub const Error = error{
     OutputTooSmall,
 };
 
-// ── ABI Parameter Structs (mirrored by `qs_fusion_rdna_qwen4_aux.qk.hpp`) ───
+// ── Single-source ABI parameter structs (`packages/groups/fusion/qs_rdna_qwen4_aux_abi.zig`, #519 D1) ──
 
-pub const InitHcParams = extern struct { B: u32, dim: u32, _pad0: u32 = 0, _pad1: u32 = 0 };
-pub const HcNormQ8Params = extern struct { B: u32, dim: u32, write_q8: u32, eps: f32 };
-pub const HcPreMixQ8Params = extern struct { B: u32, dim: u32, _pad0: u32 = 0, _pad1: u32 = 0 };
-pub const ScaleSiluQ8Params = extern struct { B: u32, in_stride_elems: u32, n_elems: u32, _pad: u32 = 0 };
-pub const Conv4SiluParams = extern struct {
-    B: u32,
-    channels: u32,
-    write_checkpoints: u32,
-    in_row_stride: u32 = 0,
-    out_row_stride: u32 = 0,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
-    _pad2: u32 = 0,
-};
-pub const PleGateParams = extern struct { B: u32, dim: u32, _pad0: u32 = 0, _pad1: u32 = 0 };
-pub const QsaQkRopeParams = extern struct { B: u32, pos0: u32, rope_theta: f32, eps: f32 };
-pub const QsaIprepParams = extern struct { B: u32, pos0: u32, rope_theta: f32, eps: f32 };
-pub const QsaPoolF16Params = extern struct { first_block: u32, n_blocks: u32, _pad0: u32 = 0, _pad1: u32 = 0 };
-pub const MoeRouterParams = extern struct { B: u32, _pad0: u32 = 0, _pad1: u32 = 0, _pad2: u32 = 0 };
-pub const SwigluQ8Params = extern struct { n_elems: u32, write_q8: u32, _pad0: u32 = 0, _pad1: u32 = 0 };
-pub const RowDotParams = extern struct { B: u32, K: u32, out_stride_elems: u32, _pad: u32 = 0 };
-pub const GemvBf16Params = extern struct {
-    B: u32,
-    M: u32,
-    K: u32,
-    y_stride_elems: u32,
-    x_stride_elems: u32,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
-    _pad2: u32 = 0,
-};
-pub const RmsNormQ8Params = extern struct { B: u32, dim: u32, write_q8: u32, eps: f32 };
-pub const DfQkNormRopeParams = extern struct {
-    B: u32,
-    pos0: u32,
-    mode: u32,
-    rope_theta: f32,
-    eps: f32,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
-    _pad2: u32 = 0,
-};
+pub const rdna_qwen4_aux_abi = standalone_msl.rdna_qwen4_aux_abi;
+pub const InitHcParams = rdna_qwen4_aux_abi.InitHcParams;
+pub const HcNormQ8Params = rdna_qwen4_aux_abi.HcNormQ8Params;
+pub const HcPreMixQ8Params = rdna_qwen4_aux_abi.HcPreMixQ8Params;
+pub const ScaleSiluQ8Params = rdna_qwen4_aux_abi.ScaleSiluQ8Params;
+pub const Conv4SiluParams = rdna_qwen4_aux_abi.Conv4SiluParams;
+pub const PleGateParams = rdna_qwen4_aux_abi.PleGateParams;
+pub const QsaQkRopeParams = rdna_qwen4_aux_abi.QsaQkRopeParams;
+pub const QsaIprepParams = rdna_qwen4_aux_abi.QsaIprepParams;
+pub const QsaPoolF16Params = rdna_qwen4_aux_abi.QsaPoolF16Params;
+pub const MoeRouterParams = rdna_qwen4_aux_abi.MoeRouterParams;
+pub const SwigluQ8Params = rdna_qwen4_aux_abi.SwigluQ8Params;
+pub const RowDotParams = rdna_qwen4_aux_abi.RowDotParams;
+pub const GemvBf16Params = rdna_qwen4_aux_abi.GemvBf16Params;
+pub const RmsNormQ8Params = rdna_qwen4_aux_abi.RmsNormQ8Params;
+pub const DfQkNormRopeParams = rdna_qwen4_aux_abi.DfQkNormRopeParams;
 
 comptime {
     if (@sizeOf(InitHcParams) != 16 or @offsetOf(InitHcParams, "dim") != 4) @compileError("InitHcParams layout");
@@ -626,9 +600,16 @@ pub fn dfQkNormRopeRef(
 
 test "rdna_qwen4_aux: portable source embeds cleanly, matches manifest, and exports all 15 entries" {
     const a = std.testing.allocator;
-    const m = try common_header.assemblePortableMsl(a, common_header.QS_KERNEL_HEADER, standalone_msl.RDNA_QWEN4_AUX_SOURCE);
+    const extra_hdrs = [_]common_header.InlineHeader{.{
+        .marker = rdna_qwen4_aux_abi.HEADER_MARKER,
+        .path = rdna_qwen4_aux_abi.HEADER_PATH,
+        .source = rdna_qwen4_aux_abi.PORTABLE_HEADER,
+    }};
+    const m = try common_header.assemblePortableMslWithHeaders(a, common_header.QS_KERNEL_HEADER, standalone_msl.RDNA_QWEN4_AUX_SOURCE, &extra_hdrs);
     defer a.free(m);
     try std.testing.expectEqualStrings(m, standalone_msl.RDNA_QWEN4_AUX_MSL);
+    try std.testing.expectEqualStrings(rdna_qwen4_aux_abi.PORTABLE_HEADER, standalone_msl.RDNA_QWEN4_AUX_ABI_HEADER_DISK);
+    try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_MSL, rdna_qwen4_aux_abi.PORTABLE_HEADER) != null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_SOURCE, "metal::") == null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_SOURCE, "define QS_FP_CONTRACT_ON") == null);
     try std.testing.expectEqual(@as(usize, 15), standalone_msl.RDNA_QWEN4_AUX_ENTRIES.len);
