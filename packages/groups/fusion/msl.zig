@@ -42,3 +42,27 @@ pub const RDNA_DECODE_OPS_ENTRIES = [_][:0]const u8{
     "qs_fusion_ple_conv_add_f32",
     "qs_fusion_hc_comb_norm_q8_f32",
 };
+pub const RDNA_QWEN4_AUX_SOURCE: []const u8 = @embedFile("kernels/qs_fusion_rdna_qwen4_aux.qk.hpp");
+pub const RDNA_QWEN4_AUX_MSL: []const u8 = common_header.assembleStaticMsl(
+    common_header.QS_KERNEL_HEADER,
+    RDNA_QWEN4_AUX_SOURCE,
+);
+
+
+pub const RDNA_QWEN4_AUX_ENTRIES = [_][:0]const u8{
+    "qs_fusion_init_hc_f32",
+    "qs_fusion_hc_norm_q8_f32",
+    "qs_fusion_hc_pre_mix_q8_f32",
+    "qs_fusion_scale_silu_q8_f32",
+    "qs_fusion_conv4_silu_f32",
+    "qs_fusion_ple_gate_f32",
+    "qs_fusion_qsa_qk_rope_f32",
+    "qs_fusion_qsa_iprep_f32",
+    "qs_fusion_qsa_pool_f16",
+    "qs_fusion_moe_router_f32",
+    "qs_fusion_swiglu_q8_f32",
+    "qs_fusion_rowdot_f32",
+    "qs_fusion_gemv_bf16_f32",
+    "qs_fusion_rmsnorm_q8_f32",
+    "qs_fusion_df_qk_norm_rope_f32",
+};
