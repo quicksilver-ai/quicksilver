@@ -1,0 +1,37 @@
+# qs_mlx_steel_gemm_f16_nax.metal
+
+Instantiation wrapper of MLX v0.33.0 `steel/gemm/kernels/steel_gemm_fused_nax.h` (under `packages/mlx_stock_metal/mlx/backend/metal/kernels/`), which defines `gemm` and `gemm_epilogue`. It instantiates 20 kernels: 5 tile shapes x 4 transposes, for float16 NAX GEMM. `stock_route.encodeMatmul` dispatches it on a Metal 4.0 NAX device that does not take the thin or split-K route.
+## Graph
+Stock MLX, kept as it is on purpose.
+Real steps: one threadgroup decodes its swizzled tile, runs the NAX `gemm_loop` into `NAXTile`, optionally adds `C` in `gemm_epilogue`, and stores `D`.
+```mermaid
+flowchart LR
+  a["A float16 [M, K]"] --> la["NAX loader A"]
+  b["B float16 [K, N]"] --> lb["NAX loader B from device"]
+  la --> mma["NAXTile gemm_loop over K"]
+  lb --> mma
+  mma --> epi["optional gemm_epilogue C add"]
+  epi --> st["Dtile.store / store_safe"]
+  st --> d["D float16 [M, N]"]
+```## Inputs and outputs
+| Buffer | Type | Shape | Layout |
+|---|---|---|---|
+| `A` (0), `B` (1), `D` (3) | float16 | `[M,K]`/`[K,M]`, `[K,N]`/`[N,K]`, `[M,N]` | `lda`, `ldb`, `ldd`. |
+| `C` (2), `addmm_params` (5) | float16, `GEMMAddMMParams` | `[M,N]` | Only when `use_out_source` (100) is true. |
+| `params` (4), batch meta (6, 7) | `GEMMParams`, int32/int64 | one struct, batch rank | Owner `stock_route.zig`; batch meta only when `has_batch` (10). |
+## Parts that can be swapped
+| Slot | What it must provide | Owner of the list |
+|---|---|---|
+| Tile and transpose | `T = half`, `BM`, `BN`, `BK`, `WM`, `WN`, `transpose_a`, `transpose_b`, `AccumType = float` | `MatmulContracts(float16).fused_nax_names` in `stock_route.zig` |
+| Function constants | `has_batch` 10, `use_out_source` 100, `do_axpby` 110, `align_M` 200, `align_N` 201, `align_K` 202 | `SteelFusedPlan.fnConstants` in `stock_route.zig` |
+## Dispatch
+- Names `steel_gemm_fused_nax_{nn,nt,tn,tt}_float16_float16_bm{BM}_bn{BN}_bk{BK}_wm{WM}_wn{WN}` for tiles `128x128x512 wm4 wn4`, `64x128x256 wm2 wn4`, `64x128x64 wm2 wn4`, `128x64x512 wm4 wn2`, `64x128x512 wm2 wn4`.
+- Tile choice (`routeMatmul`) is the same as bfloat16: base `128x128x512 wm4 wn4`; `'s'`/`'c'`: `bm=64, wm=2`, `bk=64` when large K else `256`; `'d'`: `bn=64, wn=2` when `N > M`, else `bm=64, wm=2`.
+- Grid `{tn * 2^swizzle_log, ceil(tm / 2^swizzle_log), batch_size_out}`; threadgroup `{32, WN, WM}`. Metal 4.0, unit `kg_ops_steel_gemm_f16_nax`, `prewarm = mlx_safe`; mode `mlx_safe`.
+## Exactness
+Math mode `mlx_safe`; float32 accumulation. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f16.*` in `scripts/abi/cases/matmul.tsv`).
+## Tests
+- `stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)` and `stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)` in `src/tests.zig`.
+- `#1477 prewarm: build-generated manifest, SCHEDULE ordering, device filtering, and QS_NO_PREWARM opt-out` in `src/tests.zig` (`steel_gemm_fused_nax_nt_float16_float16_bm64_bn128_bk256_wm2_wn4`); parity rows `matmul_f16.*`.
+## Limits
+Metal 4.0 NAX only; non-NAX devices use `qs_mlx_steel_gemm_f16.metal`. `m` or `n` below 2 is refused by `routeMatmul` unless allowed. Thin and split-K shapes route elsewhere first.

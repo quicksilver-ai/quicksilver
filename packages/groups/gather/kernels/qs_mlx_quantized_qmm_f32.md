@@ -1,0 +1,36 @@
+# qs_mlx_quantized_qmm_f32.metal
+
+Instantiates vendored MLX 0.33.0 source `packages/mlx_stock_metal/mlx/backend/metal/kernels/quantized.h`: float32 affine `affine_qmm_t`, `affine_qmm_t_splitk`, `affine_qmm_n`, `affine_qvm`, `affine_qvm_splitk` (split_k 8, 32) and `steel_gemm_splitk_accum_float32_float32`, for group sizes 32, 64, 128 and bits 2, 3, 4, 5, 6, 8 (BM=BN=32, BK=32, non-batched). Serves the float32 affine `quantized_matmul` route in `src/mlx_compat/stock_route.zig` (`qmmPlainUnit(.float32)`).
+
+## Graph
+Stock MLX, kept as it is on purpose. Vendored MLX `quantized.h` body.
+
+```mermaid
+flowchart LR
+  x["x float [M, K] + w_q uint32 + scales/biases float"] --> k["affine_qmm_t / _splitk / _n<br/>or affine_qvm*"]
+  k --> y["y float [M, N]"]
+```
+
+## Inputs and outputs
+| Buffer | Type | Shape | Layout |
+|---|---|---|---|
+| `x` | float | `[M, K]` | Row-major |
+| `w_q` | uint32 | `[N, K*bits/32]` | Packed low-bit integers |
+| `scales`, `biases` | float | `[N, K/group_size]` | Row-major |
+| `y` | float | `[M, N]` | Row-major |
+
+## Parts that can be swapped
+Not built from the KGDAG, so no slots. Picked by `stock_route.zig` (`qmmPlainPlan`, `qmmNPlainPlan`, `qvmPlan`, `qvmSplitKPlan`, `qmmSplitKPlan`).
+
+## Dispatch
+- `affine_qmm_t`: grid `(ceil(N/32), ceil(M/32), 1)`, threadgroup `(32, 2, 2)`. `affine_qvm`: grid `(M, ceil(N/bn), 1)`, threadgroup `(32, 2, 1)`, `bn = min(group_size, 32) * 2`.
+- Split-K: grid z = split_k, then `steel_gemm_splitk_accum_float32_float32`. Chips: Metal 3.2. Zig: `routeQmm`, `encodeQmm` (`stock_route.zig`); unit id `kg_gather_quantized_qmm_f32`.
+
+## Exactness
+- Math mode `mlx_safe` (sidecar). Stock MLX body unchanged.
+
+## Tests
+- `stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)` (`src/tests.zig`).
+
+## Limits
+- float32 only, non-batched; batched or 1-bit calls use `kg_ops_mlx_all_quantized`. Non-NAX bodies only (NAX forms in `qs_mlx_quantized_qmm_f32_nax.metal`).
