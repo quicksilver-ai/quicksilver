@@ -36,7 +36,7 @@ export fn consumerSurfaceCheck() usize {
     _ = quickgroup_elem.INDEX_SORT_QUANT_MSL.len;
     _ = &quickgroup_llm.lookupManifestMathMode;
     _ = quickgroup_ops.COPY_MSL.len;
-    _ = quickgroup_nax.NAX_OPS_MSL.len;
+    _ = quickgroup_nax.GEMM_THIN_MSL.len;
     _ = &metal_units.expectedPrecompiledEntryCount;
 
     // devmatch -> qsyaml (nested leaf import)

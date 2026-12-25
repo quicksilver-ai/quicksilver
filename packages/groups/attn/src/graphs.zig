@@ -247,6 +247,7 @@ fn makeMapGraph(
                 .metal_std = metal_std,
                 .cpu_ref = refNoop,
                 .impls = metalOnly(core_sym, core_hdr),
+                .consumed_slots = tree.MapConsumedSlots.standard,
                 .index_slots = tree.MapIndexSlots.none,
                 .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
                 .slots = .{ .in = loader, .store = store },

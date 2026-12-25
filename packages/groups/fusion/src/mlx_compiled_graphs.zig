@@ -369,6 +369,7 @@ fn initMap(
                 .{
                     .src_index = idx_slots.src_index != null,
                     .dst_index = idx_slots.dst_index != null,
+                    .store_chain = true,
                 },
                 refCore,
                 METAL_ONLY_BACKEND,

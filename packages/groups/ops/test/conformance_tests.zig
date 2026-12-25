@@ -130,7 +130,38 @@ test "quickgroup-ops: ops_matmul cores fail closed on unconsumed k_fold, index, 
     g_kf.slots.k_fold = &k_fold_node;
     switch (tree.validateGraph(.{ .single = .{ .gemv = g_kf } }, .fast_lossless, .metal)) {
         .ok => return error.ExpectedFailure,
-        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+        .err => |e| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+            try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume k_fold") != null);
+        },
+    }
+
+    const act_pre_node: tree.KernelNode = tree.KernelNode.init("neg_act_prepass", .{
+        .role = .hook_prologue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = base_g.contract.supported_tiles,
+        .type_pairs = &.{.{ .in = vt_f32, .out = vt_f32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "NegActPrepassHook",
+        .cpp_header = "ops/ops_matmul_core.qkh.hpp",
+    }, noop_ref, metal_only, null, null);
+
+    var g_ap = base_g;
+    g_ap.slots.act_prepass = &act_pre_node;
+    switch (tree.validateGraph(.{ .single = .{ .gemv = g_ap } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+            try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume act_prepass") != null);
+        },
     }
 
     const idx_node: tree.KernelNode = tree.KernelNode.init("neg_lhs_idx", .{
@@ -155,7 +186,10 @@ test "quickgroup-ops: ops_matmul cores fail closed on unconsumed k_fold, index, 
     g_idx.index_slots.lhs_index = &idx_node;
     switch (tree.validateGraph(.{ .single = .{ .gemv = g_idx } }, .fast_lossless, .metal)) {
         .ok => return error.ExpectedFailure,
-        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+        .err => |e| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+            try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume lhs_index") != null);
+        },
     }
 
     const epi_node: tree.KernelNode = tree.KernelNode.init("neg_store_pro", .{
@@ -182,6 +216,9 @@ test "quickgroup-ops: ops_matmul cores fail closed on unconsumed k_fold, index, 
     g_sc.slots.store = &chained_store;
     switch (tree.validateGraph(.{ .single = .{ .gemv = g_sc } }, .fast_lossless, .metal)) {
         .ok => return error.ExpectedFailure,
-        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+        .err => |e| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+            try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume store prologue/epilogue chain") != null);
+        },
     }
 }

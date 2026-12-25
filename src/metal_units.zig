@@ -61,6 +61,7 @@ pub const MlxGdnGParams = kg_fusion_msl.MlxGdnGParams;
 pub const MlxStrided1Params = kg_fusion_msl.MlxStrided1Params;
 pub const MlxStrided2Params = kg_fusion_msl.MlxStrided2Params;
 pub const MlxSwigluOaiStridedParams = kg_fusion_msl.MlxSwigluOaiStridedParams;
+pub const OpsMatmulParams = kg_fusion_msl.OpsMatmulParams;
 
 pub const Unit = struct {
     id: ?UnitId = null,

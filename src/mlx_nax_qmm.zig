@@ -10,7 +10,7 @@
 //!   - `qmv_fast`: exact MLX `affine_qmv_fast` for `Q2-G64 M=1`
 //!
 //! Pipeline math mode is owned by `math_mode.resolvePrimaryMode` (`SOURCE` -> `.precise`,
-//! `NAX_OPS_SOURCE` -> `.mlx_safe`, `#520` MM-2b; `.mlx_abi` compiles `.mlx_stock`).
+//! `nax_ops` KGDAG units -> `.mlx_safe`, `#520` MM-2b; `.mlx_abi` compiles `.mlx_stock`).
 
 const std = @import("std");
 const op_contract = @import("op_contract");

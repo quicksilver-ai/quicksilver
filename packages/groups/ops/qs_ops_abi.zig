@@ -8,10 +8,10 @@
 const common_header = @import("quickgroup_common_header");
 const kernel_abi = common_header.kernel_abi;
 
-/// Shared exact-256 threadgroup width for `qs_ops_norm_reduce` and `qs_ops_matmul`.
+/// Shared exact-256 threadgroup width for `qs_ops_norm_reduce` and `ops_matmul_core`.
 pub const TG_WIDTH: u32 = 256;
 
-/// Single-owner cross-group GEMM params shared with `quickgroup-nax` (`qs_nax_ops.metal`).
+/// Single-owner cross-group GEMM params shared with `quickgroup-nax` (`nax_ops_core.qkh.hpp`).
 pub const QsGemmParams = common_header.shared_abi.QsGemmParams;
 
 pub const ReduceOp = enum(u32) {

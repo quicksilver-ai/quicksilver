@@ -174,7 +174,10 @@ test "quickgroup-nax: nax_ops cores fail closed on unconsumed k_fold, index, and
     m_kf.slots.k_fold = &k_fold_node;
     switch (tree.validateGraph(.{ .single = .{ .matmul = m_kf } }, .fast_lossless, .metal)) {
         .ok => return error.ExpectedFailure,
-        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+        .err => |e| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+            try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume k_fold") != null);
+        },
     }
 
     const idx_node: tree.KernelNode = tree.KernelNode.init("neg_nax_lhs_idx", .{
@@ -199,7 +202,10 @@ test "quickgroup-nax: nax_ops cores fail closed on unconsumed k_fold, index, and
     m_idx.index_slots.lhs_index = &idx_node;
     switch (tree.validateGraph(.{ .single = .{ .matmul = m_idx } }, .fast_lossless, .metal)) {
         .ok => return error.ExpectedFailure,
-        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+        .err => |e| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+            try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume lhs_index") != null);
+        },
     }
 
     const pro_node: tree.KernelNode = tree.KernelNode.init("neg_nax_store_pro", .{
@@ -226,6 +232,9 @@ test "quickgroup-nax: nax_ops cores fail closed on unconsumed k_fold, index, and
     m_sc.slots.store = &chained_store;
     switch (tree.validateGraph(.{ .single = .{ .matmul = m_sc } }, .fast_lossless, .metal)) {
         .ok => return error.ExpectedFailure,
-        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+        .err => |e| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+            try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume store prologue/epilogue chain") != null);
+        },
     }
 }

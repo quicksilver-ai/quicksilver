@@ -133,12 +133,8 @@ fn getGroupOpsMatmulMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]co
     return cache.getOrCompileBundle(dev, groupOpsMatmulMlxBundle(fn_name_z, caller));
 }
 
-/// KGDAG-generated `ops_matmul` HostParams layout (matches `ops_graphs.OpsMatmulParams`, 12 bytes).
-pub const OpsMatmulParams = extern struct {
-    m_dim: u32,
-    n_dim: u32,
-    k_dim: u32,
-};
+/// Build-generated KGDAG `ops_matmul` HostParams layout (emitted by `qs-fusion-gen`, 12 bytes).
+pub const OpsMatmulParams = metal_units.OpsMatmulParams;
 
 /// Site 1 (#520 MM-2b): compiles KGDAG-generated `ops_matmul` units in their primary mode (`.precise`)
 /// for native callers and `.mlx_stock` for `mlx_abi`.
