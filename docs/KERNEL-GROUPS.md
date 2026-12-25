@@ -14,7 +14,14 @@ The zero-overhead check tests that the generated glue code adds no instructions.
 
 Two precision tiers use this design for matmul. The Standard BF16 tier uses the `nax_bf16` group, and the Fast 8-bit tier uses the `nax_int8` group. In both, weight loaders plug into the core's `weight` slot, so one core serves many weight formats.
 
-`qs.llm.Step.linear` is the only path in the `quicksilver` runtime that selects a generated (KGDAG) fused kernel. It picks one of 13 generated linear kernels of the two NAX groups (`src/llm_linear.zig`). In this repository, only tests call it with those kernels. The other generated kernels run only in GPU tests and in the Qwen4 parity and benchmark suites. [Gaps](#gaps) lists what is missing.
+Four paths in the `quicksilver` runtime select generated (KGDAG) kernels, each from a static table:
+
+- `qs.llm.Step.linear` picks one of 13 linear kernels of the two NAX groups (`src/llm_linear.zig`). In this repository, only tests call it with those kernels.
+- The `mlx_*` layer runs the generated compiled elementwise and GDN fusions (`src/mlx_compat/kgdag_compiled.zig`).
+- The GEMM routes in `src/ops.zig` run the generated `ops` and `nax` matmul kernels.
+- `src/mlx_nax_qmm.zig` runs two generated `nax` QMV kernels.
+
+The other generated kernels run only in GPU tests and in the Qwen4 parity and benchmark suites. [Gaps](#gaps) lists what is missing.
 
 ### Why generate fused kernels
 
@@ -43,8 +50,8 @@ The number of hand-written fused kernels grows with the product of weight format
 | Graph | A fusion graph: one root core with its slots filled, or a two-stage or horizontal composite of cores. In code it is a tree (`fusion/src/tree.zig`). |
 | Build matrix | A list of entries (graph, math order, backend, math-mode tag) that the generator turns into source at build time. |
 | Math order | The reduction order a graph must follow. `fast_lossless` is Quicksilver's own fixed order. `mlx` matches stock MLX ([math order selection](ARCHITECTURE.md#math-order-selection)). |
-| Math mode | The Metal compiler setting (`src/backend/math_mode.zig`, re-exported by `src/types.zig`). `fast` allows fast math. `precise` uses `MTLMathModeSafe` with precise FP32 functions and without floating-point contraction. `mlx_safe` uses `MTLMathModeSafe` with fast FP32 functions and contraction enabled, as stock MLX's run-time kernels do. `mlx_stock` uses `MTLMathModeSafe` with precise FP32 functions and contraction enabled, as stock MLX's `-fno-fast-math` metallib build does. Only `mlx_*` ABI calls use `mlx_stock`, and `qs-fusion-gen` refuses it for fused kernels. |
-| Math-mode tag | The `math_mode.KernelGroup` value (re-exported by `contract.zig`) on a build-matrix entry: `smoke`, `qwen4`, `nax_bf16`, `nax_int8`, `attn`, `attn_precise` or `mlx_abi`. It is not a package name. |
+| Math mode | The Metal compiler setting (`src/backend/math_mode.zig`, re-exported by `src/types.zig`). `fast` allows fast math. `precise` uses `MTLMathModeSafe` with precise FP32 functions and without floating-point contraction. `mlx_safe` uses `MTLMathModeSafe` with fast FP32 functions and contraction enabled, as stock MLX's run-time kernels do. `mlx_stock` uses `MTLMathModeSafe` with precise FP32 functions and contraction enabled, as stock MLX's `-fno-fast-math` metallib build does. Only `mlx_*` ABI calls use `mlx_stock`. `qs-fusion-gen` precompiles `mlx_stock` only for the `ops` and `nax` matmul graphs in its allowlist (`MLX_STOCK_ALLOWLIST` in `fusion_gen_main.zig`), and refuses it for every other graph. |
+| Math-mode tag | The `math_mode.KernelGroup` value (re-exported by `contract.zig`) on a build-matrix entry: `smoke`, `qwen4`, `nax_bf16`, `nax_int8`, `attn`, `attn_precise`, `native_precise` or `mlx_abi`. It is not a package name. |
 | Smoke kernel | A minimal kernel that tests the generator and the toolchain. It is not a model operation. The `smoke` math-mode tag also covers two more sets in `fusion/src/graphs.zig`. The fusion extension graphs run on Metal in GPU tests (`src/gpu_tests/fusion_x.zig`). The example graphs exist only as host headers. They are the `PHASE1_AOT_MATRIX_HEAD` entries that `DEVICE_SMOKE_GRAPHS_HEAD` leaves out. |
 | NAX | The matrix units of Apple GPUs that Metal 4.0 exposes. |
 | LLVM IR, AIR | LLVM IR is the compiler's intermediate form. AIR is Apple's LLVM IR form of a compiled Metal kernel. |
@@ -69,15 +76,15 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | Group | Package name | What it holds | `endpoints` | Status on main |
 |---|---|---|---|---|
 | `common` | `quickgroup-common` | The portable C++14 kernel header `include/qs_kernel.h`, shared math headers in `include/` that other groups' kernels include (such as `qs_rope_math.h`), smoke kernels, source assembly and kernel validators. | metal, cuda, rdna4, hip | Imported by the runtime; smoke kernel precompiled |
-| `fusion` | `quickgroup-fusion` | The graph model (`src/tree.zig`) and the generator library (`src/params.zig`, `src/codegen.zig`). The smoke, extension, Qwen4 candidate, model-op and `mlx_*` compiled elementwise fusion nodes, graphs, MLX references, and build matrices (`src/graphs.zig`, `src/wave2_graphs.zig`, `src/wave2b_graphs.zig`, `src/mlx_references.zig`, `src/mlx_compiled_graphs.zig`), typed model-op dispatchers and CPU reference oracles (`src/wave2_ops.zig`, `src/wave2b_ops.zig`), and their cores and hooks in `kernels/` (listed in `units.zig`). Standalone portable kernels in `kernels/*.qk.hpp`, each declared in its `.unit` sidecar, with Metal sources in `msl.zig` and CPU references in `src/rdna_routing_ref.zig` and `src/rdna_decode_ops_ref.zig`. | metal, cuda, rdna4, hip | Precompiled; the `mlx_*` compiled fusions are dispatched at run time (`src/mlx_compat/kgdag_compiled.zig`); the other graphs in GPU tests and Qwen4 suites only |
+| `fusion` | `quickgroup-fusion` | The graph model (`src/tree.zig`) and the generator library (`src/params.zig`, `src/codegen.zig`). The smoke, extension, Qwen4 candidate, model-op and `mlx_*` compiled elementwise fusion nodes, graphs, MLX references, and build matrices (`src/graphs.zig`, `src/wave2_graphs.zig`, `src/wave2b_graphs.zig`, `src/mlx_references.zig`, `src/mlx_compiled_graphs.zig`), typed model-op dispatchers and CPU reference oracles (`src/wave2_ops.zig`, `src/wave2b_ops.zig`), and their cores and hooks in `kernels/` (listed in `units.zig`). Standalone portable kernels in `kernels/*.qk.hpp`, each declared in its `.unit` sidecar, with Metal sources in `msl.zig` and CPU references in `src/rdna_*_ref.zig`. | metal, cuda, rdna4, hip | Precompiled; the `mlx_*` compiled fusions are dispatched at run time (`src/mlx_compat/kgdag_compiled.zig`); the other graphs in GPU tests and Qwen4 suites only |
 | `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests; `Step.linear` runs 6 of its kernels |
 | `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests and Qwen4 suites; `Step.linear` runs 7 of its kernels |
 | `attn` | `quickgroup-attn` | Attention kernels built from fusion graphs (`src/graphs.zig`), with cores and hooks in `kernels/` (listed in `units.zig`). The `shared` part merges partial attention results and holds two `qwen4` graphs. The `bf16` part has dense NAX SDPA, split-KV attention for head size 256, attention over a KV cache stored as 4-bit or 8-bit affine quantized pages, and batched sparse-block attention. The `int8` part has NAX SDPA for head size 256 with INT8 Q and K and BF16 V, kernels that quantize Q and K and prepare V as INT8, and a flash-attention kernel with INT8 inputs. Three hand-written Metal kernels in `kernels/bf16/*.metal` stay outside the graphs because they are faster (`msl.zig`). Typed dispatchers are in `src/bf16.zig` and `src/int8.zig`. | metal | Precompiled; GPU tests and Qwen4 suites only |
 | `formats` | `quickgroup-formats` | A quantize kernel that writes F32 activations as Q8_1 F32 blocks (`kernels/qs_formats_quant.qk.hpp`). | metal, cuda, rdna4, hip | Precompiled; GPU tests only |
 | `llm` | `quickgroup-llm` | The portable `qs.llm` kernels and their ABI. | metal, cuda, rdna4, hip | Imported by the runtime; precompiled |
-| `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. Also stock MLX 0.33.0 kernels (`kernels/qs_mlx_*.metal`). Most are instantiation wrappers: files that instantiate the stock MLX templates in `packages/mlx_stock_metal`. A few, such as the split-K NAX GEMM files, adapt a stock kernel. The fused elementwise kernels for `mlx_compile` combine stock MLX functors into one kernel. Each file's header says which kind it is. | metal | Imported by the runtime; precompiled; the `mlx_*` ABI dispatches the MLX kernels (`src/mlx_compat/stock_*.zig`) |
+| `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. Also stock MLX 0.33.0 kernels (`kernels/qs_mlx_*.metal`). Most are instantiation wrappers: files that instantiate the stock MLX templates in `packages/mlx_stock_metal`. A few, such as the split-K NAX GEMM files, adapt a stock kernel. Each file's header says which kind it is. The BF16, Q4 and Q2 matmul kernels are generated from the core `kernels/ops_matmul_core.qkh.hpp` and the graphs in `src/graphs.zig`. | metal | Imported by the runtime; precompiled; the `mlx_*` ABI dispatches the MLX kernels (`src/mlx_compat/stock_*.zig`); `src/ops.zig` dispatches the generated matmul kernels |
 | `gather` | `quickgroup-gather` | Stock MLX 0.33.0 gather and quantized matmul kernels in `kernels/*.metal`. Most files are wrappers over the headers in `packages/mlx_stock_metal`; `qs_mlx_gather_offsets.metal` is a verbatim copy of one MLX kernel. | metal | Precompiled; the `mlx_*` ABI dispatches them through `src/mlx_compat/stock_route.zig` |
-| `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. They are not fusion cores. | metal | Imported by the runtime; precompiled |
+| `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. Six GEMM and QMV kernels are generated from the core `kernels/nax_ops_core.qkh.hpp` and the graphs in `src/graphs.zig`, whose entries carry the `nax_bf16` tag. | metal | Imported by the runtime; precompiled; `src/ops.zig` and `src/mlx_nax_qmm.zig` dispatch the generated kernels |
 | `elem` | `quickgroup-elem` | Metal elementwise kernels. Since #1454, the stock MLX kernels that this group held are in `ops`. | metal | Imported by the runtime; precompiled |
 | `rdna_sampling` | `quickgroup-rdna-sampling` | AMD RDNA assembly (`.s`) sampling kernels, with a CPU reference. The gfx1151 file is copied from [ROCm/plasm](https://github.com/ROCm/plasm). The gfx1201 file is a local translation of it. `PROVENANCE.tsv` pins each file's SHA-256 and its upstream commit, which for the gfx1201 file is the commit of the file it was translated from. | hip, rdna4 (package-matching labels, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests (`quickgroup-rdna-sampling-test`). No runtime backend runs them |
 | `rdna_attn` | `quickgroup-rdna-attn` | AMD RDNA assembly (`.s`) attention kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151 and gfx1201, with CPU references: attention selection, decode attention (`qsa_attn`, `qsa_combine`) and prefill attention (`qsa_attn_pf`). `PROVENANCE.tsv` pins each file's upstream commit and local SHA-256. | hip, rdna4 (package-matching labels, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests (`quickgroup-rdna-attn-test`) and the mock-HSA parity harness tests (`rdna-hsa-parity-test`). No runtime backend runs them |
@@ -142,6 +149,8 @@ flowchart BT
   attn --> core
   attn --> common
   attn --> fusion
+  ops --> fusion
+  nax --> fusion
   elem --> common
   llm --> common
   nax --> common
@@ -159,7 +168,7 @@ flowchart BT
 
 `fusion` imports the runtime for shared types such as `MathOrder` and `DType`. Its Wave 2 model-op dispatchers (`packages/groups/fusion/src/wave2_ops.zig`, `packages/groups/fusion/src/wave2b_ops.zig`) also use the runtime's `Context`, `Encoder`, `Tensor` and `Pipeline` types. The NAX groups import it for the device, pipeline and tensor types of their dispatch APIs. No runtime module imports `fusion`, `nax_bf16` or `nax_int8`.
 
-The generator and its check programs (`packages/groups/fusion_*`) sit outside every group. Two of them, `fusion_gen_main.zig` and `fusion_zero_overhead_check.zig`, import the graphs of `fusion`, both NAX groups and `attn`. These three groups import `fusion`, so these imports inside `fusion` would make a dependency cycle. The positive program, `fusion_gen_verify.cpp`, includes the generated matrix headers and the generated `<group>_all_units.h` umbrella headers. The negative program, `fusion_neg_matrix_hook_mismatch.cpp`, includes the generated matrix headers and also some group `.qkh.hpp` files directly.
+The generator and its check programs (`packages/groups/fusion_*`) sit outside every group. `fusion_gen_main.zig` imports the graphs of `fusion`, both NAX groups, `attn`, `nax` and `ops`. `fusion_zero_overhead_check.zig` imports the first four. The other groups import `fusion`, so these imports inside `fusion` would make a dependency cycle. The positive program, `fusion_gen_verify.cpp`, includes the generated matrix headers and the generated `<group>_all_units.h` umbrella headers. The negative program, `fusion_neg_matrix_hook_mismatch.cpp`, includes the generated matrix headers and also some group `.qkh.hpp` files directly.
 
 <details>
 <summary>Files that each NAX group owns</summary>
@@ -176,7 +185,7 @@ The generator and its check programs (`packages/groups/fusion_*`) sit outside ev
 
 ### Launch parameter structs
 
-Zig owns the launch parameters of the Metal and portable group kernels: the parameter structs, `enum(u32)` constants and threadgroup widths. `attn`, `common` (`qs_smoke_abi.zig`), `elem`, `formats`, `fusion`, `llm` and `ops` each declare them in a `qs_<name>_abi.zig` file, for example `attn/qs_attn_abi.zig`. `fusion` has two such files (`qs_routing_abi.zig`, `qs_rdna_decode_ops_abi.zig`), and `nax` has three. The `rdna_*` groups declare their kernel argument layouts as `extern struct` types in `root.zig`. `common/kernel_abi.zig` writes the Metal and portable C++14 text from these declarations. It allows only naturally aligned scalar fields, exhaustive `enum(u32)` types and fixed arrays of those. An unsupported field type or implicit padding is a compile error, so Zig and the kernels always use the same layout.
+Zig owns the launch parameters of the Metal and portable group kernels: the parameter structs, `enum(u32)` constants and threadgroup widths. `attn`, `common` (`qs_smoke_abi.zig`), `elem`, `formats`, `fusion`, `llm` and `ops` each declare them in a `qs_<name>_abi.zig` file, for example `attn/qs_attn_abi.zig`. `fusion` has three such files (`qs_routing_abi.zig`, `qs_rdna_decode_ops_abi.zig`, `qs_rdna_qwen4_aux_abi.zig`), and `nax` has three. The `rdna_*` groups declare their kernel argument layouts as `extern struct` types in `root.zig`. `common/kernel_abi.zig` writes the Metal and portable C++14 text from these declarations. It allows only naturally aligned scalar fields, exhaustive `enum(u32)` types and fixed arrays of those. An unsupported field type or implicit padding is a compile error, so Zig and the kernels always use the same layout.
 
 `Encoder.setValue` refuses hand-written parameter structs at compile time (`src/encoder.zig`, `isAllowedSetValueType` in `common/kernel_abi.zig`). It accepts a struct only if the struct is an `extern struct` that declares `pub const qs_kernel_abi: kernel_abi.ParamsTag`, or a generated KGDAG `Params` type (`params.HostParamsType` or `params.HorizontalHostParamsType`). Any other struct is a compile error. The check reads only the tag and the type, not the fields. Values that are not structs are accepted.
 
@@ -235,20 +244,20 @@ A rule failure names the parent, child, slot, rule and reason. A missing backend
 
 ### Build matrices and math mode
 
-A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `fusion/src/graphs.zig`). There are two kinds of matrix, `PHASE1_AOT_MATRIX` and `DEVICE_SMOKE_GRAPHS`. The `src/graphs.zig` of `fusion`, `nax_bf16`, `nax_int8` and `attn` each define one of each kind. `fusion` builds each of its two matrices from a `_HEAD` and a `_TAIL` half. The generator joins the matrices of each kind into one list:
+A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `fusion/src/graphs.zig`). There are two kinds of matrix, `PHASE1_AOT_MATRIX` and `DEVICE_SMOKE_GRAPHS`. The `src/graphs.zig` of `fusion`, `nax_bf16`, `nax_int8`, `attn`, `nax` and `ops` each define one of each kind. `fusion` builds each of its two matrices from a `_HEAD` and a `_TAIL` half. The generator joins the matrices of each kind into one list:
 
 - `PHASE1_AOT_MATRIX` drives the C++14 host headers. Its rows for CUDA, HIP and RDNA 4 all carry the `smoke` tag. No fused kernel runs on those backends.
-- `DEVICE_SMOKE_GRAPHS` drives the Metal device sources. Despite its name, the joined list holds graphs of every tag. The `fusion` list holds only `smoke` and `qwen4` entries. In each file, `validateMatrices` requires each entry to also be in that file's `PHASE1_AOT_MATRIX`, with the same backend and tag.
+- `DEVICE_SMOKE_GRAPHS` drives the Metal device sources. Despite its name, the joined list holds graphs of every tag. The `fusion` list holds `smoke`, `qwen4` and `mlx_abi` entries. In each file, `validateMatrices` requires each entry to also be in that file's `PHASE1_AOT_MATRIX`, with the same backend and tag.
 
-`math_mode.pipelineMathMode` (in `src/backend/math_mode.zig`, re-exported by `contract.zig`) sets the math mode of each generated kernel using `math_mode.groupMathMode(group)` when the tag has an override, and `math_mode.fromOrder(order)` otherwise:
+A per-graph override list in `fusion_gen_main.zig` (`GRAPH_MODE_OVERRIDES`) comes first. It precompiles each `ops` matmul graph twice, in `precise` and `mlx_stock` mode, and each `nax` graph in `mlx_safe` and `mlx_stock` mode. For every other entry, `math_mode.pipelineMathMode` (in `src/backend/math_mode.zig`, re-exported by `contract.zig`) sets the math mode. It uses `math_mode.groupMathMode(group)` when the tag has an override, and `math_mode.fromOrder(order)` otherwise:
 
 - Entries tagged `qwen4`, `nax_int8`, `attn` or `mlx_abi` compile in `mlx_safe` mode (`MTLMathModeSafe` with FP contraction ON).
-- Entries tagged `attn_precise` compile in `precise` mode. The dense NAX BF16 attention graphs carry this tag.
-- Entries tagged `smoke` or `nax_bf16` follow `math_mode.fromOrder(order)`. `fast_lossless` gives `fast`, and `mlx` gives `precise`. Every entry on main uses `fast_lossless`.
+- Entries tagged `attn_precise` or `native_precise` compile in `precise` mode. The dense NAX BF16 attention graphs carry `attn_precise`, and the `ops` matmul graphs carry `native_precise`.
+- Entries tagged `smoke` or `nax_bf16` follow `math_mode.fromOrder(order)`. `fast_lossless` gives `fast`, and `mlx` gives `precise`. The `mlx_abi` entries use the `mlx` order. All other entries use `fast_lossless`.
 
 Every prebuilt multi-op fusion in the `mlx_*` layer (`src/mlx_compat/compile_fuse.zig` and `src/mlx_compat/fusion_match.zig`) is generated through the KGDAG (`fusion/src/mlx_compiled_graphs.zig`) and registered in `fusion/src/mlx_references.zig`, with build-flattened stock MLX 0.33.0 operator preludes prepended by `qs-fusion-gen`.
 
-**Documented exception — arbitrary run-time `mx.compile` chains (`src/mlx_compat/compile_kernel.zig`):** User closures passed to `mx.compile` whose elementwise tape does not match the prebuilt table in `compile_fuse.zig` (or whose tensor layout spans more than 32-bit offsets / 4 billion elements) are not KGDAG graphs. They stay on `compile_kernel.zig`, which generates MLX 0.33.0-compatible MSL text at run time and compiles it synchronously on first use in `.mlx_safe`. A build-time `comptime` KGDAG generator cannot enumerate arbitrary user closures, general multi-output SSA DAGs with fan-out, `complex64`, or 64-bit strided layouts ahead of time, so `compile_kernel.zig` is the sole non-KGDAG fusion path in the `mlx_*` layer.
+One exception is run-time `mx.compile` chains. A user closure passed to `mx.compile` is not a KGDAG graph in two cases: its elementwise chain matches no prebuilt entry in `compile_fuse.zig`, or its tensors need offsets wider than 32 bits (`src/mlx_compat/kgdag_compiled.zig`). Such a closure runs through `src/mlx_compat/compile_kernel.zig`. That file writes MLX 0.33.0-compatible Metal source at run time and compiles it in `mlx_safe` mode on first use. A build-time generator cannot list every user closure ahead of time. `compile_kernel.zig` is the only fusion path in the `mlx_*` layer that is not a KGDAG graph.
 
 Every entry in the two matrices of `packages/groups/nax_int8/src/graphs.zig` carries the `nax_int8` tag. The counts are `EXPECTED_DEV_GRAPH_COUNT` and `EXPECTED_AOT_GRAPH_COUNT` in `packages/groups/nax_int8/src/root.zig`. Every graph built over the `nax_int8/` headers shares one tag and compiles in `mlx_safe` mode.
 
@@ -258,7 +267,7 @@ The generator writes each fused kernel's source into the Zig build cache. Its ou
 
 ```mermaid
 flowchart TD
-  graphs["src/graphs.zig of fusion, nax_bf16, nax_int8, attn<br/>nodes, graphs, build matrices"]
+  graphs["src/graphs.zig of fusion, nax_bf16, nax_int8,<br/>attn, nax, ops<br/>nodes, graphs, build matrices"]
   hooks["*.qkh.hpp cores and hooks<br/>listed in each composable group's units.zig"]
   header["common/include/qs_kernel.h"]
   gen["qs-fusion-gen<br/>comptime: run the rules, derive Params"]
@@ -267,7 +276,7 @@ flowchart TD
   verify["fusion_gen_verify.cpp and negative tests<br/>host C++14 compile, -Werror"]
   direct["air_proofs.zig and smoke proofs<br/>hand-written direct kernels"]
   zo["zero-overhead check<br/>LLVM IR and AIR, mutants"]
-  users["GPU tests, Qwen4 suites"]
+  users["runtime: Step.linear, mlx_* layer, ops.zig GEMM routes<br/>GPU tests, Qwen4 suites"]
   zc["zigcheck<br/>Zig source rules"]
   graphs --> gen
   gen --> all --> verify
@@ -282,7 +291,7 @@ flowchart TD
   graphs -.-> zc
 ```
 
-1. Run the rules. `qs-fusion-gen` (`packages/groups/fusion_gen_main.zig`) imports the four `graphs.zig` files and joins their matrices. The Zig compiler runs the six rules on every matrix graph while it builds the generator. An invalid graph means no generator binary.
+1. Run the rules. `qs-fusion-gen` (`packages/groups/fusion_gen_main.zig`) imports the six `graphs.zig` files (`fusion`, `nax_bf16`, `nax_int8`, `attn`, `nax`, `ops`) and joins their matrices. The Zig compiler runs the six rules on every matrix graph while it builds the generator. An invalid graph means no generator binary.
 2. Derive the parameters. `params.HostParamsType` builds the host `Params` struct from the graph, and `params.deriveRootAbiLayout` computes its layout and buffer bindings. The C++ side never declares its own copy.
 3. Write host headers. `qs-fusion-gen --all` writes a C++14 header for each `PHASE1_AOT_MATRIX` row. `packages/groups/fusion_gen_verify.cpp` compiles all headers with `-Werror`. Negative tests, such as `fusion_neg_matrix_hook_mismatch.cpp`, show that a wrong hook signature does not compile.
 4. Write Metal sources and precompile them. `qs-fusion-gen --device-msl` writes a Metal source for each `DEVICE_SMOKE_GRAPHS` row, plus `fusion_metal_units.zig` and `fusion_kernels.zig`. `src/metal_units.zig` adds the units in `fusion_metal_units.zig` to the same `units` table as the static units. For each unit, `fusion_metal_units.zig` also holds the named buffer slots, the index of the parameter buffer and a generated `Params` struct. `Step.linear` reads them with `metal_units.bufferSlot` and `metal_units.FusionParams`, so it types no slot number or parameter struct by hand. The group dispatchers take the same slots and `Params` types from the graph. `qs-aot` precompiles each generated unit for its declared math modes into the embedded `.metallib` table.
@@ -294,13 +303,13 @@ At run time, the Metal backend loads each generated fusion unit from the precomp
 <details>
 <summary>Generator output details</summary>
 
-- `fusion_gen_main.zig` joins the matrices of each kind in a fixed order. First comes the `fusion` `_HEAD` half, then `nax_int8`, then the `fusion` `_TAIL` half, then `nax_bf16`, then `attn`. The zero-overhead check joins the `DEVICE_SMOKE_GRAPHS` lists in the same order.
+- `fusion_gen_main.zig` joins the matrices of each kind in a fixed order. First comes the `fusion` `_HEAD` half, then `nax_int8`, then the `fusion` `_TAIL` half, then `nax_bf16`, then `attn`, then `nax`, then `ops`. The zero-overhead check joins the first five `DEVICE_SMOKE_GRAPHS` lists in the same order, and leaves out `nax` and `ops`.
 - The build refuses a `Params` larger than the inline-parameter limit (`MAX_INLINE_BYTES`).
 - `--all` writes `<core_id>_<backend>.hpp` for each core in each row. A two-stage or horizontal graph gets one per core, and a horizontal graph also gets one for the composite. It also writes `all_matrix_headers.hpp`, which includes `qs_kernel.h`.
 - Each host header holds `struct Params` with `sizeof`, `alignof` and offset assertions that match the Zig layout. It also holds the buffer bindings, a narrowed context struct for each hook, and the inline `eval_<slot>` calls.
 - `--device-msl` writes one `.metal` file per row, or one per stage for a two-stage graph. Each file is `qs_kernel.h`, the generated header body, the `.qkh.hpp` files that the graph uses, and a `qs_fus__<id>` kernel entry point.
 - `--device-msl` also writes `manifest.tsv`, which the cross-backend CI script reads. Zig code imports the generated `fusion_kernels.zig` as `qs_fusion_generated`.
-- The NAX split-K and fused GEMM units in `src/metal_units.zig` are static `nax` kernels, not generated ones.
+- The NAX split-K and fused GEMM units in `src/metal_units.zig` are static `nax` kernels, not generated ones. The six `qs_fus__nax_*` units are generated.
 - `build.zig` passes the generator the `.qkh.hpp` files it may read from `KERNEL_GROUPS`, which names each composable group's `units.zig`. Each Metal source includes only the files that its graph's core and nodes name in `cpp_header`. If a named file is missing from the inputs, the generator fails.
 
 </details>
@@ -447,7 +456,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 
 | Gap | What closes it |
 |---|---|
-| `Step.linear` is the only path in the runtime that selects a generated (KGDAG) fused kernel, and it picks its 13 linear kernels from a static table. In this repository, only tests call it with those kernels. Both NAX groups have a dispatch API, but only GPU tests call it. The registry holds only `capability_only` records for the linear kernels, and no load path resolves a `DispatchTable`. | Registration and load-time selection in #221 ("Registration"), and a runtime caller of the dispatch APIs. |
+| The runtime selects generated (KGDAG) kernels only from static tables: `Step.linear` for its 13 linear kernels, and the `mlx_*` layer and the `ops.zig` GEMM routes, which bind generated units by name through `metal_units`. In this repository, only tests call `Step.linear` with its kernels. Both NAX groups have a dispatch API, but only GPU tests call it. The registry holds only `capability_only` records for the linear kernels, and no load path resolves a `DispatchTable`. | Registration and load-time selection in #221 ("Registration"), and a runtime caller of the dispatch APIs. |
 | Nothing picks the tier for a model. No package or dependency chooses a tier, and no ruling says which mechanism will. | A ruling under #791, then a serving recipe or a kernel pin to choose the tier. |
 
 <details>
