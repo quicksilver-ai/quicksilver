@@ -10,9 +10,10 @@ const qsenv = @import("qsenv");
 const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
+const manifest_schema = @import("manifest_schema.zig");
+const home_env_mod = @import("home_env.zig");
 const fetcher = @import("fetcher.zig");
 const runner = @import("runner.zig");
-const home_env_mod = @import("home_env.zig");
 const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
@@ -34,6 +35,9 @@ const global_store = @import("global_store.zig");
 const project_lock = @import("project_lock.zig");
 const receipt_mod = @import("receipt.zig");
 const inspect_mod = @import("inspect.zig");
+const short_names = @import("short_names.zig");
+const zig_preflight = @import("zig_preflight.zig");
+const bin_links = @import("bin_links.zig");
 
 const version = @import("version.zig");
 const SKILL_MD = @embedFile("quickpack_skill");
@@ -56,6 +60,11 @@ const CliEnv = struct {
         return .{
             .quickpack_home = self.cfg.get(.quickpack_home),
             .home = self.cfg.get(.home),
+            .install_dir = self.cfg.get(.qpk_install_dir),
+            .no_modify_path = self.cfg.get(.qpk_no_modify_path),
+            .shell = self.cfg.get(.shell),
+            .zdotdir = self.cfg.get(.zdotdir),
+            .xdg_config_home = self.cfg.get(.xdg_config_home),
         };
     }
 
@@ -82,6 +91,7 @@ const Ctx = struct {
     env: *const std.process.Environ.Map,
     cli_env: CliEnv,
     global_dir: ?[]const u8 = null,
+    auto_global: bool = false,
 };
 
 const Handler = *const fn (*Ctx, *const cli_args.Parsed) anyerror!void;
@@ -217,13 +227,32 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const no_install = parsed.has("--no-install");
 
+    const short_entry = short_names.lookup(spec_str);
+    const expanded_short: ?[]u8 = if (short_entry) |se|
+        try short_names.expandSpecAlloc(allocator, se)
+    else
+        null;
+    defer if (expanded_short) |es| allocator.free(es);
+    const effective_spec = expanded_short orelse spec_str;
+
+    if (!no_install) {
+        const needs_zig = (short_entry != null and short_entry.?.requires_zig) or
+            std.mem.startsWith(u8, effective_spec, "backend:") or
+            (explicit_build != null and zig_preflight.commandUsesZig(explicit_build.?));
+        if (needs_zig) {
+            const fb_bin = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
+            defer if (fb_bin) |b| allocator.free(b);
+            _ = try zig_preflight.ensurePinnedZig(allocator, io, ctx.cli_env.toolEnv(), fb_bin);
+        }
+    }
+
     var gen = try fetcher.openGenerationWrite(allocator, io);
     defer gen.deinit();
 
     var m = try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
 
-    var dep = manifest.parseShorthandSpec(allocator, spec_str, explicit_name, explicit_kind) catch |err| {
+    var dep = manifest.parseShorthandSpec(allocator, effective_spec, explicit_name, explicit_kind) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
         } else if (err == error.InvalidSubdir) {
@@ -318,17 +347,25 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer allocator.free(proposed);
     if (no_install) {
         try gen.writeManifest(proposed);
+        if (ctx.auto_global) {
+            std.debug.print("qpk: no project here: added for your user\n", .{});
+        }
     } else {
         const names = [_][]const u8{dep_name};
         try runInstallWithGen(ctx, &gen, &m, proposed, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
+            .no_modify_path = parsed.has("--no-modify-path"),
             .local_only = parsed.has("--local"),
             .positionals = &names,
             .inline_already_expanded = true,
         });
     }
-    std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
+    if (ctx.global_dir != null) {
+        std.debug.print("qpk: added '{s}' to user packages\n", .{dep_name});
+    } else {
+        std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
+    }
 }
 
 fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -356,10 +393,27 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer gen.deinit();
     var m = try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
-    if (!m.removeDep(dep_name)) {
+    const effective_name: []const u8 = if (m.findDepConst(dep_name) != null)
+        dep_name
+    else if (short_names.lookup(dep_name)) |se|
+        if (m.findDepConst(se.package_name) != null) se.package_name else dep_name
+    else
+        dep_name;
+    const removed_kind: manifest.DepKind = if (m.findDepConst(effective_name)) |d| d.kind else {
+        if (ctx.global_dir) |gdir| {
+            const stale_unlinked = try bin_links.removePackageBins(allocator, ctx.cli_env.homeEnv(), gdir, .lib, effective_name);
+            if (stale_unlinked > 0) {
+                std.debug.print("qpk: unlinked {d} stale command(s) for '{s}'\n", .{ stale_unlinked, effective_name });
+                if (ctx.auto_global) {
+                    std.debug.print("qpk: no project here: removed for your user\n", .{});
+                }
+                return;
+            }
+        }
         std.debug.print("qpk: dependency '{s}' not found\n", .{dep_name});
         return error.NotFound;
-    }
+    };
+    _ = m.removeDep(effective_name);
     const proposed = try m.serialize(allocator);
     defer allocator.free(proposed);
     const resolution = @import("resolution.zig");
@@ -384,7 +438,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             if (provided_backends.len > 0) allocator.free(provided_backends);
         }
         _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
-            .remove_root = if (has_current_sec) dep_name else null,
+            .remove_root = if (has_current_sec) effective_name else null,
             .preserve_section_build_mode = has_current_sec,
             .allow_resolution = !has_current_sec,
             .target_triple = triple,
@@ -400,8 +454,36 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         try fetcher.checkpoint("crash:before-manifest");
         try fetcher.checkpoint("enospc:manifest-write");
     }
+    if (ctx.global_dir) |gdir| {
+        const unlinked = try bin_links.removePackageBins(allocator, ctx.cli_env.homeEnv(), gdir, removed_kind, effective_name);
+        if (unlinked > 0) {
+            std.debug.print("qpk: unlinked {d} command(s) for '{s}'\n", .{ unlinked, effective_name });
+        }
+    }
     try gen.writeManifest(proposed);
-    std.debug.print("qpk: removed '{s}' from {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
+    if (ctx.auto_global) {
+        std.debug.print("qpk: no project here: removed for your user\n", .{});
+    }
+    if (ctx.global_dir != null) {
+        std.debug.print("qpk: removed '{s}' from user packages\n", .{effective_name});
+    } else {
+        std.debug.print("qpk: removed '{s}' from {s}\n", .{ effective_name, manifest.MANIFEST_FILE });
+    }
+}
+
+fn cmdUninstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    if (parsed.get("--weight") != null) {
+        if (parsed.positionals.items.len > 0) {
+            std.debug.print("qpk uninstall: --weight cannot be combined with a positional package name\n", .{});
+            return error.InvalidArgs;
+        }
+        return cmdUninstallWeight(ctx, parsed);
+    }
+    if (parsed.positionals.items.len > 0) {
+        return cmdRemove(ctx, parsed);
+    }
+    std.debug.print("qpk uninstall: missing <name> or --weight <name>\n", .{});
+    return error.InvalidArgs;
 }
 
 fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -539,6 +621,7 @@ const InstallOptions = struct {
     frozen: bool = false,
     offline: bool = false,
     no_build: bool = false,
+    no_modify_path: bool = false,
     allow_builds: bool = false,
     local_only: bool = false,
     rebuild: bool = false,
@@ -556,6 +639,7 @@ fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .frozen = parsed.has("--frozen"),
         .offline = parsed.has("--offline"),
         .no_build = parsed.has("--no-build"),
+        .no_modify_path = parsed.has("--no-modify-path"),
         .allow_builds = parsed.has("--allow-builds"),
         .local_only = parsed.has("--local"),
         .rebuild = parsed.has("--rebuild"),
@@ -673,6 +757,34 @@ fn runInstallWithGen(
     defer if (owned_m) |*om| om.deinit();
     const m: *manifest.Manifest = preloaded_m orelse &owned_m.?;
 
+    // Expand first-party short names (e.g. `qpk install qsrv`) into inline pinned specs
+    // when not already present by that exact name in `quickpack.yaml`.
+    var expanded_short_specs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (expanded_short_specs.items) |s| allocator.free(s);
+        expanded_short_specs.deinit(allocator);
+    }
+    var needs_zig_preflight = false;
+    if (!opts.inline_already_expanded and !allow_update and mode != .lock and filter_names.items.len > 0) {
+        var remaining_filters: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer remaining_filters.deinit(allocator);
+        for (filter_names.items) |arg| {
+            if (m.findDepConst(arg) == null) {
+                if (short_names.lookup(arg)) |entry| {
+                    const expanded = try short_names.expandSpecAlloc(allocator, entry);
+                    errdefer allocator.free(expanded);
+                    try expanded_short_specs.append(allocator, expanded);
+                    try inline_specs.append(allocator, expanded);
+                    if (entry.requires_zig) needs_zig_preflight = true;
+                    continue;
+                }
+            }
+            try remaining_filters.append(allocator, arg);
+        }
+        filter_names.deinit(allocator);
+        filter_names = remaining_filters;
+    }
+
     // Resolve inline specs in memory and write `quickpack.yaml` only after commit.
     var inline_proposed: ?[]u8 = null;
     defer if (inline_proposed) |p| allocator.free(p);
@@ -680,6 +792,7 @@ fn runInstallWithGen(
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(allocator);
         for (inline_specs.items) |spec| {
+            if (std.mem.startsWith(u8, spec, "backend:")) needs_zig_preflight = true;
             var dep = manifest.parseShorthandSpec(allocator, spec, null, null) catch |err| {
                 if (err == error.UnsupportedBackendRdna) {
                     std.debug.print("qpk install: AMD backends are excluded from this release\n", .{});
@@ -719,7 +832,11 @@ fn runInstallWithGen(
     }
     for (filter_names.items) |name| {
         const dep = m.findDepConst(name) orelse {
-            std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
+            if (ctx.global_dir != null) {
+                short_names.printUnknownShortName(name);
+            } else {
+                std.debug.print("qpk: unknown dependency '{s}'\n", .{name});
+            }
             return error.UnknownDependency;
         };
         if (!dep.matchesEndpoint(triple.backend)) {
@@ -774,6 +891,49 @@ fn runInstallWithGen(
         inputs = try resolution.prepare(m);
     }
 
+    // Run the pre-download Zig version check ONLY when builds will actually execute
+    // (never on a warm locked store replay or `--no-build`), and before any network fetch.
+    // Also augment build PATH identically for `qpk approve` and `qpk install` when `zig`
+    // lives in `~/.local/bin` (off `PATH`) so approval digests always match.
+    var augmented_build_path: ?[]u8 = null;
+    defer if (augmented_build_path) |p| allocator.free(p);
+    var effective_tool_env = ctx.cli_env.toolEnv();
+    const fb_bin_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
+    defer if (fb_bin_dir) |b| allocator.free(b);
+    if (effective_run_builds and resolved_weight == null) {
+        if (!needs_zig_preflight) {
+            if (filter_names.items.len > 0) {
+                for (filter_names.items) |fname| {
+                    if (m.findDepConst(fname)) |dep| {
+                        if (depRequiresZigPreflight(dep)) {
+                            needs_zig_preflight = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (m.deps.items) |*dep| {
+                    if (!dep.matchesEndpoint(triple.backend)) continue;
+                    if (depRequiresZigPreflight(dep)) {
+                        needs_zig_preflight = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (needs_zig_preflight) {
+            _ = try zig_preflight.ensurePinnedZig(allocator, io, effective_tool_env, fb_bin_dir);
+        }
+    }
+    if ((effective_run_builds or request != null) and resolved_weight == null) {
+        if (try zig_preflight.fallbackBinDirHasZig(allocator, ctx.cli_env.buildPath(), fb_bin_dir)) {
+            if (fb_bin_dir) |b| {
+                augmented_build_path = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ b, ctx.cli_env.buildPath() });
+                effective_tool_env.path_override = augmented_build_path.?;
+            }
+        }
+    }
+
     const provided_backends = try m.providedBackendsAlloc(allocator);
     defer {
         for (provided_backends) |pb| allocator.free(pb);
@@ -807,17 +967,45 @@ fn runInstallWithGen(
             .expected_fingerprint = expected_fingerprint,
             .expected_section_key = expected_section_key,
             .sort_lists = sort_lists,
-            .tool_env = ctx.cli_env.toolEnv(),
+            .tool_env = effective_tool_env,
             .home_env = ctx.cli_env.homeEnv(),
-            .build_path = ctx.cli_env.buildPath(),
+            .build_path = augmented_build_path orelse ctx.cli_env.buildPath(),
             .legacy_v1 = lock_policy.legacy_v1,
         },
     );
+
+    if (ctx.global_dir) |gdir| {
+        if (mode != .lock and request == null and opts.weight_name == null and !no_build) {
+            var total_linked: usize = 0;
+            if (filter_names.items.len > 0) {
+                for (filter_names.items) |fname| {
+                    if (m.findDepConst(fname)) |dep| {
+                        if (!dep.matchesEndpoint(triple.backend)) continue;
+                        const sres = try bin_links.syncInstalledGlobalDepBins(allocator, io, ctx.cli_env.homeEnv(), gdir, dep.kind, dep.name);
+                        total_linked += sres.linked;
+                    }
+                }
+            } else {
+                for (m.deps.items) |*dep| {
+                    if (!dep.matchesEndpoint(triple.backend)) continue;
+                    const sres = try bin_links.syncInstalledGlobalDepBins(allocator, io, ctx.cli_env.homeEnv(), gdir, dep.kind, dep.name);
+                    total_linked += sres.linked;
+                }
+            }
+            if (total_linked > 0) {
+                try bin_links.ensureBinDirOnPath(allocator, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath(), opts.no_modify_path);
+            }
+        }
+    }
 
     if (preloaded_proposed orelse inline_proposed) |proposed| {
         try fetcher.checkpoint("crash:before-manifest");
         try fetcher.checkpoint("enospc:manifest-write");
         try gen.writeManifest(proposed);
+    }
+
+    if (ctx.auto_global and (mode == .install or mode == .resolve_add)) {
+        std.debug.print("qpk: no project here: installed for your user\n", .{});
     }
 
     if (frozen or offline) {
@@ -3401,9 +3589,12 @@ fn cmdHelp(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    _ = ctx;
     _ = parsed;
-    std.debug.print("qpk {s} (quickpack for Quicksilver)\n", .{version.VERSION});
+    std.debug.print("qpk {s} ({s}) (quickpack for Quicksilver)\n", .{
+        version.VERSION,
+        manifest.defaultHostRev(),
+    });
+    try bin_links.warnIfDualInstall(ctx.gpa, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath());
 }
 
 fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -3622,7 +3813,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .init => cmdInit,
         .add => cmdAdd,
         .remove => cmdRemove,
-        .uninstall => cmdUninstallWeight,
+        .uninstall => cmdUninstall,
         .approve => cmdApprove,
         .lock => cmdLock,
         .install => cmdInstall,
@@ -3651,26 +3842,69 @@ fn handlerFor(id: cli_args.CommandId) Handler {
     };
 }
 
+fn depRequiresZigPreflight(dep: *const manifest.DepSpec) bool {
+    if (dep.build_cmd) |*bc| {
+        if (bc.usesZig()) return true;
+    }
+    // For first-party Quicksilver packages whose `build:` lives inside the remote repo
+    // manifest, match strictly on exact `(source == .github, repo, subdir)` — never on
+    // arbitrary dependency names or third-party sources.
+    if (dep.source == .github) {
+        if (dep.repo) |r| {
+            if (dep.subdir) |sd| {
+                for (short_names.TABLE) |se| {
+                    if (se.requires_zig and std.mem.eql(u8, r, manifest_schema.QUICKSILVER_GITHUB_SLUG) and std.mem.eql(u8, sd, se.subdir)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn enterGlobalProjectIfRequested(
     ctx: *Ctx,
     parsed: *cli_args.Parsed,
     rewritten_specs: *std.ArrayListUnmanaged([]u8),
 ) !?[]u8 {
     if (parsed.spec.id == .skill_install) return null;
-    if (!parsed.has("--global")) return null;
 
     const gpa = ctx.gpa;
-    // Resolve any relative local path specs against the caller's original CWD BEFORE chdir.
+    const explicit_global = parsed.has("--global");
+    const explicit_local = parsed.has("--local");
+    var auto_global = false;
+
+    if (!explicit_global and !explicit_local) {
+        const eligible = switch (parsed.spec.id) {
+            .add => true,
+            .install => parsed.positionals.items.len > 0 and
+                !parsed.has("--frozen") and
+                !parsed.has("--offline") and
+                parsed.get("--weight") == null,
+            .remove, .uninstall => parsed.positionals.items.len > 0 and
+                parsed.get("--weight") == null,
+            else => false,
+        };
+        if (eligible) {
+            const local_manifest = try fsopen.statOptional(gpa, fsopen.CWD, manifest.MANIFEST_FILE, .{
+                .source = .project,
+                .max_bytes = 0,
+            }, .file);
+            if (local_manifest == null) {
+                auto_global = true;
+            }
+        }
+    }
+
+    if (!explicit_global and !auto_global) return null;
+
+    // Resolve any relative local path specs (`path:`, `file:`, `./`, `../`) against the
+    // caller's original CWD BEFORE chdir into the user-global project directory.
     if (parsed.spec.id == .add or parsed.spec.id == .install) {
         for (parsed.positionals.items) |*pos| {
             const spec = pos.*;
-            const has_path_prefix = std.mem.startsWith(u8, spec, "path:");
-            const rest = if (has_path_prefix)
-                spec["path:".len..]
-            else if (std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../"))
-                spec
-            else
-                continue;
+            const rest = manifest.localSpec(spec) orelse continue;
             if (rest.len == 0 or rest[0] == '/') continue;
             const split_idx = std.mem.indexOf(u8, rest, "//");
             const path_part = if (split_idx) |idx| rest[0..idx] else rest;
@@ -3679,20 +3913,18 @@ fn enterGlobalProjectIfRequested(
             defer gpa.free(cwd_abs);
             const abs_path = try std.fs.path.resolve(gpa, &.{ cwd_abs, path_part });
             defer gpa.free(abs_path);
-            const abs_spec = if (has_path_prefix)
-                try std.fmt.allocPrint(gpa, "path:{s}{s}", .{ abs_path, subdir_suffix })
-            else
-                try std.fmt.allocPrint(gpa, "{s}{s}", .{ abs_path, subdir_suffix });
+            const abs_spec = try std.fmt.allocPrint(gpa, "path:{s}{s}", .{ abs_path, subdir_suffix });
             errdefer gpa.free(abs_spec);
             try rewritten_specs.append(gpa, abs_spec);
             pos.* = abs_spec;
         }
     }
 
-    // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when adding or installing inline specs.
+    // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when adding or installing inline specs
+    // or known first-party short names.
     const auto_init = parsed.spec.id == .add or (parsed.spec.id == .install and blk_in: {
         for (parsed.positionals.items) |pos| {
-            if (manifest.looksLikeShorthandSpec(pos)) break :blk_in true;
+            if (manifest.looksLikeShorthandSpec(pos) or short_names.lookup(pos) != null) break :blk_in true;
         }
         break :blk_in false;
     });
@@ -3700,7 +3932,22 @@ fn enterGlobalProjectIfRequested(
     errdefer gpa.free(gdir);
 
     try fsopen.changeDirPath(gpa, gdir);
+
+    // If `qpk install <unknown>` ran outside a project (or with `-g`) before any global
+    // manifest exists, list available short names instead of failing with a cryptic ManifestNotFound.
+    if (parsed.spec.id == .install and !auto_init and parsed.positionals.items.len > 0) {
+        const has_global_manifest = try fsopen.statOptional(gpa, fsopen.CWD, manifest.MANIFEST_FILE, .{
+            .source = .project,
+            .max_bytes = 0,
+        }, .file);
+        if (has_global_manifest == null) {
+            short_names.printUnknownShortName(parsed.positionals.items[0]);
+            return error.UnknownDependency;
+        }
+    }
+
     ctx.global_dir = gdir;
+    ctx.auto_global = auto_global;
     return gdir;
 }
 

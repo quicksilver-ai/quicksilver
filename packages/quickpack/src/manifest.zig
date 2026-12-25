@@ -24,7 +24,7 @@ pub const LOCK_MAX_VERSION: i64 = 5;
 pub const MANIFEST_ROOT_KEYS = [_][]const u8{
     "schema",    "package",     "name",     "version",        "description",
     "license",   "publish",     "licenses", "license_policy",
-    "endpoints", "entrypoints", "scripts",
+    "endpoints", "entrypoints", "bin",      "scripts",
 } ++ DepKind.SECTION_KEYS ++ [_][]const u8{"dependencies"};
 pub const PACKAGE_KEYS = [_][]const u8{
     "name", "version", "description", "license", "publish", "kind", "header", "language", "cli",
@@ -305,7 +305,7 @@ pub fn applyExplicitSelectors(
     }
 }
 
-fn localSpec(s: []const u8) ?[]const u8 {
+pub fn localSpec(s: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, s, "path:")) return s[5..];
     if (std.mem.startsWith(u8, s, "file:///")) return s[7..];
     if (std.mem.startsWith(u8, s, "file:") and !std.mem.startsWith(u8, s, "file://")) return s[5..];
@@ -510,6 +510,20 @@ pub const BuildCommand = union(enum) {
         }
     }
 
+    pub fn usesZig(self: *const BuildCommand) bool {
+        switch (self.*) {
+            .shell => |s| {
+                const trimmed = std.mem.trim(u8, s, " \t\r\n");
+                return std.mem.eql(u8, trimmed, "zig") or
+                    std.mem.startsWith(u8, trimmed, "zig ") or
+                    std.mem.indexOf(u8, trimmed, " zig ") != null or
+                    std.mem.indexOf(u8, trimmed, "&& zig ") != null or
+                    std.mem.indexOf(u8, trimmed, "; zig ") != null;
+            },
+            .exec => |args| return args.len > 0 and std.mem.eql(u8, args[0], "zig"),
+        }
+    }
+
     pub fn hashTagged(self: *const BuildCommand, h: *std.crypto.hash.sha2.Sha256, tag: []const u8) void {
         switch (self.*) {
             .shell => |s| hashTaggedBytes(h, tag, s),
@@ -538,6 +552,15 @@ pub const BuildSpec = union(enum) {
     };
 
     pub const OS_KEYS = [_][]const u8{ "macos", "linux", "default" };
+
+    pub fn usesZig(self: *const BuildSpec) bool {
+        return switch (self.*) {
+            .direct => |*c| c.usesZig(),
+            .by_os => |*m| (if (m.macos) |*c| c.usesZig() else false) or
+                (if (m.linux) |*c| c.usesZig() else false) or
+                (if (m.default) |*c| c.usesZig() else false),
+        };
+    }
 
     pub fn fromShellAlloc(a: Allocator, cmd: []const u8) Allocator.Error!BuildSpec {
         return .{ .direct = .{ .shell = try a.dupe(u8, cmd) } };
@@ -1424,6 +1447,7 @@ pub const Manifest = struct {
     license_policy: ?license.LicensePolicy = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     entrypoints: EntrypointMap = .empty,
+    bin: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     scripts: std.ArrayListUnmanaged(ScriptEntry) = .empty,
     build_script: ?BuildSpec = null,
     deps: std.ArrayListUnmanaged(DepSpec) = .empty,
@@ -1449,6 +1473,14 @@ pub const Manifest = struct {
         for (self.endpoints.items) |ep| a.free(ep);
         self.endpoints.deinit(a);
         deinitEntrypointMap(&self.entrypoints, a);
+        {
+            var bin_it = self.bin.iterator();
+            while (bin_it.next()) |kv| {
+                a.free(kv.key_ptr.*);
+                a.free(kv.value_ptr.*);
+            }
+            self.bin.deinit(a);
+        }
         for (self.scripts.items) |*s| s.deinit(a);
         self.scripts.deinit(a);
         if (self.build_script) |*bs| bs.deinit(a);
@@ -1646,6 +1678,22 @@ pub const Manifest = struct {
             try parseEntrypointsMap(allocator, ep_map, &m.entrypoints);
         }
 
+        if (root_map.getOptionalMap("bin", null) catch return error.InvalidManifest) |bin_map| {
+            var bit = bin_map.entries.iterator();
+            while (bit.next()) |kv| {
+                const cmd_name = kv.key_ptr.*;
+                if (!isSafeName(cmd_name)) return error.InvalidManifest;
+                if (m.bin.contains(cmd_name)) return error.InvalidManifest;
+                const rel_path = kv.value_ptr.asString(cmd_name, null) catch return error.InvalidManifest;
+                if (!isSafeRelPath(rel_path)) return error.InvalidManifest;
+                const k_dup = try allocator.dupe(u8, cmd_name);
+                errdefer allocator.free(k_dup);
+                const v_dup = try allocator.dupe(u8, rel_path);
+                errdefer allocator.free(v_dup);
+                try m.bin.put(allocator, k_dup, v_dup);
+            }
+        }
+
         if (root_map.getOptionalMap("scripts", null) catch return error.InvalidManifest) |sc| {
             var it = sc.entries.iterator();
             while (it.next()) |kv| {
@@ -1745,6 +1793,30 @@ pub const Manifest = struct {
         if (self.entrypoints.count() > 0) {
             try w.writeAll("\nentrypoints:\n");
             try writeSortedEntrypoints(w, allocator, &self.entrypoints, "");
+        }
+
+        if (self.bin.count() > 0) {
+            const bin_keys = try allocator.alloc([]const u8, self.bin.count());
+            defer allocator.free(bin_keys);
+            var bi: usize = 0;
+            var bit = self.bin.iterator();
+            while (bit.next()) |kv| : (bi += 1) {
+                bin_keys[bi] = kv.key_ptr.*;
+            }
+            std.mem.sort([]const u8, bin_keys, {}, struct {
+                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lessThan);
+            try w.writeAll("\nbin:\n");
+            for (bin_keys) |cmd_name| {
+                const rel_path = self.bin.get(cmd_name).?;
+                try w.writeAll("  ");
+                try qsyaml.writeScalar(w, cmd_name);
+                try w.writeAll(": ");
+                try qsyaml.writeScalar(w, rel_path);
+                try w.writeByte('\n');
+            }
         }
 
         if (self.scripts.items.len > 0 or self.build_script != null) {
@@ -2300,10 +2372,15 @@ fn applyShorthandRef(a: Allocator, dep: *DepSpec, ref_opt: ?[]const u8, default_
     }
 }
 
+/// Host repository commit baked into this `qpk` binary at build time.
+pub fn defaultHostRev() []const u8 {
+    return qpk_build_opts.host_metal_backend_rev;
+}
+
 /// Default git revision for `backend:metal` shorthand: derived at build time from the
 /// host checkout (never a hand-maintained commit pin).
 pub fn defaultMetalBackendRev() []const u8 {
-    return qpk_build_opts.host_metal_backend_rev;
+    return defaultHostRev();
 }
 
 fn isBackendFilesSection(section: []const u8) bool {

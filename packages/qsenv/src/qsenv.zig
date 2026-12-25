@@ -146,6 +146,13 @@ pub const VarId = enum(usize) {
 
     // ── libquicksilver opt-in int8 quantized_matmul (#1501) ──────────────────
     mlx_enable_int8_qmm = 29,
+
+    // ── qpk user command bin directory & PATH setup (#1550) ──────────────────
+    qpk_install_dir = 30,
+    qpk_no_modify_path = 31,
+    shell = 32,
+    zdotdir = 33,
+    xdg_config_home = 34,
 };
 
 pub const VarSpec = struct {
@@ -500,6 +507,59 @@ pub const TABLE = [_]VarSpec{
         .consumer = "src/mlx_compat/mlx.zig (effectiveEnableInt8Qmm)",
         .doc = "Enable opt-in int8-activation NAX affine `quantized_matmul` (`qmm_int_nax`, matching Stock MLX `MLX_ENABLE_INT8_QMM`; `1` = enabled, `0` = disabled, default `0`). Runtime `qs_mlx_set_enable_int8_qmm` overrides take precedence (#1501).",
     },
+    .{
+        .id = .qpk_install_dir,
+        .name = "QPK_INSTALL_DIR",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "non-empty path",
+        .consumer = "packages/quickpack/src/home_env.zig + bin_links.zig",
+        .doc = "Override the user command bin directory where `qpk` links package `bin:` commands and checks for dual installs; unset or empty resolves to `$HOME/.local/bin` (shared with `scripts/install-qpk.sh`).",
+    },
+    .{
+        .id = .qpk_no_modify_path,
+        .name = "QPK_NO_MODIFY_PATH",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "non-empty flag (any value other than `0`, `false`, `no` disables shell profile edits)",
+        .consumer = "packages/quickpack/src/bin_links.zig + scripts/install-qpk.sh",
+        .doc = "Opt out of automatic shell profile PATH updates when `qpk` or `install-qpk.sh` installs commands into `~/.local/bin` (#1550).",
+    },
+    .{
+        .id = .shell,
+        .name = "SHELL",
+        .kind = .path,
+        .os_standard = true,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "non-empty path",
+        .consumer = "packages/quickpack/src/bin_links.zig",
+        .doc = "User login shell path used by `qpk` when selecting which shell start file to update for `~/.local/bin` (#1550).",
+    },
+    .{
+        .id = .zdotdir,
+        .name = "ZDOTDIR",
+        .kind = .path,
+        .os_standard = true,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "non-empty path",
+        .consumer = "packages/quickpack/src/bin_links.zig",
+        .doc = "Optional zsh startup directory (`$ZDOTDIR/.zshenv`) honored by `qpk` when adding `~/.local/bin` to PATH (#1550).",
+    },
+    .{
+        .id = .xdg_config_home,
+        .name = "XDG_CONFIG_HOME",
+        .kind = .path,
+        .os_standard = true,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "non-empty path",
+        .consumer = "packages/quickpack/src/bin_links.zig",
+        .doc = "Optional XDG config directory (`$XDG_CONFIG_HOME/fish/conf.d/qpk.fish`) honored by `qpk` when adding `~/.local/bin` to fish PATH (#1550).",
+    },
 };
 
 comptime {
@@ -682,6 +742,11 @@ pub const Config = struct {
     kv_exact: bool = defaultValue(.kv_exact),
     capacity_spin_us: u64 = defaultValue(.capacity_spin_us),
     mlx_enable_int8_qmm: bool = defaultValue(.mlx_enable_int8_qmm),
+    qpk_install_dir: ?[]const u8 = defaultValue(.qpk_install_dir),
+    qpk_no_modify_path: ?[]const u8 = defaultValue(.qpk_no_modify_path),
+    shell: ?[]const u8 = defaultValue(.shell),
+    zdotdir: ?[]const u8 = defaultValue(.zdotdir),
+    xdg_config_home: ?[]const u8 = defaultValue(.xdg_config_home),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -794,6 +859,11 @@ pub const Config = struct {
             .kv_exact => cfg.kv_exact = parsed,
             .capacity_spin_us => cfg.capacity_spin_us = parsed,
             .mlx_enable_int8_qmm => cfg.mlx_enable_int8_qmm = parsed,
+            .qpk_install_dir => cfg.qpk_install_dir = parsed,
+            .qpk_no_modify_path => cfg.qpk_no_modify_path = parsed,
+            .shell => cfg.shell = parsed,
+            .zdotdir => cfg.zdotdir = parsed,
+            .xdg_config_home => cfg.xdg_config_home = parsed,
         }
     }
 
@@ -831,6 +901,11 @@ pub const Config = struct {
             .kv_exact => self.kv_exact,
             .capacity_spin_us => self.capacity_spin_us,
             .mlx_enable_int8_qmm => self.mlx_enable_int8_qmm,
+            .qpk_install_dir => self.qpk_install_dir,
+            .qpk_no_modify_path => self.qpk_no_modify_path,
+            .shell => self.shell,
+            .zdotdir => self.zdotdir,
+            .xdg_config_home => self.xdg_config_home,
         };
     }
 
@@ -869,6 +944,11 @@ pub const Config = struct {
             .kv_exact => next.kv_exact = val,
             .capacity_spin_us => next.capacity_spin_us = val,
             .mlx_enable_int8_qmm => next.mlx_enable_int8_qmm = val,
+            .qpk_install_dir => next.qpk_install_dir = val,
+            .qpk_no_modify_path => next.qpk_no_modify_path = val,
+            .shell => next.shell = val,
+            .zdotdir => next.zdotdir = val,
+            .xdg_config_home => next.xdg_config_home = val,
         }
         return next;
     }

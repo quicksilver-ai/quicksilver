@@ -1092,6 +1092,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed home anchor",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "openBinDir" },
+                .name = "typed",
+                .count = 1,
+                .reason = "single-owner QPK_INSTALL_DIR / ~/.local/bin directory anchor for user command symlinks (#1550)",
+                .remover = "none: audited typed bin anchor",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "writeFileDurable" },
                 .name = "typed",
                 .count = 1,

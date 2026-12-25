@@ -95,6 +95,23 @@ pub fn lockInstallPath(a: Allocator, kind: manifest.DepKind, name: []const u8) A
     return std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ manifest.STORE_DIR, kind.sectionPrefix(), name });
 }
 
+/// Absolute or project-relative store directory path (`<project_root>/.quickpack`).
+pub fn storeRootPath(a: Allocator, project_root: []const u8) Allocator.Error![]u8 {
+    const clean = std.mem.trimEnd(u8, project_root, "/");
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ clean, manifest.STORE_DIR });
+}
+
+/// Absolute or project-relative installed package path (`<project_root>/.quickpack/<kind>/<name>`).
+pub fn packagePathInProject(
+    a: Allocator,
+    project_root: []const u8,
+    kind: manifest.DepKind,
+    name: []const u8,
+) Allocator.Error![]u8 {
+    const clean = std.mem.trimEnd(u8, project_root, "/");
+    return std.fmt.allocPrint(a, "{s}/{s}/{s}/{s}", .{ clean, manifest.STORE_DIR, kind.sectionPrefix(), name });
+}
+
 /// Filesystem path for writers, pruners and builds under the writer lock.
 pub fn packagePath(a: Allocator, root: []const u8, kind: manifest.DepKind, name: []const u8) Allocator.Error![]u8 {
     return std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ root, kind.sectionPrefix(), name });
@@ -461,4 +478,26 @@ fn projectPath(a: Allocator, project: []const u8, tail: []const u8) Allocator.Er
     const p = std.mem.trimEnd(u8, project, "/");
     if (p.len == 0 or std.mem.eql(u8, p, ".")) return a.dupe(u8, tail);
     return std.fmt.allocPrint(a, "{s}/{s}", .{ p, tail });
+}
+
+test "error-path: storeRootPath, packagePathInProject" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const sr = try storeRootPath(a, "/tmp/proj/");
+    defer a.free(sr);
+    try std.testing.expectEqualStrings("/tmp/proj/.quickpack", sr);
+
+    const pp = try packagePathInProject(a, "/tmp/proj/", .lib, "quickserve");
+    defer a.free(pp);
+    try std.testing.expectEqualStrings("/tmp/proj/.quickpack/libs/quickserve", pp);
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator) !void {
+            const p1 = try storeRootPath(alloc, "/tmp/proj");
+            alloc.free(p1);
+            const p2 = try packagePathInProject(alloc, "/tmp/proj", .lib, "quickserve");
+            alloc.free(p2);
+        }
+    }.body, .{});
+    try std.testing.expect(runs >= 2);
 }

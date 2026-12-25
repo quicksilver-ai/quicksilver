@@ -130,6 +130,7 @@ const INSTALL_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--offline", .value = .none },
     .{ .name = "--allow-builds", .value = .none },
     .{ .name = "--no-build", .value = .none },
+    .{ .name = "--no-modify-path", .value = .none },
     .{ .name = "--local", .value = .none },
     .{ .name = "--rebuild", .value = .none },
 };
@@ -296,6 +297,7 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--build", .value = .required, .value_hint = "<cmd>" },
             .{ .name = "--endpoint", .value = .required, .value_hint = "<ep>" },
             .{ .name = "--no-install", .value = .none },
+            .{ .name = "--no-modify-path", .value = .none },
             .{ .name = "--local", .value = .none },
         }),
         .conflicts = &.{.{ "--local", "--global" }},
@@ -315,7 +317,8 @@ pub const COMMANDS = [_]Spec{
         .id = .uninstall,
         .name = "uninstall",
         .flags = &REMOVE_FLAGS,
-        .summary = "Uninstall an installed weight pack (--weight <name>) without editing quickpack.yaml",
+        .positionals = .{ .names = &.{"[name]"}, .min = 0, .max = 1 },
+        .summary = "Uninstall a package (`qpk uninstall <name>`) or weight pack (`--weight <name>`)",
     },
     .{
         .id = .approve,

@@ -81,6 +81,7 @@ pub const Purpose = enum {
     build_dep,
     build_dep_argv,
     zig_build_runtime,
+    zig_version,
     runner_script,
     runner_argv,
 };
@@ -244,6 +245,13 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .inherit_stdio = true,
         .stdout_mode = .discard,
         .deadline_ms = null,
+    },
+    .zig_version = .{
+        .tool = "zig",
+        .env_policy = .minimal,
+        .uses_hf_secret = false,
+        .stdout_mode = .{ .bytes = 256 },
+        .deadline_ms = 10_000,
     },
     // The rows that take a caller-built env map (`Args.script_env`), because `qpk run` / `qpk build`
     // pass the user's environment plus qpk's exports. `runner.zig` is the sole caller.
@@ -1688,6 +1696,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             const cmd = args.build_cmd orelse return Error.IoFailed;
             try argv.appendSlice(allocator, &.{ "-c", cmd });
         },
+        .zig_version => try argv.append(allocator, "version"),
         .zig_build_runtime, .build_dep_argv, .runner_argv => {
             const tail = if (purpose == .zig_build_runtime) args.zig_args else args.build_argv[1..];
             if (purpose == .zig_build_runtime and tail.len == 0) return Error.IoFailed;

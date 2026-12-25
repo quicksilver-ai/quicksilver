@@ -19,14 +19,18 @@ const std = @import("std");
 /// - Otherwise runs `git -C <pkg_dir> rev-parse HEAD` as an uncached (`has_side_effects = true`)
 ///   build step so `git commit` / `git rebase` never leave a stale cached revision, falling back
 ///   to `"main"` when built from a non-git source archive.
+const quickpack_zon = @import("build.zig.zon");
+
 fn createHostRevModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
+    const req_zig = quickpack_zon.minimum_zig_version;
     if (b.option([]const u8, "host-rev", "Override default git revision for backend:metal shorthand")) |explicit| {
         const opts = b.addOptions();
         opts.addOption([]const u8, "host_metal_backend_rev", explicit);
+        opts.addOption([]const u8, "required_zig_version", req_zig);
         return opts.createModule();
     }
     const gen = b.addSystemCommand(&.{
@@ -45,7 +49,7 @@ fn createHostRevModule(
         \\  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
         \\  *) rev=main ;;
         \\esac
-        \\printf 'pub const host_metal_backend_rev: []const u8 = "%s";\n' "$rev" > "$2"
+        \\printf 'pub const host_metal_backend_rev: []const u8 = "%s";\npub const required_zig_version: []const u8 = "%s";\n' "$rev" "$3" > "$2"
         ,
         "qpk-host-rev",
     });
@@ -53,6 +57,7 @@ fn createHostRevModule(
     gen.has_side_effects = true;
     gen.addDirectoryArg(b.path("."));
     const out_file = gen.addOutputFileArg("qpk_host_rev.zig");
+    gen.addArg(req_zig);
     return b.createModule(.{
         .root_source_file = out_file,
         .target = target,
