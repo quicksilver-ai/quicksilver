@@ -17,8 +17,12 @@ const lifecycle = @import("qslifecycle");
 const abi = @import("engine_abi.zig");
 const mv = @import("model_vtable.zig");
 const sampler = @import("sampler.zig");
+const ModelSlot = @import("model_slot.zig").ModelSlot;
 
 const Allocator = std.mem.Allocator;
+
+/// Held from an open until the end of its close.
+var g_model_slot: ModelSlot = .{};
 
 pub const io = std.Io.Threaded.global_single_threaded.io();
 pub const max_draft_cap: usize = 64;
@@ -571,7 +575,25 @@ pub const EngineRuntime = struct {
         return abi.Verdict.ok;
     }
 
+    /// Refused while another model of this engine library is open (#1627).
     pub fn openWithVtable(
+        gpa: Allocator,
+        vtable: mv.QsModelVtable,
+        o: *const abi.Open,
+        out_info: *abi.Info,
+        out_verdict: *abi.Verdict,
+    ) ?*EngineRuntime {
+        if (!g_model_slot.claim()) {
+            out_verdict.* = abi.Verdict.refuse(.failed, ModelSlot.refusal);
+            return null;
+        }
+        return openInSlot(gpa, vtable, o, out_info, out_verdict) orelse {
+            g_model_slot.release();
+            return null;
+        };
+    }
+
+    fn openInSlot(
         gpa: Allocator,
         vtable: mv.QsModelVtable,
         o: *const abi.Open,
@@ -817,6 +839,7 @@ pub const EngineRuntime = struct {
         self.inbox.deinit();
         if (self.eos_owned.len > 0) self.gpa.free(self.eos_owned);
         self.gpa.destroy(self);
+        g_model_slot.release();
     }
 
     pub fn submit(self: *EngineRuntime, id: u64, r: *const abi.Request, sink: abi.Sink) abi.Verdict {
@@ -1601,6 +1624,7 @@ const EngineHandles = struct {
         rt.inbox.deinit();
         if (rt.eos_owned.len > 0) rt.gpa.free(rt.eos_owned);
         rt.gpa.destroy(rt);
+        g_model_slot.release();
     }
 };
 

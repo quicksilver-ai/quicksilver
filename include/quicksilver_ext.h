@@ -3,6 +3,8 @@
 // Note: optional `mlx_*` drop-in exports preserve upstream `mlx-c` error-handler semantics
 // (`mlx_set_error_handler`) and do not populate `qs_ext_last_error()`. All `qs_*` exports
 // (including `qs_mlx_*`) clear `qs_ext_last_error()` on entry and populate it on failure.
+// The `mlx_*` calls are not a model open and are not limited to one caller (#1627). As in stock MLX, all callers in a
+// process share one runtime, with its memory limits, default device, error handler and compile switches.
 #ifndef QUICKSILVER_EXT_H
 #define QUICKSILVER_EXT_H
 

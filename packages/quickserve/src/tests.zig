@@ -2062,31 +2062,31 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
         try std.testing.expect(res_tk == .err);
         try std.testing.expectEqual(std.http.Status.bad_request, res_tk.err.status);
     }
+}
 
-    // 8. context_window == 0 enforces MAX_UNBOUNDED_TOKENS on HTTP /v1/completions
-    {
-        var fake0: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal, .context_window = 0, .vocab_size = 512 };
-        const prev = g_fake_state;
-        g_fake_state = &fake0;
-        defer g_fake_state = prev;
+test "http: context_window == 0 enforces MAX_UNBOUNDED_TOKENS on /v1/completions" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal, .context_window = 0, .vocab_size = 512 };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
 
-        var host0 = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "ctx0-model" }, 1700000000, null);
-        defer host0.close();
-        var tok0 = makeMockTokenizerFor(&fake0);
-        defer tok0.deinit();
-        var srv0 = try qs.HttpServer.bind(gpa, io, &host0, &tok0, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
-        const port0 = srv0.boundPort();
-        const t0 = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv0});
-        defer {
-            srv0.stop();
-            t0.join();
-            srv0.deinit();
-        }
-        var r_big = try sendRawHttp(gpa, io, port0, "POST", "/v1/completions", "{\"model\":\"ctx0-model\",\"prompt\":\"a\",\"max_tokens\":2000000}", null);
-        defer r_big.deinit(gpa);
-        try std.testing.expectEqual(@as(u16, 400), r_big.status);
-        try std.testing.expect(std.mem.indexOf(u8, r_big.body, "context_length_exceeded") != null);
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "ctx0-model" }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
+    const port = srv.boundPort();
+    const t = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        t.join();
+        srv.deinit();
     }
+    var r_big = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"ctx0-model\",\"prompt\":\"a\",\"max_tokens\":2000000}", null);
+    defer r_big.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 400), r_big.status);
+    try std.testing.expect(std.mem.indexOf(u8, r_big.body, "context_length_exceeded") != null);
 }
 
 test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-streaming stop/overflow/fail, 501 unavailable)" {
@@ -5220,9 +5220,36 @@ test "#1028: EngineHost.openDynamic narrows qs_ext_set_memory_budget BEFORE tabl
     }, 0, &v);
     try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), get_seen());
     try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), get_cur());
+
+    // 3. A second model is refused before the setter or the engine's open is called, from the same
+    //    library and from another engine, so the first one keeps its budget (#1627).
+    const second: qs.engine_host.OpenConfig = .{ .model_dir = model_dir, .memory_budget = 32 * 1024 * 1024 };
+    for (0..2) |other_engine| {
+        v = .{};
+        const res2 = if (other_engine == 0)
+            qs.EngineHost.openDynamic(gpa, lib_path, second, 0, &v)
+        else
+            qs.EngineHost.open(gpa, &fake_engine_table, second, 0, &v);
+        if (res2) |h| {
+            var opened = h;
+            opened.close();
+            return error.SecondModelOpened;
+        } else |err| try std.testing.expectEqual(error.ModelAlreadyOpen, err);
+        try std.testing.expectEqualStrings("this process already runs a model; start another process for the second one", v.whySlice());
+    }
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), get_seen());
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), get_cur());
+    try std.testing.expectEqual(@as(u64, 3), get_calls());
+
     host.close();
     try std.testing.expectEqual(@as(u64, 0), get_cur());
     try std.testing.expectEqual(@as(u64, 4), get_calls());
+
+    // 4. After the close the next model opens, with its own budget.
+    host = try qs.EngineHost.openDynamic(gpa, lib_path, second, 0, &v);
+    try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), get_seen());
+    host.close();
+    try std.testing.expectEqual(@as(u64, 0), get_cur());
 }
 
 test "recipes.resolveProjectBackend: LegacyLockfile diagnostic names quickpack.lock" {

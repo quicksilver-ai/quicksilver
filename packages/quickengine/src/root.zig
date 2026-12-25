@@ -14,6 +14,7 @@ pub const model_vtable = @import("model_vtable.zig");
 pub const sampler = @import("sampler.zig");
 pub const runtime = @import("runtime.zig");
 pub const options_schema = @import("options_schema.zig");
+pub const ModelSlot = @import("model_slot.zig").ModelSlot;
 
 // Core ABI v2 re-exports
 pub const version = engine_abi.version;
