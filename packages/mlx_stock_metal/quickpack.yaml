@@ -7,10 +7,6 @@ package:
   language: zig
   description: "Verbatim Stock MLX 0.33.0 Metal headers and JIT preamble (MIT, see NOTICE) and Zig wrapper (Apache-2.0) pinned by per-file .sha256 sidecars"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 endpoints:
   - metal
 

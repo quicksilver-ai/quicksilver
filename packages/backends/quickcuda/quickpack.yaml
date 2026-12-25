@@ -6,14 +6,7 @@ package:
   license: Apache-2.0
   description: "NVIDIA CUDA Driver API / NVRTC / CUgraph GPU Backend Extension for Quicksilver"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 entrypoints:
-  default:
-    library: zig-out/lib/libquickcuda{ext}
-    symbol: qs_backend_plugin_init_v3
   cuda:
     library: zig-out/lib/libquickcuda{ext}
     symbol: qs_backend_plugin_init_v3

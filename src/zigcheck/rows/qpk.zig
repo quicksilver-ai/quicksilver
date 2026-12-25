@@ -36,7 +36,6 @@ pub const rows = [_]Row{
                 .clone_target_ident = "stage_dir",
                 .excluded_sites = &.{
                     .{ .path = "packages/quickpack/src/tools.zig" },
-                    .{ .path = "packages/quickpack/src/runtime.zig" },
                 },
             },
         },
@@ -298,27 +297,6 @@ pub const rows = [_]Row{
                 .reason = "sets QUICKPACK_ROOT env var and formats user diagnostic hint",
                 .remover = "none: runner env and display",
             },
-            .{
-                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "preflightUseDestinations" },
-                .name = "STORE_DIR",
-                .count = 1,
-                .reason = "formats .quickpack/runtime diagnostic when preflight refuses pin destination",
-                .remover = "none: runtime pin preflight display",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "resolve" },
-                .name = "STORE_DIR",
-                .count = 1,
-                .reason = "formats store_path display string alongside Store.openOptional",
-                .remover = "none: runtime resolution display string",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "useVersion" },
-                .name = "STORE_DIR",
-                .count = 1,
-                .reason = "formats .quickpack/runtime diagnostic when Generation.setPin fails",
-                .remover = "none: runtime pin error display",
-            },
         },
         .include_tests = false,
         .rule = .{
@@ -342,7 +320,7 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "quickpackHomeOptional" },
+                .site = .{ .path = "packages/quickpack/src/home_env.zig", .decl = "quickpackHomeOptional" },
                 .name = "{s}/.quickpack",
                 .count = 1,
                 .reason = "formats user global ~/.quickpack home directory path",
@@ -493,7 +471,6 @@ test "QPK-1: untrusted-git subcommand allowlist enforces single commit reader, l
             var rep: zc.Report = .{};
             errdefer rep.deinit(alloc);
             try zc.rules.checkBytes(alloc, "packages/quickpack/src/tools.zig", "pub const Tool = enum { git_untrusted_meta, git_untrusted_fetch };\n", row_slice, NO_ALLOW, &st, &rep);
-            try zc.rules.checkBytes(alloc, "packages/quickpack/src/runtime.zig", "pub fn f(t: anytype) void { t.run(.git_untrusted_meta, .{ .git_args = &.{\"rev-parse\", \"HEAD\"} }); }\n", row_slice, NO_ALLOW, &st, &rep);
             try zc.rules.checkBytes(alloc, "packages/quickpack/src/fetcher.zig", fetcher_src, row_slice, NO_ALLOW, &st, &rep);
             if (extra_path) |ep| {
                 try zc.rules.checkBytes(alloc, ep, extra_src.?, row_slice, NO_ALLOW, &st, &rep);

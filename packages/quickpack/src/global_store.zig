@@ -14,7 +14,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const manifest = @import("manifest.zig");
-const runtime = @import("runtime.zig");
+const home_env_mod = @import("home_env.zig");
 const receipt_mod = @import("receipt.zig");
 const lock_reader = @import("lock_reader.zig");
 const store = @import("store.zig");
@@ -91,8 +91,8 @@ const HomeAnchor = struct {
 };
 
 /// Single-owner audited `.typed` anchor for `$QUICKPACK_HOME` (`0700`).
-fn openHomeDir(a: Allocator, home_env: runtime.HomeEnv) Error!HomeAnchor {
-    const home = runtime.quickpackHome(a, home_env) catch |err| switch (err) {
+fn openHomeDir(a: Allocator, home_env: home_env_mod.HomeEnv) Error!HomeAnchor {
+    const home = home_env_mod.quickpackHome(a, home_env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidHome,
     };
@@ -187,8 +187,8 @@ fn hashTreeFd(a: Allocator, dir_fd: fsopen.Fd) Error![64]u8 {
 }
 
 /// Returns `$QUICKPACK_HOME/store` (caller owns returned slice).
-pub fn storeRootPath(a: Allocator, home_env: runtime.HomeEnv) Error![]u8 {
-    const home = runtime.quickpackHome(a, home_env) catch |err| switch (err) {
+pub fn storeRootPath(a: Allocator, home_env: home_env_mod.HomeEnv) Error![]u8 {
+    const home = home_env_mod.quickpackHome(a, home_env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidHome,
     };
@@ -198,8 +198,8 @@ pub fn storeRootPath(a: Allocator, home_env: runtime.HomeEnv) Error![]u8 {
 }
 
 /// Returns `$QUICKPACK_HOME/global` (caller owns returned slice).
-pub fn globalProjectPath(a: Allocator, home_env: runtime.HomeEnv) Error![]u8 {
-    const home = runtime.quickpackHome(a, home_env) catch |err| switch (err) {
+pub fn globalProjectPath(a: Allocator, home_env: home_env_mod.HomeEnv) Error![]u8 {
+    const home = home_env_mod.quickpackHome(a, home_env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidHome,
     };
@@ -210,7 +210,7 @@ pub fn globalProjectPath(a: Allocator, home_env: runtime.HomeEnv) Error![]u8 {
 
 /// Ensures `$QUICKPACK_HOME` (`0700`) and `$QUICKPACK_HOME/global` (`0700`) exist via `fsopen`
 /// (optionally auto-initializing `quickpack.yaml` if absent) and returns `$QUICKPACK_HOME/global`.
-pub fn ensureGlobalProjectDir(a: Allocator, home_env: runtime.HomeEnv, auto_init_manifest: bool) Error![]u8 {
+pub fn ensureGlobalProjectDir(a: Allocator, home_env: home_env_mod.HomeEnv, auto_init_manifest: bool) Error![]u8 {
     var anchor = try openHomeDir(a, home_env);
     defer anchor.deinit(a);
 
@@ -240,7 +240,7 @@ pub const GlobalStore = struct {
 
     /// Opens `$QUICKPACK_HOME/store/` anchored via `fsopen` (`0700` owner-only) and acquires
     /// `flock(LOCK_SH)` (for installs/clones) or `flock(LOCK_EX)` (for `gc` / `.staging/` sweep).
-    pub fn open(a: Allocator, home_env: runtime.HomeEnv, lock_mode: fsopen.LockMode) Error!GlobalStore {
+    pub fn open(a: Allocator, home_env: home_env_mod.HomeEnv, lock_mode: fsopen.LockMode) Error!GlobalStore {
         var anchor = try openHomeDir(a, home_env);
         defer anchor.deinit(a);
 
@@ -579,7 +579,7 @@ pub const GlobalStore = struct {
 
     /// Opportunistically sweeps orphaned `.staging/` directories ONLY if a non-blocking
     /// `flock(LOCK_EX | LOCK_NB)` succeeds (never while any other install holds `LOCK_SH`).
-    pub fn trySweepStaging(a: Allocator, home_env: runtime.HomeEnv) Error!usize {
+    pub fn trySweepStaging(a: Allocator, home_env: home_env_mod.HomeEnv) Error!usize {
         var anchor = try openHomeDir(a, home_env);
         defer anchor.deinit(a);
         const st_opt = fsopen.statOptional(a, anchor.dir.fd, "store", .{ .source = .walk, .max_bytes = 0 }, .directory) catch |err| return mapFsErr(err);
@@ -600,7 +600,7 @@ pub const GlobalStore = struct {
     /// installers holding `LOCK_SH` are never disrupted).
     pub fn tryRefreshBuiltOnRebuild(
         a: Allocator,
-        home_env: runtime.HomeEnv,
+        home_env: home_env_mod.HomeEnv,
         build_key: *const [64]u8,
         prepared_sha256: *const [64]u8,
         built_tree_fd: fsopen.Fd,
@@ -723,7 +723,7 @@ fn collectKeepKeysFromProjectDir(
 /// - When `remove_all == true`, removes all entries in `src/` and `built/`.
 pub fn gcStore(
     a: Allocator,
-    home_env: runtime.HomeEnv,
+    home_env: home_env_mod.HomeEnv,
     dry_run: bool,
     remove_all: bool,
 ) Error!GcReport {
@@ -781,7 +781,7 @@ pub fn gcStore(
 /// disturbing other cached packages.
 pub fn tryReclaimSrcIfUnreferenced(
     a: Allocator,
-    home_env: runtime.HomeEnv,
+    home_env: home_env_mod.HomeEnv,
     prepared_sha256: *const [64]u8,
 ) Error!ReclaimOutcome {
     if (!isLowerHex64(prepared_sha256)) return error.PathEscape;
@@ -900,7 +900,7 @@ test "global_store: publish, CoW clone, tamper detection, EEXIST winner, and gc"
     defer a.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a, "{s}/qpk-home", .{tmp_abs});
     defer a.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path, .home = null };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path, .home = null };
 
     // Create a sample prepared tree and a sample built tree.
     try tmp.dir.createDirPath(io, "sample_src/sub");
@@ -1043,10 +1043,10 @@ test "error-path: ensureGlobalProjectDir" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
     try std.testing.expectError(error.InvalidHome, ensureGlobalProjectDir(a0, .{ .quickpack_home = "rel" }, true));
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: runtime.HomeEnv) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv) !void {
             const p = try ensureGlobalProjectDir(a, he, true);
             a.free(p);
         }
@@ -1064,10 +1064,10 @@ test "error-path: GlobalStore.open" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
     try std.testing.expectError(error.InvalidHome, GlobalStore.open(a0, .{ .quickpack_home = "rel" }, .shared));
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: runtime.HomeEnv) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv) !void {
             var gs = try GlobalStore.open(a, he, .shared);
             gs.close();
         }
@@ -1085,7 +1085,7 @@ test "error-path: GlobalStore.publishSrc" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
     try tmp.dir.createDirPath(io, "src");
     try tmp.dir.writeFile(io, .{ .sub_path = "src/a.txt", .data = "hi\n" });
     var tmp_dir = try fsopen.openDir(a0, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
@@ -1094,7 +1094,7 @@ test "error-path: GlobalStore.publishSrc" {
     defer src_dir.close();
     const prep_sha = try hashTreeFd(a0, src_dir.fd);
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: runtime.HomeEnv, prep: *const [64]u8, sfd: fsopen.Fd) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv, prep: *const [64]u8, sfd: fsopen.Fd) !void {
             var gs = try GlobalStore.open(a, he, .shared);
             defer gs.close();
             try GlobalStore.publishSrc(&gs, prep, sfd);
@@ -1113,7 +1113,7 @@ test "error-path: GlobalStore.publishBuilt" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
     try tmp.dir.createDirPath(io, "built");
     try tmp.dir.writeFile(io, .{ .sub_path = "built/o.bin", .data = "obj\n" });
     var tmp_dir = try fsopen.openDir(a0, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
@@ -1123,7 +1123,7 @@ test "error-path: GlobalStore.publishBuilt" {
     const bkey: [64]u8 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
     const prep: [64]u8 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*;
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: runtime.HomeEnv, bk: *const [64]u8, pr: *const [64]u8, bfd: fsopen.Fd) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv, bk: *const [64]u8, pr: *const [64]u8, bfd: fsopen.Fd) !void {
             var gs = try GlobalStore.open(a, he, .shared);
             defer gs.close();
             _ = try GlobalStore.publishBuilt(&gs, bk, pr, bfd);
@@ -1142,7 +1142,7 @@ test "error-path: GlobalStore.tryCloneSrc" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
     try tmp.dir.createDirPath(io, "src");
     try tmp.dir.writeFile(io, .{ .sub_path = "src/a.txt", .data = "hi\n" });
     var tmp_dir = try fsopen.openDir(a0, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
@@ -1156,7 +1156,7 @@ test "error-path: GlobalStore.tryCloneSrc" {
         try gs0.publishSrc(&prep_sha, src_dir.fd);
     }
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: runtime.HomeEnv, prep: *const [64]u8, tfd: fsopen.Fd) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv, prep: *const [64]u8, tfd: fsopen.Fd) !void {
             var gs = try GlobalStore.open(a, he, .shared);
             defer gs.close();
             const dname = try fsopen.makeTempDirAt(a, tfd, "c-");
@@ -1180,7 +1180,7 @@ test "error-path: GlobalStore.tryCloneBuilt" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
     try tmp.dir.createDirPath(io, "built");
     try tmp.dir.writeFile(io, .{ .sub_path = "built/o.bin", .data = "obj\n" });
     var tmp_dir = try fsopen.openDir(a0, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
@@ -1195,7 +1195,7 @@ test "error-path: GlobalStore.tryCloneBuilt" {
         _ = try gs0.publishBuilt(&bkey, &prep, bdir.fd);
     }
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: runtime.HomeEnv, bk: *const [64]u8, pr: *const [64]u8, tfd: fsopen.Fd) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv, bk: *const [64]u8, pr: *const [64]u8, tfd: fsopen.Fd) !void {
             var gs = try GlobalStore.open(a, he, .shared);
             defer gs.close();
             const dname = try fsopen.makeTempDirAt(a, tfd, "b-");
@@ -1219,13 +1219,13 @@ test "error-path: GlobalStore.trySweepStaging" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
     {
         var gs0 = try GlobalStore.open(a0, home_env, .shared);
         gs0.close();
     }
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: runtime.HomeEnv) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv) !void {
             _ = try GlobalStore.trySweepStaging(a, he);
         }
     }.runFn, .{home_env});
@@ -1242,10 +1242,10 @@ test "error-path: GlobalStore.hasValidSrc" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
     const absent: [64]u8 = "0000000000000000000000000000000000000000000000000000000000000000".*;
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: runtime.HomeEnv, key: *const [64]u8) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv, key: *const [64]u8) !void {
             var gs = try GlobalStore.open(a, he, .shared);
             defer gs.close();
             _ = try gs.hasValidSrc(key);
@@ -1264,7 +1264,7 @@ test "error-path: GlobalStore.tryRefreshBuiltOnRebuild" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
     try tmp.dir.createDirPath(io, "built");
     try tmp.dir.writeFile(io, .{ .sub_path = "built/o.bin", .data = "obj\n" });
     var tmp_dir = try fsopen.openDir(a0, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
@@ -1278,7 +1278,7 @@ test "error-path: GlobalStore.tryRefreshBuiltOnRebuild" {
         gs0.close();
     }
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: runtime.HomeEnv, bk: *const [64]u8, pr: *const [64]u8, bfd: fsopen.Fd) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv, bk: *const [64]u8, pr: *const [64]u8, bfd: fsopen.Fd) !void {
             try GlobalStore.tryRefreshBuiltOnRebuild(a, he, bk, pr, bfd);
         }
     }.runFn, .{ home_env, &bkey, &prep, bdir.fd });
@@ -1295,10 +1295,10 @@ test "error-path: gcStore" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
     try std.testing.expectError(error.InvalidHome, gcStore(a0, .{ .quickpack_home = "rel" }, true, false));
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: runtime.HomeEnv) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv) !void {
             _ = try gcStore(a, he, true, false);
         }
     }.runFn, .{home_env});
@@ -1315,13 +1315,13 @@ test "error-path: tryReclaimSrcIfUnreferenced" {
     defer a0.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
     defer a0.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
     const key: [64]u8 = "4444444444444444444444444444444444444444444444444444444444444444".*;
     const bad: [64]u8 = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ".*;
     try std.testing.expectError(error.PathEscape, tryReclaimSrcIfUnreferenced(a0, home_env, &bad));
     try std.testing.expectError(error.InvalidHome, tryReclaimSrcIfUnreferenced(a0, .{ .quickpack_home = "rel" }, &key));
     const runs = try qsgate.run(struct {
-        fn runFn(a: Allocator, he: runtime.HomeEnv, k: *const [64]u8) !void {
+        fn runFn(a: Allocator, he: home_env_mod.HomeEnv, k: *const [64]u8) !void {
             const out = try tryReclaimSrcIfUnreferenced(a, he, k);
             try std.testing.expectEqual(ReclaimOutcome.absent, out);
         }
@@ -1338,7 +1338,7 @@ test "quickpack.global_store: moved built/src entries fail StoreCorrupted on mar
     defer a.free(tmp_abs);
     const home_path = try std.fmt.allocPrint(a, "{s}/qpk-home", .{tmp_abs});
     defer a.free(home_path);
-    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const home_env: home_env_mod.HomeEnv = .{ .quickpack_home = home_path };
 
     try tmp.dir.createDirPath(io, "built");
     try tmp.dir.writeFile(io, .{ .sub_path = "built/o.bin", .data = "compiled\n" });

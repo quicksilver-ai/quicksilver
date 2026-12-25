@@ -7,10 +7,6 @@ package:
   language: zig
   description: "Generic composable attention kernel group with mirrored shared, BF16, and INT8 lanes for Apple Metal 4.0 NAX and Metal 3.2 SIMD"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 endpoints:
   - metal
 

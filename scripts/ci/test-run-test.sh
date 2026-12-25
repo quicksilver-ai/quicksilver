@@ -1186,7 +1186,7 @@ t7_fx_expect_fail "T7a13 gate refuses duplicate test-lib.sh source lines" \
 # T7b: each converted / reordered script refuses a direct /bin/bash run.
 t7b_bad=""
 for rel in \
-  scripts/test-qpk-runtime.sh \
+  scripts/test-qpk-recovery.sh \
   scripts/check-kernel-groups-aot.sh; do
   rc_dir=0
   out_dir="$(env -u qs_run_test_shell /bin/bash "$ROOT/$rel" 2>&1)" || rc_dir=$?

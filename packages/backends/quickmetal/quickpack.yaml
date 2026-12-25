@@ -6,14 +6,7 @@ package:
   license: Apache-2.0
   description: "Apple Metal 3.2 / 4.0 NAX MPP GPU Backend Extension for Quicksilver"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 entrypoints:
-  default:
-    library: zig-out/lib/libquickmetal{ext}
-    symbol: qs_backend_plugin_init_v3
   metal:
     library: zig-out/lib/libquickmetal{ext}
     symbol: qs_backend_plugin_init_v3

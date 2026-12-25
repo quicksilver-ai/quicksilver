@@ -6,10 +6,6 @@ package:
   license: Apache-2.0
   description: "Standalone 27-Format LLM Quantization, Calibration (GPTQ/AWQ), GGUF/Safetensors Conversion & KLD Evaluation Suite (qquant) for Quicksilver"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 scripts:
   build: zig build qquant -Doptimize=ReleaseFast
   test: zig build test

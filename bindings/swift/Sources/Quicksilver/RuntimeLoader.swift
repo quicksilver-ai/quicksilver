@@ -201,7 +201,7 @@ final class RuntimeLibrary: @unchecked Sendable {
         }
 
         throw QuicksilverError.libraryNotFound(
-            "Could not locate \(libraryFilename). Set QUICKSILVER_LIB or install a runtime with `qpk runtime install`."
+            "Could not locate \(libraryFilename). Set QUICKSILVER_LIB or install quicksilver with `qpk install`."
         )
     }
 
