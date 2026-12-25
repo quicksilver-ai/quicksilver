@@ -1,6 +1,5 @@
 //! `qpk` — Quickpack CLI for Quicksilver (`backends`, `weights`, `kernels`, `models`, `libs`, `assets`,
-//! per-endpoint `entrypoints:`, npm-style `scripts:`, `.quickpack/` local store, `quickpack.lock`,
-//! and Quicksilver toolchain updates).
+//! per-endpoint `entrypoints:`, npm-style `scripts:`, `.quickpack/` local store, and `quickpack.lock`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,7 +12,7 @@ const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runner = @import("runner.zig");
-const runtime_mod = @import("runtime.zig");
+const home_env_mod = @import("home_env.zig");
 const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
@@ -53,7 +52,7 @@ const CliEnv = struct {
         };
     }
 
-    fn homeEnv(self: CliEnv) runtime_mod.HomeEnv {
+    fn homeEnv(self: CliEnv) home_env_mod.HomeEnv {
         return .{
             .quickpack_home = self.cfg.get(.quickpack_home),
             .home = self.cfg.get(.home),
@@ -68,7 +67,6 @@ const CliEnv = struct {
         return .{
             .target = self.targetEnv(),
             .home = self.homeEnv(),
-            .quicksilver_lib = self.cfg.get(.quicksilver_lib),
             .build_path = self.buildPath(),
         };
     }
@@ -2849,9 +2847,6 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     } else {
         std.debug.print("Package: {s}\n", .{m.name});
     }
-    if (m.toolchain) |tc| {
-        std.debug.print("Toolchain: quicksilver={s} ({s})\n", .{ tc.quicksilver, tc.repo });
-    }
     if (m.entrypoints.count() > 0) {
         std.debug.print("Entrypoints ({d}):\n", .{m.entrypoints.count()});
         var ep_it = m.entrypoints.iterator();
@@ -2941,117 +2936,6 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             std.debug.print("  {s}: {s}\n", .{ s.name, s.cmd });
         }
     }
-}
-
-fn cmdRuntimeList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    _ = parsed;
-    try runtime_mod.listVersions(ctx.gpa, ctx.cli_env.homeEnv());
-}
-
-fn cmdRuntimeWhich(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    _ = parsed;
-    const cwd_path = try std.process.currentPathAlloc(ctx.io, ctx.gpa);
-    defer ctx.gpa.free(cwd_path);
-    var invalid_cand: ?[]u8 = null;
-    defer if (invalid_cand) |c| ctx.gpa.free(c);
-    var sel_opt = runtime_mod.resolve(ctx.gpa, ctx.io, .{
-        .quicksilver_lib = ctx.cli_env.cfg.get(.quicksilver_lib),
-        .home = ctx.cli_env.homeEnv(),
-        .cwd = cwd_path,
-    }, &invalid_cand) catch |err| {
-        if (runtime_mod.InvalidReason.fromError(err)) |reason| {
-            std.debug.print("qpk runtime which: invalid runtime '{s}': {s}\n", .{ invalid_cand orelse "<runtime>", reason.describe() });
-            return error.InvalidRuntime;
-        }
-        return err;
-    };
-    defer if (sel_opt) |*s| s.deinit(ctx.gpa);
-    if (sel_opt) |sel| {
-        var buf: [4096]u8 = undefined;
-        var w = std.Io.File.stdout().writerStreaming(ctx.io, &buf);
-        try w.interface.print("{s}\n", .{sel.lib_path});
-        try w.interface.flush();
-    } else {
-        std.debug.print("qpk runtime which: no Quicksilver runtime selected\n", .{});
-        return error.NoActiveRuntime;
-    }
-}
-
-fn cmdRuntimeUse(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const ver = parsed.positional(0).?;
-    var gen = try fetcher.openGenerationWrite(ctx.gpa, ctx.io);
-    defer gen.deinit();
-    var m_opt: ?manifest.Manifest = try parseOptionalManifest(ctx.gpa, &gen);
-    defer if (m_opt) |*m| m.deinit();
-    if (m_opt) |m| {
-        if (m.toolchain) |tc| {
-            try runtime_mod.checkToolchainPin(tc.quicksilver, ver);
-        }
-    }
-    try runtime_mod.useVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ver, &gen);
-}
-
-fn cmdRuntimeRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    return runtime_mod.rollbackVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), parsed.positional(0).?);
-}
-
-fn cmdRuntimeApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const allocator = ctx.gpa;
-    const io = ctx.io;
-    var ver: []const u8 = "main";
-    var repo: []const u8 = manifest.DEFAULT_QS_REPO;
-    var gen = try fetcher.openGenerationRead(allocator, io);
-    defer gen.deinit();
-    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
-    defer if (m_opt) |*m| m.deinit();
-    if (m_opt) |m| {
-        if (m.toolchain) |tc| {
-            ver = tc.quicksilver;
-            repo = tc.repo;
-        }
-    }
-    if (parsed.get("--repo")) |r| repo = r;
-    if (parsed.positional(0)) |v| ver = v;
-    const sha = parsed.get("--commit") orelse {
-        std.debug.print("qpk runtime approve: --commit <40-char-sha> is required\n", .{});
-        return error.InvalidCommitPin;
-    };
-    try runtime_mod.approveVersion(allocator, io, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath(), ver, repo, sha);
-}
-
-fn cmdRuntimeInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const allocator = ctx.gpa;
-    const io = ctx.io;
-    var ver: []const u8 = "main";
-    var repo: []const u8 = manifest.DEFAULT_QS_REPO;
-    var gen = try fetcher.openGenerationWrite(allocator, io);
-    defer gen.deinit();
-    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
-    defer if (m_opt) |*m| m.deinit();
-    if (m_opt) |m| {
-        if (m.toolchain) |tc| {
-            ver = tc.quicksilver;
-            repo = tc.repo;
-        }
-    }
-    if (parsed.get("--repo")) |r| repo = r;
-    if (parsed.positional(0)) |v| ver = v;
-    if (m_opt) |m| {
-        if (m.toolchain) |tc| {
-            try runtime_mod.checkToolchainPin(tc.quicksilver, ver);
-        }
-    }
-    const expected_commit = parsed.get("--commit");
-    if (!parsed.has("--allow-builds")) {
-        std.debug.print("Runtime compilation requires --allow-builds and a commit-bound approval (--commit <sha> or `qpk runtime approve <version> --commit <sha>`).\n", .{});
-        return error.BuildApprovalRequired;
-    }
-    // Order rule step 1: preflight version and both link destinations BEFORE building (T9).
-    if (!manifest.isSafeName(ver) or ver[0] == '.' or !manifest.isSafeGitUrl(repo)) return error.InvalidArgs;
-    _ = try runtime_mod.preflightUseDestinations(allocator, ctx.cli_env.homeEnv());
-    const installed_dir = try runtime_mod.installVersion(allocator, io, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath(), ver, repo, expected_commit, ctx.cli_env.toolEnv());
-    allocator.free(installed_dir);
-    try runtime_mod.useVersion(allocator, io, ctx.cli_env.homeEnv(), ver, &gen);
 }
 
 fn trimTrailingSlashes(path: []const u8) []const u8 {
@@ -3744,7 +3628,6 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .install => cmdInstall,
         .build => cmdBuild,
         .update => cmdUpdate,
-        .update_quicksilver => cmdRuntimeInstall,
         .adapt => cmdAdapt,
         .resolve => cmdResolve,
         .inspect => cmdInspect,
@@ -3757,13 +3640,6 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .skill_install => cmdSkillInstall,
         .list => cmdList,
         .run => cmdRun,
-        .runtime_list => cmdRuntimeList,
-        .runtime_which => cmdRuntimeWhich,
-        .runtime_use => cmdRuntimeUse,
-        .runtime_rollback => cmdRuntimeRollback,
-        .runtime_approve => cmdRuntimeApprove,
-        .runtime_install => cmdRuntimeInstall,
-        .runtime_update => cmdRuntimeInstall,
         .rollback => cmdRollback,
         .recover => cmdRecover,
         .gc => cmdGc,
@@ -3771,7 +3647,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .store_gc => cmdStoreGc,
         .store_path => cmdStorePath,
         .script_shorthand => cmdRun,
-        .patch_group, .skill_group, .runtime_group, .store_group => unreachable,
+        .patch_group, .skill_group, .store_group => unreachable,
     };
 }
 
@@ -3868,6 +3744,11 @@ pub fn main(init: std.process.Init) !void {
 
     if (cli_args.isRemovedRecipeCommand(cmd)) {
         cli_args.printRemovedRecipeCommandError();
+        return error.InvalidArgs;
+    }
+
+    if (cli_args.isRemovedRuntimeCommand(cmd)) {
+        cli_args.printRemovedRuntimeCommandError();
         return error.InvalidArgs;
     }
 

@@ -8,7 +8,7 @@ const fetcher = @import("fetcher.zig");
 const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 const global_store = @import("global_store.zig");
-const runtime_mod = @import("runtime.zig");
+const home_env_mod = @import("home_env.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const receipt_mod = @import("receipt.zig");
 const Allocator = std.mem.Allocator;
@@ -161,7 +161,7 @@ pub fn preflight(
     triple: manifest.TargetTriple,
     expected: [64]u8,
     offline: bool,
-    shared_store_home_opt: ?runtime_mod.HomeEnv,
+    shared_store_home_opt: ?home_env_mod.HomeEnv,
 ) !Replay {
     const a = lf.allocator;
     try lock_reader.requireCurrentVersion(lf, "qpk", manifest.LOCK_FILE);

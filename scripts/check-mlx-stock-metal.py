@@ -23,7 +23,7 @@ import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_PKG_DIR = REPO_ROOT / "packages" / "mlx_stock_metal"
-PACKAGE_META_FILES = frozenset({"NOTICE", "root.zig", "quickpack.yaml", "quickpack.lock", "adapters/mlx.yaml"})
+PACKAGE_META_FILES = frozenset({"NOTICE", "README.md", "root.zig", "quickpack.yaml", "quickpack.lock", "adapters/mlx.yaml"})
 REQUIRED_ENTRIES = ("jit/utils_preamble.metal",)
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 

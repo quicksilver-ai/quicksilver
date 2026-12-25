@@ -7,10 +7,6 @@ package:
   language: zig
   description: "Composable Apple Metal 4.0 NAX BF16 MatmulCore and swappable dense/quantized weight loader hooks"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 endpoints:
   - metal
 

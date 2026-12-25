@@ -52,11 +52,34 @@ typedef enum QdProposalKind {
     QD_PROPOSAL_Q_ROWS     = 1,
 } QdProposalKind;
 
+typedef enum QdAcceptanceMode {
+    QD_ACCEPT_EXACT   = 0,
+    QD_ACCEPT_TYPICAL = 1,
+    QD_ACCEPT_TOKENV3 = 2,
+} QdAcceptanceMode;
+
+typedef enum QdRoundPlanKind {
+    QD_ROUND_PLAN_PLAIN = 0,
+    QD_ROUND_PLAN_COPY  = 1,
+    QD_ROUND_PLAN_DRAFT = 2,
+} QdRoundPlanKind;
+
+typedef enum QdFinishReason {
+    QD_FINISH_NONE          = 0,
+    QD_FINISH_STOP          = 1,
+    QD_FINISH_LENGTH        = 2,
+    QD_FINISH_CONTEXT_LIMIT = 3,
+} QdFinishReason;
+
 // Opaque handles.
 typedef struct QdTree QdTree;
 typedef struct QdPlanner QdPlanner;
 typedef struct QdNgram QdNgram;
 typedef struct QdBatchPool QdBatchPool;
+typedef struct QdDFlash2 QdDFlash2;
+typedef struct QdMtp QdMtp;
+typedef struct QdSuffixIndex QdSuffixIndex;
+typedef struct QdRoundSession QdRoundSession;
 
 // ── Pinned ABI Struct Layouts (Zero Implicit Padding) ────────────────────────
 
@@ -150,6 +173,84 @@ typedef struct QdSlotKvOp {
     uint16_t compact_src_rows[QD_MAX_TREE_NODES]; // offset 32
 } QdSlotKvOp;
 
+// Size: 32 bytes, Align: 4 (additive ABI v3).
+typedef struct QdDFlash2Config {
+    uint16_t block_size;
+    uint16_t selector_top_k;
+    uint16_t max_tree_nodes;
+    uint8_t  is_causal;
+    uint8_t  anchor_row_drafts;
+    int32_t  mask_token_id;
+    uint32_t sliding_window;
+    float    edge_weight;
+    float    temperature;
+    uint32_t _pad;
+    uint32_t abi_version; // offset 28 (must equal QD_ABI_VERSION=3)
+} QdDFlash2Config;
+
+// Size: 32 bytes, Align: 4 (additive ABI v3).
+typedef struct QdMtpConfig {
+    uint16_t num_heads;
+    uint16_t top_k;
+    uint16_t max_nodes;
+    uint8_t  preorder_flatten;
+    uint8_t  _pad0;
+    float    min_branch_prob;
+    float    log_prob_threshold;
+    uint32_t min_depth;
+    uint32_t max_depth;
+    uint32_t _pad1;
+    uint32_t abi_version; // offset 28 (must equal QD_ABI_VERSION=3)
+} QdMtpConfig;
+
+// Size: 64 bytes, Align: 4 (additive ABI v3).
+typedef struct QdRoundSessionConfig {
+    uint32_t prompt_len;
+    uint32_t max_tokens;
+    uint32_t context_window;
+    uint32_t raw_block;
+    int32_t  first_token;
+    float    temperature;
+    uint32_t top_k;
+    uint32_t logprobs_n;
+    float    thinking_temperature;
+    float    acceptance_value;
+    float    acceptance_eps;
+    uint32_t min_depth;
+    uint32_t max_depth;
+    uint8_t  has_thinking_temperature;
+    uint8_t  penalized;
+    uint8_t  has_constraint;
+    uint8_t  acceptance_mode; // QdAcceptanceMode (default 0 = QD_ACCEPT_EXACT)
+    uint8_t  every_round;
+    uint8_t  defer_prompt_index;
+    uint8_t  _pad[2];
+    uint32_t abi_version; // offset 60 (must equal QD_ABI_VERSION=3)
+} QdRoundSessionConfig;
+
+// Size: 16 bytes, Align: 4 (additive ABI v3).
+typedef struct QdRoundPlan {
+    uint8_t  kind;                      // QdRoundPlanKind
+    uint8_t  effective_acceptance_mode; // QdAcceptanceMode
+    uint8_t  _pad[2];
+    uint32_t drafts_or_cap;
+    uint32_t suffix;
+    uint32_t _pad_end;
+} QdRoundPlan;
+
+// Size: 2072 bytes, Align: 4 (additive ABI v3).
+typedef struct QdSinkCommitPlan {
+    uint32_t emitted_len;
+    uint32_t committed_count;
+    uint32_t accepted_drafts;
+    int32_t  next_anchor;
+    uint8_t  finish_reason; // QdFinishReason
+    uint8_t  hit_eos;
+    uint8_t  _pad[2];
+    int32_t  emitted_tokens[QD_MAX_TREE_NODES];
+    uint32_t _pad_end;
+} QdSinkCommitPlan;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(QdVerifyResult)       == 3104, "QdVerifyResult ABI size mismatch");
 _Static_assert(sizeof(QdPlannerConfig)      == 32,   "QdPlannerConfig ABI size mismatch");
@@ -158,6 +259,11 @@ _Static_assert(sizeof(QdSplashBudgetResult) == 6184, "QdSplashBudgetResult ABI s
 _Static_assert(sizeof(QdSlotConfig)         == 20,   "QdSlotConfig ABI size mismatch");
 _Static_assert(sizeof(QdPackedBatchInfo)    == 784,  "QdPackedBatchInfo ABI size mismatch");
 _Static_assert(sizeof(QdSlotKvOp)           == 1056, "QdSlotKvOp ABI size mismatch");
+_Static_assert(sizeof(QdDFlash2Config)      == 32,   "QdDFlash2Config ABI size mismatch");
+_Static_assert(sizeof(QdMtpConfig)          == 32,   "QdMtpConfig ABI size mismatch");
+_Static_assert(sizeof(QdRoundSessionConfig) == 64,   "QdRoundSessionConfig ABI size mismatch");
+_Static_assert(sizeof(QdRoundPlan)          == 16,   "QdRoundPlan ABI size mismatch");
+_Static_assert(sizeof(QdSinkCommitPlan)     == 2072, "QdSinkCommitPlan ABI size mismatch");
 #elif defined(__cplusplus) && __cplusplus >= 201103L
 static_assert(sizeof(QdVerifyResult)       == 3104, "QdVerifyResult ABI size mismatch");
 static_assert(sizeof(QdPlannerConfig)      == 32,   "QdPlannerConfig ABI size mismatch");
@@ -166,6 +272,11 @@ static_assert(sizeof(QdSplashBudgetResult) == 6184, "QdSplashBudgetResult ABI si
 static_assert(sizeof(QdSlotConfig)         == 20,   "QdSlotConfig ABI size mismatch");
 static_assert(sizeof(QdPackedBatchInfo)    == 784,  "QdPackedBatchInfo ABI size mismatch");
 static_assert(sizeof(QdSlotKvOp)           == 1056, "QdSlotKvOp ABI size mismatch");
+static_assert(sizeof(QdDFlash2Config)      == 32,   "QdDFlash2Config ABI size mismatch");
+static_assert(sizeof(QdMtpConfig)          == 32,   "QdMtpConfig ABI size mismatch");
+static_assert(sizeof(QdRoundSessionConfig) == 64,   "QdRoundSessionConfig ABI size mismatch");
+static_assert(sizeof(QdRoundPlan)          == 16,   "QdRoundPlan ABI size mismatch");
+static_assert(sizeof(QdSinkCommitPlan)     == 2072, "QdSinkCommitPlan ABI size mismatch");
 #endif
 
 // ── Error & Version ──────────────────────────────────────────────────────────
@@ -192,6 +303,8 @@ int32_t  qd_tree_fill_tokens_positions(const QdTree* tree, int32_t base_pos, int
 int32_t  qd_tree_build_mask_u8(const QdTree* tree, uint8_t* out_mask, size_t cap);
 int32_t  qd_tree_build_mask_bitset(const QdTree* tree, uint64_t* out_words, size_t words_per_row, size_t cap_words);
 int32_t  qd_tree_extract_path(const QdTree* tree, uint16_t leaf_idx, uint16_t* out_nodes, size_t cap, size_t* out_len);
+bool     qd_tree_is_linear_chain(const QdTree* tree);
+int32_t  qd_tree_fill_gdn_table(const QdTree* tree, int32_t* out_table, size_t cap);
 
 // ── Deterministic Verification (`qd_verify_*`) ───────────────────────────────
 
@@ -315,6 +428,73 @@ int32_t      qd_batch_pool_commit_slot(
     QdSlotKvOp*           out_kv_op
 );
 int32_t      qd_batch_pool_abort_slot(QdBatchPool* pool, uint64_t slot_handle, uint32_t round);
+void         qd_batch_pool_reset(QdBatchPool* pool);
+
+// ── DFlash2 & MTP Pool Controllers (`qd_dflash2_*`, `qd_mtp_*`) ──────────────
+
+QdDFlash2* qd_dflash2_create(const QdDFlash2Config* cfg);
+void       qd_dflash2_destroy(QdDFlash2* ctl);
+int32_t    qd_dflash2_attach(QdDFlash2* ctl, QdBatchPool* pool);
+
+QdMtp*     qd_mtp_create(const QdMtpConfig* cfg);
+void       qd_mtp_destroy(QdMtp* ctl);
+int32_t    qd_mtp_attach(QdMtp* ctl, QdBatchPool* pool);
+
+// ── Suffix Lookup & Copy-Ahead Index (`qd_suffix_index_*`) ───────────────────
+
+QdSuffixIndex* qd_suffix_index_create(size_t max_tokens);
+void           qd_suffix_index_destroy(QdSuffixIndex* idx);
+void           qd_suffix_index_reset(QdSuffixIndex* idx);
+int32_t        qd_suffix_index_defer_prompt(QdSuffixIndex* idx, const int32_t* tokens, size_t len);
+int32_t        qd_suffix_index_extend(QdSuffixIndex* idx, const int32_t* tokens, size_t len);
+uint32_t       qd_suffix_index_tail_agreement(const QdSuffixIndex* idx);
+// Emits a linear-chain `QdTree` into `out_tree` (always resets `out_tree` to at least `[anchor_token]`).
+// Returns number of drafted tokens appended (`0` when no match cleared `min_suffix`), or `< 0` on error.
+int32_t        qd_suffix_index_copy_ahead_tree(
+    QdSuffixIndex* idx,
+    int32_t        anchor_token,
+    uint32_t       max_draft,
+    uint32_t       min_suffix,
+    QdTree*        out_tree,
+    uint32_t*      out_suffix
+);
+
+// ── Per-Request Speculative Round Session (`qd_round_session_*`) ─────────────
+
+QdRoundSession* qd_round_session_create(
+    const QdRoundSessionConfig* cfg,
+    const char*                 fixed_ladder,
+    const int32_t*              prompt_tokens,
+    size_t                      prompt_tokens_len,
+    const int32_t*              eos_tokens,
+    size_t                      eos_len
+);
+void            qd_round_session_destroy(QdRoundSession* sess);
+bool            qd_round_session_is_active(const QdRoundSession* sess);
+bool            qd_round_session_stays_plain(const QdRoundSession* sess);
+uint32_t        qd_round_session_round_budget(const QdRoundSession* sess);
+// If `out_plan->kind == QD_ROUND_PLAN_COPY` and `out_copy_tree != NULL`, populates `out_copy_tree`.
+int32_t         qd_round_session_plan_round(
+    QdRoundSession* sess,
+    QdRoundPlan*    out_plan,
+    QdTree*         out_copy_tree
+);
+int32_t         qd_round_session_commit_plain(
+    QdRoundSession*   sess,
+    int32_t           next_token,
+    const int32_t*    eos_tokens,
+    size_t            eos_len,
+    QdSinkCommitPlan* out_commit
+);
+int32_t         qd_round_session_commit_verify(
+    QdRoundSession*       sess,
+    const QdRoundPlan*    plan,
+    const QdVerifyResult* verify_res,
+    uint32_t              verified_drafts,
+    const int32_t*        eos_tokens,
+    size_t                eos_len,
+    QdSinkCommitPlan*     out_commit
+);
 
 #ifdef __cplusplus
 }

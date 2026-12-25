@@ -1,29 +1,186 @@
-# Quickdevice profile selection
+# quickdevice
 
-Run from `packages/quickdevice` with an installed Quickdevice CLI.
+quickdevice finds out which GPU a computer has and what the GPU can do. It also picks, from a set of settings files, the one that fits this computer.
+
+You can use it as the command `quickdevice`, as a Zig package, or as a C library.
+
+## When to use it
+
+Use it when a program must behave differently on different GPUs, for example on an Apple M5 and an NVIDIA RTX 3090.
+
+`qpk` and `qsrv` already call it. You need the command only to see what they see, or to describe a computer that it does not detect correctly. quickdevice only reports and picks. It does not run anything on the GPU.
+
+## Commands
+
+You need Zig 0.17.1. Run this in the repository root:
 
 ```sh
-quickdevice show --file src/fixtures/apple10.yaml --json
-quickdevice check --file src/fixtures/apple10.yaml --json \
-  --recipe ../../recipes/metal/default.yaml --recipe ../../recipes/metal/apple10.yaml \
-  --recipe ../../recipes/metal/apple10-m5-ultra-512.yaml --recipe ../../recipes/rdna4/gfx1201.yaml
-quickdevice probe --no-overlay --no-metal --json
+zig build quickdevice -Doptimize=ReleaseSafe -Dprecompile-metal=false
+export PATH="$PWD/zig-out/bin:$PATH"
 ```
 
-A file supplied to `show` or `check` is a standalone planning input. It never inherits host capabilities. Before execution, check the chosen recipe again against the intended host. Quickdevice evaluates eligibility and never executes the recipe.
+| Command | What it does |
+| --- | --- |
+| `quickdevice probe` | Detects this computer and prints the result. `--no-overlay` ignores your own device files. |
+| `quickdevice show` | Prints the first GPU after your device files are applied, or the device in `--file <path>`. |
+| `quickdevice check --recipe <file>` | Tells whether a recipe fits this computer, or the one in `--file <path>`. Repeat `--recipe` for each file, or pass a folder such as `recipes`, which has one subfolder per backend. |
+| `quickdevice init` | Detects this computer and writes the result to `~/.quickdevice/device.yaml`. `--force` replaces an existing file. |
+| `quickdevice declare` | Changes values in that file, or in the one in `--file <path>`. Example: `--feature <name>`. |
 
-## Profile v1
+This is the output of `quickdevice probe --no-overlay` on an Apple M5 Max, shortened:
 
-Unversioned legacy declarations default to v1. Other explicit versions fail. JSON includes a provenance map. Scalar fields identify the winning source, feature, endpoint and tag arrays carry sources by index, and override sources use the same keys as the values. YAML is a portable declaration. Loading it again marks its values as declared.
+```yaml
+schema_version: 1
+name: apple-m5-max
+chip: Apple M5 Max
+vendor: apple
+os: macos
+gpu_family: apple10
+gpu_cores: 40
+vram_gb: 128
+endpoints:
+  - metal
+  - metal4
+  - cpu
+features:
+  - metal4
+  - nax_int8
+  - nax_bf16
+```
 
-Host observations can be enriched by Metal, catalog entries and derived values. `quickdevice` owns four byte-exact memory/page facts: `page_size` (from `hostPageSize()`), `total_memory_bytes` (Metal `hw.memsize`, Linux discrete DRM `mem_info_vram_total`, or KFD APU `/proc/meminfo` `MemTotal`), `max_buffer_bytes` (Metal `maxBufferLength`, else `total_memory_bytes`), and `recommended_working_set_bytes` (Metal `recommendedMaxWorkingSetSize`, else `derivedWorkingSet(total_memory_bytes)` = `total - total / 8`). `vram_gb` is derived from `total_memory_bytes` (identity only). User, project, environment and explicit overlays apply in that order. Later values replace earlier scalars and individual override keys, except capacity rules: `page_size` and `total_memory_bytes` are never overridden on a probed profile (differing `page_size` fails with `OverlayPageSizeMismatch`; a differing `total_memory_bytes`, a `vram_gb` disagreeing with `bytesToMemoryGb(total_memory_bytes)`, or any missing-fact fill fails with `OverlayCapacityElevation`); `max_buffer_bytes` and `recommended_working_set_bytes` may only be narrowed (keeping their probe origin, recording the narrowing origin in `narrowed_by`, and never filling a missing fact). Standalone declared profiles are marked `standalone = true`. Duplicate scalar or override keys within one document fail. Lists replace existing lists unless prefixed with `add_`. A project overlay (`./quickdevice.yaml`) may only narrow a probed profile (`remove_features`, `remove_endpoints`, a replacement list containing only already-probed entries, or strictly narrowing `max_buffer_bytes` / `recommended_working_set_bytes`) and set a display `name`; adding unprobed features or endpoints, changing identity or non-narrowing capacity fields (`chip`, `vendor`, `gpu_family`, `vram_gb`, `page_size`, `total_memory_bytes`, and so on), or otherwise elevating hardware claims fails with `UntrustedOverlayElevation`. Missing optional user and project files are skipped. An explicitly requested file must exist.
+`endpoints` lists the interfaces to the GPU and the CPU that this computer has. `metal` and `cuda` are also the names of Quicksilver backends. `metal4` is not: it only says that the system has Metal 4. `features` lists what the GPU supports.
 
-Unknown memory and core counts use zero. Unknown unified memory is omitted in YAML and null in JSON. Missing observations fail required predicates. Catalog defaults never supply configurable GPU capacities or NAX eligibility. The Apple NAX recipe requires Apple10, Metal 4 and both NAX features. The general Metal recipe remains eligible as a fallback.
+## Use it from Zig
 
-## Decisions
+Add the package to `build.zig.zon`, then import its module in `build.zig`. The [package overview](../README.md#use-a-package-from-your-project) shows both files in full.
 
-Repeated `--recipe` arguments are sealed as one set. Each schema-2 recipe derives its identity from its path (`<backend>/<stem>[@variant]`, with no `recipe.name:` key) and may name its parent with `extends: <stem>` (or `<backend>/<stem>`). Any recipe with `extends:` requires every ancestor in its chain to be included in the same `--recipe` set (passing a lone inheriting recipe is refused with `MissingFallback`). Targets pin exact values of detected fields (`vendor`, `device_id`, `chip`, `gpu_family`, `memory_gb`, `gpu_cores`, `cpu_cores`, `shared_mem_kb`, `os`, `arch`, `endpoint`, `runtime_abi`, `driver_version`, `unified_memory`, plus all-present `required_features` and `required_tags`). There are no globs, ranges, priority numbers or scores. The active endpoint is `--endpoint`, else the profile's first listed endpoint. The matching recipes form one chain from root to winner; output is the chain (least specific first, winner marked selected) followed by deterministically sorted mismatches, byte-identical for every input order. JSON returns one object for a single recipe and an ordered array for several. Exit codes are 0 for a match, 2 for no match and 1 for invalid inputs or a seal conflict (missing fallback, cycle, child not repeating its parent's fields, or two off-chain entries that could accept the same device).
+```zig
+// build.zig.zon, in .dependencies
+.quickdevice = .{ .path = "../quicksilver/packages/quickdevice" },
 
-Use `runtime_abi` and `driver_version` for exact string equality. The runtime ABI must be supplied by a declaration. The macOS Metal version string is inferred from OS support. It does not identify a vendor driver build.
+// build.zig
+const quickdevice = b.dependency("quickdevice", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("quickdevice", quickdevice.module("quickdevice"));
+```
 
-The Quickdevice workflow is a manual three-host native probe matrix (`workflow_dispatch`). It pins the same literal Zig 0.17.1 distribution SHA-256 hashes as the qpk release workflow; if the `QPK_ZIG_*_SHA256` repository variables are configured, they must match those hashes. Pull-request CI in `.github/workflows/ci.yml` runs the headless tests: the unit tests, `zig build quickdevice-test` and `test-selection.py`.
+```zig
+const std = @import("std");
+const quickdevice = @import("quickdevice");
+
+pub fn main(init: std.process.Init) !void {
+    // Read the hardware only. Ignore the user's and the project's device files.
+    var device = try quickdevice.probeHost(init.gpa, .{ .load_overlays = false });
+    defer device.deinit(init.gpa);
+
+    std.debug.print("{s}, {s}, {d} GB\n", .{ device.chip, device.gpu_family, device.vram_gb });
+    std.debug.print("endpoints:", .{});
+    for (device.endpoints) |endpoint| std.debug.print(" {s}", .{endpoint});
+    std.debug.print("\n", .{});
+}
+```
+
+On the same computer it prints:
+
+```text
+Apple M5 Max, apple10, 128 GB
+endpoints: metal metal4 cpu
+```
+
+## Use it from C
+
+Build the library in `packages/quickdevice`:
+
+```sh
+zig build --prefix ~/quickdevice
+```
+
+```c
+// main.c
+#include <stdio.h>
+#include "quickdevice.h"
+
+int main(void) {
+    QsDeviceHandle *device = qs_device_probe(QS_DEVICE_PROBE_NO_OVERLAY);
+    if (!device) { fprintf(stderr, "%s\n", qs_device_last_error()); return 1; }
+
+    QsDeviceSummary summary = {.size = sizeof summary};
+    if (qs_device_get_summary(device, &summary) != QS_DEVICE_OK) { fprintf(stderr, "%s\n", qs_device_last_error()); return 1; }
+    printf("GPU cores: %u, memory: %u GB, Metal: %d\n", summary.gpu_cores, summary.vram_gb,
+           qs_device_has_endpoint(device, "metal", 5));
+    qs_device_free(device);
+    return 0;
+}
+```
+
+The `5` is the length of the text `metal`.
+
+```sh
+$ zig cc main.c -I ~/quickdevice/include -L ~/quickdevice/lib -lquickdevice -Wl,-rpath,$HOME/quickdevice/lib -o demo && ./demo
+GPU cores: 40, memory: 128 GB, Metal: 1
+```
+
+[include/quickdevice.h](include/quickdevice.h) describes every C function.
+
+## Main types and functions
+
+| Name | What it does |
+| --- | --- |
+| [`probeHost`](src/probe.zig) | Detects this computer. Returns a `DeviceProfile`. |
+| [`DeviceProfile`](src/profile.zig) | Chip, memory, GPU cores, endpoints and features, with the origin of each value. |
+| [`resolveDevice`](src/resolve.zig) | Picks one GPU and one backend when there are several. |
+| [`loadRecipes`, `selectChain`](src/recipes.zig) | Read recipe files and pick the ones that fit. |
+| [`parseCompleteProfile`, `serializeYaml`](src/yaml.zig) | Read and write a device file. |
+
+## How a recipe is picked
+
+A recipe is a YAML file with settings for one kind of device. Its `target` section lists the values that the device must have. Every listed value must be equal, and every listed feature must be present. There are no ranges and no wildcards.
+
+A recipe can extend a more general one with `extends`. It must repeat all `target` values of that recipe. The most specific recipe that fits wins, and the settings of its parents apply first. Run this example in the repository root:
+
+```sh
+$ quickdevice check --file packages/quickdevice/src/fixtures/apple10.yaml \
+    --recipe recipes/metal/default.yaml --recipe recipes/metal/apple10.yaml
+MATCH device=apple-m5 recipe=recipes/metal/default.yaml name=metal/default
+SELECTED MATCH device=apple-m5 recipe=recipes/metal/apple10.yaml name=metal/apple10
+```
+
+You get this output on a Mac that itself reports `metal4`, `nax_int8` and `nax_bf16`, such as one with an M5 Max. On other computers, `default.yaml` is selected, because a file cannot supply these three features.
+
+`check` exits with 0 even when no recipe fits. In a script, read the field `selected` from `--json`.
+
+## Change what is detected
+
+quickdevice starts with the detected values and then applies these files, if they exist. A later file wins.
+
+1. `~/.quickdevice/device.yaml`, for this user.
+2. `./quickdevice.yaml`, for this project. This file may only take something away, change `name` or set `overrides`.
+3. The file in the environment variable `QUICKDEVICE_FILE`. If you set this variable, the file must exist, and its name must not be `quickdevice.yaml`.
+
+`qpk` does not read `QUICKDEVICE_FILE`. For `qpk`, pass `--device <file>` or set `QPK_DEVICE`.
+
+For example, this project file turns off a feature, so that recipes that need it no longer fit:
+
+```yaml
+# quickdevice.yaml
+remove_features:
+  - metal4
+```
+
+No file can raise the memory that was detected. A file may only lower `max_buffer_bytes` and `recommended_working_set_bytes`. No file can add the features `metal4`, `nax_int8` and `nax_bf16` either: the computer itself must report them.
+
+## Errors
+
+| Error | What to do |
+| --- | --- |
+| `UntrustedOverlayElevation` | The project's `quickdevice.yaml` adds or changes something. Remove that line, or put it in the user file. |
+| `OverlayCapacityElevation` | A device file raises a memory limit, or its memory size differs from the detected one. Remove that line. |
+| `MissingFallback` | You passed a recipe without the recipe that it extends. Pass both to `check`. |
+| `ChildViolatesParent` | A recipe leaves out or changes a `target` value of the recipe that it extends. Repeat that value. |
+| `AmbiguousOffChain` | Two recipes could fit the same device, and neither extends the other. Add `extends` to one, or give both the same field with different values, for example `gpu_family`. |
+| `BackendChoiceNeeded` | The computer has two or more usable GPUs. Set `QUICKSILVER_ENDPOINT`, or pass `--endpoint`. This takes the first GPU with that backend. |
+
+## Test and dependents
+
+Run `zig build quickdevice-test -Dprecompile-metal=false` in the repository root. The tests need no GPU.
+
+quickdevice needs [fsopen](../fsopen/README.md), [qsyaml](../qsyaml/README.md), [qsenv](../qsenv/README.md) and [qsgate](../qsgate/README.md). [quickpack](../quickpack/README.md), [quickserve](../quickserve/README.md) and the Quicksilver runtime use it. [quickbatch](../quickbatch/README.md) and [quickdraft](../quickdraft/README.md) use only its error handling for C interfaces.

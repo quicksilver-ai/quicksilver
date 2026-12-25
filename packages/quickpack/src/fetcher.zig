@@ -20,7 +20,7 @@ const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 const approval = @import("approval.zig");
-const runtime_mod = @import("runtime.zig");
+const home_env_mod = @import("home_env.zig");
 const patcher = @import("patcher.zig");
 const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
@@ -939,7 +939,7 @@ pub const InstallOptions = struct {
     /// Parent-environment lookup forwarded to `tools.zig` (tests inject maps).
     tool_env: tools.EnvLookup = .{},
     /// Typed home/path settings resolved once at CLI startup via `qsenv` (for build permits).
-    home_env: runtime_mod.HomeEnv = .{},
+    home_env: home_env_mod.HomeEnv = .{},
     build_path: []const u8 = "",
     /// Optional per-run in-memory `git ls-remote` listing cache shared across deps in one run.
     git_listings: ?*GitListingCache = null,
@@ -8426,34 +8426,6 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
         pkgPublishHooks(),
     );
     if (pub_res.err) |err| return err;
-
-    // Report any restored runtime pin and warn when it disagrees with manifest toolchain.quicksilver (T10).
-    reportRestoredRuntimePin(a, &gen);
-}
-
-fn reportRestoredRuntimePin(a: Allocator, gen: *const activation.Generation) void {
-    var restored_live = store.Store.open(a, ".", .live) catch return;
-    defer restored_live.deinit(a);
-    if (restored_live != .ok) return;
-    const pin_st = (fsopen.statAnyOptional(a, restored_live.ok.fd, "runtime", .{
-        .source = .walk,
-        .max_bytes = 0,
-    }) catch return) orelse return;
-    if (pin_st.kind != .symlink) return;
-    const pin_target = fsopen.readLinkAt(a, restored_live.ok.fd, "runtime") catch return;
-    const restored_ver = std.fs.path.basename(std.mem.trimEnd(u8, pin_target, "/"));
-    std.debug.print("qpk rollback: restored runtime pin -> {s} ({s})\n", .{ restored_ver, pin_target });
-    const m_bytes = (gen.manifest() catch return) orelse return;
-    var m = manifest.Manifest.parseFromYaml(a, m_bytes) catch return;
-    defer m.deinit();
-    if (m.toolchain) |tc| {
-        if (tc.quicksilver.len > 0 and !std.mem.eql(u8, tc.quicksilver, restored_ver)) {
-            std.debug.print(
-                "qpk rollback: warning: restored runtime pin '{s}' disagrees with quickpack.yaml toolchain.quicksilver '{s}'; run `qpk runtime use {s}`\n",
-                .{ restored_ver, tc.quicksilver, tc.quicksilver },
-            );
-        }
-    }
 }
 
 test "#953 R2: verifyPackagePayload verifies single-section and multi-section v4 locks and refuses corrupt or zero-entry stores" {

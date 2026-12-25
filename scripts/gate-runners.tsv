@@ -20,7 +20,7 @@ scripts/abi/test-mlx-abi-gates.py	ci:ci.yml:macos-ci:parity	always	metal	-
 scripts/abi/test-opdiff.py	ci:ci.yml:macos-ci:parity	always	metal	-
 scripts/abi/test-sweep.py	ci:ci.yml:macos-ci:parity	always	metal	-
 scripts/check-bf16-fptrunc-air.py	ci:ci.yml:macos-ci:parity	always	metal	-
-scripts/check-env-names.py	ci:ci.yml:macos-ci:cpu	always	ci	-
+scripts/check-env-names.py	ci:ci.yml:static-checks-linux,ci:ci.yml:macos-ci:cpu	always	ci	-
 scripts/check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/check-kernel-groups-aot.sh	ci:ci.yml:macos-ci:gpu,ci:kernel-groups-aot.yml:aot-cuda-rdna4-cdna-ir	always	kernel-groups	-
 scripts/check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
@@ -75,7 +75,6 @@ scripts/test-qpk-patches.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.ym
 scripts/test-qpk-projects.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-receipts.py	ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-recovery.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
-scripts/test-qpk-runtime.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-s3-no-recipes.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-selection.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-sources.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-

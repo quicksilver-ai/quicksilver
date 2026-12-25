@@ -6,10 +6,6 @@ package:
   kind: lib
   description: "YAML-configured Package Manager, Per-Endpoint Module Resolver, Script Runner & Supply-Chain Scanner (qpk) for Quicksilver"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 scripts:
   build: zig build -Doptimize=ReleaseFast
   qpk: zig build qpk -Doptimize=ReleaseFast

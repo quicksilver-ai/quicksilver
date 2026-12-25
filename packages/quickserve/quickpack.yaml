@@ -6,10 +6,6 @@ package:
   license: Apache-2.0
   description: "Minimalistic OpenAI-Compatible HTTP Serving Package & CLI for Quicksilver"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test

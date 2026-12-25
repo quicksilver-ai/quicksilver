@@ -6,9 +6,5 @@ package:
   license: Apache-2.0
   description: "Shared zero-dependency terminal picker and status-line formatter for Quicksilver CLIs (qpk, qsrv)"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 scripts:
   test: zig build test

@@ -13,7 +13,7 @@ This page names the main commands that check Quickpack and Quickdevice behavior.
 - `zig build test` runs the Zig unit tests, which include `packages/quickpack/src/tests.zig` and `packages/quickdevice/src/tests.zig`.
 - In `packages/quickdevice`, `zig build test cli` runs the package's own tests and builds its CLI. `test-selection.py` then checks recipe selection through that CLI. It uses paths relative to `packages/quickdevice`.
 - `scripts/test-qpk-projects.sh` runs the shell and Python fixture suites against the built `qpk`.
-- `scripts/check-qpk-recovery.sh` builds the fault-injection binary `qpk-fault-cli`. It then runs `scripts/test-qpk-recovery.sh` and `scripts/test-qpk-runtime.sh` with it.
+- `scripts/check-qpk-recovery.sh` builds the fault-injection binary `qpk-fault-cli`. It then runs `scripts/test-qpk-recovery.sh` with it.
 - `scripts/test-package-qpk.sh --native` checks the native Quickpack package.
 - `scripts/test-qpk-acceptance.sh` runs the acceptance flow and writes the receipt that [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md) describes.
 - The patcher differential suite, `scripts/test-qpk-patch-differential.py`, runs in the `quickpack-linux` CI job. That job runs on pushes to `main` and `ci-batch/**`, in the merge queue, on the daily schedule, and on pull requests that touch Quickpack paths. A push to `main` whose tree a green merge batch tested skips it, and so does a scheduled run on a commit that an earlier scheduled run passed. It compares each generated case with strict `git apply -p1`. It drives the patcher through `zig build qpk-patch-probe`, an executable that the release does not ship.

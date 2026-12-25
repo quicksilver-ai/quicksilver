@@ -307,59 +307,24 @@ cp quickpack.lock before.lock
 expect_refused "U04" "--endpoint" "$qpk" update --endpoint cpu --endpoint cpu || true
 cmp -s before.lock quickpack.lock || note_fail "U04" "quickpack.lock mutated"
 
-# --- U08, U11, Rt07, Rt08, Rt10, Rt13, Rt14, Rt17, Rt03, Rt04: runtime & update quicksilver ---
+# --- Retired `qpk runtime` command and `toolchain:` manifest section print migration hints ---
 rt_proj="$work/rt-proj"
 mkdir -p "$rt_proj"
-mkdir -p "$QUICKPACK_HOME/toolchains/quicksilver/1.0"
-mkdir -p "$QUICKPACK_HOME/toolchains/quicksilver/2.0"
-ln -s "$QUICKPACK_HOME/toolchains/quicksilver/2.0" "$QUICKPACK_HOME/current"
 cd "$rt_proj"
+expect_refused "Rt-retired" "was removed in qpk 0.7.0" "$qpk" runtime || true
+expect_refused "Rt-retired-use" "was removed in qpk 0.7.0" "$qpk" runtime use 1.0 || true
+expect_refused "Rt-retired-install" "was removed in qpk 0.7.0" "$qpk" runtime install --allow-builds || true
 
-# Rt07 (S1 fixture): runtime use 1.0 --bogus must NOT switch current from 2.0 to 1.0
-expect_refused "Rt07" "--bogus" "$qpk" runtime use 1.0 --bogus || true
-cur=$(readlink "$QUICKPACK_HOME/current")
-if [ "$cur" != "$QUICKPACK_HOME/toolchains/quicksilver/2.0" ]; then
-    note_fail "Rt07" "active runtime switched to $cur"
-fi
-
-# Rt08: runtime use 1.0 2.0 must NOT switch current
-expect_refused "Rt08" "2.0" "$qpk" runtime use 1.0 2.0 || true
-cur=$(readlink "$QUICKPACK_HOME/current")
-if [ "$cur" != "$QUICKPACK_HOME/toolchains/quicksilver/2.0" ]; then
-    note_fail "Rt08" "active runtime switched to $cur"
-fi
-
-# Clean up the unmarked Rt07/Rt08 fixture so later `qpk run`/`qpk serve` checks do not see an invalid `current` slot.
-rm -f "$QUICKPACK_HOME/current"
-rm -rf "$QUICKPACK_HOME/toolchains"
-
-# Rt10: runtime approve extra positional
-expect_refused "Rt10" "2.0" "$qpk" runtime approve 1.0 2.0 --commit 0000000000000000000000000000000000000001 || true
-
-# Rt13: runtime approve repeated --commit
-expect_refused "Rt13" "--commit" "$qpk" runtime approve 1.0 \
-    --commit 0000000000000000000000000000000000000001 \
-    --commit 0000000000000000000000000000000000000002 || true
-
-# Rt14: runtime install extra positional
-expect_refused "Rt14" "2.0" "$qpk" runtime install 1.0 2.0 --allow-builds || true
-
-# Rt17: runtime install repeated --repo
-expect_refused "Rt17" "--repo" "$qpk" runtime install --repo https://example.invalid/a --repo https://example.invalid/b --allow-builds || true
-
-# U08: update quicksilver extra positional
-expect_refused "U08" "2.0" "$qpk" update quicksilver 1.0 2.0 --allow-builds || true
-
-# U11: update quicksilver repeated --repo
-expect_refused "U11" "--repo" "$qpk" update quicksilver --repo https://example.invalid/a --repo https://example.invalid/b --allow-builds || true
-
-# Rt03: runtime list extra/unknown/help
-expect_refused "Rt03" "--bogus" "$qpk" runtime list --bogus || true
-expect_help "Rt03-help" "$qpk" runtime list --help || true
-
-# Rt04: runtime which extra/unknown/help
-expect_refused "Rt04" "--bogus" "$qpk" runtime which --bogus || true
-expect_help "Rt04-help" "$qpk" runtime which --help || true
+cat > "$rt_proj/quickpack.yaml" <<'YAML'
+package:
+  name: legacy-toolchain-app
+  version: 0.1.0
+  license: MIT
+toolchain:
+  quicksilver: main
+YAML
+expect_refused "Toolchain-retired-list" "was removed in qpk 0.7.0" "$qpk" list || true
+expect_refused "Toolchain-retired-install" "was removed in qpk 0.7.0" "$qpk" install || true
 
 # --- D04, D06, S4 (--flag=-value): qpk adapt ---
 adapt_proj="$work/adapt-proj"

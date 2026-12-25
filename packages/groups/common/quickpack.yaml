@@ -7,10 +7,6 @@ package:
   header: include/qs_kernel.h
   description: "Portable C++14 kernel header (Metal, CUDA, RDNA 4) and smoke kernels"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 endpoints:
   - metal
   - cuda

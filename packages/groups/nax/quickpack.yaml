@@ -7,10 +7,6 @@ package:
   language: zig
   description: "Single-owner Metal 4.0 NAX MPP compute kernels (migrated verbatim from src/metal/)"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 endpoints:
   - metal
 

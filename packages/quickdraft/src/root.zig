@@ -18,6 +18,8 @@
 //!   committed-only `tailAgreement`, deferred prompt indexing, linked-list `copyAheadTree`) and stateless PLD helpers
 //! - `rounds`: Startup `Timing` / `RoundLadder` (with fail-closed `parseFixed`), `Calibration`, `CopyStats`,
 //!   conditional `RoundAcceptance` with idle fade, `RoundController`, and `DepthBounds`
+//! - `session`: Single-owner per-request `RoundSession` (token/context budget, 3-state `SessionPolicy`,
+//!   `staysPlain`, `planRound`, `commitPlain`/`commitSpec`, and EOS-after-room `SinkCommitPlan`)
 //! - `c_abi`: Pinned `extern struct` + `callconv(.c)` FFI exports routed through `cabi_error`
 //!   (`qd_last_error`, `qd_version`, `qd_abi_version`, `qd_version_string`, `qd_tree_*`, `qd_verify_*`,
 //!   `qd_planner_*`, `qd_ngram_*`, `qd_batch_pool_*`)
@@ -30,6 +32,7 @@ pub const planner = @import("planner.zig");
 pub const drafters = @import("drafters.zig");
 pub const lookup = @import("lookup.zig");
 pub const rounds = @import("rounds.zig");
+pub const session = @import("session.zig");
 pub const c_abi = @import("c_abi.zig");
 pub const tree_draft = @import("tree_draft.zig");
 
@@ -52,18 +55,24 @@ pub const SpecTree = tree.TreeDraft;
 pub const ResolvedPath = tree.ResolvedPath;
 
 pub const VerifyError = verify.VerifyError;
+pub const TypicalAcceptance = verify.TypicalAcceptance;
+pub const AcceptanceMode = verify.AcceptanceMode;
+pub const AcceptanceParam = verify.AcceptanceParam;
 pub const ProposalKind = verify.ProposalKind;
 pub const VerifySeed = verify.VerifySeed;
 pub const Philox4x32 = verify.Philox4x32;
 pub const VerifyOptions = verify.VerifyOptions;
+pub const LazyVerifyOptions = verify.LazyVerifyOptions;
 pub const VerifyResult = verify.VerifyResult;
 pub const BatchVerifySlot = verify.BatchVerifySlot;
 pub const BatchVerifyResult = verify.BatchVerifyResult;
 pub const sampleCategorical = verify.sampleCategorical;
 pub const capAcceptedForTokenBudget = verify.capAcceptedForTokenBudget;
+pub const draftRule = verify.draftRule;
 pub const verifyGreedy = verify.verifyGreedy;
 pub const verifyGreedyWithOptions = verify.verifyGreedyWithOptions;
 pub const verifyStochasticFullVocab = verify.verifyStochasticFullVocab;
+pub const verifyTreeStochasticLazy = verify.verifyTreeStochasticLazy;
 pub const verifyBatchGreedy = verify.verifyBatchGreedy;
 pub const verifyBatchStochasticFullVocab = verify.verifyBatchStochasticFullVocab;
 
@@ -80,6 +89,17 @@ pub const SplashTreeTopology = planner.SplashTreeTopology;
 pub const allocateSplashTreeBudget = planner.allocateSplashTreeBudget;
 pub const SpecPlannerConfig = planner.SpecPlannerConfig;
 pub const SpecPlanner = planner.SpecPlanner;
+pub const MAX_GROUP_ROWS = planner.MAX_GROUP_ROWS;
+pub const GROUP_MAX_DEPTH = planner.GROUP_MAX_DEPTH;
+pub const GroupAction = planner.GroupAction;
+pub const GroupEntry = planner.GroupEntry;
+pub const GroupRecovery = planner.GroupRecovery;
+pub const GroupExecution = planner.GroupExecution;
+pub const groupAction = planner.groupAction;
+pub const groupEntry = planner.groupEntry;
+pub const groupProbeWidth = planner.groupProbeWidth;
+pub const shouldProbeGroup = planner.shouldProbeGroup;
+pub const planGroupExecution = planner.planGroupExecution;
 
 pub const DrafterError = drafters.DrafterError;
 pub const DrafterKind = drafters.DrafterKind;
@@ -95,9 +115,11 @@ pub const TreeBudget = drafters.TreeBudget;
 pub const EdgeCalibration = drafters.EdgeCalibration;
 pub const expandBestFirstTree = drafters.expandBestFirstTree;
 pub const DFlash2Config = drafters.DFlash2Config;
+pub const DFlash2DraftCallback = drafters.DFlash2DraftCallback;
 pub const DFlash2Controller = drafters.DFlash2Controller;
 pub const MtpConfig = drafters.MtpConfig;
 pub const MtpStepCandidates = drafters.MtpStepCandidates;
+pub const MtpDraftCallback = drafters.MtpDraftCallback;
 pub const MtpController = drafters.MtpController;
 pub const PackedDraftBatch = drafters.PackedDraftBatch;
 pub const SlotKvOp = drafters.SlotKvOp;
@@ -124,3 +146,13 @@ pub const RoundTiming = rounds.Timing;
 pub const RoundController = rounds.RoundController;
 pub const DepthBoundsError = rounds.DepthBoundsError;
 pub const DepthBounds = rounds.DepthBounds;
+
+pub const SessionError = session.SessionError;
+pub const SpecArm = session.SpecArm;
+pub const SamplingProfile = session.SamplingProfile;
+pub const SessionPolicy = session.SessionPolicy;
+pub const FinishReason = session.FinishReason;
+pub const RoundPlan = session.RoundPlan;
+pub const SinkCommitPlan = session.SinkCommitPlan;
+pub const RoundSessionConfig = session.RoundSessionConfig;
+pub const RoundSession = session.RoundSession;

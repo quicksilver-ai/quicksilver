@@ -7,10 +7,6 @@ package:
   language: zig
   description: "Native AMD RDNA assembly sampling kernels (gfx1151); endpoints: [hip] is a package-matching label for quickdevice's current gfx1151 mapping, not a runtime choice (#310)"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 endpoints:
   - hip
 

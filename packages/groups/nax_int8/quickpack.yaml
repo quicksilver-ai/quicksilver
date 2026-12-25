@@ -7,10 +7,6 @@ package:
   language: zig
   description: "Composable Apple Metal 4.0 NAX INT8 MatmulCore, activation/weight tile loaders, K-block scale folds, and epilogues"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 endpoints:
   - metal
 

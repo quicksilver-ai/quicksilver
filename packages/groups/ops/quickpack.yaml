@@ -7,10 +7,6 @@ package:
   language: zig
   description: "Single-owner foundation compute kernels (migrated verbatim from src/metal/qs_ops.metal)"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 endpoints:
   - metal
 

@@ -216,7 +216,7 @@ ln -s good-deny.yaml "$proj_pol/quickpack.yaml"
 run_expect_fail "M03-symlink" "$proj_pol" "quickpack.yaml" "$qpk" licenses
 run_expect_fail "M07-symlink" "$proj_pol" "quickpack.yaml" "$qpk" scan .
 
-# ── Group 2: Defaults (M04, M05, M06, M09, M10) ──────────────────────────────
+# ── Group 2: Defaults (M04, M09, M10) ────────────────────────────────────────
 proj_def="$work/proj-defaults"
 mkdir -p "$proj_def"
 make_mit_pkg "$proj_def/upstream_foo" foo
@@ -225,9 +225,6 @@ package:
   name: custom-named-app
   version: 9.9.9
   license: MIT
-toolchain:
-  quicksilver: v0.9.0
-  repo: https://example.com/fork.git
 scripts:
   greet: echo HELLO-SCRIPT
 libs:
@@ -242,8 +239,6 @@ YAML
 
 chmod 000 "$proj_def/quickpack.yaml"
 run_expect_fail "M04-chmod000" "$proj_def" "quickpack.yaml" "$qpk" notices
-run_expect_fail "M05-chmod000" "$proj_def" "quickpack.yaml" "$qpk" runtime approve --commit 1111111111111111111111111111111111111111
-run_expect_fail "M06-chmod000" "$proj_def" "quickpack.yaml" "$qpk" runtime install --allow-builds
 run_expect_fail "M09-chmod000" "$proj_def" "quickpack.yaml" "$qpk" greet
 if grep -Fq "unknown command or script" "$work/last.log"; then
     echo "FAIL [M09-chmod000]: diagnostic hid manifest error as unknown command" >&2
@@ -255,14 +250,12 @@ run_expect_fail_without "M11-verify-chmod000" "$proj_def" "failed to read" "not 
 run_expect_fail_without "M11-verify-plain-chmod000" "$proj_def" "failed to read" "not found" "$qpk" verify
 chmod 644 "$proj_def/quickpack.yaml"
 
-# Malformed manifest on M04, M05, M06, M09, M10
+# Malformed manifest on M04, M09, M10
 cat >> "$proj_def/quickpack.yaml" <<'YAML'
 limits:
   entries: 0
 YAML
 run_expect_fail "M04-malformed" "$proj_def" "quickpack.yaml" "$qpk" notices
-run_expect_fail "M05-malformed" "$proj_def" "quickpack.yaml" "$qpk" runtime approve --commit 1111111111111111111111111111111111111111
-run_expect_fail "M06-malformed" "$proj_def" "quickpack.yaml" "$qpk" runtime install --allow-builds
 run_expect_fail "M09-malformed" "$proj_def" "quickpack.yaml" "$qpk" greet
 run_expect_fail "M10-malformed" "$proj_def" "quickpack.yaml" "$qpk" resolve foo
 
@@ -417,52 +410,7 @@ run_expect_fail "L01-licenses-dangling-lock" "$proj_lock" "quickpack.lock" "$qpk
 run_expect_fail "L01-run-dangling-lock" "$proj_lock" "quickpack.lock" "$qpk" run hi
 run_expect_fail "L02-scan-dangling-lock" "$proj_lock" "quickpack.lock" "$qpk" scan .
 
-# ── Group 7: Stat (RT02, A01) ────────────────────────────────────────────────
-# RT02: .quickpack chmod 000 and symlink on `qpk runtime use`
-rt_home="$work/rt-home"
-mkdir -p "$rt_home"
-rt_repo="$work/rt-upstream"
-rt_tools="$work/rt-tools"
-mkdir -p "$rt_repo" "$rt_tools"
-cat > "$rt_tools/zig" <<'SH'
-#!/bin/sh
-set -eu
-mkdir -p zig-out/bin zig-out/lib
-cp generation zig-out/bin/qpk
-chmod +x zig-out/bin/qpk
-cp generation zig-out/lib/libquicksilver.dylib
-cp generation zig-out/lib/libquicksilver.so
-SH
-chmod +x "$rt_tools/zig"
-
-git -C "$rt_repo" init -q -b main
-printf 'gen-v1\n' > "$rt_repo/generation"
-git -C "$rt_repo" -c commit.gpgsign=false -c user.name=test -c user.email=test@example.invalid add generation
-git -C "$rt_repo" -c commit.gpgsign=false -c user.name=test -c user.email=test@example.invalid commit -qm v1
-git -C "$rt_repo" tag v1
-rt_sha1=$(git -C "$rt_repo" rev-parse HEAD)
-rt_url="https://github.com/fixture/quicksilver-symhome.git"
-
-# Install a real verified `v1` runtime slot into `$rt_home` (with `.qpk-runtime` marker).
-(
-    cd "$work"
-    env QUICKPACK_HOME="$rt_home" PATH="$rt_tools:$PATH" \
-        GIT_CONFIG_COUNT=1 GIT_ALLOW_PROTOCOL=file \
-        GIT_CONFIG_KEY_0="url.file://$rt_repo.insteadOf" GIT_CONFIG_VALUE_0="$rt_url" \
-        "$qpk" runtime install v1 --repo "$rt_url" --commit "$rt_sha1" --allow-builds >/dev/null
-)
-
-proj_rt02="$work/proj-rt02"
-mkdir -p "$proj_rt02/.quickpack"
-chmod 000 "$proj_rt02/.quickpack"
-run_expect_fail "RT02-store-chmod000" "$proj_rt02" "" env QUICKPACK_HOME="$rt_home" "$qpk" runtime use v1
-chmod 755 "$proj_rt02/.quickpack"
-
-rm -rf "$proj_rt02/.quickpack"
-mkdir -p "$work/outside-rt-store"
-ln -s "$work/outside-rt-store" "$proj_rt02/.quickpack"
-run_expect_fail "RT02-store-symlink" "$proj_rt02" ".quickpack" env QUICKPACK_HOME="$rt_home" "$qpk" runtime use v1
-
+# ── Group 7: Stat (A01) ──────────────────────────────────────────────────────
 # A01: quickpack.yaml symlink / directory in adapted package with allow: ['*']
 proj_a01="$work/proj-a01"
 mkdir -p "$proj_a01/vendor/badpkg"
@@ -591,58 +539,6 @@ mkdir -p "$proj_t10/vendor"
 make_mit_non_native_pkg "$proj_t10/vendor/mitpkg"
 run_expect_code "T10-adapt-no-manifest" "$proj_t10" 0 "adapter=make" "$qpk" adapt vendor/mitpkg
 run_expect_code "T10-licenses-no-manifest" "$proj_t10" 0 "0 locked package" "$qpk" licenses
-run_expect_code "T10-runtime-approve-no-manifest" "$proj_t10" 0 "approved runtime" "$qpk" runtime approve --commit 2222222222222222222222222222222222222222
-run_expect_code "T10-runtime-use-no-store" "$proj_t10" 0 "active Quicksilver runtime" env QUICKPACK_HOME="$rt_home" "$qpk" runtime use v1
-
-# ── Runtime anchor: symlinked HOME install + rollback work, symlinked toolchains/quicksilver/<v> refused ──
-real_home="$work/real-home"
-sym_home="$work/sym-home"
-mkdir -p "$real_home"
-ln -s "$real_home" "$sym_home"
-
-printf 'gen-v2\n' > "$rt_repo/generation"
-git -C "$rt_repo" -c commit.gpgsign=false -c user.name=test -c user.email=test@example.invalid add generation
-git -C "$rt_repo" -c commit.gpgsign=false -c user.name=test -c user.email=test@example.invalid commit -qm v2
-rt_sha2=$(git -C "$rt_repo" rev-parse HEAD)
-
-proj_rt_sym="$work/proj-rt-sym"
-mkdir -p "$proj_rt_sym"
-
-# Install v1 (sha1), then upgrade to v2 (sha2), then rollback to v1 — all through symlinked HOME!
-git -C "$rt_repo" reset --hard -q "$rt_sha1"
-run_expect_code "RT-anchor-symhome-install-1" "$proj_rt_sym" 0 "installed Quicksilver" \
-    env -u QUICKPACK_HOME HOME="$sym_home" PATH="$rt_tools:$PATH" \
-    GIT_CONFIG_COUNT=1 GIT_ALLOW_PROTOCOL=file \
-    GIT_CONFIG_KEY_0="url.file://$rt_repo.insteadOf" GIT_CONFIG_VALUE_0="$rt_url" \
-    "$qpk" runtime install main --repo "$rt_url" --commit "$rt_sha1" --allow-builds
-
-git -C "$rt_repo" reset --hard -q "$rt_sha2"
-run_expect_code "RT-anchor-symhome-install-2" "$proj_rt_sym" 0 "installed Quicksilver" \
-    env -u QUICKPACK_HOME HOME="$sym_home" PATH="$rt_tools:$PATH" \
-    GIT_CONFIG_COUNT=1 GIT_ALLOW_PROTOCOL=file \
-    GIT_CONFIG_KEY_0="url.file://$rt_repo.insteadOf" GIT_CONFIG_VALUE_0="$rt_url" \
-    "$qpk" runtime install main --repo "$rt_url" --commit "$rt_sha2" --allow-builds
-
-if [[ "$(cat "$real_home/.quickpack/toolchains/quicksilver/main/bin/qpk")" != "gen-v2" ]]; then
-    echo "FAIL [RT-anchor-symhome-install-2]: expected gen-v2" >&2
-    exit 1
-fi
-
-run_expect_code "RT-anchor-symhome-rollback" "$proj_rt_sym" 0 "" \
-    env -u QUICKPACK_HOME HOME="$sym_home" "$qpk" runtime rollback main
-
-if [[ "$(cat "$real_home/.quickpack/toolchains/quicksilver/main/bin/qpk")" != "gen-v1" ]]; then
-    echo "FAIL [RT-anchor-symhome-rollback]: rollback did not restore gen-v1" >&2
-    exit 1
-fi
-echo "PASS [RT-anchor-symhome-rollback-verified]"
-pass_count=$((pass_count + 1))
-
-# Symlinked toolchains/quicksilver/<v> is refused even through symlinked HOME:
-mkdir -p "$work/outside-rt-v2/bin" "$work/outside-rt-v2/lib"
-ln -s "$work/outside-rt-v2" "$real_home/.quickpack/toolchains/quicksilver/v2"
-run_expect_fail "RT-anchor-symlink-version-refused" "$proj_rt_sym" "PathEscape" \
-    env -u QUICKPACK_HOME HOME="$sym_home" "$qpk" runtime use v2
 
 # ── #1086 Row 5: write paths (add, update, remove <dep>) across Cases A-D ────
 # Every non-ok/non-match store outcome triggers a clean full walk, exits 0,

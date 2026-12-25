@@ -13739,6 +13739,7 @@ fn encodeSliceUpdatePlan(
     slice_plan: *const SliceUpdatePlan,
     is_inplace: bool,
 ) ext.Error!void {
+    if (is_inplace) std.debug.assert(dst.isWritable(.gpu));
     if (slice_plan.total_elems == 0) return;
     const nd: usize = dst.meta().ndim;
     const slice_dims = slice_plan.slice_dims;
