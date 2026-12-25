@@ -592,7 +592,7 @@ pub const EngineRuntime = struct {
         // whose declared `load_bytes` exceeds `o.memory_budget` without loading weights.
         if (o.memory_budget > 0) {
             var est_bytes: u64 = 0;
-            const lbv = vtable.load_bytes.?(o, &est_bytes);
+            const lbv = abi.Verdict.accept(vtable.load_bytes.?(o, &est_bytes));
             if (lbv.isOk() and est_bytes > o.memory_budget) {
                 out_verdict.* = abi.Verdict.refuse(.failed, "model load_bytes exceeds memory_budget");
                 return null;
@@ -661,7 +661,8 @@ pub const EngineRuntime = struct {
         var raw_m_info: mv.QsModelInfo = .{};
         var open_v: abi.Verdict = .{};
         const model_handle = self.vtable.open.?(o, &raw_m_info, &open_v) orelse {
-            const v = if (open_v.validate() and !open_v.isOk()) open_v else abi.Verdict.refuse(.failed, "model open failed");
+            const accepted = abi.Verdict.accept(open_v);
+            const v = if (!accepted.isOk()) accepted else abi.Verdict.refuse(.failed, "model open failed");
             self.finishOpenHandshake(handshake, false, v);
             return;
         };
@@ -1130,14 +1131,14 @@ pub const EngineRuntime = struct {
 
         var slot: u64 = 0;
         var cached: u32 = 0;
-        const alloc_v = self.vtable.alloc_slot.?(
+        const alloc_v = abi.Verdict.accept(self.vtable.alloc_slot.?(
             self.model_handle,
             req.id,
             abi.span(u32, req.prompt),
             &req.cache,
             &slot,
             &cached,
-        );
+        ));
         if (!alloc_v.isOk()) {
             self.inbox.complete(req, .failed, alloc_v);
             return;
@@ -1148,7 +1149,7 @@ pub const EngineRuntime = struct {
         // Ensure at least the last prompt token is evaluated so prefill produces next-token logits.
         if (eff_cached == prompt_len and prompt_len > 0) {
             eff_cached = prompt_len - 1;
-            const rw_v = self.vtable.rewind_slot.?(self.model_handle, slot, eff_cached);
+            const rw_v = abi.Verdict.accept(self.vtable.rewind_slot.?(self.model_handle, slot, eff_cached));
             if (!rw_v.isOk()) {
                 self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
                 self.refreshMemorySnapshot();
@@ -1218,7 +1219,7 @@ pub const EngineRuntime = struct {
         const chunk = req.prompt[start .. start + step_len];
 
         var logits_written: usize = 0;
-        const pv = self.vtable.prefill.?(
+        const pv = abi.Verdict.accept(self.vtable.prefill.?(
             self.model_handle,
             lane.slot,
             abi.span(u32, chunk),
@@ -1227,7 +1228,7 @@ pub const EngineRuntime = struct {
             if (is_last) logits_work.ptr else null,
             if (is_last) logits_work.len else 0,
             &logits_written,
-        );
+        ));
         if (!pv.isOk()) {
             self.finishLane(lanes, idx, .failed, pv);
             return true;
@@ -1346,14 +1347,14 @@ pub const EngineRuntime = struct {
         const vocab: usize = self.vocab_size;
         const expected_floats = b * vocab;
         var written_floats: usize = 0;
-        const dv = self.vtable.decode_step.?(
+        const dv = abi.Verdict.accept(self.vtable.decode_step.?(
             self.model_handle,
             abi.span(u64, batch_slots[0..b]),
             abi.span(u32, batch_tokens[0..b]),
             batch_logits_flat.ptr,
             expected_floats,
             &written_floats,
-        );
+        ));
         if (!dv.isOk()) {
             var k = b;
             while (k > 0) {
@@ -1522,7 +1523,7 @@ pub const EngineRuntime = struct {
         // Rewind KV cache if any draft token was rejected.
         const new_kv_len: u32 = lane.kv_len + 1 + @as(u32, @intCast(outcome.accepted));
         if (outcome.accepted < k) {
-            const rw_v = self.vtable.rewind_slot.?(self.model_handle, lane.slot, new_kv_len);
+            const rw_v = abi.Verdict.accept(self.vtable.rewind_slot.?(self.model_handle, lane.slot, new_kv_len));
             if (!rw_v.isOk()) {
                 self.finishLane(lanes, idx, .failed, rw_v);
                 return true;
@@ -1611,8 +1612,8 @@ fn cLoadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
     const json_v = EngineRuntime.validateOpenJsonFields(o);
     if (!json_v.isOk()) return json_v;
     var v: abi.Verdict = .{};
-    const vt = mv.global_registry.findForProbe(o.model_dir, o.config_json, &v) orelse return v;
-    return vt.load_bytes.?(o, bytes);
+    const vt = mv.global_registry.findForProbe(o.model_dir, o.config_json, &v) orelse return abi.Verdict.accept(v);
+    return abi.Verdict.accept(vt.load_bytes.?(o, bytes));
 }
 
 fn cContextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
@@ -1623,7 +1624,7 @@ fn cContextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
         out.* = if (o.context > 0) o.context else default_context_window;
         return abi.Verdict.ok;
     };
-    if (vt.context_for) |cf| return cf(o, out);
+    if (vt.context_for) |cf| return abi.Verdict.accept(cf(o, out));
     out.* = if (o.context > 0) o.context else default_context_window;
     return abi.Verdict.ok;
 }

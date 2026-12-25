@@ -98,6 +98,12 @@ pub const rows = [_]Row{
             },
         },
     },
+    // Bans direct field access (`.field`), deref (`.*`), and `@field` on pointers to plugin
+    // ABI structs outside the copy-in / struct-definition owners. Tracks function parameters,
+    // typed/untyped variable bindings, `@as`/`@ptrCast`/`@alignCast`/`@constCast`, `if`/`while`/
+    // `for`/`switch` captures, same-file type aliases (`const T = qe.Event`), and same-file
+    // struct fields of type `*const AbiType`. Single-file AST scope: pointer fields or type
+    // aliases declared in another file are not resolved across imports.
     .{
         .id = "PLG-COPYIN",
         .added_by = "#896",
@@ -365,6 +371,19 @@ test "PLG-COPYIN (#896): bans direct field access and deref on plugin ABI pointe
         // Optional payload capture + @field bypasses
         .{ .path = "src/mlx_compat/c_abi.zig", .src = "pub fn f(desc: ?*const ext.QsOpDesc) void { if (desc) |d| _ = d.struct_size; }\n" },
         .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(ev: *const qe.Event) void { _ = @field(ev, \"kind\"); }\n" },
+        // B3-B: @as / @ptrCast on untyped var decl and inline expression
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(raw_ev: *const anyopaque) void { const p = @as(*const qe.Event, @ptrCast(raw_ev)); _ = p.kind; }\n" },
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(raw_ev: *const anyopaque) void { _ = @as(*const qe.Event, @ptrCast(raw_ev)).kind; }\n" },
+        // B3-C: same-file type alias and pointer-type alias
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "const PlantEv = qe.Event;\npub fn f(e: *const PlantEv) void { _ = e.kind; }\n" },
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "const PlantEvPtr = *const qe.Event;\npub fn f(e: PlantEvPtr) void { _ = e.kind; }\n" },
+        // B3-D: same-file struct field holding *const qe.Event
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "const Holder = struct { p: *const qe.Event };\npub fn f(h: Holder) void { _ = h.p.kind; }\n" },
+        // B3 captures: while, for (slice & tuple), and switch payload captures
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(ev: ?*const qe.Event) void { while (ev) |e| { _ = e.kind; break; } }\n" },
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(evs: []const *const qe.Event) void { for (evs) |e| { _ = e.kind; } }\n" },
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(ev: *const qe.Event) void { for (.{ev}) |e| { _ = e.kind; } }\n" },
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(ev: *const qe.Event) void { switch (ev) { else => |e| _ = e.kind } }\n" },
     };
 
     for (bad_cases) |bc| {
@@ -376,6 +395,20 @@ test "PLG-COPYIN (#896): bans direct field access and deref on plugin ABI pointe
         try zc.rules.checkBytes(a, bc.path, bc.src, &single, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single, NO_ALLOW, &rep);
         try std.testing.expect(hasFindingId(&rep, "PLG-COPYIN"));
+    }
+
+    // Documented single-file AST limit: a struct field whose type is declared in another file
+    // cannot be inferred without cross-file type resolution.
+    {
+        const cross_file = "pub fn f(h: ExternalHolder) void { _ = h.p.kind; }\n";
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "packages/fsopen/src/plugin_boundary.zig", "pub fn copyIn() void {}\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickserve/src/stream_bridge.zig", cross_file, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 
     // Passing control: passing raw_ev to pb.copyInExact and reading fields on the host copy passes.

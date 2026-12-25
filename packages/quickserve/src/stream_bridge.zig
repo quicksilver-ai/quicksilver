@@ -99,6 +99,8 @@ pub const RequestBridge = struct {
     has_update: bool = false,
     prompt_tokens: u32 = 0,
     cached_tokens: u32 = 0,
+    invalid_event_failed: bool = false,
+    invalid_event_verdict: qe.Verdict = .{},
     finish_reason: qe.Reason = .stop,
     finish_verdict: qe.Verdict = .{},
     finish_stats: diag.CapturedStats = .{},
@@ -137,14 +139,13 @@ pub const RequestBridge = struct {
     }
 
     fn failInvalidEvent(self: *RequestBridge) qe.Action {
+        // Keep the bridge alive until the engine delivers its valid terminal `.finished` callback
+        // (`finished_atomic` is set only there, so ActiveGeneration.deinit never frees the bridge
+        // while the engine still holds its Sink.ctx).
         self.mu.lockUncancelable(self.io);
-        if (!self.finished_atomic.load(.acquire)) {
-            self.finish_reason = .failed;
-            self.finish_verdict = qe.Verdict.refuse(.failed, "engine emitted invalid Event struct");
-            self.finish_stats = .{};
-            self.finished_atomic.store(true, .release);
-            self.has_update = true;
-            self.cond.broadcast(self.io);
+        if (!self.invalid_event_failed) {
+            self.invalid_event_failed = true;
+            self.invalid_event_verdict = qe.Verdict.refuse(.failed, "engine emitted invalid Event struct");
         }
         self.mu.unlock(self.io);
         return .stop;
@@ -157,6 +158,10 @@ pub const RequestBridge = struct {
         switch (ev.kind) {
             .prefilled => {
                 self.mu.lockUncancelable(self.io);
+                if (self.invalid_event_failed) {
+                    self.mu.unlock(self.io);
+                    return .stop;
+                }
                 self.cached_tokens = ev.cached;
                 if (ev.prompt_tokens > 0) self.prompt_tokens = ev.prompt_tokens;
                 self.has_update = true;
@@ -168,6 +173,10 @@ pub const RequestBridge = struct {
                 if (self.cancel_requested.load(.acquire)) {
                     return .stop;
                 }
+                self.mu.lockUncancelable(self.io);
+                const already_failed = self.invalid_event_failed;
+                self.mu.unlock(self.io);
+                if (already_failed) return .stop;
                 const toks = ev.tokensSlice();
                 const lps = ev.logprobsSlice();
                 for (toks, 0..) |tok_id, i| {
@@ -215,11 +224,17 @@ pub const RequestBridge = struct {
             },
             .finished => {
                 self.mu.lockUncancelable(self.io);
-                if (ev.prompt_tokens > 0) self.prompt_tokens = ev.prompt_tokens;
-                if (ev.cached > 0 and self.cached_tokens == 0) self.cached_tokens = ev.cached;
-                self.finish_reason = ev.reason;
-                self.finish_verdict = ev.verdict;
-                self.finish_stats = if (ev.hasStats()) diag.CapturedStats.capture(ev.stats) else .{};
+                if (self.invalid_event_failed) {
+                    self.finish_reason = .failed;
+                    self.finish_verdict = self.invalid_event_verdict;
+                    self.finish_stats = .{};
+                } else {
+                    if (ev.prompt_tokens > 0) self.prompt_tokens = ev.prompt_tokens;
+                    if (ev.cached > 0 and self.cached_tokens == 0) self.cached_tokens = ev.cached;
+                    self.finish_reason = ev.reason;
+                    self.finish_verdict = ev.verdict;
+                    self.finish_stats = if (ev.hasStats()) diag.CapturedStats.capture(ev.stats) else .{};
+                }
                 self.finished_atomic.store(true, .release);
                 self.has_update = true;
                 self.cond.broadcast(self.io);
@@ -227,6 +242,10 @@ pub const RequestBridge = struct {
                 return .go;
             },
             .audio => {
+                self.mu.lockUncancelable(self.io);
+                const already_failed = self.invalid_event_failed;
+                self.mu.unlock(self.io);
+                if (already_failed) return .stop;
                 return if (self.cancel_requested.load(.acquire)) .stop else .go;
             },
         }

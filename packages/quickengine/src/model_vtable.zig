@@ -417,7 +417,8 @@ pub const ModelRegistry = struct {
                 out_verdict.* = .{};
                 return vt;
             }
-            if (!v.isOk()) last_refusal = v;
+            const accepted = abi.Verdict.accept(v);
+            if (!accepted.isOk()) last_refusal = accepted;
         }
         out_verdict.* = last_refusal;
         return null;

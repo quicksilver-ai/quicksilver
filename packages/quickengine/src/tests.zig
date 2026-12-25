@@ -569,7 +569,7 @@ const CollectedReq = struct {
     gate_callback: bool = false,
     gate_hit: std.atomic.Value(bool) = .init(false),
     gate_release: std.atomic.Value(bool) = .init(false),
-    callback_trim_eng: ?*const abi.Engine = null,
+    callback_trim_eng: ?abi.Engine = null,
     callback_trim_handle: ?*anyopaque = null,
     callback_trim_model: ?*MockModel = null,
     callback_trim_done: std.atomic.Value(bool) = .init(false),
@@ -1361,7 +1361,7 @@ test "T01: trim mid-prefill waits for step boundary and callback-originated trim
     try std.testing.expect(mem_before.cache > 0);
 
     var cb_col: CollectedReq = .{
-        .callback_trim_eng = eng,
+        .callback_trim_eng = eng.*,
         .callback_trim_handle = handle,
         .callback_trim_model = m,
     };
@@ -2466,4 +2466,28 @@ test "#409 E01 (TSan): concurrent submit/cancel/status/memory/trim/tokenize/repo
     }
 
     try std.testing.expectEqual(@as(u32, 0), MockModel.post_close_hook_calls.load(.acquire));
+}
+
+test "#896 B2: Verdict.accept sanitizes invalid enum code and unterminated why without UB" {
+    // 1. Valid verdict passes through unchanged.
+    const good = abi.Verdict.refuse(.busy, "queue full");
+    const acc_good = abi.Verdict.accept(good);
+    try std.testing.expectEqual(abi.Verdict.Code.busy, acc_good.code);
+    try std.testing.expectEqualStrings("queue full", acc_good.whySlice());
+
+    // 2. Invalid enum tag byte (77) becomes .failed refusal.
+    var bad_code_bytes: [@sizeOf(abi.Verdict)]u8 align(@alignOf(abi.Verdict)) = @splat(0);
+    bad_code_bytes[@offsetOf(abi.Verdict, "code")] = 77;
+    const raw_bad_code = @as(*const abi.Verdict, @ptrCast(&bad_code_bytes)).*;
+    const acc_bad_code = abi.Verdict.accept(raw_bad_code);
+    try std.testing.expectEqual(abi.Verdict.Code.failed, acc_bad_code.code);
+    try std.testing.expect(std.mem.indexOf(u8, acc_bad_code.whySlice(), "invalid Verdict") != null);
+
+    // 3. Unterminated `why` buffer becomes .failed refusal.
+    var bad_why_bytes: [@sizeOf(abi.Verdict)]u8 align(@alignOf(abi.Verdict)) = @splat('X');
+    bad_why_bytes[@offsetOf(abi.Verdict, "code")] = @intFromEnum(abi.Verdict.Code.unsupported);
+    const raw_bad_why = @as(*const abi.Verdict, @ptrCast(&bad_why_bytes)).*;
+    const acc_bad_why = abi.Verdict.accept(raw_bad_why);
+    try std.testing.expectEqual(abi.Verdict.Code.failed, acc_bad_why.code);
+    try std.testing.expect(std.mem.indexOf(u8, acc_bad_why.whySlice(), "invalid Verdict") != null);
 }

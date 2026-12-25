@@ -171,19 +171,18 @@ const V1CompatAdapter = struct {
     const V1SinkBridge = struct {
         allocator: Allocator,
         v2_sink: qe.Sink,
+        failed_invalid: bool = false,
+        invalid_verdict: qe.Verdict = .{},
 
         fn onEvent(ctx: *anyopaque, id: u64, raw_ev1: *const qe.v1.Event) callconv(.c) qe.v1.Action {
             const self: *V1SinkBridge = @ptrCast(@alignCast(ctx));
             const ev1 = pb.copyIn(qe.v1.Event, raw_ev1, qe.v1.Event.min_size) catch {
-                const v2_sink = self.v2_sink;
-                const alloc = self.allocator;
-                alloc.destroy(self);
-                const err_ev: qe.Event = .{
-                    .kind = .finished,
-                    .reason = .failed,
-                    .verdict = qe.Verdict.refuse(.failed, "v1 engine emitted invalid Event struct"),
-                };
-                _ = v2_sink.event(v2_sink.ctx, id, &err_ev);
+                // Bridge stays alive until the engine delivers its terminal `.finished` callback.
+                // Mark sticky failure and request `.stop` so later callbacks never UAF this bridge.
+                if (!self.failed_invalid) {
+                    self.failed_invalid = true;
+                    self.invalid_verdict = qe.Verdict.refuse(.failed, "v1 engine emitted invalid Event struct");
+                }
                 return .stop;
             };
             const kind: qe.EventKind = switch (ev1.kind) {
@@ -192,6 +191,7 @@ const V1CompatAdapter = struct {
                 .finished => .finished,
                 .audio => .audio,
             };
+            if (kind != .finished and self.failed_invalid) return .stop;
             const reason: qe.Reason = switch (ev1.reason) {
                 .stop => .stop,
                 .length => .length,
@@ -259,7 +259,11 @@ const V1CompatAdapter = struct {
                     };
                 },
                 .finished => {
-                    var ev2: qe.Event = .{
+                    var ev2: qe.Event = if (self.failed_invalid) .{
+                        .kind = .finished,
+                        .reason = .failed,
+                        .verdict = self.invalid_verdict,
+                    } else .{
                         .kind = .finished,
                         .cached = ev1.cached,
                         .reason = reason,
@@ -271,34 +275,35 @@ const V1CompatAdapter = struct {
                         .refused_needed = if (has_refused_needed) ev1.refused_needed else 0,
                         .refused_available = if (has_refused_avail) ev1.refused_available else 0,
                     };
-                    if (has_finish_details) {
-                        const fd_raw = if (ev1.finish_details.ptr) |p| p[0..ev1.finish_details.len] else &.{};
-                        if (fd_raw.len > 0) {
-                            ev2.finish_details = qe.encodeStrTrunc(qe.MAX_FINISH_DETAILS_BYTES, fd_raw);
+                    if (!self.failed_invalid) {
+                        if (has_finish_details) {
+                            const fd_raw = if (ev1.finish_details.ptr) |p| p[0..ev1.finish_details.len] else &.{};
+                            if (fd_raw.len > 0) {
+                                ev2.finish_details = qe.encodeStrTrunc(qe.MAX_FINISH_DETAILS_BYTES, fd_raw);
+                            }
                         }
-                    }
-                    if (ev1.stats != null) {
-                        if (pb.copyIn(qe.v1.Stats, ev1.stats, @sizeOf(u32))) |s1| {
-                            ev2.has_stats = 1;
-                            if (s1.size >= @offsetOf(qe.v1.Stats, "rounds") + @sizeOf(u64)) ev2.stats.rounds = s1.rounds;
-                            if (s1.size >= @offsetOf(qe.v1.Stats, "drafted") + @sizeOf(u64)) ev2.stats.drafted = s1.drafted;
-                            if (s1.size >= @offsetOf(qe.v1.Stats, "accepted") + @sizeOf(u64)) ev2.stats.accepted = s1.accepted;
-                            if (s1.size >= @offsetOf(qe.v1.Stats, "prefill_ns") + @sizeOf(u64)) ev2.stats.prefill_ns = s1.prefill_ns;
-                            if (s1.size >= @offsetOf(qe.v1.Stats, "decode_ns") + @sizeOf(u64)) ev2.stats.decode_ns = s1.decode_ns;
-                            if (s1.size >= @offsetOf(qe.v1.Stats, "spec_mode") + @sizeOf(qe.v1.Str)) {
-                                const sm = if (s1.spec_mode.ptr) |p| p[0..s1.spec_mode.len] else &.{};
-                                if (sm.len > 0) ev2.stats.spec_mode = qe.encodeStrTrunc(qe.MAX_SPEC_MODE_BYTES, sm);
-                            }
-                            if (s1.size >= @offsetOf(qe.v1.Stats, "telemetry_json") + @sizeOf(qe.v1.Str)) {
-                                const tj = if (s1.telemetry_json.ptr) |p| p[0..s1.telemetry_json.len] else &.{};
-                                if (tj.len > 0) ev2.stats.telemetry_json = qe.encodeStrTrunc(qe.MAX_TELEMETRY_JSON_BYTES, tj);
-                            }
-                        } else |_| {}
+                        if (ev1.stats != null) {
+                            if (pb.copyIn(qe.v1.Stats, ev1.stats, @sizeOf(u32))) |s1| {
+                                ev2.has_stats = 1;
+                                if (s1.size >= @offsetOf(qe.v1.Stats, "rounds") + @sizeOf(u64)) ev2.stats.rounds = s1.rounds;
+                                if (s1.size >= @offsetOf(qe.v1.Stats, "drafted") + @sizeOf(u64)) ev2.stats.drafted = s1.drafted;
+                                if (s1.size >= @offsetOf(qe.v1.Stats, "accepted") + @sizeOf(u64)) ev2.stats.accepted = s1.accepted;
+                                if (s1.size >= @offsetOf(qe.v1.Stats, "prefill_ns") + @sizeOf(u64)) ev2.stats.prefill_ns = s1.prefill_ns;
+                                if (s1.size >= @offsetOf(qe.v1.Stats, "decode_ns") + @sizeOf(u64)) ev2.stats.decode_ns = s1.decode_ns;
+                                if (s1.size >= @offsetOf(qe.v1.Stats, "spec_mode") + @sizeOf(qe.v1.Str)) {
+                                    const sm = if (s1.spec_mode.ptr) |p| p[0..s1.spec_mode.len] else &.{};
+                                    if (sm.len > 0) ev2.stats.spec_mode = qe.encodeStrTrunc(qe.MAX_SPEC_MODE_BYTES, sm);
+                                }
+                                if (s1.size >= @offsetOf(qe.v1.Stats, "telemetry_json") + @sizeOf(qe.v1.Str)) {
+                                    const tj = if (s1.telemetry_json.ptr) |p| p[0..s1.telemetry_json.len] else &.{};
+                                    if (tj.len > 0) ev2.stats.telemetry_json = qe.encodeStrTrunc(qe.MAX_TELEMETRY_JSON_BYTES, tj);
+                                }
+                            } else |_| {}
+                        }
                     }
                     const v2_sink = self.v2_sink;
                     const alloc = self.allocator;
-                    // Destroy bridge after copying out the terminal event and before/after forwarding.
-                    // Terminal event is guaranteed to be the final callback for this request.
+                    // Destroy bridge only upon receiving a valid terminal `.finished` event.
                     alloc.destroy(self);
                     return switch (v2_sink.event(v2_sink.ctx, id, &ev2)) {
                         .go => .go,
@@ -456,7 +461,7 @@ pub const EngineHost = struct {
         // Preflight check BEFORE calling `table.open` (#1028).
         if (cfg.memory_budget > 0) {
             var est_bytes: u64 = 0;
-            const lbv = table.load_bytes.?(&open_args, &est_bytes);
+            const lbv = qe.Verdict.accept(table.load_bytes.?(&open_args, &est_bytes));
             if (lbv.isOk() and est_bytes > cfg.memory_budget) {
                 host_state.opening.store(false, .release);
                 if (out_verdict) |ov| {
@@ -475,7 +480,7 @@ pub const EngineHost = struct {
         const handle = table.open.?(&open_args, &raw_info, &verdict) orelse {
             host_state.opening.store(false, .release);
             if (out_verdict) |ov| {
-                ov.* = if (verdict.validate()) verdict else qe.Verdict.refuse(.failed, "engine open failed");
+                ov.* = qe.Verdict.accept(verdict);
             }
             return error.EngineOpenFailed;
         };
@@ -838,7 +843,7 @@ pub const EngineHost = struct {
 
     pub fn submit(self: *const EngineHost, id: u64, req: *const qe.Request, sink: qe.Sink) qe.Verdict {
         return switch (self.dispatch) {
-            .v2 => |t| t.submit.?(self.handle, id, req, sink),
+            .v2 => |t| qe.Verdict.accept(t.submit.?(self.handle, id, req, sink)),
             .v1_compat => |*a| a.submit(self.allocator, self.handle, id, req, sink),
         };
     }

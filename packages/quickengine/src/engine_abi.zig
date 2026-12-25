@@ -120,9 +120,18 @@ pub const Verdict = extern struct {
     }
 
     pub fn validate(self: *const Verdict) bool {
-        _ = std.enums.fromInt(Code, @intFromEnum(self.code)) orelse return false;
+        const raw_code = std.mem.asBytes(self)[@offsetOf(Verdict, "code")];
+        _ = std.enums.fromInt(Code, raw_code) orelse return false;
         _ = pb.acceptStr(&self.why) catch return false;
         return true;
+    }
+
+    /// Single owner for accepting a plugin-supplied `Verdict` (returned by value or via
+    /// out-parameter): validates raw enum/string bytes without UB and substitutes a safe
+    /// host refusal on invalid data.
+    pub fn accept(raw: Verdict) Verdict {
+        var copy = raw;
+        return if (copy.validate()) copy else refuse(.failed, "plugin returned invalid Verdict");
     }
 };
 

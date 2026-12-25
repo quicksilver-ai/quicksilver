@@ -5259,8 +5259,9 @@ test "diag.findSiblingExeAlloc: resolves symlinked Homebrew-style bin dirs and s
 
 test "#896: RequestBridge refuses bad Event enum/bool bytes, short events, and oversized events via copyIn" {
     const io = std.testing.io;
+    const term_ev: qe.Event = .{ .kind = .finished, .reason = .stop, .verdict = .ok };
 
-    // 1. Bad EventKind byte (99) -> returns .stop and records terminal .failed verdict (no panic/UB).
+    // 1. Bad EventKind byte (99) -> returns .stop without finishing early; valid terminal .finished completes as .failed.
     {
         var bridge = qs.RequestBridge.init(io, null);
         const s = bridge.sink();
@@ -5269,12 +5270,14 @@ test "#896: RequestBridge refuses bad Event enum/bool bytes, short events, and o
         raw_bytes[@offsetOf(qe.Event, "kind")] = 99;
         const act = s.event(s.ctx, 1, @ptrCast(&raw_bytes));
         try std.testing.expectEqual(qe.Action.stop, act);
+        try std.testing.expect(!bridge.finished_atomic.load(.acquire));
+        _ = s.event(s.ctx, 1, &term_ev);
         const term = bridge.waitFinished();
         try std.testing.expectEqual(qe.Reason.failed, term.reason);
         try std.testing.expectEqual(qe.Verdict.Code.failed, term.verdict.code);
     }
 
-    // 2. Bad Verdict.Code byte inside Event.verdict -> refused before reaching openai.mapVerdictError.
+    // 2. Bad Verdict.Code byte inside Event.verdict -> refused; stays alive until valid .finished.
     {
         var bridge = qs.RequestBridge.init(io, null);
         const s = bridge.sink();
@@ -5283,12 +5286,14 @@ test "#896: RequestBridge refuses bad Event enum/bool bytes, short events, and o
         raw_bytes[@offsetOf(qe.Event, "verdict") + @offsetOf(qe.Verdict, "code")] = 77;
         const act = s.event(s.ctx, 2, @ptrCast(&raw_bytes));
         try std.testing.expectEqual(qe.Action.stop, act);
+        try std.testing.expect(!bridge.finished_atomic.load(.acquire));
+        _ = s.event(s.ctx, 2, &term_ev);
         const term = bridge.waitFinished();
         try std.testing.expectEqual(qe.Reason.failed, term.reason);
         try std.testing.expectEqual(qe.Verdict.Code.failed, term.verdict.code);
     }
 
-    // 3. Invalid has_stats wire bool byte (2) -> refused.
+    // 3. Invalid has_stats wire bool byte (2) -> refused; stays alive until valid .finished.
     {
         var bridge = qs.RequestBridge.init(io, null);
         const s = bridge.sink();
@@ -5297,6 +5302,8 @@ test "#896: RequestBridge refuses bad Event enum/bool bytes, short events, and o
         raw_bytes[@offsetOf(qe.Event, "has_stats")] = 2;
         const act = s.event(s.ctx, 3, @ptrCast(&raw_bytes));
         try std.testing.expectEqual(qe.Action.stop, act);
+        try std.testing.expect(!bridge.finished_atomic.load(.acquire));
+        _ = s.event(s.ctx, 3, &term_ev);
         const term = bridge.waitFinished();
         try std.testing.expectEqual(qe.Reason.failed, term.reason);
     }
@@ -5324,6 +5331,8 @@ test "#896: RequestBridge refuses bad Event enum/bool bytes, short events, and o
         const s = bridge.sink();
         const act = s.event(s.ctx, 4, @ptrCast(@alignCast(short_ptr)));
         try std.testing.expectEqual(qe.Action.stop, act);
+        try std.testing.expect(!bridge.finished_atomic.load(.acquire));
+        _ = s.event(s.ctx, 4, &term_ev);
         const term = bridge.waitFinished();
         try std.testing.expectEqual(qe.Reason.failed, term.reason);
     }
@@ -5338,8 +5347,48 @@ test "#896: RequestBridge refuses bad Event enum/bool bytes, short events, and o
         @memcpy(raw_bytes[0..4], std.mem.asBytes(&big_sz));
         const act = s.event(s.ctx, 5, @ptrCast(&raw_bytes));
         try std.testing.expectEqual(qe.Action.stop, act);
+        try std.testing.expect(!bridge.finished_atomic.load(.acquire));
+        _ = s.event(s.ctx, 5, &term_ev);
         const term = bridge.waitFinished();
         try std.testing.expectEqual(qe.Reason.failed, term.reason);
+    }
+
+    // 6. B1 multi-threaded lifetime test (v2 path, TSan + std.testing.allocator):
+    //    Producer thread sends bad event -> gets .stop -> sends extra non-terminal event (ignored)
+    //    -> delivers valid terminal .finished. Main thread waits on waitFinished() and immediately
+    //    frees the heap-allocated RequestBridge before joining the producer (same order as ActiveGeneration.deinit).
+    {
+        const gpa = std.testing.allocator;
+        const bridge = try gpa.create(qs.RequestBridge);
+        bridge.* = qs.RequestBridge.init(io, null);
+        const s = bridge.sink();
+
+        const Producer = struct {
+            fn run(sink: qe.Sink) void {
+                const base_ev: qe.Event = .{};
+                var bad: [@sizeOf(qe.Event)]u8 align(@alignOf(qe.Event)) = std.mem.asBytes(&base_ev).*;
+                bad[@offsetOf(qe.Event, "kind")] = 99;
+                const a1 = sink.event(sink.ctx, 6, @ptrCast(&bad));
+                std.debug.assert(a1 == .stop);
+
+                // Extra non-terminal event after .stop must be ignored and return .stop.
+                var tok_ev: qe.Event = .{ .kind = .tokens };
+                tok_ev.setTokens(&.{42});
+                const a2 = sink.event(sink.ctx, 6, &tok_ev);
+                std.debug.assert(a2 == .stop);
+
+                // Engine delivers valid terminal .finished after .stop (matching real runtime).
+                const fin: qe.Event = .{ .kind = .finished, .reason = .stop, .verdict = .ok };
+                _ = sink.event(sink.ctx, 6, &fin);
+            }
+        };
+        const t = try std.Thread.spawn(.{}, Producer.run, .{s});
+        const term = bridge.waitFinished();
+        // Destroy bridge immediately after waitFinished(), BEFORE joining t (mirrors ActiveGeneration.deinit).
+        gpa.destroy(bridge);
+        t.join();
+        try std.testing.expectEqual(qe.Reason.failed, term.reason);
+        try std.testing.expectEqual(qe.Verdict.Code.failed, term.verdict.code);
     }
 }
 
@@ -5392,13 +5441,23 @@ test "#896: V1CompatAdapter handles min_size (160B) v1 table, short v1 Event (88
         \\    ev.size = sizeof(ev); /* 88 bytes: omits prompt_tokens..sample_rate */
         \\    uint32_t mode = (r->prompt.ptr && r->prompt.len > 0) ? r->prompt.ptr[0] : 1u;
         \\    if (mode == 2u) {
-        \\        ev.kind = 99u; /* invalid EventKind */
+        \\        /* B1: send bad EventKind=99 -> expect .stop (1), then an extra prefilled event
+        \\           (ignored, returns .stop), then valid terminal .finished like the real runtime. */
+        \\        ev.kind = 99u;
+        \\        uint8_t act1 = sink.event(sink.ctx, id, &ev);
+        \\        if (act1 != 1u) { VerdictV1 bad = {4u, {0}, {NULL, 0}}; return bad; }
+        \\        ev.kind = 0u; /* prefilled */
+        \\        uint8_t act2 = sink.event(sink.ctx, id, &ev);
+        \\        if (act2 != 1u) { VerdictV1 bad = {4u, {0}, {NULL, 0}}; return bad; }
+        \\        ev.kind = 2u; /* finished */
+        \\        ev.reason = 0u; /* stop */
+        \\        sink.event(sink.ctx, id, &ev);
         \\    } else {
         \\        ev.kind = 2u; /* finished */
         \\        ev.cached = 7u;
         \\        ev.reason = 0u; /* stop */
+        \\        sink.event(sink.ctx, id, &ev);
         \\    }
-        \\    sink.event(sink.ctx, id, &ev);
         \\    VerdictV1 v = {0};
         \\    return v;
         \\}
@@ -5450,8 +5509,9 @@ test "#896: V1CompatAdapter handles min_size (160B) v1 table, short v1 Event (88
         try std.testing.expectEqual(@as(u32, 7), term.cached_tokens);
     }
 
-    // 2. Bad v1 EventKind=99 frees V1SinkBridge cleanly (no leak under std.testing.allocator)
-    //    and delivers terminal .failed verdict to RequestBridge.
+    // 2. B1 (v1 path): bad v1 EventKind=99 followed by ignored prefilled + valid terminal .finished
+    //    keeps V1SinkBridge alive until terminal callback (no UAF, no leak under std.testing.allocator/TSan)
+    //    and delivers a single terminal .failed verdict to RequestBridge.
     {
         var bridge = qs.RequestBridge.init(std.testing.io, null);
         const prompt = [_]u32{2};
@@ -5462,4 +5522,72 @@ test "#896: V1CompatAdapter handles min_size (160B) v1 table, short v1 Event (88
         try std.testing.expectEqual(qe.Reason.failed, term.reason);
         try std.testing.expectEqual(qe.Verdict.Code.failed, term.verdict.code);
     }
+}
+
+test "#896 B2: v2 plugin returning Verdict with invalid code=77 maps cleanly to engine_failed without panic" {
+    const gpa = std.testing.allocator;
+    const BadVerdictEngine = struct {
+        var dummy: u8 = 1;
+        fn probe(_: qe.Str, _: qe.Str, _: *qe.Verdict) callconv(.c) bool {
+            return true;
+        }
+        fn loadBytes(_: *const qe.Open, bytes: *u64) callconv(.c) qe.Verdict {
+            bytes.* = 64;
+            var raw: [@sizeOf(qe.Verdict)]u8 align(@alignOf(qe.Verdict)) = @splat(0);
+            raw[@offsetOf(qe.Verdict, "code")] = 77;
+            return @as(*const qe.Verdict, @ptrCast(&raw)).*;
+        }
+        fn open(_: *const qe.Open, info: *qe.Info, _: *qe.Verdict) callconv(.c) ?*anyopaque {
+            info.* = .{
+                .vocab_size = 16,
+                .context_window = 64,
+                .max_concurrent = 1,
+                .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, "bad-verdict"),
+                .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "1.0"),
+            };
+            return @ptrCast(&dummy);
+        }
+        fn close(_: *anyopaque) callconv(.c) void {}
+        fn submit(_: *anyopaque, _: u64, _: *const qe.Request, _: qe.Sink) callconv(.c) qe.Verdict {
+            var raw: [@sizeOf(qe.Verdict)]u8 align(@alignOf(qe.Verdict)) = @splat(0);
+            raw[@offsetOf(qe.Verdict, "code")] = 77;
+            return @as(*const qe.Verdict, @ptrCast(&raw)).*;
+        }
+        fn cancel(_: *anyopaque, _: u64) callconv(.c) void {}
+        fn status(_: *anyopaque, out: *qe.Status) callconv(.c) void {
+            out.* = .{};
+        }
+        fn memory(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+            out.* = .{};
+        }
+        const table: qe.Engine = .{
+            .probe = probe,
+            .load_bytes = loadBytes,
+            .open = open,
+            .close = close,
+            .submit = submit,
+            .cancel = cancel,
+            .status = status,
+            .memory = memory,
+        };
+    };
+
+    var verdict: qe.Verdict = .{};
+    var host = try qs.EngineHost.open(gpa, &BadVerdictEngine.table, .{
+        .model_dir = "synthetic",
+        .memory_budget = 1024,
+    }, 0, &verdict);
+    defer host.close();
+
+    var bridge = qs.RequestBridge.init(std.testing.io, null);
+    const prompt = [_]u32{1};
+    const req: qe.Request = .{ .prompt = qe.Span(u32).of(&prompt), .max_tokens = 4 };
+    const sv = host.submit(1, &req, bridge.sink());
+    try std.testing.expectEqual(qe.Verdict.Code.failed, sv.code);
+    try std.testing.expect(std.mem.indexOf(u8, sv.whySlice(), "invalid Verdict") != null);
+
+    // Must reach mapVerdictError without panicking on an invalid enum tag.
+    const mapped = qs.openai.mapVerdictError(sv);
+    try std.testing.expectEqualStrings("engine_failed", mapped.code.?);
+    try std.testing.expectEqual(std.http.Status.internal_server_error, mapped.status);
 }
