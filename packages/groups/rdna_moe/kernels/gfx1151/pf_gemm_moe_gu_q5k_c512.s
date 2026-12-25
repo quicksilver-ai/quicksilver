@@ -2052,5 +2052,9 @@ pf_gemm_moe_gu_q5k_c512:
     .amdhsa_wavefront_size32 1
     .amdhsa_next_free_vgpr 224
     .amdhsa_next_free_sgpr 66
+    .amdhsa_ieee_mode 0
+    .amdhsa_dx10_clamp 0
+    .amdhsa_float_denorm_mode_32 3
+    .amdhsa_float_denorm_mode_16_64 3
 .end_amdhsa_kernel
 
