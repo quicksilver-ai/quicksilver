@@ -333,6 +333,7 @@ test {
     _ = plugin_boundary;
     _ = mlx.host_f64_ops;
     _ = mlx.host_view;
+    _ = mlx.compile_kernel;
     _ = mlx_nax_qmm;
     _ = mlx_nax_gemm;
     _ = ops;

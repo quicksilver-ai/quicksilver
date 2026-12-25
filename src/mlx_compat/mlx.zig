@@ -10120,9 +10120,9 @@ pub const CompiledContiguity = struct { contiguous: bool, negative_strides: bool
 /// Stock MLX `compiled_check_contiguity` + `compiled_allocate_outputs` layout rule
 /// (`mlx/backend/common/compiled.h:64`, `mlx/backend/common/compiled.cpp:78-156`, #1494):
 /// for a compiled multi-op elementwise chain, preserve a non-row-contiguous contiguous layout
-/// iff every non-scalar (`ndim > 0`) leaf input has `shape == out_shape` and either there is
-/// 1 such leaf (and it is contiguous) or > 1 such leaves (all row-contiguous or all
-/// col-contiguous). Otherwise allocate a row-contiguous output (`null`).
+/// iff every non-scalar (`ndim > 0`) leaf input has `shape == out_shape`, none has negative
+/// strides, and either there is 1 such leaf (and it is contiguous) or > 1 such leaves (all
+/// row-contiguous or all col-contiguous). Otherwise allocate a row-contiguous output (`null`).
 fn compiledCheckContiguity(leaves: []const *const ArrayBox, out_shape: []const i32) CompiledContiguity {
     var negative = false;
     var all_contig = true;
@@ -10152,7 +10152,7 @@ fn compiledCheckContiguity(leaves: []const *const ArrayBox, out_shape: []const i
         all_contig
     else
         (out_shape.len == 0);
-    return .{ .contiguous = contiguous, .negative_strides = negative, .layout = if (contiguous) rep_layout else null };
+    return .{ .contiguous = contiguous, .negative_strides = negative, .layout = if (contiguous and !negative) rep_layout else null };
 }
 
 /// What `compile_trace` and `compile_recipes` need to know about arrays.
@@ -10365,10 +10365,13 @@ pub const compile_host = struct {
     /// Gives an array the layout of a result of MLX's compiled kernel over `inputs`.
     pub fn giveCompiledLayout(a: *mlx_array, inputs: []const mlx_array) c_int {
         const box = boxOf(a.*).?;
-        if (box.layout_flags.row_contiguous) return 0;
+        const bl = box.layout();
+        var has_neg = false;
+        for (bl.strides[0..bl.ndim]) |st| has_neg = has_neg or st < 0;
+        if (box.layout_flags.row_contiguous and !has_neg) return 0;
         var leaves: [compile_trace.MAX_GROUP_ARRAYS]*const ArrayBox = undefined;
         for (inputs, leaves[0..inputs.len]) |in, *l| l.* = boxOf(in).?;
-        if (compiledCheckContiguity(leaves[0..inputs.len], box.layout().shapeSlice()).layout != null) return 0;
+        if (compiledCheckContiguity(leaves[0..inputs.len], bl.shapeSlice()).layout != null) return 0;
         assignLogicalResult(a, copyLogicalContiguous(box.toLogical()) catch |err| return failOpErr("mlx_closure_apply", err, &.{}));
         return 0;
     }

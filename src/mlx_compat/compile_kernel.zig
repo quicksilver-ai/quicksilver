@@ -57,7 +57,7 @@ const Variant = struct {
     }
     fn index(self: Variant) usize {
         if (self.contiguous) return if (self.large) 2 else @intFromBool(self.per_thread > 1);
-        return 3 + 2 * (@min(self.ndim, 8) - 1) + @intFromBool(self.large);
+        return 3 + 2 * (@as(usize, @min(self.ndim, 8)) - 1) + @intFromBool(self.large);
     }
     const COUNT = 3 + 2 * 8;
 };
@@ -260,15 +260,17 @@ pub const Kernel = struct {
         for (shape) |d| size *= @intCast(d);
         if (size == 0) return null;
         const c = h.contiguity(in, shape);
+        const contiguous = c.contiguous and !c.negative_strides;
+        const layout = if (contiguous) c.layout else null;
         var d: Dispatch = .{
             .pipe = undefined,
-            .v = .{ .contiguous = c.contiguous and !c.negative_strides },
+            .v = .{ .contiguous = contiguous },
             .dims = .{},
             .n_strided = 0,
             .size = size,
-            .data_size = if (c.layout) |l| l.data_size else size,
+            .data_size = if (layout) |l| l.data_size else size,
             .grid_2d = .{ 1, 1 },
-            .layout = c.layout,
+            .layout = layout,
         };
         const wide: usize = @max(1, 8 / itemSize(self.ops[self.outputs[0]].dtype));
         if (d.v.contiguous) {
@@ -376,4 +378,29 @@ fn writeConstant(w: *std.Io.Writer, dt: Dtype, bits: u64) !void {
         },
         .float64 => return error.NoConstant,
     }
+}
+
+test "Variant.index covers contiguous and 1..10D strided variants without overflow" {
+    var seen: [Variant.COUNT]bool = @splat(false);
+    const cases = [_]struct { v: Variant, want: usize }{
+        .{ .v = .{ .contiguous = true, .per_thread = 1, .large = false }, .want = 0 },
+        .{ .v = .{ .contiguous = true, .per_thread = 2, .large = false }, .want = 1 },
+        .{ .v = .{ .contiguous = true, .per_thread = 2, .large = true }, .want = 2 },
+    };
+    for (cases) |c| {
+        const idx = c.v.index();
+        try std.testing.expectEqual(c.want, idx);
+        seen[idx] = true;
+    }
+    for (1..11) |ndim| {
+        for ([_]bool{ false, true }) |large| {
+            const v: Variant = .{ .contiguous = false, .ndim = ndim, .large = large };
+            const idx = v.index();
+            const want: usize = 3 + 2 * (@as(usize, @min(ndim, 8)) - 1) + @intFromBool(large);
+            try std.testing.expectEqual(want, idx);
+            try std.testing.expect(idx < Variant.COUNT);
+            seen[idx] = true;
+        }
+    }
+    for (seen) |used| try std.testing.expect(used);
 }

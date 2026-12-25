@@ -826,6 +826,182 @@ test "gpu: #1351 compiled functions of 1, 3, 8 and 32 blocks, with a value out o
     }
 }
 
+fn addOneTimesTwo(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const x = c.arg(in, 0);
+    return c.give(res, &.{c.mul(c.add(x, c.num(1)), c.num(2))});
+}
+
+test "gpu: #1562 compiled negative-stride contiguous view allocates row-contiguous output" {
+    var p: Pool = .{};
+    defer p.deinit();
+
+    // base [4, 2, 4] -> transpose(0, 2, 1) -> [4, 4, 2] strides [8, 1, 4] (contiguous)
+    // -> slice([2,0,0], [1,4,2], [-1,1,1]) -> [1, 4, 2] strides [-8, 1, 4]
+    // flags.contiguous == true AND negative_strides == true.
+    var v32: [32]f32 = undefined;
+    for (&v32, 0..) |*x, i| x.* = @floatFromInt(i + 1);
+    const base3 = p.of(f32, &v32, &.{ 4, 2, 4 }, .float32);
+    const perm3 = [_]c_int{ 0, 2, 1 };
+    var tr3: Array = .{};
+    try ok(m.mlx_transpose_axes(&tr3, base3, &perm3, 3, gpu()));
+    _ = p.keep(tr3);
+    const st3 = [_]c_int{ 2, 0, 0 };
+    const sp3 = [_]c_int{ 1, 4, 2 };
+    const sr3 = [_]c_int{ -1, 1, 1 };
+    var neg_tr: Array = .{};
+    try ok(m.mlx_slice(&neg_tr, tr3, &st3, 3, &sp3, 3, &sr3, 3, gpu()));
+    _ = p.keep(neg_tr);
+
+    // Row-contiguous negative-stride view: [4, 4] -> slice([2,0], [1,4], [-1,1]) -> [1, 4] strides [-4, 1].
+    const base2 = p.of(f32, v32[0..16], &.{ 4, 4 }, .float32);
+    const st2 = [_]c_int{ 2, 0 };
+    const sp2 = [_]c_int{ 1, 4 };
+    const sr2 = [_]c_int{ -1, 1 };
+    var neg_row: Array = .{};
+    try ok(m.mlx_slice(&neg_row, base2, &st2, 2, &sp2, 2, &sr2, 2, gpu()));
+    _ = p.keep(neg_row);
+
+    inline for ([_]m.compile_kernel.WhenMissing{ .wait, .separate }) |mode| {
+        m.compile_kernel.setWhenMissingForTest(mode);
+        defer m.compile_kernel.setWhenMissingForTest(null);
+
+        const f = try Compiled.init(addOneTimesTwo, null, false);
+        defer f.deinit();
+
+        var want3: [1]Array = undefined;
+        var got3: [1]Array = undefined;
+        _ = try p.apply(f.plain, &.{neg_tr}, &want3);
+        const before = stats().generated_total;
+        _ = try p.apply(f.compiled, &.{neg_tr}, &got3);
+        if (mode == .wait) try expect(stats().generated_total > before);
+        try sameArray(&p, want3[0], got3[0]);
+        const s3 = m.mlx_array_strides(got3[0]);
+        try std.testing.expectEqualSlices(usize, &.{ 8, 2, 1 }, s3[0..3]);
+
+        const f2 = try Compiled.init(addOneTimesTwo, null, false);
+        defer f2.deinit();
+        var want2: [1]Array = undefined;
+        var got2: [1]Array = undefined;
+        _ = try p.apply(f2.plain, &.{neg_row}, &want2);
+        _ = try p.apply(f2.compiled, &.{neg_row}, &got2);
+        try sameArray(&p, want2[0], got2[0]);
+        const s2 = m.mlx_array_strides(got2[0]);
+        try std.testing.expectEqualSlices(usize, &.{ 4, 1 }, s2[0..2]);
+    }
+}
+
+test "gpu: #1562 compiled 8D transposed, 7D flipped, and contiguous-then-strided on one closure" {
+    m.compile_kernel.setWhenMissingForTest(.wait);
+    defer m.compile_kernel.setWhenMissingForTest(null);
+
+    const alloc = std.testing.allocator;
+    var p: Pool = .{};
+    defer p.deinit();
+
+    // 1. Non-contiguous 8D transposed view (ndim=8 after collapse, large=false -> Variant.index() == 17).
+    //    Pad the last axis to 3, permute all 8 axes so no neighbors collapse, and slice axis 0 to 2 so flags.contiguous == false.
+    var v8p: [384]f32 = undefined;
+    for (&v8p, 0..) |*x, i| x.* = @floatFromInt(i + 1);
+    const base8p = p.of(f32, &v8p, &.{ 2, 2, 2, 2, 2, 2, 2, 3 }, .float32);
+    const perm8 = [_]c_int{ 7, 5, 3, 1, 6, 4, 2, 0 };
+    var tr8p: Array = .{};
+    try ok(m.mlx_transpose_axes(&tr8p, base8p, &perm8, 8, gpu()));
+    _ = p.keep(tr8p);
+    const st8 = [_]c_int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    const sp8 = [_]c_int{ 2, 2, 2, 2, 2, 2, 2, 2 };
+    const sr8 = [_]c_int{ 1, 1, 1, 1, 1, 1, 1, 1 };
+    var tr8: Array = .{};
+    try ok(m.mlx_slice(&tr8, tr8p, &st8, 8, &sp8, 8, &sr8, 8, gpu()));
+    _ = p.keep(tr8);
+    {
+        const f = try Compiled.init(addOneTimesTwo, null, false);
+        defer f.deinit();
+        var want: [1]Array = undefined;
+        var got: [1]Array = undefined;
+        _ = try p.apply(f.plain, &.{tr8}, &want);
+        const before = stats().generated_total;
+        _ = try p.apply(f.compiled, &.{tr8}, &got);
+        try expect(stats().generated_total > before);
+        try sameArray(&p, want[0], got[0]);
+    }
+
+    // 2. 7D flipped view on alternating axes {0, 2, 4, 6} (all 7 axes stay uncollapsed, negative_strides=true -> Variant.index() == 16).
+    const base7 = p.of(f32, v8p[0..128], &.{ 2, 2, 2, 2, 2, 2, 2 }, .float32);
+    const flip_axes = [_]c_int{ 0, 2, 4, 6 };
+    var flip7: Array = .{};
+    try ok(m.mlx_flip_axes(&flip7, base7, &flip_axes, flip_axes.len, gpu()));
+    _ = p.keep(flip7);
+    {
+        const f = try Compiled.init(addOneTimesTwo, null, false);
+        defer f.deinit();
+        var want: [1]Array = undefined;
+        var got: [1]Array = undefined;
+        _ = try p.apply(f.plain, &.{flip7}, &want);
+        const before = stats().generated_total;
+        _ = try p.apply(f.compiled, &.{flip7}, &got);
+        try expect(stats().generated_total > before);
+        try sameArray(&p, want[0], got[0]);
+    }
+
+    // 3a. Contiguous first (populates slot 0), then 7D flipped strided on the same closure (slot 16 -> wraps to slot 0 in ReleaseFast).
+    {
+        const f = try Compiled.init(addOneTimesTwo, null, false);
+        defer f.deinit();
+        var want_c: [1]Array = undefined;
+        var got_c: [1]Array = undefined;
+        _ = try p.apply(f.plain, &.{base7}, &want_c);
+        _ = try p.apply(f.compiled, &.{base7}, &got_c);
+        try sameArray(&p, want_c[0], got_c[0]);
+
+        var want_s: [1]Array = undefined;
+        var got_s: [1]Array = undefined;
+        _ = try p.apply(f.plain, &.{flip7}, &want_s);
+        const before = stats().generated_total;
+        _ = try p.apply(f.compiled, &.{flip7}, &got_s);
+        try expect(stats().generated_total > before);
+        try sameArray(&p, want_s[0], got_s[0]);
+    }
+
+    // 3b. Wide contiguous first (>= 65536 elems, populates slot 1), then non-contiguous 8D transposed on the same closure (slot 17 -> wraps to slot 1 in ReleaseFast).
+    {
+        const n_wide: usize = 65536;
+        const v_wide = try alloc.alloc(f32, n_wide);
+        defer alloc.free(v_wide);
+        for (v_wide, 0..) |*x, i| x.* = @floatFromInt((i % 251) + 1);
+        const base8_wide = p.of(f32, v_wide, &.{ 4, 4, 4, 4, 4, 4, 4, 4 }, .float32);
+
+        const n_wide_p: usize = 4 * 4 * 4 * 4 * 4 * 4 * 4 * 5;
+        const v_wide_p = try alloc.alloc(f32, n_wide_p);
+        defer alloc.free(v_wide_p);
+        for (v_wide_p, 0..) |*x, i| x.* = @floatFromInt((i % 251) + 1);
+        const base8_wide_p = p.of(f32, v_wide_p, &.{ 4, 4, 4, 4, 4, 4, 4, 5 }, .float32);
+        var tr8_wide_p: Array = .{};
+        try ok(m.mlx_transpose_axes(&tr8_wide_p, base8_wide_p, &perm8, 8, gpu()));
+        _ = p.keep(tr8_wide_p);
+        const sp8w = [_]c_int{ 4, 4, 4, 4, 4, 4, 4, 4 };
+        var tr8_wide: Array = .{};
+        try ok(m.mlx_slice(&tr8_wide, tr8_wide_p, &st8, 8, &sp8w, 8, &sr8, 8, gpu()));
+        _ = p.keep(tr8_wide);
+
+        const f = try Compiled.init(addOneTimesTwo, null, false);
+        defer f.deinit();
+        var want_c: [1]Array = undefined;
+        var got_c: [1]Array = undefined;
+        _ = try p.apply(f.plain, &.{base8_wide}, &want_c);
+        _ = try p.apply(f.compiled, &.{base8_wide}, &got_c);
+        try sameArray(&p, want_c[0], got_c[0]);
+
+        var want_s: [1]Array = undefined;
+        var got_s: [1]Array = undefined;
+        _ = try p.apply(f.plain, &.{tr8_wide}, &want_s);
+        const before = stats().generated_total;
+        _ = try p.apply(f.compiled, &.{tr8_wide}, &got_s);
+        try expect(stats().generated_total > before);
+        try sameArray(&p, want_s[0], got_s[0]);
+    }
+}
+
 var g_calls: usize = 0;
 
 /// A shapeless compiled function gives what the function gives for each input, and is traced once.
