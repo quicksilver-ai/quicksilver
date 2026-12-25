@@ -1349,8 +1349,12 @@ SH
 #!/bin/sh
 touch "$KG_V_USED"
 out=""
+kind="ok"
 for arg in "\$@"; do
   case "\$arg" in
+    *bad_native_bf16_scalar*) kind="bad_nbf16_scalar" ;;
+    *bad_native_bf16_vec*) kind="bad_nbf16_vec" ;;
+    *bad_native_bf16_fma*) kind="bad_nbf16_fma" ;;
     *bad_bf16*) echo "invalid operands to binary expression" >&2; exit 1 ;;
     *bad_fp*) echo "QS_FAST_MATH is forbidden when QS_REQUIRE_PRECISE is set" >&2; exit 1 ;;
   esac
@@ -1361,7 +1365,14 @@ while [ "\$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
-[ -n "\$out" ] && printf 'mock-air' > "\$out"
+if [ -n "\$out" ]; then
+  case "\$kind" in
+    bad_nbf16_scalar) printf 'define void @bad_native_bf16_scalar() {\n  %%r = fadd bfloat %%a, %%b\n  ret void\n}\n' > "\$out" ;;
+    bad_nbf16_vec) printf 'define void @bad_native_bf16_vec() {\n  %%r = fmul <4 x bfloat> %%a, %%b\n  ret void\n}\n' > "\$out" ;;
+    bad_nbf16_fma) printf 'define void @bad_native_bf16_fma() {\n  %%r = tail call bfloat @llvm.fmuladd.bf16(bfloat %%a, bfloat %%b, bfloat %%c)\n  ret void\n}\n' > "\$out" ;;
+    *) printf 'mock-air' > "\$out" ;;
+  esac
+fi
 exit 0
 SH
   cat > "$KG_VTOOLS/metallib" <<SH
