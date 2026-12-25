@@ -37,7 +37,7 @@ BAD_SHA="0000000000000000000000000000000000000000000000000000000000000000"
 PORT_FILE="$TMP/port"
 COUNT_FILE="$TMP/counts.json"
 python3 - "$TMP/cert.pem" "$TMP/key.pem" "$PAYLOAD" "$PORT_FILE" "$COUNT_FILE" <<'PY' &
-import json, socket, ssl, sys
+import json, os, socket, ssl, sys
 from pathlib import Path
 
 cert_path, key_path, payload_path, port_file, count_file = sys.argv[1:6]
@@ -52,7 +52,9 @@ srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", 0))
 srv.listen(8)
 srv.settimeout(45.0)
-Path(port_file).write_text(str(srv.getsockname()[1]))
+tmp_port = port_file + ".tmp"
+Path(tmp_port).write_text(f"{srv.getsockname()[1]}\n")
+os.replace(tmp_port, port_file)
 
 try:
     for _ in range(64):
@@ -110,11 +112,18 @@ PY
 SRV_PID=$!
 trap 'kill "$SRV_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
+PORT=""
 for _ in $(seq 1 50); do
-  [ -s "$PORT_FILE" ] && break
+  if [ -s "$PORT_FILE" ]; then
+    cand="$(tr -d '[:space:]' < "$PORT_FILE")"
+    if [[ "$cand" =~ ^[1-9][0-9]*$ ]]; then
+      PORT="$cand"
+      break
+    fi
+  fi
   sleep 0.1
 done
-PORT="$(cat "$PORT_FILE")"
+test -n "$PORT"
 
 TEST_CI_DIR="$TMP/test-ci"
 mkdir -p "$TEST_CI_DIR"
