@@ -19,8 +19,13 @@ pub const GEMM_SPLITK_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm_spli
 pub const GEMM_FUSED_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm_fused.metal");
 pub const SDPA_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_sdpa.metal");
 pub const QMM_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_qmm.metal");
+pub const mxfp_abi = @import("qs_mxfp_abi.zig");
 pub const MXFP_SOURCE: []const u8 = @embedFile("kernels/qs_mxfp.metal");
-pub const MXFP_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MXFP_SOURCE);
+pub const MXFP_MSL: []const u8 = common_header.assembleStaticMslWithPrelude(
+    common_header.QS_KERNEL_HEADER,
+    mxfp_abi.MSL_HEADER,
+    MXFP_SOURCE,
+);
 
 pub const NAX_OPS_ENTRIES = [_][:0]const u8{
     "qs_bf16_gemm_nt_nax",

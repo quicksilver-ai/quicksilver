@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single-owner Zig-to-MSL / Zig-to-C kernel launch ABI emitter (`#519` ruling D1).
+//!
+//! Zig is the sole source of truth for kernel parameter `extern struct`s, `enum(u32)`
+//! constants, and threadgroup widths. Supported field types are restricted to the
+//! naturally aligned portable scalar set (`u32`, `i32`, `f32`, `u64`, `i64`, exhaustive
+//! `enum(u32)`, and non-empty fixed arrays `[N]` of those). Any unsupported type or any
+//! implicit internal/trailing padding is a compile error, guaranteeing identical field
+//! offsets and struct sizes across Zig, MSL, and CUDA/C by construction.
+
+const std = @import("std");
+
+pub const Lang = enum {
+    msl,
+    c,
+};
+
+pub const ValidationError = error{
+    NotExternStruct,
+    EmptyStruct,
+    UnsupportedFieldType,
+    EmptyArrayField,
+    ImplicitPadding,
+    ImplicitTrailingPadding,
+    NotU32Enum,
+    NonExhaustiveEnum,
+    EmptyEnum,
+    InvalidIdentifier,
+    DuplicateConstantName,
+};
+
+fn isAsciiIdentStart(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
+}
+
+fn isAsciiIdentContinue(c: u8) bool {
+    return isAsciiIdentStart(c) or (c >= '0' and c <= '9');
+}
+
+fn isValidIdent(s: []const u8) bool {
+    if (s.len == 0 or !isAsciiIdentStart(s[0])) return false;
+    for (s[1..]) |c| {
+        if (!isAsciiIdentContinue(c)) return false;
+    }
+    return true;
+}
+
+fn isValidUpperIdent(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (!((c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_')) return false;
+    }
+    return true;
+}
+
+fn unqualifiedName(comptime T: type) []const u8 {
+    const full = @typeName(T);
+    return if (std.mem.lastIndexOfScalar(u8, full, '.')) |dot|
+        full[dot + 1 ..]
+    else
+        full;
+}
+
+fn isSupportedScalar(comptime T: type) bool {
+    if (T == u32 or T == i32 or T == f32 or T == u64 or T == i64) return true;
+    return switch (@typeInfo(T)) {
+        .@"enum" => |e| e.tag_type == u32 and e.mode == .exhaustive,
+        else => false,
+    };
+}
+
+fn scalarTypeName(comptime T: type, comptime lang: Lang) []const u8 {
+    if (T == u32) return switch (lang) {
+        .msl => "uint",
+        .c => "unsigned int",
+    };
+    if (T == i32) return "int";
+    if (T == f32) return "float";
+    if (T == u64) return switch (lang) {
+        .msl => "ulong",
+        .c => "unsigned long long",
+    };
+    if (T == i64) return switch (lang) {
+        .msl => "long",
+        .c => "long long",
+    };
+    return switch (@typeInfo(T)) {
+        .@"enum" => |e| if (e.tag_type == u32 and e.mode == .exhaustive) switch (lang) {
+            .msl => "uint",
+            .c => "unsigned int",
+        } else @compileError("kernel_abi: unsupported enum field type " ++ @typeName(T)),
+        else => @compileError("kernel_abi: unsupported scalar field type " ++ @typeName(T)),
+    };
+}
+
+/// Validate a Zig params `extern struct` against the `#519` launch ABI contract.
+/// Used both at comptime by `emitStruct` (converting any error into `@compileError`)
+/// and directly in unit tests to verify every negative rejection case.
+pub fn validateStruct(comptime T: type) ValidationError!void {
+    const ti = @typeInfo(T);
+    if (ti != .@"struct" or ti.@"struct".layout != .@"extern") return error.NotExternStruct;
+    const s = ti.@"struct";
+    if (s.field_names.len == 0) return error.EmptyStruct;
+    const struct_name = unqualifiedName(T);
+    if (!isValidIdent(struct_name)) return error.InvalidIdentifier;
+
+    comptime var expected_offset: usize = 0;
+    inline for (s.field_names, s.field_types, s.field_attrs) |fname, FType, fattr| {
+        if (!isValidIdent(fname)) return error.InvalidIdentifier;
+        if (fattr.@"align" != null) return error.ImplicitPadding;
+        switch (@typeInfo(FType)) {
+            .array => |arr| {
+                if (arr.len == 0) return error.EmptyArrayField;
+                if (!isSupportedScalar(arr.child)) return error.UnsupportedFieldType;
+            },
+            else => {
+                if (!isSupportedScalar(FType)) return error.UnsupportedFieldType;
+            },
+        }
+        if ((expected_offset % @alignOf(FType)) != 0) return error.ImplicitPadding;
+        expected_offset += @sizeOf(FType);
+    }
+    // Every field is naturally aligned with zero gaps and `@sizeOf(T) == sum(@sizeOf(FType))`,
+    // proving zero internal and zero trailing padding without computed `@offsetOf`.
+    if (@sizeOf(T) != expected_offset) return error.ImplicitTrailingPadding;
+}
+
+fn toUpperAscii(comptime s: []const u8) []const u8 {
+    return comptime blk: {
+        var buf: [s.len]u8 = undefined;
+        for (s, 0..) |c, i| {
+            buf[i] = if (c >= 'a' and c <= 'z') c - ('a' - 'A') else c;
+        }
+        const final = buf;
+        break :blk &final;
+    };
+}
+
+/// Validate a Zig `enum(u32)` and its constant family prefix against the `#519` contract.
+pub fn validateEnum(comptime family: []const u8, comptime E: type) ValidationError!void {
+    if (!isValidUpperIdent(family)) return error.InvalidIdentifier;
+    const ti = @typeInfo(E);
+    if (ti != .@"enum") return error.NotU32Enum;
+    const e = ti.@"enum";
+    if (e.tag_type != u32) return error.NotU32Enum;
+    if (e.mode != .exhaustive) return error.NonExhaustiveEnum;
+    if (e.field_names.len == 0) return error.EmptyEnum;
+    inline for (e.field_names, 0..) |fname, i| {
+        if (!isValidIdent(fname)) return error.InvalidIdentifier;
+        const up = comptime toUpperAscii(fname);
+        inline for (e.field_names[0..i]) |prev_name| {
+            if (comptime std.mem.eql(u8, up, toUpperAscii(prev_name))) {
+                return error.DuplicateConstantName;
+            }
+        }
+    }
+}
+
+/// Validate a constant identifier against the `#519` contract.
+pub fn validateConst(comptime name: []const u8) ValidationError!void {
+    if (!isValidIdent(name)) return error.InvalidIdentifier;
+}
+
+/// Emit `struct <Name> { ... }; static_assert(sizeof(<Name>) == <N>, "");` in MSL or C/CUDA.
+pub fn emitStruct(comptime T: type, comptime lang: Lang) []const u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(100_000);
+        validateStruct(T) catch |err| @compileError(
+            "kernel_abi: invalid params struct " ++ @typeName(T) ++ ": " ++ @errorName(err),
+        );
+        const name = unqualifiedName(T);
+        const s = @typeInfo(T).@"struct";
+        var out: []const u8 = "struct " ++ name ++ " {\n";
+        for (s.field_names, s.field_types) |fname, FType| {
+            switch (@typeInfo(FType)) {
+                .array => |arr| {
+                    const elem_ty = scalarTypeName(arr.child, lang);
+                    out = out ++ std.fmt.comptimePrint("    {s} {s}[{d}];\n", .{ elem_ty, fname, arr.len });
+                },
+                else => {
+                    const ty = scalarTypeName(FType, lang);
+                    out = out ++ "    " ++ ty ++ " " ++ fname ++ ";\n";
+                },
+            }
+        }
+        out = out ++ std.fmt.comptimePrint("}};\nstatic_assert(sizeof({s}) == {d}, \"\");\n", .{ name, @sizeOf(T) });
+        break :blk out;
+    };
+}
+
+/// Emit MSL `struct <Name> { ... }; static_assert(sizeof(<Name>) == <N>, "");`.
+pub fn mslStruct(comptime T: type) []const u8 {
+    return emitStruct(T, .msl);
+}
+
+/// Emit C/CUDA `struct <Name> { ... }; static_assert(sizeof(<Name>) == <N>, "");`.
+pub fn cStruct(comptime T: type) []const u8 {
+    return emitStruct(T, .c);
+}
+
+/// Emit `constant constexpr uint QS_<FAMILY>_<FIELD> = <value>u;` (MSL) or
+/// `static constexpr unsigned int QS_<FAMILY>_<FIELD> = <value>u;` (C/CUDA).
+pub fn emitEnum(comptime family: []const u8, comptime E: type, comptime lang: Lang) []const u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(100_000);
+        validateEnum(family, E) catch |err| @compileError(
+            "kernel_abi: invalid enum " ++ @typeName(E) ++ " (family '" ++ family ++ "'): " ++ @errorName(err),
+        );
+        const prefix = switch (lang) {
+            .msl => "__attribute__((unused)) constant constexpr uint ",
+            .c => "__attribute__((unused)) static constexpr unsigned int ",
+        };
+        const e = @typeInfo(E).@"enum";
+        var out: []const u8 = "";
+        for (e.field_names, e.field_values) |fname, fval| {
+            const up = toUpperAscii(fname);
+            out = out ++ std.fmt.comptimePrint("{s}QS_{s}_{s} = {d}u;\n", .{ prefix, family, up, fval });
+        }
+        break :blk out;
+    };
+}
+
+pub fn mslEnum(comptime family: []const u8, comptime E: type) []const u8 {
+    return emitEnum(family, E, .msl);
+}
+
+pub fn cEnum(comptime family: []const u8, comptime E: type) []const u8 {
+    return emitEnum(family, E, .c);
+}
+
+/// Emit one named `uint` constant (e.g., a threadgroup width).
+pub fn emitConst(comptime name: []const u8, comptime value: u32, comptime lang: Lang) []const u8 {
+    return comptime blk: {
+        validateConst(name) catch |err| @compileError(
+            "kernel_abi: invalid constant name '" ++ name ++ "': " ++ @errorName(err),
+        );
+        const prefix = switch (lang) {
+            .msl => "__attribute__((unused)) constant constexpr uint ",
+            .c => "__attribute__((unused)) static constexpr unsigned int ",
+        };
+        break :blk std.fmt.comptimePrint("{s}{s} = {d}u;\n", .{ prefix, name, value });
+    };
+}
+
+pub fn mslConst(comptime name: []const u8, comptime value: u32) []const u8 {
+    return emitConst(name, value, .msl);
+}
+
+pub fn cConst(comptime name: []const u8, comptime value: u32) []const u8 {
+    return emitConst(name, value, .c);
+}
+
+test "kernel_abi: mslStruct, cStruct, enum, and const emission" {
+    const SampleCode = enum(u32) {
+        f32 = 0,
+        bf16 = 1,
+        f16 = 2,
+    };
+    const SampleParams = extern struct {
+        a: u32,
+        b: i32,
+        c: f32,
+        code: SampleCode,
+        stride: u64,
+        off: i64,
+        vec: [4]u32,
+    };
+
+    try std.testing.expectEqualStrings(
+        \\struct SampleParams {
+        \\    uint a;
+        \\    int b;
+        \\    float c;
+        \\    uint code;
+        \\    ulong stride;
+        \\    long off;
+        \\    uint vec[4];
+        \\};
+        \\static_assert(sizeof(SampleParams) == 48, "");
+        \\
+    , mslStruct(SampleParams));
+
+    try std.testing.expectEqualStrings(
+        \\struct SampleParams {
+        \\    unsigned int a;
+        \\    int b;
+        \\    float c;
+        \\    unsigned int code;
+        \\    unsigned long long stride;
+        \\    long long off;
+        \\    unsigned int vec[4];
+        \\};
+        \\static_assert(sizeof(SampleParams) == 48, "");
+        \\
+    , cStruct(SampleParams));
+
+    try std.testing.expectEqualStrings(
+        \\__attribute__((unused)) constant constexpr uint QS_SAMPLE_F32 = 0u;
+        \\__attribute__((unused)) constant constexpr uint QS_SAMPLE_BF16 = 1u;
+        \\__attribute__((unused)) constant constexpr uint QS_SAMPLE_F16 = 2u;
+        \\
+    , mslEnum("SAMPLE", SampleCode));
+
+    try std.testing.expectEqualStrings(
+        \\__attribute__((unused)) static constexpr unsigned int QS_SAMPLE_F32 = 0u;
+        \\__attribute__((unused)) static constexpr unsigned int QS_SAMPLE_BF16 = 1u;
+        \\__attribute__((unused)) static constexpr unsigned int QS_SAMPLE_F16 = 2u;
+        \\
+    , cEnum("SAMPLE", SampleCode));
+
+    try std.testing.expectEqualStrings(
+        "__attribute__((unused)) constant constexpr uint QS_TG_WIDTH = 256u;\n",
+        mslConst("QS_TG_WIDTH", 256),
+    );
+    try std.testing.expectEqualStrings(
+        "__attribute__((unused)) static constexpr unsigned int QS_TG_WIDTH = 256u;\n",
+        cConst("QS_TG_WIDTH", 256),
+    );
+}
+
+test "kernel_abi: rejects non-extern, empty, unsupported field types, and implicit padding" {
+    const AutoStruct = struct { a: u32 };
+    const EmptyExtern = extern struct {};
+    const BoolField = extern struct { a: u32, flag: bool };
+    const F16Field = extern struct { a: f16, b: f16 };
+    const U8Field = extern struct { a: u8, b: u8, c: u8, d: u8 };
+    const EmptyArr = extern struct { a: [0]u32 };
+    const InternalPad = extern struct { a: u32, b: u64 };
+    const ExplicitAlignPad = extern struct { a: u32, b: u32 align(16) };
+    const TrailingPad = extern struct { a: u64, b: u32 };
+    const BadEnumU8 = enum(u8) { x = 0 };
+    const OpenEnum = enum(u32) { x = 0, _ };
+    const DupCaseEnum = enum(u32) { foo = 0, FOO = 1 };
+    const StructWithBadEnum = extern struct { e: BadEnumU8 };
+
+    try std.testing.expectError(error.NotExternStruct, validateStruct(AutoStruct));
+    try std.testing.expectError(error.EmptyStruct, validateStruct(EmptyExtern));
+    try std.testing.expectError(error.UnsupportedFieldType, validateStruct(BoolField));
+    try std.testing.expectError(error.UnsupportedFieldType, validateStruct(F16Field));
+    try std.testing.expectError(error.UnsupportedFieldType, validateStruct(U8Field));
+    try std.testing.expectError(error.EmptyArrayField, validateStruct(EmptyArr));
+    try std.testing.expectError(error.ImplicitPadding, validateStruct(InternalPad));
+    try std.testing.expectError(error.ImplicitPadding, validateStruct(ExplicitAlignPad));
+    try std.testing.expectError(error.ImplicitTrailingPadding, validateStruct(TrailingPad));
+    try std.testing.expectError(error.UnsupportedFieldType, validateStruct(StructWithBadEnum));
+
+    try std.testing.expectError(error.NotU32Enum, validateEnum("TEST", BadEnumU8));
+    try std.testing.expectError(error.NonExhaustiveEnum, validateEnum("TEST", OpenEnum));
+    try std.testing.expectError(error.DuplicateConstantName, validateEnum("TEST", DupCaseEnum));
+    try std.testing.expectError(error.InvalidIdentifier, validateEnum("lower", enum(u32) { a = 0 }));
+    try std.testing.expectError(error.InvalidIdentifier, validateConst("123bad"));
+}

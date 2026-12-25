@@ -5,6 +5,7 @@
 const std = @import("std");
 
 pub const backends_tsv = @import("backends_tsv.zig");
+pub const kernel_abi = @import("kernel_abi.zig");
 
 pub const QS_KERNEL_HEADER: []const u8 = @embedFile("include/qs_kernel.h");
 pub const QS_ROPE_MATH_HEADER: []const u8 = @embedFile("include/qs_rope_math.h");
@@ -125,6 +126,16 @@ pub fn assembleStaticUnit(
 /// `.qk.hpp` source for static `.rodata` Metal pipeline sources (`PipelineCache.getOrCompileBundle`).
 pub fn assembleStaticMsl(comptime header_src: []const u8, comptime kernel_src: []const u8) []const u8 {
     return assembleStaticUnit(QS_KERNEL_HEADER_PATH, header_src, kernel_src).source;
+}
+
+/// Compile-time inline `qs_kernel.h` followed immediately by a Zig-generated ABI prelude
+/// (`#519` D1) into a static `.rodata` Metal pipeline source.
+pub fn assembleStaticMslWithPrelude(
+    comptime header_src: []const u8,
+    comptime prelude_src: []const u8,
+    comptime kernel_src: []const u8,
+) []const u8 {
+    return assembleStaticUnit(QS_KERNEL_HEADER_PATH, header_src ++ "\n" ++ prelude_src, kernel_src).source;
 }
 
 /// Runtime wrapper over `splitPortableMsl` for dynamically loaded `.qk.hpp` sources.
@@ -293,4 +304,5 @@ test "assembleStaticUnit: single-owner source and headers pick up a third shared
 
 test {
     _ = backends_tsv;
+    _ = kernel_abi;
 }
