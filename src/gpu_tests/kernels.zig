@@ -1293,7 +1293,6 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .{ .id = .kg_elem_index_sort_quant, .src = kg_elem.INDEX_SORT_QUANT_MSL, .fn_z = "qs_gather_mm_bf16" },
         .{ .id = .kg_ops_copy, .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16" },
         .{ .id = .kg_ops_layout, .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16" },
-        .{ .id = .kg_ops_norm_reduce, .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16" },
         .{ .id = .kg_ops_matmul_mlx, .src = kg_ops.MATMUL_MLX_MSL, .fn_z = "qs_bf16_mlx_gemv_nt_m1_bf16" },
         .{ .id = .kg_ops_sdpa, .src = kg_ops.SDPA_MSL, .fn_z = "qs_dense_sdpa_mlx_bf16" },
     };
@@ -1905,16 +1904,17 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     const mc = qs.backend.metal.c;
     const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
 
-    // 1. T4 (design §9.12): compile a cataloged Metal 3.2 unit (`kg_ops_norm_reduce`) as-is
+    // 1. T4 (design §9.12): compile a cataloged Metal 3.2 unit (`qs_fus__ops_rms_norm_bf16`) as-is
     //    (AOT precompiled hit) and with one trailing newline appended (different SHA -> runtime JIT),
-    //    run `qs_rms_norm_bf16` on identical inputs, and verify bit-identical BF16 outputs.
-    const aot_src = kg_ops.NORM_REDUCE_MSL;
+    //    run `qs_fus__ops_rms_norm_bf16` on identical inputs, and verify bit-identical BF16 outputs.
+    const rms_u = qs.metal_units.getFusion("qs_fus__ops_rms_norm_bf16");
+    const aot_src = rms_u.source;
     const jit_src = try std.mem.concat(allocator, u8, &.{ aot_src, "\n" });
     defer allocator.free(jit_src);
 
-    const pso_aot = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, aot_src, "qs_rms_norm_bf16", .mlx_safe);
+    const pso_aot = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, aot_src, "qs_fus__ops_rms_norm_bf16", .mlx_safe);
     const pso_jit = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_rms_norm_bf16",
+        .fn_name_z = "qs_fus__ops_rms_norm_bf16",
         .msl_source = jit_src,
         .math_mode = .mlx_safe,
     });
@@ -1934,8 +1934,8 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     const out_aot_op = try case.scratch("out_aot", .bfloat16, &.{ d.rows, d.cols }, .{ .layout = .packed_no_contract });
     const out_jit_op = try case.scratch("out_jit", .bfloat16, &.{ d.rows, d.cols }, .{ .layout = .packed_no_contract });
 
-    const RmsParams = qs.ops.QsRmsNormParams;
-    const params: RmsParams = .{ .M = @intCast(d.rows), .H = @intCast(d.cols), .eps = 1e-6, .has_weight = 1 };
+    const RmsParams = qs.ops.OpsRmsNormParams;
+    const params: RmsParams = .{ .m_dim = @intCast(d.rows), .h_dim = @intCast(d.cols), .eps = 1e-6, .has_weight = 1 };
     const tt = qs.op_contract.mintTestTicket();
 
     inline for (.{ .{ pso_aot, out_aot_op }, .{ pso_jit, out_jit_op } }) |run| {

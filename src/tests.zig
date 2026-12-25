@@ -7641,7 +7641,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         _ = try step.wait();
         try std.testing.expectEqual(@as(usize, 2), Mock.dispatched_len);
         try std.testing.expectEqualStrings("qs_elemwise_bf16_v8", Mock.dispatched[0]);
-        try std.testing.expectEqualStrings("qs_rms_norm_bf16", Mock.dispatched[1]);
+        try std.testing.expectEqualStrings("qs_fus__ops_rms_norm_bf16", Mock.dispatched[1]);
         try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
     }
 
@@ -7657,7 +7657,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         _ = try step.wait();
         try std.testing.expectEqual(@as(usize, 3), Mock.dispatched_len);
         try std.testing.expectEqualStrings("qs_elemwise_bf16_v8", Mock.dispatched[0]);
-        try std.testing.expectEqualStrings("qs_rms_norm_bf16", Mock.dispatched[2]);
+        try std.testing.expectEqualStrings("qs_fus__ops_rms_norm_bf16", Mock.dispatched[2]);
         try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
     }
 
@@ -9112,7 +9112,6 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
     inline for (.{
         .{ "ops.getGroupOpsCopyPso", qs.ops.groupOpsCopyBundle, mu.primaryMode(.kg_ops_copy) },
         .{ "ops.getGroupOpsLayoutPso", qs.ops.groupOpsLayoutBundle, mu.primaryMode(.kg_ops_layout) },
-        .{ "ops.getGroupOpsNormReducePso", qs.ops.groupOpsNormReduceBundle, mu.primaryMode(.kg_ops_norm_reduce) },
         .{ "ops.getGroupOpsMatmulMlxPso", qs.ops.groupOpsMatmulMlxBundle, mu.primaryMode(.kg_ops_matmul_mlx) },
         .{ "ops.getGroupOpsSdpaPso", qs.ops.groupOpsSdpaBundle, mu.primaryMode(.kg_ops_sdpa) },
     }) |s| {
@@ -9129,6 +9128,20 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         };
         n += 1;
     }
+    // KGDAG-generated `ops_norm_reduce` units: primaryMode (`.mlx_safe`) under native, `.mlx_stock` under `mlx_abi`.
+    try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.groupOpsNormReduceBundle("qs_nonexistent_fusion", .native));
+    sites[n] = .{
+        .name = "ops.getGroupOpsNormReducePso",
+        .bundles = .{
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .native),
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .native),
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .mlx_abi),
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .mlx_abi),
+        },
+        .native_fast = mu.getFusion("qs_fus__ops_rms_norm_bf16").modes[0],
+        .native_mlx = mu.getFusion("qs_fus__ops_rms_norm_bf16").modes[0],
+    };
+    n += 1;
     // MM-2b Site 1 (`ops_matmul`, KGDAG-generated): primaryMode (`.precise`) under both native orders.
     try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.groupOpsMatmulFastBundle("qs_nonexistent_fusion", .fast_lossless, .native));
     try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.naxOpBundle("qs_nonexistent_fusion", .fast_lossless, .native));

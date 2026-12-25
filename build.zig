@@ -3678,6 +3678,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
             .{ .name = "attn_graphs", .module = kg_attn_graphs_host_mod },
+            .{ .name = "nax_graphs", .module = kg_nax_graphs_host_mod },
+            .{ .name = "ops_graphs", .module = kg_ops_graphs_host_mod },
             .{ .name = "nax_bf16_air_proofs", .module = kg_nax_bf16_air_proofs_mod },
             .{ .name = "nax_int8_air_proofs", .module = kg_nax_int8_air_proofs_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },

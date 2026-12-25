@@ -465,6 +465,9 @@ make_qkh_wrapper() {
     local out_file="$2"
     {
         echo '#include "qs_kernel.h"'
+        if grep -Fq 'qs_rope_math.h' "$qsrc"; then
+            echo '#include "qs_rope_math.h"'
+        fi
         cat "$qsrc"
         cat <<'EOF'
 QS_KERNEL qs_aot_qkh_probe(QS_BUF_OUT(float, y, 0) QS_METAL_ATTRS) {
@@ -871,9 +874,6 @@ ALLOW = {
         "qs_sigmoid_bf16",
         "qs_sigmoid_mlx_bf16",
     }),
-    "qs_ops_norm_reduce.qk.hpp": frozenset({
-        "qs_rms_norm_mlx_bf16",
-    }),
 }
 allowed = ALLOW.get(unit_name, frozenset())
 defs = list(re.finditer(r"define\b[^\n]*@([A-Za-z0-9_$.]+)\b.*?\n\}\n", ir, re.S))
@@ -971,68 +971,6 @@ if [ "$MODE" = "metal" ]; then
             "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
                 -I"$INC_DIR" -I"$KDIR" -S -emit-llvm "$MSL_FILE" -o "$LL_FILE"
             check_metal_no_raw_bf16_arith_air "$LL_FILE" "$(basename "$KSRC")" "${KTAG}:${KMM}"
-            # #1190 bf16 NaN canonicalization AIR gate: fail deterministically on every Mac if any
-            # MLX-order bf16 max/min kernel re-introduces runtime float->bfloat fptrunc on NaN
-            # (which yields 0x7FFF on pre-native-BF16 Paravirtual GPUs instead of Stock MLX's 0x7FC0).
-            case "$(basename "$KSRC")" in
-                qs_ops_norm_reduce.qk.hpp)
-                    qs_run_python_block python3 - "$LL_FILE" "$(basename "$KSRC")" <<'PY'
-import re, sys
-ir = open(sys.argv[1], "r", encoding="utf-8").read()
-src = sys.argv[2]
-defs = {}
-for m in re.finditer(r"define\b[^\n]*@([A-Za-z0-9_$.]+)\b.*?\n\}\n", ir, re.S):
-    defs[m.group(1)] = m.group(0)
-
-def collect_ir(root):
-    if root not in defs:
-        return None
-    seen, stack, out = set(), [root], []
-    while stack:
-        fn = stack.pop()
-        if fn in seen or fn not in defs:
-            continue
-        seen.add(fn)
-        body = defs[fn]
-        out.append(body)
-        for callee in re.findall(r"@([A-Za-z0-9_$.]+)\s*\(", body):
-            if callee in defs and callee not in seen:
-                stack.append(callee)
-    return "\n".join(out)
-
-# Per-kernel AIR invariants:
-# - Reduce bf16 max/min: literal `0xR7FC0`/`32704` per max/min branch plus capped fptrunc.
-# (Binary bf16 max/min now run verbatim Stock MLX kernels in qs_mlx_binary_float.metal, #1362.)
-rules = {
-    "qs_ops_norm_reduce.qk.hpp": [
-        ("qs_reduce_axis_small_minmax_bf16", {"qnan": 2, "max_fp": 0}),
-        ("qs_reduce_axis_minmax_bf16", {"qnan": 2, "max_fp": 0}),
-    ],
-}[src]
-for name, req in rules:
-    body = collect_ir(name)
-    if body is None:
-        sys.exit(f"[kg-aot] FAIL #1190 AIR check: missing @{name} in {src}")
-    lines = body.splitlines()
-    qnan_hits = sum(1 for l in lines if ("0xR7FC0" in l or "32704" in l))
-    ogt_hits = sum(1 for l in lines if "fcmp ogt bfloat" in l)
-    olt_hits = sum(1 for l in lines if "fcmp olt bfloat" in l)
-    fp_hits = sum(1 for l in lines if ("fptrunc" in l and "to bfloat" in l))
-    if ("qnan" in req and qnan_hits < req["qnan"]) or \
-       ("ogt" in req and ogt_hits < req["ogt"]) or \
-       ("olt" in req and olt_hits < req["olt"]) or \
-       fp_hits > req["max_fp"]:
-        sys.exit(
-            f"[kg-aot] FAIL #1190 AIR check @{name}: 0x7FC0_refs={qnan_hits}, "
-            f"ogt_bf16={ogt_hits}, olt_bf16={olt_hits}, fptrunc_to_bfloat={fp_hits}, req={req}"
-        )
-    print(
-        f"[kg-aot] verified #1190 bf16 NaN AIR @{name} "
-        f"(0x7FC0_refs={qnan_hits}, ogt_bf16={ogt_hits}, olt_bf16={olt_hits}, fptrunc_to_bfloat={fp_hits})"
-    )
-PY
-                    ;;
-            esac
             echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=${KMM} (verified)"
         done
         IFS="$OLD_IFS"
@@ -1099,6 +1037,60 @@ PY
                 -I"$INC_DIR" -c "$FSRC" -o "$AIR_FILE"
             "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
             test -s "$LIB_FILE"
+            # #1190 bf16 NaN canonicalization AIR gate for KGDAG-generated minmax reduce units.
+            case "$(basename "$FSRC")" in
+                ops_reduce_axis_small_minmax_bf16_metal.metal|ops_reduce_axis_minmax_bf16_metal.metal)
+                    FLL_FILE="${TMP_DIR}/${FTAG}_${FMM}.ll"
+                    metal_mm_flags_for_mode "$FMM"
+                    "$METAL_BIN" -std="$MSTD" -O2 "${METAL_MM_FLAGS[@]}" \
+                        -I"$INC_DIR" -S -emit-llvm "$FSRC" -o "$FLL_FILE"
+                    qs_run_python_block python3 - "$FLL_FILE" "$(basename "$FSRC")" <<'PY'
+import re, sys
+ir = open(sys.argv[1], "r", encoding="utf-8").read()
+src = sys.argv[2]
+defs = {}
+for m in re.finditer(r"define\b[^\n]*@([A-Za-z0-9_$.]+)\b.*?\n\}\n", ir, re.S):
+    defs[m.group(1)] = m.group(0)
+
+def collect_ir(root):
+    if root not in defs:
+        return None
+    seen, stack, out = set(), [root], []
+    while stack:
+        fn = stack.pop()
+        if fn in seen or fn not in defs:
+            continue
+        seen.add(fn)
+        body = defs[fn]
+        out.append(body)
+        for callee in re.findall(r"@([A-Za-z0-9_$.]+)\s*\(", body):
+            if callee in defs and callee not in seen:
+                stack.append(callee)
+    return "\n".join(out)
+
+rules = {
+    "ops_reduce_axis_small_minmax_bf16_metal.metal": ("qs_fus__ops_reduce_axis_small_minmax_bf16", {"qnan": 2, "max_fp": 0}),
+    "ops_reduce_axis_minmax_bf16_metal.metal": ("qs_fus__ops_reduce_axis_minmax_bf16", {"qnan": 2, "max_fp": 0}),
+}
+name, req = rules[src]
+body = collect_ir(name)
+if body is None:
+    sys.exit(f"[kg-aot] FAIL #1190 AIR check: missing @{name} in {src}")
+lines = body.splitlines()
+qnan_hits = sum(1 for l in lines if ("0xR7FC0" in l or "32704" in l))
+fp_hits = sum(1 for l in lines if ("fptrunc" in l and "to bfloat" in l))
+if qnan_hits < req["qnan"] or fp_hits > req["max_fp"]:
+    sys.exit(
+        f"[kg-aot] FAIL #1190 AIR check @{name}: 0x7FC0_refs={qnan_hits}, "
+        f"fptrunc_to_bfloat={fp_hits}, req={req}"
+    )
+print(
+    f"[kg-aot] verified #1190 bf16 NaN AIR @{name} "
+    f"(0x7FC0_refs={qnan_hits}, fptrunc_to_bfloat={fp_hits})"
+)
+PY
+                    ;;
+            esac
             case "$PROBED_FUSION_MODES" in
                 *",${MSTD}:${FMM},"*) ;;
                 *)

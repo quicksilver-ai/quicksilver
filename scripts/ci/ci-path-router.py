@@ -396,7 +396,7 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/quantized_nax.h": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/quantized_utils.h": ("quant",),
     # Norm / Softmax
-    "packages/groups/ops/kernels/qs_ops_norm_reduce.qk.hpp": ("norm", "reduce"),
+    "packages/groups/ops/kernels/ops_norm_reduce_core.qkh.hpp": ("norm", "reduce", "rope"),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/layer_norm.metal": ("norm",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/rms_norm.metal": ("norm",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/softmax.h": ("norm",),
