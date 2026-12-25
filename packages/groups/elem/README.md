@@ -10,12 +10,12 @@ To read the source, import the module `quickgroup_elem`. `sourceFor(name)` in [r
 
 ## Kernels
 
-Both are in `qs_elem_index_sort_quant.qk.hpp`. Its [page](kernels/qs_elem_index_sort_quant.md) has the shapes, the parameters and the limits.
+Both are generated from the KGDAG core in `elem_gather_mm_core.qkh.hpp`. Its [page](kernels/elem_gather_mm_core.md) has the shapes, the parameters and the limits.
 
 | Kernel | What it does |
 | --- | --- |
-| `qs_gather_mm_bf16` | Multiplies each row by the BF16 matrix that its index names. |
-| `qs_gather_qmm_affine_bf16` | The same for quantized weights in the format of MLX. |
+| `qs_fus__elem_gather_mm_bf16` | Multiplies each row by the BF16 matrix that its index names. |
+| `qs_fus__elem_gather_qmm_affine_bf16` | The same for quantized weights in the format of MLX. |
 
 ## Limits
 

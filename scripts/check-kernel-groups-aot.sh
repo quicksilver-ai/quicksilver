@@ -870,11 +870,6 @@ RAW_BF16_RE = re.compile(
 )
 ALLOW = {
     # Intentional MLX-parity bf16 activation, residual-add, elementwise, and RMSNorm kernels.
-    "qs_llm_transcendental.qk.hpp": frozenset({
-        "qs_llm_fused_gate_up_bf16",
-        "qs_llm_rmsnorm_residual_bf16",
-        "_Z18qs_load_add_bf16x8PU9MTLdeviceKDF16bS0_jbRDv4_fS2_RDv4_j",
-    }),
     "qs_ops_layout.qk.hpp": frozenset({
         "qs_elemwise_bf16",
         "qs_elemwise_bf16_v8",

@@ -423,10 +423,10 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/groups/ops/kernels/qs_ops_copy.qk.hpp": ("movement",),
     "packages/groups/ops/kernels/qs_ops_layout.qk.hpp": ("movement",),
     # Index / Sort / Scan / Random / Quant
-    "packages/groups/elem/kernels/qs_elem_index_sort_quant.qk.hpp": ("index_sort_scan_rand", "quant"),
+    "packages/groups/elem/kernels/elem_gather_mm_core.qkh.hpp": ("index_sort_scan_rand", "quant"),
     # LLM / Conv1d / Transcendental
-    "packages/groups/llm/kernels/qs_llm_core.qk.hpp": ("llm_conv",),
-    "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp": ("llm_conv", "elem_unary_binary"),
+    "packages/groups/llm/kernels/llm_core.qkh.hpp": ("llm_conv",),
+    "packages/groups/llm/kernels/llm_transcendental_core.qkh.hpp": ("llm_conv", "elem_unary_binary"),
 }
 
 # Family-prefix rules for generated/stock-ported `qs_mlx_*.metal` wrappers (#1369/#1427).

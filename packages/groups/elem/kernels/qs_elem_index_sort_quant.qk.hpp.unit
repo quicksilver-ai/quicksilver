@@ -1,7 +1,0 @@
-id = kg_elem_index_sort_quant
-backends = metal
-modes = mlx_safe, mlx_stock
-metal_std = metal3_2
-source = kg_elem.INDEX_SORT_QUANT_MSL
-bf16_allow = qs_gather_mm_bf16	stock_converts	gemv_gather_bfloat16_bm8_bn1_sm1_sn32_tm4_tn4
-bf16_allow = qs_gather_qmm_affine_bf16	stock_converts	affine_gather_qmm_rhs_bfloat16_t_gs_64_b_4_hgs_0_t_1

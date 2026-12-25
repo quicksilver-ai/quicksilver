@@ -85,7 +85,7 @@ echo "PASS T2: deleted kernels + .unit files invalidated configure cache and reb
 
 # ── T3: In-place file edit keeps configure cache hit (not poisonCache) ───────
 cfg_before_edit="$(zig build --print-configuration-path -Dprecompile-metal=false)"
-printf '\n// #1591 in-place edit check\n' >> "$WORK/packages/groups/elem/kernels/qs_elem_index_sort_quant.qk.hpp"
+printf '\n// #1591 in-place edit check\n' >> "$WORK/packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp"
 cfg_after_edit="$(zig build --print-configuration-path -Dprecompile-metal=false)"
 if [ "$cfg_before_edit" != "$cfg_after_edit" ]; then
   echo "FAIL T3: in-place file edit unexpectedly invalidated configure cache ($cfg_before_edit vs $cfg_after_edit)" >&2

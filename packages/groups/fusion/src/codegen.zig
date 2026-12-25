@@ -1101,6 +1101,8 @@ pub fn emitDeviceKernelBody(
         .minimal_tidx => "QS_METAL_MIN_TIDX_ATTRS",
         .grid_1d => "QS_METAL_GRID1_ATTRS",
         .grid_3d => "QS_METAL_GRID3_ATTRS",
+        .tg1_tid => "QS_METAL_TG1_TID_ATTRS",
+        .tg2_lane => "QS_METAL_TG2_LANE_ATTRS",
     };
     const metal_pass_attrs = switch (metal_attr_profile) {
         .full => "QS_METAL_PASS_ATTRS",
@@ -1109,6 +1111,8 @@ pub fn emitDeviceKernelBody(
         .minimal_tidx => "QS_METAL_MIN_TIDX_PASS_ATTRS",
         .grid_1d => "QS_METAL_GRID1_PASS_ATTRS",
         .grid_3d => "QS_METAL_GRID3_PASS_ATTRS",
+        .tg1_tid => "QS_METAL_TG1_TID_PASS_ATTRS",
+        .tg2_lane => "QS_METAL_TG2_LANE_PASS_ATTRS",
     };
     try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    {s}\n) {{\n", .{
         rid,
@@ -1542,6 +1546,20 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
         defer std.testing.allocator.free(grid3_body);
         try std.testing.expect(std.mem.indexOf(u8, grid3_body, "QS_METAL_GRID3_ATTRS") != null);
         try std.testing.expect(std.mem.indexOf(u8, grid3_body, "QS_METAL_GRID3_PASS_ATTRS") != null);
+
+        var tg1_root = graphs.graph_smoke_map_identity.single;
+        tg1_root.map.metal_attrs = .tg1_tid;
+        const tg1_body = try emitDeviceKernelBody(std.testing.allocator, tg1_root, full_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(tg1_body);
+        try std.testing.expect(std.mem.indexOf(u8, tg1_body, "QS_METAL_TG1_TID_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tg1_body, "QS_METAL_TG1_TID_PASS_ATTRS") != null);
+
+        var tg2_root = graphs.graph_smoke_map_identity.single;
+        tg2_root.map.metal_attrs = .tg2_lane;
+        const tg2_body = try emitDeviceKernelBody(std.testing.allocator, tg2_root, full_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(tg2_body);
+        try std.testing.expect(std.mem.indexOf(u8, tg2_body, "QS_METAL_TG2_LANE_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tg2_body, "QS_METAL_TG2_LANE_PASS_ATTRS") != null);
 
         // Conflicting smem_bytes + smem_decls fails closed in codegen as well as tree.validateGraph.
         var bad_conflict = tidx_root;

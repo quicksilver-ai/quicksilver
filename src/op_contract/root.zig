@@ -116,14 +116,14 @@ pub const LedgerGovernedKernel = struct {
 /// `src/kv/kernels.zig` owns these kernels and checks at compile time that its contracts match this
 /// table; the table only marks them as governed.
 pub const LEDGER_GOVERNED_KERNELS = [_]LedgerGovernedKernel{
-    .{ .name = "qs_llm_kv_cow_copy_bf16", .reserved = &.{} },
-    .{ .name = "qs_llm_paged_kv_append_bf16", .reserved = &.{
+    .{ .name = "qs_fus__llm_kv_cow_copy_bf16", .reserved = &.{} },
+    .{ .name = "qs_fus__llm_paged_kv_append_bf16", .reserved = &.{
         .{ .slot = 2, .role = .slot_mapping },
     } },
-    .{ .name = "qs_llm_rope_paged_kv_bf16", .reserved = &.{
+    .{ .name = "qs_fus__llm_rope_paged_kv_bf16", .reserved = &.{
         .{ .slot = 4, .role = .slot_mapping },
     } },
-    .{ .name = "qs_llm_paged_gqa_attn_bf16", .reserved = &.{
+    .{ .name = "qs_fus__llm_paged_gqa_attn_bf16", .reserved = &.{
         .{ .slot = 3, .role = .block_tables },
         .{ .slot = 4, .role = .seq_lens },
     } },

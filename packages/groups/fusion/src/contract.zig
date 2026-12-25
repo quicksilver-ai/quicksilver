@@ -135,6 +135,10 @@ pub const MetalAttrProfile = enum {
     grid_1d,
     /// 3D global grid position only (`QS_METAL_GRID3_ATTRS`: `uint3 qs_gid3 [[thread_position_in_grid]]`).
     grid_3d,
+    /// 1D threadgroup index + flat thread index (`QS_METAL_TG1_TID_ATTRS`: `uint qs_tg1, uint qs_tflat`).
+    tg1_tid,
+    /// 2D threadgroup index + simd lane index (`QS_METAL_TG2_LANE_ATTRS`: `uint2 qs_tg2, uint qs_lane`).
+    tg2_lane,
 };
 
 /// Closed element-type vocabulary for `MapCore.smem_decls` typed threadgroup/shared arrays.

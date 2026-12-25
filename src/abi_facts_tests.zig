@@ -1242,15 +1242,14 @@ test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig own
     try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.busy)), @as(c_uint, @intCast(c_qe.QS_VERDICT_BUSY)));
     try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.failed)), @as(c_uint, @intCast(c_qe.QS_VERDICT_FAILED)));
 
-    // 4. K30: `qs_llm_transcendental.qk.hpp` file-scope `#define QS_LLM_MAX_HEAD_DIM` matches
-    //    `quickgroup_llm.MAX_HEAD_DIM` and sizes the RoPE shared buffer plus both paged and dense
-    //    GQA per-lane register arrays (`q_reg` and `acc`).
+    // 4. K30: `llm_transcendental_core.qkh.hpp` file-scope `#define QS_LLM_MAX_HEAD_DIM` matches
+    //    `quickgroup_llm.MAX_HEAD_DIM` and sizes the shared GQA per-lane register arrays
+    //    (`q_reg` and `acc`).
     var expected_def_buf: [64]u8 = undefined;
     const expected_def = try std.fmt.bufPrint(&expected_def_buf, "#define QS_LLM_MAX_HEAD_DIM {d}u", .{kg_llm.MAX_HEAD_DIM});
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, expected_def));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "QS_SHARED(float, buf, QS_LLM_MAX_HEAD_DIM);"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "float q_reg[QS_LLM_MAX_HEAD_DIM / 32u];"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "float acc[QS_LLM_MAX_HEAD_DIM / 32u];"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "q_reg[8]"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "acc[8]"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_CORE_SOURCE, expected_def));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_CORE_SOURCE, "float q_reg[QS_LLM_MAX_HEAD_DIM / 32u];"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_CORE_SOURCE, "float acc[QS_LLM_MAX_HEAD_DIM / 32u];"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_CORE_SOURCE, "q_reg[8]"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_CORE_SOURCE, "acc[8]"));
 }

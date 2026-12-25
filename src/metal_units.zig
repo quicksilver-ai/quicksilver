@@ -13,6 +13,8 @@ const math_mode = @import("math_mode");
 pub const ops_kernels = @import("ops_kernels.zig");
 pub const mlx_nax_qmm_kernels = @import("mlx_nax_qmm_kernels.zig");
 pub const llm_linear_kernels = @import("llm_linear_kernels.zig");
+pub const ext_llm_kernels = @import("ext/llm_kernels.zig");
+pub const kv_kernels = @import("kv/kv_kernels.zig");
 pub const compiled_kernels = @import("mlx_compat/compiled_kernels.zig");
 const gen_units = @import("generated_metal_units");
 const kg_elem = @import("quickgroup_elem");
@@ -72,6 +74,21 @@ pub const OpsRmsNormParams = kg_fusion_msl.OpsRmsNormParams;
 pub const OpsRopeStaticParams = kg_fusion_msl.OpsRopeStaticParams;
 pub const OpsRopeDynamicParams = kg_fusion_msl.OpsRopeDynamicParams;
 pub const OpsReduceParams = kg_fusion_msl.OpsReduceParams;
+pub const ElemGatherMmParams = kg_fusion_msl.ElemGatherMmParams;
+pub const ElemGatherQmmAffineParams = kg_fusion_msl.ElemGatherQmmAffineParams;
+pub const LlmArgmaxParams = kg_fusion_msl.LlmArgmaxParams;
+pub const LlmGdnStepParams = kg_fusion_msl.LlmGdnStepParams;
+pub const LlmCombineParams = kg_fusion_msl.LlmCombineParams;
+pub const LlmPagedAppendParams = kg_fusion_msl.LlmPagedAppendParams;
+pub const LlmKvCowCopyParams = kg_fusion_msl.LlmKvCowCopyParams;
+pub const LlmGateUpParams = kg_fusion_msl.LlmGateUpParams;
+pub const LlmMoeRouteF32Params = kg_fusion_msl.LlmMoeRouteF32Params;
+pub const LlmMoeRouteBf16Params = kg_fusion_msl.LlmMoeRouteBf16Params;
+pub const LlmRopePagedKvParams = kg_fusion_msl.LlmRopePagedKvParams;
+pub const LlmRopePositionsParams = kg_fusion_msl.LlmRopePositionsParams;
+pub const LlmPagedGqaAttnParams = kg_fusion_msl.LlmPagedGqaAttnParams;
+pub const LlmDenseGqaAttnParams = kg_fusion_msl.LlmDenseGqaAttnParams;
+pub const LlmRmsNormResidualParams = kg_fusion_msl.LlmRmsNormResidualParams;
 
 pub const Unit = struct {
     id: ?UnitId = null,
@@ -369,11 +386,14 @@ pub fn getFusion(comptime fn_name_z: [:0]const u8) Unit {
 }
 
 /// Union of every runtime-declared KGDAG kernel across all zero-import owner manifests
-/// (`ops_kernels`, `mlx_nax_qmm_kernels`, `llm_linear_kernels`, `compiled_kernels`).
+/// (`ops_kernels`, `mlx_nax_qmm_kernels`, `llm_linear_kernels`, `ext_llm_kernels`,
+/// `kv_kernels`, `compiled_kernels`).
 pub const CORE_RUNTIME_DECLARED_KERNELS =
     ops_kernels.USED_KERNELS ++
     mlx_nax_qmm_kernels.USED_KERNELS ++
-    llm_linear_kernels.USED_KERNELS;
+    llm_linear_kernels.USED_KERNELS ++
+    ext_llm_kernels.USED_KERNELS ++
+    kv_kernels.USED_KERNELS;
 
 pub const ALL_RUNTIME_DECLARED_KERNELS =
     CORE_RUNTIME_DECLARED_KERNELS ++
@@ -538,14 +558,13 @@ pub fn logUntestedDeclaredKernels() void {
 }
 
 /// Single-owner lookup from a `quickgroup-elem` kernel entry name to its `metal_units.Unit`
-/// (carrying both assembled MSL source and declared math mode).
+/// (carrying both generated MSL source and declared math modes).
 pub fn elemUnitFor(fn_name: []const u8) ?Unit {
-    const src = kg_elem.sourceFor(fn_name) orelse return null;
-    for ([_]UnitId{
-        .kg_elem_index_sort_quant,
-    }) |id| {
-        const u = get(id);
-        if (u.source.ptr == src.ptr and u.source.len == src.len) return u;
+    if (!kg_elem.isEntry(fn_name)) return null;
+    for (units[static_units.len..]) |u| {
+        if (u.fn_name) |f| {
+            if (std.mem.eql(u8, f, fn_name)) return u;
+        }
     }
     return null;
 }

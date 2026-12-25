@@ -29,20 +29,26 @@ const nax_bf16_graphs = @import("nax_bf16_graphs");
 const nax_graphs = @import("nax_graphs");
 const ops_graphs = @import("ops_graphs");
 const kg_ops = @import("quickgroup_ops");
+const elem_graphs = @import("elem_graphs");
+const llm_graphs = @import("llm_graphs");
 
 const ALL_PHASE1_AOT_MATRIX =
     graphs.PHASE1_AOT_MATRIX ++
     nax_int8_graphs.PHASE1_AOT_MATRIX ++
     nax_bf16_graphs.PHASE1_AOT_MATRIX ++
     nax_graphs.PHASE1_AOT_MATRIX ++
-    ops_graphs.PHASE1_AOT_MATRIX;
+    ops_graphs.PHASE1_AOT_MATRIX ++
+    elem_graphs.PHASE1_AOT_MATRIX ++
+    llm_graphs.PHASE1_AOT_MATRIX;
 
 const ALL_DEVICE_SMOKE_GRAPHS =
     graphs.DEVICE_SMOKE_GRAPHS ++
     nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
     nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
     nax_graphs.DEVICE_SMOKE_GRAPHS ++
-    ops_graphs.DEVICE_SMOKE_GRAPHS;
+    ops_graphs.DEVICE_SMOKE_GRAPHS ++
+    elem_graphs.DEVICE_SMOKE_GRAPHS ++
+    llm_graphs.DEVICE_SMOKE_GRAPHS;
 
 /// Comptime-validated static tables walked at runtime by single non-monomorphized emitters.
 const AOT_MATRIX_SPECS: []const gen_table.EntrySpec = gen_table.buildEntryTable(&ALL_PHASE1_AOT_MATRIX);
@@ -267,6 +273,8 @@ const MLX_STOCK_ALLOWLIST = [_][]const u8{
     "ops_softmax_axis_bf16",
     "ops_softmax_axis_bf16_to_f32",
     "ops_softmax_axis_f32",
+    "elem_gather_mm_bf16",
+    "elem_gather_qmm_affine_bf16",
 };
 
 const ROPE_MATH_REQUIRE_MARKER = "// QS_REQUIRES: qs_rope_math.h";
@@ -570,6 +578,21 @@ fn emitFusionMetalUnitsModule(
     try writeHostParamsStruct(zw, "OpsRopeStaticParams", ops_graphs.graph_ops_rope_bf16.single);
     try writeHostParamsStruct(zw, "OpsRopeDynamicParams", ops_graphs.graph_ops_rope_dynamic_bf16.single);
     try writeHostParamsStruct(zw, "OpsReduceParams", ops_graphs.graph_ops_reduce_axis_small_bf16.single);
+    try writeHostParamsStruct(zw, "ElemGatherMmParams", elem_graphs.graph_elem_gather_mm_bf16.single);
+    try writeHostParamsStruct(zw, "ElemGatherQmmAffineParams", elem_graphs.graph_elem_gather_qmm_affine_bf16.single);
+    try writeHostParamsStruct(zw, "LlmArgmaxParams", llm_graphs.graph_llm_greedy_argmax_bf16.single);
+    try writeHostParamsStruct(zw, "LlmGdnStepParams", llm_graphs.graph_llm_gdn_step_bf16.single);
+    try writeHostParamsStruct(zw, "LlmCombineParams", llm_graphs.graph_llm_combine_bf16.single);
+    try writeHostParamsStruct(zw, "LlmPagedAppendParams", llm_graphs.graph_llm_paged_kv_append_bf16.single);
+    try writeHostParamsStruct(zw, "LlmKvCowCopyParams", llm_graphs.graph_llm_kv_cow_copy_bf16.single);
+    try writeHostParamsStruct(zw, "LlmGateUpParams", llm_graphs.graph_llm_fused_gate_up_bf16.single);
+    try writeHostParamsStruct(zw, "LlmMoeRouteF32Params", llm_graphs.graph_llm_moe_route_topk_bf16.single);
+    try writeHostParamsStruct(zw, "LlmMoeRouteBf16Params", llm_graphs.graph_llm_moe_route_topk_bf16_out_bf16.single);
+    try writeHostParamsStruct(zw, "LlmRopePagedKvParams", llm_graphs.graph_llm_rope_paged_kv_bf16.single);
+    try writeHostParamsStruct(zw, "LlmRopePositionsParams", llm_graphs.graph_llm_rope_positions_bf16.single);
+    try writeHostParamsStruct(zw, "LlmPagedGqaAttnParams", llm_graphs.graph_llm_paged_gqa_attn_bf16.single);
+    try writeHostParamsStruct(zw, "LlmDenseGqaAttnParams", llm_graphs.graph_llm_dense_gqa_attn_bf16.single);
+    try writeHostParamsStruct(zw, "LlmRmsNormResidualParams", llm_graphs.graph_llm_rmsnorm_residual_bf16.single);
     try zw.writeAll("pub const UnitSpec = struct {\n");
     try zw.writeAll("    name: []const u8,\n");
     try zw.writeAll("    fn_name: [:0]const u8,\n");
@@ -1672,7 +1695,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .mlx_abi => dev_mlx_abi += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 0), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 11), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 18), dev_smoke);
     try std.testing.expectEqual(nax_bf16_graphs.DEVICE_SMOKE_GRAPHS.len + nax_graphs.DEVICE_SMOKE_GRAPHS.len, dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 7), dev_nax_int8);
@@ -1687,7 +1710,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             else => {},
         }
     }
-    try std.testing.expectEqual(ops_dev_native_precise, dev_native_precise);
+    try std.testing.expectEqual(ops_dev_native_precise + 6, dev_native_precise);
     try std.testing.expectEqual(fusion.mlx_references.TABLE.len + ops_dev_mlx_abi, dev_mlx_abi);
     try std.testing.expectEqual(
         ALL_DEVICE_SMOKE_GRAPHS.len,
@@ -1714,7 +1737,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .mlx_abi => aot_mlx_abi += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 0), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 11), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 40), aot_smoke);
     try std.testing.expectEqual(nax_bf16_graphs.PHASE1_AOT_MATRIX.len + nax_graphs.PHASE1_AOT_MATRIX.len, aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 7), aot_nax_int8);
@@ -1729,7 +1752,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             else => {},
         }
     }
-    try std.testing.expectEqual(ops_aot_native_precise, aot_native_precise);
+    try std.testing.expectEqual(ops_aot_native_precise + 6, aot_native_precise);
     try std.testing.expectEqual(fusion.mlx_references.TABLE.len + ops_aot_mlx_abi, aot_mlx_abi);
     try std.testing.expectEqual(
         ALL_PHASE1_AOT_MATRIX.len,
