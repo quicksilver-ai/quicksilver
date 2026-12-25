@@ -15,4 +15,7 @@ if [ ! -x "$qpk_bin" ]; then
 fi
 
 cd "$checkout_top"
+if [ "$1" = "--apply" ]; then
+  exec "$qpk_bin" publish --apply --tag-only
+fi
 exec "$qpk_bin" publish "$1"

@@ -27,7 +27,7 @@ pub const MANIFEST_ROOT_KEYS = [_][]const u8{
     "endpoints", "entrypoints", "bin",      "scripts",
 } ++ DepKind.SECTION_KEYS ++ [_][]const u8{"dependencies"};
 pub const PACKAGE_KEYS = [_][]const u8{
-    "name", "version", "description", "license", "publish", "kind", "header", "language", "cli",
+    "name", "version", "description", "license", "publish", "kind", "header", "language", "cli", "tag_prefix",
 };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
 pub const DEP_KEYS = [_][]const u8{
@@ -78,9 +78,9 @@ pub const LOCK_V4_ENTRY_KEYS = [_][]const u8{
 /// requiring `prepared_sha256` on every entry, and recording `built: true` when a build ran.
 pub const LOCK_V5_ENTRY_KEYS = [_][]const u8{
     "kind",                 "source",       "resolved",      "subdir",
-    "base_identity_sha256", "commit",       "adapter",       "patches",
-    "limits",               "install_path", "source_sha256", "prepared_sha256",
-    "built",                "edges",
+    "base_identity_sha256", "commit",       "tag",           "archive_sha256",
+    "adapter",              "patches",      "limits",        "install_path",
+    "source_sha256",        "prepared_sha256", "built",      "edges",
 };
 pub const LOCK_EDGE_KEYS = [_][]const u8{ "from", "want", "tag", "request_sha256" };
 pub const LOCK_PATCH_KEYS = [_][]const u8{ "path", "sha256" };
@@ -1441,6 +1441,7 @@ pub const Manifest = struct {
     has_explicit_version: bool = false,
     package_kind: ?DepKind = null,
     package_header: ?[]u8 = null,
+    tag_prefix: ?[]u8 = null,
     publishable: bool = true,
     description: ?[]u8 = null,
     license: ?[]u8 = null,
@@ -1467,6 +1468,7 @@ pub const Manifest = struct {
         a.free(self.name);
         if (self.version) |v| a.free(v);
         if (self.package_header) |h| a.free(h);
+        if (self.tag_prefix) |tp| a.free(tp);
         if (self.description) |d| a.free(d);
         if (self.license) |l| a.free(l);
         if (self.license_policy) |*lp| lp.deinit(a);
@@ -1626,6 +1628,10 @@ pub const Manifest = struct {
                 if (!isSafeRelPath(hdr)) return error.InvalidManifest;
                 m.package_header = try allocator.dupe(u8, hdr);
             }
+            if (pm.getOptionalString("tag_prefix", null) catch return error.InvalidManifest) |tp| {
+                if (!isSafeName(tp)) return error.InvalidManifest;
+                m.tag_prefix = try allocator.dupe(u8, tp);
+            }
             _ = pm.getOptionalString("language", null) catch return error.InvalidManifest;
             _ = pm.getOptionalString("cli", null) catch return error.InvalidManifest;
             break :blk_pm pm;
@@ -1775,6 +1781,11 @@ pub const Manifest = struct {
             try qsyaml.writeScalar(w, ver);
         }
         try w.writeByte('\n');
+        if (self.tag_prefix) |tp| {
+            try w.writeAll("  tag_prefix: ");
+            try qsyaml.writeScalar(w, tp);
+            try w.writeByte('\n');
+        }
         if (self.description) |d| {
             try w.writeAll("  description: ");
             try qsyaml.writeScalar(w, d);
@@ -2787,6 +2798,10 @@ pub const LockEntry = struct {
     base_identity_sha256: ?[]u8 = null,
     /// Full commit SHA for git, github, and hf entries only.
     commit: ?[]u8 = null,
+    /// Optional Lock v5 release tag (written only on `qpk lock`/`qpk update`; #1549).
+    tag: ?[]u8 = null,
+    /// Optional Lock v5 lowercase 64-hex SHA-256 of the downloaded release archive (#1549).
+    archive_sha256: ?[]u8 = null,
     adapter: ?[]u8 = null,
     patches: std.ArrayListUnmanaged(LockedPatch) = .empty,
     limits: ?DepLimits = null,
@@ -2807,6 +2822,8 @@ pub const LockEntry = struct {
         if (self.subdir) |s| a.free(s);
         if (self.base_identity_sha256) |s| a.free(s);
         if (self.commit) |s| a.free(s);
+        if (self.tag) |s| a.free(s);
+        if (self.archive_sha256) |s| a.free(s);
         if (self.adapter) |s| a.free(s);
         for (self.patches.items) |*lp| lp.deinit(a);
         self.patches.deinit(a);
@@ -2828,6 +2845,10 @@ pub const LockEntry = struct {
         errdefer if (base_d) |s| a.free(s);
         const com_d = if (self.commit) |s| try a.dupe(u8, s) else null;
         errdefer if (com_d) |s| a.free(s);
+        const tag_d = if (self.tag) |s| try a.dupe(u8, s) else null;
+        errdefer if (tag_d) |s| a.free(s);
+        const arch_d = if (self.archive_sha256) |s| try a.dupe(u8, s) else null;
+        errdefer if (arch_d) |s| a.free(s);
         const ad_d = if (self.adapter) |s| try a.dupe(u8, s) else null;
         errdefer if (ad_d) |s| a.free(s);
         var patches_d: std.ArrayListUnmanaged(LockedPatch) = .empty;
@@ -2865,6 +2886,8 @@ pub const LockEntry = struct {
             .subdir = sd_d,
             .base_identity_sha256 = base_d,
             .commit = com_d,
+            .tag = tag_d,
+            .archive_sha256 = arch_d,
             .adapter = ad_d,
             .patches = patches_d,
             .limits = self.limits,
@@ -3655,6 +3678,25 @@ fn parsePackagesMap(
         else
             false;
 
+        const entry_tag: ?[]u8 = if (schema == .v5) blk_tag: {
+            const raw_t = tbl.getOptionalString("tag", null) catch return error.InvalidLockfile;
+            if (raw_t) |t| {
+                if (t.len == 0 or t.len > 256) return error.InvalidLockfile;
+                for (t) |c| {
+                    if (c <= 0x20 or c == 0x7f) return error.InvalidLockfile;
+                }
+                break :blk_tag try allocator.dupe(u8, t);
+            }
+            break :blk_tag null;
+        } else null;
+        errdefer if (entry_tag) |t| allocator.free(t);
+
+        const entry_archive_sha: ?[]u8 = if (schema == .v5)
+            try optionalLockDigest(allocator, tbl, "archive_sha256")
+        else
+            null;
+        errdefer if (entry_archive_sha) |d| allocator.free(d);
+
         var edges: std.ArrayListUnmanaged(LockEdge) = .empty;
         errdefer {
             for (edges.items) |*ed| ed.deinit(allocator);
@@ -3715,6 +3757,8 @@ fn parsePackagesMap(
             .subdir = sd_d,
             .base_identity_sha256 = base_id_d,
             .commit = com_d,
+            .tag = entry_tag,
+            .archive_sha256 = entry_archive_sha,
             .adapter = ad_d,
             .patches = locked_patches,
             .limits = locked_limits,
@@ -3769,6 +3813,14 @@ fn writePackagesMap(
         if (e.commit) |com| {
             try w.print("\n{s}    commit: ", .{base_indent});
             try qsyaml.writeScalar(w, com);
+        }
+        if (e.tag) |t| {
+            try w.print("\n{s}    tag: ", .{base_indent});
+            try qsyaml.writeScalar(w, t);
+        }
+        if (e.archive_sha256) |ash| {
+            try w.print("\n{s}    archive_sha256: ", .{base_indent});
+            try qsyaml.writeScalar(w, ash);
         }
         if (e.adapter) |ad| {
             try w.print("\n{s}    adapter: ", .{base_indent});

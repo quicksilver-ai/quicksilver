@@ -47,6 +47,9 @@ if [ "$py_isolated" -eq 1 ] && [ "$script_kind" != "py" ]; then
 fi
 
 repo_root="$(cd "$(dirname "$0")/../.." && pwd -P)"
+# Prevent any gate/test script from reaching live api.github.com by default (#1549).
+# Tests that exercise stand-in or live-path behavior explicitly override or unset this.
+export QPK_GITHUB_API_URL="${QPK_GITHUB_API_URL:-off}"
 tmp_dir=""
 child_pid=""
 

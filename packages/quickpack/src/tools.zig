@@ -69,10 +69,15 @@ pub const Purpose = enum {
     hf_api,
     hf_download,
     url_download,
+    github_api,
     git_untrusted_fetch,
     git_untrusted_meta,
     git_publish,
+    git_publish_remote,
     git_publish_batch,
+    gh_release,
+    tar_create,
+    openssl_sign,
     tar_list,
     zip_list,
     tar_extract,
@@ -91,6 +96,9 @@ pub const EnvPolicy = enum {
     curl,
     git_fetch,
     git_publish,
+    git_publish_remote,
+    gh_release,
+    tar_create,
     build,
     /// Caller-built environment for `qpk run` scripts (`runner.zig` is the sole caller).
     script,
@@ -155,6 +163,14 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .stdout_mode = .discard,
         .deadline_ms = null,
     },
+    .github_api = .{
+        .tool = "curl",
+        .env_policy = .curl,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = 16 * 1024 * 1024 },
+        .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
     .git_untrusted_fetch = .{
         .tool = "git",
         .env_policy = .git_fetch,
@@ -175,6 +191,38 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .uses_hf_secret = false,
         .return_nonzero_status = true,
         .stdout_mode = .{ .bytes = PUBLISH_STDOUT_CAP },
+        .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
+    .git_publish_remote = .{
+        .tool = "git",
+        .env_policy = .git_publish_remote,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = DEFAULT_STDOUT_CAP },
+        .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
+    .gh_release = .{
+        .tool = "gh",
+        .env_policy = .gh_release,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = PUBLISH_STDOUT_CAP },
+        .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
+    .tar_create = .{
+        .tool = "tar",
+        .env_policy = .tar_create,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = 64 * 1024 },
+        .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
+    .openssl_sign = .{
+        .tool = "openssl",
+        .env_policy = .minimal,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = 64 * 1024 },
         .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
     },
     // Streaming `git cat-file --batch` row for ODB commit extraction (`openBatch` only).
@@ -290,7 +338,7 @@ pub fn statusToExitCode(status: Status) u8 {
 
 /// Parent-environment lookup used solely inside `tools.zig` when constructing child
 /// environments. Zero mutable globals and zero `std.c.getenv` calls: production callers
-/// pass `fromEnvironMap(init.environ_map)` plus `path_override` / `hf_token_override`
+/// pass `fromEnvironMapWithConfig` with `path`, `hf_token`, `gh_token`, and `github_token`
 /// resolved once by `qsenv`; tests inject an explicit map without mutating process env.
 pub const EnvLookup = struct {
     ctx: ?*const anyopaque = null,
@@ -299,14 +347,34 @@ pub const EnvLookup = struct {
     path_override: ?[]const u8 = null,
     /// `HF_TOKEN` resolved once by `qsenv` (overrides parent map lookup when set).
     hf_token_override: ?[]const u8 = null,
+    /// `GH_TOKEN` resolved once by `qsenv` (overrides parent map lookup when set).
+    gh_token_override: ?[]const u8 = null,
+    /// `GITHUB_TOKEN` resolved once by `qsenv` (overrides parent map lookup when set).
+    github_token_override: ?[]const u8 = null,
 
     pub fn get(self: EnvLookup, key: [:0]const u8) ?[]const u8 {
         if (std.mem.eql(u8, key, "PATH")) {
             if (self.path_override) |p| return p;
         } else if (std.mem.eql(u8, key, declaration.HF_TOKEN_VAR)) {
             if (self.hf_token_override) |t| return t;
+        } else if (std.mem.eql(u8, key, declaration.GH_TOKEN_VAR)) {
+            if (self.gh_token_override) |t| return t;
+        } else if (std.mem.eql(u8, key, declaration.GITHUB_TOKEN_VAR)) {
+            if (self.github_token_override) |t| return t;
         }
         return self.getFn(self.ctx, key);
+    }
+
+    /// Returns the effective non-empty GitHub bearer token (`GH_TOKEN` wins over `GITHUB_TOKEN`;
+    /// an empty `GH_TOKEN` falls back to `GITHUB_TOKEN`).
+    pub fn effectiveGithubToken(self: EnvLookup) ?[]const u8 {
+        if (self.get(declaration.GH_TOKEN_VAR)) |t| {
+            if (t.len > 0) return t;
+        }
+        if (self.get(declaration.GITHUB_TOKEN_VAR)) |t| {
+            if (t.len > 0) return t;
+        }
+        return null;
     }
 
     pub fn fromMap(map: *const std.StringHashMapUnmanaged([]const u8)) EnvLookup {
@@ -327,12 +395,16 @@ pub const EnvLookup = struct {
         map: *const std.process.Environ.Map,
         build_path: []const u8,
         hf_token: ?[]const u8,
+        gh_token: ?[]const u8,
+        github_token: ?[]const u8,
     ) EnvLookup {
         return .{
             .ctx = @ptrCast(map),
             .getFn = environMapGetEnv,
             .path_override = build_path,
             .hf_token_override = hf_token,
+            .gh_token_override = gh_token,
+            .github_token_override = github_token,
         };
     }
 
@@ -371,8 +443,10 @@ pub const Args = struct {
     resume_partial: bool = false,
     /// Optional `-C <dir>` for git rows (`git_untrusted_fetch`, `git_untrusted_meta`, `git_publish`, `git_publish_batch`).
     git_dir: ?[]const u8 = null,
-    /// Git subcommand arguments (`git_untrusted_fetch`, `git_untrusted_meta`, `git_publish`).
+    /// Git subcommand arguments (`git_untrusted_fetch`, `git_untrusted_meta`, `git_publish`, `git_publish_remote`).
     git_args: []const []const u8 = &.{},
+    /// Subcommand arguments for `gh_release`, `tar_create`, and `openssl_sign`.
+    tool_args: []const []const u8 = &.{},
     /// Optional stdin payload (`git_publish` for `mktag` / `update-ref --stdin`).
     stdin_data: ?[]const u8 = null,
     /// Optional stdout byte cap override (must not exceed the row's `SPEC_TABLE` cap).
@@ -720,6 +794,27 @@ fn buildChildEnv(
             try env.put("GIT_TEMPLATE_DIR", "");
             try env.put("HOME", "");
             try env.put("XDG_CONFIG_HOME", "");
+            for (args.extra_env) |kv| try env.put(kv.key, kv.value);
+        },
+        .git_publish_remote => {
+            try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
+            try copyAllowlistedKeys(&env, args.env_lookup, &CURL_EXTRA_KEYS);
+            try copyAllowlistedKeys(&env, args.env_lookup, &GIT_EXTRA_KEYS);
+            try copyAllowlistedKeys(&env, args.env_lookup, &.{ "HOME", "GNUPGHOME", "GPG_TTY", "USER" });
+            for (args.extra_env) |kv| try env.put(kv.key, kv.value);
+            try env.put("GIT_TERMINAL_PROMPT", "0");
+        },
+        .gh_release => {
+            // Pass through only `gh`'s standard auth/config variables (never `GH_REPO`, so
+            // `--repo` derived from `--remote` is the single repository binding).
+            try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
+            try copyAllowlistedKeys(&env, args.env_lookup, &CURL_EXTRA_KEYS);
+            try copyAllowlistedKeys(&env, args.env_lookup, &.{ "HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "GH_HOST", declaration.GH_TOKEN_VAR, declaration.GITHUB_TOKEN_VAR, "USER" });
+            try env.put("GH_PROMPT_DISABLED", "1");
+        },
+        .tar_create => {
+            try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
+            try env.put("COPYFILE_DISABLE", "1");
         },
         .build => {
             // Unreachable fallback in production (`main.zig` always binds `path_override = env_cfg.get(.path)`).
@@ -1616,6 +1711,10 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         if (args.env_lookup.get(declaration.HF_TOKEN_VAR)) |tok| {
             auth_cfg = try buildCurlAuthConfig(allocator, tok);
         }
+    } else if (purpose == .github_api) {
+        if (args.env_lookup.effectiveGithubToken()) |tok| {
+            auth_cfg = try buildCurlAuthConfig(allocator, tok);
+        }
     }
 
     var child_env = try buildChildEnv(allocator, io, spec, args);
@@ -1649,7 +1748,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
     var effective_max_entries: usize = args.max_entries;
 
     switch (purpose) {
-        .hf_api, .hf_download, .url_download => {
+        .hf_api, .hf_download, .url_download, .github_api => {
             const url = args.url orelse return Error.InsecureUrl;
             const proto = classifyCurlUrl(url) catch |err| {
                 std.debug.print("qpk: refusing non-HTTPS URL '{s}' (only https:// and 127.0.0.1 loopback URLs are permitted)\n", .{url});
@@ -1658,18 +1757,40 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             // `-q` MUST be first so curl disables ~/.curlrc.
             // Do NOT pass `--retry` to curl: curl 8.14.1 (macOS 27.3) swallows non-retryable
             // transfer errors (18, 22, 33, 63) and exits 0 whenever `--retry` is enabled.
-            try argv.appendSlice(allocator, &.{
-                "-q",
-                "-fsS",
-                "-g",
-                "-L",
-                "--connect-timeout",
-                "30",
-                "--speed-limit",
-                "1024",
-                "--speed-time",
-                "60",
-            });
+            // `.github_api` omits `-f` and adds `-i` so `release_fetch.zig` distinguishes HTTP 404
+            // from 403/5xx (fail-closed) and follows `Link: <...>; rel="next"` pagination headers.
+            const curl_base_flags: []const []const u8 = if (purpose == .github_api)
+                &.{
+                    "-q",
+                    "-sS",
+                    "-i",
+                    "-g",
+                    "-L",
+                    "-H",
+                    "Accept: application/vnd.github+json",
+                    "-H",
+                    "User-Agent: qpk",
+                    "--connect-timeout",
+                    "30",
+                    "--speed-limit",
+                    "1024",
+                    "--speed-time",
+                    "60",
+                }
+            else
+                &.{
+                    "-q",
+                    "-fsS",
+                    "-g",
+                    "-L",
+                    "--connect-timeout",
+                    "30",
+                    "--speed-limit",
+                    "1024",
+                    "--speed-time",
+                    "60",
+                };
+            try argv.appendSlice(allocator, curl_base_flags);
             switch (proto) {
                 .https => try argv.appendSlice(allocator, &.{ "--proto", "=https", "--proto-redir", "=https" }),
                 .loopback_http => try argv.appendSlice(allocator, &.{ "--proto", "=http", "--proto-redir", "=http", "--noproxy", "127.0.0.1" }),
@@ -1710,6 +1831,15 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                 try argv.appendSlice(allocator, &.{ "-C", gd });
             }
             try argv.appendSlice(allocator, args.git_args);
+        },
+        .git_publish_remote => {
+            if (args.git_dir) |gd| {
+                try argv.appendSlice(allocator, &.{ "-C", gd });
+            }
+            try argv.appendSlice(allocator, args.git_args);
+        },
+        .gh_release, .tar_create, .openssl_sign => {
+            try argv.appendSlice(allocator, args.tool_args);
         },
         .git_publish_batch => unreachable,
         .tar_list => {

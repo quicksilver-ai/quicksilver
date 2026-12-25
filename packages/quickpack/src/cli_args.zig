@@ -131,6 +131,7 @@ const INSTALL_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--allow-builds", .value = .none },
     .{ .name = "--no-build", .value = .none },
     .{ .name = "--no-modify-path", .value = .none },
+    .{ .name = "--from-source", .value = .none },
     .{ .name = "--local", .value = .none },
     .{ .name = "--rebuild", .value = .none },
 };
@@ -141,11 +142,13 @@ const REMOVE_FLAGS = TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
 };
 
 const LOCK_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
+    .{ .name = "--from-source", .value = .none },
     .{ .name = "--local", .value = .none },
 };
 
 const UPDATE_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--no-build", .value = .none },
+    .{ .name = "--from-source", .value = .none },
     .{ .name = "--local", .value = .none },
 };
 
@@ -424,9 +427,15 @@ pub const COMMANDS = [_]Spec{
         .flags = &(TARGET_FLAGS ++ [_]Flag{
             .{ .name = "--check", .value = .none },
             .{ .name = "--apply", .value = .none },
+            .{ .name = "--tag-only", .value = .none },
+            .{ .name = "--yes", .value = .none },
+            .{ .name = "--asset", .value = .required, .value_hint = "<path>", .repeatable = true },
+            .{ .name = "--sign-key", .value = .required, .value_hint = "<pem>" },
+            .{ .name = "--package", .value = .required, .value_hint = "<name>" },
+            .{ .name = "--remote", .value = .required, .value_hint = "<remote>" },
         }),
         .conflicts = &.{.{ "--check", "--apply" }},
-        .summary = "ODB-validate (or locally tag) all publishable packages at worktree HEAD",
+        .summary = "Validate and publish pinned GitHub releases (or local tags with --tag-only)",
     },
     .{
         .id = .skill_group,

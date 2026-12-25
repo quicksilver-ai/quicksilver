@@ -1112,6 +1112,20 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed shell profile anchor",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/publish_release.zig", .decl = "openTypedDir" },
+                .name = "typed",
+                .count = 2,
+                .reason = "single-owner staging/verify directory anchor for pinned GitHub release publishing (#1549)",
+                .remover = "none: audited typed publish staging anchor",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/release_fetch.zig", .decl = "verifyFrozenEntryReleasePin" },
+                .name = "typed",
+                .count = 1,
+                .reason = "single-owner temp verify directory anchor for frozen release archive SHA-256 verification (#1549)",
+                .remover = "none: audited typed frozen verify anchor",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "writeFileDurable" },
                 .name = "typed",
                 .count = 1,

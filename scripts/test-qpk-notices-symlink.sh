@@ -98,7 +98,7 @@ YAML
     git commit -q -m init
     printf 'EXTERNAL-SECRET-4\n' > "$work/outside/outside4.md"
     ln -s "$work/outside/outside4.md" THIRD_PARTY_NOTICES.md
-    "$qpk" publish --apply >/dev/null 2>&1
+    "$qpk" publish --apply --tag-only >/dev/null 2>&1
     expect_unchanged "$work/outside/outside4.md" 'EXTERNAL-SECRET-4'
     if [ ! -L THIRD_PARTY_NOTICES.md ]; then
         echo "FAIL: publish replaced working-tree symlink THIRD_PARTY_NOTICES.md" >&2
@@ -159,7 +159,7 @@ ln -s "$work/outside" "$work/pubsym/.quickpack"
     git config user.name Test
     git add -A
     git commit -q -m init
-    expect_refused "publish --apply (committed symlink store)" "$qpk" publish --apply
+    expect_refused "publish --apply (committed symlink store)" "$qpk" publish --apply --tag-only
     expect_unchanged "$work/outside/outside6.md" 'EXTERNAL-SECRET-6'
     if [ -n "$(git tag -l)" ]; then
         echo "FAIL: publish created a tag after refusing committed symlink store" >&2
@@ -167,7 +167,7 @@ ln -s "$work/outside" "$work/pubsym/.quickpack"
     fi
     git rm -q .quickpack
     git commit -q -m remove-symlink
-    "$qpk" publish --apply >/dev/null 2>&1
+    "$qpk" publish --apply --tag-only >/dev/null 2>&1
     if [ "$(git tag -l)" != "v1.0.0" ]; then
         echo "FAIL: publish --apply created no tag after removing symlink store" >&2
         exit 1

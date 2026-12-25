@@ -1176,9 +1176,9 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdPublish" },
                 .name = "catch",
-                .count = 1,
-                .reason = "continues loop while pruning non-matching candidate tags during publish",
-                .remover = "none: publish tag loop",
+                .count = 2,
+                .reason = "continues per-package loop during publish so one package failure does not block sibling packages",
+                .remover = "none: publish per-package loop",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdScan" },

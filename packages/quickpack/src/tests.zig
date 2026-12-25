@@ -35,6 +35,8 @@ const home_env_mod = @import("home_env.zig");
 const short_names_mod = @import("short_names.zig");
 const zig_preflight_mod = @import("zig_preflight.zig");
 const bin_links_mod = @import("bin_links.zig");
+const publish_release_mod = @import("publish_release.zig");
+const release_fetch_mod = @import("release_fetch.zig");
 
 comptime {
     _ = store_mod;
@@ -48,6 +50,8 @@ comptime {
     _ = short_names_mod;
     _ = zig_preflight_mod;
     _ = bin_links_mod;
+    _ = publish_release_mod;
+    _ = release_fetch_mod;
 }
 
 test "manifest bin: parse, round-trip, and fail-closed validation" {
@@ -73,6 +77,7 @@ test "manifest bin: parse, round-trip, and fail-closed validation" {
     defer reparsed.deinit();
     try std.testing.expectEqual(@as(usize, 2), reparsed.bin.count());
     try std.testing.expectEqualStrings("zig-out/bin/qsrv", reparsed.bin.get("qsrv").?);
+    try std.testing.expectEqualStrings("zig-out/bin/qsrv-check", reparsed.bin.get("qsrv-check").?);
 
     // Reject path traversal in bin target and unsafe bin command name.
     try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(a,
@@ -2395,11 +2400,14 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     try std.testing.expect(std.mem.indexOf(u8, notices1, "### NOTICE") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "### LICENSE") != null);
 
-    // Publish monorepo-subdir vs repo-root tag formatting.
-    const sub_tag = try semver.formatPublishTagAlloc(alloc, "quickmetal", "0.2.5", true);
+    // Publish monorepo-subdir, explicit tag_prefix, and repo-root tag formatting (#1549).
+    const sub_tag = try semver.formatPublishTagAlloc(alloc, "quickmetal", null, "0.2.5", true);
     defer alloc.free(sub_tag);
-    try std.testing.expectEqualStrings("quickmetal@0.2.5", sub_tag);
-    const root_tag = try semver.formatPublishTagAlloc(alloc, "quicksilver", "0.2.5", false);
+    try std.testing.expectEqualStrings("quickmetal-v0.2.5", sub_tag);
+    const prefixed_tag = try semver.formatPublishTagAlloc(alloc, "quickpack", "qpk", "0.7.0", true);
+    defer alloc.free(prefixed_tag);
+    try std.testing.expectEqualStrings("qpk-v0.7.0", prefixed_tag);
+    const root_tag = try semver.formatPublishTagAlloc(alloc, "quicksilver", null, "0.2.5", false);
     defer alloc.free(root_tag);
     try std.testing.expectEqualStrings("v0.2.5", root_tag);
 
@@ -5108,6 +5116,8 @@ test "qsyaml: lockfile golden key parity (v1, v2 & v3) and N1 null/absent/value 
             .sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h2),
             .source_sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h3),
             .prepared_sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h2),
+            .tag = try alloc.dupe(u8, "fullpkg-v1.2.3"),
+            .archive_sha256 = try alloc.dupe(u8, h4),
             .built = true,
         };
         try entry.patches.append(alloc, .{
