@@ -4,8 +4,9 @@ Licensed under the Apache License, Version 2.0 (see repository LICENSE).
 
 This package includes AMDGPU LLVM assembly kernel sources lifted from
 ROCm/plasm (byte-exact round-tripped LLVM assembly for gfx1201, and
-translated + verified LLVM assembly for gfx1151 via upstream
-`arch/gfx1151/translate/plasm_isa.py`). Every file is tracked in
+translated + modified from upstream for gfx1151 via
+`arch/gfx1151/translate/plasm_isa.py` with `forward_progress 1 -> 0` to
+match Quicksilver's `GFX1151_SPEC`). Every file is tracked in
 `PROVENANCE.tsv` with its upstream repository, 40-hex commit SHA, upstream
 path, license, and local file SHA-256 digest.
 

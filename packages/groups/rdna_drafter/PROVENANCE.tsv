@@ -1,6 +1,6 @@
 # Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
 # Lifted from ROCm/plasm NASM gfx1201 sources via arch/gfx1151/translate/plasm_isa.py
-# (byte-exact roundtrip for gfx1201, verified translation for gfx1151).
+# (byte-exact roundtrip for gfx1201; gfx1151 modified from upstream translator output: forward_progress 1 -> 0 to match GFX1151_SPEC).
 local_path	source_repo	commit_sha	source_path	license	sha256
 kernels/gfx1151/k_df_causal_gqa.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_df_causal_gqa.asm	MIT	f63abeb2c97efc20539e369ef684c6ac06be31358e30ae7a6d72e7e85d08f499
 kernels/gfx1151/k_df_gemv_q4_0_b8.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_df_gemv_q4_0_b8.asm	MIT	5fe4ff7336f06590a0c1dbbca209599559d490ea278cea2444eff25b01282bcb
