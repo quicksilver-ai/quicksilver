@@ -3909,6 +3909,26 @@ pub fn build(b: *std.Build) void {
     kg_rdna_attn_step.dependOn(&run_kg_rdna_attn.step);
     test_step.dependOn(kg_rdna_attn_step);
 
+    // Native AMD RDNA assembly DFlash-2 drafter group (#207).
+    const kg_rdna_drafter_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_drafter/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
+    });
+    kg_rdna_drafter_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = gen_units_dir.path(b, "backends/rdna_drafter.tsv"),
+    });
+    const kg_rdna_drafter_tests = addQsTest(b, "quickgroup-rdna-drafter-test", kg_rdna_drafter_mod, filters);
+    const run_kg_rdna_drafter = b.addRunArtifact(kg_rdna_drafter_tests);
+    const kg_rdna_drafter_step = b.step("quickgroup-rdna-drafter-test", "Run quickgroup-rdna-drafter provenance, ABI, and CPU reference tests");
+    kg_rdna_drafter_step.dependOn(&run_kg_rdna_drafter.step);
+    test_step.dependOn(kg_rdna_drafter_step);
+
     // Standalone direct-ROCr HSA parity harness for AMD RDNA kernel groups (#207, #310).
     const rdna_hsa_parity_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/rdna_hsa_parity_main.zig"),

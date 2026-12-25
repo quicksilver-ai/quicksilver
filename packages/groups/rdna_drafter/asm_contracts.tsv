@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-owner AMDGPU assembly kernel descriptor contracts for `packages/groups/rdna_drafter/`.
+# Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
+rel_path	chip	entry	lds_bytes	kernarg_bytes	vgpr_count	sgpr_count	wave_size	fp_mode	sgpr_inputs	vgpr_inputs
+kernels/gfx1151/k_df_causal_gqa.s	gfx1151	k_df_causal_gqa	0	64	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_df_gemv_q4_0_b8.s	gfx1151	k_df_gemv_q4_0_b8	0	48	56	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_df_gemv_q8_b8.s	gfx1151	k_df_gemv_q8_b8	0	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_df_lmhead_q4_0_b7_topk16_r128.s	gfx1151	k_df_lmhead_q4_0_b7_topk16_r128	8448	48	40	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_df_topk16_s2_r128.s	gfx1151	k_df_topk16_s2_r128	64	48	40	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_df_dyn_conv.s	gfx1151	k_df_dyn_conv	0	56	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_df_causal_gqa.s	gfx1201	k_df_causal_gqa	0	64	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_df_gemv_q4_0_b8.s	gfx1201	k_df_gemv_q4_0_b8	0	48	56	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_df_gemv_q8_b8.s	gfx1201	k_df_gemv_q8_b8	0	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_df_lmhead_q4_0_b7_topk16_r128.s	gfx1201	k_df_lmhead_q4_0_b7_topk16_r128	8448	48	40	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_df_topk16_s2_r128.s	gfx1201	k_df_topk16_s2_r128	64	48	40	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_df_dyn_conv.s	gfx1201	k_df_dyn_conv	0	56	32	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x

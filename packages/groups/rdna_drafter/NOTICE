@@ -1,0 +1,47 @@
+Quicksilver `packages/groups/rdna_drafter` — AMD RDNA DFlash-2 Drafter Kernel Group
+Copyright 2026 Quicksilver Contributors
+Licensed under the Apache License, Version 2.0 (see repository LICENSE).
+
+This package includes AMDGPU LLVM assembly kernel sources lifted from
+ROCm/plasm (byte-exact round-tripped LLVM assembly for gfx1201, and
+translated + modified from upstream for gfx1151 via
+`arch/gfx1151/translate/plasm_isa.py` with `forward_progress 1 -> 0` to
+match Quicksilver's `GFX1151_SPEC`). Every file is tracked in
+`PROVENANCE.tsv` with its upstream repository, 40-hex commit SHA, upstream
+path, license, and local file SHA-256 digest.
+
+--------------------------------------------------------------------------------
+ROCm/plasm (https://github.com/ROCm/plasm)
+Commit: 03a86340fd07f29eeaeb0d4f21139b60143998b2 (ROCm/plasm PR #104)
+Files:  kernels/gfx1151/k_df_causal_gqa.s
+        kernels/gfx1151/k_df_gemv_q4_0_b8.s
+        kernels/gfx1151/k_df_gemv_q8_b8.s
+        kernels/gfx1151/k_df_lmhead_q4_0_b7_topk16_r128.s
+        kernels/gfx1151/k_df_topk16_s2_r128.s
+        kernels/gfx1151/k_df_dyn_conv.s
+        kernels/gfx1201/k_df_causal_gqa.s
+        kernels/gfx1201/k_df_gemv_q4_0_b8.s
+        kernels/gfx1201/k_df_gemv_q8_b8.s
+        kernels/gfx1201/k_df_lmhead_q4_0_b7_topk16_r128.s
+        kernels/gfx1201/k_df_topk16_s2_r128.s
+        kernels/gfx1201/k_df_dyn_conv.s
+Copyright (c) 2026 Plasm Contributors
+Licensed under the MIT License.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
