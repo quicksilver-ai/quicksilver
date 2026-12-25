@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-owner AMDGPU assembly kernel descriptor contracts for `packages/groups/rdna_moe/`.
+# Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
+rel_path	chip	entry	lds_bytes	kernarg_bytes	vgpr_count	sgpr_count	wave_size	fp_mode	sgpr_inputs	vgpr_inputs
+kernels/gfx1151/pf_gemm_moe_combine.s	gfx1151	pf_gemm_moe_combine	0	24	27	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_moe_combine.s	gfx1201	pf_gemm_moe_combine	0	24	27	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_moe_dn_q5k_c512.s	gfx1151	pf_gemm_moe_dn_q5k_c512	16896	48	145	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_moe_dn_q5k_c512.s	gfx1201	pf_gemm_moe_dn_q5k_c512	16896	48	126	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_moe_dn_q6k_c512.s	gfx1151	pf_gemm_moe_dn_q6k_c512	37376	48	152	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_moe_dn_q6k_c512.s	gfx1201	pf_gemm_moe_dn_q6k_c512	37376	48	122	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_moe_group_c512.s	gfx1151	pf_gemm_moe_group_c512	18432	56	21	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_moe_group_c512.s	gfx1201	pf_gemm_moe_group_c512	18432	56	21	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_moe_gu_iq4xs_c512.s	gfx1151	pf_gemm_moe_gu_iq4xs_c512	28160	56	230	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_moe_gu_iq4xs_c512.s	gfx1201	pf_gemm_moe_gu_iq4xs_c512	28160	56	208	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_moe_gu_q4k_c512.s	gfx1151	pf_gemm_moe_gu_q4k_c512	29184	56	226	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_moe_gu_q4k_c512.s	gfx1201	pf_gemm_moe_gu_q4k_c512	29184	56	208	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_moe_gu_q5k_c512.s	gfx1151	pf_gemm_moe_gu_q5k_c512	28160	56	224	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_moe_gu_q5k_c512.s	gfx1201	pf_gemm_moe_gu_q5k_c512	28160	56	198	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
