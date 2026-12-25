@@ -166,6 +166,7 @@ const CaptureEngineState = struct {
     gpa: Allocator,
     io: std.Io,
     emit_tokens: []const u32,
+    top_candidates: []const qe.Bias = &.{},
     mu: std.Io.Mutex = .init,
     last_prompt: ?[]u32 = null,
 
@@ -227,7 +228,11 @@ fn capSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) call
             var ev: qe.Event = .{ .kind = .tokens };
             ev.setTokens(&.{tid});
             if (want_lp) {
-                ev.setLogprobs(&.{.{ .token = tid, .logprob = -0.25 }});
+                var lp: qe.Logprob = .{ .token = tid, .logprob = -0.25 };
+                if (st.top_candidates.len > 0) {
+                    lp.setTop(st.top_candidates);
+                }
+                ev.setLogprobs(&.{lp});
             }
             if (sink.event(sink.ctx, id, &ev) == .stop) break;
         }
@@ -1583,5 +1588,258 @@ test "quickserve tokenizer: clear early diagnostic when weight directory lacks t
         defer gpa.free(msg);
         try std.testing.expect(std.mem.indexOf(u8, msg, "missing tokenizer.json") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg, "tiktoken.model") == null);
+    }
+}
+
+test "quicktok (#1619): DecodeStream flushes tail bytes at EOS and </think>, tokenBytesAlloc preserves raw bytes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // ByteLevel BPE vocab containing:
+    //   id 0: <think>, id 1: </think>
+    //   id 2: "\xc3\xb0\xc5\x81" -> ByteLevel bytes [0xF0, 0x9F] (incomplete 4-byte emoji lead)
+    //   id 3: "\xc3\xa2\xc4\xa2" -> ByteLevel bytes [0xE2, 0x80] (incomplete 3-byte punctuation lead)
+    //   id 4: "hi\xc3\xb0"      -> ByteLevel bytes "hi" ++ [0xF0] (valid ASCII prefix + lone lead byte)
+    //   id 5: "\xc3\xaf\xc2\xbf\xc2\xbd" -> ByteLevel bytes [0xEF, 0xBF, 0xBD] (literal U+FFFD)
+    const tok_json =
+        \\{
+        \\  "version": "1.0",
+        \\  "added_tokens": [
+        \\    {"id": 0, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+        \\    {"id": 1, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}
+        \\  ],
+        \\  "normalizer": null,
+        \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        \\  "post_processor": null,
+        \\  "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {
+        \\      "<think>": 0,
+        \\      "</think>": 1,
+        \\      "ðŁ": 2,
+        \\      "âĢ": 3,
+        \\      "hið": 4,
+        \\      "ï¿½": 5
+        \\    },
+        \\    "merges": []
+        \\  }
+        \\}
+    ;
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, tok_json);
+    defer qt_tok.deinit();
+    var tok = qs.tokenizer.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+
+    // Point 4: tokenBytesAlloc returns exact raw bytes [0xF0, 0x9F] and [0xE2, 0x80], NOT [0xEF, 0xBF, 0xBD].
+    {
+        const b2 = try tok.tokenBytesAlloc(gpa, 2);
+        defer gpa.free(b2);
+        try std.testing.expectEqualSlices(u8, &.{ 0xF0, 0x9F }, b2);
+
+        const b3 = try tok.tokenBytesAlloc(gpa, 3);
+        defer gpa.free(b3);
+        try std.testing.expectEqualSlices(u8, &.{ 0xE2, 0x80 }, b3);
+    }
+
+    // Point 3a: trailing ASCII prefix + incomplete byte before `</think>` flushes into reasoning_content.
+    {
+        var arena_impl = std.heap.ArenaAllocator.init(gpa);
+        defer arena_impl.deinit();
+        const a = arena_impl.allocator();
+        const pair = tok.thinkTokens() orelse return error.TestUnexpectedResult;
+        var sp = try qs.reasoning.ChatReasoningSplitter.init(a, &tok, &.{}, .{ .pair = pair, .prompt_opened_think = true });
+        defer sp.deinit();
+
+        const d1 = try sp.stepToken(4); // "hi\xF0" -> buffered
+        const d2 = try sp.stepToken(1); // </think> -> MUST flush "hi\u{FFFD}" into reasoning!
+        var got_r: std.ArrayList(u8) = .empty;
+        try got_r.appendSlice(a, d1.reasoning);
+        try got_r.appendSlice(a, d2.reasoning);
+        try std.testing.expectEqualStrings("hi\u{FFFD}", got_r.items);
+    }
+
+    // Point 3b: trailing partial UTF-8 and literal U+FFFD at EOS flush in `finish()`.
+    {
+        var arena_impl = std.heap.ArenaAllocator.init(gpa);
+        defer arena_impl.deinit();
+        const a = arena_impl.allocator();
+        var sp = try qs.reasoning.ChatReasoningSplitter.init(a, &tok, &.{}, null);
+        defer sp.deinit();
+
+        const d1 = try sp.stepToken(5); // literal U+FFFD
+        const df = try sp.finish();
+        var got: std.ArrayList(u8) = .empty;
+        try got.appendSlice(a, d1.content);
+        try got.appendSlice(a, df.content);
+        try std.testing.expectEqualStrings("\u{FFFD}", got.items);
+    }
+    {
+        var arena_impl = std.heap.ArenaAllocator.init(gpa);
+        defer arena_impl.deinit();
+        const a = arena_impl.allocator();
+        var sp = try qs.reasoning.ChatReasoningSplitter.init(a, &tok, &.{}, null);
+        defer sp.deinit();
+
+        const d1 = try sp.stepToken(2); // incomplete [0xF0, 0x9F]
+        const df = try sp.finish();
+        var got: std.ArrayList(u8) = .empty;
+        try got.appendSlice(a, d1.content);
+        try got.appendSlice(a, df.content);
+        try std.testing.expectEqualStrings("\u{FFFD}", got.items);
+    }
+
+    // Live HTTP E2E for #1619 Points 1, 3, and 4 using the ByteLevel tokenizer above.
+    {
+        // Template prints "h" + "i" (token id 6 = "h", id 7 = "i" not needed; use tokens in vocab:
+        // "hið" won't match plain text, so include single-char ASCII tokens in a live vocab below).
+        const live_tok_json =
+            \\{
+            \\  "version": "1.0",
+            \\  "added_tokens": [
+            \\    {"id": 0, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            \\    {"id": 1, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}
+            \\  ],
+            \\  "normalizer": null,
+            \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            \\  "post_processor": null,
+            \\  "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+            \\  "model": {
+            \\    "type": "BPE",
+            \\    "vocab": {
+            \\      "<think>": 0,
+            \\      "</think>": 1,
+            \\      "ðŁ": 2,
+            \\      "âĢ": 3,
+            \\      "hið": 4,
+            \\      "ï¿½": 5,
+            \\      "h": 6,
+            \\      "i": 7,
+            \\      "T": 8
+            \\    },
+            \\    "merges": []
+            \\  }
+            \\}
+        ;
+        var live_qt = try qt.Tokenizer.openJsonBytes(io, gpa, live_tok_json);
+        defer live_qt.deinit();
+        var live_tok = qs.Tokenizer.initQuicktok(&live_qt);
+        defer live_tok.deinit();
+
+        var live_tpl = try qt.Template.open(gpa, "{% if tools %}T{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}", null);
+        defer live_tpl.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&live_tpl, null);
+
+        const top_cands = [_]qe.Bias{
+            .{ .token = 2, .bias = -0.25 }, // [0xF0, 0x9F]
+            .{ .token = 3, .bias = -0.75 }, // [0xE2, 0x80]
+        };
+        const emit_toks = [_]u32{4}; // "hi\xF0"
+        var cap_state: CaptureEngineState = .{
+            .gpa = gpa,
+            .io = io,
+            .emit_tokens = &emit_toks,
+            .top_candidates = &top_cands,
+        };
+        defer cap_state.deinit();
+        g_cap_state = &cap_state;
+        defer g_cap_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &capture_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "qt-test-model",
+        }, 1700000000, null);
+        defer host.close();
+
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &live_tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        // Point 1 E2E: tool_choice="none" suppresses `T` (id 8) from rendered prompt; "auto" includes `T`.
+        {
+            var r_none = try postJson(gpa, io, port, "/v1/chat/completions",
+                \\{"model":"qt-test-model","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"none"}
+            );
+            defer r_none.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r_none.status);
+            cap_state.mu.lockUncancelable(io);
+            const p_none = cap_state.last_prompt.?;
+            try std.testing.expectEqualSlices(u32, &.{ 6, 7 }, p_none);
+            cap_state.mu.unlock(io);
+
+            // Point 3 E2E (non-streaming chat): trailing "hi\xF0" flushed as "hi\u{FFFD}"!
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r_none.body, .{});
+            defer parsed.deinit();
+            const content = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object.get("content").?.string;
+            try std.testing.expectEqualStrings("hi\u{FFFD}", content);
+        }
+        {
+            var r_auto = try postJson(gpa, io, port, "/v1/chat/completions",
+                \\{"model":"qt-test-model","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"auto"}
+            );
+            defer r_auto.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r_auto.status);
+            cap_state.mu.lockUncancelable(io);
+            const p_auto = cap_state.last_prompt.?;
+            try std.testing.expectEqualSlices(u32, &.{ 8, 6, 7 }, p_auto);
+            cap_state.mu.unlock(io);
+        }
+
+        // Point 3 & 4 E2E: /v1/chat/completions streaming flushes "hi\u{FFFD}" and emits exact raw bytes + injective UTF-8 tokens.
+        {
+            const partial_toks = [_]u32{2}; // [0xF0, 0x9F]
+            cap_state.emit_tokens = &partial_toks;
+            var r_chat_lp = try postJson(gpa, io, port, "/v1/chat/completions",
+                \\{"model":"qt-test-model","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2}
+            );
+            defer r_chat_lp.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r_chat_lp.status);
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r_chat_lp.body, .{});
+            defer parsed.deinit();
+            const c0 = parsed.value.object.get("choices").?.array.items[0].object;
+            try std.testing.expectEqualStrings("\u{FFFD}", c0.get("message").?.object.get("content").?.string);
+            const lp_item = c0.get("logprobs").?.object.get("content").?.array.items[0].object;
+            try std.testing.expectEqualStrings("bytes:\\xf0\\x9f", lp_item.get("token").?.string);
+            const bytes_arr = lp_item.get("bytes").?.array.items;
+            try std.testing.expectEqual(@as(usize, 2), bytes_arr.len);
+            try std.testing.expectEqual(@as(i64, 240), bytes_arr[0].integer);
+            try std.testing.expectEqual(@as(i64, 159), bytes_arr[1].integer);
+            const top_arr = lp_item.get("top_logprobs").?.array.items;
+            try std.testing.expectEqual(@as(usize, 2), top_arr.len);
+            try std.testing.expectEqualStrings("bytes:\\xf0\\x9f", top_arr[0].object.get("token").?.string);
+            try std.testing.expectEqualStrings("bytes:\\xe2\\x80", top_arr[1].object.get("token").?.string);
+            try std.testing.expectEqual(@as(i64, 226), top_arr[1].object.get("bytes").?.array.items[0].integer);
+            try std.testing.expectEqual(@as(i64, 128), top_arr[1].object.get("bytes").?.array.items[1].integer);
+        }
+
+        // Point 4 E2E: /v1/completions emits distinct keys in top_logprobs object (no duplicate "\uFFFD").
+        {
+            var r_comp = try postJson(gpa, io, port, "/v1/completions",
+                \\{"model":"qt-test-model","prompt":"hi","logprobs":2}
+            );
+            defer r_comp.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r_comp.status);
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r_comp.body, .{});
+            defer parsed.deinit();
+            const c0 = parsed.value.object.get("choices").?.array.items[0].object;
+            try std.testing.expectEqualStrings("\u{FFFD}", c0.get("text").?.string);
+            const lp = c0.get("logprobs").?.object;
+            try std.testing.expectEqualStrings("bytes:\\xf0\\x9f", lp.get("tokens").?.array.items[0].string);
+            const top_obj = lp.get("top_logprobs").?.array.items[0].object;
+            try std.testing.expectEqual(@as(usize, 2), top_obj.count());
+            try std.testing.expect(top_obj.get("bytes:\\xf0\\x9f") != null);
+            try std.testing.expect(top_obj.get("bytes:\\xe2\\x80") != null);
+        }
     }
 }

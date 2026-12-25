@@ -5888,3 +5888,128 @@ test "http (#1616): rejects deeply nested JSON in /v1/chat/completions with 400 
         try std.testing.expectEqual(@as(u16, 200), rh.status);
     }
 }
+
+test "http (#1619): tool_choice validation/honoring and top_logprobs=0 emits empty array" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. parseChatRequest: tool_choice="none" disables has_tools; invalid/unsupported rejected with 400.
+    {
+        var arena_impl = std.heap.ArenaAllocator.init(gpa);
+        defer arena_impl.deinit();
+        const a = arena_impl.allocator();
+
+        const res_none = try qs.chat_completions.parseChatRequest(
+            a,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"none\"}",
+            "m",
+            1000,
+            .{},
+        );
+        switch (res_none) {
+            .ok => |cr| try std.testing.expect(!cr.has_tools),
+            .err => return error.TestUnexpectedResult,
+        }
+
+        const res_auto = try qs.chat_completions.parseChatRequest(
+            a,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"auto\"}",
+            "m",
+            1000,
+            .{},
+        );
+        switch (res_auto) {
+            .ok => |cr| try std.testing.expect(cr.has_tools),
+            .err => return error.TestUnexpectedResult,
+        }
+
+        const invalid_cases = [_][]const u8{
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":12345}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"bogus\"}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"bogus\"}}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"\"}}}",
+        };
+        for (invalid_cases) |body| {
+            const res = try qs.chat_completions.parseChatRequest(a, body, "m", 1000, .{});
+            switch (res) {
+                .ok => return error.TestUnexpectedResult,
+                .err => |e| {
+                    try std.testing.expectEqual(std.http.Status.bad_request, e.status);
+                    try std.testing.expectEqualStrings("tool_choice", e.param.?);
+                    try std.testing.expect(e.code == null);
+                },
+            }
+        }
+
+        const unsupported_cases = [_][]const u8{
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"required\"}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}",
+        };
+        for (unsupported_cases) |body| {
+            const res = try qs.chat_completions.parseChatRequest(a, body, "m", 1000, .{});
+            switch (res) {
+                .ok => return error.TestUnexpectedResult,
+                .err => |e| {
+                    try std.testing.expectEqual(std.http.Status.bad_request, e.status);
+                    try std.testing.expectEqualStrings("tool_choice", e.param.?);
+                    try std.testing.expectEqualStrings("unsupported_capability", e.code.?);
+                },
+            }
+        }
+    }
+
+    // 2. HTTP /v1/chat/completions: logprobs=true with top_logprobs=0 (and omitted) emits `"top_logprobs":[]`.
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "lp-chat-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    const chat_tpl = makeMockChatTemplate(&fake);
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // Non-streaming, top_logprobs omitted (defaults to 0): chosen logprob present, top_logprobs empty.
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"lp-chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true}", null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"logprob\":-0.25") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[]") != null);
+    }
+
+    // Streaming, top_logprobs=0
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"lp-chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"logprobs\":true,\"top_logprobs\":0}", null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"logprob\":-0.25") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[]") != null);
+    }
+
+    // Non-streaming, top_logprobs=1 still emits 1 entry
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"lp-chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true,\"top_logprobs\":1}", null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[{\"token\":") != null);
+    }
+}
