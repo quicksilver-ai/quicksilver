@@ -28,6 +28,12 @@ const c_raw_probes = if (has_test_probes) struct {
     pub extern "c" fn qs_metal_set_residency_refresh_ms_override(ms: c_long) void;
     pub extern "c" fn qs_metal_reset_eager_imp_hits() void;
     pub extern "c" fn qs_metal_eager_imp_hits() u64;
+    pub extern "c" fn qs_metal_reset_wait_stats() void;
+    pub extern "c" fn qs_metal_wait_stats(
+        out_spin_polls: ?*u64,
+        out_spin_bounded_exits: ?*u64,
+        out_blocked: ?*u64,
+    ) void;
     pub extern "c" fn qs_metal_test_autorelease_cfdata(tag: u32) void;
     pub extern "c" fn qs_metal_test_unpooled_buffer_contents(buf: ?*anyopaque) ?*const anyopaque;
     pub extern "c" fn qs_metal_test_is_debug_device(dev: ?*anyopaque) c_int;
@@ -228,23 +234,14 @@ const CP_measure = if (builtin.is_test and has_test_probes)
     })
 else
     struct {};
-const C_bench = if (builtin.is_test)
-    objc_pool.Caller(c_raw, &(HOT ++ [_][]const u8{
-        "qs_encoder_set_bytes",
-        "qs_encoder_barrier_buffers",
-    }))
-else
-    struct {};
 const root_C = C;
 const root_CP = CP;
 const root_CP_measure = CP_measure;
-const root_C_bench = C_bench;
 
 const test_c_export = struct {
     pub const C = root_C;
     pub const CP = root_CP;
     pub const CP_measure = root_CP_measure;
-    pub const C_bench = root_C_bench;
     pub const QsCmdBufCompletedFn = hal.CmdCompletedFn;
     pub const checkPrecompiledHitOrMissForTest = checkPrecompiledHitOrMiss;
     pub const bufferViewForVerify = verify_c_impl.bufferViewForVerify;
@@ -589,6 +586,12 @@ pub fn bufferTrackingInfoForTest(buf_raw: *anyopaque) ?struct { is_untracked: bo
     return null;
 }
 
+pub const WaitStats = struct {
+    spin_polls: u64 = 0,
+    spin_bounded_exits: u64 = 0,
+    blocked: u64 = 0,
+};
+
 pub fn resetEagerImpHitsForTest() void {
     comptime {
         if (!builtin.is_test) @compileError("resetEagerImpHitsForTest is test-only");
@@ -606,6 +609,35 @@ pub fn eagerImpHitsForTest() ?u64 {
     if (hal.registry.isDynamicallyLoaded(.metal)) return null;
     if (comptime is_macos and has_test_probes) {
         return CP.call(.qs_metal_eager_imp_hits, .{});
+    }
+    return null;
+}
+
+pub fn resetWaitStatsForTest() void {
+    comptime {
+        if (!builtin.is_test) @compileError("resetWaitStatsForTest is test-only");
+    }
+    if (hal.registry.isDynamicallyLoaded(.metal)) return;
+    if (comptime is_macos and has_test_probes) {
+        CP.call(.qs_metal_reset_wait_stats, .{});
+    }
+}
+
+pub fn waitStatsForTest() ?WaitStats {
+    comptime {
+        if (!builtin.is_test) @compileError("waitStatsForTest is test-only");
+    }
+    if (hal.registry.isDynamicallyLoaded(.metal)) return null;
+    if (comptime is_macos and has_test_probes) {
+        var polls: u64 = 0;
+        var bounded_exits: u64 = 0;
+        var blocked: u64 = 0;
+        CP.call(.qs_metal_wait_stats, .{ &polls, &bounded_exits, &blocked });
+        return .{
+            .spin_polls = polls,
+            .spin_bounded_exits = bounded_exits,
+            .blocked = blocked,
+        };
     }
     return null;
 }
@@ -1347,6 +1379,7 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "precompiledMetallibBytes",
     "deviceInfoFromObservation",
     "ResidencyStats",
+    "WaitStats",
     "setResidencyRefreshMsOverrideForTest",
     "naxHiddenForTest",
     "supportsResidencySetsForTest",
@@ -1355,6 +1388,8 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "bufferTrackingInfoForTest",
     "resetEagerImpHitsForTest",
     "eagerImpHitsForTest",
+    "resetWaitStatsForTest",
+    "waitStatsForTest",
 };
 
 comptime {

@@ -40,7 +40,7 @@
 //!   `-Dquicktok-golden-manifest`, macOS-only `objc-pool-*` on Linux, or `quicktok`/`quickserve`
 //!   when the adapter is absent) unless audited under that configuration.
 //! - Gate steps registered in `build.zig` for manual or hardware-only runs that no CI workflow
-//!   executes (`qwen4-fus-parity`, `cuda-driver-test`, `objc-pool-bench`).
+//!   executes (`qwen4-fus-parity`, `cuda-driver-test`).
 //! - Tests inside nested containers (`const S = struct { test "x" {} };`), which are counted at
 //!   file level even though Zig runs them only when `S` is referenced from a test.
 //! - Tests skipped at runtime (`return error.SkipZigTest`, environment-variable guards, or

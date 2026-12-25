@@ -3200,7 +3200,7 @@ const StreamToken = struct {
 };
 var g_gpu_device_token: u8 = 1;
 var g_cpu_device_token: u8 = 2;
-var g_default_dev_type: mlx_device_type = .gpu;
+var g_default_dev_type: std.atomic.Value(mlx_device_type) = .init(.gpu);
 var g_active_bytes: std.atomic.Value(usize) = .init(0);
 var g_peak_bytes: std.atomic.Value(usize) = .init(0);
 /// MLX's `KeySequence::default_()` (mlx/random.cpp:16): one key sequence per thread. A thread that never calls
@@ -7903,7 +7903,7 @@ pub fn mlx_metal_is_available(res: *bool) callconv(.c) c_int {
 }
 
 pub fn mlx_device_new() callconv(.c) mlx_device {
-    return mlx_device_new_type(g_default_dev_type, 0);
+    return mlx_device_new_type(g_default_dev_type.load(.monotonic), 0);
 }
 
 pub fn mlx_device_new_type(dtype: mlx_device_type, index: c_int) callconv(.c) mlx_device {
@@ -7933,14 +7933,14 @@ pub fn mlx_device_get_type(dtype: *mlx_device_type, dev: mlx_device) callconv(.c
 }
 
 pub fn mlx_get_default_device(dev: *mlx_device) callconv(.c) c_int {
-    dev.* = mlx_device_new_type(g_default_dev_type, 0);
+    dev.* = mlx_device_new_type(g_default_dev_type.load(.monotonic), 0);
     return 0;
 }
 
 pub fn mlx_set_default_device(dev: mlx_device) callconv(.c) c_int {
     var dt: mlx_device_type = .gpu;
     if (mlx_device_get_type(&dt, dev) != 0) return failOpInner("mlx_set_default_device", &.{});
-    g_default_dev_type = dt;
+    g_default_dev_type.store(dt, .monotonic);
     return 0;
 }
 
@@ -10146,7 +10146,7 @@ pub const compile_host = struct {
     pub const Vector = VecArrayBox;
     /// What tells one default stream of the default device from another.
     pub fn defaultStream() ?*anyopaque {
-        const cpu = g_default_dev_type == .cpu;
+        const cpu = g_default_dev_type.load(.monotonic) == .cpu;
         return StreamToken.defaults[@intFromBool(cpu)] orelse StreamToken.first(cpu);
     }
 
@@ -11018,7 +11018,7 @@ fn saveNpyImpl(target: SaveTarget, a: mlx_array) !void {
     var c = mlx_array_new();
     defer _ = mlx_array_free(c);
     // Stock copies on the default device, so float64 is refused while that is the GPU.
-    const s = if (g_default_dev_type == .cpu) mlx_default_cpu_stream_new() else mlx_default_gpu_stream_new();
+    const s = if (g_default_dev_type.load(.monotonic) == .cpu) mlx_default_cpu_stream_new() else mlx_default_gpu_stream_new();
     if (mlx_contiguous(&c, a, true, s) != 0) return error.InvalidArray;
     const box = logicalBoxFromArr("mlx_save", c) orelse return error.InvalidArray;
     if (box.isEmpty()) return error.InvalidArray;

@@ -2791,11 +2791,12 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         try std.testing.expectEqual(qs.qsenv.MathOrder.mlx, cfg1.get(.math_order));
         try std.testing.expectEqual(@as(u64, 128), cfg1.get(.warm_pool_mb));
         try std.testing.expectEqual(true, cfg1.get(.trace_cuda));
-        try std.testing.expectEqual(@as(usize, 2), memo.rms_formula.len);
-        try std.testing.expectEqual(@as(u32, 128), memo.rms_formula.rules[0].limit);
-        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.rules[0].threads);
-        try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), memo.rms_formula.rules[1].limit);
-        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.rules[1].threads);
+        const rms = try memo.loadedRmsFormula();
+        try std.testing.expectEqual(@as(usize, 2), rms.len);
+        try std.testing.expectEqual(@as(u32, 128), rms.rules[0].limit);
+        try std.testing.expectEqual(@as(u32, 64), rms.rules[0].threads);
+        try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), rms.rules[1].limit);
+        try std.testing.expectEqual(@as(u32, 256), rms.rules[1].threads);
 
         const cfg2 = try memo.loadFromLookup(&env, CountingEnv.lookup);
         try std.testing.expectEqual(cfg1.get(.math_order), cfg2.get(.math_order));
@@ -21376,4 +21377,110 @@ test "metal_units declared subset: getDeclared/findDeclared enforce owner manife
     const summary = qs.metal_units.declaredDispatchSummary();
     try std.testing.expectEqual(@as(usize, 62), summary.declared_core);
     try std.testing.expect(summary.dispatched_core >= 2);
+}
+
+test "Device runtimeCompileCountForName (#1697): filters by kernel name, ignores unrelated background compiles, fails closed on overflow" {
+    const MockLog = struct {
+        const CAP: usize = 4;
+        const State = struct {
+            total: u64 = 0,
+            names: [CAP][]const u8 = @splat(""),
+            fn record(self: *@This(), name: []const u8) void {
+                self.names[@intCast(self.total % CAP)] = name;
+                self.total += 1;
+            }
+        };
+
+        fn entry(dev_raw: *anyopaque, index: u64, out_total: *u64, out_name: []u8) []const u8 {
+            const st: *State = @ptrCast(@alignCast(dev_raw));
+            out_total.* = st.total;
+            if (out_name.len == 0) return "";
+            if (index < st.total and (st.total - index) <= CAP) {
+                const src = st.names[@intCast(index % CAP)];
+                const n = @min(src.len, out_name.len);
+                @memcpy(out_name[0..n], src[0..n]);
+                return out_name[0..n];
+            }
+            return "";
+        }
+
+        const vtable: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = undefined,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferRelease = undefined,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = entry,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    var st: MockLog.State = .{};
+    const dev: qs.Device = .{
+        .vt = &MockLog.vtable,
+        .raw = @ptrCast(&st),
+        .info = std.mem.zeroes(qs.DeviceInfo),
+        .env = try qs.config.snapshot(),
+    };
+
+    st.record("earlier_kernel");
+    const mark = dev.markRuntimeCompiles();
+    st.record("bg_unrelated_1");
+    st.record("target_k");
+    st.record("bg_unrelated_2");
+
+    // Total rose by 3, but per-name counts isolate only matching kernels.
+    try std.testing.expectEqual(@as(u64, 4), dev.runtimeCompileCount());
+    try std.testing.expectEqual(@as(u64, 1), try dev.runtimeCompileCountForName(mark, "target_k"));
+    try std.testing.expectEqual(@as(u64, 0), try dev.runtimeCompileCountForName(mark, "earlier_kernel"));
+    try std.testing.expectEqual(@as(u64, 2), try dev.runtimeCompileCountForNames(mark, &.{ "bg_unrelated_1", "bg_unrelated_2" }));
+
+    // Ring-buffer eviction fails closed rather than silently undercounting.
+    st.record("bg_overflow_3");
+    st.record("bg_overflow_4");
+    try std.testing.expectError(error.RuntimeCompileLogOverflow, dev.runtimeCompileCountForName(mark, "target_k"));
+
+    // Overlong kernel name fails closed.
+    const too_long: [256]u8 = @splat('k');
+    try std.testing.expectError(error.RuntimeCompileNameTooLong, dev.runtimeCompileCountForName(dev.markRuntimeCompiles(), &too_long));
 }
