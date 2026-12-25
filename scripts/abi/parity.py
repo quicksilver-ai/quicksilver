@@ -2107,7 +2107,7 @@ if __name__ == '__main__':
                 int8_actual, _, int8_native_device, int8_native_bk = run(
                     int8_bin,
                     'quicksilver',
-                    dict(native_env, MLX_ENABLE_INT8_QMM='1'),
+                    int8_env,
                     active_rows=int8_qmm_rows,
                 )
                 label = f'MLX_ENABLE_INT8_QMM=1, AOT {aot}'
