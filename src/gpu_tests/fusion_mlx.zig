@@ -72,10 +72,10 @@ fn compiledKernels(comptime dt: []const u8, comptime t: []const u8) []const u8 {
     return s;
 }
 
-/// The unit in front owns MLX's `utils.h`, `unary_ops.h` and `binary_ops.h`, which MLX puts there. Nothing else of it is used.
+/// MLX's flattened `utils.h`, `unary_ops.h`, `binary_ops.h`, `ternary_ops.h` prelude.
 const COMPILED_SRC: []const u8 = blk: {
     @setEvalBranchQuota(20_000);
-    break :blk qs.metal_units.get(.kg_ops_mlx_compiled_act).source ++ compiledKernels("bf16", "bfloat16_t") ++ compiledKernels("f16", "float16_t");
+    break :blk qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++ compiledKernels("bf16", "bfloat16_t") ++ compiledKernels("f16", "float16_t");
 };
 
 const Compiled = enum { gelu1, gelu2, gelu3 };
@@ -109,16 +109,14 @@ fn encodeBinary(ctx: *qs.Context, enc: *qs.Encoder, op: binary.BinaryOp, dt: Dt,
     try binary.encodeBinary(ctx, enc, a, b, out, p);
 }
 
-/// Our prebuilt gelu, sent as the `mlx_*` layer sends it.
+/// Our KGDAG gelu, sent as the `mlx_*` layer sends it.
 fn encodePrebuiltGelu(ctx: *qs.Context, enc: *qs.Encoder, dt: Dt, x: qs.Tensor, out: qs.Tensor) !void {
-    const n = out.elemCount();
-    const p = try qs.mlx.stock_unary.planUnary(.FusedGeluApprox, dt.dtype(), &.{@intCast(n)}, &.{1}, n, n, true);
-    try qs.mlx.stock_unary.encodeUnary(ctx, enc, x, out, &p);
+    try qs.mlx.kgdag_compiled.encodeUnaryContig(ctx, enc, .gelu_approx, dt.dtype(), x, out, @intCast(out.elemCount()));
 }
 
-/// `gelu_approx(gate) * up` in one elementwise kernel: the one `mx.compile` gets for that chain today.
+/// `gelu_approx(gate) * up` in one KGDAG elementwise kernel.
 fn encodePrebuiltGeglu(ctx: *qs.Context, enc: *qs.Encoder, dt: Dt, gate: qs.Tensor, up: qs.Tensor, out: qs.Tensor) !void {
-    try encodeBinary(ctx, enc, .fused_geglu, dt, gate, up, out);
+    try qs.mlx.kgdag_compiled.encodeBinaryContig(ctx, enc, .geglu, dt.dtype(), gate, up, out, @intCast(out.elemCount()), .{});
 }
 
 /// Stock's own multiply kernel.
@@ -437,4 +435,438 @@ fn waitForFusion(program: Program, use: Use, out: []u16) !void {
         if (qs.mlx.order_window.fusedCount() != start) return;
     }
     return error.NeverFused;
+}
+
+// ── Exhaustive KGDAG vs Stock MLX 0.33.0 compiled kernel parity (all 146 contiguous + GDN graphs) ──
+
+const kgdag_compiled = qs.mlx.kgdag_compiled;
+
+/// Stock MLX 0.33.0 compiled Metal source (verbatim `utils.h`/`unary_ops.h`/`binary_ops.h` functors
+/// in `.mlx_safe`, matching `mlx/backend/metal/compiled.cpp`) covering all 25 prebuilt chains.
+const STOCK_REF_SRC: []const u8 = qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++
+    \\template <typename T>
+    \\METAL_FUNC T ref_u1(T x, uint op) {
+    \\  switch (op) {
+    \\    case 0u: { T sg = Sigmoid()(x); return Multiply()(x, sg); } // silu
+    \\    case 1u: { // gelu_approx
+    \\      T t = Minimum()(Maximum()(x, static_cast<T>(-10.0f)), static_cast<T>(10.0f));
+    \\      T a = Add()(t, Multiply()(static_cast<T>(0.044715f), Power()(t, static_cast<T>(3.0f))));
+    \\      T u = Add()(static_cast<T>(1.0f), Tanh()(Multiply()(static_cast<T>(0.7978845608028654f), a)));
+    \\      T v = u;
+    \\      return Add()(Multiply()(Multiply()(static_cast<T>(0.5f), x), v),
+    \\                   Multiply()(Multiply()(static_cast<T>(0.5f), t), Subtract()(u, v)));
+    \\    }
+    \\    case 2u: { T t = Divide()(x, static_cast<T>(4.0f)); return Multiply()(t, Sigmoid()(t)); } // hc_act
+    \\    case 3u: { return Divide()(Multiply()(x, Add()(static_cast<T>(1.0f), Erf()(Divide()(x, static_cast<T>(1.4142135623730951f))))), static_cast<T>(2.0f)); } // gelu
+    \\    case 4u: { // gelu_approx_plain
+    \\      T a = Add()(x, Multiply()(static_cast<T>(0.044715f), Power()(x, static_cast<T>(3.0f))));
+    \\      T u = Add()(static_cast<T>(1.0f), Tanh()(Multiply()(static_cast<T>(0.7978845608028654f), a)));
+    \\      return Multiply()(Multiply()(static_cast<T>(0.5f), x), u);
+    \\    }
+    \\    case 5u: { return Multiply()(x, Sigmoid()(Multiply()(static_cast<T>(1.702f), x))); } // gelu_fast_approx
+    \\    case 6u: { return Maximum()(x, static_cast<T>(0.0f)); } // relu
+    \\    case 7u: { return Square()(Maximum()(x, static_cast<T>(0.0f))); } // relu2
+    \\    case 8u: { return Minimum()(Maximum()(x, static_cast<T>(0.0f)), static_cast<T>(6.0f)); } // relu6
+    \\    case 9u: { return LogAddExp()(x, static_cast<T>(0.0f)); } // softplus
+    \\    case 10u: { return Negative()(LogAddExp()(Negative()(x), static_cast<T>(0.0f))); } // log_sigmoid
+    \\    case 11u: { return Divide()(x, Add()(static_cast<T>(1.0f), Abs()(x))); } // softsign
+    \\    case 12u: { return Multiply()(x, Tanh()(LogAddExp()(x, static_cast<T>(0.0f)))); } // mish
+    \\    case 13u: { return Divide()(Multiply()(x, Minimum()(Maximum()(Add()(x, static_cast<T>(3.0f)), static_cast<T>(0.0f)), static_cast<T>(6.0f))), static_cast<T>(6.0f)); } // hardswish
+    \\    case 14u: { return Minimum()(Maximum()(x, static_cast<T>(-1.0f)), static_cast<T>(1.0f)); } // hard_tanh
+    \\    default: { // celu1
+    \\      T pos = Maximum()(x, static_cast<T>(0.0f));
+    \\      T neg = Minimum()(x, static_cast<T>(0.0f));
+    \\      return Add()(pos, Multiply()(static_cast<T>(1.0f), Subtract()(Exp()(Divide()(neg, static_cast<T>(1.0f))), static_cast<T>(1.0f))));
+    \\    }
+    \\  }
+    \\}
+    \\template <typename T>
+    \\METAL_FUNC T ref_bits(uint b);
+    \\template <> METAL_FUNC float ref_bits<float>(uint b) { return as_type<float>(b); }
+    \\template <> METAL_FUNC half ref_bits<half>(uint b) { return as_type<half>(static_cast<uint16_t>(b)); }
+    \\template <> METAL_FUNC bfloat16_t ref_bits<bfloat16_t>(uint b) { return as_type<bfloat16_t>(static_cast<uint16_t>(b)); }
+    \\template <typename T>
+    \\METAL_FUNC T ref_b2(T a, T b, uint op, uint p0, uint p1, uint p2) {
+    \\  switch (op) {
+    \\    case 0u: return Multiply()(ref_u1(a, 0u), b); // swiglu
+    \\    case 1u: return Multiply()(ref_u1(a, 1u), b); // geglu
+    \\    case 2u: return Multiply()(ref_u1(a, 4u), b); // geglu_plain
+    \\    case 3u: return Multiply()(ref_u1(a, 3u), b); // geglu_exact
+    \\    case 4u: return Multiply()(ref_u1(a, 5u), b); // geglu_fast
+    \\    case 5u: { // swiglu_f32
+    \\      float z = static_cast<float>(a);
+    \\      float s = Multiply()(z, Sigmoid()(z));
+    \\      return static_cast<T>(Multiply()(s, static_cast<float>(b)));
+    \\    }
+    \\    default: { // swiglu_oai
+    \\      T c_a = ref_bits<T>(p0), c_l = ref_bits<T>(p1), c_nl = ref_bits<T>(p2);
+    \\      T x_p1 = Add()(Minimum()(Maximum()(b, c_nl), c_l), static_cast<T>(1.0f));
+    \\      T g = Minimum()(a, c_l);
+    \\      T glu = Multiply()(g, Sigmoid()(Multiply()(c_a, g)));
+    \\      return Multiply()(x_p1, glu);
+    \\    }
+    \\  }
+    \\}
+    \\struct RefParams { uint n; uint op; uint p0; uint p1; uint p2; };
+    \\#define DEF_REF_U1(Suf, T) \
+    \\[[kernel]] void stock_ref_u1_##Suf(device const T* x [[buffer(0)]], device T* out [[buffer(1)]], constant RefParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) { \
+    \\  if (i < p.n) out[i] = ref_u1(x[i], p.op); \
+    \\}
+    \\#define DEF_REF_B2(Suf, T) \
+    \\[[kernel]] void stock_ref_b2_##Suf(device const T* a [[buffer(0)]], device const T* b [[buffer(1)]], device T* out [[buffer(2)]], constant RefParams& p [[buffer(3)]], uint i [[thread_position_in_grid]]) { \
+    \\  if (i < p.n) out[i] = ref_b2(a[i], b[i], p.op, p.p0, p.p1, p.p2); \
+    \\}
+    \\#define DEF_REF_GDN(Suf, T, TA) \
+    \\[[kernel]] void stock_ref_gdn_##Suf(device const TA* al [[buffer(0)]], device const T* a [[buffer(1)]], device const T* b [[buffer(2)]], device const T* db [[buffer(3)]], device float* og [[buffer(4)]], device T* ob [[buffer(5)]], constant RefParams& p [[buffer(6)]], uint i [[thread_position_in_grid]]) { \
+    \\  if (i >= p.n) return; \
+    \\  uint h = i % p.op; \
+    \\  float ne = Negative()(Exp()(static_cast<float>(al[h]))); \
+    \\  T sp = LogAddExp()(Add()(a[i], db[h]), static_cast<T>(0.0f)); \
+    \\  og[i] = Exp()(Multiply()(ne, static_cast<float>(sp))); \
+    \\  ob[i] = Sigmoid()(b[i]); \
+    \\}
+    \\DEF_REF_U1(bf16, bfloat16_t)
+    \\DEF_REF_U1(f16, half)
+    \\DEF_REF_U1(f32, float)
+    \\DEF_REF_B2(bf16, bfloat16_t)
+    \\DEF_REF_B2(f16, half)
+    \\DEF_REF_B2(f32, float)
+    \\DEF_REF_GDN(bf16_bf16, bfloat16_t, bfloat16_t)
+    \\DEF_REF_GDN(bf16_f32, bfloat16_t, float)
+    \\DEF_REF_GDN(f16_f16, half, half)
+    \\DEF_REF_GDN(f16_f32, half, float)
+    \\DEF_REF_GDN(f32_f32, float, float)
+;
+
+const StockRefParams = extern struct { n: u32, op: u32, p0: u32, p1: u32, p2: u32 };
+
+const StockRefU1Arg = enum { x, out };
+const StockRefB2Arg = enum { a, b, out };
+const StockRefGdnArg = enum { al, a, b, db, og, ob };
+const StockRefGdnDims = struct { n: u32, h: u32 };
+const StockRefRoute = enum { ref };
+
+fn stockRefU1Contract(comptime dt: qs.DType) qs.op_contract.OpContract(StockRefU1Arg, StockRefRoute, ElemDims, ElemDims) {
+    @setEvalBranchQuota(10_000);
+    const oc = qs.op_contract;
+    const suf = switch (dt) {
+        .bfloat16 => "bf16",
+        .float16 => "f16",
+        .float32 => "f32",
+        else => unreachable,
+    };
+    const h = struct {
+        fn dims(_: *const oc.Facts(StockRefU1Arg), d: ElemDims) oc.Error!oc.Need(StockRefU1Arg, ElemDims) {
+            return .{ .dims = d, .elems = .initFill(d.n) };
+        }
+    };
+    return .{
+        .args = .init(.{
+            .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(dt), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
+            .out = .{ .role = .buffer_wo, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(dt), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
+        }),
+        .kernels = .init(.{ .ref = &.{"stock_ref_u1_" ++ suf} }),
+        .dims = h.dims,
+    };
+}
+
+fn stockRefB2Contract(comptime dt: qs.DType) qs.op_contract.OpContract(StockRefB2Arg, StockRefRoute, ElemDims, ElemDims) {
+    @setEvalBranchQuota(10_000);
+    const oc = qs.op_contract;
+    const suf = switch (dt) {
+        .bfloat16 => "bf16",
+        .float16 => "f16",
+        .float32 => "f32",
+        else => unreachable,
+    };
+    const h = struct {
+        fn dims(_: *const oc.Facts(StockRefB2Arg), d: ElemDims) oc.Error!oc.Need(StockRefB2Arg, ElemDims) {
+            return .{ .dims = d, .elems = .initFill(d.n) };
+        }
+    };
+    return .{
+        .args = .init(.{
+            .a = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(dt), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
+            .b = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(dt), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
+            .out = .{ .role = .buffer_wo, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(dt), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
+        }),
+        .kernels = .init(.{ .ref = &.{"stock_ref_b2_" ++ suf} }),
+        .dims = h.dims,
+    };
+}
+
+fn stockRefGdnContract(comptime a_dt: qs.DType, comptime al_dt: qs.DType) qs.op_contract.OpContract(StockRefGdnArg, StockRefRoute, StockRefGdnDims, StockRefGdnDims) {
+    @setEvalBranchQuota(10_000);
+    const oc = qs.op_contract;
+    const suf = (switch (a_dt) {
+        .bfloat16 => "bf16_",
+        .float16 => "f16_",
+        .float32 => "f32_",
+        else => unreachable,
+    }) ++ (switch (al_dt) {
+        .bfloat16 => "bf16",
+        .float16 => "f16",
+        .float32 => "f32",
+        else => unreachable,
+    });
+    const h = struct {
+        fn arg(comptime role: oc.OperandRole, comptime d: qs.DType) oc.ArgContract(StockRefRoute) {
+            return .{ .role = role, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(d), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null };
+        }
+        fn dims(_: *const oc.Facts(StockRefGdnArg), d: StockRefGdnDims) oc.Error!oc.Need(StockRefGdnArg, StockRefGdnDims) {
+            return .{ .dims = d, .elems = .init(.{ .al = d.h, .a = d.n, .b = d.n, .db = d.h, .og = d.n, .ob = d.n }) };
+        }
+    };
+    return .{
+        .args = .init(.{
+            .al = h.arg(.buffer_ro, al_dt),
+            .a = h.arg(.buffer_ro, a_dt),
+            .b = h.arg(.buffer_ro, a_dt),
+            .db = h.arg(.buffer_ro, a_dt),
+            .og = h.arg(.buffer_wo, .float32),
+            .ob = h.arg(.buffer_wo, a_dt),
+        }),
+        .kernels = .init(.{ .ref = &.{"stock_ref_gdn_" ++ suf} }),
+        .dims = h.dims,
+    };
+}
+
+fn fillEdgeFloatBuf(dt: qs.DType, buf: *test_operands.OwnedTensor, n: usize, salt: u64) void {
+    var prng = std.Random.DefaultPrng.init(0xC011_5EED ^ salt);
+    const rng = prng.random();
+    switch (dt) {
+        .bfloat16 => {
+            const s = buf.buf.sliceAs(u16, n).?;
+            const sp = Dt.bf16.specials();
+            for (s, 0..) |*dst, i| {
+                dst.* = if (i < sp.len) sp[i] else qs.f32ToBf16((rng.float(f32) * 24.0) - 12.0);
+            }
+        },
+        .float16 => {
+            const s = buf.buf.sliceAs(u16, n).?;
+            const sp = Dt.f16.specials();
+            for (s, 0..) |*dst, i| {
+                dst.* = if (i < sp.len) sp[i] else @bitCast(@as(f16, @floatCast((rng.float(f32) * 24.0) - 12.0)));
+            }
+        },
+        .float32 => {
+            const s = buf.buf.sliceAs(u32, n).?;
+            const sp = [_]u32{ 0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001, 0x0080_0000, 0x3f80_0000, 0xbf80_0000, 0x4120_0000, 0xc120_0000, 0x4128_0000, 0x7f7f_ffff, 0xff7f_ffff, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000 };
+            for (s, 0..) |*dst, i| {
+                dst.* = if (i < sp.len) sp[i] else @bitCast((rng.float(f32) * 24.0) - 12.0);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+test "fusion_mlx: all 96 KGDAG 1-input contiguous kernels (v and vn) match Stock MLX 0.33.0 compiled kernels bit-for-bit" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const shapes = [_]u32{ 257, 65539 };
+    const float_dts = [_]qs.DType{ .bfloat16, .float16, .float32 };
+    const kinds = std.enums.values(kgdag_compiled.UnaryKind);
+    inline for (float_dts) |dt| {
+        const suf = switch (dt) {
+            .bfloat16 => "bf16",
+            .float16 => "f16",
+            .float32 => "f32",
+            else => unreachable,
+        };
+        const ref_pso = try compile(&ctx, STOCK_REF_SRC, "stock_ref_u1_" ++ suf);
+        const ref_c = comptime stockRefU1Contract(dt);
+        for (shapes) |n| {
+            const ni: i32 = @intCast(n);
+            var x = try test_operands.allocOut(&ctx, &.{ni}, dt);
+            defer x.deinit();
+            var want = try test_operands.allocOut(&ctx, &.{ni}, dt);
+            defer want.deinit();
+            var got = try test_operands.allocOut(&ctx, &.{ni}, dt);
+            defer got.deinit();
+            fillEdgeFloatBuf(dt, &x, n, @as(u64, n) ^ @intFromEnum(dt));
+            const nbytes = @as(usize, n) * dt.byteSize();
+
+            for (kinds, 0..) |k, op_idx| {
+                var cb = try ctx.beginCommandBuffer(false);
+                defer cb.release();
+                var enc = try cb.beginCompute();
+                const rf: qs.op_contract.Facts(StockRefU1Arg) = .init(.{ .x = x.tensor.facts(), .out = want.tensor.facts() });
+                const rv = try qs.op_contract.validate(&ref_c, .ref, &rf, .{ .n = n });
+                try enc.bindPipeline(rv.ticket(), ref_pso);
+                try enc.setTensorReadOnly(x.tensor, 0);
+                try enc.setTensor(want.tensor, 1);
+                var rp: StockRefParams = .{ .n = n, .op = @intCast(op_idx), .p0 = 0, .p1 = 0, .p2 = 0 };
+                try enc.setValue(StockRefParams, &rp, 2);
+                try enc.launchThreads(rv.ticket(), .{ n, 1, 1 }, .{ @min(n, ref_pso.max_tg_threads), 1, 1 });
+
+                try kgdag_compiled.encodeUnaryContig(&ctx, &enc, k, dt, x.tensor, got.tensor, n);
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                try std.testing.expectEqualSlices(u8, want.buf.sliceAs(u8, nbytes).?, got.buf.sliceAs(u8, nbytes).?);
+            }
+        }
+    }
+}
+
+test "fusion_mlx: all 40 KGDAG 2-input contiguous kernels (vv and vvn) match Stock MLX 0.33.0 compiled kernels bit-for-bit" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const shapes = [_]u32{ 257, 65539 };
+    const float_dts = [_]qs.DType{ .bfloat16, .float16, .float32 };
+    const kinds = std.enums.values(kgdag_compiled.BinaryKind);
+    inline for (float_dts) |dt| {
+        const suf = switch (dt) {
+            .bfloat16 => "bf16",
+            .float16 => "f16",
+            .float32 => "f32",
+            else => unreachable,
+        };
+        const ref_pso = try compile(&ctx, STOCK_REF_SRC, "stock_ref_b2_" ++ suf);
+        const ref_c = comptime stockRefB2Contract(dt);
+        const oai_alpha = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 1.702).?;
+        const oai_limit = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 7.0).?;
+        const oai_neg_limit = qs.mlx.compile_fuse.f32ToDTypeBits(dt, -7.0).?;
+        for (shapes) |n| {
+            const ni: i32 = @intCast(n);
+            var a = try test_operands.allocOut(&ctx, &.{ni}, dt);
+            defer a.deinit();
+            var b = try test_operands.allocOut(&ctx, &.{ni}, dt);
+            defer b.deinit();
+            var want = try test_operands.allocOut(&ctx, &.{ni}, dt);
+            defer want.deinit();
+            var got = try test_operands.allocOut(&ctx, &.{ni}, dt);
+            defer got.deinit();
+            fillEdgeFloatBuf(dt, &a, n, @as(u64, n) ^ 0xA1);
+            fillEdgeFloatBuf(dt, &b, n, @as(u64, n) ^ 0xB2);
+            const nbytes = @as(usize, n) * dt.byteSize();
+
+            inline for (kinds, 0..) |k, op_idx| {
+                if (comptime k.supports(dt)) {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    defer cb.release();
+                    var enc = try cb.beginCompute();
+                    const rf: qs.op_contract.Facts(StockRefB2Arg) = .init(.{ .a = a.tensor.facts(), .b = b.tensor.facts(), .out = want.tensor.facts() });
+                    const rv = try qs.op_contract.validate(&ref_c, .ref, &rf, .{ .n = n });
+                    try enc.bindPipeline(rv.ticket(), ref_pso);
+                    try enc.setTensorReadOnly(a.tensor, 0);
+                    try enc.setTensorReadOnly(b.tensor, 1);
+                    try enc.setTensor(want.tensor, 2);
+                    var rp: StockRefParams = .{ .n = n, .op = @intCast(op_idx), .p0 = oai_alpha, .p1 = oai_limit, .p2 = oai_neg_limit };
+                    try enc.setValue(StockRefParams, &rp, 3);
+                    try enc.launchThreads(rv.ticket(), .{ n, 1, 1 }, .{ @min(n, ref_pso.max_tg_threads), 1, 1 });
+
+                    try kgdag_compiled.encodeBinaryContig(&ctx, &enc, k, dt, a.tensor, b.tensor, got.tensor, n, .{
+                        .p0 = oai_alpha,
+                        .p1 = oai_limit,
+                        .p2 = oai_neg_limit,
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+
+                    try std.testing.expectEqualSlices(u8, want.buf.sliceAs(u8, nbytes).?, got.buf.sliceAs(u8, nbytes).?);
+                }
+            }
+        }
+    }
+}
+
+test "fusion_mlx: all 10 KGDAG GDN gdn_g and gdn_g_beta kernels match Stock MLX 0.33.0 compiled kernels bit-for-bit" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const n: u32 = 768;
+    const heads: u32 = 32;
+    const Pair = struct { a: qs.DType, al: qs.DType, suf: []const u8 };
+    const pairs = [_]Pair{
+        .{ .a = .bfloat16, .al = .bfloat16, .suf = "bf16_bf16" },
+        .{ .a = .bfloat16, .al = .float32, .suf = "bf16_f32" },
+        .{ .a = .float16, .al = .float16, .suf = "f16_f16" },
+        .{ .a = .float16, .al = .float32, .suf = "f16_f32" },
+        .{ .a = .float32, .al = .float32, .suf = "f32_f32" },
+    };
+    inline for (pairs) |pair| {
+        const ref_pso = try compile(&ctx, STOCK_REF_SRC, "stock_ref_gdn_" ++ pair.suf);
+        const ref_c = comptime stockRefGdnContract(pair.a, pair.al);
+        const hi: i32 = @intCast(heads);
+        var al = try test_operands.allocOut(&ctx, &.{hi}, pair.al);
+        defer al.deinit();
+        var a = try test_operands.allocOut(&ctx, &.{ 24, hi }, pair.a);
+        defer a.deinit();
+        var b = try test_operands.allocOut(&ctx, &.{ 24, hi }, pair.a);
+        defer b.deinit();
+        var db = try test_operands.allocOut(&ctx, &.{hi}, pair.a);
+        defer db.deinit();
+        var want_g = try test_operands.allocOut(&ctx, &.{ 24, hi }, .float32);
+        defer want_g.deinit();
+        var want_b = try test_operands.allocOut(&ctx, &.{ 24, hi }, pair.a);
+        defer want_b.deinit();
+        var got_g1 = try test_operands.allocOut(&ctx, &.{ 24, hi }, .float32);
+        defer got_g1.deinit();
+        var got_g2 = try test_operands.allocOut(&ctx, &.{ 24, hi }, .float32);
+        defer got_g2.deinit();
+        var got_b = try test_operands.allocOut(&ctx, &.{ 24, hi }, pair.a);
+        defer got_b.deinit();
+
+        fillEdgeFloatBuf(pair.al, &al, heads, 0x101);
+        fillEdgeFloatBuf(pair.a, &a, n, 0x202);
+        fillEdgeFloatBuf(pair.a, &b, n, 0x303);
+        fillEdgeFloatBuf(pair.a, &db, heads, 0x404);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        const rf: qs.op_contract.Facts(StockRefGdnArg) = .init(.{
+            .al = al.tensor.facts(),
+            .a = a.tensor.facts(),
+            .b = b.tensor.facts(),
+            .db = db.tensor.facts(),
+            .og = want_g.tensor.facts(),
+            .ob = want_b.tensor.facts(),
+        });
+        const rv = try qs.op_contract.validate(&ref_c, .ref, &rf, .{ .n = n, .h = heads });
+        try enc.bindPipeline(rv.ticket(), ref_pso);
+        try enc.setTensorReadOnly(al.tensor, 0);
+        try enc.setTensorReadOnly(a.tensor, 1);
+        try enc.setTensorReadOnly(b.tensor, 2);
+        try enc.setTensorReadOnly(db.tensor, 3);
+        try enc.setTensor(want_g.tensor, 4);
+        try enc.setTensor(want_b.tensor, 5);
+        var rp: StockRefParams = .{ .n = n, .op = heads, .p0 = 0, .p1 = 0, .p2 = 0 };
+        try enc.setValue(StockRefParams, &rp, 6);
+        try enc.launchThreads(rv.ticket(), .{ n, 1, 1 }, .{ @min(n, ref_pso.max_tg_threads), 1, 1 });
+
+        try kgdag_compiled.encodeGdnG(&ctx, &enc, pair.a, pair.al, al.tensor, a.tensor, db.tensor, got_g1.tensor, n, heads);
+        try kgdag_compiled.encodeGdnGBeta(&ctx, &enc, pair.a, pair.al, al.tensor, a.tensor, b.tensor, db.tensor, got_g2.tensor, got_b.tensor, n, heads);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const g_bytes = @as(usize, n) * @sizeOf(f32);
+        const b_bytes = @as(usize, n) * pair.a.byteSize();
+        try std.testing.expectEqualSlices(u8, want_g.buf.sliceAs(u8, g_bytes).?, got_g1.buf.sliceAs(u8, g_bytes).?);
+        try std.testing.expectEqualSlices(u8, want_g.buf.sliceAs(u8, g_bytes).?, got_g2.buf.sliceAs(u8, g_bytes).?);
+        try std.testing.expectEqualSlices(u8, want_b.buf.sliceAs(u8, b_bytes).?, got_b.buf.sliceAs(u8, b_bytes).?);
+    }
+}
+
+test "fusion_mlx: kgdag_compiled op_contract refuses invalid dtype, zero size, and short output" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var x = try test_operands.allocOut(&ctx, &.{16}, .bfloat16);
+    defer x.deinit();
+    var short_out = try test_operands.allocOut(&ctx, &.{8}, .bfloat16);
+    defer short_out.deinit();
+    var x_f32 = try test_operands.allocOut(&ctx, &.{16}, .float32);
+    defer x_f32.deinit();
+    var x_i32 = try test_operands.allocOut(&ctx, &.{16}, .int32);
+    defer x_i32.deinit();
+
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    try std.testing.expectError(qs.Error.InvalidShape, kgdag_compiled.encodeUnaryContig(&ctx, &enc, .silu, .bfloat16, x.tensor, x.tensor, 0));
+    try std.testing.expectError(qs.Error.InvalidDType, kgdag_compiled.encodeUnaryContig(&ctx, &enc, .silu, .int32, x_i32.tensor, x_i32.tensor, 16));
+    try std.testing.expectError(qs.Error.InvalidShape, kgdag_compiled.encodeUnaryContig(&ctx, &enc, .silu, .bfloat16, x.tensor, short_out.tensor, 16));
+    try std.testing.expectError(qs.Error.InvalidDType, kgdag_compiled.encodeBinaryContig(&ctx, &enc, .swiglu_f32, .float32, x_f32.tensor, x_f32.tensor, x_f32.tensor, 16, .{}));
+    try std.testing.expectError(qs.Error.InvalidShape, kgdag_compiled.encodeGdnG(&ctx, &enc, .bfloat16, .bfloat16, x.tensor, x.tensor, x.tensor, x_f32.tensor, 16, 0));
+    enc.end();
 }
