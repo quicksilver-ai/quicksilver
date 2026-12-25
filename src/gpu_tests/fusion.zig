@@ -1928,18 +1928,30 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
     const n_max: usize = 128;
     const scale: f32 = 2.0;
     const sentinel: u16 = 0x5A5A;
-    var arena = try ctx.createArena(1024 * 1024);
-    defer arena.deinit();
-    const x_in = try arena.allocTensor(&.{@intCast(n_max)}, .bfloat16);
-    const y_64 = try arena.allocTensor(&.{@intCast(n_max)}, .bfloat16);
-    const y_128 = try arena.allocTensor(&.{@intCast(n_max)}, .bfloat16);
-    const y_none = try arena.allocTensor(&.{@intCast(n_max)}, .bfloat16);
-    for (x_in.hostSlice(u16).?, 0..) |*v, i| {
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1695_FC01 });
+    defer case.deinit();
+
+    var x_host: [n_max]u16 = undefined;
+    for (&x_host, 0..) |*v, i| {
         v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.25);
     }
-    @memset(y_64.hostSlice(u16).?, sentinel);
-    @memset(y_128.hostSlice(u16).?, sentinel);
-    @memset(y_none.hostSlice(u16).?, sentinel);
+    const sentinel_buf: [n_max]u16 = @splat(sentinel);
+    const x_op = try case.input("fc_x_in", .bfloat16, &.{@intCast(n_max)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &x_host },
+    });
+    const y_64_op = try case.inout("fc_y_64", .bfloat16, &.{@intCast(n_max)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &sentinel_buf },
+    });
+    const y_128_op = try case.inout("fc_y_128", .bfloat16, &.{@intCast(n_max)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &sentinel_buf },
+    });
+    const y_none_op = try case.inout("fc_y_none", .bfloat16, &.{@intCast(n_max)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &sentinel_buf },
+    });
 
     const tt = qs.op_contract.mintTestTicket();
     const slot_x = fusionBufSlot(fc_root, "x_in");
@@ -1954,41 +1966,38 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_64);
-        try enc.setTensorReadOnly(x_in, slot_x);
-        try enc.setTensor(y_64, slot_out);
+        try enc.setTensorReadOnly(x_op.tensor, slot_x);
+        try enc.setTensor(y_64_op.tensor, slot_out);
         try enc.setValue(g.SmokeMapScaledParams, &p_128, slot_p);
         try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
 
         try enc.bindPipeline(tt, pso_128);
-        try enc.setTensorReadOnly(x_in, slot_x);
-        try enc.setTensor(y_128, slot_out);
+        try enc.setTensorReadOnly(x_op.tensor, slot_x);
+        try enc.setTensor(y_128_op.tensor, slot_out);
         try enc.setValue(g.SmokeMapScaledParams, &p_128, slot_p);
         try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
 
         try enc.bindPipeline(tt, pso_none);
-        try enc.setTensorReadOnly(x_in, slot_x);
-        try enc.setTensor(y_none, slot_out);
+        try enc.setTensorReadOnly(x_op.tensor, slot_x);
+        try enc.setTensor(y_none_op.tensor, slot_out);
         try enc.setValue(g.SmokeMapScaledParams, &p_96, slot_p);
         try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
     }
 
-    const xs = x_in.hostSlice(u16).?;
+    var want_128: [n_max]u16 = undefined;
+    var want_64: [n_max]u16 = undefined;
+    var want_none: [n_max]u16 = undefined;
     for (0..n_max) |i| {
-        const want = qs.f32ToBf16(qs.bf16ToF32(xs[i]) * scale);
-        try std.testing.expectEqual(want, y_128.hostSlice(u16).?[i]);
-        if (i < 64) {
-            try std.testing.expectEqual(want, y_64.hostSlice(u16).?[i]);
-        } else {
-            try std.testing.expectEqual(sentinel, y_64.hostSlice(u16).?[i]);
-        }
-        if (i < 96) {
-            try std.testing.expectEqual(want, y_none.hostSlice(u16).?[i]);
-        } else {
-            try std.testing.expectEqual(sentinel, y_none.hostSlice(u16).?[i]);
-        }
+        const w = qs.f32ToBf16(qs.bf16ToF32(x_host[i]) * scale);
+        want_128[i] = w;
+        want_64[i] = if (i < 64) w else sentinel;
+        want_none[i] = if (i < 96) w else sentinel;
     }
+    try y_128_op.expectEqual(u16, &want_128);
+    try y_64_op.expectEqual(u16, &want_64);
+    try y_none_op.expectEqual(u16, &want_none);
 
     // 2. AOT prebuilt .metallib specialization via getOrCompileBundleFc with zero runtime JIT (rt_jit == 0).
     if (comptime fc_probe_metallib.precompile_enabled and fc_probe_metallib.entries.len >= 1) {
@@ -2022,24 +2031,25 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
         try std.testing.expectEqual(pa.raw, ctx.pipelines.findBundleFc(ctx.dev, bundle, &fc_a).?.raw);
         try std.testing.expectEqual(pb.raw, ctx.pipelines.findBundleFc(ctx.dev, bundle, &fc_b).?.raw);
 
-        const out_a = try arena.allocTensor(&.{1}, .uint32);
-        const out_b = try arena.allocTensor(&.{1}, .uint32);
-        const out_0 = try arena.allocTensor(&.{1}, .uint32);
+        const out_a_op = try case.output("fc_out_a", .uint32, &.{1}, .{ .layout = .packed_no_contract });
+        const out_b_op = try case.output("fc_out_b", .uint32, &.{1}, .{ .layout = .packed_no_contract });
+        const out_0_op = try case.output("fc_out_0", .uint32, &.{1}, .{ .layout = .packed_no_contract });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pa);
-        try enc.setTensor(out_a, 0);
+        try enc.setTensor(out_a_op.tensor, 0);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         try enc.bindPipeline(tt, pb);
-        try enc.setTensor(out_b, 0);
+        try enc.setTensor(out_b_op.tensor, 0);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         try enc.bindPipeline(tt, p0);
-        try enc.setTensor(out_0, 0);
+        try enc.setTensor(out_0_op.tensor, 0);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
-        try std.testing.expectEqual(@as(u32, 25), out_a.hostSlice(u32).?[0]);
-        try std.testing.expectEqual(@as(u32, 57), out_b.hostSlice(u32).?[0]);
-        try std.testing.expectEqual(@as(u32, 15), out_0.hostSlice(u32).?[0]);
+        try out_a_op.expectEqual(u32, &.{25});
+        try out_b_op.expectEqual(u32, &.{57});
+        try out_0_op.expectEqual(u32, &.{15});
     }
+    try case.finish();
 }
