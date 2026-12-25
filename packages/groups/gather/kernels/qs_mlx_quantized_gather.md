@@ -1,37 +1,43 @@
 # qs_mlx_quantized_gather.metal
 
-Instantiates vendored MLX 0.33.0 source `packages/mlx_stock_metal/mlx/backend/metal/kernels/quantized.h`: BF16 affine `affine_gather_qmm_rhs` (transpose=true, non-NAX, BM 16, BN 32, BK 32) and `affine_gather_qmv` / `affine_gather_qmv_fast` for group sizes 32, 64, 128 and bits 2, 3, 4, 5, 6, 8 (54 entries). Route-class slice 3 file for sorted bf16 affine `gather_qmm`.
+Kernels that multiply each row of BF16 numbers by the weight matrix of its own expert. The weights are in the affine format of MLX.
+
+The runtime does not use this file. For `mlx_gather_qmm`, `src/mlx_compat/stock_gather_qmm.zig` runs the kernels with the same names from `packages/groups/ops/kernels/qs_mlx_all_quantized.metal`.
 
 ## Graph
-Stock MLX, kept as it is on purpose. Vendored MLX `quantized.h` body.
+
+Not built from the KGDAG. The file includes `quantized.h` of MLX 0.33.0 from `packages/mlx_stock_metal/mlx/backend/metal/kernels/` and names the variants to compile.
 
 ```mermaid
 flowchart LR
-  x["x bf16 + w_q uint32 + scales/biases + indices"] --> k["affine_gather_qmm_rhs / affine_gather_qmv*"]
+  x["x bf16, one row per entry"] --> k["affine_gather_qmm_rhs<br/>or affine_gather_qmv"]
+  w["packed weights, scales and biases<br/>of E experts"] --> k
+  i["which expert each row uses"] --> k
   k --> y["y bf16"]
 ```
 
 ## Inputs and outputs
-| Buffer | Type | Shape | Layout |
-|---|---|---|---|
-| `x`, `y` | bf16 | `[B*M, K]`, `[B*M, N]` | Row-major |
-| `w_q`, `scales`, `biases` | uint32; bf16, bf16 | `[E, N or K, K*bits/32]`; one pair per group | Row-major |
-| indices, offsets | uint32, int32 | batch and expert selectors | `gather_mm_offsets` bounds on sorted path |
+
+`B` is the number of entries, `E` the number of experts, `K` the input width and `N` the output width.
+
+| Buffer | Type | Shape |
+|---|---|---|
+| `x` | bf16 | `[B, K]` for `gather_qmm_rhs`. For `gather_qmv` it is a batch of matrices with `K` columns, and `lhs_indices` picks one per entry. |
+| `w` | uint32 | `[E, N, K*bits/32]` |
+| `scales`, `biases` | bf16 | `[E, N, K/group_size]` |
+| `offsets` | int32 | `[E]`, only `gather_qmm_rhs`: where the rows of each expert start |
+| `lhs_indices`, `rhs_indices` | uint32 | one per entry, only `gather_qmv` |
+| `y` | bf16 | `[B, N]`, or `[B, M, N]` for `gather_qmv` with `M` rows per entry |
 
 ## Parts that can be swapped
-Not built from the KGDAG, so no slots. Kernel names (`affine_gather_qmm_rhs_bfloat16_t_gs_{gs}_b_{bits}_hgs_0_t_1` and the `qmv` forms) are built in `src/mlx_compat/stock_gather_qmm.zig`.
+
+None. The file compiles `affine_gather_qmm_rhs`, `affine_gather_qmv` and `affine_gather_qmv_fast` for the group sizes 32, 64 and 128 and for 2, 3, 4, 5, 6 and 8 bits.
 
 ## Dispatch
-- `gather_qmm_rhs` (non-NAX BM 16, BN 32, BK 32, WM 1, WN 2), picked by `stock_gather_qmm.plan` when `c.m == 1 and c.b >= 16 and c.right_sorted and c.b / c.e >= 4` and NAX is off: grid `(ceilDiv(c.n, 32), @min(c.b, ceilDiv(c.b, 16) + c.e - 1), 1)`, threadgroup `(32, 2, 1)`; function constants 201 `align_n = c.n % 32 == 0`, 202 `align_k = c.k % 32 == 0`.
-- `gather_qmv*`, when `c.transpose` and `c.m < vector_limit`: grid `(c.m, ceilDiv(c.n, 8), c.b)`, threadgroup `(32, 2, 1)`; `_fast` when `c.n % 8 == 0 and c.k % stock_route.qmvFastKAlignment(c.bits) == 0`.
-- Chips: Metal 3.2. Zig: `stock_gather_qmm.plan`/`encode` compile affine calls from `kg_ops_mlx_all_quantized` (`Plan.unit()`); no Zig caller of this unit id `kg_gather_quantized` was found.
 
-## Exactness
-- Math mode `mlx_safe` (`qs_mlx_quantized_gather.metal.unit`). Stock MLX body unchanged.
-
-## Tests
-- No test runs this unit. Tests of `gather_qmm` run the ops-group copy.
+No Zig code starts the unit of this file, `kg_gather_quantized`. It needs Metal 3.2, and its math mode is `mlx_safe`.
 
 ## Limits
-- Instantiated for BF16 only; group sizes 32, 64, 128; bits 2, 3, 4, 5, 6, 8; no NAX forms.
-- Run time, `stock_gather_qmm.dims`: refuses `cols % c.group_size != 0 or cols * c.bits % 32 != 0` (`InvalidShape`).
+
+- BF16 inputs and transposed weights only.
+- `gather_qmm_rhs` needs rows that are sorted by expert.

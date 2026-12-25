@@ -1,40 +1,58 @@
 # qs_mlx_quantized_qmm_f32.metal
 
-Instantiates vendored MLX 0.33.0 source `packages/mlx_stock_metal/mlx/backend/metal/kernels/quantized.h`: float32 affine `affine_qmm_t`, `affine_qmm_t_splitk`, `affine_qmm_n`, `affine_qvm`, `affine_qvm_splitk` (split_k 8, 32) and `steel_gemm_splitk_accum_float32_float32`, for group sizes 32, 64, 128 and bits 2, 3, 4, 5, 6, 8 (BM=BN=32, BK=32, non-batched). Serves the float32 affine `quantized_matmul` route in `src/mlx_compat/stock_route.zig` (`qmmPlainUnit(.float32)`).
+Kernels that multiply F32 numbers by quantized weights in the affine format of MLX. `mlx_quantized_matmul` uses them when it has one batch.
 
 ## Graph
-Stock MLX, kept as it is on purpose. Vendored MLX `quantized.h` body.
+
+Not built from the KGDAG. The file includes `quantized.h` of MLX 0.33.0 from `packages/mlx_stock_metal/mlx/backend/metal/kernels/` and names the variants to compile. `gemm_splitk_accum` is written out in the file itself.
 
 ```mermaid
 flowchart LR
-  x["x float [M, K] + w_q uint32 + scales/biases float"] --> k["affine_qmm_t / _splitk / _n<br/>or affine_qvm*"]
-  k --> y["y float [M, N]"]
+  x["x f32"] --> k["affine_qmm_t, affine_qmm_n<br/>affine_qvm<br/>and their splitk versions"]
+  w["packed weights,<br/>scales and biases"] --> k
+  k --> y["y f32"]
 ```
 
 ## Inputs and outputs
-| Buffer | Type | Shape | Layout |
+
+`M` is the number of rows, `K` the input width and `N` the output width.
+
+| Buffer | Type | Shape for `affine_qmm_t*` | Shape for `affine_qmm_n` and `affine_qvm*` |
 |---|---|---|---|
-| `x` | float | `[M, K]` | Row-major |
-| `w_q` | uint32 | `[N, K*bits/32]` | Packed low-bit integers |
-| `scales`, `biases` | float | `[N, K/group_size]` | Row-major |
-| `y` | float | `[M, N]` | Row-major |
+| `w` | uint32 | `[N, K*bits/32]` | `[K, N*bits/32]` |
+| `scales`, `biases` | f32 | `[N, K/group_size]` | `[K, N/group_size]` |
+| `x` | f32 | `[M, K]` | `[M, K]` |
+| `y` | f32 | `[M, N]` | `[M, N]` |
+
+The `splitk` kernels cut `K` into parts and write one result per part. For `affine_qmm_t_splitk`, `steel_gemm_splitk_accum_float32_float32` adds them up. For `affine_qvm_splitk`, `mlx_quantized_matmul` does.
 
 ## Parts that can be swapped
-Not built from the KGDAG, so no slots. Picked by `stock_route.zig` (`qmmPlainPlan`, `qmmNPlainPlan`, `qvmPlan`, `qvmSplitKPlan`, `qmmSplitKPlan`).
+
+None. The file compiles each kernel for the group sizes 32, 64 and 128 and for 2, 3, 4, 5, 6 and 8 bits.
 
 ## Dispatch
-- `affine_qmm_t` and `affine_qmm_n`: grid `(ceilDiv(n, 32), ceilDiv(m, 32), b)`, threadgroup `(32, 2, 2)`. `affine_qvm`: grid `(m, ceilDiv(n, bn), b)`, threadgroup `(32, 2, 1)`, `bn = @min(group_size, 32) * 2`.
-- `affine_qmm_t_splitk`: grid z `split_k`, then `steel_gemm_splitk_accum_float32_float32` (`qmmAccumUnit`, also for the NAX split-K route). `affine_qvm_splitk`: grid z `b * split_k`, `split_k = if (call.k > 8192) 32 else 8` (`chooseQmm`).
-- Chips: Metal 3.2. Zig: `routeQmm`, `encodeQmm` (`stock_route.zig`); unit id `kg_gather_quantized_qmm_f32`.
+
+`chooseQmm` in `src/mlx_compat/stock_route.zig` picks the kernel, and `encodeQmm` starts it. The unit is `kg_gather_quantized_qmm_f32`.
+
+| Kernel | Used for | Threadgroups | Threads in one |
+|---|---|---|---|
+| `affine_qmm_t` | transposed weights, many rows | `(N/32, M/32, 1)` | `(32, 2, 2)` |
+| `affine_qmm_t_splitk` | the same, for small outputs | `(N/32, M/32, parts)` | `(32, 2, 2)` |
+| `affine_qmm_n` | weights as stored, 4 rows or more | `(N/32, M/32, 1)` | `(32, 2, 2)` |
+| `affine_qvm` | weights as stored, fewer than 4 rows, `K` below 1024 | `(M, N/bn, 1)` | `(32, 2, 1)` |
+| `affine_qvm_splitk` | the same, `K` from 1024 | `(M, N/bn, parts)` | `(32, 2, 1)` |
+
+Divisions are rounded up. `bn` is twice the group size, but at most 64. `affine_qvm_splitk` has 8 parts, or 32 when `K` is above 8192.
+
+- Transposed weights with few rows go to `qs_mlx_quantized_qmv_f32.metal`.
+- GPUs with NAX use `qs_mlx_quantized_qmm_f32_nax.metal` where it fits, and this file for the other shapes. With the environment variable `MLX_ENABLE_TF32=0`, they use only this file.
+- The unit needs Metal 3.2.
 
 ## Exactness
-- Math mode `mlx_safe` (`qs_mlx_quantized_qmm_f32.metal.unit`). Stock MLX body unchanged.
 
-## Tests
-- `stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)` (`src/tests.zig`). It checks which kernel is picked, and needs no GPU.
-- `scripts/abi/parity.py` compares the results with stock MLX on a GPU. The rows are in `scripts/abi/cases/quant.tsv` and start with `qmm_f32.`.
-- `gpu: #1369 MLX_ENABLE_TF32=0 switches f32 matmul, qmm, and sdpa from NAX TF32 to full IEEE-754 f32` (`src/gpu_tests/mlx_compat.zig`). It checks the first output value of one 8-bit call with `enable_tf32` off.
+Math mode: `mlx_safe`.
 
 ## Limits
-- Instantiated for float32, `batched = 0`, non-NAX only (NAX forms in `qs_mlx_quantized_qmm_f32_nax.metal`). The plan functions send `use_all = batched or call.bits == 1` (`batched = call.b > 1`) to `kg_ops_mlx_all_quantized`; `qmmSplitKPlan` uses `use_all = call.bits == 1`.
-- Run time, `encodeQmm` through `qmmDims`: refuses `d.transpose and d.k % d.split_k != 0` and `q_axis % d.group_size != 0` (`q_axis` is K when transposed, else N) with `InvalidShape`.
+
+- One batch only. Several batches, and 1-bit weights, go to `packages/groups/ops/kernels/qs_mlx_all_quantized.metal`.
+- `qmmDims` refuses weights whose rows are not a multiple of the group size.

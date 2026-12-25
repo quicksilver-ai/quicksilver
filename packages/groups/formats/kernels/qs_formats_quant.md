@@ -1,73 +1,53 @@
 # qs_formats_quant.qk.hpp
 
-One portable C++14 activation-quantize kernel, `qs_fmt_quant_q8_1_f32`: it turns 32 contiguous float32 activations into one 40-byte Q8_1 F32 block `{ f32 d, f32 s, i8 qs[32] }`. This is the activation format for the RDNA quantized GEMM/GEMV path; it is not the 36-byte f16 GGUF Q8_1 block. One threadgroup of 32 threads handles one block, with tree reductions in shared memory so Wave32 and Wave64 targets give the same bits.
+`qs_fmt_quant_q8_1_f32` turns blocks of 32 floats into the format Q8_1 F32. A block has 40 bytes: a scale `d`, a scaled sum `s`, and 32 signed bytes. It is not the Q8_1 format of GGUF, whose blocks have 36 bytes.
+
+No code of the runtime starts this kernel. A GPU test and the test program for AMD do.
 
 ## Graph
 
-Not built from the KGDAG yet.
+Not built from the KGDAG.
 
 ```mermaid
 flowchart LR
-  src["src f32 [num_elems]"] --> unit["qs_fmt_quant_q8_1_f32<br/>1 TG of 32 threads per 32-element block"]
-  unit --> amax["smem smax[32]<br/>5-step tree max"]
-  amax --> q["q_i = rne_clamp_i8(xf * sc.inv)"]
-  q --> sum["smem ssum[32]<br/>5-step tree sum"]
-  sum --> out["out u8<br/>40 bytes per block"]
-```
-
-`As a KGDAG`: the per-block max and sum reductions and the saturating store fit a `MapCore` kind with an `in` loader reading `src` and a `store` hook that quantizes. That would need a store hook that writes several values and the block header; the current `MapCore` store hook returns one value. So the kernel stays a standalone entry.
-
-```mermaid
-flowchart LR
-  subgraph AG["as a KGDAG: MapCore"]
-    in["in slot<br/>src loader"]
-    core["MapCore<br/>32-element block max + sum"]
-    st["store slot<br/>Q8_1 F32 block (d, s, 32 i8)"]
-    in --> core
-    core --> st
-  end
+  src["32 floats"] --> amax["largest absolute value"]
+  amax --> scale["scale d"]
+  scale --> q["32 rounded bytes"]
+  q --> sum["sum of the bytes, times d"]
+  scale --> out["block of 40 bytes"]
+  q --> out
+  sum --> out
 ```
 
 ## Inputs and outputs
 
-| Buffer | Type | Shape | Layout |
+| Buffer | Type | Shape | Content |
 |---|---|---|---|
-| `src` | float32 | `[num_elems]` | Row-major contiguous, `num_elems % 32 == 0`. |
-| `out` | uint8 | `(num_elems / 32) * 40` bytes | 40-byte blocks, each 8-byte aligned: `f32 d` at byte 0, `f32 s` at byte 4, 32 `i8` at byte 8. |
+| `src` (0) | float32 | `[num_elems]` | The values. `num_elems` must be a multiple of 32. |
+| `out` (1) | uint8 | `num_elems / 32 * 40` bytes | Blocks: `f32 d` at byte 0, `f32 s` at byte 4, 32 `i8` from byte 8. |
 
-`QsQ8_1F32QuantParams`: `num_elems` (u32, 4 bytes). `Q8_1F32QuantParams` in `packages/groups/formats/qs_formats_abi.zig` defines it and generates `kernels/qs_formats_abi.h`.
+The parameter (slot 2) is `QsQ8_1F32QuantParams` with one field, `num_elems`. `packages/groups/formats/qs_formats_abi.zig` defines it.
 
 ## Parts that can be swapped
 
-None. The single entry is listed in `QUANT_ENTRIES` in `packages/groups/formats/src/root.zig`.
+None. `QUANT_ENTRIES` in `packages/groups/formats/src/root.zig` lists the kernel.
 
 ## Dispatch
 
-- Grid: `launchGeometryQ8_1F32` in `packages/groups/formats/src/root.zig` returns `.threadgroups`, `grid_x = num_elems / 32`, `tg_x = 32`.
-- Threadgroup memory: `QS_SHARED(float, smax, 32)` and `QS_SHARED(float, ssum, 32)` (256 bytes total).
-- Preconditions: `launchGeometryQ8_1F32` calls `std.debug.assert(num_elems % 32 == 0)` (a run-time check in safe builds only). That `out` is at least 4-byte aligned is a comment in the kernel file; no code checks it.
-- Chips: no requirement. The unit `kg_formats_quant` declares `backends = metal,cuda,hip,rdna4_hsa`, `modes = precise`, `metal_std = metal3_2`.
-- Zig: the launch size is in `packages/groups/formats/src/root.zig`. No runtime dispatcher in `src/` launches it; the GPU test in `src/gpu_tests/kernels.zig` and the AMD HSA parity harness (`packages/groups/rdna_hsa_parity_main.zig`, `--kernel qs_fmt_quant_q8_1_f32`) run it.
+- Grid: `num_elems / 32` threadgroups of 32 threads, one per block. `launchGeometryQ8_1F32` in `packages/groups/formats/src/root.zig` returns these numbers.
+- Threadgroup memory: two arrays of 32 floats, 256 bytes.
+- The unit declares `metal`, `cuda`, `hip` and `rdna4_hsa`. `QUANT_SUPPORT_MATRIX` marks CUDA and AMD as `pending_hardware`.
 
 ## Exactness
 
-- Math mode: `precise` (the only declared mode for the unit).
-- The block math is owned by `packages/groups/common/include/qs_kernel.h`: `qs_q8_1_f32_sanitize_lane` (subnormal and non-finite lanes become `+0.0f` for Metal DAZ parity), `qs_q8_1_f32_compute_scale` (gives `d` and `inv`), `qs_round_rne_clamp_i8` (round to nearest even, clamp to int8), and `qs_q8_1_f32_compute_sum` for `s = clamp(d * sum(qs), -FLT_MAX, FLT_MAX)`.
-- The max tree and the integer sum tree are fixed 16/8/4/2/1 halving steps with a barrier each, so the result does not depend on wave size.
-- The file header states bit-exactness with `quickformats.quantizeQ8_1F32` across all FP32 bit patterns on Metal (FTZ/DAZ), CUDA, HIP and CPU, and with ROCm/plasm `pf_quant_q8_1` for blocks whose `amax` is within the stated normal range with no subnormal or non-finite lanes.
-
-## Tests
-
-- `gpu: quickgroup-formats Metal bit-exact parity on served shapes against quickformats CPU reference` in `src/gpu_tests/kernels.zig`. It asks for equal bytes, also for NaN, infinity, subnormal and very large inputs.
-- `gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)` in `src/gpu_tests/kernels.zig` (checks the precompiled entry for `qs_fmt_quant_q8_1_f32`).
-- `quickgroup-formats: support matrix, exact Metal attrs, and launch geometry invariants` in `packages/groups/formats/src/root.zig`.
-- `rdna_hsa_parity: qs_fmt_quant_q8_1_f32 green path, 1-byte mismatch failure, planted wrong kernel, and missing ROCr fails closed` in `packages/groups/rdna_hsa_parity_main.zig`.
-- `scripts/check-kernel-groups-aot.sh` compiles the unit for CUDA, RDNA and LLVM IR; `QUANT_SUPPORT_MATRIX` lists CUDA and RDNA as `.pending_hardware`.
+- Math mode: `precise`.
+- `d` is the largest absolute value divided by 127. Each byte is the value times 127, divided by the largest absolute value, and rounded to the nearest integer. When two are equally near, the even one is taken.
+- `s` is `d` times the sum of the 32 bytes, limited to the range of a float.
+- Subnormal numbers, infinities and NaN count as 0.
+- When the largest value is too small for a normal `d`, the whole block is 0.
+- The helper functions for this are in `packages/groups/common/include/qs_kernel.h` and start with `qs_q8_1_f32_`.
 
 ## Limits
 
-- `num_elems % 32 == 0` is a precondition (only the debug assert in `launchGeometryQ8_1F32` checks it). In the kernel, a trailing partial block is skipped by the run-time check `if (base + 32u > (qs_u64)p.num_elems) return;`.
-- `out` must be at least 4-byte aligned (a comment in the kernel file, not checked); the kernel writes `f32` header words through a `float*` cast.
-- No dispatcher under `src/ops.zig` or `src/ext/llm.zig` launches this kernel; the callers found are the GPU test in `src/gpu_tests/kernels.zig` and the HSA parity harness.
-- CUDA and RDNA status is `.pending_hardware` in `QUANT_SUPPORT_MATRIX`.
-- Only Q8_1 F32 is quantized here; no decode is in this file.
+- A last block with fewer than 32 values is skipped. `launchGeometryQ8_1F32` has an assertion against it, which only safe builds check.
+- `out` must be aligned to 4 bytes. No code checks this.
