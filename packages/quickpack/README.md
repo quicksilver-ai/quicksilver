@@ -125,7 +125,7 @@ qpk: done (2 package(s) installed, wrote quickpack.lock)
 
 `qpk approve` shows the command but does not ask. Read the `build:` line first. It is in the package's `quickpack.yaml`. For a `backend:` package, it is in your own `quickpack.yaml`.
 
-An approval covers these files, this command, the patches, the kind of computer and the variable `PATH`. If one of them changes, `qpk` needs a new approval. An approval is valid for all your projects on this computer.
+An approval covers these files, this command, the patches, the kind of computer and the variable `PATH`. If one of them changes, `qpk` needs a new approval. An approval is valid for all projects that use the same `~/.quickpack` folder, or the same `QUICKPACK_HOME`.
 
 ### Share a project
 

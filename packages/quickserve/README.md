@@ -60,7 +60,7 @@ The reply is one line. It is wrapped here, and `created` will differ:
 
 With `"stream": true`, the reply arrives as server-sent events and ends with `data: [DONE]`. Press Ctrl-C to stop the server.
 
-`--api-key` is optional. With it, each request except `GET /health` must send `Authorization: Bearer <key>`. Without it, `qsrv` accepts every request.
+`--api-key` is optional. With it, each request except `/health` must send `Authorization: Bearer <key>`. Without it, `qsrv` accepts every request.
 
 ### With a real model
 
