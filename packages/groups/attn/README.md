@@ -25,7 +25,7 @@ The BF16 dispatchers are in [src/bf16.zig](src/bf16.zig) and the INT8 dispatcher
 | `int8VprepD128` | [src/int8.zig](src/int8.zig) | Per-channel INT8 V-prep quantization (`D=128`). |
 | `flashInt8D128` | [src/int8.zig](src/int8.zig) | General Flash-INT8 attention (`D=128`, `BF16` or `FP16` output). |
 
-[src/graphs.zig](src/graphs.zig) defines the 26 KGDAG graphs (24 attention graphs plus the 2 relocated Qwen4 KV/QSA shims), composed from `.qkh.hpp` cores and hooks under [kernels/](kernels/). Three standalone Metal speed-exception kernels remain in [msl.zig](msl.zig) while tracked in #1590. [src/shared.zig](src/shared.zig) provides exact CPU references that the tests compare against.
+[src/graphs.zig](src/graphs.zig) defines the 26 KGDAG graphs (24 attention graphs plus 2 Qwen4 KV-append and QSA graphs), composed from `.qkh.hpp` cores and hooks under [kernels/](kernels/). Three hand-written Metal kernels stay outside the graphs because they are faster; [msl.zig](msl.zig) assembles them. [src/shared.zig](src/shared.zig) provides exact CPU references that the tests compare against.
 
 ## Errors and limits
 
@@ -39,3 +39,21 @@ The BF16 dispatchers are in [src/bf16.zig](src/bf16.zig) and the INT8 dispatcher
 Run `zig build quickgroup-attn-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the GPU kernels (with NAX kernels exercised on NAX-capable hardware).
 
 It depends on [fusion](../fusion/README.md), [common](../common/README.md), and the Quicksilver runtime (`attn -> fusion -> common`, acyclic). [NOTICE](NOTICE) names the upstream projects that adapted kernels come from.
+
+## Kernel pages
+
+- [attn_dense_nax_bf16](kernels/bf16/attn_dense_nax_bf16.md): hand-written dense BF16 NAX SDPA shapes.
+- [attn_dense_nax_bf16_core](kernels/bf16/attn_dense_nax_bf16_core.md): dense BF16 NAX SDPA graphs.
+- [attn_lane_bf16](kernels/bf16/attn_lane_bf16.md): hand-written lane attention partial pass.
+- [attn_lane_bf16_core](kernels/bf16/attn_lane_bf16_core.md): lane attention tail graph for token trees.
+- [attn_qkv_packed_bf16_core](kernels/bf16/attn_qkv_packed_bf16_core.md): attention over 4-bit and 8-bit packed KV pages.
+- [attn_sparse_block_batch_bf16_core](kernels/bf16/attn_sparse_block_batch_bf16_core.md): batched sparse and dense block attention.
+- [attn_dense_nax_256q8_core](kernels/int8/attn_dense_nax_256q8_core.md): dense NAX SDPA with INT8 Q and K.
+- [attn_flash_int8_d128_core](kernels/int8/attn_flash_int8_d128_core.md): Flash-INT8 attention at D=128.
+- [attn_int8_quant_core](kernels/int8/attn_int8_quant_core.md): per-block INT8 activation quantization.
+- [attn_int8_vprep_core](kernels/int8/attn_int8_vprep_core.md): per-channel INT8 V preparation.
+- [attn_merge_core](kernels/shared/attn_merge_core.md): online-softmax merges of split-KV partials.
+- [attn_score_hooks](kernels/shared/attn_score_hooks.md): causal, window and tree-path score hooks.
+- [attn_tiles](kernels/shared/attn_tiles.md): NAX tile types and tile prologues.
+- [pr2_kv_append_core](kernels/shared/pr2_kv_append_core.md): append new K and V rows to the cache.
+- [pr3b_qsa_tail_commit_core](kernels/shared/pr3b_qsa_tail_commit_core.md): commit QSA tail rows in a batch.
