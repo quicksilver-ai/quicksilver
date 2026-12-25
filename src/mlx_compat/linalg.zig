@@ -2165,6 +2165,41 @@ pub fn cpuErfinvF64Slice(dst: []f64, src: []const f64) void {
     }
 }
 
+/// Exact Stock MLX CPU `astype(erfinv(src_f32), float64)`: Norbert Juffa float32 FMA polynomial
+/// using 8-wide Apple libSystem `_simd_log_f4` chunks (`max_size<float> == 8`) and scalar `logf`
+/// tail, matching Stock `random::normal` CPU 0-ULP without touching Metal GPU `erfinv`.
+pub fn cpuErfinvF32ToF64Slice(dst: []f64, src: []const f32) void {
+    @setFloatMode(.strict);
+    var i: usize = 0;
+    if (comptime builtin.os.tag == .macos) {
+        while (i + 8 <= src.len) : (i += 8) {
+            inline for (0..2) |half| {
+                const base = i + half * 4;
+                const a0 = src[base];
+                const a1 = src[base + 1];
+                const a2 = src[base + 2];
+                const a3 = src[base + 3];
+                const u: @Vector(4, f32) = .{
+                    @mulAdd(f32, a0, 0.0 - a0, 1.0),
+                    @mulAdd(f32, a1, 0.0 - a1, 1.0),
+                    @mulAdd(f32, a2, 0.0 - a2, 1.0),
+                    @mulAdd(f32, a3, 0.0 - a3, 1.0),
+                };
+                const t = host_libm.simdLogF4(u);
+                dst[base] = erfinvJuffaPoly(a0, if (std.math.isNan(t[0])) std.math.nan(f32) else t[0]);
+                dst[base + 1] = erfinvJuffaPoly(a1, if (std.math.isNan(t[1])) std.math.nan(f32) else t[1]);
+                dst[base + 2] = erfinvJuffaPoly(a2, if (std.math.isNan(t[2])) std.math.nan(f32) else t[2]);
+                dst[base + 3] = erfinvJuffaPoly(a3, if (std.math.isNan(t[3])) std.math.nan(f32) else t[3]);
+            }
+        }
+    }
+    while (i < src.len) : (i += 1) {
+        const a = src[i];
+        const u: f32 = @mulAdd(f32, a, 0.0 - a, 1.0);
+        dst[i] = erfinvJuffaPoly(a, cLog(f32, u));
+    }
+}
+
 /// Apply Stock MLX CPU `simd::log` (`max_size<float>=8` via two `_simd_log_f4`,
 /// `max_size<double>=4` via two `_simd_log_d2`, scalar `logf`/`log` tail) on `src` into `dst`.
 pub fn cpuLogSlice(comptime T: type, dst: []T, src: []const T) void {
@@ -3230,6 +3265,101 @@ inline fn searchSortedLessF64(a: f64, b: f64) bool {
     return a < b;
 }
 
+fn cpuSinCosF32Cephes(x_in: f32) host_libm.SincosF32 {
+    @setFloatMode(.strict);
+    var sign_sin = x_in < 0.0;
+    var x = @abs(x_in);
+    const y_raw = x * 1.27323954473516;
+    var emm2: u32 = @intFromFloat(y_raw);
+    emm2 = (emm2 +% 1) & ~@as(u32, 1);
+    const y: f32 = @floatFromInt(emm2);
+    const poly_mask = (emm2 & 2) != 0;
+    x = @mulAdd(f32, y, -0.78515625, x);
+    x = @mulAdd(f32, y, -2.4187564849853515625e-4, x);
+    x = @mulAdd(f32, y, -3.77489497744594108e-8, x);
+    sign_sin = sign_sin != ((emm2 & 4) != 0);
+    const sign_cos = ((emm2 -% 2) & 4) != 0;
+    const z = x * x;
+    var y1 = @mulAdd(f32, z, 2.443315711809948e-5, -1.388731625493765e-3);
+    var y2 = @mulAdd(f32, z, -1.9515295891e-4, 8.3321608736e-3);
+    y1 = @mulAdd(f32, y1, z, 4.166664568298827e-2);
+    y2 = @mulAdd(f32, y2, z, -1.6666654611e-1);
+    y1 = y1 * z;
+    y2 = y2 * z;
+    y1 = y1 * z;
+    y2 = @mulAdd(f32, x, y2, x);
+    y1 = @mulAdd(f32, z, -0.5, y1);
+    y1 = y1 + 1.0;
+    const ys = if (poly_mask) y1 else y2;
+    const yc = if (poly_mask) y2 else y1;
+    return .{
+        .s = if (sign_sin) -ys else ys,
+        .c = if (sign_cos) yc else -yc,
+    };
+}
+
+pub fn cpuSinCosF32Scalar(x_in: f32) host_libm.SincosF32 {
+    @setFloatMode(.strict);
+    // Exact Stock MLX CPU `simd::sincos_checked` (`mlx/backend/cpu/simd/math.h:88-165`).
+    if (@abs(x_in) > 8388608.0) {
+        return .{ .s = host_libm.sinF32(x_in), .c = host_libm.cosF32(x_in) };
+    }
+    return cpuSinCosF32Cephes(x_in);
+}
+
+/// Stock MLX CPU `unary_op` `sin`/`cos` over a contiguous `f32` slice (`mlx/backend/cpu/unary.h:26`
+/// + `simd/math.h:161`): processes 8-wide chunks where ANY lane with `|x| > 8388608.0` sends ALL 8
+/// lanes in that chunk through scalar `sinf`/`cosf`, and processes the `< 8` tail per-element.
+pub fn cpuSinCosF32Slice(sins: []f32, coss: []f32, thetas: []const f32) void {
+    @setFloatMode(.strict);
+    std.debug.assert(sins.len == thetas.len and coss.len == thetas.len);
+    var i: usize = 0;
+    while (i + 8 <= thetas.len) : (i += 8) {
+        var any_large = false;
+        for (0..8) |k| {
+            if (@abs(thetas[i + k]) > 8388608.0) {
+                any_large = true;
+                break;
+            }
+        }
+        if (any_large) {
+            for (0..8) |k| {
+                sins[i + k] = host_libm.sinF32(thetas[i + k]);
+                coss[i + k] = host_libm.cosF32(thetas[i + k]);
+            }
+        } else {
+            for (0..8) |k| {
+                const sc = cpuSinCosF32Cephes(thetas[i + k]);
+                sins[i + k] = sc.s;
+                coss[i + k] = sc.c;
+            }
+        }
+    }
+    while (i < thetas.len) : (i += 1) {
+        const sc = cpuSinCosF32Scalar(thetas[i]);
+        sins[i] = sc.s;
+        coss[i] = sc.c;
+    }
+}
+
+/// Stock MLX CPU `unary_op` `rsqrt` over a contiguous `f32` slice (`mlx/backend/cpu/unary.h:26`
+/// + `accelerate_simd.h:126`): 8-wide chunks go through Apple `simd_precise_rsqrt` (two 4-wide
+/// vectors) and the `< 8` tail uses scalar `1.0f / sqrtf(x)`.
+pub fn cpuRsqrtF32Slice(dst: []f32, src: []const f32) void {
+    @setFloatMode(.strict);
+    std.debug.assert(dst.len == src.len);
+    var i: usize = 0;
+    while (i + 8 <= src.len) : (i += 8) {
+        const r0 = host_libm.simdPreciseRsqrtF4(.{ src[i + 0], src[i + 1], src[i + 2], src[i + 3] });
+        const r1 = host_libm.simdPreciseRsqrtF4(.{ src[i + 4], src[i + 5], src[i + 6], src[i + 7] });
+        inline for (0..4) |k| dst[i + k] = r0[k];
+        inline for (0..4) |k| dst[i + 4 + k] = r1[k];
+    }
+    while (i < src.len) : (i += 1) {
+        dst[i] = 1.0 / @sqrt(src[i]);
+    }
+}
+
 /// Stock MLX `SearchSorted::eval_cpu` for `float64` over `HostView` inputs.
 pub fn evalSearchSortedF64Cpu(seq: HostView, vals: HostView, dst: HostView, right: bool) void {
     const seq_len: usize = @intCast(seq.shape[0]);
@@ -3275,5 +3405,107 @@ pub fn evalSearchSortedC64Cpu(seq: HostView, vals: HostView, dst: HostView, righ
             if (go_right) lo = mid + 1 else hi = mid;
         }
         dst.set(u32, i, @intCast(lo));
+    }
+}
+
+/// Stock MLX CPU `Scatter` reduction rule for `float64` (strict ternary matching `cpu/indexing.cpp`:
+/// on ties or NaN in `dst`, `dst > val` / `dst < val` is false so `val` wins).
+pub inline fn applyF64ScatterOp(op: CpuScatterOp, dst: *f64, val: f64) void {
+    @setFloatMode(.strict);
+    switch (op) {
+        .none => dst.* = val,
+        .sum => dst.* += val,
+        .prod => dst.* *= val,
+        .max => dst.* = if (dst.* > val) dst.* else val,
+        .min => dst.* = if (dst.* < val) dst.* else val,
+    }
+}
+
+/// Stock MLX CPU `SliceUpdate` reduction rule for `float64` (`cpu/indexing.cpp:740-748`,
+/// `detail::Maximum` / `detail::Minimum` in `cpu/simd/base_simd.h:291-315`): unlike `Scatter`,
+/// `SliceUpdate` preserves `NaN` in `dst` (`if (isnan(dst)) return dst; return (dst > val) ? dst : val;`).
+pub inline fn applyF64SliceUpdateOp(op: CpuScatterOp, dst: *f64, val: f64) void {
+    @setFloatMode(.strict);
+    switch (op) {
+        .none => dst.* = val,
+        .sum => dst.* += val,
+        .prod => dst.* *= val,
+        .max => dst.* = if (std.math.isNan(dst.*) or dst.* > val) dst.* else val,
+        .min => dst.* = if (std.math.isNan(dst.*) or dst.* < val) dst.* else val,
+    }
+}
+
+pub fn evalScatterHostF64Cpu(
+    upd: HostView,
+    indices: []const CpuIndexView,
+    axes: []const i32,
+    out: HostView,
+    idx_ndim: usize,
+    op: CpuScatterOp,
+) void {
+    const out_nd = out.ndim;
+    const upd_nd = upd.ndim;
+    var ind_size: usize = 1;
+    for (0..idx_ndim) |d| ind_size *= @intCast(upd.shape[d]);
+    var upd_slice_size: usize = 1;
+    var slice_shape: [MAX_DIMS]i64 = @splat(0);
+    for (0..out_nd) |d| {
+        slice_shape[d] = upd.shape[idx_ndim + d];
+        upd_slice_size *= @intCast(slice_shape[d]);
+    }
+    var upd_coords: [MAX_DIMS]i64 = @splat(0);
+    var out_coords: [MAX_DIMS]i64 = @splat(0);
+    var slice_coords: [MAX_DIMS]i64 = @splat(0);
+
+    for (0..ind_size) |i| {
+        var origin: [MAX_DIMS]i64 = @splat(0);
+        for (indices, 0..) |iv, k| {
+            const ax: usize = @intCast(axes[k]);
+            const raw = readIndexPtr(iv.dtype, iv.view.bytes(i));
+            origin[ax] = clampAxisIdx(raw, out.shape[ax], slice_shape[ax]);
+        }
+        var rem_i = i;
+        var kd = idx_ndim;
+        while (kd > 0) {
+            kd -= 1;
+            const dim: usize = @intCast(upd.shape[kd]);
+            upd_coords[kd] = @intCast(rem_i % dim);
+            rem_i /= dim;
+        }
+        for (0..upd_slice_size) |j| {
+            var rem = j;
+            var d = out_nd;
+            while (d > 0) {
+                d -= 1;
+                const dim: usize = @intCast(slice_shape[d]);
+                slice_coords[d] = @intCast(rem % dim);
+                rem /= dim;
+                out_coords[d] = origin[d] + slice_coords[d];
+                upd_coords[idx_ndim + d] = slice_coords[d];
+            }
+            const dst_ptr: *f64 = @ptrCast(@alignCast(out.bytesAt(out_coords[0..out_nd])));
+            applyF64ScatterOp(op, dst_ptr, upd.getAt(f64, upd_coords[0..upd_nd]));
+        }
+    }
+}
+
+pub fn evalScatterAxisHostF64Cpu(
+    upd: HostView,
+    idx_view: CpuIndexView,
+    out: HostView,
+    axis: usize,
+    upd_elems: usize,
+    op: CpuScatterOp,
+) void {
+    const nd = out.ndim;
+    const ax_size = out.shape[axis];
+    var coords: [MAX_DIMS]i64 = @splat(0);
+    for (0..upd_elems) |linear| {
+        idx_view.view.coordsOf(linear, coords[0..nd]);
+        const val = upd.getAt(f64, coords[0..nd]);
+        const raw = readIndexPtr(idx_view.dtype, idx_view.view.bytes(linear));
+        coords[axis] = clampAxisIdx(raw, ax_size, 1);
+        const dst_ptr: *f64 = @ptrCast(@alignCast(out.bytesAt(coords[0..nd])));
+        applyF64ScatterOp(op, dst_ptr, val);
     }
 }
