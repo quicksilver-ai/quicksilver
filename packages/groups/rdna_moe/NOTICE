@@ -3,9 +3,12 @@ Copyright 2026 Quicksilver Contributors
 Licensed under the Apache License, Version 2.0 (see repository LICENSE).
 
 This package includes AMDGPU LLVM assembly kernel sources generated from
-ROCm/plasm's `pfgen.py` (for gfx1151, and via `gfx12_asm.py` for gfx1201).
-Every file is tracked in `PROVENANCE.tsv` with its upstream repository,
-40-hex commit SHA, upstream path, license, and local file SHA-256 digest.
+ROCm/plasm's `pfgen.py` (modified from upstream for gfx1151 to add explicit
+`.amdhsa_ieee_mode 0`, `.amdhsa_dx10_clamp 0`, and
+`.amdhsa_float_denorm_mode_{32,16_64} 3` matching Quicksilver's precise FP
+contract, and generated via `gfx12_asm.py` for gfx1201). Every file is
+tracked in `PROVENANCE.tsv` with its upstream repository, 40-hex commit SHA,
+upstream path, license, and local file SHA-256 digest.
 
 --------------------------------------------------------------------------------
 ROCm/plasm (https://github.com/ROCm/plasm)

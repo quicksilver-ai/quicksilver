@@ -1,6 +1,9 @@
 # Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
 # Generated deterministically from pinned ROCm/plasm `arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py`
 # (`python3 pfgen.py --arch gfx1151 <out> 512` and `python3 pfgen.py --arch gfx1201 <out> 512` using `gfx12_asm.py`).
+# gfx1151 files are modified from upstream pfgen.py output (added explicit `.amdhsa_ieee_mode 0`,
+# `.amdhsa_dx10_clamp 0`, `.amdhsa_float_denorm_mode_32 3`, `.amdhsa_float_denorm_mode_16_64 3`
+# to match Quicksilver's `GFX1151_SPEC` precise FP contract).
 local_path	source_repo	commit_sha	source_path	license	sha256
 kernels/gfx1151/pf_gemm_moe_combine.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	f3616b52be84aa3990645938bbe18d9655a5d3e883577a349d6f73ca7dbfad49
 kernels/gfx1201/pf_gemm_moe_combine.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py	MIT	3e36f57c04f2030ab8350a7904a3f6c96b018c7a9404afe99029bdffca399d52
