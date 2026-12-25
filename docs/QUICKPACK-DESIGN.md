@@ -109,25 +109,42 @@ qpk flushes files and parent directories at each step. It writes `quickpack.yaml
 
 ## User installs and commands
 
-**Ships.** qpk installs for the user when the current directory has no `quickpack.yaml`. It then uses the user-global project under `$QUICKPACK_HOME/global/`, as `-g` does (`enterGlobalProjectIfRequested` in [main.zig](../packages/quickpack/src/main.zig)). qpk checks only the current directory, not its parents. These commands do this:
+This section owns the rules for user installs, short names, package commands, shell start files and the Zig check. Other pages link here.
+
+### When qpk installs for your user
+
+**Ships.** A user install is an install into the user-global project under `$QUICKPACK_HOME/global/`. It happens with `-g`, or without `-g` when the current directory has no `quickpack.yaml` (`enterGlobalProjectIfRequested` in [main.zig](../packages/quickpack/src/main.zig)). qpk looks only in the current directory, not in its parents. If you run qpk in a subfolder of a project, qpk installs for your user, not into the project. qpk makes a user install without `-g` for these commands:
 
 - `qpk add`.
 - `qpk install <name or spec>`, but not with `--frozen`, `--offline` or `--weight`.
 - `qpk remove <name>` and `qpk uninstall <name>`, but not with `--weight`.
 
-qpk creates the user-global manifest when `add` or `install` needs it. It prints `qpk: no project here: installed for your user` (or `added` or `removed`). `--local` on `add` or `install` turns this off, so outside a project the command fails with `ManifestNotFound`.
+With `--frozen`, `--offline` or `--weight`, qpk needs a project, and outside one it fails with `ManifestNotFound`. Inside a project, pass `-g` to remove a user package. `--local` on `add` or `install` also turns off the user install, so outside a project these commands fail with `ManifestNotFound`. `remove` and `uninstall` have no `--local` flag.
 
-A short name is a fixed name for a first-party package. `qsrv` and `quickserve` name `packages/quickserve`, and `quickdevice` names `packages/quickdevice` ([short_names.zig](../packages/quickpack/src/short_names.zig)). A short name expands to this repository at the commit that the running `qpk` was built from. qpk uses a short name only when the manifest has no dependency with that name.
+qpk creates the user-global manifest for `add`, and for `install` when an argument is a spec or a short name. For any other name, `install` lists the short names and fails with `UnknownDependency`. A user install prints `qpk: no project here: installed for your user`. `add --no-install` prints `added` instead, and `remove` and `uninstall` print `removed`.
 
-A package can declare commands in the root `bin:` map of its `quickpack.yaml`. The map gives each command name a path relative to the package ([QUICKPACK-AUTHORING.md](QUICKPACK-AUTHORING.md#commands-bin)). After a user install, qpk links each command of an installed dependency into the command folder. A project install never links commands. The command folder is `QPK_INSTALL_DIR`, which must be an absolute path, or `$HOME/.local/bin` ([home_env.zig](../packages/quickpack/src/home_env.zig)). Each link is a symlink into the user-global project's `.quickpack/`. The ledger `$QUICKPACK_HOME/global/.qpk-bin-links.tsv` records which package owns each command. qpk refuses with `ForeignCommandExists`, before it changes anything, if the name already belongs to one of these:
+### Short names
+
+**Ships.** A short name replaces the full spec of a first-party package ([short_names.zig](../packages/quickpack/src/short_names.zig)). `qsrv` and `quickserve` stand for `packages/quickserve`, and `quickdevice` stands for `packages/quickdevice`. qpk expands a short name to `github:quicksilver-ai/quicksilver//<subdir>@<commit>`. The commit is the one that the running `qpk` was built from, or `main` when qpk was built outside a Git checkout. `qpk add` always expands a short name. `qpk install` expands it only when the manifest has no dependency with that name. `qpk remove` looks for the name as given first, so `qpk remove qsrv` removes `quickserve` unless a dependency is named `qsrv`.
+
+### Package commands (`bin:`)
+
+**Ships.** A package can declare commands in the root `bin:` map of its `quickpack.yaml` ([QUICKPACK-AUTHORING.md](QUICKPACK-AUTHORING.md#commands-bin)). No first-party package declares `bin:` today, so `qpk install qsrv` links no command.
+
+After a user install, qpk links the commands of each package that you name. With no names, it links the commands of every direct dependency of the user-global manifest. It does not link the commands of a dependency's own dependencies. A project install never links commands.
+
+The command folder is `$HOME/.local/bin`. To use another folder, set `QPK_INSTALL_DIR` to an absolute path ([home_env.zig](../packages/quickpack/src/home_env.zig)). Each command is a symlink into `$QUICKPACK_HOME/global/.quickpack/`. The ledger `$QUICKPACK_HOME/global/.qpk-bin-links.tsv` records which package owns each command. qpk checks every command name before it creates any link. It stops with `ForeignCommandExists` if a name already belongs to one of these:
 
 - another package;
-- a file or folder that is not a qpk link;
-- a link that points outside the store, or a store link that the ledger does not record.
+- a file or folder that is not a symlink;
+- a symlink that points outside `$QUICKPACK_HOME/global/.quickpack/`;
+- a symlink into that folder that the ledger does not record for this package.
 
 `qpk remove` and `qpk uninstall` delete only the links that the ledger records for the package ([bin_links.zig](../packages/quickpack/src/bin_links.zig)).
 
-A user install can edit a shell start file, as `install-qpk.sh` does. After an install links at least one command, qpk writes `env` and `env.fish` into the command folder if they do not exist. When the command folder is not on `PATH`, qpk then adds one line to the start file of the shell that `$SHELL` names, if the line is not there yet:
+### PATH and shell start files
+
+**Ships.** A user install can edit a shell start file, as `install-qpk.sh` does. After an install links at least one command, qpk writes `env` and `env.fish` into the command folder if they do not exist. When the command folder is not on `PATH`, qpk adds one line to the start file of the shell that `$SHELL` names. It does not add the line twice.
 
 | Shell | File | Line |
 |---|---|---|
@@ -136,17 +153,22 @@ A user install can edit a shell start file, as `install-qpk.sh` does. After an i
 | fish | `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d/qpk.fish` | `source "$HOME/.local/bin/env.fish"` |
 | other | `~/.profile` | `. "$HOME/.local/bin/env"` |
 
-With a custom `QPK_INSTALL_DIR`, the line names that folder. qpk skips a read-only start file and prints the line to add. `--no-modify-path` on `add` or `install`, or `QPK_NO_MODIFY_PATH` set to any value other than `0`, `false` or `no`, stops the start-file edits. qpk then still writes the `env` files and prints the command that puts the folder on `PATH` in the current shell.
+With a custom `QPK_INSTALL_DIR`, the line names that folder. qpk skips an existing start file that has no write permission, and prints the line to add. To stop the start-file edits, pass `--no-modify-path` to `add` or `install`. You can also set `QPK_NO_MODIFY_PATH` to any non-empty value except `0`, `false` or `no`, in any case. qpk then still writes the `env` files and prints the command that puts the folder on `PATH` in the current shell.
 
-Before any download, qpk checks that the build will find Zig 0.17.1, the `minimum_zig_version` of `packages/quickpack/build.zig.zon` ([zig_preflight.zig](../packages/quickpack/src/zig_preflight.zig)). `qpk install` runs the check when it will run builds and a requested package needs Zig: a short name, a `backend:` spec, or a dependency whose `build:` runs `zig`. `qpk add` runs it for a short name, a `backend:` spec or a Zig `--build`, unless `--no-install` is set, even though `add` builds nothing. qpk looks for `zig` on `PATH` and then in the command folder. A missing or different Zig stops the command with `ZigToolchainMissing` or `ZigVersionMismatch` and prints how to install Zig. When qpk finds Zig only in the command folder, it puts that folder first on the build `PATH`.
+### Zig check
 
-`qpk --version` prints the version and the commit that `qpk` was built from, or `main` when qpk was built outside a Git checkout (`cmdVersion` in [main.zig](../packages/quickpack/src/main.zig)).
+**Ships.** qpk needs exactly Zig 0.17.1, the `minimum_zig_version` of `packages/quickpack/build.zig.zon` ([zig_preflight.zig](../packages/quickpack/src/zig_preflight.zig)). A newer Zig also fails. qpk runs the check before any download in these cases:
+
+- `qpk install`, when it will run builds (not `--no-build` or `--weight`). It checks the named packages, or every dependency for the endpoint when you name none. A package needs Zig when it is a short name, a `backend:` spec, a first-party package in a short name's folder, or a dependency whose `build:` in your `quickpack.yaml` runs `zig`.
+- `qpk add` with a short name, a `backend:` spec or a Zig `--build`, so that the next `qpk install` can build the package. `--no-install` skips the check.
+
+qpk does not check a third-party package that declares its Zig build only in its own `quickpack.yaml`. That build fails later if Zig is missing. qpk looks for `zig` on `PATH` and then in the command folder. A missing or different Zig stops the command with `ZigToolchainMissing` or `ZigVersionMismatch`, and qpk prints how to install Zig. When qpk finds Zig only in the command folder, it puts that folder first on the build `PATH`.
 
 **Proposed.** No change.
 
 ## Distribution
 
-**Ships.** The [release workflow](../.github/workflows/release-qpk.yml) publishes `qpk-v*` archives with a signed `SHA256SUMS`. `scripts/install-qpk.sh` verifies the signature and each archive digest before extraction. It installs `qpk` and `quickdevice` as a pair, and switches both at once through `.qpk-generations/current`. [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#support-matrix) owns the targets, the key checks and the installer options.
+**Ships.** `qpk --version` prints the version and the commit that `qpk` was built from, or `main` when qpk was built outside a Git checkout (`cmdVersion` in [main.zig](../packages/quickpack/src/main.zig)). The [release workflow](../.github/workflows/release-qpk.yml) publishes `qpk-v*` archives with a signed `SHA256SUMS`. `scripts/install-qpk.sh` verifies the signature and each archive digest before extraction. It installs `qpk` and `quickdevice` as a pair, and switches both at once through `.qpk-generations/current`. [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#support-matrix) owns the targets, the key checks and the installer options.
 
 **Proposed.** Keep Quicksilver library versions independent of CLI upgrades via standard `libs:` declarations in `quickpack.yaml`.
 

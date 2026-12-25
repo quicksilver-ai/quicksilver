@@ -92,7 +92,7 @@ For `--offline` or `--frozen` replay, repeat the same `--endpoint`. If you insta
 
 ## QuickMetal installation
 
-`qpk add backend:metal` adds the Metal backend package. It first checks for Zig 0.17.1, which the build needs. `qpk install --endpoint metal` builds and installs the plugin `libquickmetal.dylib`. The [QuickMetal README](../packages/backends/quickmetal/README.md) gives the commands, how `qpk` selects the revision, which files it stages, and the tests.
+`qpk add backend:metal` adds the Metal backend package. Unless you pass `--no-install`, it first checks for Zig 0.17.1, which the build needs. `qpk install --endpoint metal` builds and installs the plugin `libquickmetal.dylib`. The [QuickMetal README](../packages/backends/quickmetal/README.md) gives the commands, how `qpk` selects the revision, which files it stages, and the tests.
 
 ## Terms
 

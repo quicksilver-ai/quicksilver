@@ -131,11 +131,13 @@ bin:
   mytool: zig-out/bin/mytool
 ```
 
-- A command name has 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`. It must not start with `-` or contain `..` (`isSafeName` in `packages/quickpack/src/manifest.zig`).
+- A command name has 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`. It must not be `.`, start with `-`, contain `..`, or be a Git metadata name such as `.git` or `git~1` (`isSafeName` in `packages/quickpack/src/manifest.zig`).
 - A path must not be empty, start with `/` or `-`, or contain `\`, control characters, or empty, `.` or `..` parts (`isSafeRelPath`).
+- qpk refuses a bad name or path, or a repeated name, with `InvalidManifest` when it reads the manifest.
+- Do not name a command `env` or `env.fish`. qpk writes its own `PATH` files with these names into the same folder.
 - The target must exist after the build, be a regular file and be executable. Otherwise the install stops with `BinTargetNotFound`, `BinTargetNotRegular` or `BinTargetNotExecutable` (`packages/quickpack/src/bin_links.zig`).
 
-qpk links the commands only when a user installs the package outside a project, or with `-g`. A project install, `--no-build` and `--weight` link nothing. qpk ignores the `bin:` map of the root project. [User installs and commands](QUICKPACK-DESIGN.md#user-installs-and-commands) describes where the links go, the name clashes that qpk refuses and the shell start files that it can edit.
+qpk links the commands only for a [user install](QUICKPACK-DESIGN.md#when-qpk-installs-for-your-user), and only for a package that the user names or that the user-global manifest lists directly. A project install, `--no-build` and `--weight` link nothing. qpk ignores the `bin:` map of the root project. For the example above, the user gets the symlink `~/.local/bin/mytool`, which points to `zig-out/bin/mytool` in the installed copy of the package under `$QUICKPACK_HOME/global/.quickpack/`. The first package that links a name keeps it. [Package commands](QUICKPACK-DESIGN.md#package-commands-bin) describes the name clashes that qpk refuses, and [PATH and shell start files](QUICKPACK-DESIGN.md#path-and-shell-start-files) the start files that it can edit.
 
 ---
 
