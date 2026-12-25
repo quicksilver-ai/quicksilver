@@ -184,7 +184,8 @@ pub fn gdnNormGateQ8Ref(
                     blk_y[lane] = out_in[out_base + idx] * inv_rms * ssm_norm[idx] * sigmoidF32(z_in[z_base + idx]);
                 }
                 const boff = q8_head_base + c * 40;
-                qf.quantizeQ8_1F32(&blk_y, out_q8[boff .. boff + 40]) catch return Error.InvalidShape;
+                const blk = qf.quantizeQ8_1F32(&blk_y);
+                @memcpy(out_q8[boff .. boff + 40], std.mem.asBytes(&blk));
             }
         }
     }
@@ -301,7 +302,10 @@ pub fn hcCombNormQ8Ref(
                 out_xn[stream_base + col] = (res_hc[stream_base + col] * next_norm_w[norm_base + col]) * inv_rms;
             }
             const q8_stream_base = tgid * 64 * 40;
-            qf.quantizeQ8_1F32(out_xn[stream_base .. stream_base + 2048], out_xn_q8[q8_stream_base .. q8_stream_base + 64 * 40]) catch return Error.InvalidShape;
+            for (0..64) |bi| {
+                const blk = qf.quantizeQ8_1F32(out_xn[stream_base + bi * 32 ..][0..32]);
+                @memcpy(out_xn_q8[q8_stream_base + bi * 40 ..][0..40], std.mem.asBytes(&blk));
+            }
         }
     }
 }
@@ -322,7 +326,7 @@ test "rdna_decode_ops: portable source embeds cleanly, matches manifest, and exp
     }
 
     try std.testing.expectEqual(
-        common_header.backends_tsv.MathModeMask.PRECISE,
+        common_header.backends_tsv.UnitMathMode.precise,
         try common_header.backends_tsv.lookupMathMode(standalone_msl.BACKENDS_MANIFEST, "kernels/qs_fusion_rdna_decode_ops.qk.hpp"),
     );
 }
@@ -374,7 +378,11 @@ test "rdna_decode_ops: gdnNormGateQ8Ref matches independent f64 math and Q8_1 de
 
             const q8_base = tok * q8_stride + hv * 4 * 40;
             var dq: [128]f32 = undefined;
-            try qf.dequantizeQ8_1F32(out_q8[q8_base .. q8_base + 160], &dq);
+            for (0..4) |bi| {
+                var blk: qf.Q8_1F32Block = undefined;
+                @memcpy(std.mem.asBytes(&blk), out_q8[q8_base + bi * 40 ..][0..40]);
+                qf.dequantizeQ8_1F32(blk, dq[bi * 32 ..][0..32]);
+            }
             for (0..128) |j| {
                 const want = @as(f64, out_in[ob + j]) * inv_rms64 * @as(f64, ssm_norm[j]) / (1.0 + @exp(-@as(f64, z_in[zb + j])));
                 try std.testing.expect(@abs(@as(f64, dq[j]) - want) < 0.05);
@@ -506,7 +514,11 @@ test "rdna_decode_ops: hcCombNormQ8Ref with and without shared expert matches di
                 const inv_rms64 = 1.0 / @sqrt(sq64 / @as(f64, D) + 1e-6);
                 const q8_sb = tgid * 64 * 40;
                 var dq: [D]f32 = undefined;
-                try qf.dequantizeQ8_1F32(out_xn_q8[q8_sb .. q8_sb + 64 * 40], &dq);
+                for (0..64) |bi| {
+                    var blk: qf.Q8_1F32Block = undefined;
+                    @memcpy(std.mem.asBytes(&blk), out_xn_q8[q8_sb + bi * 40 ..][0..40]);
+                    qf.dequantizeQ8_1F32(blk, dq[bi * 32 ..][0..32]);
+                }
                 for (0..D) |col| {
                     const want_xn = @as(f64, res_hc[sb + col]) * @as(f64, norm_w[c * D + col]) * inv_rms64;
                     try std.testing.expect(@abs(@as(f64, out_xn[sb + col]) - want_xn) < 1e-5);
