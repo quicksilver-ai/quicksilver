@@ -1525,6 +1525,14 @@ test "gpu: #1351 a kernel that writes into its inputs is refused in a compiled f
 
 var g_captured: Array = .{};
 
+var g_was_called: bool = false;
+
+fn notesCall(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    g_was_called = true;
+    var c: Calc = .{};
+    return c.give(res, &.{c.add(c.arg(in, 0), c.num(1))});
+}
+
 fn usesCaptured(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
     var c: Calc = .{};
     return c.give(res, &.{c.add(c.arg(in, 0), g_captured)});
@@ -1561,6 +1569,155 @@ test "gpu: #1351 a compiled function must not capture what was made from its arg
     defer g.deinit();
     _ = try p.apply(g.compiled, &.{x}, &got);
     try sameArray(&p, c.add(x, g_captured), got[0]);
+}
+
+/// Two calls that differ only in which optional array is missing.
+fn weightOrBias(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const x = c.arg(in, 0);
+    const p = c.arg(in, 1);
+    const none: Array = .{ .ctx = null };
+    return c.give(res, &.{c.add(c.do("mlx_fast_layer_norm", .{ x, p, none, 1e-5 }), c.do("mlx_fast_layer_norm", .{ x, none, p, 1e-5 }))});
+}
+
+/// Its constant part is a group of its own. The function puts the end of it aside.
+var g_put_aside: Array = .{};
+fn putsAside(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const k = c.do("mlx_negative", .{c.do("mlx_abs", .{c.add(g_captured, g_captured)})});
+    c.failed = c.failed or m.mlx_array_set(&g_put_aside, k) != 0;
+    return c.give(res, &.{c.mul(c.do("mlx_abs", .{c.arg(in, 0)}), k)});
+}
+
+/// `x + 2`. The captured array goes into a sum that no result reads.
+fn dropsCaptured(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const x = c.arg(in, 0);
+    _ = c.add(x, g_captured);
+    return c.give(res, &.{c.add(x, c.num(2))});
+}
+
+/// `(x + 2) + captured`.
+fn addsTwoAndCaptured(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    return c.give(res, &.{c.add(c.add(c.arg(in, 0), c.num(2)), g_captured)});
+}
+
+/// 20 arrays that broadcast together, and their sum.
+fn broadcastsMany(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    var all: [20]Array = undefined;
+    for (&all, 0..) |*x, i| x.* = if (i % 2 == 0) c.arg(in, 0) else c.arg(in, 1);
+    const vec = m.mlx_vector_array_new_data(&all, all.len);
+    defer _ = m.mlx_vector_array_free(vec);
+    var both = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(both);
+    c.failed = c.failed or m.mlx_broadcast_arrays(&both, vec, gpu()) != 0;
+    if (c.failed) return c.give(res, &.{});
+    var sum = c.arg(both, 0);
+    for (1..all.len) |i| sum = c.add(sum, c.arg(both, i));
+    return c.give(res, &.{sum});
+}
+
+test "gpu: #1351 a compiled function knows which arrays each call was given" {
+    var p: Pool = .{};
+    defer p.deinit();
+    var want: [1]Array = undefined;
+    var got: [1]Array = undefined;
+    const x = p.of(f32, &.{ 1, 2, 3, 5, -1, 0, 4, 2 }, &.{ 2, 4 }, .float32);
+    const w = p.of(f32, &.{ 2, 0.5, -1, 3 }, &.{4}, .float32);
+    {
+        const f = try Compiled.init(weightOrBias, null, false);
+        defer f.deinit();
+        _ = try p.apply(f.plain, &.{ x, w }, &want);
+        _ = try p.apply(f.compiled, &.{ x, w }, &got);
+        try sameArray(&p, want[0], got[0]);
+    }
+    // An array without a value is refused before the function is called.
+    g_was_called = false;
+    const f = try Compiled.init(notesCall, null, false);
+    defer f.deinit();
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+    for (0..2) |_| try expectRefusal(f, &.{empty}, "expected a non-empty mlx_array");
+    try expect(!g_was_called);
+}
+
+test "gpu: #1351 an array that a compiled function puts aside keeps its value" {
+    var p: Pool = .{};
+    defer p.deinit();
+    defer _ = m.mlx_array_free(g_put_aside);
+    g_captured = p.of(f32, &.{ 1, -2, 3 }, &.{3}, .float32);
+    const x = p.of(f32, &.{ -1, 1, 2 }, &.{3}, .float32);
+    const f = try Compiled.init(putsAside, null, false);
+    defer f.deinit();
+    var got: [1]Array = undefined;
+    _ = try p.apply(f.compiled, &.{x}, &got);
+    try sameArray(&p, p.of(f32, &.{ -2, -4, -12 }, &.{3}, .float32), got[0]);
+    try sameArray(&p, p.of(f32, &.{ -2, -4, -6 }, &.{3}, .float32), g_put_aside);
+}
+
+test "gpu: #1351 an equal constant does not hide an uncaptured input" {
+    var p: Pool = .{};
+    defer p.deinit();
+    const f = try Compiled.init(addsTwoAndCaptured, null, false);
+    defer f.deinit();
+    g_captured = p.of(f32, &.{2}, &.{}, .float32);
+    try expectRefusal(f, &.{g_captured}, UNCAPTURED);
+    // What no result reads does not count.
+    const unused = try Compiled.init(dropsCaptured, null, false);
+    defer unused.deinit();
+    var got: [1]Array = undefined;
+    _ = try p.apply(unused.compiled, &.{g_captured}, &got);
+    try sameArray(&p, p.of(f32, &.{4}, &.{}, .float32), got[0]);
+}
+
+test "gpu: #1351 a compiled function broadcasts more than 16 arrays" {
+    var p: Pool = .{};
+    defer p.deinit();
+    const x = p.of(f32, &.{ 1, 2, 3 }, &.{ 1, 3 }, .float32);
+    const y = p.of(f32, &.{ 10, 20 }, &.{ 2, 1 }, .float32);
+    for ([_]bool{ false, true }) |shapeless| {
+        const f = try Compiled.init(broadcastsMany, null, shapeless);
+        defer f.deinit();
+        var got: [1]Array = undefined;
+        _ = try p.apply(f.compiled, &.{ x, y }, &got);
+        try sameArray(&p, p.of(f32, &.{ 110, 120, 130, 210, 220, 230 }, &.{ 2, 3 }, .float32), got[0]);
+    }
+}
+
+var g_complex: [2]f32 = undefined;
+
+fn infiniteComplex(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const k = c.out();
+    k.* = test_operands.mlxElements([2]f32, &.{g_complex}, &.{}, .complex64);
+    const x = c.arg(in, 0);
+    return c.give(res, &.{c.add(c.add(x, k.*), x)});
+}
+
+test "gpu: #1351 a kernel takes a complex constant that is not finite" {
+    var p: Pool = .{};
+    defer p.deinit();
+    const x = p.of(f32, &.{ 1, 2, -3, 4 }, &.{ 2, 2 }, .float32);
+    var z: Array = .{};
+    try ok(m.mlx_astype(&z, x, .complex64, gpu()));
+    _ = p.keep(z);
+    m.compile_kernel.setWhenMissingForTest(.wait);
+    defer m.compile_kernel.setWhenMissingForTest(null);
+    const inf = std.math.inf(f32);
+    for ([_][2]f32{ .{ -inf, 1.5 }, .{ inf, std.math.nan(f32) } }) |value| {
+        g_complex = value;
+        var want: [1]Array = undefined;
+        var got: [1]Array = undefined;
+        const f = try Compiled.init(infiniteComplex, null, false);
+        defer f.deinit();
+        const before = stats().generated_total;
+        _ = try p.apply(f.plain, &.{z}, &want);
+        _ = try p.apply(f.compiled, &.{z}, &got);
+        try expectEqual(before + 1, stats().generated_total);
+        try sameArray(&p, want[0], got[0]);
+    }
 }
 
 var g_reads: enum { eval, async_eval, item, text } = .eval;
