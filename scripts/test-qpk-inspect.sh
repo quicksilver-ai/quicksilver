@@ -72,7 +72,7 @@ entrypoints:
 YAML
 
 # 1. Project root mode BEFORE build (header-only: binary.present == false).
-(cd "$pkg_src" && "$qpk" inspect --endpoint cpu --device apple-m4 > "$work/root_pre.json" 2> "$work/root_pre.err")
+(cd "$pkg_src" && "$qpk" inspect --endpoint cpu > "$work/root_pre.json" 2> "$work/root_pre.err")
 qs_run_python_block python3 - "$work/root_pre.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -88,7 +88,7 @@ PY
 "$CC" -shared -fPIC -I"$pkg_src/include" "$pkg_src/src/mylib.c" -o "$pkg_src/zig-out/lib/libmylib$dylib_ext"
 
 # 2. Project root mode AFTER build (binary.present == true, documented symbols).
-(cd "$pkg_src" && "$qpk" inspect --endpoint cpu --device apple-m4 > "$work/root_post.json" 2> "$work/root_post.err")
+(cd "$pkg_src" && "$qpk" inspect --endpoint cpu > "$work/root_post.json" 2> "$work/root_post.err")
 qs_run_python_block python3 - "$work/root_post.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -135,9 +135,9 @@ libs:
     source: path
     path: vendor/mylib
 YAML
-(cd "$consumer" && "$qpk" approve mylib --endpoint cpu --device apple-m4 >/dev/null 2>&1)
-(cd "$consumer" && "$qpk" install --allow-builds --endpoint cpu --device apple-m4 >/dev/null 2>&1)
-(cd "$consumer" && "$qpk" inspect mylib --endpoint cpu --device apple-m4 > "$work/dep.json" 2> "$work/dep.err")
+(cd "$consumer" && "$qpk" approve mylib --endpoint cpu >/dev/null 2>&1)
+(cd "$consumer" && "$qpk" install --allow-builds --endpoint cpu >/dev/null 2>&1)
+(cd "$consumer" && "$qpk" inspect mylib --endpoint cpu > "$work/dep.json" 2> "$work/dep.err")
 qs_run_python_block python3 - "$work/dep.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -150,7 +150,7 @@ assert "mylib_add" in syms and syms["mylib_add"]["documented"], syms
 PY
 
 set +e
-(cd "$consumer" && "$qpk" inspect nonexistent_dep --endpoint cpu --device apple-m4 > "$work/miss.out" 2> "$work/miss.err")
+(cd "$consumer" && "$qpk" inspect nonexistent_dep --endpoint cpu > "$work/miss.out" 2> "$work/miss.err")
 miss_rc=$?
 set -e
 if [ "$miss_rc" -eq 0 ]; then
