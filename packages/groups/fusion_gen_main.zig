@@ -26,7 +26,6 @@ const graphs = fusion.graphs;
 const gen_table = fusion.gen_table;
 const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
-const attn_graphs = @import("attn_graphs");
 const nax_graphs = @import("nax_graphs");
 const ops_graphs = @import("ops_graphs");
 
@@ -35,7 +34,6 @@ const ALL_PHASE1_AOT_MATRIX =
     nax_int8_graphs.PHASE1_AOT_MATRIX ++
     graphs.PHASE1_AOT_MATRIX_TAIL ++
     nax_bf16_graphs.PHASE1_AOT_MATRIX ++
-    attn_graphs.PHASE1_AOT_MATRIX ++
     nax_graphs.PHASE1_AOT_MATRIX ++
     ops_graphs.PHASE1_AOT_MATRIX;
 
@@ -44,7 +42,6 @@ const ALL_DEVICE_SMOKE_GRAPHS =
     nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
     graphs.DEVICE_SMOKE_GRAPHS_TAIL ++
     nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
-    attn_graphs.DEVICE_SMOKE_GRAPHS ++
     nax_graphs.DEVICE_SMOKE_GRAPHS ++
     ops_graphs.DEVICE_SMOKE_GRAPHS;
 
@@ -1381,7 +1378,7 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
         const metal_std = cols.next() orelse continue;
         const math_modes = cols.next() orelse continue;
 
-        if (std.mem.eql(u8, kind, "unit") and std.mem.eql(u8, path, "nax_gemm_i8_b256f_splitk2_s2_metal.metal")) {
+        if (std.mem.eql(u8, kind, "unit") and std.mem.eql(u8, path, "nax_gemm_i8_b256f_bf16_metal.metal")) {
             found_splitk2_s2 = true;
             try std.testing.expectEqualStrings("metal", backends);
         }
@@ -1435,12 +1432,12 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .mlx_abi => dev_mlx_abi += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 0), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 18), dev_smoke);
     try std.testing.expectEqual(nax_bf16_graphs.DEVICE_SMOKE_GRAPHS.len + nax_graphs.DEVICE_SMOKE_GRAPHS.len, dev_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
-    try std.testing.expectEqual(@as(usize, 22), dev_attn);
-    try std.testing.expectEqual(@as(usize, 5), dev_attn_precise);
+    try std.testing.expectEqual(nax_int8_graphs.DEVICE_SMOKE_GRAPHS.len, dev_nax_int8);
+    try std.testing.expectEqual(@as(usize, 0), dev_attn);
+    try std.testing.expectEqual(@as(usize, 0), dev_attn_precise);
     try std.testing.expectEqual(ops_graphs.DEVICE_SMOKE_GRAPHS.len, dev_native_precise);
     try std.testing.expectEqual(fusion.mlx_references.TABLE.len, dev_mlx_abi);
     try std.testing.expectEqual(
@@ -1468,12 +1465,12 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .mlx_abi => aot_mlx_abi += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 0), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 40), aot_smoke);
     try std.testing.expectEqual(nax_bf16_graphs.PHASE1_AOT_MATRIX.len + nax_graphs.PHASE1_AOT_MATRIX.len, aot_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
-    try std.testing.expectEqual(@as(usize, 22), aot_attn);
-    try std.testing.expectEqual(@as(usize, 5), aot_attn_precise);
+    try std.testing.expectEqual(nax_int8_graphs.PHASE1_AOT_MATRIX.len, aot_nax_int8);
+    try std.testing.expectEqual(@as(usize, 0), aot_attn);
+    try std.testing.expectEqual(@as(usize, 0), aot_attn_precise);
     try std.testing.expectEqual(ops_graphs.PHASE1_AOT_MATRIX.len, aot_native_precise);
     try std.testing.expectEqual(fusion.mlx_references.TABLE.len, aot_mlx_abi);
     try std.testing.expectEqual(

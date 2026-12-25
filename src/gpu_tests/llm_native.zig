@@ -3952,15 +3952,14 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
                 const core: nax_bf16.dispatch.CoreKind = if (row.narrow) .narrow_bm16 else .matmul_bm64;
                 const wf: nax_bf16.dispatch.WeightFormat = switch (row.format) {
                     .bf16_nt => .dense_bf16_nt,
-                    .bf16_nn => .dense_bf16_nn,
                     .q4_g64_affine => .mlx_q4_g64,
                     else => return error.TestUnexpectedResult,
                 };
                 const epi: nax_bf16.dispatch.EpilogueKind = switch (row.epilogue) {
-                    .none => .none,
                     .residual_add => .residual_add,
                     .bias_add => .bias_add,
                     .silu => .silu,
+                    else => return error.TestUnexpectedResult,
                 };
                 const plan = try nax_bf16.dispatch.planDispatch(core, wf, epi, 64, 128, 256);
                 try std.testing.expectEqualStrings(plan.selection.kernel_symbol, row.fn_name);

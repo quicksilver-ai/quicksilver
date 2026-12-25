@@ -1537,20 +1537,6 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         m32_lv,
         @intFromEnum(fusion_gen.smoke_map_identity_metal_math_mode),
     }));
-    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
-        ctx.dev.raw,
-        fusion_gen.wave2_silu_bf16_metal_msl.ptr,
-        fusion_gen.wave2_silu_bf16_metal_msl.len,
-        m32_lv,
-        @intFromEnum(fusion_gen.wave2_silu_bf16_metal_math_mode),
-    }));
-    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
-        ctx.dev.raw,
-        fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.ptr,
-        fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.len,
-        m32_lv,
-        @intFromEnum(fusion_gen.wave2_moe_weighted_gather_reduce_metal_math_mode),
-    }));
     if (has_nax) {
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
@@ -1561,10 +1547,10 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
-            fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.ptr,
-            fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.len,
+            fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_msl.ptr,
+            fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_msl.len,
             m40_lv,
-            @intFromEnum(fusion_gen.nax_bf16_gemm_nt_bf16_metal_math_mode),
+            @intFromEnum(fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
@@ -1575,17 +1561,17 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
-            fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.ptr,
-            fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.len,
+            fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_msl.ptr,
+            fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_msl.len,
             m40_lv,
-            @intFromEnum(fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_math_mode),
+            @intFromEnum(fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
-            fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.ptr,
-            fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.len,
+            fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_msl.ptr,
+            fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_msl.len,
             m40_lv,
-            @intFromEnum(fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_math_mode),
+            @intFromEnum(fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_math_mode),
         }));
     }
 

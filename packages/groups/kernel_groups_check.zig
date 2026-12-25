@@ -36,9 +36,7 @@ const pkg_deps = @import("package_deps_check.zig");
 const btsv = kg_common_hdr.backends_tsv;
 
 /// Directories under `packages/groups/` that intentionally do not ship a `quickpack.yaml`.
-pub const NON_PACKAGE_GROUP_DIRS = [_][]const u8{
-    "qwen4",
-};
+pub const NON_PACKAGE_GROUP_DIRS = [_][]const u8{};
 
 /// Non-package Zig modules owned by a specific kernel-group package (not matching `quickgroup_<dir>`).
 pub const OwnedAuxModule = struct {
@@ -91,13 +89,7 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
         .rel_path = "packages/groups/fusion/kernels/head_norm_rope_core.qkh.hpp",
         .sincos_calls = 8,
         .exp2_calls = 1,
-        .reason = "Qwen4 fusion core (out of scope per #1123)",
-    },
-    .{
-        .rel_path = "packages/groups/fusion/kernels/wave2_rope_split_core.qkh.hpp",
-        .sincos_calls = 2,
-        .exp2_calls = 0,
-        .reason = "Qwen4 fusion core (out of scope per #1123)",
+        .reason = "shared fusion core imported by turbonax (out of scope per #1123)",
     },
     .{
         .rel_path = "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp",
@@ -2956,6 +2948,7 @@ const FIXTURE_METAL_UNITS = [_]MetalUnitSpec{
 };
 
 const FIXTURE_ALLOWLIST = AllowlistConfig{
+    .non_package_dirs = &.{"qwen4"},
     .check_stale = false,
     .quiet = true,
 };

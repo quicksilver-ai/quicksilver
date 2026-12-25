@@ -19,7 +19,6 @@ pub const rows = [_]Row{
             .{ .path = "src/mlx_nax_gemm.zig" },
             .{ .path = "src/mlx_sdpa_stock.zig" },
             .{ .path = "src/mlx_compat/mlx.zig" },
-            .{ .path = "packages/groups/qwen4/src/controls.zig" },
         },
         .include_tests = false,
         .rule = .{
