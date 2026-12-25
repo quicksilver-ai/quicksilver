@@ -4,6 +4,7 @@
 //!
 //! Every kernel dispatched here is precompiled AOT into the single `.metallib` via `metal_units`
 //! under `.mlx_safe` and executes verbatim stock MLX 0.33.0 functors (0-ULP bit parity).
+//! Covers all 214 compiled elementwise + GDN graphs (contiguous, strided 1D..8D, and broadcast).
 
 const std = @import("std");
 const metal_units = @import("metal_units");
@@ -12,8 +13,16 @@ const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const compile_fuse = @import("compile_fuse.zig");
 const stock_binary = @import("stock_binary.zig");
+const stock_kernel = @import("stock_kernel.zig");
 
 pub const WPT_THRESHOLD: u32 = 1 << 16;
+
+/// Extra 32-bit bit-packed scalar parameters (e.g. `swiglu_oai` alpha/limit/neg_limit).
+pub const ExtraParams = struct {
+    p0: u32 = 0,
+    p1: u32 = 0,
+    p2: u32 = 0,
+};
 
 pub const UnaryKind = enum {
     silu,
@@ -112,12 +121,26 @@ fn wptFor(comptime dt: ext.DType, wide: bool) u32 {
     };
 }
 
+fn stridedWptFor(dt: ext.DType, dim0: u32, total: u32) u32 {
+    if (dim0 >= WPT_THRESHOLD) return @max(@as(u32, 1), 8 / @as(u32, @intCast(dt.byteSize())));
+    if (total >= WPT_THRESHOLD and dim0 >= 4) return 2;
+    return 1;
+}
+
 fn unaryFnName(comptime kind: UnaryKind, comptime wide: bool, comptime dt: ext.DType) [:0]const u8 {
     return "qs_fus__mlx_u1_" ++ kind.id() ++ "_" ++ (if (wide) "vn" else "v") ++ "_" ++ dtSuffix(dt);
 }
 
+fn unaryStridedFnName(comptime kind: UnaryKind, comptime dt: ext.DType) [:0]const u8 {
+    return "qs_fus__mlx_u1_" ++ kind.id() ++ "_g_" ++ dtSuffix(dt);
+}
+
 fn binaryFnName(comptime kind: BinaryKind, comptime wide: bool, comptime dt: ext.DType) [:0]const u8 {
     return "qs_fus__mlx_b2_" ++ kind.id() ++ "_" ++ (if (wide) "vvn" else "vv") ++ "_" ++ dtSuffix(dt);
+}
+
+fn binaryStridedFnName(comptime kind: BinaryKind, comptime dt: ext.DType) [:0]const u8 {
+    return "qs_fus__mlx_b2_" ++ kind.id() ++ "_g_" ++ dtSuffix(dt);
 }
 
 fn gdnGFnName(comptime a_dt: ext.DType, comptime a_log_dt: ext.DType) [:0]const u8 {
@@ -130,7 +153,7 @@ fn gdnGBetaFnName(comptime a_dt: ext.DType, comptime a_log_dt: ext.DType) [:0]co
 
 fn requireFusionUnit(comptime fn_name: [:0]const u8) metal_units.Unit {
     comptime {
-        @setEvalBranchQuota(200_000);
+        @setEvalBranchQuota(300_000);
         return metal_units.fusionUnitFor(fn_name) orelse
             @compileError("kgdag_compiled: missing AOT fusion unit for '" ++ fn_name ++ "'");
     }
@@ -152,19 +175,315 @@ pub const GdnGParams = extern struct {
     heads: u32,
 };
 
-// ── 1-input contiguous dispatch ──────────────────────────────────────────────
+pub const Strided1Params = extern struct {
+    ndim: u32,
+    dim0: u32,
+    dim1: u32,
+    rest: u32,
+    wpt: u32,
+    s2: u32,
+    s3: u32,
+    s4: u32,
+    s5: u32,
+    s6: u32,
+    a0: i32,
+    a1: i32,
+    a2: i32,
+    a3: i32,
+    a4: i32,
+    a5: i32,
+    a6: i32,
+    a7: i32,
+};
+
+pub const Strided2Params = extern struct {
+    ndim: u32,
+    dim0: u32,
+    dim1: u32,
+    rest: u32,
+    wpt: u32,
+    s2: u32,
+    s3: u32,
+    s4: u32,
+    s5: u32,
+    s6: u32,
+    a0: i32,
+    a1: i32,
+    a2: i32,
+    a3: i32,
+    a4: i32,
+    a5: i32,
+    a6: i32,
+    a7: i32,
+    b0: i32,
+    b1: i32,
+    b2: i32,
+    b3: i32,
+    b4: i32,
+    b5: i32,
+    b6: i32,
+    b7: i32,
+};
+
+pub const SwigluOaiStridedParams = extern struct {
+    ndim: u32,
+    dim0: u32,
+    dim1: u32,
+    rest: u32,
+    wpt: u32,
+    s2: u32,
+    s3: u32,
+    s4: u32,
+    s5: u32,
+    s6: u32,
+    a0: i32,
+    a1: i32,
+    a2: i32,
+    a3: i32,
+    a4: i32,
+    a5: i32,
+    a6: i32,
+    a7: i32,
+    b0: i32,
+    b1: i32,
+    b2: i32,
+    b3: i32,
+    b4: i32,
+    b5: i32,
+    b6: i32,
+    b7: i32,
+    alpha_bits: u32,
+    limit_bits: u32,
+    neg_limit_bits: u32,
+};
+
+/// Returns true iff every element offset reachable over `shape[0..ndim]` with `strides[0..ndim]`
+/// fits inside signed 32-bit `i32` (and every individual stride fits in `i32`). Uses `i128`
+/// throughout so large shapes or negative strides never overflow or narrow.
+pub fn offsetsFitI32(shape: []const i32, strides: []const i64) bool {
+    if (shape.len == 0 or shape.len > 8 or shape.len != strides.len) return false;
+    var min_off: i128 = 0;
+    var max_off: i128 = 0;
+    for (shape, strides) |dim_i32, st| {
+        if (dim_i32 <= 0) return false;
+        if (st < std.math.minInt(i32) or st > std.math.maxInt(i32)) return false;
+        const span: i128 = @as(i128, dim_i32 - 1) * @as(i128, st);
+        if (span < 0) {
+            min_off += span;
+        } else {
+            max_off += span;
+        }
+    }
+    return min_off >= std.math.minInt(i32) and max_off <= std.math.maxInt(i32);
+}
+
+pub const StridedPlan1 = struct {
+    total: u32,
+    params: Strided1Params,
+};
+
+pub const StridedPlan2 = struct {
+    total: u32,
+    params: Strided2Params,
+};
+
+/// Builds a 1-input strided KGDAG plan after collapsing contiguous dims. Returns `null` when
+/// total elements exceed `u32` or any signed input offset exceeds `i32` (caller falls through to
+/// `compile_kernel.zig`'s 64-bit kernel).
+pub fn planUnaryStrided(dt: ext.DType, shape: []const i32, strides: []const i64, total_u64: u64) ?StridedPlan1 {
+    if (total_u64 == 0 or shape.len > 8) return null;
+    const total = std.math.cast(u32, total_u64) orelse return null;
+    if (shape.len == 0) {
+        return .{
+            .total = total,
+            .params = .{
+                .ndim = 1,
+                .dim0 = total,
+                .dim1 = 1,
+                .rest = 1,
+                .wpt = stridedWptFor(dt, total, total),
+                .s2 = 1,
+                .s3 = 1,
+                .s4 = 1,
+                .s5 = 1,
+                .s6 = 1,
+                .a0 = 0,
+                .a1 = 0,
+                .a2 = 0,
+                .a3 = 0,
+                .a4 = 0,
+                .a5 = 0,
+                .a6 = 0,
+                .a7 = 0,
+            },
+        };
+    }
+    const c = stock_kernel.collapse_contiguous_dims_1(shape, strides, std.math.maxInt(i32));
+    const nd = c.len;
+    if (nd == 0 or nd > 8) return null;
+    if (!offsetsFitI32(c.shape[0..nd], c.strides[0..nd])) return null;
+
+    const dim0: u32 = @intCast(c.shape[nd - 1]);
+    const dim1: u32 = if (nd >= 2) @intCast(c.shape[nd - 2]) else 1;
+    const rest: u32 = @intCast(total_u64 / (@as(u64, dim0) * @as(u64, dim1)));
+    var a: [8]i32 = @splat(0);
+    for (0..nd) |k| a[k] = @intCast(c.strides[nd - 1 - k]);
+    return .{
+        .total = total,
+        .params = .{
+            .ndim = @intCast(nd),
+            .dim0 = dim0,
+            .dim1 = dim1,
+            .rest = rest,
+            .wpt = stridedWptFor(dt, dim0, total),
+            .s2 = if (nd >= 3) @intCast(c.shape[nd - 3]) else 1,
+            .s3 = if (nd >= 4) @intCast(c.shape[nd - 4]) else 1,
+            .s4 = if (nd >= 5) @intCast(c.shape[nd - 5]) else 1,
+            .s5 = if (nd >= 6) @intCast(c.shape[nd - 6]) else 1,
+            .s6 = if (nd >= 7) @intCast(c.shape[nd - 7]) else 1,
+            .a0 = a[0],
+            .a1 = a[1],
+            .a2 = a[2],
+            .a3 = a[3],
+            .a4 = a[4],
+            .a5 = a[5],
+            .a6 = a[6],
+            .a7 = a[7],
+        },
+    };
+}
+
+/// Builds a 2-input strided/broadcast KGDAG plan covering `ScalarVector`, `VectorScalar`,
+/// `ScalarScalar`, and `General` (1D..8D strided/transposed/flipped/broadcast). Returns `null`
+/// when total elements exceed `u32` or any signed input offset exceeds `i32`.
+pub fn planBinaryStrided(
+    dt: ext.DType,
+    bopt: stock_binary.BinaryOpType,
+    shape: []const i32,
+    a_strides: []const i64,
+    b_strides: []const i64,
+    total_u64: u64,
+) ?StridedPlan2 {
+    if (total_u64 == 0 or shape.len > 8) return null;
+    const total = std.math.cast(u32, total_u64) orelse return null;
+
+    switch (bopt) {
+        .ScalarScalar, .ScalarVector, .VectorScalar => {
+            // Output preserves the contiguous operand's memory order (or 1-element scalar),
+            // so in linear output element order `0..total`, strides are `(0,0)`, `(0,1)`, or `(1,0)`.
+            if (bopt != .ScalarScalar and total_u64 - 1 > std.math.maxInt(i32)) return null;
+            const a0: i32 = if (bopt == .VectorScalar) 1 else 0;
+            const b0: i32 = if (bopt == .ScalarVector) 1 else 0;
+            return .{
+                .total = total,
+                .params = .{
+                    .ndim = 1,
+                    .dim0 = total,
+                    .dim1 = 1,
+                    .rest = 1,
+                    .wpt = stridedWptFor(dt, total, total),
+                    .s2 = 1,
+                    .s3 = 1,
+                    .s4 = 1,
+                    .s5 = 1,
+                    .s6 = 1,
+                    .a0 = a0,
+                    .a1 = 0,
+                    .a2 = 0,
+                    .a3 = 0,
+                    .a4 = 0,
+                    .a5 = 0,
+                    .a6 = 0,
+                    .a7 = 0,
+                    .b0 = b0,
+                    .b1 = 0,
+                    .b2 = 0,
+                    .b3 = 0,
+                    .b4 = 0,
+                    .b5 = 0,
+                    .b6 = 0,
+                    .b7 = 0,
+                },
+            };
+        },
+        .VectorVector => return null,
+        .General => {},
+    }
+
+    if (shape.len == 0) return null;
+    var out_strides: [8]i64 = @splat(0);
+    var acc: i64 = 1;
+    var idx = shape.len;
+    while (idx > 0) {
+        idx -= 1;
+        out_strides[idx] = acc;
+        acc *= shape[idx];
+    }
+    const c = stock_binary.collapse_contiguous_dims(shape, a_strides, b_strides, out_strides[0..shape.len], std.math.maxInt(i32));
+    const nd = c.ndim;
+    if (nd == 0 or nd > 8) return null;
+    if (!offsetsFitI32(c.shape[0..nd], c.a_strides[0..nd])) return null;
+    if (!offsetsFitI32(c.shape[0..nd], c.b_strides[0..nd])) return null;
+
+    const dim0: u32 = @intCast(c.shape[nd - 1]);
+    const dim1: u32 = if (nd >= 2) @intCast(c.shape[nd - 2]) else 1;
+    const rest: u32 = @intCast(total_u64 / (@as(u64, dim0) * @as(u64, dim1)));
+    var a: [8]i32 = @splat(0);
+    var b: [8]i32 = @splat(0);
+    for (0..nd) |k| {
+        a[k] = @intCast(c.a_strides[nd - 1 - k]);
+        b[k] = @intCast(c.b_strides[nd - 1 - k]);
+    }
+    return .{
+        .total = total,
+        .params = .{
+            .ndim = @intCast(nd),
+            .dim0 = dim0,
+            .dim1 = dim1,
+            .rest = rest,
+            .wpt = stridedWptFor(dt, dim0, total),
+            .s2 = if (nd >= 3) @intCast(c.shape[nd - 3]) else 1,
+            .s3 = if (nd >= 4) @intCast(c.shape[nd - 4]) else 1,
+            .s4 = if (nd >= 5) @intCast(c.shape[nd - 5]) else 1,
+            .s5 = if (nd >= 6) @intCast(c.shape[nd - 6]) else 1,
+            .s6 = if (nd >= 7) @intCast(c.shape[nd - 7]) else 1,
+            .a0 = a[0],
+            .a1 = a[1],
+            .a2 = a[2],
+            .a3 = a[3],
+            .a4 = a[4],
+            .a5 = a[5],
+            .a6 = a[6],
+            .a7 = a[7],
+            .b0 = b[0],
+            .b1 = b[1],
+            .b2 = b[2],
+            .b3 = b[3],
+            .b4 = b[4],
+            .b5 = b[5],
+            .b6 = b[6],
+            .b7 = b[7],
+        },
+    };
+}
+
+// ── 1-input contiguous & strided dispatch ────────────────────────────────────
 
 const U1Arg = enum { x_in, y_out };
 const Route = enum { kgdag };
 const ElemDims = struct { total: u32 };
 
-fn u1Dims(_: *const op_contract.Facts(U1Arg), d: ElemDims) op_contract.Error!op_contract.Need(U1Arg, ElemDims) {
+fn u1ContigDims(_: *const op_contract.Facts(U1Arg), d: ElemDims) op_contract.Error!op_contract.Need(U1Arg, ElemDims) {
     if (d.total == 0) return op_contract.Error.InvalidShape;
     return .{ .dims = d, .elems = .init(.{ .x_in = d.total, .y_out = d.total }) };
 }
 
-fn u1Contract(comptime kind: UnaryKind, comptime wide: bool, comptime dt: ext.DType) op_contract.OpContract(U1Arg, Route, ElemDims, ElemDims) {
-    const fn_name = comptime unaryFnName(kind, wide, dt);
+fn u1StridedDims(_: *const op_contract.Facts(U1Arg), d: ElemDims) op_contract.Error!op_contract.Need(U1Arg, ElemDims) {
+    if (d.total == 0) return op_contract.Error.InvalidShape;
+    return .{ .dims = d, .elems = .init(.{ .x_in = 1, .y_out = d.total }) };
+}
+
+fn u1Contract(comptime fn_name: [:0]const u8, comptime dt: ext.DType, comptime strided: bool) op_contract.OpContract(U1Arg, Route, ElemDims, ElemDims) {
     return .{
         .args = .init(.{
             .x_in = .{
@@ -189,7 +508,7 @@ fn u1Contract(comptime kind: UnaryKind, comptime wide: bool, comptime dt: ext.DT
             },
         }),
         .kernels = .init(.{ .kgdag = &.{fn_name} }),
-        .dims = u1Dims,
+        .dims = if (strided) u1StridedDims else u1ContigDims,
     };
 }
 
@@ -203,12 +522,12 @@ fn encodeUnaryContigTyped(
     out_t: ext.Tensor,
     total: u32,
 ) ext.Error!void {
-    const contract = comptime u1Contract(kind, wide, dt);
+    const fn_name = comptime unaryFnName(kind, wide, dt);
+    const contract = comptime u1Contract(fn_name, dt, false);
     const facts: op_contract.Facts(U1Arg) = .init(.{ .x_in = in_t.facts(), .y_out = out_t.facts() });
     const v = try op_contract.validate(&contract, .kgdag, &facts, .{ .total = total });
     const ticket = v.ticket();
 
-    const fn_name = comptime unaryFnName(kind, wide, dt);
     const unit = comptime requireFusionUnit(fn_name);
     const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
@@ -219,9 +538,8 @@ fn encodeUnaryContigTyped(
 
     const wpt = comptime wptFor(dt, wide);
     const nthreads: u32 = @intCast((@as(u64, total) + wpt - 1) / wpt);
-    const tg: u32 = @min(nthreads, @min(@as(u32, 256), pso.max_tg_threads));
-    const tgs: u32 = @intCast((@as(u64, nthreads) + tg - 1) / tg);
-    try enc.launchThreadgroups(ticket, .{ tgs, 1, 1 }, .{ tg, 1, 1 });
+    const tg: u32 = @min(nthreads, pso.max_tg_threads);
+    try enc.launchThreads(ticket, .{ nthreads, 1, 1 }, .{ tg, 1, 1 });
 }
 
 pub fn encodeUnaryContig(
@@ -248,17 +566,67 @@ pub fn encodeUnaryContig(
     }
 }
 
-// ── 2-input contiguous dispatch ──────────────────────────────────────────────
+fn encodeUnaryStridedTyped(
+    comptime kind: UnaryKind,
+    comptime dt: ext.DType,
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    in_t: ext.Tensor,
+    out_t: ext.Tensor,
+    plan: StridedPlan1,
+) ext.Error!void {
+    const fn_name = comptime unaryStridedFnName(kind, dt);
+    const contract = comptime u1Contract(fn_name, dt, true);
+    const facts: op_contract.Facts(U1Arg) = .init(.{ .x_in = in_t.facts(), .y_out = out_t.facts() });
+    const v = try op_contract.validate(&contract, .kgdag, &facts, .{ .total = plan.total });
+    const ticket = v.ticket();
+
+    const unit = comptime requireFusionUnit(fn_name);
+    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(in_t, 0);
+    try enc.setTensor(out_t, 1);
+    var p = plan.params;
+    try enc.setValue(Strided1Params, &p, 2);
+
+    const gx_threads: u32 = @intCast((@as(u64, p.dim0) + p.wpt - 1) / p.wpt);
+    const pow2: u5 = @intCast(std.math.log2_int(u32, @max(@as(u32, 1), @min(pso.max_tg_threads, @as(u32, 1024)))));
+    const tg = stock_binary.get_block_dims_common(gx_threads, p.dim1, p.rest, pow2);
+    try enc.launchThreads(ticket, .{ gx_threads, p.dim1, p.rest }, tg);
+}
+
+pub fn encodeUnaryStrided(
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    kind: UnaryKind,
+    dt: ext.DType,
+    in_t: ext.Tensor,
+    out_t: ext.Tensor,
+    plan: StridedPlan1,
+) ext.Error!void {
+    switch (kind) {
+        inline else => |k| switch (dt) {
+            inline .bfloat16, .float16, .float32 => |d| return encodeUnaryStridedTyped(k, d, ctx, enc, in_t, out_t, plan),
+            else => return ext.Error.InvalidDType,
+        },
+    }
+}
+
+// ── 2-input contiguous & strided/broadcast dispatch ──────────────────────────
 
 const B2Arg = enum { x_in, b_in, y_out };
 
-fn b2Dims(_: *const op_contract.Facts(B2Arg), d: ElemDims) op_contract.Error!op_contract.Need(B2Arg, ElemDims) {
+fn b2ContigDims(_: *const op_contract.Facts(B2Arg), d: ElemDims) op_contract.Error!op_contract.Need(B2Arg, ElemDims) {
     if (d.total == 0) return op_contract.Error.InvalidShape;
     return .{ .dims = d, .elems = .init(.{ .x_in = d.total, .b_in = d.total, .y_out = d.total }) };
 }
 
-fn b2Contract(comptime kind: BinaryKind, comptime wide: bool, comptime dt: ext.DType) op_contract.OpContract(B2Arg, Route, ElemDims, ElemDims) {
-    const fn_name = comptime binaryFnName(kind, wide, dt);
+fn b2StridedDims(_: *const op_contract.Facts(B2Arg), d: ElemDims) op_contract.Error!op_contract.Need(B2Arg, ElemDims) {
+    if (d.total == 0) return op_contract.Error.InvalidShape;
+    return .{ .dims = d, .elems = .init(.{ .x_in = 1, .b_in = 1, .y_out = d.total }) };
+}
+
+fn b2Contract(comptime fn_name: [:0]const u8, comptime dt: ext.DType, comptime strided: bool) op_contract.OpContract(B2Arg, Route, ElemDims, ElemDims) {
     return .{
         .args = .init(.{
             .x_in = .{
@@ -293,7 +661,7 @@ fn b2Contract(comptime kind: BinaryKind, comptime wide: bool, comptime dt: ext.D
             },
         }),
         .kernels = .init(.{ .kgdag = &.{fn_name} }),
-        .dims = b2Dims,
+        .dims = if (strided) b2StridedDims else b2ContigDims,
     };
 }
 
@@ -307,14 +675,14 @@ fn encodeBinaryContigTyped(
     b_t: ext.Tensor,
     out_t: ext.Tensor,
     total: u32,
-    extra: stock_binary.BinaryExtraParams,
+    extra: ExtraParams,
 ) ext.Error!void {
-    const contract = comptime b2Contract(kind, wide, dt);
+    const fn_name = comptime binaryFnName(kind, wide, dt);
+    const contract = comptime b2Contract(fn_name, dt, false);
     const facts: op_contract.Facts(B2Arg) = .init(.{ .x_in = a_t.facts(), .b_in = b_t.facts(), .y_out = out_t.facts() });
     const v = try op_contract.validate(&contract, .kgdag, &facts, .{ .total = total });
     const ticket = v.ticket();
 
-    const fn_name = comptime binaryFnName(kind, wide, dt);
     const unit = comptime requireFusionUnit(fn_name);
     const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
@@ -336,9 +704,8 @@ fn encodeBinaryContigTyped(
 
     const wpt = comptime wptFor(dt, wide);
     const nthreads: u32 = @intCast((@as(u64, total) + wpt - 1) / wpt);
-    const tg: u32 = @min(nthreads, @min(@as(u32, 256), pso.max_tg_threads));
-    const tgs: u32 = @intCast((@as(u64, nthreads) + tg - 1) / tg);
-    try enc.launchThreadgroups(ticket, .{ tgs, 1, 1 }, .{ tg, 1, 1 });
+    const tg: u32 = @min(nthreads, pso.max_tg_threads);
+    try enc.launchThreads(ticket, .{ nthreads, 1, 1 }, .{ tg, 1, 1 });
 }
 
 pub fn encodeBinaryContig(
@@ -350,7 +717,7 @@ pub fn encodeBinaryContig(
     b_t: ext.Tensor,
     out_t: ext.Tensor,
     total: u32,
-    extra: stock_binary.BinaryExtraParams,
+    extra: ExtraParams,
 ) ext.Error!void {
     const wide = total >= WPT_THRESHOLD;
     switch (kind) {
@@ -362,6 +729,96 @@ pub fn encodeBinaryContig(
                 } else {
                     return encodeBinaryContigTyped(k, false, d, ctx, enc, a_t, b_t, out_t, total, extra);
                 }
+            },
+            else => return ext.Error.InvalidDType,
+        },
+    }
+}
+
+fn encodeBinaryStridedTyped(
+    comptime kind: BinaryKind,
+    comptime dt: ext.DType,
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    a_t: ext.Tensor,
+    b_t: ext.Tensor,
+    out_t: ext.Tensor,
+    plan: StridedPlan2,
+    extra: ExtraParams,
+) ext.Error!void {
+    const fn_name = comptime binaryStridedFnName(kind, dt);
+    const contract = comptime b2Contract(fn_name, dt, true);
+    const facts: op_contract.Facts(B2Arg) = .init(.{ .x_in = a_t.facts(), .b_in = b_t.facts(), .y_out = out_t.facts() });
+    const v = try op_contract.validate(&contract, .kgdag, &facts, .{ .total = plan.total });
+    const ticket = v.ticket();
+
+    const unit = comptime requireFusionUnit(fn_name);
+    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(a_t, 0);
+    try enc.setTensorReadOnly(b_t, 1);
+    try enc.setTensor(out_t, 2);
+    const sp = plan.params;
+    if (comptime kind == .swiglu_oai) {
+        var p: SwigluOaiStridedParams = .{
+            .ndim = sp.ndim,
+            .dim0 = sp.dim0,
+            .dim1 = sp.dim1,
+            .rest = sp.rest,
+            .wpt = sp.wpt,
+            .s2 = sp.s2,
+            .s3 = sp.s3,
+            .s4 = sp.s4,
+            .s5 = sp.s5,
+            .s6 = sp.s6,
+            .a0 = sp.a0,
+            .a1 = sp.a1,
+            .a2 = sp.a2,
+            .a3 = sp.a3,
+            .a4 = sp.a4,
+            .a5 = sp.a5,
+            .a6 = sp.a6,
+            .a7 = sp.a7,
+            .b0 = sp.b0,
+            .b1 = sp.b1,
+            .b2 = sp.b2,
+            .b3 = sp.b3,
+            .b4 = sp.b4,
+            .b5 = sp.b5,
+            .b6 = sp.b6,
+            .b7 = sp.b7,
+            .alpha_bits = extra.p0,
+            .limit_bits = extra.p1,
+            .neg_limit_bits = extra.p2,
+        };
+        try enc.setValue(SwigluOaiStridedParams, &p, 3);
+    } else {
+        var p = sp;
+        try enc.setValue(Strided2Params, &p, 3);
+    }
+
+    const gx_threads: u32 = @intCast((@as(u64, sp.dim0) + sp.wpt - 1) / sp.wpt);
+    const pow2: u5 = @intCast(std.math.log2_int(u32, @max(@as(u32, 1), @min(pso.max_tg_threads, @as(u32, 1024)))));
+    const tg = stock_binary.get_block_dims_common(gx_threads, sp.dim1, sp.rest, pow2);
+    try enc.launchThreads(ticket, .{ gx_threads, sp.dim1, sp.rest }, tg);
+}
+
+pub fn encodeBinaryStrided(
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    kind: BinaryKind,
+    dt: ext.DType,
+    a_t: ext.Tensor,
+    b_t: ext.Tensor,
+    out_t: ext.Tensor,
+    plan: StridedPlan2,
+    extra: ExtraParams,
+) ext.Error!void {
+    switch (kind) {
+        inline else => |k| switch (dt) {
+            inline .bfloat16, .float16, .float32 => |d| {
+                if (comptime !k.supports(d)) return ext.Error.InvalidDType;
+                return encodeBinaryStridedTyped(k, d, ctx, enc, a_t, b_t, out_t, plan, extra);
             },
             else => return ext.Error.InvalidDType,
         },
@@ -488,9 +945,8 @@ fn encodeGdnGTyped(
     var p: GdnGParams = .{ .total_elems = total, .heads = heads };
     try enc.setValue(GdnGParams, &p, 4);
 
-    const tg: u32 = @min(total, @min(@as(u32, 256), pso.max_tg_threads));
-    const tgs: u32 = @intCast((@as(u64, total) + tg - 1) / tg);
-    try enc.launchThreadgroups(ticket, .{ tgs, 1, 1 }, .{ tg, 1, 1 });
+    const tg: u32 = @min(total, pso.max_tg_threads);
+    try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ tg, 1, 1 });
 }
 
 pub fn encodeGdnG(
@@ -612,9 +1068,8 @@ fn encodeGdnGBetaTyped(
     var p: GdnGParams = .{ .total_elems = total, .heads = heads };
     try enc.setValue(GdnGParams, &p, 6);
 
-    const tg: u32 = @min(total, @min(@as(u32, 256), pso.max_tg_threads));
-    const tgs: u32 = @intCast((@as(u64, total) + tg - 1) / tg);
-    try enc.launchThreadgroups(ticket, .{ tgs, 1, 1 }, .{ tg, 1, 1 });
+    const tg: u32 = @min(total, pso.max_tg_threads);
+    try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ tg, 1, 1 });
 }
 
 pub fn encodeGdnGBeta(

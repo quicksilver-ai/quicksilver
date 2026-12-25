@@ -411,11 +411,10 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
     }
 
     // Exhaustive 65,536-pattern bf16 GeGLU parity (#922 PR 3a):
-    // Compares `qs.ext.llm.fusedGeglu` bit-for-bit against Stock MLX `FusedGeglu` (`Power()(t, 3)`
-    // in `qs_mlx_compiled_act.metal`) across every bf16 bit pattern 0x0000..0xFFFF (with u=1.0),
+    // Compares `qs.ext.llm.fusedGeglu` bit-for-bit against the KGDAG `geglu` kernel (Stock MLX
+    // `Power()(t, 3)` in `.mlx_safe`) across every bf16 bit pattern 0x0000..0xFFFF (with u=1.0),
     // catching single-vs-double-rounded cube differences (e.g. 0x3F68, 0xBF54, 0xBF68, 0xC008).
     {
-        const binary = qs.mlx.stock_binary;
         var ctx = try qs.Context.init(std.testing.allocator);
         defer ctx.deinit();
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_0A11 });
@@ -458,13 +457,10 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         const qs_out = try case.output("geglu_all_qs", .bfloat16, &.{ d.B, d.INTER }, .{ .layout = .packed_no_contract });
         const stock_out = try case.output("geglu_all_stock", .bfloat16, &.{d.TOTAL}, .{ .layout = .packed_no_contract });
 
-        const flat: binary.ArrayLayout = .{ .data_size = N, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
-        const stock_plan = binary.planBinary(.fused_geglu, .bfloat16, 1, &.{N}, &.{1}, &.{1}, flat, flat, N) orelse return error.NoStockKernel;
-
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gu_op.tensor, qs_out.tensor);
-        try binary.encodeBinary(&ctx, &enc, g_op.tensor, u_op.tensor, stock_out.tensor, stock_plan);
+        try qs.mlx.kgdag_compiled.encodeBinaryContig(&ctx, &enc, .geglu, .bfloat16, g_op.tensor, u_op.tensor, stock_out.tensor, N, .{});
         enc.end();
         _ = try cb.commitAndWait();
 

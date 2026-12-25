@@ -980,11 +980,13 @@ pub fn emitDeviceKernelBody(
         .full => "QS_METAL_ATTRS",
         .minimal => "QS_METAL_MIN_ATTRS",
         .minimal_tidx => "QS_METAL_MIN_TIDX_ATTRS",
+        .grid_3d => "QS_METAL_GRID3_ATTRS",
     };
     const metal_pass_attrs = switch (metal_attr_profile) {
         .full => "QS_METAL_PASS_ATTRS",
         .minimal => "QS_METAL_MIN_PASS_ATTRS",
         .minimal_tidx => "QS_METAL_MIN_TIDX_PASS_ATTRS",
+        .grid_3d => "QS_METAL_GRID3_PASS_ATTRS",
     };
     try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    {s}\n) {{\n", .{
         rid,
@@ -1341,6 +1343,13 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_native_f16, qs__tg_buf_f16, 16u) __attribute__((aligned(16)));") != null);
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, "qs__tg_smem") == null);
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, ", qs__tg_sg_cnt, qs__tg_sort_cnt, qs__tg_warp_e, qs__tg_buf_bf16, qs__tg_buf_f16 QS_METAL_MIN_TIDX_PASS_ATTRS);") != null);
+
+        var grid3_root = graphs.graph_smoke_map_identity.single;
+        grid3_root.map.metal_attrs = .grid_3d;
+        const grid3_body = try emitDeviceKernelBody(std.testing.allocator, grid3_root, full_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(grid3_body);
+        try std.testing.expect(std.mem.indexOf(u8, grid3_body, "QS_METAL_GRID3_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, grid3_body, "QS_METAL_GRID3_PASS_ATTRS") != null);
 
         // Conflicting smem_bytes + smem_decls fails closed in codegen as well as tree.validateGraph.
         var bad_conflict = tidx_root;

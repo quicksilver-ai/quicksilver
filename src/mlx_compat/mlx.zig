@@ -9955,39 +9955,65 @@ fn dispatchFusedGdnGBeta(ext_inputs: []const *ArrayBox, m: compile_fuse.TwoOutpu
     );
 }
 
-fn runKgdagUnaryContig(kind: kgdag_compiled.UnaryKind, in0: *ArrayBox, target_dt: ext.DType) ext.Error!?*ArrayBox {
+fn layoutHasNegativeStride(l: TensorLayout) bool {
+    for (l.strides[0..l.ndim]) |st| {
+        if (st < 0) return true;
+    }
+    return false;
+}
+
+fn runKgdagUnary(kind: kgdag_compiled.UnaryKind, in0: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
     const ab = try castBox(in0, target_dt);
     defer ab.release();
     const m = ab.meta();
-    if (m.elemCount() == 0) {
+    const out_elems = m.elemCount();
+    if (out_elems == 0) {
         return try allocOutputBox(m.shapeSlice(), target_dt);
     }
     const in_layout = ab.layout();
-    if (!in_layout.flags.contiguous) return null;
-    const total = std.math.cast(u32, in_layout.data_size) orelse return ext.Error.InvalidShape;
+    if (in_layout.flags.contiguous and !layoutHasNegativeStride(in_layout)) {
+        const total = std.math.cast(u32, in_layout.data_size) orelse return ext.Error.InvalidShape;
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.UnaryKind, dt: ext.DType, st: ext.Tensor, tot: u32) ext.Error!void {
+                try kgdag_compiled.encodeUnaryContig(ctx, enc, k, dt, st, outs[0].outputTensor(), tot);
+                if (k != .gelu_approx) return;
+                const id = fusion_match.noteGeluContig(enc, dt, tot, st, outs[0].outputTensor());
+                if (id != 0) outs[0].value_id.store(id, .monotonic);
+            }
+        };
+        return try encodeOpAlloc1(
+            &.{ab},
+            .{ .dims = m.shapeSlice(), .dt = target_dt, .layout = in_layout },
+            Runner.run,
+            .{ kind, target_dt, try ab.gpuTensor(), total },
+        );
+    }
+    const plan = kgdag_compiled.planUnaryStrided(
+        target_dt,
+        in_layout.shape[0..in_layout.ndim],
+        in_layout.strides[0..in_layout.ndim],
+        out_elems,
+    ) orelse return ext.Error.InvalidShape;
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.UnaryKind, dt: ext.DType, st: ext.Tensor, tot: u32) ext.Error!void {
-            try kgdag_compiled.encodeUnaryContig(ctx, enc, k, dt, st, outs[0].outputTensor(), tot);
-            if (k != .gelu_approx) return;
-            const id = fusion_match.noteGeluContig(enc, dt, tot, st, outs[0].outputTensor());
-            if (id != 0) outs[0].value_id.store(id, .monotonic);
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.UnaryKind, dt: ext.DType, st: ext.Tensor, pl: kgdag_compiled.StridedPlan1) ext.Error!void {
+            try kgdag_compiled.encodeUnaryStrided(ctx, enc, k, dt, st, outs[0].outputTensor(), pl);
         }
     };
     return try encodeOpAlloc1(
         &.{ab},
-        .{ .dims = m.shapeSlice(), .dt = target_dt, .layout = in_layout },
+        .{ .dims = m.shapeSlice(), .dt = target_dt },
         Runner.run,
-        .{ kind, target_dt, try ab.gpuTensor(), total },
+        .{ kind, target_dt, try ab.gpuTensor(), plan },
     );
 }
 
-fn runKgdagBinaryContig(
+fn runKgdagBinary(
     kind: kgdag_compiled.BinaryKind,
     ab: *ArrayBox,
     bb: *ArrayBox,
     dt: ext.DType,
-    extra: stock_binary.BinaryExtraParams,
-) ext.Error!?*ArrayBox {
+    extra: kgdag_compiled.ExtraParams,
+) ext.Error!*ArrayBox {
     const bc = try computeBroadcast2(ab.layout(), bb.layout());
     const out_tmp = try ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt);
     const out_elems: u64 = out_tmp.elemCount();
@@ -9996,19 +10022,40 @@ fn runKgdagBinaryContig(
     }
     const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
     const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
-    const bopt = stock_binary.get_binary_op_type(binaryLayout(la), binaryLayout(lb));
-    if (bopt != .VectorVector) return null;
-    const total = std.math.cast(u32, la.data_size) orelse return ext.Error.InvalidShape;
+    const has_neg = layoutHasNegativeStride(la) or layoutHasNegativeStride(lb);
+    const bopt: stock_binary.BinaryOpType = if (has_neg) .General else stock_binary.get_binary_op_type(binaryLayout(la), binaryLayout(lb));
+    if (bopt == .VectorVector) {
+        const total = std.math.cast(u32, la.data_size) orelse return ext.Error.InvalidShape;
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.BinaryKind, d: ext.DType, at: ext.Tensor, bt: ext.Tensor, tot: u32, ex: kgdag_compiled.ExtraParams) ext.Error!void {
+                try kgdag_compiled.encodeBinaryContig(ctx, enc, k, d, at, bt, outs[0].outputTensor(), tot, ex);
+            }
+        };
+        return try encodeOpAlloc1(
+            &.{ ab, bb },
+            .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = binaryOutputLayout(bopt, la, lb) },
+            Runner.run,
+            .{ kind, dt, try ab.gpuTensor(), try bb.gpuTensor(), total, extra },
+        );
+    }
+    const plan = kgdag_compiled.planBinaryStrided(
+        dt,
+        bopt,
+        bc.shape[0..bc.ndim],
+        la.strides[0..bc.ndim],
+        lb.strides[0..bc.ndim],
+        out_elems,
+    ) orelse return ext.Error.InvalidShape;
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.BinaryKind, d: ext.DType, at: ext.Tensor, bt: ext.Tensor, tot: u32, ex: stock_binary.BinaryExtraParams) ext.Error!void {
-            try kgdag_compiled.encodeBinaryContig(ctx, enc, k, d, at, bt, outs[0].outputTensor(), tot, ex);
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.BinaryKind, d: ext.DType, at: ext.Tensor, bt: ext.Tensor, pl: kgdag_compiled.StridedPlan2, ex: kgdag_compiled.ExtraParams) ext.Error!void {
+            try kgdag_compiled.encodeBinaryStrided(ctx, enc, k, d, at, bt, outs[0].outputTensor(), pl, ex);
         }
     };
     return try encodeOpAlloc1(
         &.{ ab, bb },
         .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = binaryOutputLayout(bopt, la, lb) },
         Runner.run,
-        .{ kind, dt, try ab.gpuTensor(), try bb.gpuTensor(), total, extra },
+        .{ kind, dt, try ab.gpuTensor(), try bb.gpuTensor(), plan, extra },
     );
 }
 
@@ -10020,52 +10067,18 @@ fn dispatchFusedChain(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchResult
     if ((m.kind == .relu or m.kind == .softplus) and in0.meta().ndim == 0) return ext.Error.InvalidShape;
     if (kgdag_compiled.UnaryKind.fromChainKind(m.kind)) |uk| {
         const target_dt: ext.DType = if (!isFloatDType(in0.meta().dtype)) .float32 else in0.meta().dtype;
-        if (try runKgdagUnaryContig(uk, in0, target_dt)) |box| return box;
-    } else if (kgdag_compiled.BinaryKind.fromChainKind(m.kind)) |bk| {
+        return try runKgdagUnary(uk, in0, target_dt);
+    }
+    if (kgdag_compiled.BinaryKind.fromChainKind(m.kind)) |bk| {
         const in1 = ext_inputs[m.in1.?];
-        const extra: stock_binary.BinaryExtraParams = if (bk == .swiglu_oai) .{
+        const extra: kgdag_compiled.ExtraParams = if (bk == .swiglu_oai) .{
             .p0 = m.scalar0_bits,
             .p1 = m.scalar1_bits,
             .p2 = m.scalar2_bits,
         } else .{};
-        if (try runKgdagBinaryContig(bk, in0, in1, m.dtype, extra)) |box| return box;
+        return try runKgdagBinary(bk, in0, in1, m.dtype, extra);
     }
-    var out_arr = mlx_array_new();
-    errdefer _ = mlx_array_free(out_arr);
-    const rc: c_int = switch (m.kind) {
-        .silu => runStockUnary("compiled_silu", .FusedSilu, &out_arr, arrFromBox(in0), true),
-        .gelu => runStockUnary("compiled_gelu", .FusedGelu, &out_arr, arrFromBox(in0), true),
-        .gelu_approx => runStockUnary("compiled_gelu_approx", .FusedGeluApprox, &out_arr, arrFromBox(in0), true),
-        .gelu_approx_plain => runStockUnary("compiled_gelu_approx_plain", .FusedGeluApproxPlain, &out_arr, arrFromBox(in0), true),
-        .gelu_fast_approx => runStockUnary("compiled_gelu_fast_approx", .FusedGeluFastApprox, &out_arr, arrFromBox(in0), true),
-        .relu => runStockUnary("compiled_relu", .FusedRelu, &out_arr, arrFromBox(in0), true),
-        .relu2 => runStockUnary("compiled_relu2", .FusedRelu2, &out_arr, arrFromBox(in0), true),
-        .relu6 => runStockUnary("compiled_relu6", .FusedRelu6, &out_arr, arrFromBox(in0), true),
-        .softplus => runStockUnary("compiled_softplus", .FusedSoftplus, &out_arr, arrFromBox(in0), true),
-        .log_sigmoid => runStockUnary("compiled_log_sigmoid", .FusedLogSigmoid, &out_arr, arrFromBox(in0), true),
-        .softsign => runStockUnary("compiled_softsign", .FusedSoftsign, &out_arr, arrFromBox(in0), true),
-        .mish => runStockUnary("compiled_mish", .FusedMish, &out_arr, arrFromBox(in0), true),
-        .hardswish => runStockUnary("compiled_hardswish", .FusedHardswish, &out_arr, arrFromBox(in0), true),
-        .hard_tanh => runStockUnary("compiled_hard_tanh", .FusedHardTanh, &out_arr, arrFromBox(in0), true),
-        .celu1 => runStockUnary("compiled_celu1", .FusedCelu1, &out_arr, arrFromBox(in0), true),
-        .hc_act => runStockUnary("compiled_hc_act", .FusedHcAct, &out_arr, arrFromBox(in0), true),
-        .swiglu, .swiglu_f32, .geglu, .geglu_plain, .geglu_exact, .geglu_fast => blk: {
-            const in1 = ext_inputs[m.in1.?];
-            const bin_op = m.kind.stockBinaryOp().?;
-            break :blk runStockBinaryDirect("mlx_compile_binary", &out_arr, in0, in1, m.dtype, bin_op);
-        },
-        .swiglu_oai => blk: {
-            const in1 = ext_inputs[m.in1.?];
-            break :blk runStockBinaryDirectWithParams("mlx_compile_binary", &out_arr, in0, in1, m.dtype, .fused_swiglu_oai, .{
-                .alpha_bits = m.scalar0_bits,
-                .limit_bits = m.scalar1_bits,
-                .neg_limit_bits = m.scalar2_bits,
-            });
-        },
-        .gdn_g, .gdn_g_beta => unreachable,
-    };
-    if (rc != 0) return ext.Error.InvalidShape;
-    return deviceBoxFromArr("dispatchFusedChain", out_arr) orelse ext.Error.InvalidShape;
+    return ext.Error.UnsupportedOperation;
 }
 
 pub const CompiledContiguity = struct { contiguous: bool, negative_strides: bool, layout: ?TensorLayout };
@@ -17865,10 +17878,7 @@ fn runStockUnary(comptime op_name: []const u8, op: stock_unary.UnaryOp, res: *ml
         return failErr("MLX has no kernel for this input");
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, pl: stock_unary.UnaryPlan) ext.Error!void {
-            try stock_unary.encodeUnary(ctx, enc, st, outs[0].outputTensor(), &pl);
-            if (pl.op != .FusedGeluApprox) return;
-            const id = fusion_match.noteGelu(enc, &pl, st, outs[0].outputTensor());
-            if (id != 0) outs[0].value_id.store(id, .monotonic);
+            return stock_unary.encodeUnary(ctx, enc, st, outs[0].outputTensor(), &pl);
         }
     };
     const out = encodeOpAlloc1(
@@ -18577,18 +18587,6 @@ fn runStockBinaryDirect(
     dt: ext.DType,
     bin_op: stock_binary.BinaryOp,
 ) c_int {
-    return runStockBinaryDirectWithParams(op_name, res, ab, bb, dt, bin_op, .{});
-}
-
-fn runStockBinaryDirectWithParams(
-    op_name: []const u8,
-    res: *mlx_array,
-    ab: *ArrayBox,
-    bb: *ArrayBox,
-    dt: ext.DType,
-    bin_op: stock_binary.BinaryOp,
-    extra_params: stock_binary.BinaryExtraParams,
-) c_int {
     const ops_arr = [_]mlx_array{ arrFromBox(ab), arrFromBox(bb) };
     const bc = computeBroadcast2(ab.layout(), bb.layout()) catch |err_val| return failOpErr(op_name, err_val, &ops_arr);
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt) catch |err_val| return failOpErr(op_name, err_val, &ops_arr);
@@ -18600,7 +18598,7 @@ fn runStockBinaryDirectWithParams(
     }
     const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
     const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
-    var plan = stock_binary.planBinary(
+    const plan = stock_binary.planBinary(
         bin_op,
         dt,
         bc.ndim,
@@ -18611,7 +18609,6 @@ fn runStockBinaryDirectWithParams(
         binaryLayout(lb),
         total,
     ) orelse return failOp(op_name, "invalid argument", &ops_arr);
-    plan.extra_params = extra_params;
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan, a_id: u32) ext.Error!void {
             try stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);

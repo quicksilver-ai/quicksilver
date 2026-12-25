@@ -685,6 +685,192 @@ struct MlxGdnBetaStoreF32 {
     }
 };
 
+// ── Strided / broadcast index_map hooks (`NodeRole.index_map`) ───────────────
+// Uses wrapping `qs_u32` multiply-add (zero signed-overflow UB in C++14/Metal) and returns a
+// signed `qs_i32` element offset supporting positive, zero (broadcast), and negative (flipped)
+// strides. Host validates exact 32-bit signed offset bounds in i128 before dispatch.
+
+struct MlxStridedAIdx {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i32 apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u32 nd = ctx.row_len;
+        qs_u32 off = ctx.row_idx * (qs_u32)ctx.qs__op_a0;
+        if (nd > 1u) off += ctx.col_idx * (qs_u32)ctx.qs__op_a1;
+        if (nd > 2u) off += ctx.k_idx * (qs_u32)ctx.qs__op_a2;
+        if (nd > 3u) {
+            off += ctx.batch_idx * (qs_u32)ctx.qs__op_a3;
+            off += ctx.group_idx * (qs_u32)ctx.qs__op_a4;
+            off += ctx.lane_idx * (qs_u32)ctx.qs__op_a5;
+            off += ctx.warp_idx * (qs_u32)ctx.qs__op_a6;
+            off += ctx.head_idx * (qs_u32)ctx.qs__op_a7;
+        }
+        return (qs_i32)off;
+    }
+};
+
+struct MlxStridedBIdx {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i32 apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u32 nd = ctx.row_len;
+        qs_u32 off = ctx.row_idx * (qs_u32)ctx.qs__op_b0;
+        if (nd > 1u) off += ctx.col_idx * (qs_u32)ctx.qs__op_b1;
+        if (nd > 2u) off += ctx.k_idx * (qs_u32)ctx.qs__op_b2;
+        if (nd > 3u) {
+            off += ctx.batch_idx * (qs_u32)ctx.qs__op_b3;
+            off += ctx.group_idx * (qs_u32)ctx.qs__op_b4;
+            off += ctx.lane_idx * (qs_u32)ctx.qs__op_b5;
+            off += ctx.warp_idx * (qs_u32)ctx.qs__op_b6;
+            off += ctx.head_idx * (qs_u32)ctx.qs__op_b7;
+        }
+        return (qs_i32)off;
+    }
+};
+
+// ── Signed-offset loaders & 2-input operand hooks for strided/flipped views ──
+
+struct MlxElemLoad1SignedBf16 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_in[(qs_i32)ctx.col_idx];
+    }
+};
+
+struct MlxElemLoad1SignedF16 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_in[(qs_i32)ctx.col_idx];
+    }
+};
+
+struct MlxElemLoad1SignedF32 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_in[(qs_i32)ctx.col_idx];
+    }
+};
+
+struct MlxMulBSignedBf16Hook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 act_gate, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        return MlxElemCodec::from_mlx(Multiply()(
+            MlxElemCodec::to_mlx(act_gate),
+            MlxElemCodec::to_mlx(ctx.qs__op_b_in[(qs_i32)ctx.k_idx])
+        ));
+#else
+        (void)ctx;
+        return act_gate;
+#endif
+    }
+};
+
+struct MlxMulBSignedF16Hook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_f16 apply(qs_f16 act_gate, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        return MlxElemCodec::from_mlx(Multiply()(
+            MlxElemCodec::to_mlx(act_gate),
+            MlxElemCodec::to_mlx(ctx.qs__op_b_in[(qs_i32)ctx.k_idx])
+        ));
+#else
+        (void)ctx;
+        return act_gate;
+#endif
+    }
+};
+
+struct MlxMulBSignedF32Hook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float act_gate, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        return Multiply()(act_gate, ctx.qs__op_b_in[(qs_i32)ctx.k_idx]);
+#else
+        (void)ctx;
+        return act_gate;
+#endif
+    }
+};
+
+struct MlxMulBCastF32SignedBf16Hook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float silu_gate_f32, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        float b_f32 = static_cast<float>(MlxElemCodec::to_mlx(ctx.qs__op_b_in[(qs_i32)ctx.k_idx]));
+        return Multiply()(silu_gate_f32, b_f32);
+#else
+        (void)ctx;
+        return silu_gate_f32;
+#endif
+    }
+};
+
+struct MlxMulBCastF32SignedF16Hook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float silu_gate_f32, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        float b_f32 = static_cast<float>(MlxElemCodec::to_mlx(ctx.qs__op_b_in[(qs_i32)ctx.k_idx]));
+        return Multiply()(silu_gate_f32, b_f32);
+#else
+        (void)ctx;
+        return silu_gate_f32;
+#endif
+    }
+};
+
+struct MlxSwigluOaiSignedBf16Hook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 gate, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        return MlxElemCodec::from_mlx(MlxSwigluOaiEval::run(
+            MlxElemCodec::to_mlx(gate),
+            MlxElemCodec::to_mlx(ctx.qs__op_b_in[(qs_i32)ctx.k_idx]),
+            ctx.qs__op_alpha_bits,
+            ctx.qs__op_limit_bits,
+            ctx.qs__op_neg_limit_bits
+        ));
+#else
+        (void)ctx;
+        return gate;
+#endif
+    }
+};
+
+struct MlxSwigluOaiSignedF16Hook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_f16 apply(qs_f16 gate, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        return MlxElemCodec::from_mlx(MlxSwigluOaiEval::run(
+            MlxElemCodec::to_mlx(gate),
+            MlxElemCodec::to_mlx(ctx.qs__op_b_in[(qs_i32)ctx.k_idx]),
+            ctx.qs__op_alpha_bits,
+            ctx.qs__op_limit_bits,
+            ctx.qs__op_neg_limit_bits
+        ));
+#else
+        (void)ctx;
+        return gate;
+#endif
+    }
+};
+
+struct MlxSwigluOaiSignedF32Hook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float gate, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        return MlxSwigluOaiEval::run(
+            gate,
+            ctx.qs__op_b_in[(qs_i32)ctx.k_idx],
+            ctx.qs__op_alpha_bits,
+            ctx.qs__op_limit_bits,
+            ctx.qs__op_neg_limit_bits
+        );
+#else
+        (void)ctx;
+        return gate;
+#endif
+    }
+};
+
 } // namespace qs_hooks
 
 #endif // QS_MLX_COMPILED_HOOKS_QKH_HPP

@@ -16246,19 +16246,37 @@ test "compile_fuse (#1351): prebuilt activation chain matcher and stock_binary r
             try std.testing.expectEqual(cf.ChainKind.gelu_fast_approx, (cf.matchChain(&n_fast, 2, &dts1) orelse return error.ExpectedMatch).kind);
         }
 
-        // 6. stock_binary unit mapping & kernel names for fused binary ops
+        // 6. KGDAG fusion catalog & strided planner for fused binary ops (and legacy hand-written ops removed)
+        const kc = qs.mlx.kgdag_compiled;
         const shp = [_]i32{ 2, 16 };
-        const str = [_]i64{ 16, 1 };
-        const dense: sb.ArrayLayout = .{ .data_size = 32, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
-        const p_swi = sb.planBinary(.fused_swiglu, dt, 2, &shp, &str, &str, dense, dense, 32) orelse return error.ExpectedPlan;
-        try std.testing.expect(std.mem.startsWith(u8, p_swi.fnNameZ(), "vv_FusedSwiglu"));
-        const p_geg = sb.planBinary(.fused_geglu, dt, 2, &shp, &str, &str, dense, dense, 32) orelse return error.ExpectedPlan;
-        try std.testing.expect(std.mem.startsWith(u8, p_geg.fnNameZ(), "vv_FusedGeglu"));
+        const str_a = [_]i64{ 16, 1 };
+        const str_b = [_]i64{ 0, 1 };
+        try std.testing.expectEqual(@as(?kc.BinaryKind, .swiglu), kc.BinaryKind.fromChainKind(.swiglu));
+        try std.testing.expectEqual(@as(?kc.BinaryKind, .geglu), kc.BinaryKind.fromChainKind(.geglu));
+        const sp2 = kc.planBinaryStrided(dt, .General, &shp, &str_a, &str_b, 32) orelse return error.ExpectedPlan;
+        try std.testing.expectEqual(@as(u32, 2), sp2.params.ndim);
+        try std.testing.expectEqual(@as(u32, 16), sp2.params.dim0);
+        try std.testing.expectEqual(@as(u32, 2), sp2.params.dim1);
+        try std.testing.expectEqual(@as(i32, 16), sp2.params.a1);
+        try std.testing.expectEqual(@as(i32, 0), sp2.params.b1);
+        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_vv_bf16") != null);
+        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_g_bf16") != null);
+        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_geglu_vv_bf16") != null);
+        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_geglu_g_bf16") != null);
     }
 
-    // Fused binary ops reject non-float dtypes cleanly.
-    try std.testing.expect(!sb.hasStockKernel(.fused_swiglu, .int32));
-    try std.testing.expect(!sb.hasStockKernel(.fused_geglu, .bool_));
+    // Legacy hand-written compiled fusion units are deleted; only KGDAG units serve them.
+    try std.testing.expect(!@hasField(sb.BinaryOp, "fused_swiglu"));
+    try std.testing.expect(!@hasField(sb.BinaryOp, "fused_geglu"));
+    // Strided planner refuses i32 offset overflow cleanly (falls through to 64-bit compile_kernel).
+    const huge_shp = [_]i32{ 1024, 1024 };
+    const huge_str = [_]i64{ 4_000_000, 1 };
+    try std.testing.expectEqual(@as(?qs.mlx.kgdag_compiled.StridedPlan1, null), qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &huge_shp, &huge_str, 1024 * 1024));
+    // Negative-stride flipped 7D view fits in i32 and produces exact negative strides.
+    const flip_shp = [_]i32{ 2, 2, 2, 2, 2, 2, 3 };
+    const flip_str = [_]i64{ -96, -48, -24, -12, -6, -3, -1 };
+    const fp = qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &flip_shp, &flip_str, 192) orelse return error.ExpectedPlan;
+    try std.testing.expectEqual(@as(i32, -1), fp.params.a0);
 }
 
 test "#1369: captureStart / captureStop route through hal.VTable and QsBackendVTable C bridge" {
@@ -16592,15 +16610,16 @@ test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_bet
                 try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_oai, 7, &dts_mix));
             }
 
-            // stock_binary kernel availability & naming for fused_swiglu_oai
+            // KGDAG kernel availability & strided planning for swiglu_oai
+            const kc = qs.mlx.kgdag_compiled;
             const shp = [_]i32{ 2, 16 };
-            const str = [_]i64{ 16, 1 };
-            const dense: sb.ArrayLayout = .{ .data_size = 32, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
-            const p_oai = sb.planBinary(.fused_swiglu_oai, dt, 2, &shp, &str, &str, dense, dense, 32) orelse return error.ExpectedPlan;
-            try std.testing.expect(std.mem.startsWith(u8, p_oai.fnNameZ(), "vv_FusedSwigluOai"));
-            try std.testing.expect(sb.hasStockKernel(.fused_swiglu_oai, dt));
-            try std.testing.expect(!sb.hasStockKernel(.fused_swiglu_oai, .int32));
-            try std.testing.expect(!sb.hasStockKernel(.fused_swiglu_oai, .bool_));
+            const str_a = [_]i64{ 16, 1 };
+            const str_b = [_]i64{ 1, 2 };
+            try std.testing.expectEqual(@as(?kc.BinaryKind, .swiglu_oai), kc.BinaryKind.fromChainKind(.swiglu_oai));
+            try std.testing.expect(kc.planBinaryStrided(dt, .General, &shp, &str_a, &str_b, 32) != null);
+            try std.testing.expect(!@hasField(sb.BinaryOp, "fused_swiglu_oai"));
+            try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_oai_vv_bf16") != null);
+            try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_oai_g_bf16") != null);
         }
     }
 }

@@ -148,12 +148,26 @@ pub fn unaryContigGraphId(
     return "mlx_u1_" ++ chain.id ++ "_" ++ variant.suffix() ++ "_" ++ dt.suffix();
 }
 
+pub fn unaryStridedGraphId(
+    comptime chain: UnaryChain,
+    comptime dt: FloatDTypeTag,
+) []const u8 {
+    return "mlx_u1_" ++ chain.id ++ "_g_" ++ dt.suffix();
+}
+
 pub fn binaryContigGraphId(
     comptime chain_id: []const u8,
     comptime variant: ContigVariant,
     comptime dt: FloatDTypeTag,
 ) []const u8 {
     return "mlx_b2_" ++ chain_id ++ "_" ++ variant.binSuffix() ++ "_" ++ dt.suffix();
+}
+
+pub fn binaryStridedGraphId(
+    comptime chain_id: []const u8,
+    comptime dt: FloatDTypeTag,
+) []const u8 {
+    return "mlx_b2_" ++ chain_id ++ "_g_" ++ dt.suffix();
 }
 
 pub fn gdnGGraphId(comptime pair: GdnDTypePair) []const u8 {
@@ -166,13 +180,13 @@ pub fn gdnGBetaGraphId(comptime pair: GdnDTypePair) []const u8 {
 
 pub const TABLE_LEN: usize =
     (GDN_DTYPE_PAIRS.len * 2) +
-    (BINARY_GATED_CHAINS.len * CONTIG_VARIANTS.len * FLOAT_DTYPES.len) +
-    (HALF_DTYPES.len * CONTIG_VARIANTS.len) +
-    (FLOAT_DTYPES.len * CONTIG_VARIANTS.len) +
-    (UNARY_CHAINS.len * CONTIG_VARIANTS.len * FLOAT_DTYPES.len);
+    (BINARY_GATED_CHAINS.len * (CONTIG_VARIANTS.len + 1) * FLOAT_DTYPES.len) +
+    (HALF_DTYPES.len * (CONTIG_VARIANTS.len + 1)) +
+    (FLOAT_DTYPES.len * (CONTIG_VARIANTS.len + 1)) +
+    (UNARY_CHAINS.len * (CONTIG_VARIANTS.len + 1) * FLOAT_DTYPES.len);
 
 pub const TABLE: [TABLE_LEN]Reference = blk: {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(300_000);
     var out: [TABLE_LEN]Reference = undefined;
     var idx: usize = 0;
 
@@ -203,6 +217,14 @@ pub const TABLE: [TABLE_LEN]Reference = blk: {
                 idx += 1;
             }
         }
+        for (FLOAT_DTYPES) |dt| {
+            out[idx] = .{
+                .graph_id = binaryStridedGraphId(chain.id, dt),
+                .prelude = .compiled,
+                .ref_desc = chain.ref_desc,
+            };
+            idx += 1;
+        }
     }
     for (CONTIG_VARIANTS) |variant| {
         for (HALF_DTYPES) |dt| {
@@ -214,6 +236,14 @@ pub const TABLE: [TABLE_LEN]Reference = blk: {
             idx += 1;
         }
     }
+    for (HALF_DTYPES) |dt| {
+        out[idx] = .{
+            .graph_id = binaryStridedGraphId("swiglu_f32", dt),
+            .prelude = .compiled,
+            .ref_desc = "AsType Sigmoid Multiply AsType Multiply AsType",
+        };
+        idx += 1;
+    }
     for (CONTIG_VARIANTS) |variant| {
         for (FLOAT_DTYPES) |dt| {
             out[idx] = .{
@@ -223,6 +253,14 @@ pub const TABLE: [TABLE_LEN]Reference = blk: {
             };
             idx += 1;
         }
+    }
+    for (FLOAT_DTYPES) |dt| {
+        out[idx] = .{
+            .graph_id = binaryStridedGraphId("swiglu_oai", dt),
+            .prelude = .compiled,
+            .ref_desc = "Maximum Minimum Add Minimum Multiply Sigmoid Multiply Multiply",
+        };
+        idx += 1;
     }
     for (UNARY_CHAINS) |chain| {
         for (CONTIG_VARIANTS) |variant| {
@@ -234,6 +272,14 @@ pub const TABLE: [TABLE_LEN]Reference = blk: {
                 };
                 idx += 1;
             }
+        }
+        for (FLOAT_DTYPES) |dt| {
+            out[idx] = .{
+                .graph_id = unaryStridedGraphId(chain, dt),
+                .prelude = .compiled,
+                .ref_desc = chain.ref_desc,
+            };
+            idx += 1;
         }
     }
     if (idx != TABLE_LEN) @compileError("mlx_references.TABLE length mismatch");

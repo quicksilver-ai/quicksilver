@@ -118,6 +118,7 @@ typedef atomic_uint        qs_atomic_u32;
     , uint2 qs_gid2 [[thread_position_in_grid]]
 #define QS_METAL_GRID3_ATTRS \
     , uint3 qs_gid3 [[thread_position_in_grid]]
+#define QS_METAL_GRID3_PASS_ATTRS , qs_gid3
 #define QS_METAL_TG1_TID_ATTRS \
     , uint qs_tg1 [[threadgroup_position_in_grid]] \
     , uint qs_tflat [[thread_index_in_threadgroup]]
@@ -258,6 +259,7 @@ typedef qs_u32             qs_atomic_u32;
 #define QS_METAL_MIN_TIDX_PASS_ATTRS
 #define QS_METAL_GRID2_ATTRS
 #define QS_METAL_GRID3_ATTRS
+#define QS_METAL_GRID3_PASS_ATTRS
 #define QS_METAL_TG1_TID_ATTRS
 #define QS_METAL_TG1_TID_LANE_SG_ATTRS
 #define QS_METAL_TG1_LANE_ATTRS

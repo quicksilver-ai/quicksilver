@@ -4,7 +4,9 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
 const test_operands = @import("qs_test_operands");
+const common = @import("common.zig");
 
 const binary = qs.mlx.stock_binary;
 
@@ -632,28 +634,27 @@ fn stockRefGdnContract(comptime a_dt: qs.DType, comptime al_dt: qs.DType) qs.op_
 }
 
 fn fillEdgeFloatBuf(dt: qs.DType, buf: *test_operands.OwnedTensor, n: usize, salt: u64) void {
-    var prng = std.Random.DefaultPrng.init(0xC011_5EED ^ salt);
-    const rng = prng.random();
+    var rng = test_operands.Rng.init(0xC011_5EED ^ salt);
     switch (dt) {
         .bfloat16 => {
             const s = buf.buf.sliceAs(u16, n).?;
             const sp = Dt.bf16.specials();
             for (s, 0..) |*dst, i| {
-                dst.* = if (i < sp.len) sp[i] else qs.f32ToBf16((rng.float(f32) * 24.0) - 12.0);
+                dst.* = if (i < sp.len) sp[i] else qs.f32ToBf16(rng.nextUnitF32() * 12.0);
             }
         },
         .float16 => {
             const s = buf.buf.sliceAs(u16, n).?;
             const sp = Dt.f16.specials();
             for (s, 0..) |*dst, i| {
-                dst.* = if (i < sp.len) sp[i] else @bitCast(@as(f16, @floatCast((rng.float(f32) * 24.0) - 12.0)));
+                dst.* = if (i < sp.len) sp[i] else @bitCast(@as(f16, @floatCast(rng.nextUnitF32() * 12.0)));
             }
         },
         .float32 => {
             const s = buf.buf.sliceAs(u32, n).?;
             const sp = [_]u32{ 0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001, 0x0080_0000, 0x3f80_0000, 0xbf80_0000, 0x4120_0000, 0xc120_0000, 0x4128_0000, 0x7f7f_ffff, 0xff7f_ffff, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000 };
             for (s, 0..) |*dst, i| {
-                dst.* = if (i < sp.len) sp[i] else @bitCast((rng.float(f32) * 24.0) - 12.0);
+                dst.* = if (i < sp.len) sp[i] else @bitCast(rng.nextUnitF32() * 12.0);
             }
         },
         else => unreachable,
@@ -869,4 +870,314 @@ test "fusion_mlx: kgdag_compiled op_contract refuses invalid dtype, zero size, a
     try std.testing.expectError(qs.Error.InvalidDType, kgdag_compiled.encodeBinaryContig(&ctx, &enc, .swiglu_f32, .float32, x_f32.tensor, x_f32.tensor, x_f32.tensor, 16, .{}));
     try std.testing.expectError(qs.Error.InvalidShape, kgdag_compiled.encodeGdnG(&ctx, &enc, .bfloat16, .bfloat16, x.tensor, x.tensor, x.tensor, x_f32.tensor, 16, 0));
     enc.end();
+}
+
+// ── Strided & broadcast KGDAG compiled kernel parity (all 68 strided graphs) ──
+
+fn materializeStridedView(
+    dt: qs.DType,
+    raw_bytes: []const u8,
+    base_elem: usize,
+    shape: []const i32,
+    strides: []const i64,
+    dst_bytes: []u8,
+) void {
+    const eb = dt.byteSize();
+    var total: usize = 1;
+    for (shape) |d| total *= @intCast(d);
+    for (0..total) |flat| {
+        var rem = flat;
+        var off: i64 = @intCast(base_elem);
+        var ax = shape.len;
+        while (ax > 0) {
+            ax -= 1;
+            const dim: usize = @intCast(shape[ax]);
+            const coord: i64 = @intCast(rem % dim);
+            rem /= dim;
+            off += coord * strides[ax];
+        }
+        const src_idx: usize = @intCast(off);
+        @memcpy(dst_bytes[flat * eb ..][0..eb], raw_bytes[src_idx * eb ..][0..eb]);
+    }
+}
+
+test "fusion_mlx: kgdag_compiled params and buffer slots match mlx_compiled_graphs ABI" {
+    const mc = fusion.mlx_compiled_graphs;
+    try std.testing.expectEqual(@sizeOf(mc.ElemContigParams), @sizeOf(kgdag_compiled.ContigParams));
+    try std.testing.expectEqual(@sizeOf(mc.SwigluOaiContigParams), @sizeOf(kgdag_compiled.SwigluOaiParams));
+    try std.testing.expectEqual(@sizeOf(mc.GdnGParams), @sizeOf(kgdag_compiled.GdnGParams));
+    try std.testing.expectEqual(@sizeOf(mc.Strided1Params), @sizeOf(kgdag_compiled.Strided1Params));
+    try std.testing.expectEqual(@sizeOf(mc.Strided2Params), @sizeOf(kgdag_compiled.Strided2Params));
+    try std.testing.expectEqual(@sizeOf(mc.SwigluOaiStridedParams), @sizeOf(kgdag_compiled.SwigluOaiStridedParams));
+
+    try std.testing.expectEqual(@as(u32, 0), comptime common.fusionBufSlot(mc.graph_mlx_u1_silu_g_bf16.single, "x_in"));
+    try std.testing.expectEqual(@as(u32, 1), comptime common.fusionBufSlot(mc.graph_mlx_u1_silu_g_bf16.single, "y_out"));
+    try std.testing.expectEqual(@as(u32, 2), comptime common.fusionParamsSlot(mc.graph_mlx_u1_silu_g_bf16.single));
+
+    try std.testing.expectEqual(@as(u32, 0), comptime common.fusionBufSlot(mc.graph_mlx_b2_swiglu_g_bf16.single, "x_in"));
+    try std.testing.expectEqual(@as(u32, 1), comptime common.fusionBufSlot(mc.graph_mlx_b2_swiglu_g_bf16.single, "b_in"));
+    try std.testing.expectEqual(@as(u32, 2), comptime common.fusionBufSlot(mc.graph_mlx_b2_swiglu_g_bf16.single, "y_out"));
+    try std.testing.expectEqual(@as(u32, 3), comptime common.fusionParamsSlot(mc.graph_mlx_b2_swiglu_g_bf16.single));
+    try std.testing.expectEqual(@as(u32, 3), comptime common.fusionParamsSlot(mc.graph_mlx_b2_swiglu_oai_g_bf16.single));
+}
+
+test "fusion_mlx: all 48 KGDAG 1-input strided kernels match Stock MLX 0.33.0 across 1D/2D/7D-flipped/8D-transposed views" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const StridedCase = struct {
+        shape: []const i32,
+        strides: []const i64,
+        base_elem: usize,
+        raw_elems: usize,
+        total: u32,
+    };
+    const cases = [_]StridedCase{
+        // 1D flipped negative-stride view: x[::-1]
+        .{ .shape = &.{257}, .strides = &.{-1}, .base_elem = 256, .raw_elems = 257, .total = 257 },
+        // 2D transposed view: [17, 19]^T -> [19, 17]
+        .{ .shape = &.{ 19, 17 }, .strides = &.{ 1, 19 }, .base_elem = 0, .raw_elems = 323, .total = 323 },
+        // 7D flipped negative-stride view
+        .{ .shape = &.{ 2, 2, 2, 2, 2, 2, 3 }, .strides = &.{ -96, -48, -24, -12, -6, -3, -1 }, .base_elem = 191, .raw_elems = 192, .total = 192 },
+        // 8D transposed non-contiguous view (axes swapped pairwise)
+        .{ .shape = &.{ 2, 2, 2, 2, 2, 2, 2, 3 }, .strides = &.{ 96, 192, 24, 48, 6, 12, 1, 2 }, .base_elem = 0, .raw_elems = 384, .total = 384 },
+    };
+    const float_dts = [_]qs.DType{ .bfloat16, .float16, .float32 };
+    const kinds = std.enums.values(kgdag_compiled.UnaryKind);
+
+    inline for (float_dts) |dt| {
+        const suf = switch (dt) {
+            .bfloat16 => "bf16",
+            .float16 => "f16",
+            .float32 => "f32",
+            else => unreachable,
+        };
+        const ref_pso = try compile(&ctx, STOCK_REF_SRC, "stock_ref_u1_" ++ suf);
+        const ref_c = comptime stockRefU1Contract(dt);
+        for (cases, 0..) |sc, ci| {
+            var raw = try test_operands.allocOut(&ctx, &.{@intCast(sc.raw_elems)}, dt);
+            defer raw.deinit();
+            var x_ref = try test_operands.allocOut(&ctx, &.{@intCast(sc.total)}, dt);
+            defer x_ref.deinit();
+            var want = try test_operands.allocOut(&ctx, &.{@intCast(sc.total)}, dt);
+            defer want.deinit();
+            var got = try test_operands.allocOut(&ctx, &.{@intCast(sc.total)}, dt);
+            defer got.deinit();
+
+            fillEdgeFloatBuf(dt, &raw, sc.raw_elems, 0x5701 ^ (@as(u64, ci) << 8) ^ @intFromEnum(dt));
+            const nbytes = @as(usize, sc.total) * dt.byteSize();
+            materializeStridedView(dt, raw.buf.sliceAs(u8, sc.raw_elems * dt.byteSize()).?, sc.base_elem, sc.shape, sc.strides, x_ref.buf.sliceAs(u8, nbytes).?);
+
+            var x_view = try raw.tensor.advanceBytes(sc.base_elem * dt.byteSize());
+            x_view.ndim = @intCast(sc.shape.len);
+            for (sc.shape, sc.strides, 0..) |d_i, s_i, ax| {
+                x_view.shape[ax] = d_i;
+                x_view.strides[ax] = s_i;
+            }
+            const pl = kgdag_compiled.planUnaryStrided(dt, sc.shape, sc.strides, sc.total) orelse return error.ExpectedPlan;
+
+            for (kinds, 0..) |k, op_idx| {
+                var cb = try ctx.beginCommandBuffer(false);
+                defer cb.release();
+                var enc = try cb.beginCompute();
+                const rf: qs.op_contract.Facts(StockRefU1Arg) = .init(.{ .x = x_ref.tensor.facts(), .out = want.tensor.facts() });
+                const rv = try qs.op_contract.validate(&ref_c, .ref, &rf, .{ .n = sc.total });
+                try enc.bindPipeline(rv.ticket(), ref_pso);
+                try enc.setTensorReadOnly(x_ref.tensor, 0);
+                try enc.setTensor(want.tensor, 1);
+                var rp: StockRefParams = .{ .n = sc.total, .op = @intCast(op_idx), .p0 = 0, .p1 = 0, .p2 = 0 };
+                try enc.setValue(StockRefParams, &rp, 2);
+                try enc.launchThreads(rv.ticket(), .{ sc.total, 1, 1 }, .{ @min(sc.total, ref_pso.max_tg_threads), 1, 1 });
+
+                try kgdag_compiled.encodeUnaryStrided(&ctx, &enc, k, dt, x_view, got.tensor, pl);
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                try std.testing.expectEqualSlices(u8, want.buf.sliceAs(u8, nbytes).?, got.buf.sliceAs(u8, nbytes).?);
+            }
+        }
+    }
+}
+
+test "fusion_mlx: all 20 KGDAG 2-input strided/broadcast kernels match Stock MLX 0.33.0 across sv/vs/ss/2D/7D-flipped/8D-transposed views" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const StridedBinCase = struct {
+        bopt: binary.BinaryOpType,
+        shape: []const i32,
+        a_strides: []const i64,
+        b_strides: []const i64,
+        a_base: usize,
+        b_base: usize,
+        a_raw: usize,
+        b_raw: usize,
+        total: u32,
+    };
+    const cases = [_]StridedBinCase{
+        // ScalarVector (small + large WPT=4/2 tail)
+        .{ .bopt = .ScalarVector, .shape = &.{257}, .a_strides = &.{0}, .b_strides = &.{1}, .a_base = 0, .b_base = 0, .a_raw = 1, .b_raw = 257, .total = 257 },
+        .{ .bopt = .ScalarVector, .shape = &.{65539}, .a_strides = &.{0}, .b_strides = &.{1}, .a_base = 0, .b_base = 0, .a_raw = 1, .b_raw = 65539, .total = 65539 },
+        // VectorScalar
+        .{ .bopt = .VectorScalar, .shape = &.{257}, .a_strides = &.{1}, .b_strides = &.{0}, .a_base = 0, .b_base = 0, .a_raw = 257, .b_raw = 1, .total = 257 },
+        // ScalarScalar
+        .{ .bopt = .ScalarScalar, .shape = &.{1}, .a_strides = &.{0}, .b_strides = &.{0}, .a_base = 0, .b_base = 0, .a_raw = 1, .b_raw = 1, .total = 1 },
+        // 2D transposed A + broadcast row B
+        .{ .bopt = .General, .shape = &.{ 19, 17 }, .a_strides = &.{ 1, 19 }, .b_strides = &.{ 0, 1 }, .a_base = 0, .b_base = 0, .a_raw = 323, .b_raw = 17, .total = 323 },
+        // 7D flipped negative-stride A + 7D strided B
+        .{ .bopt = .General, .shape = &.{ 2, 2, 2, 2, 2, 2, 3 }, .a_strides = &.{ -96, -48, -24, -12, -6, -3, -1 }, .b_strides = &.{ 0, 24, 12, 6, 3, 1, 48 }, .a_base = 191, .b_base = 0, .a_raw = 192, .b_raw = 192, .total = 192 },
+        // 8D transposed A + 8D differently transposed B
+        .{ .bopt = .General, .shape = &.{ 2, 2, 2, 2, 2, 2, 2, 3 }, .a_strides = &.{ 96, 192, 24, 48, 6, 12, 1, 2 }, .b_strides = &.{ 192, 96, 48, 24, 12, 6, 0, 1 }, .a_base = 0, .b_base = 0, .a_raw = 384, .b_raw = 384, .total = 384 },
+    };
+    const float_dts = [_]qs.DType{ .bfloat16, .float16, .float32 };
+    const kinds = std.enums.values(kgdag_compiled.BinaryKind);
+
+    inline for (float_dts) |dt| {
+        const suf = switch (dt) {
+            .bfloat16 => "bf16",
+            .float16 => "f16",
+            .float32 => "f32",
+            else => unreachable,
+        };
+        const ref_pso = try compile(&ctx, STOCK_REF_SRC, "stock_ref_b2_" ++ suf);
+        const ref_c = comptime stockRefB2Contract(dt);
+        const oai_alpha = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 1.702).?;
+        const oai_limit = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 7.0).?;
+        const oai_neg_limit = qs.mlx.compile_fuse.f32ToDTypeBits(dt, -7.0).?;
+
+        for (cases, 0..) |sc, ci| {
+            var a_raw = try test_operands.allocOut(&ctx, &.{@intCast(sc.a_raw)}, dt);
+            defer a_raw.deinit();
+            var b_raw = try test_operands.allocOut(&ctx, &.{@intCast(sc.b_raw)}, dt);
+            defer b_raw.deinit();
+            var a_ref = try test_operands.allocOut(&ctx, &.{@intCast(sc.total)}, dt);
+            defer a_ref.deinit();
+            var b_ref = try test_operands.allocOut(&ctx, &.{@intCast(sc.total)}, dt);
+            defer b_ref.deinit();
+            var want = try test_operands.allocOut(&ctx, &.{@intCast(sc.total)}, dt);
+            defer want.deinit();
+            var got = try test_operands.allocOut(&ctx, &.{@intCast(sc.total)}, dt);
+            defer got.deinit();
+
+            fillEdgeFloatBuf(dt, &a_raw, sc.a_raw, 0x57A1 ^ (@as(u64, ci) << 8) ^ @intFromEnum(dt));
+            fillEdgeFloatBuf(dt, &b_raw, sc.b_raw, 0x57B2 ^ (@as(u64, ci) << 8) ^ @intFromEnum(dt));
+            const nbytes = @as(usize, sc.total) * dt.byteSize();
+            materializeStridedView(dt, a_raw.buf.sliceAs(u8, sc.a_raw * dt.byteSize()).?, sc.a_base, sc.shape, sc.a_strides, a_ref.buf.sliceAs(u8, nbytes).?);
+            materializeStridedView(dt, b_raw.buf.sliceAs(u8, sc.b_raw * dt.byteSize()).?, sc.b_base, sc.shape, sc.b_strides, b_ref.buf.sliceAs(u8, nbytes).?);
+
+            var a_view = try a_raw.tensor.advanceBytes(sc.a_base * dt.byteSize());
+            a_view.ndim = @intCast(sc.shape.len);
+            var b_view = try b_raw.tensor.advanceBytes(sc.b_base * dt.byteSize());
+            b_view.ndim = @intCast(sc.shape.len);
+            for (sc.shape, sc.a_strides, sc.b_strides, 0..) |d_i, sa, sb, ax| {
+                a_view.shape[ax] = d_i;
+                a_view.strides[ax] = sa;
+                b_view.shape[ax] = d_i;
+                b_view.strides[ax] = sb;
+            }
+            const pl = kgdag_compiled.planBinaryStrided(dt, sc.bopt, sc.shape, sc.a_strides, sc.b_strides, sc.total) orelse return error.ExpectedPlan;
+
+            inline for (kinds, 0..) |k, op_idx| {
+                if (comptime k.supports(dt)) {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    defer cb.release();
+                    var enc = try cb.beginCompute();
+                    const rf: qs.op_contract.Facts(StockRefB2Arg) = .init(.{ .a = a_ref.tensor.facts(), .b = b_ref.tensor.facts(), .out = want.tensor.facts() });
+                    const rv = try qs.op_contract.validate(&ref_c, .ref, &rf, .{ .n = sc.total });
+                    try enc.bindPipeline(rv.ticket(), ref_pso);
+                    try enc.setTensorReadOnly(a_ref.tensor, 0);
+                    try enc.setTensorReadOnly(b_ref.tensor, 1);
+                    try enc.setTensor(want.tensor, 2);
+                    var rp: StockRefParams = .{ .n = sc.total, .op = @intCast(op_idx), .p0 = oai_alpha, .p1 = oai_limit, .p2 = oai_neg_limit };
+                    try enc.setValue(StockRefParams, &rp, 3);
+                    try enc.launchThreads(rv.ticket(), .{ sc.total, 1, 1 }, .{ @min(sc.total, ref_pso.max_tg_threads), 1, 1 });
+
+                    try kgdag_compiled.encodeBinaryStrided(&ctx, &enc, k, dt, a_view, b_view, got.tensor, pl, .{
+                        .p0 = oai_alpha,
+                        .p1 = oai_limit,
+                        .p2 = oai_neg_limit,
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+
+                    try std.testing.expectEqualSlices(u8, want.buf.sliceAs(u8, nbytes).?, got.buf.sliceAs(u8, nbytes).?);
+                }
+            }
+        }
+    }
+}
+
+fn siluBody(out: *abi.mlx_vector_array, in: abi.mlx_vector_array, _: ?*anyopaque) callconv(.c) c_int {
+    const st = abi.mlx_default_gpu_stream_new();
+    var a: [3]abi.mlx_array = undefined;
+    for (&a) |*v| v.* = abi.mlx_array_new();
+    defer for (a) |v| {
+        _ = abi.mlx_array_free(v);
+    };
+    if (abi.mlx_vector_array_get(&a[0], in, 0) != 0) return -1;
+    if (abi.mlx_sigmoid(&a[1], a[0], st) != 0) return -1;
+    if (abi.mlx_multiply(&a[2], a[0], a[1], st) != 0) return -1;
+    if (out.ctx != null) _ = abi.mlx_vector_array_free(out.*);
+    out.* = abi.mlx_vector_array_new_value(a[2]);
+    return 0;
+}
+
+test "fusion_mlx: mlx_compile routes contiguous, flipped negative-stride, and transposed views through KGDAG with 0-ULP parity" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const a = std.testing.allocator;
+    const st = abi.mlx_default_gpu_stream_new();
+
+    const raw_silu = abi.mlx_closure_new_func_payload(siluBody, null, null);
+    defer _ = abi.mlx_closure_free(raw_silu);
+    var comp_silu: abi.mlx_closure = .{ .ctx = null };
+    try call(abi.mlx_compile(&comp_silu, raw_silu, false));
+    defer _ = abi.mlx_closure_free(comp_silu);
+
+    var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x5700_1351 });
+    defer case.deinit();
+    const opts: test_operands.InputOpts = .{ .layout = .packed_no_contract };
+    const x2d = (try case.mlxInput("x2d", .bfloat16, &.{ 17, 19 }, opts)).mlx_arr.?;
+
+    // 1. Contiguous call on compiled silu
+    // 2. Transposed non-contiguous view on same compiled silu
+    var x_t = abi.mlx_array_new();
+    defer _ = abi.mlx_array_free(x_t);
+    try call(abi.mlx_transpose(&x_t, x2d, st));
+    // 3. Flipped negative-stride 2D view via mlx_as_strided
+    var x_flip = abi.mlx_array_new();
+    defer _ = abi.mlx_array_free(x_flip);
+    const fshape = [_]c_int{ 17, 19 };
+    const fstrides = [_]i64{ -19, -1 };
+    try call(abi.mlx_as_strided(&x_flip, x2d, &fshape, 2, &fstrides, 2, 17 * 19 - 1, st));
+
+    for ([_]abi.mlx_array{ x2d, x_t, x_flip }) |inp| {
+        const before_fused = qs.mlx.compile_fuse.fusedCount();
+        const ins = abi.mlx_vector_array_new_value(inp);
+        var outs = abi.mlx_vector_array_new();
+        const rc = abi.mlx_closure_apply(&outs, comp_silu, ins);
+        _ = abi.mlx_vector_array_free(ins);
+        try call(rc);
+        var got_arr = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(got_arr);
+        try call(abi.mlx_vector_array_get(&got_arr, outs, 0));
+        _ = abi.mlx_vector_array_free(outs);
+        try std.testing.expect(qs.mlx.compile_fuse.fusedCount() > before_fused);
+
+        // Reference via separate stock sigmoid + multiply
+        var sig = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(sig);
+        var ref_arr = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(ref_arr);
+        try call(abi.mlx_sigmoid(&sig, inp, st));
+        try call(abi.mlx_multiply(&ref_arr, inp, sig, st));
+
+        const n: usize = 17 * 19;
+        var want_bits: [n]u16 = undefined;
+        var got_bits: [n]u16 = undefined;
+        try read(ref_arr, &want_bits);
+        try read(got_arr, &got_bits);
+        try std.testing.expectEqualSlices(u16, &want_bits, &got_bits);
+    }
+    try case.finish();
 }

@@ -4,6 +4,11 @@
 //! Every graph here is registered in `mlx_references.zig`, compiled under `.mlx_abi` (`.mlx_safe`),
 //! and assembled with the build-flattened stock MLX 0.33.0 operator prelude so every op executes
 //! verbatim stock MLX functors with 0-ULP bit parity.
+//!
+//! Covers all 214 compiled elementwise + GDN graphs:
+//! - 10 GDN decay (`gdn_g`, `gdn_g_beta`)
+//! - 40 2-input contiguous (`vv`, `vvn`) + 20 2-input strided/broadcast (`g`)
+//! - 96 1-input contiguous (`v`, `vn`) + 48 1-input strided (`g`)
 
 const c = @import("contract.zig");
 const tree = @import("tree.zig");
@@ -14,6 +19,8 @@ const mlx_ref = @import("mlx_references.zig");
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_F16: c.ValueType = .{ .dtype = .float16 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
+const VT_U32: c.ValueType = .{ .dtype = .uint32 };
+const VT_I32: c.ValueType = .{ .dtype = .int32 };
 
 fn vtFor(comptime dt: mlx_ref.FloatDTypeTag) c.ValueType {
     return switch (dt) {
@@ -103,7 +110,10 @@ const ROOT_CONSTRAINTS: c.OperandConstraints = .{
 };
 
 fn refCore(ctx: *tree.CpuRefContext) anyerror!void {
-    try ctx.record("mlx_elem_contig_core");
+    try ctx.record("mlx_elem_core");
+}
+fn refIdx(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("mlx_strided_idx");
 }
 fn refLoad(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("mlx_elem_load");
@@ -139,6 +149,108 @@ fn coreContract(comptime variant: mlx_ref.ContigVariant, comptime in_vt: c.Value
         .cpp_header = "fusion/mlx_compiled_cores.qkh.hpp",
     };
 }
+
+fn stridedCoreContract(comptime in_vt: c.ValueType, comptime out_vt: c.ValueType) c.NodeContract {
+    return .{
+        .role = .core_map,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &graphs.TILE_1x64x16,
+        .type_pairs = &.{.{ .in = in_vt, .out = out_vt }},
+        .width_ratio = graphs.RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "ndim", .spec = .scalar_u32, .required = true },
+            .{ .name = "dim0", .spec = .scalar_u32, .required = true },
+            .{ .name = "dim1", .spec = .scalar_u32, .required = true },
+            .{ .name = "rest", .spec = .scalar_u32, .required = true },
+            .{ .name = "wpt", .spec = .scalar_u32, .required = true },
+            .{ .name = "s2", .spec = .scalar_u32, .required = true },
+            .{ .name = "s3", .spec = .scalar_u32, .required = true },
+            .{ .name = "s4", .spec = .scalar_u32, .required = true },
+            .{ .name = "s5", .spec = .scalar_u32, .required = true },
+            .{ .name = "s6", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = CTX_EMPTY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MlxElemStridedCore",
+        .cpp_header = "fusion/mlx_compiled_cores.qkh.hpp",
+    };
+}
+
+const node_strided_a_idx = tree.KernelNode.init(
+    "mlx_strided_a_idx",
+    .{
+        .role = .index_map,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &graphs.TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_I32 }},
+        .width_ratio = graphs.RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "a0", .spec = .scalar_i32, .required = true },
+            .{ .name = "a1", .spec = .scalar_i32, .required = true },
+            .{ .name = "a2", .spec = .scalar_i32, .required = true },
+            .{ .name = "a3", .spec = .scalar_i32, .required = true },
+            .{ .name = "a4", .spec = .scalar_i32, .required = true },
+            .{ .name = "a5", .spec = .scalar_i32, .required = true },
+            .{ .name = "a6", .spec = .scalar_i32, .required = true },
+            .{ .name = "a7", .spec = .scalar_i32, .required = true },
+        },
+        .needs_context = FULL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MlxStridedAIdx",
+        .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
+    },
+    refIdx,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const node_strided_b_idx = tree.KernelNode.init(
+    "mlx_strided_b_idx",
+    .{
+        .role = .index_map,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &graphs.TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_I32 }},
+        .width_ratio = graphs.RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "b0", .spec = .scalar_i32, .required = true },
+            .{ .name = "b1", .spec = .scalar_i32, .required = true },
+            .{ .name = "b2", .spec = .scalar_i32, .required = true },
+            .{ .name = "b3", .spec = .scalar_i32, .required = true },
+            .{ .name = "b4", .spec = .scalar_i32, .required = true },
+            .{ .name = "b5", .spec = .scalar_i32, .required = true },
+            .{ .name = "b6", .spec = .scalar_i32, .required = true },
+            .{ .name = "b7", .spec = .scalar_i32, .required = true },
+        },
+        .needs_context = FULL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MlxStridedBIdx",
+        .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
+    },
+    refIdx,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const IDX_SLOTS_1: tree.MapIndexSlots = .{ .src_index = &node_strided_a_idx, .dst_index = null };
+const IDX_SLOTS_2: tree.MapIndexSlots = .{ .src_index = &node_strided_a_idx, .dst_index = &node_strided_b_idx };
 
 fn makeStoreNode(comptime dt: mlx_ref.FloatDTypeTag) tree.KernelNode {
     const vt = vtFor(dt);
@@ -182,10 +294,10 @@ fn storePtr(comptime dt: mlx_ref.FloatDTypeTag) *const tree.KernelNode {
     };
 }
 
-fn makeLoad1Node(comptime dt: mlx_ref.FloatDTypeTag, comptime next_node: ?*const tree.KernelNode) tree.KernelNode {
+fn makeLoad1Node(comptime dt: mlx_ref.FloatDTypeTag, comptime signed: bool, comptime next_node: ?*const tree.KernelNode) tree.KernelNode {
     const vt = vtFor(dt);
     return tree.KernelNode.init(
-        "mlx_elem_load1_" ++ dt.suffix(),
+        (if (signed) "mlx_elem_load1_s_" else "mlx_elem_load1_") ++ dt.suffix(),
         .{
             .role = .source_loader,
             .in_arity = 0,
@@ -202,7 +314,7 @@ fn makeLoad1Node(comptime dt: mlx_ref.FloatDTypeTag, comptime next_node: ?*const
             .load_schedule = .default,
             .block_m = 1,
             .block_k = 1,
-            .cpp_symbol = "MlxElemLoad1" ++ dt.cppSuffix(),
+            .cpp_symbol = (if (signed) "MlxElemLoad1Signed" else "MlxElemLoad1") ++ dt.cppSuffix(),
             .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
         },
         refLoad,
@@ -212,10 +324,10 @@ fn makeLoad1Node(comptime dt: mlx_ref.FloatDTypeTag, comptime next_node: ?*const
     );
 }
 
-fn makeMulBNode(comptime dt: mlx_ref.FloatDTypeTag) tree.KernelNode {
+fn makeMulBNode(comptime dt: mlx_ref.FloatDTypeTag, comptime signed: bool) tree.KernelNode {
     const vt = vtFor(dt);
     return tree.KernelNode.init(
-        "mlx_mul_b_" ++ dt.suffix(),
+        (if (signed) "mlx_mul_b_s_" else "mlx_mul_b_") ++ dt.suffix(),
         .{
             .role = .hook_epilogue,
             .in_arity = 1,
@@ -232,7 +344,7 @@ fn makeMulBNode(comptime dt: mlx_ref.FloatDTypeTag) tree.KernelNode {
             .load_schedule = .default,
             .block_m = 1,
             .block_k = 1,
-            .cpp_symbol = "MlxMulB" ++ dt.cppSuffix() ++ "Hook",
+            .cpp_symbol = (if (signed) "MlxMulBSigned" else "MlxMulB") ++ dt.cppSuffix() ++ "Hook",
             .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
         },
         refAct,
@@ -242,12 +354,19 @@ fn makeMulBNode(comptime dt: mlx_ref.FloatDTypeTag) tree.KernelNode {
     );
 }
 
-const mul_b_bf16 = makeMulBNode(.bf16);
-const mul_b_f16 = makeMulBNode(.f16);
-const mul_b_f32 = makeMulBNode(.f32);
+const mul_b_bf16 = makeMulBNode(.bf16, false);
+const mul_b_f16 = makeMulBNode(.f16, false);
+const mul_b_f32 = makeMulBNode(.f32, false);
+const mul_b_s_bf16 = makeMulBNode(.bf16, true);
+const mul_b_s_f16 = makeMulBNode(.f16, true);
+const mul_b_s_f32 = makeMulBNode(.f32, true);
 
-fn mulBPtr(comptime dt: mlx_ref.FloatDTypeTag) *const tree.KernelNode {
-    return switch (dt) {
+fn mulBPtr(comptime dt: mlx_ref.FloatDTypeTag, comptime signed: bool) *const tree.KernelNode {
+    return if (signed) switch (dt) {
+        .bf16 => &mul_b_s_bf16,
+        .f16 => &mul_b_s_f16,
+        .f32 => &mul_b_s_f32,
+    } else switch (dt) {
         .bf16 => &mul_b_bf16,
         .f16 => &mul_b_f16,
         .f32 => &mul_b_f32,
@@ -267,12 +386,41 @@ fn sameTypeSlot(comptime vt: c.ValueType) c.SlotContract {
     };
 }
 
+fn initMapGrid3(
+    comptime id: []const u8,
+    comptime nc: c.NodeContract,
+    comptime idx_slots: tree.MapIndexSlots,
+    comptime map_slots: tree.MapSlots,
+    comptime map_slot_contracts: tree.MapSlotContracts,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initWithIndex(
+                id,
+                nc,
+                ROOT_CONSTRAINTS,
+                0,
+                &.{},
+                .grid_3d,
+                .metal3_2,
+                refCore,
+                METAL_ONLY_BACKEND,
+                idx_slots,
+                tree.MapIndexSlotContracts.default_contracts,
+                map_slots,
+                map_slot_contracts,
+            ),
+        },
+    };
+}
+
 fn makeUnaryGraph(
     comptime chain: mlx_ref.UnaryChain,
-    comptime variant: mlx_ref.ContigVariant,
+    comptime variant: ?mlx_ref.ContigVariant,
     comptime dt: mlx_ref.FloatDTypeTag,
 ) tree.Graph {
     const vt = vtFor(dt);
+    const signed = variant == null;
     const act_node = comptime tree.KernelNode.init(
         "mlx_u1_act_" ++ chain.id ++ "_" ++ dt.suffix(),
         .{
@@ -297,29 +445,27 @@ fn makeUnaryGraph(
         null,
         null,
     );
-    const load_node = comptime makeLoad1Node(dt, &act_node);
+    const load_node = comptime makeLoad1Node(dt, signed, &act_node);
     const slot_contract = comptime sameTypeSlot(vt);
-    return .{
-        .single = .{
-            .map = tree.MapCore.init(
-                mlx_ref.unaryContigGraphId(chain, variant, dt),
-                coreContract(variant, vt, vt),
-                ROOT_CONSTRAINTS,
-                refCore,
-                METAL_ONLY_BACKEND,
-                .{ .in = &load_node, .store = storePtr(dt) },
-                .{ .in = slot_contract, .store = slot_contract },
-            ),
-        },
-    };
+    const graph_id = if (variant) |v| mlx_ref.unaryContigGraphId(chain, v, dt) else mlx_ref.unaryStridedGraphId(chain, dt);
+    const core = if (variant) |v| coreContract(v, vt, vt) else stridedCoreContract(vt, vt);
+    const idx_slots = if (signed) IDX_SLOTS_1 else tree.MapIndexSlots.none;
+    return initMapGrid3(
+        graph_id,
+        core,
+        idx_slots,
+        .{ .in = &load_node, .store = storePtr(dt) },
+        .{ .in = slot_contract, .store = slot_contract },
+    );
 }
 
 fn makeBinaryGatedGraph(
     comptime chain: mlx_ref.BinaryGatedChain,
-    comptime variant: mlx_ref.ContigVariant,
+    comptime variant: ?mlx_ref.ContigVariant,
     comptime dt: mlx_ref.FloatDTypeTag,
 ) tree.Graph {
     const vt = vtFor(dt);
+    const signed = variant == null;
     const act_node = comptime tree.KernelNode.init(
         "mlx_b2_act_" ++ chain.id ++ "_" ++ dt.suffix(),
         .{
@@ -342,30 +488,28 @@ fn makeBinaryGatedGraph(
         refAct,
         METAL_ONLY_BACKEND,
         null,
-        mulBPtr(dt),
+        mulBPtr(dt, signed),
     );
-    const load_node = comptime makeLoad1Node(dt, &act_node);
+    const load_node = comptime makeLoad1Node(dt, signed, &act_node);
     const slot_contract = comptime sameTypeSlot(vt);
-    return .{
-        .single = .{
-            .map = tree.MapCore.init(
-                mlx_ref.binaryContigGraphId(chain.id, variant, dt),
-                coreContract(variant, vt, vt),
-                ROOT_CONSTRAINTS,
-                refCore,
-                METAL_ONLY_BACKEND,
-                .{ .in = &load_node, .store = storePtr(dt) },
-                .{ .in = slot_contract, .store = slot_contract },
-            ),
-        },
-    };
+    const graph_id = if (variant) |v| mlx_ref.binaryContigGraphId(chain.id, v, dt) else mlx_ref.binaryStridedGraphId(chain.id, dt);
+    const core = if (variant) |v| coreContract(v, vt, vt) else stridedCoreContract(vt, vt);
+    const idx_slots = if (signed) IDX_SLOTS_2 else tree.MapIndexSlots.none;
+    return initMapGrid3(
+        graph_id,
+        core,
+        idx_slots,
+        .{ .in = &load_node, .store = storePtr(dt) },
+        .{ .in = slot_contract, .store = slot_contract },
+    );
 }
 
 fn makeSwigluF32Graph(
-    comptime variant: mlx_ref.ContigVariant,
+    comptime variant: ?mlx_ref.ContigVariant,
     comptime dt: mlx_ref.FloatDTypeTag,
 ) tree.Graph {
     const vt = vtFor(dt);
+    const signed = variant == null;
     const cast_from_f32 = comptime tree.KernelNode.init(
         "mlx_cast_from_f32_" ++ dt.suffix(),
         .{
@@ -391,7 +535,7 @@ fn makeSwigluF32Graph(
         null,
     );
     const mul_b_f32_cast = comptime tree.KernelNode.init(
-        "mlx_mul_b_cast_f32_" ++ dt.suffix(),
+        (if (signed) "mlx_mul_b_cast_f32_s_" else "mlx_mul_b_cast_f32_") ++ dt.suffix(),
         .{
             .role = .hook_epilogue,
             .in_arity = 1,
@@ -408,7 +552,7 @@ fn makeSwigluF32Graph(
             .load_schedule = .default,
             .block_m = 1,
             .block_k = 1,
-            .cpp_symbol = "MlxMulBCastF32" ++ dt.cppSuffix() ++ "Hook",
+            .cpp_symbol = (if (signed) "MlxMulBCastF32Signed" else "MlxMulBCastF32") ++ dt.cppSuffix() ++ "Hook",
             .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
         },
         refAct,
@@ -464,7 +608,7 @@ fn makeSwigluF32Graph(
         null,
         &silu_f32,
     );
-    const load_node = comptime makeLoad1Node(dt, &cast_to_f32);
+    const load_node = comptime makeLoad1Node(dt, signed, &cast_to_f32);
     const in_slot: c.SlotContract = .{
         .accepted_granularity = .element,
         .accepted_tiles = &graphs.TILE_1x64x16,
@@ -481,28 +625,26 @@ fn makeSwigluF32Graph(
         .supports_load_before_prologue = false,
     };
     const out_slot = comptime sameTypeSlot(vt);
-    return .{
-        .single = .{
-            .map = tree.MapCore.init(
-                mlx_ref.binaryContigGraphId("swiglu_f32", variant, dt),
-                coreContract(variant, vt, vt),
-                ROOT_CONSTRAINTS,
-                refCore,
-                METAL_ONLY_BACKEND,
-                .{ .in = &load_node, .store = storePtr(dt) },
-                .{ .in = in_slot, .store = out_slot },
-            ),
-        },
-    };
+    const graph_id = if (variant) |v| mlx_ref.binaryContigGraphId("swiglu_f32", v, dt) else mlx_ref.binaryStridedGraphId("swiglu_f32", dt);
+    const core = if (variant) |v| coreContract(v, vt, vt) else stridedCoreContract(vt, vt);
+    const idx_slots = if (signed) IDX_SLOTS_2 else tree.MapIndexSlots.none;
+    return initMapGrid3(
+        graph_id,
+        core,
+        idx_slots,
+        .{ .in = &load_node, .store = storePtr(dt) },
+        .{ .in = in_slot, .store = out_slot },
+    );
 }
 
 fn makeSwigluOaiGraph(
-    comptime variant: mlx_ref.ContigVariant,
+    comptime variant: ?mlx_ref.ContigVariant,
     comptime dt: mlx_ref.FloatDTypeTag,
 ) tree.Graph {
     const vt = vtFor(dt);
+    const signed = variant == null;
     const oai_node = comptime tree.KernelNode.init(
-        "mlx_swiglu_oai_" ++ dt.suffix(),
+        (if (signed) "mlx_swiglu_oai_s_" else "mlx_swiglu_oai_") ++ dt.suffix(),
         .{
             .role = .hook_epilogue,
             .in_arity = 1,
@@ -522,7 +664,7 @@ fn makeSwigluOaiGraph(
             .load_schedule = .default,
             .block_m = 1,
             .block_k = 1,
-            .cpp_symbol = "MlxSwigluOai" ++ dt.cppSuffix() ++ "Hook",
+            .cpp_symbol = (if (signed) "MlxSwigluOaiSigned" else "MlxSwigluOai") ++ dt.cppSuffix() ++ "Hook",
             .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
         },
         refAct,
@@ -530,21 +672,18 @@ fn makeSwigluOaiGraph(
         null,
         null,
     );
-    const load_node = comptime makeLoad1Node(dt, &oai_node);
+    const load_node = comptime makeLoad1Node(dt, signed, &oai_node);
     const slot_contract = comptime sameTypeSlot(vt);
-    return .{
-        .single = .{
-            .map = tree.MapCore.init(
-                mlx_ref.binaryContigGraphId("swiglu_oai", variant, dt),
-                coreContract(variant, vt, vt),
-                ROOT_CONSTRAINTS,
-                refCore,
-                METAL_ONLY_BACKEND,
-                .{ .in = &load_node, .store = storePtr(dt) },
-                .{ .in = slot_contract, .store = slot_contract },
-            ),
-        },
-    };
+    const graph_id = if (variant) |v| mlx_ref.binaryContigGraphId("swiglu_oai", v, dt) else mlx_ref.binaryStridedGraphId("swiglu_oai", dt);
+    const core = if (variant) |v| coreContract(v, vt, vt) else stridedCoreContract(vt, vt);
+    const idx_slots = if (signed) IDX_SLOTS_2 else tree.MapIndexSlots.none;
+    return initMapGrid3(
+        graph_id,
+        core,
+        idx_slots,
+        .{ .in = &load_node, .store = storePtr(dt) },
+        .{ .in = slot_contract, .store = slot_contract },
+    );
 }
 
 fn makeGdnGLoadNode(comptime pair: mlx_ref.GdnDTypePair) tree.KernelNode {
@@ -595,19 +734,13 @@ fn makeGdnGGraph(comptime pair: mlx_ref.GdnDTypePair) tree.Graph {
         .supports_load_before_prologue = false,
     };
     const out_slot = comptime sameTypeSlot(VT_F32);
-    return .{
-        .single = .{
-            .map = tree.MapCore.init(
-                mlx_ref.gdnGGraphId(pair),
-                coreContract(.v, VT_F32, VT_F32),
-                ROOT_CONSTRAINTS,
-                refCore,
-                METAL_ONLY_BACKEND,
-                .{ .in = &load_node, .store = &store_f32 },
-                .{ .in = in_slot, .store = out_slot },
-            ),
-        },
-    };
+    return initMapGrid3(
+        mlx_ref.gdnGGraphId(pair),
+        coreContract(.v, VT_F32, VT_F32),
+        tree.MapIndexSlots.none,
+        .{ .in = &load_node, .store = &store_f32 },
+        .{ .in = in_slot, .store = out_slot },
+    );
 }
 
 fn makeGdnGBetaGraph(comptime pair: mlx_ref.GdnDTypePair) tree.Graph {
@@ -674,101 +807,86 @@ fn makeGdnGBetaGraph(comptime pair: mlx_ref.GdnDTypePair) tree.Graph {
         .operand_constraints = SLOT_CONSTRAINTS,
         .supports_load_before_prologue = false,
     };
-    return .{
-        .single = .{
-            .map = tree.MapCore.init(
-                mlx_ref.gdnGBetaGraphId(pair),
-                coreContract(.v, VT_F32, VT_F32),
-                ROOT_CONSTRAINTS,
-                refCore,
-                METAL_ONLY_BACKEND,
-                .{ .in = &load_node, .store = &g_store_with_beta },
-                .{ .in = in_slot, .store = out_slot },
-            ),
-        },
-    };
+    return initMapGrid3(
+        mlx_ref.gdnGBetaGraphId(pair),
+        coreContract(.v, VT_F32, VT_F32),
+        tree.MapIndexSlots.none,
+        .{ .in = &load_node, .store = &g_store_with_beta },
+        .{ .in = in_slot, .store = out_slot },
+    );
 }
 
 pub const graph_mlx_gdn_g_bf16_bf16 = makeGdnGGraph(mlx_ref.GDN_DTYPE_PAIRS[0]);
 pub const graph_mlx_gdn_g_beta_bf16_bf16 = makeGdnGBetaGraph(mlx_ref.GDN_DTYPE_PAIRS[0]);
 pub const graph_mlx_u1_silu_v_bf16 = makeUnaryGraph(mlx_ref.UNARY_CHAINS[0], .v, .bf16);
+pub const graph_mlx_u1_silu_g_bf16 = makeUnaryGraph(mlx_ref.UNARY_CHAINS[0], null, .bf16);
 pub const graph_mlx_b2_swiglu_vv_bf16 = makeBinaryGatedGraph(mlx_ref.BINARY_GATED_CHAINS[0], .v, .bf16);
+pub const graph_mlx_b2_swiglu_g_bf16 = makeBinaryGatedGraph(mlx_ref.BINARY_GATED_CHAINS[0], null, .bf16);
 pub const graph_mlx_b2_swiglu_oai_vv_bf16 = makeSwigluOaiGraph(.v, .bf16);
+pub const graph_mlx_b2_swiglu_oai_g_bf16 = makeSwigluOaiGraph(null, .bf16);
 
-pub const UnaryContigParams = params.HostParamsType(graph_mlx_u1_silu_v_bf16.single);
-pub const BinaryContigParams = params.HostParamsType(graph_mlx_b2_swiglu_vv_bf16.single);
+pub const ElemContigParams = params.HostParamsType(graph_mlx_u1_silu_v_bf16.single);
 pub const SwigluOaiContigParams = params.HostParamsType(graph_mlx_b2_swiglu_oai_vv_bf16.single);
 pub const GdnGParams = params.HostParamsType(graph_mlx_gdn_g_bf16_bf16.single);
+pub const Strided1Params = params.HostParamsType(graph_mlx_u1_silu_g_bf16.single);
+pub const Strided2Params = params.HostParamsType(graph_mlx_b2_swiglu_g_bf16.single);
+pub const SwigluOaiStridedParams = params.HostParamsType(graph_mlx_b2_swiglu_oai_g_bf16.single);
 
 pub const MATRIX: [mlx_ref.TABLE_LEN]graphs.AotMatrixEntry = blk: {
-    @setEvalBranchQuota(1_000_000);
+    @setEvalBranchQuota(1_500_000);
     var out: [mlx_ref.TABLE_LEN]graphs.AotMatrixEntry = undefined;
     var idx: usize = 0;
 
     for (mlx_ref.GDN_DTYPE_PAIRS) |pair| {
-        out[idx] = .{
-            .graph = makeGdnGGraph(pair),
-            .math_order = .mlx,
-            .backend = .metal,
-            .group = .mlx_abi,
-        };
+        out[idx] = .{ .graph = makeGdnGGraph(pair), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
         idx += 1;
     }
     for (mlx_ref.GDN_DTYPE_PAIRS) |pair| {
-        out[idx] = .{
-            .graph = makeGdnGBetaGraph(pair),
-            .math_order = .mlx,
-            .backend = .metal,
-            .group = .mlx_abi,
-        };
+        out[idx] = .{ .graph = makeGdnGBetaGraph(pair), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
         idx += 1;
     }
     for (mlx_ref.BINARY_GATED_CHAINS) |chain| {
         for (mlx_ref.CONTIG_VARIANTS) |variant| {
             for (mlx_ref.FLOAT_DTYPES) |dt| {
-                out[idx] = .{
-                    .graph = makeBinaryGatedGraph(chain, variant, dt),
-                    .math_order = .mlx,
-                    .backend = .metal,
-                    .group = .mlx_abi,
-                };
+                out[idx] = .{ .graph = makeBinaryGatedGraph(chain, variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
                 idx += 1;
             }
+        }
+        for (mlx_ref.FLOAT_DTYPES) |dt| {
+            out[idx] = .{ .graph = makeBinaryGatedGraph(chain, null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+            idx += 1;
         }
     }
     for (mlx_ref.CONTIG_VARIANTS) |variant| {
         for (mlx_ref.HALF_DTYPES) |dt| {
-            out[idx] = .{
-                .graph = makeSwigluF32Graph(variant, dt),
-                .math_order = .mlx,
-                .backend = .metal,
-                .group = .mlx_abi,
-            };
+            out[idx] = .{ .graph = makeSwigluF32Graph(variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
             idx += 1;
         }
     }
+    for (mlx_ref.HALF_DTYPES) |dt| {
+        out[idx] = .{ .graph = makeSwigluF32Graph(null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+        idx += 1;
+    }
     for (mlx_ref.CONTIG_VARIANTS) |variant| {
         for (mlx_ref.FLOAT_DTYPES) |dt| {
-            out[idx] = .{
-                .graph = makeSwigluOaiGraph(variant, dt),
-                .math_order = .mlx,
-                .backend = .metal,
-                .group = .mlx_abi,
-            };
+            out[idx] = .{ .graph = makeSwigluOaiGraph(variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
             idx += 1;
         }
+    }
+    for (mlx_ref.FLOAT_DTYPES) |dt| {
+        out[idx] = .{ .graph = makeSwigluOaiGraph(null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+        idx += 1;
     }
     for (mlx_ref.UNARY_CHAINS) |chain| {
         for (mlx_ref.CONTIG_VARIANTS) |variant| {
             for (mlx_ref.FLOAT_DTYPES) |dt| {
-                out[idx] = .{
-                    .graph = makeUnaryGraph(chain, variant, dt),
-                    .math_order = .mlx,
-                    .backend = .metal,
-                    .group = .mlx_abi,
-                };
+                out[idx] = .{ .graph = makeUnaryGraph(chain, variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
                 idx += 1;
             }
+        }
+        for (mlx_ref.FLOAT_DTYPES) |dt| {
+            out[idx] = .{ .graph = makeUnaryGraph(chain, null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+            idx += 1;
         }
     }
     if (idx != mlx_ref.TABLE_LEN) @compileError("mlx_compiled_graphs.MATRIX length mismatch");

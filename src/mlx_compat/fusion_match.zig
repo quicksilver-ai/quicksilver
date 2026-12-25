@@ -14,7 +14,6 @@ const root = @import("../root.zig");
 const mlx = @import("api.zig");
 const order_window = @import("order_window.zig");
 const kgdag_compiled = @import("kgdag_compiled.zig");
-const stock_unary = @import("stock_unary.zig");
 
 /// Rows at which the fused kernel was measured faster than the two. MLP: 2560 -> 10240. Other sizes were not measured.
 const GELU_ROWS = [_]u32{ 1, 512, 2048 };
@@ -43,12 +42,8 @@ var g_gelu_misses: u32 = 0;
 const Gelu = struct { id: u32 = 0, x: ext.Tensor = undefined };
 var g_gelus: [4]Gelu = @splat(.{});
 
-/// After `out = gelu_approx(x)` was encoded with `plan`: the id of its result, which the caller
+/// After `out = gelu_approx(x)` was encoded: the id of its result, which the caller
 /// puts on the result's array. 0 if it is not followed.
-pub fn noteGelu(enc: *const ext.Encoder, plan: *const stock_unary.UnaryPlan, x: ext.Tensor, out: ext.Tensor) u32 {
-    return noteGeluContig(enc, plan.dt, plan.total, x, out);
-}
-
 pub fn noteGeluContig(enc: *const ext.Encoder, dt: ext.DType, total: u64, x: ext.Tensor, out: ext.Tensor) u32 {
     if (dt != .bfloat16 and dt != .float16) return 0;
     if (!x.isRowContiguous() or total != out.elemCount() or !measured(out)) return 0;

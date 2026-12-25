@@ -13,9 +13,9 @@ struct MlxElemContigCore {
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_ATTRS
+        QS_METAL_GRID3_ATTRS
     ) {
-        const qs_u32 idx = QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X();
+        const qs_u32 idx = QS_GRID3_X();
         if (idx >= p.qs__op_total_elems) return;
         typename Binding::Coord coord;
         coord.row_idx = idx;
@@ -39,11 +39,11 @@ struct MlxElemContigWideCore {
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_ATTRS
+        QS_METAL_GRID3_ATTRS
     ) {
         typedef typename Binding::store_t Store;
         constexpr qs_u32 WPT = Store::WPT;
-        const qs_u32 tid = QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X();
+        const qs_u32 tid = QS_GRID3_X();
         const qs_u32 total = p.qs__op_total_elems;
         const qs_u64 base64 = (qs_u64)tid * (qs_u64)WPT;
         if (base64 >= (qs_u64)total) return;
@@ -76,6 +76,76 @@ struct MlxElemContigWideCore {
                 const auto v = Binding::eval_in(b, p, coord);
                 (void)Binding::eval_store(v, b, p, coord);
             }
+        }
+    }
+};
+
+// General 1D..8D strided and broadcast 3D-grid schedule using composable `src_index` / `dst_index`
+// (`NodeRole.index_map`) hooks. Zero divisions for collapsed ndim <= 3; decomposes `gz` once per
+// thread for ndim in 4..8 and amortizes across `wpt` elements along the innermost axis `dim0`.
+struct MlxElemStridedCore {
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_GRID3_ATTRS
+    ) {
+        const qs_u32 wpt = p.qs__op_wpt;
+        const qs_u32 dim0 = p.qs__op_dim0;
+        const qs_u32 dim1 = p.qs__op_dim1;
+        const qs_u64 gx64 = (qs_u64)QS_GRID3_X() * (qs_u64)wpt;
+        const qs_u32 gy = QS_GRID3_Y();
+        const qs_u32 gz = QS_GRID3_Z();
+        if (gx64 >= (qs_u64)dim0 || gy >= dim1 || gz >= p.qs__op_rest) return;
+        const qs_u32 gx_base = (qs_u32)gx64;
+        const qs_u32 ndim = p.qs__op_ndim;
+
+        typename Binding::Coord idx_coord;
+        idx_coord.row_idx = gx_base;
+        idx_coord.col_idx = gy;
+        idx_coord.row_len = ndim;
+        if (ndim <= 3u) {
+            idx_coord.k_idx = gz;
+            idx_coord.batch_idx = 0u;
+            idx_coord.group_idx = 0u;
+            idx_coord.lane_idx = 0u;
+            idx_coord.warp_idx = 0u;
+            idx_coord.head_idx = 0u;
+        } else {
+            qs_u32 rem = gz;
+            idx_coord.k_idx = rem % p.qs__op_s2;
+            rem /= p.qs__op_s2;
+            idx_coord.batch_idx = rem % p.qs__op_s3;
+            rem /= p.qs__op_s3;
+            idx_coord.group_idx = (ndim > 4u) ? (rem % p.qs__op_s4) : 0u;
+            if (ndim > 4u) rem /= p.qs__op_s4;
+            idx_coord.lane_idx = (ndim > 5u) ? (rem % p.qs__op_s5) : 0u;
+            if (ndim > 5u) rem /= p.qs__op_s5;
+            idx_coord.warp_idx = (ndim > 6u) ? (rem % p.qs__op_s6) : 0u;
+            if (ndim > 6u) rem /= p.qs__op_s6;
+            idx_coord.head_idx = (ndim > 7u) ? rem : 0u;
+        }
+
+        const qs_u32 out_base = (gz * dim1 + gy) * dim0 + gx_base;
+        typename Binding::Coord op_coord;
+        op_coord.batch_idx = 0u;
+        op_coord.group_idx = 0u;
+        op_coord.lane_idx = 0u;
+        op_coord.warp_idx = 0u;
+        op_coord.row_len = dim0;
+        op_coord.head_idx = 0u;
+
+        const qs_u32 rem_x = dim0 - gx_base;
+        const qs_u32 count = (rem_x < wpt) ? rem_x : wpt;
+        for (qs_u32 i = 0u; i < count; ++i) {
+            idx_coord.row_idx = gx_base + i;
+            const qs_i32 a_off = Binding::eval_src_index((qs_i32)0, b, p, idx_coord);
+            const qs_i32 b_off = Binding::eval_dst_index((qs_i32)0, b, p, idx_coord);
+            op_coord.row_idx = out_base + i;
+            op_coord.col_idx = (qs_u32)a_off;
+            op_coord.k_idx = (qs_u32)b_off;
+            const auto v = Binding::eval_in(b, p, op_coord);
+            (void)Binding::eval_store(v, b, p, op_coord);
         }
     }
 };
