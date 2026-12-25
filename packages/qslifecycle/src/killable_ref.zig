@@ -13,13 +13,25 @@
 
 const std = @import("std");
 
+const DrainBucket = struct {
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+};
+
+const NUM_DRAIN_BUCKETS: usize = 64;
+var g_drain_buckets: [NUM_DRAIN_BUCKETS]DrainBucket = @splat(.{});
+
+fn bucketFor(self: *const KillableRef) *DrainBucket {
+    const addr: usize = @intFromPtr(self);
+    const mixed = (addr >> 3) ^ (addr >> 9) ^ (addr >> 15);
+    return &g_drain_buckets[mixed & (NUM_DRAIN_BUCKETS - 1)];
+}
+
 pub const KillableRef = struct {
     const CLOSING: u64 = @as(u64, 1) << 63;
     const READER_MASK: u64 = 0xFFFF_FFFF;
 
     state: std.atomic.Value(u64) = .init(0),
-    drain_mu: std.Io.Mutex = .init,
-    drain_cond: std.Io.Condition = .init,
 
     /// Lock-free reader entry. Returns `true` iff this ref was still open and the caller now
     /// holds a live reader count that MUST be balanced by `release(io)`.
@@ -37,14 +49,17 @@ pub const KillableRef = struct {
     }
 
     /// Release one live reader count. If `CLOSING` is set and this was the final reader,
-    /// wakes any thread waiting in `waitDrained(io)`.
+    /// wakes any thread waiting in `waitDrained(io)` via a process-lifetime striped bucket
+    /// so `self` is NEVER touched again after `fetchSub(1)` (even if the closer destroys
+    /// and unmaps `self` immediately upon observing count 0).
     pub fn release(self: *KillableRef, io: std.Io) void {
+        const bucket = bucketFor(self);
         const prev = self.state.fetchSub(1, .acq_rel);
         std.debug.assert((prev & READER_MASK) > 0);
         if ((prev & CLOSING) != 0 and (prev & READER_MASK) == 1) {
-            self.drain_mu.lockUncancelable(io);
-            self.drain_cond.broadcast(io);
-            self.drain_mu.unlock(io);
+            bucket.mu.lockUncancelable(io);
+            bucket.cond.broadcast(io);
+            bucket.mu.unlock(io);
         }
     }
 
@@ -57,11 +72,14 @@ pub const KillableRef = struct {
 
     /// Block until all readers that entered before `beginClose()` have called `release(io)`.
     pub fn waitDrained(self: *KillableRef, io: std.Io) void {
-        self.drain_mu.lockUncancelable(io);
+        if ((self.state.load(.acquire) & READER_MASK) == 0) return;
+
+        const bucket = bucketFor(self);
+        bucket.mu.lockUncancelable(io);
         while ((self.state.load(.acquire) & READER_MASK) != 0) {
-            self.drain_cond.waitUncancelable(io, &self.drain_mu);
+            bucket.cond.waitUncancelable(io, &bucket.mu);
         }
-        self.drain_mu.unlock(io);
+        bucket.mu.unlock(io);
     }
 
     pub fn isClosing(self: *const KillableRef) bool {
@@ -105,4 +123,51 @@ test "KillableRef: acquire, release, idempotent beginClose, and waitDrained wake
 
     try std.testing.expectEqual(@as(u32, 0), ref.readerCount());
     try std.testing.expect(!ref.tryAcquire());
+}
+
+test "KillableRef: immediate page unmap after waitDrained never UAFs releasing reader" {
+    const io = std.testing.io;
+    const Shared = struct {
+        target: std.atomic.Value(?*KillableRef) = .init(null),
+        stop: std.atomic.Value(bool) = .init(false),
+        released: std.atomic.Value(usize) = .init(0),
+    };
+    var shared: Shared = .{};
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Shared, test_io: std.Io) void {
+            while (true) {
+                if (s.target.swap(null, .acq_rel)) |r| {
+                    r.release(test_io);
+                    _ = s.released.fetchAdd(1, .release);
+                    continue;
+                }
+                if (s.stop.load(.acquire)) return;
+                std.atomic.spinLoopHint();
+            }
+        }
+    }.run, .{ &shared, io });
+    defer {
+        shared.stop.store(true, .release);
+        worker.join();
+    }
+
+    const iters: usize = 4000;
+    for (0..iters) |i| {
+        const ref = try std.heap.page_allocator.create(KillableRef);
+        ref.* = .{};
+        try std.testing.expect(ref.tryAcquire());
+        try std.testing.expect(ref.beginClose());
+        shared.target.store(ref, .release);
+        // Exercise both interleavings: even iterations let closer enter waitDrained() before
+        // release() finishes; odd iterations enter waitDrained() right after release()'s
+        // fetchSub(1) drops readerCount to 0 and immediately unmap `ref`'s page.
+        if ((i & 1) == 1) {
+            while (ref.readerCount() != 0) std.atomic.spinLoopHint();
+        }
+        ref.waitDrained(io);
+        std.heap.page_allocator.destroy(ref);
+        while (shared.released.load(.acquire) <= i) {
+            std.atomic.spinLoopHint();
+        }
+    }
 }
