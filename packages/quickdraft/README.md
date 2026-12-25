@@ -143,6 +143,7 @@ If a draft is a tree, the accepted rows in the cache may not be next to each oth
 | `InvalidConfig` | A setting is out of range. | Use 1 to 512 nodes for a draft, 2 to 512 for `block_size`, and 1 to 64 requests for a pool. |
 | `StaleSlot` | The request has left the pool. | Add the request again with `registerSlot`. Use the handle that it returns, which is the new ID of the request. |
 | `InvalidState` | The pool got a call in the wrong order, or a draft whose first node is not the last certain token of the request. | For each request, call `packTrees`, verify, then `commitSingleSlot`. Attach the `DFlash2Controller` or `MtpController` before you add its requests. Remove a request when its commit result has `finished` set. |
+| `InvalidState` from `RoundSession` | You commit a step that `planRound` did not return, or the request has ended. | Commit each plan once, and do not change it. To drop a plan, call `clearPendingPlan`, then commit a normal step. |
 
 A draft holds at most 512 nodes, and a pool at most 64 requests.
 

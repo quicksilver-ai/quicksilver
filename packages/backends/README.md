@@ -9,9 +9,9 @@ Quicksilver has four backends. Only Metal can run a model today:
 | [quickmetal](quickmetal/README.md) | Metal, for Apple GPUs | Works. | `backend:metal` |
 | [quickcuda](quickcuda/README.md) | CUDA, for NVIDIA GPUs | Opens the GPU and compiles kernels, but cannot run them. | `backend:cuda` |
 | [quickhip](quickhip/README.md) | HIP, for AMD GPUs | Not implemented. | Not accepted |
-| [quickrdna4](quickrdna4/README.md) | HSA, for AMD RDNA 4 GPUs | Not implemented. | Not accepted |
+| [quickrdna4](quickrdna4/README.md) | HSA, for some AMD GPUs | Opens the GPU and loads compiled kernels, but no operation uses it yet. | Not accepted |
 
-CUDA is NVIDIA's interface for running programs on its GPUs. HIP is AMD's similar interface. HSA is a lower-level interface to AMD GPUs. RDNA 4 is a generation of AMD GPUs. In the output of a program, quickrdna4 is called `rdna4_hsa`.
+CUDA is NVIDIA's interface for running programs on its GPUs. HIP is AMD's similar interface. HSA is a lower-level interface to AMD GPUs. In the output of a program, quickrdna4 is called `rdna4_hsa`.
 
 ## When to use a backend package
 

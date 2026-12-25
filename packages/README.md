@@ -24,7 +24,7 @@ These words appear on many pages. A *kernel* is a function that runs on the GPU.
 | [quickformats](quickformats/README.md) | Reads GGUF and Safetensors files and converts number formats on the CPU. | Zig |
 | [quickquant](quickquant/README.md) | Makes model weights smaller, and measures the error. | Command line, Zig |
 | [quickweights](quickweights/README.md) | Checks the axis order of weight tensors when you compile. | Zig |
-| [backends](backends/README.md) | Drivers for one GPU interface each: Metal, CUDA, HIP and RDNA 4. `qpk` installs only Metal and CUDA. | `qpk` |
+| [backends](backends/README.md) | Drivers for one GPU interface each: Metal, CUDA, HIP and HSA. `qpk` installs only Metal and CUDA. | `qpk` |
 | [groups](groups/README.md) | GPU kernels, grouped by what they compute. | Zig |
 | [mlx_stock_metal](mlx_stock_metal/README.md) | Unchanged source files from MLX, mostly Metal kernels. | Zig |
 
@@ -32,7 +32,7 @@ These small packages support the others:
 
 | Package | What it does |
 | --- | --- |
-| [fsopen](fsopen/README.md) | Opens and replaces files with strict rules for paths, links and size. |
+| [fsopen](fsopen/README.md) | Opens and replaces files with strict rules for paths, links and size. A second module loads shared libraries. |
 | [qsyaml](qsyaml/README.md) | Reads a small, strict part of YAML. |
 | [qsenv](qsenv/README.md) | Reads the environment variables of Quicksilver. |
 | [qslifecycle](qslifecycle/README.md) | Gives out handles that become invalid when the object is gone. |
@@ -150,6 +150,7 @@ flowchart LR
     quickdevice --> qsenv
     quickdevice --> qsgate
     quickengine --> qslifecycle
+    quickengine --> fsopen
     quickbatch --> quickcache
     quickbatch --> quickdevice
     quickbatch --> qslifecycle

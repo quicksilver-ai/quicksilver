@@ -93,7 +93,7 @@ flowchart LR
     recipe[Recipe for this device] -->|settings| server
 ```
 
-**Engine.** `qsrv` uses the library or package in `--engine`. Without this option, it uses the engine that the project itself builds, and then the one in `.quickpack/models/`.
+**Engine.** `qsrv` uses the library or package in `--engine`. Without this option, it uses the engine that the project itself builds, and then the one in `.quickpack/models/`. The library must export `qs_engine_plugin_init_v2`, as every library built with quickengine does. `qsrv` also accepts a library that exports only `mlx_serve_engine_v1`.
 
 **Weight pack.** `qsrv` uses the folder or package in `--model`. Without this option, it uses the one that the recipe names, and then the one in `.quickpack/weights/`.
 
@@ -138,6 +138,9 @@ When the server does not start:
 | --- | --- |
 | `failed to open builtin engine … no quickengine model backend registered` | `qsrv` found no engine. Install one, or pass `--engine`. |
 | `failed to open engine '…' … no quickengine model backend registered` | The library registered no model when it was loaded. See the [quickengine README](../quickengine/README.md#errors-and-limits). |
+| `failed to open engine '…' (InvalidEngineAbi): legacy qs_engine_v1 ABI is removed; …` | The engine was built with an older version of Quicksilver. Install or build a newer one. |
+| `failed to open engine '…' (EngineSymbolNotFound)` | The file is a library, but not an engine. Check the path. |
+| `port 8080 is already in use …` | Stop the other server, or pass `--port <port>`. If you have just stopped a `qsrv`, try again after about 30 seconds. |
 | `no --model specified and no '.quickpack/' store found` | Pass `--model <dir>`, or start `qsrv` in a `qpk` project. |
 | `weight directory '…' is missing tokenizer.json` | Add the file `tokenizer.json` of the model to the weight pack. |
 | `no Open.options_json keys are supported` | The engine has no options. Remove `--engine-options`, or `engine_options` from the recipe. |

@@ -22,7 +22,7 @@ This group has no public Zig module. Its files are in [kernels/](kernels/).
 | `qs_fmt_decode_gguf_q4_k_bf16` | GGUF Q4_K | BF16 |
 | `qs_fmt_quant_q8_1_f32` | F32 | `q8_1_f32` |
 
-[src/root.zig](src/root.zig) has the parameter structs, the number of threads for each kernel, and two tables of supported GPUs, `FORMAT_SUPPORT_MATRIX` and `QUANT_SUPPORT_MATRIX`.
+[qs_formats_abi.zig](qs_formats_abi.zig) defines the parameters of the kernels. [src/root.zig](src/root.zig) has the number of threads for each kernel, and two tables of supported GPUs, `FORMAT_SUPPORT_MATRIX` and `QUANT_SUPPORT_MATRIX`.
 
 ## Limits
 

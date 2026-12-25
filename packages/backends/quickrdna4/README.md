@@ -1,10 +1,10 @@
 # quickrdna4
 
-quickrdna4 is a placeholder for a backend that talks to AMD RDNA 4 GPUs directly, without HIP. It cannot open a GPU yet.
+quickrdna4 is a backend for some AMD GPUs. It uses HSA, a low-level interface of AMD's ROCm software, and does not need HIP. It can open a GPU, manage its memory and start compiled kernels, but no operation of Quicksilver uses it yet.
 
 ## When to use it
 
-Do not use it to run a model. It is only useful to a contributor who wants to write this backend. It builds, loads as a plugin and returns an error when a program opens the GPU.
+Do not use it to run a model. It is useful to a contributor who connects AMD kernels to the runtime.
 
 `qpk` does not accept `backend:rdna4`.
 
@@ -16,25 +16,34 @@ Run this in the repository root:
 zig build quickrdna4 -Doptimize=ReleaseFast -Dprecompile-metal=false
 ```
 
-This writes the library `libquickrdna4` to `zig-out/lib`. The [backend overview](../README.md#example) has a program that loads it. The program prints:
+This writes the library `libquickrdna4` to `zig-out/lib`. The [backend overview](../README.md#example) has a program that loads it. On a computer without a supported GPU, for example a Mac, the program prints:
 
 ```text
 rdna4_hsa (plugin): UnsupportedOperation
 ```
 
+## What it needs
+
+- 64-bit Linux.
+- The library `libhsa-runtime64.so.1` of ROCm. The backend searches `/opt/rocm/lib` and some library folders of the system. [hsa_api.zig](../../../src/backend/hsa_api.zig) lists them.
+- A GPU with the chip name `gfx1151` (Strix Halo) or a name that starts with `gfx12` (RDNA 4). The backend takes the first one that it finds.
+
 ## What is there
 
 | File | What it holds |
 | --- | --- |
-| [src/backend/rdna4_hsa.zig](../../../src/backend/rdna4_hsa.zig) | The backend. Its first comment describes the plan. `isSupportedRdna4Isa` tells whether a chip name is an RDNA 4 chip. |
+| [src/backend/rdna4_hsa.zig](../../../src/backend/rdna4_hsa.zig) | The backend. `isSupportedRdnaHsaIsa` tells whether it accepts a chip name. |
+| [src/backend/hsa_api.zig](../../../src/backend/hsa_api.zig) | Loads the HSA library. |
 | [src/plugin.zig](src/plugin.zig) | Exports the backend as a plugin. |
 | [quickpack.yaml](quickpack.yaml) | Describes the package for `qpk`. |
 
 ## Limits
 
-- Opening a device, a buffer, a kernel or a queue returns `UnsupportedOperation`.
-- The plan covers only RDNA 4 chips, such as `gfx1201`. It does not cover older chips, such as `gfx1151` (Strix Halo).
+- No run on an AMD GPU is recorded in this repository.
+- The backend cannot compile source code. It loads only kernels that are already compiled for the GPU, as HSACO files.
+- It accepts only kernels with the math mode `fast`. The assembly kernels for AMD in the [kernel groups](../../groups/README.md) use `precise`, so it cannot load them yet.
+- With this backend, the operations of the runtime return `UnsupportedOperation`.
 
 ## Test and dependents
 
-CI builds the library. `zig build test` checks `isSupportedRdna4Isa`. There is no test on a GPU. The Quicksilver runtime contains the same code. Work on AMD is deferred at the moment ([scope](../../../docs/EPIC.md#scope)). [RDNA-COMPAT-EPIC.md](../../../docs/RDNA-COMPAT-EPIC.md) has the plans.
+CI builds the library. `zig build test -Dprecompile-metal=false` tests the backend with a simulated HSA library. There is no test on a GPU. The Quicksilver runtime contains the same code. Work on AMD is deferred at the moment ([scope](../../../docs/EPIC.md#scope)). [RDNA-COMPAT-EPIC.md](../../../docs/RDNA-COMPAT-EPIC.md) has the plans.
