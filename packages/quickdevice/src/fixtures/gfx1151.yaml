@@ -1,0 +1,12 @@
+schema_version: 1
+device_id: amd-strix-halo-gfx1151
+os: linux
+arch: x86_64
+vendor: amd
+gpu_family: gfx1151
+endpoints: [rdna4, hip, cpu]
+features: [rdna35, wmma_bf16, wmma_int8, wave32]
+vram_gb: 128
+unified_memory: true
+driver_version: "ROCm 6.10"
+runtime_abi: qs-1

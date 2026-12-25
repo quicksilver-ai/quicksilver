@@ -580,7 +580,7 @@ fn collectProcessUsableBackends(buf: *[catalog.ENTRIES.len][]const u8) []const [
     for (catalog.ENTRIES) |entry| {
         const k = BackendKind.fromCatalogKind(entry.kind);
         const compiled_in = (builtin.os.tag == .macos and k == .metal) or
-            (builtin.os.tag == .linux and k == .cuda);
+            (builtin.os.tag == .linux and (k == .cuda or k == .rdna4_hsa));
         if (compiled_in or registry.isDynamicallyLoaded(k) or registry.hasLoadFailure(k)) {
             buf[n] = entry.shorthand;
             n += 1;

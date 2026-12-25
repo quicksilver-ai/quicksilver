@@ -1,56 +1,68 @@
-//! Direct AMD RDNA 4 (GFX12: `gfx1200` / `gfx1201`) Backend VTable contract over HSA / KFD AQL Queues (`libhsa-runtime64` / `/dev/kfd`).
+// SPDX-License-Identifier: Apache-2.0
+//! Direct AMD RDNA 3.5 / RDNA 4 (`gfx1151` Strix Halo & `gfx1200`/`gfx1201` GFX12) Backend
+//! VTable over Direct ROCr HSA / KFD AQL Queues (`libhsa-runtime64.so` + AOT HSACO).
 //!
-//! Strictly targets **AMD RDNA 4 (GFX12)** hardware — older RDNA 1/2/3/3.5 (`gfx10xx`/`gfx11xx`)
-//! and CDNA (`gfx9xx`) GPUs are explicitly rejected by `isSupportedRdna4Isa` (use the `hip` backend
-//! for ROCm/CDNA or legacy RDNA deployments).
-//!
-//! Why direct HSA/KFD + raw RDNA 4 `HSACO` instead of full ROCm/HIP userspace:
-//!   - **Zero ROCm userspace bloat**: Does not depend on `libamdhip64`, `rocBLAS`, `MIOpen`, or full ROCm SDK installs.
-//!   - **Direct RDNA 4 (GFX12) ISA execution**: Compiles kernels directly to AMDGPU `HSACO` ELF code
-//!     objects (`clang --target=amdgcn-amd-amdhsa -mcpu=gfx1201`) and dispatches hardware AQL
-//!     (`hsa_kernel_dispatch_packet_t`) packets directly to the GPU ring buffer.
-//!   - **RDNA 4 microarchitecture constants**: Native Wave32 (`warp_size = 32`), 64 KiB LDS per CU,
-//!     **RDNA 4 WMMA v2** (`MatrixAccel.amd_rdna4_wmma` — FP8 / BF16 / FP16 / INT8), and dynamic VGPR allocation.
-//!   - **ReplayGraph mapping**: Pre-baked contiguous ring of AQL `hsa_kernel_dispatch_packet_t` structs with
-//!     in-place kernarg pointer patching and single doorbell ring — conceptually identical to Quicksilver's
-//!     Metal `ReplayGraph`.
+//! Zero ROCm/HIP (`libamdhip64`) userspace dependencies and zero runtime JIT:
+//!   - Loads `libhsa-runtime64.so` dynamically on 64-bit Linux through `plugin_boundary` (`PLG-DLOPEN`).
+//!   - Loads AOT-compiled AMDGPU `HSACO` ELF code objects (`clang --target=amdgcn-amd-amdhsa`)
+//!     via `hsa_code_object_reader_create_from_memory` + `hsa_executable_load_agent_code_object`.
+//!   - Dispatches hardware AQL (`hsa_kernel_dispatch_packet_t`) packets directly to per-stream
+//!     HSA queues with explicit system-scope fences and barrier bits.
+//!   - Supports both unified-memory APUs (`gfx1151` Strix Halo: zero-copy CPU/GPU access) and
+//!     discrete VRAM (`gfx1200`/`gfx1201`: `hsa_amd_memory_async_copy`), plus `hsa_amd_memory_lock`
+//!     zero-copy host buffer wrapping.
+//!   - Accepts an injected `hsa_api.HsaRuntime` (`initWithRuntime`) so every lifecycle, kernarg,
+//!     AQL packet, barrier, completion-handler, and replay path runs headlessly in CI.
 
 const std = @import("std");
 const types = @import("../types.zig");
+const plugin_boundary = @import("../plugin_boundary.zig");
 const hal = @import("backend.zig");
+const hsa = @import("hsa_api.zig");
+
 const Error = types.Error;
 const MathMode = types.MathMode;
+const H = *anyopaque;
+const alloc = std.heap.c_allocator;
+const Ref = std.atomic.Value(usize);
+const MAX_SLOTS = types.MAX_METAL_BUFFERS;
 
 /// Default LLVM AMDGPU target CPU for RDNA 4 (Navi 48 / GFX12).
 pub const DEFAULT_MCPU: []const u8 = "gfx1201";
-/// RDNA 4 native wavefront width (Wave32).
+/// Default LLVM AMDGPU target CPU for RDNA 3.5 (Strix Halo APU).
+pub const STRIX_HALO_MCPU: []const u8 = "gfx1151";
+/// RDNA 3.5 / RDNA 4 native wavefront width (Wave32).
 pub const WAVE_SIZE: u32 = 32;
-/// RDNA 4 Local Data Share (LDS) per Compute Unit (64 KiB).
+/// RDNA 3.5 / RDNA 4 Local Data Share (LDS) per Compute Unit (64 KiB).
 pub const LDS_BYTES_PER_CU: u32 = 64 * 1024;
 /// RDNA 4 hardware dynamic VGPR allocation support.
 pub const SUPPORTS_DYNAMIC_VGPR: bool = true;
 
-/// Explicit RDNA 4 (GFX12) ISA guard.
-/// Accepts `"gfx1200"`, `"gfx1201"`, `"gfx1202"`, `"gfx120x"`, and the `"gfx12"` family prefix
-/// (with optional HSA target feature suffix such as `":xnack-"`).
-/// Explicitly rejects RDNA 1/2/3/3.5 (`gfx10xx`, `gfx11xx`), CDNA (`gfx9xx`), and malformed IDs.
-pub fn isSupportedRdna4Isa(isa: []const u8) bool {
-    if (isa.len == 0) return false;
-    const base = if (std.mem.indexOfScalar(u8, isa, ':')) |sep| blk: {
+const DEFAULT_QUEUE_SIZE: u32 = 1024;
+const DEFAULT_DISPATCH_TIMEOUT_NS: u64 = 30 * std.time.ns_per_s;
+
+fn splitIsaBase(isa: []const u8) ?[]const u8 {
+    if (isa.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, isa, ':')) |sep| {
         const features = isa[sep + 1 ..];
-        if (features.len == 0) return false;
+        if (features.len == 0) return null;
         var seg_it = std.mem.splitScalar(u8, features, ':');
         while (seg_it.next()) |seg| {
-            if (seg.len == 0) return false;
+            if (seg.len == 0) return null;
             for (seg) |c| {
                 const ok = (c >= 'a' and c <= 'z') or
                     (c >= '0' and c <= '9') or
                     c == '_' or c == '+' or c == '-';
-                if (!ok) return false;
+                if (!ok) return null;
             }
         }
-        break :blk isa[0..sep];
-    } else isa;
+        return isa[0..sep];
+    }
+    return isa;
+}
+
+fn isRdna4Family(isa: []const u8) bool {
+    const base = splitIsaBase(isa) orelse return false;
     if (!std.mem.startsWith(u8, base, "gfx12")) return false;
     if (base.len == 5) return true;
     if (base.len != 7) return false;
@@ -59,117 +71,1458 @@ pub fn isSupportedRdna4Isa(isa: []const u8) bool {
     return (c6 >= '0' and c6 <= '9') or (c6 >= 'a' and c6 <= 'f') or c6 == 'x';
 }
 
-fn unimplDevice(cfg: hal.BackendConfig, _: *hal.DeviceInfo) Error!*anyopaque {
+/// Explicit RDNA 4 (GFX12) ISA guard.
+/// Accepts `"gfx1200"`, `"gfx1201"`, `"gfx1202"`, `"gfx120x"`, and the `"gfx12"` family prefix
+/// (with optional HSA target feature suffix such as `":xnack-"`).
+/// Explicitly rejects RDNA 1/2/3/3.5 (`gfx10xx`, `gfx11xx`), CDNA (`gfx9xx`), and malformed IDs.
+pub fn isSupportedRdna4Isa(isa: []const u8) bool {
+    return isRdna4Family(isa);
+}
+
+/// Explicit RDNA 3.5 Strix Halo (`gfx1151`) ISA guard.
+pub fn isSupportedRdna35Isa(isa: []const u8) bool {
+    const base = splitIsaBase(isa) orelse return false;
+    return std.mem.eql(u8, base, "gfx1151");
+}
+
+/// Direct ROCr HSA ISA guard: accepts both RDNA 3.5 Strix Halo (`gfx1151`) and RDNA 4 (`gfx12*`).
+/// Explicitly rejects RDNA 1/2/3 (`gfx10*`, `gfx1100`), CDNA (`gfx9*`), and malformed IDs.
+pub fn isSupportedRdnaHsaIsa(isa: []const u8) bool {
+    return isSupportedRdna35Isa(isa) or isRdna4Family(isa);
+}
+
+/// Returns true when the ISA is a unified-memory APU (Strix Halo `gfx1151`).
+pub fn isUnifiedApuIsa(isa: []const u8) bool {
+    return isSupportedRdna35Isa(isa);
+}
+
+fn as(comptime T: type, p: H) *T {
+    return @ptrCast(@alignCast(p));
+}
+
+fn retain(p: anytype) void {
+    _ = p.refs.fetchAdd(1, .monotonic);
+}
+
+fn release(p: anytype) void {
+    if (p.refs.fetchSub(1, .acq_rel) == 1) {
+        p.destroy();
+        alloc.destroy(p);
+    }
+}
+
+fn hasElfMagic(bytes: []const u8) bool {
+    return bytes.len >= 4 and bytes[0] == 0x7f and bytes[1] == 'E' and bytes[2] == 'L' and bytes[3] == 'F';
+}
+
+fn monotonicNs() i128 {
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec);
+}
+
+fn formatPciBdf(out: *[32]u8, domain: u32, bdfid: u32) usize {
+    const bus: u32 = (bdfid >> 8) & 0xFF;
+    const dev: u32 = (bdfid >> 3) & 0x1F;
+    const func: u32 = bdfid & 0x7;
+    const s = std.fmt.bufPrint(out, "{x:0>4}:{x:0>2}:{x:0>2}.{x}", .{ domain & 0xFFFF, bus, dev, func }) catch return 0;
+    return s.len;
+}
+
+// ============================================================================
+// Device & Precompiled HSACO Archive Cache
+// ============================================================================
+
+const LoadedArchive = struct {
+    refs: Ref = .init(1),
+    d: *Device,
+    reader: hsa.CodeObjectReader,
+    executable: hsa.Executable,
+    owned_by_device: bool = false,
+    source_ptr: ?[*]const u8 = null,
+    source_len: usize = 0,
+
+    fn destroy(a: *LoadedArchive) void {
+        _ = a.d.rt.hsa_executable_destroy(a.executable);
+        _ = a.d.rt.hsa_code_object_reader_destroy(a.reader);
+        if (!a.owned_by_device) {
+            release(a.d);
+        }
+    }
+};
+
+const RegisteredEntry = struct {
+    source_sha256: [32]u8,
+    math_mode: i32,
+    archive: *LoadedArchive,
+};
+
+const Device = struct {
+    refs: Ref = .init(1),
+    lib_image: ?plugin_boundary.Image = null,
+    rt: hsa.HsaRuntime,
+    gpu: hsa.Agent,
+    cpu: hsa.Agent,
+    kernarg_region: hsa.Region,
+    coarse_pool: hsa.AmdMemoryPool,
+    host_fine_pool: ?hsa.AmdMemoryPool = null,
+    has_unified_memory: bool = false,
+    max_threads_per_block: u32 = 1024,
+    warp_size: u32 = WAVE_SIZE,
+    arch_buf: [64]u8 = @splat(0),
+    arch_len: usize = 0,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    archives: std.ArrayList(*LoadedArchive) = .empty,
+    entries: std.ArrayList(RegisteredEntry) = .empty,
+
+    fn destroy(d: *Device) void {
+        d.entries.deinit(alloc);
+        for (d.archives.items) |a| {
+            release(a);
+        }
+        d.archives.deinit(alloc);
+        _ = d.rt.hsa_shut_down();
+        if (d.lib_image) |img| {
+            // Keep libhsa-runtime64 resident once hsa_init has run (process-lifetime shared lib).
+            _ = img;
+        }
+    }
+
+    fn loadExecutable(d: *Device, hsaco_bytes: []const u8) Error!struct { reader: hsa.CodeObjectReader, exe: hsa.Executable } {
+        if (!hasElfMagic(hsaco_bytes)) {
+            return hsa.fail(Error.PipelineCompileFailed, "HSACO payload missing ELF magic (len={d})", .{hsaco_bytes.len});
+        }
+        var reader: hsa.CodeObjectReader = .{};
+        if (d.rt.hsa_code_object_reader_create_from_memory(hsaco_bytes.ptr, hsaco_bytes.len, &reader) != .success) {
+            return hsa.fail(Error.PipelineCompileFailed, "hsa_code_object_reader_create_from_memory failed", .{});
+        }
+        errdefer _ = d.rt.hsa_code_object_reader_destroy(reader);
+
+        var exe: hsa.Executable = .{};
+        if (d.rt.hsa_executable_create_alt(.full, .default, null, &exe) != .success) {
+            return hsa.fail(Error.PipelineCompileFailed, "hsa_executable_create_alt failed", .{});
+        }
+        errdefer _ = d.rt.hsa_executable_destroy(exe);
+
+        if (d.rt.hsa_executable_load_agent_code_object(exe, d.gpu, reader, null, null) != .success) {
+            return hsa.fail(Error.PipelineCompileFailed, "hsa_executable_load_agent_code_object failed", .{});
+        }
+        if (d.rt.hsa_executable_freeze(exe, null) != .success) {
+            return hsa.fail(Error.PipelineCompileFailed, "hsa_executable_freeze failed", .{});
+        }
+        return .{ .reader = reader, .exe = exe };
+    }
+
+    fn findRegisteredArchive(d: *Device, source_sha256: [32]u8, mode: MathMode) ?*LoadedArchive {
+        const want_mode: i32 = @intFromEnum(mode);
+        _ = std.c.pthread_mutex_lock(&d.mu);
+        defer _ = std.c.pthread_mutex_unlock(&d.mu);
+        for (d.entries.items) |e| {
+            if (e.math_mode == want_mode and std.mem.eql(u8, &e.source_sha256, &source_sha256)) {
+                retain(e.archive);
+                return e.archive;
+            }
+        }
+        return null;
+    }
+};
+
+/// Initialize an RDNA HSA device handle using an explicit `HsaRuntime` function table.
+/// Production `deviceInitDefault` passes the dynamically loaded `libhsa-runtime64.so` table;
+/// headless CI tests pass a mock `HsaRuntime` table to exercise the full backend deterministically.
+pub fn initWithRuntime(
+    rt: hsa.HsaRuntime,
+    lib_image: ?plugin_boundary.Image,
+    cfg: hal.BackendConfig,
+    out_info: *hal.DeviceInfo,
+) Error!H {
+    hsa.clearError();
     try hal.validateBackendConfig(cfg);
-    return Error.UnsupportedOperation;
+    if (rt.hsa_init() != .success) {
+        return hsa.fail(Error.BackendUnavailable, "hsa_init failed", .{});
+    }
+    errdefer _ = rt.hsa_shut_down();
+
+    const AgentSearch = struct {
+        rt: *const hsa.HsaRuntime,
+        gpu: hsa.Agent = .{},
+        cpu: hsa.Agent = .{},
+        isa_buf: [64]u8 = @splat(0),
+        isa_len: usize = 0,
+        saw_any_gpu: bool = false,
+
+        fn cb(a: hsa.Agent, data: ?*anyopaque) callconv(.c) hsa.Status {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            var dtype: hsa.DeviceType = .cpu;
+            if (self.rt.hsa_agent_get_info(a, .device, &dtype) != .success) return .success;
+            if (dtype == .cpu and self.cpu.handle == 0) {
+                self.cpu = a;
+            } else if (dtype == .gpu) {
+                self.saw_any_gpu = true;
+                var name_buf: [64]u8 = @splat(0);
+                if (self.rt.hsa_agent_get_info(a, .name, &name_buf) != .success) return .success;
+                const isa = std.mem.sliceTo(&name_buf, 0);
+                if (self.gpu.handle == 0 and isSupportedRdnaHsaIsa(isa)) {
+                    self.gpu = a;
+                    self.isa_buf = name_buf;
+                    self.isa_len = isa.len;
+                }
+            }
+            return .success;
+        }
+    };
+
+    var asearch: AgentSearch = .{ .rt = &rt };
+    const iter_st = rt.hsa_iterate_agents(AgentSearch.cb, &asearch);
+    if (iter_st != .success and iter_st != .info_break) {
+        return hsa.fail(Error.BackendUnavailable, "hsa_iterate_agents failed", .{});
+    }
+    if (!asearch.saw_any_gpu) {
+        return hsa.fail(Error.BackendUnavailable, "no HSA GPU agent discovered", .{});
+    }
+    if (asearch.gpu.handle == 0) {
+        return hsa.fail(Error.UnsupportedOperation, "no supported RDNA 3.5 (gfx1151) or RDNA 4 (gfx12*) HSA GPU agent found", .{});
+    }
+    if (asearch.cpu.handle == 0) {
+        return hsa.fail(Error.BackendUnavailable, "no HSA CPU agent discovered", .{});
+    }
+
+    const KernargSearch = struct {
+        rt: *const hsa.HsaRuntime,
+        region: hsa.Region = .{},
+
+        fn cb(r: hsa.Region, data: ?*anyopaque) callconv(.c) hsa.Status {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            var seg: u32 = 0xFFFF_FFFF;
+            if (self.rt.hsa_region_get_info(r, .segment, &seg) != .success) return .success;
+            if (seg != hsa.REGION_SEGMENT_GLOBAL) return .success;
+            var flags: u32 = 0;
+            if (self.rt.hsa_region_get_info(r, .global_flags, &flags) != .success) return .success;
+            if ((flags & hsa.REGION_GLOBAL_FLAG_KERNARG) != 0) {
+                self.region = r;
+                return .info_break;
+            }
+            return .success;
+        }
+    };
+
+    var ksearch: KernargSearch = .{ .rt = &rt };
+    const r_st = rt.hsa_agent_iterate_regions(asearch.gpu, KernargSearch.cb, &ksearch);
+    if ((r_st != .success and r_st != .info_break) or ksearch.region.handle == 0) {
+        return hsa.fail(Error.BackendUnavailable, "no HSA kernarg region on GPU agent", .{});
+    }
+
+    const GpuPoolSearch = struct {
+        rt: *const hsa.HsaRuntime,
+        coarse: hsa.AmdMemoryPool = .{},
+        coarse_found: bool = false,
+        coarse_size: usize = 0,
+        coarse_all_access: bool = false,
+
+        fn cb(p: hsa.AmdMemoryPool, data: ?*anyopaque) callconv(.c) hsa.Status {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            var seg: hsa.AmdSegment = @fromBackingInt(@as(u32, 0xFFFF_FFFF));
+            if (self.rt.hsa_amd_memory_pool_get_info(p, .segment, &seg) != .success) return .success;
+            if (seg != .global) return .success;
+            var flags: u32 = 0;
+            if (self.rt.hsa_amd_memory_pool_get_info(p, .global_flags, &flags) != .success) return .success;
+            if (!self.coarse_found and (flags & hsa.AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED) != 0) {
+                var sz: usize = 0;
+                _ = self.rt.hsa_amd_memory_pool_get_info(p, .size, &sz);
+                var all_acc: bool = false;
+                _ = self.rt.hsa_amd_memory_pool_get_info(p, .accessible_by_all, &all_acc);
+                self.coarse = p;
+                self.coarse_size = sz;
+                self.coarse_all_access = all_acc;
+                self.coarse_found = true;
+                return .info_break;
+            }
+            return .success;
+        }
+    };
+
+    var psearch: GpuPoolSearch = .{ .rt = &rt };
+    const p_st = rt.hsa_amd_agent_iterate_memory_pools(asearch.gpu, GpuPoolSearch.cb, &psearch);
+    if ((p_st != .success and p_st != .info_break) or !psearch.coarse_found) {
+        return hsa.fail(Error.BackendUnavailable, "no coarse-grained global HSA memory pool on GPU agent", .{});
+    }
+
+    const CpuPoolSearch = struct {
+        rt: *const hsa.HsaRuntime,
+        fine: ?hsa.AmdMemoryPool = null,
+
+        fn cb(p: hsa.AmdMemoryPool, data: ?*anyopaque) callconv(.c) hsa.Status {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            var seg: hsa.AmdSegment = @fromBackingInt(@as(u32, 0xFFFF_FFFF));
+            if (self.rt.hsa_amd_memory_pool_get_info(p, .segment, &seg) != .success) return .success;
+            if (seg != .global) return .success;
+            var flags: u32 = 0;
+            if (self.rt.hsa_amd_memory_pool_get_info(p, .global_flags, &flags) != .success) return .success;
+            if ((flags & hsa.AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED) != 0) {
+                self.fine = p;
+                return .info_break;
+            }
+            return .success;
+        }
+    };
+
+    var csearch: CpuPoolSearch = .{ .rt = &rt };
+    _ = rt.hsa_amd_agent_iterate_memory_pools(asearch.cpu, CpuPoolSearch.cb, &csearch);
+
+    const isa = asearch.isa_buf[0..asearch.isa_len];
+    var wave_size: u32 = 0;
+    _ = rt.hsa_agent_get_info(asearch.gpu, .wavefront_size, &wave_size);
+    if (wave_size == 0) wave_size = WAVE_SIZE;
+
+    var max_wg: u32 = 0;
+    _ = rt.hsa_agent_get_info(asearch.gpu, .workgroup_max_size, &max_wg);
+    if (max_wg == 0) max_wg = 1024;
+
+    var cu_count: u32 = 0;
+    _ = rt.hsa_agent_get_info(asearch.gpu, .amd_compute_unit_count, &cu_count);
+
+    var prod_buf: [64]u8 = @splat(0);
+    const have_prod = rt.hsa_agent_get_info(asearch.gpu, .amd_product_name, &prod_buf) == .success and prod_buf[0] != 0;
+    const prod_name = if (have_prod) std.mem.sliceTo(&prod_buf, 0) else isa;
+
+    var bdfid: u32 = 0;
+    const have_bdf = rt.hsa_agent_get_info(asearch.gpu, .amd_bdfid, &bdfid) == .success and bdfid != 0;
+    var domain: u32 = 0;
+    _ = rt.hsa_agent_get_info(asearch.gpu, .amd_domain, &domain);
+
+    const unified = isUnifiedApuIsa(isa) or psearch.coarse_all_access;
+    var info: hal.DeviceInfo = .{
+        .backend = .rdna4_hsa,
+        .memory_size_bytes = psearch.coarse_size,
+        .shared_mem_per_block_bytes = LDS_BYTES_PER_CU,
+        .max_threads_per_block = max_wg,
+        .warp_size = wave_size,
+        .api_version = (1 << 16) | 1, // HSA 1.1
+        .gpu_core_count = cu_count,
+        .has_unified_memory = unified,
+        .matrix_accel = if (isRdna4Family(isa)) .amd_rdna4_wmma else .none,
+    };
+    const nlen = @min(prod_name.len, info.name_buf.len);
+    @memcpy(info.name_buf[0..nlen], prod_name[0..nlen]);
+    info.name_len = nlen;
+    const alen = @min(isa.len, info.arch_name_buf.len);
+    @memcpy(info.arch_name_buf[0..alen], isa[0..alen]);
+    info.arch_name_len = alen;
+    if (have_bdf) {
+        info.pci_bus_id_len = formatPciBdf(&info.pci_bus_id_buf, domain, bdfid);
+    }
+
+    const d = alloc.create(Device) catch return Error.OutOfMemory;
+    d.* = .{
+        .lib_image = lib_image,
+        .rt = rt,
+        .gpu = asearch.gpu,
+        .cpu = asearch.cpu,
+        .kernarg_region = ksearch.region,
+        .coarse_pool = psearch.coarse,
+        .host_fine_pool = csearch.fine,
+        .has_unified_memory = unified,
+        .max_threads_per_block = max_wg,
+        .warp_size = wave_size,
+        .arch_buf = asearch.isa_buf,
+        .arch_len = asearch.isa_len,
+    };
+    out_info.* = info;
+    return d;
 }
-fn noopRelease(_: *anyopaque) void {}
-fn unimplStream(_: *anyopaque) Error!*anyopaque {
-    return Error.UnsupportedOperation;
+
+fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!H {
+    try hal.validateBackendConfig(cfg);
+    const opened = try hsa.openLiveRuntime();
+    return initWithRuntime(opened.rt, opened.image, cfg, out_info) catch |err| {
+        plugin_boundary.closeUnused(opened.image);
+        return err;
+    };
 }
-fn unimplBufAlloc(_: *anyopaque, _: usize, _: hal.MemoryDomain) Error!hal.RawBuffer {
-    return Error.UnsupportedOperation;
+
+fn deviceRelease(p: H) void {
+    release(as(Device, p));
 }
-fn unimplWrap(_: *anyopaque, _: *anyopaque, _: usize) Error!*anyopaque {
-    return Error.UnsupportedOperation;
+
+fn deviceArchName(p: H, out: []u8) []const u8 {
+    if (out.len == 0) return "";
+    const d = as(Device, p);
+    const n = @min(d.arch_len, out.len);
+    @memcpy(out[0..n], d.arch_buf[0..n]);
+    return out[0..n];
 }
-fn nullRetain(_: *anyopaque) ?*anyopaque {
-    return null;
+
+// ============================================================================
+// Stream (HSA AQL Queue)
+// ============================================================================
+
+const Stream = struct {
+    refs: Ref = .init(1),
+    d: *Device,
+    queue: *hsa.Queue,
+    submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+
+    fn destroy(s: *Stream) void {
+        _ = s.d.rt.hsa_queue_destroy(s.queue);
+        release(s.d);
+    }
+};
+
+fn streamCreate(p: H) Error!H {
+    const d = as(Device, p);
+    var q_opt: ?*hsa.Queue = null;
+    if (d.rt.hsa_queue_create(
+        d.gpu,
+        DEFAULT_QUEUE_SIZE,
+        .single,
+        null,
+        null,
+        std.math.maxInt(u32),
+        std.math.maxInt(u32),
+        &q_opt,
+    ) != .success or q_opt == null) {
+        return hsa.fail(Error.QueueCreateFailed, "hsa_queue_create failed", .{});
+    }
+    const queue = q_opt.?;
+    if (queue.size == 0 or !std.math.isPowerOfTwo(queue.size) or queue.base_address == null) {
+        _ = d.rt.hsa_queue_destroy(queue);
+        return hsa.fail(Error.QueueCreateFailed, "hsa_queue_create returned invalid ring geometry", .{});
+    }
+    const s = alloc.create(Stream) catch {
+        _ = d.rt.hsa_queue_destroy(queue);
+        return Error.OutOfMemory;
+    };
+    retain(d);
+    s.* = .{ .d = d, .queue = queue };
+    return s;
 }
-fn unimplCopyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {
-    return Error.UnsupportedOperation;
+
+fn streamRelease(p: H) void {
+    release(as(Stream, p));
 }
-fn unimplCopyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {
-    return Error.UnsupportedOperation;
+
+// ============================================================================
+// Buffers & H2D / D2H Transfers
+// ============================================================================
+
+const BackingKind = enum(u8) {
+    pool_alloc,
+    locked_host,
+};
+
+const Buffer = struct {
+    refs: Ref = .init(1),
+    d: *Device,
+    kind: BackingKind,
+    raw_ptr: *anyopaque,
+    dev_addr: u64,
+    host_ptr: ?[*]u8,
+    len: usize,
+    domain: hal.MemoryDomain,
+
+    fn destroy(b: *Buffer) void {
+        switch (b.kind) {
+            .pool_alloc => _ = b.d.rt.hsa_amd_memory_pool_free(b.raw_ptr),
+            .locked_host => _ = b.d.rt.hsa_amd_memory_unlock(b.raw_ptr),
+        }
+        release(b.d);
+    }
+
+    fn range(b: *const Buffer, d: *const Device, off: usize, span: usize) Error!u64 {
+        if (b.d != d or off > b.len or span > b.len - off) return Error.InvalidShape;
+        return b.dev_addr + off;
+    }
+};
+
+fn bufferAlloc(p: H, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
+    if (len == 0) return Error.InvalidShape;
+    const d = as(Device, p);
+    const alloc_len = std.mem.alignForward(usize, @max(len, 64), 64);
+
+    const pool: hsa.AmdMemoryPool = switch (domain) {
+        .unified_shared, .device_local => d.coarse_pool,
+        .host_pinned => d.host_fine_pool orelse if (d.has_unified_memory) d.coarse_pool else return Error.UnsupportedOperation,
+    };
+
+    var ptr_opt: ?*anyopaque = null;
+    if (d.rt.hsa_amd_memory_pool_allocate(pool, alloc_len, 0, &ptr_opt) != .success or ptr_opt == null) {
+        return hsa.fail(Error.BufferAllocFailed, "hsa_amd_memory_pool_allocate failed (bytes={d})", .{alloc_len});
+    }
+    const raw_ptr = ptr_opt.?;
+    errdefer _ = d.rt.hsa_amd_memory_pool_free(raw_ptr);
+
+    var host_ptr: ?[*]u8 = null;
+    switch (domain) {
+        .unified_shared => {
+            const agents = [_]hsa.Agent{d.cpu};
+            if (d.rt.hsa_amd_agents_allow_access(1, &agents, null, raw_ptr) != .success) {
+                return hsa.fail(Error.BufferAllocFailed, "hsa_amd_agents_allow_access(cpu) failed", .{});
+            }
+            host_ptr = @ptrCast(raw_ptr);
+        },
+        .device_local => {
+            if (d.has_unified_memory) {
+                const agents = [_]hsa.Agent{d.cpu};
+                if (d.rt.hsa_amd_agents_allow_access(1, &agents, null, raw_ptr) == .success) {
+                    host_ptr = @ptrCast(raw_ptr);
+                }
+            }
+        },
+        .host_pinned => {
+            const agents = [_]hsa.Agent{d.gpu};
+            if (d.rt.hsa_amd_agents_allow_access(1, &agents, null, raw_ptr) != .success) {
+                return hsa.fail(Error.BufferAllocFailed, "hsa_amd_agents_allow_access(gpu) failed", .{});
+            }
+            host_ptr = @ptrCast(raw_ptr);
+        },
+    }
+
+    const b = alloc.create(Buffer) catch return Error.OutOfMemory;
+    retain(d);
+    b.* = .{
+        .d = d,
+        .kind = .pool_alloc,
+        .raw_ptr = raw_ptr,
+        .dev_addr = @intFromPtr(raw_ptr),
+        .host_ptr = host_ptr,
+        .len = len,
+        .domain = domain,
+    };
+    return .{
+        .raw = b,
+        .host_ptr = host_ptr,
+        .len = len,
+        .domain = domain,
+    };
 }
-fn unimplCompile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: MathMode) Error!hal.CompiledKernel {
-    return Error.UnsupportedOperation;
+
+fn bufferWrapHostNoCopy(p: H, aligned_ptr: H, aligned_len: usize) Error!H {
+    if (aligned_len == 0) return Error.InvalidShape;
+    const d = as(Device, p);
+    var gpu_agents = [_]hsa.Agent{d.gpu};
+    var agent_ptr_opt: ?*anyopaque = null;
+    if (d.rt.hsa_amd_memory_lock(aligned_ptr, aligned_len, &gpu_agents, 1, &agent_ptr_opt) != .success or agent_ptr_opt == null) {
+        return hsa.fail(Error.BufferAllocFailed, "hsa_amd_memory_lock failed (bytes={d})", .{aligned_len});
+    }
+    const b = alloc.create(Buffer) catch {
+        _ = d.rt.hsa_amd_memory_unlock(aligned_ptr);
+        return Error.OutOfMemory;
+    };
+    retain(d);
+    b.* = .{
+        .d = d,
+        .kind = .locked_host,
+        .raw_ptr = aligned_ptr,
+        .dev_addr = @intFromPtr(agent_ptr_opt.?),
+        .host_ptr = @ptrCast(aligned_ptr),
+        .len = aligned_len,
+        .domain = .unified_shared,
+    };
+    return b;
 }
-fn unimplEvent(_: *anyopaque) Error!*anyopaque {
-    return Error.UnsupportedOperation;
+
+fn bufferRetain(p: H) ?H {
+    retain(as(Buffer, p));
+    return p;
 }
-fn zeroEventVal(_: *anyopaque) u64 {
-    return 0;
+
+fn bufferRelease(p: H) void {
+    release(as(Buffer, p));
 }
-fn noopEventSig(_: *anyopaque, _: u64) void {}
-fn unimplCmd(_: *anyopaque, _: bool) Error!*anyopaque {
-    return Error.UnsupportedOperation;
+
+fn asyncCopySync(d: *Device, dst: *anyopaque, dst_agent: hsa.Agent, src: *const anyopaque, src_agent: hsa.Agent, len: usize) Error!void {
+    var sig: hsa.Signal = .{};
+    if (d.rt.hsa_signal_create(1, 0, null, &sig) != .success) {
+        return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_signal_create failed for async copy", .{});
+    }
+    defer _ = d.rt.hsa_signal_destroy(sig);
+
+    if (d.rt.hsa_amd_memory_async_copy(dst, dst_agent, src, src_agent, len, 0, null, sig) != .success) {
+        return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_amd_memory_async_copy failed", .{});
+    }
+    const val = d.rt.hsa_signal_wait_scacquire(sig, .eq, 0, DEFAULT_DISPATCH_TIMEOUT_NS, .blocked);
+    if (val != 0) {
+        return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_amd_memory_async_copy timed out (signal={d})", .{val});
+    }
 }
-fn unimplCmdEv(_: *anyopaque, _: *anyopaque, _: u64) Error!void {
-    return Error.UnsupportedOperation;
+
+fn copyH2D(p: H, dst_raw: H, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usize, src: []const u8) Error!void {
+    if (dst_off > dst_len or src.len > dst_len - dst_off) return Error.InvalidShape;
+    const s = as(Stream, p);
+    const b = as(Buffer, dst_raw);
+    const dst_addr = try b.range(s.d, dst_off, src.len);
+    if (src.len == 0) return;
+
+    if (dst_host_ptr orelse b.host_ptr) |hp| {
+        @memcpy(hp[dst_off .. dst_off + src.len], src);
+        return;
+    }
+
+    // Discrete device-local VRAM copy via HSA DMA engine (lock or stage host bytes).
+    if (s.d.host_fine_pool) |hpool| {
+        const stage_len = std.mem.alignForward(usize, @max(src.len, 64), 64);
+        var stage_opt: ?*anyopaque = null;
+        if (s.d.rt.hsa_amd_memory_pool_allocate(hpool, stage_len, 0, &stage_opt) != .success or stage_opt == null) {
+            return hsa.fail(Error.BufferAllocFailed, "H2D staging alloc failed", .{});
+        }
+        const stage = stage_opt.?;
+        defer _ = s.d.rt.hsa_amd_memory_pool_free(stage);
+        const gpu_agents = [_]hsa.Agent{s.d.gpu};
+        _ = s.d.rt.hsa_amd_agents_allow_access(1, &gpu_agents, null, stage);
+        const stage_bytes: [*]u8 = @ptrCast(stage);
+        @memcpy(stage_bytes[0..src.len], src);
+        try asyncCopySync(s.d, @ptrFromInt(dst_addr), s.d.gpu, stage, s.d.cpu, src.len);
+        return;
+    }
+
+    try asyncCopySync(s.d, @ptrFromInt(dst_addr), s.d.gpu, src.ptr, s.d.cpu, src.len);
 }
-fn unimplEncBegin(_: *anyopaque) Error!*anyopaque {
-    return Error.UnsupportedOperation;
+
+fn copyD2H(p: H, dst: []u8, src_raw: H, src_host_ptr: ?[*]const u8, src_len: usize, src_off: usize) Error!void {
+    if (src_off > src_len or dst.len > src_len - src_off) return Error.InvalidShape;
+    const s = as(Stream, p);
+    const b = as(Buffer, src_raw);
+    const src_addr = try b.range(s.d, src_off, dst.len);
+    if (dst.len == 0) return;
+
+    const host_ptr: ?[*]const u8 = src_host_ptr orelse b.host_ptr;
+    if (host_ptr) |hp| {
+        @memcpy(dst, hp[src_off .. src_off + dst.len]);
+        return;
+    }
+
+    if (s.d.host_fine_pool) |hpool| {
+        const stage_len = std.mem.alignForward(usize, @max(dst.len, 64), 64);
+        var stage_opt: ?*anyopaque = null;
+        if (s.d.rt.hsa_amd_memory_pool_allocate(hpool, stage_len, 0, &stage_opt) != .success or stage_opt == null) {
+            return hsa.fail(Error.BufferAllocFailed, "D2H staging alloc failed", .{});
+        }
+        const stage = stage_opt.?;
+        defer _ = s.d.rt.hsa_amd_memory_pool_free(stage);
+        const gpu_agents = [_]hsa.Agent{s.d.gpu};
+        _ = s.d.rt.hsa_amd_agents_allow_access(1, &gpu_agents, null, stage);
+        try asyncCopySync(s.d, stage, s.d.cpu, @ptrFromInt(src_addr), s.d.gpu, dst.len);
+        const stage_bytes: [*]const u8 = @ptrCast(stage);
+        @memcpy(dst, stage_bytes[0..dst.len]);
+        return;
+    }
+
+    try asyncCopySync(s.d, dst.ptr, s.d.cpu, @ptrFromInt(src_addr), s.d.gpu, dst.len);
 }
-fn noopSetKernel(_: *anyopaque, _: *anyopaque) void {}
-fn noopSetBuf(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
-fn noopSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
-fn noopSetShared(_: *anyopaque, _: usize, _: u32) void {}
-fn noopBarrier(_: *anyopaque) void {}
-fn noopLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
-fn unimplCommit(_: *anyopaque) Error!void {
-    return Error.UnsupportedOperation;
+
+// ============================================================================
+// AOT HSACO Registration & Kernel Lookup
+// ============================================================================
+
+const Kernel = struct {
+    refs: Ref = .init(1),
+    d: *Device,
+    archive: *LoadedArchive,
+    kernel_object: u64,
+    group_segment_size: u32,
+    private_segment_size: u32,
+    kernarg_segment_size: u32,
+    kernarg_segment_alignment: u32,
+
+    fn destroy(k: *Kernel) void {
+        release(k.archive);
+        release(k.d);
+    }
+};
+
+fn kernelRegisterPrecompiled(p: H, bytes: []const u8, entries: []const hal.PrecompiledEntry) Error!void {
+    const d = as(Device, p);
+    if (bytes.len == 0 or entries.len == 0) return Error.PipelineCompileFailed;
+    for (entries) |ent| {
+        if (ent.lang_ver == 0) return Error.PipelineCompileFailed;
+        if (MathMode.fromInt(ent.math_mode) == null) return Error.PipelineCompileFailed;
+    }
+    const loaded = try d.loadExecutable(bytes);
+    errdefer {
+        _ = d.rt.hsa_executable_destroy(loaded.exe);
+        _ = d.rt.hsa_code_object_reader_destroy(loaded.reader);
+    }
+
+    const archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
+    archive.* = .{
+        .d = d,
+        .reader = loaded.reader,
+        .executable = loaded.exe,
+        .owned_by_device = true,
+        .source_ptr = bytes.ptr,
+        .source_len = bytes.len,
+    };
+
+    _ = std.c.pthread_mutex_lock(&d.mu);
+    defer _ = std.c.pthread_mutex_unlock(&d.mu);
+    d.archives.append(alloc, archive) catch {
+        release(archive);
+        return Error.OutOfMemory;
+    };
+    for (entries) |ent| {
+        d.entries.append(alloc, .{
+            .source_sha256 = ent.source_sha256,
+            .math_mode = ent.math_mode,
+            .archive = archive,
+        }) catch return Error.OutOfMemory;
+    }
 }
-fn unimplWait(_: *anyopaque, _: u64) Error!hal.Timing {
-    return Error.UnsupportedOperation;
+
+fn kernelCompile(
+    p: H,
+    lang: hal.KernelLanguage,
+    source: []const u8,
+    fn_name_z: [:0]const u8,
+    mode: MathMode,
+) Error!hal.CompiledKernel {
+    if (mode.isMetalOnly()) return Error.UnsupportedOperation;
+    if (lang != .hsaco) {
+        return hsa.fail(Error.UnsupportedOperation, "Direct ROCr HSA accepts AOT HSACO only (got {s})", .{@tagName(lang)});
+    }
+    if (mode.forbidsPrebuilt()) return Error.PipelineCompileFailed;
+
+    const d = as(Device, p);
+    const fn_name: []const u8 = fn_name_z;
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
+
+    var archive: *LoadedArchive = undefined;
+    if (d.findRegisteredArchive(digest, mode)) |cached| {
+        archive = cached;
+    } else {
+        if (source.len == 0) return Error.PipelineCompileFailed;
+        const loaded = try d.loadExecutable(source);
+        errdefer {
+            _ = d.rt.hsa_executable_destroy(loaded.exe);
+            _ = d.rt.hsa_code_object_reader_destroy(loaded.reader);
+        }
+        archive = alloc.create(LoadedArchive) catch return Error.OutOfMemory;
+        retain(d);
+        archive.* = .{
+            .d = d,
+            .reader = loaded.reader,
+            .executable = loaded.exe,
+        };
+    }
+    errdefer release(archive);
+
+    var sym_buf: [256]u8 = undefined;
+    const sym_z = std.fmt.bufPrintSentinel(&sym_buf, "{s}.kd", .{fn_name}, 0) catch return Error.FunctionNotFound;
+    var sym: hsa.ExecutableSymbol = .{};
+    if (d.rt.hsa_executable_get_symbol_by_name(archive.executable, sym_z.ptr, &d.gpu, &sym) != .success) {
+        return hsa.fail(Error.FunctionNotFound, "HSACO kernel symbol '{s}' not found", .{sym_z});
+    }
+
+    var kobj: u64 = 0;
+    var grp_sz: u32 = 0;
+    var priv_sz: u32 = 0;
+    var ka_sz: u32 = 0;
+    var ka_align: u32 = 16;
+    if (d.rt.hsa_executable_symbol_get_info(sym, .kernel_object, &kobj) != .success or kobj == 0) {
+        return hsa.fail(Error.PipelineCompileFailed, "HSACO kernel_object query failed for '{s}'", .{fn_name});
+    }
+    if (d.rt.hsa_executable_symbol_get_info(sym, .kernel_group_segment_size, &grp_sz) != .success) {
+        return hsa.fail(Error.PipelineCompileFailed, "HSACO group_segment_size query failed for '{s}'", .{fn_name});
+    }
+    if (d.rt.hsa_executable_symbol_get_info(sym, .kernel_private_segment_size, &priv_sz) != .success) {
+        return hsa.fail(Error.PipelineCompileFailed, "HSACO private_segment_size query failed for '{s}'", .{fn_name});
+    }
+    if (d.rt.hsa_executable_symbol_get_info(sym, .kernel_kernarg_segment_size, &ka_sz) != .success) {
+        return hsa.fail(Error.PipelineCompileFailed, "HSACO kernarg_segment_size query failed for '{s}'", .{fn_name});
+    }
+    _ = d.rt.hsa_executable_symbol_get_info(sym, .kernel_kernarg_segment_alignment, &ka_align);
+    if (ka_align == 0 or !std.math.isPowerOfTwo(ka_align)) ka_align = 16;
+
+    if (priv_sz != 0) {
+        return hsa.fail(Error.PipelineCompileFailed, "HSACO kernel '{s}' has non-zero private_segment_size ({d})", .{ fn_name, priv_sz });
+    }
+    if (grp_sz > LDS_BYTES_PER_CU) {
+        return hsa.fail(Error.PipelineCompileFailed, "HSACO kernel '{s}' static LDS ({d}) exceeds CU limit ({d})", .{ fn_name, grp_sz, LDS_BYTES_PER_CU });
+    }
+
+    const k = alloc.create(Kernel) catch return Error.OutOfMemory;
+    retain(d);
+    k.* = .{
+        .d = d,
+        .archive = archive,
+        .kernel_object = kobj,
+        .group_segment_size = grp_sz,
+        .private_segment_size = priv_sz,
+        .kernarg_segment_size = ka_sz,
+        .kernarg_segment_alignment = ka_align,
+    };
+    return .{
+        .raw = k,
+        .max_threads_per_block = d.max_threads_per_block,
+        .warp_size = d.warp_size,
+        .static_tg_memory_bytes = grp_sz,
+    };
 }
-fn unimplAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
-    // no completion hook (#295)
-    return Error.UnsupportedOperation;
+
+fn kernelRelease(p: H) void {
+    release(as(Kernel, p));
 }
+
+// ============================================================================
+// GPU Timeline Events
+// ============================================================================
+
+const Timeline = struct {
+    refs: Ref = .init(1),
+    d: *Device,
+    producer: std.atomic.Value(?*Stream) = .init(null),
+    value: std.atomic.Value(u64) = .init(0),
+
+    fn destroy(ev: *Timeline) void {
+        if (ev.producer.load(.acquire)) |s| release(s);
+        release(ev.d);
+    }
+};
+
+const SignalReq = struct { event: *Timeline, value: u64 };
+
+fn eventCreate(p: H) Error!H {
+    const d = as(Device, p);
+    const ev = alloc.create(Timeline) catch return Error.OutOfMemory;
+    retain(d);
+    ev.* = .{ .d = d };
+    return ev;
+}
+
+fn eventRelease(p: H) void {
+    release(as(Timeline, p));
+}
+
+fn eventValue(p: H) u64 {
+    return as(Timeline, p).value.load(.acquire);
+}
+
+fn eventSignalCpu(p: H, value: u64) void {
+    _ = as(Timeline, p).value.fetchMax(value, .release);
+}
+
+fn cmdSignalEvent(p: H, raw: H, value: u64) Error!void {
+    const c = as(Command, p);
+    const ev = as(Timeline, raw);
+    if (ev.d != c.stream.d) return Error.UnsupportedOperation;
+    c.signals.ensureUnusedCapacity(c.arena.allocator(), 1) catch return Error.OutOfMemory;
+    if (ev.producer.cmpxchgStrong(null, c.stream, .acq_rel, .acquire)) |owner| {
+        if (owner != c.stream) return Error.UnsupportedOperation;
+    } else {
+        retain(c.stream);
+    }
+    retain(ev);
+    c.signals.appendAssumeCapacity(.{ .event = ev, .value = value });
+}
+
+fn cmdWaitEvent(p: H, raw: H, value: u64) Error!void {
+    const c = as(Command, p);
+    const ev = as(Timeline, raw);
+    if (ev.d != c.stream.d) return Error.UnsupportedOperation;
+    if (ev.producer.load(.acquire)) |owner| {
+        if (owner != c.stream) return Error.UnsupportedOperation;
+    }
+    if (eventValue(raw) < value) return Error.UnsupportedOperation;
+}
+
+// ============================================================================
+// Command Buffer, Compute Encoder, AQL Packet Emission & Replay
+// ============================================================================
+
+const SlotArg = struct {
+    bound: bool = false,
+    is_buffer: bool = false,
+    bytes: []const u8 = &.{},
+};
+
+const Bindings = struct {
+    kernel: ?*Kernel = null,
+    slots: [MAX_SLOTS]SlotArg = @splat(.{}),
+    shared: u32 = 0,
+    concurrent: bool = false,
+    barrier_pending: bool = false,
+};
+
+const Launch = struct {
+    kernel: *Kernel,
+    grid_threads: [3]u32,
+    block: [3]u16,
+    dynamic_lds: u32,
+    barrier_before: bool,
+    kernarg_bytes: []const u8,
+};
+
+const Command = struct {
+    stream: *Stream,
+    arena: std.heap.ArenaAllocator = .init(alloc),
+    kernels: std.ArrayList(*Kernel) = .empty,
+    buffers: std.ArrayList(*Buffer) = .empty,
+    signals: std.ArrayList(SignalReq) = .empty,
+    launches: std.ArrayList(Launch) = .empty,
+    kernarg_ptrs: std.ArrayList(*anyopaque) = .empty,
+    bindings: Bindings = .{},
+    completion_signal: hsa.Signal = .{},
+    completed_fn: ?hal.CmdCompletedFn = null,
+    completed_ctx: ?*anyopaque = null,
+    completed_fired: bool = false,
+    submitted: bool = false,
+    completed: bool = false,
+    failure: ?Error = null,
+    start_ns: i128 = 0,
+    end_ns: i128 = 0,
+
+    fn bindSlot(c: *Command, slot: u32, bytes: []const u8, is_buffer: bool) void {
+        if (slot >= MAX_SLOTS) {
+            c.failure = Error.BufferSlotOverflow;
+            return;
+        }
+        const dup = c.arena.allocator().dupe(u8, bytes) catch {
+            c.failure = Error.OutOfMemory;
+            return;
+        };
+        c.bindings.slots[slot] = .{ .bound = true, .is_buffer = is_buffer, .bytes = dup };
+    }
+
+    fn fireCompletedOnce(c: *Command, status: c_int) void {
+        if (c.completed_fired) return;
+        c.completed_fired = true;
+        if (c.completed_fn) |f| {
+            f(c.completed_ctx, status);
+        }
+    }
+
+    fn freeKernargs(c: *Command) void {
+        for (c.kernarg_ptrs.items) |kp| {
+            _ = c.stream.d.rt.hsa_memory_free(kp);
+        }
+        c.kernarg_ptrs.clearRetainingCapacity();
+    }
+
+    fn dispose(c: *Command) void {
+        c.freeKernargs();
+        if (c.completion_signal.handle != 0) {
+            _ = c.stream.d.rt.hsa_signal_destroy(c.completion_signal);
+            c.completion_signal = .{};
+        }
+        for (c.kernels.items) |k| release(k);
+        for (c.buffers.items) |b| release(b);
+        for (c.signals.items) |sig| release(sig.event);
+        c.arena.deinit();
+        release(c.stream);
+        alloc.destroy(c);
+    }
+
+    fn drain(c: *Command, spin_ns: u64) Error!void {
+        if (c.completed) {
+            if (c.failure) |err| return err;
+            return;
+        }
+        if (c.completion_signal.handle != 0) {
+            const wait_state: hsa.WaitState = if (spin_ns > 0) .active else .blocked;
+            const val = c.stream.d.rt.hsa_signal_wait_scacquire(
+                c.completion_signal,
+                .eq,
+                0,
+                DEFAULT_DISPATCH_TIMEOUT_NS,
+                wait_state,
+            );
+            c.end_ns = monotonicNs();
+            c.freeKernargs();
+            c.completed = true;
+            if (val != 0) {
+                c.failure = hsa.fail(Error.CommandBufferExecutionFailed, "HSA dispatch completion timeout (signal={d})", .{val});
+                c.fireCompletedOnce(-1);
+                return c.failure.?;
+            }
+            for (c.signals.items) |sig| eventSignalCpu(sig.event, sig.value);
+            c.fireCompletedOnce(0);
+            return;
+        }
+        c.completed = true;
+        c.end_ns = monotonicNs();
+        if (c.failure) |err| {
+            c.fireCompletedOnce(-1);
+            return err;
+        }
+        for (c.signals.items) |sig| eventSignalCpu(sig.event, sig.value);
+        c.fireCompletedOnce(0);
+    }
+};
+
+fn slotAlign(arg: SlotArg) usize {
+    if (arg.is_buffer) return 8;
+    if (arg.bytes.len >= 8) return 8;
+    if (arg.bytes.len >= 4) return 4;
+    if (arg.bytes.len >= 2) return 2;
+    return 1;
+}
+
+/// Pack bound encoder slots into a flat HSA kernarg byte buffer.
+/// Supports both:
+///   1) Single-slot packed struct (`slot 0` raw bytes matching `plasm` `.s` / `op_contract` kernargs), and
+///   2) Multi-slot sequential binding (`encSetBuffer` / `encSetBytes` slots `0..max_slot`).
+fn packKernargs(arena: std.mem.Allocator, k: *const Kernel, bindings: *const Bindings) Error![]const u8 {
+    var max_slot_plus1: usize = 0;
+    var bound_count: usize = 0;
+    for (bindings.slots, 0..) |s, idx| {
+        if (s.bound) {
+            max_slot_plus1 = idx + 1;
+            bound_count += 1;
+        }
+    }
+
+    if (bound_count == 0) {
+        if (k.kernarg_segment_size == 0) return &.{};
+        const buf = arena.alloc(u8, k.kernarg_segment_size) catch return Error.OutOfMemory;
+        @memset(buf, 0);
+        return buf;
+    }
+
+    // Fast path: single-slot raw struct in slot 0 (exact `plasm` / `op_contract` ABI).
+    if (bound_count == 1 and bindings.slots[0].bound and !bindings.slots[0].is_buffer) {
+        const raw = bindings.slots[0].bytes;
+        if (k.kernarg_segment_size > 0 and raw.len > k.kernarg_segment_size) {
+            return hsa.fail(Error.InvalidShape, "kernarg slot 0 size ({d}) exceeds kernel kernarg_segment_size ({d})", .{ raw.len, k.kernarg_segment_size });
+        }
+        const total = @max(k.kernarg_segment_size, raw.len);
+        const buf = arena.alloc(u8, total) catch return Error.OutOfMemory;
+        @memset(buf, 0);
+        @memcpy(buf[0..raw.len], raw);
+        return buf;
+    }
+
+    // Multi-slot sequential packing: require contiguous 0..max_slot_plus1-1 with natural alignment.
+    var cursor: usize = 0;
+    for (0..max_slot_plus1) |i| {
+        const s = bindings.slots[i];
+        if (!s.bound) {
+            return hsa.fail(Error.InvalidShape, "unbound kernarg gap at slot {d}", .{i});
+        }
+        cursor = std.mem.alignForward(usize, cursor, slotAlign(s));
+        cursor += s.bytes.len;
+    }
+    if (k.kernarg_segment_size > 0 and cursor > k.kernarg_segment_size) {
+        return hsa.fail(Error.InvalidShape, "packed kernarg size ({d}) exceeds kernel kernarg_segment_size ({d})", .{ cursor, k.kernarg_segment_size });
+    }
+    const total = @max(k.kernarg_segment_size, cursor);
+    const buf = arena.alloc(u8, total) catch return Error.OutOfMemory;
+    @memset(buf, 0);
+
+    var off: usize = 0;
+    for (0..max_slot_plus1) |i| {
+        const s = bindings.slots[i];
+        off = std.mem.alignForward(usize, off, slotAlign(s));
+        @memcpy(buf[off .. off + s.bytes.len], s.bytes);
+        off += s.bytes.len;
+    }
+    return buf;
+}
+
+fn cmdBegin(p: H, _: bool) Error!H {
+    const s = as(Stream, p);
+    const c = alloc.create(Command) catch return Error.OutOfMemory;
+    retain(s);
+    c.* = .{ .stream = s };
+    return c;
+}
+
+fn beginComputeImpl(p: H, concurrent: bool) Error!H {
+    const c = as(Command, p);
+    c.bindings = .{ .concurrent = concurrent };
+    return p;
+}
+
+fn cmdBeginCompute(p: H) Error!H {
+    return beginComputeImpl(p, false);
+}
+
+fn cmdBeginComputeConcurrent(p: H) Error!H {
+    return beginComputeImpl(p, true);
+}
+
+fn encEnd(_: H) void {}
+
+fn encSetKernel(p: H, raw: H) void {
+    const c = as(Command, p);
+    const k = as(Kernel, raw);
+    if (k.d != c.stream.d) {
+        c.failure = Error.UnsupportedOperation;
+        return;
+    }
+    c.kernels.append(c.arena.allocator(), k) catch {
+        c.failure = Error.OutOfMemory;
+        return;
+    };
+    retain(k);
+    c.bindings.kernel = k;
+}
+
+fn encSetBuffer(p: H, raw: H, off: usize, slot: u32) void {
+    const c = as(Command, p);
+    const b = as(Buffer, raw);
+    const addr = b.range(c.stream.d, off, 0) catch |err| {
+        c.failure = err;
+        return;
+    };
+    c.buffers.append(c.arena.allocator(), b) catch {
+        c.failure = Error.OutOfMemory;
+        return;
+    };
+    retain(b);
+    c.bindSlot(slot, std.mem.asBytes(&addr), true);
+}
+
+fn encSetBuffers(p: H, bufs: [*]const H, offsets: [*]const usize, start_slot: u32, count: u32) Error!void {
+    if (start_slot + count > MAX_SLOTS) return Error.BufferSlotOverflow;
+    const c = as(Command, p);
+    for (0..count) |i| {
+        encSetBuffer(p, bufs[i], offsets[i], start_slot + @as(u32, @intCast(i)));
+        if (c.failure) |err| return err;
+    }
+}
+
+fn encSetBytes(p: H, ptr: *const anyopaque, len: usize, slot: u32) void {
+    const bytes: [*]const u8 = @ptrCast(ptr);
+    as(Command, p).bindSlot(slot, bytes[0..len], false);
+}
+
+fn encSetSharedMem(p: H, len: usize, slot: u32) void {
+    const c = as(Command, p);
+    if (slot != 0 or len > LDS_BYTES_PER_CU) {
+        c.failure = Error.UnsupportedOperation;
+        return;
+    }
+    c.bindings.shared = @intCast(len);
+}
+
+fn encBarrier(p: H) void {
+    as(Command, p).bindings.barrier_pending = true;
+}
+
+fn stageLaunch(c: *Command, grid_blocks: [3]u32, block: [3]u32, barrier_override: ?bool) void {
+    if (c.failure != null) return;
+    const k = c.bindings.kernel orelse {
+        c.failure = Error.FunctionNotFound;
+        return;
+    };
+    var wg_threads: u64 = 1;
+    var grid_threads: [3]u32 = undefined;
+    var block16: [3]u16 = undefined;
+    for (0..3) |axis| {
+        if (grid_blocks[axis] == 0 or block[axis] == 0 or block[axis] > std.math.maxInt(u16)) {
+            c.failure = Error.InvalidShape;
+            return;
+        }
+        wg_threads *= block[axis];
+        const total = @as(u64, grid_blocks[axis]) * @as(u64, block[axis]);
+        if (total > std.math.maxInt(u32)) {
+            c.failure = Error.InvalidShape;
+            return;
+        }
+        grid_threads[axis] = @intCast(total);
+        block16[axis] = @intCast(block[axis]);
+    }
+    if (wg_threads > c.stream.d.max_threads_per_block) {
+        c.failure = Error.InvalidShape;
+        return;
+    }
+    if (@as(u64, k.group_segment_size) + @as(u64, c.bindings.shared) > LDS_BYTES_PER_CU) {
+        c.failure = Error.InvalidShape;
+        return;
+    }
+    const ka_bytes = packKernargs(c.arena.allocator(), k, &c.bindings) catch |err| {
+        c.failure = err;
+        return;
+    };
+
+    // Non-concurrent encoders serialize dispatches with an AQL barrier between launches;
+    // concurrent encoders only insert an AQL barrier when `encBarrier` was requested.
+    const barrier_before = barrier_override orelse
+        (c.bindings.barrier_pending or (!c.bindings.concurrent and c.launches.items.len > 0));
+    c.bindings.barrier_pending = false;
+
+    c.launches.append(c.arena.allocator(), .{
+        .kernel = k,
+        .grid_threads = grid_threads,
+        .block = block16,
+        .dynamic_lds = c.bindings.shared,
+        .barrier_before = barrier_before,
+        .kernarg_bytes = ka_bytes,
+    }) catch {
+        c.failure = Error.OutOfMemory;
+    };
+}
+
+fn encLaunchBlocks(p: H, grid: [3]u32, block: [3]u32) void {
+    stageLaunch(as(Command, p), grid, block, null);
+}
+
+fn encLaunchThreads(p: H, threads: [3]u32, block: [3]u32) void {
+    const c = as(Command, p);
+    var grid: [3]u32 = undefined;
+    for (0..3) |axis| {
+        if (threads[axis] == 0 or block[axis] == 0) {
+            c.failure = Error.InvalidShape;
+            return;
+        }
+        grid[axis] = 1 + (threads[axis] - 1) / block[axis];
+    }
+    stageLaunch(c, grid, block, null);
+}
+
+fn encReplayBatch(
+    p: H,
+    cmds: [*]const hal.ReplayCmd,
+    n_cmds: u32,
+    binds: [*]const hal.ReplayBind,
+    n_binds: u32,
+    bytes_pool: ?[*]const u8,
+    bytes_pool_len: usize,
+    patches: ?[*]const hal.ReplayPatchTensor,
+    n_patches: u32,
+    barrier_mode: u8,
+) Error!void {
+    const c = as(Command, p);
+    for (0..n_cmds) |ci| {
+        const rc = cmds[ci];
+        c.bindings.slots = @splat(.{});
+        c.bindings.shared = 0;
+        encSetKernel(p, rc.pso);
+        if (c.failure) |err| return err;
+
+        const end_bind = @as(u64, rc.binding_start) + @as(u64, rc.binding_count);
+        if (end_bind > n_binds) return Error.InvalidShape;
+        for (rc.binding_start..@intCast(end_bind)) |bi| {
+            const b = binds[bi];
+            switch (b.kind) {
+                0 => {
+                    const buf = b.mtl_buf orelse return Error.InvalidShape;
+                    encSetBuffer(p, buf, b.offset_or_len, b.slot);
+                },
+                1 => {
+                    const pool = bytes_pool orelse return Error.InvalidShape;
+                    const end_off = @as(u64, b.bytes_pool_off) + @as(u64, b.offset_or_len);
+                    if (end_off > bytes_pool_len) return Error.InvalidShape;
+                    c.bindSlot(b.slot, pool[b.bytes_pool_off..@intCast(end_off)], false);
+                },
+                2 => {
+                    const pt_slice = patches orelse return Error.InvalidShape;
+                    if (b.patch_id >= n_patches) return Error.InvalidShape;
+                    const pt = pt_slice[b.patch_id];
+                    if (pt.mtl_buf) |buf| {
+                        encSetBuffer(p, buf, pt.byte_offset + b.offset_or_len, b.slot);
+                    } else if (pt.inline_ptr) |ip| {
+                        c.bindSlot(b.slot, ip[0..pt.inline_len], false);
+                    } else {
+                        return Error.InvalidShape;
+                    }
+                },
+                else => return Error.InvalidShape,
+            }
+            if (c.failure) |err| return err;
+        }
+
+        if (rc.tgmem_len > 0) {
+            encSetSharedMem(p, rc.tgmem_len, rc.tgmem_idx);
+            if (c.failure) |err| return err;
+        }
+
+        const want_barrier: bool = switch (barrier_mode) {
+            1 => false, // QS_BACKEND_BARRIER_NONE
+            2 => ci > 0 or rc.barrier_before != 0, // QS_BACKEND_BARRIER_ALL
+            else => rc.barrier_before != 0, // QS_BACKEND_BARRIER_SCHEDULED
+        };
+        if (rc.use_threadgroups != 0) {
+            stageLaunch(c, rc.grid, rc.tg, want_barrier);
+        } else {
+            var blocks: [3]u32 = undefined;
+            for (0..3) |axis| {
+                if (rc.grid[axis] == 0 or rc.tg[axis] == 0) return Error.InvalidShape;
+                blocks[axis] = 1 + (rc.grid[axis] - 1) / rc.tg[axis];
+            }
+            stageLaunch(c, blocks, rc.tg, want_barrier);
+        }
+        if (c.failure) |err| return err;
+    }
+}
+
+fn cmdAddCompletedHandler(p: H, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) Error!void {
+    const c = as(Command, p);
+    if (c.submitted) return Error.CommandBufferCommitFailed;
+    c.completed_fn = fn_ptr;
+    c.completed_ctx = ctx;
+}
+
+fn cmdCommitAsync(p: H) Error!void {
+    const c = as(Command, p);
+    if (c.failure) |err| return err;
+    c.submitted = true;
+    c.start_ns = monotonicNs();
+
+    if (c.launches.items.len == 0) {
+        c.end_ns = c.start_ns;
+        c.completed = true;
+        for (c.signals.items) |sig| eventSignalCpu(sig.event, sig.value);
+        c.fireCompletedOnce(0);
+        return;
+    }
+
+    const s = c.stream;
+    const d = s.d;
+
+    var sig: hsa.Signal = .{};
+    if (d.rt.hsa_signal_create(1, 0, null, &sig) != .success) {
+        c.failure = hsa.fail(Error.CommandBufferCommitFailed, "hsa_signal_create failed for command buffer", .{});
+        return c.failure.?;
+    }
+    c.completion_signal = sig;
+
+    _ = std.c.pthread_mutex_lock(&s.submit_mu);
+    defer _ = std.c.pthread_mutex_unlock(&s.submit_mu);
+
+    const queue = s.queue;
+    const ring_mask: u64 = @as(u64, queue.size) - 1;
+    const pkt_base: [*]hsa.KernelDispatchPacket = @ptrCast(@alignCast(queue.base_address.?));
+    var last_idx: u64 = 0;
+
+    for (c.launches.items, 0..) |*launch, li| {
+        var ka_ptr: ?*anyopaque = null;
+        if (launch.kernarg_bytes.len > 0) {
+            const alloc_sz = std.mem.alignForward(usize, @max(launch.kernarg_bytes.len, 64), 64);
+            if (d.rt.hsa_memory_allocate(d.kernarg_region, alloc_sz, &ka_ptr) != .success or ka_ptr == null) {
+                c.freeKernargs();
+                c.failure = hsa.fail(Error.CommandBufferCommitFailed, "hsa_memory_allocate(kernarg) failed", .{});
+                return c.failure.?;
+            }
+            c.kernarg_ptrs.append(c.arena.allocator(), ka_ptr.?) catch {
+                _ = d.rt.hsa_memory_free(ka_ptr.?);
+                c.freeKernargs();
+                c.failure = Error.OutOfMemory;
+                return Error.OutOfMemory;
+            };
+            const ka_dst: [*]u8 = @ptrCast(ka_ptr.?);
+            @memset(ka_dst[0..alloc_sz], 0);
+            @memcpy(ka_dst[0..launch.kernarg_bytes.len], launch.kernarg_bytes);
+        }
+
+        const idx = d.rt.hsa_queue_add_write_index_relaxed(queue, 1);
+        last_idx = idx;
+        const pkt: *hsa.KernelDispatchPacket = &pkt_base[@intCast(idx & ring_mask)];
+
+        // Zero body before writing fields; publish `full_header` last with release semantics.
+        const body_bytes: [*]u8 = @ptrCast(pkt);
+        @memset(body_bytes[4..@sizeOf(hsa.KernelDispatchPacket)], 0);
+
+        pkt.workgroup_size_x = launch.block[0];
+        pkt.workgroup_size_y = launch.block[1];
+        pkt.workgroup_size_z = launch.block[2];
+        pkt.grid_size_x = launch.grid_threads[0];
+        pkt.grid_size_y = launch.grid_threads[1];
+        pkt.grid_size_z = launch.grid_threads[2];
+        pkt.private_segment_size = launch.kernel.private_segment_size;
+        pkt.group_segment_size = launch.kernel.group_segment_size + launch.dynamic_lds;
+        pkt.kernel_object = launch.kernel.kernel_object;
+        pkt.kernarg_address = ka_ptr;
+        pkt.completion_signal = if (li + 1 == c.launches.items.len) sig else .{ .handle = 0 };
+
+        const dims: u16 = if (launch.grid_threads[2] > 1 or launch.block[2] > 1)
+            3
+        else if (launch.grid_threads[1] > 1 or launch.block[1] > 1)
+            2
+        else
+            1;
+        const full_hdr = hsa.buildDispatchFullHeader(dims, launch.barrier_before);
+        @atomicStore(u32, &pkt.full_header, full_hdr, .release);
+    }
+
+    // Ring the queue doorbell once for the entire command buffer batch.
+    d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(last_idx));
+}
+
+fn cmdWait(p: H, spin_ns: u64) Error!hal.Timing {
+    const c = as(Command, p);
+    defer c.dispose();
+    try c.drain(spin_ns);
+    return .{
+        .start_s = @as(f64, @floatFromInt(c.start_ns)) / 1e9,
+        .end_s = @as(f64, @floatFromInt(c.end_ns)) / 1e9,
+    };
+}
+
+fn cmdRelease(p: H) void {
+    const c = as(Command, p);
+    if (c.submitted and !c.completed) {
+        c.drain(0) catch {};
+    }
+    c.dispose();
+}
+
+fn cmdCommitAndWait(p: H, spin_ns: u64) Error!hal.Timing {
+    cmdCommitAsync(p) catch |err| {
+        cmdRelease(p);
+        return err;
+    };
+    return cmdWait(p, spin_ns);
+}
+
 fn lastError() []const u8 {
-    return "Direct AMD RDNA 4 (GFX12: gfx1200/gfx1201) HSA-AQL backend is not enabled in this build (compile on Linux RDNA 4 host with /dev/kfd / libhsa-runtime64)";
+    return hsa.lastError();
 }
 
 pub const vtable: hal.VTable = .{
     .kind = .rdna4_hsa,
-    .deviceInitDefault = unimplDevice,
-    .deviceRelease = noopRelease,
-    .deviceArchName = null,
+    .deviceInitDefault = deviceInitDefault,
+    .deviceRelease = deviceRelease,
+    .deviceArchName = deviceArchName,
     .captureStart = null,
     .captureStop = null,
-    .streamCreate = unimplStream,
-    .streamRelease = noopRelease,
+    .streamCreate = streamCreate,
+    .streamRelease = streamRelease,
     .residencyAdd = null,
     .residencyRemove = null,
     .residencyCommit = null,
-    .bufferAlloc = unimplBufAlloc,
-    .bufferWrapHostNoCopy = unimplWrap,
-    .bufferRetain = nullRetain,
-    .bufferRelease = noopRelease,
-    .copyH2D = unimplCopyH2D,
-    .copyD2H = unimplCopyD2H,
-    .kernelCompile = unimplCompile,
+    .bufferAlloc = bufferAlloc,
+    .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
+    .bufferRetain = bufferRetain,
+    .bufferRelease = bufferRelease,
+    .copyH2D = copyH2D,
+    .copyD2H = copyD2H,
+    .kernelCompile = kernelCompile,
     .kernelCompileFc = null,
-    .kernelRegisterPrecompiled = null,
+    .kernelRegisterPrecompiled = kernelRegisterPrecompiled,
     .kernelRuntimeCompileEntry = null,
-    .kernelRelease = noopRelease,
-    .eventCreate = unimplEvent,
-    .eventRelease = noopRelease,
-    .eventValue = zeroEventVal,
-    .eventSignalCpu = noopEventSig,
-    .cmdBegin = unimplCmd,
-    .cmdWaitEvent = unimplCmdEv,
-    .cmdSignalEvent = unimplCmdEv,
-    .cmdBeginCompute = unimplEncBegin,
-    .cmdBeginComputeConcurrent = null,
-    .encSetKernel = noopSetKernel,
-    .encSetBuffer = noopSetBuf,
-    .encSetBuffers = null,
-    .encReplayBatch = null,
-    .encSetBytes = noopSetBytes,
-    .encSetSharedMem = noopSetShared,
-    .encBarrier = noopBarrier,
-    .encLaunchBlocks = noopLaunch,
-    .encLaunchThreads = noopLaunch,
-    .encEnd = noopRelease,
-    .cmdAddCompletedHandler = unimplAddCompletedHandler,
-    .cmdCommitAsync = unimplCommit,
-    .cmdWait = unimplWait,
-    .cmdCommitAndWait = unimplWait,
-    .cmdRelease = noopRelease,
+    .kernelRelease = kernelRelease,
+    .eventCreate = eventCreate,
+    .eventRelease = eventRelease,
+    .eventValue = eventValue,
+    .eventSignalCpu = eventSignalCpu,
+    .cmdBegin = cmdBegin,
+    .cmdWaitEvent = cmdWaitEvent,
+    .cmdSignalEvent = cmdSignalEvent,
+    .cmdBeginCompute = cmdBeginCompute,
+    .cmdBeginComputeConcurrent = cmdBeginComputeConcurrent,
+    .encSetKernel = encSetKernel,
+    .encSetBuffer = encSetBuffer,
+    .encSetBuffers = encSetBuffers,
+    .encReplayBatch = encReplayBatch,
+    .encSetBytes = encSetBytes,
+    .encSetSharedMem = encSetSharedMem,
+    .encBarrier = encBarrier,
+    .encLaunchBlocks = encLaunchBlocks,
+    .encLaunchThreads = encLaunchThreads,
+    .encEnd = encEnd,
+    .cmdAddCompletedHandler = cmdAddCompletedHandler,
+    .cmdCommitAsync = cmdCommitAsync,
+    .cmdWait = cmdWait,
+    .cmdCommitAndWait = cmdCommitAndWait,
+    .cmdRelease = cmdRelease,
     .lastError = lastError,
 };
+
+// ============================================================================
+// Unit Tests & Headless MockHSA Backend Proofs
+// ============================================================================
 
 test "rdna4_hsa: isSupportedRdna4Isa accepts GFX12 and rejects RDNA 1-3.5 / CDNA" {
     try std.testing.expect(isSupportedRdna4Isa("gfx1200"));
@@ -192,4 +1545,639 @@ test "rdna4_hsa: isSupportedRdna4Isa accepts GFX12 and rejects RDNA 1-3.5 / CDNA
     try std.testing.expect(!isSupportedRdna4Isa("gfx1201:foo bar"));
     try std.testing.expect(!isSupportedRdna4Isa("gfx12000"));
     try std.testing.expect(!isSupportedRdna4Isa("GFX1201"));
+}
+
+test "rdna4_hsa: isSupportedRdnaHsaIsa accepts Strix Halo gfx1151 and RDNA 4 gfx12*" {
+    try std.testing.expect(isSupportedRdnaHsaIsa("gfx1151"));
+    try std.testing.expect(isSupportedRdnaHsaIsa("gfx1151:xnack-"));
+    try std.testing.expect(isSupportedRdnaHsaIsa("gfx1200"));
+    try std.testing.expect(isSupportedRdnaHsaIsa("gfx1201"));
+    try std.testing.expect(isUnifiedApuIsa("gfx1151"));
+    try std.testing.expect(!isUnifiedApuIsa("gfx1201"));
+
+    try std.testing.expect(!isSupportedRdnaHsaIsa(""));
+    try std.testing.expect(!isSupportedRdnaHsaIsa("gfx1100"));
+    try std.testing.expect(!isSupportedRdnaHsaIsa("gfx1150"));
+    try std.testing.expect(!isSupportedRdnaHsaIsa("gfx1030"));
+    try std.testing.expect(!isSupportedRdnaHsaIsa("gfx942"));
+}
+
+const MockHsaState = struct {
+    gpu_isa: []const u8 = "gfx1151",
+    product_name: []const u8 = "AMD Radeon 8060S Graphics",
+    cu_count: u32 = 40,
+    bdfid: u32 = (0xc3 << 8) | (0x00 << 3) | 0,
+    domain: u32 = 0,
+    coarse_size: usize = 96 * 1024 * 1024 * 1024,
+    coarse_all_access: bool = true,
+    kernel_object: u64 = 0xDEAD_BEEF_1000,
+    static_lds: u32 = 17920,
+    private_seg: u32 = 0,
+    kernarg_size: u32 = 32,
+    wait_return_val: i64 = 0,
+
+    // Observable runtime counters & captured state
+    init_calls: u32 = 0,
+    shutdown_calls: u32 = 0,
+    pool_allocs: u32 = 0,
+    pool_frees: u32 = 0,
+    locks: u32 = 0,
+    unlocks: u32 = 0,
+    async_copies: u32 = 0,
+    exe_loads: u32 = 0,
+    exe_destroys: u32 = 0,
+    ka_allocs: u32 = 0,
+    ka_frees: u32 = 0,
+    doorbell_rings: u32 = 0,
+    last_doorbell_val: i64 = -1,
+    write_index: u64 = 0,
+    queue_packets: [DEFAULT_QUEUE_SIZE]hsa.KernelDispatchPacket = undefined,
+    queue: hsa.Queue = undefined,
+    captured_ka_count: usize = 0,
+    captured_ka: [8][64]u8 = @splat(@splat(0)),
+    captured_ka_len: [8]usize = @splat(0),
+
+    var current: *MockHsaState = undefined;
+
+    fn reset(self: *MockHsaState) void {
+        @memset(std.mem.asBytes(&self.queue_packets), 0);
+        self.queue = .{
+            .type = @intFromEnum(hsa.QueueType.single),
+            .features = 1,
+            .base_address = &self.queue_packets,
+            .doorbell_signal = .{ .handle = 0xD00B_E11 },
+            .size = DEFAULT_QUEUE_SIZE,
+            .reserved1 = 0,
+            .id = 1,
+        };
+        current = self;
+    }
+
+    fn runtime() hsa.HsaRuntime {
+        return .{
+            .hsa_init = mInit,
+            .hsa_shut_down = mShutDown,
+            .hsa_iterate_agents = mIterateAgents,
+            .hsa_agent_get_info = mAgentGetInfo,
+            .hsa_agent_iterate_regions = mIterateRegions,
+            .hsa_region_get_info = mRegionGetInfo,
+            .hsa_memory_allocate = mMemAlloc,
+            .hsa_memory_free = mMemFree,
+            .hsa_amd_agent_iterate_memory_pools = mIteratePools,
+            .hsa_amd_memory_pool_get_info = mPoolGetInfo,
+            .hsa_amd_memory_pool_allocate = mPoolAlloc,
+            .hsa_amd_memory_pool_free = mPoolFree,
+            .hsa_amd_agents_allow_access = mAllowAccess,
+            .hsa_amd_memory_async_copy = mAsyncCopy,
+            .hsa_amd_memory_lock = mMemLock,
+            .hsa_amd_memory_unlock = mMemUnlock,
+            .hsa_code_object_reader_create_from_memory = mReaderCreate,
+            .hsa_code_object_reader_destroy = mReaderDestroy,
+            .hsa_executable_create_alt = mExeCreate,
+            .hsa_executable_destroy = mExeDestroy,
+            .hsa_executable_load_agent_code_object = mExeLoad,
+            .hsa_executable_freeze = mExeFreeze,
+            .hsa_executable_get_symbol_by_name = mExeGetSym,
+            .hsa_executable_symbol_get_info = mSymGetInfo,
+            .hsa_queue_create = mQueueCreate,
+            .hsa_queue_destroy = mQueueDestroy,
+            .hsa_queue_add_write_index_relaxed = mQueueAddWriteIdx,
+            .hsa_signal_create = mSigCreate,
+            .hsa_signal_destroy = mSigDestroy,
+            .hsa_signal_store_relaxed = mSigStoreRelaxed,
+            .hsa_signal_store_screlease = mSigStoreRelease,
+            .hsa_signal_wait_scacquire = mSigWait,
+        };
+    }
+
+    const GPU_AGENT: u64 = 0x101;
+    const CPU_AGENT: u64 = 0x102;
+    const KERNARG_REGION: u64 = 0x201;
+    const GPU_COARSE_POOL: u64 = 0x301;
+    const CPU_FINE_POOL: u64 = 0x302;
+
+    fn mInit() callconv(.c) hsa.Status {
+        current.init_calls += 1;
+        return .success;
+    }
+    fn mShutDown() callconv(.c) hsa.Status {
+        current.shutdown_calls += 1;
+        return .success;
+    }
+    fn mIterateAgents(cb: hsa.IterateAgentsCb, data: ?*anyopaque) callconv(.c) hsa.Status {
+        if (cb(.{ .handle = CPU_AGENT }, data) == .info_break) return .info_break;
+        return cb(.{ .handle = GPU_AGENT }, data);
+    }
+    fn mAgentGetInfo(a: hsa.Agent, attr: hsa.AgentInfo, out: *anyopaque) callconv(.c) hsa.Status {
+        switch (attr) {
+            .device => {
+                const p: *hsa.DeviceType = @ptrCast(@alignCast(out));
+                p.* = if (a.handle == GPU_AGENT) .gpu else .cpu;
+                return .success;
+            },
+            .name => {
+                const dst: [*]u8 = @ptrCast(out);
+                const s = if (a.handle == GPU_AGENT) current.gpu_isa else "x86_64";
+                @memset(dst[0..64], 0);
+                @memcpy(dst[0..s.len], s);
+                return .success;
+            },
+            .wavefront_size => {
+                const p: *u32 = @ptrCast(@alignCast(out));
+                p.* = WAVE_SIZE;
+                return .success;
+            },
+            .workgroup_max_size => {
+                const p: *u32 = @ptrCast(@alignCast(out));
+                p.* = 1024;
+                return .success;
+            },
+            .amd_compute_unit_count => {
+                const p: *u32 = @ptrCast(@alignCast(out));
+                p.* = current.cu_count;
+                return .success;
+            },
+            .amd_product_name => {
+                const dst: [*]u8 = @ptrCast(out);
+                @memset(dst[0..64], 0);
+                @memcpy(dst[0..current.product_name.len], current.product_name);
+                return .success;
+            },
+            .amd_bdfid => {
+                const p: *u32 = @ptrCast(@alignCast(out));
+                p.* = current.bdfid;
+                return .success;
+            },
+            .amd_domain => {
+                const p: *u32 = @ptrCast(@alignCast(out));
+                p.* = current.domain;
+                return .success;
+            },
+            else => return .error_invalid_argument,
+        }
+    }
+    fn mIterateRegions(a: hsa.Agent, cb: hsa.IterateRegionsCb, data: ?*anyopaque) callconv(.c) hsa.Status {
+        if (a.handle != GPU_AGENT) return .success;
+        return cb(.{ .handle = KERNARG_REGION }, data);
+    }
+    fn mRegionGetInfo(r: hsa.Region, attr: hsa.RegionInfo, out: *anyopaque) callconv(.c) hsa.Status {
+        if (r.handle != KERNARG_REGION) return .error_invalid_argument;
+        const p: *u32 = @ptrCast(@alignCast(out));
+        p.* = switch (attr) {
+            .segment => hsa.REGION_SEGMENT_GLOBAL,
+            .global_flags => hsa.REGION_GLOBAL_FLAG_KERNARG,
+        };
+        return .success;
+    }
+    fn mMemAlloc(_: hsa.Region, size: usize, out: *?*anyopaque) callconv(.c) hsa.Status {
+        const ptr = std.c.malloc(size) orelse return .error_out_of_resources;
+        current.ka_allocs += 1;
+        out.* = ptr;
+        return .success;
+    }
+    fn mMemFree(ptr: *anyopaque) callconv(.c) hsa.Status {
+        current.ka_frees += 1;
+        std.c.free(ptr);
+        return .success;
+    }
+    fn mIteratePools(a: hsa.Agent, cb: hsa.IteratePoolsCb, data: ?*anyopaque) callconv(.c) hsa.Status {
+        const pool: hsa.AmdMemoryPool = .{ .handle = if (a.handle == GPU_AGENT) GPU_COARSE_POOL else CPU_FINE_POOL };
+        return cb(pool, data);
+    }
+    fn mPoolGetInfo(pool: hsa.AmdMemoryPool, attr: hsa.AmdMemoryPoolInfo, out: *anyopaque) callconv(.c) hsa.Status {
+        switch (attr) {
+            .segment => {
+                const p: *hsa.AmdSegment = @ptrCast(@alignCast(out));
+                p.* = .global;
+                return .success;
+            },
+            .global_flags => {
+                const p: *u32 = @ptrCast(@alignCast(out));
+                p.* = if (pool.handle == GPU_COARSE_POOL) hsa.AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED else hsa.AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED;
+                return .success;
+            },
+            .size => {
+                const p: *usize = @ptrCast(@alignCast(out));
+                p.* = current.coarse_size;
+                return .success;
+            },
+            .accessible_by_all => {
+                const p: *bool = @ptrCast(@alignCast(out));
+                p.* = current.coarse_all_access;
+                return .success;
+            },
+            else => return .error_invalid_argument,
+        }
+    }
+    fn mPoolAlloc(_: hsa.AmdMemoryPool, size: usize, _: u32, out: *?*anyopaque) callconv(.c) hsa.Status {
+        const ptr = std.c.malloc(size) orelse return .error_out_of_resources;
+        current.pool_allocs += 1;
+        out.* = ptr;
+        return .success;
+    }
+    fn mPoolFree(ptr: *anyopaque) callconv(.c) hsa.Status {
+        current.pool_frees += 1;
+        std.c.free(ptr);
+        return .success;
+    }
+    fn mAllowAccess(_: u32, _: [*]const hsa.Agent, _: ?[*]const u32, _: *anyopaque) callconv(.c) hsa.Status {
+        return .success;
+    }
+    fn mAsyncCopy(dst: *anyopaque, _: hsa.Agent, src: *const anyopaque, _: hsa.Agent, size: usize, _: u32, _: ?[*]const hsa.Signal, _: hsa.Signal) callconv(.c) hsa.Status {
+        current.async_copies += 1;
+        const d: [*]u8 = @ptrCast(dst);
+        const s: [*]const u8 = @ptrCast(src);
+        @memcpy(d[0..size], s[0..size]);
+        return .success;
+    }
+    fn mMemLock(host_ptr: *anyopaque, _: usize, _: ?[*]hsa.Agent, _: c_int, agent_ptr: *?*anyopaque) callconv(.c) hsa.Status {
+        current.locks += 1;
+        agent_ptr.* = host_ptr;
+        return .success;
+    }
+    fn mMemUnlock(_: *anyopaque) callconv(.c) hsa.Status {
+        current.unlocks += 1;
+        return .success;
+    }
+    fn mReaderCreate(_: *const anyopaque, _: usize, out: *hsa.CodeObjectReader) callconv(.c) hsa.Status {
+        out.* = .{ .handle = 0x401 };
+        return .success;
+    }
+    fn mReaderDestroy(_: hsa.CodeObjectReader) callconv(.c) hsa.Status {
+        return .success;
+    }
+    fn mExeCreate(_: hsa.Profile, _: hsa.DefaultFloatRoundingMode, _: ?[*:0]const u8, out: *hsa.Executable) callconv(.c) hsa.Status {
+        out.* = .{ .handle = 0x501 };
+        return .success;
+    }
+    fn mExeDestroy(_: hsa.Executable) callconv(.c) hsa.Status {
+        current.exe_destroys += 1;
+        return .success;
+    }
+    fn mExeLoad(_: hsa.Executable, _: hsa.Agent, _: hsa.CodeObjectReader, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) hsa.Status {
+        current.exe_loads += 1;
+        return .success;
+    }
+    fn mExeFreeze(_: hsa.Executable, _: ?[*:0]const u8) callconv(.c) hsa.Status {
+        return .success;
+    }
+    fn mExeGetSym(_: hsa.Executable, name_z: [*:0]const u8, _: *const hsa.Agent, out: *hsa.ExecutableSymbol) callconv(.c) hsa.Status {
+        const name = std.mem.span(name_z);
+        if (std.mem.eql(u8, name, "missing_kernel.kd")) return .error_invalid_symbol_name;
+        out.* = .{ .handle = 0x601 };
+        return .success;
+    }
+    fn mSymGetInfo(_: hsa.ExecutableSymbol, attr: hsa.ExecutableSymbolInfo, out: *anyopaque) callconv(.c) hsa.Status {
+        switch (attr) {
+            .kernel_object => {
+                const p: *u64 = @ptrCast(@alignCast(out));
+                p.* = current.kernel_object;
+                return .success;
+            },
+            .kernel_group_segment_size => {
+                const p: *u32 = @ptrCast(@alignCast(out));
+                p.* = current.static_lds;
+                return .success;
+            },
+            .kernel_private_segment_size => {
+                const p: *u32 = @ptrCast(@alignCast(out));
+                p.* = current.private_seg;
+                return .success;
+            },
+            .kernel_kernarg_segment_size => {
+                const p: *u32 = @ptrCast(@alignCast(out));
+                p.* = current.kernarg_size;
+                return .success;
+            },
+            .kernel_kernarg_segment_alignment => {
+                const p: *u32 = @ptrCast(@alignCast(out));
+                p.* = 16;
+                return .success;
+            },
+        }
+    }
+    fn mQueueCreate(_: hsa.Agent, _: u32, _: hsa.QueueType, _: ?hsa.QueueErrCb, _: ?*anyopaque, _: u32, _: u32, out: *?*hsa.Queue) callconv(.c) hsa.Status {
+        out.* = &current.queue;
+        return .success;
+    }
+    fn mQueueDestroy(_: *hsa.Queue) callconv(.c) hsa.Status {
+        return .success;
+    }
+    fn mQueueAddWriteIdx(_: *const hsa.Queue, value: u64) callconv(.c) u64 {
+        const old = current.write_index;
+        current.write_index += value;
+        return old;
+    }
+    fn mSigCreate(_: i64, _: u32, _: ?[*]const hsa.Agent, out: *hsa.Signal) callconv(.c) hsa.Status {
+        out.* = .{ .handle = 0x701 };
+        return .success;
+    }
+    fn mSigDestroy(_: hsa.Signal) callconv(.c) hsa.Status {
+        return .success;
+    }
+    fn mSigStoreRelaxed(_: hsa.Signal, _: i64) callconv(.c) void {}
+    fn mSigStoreRelease(sig: hsa.Signal, val: i64) callconv(.c) void {
+        if (sig.handle == current.queue.doorbell_signal.handle) {
+            current.doorbell_rings += 1;
+            current.last_doorbell_val = val;
+            // Snapshot kernargs before cmdWait frees them.
+            var i: usize = 0;
+            while (i < current.write_index and i < current.captured_ka.len) : (i += 1) {
+                const pkt = current.queue_packets[i];
+                if (pkt.kernarg_address) |kp| {
+                    const src: [*]const u8 = @ptrCast(kp);
+                    const n = @min(@as(usize, current.kernarg_size), current.captured_ka[i].len);
+                    @memcpy(current.captured_ka[i][0..n], src[0..n]);
+                    current.captured_ka_len[i] = n;
+                }
+            }
+            current.captured_ka_count = @intCast(current.write_index);
+        }
+    }
+    fn mSigWait(_: hsa.Signal, _: hsa.SignalCondition, _: i64, _: u64, _: hsa.WaitState) callconv(.c) i64 {
+        return current.wait_return_val;
+    }
+};
+
+test "rdna4_hsa: MockHSA Strix Halo device init, PCI BDF, buffers, precompiled HSACO, AQL batch, and completion hook" {
+    var mock: MockHsaState = .{};
+    mock.reset();
+
+    {
+        var info: hal.DeviceInfo = .{};
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        defer deviceRelease(dev);
+
+        try std.testing.expectEqual(hal.BackendKind.rdna4_hsa, info.backend);
+        try std.testing.expectEqualStrings("AMD Radeon 8060S Graphics", info.name());
+        try std.testing.expectEqualStrings("gfx1151", info.archName());
+        try std.testing.expectEqualStrings("0000:c3:00.0", info.pciBusId());
+        try std.testing.expectEqual(@as(u32, 40), info.gpu_core_count);
+        try std.testing.expectEqual(@as(u32, 32), info.warp_size);
+        try std.testing.expectEqual(@as(u32, 1024), info.max_threads_per_block);
+        try std.testing.expect(info.has_unified_memory);
+
+        var arch_out: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("gfx1151", deviceArchName(dev, &arch_out));
+
+        // Stream + unified buffer + host wrap + H2D/D2H round-trip
+        const stream = try streamCreate(dev);
+        defer streamRelease(stream);
+
+        const raw_buf = try bufferAlloc(dev, 256, .unified_shared);
+        defer bufferRelease(raw_buf.raw);
+        try std.testing.expect(raw_buf.host_ptr != null);
+
+        var src_data: [16]u8 = undefined;
+        for (&src_data, 0..) |*b, i| b.* = @intCast(i * 7 + 3);
+        try copyH2D(stream, raw_buf.raw, raw_buf.host_ptr, raw_buf.len, 16, &src_data);
+        var dst_data: [16]u8 = @splat(0);
+        try copyD2H(stream, &dst_data, raw_buf.raw, raw_buf.host_ptr, raw_buf.len, 16);
+        try std.testing.expectEqualSlices(u8, &src_data, &dst_data);
+
+        var host_backing: [128]u8 align(64) = @splat(0x5A);
+        const wrapped = try bufferWrapHostNoCopy(dev, &host_backing, host_backing.len);
+        try std.testing.expectEqual(@as(u32, 1), mock.locks);
+        bufferRelease(wrapped);
+        try std.testing.expectEqual(@as(u32, 1), mock.unlocks);
+
+        // Precompiled HSACO registration (1 executable load shared across lookups)
+        const fake_elf = "\x7fELF\x02\x01\x01\x40fake-hsaco-payload";
+        var fake_sha: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(fake_elf, &fake_sha, .{});
+        const entries = [_]hal.PrecompiledEntry{
+            hal.PrecompiledEntry.init(fake_sha, 1, .fast),
+        };
+        try kernelRegisterPrecompiled(dev, fake_elf, &entries);
+        try std.testing.expectEqual(@as(u32, 1), mock.exe_loads);
+
+        // Refuses HIP C JIT, refuses non-ELF, refuses missing symbol, refuses precise on prebuilt
+        try std.testing.expectError(Error.UnsupportedOperation, kernelCompile(dev, .hip_c, "extern \"C\" __global__ void f(){}", "f", .fast));
+        try std.testing.expectError(Error.PipelineCompileFailed, kernelCompile(dev, .hsaco, "NOT_ELF", "other", .fast));
+        try std.testing.expectError(Error.PipelineCompileFailed, kernelCompile(dev, .hsaco, fake_elf, "k_qsa_samp_topk", .precise));
+        try std.testing.expectError(Error.FunctionNotFound, kernelCompile(dev, .hsaco, fake_elf, "missing_kernel", .fast));
+
+        const ck = try kernelCompile(dev, .hsaco, fake_elf, "k_qsa_samp_topk", .fast);
+        defer kernelRelease(ck.raw);
+        try std.testing.expectEqual(@as(u32, 1), mock.exe_loads); // Reused registered archive
+        try std.testing.expectEqual(@as(?u32, 17920), ck.static_tg_memory_bytes);
+
+        // Multi-dispatch single-CB concurrent encoder + explicit barrier + timeline event + completion hook
+        const ev = try eventCreate(dev);
+        defer eventRelease(ev);
+
+        const HookCtx = struct {
+            calls: u32 = 0,
+            last_status: c_int = 999,
+            fn cb(ctx: ?*anyopaque, status: c_int) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                self.calls += 1;
+                self.last_status = status;
+            }
+        };
+        var hctx: HookCtx = .{};
+
+        const cmd = try cmdBegin(stream, false);
+        try cmdSignalEvent(cmd, ev, 7);
+        try cmdAddCompletedHandler(cmd, HookCtx.cb, &hctx);
+
+        const enc = try cmdBeginComputeConcurrent(cmd);
+        encSetKernel(enc, ck.raw);
+        // Dispatch 0: single packed struct in slot 0 (plasm ABI)
+        var ka0: [32]u8 = @splat(0);
+        ka0[0] = 1;
+        ka0[1] = 2;
+        ka0[2] = 3;
+        ka0[3] = 4;
+        encSetBytes(enc, &ka0, ka0.len, 0);
+        encSetSharedMem(enc, 1024, 0);
+        encLaunchBlocks(enc, .{ 4, 1, 1 }, .{ 256, 1, 1 });
+
+        // Dispatch 1: after explicit barrier, multi-slot buffer + u32 params
+        encBarrier(enc);
+        encSetBuffer(enc, raw_buf.raw, 64, 0);
+        const param_u32: u32 = 0x1234_5678;
+        encSetBytes(enc, &param_u32, @sizeOf(u32), 1);
+        encSetSharedMem(enc, 0, 0);
+        encLaunchThreads(enc, .{ 300, 1, 1 }, .{ 64, 1, 1 });
+        encEnd(enc);
+
+        try cmdCommitAsync(cmd);
+        try std.testing.expectEqual(@as(u32, 1), mock.doorbell_rings);
+        try std.testing.expectEqual(@as(i64, 1), mock.last_doorbell_val);
+        try std.testing.expectEqual(@as(u64, 2), mock.write_index);
+
+        // Verify AQL packet 0 (no barrier, grid = 4*256 = 1024, LDS = 17920 + 1024, no completion signal)
+        const p0 = mock.queue_packets[0];
+        try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, false), p0.full_header);
+        try std.testing.expectEqual(@as(u32, 1024), p0.grid_size_x);
+        try std.testing.expectEqual(@as(u16, 256), p0.workgroup_size_x);
+        try std.testing.expectEqual(@as(u32, 17920 + 1024), p0.group_segment_size);
+        try std.testing.expectEqual(@as(u64, 0), p0.completion_signal.handle);
+        try std.testing.expectEqualSlices(u8, &ka0, mock.captured_ka[0][0..32]);
+
+        // Verify AQL packet 1 (barrier set, grid = ceil(300/64)*64 = 320, completion signal attached, packed buffer+u32)
+        const p1 = mock.queue_packets[1];
+        try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), p1.full_header);
+        try std.testing.expectEqual(@as(u32, 320), p1.grid_size_x);
+        try std.testing.expectEqual(@as(u16, 64), p1.workgroup_size_x);
+        try std.testing.expect(p1.completion_signal.handle != 0);
+        const want_addr: u64 = @intFromPtr(raw_buf.host_ptr.?) + 64;
+        try std.testing.expectEqual(want_addr, std.mem.readInt(u64, mock.captured_ka[1][0..8], .little));
+        try std.testing.expectEqual(param_u32, std.mem.readInt(u32, mock.captured_ka[1][8..12], .little));
+
+        _ = try cmdWait(cmd, 0);
+        try std.testing.expectEqual(@as(u32, 1), hctx.calls);
+        try std.testing.expectEqual(@as(c_int, 0), hctx.last_status);
+        try std.testing.expectEqual(@as(u64, 7), eventValue(ev));
+    }
+    // Zero-leak lifecycle proof after deviceRelease
+    try std.testing.expectEqual(@as(u32, 1), mock.init_calls);
+    try std.testing.expectEqual(@as(u32, 1), mock.shutdown_calls);
+    try std.testing.expectEqual(mock.pool_allocs, mock.pool_frees);
+    try std.testing.expectEqual(mock.locks, mock.unlocks);
+    try std.testing.expectEqual(mock.exe_loads, mock.exe_destroys);
+    try std.testing.expectEqual(mock.ka_allocs, mock.ka_frees);
+}
+
+test "rdna4_hsa: MockHSA discrete RDNA 4 DMA copy, non-zero private_segment refusal, and timeout callback" {
+    var mock: MockHsaState = .{
+        .gpu_isa = "gfx1201",
+        .product_name = "AMD Radeon AI PRO R9700",
+        .cu_count = 64,
+        .coarse_all_access = false,
+        .kernarg_size = 16,
+    };
+    mock.reset();
+
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    defer deviceRelease(dev);
+
+    try std.testing.expect(!info.has_unified_memory);
+    try std.testing.expectEqual(hal.MatrixAccel.amd_rdna4_wmma, info.matrix_accel);
+
+    const stream = try streamCreate(dev);
+    defer streamRelease(stream);
+
+    // Discrete device_local buffer uses HSA DMA async copy
+    const dev_buf = try bufferAlloc(dev, 128, .device_local);
+    defer bufferRelease(dev_buf.raw);
+    try std.testing.expect(dev_buf.host_ptr == null);
+
+    const payload = "rdna4-dma-check!";
+    try copyH2D(stream, dev_buf.raw, dev_buf.host_ptr, dev_buf.len, 0, payload);
+    var readback: [payload.len]u8 = @splat(0);
+    try copyD2H(stream, &readback, dev_buf.raw, dev_buf.host_ptr, dev_buf.len, 0);
+    try std.testing.expectEqualSlices(u8, payload, &readback);
+    try std.testing.expectEqual(@as(u32, 2), mock.async_copies);
+
+    // Non-zero private_segment_size (register spill) refused fail-closed
+    mock.private_seg = 64;
+    const fake_elf = "\x7fELF\x02\x01\x01\x40spill-kernel";
+    try std.testing.expectError(Error.PipelineCompileFailed, kernelCompile(dev, .hsaco, fake_elf, "spiller", .fast));
+    mock.private_seg = 0;
+
+    // Dispatch timeout fires completion handler with non-zero status (-1) and returns error
+    const ck = try kernelCompile(dev, .hsaco, fake_elf, "ok_kernel", .fast);
+    defer kernelRelease(ck.raw);
+
+    const HookCtx = struct {
+        calls: u32 = 0,
+        last_status: c_int = 0,
+        fn cb(ctx: ?*anyopaque, status: c_int) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            self.last_status = status;
+        }
+    };
+    var hctx: HookCtx = .{};
+    mock.wait_return_val = 1; // Simulate timeout (signal never reached 0)
+
+    const cmd = try cmdBegin(stream, false);
+    try cmdAddCompletedHandler(cmd, HookCtx.cb, &hctx);
+    const enc = try cmdBeginCompute(cmd);
+    encSetKernel(enc, ck.raw);
+    encSetBuffer(enc, dev_buf.raw, 0, 0);
+    encLaunchBlocks(enc, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+    encEnd(enc);
+    try cmdCommitAsync(cmd);
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdWait(cmd, 0));
+    try std.testing.expectEqual(@as(u32, 1), hctx.calls);
+    try std.testing.expectEqual(@as(c_int, -1), hctx.last_status);
+}
+
+test "rdna4_hsa: MockHSA encReplayBatch patches buffer addresses and honors barrier modes" {
+    var mock: MockHsaState = .{ .kernarg_size = 16 };
+    mock.reset();
+
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    defer deviceRelease(dev);
+
+    const stream = try streamCreate(dev);
+    defer streamRelease(stream);
+
+    const b0 = try bufferAlloc(dev, 256, .unified_shared);
+    defer bufferRelease(b0.raw);
+    const b1 = try bufferAlloc(dev, 256, .unified_shared);
+    defer bufferRelease(b1.raw);
+
+    const fake_elf = "\x7fELF\x02\x01\x01\x40replay-kernel";
+    const ck = try kernelCompile(dev, .hsaco, fake_elf, "k_replay", .fast);
+    defer kernelRelease(ck.raw);
+
+    const scalar_pool = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
+    const cmds = [_]hal.ReplayCmd{
+        .{
+            .pso = ck.raw,
+            .binding_start = 0,
+            .binding_count = 2,
+            .barrier_before = 0,
+            .use_threadgroups = 1,
+            .grid = .{ 2, 1, 1 },
+            .tg = .{ 64, 1, 1 },
+            .tgmem_len = 0,
+            .tgmem_idx = 0,
+        },
+        .{
+            .pso = ck.raw,
+            .binding_start = 2,
+            .binding_count = 2,
+            .barrier_before = 1,
+            .use_threadgroups = 1,
+            .grid = .{ 4, 1, 1 },
+            .tg = .{ 32, 1, 1 },
+            .tgmem_len = 512,
+            .tgmem_idx = 0,
+        },
+    };
+    const binds = [_]hal.ReplayBind{
+        .{ .mtl_buf = b0.raw, .offset_or_len = 32, .bytes_pool_off = 0, .patch_id = 0, .slot = 0, .kind = 0 },
+        .{ .mtl_buf = null, .offset_or_len = 4, .bytes_pool_off = 0, .patch_id = 0, .slot = 1, .kind = 1 },
+        .{ .mtl_buf = null, .offset_or_len = 16, .bytes_pool_off = 0, .patch_id = 0, .slot = 0, .kind = 2 },
+        .{ .mtl_buf = null, .offset_or_len = 4, .bytes_pool_off = 0, .patch_id = 0, .slot = 1, .kind = 1 },
+    };
+    const patches = [_]hal.ReplayPatchTensor{
+        .{ .mtl_buf = b1.raw, .byte_offset = 64 },
+    };
+
+    const cmd = try cmdBegin(stream, false);
+    const enc = try cmdBeginComputeConcurrent(cmd);
+    try encReplayBatch(enc, &cmds, cmds.len, &binds, binds.len, &scalar_pool, scalar_pool.len, &patches, patches.len, 0);
+    encEnd(enc);
+    _ = try cmdCommitAndWait(cmd, 0);
+
+    try std.testing.expectEqual(@as(u64, 2), mock.write_index);
+    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, false), mock.queue_packets[0].full_header);
+    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), mock.queue_packets[1].full_header);
+    try std.testing.expectEqual(@as(u32, 128), mock.queue_packets[0].grid_size_x);
+    try std.testing.expectEqual(@as(u32, 128), mock.queue_packets[1].grid_size_x);
+    try std.testing.expectEqual(@as(u32, 17920 + 512), mock.queue_packets[1].group_segment_size);
+
+    const addr0: u64 = @intFromPtr(b0.host_ptr.?) + 32;
+    const addr1: u64 = @intFromPtr(b1.host_ptr.?) + 64 + 16;
+    try std.testing.expectEqual(addr0, std.mem.readInt(u64, mock.captured_ka[0][0..8], .little));
+    try std.testing.expectEqual(addr1, std.mem.readInt(u64, mock.captured_ka[1][0..8], .little));
+    try std.testing.expectEqualSlices(u8, &scalar_pool, mock.captured_ka[1][8..12]);
 }
