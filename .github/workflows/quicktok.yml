@@ -211,8 +211,8 @@ jobs:
           fi
           grep -Fq -- "-Dquicktok-golden-manifest=<path> is required for quicktok-golden-test" "$RUNNER_TEMP/golden-fc.err"
 
-          zig build quicktok-test
-          zig build quicktok-tsan-test
-          zig build quicktok-golden-test -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json"
-          zig build quickserve quickserve-quicktok-test quickserve-quicktok-tsan-test
-          (cd packages/quicktok && zig build test tsan-test golden-test --cache-dir "$RUNNER_TEMP/quicktok-pkg-cache" -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json")
+          zig build quicktok-test --test-timeout 30m
+          zig build quicktok-tsan-test --test-timeout 30m
+          zig build quicktok-golden-test -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json" --test-timeout 30m
+          zig build quickserve quickserve-quicktok-test quickserve-quicktok-tsan-test --test-timeout 30m
+          (cd packages/quicktok && zig build test tsan-test golden-test --cache-dir "$RUNNER_TEMP/quicktok-pkg-cache" --test-timeout 30m -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json")

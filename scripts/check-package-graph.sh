@@ -122,7 +122,7 @@ run_standalone_pkg() {
   (
     cd "$pkg_dir"
     ZIG_LOCAL_CACHE_DIR="$cache_dir" "$ZIG" build --cache-dir "$cache_dir" --prefix "$out_dir" &&
-    ZIG_LOCAL_CACHE_DIR="$cache_dir" "$ZIG" build test --cache-dir "$cache_dir" --prefix "$out_dir"
+    ZIG_LOCAL_CACHE_DIR="$cache_dir" "$ZIG" build test --test-timeout 30m --cache-dir "$cache_dir" --prefix "$out_dir"
   ) || rc=$?
   return "$rc"
 }
