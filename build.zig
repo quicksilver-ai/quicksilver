@@ -484,6 +484,9 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             \\    params_buffer_index: ?u32 = null,
             \\};
             \\pub const units = [_]UnitSpec{};
+            \\pub fn ParamsType(comptime unit_name: []const u8) type {
+            \\    @compileError("bootstrap fusion_metal_units_stub has no ParamsType for '" ++ unit_name ++ "'");
+            \\}
             \\
         );
     };
@@ -491,6 +494,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .root_source_file = fusion_msl_root_lp,
         .target = opts.target,
         .optimize = opts.optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
     });
     const kg_fusion_standalone_msl_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/fusion/msl.zig"),
@@ -618,6 +622,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .root_source_file = fusion_msl_root_lp,
             .target = host,
             .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
         const kg_fusion_standalone_msl_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/fusion/msl.zig"),

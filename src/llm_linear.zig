@@ -517,22 +517,6 @@ pub fn comptimeOptionTags(comptime T: type) ComptimeOptionTags {
 
 // ── op_contract Validation & Metal Dispatch for KGDAG Linear Kernels ─────────
 
-const GemmParams = extern struct {
-    m_dim: u32,
-    n_dim: u32,
-    k_dim: u32,
-};
-
-comptime {
-    if (@sizeOf(GemmParams) != 12 or
-        @offsetOf(GemmParams, "m_dim") != 0 or
-        @offsetOf(GemmParams, "n_dim") != 4 or
-        @offsetOf(GemmParams, "k_dim") != 8)
-    {
-        @compileError("GemmParams ABI layout drifted from (m_dim, n_dim, k_dim)");
-    }
-}
-
 const KgdagLinearArg = enum(u8) {
     x_main = 0,
     x_scales = 1,
@@ -894,7 +878,13 @@ fn encodeKernel(
     });
     try checkPsoOccupancy(pso, meta.nsg);
 
-    const params: GemmParams = .{
+    const Params = comptime metal_units.FusionParams(unit);
+    comptime {
+        if (!qs.kernel_abi.isAllowedSetValueType(Params)) {
+            @compileError("KGDAG linear Params must satisfy kernel_abi.isAllowedSetValueType");
+        }
+    }
+    const params: Params = .{
         .m_dim = v.dims.m,
         .n_dim = v.dims.n,
         .k_dim = v.dims.k,
@@ -952,7 +942,7 @@ fn encodeKernel(
     }
 
     try enc.setTensor(y_2d, comptime metal_units.bufferSlot(unit, "y_out"));
-    try enc.setValue(GemmParams, &params, params_slot);
+    try enc.setValue(Params, &params, params_slot);
     try enc.launchThreadgroups(ticket, grid, tg);
 }
 

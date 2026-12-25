@@ -207,6 +207,11 @@ const BufferSlotSpec = struct {
     index: u32,
 };
 
+const ParamFieldSpec = struct {
+    name: []const u8,
+    zig_type: []const u8,
+};
+
 const KernelModuleEntry = struct {
     rid: []const u8,
     be_name: []const u8,
@@ -216,6 +221,7 @@ const KernelModuleEntry = struct {
     has_params: bool,
     is_metal4: bool,
     buffers: []const BufferSlotSpec = &.{},
+    param_fields: []const ParamFieldSpec = &.{},
     params_buffer_index: ?u32 = null,
 };
 
@@ -394,6 +400,16 @@ fn emitFusionMetalUnitsModule(
     try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
     try zw.writeAll("// AUTO-GENERATED build-time table of generated Metal fusion units (never committed).\n");
     try zw.writeAll("// Consumed by `src/metal_units.zig` so AOT precompilation and runtime use one single list (#851).\n\n");
+    var has_any_params = false;
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.be_name, "metal") and entry.params_buffer_index != null) {
+            has_any_params = true;
+            break;
+        }
+    }
+    if (has_any_params) {
+        try zw.writeAll("const kernel_abi = @import(\"quickgroup_common_header\").kernel_abi;\n\n");
+    }
     try zw.writeAll("pub const MathMode = enum { fast, precise, mlx_safe };\n");
     try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n");
     try zw.writeAll("pub const BufferSlot = struct {\n");
@@ -435,7 +451,33 @@ fn emitFusionMetalUnitsModule(
         }
         try zw.writeAll("    },\n");
     }
-    try zw.writeAll("};\n");
+    try zw.writeAll("};\n\n");
+    if (has_any_params) {
+        try zw.writeAll("fn strEql(comptime a: []const u8, comptime b: []const u8) bool {\n");
+        try zw.writeAll("    if (a.len != b.len) return false;\n");
+        try zw.writeAll("    for (a, b) |ca, cb| {\n");
+        try zw.writeAll("        if (ca != cb) return false;\n");
+        try zw.writeAll("    }\n");
+        try zw.writeAll("    return true;\n");
+        try zw.writeAll("}\n\n");
+    }
+    try zw.writeAll("pub fn ParamsType(comptime unit_name: []const u8) type {\n");
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.be_name, "metal")) continue;
+        if (entry.params_buffer_index == null) continue;
+        try zw.print("    if (comptime strEql(unit_name, \"{s}\")) return extern struct {{\n", .{entry.flat_fname});
+        try zw.writeAll("        pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;\n");
+        if (entry.param_fields.len == 0) {
+            try zw.writeAll("        qs__empty: u32,\n");
+        } else {
+            for (entry.param_fields) |pf| {
+                try zw.print("        {s}: {s},\n", .{ pf.name, pf.zig_type });
+            }
+        }
+        try zw.writeAll("    };\n");
+    }
+    try zw.writeAll("    @compileError(\"no generated fusion Params struct for unit '\" ++ unit_name ++ \"'\");\n");
+    try zw.writeAll("}\n");
     return allocator.dupe(u8, zig_mod.written());
 }
 
@@ -593,6 +635,22 @@ fn emitDeviceRootMsl(
         const final = buf_list;
         break :blk final;
     };
+    const param_fields = comptime blk: {
+        var field_list: [abi.param_fields.len]ParamFieldSpec = undefined;
+        for (abi.param_fields, 0..) |pf, fi| {
+            field_list[fi] = .{
+                .name = pf.name,
+                .zig_type = switch (pf.role) {
+                    .scalar_u32 => "u32",
+                    .scalar_i32 => "i32",
+                    .scalar_f32 => "f32",
+                    else => @compileError("unsupported scalar OperandRole in fusion Params"),
+                },
+            };
+        }
+        const final = field_list;
+        break :blk final;
+    };
 
     outputs.appendAssumeCapacity(.{ .fname = flat_fname, .data = flat_src });
     mod_entries.appendAssumeCapacity(.{
@@ -604,6 +662,7 @@ fn emitDeviceRootMsl(
         .has_params = abi.hasParamsBinding(),
         .is_metal4 = is_metal4,
         .buffers = &buf_slots,
+        .param_fields = &param_fields,
         .params_buffer_index = if (abi.hasParamsBinding()) abi.params_buffer_index else null,
     });
     manifest_units.appendAssumeCapacity(.{

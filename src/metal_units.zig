@@ -322,6 +322,12 @@ pub fn bufferSlot(comptime u: Unit, comptime name: []const u8) u32 {
     }
 }
 
+/// Comptime lookup of the build-derived `Params` extern struct emitted by `qs-fusion-gen`
+/// for a generated KGDAG fusion unit (carrying `qs_kernel_abi = .generated`, #519/#111).
+pub fn FusionParams(comptime u: Unit) type {
+    return kg_fusion_msl.ParamsType(u.name);
+}
+
 /// Single-owner lookup from a `quickgroup-elem` kernel entry name to its `metal_units.Unit`
 /// (carrying both assembled MSL source and declared math mode).
 pub fn elemUnitFor(fn_name: []const u8) ?Unit {
