@@ -61,8 +61,9 @@ Minimum rules for every Quicksilver package:
    - Model engines export `symbol: qs_engine_v1` (see `packages/quickengine/include/quickengine.h`).
    - GPU backend plugins export `symbol: qs_backend_plugin_init_v3` (see `include/quicksilver_backend.h`, `QS_BACKEND_ABI_VERSION == 8`).
 3. **Optional model weights** (`weights:` section): mark large packs `optional: true`, include `size:` (bytes or human string) and per-file SHA-256 `files:` pins, and set `endpoints:` if a pack is backend-specific. Users install/uninstall on demand via `qpk install --weight <name>` / `qpk uninstall --weight <name>`, or accept the interactive `qsrv` prompt.
-4. **Serving recipes** (`recipes/<backend>/<device>.yaml`): use `recipe.schema: 2`, keep device/weight selection in recipes (`serve.weight`, `serve.engine_options`) rather than hard-coding device defaults in the engine. Verify with `qsrv recipe show --json`.
-5. **Pre-release validation**:
+4. **Commands** (`bin:` map, optional): give each command name a path relative to the package, to an executable regular file. A user install links these commands into `~/.local/bin` ([Commands (`bin:`)](docs/QUICKPACK-AUTHORING.md#commands-bin)).
+5. **Serving recipes** (`recipes/<backend>/<device>.yaml`): use `recipe.schema: 2`, keep device/weight selection in recipes (`serve.weight`, `serve.engine_options`) rather than hard-coding device defaults in the engine. Verify with `qsrv recipe show --json`.
+6. **Pre-release validation**:
    ```sh
    qpk scan .quickpack
    qpk verify

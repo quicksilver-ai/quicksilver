@@ -122,6 +122,21 @@ entrypoints:
 
 Backend plugins must export `qs_backend_plugin_init_v3` matching `QS_BACKEND_ABI_VERSION` in `include/quicksilver_backend.h`.
 
+### Commands (`bin:`)
+
+A package that ships a command-line program declares it in the root `bin:` map. Each key is a command name, and each value is a path relative to the package folder:
+
+```yaml
+bin:
+  mytool: zig-out/bin/mytool
+```
+
+- A command name has 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`. It must not start with `-` or contain `..` (`isSafeName` in `packages/quickpack/src/manifest.zig`).
+- A path must not be empty, start with `/` or `-`, or contain `\`, control characters, or empty, `.` or `..` parts (`isSafeRelPath`).
+- The target must exist after the build, be a regular file and be executable. Otherwise the install stops with `BinTargetNotFound`, `BinTargetNotRegular` or `BinTargetNotExecutable` (`packages/quickpack/src/bin_links.zig`).
+
+qpk links the commands only when a user installs the package outside a project, or with `-g`. A project install, `--no-build` and `--weight` link nothing. qpk ignores the `bin:` map of the root project. [User installs and commands](QUICKPACK-DESIGN.md#user-installs-and-commands) describes where the links go, the name clashes that qpk refuses and the shell start files that it can edit.
+
 ---
 
 ## 3. Inspecting Dylib Binding Points (`qpk inspect`)
