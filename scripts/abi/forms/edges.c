@@ -26,17 +26,34 @@ static mlx_array make_edges(const row *r,bool second) {
 }
 
 // Float pairs that tell stock's remainder (fmod, then + b when r and b differ in sign) and
-// floor_divide (the floor of the quotient rounded to the dtype) from other formulas.
+// floor_divide (the floor of the quotient rounded to the dtype) from other formulas. The first 24 are also inputs of
+// one-operand rows. In the others the exact quotient is just below a whole number and rounds up to it in one dtype:
+// 9 in float16, then 8 in bfloat16, then 4 in float32. Numpy gives one less there.
 static const float fedge[][2]={
     {1e20f,3},{-1e20f,3},{-7.5f,2},{7.5f,-2},{-7.5f,-2},{7.5f,2},{-6,3},{6,-3},{-0.f,2},{0.f,-2},
     {1e30f,1e-30f},{-1e-30f,1e30f},{2,INFINITY},{-2,INFINITY},{5,0},{INFINITY,2},{60000,1e-4f},
-    {65504,3},{5.3f,.1f},{-5.5f,2},{255,.9921875f},{1501,1.0009765625f},{1,3},{-1,3}};
+    {65504,3},{5.3f,.1f},{-5.5f,2},{255,.9921875f},{1501,1.0009765625f},{1,3},{-1,3},
+    {90.5f,15.0859375f},{67.0625f,3.048828125f},{54.4375f,1.9443359375f},{81.625f,9.0703125f},{69.8125f,1.369140625f},
+    {81.3125f,27.109375f},{64.25f,10.7109375f},{98.625f,2.666015625f},{64.25f,1.78515625f},
+    {89.5f,14.9375f},{73,1.4921875f},{61.75f,12.375f},{24.875f,8.3125f},{83.5f,6.96875f},{97.5f,1.84375f},{92.5f,15.4375f},
+    {47.25f,3.640625f},
+    {876.9417724609375f,10.19699764251709f},{1963.245361328125f,37.04236602783203f},
+    {2171.3916015625f,35.59658432006836f},{3426.357421875f,92.60425567626953f}};
+
+// After the listed pairs: numbers from 1 to 100 with fractions, the same in every run.
+static float fedge_value(int i,int k) {
+    int listed=(int)(sizeof fedge/sizeof fedge[0]);
+    if(i<listed) return fedge[i][k];
+    uint32_t h=(uint32_t)(2*i+k)*2654435761u;
+    h^=h>>15; h*=2246822519u; h^=h>>13;
+    return 1+99*(float)(h>>8)/16777216.f;
+}
 
 static mlx_array make_fedges(const row *r,int k) {
     int n=r->dims[0];
     unsigned char *data=malloc((size_t)n*4);
     for(int i=0;i<n;i++){
-        float v=fedge[i%(int)(sizeof fedge/sizeof fedge[0])][k];
+        float v=fedge_value(i,k);
         switch(r->dt){
             case MLX_FLOAT32: ((float*)data)[i]=v; break;
             case MLX_FLOAT16: ((_Float16*)data)[i]=(_Float16)v; break;
@@ -69,6 +86,19 @@ EDGE_FORM(f_fedges_floor_divide,make_fedges,mlx_floor_divide(&y,x,b,s))
 
 // FORM: fedges_remainder seeds=0 rank=1..1 param=-
 EDGE_FORM(f_fedges_remainder,make_fedges,mlx_remainder(&y,x,b,s))
+
+// param 0: the quotient; 1: the remainder.
+// FORM: fedges_divmod seeds=0 rank=1..1 param=0..1
+static void f_fedges_divmod(const row *r) {
+    note_input(r,r->dt);
+    mlx_array x=make_fedges(r,0),b=make_fedges(r,1);
+    mlx_vector_array out=mlx_vector_array_new();
+    OK(mlx_divmod(&out,x,b,s));
+    OK(mlx_vector_array_get(&y,out,(size_t)r->param));
+    emit(r->id,y);
+    OK(mlx_vector_array_free(out));
+    release(x); release(b);
+}
 
 // FORM: fedges_sin seeds=0 rank=1..1 param=-
 static void f_fedges_sin(const row *r){ note_input(r,r->dt); mlx_array x=make_fedges(r,0); RUN(mlx_sin(&y,x,s)); release(x); }
