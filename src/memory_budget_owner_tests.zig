@@ -8,7 +8,7 @@
 //! - D5 + N1: public raw residency APIs are deleted; `SafetensorsFile.makeResident()`
 //!   wires admitted shards with `charged = true` (zero double-count against `reserved`,
 //!   bounded by `wired_limit`, underflow-safe regardless of drop order).
-//! - N3: `wiredHeadroom()` stops futile `SlabPool` trims when `reserved` fills the budget.
+//! - N3: `wiredHeadroom()` stops futile `MemPool` trims when `reserved` fills the budget.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -312,7 +312,7 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
     _ = try sf2.wrapTensor("w1");
 }
 
-test "#1056 (N3): wiredHeadroom prevents futile SlabPool trim when reserved fills budget" {
+test "#1056 (N3): wiredHeadroom prevents futile MemPool trim when reserved fills budget" {
     const alloc = std.testing.allocator;
     const SLAB: usize = 64 * 1024;
 
@@ -362,7 +362,7 @@ test "#1056 (N3): wiredHeadroom prevents futile SlabPool trim when reserved fill
     const hc = try qs.HoldContext.createForQueue(queue.raw, FakePool.resAdd, FakePool.resRem, FakePool.resCommit, &facts.ledger);
     defer hc.destroy();
 
-    var pool = try qs.SlabPool.initWithHoldContext(alloc, dev, queue, hc);
+    var pool = try qs.MemPool.initWithHoldContext(alloc, dev, queue, hc);
     defer pool.deinit();
 
     // Pool one idle wired 64 KiB slab.
@@ -1520,10 +1520,10 @@ test "#1121 P2 (M24 + discrete AlignedWeightArena): CUDA warmSpecsImpl requests 
     // Match real built-in CUDA (`src/backend/cuda.zig:78`): discrete VRAM (`has_unified_memory = false`).
     ctx.dev.info.has_unified_memory = false;
 
-    // 1. M24: SlabPool.warmSpecsImpl on CUDA MUST allocate `.unified_shared` and fault every 4 KiB page.
+    // 1. M24: MemPool.warmSpecsImpl on CUDA MUST allocate `.unified_shared` and fault every 4 KiB page.
     const pool = try ctx.createPool(alloc);
     defer pool.deinit();
-    const specs = [_]qs.SlabPool.WarmSpec{.{ .bytes = 65536, .count = 1 }};
+    const specs = [_]qs.MemPool.WarmSpec{.{ .bytes = 65536, .count = 1 }};
     const warmed = pool.warmSpecs(&specs, 256 * 1024);
     try std.testing.expectEqual(@as(usize, 65536), warmed);
     try std.testing.expectEqual(@as(usize, 1), CudaSpy.alloc_count);
@@ -1809,7 +1809,7 @@ test "#1028: PS-5 Buffer.alloc and PS-4 unbacked wrap fail with OutOfMemory BEFO
     try std.testing.expectEqual(@as(usize, 2), spy.alloc_calls);
 }
 
-test "#1028: SlabPool evicts idle slabs on allocHeadroom miss and fails cleanly when live fills ceiling" {
+test "#1028: MemPool evicts idle slabs on allocHeadroom miss and fails cleanly when live fills ceiling" {
     const alloc = std.testing.allocator;
     const SLAB: usize = 64 * 1024;
 
@@ -1844,7 +1844,7 @@ test "#1028: SlabPool evicts idle slabs on allocHeadroom miss and fails cleanly 
     const hc = try qs.HoldContext.createForQueue(queue.raw, WeightsCloseSpy.resAdd, WeightsCloseSpy.resRem, WeightsCloseSpy.resCommit, &facts.ledger);
     defer hc.destroy();
 
-    var pool = try qs.SlabPool.initWithHoldContext(alloc, dev, queue, hc);
+    var pool = try qs.MemPool.initWithHoldContext(alloc, dev, queue, hc);
     defer pool.deinit();
 
     // 1. Pool two idle 1*SLAB slabs (occupies 2*SLAB of 3*SLAB ceiling).
@@ -1931,7 +1931,7 @@ test "#1028: Stock-compatible clamping in setAllocLimitReturningPrevious and set
     try std.testing.expectEqual(@as(u64, 64 * gib), f.ledger.effectiveAllocLimitBytes());
 }
 
-test "#1028 (review #1 & #3): WrapCache host-OOM leaks 0 lease bytes; small SlabPool miss waits for in-flight GPU drop" {
+test "#1028 (review #1 & #3): WrapCache host-OOM leaks 0 lease bytes; small MemPool miss waits for in-flight GPU drop" {
     const alloc = std.testing.allocator;
     const PG: usize = 16384;
     const SLAB: usize = 64 * 1024;
@@ -2000,7 +2000,7 @@ test "#1028 (review #1 & #3): WrapCache host-OOM leaks 0 lease bytes; small Slab
         const hc = try qs.HoldContext.createForQueue(queue.raw, WeightsCloseSpy.resAdd, WeightsCloseSpy.resRem, WeightsCloseSpy.resCommit, &facts.ledger);
         defer hc.destroy();
 
-        var pool = try qs.SlabPool.initWithHoldContext(alloc, dev, queue, hc);
+        var pool = try qs.MemPool.initWithHoldContext(alloc, dev, queue, hc);
         defer pool.deinit();
 
         // Fill ceiling (2 * SLAB): s_live (1 * SLAB) stays checked out; s_dead (1 * SLAB) is held

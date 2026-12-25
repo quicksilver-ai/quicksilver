@@ -1708,7 +1708,7 @@ test "residency #528: WrapCache.wrapExternal releases HoldContext ref on map.put
 
 // ── Test 18: In-flight command-buffer capacity bound keeps pool allocations bounded ──
 
-test "residency #528: commitAsync waitForCapacity bounds in-flight CBs to MAX_INFLIGHT_CBS+1 and bounds SlabPool fresh allocations" {
+test "residency #528: commitAsync waitForCapacity bounds in-flight CBs to MAX_INFLIGHT_CBS+1 and bounds MemPool fresh allocations" {
     const SlowCb = struct {
         handler_fn: ?hal.CmdCompletedFn = null,
         handler_ctx: ?*anyopaque = null,
@@ -1826,12 +1826,12 @@ test "residency #528: commitAsync waitForCapacity bounds in-flight CBs to MAX_IN
 
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
-    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
 
     const PoolBox = struct {
         hold: Hold,
-        pool_ptr: *qs.pool.SlabPool,
+        pool_ptr: *qs.pool.MemPool,
         pb: qs.pool.PooledBuf,
         fn onDrop(h: *Hold) void {
             const self: *@This() = @fieldParentPtr("hold", h);
@@ -1867,7 +1867,7 @@ test "residency #528: commitAsync waitForCapacity bounds in-flight CBs to MAX_IN
         enc.end();
         try cb.commitAsync();
         cb.release();
-        // Drop CPU ref immediately so `pb` returns to `SlabPool` strictly via the GPU completion handler.
+        // Drop CPU ref immediately so `pb` returns to `MemPool` strictly via the GPU completion handler.
         box.hold.release();
     }
 
@@ -2506,7 +2506,7 @@ test "residency rev3.0 T1b (B1): non-timeline acquire (.idle) skips timeline-bou
     const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
-    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
 
     // 1. Acquire slab X, bind into a timeline CB `e`, and commit `e` (in-flight on timeline).
@@ -2564,7 +2564,7 @@ test "residency rev3.0 T2 (G015, V-P05): foreign session CB, llm.Step, and forei
 
     const hc_a = try createFakeHc();
     defer hc_a.destroy();
-    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream_a, hc_a);
+    var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream_a, hc_a);
     defer pool.deinit();
 
     // Variant (a): foreign session CB binds X and stays open; CPU returns X -> timeline acquire MUST NOT return X.
@@ -2693,7 +2693,7 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
     const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
-    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
 
     // 1. Pooled slab evicted via `setCacheLimit(0)` while bound by an in-flight CB.
@@ -2820,7 +2820,7 @@ test "residency rev3.0 T7b (S2, TSan): foreign Context CB drops Runtime MemPool 
             .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
             .hold_ctx = hc_a,
         };
-        var pool_a = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream_a, hc_a);
+        var pool_a = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream_a, hc_a);
 
         const hc_b = try createQueueHc(stream_b);
         defer hc_b.destroy();
@@ -2863,7 +2863,7 @@ test "residency rev3.0 T3 (V5): foreign CB between promotion and cmdCommitAsync 
     const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
-    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
 
     const pb_x = try pool.acquireForGpuTimeline(4096);
@@ -2872,7 +2872,7 @@ test "residency rev3.0 T3 (V5): foreign CB between promotion and cmdCommitAsync 
     const t_x = try pb_x.buf.asTensor(&.{16}, .float32);
 
     const HookState = struct {
-        var g_pool: ?*qs.pool.SlabPool = null;
+        var g_pool: ?*qs.pool.MemPool = null;
         var g_x_raw: ?*anyopaque = null;
         var g_x_hold: ?*Hold = null;
         var g_hook_ran: bool = false;
@@ -2927,7 +2927,7 @@ test "residency rev3.0 T4 (G016): user session (.idle) acquiring X's class while
     const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
-    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
 
     const pb_x = try pool.acquireForGpuTimeline(4096);
@@ -3014,7 +3014,7 @@ test "residency rev3.0 T6 (V6): CPU acquire never returns a slab with in-flight 
     const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
-    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
 
     const pb_x = try pool.acquireForGpuTimeline(4096);
@@ -3059,7 +3059,7 @@ test "residency rev3.0 T8 (G037): host OOM on bucket append with busy slab defer
 
     // Fail the very first allocator request (the bucket ArrayList growth inside `pool.release`).
     var fail_alloc = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var pool = try qs.pool.SlabPool.initWithHoldContext(fail_alloc.allocator(), dev, stream, hc);
+    var pool = try qs.pool.MemPool.initWithHoldContext(fail_alloc.allocator(), dev, stream, hc);
     defer pool.deinit();
 
     const pb = try pool.acquireForGpuTimeline(4096);
@@ -3098,7 +3098,7 @@ test "residency rev3.0 T9 (G038): faulted context refuses timeline reuse and dei
     const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
-    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
 
     const pb_x = try pool.acquireForGpuTimeline(4096);
     const x_raw = pb_x.buf.raw;
@@ -3152,7 +3152,7 @@ test "residency rev3.0 T10 (G039, V9): backpressure enters loop at >=16 MiB, wai
     const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
-    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
 
     const FlushProbe = struct {
@@ -3229,7 +3229,7 @@ test "residency rev3.0 T11 (V3): NOT_TERMINAL on Context A MemPool leaves Contex
 
     const hc_a = try createFakeHc();
     defer hc_a.destroy();
-    var pool_a = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc_a);
+    var pool_a = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc_a);
 
     const pb_a = try pool_a.acquireForGpuTimeline(4096);
     var cb_a = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc_a);
@@ -3253,7 +3253,7 @@ test "residency rev3.0 T11 (V3): NOT_TERMINAL on Context A MemPool leaves Contex
     // Context B's MemPool is completely healthy and reuses slabs normally.
     const hc_b = try createFakeHc();
     defer hc_b.destroy();
-    var pool_b = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc_b);
+    var pool_b = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc_b);
     defer pool_b.deinit();
 
     const pb_b = try pool_b.acquireForGpuTimeline(4096);
@@ -3310,7 +3310,7 @@ test "residency rev3.0 Rule 5a: inflight_dead_bytes triggers backpressure wait o
         const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
-        var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+        var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
         defer pool.deinit();
         _ = pool.setCacheLimit(512 * MiB); // Large budget so `live_pooled + dead <= target` is always false
 
@@ -3361,7 +3361,7 @@ test "residency rev3.0 Rule 5a: inflight_dead_bytes triggers backpressure wait o
         const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
-        var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+        var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
         defer pool.deinit();
         _ = pool.setCacheLimit(40 * MiB); // For a 16 MiB miss, target = 24 MiB
 
@@ -3471,7 +3471,7 @@ test "residency rev3.0 B1 stress (TSan): foreign CB single-RMW release races Mem
     const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
-    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
 
     const ITERS: usize = 128;
@@ -3496,7 +3496,7 @@ test "residency rev3.0 B1 stress (TSan): foreign CB single-RMW release races Mem
         }
 
         // Return `pb` to MemPool and immediately race `setCacheLimit(0)` (`evictToLimitLocked ->
-        // isSlabSoleIdleForFree -> deinitSoleIdlePurge -> c_allocator.destroy`) against the
+        // isBufSoleIdleForFree -> deinitSoleIdlePurge -> c_allocator.destroy`) against the
         // worker thread's `releaseGpuWithKind(false)`. Single-RMW packed `Hold.state` guarantees
         // zero touches on `Hold` after releasing the ref.
         pool.release(pb);
@@ -4143,7 +4143,7 @@ test "teardown r3 H4 (gate / T7b): active withOwner blocks Runtime.deinitInPlace
 
 // ── Test 47 (H5 / T07, Clause 1c): mismatched queue/HoldContext refused at begin & pool init ──
 
-test "teardown r3 H5 (T07, 1c): beginWithHoldContext and SlabPool refuse mismatched queue and HoldContext" {
+test "teardown r3 H5 (T07, 1c): beginWithHoldContext and MemPool refuse mismatched queue and HoldContext" {
     FakeBackend.reset();
     const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
     const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
@@ -4157,8 +4157,8 @@ test "teardown r3 H5 (T07, 1c): beginWithHoldContext and SlabPool refuse mismatc
     // Mismatched stream_a + hc_b is deterministically refused on all entry points!
     try std.testing.expectError(Error.UnsupportedOperation, qs.CommandBuffer.beginWithHoldContext(stream_a, false, hc_b));
     try std.testing.expectError(Error.UnsupportedOperation, qs.CommandBuffer.beginTimelineWithHoldContext(stream_a, false, hc_b));
-    try std.testing.expectError(Error.UnsupportedOperation, qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream_a, hc_b));
-    try std.testing.expectError(Error.UnsupportedOperation, qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream_a, hc_b));
+    try std.testing.expectError(Error.UnsupportedOperation, qs.pool.MemPool.initWithHoldContext(std.testing.allocator, dev, stream_a, hc_b));
+    try std.testing.expectError(Error.UnsupportedOperation, qs.pool.MemPool.createHeapForTest(std.testing.allocator, dev, stream_a, hc_b));
 
     // Matching stream_a + hc_a succeeds.
     var cb = try qs.CommandBuffer.beginWithHoldContext(stream_a, false, hc_a);
@@ -4277,8 +4277,8 @@ test "teardown r3 H6 (order): commit paused before beginHandler while Context.de
 
 // ── Test 49 (H7 / cores): pool core and ring core late release after close frees/poisons core ──
 
-test "teardown r3 H7 (cores): SlabPool core and ConstRingCore stay alive until last late release, then free and poison" {
-    // Part A: Heap SlabPool core.
+test "teardown r3 H7 (cores): MemPool core and ConstRingCore stay alive until last late release, then free and poison" {
+    // Part A: Heap MemPool core.
     {
         FakeBackend.reset();
         const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
@@ -4286,7 +4286,7 @@ test "teardown r3 H7 (cores): SlabPool core and ConstRingCore stay alive until l
         const hc = try createQueueHc(stream);
         defer hc.destroy();
 
-        const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+        const pool = try qs.pool.MemPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
         const pb1 = try pool.acquireForGpu(4096);
         const pb2 = try pool.acquireForGpu(4096);
 
@@ -4428,7 +4428,7 @@ test "teardown r3.1: Hold.state 32/10/12/10 lanes support 70,000+ refs, lane iso
 // ── Test 51 (Kills a4, a5, a6 + Item 5 skip-purge-on-closed-gate) ──
 
 test "teardown r3 review: failed alloc balances checked_out (a4), teardown evicts+commits before purge (a5), CmdState unrefs hc (a6), and closed gate skips purge" {
-    // 1. Kills mutant a4 (`SlabPool.acquireImpl` errdefer leaks `checked_out` on failed fresh alloc).
+    // 1. Kills mutant a4 (`MemPool.acquireImpl` errdefer leaks `checked_out` on failed fresh alloc).
     {
         FakeBackend.reset();
         const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
@@ -4436,7 +4436,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         const hc = try createQueueHc(stream);
         defer hc.destroy();
 
-        const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+        const pool = try qs.pool.MemPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
         FakeBackend.g_fail_alloc.store(true, .release);
         try std.testing.expectError(Error.OutOfMemory, pool.acquireForGpu(4096));
         FakeBackend.g_fail_alloc.store(false, .release);
@@ -4446,7 +4446,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         try std.testing.expect(pool.isPoisonedForTest());
     }
 
-    // 2. Kills mutant a5 (`SlabPool.deinit` / `deinitBucketSlabLocked` skips evict+commit before purge).
+    // 2. Kills mutant a5 (`MemPool.deinit` / `deinitBucketBufLocked` skips evict+commit before purge).
     {
         FakeBackend.reset();
         const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
@@ -4454,7 +4454,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         const hc = try createQueueHc(stream);
         defer hc.destroy();
 
-        const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+        const pool = try qs.pool.MemPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
         const pb = try pool.acquireForGpu(4096);
         try std.testing.expect(pb.buf.isWired());
         pool.release(pb); // sits resident and sole-idle in bucket
@@ -6558,7 +6558,7 @@ test "runtime lifetime #777 (D2): Context.id is strictly monotonic and non-zero"
     try std.testing.expect(c2.id > c1.id);
 }
 
-test "runtime lifetime #777 (D2/T4): SlabPool.acquireImpl pins heap core and HoldContext across flush unlock" {
+test "runtime lifetime #777 (D2/T4): MemPool.acquireImpl pins heap core and HoldContext across flush unlock" {
     FakeBackend.reset();
     const dev: qs.Device = .{
         .vt = &FakeBackend.vt_with_handler,
@@ -6571,12 +6571,12 @@ test "runtime lifetime #777 (D2/T4): SlabPool.acquireImpl pins heap core and Hol
     const hc = try createQueueHc(stream);
     defer hc.destroy();
 
-    const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+    const pool = try qs.pool.MemPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
 
     var active_bytes: std.atomic.Value(usize) = .init(32 * 1024 * 1024);
     var mem_limit: std.atomic.Value(usize) = .init(16 * 1024 * 1024);
     const FlushCtx = struct {
-        pool: *qs.pool.SlabPool,
+        pool: *qs.pool.MemPool,
         flush_called: bool = false,
         poisoned_in_flush: bool = true,
         fn onFlush(raw: *anyopaque) void {

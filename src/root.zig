@@ -118,7 +118,7 @@ pub const Buffer = buffer.Buffer;
 pub const GpuHold = buffer.GpuHold;
 pub const MappedBacking = buffer.MappedBacking;
 pub const WrapCache = buffer.WrapCache;
-pub const SlabPool = pool.SlabPool;
+pub const MemPool = pool.MemPool;
 pub const PooledBuf = pool.PooledBuf;
 pub const WarmSpec = pool.WarmSpec;
 pub const Arena = arena.Arena;
@@ -278,10 +278,10 @@ pub const Context = struct {
         return AlignedWeightArena.initWithContext(allocator, self);
     }
 
-    /// Create a refcounted heap MemPool (`SlabPool`) bound exclusively to this `Context`'s
+    /// Create a refcounted heap `MemPool` bound exclusively to this `Context`'s
     /// device, queue, and `HoldContext` (Teardown Clause 1a & Clause 2).
-    pub fn createPool(self: *Context, allocator: std.mem.Allocator) Error!*SlabPool {
-        return SlabPool.createForContext(allocator, self);
+    pub fn createPool(self: *Context, allocator: std.mem.Allocator) Error!*MemPool {
+        return MemPool.createForContext(allocator, self);
     }
 
     pub fn commitResidency(self: *Context) void {

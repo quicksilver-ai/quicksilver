@@ -913,7 +913,7 @@ const HeadlessMlxFixture = struct {
 
     const Installed = struct {
         hc: *ext.HoldContext,
-        pool: *qs.pool.SlabPool,
+        pool: *qs.pool.MemPool,
 
         fn deinit(_: Installed) void {
             qs.mlx.shutdown();

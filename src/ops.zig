@@ -2588,7 +2588,7 @@ fn dispatchQ4G64GemmDirect(
 }
 
 /// Deterministic Row-Invariant Affine Q4-G64 GEMM (`group_size=64, bits=4, transpose=true`)
-/// with optional caller-allocated scratch tensor (`SlabPool` / `Arena`) for multi-stage MLX paths.
+/// with optional caller-allocated scratch tensor (`MemPool` / `Arena`) for multi-stage MLX paths.
 pub fn q4G64GemmWithScratch(
     dev: Device,
     cache: *PipelineCache,
@@ -2743,7 +2743,7 @@ fn dispatchQ2G64GemmDirect(
 }
 
 /// Deterministic Row-Invariant Affine Q2-G64 GEMM (`group_size=64, bits=2, transpose=true`)
-/// with optional caller-allocated scratch tensor (`SlabPool` / `Arena`) for multi-stage MLX paths.
+/// with optional caller-allocated scratch tensor (`MemPool` / `Arena`) for multi-stage MLX paths.
 pub fn q2G64GemmWithScratch(
     dev: Device,
     cache: *PipelineCache,

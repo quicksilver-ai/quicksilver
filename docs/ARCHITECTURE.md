@@ -15,7 +15,7 @@ flowchart TD
     APP["Model engine or plugin<br/>(Zig, C, Swift, Python, quickengine)"]
     API["Public APIs<br/>quicksilver.mlx | quicksilver.llm | quicksilver.ext | libquicksilver C ABI"]
     OPS["Layer 3: compute operations<br/>src/ops.zig | src/ext/llm.zig"]
-    RT["Layer 2: core execution runtime<br/>Context, Device, Stream, Buffer, SlabPool, Arena, Encoder, ReplayGraph"]
+    RT["Layer 2: core execution runtime<br/>Context, Device, Stream, Buffer, MemPool, Arena, Encoder, ReplayGraph"]
     HAL["Layer 1: backend HAL<br/>VTable (src/backend/backend.zig)"]
     BK["Backend implementations<br/>built in or loaded as plugins"]
     APP --> API --> OPS --> RT --> HAL --> BK
@@ -115,7 +115,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 | `Device`, `Stream`, `PipelineCache` | `src/device.zig` | Wrap the backend device and queue, and cache compiled pipelines. |
 | `Tensor` | `src/types.zig` | A non-owning view: a tagged location (`TensorLoc`), an optional `Hold` on the owning GPU resource (which the encoder takes at bind time), `DType`, shape and strides. The location is empty, a GPU buffer with a byte offset and an optional host pointer, inline bytes, or host memory that GPU encoders refuse. A replay patch slot can stand alone or tag a buffer or inline bytes. |
 | `Buffer`, `WrapCache` | `src/buffer.zig` | Allocate GPU buffers, and wrap page-aligned host memory with no copy. |
-| `SlabPool` | `src/pool.zig` | Recycles GPU buffers. Hold tracking (`isSlabReusable`) decides when a slab may be reused. |
+| `MemPool` | `src/pool.zig` | Recycles GPU buffers. Hold tracking (`isBufReusable`) decides when a pooled buffer may be reused. |
 | `Arena` | `src/arena.zig` | A 256-byte-aligned bump allocator (`mark`, `restore`, `reset`) for scratch tensors. |
 | `Encoder`, `CommandBuffer` | `src/encoder.zig` | Encode dispatches, constants, threadgroup memory and barriers. |
 | `ReplayGraph` | `src/replay.zig` | Records dispatches once and replays them with patched input and output pointers. |

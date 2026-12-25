@@ -23,7 +23,7 @@ test "CUDA driver: allocations, copies, and NVRTC compile work; commits refuse c
     defer stream.deinit();
     const hc = try HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit, try dev.ledger());
     defer hc.destroy();
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
     try expectError(error.UnsupportedOperation, dev.compileKernel(.msl, "", "bad", .fast));
     try expectError(error.PipelineCompileFailed, dev.compileKernel(.cuda_c, "broken CUDA", "bad", .fast));

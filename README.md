@@ -15,14 +15,14 @@ Start with the [roadmap](docs/EPIC.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 
 The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `src/ops.zig`, and the fused LLM operations are in `src/ext/llm.zig`; the `pub fn` declarations in each file give the current set. `quicksilver.mlx` and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
 
-## SlabPool Warmbuffer
+## MemPool Warmbuffer
 
-Quicksilver's `SlabPool` includes a generic, budgeted **Warmbuffer** pre-allocator. It pre-allocates size-class slabs and touches every host VM page of each slab. The stride is `Device.pageSize()`, 16 KiB on Apple Silicon, and `WARM_PAGE_STRIDE` is the fallback when the page size is unavailable. It then commits Metal `MTLResidencySet` entries in a single batch. This moves the `newBufferWithLength` calls, residency ioctls and macOS VM zero-fill page faults out of the first request. It works for any model or caller, without per-plugin `mlx_zeros` workarounds.
+Quicksilver's `MemPool` includes a generic, budgeted **Warmbuffer** pre-allocator. It pre-allocates size-class slabs and touches every host VM page of each slab. The stride is `Device.pageSize()`, 16 KiB on Apple Silicon, and `WARM_PAGE_STRIDE` is the fallback when the page size is unavailable. It then commits Metal `MTLResidencySet` entries in a single batch. This moves the `newBufferWithLength` calls, residency ioctls and macOS VM zero-fill page faults out of the first request. It works for any model or caller, without per-plugin `mlx_zeros` workarounds.
 
 - **Environment Variable**:
   - `QUICKSILVER_WARM_POOL_MB` sets the startup budget. [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) gives its grammar and default.
 - **Zig API**:
-  - `qs.SlabPool.warmBufferPool(budget_bytes)` / `qs.SlabPool.warmSpecs(specs, budget_bytes)` using `qs.SlabPool.WarmSpec` (`{ .bytes, .count }`).
+  - `qs.MemPool.warmBufferPool(budget_bytes)` / `qs.MemPool.warmSpecs(specs, budget_bytes)` using `qs.MemPool.WarmSpec` (`{ .bytes, .count }`).
   - `qs.mlx.prewarmPool(budget_bytes)` / `qs.mlx.prewarmPoolSpecs(specs, budget_bytes)`.
 - **C ABI** (`include/quicksilver_ext.h`):
   - `size_t qs_mlx_prewarm_pool(size_t budget_bytes);` initializes the runtime if needed and returns the total bytes warmed (`0` on error or when `budget_bytes == 0`).

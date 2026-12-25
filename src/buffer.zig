@@ -472,7 +472,7 @@ pub const Buffer = struct {
     }
 
     /// Owner-teardown residency eviction + commit (`#1121` P3 / TD-3 single owner, used by
-    /// `SlabPool.deinit` and `ConstRingCore.deinit`).
+    /// `MemPool.deinit` and `ConstRingCore.deinit`).
     pub fn evictAtOwnerTeardown(self: *Buffer) void {
         if (self.hold) |gh| gh.evictAtOwnerTeardown();
     }

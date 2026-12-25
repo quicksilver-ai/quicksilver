@@ -132,7 +132,7 @@ pub const Lease = struct {
 /// (`#1056` D1/D4, `#1121` D1/D2/D5). Enforces the single total inequality
 /// `reserved + wired_unreserved <= budget` alongside `wired <= wired_limit <= budget`
 /// (and `host_mapped_reserved <= host_mapped_budget` on discrete GPUs) under one strict leaf
-/// mutex `mu` (lock order: `SlabPool.mu -> HoldContext.residency_mu -> MemoryLedger.mu`).
+/// mutex `mu` (lock order: `MemPool.mu -> HoldContext.residency_mu -> MemoryLedger.mu`).
 /// Nothing external is ever called while `mu` is held.
 pub const MemoryLedger = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
