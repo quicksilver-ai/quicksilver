@@ -1,6 +1,6 @@
 # quickgroup-elem
 
-This group holds three Metal kernels that multiply by weights. Two of them can use a different weight matrix for each row, as a model with several experts needs.
+This group holds two Metal kernels that multiply by weights. They can use a different weight matrix for each row, as a model with several experts needs.
 
 ## When to use it
 
@@ -10,13 +10,12 @@ To read the source, import the module `quickgroup_elem`. `sourceFor(name)` in [r
 
 ## Kernels
 
-All three are in [kernels/](kernels/), in `qs_elem_index_sort_quant.qk.hpp`:
+Both are in `qs_elem_index_sort_quant.qk.hpp`. Its [page](kernels/qs_elem_index_sort_quant.md) has the shapes, the parameters and the limits.
 
 | Kernel | What it does |
 | --- | --- |
 | `qs_gather_mm_bf16` | Multiplies each row by the BF16 matrix that its index names. |
 | `qs_gather_qmm_affine_bf16` | The same for quantized weights in the format of MLX. |
-| `qs_qmm_affine_gen_bf16` | Multiplies all rows by one quantized matrix. Only tests use it, to check faster kernels. |
 
 ## Limits
 
