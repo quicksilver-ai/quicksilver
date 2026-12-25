@@ -93,12 +93,13 @@ All of them are in [src/root.zig](src/root.zig).
 | Error | Cause | What to do |
 | --- | --- | --- |
 | Compile error `unsupported axis permutation` | The spec needs a change that is not supported. | Swap only the two axes of a matrix, or the last two of three axes. |
-| `RankMismatch` | The tensor has another number of axes. | Correct `disk_axes`. |
-| `ShapeMismatch` | The dimensions differ from the ones you expected, or the output has the wrong length. | Check the configuration of the model and the output buffer. |
+| `RankMismatch` | The tensor has another number of axes. | Correct `disk_axes` in the `WeightSpec`, or `.axes` in the `TypedTensor`. |
+| `ShapeMismatch` | The dimensions differ from the ones you expected, or the input or output has the wrong length. | Check the configuration of the model and the two buffers. |
+| `InvalidShape` | A dimension is 0 or negative, or the size is too large. | Check the dimensions that you pass and the file. |
 | `DTypeMismatch` | The number type differs from the layout. | Correct `.dtype`. |
 | `UnsupportedWeightDType` | The number type cannot be converted. | Use F32, F16 or BF16. Only these convert into each other. |
 | `ByteLengthMismatch` | The number of bytes does not fit the shape and the type. | Check the file and the size of the output buffer. |
-| `BufferPlanOverflow` | The plan has more buffers than `max`. | Raise `max`. |
+| `BufferPlanOverflow` | The plan has more buffers than `max`, or the list for `allocAll` is too short. | Raise `max`, or pass a longer list. |
 
 `validateSafetensorsHeader` compares the dimensions only if you pass the expected ones. If you pass `null`, it accepts any positive size.
 

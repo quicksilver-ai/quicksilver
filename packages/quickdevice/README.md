@@ -23,7 +23,7 @@ export PATH="$PWD/zig-out/bin:$PATH"
 | --- | --- |
 | `quickdevice probe` | Detects this computer and prints the result. `--no-overlay` ignores your own device files. |
 | `quickdevice show` | Prints the first GPU after your device files are applied, or the device in `--file <path>`. |
-| `quickdevice check --recipe <file>` | Tells whether a recipe fits this computer, or the one in `--file <path>`. Repeat `--recipe` for each file, or pass a folder. |
+| `quickdevice check --recipe <file>` | Tells whether a recipe fits this computer, or the one in `--file <path>`. Repeat `--recipe` for each file, or pass a folder such as `recipes`, which has one subfolder per backend. |
 | `quickdevice init` | Detects this computer and writes the result to `~/.quickdevice/device.yaml`. `--force` replaces an existing file. |
 | `quickdevice declare` | Changes values in that file, or in the one in `--file <path>`. Example: `--feature <name>`. |
 
@@ -135,7 +135,7 @@ GPU cores: 40, memory: 128 GB, Metal: 1
 
 A recipe is a YAML file with settings for one kind of device. Its `target` section lists the values that the device must have. Every listed value must be equal, and every listed feature must be present. There are no ranges and no wildcards.
 
-A recipe can extend a more general one with `extends`. The most specific recipe that fits wins, and the settings of its parents apply first. Run this example in the repository root:
+A recipe can extend a more general one with `extends`. It must repeat all `target` values of that recipe. The most specific recipe that fits wins, and the settings of its parents apply first. Run this example in the repository root:
 
 ```sh
 $ quickdevice check --file packages/quickdevice/src/fixtures/apple10.yaml \
@@ -144,6 +144,8 @@ MATCH device=apple-m5 recipe=recipes/metal/default.yaml name=metal/default
 SELECTED MATCH device=apple-m5 recipe=recipes/metal/apple10.yaml name=metal/apple10
 ```
 
+You get this output on a Mac that itself reports `metal4`, `nax_int8` and `nax_bf16`, such as one with an M5 Max. On other computers, `default.yaml` is selected, because a file cannot supply these three features.
+
 `check` exits with 0 even when no recipe fits. In a script, read the field `selected` from `--json`.
 
 ## Change what is detected
@@ -151,7 +153,7 @@ SELECTED MATCH device=apple-m5 recipe=recipes/metal/apple10.yaml name=metal/appl
 quickdevice starts with the detected values and then applies these files, if they exist. A later file wins.
 
 1. `~/.quickdevice/device.yaml`, for this user.
-2. `./quickdevice.yaml`, for this project. This file may only take something away or change `name`.
+2. `./quickdevice.yaml`, for this project. This file may only take something away, change `name` or set `overrides`.
 3. The file in the environment variable `QUICKDEVICE_FILE`. If you set this variable, the file must exist, and its name must not be `quickdevice.yaml`.
 
 `qpk` does not read `QUICKDEVICE_FILE`. For `qpk`, pass `--device <file>` or set `QPK_DEVICE`.
@@ -173,7 +175,8 @@ No file can raise the memory that was detected. A file may only lower `max_buffe
 | `UntrustedOverlayElevation` | The project's `quickdevice.yaml` adds or changes something. Remove that line, or put it in the user file. |
 | `OverlayCapacityElevation` | A device file raises a memory limit, or its memory size differs from the detected one. Remove that line. |
 | `MissingFallback` | You passed a recipe without the recipe that it extends. Pass both to `check`. |
-| `AmbiguousOffChain` | Two recipes could fit the same device, and neither extends the other. Make one more specific. |
+| `ChildViolatesParent` | A recipe leaves out or changes a `target` value of the recipe that it extends. Repeat that value. |
+| `AmbiguousOffChain` | Two recipes could fit the same device, and neither extends the other. Add `extends` to one, or give both the same field with different values, for example `gpu_family`. |
 | `BackendChoiceNeeded` | The computer has two or more usable GPUs. Set `QUICKSILVER_ENDPOINT`, or pass `--endpoint`. This takes the first GPU with that backend. |
 
 ## Test and dependents

@@ -4,7 +4,7 @@ qsenv reads the environment variables of the Quicksilver programs. It holds a ta
 
 ## When to use it
 
-Use it when you change a Quicksilver program and need a variable, or when your Zig program must read the same variables with the same rules.
+Use it when you change a Quicksilver program and need a variable. Also use it when your own Zig program must read the same variables.
 
 Do not use it for the variables of your own program. The table is fixed when qsenv is compiled, and a caller cannot add a row. To look up what a variable does, read [docs/ENVIRONMENT.md](../../docs/ENVIRONMENT.md), which is generated from the table.
 

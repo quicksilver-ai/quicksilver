@@ -1,6 +1,6 @@
 # qslifecycle
 
-qslifecycle is a small Zig library for objects that other code refers to by number instead of by pointer. It detects a number that refers to an object that is already gone, and it lets you close an object safely while other threads use it.
+qslifecycle is a small Zig library for objects that other code refers to by number instead of by pointer. It detects a number whose object is already gone. It also lets you close an object safely while other threads use it.
 
 ## When to use it
 

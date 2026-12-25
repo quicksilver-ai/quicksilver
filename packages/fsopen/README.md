@@ -1,6 +1,6 @@
 # fsopen
 
-fsopen is a Zig library that opens, reads and replaces files with strict rules about paths, symbolic links and size. A call that opens, reads or replaces a file by its path must say where the path came from and how many bytes it may read.
+fsopen is a Zig library that opens, reads and replaces files with strict rules about paths, symbolic links and size. Each call that takes a path must say where the path came from and how many bytes it may read.
 
 ## When to use it
 

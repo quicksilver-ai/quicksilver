@@ -100,7 +100,7 @@ The package reads bytes, not files. Your program opens the file.
 
 ## Convert YAML to JSON
 
-`zig build qsyaml-to-json` in the repository root installs a command that reads one YAML document from standard input and writes JSON with the same type rules.
+`zig build qsyaml-to-json` in the repository root builds a command. It reads one YAML document from standard input and writes JSON with the same type rules.
 
 ```sh
 $ printf 'name: demo\nport: 8080\n' | zig-out/bin/qsyaml-to-json

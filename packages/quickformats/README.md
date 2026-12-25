@@ -69,7 +69,7 @@ To read a file from disk, use `GgufFile.open(gpa, path)`. It maps the file into 
 
 ## Errors and limits
 
-- `quantizeRow` and `dequantizeRow` return `InvalidShape` if the row length is not a multiple of the block size, and `BufferTooSmall` if the output does not fit. Call `serializedBytes` first.
+- `quantizeRow` and `dequantizeRow` return `InvalidShape` if the row length is not a multiple of the block size. They return `BufferTooSmall` if the output does not fit. Call `serializedBytes` first.
 - `detectSafetensors` needs the parsed `config.json` of the model. With it, the function refuses models that were quantized with GPTQ, AWQ, bitsandbytes or HINT.
 - The detect functions return their refusals as `diagnostics` with a reason. Check `isOk()` before you use the result.
 - The list has AWQ and HINT formats, but their row functions use the layout of this library. They do not read the files of an AWQ model.

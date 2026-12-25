@@ -70,7 +70,7 @@ The line about the device names your own computer. Later outputs on this page le
 | `https://host/file.tar.gz#sha256=…` | A file or an archive. The SHA-256 is required, and `http://` is refused. |
 | `path:../folder` | A package on your computer. `qpk` copies it. |
 
-Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions, except with `https:` and `path:`. `qpk --help` shows every form.
+Add `//folder` for a package inside a larger repository. Add `@version` for one version or a range of versions. `hf://` accepts only one revision. `https:` and `path:` accept neither. `qpk --help` shows every form.
 
 `qpk add` only downloads. If a package has a build command, run `qpk install` afterwards to build it. Every `backend:` package has one.
 
@@ -80,7 +80,7 @@ Add `//folder` for a package inside a larger repository. Add `@version` for one 
 | --- | --- |
 | `qpk init <name>` | Makes a project in the current folder. |
 | `qpk add <what>`, `qpk remove <name>` | Changes the list in `quickpack.yaml`. |
-| `qpk lock` | Writes a new lock. Run it after you edit `quickpack.yaml` by hand. |
+| `qpk lock` | Writes a new lock and downloads the packages. Run it after you edit `quickpack.yaml` by hand. Run `qpk install` afterwards to build them. |
 | `qpk install` | Installs and builds what the lock names, without optional weights. |
 | `qpk install --weight <name>` | Installs weights that the project marks as optional. `qpk uninstall --weight <name>` removes them again. |
 | `qpk update` | Moves to the newest versions that the list allows. Run `qpk install` afterwards to build them. |
@@ -108,7 +108,7 @@ flowchart LR
 
 ### Builds need your approval
 
-A package can contain a build command, and that command can do anything that you can do on your computer. So `qpk` runs it only after you approved it. On a terminal, `qpk install` shows the command and asks. In a script it stops. This is the output for a package `my-kernel` that has a build command:
+A package can contain a build command, and that command can do anything that you can do on your computer. So `qpk` runs it only after you approved it. On a terminal, `qpk install` shows the command and asks. In a script it stops. This is the output for a package `my-kernel` that has a build command. [QUICKPACK-AUTHORING.md](../../docs/QUICKPACK-AUTHORING.md) shows how to write one:
 
 ```sh
 $ qpk install
@@ -123,37 +123,42 @@ $ qpk install
 qpk: done (2 package(s) installed, wrote quickpack.lock)
 ```
 
-`qpk approve` shows the command but does not ask. Read the `build:` line in the package's `quickpack.yaml` first.
+`qpk approve` shows the command but does not ask. Read the `build:` line first. It is in the package's `quickpack.yaml`. For a `backend:` package, it is in your own `quickpack.yaml`.
 
 An approval covers these files, this command, the patches, the kind of computer and the variable `PATH`. If one of them changes, `qpk` needs a new approval. An approval is valid for all your projects on this computer.
 
 ### Share a project
 
-Commit `quickpack.yaml` and `quickpack.lock`. Do not commit `.quickpack/` and `.qpk-history/`.
+Run `qpk install`, then commit `quickpack.yaml` and `quickpack.lock`. Do not commit `.quickpack/` and `.qpk-history/`.
+
+The lock also records whether to build. After a plain `qpk lock` or `qpk update` it says "no builds", and `qpk install --frozen` then builds nothing. `qpk install` sets it back.
 
 On another computer, run `qpk install --frozen`. It installs exactly what the lock names, and fails if the lock would have to change. Three things must be ready there:
 
 - A package from `path:` is at the same relative place, with the same content.
 - Each build is approved on that computer.
-- The lock covers that kind of computer. One lock can hold several. If it does not, the error is `NoSectionForBackend`. Add the missing one with `qpk lock --endpoint <backend> --device <device>`, and commit the lock.
+- The lock covers that kind of computer. If it does not, the error is `NoSectionForBackend`. On that computer, run `qpk lock`, then `qpk install`, and commit the new lock. The entries for other computers stay in it.
 
 ### Go back
 
-`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself, for example from Git. Otherwise the next command stops with `ResolutionDrift`.
+`qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself, for example from Git. Otherwise `qpk verify`, `qpk run` and `qpk install --frozen` stop with `ResolutionDrift`, and a plain `qpk install` can undo the rollback.
 
 ### Shared store
 
-`qpk` keeps files in `~/.quickpack/store`, so that several projects need the disk space only once. Set `QUICKPACK_HOME` to use another folder in place of `~/.quickpack`. `qpk install --offline` uses only this store and no network.
+`qpk` keeps files in `~/.quickpack/store`, so that several projects can reuse them. If the file system can clone files, as APFS on macOS does, they also share the disk space. Set `QUICKPACK_HOME` to use another folder in place of `~/.quickpack`.
+
+`qpk install --offline` uses only `.quickpack/` and this store. It does not build, and stops with `StoreMiss` if something is missing.
 
 ## Errors and limits
 
 | Error | What to do |
 | --- | --- |
 | `BuildApprovalRequired` | Read the build command, then run `qpk approve <name>`. Use the same `--endpoint`, `--device` and `PATH` as for the install. |
-| `HashMismatch` | An installed file or a patch file was changed. Run `qpk clean`, then `qpk install --frozen`. |
+| `HashMismatch` | A file is not the expected one. The message names it. For an installed package, run `qpk clean`, then `qpk install --frozen`. For a patch file, restore that file. For a download, correct its SHA-256. |
 | `ResolutionDrift` | `quickpack.yaml` and the lock do not agree. Run `qpk lock`, then `qpk install`. |
 | `NoSectionForBackend` | The lock does not cover this kind of computer. See [Share a project](#share-a-project). |
-| `SecurityScanFailed` | The scan found suspicious code. Read the finding before you trust the package. |
+| `SecurityScanFailed` | The scan found suspicious code, or a build did not produce the library that the package declares. The line above the error says which. |
+| `UnboundEdge` | `quickpack.yaml` names a package that is not in the lock. Run `qpk lock`, then `qpk install`. |
 | `RecoveryRequired` | An earlier command was interrupted. Run `qpk recover`. |
 | `LegacyLockfile` | An older version of `qpk` wrote the lock. Run `qpk lock`, then `qpk install`. |
 | `InvalidSpec` | `qpk` does not know this form, for example `backend:hip`. See [What you can add](#what-you-can-add). |
