@@ -3,9 +3,10 @@
 //! (`qs_mlx_nax_gemm.metal`, `qs_mlx_nax_gemm_thin.metal`, `qs_mlx_nax_splitk_accum.metal`, #519 D1).
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
+const op_contract = @import("op_contract");
 
 pub const QsMlxGemmParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: i32,
     N: i32,
@@ -30,7 +31,7 @@ pub const QsMlxGemmParams = extern struct {
 };
 
 pub const QsMlxSplitKParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: i32,
     N: i32,
@@ -53,7 +54,7 @@ pub const QsMlxSplitKParams = extern struct {
 };
 
 pub const QsMlxSplitKAccumParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     k_partitions: i32,
     partition_stride: i32,

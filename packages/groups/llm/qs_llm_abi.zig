@@ -5,27 +5,28 @@
 //! `qs_llm_core.qk.hpp`, `qs_llm_argmax_partials.qk.hpp`, and `qs_llm_transcendental.qk.hpp`.
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
+const op_contract = @import("op_contract");
 
 /// Shared exact-256 threadgroup width for `qs_llm_greedy_argmax_*`,
 /// `qs_llm_argmax_partials_f32`, and `qs_llm_rmsnorm_residual_bf16`.
 pub const TG_WIDTH: u32 = 256;
 
 pub const ArgmaxParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     V: u32,
 };
 
 pub const ArgmaxPartialsParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     N: u32,
 };
 
 pub const GdnStepParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     H: u32,
@@ -34,7 +35,7 @@ pub const GdnStepParams = extern struct {
 };
 
 pub const PagedAppendParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: u32,
     HKV: u32,
@@ -43,7 +44,7 @@ pub const PagedAppendParams = extern struct {
 };
 
 pub const KvCowCopyParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     src_page: u32,
     dst_page: u32,
@@ -56,7 +57,7 @@ pub const KvCowCopyParams = extern struct {
 };
 
 pub const RmsResParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: u32,
     H: u32,
@@ -65,7 +66,7 @@ pub const RmsResParams = extern struct {
 };
 
 pub const GateUpParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: u32,
     I: u32,
@@ -74,7 +75,7 @@ pub const GateUpParams = extern struct {
 };
 
 pub const MoeRouteParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: u32,
     E: u32,
@@ -87,7 +88,7 @@ pub const MoeRouteParams = extern struct {
 };
 
 pub const RopeKvParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: u32,
     HQ: u32,
@@ -104,7 +105,7 @@ pub const RopeKvParams = extern struct {
 };
 
 pub const RopePositionsParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     H: u32,
@@ -126,7 +127,7 @@ pub const RopePositionsParams = extern struct {
 };
 
 pub const PagedAttnParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     SQ: u32,
@@ -143,7 +144,7 @@ pub const PagedAttnParams = extern struct {
 };
 
 pub const DenseAttnParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     HQ: u32,

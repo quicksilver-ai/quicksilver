@@ -80,10 +80,10 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
         .reason = "portable backend wrapper definitions (qs_sin/cos/exp2_f32) and the shared softmax rescale (#922)",
     },
     .{
-        .rel_path = "packages/groups/ops/kernels/qs_ops_norm_reduce.qk.hpp",
-        .sincos_calls = 12,
-        .exp2_calls = 6,
-        .reason = "stock-MLX parity qs_rope_exec_mlx_{bf16,f32} only",
+        .rel_path = "packages/groups/ops/kernels/ops_norm_reduce_core.qkh.hpp",
+        .sincos_calls = 6,
+        .exp2_calls = 3,
+        .reason = "stock-MLX parity OpsRopeMlxHelpers::run_mlx only",
     },
     .{
         .rel_path = "packages/groups/fusion/kernels/head_norm_rope_core.qkh.hpp",

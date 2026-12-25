@@ -1354,13 +1354,26 @@ SH
   cp -R "$ROOT/packages/groups/common/include" "$KG_FIX/packages/groups/common/include"
   cp "$ROOT/packages/groups/common/math-mode-args.tsv" "$KG_FIX/packages/groups/common/math-mode-args.tsv"
   KG_VTOOLS="$TMP/kg-verify-tools"
+  KG_DEV="$TMP/kg-verify-dev"
+  KG_SDK="$TMP/kg-verify-sdk/MacOSX.sdk"
   KG_POISON="$TMP/kg-poison-xcrun"
   KG_V_USED="$TMP/kg-verify-used"
+  KG_V_ARGV="$TMP/kg-verify-argv.log"
   KG_X_USED="$TMP/kg-xcrun-used"
-  mkdir -p "$KG_VTOOLS" "$KG_POISON"
+  mkdir -p "$KG_VTOOLS" "$KG_DEV/usr/bin" "$KG_SDK" "$KG_POISON"
+  cat > "$KG_DEV/usr/bin/xcrun" <<SH
+#!/bin/sh
+if [ "\$1" = "-sdk" ] && [ "\$2" = "macosx" ] && [ "\$3" = "--show-sdk-path" ]; then
+  printf '%s\n' "$KG_SDK"
+  exit 0
+fi
+exit 1
+SH
+  chmod 755 "$KG_DEV/usr/bin/xcrun"
   cat > "$KG_VTOOLS/metal" <<SH
 #!/bin/sh
 touch "$KG_V_USED"
+printf '%s\n' "\$*" >> "$KG_V_ARGV"
 out=""
 kind="ok"
 for arg in "\$@"; do
@@ -1407,7 +1420,7 @@ if [ "\$1" = "--verify" ] && [ "\$2" = "metal-toolchain" ]; then
     printf '%b' "\$MOCK_VERIFY_RAW"
     exit 0
   fi
-  printf '%s\t%s\t32023.921\t32023.921.6\t%s\t/dev/mock\n' "$KG_VTOOLS/metal" "$KG_VTOOLS/metallib" "$KG_VTOOLS"
+  printf '%s\t%s\t32023.921\t32023.921.6\t%s\t%s\n' "$KG_VTOOLS/metal" "$KG_VTOOLS/metallib" "$KG_VTOOLS" "$KG_DEV"
   exit 0
 fi
 exit 2
@@ -1421,10 +1434,10 @@ SH
   chmod 755 "$KG_VTOOLS/metal" "$KG_VTOOLS/metallib" "$KG_FIX/scripts/ci/fetch-pinned.sh" "$KG_POISON/xcrun"
   rc7n=0
   out7n="$(PATH="$KG_POISON:/usr/bin:/bin" /bin/bash "$ROOT/scripts/ci/run-test" "$KG_FIX/scripts/check-kernel-groups-aot.sh" --metal --validator "$KG_VAL_BIN" 2>&1)" || rc7n=$?
-  if [ "$rc7n" -eq 0 ] && [ -f "$KG_V_USED" ] && [ ! -e "$KG_X_USED" ]; then
-    pass "F07n check-kernel-groups-aot.sh --metal uses tools from fetch-pinned.sh --verify via qs-kg-validate parse-verify, never xcrun"
+  if [ "$rc7n" -eq 0 ] && [ -f "$KG_V_USED" ] && [ ! -e "$KG_X_USED" ] && grep -Fq -- "-isysroot $KG_SDK" "$KG_V_ARGV"; then
+    pass "F07n check-kernel-groups-aot.sh --metal uses tools from fetch-pinned.sh --verify via qs-kg-validate, passes -isysroot, and never calls PATH xcrun"
   else
-    fail "F07n check-kernel-groups-aot.sh --metal must use --verify tools" \
+    fail "F07n check-kernel-groups-aot.sh --metal must use --verify tools with -isysroot" \
          "rc=$rc7n v_used=$(test -f "$KG_V_USED" && echo yes || echo no) x_used=$(test -e "$KG_X_USED" && echo yes || echo no) build_err=$KG_VAL_BUILD_ERR out=$out7n"
   fi
 

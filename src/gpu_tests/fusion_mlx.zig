@@ -462,7 +462,7 @@ fn waitForFusion(program: Program, use: Use, out: []u16) !void {
 const kgdag_compiled = qs.mlx.kgdag_compiled;
 
 const StockRefParams = extern struct {
-    pub const qs_kernel_abi: qs.kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     n: u32,
     op: u32,
     p0: u32,

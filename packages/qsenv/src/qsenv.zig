@@ -233,7 +233,7 @@ pub const TABLE = [_]VarSpec{
         .step_uint = 32,
         .default_path = "max:256",
         .grammar_hint = "<limit>:<threads>,...,max:<threads>",
-        .consumer = "src/cuda/tuning.zig + src/ops.zig (rmsNorm)",
+        .consumer = "src/config.zig + src/ops.zig (rmsNorm)",
         .doc = "RTX 3090 CUDA RMSNorm thread-count formula (1 to 32 rules; other GPUs use 256), validated once on the first library configuration load.",
     },
     .{
@@ -640,6 +640,50 @@ comptime {
 pub fn specFor(comptime id: VarId) VarSpec {
     return TABLE[@backingInt(id)];
 }
+
+/// Parsed value of `QPK_SETTING_CUDA_RMS_THREADS`. `src/config.zig` parses it once on the first
+/// configuration load on every chip/OS, so malformed formulas fail closed with
+/// `Error.InvalidEnvValue` rather than silently succeeding on non-3090 GPUs.
+pub const RmsFormula = struct {
+    rules: [MAX_RULES]Rule = undefined,
+    len: usize = 0,
+
+    pub const MAX_RULES: usize = 32;
+    const RMS_THREADS_SPEC = specFor(.cuda_rms_threads);
+
+    pub const Rule = struct {
+        limit: u32,
+        threads: u32,
+    };
+
+    pub const default: RmsFormula = .{};
+
+    /// Pure chip-independent parser for `<limit>:<threads>,...,max:<threads>`.
+    /// Null or empty input yields `.default` (256 threads).
+    pub fn parse(formula: ?[]const u8) error{InvalidShape}!RmsFormula {
+        const raw = formula orelse return default;
+        if (raw.len == 0) return default;
+        var out: RmsFormula = .{};
+        var parts = std.mem.splitScalar(u8, raw, ',');
+        var previous: u32 = 0;
+        var complete = false;
+        while (parts.next()) |part| {
+            if (complete) return error.InvalidShape;
+            if (out.len >= MAX_RULES) return error.InvalidShape;
+            const colon = std.mem.indexOfScalar(u8, part, ':') orelse return error.InvalidShape;
+            complete = std.mem.eql(u8, part[0..colon], "max");
+            const limit = if (complete) std.math.maxInt(u32) else std.fmt.parseInt(u32, part[0..colon], 10) catch return error.InvalidShape;
+            if (limit <= previous) return error.InvalidShape;
+            previous = limit;
+            const count = std.fmt.parseInt(u32, part[colon + 1 ..], 10) catch return error.InvalidShape;
+            if (count < RMS_THREADS_SPEC.min_uint or count > RMS_THREADS_SPEC.max_uint or count % RMS_THREADS_SPEC.step_uint != 0) return error.InvalidShape;
+            out.rules[out.len] = .{ .limit = limit, .threads = count };
+            out.len += 1;
+        }
+        if (!complete or out.len == 0) return error.InvalidShape;
+        return out;
+    }
+};
 
 /// Single-owner accessor for any `TABLE` environment variable name.
 pub fn name(comptime id: VarId) [:0]const u8 {

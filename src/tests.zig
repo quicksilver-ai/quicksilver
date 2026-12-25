@@ -2791,8 +2791,11 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         try std.testing.expectEqual(qs.qsenv.MathOrder.mlx, cfg1.get(.math_order));
         try std.testing.expectEqual(@as(u64, 128), cfg1.get(.warm_pool_mb));
         try std.testing.expectEqual(true, cfg1.get(.trace_cuda));
-        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.select(100));
-        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.select(256));
+        try std.testing.expectEqual(@as(usize, 2), memo.rms_formula.len);
+        try std.testing.expectEqual(@as(u32, 128), memo.rms_formula.rules[0].limit);
+        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.rules[0].threads);
+        try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), memo.rms_formula.rules[1].limit);
+        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.rules[1].threads);
 
         const cfg2 = try memo.loadFromLookup(&env, CountingEnv.lookup);
         try std.testing.expectEqual(cfg1.get(.math_order), cfg2.get(.math_order));
@@ -3189,7 +3192,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         alloc: std.mem.Allocator,
         buf: std.ArrayListUnmanaged(u8) = .empty,
 
-        fn record(ctx: *anyopaque, ev: qs.ext.DoubleBufferedScheduler.TraceEvent) void {
+        fn record(ctx: *anyopaque, ev: qs.ext.DoubleBufferedScheduler(qs.llm.Step).TraceEvent) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             var line_buf: [128]u8 = undefined;
             const line = std.fmt.bufPrint(&line_buf, "{s}\t{d}\t{d}\t{d}\t{d}\t{s}\n", .{
@@ -3243,9 +3246,9 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
-        const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
+        const sink: qs.ext.DoubleBufferedScheduler(qs.llm.Step).TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
@@ -3340,9 +3343,9 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
-        const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
+        const sink: qs.ext.DoubleBufferedScheduler(qs.llm.Step).TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
@@ -3383,7 +3386,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
         sched.committed_timeline = std.math.maxInt(u64);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
@@ -3392,7 +3395,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     // 4. K20 (#409): submitAsync MUST refuse a Step bound to or holding the other slot's scratch arena
     //    or a forged ticket.arena pointer without mutating scheduler state; the ticket's own arena succeeds.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
 
         const t0 = try sched.beginRound();
@@ -7641,7 +7644,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         _ = try step.wait();
         try std.testing.expectEqual(@as(usize, 2), Mock.dispatched_len);
         try std.testing.expectEqualStrings("qs_elemwise_bf16_v8", Mock.dispatched[0]);
-        try std.testing.expectEqualStrings("qs_rms_norm_bf16", Mock.dispatched[1]);
+        try std.testing.expectEqualStrings("qs_fus__ops_rms_norm_bf16", Mock.dispatched[1]);
         try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
     }
 
@@ -7657,7 +7660,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         _ = try step.wait();
         try std.testing.expectEqual(@as(usize, 3), Mock.dispatched_len);
         try std.testing.expectEqualStrings("qs_elemwise_bf16_v8", Mock.dispatched[0]);
-        try std.testing.expectEqualStrings("qs_rms_norm_bf16", Mock.dispatched[2]);
+        try std.testing.expectEqualStrings("qs_fus__ops_rms_norm_bf16", Mock.dispatched[2]);
         try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
     }
 
@@ -9112,7 +9115,6 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
     inline for (.{
         .{ "ops.getGroupOpsCopyPso", qs.ops.groupOpsCopyBundle, mu.primaryMode(.kg_ops_copy) },
         .{ "ops.getGroupOpsLayoutPso", qs.ops.groupOpsLayoutBundle, mu.primaryMode(.kg_ops_layout) },
-        .{ "ops.getGroupOpsNormReducePso", qs.ops.groupOpsNormReduceBundle, mu.primaryMode(.kg_ops_norm_reduce) },
         .{ "ops.getGroupOpsMatmulMlxPso", qs.ops.groupOpsMatmulMlxBundle, mu.primaryMode(.kg_ops_matmul_mlx) },
         .{ "ops.getGroupOpsSdpaPso", qs.ops.groupOpsSdpaBundle, mu.primaryMode(.kg_ops_sdpa) },
     }) |s| {
@@ -9129,6 +9131,20 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         };
         n += 1;
     }
+    // KGDAG-generated `ops_norm_reduce` units: primaryMode (`.mlx_safe`) under native, `.mlx_stock` under `mlx_abi`.
+    try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.groupOpsNormReduceBundle("qs_nonexistent_fusion", .native));
+    sites[n] = .{
+        .name = "ops.getGroupOpsNormReducePso",
+        .bundles = .{
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .native),
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .native),
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .mlx_abi),
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .mlx_abi),
+        },
+        .native_fast = mu.getFusion("qs_fus__ops_rms_norm_bf16").modes[0],
+        .native_mlx = mu.getFusion("qs_fus__ops_rms_norm_bf16").modes[0],
+    };
+    n += 1;
     // MM-2b Site 1 (`ops_matmul`, KGDAG-generated): primaryMode (`.precise`) under both native orders.
     try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.groupOpsMatmulFastBundle("qs_nonexistent_fusion", .fast_lossless, .native));
     try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.naxOpBundle("qs_nonexistent_fusion", .fast_lossless, .native));
@@ -10566,7 +10582,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
         },
         .env = try qs.config.snapshot(),
     };
-    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Readback(f32).initWithHoldContext(discrete_dev, hc, 4));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Readback(f32, qs.llm.Step).initWithHoldContext(discrete_dev, hc, 4));
 
     // 2. UMA device succeeds, refuses unbound read(), honors stream_epoch fault & success.
     const uma_dev: qs.Device = .{
@@ -10580,7 +10596,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
         .env = try qs.config.snapshot(),
     };
     FakeRb.buf_released = 0;
-    var rb = try qs.Readback(u32).initWithHoldContext(uma_dev, hc, 4);
+    var rb = try qs.Readback(u32, qs.llm.Step).initWithHoldContext(uma_dev, hc, 4);
     try std.testing.expectError(qs.Error.UnsupportedOperation, rb.read());
 
     const words: [*]u32 = @ptrCast(@alignCast(&FakeRb.backing[0]));
@@ -20343,7 +20359,7 @@ test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and p
     try graph.replayWithMode(&live_enc, &.{ live_buf, live_inline }, .scheduled);
     live_enc.end();
 
-    if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         try std.testing.expectEqual(@as(usize, 1), Spy.batch_calls);
         try std.testing.expectEqual(@as(usize, 0), Spy.fallback_dispatches);
         try std.testing.expectEqual(@as(u32, 2), Spy.last_n_patches);

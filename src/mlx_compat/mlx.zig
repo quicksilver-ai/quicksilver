@@ -6407,7 +6407,7 @@ fn buildVerifyBindingsForCustomOp(
     outputs: []const *ArrayBox,
     reflected_write_inputs: u32,
     input_names: []const []const u8,
-    out: *[ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.VerifyBinding,
+    out: *[ext.types.MAX_METAL_BUFFERS]ext.verify_readonly.VerifyBinding,
 ) usize {
     var n: usize = 0;
     for (inputs, 0..) |ib, idx| {
@@ -6487,24 +6487,24 @@ fn encodeCustomOp(
                     }
                 }
             }
-        } else if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+        } else if (comptime ext.verify_readonly.VERIFY_READONLY_INPUTS) {
             for (inputs) |ib| ib.rootBox().ensureGpuResident();
             for (eff_outputs) |ob| ob.rootBox().ensureGpuResident();
             ext.device.Stream.flushResidencyForVerify(rs.ctx.queue.vt, rs.ctx.queue.raw);
             const vctx = try rs.enc.verifyFlushQueueForCustom();
             var reopened = false;
             errdefer if (!reopened) rs.enc.verifyReopenAfterCustom(vctx.queue_raw) catch {};
-            var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.VerifyBinding = undefined;
+            var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.verify_readonly.VerifyBinding = undefined;
             const n_vb = buildVerifyBindingsForCustomOp(inputs, eff_outputs, reflected_write_inputs, input_names, &vbinds);
             var before_hashes: [ext.types.MAX_METAL_BUFFERS]u64 = undefined;
-            try ext.custom_kernel.snapshotReadOnlyHashes(vctx.queue_raw, vbinds[0..n_vb], &before_hashes);
+            try ext.verify_readonly.snapshotReadOnlyHashes(vctx.queue_raw, vbinds[0..n_vb], &before_hashes);
             var iso_cb = try ext.encoder.CommandBuffer.beginIsolatedForVerify(rs.ctx.queue.vt, vctx.queue_raw, vctx.hold_ctx);
             defer iso_cb.release();
             var iso_enc = try iso_cb.beginCompute();
             try @call(.auto, body, .{ rs.ctx, &iso_enc, eff_outputs } ++ args);
             iso_enc.end();
             _ = try iso_cb.commitAndWait();
-            try ext.custom_kernel.checkReadOnlyHashes(vctx.queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
+            try ext.verify_readonly.checkReadOnlyHashes(vctx.queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
             try rs.enc.verifyReopenAfterCustom(vctx.queue_raw);
             reopened = true;
             return;
@@ -6545,7 +6545,7 @@ fn encodeCustomOp(
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
 
-    if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime ext.verify_readonly.VERIFY_READONLY_INPUTS) {
         if (st.isEagerOpenLocked()) {
             try st.flushEagerLocked();
         }
@@ -6559,10 +6559,10 @@ fn encodeCustomOp(
             _ = try fence_cb.commitAndWait();
         }
         const queue_raw = rt.ctx.queue.raw;
-        var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.VerifyBinding = undefined;
+        var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.verify_readonly.VerifyBinding = undefined;
         const n_vb = buildVerifyBindingsForCustomOp(inputs, eff_outputs, reflected_write_inputs, input_names, &vbinds);
         var before_hashes: [ext.types.MAX_METAL_BUFFERS]u64 = undefined;
-        try ext.custom_kernel.snapshotReadOnlyHashes(queue_raw, vbinds[0..n_vb], &before_hashes);
+        try ext.verify_readonly.snapshotReadOnlyHashes(queue_raw, vbinds[0..n_vb], &before_hashes);
         {
             var iso_cb = try ext.encoder.CommandBuffer.beginIsolatedForVerify(rt.ctx.queue.vt, queue_raw, rt.ctx.holdContext());
             defer iso_cb.release();
@@ -6571,7 +6571,7 @@ fn encodeCustomOp(
             iso_enc.end();
             _ = try iso_cb.commitAndWait();
         }
-        try ext.custom_kernel.checkReadOnlyHashes(queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
+        try ext.verify_readonly.checkReadOnlyHashes(queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
         return;
     }
 
@@ -7516,7 +7516,7 @@ pub const NativeGraph = struct {
                 .scheduled;
 
             const before = enc.dispatch_count;
-            if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+            if (comptime ext.verify_readonly.VERIFY_READONLY_INPUTS) {
                 for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
                 for (fresh_outs) |opt_fb| {
                     if (opt_fb) |fb| fb.rootBox().ensureGpuResident();
@@ -7723,7 +7723,7 @@ pub const NativeGraph = struct {
                 .scheduled
             else
                 .none;
-            if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+            if (comptime ext.verify_readonly.VERIFY_READONLY_INPUTS) {
                 for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
                 for (fresh_outs) |opt_fb| {
                     if (opt_fb) |fb| fb.rootBox().ensureGpuResident();

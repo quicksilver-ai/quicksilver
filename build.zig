@@ -313,15 +313,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const devmatch_mod = qdev_dep.module("devmatch");
     const qdev_mod = qdev_dep.module("quickdevice");
 
-    const op_contract_create: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("src/op_contract/root.zig"),
+    // `packages/groups/common` takes the same dependency, so every user has one `ParamsTag` type.
+    const op_contract_dep = b.dependency("op_contract", .{
         .target = opts.target,
         .optimize = opts.optimize,
-    };
-    const op_contract_mod = if (opts.export_modules)
-        b.addModule("op_contract", op_contract_create)
-    else
-        b.createModule(op_contract_create);
+    });
+    const op_contract_mod = op_contract_dep.module("op_contract");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("op_contract"), op_contract_mod) catch @panic("OOM");
+    }
 
     const qslifecycle_dep = b.dependency("qslifecycle", .{
         .target = opts.target,
@@ -387,7 +387,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .root_source_file = b.path("packages/groups/formats/msl.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+        .imports = &.{
+            .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+        },
     });
 
     const gen_units_dir = opts.kernel_units_gen.out_dir;
@@ -397,7 +400,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .root_source_file = b.path("packages/groups/elem/root.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+        .imports = &.{
+            .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+        },
     };
     const kg_elem_mod = if (opts.export_modules)
         b.addModule("quickgroup_elem", kg_elem_create)
@@ -411,7 +417,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .root_source_file = b.path("packages/groups/llm/root.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+        .imports = &.{
+            .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+        },
     };
     const kg_llm_mod = if (opts.export_modules)
         b.addModule("quickgroup_llm", kg_llm_create)
@@ -425,7 +434,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .root_source_file = b.path("packages/groups/ops/root.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+        .imports = &.{
+            .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+        },
     };
     const kg_ops_mod = if (opts.export_modules)
         b.addModule("quickgroup_ops", kg_ops_create)
@@ -439,7 +451,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .root_source_file = b.path("packages/groups/nax/root.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+        .imports = &.{
+            .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+        },
     };
     const kg_nax_mod = if (opts.export_modules)
         b.addModule("quickgroup_nax", kg_nax_create)
@@ -488,13 +503,19 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .root_source_file = fusion_msl_root_lp,
         .target = opts.target,
         .optimize = opts.optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+        .imports = &.{
+            .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+        },
     });
     const kg_fusion_standalone_msl_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/fusion/msl.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+        .imports = &.{
+            .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+        },
     });
     kg_fusion_standalone_msl_mod.addAnonymousImport("backends.tsv", .{
         .root_source_file = gen_units_dir.path(b, "backends/fusion.tsv"),
@@ -560,6 +581,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .optimize = .ReleaseFast,
         });
         const kg_hdr_host = kg_common_host_dep.module("quickgroup_common_header");
+        // Taken from the header module: a second `b.dependency` call can return another instance.
+        const op_contract_host = kg_hdr_host.import_table.get("op_contract").?;
         kg_hdr_host_opt = kg_hdr_host;
         const kg_smoke_host = kg_common_host_dep.module("quickgroup_common_smoke_msl");
         const metal_verify_host = kg_common_host_dep.module("metal_verify_record");
@@ -567,13 +590,19 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .root_source_file = b.path("packages/groups/formats/msl.zig"),
             .target = host,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+            .imports = &.{
+                .{ .name = "op_contract", .module = op_contract_host },
+                .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
+            },
         });
         const kg_elem_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/elem/root.zig"),
             .target = host,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+            .imports = &.{
+                .{ .name = "op_contract", .module = op_contract_host },
+                .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
+            },
         });
         kg_elem_host.addAnonymousImport("backends.tsv", .{
             .root_source_file = gen_units_dir.path(b, "backends/elem.tsv"),
@@ -582,7 +611,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .root_source_file = b.path("packages/groups/llm/root.zig"),
             .target = host,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+            .imports = &.{
+                .{ .name = "op_contract", .module = op_contract_host },
+                .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
+            },
         });
         kg_llm_host.addAnonymousImport("backends.tsv", .{
             .root_source_file = gen_units_dir.path(b, "backends/llm.tsv"),
@@ -591,7 +623,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .root_source_file = b.path("packages/groups/ops/root.zig"),
             .target = host,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+            .imports = &.{
+                .{ .name = "op_contract", .module = op_contract_host },
+                .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
+            },
         });
         kg_ops_host.addAnonymousImport("backends.tsv", .{
             .root_source_file = gen_units_dir.path(b, "backends/ops.tsv"),
@@ -600,7 +635,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .root_source_file = b.path("packages/groups/nax/root.zig"),
             .target = host,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+            .imports = &.{
+                .{ .name = "op_contract", .module = op_contract_host },
+                .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
+            },
         });
         kg_nax_host.addAnonymousImport("backends.tsv", .{
             .root_source_file = gen_units_dir.path(b, "backends/nax.tsv"),
@@ -609,13 +647,19 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .root_source_file = fusion_msl_root_lp,
             .target = host,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+            .imports = &.{
+                .{ .name = "op_contract", .module = op_contract_host },
+                .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
+            },
         });
         const kg_fusion_standalone_msl_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/fusion/msl.zig"),
             .target = host,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+            .imports = &.{
+                .{ .name = "op_contract", .module = op_contract_host },
+                .{ .name = "quickgroup_common_header", .module = kg_hdr_host },
+            },
         });
         kg_fusion_standalone_msl_host.addAnonymousImport("backends.tsv", .{
             .root_source_file = gen_units_dir.path(b, "backends/fusion.tsv"),
@@ -658,6 +702,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             },
         });
         qs_aot_modules = b.allocator.dupe(*std.Build.Module, &.{
+            op_contract_host,
             kg_hdr_host,
             kg_smoke_host,
             metal_verify_host,
@@ -1982,6 +2027,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
             .{ .name = "nax_graphs", .module = kg_nax_graphs_host_mod },
             .{ .name = "ops_graphs", .module = kg_ops_graphs_host_mod },
+            .{ .name = "quickgroup_ops", .module = core_host.quickgroup_ops },
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
@@ -3657,6 +3703,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common", .module = kg_common_host_mod },
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
+            .{ .name = "nax_graphs", .module = kg_nax_graphs_host_mod },
+            .{ .name = "ops_graphs", .module = kg_ops_graphs_host_mod },
             .{ .name = "nax_bf16_air_proofs", .module = kg_nax_bf16_air_proofs_mod },
             .{ .name = "nax_int8_air_proofs", .module = kg_nax_int8_air_proofs_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
