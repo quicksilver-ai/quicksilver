@@ -92,6 +92,7 @@ Add `//folder` for a package inside a larger repository. Add `@version` for one 
 | `qpk tree`, `qpk why <name>` | Show what is installed, and which package asked for it. |
 | `qpk scan`, `qpk licenses` | Look for suspicious code, and check the licenses. |
 | `qpk inspect <library>` | Lists the functions of a shared library, with their documentation. |
+| `qpk publish --check`, `qpk publish --apply` | Checks your own package, or publishes it as a [GitHub release](#packages-with-a-github-release). |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 
 Zig programs can read an installed project with the module `quickpack_lookup` ([src/lookup.zig](src/lookup.zig)). It only reads. `qsrv` uses it.
@@ -139,6 +140,16 @@ On another computer, run `qpk install --frozen`. It installs exactly what the lo
 - A package from `path:` is at the same relative place, with the same content.
 - Each build is approved on that computer.
 - The lock covers that kind of computer. If it does not, the error is `NoSectionForBackend`. On that computer, run `qpk lock`, then `qpk install`, and commit the new lock. The entries for other computers stay in it.
+
+### Packages with a GitHub release
+
+The author of a `github:` package can publish a version as a GitHub release, with `qpk publish --apply`. When you add such a package by its version, `qpk` uses the release:
+
+- It downloads the archive of the release instead of a clone, and checks its SHA-256. A dependency with a `files:` list still uses a clone.
+- If the release has a ready-built archive for your kind of computer, `qpk` does not build the package. To take the source archive instead, add `--from-source` to `qpk lock` or `qpk update`, and to every later `qpk install` of that lock. The lock does not remember this choice. If the option does not match the lock, `qpk install` can stop with `HashMismatch`.
+- The lock records the tag and the SHA-256 of the archive. `qpk install --frozen` stops with `RefMoved` if the tag moved or is gone, and with `HashMismatch` if the archive changed.
+
+`qpk publish --apply` needs the command `gh` and a clean working tree (`git status` shows nothing). Check out the default branch, and push your commit to it first. In a script, add `--yes`. The command makes a signed tag and pushes it. A published version cannot change, so raise the version to correct a mistake.
 
 ### Install for your user
 
@@ -206,6 +217,7 @@ Some packages of Quicksilver have a short name, for example `qsrv` in `qpk insta
 | `LegacyLockfile` | An older version of `qpk` wrote the lock. Run `qpk lock`, then `qpk install`. |
 | `ZigToolchainMissing`, `ZigVersionMismatch` | The package needs Zig 0.17.1 to build. Install exactly this version, as the message shows. |
 | `ForeignCommandExists` | `~/.local/bin` already has a command with this name that belongs to something else. The message names it. Remove or rename it. |
+| `GitHub API rate limit reached` | GitHub accepts no more requests from you for now. Set `GH_TOKEN` to a GitHub token, or try again later. |
 | `ManifestNotFound` | The current folder has no `quickpack.yaml`. Go to the main folder of your project, or run `qpk init`. |
 | `InvalidSpec` | `qpk` does not know this form, for example `backend:hip`. See [What you can add](#what-you-can-add). |
 | `spdx=MISSING` from `qpk licenses` | A package has no license. For your own project, add `license:` under `package:`. |
