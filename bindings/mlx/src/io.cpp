@@ -322,7 +322,7 @@ GGUFLoad load_gguf(const std::string& file, StreamOrDevice s) {
   std::unordered_map<std::string, array> arrays;
   size_t n = MLXC_FN(mlx_vector_string_size)(keys);
   for (size_t i = 0; i < n; ++i) {
-    const char* key = nullptr;
+    char* key = nullptr;
     MLXC_CALL(mlx_vector_string_get, &key, keys, i);
     bridge::OutArray out;
     MLXC_CALL(mlx_io_gguf_get_array, out.out(), gguf, key);
@@ -337,7 +337,7 @@ GGUFLoad load_gguf(const std::string& file, StreamOrDevice s) {
   }
   size_t mn = MLXC_FN(mlx_vector_string_size)(meta_keys);
   for (size_t i = 0; i < mn; ++i) {
-    const char* key = nullptr;
+    char* key = nullptr;
     MLXC_CALL(mlx_vector_string_get, &key, meta_keys, i);
     bool has = false;
     int rc = MLXC_FN(mlx_io_gguf_has_metadata_array)(&has, gguf, key);
@@ -382,7 +382,7 @@ GGUFLoad load_gguf(const std::string& file, StreamOrDevice s) {
       std::vector<std::string> vec;
       vec.reserve(vn);
       for (size_t j = 0; j < vn; ++j) {
-        const char* item = nullptr;
+        char* item = nullptr;
         MLXC_CALL(mlx_vector_string_get, &item, vstr, j);
         vec.emplace_back(item ? item : "");
       }
