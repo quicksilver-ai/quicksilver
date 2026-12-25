@@ -1,6 +1,6 @@
 # quickgroup-rdna-sampling
 
-This group holds one kernel for AMD GPUs, written in assembly. It picks the 512 most likely tokens from the output of a model.
+This group holds one kernel for AMD GPUs, written in assembly. It picks the 512 most likely tokens from the output of a model (exact top-512, ties broken by ascending token ID).
 
 ## When to use it
 
@@ -10,7 +10,12 @@ The group has no public Zig module. Only the tests and the test program in this 
 
 ## The kernel
 
-`k_qsa_samp_topk` is in [kernels/gfx1151/](kernels/gfx1151/), for the chip `gfx1151` (Strix Halo). The file is an unchanged copy from the project ROCm/plasm. [PROVENANCE.tsv](PROVENANCE.tsv) names its exact version.
+`k_qsa_samp_topk` has two chip targets:
+
+- [kernels/gfx1151/](kernels/gfx1151/) for `gfx1151` (Strix Halo): an unchanged copy from the project ROCm/plasm.
+- [kernels/gfx1201/](kernels/gfx1201/) for `gfx1201` (RDNA 4): a local translation derived from the `gfx1151` assembly (not an upstream file).
+
+[PROVENANCE.tsv](PROVENANCE.tsv) records the exact upstream version and local checksums, and marks `gfx1201` as not verified on hardware.
 
 For each row of scores it writes 512 token numbers and their scores, in the order of the token numbers.
 
@@ -18,7 +23,7 @@ For each row of scores it writes 512 token numbers and their scores, in the orde
 
 ## Run it on AMD
 
-You need a computer with a `gfx1151` GPU, the ROCm runtime, and the LLVM version that the repository names. `scripts/run-rdna-hsa-parity.sh` compares the kernel with its CPU version. The script needs hashes that CI prints. Open "Check commands" in [KERNEL-GROUPS.md](../../../docs/KERNEL-GROUPS.md#checks), row "AMD HSA parity", to see how to get them.
+The hardware parity flow currently covers `gfx1151` only. You need a computer with a `gfx1151` GPU, the ROCm runtime, and the LLVM version that the repository names. `scripts/run-rdna-hsa-parity.sh` compares the kernel with its CPU version. The script needs hashes that CI prints. Open "Check commands" in [KERNEL-GROUPS.md](../../../docs/KERNEL-GROUPS.md#checks), row "AMD HSA parity", to see how to get them.
 
 ## Limits
 
