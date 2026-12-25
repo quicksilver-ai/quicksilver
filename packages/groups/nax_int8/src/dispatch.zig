@@ -354,12 +354,9 @@ fn graphForId(comptime graph_id: GraphId) fusion.tree.Graph {
 }
 
 comptime {
-    @setEvalBranchQuota(100_000);
+    @setEvalBranchQuota(200_000);
     if (SUPPORTED_COMPOSITIONS.len != 7) {
         @compileError("SUPPORTED_COMPOSITIONS must cover all 7 composable nax_int8 graphs");
-    }
-    if (graphs.DEVICE_SMOKE_GRAPHS.len != SUPPORTED_COMPOSITIONS.len) {
-        @compileError("SUPPORTED_COMPOSITIONS drifted from nax_int8/src/graphs.zig DEVICE_SMOKE_GRAPHS count");
     }
     for (SUPPORTED_COMPOSITIONS, 0..) |entry, idx| {
         if (@intFromEnum(entry.graph_id) != idx) {
@@ -375,14 +372,50 @@ comptime {
             @compileError("nax_int8 graph k_quantum drifted from tile FG");
         }
     }
+    // Every graph in `nax_int8/graphs.zig` carries `KernelGroup.nax_int8` (#520 MM-1), and every
+    // composable `nax_int8_*` entry (all 5) must be covered in `SUPPORTED_COMPOSITIONS`.
+    var nax_int8_smoke_count: usize = 0;
+    for (graphs.DEVICE_SMOKE_GRAPHS) |smoke_entry| {
+        if (smoke_entry.group != .nax_int8) {
+            @compileError("every graph in nax_int8/graphs.zig must carry KernelGroup.nax_int8");
+        }
+        switch (smoke_entry.graph) {
+            .single => |root_node| {
+                const entry_id = root_node.matmul.id;
+                if (!std.mem.startsWith(u8, entry_id, "nax_int8_")) continue;
+                nax_int8_smoke_count += 1;
+                const want_sym = "qs_fus__" ++ entry_id;
+                var found = false;
+                for (SUPPORTED_COMPOSITIONS) |sel| {
+                    if (std.mem.eql(u8, sel.kernel_symbol, want_sym)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    @compileError("missing composable nax_int8 graph in SUPPORTED_COMPOSITIONS: " ++ entry_id);
+                }
+            },
+            else => {},
+        }
+    }
+    if (nax_int8_smoke_count != 5) {
+        @compileError("expected 5 composable nax_int8_* graphs in DEVICE_SMOKE_GRAPHS");
+    }
+    // Verify HostParamsType ABI layouts for all 7 graphs.
     for (std.enums.values(GraphId)) |gid| {
+        const sel = SUPPORTED_COMPOSITIONS[@intFromEnum(gid)];
         const P = fusion.params.HostParamsType(graphForId(gid).single);
-        if (@sizeOf(P) != 12 or
-            @offsetOf(P, "m_dim") != 0 or
-            @offsetOf(P, "n_dim") != 4 or
-            @offsetOf(P, "k_dim") != 8)
-        {
-            @compileError("nax_int8 GEMM/GEMV HostParamsType ABI layout drifted from (m_dim, n_dim, k_dim)");
+        switch (sel.core_kind) {
+            .dense_gemm, .decode_gemv => {
+                if (@sizeOf(P) != 12 or
+                    @offsetOf(P, "m_dim") != 0 or
+                    @offsetOf(P, "n_dim") != 4 or
+                    @offsetOf(P, "k_dim") != 8)
+                {
+                    @compileError("nax_int8 GEMM/GEMV HostParamsType ABI layout drifted from (m_dim, n_dim, k_dim)");
+                }
+            },
         }
     }
 }
@@ -663,13 +696,12 @@ fn naxInt8Dims(
     const x_elems = try op_contract.checkedMulU64(m64, k64);
     const y_elems = try op_contract.checkedMulU64(m64, n64);
 
-    if ((k % 256) != 0) return error.InvalidShape;
-    const nb: u32 = k / 256;
-
     var xs_elems: u64 = 0;
     switch (scalars.activation_kind) {
         .int8_b256f => {
             if (xf.dtype != .int8) return error.InvalidDType;
+            if ((k % 256) != 0) return error.InvalidShape;
+            const nb: u32 = k / 256;
             const xsf = facts.get(.x_scales) orelse return error.InvalidShape;
             if (xsf.dtype != .float32) return error.InvalidDType;
             if (xsf.ndim != 2) return error.InvalidShape;
@@ -683,6 +715,7 @@ fn naxInt8Dims(
         .bf16 => {
             if (xf.dtype != .bfloat16) return error.InvalidDType;
             if (facts.get(.x_scales) != null) return error.InvalidShape;
+            if ((k % 256) != 0) return error.InvalidShape;
         },
     }
 
@@ -692,10 +725,12 @@ fn naxInt8Dims(
 
     switch (scalars.weight_format) {
         .b256f, .w8a16_b256f => {
+            if ((k % 256) != 0) return error.InvalidShape;
             if (facts.get(.w2) != null) return error.InvalidShape;
             const w1f = facts.get(.w1) orelse return error.InvalidShape;
             if (w0f.dtype != .int8 or w1f.dtype != .float32) return error.InvalidDType;
             if (w0f.ndim != 2 or w1f.ndim != 2) return error.InvalidShape;
+            const nb: u32 = k / 256;
             if (try op_contract.checkedPosDimU32(w0f.shape[0]) != n or
                 try op_contract.checkedPosDimU32(w0f.shape[1]) != k)
             {
@@ -710,10 +745,12 @@ fn naxInt8Dims(
             w1_elems = try op_contract.checkedMulU64(nb, n64);
         },
         .hint4l_g16_h256 => {
+            if ((k % 256) != 0) return error.InvalidShape;
             const w1f = facts.get(.w1) orelse return error.InvalidShape;
             const w2f = facts.get(.w2) orelse return error.InvalidShape;
             if (w1f.dtype != .uint64 or w2f.dtype != .float32) return error.InvalidDType;
             if (w1f.ndim != 2 or w2f.ndim != 2) return error.InvalidShape;
+            const nb: u32 = k / 256;
             w0_elems = try validatePackedByteMatrix(w0f, n64, k64 / 2);
             if (try op_contract.checkedPosDimU32(w1f.shape[0]) != n or
                 try op_contract.checkedPosDimU32(w1f.shape[1]) != nb)
@@ -795,7 +832,7 @@ const SHARED_CONTRACT_ARGS: std.enums.EnumArray(NaxInt8Arg, op_contract.ArgContr
         .role = .buffer_ro,
         .required = true,
         .rank = op_contract.Rank.range(1, 2),
-        .dtypes = op_contract.DTypeSet.fromSlice(&.{ .int8, .uint8 }),
+        .dtypes = op_contract.DTypeSet.fromSlice(&.{ .int8, .uint8, .uint32 }),
         .dtype_as = null,
         .layout = .init(.{ .metal = .row_contiguous }),
         .extent = .exact,
@@ -804,8 +841,8 @@ const SHARED_CONTRACT_ARGS: std.enums.EnumArray(NaxInt8Arg, op_contract.ArgContr
     .w1 = .{
         .role = .buffer_ro,
         .required = false,
-        .rank = op_contract.Rank.exact(2),
-        .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float32, .uint64 }),
+        .rank = op_contract.Rank.range(1, 2),
+        .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float32, .uint8, .uint32, .uint64 }),
         .dtype_as = null,
         .layout = .init(.{ .metal = .row_contiguous }),
         .extent = .exact,
@@ -1309,7 +1346,7 @@ test "nax_int8 dispatch: selectGraph and selectGemvGraph cover all 7 Step.linear
     }
 }
 
-test "nax_int8 dispatch: planDispatch, planGemvDispatch, validatePsoOccupancy, and op_contract" {
+test "nax_int8 dispatch: planDispatch and planGemvDispatch grid math and refusals" {
     const p_dense = try planDispatch(.b256f, .none, 64, 256, 256);
     try std.testing.expectEqual([3]u32{ 2, 1, 1 }, p_dense.grid);
     try std.testing.expectEqual([3]u32{ 256, 1, 1 }, p_dense.tg);
@@ -1321,51 +1358,181 @@ test "nax_int8 dispatch: planDispatch, planGemvDispatch, validatePsoOccupancy, a
     try std.testing.expectError(error.InvalidShape, planDispatch(.b256f, .none, 0, 128, 256));
     try std.testing.expectError(error.InvalidShape, planDispatch(.b256f, .none, 64, 128, 128));
     try std.testing.expectError(error.InvalidShape, planGemvDispatch(.hint4l_g16_h256, .m1, .none, 1, 64, 128));
+}
 
+test "nax_int8 dispatch: validatePsoOccupancy positive and negative boundary cases" {
+    try validatePsoOccupancy(.{
+        .max_total_threads_per_threadgroup = 128,
+        .thread_execution_width = 32,
+        .static_tg_memory_bytes = 16384,
+    }, OCCUPANCY_CONTRACT_NSG4);
+    try validatePsoOccupancy(.{
+        .max_total_threads_per_threadgroup = 256,
+        .thread_execution_width = 32,
+        .static_tg_memory_bytes = 16384,
+    }, OCCUPANCY_CONTRACT_NSG8);
     try validatePsoOccupancy(.{
         .max_total_threads_per_threadgroup = 1024,
         .thread_execution_width = 32,
         .static_tg_memory_bytes = 14336,
     }, OCCUPANCY_CONTRACT_NSG4);
+
     try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{
-        .max_total_threads_per_threadgroup = 1024,
+        .max_total_threads_per_threadgroup = 127,
         .thread_execution_width = 32,
-        .static_tg_memory_bytes = null,
+        .static_tg_memory_bytes = 14336,
     }, OCCUPANCY_CONTRACT_NSG4));
+    try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{
+        .max_total_threads_per_threadgroup = 255,
+        .thread_execution_width = 32,
+        .static_tg_memory_bytes = 6144,
+    }, OCCUPANCY_CONTRACT_NSG8));
     try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(.{
         .max_total_threads_per_threadgroup = 1024,
         .thread_execution_width = 32,
         .static_tg_memory_bytes = 16385,
     }, OCCUPANCY_CONTRACT_NSG4));
+    try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{
+        .max_total_threads_per_threadgroup = 1024,
+        .thread_execution_width = 0,
+        .static_tg_memory_bytes = 1024,
+    }, OCCUPANCY_CONTRACT_NSG4));
+    try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{
+        .max_total_threads_per_threadgroup = 1024,
+        .thread_execution_width = 64,
+        .static_tg_memory_bytes = 1024,
+    }, OCCUPANCY_CONTRACT_NSG4));
+    // Fail-closed on unavailable static_tg_memory_bytes (`null`, e.g., ABI v2 plugin boundary).
+    try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{
+        .max_total_threads_per_threadgroup = 1024,
+        .thread_execution_width = 32,
+        .static_tg_memory_bytes = null,
+    }, OCCUPANCY_CONTRACT_NSG4));
+    try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{
+        .max_total_threads_per_threadgroup = 1024,
+        .thread_execution_width = 32,
+        .static_tg_memory_bytes = null,
+    }, OCCUPANCY_CONTRACT_NSG8));
+    {
+        // Synthetic qs.Pipeline without static_tg_memory_bytes (mirroring ABI v2 plugin) must fail closed.
+        const dummy_vt: qs.backend.VTable = undefined;
+        const plugin_pso: qs.Pipeline = .{
+            .vt = &dummy_vt,
+            .raw = @ptrFromInt(0x1000),
+            .max_tg_threads = 1024,
+            .simd_width = 32,
+            .static_tg_memory_bytes = null,
+            .math_mode = .precise,
+        };
+        const m = psoMetrics(plugin_pso);
+        try std.testing.expectEqual(@as(?u32, null), m.static_tg_memory_bytes);
+        try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(m, OCCUPANCY_CONTRACT_NSG4));
+    }
 
-    const x_t = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, null, &.{ 16, 256 }, .int8);
-    const xs_t = try qs.Tensor.initContiguous(@ptrFromInt(0x2000), 0, null, &.{ 1, 16 }, .float32);
-    const wp_t = try qs.Tensor.initContiguous(@ptrFromInt(0x3000), 0, null, &.{ 64, 128 }, .uint8);
-    const wm_t = try qs.Tensor.initContiguous(@ptrFromInt(0x4000), 0, null, &.{ 64, 1 }, .uint64);
-    const ws_t = try qs.Tensor.initContiguous(@ptrFromInt(0x5000), 0, null, &.{ 1, 64 }, .float32);
-    const res_t = try qs.Tensor.initContiguous(@ptrFromInt(0x6000), 0, null, &.{ 16, 64 }, .bfloat16);
-    const y_t = try qs.Tensor.initContiguous(@ptrFromInt(0x7000), 0, null, &.{ 16, 64 }, .bfloat16);
+    try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{
+        .max_total_threads_per_threadgroup = 1024,
+        .thread_execution_width = 32,
+        .static_tg_memory_bytes = 0,
+    }, .{
+        .required_tg_threads = 0,
+        .required_simdgroups = 4,
+        .max_static_tg_sram_bytes = 16384,
+    }));
+}
 
-    const facts: op_contract.Facts(NaxInt8Arg) = .init(.{
-        .x_main = x_t.facts(),
+test "nax_int8 dispatch: op_contract validates dense and GEMV shapes, dtypes, aliasing, and ticket scope" {
+    // 1. Dense HINT4L_G16 + Residual
+    const xq_t = try qs.Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{ 37, 512 }, .int8);
+    const xs_t = try qs.Tensor.initContiguous(@ptrFromInt(0x20000), 0, null, &.{ 2, 37 }, .float32);
+    const wp_t = try qs.Tensor.initContiguous(@ptrFromInt(0x30000), 0, null, &.{ 71, 256 }, .uint8);
+    const ms_t = try qs.Tensor.initContiguous(@ptrFromInt(0x40000), 0, null, &.{ 71, 2 }, .uint64);
+    const ws_t = try qs.Tensor.initContiguous(@ptrFromInt(0x50000), 0, null, &.{ 2, 71 }, .float32);
+    const res_t = try qs.Tensor.initContiguous(@ptrFromInt(0x60000), 0, null, &.{ 37, 71 }, .bfloat16);
+    const y_t = try qs.Tensor.initContiguous(@ptrFromInt(0x70000), 0, null, &.{ 37, 71 }, .bfloat16);
+
+    const ok_facts: op_contract.Facts(NaxInt8Arg) = .init(.{
+        .x_main = xq_t.facts(),
         .x_scales = xs_t.facts(),
         .w0 = wp_t.facts(),
-        .w1 = wm_t.facts(),
+        .w1 = ms_t.facts(),
         .w2 = ws_t.facts(),
         .epilogue_buf = res_t.facts(),
         .y_out = y_t.facts(),
     });
-    const c = comptime graphContract(.gemm_hint4l_g16_residual_bf16);
-    const v = try op_contract.validate(&c, .metal, &facts, .{
+    const h4_res_contract = comptime graphContract(.gemm_hint4l_g16_residual_bf16);
+    const v = try op_contract.validate(&h4_res_contract, .metal, &ok_facts, .{
         .core_kind = .dense_gemm,
         .activation_kind = .int8_b256f,
         .weight_format = .hint4l_g16_h256,
         .epilogue = .residual_add,
     });
-    try std.testing.expectEqual(@as(u32, 16), v.dims.m);
+    try std.testing.expectEqual(@as(u32, 37), v.dims.m);
+    try std.testing.expectEqual(@as(u32, 71), v.dims.n);
+    try std.testing.expectEqual(@as(u32, 512), v.dims.k);
     try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_int8_gemm_hint4l_g16_residual_bf16_metal_fn));
     try std.testing.expectError(
         error.UnvalidatedDispatch,
         op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_gemm_i8_b256f_bf16_metal_fn)),
     );
+
+    // Refuses non-contiguous input and aliased residual/y_out
+    var bad_x = xq_t;
+    bad_x.strides[0] = 1024;
+    const strided_facts: op_contract.Facts(NaxInt8Arg) = .init(.{
+        .x_main = bad_x.facts(),
+        .x_scales = xs_t.facts(),
+        .w0 = wp_t.facts(),
+        .w1 = ms_t.facts(),
+        .w2 = ws_t.facts(),
+        .epilogue_buf = res_t.facts(),
+        .y_out = y_t.facts(),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&h4_res_contract, .metal, &strided_facts, .{
+        .core_kind = .dense_gemm,
+        .activation_kind = .int8_b256f,
+        .weight_format = .hint4l_g16_h256,
+        .epilogue = .residual_add,
+    }));
+
+    const aliased_facts: op_contract.Facts(NaxInt8Arg) = .init(.{
+        .x_main = xq_t.facts(),
+        .x_scales = xs_t.facts(),
+        .w0 = wp_t.facts(),
+        .w1 = ms_t.facts(),
+        .w2 = ws_t.facts(),
+        .epilogue_buf = y_t.facts(),
+        .y_out = y_t.facts(),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&h4_res_contract, .metal, &aliased_facts, .{
+        .core_kind = .dense_gemm,
+        .activation_kind = .int8_b256f,
+        .weight_format = .hint4l_g16_h256,
+        .epilogue = .residual_add,
+    }));
+
+    // 2. Wave-31B GEMV M=1 HINT4L_G16 contract
+    const gx_t = try qs.Tensor.initContiguous(@ptrFromInt(0x210000), 0, null, &.{ 1, 512 }, .bfloat16);
+    const gy_t = try qs.Tensor.initContiguous(@ptrFromInt(0x240000), 0, null, &.{ 1, 71 }, .bfloat16);
+    const gemv_facts: op_contract.Facts(NaxInt8Arg) = .init(.{
+        .x_main = gx_t.facts(),
+        .x_scales = null,
+        .w0 = wp_t.facts(),
+        .w1 = ms_t.facts(),
+        .w2 = ws_t.facts(),
+        .epilogue_buf = null,
+        .y_out = gy_t.facts(),
+    });
+    const gemv_c = comptime graphContract(.gemv_hint4l_g16_m1_bf16);
+    const gv = try op_contract.validate(&gemv_c, .metal, &gemv_facts, .{
+        .core_kind = .decode_gemv,
+        .activation_kind = .bf16,
+        .weight_format = .hint4l_g16_h256,
+        .epilogue = .none,
+    });
+    try std.testing.expectEqual(@as(u32, 1), gv.dims.m);
+    try std.testing.expectEqual(@as(u32, 71), gv.dims.n);
+    try std.testing.expectEqual(@as(u32, 512), gv.dims.k);
+    try op_contract.checkBind(gv.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_fn));
+
+    _ = .{ &compileAndValidatePipeline, &encode, &encodeGemv };
 }

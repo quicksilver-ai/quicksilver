@@ -121,6 +121,38 @@ test "quickgroup-nax-bf16: matrix counts and Metal-only validation" {
     try std.testing.expectEqual(EXPECTED_AOT_GRAPH_COUNT, aot_nax_bf16);
 }
 
+test "quickgroup-nax-bf16: ABI layout, codegen Binding::Tile traits, and identity k_fold" {
+    const nt_root = graph_gemm_nt_residual_bf16.single;
+    const nt_abi = comptime fusion.params.deriveRootAbiLayout(nt_root, .metal);
+
+    try std.testing.expectEqual(@as(usize, 12), nt_abi.params_size);
+    try std.testing.expectEqual(@as(usize, 4), nt_abi.buffers.len);
+    try std.testing.expectEqualStrings("x_in", nt_abi.buffers[0].name);
+    try std.testing.expectEqual(@as(u8, 0), nt_abi.buffers[0].index);
+    try std.testing.expectEqualStrings("w_in", nt_abi.buffers[1].name);
+    try std.testing.expectEqual(@as(u8, 1), nt_abi.buffers[1].index);
+    try std.testing.expectEqualStrings("residual", nt_abi.buffers[2].name);
+    try std.testing.expectEqual(@as(u8, 2), nt_abi.buffers[2].index);
+    try std.testing.expectEqualStrings("y_out", nt_abi.buffers[3].name);
+    try std.testing.expectEqual(@as(u8, 3), nt_abi.buffers[3].index);
+    try std.testing.expectEqual(@as(u8, 4), nt_abi.params_buffer_index);
+
+    const nt_hdr = try fusion.codegen.emitRootHeaderBody(std.testing.allocator, nt_root, nt_abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(nt_hdr);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "QS_STATIC_CONSTEXPR bool TRANSPOSE_B = true;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "QS_STATIC_CONSTEXPR bool ALIGN_M = false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "QS_STATIC_CONSTEXPR bool ALIGN_N = false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "QS_STATIC_CONSTEXPR bool ALIGN_K = false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "QS_STATIC_CONSTEXPR qs_u32 BM = 64u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "QS_STATIC_CONSTEXPR qs_u32 BN = 64u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "QS_STATIC_CONSTEXPR qs_u32 FG = 32u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "QS_STATIC_CONSTEXPR qs_u32 NSG = 4u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "QS_STATIC_CONSTEXPR qs_u32 WM = 2u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "QS_STATIC_CONSTEXPR qs_u32 WN = 2u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "KS_IN_TG") == null);
+    try std.testing.expect(std.mem.indexOf(u8, nt_hdr, "::QsIdentityHook") != null);
+}
+
 test "quickgroup-nax-bf16: launchGeometry and embedded kernel hygiene" {
     const nt_tile = graph_gemm_nt_residual_bf16.single.matmul.tile_config;
 

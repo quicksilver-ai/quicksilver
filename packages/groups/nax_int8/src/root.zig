@@ -110,6 +110,156 @@ test "quickgroup-nax-int8: all 7 Step.linear NAX INT8 graphs bind .act source_lo
     }
 }
 
+test "quickgroup-nax-int8: MatmulCore tile_config validation and NAX HostParams layout" {
+    const contract = fusion.contract;
+    const tree = fusion.tree;
+
+    // Valid NAX MatmulCore graph passes validation on Metal and refuses unsupported CUDA.
+    switch (tree.validateGraph(graphs.graph_nax_gemm_i8_b256f_bf16, .fast_lossless, .metal)) {
+        .ok => |s| {
+            try std.testing.expectEqual(@as(u8, 1), s.stage_count);
+            try std.testing.expect(s.available_backends.metal);
+            try std.testing.expect(!s.available_backends.cuda);
+        },
+        .err => return error.UnexpectedValidationFailure,
+    }
+    switch (tree.checkBackendAvailability(graphs.graph_nax_gemm_i8_b256f_bf16, .cuda)) {
+        .missing => {},
+        .ok => return error.ExpectedMetalOnlyAvailabilityFailure,
+    }
+
+    // Invalid tile_config checks (every guard in MatmulTileConfig.isValid refused by Rule 2).
+    const bad_tiles = [_]contract.MatmulTileConfig{
+        .{ .bm = 0, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 0, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 128, .fg = 0, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 0, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 0, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 0, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 5, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 30, .bn = 30, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 256, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 128, .bf16_layout = null },
+        .{ .bm = 32, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 4, .mode2_pipe = false, .paired_n = true, .split_k = 1, .swz = 0, .comptime_n = 128, .comptime_k = 2048, .bf16_layout = null },
+        .{ .bm = 64, .bn = 64, .fg = 32, .nsg = 4, .sg_b = 1, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 0, .wn = 4 } },
+        .{ .bm = 64, .bn = 64, .fg = 32, .nsg = 4, .sg_b = 1, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 4, .wn = 0 } },
+        .{ .bm = 64, .bn = 64, .fg = 32, .nsg = 4, .sg_b = 1, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 2, .wn = 1 } },
+        .{ .bm = 30, .bn = 64, .fg = 32, .nsg = 4, .sg_b = 1, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 4, .wn = 1 } },
+        .{ .bm = 64, .bn = 30, .fg = 32, .nsg = 4, .sg_b = 1, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 1, .wn = 4 } },
+    };
+    for (bad_tiles) |tc| {
+        try std.testing.expect(!tc.isValid());
+        var bad_tile = graphs.graph_nax_gemm_i8_b256f_bf16;
+        bad_tile.single.matmul.tile_config = tc;
+        switch (tree.validateGraph(bad_tile, .fast_lossless, .metal)) {
+            .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+            .ok => return error.ExpectedInvalidTileConfigRefusal,
+        }
+    }
+
+    // Single-owner guarantee: INT8 MatmulCore graphs must emit ZERO BF16-only Tile traits.
+    const i8_root = graphs.graph_nax_gemm_i8_b256f_bf16.single;
+    const i8_abi = comptime fusion.params.deriveRootAbiLayout(i8_root, .metal);
+    const i8_hdr = try fusion.codegen.emitRootHeaderBody(std.testing.allocator, i8_root, i8_abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(i8_hdr);
+    try std.testing.expect(std.mem.indexOf(u8, i8_hdr, "TRANSPOSE_B") == null);
+    try std.testing.expect(std.mem.indexOf(u8, i8_hdr, "ALIGN_M") == null);
+    try std.testing.expect(std.mem.indexOf(u8, i8_hdr, "WM =") == null);
+    try std.testing.expect(std.mem.indexOf(u8, i8_hdr, "WN =") == null);
+    try std.testing.expect(std.mem.indexOf(u8, i8_hdr, "KS_IN_TG") == null);
+
+    // NAX HostParams layouts match C++ static_assert ABI expectations.
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8B256fBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxW8a16B256fBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmHint4lG16Bf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmHint4lG16ResidualBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmB256fBiasBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemvParams));
+}
+
+test "quickgroup-nax-int8: .tile_2d .act source_loader and MatmulCore weight_value_type" {
+    const contract = fusion.contract;
+    const tree = fusion.tree;
+
+    // 1. .act slot accepts role=.source_loader (in_arity == 0) only on .tile_2d slots,
+    //    and refuses source_loader with in_arity != 0.
+    const act_loader = tree.KernelNode.init(
+        "test_i8_act_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.contract.supported_tiles,
+            .type_pairs = &.{.{ .in = .{ .dtype = .int8 }, .out = .{ .dtype = .int8 } }},
+            .width_ratio = .{ .in_width = 1, .out_width = 1 },
+            .output_transform = .none,
+            .operands = &.{},
+            .needs_context = contract.ContextMask.empty,
+            .load_schedule = .default,
+            .block_m = 16,
+            .block_k = 32,
+            .cpp_symbol = "TestI8ActLoader",
+            .cpp_header = "nax_int8/nax_int8_matmul_core.qkh.hpp",
+        },
+        graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.cpu_ref,
+        graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.impls,
+        null,
+        null,
+    );
+    var act_slot = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.slot_contracts.act;
+    act_slot.accepted_granularity = .tile_2d;
+    act_slot.accepted_tiles = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.contract.supported_tiles;
+    act_slot.accepted_type_pairs = &.{.{ .in = .{ .dtype = .int8 }, .out = .{ .dtype = .int8 } }};
+    try std.testing.expect(tree.validateEdge("nax_act", .act, act_slot, &act_loader, .fast_lossless) == null);
+
+    var bad_act_loader = act_loader;
+    bad_act_loader.contract.in_arity = 1;
+    try std.testing.expectEqual(
+        tree.RuleId.rule1_role_and_arity,
+        (tree.validateEdge("nax_act_bad", .act, act_slot, &bad_act_loader, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+
+    // 2. MatmulCore weight_value_type governs mixed-precision W8A16 compatibility.
+    const i8_vt: contract.ValueType = .{ .dtype = .int8 };
+    const bf16_vt: contract.ValueType = .{ .dtype = .bfloat16 };
+    const f32_vt: contract.ValueType = .{ .dtype = .float32 };
+
+    try std.testing.expect(graphs.graph_nax_w8a16_b256f_bf16.single.matmul.weight_value_type != null);
+    try std.testing.expect(graphs.graph_nax_w8a16_b256f_bf16.single.matmul.weight_value_type.?.eql(i8_vt));
+    switch (tree.validateGraph(graphs.graph_nax_w8a16_b256f_bf16, .fast_lossless, .metal)) {
+        .ok => {},
+        .err => return error.UnexpectedValidationFailure,
+    }
+
+    {
+        var g = graphs.graph_nax_w8a16_b256f_bf16;
+        g.single.matmul.weight_value_type = null;
+        switch (tree.validateGraph(g, .fast_lossless, .metal)) {
+            .err => |f| {
+                try std.testing.expectEqual(tree.RuleId.rule3_type_pair_width_transform, f.rule);
+                try std.testing.expectEqual(contract.SlotKind.weight, f.slot);
+            },
+            .ok => return error.ExpectedFailure,
+        }
+    }
+
+    {
+        var w_bf16 = graphs.node_w8a16_int8_weight_loader;
+        w_bf16.contract.type_pairs = &.{.{ .in = bf16_vt, .out = f32_vt }};
+        var g = graphs.graph_nax_w8a16_b256f_bf16;
+        g.single.matmul.slot_contracts.weight.accepted_type_pairs = &.{.{ .in = bf16_vt, .out = f32_vt }};
+        g.single.matmul.slots.weight = &w_bf16;
+        switch (tree.validateGraph(g, .fast_lossless, .metal)) {
+            .err => |f| {
+                try std.testing.expectEqual(tree.RuleId.rule3_type_pair_width_transform, f.rule);
+                try std.testing.expectEqual(contract.SlotKind.weight, f.slot);
+            },
+            .ok => return error.ExpectedFailure,
+        }
+    }
+}
+
 test {
     _ = graphs;
     _ = dispatch;

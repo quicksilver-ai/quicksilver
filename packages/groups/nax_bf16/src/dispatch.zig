@@ -293,35 +293,41 @@ pub fn selectGraph(
 }
 
 fn ceilDivPos(a: u32, b: u32) u32 {
-    std.debug.assert(a > 0 and b > 0);
-    return 1 + ((a - 1) / b);
+    return ((a - 1) / b) + 1;
 }
 
-/// Live Metal PSO occupancy-floor gate.
+/// Explicit Metal PSO occupancy-floor gate.
+/// Refuses pipelines that cannot sustain the required threadgroup size, violate SIMD
+/// width alignment/count, fail to report static threadgroup memory length (`null`),
+/// or exceed the static threadgroup SRAM ceiling.
 pub fn validatePsoOccupancy(metrics: PsoMetrics, contract: OccupancyContract) OccupancyError!void {
-    if (metrics.thread_execution_width != SIMD_WIDTH) {
+    if (contract.required_tg_threads == 0 or contract.required_simdgroups == 0) {
+        return error.OccupancyFloorFailed;
+    }
+    if (metrics.thread_execution_width == 0) {
+        return error.OccupancyFloorFailed;
+    }
+    if ((contract.required_tg_threads % metrics.thread_execution_width) != 0) {
+        return error.OccupancyFloorFailed;
+    }
+    if ((contract.required_tg_threads / metrics.thread_execution_width) != contract.required_simdgroups) {
         return error.OccupancyFloorFailed;
     }
     if (metrics.max_total_threads_per_threadgroup < contract.required_tg_threads) {
         return error.OccupancyFloorFailed;
     }
-    const max_simdgroups = metrics.max_total_threads_per_threadgroup / metrics.thread_execution_width;
-    if (max_simdgroups < contract.required_simdgroups) {
-        return error.OccupancyFloorFailed;
-    }
-    const static_tg_bytes = metrics.static_tg_memory_bytes orelse {
-        return error.StaticTgMemoryUnknown;
-    };
+    const static_tg_bytes = metrics.static_tg_memory_bytes orelse return error.StaticTgMemoryUnknown;
     if (static_tg_bytes > contract.max_static_tg_sram_bytes) {
         return error.ThreadgroupSramExceeded;
     }
 }
 
+/// Extract live occupancy metrics from a compiled `qs.Pipeline`.
 pub fn psoMetrics(pso: qs.Pipeline) PsoMetrics {
     return .{
-        .max_total_threads_per_threadgroup = pso.max_tg_threads,
-        .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = pso.static_tg_memory_bytes,
+        .max_total_threads_per_threadgroup = pso.maxTotalThreadsPerThreadgroup(),
+        .thread_execution_width = pso.threadExecutionWidth(),
+        .static_tg_memory_bytes = pso.staticThreadgroupMemoryLength(),
     };
 }
 
@@ -560,8 +566,8 @@ const SHARED_CONTRACT_ARGS: std.enums.EnumArray(NaxBf16Arg, op_contract.ArgContr
     .w0 = .{
         .role = .buffer_ro,
         .required = true,
-        .rank = op_contract.Rank.exact(2),
-        .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .uint32 }),
+        .rank = op_contract.Rank.range(1, 2),
+        .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .uint32, .uint8 }),
         .dtype_as = null,
         .layout = .init(.{ .metal = .row_contiguous }),
         .extent = .exact,
@@ -570,8 +576,8 @@ const SHARED_CONTRACT_ARGS: std.enums.EnumArray(NaxBf16Arg, op_contract.ArgContr
     .w1 = .{
         .role = .buffer_ro,
         .required = false,
-        .rank = op_contract.Rank.exact(2),
-        .dtypes = op_contract.DTypeSet.only(.bfloat16),
+        .rank = op_contract.Rank.range(1, 2),
+        .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32, .uint8 }),
         .dtype_as = null,
         .layout = .init(.{ .metal = .row_contiguous }),
         .extent = .exact,
@@ -933,6 +939,7 @@ test "nax_bf16 dispatch: planDispatch grid math edge cases and refusals" {
 test "nax_bf16 dispatch: validatePsoOccupancy positive and negative boundary cases" {
     const contract = DEFAULT_OCCUPANCY_CONTRACT;
 
+    // Explicitly reported 0 B (e.g. dense direct graphs) passes.
     try validatePsoOccupancy(.{
         .max_total_threads_per_threadgroup = 1024,
         .thread_execution_width = 32,
@@ -945,11 +952,19 @@ test "nax_bf16 dispatch: validatePsoOccupancy positive and negative boundary cas
         .static_tg_memory_bytes = 16384,
     }, contract);
 
+    try validatePsoOccupancy(.{
+        .max_total_threads_per_threadgroup = 1024,
+        .thread_execution_width = 32,
+        .static_tg_memory_bytes = 15360,
+    }, contract);
+
+    // Missing/unreported static TG memory (`null`, e.g. C ABI v2 plugin) must fail closed.
     try std.testing.expectError(error.StaticTgMemoryUnknown, validatePsoOccupancy(.{
         .max_total_threads_per_threadgroup = 1024,
         .thread_execution_width = 32,
         .static_tg_memory_bytes = null,
     }, contract));
+
     try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{
         .max_total_threads_per_threadgroup = 127,
         .thread_execution_width = 32,
@@ -963,6 +978,11 @@ test "nax_bf16 dispatch: validatePsoOccupancy positive and negative boundary cas
     try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{
         .max_total_threads_per_threadgroup = 1024,
         .thread_execution_width = 0,
+        .static_tg_memory_bytes = 10240,
+    }, contract));
+    try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{
+        .max_total_threads_per_threadgroup = 1024,
+        .thread_execution_width = 64,
         .static_tg_memory_bytes = 10240,
     }, contract));
 }

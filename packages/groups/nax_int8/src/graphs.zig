@@ -43,10 +43,6 @@ fn refNaxMatmulCore(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("nax_matmul_core");
 }
 
-fn refNaxInt8GemvCore(ctx: *tree.CpuRefContext) anyerror!void {
-    try ctx.record("nax_int8_gemv_core");
-}
-
 fn refInt8DenseActLoader(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("int8_dense_act_loader");
 }
@@ -55,24 +51,36 @@ fn refBf16DenseActLoader(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("bf16_dense_act_loader");
 }
 
-fn refBf16GemvM1ActLoader(ctx: *tree.CpuRefContext) anyerror!void {
-    try ctx.record("bf16_gemv_m1_act_loader");
-}
-
 fn refInt8TileWeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("int8_tile_weight_loader");
-}
-
-fn refW8a16Int8WeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
-    try ctx.record("w8a16_int8_weight_loader");
 }
 
 fn refHint4lG16TgpWeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("hint4l_g16_tgp_weight_loader");
 }
 
+fn refNaxInt8GemvCore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_int8_gemv_core");
+}
+
+fn refBf16GemvM1ActLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("bf16_gemv_m1_act_loader");
+}
+
+fn refNaxResidualAddStoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_residual_add_store_bf16");
+}
+
+fn refNaxBiasAddStoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bias_add_store_bf16");
+}
+
 fn refB256fScaleFold(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("b256f_scale_fold");
+}
+
+fn refW8a16Int8WeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("w8a16_int8_weight_loader");
 }
 
 fn refW8a16B256fScaleFold(ctx: *tree.CpuRefContext) anyerror!void {
@@ -83,13 +91,7 @@ fn refNaxStoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("nax_store_bf16");
 }
 
-fn refNaxResidualAddStoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
-    try ctx.record("nax_residual_add_store_bf16");
-}
-
-fn refNaxBiasAddStoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
-    try ctx.record("nax_bias_add_store_bf16");
-}
+// ── FUS-4 Apple Metal 4.0 NAX Fused GEMM Nodes & Graphs (LIN-04, MOE-11) ────
 
 pub const node_int8_dense_act_loader: tree.KernelNode = tree.KernelNode.init(
     "int8_dense_act_loader",
@@ -172,9 +174,10 @@ pub const node_bf16_gemv_m1_act_loader: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
-pub const node_int8_tile_weight_loader: tree.KernelNode = tree.KernelNode.init(
-    "int8_tile_weight_loader",
-    .{
+
+pub const node_int8_tile_weight_loader: tree.KernelNode = .{
+    .id = "int8_tile_weight_loader",
+    .contract = .{
         .role = .source_loader,
         .in_arity = 0,
         .out_arity = 1,
@@ -193,38 +196,12 @@ pub const node_int8_tile_weight_loader: tree.KernelNode = tree.KernelNode.init(
         .cpp_symbol = "Int8TileWeightLoader",
         .cpp_header = "nax_int8/nax_int8_k_fold_hooks.qkh.hpp",
     },
-    refInt8TileWeightLoader,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+    .cpu_ref = refInt8TileWeightLoader,
+    .impls = METAL_ONLY_BACKEND,
+    .prologue = null,
+    .epilogue = null,
+};
 
-pub const node_w8a16_int8_weight_loader: tree.KernelNode = tree.KernelNode.init(
-    "w8a16_int8_weight_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .tile_2d,
-        .supported_tiles = &TILE_NAX_I8,
-        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-        },
-        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
-        .load_schedule = .default,
-        .block_m = 16,
-        .block_k = 256,
-        .cpp_symbol = "W8a16Int8WeightLoader",
-        .cpp_header = "nax_int8/nax_int8_k_fold_hooks.qkh.hpp",
-    },
-    refW8a16Int8WeightLoader,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
 
 pub const node_hint4l_g16_tgp_weight_loader: tree.KernelNode = tree.KernelNode.init(
     "hint4l_g16_tgp_weight_loader",
@@ -254,9 +231,10 @@ pub const node_hint4l_g16_tgp_weight_loader: tree.KernelNode = tree.KernelNode.i
     null,
 );
 
-pub const node_b256f_scale_fold: tree.KernelNode = tree.KernelNode.init(
-    "b256f_scale_fold",
-    .{
+
+pub const node_b256f_scale_fold: tree.KernelNode = .{
+    .id = "b256f_scale_fold",
+    .contract = .{
         .role = .k_fold,
         .in_arity = 1,
         .out_arity = 1,
@@ -276,15 +254,43 @@ pub const node_b256f_scale_fold: tree.KernelNode = tree.KernelNode.init(
         .cpp_symbol = "B256fScaleFold",
         .cpp_header = "nax_int8/nax_int8_k_fold_hooks.qkh.hpp",
     },
-    refB256fScaleFold,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+    .cpu_ref = refB256fScaleFold,
+    .impls = METAL_ONLY_BACKEND,
+    .prologue = null,
+    .epilogue = null,
+};
 
-pub const node_w8a16_b256f_scale_fold: tree.KernelNode = tree.KernelNode.init(
-    "w8a16_b256f_scale_fold",
-    .{
+
+pub const node_w8a16_int8_weight_loader: tree.KernelNode = .{
+    .id = "w8a16_int8_weight_loader",
+    .contract = .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 256,
+        .cpp_symbol = "W8a16Int8WeightLoader",
+        .cpp_header = "nax_int8/nax_int8_k_fold_hooks.qkh.hpp",
+    },
+    .cpu_ref = refW8a16Int8WeightLoader,
+    .impls = METAL_ONLY_BACKEND,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_w8a16_b256f_scale_fold: tree.KernelNode = .{
+    .id = "w8a16_b256f_scale_fold",
+    .contract = .{
         .role = .k_fold,
         .in_arity = 1,
         .out_arity = 1,
@@ -303,15 +309,15 @@ pub const node_w8a16_b256f_scale_fold: tree.KernelNode = tree.KernelNode.init(
         .cpp_symbol = "W8a16B256fScaleFold",
         .cpp_header = "nax_int8/nax_int8_k_fold_hooks.qkh.hpp",
     },
-    refW8a16B256fScaleFold,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+    .cpu_ref = refW8a16B256fScaleFold,
+    .impls = METAL_ONLY_BACKEND,
+    .prologue = null,
+    .epilogue = null,
+};
 
-pub const node_nax_store_bf16: tree.KernelNode = tree.KernelNode.init(
-    "nax_store_bf16",
-    .{
+pub const node_nax_store_bf16: tree.KernelNode = .{
+    .id = "nax_store_bf16",
+    .contract = .{
         .role = .hook_epilogue,
         .in_arity = 1,
         .out_arity = 1,
@@ -330,11 +336,12 @@ pub const node_nax_store_bf16: tree.KernelNode = tree.KernelNode.init(
         .cpp_symbol = "NaxStoreBf16",
         .cpp_header = "nax_int8/nax_int8_epilogues.qkh.hpp",
     },
-    refNaxStoreBf16,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+    .cpu_ref = refNaxStoreBf16,
+    .impls = METAL_ONLY_BACKEND,
+    .prologue = null,
+    .epilogue = null,
+};
+
 
 pub const node_nax_residual_add_store_bf16: tree.KernelNode = tree.KernelNode.init(
     "nax_residual_add_store_bf16",
@@ -392,6 +399,7 @@ pub const node_nax_bias_add_store_bf16: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+
 pub const NAX_MATMUL_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
     .act_prepass = GEMV_SLOT_CONTRACTS.act_prepass,
     .act = .{
@@ -435,6 +443,8 @@ pub const NAX_MATMUL_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
         .accepted_tiles = &TILE_NAX_I8,
         .accepted_type_pairs = &.{
             .{ .in = VT_F32, .out = VT_BF16 },
+            .{ .in = VT_F32, .out = VT_F32 },
+            .{ .in = VT_F32, .out = VT_I8 },
         },
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
@@ -488,14 +498,14 @@ const NAX_MATMUL_CORE_CONTRACT: c.NodeContract = .{
     .cpp_header = "nax_int8/nax_int8_matmul_core.qkh.hpp",
 };
 
-/// 64x128x256 INT8 block-scaled NAX GEMM -> BF16.
+/// FUS-4 `LIN-04` (WROW=0, B256F, MODE2_PIPE): 64x128x256 INT8 block-scaled NAX GEMM -> BF16.
 pub const graph_nax_gemm_i8_b256f_bf16: tree.Graph = .{
     .single = .{
-        .matmul = tree.MatmulCore.init(
-            "nax_gemm_i8_b256f_bf16",
-            NAX_MATMUL_CORE_CONTRACT,
-            ROOT_OPERAND_CONSTRAINTS,
-            .{
+        .matmul = .{
+            .id = "nax_gemm_i8_b256f_bf16",
+            .contract = NAX_MATMUL_CORE_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .tile_config = .{
                 .bm = 64,
                 .bn = 128,
                 .fg = 256,
@@ -509,27 +519,30 @@ pub const graph_nax_gemm_i8_b256f_bf16: tree.Graph = .{
                 .comptime_k = 0,
                 .bf16_layout = null,
             },
-            null,
-            refNaxMatmulCore,
-            METAL_ONLY_BACKEND,
-            .{
+            .weight_value_type = null,
+            .cpu_ref = refNaxMatmulCore,
+            .impls = METAL_ONLY_BACKEND,
+            .consumed_slots = tree.GemvConsumedSlots.standard,
+            .index_slots = tree.GemvIndexSlots.none,
+            .index_slot_contracts = tree.GemvIndexSlotContracts.default_contracts,
+            .slots = .{
                 .act_prepass = null,
                 .act = &node_int8_dense_act_loader,
                 .weight = &node_int8_tile_weight_loader,
                 .k_fold = &node_b256f_scale_fold,
                 .store = &node_nax_store_bf16,
             },
-            NAX_MATMUL_SLOT_CONTRACTS,
-        ),
+            .slot_contracts = NAX_MATMUL_SLOT_CONTRACTS,
+        },
     },
 };
 
-/// W8A16 pre-rotated NAX GEMV/GEMM: 16x64x256 NSG=4 (CB=2, KS=2) bf16 x int8 -> bf16.
+/// FUS-2 PR 3 / FUS-4 `LIN-03` (W8A16 pre-rotated NAX GEMV/GEMM): 16x64x256 NSG=4 (CB=2, KS=2) bf16 x int8 -> bf16.
 pub const graph_nax_w8a16_b256f_bf16: tree.Graph = .{
     .single = .{
-        .matmul = tree.MatmulCore.init(
-            "nax_w8a16_b256f_bf16",
-            .{
+        .matmul = .{
+            .id = "nax_w8a16_b256f_bf16",
+            .contract = .{
                 .role = .core_matmul,
                 .in_arity = 2,
                 .out_arity = 1,
@@ -550,8 +563,8 @@ pub const graph_nax_w8a16_b256f_bf16: tree.Graph = .{
                 .cpp_symbol = "NaxW8a16Core",
                 .cpp_header = "nax_int8/nax_int8_matmul_core.qkh.hpp",
             },
-            ROOT_OPERAND_CONSTRAINTS,
-            .{
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .tile_config = .{
                 .bm = 16,
                 .bn = 64,
                 .fg = 256,
@@ -565,22 +578,27 @@ pub const graph_nax_w8a16_b256f_bf16: tree.Graph = .{
                 .comptime_k = 0,
                 .bf16_layout = null,
             },
-            VT_I8,
-            refNaxMatmulCore,
-            METAL_ONLY_BACKEND,
-            .{
+            .weight_value_type = VT_I8,
+            .cpu_ref = refNaxMatmulCore,
+            .impls = METAL_ONLY_BACKEND,
+            .consumed_slots = tree.GemvConsumedSlots.standard,
+            .index_slots = tree.GemvIndexSlots.none,
+            .index_slot_contracts = tree.GemvIndexSlotContracts.default_contracts,
+            .slots = .{
                 .act_prepass = null,
                 .act = &node_bf16_dense_act_loader,
                 .weight = &node_w8a16_int8_weight_loader,
                 .k_fold = &node_w8a16_b256f_scale_fold,
                 .store = &node_nax_store_bf16,
             },
-            NAX_MATMUL_SLOT_CONTRACTS,
-        ),
+            .slot_contracts = NAX_MATMUL_SLOT_CONTRACTS,
+        },
     },
 };
 
-/// Composable NAX INT8 GEMM with swappable in-TGP HINT4L_G16 weight loader (64x64x256, NSG=4).
+/// FUS-2 PR 3 / FUS-4 `LIN-03` (W8A16 narrow N <= 4096): 16x32x256 NSG=4 (CB=1, KS=4) bf16 x int8 -> bf16.
+/// Unpacks nibbles + 4-bit moduli directly into padded double-buffered threadgroup int8 tiles
+/// inside `NaxMatmulCore`, reusing `B256fScaleFold` and `NaxStoreBf16` unchanged.
 pub const graph_nax_int8_gemm_hint4l_g16_bf16: tree.Graph = .{
     .single = .{
         .matmul = tree.MatmulCore.init(
@@ -616,7 +634,11 @@ pub const graph_nax_int8_gemm_hint4l_g16_bf16: tree.Graph = .{
     },
 };
 
-/// Composable NAX INT8 GEMM with HINT4L_G16 weight loader + residual add epilogue.
+/// Composable NAX INT8 GEMM with swappable in-TGP HINT8_H256 packed 260-byte block loader (64x64x256, NSG=4, 14 KiB SMEM).
+/// Reads 256B int8 payloads into padded double-buffered threadgroup tiles and folds inline f32 scales
+/// via `Hint8InlineScaleFold`, reusing `NaxMatmulCore` and `NaxStoreBf16` unchanged.
+/// Composable NAX INT8 GEMM composing swappable in-TGP HINT4L_G16 weight loader with swappable
+/// `NaxResidualAddStoreBf16` epilogue (`y_out = bf16(acc + float(residual))`), zero new matmul loops.
 pub const graph_nax_int8_gemm_hint4l_g16_residual_bf16: tree.Graph = .{
     .single = .{
         .matmul = tree.MatmulCore.init(
@@ -652,7 +674,9 @@ pub const graph_nax_int8_gemm_hint4l_g16_residual_bf16: tree.Graph = .{
     },
 };
 
-/// Composable NAX INT8 GEMM with direct B256f weight loader + bias add epilogue.
+/// Composable NAX INT8 GEMM composing direct B256f INT8 tile weight loader with swappable
+/// `NaxBiasAddStoreBf16` epilogue (`y_out = bf16(acc + float(bias[c]))`), using the 64x64 NSG=4
+/// `mode2_pipe=false` tile config to avoid the Apple10 +64 regs/thread occupancy cliff.
 pub const graph_nax_int8_gemm_b256f_bias_bf16: tree.Graph = .{
     .single = .{
         .matmul = tree.MatmulCore.init(
@@ -688,6 +712,8 @@ pub const graph_nax_int8_gemm_b256f_bias_bf16: tree.Graph = .{
     },
 };
 
+/// Composable NAX INT8 GEMM composing swappable in-TGP HINT4M_G32 weight loader (`w_packed` + u32
+/// `mscales`, 32-element LUT groups) with `B256fScaleFold` and `NaxStoreBf16`.
 fn makeNaxInt8GemvGraph(
     comptime id: []const u8,
     comptime act: *const tree.KernelNode,
@@ -697,6 +723,8 @@ fn makeNaxInt8GemvGraph(
     comptime k_fold: *const tree.KernelNode,
     comptime store: *const tree.KernelNode,
 ) tree.Graph {
+    // Tile::BM stores lanes-per-row (lpr = fg / 16) for Wave-31B GEMV; decode batch size
+    // (1 or 4) is carried on ActLoader::gemv_bm so M tiles over gid.y cleanly.
     const lpr: u16 = fg / 16;
     return .{
         .single = .{
@@ -734,6 +762,7 @@ fn makeNaxInt8GemvGraph(
     };
 }
 
+// Composable Wave-31B 0-ULP Decode GEMV graphs (8).
 pub const graph_nax_int8_gemv_hint4l_g16_m1_bf16 = makeNaxInt8GemvGraph("nax_int8_gemv_hint4l_g16_m1_bf16", &node_bf16_gemv_m1_act_loader, 8, 256, &node_hint4l_g16_tgp_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_gemv_hint4l_g16_m1_residual_bf16 = makeNaxInt8GemvGraph("nax_int8_gemv_hint4l_g16_m1_residual_bf16", &node_bf16_gemv_m1_act_loader, 8, 256, &node_hint4l_g16_tgp_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_residual_add_store_bf16);
 
