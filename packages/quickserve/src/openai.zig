@@ -11,6 +11,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qe = @import("quickengine");
+const quicktok = @import("quicktok");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
 const diag = @import("diag.zig");
@@ -181,6 +182,13 @@ pub const ParseRootResult = union(enum) {
 };
 
 pub fn parseJsonObject(arena: Allocator, body: []const u8) ParseRootResult {
+    if (!quicktok.checkJsonNestingDepth(body, quicktok.MAX_JSON_NESTING_DEPTH)) {
+        return .{ .err = .{
+            .status = .bad_request,
+            .message = "JSON request body exceeds maximum nesting depth (128)",
+            .err_type = "invalid_request_error",
+        } };
+    }
     const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch {
         return .{ .err = .{
             .status = .bad_request,
