@@ -342,6 +342,13 @@ fn typeName(dt: Dtype) []const u8 {
     };
 }
 
+/// A float as Metal reads it. What is not finite has a name there.
+fn writeFloat(w: *std.Io.Writer, v: f32, comptime digits: []const u8) !void {
+    if (std.math.isNan(v)) return w.writeAll("NAN");
+    if (std.math.isInf(v)) return w.writeAll(if (v < 0) "-INFINITY" else "INFINITY");
+    try w.print(digits, .{v});
+}
+
 /// `print_constant`. MLX prints enough digits of a float to get the same value back, and so does this.
 fn writeConstant(w: *std.Io.Writer, dt: Dtype, bits: u64) !void {
     switch (dt) {
@@ -357,13 +364,15 @@ fn writeConstant(w: *std.Io.Writer, dt: Dtype, bits: u64) !void {
                 .bfloat16 => @bitCast(@as(u32, @truncate(bits)) << 16),
                 else => @bitCast(@as(u32, @truncate(bits))),
             };
-            if (std.math.isNan(v)) return w.writeAll("NAN");
-            if (std.math.isInf(v)) return w.writeAll(if (v < 0) "-INFINITY" else "INFINITY");
-            try w.print("{e}", .{v});
+            try writeFloat(w, v, "{e}");
         },
         .complex64 => { // with 7 digits, unlike a float
             const parts: [2]f32 = @bitCast(bits);
-            try w.print("complex64_t({e:.6}, {e:.6})", .{ parts[0], parts[1] });
+            try w.writeAll("complex64_t(");
+            try writeFloat(w, parts[0], "{e:.6}");
+            try w.writeAll(", ");
+            try writeFloat(w, parts[1], "{e:.6}");
+            try w.writeAll(")");
         },
         .float64 => return error.NoConstant,
     }
