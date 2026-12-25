@@ -803,7 +803,7 @@ static void f_load_gguf_1484(const row *r) {
         OK(mlx_io_gguf_get_metadata_array(&got_ma,g,"m_arr"));
         OK(mlx_io_gguf_get_metadata_string(&got_s,g,"m_str"));
         OK(mlx_io_gguf_get_metadata_vector_string(&got_vs,g,"m_vs"));
-        const char *vs0=NULL,*vs1=NULL;
+        char *vs0=NULL,*vs1=NULL;
         OK(mlx_vector_string_get(&vs0,got_vs,0));
         OK(mlx_vector_string_get(&vs1,got_vs,1));
         int32_t out[64];
@@ -947,8 +947,6 @@ static void f_load_gguf_1484(const row *r) {
         gguf_put_u64(buf,&pos,0);
         gguf_put_u64(buf,&pos,7);
         gguf_put_str(buf,&pos,"k_u32"); gguf_put_u32(buf,&pos,4); gguf_put_u32(buf,&pos,1234);
-        gguf_put_str(buf,&pos,"k_f64"); gguf_put_u32(buf,&pos,12);
-        { double dv=2.5; uint64_t db; memcpy(&db,&dv,8); gguf_put_u64(buf,&pos,db); }
         gguf_put_str(buf,&pos,"k_str"); gguf_put_u32(buf,&pos,8); gguf_put_str(buf,&pos,"llama");
         gguf_put_str(buf,&pos,"k_vstr"); gguf_put_u32(buf,&pos,9); gguf_put_u32(buf,&pos,8); gguf_put_u64(buf,&pos,2);
         gguf_put_str(buf,&pos,"tok0"); gguf_put_str(buf,&pos,"tok1");
@@ -956,6 +954,9 @@ static void f_load_gguf_1484(const row *r) {
         gguf_put_u32(buf,&pos,(uint32_t)-5); gguf_put_u32(buf,&pos,0); gguf_put_u32(buf,&pos,9);
         gguf_put_str(buf,&pos,"k_dup"); gguf_put_u32(buf,&pos,4); gguf_put_u32(buf,&pos,1);
         gguf_put_str(buf,&pos,"k_dup"); gguf_put_u32(buf,&pos,4); gguf_put_u32(buf,&pos,2);
+        // Last: stock steps over a float64 value by the size of the float32 it makes, so it misreads what follows.
+        gguf_put_str(buf,&pos,"k_f64"); gguf_put_u32(buf,&pos,12);
+        { double dv=2.5; uint64_t db; memcpy(&db,&dv,8); gguf_put_u64(buf,&pos,db); }
         gguf_pad32(buf,&pos);
 
         char path[256];
@@ -999,7 +1000,7 @@ static void f_load_gguf_1484(const row *r) {
         out[n++]=mlx_array_data_int32(a_arr)[2];
         out[n++]=(int32_t)mlx_array_data_uint32(a_dup)[0];
         n=put_text(out,n,mlx_string_data(s_val));
-        const char *v0=NULL,*v1=NULL;
+        char *v0=NULL,*v1=NULL;
         OK(mlx_vector_string_get(&v0,vs_val,0));
         OK(mlx_vector_string_get(&v1,vs_val,1));
         n=put_text(out,n,v0);
