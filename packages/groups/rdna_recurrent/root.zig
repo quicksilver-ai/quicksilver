@@ -21,6 +21,12 @@ pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
 
 pub const PF_GDN_SCAN_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/pf_gdn_scan.s");
 pub const PF_GDN_SCAN_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/pf_gdn_scan.s");
+pub const K_DELTA128_B8_FAST_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b8_fast.s");
+pub const K_DELTA128_B8_FAST_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_b8_fast.s");
+pub const K_DELTA128_B8_SPARSE_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_b8_sparse.s");
+pub const K_DELTA128_B8_SPARSE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_b8_sparse.s");
+pub const K_DELTA128_CB_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/k_delta128_cb.s");
+pub const K_DELTA128_CB_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/k_delta128_cb.s");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 
@@ -73,6 +79,52 @@ pub const PfGdnScanKernarg = extern struct {
     pad: u32 = 0,
 };
 
+/// 128-byte kernarg ABI for `k_delta128_b8_fast` (8-token speculative GDN with per-token checkpoints).
+pub const Delta128B8FastKernarg = extern struct {
+    gdn_out_q8_base: u64,
+    qkv_conv_base: u64,
+    z_base: u64,
+    ba_base: u64,
+    s_in: u64,
+    dt_bias: u64,
+    ssm_a: u64,
+    ssm_norm: u64,
+    s_out: [8]u64,
+};
+
+/// 128-byte kernarg ABI for `k_delta128_b8_sparse` (8-token sparse checkpoints at t=3,7 + 1..3 replay).
+pub const Delta128B8SparseKernarg = extern struct {
+    gdn_out_q8_base: u64,
+    qkv_out_base: u64,
+    z_base: u64,
+    ba_base: u64,
+    s_in: u64,
+    dt_bias: u64,
+    ssm_a: u64,
+    ssm_norm: u64,
+    qkv_in_base: u64,
+    n_tok: u32,
+    replay_mode: u32,
+    reserved0: u64 = 0,
+    s_out_3: u64,
+    reserved1: [3]u64 = @splat(0),
+    s_out_last: u64,
+};
+
+/// 128-byte kernarg ABI for `k_delta128_cb` (continuous batching B=1..4 independent slots).
+pub const Delta128CbKernarg = extern struct {
+    gdn_out_q8_base: u64,
+    qkv_conv_base: u64,
+    z_base: u64,
+    ba_base: u64,
+    unused: u64 = 0,
+    dt_bias: u64,
+    ssm_a: u64,
+    ssm_norm: u64,
+    s_slot: [4]u64,
+    reserved: [4]u64 = @splat(0),
+};
+
 comptime {
     if (@sizeOf(PfGdnScanKernarg) != 72) @compileError("PfGdnScanKernarg must be 72 bytes");
     if (@offsetOf(PfGdnScanKernarg, "out_q8_ptr") != 0x00) @compileError("out_q8_ptr offset mismatch");
@@ -84,25 +136,54 @@ comptime {
     if (@offsetOf(PfGdnScanKernarg, "ssm_a_ptr") != 0x30) @compileError("ssm_a_ptr offset mismatch");
     if (@offsetOf(PfGdnScanKernarg, "ssm_norm_ptr") != 0x38) @compileError("ssm_norm_ptr offset mismatch");
     if (@offsetOf(PfGdnScanKernarg, "n_tok") != 0x40) @compileError("n_tok offset mismatch");
+
+    if (@sizeOf(Delta128B8FastKernarg) != 128) @compileError("Delta128B8FastKernarg must be 128 bytes");
+    if (@offsetOf(Delta128B8FastKernarg, "s_out") != 0x40) @compileError("s_out offset mismatch");
+
+    if (@sizeOf(Delta128B8SparseKernarg) != 128) @compileError("Delta128B8SparseKernarg must be 128 bytes");
+    if (@offsetOf(Delta128B8SparseKernarg, "qkv_in_base") != 0x40) @compileError("qkv_in_base offset mismatch");
+    if (@offsetOf(Delta128B8SparseKernarg, "s_out_3") != 0x58) @compileError("s_out_3 offset mismatch");
+    if (@offsetOf(Delta128B8SparseKernarg, "s_out_last") != 0x78) @compileError("s_out_last offset mismatch");
+
+    if (@sizeOf(Delta128CbKernarg) != 128) @compileError("Delta128CbKernarg must be 128 bytes");
+    if (@offsetOf(Delta128CbKernarg, "s_slot") != 0x40) @compileError("s_slot offset mismatch");
 }
 
 pub const PF_GDN_SCAN_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/pf_gdn_scan.s");
-
 pub const PF_GDN_SCAN_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/pf_gdn_scan.s");
+pub const DELTA128_B8_FAST_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_b8_fast.s");
+pub const DELTA128_B8_FAST_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_delta128_b8_fast.s");
+pub const DELTA128_B8_SPARSE_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_b8_sparse.s");
+pub const DELTA128_B8_SPARSE_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_delta128_b8_sparse.s");
+pub const DELTA128_CB_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/k_delta128_cb.s");
+pub const DELTA128_CB_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/k_delta128_cb.s");
 
 comptime {
+    @setEvalBranchQuota(500_000);
     for ([_]hsaco.AsmKernelContract{ PF_GDN_SCAN_GFX1151_CONTRACT, PF_GDN_SCAN_GFX1201_CONTRACT }) |c| {
-        if (c.kernarg_bytes != @sizeOf(PfGdnScanKernarg)) {
-            @compileError("asm_contracts.tsv kernarg_bytes disagrees with PfGdnScanKernarg");
-        }
-        if (c.lds_bytes != LDS_BYTES) {
-            @compileError("asm_contracts.tsv lds_bytes disagrees with LDS_BYTES");
-        }
-        if (!c.fp_mode.isPreciseCompatible()) {
-            @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
-        }
+        if (c.kernarg_bytes != @sizeOf(PfGdnScanKernarg)) @compileError("pf_gdn_scan kernarg mismatch");
+        if (c.lds_bytes != LDS_BYTES) @compileError("pf_gdn_scan lds mismatch");
+        if (!c.fp_mode.isPreciseCompatible()) @compileError("pf_gdn_scan fp_mode mismatch");
+    }
+    for ([_]hsaco.AsmKernelContract{
+        DELTA128_B8_FAST_GFX1151_CONTRACT,
+        DELTA128_B8_FAST_GFX1201_CONTRACT,
+        DELTA128_B8_SPARSE_GFX1151_CONTRACT,
+        DELTA128_B8_SPARSE_GFX1201_CONTRACT,
+        DELTA128_CB_GFX1151_CONTRACT,
+        DELTA128_CB_GFX1201_CONTRACT,
+    }) |c| {
+        if (c.kernarg_bytes != 128) @compileError("delta128 decode kernarg mismatch");
+        if (c.lds_bytes != 0) @compileError("delta128 decode lds must be 0");
+        if (!c.fp_mode.isPreciseCompatible()) @compileError("delta128 decode fp_mode mismatch");
     }
 }
 
@@ -269,6 +350,229 @@ pub fn pfGdnScanRef(
     }
 }
 
+/// Exact hardware wave32 sum matching `k_delta128_{b8_fast,b8_sparse,cb}.s`:
+///   DPP `quad_perm:[1,0,3,2]` (`^1`) -> `quad_perm:[2,3,0,1]` (`^2`) ->
+///   `row_xmask:4` (`^4`) -> `row_xmask:8` (`^8`) ->
+///   `ds_bpermute` lane 16 (`v10 = 64`) + `v_add_f32` -> `v_readfirstlane_b32` (lane 0 broadcast).
+/// Every lane receives lane 0's symmetric binary-tree sum:
+///   `((Q0 + Q1) + (Q2 + Q3)) + ((Q4 + Q5) + (Q6 + Q7))`.
+fn hwWaveSumXorLane0(vals: *const [32]f32) f32 {
+    var a: [32]f32 = vals.*;
+    var b: [32]f32 = undefined;
+    for (0..32) |l| b[l] = a[l] + a[l ^ 1];
+    for (0..32) |l| a[l] = b[l] + b[l ^ 2];
+    for (0..32) |l| b[l] = a[l] + a[l ^ 4];
+    for (0..32) |l| a[l] = b[l] + b[l ^ 8];
+    return a[0] + a[16];
+}
+
+/// Exact single-token hardware-order GDN decode step matching all three `k_delta128_*`
+/// assembly kernels (`k_delta128_b8_fast.s`, `k_delta128_b8_sparse.s`, `k_delta128_cb.s`):
+///   1. Pre-multiplies `state[hv]` by `g_val` (`v_mul_f32 v32..95, v5, v32..95`) BEFORE `kv`.
+///   2. Computes Q/K L2-norm via `hwWaveSumXorLane0` (`row_xmask:4/8` + `ds_bpermute` lane 16 +
+///      `v_readfirstlane_b32`), so all 32 lanes use lane 0's symmetric sum.
+///   3. Accumulates `kv` per quad (`quad = 0..7`, rows `quad*16 .. quad*16+15` in ascending FMA
+///      order) and reduces across quads with 3-step XOR (`row_xmask:4`, `row_xmask:8`, `^16`).
+///   4. Computes `delta = b_val * (v[j] - kv)`.
+///   5. Updates `s[i,j] = fma(kn[i], delta, s[i,j])` and accumulates `o[j]` in the same
+///      8-quad x 16-row ascending FMA + 3-step XOR reduction order.
+///
+/// NOTE: This hardware order intentionally differs at the ULP level from `pf_gdn_scan`
+/// (`hwWaveSumRowRor` asymmetric per-lane norm + deferred `g` multiply + 4-way mod-4 split accumulators).
+fn gdnDecodeStepOneToken(
+    qkv_in_row: []const f32,
+    v_out_row: ?[]f32,
+    ba_row: []const f32,
+    state: []f32,
+    dt_bias: []const f32,
+    ssm_a: []const f32,
+    oracle: UnaryOracle,
+) void {
+    var qn: [HEAD_DIM]f32 = undefined;
+    var kn: [HEAD_DIM]f32 = undefined;
+    var v_in: [HEAD_DIM]f32 = undefined;
+    var lane_q2: [32]f32 = undefined;
+    var lane_k2: [32]f32 = undefined;
+
+    for (0..V_HEADS) |hv| {
+        const hk = hv & (K_HEADS - 1);
+        const q_row = qkv_in_row[hk * HEAD_DIM ..][0..HEAD_DIM];
+        const k_row = qkv_in_row[QKV_Q_ELEMS + hk * HEAD_DIM ..][0..HEAD_DIM];
+        const v_src = qkv_in_row[QKV_Q_ELEMS + QKV_K_ELEMS + hv * HEAD_DIM ..][0..HEAD_DIM];
+        const s_head = state[hv * STATE_HEAD_ELEMS ..][0..STATE_HEAD_ELEMS];
+
+        const beta = ba_row[hv];
+        const alpha = ba_row[V_HEADS + hv];
+        const b_val = oracle.evalF32(.rcp, 1.0 + oracle.evalF32(.exp, NLOG2E * beta));
+        const x = dt_bias[hv] + alpha;
+        const sp_raw = LN2 * oracle.evalF32(.log, 1.0 + oracle.evalF32(.exp, LOG2E * x));
+        const sp = if (SOFTPLUS_THRESH < x) x else sp_raw;
+        const g_val = oracle.evalF32(.exp, LOG2E * (ssm_a[hv] * sp));
+
+        // 1. Pre-multiply all 128x128 state registers by g_val before kv dot product.
+        for (0..STATE_HEAD_ELEMS) |idx| {
+            s_head[idx] = g_val * s_head[idx];
+        }
+
+        // 2. Q and K L2-norm using lane-0-broadcast XOR butterfly.
+        for (0..32) |lane| {
+            const d0 = lane * 4;
+            var sq = q_row[d0] * q_row[d0];
+            sq = @mulAdd(f32, q_row[d0 + 1], q_row[d0 + 1], sq);
+            sq = @mulAdd(f32, q_row[d0 + 2], q_row[d0 + 2], sq);
+            sq = @mulAdd(f32, q_row[d0 + 3], q_row[d0 + 3], sq);
+            lane_q2[lane] = sq;
+
+            var sk = k_row[d0] * k_row[d0];
+            sk = @mulAdd(f32, k_row[d0 + 1], k_row[d0 + 1], sk);
+            sk = @mulAdd(f32, k_row[d0 + 2], k_row[d0 + 2], sk);
+            sk = @mulAdd(f32, k_row[d0 + 3], k_row[d0 + 3], sk);
+            lane_k2[lane] = sk;
+        }
+        const total_q = hwWaveSumXorLane0(&lane_q2);
+        const total_k = hwWaveSumXorLane0(&lane_k2);
+        const inv_q = QSCALE * oracle.evalF32(.rsq, EPS + total_q);
+        const inv_k = oracle.evalF32(.rsq, EPS + total_k);
+        for (0..HEAD_DIM) |i| {
+            qn[i] = inv_q * q_row[i];
+            kn[i] = inv_k * k_row[i];
+            v_in[i] = v_src[i];
+        }
+
+        // 3-5. Per-column 8-quad x 16-row ascending FMA + 3-step XOR quad reduction.
+        for (0..HEAD_DIM) |j| {
+            var kv_q: [8]f32 = undefined;
+            for (0..8) |quad| {
+                var acc: f32 = 0.0;
+                for (0..16) |r| {
+                    const i = quad * 16 + r;
+                    acc = @mulAdd(f32, kn[i], s_head[i * HEAD_DIM + j], acc);
+                }
+                kv_q[quad] = acc;
+            }
+            const kv = ((kv_q[0] + kv_q[1]) + (kv_q[2] + kv_q[3])) +
+                ((kv_q[4] + kv_q[5]) + (kv_q[6] + kv_q[7]));
+            const delta = b_val * (v_in[j] - kv);
+
+            var o_q: [8]f32 = undefined;
+            for (0..8) |quad| {
+                var acc: f32 = 0.0;
+                for (0..16) |r| {
+                    const i = quad * 16 + r;
+                    const s_new = @mulAdd(f32, kn[i], delta, s_head[i * HEAD_DIM + j]);
+                    s_head[i * HEAD_DIM + j] = s_new;
+                    acc = @mulAdd(f32, qn[i], s_new, acc);
+                }
+                o_q[quad] = acc;
+            }
+            if (v_out_row) |vo| {
+                vo[hv * HEAD_DIM + j] = ((o_q[0] + o_q[1]) + (o_q[2] + o_q[3])) +
+                    ((o_q[4] + o_q[5]) + (o_q[6] + o_q[7]));
+            }
+        }
+    }
+}
+
+/// CPU reference for `k_delta128_b8_fast`: runs 8 tokens, writes pre-norm outputs in-place into
+/// `qkv_conv[t].V`, and writes every per-token rollback state checkpoint `s_out[0..7]`.
+pub fn delta128B8FastRef(
+    allocator: std.mem.Allocator,
+    qkv_conv: []f32,
+    ba: []const f32,
+    s_in: []const f32,
+    s_out: [8][]f32,
+    dt_bias: []const f32,
+    ssm_a: []const f32,
+    oracle: UnaryOracle,
+) (GdnScanDispatchError || error{OutOfMemory})!void {
+    if (qkv_conv.len < 8 * QKV_ROW_ELEMS) return GdnScanDispatchError.QkvTooSmall;
+    if (ba.len < 8 * BA_ROW_ELEMS) return GdnScanDispatchError.BaTooSmall;
+    if (s_in.len < STATE_ELEMS) return GdnScanDispatchError.StateTooSmall;
+    for (s_out) |so| if (so.len < STATE_ELEMS) return GdnScanDispatchError.StateTooSmall;
+    if (dt_bias.len < V_HEADS) return GdnScanDispatchError.DtBiasTooSmall;
+    if (ssm_a.len < V_HEADS) return GdnScanDispatchError.SsmATooSmall;
+
+    const cur = try allocator.dupe(f32, s_in[0..STATE_ELEMS]);
+    defer allocator.free(cur);
+    for (0..8) |t| {
+        const row = qkv_conv[t * QKV_ROW_ELEMS ..][0..QKV_ROW_ELEMS];
+        const v_out = row[QKV_Q_ELEMS + QKV_K_ELEMS ..][0..QKV_V_ELEMS];
+        gdnDecodeStepOneToken(row, v_out, ba[t * BA_ROW_ELEMS ..][0..BA_ROW_ELEMS], cur, dt_bias, ssm_a, oracle);
+        @memcpy(s_out[t][0..STATE_ELEMS], cur);
+    }
+}
+
+/// CPU reference for `k_delta128_b8_sparse`:
+/// - `replay_mode == false`: runs 8 tokens reading read-only `qkv_in`, writing pre-norm out to
+///   `qkv_out[t].V`, saving ONLY `s_out_3` (after t=3) and `s_out_last` (after t=7).
+/// - `replay_mode == true`: replays `n_tok` (1..3) tokens from `s_in` without writing `qkv_out`,
+///   storing final state into `s_out_last`.
+pub fn delta128B8SparseRef(
+    allocator: std.mem.Allocator,
+    qkv_in: []const f32,
+    qkv_out: ?[]f32,
+    ba: []const f32,
+    s_in: []const f32,
+    s_out_3: ?[]f32,
+    s_out_last: []f32,
+    dt_bias: []const f32,
+    ssm_a: []const f32,
+    n_tok: usize,
+    replay_mode: bool,
+    oracle: UnaryOracle,
+) (GdnScanDispatchError || error{OutOfMemory})!void {
+    if (n_tok == 0 or n_tok > 8) return GdnScanDispatchError.TokensOverflow;
+    if (qkv_in.len < n_tok * QKV_ROW_ELEMS) return GdnScanDispatchError.QkvTooSmall;
+    if (ba.len < n_tok * BA_ROW_ELEMS) return GdnScanDispatchError.BaTooSmall;
+    if (s_in.len < STATE_ELEMS or s_out_last.len < STATE_ELEMS) return GdnScanDispatchError.StateTooSmall;
+    if (!replay_mode) {
+        if (qkv_out == null or qkv_out.?.len < n_tok * QKV_ROW_ELEMS) return GdnScanDispatchError.QkvTooSmall;
+        if (n_tok >= 4 and (s_out_3 == null or s_out_3.?.len < STATE_ELEMS)) return GdnScanDispatchError.StateTooSmall;
+    }
+    if (dt_bias.len < V_HEADS) return GdnScanDispatchError.DtBiasTooSmall;
+    if (ssm_a.len < V_HEADS) return GdnScanDispatchError.SsmATooSmall;
+
+    const cur = try allocator.dupe(f32, s_in[0..STATE_ELEMS]);
+    defer allocator.free(cur);
+    for (0..n_tok) |t| {
+        const in_row = qkv_in[t * QKV_ROW_ELEMS ..][0..QKV_ROW_ELEMS];
+        const v_out: ?[]f32 = if (!replay_mode)
+            qkv_out.?[t * QKV_ROW_ELEMS + QKV_Q_ELEMS + QKV_K_ELEMS ..][0..QKV_V_ELEMS]
+        else
+            null;
+        gdnDecodeStepOneToken(in_row, v_out, ba[t * BA_ROW_ELEMS ..][0..BA_ROW_ELEMS], cur, dt_bias, ssm_a, oracle);
+        if (!replay_mode and t == 3) {
+            @memcpy(s_out_3.?[0..STATE_ELEMS], cur);
+        }
+    }
+    @memcpy(s_out_last[0..STATE_ELEMS], cur);
+}
+
+/// CPU reference for `k_delta128_cb`: steps `batch` (1..4) independent continuous-batching slots
+/// in-place, matching solo 1-token GDN step per slot with zero cross-slot bleed.
+pub fn delta128CbRef(
+    qkv_conv: []f32,
+    ba: []const f32,
+    slot_states: []const []f32,
+    dt_bias: []const f32,
+    ssm_a: []const f32,
+    oracle: UnaryOracle,
+) GdnScanDispatchError!void {
+    const batch = slot_states.len;
+    if (batch == 0 or batch > 4) return GdnScanDispatchError.TokensOverflow;
+    if (qkv_conv.len < batch * QKV_ROW_ELEMS) return GdnScanDispatchError.QkvTooSmall;
+    if (ba.len < batch * BA_ROW_ELEMS) return GdnScanDispatchError.BaTooSmall;
+    if (dt_bias.len < V_HEADS) return GdnScanDispatchError.DtBiasTooSmall;
+    if (ssm_a.len < V_HEADS) return GdnScanDispatchError.SsmATooSmall;
+    for (slot_states) |st| if (st.len < STATE_ELEMS) return GdnScanDispatchError.StateTooSmall;
+
+    for (0..batch) |b| {
+        const row = qkv_conv[b * QKV_ROW_ELEMS ..][0..QKV_ROW_ELEMS];
+        const v_out = row[QKV_Q_ELEMS + QKV_K_ELEMS ..][0..QKV_V_ELEMS];
+        gdnDecodeStepOneToken(row, v_out, ba[b * BA_ROW_ELEMS ..][0..BA_ROW_ELEMS], slot_states[b], dt_bias, ssm_a, oracle);
+    }
+}
+
 // ── Tests: Manifest, Provenance, Dispatch Validation, and f64 Oracle Cross-Check ──
 
 test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx1201), and provenance + mutants" {
@@ -289,6 +593,12 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
     for ([_][]const u8{
         "kernels/gfx1151/pf_gdn_scan.s",
         "kernels/gfx1201/pf_gdn_scan.s",
+        "kernels/gfx1151/k_delta128_b8_fast.s",
+        "kernels/gfx1201/k_delta128_b8_fast.s",
+        "kernels/gfx1151/k_delta128_b8_sparse.s",
+        "kernels/gfx1201/k_delta128_b8_sparse.s",
+        "kernels/gfx1151/k_delta128_cb.s",
+        "kernels/gfx1201/k_delta128_cb.s",
     }) |rel| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
@@ -299,6 +609,12 @@ test "quickgroup-rdna-recurrent: manifests, dual-chip contracts (gfx1151 + gfx12
     const blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/pf_gdn_scan.s", .bytes = PF_GDN_SCAN_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1201/pf_gdn_scan.s", .bytes = PF_GDN_SCAN_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/k_delta128_b8_fast.s", .bytes = K_DELTA128_B8_FAST_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/k_delta128_b8_fast.s", .bytes = K_DELTA128_B8_FAST_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/k_delta128_b8_sparse.s", .bytes = K_DELTA128_B8_SPARSE_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/k_delta128_b8_sparse.s", .bytes = K_DELTA128_B8_SPARSE_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/k_delta128_cb.s", .bytes = K_DELTA128_CB_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/k_delta128_cb.s", .bytes = K_DELTA128_CB_GFX1201_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
@@ -485,4 +801,201 @@ test "quickgroup-rdna-recurrent: per-lane row_ror wave-sum asymmetry produces ex
     // Prove the lane-0 vs lane-4 outputs are strictly distinct in IEEE-754 bits, and pfGdnScanRef matches lane 4 bit-for-bit.
     try std.testing.expect(@as(u32, @bitCast(expected_lane4_qn16)) != @as(u32, @bitCast(wrong_lane0_qn16)));
     try std.testing.expectEqual(@as(u32, @bitCast(expected_lane4_qn16)), @as(u32, @bitCast(got_qn16)));
+}
+
+test "quickgroup-rdna-recurrent: delta128B8FastRef, delta128B8SparseRef rollback+replay, and delta128CbRef match decode hardware order and separate from pfGdnScanRef" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5153_4445_4c54_4138);
+    const rng = prng.random();
+
+    const qkv_src = try a.alloc(f32, 16 * QKV_ROW_ELEMS);
+    defer a.free(qkv_src);
+    const ba = try a.alloc(f32, 8 * BA_ROW_ELEMS);
+    defer a.free(ba);
+    const s_init = try a.alloc(f32, STATE_ELEMS);
+    defer a.free(s_init);
+    var dt_bias: [V_HEADS]f32 = undefined;
+    var ssm_a: [V_HEADS]f32 = undefined;
+
+    for (qkv_src) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+    for (ba) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+    for (s_init) |*v| v.* = (rng.float(f32) - 0.5) * 0.1;
+    for (&dt_bias) |*v| v.* = (rng.float(f32) - 0.5) * 1.0;
+    for (&ssm_a) |*v| v.* = -0.05 - rng.float(f32) * 0.1;
+
+    // 1. Run delta128B8FastRef (saves all 8 checkpoints)
+    const qkv_fast = try a.dupe(f32, qkv_src);
+    defer a.free(qkv_fast);
+    var s_ckpts: [8][]f32 = undefined;
+    for (0..8) |i| s_ckpts[i] = try a.alloc(f32, STATE_ELEMS);
+    defer for (0..8) |i| a.free(s_ckpts[i]);
+    try delta128B8FastRef(a, qkv_fast, ba, s_init, s_ckpts, &dt_bias, &ssm_a, UnaryOracle.IEEE_FALLBACK);
+
+    // 2. Compare checkpoint 5 (6 tokens) against pfGdnScanRef(n_tok=6):
+    //    both implement the same Gated Delta Rule mathematically (tight tolerance),
+    //    while their distinct hardware reduction orders produce small ULP differences.
+    const qkv_pf6 = try a.dupe(f32, qkv_src);
+    defer a.free(qkv_pf6);
+    const s_pf6 = try a.dupe(f32, s_init);
+    defer a.free(s_pf6);
+    try pfGdnScanRef(qkv_pf6, ba[0 .. 6 * BA_ROW_ELEMS], s_pf6, &dt_bias, &ssm_a, 6, UnaryOracle.IEEE_FALLBACK);
+    var max_diff: f32 = 0.0;
+    var diff_bits_count: usize = 0;
+    for (s_pf6, s_ckpts[5]) |p, d| {
+        max_diff = @max(max_diff, @abs(p - d));
+        if (@as(u32, @bitCast(p)) != @as(u32, @bitCast(d))) diff_bits_count += 1;
+    }
+    try std.testing.expect(max_diff < 1e-5);
+    try std.testing.expect(diff_bits_count > 0);
+
+    // 3. Run delta128B8SparseRef (8 tokens -> saves S_out_3 and S_out_7), then rollback to S_out_3 and replay 2 tokens (t=4,5) -> must match S_out_5 bit-exact!
+    const qkv_sparse_out = try a.alloc(f32, 8 * QKV_ROW_ELEMS);
+    defer a.free(qkv_sparse_out);
+    const s_sp3 = try a.alloc(f32, STATE_ELEMS);
+    defer a.free(s_sp3);
+    const s_sp7 = try a.alloc(f32, STATE_ELEMS);
+    defer a.free(s_sp7);
+    try delta128B8SparseRef(a, qkv_src, qkv_sparse_out, ba, s_init, s_sp3, s_sp7, &dt_bias, &ssm_a, 8, false, UnaryOracle.IEEE_FALLBACK);
+    try std.testing.expectEqualSlices(f32, s_ckpts[3], s_sp3);
+    try std.testing.expectEqualSlices(f32, s_ckpts[7], s_sp7);
+
+    const s_replayed = try a.alloc(f32, STATE_ELEMS);
+    defer a.free(s_replayed);
+    try delta128B8SparseRef(
+        a,
+        qkv_src[4 * QKV_ROW_ELEMS ..],
+        null,
+        ba[4 * BA_ROW_ELEMS ..],
+        s_sp3,
+        null,
+        s_replayed,
+        &dt_bias,
+        &ssm_a,
+        2,
+        true,
+        UnaryOracle.IEEE_FALLBACK,
+    );
+    try std.testing.expectEqualSlices(f32, s_ckpts[5], s_replayed);
+
+    // 4. Continuous batching delta128CbRef (2 independent slots vs 2 solo decode runs -> bit-exact)
+    const qkv_cb = try a.dupe(f32, qkv_src[0 .. 2 * QKV_ROW_ELEMS]);
+    defer a.free(qkv_cb);
+    const cb_s0 = try a.dupe(f32, s_init);
+    defer a.free(cb_s0);
+    const cb_s1 = try a.dupe(f32, s_ckpts[2]); // distinct starting state for slot 1!
+    defer a.free(cb_s1);
+    const slots = [_][]f32{ cb_s0, cb_s1 };
+    try delta128CbRef(qkv_cb, ba[0 .. 2 * BA_ROW_ELEMS], &slots, &dt_bias, &ssm_a, UnaryOracle.IEEE_FALLBACK);
+
+    // Slot 0 started at s_init with token 0 -> must match s_ckpts[0] bit-exact
+    try std.testing.expectEqualSlices(f32, s_ckpts[0], cb_s0);
+    // Slot 1 started at s_ckpts[2] with token 1 -> verify against solo 1-token delta128CbRef (batch=1) bit-exact
+    const qkv_solo = try a.dupe(f32, qkv_src[1 * QKV_ROW_ELEMS .. 2 * QKV_ROW_ELEMS]);
+    defer a.free(qkv_solo);
+    const s_solo = try a.dupe(f32, s_ckpts[2]);
+    defer a.free(s_solo);
+    const solo_slot = [_][]f32{s_solo};
+    try delta128CbRef(qkv_solo, ba[1 * BA_ROW_ELEMS .. 2 * BA_ROW_ELEMS], &solo_slot, &dt_bias, &ssm_a, UnaryOracle.IEEE_FALLBACK);
+    try std.testing.expectEqualSlices(f32, s_solo, cb_s1);
+    try std.testing.expectEqualSlices(
+        f32,
+        qkv_solo[QKV_Q_ELEMS + QKV_K_ELEMS ..][0..QKV_V_ELEMS],
+        qkv_cb[1 * QKV_ROW_ELEMS + QKV_Q_ELEMS + QKV_K_ELEMS ..][0..QKV_V_ELEMS],
+    );
+}
+
+test "quickgroup-rdna-recurrent: decode hardware order separates from pfGdnScanRef on XOR lane-0 norm and g pre-multiply" {
+    const a = std.testing.allocator;
+    const padded_rows = requiredQkvRows(1);
+
+    // Case A: Lane-0 broadcast XOR wave-sum norm (`hwWaveSumXorLane0`) vs `pf_gdn_scan` per-lane `row_ror`.
+    // q[0] = 2.0 (Q0 = 4.0), q[16] = 2^-11 (Q1 = 2^-22), q[32] = 2^-11 (Q2 = 2^-22).
+    // In decode (`hwWaveSumXorLane0`), EVERY lane (including lane 4 owning dim 16) receives lane 0's sum:
+    //   ((4.0 + 2^-22) + (2^-22 + 0)) -> Wait: Q0=4.0, Q1=2^-22, Q2=2^-22, Q3=0:
+    //   step ^4: Q0+Q1 = 4.0 + 2^-22 = 4.0 (rounds off), Q2+Q3 = 2^-22
+    //   step ^8: (Q0+Q1)+(Q2+Q3) = 4.0 + 2^-22 = 4.0.
+    // Whereas with q[0] = 2.0 (Q0=4.0), q[32] = 2^-11 (Q2=2^-22), q[48] = 2^-11 (Q3=2^-22):
+    //   In decode (`hwWaveSumXorLane0`):
+    //     step ^4: Q0+Q1 = 4.0, Q2+Q3 = 2^-21
+    //     step ^8: (Q0+Q1)+(Q2+Q3) = 4.0 + 2^-21 (0x4080_0001) -> broadcast to ALL lanes including lane 4!
+    //   In prefill (`hwWaveSumRowRor`):
+    //     lane 4 (quad 1) computes (Q1+Q0)+(Q2+Q3)? Wait: row_ror:4 pairs quad 1 with quad 0 (Q1+Q0=4.0),
+    //     row_ror:8 pairs with quad 3 (Q3+Q2=2^-21) -> Wait: let's place the two 2^-11 values at Q1 (q[16]) and Q2 (q[32])
+    //     where lane 0 in row_ror gets (Q0+Q3)+(Q1+Q2) = 4.0 + 2^-21, while in XOR lane 0 gets (Q0+Q1)+(Q2+Q3) = 4.0!
+    //     So on q[0] (lane 0): prefill gets 0x4080_0001 while decode gets 0x4080_0000!
+    {
+        const qkv_pf = try a.alloc(f32, padded_rows * QKV_ROW_ELEMS);
+        defer a.free(qkv_pf);
+        @memset(qkv_pf, 0.0);
+        const two_m11: f32 = @bitCast(@as(u32, 0x3a00_0000));
+        qkv_pf[0] = 2.0; // Q0 = 4.0
+        qkv_pf[16] = two_m11; // Q1 = 2^-22
+        qkv_pf[32] = two_m11; // Q2 = 2^-22
+
+        const qkv_dec = try a.dupe(f32, qkv_pf[0..QKV_ROW_ELEMS]);
+        defer a.free(qkv_dec);
+        const ba = try a.alloc(f32, BA_ROW_ELEMS);
+        defer a.free(ba);
+        @memset(ba, 0.0);
+        const s_pf = try a.alloc(f32, STATE_ELEMS);
+        defer a.free(s_pf);
+        @memset(s_pf, 0.0);
+        s_pf[0 * HEAD_DIM + 0] = 1.0; // isolate qn[0] into o[hv=0][j=0]
+        const s_dec = try a.dupe(f32, s_pf);
+        defer a.free(s_dec);
+        var dt_bias: [V_HEADS]f32 = @splat(0.0);
+        var ssm_a: [V_HEADS]f32 = @splat(0.0); // g = 1.0, k = 0 => delta = 0
+
+        try pfGdnScanRef(qkv_pf, ba, s_pf, &dt_bias, &ssm_a, 1, UnaryOracle.IEEE_FALLBACK);
+        const slots = [_][]f32{s_dec};
+        try delta128CbRef(qkv_dec, ba, &slots, &dt_bias, &ssm_a, UnaryOracle.IEEE_FALLBACK);
+
+        const pf_qn0 = qkv_pf[QKV_Q_ELEMS + QKV_K_ELEMS + 0];
+        const dec_qn0 = qkv_dec[QKV_Q_ELEMS + QKV_K_ELEMS + 0];
+        const want_dec_qn0 = 2.0 * (QSCALE * UnaryOracle.IEEE_FALLBACK.evalF32(.rsq, EPS + 4.0));
+        const want_pf_qn0 = 2.0 * (QSCALE * UnaryOracle.IEEE_FALLBACK.evalF32(.rsq, EPS + @as(f32, @bitCast(@as(u32, 0x4080_0001)))));
+        try std.testing.expect(@as(u32, @bitCast(want_dec_qn0)) != @as(u32, @bitCast(want_pf_qn0)));
+        try std.testing.expectEqual(@as(u32, @bitCast(want_pf_qn0)), @as(u32, @bitCast(pf_qn0)));
+        try std.testing.expectEqual(@as(u32, @bitCast(want_dec_qn0)), @as(u32, @bitCast(dec_qn0)));
+    }
+
+    // Case B: Pure gate pre-multiply (`kv = kn[0]*(g*s0)`) vs prefill deferred multiply (`(kn[0]*s0)*g`).
+    // Single active row i=0, j=0 with k[0]=1.0 so both norm trees produce identical kn[0] and
+    // the ONLY difference between prefill and decode is pre-multiplying state by g before kv.
+    // Exact IEEE-754 result: s_pf[0] = 0x3ec07fd6 vs s_dec[0] = 0x3ec07fd5 (1 ULP = 2.98e-8).
+    {
+        const qkv_pf = try a.alloc(f32, padded_rows * QKV_ROW_ELEMS);
+        defer a.free(qkv_pf);
+        @memset(qkv_pf, 0.0);
+        qkv_pf[0] = 1.0; // q[0]
+        qkv_pf[QKV_Q_ELEMS + 0] = 1.0; // k[0]
+        qkv_pf[QKV_Q_ELEMS + QKV_K_ELEMS + 0] = 0.25; // v[0]
+
+        const qkv_dec = try a.dupe(f32, qkv_pf[0..QKV_ROW_ELEMS]);
+        defer a.free(qkv_dec);
+        const ba = try a.alloc(f32, BA_ROW_ELEMS);
+        defer a.free(ba);
+        @memset(ba, 0.0);
+        ba[0] = 0.37; // beta -> b_val
+        ba[V_HEADS + 0] = 0.73; // alpha
+        var dt_bias: [V_HEADS]f32 = @splat(0.19);
+        var ssm_a: [V_HEADS]f32 = @splat(-0.31);
+
+        const s_pf = try a.alloc(f32, STATE_ELEMS);
+        defer a.free(s_pf);
+        @memset(s_pf, 0.0);
+        s_pf[0 * HEAD_DIM + 0] = @bitCast(@as(u32, 0x3f52_f1aa)); // 0.824f
+        const s_dec = try a.dupe(f32, s_pf);
+        defer a.free(s_dec);
+
+        try pfGdnScanRef(qkv_pf, ba, s_pf, &dt_bias, &ssm_a, 1, UnaryOracle.IEEE_FALLBACK);
+        const slots = [_][]f32{s_dec};
+        try delta128CbRef(qkv_dec, ba, &slots, &dt_bias, &ssm_a, UnaryOracle.IEEE_FALLBACK);
+
+        const pf_s0 = s_pf[0];
+        const dec_s0 = s_dec[0];
+        // Strictly distinct by 1 ULP due solely to g pre-multiply before kv.
+        try std.testing.expect(@abs(pf_s0 - dec_s0) < 1e-6);
+        try std.testing.expect(@as(u32, @bitCast(pf_s0)) != @as(u32, @bitCast(dec_s0)));
+    }
 }

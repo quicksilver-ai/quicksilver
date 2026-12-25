@@ -3,6 +3,13 @@
 # `kernels/gfx1201/pf_gdn_scan.s` is a derived GFX12 ISA translation produced by upstream
 # `arch/gfx1151/engines/qwen4ctx/gfx12_asm.py` at the pinned commit; its `sha256` records
 # the local translated file digest.
+# `k_delta128_{b8_fast,b8_sparse,cb}` gfx1151 files are modified from upstream translator output (forward_progress 1 -> 0); gfx1201 copies split VOPD same-bank pairs for LLVM 19.1.1.
 local_path	source_repo	commit_sha	source_path	license	sha256
 kernels/gfx1151/pf_gdn_scan.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/pf_gdn_scan.s	MIT	5acbd6e3a680b8a9d65d7afe98b851435c69c5b5785391b0bdef529cc180c481
 kernels/gfx1201/pf_gdn_scan.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/pf_gdn_scan.s	MIT	90505170c81ce8c124cec5f9b237e70401a06d6acf8f1855012c2360f8c16475
+kernels/gfx1151/k_delta128_b8_fast.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_delta128_b8_fast.asm	MIT	cd7e1c785490acb3104548b186925fc85fb3327d4cb7e86da3957e3d05436a02
+kernels/gfx1151/k_delta128_b8_sparse.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4-dflash2/q4_kernels/k_delta128_b8_sparse.asm	MIT	8d257d6309e17a416aba2d731eb6243dfa06fcc4964c3141aeade06b5f9098fd
+kernels/gfx1151/k_delta128_cb.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_delta128_cb.asm	MIT	09102bd72a1d1da1b4ed34e452dd79a4459d34f140272f2fbad086c88f622259
+kernels/gfx1201/k_delta128_b8_fast.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_delta128_b8_fast.asm	MIT	0afc1a78bdb01ee77a3db8ebdc1f57feabcfbb310b26191a3be6a2075489dfc8
+kernels/gfx1201/k_delta128_b8_sparse.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4-dflash2/q4_kernels/k_delta128_b8_sparse.asm	MIT	7eaf493eafa1a27559f731751ead6f6ddf4c3134e10559ffc5b7a09b03b394f9
+kernels/gfx1201/k_delta128_cb.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1201/engines/qwen4/kernels/k_delta128_cb.asm	MIT	7ecc3cc2b0894a1bd1e469e9f5c2fc64234475ae3a567ce30d115074ebe539e1
