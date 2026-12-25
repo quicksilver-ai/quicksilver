@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Single-owner per-request speculative decoding session (`RoundSession`) for `quickdraft`.
+//!
+//! Unifies the host round-state invariants from `mlx-serve` (`sdk/spec/rounds.zig`,
+//! `engines/mlx/spec/dspark.zig`, `engines/mlx/plugin_driver.zig`) into one pure-Zig state
+//! machine so standalone model engines (`qwen4`, `ds41`, and future runners) own only GPU
+//! forward/draft/commit execution:
+//! - Single token-count invariant: `completion_tokens` counts committed tokens before the
+//!   pending `anchor` token; `streamed == completion_tokens + 1` on every active round after `t1`.
+//! - Three-state `Policy` union (`.unconditional_draft`, `.controlled`, `.plain_only`).
+//! - `roundBudget()` enforces both `capAcceptedForTokenBudget` and `context_window -| pos -| 1`.
+//! - `staysPlain()` runs before `planRound()` using committed-only `lookup.tailAgreement()` and
+//!   uncapped `ctl.drafted(native_block).rows == 1`.
+//! - `commitPlain` / `commitSpec` clamp sink emission to `max_tokens -| streamed` BEFORE scanning
+//!   EOS so an out-of-budget trailing EOS never leaks as `.stop`.
+//! - `RoundPlan` is the sole authority for both solo and grouped execution (never bypassed).
+
+const std = @import("std");
+const tree_mod = @import("tree.zig");
+const verify_mod = @import("verify.zig");
+const lookup_mod = @import("lookup.zig");
+const rounds_mod = @import("rounds.zig");
+
+pub const SessionError = error{
+    OutOfMemory,
+    InvalidConfig,
+    InvalidState,
+    InvalidShape,
+};
+
+pub const SpecArm = enum {
+    off,
+    greedy,
+    stochastic,
+};
+
+/// Pure-data request sampling profile for `selectArm` (exact parity with `mlx-serve` `dsparkArmFor`).
+pub const SamplingProfile = struct {
+    temperature: f32 = 0.0,
+    top_k: u32 = 0,
+    /// True when repeat, presence, or frequency penalties are active.
+    penalized: bool = false,
+    /// True when a grammar / structured-output constraint is active.
+    has_constraint: bool = false,
+    /// Non-zero when top-logprobs are requested.
+    logprobs_n: u32 = 0,
+    /// Optional separate temperature used during a thinking phase (`think_bound`).
+    thinking_temperature: ?f32 = null,
+
+    /// Decide whether speculative decoding is off, greedy, or stochastic.
+    pub fn selectArm(self: SamplingProfile) SpecArm {
+        if (self.penalized or self.has_constraint or self.logprobs_n > 0) return .off;
+        if (!std.math.isFinite(self.temperature)) return .off;
+        if (self.thinking_temperature) |tt| {
+            if (!std.math.isFinite(tt)) return .off;
+            if (self.top_k != 1 and (self.temperature < 0.01) != (tt < 0.01)) return .off;
+        }
+        return if (self.temperature < 0.01 or self.top_k == 1) .greedy else .stochastic;
+    }
+};
+
+/// Three-state round-selection policy.
+pub const SessionPolicy = union(enum) {
+    /// Draft every round even without a calibrated ladder (`round_ms = &.{}`).
+    unconditional_draft,
+    /// Calibrated startup ladder + per-request conditional acceptance + copy-ahead stats.
+    controlled: rounds_mod.RoundController,
+    /// No ladder and not unconditional: always stays plain.
+    plain_only,
+};
+
+pub const FinishReason = enum {
+    none,
+    stop,
+    length,
+    context_limit,
+};
+
+/// Authoritative per-round execution plan emitted by `RoundSession.planRound()`.
+pub const RoundPlan = union(enum) {
+    plain,
+    copy: struct {
+        drafts: u32,
+        suffix: u32,
+        tree: tree_mod.TreeDraft,
+    },
+    draft: struct {
+        cap: u32,
+        round_ms: []const f32,
+    },
+
+    pub fn isCopy(self: *const RoundPlan) bool {
+        return self.* == .copy;
+    }
+};
+
+/// Deterministic sink emission & termination plan returned by `commitPlain` / `commitSpec`.
+pub const SinkCommitPlan = struct {
+    emitted_tokens: [tree_mod.MAX_TREE_NODES]i32 = @splat(0),
+    emitted_len: usize = 0,
+    committed_count: u32 = 0,
+    accepted_drafts: u32 = 0,
+    next_anchor: i32 = 0,
+    finish_reason: FinishReason = .none,
+    hit_eos: bool = false,
+
+    pub fn emittedTokens(self: *const SinkCommitPlan) []const i32 {
+        return self.emitted_tokens[0..self.emitted_len];
+    }
+};
+
+pub const RoundSessionConfig = struct {
+    /// Committed prompt length (KV position before `t1` is forwarded).
+    prompt_len: u32,
+    /// Maximum completion tokens requested (`0` finishes immediately with `.length`).
+    max_tokens: u32,
+    /// Hard model context window (`pos + 1 + drafts <= context_window`).
+    context_window: u32,
+    /// Raw model drafter block size including anchor (e.g., `8` for DFlash2 -> `native_block = 7`).
+    /// `0` or `1` means no model drafter (copy-ahead can still run if a ladder is provided).
+    raw_block: u32 = 0,
+    /// First token `t1` sampled from prompt prefill logits (pending anchor; NOT yet in KV).
+    first_token: i32 = 0,
+    /// EOS / stop token IDs checked on `first_token` and on every committed round.
+    eos_tokens: []const i32 = &.{},
+    sampling: SamplingProfile = .{},
+    /// Default stays `.exact`; `.typical` and `.tokenv3` are opt-in.
+    acceptance_mode: verify_mod.AcceptanceMode = .exact,
+    /// Optional calibrated startup ladder (`null` + `!every_round` -> `.plain_only`).
+    ladder: ?rounds_mod.RoundLadder = null,
+    /// Force drafting every round even when `ladder == null`.
+    every_round: bool = false,
+    depth_bounds: rounds_mod.DepthBounds = .{},
+    lookup_cfg: lookup_mod.SuffixIndexConfig = .{},
+    /// Optional initial prompt tokens for suffix lookup / copy-ahead.
+    prompt_tokens: []const u32 = &.{},
+    /// Queue `prompt_tokens` lazily off the TTFT critical path when `true`.
+    defer_prompt_index: bool = true,
+};
+
+/// Single-owner speculative round-control state machine for one decode request.
+pub const RoundSession = struct {
+    pos: u32,
+    completion_tokens: u32,
+    streamed: u32,
+    max_tokens: u32,
+    context_window: u32,
+    native_block: u32,
+    anchor: i32,
+    arm: SpecArm,
+    acceptance_mode: verify_mod.AcceptanceMode,
+    policy: SessionPolicy,
+    depth_bounds: rounds_mod.DepthBounds,
+    lookup: lookup_mod.SuffixIndex,
+    finished: bool,
+    finish_reason: FinishReason,
+    spec_rounds: u64 = 0,
+    copy_rounds: u64 = 0,
+    plain_rounds: u64 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, cfg: RoundSessionConfig) SessionError!RoundSession {
+        cfg.depth_bounds.validate() catch return SessionError.InvalidConfig;
+        if (cfg.prompt_len > cfg.context_window) return SessionError.InvalidConfig;
+
+        const arm = cfg.sampling.selectArm();
+        const prior: f32 = if (arm == .greedy)
+            rounds_mod.RoundAcceptance.GREEDY
+        else
+            rounds_mod.RoundAcceptance.SAMPLED;
+
+        const policy: SessionPolicy = if (arm == .off)
+            .plain_only
+        else if (cfg.every_round)
+            .unconditional_draft
+        else if (cfg.ladder) |lad|
+            .{ .controlled = .{ .ladder = lad, .acc = .{ .prior = prior } } }
+        else
+            .plain_only;
+
+        var idx = lookup_mod.SuffixIndex.initWithConfig(allocator, cfg.lookup_cfg);
+        errdefer idx.deinit();
+        if (cfg.prompt_tokens.len > 0) {
+            if (cfg.defer_prompt_index) {
+                idx.deferPrompt(cfg.prompt_tokens) catch return SessionError.OutOfMemory;
+            } else {
+                idx.extend(cfg.prompt_tokens) catch return SessionError.OutOfMemory;
+            }
+        }
+
+        const native_block: u32 = @min(cfg.raw_block -| 1, rounds_mod.MAX_DRAFTS);
+
+        var s: RoundSession = .{
+            .pos = cfg.prompt_len,
+            .completion_tokens = 0,
+            .streamed = 0,
+            .max_tokens = cfg.max_tokens,
+            .context_window = cfg.context_window,
+            .native_block = native_block,
+            .anchor = cfg.first_token,
+            .arm = arm,
+            .acceptance_mode = cfg.acceptance_mode,
+            .policy = policy,
+            .depth_bounds = cfg.depth_bounds,
+            .lookup = idx,
+            .finished = false,
+            .finish_reason = .none,
+        };
+
+        // Handle boundary terminations immediately on `t1` with zero throwaway forwards:
+        if (cfg.max_tokens == 0) {
+            s.finished = true;
+            s.finish_reason = .length;
+        } else if (isEos(cfg.first_token, cfg.eos_tokens)) {
+            s.finished = true;
+            s.finish_reason = .stop;
+        } else {
+            // `t1` is emitted to the client sink; `completion_tokens` remains 0 until `t1` is
+            // forwarded into KV on the next round (`streamed == completion_tokens + 1`).
+            s.streamed = 1;
+            if (s.streamed >= s.max_tokens) {
+                s.finished = true;
+                s.finish_reason = .length;
+            } else if (s.pos >= s.context_window) {
+                s.finished = true;
+                s.finish_reason = .context_limit;
+            }
+        }
+        return s;
+    }
+
+    pub fn deinit(self: *RoundSession) void {
+        self.lookup.deinit();
+    }
+
+    pub fn isActive(self: *const RoundSession) bool {
+        return !self.finished and self.streamed < self.max_tokens and self.pos < self.context_window;
+    }
+
+    /// Maximum draft tokens allowed this round alongside the pending `anchor` token,
+    /// respecting both `max_tokens` (via `capAcceptedForTokenBudget`) and `context_window`
+    /// (`pos + 1 + drafts <= context_window`).
+    pub fn roundBudget(self: *const RoundSession) u32 {
+        if (!self.isActive()) return 0;
+        const tok_budget = verify_mod.capAcceptedForTokenBudget(
+            rounds_mod.MAX_DRAFTS,
+            self.completion_tokens,
+            self.max_tokens,
+        );
+        const ctx_cap = self.context_window -| self.pos -| 1;
+        return @min(tok_budget, ctx_cap);
+    }
+
+    /// True when the next step should stay on the plain serial path without querying `matchBest`.
+    /// Uses committed-only `lookup.tailAgreement() >= STRONG_SUFFIX` and uncapped `native_block`.
+    pub fn staysPlain(self: *const RoundSession) bool {
+        if (self.arm == .off or !self.isActive()) return true;
+        if (self.roundBudget() == 0) return true;
+        return switch (self.policy) {
+            .plain_only => true,
+            .unconditional_draft => self.native_block == 0,
+            .controlled => |*ctl| blk: {
+                if (self.lookup.tailAgreement() >= lookup_mod.STRONG_SUFFIX) break :blk false;
+                if (self.depth_bounds.pinned() != null and self.native_block > 0) break :blk false;
+                break :blk ctl.drafted(self.native_block).rows == 1;
+            },
+        };
+    }
+
+    /// Effective acceptance rule for `plan` (copied context drafts ALWAYS stay `.exact`).
+    pub fn effectiveAcceptanceMode(self: *const RoundSession, plan: *const RoundPlan) verify_mod.AcceptanceMode {
+        return verify_mod.draftRule(self.acceptance_mode, plan.isCopy());
+    }
+
+    /// Choose the authoritative plan for the next round (`.plain`, `.copy`, or `.draft`).
+    /// Flushes any deferred prompt before checking `tailAgreement` / `matchBest` on active spec requests.
+    pub fn planRound(self: *RoundSession) SessionError!RoundPlan {
+        if (!self.isActive()) return .plain;
+        const budget = self.roundBudget();
+        if (self.arm == .off or budget == 0) return .plain;
+
+        // Flush deferred prompt lazily once we enter speculative planning (off TTFT).
+        if (self.policy == .controlled and self.lookup.hasDeferredPrompt()) {
+            self.lookup.flushDeferredPrompt() catch return SessionError.OutOfMemory;
+        }
+
+        if (self.staysPlain()) return .plain;
+
+        return switch (self.policy) {
+            .plain_only => .plain,
+            .unconditional_draft => blk: {
+                const block_cap = @min(self.native_block, budget);
+                const w = self.depth_bounds.plannerWidth(block_cap, block_cap);
+                if (w == 0) break :blk .plain;
+                break :blk .{ .draft = .{ .cap = w, .round_ms = &.{} } };
+            },
+            .controlled => |*ctl| blk: {
+                const copy_cap = self.depth_bounds.lookupCap(@min(rounds_mod.MAX_DRAFTS, budget));
+                var suffix: u32 = 0;
+                var copy_slice: []const u32 = &.{};
+                if (copy_cap > 0) {
+                    if (self.lookup.matchBest(@bitCast(self.anchor), copy_cap)) |m| {
+                        if (m.suffix >= lookup_mod.STRONG_SUFFIX and m.draft.len > 0) {
+                            suffix = m.suffix;
+                            copy_slice = m.draft;
+                        }
+                    }
+                }
+
+                const block_cap = @min(self.native_block, budget);
+                const chosen = ctl.choose(block_cap, suffix, @intCast(copy_slice.len));
+                switch (chosen.kind) {
+                    .copy => {
+                        const take: usize = @min(@as(usize, chosen.drafts), copy_slice.len);
+                        if (take == 0) break :blk .plain;
+                        var draft_i32: [rounds_mod.MAX_DRAFTS]i32 = undefined;
+                        for (copy_slice[0..take], 0..) |tok, i| draft_i32[i] = @bitCast(tok);
+                        const tree = tree_mod.TreeDraft.fromLinearDraft(self.anchor, draft_i32[0..take]) catch {
+                            return SessionError.InvalidShape;
+                        };
+                        break :blk .{ .copy = .{
+                            .drafts = @intCast(take),
+                            .suffix = suffix,
+                            .tree = tree,
+                        } };
+                    },
+                    .draft => {
+                        const w = self.depth_bounds.plannerWidth(chosen.drafts, block_cap);
+                        if (w == 0) break :blk .plain;
+                        break :blk .{ .draft = .{
+                            .cap = w,
+                            .round_ms = ctl.ladder.roundMs(),
+                        } };
+                    },
+                    .plain => {
+                        if (self.depth_bounds.pinned()) |pin| {
+                            const w = @min(pin, block_cap);
+                            if (w > 0) break :blk .{ .draft = .{
+                                .cap = w,
+                                .round_ms = ctl.ladder.roundMs(),
+                            } };
+                        }
+                        break :blk .plain;
+                    },
+                }
+            },
+        };
+    }
+
+    /// Commit a plain step that forwarded `self.anchor` and sampled `next_token`.
+    /// Indexes committed `self.anchor` (NOT `next_token`), calls `ctl.acc.idle()`, and clamps
+    /// sink emission to `max_tokens -| streamed` before checking EOS.
+    pub fn commitPlain(
+        self: *RoundSession,
+        next_token: i32,
+        eos_tokens: []const i32,
+    ) SessionError!SinkCommitPlan {
+        if (self.finished) return SessionError.InvalidState;
+        const anchor_u32 = [_]u32{@bitCast(self.anchor)};
+        self.lookup.extend(&anchor_u32) catch return SessionError.OutOfMemory;
+
+        self.pos += 1;
+        self.completion_tokens += 1;
+        self.plain_rounds += 1;
+        switch (self.policy) {
+            .controlled => |*ctl| ctl.acc.idle(),
+            else => {},
+        }
+
+        return self.finalizeSinkEmission(&.{}, next_token, 1, 0, eos_tokens);
+    }
+
+    /// Commit a speculative round (`.copy` or `.draft`) that committed `self.anchor` plus
+    /// `accepted_tokens` (`k_commit = 1 + accepted_tokens.len`) and produced `next_token`.
+    /// Clamps sink emission to `max_tokens -| streamed` BEFORE scanning EOS so out-of-budget
+    /// trailing EOS tokens never leak as `.stop`.
+    pub fn commitSpec(
+        self: *RoundSession,
+        plan: *const RoundPlan,
+        accepted_tokens: []const i32,
+        next_token: i32,
+        verified_drafts: u32,
+        eos_tokens: []const i32,
+    ) SessionError!SinkCommitPlan {
+        if (self.finished) return SessionError.InvalidState;
+        if (plan.* == .plain) return SessionError.InvalidState;
+        if (accepted_tokens.len + 1 > tree_mod.MAX_TREE_NODES) return SessionError.InvalidShape;
+
+        const acc: u32 = @intCast(accepted_tokens.len);
+        const k_commit: u32 = 1 + acc;
+
+        // Index only committed tokens (`[anchor] ++ accepted_tokens`), never `next_token`.
+        var committed_u32: [tree_mod.MAX_TREE_NODES]u32 = undefined;
+        committed_u32[0] = @bitCast(self.anchor);
+        for (accepted_tokens, 0..) |tok, i| committed_u32[1 + i] = @bitCast(tok);
+        self.lookup.extend(committed_u32[0..k_commit]) catch return SessionError.OutOfMemory;
+
+        self.pos += k_commit;
+        self.completion_tokens += k_commit;
+        self.spec_rounds += 1;
+
+        switch (plan.*) {
+            .copy => |cp| {
+                self.copy_rounds += 1;
+                switch (self.policy) {
+                    .controlled => |*ctl| {
+                        if (verified_drafts > 0) ctl.copy.observe(cp.suffix, verified_drafts, acc);
+                    },
+                    else => {},
+                }
+            },
+            .draft => {
+                switch (self.policy) {
+                    .controlled => |*ctl| ctl.acc.observe(@max(verified_drafts, 1), acc),
+                    else => {},
+                }
+            },
+            .plain => unreachable,
+        }
+
+        return self.finalizeSinkEmission(accepted_tokens, next_token, k_commit, acc, eos_tokens);
+    }
+
+    /// Convenience wrapper committing a `quickdraft.VerifyResult` directly against `plan`.
+    pub fn commitVerifyResult(
+        self: *RoundSession,
+        plan: *const RoundPlan,
+        vr: *const verify_mod.VerifyResult,
+        verified_drafts: u32,
+        eos_tokens: []const i32,
+    ) SessionError!SinkCommitPlan {
+        if (vr.emitted_len == 0 or vr.emitted_len != vr.accepted_nodes_len) {
+            return SessionError.InvalidShape;
+        }
+        const acc = vr.draftAcceptedCount();
+        return self.commitSpec(
+            plan,
+            vr.emitted_tokens[0..acc],
+            vr.bonus_token,
+            verified_drafts,
+            eos_tokens,
+        );
+    }
+
+    fn finalizeSinkEmission(
+        self: *RoundSession,
+        accepted_tokens: []const i32,
+        next_token: i32,
+        k_commit: u32,
+        acc: u32,
+        eos_tokens: []const i32,
+    ) SinkCommitPlan {
+        var out: SinkCommitPlan = .{
+            .committed_count = k_commit,
+            .accepted_drafts = acc,
+            .next_anchor = next_token,
+        };
+
+        // Clamp total candidate emission `[accepted_tokens..., next_token]` to remaining sink
+        // room BEFORE scanning EOS so an out-of-budget `next_token == EOS` ends `.length`.
+        const room: usize = self.max_tokens -| self.streamed;
+        const total_candidates: usize = accepted_tokens.len + 1;
+        const limit: usize = @min(room, total_candidates);
+
+        var emitted: usize = 0;
+        var hit_eos = false;
+        for (0..limit) |i| {
+            const tok = if (i < accepted_tokens.len) accepted_tokens[i] else next_token;
+            if (isEos(tok, eos_tokens)) {
+                hit_eos = true;
+                break;
+            }
+            out.emitted_tokens[emitted] = tok;
+            emitted += 1;
+        }
+
+        out.emitted_len = emitted;
+        out.hit_eos = hit_eos;
+        self.streamed += @intCast(emitted);
+        self.anchor = next_token;
+
+        if (hit_eos) {
+            self.finished = true;
+            self.finish_reason = .stop;
+        } else if (self.streamed >= self.max_tokens) {
+            self.finished = true;
+            self.finish_reason = .length;
+        } else if (self.pos >= self.context_window) {
+            self.finished = true;
+            self.finish_reason = .context_limit;
+        }
+        out.finish_reason = self.finish_reason;
+        return out;
+    }
+
+    fn isEos(tok: i32, eos_tokens: []const i32) bool {
+        for (eos_tokens) |e| {
+            if (tok == e) return true;
+        }
+        return false;
+    }
+};

@@ -9,7 +9,7 @@
 //! - `qd_tree_*` (512-node speculative tree builder, causal masks, paths)
 //! - `qd_verify_*` (target-match greedy/sample-and-compare, full-vocab SpecInfer with `QdProposalKind`, Philox PRNG)
 //! - `qd_planner_*` (EV width optimizer, IRLS VerifyBudget, StepCosts, Splash-Tree allocator, Handle-keyed stats)
-//! - `qd_ngram_*` (O(1) rolling-hash suffix prompt-lookup drafter)
+//! - `qd_ngram_*` (variable-order suffix prompt-lookup handle backed by `SuffixIndex.lookupTail`)
 //! - `qd_batch_pool_*` (`B=1..64` generation-tagged handle + round pack/commit/abort/KV-rewind coordinator)
 
 const std = @import("std");
@@ -275,7 +275,7 @@ fn fromTreeErr(err: tree_mod.TreeError) ApiError {
 fn fromVerifyErr(err: verify_mod.VerifyError) ApiError {
     return switch (err) {
         error.EmptyTree => error.Empty,
-        error.InvalidProposal, error.InvalidSeed => error.InvalidArg,
+        error.InvalidProposal, error.InvalidSeed, error.ConflictingAcceptanceModes, error.InvalidAcceptanceValue => error.InvalidArg,
         error.InvalidShape, error.EmptyVocab, error.BatchTooLarge, error.ScratchTooSmall, error.TokenOutOfVocab => error.InvalidShape,
     };
 }

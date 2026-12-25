@@ -893,6 +893,7 @@ test "quickdraft.c_abi: cabi_error auditExports, auditNonExportModule, and audit
     try cabi_error.auditNonExportModule(@embedFile("drafters.zig"));
     try cabi_error.auditNonExportModule(@embedFile("lookup.zig"));
     try cabi_error.auditNonExportModule(@embedFile("rounds.zig"));
+    try cabi_error.auditNonExportModule(@embedFile("session.zig"));
     try cabi_error.auditNonExportModule(@embedFile("tree_draft.zig"));
     try cabi_error.auditNonExportModule(@embedFile("root.zig"));
 
@@ -1322,9 +1323,14 @@ test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped 
         const pb = try pool.packTrees(&.{ h1, h2 }, &.{ &t1, &t2 }, true, &toks, &pos, null);
         try std.testing.expectEqual(@as(u16, 5), pb.uniform_width);
 
-        // 2a. verifyGreedyWithOptions(max_emit_tokens = 0) produces emitted_len == 0 -> refused without mutating slot!
-        const vr_zero_budget = try qd.verifyGreedyWithOptions(&t1, &.{ 11, 12, 99 }, .{ .max_emit_tokens = 0 });
-        try std.testing.expectEqual(@as(usize, 0), vr_zero_budget.emitted_len);
+        // 2a. max_emit_tokens == 0 is refused directly by verify (InvalidShape), AND a synthetic
+        //     0-emitted VerifyResult is still refused by BatchDraftPool without mutating the slot!
+        try std.testing.expectError(
+            qd.VerifyError.InvalidShape,
+            qd.verifyGreedyWithOptions(&t1, &.{ 11, 12, 99 }, .{ .max_emit_tokens = 0 }),
+        );
+        var vr_zero_budget: qd.VerifyResult = .{ .accepted_nodes_len = 1, .emitted_len = 0 };
+        vr_zero_budget.accepted_nodes[0] = 0;
         try std.testing.expectError(
             qd.DrafterError.InvalidShape,
             pool.commitSingleSlot(h1, pb.slot_rounds[0], &vr_zero_budget),
@@ -2304,4 +2310,351 @@ test "quickdraft.rounds (#1100 PR2): chooseRows 2% tie, Timing/Ladder/parseFixed
     try std.testing.expectEqual(@as(u32, 4), (qd.DepthBounds{ .max = 4 }).lookupCap(8));
     try std.testing.expectEqual(@as(u32, 1), try qd.DepthBounds.parseClamped("0", 8));
     try std.testing.expectError(qd.DepthBoundsError.NotADepth, qd.DepthBounds.parseDepth("0", 8));
+}
+
+// ── 9. #1100 PR 3: Acceptance Modes, Lazy Stochastic Verify & RoundSession ──
+
+test "quickdraft.verify (#1100 PR3): AcceptanceMode (exact default, opt-in typical/tokenv3, copy stays exact) and verifyTreeStochasticLazy parity" {
+    // 1. Parse & mode metadata (exact is default; conflicting or out-of-range refused).
+    try std.testing.expectEqual(qd.AcceptanceMode.exact, try qd.verify.parseAcceptanceMode(null, null));
+    try std.testing.expectEqual(qd.AcceptanceMode{ .typical = .{ .delta = 0.2, .eps = 1.0 } }, try qd.verify.parseAcceptanceMode("0.2", null));
+    try std.testing.expectEqual(qd.AcceptanceMode{ .tokenv3 = 0.95 }, try qd.verify.parseAcceptanceMode(null, "0.95"));
+    try std.testing.expectError(qd.VerifyError.ConflictingAcceptanceModes, qd.verify.parseAcceptanceMode("0.2", "0.95"));
+    try std.testing.expectError(qd.VerifyError.InvalidAcceptanceValue, qd.verify.parseAcceptanceMode("0", null));
+    try std.testing.expectError(qd.VerifyError.InvalidAcceptanceValue, qd.verify.parseAcceptanceMode(null, "1.1"));
+    try std.testing.expectEqualStrings("exact", qd.verify.acceptanceModeName(.exact));
+    try std.testing.expectEqual(qd.AcceptanceMode.exact, qd.verify.acceptanceModeFromName("exact").?);
+    try std.testing.expect(qd.verify.acceptanceModeFromName("unknown") == null);
+
+    // Copied drafts ALWAYS stay .exact under draftRule.
+    const typ_mode: qd.AcceptanceMode = .{ .typical = .{ .delta = 0.2, .eps = 0.09 } };
+    try std.testing.expectEqual(qd.AcceptanceMode.exact, qd.draftRule(typ_mode, true));
+    try std.testing.expectEqual(typ_mode, qd.draftRule(typ_mode, false));
+
+    // 2. Typical threshold + eps cap + non-finite guards.
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), qd.verify.typicalThreshold(&.{ 0.5, 0.5, 0.0 }, 0.2, 1.0), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.09), qd.verify.typicalThreshold(&.{ 1.0, 0.0 }, 0.3, 0.09), 1e-12);
+    try std.testing.expect(!qd.verify.typicalAccept(0.1, 0.1));
+    try std.testing.expect(qd.verify.typicalAccept(0.100001, 0.1));
+    try std.testing.expect(qd.verify.typicalAccept(1.0, 1.0));
+    try std.testing.expect(!qd.verify.typicalAccept(std.math.nan(f32), 0.5));
+    try std.testing.expectEqual(@as(f32, 0.0), qd.verify.specAcceptProb(std.math.nan(f32), 0.5));
+
+    // 3. TokenV3 Equation 11 oracle check.
+    const p3 = [_]f64{ 0.8, 0.19, 0.01 };
+    const q3 = [_]f64{ 0.1, 0.2, 0.7 };
+    var pi3: [3]f64 = undefined;
+    try qd.verify.tokenV3Target(&p3, &q3, 0.95, &pi3);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.66), pi3[0], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.333), pi3[1], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.007), pi3[2], 1e-12);
+
+    // 4. verifyTreeStochasticLazy bit-exact parity with verifyStochasticFullVocab (.point_mass) + lazy visit check.
+    const RowDist = struct {
+        probs: []const f32,
+
+        pub fn probOf(self: @This(), tok: i32) f64 {
+            if (tok < 0 or @as(usize, @intCast(tok)) >= self.probs.len) return 0.0;
+            return @floatCast(self.probs[@intCast(tok)]);
+        }
+
+        pub fn sampleResidual(self: @This(), rejected: []const i32, rem_mass: f64, u: f64) i32 {
+            var buf: [8]f32 = @splat(0.0);
+            for (self.probs, 0..) |pv, idx| {
+                var is_rej = false;
+                for (rejected) |r| {
+                    if (r == @as(i32, @intCast(idx))) {
+                        is_rej = true;
+                        break;
+                    }
+                }
+                if (!is_rej and rem_mass > qd.verify.RESIDUAL_FLOOR) {
+                    buf[idx] = @floatCast(@as(f64, @floatCast(pv)) / rem_mass);
+                } else if (!is_rej) {
+                    buf[idx] = pv;
+                }
+            }
+            return qd.sampleCategorical(buf[0..self.probs.len], @floatCast(u)) catch 0;
+        }
+
+        pub fn typicalThreshold(self: @This(), delta: f64, eps: f64) f64 {
+            var p64: [8]f64 = undefined;
+            for (self.probs, 0..) |pv, i| p64[i] = @floatCast(pv);
+            return qd.verify.typicalThreshold(p64[0..self.probs.len], delta, eps);
+        }
+
+        pub fn peakProb(self: @This()) f64 {
+            var pk: f64 = 0.0;
+            for (self.probs) |pv| pk = @max(pk, @as(f64, @floatCast(pv)));
+            return pk;
+        }
+    };
+
+    const Provider = struct {
+        vocab: usize,
+        rows: []const f32,
+        visited: usize = 0,
+
+        pub fn prepareRow(self: *@This(), node_idx: u16) RowDist {
+            self.visited += 1;
+            const start = @as(usize, node_idx) * self.vocab;
+            return .{ .probs = self.rows[start .. start + self.vocab] };
+        }
+    };
+
+    var tree = qd.TreeDraft.initRoot(0);
+    const c1 = try tree.addChild(0, 1, 0.7);
+    _ = try tree.addChild(c1, 2, 0.8);
+    _ = try tree.addChild(0, 3, 0.3);
+
+    const vocab: usize = 4;
+    const tprobs = [_]f32{
+        // node 0: favors tok 1 (0.7) and tok 3 (0.2)
+        0.05, 0.70, 0.05, 0.20,
+        // node 1: favors tok 2 (0.8)
+        0.05, 0.05, 0.80, 0.10,
+        // node 2: favors tok 3 (0.6)
+        0.10, 0.10, 0.20, 0.60,
+        // node 3: favors tok 0 (0.9)
+        0.90, 0.05, 0.03, 0.02,
+    };
+
+    for (1..17) |round_id| {
+        const seed = qd.VerifySeed{ .request_id = 42, .round_id = round_id, .stream_id = 0 };
+        const full_vr = try qd.verifyStochasticFullVocab(&tree, vocab, &tprobs, null, .point_mass, seed, .{}, null);
+        var prov = Provider{ .vocab = vocab, .rows = &tprobs };
+        const lazy_vr = try qd.verifyTreeStochasticLazy(Provider, RowDist, &tree, &prov, seed, .{});
+        try std.testing.expectEqualSlices(u16, full_vr.acceptedNodes(), lazy_vr.acceptedNodes());
+        try std.testing.expectEqualSlices(i32, full_vr.emittedTokens(), lazy_vr.emittedTokens());
+        try std.testing.expectEqual(full_vr.bonus_token, lazy_vr.bonus_token);
+        try std.testing.expectEqual(full_vr.kv_compact_needed, lazy_vr.kv_compact_needed);
+        // Lazy verifier visits ONLY the accepted nodes (never unvisited sibling branches!).
+        try std.testing.expectEqual(lazy_vr.accepted_nodes_len, prov.visited);
+    }
+
+    // Opt-in .typical deterministically accepts 0 -> 1(p=0.7) -> 2(p=0.8) regardless of PRNG;
+    // is_copy = true overrides .typical back to .exact.
+    var prov_typ = Provider{ .vocab = vocab, .rows = &tprobs };
+    const vr_typ = try qd.verifyTreeStochasticLazy(Provider, RowDist, &tree, &prov_typ, .{ .request_id = 1, .round_id = 1 }, .{
+        .acceptance = .{ .typical = .{ .delta = 0.2, .eps = 1.0 } },
+    });
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 2 }, vr_typ.acceptedNodes());
+
+    // max_emit_tokens = 0 refused on all verifiers.
+    try std.testing.expectError(
+        qd.VerifyError.InvalidShape,
+        qd.verifyStochasticFullVocab(&tree, vocab, &tprobs, null, .point_mass, .{ .request_id = 1, .round_id = 1 }, .{ .max_emit_tokens = 0 }, null),
+    );
+    var prov_z = Provider{ .vocab = vocab, .rows = &tprobs };
+    try std.testing.expectError(
+        qd.VerifyError.InvalidShape,
+        qd.verifyTreeStochasticLazy(Provider, RowDist, &tree, &prov_z, .{ .request_id = 1, .round_id = 1 }, .{ .max_emit_tokens = 0 }),
+    );
+}
+
+test "quickdraft.session (#1100 PR3): SamplingProfile, boundary terminations, context clamp, staysPlain, copy/draft/plain replay, and EOS-after-room" {
+    // 1. SamplingProfile.selectArm parity with dsparkArmFor.
+    try std.testing.expectEqual(qd.SpecArm.greedy, (qd.SamplingProfile{ .temperature = 0.0 }).selectArm());
+    try std.testing.expectEqual(qd.SpecArm.greedy, (qd.SamplingProfile{ .temperature = 0.8, .top_k = 1 }).selectArm());
+    try std.testing.expectEqual(qd.SpecArm.stochastic, (qd.SamplingProfile{ .temperature = 0.7 }).selectArm());
+    try std.testing.expectEqual(qd.SpecArm.off, (qd.SamplingProfile{ .temperature = 0.0, .penalized = true }).selectArm());
+    try std.testing.expectEqual(qd.SpecArm.off, (qd.SamplingProfile{ .temperature = 0.0, .has_constraint = true }).selectArm());
+    try std.testing.expectEqual(qd.SpecArm.off, (qd.SamplingProfile{ .temperature = 0.0, .logprobs_n = 1 }).selectArm());
+    try std.testing.expectEqual(qd.SpecArm.off, (qd.SamplingProfile{ .temperature = 0.0, .thinking_temperature = 0.6 }).selectArm());
+    try std.testing.expectEqual(qd.SpecArm.greedy, (qd.SamplingProfile{ .temperature = 0.0, .top_k = 1, .thinking_temperature = 0.6 }).selectArm());
+
+    // 2. Boundary terminations on t1 (no throwaway forward).
+    {
+        var s0 = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 16,
+            .max_tokens = 0,
+            .context_window = 1024,
+            .first_token = 42,
+        });
+        defer s0.deinit();
+        try std.testing.expect(!s0.isActive());
+        try std.testing.expectEqual(qd.FinishReason.length, s0.finish_reason);
+        try std.testing.expectEqual(@as(u32, 0), s0.streamed);
+
+        var s_eos = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 16,
+            .max_tokens = 10,
+            .context_window = 1024,
+            .first_token = 999,
+            .eos_tokens = &.{999},
+        });
+        defer s_eos.deinit();
+        try std.testing.expect(!s_eos.isActive());
+        try std.testing.expectEqual(qd.FinishReason.stop, s_eos.finish_reason);
+        try std.testing.expectEqual(@as(u32, 0), s_eos.streamed);
+
+        var s1 = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 16,
+            .max_tokens = 1,
+            .context_window = 1024,
+            .first_token = 42,
+            .eos_tokens = &.{999},
+        });
+        defer s1.deinit();
+        try std.testing.expect(!s1.isActive());
+        try std.testing.expectEqual(qd.FinishReason.length, s1.finish_reason);
+        try std.testing.expectEqual(@as(u32, 1), s1.streamed);
+    }
+
+    // 3. Three-state Policy: plain_only when ladder == null & !every_round; unconditional_draft when every_round.
+    {
+        var sp = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 10,
+            .max_tokens = 20,
+            .context_window = 1024,
+            .raw_block = 8,
+            .first_token = 5,
+            .ladder = null,
+            .every_round = false,
+        });
+        defer sp.deinit();
+        try std.testing.expect(sp.staysPlain());
+        try std.testing.expectEqual(qd.RoundPlan.plain, try sp.planRound());
+
+        var su = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 10,
+            .max_tokens = 20,
+            .context_window = 1024,
+            .raw_block = 8,
+            .first_token = 5,
+            .ladder = null,
+            .every_round = true,
+        });
+        defer su.deinit();
+        try std.testing.expect(!su.staysPlain());
+        const pu = try su.planRound();
+        try std.testing.expect(pu == .draft);
+        try std.testing.expectEqual(@as(u32, 7), pu.draft.cap);
+        try std.testing.expectEqual(@as(usize, 0), pu.draft.round_ms.len);
+    }
+
+    // 4. Context window clamp: pos + 1 + drafts <= context_window (never overshoots by 1 row).
+    {
+        var sc = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 98,
+            .max_tokens = 50,
+            .context_window = 100,
+            .raw_block = 8,
+            .first_token = 7,
+            .every_round = true,
+        });
+        defer sc.deinit();
+        // pos=98, ctx=100 -> anchor takes 98, only 1 draft fits at 99 -> budget == 1!
+        try std.testing.expectEqual(@as(u32, 1), sc.roundBudget());
+        const p = try sc.planRound();
+        try std.testing.expectEqual(@as(u32, 1), p.draft.cap);
+    }
+
+    // 5. Controlled session: deferred prompt -> copy-ahead (linked-list TreeDraft + forced .exact) ->
+    //    draft -> plain idle fade -> out-of-budget trailing EOS ends .length (NOT .stop)!
+    {
+        const lad = try qd.RoundLadder.parseFixed(
+            "10.0;11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26;12.5,13.5,14.5,15.5,16.5,17.5,18.5,19.5",
+        );
+        // Prompt repeats a 16-token span [100..115] followed by [200..207], ending with [100..114] (15 tokens);
+        // first_token = 115 completes the 16-token STRONG_SUFFIX!
+        var prompt: [39]u32 = undefined;
+        for (0..16) |i| prompt[i] = @intCast(100 + i);
+        for (0..8) |i| prompt[16 + i] = @intCast(200 + i);
+        for (0..15) |i| prompt[24 + i] = @intCast(100 + i);
+
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 39,
+            .max_tokens = 6,
+            .context_window = 1024,
+            .raw_block = 8,
+            .first_token = 115,
+            .eos_tokens = &.{999},
+            .sampling = .{ .temperature = 0.0 },
+            .acceptance_mode = .{ .typical = .{ .delta = 0.2 } },
+            .ladder = lad,
+            .prompt_tokens = &prompt,
+            .defer_prompt_index = true,
+        });
+        defer sess.deinit();
+
+        // Deferred prompt has NOT been hashed yet at init (off TTFT).
+        try std.testing.expect(sess.lookup.hasDeferredPrompt());
+        try std.testing.expectEqual(@as(u32, 1), sess.streamed);
+
+        // Round 1: flushes deferred prompt, matches STRONG_SUFFIX=16, selects .copy as linked-list TreeDraft,
+        // and effectiveAcceptanceMode forces .exact on copy!
+        const p1 = try sess.planRound();
+        try std.testing.expect(!sess.lookup.hasDeferredPrompt());
+        try std.testing.expect(p1 == .copy);
+        try std.testing.expectEqual(@as(u32, 16), p1.copy.suffix);
+        try std.testing.expect(p1.copy.tree.isLinearChain());
+        try std.testing.expectEqual(@as(i32, 115), p1.copy.tree.nodes[0].token_id);
+        try std.testing.expectEqual(@as(i32, 200), p1.copy.tree.nodes[1].token_id);
+        try std.testing.expectEqual(qd.AcceptanceMode.exact, sess.effectiveAcceptanceMode(&p1));
+
+        // Accept 2 drafts (200, 201) + bonus 300 -> 3 streamed (total streamed = 4, pos = 42, completion = 3).
+        const c1 = try sess.commitSpec(&p1, &.{ 200, 201 }, 300, p1.copy.drafts, &.{999});
+        try std.testing.expectEqualSlices(i32, &.{ 200, 201, 300 }, c1.emittedTokens());
+        try std.testing.expectEqual(qd.FinishReason.none, c1.finish_reason);
+        try std.testing.expectEqual(@as(u32, 4), sess.streamed);
+        try std.testing.expectEqual(@as(u32, 3), sess.completion_tokens);
+        try std.testing.expectEqual(@as(u32, 42), sess.pos);
+        try std.testing.expectEqual(@as(i32, 300), sess.anchor);
+
+        // Round 2: no copy match for anchor 300 -> chooses .draft with budget = min(15, 6 - 3 - 1 = 2) = 2!
+        try std.testing.expectEqual(@as(u32, 2), sess.roundBudget());
+        const p2 = try sess.planRound();
+        try std.testing.expect(p2 == .draft);
+        try std.testing.expectEqual(@as(u32, 2), p2.draft.cap);
+        try std.testing.expectEqual(@as(usize, 8), p2.draft.round_ms.len);
+        // Non-copy draft keeps session's opt-in acceptance mode.
+        try std.testing.expect(sess.effectiveAcceptanceMode(&p2) == .typical);
+
+        // Commit 2 accepted drafts (301, 302) + trailing next_token == EOS (999).
+        // Remaining room = max_tokens(6) - streamed(4) = 2 -> clamps BEFORE EOS scan!
+        // Must emit [301, 302] and terminate with .length (NOT .stop)!
+        const c2 = try sess.commitSpec(&p2, &.{ 301, 302 }, 999, 2, &.{999});
+        try std.testing.expectEqualSlices(i32, &.{ 301, 302 }, c2.emittedTokens());
+        try std.testing.expect(!c2.hit_eos);
+        try std.testing.expectEqual(qd.FinishReason.length, c2.finish_reason);
+        try std.testing.expect(!sess.isActive());
+        try std.testing.expectEqual(@as(u32, 6), sess.streamed);
+        try std.testing.expectError(qd.SessionError.InvalidState, sess.commitPlain(400, &.{999}));
+    }
+
+    // 6. Plain step indexes committed anchor (NOT next_token) and fades losing acceptance via idle().
+    {
+        const lad = try qd.RoundLadder.parseFixed(
+            "10.0;11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26;12.5,13.5,14.5,15.5,16.5,17.5,18.5,19.5",
+        );
+        var sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 4,
+            .max_tokens = 100,
+            .context_window = 1024,
+            .raw_block = 8,
+            .first_token = 10,
+            .ladder = lad,
+            .prompt_tokens = &.{ 1, 2, 3, 4 },
+            .defer_prompt_index = false,
+        });
+        defer sess.deinit();
+
+        const p_init = try sess.planRound();
+        try std.testing.expect(p_init == .draft);
+        // Drive acceptance down to 0 so staysPlain becomes true.
+        for (0..30) |_| sess.policy.controlled.acc.observe(7, 0);
+        try std.testing.expect(sess.staysPlain());
+        try std.testing.expectEqual(qd.RoundPlan.plain, try sess.planRound());
+
+        const cp = try sess.commitPlain(11, &.{});
+        try std.testing.expectEqualSlices(i32, &.{11}, cp.emittedTokens());
+        // Lookup indexed committed anchor `10`, NOT pending `11`!
+        try std.testing.expectEqual(@as(usize, 5), sess.lookup.len());
+        try std.testing.expectEqual(@as(u32, 10), sess.lookup.toks.items[4]);
+        // Plain steps fade acceptance back toward prior until drafting resumes.
+        for (0..50) |_| _ = try sess.commitPlain(12, &.{});
+        try std.testing.expect(!sess.staysPlain());
+        try std.testing.expect((try sess.planRound()) == .draft);
+    }
 }
