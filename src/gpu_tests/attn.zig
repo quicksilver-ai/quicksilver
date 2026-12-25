@@ -307,7 +307,7 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
         for (got_u16, out_ref, out_bound) |gu, ref_v, bnd| {
             const gv: f64 = @as(f64, qs.bf16ToF32(gu));
             const diff = @abs(gv - ref_v);
-            if (diff > bnd * 1.5 + 1e-3) {
+            if (!std.math.isFinite(gv) or !(diff <= bnd * 1.5 + 1e-3)) {
                 std.debug.print("[attn dense {s}] FAIL diff={d:.6} > bound={d:.6} (got={d:.6}, ref={d:.6})\n", .{
                     c.name, diff, bnd, gv, ref_v,
                 });
@@ -853,7 +853,7 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
         for (got_u16, out_ref, out_bound) |gu, rv, bv| {
             const gv: f64 = @as(f64, qs.bf16ToF32(gu));
             const diff = @abs(gv - rv);
-            if (diff > bv * 1.5 + 1e-3) {
+            if (!std.math.isFinite(gv) or !(diff <= bv * 1.5 + 1e-3)) {
                 std.debug.print("[attn qkv_packed D={d} B={d}] FAIL diff={d:.6} > bound={d:.6}\n", .{ c.dk, c.bits, diff, bv });
                 return error.ParityMismatch;
             }
@@ -1166,8 +1166,9 @@ test "gpu: quickgroup-attn PR-10 BF16 sparse block batch (b_cap<=10 & b_cap<=5 s
                 );
                 const gr = got10[(head * m_chunk + row_i) * d ..][0..d];
                 for (gr, ref_row, bnd_row) |gu, rv, bv| {
-                    const diff = @abs(@as(f64, qs.bf16ToF32(gu)) - rv);
-                    if (diff > bv * 1.5 + 1e-3) {
+                    const gv: f64 = @as(f64, qs.bf16ToF32(gu));
+                    const diff = @abs(gv - rv);
+                    if (!std.math.isFinite(gv) or !(diff <= bv * 1.5 + 1e-3)) {
                         std.debug.print("[attn sparse b10 bi={d} h={d} s={d}] FAIL diff={d:.6} > bound={d:.6}\n", .{ bi, head, s_loc, diff, bv });
                         return error.ParityMismatch;
                     }
@@ -1637,7 +1638,7 @@ test "gpu: quickgroup-attn PR-11 NAX 256-Q8 SDPA (WM=4/2 + 2-pass) and Flash-INT
         for (got_u16, out_ref) |gu, rv| {
             const gv: f64 = @as(f64, qs.bf16ToF32(gu));
             const diff = @abs(gv - rv);
-            if (diff > 1.5e-2 * @abs(rv) + 4e-3) {
+            if (!std.math.isFinite(gv) or !(diff <= 1.5e-2 * @abs(rv) + 4e-3)) {
                 std.debug.print("[attn 256q8 {s}] FAIL diff={d:.6} (got={d:.6}, ref={d:.6})\n", .{ c.name, diff, gv, rv });
                 return error.ParityMismatch;
             }
@@ -1777,7 +1778,7 @@ test "gpu: quickgroup-attn PR-11 NAX 256-Q8 SDPA (WM=4/2 + 2-pass) and Flash-INT
         for (got_bf, out_ref) |gu, rv| {
             const gv: f64 = @as(f64, qs.bf16ToF32(gu));
             const diff = @abs(gv - rv);
-            if (diff > 1.5e-2 * @abs(rv) + 4e-3) {
+            if (!std.math.isFinite(gv) or !(diff <= 1.5e-2 * @abs(rv) + 4e-3)) {
                 std.debug.print("[attn flash_int8 bf16] FAIL diff={d:.6} (got={d:.6}, ref={d:.6})\n", .{ diff, gv, rv });
                 return error.ParityMismatch;
             }
@@ -1789,7 +1790,7 @@ test "gpu: quickgroup-attn PR-11 NAX 256-Q8 SDPA (WM=4/2 + 2-pass) and Flash-INT
         for (got_f16, out_ref) |gh, rv| {
             const gv: f64 = @floatCast(gh);
             const diff = @abs(gv - rv);
-            if (diff > 5e-3 * @abs(rv) + 2e-3) {
+            if (!std.math.isFinite(gv) or !(diff <= 5e-3 * @abs(rv) + 2e-3)) {
                 std.debug.print("[attn flash_int8 f16] FAIL diff={d:.6} (got={d:.6}, ref={d:.6})\n", .{ diff, gv, rv });
                 return error.ParityMismatch;
             }
