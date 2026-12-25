@@ -43,7 +43,8 @@ const kg_registry = @import("../kernel_groups/registry.zig");
 const Allocator = std.mem.Allocator;
 const Error = types.Error;
 
-pub const QS_PLUGIN_ABI_VERSION: u32 = 1;
+pub const QS_PLUGIN_ABI_VERSION: u32 = 2;
+pub const QS_OP_NAME_MAX: usize = 256;
 
 /// Bitmask constants matching `QsBackendKind` (`1 << @intFromEnum(BackendKind)`).
 pub const QS_BACKEND_MASK_METAL: u32 = 1 << @intFromEnum(backend.BackendKind.metal);
@@ -107,6 +108,7 @@ pub const MAX_OP_INPUTS: u32 = types.MAX_METAL_BUFFERS;
 pub const MAX_OP_OUTPUTS: u32 = 16;
 
 pub const QsOpDesc = extern struct {
+    struct_size: u32 = @sizeOf(QsOpDesc),
     abi_version: u32 = QS_PLUGIN_ABI_VERSION,
     backends_mask: u32 = QS_BACKEND_MASK_ALL,
     min_inputs: u32 = 0,
@@ -115,10 +117,20 @@ pub const QsOpDesc = extern struct {
     /// Capability flags; default `0` requires explicit opt-in for `QS_OP_FLAG_DETERMINISTIC`
     /// and `QS_OP_FLAG_REPLAYABLE` (matches C zero-initialization).
     flags: u32 = 0,
-    name: ?[*:0]const u8 = null,
+    _pad: u32 = 0,
+    /// Inline NUL-terminated UTF-8 op name (copy-by-value; no plugin pointer).
+    name: [QS_OP_NAME_MAX]u8 = @splat(0),
     userdata: ?*anyopaque = null,
     invoke: ?QsOpInvokeFn = null,
     deinit: ?QsOpDeinitFn = null,
+
+    pub fn encodeName(s: []const u8) [QS_OP_NAME_MAX]u8 {
+        std.debug.assert(s.len < QS_OP_NAME_MAX);
+        var buf: [QS_OP_NAME_MAX]u8 = @splat(0);
+        const n = @min(s.len, QS_OP_NAME_MAX - 1);
+        @memcpy(buf[0..n], s[0..n]);
+        return buf;
+    }
 };
 
 pub const QsOpContext = extern struct {
@@ -704,11 +716,11 @@ fn ensureExemptImagesLocked() void {
 
 fn isExemptImageLocked(image_base: usize) bool {
     ensureExemptImagesLocked();
-    return image_base == 0 or image_base == g_self_image_base or image_base == g_main_image_base;
+    return image_base != 0 and (image_base == g_self_image_base or image_base == g_main_image_base);
 }
 
-fn resolveCodeImage(code_ptr: *const anyopaque) ResolvedCodeImage {
-    const img = plugin_boundary.imageOf(@intFromPtr(code_ptr)) catch return .{};
+fn resolveVerifiedCodeImage(code_ptr: *const anyopaque) Error!ResolvedCodeImage {
+    const img = try plugin_boundary.acceptCodeInResolvedImage(@intFromPtr(code_ptr));
     return .{
         .image_base = img.base,
         .fname = img.fname,
@@ -759,8 +771,8 @@ fn acquireOpClaimsAndUserdata(
         _ = std.c.pthread_mutex_lock(&g_lib_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_lib_mu);
 
-        const inv_claim_base: usize = if (!isExemptImageLocked(invoke_img.image_base)) invoke_img.image_base else 0;
-        const dei_claim_base: usize = if (!isExemptImageLocked(deinit_img.image_base)) deinit_img.image_base else 0;
+        const inv_claim_base: usize = if (invoke_img.image_base != 0 and !isExemptImageLocked(invoke_img.image_base)) invoke_img.image_base else 0;
+        const dei_claim_base: usize = if (deinit_img.image_base != 0 and !isExemptImageLocked(deinit_img.image_base)) deinit_img.image_base else 0;
 
         if (inv_claim_base != 0) {
             if (g_lib_images.get(inv_claim_base)) |c| {
@@ -817,8 +829,8 @@ fn acquireOpClaimsAndUserdata(
     _ = std.c.pthread_mutex_lock(&g_lib_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_lib_mu);
 
-    const inv_claim_base: usize = if (!isExemptImageLocked(invoke_img.image_base)) invoke_img.image_base else 0;
-    const dei_claim_base: usize = if (!isExemptImageLocked(deinit_img.image_base)) deinit_img.image_base else 0;
+    const inv_claim_base: usize = if (invoke_img.image_base != 0 and !isExemptImageLocked(invoke_img.image_base)) invoke_img.image_base else 0;
+    const dei_claim_base: usize = if (deinit_img.image_base != 0 and !isExemptImageLocked(deinit_img.image_base)) deinit_img.image_base else 0;
 
     if (inv_claim_base != 0) {
         if (g_lib_images.get(inv_claim_base)) |c| {
@@ -1097,6 +1109,31 @@ pub const Registry = struct {
         self.allocator.destroy(self);
     }
 
+    /// Registers a custom op from a foreign/C pointer by copying through `plugin_boundary.copyInExact`
+    /// FIRST (reading only the leading 4-byte `struct_size` before touching any further bytes).
+    pub fn registerOpPtr(self: *Registry, raw_desc: ?*const anyopaque) Error!void {
+        clearLastRegistryError();
+        const copied = plugin_boundary.copyInExact(QsOpDesc, raw_desc) catch {
+            const DescHeader = extern struct {
+                struct_size: u32 = 0,
+                abi_version: u32 = 0,
+            };
+            if (plugin_boundary.copyIn(DescHeader, raw_desc, @sizeOf(DescHeader))) |hdr| {
+                setLastRegistryErrorFmt(
+                    "op ABI/struct mismatch: size={d} (expected {d}), abi={d} (expected {d})",
+                    .{ hdr.struct_size, @sizeOf(QsOpDesc), hdr.abi_version, QS_PLUGIN_ABI_VERSION },
+                );
+            } else |_| {
+                setLastRegistryErrorFmt(
+                    "op ABI/struct mismatch: invalid or truncated QsOpDesc pointer (expected size {d}, abi {d})",
+                    .{ @sizeOf(QsOpDesc), QS_PLUGIN_ABI_VERSION },
+                );
+            }
+            return Error.PluginAbiMismatch;
+        };
+        return self.registerOp(copied);
+    }
+
     /// Registers a custom op while the registry is `.building`.
     pub fn registerOp(self: *Registry, desc: QsOpDesc) Error!void {
         clearLastRegistryError();
@@ -1110,27 +1147,29 @@ pub const Registry = struct {
             setLastRegistryErrorFmt("cannot register op after freeze()", .{});
             return Error.Frozen;
         }
-        if (desc.abi_version != QS_PLUGIN_ABI_VERSION) {
-            setLastRegistryErrorFmt("op ABI mismatch: got {d}, expected {d}", .{ desc.abi_version, QS_PLUGIN_ABI_VERSION });
-            return Error.UnsupportedOperation;
-        }
+        plugin_boundary.acceptStruct(QsOpDesc, desc.struct_size, desc.abi_version, QS_PLUGIN_ABI_VERSION) catch {
+            setLastRegistryErrorFmt(
+                "op ABI/struct mismatch: size={d} (expected {d}), abi={d} (expected {d})",
+                .{ desc.struct_size, @sizeOf(QsOpDesc), desc.abi_version, QS_PLUGIN_ABI_VERSION },
+            );
+            return Error.PluginAbiMismatch;
+        };
         if ((desc.flags & FORBIDDEN_OVERRIDE_FLAG_BIT) != 0) {
             setLastRegistryErrorFmt("op override flag is forbidden in immutable registry lifecycle", .{});
             return Error.UnsupportedOperation;
         }
-        const name_ptr = desc.name orelse {
-            setLastRegistryErrorFmt("registerOp: null op name", .{});
-            return Error.InvalidShape;
+        const name_slice = plugin_boundary.acceptStr(&desc.name) catch {
+            setLastRegistryErrorFmt("registerOp: op name is not NUL-terminated within {d} bytes", .{QS_OP_NAME_MAX});
+            return Error.PluginAbiMismatch;
         };
+        if (name_slice.len == 0) {
+            setLastRegistryErrorFmt("registerOp: empty op name", .{});
+            return Error.InvalidShape;
+        }
         const invoke_fn = desc.invoke orelse {
             setLastRegistryErrorFmt("registerOp: null invoke callback", .{});
             return Error.InvalidShape;
         };
-        const name_slice = std.mem.span(name_ptr);
-        if (name_slice.len == 0 or name_slice.len > 256) {
-            setLastRegistryErrorFmt("registerOp: invalid op name length {d}", .{name_slice.len});
-            return Error.InvalidShape;
-        }
         if (desc.min_inputs > desc.max_inputs) {
             setLastRegistryErrorFmt("registerOp '{s}': min_inputs ({d}) > max_inputs ({d})", .{ name_slice, desc.min_inputs, desc.max_inputs });
             return Error.InvalidShape;
@@ -1149,8 +1188,17 @@ pub const Registry = struct {
             return Error.InvalidShape;
         }
 
-        const invoke_img = resolveCodeImage(@ptrCast(invoke_fn));
-        const deinit_img: ResolvedCodeImage = if (desc.deinit) |dfn| resolveCodeImage(@ptrCast(dfn)) else .{};
+        const invoke_img = resolveVerifiedCodeImage(@ptrCast(invoke_fn)) catch {
+            setLastRegistryErrorFmt("registerOp '{s}': invoke pointer failed acceptCode verification", .{name_slice});
+            return Error.PluginAbiMismatch;
+        };
+        const deinit_img: ResolvedCodeImage = if (desc.deinit) |dfn|
+            resolveVerifiedCodeImage(@ptrCast(dfn)) catch {
+                setLastRegistryErrorFmt("registerOp '{s}': deinit pointer failed acceptCode verification", .{name_slice});
+                return Error.PluginAbiMismatch;
+            }
+        else
+            .{};
 
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -1337,7 +1385,7 @@ pub const Registry = struct {
 
         if (ctx.abi_version != QS_PLUGIN_ABI_VERSION) {
             setLastRegistryErrorFmt("invokeOp '{s}': ABI mismatch (got {d}, expected {d})", .{ name, ctx.abi_version, QS_PLUGIN_ABI_VERSION });
-            return Error.UnsupportedOperation;
+            return Error.PluginAbiMismatch;
         }
         if (ctx._reserved != null) {
             setLastRegistryErrorFmt("invokeOp '{s}': _reserved must be null", .{name});

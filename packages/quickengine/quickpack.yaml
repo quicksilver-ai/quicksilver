@@ -4,12 +4,12 @@ package:
   kind: lib
   license: Apache-2.0
   header: include/quickengine.h
-  description: "Standalone Zero-MLX-Serve mlx_serve_engine_v1 & qs_engine_v1 C-ABI Engine Runtime for Quicksilver"
+  description: "Standalone Copy-Out C-ABI v2 Engine Runtime for Quicksilver"
 
 entrypoints:
   default:
     library: zig-out/lib/libquickengine{ext}
-    symbol: mlx_serve_engine_v1
+    symbol: qs_engine_plugin_init_v2
     build: zig build -Doptimize=ReleaseFast
 
 scripts:

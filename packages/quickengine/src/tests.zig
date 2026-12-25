@@ -103,7 +103,7 @@ const MockModel = struct {
         return slot;
     }
 
-    fn fillLogits(self: *const MockModel, prev_tok: u32, out: *[vocab_size]f32) void {
+    fn fillLogits(self: *const MockModel, prev_tok: u32, out: []f32) void {
         if (self.bias_465_mode) {
             @memset(out, -1e9);
             out[0] = @floatCast(@log(@as(f64, 0.3)));
@@ -183,18 +183,18 @@ const MockModel = struct {
         last_opened.store(m, .release);
 
         out_info.* = .{
-            .name = abi.Str.of("mock-qwen"),
-            .version = abi.Str.of("0.1.0"),
+            .name = mv.QsModelVtable.encodeName("mock-qwen"),
+            .version = mv.QsModelVtable.encodeVersion("0.1.0"),
             .vocab_size = vocab_size,
             .context_window = m.context_window,
             .max_concurrent = m.max_concurrent,
             .prefill_chunk_size = m.prefill_chunk_size,
             .max_draft_tokens = m.max_draft_tokens,
-            .eos = abi.span(u32, &default_eos),
-            .has_prefix_cache = true,
-            .owns_tokenizer = false,
-            .owns_template = false,
+            .has_prefix_cache = 1,
+            .owns_tokenizer = 0,
+            .owns_template = 0,
         };
+        out_info.setEos(&default_eos);
         out_v.* = abi.Verdict.ok;
         return @ptrCast(m);
     }
@@ -293,10 +293,13 @@ const MockModel = struct {
         tokens: abi.Span(u32),
         pos_offset: u32,
         is_last_chunk: bool,
-        out_logits: *mv.QsLogitsView,
+        out_logits: ?[*]f32,
+        out_logits_cap: usize,
+        out_logits_len: *usize,
     ) callconv(.c) abi.Verdict {
         const m = cast(raw);
         m.checkOwnerThread();
+        out_logits_len.* = 0;
         const slot = m.resolveSlot(seq) orelse return abi.Verdict.refuse(.failed, "stale slot handle");
         if (m.gate_prefill.load(.acquire)) {
             m.prefill_entered.store(true, .release);
@@ -315,9 +318,11 @@ const MockModel = struct {
         slot.len = pos_offset + @as(u32, @intCast(toks.len));
         _ = m.prefill_calls.fetchAdd(1, .monotonic);
         if (is_last_chunk and slot.len > 0) {
+            const dst = out_logits orelse return abi.Verdict.refuse(.failed, "null out_logits");
+            if (out_logits_cap < vocab_size) return abi.Verdict.refuse(.failed, "out_logits too small");
             const seed_tok = if (toks.len > 0) last_tok else slot.tokens[@min(slot.len - 1, @as(u32, @intCast(slot.tokens.len - 1)))];
-            m.fillLogits(seed_tok, &slot.logits);
-            out_logits.* = mv.QsLogitsView.fromF32(&slot.logits);
+            m.fillLogits(seed_tok, dst[0..vocab_size]);
+            out_logits_len.* = vocab_size;
         }
         return abi.Verdict.ok;
     }
@@ -326,12 +331,16 @@ const MockModel = struct {
         raw: *anyopaque,
         seqs_sp: abi.Span(u64),
         tokens_sp: abi.Span(u32),
-        out_logits: [*]mv.QsLogitsView,
+        out_logits: [*]f32,
+        out_logits_cap: usize,
+        out_logits_len: *usize,
     ) callconv(.c) abi.Verdict {
         const m = cast(raw);
         m.checkOwnerThread();
+        out_logits_len.* = 0;
         const seqs = abi.items(u64, seqs_sp);
         const toks = abi.items(u32, tokens_sp);
+        if (out_logits_cap < seqs.len * vocab_size) return abi.Verdict.refuse(.failed, "out_logits too small");
         _ = m.decode_calls.fetchAdd(1, .monotonic);
         const cur_b: u32 = @intCast(seqs.len);
         var prev_max = m.max_batch_seen.load(.monotonic);
@@ -344,9 +353,9 @@ const MockModel = struct {
             const slot = m.resolveSlot(seq) orelse return abi.Verdict.refuse(.failed, "stale slot handle");
             if (slot.len < slot.tokens.len) slot.tokens[slot.len] = tok;
             slot.len += 1;
-            m.fillLogits(tok, &slot.logits);
-            out_logits[i] = mv.QsLogitsView.fromF32(&slot.logits);
+            m.fillLogits(tok, out_logits[i * vocab_size .. (i + 1) * vocab_size]);
         }
+        out_logits_len.* = seqs.len * vocab_size;
         return abi.Verdict.ok;
     }
 
@@ -397,26 +406,29 @@ const MockModel = struct {
         seq: u64,
         root_token: u32,
         draft_sp: abi.Span(u32),
-        out_logits: [*]mv.QsLogitsView,
+        out_logits: [*]f32,
+        out_logits_cap: usize,
+        out_logits_len: *usize,
     ) callconv(.c) abi.Verdict {
         const m = cast(raw);
         m.checkOwnerThread();
+        out_logits_len.* = 0;
         const slot = m.resolveSlot(seq) orelse return abi.Verdict.refuse(.failed, "stale slot handle");
         const drafts = abi.items(u32, draft_sp);
+        const need = (drafts.len + 1) * vocab_size;
+        if (out_logits_cap < need) return abi.Verdict.refuse(.failed, "out_logits too small");
         _ = m.verify_calls.fetchAdd(1, .monotonic);
 
-        // Append root_token + drafts[0..k] to KV and generate logits for each position.
         if (slot.len < slot.tokens.len) slot.tokens[slot.len] = root_token;
         slot.len += 1;
-        m.fillLogits(root_token, &m.verify_logits[0]);
-        out_logits[0] = mv.QsLogitsView.fromF32(&m.verify_logits[0]);
+        m.fillLogits(root_token, out_logits[0..vocab_size]);
 
         for (drafts, 0..) |dt, i| {
             if (slot.len < slot.tokens.len) slot.tokens[slot.len] = dt;
             slot.len += 1;
-            m.fillLogits(dt, &m.verify_logits[i + 1]);
-            out_logits[i + 1] = mv.QsLogitsView.fromF32(&m.verify_logits[i + 1]);
+            m.fillLogits(dt, out_logits[(i + 1) * vocab_size .. (i + 2) * vocab_size]);
         }
+        out_logits_len.* = need;
         return abi.Verdict.ok;
     }
 
@@ -456,37 +468,36 @@ const MockModel = struct {
         return n;
     }
 
-    fn tokenBytes(raw: *anyopaque, _: u32) callconv(.c) abi.Str {
+    fn tokenBytes(raw: *anyopaque, _: u32, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
         const m = cast(raw);
         if (m.live_magic.load(.acquire) != live_magic_val) {
             _ = post_close_hook_calls.fetchAdd(1, .monotonic);
-            return .{};
+            return 0;
         }
-        return abi.Str.of("tok");
+        return abi.copyOutBytes("tok", out_buf, cap);
     }
 
-    fn chatTemplate(raw: *anyopaque) callconv(.c) abi.Str {
+    fn chatTemplate(raw: *anyopaque, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
         const m = cast(raw);
         if (m.live_magic.load(.acquire) != live_magic_val) {
             _ = post_close_hook_calls.fetchAdd(1, .monotonic);
-            return .{};
+            return 0;
         }
-        return abi.Str.of("{{ prompt }}");
+        return abi.copyOutBytes("{{ prompt }}", out_buf, cap);
     }
 
-    fn reportJson(raw: *anyopaque, _: abi.Report, out: *abi.Str) callconv(.c) void {
+    fn reportJson(raw: *anyopaque, _: abi.Report, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
         const m = cast(raw);
         if (m.live_magic.load(.acquire) != live_magic_val) {
             _ = post_close_hook_calls.fetchAdd(1, .monotonic);
-            out.* = .{};
-            return;
+            return 0;
         }
-        out.* = abi.Str.of("{\"ok\":true}");
+        return abi.copyOutBytes("{\"ok\":true}", out_buf, cap);
     }
 
     const vtable: mv.QsModelVtable = .{
-        .name = abi.Str.of("mock-qwen"),
-        .model_version = abi.Str.of("0.1.0"),
+        .name = mv.QsModelVtable.encodeName("mock-qwen"),
+        .model_version = mv.QsModelVtable.encodeVersion("0.1.0"),
         .probe = probe,
         .load_bytes = loadBytes,
         .context_for = contextFor,
@@ -524,7 +535,7 @@ const TestHost = struct {
         };
     }
 
-    fn onLog(_: *anyopaque, _: u8, _: abi.Str) callconv(.c) void {}
+    fn onLog(_: *anyopaque, _: *const abi.LogMsg) callconv(.c) void {}
     fn onWake(_: *anyopaque) callconv(.c) void {}
     fn onProgress(ctx: *anyopaque, what: abi.Progress, delta: i64) callconv(.c) void {
         const h: *TestHost = @ptrCast(@alignCast(ctx));
@@ -569,8 +580,9 @@ const CollectedReq = struct {
         return .{ .ctx = self, .event = onEvent };
     }
 
-    fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+    fn onEvent(ctx: *anyopaque, _: u64, raw_ev: *const abi.Event) callconv(.c) abi.Action {
         const c: *CollectedReq = @ptrCast(@alignCast(ctx));
+        const ev = abi.copyInExact(abi.Event, raw_ev) catch return .stop;
 
         if (c.gate_callback and ev.kind == .tokens) {
             c.gate_hit.store(true, .release);
@@ -605,20 +617,20 @@ const CollectedReq = struct {
                 c.prompt_tokens = ev.prompt_tokens;
             },
             .tokens => {
-                const toks = abi.items(u32, ev.tokens);
+                const toks = ev.tokensSlice();
                 for (toks) |t| {
                     if (c.n_tokens < c.tokens.len) {
                         c.tokens[c.n_tokens] = t;
                         c.n_tokens += 1;
                     }
                 }
-                c.n_logprobs += ev.logprobs.len;
+                c.n_logprobs += ev.logprobsSlice().len;
             },
             .finished => {
                 c.finished_count += 1;
                 c.reason = ev.reason;
-                if (ev.stats) |st| c.stats = st.*;
-                const fd = abi.items(u8, ev.finish_details);
+                if (ev.hasStats()) c.stats = ev.stats;
+                const fd = ev.finishDetailsSlice();
                 c.finish_details_len = @min(fd.len, c.finish_details_buf.len);
                 @memcpy(c.finish_details_buf[0..c.finish_details_len], fd[0..c.finish_details_len]);
                 c.loop_trim_start = ev.loop_trim_start;
@@ -666,17 +678,24 @@ fn ensureMockRegistered() void {
 test "quickengine e2e: exported symbols, probe, load_bytes, context_for, and Caps contract" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
-    const alias: *const abi.Engine = qe.qs_engine_get_v1();
+    var eng_tbl: abi.Engine = undefined;
+    var written: u32 = 0;
+    try std.testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_plugin_init_v2(&eng_tbl, @sizeOf(abi.Engine), &written));
+    try std.testing.expectEqual(@as(u32, @sizeOf(abi.Engine)), written);
+    try std.testing.expect(eng_tbl.validate(null));
+    try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_plugin_init_v2(&eng_tbl, @sizeOf(abi.Engine) - 4, &written));
+    try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_plugin_init_v2(null, @sizeOf(abi.Engine), &written));
+    try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_plugin_init_v2(&eng_tbl, @sizeOf(abi.Engine), null));
+
+    const eng: *const abi.Engine = &eng_tbl;
     try std.testing.expectEqual(@as(u32, abi.version), eng.version);
     try std.testing.expectEqual(@as(u32, @sizeOf(abi.Engine)), eng.size);
-    try std.testing.expectEqual(eng.version, alias.version);
     try std.testing.expect(eng.step == null);
     try std.testing.expect(eng.contextFor() != null);
 
     var v: abi.Verdict = .{};
-    try std.testing.expect(eng.probe(abi.Str.of("mock://default"), .{}, &v));
-    try std.testing.expect(!eng.probe(abi.Str.of("other://nope"), .{}, &v));
+    try std.testing.expect(eng.probe.?(abi.Str.of("mock://default"), .{}, &v));
+    try std.testing.expect(!eng.probe.?(abi.Str.of("other://nope"), .{}, &v));
     try std.testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
 
     var th: TestHost = .{};
@@ -694,15 +713,15 @@ test "quickengine e2e: exported symbols, probe, load_bytes, context_for, and Cap
     };
 
     var bytes: u64 = 0;
-    try std.testing.expect(eng.load_bytes(&o, &bytes).isOk());
+    try std.testing.expect(eng.load_bytes.?(&o, &bytes).isOk());
     try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), bytes);
 
     var would_ctx: u32 = 0;
     try std.testing.expect(eng.contextFor().?(&o, &would_ctx).isOk());
 
     var info: abi.Info = undefined;
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     try std.testing.expectEqual(would_ctx, info.context_window);
     try std.testing.expectEqual(abi.Threading.own_thread, info.threading);
@@ -715,7 +734,7 @@ test "quickengine e2e: exported symbols, probe, load_bytes, context_for, and Cap
 test "quickengine e2e: chunked prefill -> tokens* -> finished ordering, progress balance, and logprobs" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -731,8 +750,8 @@ test "quickengine e2e: chunked prefill -> tokens* -> finished ordering, progress
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     // 7-token prompt with prefill_chunk_size=3 -> 3 prefill chunks.
     const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 10 };
@@ -743,7 +762,7 @@ test "quickengine e2e: chunked prefill -> tokens* -> finished ordering, progress
         .sampling = .{ .temperature = 0.0 },
         .logprobs = 2,
     };
-    try std.testing.expect(eng.submit(handle, 1, &req, col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 1, &req, col.sink()).isOk());
     col.waitFinished();
 
     try std.testing.expectEqual(@as(u32, 1), col.prefilled_count);
@@ -764,7 +783,7 @@ test "quickengine e2e: chunked prefill -> tokens* -> finished ordering, progress
 test "quickengine e2e: concurrent multi-request batching + status/memory safe during callbacks" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.qs_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -780,8 +799,8 @@ test "quickengine e2e: concurrent multi-request batching + status/memory safe du
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     // 1. Verify status() & memory() never deadlock while a Sink.event callback is blocked.
     {
@@ -792,12 +811,12 @@ test "quickengine e2e: concurrent multi-request batching + status/memory safe du
             .max_tokens = 3,
             .sampling = .{ .temperature = 0.0 },
         };
-        try std.testing.expect(eng.submit(handle, 99, &req, gated.sink()).isOk());
+        try std.testing.expect(eng.submit.?(handle, 99, &req, gated.sink()).isOk());
         while (!gated.gate_hit.load(.acquire)) std.atomic.spinLoopHint();
         var st: abi.Status = .{};
         var mem: abi.Memory = .{};
-        eng.status(handle, &st);
-        eng.memory(handle, &mem);
+        eng.status.?(handle, &st);
+        eng.memory.?(handle, &mem);
         try std.testing.expect(st.running == 1 and mem.active > 0);
         gated.gate_release.store(true, .release);
         gated.waitFinished();
@@ -819,10 +838,10 @@ test "quickengine e2e: concurrent multi-request batching + status/memory safe du
             .sampling = .{ .temperature = 0.0 },
             .cache = .{ .cold = true, .keep = false },
         };
-        try std.testing.expect(eng.submit(handle, @intCast(100 + i), &req, cols[i].sink()).isOk());
+        try std.testing.expect(eng.submit.?(handle, @intCast(100 + i), &req, cols[i].sink()).isOk());
     }
     var st: abi.Status = .{};
-    eng.status(handle, &st);
+    eng.status.?(handle, &st);
     try std.testing.expect(st.running + st.waiting <= 4);
 
     for (0..4) |i| {
@@ -836,7 +855,7 @@ test "quickengine e2e: concurrent multi-request batching + status/memory safe du
 test "quickengine e2e: EOS, Action.stop, cancellation, close guarantees, and cap refusals" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -852,7 +871,7 @@ test "quickengine e2e: EOS, Action.stop, cancellation, close guarantees, and cap
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
 
     // 1. Undeclared cap (`grammar`) refused by name with zero events.
     {
@@ -860,9 +879,9 @@ test "quickengine e2e: EOS, Action.stop, cancellation, close guarantees, and cap
         const p = [_]u32{1};
         const g: abi.Grammar = .{ .kind = .json_object, .text = .{} };
         const req: abi.Request = .{ .prompt = abi.span(u32, &p), .max_tokens = 4, .grammar = &g };
-        const rv = eng.submit(handle, 1, &req, col.sink());
+        const rv = eng.submit.?(handle, 1, &req, col.sink());
         try std.testing.expectEqual(abi.Verdict.Code.unsupported, rv.code);
-        try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, rv.why), "grammar") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rv.whySlice(), "grammar") != null);
         try std.testing.expectEqual(@as(usize, 0), col.n_events);
     }
 
@@ -877,7 +896,7 @@ test "quickengine e2e: EOS, Action.stop, cancellation, close guarantees, and cap
             .sampling = .{ .temperature = 0.0 },
             .eos = abi.span(u32, &eos),
         };
-        try std.testing.expect(eng.submit(handle, 2, &req, col.sink()).isOk());
+        try std.testing.expect(eng.submit.?(handle, 2, &req, col.sink()).isOk());
         col.waitFinished();
         try std.testing.expectEqual(abi.Reason.stop, col.reason);
         try std.testing.expectEqualSlices(u32, &.{ 6, 7 }, col.emittedTokens());
@@ -892,7 +911,7 @@ test "quickengine e2e: EOS, Action.stop, cancellation, close guarantees, and cap
             .max_tokens = 50,
             .sampling = .{ .temperature = 0.0 },
         };
-        try std.testing.expect(eng.submit(handle, 3, &req, col.sink()).isOk());
+        try std.testing.expect(eng.submit.?(handle, 3, &req, col.sink()).isOk());
         col.waitFinished();
         try std.testing.expectEqual(abi.Reason.stop, col.reason);
         try std.testing.expectEqualSlices(u32, &.{ 11, 12 }, col.emittedTokens());
@@ -907,9 +926,9 @@ test "quickengine e2e: EOS, Action.stop, cancellation, close guarantees, and cap
             .max_tokens = 10_000_000,
             .sampling = .{ .temperature = 0.0 },
         };
-        try std.testing.expect(eng.submit(handle, 4, &req, col.sink()).isOk());
+        try std.testing.expect(eng.submit.?(handle, 4, &req, col.sink()).isOk());
         col.waitStarted();
-        eng.cancel(handle, 4);
+        eng.cancel.?(handle, 4);
         col.waitFinished();
         try std.testing.expectEqual(abi.Reason.cancelled, col.reason);
     }
@@ -923,10 +942,10 @@ test "quickengine e2e: EOS, Action.stop, cancellation, close guarantees, and cap
             .max_tokens = 10_000_000,
             .sampling = .{ .temperature = 0.0 },
         };
-        try std.testing.expect(eng.submit(handle, @intCast(200 + i), &req, close_cols[i].sink()).isOk());
+        try std.testing.expect(eng.submit.?(handle, @intCast(200 + i), &req, close_cols[i].sink()).isOk());
     }
     close_cols[0].waitStarted();
-    eng.close(handle);
+    eng.close.?(handle);
     for (0..4) |i| {
         try std.testing.expectEqual(@as(u32, 1), close_cols[i].finished_count);
         try std.testing.expectEqual(abi.Reason.cancelled, close_cols[i].reason);
@@ -936,7 +955,7 @@ test "quickengine e2e: EOS, Action.stop, cancellation, close guarantees, and cap
 test "quickengine e2e: greedy & seeded stochastic determinism + speculative draft/verify exactness" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -952,8 +971,8 @@ test "quickengine e2e: greedy & seeded stochastic determinism + speculative draf
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     const prompt = [_]u32{ 1, 2, 3, 4 };
 
@@ -974,15 +993,15 @@ test "quickengine e2e: greedy & seeded stochastic determinism + speculative draf
         .no_drafts = false,
         .cache = .{ .cold = true, .keep = false },
     };
-    try std.testing.expect(eng.submit(handle, 1, &req_plain, plain.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 1, &req_plain, plain.sink()).isOk());
     plain.waitFinished();
-    try std.testing.expect(eng.submit(handle, 2, &req_spec, spec.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 2, &req_spec, spec.sink()).isOk());
     spec.waitFinished();
 
     try std.testing.expectEqualSlices(u32, plain.emittedTokens(), spec.emittedTokens());
     try std.testing.expect(spec.stats.drafted > 0);
     try std.testing.expect(spec.stats.accepted > 0);
-    try std.testing.expectEqualStrings("speculative", abi.items(u8, spec.stats.spec_mode));
+    try std.testing.expectEqualStrings("speculative", spec.stats.specModeSlice());
     // Verify speculative decoded in strictly fewer rounds than plain!
     try std.testing.expect(spec.stats.rounds < plain.stats.rounds);
 
@@ -1003,9 +1022,9 @@ test "quickengine e2e: greedy & seeded stochastic determinism + speculative draf
         .no_drafts = true,
         .cache = .{ .cold = true, .keep = false },
     };
-    try std.testing.expect(eng.submit(handle, 3, &req_seeded, s1.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 3, &req_seeded, s1.sink()).isOk());
     s1.waitFinished();
-    try std.testing.expect(eng.submit(handle, 4, &req_seeded, s2.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 4, &req_seeded, s2.sink()).isOk());
     s2.waitFinished();
     try std.testing.expectEqualSlices(u32, s1.emittedTokens(), s2.emittedTokens());
 
@@ -1019,9 +1038,9 @@ test "quickengine e2e: greedy & seeded stochastic determinism + speculative draf
         .no_drafts = true,
         .cache = .{ .cold = false, .keep = true },
     };
-    try std.testing.expect(eng.submit(handle, 5, &req_cache, c1.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 5, &req_cache, c1.sink()).isOk());
     c1.waitFinished();
-    try std.testing.expect(eng.submit(handle, 6, &req_cache, c2.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 6, &req_cache, c2.sink()).isOk());
     c2.waitFinished();
     try std.testing.expect(c2.cached > 0);
     const trimmed = eng.trim.?(handle, 1024 * 1024);
@@ -1031,7 +1050,7 @@ test "quickengine e2e: greedy & seeded stochastic determinism + speculative draf
 test "quickengine e2e: repetition-loop detector terminates cycling generation cleanly" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -1047,8 +1066,8 @@ test "quickengine e2e: repetition-loop detector terminates cycling generation cl
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     const prompt = [_]u32{0};
     var col: CollectedReq = .{};
@@ -1058,7 +1077,7 @@ test "quickengine e2e: repetition-loop detector terminates cycling generation cl
         .sampling = .{ .temperature = 0.0 },
         .options_json = abi.Str.of("{\"detect_repetition_loop\":true,\"loop_min_period\":2,\"loop_max_period\":8,\"loop_min_repeats\":3,\"loop_min_total_tokens\":9}"),
     };
-    try std.testing.expect(eng.submit(handle, 1, &req, col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 1, &req, col.sink()).isOk());
     col.waitFinished();
 
     try std.testing.expectEqual(abi.Reason.stop, col.reason);
@@ -1070,7 +1089,7 @@ test "quickengine e2e: repetition-loop detector terminates cycling generation cl
 test "E07: speculative EOS mid-accept and max_tokens truncation donate only committed keep_len" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -1086,8 +1105,8 @@ test "E07: speculative EOS mid-accept and max_tokens truncation donate only comm
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     const m = MockModel.last_opened.load(.acquire) orelse return error.TestUnexpectedResult;
 
@@ -1105,7 +1124,7 @@ test "E07: speculative EOS mid-accept and max_tokens truncation donate only comm
         .no_drafts = false,
         .cache = .{ .cold = true, .keep = true, .key = 0xE07 },
     };
-    try std.testing.expect(eng.submit(handle, 1, &req1, col1.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 1, &req1, col1.sink()).isOk());
     col1.waitFinished();
 
     try std.testing.expectEqual(abi.Reason.stop, col1.reason);
@@ -1125,7 +1144,7 @@ test "E07: speculative EOS mid-accept and max_tokens truncation donate only comm
         .no_drafts = true,
         .cache = .{ .cold = false, .keep = false, .key = 0xE07, .history_len = 9 },
     };
-    try std.testing.expect(eng.submit(handle, 2, &req2, col2.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 2, &req2, col2.sink()).isOk());
     col2.waitFinished();
 
     try std.testing.expectEqual(@as(u32, 6), col2.cached);
@@ -1145,7 +1164,7 @@ test "E07: speculative EOS mid-accept and max_tokens truncation donate only comm
         .no_drafts = false,
         .cache = .{ .cold = true, .keep = true, .key = 0xE072 },
     };
-    try std.testing.expect(eng.submit(handle, 3, &req3, col3.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 3, &req3, col3.sink()).isOk());
     col3.waitFinished();
 
     try std.testing.expectEqual(abi.Reason.length, col3.reason);
@@ -1162,7 +1181,7 @@ test "E07: speculative EOS mid-accept and max_tokens truncation donate only comm
 test "T01: trim from another thread runs on the worker thread and updates atomic snapshots" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -1178,7 +1197,7 @@ test "T01: trim from another thread runs on the worker thread and updates atomic
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
 
     const m = MockModel.last_opened.load(.acquire) orelse return error.TestUnexpectedResult;
     const caller_tid = std.Thread.getCurrentId();
@@ -1194,11 +1213,11 @@ test "T01: trim from another thread runs on the worker thread and updates atomic
         .sampling = .{ .temperature = 0.0 },
         .cache = .{ .cold = true, .keep = true },
     };
-    try std.testing.expect(eng.submit(handle, 1, &req1, c1.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 1, &req1, c1.sink()).isOk());
     c1.waitFinished();
 
     var mem_before: abi.Memory = .{};
-    eng.memory(handle, &mem_before);
+    eng.memory.?(handle, &mem_before);
     try std.testing.expect(mem_before.cache > 0);
 
     // 2. Call trim() from this thread while worker is idle -> must execute on worker thread.
@@ -1209,12 +1228,12 @@ test "T01: trim from another thread runs on the worker thread and updates atomic
 
     // Atomic memory snapshot must immediately show cache == 0 without calling memory_stats on caller thread.
     var mem_after: abi.Memory = .{};
-    eng.memory(handle, &mem_after);
+    eng.memory.?(handle, &mem_after);
     try std.testing.expectEqual(@as(u64, 0), mem_after.cache);
 
     // 3. Re-seed cache, then call trim() from a separate thread while worker is actively decoding.
     var c2: CollectedReq = .{};
-    try std.testing.expect(eng.submit(handle, 2, &req1, c2.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 2, &req1, c2.sink()).isOk());
     c2.waitFinished();
 
     var long_col: CollectedReq = .{};
@@ -1224,7 +1243,7 @@ test "T01: trim from another thread runs on the worker thread and updates atomic
         .sampling = .{ .temperature = 0.0 },
         .cache = .{ .cold = true, .keep = false },
     };
-    try std.testing.expect(eng.submit(handle, 3, &req_long, long_col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 3, &req_long, long_col.sink()).isOk());
     long_col.waitStarted();
 
     const TrimWorker = struct {
@@ -1243,12 +1262,12 @@ test "T01: trim from another thread runs on the worker thread and updates atomic
     try std.testing.expectEqual(@as(u32, 2), m.trim_calls.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 2), m.trim_on_owner_calls.load(.monotonic));
 
-    eng.cancel(handle, 3);
+    eng.cancel.?(handle, 3);
     long_col.waitFinished();
 
     // Zero cross-thread violations across every model callback; close() also runs on worker thread.
     try std.testing.expectEqual(@as(u32, 0), m.cross_thread_violations.load(.monotonic));
-    eng.close(handle);
+    eng.close.?(handle);
     try std.testing.expect(MockModel.last_close_on_owner.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), MockModel.last_total_cross_thread.load(.acquire));
 }
@@ -1256,7 +1275,7 @@ test "T01: trim from another thread runs on the worker thread and updates atomic
 test "T01: trim mid-prefill waits for step boundary and callback-originated trim defers to loop top" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -1272,8 +1291,8 @@ test "T01: trim mid-prefill waits for step boundary and callback-originated trim
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     const m = MockModel.last_opened.load(.acquire) orelse return error.TestUnexpectedResult;
     const prompt = [_]u32{ 1, 2, 3, 4 };
@@ -1286,7 +1305,7 @@ test "T01: trim mid-prefill waits for step boundary and callback-originated trim
         .sampling = .{ .temperature = 0.0 },
         .cache = .{ .cold = true, .keep = true },
     };
-    try std.testing.expect(eng.submit(handle, 1, &seed_req, seed_col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 1, &seed_req, seed_col.sink()).isOk());
     seed_col.waitFinished();
 
     // Hold the next request inside vtable.prefill and invoke trim() from another thread.
@@ -1298,7 +1317,7 @@ test "T01: trim mid-prefill waits for step boundary and callback-originated trim
         .sampling = .{ .temperature = 0.0 },
         .cache = .{ .cold = true, .keep = false },
     };
-    try std.testing.expect(eng.submit(handle, 2, &gated_req, gated_col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 2, &gated_req, gated_col.sink()).isOk());
     while (!m.prefill_entered.load(.acquire)) std.atomic.spinLoopHint();
 
     const TrimCtx = struct {
@@ -1335,10 +1354,10 @@ test "T01: trim mid-prefill waits for step boundary and callback-originated trim
     // 2. Callback-originated trim() on the worker thread: must return 0 immediately without
     // running mid-step and defer execution to the top of the next worker loop iteration.
     var seed2: CollectedReq = .{};
-    try std.testing.expect(eng.submit(handle, 3, &seed_req, seed2.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 3, &seed_req, seed2.sink()).isOk());
     seed2.waitFinished();
     var mem_before: abi.Memory = .{};
-    eng.memory(handle, &mem_before);
+    eng.memory.?(handle, &mem_before);
     try std.testing.expect(mem_before.cache > 0);
 
     var cb_col: CollectedReq = .{
@@ -1352,7 +1371,7 @@ test "T01: trim mid-prefill waits for step boundary and callback-originated trim
         .sampling = .{ .temperature = 0.0 },
         .cache = .{ .cold = true, .keep = false },
     };
-    try std.testing.expect(eng.submit(handle, 4, &cb_req, cb_col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 4, &cb_req, cb_col.sink()).isOk());
     cb_col.waitFinished();
 
     try std.testing.expect(cb_col.callback_trim_done.load(.acquire));
@@ -1362,7 +1381,7 @@ test "T01: trim mid-prefill waits for step boundary and callback-originated trim
     try std.testing.expectEqual(@as(u32, 2), m.trim_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), m.trim_on_owner_calls.load(.acquire));
     var mem_after: abi.Memory = .{};
-    eng.memory(handle, &mem_after);
+    eng.memory.?(handle, &mem_after);
     try std.testing.expectEqual(@as(u64, 0), mem_after.cache);
     try std.testing.expectEqual(@as(u32, 0), m.cross_thread_violations.load(.monotonic));
 }
@@ -1370,7 +1389,7 @@ test "T01: trim mid-prefill waits for step boundary and callback-originated trim
 test "E07: repetition-loop stop donates only keep_len up to loop_trim_start" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -1386,8 +1405,8 @@ test "E07: repetition-loop stop donates only keep_len up to loop_trim_start" {
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     const m = MockModel.last_opened.load(.acquire) orelse return error.TestUnexpectedResult;
 
@@ -1400,7 +1419,7 @@ test "E07: repetition-loop stop donates only keep_len up to loop_trim_start" {
         .cache = .{ .cold = true, .keep = true, .key = 0xE073 },
         .options_json = abi.Str.of("{\"detect_repetition_loop\":true,\"loop_min_period\":2,\"loop_max_period\":8,\"loop_min_repeats\":3,\"loop_min_total_tokens\":9}"),
     };
-    try std.testing.expect(eng.submit(handle, 1, &req, col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 1, &req, col.sink()).isOk());
     col.waitFinished();
 
     try std.testing.expectEqual(abi.Reason.stop, col.reason);
@@ -1432,7 +1451,7 @@ test "quickengine: open OOM during worker workspace allocation fails cleanly wit
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
         var info: abi.Info = undefined;
         var v: abi.Verdict = .{};
-        if (runtime.EngineRuntime.openWithVtable(fa.allocator(), &MockModel.vtable, &o, &info, &v)) |rt| {
+        if (runtime.EngineRuntime.openWithVtable(fa.allocator(), MockModel.vtable, &o, &info, &v)) |rt| {
             succeeded_at = fail_idx;
             rt.close();
             try std.testing.expect(MockModel.last_close_on_owner.load(.acquire));
@@ -1450,26 +1469,51 @@ test "quickengine: open OOM during worker workspace allocation fails cleanly wit
     try std.testing.expect(succeeded_at.? >= 11);
 }
 
-test "quickengine: qs_engine_register_model rejects model_abi_version 1 vtable" {
+test "quickengine: qs_engine_register_model rejects model_abi_version 1 and 2 vtables with clear diagnostic" {
     const before = qe.qs_engine_registered_model_count();
     var v1_vt = MockModel.vtable;
     v1_vt.version = 1;
-    v1_vt.name = abi.Str.of("mock-v1-rejected");
+    v1_vt.name = mv.QsModelVtable.encodeName("mock-v1-rejected");
     try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&v1_vt));
+    try std.testing.expect(std.mem.indexOf(u8, qe.lastRegisterError(), "ABI v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qe.lastRegisterError(), "ABI v3") != null);
+
+    var v2_vt = MockModel.vtable;
+    v2_vt.version = 2;
+    v2_vt.name = mv.QsModelVtable.encodeName("mock-v2-rejected");
+    try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&v2_vt));
+    try std.testing.expect(std.mem.indexOf(u8, qe.lastRegisterError(), "ABI v2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qe.lastRegisterError(), "ABI v3") != null);
     try std.testing.expectEqual(before, qe.qs_engine_registered_model_count());
+
+    // Invalid wire bool byte (>1) in QsModelInfo is refused by validate().
+    var bad_info: mv.QsModelInfo = .{
+        .name = mv.QsModelVtable.encodeName("m"),
+        .version = mv.QsModelVtable.encodeVersion("1"),
+        .has_prefix_cache = 2,
+    };
+    try std.testing.expect(!bad_info.validate());
+
+    // Truncated buffer return (`ret > cap`): copyOutBytes returns required length; checkedCopyOutSlice returns null.
+    var small_buf: [4]u8 = undefined;
+    const req = abi.copyOutBytes("hello-world", &small_buf, small_buf.len);
+    try std.testing.expectEqual(@as(usize, 11), req);
+    try std.testing.expectEqualStrings("hell", &small_buf);
+    try std.testing.expect(abi.checkedCopyOutSlice(u8, &small_buf, req) == null);
+    var big_buf: [16]u8 = undefined;
+    const req2 = abi.copyOutBytes("hello-world", &big_buf, big_buf.len);
+    try std.testing.expectEqualStrings("hello-world", abi.checkedCopyOutSlice(u8, &big_buf, req2).?);
 }
 
 // ── ModelRegistry lifecycle tests (#339) ─────────────────────────────────────
 
-test "quickengine registry R02: engine uses the registry copy after the caller frees its vtable and strings" {
+test "quickengine registry R02: engine uses the registry copy after the caller frees its vtable" {
     ensureMockRegistered();
 
     const heap_vt = try std.heap.page_allocator.create(mv.QsModelVtable);
-    const heap_name = try std.heap.page_allocator.dupe(u8, "heap-r02-model");
-    const heap_version = try std.heap.page_allocator.dupe(u8, "9.9.9");
     heap_vt.* = MockModel.vtable;
-    heap_vt.name = abi.span(u8, heap_name);
-    heap_vt.model_version = abi.span(u8, heap_version);
+    heap_vt.name = mv.QsModelVtable.encodeName("heap-r02-model");
+    heap_vt.model_version = mv.QsModelVtable.encodeVersion("9.9.9");
     heap_vt.probe = struct {
         fn probe(model_dir: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
             if (std.mem.eql(u8, abi.items(u8, model_dir), "heap://r02")) {
@@ -1483,7 +1527,7 @@ test "quickengine registry R02: engine uses the registry copy after the caller f
 
     try std.testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_register_model(heap_vt));
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -1499,19 +1543,13 @@ test "quickengine registry R02: engine uses the registry copy after the caller f
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    // Open the engine BEFORE freeing caller memory so the live EngineRuntime is also
-    // proven not to borrow the caller's vtable or strings.
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
 
     // Poison then free the caller's copy: probes and the engine must use the registry slot.
-    @memset(heap_name, 0x55);
-    @memset(heap_version, 0x55);
     @memset(std.mem.asBytes(heap_vt), 0x55);
-    std.heap.page_allocator.free(heap_name);
-    std.heap.page_allocator.free(heap_version);
     std.heap.page_allocator.destroy(heap_vt);
 
-    try std.testing.expect(eng.probe(abi.Str.of("heap://r02"), .{}, &v));
+    try std.testing.expect(eng.probe.?(abi.Str.of("heap://r02"), .{}, &v));
 
     const prompt = [_]u32{ 1, 2, 3 };
     var col: CollectedReq = .{};
@@ -1522,16 +1560,16 @@ test "quickengine registry R02: engine uses the registry copy after the caller f
         .no_drafts = true,
         .cache = .{ .cold = true, .keep = false },
     };
-    try std.testing.expect(eng.submit(handle, 1, &req, col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 1, &req, col.sink()).isOk());
     col.waitFinished();
     try std.testing.expectEqual(abi.Reason.length, col.reason);
     try std.testing.expectEqualSlices(u32, &.{ 4, 5, 6 }, col.emittedTokens());
-    eng.close(handle);
+    eng.close.?(handle);
     try std.testing.expect(MockModel.last_close_on_owner.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), MockModel.last_total_cross_thread.load(.acquire));
 }
 
-test "quickengine registry: register_model slot string bounds, invalid args, and exact 256-byte limit" {
+test "quickengine registry: register_model inline string bounds, NUL checks, and invalid args" {
     ensureMockRegistered();
     const before = qe.qs_engine_registered_model_count();
 
@@ -1539,36 +1577,27 @@ test "quickengine registry: register_model slot string bounds, invalid args, and
     try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(null));
     try std.testing.expectEqual(before, qe.qs_engine_registered_model_count());
 
-    const long_name: [mv.max_slot_str_bytes + 1]u8 = @splat('n');
-    var name_vt = MockModel.vtable;
-    name_vt.name = abi.Str.of(&long_name);
-    try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&name_vt));
+    var nonul_name = MockModel.vtable;
+    nonul_name.name = @splat('n');
+    try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&nonul_name));
     try std.testing.expectEqual(before, qe.qs_engine_registered_model_count());
 
-    const long_version: [mv.max_slot_str_bytes + 1]u8 = @splat('v');
-    var version_vt = MockModel.vtable;
-    version_vt.name = abi.Str.of("mock-long-version");
-    version_vt.model_version = abi.Str.of(&long_version);
-    try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&version_vt));
+    var nonul_version = MockModel.vtable;
+    nonul_version.name = mv.QsModelVtable.encodeName("mock-nonul-version");
+    nonul_version.model_version = @splat('v');
+    try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&nonul_version));
     try std.testing.expectEqual(before, qe.qs_engine_registered_model_count());
 
-    var null_name_vt = MockModel.vtable;
-    null_name_vt.name = .{ .ptr = null, .len = 4 };
-    try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&null_name_vt));
+    var empty_name = MockModel.vtable;
+    empty_name.name = @splat(0);
+    try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&empty_name));
     try std.testing.expectEqual(before, qe.qs_engine_registered_model_count());
 
-    var null_version_vt = MockModel.vtable;
-    null_version_vt.name = abi.Str.of("mock-null-version");
-    null_version_vt.model_version = .{ .ptr = null, .len = 3 };
-    try std.testing.expectEqual(qe.QS_ENGINE_ERR_INVALID_ARG, qe.qs_engine_register_model(&null_version_vt));
-    try std.testing.expectEqual(before, qe.qs_engine_registered_model_count());
-
-    // Exact max_slot_str_bytes limit is accepted for both name and model_version.
-    const exact_name: [mv.max_slot_str_bytes]u8 = @splat('e');
-    const exact_version: [mv.max_slot_str_bytes]u8 = @splat('f');
     var exact_vt = MockModel.vtable;
-    exact_vt.name = abi.Str.of(&exact_name);
-    exact_vt.model_version = abi.Str.of(&exact_version);
+    exact_vt.name = @splat('e');
+    exact_vt.name[mv.MAX_MODEL_NAME_BYTES - 1] = 0;
+    exact_vt.model_version = @splat('f');
+    exact_vt.model_version[mv.MAX_MODEL_VERSION_BYTES - 1] = 0;
     try std.testing.expectEqual(qe.QS_ENGINE_OK, qe.qs_engine_register_model(&exact_vt));
     try std.testing.expectEqual(before + 1, qe.qs_engine_registered_model_count());
 }
@@ -1595,15 +1624,15 @@ const RegistryRace = struct {
     };
 
     fn reader(st: *State) void {
-        const e: *const abi.Engine = &qe.mlx_serve_engine_v1;
+        const e: abi.Engine = qe.builtin_engine;
         while (!st.start.load(.acquire)) std.atomic.spinLoopHint();
         _ = st.readers_ready.fetchAdd(1, .release);
         while (!st.done.load(.acquire)) {
             var v: abi.Verdict = .{};
-            if (!e.probe(abi.Str.of("mock://default"), .{}, &v)) {
+            if (!e.probe.?(abi.Str.of("mock://default"), .{}, &v)) {
                 _ = st.reader_errors.fetchAdd(1, .monotonic);
             }
-            if (e.probe(abi.Str.of("tsan://unknown"), .{}, &v)) {
+            if (e.probe.?(abi.Str.of("tsan://unknown"), .{}, &v)) {
                 _ = st.reader_errors.fetchAdd(1, .monotonic);
             }
             var th: TestHost = .{};
@@ -1620,14 +1649,14 @@ const RegistryRace = struct {
                 .host = &host,
             };
             var bytes: u64 = 0;
-            if (!e.load_bytes(&o, &bytes).isOk()) _ = st.reader_errors.fetchAdd(1, .monotonic);
+            if (!e.load_bytes.?(&o, &bytes).isOk()) _ = st.reader_errors.fetchAdd(1, .monotonic);
             if (e.contextFor()) |cf| {
                 var ctx: u32 = 0;
                 if (!cf(&o, &ctx).isOk()) _ = st.reader_errors.fetchAdd(1, .monotonic);
             }
             var info: abi.Info = undefined;
-            if (e.open(&o, &info, &v)) |h| {
-                e.close(h);
+            if (e.open.?(&o, &info, &v)) |h| {
+                e.close.?(h);
             } else {
                 _ = st.reader_errors.fetchAdd(1, .monotonic);
             }
@@ -1647,7 +1676,7 @@ const RegistryRace = struct {
         while (true) : (i += 1) {
             const name = std.fmt.bufPrint(&name_buf, "tsan-model-{d}", .{i}) catch break;
             var vt = base_vt;
-            vt.name = abi.span(u8, name);
+            vt.name = mv.QsModelVtable.encodeName(name);
             const rc = qe.qs_engine_register_model(&vt);
             if (rc == qe.QS_ENGINE_ERR_REGISTRY_FULL) {
                 st.full_seen.store(true, .release);
@@ -1666,7 +1695,7 @@ const RegistryRace = struct {
 test "quickengine registry R04/R05: probes and engines race register until the registry is full" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var state: RegistryRace.State = .{};
 
     var readers: [4]std.Thread = undefined;
@@ -1682,9 +1711,9 @@ test "quickengine registry R04/R05: probes and engines race register until the r
     try std.testing.expectEqual(@as(u32, 0), state.reader_errors.load(.acquire));
 
     var v: abi.Verdict = .{};
-    try std.testing.expect(eng.probe(abi.Str.of("mock://default"), .{}, &v));
+    try std.testing.expect(eng.probe.?(abi.Str.of("mock://default"), .{}, &v));
     var full_vt = RegistryRace.base_vt;
-    full_vt.name = abi.Str.of("tsan-model-full");
+    full_vt.name = mv.QsModelVtable.encodeName("tsan-model-full");
     try std.testing.expectEqual(qe.QS_ENGINE_ERR_REGISTRY_FULL, qe.qs_engine_register_model(&full_vt));
 }
 
@@ -1708,7 +1737,7 @@ test "quickengine header: quickengine.h compiles cleanly and QS_ENGINE_* codes m
         \\_Static_assert(QS_ENGINE_ERR_ALREADY_REGISTERED == {d}, "QS_ENGINE_ERR_ALREADY_REGISTERED mismatch");
         \\_Static_assert(QS_ENGINE_ERR_REGISTRY_FULL == {d}, "QS_ENGINE_ERR_REGISTRY_FULL mismatch");
         \\_Static_assert(QS_MODEL_ABI_VERSION == {d}, "QS_MODEL_ABI_VERSION mismatch");
-        \\_Static_assert(MLX_SERVE_ENGINE_ABI_VERSION == {d}, "MLX_SERVE_ENGINE_ABI_VERSION mismatch");
+        \\_Static_assert(QS_ENGINE_ABI_VERSION == {d}, "QS_ENGINE_ABI_VERSION mismatch");
         \\
     , .{
         qe.QS_ENGINE_OK,
@@ -1749,7 +1778,7 @@ test "quickengine header: quickengine.h compiles cleanly and QS_ENGINE_* codes m
 test "quickengine e2e (#465): runtime stochastic speculative verify ignores scalar out_draft_probs and matches target p" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -1765,8 +1794,8 @@ test "quickengine e2e (#465): runtime stochastic speculative verify ignores scal
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     const target_p = [3]f64{ 0.3, 0.3, 0.4 };
     const prompt = [_]u32{0};
@@ -1784,7 +1813,7 @@ test "quickengine e2e (#465): runtime stochastic speculative verify ignores scal
             .no_drafts = false,
             .cache = .{ .cold = true, .keep = false },
         };
-        try std.testing.expect(eng.submit(handle, 10_000 + ri, &req, col.sink()).isOk());
+        try std.testing.expect(eng.submit.?(handle, 10_000 + ri, &req, col.sink()).isOk());
         col.waitFinished();
         try std.testing.expect(col.stats.drafted > 0);
         const toks = col.emittedTokens();
@@ -1805,7 +1834,7 @@ test "quickengine e2e (#465): runtime stochastic speculative verify ignores scal
 test "quickengine e2e (#465): worker-path speculative with penalties, bias, and EOS matches plain greedy bit-for-bit" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -1821,8 +1850,8 @@ test "quickengine e2e (#465): worker-path speculative with penalties, bias, and 
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     const prompt = [_]u32{ 1, 2, 3, 4 };
     const biases = [_]abi.Bias{
@@ -1854,9 +1883,9 @@ test "quickengine e2e (#465): worker-path speculative with penalties, bias, and 
         .no_drafts = false,
         .cache = .{ .cold = true, .keep = false },
     };
-    try std.testing.expect(eng.submit(handle, 20_001, &req_plain, plain.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 20_001, &req_plain, plain.sink()).isOk());
     plain.waitFinished();
-    try std.testing.expect(eng.submit(handle, 20_002, &req_spec, spec.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 20_002, &req_spec, spec.sink()).isOk());
     spec.waitFinished();
     try std.testing.expectEqual(@as(usize, 24), plain.emittedTokens().len);
     try std.testing.expectEqualSlices(u32, plain.emittedTokens(), spec.emittedTokens());
@@ -1882,9 +1911,9 @@ test "quickengine e2e (#465): worker-path speculative with penalties, bias, and 
         .no_drafts = false,
         .cache = .{ .cold = true, .keep = false },
     };
-    try std.testing.expect(eng.submit(handle, 20_003, &req_plain_eos, plain_eos.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 20_003, &req_plain_eos, plain_eos.sink()).isOk());
     plain_eos.waitFinished();
-    try std.testing.expect(eng.submit(handle, 20_004, &req_spec_eos, spec_eos.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 20_004, &req_spec_eos, spec_eos.sink()).isOk());
     spec_eos.waitFinished();
     try std.testing.expectEqual(abi.Reason.stop, plain_eos.reason);
     try std.testing.expectEqual(abi.Reason.stop, spec_eos.reason);
@@ -1911,7 +1940,7 @@ test "quickengine e2e (#465): worker-path speculative with penalties, bias, and 
             .no_drafts = false,
             .cache = .{ .cold = true, .keep = false },
         };
-        try std.testing.expect(eng.submit(handle, 21_000 + ri, &req, col.sink()).isOk());
+        try std.testing.expect(eng.submit.?(handle, 21_000 + ri, &req, col.sink()).isOk());
         col.waitFinished();
         try std.testing.expect(col.stats.drafted > 0);
         for (col.emittedTokens()) |tok| {
@@ -1926,7 +1955,7 @@ test "quickengine e2e (#465): worker-path speculative with penalties, bias, and 
 test "quickengine R12: open, load_bytes, and context_for fail closed on non-empty Open.settings_json and Open.options_json" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const base_open: abi.Open = .{
@@ -1945,8 +1974,8 @@ test "quickengine R12: open, load_bytes, and context_for fail closed on non-empt
     {
         var info: abi.Info = undefined;
         var v: abi.Verdict = .{};
-        const handle = eng.open(&base_open, &info, &v) orelse return error.OpenFailed;
-        defer eng.close(handle);
+        const handle = eng.open.?(&base_open, &info, &v) orelse return error.OpenFailed;
+        defer eng.close.?(handle);
         try std.testing.expect(v.isOk());
     }
 
@@ -1956,11 +1985,11 @@ test "quickengine R12: open, load_bytes, and context_for fail closed on non-empt
         o.settings_json = abi.Str.of("{\"x\":1}");
         var info: abi.Info = undefined;
         var v: abi.Verdict = .{};
-        try std.testing.expect(eng.open(&o, &info, &v) == null);
+        try std.testing.expect(eng.open.?(&o, &info, &v) == null);
         try std.testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
 
         var bytes: u64 = 0;
-        try std.testing.expectEqual(abi.Verdict.Code.unsupported, eng.load_bytes(&o, &bytes).code);
+        try std.testing.expectEqual(abi.Verdict.Code.unsupported, eng.load_bytes.?(&o, &bytes).code);
 
         var ctx_out: u32 = 0;
         if (eng.contextFor()) |cf| {
@@ -1974,11 +2003,11 @@ test "quickengine R12: open, load_bytes, and context_for fail closed on non-empt
         o.options_json = abi.Str.of("{\"x\":1}");
         var info: abi.Info = undefined;
         var v: abi.Verdict = .{};
-        try std.testing.expect(eng.open(&o, &info, &v) == null);
+        try std.testing.expect(eng.open.?(&o, &info, &v) == null);
         try std.testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
 
         var bytes: u64 = 0;
-        try std.testing.expectEqual(abi.Verdict.Code.unsupported, eng.load_bytes(&o, &bytes).code);
+        try std.testing.expectEqual(abi.Verdict.Code.unsupported, eng.load_bytes.?(&o, &bytes).code);
 
         var ctx_out: u32 = 0;
         if (eng.contextFor()) |cf| {
@@ -1992,20 +2021,20 @@ test "quickengine R12: open, load_bytes, and context_for fail closed on non-empt
         o.options_json = abi.Str.of("{\"cuda_rms_threads\":\"128:32,512:64,2048:128,max:256\"}");
         var info: abi.Info = undefined;
         var v: abi.Verdict = .{};
-        try std.testing.expect(eng.open(&o, &info, &v) == null);
+        try std.testing.expect(eng.open.?(&o, &info, &v) == null);
         try std.testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
-        try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, v.why), "cuda_rms_threads") != null);
+        try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "cuda_rms_threads") != null);
 
         var bytes: u64 = 0;
-        const lv = eng.load_bytes(&o, &bytes);
+        const lv = eng.load_bytes.?(&o, &bytes);
         try std.testing.expectEqual(abi.Verdict.Code.unsupported, lv.code);
-        try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, lv.why), "cuda_rms_threads") != null);
+        try std.testing.expect(std.mem.indexOf(u8, lv.whySlice(), "cuda_rms_threads") != null);
 
         var ctx_out: u32 = 0;
         if (eng.contextFor()) |cf| {
             const cv = cf(&o, &ctx_out);
             try std.testing.expectEqual(abi.Verdict.Code.unsupported, cv.code);
-            try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, cv.why), "cuda_rms_threads") != null);
+            try std.testing.expect(std.mem.indexOf(u8, cv.whySlice(), "cuda_rms_threads") != null);
         }
     }
 }
@@ -2013,7 +2042,7 @@ test "quickengine R12: open, load_bytes, and context_for fail closed on non-empt
 test "quickengine e2e (#471): submit refuses invalid Sampling at request boundary with zero events" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -2029,8 +2058,8 @@ test "quickengine e2e (#471): submit refuses invalid Sampling at request boundar
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     const prompt = [_]u32{ 1, 2 };
     const nan = std.math.nan(f32);
@@ -2092,9 +2121,9 @@ test "quickengine e2e (#471): submit refuses invalid Sampling at request boundar
             .max_tokens = 2,
             .sampling = tc.sampling,
         };
-        const rv = eng.submit(handle, @intCast(500 + idx), &req, col.sink());
+        const rv = eng.submit.?(handle, @intCast(500 + idx), &req, col.sink());
         try std.testing.expectEqual(abi.Verdict.Code.unsupported, rv.code);
-        try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, rv.why), tc.expected_field) != null);
+        try std.testing.expect(std.mem.indexOf(u8, rv.whySlice(), tc.expected_field) != null);
         try std.testing.expectEqual(@as(usize, 0), col.n_events);
     }
 
@@ -2121,7 +2150,7 @@ test "quickengine e2e (#471): submit refuses invalid Sampling at request boundar
             .sampling = cfg,
             .cache = .{ .cold = true, .keep = false },
         };
-        try std.testing.expect(eng.submit(handle, @intCast(600 + idx), &req, col.sink()).isOk());
+        try std.testing.expect(eng.submit.?(handle, @intCast(600 + idx), &req, col.sink()).isOk());
         col.waitFinished();
         try std.testing.expectEqual(abi.Reason.length, col.reason);
         try std.testing.expectEqual(@as(usize, 2), col.emittedTokens().len);
@@ -2131,7 +2160,7 @@ test "quickengine e2e (#471): submit refuses invalid Sampling at request boundar
 test "E04 (#409): submit refuses duplicate active (running or waiting) request IDs; reuse after finished succeeds" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -2147,8 +2176,8 @@ test "E04 (#409): submit refuses duplicate active (running or waiting) request I
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(handle);
+    const handle = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(handle);
 
     const prompt = [_]u32{ 1, 2 };
     const req: abi.Request = .{
@@ -2162,31 +2191,31 @@ test "E04 (#409): submit refuses duplicate active (running or waiting) request I
     // 1. Hold request id=7 in `.running` via callback gate.
     var running_col: CollectedReq = .{ .gate_callback = true };
     defer running_col.gate_release.store(true, .release);
-    try std.testing.expect(eng.submit(handle, 7, &req, running_col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 7, &req, running_col.sink()).isOk());
     while (!running_col.gate_hit.load(.acquire)) {
         std.atomic.spinLoopHint();
     }
 
     // Duplicate id=7 while `.running` MUST be refused with `.unsupported` and zero events delivered.
     var dup_running: CollectedReq = .{};
-    const v_dup_run = eng.submit(handle, 7, &req, dup_running.sink());
+    const v_dup_run = eng.submit.?(handle, 7, &req, dup_running.sink());
     try std.testing.expectEqual(abi.Verdict.Code.unsupported, v_dup_run.code);
-    try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, v_dup_run.why), "duplicate") != null);
+    try std.testing.expect(std.mem.indexOf(u8, v_dup_run.whySlice(), "duplicate") != null);
     try std.testing.expectEqual(@as(usize, 0), dup_running.n_events);
 
     // 2. Queue request id=8 in `.waiting` (max_concurrent == 1, so id=8 stays waiting behind id=7).
     var waiting_col: CollectedReq = .{};
-    try std.testing.expect(eng.submit(handle, 8, &req, waiting_col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 8, &req, waiting_col.sink()).isOk());
 
     // Duplicate id=8 while `.waiting` MUST be refused with `.unsupported` and zero events delivered.
     var dup_waiting: CollectedReq = .{};
-    const v_dup_wait = eng.submit(handle, 8, &req, dup_waiting.sink());
+    const v_dup_wait = eng.submit.?(handle, 8, &req, dup_waiting.sink());
     try std.testing.expectEqual(abi.Verdict.Code.unsupported, v_dup_wait.code);
-    try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, v_dup_wait.why), "duplicate") != null);
+    try std.testing.expect(std.mem.indexOf(u8, v_dup_wait.whySlice(), "duplicate") != null);
     try std.testing.expectEqual(@as(usize, 0), dup_waiting.n_events);
 
     // Cancel id=8 while waiting, then release id=7: id=7 completes normally, id=8 finishes cancelled.
-    eng.cancel(handle, 8);
+    eng.cancel.?(handle, 8);
     running_col.gate_release.store(true, .release);
     running_col.waitFinished();
     waiting_col.waitFinished();
@@ -2199,13 +2228,13 @@ test "E04 (#409): submit refuses duplicate active (running or waiting) request I
 
     // 3. Reusing id=7 (after normal finish) and id=8 (after cancel) MUST both succeed cleanly.
     var reused_col: CollectedReq = .{};
-    try std.testing.expect(eng.submit(handle, 7, &req, reused_col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 7, &req, reused_col.sink()).isOk());
     reused_col.waitFinished();
     try std.testing.expectEqual(abi.Reason.length, reused_col.reason);
     try std.testing.expectEqual(@as(usize, 4), reused_col.emittedTokens().len);
 
     var reused_cancelled_col: CollectedReq = .{};
-    try std.testing.expect(eng.submit(handle, 8, &req, reused_cancelled_col.sink()).isOk());
+    try std.testing.expect(eng.submit.?(handle, 8, &req, reused_cancelled_col.sink()).isOk());
     reused_cancelled_col.waitFinished();
     try std.testing.expectEqual(abi.Reason.length, reused_cancelled_col.reason);
     try std.testing.expectEqual(@as(usize, 4), reused_cancelled_col.emittedTokens().len);
@@ -2214,7 +2243,7 @@ test "E04 (#409): submit refuses duplicate active (running or waiting) request I
 test "#1028: EngineRuntime.open refuses over-budget models BEFORE calling vtable.open" {
     ensureMockRegistered();
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
 
@@ -2233,25 +2262,25 @@ test "#1028: EngineRuntime.open refuses over-budget models BEFORE calling vtable
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    try std.testing.expect(eng.open(&o_tight, &info, &v) == null);
+    try std.testing.expect(eng.open.?(&o_tight, &info, &v) == null);
     try std.testing.expectEqual(abi.Verdict.Code.failed, v.code);
-    try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, v.why), "load_bytes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "load_bytes") != null);
     try std.testing.expectEqual(@as(?*MockModel, null), MockModel.last_opened.load(.acquire));
 
     // 16 MiB budget fits 16 MiB load_bytes and 16 MiB active, and opens cleanly.
     var o_fit = o_tight;
     o_fit.memory_budget = 16 * 1024 * 1024;
     v = .{};
-    const handle = eng.open(&o_fit, &info, &v) orelse return error.OpenFailed;
+    const handle = eng.open.?(&o_fit, &info, &v) orelse return error.OpenFailed;
     try std.testing.expect(MockModel.last_opened.load(.acquire) != null);
-    eng.close(handle);
+    eng.close.?(handle);
 }
 
 test "#409 E01: post-close calls, double close, and stale handle after slot reuse fail closed" {
     ensureMockRegistered();
     MockModel.post_close_hook_calls.store(0, .release);
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -2267,20 +2296,22 @@ test "#409 E01: post-close calls, double close, and stale handle after slot reus
     };
     var info: abi.Info = undefined;
     var v: abi.Verdict = .{};
-    const h1 = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    const h1 = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
 
-    // Live calls work before close.
+    // Live calls work before close (copy-out hooks).
     var tok_buf: [8]u32 = @splat(0);
+    var str_buf: [64]u8 = @splat(0);
     try std.testing.expectEqual(@as(usize, 4), eng.tokenize.?(h1, abi.Str.of("abcd"), false, &tok_buf, tok_buf.len));
-    try std.testing.expectEqualStrings("tok", abi.items(u8, eng.token_bytes.?(h1, 1)));
-    try std.testing.expectEqualStrings("{{ prompt }}", abi.items(u8, eng.chat_template.?(h1)));
-    var rep: abi.Str = .{};
-    eng.report_json.?(h1, .props, &rep);
-    try std.testing.expectEqualStrings("{\"ok\":true}", abi.items(u8, rep));
+    const tb_len = eng.token_bytes.?(h1, 1, &str_buf, str_buf.len);
+    try std.testing.expectEqualStrings("tok", str_buf[0..tb_len]);
+    const ct_len = eng.chat_template.?(h1, &str_buf, str_buf.len);
+    try std.testing.expectEqualStrings("{{ prompt }}", str_buf[0..ct_len]);
+    const rep_len = eng.report_json.?(h1, .props, &str_buf, str_buf.len);
+    try std.testing.expectEqualStrings("{\"ok\":true}", str_buf[0..rep_len]);
 
     // Close once, then double-close: must be an idempotent no-op.
-    eng.close(h1);
-    eng.close(h1);
+    eng.close.?(h1);
+    eng.close.?(h1);
 
     // Every C-ABI entry on stale `h1` must fail closed without dereferencing freed memory.
     const prompt = [_]u32{ 1, 2, 3 };
@@ -2290,43 +2321,41 @@ test "#409 E01: post-close calls, double close, and stale handle after slot reus
         .sampling = .{ .temperature = 0.0 },
     };
     var col: CollectedReq = .{};
-    const sv = eng.submit(h1, 1, &req, col.sink());
+    const sv = eng.submit.?(h1, 1, &req, col.sink());
     try std.testing.expectEqual(abi.Verdict.Code.failed, sv.code);
-    try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, sv.why), "closed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sv.whySlice(), "closed") != null);
     try std.testing.expectEqual(@as(usize, 0), col.n_events);
 
-    eng.cancel(h1, 1);
+    eng.cancel.?(h1, 1);
     var st: abi.Status = .{ .running = 99, .waiting = 99 };
-    eng.status(h1, &st);
+    eng.status.?(h1, &st);
     try std.testing.expectEqual(@as(u32, 0), st.running);
     try std.testing.expectEqual(@as(u32, 0), st.waiting);
 
     var mem: abi.Memory = .{ .active = 99, .cache = 99, .peak = 99 };
-    eng.memory(h1, &mem);
+    eng.memory.?(h1, &mem);
     try std.testing.expectEqual(@as(u64, 0), mem.active);
     try std.testing.expectEqual(@as(u64, 0), mem.cache);
     try std.testing.expectEqual(@as(u64, 0), mem.peak);
 
     try std.testing.expectEqual(@as(u64, 0), eng.trim.?(h1, 4096));
     try std.testing.expectEqual(@as(usize, 0), eng.tokenize.?(h1, abi.Str.of("abcd"), false, &tok_buf, tok_buf.len));
-    try std.testing.expectEqual(@as(usize, 0), eng.token_bytes.?(h1, 1).len);
-    try std.testing.expectEqual(@as(usize, 0), eng.chat_template.?(h1).len);
-    rep = abi.Str.of("sentinel");
-    eng.report_json.?(h1, .props, &rep);
-    try std.testing.expectEqual(@as(usize, 0), rep.len);
+    try std.testing.expectEqual(@as(usize, 0), eng.token_bytes.?(h1, 1, &str_buf, str_buf.len));
+    try std.testing.expectEqual(@as(usize, 0), eng.chat_template.?(h1, &str_buf, str_buf.len));
+    try std.testing.expectEqual(@as(usize, 0), eng.report_json.?(h1, .props, &str_buf, str_buf.len));
 
     // Open a new engine `h2` reusing the freed slot at a bumped generation.
     v = .{};
-    const h2 = eng.open(&o, &info, &v) orelse return error.OpenFailed;
-    defer eng.close(h2);
+    const h2 = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close.?(h2);
     try std.testing.expect(h2 != h1);
 
     // Stale `h1` must still fail closed and must NOT close or disturb live `h2`.
-    eng.close(h1);
+    eng.close.?(h1);
     try std.testing.expectEqual(@as(usize, 0), eng.tokenize.?(h1, abi.Str.of("abcd"), false, &tok_buf, tok_buf.len));
     try std.testing.expectEqual(@as(usize, 4), eng.tokenize.?(h2, abi.Str.of("abcd"), false, &tok_buf, tok_buf.len));
     var col2: CollectedReq = .{};
-    try std.testing.expect(eng.submit(h2, 42, &req, col2.sink()).isOk());
+    try std.testing.expect(eng.submit.?(h2, 42, &req, col2.sink()).isOk());
     col2.waitFinished();
     try std.testing.expectEqual(abi.Reason.length, col2.reason);
     try std.testing.expectEqual(@as(u32, 0), MockModel.post_close_hook_calls.load(.acquire));
@@ -2336,7 +2365,7 @@ test "#409 E01 (TSan): concurrent submit/cancel/status/memory/trim/tokenize/repo
     ensureMockRegistered();
     MockModel.post_close_hook_calls.store(0, .release);
 
-    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    const eng: *const abi.Engine = &qe.builtin_engine;
     var th: TestHost = .{};
     const host = th.host();
     const o: abi.Open = .{
@@ -2386,22 +2415,22 @@ test "#409 E01 (TSan): concurrent submit/cancel/status/memory/trim/tokenize/repo
             var tok_buf: [8]u32 = @splat(0);
             var st: abi.Status = .{};
             var mem: abi.Memory = .{};
-            var rep: abi.Str = .{};
+            var str_buf: [64]u8 = @splat(0);
 
             var iter: u64 = 0;
             while (!rc.stop.load(.acquire) and iter < 400) : (iter += 1) {
                 const req_id = (tid << 32) | (iter + 1);
-                if (rc.eng.submit(rc.handle, req_id, &req, sink).isOk()) {
+                if (rc.eng.submit.?(rc.handle, req_id, &req, sink).isOk()) {
                     _ = rc.submitted_ok.fetchAdd(1, .release);
-                    if ((iter & 1) == 0) rc.eng.cancel(rc.handle, req_id);
+                    if ((iter & 1) == 0) rc.eng.cancel.?(rc.handle, req_id);
                 }
-                rc.eng.status(rc.handle, &st);
-                rc.eng.memory(rc.handle, &mem);
+                rc.eng.status.?(rc.handle, &st);
+                rc.eng.memory.?(rc.handle, &mem);
                 _ = rc.eng.trim.?(rc.handle, 1024);
                 _ = rc.eng.tokenize.?(rc.handle, abi.Str.of("race"), false, &tok_buf, tok_buf.len);
-                _ = rc.eng.token_bytes.?(rc.handle, 1);
-                _ = rc.eng.chat_template.?(rc.handle);
-                rc.eng.report_json.?(rc.handle, .props, &rep);
+                _ = rc.eng.token_bytes.?(rc.handle, 1, &str_buf, str_buf.len);
+                _ = rc.eng.chat_template.?(rc.handle, &str_buf, str_buf.len);
+                _ = rc.eng.report_json.?(rc.handle, .props, &str_buf, str_buf.len);
             }
         }
     };
@@ -2409,14 +2438,14 @@ test "#409 E01 (TSan): concurrent submit/cancel/status/memory/trim/tokenize/repo
     const Closer = struct {
         fn run(rc: *RaceCtx) void {
             while (!rc.go.load(.acquire)) std.atomic.spinLoopHint();
-            rc.eng.close(rc.handle);
+            rc.eng.close.?(rc.handle);
         }
     };
 
     for (0..8) |_| {
         var info: abi.Info = undefined;
         var v: abi.Verdict = .{};
-        const h = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+        const h = eng.open.?(&o, &info, &v) orelse return error.OpenFailed;
 
         var rc: RaceCtx = .{ .eng = eng, .handle = h };
         var readers: [4]std.Thread = undefined;

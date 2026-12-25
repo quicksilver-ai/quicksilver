@@ -170,6 +170,7 @@ const CoreModules = struct {
     test_root: *std.Build.Module,
     qs_image_opts: *std.Build.Module,
     fsopen: *std.Build.Module,
+    plugin_boundary: *std.Build.Module,
     qsenv: *std.Build.Module,
     qsgate: *std.Build.Module,
     quickformats: *std.Build.Module,
@@ -229,6 +230,7 @@ const CoreModules = struct {
             self.test_root,
             self.qs_image_opts,
             self.fsopen,
+            self.plugin_boundary,
             self.qsenv,
             self.qsgate,
             self.quickformats,
@@ -282,6 +284,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .optimize = opts.optimize,
     });
     const fsopen_mod = fsopen_dep.module("fsopen");
+    const plugin_boundary_mod = fsopen_dep.module("plugin_boundary");
 
     const qsgate_dep = b.dependency("qsgate", .{
         .target = opts.target,
@@ -762,6 +765,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .imports = &.{
             .{ .name = "qs_image_opts", .module = qs_image_opts_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
@@ -830,6 +834,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .imports = &.{
                 .{ .name = "qs_image_opts", .module = qs_image_opts_mod },
                 .{ .name = "fsopen", .module = fsopen_mod },
+                .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
                 .{ .name = "qsenv", .module = qsenv_mod },
                 .{ .name = "quickformats", .module = qf_mod },
                 .{ .name = "cabi_error", .module = cabi_error_mod },
@@ -874,6 +879,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .test_root = test_root_mod,
         .qs_image_opts = qs_image_opts_mod,
         .fsopen = fsopen_mod,
+        .plugin_boundary = plugin_boundary_mod,
         .qsenv = qsenv_mod,
         .qsgate = qsgate_mod,
         .quickformats = qf_mod,
@@ -2095,6 +2101,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "plugin_boundary", .module = core.plugin_boundary },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
     });
@@ -2159,6 +2166,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "fsopen", .module = fsopen_mod },
+                .{ .name = "plugin_boundary", .module = core.plugin_boundary },
                 .{ .name = "qsyaml", .module = core.qsyaml },
                 .{ .name = "qsenv", .module = core.qsenv },
                 .{ .name = "quickengine", .module = qe_mod },
@@ -2760,7 +2768,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "fsopen", .module = fsopen_mod }},
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "plugin_boundary", .module = core.plugin_boundary },
+        },
     });
     const fsopen_tests = addQsTest(b, "fsopen-test", fsopen_test_mod, filters);
     const run_fsopen = b.addRunArtifact(fsopen_tests);
@@ -2965,6 +2976,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
+            .{ .name = "plugin_boundary", .module = core_tsan.plugin_boundary },
             .{ .name = "qslifecycle", .module = core_tsan.qslifecycle },
         },
     });
@@ -3050,6 +3062,7 @@ pub fn build(b: *std.Build) void {
             .sanitize_thread = true,
             .imports = &.{
                 .{ .name = "fsopen", .module = core_tsan.fsopen },
+                .{ .name = "plugin_boundary", .module = core_tsan.plugin_boundary },
                 .{ .name = "qsyaml", .module = core.qsyaml },
                 .{ .name = "qsenv", .module = core.qsenv },
                 .{ .name = "quickengine", .module = qe_tsan_mod },
@@ -5490,6 +5503,7 @@ pub fn build(b: *std.Build) void {
                     .optimize = optimize,
                     .imports = &.{
                         .{ .name = "fsopen", .module = fsopen_mod },
+                        .{ .name = "plugin_boundary", .module = core.plugin_boundary },
                         .{ .name = "qsyaml", .module = core.qsyaml },
                         .{ .name = "qsenv", .module = core.qsenv },
                         .{ .name = "quickengine", .module = qe_mod },

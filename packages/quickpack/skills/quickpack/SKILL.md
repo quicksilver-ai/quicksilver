@@ -113,7 +113,7 @@ Environment variables automatically injected by `qpk run`:
 ### Canonical Quickpack Authoring & ABI Inspection
 
 - **Package manifest (`quickpack.yaml`)**: declare `package.name`, `package.version`, `package.kind` (`lib`, `backend`, `kernel`, `model`, `weight`, `asset`), `package.license` (SPDX), and `package.header` (e.g. `include/my_lib.h`) whenever exporting a C ABI.
-- **Entrypoints**: use `{ext}` in `library:` (`zig-out/lib/libfoo{ext}` -> `.dylib` on macOS, `.so` on Linux) and explicit `symbol` (`qs_engine_v1` for models, `qs_backend_plugin_init_v3` for GPU backends).
+- **Entrypoints**: use `{ext}` in `library:` (`zig-out/lib/libfoo{ext}` -> `.dylib` on macOS, `.so` on Linux) and explicit `symbol` (`qs_engine_plugin_init_v2` for models, `qs_backend_plugin_init_v3` for GPU backends).
 - **Optional weights**: mark large model packs `optional: true` with `size:` and per-file SHA-256 `files:` maps under `weights:`; users install on demand via `qpk install --weight <name>` (or interactively through `qsrv`) and remove via `qpk uninstall --weight <name>`.
 - **Pipe-safe ABI inspection**: run `qpk inspect [target] > bindings.json` (machine-usable `quickpack.inspect.v1` JSON) or `qpk inspect [target] --format md > BINDINGS.md` (Markdown API reference). See [QUICKPACK-AUTHORING.md](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md) for templates and the full schema.
 

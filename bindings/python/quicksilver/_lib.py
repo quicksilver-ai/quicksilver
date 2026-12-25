@@ -15,7 +15,8 @@ QUICKSILVER_VERSION_MINOR = 1
 QUICKSILVER_VERSION_PATCH = 0
 QUICKSILVER_ABI_VERSION = 2
 
-QS_PLUGIN_ABI_VERSION = 1
+QS_PLUGIN_ABI_VERSION = 2
+QS_OP_NAME_MAX = 256
 
 QS_BACKEND_MASK_METAL = 1 << 0
 QS_BACKEND_MASK_CUDA = 1 << 1
@@ -155,6 +156,23 @@ def validate_c_value(
             return value
         return value
 
+    if isinstance(argtype, type) and issubclass(argtype, ctypes.Array) and argtype._type_ is ctypes.c_char:
+        if value is None:
+            return b""
+        if isinstance(value, (bytes, bytearray)):
+            raw = bytes(value)
+        elif allow_str and isinstance(value, str):
+            raw = value.encode("utf-8")
+        else:
+            raise TypeError(f"{label} expected C string bytes, got {type(value).__name__}")
+        if b"\x00" in raw:
+            raise ValueError(f"embedded NUL byte in {label}: {raw!r}")
+        if len(raw) >= argtype._length_:
+            raise ValueError(
+                f"{label} length {len(raw)} must be < {argtype._length_} (NUL terminator required)"
+            )
+        return raw
+
     if isinstance(argtype, type) and issubclass(argtype, ctypes.Array) and argtype._type_ in _INT_CTYPES:
         elem_type = argtype._type_
         if isinstance(value, argtype):
@@ -247,20 +265,27 @@ OpDeinitFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 
 
 class OpDesc(_CheckedStructure):
-    """C ABI custom op descriptor matching ``QsOpDesc`` (56 bytes on 64-bit)."""
+    """C ABI custom op descriptor matching ``QsOpDesc`` (312 bytes on 64-bit, ABI v2)."""
 
     _fields_ = [
+        ("struct_size", ctypes.c_uint32),
         ("abi_version", ctypes.c_uint32),
         ("backends_mask", ctypes.c_uint32),
         ("min_inputs", ctypes.c_uint32),
         ("max_inputs", ctypes.c_uint32),
         ("num_outputs", ctypes.c_uint32),
         ("flags", ctypes.c_uint32),
-        ("name", ctypes.c_char_p),
+        ("_pad", ctypes.c_uint32),
+        ("name", ctypes.c_char * QS_OP_NAME_MAX),
         ("userdata", ctypes.c_void_p),
         ("invoke", OpInvokeFn),
         ("deinit", OpDeinitFn),
     ]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        if not args and "struct_size" not in kwargs:
+            kwargs["struct_size"] = ctypes.sizeof(OpDesc)
+        super().__init__(*args, **kwargs)
 
 
 OpContext._fields_ = [
@@ -286,8 +311,8 @@ if ctypes.sizeof(ctypes.c_void_p) == 8:
     assert ctypes.sizeof(OpContext) == 96, (
         f"OpContext ABI size mismatch: expected 96, got {ctypes.sizeof(OpContext)}"
     )
-    assert ctypes.sizeof(OpDesc) == 56, (
-        f"OpDesc ABI size mismatch: expected 56, got {ctypes.sizeof(OpDesc)}"
+    assert ctypes.sizeof(OpDesc) == 312, (
+        f"OpDesc ABI size mismatch: expected 312, got {ctypes.sizeof(OpDesc)}"
     )
 
 

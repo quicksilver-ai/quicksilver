@@ -250,14 +250,14 @@ pub fn applyPenaltiesAndBias(logits: []f32, s: abi.Sampling, history: *const Tok
 /// in strictly deterministic descending order (ties broken by ascending `token_id`).
 pub fn computeLogprob(raw_logits: []const f32, token: u32, top_buf: []abi.Bias) abi.Logprob {
     if (raw_logits.len == 0 or token >= raw_logits.len) {
-        return .{ .token = token, .logprob = -std.math.inf(f32), .top = .{} };
+        return .{ .token = token, .logprob = -std.math.inf(f32) };
     }
     var max_v: f32 = -std.math.inf(f32);
     for (raw_logits) |v| {
         if (!std.math.isNan(v) and v > max_v) max_v = v;
     }
     if (!std.math.isFinite(max_v)) {
-        return .{ .token = token, .logprob = -std.math.inf(f32), .top = .{} };
+        return .{ .token = token, .logprob = -std.math.inf(f32) };
     }
     var sum: f64 = 0.0;
     for (raw_logits) |v| {
@@ -293,11 +293,12 @@ pub fn computeLogprob(raw_logits: []const f32, token: u32, top_buf: []abi.Bias) 
 
     const tok_v = raw_logits[token];
     const tok_lp = if (std.math.isNan(tok_v)) -std.math.inf(f32) else tok_v - lse;
-    return .{
+    var out_lp: abi.Logprob = .{
         .token = token,
         .logprob = tok_lp,
-        .top = abi.span(abi.Bias, top_buf[0..n]),
     };
+    out_lp.setTop(top_buf[0..n]);
+    return out_lp;
 }
 
 // ── Deterministic Sampler ────────────────────────────────────────────────────
@@ -721,10 +722,10 @@ test "sampler: computeLogprob matches log-softmax and orders top-k deterministic
     var top: [2]abi.Bias = undefined;
     const lp = computeLogprob(&row, 1, &top);
     try std.testing.expectApproxEqAbs(@log(@as(f32, 3.0 / 9.0)), lp.logprob, 1e-5);
-    try std.testing.expectEqual(@as(usize, 2), lp.top.len);
-    try std.testing.expectEqual(@as(u32, 3), top[0].token);
-    try std.testing.expectApproxEqAbs(@log(@as(f32, 4.0 / 9.0)), top[0].bias, 1e-5);
-    try std.testing.expectEqual(@as(u32, 1), top[1].token);
+    try std.testing.expectEqual(@as(usize, 2), lp.topSlice().len);
+    try std.testing.expectEqual(@as(u32, 3), lp.topSlice()[0].token);
+    try std.testing.expectApproxEqAbs(@log(@as(f32, 4.0 / 9.0)), lp.topSlice()[0].bias, 1e-5);
+    try std.testing.expectEqual(@as(u32, 1), lp.topSlice()[1].token);
 }
 
 test "sampler: speculative verification (greedy exact accept/reject, bonus, shaping once, intra-round history)" {

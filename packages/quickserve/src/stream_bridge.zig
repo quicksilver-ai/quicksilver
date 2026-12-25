@@ -11,6 +11,7 @@
 //!    (via `waitFinished()`), guaranteeing zero use-after-free even on mid-stream disconnects.
 
 const std = @import("std");
+const pb = @import("plugin_boundary");
 const qe = @import("quickengine");
 const qst = @import("quickstream");
 const diag = @import("diag.zig");
@@ -130,12 +131,29 @@ pub const RequestBridge = struct {
         self.mu.unlock(self.io);
     }
 
-    fn sinkEventCallback(ctx: *anyopaque, _: u64, ev: *const qe.Event) callconv(.c) qe.Action {
+    fn sinkEventCallback(ctx: *anyopaque, _: u64, raw_ev: *const qe.Event) callconv(.c) qe.Action {
         const self: *RequestBridge = @ptrCast(@alignCast(ctx));
-        return self.onEvent(ev);
+        return self.onEvent(raw_ev);
     }
 
-    fn onEvent(self: *RequestBridge, ev: *const qe.Event) qe.Action {
+    fn failInvalidEvent(self: *RequestBridge) qe.Action {
+        self.mu.lockUncancelable(self.io);
+        if (!self.finished_atomic.load(.acquire)) {
+            self.finish_reason = .failed;
+            self.finish_verdict = qe.Verdict.refuse(.failed, "engine emitted invalid Event struct");
+            self.finish_stats = .{};
+            self.finished_atomic.store(true, .release);
+            self.has_update = true;
+            self.cond.broadcast(self.io);
+        }
+        self.mu.unlock(self.io);
+        return .stop;
+    }
+
+    fn onEvent(self: *RequestBridge, raw_ev: *const qe.Event) qe.Action {
+        const ev = pb.copyInExact(qe.Event, raw_ev) catch return self.failInvalidEvent();
+        if (!ev.validate()) return self.failInvalidEvent();
+
         switch (ev.kind) {
             .prefilled => {
                 self.mu.lockUncancelable(self.io);
@@ -150,8 +168,8 @@ pub const RequestBridge = struct {
                 if (self.cancel_requested.load(.acquire)) {
                     return .stop;
                 }
-                const toks = qe.items(u32, ev.tokens);
-                const lps = qe.items(qe.Logprob, ev.logprobs);
+                const toks = ev.tokensSlice();
+                const lps = ev.logprobsSlice();
                 for (toks, 0..) |tok_id, i| {
                     var lp_val: f32 = 0.0;
                     if (self.logprob_ring) |lpr| {
@@ -159,7 +177,7 @@ pub const RequestBridge = struct {
                         if (i < lps.len) {
                             lp_val = lps[i].logprob;
                             snap.logprob = lps[i].logprob;
-                            const top_slice = qe.items(qe.Bias, lps[i].top);
+                            const top_slice = lps[i].topSlice();
                             const n_top = @min(top_slice.len, MAX_TOP_LOGPROBS);
                             snap.top_count = @intCast(n_top);
                             for (0..n_top) |j| {
@@ -201,7 +219,7 @@ pub const RequestBridge = struct {
                 if (ev.cached > 0 and self.cached_tokens == 0) self.cached_tokens = ev.cached;
                 self.finish_reason = ev.reason;
                 self.finish_verdict = ev.verdict;
-                self.finish_stats = diag.CapturedStats.capture(ev.stats);
+                self.finish_stats = if (ev.hasStats()) diag.CapturedStats.capture(ev.stats) else .{};
                 self.finished_atomic.store(true, .release);
                 self.has_update = true;
                 self.cond.broadcast(self.io);

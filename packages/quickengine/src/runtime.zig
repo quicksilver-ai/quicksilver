@@ -12,6 +12,7 @@
 //! - Guaranteed `finished` delivery for every admitted and queued request on `close()`
 
 const std = @import("std");
+const pb = @import("plugin_boundary");
 const lifecycle = @import("qslifecycle");
 const abi = @import("engine_abi.zig");
 const mv = @import("model_vtable.zig");
@@ -105,7 +106,7 @@ const WorkerBuffers = struct {
     batch_slots: []u64,
     batch_tokens: []u32,
     batch_lane_idx: []usize,
-    batch_logits: []mv.QsLogitsView,
+    batch_logits_flat: []f32,
     finish_idx_buf: []usize,
     finish_reason_buf: []abi.Reason,
     finish_verdict_buf: []abi.Verdict,
@@ -127,8 +128,11 @@ const WorkerBuffers = struct {
         const batch_lane_idx = try gpa.alloc(usize, max_conc);
         errdefer gpa.free(batch_lane_idx);
 
-        const batch_logits = try gpa.alloc(mv.QsLogitsView, max_conc);
-        errdefer gpa.free(batch_logits);
+        const batch_logits_flat = try gpa.alloc(
+            f32,
+            std.math.mul(usize, max_conc, vocab) catch return error.OutOfMemory,
+        );
+        errdefer gpa.free(batch_logits_flat);
 
         const finish_idx_buf = try gpa.alloc(usize, max_conc);
         errdefer gpa.free(finish_idx_buf);
@@ -151,7 +155,7 @@ const WorkerBuffers = struct {
             .batch_slots = batch_slots,
             .batch_tokens = batch_tokens,
             .batch_lane_idx = batch_lane_idx,
-            .batch_logits = batch_logits,
+            .batch_logits_flat = batch_logits_flat,
             .finish_idx_buf = finish_idx_buf,
             .finish_reason_buf = finish_reason_buf,
             .finish_verdict_buf = finish_verdict_buf,
@@ -164,7 +168,7 @@ const WorkerBuffers = struct {
         gpa.free(self.finish_verdict_buf);
         gpa.free(self.finish_reason_buf);
         gpa.free(self.finish_idx_buf);
-        gpa.free(self.batch_logits);
+        gpa.free(self.batch_logits_flat);
         gpa.free(self.batch_lane_idx);
         gpa.free(self.batch_tokens);
         gpa.free(self.batch_slots);
@@ -197,7 +201,7 @@ const Req = struct {
     t0_ns: u64 = 0,
     prefill_end_ns: u64 = 0,
     stats: abi.Stats = .{},
-    finish_details: abi.Str = .{},
+    finish_details: [abi.MAX_FINISH_DETAILS_BYTES]u8 = @splat(0),
     loop_trim_start: u64 = std.math.maxInt(u64),
 
     fn isCancelled(self: *const Req) bool {
@@ -213,7 +217,8 @@ const Req = struct {
         const ev: abi.Event = .{
             .kind = .finished,
             .reason = reason,
-            .stats = &self.stats,
+            .has_stats = 1,
+            .stats = self.stats,
             .verdict = if (reason == .failed) failure_verdict else .{},
             .finish_details = self.finish_details,
             .loop_trim_start = self.loop_trim_start,
@@ -521,7 +526,7 @@ const ActiveLane = struct {
 
 pub const EngineRuntime = struct {
     gpa: Allocator,
-    vtable: *const mv.QsModelVtable,
+    vtable: mv.QsModelVtable,
     model_handle: *anyopaque = undefined,
     host: abi.Host,
     caps: abi.Caps = .{},
@@ -551,24 +556,24 @@ pub const EngineRuntime = struct {
 
     pub fn validateOpenJsonFields(o: *const abi.Open) abi.Verdict {
         if (o.settings_json.len > 0) {
-            return abi.Verdict.refuse(.unsupported, "qs_engine_v1: Open.settings_json is reserved and must be empty");
+            return abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.settings_json is reserved and must be empty");
         }
         if (o.options_json.len > 0) {
             const raw = abi.items(u8, o.options_json);
             if (std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, raw, .{})) |parsed| {
                 defer parsed.deinit();
                 if (parsed.value == .object and parsed.value.object.contains("cuda_rms_threads")) {
-                    return abi.Verdict.refuse(.unsupported, "qs_engine_v1: Open.options_json option 'cuda_rms_threads' is not supported");
+                    return abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.options_json option 'cuda_rms_threads' is not supported");
                 }
             } else |_| {}
-            return abi.Verdict.refuse(.unsupported, "qs_engine_v1: no Open.options_json keys are supported");
+            return abi.Verdict.refuse(.unsupported, "qs_engine_v2: no Open.options_json keys are supported");
         }
         return abi.Verdict.ok;
     }
 
     pub fn openWithVtable(
         gpa: Allocator,
-        vtable: *const mv.QsModelVtable,
+        vtable: mv.QsModelVtable,
         o: *const abi.Open,
         out_info: *abi.Info,
         out_verdict: *abi.Verdict,
@@ -587,7 +592,7 @@ pub const EngineRuntime = struct {
         // whose declared `load_bytes` exceeds `o.memory_budget` without loading weights.
         if (o.memory_budget > 0) {
             var est_bytes: u64 = 0;
-            const lbv = vtable.load_bytes(o, &est_bytes);
+            const lbv = vtable.load_bytes.?(o, &est_bytes);
             if (lbv.isOk() and est_bytes > o.memory_budget) {
                 out_verdict.* = abi.Verdict.refuse(.failed, "model load_bytes exceeds memory_budget");
                 return null;
@@ -634,17 +639,17 @@ pub const EngineRuntime = struct {
         }
 
         out_info.* = .{
-            .name = abi.span(u8, rt.name_buf[0..rt.name_len]),
-            .version = abi.span(u8, rt.version_buf[0..rt.version_len]),
+            .vocab_size = rt.vocab_size,
             .caps = rt.caps,
             .threading = .own_thread,
             .context_window = rt.context_window,
             .max_concurrent = rt.max_concurrent,
             .embedding_dims = rt.embedding_dims,
-            .eos = abi.span(u32, rt.eos_owned),
-            .startup = abi.span(u8, rt.startup_buf[0..rt.startup_len]),
-            .vocab_size = rt.vocab_size,
+            .name = abi.encodeStrTrunc(abi.MAX_INFO_NAME_BYTES, rt.name_buf[0..rt.name_len]),
+            .version = abi.encodeStrTrunc(abi.MAX_INFO_VERSION_BYTES, rt.version_buf[0..rt.version_len]),
+            .startup = abi.encodeStrTrunc(abi.MAX_INFO_STARTUP_BYTES, rt.startup_buf[0..rt.startup_len]),
         };
+        out_info.setEos(rt.eos_owned);
         out_verdict.* = abi.Verdict.ok;
         return rt;
     }
@@ -653,16 +658,27 @@ pub const EngineRuntime = struct {
         self.worker_tid = std.Thread.getCurrentId();
         const o = handshake.open_args;
 
-        var m_info: mv.QsModelInfo = .{};
+        var raw_m_info: mv.QsModelInfo = .{};
         var open_v: abi.Verdict = .{};
-        const model_handle = self.vtable.open(o, &m_info, &open_v) orelse {
-            const v = if (!open_v.isOk()) open_v else abi.Verdict.refuse(.failed, "model open failed");
+        const model_handle = self.vtable.open.?(o, &raw_m_info, &open_v) orelse {
+            const v = if (open_v.validate() and !open_v.isOk()) open_v else abi.Verdict.refuse(.failed, "model open failed");
             self.finishOpenHandshake(handshake, false, v);
             return;
         };
 
+        const m_info = pb.copyInExact(mv.QsModelInfo, &raw_m_info) catch {
+            self.vtable.close.?(model_handle);
+            self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "model returned invalid QsModelInfo"));
+            return;
+        };
+        if (!m_info.validate()) {
+            self.vtable.close.?(model_handle);
+            self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "model returned invalid QsModelInfo"));
+            return;
+        }
+
         if (m_info.vocab_size == 0) {
-            self.vtable.close(model_handle);
+            self.vtable.close.?(model_handle);
             self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "model reported vocab_size == 0"));
             return;
         }
@@ -672,9 +688,9 @@ pub const EngineRuntime = struct {
         var kv_budget_bytes: u64 = 0;
         if (o.memory_budget > 0) {
             var post_open_mem: abi.Memory = .{};
-            self.vtable.memory_stats(model_handle, &post_open_mem);
+            self.vtable.memory_stats.?(model_handle, &post_open_mem);
             if (post_open_mem.active > o.memory_budget) {
-                self.vtable.close(model_handle);
+                self.vtable.close.?(model_handle);
                 self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "model active memory exceeds memory_budget"));
                 return;
             }
@@ -698,15 +714,15 @@ pub const EngineRuntime = struct {
             .penalties = true,
             .logit_bias = true,
             .logprobs = true,
-            .owns_tokenizer = m_info.owns_tokenizer and self.vtable.tokenize != null and self.vtable.token_bytes != null,
+            .owns_tokenizer = m_info.ownsTokenizer() and self.vtable.tokenize != null and self.vtable.token_bytes != null,
             .owns_template = false, // `Engine.render` is null; template still exposed via `chat_template`
             .batches = eff_conc > 1,
             .drafts = can_draft,
-            .prefix_cache = m_info.has_prefix_cache,
+            .prefix_cache = m_info.hasPrefixCache(),
         };
 
-        const eos_owned = self.gpa.dupe(u32, abi.items(u32, m_info.eos)) catch {
-            self.vtable.close(model_handle);
+        const eos_owned = self.gpa.dupe(u32, m_info.eosSlice()) catch {
+            self.vtable.close.?(model_handle);
             self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "out of memory"));
             return;
         };
@@ -716,7 +732,7 @@ pub const EngineRuntime = struct {
         // is live.
         var bufs = WorkerBuffers.init(self.gpa, m_info.vocab_size, eff_conc, draft_cap) catch {
             self.gpa.free(eos_owned);
-            self.vtable.close(model_handle);
+            self.vtable.close.?(model_handle);
             self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "out of memory allocating worker workspace"));
             return;
         };
@@ -734,21 +750,21 @@ pub const EngineRuntime = struct {
         self.eos_owned = eos_owned;
         self.inbox.max_waiting = @max(eff_conc * 4, 16);
 
-        // Copy display metadata into owned buffers so `Info` slices stay valid until `close`.
-        const raw_name = if (m_info.name.len > 0) abi.items(u8, m_info.name) else abi.items(u8, self.vtable.name);
+        // Copy display metadata into owned buffers from validated inline arrays.
+        const raw_name = if (m_info.nameSlice().len > 0) m_info.nameSlice() else self.vtable.nameSlice();
         const name_src = if (raw_name.len > 0) raw_name else "quickengine";
         self.name_len = @min(name_src.len, self.name_buf.len);
         @memcpy(self.name_buf[0..self.name_len], name_src[0..self.name_len]);
 
-        const raw_ver = if (m_info.version.len > 0) abi.items(u8, m_info.version) else abi.items(u8, self.vtable.model_version);
+        const raw_ver = if (m_info.versionSlice().len > 0) m_info.versionSlice() else self.vtable.versionSlice();
         const ver_src = if (raw_ver.len > 0) raw_ver else "0.1.0";
         self.version_len = @min(ver_src.len, self.version_buf.len);
         @memcpy(self.version_buf[0..self.version_len], ver_src[0..self.version_len]);
 
-        if (m_info.startup.len > 0) {
-            const s = abi.items(u8, m_info.startup);
-            self.startup_len = @min(s.len, self.startup_buf.len);
-            @memcpy(self.startup_buf[0..self.startup_len], s[0..self.startup_len]);
+        const raw_startup = m_info.startupSlice();
+        if (raw_startup.len > 0) {
+            self.startup_len = @min(raw_startup.len, self.startup_buf.len);
+            @memcpy(self.startup_buf[0..self.startup_len], raw_startup[0..self.startup_len]);
         } else {
             const formatted = std.fmt.bufPrint(
                 &self.startup_buf,
@@ -768,7 +784,7 @@ pub const EngineRuntime = struct {
             // Drain all concurrent external readers (tokenize, token_bytes, chat_template,
             // report_json, trim, submit, etc.) before closing `model_handle` (#409 E01).
             self.gate.waitDrained(io);
-            self.vtable.close(self.model_handle);
+            self.vtable.close.?(self.model_handle);
         }
         self.workerMain(&bufs);
     }
@@ -784,7 +800,7 @@ pub const EngineRuntime = struct {
 
     fn refreshMemorySnapshot(self: *EngineRuntime) void {
         var mem: abi.Memory = .{};
-        self.vtable.memory_stats(self.model_handle, &mem);
+        self.vtable.memory_stats.?(self.model_handle, &mem);
         self.memory_snap.publish(mem.active, mem.cache, mem.peak);
     }
 
@@ -859,32 +875,45 @@ pub const EngineRuntime = struct {
         return req.freed_bytes;
     }
 
-    /// Safe from any thread while the engine is open: model hooks must read only immutable
-    /// metadata or atomic snapshots (never mutating KV/ledger state).
-    pub fn reportJson(self: *EngineRuntime, what: abi.Report, out: *abi.Str) void {
+    /// Safe from any thread while the engine is open: model hooks copy out into host buffers
+    /// and return the required length (when `ret > cap`, output was truncated and only `cap`
+    /// elements were written; callers MUST check `ret <= cap` before slicing `out_buf`).
+    pub fn reportJson(self: *EngineRuntime, what: abi.Report, out_buf: ?[*]u8, cap: usize) usize {
         if (self.vtable.report_json) |f| {
-            f(self.model_handle, what, out);
-        } else {
-            out.* = .{};
+            const req = f(self.model_handle, what, out_buf, cap);
+            if (out_buf == null and cap > 0) return 0;
+            return req;
         }
+        return 0;
     }
 
-    /// Safe from any thread while the engine is open: tokenizer hooks are read-only.
+    /// Safe from any thread while the engine is open: tokenizer hooks copy out into host buffers
+    /// and return the required token count (`ret > cap` indicates truncation).
     pub fn tokenize(self: *EngineRuntime, text: abi.Str, specials: bool, out: [*]u32, cap: usize) usize {
         if (self.vtable.tokenize) |f| return f(self.model_handle, text, specials, out, cap);
         return 0;
     }
 
-    /// Safe from any thread while the engine is open: tokenizer hooks are read-only.
-    pub fn tokenBytes(self: *EngineRuntime, token: u32) abi.Str {
-        if (self.vtable.token_bytes) |f| return f(self.model_handle, token);
-        return .{};
+    /// Safe from any thread while the engine is open: copies token bytes into host buffer
+    /// and returns the required byte length (`ret > cap` indicates truncation).
+    pub fn tokenBytes(self: *EngineRuntime, token: u32, out_buf: ?[*]u8, cap: usize) usize {
+        if (self.vtable.token_bytes) |f| {
+            const req = f(self.model_handle, token, out_buf, cap);
+            if (out_buf == null and cap > 0) return 0;
+            return req;
+        }
+        return 0;
     }
 
-    /// Safe from any thread while the engine is open: template metadata is immutable until `close()`.
-    pub fn chatTemplate(self: *EngineRuntime) abi.Str {
-        if (self.vtable.chat_template) |f| return f(self.model_handle);
-        return .{};
+    /// Safe from any thread while the engine is open: copies chat template into host buffer
+    /// and returns the required byte length (`ret > cap` indicates truncation).
+    pub fn chatTemplate(self: *EngineRuntime, out_buf: ?[*]u8, cap: usize) usize {
+        if (self.vtable.chat_template) |f| {
+            const req = f(self.model_handle, out_buf, cap);
+            if (out_buf == null and cap > 0) return 0;
+            return req;
+        }
+        return 0;
     }
 
     // ── Worker Thread ────────────────────────────────────────────────────────
@@ -925,7 +954,7 @@ pub const EngineRuntime = struct {
                 lane.req.emitted;
             break :blk @min(lane.kv_len, prompt_len +| committed_emitted);
         } else 0;
-        self.vtable.free_slot(self.model_handle, lane.slot, keep_len, lane.req.cache.key);
+        self.vtable.free_slot.?(self.model_handle, lane.slot, keep_len, lane.req.cache.key);
         self.refreshMemorySnapshot();
         const req = lane.req;
         lane.deinit(self.gpa);
@@ -991,7 +1020,7 @@ pub const EngineRuntime = struct {
             if (req.loop_cfg.enabled) {
                 const det: sampler.RepetitionLoopDetector = .{ .cfg = req.loop_cfg };
                 if (det.detect(lane.history.sequence.items)) |m| {
-                    req.finish_details = abi.Str.of("repetition_loop");
+                    req.finish_details = abi.encodeStrTrunc(abi.MAX_FINISH_DETAILS_BYTES, "repetition_loop");
                     req.loop_trim_start = m.trim_start;
                     hit_loop = true;
                 }
@@ -1000,14 +1029,20 @@ pub const EngineRuntime = struct {
 
         var action: abi.Action = .go;
         if (n > 0) {
-            const ev: abi.Event = .{
-                .kind = .tokens,
-                .tokens = abi.span(u32, toks[0..n]),
-                .logprobs = if (req.logprobs > 0 and lps.len >= n) abi.span(abi.Logprob, lps[0..n]) else .{},
-            };
-            action = req.sink.event(req.sink.ctx, req.id, &ev);
-            req.emitted += @intCast(n);
-            lane.last_token = toks[n - 1];
+            var off: usize = 0;
+            while (off < n) {
+                const chunk_n = @min(n - off, abi.MAX_EVENT_TOKENS);
+                var ev: abi.Event = .{ .kind = .tokens };
+                ev.setTokens(toks[off .. off + chunk_n]);
+                if (req.logprobs > 0 and lps.len >= off + chunk_n) {
+                    ev.setLogprobs(lps[off .. off + chunk_n]);
+                }
+                action = req.sink.event(req.sink.ctx, req.id, &ev);
+                req.emitted += @intCast(chunk_n);
+                lane.last_token = toks[off + chunk_n - 1];
+                off += chunk_n;
+                if (action == .stop) break;
+            }
         }
 
         if (hit_eos or hit_loop or action == .stop) return .stop;
@@ -1076,11 +1111,10 @@ pub const EngineRuntime = struct {
                 bufs.batch_slots,
                 bufs.batch_tokens,
                 bufs.batch_lane_idx,
-                bufs.batch_logits,
+                bufs.batch_logits_flat,
                 bufs.finish_idx_buf,
                 bufs.finish_reason_buf,
                 bufs.finish_verdict_buf,
-                bufs.logits_work,
                 bufs.raw_logits_work,
                 bufs.verify_logits_flat,
                 &scratch,
@@ -1096,7 +1130,7 @@ pub const EngineRuntime = struct {
 
         var slot: u64 = 0;
         var cached: u32 = 0;
-        const alloc_v = self.vtable.alloc_slot(
+        const alloc_v = self.vtable.alloc_slot.?(
             self.model_handle,
             req.id,
             abi.span(u32, req.prompt),
@@ -1114,9 +1148,9 @@ pub const EngineRuntime = struct {
         // Ensure at least the last prompt token is evaluated so prefill produces next-token logits.
         if (eff_cached == prompt_len and prompt_len > 0) {
             eff_cached = prompt_len - 1;
-            const rw_v = self.vtable.rewind_slot(self.model_handle, slot, eff_cached);
+            const rw_v = self.vtable.rewind_slot.?(self.model_handle, slot, eff_cached);
             if (!rw_v.isOk()) {
-                self.vtable.free_slot(self.model_handle, slot, 0, req.cache.key);
+                self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
                 self.refreshMemorySnapshot();
                 self.inbox.complete(req, .failed, rw_v);
                 return;
@@ -1125,7 +1159,7 @@ pub const EngineRuntime = struct {
 
         const top_buf: []abi.Bias = if (req.logprobs > 0)
             self.gpa.alloc(abi.Bias, req.logprobs) catch {
-                self.vtable.free_slot(self.model_handle, slot, 0, req.cache.key);
+                self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
                 self.refreshMemorySnapshot();
                 self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "out of memory"));
                 return;
@@ -1152,7 +1186,7 @@ pub const EngineRuntime = struct {
         lanes.append(self.gpa, lane) catch {
             self.clearLaneProgress(&lane);
             lane.deinit(self.gpa);
-            self.vtable.free_slot(self.model_handle, slot, 0, req.cache.key);
+            self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
             self.refreshMemorySnapshot();
             self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "out of memory"));
             return;
@@ -1183,14 +1217,16 @@ pub const EngineRuntime = struct {
         const is_last = (start + step_len) >= prompt_len;
         const chunk = req.prompt[start .. start + step_len];
 
-        var logits_view: mv.QsLogitsView = .{};
-        const pv = self.vtable.prefill(
+        var logits_written: usize = 0;
+        const pv = self.vtable.prefill.?(
             self.model_handle,
             lane.slot,
             abi.span(u32, chunk),
             start,
             is_last,
-            &logits_view,
+            if (is_last) logits_work.ptr else null,
+            if (is_last) logits_work.len else 0,
+            &logits_written,
         );
         if (!pv.isOk()) {
             self.finishLane(lanes, idx, .failed, pv);
@@ -1230,11 +1266,12 @@ pub const EngineRuntime = struct {
             return true;
         }
 
-        // Sample & commit the first generated token from prefill's final logits.
-        const row = logits_view.copyToF32(logits_work) catch {
+        // Verify copy-out logit count before sampling.
+        pb.acceptLen(self.vocab_size, logits_written) catch {
             self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "invalid prefill logits"));
             return true;
         };
+        const row = logits_work[0..self.vocab_size];
 
         const shaped = sampler.hasShaping(req.sampling);
         const lp_src: []const f32 = if (req.logprobs > 0 and shaped) blk: {
@@ -1273,11 +1310,10 @@ pub const EngineRuntime = struct {
         batch_slots: []u64,
         batch_tokens: []u32,
         batch_lane_idx: []usize,
-        batch_logits: []mv.QsLogitsView,
+        batch_logits_flat: []f32,
         to_finish_idx: []usize,
         to_finish_reason: []abi.Reason,
         to_finish_verdict: []abi.Verdict,
-        logits_work: []f32,
         raw_logits_work: []f32,
         verify_logits_flat: []f32,
         scratch: *sampler.SamplerScratch,
@@ -1288,7 +1324,6 @@ pub const EngineRuntime = struct {
                 batch_lane_idx[b] = i;
                 batch_slots[b] = lane.slot;
                 batch_tokens[b] = lane.last_token;
-                batch_logits[b] = .{};
                 b += 1;
             }
         }
@@ -1307,15 +1342,19 @@ pub const EngineRuntime = struct {
             }
         }
 
-        // Standard continuous-batched decode across all `b` decoding lanes.
-        const dv = self.vtable.decode_step(
+        // Standard continuous-batched decode across all `b` decoding lanes (copy-out f32).
+        const vocab: usize = self.vocab_size;
+        const expected_floats = b * vocab;
+        var written_floats: usize = 0;
+        const dv = self.vtable.decode_step.?(
             self.model_handle,
             abi.span(u64, batch_slots[0..b]),
             abi.span(u32, batch_tokens[0..b]),
-            batch_logits.ptr,
+            batch_logits_flat.ptr,
+            expected_floats,
+            &written_floats,
         );
         if (!dv.isOk()) {
-            // Fail all lanes in the batch in reverse index order so removal stays valid.
             var k = b;
             while (k > 0) {
                 k -= 1;
@@ -1324,6 +1363,15 @@ pub const EngineRuntime = struct {
             return;
         }
         self.refreshMemorySnapshot();
+
+        pb.acceptLen(expected_floats, written_floats) catch {
+            var k = b;
+            while (k > 0) {
+                k -= 1;
+                self.finishLane(lanes, batch_lane_idx[k], .failed, abi.Verdict.refuse(.failed, "invalid decode logits"));
+            }
+            return;
+        };
 
         // Sample & commit each lane in deterministic forward order, then remove finished lanes in reverse.
         var n_finish: usize = 0;
@@ -1343,13 +1391,7 @@ pub const EngineRuntime = struct {
                 continue;
             }
 
-            const row = batch_logits[bi].copyToF32(logits_work) catch {
-                to_finish_idx[n_finish] = idx;
-                to_finish_reason[n_finish] = .failed;
-                to_finish_verdict[n_finish] = abi.Verdict.refuse(.failed, "invalid decode logits");
-                n_finish += 1;
-                continue;
-            };
+            const row = batch_logits_flat[bi * vocab .. (bi + 1) * vocab];
 
             const shaped = sampler.hasShaping(req.sampling);
             const lp_src: []const f32 = if (req.logprobs > 0 and shaped) blk: {
@@ -1435,27 +1477,30 @@ pub const EngineRuntime = struct {
         const k: usize = @min(n_draft, draft_budget);
         if (k == 0) return false;
 
-        var view_buf: [max_draft_cap + 1]mv.QsLogitsView = @splat(.{});
+        const vocab: usize = self.vocab_size;
+        const expected_floats = (k + 1) * vocab;
+        var written_floats: usize = 0;
         const vv = verify_fn(
             self.model_handle,
             lane.slot,
             lane.last_token,
             abi.span(u32, draft_toks[0..k]),
-            &view_buf,
+            verify_logits_flat.ptr,
+            expected_floats,
+            &written_floats,
         );
         if (!vv.isOk()) {
             self.finishLane(lanes, idx, .failed, vv);
             return true;
         }
+        pb.acceptLen(expected_floats, written_floats) catch {
+            self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "invalid verify logits"));
+            return true;
+        };
 
-        const vocab: usize = self.vocab_size;
         var row_slices: [max_draft_cap + 1][]f32 = undefined;
         for (0..k + 1) |ri| {
-            const dst = verify_logits_flat[ri * vocab .. (ri + 1) * vocab];
-            row_slices[ri] = view_buf[ri].copyToF32(dst) catch {
-                self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "invalid verify logits"));
-                return true;
-            };
+            row_slices[ri] = verify_logits_flat[ri * vocab .. (ri + 1) * vocab];
         }
 
         // Sample-and-compare verification via `sampler.sampleShaped`: reads no draft probabilities.
@@ -1477,7 +1522,7 @@ pub const EngineRuntime = struct {
         // Rewind KV cache if any draft token was rejected.
         const new_kv_len: u32 = lane.kv_len + 1 + @as(u32, @intCast(outcome.accepted));
         if (outcome.accepted < k) {
-            const rw_v = self.vtable.rewind_slot(self.model_handle, lane.slot, new_kv_len);
+            const rw_v = self.vtable.rewind_slot.?(self.model_handle, lane.slot, new_kv_len);
             if (!rw_v.isOk()) {
                 self.finishLane(lanes, idx, .failed, rw_v);
                 return true;
@@ -1489,7 +1534,7 @@ pub const EngineRuntime = struct {
         req.stats.rounds += 1;
         req.stats.drafted += k;
         req.stats.accepted += outcome.accepted;
-        req.stats.spec_mode = abi.Str.of("speculative");
+        req.stats.spec_mode = abi.encodeStrTrunc(abi.MAX_SPEC_MODE_BYTES, "speculative");
 
         const maybe_reason = self.commitTokens(lane, out_toks[0..outcome.emitted], &.{}) catch {
             self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "out of memory"));
@@ -1502,7 +1547,7 @@ pub const EngineRuntime = struct {
     }
 };
 
-// ── C-ABI `mlx_serve_engine_v1` / `qs_engine_v1` Dispatch Table ──────────────
+// ── C-ABI `qs_engine_plugin_init_v2` Dispatch Table ──────────────────────────
 
 /// Single owner of live C-ABI engine handles (`#409 E01`):
 /// maps opaque `?*anyopaque` handles through `qslifecycle.SlotTable` (generation-checked)
@@ -1567,7 +1612,7 @@ fn cLoadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
     if (!json_v.isOk()) return json_v;
     var v: abi.Verdict = .{};
     const vt = mv.global_registry.findForProbe(o.model_dir, o.config_json, &v) orelse return v;
-    return vt.load_bytes(o, bytes);
+    return vt.load_bytes.?(o, bytes);
 }
 
 fn cContextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
@@ -1627,13 +1672,10 @@ fn cMemory(e: *anyopaque, out: *abi.Memory) callconv(.c) void {
     rt.memory(out);
 }
 
-fn cReportJson(e: *anyopaque, what: abi.Report, out: *abi.Str) callconv(.c) void {
-    const rt = EngineHandles.acquireLive(e) orelse {
-        out.* = .{};
-        return;
-    };
+fn cReportJson(e: *anyopaque, what: abi.Report, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
+    const rt = EngineHandles.acquireLive(e) orelse return 0;
     defer EngineHandles.releaseLive(rt);
-    rt.reportJson(what, out);
+    return rt.reportJson(what, out_buf, cap);
 }
 
 fn cTrim(e: *anyopaque, want_bytes: u64) callconv(.c) u64 {
@@ -1648,16 +1690,16 @@ fn cTokenize(e: *anyopaque, text: abi.Str, specials: bool, out: [*]u32, cap: usi
     return rt.tokenize(text, specials, out, cap);
 }
 
-fn cTokenBytes(e: *anyopaque, token: u32) callconv(.c) abi.Str {
-    const rt = EngineHandles.acquireLive(e) orelse return .{};
+fn cTokenBytes(e: *anyopaque, token: u32, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
+    const rt = EngineHandles.acquireLive(e) orelse return 0;
     defer EngineHandles.releaseLive(rt);
-    return rt.tokenBytes(token);
+    return rt.tokenBytes(token, out_buf, cap);
 }
 
-fn cChatTemplate(e: *anyopaque) callconv(.c) abi.Str {
-    const rt = EngineHandles.acquireLive(e) orelse return .{};
+fn cChatTemplate(e: *anyopaque, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
+    const rt = EngineHandles.acquireLive(e) orelse return 0;
     defer EngineHandles.releaseLive(rt);
-    return rt.chatTemplate();
+    return rt.chatTemplate(out_buf, cap);
 }
 
 pub fn makeEngineTable() abi.Engine {
@@ -1680,7 +1722,6 @@ pub fn makeEngineTable() abi.Engine {
         .token_bytes = cTokenBytes,
         .chat_template = cChatTemplate,
         .render = null,
-        .admission = null,
         .context_for = cContextFor,
     };
 }

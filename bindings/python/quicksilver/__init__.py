@@ -392,7 +392,7 @@ class PluginRegistry:
                 "Python custom ops must register with deinit=None; PluginRegistry owns callback lifetime"
             )
         raw_name = desc.name
-        op_key = bytes(raw_name) if raw_name is not None else None
+        op_key = bytes(raw_name) if raw_name else None
         with cls._ops_lock:
             rc = int(_call_c("qs_ext_register_op", ctypes.byref(desc)))
             if rc != 0:

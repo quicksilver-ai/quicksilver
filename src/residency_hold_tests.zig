@@ -3893,7 +3893,7 @@ test "teardown r3 H2 (T01): shutdownWithGlobalRegistry runs plugin deinit_fn str
     try reg.registerOp(.{
         .abi_version = qs.ext.QS_PLUGIN_ABI_VERSION,
         .backends_mask = qs.ext.QS_BACKEND_MASK_ALL,
-        .name = "teardown_h2_t01_probe",
+        .name = qs.ext.QsOpDesc.encodeName("teardown_h2_t01_probe"),
         .flags = 0,
         .invoke = Probe.noopInvoke,
         .deinit = Probe.onPluginDeinit,

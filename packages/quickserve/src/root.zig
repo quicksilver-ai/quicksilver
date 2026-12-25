@@ -1,6 +1,7 @@
 //! `quickserve` — Minimalistic OpenAI-Compatible HTTP Serving Package for Quicksilver.
 //!
-//! Sits directly on `quickengine.Engine` (`qs_engine_v1` / `mlx_serve_engine_v1`) and reuses
+//! Sits directly on `quickengine.Engine` (`qs_engine_plugin_init_v2`, plus single-owner
+//! `mlx_serve_engine_v1` copy-out compatibility reader) and reuses
 //! `quickstream` (`SpscTokenRing`, `Utf8StreamBuffer`, `StopSequenceMatcher`) with zero
 //! duplicated schedulers. Owns serving recipes (`recipes.zig`, Recipes S4 #824).
 

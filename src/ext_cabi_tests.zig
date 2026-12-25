@@ -276,12 +276,116 @@ test "ext_cabi: 20 qs_ext_register_op sets error on null/invalid and clears on s
         .max_inputs = 0,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "cabi.test.reg",
+        .name = ext.QsOpDesc.encodeName("cabi.test.reg"),
         .invoke = Dummy.invoke,
     };
     seedStale();
     try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_register_op(&desc));
     try expectCleared();
+}
+
+test "ext_cabi (#896): qs_ext_register_op refuses ABI v1, bad struct_size, unterminated name, and non-code invoke/deinit" {
+    ensureGlobalBuilding();
+    defer ensureGlobalBuilding();
+
+    const Dummy = struct {
+        var writable_data: [64]u8 align(16) = @splat(0x42);
+        const ro_const_data: [64]u8 align(16) = @splat(0x24);
+        fn invoke(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+    };
+
+    // 1. Legacy ABI version 1 refused (both full-size struct with abi_version=1 AND a real
+    //    56-byte v1 descriptor whose memory ends right at byte 56 before a PROT_NONE guard page,
+    //    proving copyInExact reads only the leading size header and never overreads into byte 56+).
+    var v1_desc: ext.QsOpDesc = .{
+        .abi_version = 1,
+        .name = ext.QsOpDesc.encodeName("cabi.test.v1"),
+        .invoke = Dummy.invoke,
+    };
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_register_op(&v1_desc));
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_has_op("cabi.test.v1"));
+
+    {
+        const LegacyV1OpDesc = extern struct {
+            struct_size: u32 = 56,
+            abi_version: u32 = 1,
+            backends_mask: u32 = ext.QS_BACKEND_MASK_ALL,
+            min_inputs: u32 = 0,
+            max_inputs: u32 = 1,
+            num_outputs: u32 = 1,
+            flags: u32 = 0,
+            _pad: u32 = 0,
+            name: ?[*:0]const u8 = "cabi.test.v1_56",
+            userdata: ?*anyopaque = null,
+            invoke: ?*const fn (*ext.QsOpContext, ?*anyopaque) callconv(.c) c_int = null,
+        };
+        comptime std.debug.assert(@sizeOf(LegacyV1OpDesc) == 56);
+        const page_sz: usize = 65536;
+        const mapping = try std.posix.mmap(
+            null,
+            page_sz * 2,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        defer std.posix.munmap(mapping);
+        const guard_slice: []align(std.heap.page_size_min) u8 = @alignCast(mapping[page_sz..][0..page_sz]);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.mprotect(@ptrCast(guard_slice.ptr), guard_slice.len, .{}));
+        const v1_at_edge: *LegacyV1OpDesc = @ptrCast(@alignCast(mapping.ptr + (page_sz - @sizeOf(LegacyV1OpDesc))));
+        v1_at_edge.* = .{ .invoke = Dummy.invoke };
+        try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_register_op(@ptrCast(v1_at_edge)));
+        try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_has_op("cabi.test.v1_56"));
+    }
+
+    // 2. Wrong struct_size refused.
+    var bad_sz_desc: ext.QsOpDesc = .{
+        .struct_size = @sizeOf(ext.QsOpDesc) - 8,
+        .name = ext.QsOpDesc.encodeName("cabi.test.badsz"),
+        .invoke = Dummy.invoke,
+    };
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_register_op(&bad_sz_desc));
+
+    // 3. Unterminated 256-byte name refused.
+    var nonul_desc: ext.QsOpDesc = .{
+        .name = @splat('a'),
+        .invoke = Dummy.invoke,
+    };
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_register_op(&nonul_desc));
+
+    // 4. Non-executable / unmapped invoke pointers refused (no image_base == 0 exemption).
+    var bad_unmapped = ext.QsOpDesc{
+        .name = ext.QsOpDesc.encodeName("cabi.test.unmapped"),
+        .invoke = @ptrFromInt(0xdeadbeef0),
+    };
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_register_op(&bad_unmapped));
+
+    var bad_data_inv = ext.QsOpDesc{
+        .name = ext.QsOpDesc.encodeName("cabi.test.data_inv"),
+        .invoke = @ptrCast(&Dummy.writable_data),
+    };
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_register_op(&bad_data_inv));
+
+    if (builtin.os.tag == .macos) {
+        var bad_ro_inv = ext.QsOpDesc{
+            .name = ext.QsOpDesc.encodeName("cabi.test.ro_inv"),
+            .invoke = @ptrCast(&Dummy.ro_const_data),
+        };
+        try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_register_op(&bad_ro_inv));
+    }
+
+    // 5. Non-executable deinit pointer refused even when invoke is valid.
+    var ud: u8 = 1;
+    var bad_deinit = ext.QsOpDesc{
+        .name = ext.QsOpDesc.encodeName("cabi.test.bad_deinit"),
+        .userdata = @ptrCast(&ud),
+        .invoke = Dummy.invoke,
+        .deinit = @ptrCast(&Dummy.writable_data),
+    };
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_register_op(&bad_deinit));
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_has_op("cabi.test.bad_deinit"));
 }
 
 test "ext_cabi: 21 qs_ext_freeze clears on success and sets error when closed" {
@@ -319,7 +423,7 @@ test "ext_cabi: 22 qs_ext_has_op clears on valid name, rejects null, and fails C
         .abi_version = ext.QS_PLUGIN_ABI_VERSION,
         .backends_mask = ext.QS_BACKEND_MASK_ALL,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "cabi.test.present",
+        .name = ext.QsOpDesc.encodeName("cabi.test.present"),
         .invoke = Dummy.invoke,
     };
     try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_register_op(&desc));
@@ -354,7 +458,7 @@ test "ext_cabi: 23 qs_ext_invoke_op sets error on null/unfrozen/reserved/closed 
         .max_inputs = 0,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "cabi.test.inv",
+        .name = ext.QsOpDesc.encodeName("cabi.test.inv"),
         .invoke = Dummy.invoke,
     };
     try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_register_op(&desc));
@@ -489,7 +593,7 @@ test "ext_cabi: Busy qs_ext_shutdown leaves active mlx runtime untouched (kills 
         .max_inputs = 0,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "cabi.test.busy_runtime",
+        .name = ext.QsOpDesc.encodeName("cabi.test.busy_runtime"),
         .userdata = @ptrCast(&st),
         .invoke = BusyCheck.invoke,
     };
@@ -825,7 +929,7 @@ test "ext_cabi: 27 qs_ext_register_op and qs_ext_invoke_op enforce MAX_OP_INPUTS
         .max_inputs = ext.MAX_OP_INPUTS + 1,
         .num_outputs = 1,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "cabi.test.cap.over_in",
+        .name = ext.QsOpDesc.encodeName("cabi.test.cap.over_in"),
         .invoke = Dummy.invoke,
     };
     seedStale();
@@ -841,7 +945,7 @@ test "ext_cabi: 27 qs_ext_register_op and qs_ext_invoke_op enforce MAX_OP_INPUTS
         .max_inputs = 1,
         .num_outputs = ext.MAX_OP_OUTPUTS + 1,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "cabi.test.cap.over_out",
+        .name = ext.QsOpDesc.encodeName("cabi.test.cap.over_out"),
         .invoke = Dummy.invoke,
     };
     seedStale();
@@ -857,7 +961,7 @@ test "ext_cabi: 27 qs_ext_register_op and qs_ext_invoke_op enforce MAX_OP_INPUTS
         .max_inputs = ext.MAX_OP_INPUTS,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "cabi.test.cap.variadic",
+        .name = ext.QsOpDesc.encodeName("cabi.test.cap.variadic"),
         .invoke = Dummy.invoke,
     };
     seedStale();

@@ -190,15 +190,13 @@ fn capOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*a
         return null;
     };
     info.* = .{
-        .name = qe.Str.of("qt-test-model"),
-        .version = qe.Str.of("0.1"),
+        .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, "qt-test-model"),
+        .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "0.1"),
         .caps = .{ .logprobs = true },
         .threading = .own_thread,
         .context_window = 512,
         .max_concurrent = 4,
         .embedding_dims = 0,
-        .eos = .{},
-        .startup = qe.Str.of(""),
         .vocab_size = 64,
     };
     out.* = qe.Verdict.ok;
@@ -226,13 +224,11 @@ fn capSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) call
     const pref: qe.Event = .{ .kind = .prefilled, .prompt_tokens = prompt_len };
     if (sink.event(sink.ctx, id, &pref) == .go) {
         for (st.emit_tokens) |tid| {
-            const one = [_]u32{tid};
-            const lp_arr = [_]qe.Logprob{.{ .token = tid, .logprob = -0.25, .top = .{} }};
-            const ev: qe.Event = .{
-                .kind = .tokens,
-                .tokens = qe.span(u32, &one),
-                .logprobs = if (want_lp) qe.span(qe.Logprob, &lp_arr) else .{},
-            };
+            var ev: qe.Event = .{ .kind = .tokens };
+            ev.setTokens(&.{tid});
+            if (want_lp) {
+                ev.setLogprobs(&.{.{ .token = tid, .logprob = -0.25 }});
+            }
             if (sink.event(sink.ctx, id, &ev) == .stop) break;
         }
     }
@@ -261,7 +257,6 @@ const capture_engine_table: qe.Engine = .{
     .token_bytes = null,
     .chat_template = null,
     .render = null,
-    .admission = null,
     .context_for = null,
 };
 
@@ -691,15 +686,13 @@ fn thinkOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?
         return null;
     };
     info.* = .{
-        .name = qe.Str.of("qwen4-test"),
-        .version = qe.Str.of("0.1"),
+        .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, "qwen4-test"),
+        .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "0.1"),
         .caps = .{ .logprobs = true },
         .threading = .own_thread,
         .context_window = 512,
         .max_concurrent = 4,
         .embedding_dims = 0,
-        .eos = .{},
-        .startup = qe.Str.of(""),
         .vocab_size = 64,
     };
     out.* = qe.Verdict.ok;
@@ -727,16 +720,14 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
         var lp_buf: [32]qe.Logprob = undefined;
         for (st.emit_batches) |batch| {
             std.debug.assert(batch.len <= lp_buf.len);
+            var ev: qe.Event = .{ .kind = .tokens };
+            ev.setTokens(batch);
             if (want_lp) {
                 for (batch, 0..) |tid, idx| {
-                    lp_buf[idx] = .{ .token = tid, .logprob = -0.25, .top = .{} };
+                    lp_buf[idx] = .{ .token = tid, .logprob = -0.25 };
                 }
+                ev.setLogprobs(lp_buf[0..batch.len]);
             }
-            const ev: qe.Event = .{
-                .kind = .tokens,
-                .tokens = qe.span(u32, batch),
-                .logprobs = if (want_lp) qe.span(qe.Logprob, lp_buf[0..batch.len]) else .{},
-            };
             if (sink.event(sink.ctx, id, &ev) == .stop) break;
         }
     }
@@ -764,7 +755,6 @@ const think_engine_table: qe.Engine = .{
     .token_bytes = null,
     .chat_template = null,
     .render = null,
-    .admission = null,
     .context_for = null,
 };
 

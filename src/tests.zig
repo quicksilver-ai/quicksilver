@@ -417,7 +417,7 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
     };
 
     try reg.registerOp(.{
-        .name = "acme.add_one",
+        .name = ext.QsOpDesc.encodeName("acme.add_one"),
         .backends_mask = ext.QS_BACKEND_MASK_METAL | ext.QS_BACKEND_MASK_CUDA,
         .min_inputs = 1,
         .max_inputs = 2,
@@ -432,20 +432,20 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
 
     // Duplicate registration is refused while building.
     try std.testing.expectError(qs.Error.UnsupportedOperation, reg.registerOp(.{
-        .name = "acme.add_one",
+        .name = ext.QsOpDesc.encodeName("acme.add_one"),
         .invoke = &addOp.invoke,
     }));
 
     // The reserved override bit (1 << 3) is refused while building.
     try std.testing.expectError(qs.Error.UnsupportedOperation, reg.registerOp(.{
-        .name = "acme.add_one",
+        .name = ext.QsOpDesc.encodeName("acme.add_one"),
         .flags = ext.QS_OP_FLAG_DETERMINISTIC | (@as(u32, 1) << 3),
         .invoke = &addOp.invoke,
     }));
 
     // A second op written before freeze can re-entrantly invoke the first while frozen.
     try reg.registerOp(.{
-        .name = "acme.composite",
+        .name = ext.QsOpDesc.encodeName("acme.composite"),
         .backends_mask = ext.QS_BACKEND_MASK_ALL,
         .min_inputs = 0,
         .max_inputs = 4,
@@ -460,7 +460,7 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
         }
     };
     try reg.registerOp(.{
-        .name = "acme.tensor_noop",
+        .name = ext.QsOpDesc.encodeName("acme.tensor_noop"),
         .min_inputs = 1,
         .max_inputs = 1,
         .num_outputs = 1,
@@ -489,7 +489,7 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
 
     // After freeze, registration is refused.
     try std.testing.expectError(qs.Error.Frozen, reg.registerOp(.{
-        .name = "acme.late",
+        .name = ext.QsOpDesc.encodeName("acme.late"),
         .invoke = &addOp.invoke,
     }));
 
@@ -600,14 +600,14 @@ test "VL-E1 R14 (#249): QsOpDesc.flags defaults to 0 and requires explicit opt-i
     // Omitting `.flags` must NOT default to DETERMINISTIC and must be refused by the determinism gate.
     try std.testing.expectError(
         qs.Error.UnsupportedOperation,
-        reg.registerOp(.{ .name = "r14.atomic_reduce_unflagged", .invoke = &Dummy.invoke }),
+        reg.registerOp(.{ .name = ext.QsOpDesc.encodeName("r14.atomic_reduce_unflagged"), .invoke = &Dummy.invoke }),
     );
     try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "missing deterministic flag") != null);
     try std.testing.expect(!try reg.hasOp("r14.atomic_reduce_unflagged"));
 
     // Explicit opt-in to DETERMINISTIC passes the determinism gate without implicitly granting REPLAYABLE.
     try reg.registerOp(.{
-        .name = "r14.explicit_deterministic",
+        .name = ext.QsOpDesc.encodeName("r14.explicit_deterministic"),
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
         .invoke = &Dummy.invoke,
     });
@@ -638,7 +638,7 @@ test "ext.Registry: op arity caps (31 inputs, 16 outputs) enforced at registerOp
 
     // 1. Over-cap max_inputs (32 > MAX_OP_INPUTS) and num_outputs (17 > MAX_OP_OUTPUTS) are refused at registerOp.
     try std.testing.expectError(qs.Error.InvalidShape, reg.registerOp(.{
-        .name = "acme.too_many_inputs",
+        .name = ext.QsOpDesc.encodeName("acme.too_many_inputs"),
         .min_inputs = 0,
         .max_inputs = ext.MAX_OP_INPUTS + 1,
         .num_outputs = 1,
@@ -648,7 +648,7 @@ test "ext.Registry: op arity caps (31 inputs, 16 outputs) enforced at registerOp
     try std.testing.expect(!try reg.hasOp("acme.too_many_inputs"));
 
     try std.testing.expectError(qs.Error.InvalidShape, reg.registerOp(.{
-        .name = "acme.too_many_outputs",
+        .name = ext.QsOpDesc.encodeName("acme.too_many_outputs"),
         .min_inputs = 0,
         .max_inputs = 1,
         .num_outputs = ext.MAX_OP_OUTPUTS + 1,
@@ -659,14 +659,14 @@ test "ext.Registry: op arity caps (31 inputs, 16 outputs) enforced at registerOp
 
     // 2. Exact boundary caps (31 inputs, 16 outputs) and variadic outputs (num_outputs = 0) succeed.
     try reg.registerOp(.{
-        .name = "acme.at_cap",
+        .name = ext.QsOpDesc.encodeName("acme.at_cap"),
         .min_inputs = ext.MAX_OP_INPUTS,
         .max_inputs = ext.MAX_OP_INPUTS,
         .num_outputs = ext.MAX_OP_OUTPUTS,
         .invoke = &noopOp.run,
     });
     try reg.registerOp(.{
-        .name = "acme.var_out",
+        .name = ext.QsOpDesc.encodeName("acme.var_out"),
         .min_inputs = 0,
         .max_inputs = ext.MAX_OP_INPUTS,
         .num_outputs = 0,
