@@ -60,7 +60,7 @@ const LoopbackHttp = struct {
 
     fn start(self: *LoopbackHttp) !u16 {
         const bind_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-        self.srv = try bind_addr.listen(self.io_ctx, .{ .reuse_address = true });
+        self.srv = try bind_addr.listen(self.io_ctx, .{ .reuse_address = false });
         const port = self.srv.socket.address.getPort();
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
         return port;

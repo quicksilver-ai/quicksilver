@@ -10,6 +10,7 @@
 //!   engine request, and waits under `self.mu` until all worker threads exit before returning.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qe = @import("quickengine");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
@@ -64,7 +65,18 @@ pub const HttpServer = struct {
 
     pub fn bind(allocator: Allocator, io: std.Io, host: *engine_host.EngineHost, tok: *const tokenizer.Tokenizer, config: ServerConfig) !HttpServer {
         const addr = try std.Io.net.IpAddress.parse(config.host, config.port);
-        const listener = try addr.listen(io, .{ .reuse_address = true });
+        // Bind exclusively without SO_REUSEPORT:
+        // - In Zig 0.17.1, `addr.listen(io, .{ .reuse_address = true })` sets BOTH SO_REUSEADDR
+        //   and SO_REUSEPORT, letting a second unauthenticated server hijack traffic.
+        // - On Linux, SO_REUSEADDR alone (without SO_REUSEPORT) still rejects every second live
+        //   LISTEN socket on the same port (including 0.0.0.0 vs 127.0.0.1) while allowing
+        //   immediate restart over server-side TIME_WAIT sockets.
+        // - On macOS, even SO_REUSEADDR alone lets 0.0.0.0:<port> and 127.0.0.1:<port> share a
+        //   port, so both options stay off (`.reuse_address = false`).
+        const listener = if (builtin.os.tag == .linux)
+            try listenExclusiveLinux(addr)
+        else
+            try addr.listen(io, .{ .reuse_address = false });
         const port = switch (listener.socket.address) {
             .ip4 => |a| a.port,
             .ip6 => |a| a.port,
@@ -78,6 +90,120 @@ pub const HttpServer = struct {
             .listener = listener,
             .bound_port = port,
         };
+    }
+
+    fn mapSocketErrno(e: anytype) error{
+        AccessDenied,
+        AddressInUse,
+        AddressUnavailable,
+        AddressFamilyUnsupported,
+        ProcessFdQuotaExceeded,
+        SystemFdQuotaExceeded,
+        SystemResources,
+        Unexpected,
+    } {
+        return switch (e) {
+            .ACCES => error.AccessDenied,
+            .ADDRINUSE => error.AddressInUse,
+            .ADDRNOTAVAIL => error.AddressUnavailable,
+            .AFNOSUPPORT => error.AddressFamilyUnsupported,
+            .MFILE => error.ProcessFdQuotaExceeded,
+            .NFILE => error.SystemFdQuotaExceeded,
+            .NOBUFS, .NOMEM => error.SystemResources,
+            else => error.Unexpected,
+        };
+    }
+
+    fn listenExclusiveLinux(addr: std.Io.net.IpAddress) !std.Io.net.Server {
+        const af: c_uint = switch (addr) {
+            .ip4 => std.c.AF.INET,
+            .ip6 => std.c.AF.INET6,
+        };
+        const fd = std.c.socket(af, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+        if (fd < 0) return mapSocketErrno(std.c.errno(fd));
+        errdefer _ = std.c.close(fd);
+
+        // Set SO_REUSEADDR only (never SO_REUSEPORT).
+        const one: c_int = 1;
+        const so_rc = std.c.setsockopt(
+            fd,
+            std.c.SOL.SOCKET,
+            std.c.SO.REUSEADDR,
+            std.mem.asBytes(&one),
+            @sizeOf(c_int),
+        );
+        if (so_rc != 0) return mapSocketErrno(std.c.errno(so_rc));
+
+        var storage: std.c.sockaddr.storage = std.mem.zeroes(std.c.sockaddr.storage);
+        var sa_len: std.c.socklen_t = undefined;
+        switch (addr) {
+            .ip4 => |a| {
+                const sa_in: *std.c.sockaddr.in = @ptrCast(&storage);
+                sa_in.* = .{
+                    .family = std.c.AF.INET,
+                    .port = std.mem.nativeToBig(u16, a.port),
+                    .addr = @bitCast(a.bytes),
+                };
+                sa_len = @sizeOf(std.c.sockaddr.in);
+            },
+            .ip6 => |a| {
+                const sa_in6: *std.c.sockaddr.in6 = @ptrCast(&storage);
+                sa_in6.* = .{
+                    .family = std.c.AF.INET6,
+                    .port = std.mem.nativeToBig(u16, a.port),
+                    .flowinfo = std.mem.nativeToBig(u32, a.flow),
+                    .addr = a.bytes,
+                    .scope_id = a.interface.index,
+                };
+                sa_len = @sizeOf(std.c.sockaddr.in6);
+            },
+        }
+
+        const bind_rc = std.c.bind(fd, @ptrCast(&storage), sa_len);
+        if (bind_rc != 0) return mapSocketErrno(std.c.errno(bind_rc));
+
+        const listen_rc = std.c.listen(fd, 128);
+        if (listen_rc != 0) return mapSocketErrno(std.c.errno(listen_rc));
+
+        var bound_storage: std.c.sockaddr.storage = std.mem.zeroes(std.c.sockaddr.storage);
+        var bound_len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
+        const gsn_rc = std.c.getsockname(fd, @ptrCast(&bound_storage), &bound_len);
+        if (gsn_rc != 0) return mapSocketErrno(std.c.errno(gsn_rc));
+
+        var bound_addr = addr;
+        switch (bound_addr) {
+            .ip4 => |*a| {
+                const sa_in: *const std.c.sockaddr.in = @ptrCast(&bound_storage);
+                a.port = std.mem.bigToNative(u16, sa_in.port);
+            },
+            .ip6 => |*a| {
+                const sa_in6: *const std.c.sockaddr.in6 = @ptrCast(&bound_storage);
+                a.port = std.mem.bigToNative(u16, sa_in6.port);
+            },
+        }
+
+        return .{
+            .socket = .{
+                .handle = fd,
+                .address = bound_addr,
+            },
+            .options = {},
+        };
+    }
+
+    pub fn formatBindError(buf: []u8, host: []const u8, port: u16, err: anyerror) []const u8 {
+        if (err == error.AddressInUse) {
+            return std.fmt.bufPrint(
+                buf,
+                "qsrv: port {d} is already in use ({s}:{d}), or a previous qsrv is still releasing it; stop the other server, pass --port <port>, or retry in ~30 s",
+                .{ port, host, port },
+            ) catch "qsrv: port is already in use; retry in ~30 s";
+        }
+        return std.fmt.bufPrint(
+            buf,
+            "qsrv: failed to bind {s}:{d} ({s})",
+            .{ host, port, @errorName(err) },
+        ) catch "qsrv: failed to bind";
     }
 
     pub fn boundPort(self: *const HttpServer) u16 {

@@ -656,7 +656,8 @@ pub fn main(init: std.process.Init) !void {
                 .diag_clock = diag_clock,
                 .diag_sink = &diag_sink,
             }) catch |err| {
-                std.debug.print("qsrv: failed to bind {s}:{d} ({s})\n", .{ parsed.host, parsed.port, @errorName(err) });
+                var err_buf: [256]u8 = undefined;
+                std.debug.print("{s}\n", .{qs.HttpServer.formatBindError(&err_buf, parsed.host, parsed.port, err)});
                 std.process.exit(1);
             };
 
