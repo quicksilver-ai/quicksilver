@@ -3656,7 +3656,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     defer alloc.free(slot_p04);
     _ = try cwd.statFile(io, slot_p04, .{});
     _ = try gc_mod.collect(alloc, io, true);
-    try fetcher.rollback(alloc, io);
+    try fetcher.rollback(alloc, io, .{}, null);
     const rolled_data = try cwd.readFileAlloc(io, ".quickpack/libs/fixture/data", alloc, .limited(64));
     defer alloc.free(rolled_data);
     try std.testing.expectEqualStrings("v1\n", rolled_data);
@@ -5117,6 +5117,8 @@ test "qsyaml: lockfile golden key parity (v1, v2 & v3) and N1 null/absent/value 
             .source_sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h3),
             .prepared_sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h2),
             .tag = try alloc.dupe(u8, "fullpkg-v1.2.3"),
+            .archive_name = try alloc.dupe(u8, "fullpkg-1.2.3-source.tar.gz"),
+            .archive_kind = .source,
             .archive_sha256 = try alloc.dupe(u8, h4),
             .built = true,
         };
@@ -9410,7 +9412,7 @@ test "#953 §7.4 & §7.10: sectionFor selects triple without .quickpack/, and ro
     try std.testing.expectEqual(@as(usize, 2), lf.sections.items.len);
 
     // 2. Rollback from cpu back to previous metal generation succeeds on multi-section lock (§7.10).
-    try fetcher.rollback(alloc, io);
+    try fetcher.rollback(alloc, io, .{}, null);
     _ = try std.Io.Dir.cwd().statFile(io, ".quickpack/kernels/metal_only/data.txt", .{});
 
     // 3. Re-install cpu so dual lock is on disk, then delete `.quickpack/` and verify BOTH
@@ -9596,7 +9598,7 @@ test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with 
         .data = "version: 99\npackages: {}\n",
     });
 
-    try std.testing.expectError(error.LockfileMalformed, fetcher.rollback(alloc, io));
+    try std.testing.expectError(error.LockfileMalformed, fetcher.rollback(alloc, io, .{}, null));
 }
 
 test "declaration: QPK_RUNTIME_LIB is reserved against recipe env overrides (R4/D5)" {
@@ -10881,7 +10883,7 @@ test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives
     defer alloc.free(prev_pin);
     try cwd.writeFile(io, .{ .sub_path = prev_pin, .data = "" });
 
-    try fetcher.rollback(alloc, io);
+    try fetcher.rollback(alloc, io, .{}, null);
     const rolled_data = try cwd.readFileAlloc(io, ".quickpack/libs/fixture/data", alloc, .limited(64));
     defer alloc.free(rolled_data);
     try std.testing.expectEqualStrings("one", rolled_data);

@@ -254,7 +254,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    var gen = try fetcher.openGenerationWrite(allocator, io);
+    var gen = try fetcher.openGenerationWriteWithEnv(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
 
     var m = try parseManifestFromGen(allocator, &gen);
@@ -367,6 +367,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .local_only = parsed.has("--local"),
             .positionals = &names,
             .inline_already_expanded = true,
+            .source_spec = spec_str,
         });
     }
     if (ctx.global_dir != null) {
@@ -397,10 +398,12 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var gen = try fetcher.openGenerationWrite(allocator, io);
+    var gen = try fetcher.openGenerationWriteWithEnv(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
     var m = try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
+    const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    defer if (user_scope_gdir) |g| allocator.free(g);
     const effective_name: []const u8 = if (m.findDepConst(dep_name) != null)
         dep_name
     else if (short_names.lookup(dep_name)) |se|
@@ -408,7 +411,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     else
         dep_name;
     const removed_kind: manifest.DepKind = if (m.findDepConst(effective_name)) |d| d.kind else {
-        if (ctx.global_dir) |gdir| {
+        if (user_scope_gdir) |gdir| {
             const stale_unlinked = try bin_links.removePackageBins(allocator, ctx.cli_env.homeEnv(), gdir, .lib, effective_name);
             if (stale_unlinked > 0) {
                 std.debug.print("qpk: unlinked {d} stale command(s) for '{s}'\n", .{ stale_unlinked, effective_name });
@@ -437,7 +440,8 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const has_current_sec = !rewriting_earlier_v4 and !lock.isLegacy() and !lock.v4_lock and sec_opt != null;
     // Whenever a lockfile exists and `quickpack.yaml` changes, update (or create) the
     // current triple's section so its manifest fingerprint cannot go stale (#953) while
-    // preserving the section's existing `build_mode` (#1355).
+    // preserving the section's existing `build_mode` (#1355). `publishGeneration` reconciles
+    // user-scope command links in the same step (#1624).
     if (lock_read.bytes != null) {
         const inputs = try resolution.prepare(&m);
         const provided_backends = try m.providedBackendsAlloc(allocator);
@@ -458,11 +462,12 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .tool_env = ctx.cli_env.toolEnv(),
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = ctx.cli_env.buildPath(),
+            .explicit_global_dir = ctx.global_dir,
+            .approval_remedy_global = user_scope_gdir != null,
         });
         try fetcher.checkpoint("crash:before-manifest");
         try fetcher.checkpoint("enospc:manifest-write");
-    }
-    if (ctx.global_dir) |gdir| {
+    } else if (user_scope_gdir) |gdir| {
         const unlinked = try bin_links.removePackageBins(allocator, ctx.cli_env.homeEnv(), gdir, removed_kind, effective_name);
         if (unlinked > 0) {
             std.debug.print("qpk: unlinked {d} command(s) for '{s}'\n", .{ unlinked, effective_name });
@@ -637,6 +642,7 @@ const InstallOptions = struct {
     request: ?@import("approval.zig").Request = null,
     positionals: []const []const u8 = &.{},
     inline_already_expanded: bool = false,
+    source_spec: ?[]const u8 = null,
 };
 
 fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -674,6 +680,7 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
         .no_build = parsed.has("--no-build"),
+        .no_modify_path = parsed.has("--no-modify-path"),
         .from_source = parsed.has("--from-source"),
         .local_only = parsed.has("--local"),
         .positionals = parsed.positionals.items,
@@ -681,32 +688,46 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const name = parsed.positional(0).?;
-    if (!manifest.isSafeName(name)) {
-        std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{name});
+    const arg = parsed.positional(0).?;
+    const is_update = parsed.has("--update");
+    if (is_update) {
+        if (!manifest.isSafeName(arg)) {
+            std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{arg});
+            return error.InvalidArgs;
+        }
+        return runInstall(ctx, .{
+            .mode = .update,
+            .explicit_ep = parsed.get("--endpoint"),
+            .explicit_dev = parsed.get("--device"),
+            .request = .{ .name = arg },
+        });
+    }
+    if (manifest.looksLikeShorthandSpec(arg) or short_names.lookup(arg) != null) {
+        const specs = [_][]const u8{arg};
+        return runInstall(ctx, .{
+            .mode = .resolve_add,
+            .explicit_ep = parsed.get("--endpoint"),
+            .explicit_dev = parsed.get("--device"),
+            .request = .{ .name = "" },
+            .positionals = &specs,
+        });
+    }
+    if (!manifest.isSafeName(arg)) {
+        std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{arg});
         return error.InvalidArgs;
     }
     return runInstall(ctx, .{
         .mode = .install,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
-        .request = .{ .name = name },
+        .request = .{ .name = arg },
     });
 }
 
 fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
-    var gen = try fetcher.openGenerationWrite(ctx.gpa, ctx.io);
+    var gen = try fetcher.openGenerationWriteWithEnv(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
     return runInstallWithGen(ctx, &gen, null, null, opts);
-}
-
-fn shouldSyncGlobalBins(
-    mode: InstallMode,
-    has_request: bool,
-    has_weight_name: bool,
-    no_build: bool,
-) bool {
-    return (mode == .install or mode == .update) and !has_request and !has_weight_name and !no_build;
 }
 
 fn runInstallWithGen(
@@ -751,7 +772,7 @@ fn runInstallWithGen(
         return error.InvalidArgs;
     }
     if (mode == .lock and (frozen or offline or inline_specs.items.len != 0 or request != null)) return error.InvalidArgs;
-    if (request != null and (allow_builds or frozen or offline or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
+    if (request != null and (allow_builds or frozen or offline or (filter_names.items.len != 0 and mode != .resolve_add))) return error.InvalidArgs;
     if (opts.weight_name) |wname| {
         if (mode != .install or frozen or request != null or inline_specs.items.len != 0 or filter_names.items.len != 0) {
             std.debug.print("qpk install --weight: cannot be combined with positional packages or --frozen\n", .{});
@@ -809,6 +830,8 @@ fn runInstallWithGen(
     // Resolve inline specs in memory and write `quickpack.yaml` only after commit.
     var inline_proposed: ?[]u8 = null;
     defer if (inline_proposed) |p| allocator.free(p);
+    var approved_spec_dep_name: ?[]u8 = null;
+    defer if (approved_spec_dep_name) |n| allocator.free(n);
     if (inline_specs.items.len > 0) {
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(allocator);
@@ -824,10 +847,16 @@ fn runInstallWithGen(
             try dep_manifest.applyDeclaredPathKind(allocator, io, &dep);
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
+            if (request != null and request.?.name.len == 0) {
+                approved_spec_dep_name = try allocator.dupe(u8, dep.name);
+                request.?.name = approved_spec_dep_name.?;
+            }
             _ = m.removeDep(dep.name);
             try m.deps.append(allocator, dep);
         }
-        inline_proposed = try m.serialize(allocator);
+        if (request == null) {
+            inline_proposed = try m.serialize(allocator);
+        }
     }
 
     var rc = try target_context.resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), m, explicit_ep, explicit_dev);
@@ -849,7 +878,9 @@ fn runInstallWithGen(
     // A direct approval should resolve just that root and its dependencies.
     // Transitive approvals still need the full graph to locate their slot.
     if (request) |r| {
-        if (m.findDepConst(r.name) != null) try filter_names.append(allocator, r.name);
+        if (filter_names.items.len == 0 and m.findDepConst(r.name) != null) {
+            try filter_names.append(allocator, r.name);
+        }
     }
     for (filter_names.items) |name| {
         const dep = m.findDepConst(name) orelse {
@@ -870,7 +901,7 @@ fn runInstallWithGen(
     var expected_fingerprint: ?[64]u8 = null;
     var expected_section_key: ?[]const u8 = null;
     var sort_lists = true;
-    var effective_run_builds = (mode == .install) and (request == null) and !no_build;
+    var effective_run_builds = (mode != .lock) and (request == null) and !no_build;
     if (locked_mode) {
         const fixed_builds: ?bool = if (no_build) false else if (allow_builds) true else null;
         const fm = try resolution.checkFingerprint(
@@ -883,6 +914,7 @@ fn runInstallWithGen(
         inputs = fm.inputs;
         sort_lists = fm.sort_lists;
         effective_run_builds = fm.builds;
+        try release_fetch.checkSectionArchiveFlags(fm.section, opts.from_source);
         const replay = try resolution.preflight(
             io,
             &lf,
@@ -972,8 +1004,32 @@ fn runInstallWithGen(
         for (provided_backends) |pb| allocator.free(pb);
         if (provided_backends.len > 0) allocator.free(provided_backends);
     }
-    const sync_global_bins = ctx.global_dir != null and
-        shouldSyncGlobalBins(mode, request != null, opts.weight_name != null, no_build);
+    const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    defer if (user_scope_gdir) |g| allocator.free(g);
+    const is_user_scope = user_scope_gdir != null;
+    const gflag: []const u8 = if (is_user_scope) " -g" else "";
+    var approval_remedy_owned: ?[]u8 = null;
+    defer if (approval_remedy_owned) |r| allocator.free(r);
+    if (mode == .update and filter_names.items.len == 1) {
+        approval_remedy_owned = try std.fmt.allocPrint(
+            allocator,
+            "qpk approve{s} --update {s} && qpk update{s} {s}",
+            .{ gflag, filter_names.items[0], gflag, filter_names.items[0] },
+        );
+    } else if (opts.source_spec) |sspec| {
+        approval_remedy_owned = try std.fmt.allocPrint(
+            allocator,
+            "qpk approve{s} {s} && qpk install{s} {s}",
+            .{ gflag, sspec, gflag, sspec },
+        );
+    } else if (inline_specs.items.len == 1 and opts.positionals.len == 1) {
+        approval_remedy_owned = try std.fmt.allocPrint(
+            allocator,
+            "qpk approve{s} {s} && qpk install{s} {s}",
+            .{ gflag, opts.positionals[0], gflag, opts.positionals[0] },
+        );
+    }
+
     const installed = try fetcher.installTransactionalWithGen(
         allocator,
         io,
@@ -986,8 +1042,13 @@ fn runInstallWithGen(
             .allow_update = allow_update,
             .allow_resolution = allow_resolution or (resolved_weight != null and !offline),
             .run_builds = effective_run_builds and resolved_weight == null,
+            .lock_only = mode == .lock,
+            .report_skipped_builds = no_build and mode != .lock,
             .explicit_allow_builds = allow_builds or (locked_mode and effective_run_builds),
-            .prompt_approval = (mode == .install) and (request == null) and effective_run_builds and resolved_weight == null,
+            .prompt_approval = (mode != .lock) and (request == null) and effective_run_builds and resolved_weight == null,
+            .approval_remedy = approval_remedy_owned,
+            .approval_remedy_global = is_user_scope,
+            .approval_remedy_update = mode == .update,
             .request = if (request) |*r| r else null,
             .install_weight = if (resolved_weight) |*rw| rw.asSelected() else null,
             .preserve_section_build_mode = resolved_weight != null,
@@ -1008,38 +1069,16 @@ fn runInstallWithGen(
             .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
             .from_source = opts.from_source,
             .legacy_v1 = lock_policy.legacy_v1,
-            .pre_publish_bin_global_dir = if (sync_global_bins) ctx.global_dir else null,
+            .explicit_global_dir = ctx.global_dir,
+            .no_modify_path = opts.no_modify_path,
         },
     );
 
-    if (preloaded_proposed orelse inline_proposed) |proposed| {
-        try fetcher.checkpoint("crash:before-manifest");
-        try fetcher.checkpoint("enospc:manifest-write");
-        try gen.writeManifest(proposed);
-    }
-
-    if (sync_global_bins) {
-        const gdir = ctx.global_dir.?;
-        {
-            var total_linked: usize = 0;
-            if (filter_names.items.len > 0) {
-                for (filter_names.items) |fname| {
-                    if (m.findDepConst(fname)) |dep| {
-                        if (!dep.matchesEndpoint(triple.backend)) continue;
-                        const sres = try bin_links.syncInstalledGlobalDepBins(allocator, io, ctx.cli_env.homeEnv(), gdir, dep.kind, dep.name);
-                        total_linked += sres.linked;
-                    }
-                }
-            } else {
-                for (m.deps.items) |*dep| {
-                    if (!dep.matchesEndpoint(triple.backend)) continue;
-                    const sres = try bin_links.syncInstalledGlobalDepBins(allocator, io, ctx.cli_env.homeEnv(), gdir, dep.kind, dep.name);
-                    total_linked += sres.linked;
-                }
-            }
-            if (total_linked > 0) {
-                try bin_links.ensureBinDirOnPath(allocator, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath(), opts.no_modify_path);
-            }
+    if (request == null) {
+        if (preloaded_proposed orelse inline_proposed) |proposed| {
+            try fetcher.checkpoint("crash:before-manifest");
+            try fetcher.checkpoint("enospc:manifest-write");
+            try gen.writeManifest(proposed);
         }
     }
 
@@ -3721,12 +3760,12 @@ fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    return fetcher.rollback(ctx.gpa, ctx.io);
+    return fetcher.rollback(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
 }
 
 fn cmdRecover(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    const recovered = try fetcher.recoverProject(ctx.gpa, ctx.io);
+    const recovered = try fetcher.recoverProjectWithEnv(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
     if (recovered) {
         std.debug.print("qpk recover: recovered interrupted transaction\n", .{});
     } else {
@@ -3843,7 +3882,19 @@ fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
+    const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    defer if (user_scope_gdir) |g| ctx.gpa.free(g);
+    if (user_scope_gdir) |gdir| {
+        try bin_links.markBinsDirty(ctx.gpa, gdir);
+    }
     try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.pkg_journal_cfg);
+    if (user_scope_gdir) |gdir| {
+        const sres = try bin_links.reconcileGlobalBins(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), gdir, &.{});
+        try bin_links.clearBinsDirty(ctx.gpa, gdir);
+        if (sres.unlinked > 0) {
+            std.debug.print("qpk: unlinked {d} command(s)\n", .{sres.unlinked});
+        }
+    }
     std.debug.print("qpk: removed '{s}/'\n", .{manifest.STORE_DIR});
 }
 
@@ -3994,6 +4045,7 @@ fn enterGlobalProjectIfRequested(
     if (!explicit_global and !explicit_local) {
         const eligible = switch (parsed.spec.id) {
             .add => true,
+            .approve => parsed.positionals.items.len > 0,
             .install => parsed.positionals.items.len > 0 and
                 !parsed.has("--frozen") and
                 !parsed.has("--offline") and
@@ -4017,7 +4069,7 @@ fn enterGlobalProjectIfRequested(
 
     // Resolve any relative local path specs (`path:`, `file:`, `./`, `../`) against the
     // caller's original CWD BEFORE chdir into the user-global project directory.
-    if (parsed.spec.id == .add or parsed.spec.id == .install) {
+    if (parsed.spec.id == .add or parsed.spec.id == .install or parsed.spec.id == .approve) {
         for (parsed.positionals.items) |*pos| {
             const spec = pos.*;
             const rest = manifest.localSpec(spec) orelse continue;
@@ -4036,9 +4088,9 @@ fn enterGlobalProjectIfRequested(
         }
     }
 
-    // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when adding or installing inline specs
-    // or known first-party short names.
-    const auto_init = parsed.spec.id == .add or (parsed.spec.id == .install and blk_in: {
+    // Auto-init `$QUICKPACK_HOME/global/quickpack.yaml` when adding, installing, or approving
+    // inline specs or known first-party short names.
+    const auto_init = parsed.spec.id == .add or ((parsed.spec.id == .install or parsed.spec.id == .approve) and blk_in: {
         for (parsed.positionals.items) |pos| {
             if (manifest.looksLikeShorthandSpec(pos) or short_names.lookup(pos) != null) break :blk_in true;
         }

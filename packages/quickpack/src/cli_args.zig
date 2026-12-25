@@ -146,8 +146,13 @@ const LOCK_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--local", .value = .none },
 };
 
+const APPROVE_FLAGS = TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
+    .{ .name = "--update", .value = .none },
+};
+
 const UPDATE_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--no-build", .value = .none },
+    .{ .name = "--no-modify-path", .value = .none },
     .{ .name = "--from-source", .value = .none },
     .{ .name = "--local", .value = .none },
 };
@@ -326,8 +331,8 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .approve,
         .name = "approve",
-        .flags = &TARGET_AND_GLOBAL_FLAGS,
-        .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
+        .flags = &APPROVE_FLAGS,
+        .positionals = .{ .names = &.{"<name|spec>"}, .min = 1, .max = 1 },
         .summary = "Grant a local permit for these exact build inputs",
     },
     .{

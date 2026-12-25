@@ -714,8 +714,10 @@ else
     note_fail "prepublish-bin-validation" "refused command name or missing bin target published half-done state (clash_rc=$clash_rc miss_rc=$miss_rc)"
 fi
 
-# 22. `qpk add` in user install does not attempt to link build-produced bin: targets
-#     before `qpk install --allow-builds` builds them.
+# 22. #1624 (row 5, D1, D4): `qpk add` builds like `qpk install`. When unapproved on non-TTY,
+#     it refuses pre-publish with zero manifest/lock/store/link mutation and prints the exact
+#     pasteable remedy (`qpk approve -g <spec> && qpk install -g <spec>`). Running that exact
+#     printed line builds and links `demo-cli`, and a subsequent unapproved re-add preserves v1.
 build_bin_pkg="$work/build-bin-pkg"
 mkdir -p "$build_bin_pkg"
 cat >"$build_bin_pkg/quickpack.yaml" <<'EOF'
@@ -738,19 +740,35 @@ EOF
 add_home="$work/add-build-bin-home"
 add_qh="$work/add-build-bin-qh"
 add_bin="$work/add-build-bin-dir"
-mkdir -p "$add_home" "$add_qh" "$add_bin"
-if (cd "$empty_cwd" && HOME="$add_home" QUICKPACK_HOME="$add_qh" QPK_INSTALL_DIR="$add_bin" \
-    "$qpk" add "path:$build_bin_pkg" >"$work/out.log" 2>&1) \
+qpk_shim_dir="$work/qpk-shim-bin"
+mkdir -p "$add_home" "$add_qh" "$add_bin" "$qpk_shim_dir"
+ln -sf "$qpk" "$qpk_shim_dir/qpk"
+add_unapproved_rc=0
+(cd "$empty_cwd" && HOME="$add_home" QUICKPACK_HOME="$add_qh" QPK_INSTALL_DIR="$add_bin" \
+    "$qpk" add "path:$build_bin_pkg" >"$work/add-unapproved.log" 2>&1) || add_unapproved_rc=$?
+add_remedy=$(grep -E '^[[:space:]]+qpk approve -g .* && qpk install -g ' "$work/add-unapproved.log" | head -n 1 | sed 's/^[[:space:]]*//' || true)
+if [ "$add_unapproved_rc" -ne 0 ] \
+    && grep -q 'BuildApprovalRequired' "$work/add-unapproved.log" \
+    && [ -n "$add_remedy" ] \
+    && ! grep -q 'build-bin-pkg' "$add_qh/global/quickpack.yaml" 2>/dev/null \
+    && [ ! -e "$add_qh/global/quickpack.lock" ] \
     && [ ! -e "$add_bin/demo-cli" ] \
-    && (cd "$empty_cwd" && HOME="$add_home" QUICKPACK_HOME="$add_qh" QPK_INSTALL_DIR="$add_bin" \
-        "$qpk" approve -g build-bin-pkg >"$work/out.log" 2>&1) \
-    && (cd "$empty_cwd" && HOME="$add_home" QUICKPACK_HOME="$add_qh" QPK_INSTALL_DIR="$add_bin" \
-        "$qpk" install -g --allow-builds >"$work/out.log" 2>&1) \
+    && (cd "$empty_cwd" && PATH="$qpk_shim_dir:$PATH" HOME="$add_home" QUICKPACK_HOME="$add_qh" QPK_INSTALL_DIR="$add_bin" \
+        sh -c "$add_remedy" >"$work/out.log" 2>&1) \
     && [ -L "$add_bin/demo-cli" ] \
     && [ "$("$add_bin/demo-cli")" = "built-bin-ok" ]; then
-    note_pass
+    # Re-add with changed build command while unapproved must refuse pre-publish and preserve live v1.
+    sed -i.bak 's/built-bin-ok/built-bin-v2/' "$build_bin_pkg/quickpack.yaml" && rm -f "$build_bin_pkg/quickpack.yaml.bak"
+    readd_rc=0
+    (cd "$empty_cwd" && HOME="$add_home" QUICKPACK_HOME="$add_qh" QPK_INSTALL_DIR="$add_bin" \
+        "$qpk" add "path:$build_bin_pkg" >"$work/out.log" 2>&1) || readd_rc=$?
+    if [ "$readd_rc" -ne 0 ] && [ "$("$add_bin/demo-cli")" = "built-bin-ok" ]; then
+        note_pass
+    else
+        note_fail "add-readd-preserves-v1" "unapproved re-add clobbered live v1 (readd_rc=$readd_rc)"
+    fi
 else
-    note_fail "add-skips-unbuilt-bin" "qpk add failed on unbuilt bin: target or subsequent qpk install failed to link it"
+    note_fail "add-builds-and-remedy" "qpk add unapproved refusal or pasted remedy failed (rc=$add_unapproved_rc remedy='$add_remedy' log=$(tr '\n' ' ' <"$work/add-unapproved.log"))"
 fi
 
 # 23. `qpk update -g` syncs bin: links (links added command, removes dropped command from bin dir and ledger).
@@ -840,31 +858,37 @@ ub_qh="$work/upd-built-qh"
 ub_bin="$work/upd-built-dir"
 mkdir -p "$ub_home" "$ub_qh" "$ub_bin"
 if (cd "$empty_cwd" && HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
-    "$qpk" add "path:$upd_built_pkg" >"$work/out.log" 2>&1) \
+    "$qpk" approve -g "path:$upd_built_pkg" >"$work/out.log" 2>&1) \
     && (cd "$empty_cwd" && HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
-        "$qpk" approve -g upd-built-pkg >"$work/out.log" 2>&1) \
-    && (cd "$empty_cwd" && HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
-        "$qpk" install -g --allow-builds >"$work/out.log" 2>&1) \
+        "$qpk" add "path:$upd_built_pkg" >"$work/out.log" 2>&1) \
     && [ -L "$ub_bin/demo-cli" ] \
     && [ "$("$ub_bin/demo-cli")" = "built-v1" ]; then
     sed -i.bak 's/version: 0.1.0/version: 0.2.0/' "$upd_built_pkg/quickpack.yaml" && rm -f "$upd_built_pkg/quickpack.yaml.bak"
     printf 'v2\n' >"$upd_built_pkg/version.txt"
-    if (cd "$empty_cwd" && HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
-        "$qpk" approve -g upd-built-pkg >"$work/out.log" 2>&1) \
-        && (cd "$empty_cwd" && HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
-            "$qpk" update -g upd-built-pkg >"$work/out.log" 2>&1) \
+    # Unapproved update must refuse pre-publish leaving v1 working, and print exact pasteable remedy.
+    upd_unapproved_rc=0
+    (cd "$empty_cwd" && HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
+        "$qpk" update -g upd-built-pkg >"$work/upd-unapproved.log" 2>&1) || upd_unapproved_rc=$?
+    upd_remedy=$(grep -E '^[[:space:]]+qpk approve -g --update upd-built-pkg && qpk update -g upd-built-pkg$' "$work/upd-unapproved.log" | head -n 1 | sed 's/^[[:space:]]*//' || true)
+    if [ "$upd_unapproved_rc" -ne 0 ] \
+        && grep -q 'BuildApprovalRequired' "$work/upd-unapproved.log" \
+        && [ -n "$upd_remedy" ] \
+        && [ "$("$ub_bin/demo-cli")" = "built-v1" ] \
+        && (cd "$empty_cwd" && PATH="$qpk_shim_dir:$PATH" HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
+            sh -c "$upd_remedy" >"$work/out.log" 2>&1) \
         && [ -L "$ub_bin/demo-cli" ] \
         && [ "$("$ub_bin/demo-cli")" = "built-v2" ]; then
         note_pass
     else
-        note_fail "update-builds-bin-target" "qpk update -g failed on built bin: target (log: $(tr '\n' ' ' <"$work/out.log"))"
+        note_fail "update-builds-bin-target" "qpk update -g unapproved refusal or pasted remedy failed (rc=$upd_unapproved_rc remedy='$upd_remedy' log: $(tr '\n' ' ' <"$work/upd-unapproved.log"))"
     fi
 else
     note_fail "update-builds-bin-target-setup" "initial built install of upd-built-pkg v1 failed (log: $(tr '\n' ' ' <"$work/out.log"))"
 fi
 
-# 25. #1624 (row 8): `qpk lock -g` must only write quickpack.lock and NEVER publish an
-#     unbuilt generation or overwrite the live built `.quickpack/` tree (nor flip build_mode to no-build).
+# 25. #1624 (row 8): `qpk lock -g` and project-scope `qpk lock` must only write quickpack.lock
+#     and NEVER publish an unbuilt generation or overwrite the live built `.quickpack/` tree
+#     (nor flip build_mode to no-build).
 lock_home="$work/lock-nopub-home"
 lock_qh="$work/lock-nopub-qh"
 lock_bin="$work/lock-nopub-dir"
@@ -872,11 +896,9 @@ mkdir -p "$lock_home" "$lock_qh" "$lock_bin"
 printf 'v1\n' >"$upd_built_pkg/version.txt"
 sed -i.bak 's/version: 0.2.0/version: 0.1.0/' "$upd_built_pkg/quickpack.yaml" && rm -f "$upd_built_pkg/quickpack.yaml.bak"
 if (cd "$empty_cwd" && HOME="$lock_home" QUICKPACK_HOME="$lock_qh" QPK_INSTALL_DIR="$lock_bin" \
-    "$qpk" add "path:$upd_built_pkg" >"$work/out.log" 2>&1) \
+    "$qpk" approve -g "path:$upd_built_pkg" >"$work/out.log" 2>&1) \
     && (cd "$empty_cwd" && HOME="$lock_home" QUICKPACK_HOME="$lock_qh" QPK_INSTALL_DIR="$lock_bin" \
-        "$qpk" approve -g upd-built-pkg >"$work/out.log" 2>&1) \
-    && (cd "$empty_cwd" && HOME="$lock_home" QUICKPACK_HOME="$lock_qh" QPK_INSTALL_DIR="$lock_bin" \
-        "$qpk" install -g --allow-builds >"$work/out.log" 2>&1) \
+        "$qpk" add "path:$upd_built_pkg" >"$work/out.log" 2>&1) \
     && [ "$("$lock_bin/demo-cli")" = "built-v1" ]; then
     if (cd "$empty_cwd" && HOME="$lock_home" QUICKPACK_HOME="$lock_qh" QPK_INSTALL_DIR="$lock_bin" \
         "$qpk" lock -g >"$work/out.log" 2>&1) \
@@ -938,6 +960,315 @@ if (cd "$proj_dir" && HOME="$proj_home" QUICKPACK_HOME="$proj_qh" "$qpk" approve
     fi
 else
     note_fail "frozen-after-unfiltered-update-setup" "initial project built install failed (log: $(tr '\n' ' ' <"$work/out.log"))"
+fi
+
+# 27. #1624 (row 8 project scope): `qpk lock` in a project updates quickpack.lock without
+#     touching `.quickpack/`, keeps `build_mode: build`, and `qpk verify` reports lock-ahead mismatch.
+printf 'v2-change\n' >"$proj_pkg/extra.txt"
+verify_ahead_rc=0
+if (cd "$proj_dir" && HOME="$proj_home" QUICKPACK_HOME="$proj_qh" "$qpk" lock >"$work/out.log" 2>&1) \
+    && [ -f "$proj_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ] \
+    && ! grep -q 'build_mode: no-build' "$proj_dir/quickpack.lock"; then
+    (cd "$proj_dir" && HOME="$proj_home" QUICKPACK_HOME="$proj_qh" "$qpk" verify >"$work/out.log" 2>&1) || verify_ahead_rc=$?
+    if [ "$verify_ahead_rc" -ne 0 ]; then
+        note_pass
+    else
+        note_fail "project-lock-ahead-verify" "qpk verify did not report mismatch after qpk lock advanced lockfile ahead of .quickpack/"
+    fi
+else
+    note_fail "project-lock-no-publish" "project qpk lock clobbered built tree or downgraded build_mode"
+fi
+rm -f "$proj_pkg/extra.txt"
+
+# 28. #1624 (rows 2 & 7, D5): `--no-build` refuses in user scope on built `bin:` targets (preserving
+#     live v1 and `build_mode: build`), while project-scope `--no-build` succeeds, prints skipped-build
+#     notice, and preserves `build_mode: build`.
+nb_inst_rc=0
+nb_upd_rc=0
+(cd "$empty_cwd" && HOME="$lock_home" QUICKPACK_HOME="$lock_qh" QPK_INSTALL_DIR="$lock_bin" \
+    "$qpk" install -g --no-build >"$work/out.log" 2>&1) || nb_inst_rc=$?
+(cd "$empty_cwd" && HOME="$lock_home" QUICKPACK_HOME="$lock_qh" QPK_INSTALL_DIR="$lock_bin" \
+    "$qpk" update -g --no-build upd-built-pkg >"$work/out.log" 2>&1) || nb_upd_rc=$?
+if [ "$nb_inst_rc" -ne 0 ] && [ "$nb_upd_rc" -ne 0 ] \
+    && [ "$("$lock_bin/demo-cli")" = "built-v1" ] \
+    && ! grep -q 'build_mode: no-build' "$lock_qh/global/quickpack.lock" \
+    && (cd "$proj_dir" && HOME="$proj_home" QUICKPACK_HOME="$proj_qh" "$qpk" install --no-build >"$work/nb-proj.log" 2>&1) \
+    && grep -q 'skipped build' "$work/nb-proj.log" \
+    && ! grep -q 'build_mode: no-build' "$proj_dir/quickpack.lock"; then
+    note_pass
+else
+    note_fail "no-build-policy-d5" "D5 --no-build policy failed (nb_inst_rc=$nb_inst_rc nb_upd_rc=$nb_upd_rc proj_log=$(tr '\n' ' ' <"$work/nb-proj.log"))"
+fi
+
+# 29. #1624 (row 12 & D2): `cd $QUICKPACK_HOME/global && qpk rollback` (without `-g`) reconciles
+#     command links back to v1 and removes v2-only commands.
+rb_pkg="$work/rb-bin-pkg"
+mkdir -p "$rb_pkg/bin"
+cat >"$rb_pkg/quickpack.yaml" <<'EOF'
+package:
+  name: rb-bin-pkg
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+bin:
+  rb-v1: bin/v1
+EOF
+cat >"$rb_pkg/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+printf '#!/bin/sh\necho rb-v1\n' >"$rb_pkg/bin/v1"
+printf '#!/bin/sh\necho rb-v2\n' >"$rb_pkg/bin/v2"
+chmod 0755 "$rb_pkg/bin/v1" "$rb_pkg/bin/v2"
+rb_home="$work/rb-home"
+rb_qh="$work/rb-qh"
+rb_bin="$work/rb-bin"
+mkdir -p "$rb_home" "$rb_qh" "$rb_bin"
+if (cd "$empty_cwd" && HOME="$rb_home" QUICKPACK_HOME="$rb_qh" QPK_INSTALL_DIR="$rb_bin" \
+    "$qpk" install "path:$rb_pkg" >"$work/out.log" 2>&1) \
+    && [ "$("$rb_bin/rb-v1")" = "rb-v1" ]; then
+    cat >"$rb_pkg/quickpack.yaml" <<'EOF'
+package:
+  name: rb-bin-pkg
+  version: 0.2.0
+  kind: lib
+  license: Apache-2.0
+bin:
+  rb-v2: bin/v2
+EOF
+    if (cd "$empty_cwd" && HOME="$rb_home" QUICKPACK_HOME="$rb_qh" QPK_INSTALL_DIR="$rb_bin" \
+        "$qpk" update -g rb-bin-pkg >"$work/out.log" 2>&1) \
+        && [ "$("$rb_bin/rb-v2")" = "rb-v2" ] \
+        && [ ! -L "$rb_bin/rb-v1" ] \
+        && (cd "$rb_qh/global" && HOME="$rb_home" QUICKPACK_HOME="$rb_qh" QPK_INSTALL_DIR="$rb_bin" \
+            "$qpk" rollback >"$work/out.log" 2>&1) \
+        && [ -L "$rb_bin/rb-v1" ] \
+        && [ "$("$rb_bin/rb-v1")" = "rb-v1" ] \
+        && [ ! -e "$rb_bin/rb-v2" ] && [ ! -L "$rb_bin/rb-v2" ]; then
+        note_pass
+    else
+        note_fail "rollback-reconciles-user-scope" "cd global && qpk rollback failed to reconcile links back to v1 (log: $(tr '\n' ' ' <"$work/out.log"))"
+    fi
+else
+    note_fail "rollback-reconciles-setup" "rollback test setup failed"
+fi
+
+# 30. #1624 (row 14 & D2): `cd $QUICKPACK_HOME/global && qpk clean` (without `-g`) removes
+#     all ledger-owned command symlinks and never touches user-owned files.
+printf '#!/bin/sh\necho user-tool\n' >"$rb_bin/user-tool"
+chmod 0755 "$rb_bin/user-tool"
+if (cd "$rb_qh/global" && HOME="$rb_home" QUICKPACK_HOME="$rb_qh" QPK_INSTALL_DIR="$rb_bin" \
+    "$qpk" clean >"$work/out.log" 2>&1) \
+    && [ ! -e "$rb_qh/global/.quickpack" ] \
+    && [ ! -e "$rb_bin/rb-v1" ] && [ ! -L "$rb_bin/rb-v1" ] \
+    && [ "$("$rb_bin/user-tool")" = "user-tool" ]; then
+    note_pass
+else
+    note_fail "clean-unlinks-user-scope" "cd global && qpk clean left dangling symlink or touched user-owned file"
+fi
+
+# 31. #1624 (D3): transitive dependencies declaring `bin:` are NEVER linked into user bin dir.
+trans_leaf="$work/trans-leaf"
+trans_root="$work/trans-root"
+mkdir -p "$trans_leaf/bin" "$trans_root/bin"
+cat >"$trans_leaf/quickpack.yaml" <<'EOF'
+package:
+  name: trans-leaf
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+bin:
+  leaf-cmd: bin/leaf-cmd
+EOF
+cat >"$trans_leaf/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+printf '#!/bin/sh\necho leaf\n' >"$trans_leaf/bin/leaf-cmd"
+chmod 0755 "$trans_leaf/bin/leaf-cmd"
+cat >"$trans_root/quickpack.yaml" <<EOF
+package:
+  name: trans-root
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+bin:
+  root-cmd: bin/root-cmd
+libs:
+  trans-leaf:
+    source: path
+    path: $trans_leaf
+EOF
+cat >"$trans_root/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+printf '#!/bin/sh\necho root\n' >"$trans_root/bin/root-cmd"
+chmod 0755 "$trans_root/bin/root-cmd"
+d3_home="$work/d3-home"
+d3_qh="$work/d3-qh"
+d3_bin="$work/d3-bin"
+mkdir -p "$d3_home" "$d3_qh" "$d3_bin"
+if (cd "$empty_cwd" && HOME="$d3_home" QUICKPACK_HOME="$d3_qh" QPK_INSTALL_DIR="$d3_bin" \
+    "$qpk" install "path:$trans_root" >"$work/out.log" 2>&1) \
+    && [ -L "$d3_bin/root-cmd" ] \
+    && [ "$("$d3_bin/root-cmd")" = "root" ] \
+    && [ ! -e "$d3_bin/leaf-cmd" ] && [ ! -L "$d3_bin/leaf-cmd" ] \
+    && ! grep -q 'leaf-cmd' "$d3_qh/global/.qpk-bin-links.tsv"; then
+    note_pass
+else
+    note_fail "transitive-bin-not-linked-d3" "D3 violated: transitive bin: command was linked or root-cmd failed"
+fi
+
+# 32. #1624 (row 4 & row 9): forced full-walk on `install --weight` and clean-path `remove`
+#     preserve sibling built commands in user scope and unlink removed commands.
+rw_drop="$work/rw-drop"
+rw_weight="$work/rw-weight"
+mkdir -p "$rw_drop/bin" "$rw_weight"
+cat >"$rw_drop/quickpack.yaml" <<'EOF'
+package:
+  name: rw-drop
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+bin:
+  drop-cmd: bin/drop-cmd
+EOF
+cat >"$rw_drop/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+printf '#!/bin/sh\necho drop\n' >"$rw_drop/bin/drop-cmd"
+chmod 0755 "$rw_drop/bin/drop-cmd"
+printf 'weights-data\n' >"$rw_weight/model.bin"
+cat >"$rw_weight/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+r49_home="$work/r49-home"
+r49_qh="$work/r49-qh"
+r49_bin="$work/r49-bin"
+mkdir -p "$r49_home" "$r49_qh" "$r49_bin"
+if (cd "$empty_cwd" && HOME="$r49_home" QUICKPACK_HOME="$r49_qh" QPK_INSTALL_DIR="$r49_bin" \
+    "$qpk" approve -g "path:$upd_built_pkg" >"$work/out.log" 2>&1) \
+    && (cd "$empty_cwd" && HOME="$r49_home" QUICKPACK_HOME="$r49_qh" QPK_INSTALL_DIR="$r49_bin" \
+        "$qpk" install "path:$upd_built_pkg" >"$work/out.log" 2>&1) \
+    && (cd "$empty_cwd" && HOME="$r49_home" QUICKPACK_HOME="$r49_qh" QPK_INSTALL_DIR="$r49_bin" \
+        "$qpk" install "path:$rw_drop" >"$work/out.log" 2>&1) \
+    && [ "$("$r49_bin/demo-cli")" = "built-v1" ] \
+    && [ "$("$r49_bin/drop-cmd")" = "drop" ]; then
+    # Add an optional weight to global manifest and remove .quickpack to force cross-section full walk on --weight.
+    cat >>"$r49_qh/global/quickpack.yaml" <<EOF
+
+weights:
+  opt-w:
+    source: path
+    path: $rw_weight
+    optional: true
+EOF
+    rm -rf "$r49_qh/global/.quickpack/libs/rw-drop"
+    if (cd "$empty_cwd" && HOME="$r49_home" QUICKPACK_HOME="$r49_qh" QPK_INSTALL_DIR="$r49_bin" \
+        "$qpk" install -g --weight opt-w >"$work/out.log" 2>&1) \
+        && [ "$("$r49_bin/demo-cli")" = "built-v1" ] \
+        && [ -f "$r49_qh/global/.quickpack/weights/opt-w/model.bin" ]; then
+        # Now corrupt live store with an unexpected dir to force clean-path remove of rw-drop.
+        mkdir -p "$r49_qh/global/.quickpack/libs/unexpected-cross"
+        if (cd "$empty_cwd" && HOME="$r49_home" QUICKPACK_HOME="$r49_qh" QPK_INSTALL_DIR="$r49_bin" \
+            "$qpk" remove -g rw-drop >"$work/out.log" 2>&1) \
+            && [ ! -e "$r49_bin/drop-cmd" ] && [ ! -L "$r49_bin/drop-cmd" ] \
+            && [ "$("$r49_bin/demo-cli")" = "built-v1" ]; then
+            note_pass
+        else
+            note_fail "clean-remove-preserves-built-row9" "clean-path remove did not preserve demo-cli or unlink drop-cmd (log: $(tr '\n' ' ' <"$work/out.log"))"
+        fi
+    else
+        note_fail "weight-fullwalk-preserves-built-row4" "install --weight full walk lost built demo-cli (log: $(tr '\n' ' ' <"$work/out.log"))"
+    fi
+else
+    note_fail "row4-row9-setup" "row 4/9 test setup failed"
+fi
+
+# 33. #1624 (rows 1 & 13) + #1628 point 2: crash between publish and reconcile leaves
+#     .qpk-bins-dirty (repaired by `qpk recover` and retries post-publish conflict), and
+#     ENOSPC on post-publish shared-store maintenance leaves commands linked and manifest written.
+qpk_fault="${2:-$(dirname "$qpk")/qpk-fault-cli}"
+if [ -x "$qpk_fault" ]; then
+    flt_home="$work/flt-home"
+    flt_qh="$work/flt-qh"
+    flt_bin="$work/flt-bin"
+    mkdir -p "$flt_home" "$flt_qh" "$flt_bin"
+    # 33a: full disk after publish (#1628 point 2) must NOT leave commands unlinked or manifest unwritten.
+    if (cd "$empty_cwd" && HOME="$flt_home" QUICKPACK_HOME="$flt_qh" QPK_INSTALL_DIR="$flt_bin" \
+        "$qpk" approve -g "path:$upd_built_pkg" >"$work/out.log" 2>&1) \
+        && (cd "$empty_cwd" && HOME="$flt_home" QUICKPACK_HOME="$flt_qh" QPK_INSTALL_DIR="$flt_bin" \
+            QPK_TEST_FAILPOINT=enospc:post-publish-store "$qpk_fault" install --rebuild "path:$upd_built_pkg" >"$work/enospc.log" 2>&1) \
+        && grep -q 'upd-built-pkg' "$flt_qh/global/quickpack.yaml" \
+        && [ -L "$flt_bin/demo-cli" ] \
+        && [ "$("$flt_bin/demo-cli")" = "built-v1" ]; then
+        note_pass
+    else
+        note_fail "enospc-after-publish-1628" "full disk after publish aborted manifest write or left demo-cli unlinked (log: $(tr '\n' ' ' <"$work/enospc.log"))"
+    fi
+
+    # 33b: crash between publish and reconcile leaves .qpk-bins-dirty; conflict repeats until cleared;
+    #      `qpk recover` reconciles links and clears .qpk-bins-dirty.
+    cr_pkg="$work/cr-bin-pkg"
+    mkdir -p "$cr_pkg/bin"
+    cat >"$cr_pkg/quickpack.yaml" <<'EOF'
+package:
+  name: cr-bin-pkg
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+bin:
+  cr-v1: bin/v1
+EOF
+    cat >"$cr_pkg/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+    printf '#!/bin/sh\necho cr-v1\n' >"$cr_pkg/bin/v1"
+    printf '#!/bin/sh\necho cr-v2\n' >"$cr_pkg/bin/v2"
+    chmod 0755 "$cr_pkg/bin/v1" "$cr_pkg/bin/v2"
+    cr_home="$work/cr-home"
+    cr_qh="$work/cr-qh"
+    cr_bin="$work/cr-bin"
+    mkdir -p "$cr_home" "$cr_qh" "$cr_bin"
+    crash_rc=0
+    conflict1_rc=0
+    conflict2_rc=0
+    if (cd "$empty_cwd" && HOME="$cr_home" QUICKPACK_HOME="$cr_qh" QPK_INSTALL_DIR="$cr_bin" \
+        "$qpk" install "path:$cr_pkg" >"$work/out.log" 2>&1) \
+        && [ "$("$cr_bin/cr-v1")" = "cr-v1" ]; then
+        cat >"$cr_pkg/quickpack.yaml" <<'EOF'
+package:
+  name: cr-bin-pkg
+  version: 0.2.0
+  kind: lib
+  license: Apache-2.0
+bin:
+  cr-v2: bin/v2
+EOF
+        (cd "$empty_cwd" && HOME="$cr_home" QUICKPACK_HOME="$cr_qh" QPK_INSTALL_DIR="$cr_bin" \
+            QPK_TEST_FAILPOINT=crash:after-publish-before-bins "$qpk_fault" update -g cr-bin-pkg >"$work/out.log" 2>&1) || crash_rc=$?
+        # Plant a conflicting user file at cr-v2 before recovery.
+        printf '#!/bin/sh\necho external\n' >"$cr_bin/cr-v2"
+        chmod 0755 "$cr_bin/cr-v2"
+        (cd "$cr_qh/global" && HOME="$cr_home" QUICKPACK_HOME="$cr_qh" QPK_INSTALL_DIR="$cr_bin" \
+            "$qpk" recover >"$work/clash1.log" 2>&1) || conflict1_rc=$?
+        (cd "$cr_qh/global" && HOME="$cr_home" QUICKPACK_HOME="$cr_qh" QPK_INSTALL_DIR="$cr_bin" \
+            "$qpk" recover >"$work/clash2.log" 2>&1) || conflict2_rc=$?
+        rm -f "$cr_bin/cr-v2"
+        if [ "$crash_rc" -eq 86 ] \
+            && [ "$conflict1_rc" -ne 0 ] && grep -q 'ForeignCommandExists' "$work/clash1.log" \
+            && [ "$conflict2_rc" -ne 0 ] && grep -q 'ForeignCommandExists' "$work/clash2.log" \
+            && [ -f "$cr_qh/global/.qpk-bins-dirty" ] \
+            && (cd "$cr_qh/global" && HOME="$cr_home" QUICKPACK_HOME="$cr_qh" QPK_INSTALL_DIR="$cr_bin" \
+                "$qpk" recover >"$work/rec-ok.log" 2>&1) \
+            && [ ! -e "$cr_qh/global/.qpk-bins-dirty" ] \
+            && [ -L "$cr_bin/cr-v2" ] && [ "$("$cr_bin/cr-v2")" = "cr-v2" ] \
+            && [ ! -e "$cr_bin/cr-v1" ] && [ ! -L "$cr_bin/cr-v1" ]; then
+            note_pass
+        else
+            note_fail "crash-after-publish-recover" "crash/conflict recovery failed (crash_rc=$crash_rc c1=$conflict1_rc c2=$conflict2_rc rec=$(tr '\n' ' ' <"$work/rec-ok.log"))"
+        fi
+    else
+        note_fail "crash-after-publish-setup" "crash recovery test setup failed"
+    fi
 fi
 
 echo "test-qpk-bin-and-user-install: $pass_count passed, $fail_count failed"

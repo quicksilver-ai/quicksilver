@@ -622,16 +622,44 @@ pub const GlobalStore = struct {
         defer built_dir.close();
         var staging_dir = fsopen.createAndOpenDirAt(a, store_dir.fd, ".staging", 0o700) catch |err| return mapFsErr(err);
         defer staging_dir.close();
-        _ = fsopen.removeTreeAt(a, built_dir.fd, build_key) catch |err| return mapFsErr(err);
-        const gs: GlobalStore = .{
-            .allocator = a,
-            .store_dir = store_dir,
-            .src_dir = src_dir,
-            .built_dir = built_dir,
-            .staging_dir = staging_dir,
-            .lock = lock,
+        // Stage the replacement tree in `.staging/` BEFORE removing the existing `built/<key>`
+        // entry so an ENOSPC/EROFS error during copy/marker/fsync leaves the prior cached build
+        // intact (#1628 point 2).
+        const stg_name = fsopen.makeTempDirAt(a, staging_dir.fd, "refresh-") catch |err| return mapFsErr(err);
+        defer a.free(stg_name);
+        var keep_staging = false;
+        defer if (!keep_staging) {
+            fsopen.deleteTreeBestEffortAt(a, staging_dir.fd, stg_name);
         };
-        _ = try gs.publishBuilt(build_key, prepared_sha256, built_tree_fd);
+        var stg_entry = fsopen.openDirBeneath(a, staging_dir.fd, stg_name) catch |err| return mapFsErr(err);
+        defer stg_entry.close();
+        var stg_tree = fsopen.createAndOpenDirAt(a, stg_entry.fd, "tree", 0o755) catch |err| return mapFsErr(err);
+        var stg_tree_open = true;
+        errdefer if (stg_tree_open) stg_tree.close();
+
+        _ = fsopen.cloneOrCopyTreeAt(a, built_tree_fd, stg_tree.fd, .{}) catch |err| return mapFsErr(err);
+        const tree_digest = try hashTreeFd(a, stg_tree.fd);
+        stg_tree.close();
+        stg_tree_open = false;
+
+        const marker_bytes = try formatBuiltMarker(a, build_key, prepared_sha256, &tree_digest);
+        defer a.free(marker_bytes);
+        fsopen.replaceFile(a, stg_entry.fd, "marker", marker_bytes, .{
+            .source = .project,
+            .max_bytes = 0,
+        }) catch |err| return mapFsErr(err);
+        fsopen.chmodTreeChildrenReadOnlyAt(a, stg_entry.fd) catch |err| return mapFsErr(err);
+        fsopen.syncTreeAt(a, stg_entry.fd) catch |err| return mapFsErr(err);
+
+        const key_z = try a.dupeSentinel(u8, build_key, 0);
+        defer a.free(key_z);
+        _ = fsopen.removeTreeAt(a, built_dir.fd, build_key) catch |err| return mapFsErr(err);
+        const outcome = fsopen.renameExclusiveAtZ(staging_dir.fd, stg_name, built_dir.fd, key_z) catch |err| return mapFsErr(err);
+        if (outcome == .renamed) {
+            keep_staging = true;
+            fsopen.chmodDirNoFollowAtZ(built_dir.fd, key_z, 0o555) catch |err| return mapFsErr(err);
+            _ = fsopen.syncFd(built_dir.fd) catch |err| return mapFsErr(err);
+        }
     }
 };
 
