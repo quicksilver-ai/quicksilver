@@ -1975,6 +1975,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
+    kg_fusion_gen_mod.addAnonymousImport("mlx_compiled_prelude", .{
+        .root_source_file = kernel_units_gen.out_dir.path(b, "compiled_jit_preamble.metal"),
+    });
     const kg_fusion_gen = b.addExecutable(.{
         .name = "qs-fusion-gen",
         .root_module = kg_fusion_gen_mod,
@@ -1987,7 +1990,6 @@ pub fn build(b: *std.Build) void {
             run_gen_dev.addFileArg(b.path("packages/groups/" ++ kg.name ++ "/kernels/" ++ unit));
         }
     }
-    run_gen_dev.addFileArg(kernel_units_gen.out_dir.path(b, "compiled_jit_preamble.metal"));
     const fusion_metal_units_lp = gen_dev_dir.path(b, "fusion_metal_units.zig");
 
     // Single owner for R0 (`quicksilver` and all its shared leaves):

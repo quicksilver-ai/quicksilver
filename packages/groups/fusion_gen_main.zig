@@ -42,6 +42,16 @@ const ALL_DEVICE_SMOKE_GRAPHS =
     attn_graphs.DEVICE_SMOKE_GRAPHS;
 
 const FUSION_INC_PREFIX = "fusion/";
+const EMBEDDED_MLX_COMPILED_PRELUDE: []const u8 = @embedFile("mlx_compiled_prelude");
+
+fn embeddedMlxPrelude(prelude: fusion.mlx_references.Prelude) kg_common.PortableUnit {
+    return switch (prelude) {
+        .compiled => .{
+            .name = prelude.unitName(),
+            .source = EMBEDDED_MLX_COMPILED_PRELUDE,
+        },
+    };
+}
 
 fn emitHeaderForRoot(
     allocator: std.mem.Allocator,
@@ -719,7 +729,7 @@ fn emitDeviceRootMsl(
     var units: std.ArrayList(kg_common.PortableUnit) = .empty;
     defer units.deinit(allocator);
     if (fusion.mlx_references.find(rid)) |ref| {
-        try units.append(allocator, lookupDiskUnit(disk_units, ref.prelude.unitName()) orelse return error.MissingMlxPrelude);
+        try units.append(allocator, lookupDiskUnit(disk_units, ref.prelude.unitName()) orelse embeddedMlxPrelude(ref.prelude));
     }
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
     if (needs_rope_math) {
@@ -1329,7 +1339,6 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
                 const hdrs = try codegen.collectUniqueHeaders(a, root);
                 defer a.free(hdrs);
                 for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
-                if (fusion.mlx_references.find(root.id())) |ref| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ref.prelude.unitName());
             },
             .two_stage => |ts| {
                 const h1 = try codegen.collectUniqueHeaders(a, ts.stage1);
@@ -1356,6 +1365,8 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
 
     var found_splitk2_s2 = false;
     var found_epilogues_hdr = false;
+    var found_mlx_silu_unit = false;
+    var found_mlx_hooks_hdr = false;
     var lines = std.mem.splitScalar(u8, manifest_bytes, '\n');
     _ = lines.next(); // header
     while (lines.next()) |line| {
@@ -1365,6 +1376,8 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
         const path = cols.next() orelse continue;
         _ = cols.next() orelse continue; // graphs
         const backends = cols.next() orelse continue;
+        const metal_std = cols.next() orelse continue;
+        const math_modes = cols.next() orelse continue;
 
         if (std.mem.eql(u8, kind, "unit") and std.mem.eql(u8, path, "nax_gemm_i8_b256f_splitk2_s2_metal.metal")) {
             found_splitk2_s2 = true;
@@ -1374,9 +1387,29 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
             found_epilogues_hdr = true;
             try std.testing.expectEqualStrings("metal", backends);
         }
+        if (std.mem.eql(u8, kind, "unit") and std.mem.eql(u8, path, "mlx_u1_silu_v_bf16_metal.metal")) {
+            found_mlx_silu_unit = true;
+            try std.testing.expectEqualStrings("metal", backends);
+            try std.testing.expectEqualStrings("metal3.2", metal_std);
+            try std.testing.expectEqualStrings("mlx_safe", math_modes);
+        }
+        if (std.mem.eql(u8, kind, "header") and std.mem.eql(u8, path, "mlx_compiled_hooks.qkh.hpp")) {
+            found_mlx_hooks_hdr = true;
+            try std.testing.expectEqualStrings("metal", backends);
+            try std.testing.expectEqualStrings("metal3.2", metal_std);
+            try std.testing.expectEqualStrings("mlx_safe", math_modes);
+        }
     }
     try std.testing.expect(found_splitk2_s2);
     try std.testing.expect(found_epilogues_hdr);
+    try std.testing.expect(found_mlx_silu_unit);
+    try std.testing.expect(found_mlx_hooks_hdr);
+
+    // Embedded MLX prelude is prepended automatically when only `.qkh.hpp` headers are passed on CLI.
+    const mlx_silu_src = try tmp.dir.readFileAlloc(io, "out_dev/mlx_u1_silu_v_bf16_metal.metal", a, .limited(4 * 1024 * 1024));
+    defer a.free(mlx_silu_src);
+    try std.testing.expect(std.mem.indexOf(u8, mlx_silu_src, "struct Sigmoid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mlx_silu_src, "MTL_CONST") != null);
 }
 
 test "gen_main: aggregate AOT and device matrices preserve exact per-group counts" {
@@ -1622,7 +1655,6 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
                 const hdrs = try codegen.collectUniqueHeaders(a, root);
                 defer a.free(hdrs);
                 for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
-                if (fusion.mlx_references.find(root.id())) |ref| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ref.prelude.unitName());
             },
             .two_stage => |ts| {
                 const h1 = try codegen.collectUniqueHeaders(a, ts.stage1);

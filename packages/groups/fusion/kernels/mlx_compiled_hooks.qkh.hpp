@@ -9,7 +9,7 @@
 
 namespace qs_hooks {
 
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
 struct MlxElemCodec {
     static QS_DEVICE QS_FORCEINLINE bfloat16_t to_mlx(qs_bf16 v) {
         return as_type<bfloat16_t>(v.bits);
@@ -88,7 +88,7 @@ struct MlxElemStore1F32 {
 
 // ── Stock MLX 0.33.0 1-input activation functors ─────────────────────────────
 
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
 
 // nn.silu(x): x * sigmoid(x)
 struct MlxOpSilu {
@@ -316,21 +316,21 @@ struct MlxOpCelu1 {};
 template <typename Functor>
 struct MlxUnaryEval {
     static QS_DEVICE QS_FORCEINLINE qs_bf16 eval(qs_bf16 x) {
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return MlxElemCodec::from_mlx(Functor()(MlxElemCodec::to_mlx(x)));
 #else
         return x;
 #endif
     }
     static QS_DEVICE QS_FORCEINLINE qs_f16 eval(qs_f16 x) {
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return MlxElemCodec::from_mlx(Functor()(MlxElemCodec::to_mlx(x)));
 #else
         return x;
 #endif
     }
     static QS_DEVICE QS_FORCEINLINE float eval(float x) {
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return Functor()(x);
 #else
         return x;
@@ -391,7 +391,7 @@ struct MlxGatedLoad2Eval {
     static QS_DEVICE QS_FORCEINLINE qs_bf16 eval_bf16(QS_CONST_REF(CtxT) ctx) {
         const qs_bf16 a = Signed ? ctx.qs__op_x_in[(qs_i32)ctx.col_idx] : ctx.qs__op_x_in[ctx.col_idx];
         const qs_bf16 b = Signed ? ctx.qs__op_b_in[(qs_i32)ctx.k_idx] : ctx.qs__op_b_in[ctx.k_idx];
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         const bfloat16_t ta = MlxElemCodec::to_mlx(a);
         const bfloat16_t tb = MlxElemCodec::to_mlx(b);
         return MlxElemCodec::from_mlx(Multiply()(ActFunctor()(ta), tb));
@@ -404,7 +404,7 @@ struct MlxGatedLoad2Eval {
     static QS_DEVICE QS_FORCEINLINE qs_f16 eval_f16(QS_CONST_REF(CtxT) ctx) {
         const qs_f16 a = Signed ? ctx.qs__op_x_in[(qs_i32)ctx.col_idx] : ctx.qs__op_x_in[ctx.col_idx];
         const qs_f16 b = Signed ? ctx.qs__op_b_in[(qs_i32)ctx.k_idx] : ctx.qs__op_b_in[ctx.k_idx];
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         const float16_t ta = MlxElemCodec::to_mlx(a);
         const float16_t tb = MlxElemCodec::to_mlx(b);
         return MlxElemCodec::from_mlx(Multiply()(ActFunctor()(ta), tb));
@@ -417,7 +417,7 @@ struct MlxGatedLoad2Eval {
     static QS_DEVICE QS_FORCEINLINE float eval_f32(QS_CONST_REF(CtxT) ctx) {
         const float a = Signed ? ctx.qs__op_x_in[(qs_i32)ctx.col_idx] : ctx.qs__op_x_in[ctx.col_idx];
         const float b = Signed ? ctx.qs__op_b_in[(qs_i32)ctx.k_idx] : ctx.qs__op_b_in[ctx.k_idx];
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return Multiply()(ActFunctor()(a), b);
 #else
         (void)b;
@@ -480,7 +480,7 @@ struct MlxSwigluF32Load2Eval {
     static QS_DEVICE QS_FORCEINLINE qs_bf16 eval_bf16(QS_CONST_REF(CtxT) ctx) {
         const qs_bf16 a = Signed ? ctx.qs__op_x_in[(qs_i32)ctx.col_idx] : ctx.qs__op_x_in[ctx.col_idx];
         const qs_bf16 b = Signed ? ctx.qs__op_b_in[(qs_i32)ctx.k_idx] : ctx.qs__op_b_in[ctx.k_idx];
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         const float a32 = static_cast<float>(MlxElemCodec::to_mlx(a));
         const float b32 = static_cast<float>(MlxElemCodec::to_mlx(b));
         return MlxElemCodec::from_mlx(static_cast<bfloat16_t>(Multiply()(MlxOpSilu()(a32), b32)));
@@ -493,7 +493,7 @@ struct MlxSwigluF32Load2Eval {
     static QS_DEVICE QS_FORCEINLINE qs_f16 eval_f16(QS_CONST_REF(CtxT) ctx) {
         const qs_f16 a = Signed ? ctx.qs__op_x_in[(qs_i32)ctx.col_idx] : ctx.qs__op_x_in[ctx.col_idx];
         const qs_f16 b = Signed ? ctx.qs__op_b_in[(qs_i32)ctx.k_idx] : ctx.qs__op_b_in[ctx.k_idx];
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         const float a32 = static_cast<float>(MlxElemCodec::to_mlx(a));
         const float b32 = static_cast<float>(MlxElemCodec::to_mlx(b));
         return MlxElemCodec::from_mlx(static_cast<float16_t>(Multiply()(MlxOpSilu()(a32), b32)));
@@ -534,7 +534,7 @@ struct MlxSwigluF32Load2SignedF16 {
 
 // ── Parameterized SwigluOAI(gate, x, alpha, limit) hooks (GPT-OSS / MiniMax) ──
 
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
 struct MlxSwigluOaiEval {
     template <typename T>
     static QS_DEVICE QS_FORCEINLINE T decode_bits(qs_u32 bits);
@@ -573,7 +573,7 @@ QS_DEVICE QS_FORCEINLINE bfloat16_t MlxSwigluOaiEval::decode_bits<bfloat16_t>(qs
 struct MlxSwigluOaiBf16Hook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 gate, QS_CONST_REF(CtxT) ctx) {
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return MlxElemCodec::from_mlx(MlxSwigluOaiEval::run(
             MlxElemCodec::to_mlx(gate),
             MlxElemCodec::to_mlx(ctx.qs__op_b_in[ctx.k_idx]),
@@ -591,7 +591,7 @@ struct MlxSwigluOaiBf16Hook {
 struct MlxSwigluOaiF16Hook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_f16 apply(qs_f16 gate, QS_CONST_REF(CtxT) ctx) {
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return MlxElemCodec::from_mlx(MlxSwigluOaiEval::run(
             MlxElemCodec::to_mlx(gate),
             MlxElemCodec::to_mlx(ctx.qs__op_b_in[ctx.k_idx]),
@@ -609,7 +609,7 @@ struct MlxSwigluOaiF16Hook {
 struct MlxSwigluOaiF32Hook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float gate, QS_CONST_REF(CtxT) ctx) {
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return MlxSwigluOaiEval::run(
             gate,
             ctx.qs__op_b_in[ctx.k_idx],
@@ -630,7 +630,7 @@ struct MlxSwigluOaiF32Hook {
 struct MlxGdnGEval {
     template <typename QsT, typename QsAlog>
     static QS_DEVICE QS_FORCEINLINE float eval(QsAlog a_log_v, QsT a_v, QsT dt_bias_v) {
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         auto t_alog = MlxElemCodec::to_mlx(a_log_v);
         auto t_a = MlxElemCodec::to_mlx(a_v);
         auto t_db = MlxElemCodec::to_mlx(dt_bias_v);
@@ -675,7 +675,7 @@ struct MlxGdnBetaStoreBf16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float g_unused, QS_CONST_REF(CtxT) ctx) {
         (void)g_unused;
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         qs_bf16 r = MlxElemCodec::from_mlx(Sigmoid()(MlxElemCodec::to_mlx(ctx.qs__op_b_in[ctx.col_idx])));
 #else
         qs_bf16 r = ctx.qs__op_b_in[ctx.col_idx];
@@ -689,7 +689,7 @@ struct MlxGdnBetaStoreF16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_f16 apply(float g_unused, QS_CONST_REF(CtxT) ctx) {
         (void)g_unused;
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         qs_f16 r = MlxElemCodec::from_mlx(Sigmoid()(MlxElemCodec::to_mlx(ctx.qs__op_b_in[ctx.col_idx])));
 #else
         qs_f16 r = ctx.qs__op_b_in[ctx.col_idx];
@@ -703,7 +703,7 @@ struct MlxGdnBetaStoreF32 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float g_unused, QS_CONST_REF(CtxT) ctx) {
         (void)g_unused;
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         float r = Sigmoid()(ctx.qs__op_b_in[ctx.col_idx]);
 #else
         float r = ctx.qs__op_b_in[ctx.col_idx];
@@ -780,7 +780,7 @@ struct MlxElemLoad1SignedF32 {
 struct MlxSwigluOaiSignedBf16Hook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 gate, QS_CONST_REF(CtxT) ctx) {
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return MlxElemCodec::from_mlx(MlxSwigluOaiEval::run(
             MlxElemCodec::to_mlx(gate),
             MlxElemCodec::to_mlx(ctx.qs__op_b_in[(qs_i32)ctx.k_idx]),
@@ -798,7 +798,7 @@ struct MlxSwigluOaiSignedBf16Hook {
 struct MlxSwigluOaiSignedF16Hook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_f16 apply(qs_f16 gate, QS_CONST_REF(CtxT) ctx) {
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return MlxElemCodec::from_mlx(MlxSwigluOaiEval::run(
             MlxElemCodec::to_mlx(gate),
             MlxElemCodec::to_mlx(ctx.qs__op_b_in[(qs_i32)ctx.k_idx]),
@@ -816,7 +816,7 @@ struct MlxSwigluOaiSignedF16Hook {
 struct MlxSwigluOaiSignedF32Hook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float gate, QS_CONST_REF(CtxT) ctx) {
-#if defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return MlxSwigluOaiEval::run(
             gate,
             ctx.qs__op_b_in[(qs_i32)ctx.k_idx],
