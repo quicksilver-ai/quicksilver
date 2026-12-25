@@ -1,6 +1,6 @@
 //! `quicksilver.mlx` — Production-Speed, 100% Native Metal (Zero-MLX) `mlx-c` ABI Runtime.
 //!
-//! Runs directly on Quicksilver's HAL + epoch-fenced `SlabPool` + auto-pipelined single-queue
+//! Runs directly on Quicksilver's HAL + epoch-fenced `MemPool` + auto-pipelined single-queue
 //! command stream with ZERO dependency on Apple's `libmlx` or `libmlxc`.
 //!
 //! Architecture:
@@ -12,7 +12,7 @@
 //! - Host readback (`mlx_array_data_*`, `mlx_array_item_*`) checks the owning box's `write_epoch`
 //!   against the stream's completed/handled epoch: static weights (`write_epoch == 0`) and completed
 //!   tensors return immediately with ZERO GPU stall; in-flight tensors flush and wait on the stream.
-//! - All temporary/output `ArrayBox` storage allocates from `root.pool.SlabPool` and embeds a
+//! - All temporary/output `ArrayBox` storage allocates from `root.pool.MemPool` and embeds a
 //!   `Hold` retained by open/in-flight command buffers; when the last CPU and GPU hold drops,
 //!   `ArrayBox.dropHold` returns the slab to `pool.release(pb)` with zero use-after-free.
 //! - Seamless `ActiveSession` (`beginSession`/`endSession`) override for arena/graph capture.
@@ -2706,7 +2706,7 @@ const ActiveStream = struct {
     }
 
     /// Wait ONLY on an already-committed GPU epoch (`target_epoch <= submitted_epoch`), without
-    /// ever flushing an open CB. Used by `SlabPool` memory backpressure.
+    /// ever flushing an open CB. Used by `MemPool` memory backpressure.
     fn waitForCommittedEpoch(self: *ActiveStream, target_epoch: u64) void {
         if (target_epoch == EPOCH_NONE) return;
         if (self.isEpochTerminal(target_epoch)) return;
@@ -2729,7 +2729,7 @@ fn streamFlushPolicy(dev: root.Device) root.FlushPolicy {
 
 const Runtime = struct {
     ctx: root.Context,
-    pool: *root.pool.SlabPool,
+    pool: *root.pool.MemPool,
     tiny_ring: ?*ConstRingCore = null,
     med_ring: ?*ConstRingCore = null,
     streams: [MAX_GPU_STREAMS]ActiveStream,
@@ -3293,7 +3293,7 @@ var g_lazy_mat_cond: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER;
 /// Optional active session on the current thread (set by `beginSession` / `endSession`,
 /// `NativeDirectSession`, or `NativeGraph`).
 /// When active, all `mlx_*` compute calls encode into `enc` (zero per-op CB flushes) and
-/// allocate outputs from `arena` when provided or from `SlabPool` when `arena == null`.
+/// allocate outputs from `arena` when provided or from `MemPool` when `arena == null`.
 pub const ActiveSession = struct {
     ctx: *root.Context,
     arena: ?*ext.Arena = null,
@@ -4228,7 +4228,7 @@ const Storage = union(enum) {
     empty: void,
     pooled_buf: struct {
         pb: root.pool.PooledBuf,
-        pool: *root.pool.SlabPool,
+        pool: *root.pool.MemPool,
     },
     tiny_const: struct {
         slot_idx: u16,
@@ -5508,7 +5508,7 @@ fn allocExactHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     // On macOS Metal, allocate exact loaded-weight buffers from anonymous Mach VM pages wrapped
     // with `newBufferWithBytesNoCopy` (`Buffer.allocVmExactWithHoldContext`, #1422) so unloading
     // a model returns 100% of physical RSS to macOS even after `MTLResidencySet` commitment,
-    // without altering `qs_buffer_alloc` / `SlabPool` for KV, scratch, or intermediates.
+    // without altering `qs_buffer_alloc` / `MemPool` for KV, scratch, or intermediates.
     if (comptime builtin.os.tag == .macos) {
         if (rt.ctx.dev.info.backend == .metal) {
             if (rt.ctx.dev.pageSize()) |page| {
@@ -5551,7 +5551,7 @@ fn allocExactHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
 /// GPU-filled static weight joins (`mlx_concatenate_axis` of loaded weights). Uses
 /// `acquireExactIdle` (`newBufferWithLength` on Metal) instead of `allocExactHostBox`'s anonymous
 /// `mmap` + `NoCopy`, so XNU charges GPU-written pages directly to `ri_phys_footprint` while
-/// keeping exact sizing (no SlabPool rounding) and immediate release on unload.
+/// keeping exact sizing (no MemPool rounding) and immediate release on unload.
 fn allocExactGpuBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     const lease = try RuntimeOwner.acquireOrInit();
     defer lease.release();
@@ -6824,7 +6824,7 @@ pub const NativeDirectSession = struct {
 /// Captures `mlx_*` and `mlx_fast_metal_kernel_apply` ops WITHOUT committing, schedules
 /// concurrent waves via `scheduleConcurrentGraphWithPatches()`, compacts scratch allocations via
 /// `compactGraphArena()` into an exact-sized resident `exec_arena`, and replays inside a
-/// SINGLE `MTLDispatchTypeConcurrent` encoder with fresh refcounted `SlabPool` output boxes
+/// SINGLE `MTLDispatchTypeConcurrent` encoder with fresh refcounted `MemPool` output boxes
 /// (zero `exec_arena` output aliasing across segments or rounds).
 /// Refcounted GPU resources owned by a finalized `NativeGraph` and retained by every
 /// command buffer that replays the graph. Freed in the last holder's drop (either
@@ -7187,7 +7187,7 @@ pub const NativeGraph = struct {
 
         // Direct output binding: convert eligible contiguous non-aliased `cap_raw` output
         // allocations into replay-time `.patch_tensor` slots (`in_count + k`) so the producing
-        // kernels write directly into freshly-allocated `SlabPool` output boxes (eliminating
+        // kernels write directly into freshly-allocated `MemPool` output boxes (eliminating
         // both the trailing barrier + `encodeTensorCopy` wave AND reserving 0 `exec_arena` bytes).
         self.out_direct_patch_ids.ensureTotalCapacity(self.allocator, self.out_specs.items.len) catch return ext.Error.OutOfMemory;
         for (0..self.out_specs.items.len) |_| self.out_direct_patch_ids.appendAssumeCapacity(null);
@@ -7444,7 +7444,7 @@ pub const NativeGraph = struct {
 
     /// Replays this `NativeGraph` directly into `ActiveStream`'s already-open concurrent
     /// `MTLComputeCommandEncoder` with ZERO command-buffer splits and direct output binding
-    /// into freshly-allocated refcounted `SlabPool` boxes (zero `encodeTensorCopy` wave for
+    /// into freshly-allocated refcounted `MemPool` boxes (zero `encodeTensorCopy` wave for
     /// direct-bound outputs). Tracks exact entry/exit RAW/WAW/WAR barriers via
     /// `WaveEngine` (including `exec_arena` so back-to-back replays of the same
     /// graph in one CB are strictly serialized across scratch).
@@ -7476,8 +7476,8 @@ pub const NativeGraph = struct {
         const early_mode: ext.ReplayGraph.BarrierMode = if (self.enable_concurrent) .scheduled else .every_cmd;
         try self.graph.checkLive(pts[0..self.in_count], early_mode, rt.ctx.dev.vt.kind);
 
-        // Allocate fresh refcounted SlabPool boxes outside `rt.stream.mu` so callers NEVER receive
-        // raw `exec_arena` pointers and `SlabPool` lock ordering stays strictly outside `stream.mu`.
+        // Allocate fresh refcounted MemPool boxes outside `rt.stream.mu` so callers NEVER receive
+        // raw `exec_arena` pointers and `MemPool` lock ordering stays strictly outside `stream.mu`.
         var stack_outs: [128]?*ArrayBox = @splat(null);
         var heap_outs: ?[]?*ArrayBox = null;
         defer if (heap_outs) |ho| self.allocator.free(ho);
@@ -7718,7 +7718,7 @@ pub const NativeGraph = struct {
         const early_mode: ext.ReplayGraph.BarrierMode = if (self.enable_concurrent) .scheduled else .none;
         try self.graph.checkLive(pts[0..self.in_count], early_mode, rt.ctx.dev.vt.kind);
 
-        // Allocate fresh refcounted SlabPool boxes for every non-pass-through output so callers
+        // Allocate fresh refcounted MemPool boxes for every non-pass-through output so callers
         // NEVER receive raw `exec_arena` pointers (eliminates cross-segment & cross-round aliasing).
         var stack_outs: [128]?*ArrayBox = @splat(null);
         var heap_outs: ?[]?*ArrayBox = null;
@@ -8559,7 +8559,7 @@ pub fn mlx_reset_peak_memory() callconv(.c) c_int {
 }
 
 /// Pre-allocate, page-fault, and register residency for the default balanced slab ladder
-/// (`64 KiB .. 64 MiB`) in the active `quicksilver.mlx` runtime's `SlabPool`.
+/// (`64 KiB .. 64 MiB`) in the active `quicksilver.mlx` runtime's `MemPool`.
 /// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
 pub fn prewarmPool(budget_bytes: usize) usize {
     if (budget_bytes == 0) return 0;
@@ -8607,7 +8607,7 @@ pub fn qsWideReserveStats(out: ?[*]usize, n: usize) callconv(.c) void {
 }
 
 /// Pre-allocate, page-fault, and register residency for custom `WarmSpec` slab classes in
-/// the active `quicksilver.mlx` runtime's `SlabPool`.
+/// the active `quicksilver.mlx` runtime's `MemPool`.
 /// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
 pub fn prewarmPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) usize {
     if (budget_bytes == 0 or specs.len == 0) return 0;
@@ -8616,9 +8616,9 @@ pub fn prewarmPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) 
     return lease.rt.pool.warmSpecs(specs, budget_bytes);
 }
 
-/// Top up each custom `WarmSpec` class in the active runtime's `SlabPool` ONLY by the deficit
+/// Top up each custom `WarmSpec` class in the active runtime's `MemPool` ONLY by the deficit
 /// above already-pooled slabs in that class, returning `{ bytes, slabs }` actually added.
-pub fn topUpPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) root.pool.SlabPool.WarmStats {
+pub fn topUpPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) root.pool.MemPool.WarmStats {
     if (budget_bytes == 0 or specs.len == 0) return .{};
     const lease = RuntimeOwner.acquireOrInit() catch return .{};
     defer lease.release();
@@ -8995,7 +8995,7 @@ pub fn mlx_array_new_data(
     }
 
     // Route medium/large host-data copies (>= 64 KiB, e.g. dense model weights, scales, tables)
-    // outside active capture/arena sessions to exact-sized unpooled buffers instead of `SlabPool`
+    // outside active capture/arena sessions to exact-sized unpooled buffers instead of `MemPool`
     // size classes to avoid 1.0x/1.5x slab rounding bloat and avoid polluting the inference slab
     // cache. Inside an active session (`tls_session != null`), stay on `allocHostBox` so arena
     // tensors and `capture_allocs` tracking remain intact.
@@ -15992,7 +15992,7 @@ fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits
 }
 
 /// Explicit page-exact GPU array allocation (`#1514`): allocates an uninitialized GPU array
-/// backed by `SlabPool.acquireExact(..., .idle)` (`UNPOOLED_CLASS`, `PooledBuf.exact = true`,
+/// backed by `MemPool.acquireExact(..., .idle)` (`UNPOOLED_CLASS`, `PooledBuf.exact = true`,
 /// 16 KiB page-rounded, full ledger admission + backpressure + residency, demand-bounded same-size
 /// reuse on release).
 /// Refuses calls inside an active `NativeDirectSession` / capture session (`UnsupportedOperation`).
@@ -36233,7 +36233,7 @@ pub const slice_a_test = struct {
         rt.destroyHeap();
     }
 
-    pub fn runtimePoolForTest(rt: *Runtime) *root.pool.SlabPool {
+    pub fn runtimePoolForTest(rt: *Runtime) *root.pool.MemPool {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         return rt.pool;
     }

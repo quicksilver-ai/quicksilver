@@ -2865,7 +2865,7 @@ test "gpu: #1514 qs_mlx_empty_exact allocates page-exact exact-marked GPU arrays
     defer _ = m.mlx_stream_free(s);
 
     // 16K + 256 tokens KV shape: [1, 8, 16640, 128] float16 = 34,078,720 bytes (32.5 MiB).
-    // Normal SlabPool rounds up to 48 MiB (+47.7%); qs_mlx_empty_exact stays page-exact (32.5 MiB).
+    // Normal MemPool rounds up to 48 MiB (+47.7%); qs_mlx_empty_exact stays page-exact (32.5 MiB).
     const shape = [_]c_int{ 1, 8, 16640, 128 };
     const logical_bytes: usize = 1 * 8 * 16640 * 128 * 2;
     const expected_exact: usize = std.mem.alignForward(usize, logical_bytes, 16 * 1024);
@@ -2937,6 +2937,6 @@ test "gpu: #1514 qs_mlx_empty_exact allocates page-exact exact-marked GPU arrays
     defer _ = m.mlx_array_free(cat_out);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&cat_out, cat_vec, 2, s));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cat_out));
-    // Must stay on SlabPool (`.pooled_buf`, non-zero backing capacity), NOT Mach VM weight path.
+    // Must stay on MemPool (`.pooled_buf`, non-zero backing capacity), NOT Mach VM weight path.
     try std.testing.expect(m.arrayBackingCapacityForTest(cat_out) >= 256 * 1024);
 }

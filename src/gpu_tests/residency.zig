@@ -23,7 +23,7 @@ fn expectResidencyContains(dev_raw: *anyopaque, queue_raw: *anyopaque, buf_raw: 
     }
 }
 
-fn verifyWarmedClasses(pool: *qs.SlabPool, classes: []const usize) !void {
+fn verifyWarmedClasses(pool: *qs.MemPool, classes: []const usize) !void {
     var held: [16]qs.PooledBuf = undefined;
     std.debug.assert(classes.len <= held.len);
     var held_n: usize = 0;
@@ -45,10 +45,10 @@ fn verifyWarmedClasses(pool: *qs.SlabPool, classes: []const usize) !void {
     }
 }
 
-test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_pool hits" {
+test "gpu: MemPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_pool hits" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
     // budget == 0 is a strict no-op.
@@ -78,10 +78,10 @@ test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_
     try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
 }
 
-test "gpu: #962 SlabPool warmBufferPool helper releases acquired buffer on assertion error" {
+test "gpu: #962 MemPool warmBufferPool helper releases acquired buffer on assertion error" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
     const budget: usize = 16 * 1024 * 1024;
@@ -105,13 +105,13 @@ test "gpu: #962 SlabPool warmBufferPool helper releases acquired buffer on asser
     try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
 }
 
-test "gpu: SlabPool custom warmSpecs respects counts, budget, and cache limit" {
+test "gpu: MemPool custom warmSpecs respects counts, budget, and cache limit" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
-    const specs = [_]qs.SlabPool.WarmSpec{
+    const specs = [_]qs.MemPool.WarmSpec{
         .{ .bytes = 256 * 1024, .count = 3 },
         .{ .bytes = 2 * 1024 * 1024, .count = 2 },
         .{ .bytes = 0, .count = 2 }, // ignored
@@ -148,10 +148,10 @@ test "gpu: SlabPool custom warmSpecs respects counts, budget, and cache limit" {
     try std.testing.expect(b1.from_pool);
 
     // Verify `max_pool_bytes` cap is strictly respected even when `budget_bytes` is larger.
-    var capped = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    var capped = try qs.MemPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer capped.deinit();
     _ = capped.setCacheLimit(3 * 1024 * 1024);
-    const cap_specs = [_]qs.SlabPool.WarmSpec{
+    const cap_specs = [_]qs.MemPool.WarmSpec{
         .{ .bytes = 1 * 1024 * 1024, .count = 5 },
     };
     const cap_warmed = capped.warmSpecs(&cap_specs, 8 * 1024 * 1024);
@@ -188,11 +188,11 @@ test "gpu: mlx prewarmPool, prewarmPoolSpecs, and qs_mlx_prewarm_pool C-ABI entr
     try std.testing.expectEqual(cache_after_c + spec_warmed, cache_after_spec);
 }
 
-test "gpu: Wave 20 SlabPool purge-on-evict, hold-based backpressure, and residency commit" {
+test "gpu: Wave 20 MemPool purge-on-evict, hold-based backpressure, and residency commit" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
     const MiB: usize = 1024 * 1024;
@@ -218,7 +218,7 @@ test "gpu: Wave 20 SlabPool purge-on-evict, hold-based backpressure, and residen
 
     const BackpressureSim = struct {
         extern "c" fn usleep(usec: c_uint) c_int;
-        pool: *qs.SlabPool,
+        pool: *qs.MemPool,
         hc: *qs.HoldContext,
         active: *std.atomic.Value(usize),
         slab: qs.PooledBuf,
@@ -264,7 +264,7 @@ test "gpu: Wave 20 SlabPool purge-on-evict, hold-based backpressure, and residen
     try std.testing.expectEqual(s_held.buf.raw, s4.buf.raw);
 
     // Verify `topUpSpecs` sums colliding same-class specs minus initial existing slabs.
-    var topup = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    var topup = try qs.MemPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer topup.deinit();
     _ = topup.warmSpecs(&.{.{ .bytes = 1 * MiB, .count = 1 }}, 8 * MiB);
     // Both 900 KiB and 1 MiB round to the 1 MiB class; total target = 2 + 3 = 5, existing = 1 -> need 4.
@@ -298,7 +298,7 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
 
     // 1. Huge-first eviction: an older 1 MiB small slab MUST survive when a newer 64 MiB huge
     //    slab is evicted to satisfy a 32 MiB cache limit.
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
     _ = pool.setCacheLimit(96 * MiB);
 
@@ -757,7 +757,7 @@ test "gpu: residency rev3.0 T0 (V10): MemPool Metal slabs are hazard-tracked and
     var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
     defer ctx.deinit();
 
-    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    var pool = try qs.pool.MemPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
     const pb = try pool.acquireForGpu(16 * 1024);
@@ -1774,11 +1774,11 @@ test "gpu: qs_buffer_contents drains ARC autorelease on non-Cocoa worker threads
     try std.testing.expectEqual(@as(usize, 1), w.after_copies);
 }
 
-test "gpu: SlabPool registers > 768 MiB buffer in MTLResidencySet" {
+test "gpu: MemPool registers > 768 MiB buffer in MTLResidencySet" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
     // Fails on main if the old 768 MiB `RESIDENCY_MAX_BYTES` cap is restored: a 1 GiB pool slab
@@ -2269,7 +2269,7 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
                     var tmp = m.mlx_array_new();
                     try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&tmp, &sh2, 1, .float32, gs));
                     try std.testing.expect(tmp.ctx != null);
-                    _ = m.mlx_array_free(tmp); // sits idle & resident in SlabPool
+                    _ = m.mlx_array_free(tmp); // sits idle & resident in MemPool
                 }
                 const tight_budget = m.runtimeResidentBytesForTest();
                 try std.testing.expect(tight_budget >= 2 * w_bytes);
@@ -3212,7 +3212,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     try std.testing.expectEqual(big1[part_n - 1], bsp[2 * part_n - 1]);
 
     // 3c. Static weight fusion via `mlx_concatenate_axis`: two 135 KiB exact/unpooled arrays
-    // concatenate into an exact 270 KiB buffer (not rounded up to the 384 KiB SlabPool class).
+    // concatenate into an exact 270 KiB buffer (not rounded up to the 384 KiB MemPool class).
     const w_part_bytes: usize = 135 * 1024;
     const w0_host = try std.testing.allocator.alloc(u8, w_part_bytes);
     defer std.testing.allocator.free(w0_host);
@@ -3235,7 +3235,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(wcat));
     var active_after: usize = 0;
     _ = m.mlx_get_active_memory(&active_after);
-    // Exact unpooled allocation adds 270 KiB (276,480 B), strictly below the 384 KiB SlabPool class.
+    // Exact unpooled allocation adds 270 KiB (276,480 B), strictly below the 384 KiB MemPool class.
     try std.testing.expectEqual(@as(usize, 2 * w_part_bytes), active_after - active_before);
     const cp = m.mlx_array_data_uint8(wcat).?;
     try std.testing.expectEqual(@as(u8, 0x11), cp[0]);
@@ -3269,7 +3269,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
         rec_enc.end();
     }
     // (ii) Pooled GPU-op inputs (2x 50 KiB -> 100 KiB >= 64 KiB) must NOT take the exact path;
-    // their concat output must allocate from the 128 KiB SlabPool class, not exact 100 KiB.
+    // their concat output must allocate from the 128 KiB MemPool class, not exact 100 KiB.
     {
         const psh = [_]c_int{ 50, 1024 }; // 50 KiB uint8 -> 64 KiB pooled class
         var p0 = m.mlx_array_new();
@@ -3290,7 +3290,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(pcat));
         var p_act_after: usize = 0;
         _ = m.mlx_get_active_memory(&p_act_after);
-        // 100 KiB rounds up to the 128 KiB SlabPool class (strictly != exact 100 KiB).
+        // 100 KiB rounds up to the 128 KiB MemPool class (strictly != exact 100 KiB).
         try std.testing.expectEqual(@as(usize, 128 * 1024), p_act_after - p_act_before);
     }
     // (iii) Mixed exact + `.tiny_const` input (135 KiB + 16 B -> 138,256 B) must NOT take the
@@ -4023,7 +4023,7 @@ test "gpu: #1515 exact-weight mlx_concatenate_axis charges ri_phys_footprint and
     try std.testing.expectEqual(@as(u8, 0x44), cp[part_bytes]);
     try std.testing.expectEqual(@as(u8, 0x44), cp[total_bytes - 1]);
 
-    // Unload / free `wcat` + clear_cache (matching oMLX unload): must bypass SlabPool cache,
+    // Unload / free `wcat` + clear_cache (matching oMLX unload): must bypass MemPool cache,
     // commit pending `MTLResidencySet` removals, and return physical pages to macOS.
     _ = m.mlx_array_free(wcat);
     freed = true;
@@ -4156,7 +4156,7 @@ test "gpu: #1515 evictResident commits residency on free without clear_cache (un
     defer _ = m.mlx_array_free(one_u8_typed);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&one_u8_typed, one_u8, .uint8, gs));
 
-    // Part 2: Free pooled 128 MiB buffer (cached in SlabPool), then evict via set_cache_limit(0) ONLY.
+    // Part 2: Free pooled 128 MiB buffer (cached in MemPool), then evict via set_cache_limit(0) ONLY.
     {
         const phys_before = try Rusage.readPhysFootprintBytes();
         var filled = m.mlx_array_new();

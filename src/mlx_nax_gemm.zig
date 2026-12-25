@@ -814,7 +814,7 @@ fn dispatchBf16GemmMlxNaxFused(
 /// - When `transpose_b == false` (NN): `x` is `[..., M, K]`, `w` is `[K, N]`, `y` is `[..., M, N]`.
 /// - When `transpose_b == true`  (NT): `x` is `[..., M, K]`, `w` is `[N, K]`, `y` is `[..., M, N]`.
 /// - When `selectKind(M, N, K, transpose_b) == .splitk`, `scratch_opt` MUST be a `.float32` tensor
-///   with at least `splitKScratchElems(M, N, K)` elements (`SlabPool` allocation); otherwise ignored.
+///   with at least `splitKScratchElems(M, N, K)` elements (`MemPool` allocation); otherwise ignored.
 pub fn bf16GemmMlxNax(
     dev: Device,
     cache: *PipelineCache,

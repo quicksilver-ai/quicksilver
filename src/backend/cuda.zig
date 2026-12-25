@@ -266,7 +266,7 @@ fn compile(p: H, lang: hal.KernelLanguage, source: []const u8, name: [:0]const u
     return loadPtxModule(d, @ptrCast(ptx.ptr), name);
 }
 
-// CPU-observable timeline for SlabPool. A single producer stream owns each
+// CPU-observable timeline for MemPool. A single producer stream owns each
 // timeline; completing a later value must never retire another stream's work.
 const Timeline = struct {
     refs: Ref = .init(1),

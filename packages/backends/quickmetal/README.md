@@ -66,6 +66,6 @@ Do not install `github:quicksilver-ai/quicksilver//packages/backends/quickmetal`
 
 | Command | GPU | What it checks |
 | --- | --- | --- |
-| `zig build metal-plugin-gpu-test` | Yes | Builds `libquickmetal.dylib`, loads it through `QUICKSILVER_BACKEND_PATH`, and runs residency, `SlabPool`, concurrent encoders, batch replay and error reporting through the plugin vtable. |
+| `zig build metal-plugin-gpu-test` | Yes | Builds `libquickmetal.dylib`, loads it through `QUICKSILVER_BACKEND_PATH`, and runs residency, `MemPool`, concurrent encoders, batch replay and error reporting through the plugin vtable. |
 | `zig build metal-plugin-abi-guard` | No | Builds `zig-out/bin/metal-plugin-abi-guard`. Run it as `metal-plugin-abi-guard <plugin-path>`. The tool loads a built plugin into the current host with no GPU calls. `--expect-abi-mismatch` passes only when the host refuses the plugin with `PluginAbiMismatch`. |
 | `scripts/ci/run-test scripts/test-qpk-metal.sh` | No | Needs a built `qpk`. Checks that `backend:metal` resolves to the checkout `HEAD`, installs and builds the plugin offline, loads it with the ABI guard, checks that a legacy ABI-2 plugin is refused without calling its init symbol, and removes it. Without the pinned Metal toolchain it skips the build, except in the macOS CI job. |

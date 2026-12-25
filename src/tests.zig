@@ -1706,7 +1706,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     try std.testing.expectError(qs.Error.InvalidEnvValue, hal.rdna4_hsa.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
 }
 
-test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Context residency, release, and arch op" {
+test "PG-V2a T5 (#531): headless recording vtable observes every MemPool and Context residency, release, and arch op" {
     const hal = qs.backend;
 
     const DEV_RAW: *anyopaque = @ptrFromInt(0x1000);
@@ -1961,9 +1961,9 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expectEqual(@as(usize, 2), Rec.res_rem_calls);
     try std.testing.expectEqual(@as(usize, 2), Rec.res_commit_calls);
 
-    // 2. MemPool (`SlabPool`) warmSpecs, acquire, evictToLimitLocked, clearCache, immediate
+    // 2. `MemPool` warmSpecs, acquire, evictToLimitLocked, clearCache, immediate
     //    release when cache_limit == 0, and deinit (owner-teardown eviction + release).
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, ctx.holdContext());
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, dev, queue, ctx.holdContext());
     const warm_specs = [_]qs.WarmSpec{.{ .bytes = 4096, .count = 2 }};
     const warmed = pool.warmSpecs(&warm_specs, 64 * 1024);
     try std.testing.expectEqual(@as(usize, 2 * 4096), warmed);
@@ -2015,7 +2015,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expect(Rec.handles_ok);
 
     // 3. Null-slot vtable (with `.metal` kind): all optional capabilities report false/empty and
-    //    Context + SlabPool run cleanly with zero residency/arch callbacks.
+    //    Context + MemPool run cleanly with zero residency/arch callbacks.
     Rec.reset();
     const null_dev: qs.Device = .{
         .vt = &Rec.null_vt,
@@ -2042,7 +2042,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     null_ctx.invalidateExternalRange(backing.ptr, backing.len);
     try std.testing.expectEqual(@as(usize, 0), null_ctx.wraps.count());
 
-    var null_pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, null_dev, null_queue, null_ctx.holdContext());
+    var null_pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, null_dev, null_queue, null_ctx.holdContext());
     const null_pb = try null_pool.acquire(4096);
     null_pool.release(null_pb);
     null_pool.clearCache();
@@ -2054,7 +2054,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
 
     // 4. Every partial residency vtable (missing add, missing remove, or missing commit) must
     //    report `supportsResidency() == false` and execute ZERO residency callbacks across
-    //    Stream/Context wrappers, `Context.invalidateExternalRange`, and `SlabPool`.
+    //    Stream/Context wrappers, `Context.invalidateExternalRange`, and `MemPool`.
     const partial_vts = [_]hal.VTable{
         blk: {
             var v = Rec.vt;
@@ -2098,7 +2098,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         p_ctx.invalidateExternalRange(backing.ptr, backing.len);
         try std.testing.expectEqual(@as(usize, 0), p_ctx.wraps.count());
 
-        var p_pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, p_dev, p_queue, p_ctx.holdContext());
+        var p_pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, p_dev, p_queue, p_ctx.holdContext());
         const p_pb = try p_pool.acquire(4096);
         p_pool.release(p_pb);
         p_pool.clearCache();
@@ -2752,7 +2752,7 @@ test "Tensor.tryReshapeView zero-copy strided views and copy fallbacks" {
 test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, strict grammar, chip-independent CUDA formula, sticky error" {
     try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), @as(usize, @intCast(qs.qsenv.defaultValue(.warm_pool_mb))) * 1024 * 1024);
     try std.testing.expectEqual(@as(usize, 16 * 1024), qs.pool.WARM_PAGE_STRIDE);
-    try std.testing.expectEqual(qs.pool.WarmSpec, qs.SlabPool.WarmSpec);
+    try std.testing.expectEqual(qs.pool.WarmSpec, qs.MemPool.WarmSpec);
     try std.testing.expectEqual(qs.pool.WarmSpec, qs.WarmSpec);
 
     const CountingEnv = struct {
@@ -10966,7 +10966,7 @@ test "pool: setSlcBudget stores static chip SLC budget without quickdevice impor
     const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null, &slc_led);
     defer hc.destroy();
 
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
     defer pool.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), pool.slcBudget());
@@ -11065,7 +11065,7 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
     const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null, &opt0_led);
     defer hc.destroy();
 
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
     defer pool.deinit();
 
     var active_bytes = std.atomic.Value(usize).init(0);
@@ -11136,7 +11136,7 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
 
     const Releaser = struct {
         fn run(ctx_hc: *qs.HoldContext, act: *std.atomic.Value(usize), wait_refs: u32) void {
-            // Deterministically wait until `SlabPool.acquireImpl` has snapshotted `dropEpoch()`
+            // Deterministically wait until `MemPool.acquireImpl` has snapshotted `dropEpoch()`
             // and retained `ctx_hc` (`refs == wait_refs + 1`) before calling `waitForDropAfter`.
             while (ctx_hc.refCountForTest() <= wait_refs) {
                 std.Thread.yield() catch std.atomic.spinLoopHint();
@@ -11275,7 +11275,7 @@ test "pool: timeline acquireForGpuTimeline prefers open_holds == 0; without one,
     defer hc.destroy();
 
     for ([_]usize{ qs.pool.TIMELINE_FRESH_MAX_BYTES, 96 * 1024 }) |SLAB| {
-        var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+        var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
         defer pool.deinit();
 
         const small = SLAB <= qs.pool.TIMELINE_FRESH_MAX_BYTES;
@@ -11346,7 +11346,7 @@ test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLoc
         try std.testing.expectEqual(@as(u64, 96 * 1024 * 1024), qs.backend.defaultResolvedSlcExclusiveBytes());
     }
 
-    // 2. `SlabPool` initializes `slc_exclusive_bytes` from `DeviceInfo` (zero quickdevice import
+    // 2. `MemPool` initializes `slc_exclusive_bytes` from `DeviceInfo` (zero quickdevice import
     //    in `src/pool.zig`) and `evictToLimitLocked` evicts `>= slc_exclusive_bytes` slabs BEFORE
     //    older `< slc_exclusive_bytes` hot slabs.
     const FakeSlcEvict = struct {
@@ -11426,7 +11426,7 @@ test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLoc
     const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null, &slc_evict_led);
     defer hc.destroy();
 
-    var pool = try qs.SlabPool.initWithHoldContext(allocator, dev, queue, hc);
+    var pool = try qs.MemPool.initWithHoldContext(allocator, dev, queue, hc);
     defer pool.deinit();
     try std.testing.expectEqual(SLC_BUDGET, pool.slcBudget());
 
@@ -11451,7 +11451,7 @@ test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLoc
     pool.release(re_hot);
 }
 
-test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memory_limit trim, and teardown zero" {
+test "residency #554: HoldContext residency budget, MemPool idle unwiring, memory_limit trim, and teardown zero" {
     const FakeRes = struct {
         var dev_raw: u8 = 0;
         var queue_raw: u8 = 0;
@@ -11543,7 +11543,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     _ = try res_led.setWiredLimit(2 * SLAB); // 128 KiB wired limit
     hc.syncWiredToLedger();
 
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
     var active_bytes = std.atomic.Value(usize).init(0);
     var memory_limit = std.atomic.Value(usize).init(16 * 1024 * 1024);
     pool.setBackpressure(&active_bytes, &memory_limit, null, null);
@@ -18992,7 +18992,7 @@ test "mlx: #1457 single-array collapse_contiguous_dims, large binary vv2/vs2/sv2
     }
 }
 
-test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residency, backpressure, wide bypass, and first-free release" {
+test "#1514 MemPool.acquireExact: page-exact sizing, exact mark, ledger/residency, backpressure, wide bypass, and first-free release" {
     const FakeExact = struct {
         var dev_raw: u8 = 0;
         var queue_raw: u8 = 0;
@@ -19137,7 +19137,7 @@ test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residen
     const hc = try qs.HoldContext.createForQueue(queue.raw, FakeExact.resAdd, FakeExact.resRemove, FakeExact.resCommit, &facts.ledger);
     defer hc.destroy();
 
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
     defer pool.deinit();
 
     var active_bytes = std.atomic.Value(usize).init(0);
@@ -19249,7 +19249,7 @@ test "#1514 SlabPool.acquireExact: page-exact sizing, exact mark, ledger/residen
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().reserved);
 }
 
-test "#1514 SlabPool exact reuse: growing 36-layer cache keeps 0 bytes, repeated & 8x16K sizes reuse, stale/excess expire, pressure & holds safe" {
+test "#1514 MemPool exact reuse: growing 36-layer cache keeps 0 bytes, repeated & 8x16K sizes reuse, stale/excess expire, pressure & holds safe" {
     const FakeReuse = struct {
         var dev_raw: u8 = 0;
         var queue_raw: u8 = 0;
@@ -19350,7 +19350,7 @@ test "#1514 SlabPool exact reuse: growing 36-layer cache keeps 0 bytes, repeated
     const hc = try qs.HoldContext.createForQueue(queue.raw, FakeReuse.resAdd, FakeReuse.resRemove, FakeReuse.resCommit, &facts.ledger);
     defer hc.destroy();
 
-    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    var pool = try qs.MemPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
     defer pool.deinit();
 
     const NUM_LAYERS: usize = 36;
@@ -19596,7 +19596,7 @@ test "#1514 SlabPool exact reuse: growing 36-layer cache keeps 0 bytes, repeated
     try std.testing.expectEqual(frees_before_hold_clear + 3, FakeReuse.free_count.load(.acquire));
 
     // 8. Heap-core teardown path (`deinitReportingWideFreed`) drains exact_idle cleanly.
-    const heap_pool = try qs.SlabPool.createHeapForTest(std.testing.allocator, dev, queue, hc);
+    const heap_pool = try qs.MemPool.createHeapForTest(std.testing.allocator, dev, queue, hc);
     const hp1 = try heap_pool.acquireExact(hold_sz, .idle);
     heap_pool.release(hp1);
     const hp2 = try heap_pool.acquireExact(hold_sz, .idle);

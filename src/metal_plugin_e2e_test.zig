@@ -5,7 +5,7 @@
 //! Proves all #531 invariants across image boundaries:
 //! 1. `Device.initBackend(.metal)` discovers and binds the dynamic Metal plugin (not built-in).
 //! 2. `Device.archName`, `Stream` residency (`makeBufferResident`/`evictBufferResident`/`commitResidency`),
-//!    `SlabPool` warm/acquire/release/purge, and `Context` run strictly through the plugin vtable.
+//!    `MemPool` warm/acquire/release/purge, and `Context` run strictly through the plugin vtable.
 //! 3. Concurrent compute encoders (`cmd_begin_compute_concurrent`) and baked `ReplayGraph` batch
 //!    replays (`enc_replay_batch` / `enc_set_buffers`) execute through the plugin vtable.
 //! 4. `Device.lastError()` surfaces errors originating inside the plugin image (`P001` closed).
@@ -15,7 +15,7 @@ const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const test_operands = @import("qs_test_operands");
 
-test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent encoder, ReplayGraph batch replay, SlabPool, and plugin lastError" {
+test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent encoder, ReplayGraph batch replay, MemPool, and plugin lastError" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
 
     const reg = qs.BackendRegistry;
@@ -35,7 +35,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     const arch = ctx.deviceArchName(&arch_buf);
     try std.testing.expect(arch.len > 0);
 
-    // 3. SlabPool + Context residency & purge through the plugin vtable.
+    // 3. MemPool + Context residency & purge through the plugin vtable.
     const pool = try ctx.createPool(std.testing.allocator);
     defer pool.deinit();
     const warm_specs = [_]qs.WarmSpec{.{ .bytes = 4096, .count = 2 }};
