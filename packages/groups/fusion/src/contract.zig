@@ -126,6 +126,10 @@ pub const MetalAttrProfile = enum {
     minimal,
     /// Minimal + hardware flat threadgroup index (`QS_METAL_MIN_TIDX_ATTRS`: tgid3, tflat, lane, sgi).
     minimal_tidx,
+    /// 1D global grid position only (`QS_METAL_GRID1_ATTRS`: `uint qs_gid1 [[thread_position_in_grid]]`).
+    grid_1d,
+    /// 3D global grid position only (`QS_METAL_GRID3_ATTRS`: `uint3 qs_gid3 [[thread_position_in_grid]]`).
+    grid_3d,
 };
 
 /// Closed element-type vocabulary for `MapCore.smem_decls` typed threadgroup/shared arrays.
@@ -263,6 +267,7 @@ pub const NodeRole = enum(u8) {
     row_select_epilogue = 19,
     bounded_topk = 20,
     int8_attn_quant = 21,
+    index_map = 22,
 
     pub fn fromInt(v: u8) ParseError!NodeRole {
         return std.enums.fromInt(NodeRole, v) orelse ParseError.UnknownEnumValue;
@@ -347,6 +352,10 @@ pub const SlotKind = enum(u8) {
     prologue_chain = 7,
     epilogue_chain = 8,
     root_core = 9,
+    src_index = 10,
+    dst_index = 11,
+    lhs_index = 12,
+    rhs_index = 13,
 
     pub fn fromInt(v: u8) ParseError!SlotKind {
         return std.enums.fromInt(SlotKind, v) orelse ParseError.UnknownEnumValue;
@@ -354,7 +363,7 @@ pub const SlotKind = enum(u8) {
 
     pub fn phase(self: SlotKind) SlotPhase {
         return switch (self) {
-            .act, .act_prepass, .weight, .k_fold, .map_in, .prologue_chain, .root_core => .pre_core,
+            .act, .act_prepass, .weight, .k_fold, .map_in, .prologue_chain, .root_core, .src_index, .dst_index, .lhs_index, .rhs_index => .pre_core,
             .store, .rope_epilogue, .epilogue_chain => .post_core,
         };
     }
@@ -371,21 +380,91 @@ pub const Granularity = enum(u8) {
     }
 };
 
-/// Element/storage value type composed strictly from single-owner `DType` and `QuantFormat`.
+/// Fixed-lane register vector type for KGDAG vector loader/store hooks (zero defaults).
+/// Restricted to the exact lane widths used by live kernels (`lanes` in `{4, 8, 16}`).
+pub const VecType = struct {
+    elem: DType,
+    lanes: u8,
+
+    pub fn eql(a: VecType, b: VecType) bool {
+        return a.elem == b.elem and a.lanes == b.lanes;
+    }
+
+    pub fn isValid(self: VecType) bool {
+        return switch (self.elem) {
+            .bfloat16 => self.lanes == 4 or self.lanes == 8,
+            .float32, .uint32 => self.lanes == 4,
+            .uint8 => self.lanes == 16,
+            else => false,
+        };
+    }
+
+    pub fn byteWidth(self: VecType) u32 {
+        return @as(u32, self.lanes) * @as(u32, @intCast(self.elem.byteSize()));
+    }
+
+    pub fn cppTypeName(self: VecType) []const u8 {
+        return switch (self.elem) {
+            .bfloat16 => switch (self.lanes) {
+                4 => "qs_bf16x4",
+                8 => "qs_bf16x8",
+                else => unreachable,
+            },
+            .float32 => switch (self.lanes) {
+                4 => "qs_f32x4",
+                else => unreachable,
+            },
+            .uint32 => switch (self.lanes) {
+                4 => "qs_u32x4",
+                else => unreachable,
+            },
+            .uint8 => switch (self.lanes) {
+                16 => "qs_u8x16",
+                else => unreachable,
+            },
+            else => unreachable,
+        };
+    }
+};
+
+/// Element/storage/vector value type composed strictly from single-owner `DType` and `QuantFormat`.
 pub const ValueType = union(enum) {
     dtype: DType,
     quant: QuantFormat,
+    vec: VecType,
+
+    pub fn isValid(self: ValueType) bool {
+        return switch (self) {
+            .dtype, .quant => true,
+            .vec => |v| v.isValid(),
+        };
+    }
 
     pub fn eql(a: ValueType, b: ValueType) bool {
         return switch (a) {
             .dtype => |da| switch (b) {
                 .dtype => |db| da == db,
-                .quant => false,
+                .quant, .vec => false,
             },
             .quant => |qa| switch (b) {
                 .quant => |qb| qa == qb,
-                .dtype => false,
+                .dtype, .vec => false,
             },
+            .vec => |va| switch (b) {
+                .vec => |vb| va.eql(vb),
+                .dtype, .quant => false,
+            },
+        };
+    }
+
+    /// True iff a writable/readable device buffer of element type `buf_vt` is compatible with
+    /// this register/logical value type. For `.vec`, accepts scalar buffers of `vec.elem` or
+    /// packed 32-bit `uint32` buffers when the vector width is a multiple of 4 bytes.
+    pub fn matchesBufferType(self: ValueType, buf_vt: ValueType) bool {
+        return switch (self) {
+            .dtype, .quant => buf_vt.eql(self),
+            .vec => |v| v.isValid() and (buf_vt.eql(.{ .dtype = v.elem }) or
+                ((v.byteWidth() % 4) == 0 and buf_vt.eql(.{ .dtype = .uint32 }))),
         };
     }
 
@@ -436,6 +515,7 @@ pub const ValueType = union(enum) {
                 .nf4_g64,
                 => "qs_u8",
             },
+            .vec => |v| v.cppTypeName(),
         };
     }
 };
@@ -458,6 +538,7 @@ pub const ValueTypeSet = struct {
                 }
                 break :blk false;
             },
+            .vec => |v| v.isValid() and self.contains(.{ .dtype = v.elem }),
         };
     }
 };
@@ -876,4 +957,33 @@ test "contract: C++ identifier validator refuses keywords, qs_kernel.h prefixes,
     try std.testing.expect(!isValidCppIdent("RmsScalePrologue__CheckSig"));
     try std.testing.expect(!isValidCppIdent("__reserved"));
     try std.testing.expect(!isValidCppIdent("x\", \"); int injected; //"));
+}
+
+test "contract: ValueType.vec accepts only live lane widths and checks buffer compatibility" {
+    const valid = [_]struct { vt: ValueType, cpp: []const u8, elem: DType }{
+        .{ .vt = .{ .vec = .{ .elem = .bfloat16, .lanes = 4 } }, .cpp = "qs_bf16x4", .elem = .bfloat16 },
+        .{ .vt = .{ .vec = .{ .elem = .bfloat16, .lanes = 8 } }, .cpp = "qs_bf16x8", .elem = .bfloat16 },
+        .{ .vt = .{ .vec = .{ .elem = .float32, .lanes = 4 } }, .cpp = "qs_f32x4", .elem = .float32 },
+        .{ .vt = .{ .vec = .{ .elem = .uint32, .lanes = 4 } }, .cpp = "qs_u32x4", .elem = .uint32 },
+        .{ .vt = .{ .vec = .{ .elem = .uint8, .lanes = 16 } }, .cpp = "qs_u8x16", .elem = .uint8 },
+    };
+    for (valid) |tc| {
+        try std.testing.expect(tc.vt.isValid());
+        try std.testing.expectEqualStrings(tc.cpp, tc.vt.cppTypeName());
+        try std.testing.expect(tc.vt.matchesBufferType(.{ .dtype = tc.elem }));
+        try std.testing.expect(tc.vt.matchesBufferType(.{ .dtype = .uint32 }));
+        try std.testing.expect(!tc.vt.matchesBufferType(.{ .dtype = .int64 }));
+    }
+
+    const invalid = [_]ValueType{
+        .{ .vec = .{ .elem = .bfloat16, .lanes = 2 } },
+        .{ .vec = .{ .elem = .bfloat16, .lanes = 16 } },
+        .{ .vec = .{ .elem = .float32, .lanes = 8 } },
+        .{ .vec = .{ .elem = .int8, .lanes = 16 } },
+        .{ .vec = .{ .elem = .uint8, .lanes = 4 } },
+    };
+    for (invalid) |bad| {
+        try std.testing.expect(!bad.isValid());
+        try std.testing.expect(!bad.matchesBufferType(.{ .dtype = .uint32 }));
+    }
 }

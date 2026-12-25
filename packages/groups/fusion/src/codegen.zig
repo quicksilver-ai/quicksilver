@@ -157,7 +157,14 @@ const CheckSigVisitor = struct {
         const tp = self.pair_stack[info.depth];
         try self.w.print("// Node: {s} (granularity=.{s})\n", .{ info.node.id, @tagName(nc.granularity) });
         try self.w.print("template <typename Qs__HookT>\nstruct {s}__CheckSig {{\n", .{nc.cpp_symbol});
-        if (nc.in_arity == 0) {
+        const is_multi_tee = (nc.role == .tee_store and nc.granularity == .element and nc.type_pairs.len > 1);
+        if (is_multi_tee) {
+            try self.w.writeAll("    typedef void (*qs__expected_fn_t)(");
+            for (nc.type_pairs) |mtp| {
+                try self.w.print("{s}, ", .{mtp.in.cppTypeName()});
+            }
+            try self.w.print("const ::qs_hooks::{s}__Ctx&);\n", .{nc.cpp_symbol});
+        } else if (nc.in_arity == 0) {
             try self.w.print("    typedef {s} (*qs__expected_fn_t)(const ::qs_hooks::{s}__Ctx&);\n", .{
                 tp.out.cppTypeName(),
                 nc.cpp_symbol,
@@ -297,7 +304,8 @@ const BindingExprVisitor = struct {
         try self.w.writeAll("::QsIdentityHook");
     }
 
-    pub fn onChainOpen(self: *BindingExprVisitor, _: tree.WalkNodeInfo) anyerror!void {
+    pub fn onChainOpen(self: *BindingExprVisitor, info: tree.WalkNodeInfo) anyerror!void {
+        if (info.slot_kind == .epilogue_chain) try self.w.writeAll(", ");
         try self.w.writeAll("::QsChain<");
     }
 
@@ -311,7 +319,8 @@ const BindingExprVisitor = struct {
     }
 
     pub fn onNodeInOrder(self: *BindingExprVisitor, info: tree.WalkNodeInfo) anyerror!void {
-        if (info.slot_kind == .epilogue_chain) try self.w.writeAll(", ");
+        const is_chain = info.has_prologue or info.has_epilogue;
+        if (!is_chain and info.slot_kind == .epilogue_chain) try self.w.writeAll(", ");
         try self.w.print("::qs_hooks::{s}", .{info.node.contract.cpp_symbol});
     }
 
@@ -459,11 +468,49 @@ const EvalSlotVisitor = struct {
         );
     }
 
+    fn emitCtxPopulate(w: *std.Io.Writer, nc: c.NodeContract, comptime ctx_name: []const u8) anyerror!void {
+        try w.print("        ::qs_hooks::{s}__Ctx {s};\n", .{ nc.cpp_symbol, ctx_name });
+        var any_field = false;
+        const ctx_fields = .{
+            .{ nc.needs_context.row_idx, "row_idx" },
+            .{ nc.needs_context.col_idx, "col_idx" },
+            .{ nc.needs_context.k_idx, "k_idx" },
+            .{ nc.needs_context.batch_idx, "batch_idx" },
+            .{ nc.needs_context.group_idx, "group_idx" },
+            .{ nc.needs_context.lane_idx, "lane_idx" },
+            .{ nc.needs_context.warp_idx, "warp_idx" },
+            .{ nc.needs_context.row_len, "row_len" },
+            .{ nc.needs_context.head_idx, "head_idx" },
+        };
+        inline for (ctx_fields) |cf| {
+            if (cf[0]) {
+                try w.print("        {s}.{s} = qs__c.{s};\n", .{ ctx_name, cf[1], cf[1] });
+                any_field = true;
+            }
+        }
+        for (nc.operands) |op| {
+            switch (op.spec) {
+                .none => {},
+                .buffer_ro, .buffer_rw, .buffer_wo => {
+                    try w.print("        {s}.qs__op_{s} = qs__b.qs__op_{s};\n", .{ ctx_name, op.name, op.name });
+                    any_field = true;
+                },
+                .scalar_u32, .scalar_i32, .scalar_f32 => {
+                    try w.print("        {s}.qs__op_{s} = qs__p.qs__op_{s};\n", .{ ctx_name, op.name, op.name });
+                    any_field = true;
+                },
+            }
+        }
+        if (!any_field) {
+            try w.print("        {s}.qs__empty = 0u;\n", .{ctx_name});
+        }
+    }
+
     pub fn onSlotEnd(
         self: *EvalSlotVisitor,
         comptime field_name: []const u8,
         _: usize,
-        comptime _: c.SlotKind,
+        comptime slot_kind: c.SlotKind,
         _: c.SlotContract,
         child_opt: ?*const tree.KernelNode,
     ) anyerror!void {
@@ -474,80 +521,112 @@ const EvalSlotVisitor = struct {
         const last = self.slot_nodes[self.slot_count - 1];
         const out_t = last.pair.out.cppTypeName();
         const is_source = (first.node.contract.in_arity == 0);
+        const is_store_slot = comptime std.mem.eql(u8, field_name, "store");
+        const is_index_slot = comptime (slot_kind == .src_index or slot_kind == .dst_index or slot_kind == .lhs_index or slot_kind == .rhs_index);
+        const is_multi_tee_store = (self.slot_count == 1 and first.node.contract.role == .tee_store and first.node.contract.granularity == .element and first.node.contract.type_pairs.len > 1);
 
-        if (is_source) {
-            try self.w.print(
-                "    template <typename Qs__Params = Params>\n" ++
-                    "    static QS_DEVICE QS_FORCEINLINE {s} eval_{s}(QS_CONST_REF(Bindings) qs__b, QS_PARAM_REF(Qs__Params) qs__p, QS_CONST_REF(Coord) qs__c) {{\n",
-                .{ out_t, field_name },
-            );
-        } else {
-            try self.w.print(
-                "    template <typename Qs__Params = Params>\n" ++
-                    "    static QS_DEVICE QS_FORCEINLINE {s} eval_{s}({s} qs__in, QS_CONST_REF(Bindings) qs__b, QS_PARAM_REF(Qs__Params) qs__p, QS_CONST_REF(Coord) qs__c) {{\n",
-                .{ out_t, field_name, first.pair.in.cppTypeName() },
-            );
-        }
-        try self.w.writeAll("        (void)qs__b;\n        (void)qs__p;\n        (void)qs__c;\n");
-
-        for (self.slot_nodes[0..self.slot_count], 0..) |sn, idx| {
-            const nc = sn.node.contract;
-            const sym = nc.cpp_symbol;
-            try self.w.print("        ::qs_hooks::{s}__Ctx qs__ctx_{d};\n", .{ sym, idx });
-            var any_field = false;
-            const ctx_fields = .{
-                .{ nc.needs_context.row_idx, "row_idx" },
-                .{ nc.needs_context.col_idx, "col_idx" },
-                .{ nc.needs_context.k_idx, "k_idx" },
-                .{ nc.needs_context.batch_idx, "batch_idx" },
-                .{ nc.needs_context.group_idx, "group_idx" },
-                .{ nc.needs_context.lane_idx, "lane_idx" },
-                .{ nc.needs_context.warp_idx, "warp_idx" },
-                .{ nc.needs_context.row_len, "row_len" },
-                .{ nc.needs_context.head_idx, "head_idx" },
-            };
-            inline for (ctx_fields) |cf| {
-                if (cf[0]) {
-                    try self.w.print("        qs__ctx_{d}.{s} = qs__c.{s};\n", .{ idx, cf[1], cf[1] });
-                    any_field = true;
-                }
-            }
-            for (nc.operands) |op| {
-                switch (op.spec) {
-                    .none => {},
-                    .buffer_ro, .buffer_rw, .buffer_wo => {
-                        try self.w.print("        qs__ctx_{d}.qs__op_{s} = qs__b.qs__op_{s};\n", .{ idx, op.name, op.name });
-                        any_field = true;
-                    },
-                    .scalar_u32, .scalar_i32, .scalar_f32 => {
-                        try self.w.print("        qs__ctx_{d}.qs__op_{s} = qs__p.qs__op_{s};\n", .{ idx, op.name, op.name });
-                        any_field = true;
-                    },
-                }
-            }
-            if (!any_field) {
-                try self.w.print("        qs__ctx_{d}.qs__empty = 0u;\n", .{idx});
-            }
-
-            const step_out_t = sn.pair.out.cppTypeName();
-            if (idx == 0 and is_source) {
+        if (!is_multi_tee_store) {
+            if (is_source) {
                 try self.w.print(
-                    "        const {s} qs__v_{d} = qs__defer<::qs_hooks::{s}, Qs__Params>::type::apply(qs__ctx_{d});\n",
-                    .{ step_out_t, idx, sym, idx },
-                );
-            } else if (idx == 0) {
-                try self.w.print(
-                    "        const {s} qs__v_{d} = qs__defer<::qs_hooks::{s}, Qs__Params>::type::apply(qs__in, qs__ctx_{d});\n",
-                    .{ step_out_t, idx, sym, idx },
+                    "    template <typename Qs__Params = Params>\n" ++
+                        "    static QS_DEVICE QS_FORCEINLINE {s} eval_{s}(QS_CONST_REF(Bindings) qs__b, QS_PARAM_REF(Qs__Params) qs__p, QS_CONST_REF(Coord) qs__c) {{\n",
+                    .{ out_t, field_name },
                 );
             } else {
                 try self.w.print(
-                    "        const {s} qs__v_{d} = qs__defer<::qs_hooks::{s}, Qs__Params>::type::apply(qs__v_{d}, qs__ctx_{d});\n",
-                    .{ step_out_t, idx, sym, idx - 1, idx },
+                    "    template <typename Qs__Params = Params>\n" ++
+                        "    static QS_DEVICE QS_FORCEINLINE {s} eval_{s}({s} qs__in, QS_CONST_REF(Bindings) qs__b, QS_PARAM_REF(Qs__Params) qs__p, QS_CONST_REF(Coord) qs__c) {{\n",
+                    .{ out_t, field_name, first.pair.in.cppTypeName() },
+                );
+            }
+            try self.w.writeAll("        (void)qs__b;\n        (void)qs__p;\n        (void)qs__c;\n");
+
+            for (self.slot_nodes[0..self.slot_count], 0..) |sn, idx| {
+                const nc = sn.node.contract;
+                const sym = nc.cpp_symbol;
+                try self.w.print("        ::qs_hooks::{s}__Ctx qs__ctx_{d};\n", .{ sym, idx });
+                var any_field = false;
+                const ctx_fields = .{
+                    .{ nc.needs_context.row_idx, "row_idx" },
+                    .{ nc.needs_context.col_idx, "col_idx" },
+                    .{ nc.needs_context.k_idx, "k_idx" },
+                    .{ nc.needs_context.batch_idx, "batch_idx" },
+                    .{ nc.needs_context.group_idx, "group_idx" },
+                    .{ nc.needs_context.lane_idx, "lane_idx" },
+                    .{ nc.needs_context.warp_idx, "warp_idx" },
+                    .{ nc.needs_context.row_len, "row_len" },
+                    .{ nc.needs_context.head_idx, "head_idx" },
+                };
+                inline for (ctx_fields) |cf| {
+                    if (cf[0]) {
+                        try self.w.print("        qs__ctx_{d}.{s} = qs__c.{s};\n", .{ idx, cf[1], cf[1] });
+                        any_field = true;
+                    }
+                }
+                for (nc.operands) |op| {
+                    switch (op.spec) {
+                        .none => {},
+                        .buffer_ro, .buffer_rw, .buffer_wo => {
+                            try self.w.print("        qs__ctx_{d}.qs__op_{s} = qs__b.qs__op_{s};\n", .{ idx, op.name, op.name });
+                            any_field = true;
+                        },
+                        .scalar_u32, .scalar_i32, .scalar_f32 => {
+                            try self.w.print("        qs__ctx_{d}.qs__op_{s} = qs__p.qs__op_{s};\n", .{ idx, op.name, op.name });
+                            any_field = true;
+                        },
+                    }
+                }
+                if (!any_field) {
+                    try self.w.print("        qs__ctx_{d}.qs__empty = 0u;\n", .{idx});
+                }
+
+                const step_out_t = sn.pair.out.cppTypeName();
+                if (idx == 0 and is_source) {
+                    try self.w.print(
+                        "        const {s} qs__v_{d} = qs__defer<::qs_hooks::{s}, Qs__Params>::type::apply(qs__ctx_{d});\n",
+                        .{ step_out_t, idx, sym, idx },
+                    );
+                } else if (idx == 0) {
+                    try self.w.print(
+                        "        const {s} qs__v_{d} = qs__defer<::qs_hooks::{s}, Qs__Params>::type::apply(qs__in, qs__ctx_{d});\n",
+                        .{ step_out_t, idx, sym, idx },
+                    );
+                } else {
+                    try self.w.print(
+                        "        const {s} qs__v_{d} = qs__defer<::qs_hooks::{s}, Qs__Params>::type::apply(qs__v_{d}, qs__ctx_{d});\n",
+                        .{ step_out_t, idx, sym, idx - 1, idx },
+                    );
+                }
+            }
+            try self.w.print("        return qs__v_{d};\n    }}\n", .{self.slot_count - 1});
+
+            // Uniform 1-arg convenience overload for `in_arity == 0` index_map slots so cores can
+            // invoke `Binding::eval_<slot>(default_idx, b, p, coord)` identically whether empty or populated.
+            if (is_index_slot and is_source) {
+                try self.w.print(
+                    "    template <typename Qs__V, typename Qs__Params = Params>\n" ++
+                        "    static QS_DEVICE QS_FORCEINLINE {s} eval_{s}(Qs__V, QS_CONST_REF(Bindings) qs__b, QS_PARAM_REF(Qs__Params) qs__p, QS_CONST_REF(Coord) qs__c) {{\n" ++
+                        "        return eval_{s}(qs__b, qs__p, qs__c);\n    }}\n",
+                    .{ out_t, field_name, field_name },
                 );
             }
         }
-        try self.w.print("        return qs__v_{d};\n    }}\n", .{self.slot_count - 1});
+
+        // Narrowed multi-arg store forwarder (`Binding::call_store(b, p, coord, args...)`) for
+        // single-hook `.store` slots (including heterogeneous `tee_store` and vector stores).
+        if (is_store_slot and self.slot_count == 1) {
+            const nc = first.node.contract;
+            try self.w.writeAll(
+                "    template <typename Qs__Params = Params, typename... Qs__Args>\n" ++
+                    "    static QS_DEVICE QS_FORCEINLINE void call_store(QS_CONST_REF(Bindings) qs__b, QS_PARAM_REF(Qs__Params) qs__p, QS_CONST_REF(Coord) qs__c, Qs__Args... qs__args) {\n" ++
+                    "        (void)qs__b;\n        (void)qs__p;\n        (void)qs__c;\n",
+            );
+            try emitCtxPopulate(self.w, nc, "qs__ctx");
+            try self.w.print(
+                "        qs__defer<::qs_hooks::{s}, Qs__Params>::type::apply(qs__args..., qs__ctx);\n    }}\n",
+                .{nc.cpp_symbol},
+            );
+        }
     }
 };
 
@@ -901,11 +980,15 @@ pub fn emitDeviceKernelBody(
         .full => "QS_METAL_ATTRS",
         .minimal => "QS_METAL_MIN_ATTRS",
         .minimal_tidx => "QS_METAL_MIN_TIDX_ATTRS",
+        .grid_1d => "QS_METAL_GRID1_ATTRS",
+        .grid_3d => "QS_METAL_GRID3_ATTRS",
     };
     const metal_pass_attrs = switch (metal_attr_profile) {
         .full => "QS_METAL_PASS_ATTRS",
         .minimal => "QS_METAL_MIN_PASS_ATTRS",
         .minimal_tidx => "QS_METAL_MIN_TIDX_PASS_ATTRS",
+        .grid_1d => "QS_METAL_GRID1_PASS_ATTRS",
+        .grid_3d => "QS_METAL_GRID3_PASS_ATTRS",
     };
     try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    {s}\n) {{\n", .{
         rid,
@@ -951,11 +1034,12 @@ pub fn emitDeviceKernelBody(
             try w.print(", qs__tg_{s}", .{decl.name});
         }
         try w.print(" {s});\n", .{metal_pass_attrs});
-    } else if (root == .map and root.map.smem_bytes > 0) {
+    } else if ((root == .map and root.map.smem_bytes > 0) or (root == .gemv and root.gemv.smem_bytes > 0)) {
+        const smem_bytes: u32 = if (root == .map) root.map.smem_bytes else root.gemv.smem_bytes;
         try w.print(
             "    QS_SHARED(qs_u8, qs__tg_smem, {d}u) __attribute__((aligned(16)));\n" ++
                 "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, {s}, qs__tg_smem {s});\n",
-            .{ root.map.smem_bytes, core_sym, rid, be_name, params_expr, metal_pass_attrs },
+            .{ smem_bytes, core_sym, rid, be_name, params_expr, metal_pass_attrs },
         );
     } else {
         try w.print(
@@ -1262,6 +1346,20 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, "qs__tg_smem") == null);
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, ", qs__tg_sg_cnt, qs__tg_sort_cnt, qs__tg_warp_e, qs__tg_buf_bf16, qs__tg_buf_f16 QS_METAL_MIN_TIDX_PASS_ATTRS);") != null);
 
+        var grid1_root = graphs.graph_smoke_map_identity.single;
+        grid1_root.map.metal_attrs = .grid_1d;
+        const grid1_body = try emitDeviceKernelBody(std.testing.allocator, grid1_root, full_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(grid1_body);
+        try std.testing.expect(std.mem.indexOf(u8, grid1_body, "QS_METAL_GRID1_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, grid1_body, "QS_METAL_GRID1_PASS_ATTRS") != null);
+
+        var grid3_root = graphs.graph_smoke_map_identity.single;
+        grid3_root.map.metal_attrs = .grid_3d;
+        const grid3_body = try emitDeviceKernelBody(std.testing.allocator, grid3_root, full_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(grid3_body);
+        try std.testing.expect(std.mem.indexOf(u8, grid3_body, "QS_METAL_GRID3_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, grid3_body, "QS_METAL_GRID3_PASS_ATTRS") != null);
+
         // Conflicting smem_bytes + smem_decls fails closed in codegen as well as tree.validateGraph.
         var bad_conflict = tidx_root;
         bad_conflict.map.smem_bytes = 64;
@@ -1279,4 +1377,79 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
             emitDeviceKernelBody(std.testing.allocator, bad_decls, full_abi, .fast_lossless, .metal),
         );
     }
+}
+
+test "codegen: emits eval_src_index uniform overload, multi-arg tee_store CheckSig, and call_store" {
+    const graphs = @import("graphs.zig");
+    const base_map = graphs.graph_smoke_map_identity.single.map;
+    const vt_u32: c.ValueType = .{ .dtype = .uint32 };
+    const vt_i32: c.ValueType = .{ .dtype = .int32 };
+    const vt_f32: c.ValueType = .{ .dtype = .float32 };
+
+    const idx_node = comptime tree.KernelNode.init("cg_src_idx", .{
+        .role = .index_map,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &.{.{ .m = 1, .n = 64, .k = 16 }},
+        .type_pairs = &.{.{ .in = vt_u32, .out = vt_i32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "idx_tbl", .spec = .{ .buffer_ro = .{ .value_type = vt_i32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = false, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "CgSrcIdxMap",
+        .cpp_header = "fusion/map_core.qkh.hpp",
+    }, base_map.cpu_ref, graphs.ALL_BACKENDS, null, null);
+
+    const het_tee = comptime tree.KernelNode.init("cg_het_tee", .{
+        .role = .tee_store,
+        .in_arity = 1,
+        .out_arity = 2,
+        .granularity = .element,
+        .supported_tiles = &.{.{ .m = 1, .n = 64, .k = 16 }},
+        .type_pairs = &.{
+            .{ .in = vt_i32, .out = vt_i32 },
+            .{ .in = vt_f32, .out = vt_f32 },
+        },
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_id", .spec = .{ .buffer_wo = .{ .value_type = vt_i32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "out_val", .spec = .{ .buffer_wo = .{ .value_type = vt_f32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = false, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "CgHetTeeStore",
+        .cpp_header = "fusion/map_core.qkh.hpp",
+    }, base_map.cpu_ref, graphs.ALL_BACKENDS, null, null);
+
+    const test_root: tree.Root = comptime blk: {
+        var m = base_map;
+        m.id = "cg_indexed_het_tee";
+        m.index_slots.src_index = &idx_node;
+        m.slots.store = &het_tee;
+        m.slot_contracts.store.accepted_type_pairs = &.{.{ .in = vt_f32, .out = vt_f32 }};
+        break :blk .{ .map = m };
+    };
+
+    const abi = comptime params.deriveRootAbiLayout(test_root, .metal);
+    const hdr = try emitRootHeader(std.testing.allocator, test_root, abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(hdr);
+
+    // Multi-arg tee_store CheckSig verifies `(qs_i32, float, const Ctx&) -> void`.
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "typedef void (*qs__expected_fn_t)(qs_i32, float, const ::qs_hooks::CgHetTeeStore__Ctx&);") != null);
+    // Narrowed call_store forwarder emitted; 1-arg eval_store omitted for multi-arg tee_store.
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "call_store(QS_CONST_REF(Bindings) qs__b, QS_PARAM_REF(Qs__Params) qs__p, QS_CONST_REF(Coord) qs__c, Qs__Args... qs__args)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "eval_store(") == null);
+    // Both 0-arg and uniform 1-arg eval_src_index emitted; empty dst_index collapses to identity.
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "qs_i32 eval_src_index(QS_CONST_REF(Bindings) qs__b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "qs_i32 eval_src_index(Qs__V, QS_CONST_REF(Bindings) qs__b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "Qs__V eval_dst_index(Qs__V qs__v,") != null);
 }

@@ -2322,7 +2322,7 @@ test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO clean
             const is_fast_subset = item.unit_id == .kg_ops_rope_mlx or
                 item.unit_id == .kg_ops_rms_norm_mlx or
                 item.unit_id == .kg_ops_mlx_scaled_dot_product_attention or
-                item.unit_id == .kg_ops_mlx_compiled_act;
+                item.unit_id == .kg_ops_softmax_mlx;
             if (!is_fast_subset) continue;
         }
         const resolved = pw.resolveItemForDevice(item, ctx.dev.info);

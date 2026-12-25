@@ -451,7 +451,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const fusion_msl_root_lp: std.Build.LazyPath = opts.fusion_metal_units orelse blk: {
         const stub_wf = b.addWriteFiles();
         break :blk stub_wf.add("fusion_metal_units_stub.zig",
-            \\pub const MathMode = enum { fast, precise, mlx_safe };
+            \\pub const MathMode = enum { fast, precise, mlx_safe, mlx_stock };
             \\pub const MetalStd = enum { metal3_2, metal4_0 };
             \\pub const BufferSlot = struct {
             \\    name: []const u8,
@@ -1974,6 +1974,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "attn_graphs", .module = kg_attn_graphs_host_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
+    });
+    kg_fusion_gen_mod.addAnonymousImport("mlx_compiled_prelude", .{
+        .root_source_file = kernel_units_gen.out_dir.path(b, "compiled_jit_preamble.metal"),
     });
     const kg_fusion_gen = b.addExecutable(.{
         .name = "qs-fusion-gen",
@@ -3741,7 +3744,7 @@ pub fn build(b: *std.Build) void {
         \\const fusion = @import("quickgroup_fusion");
         \\comptime {
         \\    var bad_store = fusion.graphs.node_x3_bf16_tee_store;
-        \\    bad_store.contract.out_arity = 3;
+        \\    bad_store.contract.out_arity = 9;
         \\    var bad_graph = fusion.graphs.graph_x3_tee_store;
         \\    bad_graph.single.map.slots.store = &bad_store;
         \\    _ = fusion.tree.assertValidGraph(bad_graph, .fast_lossless, .metal);
@@ -3760,7 +3763,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     kg_fusion_neg_tee_obj.expect_errors = .{
-        .contains = "tee_store (X3) must declare out_arity == 2",
+        .contains = "tee_store must declare out_arity in 2..=8",
     };
 
     const kg_fusion_rq_w64_precise_mod = b.createModule(.{

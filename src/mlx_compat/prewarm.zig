@@ -182,12 +182,6 @@ fn probeForPrewarmUnit(comptime id: metal_units.UnitId) UnitProbe {
         .kg_ops_mlx_indexing_gather_axis => .{
             .fn_name = "gather_axisfloat16uint32_intcc",
         },
-        .kg_ops_mlx_compiled_act => .{
-            .fn_name = "vv_FusedSwiglufloat16",
-        },
-        .kg_ops_mlx_compiled_extra => .{
-            .fn_name = "vv_FusedSwigluOaibfloat16",
-        },
         .kg_ops_steel_gemm_f16_nax => .{
             .fn_name = "steel_gemm_fused_nax_nt_float16_float16_bm64_bn128_bk256_wm2_wn4",
             .fc = steelGemmFusedFc(),

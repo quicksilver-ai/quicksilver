@@ -53,6 +53,15 @@ pub const COMPILED_JIT_PREAMBLE_MSL: []const u8 = gen_units.COMPILED_JIT_PREAMBL
 pub const HeaderInput = kg_llm.HeaderInput;
 pub const BufferSlot = kg_fusion_msl.BufferSlot;
 
+/// Build-generated KGDAG launch parameter structs emitted by `qs-fusion-gen` from
+/// `quickgroup_fusion.mlx_compiled_graphs` single-owner `HostParamsType`s (`#519`, `#1351`).
+pub const MlxElemContigParams = kg_fusion_msl.MlxElemContigParams;
+pub const MlxSwigluOaiContigParams = kg_fusion_msl.MlxSwigluOaiContigParams;
+pub const MlxGdnGParams = kg_fusion_msl.MlxGdnGParams;
+pub const MlxStrided1Params = kg_fusion_msl.MlxStrided1Params;
+pub const MlxStrided2Params = kg_fusion_msl.MlxStrided2Params;
+pub const MlxSwigluOaiStridedParams = kg_fusion_msl.MlxSwigluOaiStridedParams;
+
 pub const Unit = struct {
     id: ?UnitId = null,
     name: []const u8,
@@ -175,7 +184,7 @@ const nax_gemm_fused_all_msl = buildCollapsedNaxUnit(
 const nax_splitk_accum_msl: []const u8 = kg_nax.SPLITK_ACCUM_MSL;
 
 /// Static Metal compilation units generated from per-unit `*.unit` sidecars under `packages/groups/**` (`#1424`).
-const raw_static_units = gen_units.makeStaticUnits(.{
+pub const static_units = gen_units.makeStaticUnits(.{
     .Unit = Unit,
     .kg_elem = kg_elem,
     .kg_llm = kg_llm,
@@ -190,22 +199,12 @@ const raw_static_units = gen_units.makeStaticUnits(.{
     .nax_splitk_accum_msl = nax_splitk_accum_msl,
 });
 
-pub const static_units = blk: {
-    @setEvalBranchQuota(2_000_000);
-    var out = raw_static_units;
-    for (&out) |*u| {
-        if (u.id == .kg_ops_mlx_compiled_extra) {
-            u.source = kg_ops.ops_abi.spliceSwigluOaiMsl(u.source);
-        }
-    }
-    break :blk out;
-};
-
 pub fn fusionMathMode(m: kg_fusion_msl.MathMode) MathMode {
     return switch (m) {
         .fast => .fast,
         .precise => .precise,
         .mlx_safe => .mlx_safe,
+        .mlx_stock => .mlx_stock,
     };
 }
 
@@ -290,6 +289,14 @@ pub fn get(id: UnitId) Unit {
         if (u.id == id) return u;
     }
     unreachable;
+}
+
+/// Look up a generated KGDAG fusion unit by its entry symbol (`qs_fus__<graph id>`).
+pub fn fusionUnitFor(fn_name: []const u8) ?Unit {
+    for (units[static_units.len..]) |u| {
+        if (std.mem.eql(u8, u.fn_name.?, fn_name)) return u;
+    }
+    return null;
 }
 
 /// Primary (safe/default) math mode declared for `id` in `static_units`.

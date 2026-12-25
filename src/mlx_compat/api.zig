@@ -279,6 +279,7 @@ pub const stock_reduce = raw.stock_reduce;
 pub const stock_sort = raw.stock_sort;
 pub const prewarm = raw.prewarm;
 pub const compile_fuse = raw.compile_fuse;
+pub const kgdag_compiled = raw.kgdag_compiled;
 pub const compile_groups = raw.compile_groups;
 pub const compile_trace = raw.compile_trace;
 pub const compile_kernel = raw.compile_kernel;

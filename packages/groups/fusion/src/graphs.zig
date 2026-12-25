@@ -12,6 +12,7 @@ const tree = @import("tree.zig");
 const params = @import("params.zig");
 const wave2_graphs_mod = @import("wave2_graphs.zig");
 const wave2b_graphs_mod = @import("wave2b_graphs.zig");
+pub const mlx_compiled = @import("mlx_compiled_graphs.zig");
 
 pub const wave2 = wave2_graphs_mod.build(
     graph_smoke_map_identity.single.map.contract,
@@ -691,8 +692,12 @@ pub const graph_down_proj_hint8_residual: tree.Graph = .{
             .id = "down_proj_hint8_residual",
             .contract = GEMV_CORE_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refGemv,
             .impls = ALL_BACKENDS,
+            .metal_std = .metal3_2,
+            .index_slots = tree.GemvIndexSlots.none,
+            .index_slot_contracts = tree.GemvIndexSlotContracts.default_contracts,
             .slots = .{
                 .act_prepass = null,
                 .act = null,
@@ -737,6 +742,8 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{
                 .in = &node_dequant_f32,
                 .store = &node_store_bf16,
@@ -765,8 +772,12 @@ pub const graph_linear_rms_scale: tree.Graph = .{
             .id = "linear_rms_scale",
             .contract = GEMV_CORE_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refGemv,
             .impls = ALL_BACKENDS,
+            .metal_std = .metal3_2,
+            .index_slots = tree.GemvIndexSlots.none,
+            .index_slot_contracts = tree.GemvIndexSlotContracts.default_contracts,
             .slots = .{
                 .act_prepass = null,
                 .act = &node_rms_scale_prologue,
@@ -786,8 +797,12 @@ pub const graph_linear_down_residual: tree.Graph = .{
             .id = "linear_down_residual",
             .contract = GEMV_CORE_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refGemv,
             .impls = ALL_BACKENDS,
+            .metal_std = .metal3_2,
+            .index_slots = tree.GemvIndexSlots.none,
+            .index_slot_contracts = tree.GemvIndexSlotContracts.default_contracts,
             .slots = .{
                 .act_prepass = null,
                 .act = null,
@@ -882,6 +897,8 @@ pub const graph_smoke_map_identity: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{
                 .in = &node_bf16_elem_loader,
                 .store = &node_store_bf16_elem,
@@ -926,6 +943,8 @@ pub const graph_smoke_map_scaled: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{
                 .in = &node_scale_f32_hook,
                 .store = &node_store_bf16_elem,
@@ -1161,6 +1180,8 @@ fn makePr3aMapGraph(
                 .metal_std = .metal3_2,
                 .cpu_ref = refMapCore,
                 .impls = METAL_ONLY_BACKEND,
+                .index_slots = tree.MapIndexSlots.none,
+                .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
                 .slots = .{ .in = loader, .store = store },
                 .slot_contracts = .{
                     .in = pr3aSlotContract(&.{.{ .in = VT_BF16, .out = VT_BF16 }}, in_max_ops),
@@ -1277,6 +1298,13 @@ pub const AotMatrixEntry = struct {
     group: c.KernelGroup,
 };
 
+/// Explicit multi-mode AOT entry for `mlx_*`-reachable native graphs that precompile in more
+/// than one `MathMode` (zero defaults). `.mlx_stock` admission is fail-closed in `fusion_gen_main.zig`.
+pub const GraphModeSpec = struct {
+    graph_id: []const u8,
+    modes: []const c.MathMode,
+};
+
 // ── FUS-2 PR 1b: First 7 Non-Quantized `.fast_lossless` Class-A Rows ──
 // Rows: DRF-04, DRF-05, DRF-06 (split/unified/ring), DRF-07 (ring_copy_sync/ring_export),
 //       ATT-02, ATT-04, EPI-01.
@@ -1383,6 +1411,8 @@ pub const graph_drf04_swiglu: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{
                 .in = &node_split_gate_up_swiglu,
                 .store = &node_store_bf16_hw_elem,
@@ -1505,6 +1535,8 @@ pub const graph_epi01_attn_gate_mul_rot: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{
                 .in = &node_splitmix_sign_hook,
                 .store = &node_store_bf16_row_elem,
@@ -1602,6 +1634,8 @@ pub const graph_att04_row_quant_i8: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{
                 .in = &node_pooled_k_loader,
                 .store = &node_store_quant_i8,
@@ -1805,6 +1839,8 @@ pub const graph_drf05_qkv_norm_rope: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_qkv_split_store },
             .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
         },
@@ -1823,6 +1859,8 @@ pub const graph_drf06_kv_norm_rope_split: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_split_store },
             .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
         },
@@ -1841,6 +1879,8 @@ pub const graph_drf06_kv_norm_rope_unified: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_unified_store },
             .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
         },
@@ -1859,6 +1899,8 @@ pub const graph_drf06_kv_norm_rope_ring: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_ring_store },
             .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
         },
@@ -1958,6 +2000,8 @@ pub const graph_att02_idx_q_norm_rope: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{ .in = &node_idx_q_head_loader, .store = &node_transposed_head_store },
             .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
         },
@@ -2157,6 +2201,8 @@ pub const graph_drf07_ring_copy_sync: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{ .in = &node_ring_kv_loader, .store = &node_ring_kv_store_with_sync },
             .slot_contracts = .{ .in = RING_COPY_IN_SLOT, .store = RING_COPY_STORE_SYNC_SLOT },
         },
@@ -2175,6 +2221,8 @@ pub const graph_drf07_pool_import: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{ .in = &node_ring_import_loader, .store = &node_ring_kv_store_with_sync },
             .slot_contracts = .{ .in = RING_COPY_IN_SLOT, .store = RING_COPY_STORE_SYNC_SLOT },
         },
@@ -2193,6 +2241,8 @@ pub const graph_drf07_ring_export: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{ .in = &node_ring_export_loader, .store = &node_ring_kv_store },
             .slot_contracts = .{ .in = RING_COPY_IN_SLOT, .store = RING_COPY_STORE_SLOT },
         },
@@ -2211,6 +2261,8 @@ pub const graph_drf06_ring_write_inplace: tree.Graph = .{
             .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
             .slots = .{ .in = &node_ring_inplace_loader, .store = &node_ring_kv_store_with_sync },
             .slot_contracts = .{ .in = RING_COPY_IN_SLOT, .store = RING_COPY_STORE_SYNC_SLOT },
         },
@@ -2341,6 +2393,8 @@ fn makePr2MapGraph(
             .metal_std = .metal3_2,
                 .cpu_ref = refMapCore,
                 .impls = METAL_ONLY_BACKEND,
+                .index_slots = tree.MapIndexSlots.none,
+                .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
                 .slots = .{ .in = loader, .store = store },
                 .slot_contracts = .{
                     .in = pr2SlotContract(in_pairs, in_max_ops),
@@ -2753,7 +2807,7 @@ pub const DEVICE_SMOKE_GRAPHS_TAIL = [_]AotMatrixEntry{
     .{ .graph = wave2b.graph_wave2_q4_masked_sdpa_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_chunked_mla_attn, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_engram_hint4xl_lookup_gate, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-};
+} ++ mlx_compiled.MATRIX;
 
 pub const DEVICE_SMOKE_GRAPHS = DEVICE_SMOKE_GRAPHS_HEAD ++ DEVICE_SMOKE_GRAPHS_TAIL;
 
@@ -2908,7 +2962,7 @@ pub const PHASE1_AOT_MATRIX_TAIL = [_]AotMatrixEntry{
     .{ .graph = wave2b.graph_wave2_q4_masked_sdpa_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_chunked_mla_attn, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_engram_hint4xl_lookup_gate, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-};
+} ++ mlx_compiled.MATRIX;
 
 pub const PHASE1_AOT_MATRIX = PHASE1_AOT_MATRIX_HEAD ++ PHASE1_AOT_MATRIX_TAIL;
 
@@ -2942,7 +2996,7 @@ pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
 /// Comptime proof that every AOT matrix entry satisfies all Phase 1 rules & backend
 /// availability, and that every device-matrix entry agrees on `.group` with the AOT matrix.
 pub fn validateMatrices(comptime aot_matrix: []const AotMatrixEntry, comptime dev_matrix: []const AotMatrixEntry) void {
-    @setEvalBranchQuota(12_000_000);
+    @setEvalBranchQuota(30_000_000);
     for (aot_matrix) |entry| {
         _ = tree.assertValidGraph(entry.graph, entry.math_order, entry.backend);
     }
