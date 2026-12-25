@@ -5,7 +5,7 @@ This file holds two Metal kernels for grouped matrix multiply, the step of a mix
 - `qs_gather_mm_bf16` reads BF16 weights.
 - `qs_gather_qmm_affine_bf16` reads MLX-affine quantized weights.
 
-Both add up in a fixed order, so repeated runs give the same bits. The file name is older than its content: it no longer holds sort or quantize kernels.
+Both add up in a fixed order. The file name is older than its content: it no longer holds sort or quantize kernels.
 
 ## Graph
 
@@ -33,7 +33,7 @@ flowchart LR
 | `lhs_idx`, `rhs_idx` | 32-bit integer | `[M]` | Row and expert for each output row. The runtime binds its one `ids` buffer (int32) to both. |
 | `out` | bfloat16 | `[M, N]` | Row-major. |
 
-The parameters are `QsGatherMmParams` (48 bytes). `packages/groups/elem/qs_elem_abi.zig` defines them, and `kernels/qs_elem_abi.h` is generated from it. `qs_gather_mm_bf16` does not read `group_size` and `bits`. `qs_gather_qmm_affine_bf16` does not read `transpose_w`.
+The parameters are `QsGatherMmParams` (48 bytes). `packages/groups/elem/qs_elem_abi.zig` defines them, and `packages/groups/elem/kernels/qs_elem_abi.h` is generated from it. `qs_gather_mm_bf16` does not read `group_size` and `bits`. `qs_gather_qmm_affine_bf16` does not read `transpose_w`.
 
 ## Parts that can be swapped
 
@@ -53,13 +53,6 @@ None. `INDEX_SORT_QUANT_ENTRIES` in `packages/groups/elem/root.zig` lists the tw
 - Math mode: `mlx_safe`, the first mode in `qs_elem_index_sort_quant.qk.hpp.unit`. The unit is also compiled for `mlx_stock`.
 - The sum is fp32. It is rounded to BF16 once, at the store.
 - A quantized weight is decoded in fp32 with `qs_affine_dequant_f32`.
-- The GPU tests compare with the CPU reference in `src/llm_ref.zig` and allow an error bound: the rounding error of an fp32 sum of `K` terms, plus 1 or 2 BF16 ULP. They do not ask for equal bits, because the CPU adds in another order.
-
-## Tests
-
-- `native llm: grouped projections preserve token-major route order` in `src/gpu_tests/llm_native.zig`.
-- `gpu: L1.4 qs.llm.Step.groupedLinear, combine, topK, recurrent parity vs llm_ref` in `src/gpu_tests/llm_ext.zig`.
-- `quickgroup-elem: manifests, unit-file set bijection, uniqueness, and sourceFor routing` in `packages/groups/elem/test/conformance_tests.zig`. It needs no GPU.
 
 ## Limits
 
