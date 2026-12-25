@@ -6,7 +6,7 @@ The kernels are built with [fusion](../fusion/README.md).
 
 ## When to use it
 
-Most programs do not need it: the operations of the runtime already multiply matrices. Use it when you want a multiplication and the next step in one kernel. An example is 4-bit MLX weights followed by SiLU, the function x / (1 + e⁻ˣ). The runtime does not call this group yet.
+Most programs do not need it: the operations of the runtime already multiply matrices. Use it when you want a multiplication and the next step in one kernel. An example is 4-bit MLX weights followed by SiLU, the function x / (1 + e⁻ˣ). In the runtime, only `qs.llm.Step.linear` uses this group: its options select 6 of the generated kernels (`src/llm_linear.zig`).
 
 For 8-bit calculation, see [nax_int8](../nax_int8/README.md). It calculates with fewer bits, so its results differ.
 
@@ -66,4 +66,14 @@ All of them are in [src/dispatch.zig](src/dispatch.zig).
 
 Run `zig build quickgroup-nax-bf16-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels if the GPU has NAX.
 
-It needs [common](../common/README.md), [fusion](../fusion/README.md) and the Quicksilver runtime. Only tests use it.
+It needs [common](../common/README.md), [fusion](../fusion/README.md) and the Quicksilver runtime. `qs.llm.Step.linear` and tests use it.
+
+## Kernel pages
+
+- [nax_bf16_matmul_core](kernels/nax_bf16_matmul_core.md): main loop for many rows, dense BF16 loaders and plain store.
+- [nax_bf16_narrow_core](kernels/nax_bf16_narrow_core.md): main loop for few rows, with split-K inside the threadgroup.
+- [nax_bf16_moe_core](kernels/nax_bf16_moe_core.md): main loop for several experts, and the weighted scatter-add store.
+- [nax_bf16_mlx_affine_loaders](kernels/nax_bf16_mlx_affine_loaders.md): 4-, 8- and 2-bit MLX weight loaders.
+- [nax_bf16_formats_loaders](kernels/nax_bf16_formats_loaders.md): FP8, GGUF Q4_0 and Q8_0, and MXFP4 weight loaders.
+- [nax_bf16_fp8_block128_loader](kernels/nax_bf16_fp8_block128_loader.md): FP8 weight loader with 128 x 128 block scales.
+- [nax_bf16_epilogues](kernels/nax_bf16_epilogues.md): residual add, bias add and SiLU stores.

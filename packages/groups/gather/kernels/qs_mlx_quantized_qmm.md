@@ -1,0 +1,58 @@
+# qs_mlx_quantized_qmm.metal
+
+Kernels that multiply BF16 numbers by quantized weights in the affine format of MLX. `mlx_quantized_matmul` uses them when it has one batch.
+
+## Graph
+
+Not built from the KGDAG. The file includes `quantized.h` of MLX 0.33.0 from `packages/mlx_stock_metal/mlx/backend/metal/kernels/` and names the variants to compile. `gemm_splitk_accum` is written out in the file itself.
+
+```mermaid
+flowchart LR
+  x["x bf16"] --> k["affine_qmm_t, affine_qmm_n<br/>affine_qvm<br/>and their splitk versions"]
+  w["packed weights,<br/>scales and biases"] --> k
+  k --> y["y bf16"]
+```
+
+## Inputs and outputs
+
+`M` is the number of rows, `K` the input width and `N` the output width.
+
+| Buffer | Type | Shape for `affine_qmm_t*` | Shape for `affine_qmm_n` and `affine_qvm*` |
+|---|---|---|---|
+| `w` | uint32 | `[N, K*bits/32]` | `[K, N*bits/32]` |
+| `scales`, `biases` | bf16 | `[N, K/group_size]` | `[K, N/group_size]` |
+| `x` | bf16 | `[M, K]` | `[M, K]` |
+| `y` | bf16 | `[M, N]` | `[M, N]` |
+
+The `splitk` kernels cut `K` into parts and write one result per part. `affine_qmm_t_splitk` writes them as fp32, and `steel_gemm_splitk_accum_bfloat16_float32` adds them up. `affine_qvm_splitk` writes them as BF16, and `mlx_quantized_matmul` adds them up.
+
+## Parts that can be swapped
+
+None. The file compiles each kernel for the group sizes 32, 64 and 128 and for 2, 3, 4, 5, 6 and 8 bits.
+
+## Dispatch
+
+`chooseQmm` in `src/mlx_compat/stock_route.zig` picks the kernel, and `encodeQmm` starts it. The unit is `kg_gather_quantized_qmm`.
+
+| Kernel | Used for | Threadgroups | Threads in one |
+|---|---|---|---|
+| `affine_qmm_t` | transposed weights, many rows | `(N/32, M/32, 1)` | `(32, 2, 2)` |
+| `affine_qmm_t_splitk` | the same, for small outputs | `(N/32, M/32, parts)` | `(32, 2, 2)` |
+| `affine_qmm_n` | weights as stored, 4 rows or more | `(N/32, M/32, 1)` | `(32, 2, 2)` |
+| `affine_qvm` | weights as stored, fewer than 4 rows, `K` below 1024 | `(M, N/bn, 1)` | `(32, 2, 1)` |
+| `affine_qvm_splitk` | the same, `K` from 1024 | `(M, N/bn, parts)` | `(32, 2, 1)` |
+
+Divisions are rounded up. `bn` is twice the group size, but at most 64. `affine_qvm_splitk` has 8 parts, or 32 when `K` is above 8192.
+
+- Transposed weights with few rows go to `qs_mlx_quantized_qmv_bf16.metal`.
+- GPUs with NAX use `qs_mlx_quantized_qmm_nax.metal` where it fits, and this file for the other shapes.
+- The unit needs Metal 3.2.
+
+## Exactness
+
+Math mode: `mlx_safe`.
+
+## Limits
+
+- One batch only. Several batches, and 1-bit weights, go to `packages/groups/ops/kernels/qs_mlx_all_quantized.metal`.
+- `qmmDims` refuses weights whose rows are not a multiple of the group size.
