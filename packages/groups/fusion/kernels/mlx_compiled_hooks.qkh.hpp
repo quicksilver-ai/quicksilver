@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2024 Apple Inc.
+// Invokes vendored MLX v0.33.0 operator functors (`mlx/backend/metal/kernels/utils.h`,
+// `unary_ops.h`, `binary_ops.h`, `ternary_ops.h`, MIT, see THIRD-PARTY-MLX.txt and
+// packages/groups/fusion/NOTICE) via the build-flattened MLX operator prelude under `.mlx_safe`.
 // Composable loader, activation, GDN-decay, and store hooks for `mlx_*` compiled fusions (`#1351`).
-// On Metal, executes verbatim stock MLX 0.33.0 `unary_ops.h` and `binary_ops.h` functors from
-// the build-flattened MLX operator prelude under `.mlx_safe`, preserving exact intermediate
-// dtype rounding and 0-ULP equality with stock MLX's `Compiled::eval_gpu`.
 
 #ifndef QS_MLX_COMPILED_HOOKS_QKH_HPP
 #define QS_MLX_COMPILED_HOOKS_QKH_HPP
 
 namespace qs_hooks {
+
+template <typename T>
+struct MlxPreludeRequired {
+    QS_STATIC_CONSTEXPR bool value = false;
+};
 
 #if defined(__METAL_VERSION__) && defined(MTL_CONST)
 struct MlxElemCodec {
@@ -318,6 +324,9 @@ struct MlxUnaryEval {
     static QS_DEVICE QS_FORCEINLINE qs_bf16 eval(qs_bf16 x) {
 #if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return MlxElemCodec::from_mlx(Functor()(MlxElemCodec::to_mlx(x)));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<Functor>::value, "MLX prelude required");
+        return x;
 #else
         return x;
 #endif
@@ -325,6 +334,9 @@ struct MlxUnaryEval {
     static QS_DEVICE QS_FORCEINLINE qs_f16 eval(qs_f16 x) {
 #if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return MlxElemCodec::from_mlx(Functor()(MlxElemCodec::to_mlx(x)));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<Functor>::value, "MLX prelude required");
+        return x;
 #else
         return x;
 #endif
@@ -332,6 +344,9 @@ struct MlxUnaryEval {
     static QS_DEVICE QS_FORCEINLINE float eval(float x) {
 #if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return Functor()(x);
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<Functor>::value, "MLX prelude required");
+        return x;
 #else
         return x;
 #endif
@@ -395,6 +410,10 @@ struct MlxGatedLoad2Eval {
         const bfloat16_t ta = MlxElemCodec::to_mlx(a);
         const bfloat16_t tb = MlxElemCodec::to_mlx(b);
         return MlxElemCodec::from_mlx(Multiply()(ActFunctor()(ta), tb));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        (void)b;
+        return a;
 #else
         (void)b;
         return a;
@@ -408,6 +427,10 @@ struct MlxGatedLoad2Eval {
         const float16_t ta = MlxElemCodec::to_mlx(a);
         const float16_t tb = MlxElemCodec::to_mlx(b);
         return MlxElemCodec::from_mlx(Multiply()(ActFunctor()(ta), tb));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        (void)b;
+        return a;
 #else
         (void)b;
         return a;
@@ -419,6 +442,10 @@ struct MlxGatedLoad2Eval {
         const float b = Signed ? ctx.qs__op_b_in[(qs_i32)ctx.k_idx] : ctx.qs__op_b_in[ctx.k_idx];
 #if defined(__METAL_VERSION__) && defined(MTL_CONST)
         return Multiply()(ActFunctor()(a), b);
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        (void)b;
+        return a;
 #else
         (void)b;
         return a;
@@ -484,6 +511,10 @@ struct MlxSwigluF32Load2Eval {
         const float a32 = static_cast<float>(MlxElemCodec::to_mlx(a));
         const float b32 = static_cast<float>(MlxElemCodec::to_mlx(b));
         return MlxElemCodec::from_mlx(static_cast<bfloat16_t>(Multiply()(MlxOpSilu()(a32), b32)));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        (void)b;
+        return a;
 #else
         (void)b;
         return a;
@@ -497,6 +528,10 @@ struct MlxSwigluF32Load2Eval {
         const float a32 = static_cast<float>(MlxElemCodec::to_mlx(a));
         const float b32 = static_cast<float>(MlxElemCodec::to_mlx(b));
         return MlxElemCodec::from_mlx(static_cast<float16_t>(Multiply()(MlxOpSilu()(a32), b32)));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        (void)b;
+        return a;
 #else
         (void)b;
         return a;
@@ -581,6 +616,10 @@ struct MlxSwigluOaiBf16Hook {
             ctx.qs__op_limit_bits,
             ctx.qs__op_neg_limit_bits
         ));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        (void)ctx;
+        return gate;
 #else
         (void)ctx;
         return gate;
@@ -599,6 +638,10 @@ struct MlxSwigluOaiF16Hook {
             ctx.qs__op_limit_bits,
             ctx.qs__op_neg_limit_bits
         ));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        (void)ctx;
+        return gate;
 #else
         (void)ctx;
         return gate;
@@ -617,6 +660,10 @@ struct MlxSwigluOaiF32Hook {
             ctx.qs__op_limit_bits,
             ctx.qs__op_neg_limit_bits
         );
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        (void)ctx;
+        return gate;
 #else
         (void)ctx;
         return gate;
@@ -642,6 +689,12 @@ struct MlxGdnGEval {
         T sp = LogAddExp()(x, static_cast<T>(0.0f));
         float prod = Multiply()(ne, static_cast<float>(sp));
         return Exp()(prod);
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<QsT>::value, "MLX prelude required");
+        (void)a_log_v;
+        (void)a_v;
+        (void)dt_bias_v;
+        return 0.0f;
 #else
         (void)a_log_v;
         (void)a_v;
@@ -677,6 +730,9 @@ struct MlxGdnBetaStoreBf16 {
         (void)g_unused;
 #if defined(__METAL_VERSION__) && defined(MTL_CONST)
         qs_bf16 r = MlxElemCodec::from_mlx(Sigmoid()(MlxElemCodec::to_mlx(ctx.qs__op_b_in[ctx.col_idx])));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        qs_bf16 r = ctx.qs__op_b_in[ctx.col_idx];
 #else
         qs_bf16 r = ctx.qs__op_b_in[ctx.col_idx];
 #endif
@@ -691,6 +747,9 @@ struct MlxGdnBetaStoreF16 {
         (void)g_unused;
 #if defined(__METAL_VERSION__) && defined(MTL_CONST)
         qs_f16 r = MlxElemCodec::from_mlx(Sigmoid()(MlxElemCodec::to_mlx(ctx.qs__op_b_in[ctx.col_idx])));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        qs_f16 r = ctx.qs__op_b_in[ctx.col_idx];
 #else
         qs_f16 r = ctx.qs__op_b_in[ctx.col_idx];
 #endif
@@ -705,6 +764,9 @@ struct MlxGdnBetaStoreF32 {
         (void)g_unused;
 #if defined(__METAL_VERSION__) && defined(MTL_CONST)
         float r = Sigmoid()(ctx.qs__op_b_in[ctx.col_idx]);
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        float r = ctx.qs__op_b_in[ctx.col_idx];
 #else
         float r = ctx.qs__op_b_in[ctx.col_idx];
 #endif
@@ -788,6 +850,10 @@ struct MlxSwigluOaiSignedBf16Hook {
             ctx.qs__op_limit_bits,
             ctx.qs__op_neg_limit_bits
         ));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        (void)ctx;
+        return gate;
 #else
         (void)ctx;
         return gate;
@@ -806,6 +872,10 @@ struct MlxSwigluOaiSignedF16Hook {
             ctx.qs__op_limit_bits,
             ctx.qs__op_neg_limit_bits
         ));
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        (void)ctx;
+        return gate;
 #else
         (void)ctx;
         return gate;
@@ -824,6 +894,10 @@ struct MlxSwigluOaiSignedF32Hook {
             ctx.qs__op_limit_bits,
             ctx.qs__op_neg_limit_bits
         );
+#elif defined(__METAL_VERSION__)
+        static_assert(MlxPreludeRequired<CtxT>::value, "MLX prelude required");
+        (void)ctx;
+        return gate;
 #else
         (void)ctx;
         return gate;

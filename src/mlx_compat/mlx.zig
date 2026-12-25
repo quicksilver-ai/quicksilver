@@ -9971,7 +9971,7 @@ fn runKgdagUnary(kind: kgdag_compiled.UnaryKind, in0: *ArrayBox, target_dt: ext.
         return try allocOutputBox(m.shapeSlice(), target_dt);
     }
     const in_layout = ab.layout();
-    if (in_layout.flags.contiguous and !layoutHasNegativeStride(in_layout)) {
+    if (in_layout.flags.contiguous and !layoutHasNegativeStride(in_layout) and in_layout.data_size == out_elems) {
         if (in_layout.data_size > kgdag_compiled.MAX_CONTIG_ELEMS) return ext.Error.InvalidShape;
         const total: u32 = @intCast(in_layout.data_size);
         const Runner = struct {
@@ -10023,9 +10023,11 @@ fn runKgdagBinary(
     }
     const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
     const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
-    const has_neg = layoutHasNegativeStride(la) or layoutHasNegativeStride(lb);
-    const bopt: stock_binary.BinaryOpType = if (has_neg) .General else stock_binary.get_binary_op_type(binaryLayout(la), binaryLayout(lb));
-    if (bopt == .VectorVector) {
+    const cc = compiledCheckContiguity(&.{ ab, bb }, bc.shape[0..bc.ndim]);
+    const has_neg = cc.negative_strides or layoutHasNegativeStride(la) or layoutHasNegativeStride(lb);
+    const bopt_raw: stock_binary.BinaryOpType = if (has_neg) .General else stock_binary.get_binary_op_type(binaryLayout(la), binaryLayout(lb));
+    const out_layout: ?TensorLayout = if (cc.contiguous and !has_neg) cc.layout else null;
+    if (bopt_raw == .VectorVector and cc.contiguous and !has_neg) {
         if (la.data_size > kgdag_compiled.MAX_CONTIG_ELEMS) return ext.Error.InvalidShape;
         const total: u32 = @intCast(la.data_size);
         const Runner = struct {
@@ -10035,11 +10037,22 @@ fn runKgdagBinary(
         };
         return try encodeOpAlloc1(
             &.{ ab, bb },
-            .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = binaryOutputLayout(bopt, la, lb) },
+            .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = out_layout },
             Runner.run,
             .{ kind, dt, try ab.gpuTensor(), try bb.gpuTensor(), total, extra },
         );
     }
+    const bopt: stock_binary.BinaryOpType = switch (bopt_raw) {
+        // Two 1-element inputs broadcast to a larger shape (`out_elems > 1`) must allocate a full
+        // row-contiguous output and walk via `.General` rather than a 1-element `.ScalarScalar` layout.
+        .ScalarScalar => if (out_elems == 1) .ScalarScalar else .General,
+        // Linear 1D `.ScalarVector` / `.VectorScalar` assumes the output shares the vector input's
+        // storage order (either `out_layout != null` or the vector input is row-contiguous).
+        .ScalarVector => if (out_layout != null or (lb.flags.row_contiguous and lb.data_size == out_elems)) .ScalarVector else .General,
+        .VectorScalar => if (out_layout != null or (la.flags.row_contiguous and la.data_size == out_elems)) .VectorScalar else .General,
+        .VectorVector => .General,
+        else => bopt_raw,
+    };
     const plan = kgdag_compiled.planBinaryStrided(
         dt,
         bopt,
@@ -10055,7 +10068,7 @@ fn runKgdagBinary(
     };
     return try encodeOpAlloc1(
         &.{ ab, bb },
-        .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = binaryOutputLayout(bopt, la, lb) },
+        .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = out_layout },
         Runner.run,
         .{ kind, dt, try ab.gpuTensor(), try bb.gpuTensor(), plan, extra },
     );

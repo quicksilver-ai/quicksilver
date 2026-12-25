@@ -171,103 +171,14 @@ fn requireFusionUnit(comptime fn_name: [:0]const u8) metal_units.Unit {
     }
 }
 
-pub const ContigParams = extern struct {
-    total_elems: u32,
-};
-
-pub const SwigluOaiParams = extern struct {
-    total_elems: u32,
-    alpha_bits: u32,
-    limit_bits: u32,
-    neg_limit_bits: u32,
-};
-
-pub const GdnGParams = extern struct {
-    total_elems: u32,
-    heads: u32,
-};
-
-pub const Strided1Params = extern struct {
-    ndim: u32,
-    dim0: u32,
-    dim1: u32,
-    rest: u32,
-    wpt: u32,
-    s2: u32,
-    s3: u32,
-    s4: u32,
-    s5: u32,
-    s6: u32,
-    a0: i32,
-    a1: i32,
-    a2: i32,
-    a3: i32,
-    a4: i32,
-    a5: i32,
-    a6: i32,
-    a7: i32,
-};
-
-pub const Strided2Params = extern struct {
-    ndim: u32,
-    dim0: u32,
-    dim1: u32,
-    rest: u32,
-    wpt: u32,
-    s2: u32,
-    s3: u32,
-    s4: u32,
-    s5: u32,
-    s6: u32,
-    a0: i32,
-    a1: i32,
-    a2: i32,
-    a3: i32,
-    a4: i32,
-    a5: i32,
-    a6: i32,
-    a7: i32,
-    b0: i32,
-    b1: i32,
-    b2: i32,
-    b3: i32,
-    b4: i32,
-    b5: i32,
-    b6: i32,
-    b7: i32,
-};
-
-pub const SwigluOaiStridedParams = extern struct {
-    ndim: u32,
-    dim0: u32,
-    dim1: u32,
-    rest: u32,
-    wpt: u32,
-    s2: u32,
-    s3: u32,
-    s4: u32,
-    s5: u32,
-    s6: u32,
-    a0: i32,
-    a1: i32,
-    a2: i32,
-    a3: i32,
-    a4: i32,
-    a5: i32,
-    a6: i32,
-    a7: i32,
-    b0: i32,
-    b1: i32,
-    b2: i32,
-    b3: i32,
-    b4: i32,
-    b5: i32,
-    b6: i32,
-    b7: i32,
-    alpha_bits: u32,
-    limit_bits: u32,
-    neg_limit_bits: u32,
-};
+/// Launch parameter structs generated directly at build time by `qs-fusion-gen` from
+/// `quickgroup_fusion.mlx_compiled_graphs` single-owner `HostParamsType`s (zero hand-written structs).
+pub const ContigParams = metal_units.MlxElemContigParams;
+pub const SwigluOaiParams = metal_units.MlxSwigluOaiContigParams;
+pub const GdnGParams = metal_units.MlxGdnGParams;
+pub const Strided1Params = metal_units.MlxStrided1Params;
+pub const Strided2Params = metal_units.MlxStrided2Params;
+pub const SwigluOaiStridedParams = metal_units.MlxSwigluOaiStridedParams;
 
 /// Returns true iff every element offset reachable over `shape[0..ndim]` with `strides[0..ndim]`
 /// fits inside signed 32-bit `i32` (and every individual stride fits in `i32`). Uses `i128`

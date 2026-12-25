@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2024 Apple Inc.
+// Adapts MLX v0.33.0 compiled Metal kernel grid schedules (MIT, see THIRD-PARTY-MLX.txt and packages/groups/fusion/NOTICE).
 // Composable MapCore schedules for `mlx_*` compiled elementwise fusions (`#1351`).
 // Assembled after the flattened stock MLX operator prelude, `qs_kernel.h`, and the generated ABI header.
 

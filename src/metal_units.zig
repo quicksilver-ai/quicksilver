@@ -53,6 +53,15 @@ pub const COMPILED_JIT_PREAMBLE_MSL: []const u8 = gen_units.COMPILED_JIT_PREAMBL
 pub const HeaderInput = kg_llm.HeaderInput;
 pub const BufferSlot = kg_fusion_msl.BufferSlot;
 
+/// Build-generated KGDAG launch parameter structs emitted by `qs-fusion-gen` from
+/// `quickgroup_fusion.mlx_compiled_graphs` single-owner `HostParamsType`s (`#519`, `#1351`).
+pub const MlxElemContigParams = kg_fusion_msl.MlxElemContigParams;
+pub const MlxSwigluOaiContigParams = kg_fusion_msl.MlxSwigluOaiContigParams;
+pub const MlxGdnGParams = kg_fusion_msl.MlxGdnGParams;
+pub const MlxStrided1Params = kg_fusion_msl.MlxStrided1Params;
+pub const MlxStrided2Params = kg_fusion_msl.MlxStrided2Params;
+pub const MlxSwigluOaiStridedParams = kg_fusion_msl.MlxSwigluOaiStridedParams;
+
 pub const Unit = struct {
     id: ?UnitId = null,
     name: []const u8,

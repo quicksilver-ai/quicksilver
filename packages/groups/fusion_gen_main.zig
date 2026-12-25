@@ -497,6 +497,21 @@ fn emitManifestTsv(
     return allocator.dupe(u8, buf.written());
 }
 
+fn writeHostParamsStruct(
+    w: *std.Io.Writer,
+    comptime name: []const u8,
+    comptime root: tree.Root,
+) !void {
+    const HostT = params.HostParamsType(root);
+    const info = @typeInfo(HostT).@"struct";
+    try w.print("pub const {s} = extern struct {{\n", .{name});
+    try w.writeAll("    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;\n");
+    inline for (info.field_names, info.field_types) |fname, ftype| {
+        try w.print("    {s}: {s},\n", .{ fname, @typeName(ftype) });
+    }
+    try w.writeAll("};\n\n");
+}
+
 fn emitFusionMetalUnitsModule(
     allocator: std.mem.Allocator,
     entries: []const KernelModuleEntry,
@@ -514,15 +529,21 @@ fn emitFusionMetalUnitsModule(
             break;
         }
     }
-    if (has_any_params) {
-        try zw.writeAll("const kernel_abi = @import(\"quickgroup_common_header\").kernel_abi;\n\n");
-    }
+    try zw.writeAll("const kernel_abi = @import(\"quickgroup_common_header\").kernel_abi;\n\n");
     try zw.writeAll("pub const MathMode = enum { fast, precise, mlx_safe, mlx_stock };\n");
     try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n");
     try zw.writeAll("pub const BufferSlot = struct {\n");
     try zw.writeAll("    name: []const u8,\n");
     try zw.writeAll("    index: u32,\n");
     try zw.writeAll("};\n\n");
+    // Build-generated launch parameter structs derived from single-owner KGDAG HostParamsType (#519).
+    const mc = fusion.mlx_compiled_graphs;
+    try writeHostParamsStruct(zw, "MlxElemContigParams", mc.graph_mlx_u1_silu_v_bf16.single);
+    try writeHostParamsStruct(zw, "MlxSwigluOaiContigParams", mc.graph_mlx_b2_swiglu_oai_vv_bf16.single);
+    try writeHostParamsStruct(zw, "MlxGdnGParams", mc.graph_mlx_gdn_g_bf16_bf16.single);
+    try writeHostParamsStruct(zw, "MlxStrided1Params", mc.graph_mlx_u1_silu_g_bf16.single);
+    try writeHostParamsStruct(zw, "MlxStrided2Params", mc.graph_mlx_b2_swiglu_g_bf16.single);
+    try writeHostParamsStruct(zw, "MlxSwigluOaiStridedParams", mc.graph_mlx_b2_swiglu_oai_g_bf16.single);
     try zw.writeAll("pub const UnitSpec = struct {\n");
     try zw.writeAll("    name: []const u8,\n");
     try zw.writeAll("    fn_name: [:0]const u8,\n");
@@ -1113,6 +1134,8 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
     try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".modes = &.{.fast}") != null);
     try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".modes = &.{.mlx_safe}") != null);
     try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".metal_std = .metal4_0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, "pub const MlxStrided2Params = extern struct {\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, "pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;\n") != null);
 
     try std.testing.expect(std.mem.indexOf(
         u8,

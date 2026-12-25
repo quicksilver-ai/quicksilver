@@ -439,13 +439,23 @@ fn waitForFusion(program: Program, use: Use, out: []u16) !void {
     return error.NeverFused;
 }
 
-// ── Exhaustive KGDAG vs Stock MLX 0.33.0 compiled kernel parity (all 146 contiguous + GDN graphs) ──
+// ── Exhaustive KGDAG vs vendored MLX 0.33.0 operator functor reference (all 146 contiguous + GDN graphs) ──
 
 const kgdag_compiled = qs.mlx.kgdag_compiled;
 
-/// Stock MLX 0.33.0 compiled Metal source (verbatim `utils.h`/`unary_ops.h`/`binary_ops.h` functors
-/// in `.mlx_safe`, matching `mlx/backend/metal/compiled.cpp`) covering all 25 prebuilt chains.
-const STOCK_REF_SRC: []const u8 = qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++
+const StockRefParams = extern struct {
+    pub const qs_kernel_abi: qs.kernel_abi.ParamsTag = .generated;
+    n: u32,
+    op: u32,
+    p0: u32,
+    p1: u32,
+    p2: u32,
+};
+
+/// Vendored MLX 0.33.0 operator functor reference (verbatim `utils.h`/`unary_ops.h`/`binary_ops.h`
+/// functors in `.mlx_safe`) covering all 25 prebuilt chains; real stock MLX parity is checked
+/// separately by `scripts/abi/cases/compile.tsv` and the unfused `mlx_*` closure tests below.
+const MLX_FUNCTOR_REF_SRC: []const u8 = qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++ qs.kernel_abi.mslStruct(StockRefParams) ++
     \\template <typename T>
     \\METAL_FUNC T ref_u1(T x, uint op) {
     \\  switch (op) {
@@ -509,17 +519,16 @@ const STOCK_REF_SRC: []const u8 = qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++
     \\    }
     \\  }
     \\}
-    \\struct RefParams { uint n; uint op; uint p0; uint p1; uint p2; };
     \\#define DEF_REF_U1(Suf, T) \
-    \\[[kernel]] void stock_ref_u1_##Suf(device const T* x [[buffer(0)]], device T* out [[buffer(1)]], constant RefParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) { \
+    \\[[kernel]] void stock_ref_u1_##Suf(device const T* x [[buffer(0)]], device T* out [[buffer(1)]], constant StockRefParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) { \
     \\  if (i < p.n) out[i] = ref_u1(x[i], p.op); \
     \\}
     \\#define DEF_REF_B2(Suf, T) \
-    \\[[kernel]] void stock_ref_b2_##Suf(device const T* a [[buffer(0)]], device const T* b [[buffer(1)]], device T* out [[buffer(2)]], constant RefParams& p [[buffer(3)]], uint i [[thread_position_in_grid]]) { \
+    \\[[kernel]] void stock_ref_b2_##Suf(device const T* a [[buffer(0)]], device const T* b [[buffer(1)]], device T* out [[buffer(2)]], constant StockRefParams& p [[buffer(3)]], uint i [[thread_position_in_grid]]) { \
     \\  if (i < p.n) out[i] = ref_b2(a[i], b[i], p.op, p.p0, p.p1, p.p2); \
     \\}
     \\#define DEF_REF_GDN(Suf, T, TA) \
-    \\[[kernel]] void stock_ref_gdn_##Suf(device const TA* al [[buffer(0)]], device const T* a [[buffer(1)]], device const T* b [[buffer(2)]], device const T* db [[buffer(3)]], device float* og [[buffer(4)]], device T* ob [[buffer(5)]], constant RefParams& p [[buffer(6)]], uint i [[thread_position_in_grid]]) { \
+    \\[[kernel]] void stock_ref_gdn_##Suf(device const TA* al [[buffer(0)]], device const T* a [[buffer(1)]], device const T* b [[buffer(2)]], device const T* db [[buffer(3)]], device float* og [[buffer(4)]], device T* ob [[buffer(5)]], constant StockRefParams& p [[buffer(6)]], uint i [[thread_position_in_grid]]) { \
     \\  if (i >= p.n) return; \
     \\  uint h = i % p.op; \
     \\  float ne = Negative()(Exp()(static_cast<float>(al[h]))); \
@@ -539,8 +548,6 @@ const STOCK_REF_SRC: []const u8 = qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++
     \\DEF_REF_GDN(f16_f32, half, float)
     \\DEF_REF_GDN(f32_f32, float, float)
 ;
-
-const StockRefParams = extern struct { n: u32, op: u32, p0: u32, p1: u32, p2: u32 };
 
 const StockRefU1Arg = enum { x, out };
 const StockRefB2Arg = enum { a, b, out };
@@ -674,7 +681,7 @@ test "fusion_mlx: all 96 KGDAG 1-input contiguous kernels (v and vn) match Stock
             .float32 => "f32",
             else => unreachable,
         };
-        const ref_pso = try compile(&ctx, STOCK_REF_SRC, "stock_ref_u1_" ++ suf);
+        const ref_pso = try compile(&ctx, MLX_FUNCTOR_REF_SRC, "stock_ref_u1_" ++ suf);
         const ref_c = comptime stockRefU1Contract(dt);
         for (shapes) |n| {
             const ni: i32 = @intCast(n);
@@ -723,7 +730,7 @@ test "fusion_mlx: all 40 KGDAG 2-input contiguous kernels (vv and vvn) match Sto
             .float32 => "f32",
             else => unreachable,
         };
-        const ref_pso = try compile(&ctx, STOCK_REF_SRC, "stock_ref_b2_" ++ suf);
+        const ref_pso = try compile(&ctx, MLX_FUNCTOR_REF_SRC, "stock_ref_b2_" ++ suf);
         const ref_c = comptime stockRefB2Contract(dt);
         const oai_alpha = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 1.702).?;
         const oai_limit = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 7.0).?;
@@ -786,7 +793,7 @@ test "fusion_mlx: all 10 KGDAG GDN gdn_g and gdn_g_beta kernels match Stock MLX 
         .{ .a = .float32, .al = .float32, .suf = "f32_f32" },
     };
     inline for (pairs) |pair| {
-        const ref_pso = try compile(&ctx, STOCK_REF_SRC, "stock_ref_gdn_" ++ pair.suf);
+        const ref_pso = try compile(&ctx, MLX_FUNCTOR_REF_SRC, "stock_ref_gdn_" ++ pair.suf);
         const ref_c = comptime stockRefGdnContract(pair.a, pair.al);
         const hi: i32 = @intCast(heads);
         var al = try test_operands.allocOut(&ctx, &.{hi}, pair.al);
@@ -901,14 +908,26 @@ fn materializeStridedView(
     }
 }
 
+fn expectExactAbiMatch(comptime HostT: type, comptime LocalT: type) !void {
+    try std.testing.expectEqual(@sizeOf(HostT), @sizeOf(LocalT));
+    try std.testing.expectEqual(@alignOf(HostT), @alignOf(LocalT));
+    const hi = @typeInfo(HostT).@"struct";
+    const li = @typeInfo(LocalT).@"struct";
+    try std.testing.expectEqual(hi.field_names.len, li.field_names.len);
+    inline for (hi.field_names, hi.field_types, li.field_names, li.field_types) |hn, ht, ln, lt| {
+        try std.testing.expectEqualStrings(hn, ln);
+        try std.testing.expectEqual(ht, lt);
+    }
+}
+
 test "fusion_mlx: kgdag_compiled params and buffer slots match mlx_compiled_graphs ABI" {
     const mc = fusion.mlx_compiled_graphs;
-    try std.testing.expectEqual(@sizeOf(mc.ElemContigParams), @sizeOf(kgdag_compiled.ContigParams));
-    try std.testing.expectEqual(@sizeOf(mc.SwigluOaiContigParams), @sizeOf(kgdag_compiled.SwigluOaiParams));
-    try std.testing.expectEqual(@sizeOf(mc.GdnGParams), @sizeOf(kgdag_compiled.GdnGParams));
-    try std.testing.expectEqual(@sizeOf(mc.Strided1Params), @sizeOf(kgdag_compiled.Strided1Params));
-    try std.testing.expectEqual(@sizeOf(mc.Strided2Params), @sizeOf(kgdag_compiled.Strided2Params));
-    try std.testing.expectEqual(@sizeOf(mc.SwigluOaiStridedParams), @sizeOf(kgdag_compiled.SwigluOaiStridedParams));
+    try expectExactAbiMatch(mc.ElemContigParams, kgdag_compiled.ContigParams);
+    try expectExactAbiMatch(mc.SwigluOaiContigParams, kgdag_compiled.SwigluOaiParams);
+    try expectExactAbiMatch(mc.GdnGParams, kgdag_compiled.GdnGParams);
+    try expectExactAbiMatch(mc.Strided1Params, kgdag_compiled.Strided1Params);
+    try expectExactAbiMatch(mc.Strided2Params, kgdag_compiled.Strided2Params);
+    try expectExactAbiMatch(mc.SwigluOaiStridedParams, kgdag_compiled.SwigluOaiStridedParams);
 
     try std.testing.expectEqual(@as(u32, 0), comptime common.fusionBufSlot(mc.graph_mlx_u1_silu_g_bf16.single, "x_in"));
     try std.testing.expectEqual(@as(u32, 1), comptime common.fusionBufSlot(mc.graph_mlx_u1_silu_g_bf16.single, "y_out"));
@@ -921,7 +940,7 @@ test "fusion_mlx: kgdag_compiled params and buffer slots match mlx_compiled_grap
     try std.testing.expectEqual(@as(u32, 3), comptime common.fusionParamsSlot(mc.graph_mlx_b2_swiglu_oai_g_bf16.single));
 }
 
-test "fusion_mlx: all 48 KGDAG 1-input strided kernels match Stock MLX 0.33.0 across 1D/2D/7D-flipped/8D-transposed views" {
+test "fusion_mlx: all 48 KGDAG 1-input strided kernels match vendored MLX functors across 1D/2D-wpt/5D/6D/7D/8D views" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -931,12 +950,22 @@ test "fusion_mlx: all 48 KGDAG 1-input strided kernels match Stock MLX 0.33.0 ac
         base_elem: usize,
         raw_elems: usize,
         total: u32,
+        want_wpt_gt1: bool = false,
+        want_ndim: ?u32 = null,
     };
     const cases = [_]StridedCase{
         // 1D flipped negative-stride view: x[::-1]
         .{ .shape = &.{257}, .strides = &.{-1}, .base_elem = 256, .raw_elems = 257, .total = 257 },
         // 2D transposed view: [17, 19]^T -> [19, 17]
         .{ .shape = &.{ 19, 17 }, .strides = &.{ 1, 19 }, .base_elem = 0, .raw_elems = 323, .total = 323 },
+        // 2D padded-row view with unit inner stride, total >= 65536, odd dim0 (wpt = 2, tail != 0)
+        .{ .shape = &.{ 256, 259 }, .strides = &.{ 300, 1 }, .base_elem = 0, .raw_elems = 256 * 300, .total = 256 * 259, .want_wpt_gt1 = true, .want_ndim = 2 },
+        // 2D wide broadcast-row view with dim0 >= 65536 (wpt = 4 for bf16/f16, 2 for f32, tail != 0)
+        .{ .shape = &.{ 2, 65537 }, .strides = &.{ 0, 1 }, .base_elem = 0, .raw_elems = 65537, .total = 2 * 65537, .want_wpt_gt1 = true, .want_ndim = 2 },
+        // Non-collapsing 5D strided view (non-contiguous strides across all 5 dims)
+        .{ .shape = &.{ 2, 3, 2, 3, 2 }, .strides = &.{ 108, 24, 10, 1, 3 }, .base_elem = 0, .raw_elems = 256, .total = 72, .want_ndim = 5 },
+        // Non-collapsing 6D strided view (non-contiguous strides across all 6 dims)
+        .{ .shape = &.{ 2, 2, 2, 2, 2, 3 }, .strides = &.{ 120, 48, 20, 8, 1, 2 }, .base_elem = 0, .raw_elems = 256, .total = 96, .want_ndim = 6 },
         // 7D flipped negative-stride view
         .{ .shape = &.{ 2, 2, 2, 2, 2, 2, 3 }, .strides = &.{ -96, -48, -24, -12, -6, -3, -1 }, .base_elem = 191, .raw_elems = 192, .total = 192 },
         // 8D transposed non-contiguous view (axes swapped pairwise)
@@ -952,7 +981,7 @@ test "fusion_mlx: all 48 KGDAG 1-input strided kernels match Stock MLX 0.33.0 ac
             .float32 => "f32",
             else => unreachable,
         };
-        const ref_pso = try compile(&ctx, STOCK_REF_SRC, "stock_ref_u1_" ++ suf);
+        const ref_pso = try compile(&ctx, MLX_FUNCTOR_REF_SRC, "stock_ref_u1_" ++ suf);
         const ref_c = comptime stockRefU1Contract(dt);
         for (cases, 0..) |sc, ci| {
             var raw = try test_operands.allocOut(&ctx, &.{@intCast(sc.raw_elems)}, dt);
@@ -975,6 +1004,8 @@ test "fusion_mlx: all 48 KGDAG 1-input strided kernels match Stock MLX 0.33.0 ac
                 x_view.strides[ax] = s_i;
             }
             const pl = kgdag_compiled.planUnaryStrided(dt, sc.shape, sc.strides, sc.total) orelse return error.ExpectedPlan;
+            if (sc.want_wpt_gt1) try std.testing.expect(pl.params.wpt > 1);
+            if (sc.want_ndim) |wn| try std.testing.expectEqual(wn, pl.params.ndim);
 
             for (kinds, 0..) |k, op_idx| {
                 var cb = try ctx.beginCommandBuffer(false);
@@ -999,7 +1030,7 @@ test "fusion_mlx: all 48 KGDAG 1-input strided kernels match Stock MLX 0.33.0 ac
     }
 }
 
-test "fusion_mlx: all 20 KGDAG 2-input strided/broadcast kernels match Stock MLX 0.33.0 across sv/vs/ss/2D/7D-flipped/8D-transposed views" {
+test "fusion_mlx: all 20 KGDAG 2-input strided/broadcast kernels match vendored MLX functors across sv/vs/ss/2D-wpt/5D/6D/7D/8D views" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -1013,17 +1044,27 @@ test "fusion_mlx: all 20 KGDAG 2-input strided/broadcast kernels match Stock MLX
         a_raw: usize,
         b_raw: usize,
         total: u32,
+        want_wpt_gt1: bool = false,
+        want_ndim: ?u32 = null,
     };
     const cases = [_]StridedBinCase{
         // ScalarVector (small + large WPT=4/2 tail)
         .{ .bopt = .ScalarVector, .shape = &.{257}, .a_strides = &.{0}, .b_strides = &.{1}, .a_base = 0, .b_base = 0, .a_raw = 1, .b_raw = 257, .total = 257 },
-        .{ .bopt = .ScalarVector, .shape = &.{65539}, .a_strides = &.{0}, .b_strides = &.{1}, .a_base = 0, .b_base = 0, .a_raw = 1, .b_raw = 65539, .total = 65539 },
+        .{ .bopt = .ScalarVector, .shape = &.{65539}, .a_strides = &.{0}, .b_strides = &.{1}, .a_base = 0, .b_base = 0, .a_raw = 1, .b_raw = 65539, .total = 65539, .want_wpt_gt1 = true },
         // VectorScalar
         .{ .bopt = .VectorScalar, .shape = &.{257}, .a_strides = &.{1}, .b_strides = &.{0}, .a_base = 0, .b_base = 0, .a_raw = 257, .b_raw = 1, .total = 257 },
-        // ScalarScalar
+        // ScalarScalar (1-element)
         .{ .bopt = .ScalarScalar, .shape = &.{1}, .a_strides = &.{0}, .b_strides = &.{0}, .a_base = 0, .b_base = 0, .a_raw = 1, .b_raw = 1, .total = 1 },
         // 2D transposed A + broadcast row B
         .{ .bopt = .General, .shape = &.{ 19, 17 }, .a_strides = &.{ 1, 19 }, .b_strides = &.{ 0, 1 }, .a_base = 0, .b_base = 0, .a_raw = 323, .b_raw = 17, .total = 323 },
+        // 2D padded-row view with unit inner stride, total >= 65536, odd dim0 (wpt = 2, tail != 0)
+        .{ .bopt = .General, .shape = &.{ 256, 259 }, .a_strides = &.{ 300, 1 }, .b_strides = &.{ 280, 1 }, .a_base = 0, .b_base = 0, .a_raw = 256 * 300, .b_raw = 256 * 280, .total = 256 * 259, .want_wpt_gt1 = true, .want_ndim = 2 },
+        // 2D wide broadcast-row view with dim0 >= 65536 (wpt = 4 for bf16/f16, 2 for f32, tail != 0)
+        .{ .bopt = .General, .shape = &.{ 2, 65537 }, .a_strides = &.{ 65537, 1 }, .b_strides = &.{ 0, 1 }, .a_base = 0, .b_base = 0, .a_raw = 2 * 65537, .b_raw = 65537, .total = 2 * 65537, .want_wpt_gt1 = true, .want_ndim = 2 },
+        // Non-collapsing 5D strided A + broadcast/strided B
+        .{ .bopt = .General, .shape = &.{ 2, 3, 2, 3, 2 }, .a_strides = &.{ 108, 24, 10, 1, 3 }, .b_strides = &.{ 0, 24, 10, 1, 3 }, .a_base = 0, .b_base = 0, .a_raw = 256, .b_raw = 256, .total = 72, .want_ndim = 5 },
+        // Non-collapsing 6D strided A + 6D strided B
+        .{ .bopt = .General, .shape = &.{ 2, 2, 2, 2, 2, 3 }, .a_strides = &.{ 120, 48, 20, 8, 1, 2 }, .b_strides = &.{ 48, 120, 8, 20, 0, 1 }, .a_base = 0, .b_base = 0, .a_raw = 256, .b_raw = 256, .total = 96, .want_ndim = 6 },
         // 7D flipped negative-stride A + 7D strided B
         .{ .bopt = .General, .shape = &.{ 2, 2, 2, 2, 2, 2, 3 }, .a_strides = &.{ -96, -48, -24, -12, -6, -3, -1 }, .b_strides = &.{ 0, 24, 12, 6, 3, 1, 48 }, .a_base = 191, .b_base = 0, .a_raw = 192, .b_raw = 192, .total = 192 },
         // 8D transposed A + 8D differently transposed B
@@ -1039,7 +1080,7 @@ test "fusion_mlx: all 20 KGDAG 2-input strided/broadcast kernels match Stock MLX
             .float32 => "f32",
             else => unreachable,
         };
-        const ref_pso = try compile(&ctx, STOCK_REF_SRC, "stock_ref_b2_" ++ suf);
+        const ref_pso = try compile(&ctx, MLX_FUNCTOR_REF_SRC, "stock_ref_b2_" ++ suf);
         const ref_c = comptime stockRefB2Contract(dt);
         const oai_alpha = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 1.702).?;
         const oai_limit = qs.mlx.compile_fuse.f32ToDTypeBits(dt, 7.0).?;
@@ -1076,6 +1117,8 @@ test "fusion_mlx: all 20 KGDAG 2-input strided/broadcast kernels match Stock MLX
                 b_view.strides[ax] = sb;
             }
             const pl = kgdag_compiled.planBinaryStrided(dt, sc.bopt, sc.shape, sc.a_strides, sc.b_strides, sc.total) orelse return error.ExpectedPlan;
+            if (sc.want_wpt_gt1) try std.testing.expect(pl.params.wpt > 1);
+            if (sc.want_ndim) |wn| try std.testing.expectEqual(wn, pl.params.ndim);
 
             inline for (kinds, 0..) |k, op_idx| {
                 if (comptime k.supports(dt)) {
@@ -1178,6 +1221,154 @@ test "fusion_mlx: mlx_compile routes contiguous, flipped negative-stride, and tr
         var want_bits: [n]u16 = undefined;
         var got_bits: [n]u16 = undefined;
         try read(ref_arr, &want_bits);
+        try read(got_arr, &got_bits);
+        try std.testing.expectEqualSlices(u16, &want_bits, &got_bits);
+    }
+    try case.finish();
+}
+
+fn swigluBody(out: *abi.mlx_vector_array, in: abi.mlx_vector_array, _: ?*anyopaque) callconv(.c) c_int {
+    const st = abi.mlx_default_gpu_stream_new();
+    var a: [5]abi.mlx_array = undefined;
+    for (&a) |*v| v.* = abi.mlx_array_new();
+    defer for (a) |v| {
+        _ = abi.mlx_array_free(v);
+    };
+    if (abi.mlx_vector_array_get(&a[0], in, 0) != 0) return -1;
+    if (abi.mlx_vector_array_get(&a[1], in, 1) != 0) return -1;
+    if (abi.mlx_sigmoid(&a[2], a[0], st) != 0) return -1;
+    if (abi.mlx_multiply(&a[3], a[0], a[2], st) != 0) return -1;
+    if (abi.mlx_multiply(&a[4], a[3], a[1], st) != 0) return -1;
+    if (out.ctx != null) _ = abi.mlx_vector_array_free(out.*);
+    out.* = abi.mlx_vector_array_new_value(a[4]);
+    return 0;
+}
+
+test "fusion_mlx: compiled swiglu on broadcast scalars [64, 64] and col-contiguous+broadcast allocates full row-contiguous output" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const a = std.testing.allocator;
+    const st = abi.mlx_default_gpu_stream_new();
+
+    const raw_swiglu = abi.mlx_closure_new_func_payload(swigluBody, null, null);
+    defer _ = abi.mlx_closure_free(raw_swiglu);
+    var comp_swiglu: abi.mlx_closure = .{ .ctx = null };
+    try call(abi.mlx_compile(&comp_swiglu, raw_swiglu, false));
+    defer _ = abi.mlx_closure_free(comp_swiglu);
+
+    var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x5700_6464 });
+    defer case.deinit();
+    const opts: test_operands.InputOpts = .{ .layout = .packed_no_contract };
+    const sa0 = (try case.mlxScalar("sa", .bfloat16, .seeded)).mlx_arr.?;
+    const sb0 = (try case.mlxScalar("sb", .bfloat16, .seeded)).mlx_arr.?;
+    const shape11 = [_]c_int{ 1, 1 };
+    var sa = abi.mlx_array_new();
+    defer _ = abi.mlx_array_free(sa);
+    var sb = abi.mlx_array_new();
+    defer _ = abi.mlx_array_free(sb);
+    try call(abi.mlx_reshape(&sa, sa0, &shape11, 2, st));
+    try call(abi.mlx_reshape(&sb, sb0, &shape11, 2, st));
+    const bc_shape = [_]c_int{ 64, 64 };
+    var ba = abi.mlx_array_new();
+    defer _ = abi.mlx_array_free(ba);
+    var bb = abi.mlx_array_new();
+    defer _ = abi.mlx_array_free(bb);
+    try call(abi.mlx_broadcast_to(&ba, sa, &bc_shape, 2, st));
+    try call(abi.mlx_broadcast_to(&bb, sb, &bc_shape, 2, st));
+
+    // 1. Two broadcast scalars [64, 64] (both data_size == 1, out_elems == 4096)
+    {
+        const before = qs.mlx.compile_fuse.statsSnapshot();
+        const pair = [_]abi.mlx_array{ ba, bb };
+        const ins = abi.mlx_vector_array_new_data(&pair, 2);
+        var outs = abi.mlx_vector_array_new();
+        const rc = abi.mlx_closure_apply(&outs, comp_swiglu, ins);
+        _ = abi.mlx_vector_array_free(ins);
+        try call(rc);
+        var got_arr = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(got_arr);
+        try call(abi.mlx_vector_array_get(&got_arr, outs, 0));
+        _ = abi.mlx_vector_array_free(outs);
+        const after = qs.mlx.compile_fuse.statsSnapshot();
+        try std.testing.expect(after.fused_total > before.fused_total);
+        try std.testing.expectEqual(before.generated_total, after.generated_total);
+
+        try call(abi.mlx_array_eval(got_arr));
+        try std.testing.expectEqual(@as(usize, 2), abi.mlx_array_ndim(got_arr));
+        try std.testing.expectEqual(@as(usize, 4096), abi.mlx_array_size(got_arr));
+        const box: *const qs.mlx.ArrayBox = @ptrCast(@alignCast(got_arr.ctx.?));
+        try std.testing.expectEqual(@as(usize, 4096), box.data_size);
+        const strides = abi.mlx_array_strides(got_arr);
+        try std.testing.expectEqual(@as(usize, 64), strides[0]);
+        try std.testing.expectEqual(@as(usize, 1), strides[1]);
+
+        var sig = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(sig);
+        var silu = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(silu);
+        var ref_arr = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(ref_arr);
+        try call(abi.mlx_sigmoid(&sig, ba, st));
+        try call(abi.mlx_multiply(&silu, ba, sig, st));
+        try call(abi.mlx_multiply(&ref_arr, silu, bb, st));
+
+        var ref_contig = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(ref_contig);
+        try call(abi.mlx_contiguous(&ref_contig, ref_arr, false, st));
+
+        var want_bits: [4096]u16 = undefined;
+        var got_bits: [4096]u16 = undefined;
+        try read(ref_contig, &want_bits);
+        try read(got_arr, &got_bits);
+        try std.testing.expectEqualSlices(u16, &want_bits, &got_bits);
+    }
+
+    // 2. Col-contiguous [64, 64] + broadcast [1, 1] scalar (VectorScalar layout-order guard)
+    {
+        const x2d = (try case.mlxInput("x64", .bfloat16, &.{ 64, 64 }, opts)).mlx_arr.?;
+        var x_t = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(x_t);
+        try call(abi.mlx_transpose(&x_t, x2d, st));
+
+        const before = qs.mlx.compile_fuse.statsSnapshot();
+        const pair = [_]abi.mlx_array{ x_t, sb };
+        const ins = abi.mlx_vector_array_new_data(&pair, 2);
+        var outs = abi.mlx_vector_array_new();
+        const rc = abi.mlx_closure_apply(&outs, comp_swiglu, ins);
+        _ = abi.mlx_vector_array_free(ins);
+        try call(rc);
+        var got_arr = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(got_arr);
+        try call(abi.mlx_vector_array_get(&got_arr, outs, 0));
+        _ = abi.mlx_vector_array_free(outs);
+        const after = qs.mlx.compile_fuse.statsSnapshot();
+        try std.testing.expect(after.fused_total > before.fused_total);
+        try std.testing.expectEqual(before.generated_total, after.generated_total);
+
+        try call(abi.mlx_array_eval(got_arr));
+        const box: *const qs.mlx.ArrayBox = @ptrCast(@alignCast(got_arr.ctx.?));
+        try std.testing.expectEqual(@as(usize, 4096), box.data_size);
+        const strides = abi.mlx_array_strides(got_arr);
+        try std.testing.expectEqual(@as(usize, 64), strides[0]);
+        try std.testing.expectEqual(@as(usize, 1), strides[1]);
+
+        var sig = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(sig);
+        var silu = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(silu);
+        var ref_arr = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(ref_arr);
+        try call(abi.mlx_sigmoid(&sig, x_t, st));
+        try call(abi.mlx_multiply(&silu, x_t, sig, st));
+        try call(abi.mlx_multiply(&ref_arr, silu, sb, st));
+
+        var ref_contig = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(ref_contig);
+        try call(abi.mlx_contiguous(&ref_contig, ref_arr, false, st));
+
+        var want_bits: [4096]u16 = undefined;
+        var got_bits: [4096]u16 = undefined;
+        try read(ref_contig, &want_bits);
         try read(got_arr, &got_bits);
         try std.testing.expectEqualSlices(u16, &want_bits, &got_bits);
     }

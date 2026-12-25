@@ -451,7 +451,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const fusion_msl_root_lp: std.Build.LazyPath = opts.fusion_metal_units orelse blk: {
         const stub_wf = b.addWriteFiles();
         break :blk stub_wf.add("fusion_metal_units_stub.zig",
-            \\pub const MathMode = enum { fast, precise, mlx_safe };
+            \\pub const MathMode = enum { fast, precise, mlx_safe, mlx_stock };
             \\pub const MetalStd = enum { metal3_2, metal4_0 };
             \\pub const BufferSlot = struct {
             \\    name: []const u8,
