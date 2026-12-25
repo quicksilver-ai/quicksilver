@@ -11,7 +11,7 @@ if ! command -v python3 >/dev/null 2>&1 || { [ "$(uname -s)" = "Darwin" ] && [ "
   exit 1
 fi
 exec python3 -I - "$@" <<'PY'
-import argparse, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, subprocess, tarfile, tempfile
+import argparse, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, subprocess, tarfile, tempfile, time
 from pathlib import Path
 
 parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -76,6 +76,40 @@ def select_latest_qpk_version(pages):
         raise SystemExit(f'no published qpk-v* release found in {repo}')
     return best[1]
 
+def curl_download(url, out_path, label, headers=()):
+    # Do NOT pass `--retry` to curl: curl 8.14.1 (macOS 27.3) swallows non-retryable
+    # transfer errors (18 truncated body, 22 HTTP 404/4xx, 33, 63) and exits 0.
+    cmd = ['curl', '-q', '-fsSL', '--proto', '=https', '-w', '%{http_code}']
+    for h in headers:
+        cmd.extend(['-H', h])
+    cmd.extend(['-o', str(out_path), url])
+    transient_curl_rcs = (6, 7, 28, 35, 52, 56)
+    transient_http_codes = ('429', '500', '502', '503', '504')
+    last_err = ''
+    for attempt in range(3):
+        if out_path.exists():
+            out_path.unlink()
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        http_code = res.stdout.strip()
+        if res.returncode == 0 and http_code == '200':
+            return
+        if out_path.exists():
+            out_path.unlink()
+        if re.fullmatch(r'[0-9]{3}', http_code) and http_code not in ('200', '000'):
+            last_err = f'failed to download {label}: HTTP {http_code} ({url})'
+            retryable = http_code in transient_http_codes
+        elif res.returncode != 0:
+            last_err = f'failed to download {label}: curl exited {res.returncode} ({url})'
+            retryable = res.returncode in transient_curl_rcs
+        else:
+            last_err = f'failed to download {label}: unexpected HTTP status {http_code or "000"} ({url})'
+            retryable = False
+        if retryable and attempt < 2:
+            time.sleep(1)
+            continue
+        raise SystemExit(last_err)
+    raise SystemExit(last_err)
+
 def resolve_latest_version():
     max_pages = 10
     if releases_json_dir_env is not None:
@@ -106,25 +140,25 @@ def resolve_latest_version():
             raise SystemExit('invalid release tag in provenance.json')
         return m.group(1)
     pages = []
-    for page_num in range(1, max_pages + 1):
-        api_url = f'https://api.github.com/repos/{repo}/releases?per_page=100&page={page_num}'
-        raw = subprocess.check_output(
-            [
-                'curl', '-q', '-fsSL', '--proto', '=https', '--retry', '2',
-                '-H', 'Accept: application/vnd.github+json',
-                '-H', 'User-Agent: qpk-installer',
+    with tempfile.TemporaryDirectory(prefix='qpk-releases-') as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for page_num in range(1, max_pages + 1):
+            api_url = f'https://api.github.com/repos/{repo}/releases?per_page=100&page={page_num}'
+            page_file = tmp_root / f'page-{page_num}.json'
+            curl_download(
                 api_url,
-            ],
-            text=True,
-        )
-        releases = json.loads(raw)
-        if not isinstance(releases, list):
-            raise SystemExit('unexpected GitHub releases response')
-        if not releases:
-            break
-        pages.append(releases)
-        if len(releases) < 100:
-            break
+                page_file,
+                f'GitHub releases page {page_num}',
+                headers=('Accept: application/vnd.github+json', 'User-Agent: qpk-installer'),
+            )
+            releases = json.loads(page_file.read_text(encoding='utf-8'))
+            if not isinstance(releases, list):
+                raise SystemExit('unexpected GitHub releases response')
+            if not releases:
+                break
+            pages.append(releases)
+            if len(releases) < 100:
+                break
     return select_latest_qpk_version(pages)
 
 version = None
@@ -177,7 +211,7 @@ def fetch(name):
         shutil.copyfile(args.release_dir/name, path)
     else:
         url = f'https://github.com/{repo}/releases/download/{tag}/{name}'
-        subprocess.run(['curl','-q','-fsSL','--proto','=https','--retry','2','-o',path,url], check=True)
+        curl_download(url, path, name)
     return path
 
 def verified(name):

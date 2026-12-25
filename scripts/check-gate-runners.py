@@ -522,7 +522,50 @@ def check_static(
                     errs=errs,
                 )
 
+    check_no_curl_retry(repo_root, errs)
     return errs, len(by_script)
+
+
+_CURL_RETRY_TOKEN_RE = re.compile(r"(?:^|[\s'\"\[,(])--retry(?:$|[\s'\"\],)=])")
+
+
+def check_no_curl_retry(repo_root: pathlib.Path, errs: list[str]) -> None:
+    """Enforce that no non-test script or package passes `--retry` to `curl` (#1595).
+    Apple curl 8.14.1 exits 0 on non-retryable transfer errors whenever `--retry` is set."""
+    exts = frozenset({".sh", ".py", ".zig", ".rb", ".yml", ".yaml"})
+    for root_name in ("scripts", "packages", "src", ".github"):
+        base = repo_root / root_name
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*")):
+            if not p.is_file() or p.is_symlink() or p.suffix not in exts:
+                continue
+            name = p.name
+            if (
+                name.startswith("test-")
+                or name.startswith("test_")
+                or name.endswith("_test.zig")
+                or name.endswith("_tests.zig")
+                or name == "tests.zig"
+            ):
+                continue
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "curl" not in text or "--retry" not in text:
+                continue
+            rel = p.relative_to(repo_root).as_posix()
+            if rel == "scripts/check-gate-runners.py":
+                continue
+            for lineno, line in enumerate(text.splitlines(), 1):
+                stripped = line.lstrip()
+                if stripped.startswith("#") or stripped.startswith("//"):
+                    continue
+                if _CURL_RETRY_TOKEN_RE.search(line):
+                    errs.append(
+                        f"{rel}:{lineno}: curl must not pass --retry (curl 8.14.1 exits 0 on non-retryable errors; #1595)"
+                    )
 
 
 def event_matches(when: str, event_name: str) -> bool:

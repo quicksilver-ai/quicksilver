@@ -147,7 +147,7 @@ mkdir -p "$OUT_DIR"
 if CURL_CA_BUNDLE="$TMP/cert.pem" \
    bash "$TEST_FETCH" flaky "$OUT_DIR/recovered.bin" >"$TMP/t1.log" 2>&1 \
    && cmp -s "$PAYLOAD" "$OUT_DIR/recovered.bin" \
-   && python3 -c "import json; d=json.load(open('$COUNT_FILE')); assert d['/flaky'] == 2, d" \
+   && python3 -c "import json; d=json.load(open('$COUNT_FILE')); assert d['/flaky'] == 3, d" \
    && [ "$(find "$OUT_DIR" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = "1" ]; then
   pass "F01 truncated transfer retries and recovers with exact SHA256"
 else
@@ -170,15 +170,19 @@ fi
 
 ERR404_DIR="$TMP/err404-out"
 mkdir -p "$ERR404_DIR"
-if CURL_CA_BUNDLE="$TMP/cert.pem" \
-   bash "$TEST_FETCH" err404 "$ERR404_DIR/recovered.bin" >"$TMP/t1c.log" 2>&1 \
-   && cmp -s "$PAYLOAD" "$ERR404_DIR/recovered.bin" \
-   && python3 -c "import json; d=json.load(open('$COUNT_FILE')); assert d['/err404-quad'] == 5, d" \
-   && [ "$(find "$ERR404_DIR" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = "1" ]; then
-  pass "F01c four HTTP 404s then 200 OK recovers via --retry-all-errors"
+rc404=0
+CURL_CA_BUNDLE="$TMP/cert.pem" \
+  bash "$TEST_FETCH" err404 "$ERR404_DIR/recovered.bin" >"$TMP/t1c.log" 2>&1 || rc404=$?
+if [ "$rc404" -ne 0 ] \
+   && [ ! -e "$ERR404_DIR/recovered.bin" ] \
+   && grep -Fq "download failed" "$TMP/t1c.log" \
+   && grep -Fq "HTTP 404" "$TMP/t1c.log" \
+   && ! grep -Fq "SHA256 mismatch" "$TMP/t1c.log" \
+   && python3 -c "import json; d=json.load(open('$COUNT_FILE')); assert d['/err404-quad'] == 3, d"; then
+  pass "F01c persistent HTTP 404 fails cleanly with download failed (no --retry, no SHA256 mismatch)"
 else
   cat "$TMP/t1c.log" >&2 || true
-  fail "F01c four HTTP 404s then 200 OK recovers via --retry-all-errors" "counts=$(cat "$COUNT_FILE" 2>/dev/null || echo none)"
+  fail "F01c persistent HTTP 404 fails cleanly with download failed (no --retry, no SHA256 mismatch)" "rc=$rc404 counts=$(cat "$COUNT_FILE" 2>/dev/null || echo none)"
 fi
 
 DEF_DIR="$TMP/default-out"
@@ -1834,6 +1838,7 @@ printf 'url=%s resume=%s speed_limit=%s speed_time=%s\n' "\$url" "\$resume" "\$s
 case "\$url" in
   */primary.bin)
     printf '%s' '$RESUME_HALF1' > "\$out"
+    printf '200'
     exit 28
     ;;
   */mirror2.bin)
@@ -1842,6 +1847,7 @@ case "\$url" in
       exit 99
     fi
     printf '%s' '$RESUME_HALF2' >> "\$out"
+    printf '206'
     exit 0
     ;;
 esac
@@ -1883,6 +1889,7 @@ printf 'url=%s resume=%s\n' "\$url" "\$resume" >> "$CORRUPT_LOG"
 case "\$url" in
   */primary.bin)
     printf 'poisoned-wrong-bytes' > "\$out"
+    printf '200'
     exit 0
     ;;
   */mirror2.bin)
@@ -1891,6 +1898,7 @@ case "\$url" in
       exit 98
     fi
     printf '%s' '$RESUME_PAYLOAD' > "\$out"
+    printf '200'
     exit 0
     ;;
 esac

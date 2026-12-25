@@ -1107,12 +1107,17 @@ fi
 
 tmp="$(mktemp "${out_dir}/.${out_base}.XXXXXX")"
 cache_tmp=""
+http_code_file=""
 curl_pid=""
 cleanup() {
   if [ -n "${curl_pid:-}" ]; then
     kill "$curl_pid" 2>/dev/null || true
     wait "$curl_pid" 2>/dev/null || true
     curl_pid=""
+  fi
+  if [ -n "${http_code_file:-}" ]; then
+    rm -f -- "$http_code_file"
+    http_code_file=""
   fi
   if [ -n "${tmp:-}" ]; then
     rm -f -- "$tmp"
@@ -1234,20 +1239,34 @@ for attempt in $(seq 1 "$max_attempts"); do
   url_idx=$(((attempt - 1) % num_urls))
   cur_url="${urls[$url_idx]}"
   last_url="$cur_url"
+  # Do not pass `--retry` to curl: curl 8.14.1 (macOS 27.3) exits 0 on non-retryable
+  # transfer errors whenever `--retry` is enabled (#1595). This outer loop handles retries.
   curl_args=(
-    -fsSL --proto '=https' --tlsv1.2
-    --retry 4 --retry-all-errors --retry-delay 2 --connect-timeout 15
+    -q -fsSL --proto '=https' --tlsv1.2
+    --connect-timeout 15
     --speed-limit 131072 --speed-time 20 --max-time 180
+    -w '%{http_code}'
   )
+  resumed=0
   if [ -s "$dl_target" ]; then
     curl_args+=(-C -)
+    resumed=1
   fi
-  curl "${curl_args[@]}" -o "$dl_target" -- "$cur_url" &
+  http_code_file="${dl_target}.httpcode"
+  : > "$http_code_file"
+  curl "${curl_args[@]}" -o "$dl_target" -- "$cur_url" > "$http_code_file" &
   curl_pid=$!
   curl_rc=0
   wait "$curl_pid" || curl_rc=$?
   curl_pid=""
-  if [ "$curl_rc" -eq 0 ]; then
+  http_code="$(tr -d '[:space:]' < "$http_code_file" 2>/dev/null || true)"
+  rm -f -- "$http_code_file"
+  http_code_file=""
+  http_ok=0
+  if [ "$http_code" = "200" ] || { [ "$resumed" -eq 1 ] && [ "$http_code" = "206" ]; }; then
+    http_ok=1
+  fi
+  if [ "$curl_rc" -eq 0 ] && [ "$http_ok" -eq 1 ]; then
     actual="$(compute_sha256 "$dl_target")"
     if [ "$actual" = "$sha256" ]; then
       verified=1
@@ -1259,10 +1278,14 @@ for attempt in $(seq 1 "$max_attempts"); do
     : > "$dl_target"
   else
     last_failure="download"
-    echo "fetch-pinned: attempt ${attempt}/${max_attempts}: download failed (curl rc=${curl_rc}) for $pin_name ($cur_url)" >&2
-    # Reset partial file if server refused HTTP Range (rc=33) or offset was invalid (rc=36);
-    # otherwise retain bytes so the next attempt/mirror resumes with -C -.
-    if [ "$curl_rc" -eq 33 ] || [ "$curl_rc" -eq 36 ]; then
+    if [ "$curl_rc" -eq 0 ]; then
+      curl_rc=22
+    fi
+    echo "fetch-pinned: attempt ${attempt}/${max_attempts}: download failed (HTTP ${http_code:-000}, curl rc=${curl_rc}) for $pin_name ($cur_url)" >&2
+    # Reset partial file if server refused HTTP Range (rc=33/36 or HTTP 416) or returned a
+    # 4xx/5xx error on a fresh download; retain partial bytes after cut/timed-out transfers.
+    if [ "$curl_rc" -eq 33 ] || [ "$curl_rc" -eq 36 ] || [ "$http_code" = "416" ] \
+       || { [ "$resumed" -eq 0 ] && [[ "$http_code" =~ ^[45][0-9][0-9]$ ]]; }; then
       : > "$dl_target"
     fi
   fi
