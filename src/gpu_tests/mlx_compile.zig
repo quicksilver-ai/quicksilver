@@ -1584,7 +1584,7 @@ fn weightOrBias(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
 var g_put_aside: Array = .{};
 fn putsAside(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
     var c: Calc = .{};
-    const k = c.do("mlx_negative", .{c.do("mlx_abs", .{c.add(g_captured, g_captured)})});
+    const k = c.do("mlx_sort", .{c.do("mlx_negative", .{c.do("mlx_abs", .{c.add(g_captured, g_captured)})})});
     c.failed = c.failed or m.mlx_array_set(&g_put_aside, k) != 0;
     return c.give(res, &.{c.mul(c.do("mlx_abs", .{c.arg(in, 0)}), k)});
 }
@@ -1653,8 +1653,8 @@ test "gpu: #1351 an array that a compiled function puts aside keeps its value" {
     defer f.deinit();
     var got: [1]Array = undefined;
     _ = try p.apply(f.compiled, &.{x}, &got);
-    try sameArray(&p, p.of(f32, &.{ -2, -4, -12 }, &.{3}, .float32), got[0]);
-    try sameArray(&p, p.of(f32, &.{ -2, -4, -6 }, &.{3}, .float32), g_put_aside);
+    try sameArray(&p, p.of(f32, &.{ -6, -4, -4 }, &.{3}, .float32), got[0]);
+    try sameArray(&p, p.of(f32, &.{ -6, -4, -2 }, &.{3}, .float32), g_put_aside);
 }
 
 test "gpu: #1351 an equal constant does not hide an uncaptured input" {
