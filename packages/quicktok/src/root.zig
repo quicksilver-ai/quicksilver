@@ -63,6 +63,8 @@ pub const TemplateLoadError = Error || Allocator.Error || error{
 };
 
 pub const lastErrorAlloc = diag.lastErrorAlloc;
+pub const MAX_JSON_NESTING_DEPTH = normalize.MAX_JSON_NESTING_DEPTH;
+pub const checkJsonNestingDepth = normalize.checkJsonNestingDepth;
 
 /// Explicit encoding flags (D5/D6): no defaults so every endpoint states its policy.
 pub const EncodeOptions = struct {
@@ -2172,6 +2174,10 @@ pub const Template = struct {
         defer arena.deinit();
         const aa = arena.allocator();
 
+        if (!normalize.checkJsonNestingDepth(normalized_json, normalize.MAX_JSON_NESTING_DEPTH)) {
+            diag.set("render input JSON exceeds maximum nesting depth (128)");
+            return error.InvalidArg;
+        }
         const req_val = std.json.parseFromSliceLeaky(std.json.Value, aa, normalized_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {

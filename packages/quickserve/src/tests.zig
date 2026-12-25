@@ -5833,3 +5833,58 @@ test "#896 B2: v2 plugin returning Verdict with invalid code=77 maps cleanly to 
     try std.testing.expectEqualStrings("engine_failed", mapped.code.?);
     try std.testing.expectEqual(std.http.Status.internal_server_error, mapped.status);
 }
+
+test "http (#1616): rejects deeply nested JSON in /v1/chat/completions with 400 without crashing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "depth-test-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+    const chat_tpl = makeMockChatTemplate(&fake);
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // 1. 260-deep nested array in `tools` -> clean HTTP 400 (no BitStack panic / stack overflow).
+    {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(gpa);
+        try body.appendSlice(gpa, "{\"model\":\"depth-test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[");
+        try body.appendNTimes(gpa, '[', 260);
+        try body.appendNTimes(gpa, ']', 260);
+        try body.appendSlice(gpa, "]}");
+
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", body.items, null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "JSON request body exceeds maximum nesting depth (128)") != null);
+    }
+
+    // 2. Server stays alive and healthy after rejecting the nested payload.
+    {
+        var rh = try sendRawHttp(gpa, io, port, "GET", "/health", "", null);
+        defer rh.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), rh.status);
+    }
+}
