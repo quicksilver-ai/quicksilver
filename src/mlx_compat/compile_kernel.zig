@@ -306,7 +306,14 @@ pub const Kernel = struct {
             d.dims = stock_kernel.collapse_contiguous_dims(N, shape, strides);
             if (shape.len == 0) d.dims.ndim = 1;
             d.v.ndim = d.dims.ndim;
-            d.v.large = c.negative_strides or size > std.math.maxInt(u32);
+            // The farthest element from the start of an array: a view of few elements can pass 2^32 (#1681).
+            var reach: u64 = 0;
+            for (d.dims.strides[0 .. d.n_strided + 1]) |s| {
+                var far: u64 = 0;
+                for (d.dims.shape[0..d.dims.ndim], s[0..d.dims.ndim]) |n, stride| far +|= @as(u64, @intCast(n - 1)) *| @abs(stride);
+                reach = @max(reach, far);
+            }
+            d.v.large = c.negative_strides or @max(size, reach) > std.math.maxInt(u32);
             d.v.per_thread = if (d.v.ndim > 3) (if (d.v.large) 4 else 2) else 1;
         }
         d.pipe = self.pipeline(ctx, d.v) orelse return null;

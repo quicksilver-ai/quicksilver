@@ -657,6 +657,97 @@ test "gpu: #1351 the kernel of a group reads every layout as MLX does" {
     for (got) |x| try expectEqual(0, m.mlx_array_size(x));
 }
 
+test "gpu: #1681 a compiled function reads a view past element 2^32" {
+    var memory: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    try expectEqual(0, std.c.sysctlbyname("hw.memsize", &memory, &len, null, 0));
+    if (memory < 16 << 30) {
+        std.debug.print("skipped: needs 10 GiB of free memory, this machine has {d} GiB in all\n", .{memory >> 30});
+        return error.SkipZigTest;
+    }
+    var pool: Pool = .{};
+    defer pool.deinit();
+    const row: usize = 1 << 30;
+    const base = blk: {
+        const host = try std.heap.page_allocator.alloc(u8, 5 * row);
+        defer std.heap.page_allocator.free(host);
+        for (0..5) |i| host[i * row] = @intCast(10 + i);
+        break :blk pool.of(u8, host, &.{ 5, @intCast(row) }, .uint8);
+    };
+    var column: Array = .{};
+    try ok(m.mlx_slice(&column, base, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 5, 1 }, 2, &[_]c_int{ 1, 1 }, 2, gpu()));
+    _ = pool.keep(column);
+    // Row 4 starts at element 2^32, which a 32-bit index turns into element 0.
+    try std.testing.expectEqualSlices(u8, &.{ 10, 11, 12, 13, 14 }, try bytesOf(&pool, column));
+    try checkKernels(twoResults, &.{ column, column }, false, 1);
+}
+
+/// `f` over 2^27 + 64 rows of two elements. At 32 threads a row that is more than 2^32 threads on one axis.
+fn checkManyRows(f: *const fn (*Array, Array) c_int) !void {
+    var pool: Pool = .{};
+    defer pool.deinit();
+    const rows: usize = (1 << 27) + 64;
+    const one: u32 = @as(u16, @bitCast(@as(f16, 1)));
+    var few: [7]u32 = undefined;
+    for (&few, 1..) |*x, i| x.* = one | @as(u32, @as(u16, @bitCast(@as(f16, @floatFromInt(i + 1))))) << 16;
+    // Whole blocks of the 7 rows are copied and compared: 2^27 rows one by one take long in Debug.
+    var block: [7 * 4096]u32 = undefined;
+    const x = blk: {
+        const host = try std.heap.page_allocator.alloc(u32, rows);
+        defer std.heap.page_allocator.free(host);
+        for (&block, 0..) |*b, i| b.* = few[i % 7];
+        var at: usize = 0;
+        while (at < rows) : (at += block.len) {
+            const n = @min(block.len, rows - at);
+            @memcpy(host[at..][0..n], block[0..n]);
+        }
+        break :blk pool.of(u32, host, &.{ @intCast(rows), 2 }, .float16);
+    };
+    var want: Array = .{};
+    try expectEqual(0, f(&want, pool.of(u32, &few, &.{ 7, 2 }, .float16)));
+    _ = pool.keep(want);
+    var got: Array = .{};
+    try expectEqual(0, f(&got, x));
+    _ = pool.keep(got);
+    const w = std.mem.bytesAsSlice(u32, try bytesOf(&pool, want));
+    const g = std.mem.bytesAsSlice(u32, try bytesOf(&pool, got));
+    try expectEqual(rows, g.len);
+    for (&block, 0..) |*b, i| b.* = w[i % 7];
+    var at: usize = 0;
+    while (at < rows) : (at += block.len) {
+        const n = @min(block.len, rows - at);
+        if (std.mem.eql(u8, std.mem.sliceAsBytes(block[0..n]), std.mem.sliceAsBytes(g[at..][0..n]))) continue;
+        for (block[0..n], g[at..][0..n], at..) |b, v, i| if (b != v) {
+            std.debug.print("row {d} of {d} is wrong\n", .{ i, rows });
+            return error.WrongRow;
+        };
+    }
+}
+
+test "gpu: #1681 rms_norm with more than 2^32 threads on one axis" {
+    try checkManyRows(struct {
+        fn f(res: *Array, x: Array) c_int {
+            return m.mlx_fast_rms_norm(res, x, .{}, 1e-5, gpu());
+        }
+    }.f);
+}
+
+test "gpu: #1681 layer_norm with more than 2^32 threads on one axis" {
+    try checkManyRows(struct {
+        fn f(res: *Array, x: Array) c_int {
+            return m.mlx_fast_layer_norm(res, x, .{}, .{}, 1e-5, gpu());
+        }
+    }.f);
+}
+
+test "gpu: #1681 softmax with more than 2^32 threads on one axis" {
+    try checkManyRows(struct {
+        fn f(res: *Array, x: Array) c_int {
+            return m.mlx_softmax_axis(res, x, 1, false, gpu());
+        }
+    }.f);
+}
+
 fn onlyHere(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
     var c: Calc = .{};
     const x = c.arg(in, 0);
