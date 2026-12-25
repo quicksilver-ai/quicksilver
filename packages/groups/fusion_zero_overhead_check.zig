@@ -289,17 +289,26 @@ fn mathModeForGraphId(graph_id: []const u8) !fusion.contract.MathMode {
     return error.UnknownDeviceSmokeGraph;
 }
 
+const VerifiedMetal = struct {
+    metal_bin: []u8,
+    developer_dir: []u8,
+
+    fn deinit(self: VerifiedMetal, allocator: std.mem.Allocator) void {
+        allocator.free(self.metal_bin);
+        allocator.free(self.developer_dir);
+    }
+};
+
 const MetalVerifyResult = union(enum) {
-    ok: []u8, // owned path to pinned `metal` binary
+    ok: VerifiedMetal,
     absent: struct { rc: u8, stderr: []u8 },
 };
 
 /// Parses exact 6-field single-line TSV stdout from `fetch-pinned.sh --verify metal-toolchain`
 /// via the single-owner `quickgroup_common.metal_verify_record.parse` parser.
-fn parseMetalVerifyStdout(stdout: []const u8) ![]const u8 {
-    const rec = kg_common.metal_verify_record.parse(stdout) catch
+fn parseMetalVerifyStdout(stdout: []const u8) !kg_common.metal_verify_record.MetalVerifyRecord {
+    return kg_common.metal_verify_record.parse(stdout) catch
         return error.MalformedMetalVerifyOutput;
-    return rec.metal_bin;
 }
 
 fn verifyPinnedMetalToolchain(
@@ -321,10 +330,12 @@ fn verifyPinnedMetalToolchain(
         return .{ .absent = .{ .rc = rc, .stderr = res.stderr } };
     }
 
-    const metal_bin = try parseMetalVerifyStdout(res.stdout);
-    const owned = try allocator.dupe(u8, metal_bin);
+    const rec = try parseMetalVerifyStdout(res.stdout);
+    const owned_bin = try allocator.dupe(u8, rec.metal_bin);
+    errdefer allocator.free(owned_bin);
+    const owned_dev = try allocator.dupe(u8, rec.developer_dir);
     allocator.free(res.stderr);
-    return .{ .ok = owned };
+    return .{ .ok = .{ .metal_bin = owned_bin, .developer_dir = owned_dev } };
 }
 
 fn compileNvptxIr(
@@ -351,6 +362,7 @@ fn compileMetalAir(
     allocator: std.mem.Allocator,
     io: std.Io,
     metal_bin: []const u8,
+    sdk_path: []const u8,
     metal_std: []const u8,
     math_mode: fusion.contract.MathMode,
     emit_text_ir: bool,
@@ -358,18 +370,23 @@ fn compileMetalAir(
     out_path: []const u8,
 ) !void {
     const mm_spec = try math_mode_mod.spec(math_mode, .metal_cli);
-    const emit_flags: []const []const u8 = if (emit_text_ir) &.{ "-S", "-emit-llvm" } else &.{"-c"};
     const std_flag = try std.fmt.allocPrint(allocator, "-std={s}", .{metal_std});
     defer allocator.free(std_flag);
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(allocator);
-    try argv.append(allocator, metal_bin);
-    try argv.append(allocator, std_flag);
-    try argv.append(allocator, "-O2");
-    try argv.appendSlice(allocator, mm_spec.cli_flags);
-    try argv.appendSlice(allocator, emit_flags);
-    try argv.appendSlice(allocator, &.{ src_path, "-o", out_path });
-    try runCmd(allocator, io, argv.items);
+    var cmd: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer cmd.deinit(allocator);
+    try kg_common.metal_verify_record.cli.appendMetalCompileArgs(allocator, &cmd, .{
+        .metal_bin = metal_bin,
+        .flags = .{
+            .sdk_path = sdk_path,
+            .std_flag = std_flag,
+            .opt_flag = "-O2",
+            .math_flags = mm_spec.cli_flags,
+        },
+        .output_kind = if (emit_text_ir) .llvm_ir else .air_object,
+        .src_path = src_path,
+        .out_path = out_path,
+    });
+    try runCmd(allocator, io, cmd.items);
 }
 
 fn checkAirHygiene(
@@ -428,6 +445,7 @@ fn checkMetalFpContractPolicy(
     cwd: std.Io.Dir,
     work_dir: []const u8,
     metal_bin: []const u8,
+    sdk_path: []const u8,
 ) !void {
     const probe_body =
         \\QS_KERNEL qs_zo_fp_contract_probe(
@@ -467,8 +485,8 @@ fn checkMetalFpContractPolicy(
 
     try cwd.writeFile(io, .{ .sub_path = p_probe, .data = src_probe });
 
-    try compileMetalAir(allocator, io, metal_bin, "metal3.2", mlx_safe_mode, true, p_probe, ll_mlx_safe);
-    try compileMetalAir(allocator, io, metal_bin, "metal3.2", strict_mode, true, p_probe, ll_precise);
+    try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", mlx_safe_mode, true, p_probe, ll_mlx_safe);
+    try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", strict_mode, true, p_probe, ll_precise);
 
     const ir_safe_full = try cwd.readFileAlloc(io, ll_mlx_safe, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(ir_safe_full);
@@ -663,8 +681,11 @@ pub fn main(init: std.process.Init) !void {
         const ci_val = init.environ_map.get("CI");
         const in_ci = (ci_val != null and ci_val.?.len > 0);
         switch (try verifyPinnedMetalToolchain(allocator, io, fetch_pinned_sh)) {
-            .ok => |metal_bin| {
-                defer allocator.free(metal_bin);
+            .ok => |tc| {
+                defer tc.deinit(allocator);
+                const metal_bin = tc.metal_bin;
+                const sdk_path = try kg_common.metal_verify_record.cli.resolveSdkPath(allocator, io, tc.developer_dir);
+                defer allocator.free(sdk_path);
                 const air_map_id = try std.fs.path.join(allocator, &.{ work_dir, "smoke_map_identity.air" });
                 defer allocator.free(air_map_id);
                 const air_map_sc = try std.fs.path.join(allocator, &.{ work_dir, "smoke_map_scaled.air" });
@@ -677,11 +698,11 @@ pub fn main(init: std.process.Init) !void {
                 defer allocator.free(air_rope);
 
                 // AOT compile every `--device-msl` Metal row to `.air`.
-                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_id_mode, false, map_id_path, air_map_id);
-                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_sc_mode, false, map_sc_path, air_map_sc);
-                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_typed_mode, false, map_typed_path, air_map_typed);
-                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_typed_mode, true, map_typed_path, ll_map_typed_air);
-                try compileMetalAir(allocator, io, metal_bin, "metal3.2", rope_empty_mode, false, rope_empty_path, air_rope);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, false, map_id_path, air_map_id);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_sc_mode, false, map_sc_path, air_map_sc);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_typed_mode, false, map_typed_path, air_map_typed);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_typed_mode, true, map_typed_path, ll_map_typed_air);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, false, rope_empty_path, air_rope);
 
                 // Zero-overhead Metal AIR textual IR proofs (direct `metal -S -emit-llvm`, no `llvm-dis`).
                 const ll_map_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_gen_air.ll" });
@@ -690,9 +711,9 @@ pub fn main(init: std.process.Init) !void {
                 defer allocator.free(ll_map_dir);
                 const ll_map_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_mut_air.ll" });
                 defer allocator.free(ll_map_mut);
-                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_id_mode, true, p_map_gen, ll_map_gen);
-                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_id_mode, true, p_map_dir, ll_map_dir);
-                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_id_mode, true, p_map_mut, ll_map_mut);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, true, p_map_gen, ll_map_gen);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, true, p_map_dir, ll_map_dir);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", map_id_mode, true, p_map_mut, ll_map_mut);
                 {
                     var map_irs: [2][]u8 = undefined;
                     const map_paths = [2][]const u8{ ll_map_typed_air, ll_map_gen };
@@ -747,9 +768,9 @@ pub fn main(init: std.process.Init) !void {
                 defer allocator.free(ll_rope_dir);
                 const ll_rope_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_mut_air.ll" });
                 defer allocator.free(ll_rope_mut);
-                try compileMetalAir(allocator, io, metal_bin, "metal3.2", rope_empty_mode, true, p_rope_gen, ll_rope_gen);
-                try compileMetalAir(allocator, io, metal_bin, "metal3.2", rope_empty_mode, true, p_rope_dir, ll_rope_dir);
-                try compileMetalAir(allocator, io, metal_bin, "metal3.2", rope_empty_mode, true, p_rope_mut, ll_rope_mut);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, true, p_rope_gen, ll_rope_gen);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, true, p_rope_dir, ll_rope_dir);
+                try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal3.2", rope_empty_mode, true, p_rope_mut, ll_rope_mut);
                 {
                     const ir_g = try cwd.readFileAlloc(io, ll_rope_gen, allocator, .limited(4 * 1024 * 1024));
                     defer allocator.free(ir_g);
@@ -767,7 +788,7 @@ pub fn main(init: std.process.Init) !void {
                 }
 
                 // Compiled Metal AIR proof for `.mlx_safe` (FMA + strict IEEE fdiv) vs `.precise` (separate fmul+fadd).
-                try checkMetalFpContractPolicy(allocator, io, cwd, work_dir, metal_bin);
+                try checkMetalFpContractPolicy(allocator, io, cwd, work_dir, metal_bin, sdk_path);
 
                 // Proofs 3+: Metal 4.0 NAX MatmulCore zero-overhead proofs registered per kernel group
                 // (`packages/groups/nax_int8/air_proofs.zig` and `packages/groups/nax_bf16/air_proofs.zig`).
@@ -849,9 +870,9 @@ pub fn main(init: std.process.Init) !void {
                     defer allocator.free(ll_dir);
                     const ll_mut = try std.fs.path.join(allocator, &.{ work_dir, proof.ll_mut });
                     defer allocator.free(ll_mut);
-                    try compileMetalAir(allocator, io, metal_bin, mstd, mode, true, p_gen, ll_gen);
-                    try compileMetalAir(allocator, io, metal_bin, mstd, mode, true, p_dir, ll_dir);
-                    try compileMetalAir(allocator, io, metal_bin, mstd, mode, true, p_mut, ll_mut);
+                    try compileMetalAir(allocator, io, metal_bin, sdk_path, mstd, mode, true, p_gen, ll_gen);
+                    try compileMetalAir(allocator, io, metal_bin, sdk_path, mstd, mode, true, p_dir, ll_dir);
+                    try compileMetalAir(allocator, io, metal_bin, sdk_path, mstd, mode, true, p_mut, ll_mut);
 
                     const ir_g = try cwd.readFileAlloc(io, ll_gen, allocator, .limited(8 * 1024 * 1024));
                     defer allocator.free(ir_g);
@@ -901,7 +922,7 @@ pub fn main(init: std.process.Init) !void {
                     defer allocator.free(ll_name);
                     const ll_path = try std.fs.path.join(allocator, &.{ work_dir, ll_name });
                     defer allocator.free(ll_path);
-                    try compileMetalAir(allocator, io, metal_bin, if (item.is_metal4) "metal4.0" else "metal3.2", item.mode, true, src_path, ll_path);
+                    try compileMetalAir(allocator, io, metal_bin, sdk_path, if (item.is_metal4) "metal4.0" else "metal3.2", item.mode, true, src_path, ll_path);
                     const ir = try cwd.readFileAlloc(io, ll_path, allocator, .limited(8 * 1024 * 1024));
                     defer allocator.free(ir);
                     const ksym = try std.fmt.allocPrint(allocator, "qs_fus__{s}", .{item.rid});
@@ -984,7 +1005,9 @@ test "zero-overhead: verifyPinnedMetalToolchain conforms to metal_verify_record 
         if (tc.expected_error != null) {
             try std.testing.expectError(error.MalformedMetalVerifyOutput, parseMetalVerifyStdout(tc.input));
         } else {
-            try std.testing.expectEqualStrings("/tc/bin/metal", try parseMetalVerifyStdout(tc.input));
+            const rec = try parseMetalVerifyStdout(tc.input);
+            try std.testing.expectEqualStrings("/tc/bin/metal", rec.metal_bin);
+            try std.testing.expectEqualStrings("/dev/dir", rec.developer_dir);
         }
     }
 
@@ -1025,9 +1048,10 @@ test "zero-overhead: verifyPinnedMetalToolchain conforms to metal_verify_record 
     defer a.free(fake_ok);
     const res = try verifyPinnedMetalToolchain(a, io, fake_ok);
     switch (res) {
-        .ok => |p| {
-            defer a.free(p);
-            try std.testing.expectEqualStrings("/usr/bin/true", p);
+        .ok => |tc| {
+            defer tc.deinit(a);
+            try std.testing.expectEqualStrings("/usr/bin/true", tc.metal_bin);
+            try std.testing.expectEqualStrings("/dev", tc.developer_dir);
         },
         .absent => |info| {
             a.free(info.stderr);

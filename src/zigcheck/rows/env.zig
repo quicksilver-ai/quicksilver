@@ -99,6 +99,48 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
+                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "buildAllowListedEnv" },
+                .name = "Environ",
+                .count = 2,
+                .reason = "single-owner Metal SDK/CLI helper builds strict allow-listed child-process env",
+                .remover = "none: dev/build Metal toolchain helper outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "queryXcrun" },
+                .name = "Environ",
+                .count = 1,
+                .reason = "single-owner Metal SDK resolver passes strict allow-listed child-process env to xcrun",
+                .remover = "none: dev/build Metal toolchain helper outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runXcrunCandidate" },
+                .name = "Environ",
+                .count = 1,
+                .reason = "single-owner Metal SDK resolver passes strict allow-listed child-process env to xcrun",
+                .remover = "none: dev/build Metal toolchain helper outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runXcrunCandidate" },
+                .name = "environ_map",
+                .count = 1,
+                .reason = "single-owner Metal SDK resolver passes strict allow-listed child-process env to xcrun",
+                .remover = "none: dev/build Metal toolchain helper outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runMetalCompile" },
+                .name = "Environ",
+                .count = 1,
+                .reason = "single-owner Metal compiler runner accepts optional allow-listed child-process env",
+                .remover = "none: dev/build Metal toolchain helper outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runMetalCompile" },
+                .name = "environ_map",
+                .count = 1,
+                .reason = "single-owner Metal compiler runner passes optional allow-listed child-process env",
+                .remover = "none: dev/build Metal toolchain helper outside quickpack",
+            },
+            .{
                 .site = .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "main" },
                 .name = "environ_map",
                 .count = 1,
