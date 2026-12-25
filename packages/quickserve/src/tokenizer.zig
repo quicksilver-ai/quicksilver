@@ -19,6 +19,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qt = @import("quicktok");
+const tool_calls = @import("tool_calls.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -63,6 +64,8 @@ pub const MockTokenizer = struct {
     decode_step_fn: ?*const fn (ctx: ?*anyopaque, token_id: u32) TokenizerError!?[]const u8 = null,
     decode_flush_fn: ?*const fn (ctx: ?*anyopaque) TokenizerError!?[]const u8 = null,
     decode_reset_fn: ?*const fn (ctx: ?*anyopaque) void = null,
+    token_to_id_fn: ?*const fn (ctx: ?*anyopaque, text: []const u8) ?u32 = null,
+    is_special_token_fn: ?*const fn (ctx: ?*anyopaque, token_id: u32) bool = null,
     new_decode_stream_err: ?TokenizerError = null,
     think_tokens: ?ThinkTokenPair = null,
 };
@@ -174,6 +177,22 @@ pub const Tokenizer = union(enum) {
         return switch (self.*) {
             .quicktok => |q| q.think_tokens,
             .mock => |m| m.think_tokens,
+        };
+    }
+
+    /// Look up the token ID for an exact vocabulary or added/special token string.
+    pub fn tokenToId(self: *const Tokenizer, text: []const u8) ?u32 {
+        return switch (self.*) {
+            .quicktok => |q| q.tok.tokenToId(text),
+            .mock => |m| if (m.token_to_id_fn) |f| f(m.ctx, text) else null,
+        };
+    }
+
+    /// Return `true` iff `token_id` is flagged `special: true` (skipped by `skip_special_tokens`).
+    pub fn isSpecialToken(self: *const Tokenizer, token_id: u32) bool {
+        return switch (self.*) {
+            .quicktok => |q| q.tok.isSpecialToken(token_id),
+            .mock => |m| if (m.is_special_token_fn) |f| f(m.ctx, token_id) else false,
         };
     }
 
@@ -301,6 +320,7 @@ pub const MockChatTemplate = struct {
     ctx: ?*anyopaque = null,
     /// Render normalized or raw chat request JSON into prompt text (encoded with `CHAT_ENCODE_OPTS`).
     render_fn: *const fn (ctx: ?*anyopaque, allocator: Allocator, raw_json: []const u8, has_tools: bool) TemplateRenderError![]u8,
+    tool_dialect: tool_calls.ToolDialect = .none,
 };
 
 pub const QuicktokTemplateSet = struct {
@@ -341,6 +361,20 @@ pub const ChatTemplate = union(enum) {
 
     pub fn initMock(mock: MockChatTemplate) ChatTemplate {
         return .{ .mock = mock };
+    }
+
+    /// Return the tool-call dialect detected from the active tool-capable chat template.
+    pub fn toolDialect(self: *const ChatTemplate) tool_calls.ToolDialect {
+        return switch (self.*) {
+            .quicktok => |set| blk: {
+                if (set.tool_use_tpl) |tu| {
+                    const d = tool_calls.detectDialect(tu.sourceSlice());
+                    if (d != .none) break :blk d;
+                }
+                break :blk tool_calls.detectDialect(set.default_tpl.sourceSlice());
+            },
+            .mock => |m| m.tool_dialect,
+        };
     }
 
     /// Normalize (D10) and render an OpenAI `/v1/chat/completions` JSON request body into

@@ -1348,6 +1348,18 @@ pub fn collectNonStreaming(
     prefix_text: []const u8,
     think_split: ?reasoning_mod.ThinkSplitConfig,
 ) CollectResult {
+    return collectNonStreamingWithPassthrough(arena, gen, tok, stops, prefix_text, think_split, &.{});
+}
+
+pub fn collectNonStreamingWithPassthrough(
+    arena: Allocator,
+    gen: *ActiveGeneration,
+    tok: *const tokenizer.Tokenizer,
+    stops: []const []const u8,
+    prefix_text: []const u8,
+    think_split: ?reasoning_mod.ThinkSplitConfig,
+    passthrough_tokens: []const reasoning_mod.PassthroughToken,
+) CollectResult {
     // A non-streamed request cannot detect client disconnect during generation; every early
     // server-side error (decode init, stop-matcher init, OOM) logs `finish=failed`.
     gen.finish = .failed;
@@ -1358,7 +1370,7 @@ pub fn collectNonStreaming(
         .err_type = "server_error",
     };
 
-    var splitter = reasoning_mod.ChatReasoningSplitter.init(arena, tok, stops, think_split) catch |err| switch (err) {
+    var splitter = reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens) catch |err| switch (err) {
         error.OutOfMemory => return .{ .err = oom_err },
         else => return .{ .err = .{
             .status = .internal_server_error,
@@ -1502,11 +1514,24 @@ pub fn drainStream(
     think_split: ?reasoning_mod.ThinkSplitConfig,
     emitter: anytype,
 ) !StreamSummary {
+    return drainStreamWithPassthrough(arena, gen, tok, stops, initial_emitted_bytes, think_split, &.{}, emitter);
+}
+
+pub fn drainStreamWithPassthrough(
+    arena: Allocator,
+    gen: *ActiveGeneration,
+    tok: *const tokenizer.Tokenizer,
+    stops: []const []const u8,
+    initial_emitted_bytes: usize,
+    think_split: ?reasoning_mod.ThinkSplitConfig,
+    passthrough_tokens: []const reasoning_mod.PassthroughToken,
+    emitter: anytype,
+) !StreamSummary {
     // Only failed client writes (`emitter.emitDelta`) log `finish=disconnected`; server-side errors
     // (decode failure, stop-matcher init, OOM) log `finish=failed`.
     gen.finish = .failed;
 
-    var splitter = try reasoning_mod.ChatReasoningSplitter.init(arena, tok, stops, think_split);
+    var splitter = try reasoning_mod.ChatReasoningSplitter.initWithPassthrough(arena, tok, stops, think_split, passthrough_tokens);
     defer splitter.deinit();
 
     var emitted_bytes = initial_emitted_bytes;

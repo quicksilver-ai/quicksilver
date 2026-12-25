@@ -2065,4 +2065,11 @@ test "quickserve+quicktok (#1617): POST /v1/chat/completions blocks all special/
         defer txt_chat.deinit(gpa);
         try std.testing.expectError(error.InvalidArg, tok.encodeChatAlloc(gpa, &txt_chat, qs.tokenizer.CHAT_ENCODE_OPTS));
     }
+
+    // 6. Real `qt.Template` source-based dialect detection (`tool_use_tpl` overrides plain `default_tpl`).
+    {
+        try std.testing.expectEqual(qs.tool_calls.ToolDialect.qwen, chat_tpl.toolDialect());
+        const default_only = qs.ChatTemplate.initQuicktok(&qt_default_tpl, null);
+        try std.testing.expectEqual(qs.tool_calls.ToolDialect.none, default_only.toolDialect());
+    }
 }

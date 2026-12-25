@@ -168,7 +168,7 @@ If a streamed request fails after it has started, the last event has the `finish
 
 `qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain; a second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
 
-`qsrv` gives `tools` to the chat template, but it does not turn the answer of the model into tool calls.
+`qsrv` passes `tools` to the chat template and parses model tool calls into OpenAI `tool_calls` (with `finish_reason: "tool_calls"`, or `"length"` on truncation) for Qwen (`<tool_call>` XML/JSON), Muse (`<atem:invoke>`), and Inkling (`<|content_invoke_tool_json|>`) templates, both streaming and non-streaming. For unknown chat templates, tool-call parsing stays off (model output remains plain text) and the startup line reports `tool_calls=off (unknown template)`.
 
 ## Test and dependents
 

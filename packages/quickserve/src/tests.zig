@@ -6969,3 +6969,770 @@ test "http: end-to-end /v1/completions echo+logprobs writes MSLGT001 prompt logi
         std.mem.eql(u8, std.mem.sliceAsBytes(conc_loaded.logits[want_b.len..]), std.mem.sliceAsBytes(&want_a));
     try std.testing.expect(ab_ok or ba_ok);
 }
+
+// ── #1668 PR A: Tool-Call Dialect Detection, Parsing, Schema Coercion, & Streaming Gate ──
+
+test "tool_calls: dialect detection and startup report labels" {
+    const tc = qs.tool_calls;
+
+    // 1. Supported dialects derived strictly from template markers.
+    try std.testing.expectEqual(tc.ToolDialect.qwen, tc.detectDialect("{% if tools %}<tool_call>\n<function={{ tc.name }}>\n</function>\n</tool_call>{% endif %}"));
+    try std.testing.expectEqual(tc.ToolDialect.muse, tc.detectDialect("<|start|>assistant to=self<|message|><atem:function_calls>\n<atem:invoke name=\"x\"></atem:invoke></atem:function_calls>"));
+    try std.testing.expectEqual(tc.ToolDialect.inkling, tc.detectDialect("<|message_model|>{{ tc.name }}<|content_invoke_tool_json|>{{ tc|tojson }}<|end_message|>"));
+    // Unknown / non-3-dialect templates stay `.none` (fail closed).
+    try std.testing.expectEqual(tc.ToolDialect.none, tc.detectDialect("{% for m in messages %}{{ m.content }}{% endfor %}"));
+    try std.testing.expectEqual(tc.ToolDialect.none, tc.detectDialect("[TOOL_CALLS]{{ tc.name }}"));
+    try std.testing.expectEqual(tc.ToolDialect.none, tc.detectDialect("<|tool_call>call:{{ tc.name }}<tool_call|>"));
+
+    // 2. Startup report emits explicit tool_calls line, including off for unknown/missing template.
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { label: []const u8, expect: []const u8 }{
+        .{ .label = tc.ToolDialect.qwen.startupLabel(true), .expect = "qsrv: start tool_calls=qwen\n" },
+        .{ .label = tc.ToolDialect.muse.startupLabel(true), .expect = "qsrv: start tool_calls=muse\n" },
+        .{ .label = tc.ToolDialect.inkling.startupLabel(true), .expect = "qsrv: start tool_calls=inkling\n" },
+        .{ .label = tc.ToolDialect.none.startupLabel(true), .expect = "qsrv: start tool_calls=off (unknown template)\n" },
+        .{ .label = tc.ToolDialect.none.startupLabel(false), .expect = "qsrv: start tool_calls=off (no template)\n" },
+    };
+    for (cases) |c| {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.diag.formatStartupReport(&aw.writer, .{
+            .engine = "builtin",
+            .abi_version = 3,
+            .name = "demo",
+            .version = "1.0",
+            .model_dir = "/m",
+            .context_window = 4096,
+            .max_concurrent = 1,
+            .caps = .{},
+            .load_s = 0.1,
+            .footprint_bytes = 1024,
+            .tool_calls = c.label,
+        });
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), c.expect) != null);
+    }
+}
+
+test "tool_calls: Qwen XML and Hermes JSON parsing, whitespace preservation, truncation, and unparseable text" {
+    const tc = qs.tool_calls;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Qwen XML: preserves exact leading/trailing spaces & inner blank lines; strips only one framing newline.
+    {
+        const text =
+            "<tool_call>\n<function=Edit>\n" ++
+            "<parameter=file_path>\n/tmp/app.py\n</parameter>\n" ++
+            "<parameter=old_string>\n        return None\n</parameter>\n" ++
+            "<parameter=new_string>\n\n        return self.value  \n\n</parameter>\n" ++
+            "<parameter=limit> 5 </parameter>\n" ++
+            "<parameter=recursive>\n true \n</parameter>\n" ++
+            "</function>\n</tool_call>";
+        const calls = try tc.parseToolCallsForRequest(arena, .qwen, text, null, true, 7);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("call_7_0", calls[0].id);
+        try std.testing.expectEqualStrings("Edit", calls[0].name);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, calls[0].arguments, .{});
+        const o = parsed.object;
+        try std.testing.expectEqualStrings("/tmp/app.py", o.get("file_path").?.string);
+        try std.testing.expectEqualStrings("        return None", o.get("old_string").?.string);
+        try std.testing.expectEqualStrings("\n        return self.value  \n", o.get("new_string").?.string);
+        try std.testing.expectEqual(@as(i64, 5), o.get("limit").?.integer);
+        try std.testing.expectEqual(true, o.get("recursive").?.bool);
+    }
+
+    // 2. CRLF framing pair stripped as one unit + literal `</parameter>` and `</tool_call>` inside value.
+    {
+        const text =
+            "<tool_call>\r\n<function=write>\r\n" ++
+            "<parameter=content>\r\n  see </parameter> and </tool_call> here\r\n</parameter>\r\n" ++
+            "</function>\r\n</tool_call>";
+        const calls = try tc.parseToolCallsForRequest(arena, .qwen, text, null, true, 8);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, calls[0].arguments, .{});
+        try std.testing.expectEqualStrings("  see </parameter> and </tool_call> here", parsed.object.get("content").?.string);
+    }
+
+    // 3. Strict RFC 8259 JSON number grammar (`isJsonLiteral`): non-JSON spellings stay quoted strings.
+    {
+        const lit_cases = [_]struct { s: []const u8, is_num: bool }{
+            .{ .s = "Infinity", .is_num = false },
+            .{ .s = "nan", .is_num = false },
+            .{ .s = "+1", .is_num = false },
+            .{ .s = "0755", .is_num = false },
+            .{ .s = ".5", .is_num = false },
+            .{ .s = "5.", .is_num = false },
+            .{ .s = "1.5", .is_num = true },
+            .{ .s = "-2", .is_num = true },
+            .{ .s = "3e5", .is_num = true },
+            .{ .s = "0", .is_num = true },
+        };
+        for (lit_cases) |c| {
+            try std.testing.expectEqual(c.is_num, tc.isJsonLiteral(c.s));
+        }
+    }
+
+    // 4. Duplicate `<parameter=>` dedup + malformed `<parameter=limit=1` skip + missing `>` on `<function=`.
+    {
+        const text =
+            "<tool_call>\n<function=edit\n" ++
+            "<parameter=limit=1\n</parameter>\n" ++
+            "<parameter=edits>\nfirst\n</parameter>\n" ++
+            "<parameter=edits>\nsecond\n</parameter>\n" ++
+            "<parameter=path>\n./a.zig\n</parameter>\n" ++
+            "</function>\n</tool_call>";
+        const calls = try tc.parseToolCallsForRequest(arena, .qwen, text, null, true, 9);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("edit", calls[0].name);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, calls[0].arguments, .{});
+        try std.testing.expectEqualStrings("first", parsed.object.get("edits").?.string);
+        try std.testing.expectEqualStrings("./a.zig", parsed.object.get("path").?.string);
+    }
+
+    // 5. Special opener repair + collapsed opener repair (filtered by declared schema) + bare `<function=>` (dropped `<tool_call>`).
+    {
+        const raw_special = "<tool_call>\n<|im_start|>function=read_file>\n<parameter=path>\nsrc/a.zig\n</parameter>\n</function>\n</tool_call>";
+        const c1 = try tc.parseToolCallsForRequest(arena, .qwen, raw_special, null, true, 10);
+        try std.testing.expectEqual(@as(usize, 1), c1.len);
+        try std.testing.expectEqualStrings("read_file", c1[0].name);
+
+        const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}}}]";
+        const raw_collapsed = "<tool_call>\n<parameter=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>";
+        const c2 = try tc.parseToolCallsForRequest(arena, .qwen, raw_collapsed, tools, true, 10);
+        try std.testing.expectEqual(@as(usize, 1), c2.len);
+        try std.testing.expectEqualStrings("bash", c2[0].name);
+        // Undeclared collapsed name is filtered out.
+        const raw_undeclared = "<tool_call>\n<parameter=unknown_tool>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>";
+        const c3 = try tc.parseToolCallsForRequest(arena, .qwen, raw_undeclared, tools, true, 10);
+        try std.testing.expectEqual(@as(usize, 0), c3.len);
+
+        const bare_xml = "<function=Write>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>";
+        const c4 = try tc.parseToolCallsForRequest(arena, .qwen, bare_xml, null, true, 10);
+        try std.testing.expectEqual(@as(usize, 1), c4.len);
+        try std.testing.expectEqualStrings("Write", c4[0].name);
+
+        // Prose mentioning `<function=name>` must NOT parse as a call.
+        const prose = "Write `<function=name>` in Hermes syntax.";
+        const c5 = try tc.parseToolCallsForRequest(arena, .qwen, prose, null, true, 10);
+        try std.testing.expectEqual(@as(usize, 0), c5.len);
+    }
+
+    // 6. Hermes JSON: standard, double-brace, broken Qwen MoE missing `"arguments":`, raw newline/quote loose repair, array.
+    {
+        const j1 = "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>";
+        const c1 = try tc.parseToolCallsForRequest(arena, .qwen, j1, null, true, 11);
+        try std.testing.expectEqual(@as(usize, 1), c1.len);
+        try std.testing.expectEqualStrings("get_weather", c1[0].name);
+        try std.testing.expectEqualStrings("{\"city\":\"Paris\"}", c1[0].arguments);
+
+        const j2 = "<tool_call>\n{{\"name\":\"shell\", {\"command\":\"ls -la\"}}}\n</tool_call>";
+        const c2 = try tc.parseToolCallsForRequest(arena, .qwen, j2, null, true, 11);
+        try std.testing.expectEqual(@as(usize, 1), c2.len);
+        try std.testing.expectEqualStrings("shell", c2[0].name);
+        try std.testing.expectEqualStrings("{\"command\":\"ls -la\"}", c2[0].arguments);
+
+        const j3 = "<tool_call>\n{\"name\":\"write\",\"arguments\":{\"content\":\"<meta charset=\"UTF-8\">\nline2\"}}\n</tool_call>";
+        const c3 = try tc.parseToolCallsForRequest(arena, .qwen, j3, null, true, 11);
+        try std.testing.expectEqual(@as(usize, 1), c3.len);
+        const p3 = try std.json.parseFromSliceLeaky(std.json.Value, arena, c3[0].arguments, .{});
+        try std.testing.expectEqualStrings("<meta charset=\"UTF-8\">\nline2", p3.object.get("content").?.string);
+
+        const j4 = "<tool_call>[{\"name\":\"a\",\"arguments\":{\"x\":1}},{\"name\":\"b\",\"arguments\":{\"y\":2}}]</tool_call>";
+        const c4 = try tc.parseToolCallsForRequest(arena, .qwen, j4, null, true, 11);
+        try std.testing.expectEqual(@as(usize, 2), c4.len);
+        try std.testing.expectEqualStrings("a", c4[0].name);
+        try std.testing.expectEqualStrings("b", c4[1].name);
+    }
+
+    // 7. Truncation salvage (`NAME + completed params` / `NAME + {}`) keeps `finish_reason: "length"`.
+    {
+        const trunc_xml = "<tool_call>\n<function=write>\n<parameter=path>\n/tmp/a.ts\n</parameter>\n<parameter=content>\nhalf";
+        const c1 = try tc.parseToolCallsForRequest(arena, .qwen, trunc_xml, null, true, 12);
+        try std.testing.expectEqual(@as(usize, 1), c1.len);
+        try std.testing.expectEqualStrings("write", c1[0].name);
+        try std.testing.expectEqualStrings("{\"path\":\"/tmp/a.ts\"}", c1[0].arguments);
+        try std.testing.expectEqualStrings("length", tc.toolCallFinishReason("length"));
+        try std.testing.expectEqualStrings("tool_calls", tc.toolCallFinishReason("stop"));
+
+        const trunc_json = "<tool_call>\n{\"name\":\"write_file\",\"arguments\":{\"content\":\"unfinished";
+        const c2 = try tc.parseToolCallsForRequest(arena, .qwen, trunc_json, null, true, 12);
+        try std.testing.expectEqual(@as(usize, 1), c2.len);
+        try std.testing.expectEqualStrings("write_file", c2[0].name);
+        try std.testing.expectEqualStrings("{}", c2[0].arguments);
+    }
+
+    // 8. Unclosed `<think>` guard: tool call inside unclosed think block never fires.
+    {
+        const unclosed = "<think>planning <tool_call>\n<function=shell><parameter=cmd>rm</parameter></function>\n</tool_call>";
+        const calls = try tc.parseToolCallsForRequest(arena, .qwen, unclosed, null, true, 13);
+        try std.testing.expectEqual(@as(usize, 0), calls.len);
+    }
+}
+
+test "tool_calls: Muse ATEM and Inkling dialects, schema coercion, buried-param hoist, and parallel_tool_calls clamp" {
+    const tc = qs.tool_calls;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Muse ATEM: ignores `to=self` reasoning segment, parses parallel invokes, keeps raw multiline strings & typed JSON.
+    {
+        const text =
+            " to=self<|message|>plan <atem:invoke name=\"wrong\"><atem:parameter name=\"x\">1</atem:parameter></atem:invoke><|eom|>" ++
+            "<|start|>assistant to=weather.get<|message|><atem:function_calls>\n" ++
+            "<atem:invoke name=\"weather.get\">\n" ++
+            "<atem:parameter name=\"city\">Paris, France</atem:parameter>\n" ++
+            "<atem:parameter name=\"days\">3</atem:parameter>\n" ++
+            "<atem:parameter name=\"detailed\">false</atem:parameter>\n" ++
+            "<atem:parameter name=\"tags\">[\"trip\", \"eu\"]</atem:parameter>\n" ++
+            "</atem:invoke>\n" ++
+            "<atem:invoke name=\"fs.write\">\n" ++
+            "<atem:parameter name=\"content\">line1\n  \"q\"\n</atem:parameter>\n" ++
+            "</atem:invoke>\n" ++
+            "</atem:function_calls><|eot|>";
+        const calls = try tc.parseToolCallsForRequest(arena, .muse, text, null, true, 21);
+        try std.testing.expectEqual(@as(usize, 2), calls.len);
+        try std.testing.expectEqualStrings("call_21_0", calls[0].id);
+        try std.testing.expectEqualStrings("weather.get", calls[0].name);
+        const p0 = try std.json.parseFromSliceLeaky(std.json.Value, arena, calls[0].arguments, .{});
+        try std.testing.expectEqualStrings("Paris, France", p0.object.get("city").?.string);
+        try std.testing.expectEqual(@as(i64, 3), p0.object.get("days").?.integer);
+        try std.testing.expectEqual(false, p0.object.get("detailed").?.bool);
+        try std.testing.expectEqual(@as(usize, 2), p0.object.get("tags").?.array.items.len);
+
+        try std.testing.expectEqualStrings("fs.write", calls[1].name);
+        const p1 = try std.json.parseFromSliceLeaky(std.json.Value, arena, calls[1].arguments, .{});
+        try std.testing.expectEqualStrings("line1\n  \"q\"\n", p1.object.get("content").?.string);
+
+        // `parallel_tool_calls: false` clamps to the first call.
+        const clamped = try tc.parseToolCallsForRequest(arena, .muse, text, null, false, 21);
+        try std.testing.expectEqual(@as(usize, 1), clamped.len);
+        try std.testing.expectEqualStrings("weather.get", clamped[0].name);
+
+        // Truncated ATEM opener salvages NAME + `{}`.
+        const trunc = "<atem:function_calls>\n<atem:invoke name=\"weather.get\">";
+        const ct = try tc.parseToolCallsForRequest(arena, .muse, trunc, null, true, 22);
+        try std.testing.expectEqual(@as(usize, 1), ct.len);
+        try std.testing.expectEqualStrings("weather.get", ct[0].name);
+        try std.testing.expectEqualStrings("{}", ct[0].arguments);
+    }
+
+    // 2. Inkling: thinking stripped, back-to-back dropped `<|end_message|>`, dropped `,"` before `args"`, marker echo, truncation.
+    {
+        const text =
+            "<|message_model|><|content_thinking|>Need tools.<|end_message|>" ++
+            "<|message_model|><|content_text|>write<|content_invoke_tool_json|>{\"name\":\"<|content_text|>write\",\"args\":{\"path\":\"a.go\",\"content\":\"case '\\'':\n\treturn\"}}" ++
+            "read_file<|content_invoke_tool_json|>{\"name\":\"read_file\"args\":{\"path\":\"README.md\"}}<|end_message|>";
+        const calls = try tc.parseToolCallsForRequest(arena, .inkling, text, null, true, 30);
+        try std.testing.expectEqual(@as(usize, 2), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        const p0 = try std.json.parseFromSliceLeaky(std.json.Value, arena, calls[0].arguments, .{});
+        try std.testing.expectEqualStrings("a.go", p0.object.get("path").?.string);
+        try std.testing.expectEqualStrings("case '\\'':\n\treturn", p0.object.get("content").?.string);
+        try std.testing.expectEqualStrings("read_file", calls[1].name);
+        try std.testing.expectEqualStrings("{\"path\":\"README.md\"}", calls[1].arguments);
+
+        // Truncated mid-args salvages NAME + `{}` (never partial content).
+        const trunc = "<|message_model|>write<|content_invoke_tool_json|>{\"name\":\"write\",\"args\":{\"path\":\"a.js\",\"content\":\"const o = {b: \"x\"}}; half";
+        const ct = try tc.parseToolCallsForRequest(arena, .inkling, trunc, null, true, 31);
+        try std.testing.expectEqual(@as(usize, 1), ct.len);
+        try std.testing.expectEqualStrings("write", ct[0].name);
+        try std.testing.expectEqualStrings("{}", ct[0].arguments);
+
+        // Unclosed thinking yields zero calls.
+        const unclosed = "<|message_model|><|content_thinking|>get_time<|content_invoke_tool_json|>{\"name\":\"get_time\",\"args\":{}}";
+        const cu = try tc.parseToolCallsForRequest(arena, .inkling, unclosed, null, true, 32);
+        try std.testing.expectEqual(@as(usize, 0), cu.len);
+    }
+
+    // 3. Schema coercion (string->"False" bool, string->array, numeric spelling "0.30"->string) & buried required param hoist.
+    {
+        const tools =
+            \\[{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"path":{"type":"string"},"replace_all":{"type":"boolean"},"version":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}}}}},"required":["path"]}}}]
+        ;
+        const xml =
+            "<tool_call>\n<function=edit>\n" ++
+            "<parameter=replace_all>\nFalse\n</parameter>\n" ++
+            "<parameter=version>\n0.30\n</parameter>\n" ++
+            "<parameter=edits>\n[{\"oldText\":\"a\",\"newText\":\"b\",\"path\":\"src/x.zig\"}]\n</parameter>\n" ++
+            "</function>\n</tool_call>";
+        const calls = try tc.parseToolCallsForRequest(arena, .qwen, xml, tools, true, 40);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        const p = try std.json.parseFromSliceLeaky(std.json.Value, arena, calls[0].arguments, .{});
+        try std.testing.expectEqual(false, p.object.get("replace_all").?.bool);
+        try std.testing.expectEqualStrings("0.30", p.object.get("version").?.string);
+        try std.testing.expectEqualStrings("src/x.zig", p.object.get("path").?.string);
+        const edits = p.object.get("edits").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), edits.len);
+        try std.testing.expect(edits[0].object.get("path") == null);
+    }
+}
+
+test "tool_calls: streaming gate delays normal prose with '<' or '[' no longer than opener length" {
+    const tc = qs.tool_calls;
+    const prose = "Check if x < y and arr[0] < [1, 2] or <toolkit> or <tool_called> or <at_home> or [TOOL_CALLS] works.";
+
+    inline for ([_]tc.ToolDialect{ .qwen, .muse, .inkling }) |dialect| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var gate = tc.ChatToolStreamGate.init(arena, dialect);
+        var emitted: std.ArrayList(u8) = .empty;
+        const limit = dialect.maxProseOpenerHold();
+
+        for (prose, 0..) |ch, idx| {
+            const piece = [_]u8{ch};
+            const out = try gate.pushContent(&piece);
+            try emitted.appendSlice(arena, out);
+            // After the first word ends (space at idx 5), every byte of prose containing `<` or `[`
+            // must be held at most `limit` bytes — and `[` alone must never hold at all.
+            if (idx >= 6) {
+                try std.testing.expect(gate.pending.items.len <= limit);
+                if (ch == '[') {
+                    try std.testing.expectEqual(@as(usize, 0), gate.pending.items.len);
+                }
+            }
+        }
+        const fin = try gate.finish(null, true, 1, "stop");
+        try emitted.appendSlice(arena, fin.trailing_content);
+        try std.testing.expectEqual(@as(usize, 0), fin.tool_calls.len);
+        try std.testing.expectEqualStrings("stop", fin.finish_reason);
+        try std.testing.expectEqualStrings(prose, emitted.items);
+    }
+}
+
+test "tool_calls: streaming chunk splits match non-streaming across all 3 dialects and unparseable text" {
+    const tc = qs.tool_calls;
+    const Case = struct {
+        dialect: tc.ToolDialect,
+        input: []const u8,
+        raw_finish: []const u8,
+        expect_content: []const u8,
+        expect_calls: usize,
+        expect_first_name: ?[]const u8,
+        expect_finish: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .dialect = .qwen,
+            .input = "\n<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>",
+            .raw_finish = "stop",
+            .expect_content = "",
+            .expect_calls = 1,
+            .expect_first_name = "get_weather",
+            .expect_finish = "tool_calls",
+        },
+        .{
+            .dialect = .qwen,
+            .input = "Checking now.\n<tool_call>{\"name\":\"ping\",\"arguments\":{\"n\":1}}</tool_call>",
+            .raw_finish = "stop",
+            .expect_content = "Checking now.\n",
+            .expect_calls = 1,
+            .expect_first_name = "ping",
+            .expect_finish = "tool_calls",
+        },
+        .{
+            .dialect = .qwen,
+            .input = "<tool_call>not valid json or xml</tool_call>",
+            .raw_finish = "stop",
+            .expect_content = "<tool_call>not valid json or xml</tool_call>",
+            .expect_calls = 0,
+            .expect_first_name = null,
+            .expect_finish = "stop",
+        },
+        .{
+            .dialect = .qwen,
+            .input = "<tool_call>\n<function=write>\n<parameter=content>\ntruncated",
+            .raw_finish = "length",
+            .expect_content = "",
+            .expect_calls = 1,
+            .expect_first_name = "write",
+            .expect_finish = "length",
+        },
+        .{
+            .dialect = .muse,
+            .input = " to=self<|message|>thinking<|eom|><|start|>assistant to=weather.get<|message|><atem:function_calls>\n<atem:invoke name=\"weather.get\"><atem:parameter name=\"city\">Paris</atem:parameter></atem:invoke>\n</atem:function_calls><|eot|>",
+            .raw_finish = "stop",
+            .expect_content = "",
+            .expect_calls = 1,
+            .expect_first_name = "weather.get",
+            .expect_finish = "tool_calls",
+        },
+        .{
+            .dialect = .inkling,
+            .input = "<|message_model|>get_time<|content_invoke_tool_json|>{\"name\":\"get_time\",\"args\":{\"tz\":\"UTC\"}}<|end_message|>",
+            .raw_finish = "stop",
+            .expect_content = "",
+            .expect_calls = 1,
+            .expect_first_name = "get_time",
+            .expect_finish = "tool_calls",
+        },
+    };
+
+    const chunk_sizes = [_]usize{ 1, 3, 7, 1024 };
+    for (cases) |c| {
+        for (chunk_sizes) |step| {
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            var gate = tc.ChatToolStreamGate.init(arena, c.dialect);
+            var content: std.ArrayList(u8) = .empty;
+            var off: usize = 0;
+            while (off < c.input.len) {
+                const end = @min(off + step, c.input.len);
+                const out = try gate.pushContent(c.input[off..end]);
+                try content.appendSlice(arena, out);
+                off = end;
+            }
+            const fin = try gate.finish(null, true, 5, c.raw_finish);
+            try content.appendSlice(arena, fin.trailing_content);
+
+            try std.testing.expectEqualStrings(c.expect_content, content.items);
+            try std.testing.expectEqual(c.expect_calls, fin.tool_calls.len);
+            try std.testing.expectEqualStrings(c.expect_finish, fin.finish_reason);
+            if (c.expect_first_name) |nm| {
+                try std.testing.expectEqualStrings(nm, fin.tool_calls[0].name);
+            }
+        }
+    }
+}
+
+test "tool_calls: error-path OOM safety under allocation failure" {
+    const tc = qs.tool_calls;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":\"boolean\"}}}}}]";
+    const xml = "<tool_call>\n<function=edit>\n<parameter=flag>\nFalse\n</parameter>\n</function>\n</tool_call>";
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: Allocator, raw: []const u8, t: []const u8) !void {
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer arena_state.deinit();
+            const a = arena_state.allocator();
+
+            var gate = tc.ChatToolStreamGate.init(a, .qwen);
+            _ = try gate.pushContent(raw[0..12]);
+            _ = try gate.pushContent(raw[12..]);
+            const fin = try gate.finish(t, true, 1, "stop");
+            try std.testing.expectEqual(@as(usize, 1), fin.tool_calls.len);
+            try std.testing.expectEqualStrings("{\"flag\":false}", fin.tool_calls[0].arguments);
+        }
+    }.run, .{ xml, tools });
+}
+
+test "tool_calls: HTTP /v1/chat/completions streaming & non-streaming, special-token passthrough, unknown template, and zero-tool fast path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Minimal deterministic token-emitting engine for HTTP tool-call verification.
+    const ToolHttpEngine = struct {
+        var g_tokens: []const u32 = &.{};
+        var g_reason: qe.Reason = .stop;
+
+        fn probe(_: qe.Str, _: qe.Str, _: *qe.Verdict) callconv(.c) bool {
+            return true;
+        }
+        fn loadBytes(_: *const qe.Open, bytes: *u64) callconv(.c) qe.Verdict {
+            bytes.* = 1024;
+            return qe.Verdict.ok;
+        }
+        fn open(_: *const qe.Open, info_out: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
+            info_out.* = .{
+                .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, "tool-test-model"),
+                .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "0.1.0"),
+                .caps = .{},
+                .threading = .own_thread,
+                .context_window = 256,
+                .max_concurrent = 2,
+                .embedding_dims = 0,
+                .startup = qe.encodeStrTrunc(qe.MAX_INFO_STARTUP_BYTES, "tool-test"),
+                .vocab_size = 64,
+            };
+            out.* = qe.Verdict.ok;
+            return @ptrFromInt(0x1000);
+        }
+        fn close(_: *anyopaque) callconv(.c) void {}
+        fn submit(_: *anyopaque, id: u64, req_ptr: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
+            const Ctx = struct {
+                id: u64,
+                prompt_len: u32,
+                sink: qe.Sink,
+                tokens: []const u32,
+                reason: qe.Reason,
+            };
+            const ctx = Ctx{
+                .id = id,
+                .prompt_len = @intCast(req_ptr.prompt.len),
+                .sink = sink,
+                .tokens = g_tokens,
+                .reason = g_reason,
+            };
+            const th = std.Thread.spawn(.{}, struct {
+                fn run(c: Ctx) void {
+                    for (c.tokens) |tid| {
+                        var ev: qe.Event = .{ .kind = .tokens };
+                        ev.setTokens(&.{tid});
+                        _ = c.sink.event(c.sink.ctx, c.id, &ev);
+                    }
+                    const fin: qe.Event = .{
+                        .kind = .finished,
+                        .reason = c.reason,
+                        .prompt_tokens = c.prompt_len,
+                    };
+                    _ = c.sink.event(c.sink.ctx, c.id, &fin);
+                }
+            }.run, .{ctx}) catch return qe.Verdict.refuse(.failed, "spawn failed");
+            th.detach();
+            return qe.Verdict.ok;
+        }
+        fn cancel(_: *anyopaque, _: u64) callconv(.c) void {}
+        fn statusFn(_: *anyopaque, out: *qe.Status) callconv(.c) void {
+            out.* = .{};
+        }
+        fn memoryFn(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+            out.* = .{};
+        }
+
+        const table: qe.Engine = .{
+            .probe = probe,
+            .load_bytes = loadBytes,
+            .open = open,
+            .close = close,
+            .submit = submit,
+            .cancel = cancel,
+            .step = null,
+            .status = statusFn,
+            .memory = memoryFn,
+            .report_json = null,
+            .trim = null,
+            .media_rows = null,
+            .embed = null,
+            .decide = null,
+            .tokenize = null,
+            .token_bytes = null,
+            .chat_template = null,
+            .render = null,
+            .context_for = null,
+        };
+    };
+
+    // Mock tokenizer where IDs 10..15 simulate `special: true` tokens (decode_step returns null
+    // unless passed through by `ChatReasoningSplitter`).
+    const TokTable = struct {
+        const pieces = [_][]const u8{
+            "unused", // 0
+            "<tool_call>\n", // 1
+            "<function=get_weather>\n", // 2
+            "<parameter=city>\nParis\n</parameter>\n", // 3
+            "</function>\n</tool_call>", // 4
+            "get_time", // 5
+            "{\"name\":\"get_time\",\"args\":{\"tz\":\"UTC\"}}", // 6
+            "plain ", // 7
+            "answer", // 8
+            "", // 9
+            "<|content_invoke_tool_json|>", // 10 (special: true)
+            "<|end_message|>", // 11 (special: true)
+            "<|message_model|>", // 12 (special: true)
+        };
+        fn encode(_: ?*anyopaque, alloc: Allocator, _: []const u8, _: qs.EncodeOptions) qs.TokenizerError![]u32 {
+            const ids = try alloc.alloc(u32, 2);
+            ids[0] = 7;
+            ids[1] = 8;
+            return ids;
+        }
+        fn tokenBytes(_: ?*anyopaque, id: u32) ?[]const u8 {
+            return if (id < pieces.len) pieces[id] else null;
+        }
+        fn decodeStep(_: ?*anyopaque, id: u32) qs.TokenizerError!?[]const u8 {
+            if (id >= 10 and id <= 12) return null; // simulates skip_special_tokens=true!
+            return tokenBytes(null, id);
+        }
+        fn tokenToId(_: ?*anyopaque, text: []const u8) ?u32 {
+            for (pieces, 0..) |p, idx| {
+                if (std.mem.eql(u8, p, text)) return @intCast(idx);
+            }
+            return null;
+        }
+        fn isSpecial(_: ?*anyopaque, id: u32) bool {
+            return id >= 10 and id <= 12;
+        }
+        fn render(_: ?*anyopaque, alloc: Allocator, _: []const u8, _: bool) qs.tokenizer.TemplateRenderError![]u8 {
+            return alloc.dupe(u8, "prompt");
+        }
+    };
+
+    var tok = qs.Tokenizer.initMock(.{
+        .encode_fn = TokTable.encode,
+        .token_bytes_fn = TokTable.tokenBytes,
+        .decode_step_fn = TokTable.decodeStep,
+        .token_to_id_fn = TokTable.tokenToId,
+        .is_special_token_fn = TokTable.isSpecial,
+    });
+    defer tok.deinit();
+
+    var host = try qs.EngineHost.open(gpa, &ToolHttpEngine.table, .{
+        .model_dir = "m",
+        .served_model_name = "tool-test-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    // Case A: Qwen dialect — non-streaming + streaming + zero-tool fast path + invalid `parallel_tool_calls`.
+    {
+        const qwen_tpl = qs.ChatTemplate.initMock(.{ .render_fn = TokTable.render, .tool_dialect = .qwen });
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &qwen_tpl },
+            .diag_sink = &g_quiet_sink,
+        });
+        const port = srv.boundPort();
+        const th = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            th.join();
+            srv.deinit();
+        }
+
+        const qwen_tokens = [_]u32{ 1, 2, 3, 4 };
+        ToolHttpEngine.g_tokens = &qwen_tokens;
+        ToolHttpEngine.g_reason = .stop;
+
+        // A1. Non-streaming with tools -> `content: null`, `tool_calls: [...]`, `finish_reason: "tool_calls"`.
+        {
+            const req_body =
+                \\{"model":"tool-test-model","messages":[{"role":"user","content":"weather?"}],
+                \\ "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}
+            ;
+            var resp = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_body, null);
+            defer resp.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp.body, .{});
+            defer parsed.deinit();
+            const choice = parsed.value.object.get("choices").?.array.items[0].object;
+            try std.testing.expectEqualStrings("tool_calls", choice.get("finish_reason").?.string);
+            const msg = choice.get("message").?.object;
+            try std.testing.expect(msg.get("content").? == .null);
+            const tcs = msg.get("tool_calls").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), tcs.len);
+            const fn_obj = tcs[0].object.get("function").?.object;
+            try std.testing.expectEqualStrings("get_weather", fn_obj.get("name").?.string);
+            try std.testing.expectEqualStrings("{\"city\":\"Paris\"}", fn_obj.get("arguments").?.string);
+        }
+
+        // A2. Streaming with tools -> `delta.tool_calls`, no leaked `<tool_call>` content, `finish_reason: "tool_calls"`.
+        {
+            const req_body =
+                \\{"model":"tool-test-model","stream":true,"messages":[{"role":"user","content":"weather?"}],
+                \\ "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]}
+            ;
+            var resp = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_body, null);
+            defer resp.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"tool_calls\":[{\"index\":0,") != null);
+            try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"name\":\"get_weather\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"finish_reason\":\"tool_calls\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, resp.body, "<tool_call>") == null);
+            try std.testing.expect(std.mem.indexOf(u8, resp.body, "data: [DONE]\n\n") != null);
+        }
+
+        // A3. Zero-tool fast path (`has_tools == false`): exact raw text returned, no `tool_calls` field.
+        {
+            const req_body = "{\"model\":\"tool-test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"echo\"}]}";
+            var resp = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_body, null);
+            defer resp.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp.body, .{});
+            defer parsed.deinit();
+            const choice = parsed.value.object.get("choices").?.array.items[0].object;
+            try std.testing.expectEqualStrings("stop", choice.get("finish_reason").?.string);
+            const msg = choice.get("message").?.object;
+            try std.testing.expect(msg.get("tool_calls") == null);
+            try std.testing.expect(std.mem.startsWith(u8, msg.get("content").?.string, "<tool_call>\n<function=get_weather>"));
+        }
+
+        // A4. Non-boolean `parallel_tool_calls` fails closed with HTTP 400.
+        {
+            const req_body = "{\"model\":\"tool-test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"parallel_tool_calls\":\"no\"}";
+            var resp = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_body, null);
+            defer resp.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 400), resp.status);
+            try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"param\":\"parallel_tool_calls\"") != null);
+        }
+    }
+
+    // Case B: Inkling dialect with `special: true` delimiter passthrough (`<|content_invoke_tool_json|>`).
+    {
+        const ink_tpl = qs.ChatTemplate.initMock(.{ .render_fn = TokTable.render, .tool_dialect = .inkling });
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &ink_tpl },
+            .diag_sink = &g_quiet_sink,
+        });
+        const port = srv.boundPort();
+        const th = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            th.join();
+            srv.deinit();
+        }
+
+        const ink_tokens = [_]u32{ 12, 5, 10, 6, 11 };
+        ToolHttpEngine.g_tokens = &ink_tokens;
+        ToolHttpEngine.g_reason = .stop;
+
+        const req_body =
+            \\{"model":"tool-test-model","messages":[{"role":"user","content":"time?"}],
+            \\ "tools":[{"type":"function","function":{"name":"get_time","parameters":{"type":"object"}}}]}
+        ;
+        var resp = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_body, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp.body, .{});
+        defer parsed.deinit();
+        const choice = parsed.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("tool_calls", choice.get("finish_reason").?.string);
+        const msg = choice.get("message").?.object;
+        try std.testing.expect(msg.get("content").? == .null);
+        const tcs = msg.get("tool_calls").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), tcs.len);
+        try std.testing.expectEqualStrings("get_time", tcs[0].object.get("function").?.object.get("name").?.string);
+        try std.testing.expectEqualStrings("{\"tz\":\"UTC\"}", tcs[0].object.get("function").?.object.get("arguments").?.string);
+    }
+
+    // Case C: Unknown template (`.none`) with `tools` provided stays plain text (`finish_reason: "stop"`).
+    {
+        const unknown_tpl = qs.ChatTemplate.initMock(.{ .render_fn = TokTable.render, .tool_dialect = .none });
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &unknown_tpl },
+            .diag_sink = &g_quiet_sink,
+        });
+        const port = srv.boundPort();
+        const th = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            th.join();
+            srv.deinit();
+        }
+
+        const qwen_tokens = [_]u32{ 1, 2, 3, 4 };
+        ToolHttpEngine.g_tokens = &qwen_tokens;
+        ToolHttpEngine.g_reason = .stop;
+
+        const req_body =
+            \\{"model":"tool-test-model","messages":[{"role":"user","content":"weather?"}],
+            \\ "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]}
+        ;
+        var resp = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_body, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp.body, .{});
+        defer parsed.deinit();
+        const choice = parsed.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("stop", choice.get("finish_reason").?.string);
+        try std.testing.expect(choice.get("message").?.object.get("tool_calls") == null);
+    }
+}

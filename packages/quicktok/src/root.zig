@@ -2076,6 +2076,11 @@ pub const Tokenizer = struct {
         return self.inner.vocab.get(text);
     }
 
+    /// Return `true` iff `id` is flagged `special: true` in `tokenizer.json`.
+    pub fn isSpecialToken(self: *const Tokenizer, id: u32) bool {
+        return self.flagged_special_ids.contains(id);
+    }
+
     pub fn newDecodeStream(
         self: *const Tokenizer,
         skip_special_tokens: bool,
@@ -2248,8 +2253,14 @@ fn parseSpecialTokensJson(
 pub const Template = struct {
     allocator: Allocator,
     compiled: UpstreamTemplate.Template,
+    source: []u8,
     specials_arena: std.heap.ArenaAllocator,
     special_tokens: std.json.ObjectMap,
+
+    /// Return the exact UTF-8 source text of this compiled chat template.
+    pub fn sourceSlice(self: *const Template) []const u8 {
+        return self.source;
+    }
 
     /// Compile a Jinja2 chat template with optional special-token JSON globals.
     /// Enforces non-empty input, the 1 MiB size cap (`MAX_TEMPLATE_BYTES`), valid UTF-8,
@@ -2279,17 +2290,21 @@ pub const Template = struct {
         const special_tokens = try parseSpecialTokensJson(specials_arena.allocator(), special_tokens_json);
 
         var t_diag: UpstreamTemplate.Diagnostic = .{};
-        const compiled = UpstreamTemplate.Template.compile(allocator, template_bytes, &t_diag) catch |err| switch (err) {
+        var compiled = UpstreamTemplate.Template.compile(allocator, template_bytes, &t_diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 diag.set(t_diag.message());
                 return error.LoadFailed;
             },
         };
+        errdefer compiled.deinit();
+
+        const source = try allocator.dupe(u8, template_bytes);
 
         return .{
             .allocator = allocator,
             .compiled = compiled,
+            .source = source,
             .specials_arena = specials_arena,
             .special_tokens = special_tokens,
         };
@@ -2767,6 +2782,7 @@ pub const Template = struct {
 
     pub fn deinit(self: *Template) void {
         self.compiled.deinit();
+        self.allocator.free(self.source);
         self.specials_arena.deinit();
         self.* = undefined;
     }

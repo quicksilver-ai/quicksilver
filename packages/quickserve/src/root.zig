@@ -10,6 +10,7 @@ pub const stream_bridge = @import("stream_bridge.zig");
 pub const diag = @import("diag.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const reasoning = @import("reasoning.zig");
+pub const tool_calls = @import("tool_calls.zig");
 pub const openai = @import("openai.zig");
 pub const chat_completions = @import("chat_completions.zig");
 pub const bench = @import("bench.zig");
