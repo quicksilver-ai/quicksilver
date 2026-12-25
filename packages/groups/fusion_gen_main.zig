@@ -29,6 +29,7 @@ const nax_bf16_graphs = @import("nax_bf16_graphs");
 const attn_graphs = @import("attn_graphs");
 const nax_graphs = @import("nax_graphs");
 const ops_graphs = @import("ops_graphs");
+const kg_ops = @import("quickgroup_ops");
 
 const ALL_PHASE1_AOT_MATRIX =
     graphs.PHASE1_AOT_MATRIX_HEAD ++
@@ -157,7 +158,9 @@ fn emitAllMatrixHeaders(
     try uw.writeAll("#pragma once\n");
     try uw.writeAll("#ifndef QS_HOST_ABI_CHECK\n#error \"Generated fusion ABI umbrella header is host-check only; define QS_HOST_ABI_CHECK\"\n#endif\n");
     try uw.writeAll("#include \"qs_kernel.h\"\n");
-    try uw.writeAll("#include \"qs_rope_math.h\"\n\n");
+    try uw.writeAll("#include \"qs_rope_math.h\"\n");
+    try uw.writeAll(kg_ops.ops_abi.OPS_CONSTS_HEADER);
+    try uw.writeAll("\n");
 
     for (AOT_MATRIX_SPECS) |spec| {
         switch (spec) {
@@ -239,6 +242,36 @@ const MLX_STOCK_ALLOWLIST = [_][]const u8{
     "nax_q4_g64_gemm_nax_smallm_bf16",
     "nax_q4_g64_mlx_qmv_nax_bf16",
     "nax_q4_g64_mlx_qmv_nax_m8_bf16",
+    "ops_rms_norm_bf16",
+    "ops_rms_norm_mlx_bf16",
+    "ops_rms_norm_f16",
+    "ops_rms_norm_mlx_f16",
+    "ops_rms_norm_f32",
+    "ops_rms_norm_mlx_f32",
+    "ops_rope_bf16",
+    "ops_rope_f32",
+    "ops_rope_dynamic_bf16",
+    "ops_rope_dynamic_f32",
+    "ops_rope_mlx_bf16",
+    "ops_rope_mlx_f32",
+    "ops_rope_dynamic_mlx_bf16",
+    "ops_rope_dynamic_mlx_f32",
+    "ops_reduce_axis_small_bf16",
+    "ops_reduce_axis_small_minmax_bf16",
+    "ops_reduce_axis_small_bf16_to_f32",
+    "ops_reduce_axis_small_f32",
+    "ops_reduce_axis_small_i32",
+    "ops_reduce_axis_bf16",
+    "ops_reduce_axis_minmax_bf16",
+    "ops_reduce_axis_bf16_to_f32",
+    "ops_reduce_axis_f32",
+    "ops_reduce_axis_i32",
+    "ops_softmax_axis_small_bf16",
+    "ops_softmax_axis_small_bf16_to_f32",
+    "ops_softmax_axis_small_f32",
+    "ops_softmax_axis_bf16",
+    "ops_softmax_axis_bf16_to_f32",
+    "ops_softmax_axis_f32",
 };
 
 const MODES_PRECISE_AND_MLX_STOCK = [_]c.MathMode{ .precise, .mlx_stock };
@@ -265,9 +298,40 @@ const GRAPH_MODE_OVERRIDES = [_]graphs.GraphModeSpec{
     .{ .graph_id = "nax_q4_g64_gemm_nax_smallm_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
     .{ .graph_id = "nax_q4_g64_mlx_qmv_nax_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
     .{ .graph_id = "nax_q4_g64_mlx_qmv_nax_m8_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rms_norm_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rms_norm_mlx_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rms_norm_f16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rms_norm_mlx_f16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rms_norm_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rms_norm_mlx_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rope_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rope_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rope_dynamic_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rope_dynamic_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rope_mlx_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rope_mlx_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rope_dynamic_mlx_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_rope_dynamic_mlx_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_reduce_axis_small_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_reduce_axis_small_minmax_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_reduce_axis_small_bf16_to_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_reduce_axis_small_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_reduce_axis_small_i32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_reduce_axis_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_reduce_axis_minmax_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_reduce_axis_bf16_to_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_reduce_axis_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_reduce_axis_i32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_softmax_axis_small_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_softmax_axis_small_bf16_to_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_softmax_axis_small_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_softmax_axis_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_softmax_axis_bf16_to_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_softmax_axis_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
 };
 
 const ROPE_MATH_REQUIRE_MARKER = "// QS_REQUIRES: qs_rope_math.h";
+const OPS_ABI_CONSTS_REQUIRE_MARKER = "// QS_REQUIRES: qs_ops_abi.h";
 
 fn isMlxStockAllowlisted(rid: []const u8, allowlist: []const []const u8) bool {
     for (allowlist) |allowed| {
@@ -565,6 +629,10 @@ fn emitFusionMetalUnitsModule(
     try writeHostParamsStruct(zw, "OpsMatmulParams", ops_graphs.graph_ops_bf16_gemm_nt.single);
     try writeHostParamsStruct(zw, "MlxQ4SwigluNaxParams", mg.graph_q4_swiglu_nax_bf16.single);
     try writeHostParamsStruct(zw, "MlxQ4SwigluQmvParams", mg.graph_q4_swiglu_qmv_bf16.single);
+    try writeHostParamsStruct(zw, "OpsRmsNormParams", ops_graphs.graph_ops_rms_norm_bf16.single);
+    try writeHostParamsStruct(zw, "OpsRopeStaticParams", ops_graphs.graph_ops_rope_bf16.single);
+    try writeHostParamsStruct(zw, "OpsRopeDynamicParams", ops_graphs.graph_ops_rope_dynamic_bf16.single);
+    try writeHostParamsStruct(zw, "OpsReduceParams", ops_graphs.graph_ops_reduce_axis_small_bf16.single);
     try zw.writeAll("pub const UnitSpec = struct {\n");
     try zw.writeAll("    name: []const u8,\n");
     try zw.writeAll("    fn_name: [:0]const u8,\n");
@@ -761,11 +829,14 @@ fn emitDeviceRootMsl(
     defer allocator.free(dev_body);
 
     var needs_rope_math = false;
+    var needs_ops_abi_consts = false;
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
             needs_rope_math = true;
-            break;
+        }
+        if (std.mem.indexOf(u8, disk_unit.source, OPS_ABI_CONSTS_REQUIRE_MARKER) != null) {
+            needs_ops_abi_consts = true;
         }
     }
 
@@ -777,6 +848,9 @@ fn emitDeviceRootMsl(
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
     if (needs_rope_math) {
         try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
+    }
+    if (needs_ops_abi_consts) {
+        try units.append(allocator, .{ .name = "qs_ops_abi_consts.h", .source = kg_ops.ops_abi.OPS_CONSTS_HEADER });
     }
     try units.append(allocator, .{ .name = abi_hdr_name, .source = abi_body });
     for (req_headers) |hdr_name| {
@@ -850,17 +924,23 @@ fn emitDeviceHorizontalMsl(
     defer allocator.free(req_headers);
 
     var needs_rope_math = false;
+    var needs_ops_abi_consts = false;
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
             needs_rope_math = true;
-            break;
+        }
+        if (std.mem.indexOf(u8, disk_unit.source, OPS_ABI_CONSTS_REQUIRE_MARKER) != null) {
+            needs_ops_abi_consts = true;
         }
     }
 
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
     if (needs_rope_math) {
         try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
+    }
+    if (needs_ops_abi_consts) {
+        try units.append(allocator, .{ .name = "qs_ops_abi_consts.h", .source = kg_ops.ops_abi.OPS_CONSTS_HEADER });
     }
 
     for (h.branches, spec.branch_abis) |br, br_abi| {
@@ -1441,8 +1521,17 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
     try std.testing.expectEqual(@as(usize, 22), dev_attn);
     try std.testing.expectEqual(@as(usize, 5), dev_attn_precise);
-    try std.testing.expectEqual(ops_graphs.DEVICE_SMOKE_GRAPHS.len, dev_native_precise);
-    try std.testing.expectEqual(fusion.mlx_references.TABLE.len, dev_mlx_abi);
+    var ops_dev_native_precise: usize = 0;
+    var ops_dev_mlx_abi: usize = 0;
+    for (ops_graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+        switch (entry.group) {
+            .native_precise => ops_dev_native_precise += 1,
+            .mlx_abi => ops_dev_mlx_abi += 1,
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(ops_dev_native_precise, dev_native_precise);
+    try std.testing.expectEqual(fusion.mlx_references.TABLE.len + ops_dev_mlx_abi, dev_mlx_abi);
     try std.testing.expectEqual(
         ALL_DEVICE_SMOKE_GRAPHS.len,
         dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_attn + dev_attn_precise + dev_native_precise + dev_mlx_abi,
@@ -1474,8 +1563,17 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
     try std.testing.expectEqual(@as(usize, 22), aot_attn);
     try std.testing.expectEqual(@as(usize, 5), aot_attn_precise);
-    try std.testing.expectEqual(ops_graphs.PHASE1_AOT_MATRIX.len, aot_native_precise);
-    try std.testing.expectEqual(fusion.mlx_references.TABLE.len, aot_mlx_abi);
+    var ops_aot_native_precise: usize = 0;
+    var ops_aot_mlx_abi: usize = 0;
+    for (ops_graphs.PHASE1_AOT_MATRIX) |entry| {
+        switch (entry.group) {
+            .native_precise => ops_aot_native_precise += 1,
+            .mlx_abi => ops_aot_mlx_abi += 1,
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(ops_aot_native_precise, aot_native_precise);
+    try std.testing.expectEqual(fusion.mlx_references.TABLE.len + ops_aot_mlx_abi, aot_mlx_abi);
     try std.testing.expectEqual(
         ALL_PHASE1_AOT_MATRIX.len,
         aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_attn + aot_attn_precise + aot_native_precise + aot_mlx_abi,

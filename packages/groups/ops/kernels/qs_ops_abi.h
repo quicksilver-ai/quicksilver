@@ -3,6 +3,8 @@
 #ifndef QS_OPS_ABI_H
 #define QS_OPS_ABI_H
 
+#ifndef QS_OPS_ABI_CONSTS_H
+#define QS_OPS_ABI_CONSTS_H
 QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 QS_OPS_TG_WIDTH = 256u;
 
 QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 QS_REDUCE_OP_SUM = 0u;
@@ -18,6 +20,7 @@ QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 QS_ELEM_OP_MUL = 1u;
 QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 QS_ELEM_OP_SILU_MUL = 2u;
 QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 QS_ELEM_OP_SUB = 3u;
 QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 QS_ELEM_OP_DIV = 4u;
+#endif
 
 struct QsGemmParams {
     qs_u32 M;
@@ -142,33 +145,6 @@ struct QsSdpaParams {
     qs_u64 v_ss;
 };
 QS_STATIC_ASSERT(sizeof(QsSdpaParams) == 88, "");
-
-struct QsRopeParams {
-    qs_u32 B;
-    qs_u32 H;
-    qs_u32 S;
-    qs_u32 D;
-    qs_u32 dims;
-    qs_u32 traditional;
-    qs_i32 static_offset;
-    qs_u32 offset_stride_b;
-    float scale;
-    float inv_freq_scale;
-    float log2_base;
-    float inv_freq_scale_lo;
-    qs_u64 x_sb;
-    qs_u64 x_sh;
-    qs_u64 x_ss;
-};
-QS_STATIC_ASSERT(sizeof(QsRopeParams) == 72, "");
-
-struct QsReduceParams {
-    qs_u32 outer;
-    qs_u32 reduce_len;
-    qs_u32 inner;
-    qs_u32 op;
-};
-QS_STATIC_ASSERT(sizeof(QsReduceParams) == 16, "");
 
 struct QsKvAppendParams {
     qs_u32 B;

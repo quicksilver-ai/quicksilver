@@ -40,9 +40,7 @@ pub const QsElemParams = ops_abi.QsElemParams;
 pub const QsTileParams = ops_abi.QsTileParams;
 pub const QsStridedCopyParams = ops_abi.QsStridedCopyParams;
 pub const QsSdpaParams = ops_abi.QsSdpaParams;
-pub const QsRopeParams = ops_abi.QsRopeParams;
 pub const ReduceOp = ops_abi.ReduceOp;
-pub const QsReduceParams = ops_abi.QsReduceParams;
 pub const QsKvAppendParams = ops_abi.QsKvAppendParams;
 pub const QsConcatPlaceParams = ops_abi.QsConcatPlaceParams;
 pub const QsCopyStrided2dParams = ops_abi.QsCopyStrided2dParams;
@@ -82,17 +80,24 @@ fn getGroupOpsLayoutPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const
     return cache.getOrCompileBundle(dev, groupOpsLayoutBundle(fn_name_z, caller));
 }
 
-pub fn groupOpsNormReduceBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
-    const native = unitPrimaryMathMode(.kg_ops_norm_reduce);
+/// Build-generated KGDAG `ops_norm_reduce` HostParams layouts (emitted by `qs-fusion-gen`).
+pub const OpsRmsNormParams = metal_units.OpsRmsNormParams;
+pub const OpsRopeStaticParams = metal_units.OpsRopeStaticParams;
+pub const OpsRopeDynamicParams = metal_units.OpsRopeDynamicParams;
+pub const OpsReduceParams = metal_units.OpsReduceParams;
+
+pub fn groupOpsNormReduceBundle(fn_name_z: [:0]const u8, caller: MathCaller) Error!KernelBundle {
+    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
+    const native = u.modes[0];
     return .{
         .fn_name_z = fn_name_z,
-        .msl_source = kg_ops.NORM_REDUCE_MSL,
+        .msl_source = u.source,
         .math_mode = types.resolveMode(caller, .fast_lossless, native, native),
     };
 }
 
 fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, groupOpsNormReduceBundle(fn_name_z, caller));
+    return cache.getOrCompileBundle(dev, try groupOpsNormReduceBundle(fn_name_z, caller));
 }
 
 pub fn groupOpsSoftmaxMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
@@ -714,8 +719,8 @@ pub const rms_norm_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_fast = &.{ "qs_rms_norm_bf16", "qs_rms_norm_f16", "qs_rms_norm_f32" },
-        .metal_mlx = &.{ "qs_rms_norm_mlx_bf16", "qs_rms_norm_mlx_f16", "qs_rms_norm_mlx_f32" },
+        .metal_fast = &.{ "qs_fus__ops_rms_norm_bf16", "qs_fus__ops_rms_norm_f16", "qs_fus__ops_rms_norm_f32" },
+        .metal_mlx = &.{ "qs_fus__ops_rms_norm_mlx_bf16", "qs_fus__ops_rms_norm_mlx_f16", "qs_fus__ops_rms_norm_mlx_f32" },
         .cuda = &.{ "qs_rms_norm_bf16", "qs_rms_norm_f32" },
     }),
     .dims = rmsNormDims,
@@ -798,17 +803,17 @@ fn dispatchRmsNormMetal(
     v: op_contract.Validated(RmsNormRoute, RmsNormDims),
 ) Error!void {
     if (v.dims.M == 0) return;
-    const params: QsRmsNormParams = .{
-        .M = v.dims.M,
-        .H = v.dims.H,
+    const params: OpsRmsNormParams = .{
+        .m_dim = v.dims.M,
+        .h_dim = v.dims.H,
         .eps = eps,
         .has_weight = if (weight != null) 1 else 0,
     };
     const is_mlx = v.route == .metal_mlx;
     const fn_name: [:0]const u8 = switch (x.dtype) {
-        .bfloat16 => if (is_mlx) "qs_rms_norm_mlx_bf16" else "qs_rms_norm_bf16",
-        .float16 => if (is_mlx) "qs_rms_norm_mlx_f16" else "qs_rms_norm_f16",
-        .float32 => if (is_mlx) "qs_rms_norm_mlx_f32" else "qs_rms_norm_f32",
+        .bfloat16 => if (is_mlx) "qs_fus__ops_rms_norm_mlx_bf16" else "qs_fus__ops_rms_norm_bf16",
+        .float16 => if (is_mlx) "qs_fus__ops_rms_norm_mlx_f16" else "qs_fus__ops_rms_norm_f16",
+        .float32 => if (is_mlx) "qs_fus__ops_rms_norm_mlx_f32" else "qs_fus__ops_rms_norm_f32",
         else => unreachable,
     };
     const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, .native);
@@ -817,7 +822,7 @@ fn dispatchRmsNormMetal(
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(weight orelse x, 1);
     try enc.setTensor(out, 2);
-    try enc.setValue(QsRmsNormParams, &params, 3);
+    try enc.setValue(OpsRmsNormParams, &params, 3);
     const tg_x: u32 = if (is_mlx)
         mlxThreadgroupThreads(pso, v.dims.H, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS)
     else
@@ -6009,10 +6014,10 @@ pub const rope_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_fast_bf16 = &.{"qs_rope_bf16"},
-        .metal_mlx_bf16 = &.{"qs_rope_mlx_bf16"},
-        .metal_f32 = &.{"qs_rope_f32"},
-        .metal_mlx_f32 = &.{"qs_rope_mlx_f32"},
+        .metal_fast_bf16 = &.{"qs_fus__ops_rope_bf16"},
+        .metal_mlx_bf16 = &.{"qs_fus__ops_rope_mlx_bf16"},
+        .metal_f32 = &.{"qs_fus__ops_rope_f32"},
+        .metal_mlx_f32 = &.{"qs_fus__ops_rope_mlx_f32"},
     }),
     .dims = ropeDims,
 };
@@ -6056,10 +6061,10 @@ pub const rope_dynamic_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_fast_bf16 = &.{"qs_rope_dynamic_bf16"},
-        .metal_mlx_bf16 = &.{"qs_rope_dynamic_mlx_bf16"},
-        .metal_f32 = &.{"qs_rope_dynamic_f32"},
-        .metal_mlx_f32 = &.{"qs_rope_dynamic_mlx_f32"},
+        .metal_fast_bf16 = &.{"qs_fus__ops_rope_dynamic_bf16"},
+        .metal_mlx_bf16 = &.{"qs_fus__ops_rope_dynamic_mlx_bf16"},
+        .metal_f32 = &.{"qs_fus__ops_rope_dynamic_f32"},
+        .metal_mlx_f32 = &.{"qs_fus__ops_rope_dynamic_mlx_f32"},
     }),
     .dims = ropeDynamicDims,
 };
@@ -6097,29 +6102,31 @@ fn dispatchRopeMetal(
     const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
     const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
     const log2_base: f32 = std.math.log2(base);
-    const params: QsRopeParams = .{
-        .B = v.dims.B,
-        .H = v.dims.H,
-        .S = v.dims.S,
-        .D = v.dims.D,
+    const params: OpsRopeStaticParams = .{
+        .b_dim = v.dims.B,
+        .h_dim = v.dims.H,
+        .s_dim = v.dims.S,
+        .d_dim = v.dims.D,
         .dims = dims,
         .traditional = if (traditional) 1 else 0,
-        .static_offset = offset,
-        .offset_stride_b = 0,
         .scale = scale,
         .inv_freq_scale = inv_freq_scale,
         .log2_base = log2_base,
         .inv_freq_scale_lo = inv_freq_scale_lo,
-        .x_sb = v.dims.x_sb,
-        .x_sh = v.dims.x_sh,
-        .x_ss = v.dims.x_ss,
+        .x_sb_lo = @truncate(v.dims.x_sb),
+        .x_sb_hi = @truncate(v.dims.x_sb >> 32),
+        .x_sh_lo = @truncate(v.dims.x_sh),
+        .x_sh_hi = @truncate(v.dims.x_sh >> 32),
+        .x_ss_lo = @truncate(v.dims.x_ss),
+        .x_ss_hi = @truncate(v.dims.x_ss >> 32),
+        .static_offset = offset,
     };
     const pso = try getGroupOpsNormReducePso(dev, cache, rope_contract.kernels.get(v.route)[0], caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensor(out, 1);
-    try enc.setValue(QsRopeParams, &params, 2);
+    try enc.setValue(OpsRopeStaticParams, &params, 2);
 
     switch (v.route) {
         .metal_fast_bf16, .metal_f32 => {
@@ -6207,30 +6214,33 @@ fn dispatchRopeDynamicMetal(
     const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
     const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
     const log2_base: f32 = std.math.log2(base);
-    const params: QsRopeParams = .{
-        .B = v.dims.B,
-        .H = v.dims.H,
-        .S = v.dims.S,
-        .D = v.dims.D,
+    const params: OpsRopeDynamicParams = .{
+        .b_dim = v.dims.B,
+        .h_dim = v.dims.H,
+        .s_dim = v.dims.S,
+        .d_dim = v.dims.D,
         .dims = dims,
         .traditional = if (traditional) 1 else 0,
-        .static_offset = 0,
-        .offset_stride_b = v.dims.offset_stride_b,
         .scale = scale,
         .inv_freq_scale = inv_freq_scale,
         .log2_base = log2_base,
         .inv_freq_scale_lo = inv_freq_scale_lo,
-        .x_sb = v.dims.x_sb,
-        .x_sh = v.dims.x_sh,
-        .x_ss = v.dims.x_ss,
+        .x_sb_lo = @truncate(v.dims.x_sb),
+        .x_sb_hi = @truncate(v.dims.x_sb >> 32),
+        .x_sh_lo = @truncate(v.dims.x_sh),
+        .x_sh_hi = @truncate(v.dims.x_sh >> 32),
+        .x_ss_lo = @truncate(v.dims.x_ss),
+        .x_ss_hi = @truncate(v.dims.x_ss >> 32),
+        .offset_stride_b = v.dims.offset_stride_b,
     };
     const pso = try getGroupOpsNormReducePso(dev, cache, rope_dynamic_contract.kernels.get(v.route)[0], caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
-    try enc.setTensorReadOnly(x, 0);
-    try enc.setTensorReadOnly(offsets, 1);
+    // KGDAG walk order: `.src_index` (`offsets`, slot 0), `.in` (`x_in`, slot 1), `.store` (`y_out`, slot 2), params (slot 3).
+    try enc.setTensorReadOnly(offsets, 0);
+    try enc.setTensorReadOnly(x, 1);
     try enc.setTensor(out, 2);
-    try enc.setValue(QsRopeParams, &params, 3);
+    try enc.setValue(OpsRopeDynamicParams, &params, 3);
 
     switch (v.route) {
         .metal_fast_bf16, .metal_f32 => {
@@ -6414,8 +6424,8 @@ pub const reduce_axis_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .small = &.{ "qs_reduce_axis_small_bf16", "qs_reduce_axis_small_minmax_bf16", "qs_reduce_axis_small_bf16_to_f32", "qs_reduce_axis_small_f32", "qs_reduce_axis_small_i32" },
-        .tree = &.{ "qs_reduce_axis_bf16", "qs_reduce_axis_minmax_bf16", "qs_reduce_axis_bf16_to_f32", "qs_reduce_axis_f32", "qs_reduce_axis_i32" },
+        .small = &.{ "qs_fus__ops_reduce_axis_small_bf16", "qs_fus__ops_reduce_axis_small_minmax_bf16", "qs_fus__ops_reduce_axis_small_bf16_to_f32", "qs_fus__ops_reduce_axis_small_f32", "qs_fus__ops_reduce_axis_small_i32" },
+        .tree = &.{ "qs_fus__ops_reduce_axis_bf16", "qs_fus__ops_reduce_axis_minmax_bf16", "qs_fus__ops_reduce_axis_bf16_to_f32", "qs_fus__ops_reduce_axis_f32", "qs_fus__ops_reduce_axis_i32" },
     }),
     .dims = reduceAxisDims,
 };
@@ -6611,11 +6621,11 @@ fn dispatchReduceAxisMetal(
 ) Error!void {
     _ = scratch_opt;
     if (v.dims.outer == 0 or v.dims.inner == 0) return;
-    const params: QsReduceParams = .{
+    const params: OpsReduceParams = .{
         .outer = v.dims.outer,
         .reduce_len = v.dims.reduce_len,
         .inner = v.dims.inner,
-        .op = @backingInt(op),
+        .op_kind = @backingInt(op),
     };
     const ticket = v.ticket();
     switch (v.route) {
@@ -6624,20 +6634,20 @@ fn dispatchReduceAxisMetal(
             const is_minmax = (op == .max or op == .min);
             const fn_name: [:0]const u8 = if (src.dtype == .bfloat16 and dst.dtype == .bfloat16)
                 (if (is_minmax)
-                    (if (small) "qs_reduce_axis_small_minmax_bf16" else "qs_reduce_axis_minmax_bf16")
+                    (if (small) "qs_fus__ops_reduce_axis_small_minmax_bf16" else "qs_fus__ops_reduce_axis_minmax_bf16")
                 else
-                    (if (small) "qs_reduce_axis_small_bf16" else "qs_reduce_axis_bf16"))
+                    (if (small) "qs_fus__ops_reduce_axis_small_bf16" else "qs_fus__ops_reduce_axis_bf16"))
             else if (src.dtype == .bfloat16 and dst.dtype == .float32)
-                (if (small) "qs_reduce_axis_small_bf16_to_f32" else "qs_reduce_axis_bf16_to_f32")
+                (if (small) "qs_fus__ops_reduce_axis_small_bf16_to_f32" else "qs_fus__ops_reduce_axis_bf16_to_f32")
             else if (src.dtype == .float32 and dst.dtype == .float32)
-                (if (small) "qs_reduce_axis_small_f32" else "qs_reduce_axis_f32")
+                (if (small) "qs_fus__ops_reduce_axis_small_f32" else "qs_fus__ops_reduce_axis_f32")
             else
-                (if (small) "qs_reduce_axis_small_i32" else "qs_reduce_axis_i32");
+                (if (small) "qs_fus__ops_reduce_axis_small_i32" else "qs_fus__ops_reduce_axis_i32");
             const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
-            try enc.setValue(QsReduceParams, &params, 2);
+            try enc.setValue(OpsReduceParams, &params, 2);
             if (small) {
                 const tg_x = @min(v.dims.inner, 256);
                 const tg_y = @min(v.dims.outer, 256 / tg_x);
@@ -7118,8 +7128,8 @@ pub const softmax_axis_contract: op_contract.OpContract(
             "block_softmax_precise_bfloat16",
             "looped_softmax_precise_bfloat16",
         },
-        .small = &.{ "qs_softmax_axis_small_bf16", "qs_softmax_axis_small_bf16_to_f32", "qs_softmax_axis_small_f32" },
-        .tree = &.{ "qs_softmax_axis_bf16", "qs_softmax_axis_bf16_to_f32", "qs_softmax_axis_f32" },
+        .small = &.{ "qs_fus__ops_softmax_axis_small_bf16", "qs_fus__ops_softmax_axis_small_bf16_to_f32", "qs_fus__ops_softmax_axis_small_f32" },
+        .tree = &.{ "qs_fus__ops_softmax_axis_bf16", "qs_fus__ops_softmax_axis_bf16_to_f32", "qs_fus__ops_softmax_axis_f32" },
     }),
     .dims = softmaxAxisDims,
 };
@@ -7174,11 +7184,11 @@ fn dispatchSoftmaxAxisMetal(
     caller: MathCaller,
 ) Error!void {
     if (v.dims.outer == 0 or v.dims.inner == 0) return;
-    const params: QsReduceParams = .{
+    const params: OpsReduceParams = .{
         .outer = v.dims.outer,
         .reduce_len = v.dims.reduce_len,
         .inner = v.dims.inner,
-        .op = 0,
+        .op_kind = 0,
     };
     const ticket = v.ticket();
     switch (v.route) {
@@ -7237,16 +7247,16 @@ fn dispatchSoftmaxAxisMetal(
         .small, .tree => {
             const small = v.route == .small;
             const fn_name: [:0]const u8 = if (src.dtype == .bfloat16 and dst.dtype == .bfloat16)
-                (if (small) "qs_softmax_axis_small_bf16" else "qs_softmax_axis_bf16")
+                (if (small) "qs_fus__ops_softmax_axis_small_bf16" else "qs_fus__ops_softmax_axis_bf16")
             else if (src.dtype == .bfloat16 and dst.dtype == .float32)
-                (if (small) "qs_softmax_axis_small_bf16_to_f32" else "qs_softmax_axis_bf16_to_f32")
+                (if (small) "qs_fus__ops_softmax_axis_small_bf16_to_f32" else "qs_fus__ops_softmax_axis_bf16_to_f32")
             else
-                (if (small) "qs_softmax_axis_small_f32" else "qs_softmax_axis_f32");
+                (if (small) "qs_fus__ops_softmax_axis_small_f32" else "qs_fus__ops_softmax_axis_f32");
             const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
-            try enc.setValue(QsReduceParams, &params, 2);
+            try enc.setValue(OpsReduceParams, &params, 2);
             if (small) {
                 const tg_x = @min(v.dims.inner, 256);
                 const tg_y = @min(v.dims.outer, 256 / tg_x);
@@ -7724,6 +7734,8 @@ test "ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-
     }
     for (kg_nax.NAX_OPS_ENTRIES) |e| try known.put(e, {});
     for (kg_nax.SDPA_ENTRIES) |e| try known.put(e, {});
+    // CUDA rmsnorm.cu entrypoints (Metal RMSNorm uses KGDAG `qs_fus__ops_rms_norm_*`).
+    for ([_][:0]const u8{ "qs_rms_norm_bf16", "qs_rms_norm_f32" }) |e| try known.put(e, {});
 
     var dispatched = std.StringHashMap(void).init(std.testing.allocator);
     defer dispatched.deinit();

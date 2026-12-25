@@ -17,7 +17,7 @@ To read the source of Quicksilver's own kernels, import the module `quickgroup_o
 
 ## Kernels
 
-[kernels/](kernels/) holds one file per kind of operation, for example `qs_ops_matmul.qk.hpp` or `qs_mlx_sort.metal`.
+[kernels/](kernels/) holds one file per kind of operation, for example `ops_matmul_core.qkh.hpp`, `ops_norm_reduce_core.qkh.hpp`, or `qs_mlx_sort.metal`.
 
 ## Limits
 

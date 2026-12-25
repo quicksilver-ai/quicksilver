@@ -63,6 +63,10 @@ pub const MlxSwigluOaiStridedParams = kg_fusion_msl.MlxSwigluOaiStridedParams;
 pub const OpsMatmulParams = kg_fusion_msl.OpsMatmulParams;
 pub const MlxQ4SwigluNaxParams = kg_fusion_msl.MlxQ4SwigluNaxParams;
 pub const MlxQ4SwigluQmvParams = kg_fusion_msl.MlxQ4SwigluQmvParams;
+pub const OpsRmsNormParams = kg_fusion_msl.OpsRmsNormParams;
+pub const OpsRopeStaticParams = kg_fusion_msl.OpsRopeStaticParams;
+pub const OpsRopeDynamicParams = kg_fusion_msl.OpsRopeDynamicParams;
+pub const OpsReduceParams = kg_fusion_msl.OpsReduceParams;
 
 pub const Unit = struct {
     id: ?UnitId = null,
