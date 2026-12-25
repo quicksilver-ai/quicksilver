@@ -3732,7 +3732,7 @@ pub fn build(b: *std.Build) void {
         \\const fusion = @import("quickgroup_fusion");
         \\comptime {
         \\    var bad_store = fusion.graphs.node_x3_bf16_tee_store;
-        \\    bad_store.contract.out_arity = 3;
+        \\    bad_store.contract.out_arity = 9;
         \\    var bad_graph = fusion.graphs.graph_x3_tee_store;
         \\    bad_graph.single.map.slots.store = &bad_store;
         \\    _ = fusion.tree.assertValidGraph(bad_graph, .fast_lossless, .metal);
@@ -3751,7 +3751,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     kg_fusion_neg_tee_obj.expect_errors = .{
-        .contains = "tee_store (X3) must declare out_arity == 2",
+        .contains = "tee_store must declare out_arity in 2..=8",
     };
 
     const kg_fusion_rq_w64_precise_mod = b.createModule(.{

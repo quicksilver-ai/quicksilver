@@ -206,6 +206,7 @@ pub fn fusionMathMode(m: kg_fusion_msl.MathMode) MathMode {
         .fast => .fast,
         .precise => .precise,
         .mlx_safe => .mlx_safe,
+        .mlx_stock => .mlx_stock,
     };
 }
 

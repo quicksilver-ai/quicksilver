@@ -147,7 +147,8 @@ fn emitAllMatrixHeaders(
     try uw.writeAll("// AUTO-GENERATED umbrella header for EVERY row of ALL_PHASE1_AOT_MATRIX.\n");
     try uw.writeAll("#pragma once\n");
     try uw.writeAll("#ifndef QS_HOST_ABI_CHECK\n#error \"Generated fusion ABI umbrella header is host-check only; define QS_HOST_ABI_CHECK\"\n#endif\n");
-    try uw.writeAll("#include \"qs_kernel.h\"\n\n");
+    try uw.writeAll("#include \"qs_kernel.h\"\n");
+    try uw.writeAll("#include \"qs_rope_math.h\"\n\n");
 
     inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
         switch (entry.graph) {
@@ -218,12 +219,38 @@ const KernelModuleEntry = struct {
     flat_fname: []const u8,
     math_order: c.MathOrder,
     group: c.KernelGroup,
+    math_modes: MathModeMask,
     has_params: bool,
     is_metal4: bool,
     buffers: []const BufferSlotSpec = &.{},
     param_fields: []const ParamFieldSpec = &.{},
     params_buffer_index: ?u32 = null,
 };
+
+/// Single-owner fail-closed allowlist of `mlx_*`-reachable native graph IDs permitted to
+/// precompile in `.mlx_stock` mode. Arbitrary fused graphs requesting `.mlx_stock` fail closed.
+const MLX_STOCK_ALLOWLIST = [_][]const u8{};
+
+/// Explicit multi-mode AOT overrides for native graphs that precompile in more than one mode.
+const GRAPH_MODE_OVERRIDES = [_]graphs.GraphModeSpec{};
+
+const ROPE_MATH_REQUIRE_MARKER = "// QS_REQUIRES: qs_rope_math.h";
+
+fn isMlxStockAllowlisted(rid: []const u8, allowlist: []const []const u8) bool {
+    for (allowlist) |allowed| {
+        if (std.mem.eql(u8, allowed, rid)) return true;
+    }
+    return false;
+}
+
+fn rootIsMetal4(comptime root: tree.Root) bool {
+    return switch (root) {
+        .matmul => true,
+        .map => |m| m.metal_std == .metal4_0,
+        .gemv => |g| g.metal_std == .metal4_0,
+        .rope => false,
+    };
+}
 
 const ManifestUnitEntry = struct {
     path: []const u8,
@@ -250,17 +277,66 @@ const MathModeMask = struct {
     fast: bool = false,
     precise: bool = false,
     mlx_safe: bool = false,
+    mlx_stock: bool = false,
 
-    fn fromMode(mode: c.MathMode, unit_name: []const u8) error{UnsupportedFusionMathMode}!MathModeMask {
-        return switch (mode) {
-            .fast => .{ .fast = true },
-            .precise => .{ .precise = true },
-            .mlx_safe => .{ .mlx_safe = true },
-            .mlx_stock => {
-                std.debug.print("fusion-gen: unsupported math mode '{s}' for unit '{s}'\n", .{ mode.name(), unit_name });
-                return error.UnsupportedFusionMathMode;
-            },
-        };
+    const ModeResolveError = error{
+        UnsupportedFusionMathMode,
+        EmptyMathModeMask,
+        DuplicateMathMode,
+    };
+
+    fn fromMode(mode: c.MathMode, unit_name: []const u8) ModeResolveError!MathModeMask {
+        return fromModesWithAllowlist(&.{mode}, unit_name, &MLX_STOCK_ALLOWLIST);
+    }
+
+    fn fromModesWithAllowlist(
+        modes: []const c.MathMode,
+        unit_name: []const u8,
+        allowlist: []const []const u8,
+    ) ModeResolveError!MathModeMask {
+        if (modes.len == 0) return error.EmptyMathModeMask;
+        var mask: MathModeMask = .{};
+        for (modes) |mode| {
+            switch (mode) {
+                .fast => {
+                    if (mask.fast) return error.DuplicateMathMode;
+                    mask.fast = true;
+                },
+                .precise => {
+                    if (mask.precise) return error.DuplicateMathMode;
+                    mask.precise = true;
+                },
+                .mlx_safe => {
+                    if (mask.mlx_safe) return error.DuplicateMathMode;
+                    mask.mlx_safe = true;
+                },
+                .mlx_stock => {
+                    if (!isMlxStockAllowlisted(unit_name, allowlist)) {
+                        std.debug.print("fusion-gen: unsupported math mode '{s}' (not allowlisted) for unit '{s}'\n", .{ mode.name(), unit_name });
+                        return error.UnsupportedFusionMathMode;
+                    }
+                    if (mask.mlx_stock) return error.DuplicateMathMode;
+                    mask.mlx_stock = true;
+                },
+            }
+        }
+        return mask;
+    }
+
+    fn resolveForUnit(
+        rid: []const u8,
+        order: c.MathOrder,
+        group: c.KernelGroup,
+        overrides: []const graphs.GraphModeSpec,
+        allowlist: []const []const u8,
+    ) ModeResolveError!MathModeMask {
+        for (overrides) |ov| {
+            if (std.mem.eql(u8, ov.graph_id, rid)) {
+                return fromModesWithAllowlist(ov.modes, rid, allowlist);
+            }
+        }
+        const default_mode = c.pipelineMathMode(order, group);
+        return fromModesWithAllowlist(&.{default_mode}, rid, allowlist);
     }
 
     fn unionWith(a: MathModeMask, b: MathModeMask) MathModeMask {
@@ -268,6 +344,7 @@ const MathModeMask = struct {
             .fast = a.fast or b.fast,
             .precise = a.precise or b.precise,
             .mlx_safe = a.mlx_safe or b.mlx_safe,
+            .mlx_stock = a.mlx_stock or b.mlx_stock,
         };
     }
 };
@@ -313,6 +390,7 @@ fn writeMathModeList(w: *std.Io.Writer, mask: MathModeMask) !void {
         .{ .ok = mask.fast, .name = "fast" },
         .{ .ok = mask.precise, .name = "precise" },
         .{ .ok = mask.mlx_safe, .name = "mlx_safe" },
+        .{ .ok = mask.mlx_stock, .name = "mlx_stock" },
     }) |item| {
         if (item.ok) {
             if (!first) try w.writeByte(',');
@@ -321,6 +399,25 @@ fn writeMathModeList(w: *std.Io.Writer, mask: MathModeMask) !void {
         }
     }
     if (first) return error.EmptyMathModeMask;
+}
+
+fn writeZigMathModeSlice(w: *std.Io.Writer, mask: MathModeMask) !void {
+    try w.writeAll("&.{");
+    var first = true;
+    inline for (.{
+        .{ .ok = mask.fast, .name = ".fast" },
+        .{ .ok = mask.precise, .name = ".precise" },
+        .{ .ok = mask.mlx_safe, .name = ".mlx_safe" },
+        .{ .ok = mask.mlx_stock, .name = ".mlx_stock" },
+    }) |item| {
+        if (item.ok) {
+            if (!first) try w.writeAll(", ");
+            try w.writeAll(item.name);
+            first = false;
+        }
+    }
+    if (first) return error.EmptyMathModeMask;
+    try w.writeByte('}');
 }
 
 fn recordHeaderManifest(
@@ -410,7 +507,7 @@ fn emitFusionMetalUnitsModule(
     if (has_any_params) {
         try zw.writeAll("const kernel_abi = @import(\"quickgroup_common_header\").kernel_abi;\n\n");
     }
-    try zw.writeAll("pub const MathMode = enum { fast, precise, mlx_safe };\n");
+    try zw.writeAll("pub const MathMode = enum { fast, precise, mlx_safe, mlx_stock };\n");
     try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n");
     try zw.writeAll("pub const BufferSlot = struct {\n");
     try zw.writeAll("    name: []const u8,\n");
@@ -428,16 +525,20 @@ fn emitFusionMetalUnitsModule(
     try zw.writeAll("pub const units = [_]UnitSpec{\n");
     for (entries) |entry| {
         if (!std.mem.eql(u8, entry.be_name, "metal")) continue;
-        const mode = c.pipelineMathMode(entry.math_order, entry.group);
         const std_tag: []const u8 = if (entry.is_metal4) "metal4_0" else "metal3_2";
         try zw.print(
             "    .{{\n" ++
                 "        .name = \"{s}\",\n" ++
                 "        .fn_name = \"qs_fus__{s}\",\n" ++
                 "        .source = @embedFile(\"{s}\"),\n" ++
-                "        .modes = &.{{.{s}}},\n" ++
+                "        .modes = ",
+            .{ entry.flat_fname, entry.rid, entry.flat_fname },
+        );
+        try writeZigMathModeSlice(zw, entry.math_modes);
+        try zw.print(
+            ",\n" ++
                 "        .metal_std = .{s},\n",
-            .{ entry.flat_fname, entry.rid, entry.flat_fname, @tagName(mode), std_tag },
+            .{std_tag},
         );
         if (entry.buffers.len > 0) {
             try zw.writeAll("        .buffers = &.{\n");
@@ -587,9 +688,9 @@ fn emitDeviceRootMsl(
     const rid = root.id();
     const be_name = backend.endpointName();
     const abi = comptime params.deriveRootAbiLayout(root, backend);
-    const is_metal4 = comptime (root == .matmul or (root == .map and root.map.metal_std == .metal4_0));
+    const is_metal4 = comptime rootIsMetal4(root);
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
-    const math_modes = try MathModeMask.fromMode(comptime c.pipelineMathMode(order, group), rid);
+    const math_modes = try MathModeMask.resolveForUnit(rid, order, group, &GRAPH_MODE_OVERRIDES, &MLX_STOCK_ALLOWLIST);
 
     const abi_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ rid, be_name });
     defer allocator.free(abi_hdr_name);
@@ -606,9 +707,21 @@ fn emitDeviceRootMsl(
     const dev_body = try codegen.emitDeviceKernelBody(allocator, root, abi, order, backend);
     defer allocator.free(dev_body);
 
+    var needs_rope_math = false;
+    for (req_headers) |hdr_name| {
+        const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
+        if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
+            needs_rope_math = true;
+            break;
+        }
+    }
+
     var units: std.ArrayList(kg_common.PortableUnit) = .empty;
     defer units.deinit(allocator);
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
+    if (needs_rope_math) {
+        try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
+    }
     try units.append(allocator, .{ .name = abi_hdr_name, .source = abi_body });
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
@@ -659,6 +772,7 @@ fn emitDeviceRootMsl(
         .flat_fname = flat_fname,
         .math_order = order,
         .group = group,
+        .math_modes = math_modes,
         .has_params = abi.hasParamsBinding(),
         .is_metal4 = is_metal4,
         .buffers = &buf_slots,
@@ -700,7 +814,22 @@ fn emitDeviceHorizontalMsl(
         }
     }
 
+    const req_headers = try codegen.collectUniqueHeadersForHorizontal(allocator, h);
+    defer allocator.free(req_headers);
+
+    var needs_rope_math = false;
+    for (req_headers) |hdr_name| {
+        const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
+        if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
+            needs_rope_math = true;
+            break;
+        }
+    }
+
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
+    if (needs_rope_math) {
+        try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
+    }
 
     inline for (h.branches, 0..) |br, bi| {
         const br_abi = comptime params.deriveRootAbiLayout(br.root, backend);
@@ -719,15 +848,13 @@ fn emitDeviceHorizontalMsl(
 
     const is_metal4: bool = comptime blk: {
         for (h.branches) |br| {
-            if (br.root == .matmul) break :blk true;
+            if (rootIsMetal4(br.root)) break :blk true;
         }
         break :blk false;
     };
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
-    const h_math_modes = try MathModeMask.fromMode(comptime c.pipelineMathMode(order, group), hid);
+    const h_math_modes = try MathModeMask.resolveForUnit(hid, order, group, &GRAPH_MODE_OVERRIDES, &MLX_STOCK_ALLOWLIST);
 
-    const req_headers = try codegen.collectUniqueHeadersForHorizontal(allocator, h);
-    defer allocator.free(req_headers);
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         try units.append(allocator, disk_unit);
@@ -756,6 +883,7 @@ fn emitDeviceHorizontalMsl(
         .flat_fname = flat_fname,
         .math_order = order,
         .group = group,
+        .math_modes = h_math_modes,
         .has_params = habi.hasParamsBinding(),
         .is_metal4 = is_metal4,
     });
@@ -935,6 +1063,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .flat_fname = "synthetic_mlx_metal.metal",
             .math_order = .mlx,
             .group = .smoke,
+            .math_modes = .{ .precise = true },
             .has_params = true,
             .is_metal4 = false,
         },
@@ -944,6 +1073,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .flat_fname = "synthetic_fast_metal.metal",
             .math_order = .fast_lossless,
             .group = .smoke,
+            .math_modes = .{ .fast = true },
             .has_params = true,
             .is_metal4 = false,
         },
@@ -953,6 +1083,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .flat_fname = "synthetic_qwen4_d4_metal.metal",
             .math_order = .fast_lossless,
             .group = .qwen4,
+            .math_modes = .{ .mlx_safe = true },
             .has_params = false,
             .is_metal4 = true,
         },
@@ -1251,6 +1382,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     var dev_nax_int8: usize = 0;
     var dev_attn: usize = 0;
     var dev_attn_precise: usize = 0;
+    var dev_native_precise: usize = 0;
     inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
         switch (entry.group) {
             .qwen4 => dev_qwen4 += 1,
@@ -1259,6 +1391,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .nax_int8 => dev_nax_int8 += 1,
             .attn => dev_attn += 1,
             .attn_precise => dev_attn_precise += 1,
+            .native_precise => dev_native_precise += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
@@ -1267,9 +1400,10 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
     try std.testing.expectEqual(@as(usize, 21), dev_attn);
     try std.testing.expectEqual(@as(usize, 3), dev_attn_precise);
+    try std.testing.expectEqual(@as(usize, 0), dev_native_precise);
     try std.testing.expectEqual(
         ALL_DEVICE_SMOKE_GRAPHS.len,
-        dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_attn + dev_attn_precise,
+        dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_attn + dev_attn_precise + dev_native_precise,
     );
 
     var aot_qwen4: usize = 0;
@@ -1278,6 +1412,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     var aot_nax_int8: usize = 0;
     var aot_attn: usize = 0;
     var aot_attn_precise: usize = 0;
+    var aot_native_precise: usize = 0;
     inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
         switch (entry.group) {
             .qwen4 => aot_qwen4 += 1,
@@ -1286,6 +1421,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .nax_int8 => aot_nax_int8 += 1,
             .attn => aot_attn += 1,
             .attn_precise => aot_attn_precise += 1,
+            .native_precise => aot_native_precise += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
@@ -1294,9 +1430,10 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
     try std.testing.expectEqual(@as(usize, 21), aot_attn);
     try std.testing.expectEqual(@as(usize, 3), aot_attn_precise);
+    try std.testing.expectEqual(@as(usize, 0), aot_native_precise);
     try std.testing.expectEqual(
         ALL_PHASE1_AOT_MATRIX.len,
-        aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_attn + aot_attn_precise,
+        aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_attn + aot_attn_precise + aot_native_precise,
     );
 }
 
@@ -1512,6 +1649,7 @@ test "gen_main (#962): appendMetalUnitsOutput failing allocator has no double-fr
             .flat_fname = "synthetic_metal.metal",
             .math_order = .fast_lossless,
             .group = .smoke,
+            .math_modes = .{ .fast = true },
             .has_params = false,
             .is_metal4 = false,
         },
@@ -1538,4 +1676,58 @@ test "gen_main (#962): appendMetalUnitsOutput failing allocator has no double-fr
     };
 
     try std.testing.checkAllAllocationFailures(a, Scenario.run, .{&mod_entries});
+}
+
+test "gen_main: multi-mode resolution enforces fail-closed mlx_stock allowlist and emits all modes" {
+    const a = std.testing.allocator;
+    const allowlist = [_][]const u8{"allowed_native_unit"};
+    const overrides = [_]graphs.GraphModeSpec{
+        .{ .graph_id = "allowed_native_unit", .modes = &.{ .precise, .mlx_stock } },
+        .{ .graph_id = "blocked_unit", .modes = &.{ .mlx_safe, .mlx_stock } },
+        .{ .graph_id = "dup_unit", .modes = &.{ .precise, .precise } },
+        .{ .graph_id = "empty_unit", .modes = &.{} },
+    };
+
+    // Allowlisted unit admits both `.precise` and `.mlx_stock`.
+    const ok_mask = try MathModeMask.resolveForUnit("allowed_native_unit", .fast_lossless, .native_precise, &overrides, &allowlist);
+    try std.testing.expect(ok_mask.precise);
+    try std.testing.expect(ok_mask.mlx_stock);
+    try std.testing.expect(!ok_mask.fast);
+    try std.testing.expect(!ok_mask.mlx_safe);
+
+    // Non-allowlisted unit requesting `.mlx_stock` fails closed.
+    try std.testing.expectError(
+        error.UnsupportedFusionMathMode,
+        MathModeMask.resolveForUnit("blocked_unit", .fast_lossless, .qwen4, &overrides, &allowlist),
+    );
+    // Duplicate and empty mode overrides fail closed.
+    try std.testing.expectError(
+        error.DuplicateMathMode,
+        MathModeMask.resolveForUnit("dup_unit", .fast_lossless, .native_precise, &overrides, &allowlist),
+    );
+    try std.testing.expectError(
+        error.EmptyMathModeMask,
+        MathModeMask.resolveForUnit("empty_unit", .fast_lossless, .native_precise, &overrides, &allowlist),
+    );
+
+    // Default resolution for `.native_precise` yields `.precise` without an override.
+    const def_mask = try MathModeMask.resolveForUnit("plain_native_unit", .fast_lossless, .native_precise, &overrides, &allowlist);
+    try std.testing.expect(def_mask.precise and !def_mask.fast and !def_mask.mlx_safe and !def_mask.mlx_stock);
+
+    // Emitted `fusion_metal_units.zig` contains both `.precise` and `.mlx_stock` in `.modes`.
+    const entries = [_]KernelModuleEntry{
+        .{
+            .rid = "allowed_native_unit",
+            .be_name = "metal",
+            .flat_fname = "allowed_native_unit_metal.metal",
+            .math_order = .fast_lossless,
+            .group = .native_precise,
+            .math_modes = ok_mask,
+            .has_params = true,
+            .is_metal4 = false,
+        },
+    };
+    const mod_src = try emitFusionMetalUnitsModule(a, &entries);
+    defer a.free(mod_src);
+    try std.testing.expect(std.mem.indexOf(u8, mod_src, ".modes = &.{.precise, .mlx_stock},") != null);
 }

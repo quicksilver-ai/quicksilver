@@ -1187,6 +1187,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     var dev_nax_bf16: usize = 0;
     var dev_nax_int8: usize = 0;
     var dev_attn: usize = 0;
+    var dev_native_precise: usize = 0;
     inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
         const mode = contract.pipelineMathMode(entry.math_order, entry.group);
         const want = contract.groupMathMode(entry.group) orelse switch (entry.math_order) {
@@ -1200,6 +1201,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .nax_bf16 => dev_nax_bf16 += 1,
             .nax_int8 => dev_nax_int8 += 1,
             .attn, .attn_precise => dev_attn += 1,
+            .native_precise => dev_native_precise += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 98), dev_qwen4);
@@ -1207,13 +1209,15 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     try std.testing.expectEqual(@as(usize, 0), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_int8);
     try std.testing.expectEqual(@as(usize, 0), dev_attn);
-    try std.testing.expectEqual(graphs.DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_attn);
+    try std.testing.expectEqual(@as(usize, 0), dev_native_precise);
+    try std.testing.expectEqual(graphs.DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_attn + dev_native_precise);
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
     var aot_nax_bf16: usize = 0;
     var aot_nax_int8: usize = 0;
     var aot_attn: usize = 0;
+    var aot_native_precise: usize = 0;
     inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
         const mode = contract.pipelineMathMode(entry.math_order, entry.group);
         const want = contract.groupMathMode(entry.group) orelse switch (entry.math_order) {
@@ -1227,6 +1231,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .nax_bf16 => aot_nax_bf16 += 1,
             .nax_int8 => aot_nax_int8 += 1,
             .attn, .attn_precise => aot_attn += 1,
+            .native_precise => aot_native_precise += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 98), aot_qwen4);
@@ -1234,7 +1239,8 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     try std.testing.expectEqual(@as(usize, 0), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_int8);
     try std.testing.expectEqual(@as(usize, 0), aot_attn);
-    try std.testing.expectEqual(graphs.PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_attn);
+    try std.testing.expectEqual(@as(usize, 0), aot_native_precise);
+    try std.testing.expectEqual(graphs.PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_attn + aot_native_precise);
 }
 
 test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizontal validation" {
@@ -1253,7 +1259,7 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
         return error.ExpectedX2MissingRowLenRefusal;
     try std.testing.expectEqual(tree.RuleId.rule4_context_availability, x2_err.rule);
 
-    // X3 TeeStore: out_arity != 2 (1 or 3) and fewer than 2 writable buffers must fail closed.
+    // X3 TeeStore: out_arity outside 2..=8 (1 or 9) and fewer than out_arity writable buffers must fail closed.
     var bad_tee_arity_lo = graphs.node_x3_bf16_tee_store;
     bad_tee_arity_lo.contract.out_arity = 1;
     const tee_arity_lo_err = tree.validateEdge("x3_test", .store, graphs.graph_x3_tee_store.single.map.slot_contracts.store, &bad_tee_arity_lo, .fast_lossless) orelse
@@ -1261,7 +1267,7 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
     try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, tee_arity_lo_err.rule);
 
     var bad_tee_arity_hi = graphs.node_x3_bf16_tee_store;
-    bad_tee_arity_hi.contract.out_arity = 3;
+    bad_tee_arity_hi.contract.out_arity = 9;
     const tee_arity_hi_err = tree.validateEdge("x3_test", .store, graphs.graph_x3_tee_store.single.map.slot_contracts.store, &bad_tee_arity_hi, .fast_lossless) orelse
         return error.ExpectedX3TeeArityHiRefusal;
     try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, tee_arity_hi_err.rule);

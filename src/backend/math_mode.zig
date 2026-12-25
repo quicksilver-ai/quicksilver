@@ -77,6 +77,7 @@ pub const KernelGroup = enum {
     nax_int8,
     attn,
     attn_precise,
+    native_precise,
 };
 
 /// Metal language standard declared per compilation unit.
@@ -465,7 +466,7 @@ pub inline fn resolveFromOrder(
 pub fn groupMathMode(group: KernelGroup) ?MathMode {
     return switch (group) {
         .qwen4, .nax_int8, .attn => .mlx_safe,
-        .attn_precise => .precise,
+        .attn_precise, .native_precise => .precise,
         .smoke, .nax_bf16 => null,
     };
 }

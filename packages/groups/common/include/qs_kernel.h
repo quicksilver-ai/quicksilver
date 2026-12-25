@@ -774,6 +774,28 @@ QS_STATIC_ASSERT(sizeof(qs_i64) == 8, "qs_i64 must be 8 bytes");
 QS_STATIC_ASSERT(sizeof(qs_bf16) == 2, "qs_bf16 must be 2 bytes");
 QS_STATIC_ASSERT(sizeof(qs_f16) == 2, "qs_f16 must be 2 bytes");
 
+// Portable aligned vector register structs for KGDAG `ValueType.vec` hooks (lanes in {4, 8, 16}).
+struct alignas(8) qs_bf16x4 {
+    qs_bf16 v[4];
+};
+struct alignas(16) qs_bf16x8 {
+    qs_bf16 v[8];
+};
+struct alignas(16) qs_f32x4 {
+    float v[4];
+};
+struct alignas(16) qs_u32x4 {
+    qs_u32 v[4];
+};
+struct alignas(16) qs_u8x16 {
+    qs_u8 v[16];
+};
+QS_STATIC_ASSERT(sizeof(qs_bf16x4) == 8u && alignof(qs_bf16x4) == 8u, "qs_bf16x4 layout");
+QS_STATIC_ASSERT(sizeof(qs_bf16x8) == 16u && alignof(qs_bf16x8) == 16u, "qs_bf16x8 layout");
+QS_STATIC_ASSERT(sizeof(qs_f32x4) == 16u && alignof(qs_f32x4) == 16u, "qs_f32x4 layout");
+QS_STATIC_ASSERT(sizeof(qs_u32x4) == 16u && alignof(qs_u32x4) == 16u, "qs_u32x4 layout");
+QS_STATIC_ASSERT(sizeof(qs_u8x16) == 16u && alignof(qs_u8x16) == 16u, "qs_u8x16 layout");
+
 // Bit-identical BF16/FP16 conversions across Metal, CUDA, and AMD (RNE + exact quiet-NaN payload).
 // Policy (#922 PD9):
 //   - `qs_f32_to_bf16_rne` / `qs_f32_to_bf16`: portable software IEEE-754 RNE preserving quiet-NaN payload.
