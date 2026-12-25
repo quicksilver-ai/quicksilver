@@ -483,6 +483,7 @@ fn stockGatedDeltaContract(
                 .in_place_with = null,
             },
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = comptimeKernelList(kind, fdt) }),
         .dims = stockGatedDeltaDims,
     };

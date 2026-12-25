@@ -1507,6 +1507,7 @@ pub const sdpa_stock_vec1p_contract: op_contract.OpContract(
         .sinks = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec1PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec1PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{
             "sdpa_vector_bfloat16_t_64_64",
@@ -1590,6 +1591,7 @@ pub const sdpa_stock_vec2p_contract: op_contract.OpContract(
         .maxs = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockVec2PArg.q), .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{
             "sdpa_vector_2pass_1_bfloat16_t_64_64",
@@ -1766,6 +1768,7 @@ pub const sdpa_stock_split_contract: op_contract.OpContract(
         .maxs = .{ .role = .buffer_rw, .required = true, .rank = op_contract.Rank.any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockSplitArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_nax = &(.{
             "steel_attention_split_bfloat16_bk32_bd64_wn1",
@@ -1847,6 +1850,7 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
         .sinks = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockFullArg.q), .layout = .init(.{ .metal_nax = .row_contiguous, .metal_steel = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .o = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = ALL_FLOAT_DTYPES, .dtype_as = @backingInt(StockFullArg.q), .layout = .init(.{ .metal_nax = .inner_unit, .metal_steel = .inner_unit }), .extent = .exact, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_nax = &.{
             "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",

@@ -188,6 +188,7 @@ const dequant_contract = op_contract.OpContract(DEQUANT_ARG, Mode, QuantDequantS
         .global_scale = .{ .role = .buffer_ro, .required = false, .rank = .any, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .out = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .mxfp8 = &.{
             "mxfp8_dequantize_float_gs_32_b_8_hgs_0",
@@ -232,6 +233,7 @@ const quant_contract = op_contract.OpContract(QUANT_ARG, Mode, QuantDequantScala
         .scales = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .global_scale = .{ .role = .buffer_ro, .required = false, .rank = .any, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .mxfp8 = &.{
             "mxfp8_quantize_float_gs_32_b_8_hgs_0",

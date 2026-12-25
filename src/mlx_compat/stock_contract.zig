@@ -67,6 +67,7 @@ pub fn bindInOut(
             .in = arg(.buffer_ro, in_dt, .at_least, null),
             .out = arg(.buffer_rw, out_dt, .at_least, @intFromEnum(InOutArg.in)),
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = names }),
         .dims = inOutDims,
     };
@@ -103,6 +104,7 @@ pub fn bindInWtOut(
             .wt = arg(.buffer_ro, dt, .at_least, null),
             .out = arg(.buffer_wo, dt, .at_least, null),
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = names }),
         .dims = inWtOutDims,
     };

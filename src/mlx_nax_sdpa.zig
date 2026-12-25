@@ -268,6 +268,7 @@ pub const full_sdpa_nax_contract: op_contract.OpContract(
     FullSdpaNaxDims,
 ) = .{
     .args = full_sdpa_nax_args,
+    .index = .initFill(.unread),
     .kernels = full_sdpa_nax_kernels,
     .dims = fullSdpaNaxDims,
 };
@@ -280,6 +281,7 @@ pub const full_sdpa_nax_right_aligned_contract: op_contract.OpContract(
     FullSdpaNaxDims,
 ) = .{
     .args = full_sdpa_nax_args,
+    .index = .initFill(.unread),
     .kernels = full_sdpa_nax_kernels,
     .dims = fullSdpaNaxRightAlignedDims,
 };
@@ -546,6 +548,7 @@ pub const split_sdpa_nax_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_nax = &.{
             "qs_mlx_attn_split_nax_bf16_d256",

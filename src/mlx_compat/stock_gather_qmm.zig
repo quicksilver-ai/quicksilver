@@ -222,6 +222,7 @@ const contract: op_contract.OpContract(Arg, Path, Dims, Dims) = .{
         .rhs = arg(.buffer_ro, false, .only(.uint32), .strided),
         .out = arg(.buffer_wo, true, FLOATS, .row_contiguous),
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .rhs = kernelNames(&.{
             .{ "_gather_qmm_rhs_", "_t_0" },

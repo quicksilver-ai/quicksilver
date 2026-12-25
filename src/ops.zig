@@ -324,6 +324,7 @@ pub const embed_take_tile_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .vec16_bf16 = &.{"qs_take_axis_vec16_bf16"},
         .scalar_bf16 = &.{"qs_embed_take_bf16"},
@@ -529,6 +530,7 @@ pub const take_axis_vec16_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_take_axis_vec16_bf16"},
     }),
@@ -718,6 +720,7 @@ pub const rms_norm_contract: op_contract.OpContract(
             .in_place_with = @backingInt(RmsNormArg.x),
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_fast = &.{ "qs_fus__ops_rms_norm_bf16", "qs_fus__ops_rms_norm_f16", "qs_fus__ops_rms_norm_f32" },
         .metal_mlx = &.{ "qs_fus__ops_rms_norm_mlx_bf16", "qs_fus__ops_rms_norm_mlx_f16", "qs_fus__ops_rms_norm_mlx_f32" },
@@ -1050,6 +1053,7 @@ pub const bf16_dot_product_mlx_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &BF16_DOT_KERNELS,
     }),
@@ -1269,6 +1273,7 @@ pub const gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &BF16_GEMV_WIDE_KERNELS,
     }),
@@ -1527,6 +1532,7 @@ pub const bf16_gemv_mlx_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_no_trans = &BF16_GEMV_NO_TRANS_KERNELS,
         .metal_trans = &BF16_GEMV_TRANS_KERNELS,
@@ -1868,6 +1874,7 @@ pub const bf16_gemm_nt_contract: op_contract.OpContract(
     Bf16GemmDims,
 ) = .{
     .args = makeBf16GemmArgsContract(Bf16GemmNtRoute),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .mlx_dot = &BF16_DOT_KERNELS,
         .mlx_gemv_wide = &BF16_GEMV_WIDE_KERNELS,
@@ -2051,6 +2058,7 @@ pub const bf16_gemm_nn_contract: op_contract.OpContract(
     Bf16GemmDims,
 ) = .{
     .args = makeBf16GemmArgsContract(Bf16GemmNnRoute),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .mlx_dot = &BF16_DOT_KERNELS,
         .mlx_gemv_n1 = &BF16_GEMV_NO_TRANS_KERNELS,
@@ -2251,6 +2259,7 @@ pub const matmul_contract: op_contract.OpContract(
     Bf16GemmDims,
 ) = .{
     .args = makeBf16GemmArgsContract(MatmulRoute),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .nt = &BF16_GEMM_NT_ALL_KERNELS,
         .nn = &BF16_GEMM_NN_ALL_KERNELS,
@@ -2479,6 +2488,7 @@ pub const q4_g64_gemm_contract: op_contract.OpContract(
     QuantGemmDims,
 ) = .{
     .args = makeQuantGemmArgsContract(Q4G64GemmRoute),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .mlx_qmm = &mlx_nax_qmm.Q4_ALL_MLX_KERNELS,
         .fast_nax = &.{"qs_fus__nax_q4_g64_gemm_nax_bf16"},
@@ -2676,6 +2686,7 @@ pub const q2_g64_gemm_contract: op_contract.OpContract(
     QuantGemmDims,
 ) = .{
     .args = makeQuantGemmArgsContract(Q2G64GemmRoute),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .mlx_qmm = &mlx_nax_qmm.Q2_ALL_MLX_KERNELS,
         .fast_bm4 = &.{"qs_fus__ops_q2_g64_gemm_bm4_bf16"},
@@ -2899,6 +2910,7 @@ pub const strided_slice_copy_bf16_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_strided_slice_copy_bf16"},
     }),
@@ -3071,6 +3083,7 @@ pub const concat_axis2_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .vec16 = &.{"qs_concat2_vec16"},
         .scalar = &.{ "qs_concat2_u8", "qs_concat2_u16", "qs_concat2_u32" },
@@ -3311,6 +3324,7 @@ pub const concat_axis_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .pair = &.{ "qs_concat2_vec16", "qs_concat2_u8", "qs_concat2_u16", "qs_concat2_u32" },
         .place = &.{ "qs_concat_place_vec16", "qs_concat_place_u8", "qs_concat_place_u16", "qs_concat_place_u32" },
@@ -3516,6 +3530,7 @@ pub const elemwise_bf16_contract: op_contract.OpContract(
             .in_place_with = @backingInt(ElemwiseBf16Arg.a),
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_v8 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_gate_mul_bf16_v8" },
         .metal_scalar = &.{ "qs_elemwise_bf16", "qs_elemwise_gate_mul_bf16" },
@@ -3730,6 +3745,7 @@ pub const elemwise_broadcast_contract: op_contract.OpContract(
             .in_place_with = @backingInt(ElemwiseBroadcastArg.a),
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .fast_bf16 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_bf16", "qs_elemwise_gate_mul_bf16_v8", "qs_elemwise_gate_mul_bf16" },
         .bcast_bf16 = &.{ "qs_elemwise_bcast_bf16", "qs_elemwise_bcast_gate_mul_bf16" },
@@ -3878,6 +3894,7 @@ pub const fill_bf16_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .vec8 = &.{"qs_fill_bf16_vec8"},
         .scalar = &.{"qs_fill_bf16"},
@@ -3969,6 +3986,7 @@ pub const fill_u32_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .vec16 = &.{"qs_fill_u32_vec16"},
         .vec4 = &.{"qs_fill_u32_vec4"},
@@ -4060,6 +4078,7 @@ pub const fill_f32_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .vec16 = &.{"qs_fill_u32_vec16"},
         .vec4 = &.{"qs_fill_f32_vec4"},
@@ -4177,6 +4196,7 @@ pub const fill_any_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .bf16 = &.{ "qs_fill_bf16_vec8", "qs_fill_bf16" },
         .f32 = &.{ "qs_fill_u32_vec16", "qs_fill_f32_vec4", "qs_fill_f32" },
@@ -4310,6 +4330,7 @@ pub const cast_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .bf16_to_f32 = &.{"qs_cast_bf16_to_f32"},
         .f32_to_bf16 = &.{"qs_cast_f32_to_bf16"},
@@ -4450,6 +4471,7 @@ pub const sigmoid_contract: op_contract.OpContract(
             .in_place_with = @backingInt(SigmoidArg.src),
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_fast_bf16 = &.{"qs_sigmoid_bf16"},
         .metal_mlx_bf16 = &.{"qs_sigmoid_mlx_bf16"},
@@ -4590,6 +4612,7 @@ pub const tile_bf16_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_tile_bf16"},
     }),
@@ -4964,6 +4987,7 @@ pub const copy_strided_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .vec16_2d = &.{"qs_copy_strided_2d_vec16"},
         .vec16_nd = &.{"qs_copy_strided_nd_vec16"},
@@ -5299,6 +5323,7 @@ pub const dense_sdpa_bf16_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_dense_sdpa_mlx_bf16"},
     }),
@@ -5503,6 +5528,7 @@ pub const flash_sdpa_prefill_bf16_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_nax = &.{
             "qs_mlx_attn_nax_dsplit_bf16_d256",
@@ -5723,6 +5749,7 @@ pub const sdpa_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_decode = &.{"qs_dense_sdpa_mlx_bf16"},
         .metal_prefill_nax = &.{
@@ -6013,6 +6040,7 @@ pub const rope_contract: op_contract.OpContract(
             .in_place_with = @backingInt(RopeArg.x),
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_fast_bf16 = &.{"qs_fus__ops_rope_bf16"},
         .metal_mlx_bf16 = &.{"qs_fus__ops_rope_mlx_bf16"},
@@ -6060,6 +6088,7 @@ pub const rope_dynamic_contract: op_contract.OpContract(
             .in_place_with = @backingInt(RopeDynamicArg.x),
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_fast_bf16 = &.{"qs_fus__ops_rope_dynamic_bf16"},
         .metal_mlx_bf16 = &.{"qs_fus__ops_rope_dynamic_mlx_bf16"},
@@ -6423,6 +6452,7 @@ pub const reduce_axis_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .small = &.{ "qs_fus__ops_reduce_axis_small_bf16", "qs_fus__ops_reduce_axis_small_minmax_bf16", "qs_fus__ops_reduce_axis_small_bf16_to_f32", "qs_fus__ops_reduce_axis_small_f32", "qs_fus__ops_reduce_axis_small_i32" },
         .tree = &.{ "qs_fus__ops_reduce_axis_bf16", "qs_fus__ops_reduce_axis_minmax_bf16", "qs_fus__ops_reduce_axis_bf16_to_f32", "qs_fus__ops_reduce_axis_f32", "qs_fus__ops_reduce_axis_i32" },
@@ -6871,6 +6901,7 @@ pub const argmax_axis_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .mlx_stock = &.{
             "argmax_bool_",
@@ -7115,6 +7146,7 @@ pub const softmax_axis_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .mlx_row = &.{
             "block_softmax_float32",
@@ -7415,6 +7447,7 @@ pub const kv_append_bf16_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_kv_append_bf16"},
     }),
@@ -7581,6 +7614,7 @@ pub const kv_append_pair_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .fused = &.{"qs_kv_append_pair_bf16"},
         .split = &.{"qs_kv_append_bf16"},

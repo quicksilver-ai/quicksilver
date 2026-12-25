@@ -175,6 +175,7 @@ fn elemContract(comptime dt: qs.DType) qs.op_contract.OpContract(ElemArg, ElemRo
     }
     return .{
         .args = .init(.{ .in0 = h.arg(.buffer_ro, true), .in1 = h.arg(.buffer_ro, false), .in2 = h.arg(.buffer_ro, false), .out = h.arg(.buffer_rw, true) }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .elems = names }),
         .dims = h.dims,
     };
@@ -592,6 +593,7 @@ fn stockRefU1Contract(comptime dt: qs.DType) qs.op_contract.OpContract(StockRefU
             .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(dt), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
             .out = .{ .role = .buffer_wo, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(dt), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .ref = &.{"stock_ref_u1_" ++ suf} }),
         .dims = h.dims,
     };
@@ -617,6 +619,7 @@ fn stockRefB2Contract(comptime dt: qs.DType) qs.op_contract.OpContract(StockRefB
             .b = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(dt), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
             .out = .{ .role = .buffer_wo, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(dt), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .ref = &.{"stock_ref_b2_" ++ suf} }),
         .dims = h.dims,
     };
@@ -653,6 +656,7 @@ fn stockRefGdnContract(comptime a_dt: qs.DType, comptime al_dt: qs.DType) qs.op_
             .og = h.arg(.buffer_wo, .float32),
             .ob = h.arg(.buffer_wo, a_dt),
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .ref = &.{"stock_ref_gdn_" ++ suf} }),
         .dims = h.dims,
     };

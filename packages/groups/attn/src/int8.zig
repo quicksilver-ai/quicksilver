@@ -206,6 +206,7 @@ const int8_quant_contract = op_contract.OpContract(QUANT_ARG, QuantRoute, QuantS
         .q = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = layoutAll(QuantRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .scales = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(QuantRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .no_mean = &.{
             fusion_gen.attn_int8_quant_q1_d128_metal_fn,
@@ -437,6 +438,7 @@ const int8_vprep_contract = op_contract.OpContract(VPREP_ARG, SingleRoute, Vprep
         .vm = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .vi = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = layoutAll(SingleRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{ .metal = &.{fusion_gen.attn_int8_vprep_d128_metal_fn} }),
     .dims = struct {
         fn check(_: *const op_contract.Facts(VPREP_ARG), s: VprepScalars) op_contract.Error!op_contract.Need(VPREP_ARG, void) {
@@ -678,6 +680,7 @@ const dense_256q8_contract = op_contract.OpContract(Q256_ARG, SingleRoute, Q256S
         .out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(SingleRoute, .inner_unit), .extent = .at_least, .in_place_with = null },
         .state_out = .{ .role = .buffer_rw, .required = false, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleRoute, .row_contiguous), .extent = .at_least, .in_place_with = @intFromEnum(Q256_ARG.state_in) },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{
             fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_fn,
@@ -939,6 +942,7 @@ const flash_int8_contract = op_contract.OpContract(FLASH_ARG, FlashRoute, FlashS
         .vm = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(FlashRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .out = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16 }), .dtype_as = null, .layout = layoutAll(FlashRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .bf16 = &.{fusion_gen.attn_flash_int8_d128_bf16_metal_fn},
         .f16 = &.{fusion_gen.attn_flash_int8_d128_f16_metal_fn},

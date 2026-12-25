@@ -170,6 +170,7 @@ pub const rms_norm_residual_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_llm_rmsnorm_residual_bf16"},
     }),
@@ -333,6 +334,7 @@ pub const fused_gate_up_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{gate_up_entry},
         .cuda = &.{gate_up_entry},
@@ -498,6 +500,7 @@ pub const moe_route_topk_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_f32 = &.{"qs_llm_moe_route_topk_bf16"},
         .metal_bf16 = &.{"qs_llm_moe_route_topk_bf16_out_bf16"},
@@ -646,6 +649,7 @@ pub const greedy_argmax_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_bf16 = &.{"qs_llm_greedy_argmax_bf16"},
         .metal_f32 = &.{"qs_llm_greedy_argmax_f32"},
@@ -842,6 +846,7 @@ pub const gdn_step_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_llm_gdn_step_bf16"},
     }),
@@ -1059,6 +1064,7 @@ pub const quant_linear_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .bf16_nt = &ops.BF16_GEMM_NT_ALL_KERNELS,
         .bf16_nn = &ops.BF16_GEMM_NN_ALL_KERNELS,
@@ -1272,6 +1278,7 @@ pub const grouped_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_bf16 = &.{"qs_gather_mm_bf16"},
         .metal_q4 = &.{"qs_gather_qmm_affine_bf16"},
@@ -1430,6 +1437,7 @@ pub const combine_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_llm_combine_bf16"},
     }),
@@ -1667,6 +1675,7 @@ pub const rope_positions_contract: op_contract.OpContract(
             .in_place_with = @backingInt(RopePositionsArg.x),
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_bf16 = &.{"qs_llm_rope_positions_bf16"},
         .metal_f32 = &.{"qs_llm_rope_positions_f32"},
@@ -1875,6 +1884,7 @@ pub const dense_gqa_attn_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_llm_dense_gqa_attn_bf16"},
     }),

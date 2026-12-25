@@ -684,6 +684,8 @@ pub fn failOpErr(op: []const u8, err: anyerror, arrs: []const mlx_array) c_int {
         }
         return failOp(op, cause, arrs);
     }
+    if (err == error.ElementLimitExceeded) if (root.op_contract.takeLimitRefusal()) |r|
+        return failOpFmt(op, arrs, "an array has {d} elements or reaches that far, but the kernel can index only {d}", .{ r.count, r.limit });
     return failOp(op, @errorName(err), arrs);
 }
 
@@ -14619,9 +14621,7 @@ pub fn mlx_slice_update_inplace(
         }
     };
     const est_threads: u32 = @intCast(@min(total_elems, std.math.maxInt(u32)));
-    encodeOpImpl(false, false, &.{upd}, &.{dst_box}, &.{}, &.{}, est_threads, RunnerInplace.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), (dst_box.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), out_byte_off, slice_dims, slice_out_strides, plan }) catch {
-        return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
-    };
+    encodeOpImpl(false, false, &.{upd}, &.{dst_box}, &.{}, &.{}, est_threads, RunnerInplace.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), (dst_box.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), out_byte_off, slice_dims, slice_out_strides, plan }) catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update });
     return 0;
 }
 
@@ -15665,9 +15665,9 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                 }
             };
             const out = allocExactGpuBox(out_dims[0..nd], out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
-            encodeOp(in_boxes[0..n_active], &.{out}, RunnerExact.run, .{ in_tensors[0..n_active], out.outputTensor(), nd, ax }) catch {
+            encodeOp(in_boxes[0..n_active], &.{out}, RunnerExact.run, .{ in_tensors[0..n_active], out.outputTensor(), nd, ax }) catch |err_val| {
                 out.release();
-                return failOp("mlx_concatenate_axis", "invalid argument", &.{});
+                return failOpErr("mlx_concatenate_axis", err_val, &.{});
             };
             assignResult(res, out);
             return 0;
@@ -16405,8 +16405,6 @@ fn fillBitsFromF64(dt: ext.DType, val_f64: f64) u64 {
 }
 
 fn makeLazyFillBoxScalar(dims: []const i32, src_dt: ext.DType, dt: ext.DType, bits: u64) ext.Error!*ArrayBox {
-    const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
-    _ = std.math.cast(u32, tmp_t.elemCount()) orelse return ext.Error.InvalidShape;
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
     errdefer std.heap.c_allocator.destroy(spec);
     spec.* = .{ .op = .{ .fill = .{ .src_dt = src_dt, .bits = bits } } };

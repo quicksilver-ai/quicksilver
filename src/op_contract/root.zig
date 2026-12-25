@@ -64,6 +64,8 @@ pub fn isAllowedSetValueType(comptime T: type) bool {
 pub const Error = error{
     InvalidShape,
     InvalidDType,
+    /// An array is larger than the kernels of the route can index (`IndexRule`, #1666).
+    ElementLimitExceeded,
 };
 
 pub const DispatchError = error{
@@ -426,6 +428,60 @@ pub fn Need(comptime Arg: type, comptime Dims: type) type {
     };
 }
 
+/// How large an array the kernels of a route can index, and what is counted (#1666). It belongs to the route because the
+/// ticket allows only the route's kernels: a 32-bit kernel cannot run under the limit of a 64-bit one.
+pub const IndexRule = struct {
+    width: Width,
+    counts: Counts,
+
+    pub const Width = enum {
+        i32,
+        u32,
+        i64,
+        /// Nobody has read the index type of these kernels. Keeps the limit of `u32`.
+        unread,
+
+        pub fn limit(self: Width) u64 {
+            return switch (self) {
+                .i32 => std.math.maxInt(i32),
+                .u32, .unread => index_limit,
+                .i64 => std.math.maxInt(i64),
+            };
+        }
+    };
+
+    pub const Counts = enum {
+        /// The product of the shape.
+        elements,
+        /// The elements that differ in memory (a broadcast axis counts once), and the farthest one from the start of the
+        /// view. The start itself does not count: it is bound as a buffer offset.
+        elements_and_reach,
+    };
+
+    pub const unread: IndexRule = .{ .width = .unread, .counts = .elements };
+
+    fn count(self: IndexRule, f: ArgFacts, elems: u64) u64 {
+        if (self.counts == .elements or elems == 0) return elems;
+        var distinct: u64 = 1;
+        var reach: u64 = 0;
+        for (f.shape[0..f.ndim], f.strides[0..f.ndim]) |n, stride| {
+            if (stride == 0) continue;
+            distinct *|= @intCast(n);
+            reach +|= @as(u64, @intCast(n - 1)) *| @abs(stride);
+        }
+        return @max(distinct, reach);
+    }
+};
+
+/// The sizes behind the last `ElementLimitExceeded` on this thread, for the message.
+pub const LimitRefusal = struct { count: u64, limit: u64 };
+threadlocal var last_limit_refusal: ?LimitRefusal = null;
+
+pub fn takeLimitRefusal() ?LimitRefusal {
+    defer last_limit_refusal = null;
+    return last_limit_refusal;
+}
+
 /// Full declarative contract for one public GPU op (zero defaults).
 pub fn OpContract(comptime Arg: type, comptime Route: type, comptime Scalars: type, comptime Dims: type) type {
     return struct {
@@ -435,6 +491,7 @@ pub fn OpContract(comptime Arg: type, comptime Route: type, comptime Scalars: ty
         pub const DimsType = Dims;
 
         args: std.enums.EnumArray(Arg, ArgContract(Route)),
+        index: std.enums.EnumArray(Route, IndexRule),
         kernels: std.enums.EnumArray(Route, []const [:0]const u8),
         dims: *const fn (f: *const Facts(Arg), s: Scalars) Error!Need(Arg, Dims),
     };
@@ -863,29 +920,13 @@ pub fn assertValidDecl(comptime contract_ptr: anytype) void {
     }
 }
 
-/// Validates all arguments against `contract_ptr` for `route`, enforcing the default 32-bit
-/// `index_limit` element bound, returning `Validated(Route, Dims)`.
+/// Validates all arguments against `contract_ptr` for `route`, with the size limit of the route's
+/// `IndexRule`, returning `Validated(Route, Dims)`.
 pub fn validate(
     comptime contract_ptr: anytype,
     route: @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
     facts: *const Facts(@typeInfo(@TypeOf(contract_ptr)).pointer.child.ArgType),
     scalars: @typeInfo(@TypeOf(contract_ptr)).pointer.child.ScalarsType,
-) Error!Validated(
-    @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
-    @typeInfo(@TypeOf(contract_ptr)).pointer.child.DimsType,
-) {
-    return validateWithLimit(contract_ptr, route, facts, scalars, index_limit);
-}
-
-/// Validates all arguments against `contract_ptr` for `route` with an explicit element-count
-/// ceiling `max_elems` (for kernels proven to use 64-bit indexing such as `init_reduce` and
-/// `all_reduce` / `*_large_*`).
-pub fn validateWithLimit(
-    comptime contract_ptr: anytype,
-    route: @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
-    facts: *const Facts(@typeInfo(@TypeOf(contract_ptr)).pointer.child.ArgType),
-    scalars: @typeInfo(@TypeOf(contract_ptr)).pointer.child.ScalarsType,
-    max_elems: u64,
 ) Error!Validated(
     @typeInfo(@TypeOf(contract_ptr)).pointer.child.RouteType,
     @typeInfo(@TypeOf(contract_ptr)).pointer.child.DimsType,
@@ -947,11 +988,18 @@ pub fn validateWithLimit(
         }
     }
 
-    // Step 4: Checked element count (`<= max_elems`) and strided byte span (`byte_lo >= 0`).
+    // Step 4: Strided byte span (`byte_lo >= 0`) and the size limit of the route.
+    const rule = contract.index.get(route);
     var spans: [n_args]?Span = @splat(null);
     inline for (arg_vals, 0..) |arg, i| {
         if (facts.get(arg)) |f| {
-            spans[i] = try computeSpanWithLimit(f, max_elems);
+            const sp = try computeSpanWithLimit(f, std.math.maxInt(u64));
+            const n = rule.count(f, sp.elems);
+            if (n > rule.width.limit()) {
+                last_limit_refusal = .{ .count = n, .limit = rule.width.limit() };
+                return Error.ElementLimitExceeded;
+            }
+            spans[i] = sp;
         }
     }
 
@@ -963,7 +1011,6 @@ pub fn validateWithLimit(
         if (spans[i]) |sp| {
             const spec = contract.args.get(arg);
             const req = need.elems.get(arg);
-            if (req > max_elems) return Error.InvalidShape;
             switch (spec.extent) {
                 .exact => if (sp.elems != req) return Error.InvalidShape,
                 .at_least => if (sp.elems < req) return Error.InvalidShape,
@@ -1246,6 +1293,7 @@ test "op_contract: validate checks all 7 steps in exact order, per-route LayoutC
                 .in_place_with = null,
             },
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{
             .contig_only = &.{"k_contig"},
             .stride_ok = &.{ "k_stride_a", "k_stride_b", "k_stride_c" },
@@ -1401,6 +1449,7 @@ test "op_contract: Rank max bound and 3x3 LayoutCap matrix (row_contiguous, inne
                 .in_place_with = null,
             },
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{
             .rc = &.{"k_rc"},
             .iu = &.{"k_iu"},
@@ -1520,9 +1569,9 @@ test "op_contract: sdpaDims enforces 4D GQA shape relations and checked element 
     try std.testing.expectError(Error.InvalidShape, sdpaDims(makeFacts(.bfloat16, &.{ 8, 4, 64 }, null, 0x1000, 0), k, v, o));
 }
 
-test "op_contract: validateWithLimit allows 64-bit indexed contracts > maxInt(u32) while validate rejects" {
+test "op_contract: the size limit follows the index width of the route (#1666)" {
     const Arg = enum { out };
-    const Route = enum { stock };
+    const Route = enum { int, uint, long, unread };
     const Elems = struct { n: u64 };
     const dimsFn = struct {
         fn f(_: *const Facts(Arg), s: Elems) Error!Need(Arg, Elems) {
@@ -1537,18 +1586,52 @@ test "op_contract: validateWithLimit allows 64-bit indexed contracts > maxInt(u3
                 .rank = Rank.any,
                 .dtypes = DTypeSet.only(.bool_),
                 .dtype_as = null,
-                .layout = .init(.{ .stock = .row_contiguous }),
+                .layout = .initFill(.strided),
                 .extent = .exact,
                 .in_place_with = null,
             },
         }),
-        .kernels = .init(.{ .stock = &.{"init_reduce_and_bool"} }),
+        .index = .init(.{
+            .int = .{ .width = .i32, .counts = .elements_and_reach },
+            .uint = .{ .width = .u32, .counts = .elements_and_reach },
+            .long = .{ .width = .i64, .counts = .elements_and_reach },
+            .unread = .unread,
+        }),
+        .kernels = .init(.{ .int = &.{"k_int"}, .uint = &.{"k_uint"}, .long = &.{"k_long"}, .unread = &.{"k_unread"} }),
         .dims = dimsFn,
     };
-    const big_n: u64 = 4 * (@as(u64, 1) << 30); // (4, 2^30) bool
-    const facts: Facts(Arg) = .init(.{
-        .out = makeFacts(.bool_, &.{ 4, 1 << 30 }, null, 0x1000, 0),
-    });
-    _ = try validateWithLimit(&contract, .stock, &facts, .{ .n = big_n }, std.math.maxInt(i64));
-    try std.testing.expectError(Error.InvalidShape, validate(&contract, .stock, &facts, .{ .n = big_n }));
+    const check = struct {
+        /// The routes in `ok` take the array, the others refuse it with its size and their limit.
+        fn f(dims: []const i32, strides: ?[]const i64, count: u64, ok: []const Route) !void {
+            var n: u64 = 1;
+            for (dims) |d| n *= @intCast(d);
+            const facts: Facts(Arg) = .init(.{ .out = makeFacts(.bool_, dims, strides, 0x1000, 0) });
+            for (std.enums.values(Route)) |r| {
+                const got = validate(&contract, r, &facts, .{ .n = n });
+                if (std.mem.indexOfScalar(Route, ok, r) != null) {
+                    _ = try got;
+                    try std.testing.expectEqual(@as(?LimitRefusal, null), takeLimitRefusal());
+                } else {
+                    try std.testing.expectError(Error.ElementLimitExceeded, got);
+                    try std.testing.expectEqual(LimitRefusal{ .count = count, .limit = contract.index.get(r).width.limit() }, takeLimitRefusal().?);
+                }
+            }
+        }
+    }.f;
+    try check(&.{std.math.maxInt(i32)}, null, 0, &.{ .int, .uint, .long, .unread });
+    try check(&.{ 2, 1 << 30 }, null, 1 << 31, &.{ .uint, .long, .unread });
+    try check(&.{ 65537, 65535 }, null, (1 << 32) - 1, &.{ .uint, .long, .unread });
+    try check(&.{ 4, 1 << 30 }, null, 1 << 32, &.{.long});
+    // Two elements, the second one far away. Only the reach counts, and `unread` does not look at it.
+    try check(&.{ 2, 1 }, &.{ std.math.maxInt(i32), 1 }, 0, &.{ .int, .uint, .long, .unread });
+    try check(&.{ 2, 1 }, &.{ 3_000_000_000, 1 }, 3_000_000_000, &.{ .uint, .long, .unread });
+    try check(&.{ 2, 1 }, &.{ 1 << 32, 1 }, 1 << 32, &.{ .long, .unread });
+    // A broadcast axis reads the same memory, but `unread` still counts it.
+    try check(&.{ 8, 1 << 30 }, &.{ 0, 1 }, 1 << 33, &.{ .int, .uint, .long });
+
+    const small: Facts(Arg) = .init(.{ .out = makeFacts(.bool_, &.{4}, null, 0x1000, 0) });
+    const v = try validate(&contract, .uint, &small, .{ .n = 4 });
+    try checkBind(v.ticket(), kernelId("k_uint"));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(v.ticket(), kernelId("k_int")));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(v.ticket(), kernelId("k_long")));
 }

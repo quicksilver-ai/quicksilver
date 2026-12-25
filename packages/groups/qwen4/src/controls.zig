@@ -2152,6 +2152,7 @@ fn dagContract(comptime fn_name_z: [:0]const u8) qs.op_contract.OpContract(DagAr
     }
     return .{
         .args = args,
+        .index = .initFill(.unread),
         .kernels = .init(.{ .metal = &.{fn_name_z} }),
         .dims = struct {
             fn check(_: *const qs.op_contract.Facts(DagArg), _: void) qs.op_contract.Error!qs.op_contract.Need(DagArg, void) {

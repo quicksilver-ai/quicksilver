@@ -156,6 +156,7 @@ const kv_cow_copy_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_llm_kv_cow_copy_bf16"},
     }),
@@ -329,6 +330,7 @@ const paged_append_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_llm_paged_kv_append_bf16"},
     }),
@@ -542,6 +544,7 @@ const rope_paged_kv_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_llm_rope_paged_kv_bf16"},
     }),
@@ -755,6 +758,7 @@ const paged_gqa_attn_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{"qs_llm_paged_gqa_attn_bf16"},
     }),

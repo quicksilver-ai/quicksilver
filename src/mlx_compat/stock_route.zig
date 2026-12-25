@@ -899,6 +899,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
                 .c = matmulArg(SteelFusedRoute, .buffer_ro, false, dt),
                 .y_out = matmulArg(SteelFusedRoute, .buffer_wo, true, dt),
             }),
+            .index = .initFill(.unread),
             .kernels = .init(.{ .fused = &fused_names, .fused_nax = &fused_nax_names }),
             .dims = matmulDims,
         };
@@ -909,6 +910,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
                 .c = matmulArg(SteelThinRoute, .buffer_ro, false, dt),
                 .y_out = matmulArg(SteelThinRoute, .buffer_wo, true, dt),
             }),
+            .index = .initFill(.unread),
             .kernels = .init(.{ .thin_nax = &thin_names }),
             .dims = matmulDims,
         };
@@ -920,6 +922,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
                 .c = matmulArg(SteelSplitKRoute, .buffer_ro, false, dt),
                 .y_out = matmulArg(SteelSplitKRoute, .buffer_wo, true, .float32),
             }),
+            .index = .initFill(.unread),
             .kernels = .init(.{ .splitk = &splitk_names, .splitk_nax = &splitk_nax_names }),
             .dims = matmulDims,
         };
@@ -929,6 +932,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
                 .c = matmulArg(SteelAccumRoute, .buffer_ro, false, dt),
                 .y_out = matmulArg(SteelAccumRoute, .buffer_wo, true, dt),
             }),
+            .index = .initFill(.unread),
             .kernels = .init(.{ .accum = &.{accum_name}, .accum_axpby = &.{accum_axpby_name} }),
             .dims = steelAccumDims,
         };
@@ -975,6 +979,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
                 .c = matmulArg(GemvRoute, .buffer_ro, false, dt),
                 .y_out = matmulArg(GemvRoute, .buffer_wo, true, dt),
             }),
+            .index = .initFill(.unread),
             .kernels = .init(.{ .gemv = &gemv_names, .gemv_wide = gemv_wide_names }),
             .dims = matmulDims,
         };
@@ -984,6 +989,7 @@ fn MatmulContracts(comptime dtype: FloatDType) type {
                 .b = matmulArg(DotRoute, .buffer_ro, true, dt),
                 .partials = matmulArg(DotRoute, .buffer_wo, true, .float32),
             }),
+            .index = .initFill(.unread),
             .kernels = .init(.{ .dot = &.{"dot_product_" ++ t ++ "_it32_tg512_sg16"} }),
             .dims = dotDims,
         };
@@ -1054,6 +1060,7 @@ const Complex64MatmulContracts = struct {
             .c = matmulArg(Complex64FusedRoute, .buffer_ro, false, dt),
             .y_out = matmulArg(Complex64FusedRoute, .buffer_wo, true, dt),
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .fused = &fused_names }),
         .dims = matmulDims,
     };
@@ -1064,6 +1071,7 @@ const Complex64MatmulContracts = struct {
             .c = matmulArg(Complex64SplitKRoute, .buffer_ro, false, dt),
             .y_out = matmulArg(Complex64SplitKRoute, .buffer_wo, true, dt),
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .splitk = &splitk_names }),
         .dims = matmulDims,
     };
@@ -1073,6 +1081,7 @@ const Complex64MatmulContracts = struct {
             .c = matmulArg(SteelAccumRoute, .buffer_ro, false, dt),
             .y_out = matmulArg(SteelAccumRoute, .buffer_wo, true, dt),
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .accum = &.{accum_name}, .accum_axpby = &.{accum_axpby_name} }),
         .dims = steelAccumDims,
     };
@@ -1083,6 +1092,7 @@ const Complex64MatmulContracts = struct {
             .c = matmulArg(Complex64GemvRoute, .buffer_ro, false, dt),
             .y_out = matmulArg(Complex64GemvRoute, .buffer_wo, true, dt),
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .gemv = &gemv_names }),
         .dims = matmulDims,
     };
@@ -3513,6 +3523,7 @@ fn qmmBf16Contract(comptime K: type, comptime kernels: []const [:0]const u8) op_
             .x = stockArg(K, .buffer_ro, .only(.bfloat16)),
             .y = stockArg(K, .buffer_wo, .fromSlice(&.{ .bfloat16, .float32 })),
         }),
+        .index = .initFill(.unread),
         .kernels = .initFill(kernels),
         .dims = qmmDims,
     };
@@ -3532,6 +3543,7 @@ fn qmmF32Contract(comptime K: type, comptime kernels: []const [:0]const u8) op_c
             .x = stockArg(K, .buffer_ro, .only(.float32)),
             .y = stockArg(K, .buffer_wo, .only(.float32)),
         }),
+        .index = .initFill(.unread),
         .kernels = .initFill(kernels),
         .dims = qmmDims,
     };
@@ -3551,6 +3563,7 @@ fn qmmF16Contract(comptime K: type, comptime kernels: []const [:0]const u8) op_c
             .x = stockArg(K, .buffer_ro, .only(.float16)),
             .y = stockArg(K, .buffer_wo, .fromSlice(&.{ .float16, .float32 })),
         }),
+        .index = .initFill(.unread),
         .kernels = .initFill(kernels),
         .dims = qmmDims,
     };
@@ -3569,6 +3582,7 @@ const qmm_fp_contract: op_contract.OpContract(QmmArg, QmmFpRoute, QmmDims, QmmDi
         .x = stockBatchedInputArg(QmmFpRoute, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
         .y = stockArg(QmmFpRoute, .buffer_wo, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
     }),
+    .index = .initFill(.unread),
     .kernels = blk: {
         @setEvalBranchQuota(2_000_000);
         break :blk .init(.{
@@ -3588,6 +3602,7 @@ const qmm_fp_nax_contract: op_contract.OpContract(QmmArg, QmmFpNaxRoute, QmmDims
         .x = stockBatchedInputArg(QmmFpNaxRoute, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
         .y = stockArg(QmmFpNaxRoute, .buffer_wo, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .f32 = comptimeFpQmmNaxKernels(.float32),
         .f16 = comptimeFpQmmNaxKernels(.float16),
@@ -3607,6 +3622,7 @@ fn makeQmmAllAffineContract(comptime dt: FloatDType) op_contract.OpContract(QmmA
             .x = stockBatchedInputArg(QmmAllAffineRoute, dt_set),
             .y = stockArg(QmmAllAffineRoute, .buffer_wo, y_set),
         }),
+        .index = .initFill(.unread),
         .kernels = blk: {
             @setEvalBranchQuota(2_000_000);
             break :blk .init(.{
@@ -3634,6 +3650,7 @@ const qmm_all_affine_nax_contract: op_contract.OpContract(QmmArg, QmmAllAffineNa
         .x = stockBatchedInputArg(QmmAllAffineNaxRoute, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
         .y = stockArg(QmmAllAffineNaxRoute, .buffer_wo, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
     }),
+    .index = .initFill(.unread),
     .kernels = blk: {
         @setEvalBranchQuota(2_000_000);
         break :blk .init(.{
@@ -3670,6 +3687,7 @@ const splitk_accum_contract: op_contract.OpContract(SplitKAccumArg, SplitKAccumR
         .partials = stockArg(SplitKAccumRoute, .buffer_ro, .only(.float32)),
         .y = stockArg(SplitKAccumRoute, .buffer_wo, .fromSlice(&.{ .float16, .bfloat16, .float32 })),
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .accum_f16 = &.{SPLITK_ACCUM_F16_KERNEL},
         .accum_bf16 = &.{SPLITK_ACCUM_BF16_KERNEL},
@@ -3712,6 +3730,7 @@ const qmm_int_quant_contract: op_contract.OpContract(QmmIntQuantArg, QmmIntQuant
         .x_q = stockArg(QmmIntQuantRoute, .buffer_wo, .only(.int8)),
         .x_s = stockArg(QmmIntQuantRoute, .buffer_wo, .only(.float32)),
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{ .bf16 = &QMM_INT_QUANT_KERNELS }),
     .dims = qmmIntQuantDims,
 };
@@ -3770,6 +3789,7 @@ const qmm_int_nax_contract: op_contract.OpContract(QmmIntNaxArg, QmmIntNaxRoute,
         .x_s = stockArg(QmmIntNaxRoute, .buffer_ro, .only(.float32)),
         .y = stockArg(QmmIntNaxRoute, .buffer_wo, .fromSlice(&.{ .bfloat16, .float32 })),
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{ .bf16 = &QMM_INT_NAX_KERNELS }),
     .dims = qmmIntNaxDims,
 };

@@ -1236,6 +1236,7 @@ pub const custom_kernel_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal = &.{op_contract.CUSTOM_KERNEL_FAMILY_NAME},
     }),

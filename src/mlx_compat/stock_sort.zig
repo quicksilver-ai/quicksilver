@@ -323,6 +323,7 @@ fn singleBlockSortContractNamed(comptime in_dt: ext.DType, comptime in_s: []cons
                 .in_place_with = null,
             },
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = comptimeSingleSortKernelsNamed(in_dt, in_s, argsort) }),
         .dims = sortDimsCheck,
     };
@@ -442,6 +443,7 @@ fn multiBlockSortContractNamed(comptime in_dt: ext.DType, comptime in_s: []const
                 .in_place_with = null,
             },
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = comptimeMultiSortKernelsNamed(in_dt, in_s) }),
         .dims = multiSortDimsCheck,
     };

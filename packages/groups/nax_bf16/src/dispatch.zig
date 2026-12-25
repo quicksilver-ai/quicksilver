@@ -1419,6 +1419,7 @@ pub fn graphContract(comptime graph_id: GraphId) op_contract.OpContract(
     }
     return .{
         .args = SHARED_CONTRACT_ARGS,
+        .index = .initFill(.unread),
         .kernels = .init(.{
             .metal = &.{sel.kernel_symbol},
         }),
@@ -1441,6 +1442,7 @@ pub fn moeGraphContract(comptime graph_id: GraphId) op_contract.OpContract(
     const is_scatter = sel.epilogue == .moe_weighted_scatter_f32;
     return .{
         .args = moeContractArgs(is_scatter),
+        .index = .initFill(.unread),
         .kernels = .init(.{
             .metal = &.{sel.kernel_symbol},
         }),

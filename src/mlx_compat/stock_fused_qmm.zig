@@ -87,6 +87,7 @@ fn contractFor(comptime dt: ext.DType) op_contract.OpContract(Arg, Route, Dims, 
             .up_biases = arg(.buffer_ro, dt),
             .y_out = arg(.buffer_rw, dt),
         }),
+        .index = .initFill(.unread),
         .kernels = names,
         .dims = dims,
     };

@@ -109,6 +109,7 @@ fn scaleCopyContract(comptime bdt: BlockedDType) op_contract.OpContract(ScaleCop
                 .in_place_with = null,
             },
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = &.{bdt.scaleCopyKernelName()} }),
         .dims = scaleCopyDims,
     };
@@ -210,6 +211,7 @@ fn causalMaskContract(comptime bdt: BlockedDType) op_contract.OpContract(CausalM
                 .in_place_with = null,
             },
         }),
+        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = &.{bdt.causalMaskKernelName()} }),
         .dims = causalMaskDims,
     };

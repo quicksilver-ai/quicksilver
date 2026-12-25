@@ -799,6 +799,7 @@ fn kgdagLinearContract(comptime id: KgdagLinearId) op_contract.OpContract(
     const meta = KGDAG_LINEAR_KERNELS[@intFromEnum(id)];
     return .{
         .args = KGDAG_LINEAR_ARGS,
+        .index = .initFill(.unread),
         .kernels = .init(.{ .metal = &.{meta.fn_name} }),
         .dims = kgdagLinearDims,
     };

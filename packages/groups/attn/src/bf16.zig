@@ -368,6 +368,7 @@ const dense_nax_contract = op_contract.OpContract(DENSE_NAX_ARG, SingleAttnRoute
         .out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .inner_unit), .extent = .at_least, .in_place_with = null },
         .state_out = .{ .role = .buffer_rw, .required = false, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = @intFromEnum(DENSE_NAX_ARG.state_in) },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .nax = &DENSE_NAX_ENTRIES,
     }),
@@ -563,6 +564,7 @@ const lane_partial_contract = op_contract.OpContract(LANE_PARTIAL_ARG, SingleAtt
         .pma = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .pla = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{ .nax = &.{fusion_gen.attn_lane_partial_d256_bf16_metal_fn} }),
     .dims = struct {
         fn check(_: *const op_contract.Facts(LANE_PARTIAL_ARG), _: void) op_contract.Error!op_contract.Need(LANE_PARTIAL_ARG, void) {
@@ -586,6 +588,7 @@ const lane_tail_contract = op_contract.OpContract(LANE_TAIL_ARG, SingleAttnRoute
         .pmb = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .plb = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{ .nax = &.{fusion_gen.attn_lane_tail_d256_bf16_metal_fn} }),
     .dims = struct {
         fn check(_: *const op_contract.Facts(LANE_TAIL_ARG), _: void) op_contract.Error!op_contract.Need(LANE_TAIL_ARG, void) {
@@ -605,6 +608,7 @@ const lane_merge_contract = op_contract.OpContract(LANE_MERGE_ARG, SingleAttnRou
         .plb = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .out = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{ .nax = &.{fusion_gen.attn_lane_merge_d256_bf16_metal_fn} }),
     .dims = struct {
         fn check(_: *const op_contract.Facts(LANE_MERGE_ARG), _: void) op_contract.Error!op_contract.Need(LANE_MERGE_ARG, void) {
@@ -948,6 +952,7 @@ const qkv_packed_contract = op_contract.OpContract(QKV_PACKED_ARG, QkvDkRoute, v
         .pm = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(QkvDkRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .pl = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(QkvDkRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .d128 = &.{ fusion_gen.attn_qkv_packed_d128_b4_g64_bf16_metal_fn, fusion_gen.attn_qkv_packed_d128_b8_g64_bf16_metal_fn },
         .d256 = &.{ fusion_gen.attn_qkv_packed_d256_b4_g64_bf16_metal_fn, fusion_gen.attn_qkv_packed_d256_b8_g64_bf16_metal_fn },
@@ -967,6 +972,7 @@ const qkv_merge_contract = op_contract.OpContract(QKV_MERGE_ARG, QkvDkRoute, voi
         .pl = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(QkvDkRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(QkvDkRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .d128 = &.{fusion_gen.attn_split_merge_d128_bf16_metal_fn},
         .d256 = &.{fusion_gen.attn_split_merge_d256_bf16_metal_fn},
@@ -1511,6 +1517,7 @@ const sparse_batch_contract = op_contract.OpContract(SPARSE_BATCH_ARG, SingleAtt
         .pacc = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .pml = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{ .nax = &SPARSE_BLOCK_BATCH_ENTRIES }),
     .dims = struct {
         fn check(_: *const op_contract.Facts(SPARSE_BATCH_ARG), _: void) op_contract.Error!op_contract.Need(SPARSE_BATCH_ARG, void) {
@@ -1531,6 +1538,7 @@ const pml_merge_contract = op_contract.OpContract(PML_MERGE_ARG, SingleAttnRoute
         .pml = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .out = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{ .nax = &.{fusion_gen.attn_pml_split_merge_d256_bf16_metal_fn} }),
     .dims = struct {
         fn check(_: *const op_contract.Facts(PML_MERGE_ARG), s: PmlMergeScalars) op_contract.Error!op_contract.Need(PML_MERGE_ARG, void) {

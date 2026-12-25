@@ -241,6 +241,7 @@ const fp_quant_contract: op_contract.OpContract(FpQuantArg, FpQuantRoute, FpQuan
         .out_w = fpQuantArg(.buffer_wo, true, .only(.uint32)),
         .out_scales = fpQuantArg(.buffer_wo, true, .only(.uint8)),
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{ .quant = fpKernelNames(&.{.{ "_quantize_", "" }}) }),
     .dims = struct {
         fn check(facts: *const op_contract.Facts(FpQuantArg), d: FpQuantDims) op_contract.Error!op_contract.Need(FpQuantArg, FpQuantDims) {
@@ -342,6 +343,7 @@ const fp_qdq_contract: op_contract.OpContract(FpQdqArg, FpQdqRoute, FpQuantDims,
         .global_scale = fpQdqArg(.buffer_ro, false, .only(.float32)),
         .out = fpQdqArg(.buffer_wo, true, FLOATS),
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{ .qdq = fpKernelNames(&.{.{ "_quantize_dequantize_", "" }}) }),
     .dims = struct {
         fn check(facts: *const op_contract.Facts(FpQdqArg), d: FpQuantDims) op_contract.Error!op_contract.Need(FpQdqArg, FpQuantDims) {
@@ -771,6 +773,7 @@ const qqmm_contract: op_contract.OpContract(QqmmArg, QqmmPath, QqmmDims, QqmmDim
         .x = qqmmArg(.buffer_ro, true, FLOATS),
         .out = qqmmArg(.buffer_wo, true, FLOATS),
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .qmv_quad = fpQuadKernelNames(),
         .qmv_wide = fpKernelNames(&.{
@@ -840,6 +843,7 @@ const splitk_accum_contract: op_contract.OpContract(SplitKAccumArg, SplitKAccumR
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .accum = &.{
             "steel_gemm_splitk_accum_float16_float32",
@@ -1076,6 +1080,7 @@ const gather_contract: op_contract.OpContract(GatherArg, GatherPath, GatherDims,
         .rhs = gatherArg(.buffer_ro, false, .only(.uint32), .strided),
         .out = gatherArg(.buffer_wo, true, FLOATS, .row_contiguous),
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{
         .rhs = fpKernelNames(&.{
             .{ "_gather_qmm_rhs_", "_t_1" },
@@ -1148,6 +1153,7 @@ const offsets_contract: op_contract.OpContract(OffsetsArg, OffsetsRoute, Offsets
             .in_place_with = null,
         },
     }),
+    .index = .initFill(.unread),
     .kernels = .init(.{ .offsets = &.{"gather_mm_offsets"} }),
     .dims = struct {
         fn check(_: *const op_contract.Facts(OffsetsArg), d: OffsetsDims) op_contract.Error!op_contract.Need(OffsetsArg, OffsetsDims) {
