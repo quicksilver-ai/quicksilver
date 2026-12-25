@@ -907,12 +907,21 @@ const node_sparse_pml_store = makeHookNode(
     null,
 );
 
+const SPARSE_BATCH_PARAMS = [_]c.OperandDecl{
+    scalarI32("ns"),
+    scalarI32("ch"),
+    scalarI32("m_chunk"),
+    scalarI32("chunk_row0"),
+    scalarI32("m_tot"),
+    scalarI32("bl_s2"),
+};
+
 pub const graph_attn_sparse_block_batch_b10_d256_bf16: tree.Graph = makeMapGraph(
     "attn_sparse_block_batch_b10_d256_bf16",
     "AttnSparseBlockBatchBf16Core",
     SPARSE_HDR,
     .{ .in = VT_BF16, .out = VT_F32 },
-    &.{ scalarI32("ns"), scalarI32("ch") },
+    &SPARSE_BATCH_PARAMS,
     8288,
     .minimal_tidx,
     .metal3_2,
@@ -929,7 +938,7 @@ pub const graph_attn_sparse_block_batch_b5_strided_d256_bf16: tree.Graph = makeM
     "AttnSparseBlockBatchBf16Core",
     SPARSE_HDR,
     .{ .in = VT_BF16, .out = VT_F32 },
-    &.{ scalarI32("ns"), scalarI32("ch") },
+    &SPARSE_BATCH_PARAMS,
     8288,
     .minimal_tidx,
     .metal3_2,
