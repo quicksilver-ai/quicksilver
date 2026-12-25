@@ -1152,7 +1152,7 @@ test "fusion_mlx: mlx_compile routes contiguous, flipped negative-stride, and tr
     try call(abi.mlx_as_strided(&x_flip, x2d, &fshape, 2, &fstrides, 2, 17 * 19 - 1, st));
 
     for ([_]abi.mlx_array{ x2d, x_t, x_flip }) |inp| {
-        const before_fused = qs.mlx.compile_fuse.fusedCount();
+        const before = qs.mlx.compile_fuse.statsSnapshot();
         const ins = abi.mlx_vector_array_new_value(inp);
         var outs = abi.mlx_vector_array_new();
         const rc = abi.mlx_closure_apply(&outs, comp_silu, ins);
@@ -1162,7 +1162,9 @@ test "fusion_mlx: mlx_compile routes contiguous, flipped negative-stride, and tr
         defer _ = abi.mlx_array_free(got_arr);
         try call(abi.mlx_vector_array_get(&got_arr, outs, 0));
         _ = abi.mlx_vector_array_free(outs);
-        try std.testing.expect(qs.mlx.compile_fuse.fusedCount() > before_fused);
+        const after = qs.mlx.compile_fuse.statsSnapshot();
+        try std.testing.expect(after.fused_total > before.fused_total);
+        try std.testing.expectEqual(before.generated_total, after.generated_total);
 
         // Reference via separate stock sigmoid + multiply
         var sig = abi.mlx_array_new();
