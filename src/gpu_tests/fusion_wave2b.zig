@@ -9,10 +9,10 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 const kg_fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("qs_fusion_generated");
-const common = @import("common.zig");
+const common = @import("qs_test_support").gpu_common;
 
 const requireNax = common.requireNax;
 const wave2b = kg_fusion.wave2b_ops.Dispatcher(fusion_gen);

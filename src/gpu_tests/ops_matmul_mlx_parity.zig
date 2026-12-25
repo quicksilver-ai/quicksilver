@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 
 const spike_pos_bf16: u16 = 0x4600; // +8192.0 (+2^13)
 const spike_neg_bf16: u16 = 0xc600; // -8192.0 (-2^13)

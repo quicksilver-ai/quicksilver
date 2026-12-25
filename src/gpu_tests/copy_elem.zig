@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
-const common = @import("common.zig");
+const test_operands = @import("qs_test_support").test_operands;
+const common = @import("qs_test_support").gpu_common;
 const handleMissingDevice = common.handleMissingDevice;
 
 test "gpu: embedTake & fused embedTakeTile (Qwen4 Seg-0 hc=4) 0-ULP bit-exact" {

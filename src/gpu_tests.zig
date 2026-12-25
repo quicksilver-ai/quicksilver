@@ -4,7 +4,6 @@
 //! New tests go in the matching src/gpu_tests/<area>.zig file. Shared helpers live in src/gpu_tests/common.zig.
 
 comptime {
-    _ = @import("gpu_tests/common.zig");
     _ = @import("gpu_tests/device_nax.zig");
     _ = @import("gpu_tests/copy_elem.zig");
     _ = @import("gpu_tests/norm_reduce.zig");

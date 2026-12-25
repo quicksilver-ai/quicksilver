@@ -4,7 +4,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const m = qs.mlx;
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 
 const Array = m.mlx_array;
 const Vector = m.mlx_vector_array;

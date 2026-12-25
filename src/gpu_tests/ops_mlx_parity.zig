@@ -5,8 +5,8 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
-const common = @import("common.zig");
+const test_operands = @import("qs_test_support").test_operands;
+const common = @import("qs_test_support").gpu_common;
 
 fn sm64(x_in: u64) u64 {
     var x = x_in +% 0x9E3779B97F4A7C15;

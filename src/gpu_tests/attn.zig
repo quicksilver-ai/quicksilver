@@ -11,12 +11,12 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 const attn = @import("quickgroup_attn");
 const bf16 = attn.bf16;
 const int8 = attn.int8;
 const shared = attn.shared;
-const common = @import("common.zig");
+const common = @import("qs_test_support").gpu_common;
 
 fn fillBf16PseudoRandom(rng: *test_operands.Rng, dst_u16: []u16, dst_f32: []f32, scale: f32) void {
     for (dst_u16, dst_f32) |*u, *f| {

@@ -13,7 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 const build_opts = @import("qwen4_build_opts");
 pub const expected_keys = @import("expected_keys.zig");
 

@@ -11,11 +11,12 @@ pub const rows = [_]Row{
         .added_by = "#856",
         .scope = &.{
             "src/gpu_tests/",
+            "packages/qs_test_support/src/gpu_common.zig",
             "packages/groups/qwen4/src/",
             "src/metal_plugin_e2e_test.zig",
         },
         .owners = &.{
-            .{ .path = "src/test_operands.zig" },
+            .{ .path = "packages/qs_test_support/src/test_operands.zig" },
             // Permitted owner for raw buffer/pool/residency/mmap/refcount lifecycle tests.
             .{ .path = "src/gpu_tests/residency.zig" },
         },
@@ -216,7 +217,7 @@ test "live row TO-1: bans raw operand constructors, aliases, and ad-hoc RNGs in 
 
     // Passing controls: owners (test_operands, residency) and explicitly unbanned ops.
     const ok_cases = [_]struct { path: []const u8, src: []const u8 }{
-        .{ .path = "src/test_operands.zig", .src = "pub fn f() void { _ = ctx.allocBuffer(16); _ = m.mlx_array_new_data(); _ = m.mlx_array_new_float32(1.0); }\n" },
+        .{ .path = "packages/qs_test_support/src/test_operands.zig", .src = "pub fn f() void { _ = ctx.allocBuffer(16); _ = m.mlx_array_new_data(); _ = m.mlx_array_new_float32(1.0); }\n" },
         .{ .path = "src/gpu_tests/residency.zig", .src = "test \"r\" { _ = ctx.allocBuffer(16); _ = ctx.createArena(64); _ = m.mlx_array_new_data_managed_payload(); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .src = "test \"ok\" { _ = mlx.asTensor(x); _ = m.mlx_full(); _ = m.mlx_ones(); _ = m.mlx_zeros(); _ = case.mlxInput(); _ = case.mlxScalar(); _ = test_operands.Rng.init(1); }\n" },
     };

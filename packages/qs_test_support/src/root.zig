@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Shared test helpers. Built only into test artifacts.
+
+pub const test_operands = @import("test_operands.zig");
+pub const gpu_common = @import("gpu_common.zig");
+pub const counting_mock = @import("counting_mock.zig");
+
+test {
+    _ = test_operands;
+    _ = gpu_common;
+    _ = counting_mock;
+}
