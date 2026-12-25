@@ -53,51 +53,30 @@ pub const Snapshot = struct {
     kv_exact: bool,
 };
 
-/// Single load-once state machine wrapping `qsenv.Memo(.libquicksilver)` plus the validated
-/// `qsenv.RmsFormula`. Exported for deterministic lookup-callback unit tests.
+/// `qsenv.Memo(.libquicksilver)` in the types of the core. Exported for deterministic
+/// lookup-callback unit tests.
 pub const Memo = struct {
     inner: qsenv.Memo(.libquicksilver) = .{},
-    rms_formula: qsenv.RmsFormula = qsenv.RmsFormula.default,
 
     pub fn loadFromLookup(
         self: *Memo,
         ctx: anytype,
         comptime lookupFn: fn (@TypeOf(ctx), [:0]const u8) ?[]const u8,
     ) types.Error!qsenv.Config {
-        switch (self.inner.state) {
-            .ok => return self.inner.cfg,
-            .err => return types.Error.InvalidEnvValue,
-            .uninit => {},
-        }
-        const cfg = self.inner.loadFromLookup(ctx, lookupFn) catch return types.Error.InvalidEnvValue;
-        return self.validateAndCommit(cfg);
+        return self.inner.loadFromLookup(ctx, lookupFn) catch return types.Error.InvalidEnvValue;
     }
 
     pub fn loadFromEnv(self: *Memo) types.Error!qsenv.Config {
         return self.loadFromLookup({}, qsenv.Config.lookupProcessEnv);
     }
 
-    fn validateAndCommit(self: *Memo, cfg: qsenv.Config) types.Error!qsenv.Config {
-        const formula_raw = cfg.get(.cuda_rms_threads);
-        const parsed_formula = qsenv.RmsFormula.parse(formula_raw) catch {
-            self.inner.fail(.{
-                .var_name = qsenv.name(.cuda_rms_threads),
-                .raw_value = formula_raw,
-                .expected = qsenv.grammarExpected(.cuda_rms_threads),
-            });
-            return types.Error.InvalidEnvValue;
-        };
-        self.rms_formula = parsed_formula;
-        return cfg;
-    }
-
     pub fn loaded(self: *const Memo) types.Error!qsenv.Config {
         return self.inner.loaded() catch return types.Error.InvalidEnvValue;
     }
 
-    pub fn loadedRmsFormula(self: *const Memo) types.Error!*const qsenv.RmsFormula {
-        _ = self.inner.loaded() catch return types.Error.InvalidEnvValue;
-        return &self.rms_formula;
+    pub fn loadedRmsFormula(self: *const Memo) types.Error!qsenv.RmsFormula {
+        const cfg = try self.loaded();
+        return qsenv.RmsFormula.parse(cfg.get(.cuda_rms_threads)) catch return types.Error.InvalidEnvValue;
     }
 
     pub fn makeSnapshot(self: *const Memo) types.Error!Snapshot {
@@ -105,7 +84,7 @@ pub const Memo = struct {
         return .{
             .math_order = toTypesMathOrder(cfg.get(.math_order)),
             .warm_pool_bytes = @as(usize, @intCast(cfg.get(.warm_pool_mb))) * 1024 * 1024,
-            .cuda_rms_formula = self.rms_formula,
+            .cuda_rms_formula = try self.loadedRmsFormula(),
             .trace_cuda = cfg.get(.trace_cuda),
             .strict_cow = cfg.get(.strict_cow),
             .no_prewarm = cfg.get(.no_prewarm),
@@ -124,13 +103,12 @@ pub const Memo = struct {
     pub fn setForTest(self: *Memo, cfg: qsenv.Config) types.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("config.Memo.setForTest is test-only");
         self.inner.setForTest(cfg);
-        _ = try self.validateAndCommit(cfg);
+        _ = try self.loadedRmsFormula();
     }
 
     pub fn resetForTest(self: *Memo) void {
         if (comptime !@import("builtin").is_test) @compileError("config.Memo.resetForTest is test-only");
         self.inner.resetForTest();
-        self.rms_formula = qsenv.RmsFormula.default;
     }
 };
 

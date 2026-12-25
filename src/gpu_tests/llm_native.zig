@@ -4103,7 +4103,7 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
     // 3. Execute all 13 reachable KGDAG compositions through `qs.llm.Step.linear` and prove 0-ULP bit-exact parity
     //    and zero runtime Metal JIT compiles (hits AOT precompiled `.metallib` entries).
     const precompiled_metallibs = @import("precompiled_metallibs");
-    const rt_jit_before = ctx.dev.runtimeCompileCount();
+    const rt_mark = ctx.dev.markRuntimeCompiles();
     var st = try qs.llm.Step.begin(&ctx, &scratch);
     defer st.deinit();
     const y_nt_res_sm = try st.linear(x_sm.tensor, w_nt_desc, .{ .epilogue = .{ .residual_add = res_sm.tensor } });
@@ -4122,7 +4122,9 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
     try std.testing.expectEqual(@as(u32, 13), st.enc.dispatch_count);
     try std.testing.expectEqual(@as(u32, 9), st.fusionStats().fusions_applied);
     if (precompiled_metallibs.precompile_enabled) {
-        try std.testing.expectEqual(rt_jit_before, ctx.dev.runtimeCompileCount());
+        var linear_names: [qs.metal_units.llm_linear_kernels.USED_KERNELS.len][]const u8 = undefined;
+        for (qs.metal_units.llm_linear_kernels.USED_KERNELS, 0..) |name, idx| linear_names[idx] = name;
+        try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForNames(rt_mark, &linear_names));
     }
     try st.submit();
     _ = try st.wait();

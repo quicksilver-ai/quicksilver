@@ -66,6 +66,7 @@ kernels:
     version: "^1.0.0"
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 cp quickpack.lock fresh.lock
 
 # Rewrite the complete v5 lock into a genuine legacy v1 lock: version 1 header,
@@ -114,8 +115,16 @@ ln quickpack.lock lock-inode
 # Inspection works on the populated v1 lock without rewriting it, while
 # verification and install modes refuse legacy locks fail-closed with LegacyLockfile.
 "$qpk" tree > tree.out
-grep -Fq 'migration -> fixture@1.0.0' tree.out
-grep -Fq 'migration -> pinpkg@1.0.0' tree.out
+grep -Fq 'migration -> fixture@1.0.0' tree.out || {
+    echo "expected 'migration -> fixture@1.0.0' in qpk tree output:" >&2
+    cat tree.out >&2
+    exit 1
+}
+grep -Fq 'migration -> pinpkg@1.0.0' tree.out || {
+    echo "expected 'migration -> pinpkg@1.0.0' in qpk tree output:" >&2
+    cat tree.out >&2
+    exit 1
+}
 reject "$qpk" verify
 grep -q 'LegacyLockfile' log
 grep -q 'qpk lock' log
@@ -152,6 +161,9 @@ grep -Eq '^        prepared_sha256: "?sha256-tree-v2:[0-9a-f]{64}"?$' quickpack.
 grep -q '^        edges:$' quickpack.lock
 grep -Fq "commit: $newer_commit" quickpack.lock
 cp quickpack.lock migrated.lock
+"$qpk" clean
+"$qpk" install --frozen --offline
+cmp migrated.lock quickpack.lock
 ln -f quickpack.lock lock-inode
 "$qpk" install --frozen --offline
 test quickpack.lock -ef lock-inode
@@ -202,6 +214,7 @@ rm lock-inode
 "$qpk" lock >migrate-v2.log 2>&1 || { cat migrate-v2.log >&2; exit 1; }
 grep -q '^version: 5$' quickpack.lock
 grep -Fq "commit: $pin_commit" quickpack.lock
+"$qpk" clean
 "$qpk" install --frozen --offline
 "$qpk" verify > /dev/null 2>&1
 

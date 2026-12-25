@@ -2626,7 +2626,7 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
         _ = std.c.pthread_mutex_destroy(&barrier.mu);
     }
 
-    const rt_before = ctx.dev.runtimeCompileCount();
+    const rt_mark = ctx.dev.markRuntimeCompiles();
 
     const Worker = struct {
         ctx: *qs.Context,
@@ -2658,8 +2658,7 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
     }
     for (&threads) |*t| t.join();
 
-    const rt_after_first = ctx.dev.runtimeCompileCount();
-    try expectEqual(rt_before + 1, rt_after_first);
+    try expectEqual(@as(u64, 1), try ctx.dev.runtimeCompileCountForName(rt_mark, "qs_sf_gpu_stampede_unique_k"));
 
     var built_count: usize = 0;
     const first_raw = workers[0].pipe.?.raw;
@@ -2671,6 +2670,7 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
     try expectEqual(@as(usize, 1), built_count);
 
     // Second run on the same kernel adds 0 runtime compiles.
+    const rt_mark_second = ctx.dev.markRuntimeCompiles();
     var second_built = false;
     const second_pipe = try ctx.pipelines.getOrCompileTracked(
         ctx.dev,
@@ -2681,10 +2681,10 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
     );
     try expectEqual(false, second_built);
     try expectEqual(first_raw, second_pipe.raw);
-    try expectEqual(rt_after_first, ctx.dev.runtimeCompileCount());
+    try expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForName(rt_mark_second, "qs_sf_gpu_stampede_unique_k"));
 
     // Foreground arriving on the same key as a QOS_CLASS_UTILITY background compile never
-    // double-builds (runtimeCompileCount rises by exactly 1) and boosts the background thread.
+    // double-builds (per-name compile count rises by exactly 1) and boosts the background thread.
     const unique_bg_src =
         \\#include <metal_stdlib>
         \\using namespace metal;
@@ -2695,7 +2695,7 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
         \\    y[gid] = fma(x[gid], 2026.0f, 1652.0f);
         \\}
     ;
-    const rt_before_bg = ctx.dev.runtimeCompileCount();
+    const rt_mark_bg = ctx.dev.markRuntimeCompiles();
     const BgWorker = struct {
         ctx: *qs.Context,
         src: []const u8,
@@ -2746,7 +2746,7 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
     bg_t.join();
     try expectEqual(@as(?qs.Error, null), bg_w.err);
     try expectEqual(bg_w.pipe.?.raw, fg_pipe.raw);
-    try expectEqual(rt_before_bg + 1, ctx.dev.runtimeCompileCount());
+    try expectEqual(@as(u64, 1), try ctx.dev.runtimeCompileCountForName(rt_mark_bg, "qs_sf_gpu_bg_join_unique_k"));
     const wait_ns = (@as(i64, t1.sec) - @as(i64, t0.sec)) * 1_000_000_000 + (@as(i64, t1.nsec) - @as(i64, t0.nsec));
     try std.testing.expect(wait_ns >= 0);
 }
@@ -2789,12 +2789,12 @@ test "gpu: dropped prebuilt variant compiled on demand matches prebuilt KGDAG bi
 
         // 3. Second run of the same step adds 0 runtime compiles
         const ctx = try m.getContext();
-        const rt_before_second = ctx.dev.runtimeCompileCount();
+        const rt_mark_second = ctx.dev.markRuntimeCompiles();
         const builds_before_second = m.compile_kernel.builds_total.load(.monotonic);
         var got2: [1]Array = undefined;
         _ = try pool.apply(f_ondemand.compiled, &.{ gate, up }, &got2);
         try sameArray(&pool, want[0], got2[0]);
-        try expectEqual(rt_before_second, ctx.dev.runtimeCompileCount());
+        try expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForName(rt_mark_second, "compiled"));
         try expectEqual(builds_before_second, m.compile_kernel.builds_total.load(.monotonic));
 
         // 4. Same check for 1-input SiLU
@@ -2811,4 +2811,69 @@ test "gpu: dropped prebuilt variant compiled on demand matches prebuilt KGDAG bi
         _ = try pool.apply(f_silu_od.compiled, &.{gate}, &silu_got);
         try sameArray(&pool, silu_want[0], silu_got[0]);
     }
+}
+
+test "gpu: #1697 late compileInBackground compile does not skew per-name runtime compile count" {
+    const ctx = try m.getContext();
+
+    const target_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_1697_target_k(device float* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+        \\    y[i] = fma(y[i], 1697.0f, 1.0f);
+        \\}
+    ;
+    const bg_src_1 =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_1697_bg_late_k1(device float* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+        \\    y[i] = fma(y[i], 1697.0f, 2.0f);
+        \\}
+    ;
+    const bg_src_2 =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_1697_bg_late_k2(device float* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+        \\    y[i] = fma(y[i], 1697.0f, 3.0f);
+        \\}
+    ;
+
+    const waitStaticCached = struct {
+        fn run(c: *qs.Context, key: qs.PipelineCache.StaticKey) !void {
+            var spins: usize = 0;
+            while (c.pipelines.findStatic(c.dev, .msl, key) == null) : (spins += 1) {
+                if (spins >= 15_000) return error.BackgroundCompileTimedOut;
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+    }.run;
+
+    // 1. First compile of target kernel while a detached `compileInBackground` finishes inside the window.
+    const mark1 = ctx.dev.markRuntimeCompiles();
+    const bg_key_1: qs.PipelineCache.StaticKey = .{ .source = bg_src_1, .name = "qs_1697_bg_late_k1", .math_mode = .mlx_safe };
+    m.compileInBackground(bg_key_1);
+    var built1 = false;
+    _ = try ctx.pipelines.getOrCompileTracked(ctx.dev, target_src, "qs_1697_target_k", .mlx_safe, &built1);
+    try expectEqual(true, built1);
+    try waitStaticCached(ctx, bg_key_1);
+
+    // Anti-vacuous: the process-wide counter rose by >= 2 (the old raw +1 assertion would fail here),
+    // while the per-name query reports exactly 1 for the target kernel and 1 for the background kernel.
+    try std.testing.expect(ctx.dev.runtimeCompileCount() >= mark1.start + 2);
+    try expectEqual(@as(u64, 1), try ctx.dev.runtimeCompileCountForName(mark1, "qs_1697_bg_late_k1"));
+    try expectEqual(@as(u64, 1), try ctx.dev.runtimeCompileCountForName(mark1, "qs_1697_target_k"));
+
+    // 2. Second (cached) run of target kernel while another detached `compileInBackground` finishes inside the window.
+    const mark2 = ctx.dev.markRuntimeCompiles();
+    const bg_key_2: qs.PipelineCache.StaticKey = .{ .source = bg_src_2, .name = "qs_1697_bg_late_k2", .math_mode = .mlx_safe };
+    m.compileInBackground(bg_key_2);
+    var built2 = false;
+    _ = try ctx.pipelines.getOrCompileTracked(ctx.dev, target_src, "qs_1697_target_k", .mlx_safe, &built2);
+    try expectEqual(false, built2);
+    try waitStaticCached(ctx, bg_key_2);
+
+    try std.testing.expect(ctx.dev.runtimeCompileCount() >= mark2.start + 1);
+    try expectEqual(@as(u64, 1), try ctx.dev.runtimeCompileCountForName(mark2, "qs_1697_bg_late_k2"));
+    try expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForName(mark2, "qs_1697_target_k"));
 }

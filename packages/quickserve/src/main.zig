@@ -593,14 +593,34 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
 
+            const effective_options_json: []u8 = if (parsed.prompt_logits_dump) |dump_path|
+                qs.recipes.mergeEngineOptionStringAlloc(gpa, resolved.options_json, "prompt_logits_dump", dump_path) catch |err| {
+                    std.debug.print("qsrv: failed to encode --prompt-logits-dump option ({s})\n", .{@errorName(err)});
+                    std.process.exit(1);
+                }
+            else
+                gpa.dupe(u8, resolved.options_json) catch |err| {
+                    std.debug.print("qsrv: out of memory ({s})\n", .{@errorName(err)});
+                    std.process.exit(1);
+                };
+            defer gpa.free(effective_options_json);
+
+            const effective_max_concurrent: u32 = if (parsed.prompt_logits_dump) |dump_path| blk_mc: {
+                std.debug.print(
+                    "qsrv: --prompt-logits-dump enabled (diagnostic): forcing max_concurrent=1; writing prompt logits to '{s}'\n",
+                    .{dump_path},
+                );
+                break :blk_mc 1;
+            } else resolved.max_concurrent;
+
             const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
             const open_cfg: qs.OpenConfig = .{
                 .model_dir = resolved_model_dir,
                 .context = resolved.context,
-                .max_concurrent = resolved.max_concurrent,
+                .max_concurrent = effective_max_concurrent,
                 .memory_budget = resolved.memoryBudgetBytes(),
                 .settings_json = "", // Reserved per #827; engine options go strictly via options_json.
-                .options_json = resolved.options_json,
+                .options_json = effective_options_json,
                 .served_model_name = parsed.served_model_name,
             };
 
@@ -624,6 +644,11 @@ pub fn main(init: std.process.Init) !void {
             };
             const t_load_end = diag_clock.nowNs(io);
             defer host.close();
+
+            if (parsed.prompt_logits_dump != null and !host.info.caps.prompt_logprobs) {
+                std.debug.print("qsrv: engine does not support --prompt-logits-dump (missing Caps.prompt_logprobs)\n", .{});
+                std.process.exit(1);
+            }
 
             // Compute engine/binary SHA-256 after the load timer stops.
             const sha_opt: ?[64]u8 = if (engine_lib_path) |lib_p|
@@ -715,6 +740,7 @@ pub fn main(init: std.process.Init) !void {
                 .chat_template = template_status,
                 .diag_clock = diag_clock,
                 .diag_sink = &diag_sink,
+                .prompt_logits_dump_enabled = parsed.prompt_logits_dump != null,
             }) catch |err| {
                 var err_buf: [256]u8 = undefined;
                 std.debug.print("{s}\n", .{qs.HttpServer.formatBindError(&err_buf, parsed.host, parsed.port, err)});

@@ -370,6 +370,7 @@ qs_fus__x5_grouped_combine	x5_grouped_combine_metal.metal	gpu-test	any
 qs_fus__x8_route_histogram	x8_route_histogram_metal.metal	gpu-test	any
 qs_fus__x9_fixed_point_scatter	x9_fixed_point_scatter_metal.metal	gpu-test	any
 qs_fusion_conv4_silu_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
+qs_fusion_copy_strided_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_df_qk_norm_rope_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_gdn_norm_gate_q8_f32	qs_fusion_rdna_decode_ops.qk.hpp	gpu-test	any
 qs_fusion_gemv_bf16_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
