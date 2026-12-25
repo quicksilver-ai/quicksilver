@@ -106,6 +106,41 @@ def live():
         os.close(fd)
 
 
+def side_by_side(cases):
+    """Run [(function, argument)] in up to 4 processes. Each case has a project folder and a home of its own, and each process its own
+    working directory. Every case must run to its end: a failure or a lost process fails the test."""
+    jobs = min(4, os.cpu_count() or 1)
+    sys.stdout.flush()
+    workers = []
+    for n in range(jobs):
+        reader, writer = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                os.close(reader)
+                for case, argument in cases[n::jobs]:
+                    case(argument)
+                    os.write(writer, b".")
+                code = 0
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+            finally:
+                os._exit(code)
+        os.close(writer)
+        workers.append((pid, reader))
+    ended = 0
+    failed = []
+    for pid, reader in workers:
+        with os.fdopen(reader, "rb") as f:
+            ended += len(f.read())
+        _, status = os.waitpid(pid, 0)
+        if status != 0:
+            failed.append(status)
+    require(not failed and ended == len(cases), f"{ended} of {len(cases)} cases passed, failed processes: {failed}")
+
+
 def consistent(expected):
     require(live() == expected, "unexpected live generation")
     require(lock.read_bytes() == expected[1], "external lock differs from generation")
@@ -417,7 +452,7 @@ def property_single_process(root):
         "fail:after-exchange", "fail:after-commit",
     )
 
-    cases = 0
+    cases = []
 
     def verify_invariants(case_id, old_yaml, expect_prev_gen):
         # One recovery command converges any pending transaction.
@@ -444,25 +479,25 @@ def property_single_process(root):
                     f"{case_id}: rollback left journal behind")
 
     # 1. Full install (11 cases)
-    for fault in common_install_faults:
+    def full_install(fault):
         cid = f"prop-install-{fault.replace(':', '-')}"
         seed(root, cid)
         old_yaml = manifest_file.read_bytes()
         run(install, fault)
         verify_invariants(cid, old_yaml, expect_prev_gen=True)
-        cases += 1
+    cases += [(full_install, fault) for fault in common_install_faults]
 
     # 2. Filtered install (11 cases)
-    for fault in common_install_faults:
+    def filtered_install(fault):
         cid = f"prop-filtered-{fault.replace(':', '-')}"
         seed(root, cid)
         old_yaml = manifest_file.read_bytes()
         run(("install", "--no-build", "fixture"), fault)
         verify_invariants(cid, old_yaml, expect_prev_gen=True)
-        cases += 1
+    cases += [(filtered_install, fault) for fault in common_install_faults]
 
     # 3. qpk add (12 cases)
-    for fault in manifest_faults:
+    def add(fault):
         cid = f"prop-add-{fault.replace(':', '-')}"
         seed(root, cid)
         patch.write_text("old\n")
@@ -472,10 +507,10 @@ def property_single_process(root):
         require(manifest_file.read_bytes() == old_yaml,
                 f"{cid}: add mutated quickpack.yaml on fault {fault}")
         verify_invariants(cid, old_yaml, expect_prev_gen=True)
-        cases += 1
+    cases += [(add, fault) for fault in manifest_faults]
 
     # 4. qpk remove (12 cases)
-    for fault in manifest_faults:
+    def remove(fault):
         cid = f"prop-remove-{fault.replace(':', '-')}"
         seed(root, cid)
         patch.write_text("old\n")
@@ -485,20 +520,20 @@ def property_single_process(root):
         require(manifest_file.read_bytes() == old_yaml,
                 f"{cid}: remove mutated quickpack.yaml on fault {fault}")
         verify_invariants(cid, old_yaml, expect_prev_gen=True)
-        cases += 1
+    cases += [(remove, fault) for fault in manifest_faults]
 
     # 5. qpk rollback (9 cases)
-    for fault in rollback_faults:
+    def rollback_case(fault):
         cid = f"prop-rollback-{fault.replace(':', '-')}"
         seed(root, cid)
         run()
         old_yaml = manifest_file.read_bytes()
         run(rollback, fault)
         verify_invariants(cid, old_yaml, expect_prev_gen=True)
-        cases += 1
+    cases += [(rollback_case, fault) for fault in rollback_faults]
 
     # 6. qpk install --frozen cold store (6 cases)
-    for fault in frozen_faults:
+    def frozen_install(fault):
         cid = f"prop-frozen-{fault.replace(':', '-')}"
         seed(root, cid)
         patch.write_text("old\n")
@@ -516,10 +551,11 @@ def property_single_process(root):
         run(("install", "--frozen"))
         run(("verify",))
         require(manifest_file.read_bytes() == old_yaml, f"{cid}: frozen mutated manifest")
-        cases += 1
+    cases += [(frozen_install, fault) for fault in frozen_faults]
 
-    require(cases >= 60, f"expected >= 60 property cases, ran {cases}")
-    print(f"PASS property-single-process ({cases} cases)", flush=True)
+    side_by_side(cases)
+    require(len(cases) >= 60, f"expected >= 60 property cases, ran {len(cases)}")
+    print(f"PASS property-single-process ({len(cases)} cases)", flush=True)
 
 
 def t6_optional_read_recovery(root):
