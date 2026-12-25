@@ -8,7 +8,12 @@
 //! modes, Metal std, and compiler macros cannot drift apart.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const math_mode = @import("math_mode");
+pub const ops_kernels = @import("ops_kernels.zig");
+pub const mlx_nax_qmm_kernels = @import("mlx_nax_qmm_kernels.zig");
+pub const llm_linear_kernels = @import("llm_linear_kernels.zig");
+pub const compiled_kernels = @import("mlx_compat/compiled_kernels.zig");
 const gen_units = @import("generated_metal_units");
 const kg_elem = @import("quickgroup_elem");
 const kg_llm = @import("quickgroup_llm");
@@ -63,6 +68,10 @@ pub const MlxSwigluOaiStridedParams = kg_fusion_msl.MlxSwigluOaiStridedParams;
 pub const OpsMatmulParams = kg_fusion_msl.OpsMatmulParams;
 pub const MlxQ4SwigluNaxParams = kg_fusion_msl.MlxQ4SwigluNaxParams;
 pub const MlxQ4SwigluQmvParams = kg_fusion_msl.MlxQ4SwigluQmvParams;
+pub const OpsRmsNormParams = kg_fusion_msl.OpsRmsNormParams;
+pub const OpsRopeStaticParams = kg_fusion_msl.OpsRopeStaticParams;
+pub const OpsRopeDynamicParams = kg_fusion_msl.OpsRopeDynamicParams;
+pub const OpsReduceParams = kg_fusion_msl.OpsReduceParams;
 
 pub const Unit = struct {
     id: ?UnitId = null,
@@ -357,6 +366,175 @@ pub fn getFusion(comptime fn_name_z: [:0]const u8) Unit {
         }
         @compileError("metal_units.getFusion: unknown generated fusion entry '" ++ fn_name_z ++ "'");
     };
+}
+
+/// Union of every runtime-declared KGDAG kernel across all zero-import owner manifests
+/// (`ops_kernels`, `mlx_nax_qmm_kernels`, `llm_linear_kernels`, `compiled_kernels`).
+pub const CORE_RUNTIME_DECLARED_KERNELS =
+    ops_kernels.USED_KERNELS ++
+    mlx_nax_qmm_kernels.USED_KERNELS ++
+    llm_linear_kernels.USED_KERNELS;
+
+pub const ALL_RUNTIME_DECLARED_KERNELS =
+    CORE_RUNTIME_DECLARED_KERNELS ++
+    compiled_kernels.USED_KERNELS;
+
+var g_declared_dispatched: [ALL_RUNTIME_DECLARED_KERNELS.len]std.atomic.Value(bool) = @splat(.init(false));
+
+fn declaredIndexComptime(comptime list: []const [:0]const u8, comptime fn_name: [:0]const u8) ?usize {
+    comptime {
+        @setEvalBranchQuota(500_000);
+        for (list, 0..) |name, idx| {
+            if (std.mem.eql(u8, name, fn_name)) return idx;
+        }
+        return null;
+    }
+}
+
+fn recordDeclaredDispatchRuntime(fn_name: []const u8) void {
+    if (comptime !builtin.is_test) return;
+    for (ALL_RUNTIME_DECLARED_KERNELS, 0..) |name, idx| {
+        if (std.mem.eql(u8, name, fn_name)) {
+            g_declared_dispatched[idx].store(true, .monotonic);
+            return;
+        }
+    }
+}
+
+/// Comptime-checked lookup restricted strictly to `declared` (`USED_KERNELS` of the calling
+/// runtime module). Asking for a kernel not in `declared` — or a declared kernel missing from
+/// generated `fusion_metal_units` — fails compilation immediately.
+pub fn getDeclared(comptime declared: []const [:0]const u8, comptime fn_name_z: [:0]const u8) Unit {
+    const unit = comptime blk: {
+        @setEvalBranchQuota(2_000_000);
+        if (declaredIndexComptime(declared, fn_name_z) == null) {
+            @compileError("metal_units.getDeclared: kernel '" ++ fn_name_z ++ "' is not declared in owner USED_KERNELS");
+        }
+        for (units[static_units.len..]) |u| {
+            if (u.fn_name) |f| {
+                if (std.mem.eql(u8, f, fn_name_z)) break :blk u;
+            }
+        }
+        @compileError("metal_units.getDeclared: declared kernel '" ++ fn_name_z ++ "' missing from generated fusion_metal_units");
+    };
+    if (comptime builtin.is_test) {
+        if (comptime declaredIndexComptime(&ALL_RUNTIME_DECLARED_KERNELS, fn_name_z)) |idx| {
+            g_declared_dispatched[idx].store(true, .monotonic);
+        }
+    }
+    return unit;
+}
+
+/// Records a dispatch of a compile-time-known declared runtime kernel in test builds.
+pub fn recordDeclaredDispatch(comptime fn_name_z: [:0]const u8) void {
+    if (comptime builtin.is_test) {
+        if (comptime declaredIndexComptime(&ALL_RUNTIME_DECLARED_KERNELS, fn_name_z)) |idx| {
+            g_declared_dispatched[idx].store(true, .monotonic);
+        }
+    }
+}
+
+/// Pure-comptime declared lookup returning `null` only in host-bootstrap builds where
+/// `fusion_metal_units` is the empty stub (`kg_fusion_msl.units.len == 0`).
+pub fn declaredUnitBootstrapSafe(comptime declared: []const [:0]const u8, comptime fn_name_z: [:0]const u8) ?Unit {
+    comptime {
+        @setEvalBranchQuota(2_000_000);
+        if (declaredIndexComptime(declared, fn_name_z) == null) {
+            @compileError("metal_units.declaredUnitBootstrapSafe: kernel '" ++ fn_name_z ++ "' is not declared in owner USED_KERNELS");
+        }
+        if (kg_fusion_msl.units.len == 0) return null;
+        for (units[static_units.len..]) |u| {
+            if (u.fn_name) |f| {
+                if (std.mem.eql(u8, f, fn_name_z)) return u;
+            }
+        }
+        @compileError("metal_units.declaredUnitBootstrapSafe: declared kernel '" ++ fn_name_z ++ "' missing from generated fusion_metal_units");
+    }
+}
+
+/// Same comptime enforcement as `getDeclared`, returning `null` only in host-bootstrap builds
+/// where `fusion_metal_units` is the empty stub (`kg_fusion_msl.units.len == 0`).
+pub fn findDeclaredBootstrapSafe(comptime declared: []const [:0]const u8, comptime fn_name_z: [:0]const u8) ?Unit {
+    const unit = comptime declaredUnitBootstrapSafe(declared, fn_name_z) orelse return null;
+    recordDeclaredDispatch(fn_name_z);
+    return unit;
+}
+
+/// Runtime lookup over a closed comptime `declared` manifest (`USED_KERNELS`).
+/// Asserts at compile time (outside bootstrap stub builds) that every entry in `declared` was
+/// generated into `fusion_metal_units`, and refuses any runtime name not listed in `declared`.
+pub fn findDeclared(comptime declared: []const [:0]const u8, fn_name_z: [:0]const u8) ?Unit {
+    comptime {
+        @setEvalBranchQuota(2_000_000);
+        if (kg_fusion_msl.units.len > 0) {
+            for (declared) |name| {
+                var found = false;
+                for (units[static_units.len..]) |u| {
+                    if (u.fn_name) |f| {
+                        if (std.mem.eql(u8, f, name)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (!found) {
+                    @compileError("metal_units.findDeclared: declared kernel '" ++ name ++ "' missing from generated fusion_metal_units");
+                }
+            }
+        }
+    }
+    for (declared) |allowed| {
+        if (std.mem.eql(u8, allowed, fn_name_z)) {
+            const u = findFusion(fn_name_z) orelse return null;
+            recordDeclaredDispatchRuntime(fn_name_z);
+            return u;
+        }
+    }
+    return null;
+}
+
+pub const DeclaredDispatchSummary = struct {
+    declared_core: usize,
+    dispatched_core: usize,
+    declared_mlx: usize,
+    dispatched_mlx: usize,
+};
+
+/// Returns test-run dispatch coverage counts across all declared runtime kernels.
+pub fn declaredDispatchSummary() DeclaredDispatchSummary {
+    var disp_core: usize = 0;
+    for (0..CORE_RUNTIME_DECLARED_KERNELS.len) |i| {
+        if (g_declared_dispatched[i].load(.monotonic)) disp_core += 1;
+    }
+    var disp_mlx: usize = 0;
+    for (CORE_RUNTIME_DECLARED_KERNELS.len..ALL_RUNTIME_DECLARED_KERNELS.len) |i| {
+        if (g_declared_dispatched[i].load(.monotonic)) disp_mlx += 1;
+    }
+    return .{
+        .declared_core = CORE_RUNTIME_DECLARED_KERNELS.len,
+        .dispatched_core = disp_core,
+        .declared_mlx = compiled_kernels.USED_KERNELS.len,
+        .dispatched_mlx = disp_mlx,
+    };
+}
+
+/// Logs an informational report of declared runtime kernels not yet dispatched in the current
+/// test process so unused manifest entries are visible without failing filtered test runs.
+pub fn logUntestedDeclaredKernels() void {
+    const s = declaredDispatchSummary();
+    std.debug.print(
+        "[declared-kernels] core={d}/{d} dispatched, mlx_fusions={d}/{d} dispatched\n",
+        .{ s.dispatched_core, s.declared_core, s.dispatched_mlx, s.declared_mlx },
+    );
+    var untested_core: usize = 0;
+    for (0..CORE_RUNTIME_DECLARED_KERNELS.len) |i| {
+        if (!g_declared_dispatched[i].load(.monotonic)) {
+            if (untested_core == 0) std.debug.print("[declared-kernels] untested core:", .{});
+            std.debug.print(" {s}", .{CORE_RUNTIME_DECLARED_KERNELS[i]});
+            untested_core += 1;
+        }
+    }
+    if (untested_core > 0) std.debug.print("\n", .{});
 }
 
 /// Single-owner lookup from a `quickgroup-elem` kernel entry name to its `metal_units.Unit`

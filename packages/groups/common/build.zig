@@ -74,10 +74,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const op_contract_dep = b.dependency("op_contract", .{
+        .target = target,
+        .optimize = optimize,
+    });
     const hdr_mod = b.addModule("quickgroup_common_header", .{
         .root_source_file = b.path("header.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "op_contract", .module = op_contract_dep.module("op_contract") }},
     });
     const metal_verify_mod = b.addModule("metal_verify_record", .{
         .root_source_file = b.path("src/metal_verify_record.zig"),

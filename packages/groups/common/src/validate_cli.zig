@@ -5,6 +5,8 @@
 //! Usage:
 //!   qs-kg-validate metallib <file> <entries_csv>
 //!   qs-kg-validate parse-verify   (reads raw 6-field TSV record from stdin, emits named key=value lines)
+//!   qs-kg-validate metal-sdk <developer_dir> (resolves absolute macOS SDK path via single-owner metal_cli)
+//!   qs-kg-validate metal-compile <metal_bin> <sdk_path> <std_flag> <air|ll> <src> <out> [-- <extra_flags...>]
 //!   qs-kg-validate readobj-flags  (prints the single-owner pinned `llvm-readobj` flag list, one per line)
 //!   qs-kg-validate list-contracts (reads asm_contracts.tsv from stdin, validates all rows, prints rel_paths)
 //!   qs-kg-validate parse-contract <rel_path> (reads asm_contracts.tsv from stdin, emits named key=value lines)
@@ -27,6 +29,8 @@ fn usage() noreturn {
         "usage:\n" ++
             "  qs-kg-validate metallib <file> <entries_csv>\n" ++
             "  qs-kg-validate parse-verify\n" ++
+            "  qs-kg-validate metal-sdk <developer_dir>\n" ++
+            "  qs-kg-validate metal-compile <metal_bin> <sdk_path> <std_flag> <air|ll> <src> <out> [-- <extra_flags...>]\n" ++
             "  qs-kg-validate readobj-flags\n" ++
             "  qs-kg-validate list-contracts\n" ++
             "  qs-kg-validate parse-contract <rel_path>\n" ++
@@ -96,6 +100,59 @@ pub fn main(init: std.process.Init) !void {
         defer allocator.free(formatted);
         try std.Io.File.stdout().writeStreamingAll(init.io, formatted);
         return;
+    }
+    if (std.mem.eql(u8, mode, "metal-sdk")) {
+        if (args.len != 3) usage();
+        const sdk_path = metal_verify_record.cli.resolveSdkPath(allocator, init.io, args[2]) catch |err| fail(mode, err);
+        defer allocator.free(sdk_path);
+        const line = try std.fmt.allocPrint(allocator, "{s}\n", .{sdk_path});
+        defer allocator.free(line);
+        try std.Io.File.stdout().writeStreamingAll(init.io, line);
+        return;
+    }
+    if (std.mem.eql(u8, mode, "metal-compile")) {
+        if (args.len < 8) usage();
+        const metal_bin = args[2];
+        const sdk_path = args[3];
+        const std_flag = args[4];
+        const kind_str = args[5];
+        const src_path = args[6];
+        const out_path = args[7];
+        const output_kind: metal_verify_record.cli.MetalCompileOutput = if (std.mem.eql(u8, kind_str, "air"))
+            .air_object
+        else if (std.mem.eql(u8, kind_str, "ll"))
+            .llvm_ir
+        else
+            usage();
+        var extra_flags: []const []const u8 = &.{};
+        if (args.len > 8) {
+            if (!std.mem.eql(u8, args[8], "--")) usage();
+            extra_flags = args[9..];
+        }
+        const res = metal_verify_record.cli.runMetalCompile(allocator, init.io, .{
+            .metal_bin = metal_bin,
+            .flags = .{
+                .sdk_path = sdk_path,
+                .std_flag = std_flag,
+                .opt_flag = "-O2",
+                .extra_flags = extra_flags,
+            },
+            .output_kind = output_kind,
+            .src_path = src_path,
+            .out_path = out_path,
+        }, null) catch |err| fail(mode, err);
+        defer res.deinit(allocator);
+        if (res.stdout.len > 0) {
+            try std.Io.File.stdout().writeStreamingAll(init.io, res.stdout);
+        }
+        if (res.stderr.len > 0) {
+            try std.Io.File.stderr().writeStreamingAll(init.io, res.stderr);
+        }
+        if (res.exit_code) |code| {
+            if (code != 0) std.process.exit(code);
+            return;
+        }
+        std.process.exit(1);
     }
     if (std.mem.eql(u8, mode, "readobj-flags")) {
         if (args.len != 2) usage();
@@ -804,4 +861,86 @@ test "validate_cli: relobj and hsaco stdin modes accept recorded 19.1.1 fixtures
         try std.testing.expectEqual(@as(u8, 1), r_miss.code);
         try std.testing.expect(std.mem.indexOf(u8, r_miss.stderr, "ContractNotFound") != null);
     }
+}
+
+test "validate_cli: metal-sdk and metal-compile enforce -isysroot via single-owner metal_cli" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cli_path = @import("kg_cli_test_opts").validate_cli_path;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_abs);
+
+    try tmp.dir.createDirPath(io, "mock_dev/usr/bin");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mock_dev/usr/bin/xcrun",
+        .data = "#!/bin/sh\nif [ \"$1\" = \"-sdk\" ] && [ \"$2\" = \"macosx\" ] && [ \"$3\" = \"--show-sdk-path\" ]; then\n  printf '/mock/MacOSX.sdk\\n'\n  exit 0\nfi\nexit 1\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mock_metal",
+        .data = "#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+
+    const dev_dir = try std.fs.path.join(allocator, &.{ tmp_abs, "mock_dev" });
+    defer allocator.free(dev_dir);
+    const mock_metal = try std.fs.path.join(allocator, &.{ tmp_abs, "mock_metal" });
+    defer allocator.free(mock_metal);
+
+    // 1. metal-sdk resolves absolute SDK path and rejects relative developer_dir.
+    const r_sdk = try std.process.run(allocator, io, .{
+        .argv = &.{ cli_path, "metal-sdk", dev_dir },
+    });
+    defer allocator.free(r_sdk.stdout);
+    defer allocator.free(r_sdk.stderr);
+    try std.testing.expect(r_sdk.term == .exited and r_sdk.term.exited == 0);
+    try std.testing.expectEqualStrings("/mock/MacOSX.sdk\n", r_sdk.stdout);
+
+    const r_bad_dev = try std.process.run(allocator, io, .{
+        .argv = &.{ cli_path, "metal-sdk", "rel/dev" },
+    });
+    defer allocator.free(r_bad_dev.stdout);
+    defer allocator.free(r_bad_dev.stderr);
+    try std.testing.expect(r_bad_dev.term == .exited and r_bad_dev.term.exited == 1);
+    try std.testing.expect(std.mem.indexOf(u8, r_bad_dev.stderr, "InvalidDeveloperDir") != null);
+
+    // 2. metal-compile passes -isysroot <sdk> and refuses relative sdk_path.
+    const r_comp = try std.process.run(allocator, io, .{
+        .argv = &.{
+            cli_path,
+            "metal-compile",
+            mock_metal,
+            "/mock/MacOSX.sdk",
+            "-std=metal4.0",
+            "ll",
+            "in.metal",
+            "out.ll",
+            "--",
+            "-I/inc",
+        },
+    });
+    defer allocator.free(r_comp.stdout);
+    defer allocator.free(r_comp.stderr);
+    try std.testing.expect(r_comp.term == .exited and r_comp.term.exited == 0);
+    try std.testing.expect(std.mem.indexOf(u8, r_comp.stdout, "-isysroot\n/mock/MacOSX.sdk\n-std=metal4.0\n-O2\n-I/inc\n-S\n-emit-llvm\nin.metal\n-o\nout.ll\n") != null);
+
+    const r_bad_sdk = try std.process.run(allocator, io, .{
+        .argv = &.{
+            cli_path,
+            "metal-compile",
+            mock_metal,
+            "rel/sdk",
+            "-std=metal3.2",
+            "air",
+            "in.metal",
+            "out.air",
+        },
+    });
+    defer allocator.free(r_bad_sdk.stdout);
+    defer allocator.free(r_bad_sdk.stderr);
+    try std.testing.expect(r_bad_sdk.term == .exited and r_bad_sdk.term.exited == 1);
+    try std.testing.expect(std.mem.indexOf(u8, r_bad_sdk.stderr, "InvalidSdkPath") != null);
 }

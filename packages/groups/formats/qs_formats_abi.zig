@@ -2,10 +2,11 @@
 //! Single-owner host/device launch ABI for `quickgroup-formats` (#519 D1).
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
+const op_contract = @import("op_contract");
 
 /// Minimal ABI parameter block for `qs_fmt_quant_q8_1_f32` (zero dead fields).
 pub const Q8_1F32QuantParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     num_elems: u32,
 };

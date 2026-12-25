@@ -90,6 +90,7 @@ pub const MetalToolchain = struct {
     readobj_path: []u8,
     nm_path: []u8,
     objcopy_path: []u8,
+    developer_dir: []u8,
     version: []u8,
 
     pub fn deinit(self: *MetalToolchain, allocator: std.mem.Allocator) void {
@@ -98,6 +99,7 @@ pub const MetalToolchain = struct {
         allocator.free(self.readobj_path);
         allocator.free(self.nm_path);
         allocator.free(self.objcopy_path);
+        allocator.free(self.developer_dir);
         allocator.free(self.version);
     }
 
@@ -158,6 +160,8 @@ pub const MetalToolchain = struct {
         errdefer allocator.free(nm_path);
         const objcopy_path = std.fmt.allocPrint(allocator, "{s}/metal-objcopy", .{parsed.tool_dir}) catch return ValidationError.OutOfMemory;
         errdefer allocator.free(objcopy_path);
+        const developer_dir = allocator.dupe(u8, parsed.developer_dir) catch return ValidationError.OutOfMemory;
+        errdefer allocator.free(developer_dir);
         const version = allocator.dupe(u8, parsed.full_ver) catch return ValidationError.OutOfMemory;
         errdefer allocator.free(version);
 
@@ -167,6 +171,7 @@ pub const MetalToolchain = struct {
             .readobj_path = readobj_path,
             .nm_path = nm_path,
             .objcopy_path = objcopy_path,
+            .developer_dir = developer_dir,
             .version = version,
         };
     }
@@ -481,23 +486,28 @@ pub fn compileSmokeMetallibForTest(
     const inc_arg = try std.fmt.allocPrint(allocator, "-I{s}", .{tmp_dir_path});
     defer allocator.free(inc_arg);
 
+    const sdk_path = try metal_verify_record.cli.resolveSdkPath(allocator, io, tc.developer_dir);
+    defer allocator.free(sdk_path);
+
     const metal_prec_flags = math_mode_args.cliFlags("metal_cli", "precise");
-    var comp_argv_buf: [16][]const u8 = undefined;
-    var comp_argc: usize = 0;
-    for ([_][]const u8{ tc.metal_path, "-x", "metal", "-std=metal3.2", "-O2" }) |a| {
-        comp_argv_buf[comp_argc] = a;
-        comp_argc += 1;
-    }
-    for (metal_prec_flags) |f| {
-        comp_argv_buf[comp_argc] = f;
-        comp_argc += 1;
-    }
-    for ([_][]const u8{ inc_arg, "-c", src_path, "-o", air_path }) |a| {
-        comp_argv_buf[comp_argc] = a;
-        comp_argc += 1;
-    }
+    var comp_cmd: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer comp_cmd.deinit(allocator);
+    try metal_verify_record.cli.appendMetalCompileArgs(allocator, &comp_cmd, .{
+        .metal_bin = tc.metal_path,
+        .flags = .{
+            .sdk_path = sdk_path,
+            .lang_flag = "metal",
+            .std_flag = "-std=metal3.2",
+            .opt_flag = "-O2",
+            .math_flags = metal_prec_flags,
+            .extra_flags = &.{inc_arg},
+        },
+        .output_kind = .air_object,
+        .src_path = src_path,
+        .out_path = air_path,
+    });
     const comp_res = try std.process.run(allocator, io, .{
-        .argv = comp_argv_buf[0..comp_argc],
+        .argv = comp_cmd.items,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
     });

@@ -3,9 +3,10 @@
 //! in `quickgroup-fusion` (`qs_fusion_rdna_decode_ops.qk.hpp`, #519 D1, #207).
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
+const op_contract = @import("op_contract");
 
 pub const GdnNormGateQ8Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     v_heads: u32,
@@ -18,7 +19,7 @@ pub const GdnNormGateQ8Params = extern struct {
 };
 
 pub const PleConvAddParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     channels: u32,
@@ -27,7 +28,7 @@ pub const PleConvAddParams = extern struct {
 };
 
 pub const HcCombNormQ8Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     dim: u32,

@@ -255,6 +255,7 @@ class CiPathRouterTests(unittest.TestCase):
                 "fsopen-core-linux": "RES_FSOPEN",
                 "quickpack-linux": "RES_QPK",
                 "quickpack-projects-linux": "RES_QPK_PROJECTS",
+                "quickpack-release-linux": "RES_QPK_RELEASE",
                 "quicktok": "RES_QUICKTOK",
                 "pr-fast-gate": "RES_FAST_GATE",
             },
@@ -290,6 +291,7 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_FSOPEN": "success",
             "RES_QPK": "success",
             "RES_QPK_PROJECTS": "success",
+            "RES_QPK_RELEASE": "success",
             "RES_QUICKTOK": "skipped",
             "RES_FAST_GATE": "success",
             "RUN_E_CHECKS": "true",
@@ -303,6 +305,7 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_FSOPEN": "skipped",
             "RES_QPK": "skipped",
             "RES_QPK_PROJECTS": "skipped",
+            "RES_QPK_RELEASE": "skipped",
         }
         docs_lin = {
             **scoped_lin,
@@ -383,6 +386,7 @@ class CiPathRouterTests(unittest.TestCase):
             "fsopen-core-linux",
             "quickpack-linux",
             "quickpack-projects-linux",
+            "quickpack-release-linux",
             "mg1-selftests",
         )
         for job_id in skippable:

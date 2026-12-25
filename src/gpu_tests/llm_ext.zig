@@ -12,7 +12,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    var sched = try ext.DoubleBufferedScheduler.initWithContext(&ctx, 16 * 1024 * 1024);
+    var sched = try ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16 * 1024 * 1024);
     defer sched.deinit();
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_2101 });
@@ -1777,7 +1777,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
             try step.submit();
             _ = try step.wait();
 
-            // 2. Direct ops.rope on padded `.inner_unit` x (pins b*x_sb + h*x_sh + s*x_ss at qs_ops_norm_reduce.qk.hpp:595).
+            // 2. Direct ops.rope on padded `.inner_unit` x (pins b*x_sb + h*x_sh + s*x_ss in `ops_norm_reduce_core.qkh.hpp`).
             const x_pad = try case.input("x_bf_pad", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
                 .layout = LS.fromContract(qs.ops.rope_contract, .x, .metal_fast_bf16),
                 .set = .{ .literal_u16 = try x.logical(u16) },
@@ -1823,7 +1823,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
         try yp.expectEqual(u16, ref_p);
     }
 
-    // f32 rope: both dense Step.rope and direct padded ops.rope (pins qs_ops_norm_reduce.qk.hpp:613).
+    // f32 rope: both dense Step.rope and direct padded ops.rope (`ops_norm_reduce_core.qkh.hpp`).
     const xf = try case.input("x_f32", .float32, &.{ d.B, d.H, d.S, d.D }, .{ .layout = .packed_no_contract });
     var sf = try qs.llm.Step.begin(&ctx, &scratch);
     const yf = try sf.rope(xf.tensor, .{ .dims = 32, .offset = 7, .traditional = false });

@@ -23,7 +23,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const qs_image_opts = @import("qs_image_opts");
 const op_contract = @import("op_contract");
-const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 const types = @import("types.zig");
 const device = @import("device.zig");
 const hal = @import("backend/backend.zig");
@@ -951,6 +950,25 @@ const StagedSlot = struct {
     binding: replay_mod.SlotBinding = .{},
 };
 
+/// `dispatch_threadgroups_in_slices` (mlx/backend/metal/utils.h:33-52) over rows: Metal truncates a
+/// grid past UINT32_MAX threads, so stock launches at most this many threadgroups at a time and
+/// moves the buffer offsets. A recorded launch takes the bindings with it, so set all of them per slice.
+pub const RowSlices = struct {
+    n_rows: u64,
+    group_size: u32,
+    start: u64 = 0,
+
+    pub const Slice = struct { start: u64, rows: u32 };
+
+    pub fn next(self: *RowSlices) ?Slice {
+        if (self.start >= self.n_rows) return null;
+        const max_groups: u64 = (std.math.maxInt(u32) / self.group_size) & ~@as(u32, 15);
+        const n = @min(max_groups, self.n_rows - self.start);
+        defer self.start += n;
+        return .{ .start = self.start, .rows = @intCast(n) };
+    }
+};
+
 /// Compute command encoder wrapper.
 ///
 /// Ownership contract: `Encoder` carries per-encoder caches (`last_pso_raw`, `bound_tgmem_mask`,
@@ -1281,9 +1299,9 @@ pub const Encoder = struct {
 
     pub fn setValue(self: *Encoder, comptime T: type, val: *const T, index: u32) Error!void {
         comptime {
-            if (!kernel_abi.isAllowedSetValueType(T)) {
+            if (!op_contract.isAllowedSetValueType(T)) {
                 @compileError("Encoder.setValue refuses hand-written struct '" ++ @typeName(T) ++
-                    "': generate its header via kernel_abi (pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated / .stock_mlx) or use a KGDAG HostParamsType");
+                    "': generate its header via kernel_abi (pub const qs_kernel_abi: op_contract.ParamsTag = .generated / .stock_mlx) or use a KGDAG HostParamsType");
             }
         }
         return self.setBytes(@ptrCast(val), @sizeOf(T), index);

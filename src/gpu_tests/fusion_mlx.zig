@@ -462,7 +462,7 @@ fn waitForFusion(program: Program, use: Use, out: []u16) !void {
 const kgdag_compiled = qs.mlx.kgdag_compiled;
 
 const StockRefParams = extern struct {
-    pub const qs_kernel_abi: qs.kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
     n: u32,
     op: u32,
     p0: u32,
@@ -1103,6 +1103,24 @@ test "fusion_mlx: Q4 SwiGLU dispatcher refuses overlap with output, wrong type, 
     try std.testing.expect(std.meta.isError(fused.encode(&ctx, &enc, &p, c.x, c.gate, c.up, c.gate_y, 1, 60, 512)));
     try std.testing.expect(std.meta.isError(fused.encode(&ctx, &enc, &p, c.x, c.gate, c.up, c.gate_y, 1, 64, 448)));
     try fused.encode(&ctx, &enc, &p, c.x, c.gate, c.up, c.gate_y, 1, 64, 512);
+
+    // Exact-sized tensors for shapes divisible by 256/32 but NOT by qmv k_step=512 or NAX n_step=64:
+    // proves dims() rejects step mismatches directly (not via buffer extent mismatch).
+    var c_k768: Q4Case = undefined;
+    try c_k768.init(&ctx, .bf16, .{ .m = 1, .n = 64, .k = 768 });
+    defer c_k768.deinit();
+    try std.testing.expectError(qs.Error.InvalidShape, fused.encode(&ctx, &enc, &p, c_k768.x, c_k768.gate, c_k768.up, c_k768.gate_y, 1, 64, 768));
+
+    if (ctx.dev.info.supportsNax()) {
+        // Use a non-split-K NAX shape (`q4Plan` does not allocate GPU memory) so `routeQmm`
+        // selects `affine_qmm_t_nax_*_alN_1` on both 40-core and 80-core Apple Silicon GPUs.
+        const p_nax = try q4Plan(&ctx, .bf16, .{ .m = 2048, .n = 9216, .k = 2560 });
+        try std.testing.expect(fused.kernelFor(&p_nax) != null);
+        var c_n96: Q4Case = undefined;
+        try c_n96.init(&ctx, .bf16, .{ .m = 64, .n = 96, .k = 512 });
+        defer c_n96.deinit();
+        try std.testing.expectError(qs.Error.InvalidShape, fused.encode(&ctx, &enc, &p_nax, c_n96.x, c_n96.gate, c_n96.up, c_n96.gate_y, 64, 96, 512));
+    }
 }
 
 test "fusion_mlx: gate + up + swiglu has MLX's bits at MLP shapes" {
