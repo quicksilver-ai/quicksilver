@@ -190,7 +190,6 @@ const c_sys = struct {
     extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
     extern "c" fn flock(fd: c_int, operation: c_int) c_int;
     extern "c" fn fsync(fd: c_int) c_int;
-    extern "c" fn ftruncate(fd: c_int, length: std.c.off_t) c_int;
     extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
     extern "c" fn fchmodat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t, flags: c_int) c_int;
     extern "c" fn fchdir(fd: c_int) c_int;
@@ -1366,10 +1365,21 @@ pub fn appendChunks(
         if (chunk.len > 0) {
             writeAllFd(fd, chunk) catch |err| {
                 // Roll back any partial header/payload bytes written by this call.
-                _ = c_sys.ftruncate(fd, @intCast(pre_size));
+                ftruncateFd(fd, pre_size) catch {};
                 return err;
             };
         }
+    }
+}
+
+fn ftruncateFd(fd: Fd, length: u64) Error!void {
+    const off: std.c.off_t = std.math.cast(std.c.off_t, length) orelse return Error.TooLarge;
+    while (true) {
+        const rc = std.c.ftruncate(fd, off);
+        if (rc == 0) return;
+        const e = std.posix.errno(rc);
+        if (e == .INTR) continue;
+        return mapErrno(e);
     }
 }
 
@@ -1483,14 +1493,9 @@ pub fn truncateRegular(
         return Error.Changed;
     }
 
-    const off: std.c.off_t = std.math.cast(std.c.off_t, length) orelse return Error.TooLarge;
-    while (true) {
-        const rc = c_sys.ftruncate(fd, off);
-        if (rc == 0) return;
-        const e = std.posix.errno(rc);
-        if (e == .INTR) continue;
-        return mapErrno(e);
-    }
+    // Clamp to current size so rollback can never zero-extend a file that was already emptied.
+    const target_len = @min(post.size, length);
+    return ftruncateFd(fd, target_len);
 }
 
 fn replaceFileChunksTracked(

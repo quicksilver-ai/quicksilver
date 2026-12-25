@@ -539,6 +539,7 @@ const ActiveLane = struct {
     progress_done: u32 = 0,
     dump_active: bool = false,
     dump_start_size: u64 = 0,
+    dump_complete: bool = false,
 
     fn deinit(self: *ActiveLane, gpa: Allocator) void {
         self.history.deinit(gpa);
@@ -563,6 +564,8 @@ pub const EngineRuntime = struct {
     kv_memory_budget_bytes: u64 = 0,
     /// Optional diagnostic KLD prompt-logits dump path (`null` = off, zero cost).
     prompt_logits_dump_path: ?[]u8 = null,
+    /// Set if a rollback truncate fails so subsequent dump requests refuse rather than write to an untrusted file.
+    dump_poisoned: bool = false,
 
     eos_owned: []u32 = &.{},
     name_buf: [64]u8 = undefined,
@@ -1045,9 +1048,19 @@ pub const EngineRuntime = struct {
     ) void {
         var lane = lanes.orderedRemove(idx);
         self.clearLaneProgress(&lane);
-        if (lane.dump_active and (reason == .failed or reason == .cancelled)) {
+        if (lane.dump_active and !lane.dump_complete) {
             if (self.prompt_logits_dump_path) |dp| {
-                logits_dump.truncateTo(self.gpa, dp, lane.dump_start_size) catch {};
+                logits_dump.truncateTo(self.gpa, dp, lane.dump_start_size) catch |err| {
+                    self.dump_poisoned = true;
+                    var msg_buf: [256]u8 = undefined;
+                    const msg = std.fmt.bufPrint(
+                        &msg_buf,
+                        "prompt_logits_dump rollback truncate failed ({s}); refusing further dump requests",
+                        .{@errorName(err)},
+                    ) catch "prompt_logits_dump rollback truncate failed; refusing further dump requests";
+                    const lm = abi.LogMsg.from(2, msg);
+                    self.host.log(self.host.ctx, &lm);
+                };
             }
         }
         const keep_prefix = lane.req.cache.keep and reason != .cancelled and reason != .failed;
@@ -1276,6 +1289,12 @@ pub const EngineRuntime = struct {
         const dump_active = (self.prompt_logits_dump_path != null and req.prompt_logprobs);
         var dump_start_size: u64 = 0;
         if (dump_active) {
+            if (self.dump_poisoned) {
+                self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
+                self.refreshMemorySnapshot();
+                self.inbox.complete(req, .failed, abi.Verdict.refuse(.failed, "prompt_logits_dump poisoned by prior rollback failure"));
+                return;
+            }
             dump_start_size = logits_dump.currentSize(self.gpa, self.prompt_logits_dump_path.?) catch {
                 self.vtable.free_slot.?(self.model_handle, slot, 0, req.cache.key);
                 self.refreshMemorySnapshot();
@@ -1403,6 +1422,7 @@ pub const EngineRuntime = struct {
                 return true;
             };
             if (is_last) {
+                lane.dump_complete = true;
                 const last_off = (@as(usize, step_len) - 1) * @as(usize, self.vocab_size);
                 @memcpy(logits_work[0..self.vocab_size], prefill_logits_flat[last_off .. last_off + self.vocab_size]);
                 logits_written = self.vocab_size;

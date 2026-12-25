@@ -2517,6 +2517,9 @@ const CausalDumpModel = struct {
     var g_drop_last_chunk_row: std.atomic.Value(bool) = .init(false);
     var g_last_row_only: std.atomic.Value(bool) = .init(false);
     var g_fail_on_pos: std.atomic.Value(u32) = .init(std.math.maxInt(u32));
+    var g_cancel_on_pos: std.atomic.Value(u32) = .init(std.math.maxInt(u32));
+    var g_cancel_rt: ?*runtime.EngineRuntime = null;
+    var g_cancel_id: u64 = 0;
 
     /// Deterministic causal logits for position `pos` depending on the full prefix `tokens[0..pos+1]`.
     fn fillCausalLogits(prefix: []const u32, dst: []f32) void {
@@ -2624,7 +2627,7 @@ const CausalDumpModel = struct {
         out_logits_len.* = 0;
         const toks = abi.items(u32, tokens);
         if (pos_offset != m.slot_len) return abi.Verdict.refuse(.failed, "offset mismatch");
-        if (pos_offset >= m.fail_on_pos) return abi.Verdict.refuse(.failed, "injected chunk failure");
+        if (pos_offset >= g_fail_on_pos.load(.acquire)) return abi.Verdict.refuse(.failed, "injected chunk failure");
         for (toks, 0..) |t, i| {
             m.slot_tokens[pos_offset + @as(u32, @intCast(i))] = t;
         }
@@ -2654,6 +2657,9 @@ const CausalDumpModel = struct {
                 fillCausalLogits(m.slot_tokens[0..m.slot_len], dst[0..vocab_size]);
                 out_logits_len.* = vocab_size;
             }
+        }
+        if (pos_offset == g_cancel_on_pos.load(.acquire)) {
+            if (g_cancel_rt) |rt_c| rt_c.cancel(g_cancel_id);
         }
         return abi.Verdict.ok;
     }
@@ -3033,6 +3039,64 @@ test "quickengine: prompt_logits_dump bit-for-bit across chunk border, 0600, sym
         var loaded_rb = try qe.logits_dump.readAllAlloc(a, rb2_path, 1024 * 1024);
         defer loaded_rb.deinit(a);
         try std.testing.expectEqual(@as(u32, 3), loaded_rb.rows);
+
+        // 3d. Cancel during multi-chunk prefill (between chunk 0 and chunk 1) rolls back to wm.
+        CausalDumpModel.g_fail_on_pos.store(std.math.maxInt(u32), .release);
+        CausalDumpModel.g_cancel_rt = rt2;
+        CausalDumpModel.g_cancel_id = 134;
+        CausalDumpModel.g_cancel_on_pos.store(0, .release);
+        defer {
+            CausalDumpModel.g_cancel_on_pos.store(std.math.maxInt(u32), .release);
+            CausalDumpModel.g_cancel_rt = null;
+            CausalDumpModel.g_cancel_id = 0;
+        }
+        var sink_cancel_pf = CollectedReq{};
+        try std.testing.expect(rt2.submit(134, &req_fail, sink_cancel_pf.sink()).isOk());
+        sink_cancel_pf.waitFinished();
+        try std.testing.expectEqual(abi.Reason.cancelled, sink_cancel_pf.reason);
+        try std.testing.expectEqual(wm, try qe.logits_dump.currentSize(a, rb2_path));
+
+        // 3e. Cancel AFTER prefill completes (e.g., stop-sequence cancel during decode) KEEPS the complete prompt record.
+        CausalDumpModel.g_cancel_on_pos.store(std.math.maxInt(u32), .release);
+        const CancelAfterPrefillSink = struct {
+            rt: *runtime.EngineRuntime,
+            done: std.atomic.Value(bool) = .init(false),
+            reason: abi.Reason = .stop,
+
+            fn onEvent(raw: *anyopaque, id: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                switch (ev.kind) {
+                    .tokens => {
+                        self.rt.cancel(id);
+                        return .stop;
+                    },
+                    .finished => {
+                        self.reason = ev.reason;
+                        self.done.store(true, .release);
+                    },
+                    else => {},
+                }
+                return .go;
+            }
+        };
+        var post_sink: CancelAfterPrefillSink = .{ .rt = rt2 };
+        const req_post_cancel: abi.Request = .{
+            .prompt = abi.span(u32, prompt_11[0..6]),
+            .max_tokens = 8,
+            .sampling = .{ .temperature = 0 },
+            .logprobs = 1,
+            .prompt_logprobs = true,
+        };
+        try std.testing.expect(rt2.submit(135, &req_post_cancel, .{
+            .ctx = @ptrCast(&post_sink),
+            .event = CancelAfterPrefillSink.onEvent,
+        }).isOk());
+        while (!post_sink.done.load(.acquire)) std.atomic.spinLoopHint();
+        try std.testing.expect(post_sink.reason == .cancelled or post_sink.reason == .stop);
+
+        var loaded_kept = try qe.logits_dump.readAllAlloc(a, rb2_path, 1024 * 1024);
+        defer loaded_kept.deinit(a);
+        try std.testing.expectEqual(@as(u32, 3 + 5), loaded_kept.rows);
     }
 
     // 4. Mutant test (drops the last row of a chunk):

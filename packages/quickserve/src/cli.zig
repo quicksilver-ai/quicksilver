@@ -36,7 +36,7 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  --chat-template-variant <n> Optional named chat template variant (e.g. tool_use)
     \\  --use-generation-config     Load default sampling params from <model>/generation_config.json
     \\  --api-key <secret>          Optional Bearer API key required on /v1/* routes
-    \\  --prompt-logits-dump <path> diagnostic: writes the logits of every echoed prompt (non-streaming echo+logprobs) to disk; forces max_concurrent=1; unsupported engines refuse on first request (default: off)
+    \\  --prompt-logits-dump <path> diagnostic: writes the logits of every echoed prompt (non-streaming echo+logprobs) to disk; forces max_concurrent=1; engines without Caps.prompt_logprobs are refused at startup and last-row-only engines on first request (default: off)
     \\  -h, --help                  Show this help and exit 0
     \\
 , .{

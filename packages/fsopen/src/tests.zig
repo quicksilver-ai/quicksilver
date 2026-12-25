@@ -1645,4 +1645,14 @@ test "fsopen: appendChunks creates 0600 regular file, appends across truncation,
     try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.openOutputEmptyOrCreate(a, fsopen.CWD, link_path, 0o600, policy));
     try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOutput(a, fsopen.CWD, link_path, policy));
     try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.truncateRegular(a, fsopen.CWD, link_path, 0, policy));
+
+    // Directory (non-regular) refused across openOutputEmptyOrCreate, statOutput, and truncateRegular.
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.openOutputEmptyOrCreate(a, fsopen.CWD, sub_path, 0o600, policy));
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.statOutput(a, fsopen.CWD, sub_path, policy));
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.truncateRegular(a, fsopen.CWD, sub_path, 0, policy));
+
+    // truncateRegular clamps to min(current_size, length) and never zero-extends an already-shorter file.
+    try fsopen.truncateRegular(a, fsopen.CWD, dump_path, 128, policy);
+    const st_clamped = try fsopen.statOutput(a, fsopen.CWD, dump_path, policy);
+    try std.testing.expectEqual(@as(u64, 1), st_clamped.size);
 }
