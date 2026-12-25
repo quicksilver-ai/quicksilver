@@ -863,5 +863,82 @@ else
     note_fail "update-builds-bin-target-setup" "initial built install of upd-built-pkg v1 failed (log: $(tr '\n' ' ' <"$work/out.log"))"
 fi
 
+# 25. #1624 (row 8): `qpk lock -g` must only write quickpack.lock and NEVER publish an
+#     unbuilt generation or overwrite the live built `.quickpack/` tree (nor flip build_mode to no-build).
+lock_home="$work/lock-nopub-home"
+lock_qh="$work/lock-nopub-qh"
+lock_bin="$work/lock-nopub-dir"
+mkdir -p "$lock_home" "$lock_qh" "$lock_bin"
+printf 'v1\n' >"$upd_built_pkg/version.txt"
+sed -i.bak 's/version: 0.2.0/version: 0.1.0/' "$upd_built_pkg/quickpack.yaml" && rm -f "$upd_built_pkg/quickpack.yaml.bak"
+if (cd "$empty_cwd" && HOME="$lock_home" QUICKPACK_HOME="$lock_qh" QPK_INSTALL_DIR="$lock_bin" \
+    "$qpk" add "path:$upd_built_pkg" >"$work/out.log" 2>&1) \
+    && (cd "$empty_cwd" && HOME="$lock_home" QUICKPACK_HOME="$lock_qh" QPK_INSTALL_DIR="$lock_bin" \
+        "$qpk" approve -g upd-built-pkg >"$work/out.log" 2>&1) \
+    && (cd "$empty_cwd" && HOME="$lock_home" QUICKPACK_HOME="$lock_qh" QPK_INSTALL_DIR="$lock_bin" \
+        "$qpk" install -g --allow-builds >"$work/out.log" 2>&1) \
+    && [ "$("$lock_bin/demo-cli")" = "built-v1" ]; then
+    if (cd "$empty_cwd" && HOME="$lock_home" QUICKPACK_HOME="$lock_qh" QPK_INSTALL_DIR="$lock_bin" \
+        "$qpk" lock -g >"$work/out.log" 2>&1) \
+        && [ -x "$lock_qh/global/.quickpack/libs/upd-built-pkg/built/demo-cli" ] \
+        && [ "$("$lock_bin/demo-cli")" = "built-v1" ] \
+        && ! grep -q 'build_mode: no-build' "$lock_qh/global/quickpack.lock"; then
+        note_pass
+    else
+        note_fail "lock-does-not-publish" "qpk lock -g published an unbuilt generation or flipped lock build_mode to no-build (demo-cli exists=$(test -e "$lock_qh/global/.quickpack/libs/upd-built-pkg/built/demo-cli" && echo yes || echo no), lock_no_build=$(grep -c 'build_mode: no-build' "$lock_qh/global/quickpack.lock" || true))"
+    fi
+else
+    note_fail "lock-does-not-publish-setup" "initial built install for row-8 test failed (log: $(tr '\n' ' ' <"$work/out.log"))"
+fi
+
+# 26. #1624 (unfiltered update -> install --frozen): an unfiltered `qpk update` must NOT
+#     rewrite a built lock section to `build_mode: no-build`, so a subsequent cold
+#     `qpk install --frozen` still builds (or materializes built outputs).
+proj_pkg="$work/proj-built-lib"
+mkdir -p "$proj_pkg"
+cat >"$proj_pkg/quickpack.yaml" <<'EOF'
+package:
+  name: proj-built-lib
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+entrypoints:
+  default:
+    library: built/artifact.txt
+    symbol: demo_entry
+    build: mkdir -p built && printf 'built-ok\n' > built/artifact.txt
+EOF
+cat >"$proj_pkg/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+proj_dir="$work/proj-frozen-after-update"
+proj_home="$work/proj-frozen-home"
+proj_qh="$work/proj-frozen-qh"
+mkdir -p "$proj_dir" "$proj_home" "$proj_qh"
+cat >"$proj_dir/quickpack.yaml" <<EOF
+package:
+  name: consumer-proj
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  proj-built-lib:
+    source: path
+    path: $proj_pkg
+EOF
+if (cd "$proj_dir" && HOME="$proj_home" QUICKPACK_HOME="$proj_qh" "$qpk" approve proj-built-lib >"$work/out.log" 2>&1) \
+    && (cd "$proj_dir" && HOME="$proj_home" QUICKPACK_HOME="$proj_qh" "$qpk" install --allow-builds >"$work/out.log" 2>&1) \
+    && [ -f "$proj_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ]; then
+    if (cd "$proj_dir" && HOME="$proj_home" QUICKPACK_HOME="$proj_qh" "$qpk" update >"$work/out.log" 2>&1) \
+        && rm -rf "$proj_dir/.quickpack" \
+        && (cd "$proj_dir" && HOME="$proj_home" QUICKPACK_HOME="$proj_qh" "$qpk" install --frozen >"$work/out.log" 2>&1) \
+        && [ -f "$proj_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ]; then
+        note_pass
+    else
+        note_fail "frozen-after-unfiltered-update" "unfiltered qpk update flipped section to no-build or left frozen install unbuilt (artifact=$(test -f "$proj_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" && echo yes || echo no), lock_no_build=$(grep -c 'build_mode: no-build' "$proj_dir/quickpack.lock" || true))"
+    fi
+else
+    note_fail "frozen-after-unfiltered-update-setup" "initial project built install failed (log: $(tr '\n' ' ' <"$work/out.log"))"
+fi
+
 echo "test-qpk-bin-and-user-install: $pass_count passed, $fail_count failed"
 [ "$fail_count" -eq 0 ]
