@@ -13604,7 +13604,6 @@ fn runSliceUpdateHostF64(
     comptime op: stock_indexing.ScatterOp,
     s: mlx_stream,
 ) c_int {
-    if (!isCpuStream(s)) return failErr("[slice_update] float64 is not supported on the GPU");
     const src = logicalBoxFromArr(op_name, src_arr) orelse return failDeviceBox(op_name, src_arr);
     const upd_raw = logicalBoxFromArr(op_name, update_arr) orelse return failDeviceBox(op_name, update_arr);
     if (src.isEmpty() or upd_raw.isEmpty()) return failOp(op_name, "empty array", &.{ src_arr, update_arr });
@@ -13626,6 +13625,32 @@ fn runSliceUpdateHostF64(
     if (!canBroadcastShape(upd_raw.meta().shapeSlice(), slice_dims[0..nd])) {
         return failErr("cannot broadcast update into slice shape");
     }
+    // Stock `ops.cpp:907-913` / `986-1001`: `astype` and `broadcast_to` run before `SliceUpdate`.
+    // When `!has_neg_strides && upd_shape == src.shape()`, `slice_update` returns `upd` without
+    // constructing a `SliceUpdate` primitive (so same-dtype, same-shape f64 succeeds even on GPU),
+    // while `astype` / `broadcast_to` refuse GPU when a cast or broadcast is needed, and
+    // `slice_update_{add,max,min,prod}` delegate to the binary op (which refuses GPU for float64).
+    if (plan.full_overwrite) {
+        var upd_cast = mlx_array_new();
+        defer _ = mlx_array_free(upd_cast);
+        if (mlx_astype(&upd_cast, update_arr, .float64, s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
+        var dst_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
+        for (0..nd) |d| dst_shape[d] = @intCast(slice_dims[d]);
+        var upd_bcast = mlx_array_new();
+        defer _ = mlx_array_free(upd_bcast);
+        if (mlx_broadcast_to(&upd_bcast, upd_cast, if (nd > 0) &dst_shape else null, nd, s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
+        if (op == .none) {
+            return mlx_array_set(res, upd_bcast);
+        }
+        return switch (op) {
+            .sum => mlx_add(res, src_arr, upd_bcast, s),
+            .max => mlx_maximum(res, src_arr, upd_bcast, s),
+            .min => mlx_minimum(res, src_arr, upd_bcast, s),
+            .prod => mlx_multiply(res, src_arr, upd_bcast, s),
+            .none => comptime unreachable,
+        };
+    }
+    if (!isCpuStream(s)) return failErr("[slice_update] float64 is not supported on the GPU");
     if (total_elems == 0) {
         if (compile_trace.shape_only != null) {
             const out_so = shapeOnlyContigLogicalBox(src.meta().shapeSlice(), .float64) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
@@ -13635,24 +13660,6 @@ fn runSliceUpdateHostF64(
         const out_empty = copyHostF64Contiguous(src) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
         assignLogicalResult(res, out_empty);
         return 0;
-    }
-    if (plan.full_overwrite) {
-        var upd_cast = mlx_array_new();
-        defer _ = mlx_array_free(upd_cast);
-        if (mlx_astype(&upd_cast, update_arr, .float64, s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
-        if (op == .none) {
-            var dst_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
-            for (0..nd) |d| dst_shape[d] = @intCast(slice_dims[d]);
-            if (mlx_broadcast_to(res, upd_cast, &dst_shape, nd, s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
-            return 0;
-        }
-        return switch (op) {
-            .sum => mlx_add(res, src_arr, upd_cast, s),
-            .max => mlx_maximum(res, src_arr, upd_cast, s),
-            .min => mlx_minimum(res, src_arr, upd_cast, s),
-            .prod => mlx_multiply(res, src_arr, upd_cast, s),
-            .none => comptime unreachable,
-        };
     }
 
     if (compile_trace.shape_only != null) {
@@ -14190,7 +14197,6 @@ fn runSliceUpdateComplex64(
     const src = logicalBoxFromArrPub(src_arr) orelse return failDeviceBox("mlx_slice_update", src_arr);
     const upd_raw = logicalBoxFromArrPub(update_arr) orelse return failDeviceBox("mlx_slice_update", update_arr);
     if (src.isEmpty() or upd_raw.isEmpty()) return failOp("mlx_slice_update", "empty array", &.{ src_arr, update_arr });
-    if (upd_raw.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[slice_update] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     const slice_plan = normalizeSliceUpdate(src.meta().shapeSlice(), start, start_num, stop, stop_num, strides, strides_num) catch |err| return switch (err) {
         error.InvalidArg => failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr }),
@@ -14302,7 +14308,6 @@ fn runSliceUpdateOpComplex64(
     const src = logicalBoxFromArrPub(src_arr) orelse return failDeviceBox(op_name, src_arr);
     const upd_raw = logicalBoxFromArrPub(update_arr) orelse return failDeviceBox(op_name, update_arr);
     if (src.isEmpty() or upd_raw.isEmpty()) return failOp(op_name, "empty array", &.{ src_arr, update_arr });
-    if (upd_raw.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[" ++ op_name ++ "] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     const slice_plan = normalizeSliceUpdate(src.meta().shapeSlice(), start, start_num, stop, stop_num, strides, strides_num) catch |err| return switch (err) {
         error.InvalidArg => failOp(op_name, "invalid argument", &.{ src_arr, update_arr }),
@@ -14543,7 +14548,6 @@ fn runSliceUpdateDynamicComplex64(
     const upd_raw = logicalBoxFromArrPub(update_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", update_arr);
     const st_raw = deviceBoxFromArr("slice_update_dynamic", start_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", start_arr);
     if (src.isEmpty() or upd_raw.isEmpty() or st_raw.storage == .empty) return failErr("the array handle is empty");
-    if (upd_raw.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[slice_update] float64 is not supported on the GPU");
 
     const nd: usize = src.meta().ndim;
     const axes_slice: []const c_int = if (axes_num == 0) &.{} else (axes orelse return failErr("axes pointer is null"))[0..axes_num];
@@ -14554,6 +14558,7 @@ fn runSliceUpdateDynamicComplex64(
         const sd = upd_raw.meta().shape[i - lead];
         if (sd != up_shape[i] and sd != 1) return failErr("[slice_update] cannot broadcast update to slice shape");
     }
+    if (upd_raw.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[astype] float64 is not supported on the GPU");
     if (src.meta().elemCount() == 0) {
         const out_empty = (if (isCpuStream(s)) allocHostComplex64Box(src.meta().shapeSlice()) else allocGpuComplex64Box(src.meta().shapeSlice(), false)) catch |e| return failOpErr("mlx_slice_update_dynamic", e, &.{ src_arr, update_arr, start_arr });
         assignLogicalResult(res, out_empty);
@@ -14791,7 +14796,6 @@ fn runSliceUpdateDynamicHostF64(
     axes_num: usize,
     s: mlx_stream,
 ) c_int {
-    if (!isCpuStream(s)) return failErr("[slice_update] float64 is not supported on the GPU");
     const src = logicalBoxFromArr("mlx_slice_update_dynamic", src_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", src_arr);
     const upd_raw = logicalBoxFromArr("mlx_slice_update_dynamic", update_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", update_arr);
     const st_raw = deviceBoxFromArr("slice_update_dynamic", start_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", start_arr);
@@ -14819,6 +14823,7 @@ fn runSliceUpdateDynamicHostF64(
         const sd = upd_raw.meta().shape[i - lead];
         if (sd != up_shape[i] and sd != 1) return failErr("[slice_update] cannot broadcast update to slice shape");
     }
+    if (!isCpuStream(s)) return failErr("[slice_update] float64 is not supported on the GPU");
 
     if (compile_trace.shape_only != null) {
         const out_so = shapeOnlyContigLogicalBox(src.meta().shapeSlice(), .float64) catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
