@@ -67,12 +67,7 @@ test "nax_bf16: composable NaxBf16MatmulCore NT and NN parity vs qs_bf16_gemm_na
     try std.testing.expectEqual(@as(u32, 32), pso_fus_nn.simd_width);
     try std.testing.expect(pso_fus_nn.max_tg_threads >= 128);
 
-    const ProdGemmParams = extern struct {
-        M: u32,
-        N: u32,
-        K: u32,
-        swizzle_log: u32,
-    };
+    const ProdGemmParams = qs.ops.QsGemmParams;
 
     const Shape = struct { m: u32, n: u32, k: u32 };
     const shapes = [_]Shape{
@@ -317,12 +312,7 @@ test "nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 refer
         try std.testing.expect(pso.max_tg_threads >= 128);
     }
 
-    const ProdGemmParams = extern struct {
-        M: u32,
-        N: u32,
-        K: u32,
-        swizzle_log: u32,
-    };
+    const ProdGemmParams = qs.ops.QsGemmParams;
 
     const Shape = struct { m: u32, n: u32, k: u32 };
     const shapes = [_]Shape{

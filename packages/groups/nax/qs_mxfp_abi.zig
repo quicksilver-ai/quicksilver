@@ -16,6 +16,8 @@ pub const QsMxfpDtype = enum(u32) {
 };
 
 pub const QsMxfpQmvParams = extern struct {
+    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+
     B: u32,
     M: u32,
     N: u32,
@@ -31,6 +33,8 @@ pub const QsMxfpQmvParams = extern struct {
 };
 
 pub const QsMxfpQmmNaxParams = extern struct {
+    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+
     B: u32,
     M: u32,
     N: u32,
@@ -42,6 +46,8 @@ pub const QsMxfpQmmNaxParams = extern struct {
 };
 
 pub const QsMxfpGatherQmmParams = extern struct {
+    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+
     M_batch: u32,
     R: u32,
     N: u32,
@@ -57,6 +63,8 @@ pub const QsMxfpGatherQmmParams = extern struct {
 };
 
 pub const QsGemmNtWidenParams = extern struct {
+    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+
     M: u32,
     N: u32,
     K: u32,

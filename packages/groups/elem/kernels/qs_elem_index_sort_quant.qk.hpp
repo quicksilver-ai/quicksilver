@@ -2,6 +2,7 @@
 // quickgroup-elem Slice 4: Take, Put, ScatterAdd, Sort, Affine Quant/Dequant, PRNG, GatherMM/QMM Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
 #include "qs_kernel.h"
+#include "qs_elem_abi.h"
 #include <metal_stdlib>
 #include <metal_math>
 
@@ -27,14 +28,7 @@ inline uint qs_read_idx(const device uint* idx_buf, uint pos, uint axis_len, uin
     }
 }
 
-struct QsAlongAxisParams {
-    uint outer;
-    uint src_axis;
-    uint idx_axis;
-    uint inner;
-    uint idx_is_u32;
-    uint val_is_scalar;
-};
+// Dead `QsAlongAxisParams` removed (#519 KA-3); `QsGatherMmParams` is generated from `packages/groups/elem/qs_elem_abi.zig`.
 
 // ---------------------------------------------------------------------------
 // 9. Affine Bitstream Unpack & Scalar Dequant live in `qs_kernel.h`
@@ -44,20 +38,7 @@ struct QsAlongAxisParams {
 // ---------------------------------------------------------------------------
 // 14. Deterministic Gather MM & Gather QMM (MoE reference / fallback paths)
 // ---------------------------------------------------------------------------
-struct QsGatherMmParams {
-    uint M; // total output batch rows
-    uint N;
-    uint K;
-    uint E;
-    uint lhs_rows; // number of rows in x
-    uint has_lhs_idx; // 0 cyclic, 1 explicit indices, 2 repeat each token for its routes
-    uint has_rhs_idx;
-    uint transpose_w;
-    uint group_size;
-    uint bits;
-    uint lhs_is_u32;
-    uint rhs_is_u32;
-};
+// `QsGatherMmParams` is generated from `packages/groups/elem/qs_elem_abi.zig` (`qs_elem_abi.h`).
 
 kernel void qs_gather_mm_bf16(
     const device bfloat16_t* x  [[buffer(0)]],

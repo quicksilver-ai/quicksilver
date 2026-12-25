@@ -1279,6 +1279,28 @@ fn addOpContractNegChecks(
             \\
             ,
         },
+        .{
+            .name = "kernel_abi_bad_padding",
+            .with_core = true,
+            .expected = "ImplicitPadding",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\const BadPad = extern struct { a: u32, b: u64 };
+            \\comptime { _ = qs.kernel_abi.mslStruct(BadPad); }
+            \\
+            ,
+        },
+        .{
+            .name = "kernel_abi_bad_field_type",
+            .with_core = true,
+            .expected = "UnsupportedFieldType",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\const BadField = extern struct { a: u32, flag: bool };
+            \\comptime { _ = qs.kernel_abi.mslStruct(BadField); }
+            \\
+            ,
+        },
     };
 
     for (cases) |tc| {

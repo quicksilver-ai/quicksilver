@@ -20,55 +20,13 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const kg_nax = @import("quickgroup_nax");
 const mlx_sdpa_stock = @import("mlx_sdpa_stock.zig");
 
 pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_sdpa).source;
 
-const QsMlxAttnParams = extern struct {
-    B: i32,
-    H: i32,
-    D: i32,
-
-    qL: i32,
-    kL: i32,
-
-    gqa_factor: i32,
-    scale: f32,
-
-    NQ: i32,
-    NK: i32,
-
-    NQ_aligned: i32,
-    NK_aligned: i32,
-
-    qL_rem: i32,
-    kL_rem: i32,
-    qL_off: i32,
-
-    align_Q: u32,
-    align_K: u32,
-    do_causal: u32,
-    split_blocks: i32,
-
-    Q_strides: [3]i64,
-    K_strides: [3]i64,
-    V_strides: [3]i64,
-    O_strides: [3]i64,
-};
-
-const QsMlxSplitReduceParams = extern struct {
-    blocks: i32,
-    _pad: i32 = 0,
-    out_strides: [3]i64,
-};
-
-comptime {
-    std.debug.assert(@sizeOf(QsMlxAttnParams) == 168);
-    std.debug.assert(@offsetOf(QsMlxAttnParams, "Q_strides") == 72);
-    std.debug.assert(@offsetOf(QsMlxAttnParams, "O_strides") == 144);
-    std.debug.assert(@sizeOf(QsMlxSplitReduceParams) == 32);
-    std.debug.assert(@offsetOf(QsMlxSplitReduceParams, "out_strides") == 8);
-}
+pub const QsMlxAttnParams = kg_nax.sdpa_abi.QsMlxAttnParams;
+pub const QsMlxSplitReduceParams = kg_nax.sdpa_abi.QsMlxSplitReduceParams;
 
 const ceilDiv = types.ceilDiv;
 

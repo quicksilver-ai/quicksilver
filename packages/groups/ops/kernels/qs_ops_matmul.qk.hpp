@@ -2,6 +2,7 @@
 // Single-owner deterministic BF16 / Q4-G64 / Q2-G64 GEMM & GEMV kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
 #include "qs_kernel.h"
+#include "qs_ops_abi.h"
 #include <metal_stdlib>
 #include <metal_math>
 #include <metal_simdgroup>
@@ -17,13 +18,6 @@ typedef half float16_t;
 //    `qs_bf16_gemm_nn`, `qs_bf16_gemm_nn_bm8`)
 //    Row-invariant across M = 1..15: `bm8` kernels match `M=1` 0-ULP bit-for-bit.
 // ---------------------------------------------------------------------------
-struct QsGemmParams {
-    uint M;
-    uint N;
-    uint K;
-    uint _pad;
-};
-
 inline float qs_bf16_nt_acc8(
     const device bfloat16_t* x_row,
     uint k,
@@ -246,7 +240,7 @@ kernel void qs_bf16_gemm_nt_small_n_bm8(
         if (k_init < p.K) {
             uint4 wu = *(const device uint4*)(w_row + k_init);
             #pragma clang loop unroll_count(2)
-            for (uint k = k_init; k < p.K; k += 256u) {
+            for (uint k = k_init; k < p.K; k += QS_OPS_TG_WIDTH) {
                 const float4 w0 = float4(as_type<vec<bfloat16_t, 4>>(wu.xy));
                 const float4 w1 = float4(as_type<vec<bfloat16_t, 4>>(wu.zw));
                 if (k + 256u < p.K) {
@@ -282,7 +276,7 @@ kernel void qs_bf16_gemm_nt_small_n_bm8(
         if (k_init < p.K) {
             uint4 wu = *(const device uint4*)(w_row + k_init);
             #pragma clang loop unroll_count(2)
-            for (uint k = k_init; k < p.K; k += 256u) {
+            for (uint k = k_init; k < p.K; k += QS_OPS_TG_WIDTH) {
                 const float4 w0 = float4(as_type<vec<bfloat16_t, 4>>(wu.xy));
                 const float4 w1 = float4(as_type<vec<bfloat16_t, 4>>(wu.zw));
                 if (k + 256u < p.K) {
@@ -314,7 +308,7 @@ kernel void qs_bf16_gemm_nt_small_n_bm8(
     if (x_al16 && w_al16) {
         if (k_init < p.K) {
             uint4 wu = *(const device uint4*)(w_row + k_init);
-            for (uint k = k_init; k < p.K; k += 256u) {
+            for (uint k = k_init; k < p.K; k += QS_OPS_TG_WIDTH) {
                 const float4 w0 = float4(as_type<vec<bfloat16_t, 4>>(wu.xy));
                 const float4 w1 = float4(as_type<vec<bfloat16_t, 4>>(wu.zw));
                 if (k + 256u < p.K) {
@@ -332,7 +326,7 @@ kernel void qs_bf16_gemm_nt_small_n_bm8(
             }
         }
     } else {
-        for (uint k = k_init; k < p.K; k += 256u) {
+        for (uint k = k_init; k < p.K; k += QS_OPS_TG_WIDTH) {
             const float4 w0 = float4(float(w_row[k + 0u]), float(w_row[k + 1u]), float(w_row[k + 2u]), float(w_row[k + 3u]));
             const float4 w1 = float4(float(w_row[k + 4u]), float(w_row[k + 5u]), float(w_row[k + 6u]), float(w_row[k + 7u]));
             const device bfloat16_t* xk = x_base + size_t(k);
@@ -666,7 +660,7 @@ kernel void qs_bf16_gemv_n1(
             acc += (dp.x + dp.y) + (dp.z + dp.w);
         }
     } else {
-        for (uint k = tid; k < p.K; k += 256u) {
+        for (uint k = tid; k < p.K; k += QS_OPS_TG_WIDTH) {
             acc = metal::fma(float(x_row[k]), float(w[k]), acc);
         }
     }

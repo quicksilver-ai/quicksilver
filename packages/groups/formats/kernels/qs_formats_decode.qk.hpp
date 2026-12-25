@@ -9,6 +9,7 @@
 //   - GGUF Q8_0    -> BF16 (8 threads/32-weight block, 4 weights/thread, packed BF16 stores)
 //   - GGUF Q4_K    -> BF16 (1 warp/256-weight super-block, 8 weights/thread, aligned 32-bit header loads)
 #include "qs_kernel.h"
+#include "qs_formats_abi.h"
 
 #if defined(__METAL_VERSION__)
 #define QS_FMT_GRID1_ATTRS , uint qs_fmt_gid1 [[thread_position_in_grid]]
@@ -26,20 +27,7 @@
 #define QS_FMT_LANE1_IDX() (QS_LANE_ID())
 #endif
 
-// Minimal ABI parameter blocks (zero dead fields).
-struct QsFp8E5M2DecodeParams {
-    qs_u32 num_elems;
-    qs_u32 group_size;
-};
-QS_STATIC_ASSERT(sizeof(QsFp8E5M2DecodeParams) == 8, "QsFp8E5M2DecodeParams size");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsFp8E5M2DecodeParams, num_elems) == 0, "QsFp8E5M2DecodeParams.num_elems offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsFp8E5M2DecodeParams, group_size) == 4, "QsFp8E5M2DecodeParams.group_size offset");
-
-struct QsGgufDecodeParams {
-    qs_u32 num_elems;
-};
-QS_STATIC_ASSERT(sizeof(QsGgufDecodeParams) == 4, "QsGgufDecodeParams size");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGgufDecodeParams, num_elems) == 0, "QsGgufDecodeParams.num_elems offset");
+// Minimal ABI parameter blocks are generated from `packages/groups/formats/qs_formats_abi.zig` (`qs_formats_abi.h`).
 
 QS_FUNC QS_FORCEINLINE qs_u32 qs_fmt_pack_bf16x2(qs_bf16 lo, qs_bf16 hi) {
     return ((qs_u32)lo.bits) | (((qs_u32)hi.bits) << 16u);

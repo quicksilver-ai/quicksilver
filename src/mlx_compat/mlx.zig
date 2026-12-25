@@ -10104,9 +10104,9 @@ fn dispatchFusedChain(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchResult
         .swiglu_oai => blk: {
             const in1 = ext_inputs[m.in1.?];
             break :blk runStockBinaryDirectWithParams("mlx_compile_binary", &out_arr, in0, in1, m.dtype, .fused_swiglu_oai, .{
-                .p0 = m.scalar0_bits,
-                .p1 = m.scalar1_bits,
-                .p2 = m.scalar2_bits,
+                .alpha_bits = m.scalar0_bits,
+                .limit_bits = m.scalar1_bits,
+                .neg_limit_bits = m.scalar2_bits,
             });
         },
         .gdn_g, .gdn_g_beta => unreachable,
@@ -12262,36 +12262,6 @@ fn loadNpyFrom(res: *mlx_array, source: LoadSource, s: mlx_stream) c_int {
     };
     return replaceArray(res, arr);
 }
-
-// ── Internal Metal Param Structs (exact 8-byte alignment matching `qs_elem_ops.metal`) ─
-
-const QsAlongAxisParams = extern struct {
-    outer: u32,
-    src_axis: u32,
-    idx_axis: u32,
-    inner: u32,
-    idx_is_u32: u32,
-    val_is_scalar: u32,
-};
-
-const QsRopeParams = extern struct {
-    B: u32,
-    H: u32,
-    S: u32,
-    D: u32,
-    dims: u32,
-    traditional: u32,
-    has_freqs: u32,
-    is_dynamic: u32,
-    offset: i32,
-    base: f32,
-    scale: f32,
-    offset_stride_b: u32 = 0,
-    sb: i64,
-    sh: i64,
-    ss: i64,
-    sd: i64,
-};
 
 // ── Internal Tensor Utilities (Contiguous Copy, Cast, Broadcast, Axis) ───────
 

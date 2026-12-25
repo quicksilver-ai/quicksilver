@@ -11,6 +11,8 @@
         "kernel_abi.zig",
         "math_mode_args.zig",
         "math-mode-args.tsv",
+        "qs_smoke_abi.zig",
+        "shared_abi.zig",
         "smoke_msl.zig",
         "include",
         "src",

@@ -6,6 +6,8 @@ const std = @import("std");
 
 pub const backends_tsv = @import("backends_tsv.zig");
 pub const kernel_abi = @import("kernel_abi.zig");
+pub const shared_abi = @import("shared_abi.zig");
+pub const smoke_abi = @import("qs_smoke_abi.zig");
 
 pub const QS_KERNEL_HEADER: []const u8 = @embedFile("include/qs_kernel.h");
 pub const QS_ROPE_MATH_HEADER: []const u8 = @embedFile("include/qs_rope_math.h");
@@ -138,11 +140,29 @@ pub fn assembleStaticMslWithPrelude(
     return assembleStaticUnit(QS_KERNEL_HEADER_PATH, header_src ++ "\n" ++ prelude_src, kernel_src).source;
 }
 
-/// Runtime wrapper over `splitPortableMsl` for dynamically loaded `.qk.hpp` sources.
-pub fn assemblePortableMsl(
+/// Compile-time insert `prelude_src` immediately after the first occurrence of `marker` in `src`.
+/// Fails at comptime if `marker` is absent.
+pub fn insertAfterMarker(
+    comptime src: []const u8,
+    comptime marker: []const u8,
+    comptime prelude_src: []const u8,
+) []const u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        const idx = std.mem.indexOf(u8, src, marker) orelse
+            @compileError("insertAfterMarker: marker not found: " ++ marker);
+        const end = idx + marker.len;
+        break :blk src[0..end] ++ "\n" ++ prelude_src ++ "\n" ++ src[end..];
+    };
+}
+
+/// Runtime wrapper over `splitPortableMsl` for dynamically loaded `.qk.hpp` sources,
+/// optionally splicing additional group-local headers alongside `DEFAULT_SHARED_HEADERS`.
+pub fn assemblePortableMslWithHeaders(
     allocator: std.mem.Allocator,
     header_src: []const u8,
     kernel_src: []const u8,
+    extra_headers: []const InlineHeader,
 ) error{OutOfMemory}![]u8 {
     const parts = splitPortableMsl(kernel_src);
     var current = try std.fmt.allocPrint(allocator, "{s}{s}\n{s}", .{
@@ -162,7 +182,27 @@ pub fn assemblePortableMsl(
         allocator.free(current);
         current = next;
     }
+    for (extra_headers) |hdr| {
+        if (std.mem.indexOf(u8, current, hdr.marker) == null) continue;
+        const hdr_parts = splitOnMarker(current, hdr.marker);
+        const next = try std.fmt.allocPrint(allocator, "{s}{s}\n{s}", .{
+            hdr_parts.prefix,
+            hdr.source,
+            hdr_parts.suffix,
+        });
+        allocator.free(current);
+        current = next;
+    }
     return current;
+}
+
+/// Runtime wrapper over `splitPortableMsl` for dynamically loaded `.qk.hpp` sources.
+pub fn assemblePortableMsl(
+    allocator: std.mem.Allocator,
+    header_src: []const u8,
+    kernel_src: []const u8,
+) error{OutOfMemory}![]u8 {
+    return assemblePortableMslWithHeaders(allocator, header_src, kernel_src, &.{});
 }
 
 pub const PortableUnit = struct {

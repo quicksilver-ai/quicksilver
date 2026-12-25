@@ -495,11 +495,34 @@ run_nvrtc_check() {
     local ktag="$2"
     local kmm="$3"
     local out_ptx="${TMP_DIR}/${ktag}_${kmm}_nvrtc_sm86.ptx"
-    qs_run_python_block python3 - "$NVRTC_LIB" "$INC_DIR/qs_kernel.h" "$ksrc" "$out_ptx" "$kmm" "$MATH_MODE_ARGS_TSV" <<'PY'
-import ctypes, sys
-lib_path, hdr_path, src_path, out_path, mode, args_tsv = sys.argv[1:7]
-hdr = open(hdr_path, "r", encoding="utf-8").read()
-src = open(src_path, "r", encoding="utf-8").read().replace('#include "qs_kernel.h"', hdr)
+    qs_run_python_block python3 - "$NVRTC_LIB" "$INC_DIR" "$FUSION_HDR_INC_DIR" "$ksrc" "$out_ptx" "$kmm" "$MATH_MODE_ARGS_TSV" <<'PY'
+import ctypes, os, re, sys
+lib_path, inc_dir, fusion_dir, src_path, out_path, mode, args_tsv = sys.argv[1:8]
+inc_re = re.compile(r'^\s*#\s*include\s+"([^"]+)"\s*$')
+def expand(path, depth=0):
+    if depth > 16:
+        raise SystemExit(f"include nesting too deep at {path}")
+    cur_dir = os.path.dirname(os.path.abspath(path))
+    out = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            m = inc_re.match(line)
+            if m:
+                rel = m.group(1)
+                found = None
+                for base in (cur_dir, inc_dir, fusion_dir):
+                    cand = os.path.join(base, rel)
+                    if os.path.isfile(cand):
+                        found = cand
+                        break
+                if found is None:
+                    raise SystemExit(f'missing #include "{rel}" from {path}')
+                out.append(expand(found, depth + 1))
+                out.append("\n")
+            else:
+                out.append(line)
+    return "".join(out)
+src = expand(src_path)
 nvrtc_flags = None
 for raw_line in open(args_tsv, "r", encoding="utf-8"):
     line = raw_line.strip()
@@ -1581,8 +1604,8 @@ EOF
     REPRO_DIR_A="${TMP_DIR}/repro_a"
     REPRO_DIR_B="${TMP_DIR}/repro_b"
     mkdir -p "$REPRO_DIR_A" "$REPRO_DIR_B"
-    cp "${INC_DIR}/qs_kernel.h" "${INC_DIR}/qs_smoke_kernel.qk.hpp" "$REPRO_DIR_A/"
-    cp "${INC_DIR}/qs_kernel.h" "${INC_DIR}/qs_smoke_kernel.qk.hpp" "$REPRO_DIR_B/"
+    cp "${INC_DIR}/qs_kernel.h" "${INC_DIR}/qs_smoke_abi.h" "${INC_DIR}/qs_smoke_kernel.qk.hpp" "$REPRO_DIR_A/"
+    cp "${INC_DIR}/qs_kernel.h" "${INC_DIR}/qs_smoke_abi.h" "${INC_DIR}/qs_smoke_kernel.qk.hpp" "$REPRO_DIR_B/"
     "$CLANG_BIN" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
         -cuid=0000000000000000 \

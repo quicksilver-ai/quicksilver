@@ -2,6 +2,7 @@
 // Single-owner foundation copy/embed/slice/concat2/fill/cast/tile kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
 #include "qs_kernel.h"
+#include "qs_ops_abi.h"
 #include <metal_stdlib>
 #include <metal_math>
 
@@ -13,12 +14,7 @@ typedef half float16_t;
 // ---------------------------------------------------------------------------
 // 1. Embedding Lookup (`qs_embed_take_bf16`) & Fused Tile (`qs_embed_take_tile_bf16`)
 // ---------------------------------------------------------------------------
-struct QsEmbedParams {
-    uint M;
-    uint H;
-    uint V;
-    uint tile_copies; // 1 for plain take, hc_count (4) for fused Seg-0 take+tile
-};
+// `QsEmbedParams` is generated from `packages/groups/ops/qs_ops_abi.zig` (`qs_ops_abi.h`).
 
 kernel void qs_embed_take_bf16(
     const device bfloat16_t* table [[buffer(0)]],
@@ -78,12 +74,7 @@ kernel void qs_embed_take_f32(
 // Vectorized axis-0 row gather for contiguous BF16 tables when inner row bytes is a multiple
 // of 32 bytes (16 BF16s = 2 x 128-bit uint4 loads/stores per thread). Covers embedding lookup
 // (D=2048 -> 128 threads/row) and multi-dim PLE gathers ([V, L, D]) for int32/uint32 indices.
-struct QsTakeAxisVec16Params {
-    uint M;          // number of indices
-    uint inner_v16;  // inner_elems / 16 (each unit = 16 bf16 = 32 bytes)
-    uint V;          // table.shape[0]
-    uint idx_is_u32; // 0 = int32 (negative indices wrap), 1 = uint32
-};
+// `QsTakeAxisVec16Params` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 kernel void qs_take_axis_vec16_bf16(
     const device bfloat16_t* table      [[buffer(0)]],
@@ -131,14 +122,7 @@ kernel void qs_take_axis_vec16_bf16(
 // 5. Strided 3D Slice Copy (`qs_strided_slice_copy_bf16`)
 //    Extracts `[B, q_start : q_start + E_d, H]` -> contiguous `[B * E_d, H]`.
 // ---------------------------------------------------------------------------
-struct QsSliceCopyParams {
-    uint B;
-    uint Q;
-    uint q_start;
-    uint E_d;
-    uint H;
-    uint _pad;
-};
+// `QsSliceCopyParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 kernel void qs_strided_slice_copy_bf16(
     const device bfloat16_t* src   [[buffer(0)]],
@@ -172,12 +156,7 @@ kernel void qs_strided_slice_copy_bf16(
 //    Logical shape: A = [outer, a_dim, inner], B = [outer, b_dim, inner]
 //    Output:        O = [outer, a_dim + b_dim, inner]
 // ---------------------------------------------------------------------------
-struct QsConcatParams {
-    uint outer;
-    uint a_dim;
-    uint b_dim;
-    uint inner;
-};
+// `QsConcatParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 kernel void qs_concat2_u8(
     const device uchar* a      [[buffer(0)]],
@@ -220,12 +199,7 @@ kernel void qs_concat2_vec16(
     }
 }
 
-struct QsElemParams {
-    uint count;
-    uint op;     // 0=add, 1=mul, 2=silu_mul
-    float val_f;
-    uint val_u;
-};
+// `QsElemParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 kernel void qs_fill_bf16(
     device bfloat16_t* out   [[buffer(0)]],
@@ -353,12 +327,7 @@ kernel void qs_cast_f32_to_bf16(
     dst[tid] = qs_f32_to_nbf16(src[tid]);
 }
 
-struct QsTileParams {
-    uint outer;
-    uint inner;
-    uint reps;
-    uint _pad;
-};
+// `QsTileParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 kernel void qs_tile_bf16(
     const device bfloat16_t* src [[buffer(0)]],
@@ -373,12 +342,7 @@ kernel void qs_tile_bf16(
     dst[tid] = src[size_t(o) * size_t(p.inner) + size_t(in_idx)];
 }
 
-struct QsStridedCopyParams {
-    uint total;
-    uint ndim;
-    int shape[8];
-    int64_t strides[8];
-};
+// `QsStridedCopyParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 kernel void qs_copy_strided_u16(
     const device ushort* src           [[buffer(0)]],

@@ -13,30 +13,9 @@
 //   3. Value ties (including `-0.0` vs `+0.0`, and all-NaN inputs) break to lowest `chunk_idx`.
 //   4. Identical `(ord, chunk_idx)` tie-breaks by lowest raw `u32` bits.
 #include "qs_kernel.h"
+#include "qs_routing_abi.h"
 
-// ---------------------------------------------------------------------------
-// ABI Parameter Structs (mirrored by `packages/groups/fusion/src/rdna_routing_ref.zig`)
-// ---------------------------------------------------------------------------
-
-struct QsHeadPickTopHParams {
-    qs_u32 B;
-    qs_u32 n_chunks;
-    qs_u32 H;
-    qs_u32 _pad;
-};
-QS_STATIC_ASSERT(sizeof(QsHeadPickTopHParams) == 16, "QsHeadPickTopHParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHeadPickTopHParams, B) == 0, "QsHeadPickTopHParams.B offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHeadPickTopHParams, n_chunks) == 4, "QsHeadPickTopHParams.n_chunks offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHeadPickTopHParams, H) == 8, "QsHeadPickTopHParams.H offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHeadPickTopHParams, _pad) == 12, "QsHeadPickTopHParams._pad offset");
-
-struct QsHeadPickTop4x64Params {
-    qs_u32 B;
-    qs_u32 n_chunks;
-};
-QS_STATIC_ASSERT(sizeof(QsHeadPickTop4x64Params) == 8, "QsHeadPickTop4x64Params size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHeadPickTop4x64Params, B) == 0, "QsHeadPickTop4x64Params.B offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHeadPickTop4x64Params, n_chunks) == 4, "QsHeadPickTop4x64Params.n_chunks offset");
+// ABI Parameter Structs are generated from `packages/groups/fusion/qs_routing_abi.zig` (`qs_routing_abi.h`).
 
 QS_FUNC QS_FORCEINLINE qs_u32 qs_head_pick_ord(qs_u32 bits) {
     const qs_u32 mag = bits & 0x7fffffffu;

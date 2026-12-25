@@ -6,180 +6,11 @@
 // `MTLMathModeSafe` + `-DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1` without source defines.
 #include "qs_kernel.h"
 #include "qs_rope_math.h"
+#include "qs_llm_abi.h"
 
 // Single kernel-side mirror of `quickgroup_llm.MAX_HEAD_DIM` (pinned by `src/abi_facts_tests.zig`).
 #define QS_LLM_MAX_HEAD_DIM 256u
 QS_STATIC_ASSERT((QS_LLM_MAX_HEAD_DIM % 32u) == 0u, "QS_LLM_MAX_HEAD_DIM must be a multiple of 32");
-
-// ---------------------------------------------------------------------------
-// ABI Parameter Structs (mirrored by `packages/groups/llm/root.zig` with zero defaults)
-// ---------------------------------------------------------------------------
-
-struct QsGateUpParams {
-    qs_u32 M;
-    qs_u32 I;
-    qs_u32 mode; // 0 = SwiGLU, 1 = GeGLU (tanh approx)
-    qs_u32 _pad;
-};
-QS_STATIC_ASSERT(sizeof(QsGateUpParams) == 16, "QsGateUpParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGateUpParams, M) == 0, "QsGateUpParams.M offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGateUpParams, I) == 4, "QsGateUpParams.I offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGateUpParams, mode) == 8, "QsGateUpParams.mode offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGateUpParams, _pad) == 12, "QsGateUpParams._pad offset");
-
-struct QsMoeRouteParams {
-    qs_u32 M;
-    qs_u32 E;
-    qs_u32 K;
-    qs_u32 use_sigmoid; // 0 = softmax, 1 = sigmoid
-    qs_u32 has_bias;
-    qs_u32 renorm;
-    float route_scale;
-    qs_u32 _pad;
-};
-QS_STATIC_ASSERT(sizeof(QsMoeRouteParams) == 32, "QsMoeRouteParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, M) == 0, "QsMoeRouteParams.M offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, E) == 4, "QsMoeRouteParams.E offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, K) == 8, "QsMoeRouteParams.K offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, use_sigmoid) == 12, "QsMoeRouteParams.use_sigmoid offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, has_bias) == 16, "QsMoeRouteParams.has_bias offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, renorm) == 20, "QsMoeRouteParams.renorm offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, route_scale) == 24, "QsMoeRouteParams.route_scale offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, _pad) == 28, "QsMoeRouteParams._pad offset");
-
-struct QsRopeKvParams {
-    qs_u32 M;
-    qs_u32 HQ;
-    qs_u32 HKV;
-    qs_u32 D;
-    qs_u32 rope_dims;
-    qs_u32 traditional;
-    qs_u32 has_qk_norm;
-    qs_u32 total_slots;
-    float eps;
-    float inv_freq_scale;
-    float pos_scale;
-    float inv_freq_scale_lo;
-};
-QS_STATIC_ASSERT(sizeof(QsRopeKvParams) == 48, "QsRopeKvParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, M) == 0, "QsRopeKvParams.M offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, HQ) == 4, "QsRopeKvParams.HQ offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, HKV) == 8, "QsRopeKvParams.HKV offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, D) == 12, "QsRopeKvParams.D offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, rope_dims) == 16, "QsRopeKvParams.rope_dims offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, traditional) == 20, "QsRopeKvParams.traditional offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, has_qk_norm) == 24, "QsRopeKvParams.has_qk_norm offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, total_slots) == 28, "QsRopeKvParams.total_slots offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, eps) == 32, "QsRopeKvParams.eps offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, inv_freq_scale) == 36, "QsRopeKvParams.inv_freq_scale offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, pos_scale) == 40, "QsRopeKvParams.pos_scale offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, inv_freq_scale_lo) == 44, "QsRopeKvParams.inv_freq_scale_lo offset");
-
-struct QsRopePositionsParams {
-    qs_u32 B;
-    qs_u32 H;
-    qs_u32 S;
-    qs_u32 D;
-    qs_u32 dims;
-    qs_u32 traditional;
-    float scale;
-    float inv_freq_scale;
-    qs_u64 x_sb;
-    qs_u64 x_sh;
-    qs_u64 x_ss;
-    qs_u64 o_sb;
-    qs_u64 o_sh;
-    qs_u64 o_ss;
-    qs_u64 pos_sb;
-    float inv_freq_scale_lo;
-    qs_u32 _pad;
-};
-QS_STATIC_ASSERT(sizeof(QsRopePositionsParams) == 96, "QsRopePositionsParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, B) == 0, "QsRopePositionsParams.B offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, H) == 4, "QsRopePositionsParams.H offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, S) == 8, "QsRopePositionsParams.S offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, D) == 12, "QsRopePositionsParams.D offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, dims) == 16, "QsRopePositionsParams.dims offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, traditional) == 20, "QsRopePositionsParams.traditional offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, scale) == 24, "QsRopePositionsParams.scale offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, inv_freq_scale) == 28, "QsRopePositionsParams.inv_freq_scale offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, x_sb) == 32, "QsRopePositionsParams.x_sb offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, x_sh) == 40, "QsRopePositionsParams.x_sh offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, x_ss) == 48, "QsRopePositionsParams.x_ss offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_sb) == 56, "QsRopePositionsParams.o_sb offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_sh) == 64, "QsRopePositionsParams.o_sh offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_ss) == 72, "QsRopePositionsParams.o_ss offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, pos_sb) == 80, "QsRopePositionsParams.pos_sb offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, inv_freq_scale_lo) == 88, "QsRopePositionsParams.inv_freq_scale_lo offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, _pad) == 92, "QsRopePositionsParams._pad offset");
-
-struct QsPagedAttnParams {
-    qs_u32 B;
-    qs_u32 SQ;
-    qs_u32 HQ;
-    qs_u32 HKV;
-    qs_u32 D;
-    qs_u32 page_size;
-    qs_u32 max_pages;
-    qs_u32 is_causal;
-    qs_u32 window_size;
-    float scale;
-    float softcap;
-    qs_u32 num_pages;
-};
-QS_STATIC_ASSERT(sizeof(QsPagedAttnParams) == 48, "QsPagedAttnParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, B) == 0, "QsPagedAttnParams.B offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, SQ) == 4, "QsPagedAttnParams.SQ offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, HQ) == 8, "QsPagedAttnParams.HQ offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, HKV) == 12, "QsPagedAttnParams.HKV offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, D) == 16, "QsPagedAttnParams.D offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, page_size) == 20, "QsPagedAttnParams.page_size offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, max_pages) == 24, "QsPagedAttnParams.max_pages offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, is_causal) == 28, "QsPagedAttnParams.is_causal offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, window_size) == 32, "QsPagedAttnParams.window_size offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, scale) == 36, "QsPagedAttnParams.scale offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, softcap) == 40, "QsPagedAttnParams.softcap offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, num_pages) == 44, "QsPagedAttnParams.num_pages offset");
-
-struct QsDenseAttnParams {
-    qs_u32 B;
-    qs_u32 HQ;
-    qs_u32 HKV;
-    qs_u32 SQ;
-    qs_u32 SK;
-    qs_u32 D;
-    qs_u32 causal_offset;
-    qs_u32 is_causal;
-    qs_u32 window_size;
-    float scale;
-    float softcap;
-    qs_u32 _pad;
-    qs_u64 k_sb;
-    qs_u64 k_sh;
-    qs_u64 k_ss;
-    qs_u64 v_sb;
-    qs_u64 v_sh;
-    qs_u64 v_ss;
-};
-QS_STATIC_ASSERT(sizeof(QsDenseAttnParams) == 96, "QsDenseAttnParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, B) == 0, "QsDenseAttnParams.B offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, HQ) == 4, "QsDenseAttnParams.HQ offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, HKV) == 8, "QsDenseAttnParams.HKV offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, SQ) == 12, "QsDenseAttnParams.SQ offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, SK) == 16, "QsDenseAttnParams.SK offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, D) == 20, "QsDenseAttnParams.D offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, causal_offset) == 24, "QsDenseAttnParams.causal_offset offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, is_causal) == 28, "QsDenseAttnParams.is_causal offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, window_size) == 32, "QsDenseAttnParams.window_size offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, scale) == 36, "QsDenseAttnParams.scale offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, softcap) == 40, "QsDenseAttnParams.softcap offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, _pad) == 44, "QsDenseAttnParams._pad offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, k_sb) == 48, "QsDenseAttnParams.k_sb offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, k_sh) == 56, "QsDenseAttnParams.k_sh offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, k_ss) == 64, "QsDenseAttnParams.k_ss offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, v_sb) == 72, "QsDenseAttnParams.v_sb offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, v_sh) == 80, "QsDenseAttnParams.v_sh offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, v_ss) == 88, "QsDenseAttnParams.v_ss offset");
 
 // ---------------------------------------------------------------------------
 // 1. Fused Gate+Up SwiGLU / GeGLU (`qs_llm_fused_gate_up_bf16`)
@@ -755,18 +586,6 @@ QS_KERNEL qs_llm_dense_gqa_attn_bf16(
 //    fused output is 0-ULP bit-identical to unfused `add` + `rmsNorm`.
 // ---------------------------------------------------------------------------
 
-struct QsRmsResParams {
-    qs_u32 M;
-    qs_u32 H;
-    float eps;
-    qs_u32 has_weight;
-};
-QS_STATIC_ASSERT(sizeof(QsRmsResParams) == 16, "QsRmsResParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRmsResParams, M) == 0, "QsRmsResParams.M offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRmsResParams, H) == 4, "QsRmsResParams.H offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRmsResParams, eps) == 8, "QsRmsResParams.eps offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRmsResParams, has_weight) == 12, "QsRmsResParams.has_weight offset");
-
 inline void qs_load_add_bf16x8(
     const device qs_native_bf16* xr,
     const device qs_native_bf16* rr,
@@ -878,7 +697,7 @@ QS_KERNEL qs_llm_rmsnorm_residual_bf16(
 
         // Vectorized uint4 path for H > 2048.
         float4 sq_acc = float4(0.0f);
-        for (uint v = tid; v < h_v8; v += 256u) {
+        for (uint v = tid; v < h_v8; v += QS_LLM_TG_WIDTH) {
             float4 x0, x1;
             uint4 sum_packed;
             qs_load_add_bf16x8(xr, rr, v, inputs_aligned16, x0, x1, sum_packed);
@@ -900,7 +719,7 @@ QS_KERNEL qs_llm_rmsnorm_residual_bf16(
         const float inv_rms = sg_sums[0];
 
         if (p.has_weight != 0u) {
-            for (uint v = tid; v < h_v8; v += 256u) {
+            for (uint v = tid; v < h_v8; v += QS_LLM_TG_WIDTH) {
                 const uint4 xu = xov[v];
                 const uint4 wu = wv[v];
                 const float4 x0 = float4(as_type<vec<qs_native_bf16, 4>>(xu.xy));
@@ -912,7 +731,7 @@ QS_KERNEL qs_llm_rmsnorm_residual_bf16(
                 nov[v] = uint4(lo.x, lo.y, hi.x, hi.y);
             }
         } else {
-            for (uint v = tid; v < h_v8; v += 256u) {
+            for (uint v = tid; v < h_v8; v += QS_LLM_TG_WIDTH) {
                 const uint4 xu = xov[v];
                 const float4 x0 = float4(as_type<vec<qs_native_bf16, 4>>(xu.xy));
                 const float4 x1 = float4(as_type<vec<qs_native_bf16, 4>>(xu.zw));
@@ -926,7 +745,7 @@ QS_KERNEL qs_llm_rmsnorm_residual_bf16(
 
     // Scalar fallback for unaligned outputs or non-multiple-of-8 H.
     float sum_sq = 0.0f;
-    for (qs_u32 h = tid; h < p.H; h += 256u) {
+    for (qs_u32 h = tid; h < p.H; h += QS_LLM_TG_WIDTH) {
         const float sum_v = qs_nbf16_to_f32(xr[h]) + qs_nbf16_to_f32(rr[h]);
         const qs_native_bf16 sum_bf = qs_f32_to_nbf16(sum_v);
         xo[h] = sum_bf;
@@ -946,11 +765,11 @@ QS_KERNEL qs_llm_rmsnorm_residual_bf16(
     const float inv_rms = sg_sums[0];
 
     if (p.has_weight != 0u) {
-        for (qs_u32 h = tid; h < p.H; h += 256u) {
+        for (qs_u32 h = tid; h < p.H; h += QS_LLM_TG_WIDTH) {
             no[h] = qs_f32_to_nbf16(qs_nbf16_to_f32(xo[h]) * inv_rms * qs_nbf16_to_f32(w[h]));
         }
     } else {
-        for (qs_u32 h = tid; h < p.H; h += 256u) {
+        for (qs_u32 h = tid; h < p.H; h += QS_LLM_TG_WIDTH) {
             no[h] = qs_f32_to_nbf16(qs_nbf16_to_f32(xo[h]) * inv_rms);
         }
     }

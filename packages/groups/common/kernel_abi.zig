@@ -1,18 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-owner Zig-to-MSL / Zig-to-C kernel launch ABI emitter (`#519` ruling D1).
+//! Single-owner Zig-to-MSL / portable C++14 / C kernel launch ABI emitter (`#519` ruling D1).
 //!
 //! Zig is the sole source of truth for kernel parameter `extern struct`s, `enum(u32)`
 //! constants, and threadgroup widths. Supported field types are restricted to the
 //! naturally aligned portable scalar set (`u32`, `i32`, `f32`, `u64`, `i64`, exhaustive
 //! `enum(u32)`, and non-empty fixed arrays `[N]` of those). Any unsupported type or any
 //! implicit internal/trailing padding is a compile error, guaranteeing identical field
-//! offsets and struct sizes across Zig, MSL, and CUDA/C by construction.
+//! offsets and struct sizes across Zig, MSL, and portable C++14/CUDA/HIP by construction.
 
 const std = @import("std");
 
 pub const Lang = enum {
     msl,
+    portable,
     c,
+};
+
+/// Tag carried by declared kernel launch parameter `extern struct`s so `Encoder.setValue`
+/// can enforce `#519` comptime refusal against undeclared ad-hoc structs.
+pub const ParamsTag = enum {
+    generated,
+    stock_mlx,
 };
 
 pub const ValidationError = error{
@@ -72,21 +80,28 @@ fn isSupportedScalar(comptime T: type) bool {
 fn scalarTypeName(comptime T: type, comptime lang: Lang) []const u8 {
     if (T == u32) return switch (lang) {
         .msl => "uint",
+        .portable => "qs_u32",
         .c => "unsigned int",
     };
-    if (T == i32) return "int";
+    if (T == i32) return switch (lang) {
+        .msl, .c => "int",
+        .portable => "qs_i32",
+    };
     if (T == f32) return "float";
     if (T == u64) return switch (lang) {
         .msl => "ulong",
+        .portable => "qs_u64",
         .c => "unsigned long long",
     };
     if (T == i64) return switch (lang) {
         .msl => "long",
+        .portable => "qs_i64",
         .c => "long long",
     };
     return switch (@typeInfo(T)) {
         .@"enum" => |e| if (e.tag_type == u32 and e.mode == .exhaustive) switch (lang) {
             .msl => "uint",
+            .portable => "qs_u32",
             .c => "unsigned int",
         } else @compileError("kernel_abi: unsupported enum field type " ++ @typeName(T)),
         else => @compileError("kernel_abi: unsupported scalar field type " ++ @typeName(T)),
@@ -94,15 +109,14 @@ fn scalarTypeName(comptime T: type, comptime lang: Lang) []const u8 {
 }
 
 /// Validate a Zig params `extern struct` against the `#519` launch ABI contract.
-/// Used both at comptime by `emitStruct` (converting any error into `@compileError`)
+/// Used both at comptime by `emitStructNamed` (converting any error into `@compileError`)
 /// and directly in unit tests to verify every negative rejection case.
-pub fn validateStruct(comptime T: type) ValidationError!void {
+pub fn validateStructNamed(comptime T: type, comptime emit_name: []const u8) ValidationError!void {
     const ti = @typeInfo(T);
     if (ti != .@"struct" or ti.@"struct".layout != .@"extern") return error.NotExternStruct;
     const s = ti.@"struct";
     if (s.field_names.len == 0) return error.EmptyStruct;
-    const struct_name = unqualifiedName(T);
-    if (!isValidIdent(struct_name)) return error.InvalidIdentifier;
+    if (!isValidIdent(emit_name)) return error.InvalidIdentifier;
 
     comptime var expected_offset: usize = 0;
     inline for (s.field_names, s.field_types, s.field_attrs) |fname, FType, fattr| {
@@ -123,6 +137,10 @@ pub fn validateStruct(comptime T: type) ValidationError!void {
     // Every field is naturally aligned with zero gaps and `@sizeOf(T) == sum(@sizeOf(FType))`,
     // proving zero internal and zero trailing padding without computed `@offsetOf`.
     if (@sizeOf(T) != expected_offset) return error.ImplicitTrailingPadding;
+}
+
+pub fn validateStruct(comptime T: type) ValidationError!void {
+    return validateStructNamed(T, unqualifiedName(T));
 }
 
 fn toUpperAscii(comptime s: []const u8) []const u8 {
@@ -161,16 +179,16 @@ pub fn validateConst(comptime name: []const u8) ValidationError!void {
     if (!isValidIdent(name)) return error.InvalidIdentifier;
 }
 
-/// Emit `struct <Name> { ... }; static_assert(sizeof(<Name>) == <N>, "");` in MSL or C/CUDA.
-pub fn emitStruct(comptime T: type, comptime lang: Lang) []const u8 {
+/// Emit `struct <emit_name> { ... }; static_assert(sizeof(<emit_name>) == <N>, "");`
+/// in MSL, portable C++14 (`qs_kernel.h`), or C/CUDA.
+pub fn emitStructNamed(comptime T: type, comptime emit_name: []const u8, comptime lang: Lang) []const u8 {
     return comptime blk: {
         @setEvalBranchQuota(100_000);
-        validateStruct(T) catch |err| @compileError(
-            "kernel_abi: invalid params struct " ++ @typeName(T) ++ ": " ++ @errorName(err),
+        validateStructNamed(T, emit_name) catch |err| @compileError(
+            "kernel_abi: invalid params struct " ++ @typeName(T) ++ " (" ++ emit_name ++ "): " ++ @errorName(err),
         );
-        const name = unqualifiedName(T);
         const s = @typeInfo(T).@"struct";
-        var out: []const u8 = "struct " ++ name ++ " {\n";
+        var out: []const u8 = "struct " ++ emit_name ++ " {\n";
         for (s.field_names, s.field_types) |fname, FType| {
             switch (@typeInfo(FType)) {
                 .array => |arr| {
@@ -183,23 +201,44 @@ pub fn emitStruct(comptime T: type, comptime lang: Lang) []const u8 {
                 },
             }
         }
-        out = out ++ std.fmt.comptimePrint("}};\nstatic_assert(sizeof({s}) == {d}, \"\");\n", .{ name, @sizeOf(T) });
+        const assert_macro = switch (lang) {
+            .portable => "QS_STATIC_ASSERT",
+            .msl, .c => "static_assert",
+        };
+        out = out ++ std.fmt.comptimePrint("}};\n{s}(sizeof({s}) == {d}, \"\");\n", .{ assert_macro, emit_name, @sizeOf(T) });
         break :blk out;
     };
 }
 
-/// Emit MSL `struct <Name> { ... }; static_assert(sizeof(<Name>) == <N>, "");`.
+pub fn emitStruct(comptime T: type, comptime lang: Lang) []const u8 {
+    return emitStructNamed(T, unqualifiedName(T), lang);
+}
+
 pub fn mslStruct(comptime T: type) []const u8 {
     return emitStruct(T, .msl);
 }
 
-/// Emit C/CUDA `struct <Name> { ... }; static_assert(sizeof(<Name>) == <N>, "");`.
+pub fn mslStructNamed(comptime T: type, comptime emit_name: []const u8) []const u8 {
+    return emitStructNamed(T, emit_name, .msl);
+}
+
+pub fn portableStruct(comptime T: type) []const u8 {
+    return emitStruct(T, .portable);
+}
+
+pub fn portableStructNamed(comptime T: type, comptime emit_name: []const u8) []const u8 {
+    return emitStructNamed(T, emit_name, .portable);
+}
+
 pub fn cStruct(comptime T: type) []const u8 {
     return emitStruct(T, .c);
 }
 
-/// Emit `constant constexpr uint QS_<FAMILY>_<FIELD> = <value>u;` (MSL) or
-/// `static constexpr unsigned int QS_<FAMILY>_<FIELD> = <value>u;` (C/CUDA).
+pub fn cStructNamed(comptime T: type, comptime emit_name: []const u8) []const u8 {
+    return emitStructNamed(T, emit_name, .c);
+}
+
+/// Emit named `u32` constants for every field of an exhaustive `enum(u32)`.
 pub fn emitEnum(comptime family: []const u8, comptime E: type, comptime lang: Lang) []const u8 {
     return comptime blk: {
         @setEvalBranchQuota(100_000);
@@ -208,6 +247,7 @@ pub fn emitEnum(comptime family: []const u8, comptime E: type, comptime lang: La
         );
         const prefix = switch (lang) {
             .msl => "__attribute__((unused)) constant constexpr uint ",
+            .portable => "QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 ",
             .c => "__attribute__((unused)) static constexpr unsigned int ",
         };
         const e = @typeInfo(E).@"enum";
@@ -224,6 +264,10 @@ pub fn mslEnum(comptime family: []const u8, comptime E: type) []const u8 {
     return emitEnum(family, E, .msl);
 }
 
+pub fn portableEnum(comptime family: []const u8, comptime E: type) []const u8 {
+    return emitEnum(family, E, .portable);
+}
+
 pub fn cEnum(comptime family: []const u8, comptime E: type) []const u8 {
     return emitEnum(family, E, .c);
 }
@@ -236,6 +280,7 @@ pub fn emitConst(comptime name: []const u8, comptime value: u32, comptime lang: 
         );
         const prefix = switch (lang) {
             .msl => "__attribute__((unused)) constant constexpr uint ",
+            .portable => "QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 ",
             .c => "__attribute__((unused)) static constexpr unsigned int ",
         };
         break :blk std.fmt.comptimePrint("{s}{s} = {d}u;\n", .{ prefix, name, value });
@@ -246,17 +291,43 @@ pub fn mslConst(comptime name: []const u8, comptime value: u32) []const u8 {
     return emitConst(name, value, .msl);
 }
 
+pub fn portableConst(comptime name: []const u8, comptime value: u32) []const u8 {
+    return emitConst(name, value, .portable);
+}
+
 pub fn cConst(comptime name: []const u8, comptime value: u32) []const u8 {
     return emitConst(name, value, .c);
 }
 
-test "kernel_abi: mslStruct, cStruct, enum, and const emission" {
+/// Returns true iff `T` is legal for `Encoder.setValue`:
+/// - any non-struct value (scalars, arrays `[N]T`, enums),
+/// - any `extern struct` carrying `pub const qs_kernel_abi: ParamsTag`, OR
+/// - any KGDAG `HostParamsType` / `HorizontalHostParamsType` generated by `quickgroup_fusion`.
+pub fn isAllowedSetValueType(comptime T: type) bool {
+    const ti = @typeInfo(T);
+    if (ti != .@"struct") return true;
+    if (ti.@"struct".layout != .@"extern") return false;
+    if (@hasDecl(T, "qs_kernel_abi")) {
+        const tag = @field(T, "qs_kernel_abi");
+        if (@TypeOf(tag) == ParamsTag) return true;
+    }
+    const tn = @typeName(T);
+    if (std.mem.indexOf(u8, tn, "params.HostParamsType") != null or
+        std.mem.indexOf(u8, tn, "params.HorizontalHostParamsType") != null)
+    {
+        return true;
+    }
+    return false;
+}
+
+test "kernel_abi: mslStruct, portableStruct, cStruct, enum, and const emission" {
     const SampleCode = enum(u32) {
         f32 = 0,
         bf16 = 1,
         f16 = 2,
     };
     const SampleParams = extern struct {
+        pub const qs_kernel_abi: ParamsTag = .generated;
         a: u32,
         b: i32,
         c: f32,
@@ -265,6 +336,17 @@ test "kernel_abi: mslStruct, cStruct, enum, and const emission" {
         off: i64,
         vec: [4]u32,
     };
+
+    const StockMlxSample = extern struct {
+        pub const qs_kernel_abi: ParamsTag = .stock_mlx;
+        a: i32,
+    };
+    try std.testing.expect(isAllowedSetValueType(SampleParams));
+    try std.testing.expect(isAllowedSetValueType(StockMlxSample));
+    try std.testing.expect(isAllowedSetValueType(u32));
+    try std.testing.expect(isAllowedSetValueType([4]i64));
+    try std.testing.expect(!isAllowedSetValueType(extern struct { x: u32 }));
+    try std.testing.expect(!isAllowedSetValueType(struct { x: u32 }));
 
     try std.testing.expectEqualStrings(
         \\struct SampleParams {
@@ -279,6 +361,20 @@ test "kernel_abi: mslStruct, cStruct, enum, and const emission" {
         \\static_assert(sizeof(SampleParams) == 48, "");
         \\
     , mslStruct(SampleParams));
+
+    try std.testing.expectEqualStrings(
+        \\struct QsSampleParams {
+        \\    qs_u32 a;
+        \\    qs_i32 b;
+        \\    float c;
+        \\    qs_u32 code;
+        \\    qs_u64 stride;
+        \\    qs_i64 off;
+        \\    qs_u32 vec[4];
+        \\};
+        \\QS_STATIC_ASSERT(sizeof(QsSampleParams) == 48, "");
+        \\
+    , portableStructNamed(SampleParams, "QsSampleParams"));
 
     try std.testing.expectEqualStrings(
         \\struct SampleParams {
@@ -302,6 +398,13 @@ test "kernel_abi: mslStruct, cStruct, enum, and const emission" {
     , mslEnum("SAMPLE", SampleCode));
 
     try std.testing.expectEqualStrings(
+        \\QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 QS_SAMPLE_F32 = 0u;
+        \\QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 QS_SAMPLE_BF16 = 1u;
+        \\QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 QS_SAMPLE_F16 = 2u;
+        \\
+    , portableEnum("SAMPLE", SampleCode));
+
+    try std.testing.expectEqualStrings(
         \\__attribute__((unused)) static constexpr unsigned int QS_SAMPLE_F32 = 0u;
         \\__attribute__((unused)) static constexpr unsigned int QS_SAMPLE_BF16 = 1u;
         \\__attribute__((unused)) static constexpr unsigned int QS_SAMPLE_F16 = 2u;
@@ -311,6 +414,10 @@ test "kernel_abi: mslStruct, cStruct, enum, and const emission" {
     try std.testing.expectEqualStrings(
         "__attribute__((unused)) constant constexpr uint QS_TG_WIDTH = 256u;\n",
         mslConst("QS_TG_WIDTH", 256),
+    );
+    try std.testing.expectEqualStrings(
+        "QS_UNUSED QS_STATIC_CONSTEXPR qs_u32 QS_TG_WIDTH = 256u;\n",
+        portableConst("QS_TG_WIDTH", 256),
     );
     try std.testing.expectEqualStrings(
         "__attribute__((unused)) static constexpr unsigned int QS_TG_WIDTH = 256u;\n",

@@ -11,26 +11,40 @@ const kg_common = @import("quickgroup_common");
 const kg_llm = @import("quickgroup_llm");
 
 test "quickgroup-llm: static MSL units match assemblePortableMsl, export all portable entries, and match quickpack.yaml endpoints" {
-    const core_assembled = try kg_common.assemblePortableMsl(
+    // Generated portable header on disk matches the Zig leaf byte-for-byte (#519 D1).
+    try std.testing.expectEqualStrings(kg_llm.llm_abi.PORTABLE_HEADER, kg_llm.ABI_HEADER_FILE);
+    try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, "struct QsArgmaxParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_llm.ARGMAX_PARTIALS_SOURCE, "struct QsArgmaxPartialsParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "struct QsGateUpParams") == null);
+
+    const extra = [_]kg_common.InlineHeader{.{
+        .marker = kg_llm.llm_abi.HEADER_MARKER,
+        .path = kg_llm.llm_abi.HEADER_PATH,
+        .source = kg_llm.llm_abi.PORTABLE_HEADER,
+    }};
+    const core_assembled = try kg_common.assemblePortableMslWithHeaders(
         std.testing.allocator,
         kg_common.QS_KERNEL_HEADER,
         kg_llm.CORE_SOURCE,
+        &extra,
     );
     defer std.testing.allocator.free(core_assembled);
     try std.testing.expectEqualStrings(core_assembled, kg_llm.CORE_MSL);
 
-    const argmax_partials_assembled = try kg_common.assemblePortableMsl(
+    const argmax_partials_assembled = try kg_common.assemblePortableMslWithHeaders(
         std.testing.allocator,
         kg_common.QS_KERNEL_HEADER,
         kg_llm.ARGMAX_PARTIALS_SOURCE,
+        &extra,
     );
     defer std.testing.allocator.free(argmax_partials_assembled);
     try std.testing.expectEqualStrings(argmax_partials_assembled, kg_llm.ARGMAX_PARTIALS_MSL);
 
-    const trans_assembled = try kg_common.assemblePortableMsl(
+    const trans_assembled = try kg_common.assemblePortableMslWithHeaders(
         std.testing.allocator,
         kg_common.QS_KERNEL_HEADER,
         kg_llm.TRANSCENDENTAL_SOURCE,
+        &extra,
     );
     defer std.testing.allocator.free(trans_assembled);
     try std.testing.expectEqualStrings(trans_assembled, kg_llm.TRANSCENDENTAL_MSL);
@@ -85,13 +99,16 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
     try std.testing.expectEqual(kg_llm.UnitMathMode.mlx_safe, kg_llm.TRANSCENDENTAL_MATH_MODE);
 
     // Single-owner header tracking (#1364): `.headers` comes from the same `assembleStaticUnit` value as `.source`.
-    try std.testing.expectEqual(@as(usize, 1), kg_llm.CORE_HEADERS.len);
+    try std.testing.expectEqual(@as(usize, 2), kg_llm.CORE_HEADERS.len);
     try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_llm.CORE_HEADERS[0].path);
-    try std.testing.expectEqual(@as(usize, 1), kg_llm.ARGMAX_PARTIALS_HEADERS.len);
+    try std.testing.expectEqualStrings(kg_llm.llm_abi.HEADER_PATH, kg_llm.CORE_HEADERS[1].path);
+    try std.testing.expectEqual(@as(usize, 2), kg_llm.ARGMAX_PARTIALS_HEADERS.len);
     try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_llm.ARGMAX_PARTIALS_HEADERS[0].path);
-    try std.testing.expectEqual(@as(usize, 2), kg_llm.TRANSCENDENTAL_HEADERS.len);
+    try std.testing.expectEqualStrings(kg_llm.llm_abi.HEADER_PATH, kg_llm.ARGMAX_PARTIALS_HEADERS[1].path);
+    try std.testing.expectEqual(@as(usize, 3), kg_llm.TRANSCENDENTAL_HEADERS.len);
     try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_llm.TRANSCENDENTAL_HEADERS[0].path);
     try std.testing.expectEqualStrings("packages/groups/common/include/qs_rope_math.h", kg_llm.TRANSCENDENTAL_HEADERS[1].path);
+    try std.testing.expectEqualStrings(kg_llm.llm_abi.HEADER_PATH, kg_llm.TRANSCENDENTAL_HEADERS[2].path);
 
     // Negative manifest checks: parser fails closed on malformed, unknown, duplicate, missing, or non-Metal mlx_safe rows.
     try std.testing.expectError(error.MalformedManifest, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\n", "kernels/a.qk.hpp"));

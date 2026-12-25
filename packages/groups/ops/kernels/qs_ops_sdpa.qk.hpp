@@ -2,6 +2,7 @@
 // Single-owner deterministic Dense GQA SDPA & Portable Flash SDPA Prefill kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
 #include "qs_kernel.h"
+#include "qs_ops_abi.h"
 #include <metal_stdlib>
 #include <metal_math>
 #include <metal_simdgroup>
@@ -15,24 +16,7 @@ typedef half float16_t;
 // 8. Deterministic Dense GQA SDPA (`qs_dense_sdpa_mlx_bf16` + Split-K `bfloat4`)
 //    Supports Q [B, HQ, SQ, D], strided K/V [B, HKV, SK, D] (D <= 256, stride_d == 1).
 // ---------------------------------------------------------------------------
-struct QsSdpaParams {
-    uint B;
-    uint HQ;
-    uint HKV;
-    uint SQ;
-    uint SK;
-    uint D;
-    uint causal_offset; // if causal!=0, allow k <= causal_offset + sq
-    uint is_causal;
-    float scale;
-    uint n_splits;      // number of K-splits (1..64)
-    ulong k_sb;         // K strides in elements (dim 0, 1, 2; dim 3 == 1)
-    ulong k_sh;
-    ulong k_ss;
-    ulong v_sb;         // V strides in elements (dim 0, 1, 2; dim 3 == 1)
-    ulong v_sh;
-    ulong v_ss;
-};
+// `QsSdpaParams` is generated from `packages/groups/ops/qs_ops_abi.zig` (`qs_ops_abi.h`).
 
 // Single-owner Dense GQA SDPA (`qs_dense_sdpa_mlx_bf16`, shared by `fast_lossless` and `mlx`):
 // Matches Stock MLX `sdpa_vector` (`sdpa_vector.h:25-211`) line-for-line for D <= 256:
