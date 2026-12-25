@@ -860,42 +860,52 @@ pub const GlobalStore = struct {
             },
         };
         defer lock.release();
-        refreshBuiltStaged(a, store_dir.fd, build_key, prepared_sha256, built_tree_fd) catch |err| switch (err) {
-            error.ReadOnlyStore => {
-                std.debug.print(
-                    "qpk: note: skipped shared-store build refresh (read-only store); project install already committed\n",
-                    .{},
-                );
+        var src_dir = switch (fsopen.classifyStorageResult(
+            fsopen.Dir,
+            fsopen.createAndOpenDirAt(a, store_dir.fd, "src", 0o700),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |d| d,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
                 return;
             },
-            error.NoSpace => {
-                std.debug.print(
-                    "qpk: note: skipped shared-store build refresh (no space left on device); project install already committed\n",
-                    .{},
-                );
-                return;
-            },
-            else => return err,
         };
-    }
-
-    fn refreshBuiltStaged(
-        a: Allocator,
-        store_dir_fd: fsopen.Fd,
-        build_key: *const [64]u8,
-        prepared_sha256: *const [64]u8,
-        built_tree_fd: fsopen.Fd,
-    ) Error!void {
-        var src_dir = fsopen.createAndOpenDirAt(a, store_dir_fd, "src", 0o700) catch |err| return mapFsErr(err);
         defer src_dir.close();
-        var built_dir = fsopen.createAndOpenDirAt(a, store_dir_fd, "built", 0o700) catch |err| return mapFsErr(err);
+        var built_dir = switch (fsopen.classifyStorageResult(
+            fsopen.Dir,
+            fsopen.createAndOpenDirAt(a, store_dir.fd, "built", 0o700),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |d| d,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        };
         defer built_dir.close();
-        var staging_dir = fsopen.createAndOpenDirAt(a, store_dir_fd, ".staging", 0o700) catch |err| return mapFsErr(err);
+        var staging_dir = switch (fsopen.classifyStorageResult(
+            fsopen.Dir,
+            fsopen.createAndOpenDirAt(a, store_dir.fd, ".staging", 0o700),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |d| d,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        };
         defer staging_dir.close();
         // Stage the replacement tree in `.staging/` BEFORE removing the existing `built/<key>`
         // entry so an ENOSPC/EROFS error during copy/marker/fsync leaves the prior cached build
         // intact (#1628 point 2).
-        const stg_name = fsopen.makeTempDirAt(a, staging_dir.fd, "refresh-") catch |err| return mapFsErr(err);
+        const stg_name = switch (fsopen.classifyStorageResult(
+            [:0]u8,
+            fsopen.makeTempDirAt(a, staging_dir.fd, "refresh-"),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |n| n,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        };
         defer a.free(stg_name);
         var keep_staging = false;
         defer if (!keep_staging) {
@@ -903,33 +913,121 @@ pub const GlobalStore = struct {
         };
         var stg_entry = fsopen.openDirBeneath(a, staging_dir.fd, stg_name) catch |err| return mapFsErr(err);
         defer stg_entry.close();
-        var stg_tree = fsopen.createAndOpenDirAt(a, stg_entry.fd, "tree", 0o755) catch |err| return mapFsErr(err);
+        var stg_tree = switch (fsopen.classifyStorageResult(
+            fsopen.Dir,
+            fsopen.createAndOpenDirAt(a, stg_entry.fd, "tree", 0o755),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |d| d,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        };
         var stg_tree_open = true;
         errdefer if (stg_tree_open) stg_tree.close();
 
-        _ = fsopen.cloneOrCopyTreeAt(a, built_tree_fd, stg_tree.fd, .{}) catch |err| return mapFsErr(err);
+        switch (fsopen.classifyStorageResult(
+            fsopen.CloneMode,
+            fsopen.cloneOrCopyTreeAt(a, built_tree_fd, stg_tree.fd, .{}),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => {},
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        }
         const tree_digest = try hashTreeFd(a, stg_tree.fd);
         stg_tree.close();
         stg_tree_open = false;
 
         const marker_bytes = try formatBuiltMarker(a, build_key, prepared_sha256, &tree_digest);
         defer a.free(marker_bytes);
-        fsopen.replaceFile(a, stg_entry.fd, "marker", marker_bytes, .{
-            .source = .project,
-            .max_bytes = 0,
-        }) catch |err| return mapFsErr(err);
-        fsopen.chmodTreeChildrenReadOnlyAt(a, stg_entry.fd) catch |err| return mapFsErr(err);
-        fsopen.syncTreeAt(a, stg_entry.fd) catch |err| return mapFsErr(err);
+        switch (fsopen.classifyStorageResult(
+            void,
+            fsopen.replaceFile(a, stg_entry.fd, "marker", marker_bytes, .{
+                .source = .project,
+                .max_bytes = 0,
+            }),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => {},
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        }
+        switch (fsopen.classifyStorageResult(
+            void,
+            fsopen.chmodTreeChildrenReadOnlyAt(a, stg_entry.fd),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => {},
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        }
+        switch (fsopen.classifyStorageResult(
+            void,
+            fsopen.syncTreeAt(a, stg_entry.fd),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => {},
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        }
 
         const key_z = try a.dupeSentinel(u8, build_key, 0);
         defer a.free(key_z);
-        _ = fsopen.removeTreeAt(a, built_dir.fd, build_key) catch |err| return mapFsErr(err);
-        const outcome = fsopen.renameExclusiveAtZ(staging_dir.fd, stg_name, built_dir.fd, key_z) catch |err| return mapFsErr(err);
+        switch (fsopen.classifyStorageResult(
+            bool,
+            fsopen.removeTreeAt(a, built_dir.fd, build_key),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => {},
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        }
+        const outcome = switch (fsopen.classifyStorageResult(
+            fsopen.RenameExclOutcome,
+            fsopen.renameExclusiveAtZ(staging_dir.fd, stg_name, built_dir.fd, key_z),
+        ) catch |err| return mapFsErr(err)) {
+            .ok => |o| o,
+            .blocked => |sb| {
+                logSkipRebuildRefresh(sb);
+                return;
+            },
+        };
         if (outcome == .renamed) {
             keep_staging = true;
-            fsopen.chmodDirNoFollowAtZ(built_dir.fd, key_z, 0o555) catch |err| return mapFsErr(err);
-            _ = fsopen.syncFd(built_dir.fd) catch |err| return mapFsErr(err);
+            switch (fsopen.classifyStorageResult(
+                void,
+                fsopen.chmodDirNoFollowAtZ(built_dir.fd, key_z, 0o555),
+            ) catch |err| return mapFsErr(err)) {
+                .ok => {},
+                .blocked => |sb| {
+                    logSkipRebuildRefresh(sb);
+                    return;
+                },
+            }
+            switch (fsopen.classifyStorageResult(
+                fsopen.SyncMethod,
+                fsopen.syncFd(built_dir.fd),
+            ) catch |err| return mapFsErr(err)) {
+                .ok => {},
+                .blocked => |sb| {
+                    logSkipRebuildRefresh(sb);
+                    return;
+                },
+            }
         }
+    }
+
+    fn logSkipRebuildRefresh(sb: fsopen.StorageBlock) void {
+        std.debug.print(
+            "qpk: note: skipped shared-store build refresh ({s}); project install already committed\n",
+            .{if (sb == .read_only) "read-only store" else "no space left on device"},
+        );
     }
 };
 

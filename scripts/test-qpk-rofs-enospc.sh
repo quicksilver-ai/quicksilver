@@ -205,7 +205,7 @@ cp "$proj_seed/quickpack.yaml" "$proj_full/"
 full_out=$(HOME="$work/seed-user-home" QUICKPACK_HOME="$small_qpk_home" \
   env -C "$proj_full" "$qpk" install --endpoint cpu --no-build 2>&1)
 grep -Fq "no space left on device" <<<"$full_out" || {
-  echo "FAIL 4a: expected no-space cache warning on halfway store write, got:\n$full_out" >&2
+  printf 'FAIL 4a: expected no-space cache warning on halfway store write, got:\n%s\n' "$full_out" >&2
   exit 1
 }
 # Project install must still pass full bit-for-bit verification!
@@ -236,7 +236,7 @@ ro_g_out=$(HOME="$ro_home_mnt" QUICKPACK_HOME="$g_qpk_home" QPK_INSTALL_DIR="$g_
   SHELL=/bin/zsh PATH="/usr/bin:/bin" \
   "$qpk" install -g --endpoint cpu "path:$tool_dir" 2>&1)
 grep -Fq "skipped read-only shell profile" <<<"$ro_g_out" || {
-  echo "FAIL 5a: expected read-only shell profile note, got:\n$ro_g_out" >&2
+  printf 'FAIL 5a: expected read-only shell profile note, got:\n%s\n' "$ro_g_out" >&2
   exit 1
 }
 [[ "$("$g_bin_dir/hello-cmd")" == "hello-from-rofs-test" ]] || { echo "FAIL 5b: linked command failed" >&2; exit 1; }
@@ -254,7 +254,7 @@ full_g_out=$(HOME="$full_home_mnt" QUICKPACK_HOME="$g_qpk_home2" QPK_INSTALL_DIR
   SHELL=/bin/zsh PATH="/usr/bin:/bin" \
   "$qpk" install -g --endpoint cpu "path:$tool_dir" 2>&1)
 grep -Fq "no space left on device" <<<"$full_g_out" || {
-  echo "FAIL 5c: expected no-space shell profile note, got:\n$full_g_out" >&2
+  printf 'FAIL 5c: expected no-space shell profile note, got:\n%s\n' "$full_g_out" >&2
   exit 1
 }
 [[ "$("$g_bin_dir2/hello-cmd")" == "hello-from-rofs-test" ]] || { echo "FAIL 5d: linked command failed under full HOME" >&2; exit 1; }
@@ -320,7 +320,7 @@ PY
 
 build_full_out=$(HOME="$work/seed-user-home" QUICKPACK_HOME="$small_built_home" \
   env -C "$proj_build_full" "$qpk" install --endpoint cpu 2>&1)
-grep -Fq "no space left on device" <<<"$build_full_out" || {
+grep -Fq "skipped shared-store build cache write for 'build-pkg' (no space left on device)" <<<"$build_full_out" || {
   printf 'FAIL 6a: expected no-space warning on tryPublishBuilt, got:\n%s\n' "$build_full_out" >&2
   exit 1
 }
