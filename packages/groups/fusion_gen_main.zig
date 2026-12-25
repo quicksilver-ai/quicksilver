@@ -59,7 +59,9 @@ fn embeddedMlxPrelude(prelude: fusion.mlx_references.Prelude) kg_common.Portable
     };
 }
 
-fn emitHeaderForRoot(
+// The functions that write one graph are instantiated for every graph and called from an unrolled loop. `noinline` keeps them apart:
+// inlined, they made one function of 2.6 MB, and a release build of this program took about 25 minutes.
+noinline fn emitHeaderForRoot(
     allocator: std.mem.Allocator,
     io: std.Io,
     cwd: std.Io.Dir,
@@ -86,7 +88,7 @@ fn emitHeaderForRoot(
     try uw.print("#include \"{s}\"\n", .{fname});
 }
 
-fn emitVerifyExprForRoot(
+noinline fn emitVerifyExprForRoot(
     uw: *std.Io.Writer,
     comptime root: tree.Root,
     comptime backend: c.BackendKind,
@@ -753,7 +755,7 @@ fn lookupDiskUnit(disk_units: []const kg_common.PortableUnit, name: []const u8) 
     return null;
 }
 
-fn emitDeviceRootMsl(
+noinline fn emitDeviceRootMsl(
     allocator: std.mem.Allocator,
     disk_units: []const kg_common.PortableUnit,
     outputs: *std.ArrayList(GeneratedFile),
@@ -872,7 +874,7 @@ fn emitDeviceRootMsl(
     });
 }
 
-fn emitDeviceHorizontalMsl(
+noinline fn emitDeviceHorizontalMsl(
     allocator: std.mem.Allocator,
     disk_units: []const kg_common.PortableUnit,
     outputs: *std.ArrayList(GeneratedFile),
