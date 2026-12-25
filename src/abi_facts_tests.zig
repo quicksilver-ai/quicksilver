@@ -216,6 +216,10 @@ test "package versions agree with quickpack.yaml" {
             .manifest_rel = "packages/groups/rdna_attn/quickpack.yaml",
             .source = .{ .exempt = "native AMD RDNA assembly attention kernel group package; no Zig/C package semver constant" },
         },
+        .{
+            .manifest_rel = "packages/groups/rdna_recurrent/quickpack.yaml",
+            .source = .{ .exempt = "native AMD RDNA assembly recurrent kernel group package; no Zig/C package semver constant" },
+        },
         .{ .manifest_rel = "packages/quickbatch/quickpack.yaml", .source = .quickbatch_live },
         .{
             .manifest_rel = "packages/quickdevice/quickpack.yaml",

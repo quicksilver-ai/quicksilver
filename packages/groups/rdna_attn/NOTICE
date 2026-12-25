@@ -14,6 +14,14 @@ ROCm/plasm (https://github.com/ROCm/plasm)
 Commit: 03a86340fd07f29eeaeb0d4f21139b60143998b2 (ROCm/plasm PR #104)
 Files:  kernels/gfx1151/qsa_topk.s
         kernels/gfx1201/qsa_topk.s (GFX12 ISA translation of arch/gfx1151/engines/qwen4ctx/qsa_topk.s)
+        kernels/gfx1151/qsa_score.s
+        kernels/gfx1201/qsa_score.s (GFX12 ISA translation of arch/gfx1151/engines/qwen4ctx/qsa_score.s)
+        kernels/gfx1151/qsa_attn.s
+        kernels/gfx1201/qsa_attn.s (GFX12 ISA translation of arch/gfx1151/engines/qwen4ctx/qsa_attn.s)
+        kernels/gfx1151/qsa_combine.s
+        kernels/gfx1201/qsa_combine.s (GFX12 ISA translation of arch/gfx1151/engines/qwen4ctx/qsa_combine.s)
+        kernels/gfx1151/qsa_attn_pf.s
+        kernels/gfx1201/qsa_attn_pf.s (GFX12 ISA translation of arch/gfx1151/engines/qwen4ctx/qsa_attn_pf.s)
 Copyright (c) 2026 Plasm Contributors
 Licensed under the MIT License.
 
