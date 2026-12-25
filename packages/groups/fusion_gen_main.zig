@@ -1011,6 +1011,33 @@ fn appendMetalUnitsOutput(
     try outputs.append(allocator, .{ .fname = metal_units_fname, .data = metal_units_src });
 }
 
+/// Shared `.qkh.hpp` headers kept in `packages/groups/fusion/kernels/` for external
+/// downstream consumers after all in-repo prototype graphs referencing them were removed
+/// (#1644). Registering them in `manifest.tsv` keeps AOT verification active on every CI
+/// run while preserving `scripts/check-kernel-groups-aot.sh`'s fail-closed check.
+const EXTERNAL_CONSUMER_HEADERS = [_]struct {
+    hdr_name: []const u8,
+    owner_tag: []const u8,
+    backends: c.BackendMask,
+    is_metal4: bool,
+    math_modes: MathModeMask,
+}{
+    .{
+        .hdr_name = "fusion/drf04_hooks.qkh.hpp",
+        .owner_tag = "external_consumer",
+        .backends = .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false },
+        .is_metal4 = false,
+        .math_modes = .{ .mlx_safe = true },
+    },
+    .{
+        .hdr_name = "fusion/head_norm_rope_core.qkh.hpp",
+        .owner_tag = "external_consumer",
+        .backends = .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false },
+        .is_metal4 = false,
+        .math_modes = .{ .mlx_safe = true },
+    },
+};
+
 fn emitDeviceMslBundle(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1057,6 +1084,11 @@ fn emitDeviceMslBundle(
             .root => |rs| try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, rs),
             .horizontal => |hs| try emitDeviceHorizontalMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, hs),
         }
+    }
+
+    for (EXTERNAL_CONSUMER_HEADERS) |ext| {
+        if (lookupDiskUnit(disk_units, ext.hdr_name) == null) return error.MissingKernelHeader;
+        try recordHeaderManifest(allocator, &manifest_headers, ext.hdr_name, ext.owner_tag, ext.backends, ext.is_metal4, ext.math_modes);
     }
 
     try appendMetalUnitsOutput(allocator, &outputs, mod_entries.items);
@@ -1435,6 +1467,10 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
         }
     }
 
+    for (EXTERNAL_CONSUMER_HEADERS) |ext| {
+        try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ext.hdr_name);
+    }
+
     const out_dir = try std.fs.path.join(a, &.{ tmp_abs, "out_dev" });
     defer a.free(out_dir);
     try emitDeviceMslBundle(a, io, out_dir, stub_paths.items);
@@ -1446,6 +1482,8 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
     var found_epilogues_hdr = false;
     var found_mlx_silu_unit = false;
     var found_mlx_hooks_hdr = false;
+    var found_drf04_hdr = false;
+    var found_head_norm_rope_hdr = false;
     var lines = std.mem.splitScalar(u8, manifest_bytes, '\n');
     _ = lines.next(); // header
     while (lines.next()) |line| {
@@ -1478,11 +1516,25 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
             try std.testing.expectEqualStrings("metal3.2", metal_std);
             try std.testing.expectEqualStrings("mlx_safe", math_modes);
         }
+        if (std.mem.eql(u8, kind, "header") and std.mem.eql(u8, path, "drf04_hooks.qkh.hpp")) {
+            found_drf04_hdr = true;
+            try std.testing.expectEqualStrings("metal", backends);
+            try std.testing.expectEqualStrings("metal3.2", metal_std);
+            try std.testing.expectEqualStrings("mlx_safe", math_modes);
+        }
+        if (std.mem.eql(u8, kind, "header") and std.mem.eql(u8, path, "head_norm_rope_core.qkh.hpp")) {
+            found_head_norm_rope_hdr = true;
+            try std.testing.expectEqualStrings("metal", backends);
+            try std.testing.expectEqualStrings("metal3.2", metal_std);
+            try std.testing.expectEqualStrings("mlx_safe", math_modes);
+        }
     }
     try std.testing.expect(found_splitk2_s2);
     try std.testing.expect(found_epilogues_hdr);
     try std.testing.expect(found_mlx_silu_unit);
     try std.testing.expect(found_mlx_hooks_hdr);
+    try std.testing.expect(found_drf04_hdr);
+    try std.testing.expect(found_head_norm_rope_hdr);
 
     // Embedded MLX prelude is prepended automatically when only `.qkh.hpp` headers are passed on CLI.
     const mlx_silu_src = try tmp.dir.readFileAlloc(io, "out_dev/mlx_u1_silu_v_bf16_metal.metal", a, .limited(4 * 1024 * 1024));
@@ -1765,6 +1817,10 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
                 for (hh) |hdr| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, hdr);
             },
         }
+    }
+
+    for (EXTERNAL_CONSUMER_HEADERS) |ext| {
+        try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ext.hdr_name);
     }
 
     // Create a regular file at `not_a_dir` so createDirPath fails after metal_units_* are appended to outputs.
