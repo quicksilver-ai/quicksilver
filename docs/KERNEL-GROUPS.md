@@ -72,7 +72,7 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | `fusion` | `quickgroup-fusion` | The graph model (`src/tree.zig`) and the generator library (`src/params.zig`, `src/codegen.zig`). The smoke, extension, Qwen4 candidate, and Wave 2 model-op nodes, graphs, and build matrices (`src/graphs.zig`, `src/wave2_graphs.zig`, `src/wave2b_graphs.zig`), typed model-op dispatchers and CPU reference oracles (`src/wave2_ops.zig`, `src/wave2b_ops.zig`), and their cores and hooks in `kernels/` (listed in `units.zig`). Standalone portable kernels in `kernels/*.qk.hpp`, each declared in its `.unit` sidecar, with Metal sources in `msl.zig` and a CPU reference in `src/rdna_routing_ref.zig`. | metal, cuda, rdna4, hip | Precompiled; GPU tests and Qwen4 suites only |
 | `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests only |
 | `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests and Qwen4 suites only |
-| `attn` | `quickgroup-attn` | Attention kernels in `shared` and `bf16` parts. The `int8` part has contract types only (`src/int8.zig`). | metal | Precompiled; GPU tests only |
+| `attn` | `quickgroup-attn` | Composable KGDAG attention kernels in `shared`, `bf16` (including PR-10 batched sparse block `b_cap <= 10`), and `int8` (PR-11 256-Q8 NAX SDPA, INT8 quant/V-prep, Flash-INT8 D=128) lanes (`src/graphs.zig`), plus 3 standalone `#1590` speed exceptions (`msl.zig`). | metal | Precompiled; GPU tests only |
 | `formats` | `quickgroup-formats` | Kernels that decode quantized formats to BF16, and a quantize kernel that writes F32 activations as Q8_1 F32 blocks (`kernels/qs_formats_quant.qk.hpp`). | metal, cuda, rdna4, hip | Precompiled; GPU tests only |
 | `llm` | `quickgroup-llm` | The portable `qs.llm` kernels and their ABI. | metal, cuda, rdna4, hip | Imported by the runtime; precompiled |
 | `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. Also stock MLX 0.33.0 kernels (`kernels/qs_mlx_*.metal`). Most are instantiation wrappers: files that instantiate the stock MLX templates in `packages/mlx_stock_metal`. A few, such as the split-K NAX GEMM files, adapt a stock kernel. The fused elementwise kernels for `mlx_compile` combine stock MLX functors into one kernel. Each file's header says which kind it is. | metal | Imported by the runtime; precompiled; the `mlx_*` ABI dispatches the MLX kernels (`src/mlx_compat/stock_*.zig`) |
@@ -141,6 +141,7 @@ flowchart BT
   int8 --> fusion
   attn --> core
   attn --> common
+  attn --> fusion
   elem --> common
   llm --> common
   nax --> common
@@ -439,7 +440,6 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 |---|---|
 | No runtime path selects or calls a fused kernel. Both NAX groups have a dispatch API, but only GPU tests call it. No code registers fused kernels, and no load path resolves a `DispatchTable`. | Registration and load-time selection in #221 ("Registration"), and a runtime caller of the dispatch APIs. |
 | Nothing picks the tier for a model. No package or dependency chooses a tier, and no ruling says which mechanism will. | A ruling under #791, then a serving recipe or a kernel pin to choose the tier. |
-| The Fast 8-bit tier has no attention kernels. The `int8` part of `attn` has types only. | INT8 attention kernels in `packages/groups/attn` (#221). |
 
 <details>
 <summary>Smaller gaps</summary>

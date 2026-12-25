@@ -25,18 +25,21 @@ const codegen = fusion.codegen;
 const graphs = fusion.graphs;
 const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
+const attn_graphs = @import("attn_graphs");
 
 const ALL_PHASE1_AOT_MATRIX =
     graphs.PHASE1_AOT_MATRIX_HEAD ++
     nax_int8_graphs.PHASE1_AOT_MATRIX ++
     graphs.PHASE1_AOT_MATRIX_TAIL ++
-    nax_bf16_graphs.PHASE1_AOT_MATRIX;
+    nax_bf16_graphs.PHASE1_AOT_MATRIX ++
+    attn_graphs.PHASE1_AOT_MATRIX;
 
 const ALL_DEVICE_SMOKE_GRAPHS =
     graphs.DEVICE_SMOKE_GRAPHS_HEAD ++
     nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
     graphs.DEVICE_SMOKE_GRAPHS_TAIL ++
-    nax_bf16_graphs.DEVICE_SMOKE_GRAPHS;
+    nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
+    attn_graphs.DEVICE_SMOKE_GRAPHS;
 
 const FUSION_INC_PREFIX = "fusion/";
 
@@ -519,7 +522,7 @@ fn emitDeviceRootMsl(
     const rid = root.id();
     const be_name = backend.endpointName();
     const abi = comptime params.deriveRootAbiLayout(root, backend);
-    const is_metal4 = comptime (root == .matmul);
+    const is_metal4 = comptime (root == .matmul or (root == .map and root.map.metal_std == .metal4_0));
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
     const math_modes = try MathModeMask.fromMode(comptime c.pipelineMathMode(order, group), rid);
 
@@ -1153,37 +1156,55 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     var dev_smoke: usize = 0;
     var dev_nax_bf16: usize = 0;
     var dev_nax_int8: usize = 0;
+    var dev_attn: usize = 0;
+    var dev_attn_precise: usize = 0;
     inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
         switch (entry.group) {
             .qwen4 => dev_qwen4 += 1,
             .smoke => dev_smoke += 1,
             .nax_bf16 => dev_nax_bf16 += 1,
             .nax_int8 => dev_nax_int8 += 1,
+            .attn => dev_attn += 1,
+            .attn_precise => dev_attn_precise += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 18), dev_smoke);
     try std.testing.expectEqual(@as(usize, 31), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
-    try std.testing.expectEqual(ALL_DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
+    try std.testing.expectEqual(@as(usize, 21), dev_attn);
+    try std.testing.expectEqual(@as(usize, 3), dev_attn_precise);
+    try std.testing.expectEqual(
+        ALL_DEVICE_SMOKE_GRAPHS.len,
+        dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_attn + dev_attn_precise,
+    );
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
     var aot_nax_bf16: usize = 0;
     var aot_nax_int8: usize = 0;
+    var aot_attn: usize = 0;
+    var aot_attn_precise: usize = 0;
     inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
         switch (entry.group) {
             .qwen4 => aot_qwen4 += 1,
             .smoke => aot_smoke += 1,
             .nax_bf16 => aot_nax_bf16 += 1,
             .nax_int8 => aot_nax_int8 += 1,
+            .attn => aot_attn += 1,
+            .attn_precise => aot_attn_precise += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 40), aot_smoke);
     try std.testing.expectEqual(@as(usize, 31), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
-    try std.testing.expectEqual(ALL_PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
+    try std.testing.expectEqual(@as(usize, 21), aot_attn);
+    try std.testing.expectEqual(@as(usize, 3), aot_attn_precise);
+    try std.testing.expectEqual(
+        ALL_PHASE1_AOT_MATRIX.len,
+        aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_attn + aot_attn_precise,
+    );
 }
 
 test "gen_main (#962): emitDeviceRootMsl failing allocator has no double-free or leak" {

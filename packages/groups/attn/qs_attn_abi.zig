@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-owner host/device launch ABI for `quickgroup-attn` (#519 D1).
+//! Single-owner host/device launch ABI for the 3 retained `#1590` standalone Metal kernels
+//! in `quickgroup-attn` (`#519 D1`). All KGDAG attention kernels derive their launch ABI
+//! directly from `packages/groups/attn/src/graphs.zig`.
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 
@@ -49,101 +51,16 @@ pub const QsAttnLanePartialParams = extern struct {
     v_ss: i64,
 };
 
-pub const QsAttnLaneTailParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
-
-    P: i32,
-    PT: i32,
-    W: i32,
-    ncb: i32,
-    ca: i32,
-    rpa: i32,
-    gqa: i32,
-    maxd: i32,
-    tsg: i32,
-    scale: f32,
-    k_sh: i64,
-    k_ss: i64,
-    v_sh: i64,
-    v_ss: i64,
-};
-
-pub const QsAttnLaneMergeParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
-
-    gqa: i32,
-    ck: i32,
-    pt: i32,
-    w: i32,
-    ncb: i32,
-    ca: i32,
-    rpa: i32,
-    hkv: i32,
-};
-
-pub const QsAttnQkvPackedParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
-
-    hkv: i32,
-    gqa: i32,
-    tq: i32,
-    tk: i32,
-    nsplit: i32,
-    scale: f32,
-    kq_sh: i64,
-    kq_ss: i64,
-    ks_sh: i64,
-    ks_ss: i64,
-    vq_sh: i64,
-    vq_ss: i64,
-    vs_sh: i64,
-    vs_ss: i64,
-};
-
-pub const QsAttnSplitMergeParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
-
-    hkv: i32,
-    m_pad: i32,
-    gqa: i32,
-    tq: i32,
-    nsplit: i32,
-    head_dim: i32,
-    _pad0: i32 = 0,
-    _pad1: i32 = 0,
-};
-
 pub const PARAMS_TYPES = .{
     QsAttnDenseNaxParams,
     QsAttnLanePartialParams,
-    QsAttnLaneTailParams,
-    QsAttnLaneMergeParams,
-    QsAttnQkvPackedParams,
-    QsAttnSplitMergeParams,
 };
 
-pub const HEADER_PATH: []const u8 = "packages/groups/attn/kernels/shared/qs_attn_abi.h";
-pub const HEADER_MARKER: []const u8 = "#include \"qs_attn_abi.h\"";
-
-/// Portable C++14/Metal/CUDA/HIP header for `attn_merge.qk.hpp`.
-pub const PORTABLE_HEADER: []const u8 =
-    "// SPDX-License-Identifier: Apache-2.0\n" ++
-    "// Generated from packages/groups/attn/qs_attn_abi.zig (#519 D1). Do not edit by hand.\n" ++
-    "#ifndef QS_ATTN_ABI_H\n#define QS_ATTN_ABI_H\n\n" ++
-    kernel_abi.portableStruct(QsAttnLaneMergeParams) ++ "\n" ++
-    kernel_abi.portableStruct(QsAttnSplitMergeParams) ++
-    "\n#endif\n";
-
-/// Metal-only generated headers spliced into `attn_*_bf16.metal`.
+/// Metal-only generated headers spliced into the retained `#1590` standalone units.
 pub const DENSE_NAX_MSL_HEADER: []const u8 =
     "// Generated from packages/groups/attn/qs_attn_abi.zig (#519 D1)\n" ++
     kernel_abi.mslStruct(QsAttnDenseNaxParams);
 
 pub const LANE_MSL_HEADER: []const u8 =
     "// Generated from packages/groups/attn/qs_attn_abi.zig (#519 D1)\n" ++
-    kernel_abi.mslStruct(QsAttnLanePartialParams) ++ "\n" ++
-    kernel_abi.mslStruct(QsAttnLaneTailParams);
-
-pub const QKV_PACKED_MSL_HEADER: []const u8 =
-    "// Generated from packages/groups/attn/qs_attn_abi.zig (#519 D1)\n" ++
-    kernel_abi.mslStruct(QsAttnQkvPackedParams);
+    kernel_abi.mslStruct(QsAttnLanePartialParams);

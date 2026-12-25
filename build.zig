@@ -1945,6 +1945,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
         },
     });
+    const kg_attn_graphs_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/attn/src/graphs.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
 
     const kg_fusion_gen_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/fusion_gen_main.zig"),
@@ -1955,6 +1963,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
+            .{ .name = "attn_graphs", .module = kg_attn_graphs_host_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
@@ -3622,6 +3631,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common", .module = kg_common_host_mod },
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
+            .{ .name = "attn_graphs", .module = kg_attn_graphs_host_mod },
             .{ .name = "nax_bf16_air_proofs", .module = kg_nax_bf16_air_proofs_mod },
             .{ .name = "nax_int8_air_proofs", .module = kg_nax_int8_air_proofs_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
@@ -4169,13 +4179,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_attn_msl", .module = core.quickgroup_attn_msl },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });
+    addKernelGroupUnitImports(b, "attn", kg_attn_mod);
     kg_attn_mod.addAnonymousImport("quickpack.yaml", .{
         .root_source_file = b.path("packages/groups/attn/quickpack.yaml"),
-    });
-    kg_attn_mod.addAnonymousImport("backends.tsv", .{
-        .root_source_file = gen_units_dir.path(b, "backends/attn.tsv"),
     });
     kg_attn_mod.addAnonymousImport("NOTICE", .{
         .root_source_file = b.path("packages/groups/attn/NOTICE"),
@@ -4185,8 +4195,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_attn", .module = kg_attn_mod },
-            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });
     const kg_attn_tests = addQsTest(b, "quickgroup-attn-test", kg_attn_test_mod, filters);
@@ -4381,6 +4393,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
+            .{ .name = "attn_graphs", .module = kg_attn_graphs_host_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });

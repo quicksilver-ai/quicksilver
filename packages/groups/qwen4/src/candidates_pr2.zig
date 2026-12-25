@@ -9,6 +9,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const kg_fusion = @import("quickgroup_fusion");
+const attn_graphs = @import("attn_graphs");
 const fusion_gen = @import("qs_fusion_generated");
 const ctl = @import("controls.zig");
 
@@ -80,8 +81,10 @@ comptime {
 
 // Comptime proof (R1): every PR 2 generated candidate MUST resolve to `KernelGroup.qwen4` / `.mlx_safe`.
 comptime {
+    if (attn_graphs.graphGroup("qwen4_kit02_kv_pair_append_d256") != .qwen4) {
+        @compileError("PR 2 candidate graph must have KernelGroup.qwen4: qwen4_kit02_kv_pair_append_d256");
+    }
     const ids = [_][]const u8{
-        "qwen4_kit02_kv_pair_append_d256",
         "qwen4_moe19_unpack_hint4l_g16_v4_3",
         "qwen4_head04_hint8_to_q2_g64_k2048",
         "qwen4_head04_hint8_to_q4_g64_k2048",
@@ -138,7 +141,7 @@ comptime {
     }
     const g = kg_fusion.graphs;
     const params_checks = [_]struct { root: kg_fusion.tree.Root, emitted: bool }{
-        .{ .root = g.graph_qwen4_kit02_kv_pair_append_d256.single, .emitted = fusion_gen.qwen4_kit02_kv_pair_append_d256_metal_has_params },
+        .{ .root = attn_graphs.graph_qwen4_kit02_kv_pair_append_d256.single, .emitted = fusion_gen.qwen4_kit02_kv_pair_append_d256_metal_has_params },
         .{ .root = g.graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single, .emitted = fusion_gen.qwen4_moe19_unpack_hint4l_g16_v4_3_metal_has_params },
         .{ .root = g.graph_qwen4_head04_hint8_to_q2_g64_k2048.single, .emitted = fusion_gen.qwen4_head04_hint8_to_q2_g64_k2048_metal_has_params },
         .{ .root = g.graph_qwen4_head04_hint8_to_q4_g64_k2048.single, .emitted = fusion_gen.qwen4_head04_hint8_to_q4_g64_k2048_metal_has_params },
@@ -201,7 +204,7 @@ pub fn launchDagKit02(
     seq_off: u32,
 ) !void {
     const g = kg_fusion.graphs;
-    const root = g.graph_qwen4_kit02_kv_pair_append_d256.single;
+    const root = attn_graphs.graph_qwen4_kit02_kv_pair_append_d256.single;
     const ticket = (try ctl.validateDagKernel(fusion_gen.qwen4_kit02_kv_pair_append_d256_metal_fn, &.{ k_new, v_new }, &.{ k_cache, v_cache })).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_kit02_kv_pair_append_d256_metal_fn,
@@ -221,7 +224,7 @@ pub fn launchDagKit02(
     try enc.setTensorReadOnly(v_new, fusionBufSlot(root, "v_new"));
     try enc.setTensor(k_cache, fusionBufSlot(root, "k_cache"));
     try enc.setTensor(v_cache, fusionBufSlot(root, "v_cache"));
-    try bindParamsIfRequired(root, fusion_gen.qwen4_kit02_kv_pair_append_d256_metal_has_params, g.Qwen4Kit02KvPairAppendD256Params, enc, params);
+    try bindParamsIfRequired(root, fusion_gen.qwen4_kit02_kv_pair_append_d256_metal_has_params, attn_graphs.Qwen4Kit02KvPairAppendD256Params, enc, params);
     try enc.launchThreadgroups(ticket, .{ ntgs, 1, 1 }, .{ 256, 1, 1 });
 }
 
