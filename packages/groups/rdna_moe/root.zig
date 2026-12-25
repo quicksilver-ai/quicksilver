@@ -10,6 +10,7 @@ const std = @import("std");
 const common_header = @import("quickgroup_common_header");
 const common = @import("quickgroup_common");
 const qf = @import("quickformats");
+const rdna_routing = @import("quickgroup_fusion").rdna_routing_ref;
 
 pub const hsaco = common.hsaco_validator;
 
@@ -192,10 +193,12 @@ pub const DECODE_UNIQ_SENTINEL: u32 = 0xFFFF_FFFF;
 /// 64-byte kernarg ABI for `k_moe_gu_{iq4xs,q4k,q5k}_b8_sr` (FP32 out) and `*_b8_sr_q8` (Q8_1 out).
 ///
 /// Deduplication worklist (built once per layer by `qs_fusion_moe_dedup_u32` / `decodeMoeDedupB8Ref`):
-///   - `uniq_ids [64] u32`: unique expert IDs in `0..255` (`0xFFFF_FFFF` sentinel for unused slots).
+///   - `uniq_ids [64] u32`: unique expert IDs sorted ascending (`0xFFFF_FFFF` sentinel for unused slots),
+///     emitted by the single-owner dedup kernel `qs_fusion_moe_dedup_u32` (`rdna_routing_ref.moeDedup`).
 ///   - `uniq_mask [64] u32`: 8-bit bitmask of active tokens `t in 0..7` routing to unique expert `u`.
-///   - `uniq_slots [64 * 8] u8`: for `(u, t)`, which top-8 slot `j in 0..7` of token `t` owns expert `uniq_ids[u]`.
-/// Each unique expert weight is read ONCE and scattered to `(tok, uniq_slots[u * 8 + tok])`.
+///   - `uniq_slots [64] u32`: packed 4-bit nibble map per unique expert `u`, where
+///     `slot(t) = (uniq_slots[u] >> (4 * t)) & 7` (loaded via `s_load_b32 s41, uniq_slots + u*4`).
+/// Each unique expert weight is read ONCE and scattered to `(tok, slot(tok))`.
 pub const DecodeMoeGuB8SrKernarg = extern struct {
     /// `+0x00`: output buffer `[B, 8, N]` — FP32 for `*_b8_sr`, Q8_1 F32 (40 B/32 elems) for `*_b8_sr_q8`.
     out_base: u64,
@@ -209,12 +212,12 @@ pub const DecodeMoeGuB8SrKernarg = extern struct {
     uniq_ids: u64,
     /// `+0x28`: dedup active-token bitmask `[64] u32` (bit `t` set iff token `t` routes to `uniq_ids[u]`).
     uniq_mask: u64,
-    /// `+0x30`: dedup per-token slot index `[64][8] u8` (`slot in 0..7` where token `t` placed `uniq_ids[u]`).
+    /// `+0x30`: dedup packed 4-bit nibble slot map `[64] u32` (`slot(t) = (uniq_slots[u] >> (4*t)) & 7`).
     uniq_slots: u64,
-    /// `+0x38`: byte stride between consecutive experts in `w_gate` and `w_up`.
+    /// `+0x38`: hidden dimension `K` (multiple of 256; `s38` -> `s12 = K >> 8` superblocks, `s42 = K >> 10`).
+    k: u32,
+    /// `+0x3C`: byte stride between consecutive experts in `w_gate` and `w_up` (`s39`, e.g. `512 * row_bytes`).
     exp_stride: u32,
-    /// `+0x3C`: reserved zero padding to 64 bytes.
-    reserved: u32 = 0,
 };
 
 /// 64-byte kernarg ABI for `k_moe_dn_{q5k,q6k}_b8_pipe` (2x double-buffered pipelined decode MoE down).
@@ -234,11 +237,11 @@ pub const DecodeMoeDnB8PipeKernarg = extern struct {
     uniq_ids: u64,
     /// `+0x28`: dedup active-token bitmask `[64] u32`.
     uniq_mask: u64,
-    /// `+0x30`: dedup per-token slot index `[64][8] u8`.
+    /// `+0x30`: dedup packed 4-bit nibble slot map `[64] u32` (`slot(t) = (uniq_slots[u] >> (4*t)) & 7`).
     uniq_slots: u64,
-    /// `+0x38`: byte stride between consecutive experts in `w_down`.
+    /// `+0x38`: byte stride between consecutive experts in `w_down` (`s34`, e.g. `2048 * row_bytes`).
     exp_stride: u32,
-    /// `+0x3C`: reserved zero padding to 64 bytes.
+    /// `+0x3C`: reserved zero padding to 64 bytes (ignored by `k_moe_dn_*_b8_pipe`).
     reserved: u32 = 0,
 };
 
@@ -281,9 +284,10 @@ pub const DECODE_MOE_SPECS = [_]DecodeMoeSpec{
 comptime {
     @setEvalBranchQuota(10_000_000);
     if (@sizeOf(DecodeMoeGuB8SrKernarg) != 64) @compileError("DecodeMoeGuB8SrKernarg must be 64 bytes");
-    if (@offsetOf(DecodeMoeGuB8SrKernarg, "exp_stride") != 0x38) @compileError("exp_stride offset mismatch");
+    if (@offsetOf(DecodeMoeGuB8SrKernarg, "k") != 0x38) @compileError("gu k offset mismatch");
+    if (@offsetOf(DecodeMoeGuB8SrKernarg, "exp_stride") != 0x3C) @compileError("gu exp_stride offset mismatch");
     if (@sizeOf(DecodeMoeDnB8PipeKernarg) != 64) @compileError("DecodeMoeDnB8PipeKernarg must be 64 bytes");
-    if (@offsetOf(DecodeMoeDnB8PipeKernarg, "exp_stride") != 0x38) @compileError("exp_stride offset mismatch");
+    if (@offsetOf(DecodeMoeDnB8PipeKernarg, "exp_stride") != 0x38) @compileError("dn exp_stride offset mismatch");
     for (PREFILL_MOE_SPECS) |spec| {
         const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
         const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
@@ -795,52 +799,12 @@ test "quickgroup-rdna-moe: group worklists (BM=16/32) + end-to-end IQ4_XS/Q4_K/Q
     );
 }
 
-/// Builds the `(uniq_ids, uniq_mask, uniq_slots)` decode MoE dedup worklist for `batch` (1..8)
-/// tokens matching `qs_fusion_moe_dedup_u32` and consumed by all 8 `k_moe_{gu,dn}_*_b8_*` kernels.
-pub fn decodeMoeDedupB8Ref(
-    topk_ids: []const u32,
-    batch: usize,
-    uniq_ids: *[MAX_DECODE_UNIQUE_EXPERTS]u32,
-    uniq_mask: *[MAX_DECODE_UNIQUE_EXPERTS]u32,
-    uniq_slots: *[MAX_DECODE_UNIQUE_EXPERTS * 8]u8,
-) MoeRefError!usize {
-    if (batch == 0 or batch > 8) return MoeRefError.InvalidChunkSize;
-    if (topk_ids.len < batch * TOP_K_EXPERTS) return MoeRefError.BufferTooSmall;
-    @memset(uniq_ids, DECODE_UNIQ_SENTINEL);
-    @memset(uniq_mask, 0);
-    @memset(uniq_slots, 0);
-
-    var n_uniq: usize = 0;
-    for (0..batch) |t| {
-        for (0..TOP_K_EXPERTS) |j| {
-            const e = topk_ids[t * TOP_K_EXPERTS + j];
-            if (e >= NUM_EXPERTS) return MoeRefError.InvalidExpertId;
-            for (0..j) |prev| {
-                if (topk_ids[t * TOP_K_EXPERTS + prev] == e) return MoeRefError.DuplicateExpertForToken;
-            }
-            var found: ?usize = null;
-            for (0..n_uniq) |u| {
-                if (uniq_ids[u] == e) {
-                    found = u;
-                    break;
-                }
-            }
-            const u_idx = found orelse blk: {
-                const u = n_uniq;
-                uniq_ids[u] = e;
-                n_uniq += 1;
-                break :blk u;
-            };
-            uniq_mask[u_idx] |= (@as(u32, 1) << @intCast(t));
-            uniq_slots[u_idx * 8 + t] = @intCast(j);
-        }
-    }
-    return n_uniq;
-}
-
 /// Single-owner CPU reference for all 6 single-read B=8 decode MoE gate+up+SwiGLU kernels:
 ///   - `k_moe_gu_{iq4xs,q4k,q5k}_b8_sr` (`out_f32` non-null, `out_q8` null)
 ///   - `k_moe_gu_{iq4xs,q4k,q5k}_b8_sr_q8` (`out_q8` non-null, inline Q8_1 F32)
+/// Consumes `(uniq_ids, uniq_mask, uniq_slots)` emitted by the single-owner dedup kernel
+/// `qs_fusion_moe_dedup_u32` (`rdna_routing_ref.moeDedup`), where `uniq_slots[u]` packs 4-bit
+/// nibbles `slot(t) = (uniq_slots[u] >> (4 * t)) & 7`.
 pub fn decodeMoeGuB8SrRef(
     allocator: std.mem.Allocator,
     x_q8_1: []const u8,
@@ -848,7 +812,7 @@ pub fn decodeMoeGuB8SrRef(
     w_up_exps: []const u8,
     uniq_ids: *const [MAX_DECODE_UNIQUE_EXPERTS]u32,
     uniq_mask: *const [MAX_DECODE_UNIQUE_EXPERTS]u32,
-    uniq_slots: *const [MAX_DECODE_UNIQUE_EXPERTS * 8]u8,
+    uniq_slots: *const [MAX_DECODE_UNIQUE_EXPERTS]u32,
     out_f32: ?[]f32,
     out_q8: ?[]u8,
     batch: usize,
@@ -904,7 +868,7 @@ pub fn decodeMoeGuB8SrRef(
 
         for (0..batch) |t| {
             if ((mask & (@as(u32, 1) << @intCast(t))) == 0) continue;
-            const slot: usize = uniq_slots[u * 8 + t];
+            const slot: usize = @intCast((uniq_slots[u] >> @intCast(t * 4)) & 7);
             const xr = x_deq[t * k ..][0..k];
             for (0..n) |ni| {
                 var g: f64 = 0.0;
@@ -932,7 +896,8 @@ pub fn decodeMoeGuB8SrRef(
 
 /// Single-owner CPU reference for both pipelined B=8 decode MoE down kernels
 /// (`k_moe_dn_q5k_b8_pipe`, `k_moe_dn_q6k_b8_pipe`): reads each unique expert's down weight ONCE
-/// across its active tokens, multiplies by `topk_w[t, slot]`, and accumulates into `out_f32 [B, n_out]`.
+/// across its active tokens using nibble-packed `uniq_slots[u]`, multiplies by `topk_w[t, slot]`,
+/// and accumulates into `out_f32 [B, n_out]`.
 pub fn decodeMoeDnB8PipeRef(
     allocator: std.mem.Allocator,
     h_q8_1: []const u8,
@@ -940,7 +905,7 @@ pub fn decodeMoeDnB8PipeRef(
     topk_w: []const f32,
     uniq_ids: *const [MAX_DECODE_UNIQUE_EXPERTS]u32,
     uniq_mask: *const [MAX_DECODE_UNIQUE_EXPERTS]u32,
-    uniq_slots: *const [MAX_DECODE_UNIQUE_EXPERTS * 8]u8,
+    uniq_slots: *const [MAX_DECODE_UNIQUE_EXPERTS]u32,
     out_f32: []f32,
     batch: usize,
     k_ffn: usize,
@@ -981,7 +946,7 @@ pub fn decodeMoeDnB8PipeRef(
             };
             for (0..batch) |t| {
                 if ((mask & (@as(u32, 1) << @intCast(t))) == 0) continue;
-                const slot: usize = uniq_slots[u * 8 + t];
+                const slot: usize = @intCast((uniq_slots[u] >> @intCast(t * 4)) & 7);
                 const h_off = (t * TOP_K_EXPERTS + slot) * h_row_b;
                 qf.dequantizeRow(.q8_1_f32, h_q8_1[h_off .. h_off + h_row_b], h_deq) catch {
                     return MoeRefError.BufferTooSmall;
@@ -1023,8 +988,18 @@ test "quickgroup-rdna-moe: decode dedup -> single-read gate+up (FP32 & Q8_1) -> 
 
     var uniq_ids: [MAX_DECODE_UNIQUE_EXPERTS]u32 = undefined;
     var uniq_mask: [MAX_DECODE_UNIQUE_EXPERTS]u32 = undefined;
-    var uniq_slots: [MAX_DECODE_UNIQUE_EXPERTS * 8]u8 = undefined;
-    const n_uniq = try decodeMoeDedupB8Ref(topk_ids, batch, &uniq_ids, &uniq_mask, &uniq_slots);
+    var uniq_slots: [MAX_DECODE_UNIQUE_EXPERTS]u32 = undefined;
+    var n_uniq: u32 = 0;
+    try rdna_routing.moeDedup(
+        topk_ids,
+        &uniq_ids,
+        &uniq_mask,
+        &uniq_slots,
+        &n_uniq,
+        batch,
+        TOP_K_EXPERTS,
+        MAX_DECODE_UNIQUE_EXPERTS,
+    );
     try std.testing.expect(n_uniq >= TOP_K_EXPERTS and n_uniq <= n_exp);
 
     const x_f32 = try a.alloc(f32, batch * k_in);

@@ -464,18 +464,31 @@ pub const DecodeMatmulSpec = struct {
 };
 
 pub const DECODE_MATMUL_SPECS = [_]DecodeMatmulSpec{
+    // `k_gemv_q4_0_b8_fast.s`: +0x00..0x24 DecodeGemvB8Kernarg; 2-wave Q4_0xQ8_1 dot + LDS reduce -> FP32 y[t, r]
     .{ .entry = "k_gemv_q4_0_b8_fast", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 64, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_gemv_q4_0_b8_fast.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q4_0_b8_fast.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q4_0_b8_fast.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q4_0_b8_fast.s") },
+    // `k_gemv_q4_0_b8_k512.s`: +0x00..0x24 DecodeGemvB8Kernarg; 1-wave K=512 Q4_0xQ8_1 dot -> FP32 y[t, r]
     .{ .entry = "k_gemv_q4_0_b8_k512", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q4_0_b8_k512.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q4_0_b8_k512.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q4_0_b8_k512.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q4_0_b8_k512.s") },
+    // `k_gemv_q4_0.s`: +0x00..0x1C DecodeGemvB1Kernarg; B=1 Q4_0xQ8_1 dot -> FP32 y[r]
     .{ .entry = "k_gemv_q4_0", .kernarg_kind = .gemv_b1, .kernarg_bytes = 32, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q4_0.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q4_0.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q4_0.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q4_0.s") },
+    // `k_gemv_q8_b8_fast.s`: +0x00..0x24 DecodeGemvB8Kernarg; 2-wave Q8_0xQ8_1 dot + LDS reduce -> FP32 y[t, r]
     .{ .entry = "k_gemv_q8_b8_fast", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 64, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_gemv_q8_b8_fast.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q8_b8_fast.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q8_b8_fast.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q8_b8_fast.s") },
+    // `k_gemv_q8_b8_k256.s`: +0x00..0x24 DecodeGemvB8Kernarg; 1-wave K=256 Q8_0xQ8_1 dot -> FP32 y[t, r]
     .{ .entry = "k_gemv_q8_b8_k256", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q8_b8_k256.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q8_b8_k256.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q8_b8_k256.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q8_b8_k256.s") },
+    // `k_gemv_q8_b8_k8192.s`: +0x00..0x24 DecodeGemvB8Kernarg; 8-wave K=8192 Q8_0xQ8_1 dot + LDS reduce -> FP32 y[t, r]
     .{ .entry = "k_gemv_q8_b8_k8192", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 256, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_gemv_q8_b8_k8192.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q8_b8_k8192.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q8_b8_k8192.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q8_b8_k8192.s") },
+    // `k_gemv_q8.s`: +0x00..0x1C DecodeGemvB1Kernarg; B=1 Q8_0xQ8_1 dot -> FP32 y[r]
     .{ .entry = "k_gemv_q8", .kernarg_kind = .gemv_b1, .kernarg_bytes = 32, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q8.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q8.s") },
+    // `k_gemv_q5k.s`: +0x00..0x1C DecodeGemvB1Kernarg; B=1 Q5_KxQ8_1 dot -> FP32 y[r]
     .{ .entry = "k_gemv_q5k", .kernarg_kind = .gemv_b1, .kernarg_bytes = 32, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q5k.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q5k.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q5k.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q5k.s") },
+    // `k_gemv_bf16_b8_fast.s`: +0x00..0x24 DecodeGemvB8Kernarg; 4-wave FP32xBF16 dot + LDS reduce -> FP32 y[t, r]
     .{ .entry = "k_gemv_bf16_b8_fast", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 128, .wg_size = 128, .gfx1151_rel = "kernels/gfx1151/k_gemv_bf16_b8_fast.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_bf16_b8_fast.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_bf16_b8_fast.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_bf16_b8_fast.s") },
+    // `k_shexp_gu_q4_0_b8.s`: +0x00..0x24 DecodeShexpGuB8Kernarg; Q4_0 gate+up SwiGLU -> FP32 out[t, 512] (global_store_b32)
     .{ .entry = "k_shexp_gu_q4_0_b8", .kernarg_kind = .shexp_gu_b8, .kernarg_bytes = 48, .lds_bytes = 64, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_shexp_gu_q4_0_b8.s", .gfx1201_rel = "kernels/gfx1201/k_shexp_gu_q4_0_b8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_shexp_gu_q4_0_b8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_shexp_gu_q4_0_b8.s") },
+    // `k_hc_up_mix_b8.s`: :10..42 Phase-0 silu(hc_lo*0.25)->LDS Q8_1 (stride 2048B), Phase-1 Q8_0 W_up + 0.25*sum(sig*xn)->cur, Phase-2 inline Q8_1->cur_q8
     .{ .entry = "k_hc_up_mix_b8", .kernarg_kind = .hc_up_mix_b8, .kernarg_bytes = 48, .lds_bytes = 3328, .wg_size = 1024, .gfx1151_rel = "kernels/gfx1151/k_hc_up_mix_b8.s", .gfx1201_rel = "kernels/gfx1201/k_hc_up_mix_b8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_hc_up_mix_b8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_hc_up_mix_b8.s") },
+    // `k_lmhead_q4_0_b8_r128.s`: +0x00..0x28 DecodeLmheadR128Kernarg; fixed K=2048, 128-row chunk local argmax (B=8)
     .{ .entry = "k_lmhead_q4_0_b8_r128", .kernarg_kind = .lmhead_r128, .kernarg_bytes = 48, .lds_bytes = 8192, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_lmhead_q4_0_b8_r128.s", .gfx1201_rel = "kernels/gfx1201/k_lmhead_q4_0_b8_r128.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_lmhead_q4_0_b8_r128.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_lmhead_q4_0_b8_r128.s") },
+    // `k_lmhead_q4_0_b1_r128.s`: +0x00..0x28 DecodeLmheadR128Kernarg; fixed K=2048, 128-row chunk local argmax (B=1)
     .{ .entry = "k_lmhead_q4_0_b1_r128", .kernarg_kind = .lmhead_r128, .kernarg_bytes = 48, .lds_bytes = 1024, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_lmhead_q4_0_b1_r128.s", .gfx1201_rel = "kernels/gfx1201/k_lmhead_q4_0_b1_r128.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_lmhead_q4_0_b1_r128.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_lmhead_q4_0_b1_r128.s") },
 };
 

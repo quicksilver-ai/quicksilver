@@ -3977,6 +3977,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
         },
     });
     kg_rdna_moe_mod.addAnonymousImport("backends.tsv", .{
