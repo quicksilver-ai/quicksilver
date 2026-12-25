@@ -148,12 +148,17 @@ pub fn planCopy(
             pfx_len += dyn.len;
         }
     } else {
-        plan.large = out_data_size > std.math.maxInt(u32);
+        // Stock takes `s2`/`v2` only above UINT32_MAX. In `sn`/`vn` the last thread computes `index + N`, which wraps for
+        // the 7 sizes below that, and it then writes past the end.
+        plan.large = out_data_size > op_contract.IndexRule.Width.u32.limit();
         plan.wpt = if (plan.large)
             @max(@as(u32, 1), 8 / @as(u32, @intCast(out_dt.byteSize())))
         else
             get_work_per_thread(out_dt, out_data_size);
-        if (plan.large) {
+        if (plan.large and out_data_size <= std.math.maxInt(u32)) {
+            // One row of threads is enough here, and stock's grid can round up to 2^32.
+            plan.grid_2d = .{ @intCast((out_data_size + plan.wpt - 1) / plan.wpt), 1 };
+        } else if (plan.large) {
             var row_st: [ext.types.MAX_DIMS]i64 = @splat(0);
             const st_slice: []const i64 = if (strides_out.len == data_shape.len)
                 strides_out
@@ -275,6 +280,30 @@ test "stock_copy: each route has the index type that copy.metal gives its kernel
         errdefer std.debug.print("{s}: {s}\n", .{ pfx, line });
         try std.testing.expectEqual(real, route);
     };
+    // The contract states these types too: without `.index` it would say `unread`.
+    const contract = comptime stockCopyContract(.uint8, .uint8);
+    try std.testing.expectEqual(op_contract.IndexRule{ .width = .i32, .counts = .elements_and_reach }, contract.index.get(.int));
+    try std.testing.expectEqual(op_contract.IndexRule{ .width = .u32, .counts = .elements_and_reach }, contract.index.get(.uint));
+    try std.testing.expectEqual(op_contract.IndexRule{ .width = .i64, .counts = .elements_and_reach }, contract.index.get(.int64));
+}
+
+test "stock_copy: the 64-bit kernels start where index + 8 no longer fits in uint (#1666)" {
+    const last: u64 = (1 << 32) - 8;
+    for ([_]struct { shape: [2]i32, size: u64, scalar: []const u8, vector: []const u8, route: StockCopyRoute, grid: [2]u32 }{
+        .{ .shape = .{ 8, 536870911 }, .size = last, .scalar = "sn_copyuint8int8", .vector = "vn_copyuint8int8", .route = .uint, .grid = .{ 0, 0 } },
+        .{ .shape = .{ 3, 1431655763 }, .size = last + 1, .scalar = "s2_copyuint8int8", .vector = "v2_copyuint8int8", .route = .int64, .grid = .{ 1 << 29, 1 } },
+        .{ .shape = .{ 65537, 65535 }, .size = last + 7, .scalar = "s2_copyuint8int8", .vector = "v2_copyuint8int8", .route = .int64, .grid = .{ 1 << 29, 1 } },
+    }) |c| {
+        const strides = [_]i64{ c.shape[1], 1 };
+        const fill = try planCopy(.uint8, .int8, &c.shape, &.{}, &.{}, 1, c.size, .Scalar, false);
+        const copy = try planCopy(.uint8, .int8, &c.shape, &strides, &strides, c.size, c.size, .Vector, false);
+        try std.testing.expectEqualStrings(c.scalar, fill.fnNameZ());
+        try std.testing.expectEqualStrings(c.vector, copy.fnNameZ());
+        for ([_]CopyPlan{ fill, copy }) |plan| {
+            try std.testing.expectEqual(c.route, StockCopyRoute.of(&plan));
+            try std.testing.expectEqual(c.grid, plan.grid_2d);
+        }
+    }
 }
 
 fn comptimeConcat3Z(comptime a: []const u8, comptime b: []const u8, comptime c: []const u8) [:0]const u8 {

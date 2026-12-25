@@ -439,13 +439,15 @@ pub const IndexRule = struct {
         i32,
         u32,
         i64,
-        /// Nobody has read the index type of these kernels. Keeps the limit of `u32`.
+        /// Nobody has read the index type of these kernels. The limit is `index_limit`.
         unread,
 
         pub fn limit(self: Width) u64 {
             return switch (self) {
                 .i32 => std.math.maxInt(i32),
-                .u32, .unread => index_limit,
+                // A kernel that handles up to 8 elements per thread adds 8 to its index, which must not wrap.
+                .u32 => index_limit - 7,
+                .unread => index_limit,
                 .i64 => std.math.maxInt(i64),
             };
         }
@@ -1620,7 +1622,9 @@ test "op_contract: the size limit follows the index width of the route (#1666)" 
     }.f;
     try check(&.{std.math.maxInt(i32)}, null, 0, &.{ .int, .uint, .long, .unread });
     try check(&.{ 2, 1 << 30 }, null, 1 << 31, &.{ .uint, .long, .unread });
-    try check(&.{ 65537, 65535 }, null, (1 << 32) - 1, &.{ .uint, .long, .unread });
+    try check(&.{ 8, 536870911 }, null, (1 << 32) - 8, &.{ .uint, .long, .unread });
+    try check(&.{ 3, 1431655763 }, null, (1 << 32) - 7, &.{ .long, .unread });
+    try check(&.{ 65537, 65535 }, null, (1 << 32) - 1, &.{ .long, .unread });
     try check(&.{ 4, 1 << 30 }, null, 1 << 32, &.{.long});
     // Two elements, the second one far away. Only the reach counts, and `unread` does not look at it.
     try check(&.{ 2, 1 }, &.{ std.math.maxInt(i32), 1 }, 0, &.{ .int, .uint, .long, .unread });

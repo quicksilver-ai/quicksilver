@@ -4204,14 +4204,15 @@ test "gpu: #1666 a table of more than 2^32 elements is sliced, updated, filled a
     }
 }
 
-test "gpu: #1666 copy and fill are right just below, at and above 2^32 elements" {
+test "gpu: #1666 copy and fill are right around 2^32 elements" {
     const m = qs.mlx;
-    for ([_][2]c_int{ .{ 65537, 65535 }, .{ 65536, 65536 }, .{ 641, 6700417 } }, 0..) |shape, i| {
+    // The last size of the 32-bit kernels, the first one of the 64-bit kernels, 2^32 - 1, 2^32 and 2^32 + 1.
+    for ([_][2]c_int{ .{ 8, 536870911 }, .{ 3, 1431655763 }, .{ 65537, 65535 }, .{ 65536, 65536 }, .{ 641, 6700417 } }, [_]usize{ 0, 1, 7, 8, 9 }) |shape, above| {
         errdefer std.debug.print("shape {any}\n", .{shape});
         var l = try Large.init(14);
         defer l.deinit();
         const x = try l.pattern(&shape);
-        try std.testing.expectEqual((1 << 32) - 1 + i, m.mlx_array_size(x));
+        try std.testing.expectEqual((1 << 32) - 8 + above, m.mlx_array_size(x));
         var cast: m.mlx_array = .{};
         try std.testing.expectEqual(0, m.mlx_astype(&cast, x, .int8, l.s));
         _ = l.keep(cast);

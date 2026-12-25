@@ -860,6 +860,17 @@ test "stock_reduce: each contract has the index type that reduce.metal gives its
         const index_type = source[args..std.mem.indexOfScalarPos(u8, source, args, ',').?];
         try std.testing.expectEqualStrings(if (large) "int64_t" else "int", index_type);
     };
+    // The contracts state these types too: without `.index` they would say `unread`.
+    const small: op_contract.IndexRule = .{ .width = .i32, .counts = .elements };
+    const large: op_contract.IndexRule = .{ .width = .i64, .counts = .elements };
+    try std.testing.expectEqual(small, (comptime stockReduceContract(.sum, .int32, false)).index.get(.stock));
+    try std.testing.expectEqual(large, (comptime stockReduceContract(.sum, .int32, true)).index.get(.stock));
+    try std.testing.expectEqual(small, (comptime stockComplexReduceContract(.sum, false)).index.get(.stock));
+    try std.testing.expectEqual(large, (comptime stockComplexReduceContract(.sum, true)).index.get(.stock));
+    // `init_reduce` computes its index with `int64_t`.
+    try std.testing.expect(std.mem.indexOf(u8, source, "out[index.x + grid_dim.x * int64_t(index.y)] = Op::init;") != null);
+    try std.testing.expectEqual(large, (comptime stockInitContract(.sum, .int32)).index.get(.stock));
+    try std.testing.expectEqual(large, (comptime stockComplexInitContract(.sum)).index.get(.stock));
 }
 
 fn comptimeReduceKernelList(comptime op: ReduceOp, comptime in_dt: ext.DType, comptime large_only: bool) []const [:0]const u8 {
