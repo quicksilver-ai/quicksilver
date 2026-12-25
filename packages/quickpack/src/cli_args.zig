@@ -430,6 +430,7 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--tag-only", .value = .none },
             .{ .name = "--yes", .value = .none },
             .{ .name = "--asset", .value = .required, .value_hint = "<path>", .repeatable = true },
+            .{ .name = "--source-archive", .value = .required, .value_hint = "<tar.gz>" },
             .{ .name = "--sign-key", .value = .required, .value_hint = "<pem>" },
             .{ .name = "--package", .value = .required, .value_hint = "<name>" },
             .{ .name = "--remote", .value = .required, .value_hint = "<remote>" },
