@@ -1300,7 +1300,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     };
     const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
     const m40_lv = qs.metal_units.MetalStd.metal4_0.langVer();
-    var expected_checks: usize = 7 + 1;
+    var expected_checks: usize = 8 + 1;
     for (ops_checks) |chk| {
         const u = qs.metal_units.get(chk.id);
         expected_checks += u.modes.len;
