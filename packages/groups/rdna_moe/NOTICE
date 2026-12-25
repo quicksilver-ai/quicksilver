@@ -15,7 +15,10 @@ ROCm/plasm (https://github.com/ROCm/plasm)
 Commit: 03a86340fd07f29eeaeb0d4f21139b60143998b2 (ROCm/plasm PR #104)
 Source: arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py
         arch/gfx1151/engines/qwen4ctx/gfx12_asm.py
+        arch/gfx1201/engines/qwen4/kernels/k_moe_{gu_*_b8_sr,dn_*_b8_pipe}.asm
+        arch/gfx1201/engines/qwen4-dflash2/q4_kernels/k_moe_gu_*_b8_sr_q8.asm
 Files:  kernels/{gfx1151,gfx1201}/pf_gemm_moe_{combine,dn_q5k_c512,dn_q6k_c512,group_c512,gu_iq4xs_c512,gu_q4k_c512,gu_q5k_c512}.s
+        kernels/{gfx1151,gfx1201}/k_moe_{gu_iq4xs_b8_sr,gu_q4k_b8_sr,gu_q5k_b8_sr,gu_iq4xs_b8_sr_q8,gu_q4k_b8_sr_q8,gu_q5k_b8_sr_q8,dn_q5k_b8_pipe,dn_q6k_b8_pipe}.s
 Copyright (c) 2026 Plasm Contributors
 Licensed under the MIT License.
 

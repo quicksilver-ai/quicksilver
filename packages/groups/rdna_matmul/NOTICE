@@ -15,7 +15,9 @@ ROCm/plasm (https://github.com/ROCm/plasm)
 Commit: 03a86340fd07f29eeaeb0d4f21139b60143998b2 (ROCm/plasm PR #104)
 Source: arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py
         arch/gfx1151/engines/qwen4ctx/gfx12_asm.py
+        arch/gfx1201/engines/qwen4/kernels/k_{gemv_*,shexp_gu_q4_0_b8,hc_up_mix_b8,lmhead_q4_0_b*_r128}.asm
 Files:  kernels/{gfx1151,gfx1201}/pf_gemm_{bf16_indexer,bf16_ple,bf16_router,gdn_ba,gdn_in,hc_dn,hc_up,mtp_eh,mtp_hc_dn,mtp_hc_up,mtp_out,mtp_qsa_in,mtp_shexp_dn,mtp_shexp_gu,out,qsa_in,shexp_dn,shexp_gu}_c512.s
+        kernels/{gfx1151,gfx1201}/k_{gemv_q4_0,gemv_q4_0_b8_fast,gemv_q4_0_b8_k512,gemv_q8,gemv_q8_b8_fast,gemv_q8_b8_k256,gemv_q8_b8_k8192,gemv_q5k,gemv_bf16_b8_fast,shexp_gu_q4_0_b8,hc_up_mix_b8,lmhead_q4_0_b8_r128,lmhead_q4_0_b1_r128}.s
 Copyright (c) 2026 Plasm Contributors
 Licensed under the MIT License.
 

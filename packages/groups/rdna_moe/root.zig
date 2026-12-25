@@ -184,8 +184,60 @@ pub const PREFILL_MOE_SPECS = [_]MoeKernelSpec{
     },
 };
 
+/// 64-byte kernarg ABI for `k_moe_gu_{iq4xs,q4k,q5k}_b8_sr` and `*_b8_sr_q8`.
+pub const DecodeMoeGuB8SrKernarg = extern struct {
+    out_base: u64,
+    w_gate: u64,
+    w_up: u64,
+    x_q8_base: u64,
+    uniq_ids: u64,
+    uniq_mask: u64,
+    uniq_slots: u64,
+    exp_stride: u32,
+    reserved: u32 = 0,
+};
+
+/// 64-byte kernarg ABI for `k_moe_dn_{q5k,q6k}_b8_pipe`.
+pub const DecodeMoeDnB8PipeKernarg = extern struct {
+    out_base: u64,
+    w_down: u64,
+    x_q8_base: u64,
+    topk_w: u64,
+    uniq_ids: u64,
+    uniq_mask: u64,
+    uniq_slots: u64,
+    exp_stride: u32,
+    reserved: u32 = 0,
+};
+
+pub const DecodeMoeSpec = struct {
+    entry: []const u8,
+    kernarg_bytes: u32,
+    lds_bytes: u32,
+    wg_size: u16,
+    gfx1151_rel: []const u8,
+    gfx1201_rel: []const u8,
+    gfx1151_asm: []const u8,
+    gfx1201_asm: []const u8,
+};
+
+pub const DECODE_MOE_SPECS = [_]DecodeMoeSpec{
+    .{ .entry = "k_moe_gu_iq4xs_b8_sr", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_iq4xs_b8_sr.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_iq4xs_b8_sr.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_iq4xs_b8_sr.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_iq4xs_b8_sr.s") },
+    .{ .entry = "k_moe_gu_q4k_b8_sr", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q4k_b8_sr.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q4k_b8_sr.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q4k_b8_sr.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q4k_b8_sr.s") },
+    .{ .entry = "k_moe_gu_q5k_b8_sr", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q5k_b8_sr.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q5k_b8_sr.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q5k_b8_sr.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q5k_b8_sr.s") },
+    .{ .entry = "k_moe_gu_iq4xs_b8_sr_q8", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_iq4xs_b8_sr_q8.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_iq4xs_b8_sr_q8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_iq4xs_b8_sr_q8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_iq4xs_b8_sr_q8.s") },
+    .{ .entry = "k_moe_gu_q4k_b8_sr_q8", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q4k_b8_sr_q8.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q4k_b8_sr_q8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q4k_b8_sr_q8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q4k_b8_sr_q8.s") },
+    .{ .entry = "k_moe_gu_q5k_b8_sr_q8", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q5k_b8_sr_q8.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q5k_b8_sr_q8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q5k_b8_sr_q8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q5k_b8_sr_q8.s") },
+    .{ .entry = "k_moe_dn_q5k_b8_pipe", .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_moe_dn_q5k_b8_pipe.s", .gfx1201_rel = "kernels/gfx1201/k_moe_dn_q5k_b8_pipe.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_dn_q5k_b8_pipe.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_dn_q5k_b8_pipe.s") },
+    .{ .entry = "k_moe_dn_q6k_b8_pipe", .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_moe_dn_q6k_b8_pipe.s", .gfx1201_rel = "kernels/gfx1201/k_moe_dn_q6k_b8_pipe.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_dn_q6k_b8_pipe.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_dn_q6k_b8_pipe.s") },
+};
+
 comptime {
-    @setEvalBranchQuota(5_000_000);
+    @setEvalBranchQuota(10_000_000);
+    if (@sizeOf(DecodeMoeGuB8SrKernarg) != 64) @compileError("DecodeMoeGuB8SrKernarg must be 64 bytes");
+    if (@offsetOf(DecodeMoeGuB8SrKernarg, "exp_stride") != 0x38) @compileError("exp_stride offset mismatch");
+    if (@sizeOf(DecodeMoeDnB8PipeKernarg) != 64) @compileError("DecodeMoeDnB8PipeKernarg must be 64 bytes");
+    if (@offsetOf(DecodeMoeDnB8PipeKernarg, "exp_stride") != 0x38) @compileError("exp_stride offset mismatch");
     for (PREFILL_MOE_SPECS) |spec| {
         const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
         const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
@@ -193,6 +245,16 @@ comptime {
             if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("asm_contracts.tsv entry mismatch");
             if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("asm_contracts.tsv kernarg_bytes mismatch");
             if (!c.fp_mode.isPreciseCompatible()) @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
+        }
+    }
+    for (DECODE_MOE_SPECS) |spec| {
+        const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
+        const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
+        for ([_]hsaco.AsmKernelContract{ c11, c12 }) |c| {
+            if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("decode moe asm_contracts.tsv entry mismatch");
+            if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("decode moe asm_contracts.tsv kernarg_bytes mismatch");
+            if (c.lds_bytes != spec.lds_bytes) @compileError("decode moe asm_contracts.tsv lds_bytes mismatch");
+            if (!c.fp_mode.isPreciseCompatible()) @compileError("decode moe asm_contracts.tsv fp_mode is not precise-compatible");
         }
     }
 }
@@ -449,14 +511,16 @@ pub fn pfMoeCombineRef(
     }
 }
 
-// ── Tests: Manifest, Provenance (all 14 .s blobs + mutants), Group + End-to-End MoE Oracle ──
+// ── Tests: Manifest, Provenance (all 30 .s blobs + mutants), Group + End-to-End MoE Oracle ──
 
-test "quickgroup-rdna-moe: manifests, 14 dual-chip contracts, and provenance + tampered mutants" {
+test "quickgroup-rdna-moe: manifests, 30 dual-chip contracts, and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 7), PREFILL_MOE_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 8), DECODE_MOE_SPECS.len);
 
-    var blobs: [PREFILL_MOE_SPECS.len * 2]hsaco.ProvenanceBlob = undefined;
-    for (PREFILL_MOE_SPECS, 0..) |spec, i| {
+    var blobs: [(PREFILL_MOE_SPECS.len + DECODE_MOE_SPECS.len) * 2]hsaco.ProvenanceBlob = undefined;
+    var idx: usize = 0;
+    for (PREFILL_MOE_SPECS) |spec| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
             try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.gfx1151_rel),
@@ -465,8 +529,24 @@ test "quickgroup-rdna-moe: manifests, 14 dual-chip contracts, and provenance + t
             common_header.backends_tsv.UnitMathMode.precise,
             try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.gfx1201_rel),
         );
-        blobs[i * 2 + 0] = .{ .local_path = spec.gfx1151_rel, .bytes = spec.gfx1151_asm };
-        blobs[i * 2 + 1] = .{ .local_path = spec.gfx1201_rel, .bytes = spec.gfx1201_asm };
+        blobs[idx] = .{ .local_path = spec.gfx1151_rel, .bytes = spec.gfx1151_asm };
+        idx += 1;
+        blobs[idx] = .{ .local_path = spec.gfx1201_rel, .bytes = spec.gfx1201_asm };
+        idx += 1;
+    }
+    for (DECODE_MOE_SPECS) |spec| {
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.gfx1151_rel),
+        );
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.gfx1201_rel),
+        );
+        blobs[idx] = .{ .local_path = spec.gfx1151_rel, .bytes = spec.gfx1151_asm };
+        idx += 1;
+        blobs[idx] = .{ .local_path = spec.gfx1201_rel, .bytes = spec.gfx1201_asm };
+        idx += 1;
     }
 
     const pins = [_]hsaco.ProvenancePin{
