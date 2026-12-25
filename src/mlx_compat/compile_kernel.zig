@@ -234,8 +234,10 @@ pub const Kernel = struct {
     }
 
     fn compile(ctx: *root.Context, text: []const u8) ?root.Pipeline {
-        _ = builds_total.fetchAdd(1, .monotonic);
-        return ctx.pipelines.getOrCompile(ctx.dev, text, NAME, .mlx_safe) catch null;
+        var built = false;
+        const pipe = ctx.pipelines.getOrCompileTracked(ctx.dev, text, NAME, .mlx_safe, &built) catch null;
+        if (built) _ = builds_total.fetchAdd(1, .monotonic);
+        return pipe;
     }
 
     /// Arrays of a kernel, the result's strides included.
