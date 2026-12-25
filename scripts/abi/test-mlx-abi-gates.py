@@ -253,6 +253,167 @@ class MlxAbiGatesTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("is out of date", res.stderr)
 
+    def test_112_unexported_detects_direct_dlsym(self) -> None:
+        res_imp = subprocess.run(
+            [sys.executable, "-I", str(REPO_ROOT / "bindings" / "mlx" / "tools" / "unexported.py"), "--print-imports"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_imp.returncode, 0, res_imp.stderr + res_imp.stdout)
+        imports = set(res_imp.stdout.splitlines())
+        self.assertIn("mlx_set_error_handler", imports)
+        self.assertGreater(len(imports), 400)
+
+        with tempfile.TemporaryDirectory(prefix="test-112-dlsym.") as td:
+            root = Path(td)
+            shutil.copytree(REPO_ROOT / "bindings" / "mlx", root / "bindings" / "mlx")
+            exp_dst = root / "src" / "mlx_compat" / "exports.zig"
+            exp_dst.parent.mkdir(parents=True, exist_ok=True)
+            exp_text = (REPO_ROOT / "src" / "mlx_compat" / "exports.zig").read_text(encoding="utf-8")
+            mutated = exp_text.replace('    "mlx_set_error_handler",\n', "")
+            self.assertNotEqual(exp_text, mutated)
+            exp_dst.write_text(mutated, encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, "-I", str(root / "bindings" / "mlx" / "tools" / "unexported.py"), "--check"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("is out of date", res.stderr)
+
+            exp_dst.write_text(exp_text, encoding="utf-8")
+            bridge = root / "bindings" / "mlx" / "src" / "bridge.cpp"
+            bridge.write_text(bridge.read_text(encoding="utf-8") + '\n// dlsym(h, "mlx_fake_direct_dlsym")\n', encoding="utf-8")
+            res2 = subprocess.run(
+                [sys.executable, "-I", str(root / "bindings" / "mlx" / "tools" / "unexported.py"), "--check"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("is out of date", res2.stderr)
+
+    def test_112_mlx_c_layout_probe_matches_headers_and_catches_drift(self) -> None:
+        zig = shutil.which("zig")
+        cc = shutil.which("clang") or "/usr/bin/clang"
+        self.assertTrue(zig, "zig not found on PATH")
+        self.assertTrue(cc and Path(cc).is_file(), "clang not found")
+
+        zig_res = subprocess.run(
+            [
+                zig,
+                "run",
+                "--dep",
+                "abi_types",
+                f"-Mroot={REPO_ROOT / 'scripts' / 'abi' / 'mlx_layout_probe.zig'}",
+                f"-Mabi_types={REPO_ROOT / 'src' / 'mlx_compat' / 'abi_types.zig'}",
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(zig_res.returncode, 0, zig_res.stderr + zig_res.stdout)
+        zig_lines = zig_res.stdout.splitlines()
+        self.assertEqual(len(zig_lines), 28)
+
+        # Verify mlx.zig defines no public mlx_* struct/enum outside abi_types.zig.
+        mlx_src = (REPO_ROOT / "src" / "mlx_compat" / "mlx.zig").read_text(encoding="utf-8")
+        rogue = re.findall(r"^\s*pub\s+const\s+(mlx_\w+)\s*=\s*(?:extern\s+struct|enum\s*\()", mlx_src, re.M)
+        self.assertEqual(rogue, [])
+
+        # Compile mlx-c-layout.c against a faithful header stub, then mutate an offset and an enum value.
+        header_body = """
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef struct { void* ctx; } mlx_array;
+typedef struct { void* ctx; } mlx_stream;
+typedef struct { void* ctx; } mlx_stream_thread_local;
+typedef struct { void* ctx; } mlx_device;
+typedef struct { void* ctx; } mlx_device_info;
+typedef struct { void* ctx; } mlx_string;
+typedef struct { void* ctx; } mlx_vector_array;
+typedef struct { void* ctx; } mlx_vector_string;
+typedef struct { void* ctx; } mlx_closure;
+typedef struct { void* ctx; } mlx_compile_cache;
+typedef struct { void* ctx; } mlx_map_string_to_array;
+typedef struct { void* ctx; } mlx_map_string_to_string;
+typedef struct { void* ctx; void* map_ctx; } mlx_map_string_to_array_iterator;
+typedef struct { void* ctx; void* map_ctx; } mlx_map_string_to_string_iterator;
+typedef struct { void* ctx; } mlx_fast_metal_kernel;
+typedef struct { void* ctx; } mlx_fast_metal_kernel_config;
+typedef struct { void* ctx; } mlx_fast_cuda_kernel;
+typedef struct { void* ctx; } mlx_fast_cuda_kernel_config;
+typedef struct { void* ctx; } mlx_io_reader;
+typedef struct { void* ctx; } mlx_io_writer;
+typedef struct {
+  bool (*is_open)(void*);
+  bool (*good)(void*);
+  size_t (*tell)(void*);
+  int (*seek)(void*, int64_t, int);
+  size_t (*read)(void*, char*, size_t);
+  size_t (*read_at_offset)(void*, char*, size_t, size_t);
+  size_t (*write)(void*, const char*, size_t);
+  const char* (*label)(void*);
+  void (*free)(void*);
+} mlx_io_vtable;
+typedef void (*mlx_error_handler_func)(const char*, void*);
+typedef enum { MLX_CPU = 0, MLX_GPU = 1 } mlx_device_type;
+typedef enum {
+  MLX_BOOL = 0, MLX_UINT8 = 1, MLX_UINT16 = 2, MLX_UINT32 = 3, MLX_UINT64 = 4,
+  MLX_INT8 = 5, MLX_INT16 = 6, MLX_INT32 = 7, MLX_INT64 = 8,
+  MLX_FLOAT16 = 9, MLX_FLOAT32 = 10, MLX_FLOAT64 = 11, MLX_BFLOAT16 = 12, MLX_COMPLEX64 = 13
+} mlx_dtype;
+typedef enum { MLX_FFT_NORM_BACKWARD = 0, MLX_FFT_NORM_ORTHO = 1, MLX_FFT_NORM_FORWARD = 2 } mlx_fft_norm;
+typedef struct { int value; bool has_value; } mlx_optional_int;
+typedef struct { float value; bool has_value; } mlx_optional_float;
+typedef struct { mlx_dtype value; bool has_value; } mlx_optional_dtype;
+"""
+        with tempfile.TemporaryDirectory(prefix="test-112-layout.") as td:
+            inc = Path(td) / "mlx" / "c"
+            inc.mkdir(parents=True)
+            hdr = inc / "mlx.h"
+            bin_path = Path(td) / "layout"
+
+            hdr.write_text(header_body, encoding="utf-8")
+            c_build = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Werror", f"-I{td}", str(REPO_ROOT / "scripts" / "abi" / "mlx-c-layout.c"), "-o", str(bin_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(c_build.returncode, 0, c_build.stderr)
+            c_run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(c_run.returncode, 0, c_run.stderr)
+            self.assertEqual(c_run.stdout.splitlines(), zig_lines)
+
+            # Mutate struct field order/offset -> must diverge.
+            hdr.write_text(header_body.replace("int value; bool has_value;", "bool has_value; int value;"), encoding="utf-8")
+            c_build2 = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Werror", f"-I{td}", str(REPO_ROOT / "scripts" / "abi" / "mlx-c-layout.c"), "-o", str(bin_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(c_build2.returncode, 0, c_build2.stderr)
+            c_run2 = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(c_run2.returncode, 0, c_run2.stderr)
+            self.assertNotEqual(c_run2.stdout.splitlines(), zig_lines)
+
+            # Mutate enum value -> must diverge.
+            hdr.write_text(header_body.replace("MLX_BFLOAT16 = 12", "MLX_BFLOAT16 = 99"), encoding="utf-8")
+            c_build3 = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Werror", f"-I{td}", str(REPO_ROOT / "scripts" / "abi" / "mlx-c-layout.c"), "-o", str(bin_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(c_build3.returncode, 0, c_build3.stderr)
+            c_run3 = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(c_run3.returncode, 0, c_run3.stderr)
+            self.assertNotEqual(c_run3.stdout.splitlines(), zig_lines)
+
 
 if __name__ == "__main__":
     unittest.main()
