@@ -22,7 +22,6 @@ const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
 
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
-pub const NAX_OPS_MSL = metal_units.get(.qs_nax_ops).source;
 
 /// Single-owner launch ABI structs, op enums, and TG width re-exported from `quickgroup-ops` (`#519` D1).
 pub const ops_abi = kg_ops.ops_abi;
@@ -180,14 +179,15 @@ fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
     return cache.getOrCompileBundle(dev, groupOpsSdpaBundle(fn_name_z, caller));
 }
 
-/// Site 2 (#520 MM-2b): compiles `qs_nax_ops` in its declared `primaryMode` (`.mlx_safe`,
-/// M5 Max ABBA: `ops_nax_bf16_m32_k8k` 0.996x) for native callers and `.mlx_stock` for `mlx_abi`.
+/// Site 2 (#520 MM-2b): compiles KGDAG-generated `nax_ops` units in their primary mode (`.mlx_safe`)
+/// for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
     _ = order;
+    const u = metal_units.findFusion(fn_name_z) orelse unreachable;
     return .{
         .fn_name_z = fn_name_z,
-        .msl_source = NAX_OPS_MSL,
-        .math_mode = types.resolvePrimaryMode(caller, unitPrimaryMathMode(.qs_nax_ops)),
+        .msl_source = u.source,
+        .math_mode = types.resolvePrimaryMode(caller, u.modes[0]),
     };
 }
 
@@ -937,7 +937,7 @@ pub const BF16_GEMM_NT_ALL_KERNELS = BF16_DOT_KERNELS ++
     mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES ++
     [_][:0]const u8{
         "qs_bf16_mlx_gemv_nt_m1_bf16",
-        "qs_bf16_gemm_nt_nax",
+        "qs_fus__nax_bf16_gemm_nt_nax",
         "qs_fus__ops_bf16_gemm_nt_small_n_bm8",
         "qs_fus__ops_bf16_gemm_nt_bm8",
         "qs_fus__ops_bf16_gemm_nt",
@@ -950,7 +950,7 @@ pub const BF16_GEMM_NN_ALL_KERNELS = BF16_DOT_KERNELS ++
     [_][:0]const u8{
         "qs_bf16_mlx_gemv_nn_bf16",
         "qs_fus__ops_bf16_gemv_n1",
-        "qs_bf16_gemm_nn_nax",
+        "qs_fus__nax_bf16_gemm_nn_nax",
         "qs_fus__ops_bf16_gemm_nn_tiled",
         "qs_fus__ops_bf16_gemm_nn_small_n_bm8",
         "qs_fus__ops_bf16_gemm_nn_bm8",
@@ -959,8 +959,8 @@ pub const BF16_GEMM_NN_ALL_KERNELS = BF16_DOT_KERNELS ++
 
 pub const Q4_G64_GEMM_ALL_KERNELS = mlx_nax_qmm.Q4_ALL_MLX_KERNELS ++
     [_][:0]const u8{
-        "qs_q4_g64_gemm_nax_bf16",
-        "qs_q4_g64_gemm_nax_smallm_bf16",
+        "qs_fus__nax_q4_g64_gemm_nax_bf16",
+        "qs_fus__nax_q4_g64_gemm_nax_smallm_bf16",
         "qs_fus__ops_q4_g64_gemm_bm8_bf16",
         "qs_fus__ops_q4_g64_gemm_bm4_bf16",
         "qs_fus__ops_q4_g64_gemm_bf16",
@@ -1874,7 +1874,7 @@ pub const bf16_gemm_nt_contract: op_contract.OpContract(
         .mlx_nax = &mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES,
         .mlx_fallback = &.{"qs_bf16_mlx_gemv_nt_m1_bf16"},
         .fast_nax_mlx = &mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES,
-        .fast_nax = &.{"qs_bf16_gemm_nt_nax"},
+        .fast_nax = &.{"qs_fus__nax_bf16_gemm_nt_nax"},
         .fast_small_n_bm8 = &.{"qs_fus__ops_bf16_gemm_nt_small_n_bm8"},
         .fast_bm8 = &.{"qs_fus__ops_bf16_gemm_nt_bm8"},
         .fast_base = &.{"qs_fus__ops_bf16_gemm_nt"},
@@ -1923,7 +1923,7 @@ fn bf16GemmNtRoute(
     if (dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 32 and
         areBf16GemmTensorsPrevalid(x, w_nk, y))
     {
-        if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax", order, caller)) |_| {
+        if (getNaxOpPso(dev, cache, "qs_fus__nax_bf16_gemm_nt_nax", order, caller)) |_| {
             return .fast_nax;
         } else |_| {}
     }
@@ -1952,7 +1952,7 @@ fn dispatchBf16GemmNtDirect(
 
     const pso: Pipeline = switch (v.route) {
         .mlx_fallback => try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nt_m1_bf16", caller),
-        .fast_nax => try getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax", order, caller),
+        .fast_nax => try getNaxOpPso(dev, cache, "qs_fus__nax_bf16_gemm_nt_nax", order, caller),
         .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nt_small_n_bm8", order, caller),
         .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nt_bm8", order, caller),
         .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nt", order, caller),
@@ -2057,7 +2057,7 @@ pub const bf16_gemm_nn_contract: op_contract.OpContract(
         .mlx_fallback = &.{"qs_bf16_mlx_gemv_nn_bf16"},
         .fast_n1 = &.{"qs_fus__ops_bf16_gemv_n1"},
         .fast_nax_mlx = &mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES,
-        .fast_nax = &.{"qs_bf16_gemm_nn_nax"},
+        .fast_nax = &.{"qs_fus__nax_bf16_gemm_nn_nax"},
         .fast_tiled = &.{"qs_fus__ops_bf16_gemm_nn_tiled"},
         .fast_small_n_bm8 = &.{"qs_fus__ops_bf16_gemm_nn_small_n_bm8"},
         .fast_bm8 = &.{"qs_fus__ops_bf16_gemm_nn_bm8"},
@@ -2103,7 +2103,7 @@ fn bf16GemmNnRoute(
     if (dev.info.supportsNax() and M >= 16 and K >= 32 and
         areBf16GemmTensorsPrevalid(x, w_kn, y))
     {
-        if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax", order, caller)) |_| {
+        if (getNaxOpPso(dev, cache, "qs_fus__nax_bf16_gemm_nn_nax", order, caller)) |_| {
             return .fast_nax;
         } else |_| {}
     }
@@ -2134,7 +2134,7 @@ fn dispatchBf16GemmNnDirect(
     const pso: Pipeline = switch (v.route) {
         .mlx_fallback => try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nn_bf16", caller),
         .fast_n1 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemv_n1", order, caller),
-        .fast_nax => try getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax", order, caller),
+        .fast_nax => try getNaxOpPso(dev, cache, "qs_fus__nax_bf16_gemm_nn_nax", order, caller),
         .fast_tiled => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nn_tiled", order, caller),
         .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nn_small_n_bm8", order, caller),
         .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nn_bm8", order, caller),
@@ -2479,8 +2479,8 @@ pub const q4_g64_gemm_contract: op_contract.OpContract(
     .args = makeQuantGemmArgsContract(Q4G64GemmRoute),
     .kernels = .init(.{
         .mlx_qmm = &mlx_nax_qmm.Q4_ALL_MLX_KERNELS,
-        .fast_nax = &.{"qs_q4_g64_gemm_nax_bf16"},
-        .fast_nax_smallm = &.{"qs_q4_g64_gemm_nax_smallm_bf16"},
+        .fast_nax = &.{"qs_fus__nax_q4_g64_gemm_nax_bf16"},
+        .fast_nax_smallm = &.{"qs_fus__nax_q4_g64_gemm_nax_smallm_bf16"},
         .fast_bm8 = &.{"qs_fus__ops_q4_g64_gemm_bm8_bf16"},
         .fast_bm4 = &.{"qs_fus__ops_q4_g64_gemm_bm4_bf16"},
         .fast_base = &.{"qs_fus__ops_q4_g64_gemm_bf16"},
@@ -2524,14 +2524,14 @@ fn q4G64GemmRoute(
     if (dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 64 and
         areQuantGemmTensorsPrevalid(x, w_q, scales, biases, y))
     {
-        if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16", order, caller)) |_| {
+        if (getNaxOpPso(dev, cache, "qs_fus__nax_q4_g64_gemm_nax_bf16", order, caller)) |_| {
             return .fast_nax;
         } else |_| {}
     }
     if (dev.info.supportsNax() and M >= 2 and M <= 15 and N >= 8192 and K >= 64 and
         areQuantGemmTensorsPrevalid(x, w_q, scales, biases, y))
     {
-        if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16", order, caller)) |_| {
+        if (getNaxOpPso(dev, cache, "qs_fus__nax_q4_g64_gemm_nax_smallm_bf16", order, caller)) |_| {
             return .fast_nax_smallm;
         } else |_| {}
     }
@@ -2561,8 +2561,8 @@ fn dispatchQ4G64GemmDirect(
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
 
     const pso: Pipeline = switch (v.route) {
-        .fast_nax => try getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16", order, caller),
-        .fast_nax_smallm => try getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16", order, caller),
+        .fast_nax => try getNaxOpPso(dev, cache, "qs_fus__nax_q4_g64_gemm_nax_bf16", order, caller),
+        .fast_nax_smallm => try getNaxOpPso(dev, cache, "qs_fus__nax_q4_g64_gemm_nax_smallm_bf16", order, caller),
         .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_q4_g64_gemm_bm8_bf16", order, caller),
         .fast_bm4 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_q4_g64_gemm_bm4_bf16", order, caller),
         .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_q4_g64_gemm_bf16", order, caller),

@@ -8959,8 +8959,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_layout).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul_mlx).source, .mlx_safe));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_sdpa).source, .mlx_safe));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .mlx_safe));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax").source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax").source, .fast));
 
     // Single-owner math_mode.MathMode is shared directly by metal_units and runtime (no bridge needed).
     comptime std.debug.assert(mu.MathMode == qs.MathMode);
@@ -8982,7 +8982,6 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         .kg_ops_sdpa,
         .kg_attn_dense_nax_bf16,
         .kg_attn_lane_bf16,
-        .qs_nax_ops,
         .qs_mlx_nax_splitk_accum,
     }) |uid| {
         const src = mu.get(uid).source;
@@ -9020,8 +9019,13 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expect(!mu.expectsPrecompiled(fu.source, .fast));
         try std.testing.expect(mu.expectsPrecompiled(fu.source, .mlx_stock));
     }
+    {
+        const fu = mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax");
+        try std.testing.expect(mu.expectsPrecompiled(fu.source, .mlx_safe));
+        try std.testing.expect(!mu.expectsPrecompiled(fu.source, .fast));
+        try std.testing.expect(mu.expectsPrecompiled(fu.source, .mlx_stock));
+    }
     inline for (.{
-        .qs_nax_ops,
         .qs_mlx_nax_qmm,
         .qs_mlx_nax_gemm_thin,
         .qs_mlx_nax_gemm_splitk,
@@ -9141,12 +9145,35 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         .native_mlx = mu.getFusion("qs_fus__ops_bf16_gemm_nt").modes[0],
     };
     n += 1;
-    // MM-2b Sites 2, 5, 6 compile declared primaryMode under both native orders;
+    // MM-2b Sites 2 & 6 (`nax_ops`, KGDAG-generated): primaryMode (`.mlx_safe`) under both native orders.
+    sites[n] = .{
+        .name = "ops.getNaxOpPso",
+        .bundles = .{
+            qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .native),
+            qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .mlx, .native),
+            qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .mlx_abi),
+            qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .mlx, .mlx_abi),
+        },
+        .native_fast = mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax").modes[0],
+        .native_mlx = mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax").modes[0],
+    };
+    n += 1;
+    sites[n] = .{
+        .name = "mlx_nax_qmm.getNaxOpsPso",
+        .bundles = .{
+            qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .fast_lossless, .native),
+            qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .mlx, .native),
+            qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .fast_lossless, .mlx_abi),
+            qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .mlx, .mlx_abi),
+        },
+        .native_fast = mu.getFusion("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16").modes[0],
+        .native_mlx = mu.getFusion("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16").modes[0],
+    };
+    n += 1;
+    // MM-2b Site 5 compiles declared primaryMode under both native orders;
     // Site 7 (`qs_mlx_nax_sdpa`) stays `.fast` under native `.fast_lossless` (#520 D5 exception).
     inline for (.{
-        .{ "ops.getNaxOpPso", qs.ops.naxOpBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
         .{ "mlx_nax_qmm.getPso", qs.mlx_nax_qmm.bundle, mu.primaryMode(.qs_mlx_nax_qmm), mu.primaryMode(.qs_mlx_nax_qmm) },
-        .{ "mlx_nax_qmm.getNaxOpsPso", qs.mlx_nax_qmm.naxOpsBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
         .{ "mlx_nax_sdpa.getPso", qs.mlx_nax_sdpa.bundle, T.MathMode.fast, mu.primaryMode(.qs_mlx_nax_sdpa) },
     }) |s| {
         sites[n] = .{
@@ -9432,11 +9459,11 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q_dec, k_dec, v_dec, o_dec, 0.125, false, 0, active_order);
     try qs.mlx_sdpa_stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, .{ .vector_1pass = .{ .csl = false } }, q_dec, k_dec, v_dec, o_dec, 0.125, .{});
     // Site 7 (MM-2b Site 2): ops.getNaxOpPso (both native orders share .mlx_safe; mlx_abi -> .mlx_stock)
-    const p_nax_fast = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", .fast_lossless);
-    const p_nax_mlx = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", active_order);
+    const p_nax_fast = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless);
+    const p_nax_mlx = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", active_order);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, p_nax_fast.math_mode);
     try std.testing.expectEqual(p_nax_fast.raw, p_nax_mlx.raw);
-    _ = try qs.ops.mlx_abi.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", qs.mlx.abi_order);
+    _ = try qs.ops.mlx_abi.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", qs.mlx.abi_order);
     // Site 9 (MM-2b Site 4): mlx_nax_gemm.getPsoFrom (both native orders share .precise; mlx_abi -> .mlx_stock)
     const p_gemm_fast = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", .fast_lossless);
     const p_gemm_mlx = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", active_order);
@@ -9450,11 +9477,11 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try std.testing.expectEqual(p_qmm_fast.raw, p_qmm_mlx.raw);
     _ = try qs.mlx_nax_qmm.getPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", qs.mlx.abi_order, .mlx_abi);
     // Site 11 (MM-2b Site 6): mlx_nax_qmm.getNaxOpsPso (both native orders share .mlx_safe; mlx_abi -> .mlx_stock)
-    const p_qmm_ops_fast = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", .fast_lossless);
-    const p_qmm_ops_mlx = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", active_order);
+    const p_qmm_ops_fast = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .fast_lossless);
+    const p_qmm_ops_mlx = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", active_order);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, p_qmm_ops_fast.math_mode);
     try std.testing.expectEqual(p_qmm_ops_fast.raw, p_qmm_ops_mlx.raw);
-    _ = try qs.mlx_nax_qmm.getNaxOpsPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", qs.mlx.abi_order, .mlx_abi);
+    _ = try qs.mlx_nax_qmm.getNaxOpsPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", qs.mlx.abi_order, .mlx_abi);
     // Site 12 (MM-2b Site 7): mlx_nax_sdpa.getPso (stays .fast/.precise per D5 exception)
     _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", .fast_lossless);
     _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", active_order);

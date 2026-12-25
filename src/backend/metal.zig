@@ -1558,8 +1558,8 @@ test "metal.compileMslWith: forwards declared unit lang_ver (or latched device v
     _ = try compileMslWith(
         Spy.compile,
         @ptrCast(&dummy_dev),
-        metal_units.get(.qs_nax_ops).source,
-        "qs_bf16_gemm_nt_nax",
+        metal_units.getFusion("qs_fus__nax_bf16_gemm_nt_nax").source,
+        "qs_fus__nax_bf16_gemm_nt_nax",
         .fast,
         &.{},
         &max_tg,

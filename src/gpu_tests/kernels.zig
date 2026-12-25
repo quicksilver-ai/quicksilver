@@ -1460,7 +1460,6 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     const has_nax = try checkOptionalNaxSection(ctx.dev.info, "metal_units precompiled Metal 4 NAX metallibs");
     if (has_nax) {
         const nax_checks = [_]struct { id: qs.metal_units.UnitId, src: []const u8, fn_z: [:0]const u8 }{
-            .{ .id = .qs_nax_ops, .src = qs.ops.NAX_OPS_MSL, .fn_z = "qs_bf16_gemm_nt_nax" },
             .{ .id = .qs_mlx_nax_qmm, .src = qs.mlx_nax_qmm.SOURCE, .fn_z = "qs_q4_g64_mlx_qmv_fast_bf16" },
             .{ .id = .qs_mlx_nax_sdpa, .src = qs.mlx_nax_sdpa.SOURCE, .fn_z = "qs_mlx_attn_split_nax_bf16_d256" },
             .{ .id = .qs_mlx_nax_gemm_thin, .src = qs.mlx_nax_gemm.THIN_SOURCE, .fn_z = "qs_mlx_gemm_thin_nax_nt_sn1_bf16" },
@@ -1636,13 +1635,14 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
         }));
 
         if (has_nax) {
-            const ops_nax_expected = qs.metal_units.primaryMode(.qs_nax_ops);
-            const p_nax = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", order);
+            const ops_nax_u = qs.metal_units.getFusion("qs_fus__nax_bf16_gemm_nt_nax");
+            const ops_nax_expected = ops_nax_u.modes[0];
+            const p_nax = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", order);
             try std.testing.expectEqual(ops_nax_expected, p_nax.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
-                qs.ops.NAX_OPS_MSL.ptr,
-                qs.ops.NAX_OPS_MSL.len,
+                ops_nax_u.source.ptr,
+                ops_nax_u.source.len,
                 m40_lv,
                 @intFromEnum(ops_nax_expected),
             }));
@@ -1670,12 +1670,12 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
             }));
 
             // Site 6 (`mlx_nax_qmm.naxOpsBundle`) moved to `.mlx_safe` (#520 MM-2b, M5 Ultra confirmed).
-            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", order);
+            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", order);
             try std.testing.expectEqual(ops_nax_expected, p_qmm_ops.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
-                qs.ops.NAX_OPS_MSL.ptr,
-                qs.ops.NAX_OPS_MSL.len,
+                ops_nax_u.source.ptr,
+                ops_nax_u.source.len,
                 m40_lv,
                 @intFromEnum(ops_nax_expected),
             }));

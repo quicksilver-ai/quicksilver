@@ -2428,9 +2428,9 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
             fn_name_z: [:0]const u8,
             mm: qs.types.MathMode,
         ) Error!hal.CompiledKernel {
-            if (std.mem.eql(u8, fn_name_z, "qs_bf16_gemm_nt_nax") or
-                std.mem.eql(u8, fn_name_z, "qs_bf16_gemm_nn_nax") or
-                std.mem.eql(u8, fn_name_z, "qs_q4_g64_gemm_nax_bf16"))
+            if (std.mem.eql(u8, fn_name_z, "qs_fus__nax_bf16_gemm_nt_nax") or
+                std.mem.eql(u8, fn_name_z, "qs_fus__nax_bf16_gemm_nn_nax") or
+                std.mem.eql(u8, fn_name_z, "qs_fus__nax_q4_g64_gemm_nax_bf16"))
             {
                 return Error.UnsupportedOperation;
             }
