@@ -30,11 +30,6 @@ None. Kernel names `scatter_axis<type><idx>_sum_int<cc|cnc|ncc|ncnc>`; complex64
 
 - Math mode `mlx_stock` only (`qs_mlx_indexing_scatter_axis_sum.metal.unit`). The kernel body `scatter_axis` comes unchanged from the vendored header. Floating-point sums use atomic add, so the order of adds is not fixed.
 - No test runs stock MLX beside this unit. The GPU tests compare with host sums. They use integers and quarter-integer floats, so every order of adds gives the same result.
-## Tests
-
-- The `scatter_add_axis (f32, bf16, i32) + scatter* + masked_scatter + JIT tail counter` test (`src/gpu_tests/mlx_compat.zig`), parts 1 and 2: `mlx_scatter_add_axis` on axis 1 for float32 and int32 (despite the name, no bf16 case), with colliding int32 indices and with uint32 indices and a scalar update. It checks the output exactly against host sums and checks that no JIT kernel ran.
-- The complex64 test `... indexing, matmul (GPU + CPU)` (`src/gpu_tests/mlx_compat.zig`): on the GPU stream, complex64 `mlx_scatter_add_axis` runs this unit's `complex64` row. It checks two sums within 1e-5.
-- `stock_indexing (#1369): ..., decideScatterAxis, ...` (`src/tests.zig`): host check, no GPU run. It asserts a `scatter_axis..._sum_...` kernel name and that it picks this unit.
 ## Limits
 
 - Run-time checks in `decideScatterAxis`: `src.dtype.byteSize() == 8` or `op != .none and op != .sum` returns `UnsupportedOperation`; `src.ndim == 0 or axis >= src.ndim or idx.ndim != src.ndim or upd.ndim != src.ndim` returns `InvalidShape`. `decideScatterAxisComplex64` returns `UnsupportedOperation` unless `src.dtype == .uint64` (the complex64 carrier) and `op == .sum`.

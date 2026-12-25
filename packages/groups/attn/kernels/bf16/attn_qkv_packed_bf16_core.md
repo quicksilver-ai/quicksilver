@@ -55,14 +55,6 @@ Params: `AttnQkvPackedParams`, derived by `HostParamsType` from the graph: `hkv`
 - K and V tiles are dequantized to BF16, then multiplied by `matmul2d` with fp32 accumulators. P @ V reads the fp32 probability tile and the BF16 V tile.
 - The GPU test checks the merged output of this core and the split merge against the f64 reference `refDenseSdpaF64` inside a per-element bound. No test checks the split partials on their own.
 
-## Tests
-
-- The QKV packed test in `src/gpu_tests/attn.zig` (`gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + planted control`). It calls `qkvPackedAttn`, which records this core and then the split merge. It needs NAX.
-  - Four cases reach all four graphs: `DK = 128` with 4 and 8 bits (`TK = 140`), and `DK = 256` with 4 and 8 bits (`TK = 100`). All use `HKV = 2`, `GQA = 4`, `TQ = 2`, `nsplit = 4`.
-  - The test quantizes K and V on the host with group size 64. Each output element must be within `1.5 * bound + 1e-3` of `refDenseSdpaF64` (causal) on the host-dequantized K and V. The reference gives the per-element bound.
-  - Wrong-head control: head 0's output must differ from head 1's reference by more than 0.05 in some element. It does not perturb an input.
-- In `packages/groups/attn/test/conformance_tests.zig` (host only, no GPU): the manifest and KGDAG header test checks the core source text for `qk.run(qT, tk_sub, page_scores)` and the absence of `qk.run(q0, t0`; the generated-unit test pins `smem_bytes` at 12,480 (`DK = 128`) and 10,432 (`DK = 256`) and the `mlx_safe` math mode of `d128_b4`; `quickgroup-attn: host shape, dtype, stride, and scratch validation (dense, lane, qkv_packed)` checks that `validateQkvPackedMeta` refuses a wrong `kq` word count, a 2-D `kbi`, a wrong `vbi` group count, short `po` and `pm`, a wrong `out` shape and a strided `out`.
-
 ## Limits
 
 All checks below run at run time in `validateQkvPackedMeta`.

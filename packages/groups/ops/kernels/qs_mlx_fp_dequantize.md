@@ -23,10 +23,6 @@ Not built from the KGDAG; no slots. Route and names: `src/mlx_mxfp.zig` (`stockF
 ## Exactness
 The unit allows `mlx_safe` and `mlx_stock`; `fpDequantBundle` (`src/mlx_mxfp.zig`) always builds with `mlx_stock`. In `fp_quantized.h`: `scale = float(q_scale)`; with global scale, `scale *= global_scale / (F8E4M3_MAX * F4E2M1_MAX)`. Each output is `static_cast<T>(scale * Dequantize<bits>(d))`, computed in float and cast to `T` last.
 
-## Tests
-- `gpu: mxfp8/mxfp4/nvfp4 quantize, dequantize, QMV, NAX QMM (transpose=true and false) parity` (`src/gpu_tests/mxfp.zig`). Runs bfloat16 dequantize for all three modes on the GPU. The dequantized weights are only the reference for the quantized matmuls; the test does not compare them to stock MLX or to an f64 value.
-- The nvfp4 global-scale test in `src/gpu_tests/mlx_compat.zig` (`... nvfp4 quantize/dequantize global_scale and FP qmm refusals`). Runs float32 nvfp4 dequantize with a global scale (the `hgs_1` kernel). The round trip must stay within 0.12 of the input (0.05 for a constant input). It also checks that a non-float32 global scale is refused.
-
 ## Limits
 - Three modes (`Mode`: `mxfp8`, `mxfp4`, `nvfp4`). Run-time checks: `dequantWithCaller` returns `InvalidShape` on `K == 0 or (K % mode.groupSize()) != 0`; `mlx_dequantize` refuses `isGiven(biases)` in an FP mode; `prepareNvfp4GlobalScale` refuses a global scale unless `mode == .nvfp4`, a scalar, and float32.
 - `mlx_dequantize` refuses float64 (`dtype`, `scales` or `biases`) when `!isCpuStream(s)`. No KGDAG core or slots.

@@ -30,15 +30,6 @@ None. Names from `fullNaxName` and `splitNaxName` (`src/mlx_sdpa_stock.zig`): `s
 ## Exactness
 
 - Math mode `mlx_stock` only (`.unit` sidecar); body MLX 0.33.0 with no changes (header comment of `qs_mlx_steel_attention_nax.metal`). Two tests compare the output with SHA-256 digests recorded from stock MLX 0.33.0 on an Apple M5 Max; they run only on the recorded host family. Other tests check against an f64 host reference.
-## Tests
-
-All in `src/gpu_tests/sdpa.zig`. The first three skip on a GPU without NAX. The last two reach this unit only on a NAX GPU.
-
-- The masked bfloat16 NAX test checks that `plan` picks `full_nax` for D=256, 128, 96 and 64 with bool, bfloat16, causal and no masks. It compares a SHA-256 of the output with digests recorded from stock MLX 0.33.0: bit for bit.
-- The NAX D=512 `dsplit` test runs causal and bool-mask calls at D=512 and compares a SHA-256 of the output with a digest recorded from stock MLX 0.33.0: bit for bit.
-- The vendored `steel_attention_nax` test runs `full_nax` for D=64, 128 and 256 on aligned and unaligned shapes. It checks that two runs give the same bits and that the result is within 2 bfloat16 ULP of an f64 host reference.
-- The D=512 test runs a causal prefill of 1024 rows in bfloat16 and float16 (`dsplit` on NAX). It checks sampled values against an f64 host reference within an absolute tolerance per dtype. Its decode cases use `qs_mlx_scaled_dot_product_attention.metal`.
-- The routing test of `mlx_sdpa_stock`: on a NAX GPU its split, full and D=96 cases check that `plan` picks `split_nax` and `full_nax`. Each checks that a direct `dispatchFused` gives the same bits as `mlx_fast_scaled_dot_product_attention`; both calls run this code.
 ## Limits
 
 - `dispatchFullWithBacking` and `dispatchSplit` return `UnsupportedOperation` when `is_nax and !dev.info.supportsNax()`. `dispatchFused` refuses `split_nax` with `opts.mask != null or opts.sinks != null or opts.window_size > 0`.

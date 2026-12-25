@@ -31,8 +31,5 @@ flowchart LR
 - Grid `{(tn << swizzle_log) * ceil(tm / (1 << swizzle_log)) * split_k_partitions, 1, 1}`; threadgroup `{32, wn, wm}`. Metal 4.0, unit `kg_ops_steel_gemm_splitk_f16_nax`.
 ## Exactness
 Math mode `mlx_safe`, prewarmed in `mlx_safe` (`qs_mlx_steel_gemm_splitk_f16_nax.metal.unit`); the prewarm schedule in `src/mlx_compat/prewarm.zig` compiles `steel_gemm_splitk_nax_nt_float16_float32_bm64_bn64_bk256_wm2_wn2`. Float32 partials, partitions summed in order by pass 2. Must match stock MLX 0.33.0 bit for bit.
-## Tests
-- No unit test or GPU test in `src/` checks this unit. The host-only route tests in `src/tests.zig` check NAX split-K only for float32 and bfloat16.
-- ABI parity rows `matmul_f16.mn_splitk_*` in `scripts/abi/cases/matmul.tsv`: `scripts/abi/parity.py` compares the output bit for bit with stock MLX on the same device. They reach this unit only on a NAX device.
 ## Limits
 NAX only; non-NAX split-K uses `qs_mlx_steel_gemm_f16.metal`. `routeMatmul` returns `.invalid` when `part_size <= 0` or when `std.math.mul(i32, split_k_partitions, m * n)` overflows.

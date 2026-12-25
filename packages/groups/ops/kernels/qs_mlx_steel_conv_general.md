@@ -28,9 +28,5 @@ None. One template `implicit_gemm_conv_2d_general<T, BM, BN, BK, WM, WN>`; names
 - Grid `{tn, tm, f_out_jump_h * f_out_jump_w}` with `tn = ceildiv(implicit_N, bn)`, `tm = ceildiv(adj_implicit_m, bm)`; threadgroup `{32, 2, 2}`; function constant `align_C` at 200 (`@rem(p.C, bk) == 0`). Metal 3.2, unit `kg_ops_steel_conv_general_mlx`; `encodeGeneral2D` in `stock_conv.zig`, mode `mlx_stock`.
 ## Exactness
 Math mode `mlx_stock`. Must match stock MLX 0.33.0.
-## Tests
-- No GPU test reaches this kernel.
-- Parity rows `conv2d.general.general_idil*` in `scripts/abi/cases/conv.tsv` compare `mlx_conv_general` with input dilation against stock MLX 0.33.0. The other `conv2d.general.*` rows are named after the `mlx_conv_general` entry point and mostly take other routes.
-- Host only: the `dispatch_conv_1D` route test in `src/tests.zig` checks that one case routes to `.general` and picks `implicit_gemm_conv_2d_general_float32_bm32_bn32_bk16_wm2_wn2`. It launches no kernel.
 ## Limits
 2D only. `BaseInfo.init` (runtime) returns `UnsupportedOperation` on `f_out_jump > MAX_BASE_INFO` (512). Used when `dispatch_conv_2D` (`stock_conv.zig`, `groups == 1`) finds no Winograd, padded or implicit route and `(p.C % 16 == 0 and p.O % 16 == 0) or out_large`.

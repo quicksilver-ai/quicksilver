@@ -84,25 +84,6 @@ None. The 26 entries are listed in `COPY_ENTRIES` in `packages/groups/ops/root.z
 - `qs_cast_f32_to_bf16` and `qs_cast_i32_to_bf16` convert with `qs_f32_to_nbf16` / `qs_i32_to_nbf16`; `qs_cast_f32_to_i32` truncates with `int(src[tid])`.
 - GPU tests require bit-exact equality against CPU references, including the tail guards (`tid >= total`).
 
-## Tests
-
-All in `src/gpu_tests/copy_elem.zig` unless noted.
-
-- `gpu: embedTake & fused embedTakeTile (Qwen4 Seg-0 hc=4) 0-ULP bit-exact`: `embedTakeTile` with `tile_copies` = 4 (H = 2048) and 3 (H = 19), so it runs `qs_embed_take_bf16` on its `uint4` path and its per-element path. Ids include negative values that wrap by `V`. Checks exact bits.
-- `gpu: stridedSliceCopyBf16 & concatAxis2 0-ULP exact`: `qs_strided_slice_copy_bf16` on `[4, 7, 64]` with a non-zero `q_start`, and a 2-input concat with inner 8 bf16 (16 bytes). Checks exact bits.
-- `gpu: #667 qs_ops_copy concat2 u8/u16/u32/vec16 bit-exact + guard tail`: one `concatAxis2` call per kernel (`qs_concat2_u8`, `_u16`, `_u32` on the scalar route and `qs_concat2_vec16` with 3 vectors per row). Checks exact bits.
-- `gpu: #667 qs_ops_copy fill bf16/u32/f32 scalar and vec4/vec8/vec16 bit-exact + guard tail`: every fill route. The bf16 values round differently under RNE and truncation. Checks exact bits.
-- `gpu: #667 qs_ops_copy copyStrided u8/u16/u32 generic N-D bit-exact + guard tail`: a 4-D u16 view that does not merge to a lower rank, and 3-D u8 and u32 views. All have an innermost stride other than 1, so `copyStrided` takes `.generic_nd` and runs `qs_copy_strided_u8/u16/u32`. Checks exact bits.
-- `gpu: #667 qs_ops_copy cast all 7 dtype pairs bit-exact + guard tail`: every `qs_cast_*` kernel. The reference uses RNE for conversions to f32 and bf16 and truncation toward zero for conversions to i32. Checks exact bits.
-- `gpu: #667 qs_ops_copy takeAxisVec16Bf16 negative wrap and int32/uint32 OOB clamp bit-exact`: `qs_take_axis_vec16_bf16` with int32 and uint32 ids, and with an unaligned table that forces the in-kernel scalar loop. Checks negative wrap and that out-of-range ids read row 0.
-- `gpu: restored ops.tileBf16 and ops.elemwiseBroadcast (bf16 + f32 broadcast)`: its first section runs `qs_tile_bf16` (outer 2, reps 3, inner 4) and checks exact bits. The other sections test `qs_ops_layout.qk.hpp`.
-- `gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bcast, gate_mul) edge bits`: its fill part runs `qs_fill_bf16` (N = 5) and `qs_fill_bf16_vec8` (N = 16). Checks exact bits for +-0, a subnormal, the smallest normal, and that a payload NaN or -NaN becomes `0x7FC0`. The other parts test `qs_ops_layout.qk.hpp`.
-- `gpu: op_contract embedTakeTile refuses strided views on contiguous-only routes`: a strided table is refused with `InvalidShape`, and the contiguous call runs.
-- `gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)` in `src/gpu_tests/kernels.zig`: compiles `qs_embed_take_bf16` in every declared unit mode and checks that the precompiled metallib is used.
-- `quickgroup-ops: all declared unit entries are unique, present in unit MSL, and legacy OPS_MSL is retired` in `packages/groups/ops/test/conformance_tests.zig`: checks that each name in `COPY_ENTRIES` is unique and has a kernel definition in `COPY_MSL`.
-
-The take-axis section of the Lane D1 test in `src/gpu_tests/runtime.zig` calls `mlx_take_axis`, which goes through `mlx_gather`, not this file.
-
 ## Limits
 
 - `qs_concat2_vec16` takes `inner` as a count of `uint4` (16-byte) units; the scalar variants take elements. Its out-of-bounds guard is `vx >= p.inner || row >= total_rows` with `total_rows = p.outer * sum_dim`. `concatAxis2Route` (run time) picks `.vec16` only when all three buffers are Metal buffers with 16-byte-aligned byte offsets and `inner_bytes >= 16 and (inner_bytes & 15) == 0`; otherwise `.scalar`.

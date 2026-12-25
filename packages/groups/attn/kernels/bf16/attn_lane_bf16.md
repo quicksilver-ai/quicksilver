@@ -50,12 +50,6 @@ Not built from the KGDAG, so no slots. The softmax helpers `qs_softmax_rescale_t
 - Scores are `S * scale`; rows past `gqa * nq` score `-INFINITY`. P @ V accumulates in fp32 with `multiply_accumulate`, after rescaling with `qs_softmax_rescale_tile_fast_f32`. Probabilities go to the P input as half.
 - The GPU test checks the output of the whole chain (this partial, the tail, the merge) against the f64 row reference `refLaneRowF64` inside a per-element bound, and `W = 16` against `W = 1` row invariance bit for bit. No test checks this kernel's `PO`, `PM`, `PL` on their own.
 
-## Tests
-
-- The lane test in `src/gpu_tests/attn.zig` (`gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance`). It calls `laneAttnSdpaD256` with `committed = 580`, so `ca = 2` and this kernel runs, in both the `W = 16` and the `W = 1` run. K and V have row stride `256 + 64` with NaN in the gaps. Every output row must be within `1.5 * bound + 1e-3` of `refLaneRowF64` in `packages/groups/attn/src/shared.zig`, and the `W = 1` run must match row 0 of the `W = 16` run bit for bit. Its planted control changes a tree-slot key, which only the tail reads. The test needs NAX.
-- In `packages/groups/attn/test/conformance_tests.zig` (host only): the generated-unit and standalone-unit test parses `LANE_UNIT_MSL` and requires exactly this one entry, with 0 B of threadgroup memory and 7 buffers; the ABI struct test requires that this file does not define `QsAttnLanePartialParams` itself; `quickgroup-attn: launch geometry and multi-pass edge partitioning` checks `computeLaneGeometry`, which sets this kernel's grid.
-- `metal_units: single-owner table invariants, compileOptions JIT macro parity (B-T8), and embedded metallibs` in `src/tests.zig` (host only) checks that `kg_attn_lane_bf16` is precompiled in `mlx_safe` mode and inlines `qs_kernel.h`.
-
 ## Limits
 
 - `D = 256` only.

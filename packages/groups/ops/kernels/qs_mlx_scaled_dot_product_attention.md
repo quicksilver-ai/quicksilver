@@ -30,16 +30,7 @@ None. Names from `vector1PassName`, `vector2Pass1Name`, `vector2Pass1GqaName`, `
 - Unit `kg_ops_mlx_scaled_dot_product_attention`: Metal 3.2, `mlx_stock`, flattened source, prewarmed.
 ## Exactness
 
-- Math mode `mlx_stock` only (`.unit` sidecar); bodies MLX 0.33.0 verbatim (header comment of `qs_mlx_scaled_dot_product_attention.metal`). The tests below check routing, repeatability and self-consistency. None of them compares this unit's output with a stock MLX run.
-## Tests
-
-All in `src/gpu_tests/sdpa.zig`.
-
-- The routing test of `mlx_sdpa_stock`: its decode cases (one query row, 512 and 4096 keys, D=256) check that `plan` picks `vector_1pass` and `vector_2pass`. They check that a direct `dispatchFused` gives the same bits as `mlx_fast_scaled_dot_product_attention`. Both calls run this code.
-- The bfloat16 `sdpa_vector` repeatability test runs the 1-pass and 2-pass paths for D=64, 96, 128 and 256 twice and checks that both runs give the same bits.
-- The float16 and float32 zero-cast test runs the 1-pass, 2-pass and windowed decode shapes. It checks that no cast is dispatched and that the output dtype is the input dtype. It does not check values.
-- The D=512 test runs the blocked D=512 path (`testRunBlockedSdpaD512`, which uses `encodeScaleCopy` and `encodeCausalMask`). It checks the stock transposed output strides. It checks that the result has the same bits as per-tile `mlx_fast_scaled_dot_product_attention` calls, or as a run on the last query row alone.
-- The negative-stride mask test runs the 1-pass and 2-pass paths at D=64 and D=128 with a reversed mask view. It checks that no copy is dispatched and that the result has the same bits as the same call with a contiguous mask.
+- Math mode `mlx_stock` only (`.unit` sidecar); bodies MLX 0.33.0 verbatim (header comment of `qs_mlx_scaled_dot_product_attention.metal`). The tests check routing, repeatability and self-consistency. None of them compares this unit's output with a stock MLX run.
 ## Limits
 
 - `dispatchFused` (runtime) returns `UnsupportedOperation` for plans `.refuse_force_fused, .unfused, .full_blocked_d512, .full_nax_pad96, .unavailable`, and in its `.split_nax` and `.split_steel` arms when `opts.mask != null or opts.sinks != null or opts.window_size > 0`. The vector dispatches return `InvalidShape` on `window_size == 0 or window_size < -1`.

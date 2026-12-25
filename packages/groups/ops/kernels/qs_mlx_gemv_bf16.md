@@ -25,10 +25,5 @@ Not built from the KGDAG; no slots. Route and grid: `src/mlx_compat/stock_route.
 ## Exactness
 `mlx_safe`, the only mode in the unit; `routeGemv` and `routeGemvWide` set `.math_mode = .mlx_safe` for bfloat16. `GemvWide` accumulates in `DefaultAccT<T>` (`gemv.h`).
 
-## Tests
-- Parity rows in `scripts/abi/cases/matmul.tsv`, run by `scripts/abi/parity.py` on a Metal host: bit for bit against stock MLX on the same device. `gemv.bf16` (`1x64` against a transposed `32x64`) runs `gemv`. The `matmul_mlx.bf16.gemv_*` and `addmm_bf16.gemv_*` rows run `gemv` and `gemv_t` (the `addmm` rows with axpby). The `matmul_mlx.bf16.wide_*`, `matmul_bf16.wide_*` and `addmm_bf16.wide_nv5_kl32_nt` rows run `gemv_wide`, but only on a host with `arch_gen >= 15`; on older hosts `routeGemvWide` returns null and another kernel runs.
-- `gpu: ... mlx_addmm adds the right elements of a column c sliced from a wider array` (`src/gpu_tests/matmul.zig`). For bfloat16 it runs `mlx_addmm` with `M = 5`, `N = 1`, `K = 7`, `beta = 1`, which takes `gemv` with axpby. The reference is computed on the CPU from small integers; bfloat16 must be within a relative 1/128. It does not compare with stock MLX.
-- The `stock_route` AddMM route test in `src/tests.zig` (`... float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)`). A host check with no GPU run: for bfloat16 it expects `gemv_wide_bfloat16_nv5_kl32` at `M = 5` and no `gemv_wide` at `M = 16`.
-
 ## Limits
 bfloat16 only here; f16 and f32 have their own units. `routeGemvWide` returns null (run time, falls back to another route) when `arch_gen < 15`, when `m <= 1 or n <= 1 or k <= 0 or batch_size == 0 or k % 4 != 0`, when `b_offset` or `a_offset` is not a multiple of `4 * dtype.byteSize()` (8 bytes for bfloat16), when `ldb`, `lda` or a batch stride is not a multiple of 4, or when `passes > 3`. No KGDAG core or slots.

@@ -72,13 +72,6 @@ The core takes the routing buffers from its own contract (`expert_offsets`, `tok
 - Accumulation is fp32 in the NAX cooperative tensor. The plain store rounds once to BF16 with `qs_f32_to_nbf16`; `NaxBf16MoeWeightedScatterStore` multiplies by the route weight and adds with `atomic_fetch_add_explicit(..., memory_order_relaxed)` on f32.
 - The scatter-add order is not fixed across threads, so results can differ in the last fp32 bits when several assignments of one token run concurrently. The skewed MoE section of `gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact parity vs interleaved across dense, narrow, and skewed MoE` uses one token per assignment for its 0-ULP scatter check. The zero-overhead proofs `metal4-air-nax-bf16-moe-q4-g64`, `metal4-air-nax-bf16-moe-mxfp4` and `metal4-air-nax-bf16-moe-nt-scatter` require generated and hand-written AIR to be equal.
 
-## Tests
-
-All in `src/gpu_tests/fusion_nax_bf16.zig`.
-- `nax_bf16: MoE grouped-GEMM and weighted scatter-add GPU parity across empty, partial, and multi-tile experts`: runs seven of the nine MoE graphs (`moe_nt`, `moe_nt_scatter`, `moe_q4_g64`, `moe_q4_g64_scatter`, `moe_fp8_b128`, `moe_mxfp4`, `moe_mxfp4_scatter`). Grouped and scatter outputs must be within `0.015 * |ref| + 0.08` of f64 references. Only `moe_nt` is run twice and checked bit-identical.
-- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs`: compiles all nine MoE PSOs and checks their static threadgroup memory (5,120 bytes direct, 15,360 TGP-staged). Through `encodeMoe` it runs `moe_mxfp4` grouped and with the scatter store, both within `0.015 * |ref| + 0.08` of f64 references.
-- `gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact parity vs interleaved across dense, narrow, and skewed MoE`, skewed MoE part: runs `moe_mxfp4_split` (u8 and u32 nibbles) and `moe_mxfp4_split_scatter` (u32) and requires them to equal `moe_mxfp4` and `moe_mxfp4_scatter` bit for bit. It uses one token per assignment, so the scatter adds do not race.
-
 ## Limits
 
 - Compile-time assertions in `NaxBf16MoeCore::run` (`QS_STATIC_ASSERT`): `BM == 32u && BK == 32u && NT == 128u`, `TRANSPOSE_B`, identity `k_fold`, `WM * WN == NSG`, `(BM % WM) == 0u && (BN % WN) == 0u`, `smem_bytes<Binding>() <= 16384u`, and on the TGP-staged path `SMB_STRIDE >= BK`.

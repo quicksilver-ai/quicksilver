@@ -31,12 +31,6 @@ None. Kernel names `rope[_freqs][_large]_<type>` and `rope_single[_freqs]_<type>
 ## Exactness
 
 - Body MLX 0.33.0 verbatim. Angle uses `metal::fast::cos` and `metal::fast::sin` (`rope.metal`). Partial rotary (`dims < D`) copies the unrotated tail `[dims..D)` with the stock `GeneralGeneral` copy kernel (`stock_copy.planCopy` in `runRopeImpl`).
-## Tests
-
-- The f16 zero-cast rope test (`src/gpu_tests/norm_reduce.zig`) runs float16 `mlx_fast_rope` and `mlx_fast_rope_dynamic`, prefill and single-token, with `base` and with `freqs`. It checks one dispatch per call and a float16 output. It does not check values.
-- The partial rotary test (`src/gpu_tests/mlx_compat.zig`) runs float16 RoPE with `dims` 48 and 32 of `D` 64: prefill, single-token, transposed, strided and reversed inputs. It checks bit for bit that the rotated part equals a full RoPE of the sliced head, that the tail equals the input, and that the input is not changed.
-- The optional-array validation test (`src/gpu_tests/mlx_compat.zig`) checks that bad `freqs` and bad dynamic offsets are refused. It also runs float32 RoPE with valid `freqs`, static and per-batch dynamic offsets, and checks every element within 1e-5 of an f64 host reference.
-- Parity rows in `scripts/abi/cases/rope.tsv` (`mlx_fast_rope` and `mlx_fast_rope_dynamic`; float32, float16 and bfloat16; partial, `freqs`, traditional and transposed forms): `parity.py` compares them bit for bit with stock MLX on the same device.
 ## Limits
 
 - Runtime checks in `runRopeImpl` (`mlx.zig`): non-float `x` refused; refused on empty storage, `ndim < 2`, `dims <= 0` or `@rem(dims, 2) != 0`, and `dims > D`; `freqs` needs `ndim == 1` and `shape[0] == @divExact(dims, 2)`; a dynamic offset needs `ndim <= 1`, an integer dtype, and 1 or `B` elements. A partial rotary input with a negative last-axis stride is copied to contiguous first. A `float64` `x` goes to `runRopeHostF64`, which refuses a GPU stream and also refuses both or neither of `base` and `freqs`; a `float64` `freqs` is refused on a GPU stream. A non-row-contiguous input that is neither a 3-D strided view nor the 4-D head/sequence transpose is copied to contiguous first.

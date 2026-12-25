@@ -27,10 +27,5 @@ Not built from the KGDAG; no slots. Kernel name: `stock_cross_entropy.kernelName
 ## Exactness
 `mlx_stock` (`MTLMathModeSafe`, precise FP32, contraction on), MLX v0.33.0 verbatim.
 
-## Tests
-- Parity rows: `cross_entropy.*` and `cross_entropy_refusals` in `scripts/abi/cases/norm.tsv` (float32, float16 and bfloat16; sizes n5 to n5003, rows, negative, u8 and i64 targets, transposed, broadcast and vector inputs, and refusals), and `glayout.fast_cross_entropy.*` in `scripts/abi/cases/layout_reduce.tsv` (direct and compiled forms of sliced, transposed, reversed, offset, empty and broadcast layouts). `scripts/abi/parity.py` runs each row through `mlx_fast_cross_entropy` and through stock MLX on the same device and compares the outputs bit for bit.
-- `src/tests.zig` checks that `stock_cross_entropy.kernelName(.float32)` is `cross_entropy_float32`. This is a host check of the name; it does not run the kernel.
-- No GPU value test found in `src/gpu_tests`.
-
 ## Limits
 Run-time checks in `mlx_fast_cross_entropy` (`mlx.zig`): logits need `ndim >= 1`, `isFloatDType` (float16, bfloat16 or float32) and `elemCount() != 0`; targets must have the logits shape minus the last axis and must not be a float dtype or `bool_`. `encodeCrossEntropy` returns `InvalidDType` for other logits dtypes. No KGDAG core or slots.

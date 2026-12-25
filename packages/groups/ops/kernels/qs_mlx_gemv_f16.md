@@ -23,10 +23,5 @@ Not built from the KGDAG; no slots. Route and grid: `src/mlx_compat/stock_route.
 ## Exactness
 `mlx_safe`, the only mode in the unit; `routeGemv` and `routeGemvWide` set `.math_mode = .mlx_safe` for float16.
 
-## Tests
-- Parity rows in `scripts/abi/cases/matmul.tsv`, run by `scripts/abi/parity.py` on a Metal host: bit for bit against stock MLX on the same device. The `addmm_f16.gemv_*` rows and the `matmul_f16.batch2_gemv_*` and `addmm_f16.batch2_gemv` rows run `gemv` or `gemv_t`. The `matmul_f16.wide_*` and `addmm_f16.wide_nv5_kl32_nt` rows run `gemv_wide`, but only on a host with `arch_gen >= 15`.
-- `gpu: ... mlx_addmm adds the right elements of a column c sliced from a wider array` (`src/gpu_tests/matmul.zig`). For float16 it runs `mlx_addmm` with `M = 5`, `N = 1`, `K = 7`, `beta = 1`, which takes `gemv` with axpby. The result must equal a CPU reference of small integers exactly. It does not compare with stock MLX.
-- The `stock_route` AddMM route test in `src/tests.zig` (`... float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)`). A host check with no GPU run: for float16 it expects `gemv_wide_float16_nv5_kl32` at `M = 5` and no `gemv_wide` at `M = 16`.
-
 ## Limits
 float16 only here; bf16 and f32 have their own units. `routeGemvWide` returns null (run time) when `arch_gen < 15`, when `m <= 1 or n <= 1 or k <= 0 or batch_size == 0 or k % 4 != 0`, when `b_offset` or `a_offset` is not a multiple of `4 * dtype.byteSize()` (8 bytes for float16), when `ldb`, `lda` or a batch stride is not a multiple of 4, or when `passes > 3`. No KGDAG core or slots.

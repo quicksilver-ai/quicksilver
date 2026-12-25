@@ -28,10 +28,6 @@ None. One kernel per integer index dtype: `compute_dynamic_offset_<type>` (`enco
 ## Exactness
 
 - Math mode `mlx_stock` only. int64 accumulation `acc += indices[i] * strides[axes[i]]` in `i` order `0..n_axes-1` (`compute_dynamic_offset`, `qs_mlx_slicing.metal`). The following copy uses the stock copy kernels in `kg_ops_mlx_copy`.
-## Tests
-
-- `src/gpu_tests/copy_elem.zig`: the dynamic slice and dynamic slice update test runs `mlx_slice_update_dynamic` and `mlx_slice_dynamic` on the GPU for u8 to u64 data, all 8 integer start dtypes (`compute_dynamic_offset_<type>`), a non-contiguous start, and transposed sources. It checks exact values against a host-computed reference.
-- `src/gpu_tests/mlx_compat.zig`: the test of the remaining float64 and complex64 ops runs `mlx_slice_dynamic` and `mlx_slice_update_dynamic` on complex64 on the GPU and on the CPU, including a host-only column-major source. It checks exact values from a hand-written list.
 ## Limits
 
 - `encodeComputeDynamicOffset` (runtime) returns `InvalidShape` on `axes.len == 0 or strides.len == 0` and `InvalidDType` for any index dtype other than the 8 integer types. `computeDynamicOffsetBox` makes the start array contiguous (`ensureContiguousBox`) first.

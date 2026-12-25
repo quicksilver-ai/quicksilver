@@ -29,8 +29,5 @@ Not built from the KGDAG; no slots. Names and dispatch: `src/mlx_compat/mlx.zig`
 ## Exactness
 Run-time math mode `mlx_stock` (set in `QuantKernel.dequantize`). Output is `int(q) * scale + bias` in `T` (`affine_dequantize` in `quantized.h`).
 
-## Tests
-- An affine quantize and dequantize test in `src/gpu_tests/mlx_compat.zig` runs `mlx_dequantize` on the GPU with `bfloat16` and `float16` scales and biases, for bits 2, 3, 4, 5 and 6 at group size 32 and bits 8 at group size 64, on a `[3, 128]` weight. It checks every output bit for bit against a host reference (one fused multiply-add of `q`, scale and bias, rounded to the output dtype). It does not compare with stock MLX on the device.
-
 ## Limits
 Run-time checks. `QuantKernel.dequantize` picks `kg_ops_mlx_all_quantized` when `qd.bits == 1`. `quantAdmit` (`mlx.zig`) refuses `group_size` other than 32, 64 or 128, `bits` other than 1, 2, 3, 4, 5, 6 or 8, a `w` that is not `uint32` or has `ndim < 2`, missing scales or biases, scales or biases that are not float or not of shape `w.shape[:-1] + [w.shape[-1] * 32 / bits / group_size]`, and biases whose dtype differs from the scales. In `mlx_dequantize`, float64 takes a host path that fails unless `isCpuStream(s)`, and an affine call with `global_scale` is refused. No KGDAG core or slots.

@@ -30,10 +30,6 @@ None. Kernel names `scatter_axis<type><idx>_none_int<cc|cnc|ncc|ncnc>`, first le
 
 - Math mode `mlx_stock` only (`qs_mlx_indexing_scatter_axis_none.metal.unit`). The kernel body `scatter_axis` comes unchanged from the vendored header. Negative signed indices add the axis size (`offset_neg_idx`); writes go through `mlx_atomic<T>`. With duplicate indices the winning write is not fixed.
 - No test runs stock MLX beside this unit. The GPU test compares with a host-built expected array.
-## Tests
-
-- The `put_along_axis (u8, u16, u32) unique-per-lane + scalar + neg-wrap exact` test (`src/gpu_tests/mlx_compat.zig`): `mlx_put_along_axis` on axis 1 with int32 indices (with negative values) and an update array, then with uint32 indices and a scalar update. Indices are unique per lane, so the expected array is fixed. It checks the output exactly and checks that no JIT kernel ran.
-- `stock_indexing (#1369): ..., decideScatterAxis, ...` (`src/tests.zig`): host check, no GPU run. It asserts a `scatter_axis..._none_...` kernel name, that it picks this unit, and that an int64 output is refused.
 ## Limits
 
 - Run-time checks in `decideScatterAxis`: `src.dtype.byteSize() == 8` or `op != .none and op != .sum` returns `UnsupportedOperation`; `src.ndim == 0 or axis >= src.ndim or idx.ndim != src.ndim or upd.ndim != src.ndim` returns `InvalidShape`.

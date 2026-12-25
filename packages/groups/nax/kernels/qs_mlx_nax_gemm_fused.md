@@ -34,10 +34,7 @@ Not built from the KGDAG, so no slots. The tile list is `metal_units.nax_fused_t
 - Chips: Metal 4.0 NAX (`metal_std = metal4_0`; `bf16GemmMlxNaxRoute` and `matmulFusedBatchedRoute` need `supportsNax()`). Zig dispatch: `dispatchBf16GemmMlxNaxFused` and `matmulFusedBatched` in `src/mlx_nax_gemm.zig`, both through `dispatchFusedCoreWithTile`.
 ## Exactness
 - Math mode: `qs_mlx_nax_gemm_fused.metal.unit` lists `modes = precise, mlx_stock`; `bundle` uses `resolvePrimaryMode(caller, PRIMARY_MODE)`, so native callers get `precise` and `mlx_abi` gets `mlx_stock`.
-- K-reduction order: `BK` outer steps of `SK = 32` inner NAX MMAs into FP32 `NAXTile<float, TM, TN>`, then the `gemm_loop` tail with `load_safe` zero padding. `Dtile.store_safe` limits stores to `short2(sgp_sn, sgp_sm)`. The header claims 0-ULP parity with MLX; the GPU tests below check a bound, not bit equality with MLX.
-## Tests
-- `gpu: #667 quickgroup-nax qs_mlx_nax_gemm all 81 thin/fused/splitk kernels vs CPU f64` in `src/gpu_tests/device_nax.zig`: runs all 40 fused entries through `dispatchFusedTileForTest` (aligned and unaligned M and N, NN and NT, `K = bk + 13`) and two fused shapes through `bf16GemmMlxNax`. Each case runs twice and the outputs must be bit-identical. Each output must be within `2 * gamma_K * sum|x*w|` plus 2 BF16 ULP (relative) of a host reference (`hostRefBf16Gemm`, f32 FMA sums).
-- `gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU writes and contiguous controls stay bit-exact` in `src/gpu_tests/matmul.zig`: calls `matmulFusedBatched` with `M = 132, N = 40, K = 64` and a padded `ldd > N`. The output must be within `dotFloor` plus 1 BF16 ULP (relative) of an f64 CPU reference.
+- K-reduction order: `BK` outer steps of `SK = 32` inner NAX MMAs into FP32 `NAXTile<float, TM, TN>`, then the `gemm_loop` tail with `load_safe` zero padding. `Dtile.store_safe` limits stores to `short2(sgp_sn, sgp_sm)`. The header claims 0-ULP parity with MLX; the GPU tests check a bound, not bit equality with MLX.
 ## Limits
 - BF16 only (the `bf16_gemm_mlx_nax_contract` and `buildCollapsedNaxUnit` take only `bfloat16`). No K alignment is needed: the tail runs when `K - gemm_k_iterations_ * BK > 0`.
 - Unaligned tiles take `load_safe`/`store_safe`; threadgroups with `tiles_n <= tid_x || tiles_m <= tid_y` return early. The kernel does not read `batch_ndim`.

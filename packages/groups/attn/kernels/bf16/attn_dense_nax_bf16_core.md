@@ -56,15 +56,6 @@ Params: `AttnDenseNaxBf16Params`, derived by `HostParamsType` from the graph: `B
 - The core body follows `dense_nax_bf16_impl` in `attn_dense_nax_bf16.metal` step for step. No test compares the two paths with each other.
 - The GPU test compares the graph variants with the f64 reference `refDenseSdpaF64` inside a per-element bound. It does not run the two-pass handoff on a graph variant.
 
-## Tests
-
-- The dense test in `src/gpu_tests/attn.zig` (`gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL`) calls `denseNaxSdpaPass` with `wn_override` set. Four of its six cases reach a graph variant:
-  - `dk128_dv128_wn1_win_sinks` (causal, window 128, sinks), `dk128_dv128_wn2_sinks` (causal, sinks), `dk192_dv128_wn1` (causal), and `dk128_dv128_noncausal_kl_lt_ql` (non-causal, `kL = 40 < qL = 64`).
-  - Each output element must be within `1.5 * bound + 1e-3` of `refDenseSdpaF64` in `packages/groups/attn/src/shared.zig`. The reference gives the per-element bound.
-  - The two-pass bit-for-bit check and the planted control run only in the `dk256_dv256_wn2_twopass` case, which goes to the hand-written kernel (see [attn_dense_nax_bf16](attn_dense_nax_bf16.md)).
-  - The test needs NAX.
-- In `packages/groups/attn/test/conformance_tests.zig` (host only, no GPU): the generated-unit test pins `smem_bytes` (0, 8,192, 0) and the `precise` math mode of the three graphs; the manifest test validates every graph and counts 3 `attn_precise` entries; `quickgroup-attn: host shape, dtype, stride, and scratch validation (dense, lane, qkv_packed)` calls `validateDenseNaxMeta` (non-causal `kL < qL` gives `qL_off = -32`; it refuses causal with `kL < qL`, a window without causal, and a short `state_out`).
-
 ## Limits
 
 - Graph variants: only `(DK, DV, wn)` = `(128, 128, 1)`, `(128, 128, 2)` and `(192, 128, 1)`. `(192, 128, 2)` and `(256, 256, 2)` use the hand-written kernels. Any other shape returns `UnsupportedOperation`.

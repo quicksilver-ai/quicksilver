@@ -30,14 +30,7 @@ None. Names `<c|nc>[arg]_block_sort_<in>_<out>_bn<bn>_tn4`, or `sort_mbsort_*`, 
 - `encodeSingleBlockSort` threadgroups `{1, plan.n_rows, 1}`, threadgroup `{plan.bn, 1, 1}`. `encodeMultiBlockSort`: block sort and each merge `{plan.n_blocks, plan.n_rows, 1}` with `{plan.bn, 1, 1}`; each partition `{1, plan.n_rows, 1}` with `n_thr_part = @min(@min(plan.n_blocks + 1, 1024), pso_part.max_tg_threads)`. Unit `kg_ops_mlx_sort`: Metal 3.2, `mlx_stock`, flattened source.
 ## Exactness
 
-- Math mode `mlx_stock` only; bodies MLX 0.33.0 verbatim. Ties and NaN order follow stock MLX's comparison; signed zero, NaN and subnormals checked.
-## Tests
-
-- `src/tests.zig`: a host test (no GPU) checks that `planSort` picks the block size, the multi-block form and the contiguous form as stock MLX's sort.cpp does (an MLX host file that is not vendored here).
-- `src/gpu_tests/norm_reduce.zig`: the float ordering test runs `mlx_argsort_axis`, `mlx_sort_axis` and `mlx_topk_axis` on float32 rows with NaN, signed zero, subnormals and infinities, and bfloat16 and float16 subnormals. It checks exact indices and bits against a host sort that uses the stock sort key for the device's subnormal mode.
-- `src/gpu_tests/codec_edge_red.zig`: the argsort edge test checks exact `mlx_argsort_axis` indices for `[+0, -0]` and for subnormals against hand-written stock results for the device's subnormal mode.
-- `src/gpu_tests/mlx_compat.zig`: the complex64 coverage test runs sort and argsort on complex64 (including a multi-block sort of 2048 elements) on the GPU and compares them exactly with the host CPU path.
-- `src/gpu_tests/mlx_compat.zig`: the `mlx_compile` test with an expert-routing closure checks that compiled and eager `mlx_argpartition_axis` give the same indices.
+- Math mode `mlx_stock` only; bodies MLX 0.33.0 verbatim. Ties and NaN order follow stock MLX's comparison.
 ## Limits
 
 - `planSortImpl` returns `InvalidShape` when `n_rows` or `n_blocks` does not fit `u32`, or an axis stride does not fit `i32`. `runStockSortAxis` (`src/mlx_compat/mlx.zig`) first makes the input contiguous when `strides[ax]` does not fit `i32`, refuses `ndim == 0` and a `kth` outside the axis, and returns an empty output for an empty input. `float64` goes to `runStockSortAxisHostF64`; complex64 goes to `runStockSortAxisComplex64` (`planSortComplex64`).

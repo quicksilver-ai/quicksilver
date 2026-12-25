@@ -32,10 +32,5 @@ None at dispatch. The header template takes `out_mask_t`, `op_mask_t` in `{bool,
 - `planBlockMaskedMm`: `bm = bn = call.block_size`, `bk = 16`, `wm = wn = 2`; grid `{ceilDiv(n, bn), ceilDiv(m, bm), batch_size_out}`, threadgroup `{32, wn, wm}` = `{32, 2, 2}`. No function constants. Metal 3.2, unit `kg_ops_mlx_steel_gemm_masked`; `encodeBlockMaskedMm` in `stock_matmul_ext.zig`.
 ## Exactness
 Math mode `mlx_stock` (`qs_mlx_steel_gemm_masked.metal.unit`). Must match stock MLX 0.33.0 bit for bit.
-## Tests
-- The block-masked matmul test with block sizes 32 and 64 in `src/gpu_tests/matmul.zig`. It has a batched f32 case with all three float masks and NaN planted in masked-out blocks, and a 2D bf16 case with only a left mask. Masked-out output blocks must be exactly 0. Other outputs are checked against a float32 host sum within an absolute tolerance (1e-4 for f32, 0.2 for bf16), not bit for bit.
-- The mask broadcast test in `src/gpu_tests/matmul.zig` (32 by 32 f32, bool masks). A `[1, 1]` out mask is checked against a host dot product within 1e-3. Rank 0 and rank 1 masks must give the same bits as the `[1, 1]` mask. A false out mask gives all zeros. Masks with extra batch axes are refused.
-- Parity rows `block_masked_mm.steel_*` in `scripts/abi/cases/matmul.tsv` and `glayout.block_masked_mm.*` in `scripts/abi/cases/layout_matmul.tsv` compare with stock MLX 0.33.0. The `block_masked_mm.gemv_*` rows take `gemv_masked`, and `block_masked_mm.nomask` takes `mlx_matmul`.
-- Host only: the `stock_matmul_ext` routing test in `src/tests.zig` checks `planBlockMaskedMm` kernel names and grids. It launches no kernel.
 ## Limits
 Runtime, `mlx_block_masked_mm`: `block != 32 and block != 64` is refused; with no mask at all it calls `mlx_matmul`. `planBlockMaskedMm` takes `gemv_masked` when `@min(call.m, call.n) == 1`. `maskedDims` returns `error.InvalidShape` when `d.m == 0 or d.n == 0 or d.k == 0 or d.batch == 0`. Compile time, in `steel_gemm_masked.h`: `static_assert` on `BM == BN` and on `BM % BK == 0`. Block masks only, no per-element mask.

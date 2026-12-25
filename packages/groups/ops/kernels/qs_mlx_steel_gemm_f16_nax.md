@@ -31,8 +31,5 @@ flowchart LR
 - Grid `{tn << swizzle_log, ceil(tm / (1 << swizzle_log)), batch_size_out}` (`swizzle_log` 2 on `'s'`/`'c'`; on `'d'`, 0 when `m > n` else 2; else 0 when `tm <= 3` else 1); threadgroup `{32, wn, wm}`. Metal 4.0, unit `kg_ops_steel_gemm_f16_nax`.
 ## Exactness
 Math mode `mlx_safe`, prewarmed in `mlx_safe` (`qs_mlx_steel_gemm_f16_nax.metal.unit`); the prewarm schedule in `src/mlx_compat/prewarm.zig` compiles `steel_gemm_fused_nax_nt_float16_float16_bm64_bn128_bk256_wm2_wn4`. Float32 accumulation. Must match stock MLX 0.33.0 bit for bit.
-## Tests
-- No unit test or GPU test in `src/` checks this unit. The host-only route tests in `src/tests.zig` give float16 only non-NAX cases.
-- ABI parity rows `matmul_f16.mn_*` in `scripts/abi/cases/matmul.tsv`: `scripts/abi/parity.py` compares the output bit for bit with stock MLX on the same device. On a NAX device, the rows that do not take the thin or split-K route reach this unit.
 ## Limits
 Metal 4.0 NAX only (`use_nax` in `routeMatmul`); otherwise `qs_mlx_steel_gemm_f16.metal`. `routeMatmul` returns `.invalid` when `call.m < min_m or call.n < min_n or call.k <= 0` (`min_m`, `min_n` are 1 only for `allow_unit_mn`/`allow_m1` callers, else 2). With `batch_size_out == 1`, the thin route (case 2) and the NAX split-K route (case 3) are tried first.

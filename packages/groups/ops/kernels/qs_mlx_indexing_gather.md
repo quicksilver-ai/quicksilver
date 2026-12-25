@@ -31,12 +31,6 @@ None. Kernel names `gather<type>_0_0_int` and `gather<type><idx>_<nidx>_<nd>_int
 
 - Math mode `mlx_stock` only (`qs_mlx_indexing_gather.metal.unit`). The gather is a raw copy. Negative signed indices add the axis size; unsigned ones do not (`offset_neg_idx` in `indexing/indexing.h`).
 - No test runs stock MLX beside this unit. The GPU tests compare each output element with the source element that the host picks.
-## Tests
-
-- `stock_indexing (#1369): decideGather, ...` (`src/tests.zig`): host check, no GPU run. It asserts general gather kernel names, the index rank clamped to 2 in the dispatch name, and that these plans pick this unit. A 4-index gather picks the JIT tail instead.
-- The `take_axis (u8, u16, u32, u64)` test (`src/gpu_tests/mlx_compat.zig`). `mlx_take_axis` on axis 1 calls `mlx_gather` with axis 1, so it takes this general gather, not `gather_front`. It uses int32 indices (with negative values) and uint32 indices of shape `[2, 3]`. It checks every output element exactly against the host pick and checks that no JIT kernel ran.
-- The `mlx_gather: single dispatch for 3-index ...` test (`src/gpu_tests/mlx_compat.zig`). Two index arrays, int8 and int16, are promoted to int16 and include negative values. It checks five output elements exactly against hand-computed source values. Its int64 plus uint64 case is refused before any kernel runs.
-- The complex64 test `... unary math, predicates, where, reductions, scans, sort, random, io, indexing, matmul (GPU + CPU)` (`src/gpu_tests/mlx_compat.zig`). On the GPU stream, `mlx_take_axis` on axis 1 of a complex64 array runs this unit with 8-byte elements (`uint64`). It checks four values exactly.
 ## Limits
 
 - Run-time checks in `decideGather`: `nidx > METAL_MAX_INDEX_ARRAYS` (20) or a non-integer index dtype (`!isIntegralIndexDType`) returns `UnsupportedOperation`; `axes.len != nidx`, `slice_sizes.len != src.ndim` or a negative slice size returns `InvalidShape`. `gather_front` has its own file `qs_mlx_indexing_gather_front.metal`.

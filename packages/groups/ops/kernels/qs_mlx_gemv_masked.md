@@ -28,10 +28,5 @@ Not built from the KGDAG; no slots. Route, block table and names: `src/mlx_compa
 ## Exactness
 `mlx_stock` (the `.gemv_masked` arm of `encodeBlockMaskedMm`), the only mode in the unit. The wrapper includes vendored `gemv_masked.metal` and adds nothing. `AccT = float`.
 
-## Tests
-- Parity rows `block_masked_mm.gemv_*` in `scripts/abi/cases/matmul.tsv` (six rows; float32, float16 and bfloat16; `M = 1` or `N = 1`, with and without batch), run by `scripts/abi/parity.py` on a Metal host: bit for bit against stock MLX on the same device.
-- The `stock_matmul_ext` routing test in `src/tests.zig` (`... segmented_mm, block_masked_mm/gemv_masked, gather_mm routing`). A host check with no GPU run: `M = 1`, `N = 3` picks `gemv_masked` with `transpose_mat` and the name `gemv_t_outmask_bool__opmask_nomask_bfloat16_bm1_bn1_sm8_sn4_tm4_tn1_nc0`.
-- The block-masked tests in `src/gpu_tests/matmul.zig` use `M` and `N` above 1, so they run `kg_ops_mlx_steel_gemm_masked`, not this unit.
-
 ## Limits
 Only when `@min(call.m, call.n) == 1` (run time, `planBlockMaskedMm`); other shapes use `kg_ops_mlx_steel_gemm_masked`. No KGDAG core or slots.

@@ -62,15 +62,7 @@ All seven narrow graphs are listed in `packages/groups/nax_bf16/src/graphs.zig` 
 
 - Math mode: `nax_bf16` tag with `fast_lossless`, so `fast`.
 - Accumulation is fp32 in the NAX cooperative tensor; with `SPLIT_K == 2` the second K-slice writes its partial to threadgroup memory and the first slice adds it in fixed order (`acc += red[...]` for `r = 1 .. SPLIT_K - 1`, then `cT[i] = acc`), so the result is deterministic for a given tile.
-- The GPU tests below check outputs against f64 references within `0.015 * |ref| + 0.08`. Back-to-back runs are checked bit-identical only for `nax_bf16_narrow_nt_bf16` and `nax_bf16_narrow_q4_g64_bf16` in the narrow test, and for `nax_bf16_narrow_q4_g64_silu_bf16` in the dispatch test. The zero-overhead proof `metal4-air-nax-bf16-narrow-q4-g64` in `packages/groups/nax_bf16/air_proofs.zig` compares generated and hand-written AIR for equality.
-
-## Tests
-
-All in `src/gpu_tests/fusion_nax_bf16.zig`.
-- `nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,16,17 and all 6 graphs`: runs six of the seven narrow graphs (`narrow_nt`, `narrow_nt_residual`, `narrow_q4_g64`, `narrow_q4_g64_silu`, `narrow_fp8_b128`, `narrow_mxfp4`) at `M = 1, 5, 16, 17`. Every output must be within `0.015 * |ref| + 0.08` of an f64 reference. Only `narrow_nt` and `narrow_q4_g64` are run twice and checked bit-identical. Extra cases run `narrow_fp8_b128` with odd K step counts (`K = 160`, `K = 32`) and `narrow_nt` with a K tail (`K = 40`, `K = 19`), under the same bound.
-- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs`: compiles all seven narrow PSOs and checks their thread width, thread limit and static threadgroup memory (4,096 bytes direct, 10,240 TGP-staged). Through `encode(.narrow_bm16, ...)` it runs `narrow_q4_g64_silu` twice (outputs bit-identical) and `narrow_fp8_b128`, both within `0.015 * |ref| + 0.08` of an f64 reference.
-- `gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact parity vs interleaved across dense, narrow, and skewed MoE`: runs `narrow_mxfp4_split` with u8 and u32 nibbles and requires both to equal `narrow_mxfp4` bit for bit, including `e8m0` values 0, 127, 254 and 255. This is the only GPU run of the seventh graph.
-- `gpu: #922 PR 4 NaxBf16SiluStore interior tile on unaligned shape matches edge tile and MLX bf16 silu bit-for-bit`: runs `narrow_q4_g64_silu` with `M = 17`; the interior row must equal the edge row and a host model of MLX's BF16 SiLU bit for bit.
+- The GPU tests check outputs against f64 references within `0.015 * |ref| + 0.08`. Back-to-back runs are checked bit-identical only for `nax_bf16_narrow_nt_bf16` and `nax_bf16_narrow_q4_g64_bf16` in the narrow test, and for `nax_bf16_narrow_q4_g64_silu_bf16` in the dispatch test. The zero-overhead proof `metal4-air-nax-bf16-narrow-q4-g64` in `packages/groups/nax_bf16/air_proofs.zig` compares generated and hand-written AIR for equality.
 
 ## Limits
 

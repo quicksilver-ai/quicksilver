@@ -47,12 +47,6 @@ Built from the KGDAG. The graph file is `packages/groups/attn/src/graphs.zig`. B
 - The final output is `acc * max(vm, 1e-20) / (127 * l)`, then converted to BF16 or FP16.
 - The GPU test allows `1.5e-2 * |ref| + 4e-3` (BF16) and `5e-3 * |ref| + 2e-3` (FP16) against an f64 reference.
 
-## Tests
-
-- `src/gpu_tests/attn.zig`: part B of the NAX INT8 test (`H = 8`, `KVH = 2`, `LQ = 73`, `L = 105`). The host builds `qi`, `ki` with `refInt8Quant` and `vi` with `refInt8Vprep`. `flashInt8D128` runs once with a BF16 `out` (the `bf16` graph) and once with an FP16 `out` (the `f16` graph). Each output element must be within `1.5e-2 * |ref| + 4e-3` (BF16) or `5e-3 * |ref| + 2e-3` (FP16) of `refFlashInt8D128F64` in `packages/groups/attn/src/shared.zig`. A planted control negates the first row of `vi`, reruns only the BF16 graph, and requires the first 128 outputs to change. It needs a NAX device.
-- `packages/groups/attn/test/conformance_tests.zig` (host only): `validateFlashInt8D128Meta` returns `grid_x = 2` for `LQ = 70`, accepts BF16 and FP16 output, and refuses float32 output and `scale = 0`. A CPU reference check confirms constant V gives output equal to V. It also pins 0 B threadgroup memory and math mode `mlx_safe` for both graphs.
-- `src/zigcheck/kernel_gpu_coverage.tsv`: one `gpu-test` row per graph, marked `nax`.
-
 ## Limits
 
 - Metal 4.0 NAX devices only (`dev.info.supportsNax()`).

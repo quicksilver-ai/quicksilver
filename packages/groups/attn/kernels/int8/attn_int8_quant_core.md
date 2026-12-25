@@ -52,12 +52,6 @@ flowchart LR
 - No float atomics. Each block has one fixed reduction order.
 - The GPU test compares codes and scale bits against `refInt8Quant` in `packages/groups/attn/src/shared.zig` and requires exact equality.
 
-## Tests
-
-- `src/gpu_tests/attn.zig`: the INT8 block quant test calls `int8BlockQuant` for all 5 variants, so it runs all 5 graphs. It uses `B = 2`, `H = 3`, `L = 73` (not a multiple of 32 or 64) and a random mean for the two mean variants. Codes must equal `refInt8Quant` exactly, and each scale must equal it bit for bit. The test has no planted control for this core and does not need NAX.
-- `packages/groups/attn/test/conformance_tests.zig` (host only): `validateInt8QuantMeta` accepts good shapes and refuses a missing mean, an unexpected mean, `eps = 0` and a wrong head dimension. It also checks the CPU reference rounds `-63.5` to `-64`, pins 0 B threadgroup memory for all 5 graphs, and pins `mlx_safe` for `attn_int8_quant_q1_d128`.
-- `src/zigcheck/kernel_gpu_coverage.tsv`: one `gpu-test` row per graph.
-
 ## Limits
 
 - `D` must equal the variant's head dimension (128 or 256). `B`, `H` and `L` must be non-zero and fit in u32.

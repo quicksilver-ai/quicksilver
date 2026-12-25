@@ -23,9 +23,5 @@ Not built from the KGDAG; no slots. Route: `stock_gated_delta.zig` (`planGatedDe
 ## Exactness
 `mlx_stock` (`MTLMathModeSafe`, precise FP32, contraction on), the only mode in the unit; `encodeGatedDelta` compiles with `.mlx_stock`. The wrapper includes vendored `gated_delta_update_nax.metal` and adds nothing.
 
-## Tests
-- `stock_gated_delta & stock_sdpa_blocked ...: Stock MLX v0.33.0 decision and kernel-name contract` (`src/tests.zig`). A host check with no GPU run: a NAX host with `T = 20` and bfloat16 picks `.nax_chunk`, the name `gated_delta_fused_nax_bfloat16_t_128_128_16_32_16_16` and grid `{32, 8, 64}`.
-- No GPU test runs this kernel. The intermediate-states test in `src/gpu_tests/mlx_compat.zig` stores steps, so it takes the sequential kernel instead.
-
 ## Limits
 Chosen at run time by `planGatedDelta` only when `store_steps`, `state_step > 0` and `has_mask` are all off and `gated_delta_chunk_size` returns 16: `vectorized_g` false, `nax = supports_nax and (enable_tf32 or dtype != .float32)` true, and `T > 8` (or an env chunk of 16). Same `supported_gated_delta_shape` check as the non-NAX unit. Needs Metal 4.0 NAX. No KGDAG core or slots.

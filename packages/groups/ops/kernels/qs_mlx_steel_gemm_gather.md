@@ -30,9 +30,5 @@ None. `planGatherMmRhs` (non-NAX `16x64x16 wm1 wn2`, nn/nt) and `planGatherMmSte
 - Function constants: `align_N` 201, `align_K` 202 (`rhs`); `has_batch` 10 (`batch_ndim > 1`), `align_M` 200, `align_N` 201, `align_K` 202 (`gather_mm`). Metal 3.2, unit `kg_ops_mlx_steel_gemm_gather`; `encodeGatherMmRhs`, `encodeGatherMmSteel` in `stock_matmul_ext.zig`.
 ## Exactness
 Math mode `mlx_stock` (`qs_mlx_steel_gemm_gather.metal.unit`); float32 accumulation. Must match stock MLX 0.33.0 bit for bit.
-## Tests
-- No GPU test reaches this unit. The `mlx_gather_mm` GPU tests in `src/gpu_tests/mlx_compat.zig` all pass `sorted_indices = false` with `M == 1` or `N == 1`, so they take the `gather_mv` route, or they pass no indices and run `mlx_matmul`.
-- Parity rows `gather_mm.steel_*` and `gather_mm.rhs_*` in `scripts/abi/cases/matmul.tsv` are named for the `gather_mm` and `gather_mm_rhs` routes and compare with stock MLX 0.33.0. The `rhs_*` rows reach this unit only on a device without NAX.
-- Host only: the `stock_matmul_ext` routing test in `src/tests.zig` checks `planGatherMmRhs` and `planGatherMmSteel` kernel names and grids. It launches no kernel.
 ## Limits
 `planGatherMmRhs` picks this unit when `use_nax = supports_nax and (enable_tf32 or dtype != .float32)` is false; otherwise `qs_mlx_steel_gemm_gather_nax.metal` (`gather_mm` always stays here). `gather_mm_rhs` is nn/nt only. Runtime contract checks: `gatherRhsDims` returns `error.InvalidShape` when `d.m == 0 or d.n == 0 or d.k == 0 or d.e == 0` and `error.InvalidDType` unless `a`, `b`, `out` match the dtype; `offsets` is `E` int32 entries written by `gather_mm_offsets` from uint32 indices (`offsets_contract`).

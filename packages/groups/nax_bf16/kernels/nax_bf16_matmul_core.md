@@ -65,16 +65,6 @@ Swap the loader or the store hook for a quantized loader or a fused output; `nax
 - Accumulation is fp32 in the NAX cooperative tensor; the store hook rounds once to BF16 with `qs_f32_to_nbf16`.
 - The zero-overhead proofs `metal4-air-nax-bf16-nt`, `metal4-air-nax-bf16-q4-g64` and `metal4-air-nax-bf16-q4-g64-residual` in `packages/groups/nax_bf16/air_proofs.zig` compare generated and hand-written AIR, which must be equal; a planted mutant must differ.
 
-## Tests
-
-All in `src/gpu_tests/fusion_nax_bf16.zig`. Every `nax_bf16_gemm_*` graph runs this core.
-- `nax_bf16: composable NaxBf16MatmulCore NT and NN parity vs qs_bf16_gemm_nax and f64 reference`: runs `gemm_nt_bf16` and `gemm_nn_bf16`. Each must equal `qs_bf16_gemm_nt_nax` or `qs_bf16_gemm_nn_nax` (in `packages/groups/nax/kernels/qs_nax_ops.metal`) bit for bit, NT must equal NN, and each output must be within `0.012 * |ref| + 1e-3` of an f64 reference.
-- `nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 reference and qs_q4_g64_gemm_nax_bf16`: Q4_G64 must equal `qs_q4_g64_gemm_nax_bf16` bit for bit; all three formats are checked against f64 references (see `nax_bf16_mlx_affine_loaders.md`).
-- `nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and MLX Q4_G64 vs f64 reference`, `nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 + e8m0=0 FTZ) GPU parity` and `nax_bf16: FP8-Block128 (2D 128x128 scales) GPU parity across M>64 non-aligned and multi-block scales`: run this core with the other loaders and store hooks (see their pages).
-- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs`: compiles all 15 matmul PSOs and checks static threadgroup memory (0 bytes direct, 10,240 TGP-staged). Through `encode(.matmul_bm64, ...)` it runs dense NT with bias twice (bit-identical, within `0.012 * |ref| + 1.5e-3` of f64), Q4_G64 with residual (bit-identical to a direct dispatch of the same graph), FP8-B128, GGUF Q4_0 and MXFP4.
-- `gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact parity vs interleaved across dense, narrow, and skewed MoE`: `gemm_mxfp4_split` must equal `gemm_mxfp4` bit for bit.
-- `gpu: #922 PR 4 NaxBf16SiluStore interior tile on unaligned shape matches edge tile and MLX bf16 silu bit-for-bit`: `gemm_q4_g64_silu` with `M = 65`; the interior row must equal the edge row and a host model of MLX's BF16 SiLU bit for bit.
-
 ## Limits
 
 - Compile-time assertions in `NaxBf16MatmulCore::run` (`QS_STATIC_ASSERT`): `IS_IDENTITY_KFOLD` (`k_fold == null`), `WeightLoader::is_direct_tensor != WeightLoader::uses_tgp_staging`, `WM * WN == NSG`, `(BM % WM) == 0u && (BN % WN) == 0u`. The TGP-staged path adds `TRANSPOSE_B`, `smem_bytes<Binding>() <= 16384u` and `SMB_STRIDE >= BK`.

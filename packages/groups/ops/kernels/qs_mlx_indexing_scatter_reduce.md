@@ -30,12 +30,6 @@ None. Kernel names `scatter<type><idx>_<sum|prod|max|min>_<nidx>_updc_*_nwork*_<
 
 - Math mode `mlx_stock` only (`qs_mlx_indexing_scatter_reduce.metal.unit`). The kernel bodies `scatter_impl` and `slice_update_op_impl` come unchanged from the vendored `indexing/scatter.h`. Atomic float reduction order is not fixed.
 - No test runs stock MLX beside this unit. The GPU tests compare with host-computed or hand-written values.
-## Tests
-
-- `mlx_slice_update_{add,prod,max}: one in-place kernel after the copy, source layout kept` (`src/gpu_tests/mlx_compat.zig`): float32 slice update add and prod on a transposed source, with a broadcast row and a one-element update, and with a negative step. These take the precompiled `slice_update_*` kernels. Each element gets one update, so the test checks exact equality with a host reference. Its `max` case compiles at run time, and its full-slice case is a plain binary op; neither reaches this unit.
-- The `port-1369-part2 ... match MLX kernels and views` test (`src/gpu_tests/mlx_compat.zig`), `mlx_unique` part. `mlx_unique` runs `mlx_scatter_max` and `mlx_scatter_add` with a 1-D uint32 index array, which take this unit. The test checks the unique outputs exactly against hand-written values.
-- The complex64 test `... indexing, matmul (GPU + CPU)` (`src/gpu_tests/mlx_compat.zig`): on the GPU stream, complex64 `mlx_scatter_add` runs this unit's complex64 sum row. It checks the sums within 1e-5.
-- `stock_indexing (#1369): ..., decideScatter, ...` (`src/tests.zig`): host check, no GPU run. It asserts a `scatter..._sum_..._nwork1_int` kernel name that picks this unit, and the `nwork` choice of 8, 16 and 32 that picks the JIT tail.
 ## Limits
 
 - Run-time checks: `decideScatter` refuses `out.dtype.byteSize() == 8` (`UnsupportedOperation`); `decideScatterComplex64` refuses unless `out.dtype == .uint64 and op == .sum`; `decideSliceUpdateOp` refuses `op == .none` (`UnsupportedOperation`) and a grid z that does not fit u32 (`InvalidShape`).

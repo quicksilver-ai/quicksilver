@@ -29,8 +29,5 @@ Not built from the KGDAG; no slots. Name and dispatch: `encodeDot` in `src/mlx_c
 ## Exactness
 `mlx_safe` (passed by `encodeDot`). Float32 accumulation (`float4` products, `c[0] + c[1] + c[2] + c[3]`, `simd_sum`; `dot_product` in `dot.h`). The wrapper body is the same as stock `dot.metal`.
 
-## Tests
-No traced GPU test runs this unit. The bf16 dot-product test in `src/gpu_tests/ops_matmul_mlx_parity.zig` calls `ops.bf16DotProductMlx`, which runs `qs_bf16_mlx_dot_product_bf16` from the matmul group, not this unit.
-
 ## Limits
 `encodeDot` takes a `FloatDType` (float16, bfloat16, float32), so no complex64. Output is partials, not a summed scalar. `dotDims` (`stock_route.zig`) returns `InvalidShape` at run time when `d.k == 0 or d.k > std.math.maxInt(i32)`. No KGDAG core or slots.

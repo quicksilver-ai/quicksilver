@@ -29,14 +29,7 @@ None. Names from `fullSteelName` and `splitSteelName` (`src/mlx_sdpa_stock.zig`)
 - Unit `kg_ops_mlx_steel_attention`: Metal 3.2, mode `mlx_stock`, flattened source, prewarmed.
 ## Exactness
 
-- Math mode `mlx_stock` only (`.unit` sidecar); body MLX 0.33.0 with no changes (header comment of `qs_mlx_steel_attention.metal`). The tests below check against an f64 host reference within 2 bfloat16 ULP, or check self-consistency. None of them compares this unit's output with a stock MLX run.
-## Tests
-
-All in `src/gpu_tests/sdpa.zig`.
-
-- The routing test of `mlx_sdpa_stock`: on a GPU without NAX, its split case (6 query rows) and full case (D=128) check that `plan` picks `split_steel` and `full_steel`. Its D=80 case picks `full_steel` on every GPU. Each case checks that a direct `dispatchFused` gives the same bits as `mlx_fast_scaled_dot_product_attention`; both calls run this code. A last case forces a device without NAX, runs `full_steel` at D=128, and checks the result against an f64 host reference within 2 bfloat16 ULP.
-- The bfloat16 `full_steel` and `split_steel` test forces a device without NAX for every head dim. It checks unmasked causal results against an f64 host reference, and checks that equal bool and bfloat16 masks give the same bits as the causal mode.
-- The float16 and float32 zero-cast test runs a D=72 prefill (`full_steel` on every GPU) and, without NAX, a split shape. It checks that no cast is dispatched and that the output dtype is the input dtype. It does not check values.
+- Math mode `mlx_stock` only (`.unit` sidecar); body MLX 0.33.0 with no changes (header comment of `qs_mlx_steel_attention.metal`). The tests check against an f64 host reference within 2 bfloat16 ULP, or check self-consistency. None of them compares this unit's output with a stock MLX run.
 ## Limits
 
 - `steelUnitId` picks this unit for float16, bfloat16 or float32 when `is_nax` is false (plans `.full_steel` and `.split_steel`, NAX devices included when no NAX plan applies). `planFullSteel` needs `supportsSteelFullDims(D, V_D)`: `(D == 96 and V_D == 64) or (D == V_D and supportsSteelHeadDim(D))`, with head dims 64, 72, 80, 96, 128, 192, 256; `planSplitSteel` needs `supportsSteelHeadDim(D)`.

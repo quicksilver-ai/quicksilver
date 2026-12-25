@@ -63,19 +63,6 @@ None. The entries are fixed; the attention fusion/attention-group list is in `pa
 - The GPU tests that reach this file compare against an f64 CPU reference (`computeSdpaRefBf16` in `src/gpu_tests/sdpa.zig`). The tolerance is an analytical per-element error floor plus 1 BF16 ULP relative (`BF16_1ULP_REL`) for decode, and plus 2 ULP (`BF16_2ULP_REL`) for the portable prefill. Decode output under `fast_lossless` must also equal the `.mlx` output bit for bit.
 - The masked SDPA, `mlx_sdpa_stock` and vendored `sdpa_vector` / steel tests go through `qs.mlx` and `mlx_sdpa_stock` to the vendored Stock MLX kernels. They do not reach this file.
 
-## Tests
-
-All in `src/gpu_tests/sdpa.zig` unless noted.
-
-- `gpu: denseSdpaBf16 (GQA HQ=16, HKV=2, D=256 causal) parity`: runs `qs_dense_sdpa_mlx_bf16` once on B=3, HQ=16, HKV=2, SQ=5, SK=37, D=256, causal with a seeded offset. Checks the output against the f64 reference.
-- `gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) MathOrder fast_lossless & mlx vs CPU f64 + 0-ULP determinism`: the shapes in the name are not the ones used. The body uses B=3, HQ=16, HKV=2, SQ=15, SK=29, D=256, causal. `denseSdpaBf16` takes no order, so it runs `qs_dense_sdpa_mlx_bf16` twice. Checks that the two outputs are bit-identical and that each matches the f64 reference.
-- `gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.mlx`. Two of its three sections reach this file:
-  - Decode: `ops.sdpa` with SQ=1, B=3, HQ=16, HKV=2, D=256, SK 67 and 512, causal and non-causal. This runs `qs_dense_sdpa_mlx_bf16` under both orders. Checks `fast_lossless` equals `.mlx` bit for bit, and both match the f64 reference.
-  - Portable prefill: `ops.sdpa` with `fast_lossless` on B=3, HQ=6, HKV=2, SQ=19, SK=31, D=96, causal. D=96 is not a full-NAX head size, so this runs `qs_flash_sdpa_prefill_portable_bf16` on every Metal GPU. Checks the output against the f64 reference.
-  - The NAX prefill section of this test runs the NAX kernels, not this file.
-- `gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)` in `src/gpu_tests/kernels.zig`: compiles `qs_dense_sdpa_mlx_bf16` in every declared unit mode and checks that the precompiled metallib is used.
-- `quickgroup-ops: all declared unit entries are unique, present in unit MSL, and legacy OPS_MSL is retired` in `packages/groups/ops/test/conformance_tests.zig`: checks that each name in `SDPA_ENTRIES` is unique and has a kernel definition in `SDPA_MSL`.
-
 ## Limits
 
 - Shape checks run at run time in `sdpaCoreDimsMaxD` (called with `max_d = 256` by `sdpaCoreDims`) and `op_contract.sdpaDims`, both returning `error.InvalidShape`: `sd.D == 0 or sd.D > max_d`; any negative K or V stride in dims 0..2; `(HQ % HKV) != 0`; `HKV == 0` (`checkedPosDimU32`); K batch or head dim different from Q; V shape different from K; O shape different from Q. The kernels have no `D` check of their own and hold `q[8]` / `o[8]` per lane (`qk_per_thread = (D + 31u) >> 5`).

@@ -26,10 +26,5 @@ Each caller runs it only on its sorted right-hand-side path: `sorted_indices` se
 ## Exactness
 `mlx_stock` (`MTLMathModeSafe`, precise FP32, contraction on), the only mode in the unit. The wrapper includes vendored `gather_mm_offsets.metal` and adds nothing; its header comment lists no changes. Integer lower-bound search, no floating point; `indices` must be sorted ascending.
 
-## Tests
-- `gpu: ... mlx_qqmm and mlx_gather_qqmm on MLX 0.33.0 FP quantized kernels` (`src/gpu_tests/matmul.zig`). Its sorted-RHS case runs `mlx_gather_qqmm` with `B = 16`, `E = 2`, `M = 1`, bfloat16 and a global scale, so this kernel runs first. Each output must equal a hand-computed exact bfloat16 value (384 or 768). Wrong offsets would pick the wrong expert.
-- `gpu: ... mlx_gather_qqmm per-expert global_scale_w (rhs + qmm matrix paths)` (`src/gpu_tests/matmul.zig`). Its first path runs the sorted-RHS `mlx_gather_qqmm` with `B = 24`, `E = 3`. Each expert's rows are compared, within a relative tolerance, with a 2-D `mlx_qqmm` using that expert's scale.
-- Neither test compares with stock MLX. No GPU test runs the sorted path of `mlx_gather_mm` or `mlx_gather_qmm`.
-
 ## Limits
 Run-time contract checks: `indices` uint32 and `offsets` int32, both row-contiguous; `offsetsDims` in `stock_matmul_ext.zig` returns `InvalidShape` on `m == 0 or e == 0`. `encodeGatherQqmm` refuses `b` or `e` that does not fit i32 (`std.math.cast(i32, ...)`). Called only by the right-hand-side gather paths; no left-hand-side caller found. Does not check that `indices` is sorted. No KGDAG core or slots.

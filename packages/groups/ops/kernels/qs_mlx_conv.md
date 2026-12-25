@@ -27,9 +27,5 @@ Not built from the KGDAG; no slots. Route and names: `src/mlx_compat/stock_conv.
 ## Exactness
 `mlx_stock` (`MTLMathModeSafe`, precise FP32, contraction on), MLX v0.33.0 verbatim. Out-of-bounds unfold positions write `T(0)` (`naive_unfold_Nd` in `conv.metal`).
 
-## Tests
-- A routing test in `src/tests.zig` checks that `dispatch_conv_1D` (and `dispatch_conv_2D` behind it) picks `depthwise_conv_1d_bfloat16` and `depthwise_conv_2d_float16`, with their grids, for the shapes it gives. This is a host check of route, name and grid; it does not run the kernel.
-- No traced GPU test runs a kernel of this unit.
-
 ## Limits
 Implicit-GEMM 2-D and 3-D paths use the separate `steel_conv*` units. Route choices in `dispatch_conv_2D` (`stock_conv.zig`, run time): depthwise 2-D needs `groups > 1`, input dilation 1, `C_per_group == 1 and O_per_group == 1`, kernel dilation 1, `p.wS[0] <= 7 and p.wS[1] <= 7`, `p.str[0] <= 2 and p.str[1] <= 2`, `p.wt_strides[1] == p.wS[1]`, `@rem(p.C, 8) == 0` and `p.C == p.O`. Winograd needs `!p.flip`, stride, kernel and input dilation 1, a 3x3 kernel, `@rem(p.C, 32) == 0 and @rem(p.O, 32) == 0`, `N * iS[0] * iS[1] >= 4096`, `C + O >= 256` and `winograd_batch_step(limits, itemsize, p) > 0`. Calls that miss these take other routes; they are not refused. No KGDAG core or slots.

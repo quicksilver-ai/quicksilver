@@ -61,14 +61,6 @@ The input is the fp32 cooperative tensor `cT` in the store slot; the type pair i
 - `NaxBf16SiluStore` converts the fp32 accumulator to BF16 first (`qs_f32_to_nbf16`), then applies `qs_silu_mlx_bf16` (the MLX per-operation BF16 SiLU), giving `bf16(silu(bf16(acc)))`. A GPU test in `src/gpu_tests/fusion_nax_bf16.zig` checks the interior path against the edge path and MLX bit for bit.
 - The zero-overhead proof `metal4-air-nax-bf16-q4-g64-residual` compares generated and hand-written AIR with this store hook.
 
-## Tests
-
-All in `src/gpu_tests/fusion_nax_bf16.zig`.
-- `nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and MLX Q4_G64 vs f64 reference`: runs `gemm_nt_residual`, `gemm_nt_bias`, `gemm_q4_g64_residual` and `gemm_q4_g64_silu`. Dense outputs must be within `0.012 * |ref| + 1.5e-3` of an f64 reference; Q4_G64 outputs are checked against references built from BF16-rounded and from f64 weights. A last part checks that empty shapes and invalid `K` leave the output untouched.
-- `gpu: #922 PR 4 NaxBf16SiluStore interior tile on unaligned shape matches edge tile and MLX bf16 silu bit-for-bit`: runs `gemm_q4_g64_silu` (`M = 65`) and `narrow_q4_g64_silu` (`M = 17`) with `N = 65`. In each, the interior-tile row must equal the edge-tile row and a host model of MLX's BF16 SiLU bit for bit.
-- `nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,16,17 and all 6 graphs`: runs `narrow_nt_residual` and `narrow_q4_g64_silu`, each within `0.015 * |ref| + 0.08` of an f64 reference.
-- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs`: runs dense NT with `NaxBf16BiasAddStore` twice (bit-identical, within `0.012 * |ref| + 1.5e-3` of f64), Q4_G64 with `NaxBf16ResidualAddStore` (bit-identical to a direct dispatch of the same graph), and narrow Q4_G64 with `NaxBf16SiluStore` twice (bit-identical, within `0.015 * |ref| + 0.08` of f64).
-
 ## Limits
 
 - Each `store_coop_tile` takes the cooperative full-tile path when `ALIGN_M && ALIGN_N` (`if constexpr`, compile time) or when `m_len == (int)BM && n_len == (int)BN` (runtime). Otherwise it writes element by element under `row < m_len && col < n_len`. `M` is unused (`(void)M`).

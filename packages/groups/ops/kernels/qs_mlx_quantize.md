@@ -29,11 +29,6 @@ None. Kernel names `affine_quantize_<type>_gs_<group_size>_b_<bits>_hgs_0` (`Qua
 ## Exactness
 
 - Body MLX 0.33.0 verbatim. Scale `max((w_max - w_min) / n_bins, eps)` with `eps = 1e-7`, negated when the maximum is the larger side, refined to `edge / round(edge / scale)`; each value `min(round((w - bias) / scale), n_bins)` (`affine_quantize` in `quantized.h`).
-## Tests
-
-- The direct-read quantize test (`src/gpu_tests/mlx_compat.zig`) runs affine `mlx_quantize` on bfloat16, float16 and float32 input, bits 2, 4, 6 and 8, group sizes 32, 64 and 128. It checks the packed words, scales and biases bit for bit against a host reference that follows the stock `affine_quantize` math in float32. It also checks peak memory on a 248320 x 2048 bfloat16 6-bit case.
-- The quantized_matmul batch-broadcast test (`src/gpu_tests/mlx_compat.zig`) uses a 4-bit affine quantize of constant bfloat16 weights as setup. It checks exact `mlx_quantized_matmul` outputs, so it checks this kernel only indirectly.
-- Host test (no GPU) in `src/tests.zig`: checks `stockQuantizeDims` (threads per group, thread count, 2-D grid switch) against the stock MLX 0.33.0 rule.
 ## Limits
 
 - Runtime checks in `quantAdmit` (`mlx.zig`): `group_size` must be 32, 64 or 128; `bits` must be 1, 2, 3, 4, 5, 6 or 8; `w.ndim >= 2`; `w.shape[-1] > 0`; `w` floating; `K % gs == 0`; `K * bits` and every derived dim must fit `i32`. `mlx_quantize` refuses a given `global_scale` in affine mode (`isGiven(global_scale)`).

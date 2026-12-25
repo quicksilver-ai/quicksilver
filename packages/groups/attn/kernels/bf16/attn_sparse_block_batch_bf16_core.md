@@ -55,15 +55,6 @@ Params: `AttnSparseBlockBatchParams` (`ns`, `ch`), derived by `HostParamsType` f
 - Every reduction has a fixed order; the core uses no atomics.
 - The GPU test compares only the b10 loader with the f64 row reference `refSparseBlockRowF64`. The b5 loader is compared bit for bit with the b10 output of the same lanes.
 
-## Tests
-
-- The sparse block batch GPU test in `src/gpu_tests/attn.zig` (`b_cap<=10 & b_cap<=5 strided`). It does not require NAX. It has three parts:
-  - `sparseBlockBatchB10Attn` runs 10 lanes that mix tree mode, non-tree mode, `KB = 6` and `KB = 0`, with `ch = 32` and 4 splits. Every row of every head must be within `1.5 * bound + 1e-3` of `refSparseBlockRowF64` in `packages/groups/attn/src/shared.zig`. The bound comes from the reference.
-  - `sparseBlockBatchB5StridedAttn` runs the first 5 lanes. Their history K and V use a row stride of `256 + 64`, with NaN in the gaps. The output must match the b10 output of those rows bit for bit. It is not compared with the reference.
-  - Planted control: it flips one value in lane 0's history K (`tk0_bad`) and reruns only b10. Row 0 of head 0 must change.
-- Both dispatchers also record `attn_pml_split_merge_d256_bf16`, so the test checks this core and the merge together.
-- In `packages/groups/attn/test/conformance_tests.zig` (host only, no GPU): the generated-unit test pins `smem_bytes` at 8,288 and the `mlx_safe` math mode for both graphs. The sparse block batch and INT8 validation test calls `validateSparseBlockBatchMeta`: it accepts b10 and b5, and refuses `b_cap = 8`, a missing `ancb` for b5, a short `metab` and a short `pml`. That test has no CPU reference check for this core; its CPU reference checks are for the INT8 kernels.
-
 ## Limits
 
 All checks below run at run time in `validateSparseBlockBatchMeta` and the dispatchers.

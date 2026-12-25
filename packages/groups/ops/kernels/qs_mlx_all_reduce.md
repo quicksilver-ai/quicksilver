@@ -26,10 +26,5 @@ None. Kernel names from `stock_reduce.decideReduce` and `formatKernelName` (`src
 - Strategy and grid in `stock_reduce.zig`: `get_reduction_plan`, `get_2d_grid_dims_common`, `output_grid_for_col_reduce`, `encodeInitReduce`, `encodeReduce`.
 - Unit `kg_ops_mlx_all_reduce`: `mlx_stock`, Metal 3.2, `prewarm = mlx_stock` (`qs_mlx_all_reduce.metal.unit`). The wrapper header says the file is all of `reduce.metal`, verbatim: it only includes the vendored file.
 
-## Tests
-- The `stock_reduce` reduction decision and kernel mapping test (`src/tests.zig`). Host check only, no GPU run: it asserts the strategy and the `init_reduce`, `all_reduce`, `col_reduce` and `row_reduce` kernel names.
-- The stock MLX reduce test in bf16 and f32 over column, row and all reductions, sum and mean (`src/gpu_tests/norm_reduce.zig`). It runs `mlx_sum_axis` and `mlx_mean_axis` and requires the output bits to equal stored bit patterns that the test names as Stock MLX 0.33.0 output. The stored values are fixed in the test; it does not run stock MLX on the same device.
-- The copy, compare, logical and reduce layout test on transposed, broadcast and reversed inputs (`src/gpu_tests/mlx_compat.zig`). Its `mlx_sum` calls check exact values: 30.0 for the broadcast input, the base sum for the reversed input, and a count of 6 for a sum of `mlx_greater` results.
-
 ## Limits
 - The `all_2pass`, `col_longcolumn` and `col_2pass` strategies need a scratch tensor: `encodeReduce` runs `scratch_opt orelse return ext.Error.InvalidShape` at run time. Argmax/argmin are in `qs_mlx_arg_reduce.metal`.

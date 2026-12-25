@@ -30,9 +30,5 @@ None. One template `segmented_mm<T, BM, BN, BK, WM, WN, transpose_a, transpose_b
 - Metal 3.2, unit `kg_ops_mlx_steel_gemm_segmented`; `encodeSegmentedMm` in `stock_matmul_ext.zig`.
 ## Exactness
 Math mode `mlx_stock` (`qs_mlx_steel_gemm_segmented.metal.unit`); float32 accumulation. Must match stock MLX 0.33.0 bit for bit.
-## Tests
-- The segmented matmul test in `src/gpu_tests/matmul.zig` (f32 with uint32 segments including an empty one; bf16 with int32 segments). It reaches this unit only on a device without NAX; on a NAX device both cases take `qs_mlx_steel_gemm_segmented_nax.metal`, because TF32 is on by default. The empty segment must give exactly +0. Other outputs are checked against a float32 host sum within an absolute tolerance (0.02 for f32, 0.1 for bf16), not bit for bit.
-- Parity rows `segmented_mm.*` in `scripts/abi/cases/matmul.tsv` and `glayout.segmented_mm.*` in `scripts/abi/cases/layout_matmul.tsv` compare with stock MLX 0.33.0, on this unit or the NAX unit by device.
-- Host only: the `stock_matmul_ext` routing test in `src/tests.zig` checks `planSegmentedMm` kernel names and grids. It launches no kernel.
 ## Limits
 Used when `planSegmentedMm` finds `use_nax = call.supports_nax and (call.enable_tf32 or call.dtype != .float32)` false; otherwise `qs_mlx_steel_gemm_segmented_nax.metal`. `segDims` (runtime) returns `error.InvalidShape` when `d.m == 0 or d.n == 0 or d.k == 0 or d.batch == 0`; `mlx_segmented_mm` answers empty batch, `M` or `N` with an empty output and `K == 0` with zeros before that. Segment values are not checked or clamped.

@@ -28,11 +28,6 @@ None. Kernel names `block_logsumexp_<type>` (`axis_size <= LOGSUMEXP_LOOPED_LIMI
 ## Exactness
 
 - Math mode `mlx_stock` only; body MLX 0.33.0 verbatim. `simd_max`, `fast::exp`, `simd_sum`; an infinite maximum is written as that maximum (`logsumexp.h`).
-## Tests
-
-- No GPU test in `src/gpu_tests/` reaches this unit. The `mlx_logsumexp*` GPU tests there use complex64 (the composition path) or float64 (the host path).
-- Parity rows `mlx_logsumexp_axis` and `logsumexp.*` (`scripts/abi/cases/reduce.tsv`): block rows at 4096, looped rows at 5003 and 248320, for float32, float16 and bfloat16. `parity.py` compares them bit for bit with stock MLX on the same device.
-- Host test (no GPU) in `src/tests.zig`: checks that `kernelName` gives `block_logsumexp_float16` at 4096 and `looped_logsumexp_bfloat16` at 4097.
 ## Limits
 
 - `mlx_logsumexp_axes` (`mlx.zig`, runtime) refuses `elemCount() == 0` and uses this kernel only when the axes reduce the last dimension (`reduce_last_dim`) and the input is not complex64; other axes and complex64 run a `max`/`exp`/`sum`/`log` composition. Non-float inputs are cast to float32 first.

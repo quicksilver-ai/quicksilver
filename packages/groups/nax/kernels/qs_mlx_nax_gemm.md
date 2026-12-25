@@ -37,10 +37,7 @@ Not built from the KGDAG, so no slots. The tile geometry comes from `metal_units
 
 ## Exactness
 - Math mode: the sidecar `qs_mlx_nax_gemm.metal.unit` holds only `backends = metal` and `modes = precise`. The code runs in the mode of the unit that includes it: `qs_mlx_nax_gemm_fused.metal.unit` and `qs_mlx_nax_gemm_splitk.metal.unit` list `modes = precise, mlx_stock` (`mlx_stock` for the `mlx_abi` caller).
-- Order: the main loop steps `BK` with `SK = 32` inner steps and accumulates into FP32 `NAXTile<float, TM, TN>` in `multiply_accumulate` mode. The tail of `rem_bk_int` elements runs in a second loop with `load_safe` zero padding. The section comment says this keeps MLX's `SK = 32` stepping order. The header claims 0-ULP parity with MLX; the GPU test below checks a bound, not bit equality with MLX.
-
-## Tests
-- `gpu: #667 quickgroup-nax qs_mlx_nax_gemm all 81 thin/fused/splitk kernels vs CPU f64` in `src/gpu_tests/device_nax.zig` runs `gemm_loop` through all 40 fused and 32 split-K entries (`dispatchFusedTileForTest`, `dispatchSplitkTileForTest`, and `bf16GemmMlxNax` for the fused and split-K shapes). The K values (`bk + 13`, and 1041 for split-K) run the K tail. Each case runs twice and the two outputs must be bit-identical. Each output must be within `2 * gamma_K * sum|x*w|` plus 2 BF16 ULP (relative) of a host reference (`hostRefBf16Gemm`, f32 FMA sums).
+- Order: the main loop steps `BK` with `SK = 32` inner steps and accumulates into FP32 `NAXTile<float, TM, TN>` in `multiply_accumulate` mode. The tail of `rem_bk_int` elements runs in a second loop with `load_safe` zero padding. The section comment says this keeps MLX's `SK = 32` stepping order. The header claims 0-ULP parity with MLX; the GPU test checks a bound, not bit equality with MLX.
 
 ## Limits
 - Primitive header only; no `[[kernel]]` function, so it cannot be launched standalone. Only BF16 inputs are instantiated: `buildCollapsedNaxUnit` passes `bfloat` as `T` to every `QS_INSTANTIATE_KERNEL`.

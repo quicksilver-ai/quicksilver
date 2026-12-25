@@ -32,8 +32,5 @@ flowchart LR
 - Grid `{ceil(m / 32) * ceil(n / (32 * sn)), 1, 1}` (`.invalid` if the product overflows `i32`); threadgroup `{32 * sn * ks, 1, 1}` = `{128, 1, 1}`. Threadgroup partials: `static_assert((KS - 1) * SM * SN * kBlockSize <= 4096)` in the header (compile time; `kBlockSize = 1024` floats, so 12,288 or 8,192 bytes). Metal 4.0, unit `kg_ops_steel_gemm_thin_bf16_nax`.
 ## Exactness
 Math mode `mlx_safe` (`qs_mlx_steel_gemm_thin_bf16_nax.metal.unit`); K loop steps by `KS * BK`; group 0 adds partials of groups 1..`KS-1` in order. Must match stock MLX 0.33.0 bit for bit.
-## Tests
-- The host-only route test for float16 and bfloat16 in `src/tests.zig`, on a NAX device of class `'s'`: a bfloat16 73x275x33 matmul must get `steel_gemm_thin_nax_nn_bfloat16_um2_un2_sm1_sn1_ks4`, grid `{6, 1, 1}`, threadgroup `{128, 1, 1}`, `k_iterations = 2` and 5 function constants; `m = 2048` must get the `sn2_ks2` name; `M = 40, N = 300` takes thin only with B transposed; `enable_tf32` false still takes thin. It also checks that A transposed, a batch of 2 or an oversized `ldb` leave the thin route. It runs no kernel.
-- ABI parity rows `matmul_bf16.mn_thin_*` in `scripts/abi/cases/matmul.tsv`: `scripts/abi/parity.py` compares the output bit for bit with stock MLX on the same device. They reach this unit only on a NAX device.
 ## Limits
 16-bit only: `routeMatmul` skips thin for float32 and `encodeMatmul` returns `error.InvalidShape` for a float32 thin plan. Only the four instantiated names (`steel_thin_contract`).

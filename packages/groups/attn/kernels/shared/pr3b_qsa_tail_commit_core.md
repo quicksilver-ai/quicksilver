@@ -45,12 +45,6 @@ For lane `bi` and row `r < old_tail_len + l_c`: the core reads row `r` of the ol
 
 - Bit copy and zero fill. The output bits equal the input bits. Math mode does not change the result.
 
-## Tests
-
-- `qwen4_fus: #667 bespoke-owned and remaining candidate KGDAG dispatch coverage` in `packages/groups/qwen4/src/tests_parity.zig`, part 4. It builds 8 lanes with old tails of 0 to 3 rows and 1 to 5 new rows, then runs the control `launchQsaTailCommitBatch` (`packages/groups/qwen4/src/controls.zig`) and `launchDagAtt17` in one command buffer. `full_k_out` must match bit for bit, and so must the written rows `[0, new_tail_len)` of each lane's new tail.
-- The row test `qwen4_fus: ATT-17 qsaTailCommitBatch` (`runAtt17` in `packages/groups/qwen4/src/rows.zig`) does not run this kernel. `FUS2_PR3B_OWNERSHIP` in `packages/groups/qwen4/src/candidates_pr3b.zig` marks both ATT-17 shapes `.bespoke`, so both arms of that test call the control.
-- `packages/groups/attn/test/conformance_tests.zig` (host only) validates the graph and counts it as one of the two `qwen4` graphs.
-
 ## Limits
 
 - Fixed `D = 128`, `RATIO = 4`, at most 24 lanes (`QSA_TAIL_COMMIT_MAX_SLOTS` in `packages/groups/qwen4/src/controls.zig`). Lanes 23 and above all read `tail23`.

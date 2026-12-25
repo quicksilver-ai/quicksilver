@@ -27,8 +27,6 @@ Not built from the KGDAG, so no slots. `QsMlxSplitKAccumParams` is a Zig `extern
 ## Exactness
 - Math mode: `qs_mlx_nax_splitk_accum.metal.unit` lists `modes = precise, mlx_stock`; `bundle` uses `resolvePrimaryMode(caller, PRIMARY_MODE)` (native `precise`, `mlx_abi` `mlx_stock`).
 - The sum runs in order `i = 0 .. k_partitions - 1` in float32 starting from `0.0f`, then one `static_cast<bfloat>` (round-to-nearest-even). Stock `gemm_splitk_accum` sums in the same order.
-## Tests
-- `gpu: #667 quickgroup-nax qs_mlx_nax_gemm all 81 thin/fused/splitk kernels vs CPU f64` in `src/gpu_tests/device_nax.zig`: every split-K case (32 tile variants through `dispatchSplitkTileForTest`, two shapes through `bf16GemmMlxNax`) ends with this kernel (2 partitions in the tile variants). Each case runs twice and the outputs must be bit-identical. Each output must be within `2 * gamma_K * sum|x*w|` plus 2 BF16 ULP (relative) of a host reference (`hostRefBf16Gemm`, f32 FMA sums).
 ## Limits
 - Threads with `int(gid.x) >= p.ldd || int(gid.y) >= p.M` return without writing (run-time check in the kernel). Writes BF16 only.
 - The kernel does not zero the scratch. Between the two passes the dispatcher calls `enc.memoryBarrierBuffers()` when `enc.recorder == null`; under ReplayGraph capture `replay.zig` tracks the buffer RAW edge instead.

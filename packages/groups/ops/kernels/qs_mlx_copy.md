@@ -30,10 +30,5 @@ Set at run time by `dispatchCopyAuthorized` (`stock_copy.zig`):
 ## Exactness
 `mlx_stock` (`MTLMathModeSafe`, precise FP32, contraction on). Same-dtype copies move raw bits; casts use stock `cast_to<U>`.
 
-## Tests
-- A routing test in `src/tests.zig` checks the names `planCopy` picks (for example `v_copyfloat32bfloat16`, `vn_copyfloat32float16`, `sn_copybfloat16bfloat16`, `g2_copyfloat16float16`) and the work per thread. This is a host check; it does not run the kernel.
-- A cross-dtype fill test in `src/gpu_tests/copy_elem.zig` runs `mlx_full`, `mlx_copy` of a lazy fill, and constant-mode `mlx_pad` from a `float32` scalar into `bfloat16` on the GPU, for 1.5, -0.0, +0.0 and a quiet NaN. It checks each result bit for bit against GPU `mlx_astype` of the same scalar, which also runs a kernel of this unit. It does not compare with stock MLX.
-- A stock-port test in `src/gpu_tests/mlx_compat.zig` has a cumsum of a strided `bool` slice. That case copies the slice to `int32` with a general copy kernel of this unit, then scans it. It checks exact prefix sums computed on the host. The other cases in that test do not target this unit.
-
 ## Limits
 Run-time checks in `planCopy` (`stock_copy.zig`): `ctype == .GeneralGeneral and in_dt != out_dt` returns `InvalidDType`; `dynamic and ctype != .GeneralGeneral` returns `UnsupportedOperation`; `data_shape.len > ext.types.MAX_DIMS` returns `InvalidShape`. No KGDAG core or slots.

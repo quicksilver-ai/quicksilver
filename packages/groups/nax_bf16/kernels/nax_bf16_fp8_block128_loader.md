@@ -60,14 +60,6 @@ Output is a BF16 tile. The loader sets `uses_tgp_staging = true`, `k_quantum = 3
 - Each element is `qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(byte) * block_scale)`: one f32 multiply then one BF16 rounding. The FP8 E4M3 decoder lives in `packages/groups/common/include/qs_kernel.h` and is shared with the per-row FP8 loader.
 - The GPU test `nax_bf16: FP8-Block128 (2D 128x128 scales) GPU parity across M>64 non-aligned and multi-block scales` checks each output within `0.015 * |acc| + 0.08` of an f64 reference and requires two runs to be bit-identical. The zero-overhead proof `metal4-air-nax-bf16-fp8-b128` compares generated and hand-written AIR and a mutant must differ.
 
-## Tests
-
-All in `src/gpu_tests/fusion_nax_bf16.zig`. The references are f64 sums over the decoded FP8 weights times the block scale.
-- `nax_bf16: FP8-Block128 (2D 128x128 scales) GPU parity across M>64 non-aligned and multi-block scales`: runs `gemm_fp8_b128` twice per shape; the two outputs must be bit-identical and within `0.015 * |acc| + 0.08` of the reference.
-- `nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,16,17 and all 6 graphs`: runs `narrow_fp8_b128`, including odd K step counts (`K = 160`, `K = 32`), within `0.015 * |acc| + 0.08`.
-- `nax_bf16: MoE grouped-GEMM and weighted scatter-add GPU parity across empty, partial, and multi-tile experts`: runs `moe_fp8_b128` within `0.015 * |acc| + 0.08`.
-- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs`: runs dense FP8-B128 through `encode` (within `0.012 * |ref| + 1.5e-3` of a reference with BF16-rounded weights) and narrow FP8-B128 (within `0.015 * |acc| + 0.08`).
-
 ## Limits
 
 - Compile-time assertions (`QS_STATIC_ASSERT`): `BK == 32u` and `NT == BN * 2u` in `init`, `(SMB_STRIDE & 7u) == 0u` in `store_tgp`.

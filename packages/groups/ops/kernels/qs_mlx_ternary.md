@@ -24,9 +24,5 @@ None. Families `v`/`v2`/`vn`, `vs`/`vs2`/`vsn`, `sv`/`sv2`/`svn`, `g1`/`g2`/`g3`
 - No function constants. Metal 3.2, unit `kg_ops_mlx_ternary`, mode `mlx_stock`. `decideSelect` names `g<ndim>` kernels for up to 3 collapsed dims and `gn<work_per_thread>` beyond.
 ## Exactness
 Math mode `mlx_stock`; `Select` is a bitwise pick of `b` or `c`, no arithmetic. Must match stock MLX 0.33.0 (parity rows `layout.ternary.*` in `scripts/abi/cases/movement.tsv`).
-## Tests
-- `src/tests.zig`: a host test (no GPU) checks that `decideSelect` picks stock MLX 0.33.0's kernel name, output layout and grid.
-- `src/gpu_tests/copy_elem.zig`: the `where` test for u8, u16 and u64 and the movement test with `where_u32` run `mlx_where` on the GPU with a contiguous case and a 3-way broadcast. They check every element exactly against a host pick.
-- `src/gpu_tests/mlx_compat.zig`: the test that `where` keeps a transposed layout checks the output shape and strides when all three operands share transposed strides.
 ## Limits
 `mlx_where` refuses a `float64` operand on a GPU stream (`any_f64 and !isCpuStream(s)`); `complex64` runs as a `uint64` carrier (`decideSelectComplex64`).

@@ -28,14 +28,6 @@ None. Two kernels: `rbitsc` for row-contiguous keys and `rbits` for strided keys
 ## Exactness
 
 - Math mode `mlx_stock` only; integer hash, body MLX 0.33.0 verbatim. The uniform and normal tests compare exact bits against values recorded from stock MLX 0.33.0.
-## Tests
-
-All GPU tests below are in `src/gpu_tests/mlx_compat.zig` and reach this unit through `randomBits`.
-- The Threefry test runs `mlx_random_bits` (uint8, uint16 and uint32, odd lengths), `mlx_random_uniform`, `mlx_random_normal` and `mlx_random_randint`. It checks the bits exactly against a host Threefry-2x32-20.
-- The bfloat16/float16 uniform test checks exact bits against values recorded from stock MLX 0.33.0, and the upper clamp below 1.0.
-- The normal test checks exact bits against values recorded from stock MLX 0.33.0. It runs only on a host family that has a recording.
-- The categorical test (float32 and bfloat16 logits, sampled along the middle axis of length 300 of a 3-D input) checks the samples exactly against a host Gumbel-max reference.
-- Host test (no GPU) in `src/tests.zig`: checks the `rbitsc` and `rbits` kernel names.
 ## Limits
 
 - `encodeRandomBits` returns `InvalidDType` unless the output is uint8, uint16 or uint32. `randomBits` (`mlx.zig`) returns an empty output with no launch if any dim is 0, and copies a key with a negative non-singleton stride (`hasNegativeNonSingletonStride`) to contiguous first. Only `RandomBits` runs here; other random ops compose it.

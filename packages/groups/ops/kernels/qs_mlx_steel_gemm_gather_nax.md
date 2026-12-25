@@ -31,9 +31,5 @@ None. One template `gather_mm_rhs_nax<T, BM, BN, BK, WM, WN, false, transpose_b>
 - Metal 4.0, unit `kg_ops_mlx_steel_gemm_gather_nax`; `planGatherMmRhs`, `encodeGatherMmRhs` in `stock_matmul_ext.zig`.
 ## Exactness
 Math mode `mlx_stock` (`qs_mlx_steel_gemm_gather_nax.metal.unit`); float32 accumulation. Must match stock MLX 0.33.0 bit for bit.
-## Tests
-- No GPU test reaches this unit. `mlx_gather_mm` takes `gather_mm_rhs` only when `M == 1`, `sorted_indices` is true, and only right indices are given; every `mlx_gather_mm` GPU test in `src/gpu_tests/mlx_compat.zig` passes `sorted_indices = false`.
-- Parity rows `gather_mm.rhs_*` in `scripts/abi/cases/matmul.tsv` are named for the `gather_mm_rhs` route and compare with stock MLX 0.33.0; on a NAX device that route is this unit.
-- Host only: the `stock_matmul_ext` routing test in `src/tests.zig` checks `planGatherMmRhs` NAX tile choice and kernel names. It launches no kernel.
 ## Limits
 `transpose_a = false` only (nn/nt). NAX only: `planGatherMmRhs` sets `use_nax = supports_nax and (enable_tf32 or dtype != .float32)`; otherwise `qs_mlx_steel_gemm_gather.metal`. Needs the pass-1 offsets table. `gatherRhsDims` (runtime) returns `error.InvalidShape` when `d.m == 0 or d.n == 0 or d.k == 0 or d.e == 0`.

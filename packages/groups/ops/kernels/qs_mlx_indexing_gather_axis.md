@@ -23,11 +23,5 @@ Not built from the KGDAG; no slots. Route, grid and names: `src/mlx_compat/stock
 ## Exactness
 `mlx_stock` only (`qs_mlx_indexing_gather_axis.metal.unit`), raw copy; a negative signed index has `axis_size` added (`offset_neg_idx`, called from `gather_axis.h`). No test runs stock MLX beside this unit; the GPU tests compare with host-picked source elements.
 
-## Tests
-- The `take_along_axis (u8, u16, u32, u64)` test (`src/gpu_tests/mlx_compat.zig`): `mlx_take_along_axis` on axis 1 with int32 indices (with negative values) and uint32 indices. It checks every output element exactly against the host pick and checks that no JIT kernel ran.
-- The complex64 test `... indexing, matmul (GPU + CPU)` (`src/gpu_tests/mlx_compat.zig`): on the GPU stream, `mlx_take_along_axis` of a complex64 array runs this unit with `uint64` elements. It checks two values exactly.
-- `stock_indexing (#1369): decideGather, decideGatherAxis, ...` (`src/tests.zig`): host check, no GPU run. It asserts `gather_axis` kernel names, the grid, and that bool and float32 indices pick the JIT tail.
-- The `prewarm schedule compiles every eligible unit ...` test (`src/gpu_tests/kernels.zig`): only in builds with `-Dprecompile-metal=true`, it builds the pipeline `gather_axisfloat16uint32_intcc` from this unit's AOT library with no run-time compile. It does not run the kernel.
-
 ## Limits
 Run-time checks in `decideGatherAxis`: `src.ndim == 0 or axis >= src.ndim or idx.ndim != src.ndim` returns `InvalidShape`, and so does `std.math.cast(u32, ...)` failing on `idx.shape[axis]`, `size_post` or `size_pre`. Bool or float indices use a JIT kernel instead. No KGDAG core or slots.

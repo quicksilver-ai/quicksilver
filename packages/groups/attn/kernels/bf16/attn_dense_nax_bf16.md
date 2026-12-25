@@ -49,17 +49,6 @@ Not built from the KGDAG, so no slots. The macro fixes the score hook to `qs_att
 - Scores use `scale * log2(e)` and `qs_fast_exp2_f32`. The online softmax rescale factor is 1 when the new max is at or below `-1e30`, else `qs_fast_exp2_f32(old - new)`. Sinks start the running max at `sinks[h] * log2(e)` with sum 1.
 - The GPU test compares both entries with the f64 reference `refDenseSdpaF64` inside a per-element bound. For the `dk256_dv256_wn2` entry it also checks the two-pass handoff bit for bit against the single-pass result. No test compares this file with the KGDAG core.
 
-## Tests
-
-- The dense test in `src/gpu_tests/attn.zig` (`gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL`) calls `denseNaxSdpaPass` with `wn_override = 2`. Two of its six cases reach this file:
-  - `dk192_dv128_wn2_win_sinks` (causal, window 64, sinks) runs `qs_attn_dense_nax_bf16_dk192_dv128_wn2`.
-  - `dk256_dv256_wn2_twopass` (causal, sinks) runs `qs_attn_dense_nax_bf16_dk256_dv256_wn2`.
-  - Each output element must be within `1.5 * bound + 1e-3` of `refDenseSdpaF64` in `packages/groups/attn/src/shared.zig`. The reference gives the per-element bound.
-  - In the `dk256` case only, the test runs two passes (key blocks `[0, nk/2)` then `[nk/2, nk)`) with `state_out`/`state_in`. The output must equal the single-pass output bit for bit. Then it flips one value of `k` and requires the output to change (planted control).
-  - The test needs NAX.
-- In `packages/groups/attn/test/conformance_tests.zig` (host only): the generated-unit and standalone-unit test parses `DENSE_NAX_UNIT_MSL` and requires exactly these two entries, each with 8,192 B of threadgroup memory and 8 buffers; the ABI struct test requires that this file does not define `QsAttnDenseNaxParams` itself.
-- `metal_units: single-owner table invariants, compileOptions JIT macro parity (B-T8), and embedded metallibs` in `src/tests.zig` (host only) checks that `kg_attn_dense_nax_bf16` is precompiled in `precise` mode and inlines `qs_kernel.h`.
-
 ## Limits
 
 - Only the two shapes above: `(DK, DV)` = `(192, 128)` and `(256, 256)`, both at `wn = 2`.

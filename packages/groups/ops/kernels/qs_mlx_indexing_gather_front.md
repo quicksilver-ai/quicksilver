@@ -23,11 +23,5 @@ Not built from the KGDAG; no slots. Route and names: `src/mlx_compat/stock_index
 ## Exactness
 `mlx_stock` only (`qs_mlx_indexing_gather_front.metal.unit`), raw copy; a negative signed index has `size` added (`offset_neg_idx`, called from `gather_front.h`). No test runs stock MLX beside this unit; the GPU tests compare with host-picked table rows.
 
-## Tests
-- `gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-capture` (`src/gpu_tests/mlx_compat.zig`): `mlx_take_axis` on axis 0 of a bf16 `[16, 64]` table with int32 ids takes this fast path (`N = 2`). It checks every gathered element exactly against the table row.
-- The `Lane D1 (16-entry epoch ring, ...)` test (`src/gpu_tests/runtime.zig`): `mlx_take_axis` on axis 0 of a bf16 `[16, 3, 256]` table, with int32 ids (one negative) and uint32 ids. It checks that both results are equal and that each row matches the table exactly.
-- `stock_indexing (#1369): decideGather, ...` (`src/tests.zig`): host check, no GPU run. It asserts `gather_front` kernel names, `N = 1` or `2`, the grid, and that a large source picks the JIT tail.
-- The `prewarm schedule compiles every eligible unit ...` test (`src/gpu_tests/kernels.zig`): only in builds with `-Dprecompile-metal=true`, it builds the pipeline `gather_frontfloat16_uint32_int_1` from this unit's AOT library with no run-time compile. It does not run the kernel.
-
 ## Limits
 Only the fast-path condition above; other gathers use `qs_mlx_indexing_gather.metal`. `decideGather` refuses a non-integer index dtype (`UnsupportedOperation`) before this branch. Inputs where `large` holds (`exceeds_int32` on index or `src`, or `out_size > maxInt(i32)`) use a JIT kernel instead. No KGDAG core or slots.
