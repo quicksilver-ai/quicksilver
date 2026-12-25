@@ -135,4 +135,12 @@ struct QsDfQkNormRopeParams {
 };
 QS_STATIC_ASSERT(sizeof(QsDfQkNormRopeParams) == 32, "");
 
+struct QsCopyStridedParams {
+    qs_u32 B;
+    qs_u32 cols;
+    qs_u32 src_stride;
+    qs_u32 dst_stride;
+};
+QS_STATIC_ASSERT(sizeof(QsCopyStridedParams) == 16, "");
+
 #endif
