@@ -82,6 +82,17 @@ const CTX_K_ONLY: c.ContextMask = .{
     .row_len = false,
     .head_idx = false,
 };
+const CTX_COL_K: c.ContextMask = .{
+    .row_idx = false,
+    .col_idx = true,
+    .k_idx = true,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
 
 const FULL_CONTEXT: c.ContextMask = .{
     .row_idx = true,
@@ -324,55 +335,6 @@ fn makeLoad1Node(comptime dt: mlx_ref.FloatDTypeTag, comptime signed: bool, comp
     );
 }
 
-fn makeMulBNode(comptime dt: mlx_ref.FloatDTypeTag, comptime signed: bool) tree.KernelNode {
-    const vt = vtFor(dt);
-    return tree.KernelNode.init(
-        (if (signed) "mlx_mul_b_s_" else "mlx_mul_b_") ++ dt.suffix(),
-        .{
-            .role = .hook_epilogue,
-            .in_arity = 1,
-            .out_arity = 1,
-            .granularity = .element,
-            .supported_tiles = &graphs.TILE_1x64x16,
-            .type_pairs = &.{.{ .in = vt, .out = vt }},
-            .width_ratio = graphs.RATIO_1_1,
-            .output_transform = .none,
-            .operands = &.{
-                .{ .name = "b_in", .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-            },
-            .needs_context = CTX_K_ONLY,
-            .load_schedule = .default,
-            .block_m = 1,
-            .block_k = 1,
-            .cpp_symbol = (if (signed) "MlxMulBSigned" else "MlxMulB") ++ dt.cppSuffix() ++ "Hook",
-            .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
-        },
-        refAct,
-        METAL_ONLY_BACKEND,
-        null,
-        null,
-    );
-}
-
-const mul_b_bf16 = makeMulBNode(.bf16, false);
-const mul_b_f16 = makeMulBNode(.f16, false);
-const mul_b_f32 = makeMulBNode(.f32, false);
-const mul_b_s_bf16 = makeMulBNode(.bf16, true);
-const mul_b_s_f16 = makeMulBNode(.f16, true);
-const mul_b_s_f32 = makeMulBNode(.f32, true);
-
-fn mulBPtr(comptime dt: mlx_ref.FloatDTypeTag, comptime signed: bool) *const tree.KernelNode {
-    return if (signed) switch (dt) {
-        .bf16 => &mul_b_s_bf16,
-        .f16 => &mul_b_s_f16,
-        .f32 => &mul_b_s_f32,
-    } else switch (dt) {
-        .bf16 => &mul_b_bf16,
-        .f16 => &mul_b_f16,
-        .f32 => &mul_b_f32,
-    };
-}
-
 fn sameTypeSlot(comptime vt: c.ValueType) c.SlotContract {
     return .{
         .accepted_granularity = .element,
@@ -468,31 +430,33 @@ fn makeBinaryGatedGraph(
 ) tree.Graph {
     const vt = vtFor(dt);
     const signed = variant == null;
-    const act_node = comptime tree.KernelNode.init(
-        "mlx_b2_act_" ++ chain.id ++ "_" ++ dt.suffix(),
+    const load_node = comptime tree.KernelNode.init(
+        (if (signed) "mlx_b2_load2_s_" else "mlx_b2_load2_") ++ chain.id ++ "_" ++ dt.suffix(),
         .{
-            .role = .hook_epilogue,
-            .in_arity = 1,
+            .role = .dual_loader,
+            .in_arity = 0,
             .out_arity = 1,
             .granularity = .element,
             .supported_tiles = &graphs.TILE_1x64x16,
             .type_pairs = &.{.{ .in = vt, .out = vt }},
             .width_ratio = graphs.RATIO_1_1,
             .output_transform = .none,
-            .operands = &.{},
-            .needs_context = CTX_EMPTY,
+            .operands = &.{
+                .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+                .{ .name = "b_in", .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            },
+            .needs_context = CTX_COL_K,
             .load_schedule = .default,
             .block_m = 1,
             .block_k = 1,
-            .cpp_symbol = "Mlx" ++ chain.act_cpp_name ++ dt.cppSuffix() ++ "Hook",
+            .cpp_symbol = "MlxGatedLoad2" ++ chain.act_cpp_name ++ (if (signed) "Signed" else "") ++ dt.cppSuffix(),
             .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
         },
-        refAct,
+        refLoad,
         METAL_ONLY_BACKEND,
         null,
-        mulBPtr(dt, signed),
+        null,
     );
-    const load_node = comptime makeLoad1Node(dt, signed, &act_node);
     const slot_contract = comptime sameTypeSlot(vt);
     const graph_id = if (variant) |v| mlx_ref.binaryContigGraphId(chain.id, v, dt) else mlx_ref.binaryStridedGraphId(chain.id, dt);
     const core = if (variant) |v| coreContract(v, vt, vt) else stridedCoreContract(vt, vt);
@@ -513,121 +477,34 @@ fn makeSwigluF32Graph(
 ) tree.Graph {
     const vt = vtFor(dt);
     const signed = variant == null;
-    const cast_from_f32 = comptime tree.KernelNode.init(
-        "mlx_cast_from_f32_" ++ dt.suffix(),
+    const load_node = comptime tree.KernelNode.init(
+        (if (signed) "mlx_swiglu_f32_load2_s_" else "mlx_swiglu_f32_load2_") ++ dt.suffix(),
         .{
-            .role = .hook_epilogue,
-            .in_arity = 1,
+            .role = .dual_loader,
+            .in_arity = 0,
             .out_arity = 1,
             .granularity = .element,
             .supported_tiles = &graphs.TILE_1x64x16,
-            .type_pairs = &.{.{ .in = VT_F32, .out = vt }},
-            .width_ratio = graphs.RATIO_1_1,
-            .output_transform = .none,
-            .operands = &.{},
-            .needs_context = CTX_EMPTY,
-            .load_schedule = .default,
-            .block_m = 1,
-            .block_k = 1,
-            .cpp_symbol = "MlxCastFromF32" ++ dt.cppSuffix() ++ "Hook",
-            .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
-        },
-        refAct,
-        METAL_ONLY_BACKEND,
-        null,
-        null,
-    );
-    const mul_b_f32_cast = comptime tree.KernelNode.init(
-        (if (signed) "mlx_mul_b_cast_f32_s_" else "mlx_mul_b_cast_f32_") ++ dt.suffix(),
-        .{
-            .role = .hook_epilogue,
-            .in_arity = 1,
-            .out_arity = 1,
-            .granularity = .element,
-            .supported_tiles = &graphs.TILE_1x64x16,
-            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+            .type_pairs = &.{.{ .in = vt, .out = vt }},
             .width_ratio = graphs.RATIO_1_1,
             .output_transform = .none,
             .operands = &.{
+                .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .element } }, .required = true },
                 .{ .name = "b_in", .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .element } }, .required = true },
             },
-            .needs_context = CTX_K_ONLY,
+            .needs_context = CTX_COL_K,
             .load_schedule = .default,
             .block_m = 1,
             .block_k = 1,
-            .cpp_symbol = (if (signed) "MlxMulBCastF32Signed" else "MlxMulBCastF32") ++ dt.cppSuffix() ++ "Hook",
+            .cpp_symbol = (if (signed) "MlxSwigluF32Load2Signed" else "MlxSwigluF32Load2") ++ dt.cppSuffix(),
             .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
         },
-        refAct,
+        refLoad,
         METAL_ONLY_BACKEND,
         null,
-        &cast_from_f32,
-    );
-    const silu_f32 = comptime tree.KernelNode.init(
-        "mlx_silu_f32_mid",
-        .{
-            .role = .hook_epilogue,
-            .in_arity = 1,
-            .out_arity = 1,
-            .granularity = .element,
-            .supported_tiles = &graphs.TILE_1x64x16,
-            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
-            .width_ratio = graphs.RATIO_1_1,
-            .output_transform = .none,
-            .operands = &.{},
-            .needs_context = CTX_EMPTY,
-            .load_schedule = .default,
-            .block_m = 1,
-            .block_k = 1,
-            .cpp_symbol = "MlxSiluF32Hook",
-            .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
-        },
-        refAct,
-        METAL_ONLY_BACKEND,
         null,
-        &mul_b_f32_cast,
     );
-    const cast_to_f32 = comptime tree.KernelNode.init(
-        "mlx_cast_to_f32_" ++ dt.suffix(),
-        .{
-            .role = .hook_epilogue,
-            .in_arity = 1,
-            .out_arity = 1,
-            .granularity = .element,
-            .supported_tiles = &graphs.TILE_1x64x16,
-            .type_pairs = &.{.{ .in = vt, .out = VT_F32 }},
-            .width_ratio = graphs.RATIO_1_1,
-            .output_transform = .none,
-            .operands = &.{},
-            .needs_context = CTX_EMPTY,
-            .load_schedule = .default,
-            .block_m = 1,
-            .block_k = 1,
-            .cpp_symbol = "MlxCastToF32" ++ dt.cppSuffix() ++ "Hook",
-            .cpp_header = "fusion/mlx_compiled_hooks.qkh.hpp",
-        },
-        refAct,
-        METAL_ONLY_BACKEND,
-        null,
-        &silu_f32,
-    );
-    const load_node = comptime makeLoad1Node(dt, signed, &cast_to_f32);
-    const in_slot: c.SlotContract = .{
-        .accepted_granularity = .element,
-        .accepted_tiles = &graphs.TILE_1x64x16,
-        .accepted_type_pairs = &.{
-            .{ .in = vt, .out = vt },
-            .{ .in = vt, .out = VT_F32 },
-            .{ .in = VT_F32, .out = VT_F32 },
-            .{ .in = VT_F32, .out = vt },
-        },
-        .accepted_width_ratio = graphs.RATIO_1_1,
-        .accepted_transforms = c.TransformSet.only_none,
-        .available_context = FULL_CONTEXT,
-        .operand_constraints = SLOT_CONSTRAINTS,
-        .supports_load_before_prologue = false,
-    };
-    const out_slot = comptime sameTypeSlot(vt);
+    const slot_contract = comptime sameTypeSlot(vt);
     const graph_id = if (variant) |v| mlx_ref.binaryContigGraphId("swiglu_f32", v, dt) else mlx_ref.binaryStridedGraphId("swiglu_f32", dt);
     const core = if (variant) |v| coreContract(v, vt, vt) else stridedCoreContract(vt, vt);
     const idx_slots = if (signed) IDX_SLOTS_2 else tree.MapIndexSlots.none;
@@ -637,7 +514,7 @@ fn makeSwigluF32Graph(
         if (signed) .grid_3d else .grid_1d,
         idx_slots,
         .{ .in = &load_node, .store = storePtr(dt) },
-        .{ .in = in_slot, .store = out_slot },
+        .{ .in = slot_contract, .store = slot_contract },
     );
 }
 
