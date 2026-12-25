@@ -172,23 +172,13 @@ pub fn parseProcStatusFootprint(text: []const u8) Footprint {
 }
 
 fn readLinuxProcStatusFootprint() Footprint {
-    const fd = std.c.open("/proc/self/status", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    if (fd < 0) return .{};
-    defer _ = std.c.close(fd);
-
-    var buf: [8192]u8 = undefined;
-    var used: usize = 0;
-    while (used < buf.len) {
-        const n = std.c.read(fd, buf.ptr + used, buf.len - used);
-        if (n > 0) {
-            used += @intCast(n);
-            continue;
-        }
-        if (n == 0) break;
-        if (std.posix.errno(n) == .INTR) continue;
-        return .{};
-    }
-    return parseProcStatusFootprint(buf[0..used]);
+    var stack_buf: [16 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const raw = fsopen.readAlloc(fba.allocator(), fsopen.CWD, "/proc/self/status", .{
+        .source = .typed,
+        .max_bytes = 8192,
+    }) catch return .{};
+    return parseProcStatusFootprint(raw);
 }
 
 /// Read the current process physical footprint and lifetime peak physical footprint.
