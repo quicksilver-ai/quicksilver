@@ -1,5 +1,5 @@
 # Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
-# `kernels/gfx1151/pf_gdn_scan.s` is verbatim from upstream (`sha256` matches upstream).
+# `kernels/gfx1151/pf_gdn_scan.s` is modified from upstream (forward_progress 1 -> 0 to match GFX1151_SPEC); its `sha256` records the local file digest.
 # `kernels/gfx1201/pf_gdn_scan.s` is a derived GFX12 ISA translation produced by upstream
 # `arch/gfx1151/engines/qwen4ctx/gfx12_asm.py` at the pinned commit; its `sha256` records
 # the local translated file digest.

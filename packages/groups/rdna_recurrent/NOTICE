@@ -3,11 +3,11 @@ Copyright 2026 Quicksilver Contributors
 Licensed under the Apache License, Version 2.0 (see repository LICENSE).
 
 This package includes AMDGPU LLVM assembly kernel sources ported from
-ROCm/plasm (verbatim for gfx1151, and a derived GFX12 ISA translation for
-gfx1201). Every file is tracked in `PROVENANCE.tsv` with its upstream
+ROCm/plasm (modified from upstream for gfx1151: `forward_progress 1 -> 0`
+to match Quicksilver's `GFX1151_SPEC`, and a derived GFX12 ISA translation
+for gfx1201). Every file is tracked in `PROVENANCE.tsv` with its upstream
 repository, 40-hex commit SHA, upstream path, license, and local file SHA-256
-digest (matching upstream verbatim for gfx1151, and the derived translation
-for gfx1201).
+digest.
 
 --------------------------------------------------------------------------------
 ROCm/plasm (https://github.com/ROCm/plasm)
