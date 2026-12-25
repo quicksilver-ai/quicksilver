@@ -382,4 +382,23 @@ test "compile_groups: a small node runs in front of the large one before it" {
     var two = [_]u32{ 0, 1, 2 };
     cg.smallNodesFirst(&two, &pair, &.{ true, false, false }, &.{ true, true, true });
     try std.testing.expectEqualSlices(u32, &.{ 1, 2, 0 }, &two);
+    // A small step never moves ahead of a large producer, even when an earlier large step sits before it.
+    const dep_stop = [_]cg.Node{
+        .{ .inputs = &.{0}, .outputs = &.{1} },
+        .{ .inputs = &.{0}, .outputs = &.{2} },
+        .{ .inputs = &.{2}, .outputs = &.{3} },
+    };
+    var blocked = [_]u32{ 0, 1, 2 };
+    cg.smallNodesFirst(&blocked, &dep_stop, &.{ true, true, false }, &.{ true, true, true });
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, &blocked);
+    // When a large step sits between the producer and the small step, the small step moves only behind its producer.
+    const mid_large = [_]cg.Node{
+        .{ .inputs = &.{0}, .outputs = &.{1} },
+        .{ .inputs = &.{0}, .outputs = &.{2} },
+        .{ .inputs = &.{0}, .outputs = &.{3} },
+        .{ .inputs = &.{2}, .outputs = &.{4} },
+    };
+    var partial = [_]u32{ 0, 1, 2, 3 };
+    cg.smallNodesFirst(&partial, &mid_large, &.{ true, true, true, false }, &.{ true, true, true, true });
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3, 2 }, &partial);
 }
