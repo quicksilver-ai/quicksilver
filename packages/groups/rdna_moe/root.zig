@@ -192,7 +192,7 @@ pub const DECODE_UNIQ_SENTINEL: u32 = 0xFFFF_FFFF;
 
 /// 64-byte kernarg ABI for `k_moe_gu_{iq4xs,q4k,q5k}_b8_sr` (FP32 out) and `*_b8_sr_q8` (Q8_1 out).
 ///
-/// Deduplication worklist (built once per layer by `qs_fusion_moe_dedup_u32` / `decodeMoeDedupB8Ref`):
+/// Deduplication worklist (built once per layer by `qs_fusion_moe_dedup_u32` / `rdna_routing_ref.moeDedup`):
 ///   - `uniq_ids [64] u32`: unique expert IDs sorted ascending (`0xFFFF_FFFF` sentinel for unused slots),
 ///     emitted by the single-owner dedup kernel `qs_fusion_moe_dedup_u32` (`rdna_routing_ref.moeDedup`).
 ///   - `uniq_mask [64] u32`: 8-bit bitmask of active tokens `t in 0..7` routing to unique expert `u`.
