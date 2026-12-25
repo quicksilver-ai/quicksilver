@@ -2849,8 +2849,7 @@ test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) par
         .math_mode = .precise,
     });
 
-    var prng = std.Random.DefaultPrng.init(0x5153_4750_5552_444e);
-    const rng = prng.random();
+    var rng = test_operands.Rng.init(0x5153_4750_5552_444e);
 
     // 1. `qs_fusion_gdn_norm_gate_q8_f32`
     {
@@ -2868,9 +2867,9 @@ test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) par
         var ssm_norm: [128]f32 = undefined;
         const ref_q8 = try allocator.alloc(u8, B * q8_stride);
         defer allocator.free(ref_q8);
-        for (out_in) |*v| v.* = (rng.float(f32) - 0.5) * 3.0;
-        for (z_in) |*v| v.* = (rng.float(f32) - 0.5) * 4.0;
-        for (&ssm_norm) |*v| v.* = 0.5 + rng.float(f32);
+        for (out_in) |*v| v.* = rng.nextUnitF32() * 1.5;
+        for (z_in) |*v| v.* = rng.nextUnitF32() * 2.0;
+        for (&ssm_norm) |*v| v.* = 0.5 + @abs(rng.nextUnitF32());
 
         const params: ref.GdnNormGateQ8Params = .{
             .B = B,
@@ -2927,13 +2926,13 @@ test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) par
         const hist_ref = try allocator.alloc(f32, B * 9 * ch);
         defer allocator.free(hist_ref);
 
-        for (hidden_init) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+        for (hidden_init) |*v| v.* = rng.nextUnitF32();
         @memcpy(hidden_ref, hidden_init);
-        for (gated) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
-        for (normed) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
-        for (hist_in) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+        for (gated) |*v| v.* = rng.nextUnitF32();
+        for (normed) |*v| v.* = rng.nextUnitF32();
+        for (hist_in) |*v| v.* = rng.nextUnitF32();
         for (w_f16) |*w| {
-            const fh: f16 = @floatCast((rng.float(f32) - 0.5) * 1.5);
+            const fh: f16 = @floatCast(rng.nextUnitF32() * 0.75);
             w.* = @bitCast(fh);
         }
 
@@ -2992,13 +2991,13 @@ test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) par
         const q8_ref = try allocator.alloc(u8, B * 4 * 64 * 40);
         defer allocator.free(q8_ref);
 
-        for (res_init) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+        for (res_init) |*v| v.* = rng.nextUnitF32();
         @memcpy(res_ref, res_init);
-        for (blk_out) |*v| v.* = (rng.float(f32) - 0.5) * 1.5;
-        for (inj) |*v| v.* = (rng.float(f32) - 0.5) * 3.0;
-        for (sh_out) |*v| v.* = (rng.float(f32) - 0.5) * 1.5;
-        for (sh_gate) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
-        for (nw) |*v| v.* = 0.5 + rng.float(f32);
+        for (blk_out) |*v| v.* = rng.nextUnitF32() * 0.75;
+        for (inj) |*v| v.* = rng.nextUnitF32() * 1.5;
+        for (sh_out) |*v| v.* = rng.nextUnitF32() * 0.75;
+        for (sh_gate) |*v| v.* = rng.nextUnitF32();
+        for (nw) |*v| v.* = 0.5 + @abs(rng.nextUnitF32());
 
         const params: ref.HcCombNormQ8Params = .{
             .B = B,
