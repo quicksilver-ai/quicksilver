@@ -11,7 +11,7 @@ const types = @import("types.zig");
 const hal = @import("backend/backend.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
-const custom_kernel = @import("custom_kernel.zig");
+const verify_readonly = @import("verify_readonly.zig");
 const arena_mod = @import("arena.zig");
 const kv_kernels = @import("kv/kernels.zig");
 const Error = types.Error;
@@ -1508,7 +1508,7 @@ pub const ReplayGraph = struct {
         const start = cmd.binding_start;
         const end = start + cmd.binding_count;
 
-        var vbinds: [types.MAX_METAL_BUFFERS]custom_kernel.VerifyBinding = undefined;
+        var vbinds: [types.MAX_METAL_BUFFERS]verify_readonly.VerifyBinding = undefined;
         var n_vbinds: usize = 0;
 
         for (self.bindings.items[start..end]) |b| {
@@ -1529,7 +1529,7 @@ pub const ReplayGraph = struct {
                     const span_len: usize = if (b.span_len > 0)
                         b.span_len
                     else if (eff_write)
-                        custom_kernel.metalBufferLenForVerify(mb) -| b.offset_or_len
+                        verify_readonly.metalBufferLenForVerify(mb) -| b.offset_or_len
                     else
                         0;
                     vbinds[n_vbinds] = .{
@@ -1581,7 +1581,7 @@ pub const ReplayGraph = struct {
         errdefer if (!reopened) enc.verifyReopenAfterCustom(vctx.queue_raw) catch {};
 
         var before_hashes: [types.MAX_METAL_BUFFERS]u64 = undefined;
-        try custom_kernel.snapshotReadOnlyHashes(vctx.queue_raw, vbinds[0..n_vbinds], &before_hashes);
+        try verify_readonly.snapshotReadOnlyHashes(vctx.queue_raw, vbinds[0..n_vbinds], &before_hashes);
 
         device.Stream.flushResidencyForVerify(enc.vt, vctx.queue_raw);
         var iso_cb = try encoder.CommandBuffer.beginIsolatedForVerify(enc.vt, vctx.queue_raw, vctx.hold_ctx);
@@ -1620,7 +1620,7 @@ pub const ReplayGraph = struct {
         _ = try iso_cb.commitAndWait();
         enc.dispatch_count += 1;
 
-        try custom_kernel.checkReadOnlyHashes(vctx.queue_raw, cmd.pso.verify_name, vbinds[0..n_vbinds], &before_hashes);
+        try verify_readonly.checkReadOnlyHashes(vctx.queue_raw, cmd.pso.verify_name, vbinds[0..n_vbinds], &before_hashes);
         try enc.verifyReopenAfterCustom(vctx.queue_raw);
         reopened = true;
     }

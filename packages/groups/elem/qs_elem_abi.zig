@@ -2,9 +2,10 @@
 //! Single-owner host/device launch ABI for `quickgroup-elem` (`qs_elem_index_sort_quant.qk.hpp`, #519 D1).
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
+const op_contract = @import("op_contract");
 
 pub const QsGatherMmParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: u32,
     N: u32,

@@ -5076,7 +5076,7 @@ test "#1130: setBufferHeld and setTensorAccess keep bound_inline_mask and custom
     try enc.setTensor(tensor_h, 1);
     try std.testing.expectEqual(@as(u32, 0b00), enc.bound_inline_mask);
     try std.testing.expectEqual(@as(usize, 2), Counter.set_buf_calls);
-    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
     } else {
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });

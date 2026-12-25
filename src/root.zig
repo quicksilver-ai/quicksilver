@@ -64,6 +64,7 @@ pub const ResidencyPolicy = lifecycle.hold.ResidencyPolicy;
 pub const ResidencyState = lifecycle.hold.ResidencyState;
 pub const EvictResult = lifecycle.hold.EvictResult;
 pub const custom_kernel = @import("custom_kernel.zig");
+pub const verify_readonly = @import("verify_readonly.zig");
 pub const ops = @import("ops.zig");
 pub const kv = @import("kv/root.zig");
 pub const llm = @import("llm.zig");

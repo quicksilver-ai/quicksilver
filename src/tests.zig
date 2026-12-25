@@ -20343,7 +20343,7 @@ test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and p
     try graph.replayWithMode(&live_enc, &.{ live_buf, live_inline }, .scheduled);
     live_enc.end();
 
-    if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         try std.testing.expectEqual(@as(usize, 1), Spy.batch_calls);
         try std.testing.expectEqual(@as(usize, 0), Spy.fallback_dispatches);
         try std.testing.expectEqual(@as(u32, 2), Spy.last_n_patches);
