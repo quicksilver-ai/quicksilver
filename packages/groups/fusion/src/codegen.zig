@@ -1610,7 +1610,7 @@ test "codegen: opt-in fn_const_params emits Metal function constants while leavi
     try std.testing.expectEqualStrings(cuda_base_dev, cuda_fc_dev);
 }
 
-test "error-path: emitDeviceKernelBody refuses fn_consts when hasParamsBinding is false" {
+test "codegen: emitDeviceKernelBody refuses fn_consts when hasParamsBinding is false" {
     const graphs = @import("graphs.zig");
     const root = graphs.graph_qwen4_smp05_bf16_w8_m1.single;
     var bad_abi = comptime params.deriveRootAbiLayout(root, .metal);

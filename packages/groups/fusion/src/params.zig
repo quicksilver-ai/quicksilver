@@ -445,7 +445,7 @@ test "params: fnConstSlot, hasFnConst, and putFnConst resolve named slots and en
     try std.testing.expectEqual(@as(u32, 2048), fc.slice()[0].value);
 }
 
-test "error-path: putFnConst refuses duplicate slot and full FnConstants set" {
+test "params: putFnConst refuses duplicate slot and full FnConstants set" {
     const graphs = @import("graphs.zig");
     const fc_root = comptime graphs.graph_smoke_map_scaled.single.withFnConstParams(&.{"total_elems"});
 
