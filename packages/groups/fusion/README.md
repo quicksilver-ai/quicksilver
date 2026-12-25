@@ -1,0 +1,61 @@
+# quickgroup-fusion
+
+This group builds one GPU kernel from several parts. You write a main loop once, and small parts that load the inputs, decode the weights or write the result. A generator joins them into a kernel.
+
+Without it, every combination of a weight format and an output step needs its own kernel, written by hand.
+
+## When to use it
+
+Use it when you add a kernel that shares its main loop with other kernels. If a kernel stands alone, write it directly in a group such as [ops](../ops/README.md).
+
+The runtime does not run the generated kernels yet. Tests run them. The Zig module is `quickgroup_fusion`.
+
+## How it works
+
+```mermaid
+flowchart LR
+    core[Main loop] --> graph1[Description in Zig]
+    load[Part that loads weights] --> graph1
+    store[Part that writes the result] --> graph1
+    graph1 -->|compiler checks that the parts fit| gen[Generator]
+    gen --> kernel[One Metal kernel]
+```
+
+- A main loop is called a *core*. It has *slots*, for example `weight` and `store`.
+- A part is called a *node*. It has a Zig description and C++ code in a `.qkh.hpp` file.
+- A core with its nodes is called a *graph*. The Zig compiler checks each graph and stops the build if two parts do not fit.
+
+[KERNEL-GROUPS.md](../../../docs/KERNEL-GROUPS.md#the-fusion-graph-model) explains the model and its rules.
+
+## Example
+
+To see the generated kernels, build them in the repository root:
+
+```sh
+zig build dump-metal-units -Dprecompile-metal=false
+```
+
+This writes the source of every Metal unit to `zig-out/metal_units_dump/`. The files that end in `_metal.metal` are generated.
+
+[nax_bf16](../nax_bf16/README.md) shows how a program picks a generated kernel.
+
+## Main files
+
+| File | What it does |
+| --- | --- |
+| [src/tree.zig](src/tree.zig) | Cores, slots, nodes and graphs, and the rules that check them. |
+| [src/graphs.zig](src/graphs.zig) | The graphs of this group, and the lists of graphs to build. |
+| [src/codegen.zig](src/codegen.zig) | Writes the C++ and Metal source. |
+| [src/wave2_ops.zig](src/wave2_ops.zig), [src/wave2b_ops.zig](src/wave2b_ops.zig) | Functions that run some of the kernels, and CPU versions to compare with. |
+| [kernels/](kernels/) | The cores and nodes in C++. |
+
+## Limits
+
+- A graph cannot use the calculation order of MLX, so its results can differ from MLX in the last bits.
+- For CUDA and AMD, the generator only writes headers that are compiled as a check. No fused kernel runs there.
+
+## Test and dependents
+
+Run `zig build quickgroup-fusion-test -Dprecompile-metal=false` in the repository root. For some kernels, it also checks that the generator adds no instructions of its own. Without the Metal compiler that the repository names, it skips the Metal part of this check. `zig build gpu-test -Dprecompile-metal=false` runs the kernels.
+
+It needs [common](../common/README.md), [attn](../attn/README.md), [quickformats](../../quickformats/README.md) and the Quicksilver runtime. [nax_bf16](../nax_bf16/README.md) and [nax_int8](../nax_int8/README.md) are built with it.

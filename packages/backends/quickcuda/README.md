@@ -1,46 +1,69 @@
-# QuickCUDA RMSNorm
+# quickcuda
 
-**Status:** backend package README for quicksilver-ai/quicksilver main, checked against ded921f7 (the `QS_TRACE_CUDA` sentence against cc360cf3) on 2026-12-21. CUDA is deferred ([scope](../../../docs/EPIC.md#scope)). We checked the overview link against 994d1177 on 2026-12-22.
+quickcuda is the backend for NVIDIA GPUs, on 64-bit Linux. It can open the GPU, use its memory and compile kernels, but it cannot run them yet. So it cannot run a model.
 
-The [backend plugin overview](../README.md) lists every in-tree backend package and shows the install, load and run flow in a [diagram](../../../docs/diagrams/backend-plugins.svg).
+## When to use it
 
-From this directory on a 64-bit Windows or Linux host with Python 3.9+, a
-CUDA Toolkit with NVRTC and a compatible NVIDIA driver, run
+Use it only to work on the backend itself. The project does not plan new work on CUDA at the moment ([scope](../../../docs/EPIC.md#scope)).
 
-```sh
-python smoke.py --require-3090
-```
+## Check one kernel on your GPU
 
-Select the card as CUDA ordinal zero. On Windows the runner looks under
-`CUDA_PATH/bin`. Use `--nvrtc <absolute-library-path>` to override discovery.
-No Python packages or Zig build are needed for this source-tree check.
+The script [smoke.py](smoke.py) compiles one kernel and runs it with CUDA directly, without Quicksilver. It compares the result with the CPU. You need Python 3, the NVIDIA driver, the CUDA Toolkit and a GPU with compute capability 8.6 or newer, such as an RTX 3090. On an older GPU, the script stops with `Unexpected device on ordinal 0`.
 
-The default input is the shared `src/cuda/rmsnorm.cu`. To exercise the Zig plugin export,
-pass `--plugin <absolute-library-path>` pointing to a rebuilt QuickCUDA library.
-`qs_quickcuda_rmsnorm_f32_source()` returns a borrowed NUL-terminated source
-string valid until unload. The Linux backend uses the same kernel through ops.rmsNorm.
-
-NVRTC compiles for compute_86. The driver launches `qs_rms_norm_f32` with one
-256-thread block per row, contiguous float32 input and output matrices, a
-shared float32 weight vector, and a by-value block of four 32-bit fields (rows, width,
-float32 epsilon, weighted flag). The BF16 entrypoint uses the same slots with BF16
-storage and FP32 arithmetic. Without weights, slot 1 aliases the input and the
-weighted flag is zero. The Python FP32 check compares all five rows for each of five widths
-against a CPU reference with tolerance `2e-6 + 2e-5 * abs(expected)`.
-Any CUDA error, nonfinite result or failed comparison exits nonzero.
-
-Hosted CI runs `--compile-only`, which checks PTX generation and the entry
-symbol without loading a driver. GPU validation requires the numerical run above.
-
-## Linux and WSL integration
-
-From the repository root, expose the CUDA driver and NVRTC on the library search path. Use Zig 0.17.1 and Quickpack 0.6.0.
+The library `libnvrtc.so` must be on the library path. The script also works on Windows, if `CUDA_PATH` is set.
 
 ```sh
-zig build quickcuda
-zig test src/cuda_driver_test.zig -lc --test-filter "CUDA driver:"
+cd packages/backends/quickcuda
+python3 smoke.py
 ```
 
-`ops.rmsNorm` runs this CUDA source in the `fast_lossless` math order. `mlx_fast_rms_norm` always runs MLX's order, which this milestone does not support, so it refuses on CUDA. The optional serving recipe [`recipes/cuda/sm86-rtx-3090.yaml`](../../../recipes/cuda/sm86-rtx-3090.yaml) matches the RTX 3090 target. Until an engine-options owner lands, `serve.engine_options` and `Open.options_json` refuse `cuda_rms_threads`. `libquicksilver` still accepts `QPK_SETTING_CUDA_RMS_THREADS`. The generic launch uses 256 threads (`max:256`). To log the CUDA device name, the RMSNorm kernel name, the row width and the thread count when the runtime encodes RMSNorm, set `QS_TRACE_CUDA=1`. [ENVIRONMENT.md](../../../docs/ENVIRONMENT.md) gives the values of both variables.
+For each of five sizes it prints a line that starts with `PASS`. With `--compile-only` it needs the CUDA Toolkit but no GPU. With `--nvrtc <file>` you name the NVRTC library yourself.
 
-CUDA command buffers cannot commit yet, so these kernels do not run through the runtime ([backend status](../../../docs/ARCHITECTURE.md#backend-status)). This milestone selects a CUDA kernel for two operations. The first is row-contiguous FP32 and BF16 RMSNorm (`ops.rmsNorm`, default math order only). The second is the BF16 fused gate and up activation (`fusedGateUp` in `src/ext/llm.zig`, SwiGLU or GeGLU). Every other operation returns `UnsupportedOperation` on CUDA. MLX reduction order for RMSNorm, cross-stream waits, pinned buffers, graph replay and a full Bonsai decode are outside this milestone. CUDA support in this package is an execution backend. No CUDA client API is required by the engine.
+## Build it
+
+Run this in the repository root:
+
+```sh
+zig build quickcuda -Doptimize=ReleaseFast -Dprecompile-metal=false
+```
+
+This writes the plugin `libquickcuda` to `zig-out/lib`. The [backend overview](../README.md#example) has a program that loads it. On a computer without an NVIDIA GPU it prints:
+
+```text
+cuda (plugin): UnsupportedOperation
+```
+
+`qpk add backend:cuda` adds the package to a [`qpk`](../../quickpack/README.md) project. Without a version, it takes the newest one from the branch `main`.
+
+## What works
+
+| Part | State |
+| --- | --- |
+| Open the GPU, read its name and memory | Works |
+| Reserve GPU memory, copy data to and from it | Works |
+| Compile CUDA source with NVRTC | Works |
+| Run a kernel through the runtime | Fails when you submit it: `UnsupportedOperation` with the built-in backend, `CommandBufferCommitFailed` with the plugin |
+
+Two operations already have a CUDA kernel: `rmsNorm` in [src/ops.zig](../../../src/ops.zig), and `fusedGateUp` in [src/ext/llm.zig](../../../src/ext/llm.zig). They fail when you submit them. All other operations return `UnsupportedOperation` at once.
+
+## Main files
+
+| File | What it holds |
+| --- | --- |
+| [src/backend/cuda.zig](../../../src/backend/cuda.zig) | The backend. |
+| [src/cuda/](../../../src/cuda/) | The two kernels. |
+| [src/plugin.zig](src/plugin.zig) | Exports the backend as a plugin. |
+
+## Errors
+
+| Error | What to do |
+| --- | --- |
+| `UnsupportedOperation` when you open the GPU | The program did not find the driver `libcuda.so.1` or a GPU. Install the driver. |
+| `UnsupportedOperation` later | The backend does not have this operation, or the built-in backend did not find `libnvrtc.so`. Install the CUDA Toolkit, or use Metal. |
+| `PipelineCompileFailed` | The source of a kernel has an error. With the plugin, it can also mean that the program did not find `libnvrtc.so`. `quicksilver.device.lastErrorFor(device.vt)` returns the message of the compiler. |
+
+## Test and dependents
+
+`zig build cuda-driver-test` checks memory, copies and compilation. It needs an NVIDIA GPU and the CUDA Toolkit on Linux. CI builds and loads the plugin and compiles kernels, but it has no NVIDIA GPU.
+
+It needs the Quicksilver runtime. The recipe [sm86-rtx-3090.yaml](../../../recipes/cuda/sm86-rtx-3090.yaml) matches the RTX 3090.

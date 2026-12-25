@@ -1,48 +1,94 @@
-# Backend plugin packages
+# Backends
 
-**Status:** package overview for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. We checked the Packages table, its intro sentence and the diagram's run band against d19347a2 on 2026-12-22. We checked the Install with qpk paragraph and the diagram's install band against e0e1752c on 2026-12-22. "We" is the Quicksilver maintainers.
+A backend is the driver for one GPU interface, for example Metal or CUDA. All backends offer the same functions, so the rest of Quicksilver does not need to know which GPU it runs on.
 
-A backend is the code that drives one GPU API, such as Apple Metal or NVIDIA CUDA. A backend plugin is a shared library that gives the runtime one backend at run time. The runtime loads it, checks it and then calls it through one table of functions, the vtable. Each package in this directory holds the entry file and the `quickpack.yaml` manifest of one in-tree backend plugin. The backend code itself is in `src/backend/`.
+Quicksilver has four backends. Only Metal can run a model today:
 
-[Backend plugins](../../docs/ARCHITECTURE.md#backend-plugins) in ARCHITECTURE.md owns the plugin contract. It covers the application binary interface (ABI) version (`QS_BACKEND_ABI_VERSION`), the entry symbol `qs_backend_plugin_init_v3`, the load checks and the refusal rules. This page does not repeat them.
+| Package | GPU interface | State | `qpk add` |
+| --- | --- | --- | --- |
+| [quickmetal](quickmetal/README.md) | Metal, for Apple GPUs | Works. | `backend:metal` |
+| [quickcuda](quickcuda/README.md) | CUDA, for NVIDIA GPUs | Opens the GPU and compiles kernels, but cannot run them. | `backend:cuda` |
+| [quickhip](quickhip/README.md) | HIP, for AMD GPUs | Not implemented. | Not accepted |
+| [quickrdna4](quickrdna4/README.md) | HSA, for AMD RDNA 4 GPUs | Not implemented. | Not accepted |
 
-![Backend plugins: install with qpk, load checks, and the runtime calls through one vtable](../../docs/diagrams/backend-plugins.svg)
+CUDA is NVIDIA's interface for running programs on its GPUs. HIP is AMD's similar interface. HSA is a lower-level interface to AMD GPUs. RDNA 4 is a generation of AMD GPUs. In the output of a program, quickrdna4 is called `rdna4_hsa`.
 
-## Packages
+## When to use a backend package
 
-The [backend status](../../docs/ARCHITECTURE.md#backend-status) table gives each backend's status and its qpk shorthand. The [project scope](../../docs/EPIC.md#scope) says which backends are active.
+You usually need no backend package. The runtime already contains all four backends.
 
-| Package | Backend kind | README |
-| --- | --- | --- |
-| `quickmetal` | `metal` | [QuickMetal](quickmetal/README.md) |
-| `quickcuda` | `cuda` | [QuickCUDA](quickcuda/README.md) |
-| `quickrdna4` | `rdna4_hsa` | [QuickRDNA4](quickrdna4/README.md) |
-| `quickhip` | `hip` | [QuickHIP](quickhip/README.md) |
+A backend package is the same code as a separate shared library, called a *plugin*. Use a plugin to give a program a newer or changed backend without building the program again. `qpk` projects use plugins, so that each project can choose its version.
 
-Each package has a build step with the package name: run `zig build <package> -Doptimize=ReleaseFast` from the repository root. It writes `zig-out/lib/lib<package>` with the shared library suffix of the target, `.dylib` on macOS and `.so` on Linux. `zig build backends` builds every backend plugin.
+## Example
 
-`packages/quickdevice/src/backend_catalog.zig` is the one list of backend packages. The root build, the runtime loader and qpk all read it.
+This program loads the plugins that it finds and then tries to open the GPU with each backend. Make `build.zig.zon` and `build.zig` as the [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows. Write `quicksilver` in place of `quickformats`, in both places. Keep `precompile-metal = false`: a program then compiles its kernels when it first uses them.
 
-## How the runtime finds plugins
+```zig
+const std = @import("std");
+const quicksilver = @import("quicksilver");
 
-The runtime scans each directory in `QUICKSILVER_BACKEND_PATH` first. It then scans `.quickpack/backends/` in the working directory. [ENVIRONMENT.md](../../docs/ENVIRONMENT.md) gives the variable's grammar. [Backend plugins](../../docs/ARCHITECTURE.md#backend-plugins) says which file names the loader tries and which plugin wins.
+pub fn main() !void {
+    // Load the plugins in the folders of QUICKSILVER_BACKEND_PATH.
+    const count = quicksilver.discoverBackendsChecked() catch |err| {
+        std.debug.print("{s}: {s}\n", .{ @errorName(err), quicksilver.lastDiscoveryError() });
+        return err;
+    };
+    std.debug.print("{d} plugins loaded\n", .{count});
 
-For example, to use plugins from a checkout build:
-
-```sh
-QUICKSILVER_BACKEND_PATH="$PWD/zig-out/lib" <your program>
+    // Try to open the GPU with each backend.
+    for (std.enums.values(quicksilver.BackendKind)) |kind| {
+        const origin = if (quicksilver.BackendRegistry.isDynamicallyLoaded(kind)) "plugin" else "built in";
+        var device = quicksilver.Device.initBackend(kind) catch |err| {
+            std.debug.print("{s} ({s}): {s}\n", .{ @tagName(kind), origin, @errorName(err) });
+            continue;
+        };
+        defer device.deinit();
+        std.debug.print("{s} ({s}): {s}\n", .{ @tagName(kind), origin, device.info.name() });
+    }
+}
 ```
 
-## Install with qpk
+Run both commands in the folder of your program. The first one builds the four plugins in the Quicksilver repository.
 
-qpk is the Quicksilver package manager. A backend shorthand, `backend:<name>`, makes qpk fetch the backend package from this repository and build it. The [backend status](../../docs/ARCHITECTURE.md#backend-status) table says which shorthands qpk accepts. [Resolve the graph](../../docs/QUICKPACK-DESIGN.md#resolve-the-graph) owns the shorthand rules.
+```sh
+$ (cd ../quicksilver && zig build backends -Doptimize=ReleaseFast -Dprecompile-metal=false)
+$ QUICKSILVER_BACKEND_PATH=../quicksilver/zig-out/lib zig build run
+4 plugins loaded
+metal (plugin): Apple M5 Max
+cuda (plugin): UnsupportedOperation
+hip (plugin): UnsupportedOperation
+rdna4_hsa (plugin): UnsupportedOperation
+```
 
-qpk runs no build until you approve it, at the `qpk install` prompt or with `qpk approve`. The QuickMetal README gives the [tested install flow](quickmetal/README.md#install-with-qpk): `init`, `add`, `resolve`, `install`, `verify`, and an offline `install`. Headless runs add `qpk approve` before `install`. It also says [which revision qpk installs](quickmetal/README.md#which-revision-qpk-installs).
+This is the output on a Mac. `UnsupportedOperation` means that the backend cannot open a GPU on this computer.
 
-qpk copies the built library to `.quickpack/backends/`, where the runtime finds it. `qpk run` adds that directory to `QUICKSILVER_BACKEND_PATH` for its child process. [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) owns the approval rules.
+From C, use `qs_backend_load`, `qs_backend_discover`, `qs_backend_is_loaded` and `qs_backend_name` in [include/quicksilver_backend.h](../../include/quicksilver_backend.h).
 
-## Not done yet
+## How a plugin is found
 
-- Issue [#896](https://github.com/quicksilver-ai/quicksilver/issues/896) moves every plugin boundary to one rule: the host reads no plugin memory that it did not copy. Phase 1 did this for the backend plugin ABI. Phase 2, for the custom-op, model and engine plugin ABIs, is not done.
-- The HIP and RDNA 4 backends are stubs. No test has run either one on AMD hardware.
-- The CUDA backend cannot submit command buffers, so no kernel runs through it yet ([backend status](../../docs/ARCHITECTURE.md#backend-status)).
+```mermaid
+flowchart LR
+    path[Folders in QUICKSILVER_BACKEND_PATH] --> check[Check the file and its version]
+    project[.quickpack/backends/ in the current folder] --> check
+    check -->|fits| use[Use the plugin]
+    check -->|does not fit| stop[Error, this backend is off]
+    none[No plugin found] --> builtin[Use the built-in backend]
+```
+
+The runtime searches once, when it first needs a backend. It takes the first plugin that loads for each backend. If the only plugin for a backend is broken, the runtime does not fall back to the built-in one.
+
+[ARCHITECTURE.md](../../docs/ARCHITECTURE.md#backend-plugins) describes what a plugin must export and all checks.
+
+## Errors
+
+| Error | What to do |
+| --- | --- |
+| `PluginLoadFailed` | The file is not a library that this computer can load. Build it again on this computer, or remove it. |
+| `PluginAbiMismatch` | The plugin was built from another version of Quicksilver. Build the plugin and the program from the same version. |
+| `UnsupportedOperation` | The backend cannot open a GPU here, or it does not have this operation. |
+
+## Build and test
+
+`zig build backends` builds all plugins, and `zig build quickmetal` builds one. The libraries are then in `zig-out/lib`. The README of each package names its tests.
+
+[backend_catalog.zig](../quickdevice/src/backend_catalog.zig) is the list of backends that the build, the runtime and `qpk` read.
