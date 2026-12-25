@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Tests of MLX 0.33.0's own Python suite that fail on Quicksilver and pass on MLX (M5 Ultra).
+# A failure that is not listed is red. A listed test that passes is red too: delete its line. `failure` is text that every error of the test contains (* = any).
+test_id	issue	failure	reason
+test_array.py::TestArray::test_array_at_complex_add_gpu	#1484	Function transformations	needs a gradient before its value checks, so the sum it makes is not checked here
+test_array.py::TestArray::test_construction_from_lists_of_mlx_arrays	#1484	Function transformations	gradients are not supported; its value checks run first
+test_compile.py::TestCompile::test_compile_dynamic_dims	#1484	too many dimensions	uses more than 8 dimensions, which is the limit here
+test_eval.py::TestEval::test_multistream_deadlock	#1028	OutOfMemory	sets a memory limit of 1,000 bytes; the limit is strict here
+test_fast_sdpa.py::TestFastSDPA::test_sdpa_fallback_masked_rows	#1484	Function transformations	gradients are not supported; its value checks run first
+test_fast_sdpa.py::TestFastSDPA::test_sdpa_force_fused_metal	#1484	MLX_SDPA_D512_MIN_KL	changes MLX_SDPA_D512_MIN_KL at run time, which is not supported
+test_fft.py::TestFFT::test_fft_vmap	#1484	[vmap]	vmap is not supported
+test_fft.py::TestFFT::test_fft_vmap_explicit_size	#1484	[vmap]	vmap is not supported
+test_linalg.py::TestLinalg::test_eig	#1295	float64 is not supported	needs float64 matmul on the CPU stream
+test_load.py::TestLoad::test_load_gguf_quantized	#1484	[load_gguf]	mlx_load_gguf is not exported
+test_ops.py::TestOps::test_trig_ops	#1484	Function transformations	gradients are not supported; its value checks are subtests of their own
+test_ops.py::TestOps::test_unique	#1484	Function transformations	gradients are not supported; its value checks run first
+test_reduce.py::TestReduce::test_many_reduction_axes	#1484	too many dimensions	uses more than 8 dimensions, which is the limit here
+test_threads.py::TestThreads::test_threadlocal_stream	#1484	False is not true	another thread's stream is accepted here; the values are right
