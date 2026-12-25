@@ -138,15 +138,12 @@ pub const VarId = enum(usize) {
     // ── libquicksilver Metal background pre-warm opt-out (#1477) ─────────────
     no_prewarm = 26,
 
-    // ── libquicksilver mx.compile (#1351) ────────────────────────────────────
-    mlx_compile_wait = 27,
-
     // ── libquicksilver KV cache buffers (#1514) ──────────────────────────────
-    kv_trace = 28,
-    kv_exact = 29,
+    kv_trace = 27,
+    kv_exact = 28,
 
     // ── libquicksilver capacity wait spin (#1452) ────────────────────────────
-    capacity_spin_us = 30,
+    capacity_spin_us = 29,
 };
 
 pub const VarSpec = struct {
@@ -470,16 +467,6 @@ pub const TABLE = [_]VarSpec{
         .doc = "Disable background pre-warming of precompiled Metal libraries and hot LLM pipelines on first MLX GPU runtime init (`1` = disabled, `0` = enabled).",
     },
     .{
-        .id = .mlx_compile_wait,
-        .name = "QUICKSILVER_COMPILE_WAIT",
-        .kind = .bool_01,
-        .images = .{ .libquicksilver = true },
-        .default_bool = false,
-        .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/mlx_compat/compile_kernel.zig (whenMissing)",
-        .doc = "What the first call of an `mlx_compile` function does while a kernel for its fused operations is not built: `0` = run them one by one and build it in the background, `1` = wait for it, as MLX does.",
-    },
-    .{
         .id = .kv_trace,
         .name = "QUICKSILVER_KV_TRACE",
         .kind = .bool_01,
@@ -690,7 +677,6 @@ pub const Config = struct {
     mlx_enable_tf32: bool = defaultValue(.mlx_enable_tf32),
     mlx_disable_compile: bool = defaultValue(.mlx_disable_compile),
     no_prewarm: bool = defaultValue(.no_prewarm),
-    mlx_compile_wait: bool = defaultValue(.mlx_compile_wait),
     kv_trace: bool = defaultValue(.kv_trace),
     kv_exact: bool = defaultValue(.kv_exact),
     capacity_spin_us: u64 = defaultValue(.capacity_spin_us),
@@ -803,7 +789,6 @@ pub const Config = struct {
             .mlx_enable_tf32 => cfg.mlx_enable_tf32 = parsed,
             .mlx_disable_compile => cfg.mlx_disable_compile = parsed,
             .no_prewarm => cfg.no_prewarm = parsed,
-            .mlx_compile_wait => cfg.mlx_compile_wait = parsed,
             .kv_trace => cfg.kv_trace = parsed,
             .kv_exact => cfg.kv_exact = parsed,
             .capacity_spin_us => cfg.capacity_spin_us = parsed,
@@ -841,7 +826,6 @@ pub const Config = struct {
             .mlx_enable_tf32 => self.mlx_enable_tf32,
             .mlx_disable_compile => self.mlx_disable_compile,
             .no_prewarm => self.no_prewarm,
-            .mlx_compile_wait => self.mlx_compile_wait,
             .kv_trace => self.kv_trace,
             .kv_exact => self.kv_exact,
             .capacity_spin_us => self.capacity_spin_us,
@@ -880,7 +864,6 @@ pub const Config = struct {
             .mlx_enable_tf32 => next.mlx_enable_tf32 = val,
             .mlx_disable_compile => next.mlx_disable_compile = val,
             .no_prewarm => next.no_prewarm = val,
-            .mlx_compile_wait => next.mlx_compile_wait = val,
             .kv_trace => next.kv_trace = val,
             .kv_exact => next.kv_exact = val,
             .capacity_spin_us => next.capacity_spin_us = val,

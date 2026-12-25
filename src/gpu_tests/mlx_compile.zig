@@ -663,6 +663,33 @@ fn onlyHere(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
     return c.give(res, &.{c.mul(c.add(c.mul(x, c.num(1351)), c.num(1512)), x)});
 }
 
+/// `exp(tanh(x) * 0.37) / (x + 1.7)`: one kernel for it rounds differently from a kernel for each operation.
+fn rounds(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const x = c.arg(in, 0);
+    const e = c.do("mlx_exp", .{c.mul(c.do("mlx_tanh", .{x}), c.num(0.37))});
+    return c.give(res, &.{c.do("mlx_divide", .{ e, c.add(x, c.num(1.7)) })});
+}
+
+test "gpu: #1351 the first call of a compiled function gives the bits of a later call" {
+    var pool: Pool = .{};
+    defer pool.deinit();
+    var v: [4096]f32 = undefined;
+    for (&v, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i)) / 777;
+    const x = pool.of(f32, &v, &.{4096}, .float32);
+    const f = try Compiled.init(rounds, null, false);
+    defer f.deinit();
+    const before = stats().generated_total;
+    var first: [1]Array = undefined;
+    _ = try pool.apply(f.compiled, &.{x}, &first);
+    try expectEqual(before + 1, stats().generated_total);
+    try expectEqual(0, m.mlx_array_eval(first[0]));
+    _ = std.c.nanosleep(&.{ .sec = 2, .nsec = 0 }, null);
+    var later: [1]Array = undefined;
+    _ = try pool.apply(f.compiled, &.{x}, &later);
+    try sameArray(&pool, first[0], later[0]);
+}
+
 test "gpu: #1351 a kernel is built once for all functions and shapes with the same text" {
     var pool: Pool = .{};
     defer pool.deinit();
@@ -674,21 +701,13 @@ test "gpu: #1351 a kernel is built once for all functions and shapes with the sa
     var got: [1]Array = undefined;
     const builds = &m.compile_kernel.builds_total;
     const before = builds.load(.monotonic);
-    // Nobody waits: these run the operations one by one, while one kernel is built.
-    for (fs, 1..) |f, n| _ = try pool.apply(f.compiled, &.{pool.of(f32, v[0 .. 4 * n], &.{ 4, @intCast(n) }, .float32)}, &got);
     const kernels = stats().generated_total;
-    const x = pool.of(f32, v[0..60], &.{ 4, 15 }, .float32);
-    for (0..2000) |_| {
-        _ = try pool.apply(fs[0].compiled, &.{x}, &got);
-        if (stats().generated_total > kernels) break;
-        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
-    } else return error.NeverBuilt;
-    // A shape that nobody called with before takes it at once.
-    const y = pool.of(f32, v[0..52], &.{ 4, 13 }, .float32);
-    const used = stats().generated_total;
-    _ = try pool.apply(fs[5].compiled, &.{y}, &got);
-    try expectEqual(used + 1, stats().generated_total);
+    // The first call waits for the kernel, and the other functions and shapes find it.
+    for (fs, 1..) |f, n| _ = try pool.apply(f.compiled, &.{pool.of(f32, v[0 .. 4 * n], &.{ 4, @intCast(n) }, .float32)}, &got);
+    try expectEqual(kernels + fs.len, stats().generated_total);
     try expectEqual(before + 1, builds.load(.monotonic));
+    const y = pool.of(f32, v[0..52], &.{ 4, 13 }, .float32);
+    _ = try pool.apply(fs[5].compiled, &.{y}, &got);
     var want: [1]Array = undefined;
     _ = try pool.apply(fs[5].plain, &.{y}, &want);
     try sameArray(&pool, want[0], got[0]);
@@ -1069,14 +1088,14 @@ const Shaped = struct {
 };
 
 /// The results for `then` of a function that was traced with `first`, on each way to run a group: as MLX's kernel, which has
-/// the shape that MLX gives, one by one, and one by one until the kernel is there.
+/// the shape that MLX gives, and one by one.
 fn sameOnEveryPath(f: Fn, shapeless: bool, first: []const Array, then: []const Array, want: ?[]const c_int) !void {
     var p: Pool = .{};
     defer p.deinit();
     defer m.compile_kernel.setWhenMissingForTest(null);
     var kernel: [3]Array = undefined;
     var n: usize = 0;
-    inline for (.{ .wait, .separate, .separate_meanwhile }) |mode| {
+    inline for (.{ .wait, .separate }) |mode| {
         m.compile_kernel.setWhenMissingForTest(mode);
         errdefer std.debug.print("{s}\n", .{@tagName(mode)});
         const c = try Compiled.init(f, null, shapeless);

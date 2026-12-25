@@ -10155,14 +10155,7 @@ pub const compile_host = struct {
         return stock_fft.unaryComplex64(res, a, .Abs, s);
     }
 
-    /// Runs `f` with the shared runtime's context, if there is a runtime.
-    pub fn withRuntime(a: anytype, b: anytype, comptime f: anytype) void {
-        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return;
-        defer lease.release();
-        f(a, b, &lease.rt.ctx);
-    }
-
-    /// Runs a group's kernel. False if there is no pipeline for it now.
+    /// Runs a group's kernel. False if there is no pipeline for it.
     pub fn runGenerated(k: *compile_kernel.Kernel, in: []const *ArrayBox, shape: []const i32, outs: []*ArrayBox) ext.Error!bool {
         const ac = try activeContext();
         defer ac.release();
