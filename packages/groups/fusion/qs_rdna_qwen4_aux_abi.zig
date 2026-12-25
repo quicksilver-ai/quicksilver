@@ -152,6 +152,15 @@ pub const DfQkNormRopeParams = extern struct {
     _pad2: u32 = 0,
 };
 
+pub const CopyStridedParams = extern struct {
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
+
+    B: u32,
+    cols: u32,
+    src_stride: u32,
+    dst_stride: u32,
+};
+
 pub const PARAMS_TYPES = .{
     InitHcParams,
     HcNormQ8Params,
@@ -168,6 +177,7 @@ pub const PARAMS_TYPES = .{
     GemvBf16Params,
     RmsNormQ8Params,
     DfQkNormRopeParams,
+    CopyStridedParams,
 };
 
 pub const HEADER_PATH: []const u8 = "packages/groups/fusion/kernels/qs_rdna_qwen4_aux_abi.h";
@@ -191,5 +201,6 @@ pub const PORTABLE_HEADER: []const u8 =
     kernel_abi.portableStructNamed(RowDotParams, "QsRowDotParams") ++ "\n" ++
     kernel_abi.portableStructNamed(GemvBf16Params, "QsGemvBf16Params") ++ "\n" ++
     kernel_abi.portableStructNamed(RmsNormQ8Params, "QsRmsNormQ8Params") ++ "\n" ++
-    kernel_abi.portableStructNamed(DfQkNormRopeParams, "QsDfQkNormRopeParams") ++
+    kernel_abi.portableStructNamed(DfQkNormRopeParams, "QsDfQkNormRopeParams") ++ "\n" ++
+    kernel_abi.portableStructNamed(CopyStridedParams, "QsCopyStridedParams") ++
     "\n#endif\n";

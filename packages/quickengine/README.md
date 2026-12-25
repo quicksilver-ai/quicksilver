@@ -225,6 +225,7 @@ On Linux the library is `libecho.so`. The [quickserve README](../quickserve/READ
 | [`QsModelInfo`](src/model_vtable.zig) | What your model reports when it opens: vocabulary size, context length, number of slots, end tokens. |
 | [`lastRegisterError`](src/model_vtable.zig) | Says why `qs_engine_register_model` refused your model. |
 | [`Engine`](src/engine_abi.zig) | The table of functions that a server calls. The library exports [`qs_engine_plugin_init_v2`](src/root.zig), which copies this table to the server. |
+| [`OptionSpec`](src/options_schema.zig) | One option of an engine that has its own `open` function: name, type, default, limits, help. See [Engine options](#engine-options). |
 | [`Verdict`](src/engine_abi.zig) | Success, or a refusal with a reason. The server shows the reason when it starts or in its error reply. A streamed reply that has started does not show it. |
 
 | Function you write | When it runs |
@@ -262,6 +263,26 @@ One worker thread calls `open`, `close` and every function that computes. Your m
 
 When `qsrv` loads your library, the system runs `register` from the example, so the model is known. Then `qsrv` calls `qs_engine_plugin_init_v2` and checks the table that it gets. Last, it opens the model.
 
+## Engine options
+
+An engine that fills the `Engine` table itself can have options. Declare them once, in one table:
+
+```zig
+const OPTIONS = [_]qe.OptionSpec{
+    .{ .name = "prefill_chunk", .kind = .integer, .default_json = "512", .min_int = 1, .help = "Prompt tokens per chunk." },
+};
+
+pub export fn qs_engine_options_schema_v1(out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
+    return qe.copyOutOptionsSchemaJson(&OPTIONS, out_buf, cap);
+}
+```
+
+The export is optional. `qsrv recipe help` prints the list, and `qsrv` checks the options with it before it loads anything. In your `open`, call `validateOptionsJsonSpecs` with the same table and `Open.options_json`, because other servers may not check. In a test, call `checkOptionSpecs`. It refuses a table that `qsrv` would refuse.
+
+The kinds are `integer`, `number`, `boolean`, `string`, `path` and `choice`. For a `path`, `qsrv` checks only that the value is a string. `applies_to` is text for the help and never refuses a value.
+
+If your engine uses a kind that an older `qsrv` does not know, that `qsrv` prints a note and leaves the option to your `open`.
+
 ## Errors and limits
 
 | Message or code | Cause | What to do |
@@ -279,7 +300,7 @@ When `qsrv` loads your library, the system runs `register` from the example, so 
 - A process can register 64 models, and cannot remove one. Do not unload a library that registered a model.
 - `encodeName` keeps a name of up to 63 bytes. It cuts a longer name to its first 62 bytes and adds `~`. So two long names with the same first 62 bytes become equal, and the second model fails with `QS_ENGINE_ERR_ALREADY_REGISTERED`.
 - `encodeVersion` keeps a version of up to 31 bytes, and cuts a longer one to 30 bytes and `~`. `setEos` keeps the first 32 end tokens.
-- The engine has no options of its own. It refuses `--engine-options`.
+- An engine built from a `QsModelVtable` has no options. It refuses `--engine-options`.
 
 ## Test and dependents
 
