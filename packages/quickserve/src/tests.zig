@@ -4986,3 +4986,71 @@ test "recipes.resolveProjectBackend: LegacyLockfile diagnostic names quickpack.l
     try std.testing.expect(std.mem.indexOf(u8, msg, "quickpack.lock") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "qpk lock") != null);
 }
+
+test "diag.findSiblingExeAlloc: resolves symlinked Homebrew-style bin dirs and symlinked argv0" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "cellar/bin");
+    try tmp.dir.createDirPath(io, "brew/bin");
+    try tmp.dir.createDirPath(io, "solo/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "cellar/bin/qsrv", .data = "#!/bin/sh\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "cellar/bin/qpk", .data = "#!/bin/sh\n" });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const cellar_qsrv = try std.fmt.allocPrint(gpa, "{s}/cellar/bin/qsrv", .{root});
+    defer gpa.free(cellar_qsrv);
+    const cellar_qpk = try std.fmt.allocPrint(gpa, "{s}/cellar/bin/qpk", .{root});
+    defer gpa.free(cellar_qpk);
+    const cellar_qsrv_z = try gpa.dupeSentinel(u8, cellar_qsrv, 0);
+    defer gpa.free(cellar_qsrv_z);
+    const cellar_qpk_z = try gpa.dupeSentinel(u8, cellar_qpk, 0);
+    defer gpa.free(cellar_qpk_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(cellar_qsrv_z.ptr, 0o755));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(cellar_qpk_z.ptr, 0o755));
+
+    // Case A: Homebrew layout — both brew/bin/qsrv and brew/bin/qpk are symlinks into cellar/bin.
+    const brew_qsrv = try std.fmt.allocPrint(gpa, "{s}/brew/bin/qsrv", .{root});
+    defer gpa.free(brew_qsrv);
+    const brew_qpk = try std.fmt.allocPrint(gpa, "{s}/brew/bin/qpk", .{root});
+    defer gpa.free(brew_qpk);
+    try tmp.dir.symLink(io, "../../cellar/bin/qsrv", "brew/bin/qsrv", .{});
+    try tmp.dir.symLink(io, "../../cellar/bin/qpk", "brew/bin/qpk", .{});
+    {
+        const got = try qs.diag.findSiblingExeAlloc(gpa, brew_qsrv, "qpk");
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(brew_qpk, got);
+    }
+
+    // Case B: Solo symlink — only solo/bin/qsrv -> ../../cellar/bin/qsrv exists; qpk sits next to the real binary.
+    const solo_qsrv = try std.fmt.allocPrint(gpa, "{s}/solo/bin/qsrv", .{root});
+    defer gpa.free(solo_qsrv);
+    try tmp.dir.symLink(io, "../../cellar/bin/qsrv", "solo/bin/qsrv", .{});
+    {
+        const got = try qs.diag.findSiblingExeAlloc(gpa, solo_qsrv, "qpk");
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(cellar_qpk, got);
+    }
+
+    // Case C: Bare argv0 ("qsrv", found on PATH) must never resolve against CWD even when CWD
+    // holds a `qsrv` symlink whose target directory contains an executable `qpk`.
+    {
+        const orig_cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(orig_cwd);
+        const orig_cwd_z = try gpa.dupeSentinel(u8, orig_cwd, 0);
+        defer gpa.free(orig_cwd_z);
+        const solo_bin_z = try std.fmt.allocPrintSentinel(gpa, "{s}/solo/bin", .{root}, 0);
+        defer gpa.free(solo_bin_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(solo_bin_z.ptr));
+        defer _ = std.c.chdir(orig_cwd_z.ptr);
+
+        const got = try qs.diag.findSiblingExeAlloc(gpa, "qsrv", "qpk");
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("qpk", got);
+    }
+}

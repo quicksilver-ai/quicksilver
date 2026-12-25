@@ -2989,3 +2989,187 @@ test "resolveProjectBackend: require_built_engine=false allows recipe show befor
         try std.testing.expect(res.engine_library_path == null);
     }
 }
+
+test "recipes: interactive recipe picker cancels on EOF and shows inherited serve.weight" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "recipes/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/metal/default.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\serve:
+        \\  context: 8192
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/metal/apple10@hint8.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: default
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\serve:
+        \\  weight: Qwen4-35B-A3B-HINT4L
+        \\  context: 32768
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/metal/apple10-ultra@hint8.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: apple10@hint8
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\serve:
+        \\  context: 65536
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/metal/apple10@oq4e.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: default
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\serve:
+        \\  weight: Qwen4-35B-A3B-oQ4e-mtp
+        \\
+        ,
+    });
+
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+    var conflict: qd.devmatch.SealConflict = undefined;
+    var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &.{}, proj_dir, proj_dir, &conflict);
+    defer rset.deinit(gpa);
+
+    var dev = try qd.testProfile(gpa, .{
+        .name = "apple-m5-ultra",
+        .vendor = qd.Vendor.apple,
+        .os = qd.Os.macos,
+        .arch = qd.Arch.arm64,
+        .gpu_family = "apple10",
+        .endpoints = @as([]const []const u8, &.{"metal"}),
+    }, .host);
+    defer dev.deinit(gpa);
+
+    // 1. Ctrl-D / EOF on TTY recipe picker MUST cancel with EndOfStream instead of silently serving default.
+    {
+        var eof_r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.EndOfStream, qs.recipes.resolveServeConfig(gpa, .{
+            .device = &dev,
+            .backend = "metal",
+            .set = &rset,
+            .picker = .{ .reader = &eof_r, .writer = &aw.writer, .is_tty = true },
+        }, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "cancelled") != null);
+    }
+
+    // 2. Picking item 2 (`apple10-ultra@hint8`) displays inherited weight `Qwen4-35B-A3B-HINT4L`
+    //    and `Qwen4-35B-A3B-oQ4e-mtp` in the interactive picker menu.
+    {
+        var r = std.Io.Reader.fixed("2\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &dev,
+            .backend = "metal",
+            .set = &rset,
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("Qwen4-35B-A3B-HINT4L", res.weight.?);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "weight: Qwen4-35B-A3B-HINT4L") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "weight: Qwen4-35B-A3B-oQ4e-mtp") != null);
+    }
+}
+
+test "recipes: Diagnostic.set truncates instead of erasing and optional weight list fits 6+ packs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Oversized Diagnostic.set truncates cleanly with "..." instead of returning empty string.
+    {
+        var long_buf: [1500]u8 = undefined;
+        @memset(&long_buf, 'x');
+        var diag: qs.recipes.Diagnostic = .{};
+        diag.set("prefix: {s}", .{&long_buf});
+        try std.testing.expect(diag.message().len > 0);
+        try std.testing.expect(std.mem.startsWith(u8, diag.message(), "prefix: xxx"));
+        try std.testing.expect(std.mem.endsWith(u8, diag.message(), "..."));
+    }
+
+    // 2. Six optional weight packs all appear in the off-TTY diagnostic without truncation.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: many-weights
+        \\  version: 0.1.0
+        \\weights:
+        \\  Model-Pack-Alpha-35B-Q4:
+        \\    source: hf://org/Model-Pack-Alpha-35B-Q4@0000000000000000000000000000000000000001
+        \\    optional: true
+        \\    size: 21474836480
+        \\  Model-Pack-Beta-35B-Q4:
+        \\    source: hf://org/Model-Pack-Beta-35B-Q4@0000000000000000000000000000000000000002
+        \\    optional: true
+        \\    size: 22548578304
+        \\  Model-Pack-Gamma-35B-Q4:
+        \\    source: hf://org/Model-Pack-Gamma-35B-Q4@0000000000000000000000000000000000000003
+        \\    optional: true
+        \\    size: 23622320128
+        \\  Model-Pack-Delta-35B-Q4:
+        \\    source: hf://org/Model-Pack-Delta-35B-Q4@0000000000000000000000000000000000000004
+        \\    optional: true
+        \\    size: 24696061952
+        \\  Model-Pack-Epsilon-35B-Q4:
+        \\    source: hf://org/Model-Pack-Epsilon-35B-Q4@0000000000000000000000000000000000000005
+        \\    optional: true
+        \\    size: 25769803776
+        \\  Model-Pack-Zeta-35B-Q4:
+        \\    source: hf://org/Model-Pack-Zeta-35B-Q4@0000000000000000000000000000000000000006
+        \\    optional: true
+        \\    size: 26843545600
+        \\
+        ,
+    });
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+    var diag: qs.recipes.Diagnostic = .{};
+    try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+        .project_dir = proj_dir,
+        .picker = null,
+    }, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Model-Pack-Alpha-35B-Q4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Model-Pack-Zeta-35B-Q4") != null);
+}
