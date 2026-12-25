@@ -1,0 +1,176 @@
+# quickserve
+
+quickserve is a server for language models, and `qsrv` is its command. It loads one model and answers HTTP requests in the format of the OpenAI API. An existing OpenAI client works with it if the client uses only chat, text completion and the model list.
+
+## When to use it
+
+Use it to serve a model on your own machine. You need two things:
+
+- An **engine**: the shared library that runs the model on your GPU.
+- A **weight pack**: a folder with the weights of the model, its `tokenizer.json` and usually a chat template.
+
+Do not use it in these cases:
+
+- You have a weight pack but no engine for it. `qsrv` contains no model code of its own.
+- You need several models in one process, images, audio, or output that must follow a JSON schema.
+
+`qsrv` has no TLS (encrypted connections). If clients connect over a network, put a proxy with TLS in front of it and set `--api-key`.
+
+## Build it
+
+You need Zig 0.17.1. Run these commands in the repository root, in this order. The second one downloads the tokenizer code from GitHub. The last one lets your shell find `qsrv`.
+
+```sh
+zig build qpk -Doptimize=ReleaseSafe -Dprecompile-metal=false
+./scripts/quicktok/fetch-adapter.sh
+zig build qsrv -Doptimize=ReleaseSafe -Dprecompile-metal=false
+export PATH="$PWD/zig-out/bin:$PATH"
+```
+
+## Example
+
+You can try the server without a GPU. First follow the [quickengine example](../quickengine/README.md#example). It creates a project folder with an engine named `echo`, which repeats the prompt, and a weight pack named `model`. Run this command in that project folder. On Linux, use `libecho.so`.
+
+```sh
+qsrv --engine ./zig-out/lib/libecho.dylib --model ./model --api-key secret
+```
+
+`qsrv` prints several lines. These two matter:
+
+```text
+qsrv: start model=./model context=256 max_concurrent=1 caps=penalties,logit_bias,logprobs
+qsrv: start listening=127.0.0.1:8080
+```
+
+Send a chat request from another terminal:
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Authorization: Bearer secret' -H 'Content-Type: application/json' \
+  -d '{"model":"echo","messages":[{"role":"user","content":"Hello world"}],"temperature":0}'
+```
+
+The reply is one line. It is wrapped here, and `created` will differ:
+
+```json
+{"id":"chatcmpl-1","object":"chat.completion","created":1798167318,"model":"echo",
+ "choices":[{"index":0,"message":{"role":"assistant","content":"Hello world"},"logprobs":null,"finish_reason":"stop"}],
+ "usage":{"prompt_tokens":7,"completion_tokens":7,"total_tokens":14}}
+```
+
+With `"stream": true`, the reply arrives as server-sent events and ends with `data: [DONE]`. Press Ctrl-C to stop the server.
+
+`--api-key` is optional. With it, each request except `GET /health` must send `Authorization: Bearer <key>`. Without it, `qsrv` accepts every request.
+
+### With a real model
+
+Install an engine and a weight pack into a project folder with [`qpk`](../quickpack/README.md). Then run `qsrv` in that folder without options. It finds both by itself.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `qsrv` | Starts the server, by default on `127.0.0.1:8080`. |
+| `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. |
+| `qsrv bench --workloads <dir>` | Measures the speed of the model without HTTP. The folder needs one JSON chat request per file, `order.txt` with the file names, and `SHA256SUMS`. Each request must set `temperature` to 0. |
+| `qsrv --help` | Lists every option. |
+
+| Route | What it does |
+| --- | --- |
+| `POST /v1/chat/completions` | Answers a chat. It needs a chat template, from the weight pack or from `--chat-template <file>`. |
+| `POST /v1/completions` | Continues a text. |
+| `GET /v1/models` | Names the loaded model. |
+| `GET /health` | Returns `{"status":"ok"}`, or status 503 while the server stops. It never asks for the API key. |
+
+## How it works
+
+```mermaid
+flowchart LR
+    client[Client] -->|HTTP| server[qsrv]
+    server -->|text| tok[quicktok]
+    tok -->|tokens| engine[Engine]
+    engine -->|new tokens| server
+    recipe[Recipe for this device] -->|settings| server
+```
+
+**Engine.** `qsrv` uses the library or package in `--engine`. Without this option, it uses the engine that the project itself builds, and then the one in `.quickpack/models/`.
+
+**Weight pack.** `qsrv` uses the folder or package in `--model`. Without this option, it uses the one that the recipe names, and then the one in `.quickpack/weights/`.
+
+If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them.
+
+**Recipe.** A recipe is a YAML file with settings for one kind of device. An engine package can bring its own in `recipes/<backend>/`. To set your own values, create a recipe in your project folder. This one is `recipes/metal/default.yaml`:
+
+```yaml
+recipe:
+  schema: 2
+target:
+  os: macos
+  arch: arm64
+serve:
+  context: 8192
+  max_concurrent: 2
+  defaults:
+    temperature: 0.7
+```
+
+`qsrv recipe show` confirms where each value comes from. This is a part of its output:
+
+```text
+chain:
+  - metal/default [project] (./recipes/metal/default.yaml): matched device
+values:
+  context: 0 -> 8192 from metal/default
+  max_concurrent: 0 -> 2 from metal/default
+```
+
+A command option replaces the value from a recipe. For the memory limit, `qsrv` uses the first value it finds: `--memory-budget-mb`, then the environment variable `QSRV_MEMORY_BUDGET_MB`, then the recipe. The value 0 means "not set". If the limit of the device is known, `qsrv` lowers a higher value to it.
+
+`context` is a request to the engine. An engine that reports its own context length keeps that one. `qsrv` prints the length in use when it starts.
+
+The [quickdevice README](../quickdevice/README.md#how-a-recipe-is-picked) explains how a recipe is picked.
+
+## Errors and limits
+
+When the server does not start:
+
+| Message | What to do |
+| --- | --- |
+| `failed to open builtin engine … no quickengine model backend registered` | `qsrv` found no engine. Install one, or pass `--engine`. |
+| `failed to open engine '…' … no quickengine model backend registered` | The library registered no model when it was loaded. See the [quickengine README](../quickengine/README.md#errors-and-limits). |
+| `no --model specified and no '.quickpack/' store found` | Pass `--model <dir>`, or start `qsrv` in a `qpk` project. |
+| `weight directory '…' is missing tokenizer.json` | Add the file `tokenizer.json` of the model to the weight pack. |
+| `no Open.options_json keys are supported` | The engine has no options. Remove `--engine-options`, or `engine_options` from the recipe. |
+
+When a request fails, the body contains an `error` object with a message:
+
+| Status | Cause |
+| --- | --- |
+| 400 | The `model` field is missing, a parameter is wrong, `n` is not 1, the `response_format` of a chat is not text, or the request has more tokens than the context holds. |
+| 401 | The API key is missing or wrong. |
+| 404 | The `model` field does not name the loaded model, or the route does not exist. |
+| 405 | The route does not accept this HTTP method. |
+| 413 | The body is larger than `--max-body-bytes`, by default 4 MiB. |
+| 429 | The queue of the engine is full. Send the request again later. |
+| 500 | The engine failed. |
+| 501 | The weight pack has no chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
+| 503 | The server is stopping, or more than `--max-connections` clients are connected, by default 32. |
+
+If a streamed request fails after it has started, the last event has the `finish_reason` `error` and no message.
+
+`qsrv` gives `tools` to the chat template, but it does not turn the answer of the model into tool calls.
+
+## Test and dependents
+
+[Build it](#build-it) first. The tests need the downloaded tokenizer code, but no GPU.
+
+```sh
+zig build quickserve-test -Dprecompile-metal=false
+zig build quickserve-quicktok-test -Dprecompile-metal=false
+```
+
+The second command runs the HTTP tests with the real tokenizer.
+
+quickserve needs [quickengine](../quickengine/README.md), [quicktok](../quicktok/README.md), [quickstream](../quickstream/README.md), [quickdevice](../quickdevice/README.md), [quickpack](../quickpack/README.md) and the small packages in the [package overview](../README.md). No other package needs it.
+
+[docs/ENVIRONMENT.md](../../docs/ENVIRONMENT.md) lists the environment variables.
