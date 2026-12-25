@@ -112,49 +112,7 @@ pub fn build(b: *std.Build) void {
     const qpl_mod = qpk_dep.module("quickpack_lookup");
     const qterm_mod = qterm_dep.module("quickterm");
 
-    const builtin_recipes_mod = blk: {
-        const backends = quickdevice_build.backend_catalog.ALL_BACKEND_SHORTHANDS;
-        const wf = b.addWriteFiles();
-        var paths: std.ArrayList([]const u8) = .empty;
-        for (backends) |be| {
-            const sub = b.fmt("../../recipes/{s}", .{be});
-            var dir = b.root.root_dir.handle.openDir(b.graph.io, sub, .{ .iterate = true }) catch continue;
-            defer dir.close(b.graph.io);
-
-            var it = dir.iterate();
-            while (it.next(b.graph.io) catch null) |ent| {
-                if (ent.kind != .file) continue;
-                if (!std.mem.endsWith(u8, ent.name, ".yaml") and !std.mem.endsWith(u8, ent.name, ".yml")) continue;
-                const rel = b.fmt("recipes/{s}/{s}", .{ be, ent.name });
-                _ = wf.addCopyFile(b.path(b.fmt("../../{s}", .{rel})), rel);
-                paths.append(b.allocator, rel) catch @panic("OOM");
-            }
-        }
-        std.mem.sort([]const u8, paths.items, {}, struct {
-            fn less(_: void, a: []const u8, c: []const u8) bool {
-                return std.mem.lessThan(u8, a, c);
-            }
-        }.less);
-        var src: std.ArrayList(u8) = .empty;
-        src.appendSlice(b.allocator,
-            \\pub const Entry = struct {
-            \\    path: []const u8,
-            \\    bytes: []const u8,
-            \\};
-            \\pub const entries: []const Entry = &.{
-            \\
-        ) catch @panic("OOM");
-        for (paths.items) |rel| {
-            src.appendSlice(b.allocator, b.fmt("    .{{ .path = \"{s}\", .bytes = @embedFile(\"{s}\") }},\n", .{ rel, rel })) catch @panic("OOM");
-        }
-        src.appendSlice(b.allocator, "};\n") catch @panic("OOM");
-        const gen_file = wf.add("builtin_recipes.zig", src.items);
-        break :blk b.createModule(.{
-            .root_source_file = gen_file,
-            .target = target,
-            .optimize = optimize,
-        });
-    };
+    const builtin_recipes_mod = quickdevice_build.addBuiltinRecipesModule(b, "../../recipes", target, optimize);
 
     const qe_mod = b.createModule(.{
         .root_source_file = b.path("../quickengine/src/root.zig"),
