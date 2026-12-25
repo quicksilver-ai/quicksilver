@@ -1,7 +1,7 @@
+// Copyright © 2023-2025 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/{quantized,quantized_nax,steel/gemm/nax}.h (MIT, see THIRD-PARTY-MLX.txt). Changes: self-contained Q4-G64 and Q2-G64 quantized matmul kernels with Metal 3.2 guards and Qs* params.
 // Exact MLX NAX Q4-G64 & Q2-G64 Quantized Matmul Kernels for Quicksilver
 // (`MathOrder.mlx` 0-ULP bit-exact parity with Apple MLX `quantized.cpp`).
-// Ported from Apple MLX `quantized.h`, `quantized_nax.h`, and `steel/gemm/nax.h`
-// (Copyright (c) 2023-2026 Apple Inc., MIT License).
 //
 // Self-contained MSL — zero external includes, zero function constants.
 // Compiled lazily with `MTLMathModeSafe` (`.precise`).

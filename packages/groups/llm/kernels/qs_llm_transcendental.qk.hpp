@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2024 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/softmax.h (MIT, see THIRD-PARTY-MLX.txt). Changes: 4-wide virtual-thread softmax reduction tree in qs_llm_moe_route_topk_bf16_out_bf16 (also via mlx-serve router_softmax_sum.metal, MIT); remaining kernels are Quicksilver-authored.
 // Portable C++14 qs.llm transcendental kernel group (fused_gate_up, moe_route_topk, rope_paged_kv, rope_positions, gqa_attn).
 // Declared `metal`-only in `packages/groups/llm/backends.tsv` until freestanding CUDA/HIP
 // math libraries (libdevice/ocml) are linked and verified on physical hardware.

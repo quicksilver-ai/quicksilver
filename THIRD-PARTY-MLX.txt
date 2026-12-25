@@ -1,10 +1,11 @@
-MLX Metal kernel headers (mlx-metal 0.33.0), vendored verbatim in
-packages/mlx_stock_metal/ with their MIT license in packages/mlx_stock_metal/NOTICE.
+MLX v0.33.0 Metal kernels and headers (https://github.com/ml-explore/mlx),
+vendored verbatim in packages/mlx_stock_metal/ (see packages/mlx_stock_metal/NOTICE)
+and adapted in MLX-derived Metal kernels across packages/groups/ and src/mlx_compat/,
+as well as compiled into Quicksilver's precompiled Metal libraries.
 
-MLX Metal erf.h and expm1f.h
 MIT License
 
-Copyright © 2023 Apple Inc.
+Copyright © 2023-2026 Apple Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

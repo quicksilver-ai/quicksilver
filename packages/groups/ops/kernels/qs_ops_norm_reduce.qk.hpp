@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2025 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/{rms_norm.metal,rope.metal,logsumexp.h} (MIT, see THIRD-PARTY-MLX.txt). Changes: qs_rms_norm_mlx_*, qs_rope*_mlx_*, and qs_logsumexp_{block,looped}_* adapted for Qs* params; remaining kernels are Quicksilver-authored.
 // Single-owner foundation RMSNorm/RoPE/Reduce/Softmax kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
 #include "qs_kernel.h"

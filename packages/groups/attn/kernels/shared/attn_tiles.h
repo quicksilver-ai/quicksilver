@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2025 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/steel/{attn,gemm}/nax.h (MIT, see THIRD-PARTY-MLX.txt and packages/groups/attn/NOTICE). Changes: standalone NAXTile primitives and MPP held-element helpers (also adapted from oMLX, https://github.com/jundot/omlx, Apache-2.0).
 // Generic Apple Metal 4.0 NAX 16x16 cooperative tile primitives and MPP held-element helpers.
-// NAXTile primitives adapted from Apple MLX steel/{attn,gemm}/nax.h (Copyright (c) 2023-2025 Apple Inc., MIT)
-// and oMLX (https://github.com/jundot/omlx, Apache-2.0). See packages/groups/attn/NOTICE.
 
 #include "qs_kernel.h"
 #include <metal_simdgroup>

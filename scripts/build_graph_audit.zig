@@ -1365,6 +1365,7 @@ const QPK_PATHS_REGEN_CMD = "zig build qpk-paths-gen -Dtarget=aarch64-macos -Dpr
 const FIXED_METAL_ROOT_FILES = [_][]const u8{
     "build.zig",
     "build.zig.zon",
+    "LICENSE",
     "THIRD-PARTY-MLX.txt",
 };
 
@@ -2333,7 +2334,7 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
     const qpk_packages = collapseNestedAndSort(b.allocator, &qpk_pkg_set);
 
     var qpk_arch_set: std.StringHashMapUnmanaged(void) = .empty;
-    for ([_][]const u8{ "build.zig", "build.zig.zon", "scripts/install-qpk.sh", opts.output_rel }) |p| {
+    for ([_][]const u8{ "build.zig", "build.zig.zon", "LICENSE", "THIRD-PARTY-MLX.txt", "scripts/install-qpk.sh", opts.output_rel }) |p| {
         qpk_arch_set.put(b.allocator, p, {}) catch @panic("OOM");
     }
     for (qpk_packages) |p| {

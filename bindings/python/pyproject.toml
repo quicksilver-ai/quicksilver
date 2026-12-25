@@ -23,6 +23,9 @@ classifiers = [
 [project.optional-dependencies]
 numpy = ["numpy>=1.24"]
 
+[tool.setuptools]
+license-files = ["LICENSE", "THIRD-PARTY-MLX.txt"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["quicksilver*"]

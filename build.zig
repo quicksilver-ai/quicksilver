@@ -4541,10 +4541,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = opts.createModule() },
         },
     });
+    const install_root_license = b.addInstallFile(b.path("LICENSE"), "LICENSE");
+    const install_mlx_license = b.addInstallFile(b.path("THIRD-PARTY-MLX.txt"), "THIRD-PARTY-MLX.txt");
     const lib_path = lib_builder.buildShared(b, "quicksilver_shared_obj", c_abi_mod, target, optimize, export_mlx_abi);
     const lib_filename = b.fmt("libquicksilver{s}", .{target.result.dynamicLibSuffix()});
     const lib_step = b.step("lib", "Build libquicksilver.dylib (C ABI: qs_ext_* + optional drop-in mlx_*)");
     lib_step.dependOn(&b.addInstallFileWithDir(lib_path, .lib, lib_filename).step);
+    lib_step.dependOn(&install_root_license.step);
+    lib_step.dependOn(&install_mlx_license.step);
 
     const c_abi_test_mod = b.createModule(.{
         .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
@@ -5219,6 +5223,8 @@ pub fn build(b: *std.Build) void {
         bstep.dependOn(&binstall.step);
         backends_step.dependOn(&binstall.step);
         if (spec.kind == .metal) {
+            bstep.dependOn(&install_root_license.step);
+            bstep.dependOn(&install_mlx_license.step);
             quickmetal_install_step = &binstall.step;
             quickmetal_lib = blib;
         } else if (spec.kind == .cuda) {

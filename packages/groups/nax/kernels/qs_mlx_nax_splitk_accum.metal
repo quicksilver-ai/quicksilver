@@ -1,3 +1,5 @@
+// Copyright © 2024 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_splitk.h (MIT, see THIRD-PARTY-MLX.txt). Changes: packed QsMlxSplitKAccumParams struct and bounds guard for bf16/f32.
 #include "qs_kernel.h"
 #include <metal_stdlib>
 using namespace metal;

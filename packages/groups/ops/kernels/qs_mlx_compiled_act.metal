@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2024 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/{utils,unary_ops,binary_ops,unary,binary}.h (MIT, see THIRD-PARTY-MLX.txt). Changes: prebuilt fused activation functors and instantiations for mlx_compile.
 // Prebuilt fused elementwise activation kernels for `mlx_compile` (#1351).
 // Composes verbatim Stock MLX v0.33.0 `unary_ops.h` and `binary_ops.h` functors
 // (same per-op intermediate dtype rounding and `.mlx_stock` math mode as Stock's
