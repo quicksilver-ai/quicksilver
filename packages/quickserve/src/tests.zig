@@ -3190,6 +3190,7 @@ test "http: /v1/chat/completions maps tools presence to ChatTemplate has_tools" 
 
 comptime {
     _ = @import("recipe_tests.zig");
+    _ = @import("engine_options_tests.zig");
 }
 
 // ── qsrv Basic Diagnostics (Startup Report & Per-Request Line) Tests ────────

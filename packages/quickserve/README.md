@@ -72,6 +72,7 @@ Install an engine and a weight pack into a project folder with [`qpk`](../quickp
 | --- | --- |
 | `qsrv` | Starts the server, by default on `127.0.0.1:8080`. |
 | `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. |
+| `qsrv recipe help` | Lists the engine's own options, with the value that each one has now. It loads the engine library, but no model. `--json` prints JSON. |
 | `qsrv bench --workloads <dir>` | Measures the speed of the model without HTTP. The folder needs one JSON chat request per file, `order.txt` with the file names, and `SHA256SUMS`. Each request must set `temperature` to 0. |
 | `qsrv --help` | Lists every option. |
 
@@ -128,6 +129,8 @@ A command option replaces the value from a recipe. For the memory limit, `qsrv` 
 
 `context` is a request to the engine. An engine that reports its own context length keeps that one. `qsrv` prints the length in use when it starts.
 
+**Engine options.** Set them in a recipe under `serve.engine_options`, or with `--engine-options '{"name":value}'`. `qsrv recipe help` lists them if the engine declares them. `qsrv` then checks names and values before it loads the tokenizer or the model. An engine that declares no list checks them itself when it opens the model.
+
 The [quickdevice README](../quickdevice/README.md#how-a-recipe-is-picked) explains how a recipe is picked.
 
 ## Errors and limits
@@ -143,6 +146,8 @@ When the server does not start:
 | `port 8080 is already in use …` | Stop the other server, or pass `--port <port>`. If you have just stopped a `qsrv`, try again after about 30 seconds. |
 | `no --model specified and no '.quickpack/' store found` | Pass `--model <dir>`, or start `qsrv` in a `qpk` project. |
 | `weight directory '…' is missing tokenizer.json` | Add the file `tokenizer.json` of the model to the weight pack. |
+| `unknown engine option "…"; the engine accepts: …`, `engine option "…" must be …` | Correct the option. The end of the message says which recipe or option set it. |
+| `engine '…' has an invalid option list …` | The engine library is faulty. Report it to its author. |
 | `no Open.options_json keys are supported` | The engine has no options. Remove `--engine-options`, or `engine_options` from the recipe. |
 
 When a request fails, the body contains an `error` object with a message:
