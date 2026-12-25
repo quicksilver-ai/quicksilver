@@ -164,6 +164,12 @@ The generator and its check programs (`packages/groups/fusion_*`) sit outside ev
 
 </details>
 
+### Launch parameter structs
+
+Zig owns the launch parameters of the group kernels: the parameter structs, `enum(u32)` constants and threadgroup widths. Each group declares them in a `qs_<name>_abi.zig` file, for example `attn/qs_attn_abi.zig`. `common/kernel_abi.zig` writes the Metal and portable C++14 text from these declarations. It allows only naturally aligned scalar fields, exhaustive `enum(u32)` types and fixed arrays of those. An unsupported field type or implicit padding is a compile error, so Zig and the kernels always use the same layout.
+
+`attn`, `common` (smoke kernel), `elem`, `formats`, `fusion` (routing), `llm` and `ops` also commit the generated text as a `qs_<name>_abi.h` file. A test in each group compares that file byte for byte with the Zig output. Do not edit a `qs_*_abi.h` file by hand. Change the Zig file, then put its new output in the header. No build step writes the header: the group's test fails and prints the expected text (the `PORTABLE_HEADER` constant of the Zig file). The `nax` group adds its generated structs to its Metal sources and has no header file.
+
 ## The fusion graph model
 
 A fusion graph is a Zig value that the compiler checks at `comptime`. It has three layers.
@@ -231,7 +237,7 @@ Every entry in the two matrices of `packages/groups/nax_int8/src/graphs.zig` car
 
 ## The build flow
 
-The generator writes each fused kernel's source into the Zig build cache. No one commits generated files. `zig build quickgroup-fusion-test` runs steps 1 to 5 below, and `zig build zigcheck` runs step 6. `zig build test` runs both. [Checks](#checks) says which CI events run it.
+The generator writes each fused kernel's source into the Zig build cache. Its output is not committed. `zig build quickgroup-fusion-test` runs steps 1 to 5 below, and `zig build zigcheck` runs step 6. `zig build test` runs both. [Checks](#checks) says which CI events run it.
 
 ```mermaid
 flowchart TD
