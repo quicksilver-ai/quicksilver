@@ -430,14 +430,23 @@ pub fn findSiblingExeAlloc(
     if (argv0) |exe| {
         if (std.fs.path.dirname(exe)) |dir| {
             const sibling = try std.fs.path.join(allocator, &.{ dir, exe_name });
-            const st_opt = fsopen.statOptional(allocator, fsopen.CWD, sibling, .{
-                .source = .typed,
-                .max_bytes = 0,
-            }, .file) catch null;
-            if (st_opt) |st| {
-                if ((st.mode & 0o111) != 0) return sibling;
-            }
+            if (fsopen.isExecutableFile(allocator, sibling)) return sibling;
             allocator.free(sibling);
+            // If argv0 is a symlink (e.g. Homebrew or solo symlink), also probe next to its real target.
+            // Only canonicalize when argv0 contains a path separator (dirname != null); a bare name
+            // like "qsrv" was resolved via PATH and must never resolve against the current directory.
+            const real_opt: ?[]u8 = fsopen.canonicalPathOptional(allocator, exe) catch |err| switch (err) {
+                fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (real_opt) |real_exe| {
+                defer allocator.free(real_exe);
+                if (std.fs.path.dirname(real_exe)) |real_dir| {
+                    const real_sibling = try std.fs.path.join(allocator, &.{ real_dir, exe_name });
+                    if (fsopen.isExecutableFile(allocator, real_sibling)) return real_sibling;
+                    allocator.free(real_sibling);
+                }
+            }
         }
     }
     return allocator.dupe(u8, exe_name);

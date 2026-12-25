@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `oa` (OA-V1, OA-V1-BO, OA-V1-BO-M, OA-V1-T, OA-V1-TM, OA-V1-TR, OA-V1-TU, OA-V1-W, OA-V1-OLD, OA-V1-Z2) and its tests.
+//! Row family `oa` (OA-V1, OA-V1-BO, OA-V1-BO-M, OA-V1-T, OA-V1-TM, OA-V1-TR, OA-V1-TU, OA-V1-W, OA-V1-Z2) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -307,25 +307,6 @@ pub const rows = [_]Row{
         },
     },
     .{
-        .id = "OA-V1-OLD",
-        .added_by = "op-args-t2a",
-        .scope = &.{""},
-        .owners = &.{
-            .{ .path = "src/encoder.zig" },
-        },
-        .allow = &.{},
-        .include_tests = false,
-        .rule = .{
-            .names_only_in_owners = .{
-                .names = &.{
-                    .{ .exact = "setPipeline" },
-                    .{ .exact = "dispatchThreadgroups" },
-                    .{ .exact = "dispatchThreads" },
-                },
-            },
-        },
-    },
-    .{
         .id = "OA-V1-Z2",
         .added_by = "op-args-t2a",
         .scope = &.{""},
@@ -548,7 +529,7 @@ pub const rows = [_]Row{
     },
 };
 
-test "OA-V1, OA-V1-W, OA-V1-OLD, OA-V1-Z2: validate* camel_prefix semantics, witness refusal, and dispatch confinement" {
+test "OA-V1, OA-V1-W, OA-V1-Z2: validate* camel_prefix semantics, witness refusal, and dispatch confinement" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");
@@ -722,36 +703,12 @@ test "OA-V1, OA-V1-W, OA-V1-OLD, OA-V1-Z2: validate* camel_prefix semantics, wit
         }
     }
 
-    // 3. Live OA-V1-OLD row confines unticketed Encoder dispatch methods to encoder.zig alone
-    //    (after #566 T1M migrated mlx.zig) and refuses unauthorized callers in op files and
-    //    mlx.zig; live OA-V1-Z2 confines backend dispatch symbols below Encoder to
-    //    src/encoder.zig + src/backend/*.zig.
+    // 3. Live OA-V1-Z2 confines backend dispatch symbols below Encoder to
+    //    src/encoder.zig + src/backend/*.zig (#566 T2b deleted unticketed Encoder methods and OA-V1-OLD).
     {
-        var oa_old: ?zc.Row = null;
         var oa_z2: ?zc.Row = null;
         for (zc.table.rows) |row| {
-            if (std.mem.eql(u8, row.id, "OA-V1-OLD")) oa_old = row;
             if (std.mem.eql(u8, row.id, "OA-V1-Z2")) oa_z2 = row;
-        }
-        var row_old = oa_old.?;
-        row_old.allow = &.{};
-        const single_old = [_]zc.Row{row_old};
-        const bad_old_cases = [_]struct { src: []const u8, col: u32 }{
-            .{ .src = "pub fn bad(enc: anytype, p: anytype) void { enc.setPipeline(p); }\n", .col = 49 },
-            .{ .src = "pub fn bad(enc: anytype) !void { try enc.dispatchThreadgroups(.{1,1,1}, .{1,1,1}); }\n", .col = 42 },
-            .{ .src = "pub fn bad(enc: anytype) !void { try enc.dispatchThreads(.{1,1,1}, .{1,1,1}); }\n", .col = 42 },
-        };
-        for ([_][]const u8{ "src/ops.zig", "src/mlx_compat/mlx.zig" }) |bad_path| {
-            for (bad_old_cases) |c| {
-                var st_o = try zc.rules.RunState.init(a, &single_old, NO_ALLOW);
-                defer st_o.deinit(a);
-                var r_o: zc.Report = .{};
-                defer r_o.deinit(a);
-                try zc.rules.checkBytes(a, "src/encoder.zig", "pub const ok = 1;\n", &single_old, NO_ALLOW, &st_o, &r_o);
-                try zc.rules.checkBytes(a, bad_path, c.src, &single_old, NO_ALLOW, &st_o, &r_o);
-                try st_o.finalize(a, &single_old, NO_ALLOW, &r_o);
-                try expectSingleFinding(&r_o, "OA-V1-OLD", 1, c.col, "bad");
-            }
         }
 
         var row_z2 = oa_z2.?;

@@ -16,14 +16,6 @@ namespace qs_hooks {
 /// Computes `y_out[r, c] = bf16(acc + float(residual[r, c]))` with cooperative full-tile
 /// load/store and bounds-checked edge stores on partial tiles.
 struct NaxBf16ResidualAddStore {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const float res = qs_bf16_to_f32(ctx.qs__op_residual[ctx.col_idx]);
-        const qs_bf16 out = qs_bf16_from_f32_hw(v + res);
-        ctx.qs__op_y_out[ctx.col_idx] = out;
-        return out;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, bool ALIGN_M, bool ALIGN_N, typename Op, typename TA, typename TB, typename CT, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_coop_tile(
@@ -104,14 +96,6 @@ struct NaxBf16ResidualAddStore {
 /// Computes `y_out[r, c] = bf16(acc + float(bias[c]))` with cooperative full-tile store
 /// and bounds-checked edge stores on partial tiles.
 struct NaxBf16BiasAddStore {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const float bv = qs_bf16_to_f32(ctx.qs__op_bias[ctx.col_idx]);
-        const qs_bf16 out = qs_bf16_from_f32_hw(v + bv);
-        ctx.qs__op_y_out[ctx.col_idx] = out;
-        return out;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, bool ALIGN_M, bool ALIGN_N, typename Op, typename TA, typename TB, typename CT, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_coop_tile(
@@ -184,13 +168,6 @@ struct NaxBf16BiasAddStore {
 /// Computes `y_out[r, c] = qs_silu_mlx_bf16(bf16(acc))` (#922 A05, MLX op chain) with
 /// cooperative full-tile store and bounds-checked edge stores on partial tiles.
 struct NaxBf16SiluStore {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_nbf16_to_bf16(qs_silu_mlx_bf16(qs_f32_to_nbf16(v)));
-        ctx.qs__op_y_out[ctx.col_idx] = out;
-        return out;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, bool ALIGN_M, bool ALIGN_N, typename Op, typename TA, typename TB, typename CT, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_coop_tile(

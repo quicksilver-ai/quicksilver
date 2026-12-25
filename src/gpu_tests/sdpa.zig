@@ -1399,7 +1399,7 @@ test "gpu: #667 masked SDPA fast_lossless bf16 f64 reference" {
     try case.finish();
 }
 
-test "gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) MathOrder fast_lossless & mlx parity + 0-ULP determinism" {
+test "gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) MathOrder fast_lossless & mlx vs CPU f64 + 0-ULP determinism" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 

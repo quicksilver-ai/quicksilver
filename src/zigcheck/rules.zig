@@ -294,6 +294,46 @@ pub const RunState = struct {
             switch (row.rule) {
                 .extern_gate => |spec| {
                     for (spec.owner_rows, 0..) |orow, oi| {
+                        if (orow.plg_row_id) |plg_id| {
+                            var found_plg: ?root.Row = null;
+                            for (rows) |r| {
+                                if (std.mem.eql(u8, r.id, plg_id)) {
+                                    found_plg = r;
+                                    break;
+                                }
+                            }
+                            if (found_plg) |plg_row| {
+                                const is_name_row = switch (plg_row.rule) {
+                                    .names_only_in_owners => true,
+                                    else => false,
+                                };
+                                if (!is_name_row) {
+                                    const msg = try std.fmt.allocPrint(
+                                        allocator,
+                                        "extern owner row for '{s}' references non-name row '{s}'",
+                                        .{ orow.path, plg_id },
+                                    );
+                                    defer allocator.free(msg);
+                                    try report.addFinding(allocator, orow.path, 1, 1, row.id, msg, orow.decl);
+                                } else if (!externOwnerMatchesPlgRow(orow, plg_row)) {
+                                    const msg = try std.fmt.allocPrint(
+                                        allocator,
+                                        "extern owner row for '{s}' is not listed in owners of '{s}'",
+                                        .{ orow.path, plg_id },
+                                    );
+                                    defer allocator.free(msg);
+                                    try report.addFinding(allocator, orow.path, 1, 1, row.id, msg, orow.decl);
+                                }
+                            } else {
+                                const msg = try std.fmt.allocPrint(
+                                    allocator,
+                                    "extern owner row for '{s}' references unknown row '{s}'",
+                                    .{ orow.path, plg_id },
+                                );
+                                defer allocator.free(msg);
+                                try report.addFinding(allocator, orow.path, 1, 1, row.id, msg, orow.decl);
+                            }
+                        }
                         if (self.extern_owner_hits[ri][oi] == 0) {
                             const label = orow.plg_row_id orelse if (orow.decl.len > 0) orow.decl else "prefixes";
                             const msg = try std.fmt.allocPrint(
@@ -1639,6 +1679,13 @@ const Walker = struct {
         return false;
     }
 
+    const ExternAdmitKind = enum {
+        ignored,
+        owner_row,
+        allow_row,
+        rejected,
+    };
+
     fn checkExternSymbol(
         self: *Walker,
         row_i: usize,
@@ -1649,8 +1696,8 @@ const Walker = struct {
         cur_decl: []const u8,
         sym_name: []const u8,
         is_pub: bool,
-    ) !void {
-        if (spec.match_prefixes.len > 0 and !startsWithAnyPrefix(sym_name, spec.match_prefixes)) return;
+    ) !ExternAdmitKind {
+        if (spec.match_prefixes.len > 0 and !startsWithAnyPrefix(sym_name, spec.match_prefixes)) return .ignored;
 
         for (spec.owner_rows, 0..) |orow, oi| {
             if (!sitePathMatches(self.rel_path, orow.path)) continue;
@@ -1665,7 +1712,7 @@ const Walker = struct {
                     );
                     defer self.allocator.free(msg);
                     try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
-                    return;
+                    return .rejected;
                 };
                 const plg_spec = switch (self.rows[plg_ri].rule) {
                     .names_only_in_owners => |ns| ns,
@@ -1677,9 +1724,19 @@ const Walker = struct {
                         );
                         defer self.allocator.free(msg);
                         try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
-                        return;
+                        return .rejected;
                     },
                 };
+                if (!externOwnerMatchesPlgRow(orow, self.rows[plg_ri])) {
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "extern owner row for '{s}' is not listed in owners of '{s}'",
+                        .{ orow.path, plg_id },
+                    );
+                    defer self.allocator.free(msg);
+                    try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
+                    return .rejected;
+                }
                 break :blk matchersMatch(plg_spec.names, sym_name) and !matchersMatch(plg_spec.exclude, sym_name);
             } else startsWithAnyPrefix(sym_name, orow.prefixes);
 
@@ -1692,7 +1749,7 @@ const Walker = struct {
                     );
                     defer self.allocator.free(msg);
                     try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
-                    return;
+                    return .rejected;
                 }
                 if (orow.forbid_pub_container and orow.decl.len > 0) {
                     if (try isEnclosingVarDeclPub(self.scratch, self.tree, pm, node, orow.decl)) {
@@ -1703,11 +1760,11 @@ const Walker = struct {
                         );
                         defer self.allocator.free(msg);
                         try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
-                        return;
+                        return .rejected;
                     }
                 }
                 self.state.extern_owner_hits[row_i][oi] += 1;
-                return;
+                return .owner_row;
             }
         }
 
@@ -1719,9 +1776,9 @@ const Walker = struct {
             );
             defer self.allocator.free(msg);
             try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
-            return;
+            return .rejected;
         }
-        if (self.consumeNamedAllow(row_i, cur_decl, sym_name)) return;
+        if (self.consumeNamedAllow(row_i, cur_decl, sym_name)) return .allow_row;
         const msg = try std.fmt.allocPrint(
             self.allocator,
             "unallowlisted extern symbol '{s}'",
@@ -1729,6 +1786,7 @@ const Walker = struct {
         );
         defer self.allocator.free(msg);
         try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
+        return .rejected;
     }
 
     fn evalExternGateRules(self: *Walker, pm: *const ast.ParentMap) !void {
@@ -1743,12 +1801,109 @@ const Walker = struct {
             if (pathInScope(self.rel_path, spec.exempt_prefixes)) continue;
             if (self.isOwnedHere(row, "")) continue;
 
+            var rowed_decls: std.ArrayList([]const u8) = .empty;
+            var guarded_containers: std.ArrayList([]const u8) = .empty;
+
             const Ctx = struct {
                 walker: *Walker,
                 row_i: usize,
                 include_tests: bool,
                 spec: root.ExternGate,
                 pm: *const ast.ParentMap,
+                rowed_decls: *std.ArrayList([]const u8),
+                guarded_containers: *std.ArrayList([]const u8),
+
+                fn recordRowedExternDecl(
+                    self_ctx: *@This(),
+                    node: Ast.Node.Index,
+                    tok: Ast.TokenIndex,
+                    cur_decl: []const u8,
+                    sym_name: []const u8,
+                ) !void {
+                    var cur = node;
+                    var unbound_container = false;
+                    while (self_ctx.pm.parents[@backingInt(cur)].unwrap()) |p| {
+                        const tag = self_ctx.walker.tree.nodeTag(p);
+                        if (tag == .root) {
+                            if (unbound_container) {
+                                const msg = try std.fmt.allocPrint(
+                                    self_ctx.walker.allocator,
+                                    "rowed extern symbol '{s}' must not live inside an anonymous container",
+                                    .{sym_name},
+                                );
+                                defer self_ctx.walker.allocator.free(msg);
+                                try self_ctx.walker.emitUnallowableHit(self_ctx.row_i, tok, cur_decl, msg);
+                                return;
+                            }
+                            break;
+                        }
+                        if (isContainerNodeTag(tag)) {
+                            unbound_container = true;
+                        } else if (isVarDeclTag(tag)) {
+                            if (self_ctx.walker.tree.fullVarDecl(p)) |vd| {
+                                if (vd.visib_token != null and self_ctx.walker.tree.tokenTag(vd.visib_token.?) == .keyword_pub) {
+                                    const msg = try std.fmt.allocPrint(
+                                        self_ctx.walker.allocator,
+                                        "rowed extern symbol '{s}' must not live inside a 'pub' container",
+                                        .{sym_name},
+                                    );
+                                    defer self_ctx.walker.allocator.free(msg);
+                                    try self_ctx.walker.emitUnallowableHit(self_ctx.row_i, tok, cur_decl, msg);
+                                    return;
+                                }
+                                if (unbound_container) {
+                                    const name_tok = vd.ast.mut_token + 1;
+                                    const cnm = try ast.decodeIdent(self_ctx.walker.scratch, self_ctx.walker.tree.tokenSlice(name_tok));
+                                    if (!listContains(self_ctx.guarded_containers.items, cnm)) {
+                                        try self_ctx.guarded_containers.append(self_ctx.walker.scratch, cnm);
+                                    }
+                                    unbound_container = false;
+                                }
+                            }
+                        } else if (unbound_container) {
+                            switch (tag) {
+                                .@"return",
+                                .fn_decl,
+                                .assign,
+                                .call,
+                                .call_comma,
+                                .call_one,
+                                .call_one_comma,
+                                .struct_init,
+                                .struct_init_comma,
+                                .struct_init_dot,
+                                .struct_init_dot_comma,
+                                .struct_init_dot_two,
+                                .struct_init_dot_two_comma,
+                                .struct_init_one,
+                                .struct_init_one_comma,
+                                .array_init,
+                                .array_init_comma,
+                                .array_init_dot,
+                                .array_init_dot_comma,
+                                .array_init_dot_two,
+                                .array_init_dot_two_comma,
+                                .array_init_one,
+                                .array_init_one_comma,
+                                => {
+                                    const msg = try std.fmt.allocPrint(
+                                        self_ctx.walker.allocator,
+                                        "rowed extern symbol '{s}' must not live inside an anonymous or escaped container",
+                                        .{sym_name},
+                                    );
+                                    defer self_ctx.walker.allocator.free(msg);
+                                    try self_ctx.walker.emitUnallowableHit(self_ctx.row_i, tok, cur_decl, msg);
+                                    return;
+                                },
+                                else => {},
+                            }
+                        }
+                        cur = p;
+                    }
+                    if (!listContains(self_ctx.rowed_decls.items, sym_name)) {
+                        try self_ctx.rowed_decls.append(self_ctx.walker.scratch, sym_name);
+                    }
+                }
             };
             const Hooks = struct {
                 pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
@@ -1775,7 +1930,10 @@ const Walker = struct {
                             };
                             const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
                             const cur_decl = ctx.walker.tokDecl(name_tok);
-                            try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, ctx.pm, node, name_tok, cur_decl, sym_name, is_pub);
+                            const admit = try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, ctx.pm, node, name_tok, cur_decl, sym_name, is_pub);
+                            if (admit == .allow_row) {
+                                try ctx.recordRowedExternDecl(node, name_tok, cur_decl, sym_name);
+                            }
                         },
                         .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
                             const vd = tree.fullVarDecl(node) orelse return true;
@@ -1785,7 +1943,10 @@ const Walker = struct {
                             const name_tok = vd.ast.mut_token + 1;
                             const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
                             const cur_decl = ctx.walker.tokDecl(name_tok);
-                            try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, ctx.pm, node, name_tok, cur_decl, sym_name, is_pub);
+                            const admit = try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, ctx.pm, node, name_tok, cur_decl, sym_name, is_pub);
+                            if (admit == .allow_row) {
+                                try ctx.recordRowedExternDecl(node, name_tok, cur_decl, sym_name);
+                            }
                         },
                         .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                             if (!std.mem.eql(u8, tree.tokenSlice(main_tok), "@extern")) return true;
@@ -1804,7 +1965,16 @@ const Walker = struct {
                             switch (try extractExternName(ctx.walker.scratch, tree, params[1])) {
                                 .literal => |lit| {
                                     const is_pub = isPubExternBuiltin(tree, ctx.pm, node);
-                                    try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, ctx.pm, node, lit.tok, cur_decl, lit.name, is_pub);
+                                    const admit = try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, ctx.pm, node, lit.tok, cur_decl, lit.name, is_pub);
+                                    if (admit == .allow_row and !isDirectCallCallee(tree, ctx.pm, node, true)) {
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "rowed @extern symbol '{s}' must be used directly as a call callee",
+                                            .{lit.name},
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, lit.tok, cur_decl, msg);
+                                    }
                                 },
                                 .non_literal => |tok| {
                                     try ctx.walker.emitUnallowableHit(
@@ -1828,8 +1998,123 @@ const Walker = struct {
                 .include_tests = row.include_tests,
                 .spec = spec,
                 .pm = pm,
+                .rowed_decls = &rowed_decls,
+                .guarded_containers = &guarded_containers,
             };
             try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+
+            // Second pass (#974): any extern admitted via a named allow row may only be used as a
+            // direct callee in its own file, and any private container holding it may only appear
+            // as the LHS of direct member access.
+            if (rowed_decls.items.len > 0 or guarded_containers.items.len > 0) {
+                const UseCtx = struct {
+                    walker: *Walker,
+                    row_i: usize,
+                    include_tests: bool,
+                    pm: *const ast.ParentMap,
+                    rowed_decls: []const []const u8,
+                    guarded_containers: []const []const u8,
+                };
+                const UseHooks = struct {
+                    pub fn enter(ctx: *UseCtx, node: Ast.Node.Index) !bool {
+                        const tree = ctx.walker.tree;
+                        const main_tok = tree.nodeMainToken(node);
+                        if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                        switch (tree.nodeTag(node)) {
+                            .identifier => {
+                                const nm = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(main_tok));
+                                if (listContains(ctx.rowed_decls, nm)) {
+                                    if (!isDirectCallCallee(tree, ctx.pm, node, true)) {
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "rowed extern symbol '{s}' may only be used as a direct callee",
+                                            .{nm},
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, main_tok, ctx.walker.tokDecl(main_tok), msg);
+                                    }
+                                } else if (listContains(ctx.guarded_containers, nm)) {
+                                    if (!isFieldAccessLhs(tree, ctx.pm, node)) {
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "container '{s}' holding a rowed extern may only be used for direct member access",
+                                            .{nm},
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, main_tok, ctx.walker.tokDecl(main_tok), msg);
+                                    }
+                                }
+                            },
+                            .field_access => {
+                                const ftok = tree.nodeData(node).node_and_token[1];
+                                const fnm = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(ftok));
+                                if (listContains(ctx.rowed_decls, fnm)) {
+                                    if (!isDirectCallCallee(tree, ctx.pm, node, true)) {
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "rowed extern symbol '{s}' may only be used as a direct callee",
+                                            .{fnm},
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, ftok, ctx.walker.tokDecl(ftok), msg);
+                                    }
+                                } else if (listContains(ctx.guarded_containers, fnm)) {
+                                    if (!isFieldAccessLhs(tree, ctx.pm, node)) {
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "container '{s}' holding a rowed extern may only be used for direct member access",
+                                            .{fnm},
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, ftok, ctx.walker.tokDecl(ftok), msg);
+                                    }
+                                }
+                            },
+                            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                                if (!std.mem.eql(u8, tree.tokenSlice(main_tok), "@field")) return true;
+                                var pbuf: [2]Ast.Node.Index = undefined;
+                                const params = tree.builtinCallParams(&pbuf, node) orelse return true;
+                                if (params.len < 2) return true;
+                                const fnm = (try ast.decodeStringNode(ctx.walker.scratch, tree, ast.unwrapNameExpr(tree, params[1]))) orelse return true;
+                                if (listContains(ctx.rowed_decls, fnm)) {
+                                    if (!isDirectCallCallee(tree, ctx.pm, node, true)) {
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "rowed extern symbol '{s}' may only be used as a direct callee",
+                                            .{fnm},
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, main_tok, ctx.walker.tokDecl(main_tok), msg);
+                                    }
+                                } else if (listContains(ctx.guarded_containers, fnm)) {
+                                    if (!isFieldAccessLhs(tree, ctx.pm, node)) {
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "container '{s}' holding a rowed extern may only be used for direct member access",
+                                            .{fnm},
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, main_tok, ctx.walker.tokDecl(main_tok), msg);
+                                    }
+                                }
+                            },
+                            else => {},
+                        }
+                        return true;
+                    }
+                };
+
+                var uctx: UseCtx = .{
+                    .walker = self,
+                    .row_i = ri,
+                    .include_tests = row.include_tests,
+                    .pm = pm,
+                    .rowed_decls = rowed_decls.items,
+                    .guarded_containers = guarded_containers.items,
+                };
+                try ast.walk(self.scratch, self.tree, &uctx, UseHooks);
+            }
         }
     }
 
@@ -4185,6 +4470,47 @@ fn isPubExternBuiltin(tree: *const Ast, pm: *const ast.ParentMap, node: Ast.Node
         cur = p;
     }
     return false;
+}
+
+fn externOwnerMatchesPlgRow(orow: root.ExternOwnerRow, plg_row: root.Row) bool {
+    for (plg_row.owners) |owner| {
+        if (!sitePathMatches(orow.path, owner.path)) continue;
+        if (owner.decl) |odecl| {
+            if (orow.decl.len == 0 or !declMatches(orow.decl, odecl)) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn isDirectCallCallee(
+    tree: *const Ast,
+    pm: *const ast.ParentMap,
+    node: Ast.Node.Index,
+    allow_deref: bool,
+) bool {
+    const step = parentStripping(tree, pm, node, true) orelse return false;
+    var cbuf: [1]Ast.Node.Index = undefined;
+    if (tree.fullCall(&cbuf, step.parent)) |fc| {
+        return fc.ast.fn_expr == step.child;
+    }
+    if (allow_deref and tree.nodeTag(step.parent) == .deref) {
+        const deref_step = parentStripping(tree, pm, step.parent, true) orelse return false;
+        if (tree.fullCall(&cbuf, deref_step.parent)) |fc| {
+            return fc.ast.fn_expr == deref_step.child;
+        }
+    }
+    return false;
+}
+
+fn isFieldAccessLhs(
+    tree: *const Ast,
+    pm: *const ast.ParentMap,
+    node: Ast.Node.Index,
+) bool {
+    const step = parentStripping(tree, pm, node, true) orelse return false;
+    return tree.nodeTag(step.parent) == .field_access and
+        tree.nodeData(step.parent).node_and_token[0] == step.child;
 }
 
 const VtableFsAccess = struct {

@@ -16,6 +16,7 @@ const math_mode = @import("src/backend/math_mode.zig");
 pub const DepRootOverride = build_graph_audit.DepRootOverride;
 pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
 pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
+const attn_units = @import("packages/groups/attn/units.zig");
 const fusion_units = @import("packages/groups/fusion/units.zig");
 const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
 const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
@@ -26,6 +27,7 @@ const KernelGroupUnits = struct {
 };
 
 const KERNEL_GROUPS = [_]KernelGroupUnits{
+    .{ .name = "attn", .units = &attn_units.KERNEL_UNITS },
     .{ .name = "fusion", .units = &fusion_units.KERNEL_UNITS },
     .{ .name = "nax_int8", .units = &nax_int8_units.KERNEL_UNITS },
     .{ .name = "nax_bf16", .units = &nax_bf16_units.KERNEL_UNITS },
@@ -1190,6 +1192,45 @@ fn addOpContractNegChecks(
             ,
         },
         .{
+            .name = "deleted_set_pipeline",
+            .with_core = true,
+            .expected = "no field or member function named 'setPipeline' in 'encoder.Encoder'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\fn runBad(enc: *qs.Encoder, pso: qs.Pipeline) void {
+            \\    enc.setPipeline(pso);
+            \\}
+            \\comptime { _ = &runBad; }
+            \\
+            ,
+        },
+        .{
+            .name = "deleted_dispatch_threadgroups",
+            .with_core = true,
+            .expected = "no field or member function named 'dispatchThreadgroups' in 'encoder.Encoder'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\fn runBad(enc: *qs.Encoder) qs.Error!void {
+            \\    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+            \\}
+            \\comptime { _ = &runBad; }
+            \\
+            ,
+        },
+        .{
+            .name = "deleted_dispatch_threads",
+            .with_core = true,
+            .expected = "no field or member function named 'dispatchThreads' in 'encoder.Encoder'",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\fn runBad(enc: *qs.Encoder) qs.Error!void {
+            \\    try enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+            \\}
+            \\comptime { _ = &runBad; }
+            \\
+            ,
+        },
+        .{
             .name = "positive_control_registry_kernel_api",
             .with_core = true,
             .expected = null,
@@ -1253,6 +1294,145 @@ fn addOpContractNegChecks(
         }
         const obj = b.addObject(.{
             .name = b.fmt("op-contract-neg-{s}", .{tc.name}),
+            .root_module = mod,
+        });
+        if (tc.expected) |needle| {
+            obj.expect_errors = .{ .contains = needle };
+        }
+        step.dependOn(&obj.step);
+    }
+
+    return step;
+}
+
+/// Native Zig compile-failure & positive-control checks for `packages/quickweights`:
+/// proves axis-order mixups, norm-convention mixups, and invalid `WeightSpec`/`TypedTensor`
+/// declarations fail at `zig build` time instead of silently producing wrong logits (#1365).
+fn addQuickweightsNegChecks(
+    b: *std.Build,
+    qw_host_mod: *std.Build.Module,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step {
+    const step = b.step("quickweights-neg-check", "Run quickweights comptime layout/WeightSpec compile-fail checks");
+    const wf = b.addWriteFiles();
+
+    const NegCase = struct {
+        name: []const u8,
+        expected: ?[]const u8,
+        src: []const u8,
+    };
+
+    const cases = [_]NegCase{
+        .{
+            .name = "mixup_gdn_state_dvdk_vs_dkdv",
+            .expected = "expected type 'root.TypedTensor(.{ .axes = &.{ ... }[0..(...)], .dtype = .float32, .norm = .none })', found 'root.TypedTensor(.{ .axes = &.{ ... }[0..(...)], .dtype = .float32, .norm = .none })'",
+            .src =
+            \\const qw = @import("quickweights");
+            \\fn takeDkDv(_: qw.GdnStateDkDv) void {}
+            \\pub fn bad(s: qw.GdnStateDvDk) void {
+            \\    takeDkDv(s);
+            \\}
+            \\comptime { _ = &bad; }
+            \\
+            ,
+        },
+        .{
+            .name = "mixup_weight_nk_vs_kn",
+            .expected = "expected type 'root.TypedTensor(.{ .axes = &.{ ... }[0..(...)], .dtype = .bfloat16, .norm = .none })', found 'root.TypedTensor(.{ .axes = &.{ ... }[0..(...)], .dtype = .bfloat16, .norm = .none })'",
+            .src =
+            \\const qw = @import("quickweights");
+            \\fn takeKN(_: qw.WeightKN) void {}
+            \\pub fn bad(w: qw.WeightNK) void {
+            \\    takeKN(w);
+            \\}
+            \\comptime { _ = &bad; }
+            \\
+            ,
+        },
+        .{
+            .name = "mixup_norm_plain_vs_delta",
+            .expected = "expected type 'root.TypedTensor(.{ .axes = &.{ ... }[0..(...)], .dtype = .bfloat16, .norm = .delta_plus_one })', found 'root.TypedTensor(.{ .axes = &.{ ... }[0..(...)], .dtype = .bfloat16, .norm = .plain })'",
+            .src =
+            \\const qw = @import("quickweights");
+            \\fn takeDelta(_: qw.NormVecDelta) void {}
+            \\pub fn bad(n: qw.NormVecPlain) void {
+            \\    takeDelta(n);
+            \\}
+            \\comptime { _ = &bad; }
+            \\
+            ,
+        },
+        .{
+            .name = "bad_weightspec_rank_mismatch",
+            .expected = "WeightSpec rank mismatch between disk_axes and target.axes",
+            .src =
+            \\const qw = @import("quickweights");
+            \\const bad_spec: qw.WeightSpec = .{
+            \\    .key_suffix = "bad",
+            \\    .disk_axes = &.{ .out, .in },
+            \\    .target = qw.MoeScalesEbn.layout,
+            \\};
+            \\comptime { _ = bad_spec.transformKind(); }
+            \\
+            ,
+        },
+        .{
+            .name = "bad_weightspec_unsupported_perm",
+            .expected = "WeightSpec unsupported axis permutation",
+            .src =
+            \\const qw = @import("quickweights");
+            \\const bad_spec: qw.WeightSpec = .{
+            \\    .key_suffix = "bad",
+            \\    .disk_axes = &.{ .e, .out, .k_blocks },
+            \\    .target = .{ .axes = &.{ .k_blocks, .e, .out }, .dtype = .float32 },
+            \\};
+            \\comptime { _ = bad_spec.transformKind(); }
+            \\
+            ,
+        },
+        .{
+            .name = "bad_typed_tensor_zero_axes",
+            .expected = "TypedTensor requires 1..MAX_DIMS axes",
+            .src =
+            \\const qw = @import("quickweights");
+            \\const Bad = qw.TypedTensor(.{ .axes = &.{}, .dtype = .float32 });
+            \\comptime { _ = Bad; }
+            \\
+            ,
+        },
+        .{
+            .name = "positive_control",
+            .expected = null,
+            .src =
+            \\const qw = @import("quickweights");
+            \\fn takeKN(_: qw.WeightKN) void {}
+            \\pub fn ok(w: qw.WeightKN) void {
+            \\    takeKN(w);
+            \\}
+            \\const good_spec: qw.WeightSpec = .{
+            \\    .key_suffix = "proj",
+            \\    .disk_axes = &.{ .out, .in },
+            \\    .target = qw.WeightKN.layout,
+            \\};
+            \\comptime {
+            \\    _ = &ok;
+            \\    if (good_spec.transformKind() != .transpose_2d) @compileError("bad transform");
+            \\}
+            \\
+            ,
+        },
+    };
+
+    for (cases) |tc| {
+        const src_file = wf.add(b.fmt("{s}.zig", .{tc.name}), tc.src);
+        const mod = b.createModule(.{
+            .root_source_file = src_file,
+            .target = b.graph.host,
+            .optimize = optimize,
+        });
+        mod.addImport("quickweights", qw_host_mod);
+        const obj = b.addObject(.{
+            .name = b.fmt("quickweights-neg-{s}", .{tc.name}),
             .root_module = mod,
         });
         if (tc.expected) |needle| {
@@ -1896,6 +2076,24 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
     });
+    const qw_mod = b.addModule("quickweights", .{
+        .root_source_file = b.path("packages/quickweights/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = core.root },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
+    });
+    const qw_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickweights/src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = core_host.root },
+            .{ .name = "quickformats", .module = core_host.quickformats },
+        },
+    });
     const quicktok_mlx_serve_dir = b.option(
         []const u8,
         "quicktok-mlx-serve-dir",
@@ -2086,6 +2284,25 @@ pub fn build(b: *std.Build) void {
     op_contract_step.dependOn(&run_op_contract.step);
     op_contract_step.dependOn(op_contract_neg_step);
 
+    const qw_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickweights/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickweights", .module = qw_mod },
+            .{ .name = "quicksilver", .module = core.root },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
+    });
+    const qw_tests = addQsTest(b, "quickweights-test", qw_test_mod, filters);
+    const run_qw = b.addRunArtifact(qw_tests);
+    test_step.dependOn(&run_qw.step);
+    const qw_neg_step = addQuickweightsNegChecks(b, qw_host_mod, optimize);
+    test_step.dependOn(qw_neg_step);
+    const qw_step = b.step("quickweights-test", "Run quickweights typed layout, SafeTensors transform, BufferPlan, and compile-fail tests");
+    qw_step.dependOn(&run_qw.step);
+    qw_step.dependOn(qw_neg_step);
+
     const objc_no_env_step = b.step("objc-no-env-neg-check", "Verify Objective-C poison header refuses direct env reads under shared OBJC_FLAGS");
     if (b.graph.host.result.os.tag == .macos) {
         const objc_no_env_exe = b.addExecutable(.{
@@ -2204,6 +2421,8 @@ pub fn build(b: *std.Build) void {
     qs_test_step.dependOn(&run_op_contract_unit.step);
     qs_test_step.dependOn(&run_op_contract.step);
     qs_test_step.dependOn(op_contract_neg_step);
+    qs_test_step.dependOn(&run_qw.step);
+    qs_test_step.dependOn(qw_neg_step);
     qs_test_step.dependOn(&run_slice_a.step);
     qs_test_step.dependOn(&run_residency_hold.step);
     qs_test_step.dependOn(zc_step);

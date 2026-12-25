@@ -25,8 +25,15 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const kg_nax = @import("quickgroup_nax");
 
-pub const SOURCE: []const u8 = @import("quickgroup_nax").MXFP_MSL;
+pub const SOURCE: []const u8 = kg_nax.MXFP_MSL;
+pub const mxfp_abi = kg_nax.mxfp_abi;
+pub const QsMxfpDtype = mxfp_abi.QsMxfpDtype;
+pub const QsMxfpQmvParams = mxfp_abi.QsMxfpQmvParams;
+pub const QsMxfpQmmNaxParams = mxfp_abi.QsMxfpQmmNaxParams;
+pub const QsMxfpGatherQmmParams = mxfp_abi.QsMxfpGatherQmmParams;
+pub const QsGemmNtWidenParams = mxfp_abi.QsGemmNtWidenParams;
 
 pub const Mode = enum {
     mxfp8,
@@ -55,11 +62,11 @@ pub const Mode = enum {
     }
 };
 
-pub fn dtypeCode(dt: DType) Error!u32 {
+pub fn dtypeCode(dt: DType) Error!QsMxfpDtype {
     return switch (dt) {
-        .float32 => 0,
-        .bfloat16 => 1,
-        .float16 => 2,
+        .float32 => .f32,
+        .bfloat16 => .bf16,
+        .float16 => .f16,
         else => Error.InvalidDType,
     };
 }
@@ -77,65 +84,6 @@ pub fn computeWeightK(mode: Mode, w_dtype: DType, last_dim: i32) Error!u32 {
     const k = std.math.mul(u32, last_u, mult) catch return Error.InvalidShape;
     if (k == 0 or k > std.math.maxInt(i32) or (k % mode.groupSize()) != 0) return Error.InvalidShape;
     return k;
-}
-
-pub const QsMxfpQmvParams = extern struct {
-    B: u32,
-    M: u32,
-    N: u32,
-    K: u32,
-    io_dtype: u32,
-    group_size: u32,
-    has_global_scale: u32 = 0,
-    _pad0: u32 = 0,
-    x_batch_stride: u32 = 0,
-    x_row_stride: u32 = 0,
-    _pad1: u32 = 0,
-    _pad2: u32 = 0,
-};
-
-pub const QsMxfpQmmNaxParams = extern struct {
-    B: u32,
-    M: u32,
-    N: u32,
-    K: u32,
-    swizzle_log: u32 = 0,
-    has_global_scale: u32 = 0,
-    x_batch_stride: u32 = 0,
-    x_row_stride: u32 = 0,
-};
-
-pub const QsMxfpGatherQmmParams = extern struct {
-    M_batch: u32,
-    R: u32,
-    N: u32,
-    K: u32,
-    E: u32,
-    lhs_batches: u32,
-    has_lhs_idx: u32,
-    has_rhs_idx: u32,
-    lhs_is_u32: u32,
-    rhs_is_u32: u32,
-    io_dtype: u32,
-    has_global_scale: u32 = 0,
-};
-
-pub const QsGemmNtWidenParams = extern struct {
-    M: u32,
-    N: u32,
-    K: u32,
-    kblk: u32 = 0,
-    a_dtype: u32,
-    b_dtype: u32,
-    swizzle_log: u32 = 0,
-    _pad0: u32 = 0,
-};
-
-comptime {
-    if (@sizeOf(QsMxfpQmvParams) != 48) @compileError("QsMxfpQmvParams ABI size mismatch");
-    if (@sizeOf(QsMxfpQmmNaxParams) != 32) @compileError("QsMxfpQmmNaxParams ABI size mismatch");
-    if (@sizeOf(QsMxfpGatherQmmParams) != 48) @compileError("QsMxfpGatherQmmParams ABI size mismatch");
-    if (@sizeOf(QsGemmNtWidenParams) != 32) @compileError("QsGemmNtWidenParams ABI size mismatch");
 }
 
 inline fn ceilDiv(a: u32, b: u32) u32 {
@@ -1137,7 +1085,7 @@ fn affineQmvRowInvWithCaller(
         .M = M,
         .N = N,
         .K = K,
-        .io_dtype = 1,
+        .io_dtype = .bf16,
         .group_size = group_size,
         .has_global_scale = 0,
     };

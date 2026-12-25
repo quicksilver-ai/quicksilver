@@ -134,6 +134,10 @@ const Call = struct {
     run: *const fn (*const anyopaque, []const mlx_array, []mlx_array) c_int,
     args: *const anyopaque,
     n_outputs: u16,
+    /// One per array that the call takes, in the order of its parameters: the array, or that none was given (`NO_ARRAY`,
+    /// `EMPTY_ARRAY`). The graph's `inputs` hold only those that were given. Whoever compares, runs or replays a call goes by
+    /// this list.
+    slots: []const ArrayId,
 };
 
 /// What a pointer argument points to.
@@ -202,9 +206,12 @@ fn Recorded(comptime impl: anytype) type {
             return s;
         }
 
-        /// A hash of what the call does apart from its arrays, for `is_equivalent`.
-        fn attributes(args: Args) u64 {
+        /// A hash of what the call does apart from its arrays, for `is_equivalent`. It holds which arrays were given: those
+        /// with a weight and no bias and with a bias and no weight have the same inputs.
+        fn attributes(self: *const Self, args: Args, slots: []const ArrayId) u64 {
             var hash = std.hash.Wyhash.init(@intFromPtr(&impl));
+            for (slots) |id| hash.update(&.{if (id == NO_ARRAY) 1 else if (id == EMPTY_ARRAY) 2 else 0});
+            hash.update(std.mem.sliceAsBytes(&self.vec_lens));
             inline for (types, 0..) |T, i| switch (T) {
                 ?[*]const c_int, [*]const c_int, ?[*]const i64 => {
                     const given: ?[*]const Pointee(T) = args[i];
@@ -375,8 +382,6 @@ pub const Trace = struct {
     /// One per array of the graph.
     values: std.ArrayListUnmanaged(Value) = .empty,
     constants: std.AutoHashMapUnmanaged(*ArrayBox, ArrayId) = .empty,
-    /// For calls with arguments that were not given: what each array parameter was.
-    holes: std.AutoHashMapUnmanaged(u32, []const ArrayId) = .empty,
     kernels: std.ArrayListUnmanaged(m.mlx_fast_metal_kernel) = .empty,
     configs: std.ArrayListUnmanaged(m.mlx_fast_metal_kernel_config) = .empty,
     n_args: u32 = 0,
@@ -385,6 +390,8 @@ pub const Trace = struct {
     shapeless: bool,
     /// The function still runs.
     open: bool = true,
+    /// Memory ran out while a call was recorded, so the lists may not agree. The trace takes no more calls and gives no plan.
+    broken: bool = false,
 
     const Value = struct {
         /// The array itself: a constant, or a result that was asked for while tracing.
@@ -456,6 +463,7 @@ pub const Trace = struct {
         if (box.tracedValue()) |tv| if (tv.trace == self) return tv.id;
         const found = try self.constants.getOrPut(self.graph.arena, box);
         if (found.found_existing) return found.value_ptr.*;
+        errdefer _ = self.constants.remove(box);
         const lm = box.toLogical().meta();
         const size: u8 = @intCast(lm.byteSize());
         const id = if (h.readyScalarBits(box)) |bits|
@@ -463,8 +471,8 @@ pub const Trace = struct {
         else
             try self.graph.leaf(dtypeCode(lm.dtype), size, lm.shapeSlice());
         found.value_ptr.* = id;
-        box.retain();
         try self.addValue(id, .{ .box = box });
+        box.retain();
         return id;
     }
 
@@ -512,7 +520,11 @@ pub const Trace = struct {
 
     /// Records one operation.
     pub fn call(self: *Trace, comptime impl: anytype, args: std.meta.ArgsTuple(@TypeOf(impl)), node: Node) c_int {
-        return self.tryCall(impl, args, node) catch |err| m.failOpErr("mlx_compile", err, &.{});
+        if (self.broken) return m.failOpErr("mlx_compile", error.OutOfMemory, &.{});
+        return self.tryCall(impl, args, node) catch |err| {
+            if (err == error.OutOfMemory) self.broken = true;
+            return m.failOpErr("mlx_compile", err, &.{});
+        };
     }
 
     fn tryCall(self: *Trace, comptime impl: anytype, args: std.meta.ArgsTuple(@TypeOf(impl)), node: Node) !c_int {
@@ -554,17 +566,19 @@ pub const Trace = struct {
         const out_ids = try self.graph.call(.{
             .primitive = node.primitive,
             .name = node.name,
-            .params = if (node.primitive.hasEquivalence()) R.attributes(args) else null,
+            .params = if (node.primitive.hasEquivalence()) saved.attributes(args, ids.items) else null,
             .stream = @intFromBool(R.onCpu(args)),
         }, inputs.items, made);
-        try self.calls.append(a, .{ .run = R.run, .args = saved, .n_outputs = @intCast(made.len) });
+        try self.calls.append(a, .{ .run = R.run, .args = saved, .n_outputs = @intCast(made.len), .slots = ids.items });
         std.debug.assert(self.calls.items.len == self.graph.ops.items.len);
-        if (ids.items.len != inputs.items.len) try self.holes.put(a, @intCast(self.calls.items.len - 1), ids.items);
 
         const boxes = try a.alloc(mlx_array, out_ids.len);
+        var n_boxes: usize = 0;
+        errdefer for (boxes[0..n_boxes]) |b| h.boxOf(b).?.release();
         for (out_ids, results.items, boxes) |id, *r, *b| {
             try self.addValue(id, .{ .traced = traced });
             b.* = h.handleOf(try h.makeTracedBox(self, id, r.dims[0..r.ndim], r.dtype));
+            n_boxes += 1;
         }
         var next: usize = 0;
         inline for (args) |arg| switch (@TypeOf(arg)) {
@@ -637,9 +651,13 @@ pub const Trace = struct {
             in[n] = h.handleOf(try self.evaluate(i));
             n += 1;
         }
-        const full = a.alloc(mlx_array, if (self.holes.get(arr.op.?)) |all| all.len else in.len) catch return ext.Error.OutOfMemory;
+        const full = a.alloc(mlx_array, c.slots.len) catch return ext.Error.OutOfMemory;
         defer a.free(full);
-        self.fillHoles(arr.op.?, in, full);
+        var next: usize = 0;
+        for (c.slots, full) |slot, *f| {
+            f.* = if (slot == NO_ARRAY) .{ .ctx = null } else if (slot == EMPTY_ARRAY) h.emptyArray() else in[next];
+            if (slot < EMPTY_ARRAY) next += 1;
+        }
         const outs = a.alloc(mlx_array, c.n_outputs) catch return ext.Error.OutOfMemory;
         defer a.free(outs);
         @memset(outs, .{ .ctx = null });
@@ -660,13 +678,22 @@ pub const Trace = struct {
         return b;
     }
 
-    fn fillHoles(self: *const Trace, op: u32, given: []const mlx_array, full: []mlx_array) void {
-        const all = self.holes.get(op) orelse return @memcpy(full, given);
-        var n: usize = 0;
-        for (all, full) |id, *f| {
-            if (id == NO_ARRAY) f.* = .{ .ctx = null } else if (id == EMPTY_ARRAY) f.* = h.emptyArray() else {
-                f.* = given[n];
-                n += 1;
+    /// Refuses a function whose results read an array it was called with, or one made from it, by another way than its
+    /// arguments. It looks at the graph as traced, like MLX's `compile_dfs`: later passes merge equal constants.
+    fn refuseUncaptured(self: *const Trace) !void {
+        const a = self.graph.arena;
+        const seen = try a.alloc(bool, self.graph.arrays.items.len);
+        @memset(seen, false);
+        var todo: std.ArrayListUnmanaged(ArrayId) = .empty;
+        try todo.appendSlice(a, self.graph.outputs.items);
+        while (todo.pop()) |id| {
+            if (seen[id]) continue;
+            seen[id] = true;
+            const arr = self.graph.arrays.items[id];
+            if (arr.op != null) {
+                try todo.appendSlice(a, arr.inputs);
+            } else if (self.values.items[id].box) |box| {
+                for (self.arguments.items) |arg| if (box == arg or h.dependsOn(box, arg)) return error.UncapturedInput;
             }
         }
     }
@@ -887,6 +914,8 @@ fn runOnePath(g: *const GroupStep, s: *const Step, slots: []mlx_array, in: []con
 /// Turns the plan of a trace into steps on slots. Slots are the arguments, then the constants, then the results.
 const Builder = struct {
     t: *Trace,
+    /// The copy of the trace's graph that the plan has changed. Its operations are those of the trace, and more after them.
+    g: *const groups.Graph,
     a: std.mem.Allocator,
     p: groups.Plan,
     slot_of: std.AutoHashMapUnmanaged(ArrayId, Slot) = .empty,
@@ -896,7 +925,6 @@ const Builder = struct {
     fn given(self: *Builder, id: ArrayId) !void {
         if (self.slot_of.contains(id)) return;
         const box = self.t.values.items[id].box orelse return error.UncapturedInput;
-        for (self.t.arguments.items) |arg| if (box == arg or h.dependsOn(box, arg)) return error.UncapturedInput;
         try self.slot_of.put(self.a, id, self.n_slots);
         self.n_slots += 1;
         try self.constants.append(self.a, h.handleOf(box));
@@ -920,21 +948,18 @@ const Builder = struct {
     /// One recorded call. `inputs` are the slots of the arrays that were given.
     fn callStep(self: *Builder, op: u32, inputs: []const Slot, outputs: []const Slot) !Step {
         const c = self.t.calls.items[op];
-        var in = inputs;
-        if (self.t.holes.get(op)) |all| {
-            const full = try self.a.alloc(Slot, all.len);
-            var n: usize = 0;
-            for (all, full) |id, *f| {
-                f.* = if (id == NO_ARRAY) ABSENT else if (id == EMPTY_ARRAY) EMPTY else inputs[n];
-                if (id < EMPTY_ARRAY) n += 1;
-            }
-            in = full;
+        const in = try self.a.alloc(Slot, c.slots.len);
+        var n: usize = 0;
+        for (c.slots, in) |id, *s| {
+            s.* = if (id == NO_ARRAY) ABSENT else if (id == EMPTY_ARRAY) EMPTY else inputs[n];
+            if (id < EMPTY_ARRAY) n += 1;
         }
+        std.debug.assert(n == inputs.len);
         return .{
             .what = .{ .call = .{ .run = c.run, .args = c.args } },
             .inputs = in,
             .outputs = outputs,
-            .can_write = self.t.graph.ops.items[op].primitive == .SliceUpdate,
+            .can_write = self.g.ops.items[op].primitive == .SliceUpdate,
         };
     }
 
@@ -997,7 +1022,7 @@ const Builder = struct {
     }
 
     fn kindOf(self: *const Builder, id: ArrayId) groups.Kind {
-        return self.t.graph.ops.items[self.p.arrays[id].op.?].primitive.kind();
+        return self.g.ops.items[self.p.arrays[id].op.?].primitive.kind();
     }
 
     fn generated(self: *Builder, g: groups.Group) !?*compile_kernel.Kernel {
@@ -1012,7 +1037,7 @@ const Builder = struct {
         const ops = try self.a.alloc(compile_kernel.Op, g.tape.len);
         for (g.tape, ops) |id, *op| {
             const arr = arrays[id];
-            const made = self.t.graph.ops.items[arr.op.?];
+            const made = self.g.ops.items[arr.op.?];
             const dt = dtypeFrom(arr.dtype);
             if (!compile_kernel.Kernel.supports(dt) or made.stream != 0) return null;
             const cast = made.primitive == .Broadcast or made.primitive == .AsType;
@@ -1048,8 +1073,8 @@ const Builder = struct {
         for (g.tape) |id| {
             const arr = arrays[id];
             // The kernels of the table run on the GPU.
-            if (self.t.graph.ops.items[arr.op.?].stream != 0) return .none;
-            const p = self.t.graph.ops.items[arr.op.?].primitive;
+            if (self.g.ops.items[arr.op.?].stream != 0) return .none;
+            const p = self.g.ops.items[arr.op.?].primitive;
             if (p == .Broadcast) continue;
             const op: compile_fuse.TapeOp = switch (p) {
                 .Sigmoid => .sigmoid,
@@ -1260,8 +1285,11 @@ const Builder = struct {
 
 fn build(t: *Trace, args: []const mlx_array, default_stream: ?*anyopaque) !*Program {
     const a = t.graph.arena;
-    var b: Builder = .{ .t = t, .a = a, .p = try groups.plan(&t.graph) };
-    for (t.graph.inputs.items) |id| try b.slot_of.put(a, id, try b.result(id));
+    try t.refuseUncaptured();
+    // The trace keeps its own graph: the caller can still ask for the value of an array that the function put aside.
+    var graph = try t.graph.clone();
+    var b: Builder = .{ .t = t, .g = &graph, .a = a, .p = try groups.plan(&graph) };
+    for (graph.inputs.items) |id| try b.slot_of.put(a, id, try b.result(id));
     for (b.p.steps) |s| switch (s) {
         .array => |id| if (b.p.arrays[id].op == null and !b.slot_of.contains(id)) try b.given(id),
         .group => {},
@@ -1306,7 +1334,7 @@ fn build(t: *Trace, args: []const mlx_array, default_stream: ?*anyopaque) !*Prog
     }
     const no_shape: ?[]const u8 = if (!t.shapeless) null else for (b.p.steps) |s| {
         if (s != .array) continue;
-        const op = t.graph.ops.items[b.p.arrays[s.array].op orelse continue];
+        const op = graph.ops.items[b.p.arrays[s.array].op orelse continue];
         if (!op.primitive.hasShapeRule()) break if (op.primitive == .CustomTransforms) "CustomKernel" else @tagName(op.primitive);
     } else null;
     const p = try a.create(Program);
@@ -1337,7 +1365,7 @@ pub const Cache = struct {
 /// Runs a compiled function: the plan for these inputs, or a trace that makes one. `f` calls the function itself.
 pub fn apply(cache: *Cache, shapeless: bool, res: *mlx_vector_array, input: mlx_vector_array, f: anytype) c_int {
     const args = h.vectorItems(input);
-    for (args) |a| if (h.boxOf(a) == null) return m.failErr("expected a non-empty mlx_array");
+    for (args) |a| if (!h.isArray(a)) return m.failErr("expected a non-empty mlx_array");
     if (cache.find(args)) |p| return p.run(args, res);
     var rc: c_int = 0;
     const p = traceFunction(cache, shapeless, args, f, &rc) catch |err| return switch (err) {
@@ -1376,6 +1404,7 @@ fn traceFunction(cache: *Cache, shapeless: bool, args: []const mlx_array, f: any
         }
         rc.* = f.call(&out, .{ .ctx = @ptrCast(&in) });
         if (rc.* != 0) return error.FunctionFailed;
+        if (t.broken) return error.OutOfMemory;
     }
     for (h.vectorItems(out)) |o| {
         const id = try t.idOf(o);

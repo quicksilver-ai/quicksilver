@@ -23,16 +23,6 @@ struct Hint4lG16TgpWeightLoader {
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
     QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 32u;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 byte_idx = ctx.k_idx >> 1u;
-        const qs_u8 packed = ctx.qs__op_w_packed[byte_idx];
-        const qs_u32 nib = ((ctx.k_idx & 1u) != 0u) ? ((qs_u32)packed >> 4u) : ((qs_u32)packed & 0xFu);
-        const qs_u64 m64 = ctx.qs__op_mscales[ctx.col_idx];
-        const qs_u32 m4 = (qs_u32)((m64 >> (((ctx.k_idx >> 4u) & 15u) << 2u)) & 0xFull);
-        return qs_hint4_lut_g16[(m4 << 4u) | nib];
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BN, qs_u32 BK, qs_u32 BK_PAD, qs_u32 NT, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void stage_tgp(
@@ -151,16 +141,6 @@ struct Hint4mG32TgpWeightLoader {
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
     QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 32u;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 byte_idx = ctx.k_idx >> 1u;
-        const qs_u8 packed = ctx.qs__op_w_packed[byte_idx];
-        const qs_u32 nib = ((ctx.k_idx & 1u) != 0u) ? ((qs_u32)packed >> 4u) : ((qs_u32)packed & 0xFu);
-        const qs_u32 m32 = ctx.qs__op_mscales[ctx.col_idx];
-        const qs_u32 m4 = (m32 >> (((ctx.k_idx >> 5u) & 7u) << 2u)) & 0xFu;
-        return qs_hint4_lut_g32[(m4 << 4u) | nib];
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BN, qs_u32 BK, qs_u32 BK_PAD, qs_u32 NT, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void stage_tgp(
@@ -278,11 +258,6 @@ struct Hint8PackedTgpWeightLoader {
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
     QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 32u;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_w_packed[ctx.col_idx + ctx.k_idx];
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BN, qs_u32 BK, qs_u32 BK_PAD, qs_u32 NT, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void stage_tgp(
@@ -358,11 +333,6 @@ struct Hint8PackedTgpWeightLoader {
 struct Hint8InlineScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool uses_smem = true;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
-        return qs_fma(c_val, ctx.qs__op_x_s[ctx.row_idx], 0.0f);
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
@@ -475,11 +445,6 @@ struct Hint8InlineScaleFold {
 struct Hint8GemvScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool uses_smem = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT)) {
-        return c_val;
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE float fold_gemv(float acc, float d, float ws) {

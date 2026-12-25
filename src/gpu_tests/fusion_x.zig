@@ -107,18 +107,18 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensor(s_op.tensor, 0);
         try enc.setTensorReadOnly(x_op.tensor, 1);
         try enc.setTensor(o_op.tensor, 2);
         try enc.setValue(g.X1Fwht256QuantI8Params, &p, 3);
-        try enc.dispatchThreadgroups(.{ @intCast(n_blocks), 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(n_blocks), 1, 1 }, .{ 32, 1, 1 });
 
         try enc.setTensor(s_nan_op.tensor, 0);
         try enc.setTensorReadOnly(x_nan_op.tensor, 1);
         try enc.setTensor(o_nan_op.tensor, 2);
         try enc.setValue(g.X1Fwht256QuantI8Params, &p_nan, 3);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -174,12 +174,12 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         const p: g.X2RowPrepassRmsNormParams = .{ .num_rows = @intCast(rows), .row_len = @intCast(row_len), .rms_eps = eps };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(x_op.tensor, 0);
         try enc.setTensorReadOnly(w_op.tensor, 1);
         try enc.setTensor(o_op.tensor, 2);
         try enc.setValue(g.X2RowPrepassRmsNormParams, &p, 3);
-        try enc.dispatchThreadgroups(.{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -245,12 +245,12 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(x_op.tensor, 0);
         try enc.setTensor(o1_op.tensor, 1);
         try enc.setTensor(o2_op.tensor, 2);
         try enc.setValue(g.X3TeeStoreParams, &p, 3);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 64, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -304,13 +304,13 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc.setTensorReadOnly(x_op.tensor, 0);
             try enc.setTensor(o_sc.tensor, 1);
             try enc.setTensor(o_p1.tensor, 2);
             try enc.setTensor(o_p2.tensor, 3);
             try enc.setValue(g.X3HorizontalSiblingParams, &p, 4);
-            try enc.dispatchThreadgroups(.{ grid_x, 1, 1 }, .{ 64, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ grid_x, 1, 1 }, .{ 64, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -375,13 +375,13 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(src_op.tensor, 0);
         try enc.setTensorReadOnly(gidx_op.tensor, 1);
         try enc.setTensorReadOnly(sidx_op.tensor, 2);
         try enc.setTensor(dst_op.tensor, 3);
         try enc.setValue(g.X4IndexedGatherScatterParams, &p, 4);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 64, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -424,12 +424,12 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(gin_op.tensor, 0);
         try enc.setTensorReadOnly(gw_op.tensor, 1);
         try enc.setTensor(out_op.tensor, 2);
         try enc.setValue(g.X5GroupedCombineParams, &p, 3);
-        try enc.dispatchThreadgroups(.{ @intCast((total_out + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast((total_out + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
         try qs.ext.llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc, gin_op.tensor, gw_op.tensor, prod_op.tensor);
         enc.end();
         _ = try cb.commitAndWait();
@@ -466,12 +466,12 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
             });
             var cb_e = try ctx.beginCommandBuffer(true);
             var enc_e = try cb_e.beginCompute();
-            enc_e.setPipeline(pso);
+            try enc_e.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc_e.setTensorReadOnly(gin_op.tensor, 0);
             try enc_e.setTensorReadOnly(gw_op.tensor, 1);
             try enc_e.setTensor(empty_out.tensor, 2);
             try enc_e.setValue(g.X5GroupedCombineParams, &empty_p, 3);
-            try enc_e.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+            try enc_e.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 256, 1, 1 });
             enc_e.end();
             _ = try cb_e.commitAndWait();
             try empty_out.expectEqual(u16, sent_buf);
@@ -515,11 +515,11 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const p: g.X8RouteHistogramParams = .{ .total_elems = @intCast(n_routes), .num_experts = @intCast(n_experts) };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(routes_op.tensor, 0);
         try enc.setTensor(counts_op.tensor, 1);
         try enc.setValue(g.X8RouteHistogramParams, &p, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 256, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -594,7 +594,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(x_op.tensor, 0);
         try enc.setTensorReadOnly(idx_op.tensor, 1);
         try enc.setTensor(acc_op.tensor, 2);
@@ -602,7 +602,7 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         try enc.setTensor(ovf_op.tensor, 4);
         try enc.setTensor(row_ovf_op.tensor, 5);
         try enc.setValue(g.X9FixedPointScatterParams, &p, 6);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -701,18 +701,18 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const p_nan: g.X11TreeWindowMaskParams = .{ .num_rows = @intCast(rows_nan), .row_width = @intCast(width) };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(x_fin.tensor, 0);
         try enc.setTensorReadOnly(m_fin.tensor, 1);
         try enc.setTensor(o_fin.tensor, 2);
         try enc.setValue(g.X11TreeWindowMaskParams, &p_fin, 3);
-        try enc.dispatchThreadgroups(.{ @intCast(rows_fin), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(rows_fin), 1, 1 }, .{ 256, 1, 1 });
 
         try enc.setTensorReadOnly(x_nan.tensor, 0);
         try enc.setTensorReadOnly(m_nan.tensor, 1);
         try enc.setTensor(o_nan.tensor, 2);
         try enc.setValue(g.X11TreeWindowMaskParams, &p_nan, 3);
-        try enc.dispatchThreadgroups(.{ @intCast(rows_nan), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(rows_nan), 1, 1 }, .{ 256, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -789,13 +789,13 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const p: g.X12CausalConvStencilParams = .{ .total_elems = @intCast(ch) };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(x_op.tensor, 0);
         try enc.setTensorReadOnly(w_op.tensor, 1);
         try enc.setTensor(st_op.tensor, 2);
         try enc.setTensor(o_op.tensor, 3);
         try enc.setValue(g.X12CausalConvStencilParams, &p, 4);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -840,12 +840,12 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const p: g.X13DualStreamLoaderParams = .{ .total_elems = @intCast(n), .alpha = 0.75, .beta = 0.25 };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(a_op.tensor, 0);
         try enc.setTensorReadOnly(b_op.tensor, 1);
         try enc.setTensor(o_op.tensor, 2);
         try enc.setValue(g.X13DualStreamLoaderParams, &p, 3);
-        try enc.dispatchThreadgroups(.{ @intCast((n + 31) / 32), 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast((n + 31) / 32), 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -912,11 +912,11 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const p: g.X14RowArgmaxParams = .{ .num_rows = @intCast(rows), .row_width = @intCast(width) };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(logits_op.tensor, 0);
         try enc.setTensor(ids_op.tensor, 1);
         try enc.setValue(g.X14RowArgmaxParams, &p, 2);
-        try enc.dispatchThreadgroups(.{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 });
         try qs.ext.llm.greedyArgmax(
             ctx.dev,
             &ctx.pipelines,
@@ -1012,18 +1012,18 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const p_cap: g.X15BoundedTopKParams = .{ .num_rows = @intCast(cap_rows), .row_width = @intCast(cap_width), .max_k = @intCast(cap_max_k) };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(scores_op.tensor, 0);
         try enc.setTensorReadOnly(bounds_op.tensor, 1);
         try enc.setTensor(ids_op.tensor, 2);
         try enc.setValue(g.X15BoundedTopKParams, &p, 3);
-        try enc.dispatchThreadgroups(.{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 });
 
         try enc.setTensorReadOnly(sc_cap_op.tensor, 0);
         try enc.setTensorReadOnly(bnd_cap_op.tensor, 1);
         try enc.setTensor(ids_cap_op.tensor, 2);
         try enc.setValue(g.X15BoundedTopKParams, &p_cap, 3);
-        try enc.dispatchThreadgroups(.{ @intCast(cap_rows), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(cap_rows), 1, 1 }, .{ 256, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1077,13 +1077,13 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(q_op.tensor, 0);
         try enc.setTensorReadOnly(s_op.tensor, 1);
         try enc.setTensorReadOnly(m_op.tensor, 2);
         try enc.setTensor(o_op.tensor, 3);
         try enc.setValue(g.X16Int8PerChannelParams, &p, 4);
-        try enc.dispatchThreadgroups(.{ @intCast((n + 31) / 32), 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast((n + 31) / 32), 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 

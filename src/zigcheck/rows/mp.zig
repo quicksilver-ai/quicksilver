@@ -11,8 +11,7 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "src/pool.zig" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "encodeOpImpl" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "encodeCustomOp" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "acquireOutput" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "NativeGraph.replayIntoOpenStream" },
         },
         .include_tests = false,
@@ -60,11 +59,10 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
     const mp1 = [_]zc.Row{mp1_row};
     const mp2 = [_]zc.Row{mp2_row};
 
-    // 1. MP-1: allowed inside the 3 timeline owners; refused in `allocOutputBox` / `mlx_empty`.
+    // 1. MP-1: allowed inside the timeline owners; refused in `allocOutputBox` / `mlx_empty`.
     {
         const ok_src =
-            \\fn encodeOpImpl() void { _ = pool.acquireForGpuTimeline(64); }
-            \\fn encodeCustomOp() void { _ = pool.acquireForGpuAvoidingTimeline(64, &.{}, &.{}); }
+            \\fn acquireOutput() void { _ = pool.acquireForGpuTimeline(64); }
             \\const NativeGraph = struct {
             \\    pub fn replayIntoOpenStream() void { _ = pool.acquireForGpuAvoidingTimeline(64, &.{}, &.{}); }
             \\};
@@ -81,7 +79,7 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
     }
     {
         const bad_src =
-            \\fn encodeOpImpl() void {}
+            \\fn acquireOutput() void {}
             \\fn encodeCustomOp() void {}
             \\const NativeGraph = struct { pub fn replayIntoOpenStream() void {} };
             \\fn allocOutputBox() void { _ = pool.acquireForGpuTimeline(64); }

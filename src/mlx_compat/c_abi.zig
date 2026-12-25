@@ -424,6 +424,28 @@ fn implGetEnableTf32() AbiError!c_int {
     return if (enabled) 1 else 0;
 }
 
+fn implSetEnableInt8Qmm(enable: c_int) AbiError!c_int {
+    switch (enable) {
+        -1 => mlx.setEnableInt8QmmOverride(null),
+        0 => mlx.setEnableInt8QmmOverride(false),
+        1 => mlx.setEnableInt8QmmOverride(true),
+        else => {
+            Err.setFmt("qs_mlx_set_enable_int8_qmm: invalid value {d} (expected -1, 0, or 1)", .{enable});
+            return error.InvalidArg;
+        },
+    }
+    return 0;
+}
+
+fn implGetEnableInt8Qmm() AbiError!c_int {
+    const enabled = mlx.effectiveEnableInt8Qmm() catch {
+        const msg = qs.config.lastEnvError();
+        if (msg.len > 0) Err.set(msg) else Err.set("qs_mlx_get_enable_int8_qmm: InvalidEnvValue");
+        return error.Failed;
+    };
+    return if (enabled) 1 else 0;
+}
+
 fn implKvAllocStats(out: ?*mlx.KvAllocStats) AbiError!c_int {
     const p = out orelse {
         Err.set("qs_mlx_kv_alloc_stats: null out");
@@ -711,6 +733,14 @@ pub export fn qs_mlx_get_enable_tf32() callconv(.c) c_int {
     return Err.callOrDefault(c_int, "qs_mlx_get_enable_tf32", -1, implGetEnableTf32, .{});
 }
 
+pub export fn qs_mlx_set_enable_int8_qmm(enable: c_int) callconv(.c) c_int {
+    return Err.callStatus("qs_mlx_set_enable_int8_qmm", mapStatus, implSetEnableInt8Qmm, .{enable});
+}
+
+pub export fn qs_mlx_get_enable_int8_qmm() callconv(.c) c_int {
+    return Err.callOrDefault(c_int, "qs_mlx_get_enable_int8_qmm", -1, implGetEnableInt8Qmm, .{});
+}
+
 pub export fn qs_mlx_array_writable_data(out: ?*?*anyopaque, array_ctx: ?*anyopaque) callconv(.c) c_int {
     return Err.callStatus("qs_mlx_array_writable_data", mapStatus, implArrayWritableData, .{ out, array_ctx });
 }
@@ -784,6 +814,8 @@ pub const exported_symbols = [_][]const u8{
     "qs_mlx_fast_gated_delta_update_states",
     "qs_mlx_set_enable_tf32",
     "qs_mlx_get_enable_tf32",
+    "qs_mlx_set_enable_int8_qmm",
+    "qs_mlx_get_enable_int8_qmm",
     "qs_mlx_kv_alloc_stats",
     "qs_mlx_quantized_matmul_global_scale",
     "qs_mlx_array_writable_data",
@@ -808,6 +840,8 @@ pub const ext_header_symbols = [_][]const u8{
     "qs_mlx_fast_gated_delta_update_states",
     "qs_mlx_set_enable_tf32",
     "qs_mlx_get_enable_tf32",
+    "qs_mlx_set_enable_int8_qmm",
+    "qs_mlx_get_enable_int8_qmm",
     "qs_mlx_kv_alloc_stats",
     "qs_mlx_quantized_matmul_global_scale",
     "qs_mlx_array_writable_data",

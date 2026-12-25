@@ -379,12 +379,20 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
                         ;;
                     */*)
                         pkg_name="${rel_path%%/*}"
-                        hdr_base="${rel_path#*/}"
-                        if [ -z "$pkg_name" ] || [ -z "$hdr_base" ] || [[ "$hdr_base" == */* ]]; then
+                        hdr_rel="${rel_path#*/}"
+                        if [ -z "$pkg_name" ] || [ -z "$hdr_rel" ]; then
                             echo "ERROR: malformed multi-package header path '${rel_path}' at row ${line_no}" >&2
                             exit 1
                         fi
-                        full_hdr="${ROOT_DIR}/packages/groups/${pkg_name}/kernels/${hdr_base}"
+                        if [[ "$hdr_rel" == */* ]]; then
+                            hdr_sub="${hdr_rel%%/*}"
+                            hdr_base="${hdr_rel#*/}"
+                            if [ -z "$hdr_base" ] || [[ "$hdr_base" == */* ]] || { [ "$hdr_sub" != "shared" ] && [ "$hdr_sub" != "bf16" ] && [ "$hdr_sub" != "int8" ]; }; then
+                                echo "ERROR: malformed multi-package header path '${rel_path}' at row ${line_no}" >&2
+                                exit 1
+                            fi
+                        fi
+                        full_hdr="${ROOT_DIR}/packages/groups/${pkg_name}/kernels/${hdr_rel}"
                         ;;
                     *)
                         full_hdr="${FUSION_HDR_INC_DIR}/${rel_path}"
@@ -806,6 +814,76 @@ EOF
     "$metal_bin" -std="$mstd" -O2 "${METAL_MM_FLAGS[@]}" "$@" -c "$probe_file" -o "${TMP_DIR}/${tag}_${mm}_mm_probe.air"
 }
 
+# #636 Option A AIR gate: keep `qs_native_bf16` for storage and buffer types only; refuse
+# LLVM AIR `fadd`/`fsub`/`fmul`/`fdiv`/`frem`/`fneg` and fused `fma`/`fmuladd` calls on
+# scalar `bfloat` or vector `<N x bfloat>` in kernel-group `.qk.hpp` units, except the
+# explicit allowlist of intentional MLX-parity bf16 kernels.
+check_metal_no_raw_bf16_arith_air() {
+    local ll_file="$1"
+    local unit_name="$2"
+    local label="$3"
+    qs_run_python_block python3 - "$ll_file" "$unit_name" "$label" <<'PY'
+import re, sys
+
+ll_path, unit_name, label = sys.argv[1], sys.argv[2], sys.argv[3]
+ir = open(ll_path, "r", encoding="utf-8", errors="ignore").read()
+RAW_BF16_RE = re.compile(
+    r"(?:\b(?:fadd|fsub|fmul|fdiv|frem|fneg)\b|@(?:llvm|air)\.(?:fast_)?(?:fmuladd|fma)\.[A-Za-z0-9_$.]*)"
+    r"[^\n]*(?:\bbfloat\b|<\s*\d+\s*x\s*bfloat\s*>)"
+)
+ALLOW = {
+    # Intentional MLX-parity bf16 activation, residual-add, elementwise, and RMSNorm kernels.
+    "qs_llm_transcendental.qk.hpp": frozenset({
+        "qs_llm_fused_gate_up_bf16",
+        "qs_llm_rmsnorm_residual_bf16",
+        "_Z18qs_load_add_bf16x8PU9MTLdeviceKDF16bS0_jbRDv4_fS2_RDv4_j",
+    }),
+    "qs_ops_layout.qk.hpp": frozenset({
+        "qs_elemwise_bf16",
+        "qs_elemwise_bf16_v8",
+        "qs_elemwise_bcast_bf16",
+        "qs_elemwise_gate_mul_bf16",
+        "qs_elemwise_gate_mul_bf16_v8",
+        "qs_elemwise_bcast_gate_mul_bf16",
+        "qs_sigmoid_bf16",
+        "qs_sigmoid_mlx_bf16",
+    }),
+    "qs_ops_norm_reduce.qk.hpp": frozenset({
+        "qs_rms_norm_mlx_bf16",
+    }),
+}
+allowed = ALLOW.get(unit_name, frozenset())
+defs = list(re.finditer(r"define\b[^\n]*@([A-Za-z0-9_$.]+)\b.*?\n\}\n", ir, re.S))
+if not defs:
+    hits = [
+        l.strip() for l in ir.splitlines()
+        if not l.lstrip().startswith("declare ") and RAW_BF16_RE.search(l)
+    ]
+    if hits:
+        sys.exit(f"[kg-aot] FAIL #636 raw bfloat arithmetic in {label}: {hits[0]}")
+else:
+    errors = []
+    seen_allowed_hits = set()
+    for m in defs:
+        fn = m.group(1)
+        hits = [l.strip() for l in m.group(0).splitlines() if RAW_BF16_RE.search(l)]
+        if not hits:
+            continue
+        if fn in allowed:
+            seen_allowed_hits.add(fn)
+            continue
+        errors.append(f"@{fn}: {hits[0]}")
+
+    for fn in sorted(allowed - seen_allowed_hits):
+        errors.append(f"stale #636 allowlist entry @{fn} emitted 0 raw bfloat arithmetic ops")
+
+    if errors:
+        for e in errors:
+            print(f"[kg-aot] FAIL #636 raw bfloat arithmetic in {label} ({e})", file=sys.stderr)
+        sys.exit(1)
+PY
+}
+
 if [ "$MODE" = "metal" ]; then
     FETCH_PINNED="${ROOT_DIR}/scripts/ci/fetch-pinned.sh"
     VALIDATOR_BIN="${VALIDATOR_BIN:-${ROOT_DIR}/zig-out/bin/qs-kg-validate}"
@@ -862,15 +940,19 @@ if [ "$MODE" = "metal" ]; then
             test -s "$LIB_FILE"
             # Prove the declared math_mode actually reached the Metal compile for this unit.
             verify_metal_math_mode_probe "$METAL_BIN" "metal3.2" "$KMM" "$KTAG" -I"$INC_DIR" -I"$KDIR"
+            # #636 Option A AIR opcode gate: emit LLVM AIR and refuse raw scalar/vector bfloat
+            # arithmetic (`fadd`/`fsub`/`fmul`/`fdiv`/`frem`/`fneg` and `fma`/`fmuladd` on
+            # `bfloat` or `<N x bfloat>`) outside the explicit MLX-parity bf16 allowlist.
+            LL_FILE="${TMP_DIR}/${KTAG}_${KMM}.ll"
+            metal_mm_flags_for_mode "$KMM"
+            "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
+                -I"$INC_DIR" -I"$KDIR" -S -emit-llvm "$MSL_FILE" -o "$LL_FILE"
+            check_metal_no_raw_bf16_arith_air "$LL_FILE" "$(basename "$KSRC")" "${KTAG}:${KMM}"
             # #1190 bf16 NaN canonicalization AIR gate: fail deterministically on every Mac if any
             # MLX-order bf16 max/min kernel re-introduces runtime float->bfloat fptrunc on NaN
             # (which yields 0x7FFF on pre-native-BF16 Paravirtual GPUs instead of Stock MLX's 0x7FC0).
             case "$(basename "$KSRC")" in
                 qs_ops_norm_reduce.qk.hpp)
-                    LL_FILE="${TMP_DIR}/${KTAG}_${KMM}.ll"
-                    metal_mm_flags_for_mode "$KMM"
-                    "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
-                        -I"$INC_DIR" -I"$KDIR" -S -emit-llvm "$MSL_FILE" -o "$LL_FILE"
                     qs_run_python_block python3 - "$LL_FILE" "$(basename "$KSRC")" <<'PY'
 import re, sys
 ir = open(sys.argv[1], "r", encoding="utf-8").read()
@@ -1010,6 +1092,58 @@ PY
     cp "$BAD_CPP" "${TMP_DIR}/bad_bf16.metal"
     expect_compile_error "Metal opaque qs_bf16" "$BF16_ERR_RE" \
         "$METAL_BIN" -std=metal3.2 -I"$INC_DIR" -c "${TMP_DIR}/bad_bf16.metal" -o "${TMP_DIR}/bad.air"
+
+    # #636 negative fixtures: raw scalar `bfloat` and vector `<4 x bfloat>` arithmetic on
+    # `qs_native_bf16` compiles under Metal, so the AIR opcode gate MUST reject both.
+    BAD_NBF16_SCALAR="${TMP_DIR}/bad_native_bf16_scalar.metal"
+    cat > "$BAD_NBF16_SCALAR" <<'EOF'
+#include "qs_kernel.h"
+QS_KERNEL bad_native_bf16_scalar(
+    QS_BUF_IN(qs_native_bf16, a, 0),
+    QS_BUF_IN(qs_native_bf16, b, 1),
+    QS_BUF_OUT(qs_native_bf16, out, 2) QS_METAL_ATTRS) {
+    out[0] = a[0] + b[0];
+}
+EOF
+    BAD_NBF16_SCALAR_LL="${TMP_DIR}/bad_native_bf16_scalar.ll"
+    "$METAL_BIN" -std=metal3.2 -O2 -I"$INC_DIR" -S -emit-llvm "$BAD_NBF16_SCALAR" -o "$BAD_NBF16_SCALAR_LL"
+    expect_compile_error "Metal #636 scalar qs_native_bf16 fadd" "FAIL #636 raw bfloat arithmetic" \
+        check_metal_no_raw_bf16_arith_air "$BAD_NBF16_SCALAR_LL" "bad_native_bf16_scalar.qk.hpp" "bad_native_bf16_scalar"
+
+    BAD_NBF16_VEC="${TMP_DIR}/bad_native_bf16_vec.metal"
+    cat > "$BAD_NBF16_VEC" <<'EOF'
+#include "qs_kernel.h"
+QS_KERNEL bad_native_bf16_vec(
+    const device vec<qs_native_bf16, 4>* a [[buffer(0)]],
+    const device vec<qs_native_bf16, 4>* b [[buffer(1)]],
+    device vec<qs_native_bf16, 4>* out [[buffer(2)]] QS_METAL_ATTRS) {
+    out[0] = a[0] * b[0];
+}
+EOF
+    BAD_NBF16_VEC_LL="${TMP_DIR}/bad_native_bf16_vec.ll"
+    "$METAL_BIN" -std=metal3.2 -O2 -I"$INC_DIR" -S -emit-llvm "$BAD_NBF16_VEC" -o "$BAD_NBF16_VEC_LL"
+    expect_compile_error "Metal #636 vector qs_native_bf16 fmul" "FAIL #636 raw bfloat arithmetic" \
+        check_metal_no_raw_bf16_arith_air "$BAD_NBF16_VEC_LL" "bad_native_bf16_vec.qk.hpp" "bad_native_bf16_vec"
+
+    # #636 contracted FMA negative fixture: under `mlx_safe` (`QS_FP_CONTRACT_ON=1`),
+    # `a[0] * b[0] + c[0]` lowers to `call bfloat @llvm.fmuladd.bf16(...)`, not `fmul`/`fadd`.
+    BAD_NBF16_FMA="${TMP_DIR}/bad_native_bf16_fma.metal"
+    cat > "$BAD_NBF16_FMA" <<'EOF'
+#include "qs_kernel.h"
+QS_KERNEL bad_native_bf16_fma(
+    QS_BUF_IN(qs_native_bf16, a, 0),
+    QS_BUF_IN(qs_native_bf16, b, 1),
+    QS_BUF_IN(qs_native_bf16, c, 2),
+    QS_BUF_OUT(qs_native_bf16, out, 3) QS_METAL_ATTRS) {
+    out[0] = a[0] * b[0] + c[0];
+}
+EOF
+    BAD_NBF16_FMA_LL="${TMP_DIR}/bad_native_bf16_fma.ll"
+    metal_mm_flags_for_mode "mlx_safe"
+    "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" -I"$INC_DIR" -S -emit-llvm "$BAD_NBF16_FMA" -o "$BAD_NBF16_FMA_LL"
+    expect_compile_error "Metal #636 contracted qs_native_bf16 fmuladd" "FAIL #636 raw bfloat arithmetic" \
+        check_metal_no_raw_bf16_arith_air "$BAD_NBF16_FMA_LL" "bad_native_bf16_fma.qk.hpp" "bad_native_bf16_fma"
+    echo "[kg-aot] negative fixture PASS: #636 raw scalar/vector/fma bfloat arithmetic rejected by Metal AIR gate"
 
     cp "$BAD_FAST_IN_PRECISE" "${TMP_DIR}/bad_fp.metal"
     metal_mm_flags_for_mode "precise"

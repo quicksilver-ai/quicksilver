@@ -73,6 +73,7 @@ pub const ServeError = error{
     AmbiguousRecipeName,
     ConflictingRecipeAndVariant,
     AttestedFeatureNotObserved,
+    EndOfStream,
     OutOfMemory,
 };
 
@@ -199,7 +200,7 @@ pub const ResolvedServe = struct {
 };
 
 pub const Diagnostic = struct {
-    buf: [512]u8 = undefined,
+    buf: [1024]u8 = undefined,
     len: usize = 0,
 
     pub fn message(self: *const Diagnostic) []const u8 {
@@ -207,8 +208,20 @@ pub const Diagnostic = struct {
     }
 
     pub fn set(self: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&self.buf, fmt, args) catch self.buf[0..0];
-        self.len = s.len;
+        var w = std.Io.Writer.fixed(&self.buf);
+        if (w.print(fmt, args)) {
+            self.len = w.buffered().len;
+        } else |_| {
+            const written = w.buffered().len;
+            const ell = "...";
+            if (self.buf.len >= ell.len) {
+                const cut = @min(written, self.buf.len - ell.len);
+                @memcpy(self.buf[cut .. cut + ell.len], ell);
+                self.len = cut + ell.len;
+            } else {
+                self.len = written;
+            }
+        }
     }
 };
 
@@ -657,6 +670,16 @@ pub const ResolveServeInput = struct {
     picker: ?PickerIo = null,
 };
 
+fn effectiveChainWeight(aa: Allocator, set: *const qd.RecipeSet, chain: []const usize) ?[]const u8 {
+    var weight: ?[]const u8 = null;
+    for (chain) |idx| {
+        const r = set.recipes[idx];
+        const ov = parseServeBlock(aa, r.payload_raw, r.path, null) catch continue;
+        if (ov.weight) |w| weight = w;
+    }
+    return weight;
+}
+
 fn buildInteractiveChoice(
     allocator: Allocator,
     set: *const qd.RecipeSet,
@@ -684,9 +707,13 @@ fn buildInteractiveChoice(
     // Section 1: deepest plain match first (default), then its matching @variant recipes.
     if (plain_sel.chain.len > 0) {
         const win_idx = plain_sel.chain[plain_sel.chain.len - 1];
+        const plain_detail = if (effectiveChainWeight(aa, set, plain_sel.chain)) |wname|
+            try std.fmt.allocPrint(aa, "{s} (weight: {s})", .{ set.recipes[win_idx].path, wname })
+        else
+            set.recipes[win_idx].path;
         try compat_items.append(aa, .{
             .label = set.recipes[win_idx].name,
-            .detail = set.recipes[win_idx].path,
+            .detail = plain_detail,
             .selectable = true,
         });
         try compat_targets.append(aa, .{ .forced_name = null, .variant_name = null });
@@ -697,7 +724,10 @@ fn buildInteractiveChoice(
         const vsel = qd.selectChain(aa, set, device, backend, null, vname, null) catch continue;
         if (vsel.chain.len == 0) continue;
         const win_idx = vsel.chain[vsel.chain.len - 1];
-        const detail = try std.fmt.allocPrint(aa, "variant {s} (--variant {s})", .{ vname, vname });
+        const detail = if (effectiveChainWeight(aa, set, vsel.chain)) |wname|
+            try std.fmt.allocPrint(aa, "variant {s} (--variant {s}, weight: {s})", .{ vname, vname, wname })
+        else
+            try std.fmt.allocPrint(aa, "variant {s} (--variant {s})", .{ vname, vname });
         try compat_items.append(aa, .{
             .label = set.recipes[win_idx].name,
             .detail = detail,
@@ -789,7 +819,10 @@ fn buildInteractiveChoice(
         &sections,
         default_idx,
         true,
-    ) catch return null;
+    ) catch |err| switch (err) {
+        error.EndOfStream => return error.EndOfStream,
+        else => return null,
+    };
 
     const target = if (chosen.section_index == 0)
         compat_targets.items[chosen.item_index]
@@ -849,7 +882,14 @@ pub fn resolveServeConfig(
             };
             defer plain_probe.deinit(allocator);
 
-            if (buildInteractiveChoice(allocator, input.set, input.device, input.backend, &plain_probe, all_variants, pk) catch null) |picked| {
+            const picked_opt = buildInteractiveChoice(allocator, input.set, input.device, input.backend, &plain_probe, all_variants, pk) catch |err| switch (err) {
+                error.EndOfStream => {
+                    if (diag) |d| d.set("recipe selection cancelled", .{});
+                    return error.EndOfStream;
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            if (picked_opt) |picked| {
                 owned_picked_forced = if (picked.forced_name) |s| @constCast(s) else null;
                 owned_picked_variant = if (picked.variant_name) |s| @constCast(s) else null;
                 effective_forced = picked.forced_name;
@@ -1695,8 +1735,19 @@ fn promptAndInstallDeclaredWeight(
     context_prefix: []const u8,
     diag: ?*Diagnostic,
 ) !ProjectModelResolution {
-    var meta_buf: [256]u8 = undefined;
+    var meta_buf: [512]u8 = undefined;
     const meta = formatWeightMeta(&meta_buf, w);
+
+    if (!w.matches_endpoint) {
+        const ep = opts.endpoint orelse "active";
+        setDiag(diag, "{s}weight pack '{s}' ({s}) does not support endpoint '{s}'; choose a compatible weight pack or pass --model <dir>", .{
+            context_prefix,
+            w.name,
+            meta,
+            ep,
+        });
+        return error.ModelPackMissing;
+    }
 
     const pk = opts.picker orelse {
         setDiag(diag, "{s}weight pack '{s}' ({s}) is not installed; run `qpk install --weight {s}`", .{
@@ -1726,7 +1777,7 @@ fn promptAndInstallDeclaredWeight(
         return error.ModelPackMissing;
     }
 
-    var prompt_buf: [512]u8 = undefined;
+    var prompt_buf: [1024]u8 = undefined;
     const prompt = std.fmt.bufPrint(
         &prompt_buf,
         "{s}weight pack '{s}' ({s}) is not installed.\nInstall via `qpk install --weight {s}` now? [y/N] ",
@@ -2192,7 +2243,7 @@ pub fn resolveProjectModel(
             }
             var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, arg) catch |err| switch (err) {
                 error.StoreMissing, error.NotInstalled => {
-                    const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, arg) catch |ferr| switch (ferr) {
+                    const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, arg, opts.endpoint) catch |ferr| switch (ferr) {
                         error.StoreMissing => null,
                         else => {
                             setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {s}", .{
@@ -2250,7 +2301,7 @@ pub fn resolveProjectModel(
                     (std.fmt.bufPrint(&ctx_buf, "recipe '{s}' requires ", .{rl}) catch "recipe requires ")
                 else
                     "recipe requires ";
-                const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, want_name) catch |ferr| switch (ferr) {
+                const decl_opt = qpl.findDeclaredWeight(allocator, io, opts.project_dir, opts.engine_package_dir, want_name, opts.endpoint) catch |ferr| switch (ferr) {
                     error.StoreMissing => null,
                     else => {
                         setDiag(diag, "failed to inspect declared weights for '{s}' ({s}): {s}", .{
@@ -2304,7 +2355,7 @@ pub fn resolveProjectModel(
     const weights: []const []u8 = if (weights_opt) |ws| ws else &.{};
 
     if (weights.len == 0) {
-        const declared = qpl.listOptionalWeights(allocator, io, opts.project_dir, opts.engine_package_dir) catch |err| switch (err) {
+        const declared = qpl.listOptionalWeights(allocator, io, opts.project_dir, opts.engine_package_dir, opts.endpoint) catch |err| switch (err) {
             error.StoreMissing => try allocator.alloc(qpl.OptionalWeight, 0),
             else => {
                 setDiag(diag, "failed to inspect declared optional weights ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });
@@ -2314,7 +2365,7 @@ pub fn resolveProjectModel(
         defer qpl.freeOptionalWeights(allocator, declared);
 
         if (declared.len > 0) {
-            var list_buf: [256]u8 = undefined;
+            var list_buf: [1024]u8 = undefined;
             const avail = formatOptionalWeightList(&list_buf, declared);
             const pk = opts.picker orelse {
                 setDiag(diag, "no weight packs installed (available optional weights: {s}); run `qpk install --weight <name>` or pass --model <dir>", .{avail});

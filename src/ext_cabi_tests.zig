@@ -1111,6 +1111,39 @@ test "ext_cabi: 31 qs_mlx_set_enable_tf32 / qs_mlx_get_enable_tf32 toggle, resto
     try std.testing.expectEqual(@as(c_int, 1), c_abi.qs_mlx_get_enable_tf32());
 }
 
+test "ext_cabi: 31b qs_mlx_set_enable_int8_qmm / qs_mlx_get_enable_int8_qmm toggle, restore, and reject invalid values (#1501)" {
+    defer _ = c_abi.qs_mlx_set_enable_int8_qmm(-1);
+
+    // Invalid values fail closed with fresh qs_ext_last_error() populated.
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_set_enable_int8_qmm(2));
+    try expectFreshError();
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_set_enable_int8_qmm(-2));
+    try expectFreshError();
+
+    // Valid values clear stale errors and round-trip through getter.
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_int8_qmm(1));
+    try expectCleared();
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 1), c_abi.qs_mlx_get_enable_int8_qmm());
+    try expectCleared();
+
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_int8_qmm(0));
+    try expectCleared();
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_get_enable_int8_qmm());
+    try expectCleared();
+
+    // -1 restores the qsenv default (disabled = 0 when MLX_ENABLE_INT8_QMM is unset).
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_int8_qmm(-1));
+    try expectCleared();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_get_enable_int8_qmm());
+}
+
 test "ext_cabi: 32 qs_mlx_quantized_matmul_global_scale null and error contract" {
     seedStale();
     try std.testing.expectEqual(

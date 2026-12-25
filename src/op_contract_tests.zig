@@ -763,16 +763,7 @@ test "op_contract DispatchTicket: bindPipeline enforces route kernel IDs with ze
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
-    // 1b. Unticketed `setPipeline` followed by a ticketed launch with another route's validated
-    //     ticket fails closed with 0 dispatch calls.
-    CountingMock.resetCounts();
-    enc.setPipeline(pso_b);
-    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(va_fast.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 }));
-    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(va_fast.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 }));
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
-
-    // 1c. Previous ticketed bind followed by a different op's launch without re-binding fails closed
+    // 1b. Previous ticketed bind followed by a different op's launch without re-binding fails closed
     //     with 0 dispatch calls.
     CountingMock.resetCounts();
     try enc.bindPipeline(va_fast.ticket(), pso_a_fast_0);

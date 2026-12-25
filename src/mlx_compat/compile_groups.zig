@@ -138,6 +138,17 @@ pub const Graph = struct {
         return self.append(.{ .dtype = dtype, .itemsize = itemsize, .scalar = value, .origin = 0 });
     }
 
+    /// A copy that the passes can change. Both share the shapes.
+    pub fn clone(self: *const Graph) !Graph {
+        const a = self.arena;
+        const g: Graph = .{ .arena = a, .arrays = try self.arrays.clone(a), .ops = try self.ops.clone(a), .inputs = try self.inputs.clone(a), .outputs = try self.outputs.clone(a) };
+        for (g.arrays.items) |*x| {
+            x.inputs = try a.dupe(ArrayId, x.inputs);
+            x.outputs = try a.dupe(ArrayId, x.outputs);
+        }
+        return g;
+    }
+
     pub const Result = struct { dtype: u8, itemsize: u8, shape: []const i32 };
 
     /// Adds an operation and returns its results.

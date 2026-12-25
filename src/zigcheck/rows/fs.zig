@@ -4397,8 +4397,7 @@ test "FS-N5 extern_gate & FS-N6 no_inline_asm: catches all extern/asm forms, enf
             \\inline fn inlineFn() void {}
             \\extern "c" fn getpid() c_int;
             \\pub fn callExtern() c_int {
-            \\    const p = @extern(*const fn () callconv(.c) c_int, .{ .name = "getuid" });
-            \\    return getpid() + p();
+            \\    return getpid() + @extern(*const fn () callconv(.c) c_int, .{ .name = "getuid" })();
             \\}
             \\test "extern inside test is ignored by FS-N5" {
             \\    const T = struct {
@@ -4464,4 +4463,174 @@ test "FS-N (#965): raw std.c.madvise, std.c.MADV, and std.posix.MADV are forbidd
     var r_ok = try runFsRowFixture(a, fsn, "packages/fsopen/src/fsopen.zig", owner_src);
     defer r_ok.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+}
+
+test "FS-N5 (#974): rowed externs are direct-callee-only and owner_rows check PLG row owners" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const expectCleanParse = th.expectCleanParse;
+    const hasFindingId = th.hasFindingId;
+    const findLiveRow = th.findLiveRow;
+    const runExternGateFixture = th.runExternGateFixture;
+    const a = std.testing.allocator;
+    var fsn5 = findLiveRow("FS-N5") orelse return error.MissingFsN5Row;
+    fsn5.allow = &.{};
+
+    // 1. Live table invariant: every FS-N5 owner_row naming a plg_row_id must appear in that PLG row's owners.
+    for (fsn5.rule.extern_gate.owner_rows) |orow| {
+        if (orow.plg_row_id) |plg_id| {
+            const plg_row = findLiveRow(plg_id) orelse return error.MissingPlgRow;
+            var matched = false;
+            for (plg_row.owners) |owner| {
+                if (std.mem.eql(u8, owner.path, orow.path)) {
+                    matched = true;
+                    break;
+                }
+            }
+            try std.testing.expect(matched);
+        }
+    }
+
+    // 2. Red: rowed `extern fn` re-exported, aliased, escaped, or placed in a pub / escaped container.
+    {
+        var fsn5_rowed = fsn5;
+        const allows = [_]zc.Allow{.{
+            .site = .{ .path = "src/rowed_bad.zig" },
+            .name = "rmdir",
+            .count = 1,
+            .reason = "test row",
+            .remover = "none: test",
+        }};
+        fsn5_rowed.allow = &allows;
+
+        const bad_decl_cases = [_][]const u8{
+            // Direct re-export / alias / return / address-of / argument escape
+            "extern \"c\" fn rmdir(p: [*:0]const u8) c_int;\npub const mk = rmdir;\n",
+            "extern \"c\" fn rmdir(p: [*:0]const u8) c_int;\npub fn get() *const fn ([*:0]const u8) callconv(.c) c_int { return rmdir; }\n",
+            "extern \"c\" fn rmdir(p: [*:0]const u8) c_int;\npub fn f(p: [*:0]const u8) c_int { const fp = &rmdir; return fp(p); }\n",
+            "extern \"c\" fn rmdir(p: [*:0]const u8) c_int;\npub const mk = @This().rmdir;\n",
+            "extern \"c\" fn rmdir(p: [*:0]const u8) c_int;\nconst Self = @This();\npub const mk = Self.rmdir;\n",
+            "extern \"c\" fn rmdir(p: [*:0]const u8) c_int;\npub const mk = @field(@This(), \"rmdir\");\n",
+            "extern \"c\" fn rmdir(p: [*:0]const u8) c_int;\nfn take(f: *const fn ([*:0]const u8) callconv(.c) c_int, p: [*:0]const u8) c_int { return f(p); }\npub fn g(p: [*:0]const u8) c_int { return take(rmdir, p); }\n",
+            "extern \"c\" const rmdir: *const fn ([*:0]const u8) callconv(.c) c_int;\npub const mk = rmdir;\n",
+            // Container escapes: pub container, container alias/re-export, member re-export, nested container escape, returned anonymous container
+            "pub const ns = struct { extern \"c\" fn rmdir(p: [*:0]const u8) c_int; };\npub fn f(p: [*:0]const u8) c_int { return ns.rmdir(p); }\n",
+            "const ns = struct { extern \"c\" fn rmdir(p: [*:0]const u8) c_int; };\npub const leak = ns;\n",
+            "const ns = struct { extern \"c\" fn rmdir(p: [*:0]const u8) c_int; };\npub const mk = ns.rmdir;\n",
+            "const outer = struct { const inner = struct { extern \"c\" fn rmdir(p: [*:0]const u8) c_int; }; };\npub const leak = outer.inner;\n",
+            "pub fn get() type { return struct { extern \"c\" fn rmdir(p: [*:0]const u8) c_int; }; }\n",
+        };
+        for (bad_decl_cases) |src| {
+            try expectCleanParse(a, src);
+            var r = try runExternGateFixture(a, fsn5_rowed, &.{.{ .path = "src/rowed_bad.zig", .src = src }}, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("FS-N5", r.findings.items[0].row_id);
+        }
+    }
+
+    // 3. Red: rowed `@extern(...)` not used directly as a call callee (returned or bound to local).
+    {
+        var fsn5_rowed = fsn5;
+        const allows = [_]zc.Allow{.{
+            .site = .{ .path = "src/at_extern_bad.zig" },
+            .name = "getuid",
+            .count = 1,
+            .reason = "test row",
+            .remover = "none: test",
+        }};
+        fsn5_rowed.allow = &allows;
+
+        const bad_builtin_cases = [_][]const u8{
+            "pub fn get() *const fn () callconv(.c) c_int { return @extern(*const fn () callconv(.c) c_int, .{ .name = \"getuid\" }); }\n",
+            "pub fn f() c_int { const p = @extern(*const fn () callconv(.c) c_int, .{ .name = \"getuid\" }); return p(); }\n",
+            "pub fn f() c_int { const p = @extern(*const fn () callconv(.c) c_int, .{ .name = \"getuid\" }).*; return p(); }\n",
+        };
+        for (bad_builtin_cases) |src| {
+            try expectCleanParse(a, src);
+            var r = try runExternGateFixture(a, fsn5_rowed, &.{.{ .path = "src/at_extern_bad.zig", .src = src }}, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("FS-N5", r.findings.items[0].row_id);
+        }
+    }
+
+    // 4. Red: N5 owner row naming a PLG row whose owners do NOT include that file.
+    {
+        var bad_owner_rows: [7]zc.ExternOwnerRow = undefined;
+        @memcpy(bad_owner_rows[0..6], fsn5.rule.extern_gate.owner_rows);
+        bad_owner_rows[6] = .{
+            .path = "src/not_plg_owner.zig",
+            .plg_row_id = "PLG-DLOPEN",
+            .allow_pub = false,
+        };
+        var fsn5_bad_owner = fsn5;
+        fsn5_bad_owner.rule.extern_gate.owner_rows = &bad_owner_rows;
+
+        // 4a: file declares matching extern symbol — rejected by FS-N5 (not admitted by owner row).
+        const with_dlopen = "extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n";
+        try expectCleanParse(a, with_dlopen);
+        var r1 = try runExternGateFixture(a, fsn5_bad_owner, &.{.{ .path = "src/not_plg_owner.zig", .src = with_dlopen }}, NO_ALLOW);
+        defer r1.deinit(a);
+        try std.testing.expect(hasFindingId(&r1, "FS-N5"));
+        var found_owner_err1 = false;
+        for (r1.findings.items) |f| {
+            if (std.mem.eql(u8, f.row_id, "FS-N5") and std.mem.indexOf(u8, f.message, "is not listed in owners of 'PLG-DLOPEN'") != null) {
+                found_owner_err1 = true;
+            }
+        }
+        try std.testing.expect(found_owner_err1);
+
+        // 4b: file declares no externs — finalize still catches the mismatched PLG owner path with FS-N5.
+        const empty_file = "pub const X = 0;\n";
+        var r2 = try runExternGateFixture(a, fsn5_bad_owner, &.{.{ .path = "src/not_plg_owner.zig", .src = empty_file }}, NO_ALLOW);
+        defer r2.deinit(a);
+        try std.testing.expect(hasFindingId(&r2, "FS-N5"));
+        var found_owner_err2 = false;
+        for (r2.findings.items) |f| {
+            if (std.mem.eql(u8, f.row_id, "FS-N5") and std.mem.indexOf(u8, f.message, "is not listed in owners of 'PLG-DLOPEN'") != null) {
+                found_owner_err2 = true;
+            }
+        }
+        try std.testing.expect(found_owner_err2);
+    }
+
+    // 5. Green: direct callee calls for top-level extern fn/const, private/conditional containers, and direct @extern calls.
+    {
+        var fsn5_ok = fsn5;
+        const allows = [_]zc.Allow{
+            .{ .site = .{ .path = "src/rowed_ok.zig", .decl = "getpid" }, .name = "getpid", .count = 1, .reason = "test", .remover = "none: test" },
+            .{ .site = .{ .path = "src/rowed_ok.zig", .decl = "getppid" }, .name = "getppid", .count = 1, .reason = "test", .remover = "none: test" },
+            .{ .site = .{ .path = "src/rowed_ok.zig", .decl = "ns.rmdir" }, .name = "rmdir", .count = 1, .reason = "test", .remover = "none: test" },
+            .{ .site = .{ .path = "src/rowed_ok.zig", .decl = "cond_ns.umask" }, .name = "umask", .count = 1, .reason = "test", .remover = "none: test" },
+            .{ .site = .{ .path = "src/rowed_ok.zig", .decl = "callAll" }, .name = "getuid", .count = 2, .reason = "test", .remover = "none: test" },
+        };
+        fsn5_ok.allow = &allows;
+
+        const ok_src =
+            \\extern "c" fn getpid() c_int;
+            \\extern "c" const getppid: *const fn () callconv(.c) c_int;
+            \\const ns = struct {
+            \\    extern "c" fn rmdir(p: [*:0]const u8) c_int;
+            \\};
+            \\const cond_ns = if (true) struct {
+            \\    extern "c" fn umask(m: u32) u32;
+            \\} else struct {
+            \\    fn umask(_: u32) u32 { return 0; }
+            \\};
+            \\pub fn callAll(p: [*:0]const u8) c_int {
+            \\    _ = cond_ns.umask(0);
+            \\    return getpid() + getppid() + ns.rmdir(p) +
+            \\        @extern(*const fn () callconv(.c) c_int, .{ .name = "getuid" })() +
+            \\        @extern(*const fn () callconv(.c) c_int, .{ .name = "getuid" }).*();
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, ok_src);
+        var r_ok = try runExternGateFixture(a, fsn5_ok, &.{.{ .path = "src/rowed_ok.zig", .src = ok_src }}, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+    }
 }

@@ -148,6 +148,13 @@ int qs_mlx_set_enable_tf32(int enable);
 // Query effective TF32 setting (`0` = disabled, `1` = enabled, `-1` on invalid `MLX_ENABLE_TF32`
 // env value with `qs_ext_last_error()` set).
 int qs_mlx_get_enable_tf32(void);
+// Enable or disable opt-in int8-activation NAX affine quantized_matmul (`qmm_int_nax`) in the `mlx_*` ABI
+// (`0` = disabled, `1` = enabled, `-1` = restore the `MLX_ENABLE_INT8_QMM` env default).
+// Returns 0 on success, -1 on invalid value (sets `qs_ext_last_error()`).
+int qs_mlx_set_enable_int8_qmm(int enable);
+// Query effective int8 QMM setting (`0` = disabled, `1` = enabled, `-1` on invalid `MLX_ENABLE_INT8_QMM`
+// env value with `qs_ext_last_error()` set).
+int qs_mlx_get_enable_int8_qmm(void);
 // KV cache allocations of the `mlx_*` layer (#1514). `*_bytes` and `*_buffers` are in use now; `n_*` and `alloc_bytes`
 // count since the process started, one `n_*` per detection rule. `large_waste` is the part of pool buffers of 1 MiB or
 // more in use that nobody asked for: if it stays high while a cache is held, the rules missed that cache.

@@ -4051,6 +4051,72 @@ test "gpu: #1514 exact owner (5) pad with large non-scalar pad_value does not le
     try ok(before.n_pad + 1, m.kvAllocStats().n_pad);
 }
 
+test "gpu: #1514 an operation that writes a whole KV cache again gives it an exact buffer, custom kernels too" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const ok = std.testing.expectEqual;
+    // 1.06 MiB, for which the pool takes 1.5 MiB.
+    const sh = [_]c_int{ 2, 8, 272, 128 };
+    var kv = m.mlx_array_new();
+    defer _ = m.mlx_array_free(kv);
+    try ok(@as(c_int, 0), m.qs_mlx_empty_exact(&kv, &sh, 4, .float16));
+    const names = [_][*:0]const u8{ "x", "y" };
+    const in_names = m.mlx_vector_string_new_data(names[0..1].ptr, 1);
+    defer _ = m.mlx_vector_string_free(in_names);
+    const out_names = m.mlx_vector_string_new_data(names[1..2].ptr, 1);
+    defer _ = m.mlx_vector_string_free(out_names);
+    const kernel = m.mlx_fast_metal_kernel_new("qs_test_kv_rewrite_1514", in_names, out_names, "y[thread_position_in_grid.x] = x[thread_position_in_grid.x];", "", true, false);
+    defer _ = m.mlx_fast_metal_kernel_free(kernel);
+    const last = [_]c_int{ 2, 8, 271, 128 };
+    const step = [_]c_int{ 1, 1, 1, 1 };
+    const zero = [_]c_int{ 0, 0, 0, 0 };
+
+    for (0..5) |i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        switch (i) {
+            // The roll that lines up the rows of a batch.
+            0 => {
+                var pos = m.mlx_array_new();
+                defer _ = m.mlx_array_free(pos);
+                try ok(@as(c_int, 0), m.mlx_arange(&pos, 0, 272, 1, .int32, s));
+                try ok(@as(c_int, 0), m.mlx_reshape(&pos, pos, &[_]c_int{ 1, 1, 272, 1 }, 4, s));
+                try ok(@as(c_int, 0), m.mlx_take_along_axis(&y, kv, pos, 2, s));
+            },
+            1 => {
+                const cfg = m.mlx_fast_metal_kernel_config_new();
+                defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+                try ok(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 4, .float16));
+                try ok(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 2 * 8 * 272 * 128, 1, 1));
+                try ok(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+                const in = m.mlx_vector_array_new_value(kv);
+                defer _ = m.mlx_vector_array_free(in);
+                var res = m.mlx_vector_array_new();
+                defer _ = m.mlx_vector_array_free(res);
+                try ok(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&res, kernel, in, cfg, s));
+                try ok(@as(c_int, 0), m.mlx_vector_array_get(&y, res, 0));
+            },
+            // Another dtype, a part of the cache, and a result of an array that is no cache stay in the pool.
+            2 => try ok(@as(c_int, 0), m.mlx_astype(&y, kv, .float32, s)),
+            3 => {
+                var part = m.mlx_array_new();
+                defer _ = m.mlx_array_free(part);
+                try ok(@as(c_int, 0), m.mlx_slice(&part, kv, &zero, 4, &last, 4, &step, 4, s));
+                try ok(@as(c_int, 0), m.mlx_abs(&y, part, s));
+            },
+            else => {
+                var plain = m.mlx_array_new();
+                defer _ = m.mlx_array_free(plain);
+                try ok(@as(c_int, 0), m.mlx_ones(&plain, &sh, 4, .float16, s));
+                try ok(@as(c_int, 0), m.mlx_abs(&y, plain, s));
+            },
+        }
+        try ok(@as(c_int, 0), m.mlx_array_eval(y));
+        try ok(i < 2, m.arrayIsExact(y));
+    }
+}
+
 // Stock refuses this at the eval ("There is no Stream(gpu, N) in current thread."). Our streams accept every thread.
 test "gpu: #1484 two threads that work on one stream at once both get right values" {
     const m = qs.mlx;
@@ -9516,7 +9582,10 @@ test "gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views" {
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_irfftn(&irfft_out, rfft_out, &n_arg, 1, &ax_arg, 1, .backward, s));
         const back = m.mlx_array_data_float32(irfft_out).?[0 .. B * N];
         var max_err: f32 = 0.0;
-        for (0..B * N) |i| max_err = @max(max_err, @abs(back[i] - in_host[i]));
+        for (0..B * N) |i| {
+            try std.testing.expect(std.math.isFinite(back[i]));
+            max_err = @max(max_err, @abs(back[i] - in_host[i]));
+        }
         try std.testing.expect(max_err < 1e-3);
     }
 

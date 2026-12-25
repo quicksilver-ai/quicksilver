@@ -512,3 +512,129 @@ test "qwen4_fus: #667 bespoke-owned and remaining candidate KGDAG dispatch cover
         }
     }
 }
+
+test "qwen4_fus: #577 DRF-07 sNaN payload pinning (0x7f81/0xff81) across modes 0, 1, 2" {
+    const allocator = std.testing.allocator;
+    var qctx = try qs.Context.init(allocator);
+    defer qctx.deinit();
+
+    const cap: i32 = 3;
+    const hkv: i32 = 2;
+    const d_dim: i32 = 128;
+    const ring_cap: i32 = 16;
+    const m_acc: i32 = 4;
+    const src_cap: i32 = 12;
+
+    const special_bits = [_]u16{
+        0x7f81, // +sNaN (would quieten to 0x7fc1 on bf16 -> f32 -> bf16)
+        0x7f82,
+        0x7fbf,
+        0xff81, // -sNaN (would quieten to 0xffc1 on bf16 -> f32 -> bf16)
+        0xffbf,
+        0x7fc1,
+        0xffc1,
+        0x7f80,
+        0xff80,
+        0x0001,
+        0x8001,
+        0x0000,
+        0x8000,
+    };
+
+    var src_kv = try h.makeBf16(&qctx, &.{ 2, hkv, m_acc, d_dim }, 0x0577_0001, .normal);
+    defer src_kv.deinit();
+    for (src_kv.tensor.hostSlice(u16).?, 0..) |*v, i| v.* = special_bits[i % special_bits.len];
+
+    var imp_src = try h.makeBf16(&qctx, &.{ 2, hkv, src_cap, d_dim }, 0x0577_0002, .normal);
+    defer imp_src.deinit();
+    for (imp_src.tensor.hostSlice(u16).?, 0..) |*v, i| v.* = special_bits[(i + 5) % special_bits.len];
+
+    var pool_a = try h.makeBf16(&qctx, &.{ cap, 2, hkv, ring_cap, d_dim }, 0x0577_0003, .normal);
+    defer pool_a.deinit();
+    var pool_b = try h.makeBf16(&qctx, &.{ cap, 2, hkv, ring_cap, d_dim }, 0x0577_0003, .normal);
+    defer pool_b.deinit();
+
+    var exp_a = try h.allocZeroOut(&qctx, &.{ 2, hkv, ring_cap, d_dim }, .bfloat16);
+    defer exp_a.deinit();
+    var exp_b = try h.allocZeroOut(&qctx, &.{ 2, hkv, ring_cap, d_dim }, .bfloat16);
+    defer exp_b.deinit();
+
+    var dep_in = try h.makeI32Slice(&qctx, &.{1}, &.{10});
+    defer dep_in.deinit();
+    var sync_a = try h.allocZeroOut(&qctx, &.{1}, .int32);
+    defer sync_a.deinit();
+    var sync_b = try h.allocZeroOut(&qctx, &.{1}, .int32);
+    defer sync_b.deinit();
+    var sync_a2 = try h.allocZeroOut(&qctx, &.{1}, .int32);
+    defer sync_a2.deinit();
+    var sync_b2 = try h.allocZeroOut(&qctx, &.{1}, .int32);
+    defer sync_b2.deinit();
+
+    var wmeta = try h.makeI32Slice(&qctx, &.{ m_acc * 2 }, &.{ 1, 14, 1, 15, 1, 0, -1, 0 });
+    defer wmeta.deinit();
+    var emeta = try h.makeI32Slice(&qctx, &.{4}, &.{ 1, 14, 3, ring_cap });
+    defer emeta.deinit();
+    var imeta = try h.makeI32Slice(&qctx, &.{5}, &.{ 2, 9, 5, src_cap, ring_cap });
+    defer imeta.deinit();
+
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        q: *qs.Context,
+        src_kv: qs.Tensor,
+        imp_src: qs.Tensor,
+        pool_a: qs.Tensor,
+        pool_b: qs.Tensor,
+        exp_a: qs.Tensor,
+        exp_b: qs.Tensor,
+        dep_in: qs.Tensor,
+        sync_a: qs.Tensor,
+        sync_b: qs.Tensor,
+        sync_a2: qs.Tensor,
+        sync_b2: qs.Tensor,
+        wmeta: qs.Tensor,
+        emeta: qs.Tensor,
+        imeta: qs.Tensor,
+        fn run(p: @This(), e: *qs.Encoder) anyerror!void {
+            // Mode 0: ring_write_batch
+            try ctl.launchDflash2RingWriteBatch(p.alloc, p.q.dev, &p.q.pipelines, e, p.src_kv, p.pool_a, p.dep_in, p.wmeta, p.sync_a, hkv, d_dim, ring_cap, m_acc);
+            try pr1b.launchDrf07RingCopySync(p.q.dev, &p.q.pipelines, e, 0, p.src_kv, p.pool_b, p.dep_in, p.wmeta, p.sync_b, hkv, d_dim, ring_cap, m_acc);
+            // Mode 2: pool_export_row
+            try ctl.launchDflash2PoolExportRow(p.alloc, p.q.dev, &p.q.pipelines, e, p.pool_a, p.sync_a, p.emeta, p.exp_a, hkv, d_dim, ring_cap);
+            try pr1b.launchDrf07PoolExportRow(p.q.dev, &p.q.pipelines, e, p.pool_b, p.emeta, p.exp_b, hkv, d_dim, ring_cap);
+            // Mode 1: pool_import_row
+            try ctl.launchDflash2PoolImportRow(p.alloc, p.q.dev, &p.q.pipelines, e, p.imp_src, p.pool_a, p.sync_a, p.imeta, p.sync_a2, hkv, d_dim, ring_cap);
+            try pr1b.launchDrf07RingCopySync(p.q.dev, &p.q.pipelines, e, 1, p.imp_src, p.pool_b, p.sync_b, p.imeta, p.sync_b2, hkv, d_dim, ring_cap, ring_cap);
+        }
+    };
+    try h.submitOne(&qctx, Ctx{
+        .alloc = allocator,
+        .q = &qctx,
+        .src_kv = src_kv.tensor,
+        .imp_src = imp_src.tensor,
+        .pool_a = pool_a.tensor,
+        .pool_b = pool_b.tensor,
+        .exp_a = exp_a.tensor,
+        .exp_b = exp_b.tensor,
+        .dep_in = dep_in.tensor,
+        .sync_a = sync_a.tensor,
+        .sync_b = sync_b.tensor,
+        .sync_a2 = sync_a2.tensor,
+        .sync_b2 = sync_b2.tensor,
+        .wmeta = wmeta.tensor,
+        .emeta = emeta.tensor,
+        .imeta = imeta.tensor,
+    }, Ctx.run);
+
+    try std.testing.expect(h.compareTensorsBitExact(pool_a, pool_b).same);
+    try std.testing.expect(h.compareTensorsBitExact(exp_a, exp_b).same);
+    try std.testing.expect(h.compareTensorsBitExact(sync_a, sync_b).same);
+    try std.testing.expect(h.compareTensorsBitExact(sync_a2, sync_b2).same);
+    // Explicitly verify raw 16-bit sNaN payloads were preserved without quietening (0x7f81 != 0x7fc1).
+    const exp_bits = exp_b.tensor.hostSlice(u16).?;
+    try std.testing.expectEqual(@as(u16, 0x7f81), exp_bits[0]);
+    try std.testing.expectEqual(@as(u16, 0xff81), exp_bits[3]);
+    const pool_bits = pool_b.tensor.hostSlice(u16).?;
+    const imp_row2_off: usize = (2 * 2 * @as(usize, @intCast(hkv)) * @as(usize, @intCast(ring_cap))) * @as(usize, @intCast(d_dim));
+    const imp_src_off: usize = 9 * @as(usize, @intCast(d_dim));
+    try std.testing.expectEqualSlices(u16, imp_src.tensor.hostSlice(u16).?[imp_src_off..][0..@intCast(d_dim)], pool_bits[imp_row2_off..][0..@intCast(d_dim)]);
+}

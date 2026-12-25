@@ -250,6 +250,10 @@ test "package versions agree with quickpack.yaml" {
             .manifest_rel = "packages/quickterm/quickpack.yaml",
             .source = .{ .exempt = "no package semver constant in code" },
         },
+        .{
+            .manifest_rel = "packages/quickweights/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
     };
 
     var pkgs_dir = try std.Io.Dir.cwd().openDir(io, "packages", .{ .iterate = true });

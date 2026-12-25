@@ -21,14 +21,6 @@ namespace qs_hooks {
 /// `y_out[scatter_indices[sorted_row], n0 + col] += route_weights[sorted_row] * acc`.
 /// Implements the uniform `store_coop_tile` interface so it swaps cleanly into `NaxBf16MoeCore`.
 struct NaxBf16MoeWeightedScatterStore {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 dst = ctx.qs__op_scatter_indices[ctx.row_idx];
-        const float weighted = v * ctx.qs__op_route_weights[ctx.row_idx];
-        ctx.qs__op_y_out[(qs_u64)dst + (qs_u64)ctx.col_idx] += weighted;
-        return weighted;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, bool ALIGN_M, bool ALIGN_N, typename Op, typename TA, typename TB, typename CT, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_coop_tile(

@@ -80,16 +80,31 @@ const Ops = struct {
     t: *Trace,
     s: mlx_stream,
     rc: c_int = 0,
-    made: [64]mlx_array = @splat(NONE),
-    n: usize = 0,
+    made: std.ArrayListUnmanaged(*mlx_array) = .empty,
+    /// What `next` gives when there is no memory; `rc` is set then.
+    nowhere: mlx_array = NONE,
 
     fn deinit(self: *Ops) void {
-        for (self.made[0..self.n]) |a| _ = m.mlx_array_free(a);
+        for (self.made.items) |a| _ = m.mlx_array_free(a.*);
+        _ = m.mlx_array_free(self.nowhere);
     }
 
+    fn arena(self: *const Ops) std.mem.Allocator {
+        return self.t.graph.arena;
+    }
+
+    /// A handle for a result. It stays where it is until `deinit`.
     fn next(self: *Ops) *mlx_array {
-        self.n += 1;
-        return &self.made[self.n - 1];
+        return self.tryNext() catch {
+            self.rc = m.failErr("out of memory");
+            return &self.nowhere;
+        };
+    }
+    fn tryNext(self: *Ops) !*mlx_array {
+        const out = try self.arena().create(mlx_array);
+        out.* = NONE;
+        try self.made.append(self.arena(), out);
+        return out;
     }
 
     /// Calls an exported function and records what MLX builds for it. The result and the stream are not in `args`.
@@ -145,23 +160,24 @@ const Ops = struct {
             }
             return;
         }
-        var from: [16]mlx_array = undefined;
-        var for_shape: [16]mlx_array = undefined;
-        if (arrays.len > from.len) {
-            self.rc = m.failErr("[compile] too many arrays to broadcast together");
-            return;
-        }
-        @memcpy(from[0..arrays.len], arrays);
-        for (from[0..arrays.len], for_shape[0..arrays.len]) |a, *sg| {
+        self.broadcastShapeless(arrays) catch {
+            self.rc = m.failErr("out of memory");
+        };
+    }
+
+    fn broadcastShapeless(self: *Ops, arrays: []mlx_array) !void {
+        const from = try self.arena().dupe(mlx_array, arrays);
+        const for_shape = try self.arena().alloc(mlx_array, arrays.len);
+        const in = try self.arena().alloc(mlx_array, arrays.len);
+        for (from, for_shape) |a, *sg| {
             const out = self.next();
             self.one(m.mlx_stop_gradient, .{ out, a, self.s }, .{ .primitive = .StopGradient });
             sg.* = out.*;
         }
         for (arrays, 0..) |*a, i| {
-            var in: [16]mlx_array = undefined;
             in[0] = from[i];
             var n: usize = 1;
-            for (for_shape[0..arrays.len], 0..) |sg, j| if (j != i) {
+            for (for_shape, 0..) |sg, j| if (j != i) {
                 in[n] = sg;
                 n += 1;
             };
@@ -889,11 +905,9 @@ pub fn mlx_broadcast_arrays(t: *Trace, res: *mlx_vector_array, arrays: mlx_vecto
     var o: Ops = .{ .t = t, .s = s };
     defer o.deinit();
     const items = h.vectorItems(arrays);
-    var buf: [16]mlx_array = undefined;
-    if (items.len > buf.len) return m.failErr("[broadcast_arrays] too many arrays in a compiled function");
-    @memcpy(buf[0..items.len], items);
-    o.broadcast(buf[0..items.len]);
-    return if (o.rc != 0) o.rc else h.setVector(res, buf[0..items.len]);
+    const out = t.graph.arena.dupe(mlx_array, items) catch return m.failErr("out of memory");
+    o.broadcast(out);
+    return if (o.rc != 0) o.rc else h.setVector(res, out);
 }
 
 pub fn mlx_meshgrid(t: *Trace, res: *mlx_vector_array, arrays: mlx_vector_array, sparse: bool, indexing: ?[*:0]const u8, s: mlx_stream) c_int {
@@ -1446,10 +1460,10 @@ pub fn mlx_concatenate_axis(t: *Trace, res: *mlx_array, arrays: mlx_vector_array
     const node: Node = .{ .primitive = .Concatenate };
     var o: Ops = .{ .t = t, .s = s };
     defer o.deinit();
-    if (same or items.len > o.made.len) return t.call(m.mlx_concatenate_axis, .{ res, arrays, axis, s }, node);
-    var in: [64]mlx_array = undefined;
-    for (items, in[0..items.len]) |a, *x| x.* = o.astype(a, dt);
-    var vec = h.borrowedVector(in[0..items.len]);
+    if (same) return t.call(m.mlx_concatenate_axis, .{ res, arrays, axis, s }, node);
+    const in = t.graph.arena.alloc(mlx_array, items.len) catch return m.failErr("out of memory");
+    for (items, in) |a, *x| x.* = o.astype(a, dt);
+    var vec = h.borrowedVector(in);
     o.one(m.mlx_concatenate_axis, .{ res, .{ .ctx = @ptrCast(&vec) }, axis, s }, node);
     return o.rc;
 }
