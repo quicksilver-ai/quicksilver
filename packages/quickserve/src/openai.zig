@@ -1356,7 +1356,18 @@ pub fn collectNonStreaming(
     }
 
     if (!stopped_by_seq) {
-        const tail = splitter.finish() catch return .{ .err = oom_err };
+        const tail = splitter.finish() catch |err| switch (err) {
+            error.OutOfMemory => return .{ .err = oom_err },
+            else => {
+                gen.setFinish(.failed, terminal);
+                return .{ .err = .{
+                    .status = .internal_server_error,
+                    .message = "failed to decode output token",
+                    .err_type = "server_error",
+                    .code = "decode_error",
+                } };
+            },
+        };
         if (tail.reasoning.len > 0) {
             out_reasoning.appendSlice(arena, tail.reasoning) catch return .{ .err = oom_err };
         }
@@ -1473,7 +1484,8 @@ fn writeCompletionLogprobsJson(
     for (snaps, 0..) |s, i| {
         if (i > 0) try w.writeByte(',');
         const piece = try tok.tokenBytesAlloc(arena, s.token);
-        try std.json.Stringify.encodeJsonString(piece, .{}, w);
+        const token_str = try tokenizer.formatLogprobTokenAlloc(arena, piece);
+        try std.json.Stringify.encodeJsonString(token_str, .{}, w);
     }
     try w.writeAll("],\"token_logprobs\":[");
     for (snaps, 0..) |s, i| {
@@ -1487,7 +1499,8 @@ fn writeCompletionLogprobsJson(
         for (0..s.top_count) |j| {
             if (j > 0) try w.writeByte(',');
             const piece = try tok.tokenBytesAlloc(arena, s.top[j].token);
-            try std.json.Stringify.encodeJsonString(piece, .{}, w);
+            const token_str = try tokenizer.formatLogprobTokenAlloc(arena, piece);
+            try std.json.Stringify.encodeJsonString(token_str, .{}, w);
             try w.print(":{d}", .{s.top[j].logprob});
         }
         try w.writeByte('}');

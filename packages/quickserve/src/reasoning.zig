@@ -9,8 +9,9 @@
 //!   `enable_thinking`): inside `.reasoning` iff the prompt ends with `open_id` followed only
 //!   by optional ASCII whitespace tokens; otherwise `.undecided`.
 //! - Matches `mlx-serve`'s `AtomicThinkRouter` one-way transition graph:
-//!   - `.reasoning`: closes on `close_id` -> `.content` (`closed = true`), skipping the tag,
-//!     dropping trailing `\n`/` ` and incomplete UTF-8 carry, and resetting `DecodeStream`.
+//!   - `.reasoning`: closes on `close_id` -> `.content` (`closed = true`), flushing any
+//!     buffered trailing bytes into reasoning, skipping the tag, dropping trailing `\n`/` `,
+//!     and resetting `DecodeStream`.
 //!     A redundant `open_id` at token 0 is skipped. Ordinary BPE subwords spelling `"</think>"`
 //!     stay inside `.reasoning`. Client `stop` sequences are ignored inside `.reasoning`.
 //!   - `.undecided`: if the model emits `open_id` at token 0 or after leading whitespace
@@ -195,6 +196,19 @@ pub const ChatReasoningSplitter = struct {
         return self.feedContent(combined.items);
     }
 
+    fn flushDecoders(self: *ChatReasoningSplitter) StepError![]const u8 {
+        const ds_tail = (try self.decode_stream.flush()) orelse "";
+        const from_ds: []const u8 = if (ds_tail.len > 0) try self.utf8_buf.push(ds_tail) else "";
+        const rem_utf8 = try self.utf8_buf.flushRemainder();
+        if (from_ds.len == 0) return rem_utf8;
+        if (rem_utf8.len == 0) return from_ds;
+        var joined: std.ArrayList(u8) = .empty;
+        try joined.ensureTotalCapacity(self.arena, from_ds.len + rem_utf8.len);
+        joined.appendSliceAssumeCapacity(from_ds);
+        joined.appendSliceAssumeCapacity(rem_utf8);
+        return joined.items;
+    }
+
     /// Advance by one generated token ID. Returned slices are arena-allocated.
     pub fn stepToken(self: *ChatReasoningSplitter, token_id: u32) StepError!SplitDelta {
         const is_first = !self.seen_any_token;
@@ -204,12 +218,14 @@ pub const ChatReasoningSplitter = struct {
             switch (self.phase) {
                 .reasoning => {
                     if (token_id == pair.close_id) {
+                        const flushed = try self.flushDecoders();
+                        const out: SplitDelta = if (flushed.len > 0) try self.feedReasoning(flushed) else .{};
                         self.phase = .content;
                         self.closed = true;
                         self.trail_ws_buf.clearRetainingCapacity();
                         self.decode_stream.reset();
                         self.utf8_buf.reset();
-                        return .{};
+                        return out;
                     }
                     if (is_first and token_id == pair.open_id) {
                         self.decode_stream.reset();
@@ -260,14 +276,14 @@ pub const ChatReasoningSplitter = struct {
         }
     }
 
-    /// Flush buffered UTF-8 / stop-matcher / leading-whitespace remainders at EOS or `length`.
-    /// Must not be called after `stepToken` already returned `stop_matched == true`.
-    pub fn finish(self: *ChatReasoningSplitter) Allocator.Error!SplitDelta {
+    /// Flush buffered `DecodeStream` / UTF-8 / stop-matcher / leading-whitespace remainders
+    /// at EOS or `length`. Must not be called after `stepToken` already returned `stop_matched == true`.
+    pub fn finish(self: *ChatReasoningSplitter) StepError!SplitDelta {
         if (self.stopped_by_seq) return .{};
 
         switch (self.phase) {
             .reasoning => {
-                const rem_utf8 = try self.utf8_buf.flushRemainder();
+                const rem_utf8 = try self.flushDecoders();
                 if (rem_utf8.len > 0) {
                     const out = try self.feedReasoning(rem_utf8);
                     self.trail_ws_buf.clearRetainingCapacity();
@@ -278,7 +294,7 @@ pub const ChatReasoningSplitter = struct {
             },
             .undecided => {
                 self.phase = .content;
-                const rem_utf8 = try self.utf8_buf.flushRemainder();
+                const rem_utf8 = try self.flushDecoders();
                 const d1 = try self.prependLeadWsAndFeedContent(rem_utf8);
                 if (self.stopped_by_seq) return d1;
                 const rem_stop = try self.stop_matcher.flush();
@@ -291,7 +307,7 @@ pub const ChatReasoningSplitter = struct {
                 return .{ .content = joined.items };
             },
             .content => {
-                const rem_utf8 = try self.utf8_buf.flushRemainder();
+                const rem_utf8 = try self.flushDecoders();
                 const d1: SplitDelta = if (rem_utf8.len > 0) try self.feedContent(rem_utf8) else .{};
                 if (self.stopped_by_seq) return d1;
                 const rem_stop = try self.stop_matcher.flush();

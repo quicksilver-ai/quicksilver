@@ -124,5 +124,53 @@ pub fn DecodeStreamImpl(comptime TokenizerType: type, comptime DecodeError: type
 
             return null;
         }
+
+        /// Flush any buffered trailing tokens (e.g. an ASCII prefix followed by an incomplete
+        /// UTF-8 lead byte, a dangling partial multi-byte sequence, or a literal U+FFFD token)
+        /// at end-of-stream or before a channel reset (#1619). Idempotent once drained.
+        /// Returned slice is owned by this stream until the next `step`/`flush`/`reset`/`deinit`.
+        pub fn flush(self: *Self) (DecodeError || Allocator.Error)!?[]const u8 {
+            if (self.last_delta.len > 0) {
+                self.allocator.free(self.last_delta);
+                self.last_delta = &.{};
+            }
+
+            if (self.read_index >= self.ids.items.len) return null;
+
+            const prefix_text = try self.tok.decodeAlloc(
+                self.allocator,
+                self.ids.items[self.prefix_index..self.read_index],
+                self.skip_special_tokens,
+            );
+            defer self.allocator.free(prefix_text);
+
+            const new_text = try self.tok.decodeAlloc(
+                self.allocator,
+                self.ids.items[self.prefix_index..],
+                self.skip_special_tokens,
+            );
+            defer self.allocator.free(new_text);
+
+            const prev_read = self.read_index;
+            if (new_text.len > prefix_text.len) {
+                if (!std.mem.startsWith(u8, new_text, prefix_text)) {
+                    diag.setFmt(
+                        "decode stream prefix mismatch on flush (InvalidPrefix): expected prefix '{s}', got '{s}'",
+                        .{ prefix_text, new_text },
+                    );
+                    return error.DecodeFailed;
+                }
+                const delta = new_text[prefix_text.len..];
+                const out = try self.allocator.dupe(u8, delta);
+                self.last_delta = out;
+                self.read_index = self.ids.items.len;
+                self.last_emitted_start = prev_read;
+                self.has_emitted = true;
+                return out;
+            }
+
+            self.read_index = self.ids.items.len;
+            return null;
+        }
     };
 }

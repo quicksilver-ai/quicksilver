@@ -61,6 +61,7 @@ pub const MockTokenizer = struct {
     encode_fn: *const fn (ctx: ?*anyopaque, allocator: Allocator, text: []const u8, opts: EncodeOptions) TokenizerError![]u32,
     token_bytes_fn: *const fn (ctx: ?*anyopaque, token_id: u32) ?[]const u8,
     decode_step_fn: ?*const fn (ctx: ?*anyopaque, token_id: u32) TokenizerError!?[]const u8 = null,
+    decode_flush_fn: ?*const fn (ctx: ?*anyopaque) TokenizerError!?[]const u8 = null,
     decode_reset_fn: ?*const fn (ctx: ?*anyopaque) void = null,
     new_decode_stream_err: ?TokenizerError = null,
     think_tokens: ?ThinkTokenPair = null,
@@ -86,6 +87,24 @@ pub const DecodeStream = union(enum) {
                 }
                 const s = m.token_bytes_fn(m.ctx, id) orelse break :blk null;
                 break :blk if (s.len > 0) s else null;
+            },
+        };
+    }
+
+    /// Flush any trailing buffered bytes (partial UTF-8 / ByteFallback / literal U+FFFD)
+    /// at EOS or before a channel reset (#1619).
+    pub fn flush(self: *DecodeStream) TokenizerError!?[]const u8 {
+        return switch (self.*) {
+            .quicktok => |*ds| ds.flush() catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => |e| mapQuicktokErr(e),
+            },
+            .mock => |m| blk: {
+                if (m.decode_flush_fn) |flush_fn| {
+                    const s = (try flush_fn(m.ctx)) orelse break :blk null;
+                    break :blk if (s.len > 0) s else null;
+                }
+                break :blk null;
             },
         };
     }
@@ -185,7 +204,8 @@ pub const Tokenizer = union(enum) {
         };
     }
 
-    /// Decode a single token ID for OpenAI `logprobs` display.
+    /// Decode a single token ID into its exact raw bytes for OpenAI `logprobs` (`bytes` field)
+    /// and prompt inspection (#1619). Preserves raw partial UTF-8 bytes without U+FFFD loss.
     /// Caller owns the returned slice (allocated from `allocator`).
     pub fn tokenBytesAlloc(
         self: *const Tokenizer,
@@ -194,19 +214,8 @@ pub const Tokenizer = union(enum) {
     ) Allocator.Error![]u8 {
         return switch (self.*) {
             .quicktok => |q| blk: {
-                const ids = [_]u32{token_id};
-                if (q.tok.decodeAlloc(allocator, &ids, false)) |decoded| {
-                    if (decoded.len > 0) break :blk decoded;
-                    allocator.free(decoded);
-                } else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {},
-                }
-                if (q.tok.idToTokenAlloc(allocator, token_id)) |maybe_tok| {
-                    if (maybe_tok) |t| break :blk t;
-                } else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {},
+                if (try q.tok.decodeTokenRawBytesAlloc(allocator, token_id)) |raw| {
+                    break :blk raw;
                 }
                 break :blk allocator.alloc(u8, 0);
             },
@@ -214,6 +223,48 @@ pub const Tokenizer = union(enum) {
         };
     }
 };
+
+pub const ToolChoice = qt.ToolChoice;
+
+pub fn validateToolChoice(val: std.json.Value) TemplateRenderError!ToolChoice {
+    return qt.validateToolChoice(val) catch |err| switch (err) {
+        error.UnsupportedFeature => error.UnsupportedFeature,
+        error.UnsupportedContentPart => error.UnsupportedContentPart,
+        error.InvalidUtf8 => error.InvalidUtf8,
+        else => error.InvalidArg,
+    };
+}
+
+pub fn lastQuicktokErrorAlloc(allocator: Allocator) Allocator.Error!?[]u8 {
+    const msg = try qt.lastErrorAlloc(allocator);
+    if (msg.len == 0) {
+        allocator.free(msg);
+        return null;
+    }
+    return msg;
+}
+
+/// Format raw token bytes as a valid, injective UTF-8 string for OpenAI `logprobs`
+/// (`token`, `tokens[]`, and `/v1/completions` `top_logprobs` JSON object keys) (#1619).
+/// Valid UTF-8 is returned verbatim; non-UTF-8 byte sequences are formatted as
+/// `"bytes:\\xHH..."` so distinct partial-UTF-8 tokens never collide on `"\uFFFD"`.
+pub fn formatLogprobTokenAlloc(allocator: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    if (std.unicode.utf8ValidateSlice(raw)) {
+        return allocator.dupe(u8, raw);
+    }
+    const prefix = "bytes:";
+    const out = try allocator.alloc(u8, prefix.len + raw.len * 4);
+    @memcpy(out[0..prefix.len], prefix);
+    const hex = "0123456789abcdef";
+    for (raw, 0..) |b, i| {
+        const off = prefix.len + i * 4;
+        out[off] = '\\';
+        out[off + 1] = 'x';
+        out[off + 2] = hex[b >> 4];
+        out[off + 3] = hex[b & 0x0f];
+    }
+    return out;
+}
 
 pub const TemplateRenderError = error{
     InvalidArg,
@@ -278,14 +329,7 @@ pub const ChatTemplate = union(enum) {
     /// Return the last diagnostic message for the current thread (if backed by `quicktok`).
     pub fn lastErrorAlloc(self: *const ChatTemplate, allocator: Allocator) Allocator.Error!?[]u8 {
         return switch (self.*) {
-            .quicktok => blk: {
-                const msg = try qt.lastErrorAlloc(allocator);
-                if (msg.len == 0) {
-                    allocator.free(msg);
-                    break :blk null;
-                }
-                break :blk msg;
-            },
+            .quicktok => lastQuicktokErrorAlloc(allocator),
             .mock => null,
         };
     }

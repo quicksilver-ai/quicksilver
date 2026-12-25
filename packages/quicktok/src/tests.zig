@@ -1493,3 +1493,149 @@ test "quicktok (#1626): empty added_tokens content fails closed at load" {
     defer gpa.free(ids);
     try std.testing.expectEqualSlices(u32, &.{5}, ids);
 }
+
+test "quicktok (#1619): normalizeChatRequestAlloc validates tool_choice and strips tools when none" {
+    const gpa = std.testing.allocator;
+
+    const tools_body_none =
+        \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"none"}
+    ;
+    const norm_none = try qt.normalizeChatRequestAlloc(gpa, tools_body_none);
+    defer gpa.free(norm_none);
+    try std.testing.expect(std.mem.indexOf(u8, norm_none, "\"tools\"") == null);
+
+    const tools_body_auto =
+        \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"auto"}
+    ;
+    const norm_auto = try qt.normalizeChatRequestAlloc(gpa, tools_body_auto);
+    defer gpa.free(norm_auto);
+    try std.testing.expect(std.mem.indexOf(u8, norm_auto, "\"tools\"") != null);
+
+    const tools_body_null =
+        \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":null}
+    ;
+    const norm_null = try qt.normalizeChatRequestAlloc(gpa, tools_body_null);
+    defer gpa.free(norm_null);
+    try std.testing.expect(std.mem.indexOf(u8, norm_null, "\"tools\"") != null);
+
+    try std.testing.expectError(
+        error.InvalidArg,
+        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":12345}"),
+    );
+    try std.testing.expectError(
+        error.InvalidArg,
+        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"bogus\"}"),
+    );
+    try std.testing.expectError(
+        error.InvalidArg,
+        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"other\"}}"),
+    );
+    try std.testing.expectError(
+        error.InvalidArg,
+        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"\"}}}"),
+    );
+    try std.testing.expectError(
+        error.UnsupportedFeature,
+        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"required\"}"),
+    );
+    try std.testing.expectError(
+        error.UnsupportedFeature,
+        qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}"),
+    );
+}
+
+test "quicktok (#1619): DecodeStream.flush and decodeTokenRawBytesAlloc on ByteLevel and SentencePiece" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. ByteLevel: partial UTF-8, ASCII + lone lead byte, literal U+FFFD, and idempotent flush.
+    const bl_json =
+        \\{
+        \\  "version": "1.0",
+        \\  "added_tokens": [
+        \\    {"id": 0, "content": "<bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        \\  ],
+        \\  "normalizer": null,
+        \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        \\  "post_processor": null,
+        \\  "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {
+        \\      "<bos>": 0,
+        \\      "ðŁ": 1,
+        \\      "hið": 2,
+        \\      "ï¿½": 3
+        \\    },
+        \\    "merges": []
+        \\  }
+        \\}
+    ;
+    var bl_tok = try qt.Tokenizer.openJsonBytes(io, gpa, bl_json);
+    defer bl_tok.deinit();
+
+    // decodeTokenRawBytesAlloc returns raw bytes without U+FFFD loss.
+    {
+        const b0 = (try bl_tok.decodeTokenRawBytesAlloc(gpa, 0)).?;
+        defer gpa.free(b0);
+        try std.testing.expectEqualStrings("<bos>", b0);
+
+        const b1 = (try bl_tok.decodeTokenRawBytesAlloc(gpa, 1)).?;
+        defer gpa.free(b1);
+        try std.testing.expectEqualSlices(u8, &.{ 0xF0, 0x9F }, b1);
+
+        const b2 = (try bl_tok.decodeTokenRawBytesAlloc(gpa, 2)).?;
+        defer gpa.free(b2);
+        try std.testing.expectEqualSlices(u8, &.{ 'h', 'i', 0xF0 }, b2);
+
+        try std.testing.expectEqual(@as(?[]u8, null), try bl_tok.decodeTokenRawBytesAlloc(gpa, 999));
+    }
+
+    // DecodeStream.flush emits buffered tails and is idempotent.
+    {
+        var ds = try bl_tok.newDecodeStream(true);
+        defer ds.deinit();
+        try std.testing.expectEqual(@as(?[]const u8, null), try ds.step(2)); // "hi\xF0"
+        const f1 = (try ds.flush()).?;
+        try std.testing.expectEqualStrings("hi\u{FFFD}", f1);
+        try std.testing.expectEqual(@as(?[]const u8, null), try ds.flush());
+    }
+    {
+        var ds = try bl_tok.newDecodeStream(true);
+        defer ds.deinit();
+        try std.testing.expectEqual(@as(?[]const u8, null), try ds.step(3)); // literal U+FFFD
+        const f1 = (try ds.flush()).?;
+        try std.testing.expectEqualStrings("\u{FFFD}", f1);
+        try std.testing.expectEqual(@as(?[]const u8, null), try ds.flush());
+    }
+    {
+        var ds = try bl_tok.newDecodeStream(true);
+        defer ds.deinit();
+        try std.testing.expectEqual(@as(?[]const u8, null), try ds.step(0)); // skipped special
+        try std.testing.expectEqual(@as(?[]const u8, null), try ds.flush());
+    }
+
+    // 2. SentencePiece ByteFallback: decodeTokenRawBytesAlloc and DecodeStream.flush on <0xF0>.
+    var sp_tok = try qt.Tokenizer.openJsonBytes(io, gpa, SYNTHETIC_METASPACE_BYTEFALLBACK_JSON);
+    defer sp_tok.deinit();
+
+    const f0_id = sp_tok.tokenToId("<0xF0>").?;
+    {
+        const raw = (try sp_tok.decodeTokenRawBytesAlloc(gpa, f0_id)).?;
+        defer gpa.free(raw);
+        try std.testing.expectEqualSlices(u8, &.{0xF0}, raw);
+    }
+    if (sp_tok.tokenToId("▁Hello")) |hello_id| {
+        const raw = (try sp_tok.decodeTokenRawBytesAlloc(gpa, hello_id)).?;
+        defer gpa.free(raw);
+        try std.testing.expectEqualStrings(" Hello", raw);
+    }
+    {
+        var ds = try sp_tok.newDecodeStream(true);
+        defer ds.deinit();
+        try std.testing.expectEqual(@as(?[]const u8, null), try ds.step(f0_id));
+        const flushed = (try ds.flush()).?;
+        try std.testing.expectEqualStrings("\u{FFFD}", flushed);
+        try std.testing.expectEqual(@as(?[]const u8, null), try ds.flush());
+    }
+}
