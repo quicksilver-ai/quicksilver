@@ -51,6 +51,13 @@ pub const rows = [_]Row{
                 .remover = "none: GPU CI test harness",
             },
             .{
+                .site = .{ .path = "src/backend/metal.zig", .decl = "naxHiddenForTest" },
+                .name = "get" ++ "env",
+                .count = 1,
+                .reason = "QS_TEST_HIDE_NAX, compiled into test builds only (comptime builtin.is_test)",
+                .remover = "none: GPU CI test harness",
+            },
+            .{
                 .site = .{ .path = "src/gpu_tests/device_nax.zig", .decl = "test:gpu: QS_REQUIRE_NAX env integration obeys process environment" },
                 .name = "get" ++ "env",
                 .count = 1,

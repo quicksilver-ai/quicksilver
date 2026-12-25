@@ -392,6 +392,26 @@ pub fn deviceInfoFromObservation(obs: qd_observe.QdObservation) hal.DeviceInfo {
     return hal.DeviceInfo.fromMetalObservation(obs);
 }
 
+/// Test builds only: `QS_TEST_HIDE_NAX=1` hides NAX, so a Mac that has it also runs the paths of one that has not. Null: not a valid value.
+pub fn naxHiddenForTest() ?bool {
+    comptime {
+        if (!builtin.is_test) @compileError("naxHiddenForTest is test-only");
+    }
+    const raw = if (std.c.getenv("QS_TEST_HIDE_NAX")) |p| std.mem.span(p) else "";
+    if (raw.len == 0 or std.mem.eql(u8, raw, "0")) return false;
+    return if (std.mem.eql(u8, raw, "1")) true else null;
+}
+
+/// The observation that `DeviceInfo` comes from.
+fn observeForInfo(dev: *anyopaque) ?qd_observe.QdObservation {
+    var obs = qd_observe.observeDevice(dev) orelse return null;
+    if (comptime builtin.is_test) {
+        // The state of a macOS before 26.2, on which the same chip has no NAX.
+        if (naxHiddenForTest() orelse return null) obs.os_at_least_macos_26_2 = 0;
+    }
+    return obs;
+}
+
 fn resolveMetalLangVer(dev: *anyopaque) Error!u32 {
     const cached = g_metal_lang_ver.load(.acquire);
     if (cached != 0) return cached;
@@ -405,7 +425,7 @@ fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*a
     try hal.validateBackendConfig(cfg);
 
     const raw = C.call(.qs_device_default, .{}) orelse return Error.NoMetalDevice;
-    const obs = qd_observe.observeDevice(raw) orelse {
+    const obs = observeForInfo(raw) orelse {
         C.call(.qs_device_release, .{ raw });
         return Error.DeviceInfoFailed;
     };
@@ -1328,6 +1348,7 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "deviceInfoFromObservation",
     "ResidencyStats",
     "setResidencyRefreshMsOverrideForTest",
+    "naxHiddenForTest",
     "supportsResidencySetsForTest",
     "residencyStatsForTest",
     "residencyContainsForTest",

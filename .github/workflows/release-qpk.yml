@@ -30,29 +30,6 @@ defaults:
     shell: bash -eo pipefail {0}
 
 jobs:
-  # A push to main whose tree a merge batch just tested needs no Mac here. Tags, manual runs and any doubt run all three hosts.
-  plan:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      statuses: read
-    outputs:
-      mac: ${{ steps.plan.outputs.run_builds }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - id: plan
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          python3 -I scripts/ci/ci-path-router.py --event "${{ github.event_name }}" --ref "${{ github.ref }}" \
-            --repo-name "${{ github.repository }}" --api-url "${{ github.api_url }}" --check-batch-tree \
-            --github-output "$GITHUB_OUTPUT"
-
   route:
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
@@ -60,9 +37,9 @@ jobs:
       lanes: |
         linux-arm64 linux_arm64 ubuntu-24.04-arm
 
+  # Only a release needs a Mac: a qpk-v* tag, or a manual start to rehearse one. A push to main builds the two Linux hosts.
   route-mac:
-    needs: [plan]
-    if: ${{ needs.plan.outputs.mac == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -70,15 +47,15 @@ jobs:
         darwin-arm64 macos_arm64 xcode-27
 
   stage:
-    needs: [plan, route, route-mac]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.route.result == 'success' && (needs.plan.outputs.mac != 'true' || needs.route-mac.result == 'success') }}
+    needs: [route, route-mac]
+    if: ${{ !cancelled() && needs.route.result == 'success' && (needs.route-mac.result == 'success' || (needs.route-mac.result == 'skipped' && github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
     timeout-minutes: 45
     # Zig 0.17.1 distribution pins live in scripts/ci/pins.tsv
     strategy:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON(needs.plan.outputs.mac == 'true'
+          ${{ fromJSON((github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
           && '[{"runner":"xcode-27","target":"darwin-arm64","host":"Darwin-arm64","zig":"aarch64-macos","pin":"QPK_ZIG_MAC_ARM64_SHA256"},{"runner":"ubuntu-24.04","target":"linux-x86_64","host":"Linux-x86_64","zig":"x86_64-linux","pin":"QPK_ZIG_LINUX_X64_SHA256"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","host":"Linux-aarch64","zig":"aarch64-linux","pin":"QPK_ZIG_LINUX_ARM64_SHA256"}]'
           || '[{"runner":"ubuntu-24.04","target":"linux-x86_64","host":"Linux-x86_64","zig":"x86_64-linux","pin":"QPK_ZIG_LINUX_X64_SHA256"},{"runner":"ubuntu-24.04-arm","target":"linux-arm64","host":"Linux-aarch64","zig":"aarch64-linux","pin":"QPK_ZIG_LINUX_ARM64_SHA256"}]') }}
     runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || fromJSON(needs.route-mac.outputs.routes || '{}')[matrix.target] || matrix.runner }}
@@ -163,9 +140,9 @@ jobs:
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:stage --event "${{ github.event_name }}"
 
   qualify:
-    needs: [plan, stage]
+    needs: [stage]
     # Three hosts or nothing: without the Mac there is no set to compare, and `publish` needs this job.
-    if: ${{ !cancelled() && needs.stage.result == 'success' && needs.plan.outputs.mac == 'true' }}
+    if: ${{ !cancelled() && needs.stage.result == 'success' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
