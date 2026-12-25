@@ -11816,6 +11816,106 @@ test "FnConstants: Device and C exporter route validated *const FnConstants thro
     try std.testing.expectEqual(calls, Rec.with_fc);
 }
 
+test "PipelineCache: getOrCompileBundleFc isolates distinct model constants and fails red without fc in cache key" {
+    const Rec = struct {
+        var next_handle: usize = 0x1000;
+        var plain_calls: u32 = 0;
+        var fc_calls: u32 = 0;
+        var last_fc: qs.FnConstants = .{};
+
+        fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            plain_calls += 1;
+            next_handle += 0x10;
+            return .{ .raw = @ptrFromInt(next_handle), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
+        }
+        fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, fc: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            fc_calls += 1;
+            last_fc = fc.*;
+            next_handle += 0x10;
+            return .{ .raw = @ptrFromInt(next_handle), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
+        }
+        fn release(_: *anyopaque) void {}
+        const vt: qs.backend.VTable = blk: {
+            var v = qs.backend.cuda.vtable;
+            v.kind = .metal;
+            v.kernelCompile = compile;
+            v.kernelCompileFc = compileFc;
+            v.kernelRelease = release;
+            break :blk v;
+        };
+    };
+
+    const env_snap = try qs.config.snapshot();
+    const dev: qs.Device = .{ .vt = &Rec.vt, .raw = @ptrFromInt(0x100), .info = .{}, .env = env_snap };
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = "qs_fus__model_fc_test",
+        .msl_source = "kernel void qs_fus__model_fc_test() {}",
+        .math_mode = .mlx_safe,
+    };
+
+    var cache = qs.PipelineCache.init(std.testing.allocator);
+    defer cache.deinit();
+
+    // Model A: K=2048, KG=8; Model B: K=4096, KG=16.
+    var fc_a: qs.FnConstants = .{};
+    try fc_a.putUint32(0, 2048);
+    try fc_a.putUint32(1, 8);
+    var fc_a_reordered: qs.FnConstants = .{};
+    try fc_a_reordered.putUint32(1, 8);
+    try fc_a_reordered.putUint32(0, 2048);
+    var fc_b: qs.FnConstants = .{};
+    try fc_b.putUint32(0, 4096);
+    try fc_b.putUint32(1, 16);
+    var fc_missing: qs.FnConstants = .{};
+    try fc_missing.putUint32(0, 8192);
+
+    // 1. Distinct K values MUST compile distinct pipelines and NEVER share a cache entry.
+    const p_a = try cache.getOrCompileBundleFc(dev, bundle, &fc_a);
+    const p_b = try cache.getOrCompileBundleFc(dev, bundle, &fc_b);
+    const p_none = try cache.getOrCompileBundle(dev, bundle);
+    try std.testing.expect(p_a.raw != p_b.raw);
+    try std.testing.expect(p_a.raw != p_none.raw);
+    try std.testing.expect(p_b.raw != p_none.raw);
+    try std.testing.expectEqual(@as(u32, 2), Rec.fc_calls);
+    try std.testing.expectEqual(@as(u32, 1), Rec.plain_calls);
+    try std.testing.expectEqual(@as(usize, 3), cache.count());
+
+    // 2. Canonical order and repeat lookups hit the exact same cached pipeline without recompiling.
+    const p_a_hit = try cache.getOrCompileBundleFc(dev, bundle, &fc_a_reordered);
+    const p_b_hit = try cache.getOrCompileBundleFc(dev, bundle, &fc_b);
+    try std.testing.expectEqual(p_a.raw, p_a_hit.raw);
+    try std.testing.expectEqual(p_b.raw, p_b_hit.raw);
+    try std.testing.expectEqual(@as(u32, 2), Rec.fc_calls);
+
+    // 3. findBundleFc distinguishes each constant set and returns null for uncompiled K=8192.
+    try std.testing.expectEqual(p_a.raw, cache.findBundleFc(dev, bundle, &fc_a).?.raw);
+    try std.testing.expectEqual(p_b.raw, cache.findBundleFc(dev, bundle, &fc_b).?.raw);
+    try std.testing.expectEqual(p_none.raw, cache.findBundleFc(dev, bundle, &.none).?.raw);
+    try std.testing.expect(cache.findBundleFc(dev, bundle, &fc_missing) == null);
+
+    // 4. Dynamic hashKeyFc / getOrCompileFc also isolate distinct K values.
+    const d_a = try cache.getOrCompileFc(dev, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_a);
+    const d_b = try cache.getOrCompileFc(dev, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_b);
+    try std.testing.expect(d_a.raw != d_b.raw);
+    try std.testing.expectEqual(qs.PipelineCache.hashKey(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe), qs.PipelineCache.hashKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &.none));
+    try std.testing.expect(qs.PipelineCache.hashKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_a) != qs.PipelineCache.hashKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_b));
+
+    // 5. Red-first negative proof: omitting fc from the cache key (hashStaticKey) collides
+    //    Model A (K=2048) and Model B (K=4096) onto the same key, whereas hashStaticKeyFc separates them.
+    const buggy_key_a = qs.PipelineCache.hashStaticKey(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe);
+    const buggy_key_b = qs.PipelineCache.hashStaticKey(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe);
+    try std.testing.expectEqual(buggy_key_a, buggy_key_b);
+    const fixed_key_a = qs.PipelineCache.hashStaticKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_a);
+    const fixed_key_b = qs.PipelineCache.hashStaticKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_b);
+    try std.testing.expect(fixed_key_a != fixed_key_b);
+    try std.testing.expect(fixed_key_a != buggy_key_a);
+
+    // 6. Device.compileBundleFc forwards fc directly and returns distinct handles.
+    const direct_a = try dev.compileBundleFc(bundle, &fc_a);
+    const direct_b = try dev.compileBundleFc(bundle, &fc_b);
+    try std.testing.expect(direct_a.raw != direct_b.raw);
+}
+
 test "plugin_boundary: acceptStruct, acceptStr, acceptLen, selfImage, and acceptCode" {
     const pb = qs.plugin_boundary;
     const Dummy = extern struct { a: u32, b: u32 };

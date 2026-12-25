@@ -245,6 +245,7 @@ fn makeMapGraph(
                 .smem_decls = &.{},
                 .metal_attrs = metal_attrs,
                 .metal_std = metal_std,
+                .fn_const_params = &.{},
                 .cpu_ref = refNoop,
                 .impls = metalOnly(core_sym, core_hdr),
                 .consumed_slots = tree.MapConsumedSlots.standard,

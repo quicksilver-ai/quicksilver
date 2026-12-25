@@ -1876,3 +1876,170 @@ test "gpu: #577 DRF-07 RingKvStore pins bf16 sNaN payloads (0x7f81/0xff81) bit-i
     try std.testing.expectEqual(@as(u16, 0x7f81), (try exp_op.logical(u16))[0]);
     try case.finish();
 }
+
+var g_bundle_fc_metallib_buf: [131072]u8 = undefined;
+
+test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache isolation, and AOT metallib rt_jit=0" {
+    const kg_common = @import("quickgroup_common");
+    const kg_fusion = @import("quickgroup_fusion");
+    const fc_probe_metallib = @import("fc_probe_metallib");
+    const g = kg_fusion.graphs;
+
+    var ctx = qs.Context.initBackend(std.testing.allocator, .metal) catch |err| return common.handleMissingDevice(err);
+    defer ctx.deinit();
+
+    // 1. Assemble an opt-in fn_const_params KGDAG unit from `smoke_map_scaled` with ONLY
+    //    `total_elems` promoted to a Metal function constant (`scale` stays a runtime param).
+    const fc_root = comptime g.graph_smoke_map_scaled.single.withFnConstParams(&.{"total_elems"});
+    const fc_abi = comptime kg_fusion.params.deriveRootAbiLayout(fc_root, .metal);
+    const abi_body = try kg_fusion.codegen.emitRootHeaderBody(std.testing.allocator, fc_root, fc_abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(abi_body);
+    const dev_body = try kg_fusion.codegen.emitDeviceKernelBody(std.testing.allocator, fc_root, fc_abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(dev_body);
+    const msl_src = try kg_common.assemblePortableUnits(std.testing.allocator, &.{
+        .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER },
+        .{ .name = "smoke_map_scaled_fc_metal.hpp", .source = abi_body },
+        .{ .name = "fusion/map_core.qkh.hpp", .source = @embedFile("fusion_map_core_qkh") },
+        .{ .name = "fusion/smoke_bf16_hooks.qkh.hpp", .source = @embedFile("fusion_smoke_bf16_hooks_qkh") },
+        .{ .name = "smoke_map_scaled_fc_metal.qk.hpp", .source = dev_body },
+    });
+    defer std.testing.allocator.free(msl_src);
+
+    var fc_64: qs.FnConstants = .{};
+    try kg_fusion.params.putFnConst(fc_root, "total_elems", &fc_64, @as(u32, 64));
+    var fc_128: qs.FnConstants = .{};
+    try kg_fusion.params.putFnConst(fc_root, "total_elems", &fc_128, @as(u32, 128));
+
+    const pso_64 = try ctx.pipelines.getOrCompileFc(ctx.dev, msl_src, "qs_fus__smoke_map_scaled", .fast, &fc_64);
+    const pso_128 = try ctx.pipelines.getOrCompileFc(ctx.dev, msl_src, "qs_fus__smoke_map_scaled", .fast, &fc_128);
+    const pso_none = try ctx.pipelines.getOrCompileFc(ctx.dev, msl_src, "qs_fus__smoke_map_scaled", .fast, &.none);
+    try std.testing.expect(pso_64.raw != pso_128.raw);
+    try std.testing.expect(pso_64.raw != pso_none.raw);
+    try std.testing.expect(pso_128.raw != pso_none.raw);
+
+    // Unknown function constant index must fail closed.
+    var fc_bad: qs.FnConstants = .{};
+    try fc_bad.putUint32(7, 42);
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.pipelines.getOrCompileFc(ctx.dev, msl_src, "qs_fus__smoke_map_scaled", .fast, &fc_bad),
+    );
+
+    const n_max: usize = 128;
+    const scale: f32 = 2.0;
+    const sentinel: u16 = 0x5A5A;
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+    const x_in = try arena.allocTensor(&.{@intCast(n_max)}, .bfloat16);
+    const y_64 = try arena.allocTensor(&.{@intCast(n_max)}, .bfloat16);
+    const y_128 = try arena.allocTensor(&.{@intCast(n_max)}, .bfloat16);
+    const y_none = try arena.allocTensor(&.{@intCast(n_max)}, .bfloat16);
+    for (x_in.hostSlice(u16).?, 0..) |*v, i| {
+        v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.25);
+    }
+    @memset(y_64.hostSlice(u16).?, sentinel);
+    @memset(y_128.hostSlice(u16).?, sentinel);
+    @memset(y_none.hostSlice(u16).?, sentinel);
+
+    const tt = qs.op_contract.mintTestTicket();
+    const slot_x = fusionBufSlot(fc_root, "x_in");
+    const slot_out = fusionBufSlot(fc_root, "out_buf");
+    const slot_p = fusionParamsSlot(fc_root);
+
+    // Pass runtime total_elems=128 to pso_64: because pso_64 specialized total_elems=64 via
+    // [[function_constant(0)]], elements 64..127 MUST remain untouched sentinel (proving hardware FC took effect).
+    const p_128: g.SmokeMapScaledParams = .{ .total_elems = 128, .scale = scale };
+    const p_96: g.SmokeMapScaledParams = .{ .total_elems = 96, .scale = scale };
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso_64);
+        try enc.setTensorReadOnly(x_in, slot_x);
+        try enc.setTensor(y_64, slot_out);
+        try enc.setValue(g.SmokeMapScaledParams, &p_128, slot_p);
+        try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
+
+        try enc.bindPipeline(tt, pso_128);
+        try enc.setTensorReadOnly(x_in, slot_x);
+        try enc.setTensor(y_128, slot_out);
+        try enc.setValue(g.SmokeMapScaledParams, &p_128, slot_p);
+        try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
+
+        try enc.bindPipeline(tt, pso_none);
+        try enc.setTensorReadOnly(x_in, slot_x);
+        try enc.setTensor(y_none, slot_out);
+        try enc.setValue(g.SmokeMapScaledParams, &p_96, slot_p);
+        try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const xs = x_in.hostSlice(u16).?;
+    for (0..n_max) |i| {
+        const want = qs.f32ToBf16(qs.bf16ToF32(xs[i]) * scale);
+        try std.testing.expectEqual(want, y_128.hostSlice(u16).?[i]);
+        if (i < 64) {
+            try std.testing.expectEqual(want, y_64.hostSlice(u16).?[i]);
+        } else {
+            try std.testing.expectEqual(sentinel, y_64.hostSlice(u16).?[i]);
+        }
+        if (i < 96) {
+            try std.testing.expectEqual(want, y_none.hostSlice(u16).?[i]);
+        } else {
+            try std.testing.expectEqual(sentinel, y_none.hostSlice(u16).?[i]);
+        }
+    }
+
+    // 2. AOT prebuilt .metallib specialization via getOrCompileBundleFc with zero runtime JIT (rt_jit == 0).
+    if (comptime fc_probe_metallib.precompile_enabled and fc_probe_metallib.entries.len >= 1) {
+        const probe_bytes = fc_probe_metallib.entries[0].metallib;
+        try std.testing.expect(probe_bytes.len <= g_bundle_fc_metallib_buf.len);
+        @memcpy(g_bundle_fc_metallib_buf[0..probe_bytes.len], probe_bytes);
+        const owned = g_bundle_fc_metallib_buf[0..probe_bytes.len];
+        const fake_src = "// qs-aot-bundle-fc-test-unit\n";
+        const lv = ctx.dev.info.api_version;
+        const manifest = [_]qs.PrecompiledEntry{
+            qs.PrecompiledEntry.init(qs.metal_units.sourceSha256(fake_src), lv, .fast),
+        };
+        try ctx.dev.registerPrecompiledLibrary(owned, &manifest);
+
+        const bundle: qs.KernelBundle = .{
+            .fn_name_z = "fc_opt_k",
+            .msl_source = fake_src,
+            .math_mode = .fast,
+        };
+        var fc_a: qs.FnConstants = .{};
+        try fc_a.putUint32(5, 10);
+        var fc_b: qs.FnConstants = .{};
+        try fc_b.putUint32(5, 42);
+
+        const rt_before = ctx.dev.runtimeCompileCount();
+        const pa = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle, &fc_a);
+        const pb = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle, &fc_b);
+        const p0 = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle, &.none);
+        try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+        try std.testing.expect(pa.raw != pb.raw and pa.raw != p0.raw and pb.raw != p0.raw);
+        try std.testing.expectEqual(pa.raw, ctx.pipelines.findBundleFc(ctx.dev, bundle, &fc_a).?.raw);
+        try std.testing.expectEqual(pb.raw, ctx.pipelines.findBundleFc(ctx.dev, bundle, &fc_b).?.raw);
+
+        const out_a = try arena.allocTensor(&.{1}, .uint32);
+        const out_b = try arena.allocTensor(&.{1}, .uint32);
+        const out_0 = try arena.allocTensor(&.{1}, .uint32);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pa);
+        try enc.setTensor(out_a, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        try enc.bindPipeline(tt, pb);
+        try enc.setTensor(out_b, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        try enc.bindPipeline(tt, p0);
+        try enc.setTensor(out_0, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(@as(u32, 25), out_a.hostSlice(u32).?[0]);
+        try std.testing.expectEqual(@as(u32, 57), out_b.hostSlice(u32).?[0]);
+        try std.testing.expectEqual(@as(u32, 15), out_0.hostSlice(u32).?[0]);
+    }
+}

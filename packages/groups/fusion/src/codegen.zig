@@ -693,6 +693,15 @@ fn writeRootHeader(
         try w.writeByte('\n');
     }
 
+    if (backend == .metal and abi.fn_consts.len > 0) {
+        try w.writeAll(
+            "#if defined(__METAL_VERSION__)\n" ++
+                "#undef QS_PARAM_REF\n" ++
+                "#define QS_PARAM_REF(T) const thread T&\n" ++
+                "#endif\n\n",
+        );
+    }
+
     // Forward-declare compute hook structs and guarded narrowed Ctx structs via tree.walk.
     var fwd_v: ForwardDeclVisitor = .{ .w = w };
     try tree.walk(root, &fwd_v);
@@ -729,6 +738,15 @@ fn writeRootHeader(
     try w.print("    QS_STATIC_CONSTEXPR qs_u32 slot_params = {d}u;\n", .{abi.params_buffer_index});
     try w.print("    QS_STATIC_CONSTEXPR qs_u32 buffer_count = {d}u;\n", .{abi.buffers.len});
     try w.writeAll("};\n\n");
+
+    if (backend == .metal and abi.fn_consts.len > 0) {
+        try w.writeAll("struct FnConstSlots {\n");
+        for (abi.fn_consts) |fc| {
+            try w.print("    QS_STATIC_CONSTEXPR qs_u32 fc__{s} = {d}u;\n", .{ fc.name, fc.index });
+        }
+        try w.print("    QS_STATIC_CONSTEXPR qs_u32 count = {d}u;\n", .{abi.fn_consts.len});
+        try w.writeAll("};\n\n");
+    }
 
     // 3. Register-space typed buffer bindings struct + execution coordinates.
     try w.writeAll("struct Bindings {\n");
@@ -960,6 +978,8 @@ pub fn emitDeviceKernelBody(
     });
 
     const emit_params_arg = abi.hasParamsBinding();
+    const use_fn_consts = (backend == .metal and abi.fn_consts.len > 0);
+    if (use_fn_consts and !emit_params_arg) return error.FnConstRequiresParams;
     if (!emit_params_arg) {
         try w.print(
             "#if defined(__METAL_VERSION__)\n" ++
@@ -969,6 +989,18 @@ pub fn emitDeviceKernelBody(
                 "#endif\n\n",
             .{ rid, be_name, rid, rid, be_name, rid },
         );
+    }
+    if (use_fn_consts) {
+        try w.writeAll("#if defined(__METAL_VERSION__)\n");
+        for (abi.fn_consts) |fc| {
+            try w.print("constant {s} qs__fc__{s}__{s} [[function_constant({d})]];\n", .{
+                fc.cpp_type,
+                rid,
+                fc.name,
+                fc.index,
+            });
+        }
+        try w.writeAll("#endif\n\n");
     }
 
     const metal_attr_profile: c.MetalAttrProfile = switch (root) {
@@ -1008,8 +1040,44 @@ pub fn emitDeviceKernelBody(
         }
     }
     try w.writeAll(" };\n");
-    const params_expr = if (emit_params_arg) "qs__params" else try std.fmt.allocPrint(allocator, "qs__empty_params__{s}", .{rid});
-    defer if (!emit_params_arg) allocator.free(params_expr);
+    if (use_fn_consts) {
+        try w.writeAll("#if defined(__METAL_VERSION__)\n");
+        try w.print("    const ::qs_gen__{s}__{s}::Params qs__p_eff = {{\n", .{ rid, be_name });
+        for (abi.param_fields, 0..) |f, fi| {
+            const sep = if (fi + 1 < abi.param_fields.len) "," else "";
+            var is_fc = false;
+            for (abi.fn_consts) |fc| {
+                if (std.mem.eql(u8, fc.name, f.name)) {
+                    is_fc = true;
+                    break;
+                }
+            }
+            if (is_fc) {
+                try w.print("        is_function_constant_defined(qs__fc__{s}__{s}) ? qs__fc__{s}__{s} : qs__params.", .{
+                    rid,
+                    f.name,
+                    rid,
+                    f.name,
+                });
+                try emitOperandIdent(w, f.name);
+                try w.print("{s}\n", .{sep});
+            } else {
+                try w.writeAll("        qs__params.");
+                try emitOperandIdent(w, f.name);
+                try w.print("{s}\n", .{sep});
+            }
+        }
+        try w.writeAll("    };\n#else\n");
+        try w.print("    const ::qs_gen__{s}__{s}::Params& qs__p_eff = qs__params;\n", .{ rid, be_name });
+        try w.writeAll("#endif\n");
+    }
+    const params_expr = if (use_fn_consts)
+        "qs__p_eff"
+    else if (emit_params_arg)
+        "qs__params"
+    else
+        try std.fmt.allocPrint(allocator, "qs__empty_params__{s}", .{rid});
+    defer if (!emit_params_arg and !use_fn_consts) allocator.free(params_expr);
     if (root == .matmul) {
         try w.print(
             "    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::{s}::template smem_bytes<::qs_gen__{s}__{s}::Binding>()) __attribute__((aligned(16)));\n" ++
@@ -1112,6 +1180,15 @@ pub fn emitHorizontalHeaderBody(
     try w.print("    QS_STATIC_CONSTEXPR qs_u32 slot_params = {d}u;\n", .{abi.params_buffer_index});
     try w.print("    QS_STATIC_CONSTEXPR qs_u32 buffer_count = {d}u;\n", .{abi.buffers.len});
     try w.writeAll("};\n\n");
+
+    if (backend == .metal and abi.fn_consts.len > 0) {
+        try w.writeAll("struct FnConstSlots {\n");
+        for (abi.fn_consts) |fc| {
+            try w.print("    QS_STATIC_CONSTEXPR qs_u32 fc__{s} = {d}u;\n", .{ fc.name, fc.index });
+        }
+        try w.print("    QS_STATIC_CONSTEXPR qs_u32 count = {d}u;\n", .{abi.fn_consts.len});
+        try w.writeAll("};\n\n");
+    }
     try w.print("}} // namespace qs_gen__{s}__{s}\n\n", .{ hid, be_name });
 
     try w.print("#define QS_ARGS__{s}__{s} \\\n", .{ hid, be_name });
@@ -1300,6 +1377,7 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
             .buffers = &.{},
             .params_buffer_index = 0,
             .has_scalars = false,
+            .fn_consts = &.{},
         };
         try std.testing.expect(!zero_buf_abi.has_scalars);
         try std.testing.expect(zero_buf_abi.hasParamsBinding());
@@ -1486,4 +1564,65 @@ test "codegen: emitHorizontalDeviceKernelBody rejects mismatched branch ABI coun
             try std.testing.expect(std.mem.indexOf(u8, body, "QS_KERNEL qs_fus__x3_horizontal_sibling(") != null);
         }
     }.runEmit, .{ h, habi, &br_abis });
+}
+
+test "codegen: opt-in fn_const_params emits Metal function constants while leaving untouched and non-Metal shaders unchanged" {
+    const graphs = @import("graphs.zig");
+    const base_root = graphs.graph_smoke_map_scaled.single; // scalars: total_elems (u32), scale (f32)
+    const fc_root = comptime base_root.withFnConstParams(&.{"total_elems"});
+
+    // 1. Untouched graph emits zero function_constant declarations or QS_PARAM_REF override.
+    const base_abi = comptime params.deriveRootAbiLayout(base_root, .metal);
+    const base_hdr = try emitRootHeaderBody(std.testing.allocator, base_root, base_abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(base_hdr);
+    const base_dev = try emitDeviceKernelBody(std.testing.allocator, base_root, base_abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(base_dev);
+    try std.testing.expect(std.mem.indexOf(u8, base_hdr, "#undef QS_PARAM_REF") == null);
+    try std.testing.expect(std.mem.indexOf(u8, base_hdr, "FnConstSlots") == null);
+    try std.testing.expect(std.mem.indexOf(u8, base_dev, "function_constant") == null);
+    try std.testing.expect(std.mem.indexOf(u8, base_dev, "qs__p_eff") == null);
+
+    // 2. Opt-in graph on Metal emits QS_PARAM_REF thread-ref override, FnConstSlots, optional
+    //    function_constant(0) ONLY for total_elems, and qs__p_eff preserving runtime scale.
+    const fc_abi = comptime params.deriveRootAbiLayout(fc_root, .metal);
+    const fc_hdr = try emitRootHeaderBody(std.testing.allocator, fc_root, fc_abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(fc_hdr);
+    const fc_dev = try emitDeviceKernelBody(std.testing.allocator, fc_root, fc_abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(fc_dev);
+    try std.testing.expect(std.mem.indexOf(u8, fc_hdr, "#undef QS_PARAM_REF\n#define QS_PARAM_REF(T) const thread T&") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_hdr, "QS_STATIC_CONSTEXPR qs_u32 fc__total_elems = 0u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_hdr, "fc__scale") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_dev, "constant qs_u32 qs__fc__smoke_map_scaled__total_elems [[function_constant(0)]];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_dev, "is_function_constant_defined(qs__fc__smoke_map_scaled__total_elems) ? qs__fc__smoke_map_scaled__total_elems : qs__params.qs__op_total_elems,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_dev, "        qs__params.qs__op_scale\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_dev, "(qs__b, qs__p_eff QS_METAL_PASS_ATTRS);") != null);
+
+    // 3. Non-Metal backend (.cuda) is byte-identical with or without fn_const_params.
+    const cuda_base_hdr = try emitRootHeaderBody(std.testing.allocator, base_root, comptime params.deriveRootAbiLayout(base_root, .cuda), .fast_lossless, .cuda);
+    defer std.testing.allocator.free(cuda_base_hdr);
+    const cuda_fc_hdr = try emitRootHeaderBody(std.testing.allocator, fc_root, comptime params.deriveRootAbiLayout(fc_root, .cuda), .fast_lossless, .cuda);
+    defer std.testing.allocator.free(cuda_fc_hdr);
+    try std.testing.expectEqualStrings(cuda_base_hdr, cuda_fc_hdr);
+    const cuda_base_dev = try emitDeviceKernelBody(std.testing.allocator, base_root, comptime params.deriveRootAbiLayout(base_root, .cuda), .fast_lossless, .cuda);
+    defer std.testing.allocator.free(cuda_base_dev);
+    const cuda_fc_dev = try emitDeviceKernelBody(std.testing.allocator, fc_root, comptime params.deriveRootAbiLayout(fc_root, .cuda), .fast_lossless, .cuda);
+    defer std.testing.allocator.free(cuda_fc_dev);
+    try std.testing.expectEqualStrings(cuda_base_dev, cuda_fc_dev);
+}
+
+test "error-path: emitDeviceKernelBody refuses fn_consts when hasParamsBinding is false" {
+    const graphs = @import("graphs.zig");
+    const root = graphs.graph_qwen4_smp05_bf16_w8_m1.single;
+    var bad_abi = comptime params.deriveRootAbiLayout(root, .metal);
+    const bogus_fc = [_]params.FnConstBinding{.{
+        .index = 0,
+        .name = "k_dim",
+        .role = .scalar_u32,
+        .cpp_type = "qs_u32",
+    }};
+    bad_abi.fn_consts = &bogus_fc;
+    try std.testing.expectError(
+        error.FnConstRequiresParams,
+        emitDeviceKernelBody(std.testing.allocator, root, bad_abi, .fast_lossless, .metal),
+    );
 }

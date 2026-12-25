@@ -208,9 +208,13 @@ pub const Device = struct {
     }
 
     pub fn compileBundle(self: Device, bundle: KernelBundle) Error!Pipeline {
+        return self.compileBundleFc(bundle, &.none);
+    }
+
+    pub fn compileBundleFc(self: Device, bundle: KernelBundle, fc: *const FnConstants) Error!Pipeline {
         try bundle.preflight(self.vt.kind);
         const target = bundle.sourceFor(self.vt.kind) orelse return Error.UnsupportedOperation;
-        return self.compileKernel(target.lang, target.src, bundle.fn_name_z, bundle.math_mode);
+        return self.compileKernelFc(target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
     }
 
     /// Metal convenience wrapper compiling an MSL source string directly.
@@ -459,6 +463,18 @@ pub const PipelineCache = struct {
     }
 
     pub fn hashKey(kind: BackendKind, lang: KernelLanguage, source: []const u8, fn_name: []const u8, math_mode: MathMode) u64 {
+        return hashKeyFc(kind, lang, source, fn_name, math_mode, &.none);
+    }
+
+    /// `hashKey` plus the function-constant values; the empty set gives `hashKey`.
+    pub fn hashKeyFc(
+        kind: BackendKind,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name: []const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) u64 {
         var h = std.hash.Wyhash.init(0x5153_5053_4f32_0001); // "QSPSO2"
         h.update(&.{ @intFromEnum(kind), @intFromEnum(lang), @intCast(@intFromEnum(math_mode)) });
         const src_len: u64 = source.len;
@@ -467,6 +483,7 @@ pub const PipelineCache = struct {
         const fn_len: u64 = fn_name.len;
         h.update(std.mem.asBytes(&fn_len));
         h.update(fn_name);
+        h.update(std.mem.sliceAsBytes(fc.slice()));
         return h.final();
     }
 
@@ -726,8 +743,20 @@ pub const PipelineCache = struct {
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
     ) Error!Pipeline {
-        const key = hashKey(dev.vt.kind, lang, source, fn_name_z, math_mode);
-        return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode, &.none);
+        return self.getOrCompileLangFc(dev, lang, source, fn_name_z, math_mode, &.none);
+    }
+
+    pub fn getOrCompileLangFc(
+        self: *PipelineCache,
+        dev: Device,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        const key = hashKeyFc(dev.vt.kind, lang, source, fn_name_z, math_mode, fc);
+        return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode, fc);
     }
 
     /// Zero-full-source-hash lookup/compile for immutable static / `@embedFile` shader sources.
@@ -763,7 +792,33 @@ pub const PipelineCache = struct {
 
     /// The pipeline if it was compiled before.
     pub fn findStatic(self: *PipelineCache, dev: Device, lang: KernelLanguage, k: StaticKey) ?Pipeline {
-        return self.find(hashStaticKey(dev.vt.kind, lang, k.source, k.name, k.math_mode));
+        return self.findStaticFc(dev, lang, k, &.none);
+    }
+
+    /// The specialized pipeline if it was compiled before with exact constant set `fc`.
+    pub fn findStaticFc(
+        self: *PipelineCache,
+        dev: Device,
+        lang: KernelLanguage,
+        k: StaticKey,
+        fc: *const FnConstants,
+    ) ?Pipeline {
+        return self.find(hashStaticKeyFc(dev.vt.kind, lang, k.source, k.name, k.math_mode, fc));
+    }
+
+    /// The specialized bundle pipeline if it was compiled before with exact constant set `fc`.
+    pub fn findBundleFc(
+        self: *PipelineCache,
+        dev: Device,
+        bundle: KernelBundle,
+        fc: *const FnConstants,
+    ) ?Pipeline {
+        const target = bundle.sourceFor(dev.vt.kind) orelse return null;
+        return self.findStaticFc(dev, target.lang, .{
+            .source = target.src,
+            .name = bundle.fn_name_z,
+            .math_mode = bundle.math_mode,
+        }, fc);
     }
 
     /// The pipeline of a key from `hashKey` or `hashStaticKey` if it was compiled before.
@@ -781,8 +836,30 @@ pub const PipelineCache = struct {
         dev: Device,
         bundle: KernelBundle,
     ) Error!Pipeline {
+        return self.getOrCompileBundleFc(dev, bundle, &.none);
+    }
+
+    /// `getOrCompileBundle` specialized with Metal function constants `fc`; each distinct
+    /// constant set hashes to its own cache entry (Ruling #1/#5).
+    pub fn getOrCompileBundleFc(
+        self: *PipelineCache,
+        dev: Device,
+        bundle: KernelBundle,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
         const target = bundle.sourceFor(dev.vt.kind) orelse return Error.UnsupportedOperation;
-        return self.getOrCompileStatic(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode);
+        return self.getOrCompileStaticFc(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
+    }
+
+    /// Background pre-warm variant of `getOrCompileBundleFc` (`#1477`).
+    pub fn getOrCompileBundleFcBackground(
+        self: *PipelineCache,
+        dev: Device,
+        bundle: KernelBundle,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        const target = bundle.sourceFor(dev.vt.kind) orelse return Error.UnsupportedOperation;
+        return self.getOrCompileStaticFcBackground(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
     }
 
     /// MSL convenience entry point (Metal backend).
@@ -794,6 +871,18 @@ pub const PipelineCache = struct {
         math_mode: MathMode,
     ) Error!Pipeline {
         return self.getOrCompileLang(dev, .msl, source, fn_name_z, math_mode);
+    }
+
+    /// MSL convenience entry point with function constants (Metal backend).
+    pub fn getOrCompileFc(
+        self: *PipelineCache,
+        dev: Device,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        return self.getOrCompileLangFc(dev, .msl, source, fn_name_z, math_mode, fc);
     }
 
     pub fn count(self: *PipelineCache) usize {
