@@ -335,3 +335,62 @@ else
   echo "FAIL test 4: cc and python3 are required for second-SIGINT test" >&2
   exit 1
 fi
+
+# Test 5 (#1656): an engine that declares its options. `recipe help` lists them,
+# and a wrong option stops qsrv before it opens the tokenizer.
+cat > "$tmp/engine.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+size_t qs_engine_options_schema_v1(uint8_t *out, size_t cap) {
+  static const char list[] =
+      "{\"schema\":1,\"options\":[{\"name\":\"prefill_chunk\",\"type\":\"integer\","
+      "\"default\":512,\"min\":1,\"help\":\"Prompt tokens per chunk.\"}]}";
+  if (out && cap >= sizeof(list) - 1) memcpy(out, list, sizeof(list) - 1);
+  return sizeof(list) - 1;
+}
+EOF
+"$sig_cc" -shared -fPIC "$tmp/engine.c" -o "$tmp/libengine.so"
+
+run_with_engine() {
+  (
+    cd "$tmp/empty"
+    env -u QPK_DEVICE -u QSRV_RECIPE \
+      QUICKDEVICE_FILE="$tmp/device.yaml" \
+      QUICKSILVER_ENDPOINT=metal \
+      "$qsrv_bin" "$@"
+  ) >"$tmp/engine.log" 2>&1
+}
+
+expect_line() {
+  if ! grep -Fq -- "$1" "$tmp/engine.log"; then
+    echo "FAIL test 5: expected '$1' in:" >&2
+    cat "$tmp/engine.log" >&2
+    exit 1
+  fi
+}
+
+run_with_engine recipe help --engine "$tmp/libengine.so"
+expect_line "Prompt tokens per chunk."
+expect_line "Default: 512 (min: 1)"
+
+run_with_engine recipe help --engine "$tmp/missing.so"
+expect_line "missing or cannot be loaded"
+
+if run_with_engine --engine "$tmp/libengine.so" --model "$tmp/empty" --engine-options '{"prefil_chunk":1}'; then
+  echo "FAIL test 5: qsrv accepted an unknown engine option" >&2
+  exit 1
+fi
+expect_line 'unknown engine option "prefil_chunk"; the engine accepts: prefill_chunk (set in --engine-options)'
+if grep -Fq "tokenizer" "$tmp/engine.log"; then
+  echo "FAIL test 5: qsrv opened the tokenizer before it refused the option:" >&2
+  cat "$tmp/engine.log" >&2
+  exit 1
+fi
+
+if run_with_engine --engine "$tmp/libengine.so" --model "$tmp/empty" --engine-options '{"prefill_chunk":1}'; then
+  echo "FAIL test 5: qsrv started without a tokenizer" >&2
+  exit 1
+fi
+expect_line "tokenizer"
+echo "PASS test 5: recipe help lists the engine's options and a wrong option is refused before the tokenizer"
