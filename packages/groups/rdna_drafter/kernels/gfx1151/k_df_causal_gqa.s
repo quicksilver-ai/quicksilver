@@ -574,7 +574,4 @@ k_df_causal_gqa:
     .amdhsa_float_denorm_mode_16_64 3
     .amdhsa_ieee_mode 0
     .amdhsa_dx10_clamp 0
-    .amdhsa_workgroup_processor_mode 1
-    .amdhsa_memory_ordered 1
-    .amdhsa_forward_progress 1
 .end_amdhsa_kernel
