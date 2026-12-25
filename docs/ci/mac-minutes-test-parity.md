@@ -487,7 +487,6 @@ Every step moved to `test-portable` (11 steps) and every package moved to `PORTA
 | `macos-gpu (macos_arm64)` | `./zig-out/bin/qquant --version` | `macos-ci (macos_arm64)` | `verbatim` | - |
 | `macos-gpu (macos_arm64)` | `./zig-out/bin/qquant formats` | `macos-ci (macos_arm64)` | `verbatim` | - |
 | `macos-gpu (macos_arm64)` | `./zig-out/bin/qquant plans` | `macos-ci (macos_arm64)` | `verbatim` | - |
-| `macos-gpu (macos_arm64)` | `./zig-out/bin/qquant bench` | `macos-ci (macos_arm64)` | `verbatim` | - |
 | `macos-gpu (macos_arm64)` | `scripts/ci/run-test scripts/test-vl-d-c-gates.sh` | `macos-ci (macos_arm64)` | `verbatim` | - |
 | `macos-gpu (macos_arm64)` | `scripts/ci/run-test scripts/test-toolchain-identity.sh` | `macos-ci (macos_arm64)` | `verbatim` | - |
 | `macos-gpu (macos_arm64)` | `scripts/ci/run-test scripts/ci/test-fetch-pinned.sh` | `macos-ci (macos_arm64)` | `verbatim` | - |
