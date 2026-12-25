@@ -259,9 +259,11 @@ fn looksRelativePath(s: []const u8) bool {
 }
 
 /// Load embedded builtin package recipes (when non-empty), `<engine_pkg_dir>/recipes` (package layer),
-/// and `<project_dir>/recipes` (project layer) as ONE sealed `quickdevice.RecipeSet` via
-/// `quickdevice.loadRecipesLayered(..., "serve", ...)`.
+/// and `<project_dir>/recipes` (project layer, ONLY when `<project_dir>/quickpack.yaml` exists)
+/// as ONE sealed `quickdevice.RecipeSet` via `quickdevice.loadRecipesLayered(..., "serve", ...)`.
 /// `quickdevice` owns the R11 `recipes/<backend>/*.yaml` walk, skip list, and project-over-package override.
+/// When `project_dir` has a `recipes/` folder but no `quickpack.yaml`, it is ignored and one line is
+/// written to `warn_writer` (if non-null).
 pub fn loadServeRecipeSetWithEmbeddedDetail(
     allocator: Allocator,
     io: std.Io,
@@ -270,6 +272,7 @@ pub fn loadServeRecipeSetWithEmbeddedDetail(
     project_dir: ?[]const u8,
     conflict_out: ?*qd.devmatch.SealConflict,
     detail_out: ?*?[]u8,
+    warn_writer: ?*std.Io.Writer,
 ) qd.recipes.LoadError!qd.RecipeSet {
     if (detail_out) |slot| slot.* = null;
     var pkg_dir_owned: ?[]u8 = null;
@@ -278,18 +281,44 @@ pub fn loadServeRecipeSetWithEmbeddedDetail(
     defer if (proj_dir_owned) |p| allocator.free(p);
 
     if (engine_pkg_dir) |ed| {
-        const p = try std.fs.path.join(allocator, &.{ ed, "recipes" });
-        if (dirExists(allocator, p)) {
-            pkg_dir_owned = p;
-        } else {
-            allocator.free(p);
-        }
+        pkg_dir_owned = try std.fs.path.join(allocator, &.{ ed, "recipes" });
     }
     if (project_dir) |pd| {
         const p = try std.fs.path.join(allocator, &.{ pd, "recipes" });
         const same_as_pkg = if (pkg_dir_owned) |pk| std.mem.eql(u8, pk, p) else false;
-        if (!same_as_pkg and dirExists(allocator, p)) {
-            proj_dir_owned = p;
+        if (!same_as_pkg) {
+            const manifest_path = std.fs.path.join(allocator, &.{ pd, "quickpack.yaml" }) catch |err| {
+                allocator.free(p);
+                return err;
+            };
+            defer allocator.free(manifest_path);
+
+            const has_manifest: bool = blk_m: {
+                const mst = fsopen.statNoFollow(allocator, fsopen.CWD, manifest_path) catch |err| switch (err) {
+                    fsopen.Error.NotFound => break :blk_m false,
+                    else => {
+                        if (detail_out) |slot| {
+                            if (slot.* == null) slot.* = allocator.dupe(u8, manifest_path) catch null;
+                        }
+                        allocator.free(p);
+                        return err;
+                    },
+                };
+                break :blk_m mst.kind == .file;
+            };
+
+            if (has_manifest) {
+                proj_dir_owned = p;
+            } else {
+                if (warn_writer) |w| {
+                    if (fsopen.statNoFollow(allocator, fsopen.CWD, p)) |rst| {
+                        if (rst.kind == .directory) {
+                            w.print("qsrv: ignoring {s} (no quickpack.yaml in {s})\n", .{ p, pd }) catch {};
+                        }
+                    } else |_| {}
+                }
+                allocator.free(p);
+            }
         } else {
             allocator.free(p);
         }
@@ -302,7 +331,18 @@ pub fn loadServeRecipeSetWithEmbeddedDetail(
     const pkg_slice: []const []const u8 = if (pkg_dir_owned) |p| &.{p} else &.{};
     const proj_slice: []const []const u8 = if (proj_dir_owned) |p| &.{p} else &.{};
 
-    return qd.loadRecipesLayered(allocator, io, embedded, pkg_slice, proj_slice, "serve", conflict_out, detail_out, null);
+    var failed_path: ?[]u8 = null;
+    defer if (failed_path) |fp| allocator.free(fp);
+
+    return qd.loadRecipesLayered(allocator, io, embedded, pkg_slice, proj_slice, "serve", conflict_out, detail_out, &failed_path) catch |err| {
+        if (detail_out) |slot| {
+            if (slot.* == null) {
+                slot.* = failed_path;
+                failed_path = null;
+            }
+        }
+        return err;
+    };
 }
 
 /// Load embedded builtin package recipes (when non-empty), `<engine_pkg_dir>/recipes/<backend>/`,
@@ -315,7 +355,7 @@ pub fn loadServeRecipeSetWithEmbedded(
     project_dir: ?[]const u8,
     conflict_out: ?*qd.devmatch.SealConflict,
 ) qd.recipes.LoadError!qd.RecipeSet {
-    return loadServeRecipeSetWithEmbeddedDetail(allocator, io, embedded, engine_pkg_dir, project_dir, conflict_out, null);
+    return loadServeRecipeSetWithEmbeddedDetail(allocator, io, embedded, engine_pkg_dir, project_dir, conflict_out, null, null);
 }
 
 /// Load `<engine_pkg_dir>/recipes` (when present) and `<project_dir>/recipes` (when present)

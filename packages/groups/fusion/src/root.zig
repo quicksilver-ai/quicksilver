@@ -12,6 +12,7 @@ pub const tree = @import("tree.zig");
 pub const params = @import("params.zig");
 pub const codegen = @import("codegen.zig");
 pub const graphs = @import("graphs.zig");
+pub const gen_table = @import("gen_table.zig");
 pub const mlx_references = @import("mlx_references.zig");
 pub const mlx_graphs = @import("mlx_graphs.zig");
 pub const mlx_compiled_graphs = @import("mlx_compiled_graphs.zig");
@@ -27,6 +28,7 @@ test {
     _ = params;
     _ = codegen;
     _ = graphs;
+    _ = gen_table;
     _ = mlx_references;
     _ = mlx_graphs;
     _ = mlx_compiled_graphs;

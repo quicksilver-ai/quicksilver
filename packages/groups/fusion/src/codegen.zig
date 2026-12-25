@@ -1161,15 +1161,19 @@ pub fn collectUniqueHeadersForHorizontal(allocator: std.mem.Allocator, h: tree.H
     return list.toOwnedSlice(allocator);
 }
 
-/// Emit the single fused device kernel entrypoint for an X3 `Horizontal` sibling composite.
+/// Emit the single fused device kernel entrypoint for an X3 `Horizontal` sibling composite
+/// from runtime-supplied precomputed branch ABI layouts (zero comptime unrolling).
 /// Partitions `QS_BLOCK_IDX_X()` across each branch's disjoint `[tg_offset, tg_offset + tg_count)` slice.
 pub fn emitHorizontalDeviceKernelBody(
     allocator: std.mem.Allocator,
-    comptime h: tree.Horizontal,
-    comptime abi: params.RootAbiLayout,
-    comptime order: c.MathOrder,
-    comptime backend: c.BackendKind,
+    h: tree.Horizontal,
+    abi: params.RootAbiLayout,
+    branch_abis: []const params.RootAbiLayout,
+    order: c.MathOrder,
+    backend: c.BackendKind,
 ) ![]u8 {
+    if (branch_abis.len != h.branches.len) return error.BranchAbiCountMismatch;
+
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
@@ -1190,12 +1194,13 @@ pub fn emitHorizontalDeviceKernelBody(
         hid,
         be_name,
     });
-    const has_total_elems = comptime blk: {
-        for (abi.param_fields) |f| {
-            if (std.mem.eql(u8, f.name, "total_elems")) break :blk true;
+    var has_total_elems = false;
+    for (abi.param_fields) |f| {
+        if (std.mem.eql(u8, f.name, "total_elems")) {
+            has_total_elems = true;
+            break;
         }
-        break :blk false;
-    };
+    }
 
     try w.writeAll("    const qs_u32 qs__tg_x = QS_BLOCK_IDX_X();\n");
     if (has_total_elems) {
@@ -1206,9 +1211,8 @@ pub fn emitHorizontalDeviceKernelBody(
         try w.writeAll("    const qs_u32 qs__unit_tgs = 1u;\n");
     }
 
-    inline for (h.branches) |br| {
+    for (h.branches, branch_abis) |br, br_abi| {
         const br_id = br.root.id();
-        const br_abi = comptime params.deriveRootAbiLayout(br.root, backend);
         const core_sym = br.root.contract().cpp_symbol;
 
         try w.writeAll("    {\n");
@@ -1454,4 +1458,32 @@ test "codegen: emits eval_src_index uniform overload, multi-arg tee_store CheckS
     try std.testing.expect(std.mem.indexOf(u8, hdr, "qs_i32 eval_src_index(QS_CONST_REF(Bindings) qs__b") != null);
     try std.testing.expect(std.mem.indexOf(u8, hdr, "qs_i32 eval_src_index(Qs__V, QS_CONST_REF(Bindings) qs__b") != null);
     try std.testing.expect(std.mem.indexOf(u8, hdr, "Qs__V eval_dst_index(Qs__V qs__v,") != null);
+}
+
+test "codegen: emitHorizontalDeviceKernelBody rejects mismatched branch ABI count and survives OOM" {
+    const graphs = @import("graphs.zig");
+    const h = graphs.graph_x3_horizontal_sibling.horizontal;
+    const habi = comptime params.deriveHorizontalAbiLayout(h, .metal);
+    const br_abis = comptime blk: {
+        var abis: [h.branches.len]params.RootAbiLayout = undefined;
+        for (h.branches, 0..) |br, bi| {
+            abis[bi] = params.deriveRootAbiLayout(br.root, .metal);
+        }
+        const final = abis;
+        break :blk final;
+    };
+    try std.testing.expectError(
+        error.BranchAbiCountMismatch,
+        emitHorizontalDeviceKernelBody(std.testing.allocator, h, habi, &.{}, .fast_lossless, .metal),
+    );
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn runEmit(a: std.mem.Allocator, horiz: tree.Horizontal, layout: params.RootAbiLayout, branches: []const params.RootAbiLayout) !void {
+            const body = emitHorizontalDeviceKernelBody(a, horiz, layout, branches, .fast_lossless, .metal) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            };
+            defer a.free(body);
+            try std.testing.expect(std.mem.indexOf(u8, body, "QS_KERNEL qs_fus__x3_horizontal_sibling(") != null);
+        }
+    }.runEmit, .{ h, habi, &br_abis });
 }

@@ -1984,7 +1984,7 @@ pub fn build(b: *std.Build) void {
     const kg_fusion_gen_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/fusion_gen_main.zig"),
         .target = b.graph.host,
-        .optimize = optimize,
+        .optimize = .debug, // it runs for seconds, once: in release mode the compile takes longer than it saves
         .imports = &.{
             .{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },

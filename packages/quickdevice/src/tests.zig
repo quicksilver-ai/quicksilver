@@ -6304,3 +6304,60 @@ test "quickdevice: Strix Halo gfx1151 KFD topology, catalog entry, and fixture" 
     try std.testing.expect(p.hasFeature("rdna35"));
     try std.testing.expect(p.hasFeature("wmma_int8"));
 }
+
+test "quickdevice (#1629): unreadable entry or stat failure inside recipes folder fails closed" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    const sample_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  description: "Unsearchable backend folder probe"
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\serve:
+        \\  context_window: 4096
+        \\
+    ;
+    try tmp.dir.createDirPath(io, "recipes/metal");
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/metal/demo.yaml", .data = sample_yaml });
+
+    const recipes_dir = try std.fs.path.join(a, &.{ root_abs, "recipes" });
+    defer a.free(recipes_dir);
+
+    // 1. Any allocation failure (including inside `statNoFollow`) must return `OutOfMemory`,
+    // never silently drop `demo.yaml` and return an empty `RecipeSet`.
+    try std.testing.checkAllAllocationFailures(a, struct {
+        fn run(alloc: std.mem.Allocator, io_arg: std.Io, rdir: []const u8) !void {
+            var set = try qd.recipes.loadRecipes(alloc, io_arg, &.{rdir}, "serve", null);
+            defer set.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), set.recipes.len);
+        }
+    }.run, .{ io, recipes_dir });
+
+    // 2. Unsearchable backend folder (0o444, +r-x): fails closed with AccessDenied and records `failed_path`.
+    if (std.c.geteuid() != 0) {
+        const metal_dir_z = try std.fmt.allocPrintSentinel(a, "{s}/metal", .{recipes_dir}, 0);
+        defer a.free(metal_dir_z);
+
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(metal_dir_z.ptr, 0o444));
+        defer _ = std.c.chmod(metal_dir_z.ptr, 0o755);
+
+        var failed_path: ?[]u8 = null;
+        defer if (failed_path) |p| a.free(p);
+        try std.testing.expectError(
+            error.AccessDenied,
+            qd.recipes.loadRecipesWithDetail(a, io, &.{recipes_dir}, "serve", null, null, &failed_path),
+        );
+        try std.testing.expect(failed_path != null);
+        try std.testing.expect(std.mem.endsWith(u8, failed_path.?, "recipes/metal"));
+    }
+}

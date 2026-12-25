@@ -23,6 +23,7 @@ const tree = fusion.tree;
 const params = fusion.params;
 const codegen = fusion.codegen;
 const graphs = fusion.graphs;
+const gen_table = fusion.gen_table;
 const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
 const attn_graphs = @import("attn_graphs");
@@ -47,6 +48,10 @@ const ALL_DEVICE_SMOKE_GRAPHS =
     nax_graphs.DEVICE_SMOKE_GRAPHS ++
     ops_graphs.DEVICE_SMOKE_GRAPHS;
 
+/// Comptime-validated static tables walked at runtime by single non-monomorphized emitters.
+const AOT_MATRIX_SPECS: []const gen_table.EntrySpec = gen_table.buildEntryTable(&ALL_PHASE1_AOT_MATRIX);
+const DEVICE_GRAPH_SPECS: []const gen_table.EntrySpec = gen_table.buildEntryTable(&ALL_DEVICE_SMOKE_GRAPHS);
+
 const FUSION_INC_PREFIX = "fusion/";
 const EMBEDDED_MLX_COMPILED_PRELUDE: []const u8 = @embedFile("mlx_compiled_prelude");
 const EMBEDDED_MLX_PRELUDE_QUANTIZED: []const u8 = @embedFile("mlx_prelude_quantized");
@@ -69,11 +74,11 @@ fn emitHeaderForRoot(
     cwd: std.Io.Dir,
     out_dir_path: []const u8,
     uw: *std.Io.Writer,
-    comptime root: tree.Root,
-    comptime order: c.MathOrder,
-    comptime backend: c.BackendKind,
+    root: tree.Root,
+    abi: params.RootAbiLayout,
+    order: c.MathOrder,
+    backend: c.BackendKind,
 ) !void {
-    const abi = comptime params.deriveRootAbiLayout(root, backend);
     const hdr = try codegen.emitRootHeader(allocator, root, abi, order, backend);
     defer allocator.free(hdr);
 
@@ -92,8 +97,8 @@ fn emitHeaderForRoot(
 
 fn emitVerifyExprForRoot(
     uw: *std.Io.Writer,
-    comptime root: tree.Root,
-    comptime backend: c.BackendKind,
+    root: tree.Root,
+    backend: c.BackendKind,
     first: *bool,
 ) !void {
     const be_name = backend.endpointName();
@@ -112,39 +117,24 @@ fn emitByIdAndBackend(
     graph_id: []const u8,
     backend: c.BackendKind,
 ) ![]u8 {
-    @setEvalBranchQuota(10_000_000);
-    inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
-        if (entry.backend == backend) {
-            switch (entry.graph) {
-                .single => |root| {
-                    if (std.mem.eql(u8, graph_id, root.id())) {
-                        const abi = comptime params.deriveRootAbiLayout(root, entry.backend);
-                        return codegen.emitRootHeader(allocator, root, abi, entry.math_order, entry.backend);
+    for (AOT_MATRIX_SPECS) |spec| {
+        switch (spec) {
+            .root => |rs| {
+                if (rs.backend == backend and std.mem.eql(u8, graph_id, rs.root.id())) {
+                    return codegen.emitRootHeader(allocator, rs.root, rs.abi, rs.order, rs.backend);
+                }
+            },
+            .horizontal => |hs| {
+                if (hs.backend != backend) continue;
+                if (std.mem.eql(u8, graph_id, hs.horizontal.id)) {
+                    return codegen.emitHorizontalHeaderBody(allocator, hs.horizontal, hs.abi, hs.order, hs.backend, true);
+                }
+                for (hs.horizontal.branches, hs.branch_abis) |br, br_abi| {
+                    if (std.mem.eql(u8, graph_id, br.root.id())) {
+                        return codegen.emitRootHeader(allocator, br.root, br_abi, hs.order, hs.backend);
                     }
-                },
-                .two_stage => |ts| {
-                    if (std.mem.eql(u8, graph_id, ts.stage1.id())) {
-                        const abi = comptime params.deriveRootAbiLayout(ts.stage1, entry.backend);
-                        return codegen.emitRootHeader(allocator, ts.stage1, abi, entry.math_order, entry.backend);
-                    }
-                    if (std.mem.eql(u8, graph_id, ts.stage2.id())) {
-                        const abi = comptime params.deriveRootAbiLayout(ts.stage2, entry.backend);
-                        return codegen.emitRootHeader(allocator, ts.stage2, abi, entry.math_order, entry.backend);
-                    }
-                },
-                .horizontal => |h| {
-                    if (std.mem.eql(u8, graph_id, h.id)) {
-                        const abi = comptime params.deriveHorizontalAbiLayout(h, entry.backend);
-                        return codegen.emitHorizontalHeaderBody(allocator, h, abi, entry.math_order, entry.backend, true);
-                    }
-                    inline for (h.branches) |br| {
-                        if (std.mem.eql(u8, graph_id, br.root.id())) {
-                            const abi = comptime params.deriveRootAbiLayout(br.root, entry.backend);
-                            return codegen.emitRootHeader(allocator, br.root, abi, entry.math_order, entry.backend);
-                        }
-                    }
-                },
-            }
+                }
+            },
         }
     }
     return error.UnknownGraphBackendPair;
@@ -155,7 +145,6 @@ fn emitAllMatrixHeaders(
     io: std.Io,
     out_dir_path: []const u8,
 ) !void {
-    @setEvalBranchQuota(20_000_000);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, out_dir_path);
 
@@ -170,21 +159,16 @@ fn emitAllMatrixHeaders(
     try uw.writeAll("#include \"qs_kernel.h\"\n");
     try uw.writeAll("#include \"qs_rope_math.h\"\n\n");
 
-    inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
-        switch (entry.graph) {
-            .single => |root| try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, root, entry.math_order, entry.backend),
-            .two_stage => |ts| {
-                try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, ts.stage1, entry.math_order, entry.backend);
-                try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, ts.stage2, entry.math_order, entry.backend);
-            },
-            .horizontal => |h| {
-                inline for (h.branches) |br| {
-                    try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, br.root, entry.math_order, entry.backend);
+    for (AOT_MATRIX_SPECS) |spec| {
+        switch (spec) {
+            .root => |rs| try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, rs.root, rs.abi, rs.order, rs.backend),
+            .horizontal => |hs| {
+                for (hs.horizontal.branches, hs.branch_abis) |br, br_abi| {
+                    try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, br.root, br_abi, hs.order, hs.backend);
                 }
-                const habi = comptime params.deriveHorizontalAbiLayout(h, entry.backend);
-                const hhdr = try codegen.emitHorizontalHeaderBody(allocator, h, habi, entry.math_order, entry.backend, true);
+                const hhdr = try codegen.emitHorizontalHeaderBody(allocator, hs.horizontal, hs.abi, hs.order, hs.backend, true);
                 defer allocator.free(hhdr);
-                const hfname = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ h.id, entry.backend.endpointName() });
+                const hfname = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ hs.horizontal.id, hs.backend.endpointName() });
                 defer allocator.free(hfname);
                 const hfull = try std.fs.path.join(allocator, &.{ out_dir_path, hfname });
                 defer allocator.free(hfull);
@@ -197,16 +181,12 @@ fn emitAllMatrixHeaders(
     try uw.writeAll("\n// Instantiates CheckSig AND per-row ABI/const/slot/scalar verifiers for EVERY matrix row.\n");
     try uw.writeAll("#define QS_FUSION_VERIFY_ALL_MATRIX_ROWS() ( \\\n");
     var first = true;
-    inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
-        switch (entry.graph) {
-            .single => |root| try emitVerifyExprForRoot(uw, root, entry.backend, &first),
-            .two_stage => |ts| {
-                try emitVerifyExprForRoot(uw, ts.stage1, entry.backend, &first);
-                try emitVerifyExprForRoot(uw, ts.stage2, entry.backend, &first);
-            },
-            .horizontal => |h| {
-                inline for (h.branches) |br| {
-                    try emitVerifyExprForRoot(uw, br.root, entry.backend, &first);
+    for (AOT_MATRIX_SPECS) |spec| {
+        switch (spec) {
+            .root => |rs| try emitVerifyExprForRoot(uw, rs.root, rs.backend, &first),
+            .horizontal => |hs| {
+                for (hs.horizontal.branches) |br| {
+                    try emitVerifyExprForRoot(uw, br.root, hs.backend, &first);
                 }
             },
         }
@@ -223,16 +203,6 @@ const GeneratedFile = struct {
     data: []u8,
 };
 
-const BufferSlotSpec = struct {
-    name: []const u8,
-    index: u32,
-};
-
-const ParamFieldSpec = struct {
-    name: []const u8,
-    zig_type: []const u8,
-};
-
 const KernelModuleEntry = struct {
     rid: []const u8,
     be_name: []const u8,
@@ -242,8 +212,8 @@ const KernelModuleEntry = struct {
     math_modes: MathModeMask,
     has_params: bool,
     is_metal4: bool,
-    buffers: []const BufferSlotSpec = &.{},
-    param_fields: []const ParamFieldSpec = &.{},
+    buffers: []const params.BufferBinding = &.{},
+    param_fields: []const params.ParamFieldLayout = &.{},
     params_buffer_index: ?u32 = null,
 };
 
@@ -306,12 +276,12 @@ fn isMlxStockAllowlisted(rid: []const u8, allowlist: []const []const u8) bool {
     return false;
 }
 
-fn rootIsMetal4(comptime root: tree.Root) bool {
-    return switch (root) {
-        .matmul => true,
-        .map => |m| m.metal_std == .metal4_0,
-        .gemv => |g| g.metal_std == .metal4_0,
-        .rope => false,
+fn zigTypeForScalarRole(role: c.OperandRole) ![]const u8 {
+    return switch (role) {
+        .scalar_u32 => "u32",
+        .scalar_i32 => "i32",
+        .scalar_f32 => "f32",
+        else => error.UnsupportedScalarOperandRole,
     };
 }
 
@@ -413,13 +383,7 @@ const MathModeMask = struct {
 };
 
 fn graphBackendMask(comptime graph: tree.Graph) c.BackendMask {
-    @setEvalBranchQuota(40_000);
-    return .{
-        .metal = tree.checkBackendAvailability(graph, .metal) == .ok,
-        .cuda = tree.checkBackendAvailability(graph, .cuda) == .ok,
-        .hip = tree.checkBackendAvailability(graph, .hip) == .ok,
-        .rdna4_hsa = tree.checkBackendAvailability(graph, .rdna4_hsa) == .ok,
-    };
+    return gen_table.graphBackendMask(graph);
 }
 
 fn unionBackendMask(a: c.BackendMask, b: c.BackendMask) c.BackendMask {
@@ -660,7 +624,7 @@ fn emitFusionMetalUnitsModule(
             try zw.writeAll("        qs__empty: u32,\n");
         } else {
             for (entry.param_fields) |pf| {
-                try zw.print("        {s}: {s},\n", .{ pf.name, pf.zig_type });
+                try zw.print("        {s}: {s},\n", .{ pf.name, try zigTypeForScalarRole(pf.role) });
             }
         }
         try zw.writeAll("    };\n");
@@ -767,16 +731,17 @@ fn emitDeviceRootMsl(
     mod_entries: *std.ArrayList(KernelModuleEntry),
     manifest_units: *std.ArrayList(ManifestUnitEntry),
     manifest_headers: *std.ArrayList(ManifestHeaderEntry),
-    comptime root: tree.Root,
-    comptime avail_backends: c.BackendMask,
-    comptime order: c.MathOrder,
-    comptime backend: c.BackendKind,
-    comptime group: c.KernelGroup,
+    spec: gen_table.RootSpec,
 ) !void {
+    const root = spec.root;
+    const avail_backends = spec.avail_backends;
+    const order = spec.order;
+    const backend = spec.backend;
+    const group = spec.group;
+    const abi = spec.abi;
+    const is_metal4 = spec.is_metal4;
     const rid = root.id();
     const be_name = backend.endpointName();
-    const abi = comptime params.deriveRootAbiLayout(root, backend);
-    const is_metal4 = comptime rootIsMetal4(root);
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
     const math_modes = try MathModeMask.resolveForUnit(rid, order, group, &GRAPH_MODE_OVERRIDES, &MLX_STOCK_ALLOWLIST);
 
@@ -831,31 +796,6 @@ fn emitDeviceRootMsl(
     try mod_entries.ensureUnusedCapacity(allocator, 1);
     try manifest_units.ensureUnusedCapacity(allocator, 1);
 
-    const buf_slots = comptime blk: {
-        var buf_list: [abi.buffers.len]BufferSlotSpec = undefined;
-        for (abi.buffers, 0..) |b, bi| {
-            buf_list[bi] = .{ .name = b.name, .index = b.index };
-        }
-        const final = buf_list;
-        break :blk final;
-    };
-    const param_fields = comptime blk: {
-        var field_list: [abi.param_fields.len]ParamFieldSpec = undefined;
-        for (abi.param_fields, 0..) |pf, fi| {
-            field_list[fi] = .{
-                .name = pf.name,
-                .zig_type = switch (pf.role) {
-                    .scalar_u32 => "u32",
-                    .scalar_i32 => "i32",
-                    .scalar_f32 => "f32",
-                    else => @compileError("unsupported scalar OperandRole in fusion Params"),
-                },
-            };
-        }
-        const final = field_list;
-        break :blk final;
-    };
-
     outputs.appendAssumeCapacity(.{ .fname = flat_fname, .data = flat_src });
     mod_entries.appendAssumeCapacity(.{
         .rid = rid,
@@ -866,8 +806,8 @@ fn emitDeviceRootMsl(
         .math_modes = math_modes,
         .has_params = abi.hasParamsBinding(),
         .is_metal4 = is_metal4,
-        .buffers = &buf_slots,
-        .param_fields = &param_fields,
+        .buffers = abi.buffers,
+        .param_fields = abi.param_fields,
         .params_buffer_index = if (abi.hasParamsBinding()) abi.params_buffer_index else null,
     });
     manifest_units.appendAssumeCapacity(.{
@@ -886,23 +826,24 @@ fn emitDeviceHorizontalMsl(
     mod_entries: *std.ArrayList(KernelModuleEntry),
     manifest_units: *std.ArrayList(ManifestUnitEntry),
     manifest_headers: *std.ArrayList(ManifestHeaderEntry),
-    comptime h: tree.Horizontal,
-    comptime avail_backends: c.BackendMask,
-    comptime order: c.MathOrder,
-    comptime backend: c.BackendKind,
-    comptime group: c.KernelGroup,
+    spec: gen_table.HorizontalSpec,
 ) !void {
+    const h = spec.horizontal;
+    const avail_backends = spec.avail_backends;
+    const order = spec.order;
+    const backend = spec.backend;
+    const group = spec.group;
+    const habi = spec.abi;
+    const is_metal4 = spec.is_metal4;
     const hid = h.id;
     const be_name = backend.endpointName();
-    const habi = comptime params.deriveHorizontalAbiLayout(h, backend);
 
     var units: std.ArrayList(kg_common.PortableUnit) = .empty;
     defer units.deinit(allocator);
-    var br_bufs: [h.branches.len * 2]?[]u8 = @splat(null);
+    var br_bufs: std.ArrayList([]u8) = .empty;
     defer {
-        for (br_bufs) |maybe_buf| {
-            if (maybe_buf) |buf| allocator.free(buf);
-        }
+        for (br_bufs.items) |buf| allocator.free(buf);
+        br_bufs.deinit(allocator);
     }
 
     const req_headers = try codegen.collectUniqueHeadersForHorizontal(allocator, h);
@@ -922,12 +863,12 @@ fn emitDeviceHorizontalMsl(
         try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
     }
 
-    inline for (h.branches, 0..) |br, bi| {
-        const br_abi = comptime params.deriveRootAbiLayout(br.root, backend);
+    for (h.branches, spec.branch_abis) |br, br_abi| {
+        try br_bufs.ensureUnusedCapacity(allocator, 2);
         const br_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ br.root.id(), be_name });
-        br_bufs[bi * 2] = br_hdr_name;
+        br_bufs.appendAssumeCapacity(br_hdr_name);
         const br_hdr_body = try codegen.emitRootHeaderBody(allocator, br.root, br_abi, order, backend);
-        br_bufs[bi * 2 + 1] = br_hdr_body;
+        br_bufs.appendAssumeCapacity(br_hdr_body);
         try units.append(allocator, .{ .name = br_hdr_name, .source = br_hdr_body });
     }
 
@@ -937,12 +878,6 @@ fn emitDeviceHorizontalMsl(
     defer allocator.free(h_hdr_body);
     try units.append(allocator, .{ .name = h_hdr_name, .source = h_hdr_body });
 
-    const is_metal4: bool = comptime blk: {
-        for (h.branches) |br| {
-            if (rootIsMetal4(br.root)) break :blk true;
-        }
-        break :blk false;
-    };
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
     const h_math_modes = try MathModeMask.resolveForUnit(hid, order, group, &GRAPH_MODE_OVERRIDES, &MLX_STOCK_ALLOWLIST);
 
@@ -954,7 +889,7 @@ fn emitDeviceHorizontalMsl(
 
     const dev_qk_name = try std.fmt.allocPrint(allocator, "{s}_{s}.qk.hpp", .{ hid, be_name });
     defer allocator.free(dev_qk_name);
-    const dev_body = try codegen.emitHorizontalDeviceKernelBody(allocator, h, habi, order, backend);
+    const dev_body = try codegen.emitHorizontalDeviceKernelBody(allocator, h, habi, spec.branch_abis, order, backend);
     defer allocator.free(dev_body);
     try units.append(allocator, .{ .name = dev_qk_name, .source = dev_body });
 
@@ -1040,15 +975,10 @@ fn emitDeviceMslBundle(
         manifest_headers.deinit(allocator);
     }
 
-    inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
-        const avail_backends = comptime graphBackendMask(entry.graph);
-        switch (entry.graph) {
-            .single => |root| try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, root, avail_backends, entry.math_order, entry.backend, entry.group),
-            .two_stage => |ts| {
-                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage1, avail_backends, entry.math_order, entry.backend, entry.group);
-                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage2, avail_backends, entry.math_order, entry.backend, entry.group);
-            },
-            .horizontal => |h| try emitDeviceHorizontalMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, h, avail_backends, entry.math_order, entry.backend, entry.group),
+    for (DEVICE_GRAPH_SPECS) |spec| {
+        switch (spec) {
+            .root => |rs| try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, rs),
+            .horizontal => |hs| try emitDeviceHorizontalMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, hs),
         }
     }
 
@@ -1413,23 +1343,15 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
         }
     }.run;
 
-    inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
-        switch (entry.graph) {
-            .single => |root| {
-                const hdrs = try codegen.collectUniqueHeaders(a, root);
+    for (DEVICE_GRAPH_SPECS) |spec| {
+        switch (spec) {
+            .root => |rs| {
+                const hdrs = try codegen.collectUniqueHeaders(a, rs.root);
                 defer a.free(hdrs);
                 for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
             },
-            .two_stage => |ts| {
-                const h1 = try codegen.collectUniqueHeaders(a, ts.stage1);
-                defer a.free(h1);
-                for (h1) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
-                const h2 = try codegen.collectUniqueHeaders(a, ts.stage2);
-                defer a.free(h2);
-                for (h2) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
-            },
-            .horizontal => |h| {
-                const hh = try codegen.collectUniqueHeadersForHorizontal(a, h);
+            .horizontal => |hs| {
+                const hh = try codegen.collectUniqueHeadersForHorizontal(a, hs.horizontal);
                 defer a.free(hh);
                 for (hh) |hdr| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, hdr);
             },
@@ -1597,6 +1519,13 @@ test "gen_main (#962): emitDeviceRootMsl failing allocator has no double-free or
                 try mod_entries.ensureTotalCapacityPrecise(alloc, 1);
             }
 
+            const root_spec = comptime gen_table.makeRootSpec(
+                graph.single,
+                graphBackendMask(graph),
+                .fast_lossless,
+                .metal,
+                .smoke,
+            );
             emitDeviceRootMsl(
                 alloc,
                 units,
@@ -1604,11 +1533,7 @@ test "gen_main (#962): emitDeviceRootMsl failing allocator has no double-free or
                 &mod_entries,
                 &manifest_units,
                 &manifest_headers,
-                graph.single,
-                comptime graphBackendMask(graph),
-                .fast_lossless,
-                .metal,
-                .smoke,
+                root_spec,
             ) catch |err| switch (err) {
                 // std.Io.Writer.Allocating maps allocator OOM to error.WriteFailed.
                 error.WriteFailed => return error.OutOfMemory,
@@ -1658,6 +1583,13 @@ test "gen_main (#962): emitDeviceHorizontalMsl failing allocator has no double-f
                 try mod_entries.ensureTotalCapacityPrecise(alloc, 1);
             }
 
+            const horiz_spec = comptime gen_table.makeHorizontalSpec(
+                graph.horizontal,
+                graphBackendMask(graph),
+                .fast_lossless,
+                .metal,
+                .smoke,
+            );
             emitDeviceHorizontalMsl(
                 alloc,
                 units,
@@ -1665,11 +1597,7 @@ test "gen_main (#962): emitDeviceHorizontalMsl failing allocator has no double-f
                 &mod_entries,
                 &manifest_units,
                 &manifest_headers,
-                graph.horizontal,
-                comptime graphBackendMask(graph),
-                .fast_lossless,
-                .metal,
-                .smoke,
+                horiz_spec,
             ) catch |err| switch (err) {
                 // std.Io.Writer.Allocating maps allocator OOM to error.WriteFailed.
                 error.WriteFailed => return error.OutOfMemory,
@@ -1729,23 +1657,15 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
         }
     }.run;
 
-    inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
-        switch (entry.graph) {
-            .single => |root| {
-                const hdrs = try codegen.collectUniqueHeaders(a, root);
+    for (DEVICE_GRAPH_SPECS) |spec| {
+        switch (spec) {
+            .root => |rs| {
+                const hdrs = try codegen.collectUniqueHeaders(a, rs.root);
                 defer a.free(hdrs);
                 for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
             },
-            .two_stage => |ts| {
-                const h1 = try codegen.collectUniqueHeaders(a, ts.stage1);
-                defer a.free(h1);
-                for (h1) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
-                const h2 = try codegen.collectUniqueHeaders(a, ts.stage2);
-                defer a.free(h2);
-                for (h2) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
-            },
-            .horizontal => |h| {
-                const hh = try codegen.collectUniqueHeadersForHorizontal(a, h);
+            .horizontal => |hs| {
+                const hh = try codegen.collectUniqueHeadersForHorizontal(a, hs.horizontal);
                 defer a.free(hh);
                 for (hh) |hdr| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, hdr);
             },
@@ -1853,4 +1773,9 @@ test "gen_main: multi-mode resolution enforces fail-closed mlx_stock allowlist a
     const mod_src = try emitFusionMetalUnitsModule(a, &entries);
     defer a.free(mod_src);
     try std.testing.expect(std.mem.indexOf(u8, mod_src, ".modes = &.{.precise, .mlx_stock},") != null);
+
+    try std.testing.expectEqualStrings("u32", try zigTypeForScalarRole(.scalar_u32));
+    try std.testing.expectEqualStrings("i32", try zigTypeForScalarRole(.scalar_i32));
+    try std.testing.expectEqualStrings("f32", try zigTypeForScalarRole(.scalar_f32));
+    try std.testing.expectError(error.UnsupportedScalarOperandRole, zigTypeForScalarRole(.buffer_ro));
 }
