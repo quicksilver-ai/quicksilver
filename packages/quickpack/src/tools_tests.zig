@@ -295,7 +295,7 @@ test "tools (#504): real curl sends HF_TOKEN via -K - stdin to loopback HTTP ser
 
     // Bind 127.0.0.1:0 in-process before starting curl: zero external processes, zero polling.
     const bind_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var server = try bind_addr.listen(io, .{ .reuse_address = true });
+    var server = try bind_addr.listen(io, .{ .reuse_address = false });
     const port = server.socket.address.getPort();
     try std.testing.expect(port != 0);
 

@@ -5054,3 +5054,245 @@ test "diag.findSiblingExeAlloc: resolves symlinked Homebrew-style bin dirs and s
         try std.testing.expectEqualStrings("qpk", got);
     }
 }
+
+test "http (#1576): exclusive port binding rejects duplicate and wildcard/loopback listeners and allows immediate restart" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    // 1. Two listeners on the same loopback address/port: second must fail with AddressInUse.
+    {
+        var srv1 = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .diag_sink = &g_quiet_sink,
+        });
+        const port = srv1.boundPort();
+        defer srv1.deinit();
+
+        if (qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = port,
+            .diag_sink = &g_quiet_sink,
+        })) |dup| {
+            var d = dup;
+            d.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.AddressInUse, err);
+        }
+
+        // 2. Loopback listener blocks wildcard 0.0.0.0 on the same port.
+        if (qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "0.0.0.0",
+            .port = port,
+            .diag_sink = &g_quiet_sink,
+        })) |dup| {
+            var d = dup;
+            d.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.AddressInUse, err);
+        }
+    }
+
+    // 3. Wildcard 0.0.0.0 listener blocks both 0.0.0.0 and 127.0.0.1 on the same port.
+    {
+        var srv_wild = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "0.0.0.0",
+            .port = 0,
+            .diag_sink = &g_quiet_sink,
+        });
+        const port = srv_wild.boundPort();
+        defer srv_wild.deinit();
+
+        if (qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "0.0.0.0",
+            .port = port,
+            .diag_sink = &g_quiet_sink,
+        })) |dup| {
+            var d = dup;
+            d.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.AddressInUse, err);
+        }
+
+        if (qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = port,
+            .diag_sink = &g_quiet_sink,
+        })) |dup| {
+            var d = dup;
+            d.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.AddressInUse, err);
+        }
+    }
+
+    // 4. Restart straight after stop works on 127.0.0.1 (including after serving an HTTP/1.1 request).
+    {
+        var srv1 = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .diag_sink = &g_quiet_sink,
+        });
+        const port = srv1.boundPort();
+        const t1 = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv1});
+
+        // Client sends HTTP/1.1 keep-alive GET /health, reads the full response, and closes first.
+        {
+            const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+            var stream = try addr.connect(io, .{ .mode = .stream });
+            var wbuf: [256]u8 = undefined;
+            var sw = stream.writer(io, &wbuf);
+            try sw.interface.print("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
+            try sw.interface.flush();
+
+            var rbuf: [1024]u8 = undefined;
+            var sr = stream.reader(io, &rbuf);
+            var seen: [1024]u8 = undefined;
+            var n: usize = 0;
+            while (n < seen.len) {
+                const chunk = try sr.interface.peekGreedy(1);
+                const take = @min(chunk.len, seen.len - n);
+                @memcpy(seen[n .. n + take], chunk[0..take]);
+                sr.interface.toss(take);
+                n += take;
+                if (std.mem.indexOf(u8, seen[0..n], "\"status\":\"ok\"}") != null) break;
+            }
+            try std.testing.expect(std.mem.startsWith(u8, seen[0..n], "HTTP/1.1 200"));
+            stream.close(io);
+            // Wait for the server's connection thread to observe EOF and close passively.
+            srv1.waitConnectionsDrained();
+        }
+
+        srv1.stop();
+        t1.join();
+        srv1.deinit();
+
+        // Immediately rebind and serve on the exact same port.
+        var srv2 = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = port,
+            .diag_sink = &g_quiet_sink,
+        });
+        const t2 = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv2});
+        defer {
+            srv2.stop();
+            t2.join();
+            srv2.deinit();
+        }
+        var r2 = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r2.status);
+    }
+
+    // 5. Restart straight after stop works on 0.0.0.0 as well.
+    {
+        var srv1 = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "0.0.0.0",
+            .port = 0,
+            .diag_sink = &g_quiet_sink,
+        });
+        const port = srv1.boundPort();
+        const t1 = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv1});
+        srv1.stop();
+        t1.join();
+        srv1.deinit();
+
+        var srv2 = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "0.0.0.0",
+            .port = port,
+            .diag_sink = &g_quiet_sink,
+        });
+        srv2.deinit();
+    }
+
+    // 6. Server-first close (`Connection: close` -> server-side TIME_WAIT), stop, immediate rebind:
+    //    - On Linux, SO_REUSEADDR (without SO_REUSEPORT) lets immediate restart succeed while
+    //      still rejecting all four live duplicate-listener cases above.
+    //    - On macOS, SO_REUSEADDR is intentionally off so 0.0.0.0 vs 127.0.0.1 cannot share a
+    //      port; the ~30 s TIME_WAIT window returns AddressInUse whose message explains retry.
+    {
+        var srv1 = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .diag_sink = &g_quiet_sink,
+        });
+        const port = srv1.boundPort();
+        const t1 = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv1});
+
+        // `sendRawHttp` sends `Connection: close`, so the server closes the TCP connection first.
+        {
+            var r1 = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+            defer r1.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r1.status);
+        }
+
+        srv1.stop();
+        t1.join();
+        srv1.deinit();
+
+        if (builtin.os.tag == .linux) {
+            var srv2 = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+                .host = "127.0.0.1",
+                .port = port,
+                .diag_sink = &g_quiet_sink,
+            });
+            const t2 = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv2});
+            defer {
+                srv2.stop();
+                t2.join();
+                srv2.deinit();
+            }
+            var r2 = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+            defer r2.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r2.status);
+        } else if (builtin.os.tag == .macos) {
+            if (qs.HttpServer.bind(gpa, io, &host, &tok, .{
+                .host = "127.0.0.1",
+                .port = port,
+                .diag_sink = &g_quiet_sink,
+            })) |srv2| {
+                var s2 = srv2;
+                s2.deinit();
+                return error.TestUnexpectedResult;
+            } else |err| {
+                try std.testing.expectEqual(error.AddressInUse, err);
+                var buf: [256]u8 = undefined;
+                const msg = qs.HttpServer.formatBindError(&buf, "127.0.0.1", port, err);
+                var port_buf: [16]u8 = undefined;
+                const port_str = std.fmt.bufPrint(&port_buf, "{d}", .{port}) catch unreachable;
+                try std.testing.expect(std.mem.indexOf(u8, msg, port_str) != null);
+                try std.testing.expect(std.mem.indexOf(u8, msg, "retry in ~30 s") != null);
+            }
+        }
+    }
+
+    // 7. Bind error message clearly names the port and retry hint on AddressInUse.
+    {
+        var buf: [256]u8 = undefined;
+        const msg = qs.HttpServer.formatBindError(&buf, "127.0.0.1", 8080, error.AddressInUse);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "8080") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "already in use") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "retry in ~30 s") != null);
+
+        const other = qs.HttpServer.formatBindError(&buf, "127.0.0.1", 8080, error.AccessDenied);
+        try std.testing.expect(std.mem.indexOf(u8, other, "127.0.0.1:8080") != null);
+        try std.testing.expect(std.mem.indexOf(u8, other, "AccessDenied") != null);
+    }
+}
