@@ -700,7 +700,7 @@ jobs:
           echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
           "$PWD/zig-x86_64-linux-0.17.1/zig" version
 
-      - name: Run host static checks (license, @cImport, workflow pipefail, kernel owners, gate runners, VL-D C04)
+      - name: Run host static checks (license, @cImport, workflow pipefail, kernel owners, gate runners, VL-D C04, variable names)
         run: |
           test "$(zig version)" = 0.17.1
           scripts/ci/run-test scripts/check-license.sh
@@ -725,6 +725,7 @@ jobs:
           python3 scripts/abi/parity.py --selftest
           scripts/ci/run-test scripts/test-vl-d-c04.sh
           zig build zigcheck -Dprecompile-metal=false
+          zig build qsenv-test -Dprecompile-metal=false   # also scripts/check-env-names.py: every variable name in scripts, bindings and workflows is registered
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:static-checks-linux --event "${{ github.event_name }}"
