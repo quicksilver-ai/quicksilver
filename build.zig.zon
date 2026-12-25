@@ -28,6 +28,7 @@
         "packages/quickstream",
         "packages/quickterm",
         "packages/quicktok",
+        "packages/quickweights",
         "scripts",
         "docs",
         "README.md",
