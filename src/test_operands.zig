@@ -2079,9 +2079,9 @@ test "qs_test_operands: padded layout, contract caps, finite sentinels, and non-
     try std.testing.expectEqual(qs.f32ToBf16(10000.0), sentinel_bits);
     try std.testing.expect(std.math.isFinite(qs.bf16ToF32(sentinel_bits)));
 
-    // Contracted strided layout (slice_update_contract .scalar -> .strided).
+    // Contracted strided layout (copy_strided_contract .generic_nd -> .strided).
     const strided_in = try case.input("upd", .uint16, &.{ d.B, d.H, d.S }, .{
-        .layout = LayoutSpec.fromContract(qs.ops.slice_update_contract, .update, .scalar),
+        .layout = LayoutSpec.fromContract(qs.ops.copy_strided_contract, .src, .generic_nd),
     });
     try std.testing.expectEqual(op_contract.Layout.strided, try op_contract.layoutOf(strided_in.layout.argFacts(.uint16)));
     try std.testing.expect(strided_in.tensor.strides[2] > 1);

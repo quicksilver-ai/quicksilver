@@ -3483,6 +3483,15 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion_standalone_msl", .module = core.quickgroup_fusion_standalone_msl },
         },
     });
+    // The attention graphs for programs that use `kg_fusion_test_pkg_mod`: a file may belong to one module only.
+    const kg_attn_graphs_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/attn/src/graphs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+        },
+    });
     const kg_fusion_tests = addQsTest(b, "quickgroup-fusion-test", kg_fusion_test_pkg_mod, filters);
     const run_kg_fusion = b.addRunArtifact(kg_fusion_tests);
 
@@ -4390,7 +4399,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
-            .{ .name = "attn_graphs", .module = kg_attn_graphs_host_mod },
+            .{ .name = "attn_graphs", .module = kg_attn_graphs_test_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });
