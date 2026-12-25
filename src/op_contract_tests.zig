@@ -13,19 +13,19 @@ const hal = qs.backend;
 
 /// Counting mock HAL backend that records kernel compilations, bound pipeline names,
 /// and dispatch counts across all backends without touching GPU hardware.
-const CountingMock = struct {
+pub const CountingMock = struct {
     const MAX_KERNELS = 256;
     const MAX_BOUND = 64;
     const KERNEL_TAG_BASE: usize = 0x100000;
 
-    var compile_calls: usize = 0;
-    var last_compile_math_mode: ?qs.types.MathMode = null;
-    var set_kernel_calls: usize = 0;
-    var dispatch_calls: usize = 0;
-    var mock_max_threads_per_block: u32 = 1024;
-    var mock_cap_kernel_name: ?[]const u8 = null;
-    var mock_cap_max_tg: u32 = 1024;
-    var last_block_dims: [3]u32 = .{ 0, 0, 0 };
+    pub var compile_calls: usize = 0;
+    pub var last_compile_math_mode: ?qs.types.MathMode = null;
+    pub var set_kernel_calls: usize = 0;
+    pub var dispatch_calls: usize = 0;
+    pub var mock_max_threads_per_block: u32 = 1024;
+    pub var mock_cap_kernel_name: ?[]const u8 = null;
+    pub var mock_cap_max_tg: u32 = 1024;
+    pub var last_block_dims: [3]u32 = .{ 0, 0, 0 };
     var last_bytes_slot2: [64]u8 = @splat(0);
     var last_bytes_slot2_len: usize = 0;
 
@@ -35,18 +35,18 @@ const CountingMock = struct {
     var bound_names: [MAX_BOUND][]const u8 = @splat("");
     var bound_count: usize = 0;
 
-    var last_bound_name: []const u8 = "";
+    pub var last_bound_name: []const u8 = "";
     var dispatched_names: [MAX_BOUND][]const u8 = @splat("");
     var dispatched_count: usize = 0;
 
     const MAX_SLOTS = 16;
-    var bound_bufs: [MAX_SLOTS]?*anyopaque = @splat(null);
-    var bound_buf_offsets: [MAX_SLOTS]usize = @splat(0);
+    pub var bound_bufs: [MAX_SLOTS]?*anyopaque = @splat(null);
+    pub var bound_buf_offsets: [MAX_SLOTS]usize = @splat(0);
     var next_buf_addr: usize = 0x3000_0000;
-    var pending_cb_fn: ?hal.CmdCompletedFn = null;
-    var pending_cb_ctx: ?*anyopaque = null;
+    pub var pending_cb_fn: ?hal.CmdCompletedFn = null;
+    pub var pending_cb_ctx: ?*anyopaque = null;
 
-    fn resetAll() void {
+    pub fn resetAll() void {
         compile_calls = 0;
         last_compile_math_mode = null;
         set_kernel_calls = 0;
@@ -68,7 +68,7 @@ const CountingMock = struct {
         pending_cb_ctx = null;
     }
 
-    fn resetCounts() void {
+    pub fn resetCounts() void {
         compile_calls = 0;
         last_compile_math_mode = null;
         set_kernel_calls = 0;
@@ -82,11 +82,11 @@ const CountingMock = struct {
         bound_buf_offsets = @splat(0);
     }
 
-    fn boundPipelines() []const []const u8 {
+    pub fn boundPipelines() []const []const u8 {
         return bound_names[0..bound_count];
     }
 
-    fn dispatchedPipelines() []const []const u8 {
+    pub fn dispatchedPipelines() []const []const u8 {
         return dispatched_names[0..dispatched_count];
     }
 
@@ -113,7 +113,7 @@ const CountingMock = struct {
     fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {}
     fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {}
 
-    fn kernelCompile(
+    pub fn kernelCompile(
         dev: *anyopaque,
         lang: hal.KernelLanguage,
         src: []const u8,
@@ -236,7 +236,7 @@ const CountingMock = struct {
         return "";
     }
 
-    fn makeVTable(kind: hal.BackendKind) hal.VTable {
+    pub fn makeVTable(kind: hal.BackendKind) hal.VTable {
         return .{
             .kind = kind,
             .deviceInitDefault = deviceInitDefault,
@@ -289,11 +289,11 @@ const CountingMock = struct {
     }
 };
 
-fn makeBufTensor(buf_addr: usize, offset: usize, dims: []const i32, dtype: DType) Tensor {
+pub fn makeBufTensor(buf_addr: usize, offset: usize, dims: []const i32, dtype: DType) Tensor {
     return Tensor.initContiguous(@ptrFromInt(buf_addr), offset, null, dims, dtype) catch unreachable;
 }
 
-fn makeStridedTensor(buf_addr: usize, offset: usize, dims: []const i32, strides: []const i64, dtype: DType) Tensor {
+pub fn makeStridedTensor(buf_addr: usize, offset: usize, dims: []const i32, strides: []const i64, dtype: DType) Tensor {
     var t = makeBufTensor(buf_addr, offset, dims, dtype);
     for (strides, 0..) |s, i| t.strides[i] = s;
     return t;
