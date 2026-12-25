@@ -1307,6 +1307,20 @@ fn addOpContractNegChecks(
             \\
             ,
         },
+        .{
+            .name = "encoder_set_value_hand_struct",
+            .with_core = true,
+            .expected = "or use a KGDAG HostParamsType",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\const HandParams = extern struct { n: u32 };
+            \\pub fn call(enc: *qs.Encoder, p: *const HandParams) !void {
+            \\    try enc.setValue(HandParams, p, 0);
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
     };
 
     for (cases) |tc| {

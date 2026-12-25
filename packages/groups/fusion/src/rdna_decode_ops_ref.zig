@@ -15,36 +15,12 @@ pub const Error = error{
     OutputTooSmall,
 };
 
-// ── Single-source ABI parameter structs (zero defaults, comptime-verified) ──
+// ── Single-source ABI parameter structs (`packages/groups/fusion/qs_rdna_decode_ops_abi.zig`, #519 D1) ──
 
-pub const GdnNormGateQ8Params = extern struct {
-    B: u32,
-    v_heads: u32,
-    out_row_stride_elems: u32,
-    out_offset_elems: u32,
-    z_row_stride_elems: u32,
-    out_q8_row_stride_bytes: u32,
-    eps: f32,
-    _pad: u32,
-};
-
-pub const PleConvAddParams = extern struct {
-    B: u32,
-    channels: u32,
-    write_checkpoints: u32,
-    _pad: u32,
-};
-
-pub const HcCombNormQ8Params = extern struct {
-    B: u32,
-    dim: u32,
-    inject_stride_elems: u32,
-    shexp_gate_stride_elems: u32,
-    has_shexp: u32,
-    eps: f32,
-    _pad0: u32,
-    _pad1: u32,
-};
+pub const rdna_decode_ops_abi = standalone_msl.rdna_decode_ops_abi;
+pub const GdnNormGateQ8Params = rdna_decode_ops_abi.GdnNormGateQ8Params;
+pub const PleConvAddParams = rdna_decode_ops_abi.PleConvAddParams;
+pub const HcCombNormQ8Params = rdna_decode_ops_abi.HcCombNormQ8Params;
 
 comptime {
     if (@sizeOf(GdnNormGateQ8Params) != 32) @compileError("GdnNormGateQ8Params size mismatch");
@@ -314,9 +290,16 @@ pub fn hcCombNormQ8Ref(
 
 test "rdna_decode_ops: portable source embeds cleanly, matches manifest, and exports all 3 entries" {
     const a = std.testing.allocator;
-    const m = try common_header.assemblePortableMsl(a, common_header.QS_KERNEL_HEADER, standalone_msl.RDNA_DECODE_OPS_SOURCE);
+    const extra_hdrs = [_]common_header.InlineHeader{.{
+        .marker = rdna_decode_ops_abi.HEADER_MARKER,
+        .path = rdna_decode_ops_abi.HEADER_PATH,
+        .source = rdna_decode_ops_abi.PORTABLE_HEADER,
+    }};
+    const m = try common_header.assemblePortableMslWithHeaders(a, common_header.QS_KERNEL_HEADER, standalone_msl.RDNA_DECODE_OPS_SOURCE, &extra_hdrs);
     defer a.free(m);
     try std.testing.expectEqualStrings(m, standalone_msl.RDNA_DECODE_OPS_MSL);
+    try std.testing.expectEqualStrings(rdna_decode_ops_abi.PORTABLE_HEADER, standalone_msl.RDNA_DECODE_OPS_ABI_HEADER_DISK);
+    try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_DECODE_OPS_MSL, rdna_decode_ops_abi.PORTABLE_HEADER) != null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_DECODE_OPS_SOURCE, "metal::") == null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_DECODE_OPS_SOURCE, "define QS_FP_CONTRACT_ON") == null);
 
