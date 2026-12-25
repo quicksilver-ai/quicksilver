@@ -1,6 +1,6 @@
 # ops_matmul_core.qkh.hpp
 
-Single-owner composable KGDAG cores and slot hooks for deterministic BF16, affine Q4-G64, and affine Q2-G64 GEMM and GEMV kernels in `quickgroup-ops` (replaces the standalone `qs_ops_matmul.qk.hpp`). The runtime dispatches the 13 AOT-generated graphs (`qs_fus__ops_*`) from `src/ops.zig` on the `fast_lossless` native routes; the NAX variants live in the `nax` group.
+Single-owner composable KGDAG cores and slot hooks for deterministic BF16, affine Q4-G64, and affine Q2-G64 GEMM and GEMV kernels in `quickgroup-ops`. The runtime dispatches the 13 AOT-generated graphs (`qs_fus__ops_*`) from `src/ops.zig` on the `fast_lossless` native routes; the NAX variants live in the `nax` group.
 
 ## Graph
 
@@ -74,7 +74,7 @@ Params: derived from `HostParamsType` (`m_dim`, `n_dim`, `k_dim`, 12 bytes, `Ops
 
 - `src/gpu_tests/matmul.zig`: full BF16 NT/NN, BM=8, small-N, N=1, tiled NN, Q4-G64, and Q2-G64 parity & 0-ULP row-invariance suites.
 - `src/gpu_tests/kernels.zig`: precompiled metallib verification across all generated fusion units and modes.
-- `packages/groups/ops/test/conformance_tests.zig`: single-owner KGDAG entry presence and retirement of `qs_ops_matmul.qk.hpp`.
+- `packages/groups/ops/test/conformance_tests.zig`: single-owner KGDAG entry presence, and that no standalone matmul file is listed.
 - `src/ops.zig`: `ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-nax entries`.
 
 ## Limits

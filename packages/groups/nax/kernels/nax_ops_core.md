@@ -1,6 +1,6 @@
 # nax_ops_core.qkh.hpp
 
-Single-owner composable Metal 4.0 NAX (Apple Silicon MPP) BF16 and affine Q4-G64 GEMM and QMV KGDAG cores and slot hooks in `quickgroup-nax` (replaces standalone `qs_nax_ops.metal`). The runtime dispatches the 4 GEMM graphs from `src/ops.zig` and the 2 QMV graphs from `src/mlx_nax_qmm.zig`.
+Single-owner composable Metal 4.0 NAX (Apple Silicon MPP) BF16 and affine Q4-G64 GEMM and QMV KGDAG cores and slot hooks in `quickgroup-nax`. The runtime dispatches the 4 GEMM graphs from `src/ops.zig` and the 2 QMV graphs from `src/mlx_nax_qmm.zig`.
 
 ## Graph
 
@@ -60,11 +60,11 @@ Params: derived from `HostParamsType` (`m_dim`, `n_dim`, `k_dim`, `swizzle_log`,
 ## Exactness
 
 - Accumulation is FP32 through `matmul2d`, then rounded once to BF16. Fixed K-reduction order; zero float atomics.
-- All 6 graphs reproduce the exact `matmul2d_descriptor`, K-loop, double-buffered dequant, and `Ps` cross-simdgroup reduction order of the retired standalone `qs_nax_ops.metal` (0-ULP bit-exact).
+- All 6 graphs reproduce the exact `matmul2d_descriptor`, K-loop, double-buffered dequant, and `Ps` cross-simdgroup reduction order of the earlier hand-written NAX ops kernel.
 
 ## Tests
 
-- `packages/groups/nax/test/conformance_tests.zig`: single-owner KGDAG entry presence, `NaxOpsGemmParams` ABI pin, and retirement of `qs_nax_ops.metal`.
+- `packages/groups/nax/test/conformance_tests.zig`: single-owner KGDAG entry presence, `NaxOpsGemmParams` ABI pin, and that no standalone NAX ops Metal file is listed.
 - `src/gpu_tests/fusion_nax_bf16.zig`: 0-ULP parity vs `quickgroup-nax-bf16` and f64 reference.
 - `src/gpu_tests/matmul.zig`: `qs_q4_g64_gemm_nax_smallm_bf16` and `qs_q4_g64_mlx_qmv_nax_bf16` parity vs CPU f64.
 - `src/gpu_tests/kernels.zig`: precompiled Metal 4.0 metallib verification across all modes.
