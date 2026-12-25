@@ -92,7 +92,14 @@ A build runs in an isolated disposable scratch directory as the calling user, in
 - `-g`/`--global` operates on the user-global project under `$QUICKPACK_HOME/global/`.
 - `qpk store gc [--dry-run] [--all]` removes unused store entries, and `qpk store path` prints the store path.
 
-An install builds the new [generation](#terms) in a new [stage](#terms) and writes `.quickpack/.qpk-receipt` when at least one package was built. It then swaps the stage with the [live store](#terms) and leaves the earlier store in a [slot](#terms). The install writes no `THIRD_PARTY_NOTICES.md`, and it removes an old copy from the stage (`installTransactional` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). Earlier generations stay in slots under `.qpk-history/` for rollback until `qpk gc` removes them. An interrupted Hugging Face download stays in `.qpk-history/.partial/`, outside the slots. The next install skips the files it already verified and resumes partly downloaded files (`curl -C -`). A successful install moves the download into the stage and deletes older partial downloads of the same repository. `qpk gc` deletes all partial downloads ([fetcher.zig](../packages/quickpack/src/fetcher.zig), [gc.zig](../packages/quickpack/src/gc.zig)).
+An install builds the new [generation](#terms) in a new [stage](#terms) and writes `.quickpack/.qpk-receipt` when at least one package was built. It then swaps the stage with the [live store](#terms) and leaves the earlier store in a [slot](#terms). The install writes no `THIRD_PARTY_NOTICES.md`, and it removes an old copy from the stage (`installTransactional` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). Earlier generations stay in slots under `.qpk-history/` for rollback until `qpk gc` removes them. An interrupted Hugging Face download stays in `.qpk-history/.partial/`, outside the slots. Downloads follow these rules ([fetcher.zig](../packages/quickpack/src/fetcher.zig)):
+
+- qpk tries each download up to 3 times in one run. It retries only network errors, cut transfers, HTTP 429 and HTTP 5xx.
+- qpk accepts only HTTP 200, or 206 on a resume, even when curl exits 0.
+- A new download keeps its partial file only when the server answered 200 or 206 before the transfer failed. The error then says `partial kept; rerun to resume`.
+- The next install skips the files it already verified and resumes kept partial files (`curl -C -`). A file without a SHA-256 pin is never resumed.
+
+A successful install moves the download into the stage and deletes older partial downloads of the same repository. `qpk gc` deletes all partial downloads ([fetcher.zig](../packages/quickpack/src/fetcher.zig), [gc.zig](../packages/quickpack/src/gc.zig)).
 
 One `Generation` owner in [activation.zig](../packages/quickpack/src/activation.zig) manages crash recovery, publication and manifest writes. A publish runs in this order:
 
@@ -119,7 +126,7 @@ This section owns the rules for user installs, short names, package commands, sh
 - `qpk install <name or spec>`, but not with `--frozen`, `--offline` or `--weight`.
 - `qpk remove <name>` and `qpk uninstall <name>`, but not with `--weight`.
 
-With `--frozen`, `--offline` or `--weight`, qpk needs a project, and outside one it fails with `ManifestNotFound`. `--local` on `add` or `install` also turns off the user install, so outside a project these commands fail with `ManifestNotFound`. `remove` and `uninstall` have no `--local` flag. Inside a project, `add`, `install` and `remove` change the project. Pass `-g` to change the user-global project instead.
+With `--frozen`, `--offline` or `--weight`, qpk needs a project. Outside one, `install --frozen` and `install --offline` fail with `LockfileNotFound`, and `install --weight <weight>` fails with `ManifestNotFound`. `install <package>` with any of these three flags fails with `InvalidArgs`. `--local` on `add` or `install` also turns off the user install, so outside a project these commands fail with `ManifestNotFound`. `remove` and `uninstall` have no `--local` flag. Inside a project, `add`, `install` and `remove` change the project. Pass `-g` to change the user-global project instead.
 
 qpk creates the user-global manifest for `add`, and for `install` when an argument is a spec or a short name. Some names are not a spec, a short name or a dependency in the user-global manifest. For such a name, `install` lists the short names and fails with `UnknownDependency`. Without `-g`, a user install prints `qpk: no project here: installed for your user`. `add --no-install` prints `qpk: no project here: added for your user`, and `remove` and `uninstall` print `qpk: no project here: removed for your user`.
 
@@ -131,9 +138,9 @@ qpk creates the user-global manifest for `add`, and for `install` when an argume
 
 **Ships.** A package can declare commands in the root `bin:` map of its `quickpack.yaml` ([QUICKPACK-AUTHORING.md](QUICKPACK-AUTHORING.md#commands-bin)). No first-party package declares `bin:` today. So `qpk install qsrv` links no command and edits no shell start file.
 
-After a user install, qpk links the commands of each package that you name. `qpk install -g` with no names links the commands of every direct dependency of the user-global manifest. It does not link the commands of a dependency's own dependencies. A project install never links commands.
+`qpk install` and `qpk update -g` link commands in the user-global project. `qpk install <name>` acts there outside a project, and links the commands of each package that you name. A bare `qpk install` needs `-g`. `qpk update -g` runs no builds, so a target that only a build makes may be missing, and the check then stops with `BinTargetNotFound`. `qpk install -g` with no names links the commands of every direct dependency of the user-global manifest. It does not link the commands of a dependency's own dependencies. A project install, `qpk add`, `qpk approve`, `--no-build` and `--weight` link nothing. Run `qpk install` after `qpk add` to get the commands.
 
-The command folder is `$HOME/.local/bin`. To use another folder, set `QPK_INSTALL_DIR` to an absolute path ([home_env.zig](../packages/quickpack/src/home_env.zig)). Each command is a symlink into `$QUICKPACK_HOME/global/.quickpack/`. The ledger `$QUICKPACK_HOME/global/.qpk-bin-links.tsv` records which package owns each command. qpk checks every command name before it creates any link. It stops with `ForeignCommandExists` if the command folder already has an entry with that name, and the entry is one of these:
+The command folder is `$HOME/.local/bin`. To use another folder, set `QPK_INSTALL_DIR` to an absolute path ([home_env.zig](../packages/quickpack/src/home_env.zig)). Each command is a symlink into `$QUICKPACK_HOME/global/.quickpack/`. The ledger `$QUICKPACK_HOME/global/.qpk-bin-links.tsv` records which package owns each command. qpk checks every command in the stage, before it publishes the install. If it refuses one, `.quickpack/`, `quickpack.lock`, `quickpack.yaml` and the links stay unchanged. It stops with `ForeignCommandExists` if another package in the same install declares the same command name, or if the command folder already has an entry with that name, and the entry is one of these:
 
 - a command of another package;
 - a file or folder that is not a symlink;
@@ -153,7 +160,14 @@ The command folder is `$HOME/.local/bin`. To use another folder, set `QPK_INSTAL
 | fish | `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d/qpk.fish` | `source "$HOME/.local/bin/env.fish"` |
 | other | `~/.profile` | `. "$HOME/.local/bin/env"` |
 
-With a custom `QPK_INSTALL_DIR`, the line names that folder. qpk skips an existing start file that has no write permission, and prints the line to add. To stop the start-file edits, pass `--no-modify-path` to `add` or `install`. You can also set `QPK_NO_MODIFY_PATH` to any non-empty value except `0`, `false` or `no`. qpk ignores letter case in this check. qpk then still writes the `env` files and prints the command that puts the folder on `PATH` in the current shell.
+With a custom `QPK_INSTALL_DIR`, the line names that folder. qpk creates a missing `$ZDOTDIR` or `fish/conf.d` folder. In two cases qpk prints the line to add and continues:
+
+- It has no write permission for the start file or its folder.
+- `ZDOTDIR` or `XDG_CONFIG_HOME` is not an absolute path.
+
+On a read-only file system the command fails, but the install, the lock and `quickpack.yaml` are already written.
+
+To stop the start-file edits, pass `--no-modify-path` to `install`, or set `QPK_NO_MODIFY_PATH` to any non-empty value except `0`, `false` or `no`. qpk ignores letter case in this check. qpk then still writes the `env` files and prints the command that puts the folder on `PATH` in the current shell. `update` has no `--no-modify-path` flag, so only the variable stops its edits.
 
 ### Zig check
 
