@@ -373,7 +373,7 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/params.h": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/transforms.h": ("sdpa",),
     # Matmul / GEMM / GEMV / dot
-    "packages/groups/ops/kernels/qs_ops_matmul.qk.hpp": ("matmul",),
+    "packages/groups/ops/kernels/ops_matmul_core.qkh.hpp": ("matmul",),
     "packages/groups/ops/kernels/qs_ops_matmul_mlx.qk.hpp": ("matmul",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/dot.h": ("matmul",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/gemv.h": ("matmul",),
@@ -390,7 +390,7 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/gemm/params.h": ("matmul",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/gemm/transforms.h": ("matmul",),
     # Quant / QMM / QMV / Gather-QMM / MXFP
-    "packages/groups/nax/kernels/qs_nax_ops.metal": ("matmul", "quant", "sdpa", "norm"),
+    "packages/groups/nax/kernels/nax_ops_core.qkh.hpp": ("matmul", "quant", "sdpa", "norm"),
     "packages/groups/formats/kernels/qs_formats_quant.qk.hpp": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/fp4.h": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/fp8.h": ("quant",),
@@ -466,8 +466,10 @@ FUSION_KERNEL_GLOBS: tuple[str, ...] = (
     "packages/groups/attn/kernels/**/*.qkh.hpp",
     "packages/groups/fusion/kernels/*.qkh.hpp",
     "packages/groups/fusion/kernels/*.qk.hpp",
+    "packages/groups/nax/kernels/*.qkh.hpp",
     "packages/groups/nax_bf16/kernels/*.qkh.hpp",
     "packages/groups/nax_int8/kernels/*.qkh.hpp",
+    "packages/groups/ops/kernels/*.qkh.hpp",
     "packages/groups/qwen4/reference/**",
 )
 
