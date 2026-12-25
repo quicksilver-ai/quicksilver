@@ -77,6 +77,7 @@ struct AppendKvEpilogue {
 #include "fusion_all_units.h"
 #include "nax_int8_all_units.h"
 #include "nax_bf16_all_units.h"
+#include "ops_all_units.h"
 
 static const bool kAllMatrixRowsOk = QS_FUSION_VERIFY_ALL_MATRIX_ROWS();
 

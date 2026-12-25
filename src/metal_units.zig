@@ -335,6 +335,29 @@ pub fn FusionParams(comptime u: Unit) type {
     return kg_fusion_msl.ParamsType(u.name);
 }
 
+/// Look up a generated KGDAG fusion unit by its exact entry symbol (`qs_fus__<id>`).
+pub fn findFusion(fn_name_z: [:0]const u8) ?Unit {
+    for (units[static_units.len..]) |u| {
+        if (u.fn_name) |f| {
+            if (std.mem.eql(u8, f, fn_name_z)) return u;
+        }
+    }
+    return null;
+}
+
+/// Comptime-checked lookup for a generated KGDAG fusion unit by exact entry symbol (`qs_fus__<id>`).
+pub fn getFusion(comptime fn_name_z: [:0]const u8) Unit {
+    return comptime blk: {
+        @setEvalBranchQuota(2_000_000);
+        for (units[static_units.len..]) |u| {
+            if (u.fn_name) |f| {
+                if (std.mem.eql(u8, f, fn_name_z)) break :blk u;
+            }
+        }
+        @compileError("metal_units.getFusion: unknown generated fusion entry '" ++ fn_name_z ++ "'");
+    };
+}
+
 /// Single-owner lookup from a `quickgroup-elem` kernel entry name to its `metal_units.Unit`
 /// (carrying both assembled MSL source and declared math mode).
 pub fn elemUnitFor(fn_name: []const u8) ?Unit {

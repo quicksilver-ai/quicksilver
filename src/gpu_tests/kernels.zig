@@ -1295,7 +1295,6 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .{ .id = .kg_ops_layout, .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16" },
         .{ .id = .kg_ops_norm_reduce, .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16" },
         .{ .id = .kg_ops_matmul_mlx, .src = kg_ops.MATMUL_MLX_MSL, .fn_z = "qs_bf16_mlx_gemv_nt_m1_bf16" },
-        .{ .id = .kg_ops_matmul, .src = kg_ops.MATMUL_MSL, .fn_z = "qs_bf16_gemm_nt" },
         .{ .id = .kg_ops_sdpa, .src = kg_ops.SDPA_MSL, .fn_z = "qs_dense_sdpa_mlx_bf16" },
     };
     const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
@@ -1612,7 +1611,6 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
     const precompiled_metallibs = @import("precompiled_metallibs");
     if (!precompiled_metallibs.precompile_enabled) return error.SkipZigTest;
 
-    const kg_ops = @import("quickgroup_ops");
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
     defer ctx.deinit();
 
@@ -1625,13 +1623,14 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
 
     inline for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |order| {
         const order_mode = qs.math_mode.fromOrder(order);
-        const mm_expected = qs.metal_units.primaryMode(.kg_ops_matmul);
-        const p_mm = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", order);
+        const mm_u = qs.metal_units.getFusion("qs_fus__ops_bf16_gemm_nt");
+        const mm_expected = mm_u.modes[0];
+        const p_mm = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__ops_bf16_gemm_nt", order);
         try std.testing.expectEqual(mm_expected, p_mm.math_mode);
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
-            kg_ops.MATMUL_MSL.ptr,
-            kg_ops.MATMUL_MSL.len,
+            mm_u.source.ptr,
+            mm_u.source.len,
             m32_lv,
             @intFromEnum(mm_expected),
         }));

@@ -134,14 +134,22 @@ fn getGroupOpsMatmulMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]co
     return cache.getOrCompileBundle(dev, groupOpsMatmulMlxBundle(fn_name_z, caller));
 }
 
-/// Site 1 (#520 MM-2b): compiles `kg_ops_matmul` in its declared `primaryMode` (`.precise`,
-/// M5 Max ABBA: `bf16_base_m1` 0.999x, `bf16_bm8_m8` 1.004x) for native callers and `.mlx_stock` for `mlx_abi`.
+/// KGDAG-generated `ops_matmul` HostParams layout (matches `ops_graphs.OpsMatmulParams`, 12 bytes).
+pub const OpsMatmulParams = extern struct {
+    m_dim: u32,
+    n_dim: u32,
+    k_dim: u32,
+};
+
+/// Site 1 (#520 MM-2b): compiles KGDAG-generated `ops_matmul` units in their primary mode (`.precise`)
+/// for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn groupOpsMatmulFastBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
     _ = order;
+    const u = metal_units.findFusion(fn_name_z) orelse unreachable;
     return .{
         .fn_name_z = fn_name_z,
-        .msl_source = kg_ops.MATMUL_MSL,
-        .math_mode = types.resolvePrimaryMode(caller, unitPrimaryMathMode(.kg_ops_matmul)),
+        .msl_source = u.source,
+        .math_mode = types.resolvePrimaryMode(caller, u.modes[0]),
     };
 }
 
@@ -930,9 +938,9 @@ pub const BF16_GEMM_NT_ALL_KERNELS = BF16_DOT_KERNELS ++
     [_][:0]const u8{
         "qs_bf16_mlx_gemv_nt_m1_bf16",
         "qs_bf16_gemm_nt_nax",
-        "qs_bf16_gemm_nt_small_n_bm8",
-        "qs_bf16_gemm_nt_bm8",
-        "qs_bf16_gemm_nt",
+        "qs_fus__ops_bf16_gemm_nt_small_n_bm8",
+        "qs_fus__ops_bf16_gemm_nt_bm8",
+        "qs_fus__ops_bf16_gemm_nt",
     };
 
 pub const BF16_GEMM_NN_ALL_KERNELS = BF16_DOT_KERNELS ++
@@ -941,21 +949,21 @@ pub const BF16_GEMM_NN_ALL_KERNELS = BF16_DOT_KERNELS ++
     mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES ++
     [_][:0]const u8{
         "qs_bf16_mlx_gemv_nn_bf16",
-        "qs_bf16_gemv_n1",
+        "qs_fus__ops_bf16_gemv_n1",
         "qs_bf16_gemm_nn_nax",
-        "qs_bf16_gemm_nn_tiled",
-        "qs_bf16_gemm_nn_small_n_bm8",
-        "qs_bf16_gemm_nn_bm8",
-        "qs_bf16_gemm_nn",
+        "qs_fus__ops_bf16_gemm_nn_tiled",
+        "qs_fus__ops_bf16_gemm_nn_small_n_bm8",
+        "qs_fus__ops_bf16_gemm_nn_bm8",
+        "qs_fus__ops_bf16_gemm_nn",
     };
 
 pub const Q4_G64_GEMM_ALL_KERNELS = mlx_nax_qmm.Q4_ALL_MLX_KERNELS ++
     [_][:0]const u8{
         "qs_q4_g64_gemm_nax_bf16",
         "qs_q4_g64_gemm_nax_smallm_bf16",
-        "qs_q4_g64_gemm_bm8_bf16",
-        "qs_q4_g64_gemm_bm4_bf16",
-        "qs_q4_g64_gemm_bf16",
+        "qs_fus__ops_q4_g64_gemm_bm8_bf16",
+        "qs_fus__ops_q4_g64_gemm_bm4_bf16",
+        "qs_fus__ops_q4_g64_gemm_bf16",
     };
 
 fn hasUnitVecInnerStride(f: op_contract.ArgFacts) bool {
@@ -1867,9 +1875,9 @@ pub const bf16_gemm_nt_contract: op_contract.OpContract(
         .mlx_fallback = &.{"qs_bf16_mlx_gemv_nt_m1_bf16"},
         .fast_nax_mlx = &mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES,
         .fast_nax = &.{"qs_bf16_gemm_nt_nax"},
-        .fast_small_n_bm8 = &.{"qs_bf16_gemm_nt_small_n_bm8"},
-        .fast_bm8 = &.{"qs_bf16_gemm_nt_bm8"},
-        .fast_base = &.{"qs_bf16_gemm_nt"},
+        .fast_small_n_bm8 = &.{"qs_fus__ops_bf16_gemm_nt_small_n_bm8"},
+        .fast_bm8 = &.{"qs_fus__ops_bf16_gemm_nt_bm8"},
+        .fast_base = &.{"qs_fus__ops_bf16_gemm_nt"},
     }),
     .dims = bf16GemmNtDims,
 };
@@ -1945,9 +1953,9 @@ fn dispatchBf16GemmNtDirect(
     const pso: Pipeline = switch (v.route) {
         .mlx_fallback => try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nt_m1_bf16", caller),
         .fast_nax => try getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax", order, caller),
-        .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt_small_n_bm8", order, caller),
-        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt_bm8", order, caller),
-        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt", order, caller),
+        .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nt_small_n_bm8", order, caller),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nt_bm8", order, caller),
+        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nt", order, caller),
         .mlx_dot, .mlx_gemv_wide, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
     };
     const grid: [3]u32 = switch (v.route) {
@@ -1968,7 +1976,14 @@ fn dispatchBf16GemmNtDirect(
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_nk, 1);
     try enc.setTensor(y, 2);
-    try enc.setValue(QsGemmParams, &params, 3);
+    switch (v.route) {
+        .fast_small_n_bm8, .fast_bm8, .fast_base => {
+            const fp: OpsMatmulParams = .{ .m_dim = M, .n_dim = N, .k_dim = K };
+            try enc.setValue(OpsMatmulParams, &fp, 3);
+        },
+        .mlx_fallback, .fast_nax => try enc.setValue(QsGemmParams, &params, 3),
+        .mlx_dot, .mlx_gemv_wide, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
+    }
     try enc.launchThreadgroups(ticket, grid, tg);
 }
 
@@ -2040,13 +2055,13 @@ pub const bf16_gemm_nn_contract: op_contract.OpContract(
         .mlx_gemv_m1 = &BF16_GEMV_TRANS_KERNELS,
         .mlx_nax = &mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES,
         .mlx_fallback = &.{"qs_bf16_mlx_gemv_nn_bf16"},
-        .fast_n1 = &.{"qs_bf16_gemv_n1"},
+        .fast_n1 = &.{"qs_fus__ops_bf16_gemv_n1"},
         .fast_nax_mlx = &mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES,
         .fast_nax = &.{"qs_bf16_gemm_nn_nax"},
-        .fast_tiled = &.{"qs_bf16_gemm_nn_tiled"},
-        .fast_small_n_bm8 = &.{"qs_bf16_gemm_nn_small_n_bm8"},
-        .fast_bm8 = &.{"qs_bf16_gemm_nn_bm8"},
-        .fast_base = &.{"qs_bf16_gemm_nn"},
+        .fast_tiled = &.{"qs_fus__ops_bf16_gemm_nn_tiled"},
+        .fast_small_n_bm8 = &.{"qs_fus__ops_bf16_gemm_nn_small_n_bm8"},
+        .fast_bm8 = &.{"qs_fus__ops_bf16_gemm_nn_bm8"},
+        .fast_base = &.{"qs_fus__ops_bf16_gemm_nn"},
     }),
     .dims = bf16GemmNnDims,
 };
@@ -2118,12 +2133,12 @@ fn dispatchBf16GemmNnDirect(
 
     const pso: Pipeline = switch (v.route) {
         .mlx_fallback => try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nn_bf16", caller),
-        .fast_n1 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemv_n1", order, caller),
+        .fast_n1 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemv_n1", order, caller),
         .fast_nax => try getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax", order, caller),
-        .fast_tiled => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_tiled", order, caller),
-        .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_small_n_bm8", order, caller),
-        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_bm8", order, caller),
-        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn", order, caller),
+        .fast_tiled => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nn_tiled", order, caller),
+        .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nn_small_n_bm8", order, caller),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nn_bm8", order, caller),
+        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_bf16_gemm_nn", order, caller),
         .mlx_dot, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
     };
     const grid: [3]u32 = switch (v.route) {
@@ -2146,7 +2161,14 @@ fn dispatchBf16GemmNnDirect(
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_kn, 1);
     try enc.setTensor(y, 2);
-    try enc.setValue(QsGemmParams, &params, 3);
+    switch (v.route) {
+        .fast_n1, .fast_tiled, .fast_small_n_bm8, .fast_bm8, .fast_base => {
+            const fp: OpsMatmulParams = .{ .m_dim = M, .n_dim = N, .k_dim = K };
+            try enc.setValue(OpsMatmulParams, &fp, 3);
+        },
+        .mlx_fallback, .fast_nax => try enc.setValue(QsGemmParams, &params, 3),
+        .mlx_dot, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
+    }
     try enc.launchThreadgroups(ticket, grid, tg);
 }
 
@@ -2459,9 +2481,9 @@ pub const q4_g64_gemm_contract: op_contract.OpContract(
         .mlx_qmm = &mlx_nax_qmm.Q4_ALL_MLX_KERNELS,
         .fast_nax = &.{"qs_q4_g64_gemm_nax_bf16"},
         .fast_nax_smallm = &.{"qs_q4_g64_gemm_nax_smallm_bf16"},
-        .fast_bm8 = &.{"qs_q4_g64_gemm_bm8_bf16"},
-        .fast_bm4 = &.{"qs_q4_g64_gemm_bm4_bf16"},
-        .fast_base = &.{"qs_q4_g64_gemm_bf16"},
+        .fast_bm8 = &.{"qs_fus__ops_q4_g64_gemm_bm8_bf16"},
+        .fast_bm4 = &.{"qs_fus__ops_q4_g64_gemm_bm4_bf16"},
+        .fast_base = &.{"qs_fus__ops_q4_g64_gemm_bf16"},
     }),
     .dims = q4G64GemmDims,
 };
@@ -2541,9 +2563,9 @@ fn dispatchQ4G64GemmDirect(
     const pso: Pipeline = switch (v.route) {
         .fast_nax => try getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16", order, caller),
         .fast_nax_smallm => try getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16", order, caller),
-        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bm8_bf16", order, caller),
-        .fast_bm4 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bm4_bf16", order, caller),
-        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bf16", order, caller),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_q4_g64_gemm_bm8_bf16", order, caller),
+        .fast_bm4 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_q4_g64_gemm_bm4_bf16", order, caller),
+        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_q4_g64_gemm_bf16", order, caller),
         .mlx_qmm => unreachable,
     };
     const grid: [3]u32 = switch (v.route) {
@@ -2566,7 +2588,14 @@ fn dispatchQ4G64GemmDirect(
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
-    try enc.setValue(QsGemmParams, &params, 5);
+    switch (v.route) {
+        .fast_bm8, .fast_bm4, .fast_base => {
+            const fp: OpsMatmulParams = .{ .m_dim = M, .n_dim = N, .k_dim = K };
+            try enc.setValue(OpsMatmulParams, &fp, 5);
+        },
+        .fast_nax, .fast_nax_smallm => try enc.setValue(QsGemmParams, &params, 5),
+        .mlx_qmm => unreachable,
+    }
     try enc.launchThreadgroups(ticket, grid, tg);
 }
 
@@ -2647,8 +2676,8 @@ pub const q2_g64_gemm_contract: op_contract.OpContract(
     .args = makeQuantGemmArgsContract(Q2G64GemmRoute),
     .kernels = .init(.{
         .mlx_qmm = &mlx_nax_qmm.Q2_ALL_MLX_KERNELS,
-        .fast_bm4 = &.{"qs_q2_g64_gemm_bm4_bf16"},
-        .fast_bm8 = &.{"qs_q2_g64_gemm_bm8_bf16"},
+        .fast_bm4 = &.{"qs_fus__ops_q2_g64_gemm_bm4_bf16"},
+        .fast_bm8 = &.{"qs_fus__ops_q2_g64_gemm_bm8_bf16"},
     }),
     .dims = q2G64GemmDims,
 };
@@ -2704,10 +2733,10 @@ fn dispatchQ2G64GemmDirect(
     const K = v.dims.K;
     if (M == 0 or N == 0) return;
     const ticket = v.ticket();
-    const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
+    const params: OpsMatmulParams = .{ .m_dim = M, .n_dim = N, .k_dim = K };
     const pso: Pipeline = switch (v.route) {
-        .fast_bm4 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q2_g64_gemm_bm4_bf16", order, caller),
-        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q2_g64_gemm_bm8_bf16", order, caller),
+        .fast_bm4 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_q2_g64_gemm_bm4_bf16", order, caller),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_fus__ops_q2_g64_gemm_bm8_bf16", order, caller),
         .mlx_qmm => unreachable,
     };
     const grid: [3]u32 = switch (v.route) {
@@ -2721,7 +2750,7 @@ fn dispatchQ2G64GemmDirect(
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
-    try enc.setValue(QsGemmParams, &params, 5);
+    try enc.setValue(OpsMatmulParams, &params, 5);
     try enc.launchThreadgroups(ticket, grid, .{ 128, 1, 1 });
 }
 

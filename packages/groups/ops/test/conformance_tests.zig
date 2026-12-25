@@ -7,22 +7,27 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const kg_ops = @import("quickgroup_ops");
+const fusion = @import("quickgroup_fusion");
+const ops_graphs = @import("ops_graphs");
 
 fn hasKernelDef(msl: []const u8, entry: []const u8, buf: []u8) !bool {
     const sig = try std.fmt.bufPrint(buf, "kernel void {s}(", .{entry});
     if (std.mem.indexOf(u8, msl, sig) != null) return true;
+    const fus_sig = try std.fmt.bufPrint(buf, "QS_KERNEL {s}(", .{entry});
+    if (std.mem.indexOf(u8, msl, fus_sig) != null) return true;
     const inst = try std.fmt.bufPrint(buf, "QS_OPS_INSTANTIATE(\"{s}\",", .{entry});
     return std.mem.indexOf(u8, msl, inst) != null;
 }
 
 test "quickgroup-ops: all declared unit entries are unique, present in unit MSL, and legacy OPS_MSL is retired" {
     try std.testing.expect(!@hasDecl(qs.ops, "OPS_MSL"));
+    try std.testing.expect(!@hasDecl(kg_ops, "MATMUL_MSL"));
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.PACKAGE_MANIFEST, "name: quickgroup-ops") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_copy.qk.hpp\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_layout.qk.hpp\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_norm_reduce.qk.hpp\tmetal\tmlx_safe") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_matmul_mlx.qk.hpp\tmetal\tmlx_safe") != null);
-    try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_matmul.qk.hpp\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_matmul.qk.hpp") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_sdpa.qk.hpp\tmetal\tmlx_safe") != null);
 
     const Unit = struct {
@@ -34,7 +39,6 @@ test "quickgroup-ops: all declared unit entries are unique, present in unit MSL,
         .{ .msl = kg_ops.LAYOUT_MSL, .entries = &kg_ops.LAYOUT_ENTRIES },
         .{ .msl = kg_ops.NORM_REDUCE_MSL, .entries = &kg_ops.NORM_REDUCE_ENTRIES },
         .{ .msl = kg_ops.MATMUL_MLX_MSL, .entries = &kg_ops.MATMUL_MLX_ENTRIES },
-        .{ .msl = kg_ops.MATMUL_MSL, .entries = &kg_ops.MATMUL_ENTRIES },
         .{ .msl = kg_ops.SDPA_MSL, .entries = &kg_ops.SDPA_ENTRIES },
     };
 
@@ -50,8 +54,31 @@ test "quickgroup-ops: all declared unit entries are unique, present in unit MSL,
             try std.testing.expect(try hasKernelDef(u.msl, entry, &buf));
         }
     }
+    // KGDAG-generated ops matmul entries are precompiled in metal_units in both precise & mlx_stock.
+    expected_total += kg_ops.MATMUL_ENTRIES.len;
+    for (kg_ops.MATMUL_ENTRIES) |entry| {
+        const gop = try seen.getOrPut(entry);
+        try std.testing.expect(!gop.found_existing);
+        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        try std.testing.expect(fu.is_generated);
+        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, fu.metal_std);
+        try std.testing.expectEqual(@as(usize, 2), fu.modes.len);
+        try std.testing.expectEqual(qs.MathMode.precise, fu.modes[0]);
+        try std.testing.expectEqual(qs.MathMode.mlx_stock, fu.modes[1]);
+        try std.testing.expect(try hasKernelDef(fu.source, entry, &buf));
+    }
     try std.testing.expect(expected_total > 0);
     try std.testing.expectEqual(expected_total, seen.count());
+
+    // Pin runtime OpsMatmulParams layout and buffer slot indices to the KGDAG graph ABI.
+    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsMatmulParams), @sizeOf(qs.ops.OpsMatmulParams));
+    try std.testing.expectEqual(@alignOf(ops_graphs.OpsMatmulParams), @alignOf(qs.ops.OpsMatmulParams));
+    const nt_abi = comptime fusion.params.deriveRootAbiLayout(ops_graphs.graph_ops_bf16_gemm_nt.single, .metal);
+    try std.testing.expectEqual(@as(usize, 3), nt_abi.buffers.len);
+    try std.testing.expectEqual(@as(u8, 3), nt_abi.params_buffer_index);
+    const q4_abi = comptime fusion.params.deriveRootAbiLayout(ops_graphs.graph_ops_q4_g64_gemm_bf16.single, .metal);
+    try std.testing.expectEqual(@as(usize, 5), q4_abi.buffers.len);
+    try std.testing.expectEqual(@as(u8, 5), q4_abi.params_buffer_index);
 }
 
 test "quickgroup-ops: qs_ops_abi.h matches Zig leaf byte-for-byte with zero hand structs (#519 D1)" {

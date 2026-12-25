@@ -2450,7 +2450,7 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
     var enc = try cb.beginCompute();
     defer enc.end();
 
-    // bf16GemmNt: NAX compile fails -> route resolves to fast_bm8 before validate and dispatches qs_bf16_gemm_nt_bm8.
+    // bf16GemmNt: NAX compile fails -> route resolves to fast_bm8 before validate and dispatches qs_fus__ops_bf16_gemm_nt_bm8.
     CountingMock.resetCounts();
     try qs.ops.bf16GemmNt(
         dev_nax,
@@ -2462,9 +2462,9 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
         .fast_lossless,
     );
     try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-    try std.testing.expectEqualStrings("qs_bf16_gemm_nt_bm8", CountingMock.dispatchedPipelines()[0]);
+    try std.testing.expectEqualStrings("qs_fus__ops_bf16_gemm_nt_bm8", CountingMock.dispatchedPipelines()[0]);
 
-    // bf16GemmNn: NAX compile fails -> route resolves to fast_tiled before validate and dispatches qs_bf16_gemm_nn_tiled.
+    // bf16GemmNn: NAX compile fails -> route resolves to fast_tiled before validate and dispatches qs_fus__ops_bf16_gemm_nn_tiled.
     CountingMock.resetCounts();
     try qs.ops.bf16GemmNn(
         dev_nax,
@@ -2476,9 +2476,9 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
         .fast_lossless,
     );
     try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-    try std.testing.expectEqualStrings("qs_bf16_gemm_nn_tiled", CountingMock.dispatchedPipelines()[0]);
+    try std.testing.expectEqualStrings("qs_fus__ops_bf16_gemm_nn_tiled", CountingMock.dispatchedPipelines()[0]);
 
-    // q4G64Gemm: NAX compile fails -> route resolves to fast_bm8 before validate and dispatches qs_q4_g64_gemm_bm8_bf16.
+    // q4G64Gemm: NAX compile fails -> route resolves to fast_bm8 before validate and dispatches qs_fus__ops_q4_g64_gemm_bm8_bf16.
     CountingMock.resetCounts();
     try qs.ops.q4G64Gemm(
         dev_nax,
@@ -2492,7 +2492,7 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
         .fast_lossless,
     );
     try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-    try std.testing.expectEqualStrings("qs_q4_g64_gemm_bm8_bf16", CountingMock.dispatchedPipelines()[0]);
+    try std.testing.expectEqualStrings("qs_fus__ops_q4_g64_gemm_bm8_bf16", CountingMock.dispatchedPipelines()[0]);
 }
 
 test "op_contract checkStridedAccess: exact span boundary accepted and +1 element past end refused" {

@@ -26,20 +26,23 @@ const graphs = fusion.graphs;
 const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
 const attn_graphs = @import("attn_graphs");
+const ops_graphs = @import("ops_graphs");
 
 const ALL_PHASE1_AOT_MATRIX =
     graphs.PHASE1_AOT_MATRIX_HEAD ++
     nax_int8_graphs.PHASE1_AOT_MATRIX ++
     graphs.PHASE1_AOT_MATRIX_TAIL ++
     nax_bf16_graphs.PHASE1_AOT_MATRIX ++
-    attn_graphs.PHASE1_AOT_MATRIX;
+    attn_graphs.PHASE1_AOT_MATRIX ++
+    ops_graphs.PHASE1_AOT_MATRIX;
 
 const ALL_DEVICE_SMOKE_GRAPHS =
     graphs.DEVICE_SMOKE_GRAPHS_HEAD ++
     nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
     graphs.DEVICE_SMOKE_GRAPHS_TAIL ++
     nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
-    attn_graphs.DEVICE_SMOKE_GRAPHS;
+    attn_graphs.DEVICE_SMOKE_GRAPHS ++
+    ops_graphs.DEVICE_SMOKE_GRAPHS;
 
 const FUSION_INC_PREFIX = "fusion/";
 const EMBEDDED_MLX_COMPILED_PRELUDE: []const u8 = @embedFile("mlx_compiled_prelude");
@@ -239,10 +242,40 @@ const KernelModuleEntry = struct {
 
 /// Single-owner fail-closed allowlist of `mlx_*`-reachable native graph IDs permitted to
 /// precompile in `.mlx_stock` mode. Arbitrary fused graphs requesting `.mlx_stock` fail closed.
-const MLX_STOCK_ALLOWLIST = [_][]const u8{};
+const MLX_STOCK_ALLOWLIST = [_][]const u8{
+    "ops_bf16_gemm_nt",
+    "ops_bf16_gemm_nt_bm8",
+    "ops_bf16_gemm_nt_small_n_bm8",
+    "ops_bf16_gemm_nn",
+    "ops_bf16_gemm_nn_bm8",
+    "ops_bf16_gemm_nn_small_n_bm8",
+    "ops_bf16_gemv_n1",
+    "ops_q4_g64_gemm_bf16",
+    "ops_q4_g64_gemm_bm4_bf16",
+    "ops_q4_g64_gemm_bm8_bf16",
+    "ops_q2_g64_gemm_bm4_bf16",
+    "ops_q2_g64_gemm_bm8_bf16",
+    "ops_bf16_gemm_nn_tiled",
+};
+
+const MODES_PRECISE_AND_MLX_STOCK = [_]c.MathMode{ .precise, .mlx_stock };
 
 /// Explicit multi-mode AOT overrides for native graphs that precompile in more than one mode.
-const GRAPH_MODE_OVERRIDES = [_]graphs.GraphModeSpec{};
+const GRAPH_MODE_OVERRIDES = [_]graphs.GraphModeSpec{
+    .{ .graph_id = "ops_bf16_gemm_nt", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nt_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nt_small_n_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nn", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nn_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nn_small_n_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemv_n1", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_q4_g64_gemm_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_q4_g64_gemm_bm4_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_q4_g64_gemm_bm8_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_q2_g64_gemm_bm4_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_q2_g64_gemm_bm8_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nn_tiled", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+};
 
 const ROPE_MATH_REQUIRE_MARKER = "// QS_REQUIRES: qs_rope_math.h";
 
@@ -1462,7 +1495,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
     try std.testing.expectEqual(@as(usize, 21), dev_attn);
     try std.testing.expectEqual(@as(usize, 3), dev_attn_precise);
-    try std.testing.expectEqual(@as(usize, 0), dev_native_precise);
+    try std.testing.expectEqual(ops_graphs.DEVICE_SMOKE_GRAPHS.len, dev_native_precise);
     try std.testing.expectEqual(fusion.mlx_references.TABLE.len, dev_mlx_abi);
     try std.testing.expectEqual(
         ALL_DEVICE_SMOKE_GRAPHS.len,
@@ -1495,7 +1528,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
     try std.testing.expectEqual(@as(usize, 21), aot_attn);
     try std.testing.expectEqual(@as(usize, 3), aot_attn_precise);
-    try std.testing.expectEqual(@as(usize, 0), aot_native_precise);
+    try std.testing.expectEqual(ops_graphs.PHASE1_AOT_MATRIX.len, aot_native_precise);
     try std.testing.expectEqual(fusion.mlx_references.TABLE.len, aot_mlx_abi);
     try std.testing.expectEqual(
         ALL_PHASE1_AOT_MATRIX.len,

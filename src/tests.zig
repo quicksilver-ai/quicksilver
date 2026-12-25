@@ -8978,7 +8978,6 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         .kg_elem_index_sort_quant,
         .kg_ops_copy,
         .kg_ops_layout,
-        .kg_ops_matmul,
         .kg_ops_matmul_mlx,
         .kg_ops_sdpa,
         .kg_attn_dense_nax_bf16,
@@ -9015,8 +9014,13 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
     // #520 MM-2b: Sites 1, 2, 4, 5, 6 dropped `.fast` AOT variants (compile primaryMode + `.mlx_stock` only).
+    {
+        const fu = mu.getFusion("qs_fus__ops_bf16_gemm_nt");
+        try std.testing.expect(mu.expectsPrecompiled(fu.source, .precise));
+        try std.testing.expect(!mu.expectsPrecompiled(fu.source, .fast));
+        try std.testing.expect(mu.expectsPrecompiled(fu.source, .mlx_stock));
+    }
     inline for (.{
-        .kg_ops_matmul,
         .qs_nax_ops,
         .qs_mlx_nax_qmm,
         .qs_mlx_nax_gemm_thin,
@@ -9124,10 +9128,22 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         };
         n += 1;
     }
-    // MM-2b Sites 1, 2, 5, 6 compile declared primaryMode under both native orders;
+    // MM-2b Site 1 (`ops_matmul`, KGDAG-generated): primaryMode (`.precise`) under both native orders.
+    sites[n] = .{
+        .name = "ops.getGroupOpsMatmulFastPso",
+        .bundles = .{
+            qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .fast_lossless, .native),
+            qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .mlx, .native),
+            qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .fast_lossless, .mlx_abi),
+            qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .mlx, .mlx_abi),
+        },
+        .native_fast = mu.getFusion("qs_fus__ops_bf16_gemm_nt").modes[0],
+        .native_mlx = mu.getFusion("qs_fus__ops_bf16_gemm_nt").modes[0],
+    };
+    n += 1;
+    // MM-2b Sites 2, 5, 6 compile declared primaryMode under both native orders;
     // Site 7 (`qs_mlx_nax_sdpa`) stays `.fast` under native `.fast_lossless` (#520 D5 exception).
     inline for (.{
-        .{ "ops.getGroupOpsMatmulFastPso", qs.ops.groupOpsMatmulFastBundle, mu.primaryMode(.kg_ops_matmul), mu.primaryMode(.kg_ops_matmul) },
         .{ "ops.getNaxOpPso", qs.ops.naxOpBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
         .{ "mlx_nax_qmm.getPso", qs.mlx_nax_qmm.bundle, mu.primaryMode(.qs_mlx_nax_qmm), mu.primaryMode(.qs_mlx_nax_qmm) },
         .{ "mlx_nax_qmm.getNaxOpsPso", qs.mlx_nax_qmm.naxOpsBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
@@ -9407,8 +9423,8 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try qs.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
     try qs.ops.mlx_abi.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
     // Site 5 (MM-2b Site 1): ops.getGroupOpsMatmulFastPso (both native orders share .precise; mlx_abi -> .mlx_stock)
-    const p_mm_fast = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", .fast_lossless);
-    const p_mm_mlx = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", active_order);
+    const p_mm_fast = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__ops_bf16_gemm_nt", .fast_lossless);
+    const p_mm_mlx = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__ops_bf16_gemm_nt", active_order);
     try std.testing.expectEqual(qs.MathMode.precise, p_mm_fast.math_mode);
     try std.testing.expectEqual(p_mm_fast.raw, p_mm_mlx.raw);
     try qs.ops.mlx_abi.matmul(ctx.dev, &ctx.pipelines, &enc, mm_a, mm_b, mm_c, true, .fast_lossless);
