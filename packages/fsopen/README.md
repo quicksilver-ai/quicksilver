@@ -79,6 +79,12 @@ build.zig: TooLarge
 | `cloneOrCopyTreeAt`, `removeTreeAt` | Copy or delete a folder tree. |
 | `openAndLockAt` | Opens a lock file and locks it. |
 
+## Load a shared library
+
+The package has a second module, `plugin_boundary` ([src/plugin_boundary.zig](src/plugin_boundary.zig)). It loads a shared library and checks what the library hands over. For example, `acceptCode` checks that a pointer leads to code inside that library. `copyIn` copies a struct only after it has checked the size.
+
+This finds mistakes, such as a library built for another version. It does not stop harmful code: a library can run code as soon as it is loaded.
+
 ## Errors
 
 | Error | Cause |
@@ -93,4 +99,4 @@ build.zig: TooLarge
 
 Run `zig build fsopen-test -Dprecompile-metal=false` in the repository root.
 
-fsopen needs no other package. [quickpack](../quickpack/README.md), [quickserve](../quickserve/README.md), [quickdevice](../quickdevice/README.md), [quickformats](../quickformats/README.md), [quickquant](../quickquant/README.md), [quickstream](../quickstream/README.md), [quicktok](../quicktok/README.md) and the Quicksilver runtime use it.
+fsopen needs no other package. [quickpack](../quickpack/README.md), [quickserve](../quickserve/README.md), [quickdevice](../quickdevice/README.md), [quickformats](../quickformats/README.md), [quickquant](../quickquant/README.md), [quickengine](../quickengine/README.md), [quickstream](../quickstream/README.md), [quicktok](../quicktok/README.md) and the Quicksilver runtime use it.

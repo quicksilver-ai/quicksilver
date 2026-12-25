@@ -51,6 +51,7 @@ These commands only compile the kernel. CUDA can load the `.ptx` file. For Metal
 | [include/qs_kernel.h](include/qs_kernel.h) | Number types, buffers, thread numbers, barriers, sums over threads, and exact conversions between number formats. |
 | [include/qs_rope_math.h](include/qs_rope_math.h) | `sin`, `cos` and `exp2`, built only from operations that round the same way on every GPU. |
 | [header.zig](header.zig) | Joins a kernel and its headers into one source. |
+| [kernel_abi.zig](kernel_abi.zig) | Writes the parameter structs of a kernel in Metal and C++, from their declaration in Zig. |
 | `qs-kg-validate` ([src/validate_cli.zig](src/validate_cli.zig)) | A command that checks compiled Metal and AMD kernels. `zig build qs-kg-validate` builds it. |
 
 ## Limits

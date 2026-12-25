@@ -18,7 +18,7 @@ To read the source, import the module `quickgroup_llm`. The overview has a [comp
 
 ## Kernels
 
-[kernels/](kernels/) holds three files:
+[kernels/](kernels/) holds three files with kernels:
 
 | File | What it does |
 | --- | --- |
@@ -26,7 +26,7 @@ To read the source, import the module `quickgroup_llm`. The overview has a [comp
 | `qs_llm_argmax_partials.qk.hpp` | The most likely token, when the choice is split into parts. Only tests run it. |
 | `qs_llm_transcendental.qk.hpp` | Operations that need functions such as `exp`, `sin` and `cos`. |
 
-[root.zig](root.zig) also defines the parameter structs. Their layout must equal the structs in the kernels, and the compiler checks their size.
+[qs_llm_abi.zig](qs_llm_abi.zig) defines the parameters of the kernels. The header [kernels/qs_llm_abi.h](kernels/qs_llm_abi.h) holds the same definitions for the kernels, and a test compares the two.
 
 ## Limits
 
