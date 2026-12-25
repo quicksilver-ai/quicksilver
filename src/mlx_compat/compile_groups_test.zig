@@ -360,3 +360,26 @@ test "compile_groups: MLX's kernels when many operations read the same arrays" {
     }
     try std.testing.expect(counts.kernels > 10_000);
 }
+
+test "compile_groups: a small node runs in front of the large one before it" {
+    // 0 routes; 1 a large product of them; 2 a lookup by the routes; 3 reads the product and the lookup; 4 a lookup that stays.
+    const nodes = [_]cg.Node{
+        .{ .inputs = &.{0}, .outputs = &.{1} },
+        .{ .inputs = &.{1}, .outputs = &.{2} },
+        .{ .inputs = &.{1}, .outputs = &.{3} },
+        .{ .inputs = &.{ 2, 3 }, .outputs = &.{4} },
+        .{ .inputs = &.{1}, .outputs = &.{5} },
+    };
+    var order = [_]u32{ 0, 1, 2, 3, 4 };
+    cg.smallNodesFirst(&order, &nodes, &.{ false, true, false, true, false }, &.{ true, true, true, true, false });
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 1, 3, 4 }, &order);
+    // Two small ones keep their order, and one that reads the other stays behind it.
+    const pair = [_]cg.Node{
+        .{ .inputs = &.{0}, .outputs = &.{1} },
+        .{ .inputs = &.{0}, .outputs = &.{2} },
+        .{ .inputs = &.{2}, .outputs = &.{3} },
+    };
+    var two = [_]u32{ 0, 1, 2 };
+    cg.smallNodesFirst(&two, &pair, &.{ true, false, false }, &.{ true, true, true });
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 0 }, &two);
+}

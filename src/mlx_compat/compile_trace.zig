@@ -705,6 +705,8 @@ const Slot = u32;
 const ABSENT: Slot = std.math.maxInt(Slot);
 const EMPTY: Slot = ABSENT - 1;
 const MAX_STACK_SLOTS = 48;
+/// A step whose results have at most this many bytes may run earlier than in MLX's order.
+const SMALL_RESULT = 64 << 10;
 pub const MAX_GROUP_ARRAYS = groups.MAX_ARRAYS;
 
 const Step = struct {
@@ -1324,6 +1326,23 @@ fn build(t: *Trace, args: []const mlx_array, default_stream: ?*anyopaque) !*Prog
     const nodes = try a.alloc(groups.Node, steps.items.len);
     for (steps.items, nodes) |s, *n| n.* = .{ .inputs = s.inputs, .outputs = s.outputs };
     const order = try groups.runOrder(a, nodes, outputs, b.n_slots);
+    // A step that can write into its input stays: moved, it could come before another reader and would copy.
+    const bytes = try a.alloc(u64, b.n_slots);
+    @memset(bytes, std.math.maxInt(u64));
+    var slots = b.slot_of.iterator();
+    while (slots.next()) |e| {
+        const arr = graph.arrays.items[e.key_ptr.*];
+        bytes[e.value_ptr.*] = arr.size() * arr.itemsize;
+    }
+    const large = try a.alloc(bool, nodes.len);
+    const may_move = try a.alloc(bool, nodes.len);
+    for (steps.items, large, may_move) |s, *is_large, *may| {
+        is_large.* = for (s.outputs) |o| {
+            if (bytes[o] > SMALL_RESULT) break true;
+        } else false;
+        may.* = !s.can_write;
+    }
+    groups.smallNodesFirst(order, nodes, large, may_move);
     const in_order = try a.alloc(Step, order.len);
     for (order, in_order) |from, *to| to.* = steps.items[from];
     try b.addFrees(in_order, outputs);
