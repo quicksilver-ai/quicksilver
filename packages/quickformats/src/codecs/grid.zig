@@ -24,6 +24,7 @@ pub const GroupGridKind = enum {
     fp6_e3m2,
     e2m1,
     nf4,
+    iq4_nl,
 };
 
 pub const GroupParam = struct {
@@ -44,7 +45,7 @@ pub fn subGroupSize(fmt: QuantFormat) usize {
     return switch (fmt) {
         .fp32, .fp16, .bf16 => 1,
         .nvfp4, .hint4l_g16_h256, .gguf_q6_k, .gguf_q3_k, .gguf_q2_k => 16,
-        .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4, .hint4m_g32_h256, .mlx_q4_g32, .gguf_q8_0, .q8_1_f32, .gguf_q4_0, .gguf_q5_k, .gguf_q4_k => 32,
+        .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4, .hint4m_g32_h256, .mlx_q4_g32, .gguf_q8_0, .q8_1_f32, .gguf_q4_0, .gguf_q5_k, .gguf_q4_k, .gguf_iq4_xs => 32,
         .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q3_g64, .mlx_q2_g64, .nf4_g64 => 64,
         .fp8_e4m3, .fp8_e5m2, .awq_int4_g128 => 128,
         .hint8_h256, .bitnet_i2_s => 256,
@@ -246,6 +247,22 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
                 out_params[g] = .{ .kind = .uniform_int, .scale = d * qsc, .bias = -(dmin * qmn), .qmin = 0.0, .qmax = 3.0 };
             }
         },
+        .gguf_iq4_xs => {
+            var sub_sc: [8]f32 = @splat(0.0);
+            var max_sc: f32 = 0.0;
+            for (0..8) |ib| {
+                const mm = common.finiteMinMax(blk_src[ib * 32 .. (ib + 1) * 32]);
+                const need_neg: f32 = if (mm.lo < 0.0) (-mm.lo) / 127.0 else 0.0;
+                const need_pos: f32 = if (mm.hi > 0.0) mm.hi / 113.0 else 0.0;
+                sub_sc[ib] = @max(need_neg, need_pos);
+                max_sc = @max(max_sc, sub_sc[ib]);
+            }
+            const d = common.roundScaleToF16(max_sc / 31.0);
+            for (0..8) |ib| {
+                const qsc = common.safeDivRoundClamp(sub_sc[ib], d, 0.0, 31.0);
+                out_params[ib] = .{ .kind = .iq4_nl, .scale = d * qsc, .bias = 0.0, .qmin = -127.0, .qmax = 113.0 };
+            }
+        },
         .awq_int4_g128 => {
             const mm = common.finiteMinMax(blk_src);
             const adj_lo = @min(mm.lo, 0.0);
@@ -314,6 +331,11 @@ pub fn quantizeScalar(v: f32, param: GroupParam) f32 {
             const inv = common.safeInvScale(param.scale);
             if (!(inv > 0.0)) break :blk 0.0;
             break :blk nf4.NF4_LUT[nf4.encodeNf4(v * inv)] * param.scale;
+        },
+        .iq4_nl => blk: {
+            const inv = common.safeInvScale(param.scale);
+            if (!(inv > 0.0)) break :blk 0.0;
+            break :blk param.scale * @as(f32, @floatFromInt(gguf_codecs.KVALUES_IQ4NL[gguf_codecs.encodeIq4Nl(v * inv)]));
         },
     };
 }
