@@ -8,6 +8,7 @@
         "build.zig.zon",
         "backends_tsv.zig",
         "header.zig",
+        "kernel_abi.zig",
         "math_mode_args.zig",
         "math-mode-args.tsv",
         "smoke_msl.zig",
