@@ -380,11 +380,6 @@ pub const Step = struct {
         if (graph.kv_capture != null) return error.UnsupportedOperation;
         if (pool.closed) return kv.Error.InvalidState;
         if (pool.ctx.queueId() != self.ctx.queueId()) return kv.Error.WrongQueue;
-        const sm: StateMode = if (pool.isContiguousMode()) .contiguous_kv else .paged_kv;
-        if (preflight(self.ctx.dev.vt.kind, self.order, &.{
-            .{ .op = .append_kv, .dtype = pool.dtype, .state_mode = sm },
-            .{ .op = .attention, .dtype = pool.dtype, .state_mode = sm },
-        }) != null) return error.UnsupportedOperation;
         try pool.ledger.checkOwnerThread();
         try self.flushPending();
         if (graph.hasPatchIdAtOrAbove(shape.reserved_patch_base)) return error.InvalidShape;
@@ -439,11 +434,6 @@ pub const Step = struct {
         if (self.step_kv_lease != null) return kv.Error.ActiveLease;
         if (pool.closed) return kv.Error.InvalidState;
         if (pool.ctx.queueId() != self.ctx.queueId()) return kv.Error.WrongQueue;
-        const sm: StateMode = if (pool.isContiguousMode()) .contiguous_kv else .paged_kv;
-        if (preflight(self.ctx.dev.vt.kind, self.order, &.{
-            .{ .op = .append_kv, .dtype = pool.dtype, .state_mode = sm },
-            .{ .op = .attention, .dtype = pool.dtype, .state_mode = sm },
-        }) != null) return error.UnsupportedOperation;
 
         const p1 = blk: {
             const token = try pool.ledger.bind(self.ctx.queueId(), items, opts);
@@ -816,24 +806,6 @@ pub const Step = struct {
     pub fn rmsNormResidual(self: *Step, x: Tensor, residual: Tensor, weight: ?Tensor, eps: f32) Error!RmsNormResidualOut {
         try self.flushPending();
         try self.check(.rms_norm, x);
-        if (self.ctx.dev.vt.kind != .metal) {
-            self.stats.recordRefusal(.{
-                .rule = .add_rms_norm_residual,
-                .slot = .map_chain,
-                .reason = .unsupported_backend,
-                .detail = "fused rmsnorm_residual requires Metal backend",
-            });
-            return error.UnsupportedOperation;
-        }
-        if (self.order == .mlx) {
-            self.stats.recordRefusal(.{
-                .rule = .add_rms_norm_residual,
-                .slot = .map_chain,
-                .reason = .unsupported_math_order,
-                .detail = "fused rmsnorm_residual uses fast_lossless reduction tree; unfused path required for MathOrder.mlx",
-            });
-            return error.UnsupportedOperation;
-        }
         const pre_mark = self.scratch.mark();
         errdefer self.scratch.restore(pre_mark) catch {};
         const sum_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
@@ -893,8 +865,9 @@ pub const Step = struct {
         return y;
     }
 
-    /// Linear projection `x @ W^T` (or `x @ W` for `.bf16_nn`) with optional compile-time
-    /// resolved KGDAG prologue and epilogue (`opts = .{ .prologue = ..., .epilogue = ... }`).
+    /// Linear projection `x @ W^T` (or `x @ W` for `.bf16_nn`) with comptime-validated
+    /// prologue/epilogue options (`opts = .{ .prologue = ..., .epilogue = ... }`) resolved
+    /// against the static KGDAG linear kernel table at dispatch time.
     ///
     /// - Pass `.{}` (no prologue, no epilogue) for a plain linear projection.
     /// - Supported fused KGDAG compositions (`nax_bf16`, `nax_int8`):
@@ -932,12 +905,6 @@ pub const Step = struct {
 
         if (!use_kgdag) {
             try self.check(.linear, x);
-            if (preflight(self.ctx.dev.vt.kind, self.order, &.{.{
-                .layer = 0,
-                .op = .linear,
-                .dtype = x.dtype,
-                .weight_format = w.format,
-            }}) != null) return error.UnsupportedOperation;
             const width = try outputWidth(w, x.shape[x.ndim - 1]);
             const input = if (x.ndim == 1) try x.reshape(&.{ 1, x.shape[0] }) else x;
             const pre_mark = self.scratch.mark();
@@ -1251,12 +1218,6 @@ pub const Step = struct {
     pub fn groupedLinear(self: *Step, x: Tensor, bank: Weight, ids: Tensor) Error!Tensor {
         try self.flushPending();
         try self.check(.grouped_linear, x);
-        if (preflight(self.ctx.dev.vt.kind, self.order, &.{.{
-            .layer = 0,
-            .op = .grouped_linear,
-            .dtype = x.dtype,
-            .weight_format = bank.format,
-        }}) != null) return error.UnsupportedOperation;
         try dense(ids);
         if (ids.dtype != .int32) return error.InvalidDType;
         if (ids.ndim != 2 or (x.ndim != 2 and x.ndim != 3) or x.shape[0] != ids.shape[0] or (x.ndim == 3 and x.shape[1] != ids.shape[1])) return error.InvalidShape;

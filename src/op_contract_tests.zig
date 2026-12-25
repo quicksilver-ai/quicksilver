@@ -1116,6 +1116,53 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         // Ledger remains cleanly unbound because KvPool.init refused before allocating or binding.
         try cuda_ledger.checkBindPool(cuda_ctx.queueId());
         try cuda_ledger.close();
+
+        // Direct route-level CUDA 0-dispatch checks for the 3 paged KV kernels (N5 / T1R).
+        const kc_mock = makeBufTensor(0x28000, 0, &.{ 16, 1, 8 }, .bfloat16);
+        const vc_mock = makeBufTensor(0x29000, 0, &.{ 16, 1, 8 }, .bfloat16);
+        const slot_mock = makeBufTensor(0x2a000, 0, &.{2}, .int32);
+        const q_out_mock = makeBufTensor(0x2b000, 0, &.{ 2, 2, 8 }, .bfloat16);
+        const bt_mock = makeBufTensor(0x2c000, 0, &.{ 1, 4 }, .int32);
+        const sl_mock = makeBufTensor(0x2d000, 0, &.{1}, .int32);
+        const attn_out_mock = makeBufTensor(0x2e000, 0, &.{ 1, 2, 2, 8 }, .bfloat16);
+        CountingMock.resetCounts();
+        try std.testing.expectError(Error.UnsupportedOperation, qs.kv.kernels.dispatchRopePagedAppend(
+            cuda_dev,
+            &cache,
+            &enc,
+            qkv,
+            qnw,
+            knw,
+            pos,
+            slot_mock,
+            q_out_mock,
+            kc_mock,
+            vc_mock,
+            .{ .hq = rcfg.hq, .hkv = 1, .head_dim = 8, .rope_dims = rcfg.rope_dims },
+        ));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.kv.kernels.dispatchPagedAppend(
+            cuda_dev,
+            &cache,
+            &enc,
+            k_in,
+            v_in,
+            slot_mock,
+            kc_mock,
+            vc_mock,
+        ));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.kv.kernels.dispatchPagedGqaAttention(
+            cuda_dev,
+            &cache,
+            &enc,
+            q_attn,
+            kc_mock,
+            vc_mock,
+            bt_mock,
+            sl_mock,
+            attn_out_mock,
+            .{ .scale = acfg.scale, .page_size = 4, .is_causal = acfg.is_causal },
+        ));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // 4. moeRouteTopK

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Comptime-resolved KGDAG fused linear dispatch for `qs.llm.Step.linear`.
+//! KGDAG fused linear dispatch for `qs.llm.Step.linear`.
 //!
-//! Resolves `(QuantFormat, LinearPrologueKind, LinearEpilogueKind, narrow)` at compile time
-//! onto existing precompiled `quickgroup-nax-bf16` and `quickgroup-nax-int8` Metal 4.0 KGDAG
-//! kernels registered in `metal_units.units`. Buffer binding slots and `Params` slot indices
-//! are derived at build time by `qs-fusion-gen` and resolved at comptime via
+//! Validates option schemas at compile time (`parseLinearOptions`, `comptimeOptionTags`) and
+//! resolves `(QuantFormat, LinearPrologueKind, LinearEpilogueKind, narrow)` against the static
+//! table of 13 reachable precompiled `quickgroup-nax-bf16` and `quickgroup-nax-int8` Metal 4.0
+//! KGDAG kernels registered in `metal_units.units`. Buffer binding slots and `Params` slot
+//! indices are derived at build time by `qs-fusion-gen` and resolved at comptime via
 //! `metal_units.bufferSlot` (zero hand-typed slot numbers, zero silent slow paths).
 
 const std = @import("std");
@@ -65,19 +66,14 @@ pub const LinearKernelGroup = enum(u8) {
 };
 
 pub const KgdagLinearId = enum(u8) {
-    // nax_bf16 (standard BM=64 & narrow BM=16)
-    bf16_gemm_nt,
-    bf16_narrow_nt,
+    // nax_bf16 (standard BM=64 & narrow BM=16 — 6 reachable fused kernels)
     bf16_gemm_nt_residual,
     bf16_narrow_nt_residual,
     bf16_gemm_nt_bias,
-    bf16_gemm_nn,
-    bf16_gemm_q4,
-    bf16_narrow_q4,
     bf16_gemm_q4_residual,
     bf16_gemm_q4_silu,
     bf16_narrow_q4_silu,
-    // nax_int8 (dense GEMM, W8A16, and Wave-31B decode GEMV)
+    // nax_int8 (dense GEMM, W8A16, and Wave-31B decode GEMV — 7 reachable kernels)
     int8_gemm_b256f,
     int8_gemm_b256f_bias,
     int8_w8a16_b256f,
@@ -105,37 +101,7 @@ pub const LinearKernelMeta = struct {
 };
 
 pub const KGDAG_LINEAR_KERNELS = [_]LinearKernelMeta{
-    // nax_bf16
-    .{
-        .id = .bf16_gemm_nt,
-        .group = .nax_bf16,
-        .format = .bf16_nt,
-        .prologue = .none,
-        .epilogue = .none,
-        .narrow = false,
-        .fn_name = "qs_fus__nax_bf16_gemm_nt_bf16",
-        .bm = 64,
-        .bn = 64,
-        .nsg = 4,
-        .swz = 0,
-        .k_quantum = 1,
-        .tg_2d = true,
-    },
-    .{
-        .id = .bf16_narrow_nt,
-        .group = .nax_bf16,
-        .format = .bf16_nt,
-        .prologue = .none,
-        .epilogue = .none,
-        .narrow = true,
-        .fn_name = "qs_fus__nax_bf16_narrow_nt_bf16",
-        .bm = 16,
-        .bn = 64,
-        .nsg = 4,
-        .swz = 0,
-        .k_quantum = 1,
-        .tg_2d = true,
-    },
+    // nax_bf16 (6 reachable fused kernels; plain bf16_nt/bf16_nn/q4_g64_affine with no options use quantLinear)
     .{
         .id = .bf16_gemm_nt_residual,
         .group = .nax_bf16,
@@ -179,51 +145,6 @@ pub const KGDAG_LINEAR_KERNELS = [_]LinearKernelMeta{
         .nsg = 4,
         .swz = 0,
         .k_quantum = 1,
-        .tg_2d = true,
-    },
-    .{
-        .id = .bf16_gemm_nn,
-        .group = .nax_bf16,
-        .format = .bf16_nn,
-        .prologue = .none,
-        .epilogue = .none,
-        .narrow = false,
-        .fn_name = "qs_fus__nax_bf16_gemm_nn_bf16",
-        .bm = 64,
-        .bn = 64,
-        .nsg = 4,
-        .swz = 0,
-        .k_quantum = 1,
-        .tg_2d = true,
-    },
-    .{
-        .id = .bf16_gemm_q4,
-        .group = .nax_bf16,
-        .format = .q4_g64_affine,
-        .prologue = .none,
-        .epilogue = .none,
-        .narrow = false,
-        .fn_name = "qs_fus__nax_bf16_gemm_q4_g64_bf16",
-        .bm = 64,
-        .bn = 64,
-        .nsg = 4,
-        .swz = 0,
-        .k_quantum = 64,
-        .tg_2d = true,
-    },
-    .{
-        .id = .bf16_narrow_q4,
-        .group = .nax_bf16,
-        .format = .q4_g64_affine,
-        .prologue = .none,
-        .epilogue = .none,
-        .narrow = true,
-        .fn_name = "qs_fus__nax_bf16_narrow_q4_g64_bf16",
-        .bm = 16,
-        .bn = 64,
-        .nsg = 4,
-        .swz = 0,
-        .k_quantum = 64,
         .tg_2d = true,
     },
     .{
@@ -390,9 +311,8 @@ comptime {
     }
 }
 
-/// Comptime kernel resolution for `(format, prologue, epilogue, prefer_narrow)`.
-/// Returns the exact fused KGDAG kernel metadata when a precompiled kernel exists in
-/// `nax_bf16` or `nax_int8`, or `null` when no kernel supports that combination.
+/// Static table lookup for `(format, prologue, epilogue, prefer_narrow)` when all arguments are
+/// comptime-known. Returns the matching precompiled KGDAG linear kernel metadata, or `null`.
 pub fn resolveLinearKernel(
     comptime format: fused.QuantFormat,
     comptime prologue: LinearPrologueKind,
@@ -416,7 +336,7 @@ pub fn resolveLinearKernel(
     }
 }
 
-/// Runtime lookup over the exact same comptime table (`resolveLinearKernel`).
+/// Runtime table lookup over `KGDAG_LINEAR_KERNELS` (used by `Step.linear` because `w.format` is runtime).
 pub fn lookupLinearKernel(
     format: fused.QuantFormat,
     prologue: LinearPrologueKind,

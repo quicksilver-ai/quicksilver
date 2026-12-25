@@ -3943,6 +3943,64 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
     const nax_bf16 = @import("quickgroup_nax_bf16");
     const nax_int8 = @import("quickgroup_nax_int8");
 
+    // 0. Bind every row of `qs.llm.KGDAG_LINEAR_KERNELS` (all 13 reachable rows) directly to the
+    //    owning kernel groups' `planDispatch` / `planGemvDispatch` tile geometry (B2c).
+    try std.testing.expectEqual(@as(usize, 13), qs.llm.KGDAG_LINEAR_KERNELS.len);
+    for (qs.llm.KGDAG_LINEAR_KERNELS) |row| {
+        switch (row.group) {
+            .nax_bf16 => {
+                const core: nax_bf16.dispatch.CoreKind = if (row.narrow) .narrow_bm16 else .matmul_bm64;
+                const wf: nax_bf16.dispatch.WeightFormat = switch (row.format) {
+                    .bf16_nt => .dense_bf16_nt,
+                    .bf16_nn => .dense_bf16_nn,
+                    .q4_g64_affine => .mlx_q4_g64,
+                    else => return error.TestUnexpectedResult,
+                };
+                const epi: nax_bf16.dispatch.EpilogueKind = switch (row.epilogue) {
+                    .none => .none,
+                    .residual_add => .residual_add,
+                    .bias_add => .bias_add,
+                    .silu => .silu,
+                };
+                const plan = try nax_bf16.dispatch.planDispatch(core, wf, epi, 64, 128, 256);
+                try std.testing.expectEqualStrings(plan.selection.kernel_symbol, row.fn_name);
+                try std.testing.expectEqual(plan.selection.tile.bm, row.bm);
+                try std.testing.expectEqual(plan.selection.tile.bn, row.bn);
+                try std.testing.expectEqual(plan.selection.tile.nsg, row.nsg);
+                try std.testing.expectEqual(@as(u32, 0), row.swz);
+                try std.testing.expectEqual(plan.selection.tile.k_quantum, row.k_quantum);
+                try std.testing.expectEqual(true, row.tg_2d);
+                try std.testing.expectEqual([3]u32{ 32, row.nsg, 1 }, plan.tg);
+            },
+            .nax_int8 => {
+                const epi: nax_int8.dispatch.EpilogueKind = switch (row.epilogue) {
+                    .none => .none,
+                    .residual_add => .residual_add,
+                    .bias_add => .bias_add,
+                    .silu => return error.TestUnexpectedResult,
+                };
+                const plan = if (row.format == .hint4l_g16_h256 and row.prologue == .none)
+                    try nax_int8.dispatch.planGemvDispatch(.hint4l_g16_h256, .m1, epi, 4, 128, 256)
+                else blk: {
+                    const wf: nax_int8.dispatch.WeightFormat = switch (row.format) {
+                        .int8_b256f => if (row.prologue == .none) .w8a16_b256f else .b256f,
+                        .hint4l_g16_h256 => .hint4l_g16_h256,
+                        else => return error.TestUnexpectedResult,
+                    };
+                    break :blk try nax_int8.dispatch.planDispatch(wf, epi, 64, 128, 256);
+                };
+                try std.testing.expectEqualStrings(plan.selection.kernel_symbol, row.fn_name);
+                try std.testing.expectEqual(plan.selection.tile.bm, row.bm);
+                try std.testing.expectEqual(plan.selection.tile.bn, row.bn);
+                try std.testing.expectEqual(plan.selection.tile.nsg, row.nsg);
+                try std.testing.expectEqual(plan.selection.tile.swz, row.swz);
+                try std.testing.expectEqual(plan.selection.tile.k_quantum, row.k_quantum);
+                try std.testing.expectEqual(false, row.tg_2d);
+                try std.testing.expectEqual([3]u32{ row.nsg * 32, 1, 1 }, plan.tg);
+            },
+        }
+    }
+
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1110_a501 });
@@ -4017,7 +4075,9 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
     const ref_i8_b256f = try case.output("ref_i8_b256f", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
     const ref_i8_bias = try case.output("ref_i8_bias", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
     const ref_w8a16 = try case.output("ref_w8a16", .bfloat16, &.{ d.M_SM, d.N }, .{ .layout = pack });
+    const ref_h4_gemm = try case.output("ref_h4_gemm", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
     const ref_h4_res_gemm = try case.output("ref_h4_res_gemm", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
+    const ref_h4_gemv = try case.output("ref_h4_gemv", .bfloat16, &.{ d.M_SM, d.N }, .{ .layout = pack });
     const ref_h4_res_gemv = try case.output("ref_h4_res_gemv", .bfloat16, &.{ d.M_SM, d.N }, .{ .layout = pack });
 
     {
@@ -4033,13 +4093,15 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
         _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .none, ref_i8_b256f.tensor);
         _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .{ .bias_add = .{ .bias = bias.tensor } }, ref_i8_bias.tensor);
         _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .bf16 = .{ .data = x_sm.tensor } }, .{ .w8a16_b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .none, ref_w8a16.tensor);
+        _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .none, ref_h4_gemm.tensor);
         _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .{ .residual_add = .{ .residual = res_bg.tensor } }, ref_h4_res_gemm.tensor);
+        _ = try nax_int8.dispatch.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = x_sm.tensor }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .none, ref_h4_gemv.tensor);
         _ = try nax_int8.dispatch.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = x_sm.tensor }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .{ .residual_add = .{ .residual = res_sm.tensor } }, ref_h4_res_gemv.tensor);
         enc.end();
         _ = try cb.commitAndWait();
     }
 
-    // 3. Execute all 11 fused KGDAG compositions through `qs.llm.Step.linear` and prove 0-ULP bit-exact parity
+    // 3. Execute all 13 reachable KGDAG compositions through `qs.llm.Step.linear` and prove 0-ULP bit-exact parity
     //    and zero runtime Metal JIT compiles (hits AOT precompiled `.metallib` entries).
     const precompiled_metallibs = @import("precompiled_metallibs");
     const rt_jit_before = ctx.dev.runtimeCompileCount();
@@ -4054,9 +4116,11 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
     const y_i8_b256f = try st.linear(x_i8.tensor, w_i8_desc, .{ .prologue = .{ .int8_scales = x_i8_s.tensor } });
     const y_i8_bias = try st.linear(x_i8.tensor, w_i8_desc, .{ .prologue = .{ .int8_scales = x_i8_s.tensor }, .epilogue = .{ .bias_add = bias.tensor } });
     const y_w8a16 = try st.linear(x_sm.tensor, w_i8_desc, .{});
+    const y_h4_gemm = try st.linear(x_i8.tensor, w_h4_desc, .{ .prologue = .{ .int8_scales = x_i8_s.tensor } });
     const y_h4_res_gemm = try st.linear(x_i8.tensor, w_h4_desc, .{ .prologue = .{ .int8_scales = x_i8_s.tensor }, .epilogue = .{ .residual_add = res_bg.tensor } });
+    const y_h4_gemv = try st.linear(x_sm.tensor, w_h4_desc, .{});
     const y_h4_res_gemv = try st.linear(x_sm.tensor, w_h4_desc, .{ .epilogue = .{ .residual_add = res_sm.tensor } });
-    try std.testing.expectEqual(@as(u32, 11), st.enc.dispatch_count);
+    try std.testing.expectEqual(@as(u32, 13), st.enc.dispatch_count);
     try std.testing.expectEqual(@as(u32, 9), st.fusionStats().fusions_applied);
     if (precompiled_metallibs.precompile_enabled) {
         try std.testing.expectEqual(rt_jit_before, ctx.dev.runtimeCompileCount());
@@ -4073,7 +4137,9 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
     try ref_i8_b256f.expectEqual(u16, y_i8_b256f.hostSlice(u16).?);
     try ref_i8_bias.expectEqual(u16, y_i8_bias.hostSlice(u16).?);
     try ref_w8a16.expectEqual(u16, y_w8a16.hostSlice(u16).?);
+    try ref_h4_gemm.expectEqual(u16, y_h4_gemm.hostSlice(u16).?);
     try ref_h4_res_gemm.expectEqual(u16, y_h4_res_gemm.hostSlice(u16).?);
+    try ref_h4_gemv.expectEqual(u16, y_h4_gemv.hostSlice(u16).?);
     try ref_h4_res_gemv.expectEqual(u16, y_h4_res_gemv.hostSlice(u16).?);
 
     try case.finish();
@@ -4314,45 +4380,9 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
         };
     }
 
-    // Resolve generic (`metal/default`) and tuned (`metal/apple10`) recipes through `quickdevice.recipes`.
-    const generic_yaml =
-        \\recipe:
-        \\  schema: 2
-        \\  description: "Generic Metal recipe"
-        \\target:
-        \\  vendor: apple
-        \\  os: macos
-        \\  arch: arm64
-        \\  required_features: [simdgroup_matrix]
-        \\serve:
-        \\  engine_options:
-        \\    step_fusion: false
-        \\
-    ;
-    const tuned_yaml =
-        \\recipe:
-        \\  schema: 2
-        \\  extends: default
-        \\  description: "Tuned Apple10 Metal recipe"
-        \\target:
-        \\  vendor: apple
-        \\  os: macos
-        \\  arch: arm64
-        \\  gpu_family: apple10
-        \\  required_features: [simdgroup_matrix]
-        \\serve:
-        \\  engine_options:
-        \\    step_fusion: true
-        \\
-    ;
-    const rbufs = [_]qd.RecipeBuffer{
-        .{ .path = "recipes/metal/default.yaml", .bytes = generic_yaml },
-        .{ .path = "recipes/metal/apple10.yaml", .bytes = tuned_yaml },
-    };
-    var diag: qd.SelectDiagnostic = .{};
-    var rset = try qd.recipes.loadRecipesWithBuffers(alloc, std.testing.io, &rbufs, &.{}, "serve", null);
-    defer rset.deinit(alloc);
-
+    // 1. Verify the repository's real shipped recipes (`recipes/metal/default.yaml` & `apple10.yaml`)
+    //    select `metal/default` for non-NAX Apple9 and `metal/apple10` for NAX Apple10.
+    const qsrv = @import("quickserve");
     var prof_generic: qd.DeviceProfile = .{};
     defer prof_generic.deinit(alloc);
     try prof_generic.setField(alloc, .vendor, .apple, .host);
@@ -4370,23 +4400,99 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
     try prof_tuned.setField(alloc, .gpu_family, "apple10", .metal);
     try prof_tuned.addEndpointWithOrigin(alloc, "metal", .host);
     try prof_tuned.addFeatureWithOrigin(alloc, "simdgroup_matrix", .metal);
+    try prof_tuned.addFeatureWithOrigin(alloc, "metal4", .metal);
+    try prof_tuned.addFeatureWithOrigin(alloc, "nax_bf16", .metal);
+    try prof_tuned.addFeatureWithOrigin(alloc, "nax_int8", .metal);
 
-    var sel_gen = try qd.recipes.selectChain(alloc, &rset, &prof_generic, "metal", null, null, &diag);
-    defer sel_gen.deinit(alloc);
-    var sel_tun = try qd.recipes.selectChain(alloc, &rset, &prof_tuned, "metal", null, null, &diag);
-    defer sel_tun.deinit(alloc);
-    try std.testing.expectEqualStrings("metal/default", rset.recipes[sel_gen.chain[sel_gen.chain.len - 1]].name);
-    try std.testing.expectEqualStrings("metal/apple10", rset.recipes[sel_tun.chain[sel_tun.chain.len - 1]].name);
+    {
+        var real_set = try qd.recipes.loadRecipesWithBuffers(alloc, std.testing.io, qsrv.recipes.builtinRecipeBuffers(), &.{}, "serve", null);
+        defer real_set.deinit(alloc);
+        var real_diag: qsrv.recipes.Diagnostic = .{};
+        var real_gen = try qsrv.recipes.resolveServeConfig(alloc, .{
+            .device = &prof_generic,
+            .backend = "metal",
+            .set = &real_set,
+        }, &real_diag);
+        defer real_gen.deinit(alloc);
+        var real_tun = try qsrv.recipes.resolveServeConfig(alloc, .{
+            .device = &prof_tuned,
+            .backend = "metal",
+            .set = &real_set,
+        }, &real_diag);
+        defer real_tun.deinit(alloc);
+        try std.testing.expectEqualStrings("metal/default", real_gen.chain[real_gen.chain.len - 1].name);
+        try std.testing.expectEqualStrings("metal/apple10", real_tun.chain[real_tun.chain.len - 1].name);
+    }
 
-    const generic_payload = rset.recipes[sel_gen.chain[sel_gen.chain.len - 1]].payload_raw;
-    const tuned_payload = rset.recipes[sel_tun.chain[sel_tun.chain.len - 1]].payload_raw;
+    // 2. Resolve the fixture's own non-shadowing recipes (`metal/fixture-generic` vs
+    //    `metal/fixture-tuned`) via `quickserve.recipes.resolveServeConfig` and parse the
+    //    resolved `options_json` through `std.json.parseFromSlice` (zero substring matching).
+    const generic_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  description: "Minimal engine fixture generic Metal recipe"
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  required_features: [simdgroup_matrix]
+        \\serve:
+        \\  engine_options:
+        \\    step_fusion: false
+        \\
+    ;
+    const tuned_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: fixture-generic
+        \\  description: "Minimal engine fixture tuned Apple10 Metal recipe"
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\  required_features: [metal4, nax_bf16, nax_int8, simdgroup_matrix]
+        \\serve:
+        \\  engine_options:
+        \\    step_fusion: true
+        \\
+    ;
+    const rbufs = [_]qd.RecipeBuffer{
+        .{ .path = "recipes/metal/fixture-generic.yaml", .bytes = generic_yaml },
+        .{ .path = "recipes/metal/fixture-tuned.yaml", .bytes = tuned_yaml },
+    };
+    var rset = try qd.recipes.loadRecipesWithBuffers(alloc, std.testing.io, &rbufs, &.{}, "serve", null);
+    defer rset.deinit(alloc);
+
+    var rdiag: qsrv.recipes.Diagnostic = .{};
+    var res_gen = try qsrv.recipes.resolveServeConfig(alloc, .{
+        .device = &prof_generic,
+        .backend = "metal",
+        .set = &rset,
+    }, &rdiag);
+    defer res_gen.deinit(alloc);
+    var res_tun = try qsrv.recipes.resolveServeConfig(alloc, .{
+        .device = &prof_tuned,
+        .backend = "metal",
+        .set = &rset,
+    }, &rdiag);
+    defer res_tun.deinit(alloc);
+    try std.testing.expectEqualStrings("metal/fixture-generic", res_gen.chain[res_gen.chain.len - 1].name);
+    try std.testing.expectEqualStrings("metal/fixture-tuned", res_tun.chain[res_tun.chain.len - 1].name);
+
+    const ParsedOpts = struct { step_fusion: bool };
+    const parsed_gen = try std.json.parseFromSlice(ParsedOpts, alloc, res_gen.options_json, .{ .ignore_unknown_fields = true });
+    defer parsed_gen.deinit();
+    const parsed_tun = try std.json.parseFromSlice(ParsedOpts, alloc, res_tun.options_json, .{ .ignore_unknown_fields = true });
+    defer parsed_tun.deinit();
+
     const generic_tuning: RecipeTuning = .{
-        .recipe_name = rset.recipes[sel_gen.chain[sel_gen.chain.len - 1]].name,
-        .step_fusion = std.mem.indexOf(u8, generic_payload, "step_fusion: true") != null,
+        .recipe_name = res_gen.chain[res_gen.chain.len - 1].name,
+        .step_fusion = parsed_gen.value.step_fusion,
     };
     const tuned_tuning: RecipeTuning = .{
-        .recipe_name = rset.recipes[sel_tun.chain[sel_tun.chain.len - 1]].name,
-        .step_fusion = std.mem.indexOf(u8, tuned_payload, "step_fusion: true") != null,
+        .recipe_name = res_tun.chain[res_tun.chain.len - 1].name,
+        .step_fusion = parsed_tun.value.step_fusion,
     };
     try std.testing.expect(!generic_tuning.step_fusion);
     try std.testing.expect(tuned_tuning.step_fusion);

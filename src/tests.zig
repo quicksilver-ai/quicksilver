@@ -20206,12 +20206,14 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
         try std.testing.expectEqual(used_cuda, arena_cuda.used());
     }
 
-    // 5. Preflight refuses unsupported linear prologue/epilogue and non-NAX profiles before model open.
+    // 5. Preflight refuses fused linear options when no device profile has been matched (`llm.preflight`),
+    //    refuses bare `"nax"` and non-NAX profiles via `devmatch`, and admits only matching NAX feature sets.
     {
-        try std.testing.expect(llm.preflight(.metal, .fast_lossless, &.{
+        const unmatched_err = llm.preflight(.metal, .fast_lossless, &.{
             .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
-            .{ .layer = 1, .op = .linear, .dtype = .int8, .weight_format = .int8_b256f, .linear_prologue = .int8_scales, .linear_epilogue = .bias_add },
-        }) == null);
+        }).?;
+        try std.testing.expectEqual(@as(u32, 0), unmatched_err.layer);
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, unmatched_err.reason);
 
         const bad_pro = llm.preflight(.metal, .fast_lossless, &.{
             .{ .layer = 2, .op = .linear, .weight_format = .bf16_nt, .linear_prologue = .rms_norm },
@@ -20222,7 +20224,7 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
         const bad_cuda = llm.preflight(.cuda, .fast_lossless, &.{
             .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
         }).?;
-        try std.testing.expectEqual(llm.PreflightReason.unsupported_backend, bad_cuda.reason);
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, bad_cuda.reason);
 
         const reg = try qs.ext.Registry.create(std.testing.allocator);
         defer {
@@ -20232,30 +20234,99 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
         try llm.registerBuiltinKernels(reg);
         try reg.freeze();
 
+        const qd_dm = qs.kernel_groups.devmatch;
         const apple9_feats = [_][]const u8{"simdgroup_matrix"};
-        const apple9_eps = [_][]const u8{"metal"};
-        const apple9_prof: qs.kernel_groups.devmatch.DeviceProfile = .{
+        const bare_nax_feats = [_][]const u8{ "simdgroup_matrix", "nax" };
+        const metal_eps = [_][]const u8{"metal"};
+
+        const apple9_prof: qd_dm.DeviceProfile = .{
             .vendor = .apple,
             .arch = .arm64,
             .os = .macos,
             .gpu_family = "apple9",
-            .endpoints = &apple9_eps,
+            .endpoints = &metal_eps,
             .features = &apple9_feats,
         };
         const nonax_err = (try llm.preflightWithDeviceProfile(reg, &apple9_prof, .metal, .fast_lossless, &.{
             .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
         })).?;
         try std.testing.expectEqual(llm.PreflightReason.unsupported_op, nonax_err.reason);
+
+        // Bare "nax" is not emitted by quickdevice probe and must NOT satisfy nax_bf16/nax_int8.
+        const bare_nax_prof: qd_dm.DeviceProfile = .{
+            .vendor = .apple,
+            .arch = .arm64,
+            .os = .macos,
+            .gpu_family = "apple10",
+            .endpoints = &metal_eps,
+            .features = &bare_nax_feats,
+        };
+        const bare_err = (try llm.preflightWithDeviceProfile(reg, &bare_nax_prof, .metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+        })).?;
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, bare_err.reason);
+
+        // User-declared (unprobed) nax_bf16 must fail closed via devmatch feature-origin attestation.
+        var unattested_prof: qd_dm.DeviceProfile = .{};
+        defer unattested_prof.deinit(std.testing.allocator);
+        try unattested_prof.setField(std.testing.allocator, .vendor, .apple, .host);
+        try unattested_prof.setField(std.testing.allocator, .arch, .arm64, .host);
+        try unattested_prof.setField(std.testing.allocator, .os, .macos, .host);
+        try unattested_prof.setField(std.testing.allocator, .gpu_family, "apple10", .metal);
+        try unattested_prof.addEndpointWithOrigin(std.testing.allocator, "metal", .host);
+        try unattested_prof.addFeatureWithOrigin(std.testing.allocator, "nax_bf16", .user);
+        const unatt_err = (try llm.preflightWithDeviceProfile(reg, &unattested_prof, .metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+        })).?;
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, unatt_err.reason);
+
+        // Probed profile with only nax_bf16 admits nax_bf16 kernels and refuses nax_int8 kernels.
+        var bf16_only_prof: qd_dm.DeviceProfile = .{};
+        defer bf16_only_prof.deinit(std.testing.allocator);
+        try bf16_only_prof.setField(std.testing.allocator, .vendor, .apple, .host);
+        try bf16_only_prof.setField(std.testing.allocator, .arch, .arm64, .host);
+        try bf16_only_prof.setField(std.testing.allocator, .os, .macos, .host);
+        try bf16_only_prof.setField(std.testing.allocator, .gpu_family, "apple10", .metal);
+        try bf16_only_prof.addEndpointWithOrigin(std.testing.allocator, "metal", .host);
+        try bf16_only_prof.addFeatureWithOrigin(std.testing.allocator, "simdgroup_matrix", .metal);
+        try bf16_only_prof.addFeatureWithOrigin(std.testing.allocator, "nax_bf16", .metal);
+        try std.testing.expect((try llm.preflightWithDeviceProfile(reg, &bf16_only_prof, .metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+        })) == null);
+        const miss_i8 = (try llm.preflightWithDeviceProfile(reg, &bf16_only_prof, .metal, .fast_lossless, &.{
+            .{ .layer = 1, .op = .linear, .dtype = .int8, .weight_format = .int8_b256f, .linear_prologue = .int8_scales, .linear_epilogue = .bias_add },
+        })).?;
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, miss_i8.reason);
+
+        // Full probed Apple10 NAX profile admits both nax_bf16 and nax_int8 under fast_lossless, and refuses MathOrder.mlx.
+        var apple10_prof: qd_dm.DeviceProfile = .{};
+        defer apple10_prof.deinit(std.testing.allocator);
+        try apple10_prof.setField(std.testing.allocator, .vendor, .apple, .host);
+        try apple10_prof.setField(std.testing.allocator, .arch, .arm64, .host);
+        try apple10_prof.setField(std.testing.allocator, .os, .macos, .host);
+        try apple10_prof.setField(std.testing.allocator, .gpu_family, "apple10", .metal);
+        try apple10_prof.addEndpointWithOrigin(std.testing.allocator, "metal", .host);
+        try apple10_prof.addFeatureWithOrigin(std.testing.allocator, "simdgroup_matrix", .metal);
+        try apple10_prof.addFeatureWithOrigin(std.testing.allocator, "nax_bf16", .metal);
+        try apple10_prof.addFeatureWithOrigin(std.testing.allocator, "nax_int8", .metal);
+        try std.testing.expect((try llm.preflightWithDeviceProfile(reg, &apple10_prof, .metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+            .{ .layer = 1, .op = .linear, .dtype = .int8, .weight_format = .int8_b256f, .linear_prologue = .int8_scales, .linear_epilogue = .bias_add },
+        })) == null);
+        const bad_order = (try llm.preflightWithDeviceProfile(reg, &apple10_prof, .metal, .mlx, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+        })).?;
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_math_order, bad_order.reason);
     }
 
-    // 6. Recipe selection for the minimal engine fixture: non-NAX profile falls back to generic
-    //    `metal/default` (`extends: default`), while Apple10 NAX profile selects tuned `metal/apple10`.
+    // 6. Synthetic fixture recipe selection (non-shadowing paths): non-NAX profile selects
+    //    `metal/fixture-generic`, while Apple10 NAX profile selects `metal/fixture-tuned` (`extends: fixture-generic`).
     {
         const qd = qs.quickdevice;
         const generic_yaml =
             \\recipe:
             \\  schema: 2
-            \\  description: "Generic Metal recipe"
+            \\  description: "Synthetic generic Metal fixture recipe"
             \\target:
             \\  vendor: apple
             \\  os: macos
@@ -20269,8 +20340,8 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
         const tuned_yaml =
             \\recipe:
             \\  schema: 2
-            \\  extends: default
-            \\  description: "Tuned Apple10 NAX recipe"
+            \\  extends: fixture-generic
+            \\  description: "Synthetic tuned Apple10 NAX fixture recipe"
             \\target:
             \\  vendor: apple
             \\  os: macos
@@ -20283,8 +20354,8 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
             \\
         ;
         const bufs = [_]qd.RecipeBuffer{
-            .{ .path = "recipes/metal/default.yaml", .bytes = generic_yaml },
-            .{ .path = "recipes/metal/apple10.yaml", .bytes = tuned_yaml },
+            .{ .path = "recipes/metal/fixture-generic.yaml", .bytes = generic_yaml },
+            .{ .path = "recipes/metal/fixture-tuned.yaml", .bytes = tuned_yaml },
         };
         var set = try qd.recipes.loadRecipesWithBuffers(std.testing.allocator, std.testing.io, &bufs, &.{}, "serve", null);
         defer set.deinit(std.testing.allocator);
@@ -20302,7 +20373,7 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
         var sel_a9 = try qd.recipes.selectChain(std.testing.allocator, &set, &prof_a9, "metal", null, null, &sel_diag);
         defer sel_a9.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(usize, 1), sel_a9.chain.len);
-        try std.testing.expectEqualStrings("metal/default", set.recipes[sel_a9.chain[0]].name);
+        try std.testing.expectEqualStrings("metal/fixture-generic", set.recipes[sel_a9.chain[0]].name);
 
         var prof_a10: qd.DeviceProfile = .{};
         defer prof_a10.deinit(std.testing.allocator);
@@ -20318,7 +20389,7 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
         var sel_a10 = try qd.recipes.selectChain(std.testing.allocator, &set, &prof_a10, "metal", null, null, &sel_diag);
         defer sel_a10.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(usize, 2), sel_a10.chain.len);
-        try std.testing.expectEqualStrings("metal/default", set.recipes[sel_a10.chain[0]].name);
-        try std.testing.expectEqualStrings("metal/apple10", set.recipes[sel_a10.chain[1]].name);
+        try std.testing.expectEqualStrings("metal/fixture-generic", set.recipes[sel_a10.chain[0]].name);
+        try std.testing.expectEqualStrings("metal/fixture-tuned", set.recipes[sel_a10.chain[1]].name);
     }
 }
