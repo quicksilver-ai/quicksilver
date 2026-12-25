@@ -910,3 +910,38 @@ static void f_taa_nonint_1468(const row *r) {
     }
     release(a);
 }
+
+// #1533: slice_update write-target / donation owner:
+// param 0 = transposed parent + 1 deferred update (values)
+// param 1 = transposed parent + 2 deferred updates (values)
+// param 2 = full overwrite with broadcast update (values)
+// param 3 = full overwrite with broadcast update (strides)
+// FORM: slice_update_owner_1533 seeds=2 rank=2..2 param=0..3
+static void f_slice_update_owner_1533(const row *r) {
+    mlx_array a=in(r,0);
+    mlx_array r0=make(r->dt,(int[]){1,4},2,r->seeds[1]);
+    if(r->param==0 || r->param==1) {
+        mlx_array at=mlx_array_new(), p=mlx_array_new(), b=mlx_array_new();
+        OK(mlx_transpose(&at,a,s));
+        OK(mlx_copy(&p,at,s));
+        OK(mlx_transpose(&b,p,s));
+        OK(mlx_slice_update(&b,b,r0,(int[]){0,0},2,(int[]){1,4},2,(int[]){1,1},2,s));
+        if(r->param==1) {
+            mlx_array r2=make(r->dt,(int[]){1,4},2,r->seeds[1]+7);
+            OK(mlx_slice_update(&b,b,r2,(int[]){2,0},2,(int[]){3,4},2,(int[]){1,1},2,s));
+            release(r2);
+        }
+        release(p);
+        emit(r->id,b);
+        release(b); release(at);
+    } else {
+        mlx_array src=mlx_array_new();
+        OK(mlx_copy(&src,a,s));
+        OK(mlx_array_eval(src));
+        OK(mlx_slice_update(&src,src,r0,(int[]){0,0},2,(int[]){4,4},2,(int[]){1,1},2,s));
+        if(r->param==2) emit(r->id,src);
+        else emit_strides(r->id,src);
+        release(src);
+    }
+    release(r0); release(a);
+}

@@ -522,3 +522,7 @@ taa.idx_bool.f32	mlx_take_along_axis	taa_nonint_1468	0	float32	3x3	7
 taa.idx_f32.f32	mlx_take_along_axis+mlx_astype	taa_nonint_1468	1	float32	3x3	11
 taa.idx_f16.f16	mlx_take_along_axis+mlx_astype	taa_nonint_1468	2	float16	3x3	13
 taa.idx_bf16.bf16	mlx_take_along_axis+mlx_astype	taa_nonint_1468	3	bfloat16	3x3	17
+slice_update.transposed_parent_one.f32	mlx_transpose+mlx_copy+mlx_slice_update	slice_update_owner_1533	0	float32	4x4	11,17
+slice_update.transposed_parent_multi.f32	mlx_transpose+mlx_copy+mlx_slice_update	slice_update_owner_1533	1	float32	4x4	11,17
+slice_update.full_overwrite_bcast.f32	mlx_copy+mlx_array_eval+mlx_slice_update	slice_update_owner_1533	2	float32	4x4	11,17
+slice_update.full_overwrite_bcast.strides.f32	mlx_copy+mlx_array_eval+mlx_slice_update+mlx_array_strides	slice_update_owner_1533	3	float32	4x4	11,17
