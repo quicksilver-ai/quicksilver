@@ -63,6 +63,14 @@ fn leafRecipeLabel(resolved: *const qs.recipes.ResolvedServe) ?[]const u8 {
     return resolved.chain[resolved.chain.len - 1].name;
 }
 
+fn readOptionsSchemaOrExit(gpa: std.mem.Allocator, library: *qs.EngineLibrary, lib_path: []const u8) ?qe.OptionsSchema {
+    var diag: qe.OptionsDiagnostic = .{};
+    return library.readOptionsSchema(gpa, &diag) catch |err| {
+        std.debug.print("qsrv: engine '{s}' has an invalid option list ({s}): {s}\n", .{ lib_path, @errorName(err), diag.message() });
+        std.process.exit(1);
+    };
+}
+
 fn handleSignal(sig: std.posix.SIG) callconv(.c) void {
     const prev = g_sig_count.fetchAdd(1, .acq_rel);
     if (prev == 0) {
@@ -142,7 +150,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     switch (cmd) {
-        .recipe_show => |show_args| {
+        .recipe_show, .recipe_help => |show_args| {
             if (show_args.help) {
                 std.debug.print("{s}", .{qs.cli.USAGE});
                 return;
@@ -277,7 +285,26 @@ pub fn main(init: std.process.Init) !void {
                 resolved = re_resolved;
             }
 
-            try qs.recipes.formatRecipeShow(gpa, &stdout_writer.interface, &backend_res.resolution.profile, &resolved, show_args.json);
+            if (cmd == .recipe_show) {
+                try qs.recipes.formatRecipeShow(gpa, &stdout_writer.interface, &backend_res.resolution.profile, &resolved, show_args.json);
+                try stdout_writer.interface.flush();
+                return;
+            }
+
+            var schema: ?qe.OptionsSchema = null;
+            defer if (schema) |*s| s.deinit();
+            const option_list: qs.recipes.EngineOptionList = blk: {
+                if (backend_res.is_builtin_engine) break :blk .none;
+                const lib_path = backend_res.engine_library_path orelse
+                    if (backend_res.engine_package_dir == null) show_args.engine else break :blk .not_built;
+                var library = qs.EngineLibrary.load(gpa, lib_path, null) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => break :blk .load_failed,
+                };
+                schema = readOptionsSchemaOrExit(gpa, &library, lib_path);
+                break :blk if (schema) |*s| .{ .listed = s } else .none;
+            };
+            try qs.recipes.formatRecipeHelp(gpa, &stdout_writer.interface, &resolved, option_list, show_args.json);
             try stdout_writer.interface.flush();
             return;
         },
@@ -286,7 +313,7 @@ pub fn main(init: std.process.Init) !void {
             const parsed: qs.cli.CliArgs = switch (cmd) {
                 .serve => |s| s,
                 .bench => |b| b.serve,
-                .recipe_show => unreachable,
+                .recipe_show, .recipe_help => unreachable,
             };
             const bench_workloads_dir: ?[]const u8 = switch (cmd) {
                 .bench => |b| b.workloads_dir,
@@ -299,7 +326,7 @@ pub fn main(init: std.process.Init) !void {
             const show_help: bool = switch (cmd) {
                 .serve => |s| s.help,
                 .bench => |b| b.help,
-                .recipe_show => unreachable,
+                .recipe_show, .recipe_help => unreachable,
             };
             if (show_help) {
                 std.debug.print("{s}", .{qs.cli.USAGE});
@@ -398,6 +425,31 @@ pub fn main(init: std.process.Init) !void {
             };
             defer resolved.deinit(gpa);
             const t_after_recipe = diag_clock.nowNs(io);
+
+            const engine_lib_path: ?[]const u8 = if (backend_res.is_builtin_engine)
+                null
+            else
+                backend_res.engine_library_path orelse parsed.engine;
+
+            // Refuse a wrong engine option before a weight pack is installed or loaded (#1656).
+            var engine_library: ?qs.EngineLibrary = null;
+            if (engine_lib_path) |lib_p| {
+                engine_library = qs.EngineLibrary.load(gpa, lib_p, io) catch |err| {
+                    std.debug.print("qsrv: failed to open engine '{s}' ({s})\n", .{ lib_p, @errorName(err) });
+                    std.process.exit(1);
+                };
+                var schema = readOptionsSchemaOrExit(gpa, &engine_library.?, lib_p);
+                if (schema) |*s| {
+                    defer s.deinit();
+                    var odiag: qs.recipes.Diagnostic = .{};
+                    qs.recipes.checkEngineOptions(gpa, s, &resolved, &stderr_writer.interface, &odiag) catch |err| {
+                        std.debug.print("qsrv: {s} ({s}); `qsrv recipe help` lists the options\n", .{ odiag.message(), @errorName(err) });
+                        std.process.exit(1);
+                    };
+                    try stderr_writer.interface.flush();
+                }
+            }
+            const t_after_options = diag_clock.nowNs(io);
 
             var model_diag: qs.recipes.Diagnostic = .{};
             var model_res = qs.recipes.resolveProjectModel(gpa, io, .{
@@ -541,28 +593,44 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
 
+            const effective_options_json: []u8 = if (parsed.prompt_logits_dump) |dump_path|
+                qs.recipes.mergeEngineOptionStringAlloc(gpa, resolved.options_json, "prompt_logits_dump", dump_path) catch |err| {
+                    std.debug.print("qsrv: failed to encode --prompt-logits-dump option ({s})\n", .{@errorName(err)});
+                    std.process.exit(1);
+                }
+            else
+                gpa.dupe(u8, resolved.options_json) catch |err| {
+                    std.debug.print("qsrv: out of memory ({s})\n", .{@errorName(err)});
+                    std.process.exit(1);
+                };
+            defer gpa.free(effective_options_json);
+
+            const effective_max_concurrent: u32 = if (parsed.prompt_logits_dump) |dump_path| blk_mc: {
+                std.debug.print(
+                    "qsrv: --prompt-logits-dump enabled (diagnostic): forcing max_concurrent=1; writing prompt logits to '{s}'\n",
+                    .{dump_path},
+                );
+                break :blk_mc 1;
+            } else resolved.max_concurrent;
+
             const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
             const open_cfg: qs.OpenConfig = .{
                 .model_dir = resolved_model_dir,
                 .context = resolved.context,
-                .max_concurrent = resolved.max_concurrent,
+                .max_concurrent = effective_max_concurrent,
                 .memory_budget = resolved.memoryBudgetBytes(),
                 .settings_json = "", // Reserved per #827; engine options go strictly via options_json.
-                .options_json = resolved.options_json,
+                .options_json = effective_options_json,
                 .served_model_name = parsed.served_model_name,
             };
 
-            const engine_lib_path: ?[]const u8 = if (backend_res.is_builtin_engine)
-                null
-            else
-                backend_res.engine_library_path orelse parsed.engine;
-
             var verdict: qe.Verdict = .{};
             var open_timing: qs.EngineHost.OpenTiming = .{};
-            const t_load_start = diag_clock.nowNs(io);
-            var host = if (engine_lib_path) |lib_p|
-                qs.EngineHost.openDynamicWithTiming(gpa, lib_p, open_cfg, created, &verdict, io, &open_timing) catch |err| {
-                    std.debug.print("qsrv: failed to open engine '{s}' ({s}): {s}\n", .{ lib_p, @errorName(err), verdict.whySlice() });
+            const t_open_start = diag_clock.nowNs(io);
+            const t_load_start = t_open_start - if (engine_library) |l| l.dlopen_ns else 0;
+            var host = if (engine_library) |library|
+                qs.EngineHost.openLibrary(gpa, library, open_cfg, created, &verdict, io, &open_timing) catch |err| {
+                    std.debug.print("qsrv: failed to open engine '{s}' ({s}): {s}\n", .{ engine_lib_path.?, @errorName(err), verdict.whySlice() });
                     std.process.exit(1);
                 }
             else blk_open: {
@@ -576,6 +644,11 @@ pub fn main(init: std.process.Init) !void {
             };
             const t_load_end = diag_clock.nowNs(io);
             defer host.close();
+
+            if (parsed.prompt_logits_dump != null and !host.info.caps.prompt_logprobs) {
+                std.debug.print("qsrv: engine does not support --prompt-logits-dump (missing Caps.prompt_logprobs)\n", .{});
+                std.process.exit(1);
+            }
 
             // Compute engine/binary SHA-256 after the load timer stops.
             const sha_opt: ?[64]u8 = if (engine_lib_path) |lib_p|
@@ -667,6 +740,7 @@ pub fn main(init: std.process.Init) !void {
                 .chat_template = template_status,
                 .diag_clock = diag_clock,
                 .diag_sink = &diag_sink,
+                .prompt_logits_dump_enabled = parsed.prompt_logits_dump != null,
             }) catch |err| {
                 var err_buf: [256]u8 = undefined;
                 std.debug.print("{s}\n", .{qs.HttpServer.formatBindError(&err_buf, parsed.host, parsed.port, err)});
@@ -703,7 +777,7 @@ pub fn main(init: std.process.Init) !void {
             diag_sink.writeStartupTimingLine(io, .{
                 .device_ms = qs.diag.elapsedMsNs(t_device_start, t_after_device),
                 .recipe_ms = qs.diag.elapsedMsNs(t_after_device, t_after_recipe),
-                .model_ms = qs.diag.elapsedMsNs(t_after_recipe, t_after_model),
+                .model_ms = qs.diag.elapsedMsNs(t_after_options, t_after_model),
                 .tok_ms = qs.diag.elapsedMsNs(t_after_model, t_after_tok),
                 .tpl_ms = qs.diag.elapsedMsNs(t_after_tok, t_after_tpl),
                 .dlopen_ms = qs.diag.elapsedMsNs(0, open_timing.dlopen_ns),

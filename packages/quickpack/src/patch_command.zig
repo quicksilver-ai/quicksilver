@@ -75,7 +75,7 @@ fn capture(
         else => return error.ModifiedInstallation,
     };
     defer rec.deinit();
-    var digest_out = try fetcher.verifyLockedDigest(a, pkg, entry, sec.key, &rec);
+    var digest_out = try fetcher.verifyLockedDigest(a, pkg, entry, sec.key, &rec, true);
     defer digest_out.deinit(a);
     switch (digest_out) {
         .match => {},

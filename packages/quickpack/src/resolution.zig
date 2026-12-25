@@ -147,6 +147,88 @@ fn reportSection(a: Allocator, sec: *const manifest.LockSection, entry: *const m
     std.debug.print("{s} (unreachable from {s})", .{ entry.name, project });
 }
 
+/// Derives whether `e` should be `built: true` via the single `manifest.deriveEntryBuilt`
+/// decider and fails closed with `error.ResolutionDrift` naming `qpk lock` when the locked
+/// entry's `built` flag disagrees (e.g. a stale lockfile written before `deriveEntryBuilt`).
+pub fn checkEntryBuiltMatches(
+    a: Allocator,
+    io: std.Io,
+    st: *const store.Store,
+    sec: *const manifest.LockSection,
+    m_opt: ?*const manifest.Manifest,
+    e: *const manifest.LockEntry,
+    pkg: *const store.Dir,
+    triple: manifest.TargetTriple,
+) !bool {
+    var pkg_m_opt = dep_manifest.effectiveManifest(a, io, pkg, e.adapter) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidTransitiveManifest,
+    };
+    defer if (pkg_m_opt) |*pm| pm.deinit();
+
+    var owned_parent_m: ?manifest.Manifest = null;
+    defer if (owned_parent_m) |*pm| pm.deinit();
+    var dep_opt: ?*const manifest.DepSpec = if (m_opt) |m| m.findDepConst(e.name) else null;
+    if (dep_opt == null) {
+        for (e.edges.items) |edge| {
+            if (manifest.isRootFrom(edge.from)) continue;
+            const parent_entry = sec.findEntry(edge.from) orelse continue;
+            var opened_parent = try st.openPackage(parent_entry.kind, parent_entry.name);
+            defer opened_parent.deinit(a);
+            const parent_pkg = switch (opened_parent) {
+                .ok => |*d| d,
+                .missing => continue,
+                .wrong_type => return error.PathEscape,
+                .unreadable => return error.IoFailed,
+            };
+            var parent_m_opt = dep_manifest.effectiveManifest(a, io, parent_pkg, parent_entry.adapter) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidTransitiveManifest,
+            };
+            if (parent_m_opt) |*pm| {
+                var matched_idx: ?usize = null;
+                for (pm.deps.items, 0..) |*child_dep, idx| {
+                    if (std.mem.eql(u8, child_dep.name, e.name)) {
+                        matched_idx = idx;
+                        break;
+                    }
+                    if (e.base_identity_sha256) |ebid| {
+                        const cbid = try manifest.baseIdentitySha256(a, child_dep);
+                        defer a.free(cbid);
+                        if (std.mem.eql(u8, cbid, ebid)) {
+                            matched_idx = idx;
+                            break;
+                        }
+                    }
+                }
+                if (matched_idx) |idx| {
+                    owned_parent_m = pm.*;
+                    dep_opt = &owned_parent_m.?.deps.items[idx];
+                    break;
+                }
+                pm.deinit();
+            }
+        }
+    }
+
+    const has_eff_build = manifest.resolveBuildCommand(.{
+        .mode = .install,
+        .dep = dep_opt,
+        .pkg = if (pkg_m_opt) |*pm| pm else null,
+        .endpoint = triple.backend,
+        .target_os = triple.os,
+    }) != null;
+    const derived_built = manifest.deriveEntryBuilt(sec.buildMode(), has_eff_build, e.archive_kind == .prebuilt);
+    if (e.built != derived_built) {
+        std.debug.print(
+            "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",
+            .{ sec.key, e.name, e.built, derived_built, manifest.LOCK_FILE },
+        );
+        return error.ResolutionDrift;
+    }
+    return derived_built;
+}
+
 pub const Replay = enum { warm, stage };
 
 /// Only absence permits a cold install. Check every remaining object and patch
@@ -251,11 +333,38 @@ pub fn preflight(
                 return error.IoFailed;
             },
         };
-        var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null);
+        const derived_built = try checkEntryBuiltMatches(a, io, st, sec, m, e, pkg, triple);
+        var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null, true);
         defer digest_out.deinit(a);
         switch (digest_out) {
             .match => {},
             .mismatch => {
+                const has_receipt = if (rec_opt) |*r| r.find(e.kind, e.name) != null else false;
+                if (derived_built and !has_receipt) {
+                    var prep_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key, if (rec_opt) |*r| r else null, false);
+                    defer prep_out.deinit(a);
+                    switch (prep_out) {
+                        .match => {
+                            if (first_missing_idx == null) first_missing_idx = entry_idx;
+                            replay = .stage;
+                            continue;
+                        },
+                        .mismatch => {
+                            const diag = try formatHashMismatchDiagAlloc(a, e.name);
+                            defer a.free(diag);
+                            std.debug.print("{s}\n", .{diag});
+                            return error.HashMismatch;
+                        },
+                        .wrong_type => |issue| {
+                            std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                            return error.PathEscape;
+                        },
+                        .unreadable => |issue| {
+                            std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                            return error.IoFailed;
+                        },
+                    }
+                }
                 const diag = try formatHashMismatchDiagAlloc(a, e.name);
                 defer a.free(diag);
                 std.debug.print("{s}\n", .{diag});
@@ -386,5 +495,68 @@ test "error-path: formatHashMismatchDiagAlloc" {
             try std.testing.expect(std.mem.indexOf(u8, msg, "qpk clean && qpk install --frozen") != null);
         }
     }.runDiag, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: checkEntryBuiltMatches" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".quickpack/libs/demo");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/libs/demo/quickpack.yaml",
+        .data = "package:\n  name: demo\n  version: 0.1.0\n  license: MIT\nentrypoints:\n  default:\n    library: out.txt\n    symbol: s\n    build: echo ok > out.txt\n",
+    });
+    const store_root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/.quickpack", .{&tmp.sub_path});
+    defer gpa.free(store_root);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator, io_h: std.Io, sroot: []const u8) !void {
+            var opened_st = try store.Store.openRoot(a, sroot);
+            defer opened_st.deinit(a);
+            const st = switch (opened_st) {
+                .ok => |*s| s,
+                else => return error.TestUnexpectedResult,
+            };
+            var opened_pkg = try st.openPackage(.lib, "demo");
+            defer opened_pkg.deinit(a);
+            const pkg = switch (opened_pkg) {
+                .ok => |*d| d,
+                else => return error.TestUnexpectedResult,
+            };
+
+            var sec: manifest.LockSection = .{
+                .key = @constCast("cpu/macos/arm64"),
+                .backend = @constCast("cpu"),
+                .os = @constCast("macos"),
+                .arch = @constCast("arm64"),
+                .build_mode = .build,
+            };
+            const triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
+            var ok_entry: manifest.LockEntry = .{
+                .name = @constCast("demo"),
+                .kind = .lib,
+                .source = .path,
+                .resolved = @constCast("path:demo"),
+                .sha256 = @constCast(""),
+                .built = true,
+            };
+            const got = try checkEntryBuiltMatches(a, io_h, st, &sec, null, &ok_entry, pkg, triple);
+            try std.testing.expect(got);
+
+            var stale_entry = ok_entry;
+            stale_entry.built = false;
+            if (checkEntryBuiltMatches(a, io_h, st, &sec, null, &stale_entry, pkg, triple)) |_| {
+                return error.TestUnexpectedResult;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ResolutionDrift => {},
+                else => return err,
+            }
+        }
+    }.runCheck, .{ io, store_root });
     try std.testing.expect(runs >= 2);
 }

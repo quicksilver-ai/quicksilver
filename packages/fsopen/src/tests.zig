@@ -1160,6 +1160,45 @@ test "preadExact reads exact offsets, zero-length, and rejects short EOF (#1422)
     try std.testing.expectError(fsopen.Error.Io, fsopen.preadExact(f.fd, 16, too_long[0..1]));
 }
 
+test "replaceFile writes more than 2 GiB from one buffer (#1669)" {
+    // Only macOS refuses a longer write. Linux writes a part, which the loop always continued.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root_rel);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_rel, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    // A sparse source: its zeros take neither disk nor memory. Marks at both ends and around the limit.
+    const limit: usize = std.math.maxInt(i32);
+    const len = limit + 4096;
+    const marks = [_]usize{ 0, limit - 1, limit, limit + 1, len - 1 };
+    {
+        const fd = try std.posix.openat(root_dir.fd, "source.bin", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+        defer _ = std.c.close(fd);
+        for (marks, "abcde") |at, byte| {
+            try std.testing.expectEqual(@as(isize, 1), std.c.pwrite(fd, &[_]u8{byte}, 1, @intCast(at)));
+        }
+    }
+    const policy: fsopen.Policy = .{ .source = .project, .max_bytes = len };
+    var source = try fsopen.mapReadOnly(a, root_dir.fd, "source.bin", policy);
+    defer source.close();
+    try std.testing.expectEqual(len, source.data.len);
+
+    try fsopen.replaceFile(a, root_dir.fd, "copy.bin", source.data, policy);
+
+    var copy = try fsopen.openFile(a, root_dir.fd, "copy.bin", policy);
+    defer copy.close();
+    try std.testing.expectEqual(@as(u64, len), copy.size);
+    for (marks, "abcde") |at, byte| {
+        var got: [1]u8 = undefined;
+        try fsopen.preadExact(copy.fd, at, &got);
+        try std.testing.expectEqual(byte, got[0]);
+    }
+}
+
 test "openLockFileAt, flockTry, pid line, openDirOptional, and existsNoFollowAt (#1522)" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1539,4 +1578,81 @@ test "fsopen: minherit failure is reported once and does not stop mapAnonymous o
     if (comptime builtin.os.tag == .macos) {
         try std.testing.expectEqual(@as(usize, 1), e2e_warn.warn_count.load(.acquire));
     }
+}
+
+test "fsopen: appendChunks creates 0600 regular file, appends across truncation, refuses symlink/dir" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    const dump_path = try std.fmt.allocPrint(a, "{s}/logits.bin", .{root});
+    defer a.free(dump_path);
+
+    const policy: fsopen.Policy = .{ .source = .output, .max_bytes = 0 };
+    try fsopen.appendChunks(a, fsopen.CWD, dump_path, &.{ "abc", "def" }, 0o600, policy);
+
+    var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    const st = try fsopen.statNoFollow(a, dir.fd, "logits.bin");
+    try std.testing.expectEqual(fsopen.Kind.file, st.kind);
+    try std.testing.expectEqual(@as(u32, 0o600), st.mode & 0o777);
+
+    // Second append extends file.
+    try fsopen.appendChunks(a, fsopen.CWD, dump_path, &.{"ghi"}, 0o600, policy);
+    const got1 = try fsopen.readAlloc(a, dir.fd, "logits.bin", .{ .source = .entry, .max_bytes = 64 });
+    defer a.free(got1);
+    try std.testing.expectEqualStrings("abcdefghi", got1);
+
+    // External truncation followed by append writes from offset 0 (no sparse hole).
+    try tmp.dir.writeFile(io, .{ .sub_path = "logits.bin", .data = "" });
+    try fsopen.appendChunks(a, fsopen.CWD, dump_path, &.{"xy"}, 0o600, policy);
+    const got2 = try fsopen.readAlloc(a, dir.fd, "logits.bin", .{ .source = .entry, .max_bytes = 64 });
+    defer a.free(got2);
+    try std.testing.expectEqualStrings("xy", got2);
+
+    // Symlink leaf is refused with Error.IsSymlink (target untouched).
+    try fsopen.createSymlinkAtZ(dir.fd, "logits.bin", "link.bin");
+    const link_path = try std.fmt.allocPrint(a, "{s}/link.bin", .{root});
+    defer a.free(link_path);
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.appendChunks(a, fsopen.CWD, link_path, &.{"bad"}, 0o600, policy));
+
+    // Directory target is refused with Error.NotRegular.
+    try tmp.dir.createDirPath(io, "subdir");
+    const sub_path = try std.fmt.allocPrint(a, "{s}/subdir", .{root});
+    defer a.free(sub_path);
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.appendChunks(a, fsopen.CWD, sub_path, &.{"bad"}, 0o600, policy));
+
+    // openOutputEmptyOrCreate, statOutput, and truncateRegular honor O_NOFOLLOW and exact size.
+    const st_existing = try fsopen.statOutput(a, fsopen.CWD, dump_path, policy);
+    try std.testing.expectEqual(@as(u64, 2), st_existing.size);
+    try fsopen.truncateRegular(a, fsopen.CWD, dump_path, 1, policy);
+    const st_trunc = try fsopen.statOutput(a, fsopen.CWD, dump_path, policy);
+    try std.testing.expectEqual(@as(u64, 1), st_trunc.size);
+    const got3 = try fsopen.readAlloc(a, dir.fd, "logits.bin", .{ .source = .entry, .max_bytes = 64 });
+    defer a.free(got3);
+    try std.testing.expectEqualStrings("x", got3);
+
+    const new_path = try std.fmt.allocPrint(a, "{s}/fresh.bin", .{root});
+    defer a.free(new_path);
+    const st_new = try fsopen.openOutputEmptyOrCreate(a, fsopen.CWD, new_path, 0o600, policy);
+    try std.testing.expectEqual(@as(u64, 0), st_new.size);
+    try std.testing.expectEqual(@as(u32, 0o600), st_new.mode & 0o777);
+
+    // Symlink refused across openOutputEmptyOrCreate, statOutput, and truncateRegular.
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.openOutputEmptyOrCreate(a, fsopen.CWD, link_path, 0o600, policy));
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOutput(a, fsopen.CWD, link_path, policy));
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.truncateRegular(a, fsopen.CWD, link_path, 0, policy));
+
+    // Directory (non-regular) refused across openOutputEmptyOrCreate, statOutput, and truncateRegular.
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.openOutputEmptyOrCreate(a, fsopen.CWD, sub_path, 0o600, policy));
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.statOutput(a, fsopen.CWD, sub_path, policy));
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.truncateRegular(a, fsopen.CWD, sub_path, 0, policy));
+
+    // truncateRegular clamps to min(current_size, length) and never zero-extends an already-shorter file.
+    try fsopen.truncateRegular(a, fsopen.CWD, dump_path, 128, policy);
+    const st_clamped = try fsopen.statOutput(a, fsopen.CWD, dump_path, policy);
+    try std.testing.expectEqual(@as(u64, 1), st_clamped.size);
 }

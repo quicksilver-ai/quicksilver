@@ -783,6 +783,9 @@ pub fn readFdAlloc(allocator: Allocator, fd: Fd, max_bytes: usize) Error![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
+/// The most bytes that one read or write call may ask for: macOS refuses more with `EINVAL` (#1669).
+const MAX_IO_BYTES: usize = std.math.maxInt(i32);
+
 /// Reads exactly `dst.len` bytes from `fd` starting at `offset` via POSIX `pread`, without
 /// modifying the file descriptor's seek offset (safe to call concurrently from multiple threads
 /// on the same `fd`). Retries `EINTR` and loops on short reads; returns `Error.Io` on EOF before
@@ -793,7 +796,7 @@ pub fn preadExact(fd: Fd, offset: u64, dst: []u8) Error!void {
         const cur_off = std.math.add(u64, offset, @as(u64, @intCast(done))) catch return Error.Io;
         const off_i64 = std.math.cast(i64, cur_off) orelse return Error.Io;
         const remaining = dst.len - done;
-        const want: usize = @min(remaining, std.math.maxInt(i32));
+        const want = @min(remaining, MAX_IO_BYTES);
         const rc = std.c.pread(fd, dst.ptr + done, want, off_i64);
         if (rc < 0) {
             if (std.posix.errno(rc) == .INTR) continue;
@@ -1152,7 +1155,7 @@ pub fn syncFd(fd: Fd) Error!SyncMethod {
 fn writeAllFd(fd: Fd, bytes: []const u8) Error!void {
     var written: usize = 0;
     while (written < bytes.len) {
-        const n = std.c.write(fd, bytes.ptr + written, bytes.len - written);
+        const n = std.c.write(fd, bytes.ptr + written, @min(bytes.len - written, MAX_IO_BYTES));
         if (n < 0) {
             if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return mapErrno(std.posix.errno(n));
@@ -1299,6 +1302,200 @@ pub fn replaceFileChunks(
     policy: Policy,
 ) Error!void {
     return replaceFileChunksTracked(allocator, anchor_fd, path, chunks, policy, null);
+}
+
+/// Opens or creates a regular file for appending (`O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW |
+/// O_CLOEXEC | O_NONBLOCK | O_NOCTTY`) with permissions `mode` (e.g. `0o600`), refusing any
+/// symlink leaf (`Error.IsSymlink`) or non-regular target (`Error.NotRegular`), and writes all
+/// `chunks` in order. Re-opening with `O_APPEND` on each call handles external file truncation
+/// cleanly and enforces symlink/file-type checks on every write.
+pub fn appendChunks(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    chunks: []const []const u8,
+    mode: u32,
+    policy: Policy,
+) Error!void {
+    if (allowsFollowLeaf(policy.source)) return Error.PathEscape;
+    var parent = try resolveParentForOpen(allocator, anchor_fd, path, policy);
+    defer parent.close();
+
+    const leaf_z = try allocator.dupeSentinel(u8, parent.leaf, 0);
+    defer allocator.free(leaf_z);
+
+    var had_pre = false;
+    var pre_dev: u64 = 0;
+    var pre_ino: u64 = 0;
+    if (statAtZ(parent.fd, leaf_z.ptr, false)) |pre| {
+        if (pre.kind == .symlink) return Error.IsSymlink;
+        if (pre.kind != .file) return Error.NotRegular;
+        had_pre = true;
+        pre_dev = pre.dev;
+        pre_ino = pre.ino;
+    } else |err| switch (err) {
+        Error.NotFound => {},
+        else => return err,
+    }
+
+    const masked_mode: std.posix.mode_t = @intCast(mode & 0o7777);
+    const open_flags: std.posix.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+        .NONBLOCK = true,
+        .NOCTTY = true,
+    };
+    const fd = std.posix.openatZ(parent.fd, leaf_z.ptr, open_flags, masked_mode) catch |err| {
+        return mapPosixOpenErr(err);
+    };
+    defer _ = std.c.close(fd);
+
+    const post = try fstatFd(fd);
+    if (post.kind != .file) return Error.NotRegular;
+    if (had_pre and (post.dev != pre_dev or post.ino != pre_ino)) {
+        return Error.Changed;
+    }
+    try clearNonBlock(fd);
+
+    const pre_size = post.size;
+    for (chunks) |chunk| {
+        if (chunk.len > 0) {
+            writeAllFd(fd, chunk) catch |err| {
+                // Roll back any partial header/payload bytes written by this call.
+                ftruncateFd(fd, pre_size) catch {};
+                return err;
+            };
+        }
+    }
+}
+
+fn ftruncateFd(fd: Fd, length: u64) Error!void {
+    const off: std.c.off_t = std.math.cast(std.c.off_t, length) orelse return Error.TooLarge;
+    while (true) {
+        const rc = std.c.ftruncate(fd, off);
+        if (rc == 0) return;
+        const e = std.posix.errno(rc);
+        if (e == .INTR) continue;
+        return mapErrno(e);
+    }
+}
+
+/// Opens or creates a regular output file with `O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC |
+/// O_NONBLOCK | O_NOCTTY` and returns its post-open `Stat` (size and mode) so callers can
+/// enforce empty-file and maximum-permission invariants without TOCTOU. Refuses symlink leaves
+/// (`Error.IsSymlink`) and non-regular files (`Error.NotRegular`).
+pub fn openOutputEmptyOrCreate(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    mode: u32,
+    policy: Policy,
+) Error!Stat {
+    if (allowsFollowLeaf(policy.source)) return Error.PathEscape;
+    var parent = try resolveParentForOpen(allocator, anchor_fd, path, policy);
+    defer parent.close();
+
+    const leaf_z = try allocator.dupeSentinel(u8, parent.leaf, 0);
+    defer allocator.free(leaf_z);
+
+    var had_pre = false;
+    var pre_dev: u64 = 0;
+    var pre_ino: u64 = 0;
+    if (statAtZ(parent.fd, leaf_z.ptr, false)) |pre| {
+        if (pre.kind == .symlink) return Error.IsSymlink;
+        if (pre.kind != .file) return Error.NotRegular;
+        had_pre = true;
+        pre_dev = pre.dev;
+        pre_ino = pre.ino;
+    } else |err| switch (err) {
+        Error.NotFound => {},
+        else => return err,
+    }
+
+    const masked_mode: std.posix.mode_t = @intCast(mode & 0o7777);
+    const fd = std.posix.openatZ(parent.fd, leaf_z.ptr, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+        .NONBLOCK = true,
+        .NOCTTY = true,
+    }, masked_mode) catch |err| {
+        return mapPosixOpenErr(err);
+    };
+    defer _ = std.c.close(fd);
+
+    const post = try fstatFd(fd);
+    if (post.kind != .file) return Error.NotRegular;
+    if (had_pre and (post.dev != pre_dev or post.ino != pre_ino)) {
+        return Error.Changed;
+    }
+    return post;
+}
+
+/// Stats an existing regular output file without following the leaf symlink (`Error.IsSymlink`
+/// on symlink, `Error.NotRegular` on non-regular, `Error.NotFound` if absent).
+pub fn statOutput(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    policy: Policy,
+) Error!Stat {
+    if (allowsFollowLeaf(policy.source)) return Error.PathEscape;
+    var parent = try resolveParentForOpen(allocator, anchor_fd, path, policy);
+    defer parent.close();
+
+    const leaf_z = try allocator.dupeSentinel(u8, parent.leaf, 0);
+    defer allocator.free(leaf_z);
+
+    const st = try statAtZ(parent.fd, leaf_z.ptr, false);
+    if (st.kind == .symlink) return Error.IsSymlink;
+    if (st.kind != .file) return Error.NotRegular;
+    return st;
+}
+
+/// Truncates an existing regular output file to `length` bytes (`O_NOFOLLOW`, `fstat` dev/ino
+/// verified), refusing symlinks and non-regular files.
+pub fn truncateRegular(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    length: u64,
+    policy: Policy,
+) Error!void {
+    if (allowsFollowLeaf(policy.source)) return Error.PathEscape;
+    var parent = try resolveParentForOpen(allocator, anchor_fd, path, policy);
+    defer parent.close();
+
+    const leaf_z = try allocator.dupeSentinel(u8, parent.leaf, 0);
+    defer allocator.free(leaf_z);
+
+    const pre = try statAtZ(parent.fd, leaf_z.ptr, false);
+    if (pre.kind == .symlink) return Error.IsSymlink;
+    if (pre.kind != .file) return Error.NotRegular;
+
+    const fd = std.posix.openatZ(parent.fd, leaf_z.ptr, .{
+        .ACCMODE = .WRONLY,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+        .NONBLOCK = true,
+        .NOCTTY = true,
+    }, 0) catch |err| {
+        return mapPosixOpenErr(err);
+    };
+    defer _ = std.c.close(fd);
+
+    const post = try fstatFd(fd);
+    if (post.kind != .file or post.dev != pre.dev or post.ino != pre.ino) {
+        return Error.Changed;
+    }
+
+    // Clamp to current size so rollback can never zero-extend a file that was already emptied.
+    const target_len = @min(post.size, length);
+    return ftruncateFd(fd, target_len);
 }
 
 fn replaceFileChunksTracked(
@@ -1886,18 +2083,7 @@ fn copyFileHandleStream(src_fd: Fd, dst_fd: Fd) Error!void {
             if (e == .INTR) continue;
             return mapErrno(e);
         }
-        const n: usize = @intCast(n_rc);
-        var off: usize = 0;
-        while (off < n) {
-            const w_rc = std.c.write(dst_fd, buf[off..n].ptr, n - off);
-            if (w_rc < 0) {
-                const e = std.posix.errno(w_rc);
-                if (e == .INTR) continue;
-                return mapErrno(e);
-            }
-            if (w_rc == 0) return Error.Io;
-            off += @intCast(w_rc);
-        }
+        try writeAllFd(dst_fd, buf[0..@intCast(n_rc)]);
     }
 }
 

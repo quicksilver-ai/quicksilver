@@ -267,14 +267,13 @@ fn checkPairAndMutant(
 
 fn mathModeForGraphId(graph_id: []const u8) !fusion.contract.MathMode {
     const all_device_graphs =
-        fusion.graphs.DEVICE_SMOKE_GRAPHS_HEAD ++
+        fusion.graphs.DEVICE_SMOKE_GRAPHS ++
         nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
-        fusion.graphs.DEVICE_SMOKE_GRAPHS_TAIL ++
         nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
         attn_graphs.DEVICE_SMOKE_GRAPHS ++
         nax_graphs.DEVICE_SMOKE_GRAPHS ++
         ops_graphs.DEVICE_SMOKE_GRAPHS;
-    inline for (all_device_graphs) |entry| {
+    for (all_device_graphs) |entry| {
         switch (entry.graph) {
             .single => |r| if (std.mem.eql(u8, r.id(), graph_id)) return fusion.contract.pipelineMathMode(entry.math_order, entry.group),
             .two_stage => |ts| if (std.mem.eql(u8, ts.stage1.id(), graph_id) or std.mem.eql(u8, ts.stage2.id(), graph_id)) return fusion.contract.pipelineMathMode(entry.math_order, entry.group),

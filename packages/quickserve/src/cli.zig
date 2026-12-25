@@ -13,6 +13,7 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  qsrv [--model <dir|pkg>] [options]
     \\  qsrv bench [--model <dir|pkg>] --workloads <dir> [options]
     \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <{s}|pkg|path>]
+    \\  qsrv recipe help [same options as recipe show]   (lists the engine's own options)
     \\
     \\Options:
     \\  --model <dir|pkg>           Model directory or installed qpk weight pack (auto-resolved from .quickpack/weights/ if omitted)
@@ -35,6 +36,7 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  --chat-template-variant <n> Optional named chat template variant (e.g. tool_use)
     \\  --use-generation-config     Load default sampling params from <model>/generation_config.json
     \\  --api-key <secret>          Optional Bearer API key required on /v1/* routes
+    \\  --prompt-logits-dump <path> diagnostic: writes the logits of every echoed prompt (non-streaming echo+logprobs) to disk; forces max_concurrent=1; engines without Caps.prompt_logprobs are refused at startup and last-row-only engines on first request (default: off)
     \\  -h, --help                  Show this help and exit 0
     \\
 , .{
@@ -88,6 +90,7 @@ pub const CliArgs = struct {
     chat_template_variant: ?[]const u8 = null,
     use_generation_config: bool = false,
     api_key: ?[]const u8 = null,
+    prompt_logits_dump: ?[]const u8 = null,
     help: bool = false,
 };
 
@@ -102,6 +105,7 @@ pub const Command = union(enum) {
     serve: CliArgs,
     bench: BenchArgs,
     recipe_show: RecipeShowArgs,
+    recipe_help: RecipeShowArgs,
 };
 
 pub const ParseError = error{
@@ -116,15 +120,16 @@ pub const ParseError = error{
     UnknownSubcommand,
 };
 
-/// Dispatch `qsrv recipe show` and `qsrv bench` BEFORE regular serve flag parsing (#824).
+/// Dispatch `qsrv recipe show`, `qsrv recipe help` and `qsrv bench` BEFORE regular serve flag parsing (#824).
 pub fn parseCommand(args: []const []const u8) ParseError!Command {
     if (args.len >= 1 and std.mem.eql(u8, args[0], "recipe")) {
         if (args.len < 2) return error.UnknownSubcommand;
         if (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
             return .{ .recipe_show = .{ .help = true } };
         }
-        if (!std.mem.eql(u8, args[1], "show")) return error.UnknownSubcommand;
-        return .{ .recipe_show = try parseRecipeShowArgs(args[2..]) };
+        if (std.mem.eql(u8, args[1], "show")) return .{ .recipe_show = try parseRecipeShowArgs(args[2..]) };
+        if (std.mem.eql(u8, args[1], "help")) return .{ .recipe_help = try parseRecipeShowArgs(args[2..]) };
+        return error.UnknownSubcommand;
     }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "bench")) {
         return .{ .bench = try parseBenchArgs(args[1..]) };
@@ -257,6 +262,7 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
     var seen_template_variant = false;
     var seen_gen_config = false;
     var seen_api_key = false;
+    var seen_prompt_logits_dump = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -378,6 +384,11 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             if (next_val.len == 0) return error.InvalidValue;
             seen_api_key = true;
             out.serve.api_key = next_val;
+        } else if (mode == .serve and std.mem.eql(u8, arg, "--prompt-logits-dump")) {
+            if (seen_prompt_logits_dump) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_prompt_logits_dump = true;
+            out.serve.prompt_logits_dump = next_val;
         } else {
             return error.UnknownFlag;
         }

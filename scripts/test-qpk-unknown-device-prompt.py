@@ -266,6 +266,8 @@ def main():
 
         # 3b. Nested qpk inside `qpk run --device nvidia-h100 outer` prompts ONCE in parent,
         #     exports picked OS/arch to child env only (nothing on disk), and child never re-prompts.
+        rc3_inst, out3_inst, _ = run_with_pty([qpk, "install", "--frozen", "--device", "nvidia-h100"], proj, clean_env, b"1\n")
+        assert rc3_inst == 0, f"expected exit 0 from frozen PTY install, got {rc3_inst}\n{out3_inst}"
         nested_env = dict(clean_env)
         nested_env["PATH"] = os.path.dirname(qpk) + os.pathsep + clean_env["PATH"]
         rc3b, out3b, sent3b = run_with_pty([qpk, "run", "--device", "nvidia-h100", "outer"], proj, nested_env, b"1\n")

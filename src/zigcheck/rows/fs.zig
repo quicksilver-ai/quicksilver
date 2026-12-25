@@ -276,6 +276,13 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitDeviceMslBundle" },
+                .name = "readFileAlloc",
+                .count = 1,
+                .reason = "build-time fusion header and MSL code generator tool reading --only-file subset list",
+                .remover = "none: build codegen tool",
+            },
+            .{
+                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitDeviceMslBundle" },
                 .name = "writeFile",
                 .count = 3,
                 .reason = "build-time fusion header and MSL code generator tool",
@@ -1456,6 +1463,41 @@ pub const rows = [_]Row{
                 .reason = "caller-supplied model index/config file path",
                 .remover = "none: audited typed source",
             },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "validatePath" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump open validation (0600, O_NOFOLLOW, refuses symlink/non-empty/wide-mode)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "currentSize" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump pre-request watermark stat (O_NOFOLLOW)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "truncateTo" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump rollback truncate on error/cancel (O_NOFOLLOW)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "appendRows" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump record append (0600, O_NOFOLLOW, refuses symlink leaf)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/logits_dump.zig", .decl = "readAllAlloc" },
+                .name = "output",
+                .count = 1,
+                .reason = "single-owner KLD diagnostic prompt-logits dump reader (refuses symlink leaf)",
+                .remover = "none: audited output source",
+            },
         },
         .include_tests = false,
         .rule = .{
@@ -1471,6 +1513,10 @@ pub const rows = [_]Row{
                     .{ .name = "checkLoadableInDir", .arg_index = 3 },
                     .{ .name = "replaceFile", .arg_index = 4 },
                     .{ .name = "replaceFileChunks", .arg_index = 4 },
+                    .{ .name = "appendChunks", .arg_index = 5 },
+                    .{ .name = "openOutputEmptyOrCreate", .arg_index = 4 },
+                    .{ .name = "statOutput", .arg_index = 3 },
+                    .{ .name = "truncateRegular", .arg_index = 4 },
                 },
                 .tag_field = "source",
                 .struct_type_name = "Policy",
@@ -2828,6 +2874,34 @@ pub const rows = [_]Row{
                 .remover = "none: non-filesystem libc process exit hook",
             },
             .{
+                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_self" },
+                .name = "pthread_self",
+                .count = 1,
+                .reason = "records builder pthread handle for single-flight background-compile QoS promotion on macOS",
+                .remover = "none: non-filesystem Darwin libc thread identity query",
+            },
+            .{
+                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.qos_class_self" },
+                .name = "qos_class_self",
+                .count = 1,
+                .reason = "reads foreground waiter QoS class for single-flight background-compile promotion on macOS",
+                .remover = "none: non-filesystem Darwin libc thread QoS query",
+            },
+            .{
+                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_override_qos_class_start_np" },
+                .name = "pthread_override_qos_class_start_np",
+                .count = 1,
+                .reason = "temporarily boosts an in-flight background pre-warm thread when a foreground caller waits on the same key on macOS",
+                .remover = "none: non-filesystem Darwin libc thread QoS override",
+            },
+            .{
+                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_override_qos_class_end_np" },
+                .name = "pthread_override_qos_class_end_np",
+                .count = 1,
+                .reason = "releases temporary QoS boost once the foreground single-flight waiter wakes on macOS",
+                .remover = "none: non-filesystem Darwin libc thread QoS override",
+            },
+            .{
                 .site = .{ .path = "src/mlx_compat/prewarm.zig", .decl = "darwin_qos.pthread_set_qos_class_self_np" },
                 .name = "pthread_set_qos_class_self_np",
                 .count = 1,
@@ -3102,15 +3176,16 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369); all 6 #909 FS-N raw path-op entries are now routed through fsopen.
     try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (22 allow rows, 0 follow-up rows, 6 owner rows:
+    // FS-N5 whole-repo extern gate invariants (26 allow rows, 0 follow-up rows, 6 owner rows:
     // scattered libm allow rows consolidated into single host_libm.zig owner row, #1484;
     // +1 Darwin pthread_set_qos_class_self_np for #1477 QOS_CLASS_UTILITY pre-warm worker;
+    // +4 Darwin pthread QoS override externs in PipelineCache for single-flight bg->fg promotion;
     // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 22), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 26), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);
@@ -3963,7 +4038,7 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
         .literal_arg => |s| s,
         else => return error.UnexpectedRuleKind,
     };
-    try std.testing.expectEqual(@as(usize, 9), live_spec.callees.len);
+    try std.testing.expectEqual(@as(usize, 13), live_spec.callees.len);
     try std.testing.expectEqual(@as(usize, 1), live_spec.audited_callees.len);
     try std.testing.expectEqualStrings("statFollow", live_spec.audited_callees[0]);
 
@@ -3988,6 +4063,10 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
             \\    try fsopen.checkLoadableInDir(a, d, "lib.so", .{ .source = .walk, .max_bytes = cap });
             \\    try fsopen.replaceFile(a, d, "out", "bytes", fsopen.Policy{ .source = .project, .max_bytes = 0 });
             \\    try fsopen.replaceFileChunks(a, d, "out2", &.{ "a", "b" }, .{ .source = .project, .max_bytes = 0 });
+            \\    try fsopen.appendChunks(a, d, "out3", &.{ "a", "b" }, 0o600, .{ .source = .project, .max_bytes = 0 });
+            \\    _ = try fsopen.openOutputEmptyOrCreate(a, d, "out4", 0o600, .{ .source = .project, .max_bytes = 0 });
+            \\    _ = try fsopen.statOutput(a, d, "out4", .{ .source = .project, .max_bytes = 0 });
+            \\    try fsopen.truncateRegular(a, d, "out4", 0, .{ .source = .project, .max_bytes = 0 });
             \\    _ = try fs.openFile(a, fs.CWD, "q", fs.Policy{ .source = .field, .max_bytes = cap });
             \\    _ = try @import("fsopen").openFile(a, d, "r", .{ .source = .walk, .max_bytes = cap });
             \\    _ = fsopen.iterate(a, d);

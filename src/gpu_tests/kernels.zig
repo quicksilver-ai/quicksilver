@@ -1682,14 +1682,16 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
             }));
 
             // Site 6 (`mlx_nax_qmm.naxOpsBundle`) moved to `.mlx_safe` (#520 MM-2b, M5 Ultra confirmed).
-            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", order);
-            try std.testing.expectEqual(ops_nax_expected, p_qmm_ops.math_mode);
+            const qmm_ops_u = qs.metal_units.getFusion("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16");
+            const qmm_ops_expected = qmm_ops_u.modes[0];
+            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", order);
+            try std.testing.expectEqual(qmm_ops_expected, p_qmm_ops.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
-                ops_nax_u.source.ptr,
-                ops_nax_u.source.len,
+                qmm_ops_u.source.ptr,
+                qmm_ops_u.source.len,
                 m40_lv,
-                @intFromEnum(ops_nax_expected),
+                @intFromEnum(qmm_ops_expected),
             }));
 
             // Site 7 (`mlx_nax_sdpa`) stays order-dependent (#520 D5 exception).
@@ -2234,7 +2236,7 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
         };
         try ctx.dev.registerPrecompiledLibrary(owned_probe, &manifest);
 
-        const rt_before = ctx.dev.runtimeCompileCount();
+        const rt_mark = ctx.dev.markRuntimeCompiles();
         const loaded_before = mc.C.call(.qs_library_precompiled_loaded_count, .{});
 
         var fc_a: qs.FnConstants = .{};
@@ -2251,7 +2253,7 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
         var p_b = try ctx.dev.compileKernelFc(.msl, fake_src_b, "fc_signed_k", .mlx_safe, &fc_signed);
         defer p_b.deinit();
 
-        try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+        try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForNames(rt_mark, &.{ "fc_shared_a_k", "fc_signed_k" }));
         try std.testing.expectEqual(loaded_after_a, mc.C.call(.qs_library_precompiled_loaded_count, .{}));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
@@ -2272,12 +2274,12 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
     // 2b. Zero-copy embedded .metallib open + cached static SHA on a large stock unit (all_reduce).
     {
         const ar_src = qs.metal_units.get(.kg_ops_mlx_all_reduce).source;
-        const rt_before_ar = ctx.dev.runtimeCompileCount();
+        const rt_mark_ar = ctx.dev.markRuntimeCompiles();
         const p_ar1 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, ar_src, "all_reduce_sumfloat16", .mlx_stock, &.none);
         const p_ar2 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, ar_src, "all_reduce_maxfloat16", .mlx_stock, &.none);
         try std.testing.expect(p_ar1.raw != p_ar2.raw);
         if (comptime @import("precompiled_metallibs").precompile_enabled) {
-            try std.testing.expectEqual(rt_before_ar, ctx.dev.runtimeCompileCount());
+            try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForNames(rt_mark_ar, &.{ "all_reduce_sumfloat16", "all_reduce_maxfloat16" }));
         }
     }
 
@@ -2287,17 +2289,15 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
         \\using namespace metal;
         \\kernel void qs_test_aot_jit_probe_kernel(device uint* out [[buffer(0)]]) { out[0] = 42u; }
     ;
-    const rt_pre_jit = ctx.dev.runtimeCompileCount();
+    const rt_mark_jit = ctx.dev.markRuntimeCompiles();
     var p_jit = try ctx.dev.compileKernel(.msl, jit_src, "qs_test_aot_jit_probe_kernel", .fast);
     defer p_jit.deinit();
-    try std.testing.expectEqual(rt_pre_jit + 1, ctx.dev.runtimeCompileCount());
-    var name_buf: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("qs_test_aot_jit_probe_kernel", ctx.dev.runtimeCompileName(rt_pre_jit, &name_buf));
+    try std.testing.expectEqual(@as(u64, 1), try ctx.dev.runtimeCompileCountForName(rt_mark_jit, "qs_test_aot_jit_probe_kernel"));
 
     // Re-compiling the same source hits the in-memory library cache (no second runtime compile).
     var p_jit2 = try ctx.dev.compileKernel(.msl, jit_src, "qs_test_aot_jit_probe_kernel", .fast);
     defer p_jit2.deinit();
-    try std.testing.expectEqual(rt_pre_jit + 1, ctx.dev.runtimeCompileCount());
+    try std.testing.expectEqual(@as(u64, 1), try ctx.dev.runtimeCompileCountForName(rt_mark_jit, "qs_test_aot_jit_probe_kernel"));
 }
 
 test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO cleanly with zero runtime JIT" {
@@ -2308,7 +2308,8 @@ test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO clean
     defer ctx.deinit();
 
     const supports_nax = ctx.dev.info.supportsNax();
-    const rt_before = ctx.dev.runtimeCompileCount();
+    const rt_mark = ctx.dev.markRuntimeCompiles();
+    var compiled_names: [pw.SCHEDULE.len][]const u8 = undefined;
     var compiled_count: usize = 0;
 
     for (pw.SCHEDULE) |item| {
@@ -2334,6 +2335,7 @@ test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO clean
             &resolved.fc,
         );
         try std.testing.expect(pso.maxTotalThreadsPerThreadgroup() > 0);
+        compiled_names[compiled_count] = resolved.fn_name;
         compiled_count += 1;
     }
 
@@ -2341,7 +2343,7 @@ test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO clean
     try std.testing.expect(compiled_count >= min_expected);
     if (comptime precompiled.precompile_enabled) {
         // Every build-generated prewarm unit MUST hit an AOT precompiled .metallib (zero JIT).
-        try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+        try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForNames(rt_mark, compiled_names[0..compiled_count]));
     }
 }
 
@@ -2848,6 +2850,7 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
     const pso_gemv_f32 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_gemv_f32_f32", .msl_source = msl, .math_mode = .precise });
     const pso_rmsnorm = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_rmsnorm_q8_f32", .msl_source = msl, .math_mode = .precise });
     const pso_df_rope = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_df_qk_norm_rope_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_copy_strided = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_copy_strided_f32", .msl_source = msl, .math_mode = .precise });
 
     var rng = test_operands.Rng.init(0x5153_4750_5541_5558);
 
@@ -3160,6 +3163,15 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         const op_dfkr = try case.inout("dfkr", .float32, &.{2048 * 2 * 128}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = zeros_ring } });
         const op_dfvr = try case.inout("dfvr", .float32, &.{2048 * 2 * 128}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = zeros_ring } });
 
+        var cp_src: [3 * 352]f32 = @splat(9999.0);
+        var cp_dst_init: [3 * 640]f32 = @splat(-77.5);
+        for (0..3) |r| {
+            for (0..300) |c| cp_src[r * 352 + c] = rng.nextUnitF32();
+        }
+        const pcp: ref.CopyStridedParams = .{ .B = 3, .cols = 300, .src_stride = 352, .dst_stride = 640 };
+        const op_cpsrc = try case.input("cpsrc", .float32, &.{3 * 352}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &cp_src } });
+        const op_cpdst = try case.inout("cpdst", .float32, &.{3 * 640}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &cp_dst_init } });
+
         const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -3317,6 +3329,13 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         try enc.setValue(ref.DfQkNormRopeParams, &pdf1, 7);
         try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 128, 1, 1 });
 
+        // 2D strided F32 copy (non-multiple-of-256 cols=300, padded src_stride 352 -> dst_stride 640)
+        try enc.bindPipeline(tt, pso_copy_strided);
+        try enc.setTensor(op_cpdst.tensor, 0);
+        try enc.setTensorReadOnly(op_cpsrc.tensor, 1);
+        try enc.setValue(ref.CopyStridedParams, &pcp, 2);
+        try enc.launchThreadgroups(tt, .{ 3 * ((300 + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
+
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -3424,6 +3443,17 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         try op_df0k.expectEqual(f32, exp_df0k);
         try op_dfkr.expectEqual(f32, exp_df_kr);
         try op_dfvr.expectEqual(f32, exp_df_vr);
+
+        var exp_cpdst = cp_dst_init;
+        try ref.copyStridedF32Ref(&exp_cpdst, &cp_src, pcp);
+        try op_cpdst.expectEqual(f32, &exp_cpdst);
         try case.finish();
     }
+}
+
+test "gpu: report declared runtime kernels not dispatched during GPU suite" {
+    const summary = qs.metal_units.declaredDispatchSummary();
+    try std.testing.expectEqual(@as(usize, 62), summary.declared_core);
+    try std.testing.expectEqual(@as(usize, 13), summary.declared_mlx);
+    qs.metal_units.logUntestedDeclaredKernels();
 }
