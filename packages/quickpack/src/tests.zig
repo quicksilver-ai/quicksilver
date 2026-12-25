@@ -32,8 +32,12 @@ const project_lock = @import("project_lock.zig");
 const inspect_mod = @import("inspect.zig");
 const test_port = @import("test_port.zig");
 const home_env_mod = @import("home_env.zig");
+const short_names_mod = @import("short_names.zig");
+const zig_preflight_mod = @import("zig_preflight.zig");
+const bin_links_mod = @import("bin_links.zig");
 
 comptime {
+    _ = store_mod;
     _ = receipt_tests;
     _ = global_store_tests;
     _ = resolution_mod;
@@ -41,6 +45,52 @@ comptime {
     _ = inspect_mod;
     _ = test_port;
     _ = home_env_mod;
+    _ = short_names_mod;
+    _ = zig_preflight_mod;
+    _ = bin_links_mod;
+}
+
+test "manifest bin: parse, round-trip, and fail-closed validation" {
+    const a = std.testing.allocator;
+    const sample =
+        \\package:
+        \\  name: quickserve
+        \\  version: 0.1.0
+        \\bin:
+        \\  qsrv: zig-out/bin/qsrv
+        \\  qsrv-check: zig-out/bin/qsrv-check
+        \\
+    ;
+    var m = try manifest.Manifest.parseFromYaml(a, sample);
+    defer m.deinit();
+    try std.testing.expectEqual(@as(usize, 2), m.bin.count());
+    try std.testing.expectEqualStrings("zig-out/bin/qsrv", m.bin.get("qsrv").?);
+    try std.testing.expectEqualStrings("zig-out/bin/qsrv-check", m.bin.get("qsrv-check").?);
+
+    const rendered = try m.serialize(a);
+    defer a.free(rendered);
+    var reparsed = try manifest.Manifest.parseFromYaml(a, rendered);
+    defer reparsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), reparsed.bin.count());
+    try std.testing.expectEqualStrings("zig-out/bin/qsrv", reparsed.bin.get("qsrv").?);
+
+    // Reject path traversal in bin target and unsafe bin command name.
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(a,
+        \\package:
+        \\  name: bad
+        \\  version: 0.1.0
+        \\bin:
+        \\  qsrv: ../escape/qsrv
+        \\
+    ));
+    try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(a,
+        \\package:
+        \\  name: bad
+        \\  version: 0.1.0
+        \\bin:
+        \\  ../evil: bin/qsrv
+        \\
+    ));
 }
 
 test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {

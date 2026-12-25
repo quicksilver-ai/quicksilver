@@ -29,7 +29,13 @@ elif args.version and not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', args.version):
 target = platform.system().lower() + '-' + {'aarch64':'arm64'}.get(platform.machine(), platform.machine())
 if target not in ('darwin-arm64', 'linux-arm64', 'linux-x86_64'):
     parser.error('unsupported platform ' + target)
-dest = Path(os.getenv('QPK_INSTALL_DIR') or Path.home()/'.local/bin').resolve()
+raw_install_dir = os.getenv('QPK_INSTALL_DIR')
+if raw_install_dir:
+    if not os.path.isabs(raw_install_dir):
+        parser.error(f"QPK_INSTALL_DIR must be an absolute path (got '{raw_install_dir}')")
+    dest = Path(raw_install_dir).resolve()
+else:
+    dest = (Path.home() / '.local/bin').resolve()
 repo = 'quicksilver-ai/quicksilver'
 tools = ('qpk', 'quickdevice')
 zig_version = '0.17.1'

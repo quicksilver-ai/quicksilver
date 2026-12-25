@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single owner of first-party Quicksilver package short names (e.g. `qpk install qsrv`).
+//!
+//! Only first-party packages hosted in `quicksilver-ai/quicksilver` belong here.
+//! Any unknown short name lists every entry in `TABLE`.
+
+const std = @import("std");
+const qsgate = @import("qsgate");
+const manifest = @import("manifest.zig");
+const manifest_schema = @import("manifest_schema.zig");
+const Allocator = std.mem.Allocator;
+
+pub const Entry = struct {
+    short_name: []const u8,
+    package_name: []const u8,
+    subdir: []const u8,
+    kind: manifest.DepKind,
+    requires_zig: bool,
+    description: []const u8,
+};
+
+pub const TABLE = [_]Entry{
+    .{
+        .short_name = "qsrv",
+        .package_name = "quickserve",
+        .subdir = "packages/quickserve",
+        .kind = .lib,
+        .requires_zig = true,
+        .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
+    },
+    .{
+        .short_name = "quickserve",
+        .package_name = "quickserve",
+        .subdir = "packages/quickserve",
+        .kind = .lib,
+        .requires_zig = true,
+        .description = "OpenAI-compatible HTTP model server CLI (`qsrv`)",
+    },
+    .{
+        .short_name = "quickdevice",
+        .package_name = "quickdevice",
+        .subdir = "packages/quickdevice",
+        .kind = .lib,
+        .requires_zig = true,
+        .description = "Hardware capability profile and matcher CLI (`quickdevice`)",
+    },
+};
+
+pub fn lookup(name: []const u8) ?Entry {
+    for (TABLE) |entry| {
+        if (std.mem.eql(u8, entry.short_name, name)) return entry;
+    }
+    return null;
+}
+
+/// Expands a first-party short name to a pinned `github:` shorthand spec targeting
+/// the host commit compiled into this `qpk` binary (`qpk_build_opts.host_metal_backend_rev`).
+pub fn expandSpecAlloc(allocator: Allocator, entry: Entry) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "github:{s}//{s}@{s}",
+        .{ manifest_schema.QUICKSILVER_GITHUB_SLUG, entry.subdir, manifest.defaultHostRev() },
+    );
+}
+
+pub fn printUnknownShortName(name: []const u8) void {
+    std.debug.print("qpk: unknown package short name '{s}'\n", .{name});
+    std.debug.print("Available Quicksilver package short names:\n", .{});
+    for (TABLE) |entry| {
+        std.debug.print("  {s:<12} {s}\n", .{ entry.short_name, entry.description });
+    }
+    std.debug.print(
+        "Or pass a full package spec (e.g. github:<owner>/<repo>, path:<dir>, hf://<org>/<repo>).\n",
+        .{},
+    );
+}
+
+test "error-path: expandSpecAlloc" {
+    const a = std.testing.allocator;
+    const qsrv = lookup("qsrv") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("quickserve", qsrv.package_name);
+    try std.testing.expectEqualStrings("packages/quickserve", qsrv.subdir);
+    try std.testing.expect(qsrv.requires_zig);
+    try std.testing.expect(lookup("nonexistent_short_name") == null);
+
+    const spec = try expandSpecAlloc(a, qsrv);
+    defer a.free(spec);
+    try std.testing.expect(std.mem.startsWith(u8, spec, "github:quicksilver-ai/quicksilver//packages/quickserve@"));
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, entry: Entry) !void {
+            const s = try expandSpecAlloc(alloc, entry);
+            alloc.free(s);
+        }
+    }.body, .{qsrv});
+    try std.testing.expect(runs >= 1);
+}

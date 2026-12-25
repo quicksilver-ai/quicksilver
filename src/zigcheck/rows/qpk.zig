@@ -320,13 +320,6 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "packages/quickpack/src/home_env.zig", .decl = "quickpackHomeOptional" },
-                .name = "{s}/.quickpack",
-                .count = 1,
-                .reason = "formats user global ~/.quickpack home directory path",
-                .remover = "none: global user home path",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/tests.zig", .decl = "walkPackagesQuickpackManifests" },
                 .name = ".quickpack",
                 .count = 1,
@@ -398,7 +391,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "SPEC_TABLE" },
                 .name = "minimal",
-                .count = 5,
+                .count = 6,
                 .reason = "EnvPolicy.minimal enum value in child-process tool table",
                 .remover = "none: unrelated enum tag in tools.zig",
             },
@@ -426,7 +419,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
                 .name = "argv",
-                .count = 29,
+                .count = 30,
                 .reason = "child-process spawn argv builder in single subprocess owner tools.zig (TL-1)",
                 .remover = "none: subprocess spawner owned by TL-1",
             },
