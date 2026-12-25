@@ -78,6 +78,18 @@ pub const Receipt = struct {
         return null;
     }
 
+    pub fn remove(self: *Receipt, kind: manifest.DepKind, name: []const u8) void {
+        var i = self.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const e = &self.entries.items[i];
+            if (e.kind == kind and std.mem.eql(u8, e.name, name)) {
+                var removed = self.entries.orderedRemove(i);
+                removed.deinit(self.allocator);
+            }
+        }
+    }
+
     pub fn upsert(
         self: *Receipt,
         kind: manifest.DepKind,

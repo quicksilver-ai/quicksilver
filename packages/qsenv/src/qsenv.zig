@@ -550,9 +550,9 @@ pub const TABLE = [_]VarSpec{
         .os_standard = true,
         .images = .{ .qpk = true },
         .default_path = null,
-        .grammar_hint = "non-empty path",
+        .grammar_hint = "absolute path (if relative, qpk skips the start-file edit and prints a note)",
         .consumer = "packages/quickpack/src/bin_links.zig",
-        .doc = "Optional zsh startup directory (`$ZDOTDIR/.zshenv`) honored by `qpk` when adding `~/.local/bin` to PATH (#1550).",
+        .doc = "Optional zsh startup directory (`$ZDOTDIR/.zshenv`) honored by `qpk` when adding `~/.local/bin` to PATH.",
     },
     .{
         .id = .xdg_config_home,
@@ -561,9 +561,9 @@ pub const TABLE = [_]VarSpec{
         .os_standard = true,
         .images = .{ .qpk = true },
         .default_path = null,
-        .grammar_hint = "non-empty path",
+        .grammar_hint = "absolute path (if relative, qpk skips the start-file edit and prints a note)",
         .consumer = "packages/quickpack/src/bin_links.zig",
-        .doc = "Optional XDG config directory (`$XDG_CONFIG_HOME/fish/conf.d/qpk.fish`) honored by `qpk` when adding `~/.local/bin` to fish PATH (#1550).",
+        .doc = "Optional XDG config directory (`$XDG_CONFIG_HOME/fish/conf.d/qpk.fish`) honored by `qpk` when adding `~/.local/bin` to fish PATH.",
     },
     .{
         .id = .qpk_github_api_url,

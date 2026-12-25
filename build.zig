@@ -2379,6 +2379,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = core.plugin_boundary },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
@@ -3237,6 +3238,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "build_options", .module = qe_build_opts.createModule() },
         },
     });
@@ -3254,6 +3256,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = core_tsan.fsopen },
             .{ .name = "plugin_boundary", .module = core_tsan.plugin_boundary },
             .{ .name = "qslifecycle", .module = core_tsan.qslifecycle },
         },
@@ -3266,6 +3269,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "quickengine", .module = qe_tsan_mod },
+            .{ .name = "fsopen", .module = core_tsan.fsopen },
             .{ .name = "build_options", .module = qe_build_opts.createModule() },
         },
     });

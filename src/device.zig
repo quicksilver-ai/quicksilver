@@ -251,6 +251,66 @@ pub const Device = struct {
         var total: u64 = 0;
         return query(self.raw, index, &total, out);
     }
+
+    /// Snapshot cursor into the process-wide runtime-compile log (`#1697`). Pair with
+    /// `runtimeCompileCountForName` / `runtimeCompileCountForNames` so callers count only the
+    /// specific kernel function name(s) they care about, unaffected by late background compiles.
+    pub const RuntimeCompileMark = struct {
+        start: u64,
+    };
+
+    pub const RuntimeCompileQueryError = error{
+        /// More entries were recorded since `mark` than the ring buffer retains, so at least one
+        /// kernel name was evicted before inspection.
+        RuntimeCompileLogOverflow,
+        /// A requested kernel name exceeds the runtime-compile name buffer capacity.
+        RuntimeCompileNameTooLong,
+    };
+
+    pub fn markRuntimeCompiles(self: Device) RuntimeCompileMark {
+        return .{ .start = self.runtimeCompileCount() };
+    }
+
+    /// Count runtime-compiled (JIT) shader libraries recorded since `mark` whose recorded
+    /// function name equals any entry in `fn_names`. Fails closed on ring-buffer overflow.
+    pub fn runtimeCompileCountForNames(
+        self: Device,
+        mark: RuntimeCompileMark,
+        fn_names: []const []const u8,
+    ) RuntimeCompileQueryError!u64 {
+        var name_buf: [256]u8 = undefined;
+        for (fn_names) |want| {
+            if (want.len >= name_buf.len) return error.RuntimeCompileNameTooLong;
+        }
+        const query = self.vt.kernelRuntimeCompileEntry orelse return 0;
+        var total: u64 = 0;
+        _ = query(self.raw, 0, &total, &.{});
+        if (total <= mark.start) return 0;
+        var matched: u64 = 0;
+        var idx: u64 = mark.start;
+        while (idx < total) : (idx += 1) {
+            var cur_total: u64 = 0;
+            const recorded = query(self.raw, idx, &cur_total, &name_buf);
+            if (recorded.len == 0) return error.RuntimeCompileLogOverflow;
+            for (fn_names) |want| {
+                if (std.mem.eql(u8, recorded, want)) {
+                    matched += 1;
+                    break;
+                }
+            }
+        }
+        return matched;
+    }
+
+    /// Count runtime-compiled (JIT) shader libraries recorded since `mark` whose recorded
+    /// function name equals `fn_name`. Fails closed on ring-buffer overflow.
+    pub fn runtimeCompileCountForName(
+        self: Device,
+        mark: RuntimeCompileMark,
+        fn_name: []const u8,
+    ) RuntimeCompileQueryError!u64 {
+        return self.runtimeCompileCountForNames(mark, &.{fn_name});
+    }
 };
 
 pub const Stream = struct {

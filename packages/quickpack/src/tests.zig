@@ -3655,8 +3655,8 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     const slot_p04 = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store", .{prev_p04});
     defer alloc.free(slot_p04);
     _ = try cwd.statFile(io, slot_p04, .{});
-    _ = try gc_mod.collect(alloc, io, true);
-    try fetcher.rollback(alloc, io);
+    _ = try gc_mod.collect(alloc, io, true, .{}, null);
+    try fetcher.rollback(alloc, io, .{}, null);
     const rolled_data = try cwd.readFileAlloc(io, ".quickpack/libs/fixture/data", alloc, .limited(64));
     defer alloc.free(rolled_data);
     try std.testing.expectEqualStrings("v1\n", rolled_data);
@@ -3684,7 +3684,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     }
     // Recover via Generation.open; .qpk-previous must still resolve and gc.collect must succeed.
     {
-        var rec = try fetcher.openGenerationWrite(alloc, io);
+        var rec = try fetcher.openGenerationWrite(alloc, io, .{}, null);
         defer rec.deinit();
     }
     const prev_p05 = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
@@ -3692,7 +3692,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     const slot_p05 = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store", .{prev_p05});
     defer alloc.free(slot_p05);
     _ = try cwd.statFile(io, slot_p05, .{});
-    _ = try gc_mod.collect(alloc, io, true);
+    _ = try gc_mod.collect(alloc, io, true, .{}, null);
     const frozen_data = try cwd.readFileAlloc(io, ".quickpack/libs/fixture/data", alloc, .limited(64));
     defer alloc.free(frozen_data);
     try std.testing.expectEqualStrings("v1\n", frozen_data);
@@ -3722,7 +3722,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     _ = try cwd.statFile(io, ".qpk-history/pending", .{});
     _ = try cwd.statFile(io, ".qpk-history/journal", .{});
     {
-        var rec = try fetcher.openGenerationWrite(alloc, io);
+        var rec = try fetcher.openGenerationWrite(alloc, io, .{}, null);
         defer rec.deinit();
     }
     const prev_unk = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
@@ -5117,6 +5117,8 @@ test "qsyaml: lockfile golden key parity (v1, v2 & v3) and N1 null/absent/value 
             .source_sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h3),
             .prepared_sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h2),
             .tag = try alloc.dupe(u8, "fullpkg-v1.2.3"),
+            .archive_name = try alloc.dupe(u8, "fullpkg-1.2.3-source.tar.gz"),
+            .archive_kind = .source,
             .archive_sha256 = try alloc.dupe(u8, h4),
             .built = true,
         };
@@ -9410,7 +9412,7 @@ test "#953 §7.4 & §7.10: sectionFor selects triple without .quickpack/, and ro
     try std.testing.expectEqual(@as(usize, 2), lf.sections.items.len);
 
     // 2. Rollback from cpu back to previous metal generation succeeds on multi-section lock (§7.10).
-    try fetcher.rollback(alloc, io);
+    try fetcher.rollback(alloc, io, .{}, null);
     _ = try std.Io.Dir.cwd().statFile(io, ".quickpack/kernels/metal_only/data.txt", .{});
 
     // 3. Re-install cpu so dual lock is on disk, then delete `.quickpack/` and verify BOTH
@@ -9596,7 +9598,7 @@ test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with 
         .data = "version: 99\npackages: {}\n",
     });
 
-    try std.testing.expectError(error.LockfileMalformed, fetcher.rollback(alloc, io));
+    try std.testing.expectError(error.LockfileMalformed, fetcher.rollback(alloc, io, .{}, null));
 }
 
 test "declaration: QPK_RUNTIME_LIB is reserved against recipe env overrides (R4/D5)" {
@@ -10870,7 +10872,7 @@ test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives
     try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-SLOTPN/store/.qpk-lock", .data = live_lock });
     try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-SLOTPN/.pin", .data = "" });
 
-    const rep1 = try gc.collect(alloc, io, false);
+    const rep1 = try gc.collect(alloc, io, false, .{}, null);
     try std.testing.expectEqual(@as(usize, 1), rep1.removed);
     try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".qpk-history/qpk-STOREP", .{}));
     _ = try cwd.statFile(io, ".qpk-history/qpk-SLOTPN", .{});
@@ -10881,12 +10883,12 @@ test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives
     defer alloc.free(prev_pin);
     try cwd.writeFile(io, .{ .sub_path = prev_pin, .data = "" });
 
-    try fetcher.rollback(alloc, io);
+    try fetcher.rollback(alloc, io, .{}, null);
     const rolled_data = try cwd.readFileAlloc(io, ".quickpack/libs/fixture/data", alloc, .limited(64));
     defer alloc.free(rolled_data);
     try std.testing.expectEqualStrings("one", rolled_data);
 
-    const rep2 = try gc.collect(alloc, io, false);
+    const rep2 = try gc.collect(alloc, io, false, .{}, null);
     try std.testing.expectEqual(@as(usize, 0), rep2.removed);
     const displaced_data_path = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store/libs/fixture/data", .{prev_id});
     defer alloc.free(displaced_data_path);
@@ -10896,7 +10898,7 @@ test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives
 
     // Removing <prev_slot>/.pin allows gc to collect the displaced slot.
     try cwd.deleteFile(io, prev_pin);
-    const rep3 = try gc.collect(alloc, io, false);
+    const rep3 = try gc.collect(alloc, io, false, .{}, null);
     try std.testing.expectEqual(@as(usize, 1), rep3.removed);
 }
 
@@ -14029,11 +14031,11 @@ test "quickpack.fetcher: transactional qpk install --weight resumes across delet
     _ = try std.Io.Dir.cwd().statFile(io, other_repo_dir ++ "/abandoned.part", .{});
 
     // `qpk gc` dry-run reports the abandoned partial without deleting it; real `gc` sweeps it.
-    const dry_rep = try gc.collect(a, io, true);
+    const dry_rep = try gc.collect(a, io, true, .{}, null);
     try std.testing.expectEqual(@as(usize, 1), dry_rep.partials_removed);
     _ = try std.Io.Dir.cwd().statFile(io, other_repo_dir ++ "/abandoned.part", .{});
 
-    const gc_rep = try gc.collect(a, io, false);
+    const gc_rep = try gc.collect(a, io, false, .{}, null);
     try std.testing.expectEqual(@as(usize, 1), gc_rep.partials_removed);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, other_repo_dir ++ "/abandoned.part", .{}));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, ".qpk-history/.partial", .{}));

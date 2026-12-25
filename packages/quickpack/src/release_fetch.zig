@@ -22,6 +22,7 @@ pub const Error = error{
     ReleasePageLimitExceeded,
     TagMoved,
     ArchiveDigestMismatch,
+    LockFlagConflict,
     CommandFailed,
     IoFailed,
 };
@@ -111,7 +112,57 @@ pub const ReleaseMetadata = struct {
         }
         return null;
     }
+
+    /// Selects the archive for a locked replay (#1651):
+    /// - When `locked_archive_name` is present in `quickpack.lock`, selects that exact archive
+    ///   without requiring `--from-source` to be repeated. If the caller explicitly passed
+    ///   `--from-source` while the lock records a prebuilt archive, fails closed with
+    ///   `error.LockFlagConflict` naming the entry and relock command.
+    /// - When `locked_archive_name` is absent (older lockfiles), keeps `selectArchive` behavior.
+    pub fn selectLockedArchive(
+        self: *const ReleaseMetadata,
+        locked_archive_name: ?[]const u8,
+        pkg_name: []const u8,
+        target_os: []const u8,
+        target_arch: []const u8,
+        from_source: bool,
+    ) Error!?*const MetadataAsset {
+        if (locked_archive_name) |lname| {
+            for (self.assets.items) |*as| {
+                if (!std.mem.eql(u8, as.name, lname)) continue;
+                if (from_source and as.is_prebuilt) {
+                    std.debug.print(
+                        "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run `qpk lock --from-source` or `qpk update --from-source {s}` to relock from source\n",
+                        .{ lname, pkg_name, pkg_name },
+                    );
+                    return error.LockFlagConflict;
+                }
+                return as;
+            }
+            std.debug.print(
+                "qpk: locked release archive '{s}' for '{s}' not found in release '{s}'\n",
+                .{ lname, pkg_name, self.tag },
+            );
+            return error.ArchiveDigestMismatch;
+        }
+        return self.selectArchive(target_os, target_arch, from_source);
+    }
 };
+
+/// Checks a locked section for explicit CLI flag contradictions before warm or cold replay (#1651).
+pub fn checkSectionArchiveFlags(section: *const manifest.LockSection, from_source: bool) Error!void {
+    if (!from_source) return;
+    for (section.entries.items) |*e| {
+        if (e.archive_kind == .prebuilt) {
+            const aname = e.archive_name orelse "prebuilt archive";
+            std.debug.print(
+                "qpk: --from-source contradicts locked archive '{s}' (prebuilt) for '{s}'; run `qpk lock --from-source` or `qpk update --from-source {s}` to relock from source\n",
+                .{ aname, e.name, e.name },
+            );
+            return error.LockFlagConflict;
+        }
+    }
+}
 
 pub const SelectedReleaseArchive = struct {
     tag: []u8,
@@ -668,11 +719,16 @@ pub fn collectReleaseTagPrefixesForPackageAlloc(
 }
 
 /// Filters `git ls-remote` output to retain ONLY `refs/tags/<tag>` (and `^{}`) lines
-/// matching a public release in `releases`. Returns `null` if zero lines match.
+/// matching a public release in `releases` AND belonging to the target package (`scopes`,
+/// `allow_unscoped`). Returns `null` if zero tags for this package have a public release
+/// so a package with only version tags still resolves even when another package in the
+/// same repository has public releases.
 pub fn filterListingByPublicReleasesAlloc(
     a: Allocator,
     ls_remote_stdout: []const u8,
     releases: []const PublicRelease,
+    scopes: []const []const u8,
+    allow_unscoped: bool,
 ) Allocator.Error!?[]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(a);
@@ -688,6 +744,7 @@ pub fn filterListingByPublicReleasesAlloc(
         if (std.mem.endsWith(u8, tag, "^{}")) {
             tag = tag[0 .. tag.len - 3];
         }
+        if (semver.parseTagVersion(tag, scopes, allow_unscoped) == null) continue;
         var is_pub = false;
         for (releases) |r| {
             if (std.mem.eql(u8, r.tag, tag)) {
@@ -931,6 +988,8 @@ pub fn resolveVerifiedArchiveDirect(
     target_os: []const u8,
     target_arch: []const u8,
     from_source: bool,
+    locked_archive_name: ?[]const u8,
+    pkg_name: []const u8,
     api_base_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!?SelectedReleaseArchive {
@@ -1003,7 +1062,13 @@ pub fn resolveVerifiedArchiveDirect(
         return error.ArchiveDigestMismatch;
     }
 
-    const chosen = meta.selectArchive(target_os, target_arch, from_source) orelse return error.InvalidReleaseMetadata;
+    const chosen = (try meta.selectLockedArchive(
+        locked_archive_name,
+        pkg_name,
+        target_os,
+        target_arch,
+        from_source,
+    )) orelse return error.InvalidReleaseMetadata;
     const sums_arch_sha = sums.get(chosen.name) orelse return error.InvalidReleaseMetadata;
     if (!std.mem.eql(u8, &sums_arch_sha, &chosen.sha256)) {
         return error.ArchiveDigestMismatch;
@@ -1121,6 +1186,8 @@ pub fn verifyFrozenEntryReleasePin(
             target_os,
             target_arch,
             from_source,
+            entry.archive_name,
+            entry.name,
             api_base_opt,
             tool_env,
         )) orelse {
@@ -1163,7 +1230,7 @@ pub fn verifyFrozenEntryReleasePin(
     }
 }
 
-test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageUrl, parseHttpResponse, parsePublicReleasesPageJsonAlloc, parsePublicReleasesJsonAlloc, collectReleaseTagPrefixesForPackageAlloc, filterListingByPublicReleasesAlloc, parseReleaseMetadataJsonAlloc, fetchPublicReleasesAlloc, ReleaseListingCache.getOrFetch, parseGithubTagVerificationJsonAlloc, fetchGithubTagVerificationAlloc, resolveVerifiedArchiveForRelease, resolveVerifiedArchiveDirect, verifyDownloadedArchive, verifyFrozenEntryReleasePin" {
+test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageUrl, parseHttpResponse, parsePublicReleasesPageJsonAlloc, parsePublicReleasesJsonAlloc, collectReleaseTagPrefixesForPackageAlloc, filterListingByPublicReleasesAlloc, parseReleaseMetadataJsonAlloc, ReleaseMetadata.selectLockedArchive, checkSectionArchiveFlags, fetchPublicReleasesAlloc, ReleaseListingCache.getOrFetch, parseGithubTagVerificationJsonAlloc, fetchGithubTagVerificationAlloc, resolveVerifiedArchiveForRelease, resolveVerifiedArchiveDirect, verifyDownloadedArchive, verifyFrozenEntryReleasePin" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1176,7 +1243,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     defer tv.deinit(a);
     try std.testing.expect(tv.verified);
     try std.testing.expectError(error.CommandFailed, fetchGithubTagVerificationAlloc(a, io, "o/r", "1111111111111111111111111111111111111111", "off", .{}));
-    try std.testing.expectEqual(@as(?SelectedReleaseArchive, null), try resolveVerifiedArchiveDirect(a, io, "o/r", "pkg-v0.1.0", "1111111111111111111111111111111111111111", "macos", "arm64", false, "off", .{}));
+    try std.testing.expectEqual(@as(?SelectedReleaseArchive, null), try resolveVerifiedArchiveDirect(a, io, "o/r", "pkg-v0.1.0", "1111111111111111111111111111111111111111", "macos", "arm64", false, null, "pkg", "off", .{}));
     var rcache: ReleaseListingCache = .{};
     defer rcache.deinit(a);
     try std.testing.expectEqual(@as(?[]const PublicRelease, null), try rcache.getOrFetch(a, io, "o/r", "off", .{}));
@@ -1257,17 +1324,70 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     try std.testing.expectEqual(@as(usize, 1), extra_prefixes.len);
     try std.testing.expectEqualStrings("qpk", extra_prefixes[0]);
 
-    const filtered = (try filterListingByPublicReleasesAlloc(a, sample_ls, rels)).?;
+    const filtered = (try filterListingByPublicReleasesAlloc(a, sample_ls, rels, &.{"demo"}, false)).?;
     defer a.free(filtered);
     try std.testing.expect(std.mem.indexOf(u8, filtered, "demo-v0.2.0") == null);
     try std.testing.expect(std.mem.indexOf(u8, filtered, "demo-v0.3.0-rc.1") == null);
     try std.testing.expect(std.mem.indexOf(u8, filtered, "demo-v0.1.0") != null);
+
+    // Per-package release filter: in one repo where pkgA has a public release and pkgB has
+    // only version tags, pkgA resolves only its released tag (ignoring unreleased pkgA-v2.0.0)
+    // while pkgB gets null from the release filter and resolves its git tag cleanly.
+    {
+        const multi_ls =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/pkgA-v1.0.0\n" ++
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/tags/pkgA-v2.0.0\n" ++
+            "cccccccccccccccccccccccccccccccccccccccc\trefs/tags/pkgB-v1.0.0\n" ++
+            "dddddddddddddddddddddddddddddddddddddddd\trefs/tags/qpk-v0.7.0\n";
+        const multi_rels = try parsePublicReleasesJsonAlloc(a,
+            \\[
+            \\  {"tag_name":"pkgA-v1.0.0","draft":false,"prerelease":false,"assets":[]},
+            \\  {"tag_name":"qpk-v0.7.0","draft":false,"prerelease":false,"assets":[{"name":"qpk-0.7.0-source.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/qpk-v0.7.0/qpk-0.7.0-source.tar.gz"}]}
+            \\]
+        );
+        defer freePublicReleases(a, multi_rels);
+
+        // pkgA has a public release -> filtered listing keeps only pkgA-v1.0.0, excludes unreleased pkgA-v2.0.0.
+        const fl_a = (try filterListingByPublicReleasesAlloc(a, multi_ls, multi_rels, &.{"pkgA"}, false)).?;
+        defer a.free(fl_a);
+        var match_a = (try semver.selectTagForCommitsScoped(a, fl_a, &.{"^1.0.0 || ^2.0.0"}, &.{"pkgA"}, null, &.{}, false)).?;
+        defer match_a.deinit(a);
+        try std.testing.expectEqualStrings("pkgA-v1.0.0", match_a.tag);
+
+        // pkgB has NO public release in the same repo -> returns null, caller falls back to raw_ls and resolves pkgB-v1.0.0.
+        const fl_b = try filterListingByPublicReleasesAlloc(a, multi_ls, multi_rels, &.{"pkgB"}, false);
+        try std.testing.expect(fl_b == null);
+        const ls_b = fl_b orelse multi_ls;
+        var match_b = (try semver.selectTagForCommitsScoped(a, ls_b, &.{"^1.0.0"}, &.{"pkgB"}, null, &.{}, false)).?;
+        defer match_b.deinit(a);
+        try std.testing.expectEqualStrings("pkgB-v1.0.0", match_b.tag);
+
+        // Custom tag_prefix (qpk for quickpack) still resolves when extra prefix is in eff_scopes.
+        const fl_qpk = (try filterListingByPublicReleasesAlloc(a, multi_ls, multi_rels, &.{ "quickpack", "qpk" }, false)).?;
+        defer a.free(fl_qpk);
+        var match_qpk = (try semver.selectTagForCommitsScoped(a, fl_qpk, &.{"^0.7.0"}, &.{ "quickpack", "qpk" }, null, &.{}, false)).?;
+        defer match_qpk.deinit(a);
+        try std.testing.expectEqualStrings("qpk-v0.7.0", match_qpk.tag);
+    }
 
     var meta = try parseReleaseMetadataJsonAlloc(a, sample_meta);
     defer meta.deinit(a);
     try std.testing.expectEqualStrings("demo-0.1.0-darwin-arm64.tar.gz", meta.selectArchive("macos", "arm64", false).?.name);
     try std.testing.expectEqualStrings("demo-0.1.0-source.tar.gz", meta.selectArchive("macos", "arm64", true).?.name);
     try std.testing.expectEqualStrings("demo-0.1.0-source.tar.gz", meta.selectArchive("linux", "x86_64", false).?.name);
+    // Locked archive_name remembers --from-source on plain install and rejects contradicting --from-source on prebuilt lock (#1651).
+    try std.testing.expectEqualStrings(
+        "demo-0.1.0-source.tar.gz",
+        (try meta.selectLockedArchive("demo-0.1.0-source.tar.gz", "demo", "macos", "arm64", false)).?.name,
+    );
+    try std.testing.expectError(
+        error.LockFlagConflict,
+        meta.selectLockedArchive("demo-0.1.0-darwin-arm64.tar.gz", "demo", "macos", "arm64", true),
+    );
+    try std.testing.expectEqualStrings(
+        "demo-0.1.0-darwin-arm64.tar.gz",
+        (try meta.selectLockedArchive(null, "demo", "macos", "arm64", false)).?.name,
+    );
 
     // Unset QPK_GITHUB_API_URL must NOT short-circuit when path_override is set (fails closed when curl is absent).
     try std.testing.expectError(
@@ -1332,9 +1452,17 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
             const prefs = try collectReleaseTagPrefixesForPackageAlloc(alloc, rs, &.{"quickpack"});
             for (prefs) |pr| alloc.free(pr);
             alloc.free(prefs);
-            if (try filterListingByPublicReleasesAlloc(alloc, sample_ls, rs)) |fl| alloc.free(fl);
+            if (try filterListingByPublicReleasesAlloc(alloc, sample_ls, rs, &.{"demo"}, false)) |fl| alloc.free(fl);
             var m = try parseReleaseMetadataJsonAlloc(alloc, sample_meta);
-            m.deinit(alloc);
+            defer m.deinit(alloc);
+            _ = try m.selectLockedArchive("demo-0.1.0-source.tar.gz", "demo", "macos", "arm64", false);
+            var empty_sec: manifest.LockSection = .{
+                .key = @constCast("cpu/macos/arm64"),
+                .backend = @constCast("cpu"),
+                .os = @constCast("macos"),
+                .arch = @constCast("arm64"),
+            };
+            try checkSectionArchiveFlags(&empty_sec, true);
             try verifyDownloadedArchive(alloc, dir_fd, "a.tar.gz", hex);
             _ = try fetchPublicReleasesAlloc(alloc, io_arg, "demo/repo", "off", .{ .path_override = "/nonexistent" });
             var rc: ReleaseListingCache = .{};
@@ -1351,7 +1479,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
-            if (resolveVerifiedArchiveDirect(alloc, io_arg, "demo/repo", "demo-v0.1.0", "0123456789abcdef0123456789abcdef01234567", "macos", "arm64", false, "off", .{ .path_override = "/nonexistent" })) |opt| {
+            if (resolveVerifiedArchiveDirect(alloc, io_arg, "demo/repo", "demo-v0.1.0", "0123456789abcdef0123456789abcdef01234567", "macos", "arm64", false, null, "demo", "off", .{ .path_override = "/nonexistent" })) |opt| {
                 if (opt) |s| {
                     var sc = s;
                     sc.deinit(alloc);

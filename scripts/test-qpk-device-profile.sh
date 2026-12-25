@@ -153,6 +153,7 @@ scripts:
   ci: 'qpk install --frozen'
 YAML
 (cd obs-t3 && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" "$qpk" lock >t3-lock.log 2>&1) || { cat obs-t3/t3-lock.log >&2; exit 1; }
+(cd obs-t3 && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" "$qpk" install --frozen >t3-inst.log 2>&1) || { cat obs-t3/t3-inst.log >&2; exit 1; }
 (cd obs-t3 && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" "$qpk" run ci >t3-ci.log 2>&1) || { cat obs-t3/t3-ci.log >&2; exit 1; }
 
 # Parity & validation checks across quickdevice CLI and qpk device profile loader (#620, #503, #532, #415, #826).

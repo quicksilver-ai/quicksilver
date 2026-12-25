@@ -287,6 +287,11 @@ struct AttnSparseBlockBatchBf16Core {
 
         const int NS = p.qs__op_ns;
         const int CH = p.qs__op_ch;
+        // Single-owner chunk/total row extents validated by host `validateSparseBlockBatchMeta` (#1643).
+        const int M_chunk = p.qs__op_m_chunk;
+        const int chunk_row0 = p.qs__op_chunk_row0;
+        const long M_tot_l = long(p.qs__op_m_tot);
+        const long bl_s2 = long(p.qs__op_bl_s2);
 
         const device bfloat* qb = Loader::qb_ptr(b);
         const device bfloat* nkb = Loader::nkb_ptr(b);
@@ -296,11 +301,7 @@ struct AttnSparseBlockBatchBf16Core {
 
         const int RATIO = metab[0];
         const float scale_log2e = as_type<float>(metab[1]) * 1.44269504088896340736f;
-        const int M_chunk = metab[2];
-        const long bl_s2 = long(metab[3]);
         const int n_act = metab[4];
-        const int chunk_row0 = metab[5];
-        const long M_tot_l = long(metab[6]);
         const long q_st1 = M_tot_l * 256l;
         const long q_st2 = 256l;
         const long q_st3 = 1l;
@@ -334,6 +335,12 @@ struct AttnSparseBlockBatchBf16Core {
         const int nk_len = metab[m_off + 8];
         const int tree_mode = metab[m_off + 9];
         const int KB = metab[m_off + 10];
+        if (row_off < 0 || qL < 0 || nk_len < 0 || s_loc < 0 ||
+            row_off + s_loc >= int(M_tot_l) || row_off + nk_len > int(M_tot_l) ||
+            (Loader::kPackedAncInMeta && tree_mode != 0 && s_loc >= 8))
+        {
+            return;
+        }
 
         const device bfloat* hk_ptr = nullptr;
         const device bfloat* hv_ptr = nullptr;
@@ -345,7 +352,7 @@ struct AttnSparseBlockBatchBf16Core {
 
         if (tix == 0) {
             int lo_b = 0;
-            int hi_b = KB;
+            int hi_b = metal::min(metal::max(KB, 0), int(bl_s2));
             while (lo_b < hi_b) {
                 const int mid_b = (lo_b + hi_b) >> 1;
                 if (blkb[bl_off + (long)mid_b] != 0x7fffffff) {
