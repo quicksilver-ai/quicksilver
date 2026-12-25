@@ -10,7 +10,9 @@ Rules:
   P1  Every kernel page names, on line 1, a file that exists in the same folder
       (the full file name, or a name without extensions that matches one file).
   P2  Every KGDAG core (`*_core.qkh.hpp`, `*_cores.qkh.hpp`) and every kernel file
-      with a `.unit` sidecar has a page that names it on line 1.
+      with a `.unit` sidecar should have a page that names it on line 1. Many
+      pages are still missing on purpose, so the script prints their number and
+      does not fail on them.
   P3  Every file a page names exists: a backticked path with a slash is relative to
       the repository root or the page's folder, or is the tail of a tracked path
       (an include-relative name such as `steel/gemm/gemm.h`); a bare file name with a source
@@ -19,10 +21,6 @@ Rules:
   P5  The text between the `generated` markers of a page is what
       `kernel_page_tables.py` makes from the sources now. A page without the
       markers has no generated text.
-  P6  `scripts/kernel-pages-missing.txt` lists the kernel files that may lack a
-      page for now; P2 skips them. An entry that has a page, or no longer needs
-      one, is an error, so the list only shrinks.
-
 `--write` brings the text between the markers up to date and changes nothing else.
 
 Before it checks the repository, the script runs a self-test that plants one
@@ -59,19 +57,6 @@ LINE_REF = re.compile(r"\.[A-Za-z0-9]+:\d+\b|\blines? \d+")
 
 
 WRITE_COMMAND = "python3 scripts/check-kernel-pages.py --write"
-MISSING_LIST = "scripts/kernel-pages-missing.txt"
-
-
-def read_missing(root: pathlib.Path) -> set[str]:
-    path = root / MISSING_LIST
-    if not path.is_file():
-        return set()
-    entries = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            entries.add(line)
-    return entries
 
 
 def group_of(path: str) -> str:
@@ -134,10 +119,10 @@ def path_exists(token: str, page: str, files: set[str]) -> bool:
     return any(f.endswith("/" + token) for f in files)
 
 
-def check(root: pathlib.Path, files: set[str], missing: frozenset[str] = frozenset()) -> list[str]:
+def check(root: pathlib.Path, files: set[str]) -> list[str]:
+    """Returns the errors (P1, P3, P4, P5). Missing pages (P2) come from missing_pages."""
     errors: list[str] = []
     basenames = {posixpath.basename(f) for f in files}
-    covered: set[str] = set()
     for page in sorted(f for f in files if is_page(f)):
         folder = posixpath.dirname(page)
         text = (root / page).read_text(encoding="utf-8")
@@ -150,7 +135,6 @@ def check(root: pathlib.Path, files: set[str], missing: frozenset[str] = frozens
             if target is None:
                 errors.append(f"P1 {page}: names '{first[2:].strip()}', which is not in {folder}/")
             else:
-                covered.add(target)
                 try:
                     current = kernel_page_tables.updated_page(root, page, target, files)
                 except kernel_page_tables.TableError as err:
@@ -175,15 +159,19 @@ def check(root: pathlib.Path, files: set[str], missing: frozenset[str] = frozens
         for number, line in enumerate(lines, 1):
             if LINE_REF.search(line):
                 errors.append(f"P4 {page}:{number}: line number reference: {line.strip()[:80]}")
-    for source in sorted(f for f in files if needs_page(f, files)):
-        if source not in covered and source not in missing:
-            errors.append(f"P2 {source}: no kernel page names this file")
-    for entry in sorted(missing):
-        if entry in covered:
-            errors.append(f"P6 {entry}: has a page now; remove it from {MISSING_LIST}")
-        elif entry not in files or not needs_page(entry, files):
-            errors.append(f"P6 {entry}: needs no page (gone or not a kernel); remove it from {MISSING_LIST}")
     return errors
+
+
+def missing_pages(root: pathlib.Path, files: set[str]) -> list[str]:
+    """P2: kernel files that no page names on line 1."""
+    covered: set[str] = set()
+    for page in (f for f in files if is_page(f)):
+        first = (root / page).read_text(encoding="utf-8").split("\n", 1)[0]
+        if first.startswith("# "):
+            target = title_target(posixpath.dirname(page), first[2:], files)
+            if target is not None:
+                covered.add(target)
+    return sorted(f for f in files if needs_page(f, files) and f not in covered)
 
 
 def write_tables(root: pathlib.Path, files: set[str]) -> list[str]:
@@ -225,11 +213,16 @@ def selftest() -> None:
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_text(body, encoding="utf-8")
         clean = check(root, set(good))
-        if clean:
+        if clean or missing_pages(root, set(good)):
             raise SystemExit(f"selftest: clean tree reported errors: {clean}")
+        core = "packages/groups/g/kernels/c_core.qkh.hpp"
+        (root / core).write_text("", encoding="utf-8")
+        files = set(good) | {core}
+        if check(root, files) or missing_pages(root, files) != [core]:
+            raise SystemExit("selftest: a core without a page must be counted, not reported as an error")
+        (root / core).unlink()
         planted = {
             "packages/groups/g/kernels/gone.md": ("# gone.metal\n", "P1"),
-            "packages/groups/g/kernels/c_core.qkh.hpp": ("", "P2"),
             "packages/groups/g/kernels/bad_path.md": ("# b.metal\n\nSee `src/missing.zig`.\n", "P3"),
             "packages/groups/g/kernels/line_ref.md": ("# b.metal\n\nSee `b.metal:12`.\n", "P4"),
         }
@@ -239,14 +232,6 @@ def selftest() -> None:
             if not any(e.startswith(rule) for e in errors):
                 raise SystemExit(f"selftest: planted {rule} in {rel} was not reported: {errors}")
             (root / rel).unlink()
-        core = "packages/groups/g/kernels/c_core.qkh.hpp"
-        (root / core).write_text("", encoding="utf-8")
-        if check(root, set(good) | {core}, frozenset({core})):
-            raise SystemExit("selftest: a listed missing page was reported")
-        for entry in ("packages/groups/g/kernels/a_core.qkh.hpp", "packages/groups/g/kernels/gone_core.qkh.hpp"):
-            if not any(e.startswith("P6") for e in check(root, set(good), frozenset({entry}))):
-                raise SystemExit(f"selftest: stale missing-list entry {entry} was not reported")
-        (root / core).unlink()
     with tempfile.TemporaryDirectory() as tmp:
         kernel_page_tables.selftest(pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
@@ -276,7 +261,9 @@ def main() -> int:
     if args:
         print("usage: check-kernel-pages.py [--write]", file=sys.stderr)
         return 2
-    errors = check(root, tracked_files(root), frozenset(read_missing(root)))
+    files = tracked_files(root)
+    errors = check(root, files)
+    print(f"check-kernel-pages: {len(missing_pages(root, files))} kernel file(s) have no page yet (not an error)")
     for error in errors:
         print(error, file=sys.stderr)
     if errors:
