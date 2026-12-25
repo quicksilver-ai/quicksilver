@@ -21,12 +21,6 @@ struct Fp8Block128Bf16Loader {
         return bk + 8u;
     }
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        const float v = qs_fmt_fp8_e4m3_to_f32(ctx.qs__op_w_fp8[ctx.col_idx]) * ctx.qs__op_w_scales[ctx.group_idx];
-        return qs_bf16_from_f32_hw(v);
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     struct State {
         int row;

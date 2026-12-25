@@ -22,12 +22,6 @@ struct Fp8E4m3WeightLoader {
         return bk + 8u;
     }
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        const float v = qs_fmt_fp8_e4m3_to_f32(ctx.qs__op_w_fp8[ctx.k_idx]) * ctx.qs__op_w_scales[ctx.col_idx];
-        return qs_bf16_from_f32_hw(v);
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     struct State {
         int row;
@@ -124,14 +118,6 @@ struct GgufQ40WeightLoader {
 
     static constexpr qs_u32 tgp_stride(qs_u32 bk) {
         return bk + 8u;
-    }
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 blk = ctx.k_idx >> 5u;
-        const qs_u32 elem = ctx.k_idx & 31u;
-        const float v = qs_gguf_q4_0_decode_elem(ctx.qs__op_w_blocks + (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_GGUF_Q4_0, elem);
-        return qs_bf16_from_f32_hw(v);
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -239,14 +225,6 @@ struct GgufQ80WeightLoader {
 
     static constexpr qs_u32 tgp_stride(qs_u32 bk) {
         return bk + 8u;
-    }
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 blk = ctx.k_idx >> 5u;
-        const qs_u32 elem = ctx.k_idx & 31u;
-        const float v = qs_gguf_q8_0_decode_elem(ctx.qs__op_w_blocks + (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_GGUF_Q8_0, elem);
-        return qs_bf16_from_f32_hw(v);
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -381,14 +359,6 @@ struct Mxfp4WeightLoader {
         return bk + 8u;
     }
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 blk = ctx.k_idx >> 5u;
-        const qs_u32 elem = ctx.k_idx & 31u;
-        const float v = qs_fmt_mxfp4_elem_to_f32(ctx.qs__op_w_blocks + (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_MXFP4, elem);
-        return qs_bf16_from_f32_hw(v);
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     struct State {
         int row;
@@ -480,16 +450,6 @@ struct Mxfp4SplitWeightLoader {
 
     static constexpr qs_u32 tgp_stride(qs_u32 bk) {
         return bk + 8u;
-    }
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 blk = ctx.k_idx >> 5u;
-        const qs_u32 elem = ctx.k_idx & 31u;
-        const qs_u8 packed = ctx.qs__op_w_nibbles[(qs_u64)blk * 16u + (qs_u64)(elem >> 1u)];
-        const qs_u8 nib = ((elem & 1u) == 0u) ? (qs_u8)(packed & 0x0Fu) : (qs_u8)((packed >> 4u) & 0x0Fu);
-        const float v = qs_fmt_mxfp4_scale_nib_f32(nib, ctx.qs__op_w_scales[blk]);
-        return qs_bf16_from_f32_hw(v);
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400

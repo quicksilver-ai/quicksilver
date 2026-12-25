@@ -16,11 +16,6 @@ struct NaxBf16ActLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_x_in[ctx.col_idx];
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE
@@ -52,11 +47,6 @@ struct Bf16DenseWeightLoader {
 
     static constexpr qs_u32 tgp_stride(qs_u32 bk) {
         return bk;
-    }
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_w_in[ctx.col_idx];
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -93,13 +83,6 @@ struct Bf16DenseWeightLoader {
 /// Cooperative-tensor BF16 tile store epilogue (`.store` slot, `f32 -> bf16`).
 /// Uses cooperative `dT.store` on full interior tiles and predicated element stores on partial edges.
 struct NaxBf16StoreBf16 {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_bf16_from_f32_hw(v);
-        ctx.qs__op_y_out[ctx.col_idx] = out;
-        return out;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, bool ALIGN_M, bool ALIGN_N, typename Op, typename TA, typename TB, typename CT, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_coop_tile(

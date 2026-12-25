@@ -13,13 +13,6 @@ namespace qs_hooks {
 
 /// Plain BF16 cooperative-tensor tile store (`LIN-02` / `LIN-03` / `LIN-04` WROW=0, SPLIT=1).
 struct NaxStoreBf16 {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_bf16_from_f32_hw(v);
-        ctx.qs__op_y_out[ctx.col_idx] = out;
-        return out;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 CAP, typename Op, typename A0, typename B0, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_tile(
@@ -141,13 +134,6 @@ struct NaxStoreBf16 {
 
 /// Row-scaled BF16 cooperative-tensor tile store (`LIN-04` WROW=1, SPLIT=1: `y = bf16(acc * w_s[n])`).
 struct NaxRowScaleStoreBf16 {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_bf16_from_f32_hw(v * ctx.qs__op_w_s[ctx.col_idx]);
-        ctx.qs__op_y_out[ctx.col_idx] = out;
-        return out;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 CAP, typename Op, typename A0, typename B0, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_tile(
@@ -208,12 +194,6 @@ struct NaxRowScaleStoreBf16 {
 
 /// X7 Split-K Stage 1 f32 partials tile store (`y_part [SPLIT * M, N]` f32).
 struct NaxStoreSplitKPartials {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
-        ctx.qs__op_y_part[ctx.col_idx] = v;
-        return v;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 CAP, typename Op, typename A0, typename B0, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_tile(
@@ -287,23 +267,11 @@ struct SplitKReduceLoader {
 
 /// `MOE-11` paired epilogue node 1 (`out = f32`, owns `act_s: f32` + `floor_s: f32`).
 struct NaxSwigluFwhtScale {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
-        ctx.qs__op_act_s[ctx.row_idx] = ctx.qs__op_floor_s;
-        return v;
-    }
 };
 
 /// `MOE-11` paired epilogue node 2 (`out = i8`, owns `act_q: i8`).
 /// Chained after `NaxSwigluFwhtScale` so every node's writable buffer strictly matches its `out` dtype.
 struct NaxSwigluFwhtQuantStore {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_i8 q = qs_round_rne_clamp_i8(v);
-        ctx.qs__op_act_q[ctx.col_idx] = q;
-        return q;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 NSG, qs_u32 CAP, typename C0, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void store_paired_tile(
@@ -399,13 +367,6 @@ struct NaxSwigluFwhtQuantStore {
 
 /// Residual-add BF16 cooperative-tensor tile store (`y_out[r, c] = bf16(acc + float(residual[r, c]))`).
 struct NaxResidualAddStoreBf16 {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_bf16_from_f32_hw(v + qs_bf16_to_f32(ctx.qs__op_residual[ctx.col_idx]));
-        ctx.qs__op_y_out[ctx.col_idx] = out;
-        return out;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 CAP, typename Op, typename A0, typename B0, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_tile(
@@ -537,13 +498,6 @@ struct NaxResidualAddStoreBf16 {
 
 /// Bias-add BF16 cooperative-tensor tile store (`y_out[r, c] = bf16(acc + float(bias[c]))`).
 struct NaxBiasAddStoreBf16 {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_bf16_from_f32_hw(v + qs_bf16_to_f32(ctx.qs__op_bias[ctx.col_idx]));
-        ctx.qs__op_y_out[ctx.col_idx] = out;
-        return out;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 CAP, typename Op, typename A0, typename B0, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_tile(

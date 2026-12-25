@@ -24,11 +24,6 @@ struct GgufQ80Int8TgpWeightLoader {
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 32u;
     QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 32u;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_w_packed[ctx.col_idx + ctx.k_idx];
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BN, qs_u32 BK, qs_u32 BK_PAD, qs_u32 NT, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void stage_tgp(

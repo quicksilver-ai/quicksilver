@@ -162,15 +162,6 @@ struct Mxfp4Int8TgpWeightLoader {
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 32u;
     QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 32u;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 blk = ctx.k_idx >> 5u;
-        const qs_u32 elem = ctx.k_idx & 31u;
-        const qs_u8 packed = ctx.qs__op_w_packed[ctx.col_idx + blk * QS_BLOCK_BYTES_MXFP4 + (elem >> 1u)];
-        const qs_u32 nib = ((elem & 1u) != 0u) ? ((qs_u32)packed >> 4u) : ((qs_u32)packed & 0xFu);
-        return qs_mxfp4_e2m1_x2_i8[nib];
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BN, qs_u32 BK, qs_u32 BK_PAD, qs_u32 NT, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void stage_tgp(
@@ -252,11 +243,6 @@ struct Mxfp4Int8TgpWeightLoader {
 struct Mxfp4Int8InlineScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool uses_smem = true;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
-        return qs_fma(c_val, ctx.qs__op_x_scale[ctx.row_idx], 0.0f);
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
@@ -389,11 +375,6 @@ struct Mxfp4GemvScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool uses_smem = false;
 
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT)) {
-        return c_val;
-    }
-
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE float fold_gemv(float acc, float d, float w_s) {
         return metal::fma(d * 0.25f, w_s, acc);
@@ -411,15 +392,6 @@ struct Mxfp4SplitInt8TgpWeightLoader {
     QS_STATIC_CONSTEXPR bool has_inline_w_scales = true;
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 32u;
     QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 32u;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 blk = ctx.k_idx >> 5u;
-        const qs_u32 elem = ctx.k_idx & 31u;
-        const qs_u8 packed = ctx.qs__op_w_nibbles[ctx.col_idx + blk * 16u + (elem >> 1u)];
-        const qs_u32 nib = ((elem & 1u) != 0u) ? ((qs_u32)packed >> 4u) : ((qs_u32)packed & 0xFu);
-        return qs_mxfp4_e2m1_x2_i8[nib];
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BN, qs_u32 BK, qs_u32 BK_PAD, qs_u32 NT, typename Bindings, typename Params>
@@ -496,11 +468,6 @@ struct Mxfp4SplitInt8TgpWeightLoader {
 struct Mxfp4SplitInt8InlineScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool uses_smem = true;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
-        return qs_fma(c_val, ctx.qs__op_x_scale[ctx.row_idx], 0.0f);
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
@@ -632,11 +599,6 @@ struct Mxfp4SplitInt8InlineScaleFold {
 struct Mxfp4SplitGemvScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
     QS_STATIC_CONSTEXPR bool uses_smem = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT)) {
-        return c_val;
-    }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     static QS_DEVICE QS_FORCEINLINE float fold_gemv(float acc, float d, float w_s) {
