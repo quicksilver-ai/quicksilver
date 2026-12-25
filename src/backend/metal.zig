@@ -1555,10 +1555,11 @@ test "metal.compileMslWith: forwards declared unit lang_ver (or latched device v
     try std.testing.expectEqual(math_mode_mod.MACRO_REQUIRE_PRECISE | math_mode_mod.MACRO_FP_CONTRACT_ON, Spy.captured_macro_mask);
 
     // Cataloged Metal 4.0 unit pins to declared 0x00040000 even when device reports 4.1.
+    const ops_kernels = metal_units.ops_kernels;
     _ = try compileMslWith(
         Spy.compile,
         @ptrCast(&dummy_dev),
-        metal_units.getFusion("qs_fus__nax_bf16_gemm_nt_nax").source,
+        metal_units.getDeclared(&ops_kernels.NAX_OPS, "qs_fus__nax_bf16_gemm_nt_nax").source,
         "qs_fus__nax_bf16_gemm_nt_nax",
         .fast,
         &.{},

@@ -784,6 +784,9 @@ pub fn readFdAlloc(allocator: Allocator, fd: Fd, max_bytes: usize) Error![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
+/// The most bytes that one read or write call may ask for: macOS refuses more with `EINVAL` (#1669).
+const MAX_IO_BYTES: usize = std.math.maxInt(i32);
+
 /// Reads exactly `dst.len` bytes from `fd` starting at `offset` via POSIX `pread`, without
 /// modifying the file descriptor's seek offset (safe to call concurrently from multiple threads
 /// on the same `fd`). Retries `EINTR` and loops on short reads; returns `Error.Io` on EOF before
@@ -794,7 +797,7 @@ pub fn preadExact(fd: Fd, offset: u64, dst: []u8) Error!void {
         const cur_off = std.math.add(u64, offset, @as(u64, @intCast(done))) catch return Error.Io;
         const off_i64 = std.math.cast(i64, cur_off) orelse return Error.Io;
         const remaining = dst.len - done;
-        const want: usize = @min(remaining, std.math.maxInt(i32));
+        const want = @min(remaining, MAX_IO_BYTES);
         const rc = std.c.pread(fd, dst.ptr + done, want, off_i64);
         if (rc < 0) {
             if (std.posix.errno(rc) == .INTR) continue;
@@ -1153,7 +1156,7 @@ pub fn syncFd(fd: Fd) Error!SyncMethod {
 fn writeAllFd(fd: Fd, bytes: []const u8) Error!void {
     var written: usize = 0;
     while (written < bytes.len) {
-        const n = std.c.write(fd, bytes.ptr + written, bytes.len - written);
+        const n = std.c.write(fd, bytes.ptr + written, @min(bytes.len - written, MAX_IO_BYTES));
         if (n < 0) {
             if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return mapErrno(std.posix.errno(n));
@@ -2075,18 +2078,7 @@ fn copyFileHandleStream(src_fd: Fd, dst_fd: Fd) Error!void {
             if (e == .INTR) continue;
             return mapErrno(e);
         }
-        const n: usize = @intCast(n_rc);
-        var off: usize = 0;
-        while (off < n) {
-            const w_rc = std.c.write(dst_fd, buf[off..n].ptr, n - off);
-            if (w_rc < 0) {
-                const e = std.posix.errno(w_rc);
-                if (e == .INTR) continue;
-                return mapErrno(e);
-            }
-            if (w_rc == 0) return Error.Io;
-            off += @intCast(w_rc);
-        }
+        try writeAllFd(dst_fd, buf[0..@intCast(n_rc)]);
     }
 }
 

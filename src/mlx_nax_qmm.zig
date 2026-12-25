@@ -28,6 +28,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const mlx_nax_qmm_kernels = metal_units.mlx_nax_qmm_kernels;
 const kg_nax = @import("quickgroup_nax");
 
 pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_qmm).source;
@@ -495,7 +496,7 @@ pub fn getPsoWithCallerForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:
 /// for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn naxOpsBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!KernelBundle {
     _ = order;
-    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
+    const u = metal_units.findDeclared(&mlx_nax_qmm_kernels.USED_KERNELS, fn_name_z) orelse return Error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,

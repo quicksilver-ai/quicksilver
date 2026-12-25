@@ -475,16 +475,14 @@ pub const graph_nax_q4_g64_mlx_qmv_nax_m8_bf16: tree.Graph = makeNaxOpsMatmulGra
     &node_nax_ops_affine_q4_g64_weight_loader,
 );
 
-pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
-    .{ .graph = graph_nax_bf16_gemm_nt_nax, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_bf16_gemm_nn_nax, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_q4_g64_gemm_nax_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_q4_g64_gemm_nax_smallm_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_q4_g64_mlx_qmv_nax_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_q4_g64_mlx_qmv_nax_m8_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+const MODES_MLX_SAFE_AND_MLX_STOCK = [_]c.MathMode{ .mlx_safe, .mlx_stock };
+const GROUP_DEFAULTS: fusion.gen_table.GroupDefaults = .{
+    .group = .nax_bf16,
+    .modes = &MODES_MLX_SAFE_AND_MLX_STOCK,
 };
 
-pub const PHASE1_AOT_MATRIX = DEVICE_SMOKE_GRAPHS;
+pub const DEVICE_SMOKE_GRAPHS = fusion.gen_table.collectDeviceGraphs(@This(), GROUP_DEFAULTS);
+pub const PHASE1_AOT_MATRIX = fusion.gen_table.collectAotMatrix(@This(), GROUP_DEFAULTS);
 
 pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
     return fus_graphs.graphGroupIn(&DEVICE_SMOKE_GRAPHS, root_id);
