@@ -493,9 +493,9 @@ pub fn getPsoWithCallerForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:
 
 /// Site 6 (#520 MM-2b): compiles KGDAG-generated `nax_ops` QMV units in their primary mode (`.mlx_safe`)
 /// for native callers and `.mlx_stock` for `mlx_abi`.
-pub fn naxOpsBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+pub fn naxOpsBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!KernelBundle {
     _ = order;
-    const u = metal_units.findFusion(fn_name_z) orelse unreachable;
+    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
@@ -504,7 +504,7 @@ pub fn naxOpsBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCalle
 }
 
 fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, naxOpsBundle(fn_name_z, order, caller));
+    return cache.getOrCompileBundle(dev, try naxOpsBundle(fn_name_z, order, caller));
 }
 
 pub fn getNaxOpsPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {

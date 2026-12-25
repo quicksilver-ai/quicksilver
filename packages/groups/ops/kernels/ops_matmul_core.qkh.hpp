@@ -244,16 +244,6 @@ namespace qs_cores {
 
 #if defined(__METAL_VERSION__)
 
-template <typename StoreT>
-struct qs_ops_matmul_unwrap_store {
-    typedef StoreT type;
-};
-
-template <typename Pro, typename Mid, typename Epi>
-struct qs_ops_matmul_unwrap_store<::QsChain<Pro, Mid, Epi>> {
-    typedef Epi type;
-};
-
 // ---------------------------------------------------------------------------
 // 1. Base 8-lane butterfly GEMV core (`BM=1, BN=8, TG=64`):
 //    Specializes cleanly on (WeightLoader::kBits, WeightLoader::kIsNt) for:
@@ -1298,7 +1288,7 @@ struct OpsGemvBaseCore {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
-        typedef typename qs_ops_matmul_unwrap_store<typename Binding::store_t>::type Store;
+        typedef typename Binding::store_t Store;
         OpsGemvBaseImpl<WeightLoader::kBits, WeightLoader::kIsNt>::template run<ActLoader, WeightLoader, Store>(
             b, p, uint2(QS_BLOCK_IDX_X(), QS_BLOCK_IDX_Y()), QS_HW_WARP_ID(), QS_HW_LANE_ID()
         );
@@ -1320,7 +1310,7 @@ struct OpsGemvBm8SplitCore {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
-        typedef typename qs_ops_matmul_unwrap_store<typename Binding::store_t>::type Store;
+        typedef typename Binding::store_t Store;
         OpsGemvBm8SplitImpl<WeightLoader::kIsNt>::template run<ActLoader, WeightLoader, Store>(
             b, p, uint2(QS_BLOCK_IDX_X(), QS_BLOCK_IDX_Y()), QS_HW_WARP_ID(), QS_HW_LANE_ID()
         );
@@ -1342,7 +1332,7 @@ struct OpsGemvSmallNtCore {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
-        typedef typename qs_ops_matmul_unwrap_store<typename Binding::store_t>::type Store;
+        typedef typename Binding::store_t Store;
         OpsGemvSmallNImpl<true>::template run<ActLoader, WeightLoader, Store>(
             b, p, uint2(QS_BLOCK_IDX_X(), QS_BLOCK_IDX_Y()), QS_THREAD_IDX_FLAT(), QS_HW_WARP_ID(), QS_HW_LANE_ID()
         );
@@ -1365,7 +1355,7 @@ struct OpsGemvSmallNnCore {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
-        typedef typename qs_ops_matmul_unwrap_store<typename Binding::store_t>::type Store;
+        typedef typename Binding::store_t Store;
         OpsGemvSmallNImpl<false>::template run<ActLoader, WeightLoader, Store>(
             b, p, smem, uint2(QS_BLOCK_IDX_X(), QS_BLOCK_IDX_Y()), QS_THREAD_IDX_FLAT(), QS_HW_WARP_ID(), QS_HW_LANE_ID()
         );
@@ -1389,7 +1379,7 @@ struct OpsBf16GemvN1Core {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
-        typedef typename qs_ops_matmul_unwrap_store<typename Binding::store_t>::type Store;
+        typedef typename Binding::store_t Store;
 
         const uint m = QS_BLOCK_IDX_X();
         const uint tid = QS_THREAD_IDX_FLAT();
@@ -1452,7 +1442,7 @@ struct OpsQuantGemvBm4Core {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
-        typedef typename qs_ops_matmul_unwrap_store<typename Binding::store_t>::type Store;
+        typedef typename Binding::store_t Store;
         OpsQuantGemvBm4Impl<WeightLoader::kBits>::template run<ActLoader, WeightLoader, Store>(
             b, p, uint2(QS_BLOCK_IDX_X(), QS_BLOCK_IDX_Y()), QS_HW_WARP_ID(), QS_HW_LANE_ID()
         );
@@ -1474,7 +1464,7 @@ struct OpsQuantGemvBm8Core {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
-        typedef typename qs_ops_matmul_unwrap_store<typename Binding::store_t>::type Store;
+        typedef typename Binding::store_t Store;
         OpsQuantGemvBm8Impl<WeightLoader::kBits>::template run<ActLoader, WeightLoader, Store>(
             b, p, uint2(QS_BLOCK_IDX_X(), QS_BLOCK_IDX_Y()), QS_HW_WARP_ID(), QS_HW_LANE_ID()
         );
@@ -1497,7 +1487,7 @@ struct OpsBf16TiledNnMatmulCore {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
-        typedef typename qs_ops_matmul_unwrap_store<typename Binding::store_t>::type Store;
+        typedef typename Binding::store_t Store;
 
         const uint M = p.qs__op_m_dim;
         const uint N = p.qs__op_n_dim;

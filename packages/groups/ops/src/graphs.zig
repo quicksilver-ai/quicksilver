@@ -382,6 +382,7 @@ fn makeOpsGemvGraph(
                 ROOT_OPERAND_CONSTRAINTS,
                 smem_bytes,
                 .metal3_2,
+                tree.GemvConsumedSlots.direct_matmul,
                 cpu_ref,
                 METAL_ONLY_BACKEND,
                 .{

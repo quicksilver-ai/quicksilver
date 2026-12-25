@@ -142,9 +142,9 @@ pub const OpsMatmulParams = extern struct {
 
 /// Site 1 (#520 MM-2b): compiles KGDAG-generated `ops_matmul` units in their primary mode (`.precise`)
 /// for native callers and `.mlx_stock` for `mlx_abi`.
-pub fn groupOpsMatmulFastBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+pub fn groupOpsMatmulFastBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!KernelBundle {
     _ = order;
-    const u = metal_units.findFusion(fn_name_z) orelse unreachable;
+    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
@@ -153,7 +153,7 @@ pub fn groupOpsMatmulFastBundle(fn_name_z: [:0]const u8, order: MathOrder, calle
 }
 
 fn getGroupOpsMatmulFastPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, groupOpsMatmulFastBundle(fn_name_z, order, caller));
+    return cache.getOrCompileBundle(dev, try groupOpsMatmulFastBundle(fn_name_z, order, caller));
 }
 
 pub fn getGroupOpsMatmulFastPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
@@ -181,9 +181,9 @@ fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
 
 /// Site 2 (#520 MM-2b): compiles KGDAG-generated `nax_ops` units in their primary mode (`.mlx_safe`)
 /// for native callers and `.mlx_stock` for `mlx_abi`.
-pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!KernelBundle {
     _ = order;
-    const u = metal_units.findFusion(fn_name_z) orelse unreachable;
+    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
@@ -192,7 +192,7 @@ pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller
 }
 
 fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, naxOpBundle(fn_name_z, order, caller));
+    return cache.getOrCompileBundle(dev, try naxOpBundle(fn_name_z, order, caller));
 }
 
 pub fn getNaxOpPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {

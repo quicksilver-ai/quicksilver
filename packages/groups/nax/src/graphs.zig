@@ -311,7 +311,7 @@ fn makeNaxOpsMatmulGraph(
 ) tree.Graph {
     return .{
         .single = .{
-            .matmul = tree.MatmulCore.init(
+            .matmul = tree.MatmulCore.initWithConsumed(
                 id,
                 .{
                     .role = .core_matmul,
@@ -333,6 +333,7 @@ fn makeNaxOpsMatmulGraph(
                 ROOT_OPERAND_CONSTRAINTS,
                 tile_config,
                 null,
+                tree.GemvConsumedSlots.direct_matmul,
                 cpu_ref,
                 METAL_ONLY_BACKEND,
                 .{

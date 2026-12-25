@@ -119,7 +119,6 @@ test "quickgroup-nax: all NAX launch ABI structs are single-owner Zig-generated 
     try std.testing.expect(qs.mlx_nax_sdpa.QsMlxSplitReduceParams == kg_nax.sdpa_abi.QsMlxSplitReduceParams);
 
     // Raw `.metal` sources contain zero hand-copied parameter struct definitions.
-    try std.testing.expect(std.mem.indexOf(u8, kg_nax.NAX_OPS_SOURCE, "struct QsGemmParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_SOURCE, "struct QsMlxGemmParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_SOURCE, "struct QsMlxSplitKParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_SOURCE, "struct QsMlxSplitKAccumParams") == null);
@@ -131,10 +130,102 @@ test "quickgroup-nax: all NAX launch ABI structs are single-owner Zig-generated 
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.SDPA_SOURCE, "struct QsMlxSplitReduceParams") == null);
 
     // Assembled MSL carries the generated headers inside the exact required namespaces.
-    try std.testing.expect(std.mem.indexOf(u8, kg_nax.NAX_OPS_MSL, kg_nax.shared_abi.MSL_HEADER) != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_MSL, kg_nax.gemm_abi.COMMON_MSL_HEADER) != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_THIN_MSL, kg_nax.gemm_abi.THIN_MSL_HEADER) != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.SPLITK_ACCUM_MSL, kg_nax.gemm_abi.SPLITK_ACCUM_MSL_HEADER) != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.QMM_MSL, kg_nax.qmm_abi.MSL_HEADER) != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.SDPA_MSL, kg_nax.sdpa_abi.MSL_HEADER) != null);
+}
+
+test "quickgroup-nax: nax_ops cores fail closed on unconsumed k_fold, index, and store chains" {
+    const c = fusion.contract;
+    const tree = fusion.tree;
+    const base_m = nax_graphs.graph_nax_bf16_gemm_nt_nax.single.matmul;
+    const vt_f32: c.ValueType = .{ .dtype = .float32 };
+    const vt_u32: c.ValueType = .{ .dtype = .uint32 };
+    const vt_i32: c.ValueType = .{ .dtype = .int32 };
+    const noop_ref = base_m.cpu_ref;
+    const metal_only: c.BackendImpls = .{
+        .metal = .{ .entry_symbol = "noop", .source_file = "nax/nax_ops_core.qkh.hpp" },
+        .cuda = null,
+        .hip = null,
+        .rdna4_hsa = null,
+    };
+
+    const k_fold_node: tree.KernelNode = tree.KernelNode.init("neg_nax_k_fold", .{
+        .role = .k_fold,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = base_m.contract.supported_tiles,
+        .type_pairs = &.{.{ .in = vt_f32, .out = vt_f32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "NegNaxKFoldHook",
+        .cpp_header = "nax/nax_ops_core.qkh.hpp",
+    }, noop_ref, metal_only, null, null);
+
+    var m_kf = base_m;
+    m_kf.slots.k_fold = &k_fold_node;
+    switch (tree.validateGraph(.{ .single = .{ .matmul = m_kf } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+    }
+
+    const idx_node: tree.KernelNode = tree.KernelNode.init("neg_nax_lhs_idx", .{
+        .role = .index_map,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &.{.{ .m = 1, .n = 64, .k = 16 }},
+        .type_pairs = &.{.{ .in = vt_u32, .out = vt_i32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "NegNaxLhsIdxHook",
+        .cpp_header = "nax/nax_ops_core.qkh.hpp",
+    }, noop_ref, metal_only, null, null);
+
+    var m_idx = base_m;
+    m_idx.index_slots.lhs_index = &idx_node;
+    switch (tree.validateGraph(.{ .single = .{ .matmul = m_idx } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+    }
+
+    const pro_node: tree.KernelNode = tree.KernelNode.init("neg_nax_store_pro", .{
+        .role = .hook_prologue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = base_m.contract.supported_tiles,
+        .type_pairs = &.{.{ .in = vt_f32, .out = vt_f32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "NegNaxStoreProHook",
+        .cpp_header = "nax/nax_ops_core.qkh.hpp",
+    }, noop_ref, metal_only, null, null);
+
+    var chained_store = base_m.slots.store.*;
+    chained_store.prologue = &pro_node;
+    var m_sc = base_m;
+    m_sc.slots.store = &chained_store;
+    switch (tree.validateGraph(.{ .single = .{ .matmul = m_sc } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+    }
 }

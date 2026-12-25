@@ -9133,13 +9133,16 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         n += 1;
     }
     // MM-2b Site 1 (`ops_matmul`, KGDAG-generated): primaryMode (`.precise`) under both native orders.
+    try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.groupOpsMatmulFastBundle("qs_nonexistent_fusion", .fast_lossless, .native));
+    try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.naxOpBundle("qs_nonexistent_fusion", .fast_lossless, .native));
+    try std.testing.expectError(qs.Error.FunctionNotFound, qs.mlx_nax_qmm.naxOpsBundle("qs_nonexistent_fusion", .fast_lossless, .native));
     sites[n] = .{
         .name = "ops.getGroupOpsMatmulFastPso",
         .bundles = .{
-            qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .fast_lossless, .native),
-            qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .mlx, .native),
-            qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .fast_lossless, .mlx_abi),
-            qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .mlx, .mlx_abi),
+            try qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .fast_lossless, .native),
+            try qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .mlx, .native),
+            try qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .fast_lossless, .mlx_abi),
+            try qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .mlx, .mlx_abi),
         },
         .native_fast = mu.getFusion("qs_fus__ops_bf16_gemm_nt").modes[0],
         .native_mlx = mu.getFusion("qs_fus__ops_bf16_gemm_nt").modes[0],
@@ -9149,10 +9152,10 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
     sites[n] = .{
         .name = "ops.getNaxOpPso",
         .bundles = .{
-            qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .native),
-            qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .mlx, .native),
-            qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .mlx_abi),
-            qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .mlx, .mlx_abi),
+            try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .native),
+            try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .mlx, .native),
+            try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .mlx_abi),
+            try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .mlx, .mlx_abi),
         },
         .native_fast = mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax").modes[0],
         .native_mlx = mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax").modes[0],
@@ -9161,10 +9164,10 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
     sites[n] = .{
         .name = "mlx_nax_qmm.getNaxOpsPso",
         .bundles = .{
-            qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .fast_lossless, .native),
-            qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .mlx, .native),
-            qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .fast_lossless, .mlx_abi),
-            qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .mlx, .mlx_abi),
+            try qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .fast_lossless, .native),
+            try qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .mlx, .native),
+            try qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .fast_lossless, .mlx_abi),
+            try qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .mlx, .mlx_abi),
         },
         .native_fast = mu.getFusion("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16").modes[0],
         .native_mlx = mu.getFusion("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16").modes[0],

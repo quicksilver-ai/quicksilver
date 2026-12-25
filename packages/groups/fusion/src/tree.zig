@@ -157,12 +157,56 @@ pub const DEFAULT_INDEX_SLOT_CONTRACT: c.SlotContract = .{
     .supports_load_before_prologue = false,
 };
 
+/// Explicit slot-consumption mask declared by a `GemvCore` or `MatmulCore` (zero defaults).
+/// `validateGraph` refuses any populated slot whose bit is `false`, preventing cores from
+/// silently ignoring attached hooks or store prologue/epilogue chains.
+pub const GemvConsumedSlots = struct {
+    act_prepass: bool,
+    act: bool,
+    k_fold: bool,
+    store_chain: bool,
+    lhs_index: bool,
+    rhs_index: bool,
+
+    pub const standard: GemvConsumedSlots = .{
+        .act_prepass = true,
+        .act = true,
+        .k_fold = true,
+        .store_chain = true,
+        .lhs_index = false,
+        .rhs_index = false,
+    };
+
+    pub const direct_matmul: GemvConsumedSlots = .{
+        .act_prepass = false,
+        .act = true,
+        .k_fold = false,
+        .store_chain = false,
+        .lhs_index = false,
+        .rhs_index = false,
+    };
+};
+
+/// Explicit slot-consumption mask declared by a `MapCore` (zero defaults).
+pub const MapConsumedSlots = struct {
+    store_chain: bool,
+    src_index: bool,
+    dst_index: bool,
+
+    pub const standard: MapConsumedSlots = .{
+        .store_chain = true,
+        .src_index = false,
+        .dst_index = false,
+    };
+};
+
 pub const GemvCore = struct {
     id: []const u8,
     contract: c.NodeContract,
     operand_constraints: c.OperandConstraints,
     smem_bytes: u32,
     metal_std: c.MetalStd,
+    consumed_slots: GemvConsumedSlots = GemvConsumedSlots.standard,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
     index_slots: GemvIndexSlots,
@@ -185,6 +229,7 @@ pub const GemvCore = struct {
             .operand_constraints = operand_constraints,
             .smem_bytes = 0,
             .metal_std = .metal3_2,
+            .consumed_slots = GemvConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .index_slots = GemvIndexSlots.none,
@@ -200,6 +245,7 @@ pub const GemvCore = struct {
         operand_constraints: c.OperandConstraints,
         smem_bytes: u32,
         metal_std: c.MetalStd,
+        consumed_slots: GemvConsumedSlots,
         cpu_ref: CpuRefFn,
         impls: c.BackendImpls,
         gemv_slots: GemvSlots,
@@ -211,6 +257,7 @@ pub const GemvCore = struct {
             .operand_constraints = operand_constraints,
             .smem_bytes = smem_bytes,
             .metal_std = metal_std,
+            .consumed_slots = consumed_slots,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .index_slots = GemvIndexSlots.none,
@@ -225,6 +272,7 @@ pub const GemvCore = struct {
         contract: c.NodeContract,
         operand_constraints: c.OperandConstraints,
         metal_std: c.MetalStd,
+        consumed_slots: GemvConsumedSlots,
         cpu_ref: CpuRefFn,
         impls: c.BackendImpls,
         index_slots: GemvIndexSlots,
@@ -238,6 +286,7 @@ pub const GemvCore = struct {
             .operand_constraints = operand_constraints,
             .smem_bytes = 0,
             .metal_std = metal_std,
+            .consumed_slots = consumed_slots,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .index_slots = index_slots,
@@ -288,6 +337,7 @@ pub const MapCore = struct {
     smem_decls: []const c.SmemArrayDecl,
     metal_attrs: c.MetalAttrProfile,
     metal_std: c.MetalStd,
+    consumed_slots: MapConsumedSlots = MapConsumedSlots.standard,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
     index_slots: MapIndexSlots,
@@ -312,6 +362,7 @@ pub const MapCore = struct {
             .smem_decls = &.{},
             .metal_attrs = .full,
             .metal_std = .metal3_2,
+            .consumed_slots = MapConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .index_slots = MapIndexSlots.none,
@@ -339,6 +390,7 @@ pub const MapCore = struct {
             .smem_decls = &.{},
             .metal_attrs = .minimal,
             .metal_std = .metal3_2,
+            .consumed_slots = MapConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .index_slots = MapIndexSlots.none,
@@ -367,6 +419,7 @@ pub const MapCore = struct {
             .smem_decls = smem_decls,
             .metal_attrs = metal_attrs,
             .metal_std = .metal3_2,
+            .consumed_slots = MapConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .index_slots = MapIndexSlots.none,
@@ -413,6 +466,7 @@ pub const MapCore = struct {
         smem_decls: []const c.SmemArrayDecl,
         metal_attrs: c.MetalAttrProfile,
         metal_std: c.MetalStd,
+        consumed_slots: MapConsumedSlots,
         cpu_ref: CpuRefFn,
         impls: c.BackendImpls,
         index_slots: MapIndexSlots,
@@ -428,6 +482,7 @@ pub const MapCore = struct {
             .smem_decls = smem_decls,
             .metal_attrs = metal_attrs,
             .metal_std = metal_std,
+            .consumed_slots = consumed_slots,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .index_slots = index_slots,
@@ -469,6 +524,7 @@ pub const MatmulCore = struct {
     /// (e.g. W8A16 consuming `int8` weights with `bfloat16` activations). When `null`,
     /// `.weight` must output `core_tp.out` or `core_tp.in`.
     weight_value_type: ?c.ValueType,
+    consumed_slots: GemvConsumedSlots = GemvConsumedSlots.standard,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
     index_slots: GemvIndexSlots,
@@ -493,6 +549,35 @@ pub const MatmulCore = struct {
             .operand_constraints = operand_constraints,
             .tile_config = tile_config,
             .weight_value_type = weight_value_type,
+            .consumed_slots = GemvConsumedSlots.standard,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .index_slots = GemvIndexSlots.none,
+            .index_slot_contracts = GemvIndexSlotContracts.default_contracts,
+            .slots = matmul_slots,
+            .slot_contracts = matmul_slot_contracts,
+        };
+    }
+
+    pub fn initWithConsumed(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        tile_config: c.MatmulTileConfig,
+        weight_value_type: ?c.ValueType,
+        consumed_slots: GemvConsumedSlots,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        matmul_slots: GemvSlots,
+        matmul_slot_contracts: GemvSlotContracts,
+    ) MatmulCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .tile_config = tile_config,
+            .weight_value_type = weight_value_type,
+            .consumed_slots = consumed_slots,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .index_slots = GemvIndexSlots.none,
@@ -508,6 +593,7 @@ pub const MatmulCore = struct {
         operand_constraints: c.OperandConstraints,
         tile_config: c.MatmulTileConfig,
         weight_value_type: ?c.ValueType,
+        consumed_slots: GemvConsumedSlots,
         cpu_ref: CpuRefFn,
         impls: c.BackendImpls,
         index_slots: GemvIndexSlots,
@@ -521,6 +607,7 @@ pub const MatmulCore = struct {
             .operand_constraints = operand_constraints,
             .tile_config = tile_config,
             .weight_value_type = weight_value_type,
+            .consumed_slots = consumed_slots,
             .cpu_ref = cpu_ref,
             .impls = impls,
             .index_slots = index_slots,
@@ -1796,6 +1883,8 @@ const ValidateVisitor = struct {
     buffer_name_count: usize,
     seen_symbols: [MAX_GRAPH_TRACKED_ITEMS][]const u8,
     symbol_count: usize,
+    consumed_gemv: ?GemvConsumedSlots,
+    consumed_map: ?MapConsumedSlots,
 
     fn recordOperandsAndSymbol(
         self: *ValidateVisitor,
@@ -1951,6 +2040,26 @@ const ValidateVisitor = struct {
                 }
             }
         }
+        // Record core's declared slot-consumption mask; `onNodeEnter` enforces fail-closed
+        // rejection for every visited slot/chain via the single-owner `walk` traversal (FUS-1).
+        switch (root) {
+            .gemv => |g| {
+                self.consumed_gemv = g.consumed_slots;
+                self.consumed_map = null;
+            },
+            .matmul => |m| {
+                self.consumed_gemv = m.consumed_slots;
+                self.consumed_map = null;
+            },
+            .map => |m| {
+                self.consumed_gemv = null;
+                self.consumed_map = m.consumed_slots;
+            },
+            .rope => {
+                self.consumed_gemv = null;
+                self.consumed_map = null;
+            },
+        }
         if (self.recordOperandsAndSymbol(root.id(), root.id(), .root_core, core_contract)) |fail| {
             self.failure = fail;
             return;
@@ -1972,6 +2081,48 @@ const ValidateVisitor = struct {
 
     pub fn onNodeEnter(self: *ValidateVisitor, info: WalkNodeInfo) bool {
         if (self.failure != null) return false;
+
+        if (info.is_slot_root) {
+            if (self.consumed_gemv) |cg| {
+                const slot_reason: ?[]const u8 = switch (info.slot_kind) {
+                    .act_prepass => if (!cg.act_prepass) "core does not consume act_prepass slot" else null,
+                    .act => if (!cg.act) "core does not consume act slot" else null,
+                    .k_fold => if (!cg.k_fold) "core does not consume k_fold slot" else null,
+                    .lhs_index => if (!cg.lhs_index) "core does not consume lhs_index slot" else null,
+                    .rhs_index => if (!cg.rhs_index) "core does not consume rhs_index slot" else null,
+                    .store => if ((info.has_prologue or info.has_epilogue) and !cg.store_chain) "core does not consume store prologue/epilogue chain" else null,
+                    else => null,
+                };
+                if (slot_reason) |reason| {
+                    self.failure = .{
+                        .parent = info.parent_id,
+                        .child = info.node.id,
+                        .slot = info.slot_kind,
+                        .rule = .rule1_role_and_arity,
+                        .reason = reason,
+                    };
+                    return false;
+                }
+            }
+            if (self.consumed_map) |cm| {
+                const slot_reason: ?[]const u8 = switch (info.slot_kind) {
+                    .src_index => if (!cm.src_index) "core does not consume src_index slot" else null,
+                    .dst_index => if (!cm.dst_index) "core does not consume dst_index slot" else null,
+                    .store => if ((info.has_prologue or info.has_epilogue) and !cm.store_chain) "core does not consume store prologue/epilogue chain" else null,
+                    else => null,
+                };
+                if (slot_reason) |reason| {
+                    self.failure = .{
+                        .parent = info.parent_id,
+                        .child = info.node.id,
+                        .slot = info.slot_kind,
+                        .rule = .rule1_role_and_arity,
+                        .reason = reason,
+                    };
+                    return false;
+                }
+            }
+        }
 
         if (validateEdgeWithRoot(self.root_id, info.parent_id, info.slot_kind, info.slot_contract, info.node, self.order)) |fail| {
             self.failure = fail;
@@ -2103,6 +2254,8 @@ fn validateRoot(
         .buffer_name_count = 0,
         .seen_symbols = undefined,
         .symbol_count = 0,
+        .consumed_gemv = null,
+        .consumed_map = null,
     };
 
     walk(root, &v);
@@ -2560,7 +2713,6 @@ test "tree: ValueType.vec, generalized tee_store, and index_map slots validate p
     const vt_bad_vec: c.ValueType = .{ .vec = .{ .elem = .bfloat16, .lanes = 2 } };
     const noop_ref = base_map.cpu_ref;
 
-    // 1. Valid index_map (in_arity=0 -> i32) on MapCore.src_index passes.
     const idx_node: KernelNode = KernelNode.init("test_src_idx", .{
         .role = .index_map,
         .in_arity = 0,
@@ -2581,14 +2733,24 @@ test "tree: ValueType.vec, generalized tee_store, and index_map slots validate p
         .cpp_header = "fusion/map_core.qkh.hpp",
     }, noop_ref, all_be, null, null);
 
+    // 1a. Unconsumed index slot on base MapCore (`consumed_slots.src_index == false`) fails closed (rule1).
+    var m_unconsumed = base_map;
+    m_unconsumed.index_slots.src_index = &idx_node;
+    switch (validateGraph(.{ .single = .{ .map = m_unconsumed } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(RuleId.rule1_role_and_arity, e.rule),
+    }
+
+    // 1b. Valid index_map (in_arity=0 -> i32) passes when core explicitly declares `consumed_slots.src_index = true`.
     var m_ok = base_map;
+    m_ok.consumed_slots.src_index = true;
     m_ok.index_slots.src_index = &idx_node;
     try std.testing.expect(validateGraph(.{ .single = .{ .map = m_ok } }, .fast_lossless, .metal) == .ok);
 
     // 2. index_map returning f32 fails closed (rule3).
     var bad_idx_type = idx_node;
     bad_idx_type.contract.type_pairs = &.{.{ .in = vt_u32, .out = vt_f32 }};
-    var m_bad_idx = base_map;
+    var m_bad_idx = m_ok;
     m_bad_idx.index_slots.src_index = &bad_idx_type;
     switch (validateGraph(.{ .single = .{ .map = m_bad_idx } }, .fast_lossless, .metal)) {
         .ok => return error.ExpectedFailure,

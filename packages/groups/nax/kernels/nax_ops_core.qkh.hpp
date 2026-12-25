@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2025 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/quantized_nax.h and mlx/backend/metal/kernels/steel/gemm/nax.h (MIT, see THIRD-PARTY-MLX.txt). Changes: nax_q4_g64_mlx_qmv_nax{,_m8}_bf16 adapted for QsGemmParams and compact M<=8 TG SRAM; remaining kernels are Quicksilver-authored.
 // Composable Metal 4.0 NAX (Apple Silicon MPP) BF16 and affine Q4-G64 GEMM/QMV KGDAG cores
 // and slot hooks for `quickgroup-nax` (replaces standalone `qs_nax_ops.metal`).
 // Bit-for-bit deterministic: fixed K-dimension reduction order, zero float atomics.
@@ -131,16 +133,6 @@ struct NaxOpsBf16Store {
 
 namespace qs_cores {
 
-template <typename StoreT>
-struct qs_nax_ops_unwrap_store {
-    typedef StoreT type;
-};
-
-template <typename Pro, typename Mid, typename Epi>
-struct qs_nax_ops_unwrap_store<::QsChain<Pro, Mid, Epi>> {
-    typedef Epi type;
-};
-
 /// Composable 64x64 Metal 4.0 NAX GEMM core (`BM=64, BN=64, NSG=4`, 128 threads/TG):
 /// - Direct BF16 NT (`mode::multiply`, `dynamic_extent`, 0 B real smem)
 /// - Direct BF16 NN (`mode::multiply_accumulate`, `BK=32`, 0 B real smem)
@@ -163,7 +155,7 @@ struct NaxOpsGemm64Core {
         using namespace mpp::tensor_ops;
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
-        typedef typename qs_nax_ops_unwrap_store<typename Binding::store_t>::type Store;
+        typedef typename Binding::store_t Store;
 
         const int M = int(p.qs__op_m_dim);
         const int N = int(p.qs__op_n_dim);
@@ -402,7 +394,7 @@ struct NaxOpsQ4SmallMCore {
         using namespace mpp::tensor_ops;
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
-        typedef typename qs_nax_ops_unwrap_store<typename Binding::store_t>::type Store;
+        typedef typename Binding::store_t Store;
 
         const int M = int(p.qs__op_m_dim);
         const int N = int(p.qs__op_n_dim);
@@ -558,7 +550,7 @@ struct NaxOpsQ4QmvCore {
         typedef typename Binding::Tile T;
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
-        typedef typename qs_nax_ops_unwrap_store<typename Binding::store_t>::type Store;
+        typedef typename Binding::store_t Store;
 
         constexpr qs_u32 BM_VAL = T::BM;
         QS_STATIC_ASSERT(BM_VAL == 16u || BM_VAL == 8u, "NaxOpsQ4QmvCore requires Tile::BM == 16 or 8");
