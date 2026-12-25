@@ -5260,6 +5260,20 @@ fn acquireKvOutput(rt: *Runtime, rule: kv_alloc.Rule, dims: []const i32, dt: ext
     return pb;
 }
 
+/// The buffer of an operation's output on stream 0: page-exact for a KV cache, otherwise from the pool. `rule` is the one the
+/// caller opened, if any. Every operation gets its outputs here, custom kernels included.
+fn acquireOutput(rt: *Runtime, inputs: []const *ArrayBox, spec: OutputSpec, rule: ?kv_alloc.Rule) ext.Error!root.pool.PooledBuf {
+    const tmp_t = try ext.Tensor.initContiguous(null, 0, null, spec.dims, spec.dt);
+    const need_bytes = pooledMinBytes(tmp_t.nbytes());
+    if (need_bytes >= kv_alloc.MIN_BYTES) {
+        if (spec.kv_rule orelse rule orelse KvPolicy.forRewrite(inputs, spec)) |r| {
+            if (try acquireKvOutput(rt, r, spec.dims, spec.dt, need_bytes)) |pb| return pb;
+        }
+        if (rt.ctx.dev.env.kv_trace) traceKvReader(inputs, spec);
+    }
+    return rt.pool.acquireForGpuTimeline(need_bytes);
+}
+
 /// With the trace on: a large pool output made from a KV array. Either it is a temporary, or a rule is missing.
 fn traceKvReader(inputs: []const *ArrayBox, spec: OutputSpec) void {
     for (inputs) |ib| if (isKvBox(ib)) return kv_alloc.traceReader(ib.meta().shapeSlice(), spec.dims, spec.dt);
@@ -5304,6 +5318,16 @@ const KvPolicy = struct {
     /// Whole-array copy / contiguous: `.copy` iff `src` shows the whole KV buffer.
     fn forWholeCopy(src: *ArrayBox) ?kv_alloc.Rule {
         return if (isWholeKvBox(src)) .copy else null;
+    }
+
+    /// `.copy` iff an input shows a whole KV buffer and the output has its shape and dtype: the operation writes that cache
+    /// again, as the roll that lines up the rows of a batch does.
+    fn forRewrite(inputs: []const *ArrayBox, spec: OutputSpec) ?kv_alloc.Rule {
+        for (inputs) |ib| {
+            const x = ib.meta();
+            if (x.dtype == spec.dt and std.mem.eql(i32, x.shapeSlice(), spec.dims) and isWholeKvBox(ib)) return .copy;
+        }
+        return null;
     }
 
     /// Pad of a whole KV array: `.pad` iff `src` shows the whole KV buffer.
@@ -6328,13 +6352,7 @@ fn encodeOpImpl(
     if (comptime has_alloc) {
         if (alloc_specs.len > 0) {
             for (alloc_specs, 0..) |spec, i| {
-                const tmp_t = try ext.Tensor.initContiguous(null, 0, null, spec.dims, spec.dt);
-                const need_bytes = pooledMinBytes(tmp_t.nbytes());
-                const eff_rule = spec.kv_rule orelse kv_rule;
-                const kv = if (eff_rule) |rule| try acquireKvOutput(rt, rule, spec.dims, spec.dt, need_bytes) else null;
-                if (rt.ctx.dev.env.kv_trace and kv == null and need_bytes >= kv_alloc.MIN_BYTES) traceKvReader(inputs, spec);
-                const pb = kv orelse try rt.pool.acquireForGpuTimeline(need_bytes);
-                alloc_out[i] = try wrapPooledBox(rt, pb, spec.dims, spec.dt);
+                alloc_out[i] = try wrapPooledBox(rt, try acquireOutput(rt, inputs, spec, kv_rule), spec.dims, spec.dt);
                 spec.apply(alloc_out[i]);
                 n_alloc = i + 1;
             }
@@ -6582,10 +6600,7 @@ fn encodeCustomOp(
     const rt = lease.rt;
     if (out_specs.len > 0) {
         for (out_specs, 0..) |spec, i| {
-            const tmp_t = try ext.Tensor.initContiguous(null, 0, null, spec.dims, spec.dt);
-            const need_bytes = pooledMinBytes(tmp_t.nbytes());
-            const pb = try rt.pool.acquireForGpuTimeline(need_bytes);
-            alloc_out[i] = try wrapPooledBox(rt, pb, spec.dims, spec.dt);
+            alloc_out[i] = try wrapPooledBox(rt, try acquireOutput(rt, inputs, spec, null), spec.dims, spec.dt);
             spec.apply(alloc_out[i]);
             n_alloc = i + 1;
         }

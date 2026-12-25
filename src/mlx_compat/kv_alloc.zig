@@ -7,7 +7,9 @@
 //!   is merged from several requests.
 //! - `grow`: a concatenate whose last input is such a zero fill (`concatenate([keys, zeros])`), or whose input is KV.
 //! - `rows`: whole rows of a KV array are picked (`keys[batch_indices]`), when requests leave a batch.
-//! - `pad`, `copy`: a whole KV array is padded, or copied before a write. A copy of a part of one is a temporary.
+//! - `pad`: a whole KV array is padded.
+//! - `copy`: a whole KV array is copied before a write, or any operation reads one and gives an array of its shape and dtype,
+//!   such as the roll that lines up the rows of a batch. A copy of a part of one is a temporary.
 //!
 //! An operation that matches a rule opens a scope; the one place that allocates outputs asks the scope. Results under
 //! `MIN_BYTES` stay in the pool. A wrong match changes no value, but it takes new pages each time
