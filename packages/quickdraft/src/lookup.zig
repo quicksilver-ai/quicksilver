@@ -145,9 +145,7 @@ pub const SuffixIndex = struct {
         return self.deferred_prompt.items.len > 0;
     }
 
-    /// Queue prompt tokens for lazy indexing after first-token emission (off TTFT).
-    /// Replaces any previously queued deferred prompt if the index is still empty; otherwise
-    /// appends to the deferred queue.
+    /// Append prompt tokens to the deferred queue for lazy indexing after first-token emission (off TTFT).
     pub fn deferPrompt(self: *SuffixIndex, prompt_ids: []const u32) LookupError!void {
         if (prompt_ids.len == 0) return;
         const slice = if (self.cfg.max_tokens) |cap| blk: {
@@ -174,19 +172,14 @@ pub const SuffixIndex = struct {
     }
 
     /// Convenience helper for `i32` token slices (e.g. `TreeDraft` / C ABI callers).
+    /// Allocates a temporary `u32` view up front so `extendI32` is all-or-nothing on OOM.
     pub fn extendI32(self: *SuffixIndex, ids: []const i32) LookupError!void {
         try self.flushDeferredPrompt();
         if (ids.len == 0) return;
-        var tmp_buf: [256]u32 = undefined;
-        var off: usize = 0;
-        while (off < ids.len) {
-            const chunk = @min(ids.len - off, tmp_buf.len);
-            for (0..chunk) |i| {
-                tmp_buf[i] = @bitCast(ids[off + i]);
-            }
-            try self.appendIndexed(tmp_buf[0..chunk]);
-            off += chunk;
-        }
+        const u32_buf = self.allocator.alloc(u32, ids.len) catch return LookupError.OutOfMemory;
+        defer self.allocator.free(u32_buf);
+        for (ids, 0..) |tok, i| u32_buf[i] = @bitCast(tok);
+        try self.appendIndexed(u32_buf);
     }
 
     fn appendIndexed(self: *SuffixIndex, ids: []const u32) LookupError!void {
@@ -200,19 +193,24 @@ pub const SuffixIndex = struct {
             }
             const total = self.toks.items.len + ids.len;
             if (total > cap) {
-                // Retain only the trailing `cap` tokens and rebuild the 4-gram chain cleanly.
+                // Pre-reserve every container up front so bounded eviction + rebuild is atomic on OOM.
+                self.toks.ensureTotalCapacity(self.allocator, cap) catch return LookupError.OutOfMemory;
+                if (cap > NGRAM) {
+                    self.prev.ensureTotalCapacity(self.allocator, cap) catch return LookupError.OutOfMemory;
+                    self.next.ensureTotalCapacity(self.allocator, @intCast(cap - NGRAM)) catch return LookupError.OutOfMemory;
+                }
                 const drop = total - cap;
                 if (drop >= self.toks.items.len) {
                     const keep_ids = ids[drop - self.toks.items.len ..];
                     self.toks.clearRetainingCapacity();
-                    self.toks.appendSlice(self.allocator, keep_ids) catch return LookupError.OutOfMemory;
+                    self.toks.appendSliceAssumeCapacity(keep_ids);
                 } else {
                     const keep_old = self.toks.items.len - drop;
                     std.mem.copyForwards(u32, self.toks.items[0..keep_old], self.toks.items[drop..]);
                     self.toks.shrinkRetainingCapacity(keep_old);
-                    self.toks.appendSlice(self.allocator, ids) catch return LookupError.OutOfMemory;
+                    self.toks.appendSliceAssumeCapacity(ids);
                 }
-                try self.rebuildIndex();
+                self.rebuildIndexAssumeCapacity();
                 return;
             }
         }
@@ -236,16 +234,16 @@ pub const SuffixIndex = struct {
         }
     }
 
-    fn rebuildIndex(self: *SuffixIndex) LookupError!void {
+    fn rebuildIndexAssumeCapacity(self: *SuffixIndex) void {
         self.next.clearRetainingCapacity();
         self.prev.clearRetainingCapacity();
         const total = self.toks.items.len;
         if (total <= NGRAM) return;
-        self.prev.resize(self.allocator, total) catch return LookupError.OutOfMemory;
+        self.prev.resize(self.allocator, total) catch unreachable;
         @memset(self.prev.items, none);
         for (NGRAM + 1 .. total + 1) |n| {
             const g = self.toks.items[n - 1 - NGRAM .. n - 1];
-            const gop = self.next.getOrPut(self.allocator, key(g[0], g[1], g[2], g[3])) catch return LookupError.OutOfMemory;
+            const gop = self.next.getOrPutAssumeCapacity(key(g[0], g[1], g[2], g[3]));
             self.prev.items[n - 1] = if (gop.found_existing) gop.value_ptr.* else none;
             gop.value_ptr.* = @intCast(n - 1);
         }

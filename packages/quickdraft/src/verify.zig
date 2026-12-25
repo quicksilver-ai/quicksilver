@@ -35,7 +35,116 @@ pub const VerifyError = error{
     TokenOutOfVocab,
     InvalidProposal,
     InvalidSeed,
+    ConflictingAcceptanceModes,
+    InvalidAcceptanceValue,
 };
+
+/// Typical acceptance parameters: keep draft `x` iff `p(x) > min(eps, delta * exp(-H(p)))`.
+/// Default `eps = 1.0` leaves the entropy floor uncapped; `eps < 1.0` matches Medusa's cap.
+pub const TypicalAcceptance = struct {
+    delta: f32,
+    eps: f32 = 1.0,
+};
+
+/// Acceptance rule for stochastic speculative verification.
+/// `.exact` (exact Leviathan/SpecInfer rejection sampling) is ALWAYS the default;
+/// `.typical` and `.tokenv3` are strictly opt-in.
+pub const AcceptanceMode = union(enum) {
+    exact,
+    typical: TypicalAcceptance,
+    tokenv3: f32,
+};
+
+pub const AcceptanceParam = struct {
+    value: f32 = 0.0,
+    eps: f32 = 1.0,
+};
+
+pub const DEFAULT_TYPICAL_DELTA: f32 = 0.2;
+pub const DEFAULT_TOKENV3_ALPHA: f32 = 0.95;
+
+pub fn acceptanceParam(mode: AcceptanceMode) AcceptanceParam {
+    return switch (mode) {
+        .exact => .{},
+        .typical => |t| .{ .value = t.delta, .eps = t.eps },
+        .tokenv3 => |alpha| .{ .value = alpha },
+    };
+}
+
+pub fn parseAcceptanceMode(typical_raw: ?[]const u8, tokenv3_raw: ?[]const u8) VerifyError!AcceptanceMode {
+    if (typical_raw != null and tokenv3_raw != null) return VerifyError.ConflictingAcceptanceModes;
+    if (typical_raw) |raw| {
+        const delta = std.fmt.parseFloat(f32, raw) catch return VerifyError.InvalidAcceptanceValue;
+        if (!std.math.isFinite(delta) or delta <= 0.0) return VerifyError.InvalidAcceptanceValue;
+        return .{ .typical = .{ .delta = delta } };
+    }
+    if (tokenv3_raw) |raw| {
+        const alpha = std.fmt.parseFloat(f32, raw) catch return VerifyError.InvalidAcceptanceValue;
+        if (!std.math.isFinite(alpha) or alpha < 0.0 or alpha > 1.0) return VerifyError.InvalidAcceptanceValue;
+        return .{ .tokenv3 = alpha };
+    }
+    return .exact;
+}
+
+pub fn acceptanceModeFromName(s: []const u8) ?AcceptanceMode {
+    if (std.mem.eql(u8, s, "exact")) return .exact;
+    if (std.mem.eql(u8, s, "typical")) return .{ .typical = .{ .delta = DEFAULT_TYPICAL_DELTA } };
+    if (std.mem.eql(u8, s, "tokenv3")) return .{ .tokenv3 = DEFAULT_TOKENV3_ALPHA };
+    return null;
+}
+
+pub fn acceptanceModeName(mode: AcceptanceMode) []const u8 {
+    return switch (mode) {
+        .exact => "exact",
+        .typical => "typical",
+        .tokenv3 => "tokenv3",
+    };
+}
+
+/// Effective acceptance rule for a draft round: copied context drafts ALWAYS stay `.exact`
+/// so context echoes cannot self-reinforce under relaxed acceptance rules.
+pub fn draftRule(mode: AcceptanceMode, is_copy: bool) AcceptanceMode {
+    return if (is_copy) .exact else mode;
+}
+
+/// CPU oracle for typical-acceptance floor: `min(eps, delta * exp(-H(p)))`.
+pub fn typicalThreshold(p: []const f64, delta: f64, eps: f64) f64 {
+    var entropy: f64 = 0.0;
+    for (p) |mass| {
+        if (mass > 0.0) entropy -= mass * @log(mass);
+    }
+    return @min(eps, delta * @exp(-entropy));
+}
+
+pub fn typicalAccept(p_draft: f32, threshold: f32) bool {
+    if (!std.math.isFinite(p_draft) or !std.math.isFinite(threshold)) return false;
+    return if (threshold >= 1.0) p_draft >= 1.0 else p_draft > threshold;
+}
+
+pub fn tokenV3Deferred(p_draft: f64, peak_p: f64, alpha: f64) bool {
+    return p_draft < peak_p * (1.0 - alpha);
+}
+
+/// Equation 11 effective target distribution `pi` for TokenV3 verification.
+pub fn tokenV3Target(p: []const f64, q: []const f64, alpha: f64, pi: []f64) VerifyError!void {
+    if (p.len == 0 or q.len != p.len or pi.len != p.len) return VerifyError.InvalidShape;
+    if (!std.math.isFinite(alpha) or alpha < 0.0 or alpha > 1.0) return VerifyError.InvalidAcceptanceValue;
+    var peak: f64 = 0.0;
+    for (p) |mass| peak = @max(peak, mass);
+    var eta: f64 = 0.0;
+    for (p, q) |p_mass, q_mass| {
+        if (tokenV3Deferred(p_mass, peak, alpha)) eta += q_mass;
+    }
+    for (p, q, pi) |p_mass, q_mass, *target_mass| {
+        target_mass.* = (if (tokenV3Deferred(p_mass, peak, alpha)) @as(f64, 0.0) else q_mass) + p_mass * eta;
+    }
+}
+
+pub fn specAcceptProb(p_draft: f32, q_draft: f32) f32 {
+    if (!std.math.isFinite(p_draft) or p_draft <= 0.0) return 0.0;
+    if (!std.math.isFinite(q_draft)) return 0.0;
+    return @min(1.0, p_draft / @max(q_draft, 1e-12));
+}
 
 /// Explicit proposal contract for `verifyStochasticFullVocab` / `qd_verify_stochastic_vocab`:
 /// - `.point_mass`: deterministic / one-hot candidate tokens without replacement (`draft_probs` MUST be null).
@@ -334,13 +443,14 @@ pub fn verifyGreedyWithOptions(
     res.accepted_nodes_len = 1;
 
     if (opts.max_emit_tokens) |cap| {
-        if (cap == 0) return res;
+        if (cap == 0) return VerifyError.InvalidShape;
     }
     const max_draft_accepts: usize = if (opts.max_emit_tokens) |cap|
         cap - 1
     else
         MAX_TREE_NODES - 1;
 
+    const linear = tree.isLinearChain();
     var cur: u16 = 0;
     while (true) {
         const want = target_argmax[cur];
@@ -350,11 +460,18 @@ pub fn verifyGreedyWithOptions(
         }
 
         var matched_child: ?u16 = null;
-        for (@as(usize, cur) + 1..n) |ci| {
-            const node = tree.nodes[ci];
-            if (node.parent == cur and node.token_id == want) {
-                matched_child = @intCast(ci);
-                break;
+        if (linear) {
+            const next_idx: usize = @as(usize, cur) + 1;
+            if (next_idx < n and tree.nodes[next_idx].token_id == want) {
+                matched_child = @intCast(next_idx);
+            }
+        } else {
+            for (@as(usize, cur) + 1..n) |ci| {
+                const node = tree.nodes[ci];
+                if (node.parent == cur and node.token_id == want) {
+                    matched_child = @intCast(ci);
+                    break;
+                }
             }
         }
 
@@ -454,7 +571,7 @@ pub fn verifyStochasticFullVocab(
     res.accepted_nodes_len = 1;
 
     if (opts.max_emit_tokens) |cap| {
-        if (cap == 0) return res;
+        if (cap == 0) return VerifyError.InvalidShape;
     }
     const max_draft_accepts: usize = if (opts.max_emit_tokens) |cap|
         cap - 1
@@ -667,4 +784,188 @@ pub fn verifyBatchStochasticFullVocab(
         out.total_emitted_tokens += vr.emitted_len;
     }
     return out;
+}
+
+/// Options for `verifyTreeStochasticLazy` (default `.exact`, opt-in `.typical` / `.tokenv3`).
+pub const LazyVerifyOptions = struct {
+    eos_tokens: []const i32 = &.{},
+    max_emit_tokens: ?usize = null,
+    acceptance: AcceptanceMode = .exact,
+    /// When `true`, forces `.exact` via `draftRule` regardless of `acceptance`.
+    is_copy: bool = false,
+};
+
+/// Zero-copy lazy stochastic tree verifier for deterministic (`.point_mass`) candidate trees.
+///
+/// Only prepares/filters target distributions for tree nodes actually visited along the winning
+/// path, enabling callers (e.g. `qwen4` GPU Top-K or full-logits rows) to avoid materializing
+/// `[N, vocab_size]` probability arrays up front while sharing `quickdraft`'s exact `Philox4x32`
+/// PRNG, residual normalization, EOS rule, and linear-chain fast path.
+///
+/// `row_provider` must implement:
+/// - `prepareRow(node_idx: u16) RowDist`, where `RowDist` implements:
+///   - `probOf(token_id: i32) f64` (MUST return probabilities from a normalized target row, `sum == 1`)
+///   - `sampleResidual(rejected: []const i32, rem_mass: f64, u: f64) i32`
+///   - optionally `sampleFull(u: f64) i32` for `.typical` bonus draws (defaults to `sampleResidual(&.{}, 1.0, u)`)
+///   - optionally `typicalThreshold(delta: f64, eps: f64) f64` when using `.typical`
+///   - optionally `peakProb() f64` when using `.tokenv3`
+///
+/// Precision note: `verifyTreeStochasticLazy` tracks `rem_mass` in `f64` while eager
+/// `verifyStochasticFullVocab` renormalizes `p_cur` in `f32`; both implement the same exact
+/// residual distribution, though a PRNG coin landing within ~1e-7 of a boundary can fall on
+/// either side. For `.typical`, Medusa's rule draws the first-reject bonus token from the full
+/// target distribution `p` rather than the residual `p \ rejected`. For `.tokenv3` with a
+/// point-mass draft `q = e_{tok}`, Eq. 11 gives `pi(x) = p(x)` on deferred positions, matching
+/// the residual draw.
+pub fn verifyTreeStochasticLazy(
+    comptime Provider: type,
+    comptime RowDist: type,
+    tree: *const tree_mod.TreeDraft,
+    row_provider: *Provider,
+    seed: VerifySeed,
+    opts: LazyVerifyOptions,
+) VerifyError!VerifyResult {
+    const n: usize = tree.len;
+    if (n == 0) return VerifyError.EmptyTree;
+    if (opts.max_emit_tokens) |cap| {
+        if (cap == 0) return VerifyError.InvalidShape;
+    }
+
+    const effective_mode = draftRule(opts.acceptance, opts.is_copy);
+    switch (effective_mode) {
+        .exact => {},
+        .typical => |t| {
+            if (!std.math.isFinite(t.delta) or t.delta <= 0.0 or !std.math.isFinite(t.eps) or t.eps <= 0.0) {
+                return VerifyError.InvalidAcceptanceValue;
+            }
+        },
+        .tokenv3 => |alpha| {
+            if (!std.math.isFinite(alpha) or alpha < 0.0 or alpha > 1.0) {
+                return VerifyError.InvalidAcceptanceValue;
+            }
+        },
+    }
+
+    var res: VerifyResult = .{};
+    res.accepted_nodes[0] = 0;
+    res.accepted_nodes_len = 1;
+
+    const max_draft_accepts: usize = if (opts.max_emit_tokens) |cap|
+        cap - 1
+    else
+        MAX_TREE_NODES - 1;
+
+    const rng = Philox4x32.init(seed);
+    var draw_idx: u32 = 0;
+    const linear = tree.isLinearChain();
+    var cur: u16 = 0;
+
+    while (true) {
+        const dist: RowDist = row_provider.prepareRow(cur);
+
+        var rejected: [MAX_TREE_NODES]i32 = @splat(0);
+        var n_rej: usize = 0;
+        var rem_mass: f64 = 1.0;
+        var accepted_child: ?u16 = null;
+
+        if (res.emitted_len < max_draft_accepts) {
+            const scan_start: usize = @as(usize, cur) + 1;
+            const scan_end: usize = if (linear) @min(scan_start + 1, n) else n;
+            const floor_opt: ?f32 = switch (effective_mode) {
+                .typical => |t| blk: {
+                    if (@hasDecl(RowDist, "typicalThreshold")) {
+                        break :blk @floatCast(dist.typicalThreshold(@floatCast(t.delta), @floatCast(t.eps)));
+                    }
+                    return VerifyError.InvalidAcceptanceValue;
+                },
+                else => null,
+            };
+            const peak_opt: ?f64 = switch (effective_mode) {
+                .tokenv3 => blk: {
+                    if (@hasDecl(RowDist, "peakProb")) {
+                        break :blk dist.peakProb();
+                    }
+                    return VerifyError.InvalidAcceptanceValue;
+                },
+                else => null,
+            };
+
+            for (scan_start..scan_end) |ci| {
+                const node = tree.nodes[ci];
+                if (!linear and node.parent != cur) continue;
+                const tok = node.token_id;
+
+                var dup_rej = false;
+                for (rejected[0..n_rej]) |r_tok| {
+                    if (r_tok == tok) {
+                        dup_rej = true;
+                        break;
+                    }
+                }
+                const p_base: f64 = if (dup_rej) 0.0 else blk: {
+                    const p = dist.probOf(tok);
+                    break :blk if (std.math.isFinite(p) and p > 0.0) p else 0.0;
+                };
+
+                const keep = switch (effective_mode) {
+                    .exact => blk: {
+                        const p_tok: f64 = if (rem_mass > RESIDUAL_FLOOR) @min(1.0, p_base / rem_mass) else 0.0;
+                        const u_acc: f64 = @floatCast(rng.uniformF32(draw_idx));
+                        draw_idx +%= 1;
+                        break :blk u_acc < p_tok;
+                    },
+                    .typical => typicalAccept(@floatCast(p_base), floor_opt.?),
+                    .tokenv3 => |alpha| blk: {
+                        if (!tokenV3Deferred(p_base, peak_opt.?, @floatCast(alpha))) {
+                            // Non-deferred position accepts without consuming a PRNG coin.
+                            break :blk p_base > 0.0;
+                        }
+                        const p_tok: f64 = if (rem_mass > RESIDUAL_FLOOR) @min(1.0, p_base / rem_mass) else 0.0;
+                        const u_acc: f64 = @floatCast(rng.uniformF32(draw_idx));
+                        draw_idx +%= 1;
+                        break :blk u_acc < p_tok;
+                    },
+                };
+
+                if (keep) {
+                    accepted_child = @intCast(ci);
+                    break;
+                }
+                rem_mass = @max(0.0, rem_mass - p_base);
+                if (n_rej < rejected.len) {
+                    rejected[n_rej] = tok;
+                    n_rej += 1;
+                }
+            }
+        }
+
+        if (accepted_child) |child| {
+            const tok = tree.nodes[child].token_id;
+            if (isEos(tok, opts.eos_tokens)) {
+                emitTerminalToken(&res, tok, opts.eos_tokens);
+                break;
+            }
+            res.emitted_tokens[res.emitted_len] = tok;
+            res.emitted_len += 1;
+            res.accepted_nodes[res.accepted_nodes_len] = child;
+            res.accepted_nodes_len += 1;
+            cur = child;
+        } else {
+            const u_res: f64 = @floatCast(rng.uniformF32(draw_idx));
+            draw_idx +%= 1;
+            const bonus = switch (effective_mode) {
+                .typical => if (@hasDecl(RowDist, "sampleFull"))
+                    dist.sampleFull(u_res)
+                else
+                    dist.sampleResidual(&.{}, 1.0, u_res),
+                .exact, .tokenv3 => dist.sampleResidual(rejected[0..n_rej], rem_mass, u_res),
+            };
+            emitTerminalToken(&res, bonus, opts.eos_tokens);
+            break;
+        }
+    }
+
+    res.terminal_node = cur;
+    res.kv_compact_needed = if (linear) false else checkCompactNeeded(res.acceptedNodes());
+    return res;
 }

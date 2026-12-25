@@ -19,6 +19,7 @@ const std = @import("std");
 const lifecycle = @import("qslifecycle");
 const tree_mod = @import("tree.zig");
 const verify_mod = @import("verify.zig");
+const rounds_mod = @import("rounds.zig");
 const drafters_mod = @This();
 
 pub const Handle = lifecycle.Handle;
@@ -317,15 +318,36 @@ pub const DFlash2Config = struct {
     temperature: f32 = 1.0,
 };
 
+pub const DFlash2DraftCallback = *const fn (
+    ctx: *anyopaque,
+    controller: *DFlash2Controller,
+    req: DraftRequest,
+    kv_pos: u32,
+    out_tree: *tree_mod.TreeDraft,
+) anyerror!void;
+
 pub const DFlash2Controller = struct {
     cfg: DFlash2Config,
     pool: ?*BatchDraftPool = null,
+    draft_cb: ?DFlash2DraftCallback = null,
+    draft_cb_ctx: ?*anyopaque = null,
 
     pub fn init(cfg: DFlash2Config) DrafterError!DFlash2Controller {
         if (cfg.block_size < 2 or cfg.block_size > MAX_TREE_NODES) return DrafterError.InvalidConfig;
         if (cfg.max_tree_nodes == 0 or cfg.max_tree_nodes > MAX_TREE_NODES) return DrafterError.InvalidConfig;
         if (cfg.sliding_window == 0) return DrafterError.InvalidConfig;
         return .{ .cfg = cfg, .pool = null };
+    }
+
+    /// Install an optional model-runner callback invoked by `draftForSlot` / `Drafter.draft`.
+    pub fn setDraftCallback(self: *DFlash2Controller, ctx: *anyopaque, cb: DFlash2DraftCallback) void {
+        self.draft_cb_ctx = ctx;
+        self.draft_cb = cb;
+    }
+
+    pub fn clearDraftCallback(self: *DFlash2Controller) void {
+        self.draft_cb_ctx = null;
+        self.draft_cb = null;
     }
 
     /// Borrow `pool` and attach DFlash2's `ext` hooks.
@@ -405,6 +427,8 @@ pub const DFlash2Controller = struct {
         const s = try pool.beginDraft(slot_handle, .dflash2);
         const w: u16 = std.math.clamp(requested_width, 1, self.cfg.block_size);
         if (out_block_tokens.len < w or out_positions.len < w) return DrafterError.BufferTooSmall;
+        const end_pos = std.math.add(u32, s.kv_pos, @as(u32, w - 1)) catch return DrafterError.InvalidShape;
+        if (end_pos > @as(u32, std.math.maxInt(i32))) return DrafterError.InvalidShape;
 
         out_block_tokens[0] = anchor_token;
         out_positions[0] = @intCast(s.kv_pos);
@@ -437,10 +461,14 @@ pub const DFlash2Controller = struct {
             out_tree.reset(anchor_token);
             return;
         }
-        const need = draft_steps * top_k;
+        const need = std.math.mul(usize, draft_steps, top_k) catch return DrafterError.InvalidShape;
         if (cand_tokens.len < need or cand_probs.len < need) return DrafterError.InvalidShape;
         if (edge_scores) |es| {
-            if (draft_steps > 1 and es.len < (draft_steps - 1) * top_k * top_k) return DrafterError.InvalidShape;
+            if (draft_steps > 1) {
+                const tk2 = std.math.mul(usize, top_k, top_k) catch return DrafterError.InvalidShape;
+                const edge_need = std.math.mul(usize, draft_steps - 1, tk2) catch return DrafterError.InvalidShape;
+                if (es.len < edge_need) return DrafterError.InvalidShape;
+            }
         }
 
         // Fast linear chain path (top_k == 1).
@@ -575,10 +603,26 @@ pub const DFlash2Controller = struct {
         return .dflash2;
     }
 
-    fn vtableDraft(ptr: *anyopaque, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void {
-        const self: *DFlash2Controller = @ptrCast(@alignCast(ptr));
+    /// Draft a `TreeDraft` for `req.slot_handle`. When a runner callback is installed via
+    /// `setDraftCallback`, invokes it and validates the resulting tree root; otherwise emits
+    /// the deterministic mask-block linear chain `[anchor, mask, ...]`.
+    pub fn draftForSlot(self: *DFlash2Controller, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void {
         const pool = self.pool orelse return DrafterError.InvalidState;
         const s = try pool.beginDraft(req.slot_handle, .dflash2);
+        if (self.draft_cb) |cb| {
+            var candidate: tree_mod.TreeDraft = .{};
+            try cb(self.draft_cb_ctx.?, self, req, s.kv_pos, &candidate);
+            if (candidate.len == 0 or candidate.len > self.cfg.max_tree_nodes) {
+                return DrafterError.InvalidShape;
+            }
+            if (candidate.nodes[0].token_id != req.anchor_token) {
+                return DrafterError.InvalidShape;
+            }
+            out_tree.* = candidate;
+            s.ext.dflash2.pending_block_len = out_tree.len;
+            s.ext.dflash2.last_anchor_token = req.anchor_token;
+            return;
+        }
         const w: u16 = std.math.clamp(req.max_nodes, 1, self.cfg.block_size);
         out_tree.reset(req.anchor_token);
         var cur: u16 = 0;
@@ -588,6 +632,11 @@ pub const DFlash2Controller = struct {
         }
         s.ext.dflash2.pending_block_len = w;
         s.ext.dflash2.last_anchor_token = req.anchor_token;
+    }
+
+    fn vtableDraft(ptr: *anyopaque, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void {
+        const self: *DFlash2Controller = @ptrCast(@alignCast(ptr));
+        return self.draftForSlot(req, out_tree);
     }
 };
 
@@ -603,6 +652,8 @@ pub const MtpConfig = struct {
     log_prob_threshold: f32 = -4.5,
     /// Preorder-flatten resulting trees so likeliest path sits on consecutive KV rows.
     preorder_flatten: bool = true,
+    /// Optional operator min/max depth bounds (`DepthBounds`) clamped against `num_heads` and `max_nodes - 1`.
+    depth_bounds: rounds_mod.DepthBounds = .{},
 };
 
 pub const MtpStepCandidates = struct {
@@ -610,15 +661,46 @@ pub const MtpStepCandidates = struct {
     probs: []const f32,
 };
 
+pub const MtpDraftCallback = *const fn (
+    ctx: *anyopaque,
+    controller: *MtpController,
+    req: DraftRequest,
+    kv_pos: u32,
+    max_depth: u32,
+    out_tree: *tree_mod.TreeDraft,
+) anyerror!void;
+
 pub const MtpController = struct {
     cfg: MtpConfig,
     pool: ?*BatchDraftPool = null,
+    draft_cb: ?MtpDraftCallback = null,
+    draft_cb_ctx: ?*anyopaque = null,
 
     pub fn init(cfg: MtpConfig) DrafterError!MtpController {
         if (cfg.num_heads == 0 or cfg.max_nodes == 0 or cfg.max_nodes > MAX_TREE_NODES) {
             return DrafterError.InvalidConfig;
         }
+        cfg.depth_bounds.validate() catch return DrafterError.InvalidConfig;
         return .{ .cfg = cfg, .pool = null };
+    }
+
+    /// Install an optional model-runner callback invoked by `draftForSlot` / `Drafter.draft`.
+    pub fn setDraftCallback(self: *MtpController, ctx: *anyopaque, cb: MtpDraftCallback) void {
+        self.draft_cb_ctx = ctx;
+        self.draft_cb = cb;
+    }
+
+    pub fn clearDraftCallback(self: *MtpController) void {
+        self.draft_cb_ctx = null;
+        self.draft_cb = null;
+    }
+
+    /// Compute the effective MTP draft depth after clamping `requested_depth` to
+    /// `num_heads`, `max_nodes - 1`, and configured `depth_bounds`.
+    pub fn effectiveDepth(self: *const MtpController, requested_depth: u32) u32 {
+        const hw_cap: u32 = @min(@as(u32, self.cfg.num_heads), @as(u32, self.cfg.max_nodes -| 1));
+        if (hw_cap == 0) return 0;
+        return self.cfg.depth_bounds.plannerWidth(@min(requested_depth, hw_cap), hw_cap);
     }
 
     /// Borrow `pool` and attach MTP's `ext` hooks.
@@ -788,12 +870,33 @@ pub const MtpController = struct {
         return .mtp;
     }
 
-    fn vtableDraft(ptr: *anyopaque, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void {
-        const self: *MtpController = @ptrCast(@alignCast(ptr));
+    /// Draft a `TreeDraft` for `req.slot_handle`. When a runner callback is installed via
+    /// `setDraftCallback`, invokes it with the bounded `effectiveDepth` and validates the
+    /// resulting tree root and node budget; otherwise emits a 1-node anchor root.
+    pub fn draftForSlot(self: *MtpController, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void {
         const pool = self.pool orelse return DrafterError.InvalidState;
         const s = try pool.beginDraft(req.slot_handle, .mtp);
+        if (self.draft_cb) |cb| {
+            const max_d = self.effectiveDepth(req.max_depth);
+            var candidate: tree_mod.TreeDraft = .{};
+            try cb(self.draft_cb_ctx.?, self, req, s.kv_pos, max_d, &candidate);
+            if (candidate.len == 0 or candidate.len > self.cfg.max_nodes or candidate.len > req.max_nodes) {
+                return DrafterError.InvalidShape;
+            }
+            if (candidate.nodes[0].token_id != req.anchor_token) {
+                return DrafterError.InvalidShape;
+            }
+            out_tree.* = candidate;
+            s.ext.mtp.pending_nodes = out_tree.len;
+            return;
+        }
         out_tree.reset(req.anchor_token);
         s.ext.mtp.pending_nodes = out_tree.len;
+    }
+
+    fn vtableDraft(ptr: *anyopaque, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void {
+        const self: *MtpController = @ptrCast(@alignCast(ptr));
+        return self.draftForSlot(req, out_tree);
     }
 };
 
