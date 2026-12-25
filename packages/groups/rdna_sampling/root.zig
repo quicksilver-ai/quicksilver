@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `quickgroup-rdna-sampling` — Native AMD RDNA assembly sampling kernels (#207).
 //!
-//! Endpoint label note: `quickpack.yaml` declares `endpoints: [hip]` and `backends.tsv` declares
-//! `hip\tprecise` because `quickdevice` currently maps `gfx1151` to `hip`. This is strictly a
-//! package-matching label, not a runtime choice between HIP and direct HSA (which remains open
-//! under #310). Note also that `src/backend/backend.zig` currently refuses prebuilt binaries
-//! marked `.precise` at load time; lifting that gate for audited HSACOs belongs to #310.
+//! Endpoint label note: `quickpack.yaml` declares `endpoints: [hip, rdna4]` and `backends.tsv`
+//! declares `hip\tprecise` for `gfx1151` and `rdna4_hsa\tprecise` for `gfx1201` because
+//! `quickdevice` currently maps `gfx1151` to `hip` and `gfx1201` to `rdna4`. This is strictly a
+//! package-matching label, not a runtime choice between HIP and direct HSA (#310).
 
 const std = @import("std");
 const common_header = @import("quickgroup_common_header");
@@ -296,10 +295,12 @@ test "rdna_sampling: manifest, backends.tsv, asm_contracts.tsv, and PROVENANCE.t
     const b_rows = try common_header.backends_tsv.parseAllAlloc(a, BACKENDS_MANIFEST);
     defer a.free(b_rows);
     try std.testing.expectEqual(@as(usize, 2), b_rows.len);
-    for (b_rows) |row| {
-        try std.testing.expect(row.backends.hip and !row.backends.metal and !row.backends.cuda and !row.backends.rdna4_hsa);
-        try std.testing.expectEqual(common_header.backends_tsv.UnitMathMode.precise, row.math_mode);
-    }
+    try std.testing.expectEqualStrings("kernels/gfx1151/qsa_samp_topk.s", b_rows[0].rel_path);
+    try std.testing.expect(b_rows[0].backends.hip and !b_rows[0].backends.metal and !b_rows[0].backends.cuda and !b_rows[0].backends.rdna4_hsa);
+    try std.testing.expectEqual(common_header.backends_tsv.UnitMathMode.precise, b_rows[0].math_mode);
+    try std.testing.expectEqualStrings("kernels/gfx1201/qsa_samp_topk.s", b_rows[1].rel_path);
+    try std.testing.expect(b_rows[1].backends.rdna4_hsa and !b_rows[1].backends.hip and !b_rows[1].backends.metal and !b_rows[1].backends.cuda);
+    try std.testing.expectEqual(common_header.backends_tsv.UnitMathMode.precise, b_rows[1].math_mode);
 
     // asm_contracts.tsv matches the comptime Zig contracts for both chips.
     const c_rows = try hsaco.parseAsmContractsAlloc(a, ASM_CONTRACTS_MANIFEST);
