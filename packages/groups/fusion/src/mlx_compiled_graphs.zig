@@ -727,54 +727,54 @@ pub const MATRIX: [mlx_ref.COMPILED_TABLE_LEN]graphs.AotMatrixEntry = blk: {
     var idx: usize = 0;
 
     for (mlx_ref.GDN_DTYPE_PAIRS) |pair| {
-        out[idx] = .{ .graph = makeGdnGGraph(pair), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+        out[idx] = .{ .graph = makeGdnGGraph(pair), .math_order = .mlx, .backend = .metal, .group = .mlx_abi, .modes = null };
         idx += 1;
     }
     for (mlx_ref.GDN_DTYPE_PAIRS) |pair| {
-        out[idx] = .{ .graph = makeGdnGBetaGraph(pair), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+        out[idx] = .{ .graph = makeGdnGBetaGraph(pair), .math_order = .mlx, .backend = .metal, .group = .mlx_abi, .modes = null };
         idx += 1;
     }
     for (mlx_ref.BINARY_GATED_CHAINS) |chain| {
         for (mlx_ref.CONTIG_VARIANTS) |variant| {
             for (mlx_ref.FLOAT_DTYPES) |dt| {
-                out[idx] = .{ .graph = makeBinaryGatedGraph(chain, variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+                out[idx] = .{ .graph = makeBinaryGatedGraph(chain, variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi, .modes = null };
                 idx += 1;
             }
         }
         for (mlx_ref.FLOAT_DTYPES) |dt| {
-            out[idx] = .{ .graph = makeBinaryGatedGraph(chain, null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+            out[idx] = .{ .graph = makeBinaryGatedGraph(chain, null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi, .modes = null };
             idx += 1;
         }
     }
     for (mlx_ref.CONTIG_VARIANTS) |variant| {
         for (mlx_ref.HALF_DTYPES) |dt| {
-            out[idx] = .{ .graph = makeSwigluF32Graph(variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+            out[idx] = .{ .graph = makeSwigluF32Graph(variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi, .modes = null };
             idx += 1;
         }
     }
     for (mlx_ref.HALF_DTYPES) |dt| {
-        out[idx] = .{ .graph = makeSwigluF32Graph(null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+        out[idx] = .{ .graph = makeSwigluF32Graph(null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi, .modes = null };
         idx += 1;
     }
     for (mlx_ref.CONTIG_VARIANTS) |variant| {
         for (mlx_ref.FLOAT_DTYPES) |dt| {
-            out[idx] = .{ .graph = makeSwigluOaiGraph(variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+            out[idx] = .{ .graph = makeSwigluOaiGraph(variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi, .modes = null };
             idx += 1;
         }
     }
     for (mlx_ref.FLOAT_DTYPES) |dt| {
-        out[idx] = .{ .graph = makeSwigluOaiGraph(null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+        out[idx] = .{ .graph = makeSwigluOaiGraph(null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi, .modes = null };
         idx += 1;
     }
     for (mlx_ref.UNARY_CHAINS) |chain| {
         for (mlx_ref.CONTIG_VARIANTS) |variant| {
             for (mlx_ref.FLOAT_DTYPES) |dt| {
-                out[idx] = .{ .graph = makeUnaryGraph(chain, variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+                out[idx] = .{ .graph = makeUnaryGraph(chain, variant, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi, .modes = null };
                 idx += 1;
             }
         }
         for (mlx_ref.FLOAT_DTYPES) |dt| {
-            out[idx] = .{ .graph = makeUnaryGraph(chain, null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi };
+            out[idx] = .{ .graph = makeUnaryGraph(chain, null, dt), .math_order = .mlx, .backend = .metal, .group = .mlx_abi, .modes = null };
             idx += 1;
         }
     }

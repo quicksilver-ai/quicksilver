@@ -483,23 +483,10 @@ pub const graph_nax_bf16_narrow_q4_g64_silu_bf16: tree.Graph = makeNaxBf16Narrow
     &node_nax_bf16_silu_store,
 );
 
-pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
-    .{ .graph = graph_nax_bf16_gemm_nt_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_bf16_gemm_nt_bias_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_bf16_gemm_q4_g64_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_bf16_gemm_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_bf16_narrow_nt_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_bf16_narrow_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-};
+const GROUP_DEFAULTS: fusion.gen_table.GroupDefaults = .{ .group = .nax_bf16 };
 
-pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
-    .{ .graph = graph_nax_bf16_gemm_nt_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_bf16_gemm_nt_bias_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_bf16_gemm_q4_g64_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_bf16_gemm_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_bf16_narrow_nt_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-    .{ .graph = graph_nax_bf16_narrow_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
-};
+pub const DEVICE_SMOKE_GRAPHS = fusion.gen_table.collectDeviceGraphs(@This(), GROUP_DEFAULTS);
+pub const PHASE1_AOT_MATRIX = fusion.gen_table.collectAotMatrix(@This(), GROUP_DEFAULTS);
 
 pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
     return fus_graphs.graphGroupIn(&DEVICE_SMOKE_GRAPHS, root_id);

@@ -973,11 +973,11 @@ test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate a
     {
         var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0xBF16_0840 });
         defer case.deinit();
-        const op_x = try case.input("x", .bfloat16, &.{ 16, 64 }, .{ .layout = .packed_no_contract });
+        const op_x = try case.input("x", .bfloat16, &.{ 16, 128 }, .{ .layout = .packed_no_contract });
         const op_x_bad_k = try case.input("x_bad_k", .bfloat16, &.{ 16, 32 }, .{ .layout = .packed_no_contract });
-        const op_wq = try case.input("wq", .uint32, &.{ 64, 8 }, .{ .layout = .packed_no_contract });
-        const op_ws = try case.input("ws", .bfloat16, &.{ 64, 1 }, .{ .layout = .packed_no_contract });
-        const op_wb = try case.input("wb", .bfloat16, &.{ 64, 1 }, .{ .layout = .packed_no_contract });
+        const op_wq = try case.input("wq", .uint32, &.{ 64, 16 }, .{ .layout = .packed_no_contract });
+        const op_ws = try case.input("ws", .bfloat16, &.{ 64, 2 }, .{ .layout = .packed_no_contract });
+        const op_wb = try case.input("wb", .bfloat16, &.{ 64, 2 }, .{ .layout = .packed_no_contract });
         const op_b = try case.input("b", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
         const op_y = try case.output("y", .bfloat16, &.{ 16, 64 }, .{ .layout = .packed_no_contract });
 

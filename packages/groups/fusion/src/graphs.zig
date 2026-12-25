@@ -10,6 +10,7 @@ const std = @import("std");
 const c = @import("contract.zig");
 const tree = @import("tree.zig");
 const params = @import("params.zig");
+const gen_table = @import("gen_table.zig");
 pub const mlx = @import("mlx_graphs.zig");
 pub const mlx_compiled = @import("mlx_compiled_graphs.zig");
 
@@ -674,6 +675,11 @@ const GEMV_CORE_CONTRACT: c.NodeContract = .{
 // ── Phase 1 Canonical Graphs ─────────────────────────────────────────────────
 
 /// 5-node decode chain: GEMV(down_proj, .weight = DequantF32 <- FwhtBlock <- Hint8Loader, .store = ResidualAdd).
+pub const meta_down_proj_hint8_residual: gen_table.GraphMeta = .{
+    .aot_backends = &.{ .metal, .cuda, .hip, .rdna4_hsa },
+    .emit_device = false,
+    .group = .smoke,
+};
 pub const graph_down_proj_hint8_residual: tree.Graph = .{
     .single = .{
         .gemv = .{
@@ -701,6 +707,11 @@ pub const graph_down_proj_hint8_residual: tree.Graph = .{
 
 /// Standalone quickformats decode = MapCore{ .in = LoaderTree, .store = StoreBf16 }.
 /// MapCore passes `f32` from `.in` loader to `.store` epilogue (`store_bf16` rounds to `bf16`).
+pub const meta_map_hint8_to_bf16: gen_table.GraphMeta = .{
+    .aot_backends = &.{ .metal, .cuda },
+    .emit_device = false,
+    .group = .smoke,
+};
 pub const graph_map_hint8_to_bf16: tree.Graph = .{
     .single = .{
         .map = .{
@@ -756,6 +767,11 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
 };
 
 /// Phase 1 fusion (1): `Linear(.act = RmsScalePrologue, .weight = Bf16Loader, .store = StoreBf16Elem)`.
+pub const meta_linear_rms_scale: gen_table.GraphMeta = .{
+    .aot_backends = &.{ .metal, .cuda },
+    .emit_device = false,
+    .group = .smoke,
+};
 pub const graph_linear_rms_scale: tree.Graph = .{
     .single = .{
         .gemv = .{
@@ -782,6 +798,11 @@ pub const graph_linear_rms_scale: tree.Graph = .{
 };
 
 /// Phase 1 fusion (2): `Linear(down, .store = ResidualAdd)`.
+pub const meta_linear_down_residual: gen_table.GraphMeta = .{
+    .aot_backends = &.{ .metal, .rdna4_hsa },
+    .emit_device = false,
+    .group = .smoke,
+};
 pub const graph_linear_down_residual: tree.Graph = .{
     .single = .{
         .gemv = .{
@@ -808,6 +829,11 @@ pub const graph_linear_down_residual: tree.Graph = .{
 };
 
 /// Phase 1 fusion (3): `RoPE(.epilogue = AppendKV)`.
+pub const meta_rope_append_kv: gen_table.GraphMeta = .{
+    .aot_backends = &.{ .metal, .hip },
+    .emit_device = false,
+    .group = .smoke,
+};
 pub const graph_rope_append_kv: tree.Graph = .{
     .single = .{
         .rope = .{
@@ -859,6 +885,7 @@ pub const graph_rope_append_kv: tree.Graph = .{
 
 /// Portable device smoke graph 1 (empty-hook zero-overhead proof):
 /// `MapCore(.in = Bf16ElemLoader, .store = StoreBf16Elem)` with all prologue/epilogue chains null.
+pub const meta_smoke_map_identity: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_smoke_map_identity: tree.Graph = .{
     .single = .{
         .map = .{
@@ -924,6 +951,7 @@ pub const graph_smoke_map_identity: tree.Graph = .{
 
 /// Portable device smoke graph 2 (chained prologue hook + `scalar_f32` param):
 /// `MapCore(.in = ScaleF32Hook <- Bf16ElemLoader, .store = StoreBf16Elem)`.
+pub const meta_smoke_map_scaled: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_smoke_map_scaled: tree.Graph = .{
     .single = .{
         .map = .{
@@ -962,6 +990,7 @@ pub const SMOKE_TYPED_SMEM_DECLS = [_]c.SmemArrayDecl{
     .{ .name = "s_au32", .elem_type = .atomic_u32, .count = 32 },
 };
 
+pub const meta_smoke_map_typed_smem_tidx: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_smoke_map_typed_smem_tidx: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initTypedSmem(
@@ -1022,6 +1051,7 @@ pub const graph_smoke_map_typed_smem_tidx: tree.Graph = .{
 
 /// Portable device smoke graph 3 (empty optional slot zero-overhead proof):
 /// `RopeCore(.epilogue = null)` exercises the empty-slot identity evaluator (`eval_epilogue`).
+pub const meta_smoke_rope_empty: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_smoke_rope_empty: tree.Graph = .{
     .single = .{
         .rope = .{
@@ -1077,6 +1107,9 @@ pub const AotMatrixEntry = struct {
     /// First-class kernel group tag; `contract.pipelineMathMode(math_order, group)` is the single
     /// owner of the compile `MathMode` (zero copied mode fields across matrix entries).
     group: c.KernelGroup,
+    /// Optional explicit multi-mode AOT list for `mlx_*`-reachable native graphs; `null` uses
+    /// `contract.pipelineMathMode(math_order, group)`.
+    modes: ?[]const c.MathMode,
 };
 
 /// Explicit multi-mode AOT entry for `mlx_*`-reachable native graphs that precompile in more
@@ -1088,84 +1121,254 @@ pub const GraphModeSpec = struct {
 
 /// Graphs with complete portable device core + hook `.qkh.hpp` implementations emitted by
 /// `qs-fusion-gen --device-msl` into the build-time generated `qs_fusion_generated` module.
-pub const DEVICE_SMOKE_GRAPHS_HEAD = [_]AotMatrixEntry{
-    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+/// Auto-collected from every `pub const graph_*: tree.Graph` in this module plus
+/// `mlx_compiled.MATRIX` and `mlx.MATRIX` (single source of truth; no hand-kept lists).
+const GROUP_DEFAULTS: gen_table.GroupDefaults = .{ .group = .qwen4 };
+
+// External downstream consumer declarations (turbonax `groups/dflash2`):
+// kept as graph/node definitions without emitting in-repo AOT or Metal units (#1644).
+
+const FULL_CONTEXT: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = true,
+    .batch_idx = true,
+    .group_idx = true,
+    .lane_idx = true,
+    .warp_idx = true,
+    .row_len = true,
+    .head_idx = true,
 };
 
-pub const DEVICE_SMOKE_GRAPHS_TAIL = [_]AotMatrixEntry{
-    .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x2_row_prepass_rmsnorm, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x8_route_histogram, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x9_fixed_point_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x11_tree_window_mask, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x12_causal_conv_stencil, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x13_dual_stream_loader, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x14_row_argmax, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x15_bounded_topk, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-} ++ mlx_compiled.MATRIX ++ mlx.MATRIX;
-
-pub const DEVICE_SMOKE_GRAPHS = DEVICE_SMOKE_GRAPHS_HEAD ++ DEVICE_SMOKE_GRAPHS_TAIL;
-
-/// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
-/// OpContract unfused output dtypes and verdict-ledger parity evidence).
-/// `qs-fusion-gen --all` consumes this table alongside each owner package's matrix.
-pub const PHASE1_AOT_MATRIX_HEAD = [_]AotMatrixEntry{
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .hip, .group = .smoke },
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .rdna4_hsa, .group = .smoke },
-    .{ .graph = graph_map_hint8_to_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_map_hint8_to_bf16, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_linear_rms_scale, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_linear_rms_scale, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_linear_down_residual, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_linear_down_residual, .math_order = .fast_lossless, .backend = .rdna4_hsa, .group = .smoke },
-    .{ .graph = graph_rope_append_kv, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_rope_append_kv, .math_order = .fast_lossless, .backend = .hip, .group = .smoke },
-    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+const PR1B_IN_SLOT_BF16: c.SlotContract = .{
+    .accepted_granularity = .element,
+    .accepted_tiles = &TILE_1x64x16,
+    .accepted_type_pairs = &.{ .{ .in = VT_BF16, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_F32 } },
+    .accepted_width_ratio = RATIO_1_1,
+    .accepted_transforms = c.TransformSet.only_none,
+    .available_context = FULL_CONTEXT,
+    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+    .supports_load_before_prologue = false,
 };
 
-pub const PHASE1_AOT_MATRIX_TAIL = [_]AotMatrixEntry{
-    // Class-B Fusion Extensions X1-X5 — portable across Metal, CUDA, HIP, RDNA4
-    .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_x2_row_prepass_rmsnorm, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x2_row_prepass_rmsnorm, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    // Class-B Fusion Extensions X8, X9, X11-X16 — Metal-only until non-Metal execution exists
-    .{ .graph = graph_x8_route_histogram, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x9_fixed_point_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x11_tree_window_mask, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x12_causal_conv_stencil, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x13_dual_stream_loader, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x14_row_argmax, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x15_bounded_topk, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-} ++ mlx_compiled.MATRIX ++ mlx.MATRIX;
+const PR1B_STORE_SLOT_BF16: c.SlotContract = .{
+    .accepted_granularity = .element,
+    .accepted_tiles = &TILE_1x64x16,
+    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+    .accepted_width_ratio = RATIO_1_1,
+    .accepted_transforms = c.TransformSet.only_none,
+    .available_context = FULL_CONTEXT,
+    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+    .supports_load_before_prologue = false,
+};
 
-pub const PHASE1_AOT_MATRIX = PHASE1_AOT_MATRIX_HEAD ++ PHASE1_AOT_MATRIX_TAIL;
+pub const node_split_gate_up_swiglu: tree.KernelNode = .{
+    .id = "split_gate_up_swiglu",
+    .contract = .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "gu", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "inter", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "SplitGateUpSwigluLoader",
+        .cpp_header = "fusion/drf04_hooks.qkh.hpp",
+    },
+    .cpu_ref = refMapCore,
+    .impls = METAL_ONLY_BACKEND,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_store_bf16_hw_elem: tree.KernelNode = .{
+    .id = "store_bf16_hw_elem",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "act", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "StoreBf16HwElem",
+        .cpp_header = "fusion/drf04_hooks.qkh.hpp",
+    },
+    .cpu_ref = refStoreBf16,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const meta_drf04_swiglu: gen_table.GraphMeta = .{
+    .aot_backends = &.{},
+    .emit_device = false,
+    .group = .qwen4,
+};
+pub const graph_drf04_swiglu: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf04_swiglu",
+            .contract = graph_smoke_map_identity.single.map.contract,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
+            .metal_std = .metal3_2,
+            .cpu_ref = refMapCore,
+            .impls = METAL_ONLY_BACKEND,
+            .consumed_slots = tree.MapConsumedSlots.standard,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
+            .slots = .{
+                .in = &node_split_gate_up_swiglu,
+                .store = &node_store_bf16_hw_elem,
+            },
+            .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
+        },
+    },
+};
+
+const HEAD_NORM_ROPE_CONTRACT: c.NodeContract = .{
+    .role = .core_map,
+    .in_arity = 1,
+    .out_arity = 1,
+    .granularity = .element,
+    .supported_tiles = &TILE_1x64x16,
+    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+    .width_ratio = RATIO_1_1,
+    .output_transform = .none,
+    .operands = &.{
+        .{ .name = "q_norm", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+        .{ .name = "k_norm", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+        .{ .name = "pos_arr", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        .{ .name = "hq", .spec = .scalar_u32, .required = true },
+        .{ .name = "hkv", .spec = .scalar_u32, .required = true },
+        .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
+        .{ .name = "head_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "pos_is_array", .spec = .scalar_u32, .required = true },
+        .{ .name = "trad", .spec = .scalar_u32, .required = true },
+        .{ .name = "eps", .spec = .scalar_f32, .required = true },
+        .{ .name = "log_theta", .spec = .scalar_f32, .required = true },
+    },
+    .needs_context = c.ContextMask.empty,
+    .load_schedule = .default,
+    .block_m = 1,
+    .block_k = 1,
+    .cpp_symbol = "HeadNormRopeCore",
+    .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+};
+
+pub const node_packed_head_loader: tree.KernelNode = .{
+    .id = "packed_head_loader",
+    .contract = .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "packed_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = true, .group_idx = true, .lane_idx = false, .warp_idx = true, .row_len = true, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PackedHeadLoader",
+        .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+    },
+    .cpu_ref = refMapCore,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const node_qkv_split_store: tree.KernelNode = .{
+    .id = "qkv_split_store",
+    .contract = .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "k_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "v_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = true, .group_idx = true, .lane_idx = false, .warp_idx = true, .row_len = true, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "QkvSplitStore",
+        .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
+    },
+    .cpu_ref = refStoreBf16,
+    .impls = ALL_BACKENDS,
+    .prologue = null,
+    .epilogue = null,
+};
+
+pub const meta_drf05_qkv_norm_rope: gen_table.GraphMeta = .{
+    .aot_backends = &.{},
+    .emit_device = false,
+    .group = .qwen4,
+};
+pub const graph_drf05_qkv_norm_rope: tree.Graph = .{
+    .single = .{
+        .map = .{
+            .id = "drf05_qkv_norm_rope",
+            .contract = HEAD_NORM_ROPE_CONTRACT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
+            .smem_decls = &.{},
+            .metal_attrs = .full,
+            .metal_std = .metal3_2,
+            .cpu_ref = refMapCore,
+            .impls = METAL_ONLY_BACKEND,
+            .consumed_slots = tree.MapConsumedSlots.standard,
+            .index_slots = tree.MapIndexSlots.none,
+            .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
+            .slots = .{ .in = &node_packed_head_loader, .store = &node_qkv_split_store },
+            .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
+        },
+    },
+};
+
+pub const DEVICE_SMOKE_GRAPHS =
+    gen_table.collectDeviceGraphs(@This(), GROUP_DEFAULTS) ++
+    mlx_compiled.MATRIX ++
+    mlx.MATRIX;
+
+/// Single-source Phase 1 AOT build matrix, auto-collected from every `pub const graph_*: tree.Graph`
+/// declaration with per-graph backend/group/mode metadata standing beside each graph.
+pub const PHASE1_AOT_MATRIX =
+    gen_table.collectAotMatrix(@This(), GROUP_DEFAULTS) ++
+    mlx_compiled.MATRIX ++
+    mlx.MATRIX;
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
     return switch (graph) {
@@ -1478,6 +1681,7 @@ pub const node_x1_fwht_scale: tree.KernelNode = tree.KernelNode.init(
 );
 
 /// X1: Single-owner SplitMix64 sign + orthonormal H256 FWHT + in-block absmax (`out_scales`) + RNE int8 store.
+pub const meta_x1_fwht256_quant_i8: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x1_fwht256_quant_i8: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -1649,6 +1853,7 @@ pub const node_x2_rms_inv_prepass: tree.KernelNode = tree.KernelNode.init(
 );
 
 /// X2: O(row_len) 256-thread (8x32) warp-tree RMSNorm row prepass + weight scale + BF16 store.
+pub const meta_x2_row_prepass_rmsnorm: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x2_row_prepass_rmsnorm: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -1770,6 +1975,7 @@ const SMOKE_MAP_SLOT_CONTRACTS: tree.MapSlotContracts = .{
 };
 
 /// X3 part 1: Multi-output TeeStore writing `out_primary` and `out_secondary` in 1 launch.
+pub const meta_x3_tee_store: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x3_tee_store: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(
@@ -1789,6 +1995,7 @@ pub const graph_x3_tee_store: tree.Graph = .{
 
 /// X3 part 2: Horizontal sibling fusion — TG 0 runs scaled map (`out_buf`), TG 1 runs
 /// dual-output TeeStore (`out_primary` + `out_secondary`), sharing read-only `x_in` in 1 launch.
+pub const meta_x3_horizontal_sibling: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x3_horizontal_sibling: tree.Graph = .{
     .horizontal = .{
         .id = "x3_horizontal_sibling",
@@ -1912,6 +2119,7 @@ pub const node_x4_indexed_scatter: tree.KernelNode = tree.KernelNode.init(
 );
 
 /// X4: Bounds-checked indirect index-list gather loader + index-list scatter epilogue.
+pub const meta_x4_indexed_gather_scatter: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x4_indexed_gather_scatter: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(
@@ -2027,6 +2235,7 @@ pub const node_x5_grouped_combine: tree.KernelNode = tree.KernelNode.init(
 );
 
 /// X5: Grouped-output FMA weighted reduction (bit-exact with production `qs_llm_combine_bf16`).
+pub const meta_x5_grouped_combine: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x5_grouped_combine: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -2194,6 +2403,7 @@ pub const node_x8_route_histogram_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x8_route_histogram: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x8_route_histogram: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -2262,6 +2472,7 @@ pub const node_x9_fixed_point_scatter: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x9_fixed_point_scatter: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x9_fixed_point_scatter: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(
@@ -2329,6 +2540,7 @@ pub const node_x11_tree_window_mask: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x11_tree_window_mask: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x11_tree_window_mask: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -2377,6 +2589,7 @@ pub const node_x12_causal_conv_stencil: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x12_causal_conv_stencil: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x12_causal_conv_stencil: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(
@@ -2425,6 +2638,7 @@ pub const node_x13_dual_stream_loader: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x13_dual_stream_loader: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x13_dual_stream_loader: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(
@@ -2512,6 +2726,7 @@ pub const node_x14_row_argmax: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x14_row_argmax: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x14_row_argmax: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -2562,6 +2777,7 @@ pub const node_x15_bounded_topk: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x15_bounded_topk: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x15_bounded_topk: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -2612,6 +2828,7 @@ pub const node_x16_int8_dequant: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x16_int8_per_channel: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x16_int8_per_channel: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(

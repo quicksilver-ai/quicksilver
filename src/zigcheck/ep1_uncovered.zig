@@ -614,7 +614,6 @@ pub const groups_codegen = [_]root.Site{
     .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitHeaderForRoot" },
     .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitManifestTsv" },
     .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "loadFusionKernelFiles" },
-    .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "recordHeaderManifest" },
     .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "unitIncludeName" },
     .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "buildDirectMapSource" },
     .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "buildDirectRopeSource" },
