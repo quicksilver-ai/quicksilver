@@ -78,6 +78,7 @@ pub const GgmlType = enum(u32) {
     q5_k = 13,
     q6_k = 14,
     q8_k = 15,
+    iq4_xs = 23,
     bf16 = 30,
 
     /// Number of elements per quantization block along `dims[0]`.
@@ -118,6 +119,7 @@ pub const GgmlType = enum(u32) {
             .q4_k => .gguf_q4_k,
             .q5_k => .gguf_q5_k,
             .q6_k => .gguf_q6_k,
+            .iq4_xs => .gguf_iq4_xs,
             .q4_1, .q5_0, .q5_1, .q8_1, .q8_k => null,
         };
     }
@@ -135,6 +137,7 @@ pub const GgmlType = enum(u32) {
             .gguf_q4_k => .q4_k,
             .gguf_q5_k => .q5_k,
             .gguf_q6_k => .q6_k,
+            .gguf_iq4_xs => .iq4_xs,
             else => null,
         };
     }
