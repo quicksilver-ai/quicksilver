@@ -1,0 +1,23 @@
+package:
+  name: quickgroup-rdna-recurrent
+  version: 0.1.0
+  publish: false
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Native AMD RDNA assembly recurrent / Gated DeltaNet kernels (gfx1151, gfx1201); endpoints: [hip, rdna4] are package-matching labels for quickdevice's current mappings, not a runtime choice (#310)"
+
+
+endpoints:
+  - hip
+  - rdna4
+
+scripts:
+  test: zig build quickgroup-rdna-recurrent-test
+
+dependencies:
+  quickgroup-common:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/common
+    version: "^0.1.0"

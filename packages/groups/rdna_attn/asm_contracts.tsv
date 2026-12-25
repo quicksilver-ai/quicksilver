@@ -8,3 +8,9 @@ kernels/gfx1151/qsa_topk.s	gfx1151	k_qsa_topk	17920	32	80	-	32	r32=0,r16=0,d32=3
 kernels/gfx1201/qsa_topk.s	gfx1201	k_qsa_topk	17920	32	80	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1151/qsa_score.s	gfx1151	k_qsa_score	0	40	73	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/qsa_score.s	gfx1201	k_qsa_score	0	40	73	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qsa_attn.s	gfx1151	k_qsa_attn	0	64	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/qsa_attn.s	gfx1201	k_qsa_attn	0	64	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qsa_combine.s	gfx1151	k_qsa_combine	0	40	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/qsa_combine.s	gfx1201	k_qsa_combine	0	40	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/qsa_attn_pf.s	gfx1151	k_qsa_attn_pf	0	64	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/qsa_attn_pf.s	gfx1201	k_qsa_attn_pf	0	64	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x

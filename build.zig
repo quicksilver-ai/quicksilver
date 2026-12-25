@@ -3929,6 +3929,25 @@ pub fn build(b: *std.Build) void {
     kg_rdna_drafter_step.dependOn(&run_kg_rdna_drafter.step);
     test_step.dependOn(kg_rdna_drafter_step);
 
+    // Native AMD RDNA assembly recurrent / Gated DeltaNet group (#207).
+    const kg_rdna_recurrent_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_recurrent/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+        },
+    });
+    kg_rdna_recurrent_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = gen_units_dir.path(b, "backends/rdna_recurrent.tsv"),
+    });
+    const kg_rdna_recurrent_tests = addQsTest(b, "quickgroup-rdna-recurrent-test", kg_rdna_recurrent_mod, filters);
+    const run_kg_rdna_recurrent = b.addRunArtifact(kg_rdna_recurrent_tests);
+    const kg_rdna_recurrent_step = b.step("quickgroup-rdna-recurrent-test", "Run quickgroup-rdna-recurrent provenance, ABI, and CPU reference tests");
+    kg_rdna_recurrent_step.dependOn(&run_kg_rdna_recurrent.step);
+    test_step.dependOn(kg_rdna_recurrent_step);
+
     // Standalone direct-ROCr HSA parity harness for AMD RDNA kernel groups (#207, #310).
     const rdna_hsa_parity_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/rdna_hsa_parity_main.zig"),

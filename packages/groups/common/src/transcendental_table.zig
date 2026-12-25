@@ -516,6 +516,29 @@ pub const TranscendentalTable = struct {
     }
 };
 
+/// Single-owner unary transcendental evaluator for RDNA CPU references:
+/// uses verified `QST1` hardware tables when supplied (0-ULP bit-exact with hardware),
+/// falling back to `ieeeF64Ref` for host CI unit tests before/without table files.
+pub const UnaryOracle = struct {
+    rcp: ?*const TranscendentalTable = null,
+    rsq: ?*const TranscendentalTable = null,
+    exp: ?*const TranscendentalTable = null,
+    log: ?*const TranscendentalTable = null,
+
+    pub const IEEE_FALLBACK: UnaryOracle = .{};
+
+    pub inline fn evalF32(self: UnaryOracle, comptime op: UnaryOp, x: f32) f32 {
+        const tbl = switch (op) {
+            .rcp => self.rcp,
+            .rsq => self.rsq,
+            .exp => self.exp,
+            .log => self.log,
+        };
+        if (tbl) |t| return t.evalF32(x);
+        return @bitCast(ieeeF64Ref(op, @bitCast(x)));
+    }
+};
+
 /// Streaming builder that consumes contiguous GPU output chunks (`base_u32 .. base_u32 + len`),
 /// computes `full_sha256`, records coalesced constant runs / exact patches (and `exp` 2-bit small
 /// deltas), and tracks per-exponent mismatch counts for diagnostics.

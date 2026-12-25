@@ -14,6 +14,8 @@ const common_header = @import("quickgroup_common_header");
 const common = @import("quickgroup_common");
 
 pub const hsaco = common.hsaco_validator;
+pub const tt = common.transcendental_table;
+pub const UnaryOracle = tt.UnaryOracle;
 
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
@@ -25,6 +27,12 @@ pub const QSA_TOPK_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_top
 pub const QSA_TOPK_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_topk.s");
 pub const QSA_SCORE_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_score.s");
 pub const QSA_SCORE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_score.s");
+pub const QSA_ATTN_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_attn.s");
+pub const QSA_ATTN_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_attn.s");
+pub const QSA_COMBINE_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_combine.s");
+pub const QSA_COMBINE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_combine.s");
+pub const QSA_ATTN_PF_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_attn_pf.s");
+pub const QSA_ATTN_PF_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_attn_pf.s");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 
@@ -116,6 +124,113 @@ pub const QSA_SCORE_GFX1151_CONTRACT: hsaco.AsmKernelContract =
 pub const QSA_SCORE_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_score.s");
 
+/// QSA GQA attention geometry (`k_qsa_attn`, `k_qsa_combine`, `k_qsa_attn_pf`):
+/// 16 Q heads grouped 8:1 onto 2 KV heads, head_dim = 256, max 33 split-K chunks of 64 cells.
+pub const ATTN_Q_HEADS: usize = 16;
+pub const ATTN_KV_HEADS: usize = 2;
+pub const ATTN_HEAD_DIM: usize = 256;
+pub const ATTN_Q_ROW_ELEMS: usize = ATTN_Q_HEADS * ATTN_HEAD_DIM; // 4096
+pub const ATTN_KV_ROW_ELEMS: usize = ATTN_KV_HEADS * ATTN_HEAD_DIM; // 512
+pub const ATTN_MAX_CHUNKS: usize = 33;
+pub const ATTN_CHUNK_CELLS: usize = 64;
+pub const ATTN_WORKGROUP_SIZE: u16 = 256;
+pub const COMBINE_WORKGROUP_SIZE: u16 = 32;
+pub const ATTN_MAX_ROWS_SPLIT: u32 = 992; // wg = nrows * 66 < 65536 (magic mul_hi divider exact range)
+
+pub const ATTN_LOG2E_BITS: u32 = 0x3fb8_aa3b;
+pub const ATTN_NLOG2E_BITS: u32 = 0xbfb8_aa3b;
+pub const ATTN_INIT_M_BITS: u32 = 0xf100_0000; // -2^99
+pub const ATTN_LOG2E: f32 = @bitCast(ATTN_LOG2E_BITS);
+pub const ATTN_NLOG2E: f32 = @bitCast(ATTN_NLOG2E_BITS);
+pub const ATTN_INIT_M: f32 = @bitCast(ATTN_INIT_M_BITS);
+
+/// 64-byte kernarg ABI for `k_qsa_attn`.
+pub const QsaAttnKernarg = extern struct {
+    q_ptr: u64,
+    k_cache_ptr: u64,
+    v_cache_ptr: u64,
+    sel_ptr: u64,
+    part_o_ptr: u64,
+    part_ml_ptr: u64,
+    pos0: u32,
+    nrows: u32,
+    scale: f32,
+    pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(QsaAttnKernarg) != 64) @compileError("QsaAttnKernarg must be 64 bytes");
+    if (@offsetOf(QsaAttnKernarg, "q_ptr") != 0x00) @compileError("q_ptr offset mismatch");
+    if (@offsetOf(QsaAttnKernarg, "k_cache_ptr") != 0x08) @compileError("k_cache_ptr offset mismatch");
+    if (@offsetOf(QsaAttnKernarg, "v_cache_ptr") != 0x10) @compileError("v_cache_ptr offset mismatch");
+    if (@offsetOf(QsaAttnKernarg, "sel_ptr") != 0x18) @compileError("sel_ptr offset mismatch");
+    if (@offsetOf(QsaAttnKernarg, "part_o_ptr") != 0x20) @compileError("part_o_ptr offset mismatch");
+    if (@offsetOf(QsaAttnKernarg, "part_ml_ptr") != 0x28) @compileError("part_ml_ptr offset mismatch");
+    if (@offsetOf(QsaAttnKernarg, "pos0") != 0x30) @compileError("pos0 offset mismatch");
+    if (@offsetOf(QsaAttnKernarg, "nrows") != 0x34) @compileError("nrows offset mismatch");
+    if (@offsetOf(QsaAttnKernarg, "scale") != 0x38) @compileError("scale offset mismatch");
+}
+
+/// 40-byte kernarg ABI for `k_qsa_combine`.
+pub const QsaCombineKernarg = extern struct {
+    out_ptr: u64,
+    gate_ptr: u64,
+    part_o_ptr: u64,
+    part_ml_ptr: u64,
+    pos0: u32,
+    nrows: u32,
+};
+
+comptime {
+    if (@sizeOf(QsaCombineKernarg) != 40) @compileError("QsaCombineKernarg must be 40 bytes");
+    if (@offsetOf(QsaCombineKernarg, "out_ptr") != 0x00) @compileError("out_ptr offset mismatch");
+    if (@offsetOf(QsaCombineKernarg, "gate_ptr") != 0x08) @compileError("gate_ptr offset mismatch");
+    if (@offsetOf(QsaCombineKernarg, "part_o_ptr") != 0x10) @compileError("part_o_ptr offset mismatch");
+    if (@offsetOf(QsaCombineKernarg, "part_ml_ptr") != 0x18) @compileError("part_ml_ptr offset mismatch");
+    if (@offsetOf(QsaCombineKernarg, "pos0") != 0x20) @compileError("pos0 offset mismatch");
+    if (@offsetOf(QsaCombineKernarg, "nrows") != 0x24) @compileError("nrows offset mismatch");
+}
+
+/// 64-byte kernarg ABI for `k_qsa_attn_pf` (single-pass prefill QSA + fused sigmoid gate).
+pub const QsaAttnPfKernarg = extern struct {
+    out_ptr: u64,
+    q_ptr: u64,
+    k_cache_ptr: u64,
+    v_cache_ptr: u64,
+    gate_ptr: u64,
+    sel_ptr: u64,
+    pos0: u32,
+    nrows: u32,
+    scale: f32,
+    pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(QsaAttnPfKernarg) != 64) @compileError("QsaAttnPfKernarg must be 64 bytes");
+    if (@offsetOf(QsaAttnPfKernarg, "out_ptr") != 0x00) @compileError("out_ptr offset mismatch");
+    if (@offsetOf(QsaAttnPfKernarg, "q_ptr") != 0x08) @compileError("q_ptr offset mismatch");
+    if (@offsetOf(QsaAttnPfKernarg, "k_cache_ptr") != 0x10) @compileError("k_cache_ptr offset mismatch");
+    if (@offsetOf(QsaAttnPfKernarg, "v_cache_ptr") != 0x18) @compileError("v_cache_ptr offset mismatch");
+    if (@offsetOf(QsaAttnPfKernarg, "gate_ptr") != 0x20) @compileError("gate_ptr offset mismatch");
+    if (@offsetOf(QsaAttnPfKernarg, "sel_ptr") != 0x28) @compileError("sel_ptr offset mismatch");
+    if (@offsetOf(QsaAttnPfKernarg, "pos0") != 0x30) @compileError("pos0 offset mismatch");
+    if (@offsetOf(QsaAttnPfKernarg, "nrows") != 0x34) @compileError("nrows offset mismatch");
+    if (@offsetOf(QsaAttnPfKernarg, "scale") != 0x38) @compileError("scale offset mismatch");
+}
+
+pub const QSA_ATTN_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_attn.s");
+pub const QSA_ATTN_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_attn.s");
+pub const QSA_COMBINE_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_combine.s");
+pub const QSA_COMBINE_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_combine.s");
+pub const QSA_ATTN_PF_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_attn_pf.s");
+pub const QSA_ATTN_PF_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_attn_pf.s");
+
 comptime {
     for ([_]hsaco.AsmKernelContract{ QSA_TOPK_GFX1151_CONTRACT, QSA_TOPK_GFX1201_CONTRACT }) |c| {
         if (c.kernarg_bytes != @sizeOf(QsaTopkKernarg)) {
@@ -128,6 +243,30 @@ comptime {
     for ([_]hsaco.AsmKernelContract{ QSA_SCORE_GFX1151_CONTRACT, QSA_SCORE_GFX1201_CONTRACT }) |c| {
         if (c.kernarg_bytes != @sizeOf(QsaScoreKernarg)) {
             @compileError("asm_contracts.tsv kernarg_bytes disagrees with QsaScoreKernarg");
+        }
+        if (!c.fp_mode.isPreciseCompatible()) {
+            @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
+        }
+    }
+    for ([_]hsaco.AsmKernelContract{ QSA_ATTN_GFX1151_CONTRACT, QSA_ATTN_GFX1201_CONTRACT }) |c| {
+        if (c.kernarg_bytes != @sizeOf(QsaAttnKernarg)) {
+            @compileError("asm_contracts.tsv kernarg_bytes disagrees with QsaAttnKernarg");
+        }
+        if (!c.fp_mode.isPreciseCompatible()) {
+            @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
+        }
+    }
+    for ([_]hsaco.AsmKernelContract{ QSA_COMBINE_GFX1151_CONTRACT, QSA_COMBINE_GFX1201_CONTRACT }) |c| {
+        if (c.kernarg_bytes != @sizeOf(QsaCombineKernarg)) {
+            @compileError("asm_contracts.tsv kernarg_bytes disagrees with QsaCombineKernarg");
+        }
+        if (!c.fp_mode.isPreciseCompatible()) {
+            @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
+        }
+    }
+    for ([_]hsaco.AsmKernelContract{ QSA_ATTN_PF_GFX1151_CONTRACT, QSA_ATTN_PF_GFX1201_CONTRACT }) |c| {
+        if (c.kernarg_bytes != @sizeOf(QsaAttnPfKernarg)) {
+            @compileError("asm_contracts.tsv kernarg_bytes disagrees with QsaAttnPfKernarg");
         }
         if (!c.fp_mode.isPreciseCompatible()) {
             @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
@@ -496,6 +635,387 @@ pub fn qsaScoreRef(
     }
 }
 
+pub const AttnDispatchError = error{
+    ZeroRows,
+    RowsOverflow,
+    PositionOverflow,
+    QueryTooSmall,
+    KvCacheTooSmall,
+    SelTooSmall,
+    GateTooSmall,
+    PartOTooSmall,
+    PartMlTooSmall,
+    OutTooSmall,
+    SelectedCellOutOfRange,
+};
+
+/// Number of kept KV cells attended by position `r = pos0 + row` under the QSA cell rule:
+/// dense (`nv = (r+1)>>2 <= 512`): `r + 1`; sparse (`nv > 512`): `2048 + ((r + 1) & 3)`.
+pub fn attnRowCells(r: u32) u32 {
+    const rp1 = r + 1;
+    const nv = rp1 >> 2;
+    return if (nv <= TOPK) rp1 else 2048 + (rp1 & 3);
+}
+
+/// Number of 64-cell split-K chunks for position `r` (`1..33`).
+pub fn attnRowChunks(r: u32) u32 {
+    return (attnRowCells(r) + 63) >> 6;
+}
+
+/// Exact hardware wave32 XOR-butterfly sum matching `qsa_attn.s` / `qsa_combine.s` / `qsa_attn_pf.s`:
+/// `quad_perm:[1,0,3,2]` (`^1`), `quad_perm:[2,3,0,1]` (`^2`), `row_xmask:4` (`^4`),
+/// `row_xmask:8` (`^8`), `permlanex16` (`^16`).
+fn hwWaveSumXor(vals: *const [32]f32) f32 {
+    var cur: [32]f32 = vals.*;
+    var nxt: [32]f32 = undefined;
+    inline for ([_]usize{ 1, 2, 4, 8, 16 }) |step| {
+        for (0..32) |l| nxt[l] = cur[l] + cur[l ^ step];
+        cur = nxt;
+    }
+    return cur[0];
+}
+
+fn hwWaveMaxXor(vals: *const [32]f32) f32 {
+    var cur: [32]f32 = vals.*;
+    var nxt: [32]f32 = undefined;
+    inline for ([_]usize{ 1, 2, 4, 8, 16 }) |step| {
+        for (0..32) |l| nxt[l] = @max(cur[l], cur[l ^ step]);
+        cur = nxt;
+    }
+    return cur[0];
+}
+
+fn hwMax3(a: f32, b: f32, c: f32) f32 {
+    return @max(@max(a, b), c);
+}
+
+fn qsaAttnCellId(r: u32, sel_row: []const u32, list_idx: usize) u32 {
+    const rp1 = r + 1;
+    const nv = rp1 >> 2;
+    if (nv <= TOPK) return @intCast(list_idx);
+    if (list_idx < 2048) {
+        const blk = sel_row[ROW_HEADER_U32 + (list_idx >> 2)];
+        return (blk << 2) + @as(u32, @intCast(list_idx & 3));
+    }
+    return (nv << 2) + @as(u32, @intCast(list_idx - 2048));
+}
+
+/// Core 4-cell-group online softmax pass over list range `[start_idx .. start_idx + cnt)`,
+/// matching the exact per-lane FMA, XOR-butterfly dot reduction, `v_max3_f32`, `v_exp_f32`,
+/// and `v_fmac_f32` accumulation order of `qsa_attn.s` and `qsa_attn_pf.s`.
+fn runAttnRange(
+    q_head: []const f32,
+    k_cache: []const f32,
+    v_cache: []const f32,
+    kv_head: usize,
+    r: u32,
+    sel_row: []const u32,
+    start_idx: usize,
+    cnt: usize,
+    scale_log2e: f32,
+    oracle: UnaryOracle,
+    out_o: *[ATTN_HEAD_DIM]f32,
+) AttnDispatchError!struct { m: f32, l: f32 } {
+    const kv_slots = k_cache.len / ATTN_KV_ROW_ELEMS;
+    var m: f32 = ATTN_INIT_M;
+    var l_acc: f32 = 0.0;
+    @memset(out_o, 0.0);
+
+    var i: usize = 0;
+    while (i < cnt) : (i += 4) {
+        const rem = cnt - i;
+        var cells: [4]usize = undefined;
+        for (0..4) |s| {
+            const idx = if (s < rem) start_idx + i + s else start_idx + i;
+            const c = qsaAttnCellId(r, sel_row, idx);
+            if (c >= kv_slots) return AttnDispatchError.SelectedCellOutOfRange;
+            cells[s] = c;
+        }
+
+        // Exact 4-slot dot products: each lane owns dims `{4l..4l+3, 128+4l..128+4l+3}`.
+        var t_scores: [4]f32 = undefined;
+        for (0..4) |s| {
+            if (s >= rem) {
+                t_scores[s] = -std.math.inf(f32);
+                continue;
+            }
+            const k_row = k_cache[cells[s] * ATTN_KV_ROW_ELEMS + kv_head * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+            var lane_dots: [32]f32 = undefined;
+            for (0..32) |lane| {
+                const a0 = lane * 4;
+                const b0 = 128 + lane * 4;
+                var d = q_head[a0] * k_row[a0];
+                d = @mulAdd(f32, q_head[a0 + 1], k_row[a0 + 1], d);
+                d = @mulAdd(f32, q_head[a0 + 2], k_row[a0 + 2], d);
+                d = @mulAdd(f32, q_head[a0 + 3], k_row[a0 + 3], d);
+                d = @mulAdd(f32, q_head[b0], k_row[b0], d);
+                d = @mulAdd(f32, q_head[b0 + 1], k_row[b0 + 1], d);
+                d = @mulAdd(f32, q_head[b0 + 2], k_row[b0 + 2], d);
+                d = @mulAdd(f32, q_head[b0 + 3], k_row[b0 + 3], d);
+                lane_dots[lane] = d;
+            }
+            t_scores[s] = hwWaveSumXor(&lane_dots) * scale_log2e;
+        }
+
+        const m_new = hwMax3(hwMax3(m, t_scores[0], t_scores[1]), t_scores[2], t_scores[3]);
+        const alpha = oracle.evalF32(.exp, m - m_new);
+        const p0 = oracle.evalF32(.exp, t_scores[0] - m_new);
+        const p1 = oracle.evalF32(.exp, t_scores[1] - m_new);
+        const p2 = oracle.evalF32(.exp, t_scores[2] - m_new);
+        const p3 = oracle.evalF32(.exp, t_scores[3] - m_new);
+
+        l_acc = (((l_acc * alpha) + p0) + p1) + p2;
+        l_acc = l_acc + p3;
+        m = m_new;
+
+        const v0 = v_cache[cells[0] * ATTN_KV_ROW_ELEMS + kv_head * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+        const v1 = v_cache[cells[1] * ATTN_KV_ROW_ELEMS + kv_head * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+        const v2 = v_cache[cells[2] * ATTN_KV_ROW_ELEMS + kv_head * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+        const v3 = v_cache[cells[3] * ATTN_KV_ROW_ELEMS + kv_head * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+        for (0..ATTN_HEAD_DIM) |d| {
+            var acc = out_o[d] * alpha;
+            acc = @mulAdd(f32, p0, v0[d], acc);
+            acc = @mulAdd(f32, p1, v1[d], acc);
+            acc = @mulAdd(f32, p2, v2[d], acc);
+            acc = @mulAdd(f32, p3, v3[d], acc);
+            out_o[d] = acc;
+        }
+    }
+    return .{ .m = m, .l = l_acc };
+}
+
+pub fn validateAttnDispatch(
+    pos0: u32,
+    nrows: u32,
+    q_len: usize,
+    k_len: usize,
+    v_len: usize,
+    sel_len: usize,
+    part_o_len: usize,
+    part_ml_len: usize,
+) AttnDispatchError!void {
+    if (nrows == 0) return AttnDispatchError.ZeroRows;
+    if (nrows > ATTN_MAX_ROWS_SPLIT) return AttnDispatchError.RowsOverflow;
+    const last_r = std.math.add(u32, pos0, nrows - 1) catch return AttnDispatchError.PositionOverflow;
+    const min_kv_slots = std.math.add(u32, last_r, 1) catch return AttnDispatchError.PositionOverflow;
+    const n: usize = @intCast(nrows);
+    if (q_len < n * ATTN_Q_ROW_ELEMS) return AttnDispatchError.QueryTooSmall;
+    if (k_len < @as(usize, min_kv_slots) * ATTN_KV_ROW_ELEMS or v_len < @as(usize, min_kv_slots) * ATTN_KV_ROW_ELEMS) {
+        return AttnDispatchError.KvCacheTooSmall;
+    }
+    if (sel_len < n * ROW_SEL_STRIDE_U32) return AttnDispatchError.SelTooSmall;
+    if (part_o_len < n * ATTN_Q_HEADS * ATTN_MAX_CHUNKS * ATTN_HEAD_DIM) return AttnDispatchError.PartOTooSmall;
+    if (part_ml_len < n * ATTN_Q_HEADS * ATTN_MAX_CHUNKS * 2) return AttnDispatchError.PartMlTooSmall;
+}
+
+/// Exact CPU reference for `k_qsa_attn` (split-K chunk partials).
+pub fn qsaAttnRef(
+    q: []const f32,
+    k_cache: []const f32,
+    v_cache: []const f32,
+    sel: []const u32,
+    part_o: []f32,
+    part_ml: []f32,
+    pos0: u32,
+    nrows: u32,
+    scale: f32,
+    oracle: UnaryOracle,
+) AttnDispatchError!void {
+    try validateAttnDispatch(pos0, nrows, q.len, k_cache.len, v_cache.len, sel.len, part_o.len, part_ml.len);
+    const scale_log2e = ATTN_LOG2E * scale;
+    for (0..@as(usize, @intCast(nrows))) |row| {
+        const r = pos0 + @as(u32, @intCast(row));
+        const n_cells: usize = @intCast(attnRowCells(r));
+        const n_chunks: usize = @intCast(attnRowChunks(r));
+        const sel_row = sel[row * ROW_SEL_STRIDE_U32 ..][0..ROW_SEL_STRIDE_U32];
+
+        for (0..ATTN_Q_HEADS) |h| {
+            const g = h >> 3;
+            const q_head = q[(row * ATTN_Q_HEADS + h) * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+            for (0..n_chunks) |chunk| {
+                const start_idx = chunk * ATTN_CHUNK_CELLS;
+                const cnt = @min(n_cells - start_idx, ATTN_CHUNK_CELLS);
+                const idx = (row * ATTN_Q_HEADS + h) * ATTN_MAX_CHUNKS + chunk;
+                const dst_o: *[ATTN_HEAD_DIM]f32 = part_o[idx * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+                const ml = try runAttnRange(q_head, k_cache, v_cache, g, r, sel_row, start_idx, cnt, scale_log2e, oracle, dst_o);
+                part_ml[idx * 2 + 0] = ml.m;
+                part_ml[idx * 2 + 1] = ml.l;
+            }
+        }
+    }
+}
+
+pub fn validateCombineDispatch(
+    pos0: u32,
+    nrows: u32,
+    out_len: usize,
+    gate_len: usize,
+    part_o_len: usize,
+    part_ml_len: usize,
+) AttnDispatchError!void {
+    if (nrows == 0) return AttnDispatchError.ZeroRows;
+    const last_r = std.math.add(u32, pos0, nrows - 1) catch return AttnDispatchError.PositionOverflow;
+    _ = std.math.add(u32, last_r, 1) catch return AttnDispatchError.PositionOverflow;
+    const n: usize = @intCast(nrows);
+    if (out_len < n * ATTN_Q_ROW_ELEMS) return AttnDispatchError.OutTooSmall;
+    if (gate_len < n * ATTN_Q_ROW_ELEMS) return AttnDispatchError.GateTooSmall;
+    if (part_o_len < n * ATTN_Q_HEADS * ATTN_MAX_CHUNKS * ATTN_HEAD_DIM) return AttnDispatchError.PartOTooSmall;
+    if (part_ml_len < n * ATTN_Q_HEADS * ATTN_MAX_CHUNKS * 2) return AttnDispatchError.PartMlTooSmall;
+}
+
+/// Exact CPU reference for `k_qsa_combine` (merges split-K chunk partials, normalizes by `L`,
+/// and applies `* sigmoid(gate)`).
+pub fn qsaCombineRef(
+    out: []f32,
+    gate: []const f32,
+    part_o: []const f32,
+    part_ml: []const f32,
+    pos0: u32,
+    nrows: u32,
+    oracle: UnaryOracle,
+) AttnDispatchError!void {
+    try validateCombineDispatch(pos0, nrows, out.len, gate.len, part_o.len, part_ml.len);
+    for (0..@as(usize, @intCast(nrows))) |row| {
+        const r = pos0 + @as(u32, @intCast(row));
+        const n_chunks: usize = @intCast(attnRowChunks(r));
+        for (0..ATTN_Q_HEADS) |h| {
+            const rh = row * ATTN_Q_HEADS + h;
+            const ml_base = rh * ATTN_MAX_CHUNKS * 2;
+            const o_base = rh * ATTN_MAX_CHUNKS * ATTN_HEAD_DIM;
+
+            var m_lo: [32]f32 = undefined;
+            var l_lo: [32]f32 = undefined;
+            var m_hi: [32]f32 = undefined;
+            var l_hi: [32]f32 = undefined;
+            var lane_max: [32]f32 = undefined;
+
+            for (0..32) |lane| {
+                if (lane < n_chunks) {
+                    m_lo[lane] = part_ml[ml_base + lane * 2 + 0];
+                    l_lo[lane] = part_ml[ml_base + lane * 2 + 1];
+                } else {
+                    m_lo[lane] = -std.math.inf(f32);
+                    l_lo[lane] = 0.0;
+                }
+                const c2 = lane + 32;
+                if (c2 < n_chunks) {
+                    m_hi[lane] = part_ml[ml_base + c2 * 2 + 0];
+                    l_hi[lane] = part_ml[ml_base + c2 * 2 + 1];
+                } else {
+                    m_hi[lane] = -std.math.inf(f32);
+                    l_hi[lane] = 0.0;
+                }
+                lane_max[lane] = @max(m_lo[lane], m_hi[lane]);
+            }
+
+            const global_m = hwWaveMaxXor(&lane_max);
+            var w_all: [64]f32 = undefined;
+            var lane_l: [32]f32 = undefined;
+            for (0..32) |lane| {
+                const w0 = oracle.evalF32(.exp, m_lo[lane] - global_m);
+                const w1 = oracle.evalF32(.exp, m_hi[lane] - global_m);
+                w_all[lane] = w0;
+                w_all[lane + 32] = w1;
+                lane_l[lane] = @mulAdd(f32, l_hi[lane], w1, l_lo[lane] * w0);
+            }
+            const global_l = hwWaveSumXor(&lane_l);
+            const inv_l = oracle.evalF32(.rcp, global_l);
+
+            var acc_o: [ATTN_HEAD_DIM]f32 = @splat(0.0);
+            // Match `qsa_combine.s` batches of 8 (chunks 0..31 in 4 batches, then chunk 32 if n_chunks >= 33).
+            const n_batches = (@min(n_chunks, 32) + 7) / 8;
+            for (0..n_batches) |bi| {
+                for (0..8) |sub| {
+                    const c = bi * 8 + sub;
+                    const src_c = if (c < n_chunks) c else 0;
+                    const src_o = part_o[o_base + src_c * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+                    const w = w_all[c];
+                    for (0..ATTN_HEAD_DIM) |d| {
+                        acc_o[d] = @mulAdd(f32, w, src_o[d], acc_o[d]);
+                    }
+                }
+            }
+            if (n_chunks > 32) {
+                const src_o = part_o[o_base + 32 * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+                const w = w_all[32];
+                for (0..ATTN_HEAD_DIM) |d| {
+                    acc_o[d] = @mulAdd(f32, w, src_o[d], acc_o[d]);
+                }
+            }
+
+            const g_row = gate[rh * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+            const out_row = out[rh * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+            for (0..ATTN_HEAD_DIM) |d| {
+                const norm_o = acc_o[d] * inv_l;
+                const sig = oracle.evalF32(.rcp, 1.0 + oracle.evalF32(.exp, ATTN_NLOG2E * g_row[d]));
+                out_row[d] = norm_o * sig;
+            }
+        }
+    }
+}
+
+pub fn validateAttnPfDispatch(
+    pos0: u32,
+    nrows: u32,
+    out_len: usize,
+    q_len: usize,
+    k_len: usize,
+    v_len: usize,
+    gate_len: usize,
+    sel_len: usize,
+) AttnDispatchError!void {
+    if (nrows == 0) return AttnDispatchError.ZeroRows;
+    const last_r = std.math.add(u32, pos0, nrows - 1) catch return AttnDispatchError.PositionOverflow;
+    const min_kv_slots = std.math.add(u32, last_r, 1) catch return AttnDispatchError.PositionOverflow;
+    const n: usize = @intCast(nrows);
+    if (out_len < n * ATTN_Q_ROW_ELEMS) return AttnDispatchError.OutTooSmall;
+    if (q_len < n * ATTN_Q_ROW_ELEMS) return AttnDispatchError.QueryTooSmall;
+    if (k_len < @as(usize, min_kv_slots) * ATTN_KV_ROW_ELEMS or v_len < @as(usize, min_kv_slots) * ATTN_KV_ROW_ELEMS) {
+        return AttnDispatchError.KvCacheTooSmall;
+    }
+    if (gate_len < n * ATTN_Q_ROW_ELEMS) return AttnDispatchError.GateTooSmall;
+    if (sel_len < n * ROW_SEL_STRIDE_U32) return AttnDispatchError.SelTooSmall;
+}
+
+/// Exact CPU reference for `k_qsa_attn_pf` (single-pass prefill QSA over all kept cells +
+/// fused `(O / l) * sigmoid(gate)` epilogue).
+pub fn qsaAttnPfRef(
+    out: []f32,
+    q: []const f32,
+    k_cache: []const f32,
+    v_cache: []const f32,
+    gate: []const f32,
+    sel: []const u32,
+    pos0: u32,
+    nrows: u32,
+    scale: f32,
+    oracle: UnaryOracle,
+) AttnDispatchError!void {
+    try validateAttnPfDispatch(pos0, nrows, out.len, q.len, k_cache.len, v_cache.len, gate.len, sel.len);
+    const scale_log2e = ATTN_LOG2E * scale;
+    for (0..@as(usize, @intCast(nrows))) |row| {
+        const r = pos0 + @as(u32, @intCast(row));
+        const n_cells: usize = @intCast(attnRowCells(r));
+        const sel_row = sel[row * ROW_SEL_STRIDE_U32 ..][0..ROW_SEL_STRIDE_U32];
+
+        for (0..ATTN_Q_HEADS) |h| {
+            const g = h >> 3;
+            const rh = row * ATTN_Q_HEADS + h;
+            const q_head = q[rh * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+            const g_row = gate[rh * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+            const out_row = out[rh * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+            var o_acc: [ATTN_HEAD_DIM]f32 = undefined;
+            const ml = try runAttnRange(q_head, k_cache, v_cache, g, r, sel_row, 0, n_cells, scale_log2e, oracle, &o_acc);
+            const inv_l = oracle.evalF32(.rcp, ml.l);
+            for (0..ATTN_HEAD_DIM) |d| {
+                const norm_o = o_acc[d] * inv_l;
+                const sig = oracle.evalF32(.rcp, 1.0 + oracle.evalF32(.exp, ATTN_NLOG2E * g_row[d]));
+                out_row[d] = norm_o * sig;
+            }
+        }
+    }
+}
+
 // ── Tests: Manifest, Provenance, Modes 0/1/2, Float Edge Cases, Planted Mutants ──
 
 test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), and provenance verify + tampered mutants" {
@@ -529,12 +1049,34 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
     try std.testing.expectEqual(@as(u32, 73), QSA_SCORE_GFX1201_CONTRACT.vgpr_count);
     try std.testing.expectEqual(@as(u32, 32), QSA_SCORE_GFX1201_CONTRACT.wave_size);
 
-    // Verify backends.tsv declarations for both chips and both kernels.
+    for ([_]struct { chip: []const u8, entry: []const u8, ka: u32, c: hsaco.AsmKernelContract }{
+        .{ .chip = "gfx1151", .entry = "k_qsa_attn", .ka = 64, .c = QSA_ATTN_GFX1151_CONTRACT },
+        .{ .chip = "gfx1201", .entry = "k_qsa_attn", .ka = 64, .c = QSA_ATTN_GFX1201_CONTRACT },
+        .{ .chip = "gfx1151", .entry = "k_qsa_combine", .ka = 40, .c = QSA_COMBINE_GFX1151_CONTRACT },
+        .{ .chip = "gfx1201", .entry = "k_qsa_combine", .ka = 40, .c = QSA_COMBINE_GFX1201_CONTRACT },
+        .{ .chip = "gfx1151", .entry = "k_qsa_attn_pf", .ka = 64, .c = QSA_ATTN_PF_GFX1151_CONTRACT },
+        .{ .chip = "gfx1201", .entry = "k_qsa_attn_pf", .ka = 64, .c = QSA_ATTN_PF_GFX1201_CONTRACT },
+    }) |tc| {
+        try std.testing.expectEqualStrings(tc.chip, tc.c.chip);
+        try std.testing.expectEqualStrings(tc.entry, tc.c.entry);
+        try std.testing.expectEqual(@as(u32, 0), tc.c.lds_bytes);
+        try std.testing.expectEqual(tc.ka, tc.c.kernarg_bytes);
+        try std.testing.expectEqual(@as(u32, 96), tc.c.vgpr_count);
+        try std.testing.expectEqual(@as(u32, 32), tc.c.wave_size);
+    }
+
+    // Verify backends.tsv declarations for both chips and all 5 kernels.
     for ([_][]const u8{
         "kernels/gfx1151/qsa_topk.s",
         "kernels/gfx1201/qsa_topk.s",
         "kernels/gfx1151/qsa_score.s",
         "kernels/gfx1201/qsa_score.s",
+        "kernels/gfx1151/qsa_attn.s",
+        "kernels/gfx1201/qsa_attn.s",
+        "kernels/gfx1151/qsa_combine.s",
+        "kernels/gfx1201/qsa_combine.s",
+        "kernels/gfx1151/qsa_attn_pf.s",
+        "kernels/gfx1201/qsa_attn_pf.s",
     }) |rel| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
@@ -547,6 +1089,12 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
         .{ .local_path = "kernels/gfx1201/qsa_topk.s", .bytes = QSA_TOPK_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1151/qsa_score.s", .bytes = QSA_SCORE_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1201/qsa_score.s", .bytes = QSA_SCORE_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/qsa_attn.s", .bytes = QSA_ATTN_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/qsa_attn.s", .bytes = QSA_ATTN_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/qsa_combine.s", .bytes = QSA_COMBINE_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/qsa_combine.s", .bytes = QSA_COMBINE_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/qsa_attn_pf.s", .bytes = QSA_ATTN_PF_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/qsa_attn_pf.s", .bytes = QSA_ATTN_PF_GFX1201_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
@@ -1030,4 +1578,126 @@ test "quickgroup-rdna-attn: validateScoreDispatch rejects invalid shapes, overfl
     try std.testing.expectEqual(@as(u32, 1), scoreWorkgroupsX(128));
     try std.testing.expectEqual(@as(u32, 2), scoreWorkgroupsX(129));
     try validateScoreDispatch(16, 2, 16, 16, 1024, 2048, 32);
+}
+
+test "quickgroup-rdna-attn: qsaAttn+qsaCombine == qsaAttnPf == independent f64 oracle across dense and sparse+tail" {
+    const a = std.testing.allocator;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(ATTN_HEAD_DIM)));
+
+    var prng = std.Random.DefaultPrng.init(0x5153_4154_544e_3132);
+    const rng = prng.random();
+
+    // Test 3 regimes:
+    //  1) Dense single-chunk (pos0=10, nrows=2 -> r=10,11; n_cells=11,12; 1 chunk)
+    //  2) Dense multi-chunk (pos0=130, nrows=2 -> r=130,131; n_cells=131,132; 3 chunks)
+    //  3) Sparse + tail (pos0=2100, nrows=2 -> r=2100,2101; nv=525 > 512; tail=1,2; 33 chunks!)
+    const cases = [_]struct { pos0: u32, nrows: u32 }{
+        .{ .pos0 = 10, .nrows = 2 },
+        .{ .pos0 = 130, .nrows = 2 },
+        .{ .pos0 = 2100, .nrows = 2 },
+    };
+
+    for (cases) |tc| {
+        const kv_slots: usize = @intCast(tc.pos0 + tc.nrows);
+        const nrows: usize = @intCast(tc.nrows);
+
+        const q = try a.alloc(f32, nrows * ATTN_Q_ROW_ELEMS);
+        defer a.free(q);
+        const k_cache = try a.alloc(f32, kv_slots * ATTN_KV_ROW_ELEMS);
+        defer a.free(k_cache);
+        const v_cache = try a.alloc(f32, kv_slots * ATTN_KV_ROW_ELEMS);
+        defer a.free(v_cache);
+        const gate = try a.alloc(f32, nrows * ATTN_Q_ROW_ELEMS);
+        defer a.free(gate);
+        const sel = try a.alloc(u32, nrows * ROW_SEL_STRIDE_U32);
+        defer a.free(sel);
+        const part_o = try a.alloc(f32, nrows * ATTN_Q_HEADS * ATTN_MAX_CHUNKS * ATTN_HEAD_DIM);
+        defer a.free(part_o);
+        const part_ml = try a.alloc(f32, nrows * ATTN_Q_HEADS * ATTN_MAX_CHUNKS * 2);
+        defer a.free(part_ml);
+        const out_split = try a.alloc(f32, nrows * ATTN_Q_ROW_ELEMS);
+        defer a.free(out_split);
+        const out_pf = try a.alloc(f32, nrows * ATTN_Q_ROW_ELEMS);
+        defer a.free(out_pf);
+
+        for (q) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+        for (k_cache) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+        for (v_cache) |*v| v.* = (rng.float(f32) - 0.5) * 0.5;
+        for (gate) |*v| v.* = (rng.float(f32) - 0.5) * 3.0;
+        @memset(sel, 0);
+        // Populate valid ascending sparse block IDs (skipping blocks 0..12 to test non-trivial gather).
+        for (0..nrows) |row| {
+            const r = tc.pos0 + @as(u32, @intCast(row));
+            const nv = (r + 1) >> 2;
+            const srow = sel[row * ROW_SEL_STRIDE_U32 ..][0..ROW_SEL_STRIDE_U32];
+            srow[0] = @min(nv, TOPK);
+            srow[1] = nv;
+            srow[2] = if (nv <= TOPK) 0 else 1;
+            if (nv > TOPK) {
+                for (0..TOPK) |bi| srow[ROW_HEADER_U32 + bi] = @intCast(bi + (nv - TOPK));
+            }
+        }
+
+        try qsaAttnRef(q, k_cache, v_cache, sel, part_o, part_ml, tc.pos0, tc.nrows, scale, UnaryOracle.IEEE_FALLBACK);
+        try qsaCombineRef(out_split, gate, part_o, part_ml, tc.pos0, tc.nrows, UnaryOracle.IEEE_FALLBACK);
+        try qsaAttnPfRef(out_pf, q, k_cache, v_cache, gate, sel, tc.pos0, tc.nrows, scale, UnaryOracle.IEEE_FALLBACK);
+
+        // Verify split-K == single-pass prefill == independent f64 softmax+sigmoid oracle.
+        var max_split_pf: f64 = 0.0;
+        var max_split_f64: f64 = 0.0;
+        var max_pf_f64: f64 = 0.0;
+
+        for (0..nrows) |row| {
+            const r = tc.pos0 + @as(u32, @intCast(row));
+            const n_cells: usize = @intCast(attnRowCells(r));
+            const srow = sel[row * ROW_SEL_STRIDE_U32 ..][0..ROW_SEL_STRIDE_U32];
+            const logits_f64 = try a.alloc(f64, n_cells);
+            defer a.free(logits_f64);
+
+            for (0..ATTN_Q_HEADS) |h| {
+                const g = h >> 3;
+                const rh = row * ATTN_Q_HEADS + h;
+                const q_h = q[rh * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+                const g_h = gate[rh * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+                var m64: f64 = -std.math.inf(f64);
+                for (0..n_cells) |ci| {
+                    const cell = qsaAttnCellId(r, srow, ci);
+                    const k_r = k_cache[cell * ATTN_KV_ROW_ELEMS + g * ATTN_HEAD_DIM ..][0..ATTN_HEAD_DIM];
+                    var dot: f64 = 0.0;
+                    for (0..ATTN_HEAD_DIM) |d| dot += @as(f64, q_h[d]) * @as(f64, k_r[d]);
+                    const sc = dot * @as(f64, scale);
+                    logits_f64[ci] = sc;
+                    if (sc > m64) m64 = sc;
+                }
+                var sum_e: f64 = 0.0;
+                for (0..n_cells) |ci| {
+                    logits_f64[ci] = @exp(logits_f64[ci] - m64);
+                    sum_e += logits_f64[ci];
+                }
+                for (0..ATTN_HEAD_DIM) |d| {
+                    var o64: f64 = 0.0;
+                    for (0..n_cells) |ci| {
+                        const cell = qsaAttnCellId(r, srow, ci);
+                        o64 += logits_f64[ci] * @as(f64, v_cache[cell * ATTN_KV_ROW_ELEMS + g * ATTN_HEAD_DIM + d]);
+                    }
+                    const sig64 = 1.0 / (1.0 + @exp(-@as(f64, g_h[d])));
+                    const want = (o64 / sum_e) * sig64;
+                    const gs: f64 = @floatCast(out_split[rh * ATTN_HEAD_DIM + d]);
+                    const gp: f64 = @floatCast(out_pf[rh * ATTN_HEAD_DIM + d]);
+                    max_split_pf = @max(max_split_pf, @abs(gs - gp));
+                    max_split_f64 = @max(max_split_f64, @abs(gs - want));
+                    max_pf_f64 = @max(max_pf_f64, @abs(gp - want));
+                }
+            }
+        }
+        try std.testing.expect(max_split_pf < 1e-5);
+        try std.testing.expect(max_split_f64 < 1e-5);
+        try std.testing.expect(max_pf_f64 < 1e-5);
+    }
+
+    // Fail-closed validation checks.
+    try std.testing.expectError(AttnDispatchError.ZeroRows, validateAttnDispatch(0, 0, 1, 1, 1, 1, 1, 1));
+    try std.testing.expectError(AttnDispatchError.RowsOverflow, validateAttnDispatch(0, ATTN_MAX_ROWS_SPLIT + 1, std.math.maxInt(usize), std.math.maxInt(usize), std.math.maxInt(usize), std.math.maxInt(usize), std.math.maxInt(usize), std.math.maxInt(usize)));
+    try std.testing.expectError(AttnDispatchError.OutTooSmall, validateCombineDispatch(0, 1, 0, ATTN_Q_ROW_ELEMS, ATTN_Q_HEADS * ATTN_MAX_CHUNKS * ATTN_HEAD_DIM, ATTN_Q_HEADS * ATTN_MAX_CHUNKS * 2));
+    try std.testing.expectError(AttnDispatchError.GateTooSmall, validateAttnPfDispatch(0, 1, ATTN_Q_ROW_ELEMS, ATTN_Q_ROW_ELEMS, ATTN_KV_ROW_ELEMS, ATTN_KV_ROW_ELEMS, 0, ROW_SEL_STRIDE_U32));
 }
