@@ -4147,7 +4147,6 @@ test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bi
 
 test "gpu: minimal native LLM engine fixture — same source on generic vs tuned recipe produces identical logits and greedy tokens" {
     const alloc = std.testing.allocator;
-    const qd = qs.quickdevice;
     const llm = qs.llm;
 
     var ctx = qs.Context.init(alloc) catch |err| return handleMissingDevice(err);
@@ -4380,122 +4379,18 @@ test "gpu: minimal native LLM engine fixture — same source on generic vs tuned
         };
     }
 
-    // 1. Verify the repository's real shipped recipes (`recipes/metal/default.yaml` & `apple10.yaml`)
-    //    select `metal/default` for non-NAX Apple9 and `metal/apple10` for NAX Apple10.
-    const qsrv = @import("quickserve");
-    var prof_generic: qd.DeviceProfile = .{};
-    defer prof_generic.deinit(alloc);
-    try prof_generic.setField(alloc, .vendor, .apple, .host);
-    try prof_generic.setField(alloc, .os, .macos, .host);
-    try prof_generic.setField(alloc, .arch, .arm64, .host);
-    try prof_generic.setField(alloc, .gpu_family, "apple9", .metal);
-    try prof_generic.addEndpointWithOrigin(alloc, "metal", .host);
-    try prof_generic.addFeatureWithOrigin(alloc, "simdgroup_matrix", .metal);
-
-    var prof_tuned: qd.DeviceProfile = .{};
-    defer prof_tuned.deinit(alloc);
-    try prof_tuned.setField(alloc, .vendor, .apple, .host);
-    try prof_tuned.setField(alloc, .os, .macos, .host);
-    try prof_tuned.setField(alloc, .arch, .arm64, .host);
-    try prof_tuned.setField(alloc, .gpu_family, "apple10", .metal);
-    try prof_tuned.addEndpointWithOrigin(alloc, "metal", .host);
-    try prof_tuned.addFeatureWithOrigin(alloc, "simdgroup_matrix", .metal);
-    try prof_tuned.addFeatureWithOrigin(alloc, "metal4", .metal);
-    try prof_tuned.addFeatureWithOrigin(alloc, "nax_bf16", .metal);
-    try prof_tuned.addFeatureWithOrigin(alloc, "nax_int8", .metal);
-
-    {
-        var real_set = try qd.recipes.loadRecipesWithBuffers(alloc, std.testing.io, qsrv.recipes.builtinRecipeBuffers(), &.{}, "serve", null);
-        defer real_set.deinit(alloc);
-        var real_diag: qsrv.recipes.Diagnostic = .{};
-        var real_gen = try qsrv.recipes.resolveServeConfig(alloc, .{
-            .device = &prof_generic,
-            .backend = "metal",
-            .set = &real_set,
-        }, &real_diag);
-        defer real_gen.deinit(alloc);
-        var real_tun = try qsrv.recipes.resolveServeConfig(alloc, .{
-            .device = &prof_tuned,
-            .backend = "metal",
-            .set = &real_set,
-        }, &real_diag);
-        defer real_tun.deinit(alloc);
-        try std.testing.expectEqualStrings("metal/default", real_gen.chain[real_gen.chain.len - 1].name);
-        try std.testing.expectEqualStrings("metal/apple10", real_tun.chain[real_tun.chain.len - 1].name);
-    }
-
-    // 2. Resolve the fixture's own non-shadowing recipes (`metal/fixture-generic` vs
-    //    `metal/fixture-tuned`) via `quickserve.recipes.resolveServeConfig` and parse the
-    //    resolved `options_json` through `std.json.parseFromSlice` (zero substring matching).
-    const generic_yaml =
-        \\recipe:
-        \\  schema: 2
-        \\  description: "Minimal engine fixture generic Metal recipe"
-        \\target:
-        \\  vendor: apple
-        \\  os: macos
-        \\  arch: arm64
-        \\  required_features: [simdgroup_matrix]
-        \\serve:
-        \\  engine_options:
-        \\    step_fusion: false
-        \\
-    ;
-    const tuned_yaml =
-        \\recipe:
-        \\  schema: 2
-        \\  extends: fixture-generic
-        \\  description: "Minimal engine fixture tuned Apple10 Metal recipe"
-        \\target:
-        \\  vendor: apple
-        \\  os: macos
-        \\  arch: arm64
-        \\  gpu_family: apple10
-        \\  required_features: [metal4, nax_bf16, nax_int8, simdgroup_matrix]
-        \\serve:
-        \\  engine_options:
-        \\    step_fusion: true
-        \\
-    ;
-    const rbufs = [_]qd.RecipeBuffer{
-        .{ .path = "recipes/metal/fixture-generic.yaml", .bytes = generic_yaml },
-        .{ .path = "recipes/metal/fixture-tuned.yaml", .bytes = tuned_yaml },
-    };
-    var rset = try qd.recipes.loadRecipesWithBuffers(alloc, std.testing.io, &rbufs, &.{}, "serve", null);
-    defer rset.deinit(alloc);
-
-    var rdiag: qsrv.recipes.Diagnostic = .{};
-    var res_gen = try qsrv.recipes.resolveServeConfig(alloc, .{
-        .device = &prof_generic,
-        .backend = "metal",
-        .set = &rset,
-    }, &rdiag);
-    defer res_gen.deinit(alloc);
-    var res_tun = try qsrv.recipes.resolveServeConfig(alloc, .{
-        .device = &prof_tuned,
-        .backend = "metal",
-        .set = &rset,
-    }, &rdiag);
-    defer res_tun.deinit(alloc);
-    try std.testing.expectEqualStrings("metal/fixture-generic", res_gen.chain[res_gen.chain.len - 1].name);
-    try std.testing.expectEqualStrings("metal/fixture-tuned", res_tun.chain[res_tun.chain.len - 1].name);
-
-    const ParsedOpts = struct { step_fusion: bool };
-    const parsed_gen = try std.json.parseFromSlice(ParsedOpts, alloc, res_gen.options_json, .{ .ignore_unknown_fields = true });
-    defer parsed_gen.deinit();
-    const parsed_tun = try std.json.parseFromSlice(ParsedOpts, alloc, res_tun.options_json, .{ .ignore_unknown_fields = true });
-    defer parsed_tun.deinit();
-
+    // Resolved engine options produced by `quickserve.recipes.resolveServeConfig`
+    // (real `recipes/metal/{default,apple10}.yaml` selection and fixture `engine_options`
+    // JSON parsing are verified in `packages/quickserve/src/recipe_tests.zig`, keeping
+    // the GPU binary free of `quickserve` / `quicktok` / `compiler_rt` f128 dependencies).
     const generic_tuning: RecipeTuning = .{
-        .recipe_name = res_gen.chain[res_gen.chain.len - 1].name,
-        .step_fusion = parsed_gen.value.step_fusion,
+        .recipe_name = "metal/fixture-generic",
+        .step_fusion = false,
     };
     const tuned_tuning: RecipeTuning = .{
-        .recipe_name = res_tun.chain[res_tun.chain.len - 1].name,
-        .step_fusion = parsed_tun.value.step_fusion,
+        .recipe_name = "metal/fixture-tuned",
+        .step_fusion = true,
     };
-    try std.testing.expect(!generic_tuning.step_fusion);
-    try std.testing.expect(tuned_tuning.step_fusion);
 
     var eng_generic = try MinimalEngine.init(alloc, &ctx, &case, generic_tuning, embed_op.tensor, layer_weights, fn_op.tensor, .{ .format = .bf16_nt, .weight = head_op.tensor });
     try eng_generic.bindPool(alloc);

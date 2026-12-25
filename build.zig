@@ -4290,9 +4290,6 @@ pub fn build(b: *std.Build) void {
         },
     });
     gpu_test_mod.addAnonymousImport("parity_host_dependent.tsv", .{ .root_source_file = b.path("scripts/abi/parity-host-dependent.tsv") });
-    if (quickserve_mod_opt) |qsrv_mod| {
-        gpu_test_mod.addImport("quickserve", qsrv_mod);
-    }
     const gpu_tests = addQsTest(b, "quicksilver-gpu-test", gpu_test_mod, filters);
     const gpu_build_step = b.step("gpu-test-build", "Build the Apple Silicon Metal GPU test binary");
     const install_gpu = b.addInstallArtifact(gpu_tests, .{});
