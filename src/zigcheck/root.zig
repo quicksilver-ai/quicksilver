@@ -462,7 +462,7 @@ pub fn checkTreeWithOptions(
     try state.finalize(allocator, rows, computed_allow, &report);
     try kernel_coverage.checkRepoFiles(allocator, tree.files.items, &report);
     try zon_paths.checkTreeMetadata(allocator, &tree, &report);
-    try mlx_attribution.checkRepoTree(allocator, tree.files.items, tree.attr_files.items, tree.mlx_kernel_names.items, &report);
+    try mlx_attribution.checkRepoTree(allocator, tree.files.items, tree.attr_files.items, tree.mlx_kernel_names.items, tree.all_dirs.items, &report);
     return report;
 }
 

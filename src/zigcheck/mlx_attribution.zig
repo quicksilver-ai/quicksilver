@@ -212,10 +212,13 @@ fn checkCopiedLicenseFile(
 }
 
 /// Evaluates `MLX-ATTR` over the collected files and upstream MLX kernel names.
+/// When `has_bindings_python` is true (full repository checkout), also enforces that
+/// `bindings/python/{LICENSE,THIRD-PARTY-MLX.txt}` exist and match root byte-for-byte.
 pub fn checkFiles(
     allocator: std.mem.Allocator,
     files: []const walk.WalkedFile,
     mlx_kernel_names: []const []const u8,
+    has_bindings_python: bool,
     report: *root.Report,
 ) !void {
     // 1. Audit Metal/kernel files that include or name an MLX kernel file.
@@ -277,8 +280,10 @@ pub fn checkFiles(
         try report.addFinding(allocator, "scripts/qpk-paths.tsv", 1, 1, ROW_ID, "missing scripts/qpk-paths.tsv", "scripts/qpk-paths.tsv");
     }
 
-    try checkCopiedLicenseFile(allocator, files, "bindings/python/LICENSE", "LICENSE", root_license, report);
-    try checkCopiedLicenseFile(allocator, files, "bindings/python/THIRD-PARTY-MLX.txt", "THIRD-PARTY-MLX.txt", root_mlx, report);
+    if (has_bindings_python) {
+        try checkCopiedLicenseFile(allocator, files, "bindings/python/LICENSE", "LICENSE", root_license, report);
+        try checkCopiedLicenseFile(allocator, files, "bindings/python/THIRD-PARTY-MLX.txt", "THIRD-PARTY-MLX.txt", root_mlx, report);
+    }
 }
 
 /// Runs `MLX-ATTR` when checking the full Quicksilver repository tree.
@@ -287,6 +292,7 @@ pub fn checkRepoTree(
     zig_files: []const walk.WalkedFile,
     extra_files: []const walk.WalkedFile,
     mlx_kernel_names: []const []const u8,
+    all_dirs: []const []u8,
     report: *root.Report,
 ) !void {
     var has_metal_units = false;
@@ -297,7 +303,14 @@ pub fn checkRepoTree(
         }
     }
     if (!has_metal_units) return;
-    try checkFiles(allocator, extra_files, mlx_kernel_names, report);
+    var has_bindings_python = false;
+    for (all_dirs) |d| {
+        if (std.mem.eql(u8, d, "bindings/python")) {
+            has_bindings_python = true;
+            break;
+        }
+    }
+    try checkFiles(allocator, extra_files, mlx_kernel_names, has_bindings_python, report);
 }
 
 fn makeMinimalCleanFiles(lic: []const u8, mlx_lic: []const u8) [6]walk.WalkedFile {
@@ -342,7 +355,16 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         });
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkFiles(a, files.items, &names, &rep);
+        try checkFiles(a, files.items, &names, true, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+
+    // 1b. Staged Zig package copy without bindings/python/ passes when root files & qpk-paths.tsv are present.
+    {
+        var rep: root.Report = .{};
+        defer rep.deinit(a);
+        const staged = [_]walk.WalkedFile{ base[0], base[1], base[2], base[5] };
+        try checkFiles(a, &staged, &names, false, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 
@@ -357,7 +379,7 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         });
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkFiles(a, files.items, &names, &rep);
+        try checkFiles(a, files.items, &names, true, &rep);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings(ROW_ID, rep.findings.items[0].row_id);
     }
@@ -373,7 +395,7 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         });
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkFiles(a, files.items, &names, &rep);
+        try checkFiles(a, files.items, &names, true, &rep);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings(ROW_ID, rep.findings.items[0].row_id);
     }
@@ -390,7 +412,7 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         );
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkFiles(a, &files, &names, &rep);
+        try checkFiles(a, &files, &names, true, &rep);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings("scripts/qpk-paths.tsv", rep.findings.items[0].path);
     }
@@ -401,7 +423,7 @@ test "MLX-ATTR: clean tree passes, missing headers and packaging lists fail clos
         files[4].bytes = @constCast("stale copy\n");
         var rep: root.Report = .{};
         defer rep.deinit(a);
-        try checkFiles(a, &files, &names, &rep);
+        try checkFiles(a, &files, &names, true, &rep);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings("bindings/python/THIRD-PARTY-MLX.txt", rep.findings.items[0].path);
     }
@@ -439,7 +461,7 @@ test "error-path: checkFiles" {
             });
             var rep: root.Report = .{};
             defer rep.deinit(a);
-            try checkFiles(a, files.items, &names, &rep);
+            try checkFiles(a, files.items, &names, true, &rep);
         }
     }.f, .{});
     try std.testing.expect(runs >= 4);
@@ -462,9 +484,10 @@ test "error-path: checkRepoTree" {
                 .rel_path = @constCast("src/metal_units.zig"),
                 .bytes = @constCast(""),
             }};
+            var dirs = [_][]u8{@constCast("bindings/python")};
             var rep: root.Report = .{};
             defer rep.deinit(a);
-            try checkRepoTree(a, &zig_files, files.items, &names, &rep);
+            try checkRepoTree(a, &zig_files, files.items, &names, &dirs, &rep);
         }
     }.f, .{});
     try std.testing.expect(runs >= 4);
