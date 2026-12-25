@@ -19,6 +19,12 @@ pub const HEAD_PICK_MSL: []const u8 = common_header.inlineHeaderStatic(
     .{ .marker = routing_abi.HEADER_MARKER, .path = routing_abi.HEADER_PATH, .source = routing_abi.PORTABLE_HEADER },
 ).source;
 
+pub const RDNA_DECODE_OPS_SOURCE: []const u8 = @embedFile("kernels/qs_fusion_rdna_decode_ops.qk.hpp");
+pub const RDNA_DECODE_OPS_MSL: []const u8 = common_header.assembleStaticMsl(
+    common_header.QS_KERNEL_HEADER,
+    RDNA_DECODE_OPS_SOURCE,
+);
+
 pub const MOE_GROUP_DEDUP_ENTRIES = [_][:0]const u8{
     "qs_fusion_pf_gemm_moe_group_u32",
     "qs_fusion_moe_dedup_u32",
@@ -27,4 +33,10 @@ pub const MOE_GROUP_DEDUP_ENTRIES = [_][:0]const u8{
 pub const HEAD_PICK_ENTRIES = [_][:0]const u8{
     "qs_fusion_head_pick_toph_f32",
     "qs_fusion_head_pick_top4x64_f32",
+};
+
+pub const RDNA_DECODE_OPS_ENTRIES = [_][:0]const u8{
+    "qs_fusion_gdn_norm_gate_q8_f32",
+    "qs_fusion_ple_conv_add_f32",
+    "qs_fusion_hc_comb_norm_q8_f32",
 };

@@ -8869,6 +8869,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     const kg_fusion_standalone = @import("quickgroup_fusion_standalone_msl");
     try std.testing.expectEqualStrings(mu.get(.kg_fusion_moe_group_dedup).source, kg_fusion_standalone.MOE_GROUP_DEDUP_MSL);
     try std.testing.expectEqualStrings(mu.get(.kg_fusion_head_pick).source, kg_fusion_standalone.HEAD_PICK_MSL);
+    try std.testing.expectEqualStrings(mu.get(.kg_fusion_rdna_decode_ops).source, kg_fusion_standalone.RDNA_DECODE_OPS_MSL);
 
     // MathMode is the single owner type from `src/backend/math_mode.zig` (zero copies).
     comptime {

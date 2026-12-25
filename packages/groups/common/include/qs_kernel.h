@@ -2360,6 +2360,52 @@ struct QsIdentityEpilogue {
     }
 };
 
+// Self-contained freestanding IEEE-754 exp/sigmoid/silu (zero external libcalls, zero ocml/libdevice).
+// Required for freestanding `-nogpulib -nogpuinc` AMDGPU (gfx1151/gfx1201/gfx942) Form A kernels
+// so bit-identical evaluation holds across Metal, CUDA, HIP, RDNA, CDNA, and CPU reference (#207).
+QS_FUNC QS_FORCEINLINE float qs_exp_freestanding_f32(float x) {
+    if (qs_isnan_f32(x)) return x;
+    if (x <= -88.72283935546875f) return 0.0f;
+    if (x >= 88.72283935546875f) return qs_bits_to_f32(0x7F800000u);
+    const float kf = qs_rint_rne(x * QS_LOG2E_F);
+    const int k = (int)kf;
+    const float ln2_hi = 0.693145751953125f;
+    const float ln2_lo = 1.428606765330187045e-6f;
+    const float r = (x - kf * ln2_hi) - kf * ln2_lo;
+    float p = 1.98412698e-4f;       // 1/5040
+    p = p * r + 1.38888889e-3f;     // 1/720
+    p = p * r + 8.33333333e-3f;     // 1/120
+    p = p * r + 4.16666667e-2f;     // 1/24
+    p = p * r + 1.66666667e-1f;     // 1/6
+    p = p * r + 0.5f;
+    p = p * r + 1.0f;
+    p = p * r + 1.0f;
+    if (k < -126) {
+        const float s1 = qs_bits_to_f32((qs_u32)(k + 191) << 23u);
+        const float s2 = qs_bits_to_f32((qs_u32)(63) << 23u); // 2^-64
+        return (p * s1) * s2;
+    }
+    if (k > 127) {
+        const float s1 = qs_bits_to_f32((qs_u32)(k + 63) << 23u);
+        const float s2 = qs_bits_to_f32((qs_u32)(191) << 23u); // 2^64
+        return (p * s1) * s2;
+    }
+    const float scale = qs_bits_to_f32((qs_u32)(k + 127) << 23u);
+    return p * scale;
+}
+
+QS_FUNC QS_FORCEINLINE float qs_sigmoid_freestanding_f32(float x) {
+    if (x >= 0.0f) {
+        return 1.0f / (1.0f + qs_exp_freestanding_f32(-x));
+    }
+    const float e = qs_exp_freestanding_f32(x);
+    return e / (1.0f + e);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_silu_freestanding_f32(float x) {
+    return x * qs_sigmoid_freestanding_f32(x);
+}
+
 struct qs__offsetof_self_check {
     qs_u32 first;
     qs_u32 second;
