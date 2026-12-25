@@ -141,7 +141,10 @@ pub fn validateGdnScanDispatch(
 
 /// Exact hardware wave32 sum matching `gen_pf.py:wave_sum`:
 ///   DPP `quad_perm:[1,0,3,2]` -> `quad_perm:[2,3,0,1]` -> `row_ror:4` -> `row_ror:8` -> `permlanex16` + `v_add_f32`.
-fn hwWaveSumRowRor(vals: *const [32]f32) f32 {
+/// Returns all 32 per-lane sums: `row_ror:4`/`row_ror:8` are not symmetric across quads, so
+/// quads 0/2 evaluate `(Q0+Q3)+(Q1+Q2)` while quads 1/3 evaluate `(Q0+Q1)+(Q2+Q3)`, which can
+/// differ by 1 ULP and is used per-lane to scale that lane's 4 Q and 4 K dims.
+fn hwWaveSumRowRor(vals: *const [32]f32) [32]f32 {
     var a: [32]f32 = vals.*;
     var b: [32]f32 = undefined;
 
@@ -161,8 +164,10 @@ fn hwWaveSumRowRor(vals: *const [32]f32) f32 {
         const src = row | ((l -% 8) & 15);
         a[l] = b[l] + b[src];
     }
-    // 5. permlanex16 (other 16-lane half) + v_add_f32 (lane 0 holds the broadcast result)
-    return a[0] + a[16];
+    // 5. permlanex16 (other 16-lane half) + v_add_f32 (each lane keeps its own reduction order)
+    var out: [32]f32 = undefined;
+    for (0..32) |l| out[l] = a[l] + a[l ^ 16];
+    return out;
 }
 
 /// Single-owner exact CPU reference for `pf_gdn_scan` (`gfx1151` and `gfx1201`), matching every
@@ -219,11 +224,16 @@ pub fn pfGdnScanRef(
             }
             const sum_q = hwWaveSumRowRor(&lane_q2);
             const sum_k = hwWaveSumRowRor(&lane_k2);
-            const inv_q = QSCALE * oracle.evalF32(.rsq, EPS + sum_q);
-            const inv_k = oracle.evalF32(.rsq, EPS + sum_k);
+            for (0..32) |lane| {
+                const inv_q = QSCALE * oracle.evalF32(.rsq, EPS + sum_q[lane]);
+                const inv_k = oracle.evalF32(.rsq, EPS + sum_k[lane]);
+                const d0 = lane * 4;
+                inline for (0..4) |off| {
+                    qn[d0 + off] = q_row[d0 + off] * inv_q;
+                    kn[d0 + off] = k_row[d0 + off] * inv_k;
+                }
+            }
             for (0..HEAD_DIM) |i| {
-                qn[i] = q_row[i] * inv_q;
-                kn[i] = k_row[i] * inv_k;
                 v_in[i] = v_row[i];
             }
 
@@ -433,4 +443,46 @@ test "quickgroup-rdna-recurrent: pfGdnScanRef matches independent f64 Gated Delt
         const pad_row = qkv[t * QKV_ROW_ELEMS ..][0..QKV_ROW_ELEMS];
         for (pad_row) |v| try std.testing.expectEqual(@as(u32, 0x7fc0_1357), @as(u32, @bitCast(v)));
     }
+}
+
+test "quickgroup-rdna-recurrent: per-lane row_ror wave-sum asymmetry produces exact lane-4 qn[16] bits" {
+    const a = std.testing.allocator;
+    const padded_rows = requiredQkvRows(1);
+    const qkv = try a.alloc(f32, padded_rows * QKV_ROW_ELEMS);
+    defer a.free(qkv);
+    @memset(qkv, 0.0);
+    const ba = try a.alloc(f32, BA_ROW_ELEMS);
+    defer a.free(ba);
+    @memset(ba, 0.0);
+    const state = try a.alloc(f32, STATE_ELEMS);
+    defer a.free(state);
+    @memset(state, 0.0);
+    var dt_bias: [V_HEADS]f32 = @splat(0.0);
+    var ssm_a: [V_HEADS]f32 = @splat(0.0); // g = exp(0) = 1.0, k = 0 => delta = 0 => s_new = s
+
+    // Concrete asymmetric wave-sum input (scaled by 2 so QSCALE*rsq(EPS+sum) also differs by 1 ULP):
+    //   q[0] = 2.0 (quad 0, lane 0 -> Q0 = 4.0)
+    //   q[16] = 2^-11 (quad 1, lane 4 -> Q1 = 2^-22)
+    //   q[32] = 2^-11 (quad 2, lane 8 -> Q2 = 2^-22)
+    // Quad 0/2 lanes compute (4 + 0) + (2^-22 + 2^-22) = 4 + 2^-21 (0x4080_0001).
+    // Quad 1/3 lanes (including lane 4 owning dim 16) compute (4 + 2^-22) + (2^-22 + 0) = 4.0 (0x4080_0000).
+    const two_m11: f32 = @bitCast(@as(u32, 0x3a00_0000)); // 2^-11
+    qkv[0] = 2.0;
+    qkv[16] = two_m11;
+    qkv[32] = two_m11;
+
+    // Isolate qn[16] into o[t=0][hv=0][j=0] via state[hv=0][i=16][j=0] = 1.0.
+    state[16 * HEAD_DIM + 0] = 1.0;
+
+    try pfGdnScanRef(qkv, ba, state, &dt_bias, &ssm_a, 1, UnaryOracle.IEEE_FALLBACK);
+
+    const got_qn16 = qkv[QKV_Q_ELEMS + QKV_K_ELEMS + 0];
+    const lane4_sum: f32 = 4.0;
+    const lane0_sum: f32 = @bitCast(@as(u32, 0x4080_0001)); // 4.0 + 2^-21
+    const expected_lane4_qn16 = two_m11 * (QSCALE * UnaryOracle.IEEE_FALLBACK.evalF32(.rsq, EPS + lane4_sum));
+    const wrong_lane0_qn16 = two_m11 * (QSCALE * UnaryOracle.IEEE_FALLBACK.evalF32(.rsq, EPS + lane0_sum));
+
+    // Prove the lane-0 vs lane-4 outputs are strictly distinct in IEEE-754 bits, and pfGdnScanRef matches lane 4 bit-for-bit.
+    try std.testing.expect(@as(u32, @bitCast(expected_lane4_qn16)) != @as(u32, @bitCast(wrong_lane0_qn16)));
+    try std.testing.expectEqual(@as(u32, @bitCast(expected_lane4_qn16)), @as(u32, @bitCast(got_qn16)));
 }
