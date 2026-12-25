@@ -167,6 +167,8 @@ const AllowlistHits = struct {
     build_option_modules: []usize,
     generated_local_headers: []usize,
     hw_trig_allowlist: []usize,
+    /// The first R5 finding. The scan goes on after it: a file that was never read would make its allowlist entry look stale.
+    hw_trig_err: ?CheckError = null,
 
     fn init(a: std.mem.Allocator, cfg: AllowlistConfig) !AllowlistHits {
         const np = try a.alloc(usize, cfg.non_package_dirs.len);
@@ -1554,7 +1556,8 @@ fn checkHwTrigCalls(
                     "[kernel-groups-check] R5 FAIL {s}: hardware sin/cos={d}, exp2={d} exceeds allowlist ({d}, {d}); new Quicksilver-owned kernels must use qs_rope_math.h\n",
                     .{ rel, counts.sincos, counts.exp2, entry.sincos_calls, entry.exp2_calls },
                 );
-                return error.ForbiddenHardwareTrigCall;
+                if (hits.hw_trig_err == null) hits.hw_trig_err = error.ForbiddenHardwareTrigCall;
+                return;
             }
             if (allowlist.check_stale and (counts.sincos < entry.sincos_calls or counts.exp2 < entry.exp2_calls)) {
                 logFail(
@@ -1562,7 +1565,7 @@ fn checkHwTrigCalls(
                     "[kernel-groups-check] R5 FAIL stale HW_TRIG_ALLOWLIST '{s}': observed sin/cos={d}, exp2={d} < allowlist ({d}, {d})\n",
                     .{ rel, counts.sincos, counts.exp2, entry.sincos_calls, entry.exp2_calls },
                 );
-                return error.StaleAllowlistEntry;
+                if (hits.hw_trig_err == null) hits.hw_trig_err = error.StaleAllowlistEntry;
             }
             return;
         }
@@ -1573,7 +1576,7 @@ fn checkHwTrigCalls(
             "[kernel-groups-check] R5 FAIL {s}:{d}: forbidden hardware {s} call '{s}' (sin/cos={d}, exp2={d}); Quicksilver-owned kernels must use qs_rope_math.h\n",
             .{ rel, counts.first_line, @tagName(counts.first_kind), counts.firstIdent(), counts.sincos, counts.exp2 },
         );
-        return error.ForbiddenHardwareTrigCall;
+        if (hits.hw_trig_err == null) hits.hw_trig_err = error.ForbiddenHardwareTrigCall;
     }
 }
 
@@ -2524,6 +2527,8 @@ pub fn checkTree(
             recordErr(&first_err, err);
         };
     }
+
+    if (hits.hw_trig_err) |err| recordErr(&first_err, err);
 
     validatePackages(a, packages.items, exceptions, q) catch |err| {
         recordErr(&first_err, err);
@@ -3748,6 +3753,22 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cap_three),
         );
     }
+}
+
+test "kernel-groups-check: R5 reads every file after a mismatch" {
+    const a = std.testing.allocator;
+    const cfg = AllowlistConfig{
+        .hw_trig_allowlist = &.{
+            .{ .rel_path = "a.h", .sincos_calls = 0, .exp2_calls = 0, .reason = "exceeded" },
+            .{ .rel_path = "b.h", .sincos_calls = 1, .exp2_calls = 0, .reason = "correct, read after the mismatch" },
+        },
+        .quiet = true,
+    };
+    var hits = try AllowlistHits.init(a, cfg);
+    defer hits.deinit(a);
+    for ([_][]const u8{ "a.h", "b.h" }) |rel| try checkHwTrigCalls(a, rel, "float f() { return metal::sin(1.0f); }\n", cfg, &hits);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1 }, hits.hw_trig_allowlist);
+    try std.testing.expectEqual(@as(?CheckError, error.ForbiddenHardwareTrigCall), hits.hw_trig_err);
 }
 
 test "kernel-groups-check (#1424): generated backends_dir passes and checked-in backends.tsv fails closed" {
