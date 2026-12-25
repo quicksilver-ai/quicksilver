@@ -16,6 +16,7 @@ const math_mode = @import("src/backend/math_mode.zig");
 pub const DepRootOverride = build_graph_audit.DepRootOverride;
 pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
 pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
+const attn_units = @import("packages/groups/attn/units.zig");
 const fusion_units = @import("packages/groups/fusion/units.zig");
 const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
 const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
@@ -26,6 +27,7 @@ const KernelGroupUnits = struct {
 };
 
 const KERNEL_GROUPS = [_]KernelGroupUnits{
+    .{ .name = "attn", .units = &attn_units.KERNEL_UNITS },
     .{ .name = "fusion", .units = &fusion_units.KERNEL_UNITS },
     .{ .name = "nax_int8", .units = &nax_int8_units.KERNEL_UNITS },
     .{ .name = "nax_bf16", .units = &nax_bf16_units.KERNEL_UNITS },

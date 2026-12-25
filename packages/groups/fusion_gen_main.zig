@@ -442,10 +442,11 @@ fn emitFusionKernelsModule(
     return allocator.dupe(u8, zig_mod.written());
 }
 
-/// Derive the `<pkg>/<basename>` include name from a disk path such as
-/// `packages/groups/<pkg>/kernels/<file>.qkh.hpp`, falling back to `fusion/<basename>`
-/// when no `packages/groups/<pkg>/` prefix is present.
-/// In AOT `manifest.tsv`, `<pkg>/<basename>` resolves under `packages/groups/<pkg>/kernels/`.
+/// Derive the `<pkg>/<rel_under_kernels>` include name from a disk path such as
+/// `packages/groups/<pkg>/kernels/<file>.qkh.hpp` or
+/// `packages/groups/<pkg>/kernels/<sublane>/<file>.qkh.hpp`, falling back to
+/// `fusion/<basename>` when no `packages/groups/<pkg>/` prefix is present.
+/// In AOT `manifest.tsv`, `<pkg>/<rel>` resolves under `packages/groups/<pkg>/kernels/`.
 pub fn unitIncludeName(allocator: std.mem.Allocator, full_path: []const u8) ![]u8 {
     const base = std.fs.path.basename(full_path);
     const marker = "packages/groups/";
@@ -454,6 +455,13 @@ pub fn unitIncludeName(allocator: std.mem.Allocator, full_path: []const u8) ![]u
         if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
             const pkg = rest[0..slash];
             if (pkg.len > 0) {
+                const after_pkg = rest[slash + 1 ..];
+                if (std.mem.startsWith(u8, after_pkg, "kernels/")) {
+                    const rel = after_pkg["kernels/".len..];
+                    if (rel.len > 0) {
+                        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ pkg, rel });
+                    }
+                }
                 return std.fmt.allocPrint(allocator, "{s}/{s}", .{ pkg, base });
             }
         }
@@ -1008,6 +1016,7 @@ test "gen_main: emitManifestTsv derives backends, metal_std, and runtime math_mo
 test "gen_main: unitIncludeName resolves multi-package kernel group prefixes cleanly" {
     const a = std.testing.allocator;
     const cases = [_]struct { path: []const u8, want: []const u8 }{
+        .{ .path = "packages/groups/attn/kernels/shared/pr2_kv_append_core.qkh.hpp", .want = "attn/shared/pr2_kv_append_core.qkh.hpp" },
         .{ .path = "packages/groups/fusion/kernels/map_core.qkh.hpp", .want = "fusion/map_core.qkh.hpp" },
         .{ .path = "packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp", .want = "nax_bf16/nax_bf16_matmul_core.qkh.hpp" },
         .{ .path = "packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp", .want = "nax_int8/nax_int8_matmul_core.qkh.hpp" },
@@ -1072,11 +1081,11 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
             const slash = std.mem.indexOfScalar(u8, hdr, '/') orelse return error.InvalidHeaderName;
             const pkg = hdr[0..slash];
             const fname = hdr[slash + 1 ..];
-            const rel_dir = try std.fmt.allocPrint(alloc, "packages/groups/{s}/kernels", .{pkg});
-            defer alloc.free(rel_dir);
-            try dir.createDirPath(io_ctx, rel_dir);
-            const rel_file = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ rel_dir, fname });
+            const rel_file = try std.fmt.allocPrint(alloc, "packages/groups/{s}/kernels/{s}", .{ pkg, fname });
             defer alloc.free(rel_file);
+            if (std.fs.path.dirname(rel_file)) |parent| {
+                try dir.createDirPath(io_ctx, parent);
+            }
             try dir.writeFile(io_ctx, .{ .sub_path = rel_file, .data = "// stub\n" });
             const abs_file = try std.fs.path.join(alloc, &.{ base_abs, rel_file });
             errdefer alloc.free(abs_file);
@@ -1334,11 +1343,11 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
             const slash = std.mem.indexOfScalar(u8, hdr, '/') orelse return error.InvalidHeaderName;
             const pkg = hdr[0..slash];
             const fname = hdr[slash + 1 ..];
-            const rel_dir = try std.fmt.allocPrint(alloc, "packages/groups/{s}/kernels", .{pkg});
-            defer alloc.free(rel_dir);
-            try dir.createDirPath(io_ctx, rel_dir);
-            const rel_file = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ rel_dir, fname });
+            const rel_file = try std.fmt.allocPrint(alloc, "packages/groups/{s}/kernels/{s}", .{ pkg, fname });
             defer alloc.free(rel_file);
+            if (std.fs.path.dirname(rel_file)) |parent| {
+                try dir.createDirPath(io_ctx, parent);
+            }
             try dir.writeFile(io_ctx, .{ .sub_path = rel_file, .data = "// stub\n" });
             const abs_file = try std.fs.path.join(alloc, &.{ base_abs, rel_file });
             errdefer alloc.free(abs_file);
