@@ -3,15 +3,16 @@
 //! last-error contract.
 //!
 //! Runs as part of `zig build test`:
-//!   1. Audits `src/mlx_compat/c_abi.zig` with `cabi_error.auditExports()` (enforcing
-//!      `exported_symbols`, `infallible_symbols`, `Err` Slot binding, and zero local `threadlocal`).
+//!   1. Audits `src/c_abi.zig` and `src/mlx_compat/c_abi.zig` with `cabi_error.auditExports()`
+//!      (enforcing each file's symbol list and infallible list, `Err` Slot binding, and zero local
+//!      `threadlocal`).
 //!   2. Audits every `.zig` file in `src/ext/` with `cabi_error.auditNonExportModule()` so no
 //!      module under `src/ext/` can ship an unaudited `export` or `@export`.
 //!   3. Audits `include/quicksilver_ext.h` (all `qs_*` prototypes, covering `qs_ext_*`, `qs_mlx_*`,
 //!      and any future `qs_*` family, plus comptime C-vs-Zig return/arg signature parity),
 //!      `include/quicksilver_backend.h` (`qs_backend_*`), and `include/quicksilver.h`
 //!      (`qs_abi_version`, `qs_version_string`) with `cabi_error.auditHeaderDeclarations()` 1-to-1
-//!      against `c_abi.zig`.
+//!      against the two files.
 //!   4. Runs `nm -gP` (macOS) / `nm -D -gP` (Linux) on the freshly built `libquicksilver.{dylib,so}`
 //!      and audits its defined global text symbols with `cabi_error.auditNmPortableOutput()` so any
 //!      unaudited exported C function from any Zig, C, or Objective-C object fails closed.
@@ -20,6 +21,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cabi_error = @import("cabi_error");
 const c_abi = @import("c_abi");
+const mlx_c_abi = @import("mlx_c_abi");
 const ext_h_c = @import("quicksilver_ext_c");
 
 /// Comptime ABI signature check between a `translate-c` type from `include/quicksilver_ext.h`
@@ -144,28 +146,28 @@ comptime {
     // Enforce exact C-header vs Zig-export signature parity for every prototype in
     // `include/quicksilver_ext.h` (all 19 `qs_ext_*` and 4 `qs_mlx_*` entries, no computed @field).
     const checked_names = [_][]const u8{
-        checkSig("qs_ext_init_backend", ext_h_c.qs_ext_init_backend, c_abi.qs_ext_init_backend),
-        checkSig("qs_ext_shutdown", ext_h_c.qs_ext_shutdown, c_abi.qs_ext_shutdown),
+        checkSig("qs_ext_init_backend", ext_h_c.qs_ext_init_backend, mlx_c_abi.runtime_exports.qs_ext_init_backend),
+        checkSig("qs_ext_shutdown", ext_h_c.qs_ext_shutdown, mlx_c_abi.runtime_exports.qs_ext_shutdown),
         checkSig("qs_ext_last_error", ext_h_c.qs_ext_last_error, c_abi.qs_ext_last_error),
         checkSig("qs_ext_set_math_order", ext_h_c.qs_ext_set_math_order, c_abi.qs_ext_set_math_order),
         checkSig("qs_ext_get_math_order", ext_h_c.qs_ext_get_math_order, c_abi.qs_ext_get_math_order),
         checkSig("qs_ext_set_memory_budget", ext_h_c.qs_ext_set_memory_budget, c_abi.qs_ext_set_memory_budget),
-        checkSig("qs_mlx_prewarm_pool", ext_h_c.qs_mlx_prewarm_pool, c_abi.qs_mlx_prewarm_pool),
-        checkSig("qs_mlx_commit_residency", ext_h_c.qs_mlx_commit_residency, c_abi.qs_mlx_commit_residency),
-        checkSig("qs_mlx_set_stream_cb_dispatches", ext_h_c.qs_mlx_set_stream_cb_dispatches, c_abi.qs_mlx_set_stream_cb_dispatches),
-        checkSig("qs_mlx_fast_metal_kernel_set_write_mask", ext_h_c.qs_mlx_fast_metal_kernel_set_write_mask, c_abi.qs_mlx_fast_metal_kernel_set_write_mask),
-        checkSig("qs_mlx_fast_metal_kernel_set_math_mode", ext_h_c.qs_mlx_fast_metal_kernel_set_math_mode, c_abi.qs_mlx_fast_metal_kernel_set_math_mode),
-        checkSig("qs_mlx_fast_gated_delta_update_states", ext_h_c.qs_mlx_fast_gated_delta_update_states, c_abi.qs_mlx_fast_gated_delta_update_states),
-        checkSig("qs_mlx_set_enable_tf32", ext_h_c.qs_mlx_set_enable_tf32, c_abi.qs_mlx_set_enable_tf32),
-        checkSig("qs_mlx_get_enable_tf32", ext_h_c.qs_mlx_get_enable_tf32, c_abi.qs_mlx_get_enable_tf32),
-        checkSig("qs_mlx_set_enable_int8_qmm", ext_h_c.qs_mlx_set_enable_int8_qmm, c_abi.qs_mlx_set_enable_int8_qmm),
-        checkSig("qs_mlx_get_enable_int8_qmm", ext_h_c.qs_mlx_get_enable_int8_qmm, c_abi.qs_mlx_get_enable_int8_qmm),
-        checkSig("qs_mlx_kv_alloc_stats", ext_h_c.qs_mlx_kv_alloc_stats, c_abi.qs_mlx_kv_alloc_stats),
-        checkSig("qs_mlx_quantized_matmul_global_scale", ext_h_c.qs_mlx_quantized_matmul_global_scale, c_abi.qs_mlx_quantized_matmul_global_scale),
-        checkSig("qs_mlx_array_writable_data", ext_h_c.qs_mlx_array_writable_data, c_abi.qs_mlx_array_writable_data),
-        checkSig("qs_mlx_empty_exact", ext_h_c.qs_mlx_empty_exact, c_abi.qs_mlx_empty_exact),
-        checkSig("qs_mlx_io_gguf_get_metadata_keys", ext_h_c.qs_mlx_io_gguf_get_metadata_keys, c_abi.qs_mlx_io_gguf_get_metadata_keys),
-        checkSig("qs_ext_arena_create", ext_h_c.qs_ext_arena_create, c_abi.qs_ext_arena_create),
+        checkSig("qs_mlx_prewarm_pool", ext_h_c.qs_mlx_prewarm_pool, mlx_c_abi.qs_mlx_prewarm_pool),
+        checkSig("qs_mlx_commit_residency", ext_h_c.qs_mlx_commit_residency, mlx_c_abi.qs_mlx_commit_residency),
+        checkSig("qs_mlx_set_stream_cb_dispatches", ext_h_c.qs_mlx_set_stream_cb_dispatches, mlx_c_abi.qs_mlx_set_stream_cb_dispatches),
+        checkSig("qs_mlx_fast_metal_kernel_set_write_mask", ext_h_c.qs_mlx_fast_metal_kernel_set_write_mask, mlx_c_abi.qs_mlx_fast_metal_kernel_set_write_mask),
+        checkSig("qs_mlx_fast_metal_kernel_set_math_mode", ext_h_c.qs_mlx_fast_metal_kernel_set_math_mode, mlx_c_abi.qs_mlx_fast_metal_kernel_set_math_mode),
+        checkSig("qs_mlx_fast_gated_delta_update_states", ext_h_c.qs_mlx_fast_gated_delta_update_states, mlx_c_abi.qs_mlx_fast_gated_delta_update_states),
+        checkSig("qs_mlx_set_enable_tf32", ext_h_c.qs_mlx_set_enable_tf32, mlx_c_abi.qs_mlx_set_enable_tf32),
+        checkSig("qs_mlx_get_enable_tf32", ext_h_c.qs_mlx_get_enable_tf32, mlx_c_abi.qs_mlx_get_enable_tf32),
+        checkSig("qs_mlx_set_enable_int8_qmm", ext_h_c.qs_mlx_set_enable_int8_qmm, mlx_c_abi.qs_mlx_set_enable_int8_qmm),
+        checkSig("qs_mlx_get_enable_int8_qmm", ext_h_c.qs_mlx_get_enable_int8_qmm, mlx_c_abi.qs_mlx_get_enable_int8_qmm),
+        checkSig("qs_mlx_kv_alloc_stats", ext_h_c.qs_mlx_kv_alloc_stats, mlx_c_abi.qs_mlx_kv_alloc_stats),
+        checkSig("qs_mlx_quantized_matmul_global_scale", ext_h_c.qs_mlx_quantized_matmul_global_scale, mlx_c_abi.qs_mlx_quantized_matmul_global_scale),
+        checkSig("qs_mlx_array_writable_data", ext_h_c.qs_mlx_array_writable_data, mlx_c_abi.qs_mlx_array_writable_data),
+        checkSig("qs_mlx_empty_exact", ext_h_c.qs_mlx_empty_exact, mlx_c_abi.qs_mlx_empty_exact),
+        checkSig("qs_mlx_io_gguf_get_metadata_keys", ext_h_c.qs_mlx_io_gguf_get_metadata_keys, mlx_c_abi.qs_mlx_io_gguf_get_metadata_keys),
+        checkSig("qs_ext_arena_create", ext_h_c.qs_ext_arena_create, mlx_c_abi.runtime_exports.qs_ext_arena_create),
         checkSig("qs_ext_arena_destroy", ext_h_c.qs_ext_arena_destroy, c_abi.qs_ext_arena_destroy),
         checkSig("qs_ext_arena_reset", ext_h_c.qs_ext_arena_reset, c_abi.qs_ext_arena_reset),
         checkSig("qs_ext_arena_used", ext_h_c.qs_ext_arena_used, c_abi.qs_ext_arena_used),
@@ -180,10 +182,10 @@ comptime {
         checkSig("qs_ext_list_ops", ext_h_c.qs_ext_list_ops, c_abi.qs_ext_list_ops),
         checkSig("qs_ext_op_count", ext_h_c.qs_ext_op_count, c_abi.qs_ext_op_count),
     };
-    if (checked_names.len != c_abi.ext_header_symbols.len) {
-        @compileError("ext-cabi-audit: checked_names count does not match c_abi.ext_header_symbols");
+    if (checked_names.len != mlx_c_abi.ext_header_symbols.len) {
+        @compileError("ext-cabi-audit: checked_names count does not match mlx_c_abi.ext_header_symbols");
     }
-    for (c_abi.ext_header_symbols) |expected| {
+    for (mlx_c_abi.ext_header_symbols) |expected| {
         var found = false;
         for (checked_names) |checked| {
             if (std.mem.eql(u8, expected, checked)) {
@@ -192,7 +194,7 @@ comptime {
             }
         }
         if (!found) {
-            @compileError("ext-cabi-audit: symbol in c_abi.ext_header_symbols missing from checkSig list: " ++ expected);
+            @compileError("ext-cabi-audit: symbol in mlx_c_abi.ext_header_symbols missing from checkSig list: " ++ expected);
         }
     }
 }
@@ -208,6 +210,27 @@ fn readFileZ(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![:0]u8
     );
 }
 
+/// Audits one C-ABI source file and exits 1 with the file name on any violation.
+fn auditCAbiFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8, config: cabi_error.AuditConfig) void {
+    const src = readFileZ(gpa, io, path) catch |err| {
+        std.debug.print("ext-cabi-audit FAIL ({s}): cannot read: {s}\n", .{ path, @errorName(err) });
+        std.process.exit(1);
+    };
+    defer gpa.free(src);
+    const report = cabi_error.auditExports(gpa, src, config) catch |err| {
+        std.debug.print("ext-cabi-audit FAIL ({s}): {s}\n", .{ path, @errorName(err) });
+        std.process.exit(1);
+    };
+    if (report.export_count != config.expected_exports.len) {
+        std.debug.print("ext-cabi-audit FAIL ({s}): export count mismatch ({d} != {d})\n", .{
+            path,
+            report.export_count,
+            config.expected_exports.len,
+        });
+        std.process.exit(1);
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -221,9 +244,9 @@ pub fn main(init: std.process.Init) !void {
     const args = arg_list.items;
     const math_audit_only = (args.len == 3 and std.mem.eql(u8, args[1], "--math-audit-only"));
     const quickengine_audit = (args.len == 3 and std.mem.eql(u8, args[1], "--quickengine"));
-    if (!math_audit_only and !quickengine_audit and args.len != 7 and !(args.len == 8 and std.mem.eql(u8, args[7], "--mlx-abi"))) {
+    if (!math_audit_only and !quickengine_audit and args.len != 8 and !(args.len == 9 and std.mem.eql(u8, args[8], "--mlx-abi"))) {
         std.debug.print(
-            "usage: ext-cabi-audit <lib_path> <c_abi_zig> <quicksilver_h> <quicksilver_ext_h> <quicksilver_backend_h> <ext_src_dir> [--mlx-abi]\n" ++
+            "usage: ext-cabi-audit <lib_path> <core_c_abi_zig> <mlx_c_abi_zig> <quicksilver_h> <quicksilver_ext_h> <quicksilver_backend_h> <ext_src_dir> [--mlx-abi]\n" ++
                 "       ext-cabi-audit --math-audit-only <lib_path>\n" ++
                 "       ext-cabi-audit --quickengine <libquickengine_path>\n",
             .{},
@@ -233,39 +256,33 @@ pub fn main(init: std.process.Init) !void {
     const lib_path = if (math_audit_only or quickengine_audit) args[2] else args[1];
 
     if (!math_audit_only and !quickengine_audit) {
-        const c_abi_path = args[2];
-        const umbrella_h = args[3];
-        const ext_h = args[4];
-        const backend_h = args[5];
-        const ext_src_dir = args[6];
+        const core_c_abi_path = args[2];
+        const mlx_c_abi_path = args[3];
+        const umbrella_h = args[4];
+        const ext_h = args[5];
+        const backend_h = args[6];
+        const ext_src_dir = args[7];
 
-    // 1. Audit `src/mlx_compat/c_abi.zig` exports and infallible allowlist.
+    // 1. Audit the exports and the infallible allowlist of `src/c_abi.zig` and `src/mlx_compat/c_abi.zig`.
     // Audit contract for the optional `-Dexport-mlx-abi=true` `mlx_*` table (#396):
-    // `forbid_at_export` is false solely so `c_abi.zig` can conditionally `@export` the drop-in
+    // `forbid_at_export` is false for the MLX file solely so it can conditionally `@export` the drop-in
     // `mlx_*` table (which preserves upstream `mlx-c` error-handler semantics rather than
     // `qs_ext_last_error()`). Every `qs_*` export (including all `qs_mlx_*` helpers) is a
-    // `pub export fn` audited here against `exported_symbols` and `infallible_symbols`, and
+    // `pub export fn` audited here against the symbol lists of its file, and
     // step 4 enforces exact symbol-table parity on both default and `--mlx-abi` artifacts
     // with zero extra allowlisted symbols.
-    const c_abi_src = try readFileZ(gpa, io, c_abi_path);
-    defer gpa.free(c_abi_src);
-    const report = cabi_error.auditExports(gpa, c_abi_src, .{
-        .slot_ident = "Err",
+    auditCAbiFile(gpa, io, core_c_abi_path, .{
         .getter_name = "qs_ext_last_error",
         .expected_exports = &c_abi.exported_symbols,
         .infallible_exports = &c_abi.infallible_symbols,
+        .forbid_at_export = true,
+    });
+    auditCAbiFile(gpa, io, mlx_c_abi_path, .{
+        .getter_name = null,
+        .expected_exports = &mlx_c_abi.mlx_exported_symbols,
+        .infallible_exports = &mlx_c_abi.mlx_infallible_symbols,
         .forbid_at_export = false,
-    }) catch |err| {
-        std.debug.print("ext-cabi-audit FAIL ({s}): {s}\n", .{ c_abi_path, @errorName(err) });
-        std.process.exit(1);
-    };
-    if (report.export_count != c_abi.exported_symbols.len) {
-        std.debug.print("ext-cabi-audit FAIL: export count mismatch ({d} != {d})\n", .{
-            report.export_count,
-            c_abi.exported_symbols.len,
-        });
-        std.process.exit(1);
-    }
+    });
 
     // 2. Audit every `.zig` file in `src/ext/` for rogue `export` / `@export`.
     var dir = try std.Io.Dir.cwd().openDir(io, ext_src_dir, .{ .iterate = true });
@@ -285,11 +302,11 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
-    // 3. Audit C header prototype parity 1-to-1 with `c_abi.zig`.
+    // 3. Audit C header prototype parity 1-to-1 with the two files.
     {
         const hdr = try std.Io.Dir.cwd().readFileAlloc(io, ext_h, gpa, .limited(2 * 1024 * 1024));
         defer gpa.free(hdr);
-        _ = cabi_error.auditHeaderDeclarations(gpa, hdr, "qs_", &c_abi.ext_header_symbols) catch |err| {
+        _ = cabi_error.auditHeaderDeclarations(gpa, hdr, "qs_", &mlx_c_abi.ext_header_symbols) catch |err| {
             std.debug.print("ext-cabi-audit FAIL ({s}): header mismatch ({s})\n", .{ ext_h, @errorName(err) });
             std.process.exit(1);
         };
@@ -384,16 +401,16 @@ pub fn main(init: std.process.Init) !void {
             // `c_abi.exported_symbols` or a drop-in `mlx_*` export (which keeps upstream `mlx-c`
             // error-handler parity rather than `cabi_error`), so linker artifacts such as `___dso_handle` /
             // `__mh_dylib_header` or stray exports fail closed (#863).
-            const allow_mlx_abi = args.len == 8;
+            const allow_mlx_abi = args.len == 9;
             var offending: []const u8 = "";
             const mlx_prefixes = [_][]const u8{"mlx_"};
             const required_mlx_sentinels = [_][]const u8{ "mlx_empty", "mlx_slice_update_inplace", "mlx_add" };
             const expected_syms: []const []const u8 = if (allow_mlx_abi) blk: {
-                var combined = try gpa.alloc([]const u8, c_abi.exported_symbols.len + required_mlx_sentinels.len);
-                @memcpy(combined[0..c_abi.exported_symbols.len], &c_abi.exported_symbols);
-                @memcpy(combined[c_abi.exported_symbols.len..], &required_mlx_sentinels);
+                var combined = try gpa.alloc([]const u8, mlx_c_abi.exported_symbols.len + required_mlx_sentinels.len);
+                @memcpy(combined[0..mlx_c_abi.exported_symbols.len], &mlx_c_abi.exported_symbols);
+                @memcpy(combined[mlx_c_abi.exported_symbols.len..], &required_mlx_sentinels);
                 break :blk combined;
-            } else &c_abi.exported_symbols;
+            } else &mlx_c_abi.exported_symbols;
             defer if (allow_mlx_abi) gpa.free(expected_syms);
 
             _ = cabi_error.auditNmPortableOutput(gpa, nm_res.stdout, .{

@@ -156,17 +156,17 @@ The `mlx_*` layer must run MLX 0.33.0's own Metal kernels, from the vendored sou
 
 ### Exported Symbols
 
-The library always exports the Quicksilver C ABI. `exported_symbols`, `ext_header_symbols`, `backend_header_symbols` and `infallible_symbols` in `src/mlx_compat/c_abi.zig` own the list. The headers are `include/quicksilver.h` (version), `include/quicksilver_backend.h` (backend loader) and `include/quicksilver_ext.h` (runtime, registry, math order, pool and the `qs_mlx_*` settings of the `mlx_*` layer). Each header gives its call rules. `QUICKSILVER_ABI_VERSION` in `include/quicksilver.h` is the host C ABI version, separate from `QS_BACKEND_ABI_VERSION`.
+The library always exports the Quicksilver C ABI. `src/c_abi.zig` owns the core part (`qs_abi_version`, `qs_version_string`, `qs_backend_*`, `qs_ext_*`) and its symbol lists. `src/mlx_compat/c_abi.zig` is the library root. It owns the `qs_mlx_*` exports, adds them to the lists, and gives the core part its process runtime through `ProcessRuntime`. The headers are `include/quicksilver.h` (version), `include/quicksilver_backend.h` (backend loader) and `include/quicksilver_ext.h` (runtime, registry, math order, pool and the `qs_mlx_*` settings of the `mlx_*` layer). Each header gives its call rules. `QUICKSILVER_ABI_VERSION` in `include/quicksilver.h` is the host C ABI version, separate from `QS_BACKEND_ABI_VERSION`.
 
 `zig build cabi-audit` checks these exports. It audits the symbol table of the built library, and checks every `qs_*` prototype in `include/quicksilver_ext.h` against the Zig signature. `zig build test` runs the same audit.
 
-With `-Dexport-mlx-abi=true`, the library also exports a partial `mlx_*` C ABI. The flag defaults to `false`, so a plugin loaded into a `libmlxc` host has no duplicate symbols. `src/mlx_compat/exports.zig` owns the `mlx_*` set. `c_abi.zig` adds local extensions, such as `mlx_slice_update_inplace` and `mlx_empty`. `scripts/check-mlx-abi.sh` checks the set. After you change native functions, run `python3 scripts/abi/generate.py --write` and review the generated exports against the pinned header manifest.
+With `-Dexport-mlx-abi=true`, the library also exports a partial `mlx_*` C ABI. The flag defaults to `false`, so a plugin loaded into a `libmlxc` host has no duplicate symbols. `src/mlx_compat/exports.zig` owns the `mlx_*` set. `src/mlx_compat/c_abi.zig` adds local extensions, such as `mlx_slice_update_inplace` and `mlx_empty`. `scripts/check-mlx-abi.sh` checks the set. After you change native functions, run `python3 scripts/abi/generate.py --write` and review the generated exports against the pinned header manifest.
 
 `QS_DTYPE_BFLOAT16` is `11` in `include/quicksilver_ext.h`, but `mlx_dtype` gives `bfloat16` the value `12`. The compatibility layer maps between them.
 
 ### Zig and language bindings
 
-Zig consumers import the `quicksilver` module and use `quicksilver.mlx` (`src/mlx_compat/mlx.zig`), with no `libmlxc` link. `c_abi.zig` exports most of these functions under their own names. A few C exports use C adapters whose signatures differ from the Zig functions. [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) names them. Safetensors loading is in `src/weights.zig`.
+Zig consumers import the `quicksilver` module and use `quicksilver.mlx` (`src/mlx_compat/mlx.zig`), with no `libmlxc` link. `src/mlx_compat/c_abi.zig` exports most of these functions under their own names. A few C exports use C adapters whose signatures differ from the Zig functions. [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) names them. Safetensors loading is in `src/weights.zig`.
 
 - `bindings/swift/` is a Swift Package Manager wrapper over `include/quicksilver.h`.
 - `bindings/python/` is a Python `ctypes` wrapper over `libquicksilver`.

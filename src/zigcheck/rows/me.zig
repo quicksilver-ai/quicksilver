@@ -18,7 +18,7 @@ pub const rows = [_]Row{
         .scope = &.{"src/"},
         .owners = &.{
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "failErr" },
-            .{ .path = "src/mlx_compat/c_abi.zig", .decl = "mapStatus" },
+            .{ .path = "src/c_abi.zig", .decl = "mapStatus" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -87,7 +87,7 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         defer r.deinit(a);
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", ok_mlx, &single, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "src/mlx_compat/api.zig", ok_api, &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/mlx_compat/c_abi.zig", ok_cabi, &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/c_abi.zig", ok_cabi, &single, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "src/root.zig", ok_root, &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
@@ -123,7 +123,7 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         var r: zc.Report = .{};
         defer r.deinit(a);
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", combined, &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/mlx_compat/c_abi.zig", owner_cabi, &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/c_abi.zig", owner_cabi, &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
         try std.testing.expectEqualStrings("ME-1", r.findings.items[0].row_id);
@@ -142,7 +142,7 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         var r: zc.Report = .{};
         defer r.deinit(a);
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", owner_mlx, &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/mlx_compat/c_abi.zig", owner_cabi, &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/c_abi.zig", owner_cabi, &single, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, case.path, case.src, &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);

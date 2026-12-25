@@ -23,21 +23,21 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/mlx_compat/c_abi.zig", .decl = "QUICKSILVER_VERSION_STRING" },
+                .site = .{ .path = "src/c_abi.zig", .decl = "QUICKSILVER_VERSION_STRING" },
                 .name = "QUICKSILVER_VERSION_STRING",
                 .count = 1,
                 .reason = "re-exports root version.VERSION as C ABI version string",
                 .remover = "none: public C ABI re-export",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/c_abi.zig", .decl = "QUICKSILVER_VERSION_STRING" },
+                .site = .{ .path = "src/c_abi.zig", .decl = "QUICKSILVER_VERSION_STRING" },
                 .name = "VERSION",
                 .count = 1,
                 .reason = "reads root version.VERSION from single src/version.zig owner",
                 .remover = "none: consumer of src/version.zig (ZC-STALE guards against literal copy)",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/c_abi.zig", .decl = "implVersionString" },
+                .site = .{ .path = "src/c_abi.zig", .decl = "implVersionString" },
                 .name = "QUICKSILVER_VERSION_STRING",
                 .count = 1,
                 .reason = "returns C ABI version string derived from src/version.zig",
@@ -124,7 +124,7 @@ pub const rows = [_]Row{
                     .{ .exact = "ABI_VERSION" }, // packages/quickdevice/src/c_abi.zig
                     .{ .exact = "QB_ABI_VERSION" }, // packages/quickbatch/src/c_abi.zig
                     .{ .exact = "QD_ABI_VERSION" }, // packages/quickdraft/src/c_abi.zig
-                    .{ .exact = "QUICKSILVER_ABI_VERSION" }, // src/mlx_compat/c_abi.zig
+                    .{ .exact = "QUICKSILVER_ABI_VERSION" }, // src/c_abi.zig
                     .{ .exact = "QS_PLUGIN_ABI_VERSION" }, // src/ext/plugin_registry.zig
                     .{ .exact = "QS_BACKEND_ABI_VERSION" }, // src/backend/registry.zig & packages/backends/*/src/plugin.zig
                     .{ .exact = "LLM_CONTRACT_VERSION" }, // src/llm_preflight.zig & src/llm.zig
