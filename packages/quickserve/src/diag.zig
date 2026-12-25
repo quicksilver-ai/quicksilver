@@ -142,18 +142,73 @@ const RUSAGE_INFO_V4: c_int = 4;
 
 extern "c" fn proc_pid_rusage(pid: std.c.pid_t, flavor: c_int, buffer: *anyopaque) c_int;
 
+fn parseProcStatusKbLine(line: []const u8, prefix: []const u8) ?u64 {
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    const rest = std.mem.trim(u8, line[prefix.len..], " \t\r");
+    var it = std.mem.tokenizeAny(u8, rest, " \t");
+    const num_s = it.next() orelse return null;
+    const unit_s = it.next() orelse return null;
+    if (!std.mem.eql(u8, unit_s, "kB")) return null;
+    if (it.next() != null) return null;
+    const kib = std.fmt.parseInt(u64, num_s, 10) catch return null;
+    return std.math.mul(u64, kib, 1024) catch null;
+}
+
+/// Parse Linux `/proc/self/status` text for `VmRSS` (`current_bytes`) and `VmHWM` (`peak_bytes`).
+pub fn parseProcStatusFootprint(text: []const u8) Footprint {
+    var out: Footprint = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (out.current_bytes == null) {
+            if (parseProcStatusKbLine(line, "VmRSS:")) |v| out.current_bytes = v;
+        }
+        if (out.peak_bytes == null) {
+            if (parseProcStatusKbLine(line, "VmHWM:")) |v| out.peak_bytes = v;
+        }
+        if (out.current_bytes != null and out.peak_bytes != null) break;
+    }
+    return out;
+}
+
+fn readLinuxProcStatusFootprint() Footprint {
+    const fd = std.c.open("/proc/self/status", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return .{};
+    defer _ = std.c.close(fd);
+
+    var buf: [8192]u8 = undefined;
+    var used: usize = 0;
+    while (used < buf.len) {
+        const n = std.c.read(fd, buf.ptr + used, buf.len - used);
+        if (n > 0) {
+            used += @intCast(n);
+            continue;
+        }
+        if (n == 0) break;
+        if (std.posix.errno(n) == .INTR) continue;
+        return .{};
+    }
+    return parseProcStatusFootprint(buf[0..used]);
+}
+
 /// Read the current process physical footprint and lifetime peak physical footprint.
 /// On macOS uses `proc_pid_rusage(getpid(), RUSAGE_INFO_V4, ...)`.
-/// Off macOS returns nulls (formatted as `-`).
+/// On Linux reads `VmRSS` and `VmHWM` from `/proc/self/status`.
+/// On other OSes returns nulls (formatted as `-`).
 pub fn readFootprint() Footprint {
-    if (builtin.os.tag != .macos) return .{};
-    var info: RusageInfoV4 = .{};
-    const rc = proc_pid_rusage(std.c.getpid(), RUSAGE_INFO_V4, @ptrCast(&info));
-    if (rc != 0) return .{};
-    return .{
-        .current_bytes = info.ri_phys_footprint,
-        .peak_bytes = info.ri_lifetime_max_phys_footprint,
-    };
+    if (builtin.os.tag == .macos) {
+        var info: RusageInfoV4 = .{};
+        const rc = proc_pid_rusage(std.c.getpid(), RUSAGE_INFO_V4, @ptrCast(&info));
+        if (rc != 0) return .{};
+        return .{
+            .current_bytes = info.ri_phys_footprint,
+            .peak_bytes = info.ri_lifetime_max_phys_footprint,
+        };
+    }
+    if (builtin.os.tag == .linux) {
+        return readLinuxProcStatusFootprint();
+    }
+    return .{};
 }
 
 /// Deep-copied engine `Stats` captured inside `Sink.event(.finished)` (zero allocation).
