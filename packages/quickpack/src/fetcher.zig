@@ -10070,7 +10070,7 @@ test "quickpack.fetcher: Bug 4 single walk for pinned weight with 0 range edges 
     const srv_py = try std.fmt.allocPrint(a, "{s}/bug4_srv.py", .{root_abs});
     defer a.free(srv_py);
     const py = try std.fmt.allocPrint(a,
-        \\import http.server, json, sys
+        \\import http.server, json, os, sys
         \\COMMIT = "{s}"
         \\CFG = b'{s}'
         \\class H(http.server.BaseHTTPRequestHandler):
@@ -10084,7 +10084,9 @@ test "quickpack.fetcher: Bug 4 single walk for pinned weight with 0 range edges 
         \\        else:
         \\            self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
         \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-        \\open(sys.argv[1], "w").write(str(s.server_address[1]))
+        \\with open(sys.argv[1] + ".tmp", "w") as f:
+        \\    f.write(str(s.server_address[1]) + "\n")
+        \\os.replace(sys.argv[1] + ".tmp", sys.argv[1])
         \\s.serve_forever()
     , .{ commit_pin, "{\"ok\":true}\\n" });
     defer a.free(py);
@@ -10097,17 +10099,8 @@ test "quickpack.fetcher: Bug 4 single walk for pinned weight with 0 range edges 
     });
     defer child.kill(io);
 
-    var port_str: ?[]u8 = null;
-    defer if (port_str) |ps| a.free(ps);
-    var tries: usize = 0;
-    while (tries < 400) : (tries += 1) {
-        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, a, .limited(32))) |s| {
-            port_str = s;
-            break;
-        } else |_| std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
-    }
-    try std.testing.expect(port_str != null);
-    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    const port = try @import("test_port.zig").waitForPortFile(a, io, port_file);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
     defer a.free(base_url);
 
     const yaml = try std.fmt.allocPrint(a,
