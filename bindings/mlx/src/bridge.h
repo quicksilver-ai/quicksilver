@@ -96,7 +96,8 @@ class DV {
   mlx_device d_;
 };
 
-// Output slots for mlx-c results. take() moves the result into a C++ value.
+// Output slots for mlx-c results. take() moves the result into a C++ value. An array slot starts as the null handle, the
+// value stock's mlx_array_new returns: Quicksilver's mlx_array_new allocates an array that the result would replace.
 class OutArray {
  public:
   OutArray();

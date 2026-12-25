@@ -198,6 +198,11 @@ int qs_mlx_quantized_matmul_global_scale(
 // an `mlx_array`; `*out` is NULL for an array without elements.
 // Returns 0 on success, -1 on error (null argument, immutable memory; sets `qs_ext_last_error()`).
 int qs_mlx_array_writable_data(void** out, void* array_ctx);
+// The number of dimensions, shape, `mlx_dtype` and element count of an array in one call: the values of `mlx_array_ndim`,
+// `mlx_array_shape`, `mlx_array_dtype` and `mlx_array_size`. Does not evaluate the array. `*shape` stays valid while the
+// array is alive. `array_ctx` is the `.ctx` field of an `mlx_array`.
+// Returns 0 on success, -1 on error (null argument; sets `qs_ext_last_error()`).
+int qs_mlx_array_info(size_t* ndim, const int** shape, int* dtype, size_t* size, void* array_ctx);
 // Allocate an uninitialized page-exact GPU array (`UNPOOLED_CLASS`, `PooledBuf.exact = true`,
 // 16 KiB page-rounded, demand-bounded same-size reuse on release; `#1514`). Explicit entry into
 // the long-lived KV/cache allocation path with full MemoryLedger admission, memory-limit

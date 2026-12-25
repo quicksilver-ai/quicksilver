@@ -238,7 +238,7 @@ DV::~DV() {
   MLXC_FN(mlx_device_free)(d_);
 }
 
-OutArray::OutArray() : a_(MLXC_FN(mlx_array_new)()) {}
+OutArray::OutArray() : a_{nullptr} {}
 
 OutArray::~OutArray() {
   if (a_.ctx) {
@@ -267,12 +267,9 @@ std::vector<array> from_vector(mlx_vector_array v) {
   std::vector<array> out;
   out.reserve(n);
   for (size_t i = 0; i < n; ++i) {
-    mlx_array a = MLXC_FN(mlx_array_new)();
-    if (MLXC_FN(mlx_vector_array_get)(&a, v, i) != 0) {
-      MLXC_FN(mlx_array_free)(a);
-      raise("mlx_vector_array_get");
-    }
-    out.emplace_back(array::Adopt{}, a.ctx);
+    OutArray a;
+    MLXC_CALL(mlx_vector_array_get, a.out(), v, i);
+    out.push_back(a.take());
   }
   return out;
 }

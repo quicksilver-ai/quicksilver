@@ -940,6 +940,48 @@ def selfcheck(pkg):
                         raise AssertionError(f"expected refusal on stock libmlxc (return_metadata={ret_meta})")
 
     accepted("load_gguf quantized Q4_0/Q4_1/Q8_0", load_gguf_quantized)
+
+    def default_stream_follows_changes():
+        """The binding keeps each thread's default streams; an operation without a stream must see every change."""
+        import threading
+        with mx.stream(mx.cpu):
+            x = mx.array(np.ones(2), dtype=mx.float64)
+
+        def device_used():
+            try:
+                mx.eval(x + x)  # float64 runs on the CPU only
+            except Exception as e:  # noqa: BLE001
+                assert "float64" in str(e), e
+                return "gpu"
+            return "cpu"
+
+        first = mx.default_stream(mx.gpu)
+        assert device_used() == "gpu"
+        with mx.stream(mx.cpu):
+            assert device_used() == "cpu"
+        assert device_used() == "gpu"
+        extra = mx.new_stream(mx.gpu)
+        with mx.stream(extra):
+            assert mx.default_stream(mx.gpu) == extra
+            assert (mx.arange(4) + 1).tolist() == [1, 2, 3, 4]
+        assert mx.default_stream(mx.gpu) == first
+
+        seen = {}
+
+        def other_thread():
+            seen["start"] = mx.default_stream(mx.gpu)
+            own = mx.new_stream(mx.gpu)
+            mx.set_default_stream(own)
+            seen["changed"] = mx.default_stream(mx.gpu) == own
+            seen["value"] = (mx.arange(4) + 1).tolist()
+
+        t = threading.Thread(target=other_thread)
+        t.start()
+        t.join()
+        assert seen["start"] != first and seen["changed"] and seen["value"] == [1, 2, 3, 4], seen
+        assert mx.default_stream(mx.gpu) == first
+
+    accepted("the default stream follows changes, per thread", default_stream_follows_changes)
     print(f"selfcheck: {mx.__file__}")
     for label, ok, detail in checks:
         print(f"{'skip' if ok is None else 'pass' if ok else 'FAIL':5} {label}: {detail}")

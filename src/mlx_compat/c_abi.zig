@@ -473,6 +473,22 @@ fn implArrayWritableData(out: ?*?*anyopaque, array_ctx: ?*anyopaque) AbiError!c_
     return 0;
 }
 
+fn implArrayInfo(ndim: ?*usize, shape: ?*[*]const c_int, dtype: ?*c_int, size: ?*usize, array_ctx: ?*anyopaque) AbiError!c_int {
+    if (ndim == null or shape == null or dtype == null or size == null) {
+        Err.set("qs_mlx_array_info: null output");
+        return error.InvalidArg;
+    }
+    const arr: mlx.mlx_array = .{ .ctx = array_ctx orelse {
+        Err.set("qs_mlx_array_info: the array handle is empty");
+        return error.InvalidArg;
+    } };
+    ndim.?.* = mlx.mlx_array_ndim(arr);
+    shape.?.* = mlx.mlx_array_shape(arr);
+    dtype.?.* = @intFromEnum(mlx.mlx_array_dtype(arr));
+    size.?.* = mlx.mlx_array_size(arr);
+    return 0;
+}
+
 fn implEmptyExact(
     out_array_ctx: ?*?*anyopaque,
     shape: ?[*]const c_int,
@@ -769,6 +785,16 @@ pub export fn qs_mlx_array_writable_data(out: ?*?*anyopaque, array_ctx: ?*anyopa
     return Err.callStatus("qs_mlx_array_writable_data", mapStatus, implArrayWritableData, .{ out, array_ctx });
 }
 
+pub export fn qs_mlx_array_info(
+    ndim: ?*usize,
+    shape: ?*[*]const c_int,
+    dtype: ?*c_int,
+    size: ?*usize,
+    array_ctx: ?*anyopaque,
+) callconv(.c) c_int {
+    return Err.callStatus("qs_mlx_array_info", mapStatus, implArrayInfo, .{ ndim, shape, dtype, size, array_ctx });
+}
+
 pub export fn qs_mlx_empty_exact(
     out_array_ctx: ?*?*anyopaque,
     shape: ?[*]const c_int,
@@ -850,6 +876,7 @@ pub const exported_symbols = [_][]const u8{
     "qs_mlx_kv_alloc_stats",
     "qs_mlx_quantized_matmul_global_scale",
     "qs_mlx_array_writable_data",
+    "qs_mlx_array_info",
     "qs_mlx_empty_exact",
     "qs_mlx_io_gguf_get_metadata_keys",
 };
@@ -877,6 +904,7 @@ pub const ext_header_symbols = [_][]const u8{
     "qs_mlx_kv_alloc_stats",
     "qs_mlx_quantized_matmul_global_scale",
     "qs_mlx_array_writable_data",
+    "qs_mlx_array_info",
     "qs_mlx_empty_exact",
     "qs_mlx_io_gguf_get_metadata_keys",
     "qs_ext_arena_create",

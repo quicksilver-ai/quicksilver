@@ -1320,3 +1320,32 @@ test "ext_cabi: 36 qs_mlx_io_gguf_get_metadata_keys null and happy-path contract
     try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_vector_string_get(&got, keys, 0));
     try std.testing.expectEqualStrings("arch", std.mem.span(got));
 }
+
+test "ext_cabi: 37 qs_mlx_array_info null contract and the values of the four mlx-c functions" {
+    const m = qs.mlx;
+    var ndim: usize = 99;
+    var shape: [*]const c_int = undefined;
+    var dtype: c_int = -1;
+    var size: usize = 99;
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_array_info(null, null, null, null, null));
+    try expectFreshError();
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_array_info(&ndim, &shape, &dtype, &size, null));
+    try expectFreshError();
+
+    const data: [6]f64 = @splat(1);
+    const shapes = [_][]const c_int{ &.{}, &.{6}, &.{ 2, 3 }, &.{ 0, 3 } };
+    for (shapes) |sh| {
+        const a = m.mlx_array_new_data(&data, sh.ptr, @intCast(sh.len), .float64);
+        try std.testing.expect(a.ctx != null);
+        defer _ = m.mlx_array_free(a);
+        try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_array_info(&ndim, &shape, &dtype, &size, a.ctx));
+        try std.testing.expectEqualSlices(c_int, sh, shape[0..ndim]);
+        try std.testing.expectEqual(@as(c_int, @intFromEnum(m.mlx_dtype.float64)), dtype);
+        try std.testing.expectEqual(m.mlx_array_size(a), size);
+        var want: usize = 1;
+        for (sh) |d| want *= @intCast(d);
+        try std.testing.expectEqual(want, size);
+    }
+}

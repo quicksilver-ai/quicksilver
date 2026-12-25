@@ -21,6 +21,22 @@ struct ArrayHandle {
   const void* data{nullptr};
 
   explicit ArrayHandle(void* ctx) : a{ctx} {
+    // Quicksilver gives all four facts in one call; stock mlx-c has only the four functions.
+    using InfoFn = int (*)(size_t*, const int**, int*, size_t*, void*);
+    static const InfoFn info = bridge::exported("qs_mlx_array_info")
+        ? bridge::require_fn<InfoFn>("qs_mlx_array_info")
+        : nullptr;
+    if (info != nullptr) {
+      size_t n = 0;
+      const int* dims = nullptr;
+      int dt = 0;
+      if (info(&n, &dims, &dt, &size, ctx) != 0) {
+        bridge::raise_qs_ext("qs_mlx_array_info");
+      }
+      shape = Shape(dims, dims + n);
+      dtype = bridge::from_c(static_cast<mlx_dtype>(dt));
+      return;
+    }
     size_t nd = MLXC_FN(mlx_array_ndim)(a);
     const int* sh = MLXC_FN(mlx_array_shape)(a);
     shape = Shape(sh, sh + nd);

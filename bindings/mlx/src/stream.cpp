@@ -115,8 +115,35 @@ Registry& registry() {
   return *r;
 }
 
-// The default stream of each device for this thread, as last read or set through the bridge.
-thread_local std::map<std::pair<int, int>, Stream> tls_default_streams;
+// The default stream of each device for this thread, as last read or set through the bridge, with its registry handle.
+// The registry never frees or changes a handle, so an operation on a default stream needs no lock.
+thread_local std::vector<Registry::Entry> tls_default_streams;
+
+const Registry::Entry& cache_default_stream(const Stream& s) {
+  Registry::Entry entry{s, registry().find(s)};
+  for (auto& e : tls_default_streams) {
+    if (e.stream.device == s.device) {
+      e = entry;
+      return e;
+    }
+  }
+  return tls_default_streams.emplace_back(entry);
+}
+
+const Registry::Entry& default_stream_entry(const Device& d) {
+  for (auto& e : tls_default_streams) {
+    if (e.stream.device == d) {
+      return e;
+    }
+  }
+  mlx_stream h = MLXC_FN(mlx_stream_new)();
+  int rc = MLXC_FN(mlx_get_default_stream)(&h, bridge::DV(d).get());
+  if (rc != 0) {
+    MLXC_FN(mlx_stream_free)(h);
+    bridge::raise("mlx_get_default_stream");
+  }
+  return cache_default_stream(registry().add(h));
+}
 
 std::pair<int, int> key(const Device& d) {
   return {static_cast<int>(d.type), d.index};
@@ -131,6 +158,15 @@ mlx_stream S(const Stream& s) {
 }
 
 mlx_stream S(const StreamOrDevice& s) {
+  if (std::holds_alternative<std::monostate>(s)) {
+    return default_stream_entry(default_device()).handle;
+  }
+  if (auto* d = std::get_if<Device>(&s)) {
+    return default_stream_entry(*d).handle;
+  }
+  if (auto* t = std::get_if<Device::DeviceType>(&s)) {
+    return default_stream_entry(*t).handle;
+  }
   return registry().find(to_stream(s));
 }
 
@@ -141,7 +177,7 @@ mlx_stream S_io(const StreamOrDevice& s) {
   if (MLXC_HAS(mlx_cuda_is_available)) {
     MLXC_CALL(mlx_cuda_is_available, &cuda);
   }
-  return registry().find(cuda ? to_stream(s) : to_stream(s, Device::cpu));
+  return !cuda && std::holds_alternative<std::monostate>(s) ? S(StreamOrDevice(Device::cpu)) : S(s);
 }
 
 } // namespace bridge
@@ -255,19 +291,7 @@ const DeviceInfo& device_info() {
 } // namespace metal
 
 Stream default_stream(Device d) {
-  auto it = tls_default_streams.find(key(d));
-  if (it != tls_default_streams.end()) {
-    return it->second;
-  }
-  mlx_stream h = MLXC_FN(mlx_stream_new)();
-  int rc = MLXC_FN(mlx_get_default_stream)(&h, bridge::DV(d).get());
-  if (rc != 0) {
-    MLXC_FN(mlx_stream_free)(h);
-    bridge::raise("mlx_get_default_stream");
-  }
-  auto s = registry().add(h);
-  tls_default_streams.insert_or_assign(key(d), s);
-  return s;
+  return default_stream_entry(d).stream;
 }
 
 std::optional<Stream> peek_default_stream(Device d) {
@@ -276,7 +300,7 @@ std::optional<Stream> peek_default_stream(Device d) {
 
 void set_default_stream(Stream s) {
   MLXC_CALL(mlx_set_default_stream, bridge::S(s));
-  tls_default_streams.insert_or_assign(key(s.device), s);
+  cache_default_stream(s);
 }
 
 Stream new_stream(Device d) {

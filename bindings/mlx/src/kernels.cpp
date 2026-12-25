@@ -139,7 +139,7 @@ CustomKernelFunction metal_kernel(
     // on the default device's (mlx/backend/common/custom_kernel.cpp:20-31), so a call inside
     // `with mx.stream(mx.cpu)` still runs. mlx-c takes a concrete stream: resolve it here.
     StreamOrDevice resolved = std::holds_alternative<std::monostate>(s)
-        ? StreamOrDevice(default_stream(Device::gpu))
+        ? StreamOrDevice(Device::gpu)
         : s;
     bridge::OutVec res;
     MLXC_CALL(

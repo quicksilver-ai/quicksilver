@@ -38,17 +38,14 @@ struct ArrayMap {
     } guard{it};
     while (true) {
       const char* key = nullptr;
-      mlx_array value = MLXC_FN(mlx_array_new)();
+      bridge::OutArray value;
       int rc =
-          MLXC_FN(mlx_map_string_to_array_iterator_next)(&key, &value, it);
-      if (rc != 0) {
-        MLXC_FN(mlx_array_free)(value);
-        if (rc == kIteratorEnd) {
-          break;
-        }
-        bridge::raise("mlx_map_string_to_array_iterator_next");
+          MLXC_FN(mlx_map_string_to_array_iterator_next)(&key, value.out(), it);
+      if (rc == kIteratorEnd) {
+        break;
       }
-      out.insert_or_assign(key, array(array::Adopt{}, value.ctx));
+      bridge::check(rc, "mlx_map_string_to_array_iterator_next");
+      out.insert_or_assign(key, value.take());
     }
     return out;
   }
