@@ -39,7 +39,11 @@ pub const DF_LMHEAD_BATCH: u32 = 7;
 pub const DF_DYN_CONV_DIM: u32 = 2048;
 pub const DF_DYN_CONV_GROUPS: u32 = 128; // 128 groups x 16 channels
 
-/// 64-byte kernarg ABI for `k_df_causal_gqa` (Pass 1 Split-KV S=8 and Pass 2 Combine).
+/// 64-byte kernarg ABI for `k_df_causal_gqa` (2-mode binary selected by `ring_end`):
+///   - Pass 1 (`ring_end != 0xFFFFFFFF`): Split-KV S=8 reads `q, k_blk, v_blk, k_ring, v_ring`
+///     and writes partial `PACC` to `out_f32` and `{m, l}` to `out_q8`.
+///   - Pass 2 (`ring_end == 0xFFFFFFFF`): Combine reads `PACC` from `k_ring` and `PML` from `v_ring`
+///     and writes optional `out_f32` and/or inline `Q8_1` to `out_q8`.
 pub const DfCausalGqaKernarg = extern struct {
     out_f32: u64,
     out_q8: u64,
@@ -194,13 +198,38 @@ pub const DRAFTER_SPECS = [_]DrafterKernelSpec{
     },
 };
 
+comptime {
+    @setEvalBranchQuota(5_000_000);
+    // Tie every kernarg struct size, DRAFTER_SPECS entry, and all 12 asm_contracts.tsv rows together.
+    const expected_ka = [DRAFTER_SPECS.len]u32{
+        @sizeOf(DfCausalGqaKernarg),
+        @sizeOf(DfGemvKernarg),
+        @sizeOf(DfGemvKernarg),
+        @sizeOf(DfLmheadTopk16Kernarg),
+        @sizeOf(DfTopk16S2Kernarg),
+        @sizeOf(DfDynConvKernarg),
+    };
+    for (DRAFTER_SPECS, 0..) |spec, i| {
+        if (spec.kernarg_bytes != expected_ka[i]) @compileError("DRAFTER_SPECS kernarg_bytes disagrees with kernarg struct @sizeOf");
+        const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
+        const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
+        for ([_]hsaco.AsmKernelContract{ c11, c12 }) |c| {
+            if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("rdna_drafter asm_contracts.tsv entry mismatch");
+            if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("rdna_drafter asm_contracts.tsv kernarg_bytes mismatch");
+            if (c.lds_bytes != spec.lds_bytes) @compileError("rdna_drafter asm_contracts.tsv lds_bytes mismatch");
+            if (c.wave_size != 32) @compileError("rdna_drafter asm_contracts.tsv wave_size must be 32");
+            if (!c.fp_mode.isPreciseCompatible()) @compileError("rdna_drafter asm_contracts.tsv fp_mode is not precise-compatible");
+        }
+    }
+}
+
 pub const DrafterRefError = error{
     InvalidShape,
     BufferTooSmall,
     OutOfMemory,
 };
 
-// ── CPU Reference Implementations ────────────────────────────────────────────
+// ── CPU Math-Model Reference Implementations (for tolerance-bounded hardware parity) ──
 
 /// Reference for `k_df_dyn_conv`:
 ///   For t in 0..batch-1, c in 0..2047, g = c >> 4:
@@ -236,7 +265,7 @@ pub fn dfDynConvRef(
             const d1 = dyn[t * 512 + (@as(usize, side) * 2 + 1) * DF_DYN_CONV_GROUPS + g];
             var y: f32 = (b0 + d0) * x[t * d + c];
             if (t > 0) {
-                y += (b1 + d1) * x[(t - 1) * d + c];
+                y = @mulAdd(f32, b1 + d1, x[(t - 1) * d + c], y);
             }
             if (res) |r| y += r[t * d + c];
             row_buf[c] = y;
@@ -400,9 +429,12 @@ pub fn dfTopk16S2Ref(
     }
 }
 
-/// Exact Split-KV S=8 + Combine reference for `k_df_causal_gqa`.
-/// Mirrors Pass 1 (strided splits `s = 0..7` over ring `[ring_begin, ring_end)` + causal block `0..tok`)
-/// followed by Pass 2 exact log-sum-exp combine + optional f32 and/or Q8_1 output.
+/// Math-model reference for `k_df_causal_gqa` (Pass 1 Split-KV S=8 + Pass 2 Combine).
+/// Matches the kernel's per-token sliding window (`k_df_causal_gqa.s:30-49`):
+///   `lo = min(max(ring_begin, ring_end + tok - (DF_WINDOW - 1)), ring_end)`
+///   `n_ring_tok = ring_end - lo`
+/// so every query token `tok` attends to at most `DF_WINDOW` (2048) keys (`n_ring_tok + tok + 1 <= 2048`),
+/// dropping the oldest `tok + 1` ring slots when the ring is full.
 pub fn dfCausalGqaRef(
     q: []const f32, // [batch, 16, 128]
     k_blk: []const f32, // [batch, 2, 128]
@@ -416,8 +448,8 @@ pub fn dfCausalGqaRef(
     out_q8: ?[]u8,
 ) DrafterRefError!void {
     if (batch == 0 or ring_end < ring_begin) return DrafterRefError.InvalidShape;
-    const n_ring: usize = @intCast(ring_end - ring_begin);
-    if (n_ring > DF_WINDOW) return DrafterRefError.InvalidShape;
+    const total_ring: usize = @intCast(ring_end - ring_begin);
+    if (total_ring > DF_WINDOW) return DrafterRefError.InvalidShape;
     const hq: usize = DF_NUM_Q_HEADS;
     const hkv: usize = DF_NUM_KV_HEADS;
     const hd: usize = DF_HEAD_DIM;
@@ -425,7 +457,7 @@ pub fn dfCausalGqaRef(
     if (q.len < batch * row_d or k_blk.len < batch * hkv * hd or v_blk.len < batch * hkv * hd) {
         return DrafterRefError.BufferTooSmall;
     }
-    if (n_ring > 0 and (k_ring.len < DF_WINDOW * hkv * hd or v_ring.len < DF_WINDOW * hkv * hd)) {
+    if (total_ring > 0 and (k_ring.len < DF_WINDOW * hkv * hd or v_ring.len < DF_WINDOW * hkv * hd)) {
         return DrafterRefError.BufferTooSmall;
     }
     const q8_row_bytes = (row_d / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
@@ -435,7 +467,14 @@ pub fn dfCausalGqaRef(
     const inv_sqrt_d: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(hd)));
     var row_buf: [DF_NUM_Q_HEADS * DF_HEAD_DIM]f32 = undefined;
 
+    const rb64: u64 = ring_begin;
+    const re64: u64 = ring_end;
+
     for (0..batch) |tok| {
+        // Exact per-token sliding window clip: lo = min(max(ring_begin, ring_end + tok - 2047), ring_end).
+        const win_floor: u64 = (re64 + @as(u64, tok)) -| @as(u64, DF_WINDOW - 1);
+        const lo: u64 = @min(@max(rb64, win_floor), re64);
+        const n_ring: usize = @intCast(re64 - lo);
         const total_keys: usize = n_ring + tok + 1;
         for (0..hq) |h| {
             const kvh = h / (hq / hkv);
@@ -451,14 +490,14 @@ pub fn dfCausalGqaRef(
                 var ki: usize = sp;
                 while (ki < total_keys) : (ki += DF_SPLITS) {
                     const kv_k: []const f32 = if (ki < n_ring) blk: {
-                        const slot: usize = @intCast((ring_begin + @as(u32, @intCast(ki))) % DF_WINDOW);
+                        const slot: usize = @intCast((lo + @as(u64, ki)) & @as(u64, DF_WINDOW - 1));
                         break :blk k_ring[(slot * hkv + kvh) * hd ..][0..hd];
                     } else blk: {
                         const bt = ki - n_ring;
                         break :blk k_blk[(bt * hkv + kvh) * hd ..][0..hd];
                     };
                     const kv_v: []const f32 = if (ki < n_ring) blk: {
-                        const slot: usize = @intCast((ring_begin + @as(u32, @intCast(ki))) % DF_WINDOW);
+                        const slot: usize = @intCast((lo + @as(u64, ki)) & @as(u64, DF_WINDOW - 1));
                         break :blk v_ring[(slot * hkv + kvh) * hd ..][0..hd];
                     } else blk: {
                         const bt = ki - n_ring;
@@ -751,4 +790,48 @@ test "quickgroup-rdna-drafter: dfDynConvRef, dfGemvB8Ref, dfLmheadTopk16Ref->S2,
             try std.testing.expectApproxEqAbs(exp_v, out_f[(tok * DF_NUM_Q_HEADS + h) * DF_HEAD_DIM + d], 1e-5);
         }
     }
+}
+
+test "quickgroup-rdna-drafter: dfCausalGqaRef per-token 2048 sliding-window clip drops oldest tok+1 ring slots" {
+    const a = std.testing.allocator;
+    const batch: usize = 3;
+    const ring_begin: u32 = 0;
+    const ring_end: u32 = DF_WINDOW; // full 2048-entry ring -> steady state of long context
+
+    const q = try a.alloc(f32, batch * DF_NUM_Q_HEADS * DF_HEAD_DIM);
+    defer a.free(q);
+    const kb = try a.alloc(f32, batch * DF_NUM_KV_HEADS * DF_HEAD_DIM);
+    defer a.free(kb);
+    const vb = try a.alloc(f32, batch * DF_NUM_KV_HEADS * DF_HEAD_DIM);
+    defer a.free(vb);
+    const kr = try a.alloc(f32, DF_WINDOW * DF_NUM_KV_HEADS * DF_HEAD_DIM);
+    defer a.free(kr);
+    const vr = try a.alloc(f32, DF_WINDOW * DF_NUM_KV_HEADS * DF_HEAD_DIM);
+    defer a.free(vr);
+
+    // Uniform Q = K = 0 so every visible key has identical softmax weight (1 / 2048).
+    // Set V = 0 everywhere except huge outlier V = 1e6 at oldest ring slots 0 and 1:
+    //   - tok=0: lo = max(0, 2048 + 0 - 2047) = 1 -> slot 0 MUST be excluded, slot 1 MUST be included!
+    //   - tok=1: lo = max(0, 2048 + 1 - 2047) = 2 -> BOTH slot 0 and slot 1 MUST be excluded!
+    //   - tok=2: lo = max(0, 2048 + 2 - 2047) = 3 -> slots 0, 1, 2 MUST be excluded!
+    @memset(q, 0.0);
+    @memset(kb, 0.0);
+    @memset(vb, 0.0);
+    @memset(kr, 0.0);
+    @memset(vr, 0.0);
+    vr[0 * DF_NUM_KV_HEADS * DF_HEAD_DIM + 0] = 1_000_000.0; // slot 0 (dropped by tok 0, 1, 2)
+    vr[1 * DF_NUM_KV_HEADS * DF_HEAD_DIM + 0] = 2048.0; // slot 1 (seen ONLY by tok 0 -> contributes 1.0!)
+    vr[2 * DF_NUM_KV_HEADS * DF_HEAD_DIM + 0] = 4096.0; // slot 2 (seen by tok 0 and tok 1 -> contributes 2.0!)
+
+    const out_f = try a.alloc(f32, batch * DF_NUM_Q_HEADS * DF_HEAD_DIM);
+    defer a.free(out_f);
+    try dfCausalGqaRef(q, kb, vb, kr, vr, ring_begin, ring_end, batch, out_f, null);
+
+    // Head 0, dim 0:
+    //   tok=0 sees slots 1..2047 + blk[0] (2048 keys total): sum(V) = 2048 + 4096 = 6144 -> mean = 3.0
+    //   tok=1 sees slots 2..2047 + blk[0..1] (2048 keys total): sum(V) = 4096 -> mean = 2.0
+    //   tok=2 sees slots 3..2047 + blk[0..2] (2048 keys total): sum(V) = 0 -> mean = 0.0
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), out_f[0 * DF_NUM_Q_HEADS * DF_HEAD_DIM + 0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), out_f[1 * DF_NUM_Q_HEADS * DF_HEAD_DIM + 0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), out_f[2 * DF_NUM_Q_HEADS * DF_HEAD_DIM + 0], 1e-6);
 }
