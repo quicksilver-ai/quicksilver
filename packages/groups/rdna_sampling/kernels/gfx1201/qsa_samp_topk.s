@@ -1,4 +1,7 @@
-// arch/gfx1151/engines/qwen4ctx/qsa_samp_topk.s - Exact Top-512 (tok_id, logit) radix selector per row (gfx1151/gfx1201).
+// packages/groups/rdna_sampling/kernels/gfx1201/qsa_samp_topk.s - Exact Top-512 (tok_id, logit) radix selector per row (gfx1201).
+// Translated locally from ROCm/plasm 03a86340 (arch/gfx1151/engines/qwen4ctx/qsa_samp_topk.s):
+// GFX12 scalar carry renames (s_*_co_*), split wait counters (s_wait_loadcnt/dscnt/kmcnt/alu),
+// s_barrier_signal/wait, and GFX12 kernel descriptor (dropping reserved ieee_mode/dx10_clamp).
 //
 // One workgroup of 1024 threads (32 Wave32s) per row t (0..B-1) over logits f32[B][V] (V = 248320).
 // Extracts the exact top-512 finite logits (ties broken deterministically by ascending token ID, NaNs -> -inf)

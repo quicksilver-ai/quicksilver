@@ -2,15 +2,20 @@ Quicksilver `packages/groups/rdna_sampling` — AMD RDNA Sampling Kernel Group
 Copyright 2026 Quicksilver Contributors
 Licensed under the Apache License, Version 2.0 (see repository LICENSE).
 
-This package includes verbatim AMDGPU LLVM assembly kernel sources ported from
-ROCm/plasm. Every ported file is tracked in `PROVENANCE.tsv` with its exact
-upstream repository, 40-hex commit SHA, upstream path, license, and SHA-256
-digest.
+This package includes AMDGPU LLVM assembly kernel sources ported from
+ROCm/plasm: `kernels/gfx1151/qsa_samp_topk.s` is verbatim, and
+`kernels/gfx1201/qsa_samp_topk.s` is a derived GFX12 ISA translation produced
+locally from the `gfx1151` file (GFX12 `s_*_co_*` renames, `s_wait_*cnt` /
+`s_wait_alu` wait-counter split, `s_barrier_signal`/`s_barrier_wait`, and GFX12
+kernel descriptor). Every ported file is tracked in `PROVENANCE.tsv` with its
+exact upstream repository, 40-hex commit SHA, upstream path, license, and
+SHA-256 digest.
 
 --------------------------------------------------------------------------------
 ROCm/plasm (https://github.com/ROCm/plasm)
 Commit: 03a86340fd07f29eeaeb0d4f21139b60143998b2 (ROCm/plasm PR #104)
-Files:  kernels/gfx1151/qsa_samp_topk.s
+Files:  kernels/gfx1151/qsa_samp_topk.s (verbatim),
+        kernels/gfx1201/qsa_samp_topk.s (translated locally from the gfx1151 file: GFX12 renames and wait-counter split)
 Copyright (c) 2026 Plasm Contributors
 Licensed under the MIT License.
 

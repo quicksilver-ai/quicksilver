@@ -1,3 +1,8 @@
+# Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
+# `kernels/gfx1151/qsa_samp_topk.s` is verbatim from upstream (`sha256` matches upstream).
+# `kernels/gfx1201/qsa_samp_topk.s` (upstream sha256 64d9e74d18468b3190d9044f0b58e035af14a43e16762c6b450173137636d544)
+# is translated locally from the gfx1151 file (GFX12 renames and wait-counter split);
+# its `sha256` column records the local translated file digest.
 local_path	source_repo	commit_sha	source_path	license	sha256
 kernels/gfx1151/qsa_samp_topk.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_samp_topk.s	MIT	64d9e74d18468b3190d9044f0b58e035af14a43e16762c6b450173137636d544
-kernels/gfx1201/qsa_samp_topk.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_samp_topk.s	MIT	63f6dbee57570d93e11946564d04a93fda88931037cc32f178690f963a83778f
+kernels/gfx1201/qsa_samp_topk.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_samp_topk.s	MIT	503c717e0485d6b7a4f0cd85d5608b2fcfc9ca4d3cbfc899fd984811eee340b1
