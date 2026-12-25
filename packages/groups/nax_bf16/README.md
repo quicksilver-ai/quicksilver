@@ -64,6 +64,6 @@ All of them are in [src/dispatch.zig](src/dispatch.zig).
 
 ## Test and dependents
 
-Run `zig build quickgroup-nax-bf16-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test` runs the kernels if the GPU has NAX.
+Run `zig build quickgroup-nax-bf16-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels if the GPU has NAX.
 
 It needs [common](../common/README.md), [fusion](../fusion/README.md) and the Quicksilver runtime. Only tests use it.

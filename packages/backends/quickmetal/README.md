@@ -72,8 +72,8 @@ Do not add `github:quicksilver-ai/quicksilver//packages/backends/quickmetal`. Th
 
 | Command | GPU | What it checks |
 | --- | --- | --- |
-| `zig build metal-plugin-gpu-test` | Yes | Builds the plugin, loads it and runs work on the GPU through it. |
-| `zig build metal-plugin-abi-guard` | No | Builds a tool. `zig-out/bin/metal-plugin-abi-guard <library>` tells whether a plugin fits this version of Quicksilver. |
+| `zig build metal-plugin-gpu-test -Dprecompile-metal=false` | Yes | Builds the plugin, loads it and runs work on the GPU through it. |
+| `zig build metal-plugin-abi-guard -Dprecompile-metal=false` | No | Builds a tool. `zig-out/bin/metal-plugin-abi-guard <library>` tells whether a plugin fits this version of Quicksilver. |
 | `scripts/ci/run-test scripts/test-qpk-metal.sh` | No | Installs the backend with `qpk`. Run `zig build qpk` first. Without the named Metal compiler, it skips the build. |
 
 [quickserve](../../quickserve/README.md) projects use this plugin. It needs the Quicksilver runtime.

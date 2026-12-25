@@ -4,7 +4,7 @@ This group holds kernels for matrix multiply and attention on NAX, the matrix un
 
 ## When to use it
 
-You do not choose it yourself. When the GPU has NAX, the operations of the runtime pick these kernels for larger inputs, usually 16 rows or more. For smaller inputs, and on other Apple GPUs, they mostly use kernels of [ops](../ops/README.md). The [group overview](../README.md#run-a-kernel-through-the-runtime) has a complete example of a runtime operation.
+You do not choose it yourself. When the GPU has NAX, the operations of the runtime pick these kernels for larger inputs. With BF16 weights, that means 16 rows or more. With 4-bit or 2-bit weights, one row is enough if the matrix is at least 512 by 1024. For smaller inputs, and on other Apple GPUs, they mostly use kernels of [ops](../ops/README.md). The [group overview](../README.md#run-a-kernel-through-the-runtime) has a complete example of a runtime operation.
 
 To see whether your GPU has NAX, run `quickdevice probe` and look for `nax_bf16` under `features`. See [quickdevice](../../quickdevice/README.md).
 
@@ -27,6 +27,6 @@ To read the source, import the module `quickgroup_nax`. [root.zig](root.zig) has
 
 ## Test and dependents
 
-Run `zig build quickgroup-nax-test -Dprecompile-metal=false` in the repository root. It checks the list of kernels without a GPU. `zig build gpu-test` runs them if the GPU has NAX.
+Run `zig build quickgroup-nax-test -Dprecompile-metal=false` in the repository root. It checks the list of kernels without a GPU. `zig build gpu-test -Dprecompile-metal=false` runs them if the GPU has NAX.
 
 It needs [common](../common/README.md). The Quicksilver runtime uses it.

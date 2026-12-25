@@ -25,6 +25,6 @@ Most files only include the unchanged MLX sources in [mlx_stock_metal](../../mlx
 
 ## Test and dependents
 
-It has no test command of its own. `zig build kernel-groups-check -Dprecompile-metal=false` checks its files, and `zig build gpu-test` runs the `qmm` and `qmv` kernels.
+It has no test command of its own. `zig build kernel-groups-check -Dprecompile-metal=false` checks its files, and `zig build gpu-test -Dprecompile-metal=false` runs the `qmm` and `qmv` kernels.
 
 It needs [mlx_stock_metal](../../mlx_stock_metal/README.md). The MLX layer of the Quicksilver runtime uses it.

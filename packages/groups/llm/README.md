@@ -34,6 +34,6 @@ On CUDA and AMD, the operations of this group return `UnsupportedOperation`.
 
 ## Test and dependents
 
-Run `zig build quickgroup-llm-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test` runs the kernels and compares them with a CPU version.
+Run `zig build quickgroup-llm-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels and compares them with a CPU version.
 
 It needs [common](../common/README.md). The Quicksilver runtime uses it.

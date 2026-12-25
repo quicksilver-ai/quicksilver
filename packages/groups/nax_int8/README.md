@@ -47,7 +47,7 @@ All of them are in [src/dispatch.zig](src/dispatch.zig).
 | --- | --- |
 | `WeightFormat` | The formats that the weights can have. |
 | `ActivationKind` | The number type of the input: 8-bit with scales, or BF16. |
-| `selectGraph`, `selectMoeGraph`, `selectGemvGraph` | Find the kernel: for matrices, for a model with several experts, or for 1 or 4 rows. |
+| `selectGraph`, `selectMoeGraph`, `selectGemvGraph` | Find the kernel: for matrices, for a model with several experts, or for a few rows in BF16. The last one works on 1 or 4 rows at a time. |
 | `encode`, `encodeMoe`, `encodeGemv` | Check the tensors and record that kernel. |
 | `admitMxfp4G32`, `admitMxfp4Split` | Check MXFP4 weights once, when you load them. The `encode` functions need the result. |
 
@@ -55,7 +55,7 @@ All of them are in [src/dispatch.zig](src/dispatch.zig).
 
 | Error | What to do |
 | --- | --- |
-| `UnsupportedComposition` | There is no kernel for this combination. Do the last step in a separate operation, or use another main loop or weight format. For several experts, call `encodeMoe`. |
+| `UnsupportedComposition` | There is no kernel for this combination. Do the last step in a separate operation, or use another weight format. `SUPPORTED_COMPOSITIONS` lists all combinations. |
 | `UnsupportedOperation` | The GPU has no NAX. |
 | `InvalidShape`, `InvalidDType` | A tensor does not fit the kernel. Check the sizes and the number types. |
 | `UnsupportedMxfp4Scale254` | An MXFP4 weight has a scale that this group cannot use. Use [nax_bf16](../nax_bf16/README.md) for these weights. |
@@ -64,6 +64,6 @@ All of them are in [src/dispatch.zig](src/dispatch.zig).
 
 ## Test and dependents
 
-Run `zig build quickgroup-nax-int8-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test` runs the kernels if the GPU has NAX.
+Run `zig build quickgroup-nax-int8-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels if the GPU has NAX.
 
 It needs [fusion](../fusion/README.md) and the Quicksilver runtime. The [qwen4](../qwen4/README.md) tests use it.

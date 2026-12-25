@@ -18,7 +18,7 @@ Use a group directly in these cases:
 
 - You want the source of a kernel, to compile or study it yourself.
 - You add a kernel to Quicksilver.
-- You want a kernel that the runtime does not use yet. Your program can import two such groups, [nax_bf16](nax_bf16/README.md) and [nax_int8](nax_int8/README.md).
+- You want a kernel that the runtime does not use yet. Your program can import three such groups: [fusion](fusion/README.md), [nax_bf16](nax_bf16/README.md) and [nax_int8](nax_int8/README.md).
 
 ## Run a kernel through the runtime
 
@@ -129,4 +129,4 @@ Run these commands in the repository root:
 | --- | --- |
 | `zig build kernel-groups-check -Dprecompile-metal=false` | The files and the manifests of all groups. |
 | `zig build quickgroup-llm-test -Dprecompile-metal=false` | One group, without a GPU. Most READMEs name their command. |
-| `zig build gpu-test` | The Metal kernels on a real GPU. |
+| `zig build gpu-test -Dprecompile-metal=false` | The Metal kernels on a real GPU. |

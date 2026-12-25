@@ -1,6 +1,6 @@
 # qwen4
 
-This folder holds tests, not a package. They compare the kernels that [fusion](../fusion/README.md) builds with the kernels that the Qwen4 model uses today. A new kernel must give exactly the same bits.
+This folder holds tests, not a package. They compare the kernels that [fusion](../fusion/README.md) builds with the kernels that the Qwen4 model uses today. A new kernel must give exactly the same bits. Two sampling cases are an exception: their results may differ by 0.0001, or by 0.01 percent for values above 1.
 
 ## When to use it
 
@@ -8,12 +8,12 @@ Run these tests when you change a kernel in [fusion](../fusion/README.md) or [na
 
 ## Commands
 
-Run them in the repository root, on a Mac with Apple silicon:
+Run them in the repository root, on a Mac whose GPU has [NAX](../README.md#the-groups). On other Macs, the tests fail with `UnsupportedOperation`.
 
 | Command | What it does |
 | --- | --- |
-| `zig build qwen4-fus-parity` | Runs both kernels on the same input and compares every bit. Some rows have no new kernel yet and use a placeholder. |
-| `zig build qwen4-fus-bench -Dmicrobench=<path>` | Measures the time of both kernels. `<path>` is a copy of the repository `llm-test-infra`. `qwen4_microbench_pin` in `build.zig` names the commit and the files. |
+| `zig build qwen4-fus-parity -Dprecompile-metal=false` | Runs both kernels on the same input and compares every bit. Some rows have no new kernel yet. They run the old kernel twice, so a pass says nothing about a new kernel. |
+| `zig build qwen4-fus-bench -Dprecompile-metal=false -Dmicrobench=<path>` | Measures the time of both kernels. `<path>` is a copy of the repository `llm-test-infra`. `qwen4_microbench_pin` in `build.zig` names the commit and the files. |
 
 `zig build test` runs only the parts that need no GPU.
 

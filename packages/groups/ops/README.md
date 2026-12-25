@@ -26,6 +26,6 @@ To read the source of Quicksilver's own kernels, import the module `quickgroup_o
 
 ## Test and dependents
 
-Run `zig build quickgroup-ops-test -Dprecompile-metal=false` in the repository root. It checks the list of kernels without a GPU. `zig build gpu-test` runs the kernels.
+Run `zig build quickgroup-ops-test -Dprecompile-metal=false` in the repository root. It checks the list of kernels without a GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels.
 
 It needs [common](../common/README.md) and [mlx_stock_metal](../../mlx_stock_metal/README.md). The Quicksilver runtime uses it.

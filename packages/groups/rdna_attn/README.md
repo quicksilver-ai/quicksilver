@@ -25,6 +25,8 @@ You need a computer with a `gfx1151` GPU, the ROCm runtime, and the LLVM version
 
 ## Limits
 
+A block holds 4 tokens. A block is *visible* to a token if it is complete when the model reaches that token.
+
 - For `k_qsa_topk`, a row can have at most 1,048,560 visible blocks. For `k_qsa_score` the limit is 16,777,215.
 - `validateDispatch` checks a launch of `k_qsa_topk`, and `validateScoreDispatch` one of `k_qsa_score`. Their errors name the problem.
 - Each row of scores needs room for its number of visible blocks, rounded up to a multiple of 4. Otherwise `validateDispatch` returns `StrideTooSmall`.

@@ -25,12 +25,12 @@ The functions are in [src/bf16.zig](src/bf16.zig). Each one checks the shapes an
 | Error | What to do |
 | --- | --- |
 | `UnsupportedOperation` | The GPU has no NAX, or there is no kernel for this head size or number of bits. The lists `*_ENTRIES` in [src/bf16.zig](src/bf16.zig) show the sizes. |
-| `InvalidShape`, `InvalidDType` | A tensor has the wrong shape or number type. The comment above the function lists the shapes. |
+| `InvalidShape`, `InvalidDType` | A tensor has the wrong shape or number type. The comment above the function lists the shapes. `laneAttnSdpaD256` also returns `InvalidShape` if the head size is not 256. |
 
 The file [src/int8.zig](src/int8.zig) only defines types for 8-bit attention. There are no 8-bit kernels.
 
 ## Test and dependents
 
-Run `zig build quickgroup-attn-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test` runs the kernels if the GPU has NAX.
+Run `zig build quickgroup-attn-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels if the GPU has NAX.
 
 It needs [common](../common/README.md) and the Quicksilver runtime. [fusion](../fusion/README.md) uses two of its files. [NOTICE](NOTICE) names the projects that some kernels come from.
