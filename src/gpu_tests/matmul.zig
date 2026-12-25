@@ -2698,7 +2698,7 @@ test "gpu: #579 f32 mlx_matmul of a strided view of a keeps its batch stride" {
 test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_qmv_nax_bf16 vs CPU f64" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try common.requireNax(ctx.dev.info, "#667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16");
 
     const LS = test_operands.LayoutSpec;
     const alloc = std.testing.allocator;

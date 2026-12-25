@@ -451,7 +451,7 @@ qs_mxfp4_qmv_multi_8	qs_mxfp.metal	gpu-test	nax
 qs_mxfp8_qmm_nax	qs_mxfp.metal	gpu-test	nax
 qs_mxfp8_qmm_nax_128x64_bk64_8sg	qs_mxfp.metal	gpu-test	nax
 qs_mxfp8_qmm_nax_64x128	qs_mxfp.metal	gpu-test	nax
-qs_mxfp8_qmv	qs_mxfp.metal	gpu-test	any
+qs_mxfp8_qmv	qs_mxfp.metal	gpu-test	nax
 qs_mxfp8_qmv_multi_10	qs_mxfp.metal	gpu-test	nax
 qs_mxfp8_qmv_multi_2	qs_mxfp.metal	gpu-test	any
 qs_mxfp8_qmv_multi_3	qs_mxfp.metal	gpu-test	nax
