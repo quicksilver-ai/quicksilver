@@ -6917,6 +6917,9 @@ test "gpu: #1378 mlx_slice_update / inplace / donate refuse higher-rank and non-
 
 test "gpu: #1351 mlx_compile fuses swiglu/silu/gelu/geglu with bit-exact parity, nested compile, and unfused counter" {
     const m = qs.mlx;
+    // It compares with eager calls, and a kernel that is built at the call rounds differently from separate ones.
+    m.compile_kernel.setWhenMissingForTest(.separate);
+    defer m.compile_kernel.setWhenMissingForTest(null);
     const cf = m.compile_fuse;
     const s = m.mlx_default_gpu_stream_new();
     const ctx = try m.getContext();
@@ -7635,6 +7638,9 @@ test "mlx_slice_update_{add,prod,max}: one in-place kernel after the copy, sourc
 
 test "gpu: #1351 PR 2 mlx_compile fuses extra nn activations, hc_act, gdn_g, and gdn_g_beta" {
     const m = qs.mlx;
+    // It compares with eager calls, and a kernel that is built at the call rounds differently from separate ones.
+    m.compile_kernel.setWhenMissingForTest(.separate);
+    defer m.compile_kernel.setWhenMissingForTest(null);
     const cf = m.compile_fuse;
     const s = m.mlx_default_gpu_stream_new();
     const ctx = try m.getContext();
