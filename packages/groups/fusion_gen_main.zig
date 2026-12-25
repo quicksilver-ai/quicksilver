@@ -32,18 +32,16 @@ const ops_graphs = @import("ops_graphs");
 const kg_ops = @import("quickgroup_ops");
 
 const ALL_PHASE1_AOT_MATRIX =
-    graphs.PHASE1_AOT_MATRIX_HEAD ++
+    graphs.PHASE1_AOT_MATRIX ++
     nax_int8_graphs.PHASE1_AOT_MATRIX ++
-    graphs.PHASE1_AOT_MATRIX_TAIL ++
     nax_bf16_graphs.PHASE1_AOT_MATRIX ++
     attn_graphs.PHASE1_AOT_MATRIX ++
     nax_graphs.PHASE1_AOT_MATRIX ++
     ops_graphs.PHASE1_AOT_MATRIX;
 
 const ALL_DEVICE_SMOKE_GRAPHS =
-    graphs.DEVICE_SMOKE_GRAPHS_HEAD ++
+    graphs.DEVICE_SMOKE_GRAPHS ++
     nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
-    graphs.DEVICE_SMOKE_GRAPHS_TAIL ++
     nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
     attn_graphs.DEVICE_SMOKE_GRAPHS ++
     nax_graphs.DEVICE_SMOKE_GRAPHS ++
@@ -274,62 +272,6 @@ const MLX_STOCK_ALLOWLIST = [_][]const u8{
     "ops_softmax_axis_f32",
 };
 
-const MODES_PRECISE_AND_MLX_STOCK = [_]c.MathMode{ .precise, .mlx_stock };
-const MODES_MLX_SAFE_AND_MLX_STOCK = [_]c.MathMode{ .mlx_safe, .mlx_stock };
-
-/// Explicit multi-mode AOT overrides for native graphs that precompile in more than one mode.
-const GRAPH_MODE_OVERRIDES = [_]graphs.GraphModeSpec{
-    .{ .graph_id = "ops_bf16_gemm_nt", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nt_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nt_small_n_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nn", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nn_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nn_small_n_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemv_n1", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_q4_g64_gemm_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_q4_g64_gemm_bm4_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_q4_g64_gemm_bm8_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_q2_g64_gemm_bm4_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_q2_g64_gemm_bm8_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nn_tiled", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_bf16_gemm_nt_nax", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_bf16_gemm_nn_nax", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_q4_g64_gemm_nax_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_q4_g64_gemm_nax_smallm_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_q4_g64_mlx_qmv_nax_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_q4_g64_mlx_qmv_nax_m8_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rms_norm_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rms_norm_mlx_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rms_norm_f16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rms_norm_mlx_f16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rms_norm_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rms_norm_mlx_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rope_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rope_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rope_dynamic_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rope_dynamic_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rope_mlx_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rope_mlx_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rope_dynamic_mlx_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_rope_dynamic_mlx_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_reduce_axis_small_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_reduce_axis_small_minmax_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_reduce_axis_small_bf16_to_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_reduce_axis_small_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_reduce_axis_small_i32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_reduce_axis_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_reduce_axis_minmax_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_reduce_axis_bf16_to_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_reduce_axis_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_reduce_axis_i32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_softmax_axis_small_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_softmax_axis_small_bf16_to_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_softmax_axis_small_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_softmax_axis_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_softmax_axis_bf16_to_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_softmax_axis_f32", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-};
-
 const ROPE_MATH_REQUIRE_MARKER = "// QS_REQUIRES: qs_rope_math.h";
 const OPS_ABI_CONSTS_REQUIRE_MARKER = "// QS_REQUIRES: qs_ops_abi.h";
 
@@ -424,13 +366,11 @@ const MathModeMask = struct {
         rid: []const u8,
         order: c.MathOrder,
         group: c.KernelGroup,
-        overrides: []const graphs.GraphModeSpec,
+        explicit_modes: ?[]const c.MathMode,
         allowlist: []const []const u8,
     ) ModeResolveError!MathModeMask {
-        for (overrides) |ov| {
-            if (std.mem.eql(u8, ov.graph_id, rid)) {
-                return fromModesWithAllowlist(ov.modes, rid, allowlist);
-            }
+        if (explicit_modes) |modes| {
+            return fromModesWithAllowlist(modes, rid, allowlist);
         }
         const default_mode = c.pipelineMathMode(order, group);
         return fromModesWithAllowlist(&.{default_mode}, rid, allowlist);
@@ -811,7 +751,7 @@ fn emitDeviceRootMsl(
     const rid = root.id();
     const be_name = backend.endpointName();
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
-    const math_modes = try MathModeMask.resolveForUnit(rid, order, group, &GRAPH_MODE_OVERRIDES, &MLX_STOCK_ALLOWLIST);
+    const math_modes = try MathModeMask.resolveForUnit(rid, order, group, spec.modes, &MLX_STOCK_ALLOWLIST);
 
     const abi_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ rid, be_name });
     defer allocator.free(abi_hdr_name);
@@ -959,7 +899,7 @@ fn emitDeviceHorizontalMsl(
     try units.append(allocator, .{ .name = h_hdr_name, .source = h_hdr_body });
 
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
-    const h_math_modes = try MathModeMask.resolveForUnit(hid, order, group, &GRAPH_MODE_OVERRIDES, &MLX_STOCK_ALLOWLIST);
+    const h_math_modes = try MathModeMask.resolveForUnit(hid, order, group, spec.modes, &MLX_STOCK_ALLOWLIST);
 
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
@@ -1822,15 +1762,8 @@ test "gen_main (#962): appendMetalUnitsOutput failing allocator has no double-fr
 test "gen_main: multi-mode resolution enforces fail-closed mlx_stock allowlist and emits all modes" {
     const a = std.testing.allocator;
     const allowlist = [_][]const u8{"allowed_native_unit"};
-    const overrides = [_]graphs.GraphModeSpec{
-        .{ .graph_id = "allowed_native_unit", .modes = &.{ .precise, .mlx_stock } },
-        .{ .graph_id = "blocked_unit", .modes = &.{ .mlx_safe, .mlx_stock } },
-        .{ .graph_id = "dup_unit", .modes = &.{ .precise, .precise } },
-        .{ .graph_id = "empty_unit", .modes = &.{} },
-    };
-
     // Allowlisted unit admits both `.precise` and `.mlx_stock`.
-    const ok_mask = try MathModeMask.resolveForUnit("allowed_native_unit", .fast_lossless, .native_precise, &overrides, &allowlist);
+    const ok_mask = try MathModeMask.resolveForUnit("allowed_native_unit", .fast_lossless, .native_precise, &.{ .precise, .mlx_stock }, &allowlist);
     try std.testing.expect(ok_mask.precise);
     try std.testing.expect(ok_mask.mlx_stock);
     try std.testing.expect(!ok_mask.fast);
@@ -1839,20 +1772,20 @@ test "gen_main: multi-mode resolution enforces fail-closed mlx_stock allowlist a
     // Non-allowlisted unit requesting `.mlx_stock` fails closed.
     try std.testing.expectError(
         error.UnsupportedFusionMathMode,
-        MathModeMask.resolveForUnit("blocked_unit", .fast_lossless, .qwen4, &overrides, &allowlist),
+        MathModeMask.resolveForUnit("blocked_unit", .fast_lossless, .qwen4, &.{ .mlx_safe, .mlx_stock }, &allowlist),
     );
-    // Duplicate and empty mode overrides fail closed.
+    // Duplicate and empty mode lists fail closed.
     try std.testing.expectError(
         error.DuplicateMathMode,
-        MathModeMask.resolveForUnit("dup_unit", .fast_lossless, .native_precise, &overrides, &allowlist),
+        MathModeMask.resolveForUnit("dup_unit", .fast_lossless, .native_precise, &.{ .precise, .precise }, &allowlist),
     );
     try std.testing.expectError(
         error.EmptyMathModeMask,
-        MathModeMask.resolveForUnit("empty_unit", .fast_lossless, .native_precise, &overrides, &allowlist),
+        MathModeMask.resolveForUnit("empty_unit", .fast_lossless, .native_precise, &.{}, &allowlist),
     );
 
-    // Default resolution for `.native_precise` yields `.precise` without an override.
-    const def_mask = try MathModeMask.resolveForUnit("plain_native_unit", .fast_lossless, .native_precise, &overrides, &allowlist);
+    // Default resolution for `.native_precise` yields `.precise` without explicit modes.
+    const def_mask = try MathModeMask.resolveForUnit("plain_native_unit", .fast_lossless, .native_precise, null, &allowlist);
     try std.testing.expect(def_mask.precise and !def_mask.fast and !def_mask.mlx_safe and !def_mask.mlx_stock);
 
     // Emitted `fusion_metal_units.zig` contains both `.precise` and `.mlx_stock` in `.modes`.
