@@ -240,8 +240,9 @@ kernels:
 YAML
 (
   cd "$work/t3-multi"
-  # Step 3a: Lock on Device A (Apple M4 / metal/macos/arm64).
+  # Step 3a: Lock on Device A (Apple M4 / metal/macos/arm64) and materialize frozen store.
   "$qpk" lock --device "$work/profiles/apple9.yaml" >"$work/t3a.log" 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >>"$work/t3a.log" 2>&1
   grep -Eq '^version: 5$' quickpack.lock
   grep -Eq '^[[:space:]]+"?metal/macos/arm64"?:' quickpack.lock
   grep -Fq "metal_kernel" quickpack.lock
@@ -257,8 +258,9 @@ YAML
   fi
   grep -Fq 'qpk: device apple9 "Apple M4 Max" (declared), backend metal; target metal/macos/arm64' "$work/t3a.log"
 
-  # Step 3b: Refresh lock on Device B (NVIDIA sm_86 / cuda/linux/x86_64).
+  # Step 3b: Refresh lock on Device B (NVIDIA sm_86 / cuda/linux/x86_64) and install store.
   "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >"$work/t3b.log" 2>&1
+  "$qpk" install --device "$work/profiles/cuda-sm86.yaml" >>"$work/t3b.log" 2>&1
   grep -Eq '^[[:space:]]+"?metal/macos/arm64"?:' quickpack.lock
   grep -Eq '^[[:space:]]+"?cuda/linux/x86_64"?:' quickpack.lock
   grep -Fq "trans_metal" quickpack.lock
@@ -446,9 +448,10 @@ YAML
     grep -Fq "LegacyLockfile" "$work/cmd.log"
     grep -Fq "qpk lock" "$work/cmd.log"
   done
-  # Migrating v3 -> v4 via qpk lock succeeds cleanly!
+  # Migrating v3 -> v5 via qpk lock succeeds cleanly!
   "$qpk" lock --device "$work/profiles/apple9.yaml" >"$work/t5-mig.log" 2>&1
   grep -Eq '^version: 5$' quickpack.lock
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >"$work/t5-inst.log" 2>&1
   "$qpk" verify --device "$work/profiles/apple9.yaml" >"$work/t5-ver.log" 2>&1
 )
 echo "PASS T5: legacy v1/v2/v3 locks fail closed with LegacyLockfile and qpk lock migrates to v4"
@@ -613,6 +616,7 @@ YAML
   cd "$work/t11-no-endpoints"
   "$qpk" lock --device "$work/profiles/no-endpoints.yaml" >"$work/t11a.log" 2>&1
   grep -Eq '^    backend: cpu$' quickpack.lock
+  "$qpk" install --frozen --device "$work/profiles/no-endpoints.yaml" >/dev/null 2>&1
   "$qpk" verify --device "$work/profiles/no-endpoints.yaml" >/dev/null 2>&1
   rm -rf .quickpack .qpk-history quickpack.lock
   "$qpk" install --device "$work/profiles/no-endpoints.yaml" >"$work/t11b.log" 2>&1
@@ -1058,8 +1062,8 @@ PY
   )
   EXTRA_V120=$(git -C "$work/t14-git/extra_dep" rev-parse HEAD)
   # Put metal back in the live store first.
-  "$qpk" lock --endpoint metal --device apple-m4 >/dev/null 2>&1
-  "$qpk" install --frozen --endpoint metal --device apple-m4 >/dev/null 2>&1
+  "$qpk" lock --endpoint metal --device apple-m4 >"$work/t14b-lock.log" 2>&1 || { cat "$work/t14b-lock.log" >&2; exit 1; }
+  "$qpk" install --endpoint metal --device apple-m4 >"$work/t14b-inst.log" 2>&1 || { cat "$work/t14b-inst.log" >&2; exit 1; }
   test -d .quickpack/kernels/metal_kernel
 
   "$qpk" update extra_dep --endpoint cpu --device apple-m4 >/dev/null 2>&1

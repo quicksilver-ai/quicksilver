@@ -1305,12 +1305,12 @@ if (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" approve proj-
     && grep -q 'built: true' "$bs_dir/quickpack.lock"; then
     cp "$bs_dir/quickpack.lock" "$work/bs-base.lock"
     # 34a. `qpk lock` preserves byte-identical lockfile; warm & cold `--frozen` pass.
-    if ! ((cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" lock >"$work/out.log" 2>&1) \
+    if ! ( (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" lock >"$work/out.log" 2>&1) \
         && cmp -s "$work/bs-base.lock" "$bs_dir/quickpack.lock" \
         && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install --frozen >"$work/out.log" 2>&1) \
         && rm -rf "$bs_dir/.quickpack" \
         && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install --frozen >"$work/out.log" 2>&1) \
-        && [ -f "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ]); then
+        && [ -f "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ] ); then
         bs_ok=0; note_fail "build-state-lock" "qpk lock drifted lockfile or broke warm/cold --frozen"
     fi
     # 34b. `install --no-build` keeps byte-identical lockfile, writes no receipt, `verify` fails closed,
@@ -1342,13 +1342,13 @@ if (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" approve proj-
     fi
     # 34c. Unfiltered `update` keeps byte-identical lockfile; warm & cold `--frozen` pass.
     if [ "$bs_ok" -eq 1 ]; then
-        if ! ((cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" update >"$work/out.log" 2>&1) \
+        if ! ( (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" update >"$work/out.log" 2>&1) \
             && cmp -s "$work/bs-base.lock" "$bs_dir/quickpack.lock" \
             && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install --frozen >"$work/out.log" 2>&1) \
             && [ -f "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ] \
             && rm -rf "$bs_dir/.quickpack" \
             && (cd "$bs_dir" && HOME="$bs_home" QUICKPACK_HOME="$bs_qh" "$qpk" install --frozen >"$work/out.log" 2>&1) \
-            && [ -f "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ]); then
+            && [ -f "$bs_dir/.quickpack/libs/proj-built-lib/built/artifact.txt" ] ); then
             bs_ok=0; note_fail "build-state-update" "unfiltered update drifted lockfile or broke warm/cold --frozen"
         fi
     fi
