@@ -1,5 +1,6 @@
 # Host-computed ground-truth sha256 digests (`sha256(meta + "\0" + bytes)`) for parity rows
-# where stock MLX itself can produce wrong bytes on some Apple Silicon chips (e.g. #1471).
+# where stock MLX itself can produce wrong bytes: on some Apple Silicon chips (e.g. #1471), or
+# everywhere (load_gguf.q4_k: gguflib gives sub-blocks 1, 3, 5 and 7 the scale and min of the one before).
 # Rules:
 #   - No device list and no tolerance.
 #   - When stock matches `ref_sha256`, the row is compared bit-exact as usual.
@@ -8,6 +9,7 @@
 #     never as passed/identical. Any row not listed stays strict.
 #   - Every entry must carry a `host:...` reference proving its digest was computed on the host.
 id	issue	ref_sha256	host_ref
+load_gguf.q4_k	#1484	7046351c7db1b4d2d6948d06a9654c5537667ebacfbb215840d520a856feadcd	host:llama.cpp dequantize_row_q4_K(the row's 2 super-blocks), rounded to float16
 scan.cumsum.dense.axis1.all.uint8.3x133	#1471	0e3b6fdc59bd1f3e85caa467afdfcacc54840db94f4be195ddfa071db4a260de	host:f_scan(op=sum,dtype=uint8,shape=3x133,seed=101,variants=4)
 scan.cumsum.dense.axis1.all.int8.3x133	#1471	921d80317b6b442dc74fdcbf2b5a9ae027af81ebcf607f79a8ede7d02d3331b8	host:f_scan(op=sum,dtype=int8,shape=3x133,seed=101,variants=4)
 scan.cumprod.dense.axis1.all.bool.3x133	#1471	a2f11b3f96507d1fbdf141b51e4b6a4b2948ac9a0a029da33cc98ce98b49214a	host:f_scan(op=prod,dtype=bool,shape=3x133,seed=101,variants=4)
