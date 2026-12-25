@@ -390,9 +390,7 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/gemm/params.h": ("matmul",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/gemm/transforms.h": ("matmul",),
     # Quant / QMM / QMV / Gather-QMM / MXFP
-    "packages/groups/nax/kernels/qs_mxfp.metal": ("quant",),
     "packages/groups/nax/kernels/qs_nax_ops.metal": ("matmul", "quant", "sdpa", "norm"),
-    "packages/groups/formats/kernels/qs_formats_decode.qk.hpp": ("quant",),
     "packages/groups/formats/kernels/qs_formats_quant.qk.hpp": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/fp4.h": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/fp8.h": ("quant",),

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! #667 quickgroup-nax MXFP8 / MXFP4 / NVFP4 codec parity tests against Stock MLX 0.33.0.
+//! MXFP8 / MXFP4 / NVFP4 codec parity tests against Stock MLX 0.33.0.
 //!
-//! Covers all 6 codec kernels in `packages/groups/nax/kernels/qs_mxfp.metal`:
-//!   - `qs_quant_mxfp8`, `qs_quant_mxfp4`, `qs_quant_nvfp4` (`f32`, `bf16`, `f16` inputs)
-//!   - `qs_dequant_mxfp8`, `qs_dequant_mxfp4`, `qs_dequant_nvfp4` (`f32`, `bf16`, `f16` outputs,
+//! Covers all 6 stock FP codec routes (`quant`/`dequant` via `kg_ops_fp_quantize_mlx`
+//! and `kg_ops_fp_dequantize_mlx` in `src/mlx_mxfp.zig`):
+//!   - `mxfp8`, `mxfp4`, `nvfp4` quantize (`f32`, `bf16`, `f16` inputs)
+//!   - `mxfp8`, `mxfp4`, `nvfp4` dequantize (`f32`, `bf16`, `f16` outputs,
 //!     both `uint32` and `uint8` weight inputs, plus `nvfp4` `global_scale`)
 //!
 //! Every assertion is bitwise (`u32` / `u16` / `u8`) against Stock MLX 0.33.0 with zero tolerance.
