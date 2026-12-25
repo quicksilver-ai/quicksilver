@@ -25,10 +25,9 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 This example needs no network. Run it in an empty folder outside the repository.
 
-First make a small package. A package is a folder with a `quickpack.yaml`. Run `mkdir hello` and save this file:
+First make a small package. A package is a folder with a `quickpack.yaml`. Run `mkdir hello` and save this as `hello/quickpack.yaml`:
 
 ```yaml
-# hello/quickpack.yaml
 package:
   name: hello
   version: 0.1.0
@@ -46,7 +45,7 @@ qpk: initialized 'quickpack.yaml' and '.quickpack/'
 $ qpk add path:../hello
 qpk: device apple10 "Apple M5 Max" (probed), backend metal; target metal/macos/arm64
 qpk: installing [libs] hello (path, endpoint=metal)...
-qpk: installed hello -> .quickpack/libs/hello (sha256=4263d90229d4e0c1)
+qpk: installed hello -> .quickpack/libs/hello (sha256=1579af196f39d4f4)
 qpk: done (1 package(s) installed, wrote quickpack.lock)
 qpk: added 'hello' to quickpack.yaml
 
@@ -54,7 +53,7 @@ $ qpk tree
 my-app -> hello@0.1.0  .quickpack/libs/hello [local snapshot]
 
 $ qpk verify
-qpk verify: OK   hello (4263d90229d4e0c1)
+qpk verify: OK   hello (1579af196f39d4f4)
 qpk verify: all 1 package(s) verified bit-for-bit.
 ```
 
