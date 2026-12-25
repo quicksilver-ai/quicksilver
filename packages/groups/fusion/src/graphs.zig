@@ -12,6 +12,7 @@ const tree = @import("tree.zig");
 const params = @import("params.zig");
 const wave2_graphs_mod = @import("wave2_graphs.zig");
 const wave2b_graphs_mod = @import("wave2b_graphs.zig");
+pub const mlx = @import("mlx_graphs.zig");
 pub const mlx_compiled = @import("mlx_compiled_graphs.zig");
 
 pub const wave2 = wave2_graphs_mod.build(
@@ -2827,7 +2828,7 @@ pub const DEVICE_SMOKE_GRAPHS_TAIL = [_]AotMatrixEntry{
     .{ .graph = wave2b.graph_wave2_q4_masked_sdpa_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_chunked_mla_attn, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_engram_hint4xl_lookup_gate, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-} ++ mlx_compiled.MATRIX;
+} ++ mlx_compiled.MATRIX ++ mlx.MATRIX;
 
 pub const DEVICE_SMOKE_GRAPHS = DEVICE_SMOKE_GRAPHS_HEAD ++ DEVICE_SMOKE_GRAPHS_TAIL;
 
@@ -2982,7 +2983,7 @@ pub const PHASE1_AOT_MATRIX_TAIL = [_]AotMatrixEntry{
     .{ .graph = wave2b.graph_wave2_q4_masked_sdpa_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_chunked_mla_attn, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_engram_hint4xl_lookup_gate, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-} ++ mlx_compiled.MATRIX;
+} ++ mlx_compiled.MATRIX ++ mlx.MATRIX;
 
 pub const PHASE1_AOT_MATRIX = PHASE1_AOT_MATRIX_HEAD ++ PHASE1_AOT_MATRIX_TAIL;
 

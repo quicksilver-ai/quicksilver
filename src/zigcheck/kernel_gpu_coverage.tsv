@@ -180,6 +180,10 @@ qs_fus__mlx_gdn_g_bf16_f32	mlx_gdn_g_bf16_f32_metal.metal	gpu-test	any
 qs_fus__mlx_gdn_g_f16_f16	mlx_gdn_g_f16_f16_metal.metal	gpu-test	any
 qs_fus__mlx_gdn_g_f16_f32	mlx_gdn_g_f16_f32_metal.metal	gpu-test	any
 qs_fus__mlx_gdn_g_f32_f32	mlx_gdn_g_f32_f32_metal.metal	gpu-test	any
+qs_fus__mlx_q4_swiglu_nax_bf16	mlx_q4_swiglu_nax_bf16_metal.metal	gpu-test	nax
+qs_fus__mlx_q4_swiglu_nax_f16	mlx_q4_swiglu_nax_f16_metal.metal	gpu-test	nax
+qs_fus__mlx_q4_swiglu_qmv_bf16	mlx_q4_swiglu_qmv_bf16_metal.metal	gpu-test	any
+qs_fus__mlx_q4_swiglu_qmv_f16	mlx_q4_swiglu_qmv_f16_metal.metal	gpu-test	any
 qs_fus__mlx_u1_celu1_g_bf16	mlx_u1_celu1_g_bf16_metal.metal	gpu-test	any
 qs_fus__mlx_u1_celu1_g_f16	mlx_u1_celu1_g_f16_metal.metal	gpu-test	any
 qs_fus__mlx_u1_celu1_g_f32	mlx_u1_celu1_g_f32_metal.metal	gpu-test	any
@@ -527,6 +531,7 @@ qs_fusion_conv4_silu_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_df_qk_norm_rope_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_gdn_norm_gate_q8_f32	qs_fusion_rdna_decode_ops.qk.hpp	gpu-test	any
 qs_fusion_gemv_bf16_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
+qs_fusion_gemv_f32_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_hc_comb_norm_q8_f32	qs_fusion_rdna_decode_ops.qk.hpp	gpu-test	any
 qs_fusion_hc_norm_q8_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_hc_pre_mix_q8_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any

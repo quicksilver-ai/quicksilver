@@ -1875,7 +1875,7 @@ pub fn buildLinuxHostProbeWithMem(
             } else {
                 try p.addEndpoint(allocator, "hip");
             }
-            const is_apu = card.kfd != null and card.kfd.?.isApu();
+            const is_apu = p.present(.unified_memory) and p.unified_memory;
             const total_mem: u64 = if (is_apu) host_mem_bytes else card.vram_bytes;
             if (total_mem > 0) {
                 try p.setField(allocator, .total_memory_bytes, total_mem, .host);

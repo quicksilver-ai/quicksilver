@@ -6303,6 +6303,69 @@ test "quickdevice: Strix Halo gfx1151 KFD topology, catalog entry, and fixture" 
     try std.testing.expect(p.hasEndpoint("rdna4"));
     try std.testing.expect(p.hasFeature("rdna35"));
     try std.testing.expect(p.hasFeature("wmma_int8"));
+
+    // Real Linux KFD 6.x Strix Halo split-node topology: GPU node has `cpu_cores_count 0`,
+    // `simd_count 80`, `simd_per_cu 2`, `gfx_target_version 110501`, and BIOS VRAM carve-out
+    // of 512 MiB while unified host RAM is 128 GiB. Catalog sets `unified_memory = true`, and
+    // `total_memory_bytes` must follow the resolved profile field rather than capping at 512 MiB.
+    const kfd_split_halo = qd.probe.parseKfdProperties(
+        \\cpu_cores_count 0
+        \\simd_count 80
+        \\simd_per_cu 2
+        \\lds_size_in_kb 64
+        \\gfx_target_version 110501
+        \\drm_render_minor 128
+        \\wave_front_size 32
+    );
+    try std.testing.expect(!kfd_split_halo.isApu());
+    try std.testing.expectEqual(@as(u32, 40), kfd_split_halo.computeUnits());
+
+    const host_128g: u64 = 128 * 1024 * 1024 * 1024;
+    const vram_512m: u64 = 512 * 1024 * 1024;
+    // Row 1: PCI catalog match (0x1002:0x1586) with split-node KFD topology.
+    var hp = try qd.probe.buildLinuxHostProbeWithMem(
+        a,
+        .{ .cpu_cores = 32, .model_name = "AMD RYZEN AI MAX+ 395" },
+        "6.14",
+        "",
+        .x86_64,
+        host_128g,
+        &.{.{
+            .card_index = 0,
+            .pci_slot = "0000:c4:00.0",
+            .pci_vendor = 0x1002,
+            .pci_device = 0x1586,
+            .vram_bytes = vram_512m,
+            .kfd = kfd_split_halo,
+        }},
+    );
+    defer hp.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), hp.gpus.len);
+    try std.testing.expect(hp.gpus[0].profile.unified_memory);
+    try std.testing.expectEqual(host_128g, hp.gpus[0].profile.total_memory_bytes);
+    try std.testing.expect(qd.effectiveAllocCeiling(&hp.gpus[0].profile) >= 96 * 1024 * 1024 * 1024);
+
+    // Row 2: Unknown PCI device ID falling back to gfx-family catalog (`gfx1151`) with split-node KFD.
+    var hp_fam = try qd.probe.buildLinuxHostProbeWithMem(
+        a,
+        .{ .cpu_cores = 32, .model_name = "AMD RYZEN AI MAX+ 395" },
+        "6.14",
+        "",
+        .x86_64,
+        host_128g,
+        &.{.{
+            .card_index = 0,
+            .pci_slot = "0000:c4:00.0",
+            .pci_vendor = 0x1002,
+            .pci_device = 0xFFFF,
+            .vram_bytes = vram_512m,
+            .kfd = kfd_split_halo,
+        }},
+    );
+    defer hp_fam.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), hp_fam.gpus.len);
+    try std.testing.expect(hp_fam.gpus[0].profile.unified_memory);
+    try std.testing.expectEqual(host_128g, hp_fam.gpus[0].profile.total_memory_bytes);
 }
 
 test "quickdevice (#1629): unreadable entry or stat failure inside recipes folder fails closed" {

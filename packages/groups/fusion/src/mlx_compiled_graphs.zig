@@ -721,9 +721,9 @@ pub const Strided1Params = params.HostParamsType(graph_mlx_u1_silu_g_bf16.single
 pub const Strided2Params = params.HostParamsType(graph_mlx_b2_swiglu_g_bf16.single);
 pub const SwigluOaiStridedParams = params.HostParamsType(graph_mlx_b2_swiglu_oai_g_bf16.single);
 
-pub const MATRIX: [mlx_ref.TABLE_LEN]graphs.AotMatrixEntry = blk: {
+pub const MATRIX: [mlx_ref.COMPILED_TABLE_LEN]graphs.AotMatrixEntry = blk: {
     @setEvalBranchQuota(1_500_000);
-    var out: [mlx_ref.TABLE_LEN]graphs.AotMatrixEntry = undefined;
+    var out: [mlx_ref.COMPILED_TABLE_LEN]graphs.AotMatrixEntry = undefined;
     var idx: usize = 0;
 
     for (mlx_ref.GDN_DTYPE_PAIRS) |pair| {
@@ -778,6 +778,6 @@ pub const MATRIX: [mlx_ref.TABLE_LEN]graphs.AotMatrixEntry = blk: {
             idx += 1;
         }
     }
-    if (idx != mlx_ref.TABLE_LEN) @compileError("mlx_compiled_graphs.MATRIX length mismatch");
+    if (idx != mlx_ref.COMPILED_TABLE_LEN) @compileError("mlx_compiled_graphs.MATRIX length mismatch");
     break :blk out;
 };

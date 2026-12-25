@@ -104,6 +104,7 @@ pub const stock_logsumexp = @import("stock_logsumexp.zig");
 pub const stock_random = @import("stock_random.zig");
 pub const stock_searchsorted = @import("stock_searchsorted.zig");
 pub const stock_binary_two = @import("stock_binary_two.zig");
+pub const stock_fused_qmm = @import("stock_fused_qmm.zig");
 pub const stock_cross_entropy = @import("stock_cross_entropy.zig");
 pub const fusion_match = @import("fusion_match.zig");
 pub const stock_scan = @import("stock_scan.zig");
@@ -10031,15 +10032,17 @@ fn runKgdagBinary(
         if (la.data_size > kgdag_compiled.MAX_CONTIG_ELEMS) return ext.Error.InvalidShape;
         const total: u32 = @intCast(la.data_size);
         const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.BinaryKind, d: ext.DType, at: ext.Tensor, bt: ext.Tensor, tot: u32, ex: kgdag_compiled.ExtraParams) ext.Error!void {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.BinaryKind, d: ext.DType, at: ext.Tensor, bt: ext.Tensor, tot: u32, ex: kgdag_compiled.ExtraParams, a_id: u32, b_id: u32) ext.Error!void {
                 try kgdag_compiled.encodeBinaryContig(ctx, enc, k, d, at, bt, outs[0].outputTensor(), tot, ex);
+                if (k == .swiglu) fusion_match.noteSwiglu(ctx, enc, a_id, b_id, outs[0].outputTensor());
             }
         };
+        const ids = [2]u32{ ab.value_id.load(.monotonic), bb.value_id.load(.monotonic) };
         return try encodeOpAlloc1(
             &.{ ab, bb },
             .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = out_layout },
             Runner.run,
-            .{ kind, dt, try ab.gpuTensor(), try bb.gpuTensor(), total, extra },
+            .{ kind, dt, try ab.gpuTensor(), try bb.gpuTensor(), total, extra, ids[0], ids[1] },
         );
     }
     const bopt: stock_binary.BinaryOpType = switch (bopt_raw) {
@@ -25866,7 +25869,10 @@ fn qmmStockForMode(
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, pl: stock_route.QmmPlan, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, m_: u32, n_: i32, k_: i32) ext.Error!void {
             const partials: ?ext.Tensor = if (outs.len == 2 or pl.isQvmSplitK()) outs[0].outputTensor() else null;
-            return stock_route.encodeQmm(ctx, enc, pl, xt, wt, st, bt, partials, outs[outs.len - 1].outputTensor(), m_, n_, k_);
+            const y = outs[outs.len - 1];
+            try stock_route.encodeQmm(ctx, enc, pl, xt, wt, st, bt, partials, y.outputTensor(), m_, n_, k_);
+            const id = fusion_match.noteMatmul(enc, &pl, xt, wt, st, bt, m_, n_, k_);
+            if (id != 0) y.value_id.store(id, .monotonic);
         }
     };
     const args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), m_rows, n_dim, k_dim };
