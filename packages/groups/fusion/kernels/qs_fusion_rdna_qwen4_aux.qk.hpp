@@ -18,6 +18,7 @@
 //  14. `qs_fusion_rmsnorm_q8_f32`      : RMSNorm[B, H] -> f32 + optional Q8_1 (final norm & DFlash-2)
 //  15. `qs_fusion_df_qk_norm_rope_f32` : DFlash-2 QK RMSNorm (D=128) + full NeoX RoPE (half=64) + 2048-ring inject
 //  16. `qs_fusion_gemv_f32_f32`        : batched F32 [M, K] x F32 [B, K] GEMV (any B >= 1 in 8-token chunks)
+//  17. `qs_fusion_copy_strided_f32`    : 2D strided F32 row copy (DFlash-2 tap capture & GPU checkpoint copy)
 //
 // Zero backend-specific namespaces, zero external libcalls (`-nogpulib -nogpuinc`), zero spills.
 #include "qs_kernel.h"
@@ -1019,4 +1020,27 @@ QS_KERNEL qs_fusion_gemv_f32_f32(
             QS_BARRIER_TG();
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 17. 2D Strided F32 Row Copy (`qs_fusion_copy_strided_f32`)
+//     Copies B rows of `cols` f32 values from `src[r * src_stride + c]` to
+//     `dst[r * dst_stride + c]` (DFlash-2 target tap capture & fast D2D copy).
+//     Grid: (B * ((cols + 255) / 256), 1, 1), TG: (256, 1, 1).
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_copy_strided_f32(
+    QS_BUF_OUT(float, dst, 0),
+    QS_BUF_IN(float, src, 1),
+    QS_PARAM(QsCopyStridedParams, p, 2)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    if (p.B == 0u || p.cols == 0u) return;
+    const qs_u32 blocks_per_row = (p.cols + 255u) >> 8u;
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 row = tgid / blocks_per_row;
+    const qs_u32 blk = tgid - row * blocks_per_row;
+    const qs_u32 col = (blk << 8u) + QS_THREAD_IDX_FLAT();
+    if (row >= p.B || col >= p.cols) return;
+    dst[(qs_u64)row * (qs_u64)p.dst_stride + (qs_u64)col] =
+        src[(qs_u64)row * (qs_u64)p.src_stride + (qs_u64)col];
 }

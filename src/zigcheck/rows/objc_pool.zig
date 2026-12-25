@@ -115,7 +115,6 @@ pub const rows = [_]Row{
             .{ .path = "src/backend/metal.zig", .decl = "C" },
             .{ .path = "src/backend/metal.zig", .decl = "CP" },
             .{ .path = "src/backend/metal.zig", .decl = "CP_measure" },
-            .{ .path = "src/backend/metal.zig", .decl = "C_bench" },
             .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi" },
             .{ .path = "packages/quickdevice/src/observe.zig", .decl = "C" },
         },
@@ -264,8 +263,7 @@ test "OBJC-POOL-1/2/3: extern prefix gate, translate-c alias gate, and raw conta
             \\const C = objc_pool.Caller(c_raw, &.{});
             \\const CP = objc_pool.Caller(c_raw_probes, &.{});
             \\const CP_measure = objc_pool.Caller(c_raw_probes, &.{});
-            \\const C_bench = objc_pool.Caller(c_raw, &.{});
-            \\pub fn f() void { _ = C; _ = CP; _ = CP_measure; _ = C_bench; }
+            \\pub fn f() void { _ = C; _ = CP; _ = CP_measure; }
             \\
         ;
         const green_obs =

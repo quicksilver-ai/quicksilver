@@ -134,8 +134,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
         try graph.replay(&enc, &.{out2});
         enc.end();
         try cb.signalSharedEvent(ev, 2);
-        const timing = try cb.commitAndWait();
-        std.debug.print("[quicksilver] ReplayGraph GPU time: {d:.4} ms\n", .{timing.elapsedMs()});
+        _ = try cb.commitAndWait();
     }
     try std.testing.expectEqual(@as(u64, 2), ev.signaledValue());
 
@@ -2465,41 +2464,60 @@ test "gpu: #1060 stock utils() prelude (bf16 precise::exp/down_silu, fast::exp, 
 
 test "gpu: #1244 a wait polls for its bound, then blocks" {
     const Gate = struct {
-        fn threadCpuNs() u64 {
-            var ts: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts);
-            return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-        }
-        fn openAfter(ev: qs.Event, ns: u64) void {
-            const ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(ns) };
-            _ = std.c.nanosleep(&ts, null);
+        const SignalWhen = enum { blocked, spin_poll };
+        fn signalWhenObserved(ev: qs.Event, when: SignalWhen) void {
+            // Bounded wait (hang guard only, never a timing assertion): release the shared event
+            // once `qs_cmdbuf_wait` has deterministically entered the target wait path.
+            const step_ts: std.c.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+            var i: usize = 0;
+            while (i < 2000) : (i += 1) {
+                if (qs.backend.metal.waitStatsForTest()) |st| {
+                    const ready = switch (when) {
+                        .blocked => st.blocked > 0,
+                        .spin_poll => st.spin_polls > 0,
+                    };
+                    if (ready) break;
+                }
+                _ = std.c.nanosleep(&step_ts, null);
+            }
             ev.signalCpu(1);
         }
-        /// CPU time of the calling thread while it waits for a command buffer held back for `gate_ns`.
-        fn waitCpuNs(ctx: *qs.Context, gate_ns: u64, spin_ns: u64) !u64 {
+        fn runWait(ctx: *qs.Context, spin_ns: u64, when: SignalWhen) !qs.backend.metal.WaitStats {
+            qs.backend.metal.resetWaitStatsForTest();
             var ev = try ctx.dev.createSharedEvent();
             defer ev.deinit();
             var cb = try ctx.beginCommandBuffer(false);
             cb.wait_spin_ns = spin_ns;
             try cb.waitSharedEvent(ev, 1);
             try cb.commitAsync();
-            const opener = try std.Thread.spawn(.{}, openAfter, .{ ev, gate_ns });
+            const opener = try std.Thread.spawn(.{}, signalWhenObserved, .{ ev, when });
             defer opener.join();
-            const t0 = threadCpuNs();
             _ = try cb.wait();
-            return threadCpuNs() - t0;
+            return qs.backend.metal.waitStatsForTest() orelse error.SkipZigTest;
         }
     };
-    const ms = std.time.ns_per_ms;
     var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
     defer ctx.deinit();
+    if (qs.backend.metal.waitStatsForTest() == null) return error.SkipZigTest;
 
-    // The gate opens after 400 ms, so an unbounded spin costs about 400 ms of CPU time.
-    try std.testing.expect(try Gate.waitCpuNs(&ctx, 400 * ms, 0) < 5 * ms);
-    const spun = try Gate.waitCpuNs(&ctx, 400 * ms, 100 * ms);
-    // The lower bound is loose: on a busy machine the polling thread gets only part of a core.
-    try std.testing.expect(spun > 10 * ms);
-    try std.testing.expect(spun < 150 * ms);
+    // 1. spin_ns == 0: skips the polling loop completely and blocks in waitUntilCompleted.
+    const no_spin = try Gate.runWait(&ctx, 0, .blocked);
+    try std.testing.expectEqual(@as(u64, 0), no_spin.spin_polls);
+    try std.testing.expectEqual(@as(u64, 0), no_spin.spin_bounded_exits);
+    try std.testing.expectEqual(@as(u64, 1), no_spin.blocked);
+
+    // 2. Bounded spin exceeded while GPU is held back: polls > 0 times, exits the spin loop
+    //    because the bound expired, and then falls through to waitUntilCompleted.
+    const bounded = try Gate.runWait(&ctx, 50 * std.time.ns_per_ms, .blocked);
+    try std.testing.expect(bounded.spin_polls > 0);
+    try std.testing.expectEqual(@as(u64, 1), bounded.spin_bounded_exits);
+    try std.testing.expectEqual(@as(u64, 1), bounded.blocked);
+
+    // 3. Fast completion inside the spin bound: polls > 0 times and finishes without blocking.
+    const fast = try Gate.runWait(&ctx, 2 * std.time.ns_per_s, .spin_poll);
+    try std.testing.expect(fast.spin_polls > 0);
+    try std.testing.expectEqual(@as(u64, 0), fast.spin_bounded_exits);
+    try std.testing.expectEqual(@as(u64, 0), fast.blocked);
 }
 
 test "gpu: #1309 failed command buffer reports Metal status, NSError domain/code/msg, and leaves process usable" {

@@ -450,7 +450,6 @@ jobs:
           ./zig-out/bin/qquant --version
           ./zig-out/bin/qquant formats
           ./zig-out/bin/qquant plans
-          ./zig-out/bin/qquant bench
 
       - name: VL-D C and AOT gate regression tests (`scripts/test-vl-d-c-gates.sh`, `scripts/test-toolchain-identity.sh`)
         timeout-minutes: 10

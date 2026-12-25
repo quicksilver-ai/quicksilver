@@ -550,9 +550,9 @@ pub const TABLE = [_]VarSpec{
         .os_standard = true,
         .images = .{ .qpk = true },
         .default_path = null,
-        .grammar_hint = "non-empty path",
+        .grammar_hint = "absolute path (if relative, qpk skips the start-file edit and prints a note)",
         .consumer = "packages/quickpack/src/bin_links.zig",
-        .doc = "Optional zsh startup directory (`$ZDOTDIR/.zshenv`) honored by `qpk` when adding `~/.local/bin` to PATH (#1550).",
+        .doc = "Optional zsh startup directory (`$ZDOTDIR/.zshenv`) honored by `qpk` when adding `~/.local/bin` to PATH.",
     },
     .{
         .id = .xdg_config_home,
@@ -561,9 +561,9 @@ pub const TABLE = [_]VarSpec{
         .os_standard = true,
         .images = .{ .qpk = true },
         .default_path = null,
-        .grammar_hint = "non-empty path",
+        .grammar_hint = "absolute path (if relative, qpk skips the start-file edit and prints a note)",
         .consumer = "packages/quickpack/src/bin_links.zig",
-        .doc = "Optional XDG config directory (`$XDG_CONFIG_HOME/fish/conf.d/qpk.fish`) honored by `qpk` when adding `~/.local/bin` to fish PATH (#1550).",
+        .doc = "Optional XDG config directory (`$XDG_CONFIG_HOME/fish/conf.d/qpk.fish`) honored by `qpk` when adding `~/.local/bin` to fish PATH.",
     },
     .{
         .id = .qpk_github_api_url,
@@ -641,8 +641,8 @@ pub fn specFor(comptime id: VarId) VarSpec {
     return TABLE[@backingInt(id)];
 }
 
-/// Parsed value of `QPK_SETTING_CUDA_RMS_THREADS`. `src/config.zig` parses it once on the first
-/// configuration load on every chip/OS, so malformed formulas fail closed with
+/// Parsed value of `QPK_SETTING_CUDA_RMS_THREADS`. The environment parser checks it on every
+/// chip/OS, so malformed formulas fail closed with
 /// `Error.InvalidEnvValue` rather than silently succeeding on non-3090 GPUs.
 pub const RmsFormula = struct {
     rules: [MAX_RULES]Rule = undefined,
@@ -918,7 +918,13 @@ pub const Config = struct {
             .math_order => cfg.math_order = parsed,
             .warm_pool_mb => cfg.warm_pool_mb = parsed,
             .backend_path => cfg.backend_path = parsed,
-            .cuda_rms_threads => cfg.cuda_rms_threads = parsed,
+            .cuda_rms_threads => {
+                _ = RmsFormula.parse(parsed) catch {
+                    if (diag) |d| d.* = .{ .var_name = row.name, .raw_value = raw, .expected = grammarExpected(row.id) };
+                    return Error.InvalidEnvValue;
+                };
+                cfg.cuda_rms_threads = parsed;
+            },
             .trace_cuda => cfg.trace_cuda = parsed,
             .strict_cow => cfg.strict_cow = parsed,
             .home => cfg.home = parsed,
@@ -1154,9 +1160,9 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
 /// Single-owner load-once environment state machine shared across OS images
 /// (`libquicksilver` and `libquickdevice`).
 ///
-/// Caller-serialized (plain struct, zero atomics, zero locks): transitions once from
-/// `.uninit` to `.ok` (immutable `Config`) or sticky `.err` (diagnostic naming the
-/// offending variable and expected grammar).
+/// Any thread may load it. It transitions once from `.uninit` to `.ok` (immutable `Config`) or
+/// sticky `.err` (diagnostic naming the offending variable and expected grammar). `state` is
+/// written last, so a thread that sees `.ok` or `.err` sees all that belongs to it.
 pub fn Memo(comptime img: Image) type {
     return struct {
         const Self = @This();
@@ -1167,7 +1173,9 @@ pub fn Memo(comptime img: Image) type {
             err = 2,
         };
 
-        state: State = .uninit,
+        /// Held while loading.
+        mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+        state: std.atomic.Value(State) = .init(.uninit),
         cfg: Config = Config.defaults,
         err_buf: [256]u8 = @splat(0),
         err_len: usize = 0,
@@ -1177,21 +1185,20 @@ pub fn Memo(comptime img: Image) type {
             ctx: anytype,
             comptime lookupFn: fn (@TypeOf(ctx), [:0]const u8) ?[]const u8,
         ) Error!Config {
-            switch (self.state) {
-                .ok => return self.cfg,
-                .err => return Error.InvalidEnvValue,
-                .uninit => {},
+            if (self.state.load(.acquire) == .uninit) {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                defer _ = std.c.pthread_mutex_unlock(&self.mu);
+                if (self.state.load(.monotonic) == .uninit) {
+                    var diag: ParseDiagnostic = .{};
+                    if (Config.initForImageFromLookup(img, ctx, lookupFn, &diag)) |cfg| {
+                        self.cfg = cfg;
+                        self.state.store(.ok, .release);
+                    } else |_| {
+                        self.fail(diag);
+                    }
+                }
             }
-            var diag: ParseDiagnostic = .{};
-            if (Config.initForImageFromLookup(img, ctx, lookupFn, &diag)) |cfg| {
-                self.cfg = cfg;
-                self.err_len = 0;
-                self.state = .ok;
-                return self.cfg;
-            } else |_| {
-                self.fail(diag);
-                return Error.InvalidEnvValue;
-            }
+            return self.loaded();
         }
 
         pub fn loadFromEnv(self: *Self) Error!Config {
@@ -1199,27 +1206,27 @@ pub fn Memo(comptime img: Image) type {
         }
 
         pub fn loaded(self: *const Self) Error!Config {
-            return switch (self.state) {
+            return switch (self.state.load(.acquire)) {
                 .ok => self.cfg,
                 .err, .uninit => Error.InvalidEnvValue,
             };
         }
 
-        pub fn fail(self: *Self, diag: ParseDiagnostic) void {
+        /// Caller holds `mu`.
+        fn fail(self: *Self, diag: ParseDiagnostic) void {
             var fw = std.Io.Writer.fixed(&self.err_buf);
-            formatEnvError(&fw, diag, 96) catch {
+            if (formatEnvError(&fw, diag, 96)) |_| {
+                self.err_len = fw.end;
+            } else |_| {
                 const fallback = "invalid environment variable (InvalidEnvValue)";
                 @memcpy(self.err_buf[0..fallback.len], fallback);
                 self.err_len = fallback.len;
-                self.state = .err;
-                return;
-            };
-            self.err_len = fw.end;
-            self.state = .err;
+            }
+            self.state.store(.err, .release);
         }
 
         pub fn lastError(self: *const Self) []const u8 {
-            if (self.state != .err) return "";
+            if (self.state.load(.acquire) != .err) return "";
             return self.err_buf[0..self.err_len];
         }
 
@@ -1227,14 +1234,14 @@ pub fn Memo(comptime img: Image) type {
             if (comptime !@import("builtin").is_test) @compileError("qsenv.Memo.setForTest is test-only");
             self.cfg = cfg;
             self.err_len = 0;
-            self.state = .ok;
+            self.state.store(.ok, .release);
         }
 
         pub fn resetForTest(self: *Self) void {
             if (comptime !@import("builtin").is_test) @compileError("qsenv.Memo.resetForTest is test-only");
             self.cfg = Config.defaults;
             self.err_len = 0;
-            self.state = .uninit;
+            self.state.store(.uninit, .release);
         }
     };
 }

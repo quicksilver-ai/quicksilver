@@ -1086,6 +1086,8 @@ test "gpu: quickgroup-attn PR-10 BF16 sparse block batch (b_cap<=10 & b_cap<=5 s
             out10_op.tensor,
             @intCast(hkv),
             @intCast(m_chunk),
+            0,
+            @intCast(m_chunk),
             ns,
             ch,
         );
@@ -1239,6 +1241,8 @@ test "gpu: quickgroup-attn PR-10 BF16 sparse block batch (b_cap<=10 & b_cap<=5 s
             out5_op.tensor,
             @intCast(hkv),
             @intCast(m5),
+            0,
+            @intCast(m_chunk),
             ns,
             ch,
         );
@@ -1283,6 +1287,8 @@ test "gpu: quickgroup-attn PR-10 BF16 sparse block batch (b_cap<=10 & b_cap<=5 s
             out10_bad_op.tensor,
             @intCast(hkv),
             @intCast(m_chunk),
+            0,
+            @intCast(m_chunk),
             ns,
             ch,
         );
@@ -1292,6 +1298,310 @@ test "gpu: quickgroup-attn PR-10 BF16 sparse block batch (b_cap<=10 & b_cap<=5 s
     try std.testing.expect(!std.mem.eql(u16, got10[0..d], (try out10_bad_op.logical(u16))[0..d]));
     try out10_bad_op.checkPads();
     out10_bad_op.checked = true;
+    try case.finish();
+}
+
+test "gpu: #1643 sparse block batch second chunk (chunk_row0 > 0) refuses m_chunk-sized buffers with guard tail, checks history layout, and matches f64 ref" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0xA77E_1643 });
+    defer case.deinit();
+
+    const hkv: usize = 2;
+    const gqa: usize = bf16.SPARSE_BLOCK_GQA;
+    const h_total: usize = hkv * gqa;
+    const d: usize = bf16.SPARSE_BLOCK_HEAD_DIM;
+    const ratio: usize = 4;
+    const bl_s2: usize = 4;
+    const ns: u32 = 2;
+    const ch: u32 = 32;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+
+    // Two chunks of 4 rows each: total M_tot = 8, testing chunk 1 (chunk_row0 = 4, m_chunk = 4).
+    const chunk_row0: usize = 4;
+    const m_chunk: usize = 4;
+    const m_tot: usize = chunk_row0 + m_chunk;
+    const hist_cap: usize = 16;
+
+    // 1. Undersized second-chunk refusal with guard tail:
+    // Backing buffers hold valid finite data in the first m_chunk-sized slice and poison/NaN
+    // guards immediately behind it. Views of the exact m_chunk size sit in front of those guards.
+    const qb_guard = try allocator.alloc(u16, h_total * m_tot * d);
+    defer allocator.free(qb_guard);
+    @memset(qb_guard, 0x7FC0);
+    @memset(qb_guard[0 .. h_total * m_chunk * d], qs.f32ToBf16(0.25));
+
+    const nkb_guard = try allocator.alloc(u16, hkv * m_tot * d);
+    defer allocator.free(nkb_guard);
+    @memset(nkb_guard, 0x7FC0);
+    @memset(nkb_guard[0 .. hkv * m_chunk * d], qs.f32ToBf16(0.5));
+
+    const nvb_guard = try allocator.alloc(u16, hkv * m_tot * d);
+    defer allocator.free(nvb_guard);
+    @memset(nvb_guard, 0x7FC0);
+    @memset(nvb_guard[0 .. hkv * m_chunk * d], qs.f32ToBf16(0.5));
+
+    const blkb_guard = try allocator.alloc(i32, m_tot * bl_s2);
+    defer allocator.free(blkb_guard);
+    @memset(blkb_guard, 0x7fffffff);
+    @memset(blkb_guard[0 .. m_chunk * bl_s2], 0);
+
+    const ancb_guard = try allocator.alloc(u32, m_tot);
+    defer allocator.free(ancb_guard);
+    @memset(ancb_guard, 0xFFFF_FFFF);
+    @memset(ancb_guard[0..m_chunk], 0b0001);
+
+    const qb_guard_full = (try case.input("qb_gf", .bfloat16, &.{ @intCast(h_total), @intCast(m_tot), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = qb_guard } })).tensor;
+    const nkb_guard_full = (try case.input("nkb_gf", .bfloat16, &.{ @intCast(hkv), @intCast(m_tot), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = nkb_guard } })).tensor;
+    const nvb_guard_full = (try case.input("nvb_gf", .bfloat16, &.{ @intCast(hkv), @intCast(m_tot), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = nvb_guard } })).tensor;
+    const blkb_guard_full = (try case.input("blkb_gf", .int32, &.{ @intCast(m_tot), @intCast(bl_s2) }, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = blkb_guard } })).tensor;
+    const ancb_guard_full = (try case.input("ancb_gf", .uint32, &.{@intCast(m_tot)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = ancb_guard } })).tensor;
+
+    const qb_short = try qb_guard_full.reinterpretDType(&.{ @intCast(h_total), @intCast(m_chunk), @intCast(d) }, .bfloat16);
+    const nkb_short = try nkb_guard_full.reinterpretDType(&.{ @intCast(hkv), @intCast(m_chunk), @intCast(d) }, .bfloat16);
+    const nvb_short = try nvb_guard_full.reinterpretDType(&.{ @intCast(hkv), @intCast(m_chunk), @intCast(d) }, .bfloat16);
+    const blkb_short = try blkb_guard_full.reinterpretDType(&.{ @intCast(m_chunk), @intCast(bl_s2) }, .int32);
+    const ancb_short = try ancb_guard_full.reinterpretDType(&.{@intCast(m_chunk)}, .uint32);
+
+    // Valid full m_tot data for Chunk 0 [0..4) + Chunk 1 [4..8) with distinct values per chunk.
+    var rng = test_operands.Rng.init(0xA77E_1643);
+    const qb_u16 = try allocator.alloc(u16, h_total * m_tot * d);
+    defer allocator.free(qb_u16);
+    const qb_f32 = try allocator.alloc(f32, h_total * m_tot * d);
+    defer allocator.free(qb_f32);
+    const nkb_u16 = try allocator.alloc(u16, hkv * m_tot * d);
+    defer allocator.free(nkb_u16);
+    const nkb_f32 = try allocator.alloc(f32, hkv * m_tot * d);
+    defer allocator.free(nkb_f32);
+    const nvb_u16 = try allocator.alloc(u16, hkv * m_tot * d);
+    defer allocator.free(nvb_u16);
+    const nvb_f32 = try allocator.alloc(f32, hkv * m_tot * d);
+    defer allocator.free(nvb_f32);
+    fillBf16PseudoRandom(&rng, qb_u16, qb_f32, 0.7);
+    fillBf16PseudoRandom(&rng, nkb_u16, nkb_f32, 0.7);
+    fillBf16PseudoRandom(&rng, nvb_u16, nvb_f32, 0.7);
+
+    const hk_u16 = try allocator.alloc(u16, hkv * hist_cap * d);
+    defer allocator.free(hk_u16);
+    const hk_f32 = try allocator.alloc(f32, hkv * hist_cap * d);
+    defer allocator.free(hk_f32);
+    const hv_u16 = try allocator.alloc(u16, hkv * hist_cap * d);
+    defer allocator.free(hv_u16);
+    const hv_f32 = try allocator.alloc(f32, hkv * hist_cap * d);
+    defer allocator.free(hv_f32);
+    fillBf16PseudoRandom(&rng, hk_u16, hk_f32, 0.7);
+    fillBf16PseudoRandom(&rng, hv_u16, hv_f32, 0.7);
+
+    const blkb_i32 = try allocator.alloc(i32, m_tot * bl_s2);
+    defer allocator.free(blkb_i32);
+    @memset(blkb_i32, 0x7fffffff);
+    const anc_masks = [_]u32{ 0b0001, 0b0011, 0b0101, 0b1011 };
+    const ancb_u32 = try allocator.alloc(u32, m_tot);
+    defer allocator.free(ancb_u32);
+    @memset(ancb_u32, 0);
+    for (0..m_chunk) |s_loc| {
+        ancb_u32[chunk_row0 + s_loc] = anc_masks[s_loc];
+        blkb_i32[(chunk_row0 + s_loc) * bl_s2 + 0] = 0;
+        blkb_i32[(chunk_row0 + s_loc) * bl_s2 + 1] = 2;
+    }
+
+    const qb_t = (try case.input("qb_c1", .bfloat16, &.{ @intCast(h_total), @intCast(m_tot), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = qb_u16 } })).tensor;
+    const nkb_t = (try case.input("nkb_c1", .bfloat16, &.{ @intCast(hkv), @intCast(m_tot), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = nkb_u16 } })).tensor;
+    const nvb_t = (try case.input("nvb_c1", .bfloat16, &.{ @intCast(hkv), @intCast(m_tot), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = nvb_u16 } })).tensor;
+    const blkb_t = (try case.input("blkb_c1", .int32, &.{ @intCast(m_tot), @intCast(bl_s2) }, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = blkb_i32 } })).tensor;
+    const ancb_t = (try case.input("ancb_c1", .uint32, &.{@intCast(m_tot)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = ancb_u32 } })).tensor;
+
+    const hk_t = (try case.input("hk_c1", .bfloat16, &.{ @intCast(hkv), @intCast(hist_cap), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = hk_u16 } })).tensor;
+    const hv_t = (try case.input("hv_c1", .bfloat16, &.{ @intCast(hkv), @intCast(hist_cap), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = hv_u16 } })).tensor;
+    const hk10: [bf16.SPARSE_BLOCK_B10_CAP]qs.Tensor = @splat(hk_t);
+    const hv10: [bf16.SPARSE_BLOCK_B10_CAP]qs.Tensor = @splat(hv_t);
+    const hk5: [bf16.SPARSE_BLOCK_B5_CAP]qs.Tensor = @splat(hk_t);
+    const hv5: [bf16.SPARSE_BLOCK_B5_CAP]qs.Tensor = @splat(hv_t);
+
+    // Row-padded history buffer (valid for B5, invalid for B10) and narrow-dim history buffer (invalid for B5).
+    const row_stride: usize = d + 64;
+    const hk_pad_data = try allocator.alloc(u16, hkv * hist_cap * row_stride);
+    defer allocator.free(hk_pad_data);
+    @memset(hk_pad_data, 0x7E00);
+    for (0..hkv) |hk| {
+        for (0..hist_cap) |t| {
+            @memcpy(hk_pad_data[(hk * hist_cap + t) * row_stride ..][0..d], hk_u16[(hk * hist_cap + t) * d ..][0..d]);
+        }
+    }
+    const hk_padded_t = (try case.input("hk_pad_c1", .bfloat16, &.{ @intCast(hkv), @intCast(hist_cap), @intCast(row_stride) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = hk_pad_data } })).tensor;
+    const hk_narrow_data = try allocator.alloc(u16, hkv * hist_cap * 128);
+    defer allocator.free(hk_narrow_data);
+    @memset(hk_narrow_data, qs.f32ToBf16(0.25));
+    const hk_narrow_t = (try case.input("hk_nar_c1", .bfloat16, &.{ @intCast(hkv), @intCast(hist_cap), 128 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = hk_narrow_data } })).tensor;
+
+    const p0: usize = 13;
+    const kb: usize = 3;
+    var metab10: [8 + bf16.SPARSE_BLOCK_B10_CAP * 20]i32 = @splat(0);
+    metab10[0] = @intCast(ratio);
+    metab10[1] = @bitCast(scale);
+    metab10[2] = @intCast(m_chunk);
+    metab10[3] = @intCast(bl_s2);
+    metab10[4] = 1;
+    metab10[5] = @intCast(chunk_row0);
+    metab10[6] = @intCast(m_tot);
+    metab10[7] = 0;
+    packSparseLaneMeta(
+        &metab10,
+        bf16.SPARSE_BLOCK_B10_CAP,
+        0,
+        @intCast(chunk_row0),
+        @intCast(m_chunk),
+        @intCast(p0),
+        1,
+        @intCast(hist_cap * d),
+        @intCast(hist_cap * d),
+        @intCast(m_chunk),
+        1,
+        @intCast(kb),
+        @intCast(d),
+        @intCast(d),
+        &anc_masks,
+    );
+
+    var metab5: [8 + bf16.SPARSE_BLOCK_B5_CAP * 16]i32 = @splat(0);
+    metab5[0] = @intCast(ratio);
+    metab5[1] = @bitCast(scale);
+    metab5[2] = @intCast(m_chunk);
+    metab5[3] = @intCast(bl_s2);
+    metab5[4] = 1;
+    metab5[5] = @intCast(chunk_row0);
+    metab5[6] = @intCast(m_tot);
+    metab5[7] = 0;
+    packSparseLaneMeta(
+        &metab5,
+        bf16.SPARSE_BLOCK_B5_CAP,
+        0,
+        @intCast(chunk_row0),
+        @intCast(m_chunk),
+        @intCast(p0),
+        1,
+        @intCast(hist_cap * d),
+        @intCast(hist_cap * d),
+        @intCast(m_chunk),
+        1,
+        @intCast(kb),
+        @intCast(d),
+        @intCast(d),
+        &.{},
+    );
+
+    // Poisoned-header metab copies: metab[2,3,5,6] set to bogus values (1,1,0,1) to prove the kernel
+    // uses the single-owner host-validated `plan.params` rather than unchecked `metab` header slots.
+    var metab10_poison = metab10;
+    metab10_poison[2] = 1;
+    metab10_poison[3] = 1;
+    metab10_poison[5] = 0;
+    metab10_poison[6] = 1;
+
+    const metab10_t = (try case.input("metab10_c1", .int32, &.{@intCast(metab10.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &metab10 } })).tensor;
+    const metab10_poison_t = (try case.input("metab10_p1", .int32, &.{@intCast(metab10_poison.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &metab10_poison } })).tensor;
+    const metab5_t = (try case.input("metab5_c1", .int32, &.{@intCast(metab5.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &metab5 } })).tensor;
+    const pacc_t = (try case.scratch("pacc_c1", .float32, &.{ @intCast(h_total), @intCast(m_chunk), @intCast(ns), @intCast(d) }, .{ .layout = .packed_no_contract })).tensor;
+    const pml_t = (try case.scratch("pml_c1", .float32, &.{ @intCast(h_total), @intCast(m_chunk), @intCast(ns), 2 }, .{ .layout = .packed_no_contract })).tensor;
+    const out10_op = try case.output("out10_c1", .bfloat16, &.{ @intCast(h_total), @intCast(m_chunk), @intCast(d) }, .{ .layout = .packed_no_contract });
+    const out10p_op = try case.output("out10p_c1", .bfloat16, &.{ @intCast(h_total), @intCast(m_chunk), @intCast(d) }, .{ .layout = .packed_no_contract });
+    const out5_op = try case.output("out5_c1", .bfloat16, &.{ @intCast(h_total), @intCast(m_chunk), @intCast(d) }, .{ .layout = .packed_no_contract });
+
+    // Refusal checks (no GPU work dispatched on any undersized buffer or bad history layout).
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(qs.Error.InvalidShape, bf16.sparseBlockBatchB5StridedAttn(ctx.dev, &ctx.pipelines, &enc, qb_short, nkb_short, nvb_short, blkb_short, ancb_short, metab5_t, hk5, hv5, pacc_t, pml_t, out5_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch));
+        try std.testing.expectError(qs.Error.InvalidShape, bf16.sparseBlockBatchB5StridedAttn(ctx.dev, &ctx.pipelines, &enc, qb_short, nkb_t, nvb_t, blkb_t, ancb_t, metab5_t, hk5, hv5, pacc_t, pml_t, out5_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch));
+        try std.testing.expectError(qs.Error.InvalidShape, bf16.sparseBlockBatchB5StridedAttn(ctx.dev, &ctx.pipelines, &enc, qb_t, nkb_short, nvb_t, blkb_t, ancb_t, metab5_t, hk5, hv5, pacc_t, pml_t, out5_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch));
+        try std.testing.expectError(qs.Error.InvalidShape, bf16.sparseBlockBatchB5StridedAttn(ctx.dev, &ctx.pipelines, &enc, qb_t, nkb_t, nvb_short, blkb_t, ancb_t, metab5_t, hk5, hv5, pacc_t, pml_t, out5_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch));
+        try std.testing.expectError(qs.Error.InvalidShape, bf16.sparseBlockBatchB5StridedAttn(ctx.dev, &ctx.pipelines, &enc, qb_t, nkb_t, nvb_t, blkb_short, ancb_t, metab5_t, hk5, hv5, pacc_t, pml_t, out5_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch));
+        try std.testing.expectError(qs.Error.InvalidShape, bf16.sparseBlockBatchB5StridedAttn(ctx.dev, &ctx.pipelines, &enc, qb_t, nkb_t, nvb_t, blkb_t, ancb_short, metab5_t, hk5, hv5, pacc_t, pml_t, out5_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch));
+        try std.testing.expectError(qs.Error.InvalidShape, bf16.sparseBlockBatchB10Attn(ctx.dev, &ctx.pipelines, &enc, qb_short, nkb_short, nvb_short, blkb_short, metab10_t, hk10, hv10, pacc_t, pml_t, out10_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch));
+
+        // Bad history layouts rejected at dispatch.
+        var hk10_bad = hk10;
+        hk10_bad[0] = hk_padded_t;
+        try std.testing.expectError(qs.Error.InvalidShape, bf16.sparseBlockBatchB10Attn(ctx.dev, &ctx.pipelines, &enc, qb_t, nkb_t, nvb_t, blkb_t, metab10_t, hk10_bad, hv10, pacc_t, pml_t, out10_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch));
+        var hk5_bad = hk5;
+        hk5_bad[0] = hk_narrow_t;
+        try std.testing.expectError(qs.Error.InvalidShape, bf16.sparseBlockBatchB5StridedAttn(ctx.dev, &ctx.pipelines, &enc, qb_t, nkb_t, nvb_t, blkb_t, ancb_t, metab5_t, hk5_bad, hv5, pacc_t, pml_t, out5_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch));
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // 2. Valid second-chunk (`chunk_row0 = 4, m_chunk = 4, m_tot = 8`) execution on GPU:
+    // B10, B10 with poisoned metab header slots [2,3,5,6], and B5 strided must all agree 0-ULP and match f64 ref.
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try bf16.sparseBlockBatchB10Attn(ctx.dev, &ctx.pipelines, &enc, qb_t, nkb_t, nvb_t, blkb_t, metab10_t, hk10, hv10, pacc_t, pml_t, out10_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch);
+        enc.memoryBarrierBuffers();
+        try bf16.sparseBlockBatchB10Attn(ctx.dev, &ctx.pipelines, &enc, qb_t, nkb_t, nvb_t, blkb_t, metab10_poison_t, hk10, hv10, pacc_t, pml_t, out10p_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch);
+        enc.memoryBarrierBuffers();
+        try bf16.sparseBlockBatchB5StridedAttn(ctx.dev, &ctx.pipelines, &enc, qb_t, nkb_t, nvb_t, blkb_t, ancb_t, metab5_t, hk5, hv5, pacc_t, pml_t, out5_op.tensor, @intCast(hkv), @intCast(m_chunk), @intCast(chunk_row0), @intCast(m_tot), ns, ch);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const got10 = try out10_op.logical(u16);
+    const got10p = try out10p_op.logical(u16);
+    const got5 = try out5_op.logical(u16);
+    try std.testing.expectEqualSlices(u16, got10, got10p);
+    try std.testing.expectEqualSlices(u16, got10, got5);
+
+    const ref_row = try allocator.alloc(f64, d);
+    defer allocator.free(ref_row);
+    const bnd_row = try allocator.alloc(f64, d);
+    defer allocator.free(bnd_row);
+    for (0..h_total) |head| {
+        const hk = head / gqa;
+        const hk_head = hk_f32[hk * hist_cap * d ..][0 .. hist_cap * d];
+        const hv_head = hv_f32[hk * hist_cap * d ..][0 .. hist_cap * d];
+        const nk_lane = nkb_f32[(hk * m_tot + chunk_row0) * d ..][0 .. m_chunk * d];
+        const nv_lane = nvb_f32[(hk * m_tot + chunk_row0) * d ..][0 .. m_chunk * d];
+        for (0..m_chunk) |s_loc| {
+            const row_i = chunk_row0 + s_loc;
+            const q_row = qb_f32[(head * m_tot + row_i) * d ..][0..d];
+            try shared.refSparseBlockRowF64(
+                allocator,
+                q_row,
+                hk_head,
+                hv_head,
+                nk_lane,
+                nv_lane,
+                blkb_i32[row_i * bl_s2 ..][0..bl_s2],
+                p0,
+                m_chunk,
+                m_chunk,
+                ratio,
+                kb,
+                1,
+                true,
+                anc_masks[s_loc],
+                s_loc,
+                @as(f64, scale),
+                ref_row,
+                bnd_row,
+            );
+            const gr = got10[(head * m_chunk + s_loc) * d ..][0..d];
+            for (gr, ref_row, bnd_row) |gu, rv, bv| {
+                const diff = @abs(@as(f64, qs.bf16ToF32(gu)) - rv);
+                if (diff > bv * 1.5 + 1e-3) {
+                    std.debug.print("[#1643 chunk1 h={d} s={d}] FAIL diff={d:.6} > bound={d:.6}\n", .{ head, s_loc, diff, bv });
+                    return error.ParityMismatch;
+                }
+            }
+        }
+    }
+    try out10_op.checkPads();
+    try out10p_op.checkPads();
+    try out5_op.checkPads();
+    out10_op.checked = true;
+    out10p_op.checked = true;
+    out5_op.checked = true;
     try case.finish();
 }
 

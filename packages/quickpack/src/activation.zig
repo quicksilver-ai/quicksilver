@@ -1012,6 +1012,7 @@ const OpenedState = struct {
     manifest_read: FileRead = .absent,
     lock_read: FileRead = .absent,
     project_lock: ?fsopen.FileLock = null,
+    recovered: bool = false,
 
     fn deinit(self: *OpenedState, allocator: Allocator) void {
         self.manifest_read.deinit(allocator);
@@ -1126,6 +1127,7 @@ fn openCommon(
     var lock_h = try project_lock.acquireWrite(allocator, cfg.anchor_fd, cfg.history_rel, history_path);
     errdefer lock_h.release();
 
+    var did_recover = false;
     if (try project_lock.hasPendingRecovery(allocator, cfg.anchor_fd, cfg.history_rel)) {
         const live_probe = try probeLiveDir(allocator, cfg.anchor_fd, cfg.live_rel, live_path);
         switch (live_probe) {
@@ -1140,6 +1142,7 @@ fn openCommon(
             },
         }
         try recoverTransaction(allocator, io, cfg);
+        did_recover = true;
     }
 
     if (cfg.open_checkpoint) |cp| {
@@ -1148,6 +1151,7 @@ fn openCommon(
 
     var state = try Body.readManifestAndLock(allocator, cfg, live_path, allow_refused_live);
     state.project_lock = lock_h;
+    state.recovered = did_recover;
     return state;
 }
 
@@ -1210,6 +1214,7 @@ pub const Generation = struct {
     lock_read: FileRead = .absent,
     project_lock: ?fsopen.FileLock = null,
     lock_mode: LockMode = .read,
+    recovered: bool = false,
     publish_state: enum { idle, committed, failed } = .idle,
 
     /// Acquires exclusive `LOCK_EX` on `<history_rel>/.lock`, runs crash recovery if a
@@ -1224,6 +1229,7 @@ pub const Generation = struct {
             .lock_read = opened.lock_read,
             .project_lock = opened.project_lock,
             .lock_mode = .write,
+            .recovered = opened.recovered,
         };
     }
 
@@ -1552,6 +1558,18 @@ pub const Generation = struct {
         return .{ .outcome = .committed, .err = null };
     }
 
+    /// Writes only the external lockfile (`cfg.external_target`) atomically under `LOCK_EX`
+    /// without touching `cfg.live_rel` (`.quickpack/`). Used by `qpk lock` (#1624 row 8).
+    pub fn writeLockOnly(self: *const Generation, bytes: []const u8) !void {
+        if (!self.holdsWriteLock()) return error.PublishNotCommitted;
+        if (bytes.len > 4 * 1024 * 1024) return error.LockTooLarge;
+        const lpath = self.cfg.external_target orelse return error.InvalidArgs;
+        try fsopen.replaceFile(self.allocator, self.cfg.anchor_fd, lpath, bytes, .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        });
+    }
+
     /// Writes the project manifest atomically by temp file and rename.
     /// Permitted only after a committed publish, or directly when no publish
     /// was attempted (`add --no-install`, `patch`, `remove` of an unlocked dep).
@@ -1813,7 +1831,7 @@ test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProje
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: Generation.writeManifestTracked, Generation.openWrite, Generation.openRead, Generation.recover" {
+test "error-path: Generation.writeManifestTracked, Generation.writeLockOnly, Generation.openWrite, Generation.openRead, Generation.recover" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1862,6 +1880,7 @@ test "error-path: Generation.writeManifestTracked, Generation.openWrite, Generat
                 defer g.deinit();
                 var did_rename = false;
                 try g.writeManifestTracked("package:\n  name: demo\n  version: 0.3.0\n", &did_rename);
+                try g.writeLockOnly("version: 5\nsections: {}\n");
             }
             {
                 var gr = try Generation.openRead(a, io_h, jcfg);

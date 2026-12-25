@@ -232,8 +232,8 @@ test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)"
     try enc.setTensor(C.tensor, 2);
     try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 128, 1, 1 });
     enc.end();
-    const timing = try cb.commitAndWait();
-    std.debug.print("[quicksilver] Native Metal 4.0 NAX matmul2d 32x32x32 PASS ({d:.4} ms)\n", .{timing.elapsedMs()});
+    _ = try cb.commitAndWait();
+    std.debug.print("[quicksilver] Native Metal 4.0 NAX matmul2d 32x32x32 PASS\n", .{});
 
     const a_h = try A.logical(f16);
     const b_h = try B.logical(f16);

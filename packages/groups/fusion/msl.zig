@@ -68,4 +68,5 @@ pub const RDNA_QWEN4_AUX_ENTRIES = [_][:0]const u8{
     "qs_fusion_gemv_f32_f32",
     "qs_fusion_rmsnorm_q8_f32",
     "qs_fusion_df_qk_norm_rope_f32",
+    "qs_fusion_copy_strided_f32",
 };
