@@ -6,3 +6,9 @@
 rel_path	chip	entry	lds_bytes	kernarg_bytes	vgpr_count	sgpr_count	wave_size	fp_mode	sgpr_inputs	vgpr_inputs
 kernels/gfx1151/pf_gdn_scan.s	gfx1151	pf_gdn_scan	20736	72	256	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/pf_gdn_scan.s	gfx1201	pf_gdn_scan	20736	72	256	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_delta128_b8_fast.s	gfx1151	k_delta128_b8_fast	0	128	98	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_delta128_b8_sparse.s	gfx1151	k_delta128_b8_sparse	0	128	98	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/k_delta128_cb.s	gfx1151	k_delta128_cb	0	128	98	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_delta128_b8_fast.s	gfx1201	k_delta128_b8_fast	0	128	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_delta128_b8_sparse.s	gfx1201	k_delta128_b8_sparse	0	128	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/k_delta128_cb.s	gfx1201	k_delta128_cb	0	128	96	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
