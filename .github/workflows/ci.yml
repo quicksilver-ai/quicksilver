@@ -739,6 +739,7 @@ jobs:
           python3 scripts/abi/parity.py --check
           python3 scripts/abi/parity.py --selftest
           scripts/ci/run-test scripts/test-vl-d-c04.sh
+          scripts/ci/run-test scripts/test-build-dir-watch.sh
           zig build zigcheck -Dprecompile-metal=false
           zig build qsenv-test -Dprecompile-metal=false   # also scripts/check-env-names.py: every variable name in scripts, bindings and workflows is registered
 
