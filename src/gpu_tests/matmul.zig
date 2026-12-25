@@ -438,7 +438,7 @@ test "gpu: bf16GemmNt & bf16GemmNn BM=8 exact parity & strict M=1 vs M=5 vs M=8 
     }
 }
 
-test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) MathOrder fast_lossless & mlx parity + 0-ULP determinism" {
+test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) MathOrder fast_lossless & mlx vs CPU f64 + 0-ULP determinism" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
@@ -544,7 +544,7 @@ test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) Mat
     }
 }
 
-test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder fast_lossless & mlx parity + 0-ULP determinism" {
+test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder fast_lossless & mlx vs CPU f64 + 0-ULP determinism" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
@@ -670,7 +670,7 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
     }
 }
 
-test "gpu: Wave 6 bf16GemmNn small-N MoE router shapes (M=4,8 x N=256,512 x K=2048) MathOrder fast_lossless & mlx parity + 0-ULP determinism" {
+test "gpu: Wave 6 bf16GemmNn small-N MoE router shapes (M=4,8 x N=256,512 x K=2048) MathOrder fast_lossless & mlx vs CPU f64 + 0-ULP determinism" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
@@ -2393,6 +2393,8 @@ test "gpu: #1484 mlx_gather_qqmm per-expert global_scale_w (rhs + qmm matrix pat
             var max_ref: f32 = 1e-20;
             var max_err: f32 = 0;
             for (got_e, r_sl) |av, rv| {
+                try std.testing.expect(std.math.isFinite(av));
+                try std.testing.expect(std.math.isFinite(rv));
                 max_ref = @max(max_ref, @abs(rv));
                 max_err = @max(max_err, @abs(av - rv));
             }

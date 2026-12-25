@@ -158,6 +158,8 @@ comptime {
         checkSig("qs_mlx_fast_gated_delta_update_states", ext_h_c.qs_mlx_fast_gated_delta_update_states, c_abi.qs_mlx_fast_gated_delta_update_states),
         checkSig("qs_mlx_set_enable_tf32", ext_h_c.qs_mlx_set_enable_tf32, c_abi.qs_mlx_set_enable_tf32),
         checkSig("qs_mlx_get_enable_tf32", ext_h_c.qs_mlx_get_enable_tf32, c_abi.qs_mlx_get_enable_tf32),
+        checkSig("qs_mlx_set_enable_int8_qmm", ext_h_c.qs_mlx_set_enable_int8_qmm, c_abi.qs_mlx_set_enable_int8_qmm),
+        checkSig("qs_mlx_get_enable_int8_qmm", ext_h_c.qs_mlx_get_enable_int8_qmm, c_abi.qs_mlx_get_enable_int8_qmm),
         checkSig("qs_mlx_kv_alloc_stats", ext_h_c.qs_mlx_kv_alloc_stats, c_abi.qs_mlx_kv_alloc_stats),
         checkSig("qs_mlx_quantized_matmul_global_scale", ext_h_c.qs_mlx_quantized_matmul_global_scale, c_abi.qs_mlx_quantized_matmul_global_scale),
         checkSig("qs_mlx_array_writable_data", ext_h_c.qs_mlx_array_writable_data, c_abi.qs_mlx_array_writable_data),

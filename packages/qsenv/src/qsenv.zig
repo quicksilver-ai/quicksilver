@@ -498,7 +498,7 @@ pub const TABLE = [_]VarSpec{
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
         .consumer = "src/mlx_compat/mlx.zig (effectiveEnableInt8Qmm)",
-        .doc = "Enable opt-in int8-activation NAX affine `quantized_matmul` (`qmm_int_nax`, matching Stock MLX `MLX_ENABLE_INT8_QMM`; `1` = enabled, `0` = disabled, default `0`) (#1501).",
+        .doc = "Enable opt-in int8-activation NAX affine `quantized_matmul` (`qmm_int_nax`, matching Stock MLX `MLX_ENABLE_INT8_QMM`; `1` = enabled, `0` = disabled, default `0`). Runtime `qs_mlx_set_enable_int8_qmm` overrides take precedence (#1501).",
     },
 };
 

@@ -9582,7 +9582,10 @@ test "gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views" {
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fft_irfftn(&irfft_out, rfft_out, &n_arg, 1, &ax_arg, 1, .backward, s));
         const back = m.mlx_array_data_float32(irfft_out).?[0 .. B * N];
         var max_err: f32 = 0.0;
-        for (0..B * N) |i| max_err = @max(max_err, @abs(back[i] - in_host[i]));
+        for (0..B * N) |i| {
+            try std.testing.expect(std.math.isFinite(back[i]));
+            max_err = @max(max_err, @abs(back[i] - in_host[i]));
+        }
         try std.testing.expect(max_err < 1e-3);
     }
 
