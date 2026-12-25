@@ -6270,3 +6270,37 @@ test "quickdevice.c_abi (#337 C7 #5): translate-c quickdevice.h layouts, constan
     try std.testing.expectEqual(@as(u8, @backingInt(qd.Os.linux)), @as(u8, @intCast(c_qd.QS_OS_LINUX)));
     try std.testing.expectEqual(@as(u8, @backingInt(qd.Os.windows)), @as(u8, @intCast(c_qd.QS_OS_WINDOWS)));
 }
+
+test "quickdevice: Strix Halo gfx1151 KFD topology, catalog entry, and fixture" {
+    const a = std.testing.allocator;
+    const kfd_halo_sample =
+        \\cpu_cores_count 16
+        \\simd_count 160
+        \\simd_per_cu 4
+        \\lds_size_in_kb 64
+        \\gfx_target_version 110501
+        \\wave_front_size 32
+    ;
+    const kfd = qd.probe.parseKfdProperties(kfd_halo_sample);
+    try std.testing.expectEqual(@as(u32, 110501), kfd.gfx_target_version);
+    try std.testing.expectEqual(@as(u32, 40), kfd.computeUnits());
+    try std.testing.expectEqual(@as(u32, 64), kfd.lds_size_in_kb);
+    try std.testing.expect(kfd.isApu());
+
+    const fam = try qd.probe.gfxTargetVersionToFamilyAlloc(a, kfd.gfx_target_version);
+    defer a.free(fam);
+    try std.testing.expectEqualStrings("gfx1151", fam);
+
+    const entry = qd.probe.lookupCatalogByGfxFamily("gfx1151") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("amd-strix-halo-gfx1151", entry.device_id);
+    try std.testing.expect(entry.unified_memory);
+    try std.testing.expectEqual(@as(u32, 40), entry.default_gpu_cores);
+
+    var p = try qd.parseCompleteProfile(a, @embedFile("fixtures/gfx1151.yaml"), null);
+    defer p.deinit(a);
+    try std.testing.expectEqualStrings("gfx1151", p.gpu_family);
+    try std.testing.expect(p.unified_memory);
+    try std.testing.expect(p.hasEndpoint("rdna4"));
+    try std.testing.expect(p.hasFeature("rdna35"));
+    try std.testing.expect(p.hasFeature("wmma_int8"));
+}

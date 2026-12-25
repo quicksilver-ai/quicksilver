@@ -2177,13 +2177,13 @@ test "residency #528 (D3): built-in CUDA/HIP/rdna4 hooks refuse commits cleanly 
         fn onDone(_: ?*anyopaque, _: c_int) callconv(.c) void {}
     };
 
-    // Part A: built-in CUDA, HIP, and rdna4_hsa `cmdAddCompletedHandler` return UnsupportedOperation
+    // Part A: built-in CUDA and HIP `cmdAddCompletedHandler` return UnsupportedOperation
     // (CUDA records "no completion hook (#295)" in lastError), and committing via CommandBuffer
     // leaves 0 open holds, 0 GPU holds, 0 inflight_handlers, and 0 leaked CmdState slots.
+    // (`rdna4_hsa` implements live completion hooks as of #310, verified in `src/backend/rdna4_hsa.zig`.)
     try std.testing.expectError(Error.UnsupportedOperation, hal.cuda.vtable.cmdAddCompletedHandler(@ptrFromInt(0x1), DummyCb.onDone, null));
     try std.testing.expect(std.mem.indexOf(u8, hal.cuda.vtable.lastError(), "no completion hook (#295)") != null);
     try std.testing.expectError(Error.UnsupportedOperation, hal.hip.vtable.cmdAddCompletedHandler(@ptrFromInt(0x1), DummyCb.onDone, null));
-    try std.testing.expectError(Error.UnsupportedOperation, hal.rdna4_hsa.vtable.cmdAddCompletedHandler(@ptrFromInt(0x1), DummyCb.onDone, null));
 
     {
         FakeBackend.reset();
