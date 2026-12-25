@@ -64,12 +64,22 @@ pub const CompletionRequest = struct {
 };
 
 pub const InflightTracker = struct {
-    ctx: *anyopaque,
-    register_fn: *const fn (ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) Allocator.Error!void,
-    unregister_fn: *const fn (ctx: *anyopaque, req_id: u64) void,
+    pub const RegisterError = Allocator.Error || error{ServerShuttingDown};
 
-    pub fn register(self: InflightTracker, req_id: u64, bridge: *stream_bridge.RequestBridge) Allocator.Error!void {
+    ctx: *anyopaque,
+    register_fn: *const fn (ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) RegisterError!void,
+    confirm_submitted_fn: ?*const fn (ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) void = null,
+    unregister_fn: *const fn (ctx: *anyopaque, req_id: u64) void,
+    client_fd: ?std.posix.fd_t = null,
+
+    pub fn register(self: InflightTracker, req_id: u64, bridge: *stream_bridge.RequestBridge) RegisterError!void {
         return self.register_fn(self.ctx, req_id, bridge);
+    }
+
+    pub fn confirmSubmitted(self: InflightTracker, req_id: u64, bridge: *stream_bridge.RequestBridge) void {
+        if (self.confirm_submitted_fn) |f| {
+            f(self.ctx, req_id, bridge);
+        }
     }
 
     pub fn unregister(self: InflightTracker, req_id: u64) void {
@@ -104,8 +114,9 @@ pub fn writeErrorJson(allocator: Allocator, err: ErrorResponse) Allocator.Error!
 
 pub fn respondError(req: *std.http.Server.Request, allocator: Allocator, err: ErrorResponse) void {
     const body = writeErrorJson(allocator, err) catch "{\"error\":{\"message\":\"out of memory\",\"type\":\"server_error\",\"param\":null,\"code\":null}}\n";
-    // Close the connection on error responses so `std.http.Server.discardBody` never drains
-    // arbitrary unauthenticated or oversized request bodies off the wire.
+    // Close the connection on error responses and clear any pending Expect header so
+    // `std.http.Server` never emits `100 Continue` or calls `discardBody` on unread bodies.
+    req.head.expect = null;
     req.head.keep_alive = false;
     req.respond(body, .{
         .status = err.status,
@@ -117,12 +128,15 @@ pub fn respondError(req: *std.http.Server.Request, allocator: Allocator, err: Er
 }
 
 pub fn respondJson(req: *std.http.Server.Request, status: std.http.Status, body: []const u8) !void {
-    try req.respond(body, .{
+    req.respond(body, .{
         .status = status,
         .extra_headers = &.{
             .{ .name = "content-type", .value = "application/json" },
         },
-    });
+    }) catch |err| {
+        req.head.keep_alive = false;
+        return err;
+    };
 }
 
 pub fn formatModelsListJson(allocator: Allocator, model_id: []const u8, created: i64) Allocator.Error![]u8 {
@@ -1123,17 +1137,27 @@ pub const ActiveGeneration = struct {
             } };
         };
         bridge.* = stream_bridge.RequestBridge.init(io, lp_ring_opt);
+        if (tracker) |t| {
+            bridge.setClientFd(t.client_fd);
+        }
 
         const req_id = host.allocRequestId();
         if (tracker) |t| {
-            t.register(req_id, bridge) catch {
+            t.register(req_id, bridge) catch |err| {
                 gpa.destroy(bridge);
                 if (lp_ring_opt) |r| gpa.destroy(r);
-                return .{ .err = .{
-                    .status = .internal_server_error,
-                    .message = "out of memory registering request",
-                    .err_type = "server_error",
-                } };
+                return switch (err) {
+                    error.ServerShuttingDown => .{ .err = .{
+                        .status = .service_unavailable,
+                        .message = "server is shutting down",
+                        .err_type = "server_error",
+                    } },
+                    error.OutOfMemory => .{ .err = .{
+                        .status = .internal_server_error,
+                        .message = "out of memory registering request",
+                        .err_type = "server_error",
+                    } },
+                };
             };
         }
 
@@ -1145,6 +1169,9 @@ pub const ActiveGeneration = struct {
             gpa.destroy(bridge);
             if (lp_ring_opt) |r| gpa.destroy(r);
             return .{ .err = mapVerdictError(submit_verdict) };
+        }
+        if (tracker) |t| {
+            t.confirmSubmitted(req_id, bridge);
         }
 
         var final_diag = diag_ctx;
@@ -1247,6 +1274,7 @@ pub const CollectedGeneration = struct {
 pub const CollectResult = union(enum) {
     ok: CollectedGeneration,
     err: ErrorResponse,
+    disconnected,
 };
 
 /// Single-owner non-streaming drain loop: decodes tokens via `reasoning_mod.ChatReasoningSplitter`
@@ -1326,6 +1354,11 @@ pub fn collectNonStreaming(
             .finished => |term| {
                 terminal = term;
                 break;
+            },
+            .client_disconnected => {
+                terminal = gen.cancelAndDrain();
+                gen.setFinish(.disconnected, terminal);
+                return .disconnected;
             },
         }
     }
@@ -1444,6 +1477,11 @@ pub fn drainStream(
             .finished => |term| {
                 terminal = term;
                 break;
+            },
+            .client_disconnected => {
+                terminal = gen.cancelAndDrain();
+                gen.setFinish(.disconnected, terminal);
+                return error.ClientDisconnected;
             },
         }
     }
@@ -1721,6 +1759,12 @@ pub fn handleCompletions(
     const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
     if (comp_req.stream) {
+        var stream_completed = false;
+        defer if (!stream_completed) {
+            // Never keep a connection alive after an unterminated chunked SSE response.
+            req.head.keep_alive = false;
+        };
+
         var stream_buf: [4096]u8 = undefined;
         var bw = req.respondStreaming(&stream_buf, .{
             .respond_options = .{
@@ -1767,6 +1811,7 @@ pub fn handleCompletions(
             gen.finish = .disconnected;
             return;
         };
+        stream_completed = true;
         return;
     }
 
@@ -1775,6 +1820,10 @@ pub fn handleCompletions(
         .ok => |c| c,
         .err => |e| {
             respondError(req, arena, e);
+            return;
+        },
+        .disconnected => {
+            req.head.keep_alive = false;
             return;
         },
     };

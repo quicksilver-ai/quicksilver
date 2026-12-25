@@ -588,6 +588,12 @@ pub fn handleChatCompletions(
     const chat_id = std.fmt.bufPrint(&id_buf, "chatcmpl-{d}", .{gen.req_id}) catch "chatcmpl-0";
 
     if (chat_req.stream) {
+        var stream_completed = false;
+        defer if (!stream_completed) {
+            // Never keep a connection alive after an unterminated chunked SSE response.
+            req.head.keep_alive = false;
+        };
+
         var stream_buf: [4096]u8 = undefined;
         var bw = req.respondStreaming(&stream_buf, .{
             .respond_options = .{
@@ -633,6 +639,7 @@ pub fn handleChatCompletions(
             gen.finish = .disconnected;
             return;
         };
+        stream_completed = true;
         return;
     }
 
@@ -640,6 +647,10 @@ pub fn handleChatCompletions(
         .ok => |c| c,
         .err => |e| {
             openai.respondError(req, arena, e);
+            return;
+        },
+        .disconnected => {
+            req.head.keep_alive = false;
             return;
         },
     };
