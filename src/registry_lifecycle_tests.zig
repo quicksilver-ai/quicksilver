@@ -3488,6 +3488,97 @@ test "#826 S1 (REPEAT): runtime backend resolution diagnoses exact resolved kind
         try std.testing.expectEqual(@as(u32, 1), hal.defaultProbeCallCountForTest());
         try std.testing.expectEqual(@as(?hal.BackendKind, .rdna4_hsa), hal.lastResolvedKindForTest());
     }
+
+    // 5. A remembered refusal counts until a plugin loads; a remembered choice stays (#1627).
+    {
+        var host = try qd.probe.buildLinuxHostProbe(allocator, cpu, "6.12", "", .x86_64, &.{gfx12_card});
+        defer host.deinit(allocator);
+        hal.resetDefaultResolutionCacheForTest();
+        defer hal.resetDefaultResolutionCacheForTest();
+        const provided = [_][]const u8{ "cuda", "rdna4", "hip" };
+
+        for (0..2) |_| {
+            try std.testing.expectError(qs.Error.BackendUnavailable, hal.resolveDefaultCachedWithProbeForTest(&host, "metal", &provided));
+            try std.testing.expectEqual(@as(u32, 1), hal.defaultProbeCallCountForTest());
+        }
+
+        const c_vt = reg.exportZigVTable(&hal.cuda.vtable, "0.1.0");
+        reg.registerCBridgeForTest(.cuda, &c_vt);
+        defer reg.registerCBridgeForTest(.cuda, null);
+        for (0..2) |_| {
+            try std.testing.expectError(qs.Error.PluginAbiMismatch, hal.resolveDefaultCachedWithProbeForTest(&host, "rdna4", &provided));
+            try std.testing.expectEqual(@as(?hal.BackendKind, .rdna4_hsa), hal.lastResolvedKindForTest());
+            try std.testing.expectEqual(@as(u32, 2), hal.defaultProbeCallCountForTest());
+        }
+
+        reg.registerCBridgeForTest(.cuda, &c_vt);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, hal.resolveDefaultCachedWithProbeForTest(&host, "rdna4", &provided));
+        try std.testing.expectEqual(@as(u32, 2), hal.defaultProbeCallCountForTest());
+    }
+}
+
+test "config.Memo: threads that load it first at the same time share one load and one result (#1627)" {
+    const Env = struct {
+        formula: []const u8,
+        loads: std.atomic.Value(u32) = .init(0),
+        waiting: std.atomic.Value(u32) = .init(0),
+
+        fn lookup(self: *@This(), name: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, name, qs.config.envName(.math_order))) {
+                _ = self.loads.fetchAdd(1, .monotonic);
+                // Long enough for the other threads to come in while this one loads.
+                for (0..2000) |_| std.Thread.yield() catch {};
+                return "mlx";
+            }
+            if (std.mem.eql(u8, name, qs.config.envName(.cuda_rms_threads))) return self.formula;
+            return null;
+        }
+    };
+    const Loader = struct {
+        fn run(memo: *qs.config.Memo, env: *Env, rules: *?usize) void {
+            _ = env.waiting.fetchAdd(1, .acq_rel);
+            while (env.waiting.load(.acquire) < 4) std.Thread.yield() catch {};
+            _ = memo.loadFromLookup(env, Env.lookup) catch return;
+            const snap = memo.makeSnapshot() catch return;
+            if (snap.math_order == .mlx) rules.* = snap.cuda_rms_formula.len;
+        }
+    };
+    // A malformed formula must fail for all of them: none may open with the default one.
+    for ([_][]const u8{ "128:64,max:256", "max:33" }, [_]?usize{ 2, null }) |formula, want| {
+        for (0..20) |_| {
+            var memo: qs.config.Memo = .{};
+            var env: Env = .{ .formula = formula };
+            var rules: [4]?usize = @splat(null);
+            var threads: [4]std.Thread = undefined;
+            for (&threads, &rules) |*t, *r| t.* = try std.Thread.spawn(.{}, Loader.run, .{ &memo, &env, r });
+            for (threads) |t| t.join();
+            for (rules) |r| try std.testing.expectEqual(want, r);
+            try std.testing.expectEqual(@as(u32, 1), env.loads.load(.monotonic));
+            const names_formula = std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.cuda_rms_threads)) != null;
+            try std.testing.expectEqual(want == null, names_formula);
+        }
+    }
+}
+
+test "mlx default device: one thread can set it while another reads it (#1627)" {
+    const m = qs.mlx;
+    const Reader = struct {
+        fn run(stop: *std.atomic.Value(bool)) void {
+            while (!stop.load(.acquire)) {
+                var dev: m.mlx_device = .{ .ctx = null };
+                if (m.mlx_get_default_device(&dev) != 0) @panic("mlx_get_default_device failed");
+            }
+        }
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const t = try std.Thread.spawn(.{}, Reader.run, .{&stop});
+    defer _ = m.mlx_set_default_device(m.mlx_device_new_type(.gpu, 0));
+    defer t.join();
+    defer stop.store(true, .release);
+    for (0..1000) |i| {
+        const kind: m.mlx_device_type = if (i % 2 == 0) .cpu else .gpu;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_default_device(m.mlx_device_new_type(kind, 0)));
+    }
 }
 
 test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts, passes metal_language_version, leaves CUDA untouched" {
