@@ -1010,9 +1010,19 @@ pub const KfdNodeProps = struct {
         return self.simd_count / div;
     }
 
-    /// True when the KFD topology node also exposes host CPU cores (unified-memory APU).
+    /// True for AMD unified-memory APU `gfx_target_version` values whose Linux KFD 6.x topology
+    /// splits CPU (`nodes/0`, `simd_count=0`) and GPU (`nodes/1`, `cpu_cores_count=0`) into
+    /// separate nodes: RDNA 3.5 Strix Point/Halo/Krackan (`gfx1150`–`gfx1153`, `110500..110599`)
+    /// and Phoenix/Hawk Point (`gfx1103`, `110003`). Discrete GPUs (`gfx1100`, `gfx1201`) return false.
+    pub fn isUnifiedApuGfxTarget(gfx_target_version: u32) bool {
+        return (gfx_target_version >= 110500 and gfx_target_version <= 110599) or
+            gfx_target_version == 110003;
+    }
+
+    /// True when the KFD topology node represents a unified-memory AMD APU (either co-located
+    /// CPU cores on the same KFD node or a known unified-memory APU `gfx_target_version`).
     pub fn isApu(self: KfdNodeProps) bool {
-        return self.cpu_cores_count > 0;
+        return self.cpu_cores_count > 0 or isUnifiedApuGfxTarget(self.gfx_target_version);
     }
 };
 
