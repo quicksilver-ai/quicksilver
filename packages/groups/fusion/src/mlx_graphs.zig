@@ -221,9 +221,7 @@ pub const graph_q4_swiglu_qmv_f16 = Nodes(.qmv, .float16).graph;
 pub const NaxParams = params.HostParamsType(graph_q4_swiglu_nax_bf16.single);
 pub const QmvParams = params.HostParamsType(graph_q4_swiglu_qmv_bf16.single);
 
-pub const MATRIX = [_]graphs.AotMatrixEntry{
-    .{ .graph = graph_q4_swiglu_nax_bf16, .math_order = .mlx, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_q4_swiglu_nax_f16, .math_order = .mlx, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_q4_swiglu_qmv_bf16, .math_order = .mlx, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_q4_swiglu_qmv_f16, .math_order = .mlx, .backend = .metal, .group = .mlx_abi },
-};
+pub const MATRIX = @import("gen_table.zig").collectDeviceGraphs(@This(), .{
+    .math_order = .mlx,
+    .group = .mlx_abi,
+});

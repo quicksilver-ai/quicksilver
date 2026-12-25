@@ -21,6 +21,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const ops_kernels = metal_units.ops_kernels;
 
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
 
@@ -87,7 +88,7 @@ pub const OpsRopeDynamicParams = metal_units.OpsRopeDynamicParams;
 pub const OpsReduceParams = metal_units.OpsReduceParams;
 
 pub fn groupOpsNormReduceBundle(fn_name_z: [:0]const u8, caller: MathCaller) Error!KernelBundle {
-    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
+    const u = metal_units.findDeclared(&ops_kernels.OPS_NORM_REDUCE, fn_name_z) orelse return Error.FunctionNotFound;
     const native = u.modes[0];
     return .{
         .fn_name_z = fn_name_z,
@@ -146,7 +147,7 @@ pub const OpsMatmulParams = metal_units.OpsMatmulParams;
 /// for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn groupOpsMatmulFastBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!KernelBundle {
     _ = order;
-    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
+    const u = metal_units.findDeclared(&ops_kernels.OPS_MATMUL, fn_name_z) orelse return Error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
@@ -185,7 +186,7 @@ fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
 /// for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!KernelBundle {
     _ = order;
-    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
+    const u = metal_units.findDeclared(&ops_kernels.NAX_OPS, fn_name_z) orelse return Error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,

@@ -20949,3 +20949,430 @@ test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, 
         try std.testing.expectEqualStrings("metal/fixture-tuned", set.recipes[sel_a10.chain[1]].name);
     }
 }
+
+test "PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-on-bg QoS boost, and error-path OOM" {
+    const SfMock = struct {
+        const State = struct {
+            mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+            cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+            block_fn: ?[]const u8 = null,
+            entered_blocked: bool = false,
+            release_blocked: bool = false,
+            fail_fn: ?[]const u8 = null,
+            compile_calls: std.atomic.Value(usize) = .init(0),
+            release_calls: std.atomic.Value(usize) = .init(0),
+            next_handle: std.atomic.Value(usize) = .init(0x1000),
+        };
+
+        fn deviceInitDefault(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return error.UnsupportedOperation;
+        }
+        fn deviceRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x200);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+        fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            return .{ .raw = @ptrFromInt(0x300), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return @ptrFromInt(0x310);
+        }
+        fn bufferRetain(buf: *anyopaque) ?*anyopaque {
+            return buf;
+        }
+        fn bufferRelease(_: *anyopaque) void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
+        fn kernelCompile(
+            dev_raw: *anyopaque,
+            _: qs.KernelLanguage,
+            _: []const u8,
+            fn_name_z: [:0]const u8,
+            _: qs.MathMode,
+        ) qs.Error!qs.backend.CompiledKernel {
+            const st: *State = @ptrCast(@alignCast(dev_raw));
+            _ = st.compile_calls.fetchAdd(1, .acq_rel);
+            const should_block = blk: {
+                _ = std.c.pthread_mutex_lock(&st.mu);
+                defer _ = std.c.pthread_mutex_unlock(&st.mu);
+                if (st.block_fn) |bfn| {
+                    if (std.mem.eql(u8, bfn, fn_name_z)) {
+                        st.entered_blocked = true;
+                        _ = std.c.pthread_cond_broadcast(&st.cv);
+                        while (!st.release_blocked) {
+                            _ = std.c.pthread_cond_wait(&st.cv, &st.mu);
+                        }
+                        break :blk true;
+                    }
+                }
+                break :blk false;
+            };
+            _ = should_block;
+            const should_fail = blk: {
+                _ = std.c.pthread_mutex_lock(&st.mu);
+                defer _ = std.c.pthread_mutex_unlock(&st.mu);
+                if (st.fail_fn) |ffn| {
+                    break :blk std.mem.eql(u8, ffn, fn_name_z);
+                }
+                break :blk false;
+            };
+            if (should_fail) return qs.Error.PipelineCompileFailed;
+            const handle = st.next_handle.fetchAdd(0x10, .acq_rel);
+            return .{
+                .raw = @ptrFromInt(handle),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = null,
+            };
+        }
+        fn kernelRelease(_: *anyopaque) void {}
+        fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x500);
+        }
+        fn eventRelease(_: *anyopaque) void {}
+        fn eventValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn eventSignalCpu(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrFromInt(0x600);
+        }
+        fn cmdWaitEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdSignalEvent(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x610);
+        }
+        fn encSetKernel(_: *anyopaque, _: *anyopaque) void {}
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+        fn encBarrier(_: *anyopaque) void {}
+        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encEnd(_: *anyopaque) void {}
+        fn cmdAddCompletedHandler(_: *anyopaque, _: qs.backend.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
+            return .{};
+        }
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
+            return .{};
+        }
+        fn cmdRelease(_: *anyopaque) void {}
+        fn lastError() []const u8 {
+            return "";
+        }
+        const vtable: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = deviceInitDefault,
+            .deviceRelease = deviceRelease,
+            .deviceArchName = null,
+            .captureStart = null,
+            .captureStop = null,
+            .streamCreate = streamCreate,
+            .streamRelease = streamRelease,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = bufferAlloc,
+            .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
+            .bufferRetain = bufferRetain,
+            .bufferRelease = bufferRelease,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kernelCompile,
+            .kernelCompileFc = null,
+            .kernelRegisterPrecompiled = null,
+            .kernelRuntimeCompileEntry = null,
+            .kernelRelease = kernelRelease,
+            .eventCreate = eventCreate,
+            .eventRelease = eventRelease,
+            .eventValue = eventValue,
+            .eventSignalCpu = eventSignalCpu,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdWaitEvent,
+            .cmdSignalEvent = cmdSignalEvent,
+            .cmdBeginCompute = cmdBeginCompute,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = encSetKernel,
+            .encSetBuffer = encSetBuffer,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = encSetBytes,
+            .encSetSharedMem = encSetSharedMem,
+            .encBarrier = encBarrier,
+            .encLaunchBlocks = encLaunchBlocks,
+            .encLaunchThreads = encLaunchThreads,
+            .encEnd = encEnd,
+            .cmdAddCompletedHandler = cmdAddCompletedHandler,
+            .cmdCommitAsync = cmdCommitAsync,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdCommitAndWait,
+            .cmdRelease = cmdRelease,
+            .lastError = lastError,
+        };
+
+        fn waitEntered(st: *State) void {
+            _ = std.c.pthread_mutex_lock(&st.mu);
+            defer _ = std.c.pthread_mutex_unlock(&st.mu);
+            while (!st.entered_blocked) {
+                _ = std.c.pthread_cond_wait(&st.cv, &st.mu);
+            }
+        }
+
+        fn releaseBlocked(st: *State) void {
+            _ = std.c.pthread_mutex_lock(&st.mu);
+            st.release_blocked = true;
+            _ = std.c.pthread_cond_broadcast(&st.cv);
+            _ = std.c.pthread_mutex_unlock(&st.mu);
+        }
+
+        fn resetGate(st: *State, block_fn: ?[]const u8, fail_fn: ?[]const u8) void {
+            _ = std.c.pthread_mutex_lock(&st.mu);
+            st.block_fn = block_fn;
+            st.fail_fn = fail_fn;
+            st.entered_blocked = false;
+            st.release_blocked = false;
+            _ = std.c.pthread_mutex_unlock(&st.mu);
+        }
+    };
+
+    var st: SfMock.State = .{};
+    defer {
+        _ = std.c.pthread_cond_destroy(&st.cv);
+        _ = std.c.pthread_mutex_destroy(&st.mu);
+    }
+    const dev: qs.Device = .{
+        .vt = &SfMock.vtable,
+        .raw = @ptrCast(&st),
+        .info = std.mem.zeroes(qs.DeviceInfo),
+        .env = try qs.config.snapshot(),
+    };
+
+    var cache = qs.PipelineCache.init(std.testing.allocator);
+    defer cache.deinit();
+
+    // 1. 8-thread stampede on the same missing key: exactly 1 backend compile, 7 waiters,
+    //    and a distinct key compiles concurrently without waiting for the blocked key.
+    {
+        const N_THREADS = 8;
+        SfMock.resetGate(&st, "sf_stampede_k", null);
+
+        const WorkerCtx = struct {
+            cache: *qs.PipelineCache,
+            dev: qs.Device,
+            out_pipe: ?qs.Pipeline = null,
+            out_err: ?qs.Error = null,
+            built_new: bool = false,
+            fn run(self: *@This()) void {
+                self.out_pipe = self.cache.getOrCompileTracked(self.dev, "src_stampede", "sf_stampede_k", .mlx_safe, &self.built_new) catch |err| {
+                    self.out_err = err;
+                    return;
+                };
+            }
+        };
+
+        var ctxs: [N_THREADS]WorkerCtx = undefined;
+        var threads: [N_THREADS]std.Thread = undefined;
+        for (0..N_THREADS) |i| {
+            ctxs[i] = .{ .cache = &cache, .dev = dev };
+            threads[i] = try std.Thread.spawn(.{}, WorkerCtx.run, .{&ctxs[i]});
+        }
+
+        // Wait until the single builder enters backend compile, then wait until all 7 siblings
+        // have joined the in-flight entry.
+        SfMock.waitEntered(&st);
+        var spins: usize = 0;
+        while (cache.singleFlightWaitCount() < N_THREADS - 1 and spins < 2000) : (spins += 1) {
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 500_000 };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        try std.testing.expectEqual(@as(u64, N_THREADS - 1), cache.singleFlightWaitCount());
+        try std.testing.expectEqual(@as(usize, 1), st.compile_calls.load(.acquire));
+
+        // While "sf_stampede_k" is blocked in compile, a distinct key MUST NOT block.
+        var other_built = false;
+        const other_pipe = try cache.getOrCompileTracked(dev, "src_other", "sf_other_k", .mlx_safe, &other_built);
+        try std.testing.expect(other_built);
+        try std.testing.expectEqual(@as(usize, 2), st.compile_calls.load(.acquire));
+
+        // Unblock the stampede builder and join all 8 threads.
+        SfMock.releaseBlocked(&st);
+        for (&threads) |*t| t.join();
+
+        var built_count: usize = 0;
+        const first_raw = ctxs[0].out_pipe.?.raw;
+        try std.testing.expect(first_raw != other_pipe.raw);
+        for (&ctxs) |*c| {
+            try std.testing.expectEqual(@as(?qs.Error, null), c.out_err);
+            try std.testing.expectEqual(first_raw, c.out_pipe.?.raw);
+            if (c.built_new) built_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), built_count);
+        try std.testing.expectEqual(@as(usize, 2), st.compile_calls.load(.acquire));
+    }
+
+    // 2. Failed build wakes all waiters with the builder's error, and a subsequent retry succeeds.
+    {
+        const N_FAIL = 4;
+        SfMock.resetGate(&st, "sf_fail_k", "sf_fail_k");
+        const calls_before = st.compile_calls.load(.acquire);
+        const waits_before = cache.singleFlightWaitCount();
+
+        const FailCtx = struct {
+            cache: *qs.PipelineCache,
+            dev: qs.Device,
+            out_err: ?qs.Error = null,
+            fn run(self: *@This()) void {
+                _ = self.cache.getOrCompile(self.dev, "src_fail", "sf_fail_k", .mlx_safe) catch |err| {
+                    self.out_err = err;
+                };
+            }
+        };
+
+        var ctxs: [N_FAIL]FailCtx = undefined;
+        var threads: [N_FAIL]std.Thread = undefined;
+        for (0..N_FAIL) |i| {
+            ctxs[i] = .{ .cache = &cache, .dev = dev };
+            threads[i] = try std.Thread.spawn(.{}, FailCtx.run, .{&ctxs[i]});
+        }
+        SfMock.waitEntered(&st);
+        var spins: usize = 0;
+        while (cache.singleFlightWaitCount() < waits_before + N_FAIL - 1 and spins < 2000) : (spins += 1) {
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 500_000 };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        SfMock.releaseBlocked(&st);
+        for (&threads) |*t| t.join();
+
+        for (&ctxs) |*c| {
+            try std.testing.expectEqual(@as(?qs.Error, qs.Error.PipelineCompileFailed), c.out_err);
+        }
+        try std.testing.expectEqual(calls_before + 1, st.compile_calls.load(.acquire));
+
+        // Retry after failure must succeed cleanly.
+        SfMock.resetGate(&st, null, null);
+        const retry_pipe = try cache.getOrCompile(dev, "src_fail", "sf_fail_k", .mlx_safe);
+        try std.testing.expect(retry_pipe.maxTotalThreadsPerThreadgroup() > 0);
+        try std.testing.expectEqual(calls_before + 2, st.compile_calls.load(.acquire));
+    }
+
+    // 3. Foreground caller arriving on the SAME key as background pre-warm waits with QoS boost
+    //    and never double-builds (compile count rises by exactly 1).
+    {
+        SfMock.resetGate(&st, "sf_bg_k", null);
+        const calls_before = st.compile_calls.load(.acquire);
+        const waits_before = cache.singleFlightWaitCount();
+        const boosts_before = cache.backgroundQosBoostCount();
+
+        const BgCtx = struct {
+            cache: *qs.PipelineCache,
+            dev: qs.Device,
+            out_pipe: ?qs.Pipeline = null,
+            out_err: ?qs.Error = null,
+            fn run(self: *@This()) void {
+                self.out_pipe = self.cache.getOrCompileStaticFcBackground(
+                    self.dev,
+                    .msl,
+                    "src_bg_static",
+                    "sf_bg_k",
+                    .mlx_safe,
+                    &.none,
+                ) catch |err| {
+                    self.out_err = err;
+                    return;
+                };
+            }
+        };
+        const FgCtx = struct {
+            cache: *qs.PipelineCache,
+            dev: qs.Device,
+            out_pipe: ?qs.Pipeline = null,
+            out_err: ?qs.Error = null,
+            fn run(self: *@This()) void {
+                self.out_pipe = self.cache.getOrCompileStaticFc(
+                    self.dev,
+                    .msl,
+                    "src_bg_static",
+                    "sf_bg_k",
+                    .mlx_safe,
+                    &.none,
+                ) catch |err| {
+                    self.out_err = err;
+                    return;
+                };
+            }
+        };
+
+        var bg_ctx: BgCtx = .{ .cache = &cache, .dev = dev };
+        var bg_thr = try std.Thread.spawn(.{}, BgCtx.run, .{&bg_ctx});
+        SfMock.waitEntered(&st);
+
+        var fg_ctx: FgCtx = .{ .cache = &cache, .dev = dev };
+        var fg_thr = try std.Thread.spawn(.{}, FgCtx.run, .{&fg_ctx});
+        var spins: usize = 0;
+        while (cache.singleFlightWaitCount() < waits_before + 1 and spins < 2000) : (spins += 1) {
+            var ts: std.c.timespec = .{ .sec = 0, .nsec = 500_000 };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        try std.testing.expectEqual(waits_before + 1, cache.singleFlightWaitCount());
+        if (comptime @import("builtin").os.tag == .macos) {
+            try std.testing.expectEqual(boosts_before + 1, cache.backgroundQosBoostCount());
+        }
+        try std.testing.expectEqual(calls_before + 1, st.compile_calls.load(.acquire));
+
+        SfMock.releaseBlocked(&st);
+        bg_thr.join();
+        fg_thr.join();
+
+        try std.testing.expectEqual(@as(?qs.Error, null), bg_ctx.out_err);
+        try std.testing.expectEqual(@as(?qs.Error, null), fg_ctx.out_err);
+        try std.testing.expectEqual(bg_ctx.out_pipe.?.raw, fg_ctx.out_pipe.?.raw);
+        try std.testing.expectEqual(calls_before + 1, st.compile_calls.load(.acquire));
+    }
+
+    // 4. error-path: OOM during PipelineCache.getOrCompileTracked never leaks or deadlocks.
+    {
+        SfMock.resetGate(&st, null, null);
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+            fn run(alloc: std.mem.Allocator, d: qs.Device) !void {
+                var oom_cache = qs.PipelineCache.init(alloc);
+                defer oom_cache.deinit();
+                var built = false;
+                _ = try oom_cache.getOrCompileTracked(d, "src_oom", "sf_oom_k", .mlx_safe, &built);
+            }
+        }.run, .{dev});
+    }
+}
+
+test "metal_units declared subset: getDeclared/findDeclared enforce owner manifests and track dispatches" {
+    const ops_kernels = qs.metal_units.ops_kernels;
+    const mlx_nax_qmm_kernels = qs.metal_units.mlx_nax_qmm_kernels;
+    const llm_linear_kernels = qs.metal_units.llm_linear_kernels;
+    const compiled_kernels = qs.metal_units.compiled_kernels;
+
+    try std.testing.expectEqual(@as(usize, 47), ops_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 2), mlx_nax_qmm_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 13), llm_linear_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 13), compiled_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 62), qs.metal_units.CORE_RUNTIME_DECLARED_KERNELS.len);
+    try std.testing.expect(compiled_kernels.isDeclared("qs_fus__mlx_b2_swiglu_vv_bf16"));
+    try std.testing.expect(compiled_kernels.isDeclared("qs_fus__mlx_q4_swiglu_nax_bf16"));
+    try std.testing.expect(!compiled_kernels.isDeclared("qs_fus__mlx_u1_celu1_v_f32"));
+    try std.testing.expect(!compiled_kernels.isDeclared("qs_fus__mlx_q4_swiglu_nax_f16"));
+
+    // Declared kernel lookup succeeds and undeclared kernel name is rejected by findDeclared.
+    const u_ops = qs.metal_units.findDeclared(&ops_kernels.OPS_MATMUL, "qs_fus__ops_bf16_gemm_nt") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("qs_fus__ops_bf16_gemm_nt", u_ops.fn_name.?);
+    try std.testing.expectEqual(@as(?qs.metal_units.Unit, null), qs.metal_units.findDeclared(&ops_kernels.OPS_MATMUL, "qs_fus__nax_bf16_gemm_nt_nax"));
+
+    const u_nax = qs.metal_units.getDeclared(&ops_kernels.NAX_OPS, "qs_fus__nax_bf16_gemm_nt_nax");
+    try std.testing.expectEqualStrings("qs_fus__nax_bf16_gemm_nt_nax", u_nax.fn_name.?);
+
+    const summary = qs.metal_units.declaredDispatchSummary();
+    try std.testing.expectEqual(@as(usize, 62), summary.declared_core);
+    try std.testing.expect(summary.dispatched_core >= 2);
+}

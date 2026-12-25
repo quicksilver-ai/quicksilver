@@ -3427,3 +3427,10 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         try case.finish();
     }
 }
+
+test "gpu: report declared runtime kernels not dispatched during GPU suite" {
+    const summary = qs.metal_units.declaredDispatchSummary();
+    try std.testing.expectEqual(@as(usize, 62), summary.declared_core);
+    try std.testing.expectEqual(@as(usize, 13), summary.declared_mlx);
+    qs.metal_units.logUntestedDeclaredKernels();
+}
