@@ -73,7 +73,7 @@ YAML
 
 # 1. Project root mode BEFORE build (header-only: binary.present == false).
 (cd "$pkg_src" && "$qpk" inspect --endpoint cpu --device apple-m4 > "$work/root_pre.json" 2> "$work/root_pre.err")
-python3 - "$work/root_pre.json" <<'PY'
+qs_run_python_block python3 - "$work/root_pre.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["schema"] == "quickpack.inspect.v1", d["schema"]
@@ -89,7 +89,7 @@ PY
 
 # 2. Project root mode AFTER build (binary.present == true, documented symbols).
 (cd "$pkg_src" && "$qpk" inspect --endpoint cpu --device apple-m4 > "$work/root_post.json" 2> "$work/root_post.err")
-python3 - "$work/root_post.json" <<'PY'
+qs_run_python_block python3 - "$work/root_post.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["schema"] == "quickpack.inspect.v1", d["schema"]
@@ -105,7 +105,7 @@ PY
 standalone="$work/standalone"
 mkdir -p "$standalone"
 (cd "$standalone" && "$qpk" inspect "$pkg_src/zig-out/lib/libmylib$dylib_ext" --header "$pkg_src/include/mylib.h" > "$work/direct.json" 2> "$work/direct.err")
-python3 - "$work/direct.json" <<'PY'
+qs_run_python_block python3 - "$work/direct.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["schema"] == "quickpack.inspect.v1", d["schema"]
@@ -138,7 +138,7 @@ YAML
 (cd "$consumer" && "$qpk" approve mylib --endpoint cpu --device apple-m4 >/dev/null 2>&1)
 (cd "$consumer" && "$qpk" install --allow-builds --endpoint cpu --device apple-m4 >/dev/null 2>&1)
 (cd "$consumer" && "$qpk" inspect mylib --endpoint cpu --device apple-m4 > "$work/dep.json" 2> "$work/dep.err")
-python3 - "$work/dep.json" <<'PY'
+qs_run_python_block python3 - "$work/dep.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["schema"] == "quickpack.inspect.v1", d["schema"]
