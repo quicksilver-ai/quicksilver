@@ -12,6 +12,7 @@ const std = @import("std");
 const op_contract = @import("op_contract");
 const qs = @import("root.zig");
 const llm = @import("llm.zig");
+const llm_linear = @import("llm_linear.zig");
 const kg = qs.kernel_groups;
 const devmatch = kg.devmatch;
 const Error = qs.Error;
@@ -199,9 +200,20 @@ pub const BUILTIN_LLM_KERNELS = [_]BuiltinCapabilitySpec{
     }),
 };
 
-/// Registers all built-in LLM capability records into a `.building` `ext.Registry`.
-/// Every entry is `.capability_only` with no kernel source/binary so `resolveDispatchTable()`
-/// refuses them and real `.dispatchable` plugins are never shadowed.
+/// Canonical kernel-group `op_id` for each reachable fused KGDAG linear kernel.
+pub fn kgdagLinearOpId(id: llm_linear.KgdagLinearId) []const u8 {
+    return switch (id) {
+        inline else => |tag| "llm.linear.kgdag." ++ @tagName(tag),
+    };
+}
+
+const NAX_BF16_FEATURES = [_][]const u8{"nax_bf16"};
+const NAX_INT8_FEATURES = [_][]const u8{"nax_int8"};
+
+/// Registers all built-in LLM capability records (including the 13 reachable KGDAG linear
+/// kernels with their required `nax_bf16` / `nax_int8` device features) into a `.building`
+/// `ext.Registry`. Every entry is `.capability_only` with no kernel source/binary so
+/// `resolveDispatchTable()` refuses them and real `.dispatchable` plugins are never shadowed.
 pub fn registerBuiltinKernels(reg: *qs.ext.Registry) Error!void {
     for (BUILTIN_LLM_KERNELS) |spec| {
         try reg.registerKernel(.{
@@ -219,6 +231,38 @@ pub fn registerBuiltinKernels(reg: *qs.ext.Registry) Error!void {
                 .math_mode = .fast,
             },
             .capabilities = spec.capabilities,
+        });
+    }
+    for (llm_linear.KGDAG_LINEAR_KERNELS) |k| {
+        try reg.registerKernel(.{
+            .op_id = kgdagLinearOpId(k.id),
+            .contract_version = LLM_CONTRACT_VERSION,
+            .backend = .metal,
+            .group_name = switch (k.group) {
+                .nax_bf16 => "builtin.llm.metal.nax_bf16",
+                .nax_int8 => "builtin.llm.metal.nax_int8",
+            },
+            .entry = .{
+                .name = k.fn_name,
+                .target = .{
+                    .endpoint = "metal",
+                    .features = switch (k.group) {
+                        .nax_bf16 => &NAX_BF16_FEATURES,
+                        .nax_int8 => &NAX_INT8_FEATURES,
+                    },
+                },
+            },
+            .kind = .capability_only,
+            .bundle = .{
+                .fn_name_z = k.fn_name,
+                .math_mode = .fast,
+            },
+            .capabilities = .{
+                .dtypes = if (k.prologue == .int8_scales) op_contract.DTypeSet.only(.int8) else DT_BF16,
+                .math_orders_mask = MO_FAST,
+                .weight_formats_mask = weightFormatBit(k.format),
+                .state_modes_mask = SM_NONE,
+            },
         });
     }
 }
@@ -278,8 +322,25 @@ pub fn preflightWithRegistry(
 
     const order_bit = mathOrderBit(order);
     for (required) |r| {
+        const is_kgdag_linear = r.op == .linear and
+            (r.linear_prologue != .none or r.linear_epilogue != .none or
+                r.weight_format == .int8_b256f or r.weight_format == .hint4l_g16_h256);
+        if (!is_kgdag_linear and (r.linear_prologue != .none or r.linear_epilogue != .none)) {
+            return fail(r, backend, .unsupported_op, "linear prologue and epilogue options are only valid on Op.linear");
+        }
+        const req_op_id: []const u8 = if (is_kgdag_linear) blk: {
+            const wf = r.weight_format orelse if (r.linear_prologue == .int8_scales)
+                qs.ext.llm.QuantFormat.int8_b256f
+            else
+                qs.ext.llm.QuantFormat.bf16_nt;
+            const meta = llm_linear.lookupLinearKernel(wf, r.linear_prologue, r.linear_epilogue, false) orelse {
+                return fail(r, backend, .unsupported_op, "no fused KGDAG linear kernel matches this (weight_format, prologue, epilogue) combination");
+            };
+            break :blk kgdagLinearOpId(meta.id);
+        } else opId(r.op);
+
         const probe = (try reg.probeKernel(profile, null, .{
-            .op_id = opId(r.op),
+            .op_id = req_op_id,
             .min_contract = LLM_CONTRACT_VERSION,
             .backend = backend,
         })) orelse {

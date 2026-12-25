@@ -137,6 +137,16 @@ pub const KvPool = struct {
         }
         if (cfg.dtype != .bfloat16) return Error.UnsupportedDType;
 
+        // Refuse unsupported backends/state modes BEFORE allocating persistent K/V device buffers
+        // or binding the ledger (#111).
+        const sm: qs.llm.StateMode = if (ledger.cfg.contiguous_mode) .contiguous_kv else .paged_kv;
+        if (qs.llm.preflight(ctx.dev.vt.kind, .fast_lossless, &.{
+            .{ .op = .append_kv, .dtype = cfg.dtype, .state_mode = sm },
+            .{ .op = .attention, .dtype = cfg.dtype, .state_mode = sm },
+        }) != null) {
+            return Error.UnsupportedOperation;
+        }
+
         const st = ledger.stats();
         if (st.num_pages == 0 or st.page_size == 0) return quickcache.Error.InvalidConfig;
         if (std.math.cast(i32, st.num_pages) == null or

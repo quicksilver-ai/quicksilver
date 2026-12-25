@@ -3248,3 +3248,114 @@ test "resolveProjectModel: filters optional weights by active endpoint and refus
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "does not support endpoint 'metal'") != null);
     }
 }
+
+test "minimal native LLM: real shipped recipes and fixture step_fusion engine_options resolve via resolveServeConfig" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var prof_generic: qd.DeviceProfile = .{};
+    defer prof_generic.deinit(gpa);
+    try prof_generic.setField(gpa, .vendor, .apple, .host);
+    try prof_generic.setField(gpa, .os, .macos, .host);
+    try prof_generic.setField(gpa, .arch, .arm64, .host);
+    try prof_generic.setField(gpa, .gpu_family, "apple9", .metal);
+    try prof_generic.addEndpointWithOrigin(gpa, "metal", .host);
+    try prof_generic.addFeatureWithOrigin(gpa, "simdgroup_matrix", .metal);
+
+    var prof_tuned: qd.DeviceProfile = .{};
+    defer prof_tuned.deinit(gpa);
+    try prof_tuned.setField(gpa, .vendor, .apple, .host);
+    try prof_tuned.setField(gpa, .os, .macos, .host);
+    try prof_tuned.setField(gpa, .arch, .arm64, .host);
+    try prof_tuned.setField(gpa, .gpu_family, "apple10", .metal);
+    try prof_tuned.addEndpointWithOrigin(gpa, "metal", .host);
+    try prof_tuned.addFeatureWithOrigin(gpa, "simdgroup_matrix", .metal);
+    try prof_tuned.addFeatureWithOrigin(gpa, "metal4", .metal);
+    try prof_tuned.addFeatureWithOrigin(gpa, "nax_bf16", .metal);
+    try prof_tuned.addFeatureWithOrigin(gpa, "nax_int8", .metal);
+
+    // 1. Verify the repository's real shipped recipes (`recipes/metal/default.yaml` & `apple10.yaml`)
+    //    select `metal/default` for non-NAX Apple9 and `metal/apple10` for NAX Apple10.
+    {
+        var real_set = try qd.loadRecipesWithBuffers(gpa, io, qs.recipes.builtinRecipeBuffers(), &.{}, "serve", null);
+        defer real_set.deinit(gpa);
+        var real_diag: qs.recipes.Diagnostic = .{};
+        var real_gen = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &prof_generic,
+            .backend = "metal",
+            .set = &real_set,
+        }, &real_diag);
+        defer real_gen.deinit(gpa);
+        var real_tun = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &prof_tuned,
+            .backend = "metal",
+            .set = &real_set,
+        }, &real_diag);
+        defer real_tun.deinit(gpa);
+        try std.testing.expectEqualStrings("metal/default", real_gen.chain[real_gen.chain.len - 1].name);
+        try std.testing.expectEqualStrings("metal/apple10", real_tun.chain[real_tun.chain.len - 1].name);
+    }
+
+    // 2. Resolve non-shadowing fixture recipes (`metal/fixture-generic` vs `metal/fixture-tuned`)
+    //    through `resolveServeConfig` and parse `options_json` with `std.json.parseFromSlice`.
+    const generic_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  description: "Minimal engine fixture generic Metal recipe"
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  required_features: [simdgroup_matrix]
+        \\serve:
+        \\  engine_options:
+        \\    step_fusion: false
+        \\
+    ;
+    const tuned_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: fixture-generic
+        \\  description: "Minimal engine fixture tuned Apple10 Metal recipe"
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\  required_features: [metal4, nax_bf16, nax_int8, simdgroup_matrix]
+        \\serve:
+        \\  engine_options:
+        \\    step_fusion: true
+        \\
+    ;
+    const rbufs = [_]qd.RecipeBuffer{
+        .{ .path = "recipes/metal/fixture-generic.yaml", .bytes = generic_yaml },
+        .{ .path = "recipes/metal/fixture-tuned.yaml", .bytes = tuned_yaml },
+    };
+    var rset = try qd.loadRecipesWithBuffers(gpa, io, &rbufs, &.{}, "serve", null);
+    defer rset.deinit(gpa);
+
+    var rdiag: qs.recipes.Diagnostic = .{};
+    var res_gen = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &prof_generic,
+        .backend = "metal",
+        .set = &rset,
+    }, &rdiag);
+    defer res_gen.deinit(gpa);
+    var res_tun = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &prof_tuned,
+        .backend = "metal",
+        .set = &rset,
+    }, &rdiag);
+    defer res_tun.deinit(gpa);
+    try std.testing.expectEqualStrings("metal/fixture-generic", res_gen.chain[res_gen.chain.len - 1].name);
+    try std.testing.expectEqualStrings("metal/fixture-tuned", res_tun.chain[res_tun.chain.len - 1].name);
+
+    const ParsedOpts = struct { step_fusion: bool };
+    const parsed_gen = try std.json.parseFromSlice(ParsedOpts, gpa, res_gen.options_json, .{ .ignore_unknown_fields = true });
+    defer parsed_gen.deinit();
+    const parsed_tun = try std.json.parseFromSlice(ParsedOpts, gpa, res_tun.options_json, .{ .ignore_unknown_fields = true });
+    defer parsed_tun.deinit();
+    try std.testing.expect(!parsed_gen.value.step_fusion);
+    try std.testing.expect(parsed_tun.value.step_fusion);
+}

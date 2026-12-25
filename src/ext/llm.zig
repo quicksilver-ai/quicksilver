@@ -911,6 +911,8 @@ pub const QuantFormat = enum(u8) {
     bf16_nt = 0,
     bf16_nn = 1,
     q4_g64_affine = 2,
+    int8_b256f = 3,
+    hint4l_g16_h256 = 4,
 };
 
 pub const QuantWeight = struct {
@@ -918,6 +920,7 @@ pub const QuantWeight = struct {
     weight: Tensor,
     scales: ?Tensor = null,
     biases: ?Tensor = null,
+    mscales: ?Tensor = null,
 };
 
 pub const QuantLinearArg = enum(u8) {
@@ -975,6 +978,7 @@ fn quantLinearDims(
             K = @intCast(K_u64);
             expected_sb = try op_contract.checkedMulU64(N, @as(u64, K) / 64);
         },
+        .int8_b256f, .hint4l_g16_h256 => return error.InvalidShape,
     }
 
     if (xf.shape[xf.ndim - 1] != @as(i32, @intCast(K))) return error.InvalidShape;
@@ -1069,6 +1073,7 @@ fn quantLinearRoute(dev: Device, w: QuantWeight) Error!QuantLinearRoute {
             .bf16_nt => .bf16_nt,
             .bf16_nn => .bf16_nn,
             .q4_g64_affine => .q4_g64_affine,
+            .int8_b256f, .hint4l_g16_h256 => Error.UnsupportedOperation,
         },
         .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
     };
@@ -1175,6 +1180,7 @@ fn groupedDims(
             w_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(E, N), words_per_row);
             sb_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(E, N), ng);
         },
+        .int8_b256f, .hint4l_g16_h256 => return error.InvalidShape,
     }
 
     return .{
@@ -1275,7 +1281,11 @@ pub const grouped_contract: op_contract.OpContract(
 
 fn groupedRoute(dev: Device, bank: QuantWeight) Error!GroupedRoute {
     return switch (dev.vt.kind) {
-        .metal => if (bank.format == .q4_g64_affine) .metal_q4 else .metal_bf16,
+        .metal => switch (bank.format) {
+            .bf16_nt, .bf16_nn => .metal_bf16,
+            .q4_g64_affine => .metal_q4,
+            .int8_b256f, .hint4l_g16_h256 => Error.UnsupportedOperation,
+        },
         .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
     };
 }
