@@ -261,7 +261,7 @@ grep -Fq "no space left on device" <<<"$full_g_out" || {
 echo "PASS 5: rofs-and-full-home-global-install (qpk install -g succeeded on both real ROFS HOME and real full HOME)"
 
 # Build a small buildable package whose build command writes a ~320 KiB artifact plus a version stamp
-# read from $QPK_ROFS_STAMP_FILE so `--rebuild` produces a distinct built tree for the same build_key.
+# read from $stamp_file so `--rebuild` produces a distinct built tree for the same build_key.
 build_pkg="$work/build-pkg"
 mkdir -p "$build_pkg"
 stamp_file="$work/build-stamp.txt"
