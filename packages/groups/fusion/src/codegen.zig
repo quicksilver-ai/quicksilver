@@ -696,6 +696,7 @@ fn writeRootHeader(
     if (backend == .metal and abi.fn_consts.len > 0) {
         try w.writeAll(
             "#if defined(__METAL_VERSION__)\n" ++
+                "#pragma push_macro(\"QS_PARAM_REF\")\n" ++
                 "#undef QS_PARAM_REF\n" ++
                 "#define QS_PARAM_REF(T) const thread T&\n" ++
                 "#endif\n\n",
@@ -1118,6 +1119,13 @@ pub fn emitDeviceKernelBody(
         );
     }
     try w.writeAll("}\n");
+    if (use_fn_consts) {
+        try w.writeAll(
+            "#if defined(__METAL_VERSION__)\n" ++
+                "#pragma pop_macro(\"QS_PARAM_REF\")\n" ++
+                "#endif\n",
+        );
+    }
 
     return aw.toOwnedSlice();
 }
@@ -1578,24 +1586,27 @@ test "codegen: opt-in fn_const_params emits Metal function constants while leavi
     const base_dev = try emitDeviceKernelBody(std.testing.allocator, base_root, base_abi, .fast_lossless, .metal);
     defer std.testing.allocator.free(base_dev);
     try std.testing.expect(std.mem.indexOf(u8, base_hdr, "#undef QS_PARAM_REF") == null);
+    try std.testing.expect(std.mem.indexOf(u8, base_hdr, "push_macro") == null);
     try std.testing.expect(std.mem.indexOf(u8, base_hdr, "FnConstSlots") == null);
     try std.testing.expect(std.mem.indexOf(u8, base_dev, "function_constant") == null);
     try std.testing.expect(std.mem.indexOf(u8, base_dev, "qs__p_eff") == null);
+    try std.testing.expect(std.mem.indexOf(u8, base_dev, "pop_macro") == null);
 
-    // 2. Opt-in graph on Metal emits QS_PARAM_REF thread-ref override, FnConstSlots, optional
+    // 2. Opt-in graph on Metal emits scoped QS_PARAM_REF thread-ref override, FnConstSlots, optional
     //    function_constant(0) ONLY for total_elems, and qs__p_eff preserving runtime scale.
     const fc_abi = comptime params.deriveRootAbiLayout(fc_root, .metal);
     const fc_hdr = try emitRootHeaderBody(std.testing.allocator, fc_root, fc_abi, .fast_lossless, .metal);
     defer std.testing.allocator.free(fc_hdr);
     const fc_dev = try emitDeviceKernelBody(std.testing.allocator, fc_root, fc_abi, .fast_lossless, .metal);
     defer std.testing.allocator.free(fc_dev);
-    try std.testing.expect(std.mem.indexOf(u8, fc_hdr, "#undef QS_PARAM_REF\n#define QS_PARAM_REF(T) const thread T&") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_hdr, "#pragma push_macro(\"QS_PARAM_REF\")\n#undef QS_PARAM_REF\n#define QS_PARAM_REF(T) const thread T&") != null);
     try std.testing.expect(std.mem.indexOf(u8, fc_hdr, "QS_STATIC_CONSTEXPR qs_u32 fc__total_elems = 0u;") != null);
     try std.testing.expect(std.mem.indexOf(u8, fc_hdr, "fc__scale") == null);
     try std.testing.expect(std.mem.indexOf(u8, fc_dev, "constant qs_u32 qs__fc__smoke_map_scaled__total_elems [[function_constant(0)]];") != null);
     try std.testing.expect(std.mem.indexOf(u8, fc_dev, "is_function_constant_defined(qs__fc__smoke_map_scaled__total_elems) ? qs__fc__smoke_map_scaled__total_elems : qs__params.qs__op_total_elems,") != null);
     try std.testing.expect(std.mem.indexOf(u8, fc_dev, "        qs__params.qs__op_scale\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, fc_dev, "(qs__b, qs__p_eff QS_METAL_PASS_ATTRS);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc_dev, "#pragma pop_macro(\"QS_PARAM_REF\")") != null);
 
     // 3. Non-Metal backend (.cuda) is byte-identical with or without fn_const_params.
     const cuda_base_hdr = try emitRootHeaderBody(std.testing.allocator, base_root, comptime params.deriveRootAbiLayout(base_root, .cuda), .fast_lossless, .cuda);

@@ -341,6 +341,10 @@ pub const Pipeline = struct {
     verify_name: []const u8 = "",
     math_mode: MathMode,
     kernel_id: u64 = 0,
+    /// Non-null when compiled with one or more Metal function constants via `PipelineCache`.
+    /// Points to the cache entry's immutable `FnConstants` snapshot so host bind checks can
+    /// verify every specialized constant against runtime `Params` in all build modes.
+    fn_consts: ?*const FnConstants = null,
 
     pub fn maxTotalThreadsPerThreadgroup(self: Pipeline) u32 {
         return self.max_tg_threads;
@@ -387,6 +391,7 @@ pub const PipelineCache = struct {
         key: u64,
         pipe: Pipeline,
         verify_name_owned: ?[]u8 = null,
+        fn_consts_owned: FnConstants = .{},
     };
 
     /// Single-flight coordinator for one in-progress backend compile of `key`.
@@ -671,7 +676,12 @@ pub const PipelineCache = struct {
                 .key = key,
                 .pipe = compiled,
                 .verify_name_owned = owned_name,
+                .fn_consts_owned = fc.*,
             };
+            if (fc.len > 0) {
+                entry.pipe.fn_consts = &entry.fn_consts_owned;
+                compiled.fn_consts = &entry.fn_consts_owned;
+            }
             self.map.put(self.allocator, key, entry) catch {
                 if (owned_name) |nm| self.allocator.free(nm);
                 self.allocator.destroy(entry);
@@ -821,6 +831,19 @@ pub const PipelineCache = struct {
         }, fc);
     }
 
+    /// Request-path lookup for a specialized bundle pipeline that MUST have been compiled
+    /// at model load via `getOrCompileBundleFc`. Never compiles; returns
+    /// `Error.PipelineNotPrepared` on a miss so dispatch paths cannot build pipelines
+    /// inside a request.
+    pub fn requireBundleFc(
+        self: *PipelineCache,
+        dev: Device,
+        bundle: KernelBundle,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        return self.findBundleFc(dev, bundle, fc) orelse Error.PipelineNotPrepared;
+    }
+
     /// The pipeline of a key from `hashKey` or `hashStaticKey` if it was compiled before.
     pub fn find(self: *PipelineCache, key: u64) ?Pipeline {
         if (self.fastLookup(key)) |cached| return cached;
@@ -839,8 +862,13 @@ pub const PipelineCache = struct {
         return self.getOrCompileBundleFc(dev, bundle, &.none);
     }
 
-    /// `getOrCompileBundle` specialized with Metal function constants `fc`; each distinct
-    /// constant set hashes to its own cache entry (Ruling #1/#5).
+    /// Model-load entry point: `getOrCompileBundle` specialized with Metal function constants
+    /// `fc`; each distinct constant set hashes to its own cache entry.
+    ///
+    /// Callers MUST compile specialized pipelines at model load from the prebuilt `.metallib`
+    /// (`rt_jit == 0`), never on a request/dispatch path. Request paths must use
+    /// `requireBundleFc` (or `quickgroup_fusion.params.requireAndBindSpecialized`), which
+    /// cannot compile and fails closed with `Error.PipelineNotPrepared` on a miss.
     pub fn getOrCompileBundleFc(
         self: *PipelineCache,
         dev: Device,
@@ -851,7 +879,8 @@ pub const PipelineCache = struct {
         return self.getOrCompileStaticFc(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
     }
 
-    /// Background pre-warm variant of `getOrCompileBundleFc` (`#1477`).
+    /// Background model-load pre-warm variant of `getOrCompileBundleFc` (`#1477`).
+    /// Never call on a request/dispatch path; use `requireBundleFc` there instead.
     pub fn getOrCompileBundleFcBackground(
         self: *PipelineCache,
         dev: Device,

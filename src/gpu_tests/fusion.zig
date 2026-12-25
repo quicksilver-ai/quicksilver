@@ -1956,31 +1956,58 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
     const tt = qs.op_contract.mintTestTicket();
     const slot_x = fusionBufSlot(fc_root, "x_in");
     const slot_out = fusionBufSlot(fc_root, "out_buf");
-    const slot_p = fusionParamsSlot(fc_root);
 
-    // Pass runtime total_elems=128 to pso_64: because pso_64 specialized total_elems=64 via
-    // [[function_constant(0)]], elements 64..127 MUST remain untouched sentinel (proving hardware FC took effect).
+    // Host bind guard: if a token/element count (total_elems) is promoted to a function constant
+    // at load time (pso_64 -> 64), binding a request whose Params carries a different total_elems
+    // (128) MUST be refused with Error.FnConstParamMismatch instead of silently running on 64.
+    const p_64: g.SmokeMapScaledParams = .{ .total_elems = 64, .scale = scale };
     const p_128: g.SmokeMapScaledParams = .{ .total_elems = 128, .scale = scale };
     const p_96: g.SmokeMapScaledParams = .{ .total_elems = 96, .scale = scale };
+    const bundle_fc: qs.KernelBundle = .{
+        .fn_name_z = "qs_fus__smoke_map_scaled",
+        .msl_source = msl_src,
+        .math_mode = .fast,
+    };
+    const pso_b64 = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle_fc, &fc_64);
+    var fc_unprepared: qs.FnConstants = .{};
+    try kg_fusion.params.putFnConst(fc_root, "total_elems", &fc_unprepared, @as(u32, 32));
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try enc.bindPipeline(tt, pso_64);
+        // 1a. Mismatched M=128 against pso_64 (compiled for M=64) MUST fail closed.
+        try std.testing.expectError(
+            qs.Error.FnConstParamMismatch,
+            kg_fusion.params.bindSpecialized(fc_root, &enc, tt, pso_64, &p_128),
+        );
+        try std.testing.expectError(
+            qs.Error.FnConstParamMismatch,
+            kg_fusion.params.requireAndBindSpecialized(fc_root, ctx.dev, &ctx.pipelines, &enc, tt, bundle_fc, &fc_64, &p_128),
+        );
+        // 1b. Request-path requireAndBindSpecialized MUST refuse unprepared M=32 with zero compiles.
+        const rt_before_req = ctx.dev.runtimeCompileCount();
+        try std.testing.expectError(
+            qs.Error.PipelineNotPrepared,
+            kg_fusion.params.requireAndBindSpecialized(fc_root, ctx.dev, &ctx.pipelines, &enc, tt, bundle_fc, &fc_unprepared, &p_64),
+        );
+        try std.testing.expectEqual(rt_before_req, ctx.dev.runtimeCompileCount());
+
+        // 1c. Matching M=64 via requireAndBindSpecialized succeeds and writes only elements 0..63.
+        const bound_b64 = try kg_fusion.params.requireAndBindSpecialized(fc_root, ctx.dev, &ctx.pipelines, &enc, tt, bundle_fc, &fc_64, &p_64);
+        try std.testing.expectEqual(pso_b64.raw, bound_b64.raw);
         try enc.setTensorReadOnly(x_op.tensor, slot_x);
         try enc.setTensor(y_64_op.tensor, slot_out);
-        try enc.setValue(g.SmokeMapScaledParams, &p_128, slot_p);
         try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
 
-        try enc.bindPipeline(tt, pso_128);
+        // 1d. Matching M=128 via bindSpecialized succeeds.
+        try kg_fusion.params.bindSpecialized(fc_root, &enc, tt, pso_128, &p_128);
         try enc.setTensorReadOnly(x_op.tensor, slot_x);
         try enc.setTensor(y_128_op.tensor, slot_out);
-        try enc.setValue(g.SmokeMapScaledParams, &p_128, slot_p);
         try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
 
-        try enc.bindPipeline(tt, pso_none);
+        // 1e. Unspecialized fallback (pso_none) accepts any runtime M=96 via bindSpecialized.
+        try kg_fusion.params.bindSpecialized(fc_root, &enc, tt, pso_none, &p_96);
         try enc.setTensorReadOnly(x_op.tensor, slot_x);
         try enc.setTensor(y_none_op.tensor, slot_out);
-        try enc.setValue(g.SmokeMapScaledParams, &p_96, slot_p);
         try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 64, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();

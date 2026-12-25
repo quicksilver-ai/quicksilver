@@ -11900,15 +11900,28 @@ test "PipelineCache: getOrCompileBundleFc isolates distinct model constants and 
     try std.testing.expectEqual(qs.PipelineCache.hashKey(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe), qs.PipelineCache.hashKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &.none));
     try std.testing.expect(qs.PipelineCache.hashKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_a) != qs.PipelineCache.hashKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_b));
 
-    // 5. Red-first negative proof: omitting fc from the cache key (hashStaticKey) collides
-    //    Model A (K=2048) and Model B (K=4096) onto the same key, whereas hashStaticKeyFc separates them.
-    const buggy_key_a = qs.PipelineCache.hashStaticKey(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe);
-    const buggy_key_b = qs.PipelineCache.hashStaticKey(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe);
-    try std.testing.expectEqual(buggy_key_a, buggy_key_b);
-    const fixed_key_a = qs.PipelineCache.hashStaticKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_a);
-    const fixed_key_b = qs.PipelineCache.hashStaticKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_b);
-    try std.testing.expect(fixed_key_a != fixed_key_b);
-    try std.testing.expect(fixed_key_a != buggy_key_a);
+    // 5. Request-path requireBundleFc returns prepared pipelines without compiling, records the
+    //    compiled constants on Pipeline.fn_consts, and refuses unprepared K=8192 with
+    //    PipelineNotPrepared (zero backend compiles).
+    const fc_calls_before = Rec.fc_calls;
+    const plain_calls_before = Rec.plain_calls;
+    try std.testing.expectEqual(p_a.raw, (try cache.requireBundleFc(dev, bundle, &fc_a)).raw);
+    try std.testing.expectEqual(p_b.raw, (try cache.requireBundleFc(dev, bundle, &fc_b)).raw);
+    try std.testing.expectEqual(p_none.raw, (try cache.requireBundleFc(dev, bundle, &.none)).raw);
+    try std.testing.expectError(qs.Error.PipelineNotPrepared, cache.requireBundleFc(dev, bundle, &fc_missing));
+    try std.testing.expectEqual(fc_calls_before, Rec.fc_calls);
+    try std.testing.expectEqual(plain_calls_before, Rec.plain_calls);
+    try std.testing.expect(p_a.fn_consts != null and p_a.fn_consts.?.slice()[0].value == 2048);
+    try std.testing.expect(p_b.fn_consts != null and p_b.fn_consts.?.slice()[0].value == 4096);
+    try std.testing.expect(p_none.fn_consts == null);
+
+    const static_none = qs.PipelineCache.hashStaticKey(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe);
+    const static_fc_none = qs.PipelineCache.hashStaticKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &.none);
+    const static_fc_a = qs.PipelineCache.hashStaticKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_a);
+    const static_fc_b = qs.PipelineCache.hashStaticKeyFc(.metal, .msl, bundle.msl_source.?, bundle.fn_name_z, .mlx_safe, &fc_b);
+    try std.testing.expectEqual(static_none, static_fc_none);
+    try std.testing.expect(static_fc_a != static_fc_b);
+    try std.testing.expect(static_fc_a != static_none);
 
     // 6. Device.compileBundleFc forwards fc directly and returns distinct handles.
     const direct_a = try dev.compileBundleFc(bundle, &fc_a);
