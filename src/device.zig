@@ -362,6 +362,19 @@ pub const Pipeline = struct {
 /// - Dynamic / heap-allocated shader sources (`getOrCompile` / `getOrCompileLang`, e.g. `custom_kernel`)
 ///   hash full source bytes via `hashKey` so freed/reused heap buffers never alias, while still
 ///   benefiting from lock-free fast-table hits.
+const darwin_qos = if (builtin.os.tag == .macos) struct {
+    const Pthread = *opaque {};
+    const QOS_CLASS_USER_INITIATED: c_uint = 0x19;
+    extern "c" fn pthread_self() Pthread;
+    extern "c" fn qos_class_self() c_uint;
+    extern "c" fn pthread_override_qos_class_start_np(
+        thread: Pthread,
+        qos_class: c_uint,
+        relative_priority: c_int,
+    ) ?*anyopaque;
+    extern "c" fn pthread_override_qos_class_end_np(override: *anyopaque) c_int;
+} else struct {};
+
 pub const PipelineCache = struct {
     const FAST_SETS: usize = 512;
     const FAST_MASK: usize = FAST_SETS - 1;
@@ -370,6 +383,19 @@ pub const PipelineCache = struct {
         key: u64,
         pipe: Pipeline,
         verify_name_owned: ?[]u8 = null,
+    };
+
+    /// Single-flight coordinator for one in-progress backend compile of `key`.
+    /// Owned by `self.in_flight` while building, then destroyed by whichever thread
+    /// (builder if `waiters == 0`, otherwise the last waking waiter) sees `waiters == 0`
+    /// after `done == true` under `self.mu`.
+    const InFlight = struct {
+        cond: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+        owner_thread: if (builtin.os.tag == .macos) darwin_qos.Pthread else void,
+        is_background: bool,
+        done: bool = false,
+        waiters: usize = 0,
+        result: ?(Error!Pipeline) = null,
     };
 
     const FastSet = struct {
@@ -404,7 +430,10 @@ pub const PipelineCache = struct {
     allocator: std.mem.Allocator,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(u64, *CacheEntry) = .{},
+    in_flight: std.AutoHashMapUnmanaged(u64, *InFlight) = .{},
     fast_sets: [FAST_SETS]FastSet = @splat(.{}),
+    singleflight_waits: std.atomic.Value(u64) = .init(0),
+    bg_qos_boosts: std.atomic.Value(u64) = .init(0),
 
     pub fn init(allocator: std.mem.Allocator) PipelineCache {
         return .{ .allocator = allocator };
@@ -424,6 +453,7 @@ pub const PipelineCache = struct {
             self.allocator.destroy(entry);
         }
         self.map.deinit(self.allocator);
+        self.in_flight.deinit(self.allocator);
         _ = std.c.pthread_mutex_unlock(&self.mu);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
@@ -525,7 +555,7 @@ pub const PipelineCache = struct {
         math_mode: MathMode,
         fc: *const FnConstants,
     ) Error!Pipeline {
-        return self.getOrCompileByKeyMode(false, dev, key, lang, source, fn_name_z, math_mode, fc);
+        return self.getOrCompileByKeyMode(false, dev, key, lang, source, fn_name_z, math_mode, fc, null);
     }
 
     fn getOrCompileByKeyMode(
@@ -538,54 +568,154 @@ pub const PipelineCache = struct {
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
         fc: *const FnConstants,
+        compiled_new: ?*bool,
     ) Error!Pipeline {
+        if (compiled_new) |cn| cn.* = false;
         if (self.fastLookup(key)) |cached| return cached;
-        {
-            _ = std.c.pthread_mutex_lock(&self.mu);
-            defer _ = std.c.pthread_mutex_unlock(&self.mu);
-            if (self.map.get(key)) |entry| {
-                self.fastInsertLocked(key, entry);
-                return entry.pipe;
-            }
-        }
-        if (comptime !is_background) _ = g_fg_compiling.fetchAdd(1, .acq_rel);
-        defer if (comptime !is_background) {
-            _ = g_fg_compiling.fetchSub(1, .release);
-        };
-        var compiled = try dev.compileKernelFc(lang, source, fn_name_z, math_mode, fc);
+
         _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        if (self.map.get(key)) |existing| {
-            compiled.deinit();
-            self.fastInsertLocked(key, existing);
-            return existing.pipe;
+        if (self.map.get(key)) |entry| {
+            self.fastInsertLocked(key, entry);
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            return entry.pipe;
         }
-        const entry = self.allocator.create(CacheEntry) catch {
-            compiled.deinit();
+        if (self.in_flight.get(key)) |flight| {
+            // Single-flight join: wait on the active builder for this exact key without
+            // holding `self.mu` across compile, so distinct keys proceed unblocked.
+            flight.waiters += 1;
+            _ = self.singleflight_waits.fetchAdd(1, .monotonic);
+            const boost_bg = (comptime !is_background) and flight.is_background;
+            var qos_override: ?*anyopaque = null;
+            if (boost_bg) {
+                _ = g_fg_compiling.fetchAdd(1, .acq_rel);
+                if (comptime builtin.os.tag == .macos) {
+                    const self_qos = darwin_qos.qos_class_self();
+                    const target_qos = @max(self_qos, darwin_qos.QOS_CLASS_USER_INITIATED);
+                    qos_override = darwin_qos.pthread_override_qos_class_start_np(flight.owner_thread, target_qos, 0);
+                    if (qos_override != null) _ = self.bg_qos_boosts.fetchAdd(1, .monotonic);
+                }
+            }
+            while (!flight.done) {
+                _ = std.c.pthread_cond_wait(&flight.cond, &self.mu);
+            }
+            if (comptime builtin.os.tag == .macos) {
+                if (qos_override) |ov| _ = darwin_qos.pthread_override_qos_class_end_np(ov);
+            }
+            if (boost_bg) _ = g_fg_compiling.fetchSub(1, .release);
+            const res = flight.result.?;
+            flight.waiters -= 1;
+            const should_free = (flight.waiters == 0);
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            if (should_free) {
+                _ = std.c.pthread_cond_destroy(&flight.cond);
+                self.allocator.destroy(flight);
+            }
+            return res;
+        }
+
+        const flight = self.allocator.create(InFlight) catch {
+            _ = std.c.pthread_mutex_unlock(&self.mu);
             return Error.OutOfMemory;
         };
-        const owned_name: ?[]u8 = if (comptime qs_image_opts.verify_readonly_inputs)
-            self.allocator.dupe(u8, fn_name_z) catch {
+        flight.* = .{
+            .owner_thread = if (comptime builtin.os.tag == .macos) darwin_qos.pthread_self() else {},
+            .is_background = is_background,
+        };
+        self.in_flight.put(self.allocator, key, flight) catch {
+            _ = std.c.pthread_cond_destroy(&flight.cond);
+            self.allocator.destroy(flight);
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            return Error.OutOfMemory;
+        };
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        if (compiled_new) |cn| cn.* = true;
+        if (comptime !is_background) _ = g_fg_compiling.fetchAdd(1, .acq_rel);
+        const compile_res = dev.compileKernelFc(lang, source, fn_name_z, math_mode, fc);
+        if (comptime !is_background) _ = g_fg_compiling.fetchSub(1, .release);
+
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        const final_res: Error!Pipeline = blk: {
+            var compiled = compile_res catch |err| break :blk err;
+            const entry = self.allocator.create(CacheEntry) catch {
+                compiled.deinit();
+                break :blk Error.OutOfMemory;
+            };
+            const owned_name: ?[]u8 = if (comptime qs_image_opts.verify_readonly_inputs)
+                self.allocator.dupe(u8, fn_name_z) catch {
+                    self.allocator.destroy(entry);
+                    compiled.deinit();
+                    break :blk Error.OutOfMemory;
+                }
+            else
+                null;
+            if (owned_name) |nm| compiled.verify_name = nm;
+            entry.* = .{
+                .key = key,
+                .pipe = compiled,
+                .verify_name_owned = owned_name,
+            };
+            self.map.put(self.allocator, key, entry) catch {
+                if (owned_name) |nm| self.allocator.free(nm);
                 self.allocator.destroy(entry);
                 compiled.deinit();
-                return Error.OutOfMemory;
-            }
-        else
-            null;
-        if (owned_name) |nm| compiled.verify_name = nm;
-        entry.* = .{
-            .key = key,
-            .pipe = compiled,
-            .verify_name_owned = owned_name,
+                break :blk Error.OutOfMemory;
+            };
+            self.fastInsertLocked(key, entry);
+            break :blk compiled;
         };
-        self.map.put(self.allocator, key, entry) catch {
-            if (owned_name) |nm| self.allocator.free(nm);
-            self.allocator.destroy(entry);
-            compiled.deinit();
-            return Error.OutOfMemory;
-        };
-        self.fastInsertLocked(key, entry);
-        return compiled;
+        _ = self.in_flight.remove(key);
+        flight.result = final_res;
+        flight.done = true;
+        const should_free = (flight.waiters == 0);
+        if (!should_free) {
+            _ = std.c.pthread_cond_broadcast(&flight.cond);
+        }
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (should_free) {
+            _ = std.c.pthread_cond_destroy(&flight.cond);
+            self.allocator.destroy(flight);
+        }
+        return final_res;
+    }
+
+    /// Background pre-warm variant of `getOrCompileStaticFc` (`#1477`): never increments
+    /// `g_fg_compiling` and never holds `self.mu` across backend library open / PSO creation.
+    /// If a foreground caller arrives for the same in-flight key, it joins this build and
+    /// temporarily boosts the background thread's QoS class rather than compiling a duplicate.
+    pub fn getOrCompileStaticFcBackground(
+        self: *PipelineCache,
+        dev: Device,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
+    ) Error!Pipeline {
+        const key = hashStaticKeyFc(dev.vt.kind, lang, source, fn_name_z, math_mode, fc);
+        return self.getOrCompileByKeyMode(true, dev, key, lang, source, fn_name_z, math_mode, fc, null);
+    }
+
+    /// MSL convenience entry point that also reports whether this call executed a backend
+    /// compile (`compiled_new.* == true`) vs hit the cache or joined an in-flight build.
+    pub fn getOrCompileTracked(
+        self: *PipelineCache,
+        dev: Device,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        compiled_new: *bool,
+    ) Error!Pipeline {
+        const key = hashKey(dev.vt.kind, .msl, source, fn_name_z, math_mode);
+        return self.getOrCompileByKeyMode(false, dev, key, .msl, source, fn_name_z, math_mode, &.none, compiled_new);
+    }
+
+    pub fn singleFlightWaitCount(self: *const PipelineCache) u64 {
+        return self.singleflight_waits.load(.monotonic);
+    }
+
+    pub fn backgroundQosBoostCount(self: *const PipelineCache) u64 {
+        return self.bg_qos_boosts.load(.monotonic);
     }
 
     pub fn getOrCompileLang(
@@ -626,21 +756,6 @@ pub const PipelineCache = struct {
     ) Error!Pipeline {
         const key = hashStaticKeyFc(dev.vt.kind, lang, source, fn_name_z, math_mode, fc);
         return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode, fc);
-    }
-
-    /// Background pre-warm variant of `getOrCompileStaticFc` (`#1477`): never increments
-    /// `g_fg_compiling` and never holds `self.mu` across backend library open / PSO creation.
-    pub fn getOrCompileStaticFcBackground(
-        self: *PipelineCache,
-        dev: Device,
-        lang: KernelLanguage,
-        source: []const u8,
-        fn_name_z: [:0]const u8,
-        math_mode: MathMode,
-        fc: *const FnConstants,
-    ) Error!Pipeline {
-        const key = hashStaticKeyFc(dev.vt.kind, lang, source, fn_name_z, math_mode, fc);
-        return self.getOrCompileByKeyMode(true, dev, key, lang, source, fn_name_z, math_mode, fc);
     }
 
     /// What identifies a pipeline of an immutable static source (see `getOrCompileStatic`).

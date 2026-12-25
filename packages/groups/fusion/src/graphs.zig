@@ -10,6 +10,7 @@ const std = @import("std");
 const c = @import("contract.zig");
 const tree = @import("tree.zig");
 const params = @import("params.zig");
+const gen_table = @import("gen_table.zig");
 const wave2_graphs_mod = @import("wave2_graphs.zig");
 const wave2b_graphs_mod = @import("wave2b_graphs.zig");
 pub const mlx = @import("mlx_graphs.zig");
@@ -687,6 +688,11 @@ const GEMV_CORE_CONTRACT: c.NodeContract = .{
 // ── Phase 1 Canonical Graphs ─────────────────────────────────────────────────
 
 /// 5-node decode chain: GEMV(down_proj, .weight = DequantF32 <- FwhtBlock <- Hint8Loader, .store = ResidualAdd).
+pub const meta_down_proj_hint8_residual: gen_table.GraphMeta = .{
+    .aot_backends = &.{ .metal, .cuda, .hip, .rdna4_hsa },
+    .emit_device = false,
+    .group = .smoke,
+};
 pub const graph_down_proj_hint8_residual: tree.Graph = .{
     .single = .{
         .gemv = .{
@@ -714,6 +720,11 @@ pub const graph_down_proj_hint8_residual: tree.Graph = .{
 
 /// Standalone quickformats decode = MapCore{ .in = LoaderTree, .store = StoreBf16 }.
 /// MapCore passes `f32` from `.in` loader to `.store` epilogue (`store_bf16` rounds to `bf16`).
+pub const meta_map_hint8_to_bf16: gen_table.GraphMeta = .{
+    .aot_backends = &.{ .metal, .cuda },
+    .emit_device = false,
+    .group = .smoke,
+};
 pub const graph_map_hint8_to_bf16: tree.Graph = .{
     .single = .{
         .map = .{
@@ -769,6 +780,11 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
 };
 
 /// Phase 1 fusion (1): `Linear(.act = RmsScalePrologue, .weight = Bf16Loader, .store = StoreBf16Elem)`.
+pub const meta_linear_rms_scale: gen_table.GraphMeta = .{
+    .aot_backends = &.{ .metal, .cuda },
+    .emit_device = false,
+    .group = .smoke,
+};
 pub const graph_linear_rms_scale: tree.Graph = .{
     .single = .{
         .gemv = .{
@@ -795,6 +811,11 @@ pub const graph_linear_rms_scale: tree.Graph = .{
 };
 
 /// Phase 1 fusion (2): `Linear(down, .store = ResidualAdd)`.
+pub const meta_linear_down_residual: gen_table.GraphMeta = .{
+    .aot_backends = &.{ .metal, .rdna4_hsa },
+    .emit_device = false,
+    .group = .smoke,
+};
 pub const graph_linear_down_residual: tree.Graph = .{
     .single = .{
         .gemv = .{
@@ -821,6 +842,11 @@ pub const graph_linear_down_residual: tree.Graph = .{
 };
 
 /// Phase 1 fusion (3): `RoPE(.epilogue = AppendKV)`.
+pub const meta_rope_append_kv: gen_table.GraphMeta = .{
+    .aot_backends = &.{ .metal, .hip },
+    .emit_device = false,
+    .group = .smoke,
+};
 pub const graph_rope_append_kv: tree.Graph = .{
     .single = .{
         .rope = .{
@@ -872,6 +898,7 @@ pub const graph_rope_append_kv: tree.Graph = .{
 
 /// Portable device smoke graph 1 (empty-hook zero-overhead proof):
 /// `MapCore(.in = Bf16ElemLoader, .store = StoreBf16Elem)` with all prologue/epilogue chains null.
+pub const meta_smoke_map_identity: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_smoke_map_identity: tree.Graph = .{
     .single = .{
         .map = .{
@@ -937,6 +964,7 @@ pub const graph_smoke_map_identity: tree.Graph = .{
 
 /// Portable device smoke graph 2 (chained prologue hook + `scalar_f32` param):
 /// `MapCore(.in = ScaleF32Hook <- Bf16ElemLoader, .store = StoreBf16Elem)`.
+pub const meta_smoke_map_scaled: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_smoke_map_scaled: tree.Graph = .{
     .single = .{
         .map = .{
@@ -975,6 +1003,7 @@ pub const SMOKE_TYPED_SMEM_DECLS = [_]c.SmemArrayDecl{
     .{ .name = "s_au32", .elem_type = .atomic_u32, .count = 32 },
 };
 
+pub const meta_smoke_map_typed_smem_tidx: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_smoke_map_typed_smem_tidx: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initTypedSmem(
@@ -1035,6 +1064,7 @@ pub const graph_smoke_map_typed_smem_tidx: tree.Graph = .{
 
 /// Portable device smoke graph 3 (empty optional slot zero-overhead proof):
 /// `RopeCore(.epilogue = null)` exercises the empty-slot identity evaluator (`eval_epilogue`).
+pub const meta_smoke_rope_empty: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_smoke_rope_empty: tree.Graph = .{
     .single = .{
         .rope = .{
@@ -1304,6 +1334,9 @@ pub const AotMatrixEntry = struct {
     /// First-class kernel group tag; `contract.pipelineMathMode(math_order, group)` is the single
     /// owner of the compile `MathMode` (zero copied mode fields across matrix entries).
     group: c.KernelGroup,
+    /// Optional explicit multi-mode AOT list for `mlx_*`-reachable native graphs; `null` uses
+    /// `contract.pipelineMathMode(math_order, group)`.
+    modes: ?[]const c.MathMode,
 };
 
 /// Explicit multi-mode AOT entry for `mlx_*`-reachable native graphs that precompile in more
@@ -2706,286 +2739,25 @@ pub const graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048 = makePr3bMapGraph(
 
 /// Graphs with complete portable device core + hook `.qkh.hpp` implementations emitted by
 /// `qs-fusion-gen --device-msl` into the build-time generated `qs_fusion_generated` module.
-pub const DEVICE_SMOKE_GRAPHS_HEAD = [_]AotMatrixEntry{
-    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-};
+/// Auto-collected from every `pub const graph_*: tree.Graph` in this module plus `wave2`, `wave2b`,
+/// and `mlx_compiled.MATRIX` (single source of truth; no hand-kept lists).
+const GROUP_DEFAULTS: gen_table.GroupDefaults = .{ .group = .qwen4 };
 
-pub const DEVICE_SMOKE_GRAPHS_TAIL = [_]AotMatrixEntry{
-    .{ .graph = graph_drf04_swiglu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_epi01_attn_gate_mul_rot, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_att04_row_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf05_qkv_norm_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf06_kv_norm_rope_split, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf06_kv_norm_rope_unified, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf06_kv_norm_rope_ring, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_att02_idx_q_norm_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf07_ring_copy_sync, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf07_pool_import, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf07_ring_export, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf06_ring_write_inplace, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe19_unpack_hint4l_g16_v4_3, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_head04_hint8_to_q2_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_head04_hint8_to_q4_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp05_bf16_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp05_bf16_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp05_f32_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp05_f32_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp06_w1_d0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp06_w8_d1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp07_bf16_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp07_bf16_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp07_f32_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_rotate_k1024, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_rotate_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_rotate_k4096, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_oproj_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_oproj_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_oproj_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_oproj_rf_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_oproj_rf_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_mtp_fc_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_mtp_fc_m2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe15_h4l_s1_n1024_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe15_h4l_s2_n2048_k512_r2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe02_router_topk_e256_k8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x2_row_prepass_rmsnorm, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x8_route_histogram, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x9_fixed_point_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x11_tree_window_mask, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x12_causal_conv_stencil, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x13_dual_stream_loader, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x14_row_argmax, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x15_bounded_topk, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    // Wave 2A shared Qwen4 + DS41 composable KGDAG model ops (27 graphs: MapCore, StridedLayoutCore, RowNormQuantCore)
-    .{ .graph = wave2.graph_wave2_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc_inj_act_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_swiglu_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_clamped_swiglu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_shared_expert_gate_add_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_broadcast_row_scale_f32, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_broadcast_row_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_gdn_gates_compact, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_gdn_hf_gates, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_transpose_bshd_to_bhsd, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_transpose_bhsd_to_bshd, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_attn_gate_mul_bhsd_to_bshd, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_extract_stream0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_write_stream0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc4_expand_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_copy_tap_rows_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_df2_kv_ring_write_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_kv_gather_contiguous_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_write_cache_rows_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc_write_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_head_rmsnorm_bhsd, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_h256_rotate_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_quant_act_fg32, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_quant_act_b256f, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc4_collapse_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc_group_norm_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc_dynamic_mix_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    // Wave 2B shared Qwen4 + DS41 composable KGDAG model ops (23 graphs -> 50 graphs covering 52/52 legacy helpers + deterministic zero-atomic MoE gather-reduce)
-    .{ .graph = wave2b.graph_wave2_ds41_split_kv, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_pack_q_mla, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_pack_kv_mla, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_unpack_o_mla, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_attn_gate_mul_h256_rot_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_qsa_split_idx_qk, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_qsa_split_q_gate_norm, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_gdn_hf_split_qk_norm_v, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ple_hf_gate_norm, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_split_q_yarn_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_yarn_rope_1h, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_q4_moe_topk_csr_pack, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_moe_router_csr, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_weighted_scatter_add, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_grouped_woa, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_moe_weighted_gather_reduce, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_gdn_causal_conv1d_silu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_qsa_mean_pool, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_compress2x_mean, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_compress2x_kv, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_q4_masked_sdpa_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_chunked_mla_attn, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_engram_hint4xl_lookup_gate, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-} ++ mlx_compiled.MATRIX ++ mlx.MATRIX;
+pub const DEVICE_SMOKE_GRAPHS =
+    gen_table.collectDeviceGraphs(@This(), GROUP_DEFAULTS) ++
+    gen_table.collectDeviceGraphs(wave2, GROUP_DEFAULTS) ++
+    gen_table.collectDeviceGraphs(wave2b, GROUP_DEFAULTS) ++
+    mlx_compiled.MATRIX ++
+    mlx.MATRIX;
 
-pub const DEVICE_SMOKE_GRAPHS = DEVICE_SMOKE_GRAPHS_HEAD ++ DEVICE_SMOKE_GRAPHS_TAIL;
-
-/// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
-/// OpContract unfused output dtypes and verdict-ledger parity evidence).
-/// `qs-fusion-gen --all` consumes this table alongside each owner package's matrix.
-pub const PHASE1_AOT_MATRIX_HEAD = [_]AotMatrixEntry{
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .hip, .group = .smoke },
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .rdna4_hsa, .group = .smoke },
-    .{ .graph = graph_map_hint8_to_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_map_hint8_to_bf16, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_linear_rms_scale, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_linear_rms_scale, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_linear_down_residual, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_linear_down_residual, .math_order = .fast_lossless, .backend = .rdna4_hsa, .group = .smoke },
-    .{ .graph = graph_rope_append_kv, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_rope_append_kv, .math_order = .fast_lossless, .backend = .hip, .group = .smoke },
-    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-};
-
-pub const PHASE1_AOT_MATRIX_TAIL = [_]AotMatrixEntry{
-    .{ .graph = graph_drf04_swiglu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_epi01_attn_gate_mul_rot, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_att04_row_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf05_qkv_norm_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf06_kv_norm_rope_split, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf06_kv_norm_rope_unified, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf06_kv_norm_rope_ring, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_att02_idx_q_norm_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf07_ring_copy_sync, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf07_pool_import, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf07_ring_export, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_drf06_ring_write_inplace, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe19_unpack_hint4l_g16_v4_3, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_head04_hint8_to_q2_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_head04_hint8_to_q4_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp05_bf16_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp05_bf16_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp05_f32_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp05_f32_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp06_w1_d0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp06_w8_d1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp07_bf16_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp07_bf16_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_smp07_f32_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_rotate_k1024, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_rotate_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_rotate_k4096, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_oproj_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_oproj_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_oproj_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_oproj_rf_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_oproj_rf_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_mtp_fc_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_mtp_fc_m2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe15_h4l_s1_n1024_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe15_h4l_s2_n2048_k512_r2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe02_router_topk_e256_k8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    // Class-B Fusion Extensions X1-X5 — portable across Metal, CUDA, HIP, RDNA4
-    .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_x2_row_prepass_rmsnorm, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x2_row_prepass_rmsnorm, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    // Class-B Fusion Extensions X8, X9, X11-X16 — Metal-only until non-Metal execution exists
-    .{ .graph = graph_x8_route_histogram, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x9_fixed_point_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x11_tree_window_mask, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x12_causal_conv_stencil, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x13_dual_stream_loader, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x14_row_argmax, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x15_bounded_topk, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-
-    // Wave 2A shared Qwen4 + DS41 composable KGDAG model ops (27 Metal-only graphs until CUDA/HIP math-library bring-up)
-    .{ .graph = wave2.graph_wave2_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc_inj_act_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_swiglu_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_clamped_swiglu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_shared_expert_gate_add_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_broadcast_row_scale_f32, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_broadcast_row_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_gdn_gates_compact, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_gdn_hf_gates, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_transpose_bshd_to_bhsd, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_transpose_bhsd_to_bshd, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_attn_gate_mul_bhsd_to_bshd, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_extract_stream0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_write_stream0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc4_expand_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_copy_tap_rows_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_df2_kv_ring_write_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_kv_gather_contiguous_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_write_cache_rows_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc_write_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_head_rmsnorm_bhsd, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_h256_rotate_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_quant_act_fg32, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_quant_act_b256f, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc4_collapse_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc_group_norm_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2.graph_wave2_hc_dynamic_mix_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-
-    // Wave 2B shared Qwen4 + DS41 composable KGDAG model ops (23 Metal-only graphs until CUDA/HIP math-library bring-up)
-    .{ .graph = wave2b.graph_wave2_ds41_split_kv, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_pack_q_mla, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_pack_kv_mla, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_unpack_o_mla, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_attn_gate_mul_h256_rot_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_qsa_split_idx_qk, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_qsa_split_q_gate_norm, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_gdn_hf_split_qk_norm_v, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ple_hf_gate_norm, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_split_q_yarn_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_yarn_rope_1h, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_q4_moe_topk_csr_pack, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_moe_router_csr, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_weighted_scatter_add, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_grouped_woa, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_moe_weighted_gather_reduce, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_gdn_causal_conv1d_silu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_qsa_mean_pool, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_compress2x_mean, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_compress2x_kv, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_q4_masked_sdpa_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_chunked_mla_attn, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = wave2b.graph_wave2_ds41_engram_hint4xl_lookup_gate, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-} ++ mlx_compiled.MATRIX ++ mlx.MATRIX;
-
-pub const PHASE1_AOT_MATRIX = PHASE1_AOT_MATRIX_HEAD ++ PHASE1_AOT_MATRIX_TAIL;
+/// Single-source Phase 1 AOT build matrix, auto-collected from every `pub const graph_*: tree.Graph`
+/// declaration with per-graph backend/group/mode metadata standing beside each graph.
+pub const PHASE1_AOT_MATRIX =
+    gen_table.collectAotMatrix(@This(), GROUP_DEFAULTS) ++
+    gen_table.collectAotMatrix(wave2, GROUP_DEFAULTS) ++
+    gen_table.collectAotMatrix(wave2b, GROUP_DEFAULTS) ++
+    mlx_compiled.MATRIX ++
+    mlx.MATRIX;
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
     return switch (graph) {
@@ -3346,6 +3118,7 @@ pub const node_x1_fwht_scale: tree.KernelNode = tree.KernelNode.init(
 );
 
 /// X1: Single-owner SplitMix64 sign + orthonormal H256 FWHT + in-block absmax (`out_scales`) + RNE int8 store.
+pub const meta_x1_fwht256_quant_i8: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x1_fwht256_quant_i8: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -3517,6 +3290,7 @@ pub const node_x2_rms_inv_prepass: tree.KernelNode = tree.KernelNode.init(
 );
 
 /// X2: O(row_len) 256-thread (8x32) warp-tree RMSNorm row prepass + weight scale + BF16 store.
+pub const meta_x2_row_prepass_rmsnorm: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x2_row_prepass_rmsnorm: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -3638,6 +3412,7 @@ const SMOKE_MAP_SLOT_CONTRACTS: tree.MapSlotContracts = .{
 };
 
 /// X3 part 1: Multi-output TeeStore writing `out_primary` and `out_secondary` in 1 launch.
+pub const meta_x3_tee_store: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x3_tee_store: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(
@@ -3657,6 +3432,7 @@ pub const graph_x3_tee_store: tree.Graph = .{
 
 /// X3 part 2: Horizontal sibling fusion — TG 0 runs scaled map (`out_buf`), TG 1 runs
 /// dual-output TeeStore (`out_primary` + `out_secondary`), sharing read-only `x_in` in 1 launch.
+pub const meta_x3_horizontal_sibling: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x3_horizontal_sibling: tree.Graph = .{
     .horizontal = .{
         .id = "x3_horizontal_sibling",
@@ -3780,6 +3556,7 @@ pub const node_x4_indexed_scatter: tree.KernelNode = tree.KernelNode.init(
 );
 
 /// X4: Bounds-checked indirect index-list gather loader + index-list scatter epilogue.
+pub const meta_x4_indexed_gather_scatter: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x4_indexed_gather_scatter: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(
@@ -3895,6 +3672,7 @@ pub const node_x5_grouped_combine: tree.KernelNode = tree.KernelNode.init(
 );
 
 /// X5: Grouped-output FMA weighted reduction (bit-exact with production `qs_llm_combine_bf16`).
+pub const meta_x5_grouped_combine: gen_table.GraphMeta = .{ .aot_backends = &.{ .metal, .cuda }, .group = .smoke };
 pub const graph_x5_grouped_combine: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -4062,6 +3840,7 @@ pub const node_x8_route_histogram_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x8_route_histogram: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x8_route_histogram: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -4130,6 +3909,7 @@ pub const node_x9_fixed_point_scatter: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x9_fixed_point_scatter: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x9_fixed_point_scatter: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(
@@ -4197,6 +3977,7 @@ pub const node_x11_tree_window_mask: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x11_tree_window_mask: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x11_tree_window_mask: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -4245,6 +4026,7 @@ pub const node_x12_causal_conv_stencil: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x12_causal_conv_stencil: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x12_causal_conv_stencil: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(
@@ -4293,6 +4075,7 @@ pub const node_x13_dual_stream_loader: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x13_dual_stream_loader: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x13_dual_stream_loader: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(
@@ -4380,6 +4163,7 @@ pub const node_x14_row_argmax: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x14_row_argmax: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x14_row_argmax: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -4430,6 +4214,7 @@ pub const node_x15_bounded_topk: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x15_bounded_topk: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x15_bounded_topk: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -4480,6 +4265,7 @@ pub const node_x16_int8_dequant: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const meta_x16_int8_per_channel: gen_table.GraphMeta = .{ .group = .smoke };
 pub const graph_x16_int8_per_channel: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.init(

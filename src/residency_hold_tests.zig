@@ -7473,6 +7473,43 @@ test "residency #1317 D6: noteBindLocked counts runtime-1 array at matching epoc
     try std.testing.expectEqual(@as(u64, 16), elems2_dup);
 }
 
+test "residency #1667: the commit rule counts an array's data_size, as stock's set_input_array does (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const m = qs.mlx;
+    const sa = m.slice_a_test;
+    const rt = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    sa.runtimeSetMlxFlushRuleForTest(rt);
+    const s = m.mlx_default_gpu_stream_new();
+    const vals: [32]f32 = @splat(1.0);
+
+    // A KV cache of 4 heads with room for 8 rows, 5 in use: rows 0..5 of each head reach from element 0 to 3 * 8 + 4.
+    const kv = m.mlx_array_new_data(&vals, &[_]c_int{ 4, 8 }, 2, .float32);
+    defer _ = m.mlx_array_free(kv);
+    var used = m.mlx_array_new();
+    defer _ = m.mlx_array_free(used);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&used, kv, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 4, 5 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try std.testing.expectEqual(@as(usize, 20), m.mlx_array_size(used));
+
+    // One element broadcast to 64.
+    const one = m.mlx_array_new_data(&vals, &[_]c_int{1}, 1, .float32);
+    defer _ = m.mlx_array_free(one);
+    var wide = m.mlx_array_new();
+    defer _ = m.mlx_array_free(wide);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&wide, one, &[_]c_int{ 4, 16 }, 2, s));
+    try std.testing.expectEqual(@as(usize, 64), m.mlx_array_size(wide));
+
+    _ = try sa.runtimeOpenStream0Unflushed(rt);
+    try std.testing.expectEqual(@as(u64, 29), try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt, used));
+    // The whole cache is the same buffer: the first array bound counts for it.
+    try std.testing.expectEqual(@as(u64, 29), try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt, kv));
+    try std.testing.expectEqual(@as(u64, 30), try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt, wide));
+}
+
 test "residency #1317 D7: waitForEpoch on saved runtime-1 tokens returns at once on runtime 2 (time-limited)" {
     FakeBackend.reset();
     qs.mlx.shutdown();
