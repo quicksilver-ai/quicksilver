@@ -1417,3 +1417,79 @@ test "quicktok (#1616): rejects deeply nested JSON before std.json.Stringify" {
         try std.testing.expectError(error.InvalidArg, tpl.renderAlloc(gpa, raw_norm, 0));
     }
 }
+
+test "quicktok (#1626): empty added_tokens content fails closed at load" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const with_empty_special =
+        \\{
+        \\  "version": "1.0",
+        \\  "added_tokens": [
+        \\    {"id": 4, "content": "", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        \\    {"id": 5, "content": "<|end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        \\  ],
+        \\  "normalizer": null,
+        \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        \\  "post_processor": null,
+        \\  "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {"a": 0, "<": 1, "|": 2, "e": 3, "n": 6, "d": 7, ">": 8, "<|end|>": 5},
+        \\    "merges": []
+        \\  }
+        \\}
+    ;
+    try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openJsonBytes(io, gpa, with_empty_special));
+    const diag1 = try qt.lastErrorAlloc(gpa);
+    defer gpa.free(diag1);
+    try std.testing.expect(std.mem.indexOf(u8, diag1, "empty") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag1, "content") != null);
+
+    const with_empty_non_special =
+        \\{
+        \\  "version": "1.0",
+        \\  "added_tokens": [
+        \\    {"id": 4, "content": "", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+        \\    {"id": 5, "content": "<|end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        \\  ],
+        \\  "normalizer": null,
+        \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        \\  "post_processor": null,
+        \\  "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {"a": 0, "<": 1, "|": 2, "e": 3, "n": 6, "d": 7, ">": 8, "<|end|>": 5},
+        \\    "merges": []
+        \\  }
+        \\}
+    ;
+    try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openJsonBytes(io, gpa, with_empty_non_special));
+
+    // Control: removing the empty entry loads cleanly and encodes `<|end|>` as token 5.
+    const valid_json =
+        \\{
+        \\  "version": "1.0",
+        \\  "added_tokens": [
+        \\    {"id": 5, "content": "<|end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        \\  ],
+        \\  "normalizer": null,
+        \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        \\  "post_processor": null,
+        \\  "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {"a": 0, "<": 1, "|": 2, "e": 3, "n": 6, "d": 7, ">": 8, "<|end|>": 5},
+        \\    "merges": []
+        \\  }
+        \\}
+    ;
+    var tok = try qt.Tokenizer.openJsonBytes(io, gpa, valid_json);
+    defer tok.deinit();
+    const ids = try tok.encodeAlloc(gpa, "<|end|>", .{
+        .add_special_tokens = false,
+        .encode_special_tokens = false,
+    });
+    defer gpa.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{5}, ids);
+}
