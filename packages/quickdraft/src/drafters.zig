@@ -184,7 +184,6 @@ pub fn expandBestFirstTree(
     }
 
     out_tree.resetWithProb(anchor_token, 1.0);
-    out_tree.nodes[0].log_prob = 1.0;
 
     if (depth_cap == 0 or top_k == 0 or budget.max_nodes == 1 or budget.max_children == 0) {
         return;
@@ -274,7 +273,7 @@ pub fn expandBestFirstTree(
             if (best_sc < min_gain) break;
         }
 
-        const idx = out_tree.addChildWithScore(best_u, best_tok, best_raw_p, @floatCast(best_sc)) catch unreachable;
+        const idx = out_tree.addChildWithReachProb(best_u, best_tok, best_raw_p, @floatCast(best_sc)) catch unreachable;
         cand_slot[idx] = best_j;
         scores[idx] = best_sc;
         child_cnt[idx] = 0;
@@ -366,7 +365,7 @@ pub const DFlash2Controller = struct {
     fn commitExtHook(
         ctx: *anyopaque,
         slot: *PoolSlot,
-        vr: *const verify_mod.VerifyResult,
+        _: *const verify_mod.VerifyResult,
         n_commit: u32,
         op: *SlotKvOp,
     ) void {
@@ -389,7 +388,6 @@ pub const DFlash2Controller = struct {
         ext.last_anchor_token = slot.anchor_token;
         ext.total_accepted_drafts += op.accepted_drafts;
         ext.total_rounds += 1;
-        _ = vr;
     }
 
     /// Construct the DFlash2 diffusion input block `[anchor_token, mask, mask, ...]`
@@ -799,254 +797,7 @@ pub const MtpController = struct {
     }
 };
 
-// ── 3. N-gram / Suffix Prompt-Lookup Drafter (Rolling Hash Table, O(1)) ──────
-
-pub const NgramMatch = struct {
-    /// Number of continuation draft tokens copied into caller buffer.
-    len: usize = 0,
-    /// Suffix n-gram order (`min_order .. max_order`) that matched.
-    matched_order: u8 = 0,
-    /// History start index of the matched n-gram (latest matching occurrence wins).
-    match_pos: usize = 0,
-};
-
-const NgramBucket = struct {
-    occupied: bool = false,
-    order: u8 = 0,
-    hash: u64 = 0,
-    start_pos: u32 = 0,
-    prev_pos: u32 = 0,
-    has_prev: bool = false,
-};
-
-/// Zero-model Prompt-Lookup / Suffix N-gram Drafter with O(1) rolling-hash lookup
-/// and deterministic latest-match tie-breaking.
-pub const NgramDrafter = struct {
-    const MAX_PROBE: usize = 16;
-
-    allocator: std.mem.Allocator,
-    min_order: u8,
-    max_order: u8,
-    table_mask: usize,
-    buckets: []NgramBucket,
-    history: std.ArrayListUnmanaged(i32) = .empty,
-
-    pub fn init(
-        allocator: std.mem.Allocator,
-        min_order: u8,
-        max_order: u8,
-        table_pow2: u8,
-    ) DrafterError!NgramDrafter {
-        if (min_order == 0 or max_order < min_order or max_order > 16) return DrafterError.InvalidConfig;
-        if (table_pow2 < 6 or table_pow2 > 20) return DrafterError.InvalidConfig;
-        const table_size: usize = @as(usize, 1) << @intCast(table_pow2);
-        const buckets = allocator.alloc(NgramBucket, table_size) catch return DrafterError.OutOfMemory;
-        @memset(buckets, .{});
-        return .{
-            .allocator = allocator,
-            .min_order = min_order,
-            .max_order = max_order,
-            .table_mask = table_size - 1,
-            .buckets = buckets,
-        };
-    }
-
-    pub fn deinit(self: *NgramDrafter) void {
-        self.allocator.free(self.buckets);
-        self.history.deinit(self.allocator);
-    }
-
-    pub fn reset(self: *NgramDrafter) void {
-        @memset(self.buckets, .{});
-        self.history.clearRetainingCapacity();
-    }
-
-    pub fn historyLen(self: *const NgramDrafter) usize {
-        return self.history.items.len;
-    }
-
-    /// Deterministic FNV-1a + Murmur3 finalizer over an n-gram slice + order tag.
-    pub fn hashSlice(tokens: []const i32, order: u8) u64 {
-        var h: u64 = 14695981039346656037 ^ (@as(u64, order) *% 0x9E3779B97F4A7C15);
-        for (tokens) |tok| {
-            const u: u64 = @as(u32, @bitCast(tok));
-            h ^= u;
-            h *%= 1099511628211;
-        }
-        h ^= h >> 33;
-        h *%= 0xFF51AFD7ED558CCD;
-        h ^= h >> 33;
-        h *%= 0xC4CEB9FE1A85EC53;
-        return h ^ (h >> 33);
-    }
-
-    fn insertNgramAt(self: *NgramDrafter, start_pos: usize, order: u8) void {
-        const ord: usize = order;
-        const key = self.history.items[start_pos .. start_pos + ord];
-        const h = hashSlice(key, order);
-        const base = @as(usize, @truncate(h)) & self.table_mask;
-
-        var empty_slot: ?usize = null;
-        var oldest_slot: usize = base;
-        var oldest_pos: u32 = std.math.maxInt(u32);
-
-        var probe: usize = 0;
-        while (probe < MAX_PROBE) : (probe += 1) {
-            const idx = (base + probe) & self.table_mask;
-            const b = &self.buckets[idx];
-            if (!b.occupied) {
-                if (empty_slot == null) empty_slot = idx;
-                break;
-            }
-            if (b.order == order and b.hash == h) {
-                const existing = self.history.items[b.start_pos .. b.start_pos + ord];
-                if (std.mem.eql(i32, existing, key)) {
-                    if (b.start_pos != @as(u32, @intCast(start_pos))) {
-                        b.prev_pos = b.start_pos;
-                        b.has_prev = true;
-                        b.start_pos = @intCast(start_pos);
-                    }
-                    return;
-                }
-            }
-            if (b.start_pos < oldest_pos) {
-                oldest_pos = b.start_pos;
-                oldest_slot = idx;
-            }
-        }
-
-        const dst = empty_slot orelse oldest_slot;
-        self.buckets[dst] = .{
-            .occupied = true,
-            .order = order,
-            .hash = h,
-            .start_pos = @intCast(start_pos),
-            .prev_pos = 0,
-            .has_prev = false,
-        };
-    }
-
-    /// Incrementally append `tokens` to history and index all newly completed n-grams in O(len * orders).
-    pub fn ingestTokens(self: *NgramDrafter, tokens: []const i32) DrafterError!void {
-        if (tokens.len == 0) return;
-        const old_len = self.history.items.len;
-        self.history.appendSlice(self.allocator, tokens) catch return DrafterError.OutOfMemory;
-        const new_len = self.history.items.len;
-
-        var order: u8 = self.min_order;
-        while (order <= self.max_order) : (order += 1) {
-            const ord: usize = order;
-            if (new_len < ord) continue;
-            const first_end = @max(old_len + 1, ord);
-            var end_pos: usize = first_end;
-            while (end_pos <= new_len) : (end_pos += 1) {
-                self.insertNgramAt(end_pos - ord, order);
-            }
-        }
-    }
-
-    /// O(1) suffix lookup from `max_order` down to `min_order` (longest suffix wins, latest match breaks ties).
-    pub fn lookup(
-        self: *const NgramDrafter,
-        tail: []const i32,
-        max_draft: usize,
-        out_draft: []i32,
-    ) NgramMatch {
-        if (max_draft == 0 or out_draft.len == 0 or tail.len < self.min_order) return .{};
-        const hist = self.history.items;
-        if (hist.len <= self.min_order) return .{};
-
-        const cap_draft = @min(max_draft, out_draft.len);
-        const start_order: u8 = @intCast(@min(@as(usize, self.max_order), tail.len));
-
-        var order: u8 = start_order;
-        while (order >= self.min_order) : (order -= 1) {
-            const ord: usize = order;
-            const key = tail[tail.len - ord ..];
-            const h = hashSlice(key, order);
-            const base = @as(usize, @truncate(h)) & self.table_mask;
-
-            var probe: usize = 0;
-            while (probe < MAX_PROBE) : (probe += 1) {
-                const idx = (base + probe) & self.table_mask;
-                const b = self.buckets[idx];
-                if (!b.occupied) break;
-                if (b.order != order or b.hash != h) continue;
-
-                const site_opt: ?usize = blk: {
-                    const sp: usize = b.start_pos;
-                    if (sp + ord < hist.len and std.mem.eql(i32, hist[sp .. sp + ord], key)) {
-                        break :blk sp;
-                    }
-                    if (b.has_prev) {
-                        const pp: usize = b.prev_pos;
-                        if (pp + ord < hist.len and std.mem.eql(i32, hist[pp .. pp + ord], key)) {
-                            break :blk pp;
-                        }
-                    }
-                    break :blk null;
-                };
-
-                if (site_opt) |site| {
-                    const draft_start = site + ord;
-                    const avail = hist.len - draft_start;
-                    const take = @min(cap_draft, avail);
-                    if (take > 0) {
-                        @memcpy(out_draft[0..take], hist[draft_start .. draft_start + take]);
-                        return .{
-                            .len = take,
-                            .matched_order = order,
-                            .match_pos = site,
-                        };
-                    }
-                }
-            }
-
-            if (order == self.min_order) break;
-        }
-        return .{};
-    }
-
-    /// Build a linear `TreeDraft` rooted at `anchor_token` from an O(1) suffix lookup.
-    pub fn draftTree(
-        self: *const NgramDrafter,
-        anchor_token: i32,
-        tail: []const i32,
-        max_draft: usize,
-        out_tree: *tree_mod.TreeDraft,
-    ) !NgramMatch {
-        var buf: [MAX_TREE_NODES]i32 = undefined;
-        const limit = @min(max_draft, MAX_TREE_NODES - 1);
-        const m = self.lookup(tail, limit, buf[0..limit]);
-        out_tree.* = try tree_mod.TreeDraft.fromLinearDraft(anchor_token, buf[0..m.len]);
-        return m;
-    }
-
-    const vtable = DrafterVTable{
-        .kind = vtableKind,
-        .draft = vtableDraft,
-    };
-
-    pub fn drafter(self: *NgramDrafter) Drafter {
-        return .{
-            .ptr = @ptrCast(self),
-            .vtable = &vtable,
-        };
-    }
-
-    fn vtableKind(_: *anyopaque) DrafterKind {
-        return .ngram;
-    }
-
-    fn vtableDraft(ptr: *anyopaque, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void {
-        const self: *NgramDrafter = @ptrCast(@alignCast(ptr));
-        const tail = if (req.context_tokens.len > 0) req.context_tokens else self.history.items;
-        const max_draft: usize = if (req.max_nodes > 1) @as(usize, req.max_nodes - 1) else 0;
-        _ = try self.draftTree(req.anchor_token, tail, max_draft, out_tree);
-    }
-};
-
-// ── 4. Batched Pooled Drafter Coordinator (`B = 1..64`) ──────────────────────
+// ── 3. Batched Pooled Drafter Coordinator (`B = 1..64`) ──────────────────────
 
 pub const PoolSlot = struct {
     state: SlotState = .free,
@@ -1087,6 +838,9 @@ pub const SlotKvOp = struct {
     kv_rewind_from: u32 = 0,
     /// Post-commit KV length after truncation (`kv_new_pos`).
     kv_rewind_to: u32 = 0,
+    /// Number of accepted draft tokens committed to KV (`n_commit - 1` when `n_commit > 0`;
+    /// on a final `max_new_tokens`-capped round, counts drafts committed to KV, matching controller
+    /// `ext.total_accepted_drafts`).
     accepted_drafts: u16 = 0,
     emitted_len: u16 = 0,
     kv_compact_needed: bool = false,
@@ -1391,7 +1145,7 @@ pub const BatchDraftPool = struct {
         else
             n_commit_raw;
         const accepted_drafts_capped: u16 = if (n_commit > 0) @intCast(n_commit - 1) else 0;
-        const pending: u32 = @max(@as(u32, s.pending_stride), n_commit);
+        const pending: u32 = s.pending_stride;
         const kv_new = kv_anchor + n_commit;
 
         const next_anchor: i32 = if (emitted_capped == 0)

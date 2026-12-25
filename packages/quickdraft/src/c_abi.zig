@@ -19,6 +19,7 @@ const tree_mod = @import("tree.zig");
 const verify_mod = @import("verify.zig");
 const planner_mod = @import("planner.zig");
 const drafters_mod = @import("drafters.zig");
+const lookup_mod = @import("lookup.zig");
 
 const Handle = lifecycle.Handle;
 
@@ -679,31 +680,40 @@ fn plannerAllocateSplashTreeImpl(
     return QD_OK;
 }
 
+const NgramHandleState = struct {
+    index: lookup_mod.SuffixIndex,
+    min_order: u8,
+    max_order: u8,
+};
+
 fn ngramCreateImpl(min_order: u8, max_order: u8, table_pow2: u8) ApiError!*QdNgram {
-    const ng = std.heap.c_allocator.create(drafters_mod.NgramDrafter) catch return error.Alloc;
-    ng.* = drafters_mod.NgramDrafter.init(std.heap.c_allocator, min_order, max_order, table_pow2) catch |err| {
-        std.heap.c_allocator.destroy(ng);
-        return fromDrafterErr(err);
+    if (min_order == 0 or max_order < min_order or max_order > 16) return error.InvalidArg;
+    if (table_pow2 < 6 or table_pow2 > 20) return error.InvalidArg;
+    const ng = std.heap.c_allocator.create(NgramHandleState) catch return error.Alloc;
+    ng.* = .{
+        .index = lookup_mod.SuffixIndex.init(std.heap.c_allocator),
+        .min_order = min_order,
+        .max_order = max_order,
     };
     return @ptrCast(ng);
 }
 
 fn ngramDestroyImpl(raw: ?*QdNgram) void {
-    const ng: *drafters_mod.NgramDrafter = @ptrCast(@alignCast(raw orelse return));
-    ng.deinit();
+    const ng: *NgramHandleState = @ptrCast(@alignCast(raw orelse return));
+    ng.index.deinit();
     std.heap.c_allocator.destroy(ng);
 }
 
 fn ngramResetImpl(raw: ?*QdNgram) void {
-    const ng: *drafters_mod.NgramDrafter = @ptrCast(@alignCast(raw orelse return));
-    ng.reset();
+    const ng: *NgramHandleState = @ptrCast(@alignCast(raw orelse return));
+    ng.index.reset();
 }
 
 fn ngramIngestImpl(raw: ?*QdNgram, tokens: ?[*]const i32, len: usize) ApiError!c_int {
-    const ng: *drafters_mod.NgramDrafter = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const ng: *NgramHandleState = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
     if (len == 0) return QD_OK;
     const tp = tokens orelse return error.InvalidArg;
-    ng.ingestTokens(tp[0..len]) catch |err| return fromDrafterErr(err);
+    ng.index.extendI32(tp[0..len]) catch return error.Alloc;
     return QD_OK;
 }
 
@@ -715,10 +725,11 @@ fn ngramLookupImpl(
     out_draft: ?[*]i32,
     out_matched_order: ?*u8,
 ) ApiError!c_int {
-    const ng: *const drafters_mod.NgramDrafter = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const ng: *const NgramHandleState = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    if (max_draft > @as(usize, std.math.maxInt(c_int))) return error.InvalidArg;
     const tp = tail orelse return error.InvalidArg;
     const od = out_draft orelse return error.InvalidArg;
-    const m = ng.lookup(tp[0..tail_len], max_draft, od[0..max_draft]);
+    const m = ng.index.lookupTail(tp[0..tail_len], ng.min_order, ng.max_order, max_draft, od[0..max_draft]);
     if (out_matched_order) |mo| mo.* = m.matched_order;
     return @intCast(m.len);
 }

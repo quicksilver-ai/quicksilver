@@ -35,8 +35,10 @@ pub const TreeNode = struct {
     depth: u16 = 0,
     /// Conditional draft probability `q(token_id | parent)` in `[0, 1]`.
     draft_prob: f32 = 1.0,
-    /// Cumulative path log-probability (used for best-first ordering and tie-breaking).
+    /// Cumulative path log-probability (`<= 0.0`, `0.0` at root; used for best-first ordering and tie-breaking).
     log_prob: f32 = 0.0,
+    /// Cumulative path reach probability in `[0, 1]` (`1.0` at root; preserved in linear domain for EV trees).
+    reach_prob: f32 = 1.0,
     /// 512-bit ancestor bitset: bit `j` is 1 iff node `j` is an ancestor of this node (including itself).
     ancestor_bits: [ANCESTOR_WORDS]u64 = @splat(0),
 
@@ -79,9 +81,9 @@ pub const ResolvedPath = struct {
         return self.emitted_tokens[0..self.emitted_len];
     }
 
-    /// Number of accepted draft tokens (excludes the guaranteed bonus/correction token).
+    /// Number of accepted draft tokens committed to KV (excludes root `0` and the terminal/bonus token).
     pub fn draftAcceptedCount(self: *const ResolvedPath) usize {
-        return if (self.emitted_len > 0) self.emitted_len - 1 else 0;
+        return if (self.accepted_nodes_len > 0) self.accepted_nodes_len - 1 else 0;
     }
 
     /// Number of KV rows to commit (root + accepted draft tokens).
@@ -128,6 +130,7 @@ pub const TreeDraft = struct {
             .depth = 0,
             .draft_prob = sanitizeProb(draft_prob),
             .log_prob = 0.0,
+            .reach_prob = 1.0,
             .ancestor_bits = @splat(0),
         };
         root.setAncestorBit(0);
@@ -146,7 +149,7 @@ pub const TreeDraft = struct {
         return self.addChildWithScore(parent_idx, token_id, p_clean, cum_lp);
     }
 
-    /// Add a draft child with an explicit cumulative log-probability score.
+    /// Add a draft child with an explicit cumulative log-probability score (`<= 0`).
     pub fn addChildWithScore(
         self: *TreeDraft,
         parent_idx: u16,
@@ -161,13 +164,15 @@ pub const TreeDraft = struct {
         const idx: u16 = self.len;
         const parent_node = self.nodes[parent_idx];
         const next_depth = std.math.add(u16, parent_node.depth, 1) catch return TreeError.InvalidShape;
+        const p_clean = sanitizeProb(draft_prob);
 
         var node = TreeNode{
             .token_id = token_id,
             .parent = parent_idx,
             .depth = next_depth,
-            .draft_prob = sanitizeProb(draft_prob),
+            .draft_prob = p_clean,
             .log_prob = if (std.math.isFinite(log_prob)) log_prob else -1e9,
+            .reach_prob = sanitizeProb(parent_node.reach_prob * p_clean),
             .ancestor_bits = parent_node.ancestor_bits,
         };
         node.setAncestorBit(idx);
@@ -176,6 +181,45 @@ pub const TreeDraft = struct {
         self.len += 1;
         if (next_depth > self.max_depth) self.max_depth = next_depth;
         return idx;
+    }
+
+    /// Add a draft child with an explicit linear cumulative reach probability in `[0, 1]`,
+    /// deriving `log_prob = ln(reach_prob)` so `log_prob` stays strictly in log-domain.
+    pub fn addChildWithReachProb(
+        self: *TreeDraft,
+        parent_idx: u16,
+        token_id: i32,
+        draft_prob: f32,
+        reach_prob: f32,
+    ) TreeError!u16 {
+        const reach_clean = sanitizeProb(reach_prob);
+        const lp: f32 = if (reach_clean > 1e-12) @log(reach_clean) else -27.631021;
+        const idx = try self.addChildWithScore(parent_idx, token_id, draft_prob, lp);
+        self.nodes[idx].reach_prob = reach_clean;
+        return idx;
+    }
+
+    /// True iff this tree is a non-empty degenerate linked-list chain (`parent[i] == i - 1` for `i = 1..len-1`).
+    /// Parallel/linear drafts (DFlash2 linear block, MTP sequential chain, copy-ahead/PLD) satisfy
+    /// `isLinearChain() == true` and require zero KV-row compaction (`kv_compact_needed == false`).
+    pub fn isLinearChain(self: *const TreeDraft) bool {
+        if (self.len == 0) return false;
+        for (1..self.len) |i| {
+            if (self.nodes[i].parent != @as(u16, @intCast(i - 1))) return false;
+        }
+        return true;
+    }
+
+    /// Return the ancestor index `dist` steps above `node_idx` (`dist == 0` returns `node_idx`),
+    /// or `null` if `node_idx >= self.len` or `dist > self.nodes[node_idx].depth`.
+    pub fn ancestorAt(self: *const TreeDraft, node_idx: u16, dist: u16) ?u16 {
+        if (node_idx >= self.len) return null;
+        var cur: u16 = node_idx;
+        var rem: u16 = dist;
+        while (rem > 0) : (rem -= 1) {
+            cur = self.nodes[cur].parent orelse return null;
+        }
+        return cur;
     }
 
     /// Build a linear draft chain `root -> draft[0] -> draft[1] -> ...` (DFlash2 / MTP / PLD).
@@ -524,6 +568,43 @@ pub const TreeDraft = struct {
         }
     }
 
+    /// Fill the `[6 * TL]` i32 packed table for recurrent GDN tree-verify kernels
+    /// (`gdn_verify_1disp_core.qkh.hpp`, matching `qwen4` `SpecTree.fillGdnTreeTable` bit-for-bit):
+    /// - `[0 .. TL)`: parent index (`-1` for root `0`, else `0..t-1`)
+    /// - `[TL .. 5*TL)`: 4 conv1d tap rows per node `t` (`0..2` = `conv_state`, `3..3+TL-1` = `3 + ancestor`)
+    /// - `[5*TL .. 6*TL)`: keep flag (`1` if any later node `u > t` has `parent == t` with `u != t + 1`, else `0`)
+    pub fn fillGdnTreeTable(self: *const TreeDraft, out: []i32) TreeError!void {
+        const tl: usize = self.len;
+        if (tl == 0) return TreeError.EmptyTree;
+        const need = std.math.mul(usize, 6, tl) catch return TreeError.InvalidShape;
+        if (out.len < need) return TreeError.InvalidShape;
+
+        for (0..tl) |t| {
+            out[t] = if (self.nodes[t].parent) |p| @as(i32, p) else -1;
+        }
+        for (0..tl) |t| {
+            const dt: u16 = self.nodes[t].depth;
+            for (0..4) |k| {
+                const dist: u16 = @intCast(3 - k);
+                const tap_row: i32 = if (dt >= dist)
+                    3 + @as(i32, @intCast(self.ancestorAt(@intCast(t), dist).?))
+                else
+                    3 - @as(i32, @intCast(dist - dt));
+                out[tl + t * 4 + k] = tap_row;
+            }
+        }
+        for (0..tl) |t| {
+            var keep: i32 = 0;
+            for (t + 1..tl) |u| {
+                if (self.nodes[u].parent == @as(u16, @intCast(t)) and u != t + 1) {
+                    keep = 1;
+                    break;
+                }
+            }
+            out[5 * tl + t] = keep;
+        }
+    }
+
     /// Extract root-to-`leaf_idx` node indices in root-first order into `out_nodes`.
     pub fn extractPath(self: *const TreeDraft, leaf_idx: u16, out_nodes: []u16) TreeError!usize {
         if (self.len == 0) return TreeError.EmptyTree;
@@ -575,6 +656,7 @@ pub const TreeDraft = struct {
         if (accepted_mask.len < n or bonus_tokens.len < n) return TreeError.InvalidShape;
 
         var reachable: [MAX_TREE_NODES]bool = @splat(false);
+        var eos_child_of: [MAX_TREE_NODES]?u16 = @splat(null);
         reachable[0] = true;
 
         var best_leaf: u16 = 0;
@@ -582,13 +664,20 @@ pub const TreeDraft = struct {
         var best_lp: f32 = self.nodes[0].log_prob;
 
         // Topological invariant (`parent < i`) guarantees parents are evaluated first.
+        // An accepted EOS child terminates at its parent without committing the EOS node's
+        // KV row (matching `verify.zig:emitTerminalToken`).
         for (1..n) |i| {
             const node = self.nodes[i];
             const p = node.parent orelse continue;
             if (!reachable[p]) continue;
-            // Never walk past an already-accepted EOS draft token.
-            if (p != 0 and isEosToken(self.nodes[p].token_id, eos_tokens)) continue;
             if (!accepted_mask[i]) continue;
+
+            if (isEosToken(node.token_id, eos_tokens)) {
+                if (eos_child_of[p] == null or node.log_prob > self.nodes[eos_child_of[p].?].log_prob) {
+                    eos_child_of[p] = @intCast(i);
+                }
+                continue;
+            }
 
             reachable[i] = true;
             const better = (node.depth > best_depth) or
@@ -611,30 +700,25 @@ pub const TreeDraft = struct {
         }
         res.kv_compact_needed = compact;
 
-        // Emitted tokens: accepted draft tokens (`path[1..path_len]`) + bonus token (unless last accepted was EOS).
+        // Emitted tokens: accepted draft tokens (`path[1..path_len]`) + 1 terminal/bonus token
+        // (either an accepted EOS child at `best_leaf` or `bonus_tokens[best_leaf]`).
         var emit_idx: usize = 0;
-        var hit_eos = false;
         for (1..path_len) |j| {
-            const tok = self.nodes[res.accepted_nodes[j]].token_id;
-            res.emitted_tokens[emit_idx] = tok;
+            res.emitted_tokens[emit_idx] = self.nodes[res.accepted_nodes[j]].token_id;
             emit_idx += 1;
-            if (isEosToken(tok, eos_tokens)) {
-                hit_eos = true;
-                break;
-            }
         }
 
-        const bonus = bonus_tokens[best_leaf];
+        const bonus = if (eos_child_of[best_leaf]) |eos_c|
+            self.nodes[eos_c].token_id
+        else
+            bonus_tokens[best_leaf];
         res.bonus_token = bonus;
-        if (!hit_eos) {
-            if (emit_idx < MAX_TREE_NODES) {
-                res.emitted_tokens[emit_idx] = bonus;
-                emit_idx += 1;
-            }
-            if (isEosToken(bonus, eos_tokens)) hit_eos = true;
+        if (emit_idx < MAX_TREE_NODES) {
+            res.emitted_tokens[emit_idx] = bonus;
+            emit_idx += 1;
         }
         res.emitted_len = emit_idx;
-        res.stopped_on_eos = hit_eos;
+        res.stopped_on_eos = isEosToken(bonus, eos_tokens);
         return res;
     }
 };
