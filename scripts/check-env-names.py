@@ -159,6 +159,10 @@ def scan_file(path: Path, rel: str, table_names: set[str], macros: frozenset[str
     return findings
 
 
+def unreadable(exc: OSError) -> None:
+    raise exc  # os.walk leaves an unreadable folder out without a word
+
+
 def iter_non_zig_files(repo_root: Path) -> list[tuple[Path, str]]:
     out: list[tuple[Path, str]] = []
     for single in SCAN_SINGLE_FILES:
@@ -170,7 +174,7 @@ def iter_non_zig_files(repo_root: Path) -> list[tuple[Path, str]]:
         base = repo_root / sub
         if not base.is_dir():
             raise FileNotFoundError(f"missing scan dir: {sub}")
-        for dirpath, dirnames, filenames in os.walk(base):
+        for dirpath, dirnames, filenames in os.walk(base, onerror=unreadable):
             dirnames[:] = sorted(
                 d for d in dirnames if d not in (".git", ".zig-cache", "__pycache__", ".build")
             )
@@ -245,7 +249,7 @@ def main() -> int:
     try:
         files_to_scan = iter_non_zig_files(repo_root)
         macros = load_header_macros(repo_root)
-    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.CalledProcessError) as exc:
         print(f"check-env-names: FAIL ({exc})", file=sys.stderr)
         return 1
     for path, rel in files_to_scan:
