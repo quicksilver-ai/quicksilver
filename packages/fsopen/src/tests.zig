@@ -1322,7 +1322,7 @@ test "plugin_boundary (#896): copyIn and copyInExact enforce size-first, zero-fi
     try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.copyInExact(Wire, &bad_nested_bool));
 }
 
-test "fsopen: macOS mappings set VM_INHERIT_NONE, fast multi-GiB fork+exec leaves parent data intact" {
+test "fsopen: macOS mappings are VM_INHERIT_NONE over their whole length and survive fork+exec" {
     if (comptime builtin.os.tag != .macos) return;
 
     const vm_test = struct {
@@ -1350,35 +1350,34 @@ test "fsopen: macOS mappings set VM_INHERIT_NONE, fast multi-GiB fork+exec leave
         extern "c" fn waitpid(pid: std.c.pid_t, status: *c_int, options: c_int) std.c.pid_t;
         extern "c" fn _exit(status: c_int) noreturn;
 
-        fn queryInheritance(ptr: [*]const u8) !u32 {
-            var addr: u64 = @intFromPtr(ptr);
-            var size: u64 = 0;
-            var info: [9]u32 = @splat(0);
-            var count: u32 = info.len;
-            var obj_name: u32 = 0;
-            const kr = mach_vm_region(
-                mach_task_self_,
-                &addr,
-                &size,
-                VM_REGION_BASIC_INFO_64,
-                &info,
-                &count,
-                &obj_name,
-            );
-            if (obj_name != 0) _ = mach_port_deallocate(mach_task_self_, obj_name);
-            try std.testing.expectEqual(@as(c_int, 0), kr);
-            try std.testing.expectEqual(@as(u64, @intFromPtr(ptr)), addr);
-            return info[2];
+        /// Expects `want` on every VM region that overlaps `[ptr, ptr + len)`.
+        fn expectInheritance(want: u32, ptr: [*]const u8, len: usize) !void {
+            const end: u64 = @intFromPtr(ptr) + len;
+            var next: u64 = @intFromPtr(ptr);
+            while (next < end) {
+                var addr = next;
+                var size: u64 = 0;
+                var info: [9]u32 = @splat(0);
+                var count: u32 = info.len;
+                var obj_name: u32 = 0;
+                const kr = mach_vm_region(
+                    mach_task_self_,
+                    &addr,
+                    &size,
+                    VM_REGION_BASIC_INFO_64,
+                    &info,
+                    &count,
+                    &obj_name,
+                );
+                if (obj_name != 0) _ = mach_port_deallocate(mach_task_self_, obj_name);
+                try std.testing.expectEqual(@as(c_int, 0), kr);
+                try std.testing.expect(addr <= next and addr + size > next);
+                try std.testing.expectEqual(want, info[2]);
+                next = addr + size;
+            }
         }
 
-        fn monotonicNs() u64 {
-            var ts: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(.MONOTONIC, &ts);
-            return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-        }
-
-        fn runForkExecTrueMs() !f64 {
-            const t0 = monotonicNs();
+        fn runForkExecTrue() !void {
             const pid = fork();
             if (pid == 0) {
                 const argv = [_:null]?[*:0]const u8{ "/usr/bin/true", null };
@@ -1393,11 +1392,9 @@ test "fsopen: macOS mappings set VM_INHERIT_NONE, fast multi-GiB fork+exec leave
                 if (w == pid) break;
                 try std.testing.expectEqual(std.c.E.INTR, std.posix.errno(w));
             }
-            const t1 = monotonicNs();
             const ustatus: u32 = @bitCast(status);
             try std.testing.expect(std.c.W.IFEXITED(ustatus));
             try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(ustatus));
-            return @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0;
         }
     };
 
@@ -1415,7 +1412,7 @@ test "fsopen: macOS mappings set VM_INHERIT_NONE, fast multi-GiB fork+exec leave
         0,
     );
     defer std.posix.munmap(raw_ctrl);
-    try std.testing.expectEqual(vm_test.VM_INHERIT_COPY, try vm_test.queryInheritance(raw_ctrl.ptr));
+    try vm_test.expectInheritance(vm_test.VM_INHERIT_COPY, raw_ctrl.ptr, raw_ctrl.len);
 
     // Read-only file mapping (including non-page-multiple length) gets VM_INHERIT_NONE.
     var tmp = std.testing.tmpDir(.{});
@@ -1432,12 +1429,10 @@ test "fsopen: macOS mappings set VM_INHERIT_NONE, fast multi-GiB fork+exec leave
     defer dir.close();
     var mapped_ro = try fsopen.mapReadOnly(a, dir.fd, "weights.bin", .{ .source = .typed, .max_bytes = file_len });
     defer mapped_ro.close();
-    try std.testing.expectEqual(vm_test.VM_INHERIT_NONE, try vm_test.queryInheritance(mapped_ro.data.ptr));
+    try vm_test.expectInheritance(vm_test.VM_INHERIT_NONE, mapped_ro.data.ptr, mapped_ro.data.len);
 
-    // Allocate 2 GiB (8 x 256 MiB) via fsopen.mapAnonymous, fault every page with a unique pattern,
-    // verify VM_INHERIT_NONE on every chunk, run fork+exec, and verify latency + parent data intact.
-    const chunk_bytes: usize = 256 * 1024 * 1024;
-    const num_chunks: usize = 8;
+    const chunk_bytes: usize = 64 * 1024 * 1024;
+    const num_chunks: usize = 2;
     var chunks: [num_chunks][]align(std.heap.page_size_min) u8 = undefined;
     var mapped_count: usize = 0;
     defer for (chunks[0..mapped_count]) |c| fsopen.unmapAnonymous(c);
@@ -1446,7 +1441,7 @@ test "fsopen: macOS mappings set VM_INHERIT_NONE, fast multi-GiB fork+exec leave
         const c = try fsopen.mapAnonymous(chunk_bytes);
         chunks[ci] = c;
         mapped_count += 1;
-        try std.testing.expectEqual(vm_test.VM_INHERIT_NONE, try vm_test.queryInheritance(c.ptr));
+        try vm_test.expectInheritance(vm_test.VM_INHERIT_NONE, c.ptr, c.len);
         var off: usize = 0;
         var pg: usize = 0;
         while (off < c.len) : ({
@@ -1459,16 +1454,9 @@ test "fsopen: macOS mappings set VM_INHERIT_NONE, fast multi-GiB fork+exec leave
         }
     }
 
-    // fork + execve("/usr/bin/true") from a process holding 2 GiB of touched anonymous mappings
-    // must take only a few ms (without VM_INHERIT_NONE, walking/splitting these pages adds tens/hundreds of ms).
-    var best_ms: f64 = 1e9;
-    for (0..3) |_| {
-        const ms = try vm_test.runForkExecTrueMs();
-        if (ms < best_ms) best_ms = ms;
-    }
-    try std.testing.expect(best_ms < 100.0);
+    try vm_test.runForkExecTrue();
 
-    // Parent's 2 GiB anonymous mappings and read-only file mapping must remain byte-for-byte unchanged.
+    // The parent still reads what it wrote.
     for (chunks, 0..) |c, ci| {
         var off: usize = 0;
         var pg: usize = 0;

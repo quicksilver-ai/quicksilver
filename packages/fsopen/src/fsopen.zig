@@ -998,18 +998,15 @@ pub fn excludeRangeFromForkWith(
     warn_state: *ForkExcludeWarnState,
 ) bool {
     if (len == 0) return true;
-    const page_sz = std.heap.pageSize();
-    const aligned_len = if (len <= std.math.maxInt(usize) - (page_sz - 1))
-        std.mem.alignForward(usize, len, page_sz)
-    else
-        len;
+    const aligned_len = std.mem.alignForward(usize, len, std.heap.pageSize());
     const rc = minherit_fn(@constCast(@ptrCast(ptr)), aligned_len, macos_vm.VM_INHERIT_NONE);
     if (rc != 0) {
+        const err: c_int = if (comptime builtin.os.tag == .macos) std.c._errno().* else 0;
         if (!warn_state.warned.swap(true, .acq_rel)) {
             _ = warn_state.warn_count.fetchAdd(1, .acq_rel);
             std.log.warn(
-                "fsopen: minherit(VM_INHERIT_NONE) failed (rc={d}, len={d}); keeping mapping with default fork inheritance",
-                .{ rc, aligned_len },
+                "fsopen: minherit(VM_INHERIT_NONE) failed (errno={d}, len={d}); keeping mapping with default fork inheritance",
+                .{ err, aligned_len },
             );
         }
         return false;
