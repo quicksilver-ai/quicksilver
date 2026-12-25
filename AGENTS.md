@@ -12,7 +12,7 @@ This guide covers repository layout, build/test gates, canonical Quickpack (`qpk
 | `packages/quickpack/` | `qpk` package manager (`src/`), embedded agent skill (`skills/quickpack/SKILL.md`) |
 | `packages/quickserve/` | `qsrv` OpenAI-compatible serving CLI, recipe selector, and interactive optional-weight installer |
 | `packages/quickdevice/` | `quickdevice` hardware probe, device profiles, and schema-2 recipe matcher (`include/quickdevice.h`) |
-| `packages/quickengine/` | Standalone `qs_engine_v1` / `mlx_serve_engine_v1` C ABI (`include/quickengine.h`) |
+| `packages/quickengine/` | Standalone copy-out `qs_engine_plugin_init_v2` / `QsModelVtable` v3 C ABI (`include/quickengine.h`) |
 | `packages/quickbatch/`, `quickdraft/`, `quickquant/`, `quickstream/`, `quicktok/` | Companion inference packages (headers under `packages/<name>/include/` where C ABI is exported) |
 | `packages/fsopen/`, `qsgate/`, `qsyaml/`, `qsenv/`, `quickterm/` | Internal infrastructure packages (safe file I/O, OOM fault injection, strict YAML, env allowlist, TTY helpers) |
 | `packages/groups/` | Composable GPU kernel groups (`quickgroup-*`) |
@@ -58,7 +58,7 @@ Minimum rules for every Quicksilver package:
 
 1. **Declare `package:` metadata** in `quickpack.yaml`: `name`, `version`, `kind` (`lib`, `backend`, `kernel`, `model`, `weight`, or `asset`), `license` (valid SPDX), and `header` (relative path to the public C header, e.g. `include/quickdevice.h`, whenever the package exports a C ABI).
 2. **Declare `entrypoints:` per endpoint** (`default`, `metal`, `cuda`, etc.) using `{ext}` for cross-platform library extensions (`.dylib` on macOS, `.so` on Linux), explicit `symbol` (and `shutdown_symbol` when applicable), and `build`.
-   - Model engines export `symbol: qs_engine_v1` (see `packages/quickengine/include/quickengine.h`).
+   - Model engines export `symbol: qs_engine_plugin_init_v2` (see `packages/quickengine/include/quickengine.h`).
    - GPU backend plugins export `symbol: qs_backend_plugin_init_v3` (see `include/quicksilver_backend.h`, `QS_BACKEND_ABI_VERSION == 8`).
 3. **Optional model weights** (`weights:` section): mark large packs `optional: true`, include `size:` (bytes or human string) and per-file SHA-256 `files:` pins, and set `endpoints:` if a pack is backend-specific. Users install/uninstall on demand via `qpk install --weight <name>` / `qpk uninstall --weight <name>`, or accept the interactive `qsrv` prompt.
 4. **Commands** (`bin:` map, optional): give each command name a path relative to the package, to an executable regular file. A user install links these commands into `~/.local/bin`. Do not name a command `env` or `env.fish` ([Commands (`bin:`)](docs/QUICKPACK-AUTHORING.md#commands-bin)).
@@ -86,7 +86,7 @@ qpk inspect --format md > BINDINGS.md
 qpk inspect zig-out/lib/libquickdevice.dylib --header packages/quickdevice/include/quickdevice.h --format md > QUICKDEVICE_ABI.md
 ```
 
-- `qpk inspect` parses Mach-O 64-bit (including Universal/Fat) and ELF 64-bit symbol tables directly in pure Zig, pairs every exported symbol with its signature and doc comment from `package.header` / `--header` (recursively following local `#include "..."`), recognizes standard Quicksilver entrypoints (`qs_engine_v1`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, `qs_ext_shutdown`), and reports undocumented exports and header-only declarations.
+- `qpk inspect` parses Mach-O 64-bit (including Universal/Fat) and ELF 64-bit symbol tables directly in pure Zig, pairs every exported symbol with its signature and doc comment from `package.header` / `--header` (recursively following local `#include "..."`), recognizes standard Quicksilver entrypoints (`qs_engine_plugin_init_v2`, `qs_engine_register_model`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, `qs_ext_shutdown`), and reports undocumented exports and header-only declarations.
 - For packages with strict last-error contracts (`libquickdevice`, `libquicksilver`), also run `zig build cabi-audit`.
 
 ## 5. Core Engineering Invariants

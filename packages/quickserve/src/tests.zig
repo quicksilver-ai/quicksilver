@@ -360,11 +360,8 @@ const FakeEngineState = struct {
             }
 
             // 1. Emit 1 trigger token so the HTTP reader enters `onReaderTokenBytes` and parks.
-            const trig = [_]u32{200};
-            const trig_ev: qe.Event = .{
-                .kind = .tokens,
-                .tokens = qe.span(u32, &trig),
-            };
+            var trig_ev: qe.Event = .{ .kind = .tokens };
+            trig_ev.setTokens(&.{200});
             if (job.sink.event(job.sink.ctx, job.id, &trig_ev) != .stop) {
                 var parked_ok = true;
                 {
@@ -395,10 +392,8 @@ const FakeEngineState = struct {
                 var off: usize = 0;
                 while (off < burst.len) {
                     const n = @min(@as(usize, 64), burst.len - off);
-                    const ev: qe.Event = .{
-                        .kind = .tokens,
-                        .tokens = qe.span(u32, burst[off .. off + n]),
-                    };
+                    var ev: qe.Event = .{ .kind = .tokens };
+                    ev.setTokens(burst[off .. off + n]);
                     if (job.sink.event(job.sink.ctx, job.id, &ev) == .stop) break;
                     off += n;
                     if (self.burst_write_delay_ns > 0 and off < burst.len) {
@@ -424,11 +419,8 @@ const FakeEngineState = struct {
         }
 
         if (job.mode == .hold_until_cancel) {
-            const t_arr = [_]u32{200};
-            const ev: qe.Event = .{
-                .kind = .tokens,
-                .tokens = qe.span(u32, &t_arr),
-            };
+            var ev: qe.Event = .{ .kind = .tokens };
+            ev.setTokens(&.{200});
             if (job.sink.event(job.sink.ctx, job.id, &ev) == .stop) {
                 _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
                 const fin: qe.Event = .{
@@ -483,11 +475,8 @@ const FakeEngineState = struct {
             }
 
             // 1. Emit initial token so the client observes HTTP 200 + first SSE chunk.
-            const first_tok = [_]u32{200};
-            const first_ev: qe.Event = .{
-                .kind = .tokens,
-                .tokens = qe.span(u32, &first_tok),
-            };
+            var first_ev: qe.Event = .{ .kind = .tokens };
+            first_ev.setTokens(&.{200});
             if (job.sink.event(job.sink.ctx, job.id, &first_ev) == .stop) {
                 _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
                 const fin: qe.Event = .{
@@ -562,11 +551,8 @@ const FakeEngineState = struct {
                 const prev_decoded = self.order.reader_tokens_decoded;
                 self.mu.unlock(self.io);
 
-                const t_arr = [_]u32{cycle[step % cycle.len]};
-                const ev: qe.Event = .{
-                    .kind = .tokens,
-                    .tokens = qe.span(u32, &t_arr),
-                };
+                var ev: qe.Event = .{ .kind = .tokens };
+                ev.setTokens(&.{cycle[step % cycle.len]});
                 if (job.sink.event(job.sink.ctx, job.id, &ev) == .stop) {
                     _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
                     const fin: qe.Event = .{
@@ -635,18 +621,13 @@ const FakeEngineState = struct {
                 stopped_early = true;
                 break;
             }
-            const t_arr = [_]u32{tok};
-            const top_arr = [_]qe.Bias{.{ .token = tok, .bias = -0.25 }};
-            const lp_arr = [_]qe.Logprob{.{
-                .token = tok,
-                .logprob = -0.25,
-                .top = qe.span(qe.Bias, &top_arr),
-            }};
-            const ev: qe.Event = .{
-                .kind = .tokens,
-                .tokens = qe.span(u32, &t_arr),
-                .logprobs = if (job.logprobs > 0) qe.span(qe.Logprob, &lp_arr) else .{},
-            };
+            var ev: qe.Event = .{ .kind = .tokens };
+            ev.setTokens(&.{tok});
+            if (job.logprobs > 0) {
+                var lp: qe.Logprob = .{ .token = tok, .logprob = -0.25 };
+                lp.setTop(&.{.{ .token = tok, .bias = -0.25 }});
+                ev.setLogprobs(&.{lp});
+            }
             emitted += 1;
             if (job.sink.event(job.sink.ctx, job.id, &ev) == .stop) {
                 _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
@@ -727,17 +708,17 @@ fn fakeOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*
     };
     const fake_eos = [_]u32{255};
     info.* = .{
-        .name = qe.Str.of(st.model_name),
-        .version = qe.Str.of("0.1.0"),
+        .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, st.model_name),
+        .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "0.1.0"),
         .caps = st.caps,
         .threading = .own_thread,
         .context_window = st.context_window,
         .max_concurrent = 8,
         .embedding_dims = 0,
-        .eos = qe.span(u32, &fake_eos),
-        .startup = qe.Str.of("fake"),
+        .startup = qe.encodeStrTrunc(qe.MAX_INFO_STARTUP_BYTES, "fake"),
         .vocab_size = st.vocab_size,
     };
+    info.setEos(&fake_eos);
     out.* = qe.Verdict.ok;
     return @ptrCast(st);
 }
@@ -933,7 +914,6 @@ const fake_engine_table: qe.Engine = .{
     .token_bytes = null,
     .chat_template = null,
     .render = null,
-    .admission = null,
     .context_for = null,
 };
 
@@ -1117,7 +1097,8 @@ test "stream_bridge: ring overflow returns Action.stop without blocking" {
     var i: usize = 0;
     while (i < qs.stream_bridge.RING_CAPACITY + 4) : (i += 1) {
         const tok = [_]u32{@intCast(i & 0x7f)};
-        const ev: qe.Event = .{ .kind = .tokens, .tokens = qe.span(u32, &tok) };
+        var ev: qe.Event = .{ .kind = .tokens };
+        ev.setTokens(&tok);
         if (s.event(s.ctx, 1, &ev) == .stop) {
             stopped = true;
             break;
@@ -1823,7 +1804,8 @@ test "stream_bridge: requestCancel causes Sink.event to return .stop" {
     bridge.requestCancel();
     const s = bridge.sink();
     const toks = [_]u32{200};
-    const ev: qe.Event = .{ .kind = .tokens, .tokens = qe.span(u32, &toks) };
+    var ev: qe.Event = .{ .kind = .tokens };
+    ev.setTokens(&toks);
     try std.testing.expectEqual(qe.Action.stop, s.event(s.ctx, 1, &ev));
 }
 
@@ -2664,39 +2646,33 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
     const ok_dir = try std.fmt.allocPrint(gpa, "{s}/ok_dir", .{root});
     defer gpa.free(ok_dir);
 
-    // 1. Q05: fake engine whose open() fails with verdict.why pointing at plugin static storage
-    //    and whose __attribute__((destructor)) poisons g_why + drops a marker if dlclosed.
+    // 1. #896 copy-out v2 plugin whose open() fails with inline Verdict.why and whose
+    //    __attribute__((destructor)) drops a marker if dlclosed.
     const fail_src = try std.fmt.allocPrint(gpa,
         \\#include <stdint.h>
         \\#include <stdio.h>
         \\#include <string.h>
         \\typedef struct {{ const char* ptr; size_t len; }} Str;
-        \\typedef struct {{ uint8_t code; Str why; }} Verdict;
+        \\typedef struct {{ uint8_t code; uint8_t _p0[3]; uint8_t why[4097]; uint8_t _p1[3]; }} VerdictV2;
         \\typedef struct {{ uint32_t size; uint32_t _pad; Str model_dir; }} OpenHead;
-        \\static char g_why[64] = "fake-engine-refused";
         \\static char g_marker[512] = {{0}};
         \\static int g_armed = 0;
-        \\static void* fake_open(const void* o_raw, void* info, Verdict* out) {{
+        \\static void* fake_open(const void* o_raw, void* info, VerdictV2* out) {{
         \\    (void)info;
         \\    const OpenHead* o = (const OpenHead*)o_raw;
         \\    if (o && o->model_dir.ptr && o->model_dir.len > 0 && o->model_dir.len < 400) {{
-        \\        char pbuf[512];
         \\        snprintf(g_marker, sizeof(g_marker), "%.*s/unloaded", (int)o->model_dir.len, o->model_dir.ptr);
-        \\        snprintf(pbuf, sizeof(pbuf), "%.*s/why_addr", (int)o->model_dir.len, o->model_dir.ptr);
-        \\        FILE* f = fopen(pbuf, "w");
-        \\        if (f) {{ fprintf(f, "%llu", (unsigned long long)(uintptr_t)g_why); fclose(f); }}
         \\        g_armed = 1;
         \\    }}
         \\    if (out) {{
+        \\        memset(out, 0, sizeof(*out));
         \\        out->code = 4;
-        \\        out->why.ptr = g_why;
-        \\        out->why.len = strlen(g_why);
+        \\        memcpy(out->why, "fake-engine-refused", 19);
         \\    }}
         \\    return NULL;
         \\}}
         \\static void fake_noop(void) {{}}
         \\__attribute__((destructor)) static void on_unload(void) {{
-        \\    memset(g_why, 'X', 19);
         \\    if (g_armed && g_marker[0] != 0) {{
         \\        FILE* f = fopen(g_marker, "w");
         \\        if (f) {{ fputs("unloaded", f); fclose(f); }}
@@ -2705,23 +2681,25 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         \\typedef struct {{
         \\    uint32_t size;
         \\    uint32_t version;
-        \\    void* slots[24];
-        \\}} FakeEngine;
-        \\const FakeEngine qs_engine_v1 = {{
-        \\    .size = {d}u,
-        \\    .version = {d}u,
-        \\    .slots = {{
-        \\        (void*)fake_noop,
-        \\        (void*)fake_noop,
-        \\        (void*)fake_open,
-        \\        (void*)fake_noop,
-        \\        (void*)fake_noop,
-        \\        (void*)fake_noop,
-        \\        NULL,
-        \\        (void*)fake_noop,
-        \\        (void*)fake_noop,
-        \\    }},
-        \\}};
+        \\    void* slots[19];
+        \\}} FakeEngineV2;
+        \\int qs_engine_plugin_init_v2(FakeEngineV2* out, uint32_t cap, uint32_t* written) {{
+        \\    if (!out || !written || cap < sizeof(FakeEngineV2)) return -1;
+        \\    memset(out, 0, sizeof(*out));
+        \\    out->size = {d}u;
+        \\    out->version = {d}u;
+        \\    out->slots[0] = (void*)fake_noop;
+        \\    out->slots[1] = (void*)fake_noop;
+        \\    out->slots[2] = (void*)fake_open;
+        \\    out->slots[3] = (void*)fake_noop;
+        \\    out->slots[4] = (void*)fake_noop;
+        \\    out->slots[5] = (void*)fake_noop;
+        \\    out->slots[6] = NULL;
+        \\    out->slots[7] = (void*)fake_noop;
+        \\    out->slots[8] = (void*)fake_noop;
+        \\    *written = sizeof(FakeEngineV2);
+        \\    return 0;
+        \\}}
     , .{ @sizeOf(qe.Engine), qe.version });
     defer gpa.free(fail_src);
 
@@ -2735,30 +2713,44 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         error.EngineOpenFailed,
         qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
-    try std.testing.expectEqualStrings("fake-engine-refused", qe.items(u8, verdict.why));
-    // Verify verdict.why was copied into host memory (not pointing at plugin's g_why).
-    const addr_txt = try tmp.dir.readFileAlloc(std.testing.io, "fail_dir/why_addr", gpa, .limited(64));
-    defer gpa.free(addr_txt);
-    const plugin_why_addr = try std.fmt.parseInt(usize, std.mem.trim(u8, addr_txt, " \t\r\n"), 10);
-    try std.testing.expect(@intFromPtr(verdict.why.ptr) != plugin_why_addr);
+    try std.testing.expectEqualStrings("fake-engine-refused", verdict.whySlice());
     // Verify openDynamic did not unload the plugin after running its code.
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "fail_dir/unloaded", .{}));
 
-    // 1b. #918: second openDynamic on the same thread reusing the same `verdict` against an engine
-    //     that fails before `table.open` (bad table version -> InvalidEngineAbi, or EngineLoadFailed /
-    //     EngineSymbolNotFound) must clear `verdict` and NEVER panic on an aliased `@memcpy`.
+    // 1b. #896 negative checks:
+    //   - Legacy `qs_engine_v1`-only plugin is refused by presence-only check (InvalidEngineAbi)
+    //     WITHOUT running any plugin function.
+    //   - `qs_engine_plugin_init_v2` with wrong ABI version -> InvalidEngineAbi + verdict cleared.
+    //   - `qs_engine_plugin_init_v2` with a writable-data vtable slot -> InvalidEngineAbi via acceptCode.
+    const legacy_qs_src =
+        \\#include <stdint.h>
+        \\typedef struct { uint32_t size; uint32_t version; void* slots[20]; } LegacyV1;
+        \\const LegacyV1 qs_engine_v1 = { .size = 168u, .version = 1u, .slots = {0} };
+    ;
+    const legacy_qs_out = try std.fmt.allocPrint(gpa, "libfake_legacy_qsv1{s}", .{suffix});
+    defer gpa.free(legacy_qs_out);
+    const legacy_qs_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_legacy_qsv1.c", legacy_qs_out, legacy_qs_src);
+    defer gpa.free(legacy_qs_path);
+    try std.testing.expectError(
+        error.InvalidEngineAbi,
+        qs.EngineHost.openDynamic(gpa, legacy_qs_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try std.testing.expectEqual(qe.Verdict.Code.unsupported, verdict.code);
+    try std.testing.expect(std.mem.indexOf(u8, verdict.whySlice(), "qs_engine_v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, verdict.whySlice(), "qs_engine_plugin_init_v2") != null);
+
     const bad_abi_src = try std.fmt.allocPrint(gpa,
         \\#include <stdint.h>
-        \\typedef struct {{
-        \\    uint32_t size;
-        \\    uint32_t version;
-        \\    void* slots[24];
-        \\}} FakeEngine;
-        \\const FakeEngine qs_engine_v1 = {{
-        \\    .size = {d}u,
-        \\    .version = {d}u,
-        \\    .slots = {{0}},
-        \\}};
+        \\#include <string.h>
+        \\typedef struct {{ uint32_t size; uint32_t version; void* slots[19]; }} FakeEngineV2;
+        \\int qs_engine_plugin_init_v2(FakeEngineV2* out, uint32_t cap, uint32_t* written) {{
+        \\    if (!out || !written || cap < sizeof(FakeEngineV2)) return -1;
+        \\    memset(out, 0, sizeof(*out));
+        \\    out->size = {d}u;
+        \\    out->version = {d}u;
+        \\    *written = sizeof(FakeEngineV2);
+        \\    return 0;
+        \\}}
     , .{ @sizeOf(qe.Engine), qe.version + 99 });
     defer gpa.free(bad_abi_src);
     const bad_abi_out = try std.fmt.allocPrint(gpa, "libfake_bad_abi_engine{s}", .{suffix});
@@ -2766,27 +2758,63 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
     const bad_abi_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_bad_abi_engine.c", bad_abi_out, bad_abi_src);
     defer gpa.free(bad_abi_path);
 
-    // Reusing `verdict` (whose `why` points into thread-local `g_last_open_why_buf` from step 1):
+    try std.testing.expectError(
+        error.EngineOpenFailed,
+        qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try std.testing.expectEqualStrings("fake-engine-refused", verdict.whySlice());
     try std.testing.expectError(
         error.InvalidEngineAbi,
         qs.EngineHost.openDynamic(gpa, bad_abi_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
     try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
-    try std.testing.expectEqual(@as(usize, 0), qe.items(u8, verdict.why).len);
+    try std.testing.expectEqual(@as(usize, 0), verdict.whySlice().len);
 
-    // Re-populate verdict from fail_path, then fail pre-dlopen (EngineLoadFailed) and missing symbol
-    // (EngineSymbolNotFound): verdict must clear in both cases.
+    const data_slot_src = try std.fmt.allocPrint(gpa,
+        \\#include <stdint.h>
+        \\#include <string.h>
+        \\static unsigned char g_fake_code[64] = {{0x42}};
+        \\static void fake_noop(void) {{}}
+        \\typedef struct {{ uint32_t size; uint32_t version; void* slots[19]; }} FakeEngineV2;
+        \\int qs_engine_plugin_init_v2(FakeEngineV2* out, uint32_t cap, uint32_t* written) {{
+        \\    if (!out || !written || cap < sizeof(FakeEngineV2)) return -1;
+        \\    memset(out, 0, sizeof(*out));
+        \\    out->size = {d}u;
+        \\    out->version = {d}u;
+        \\    out->slots[0] = (void*)fake_noop;
+        \\    out->slots[1] = (void*)fake_noop;
+        \\    out->slots[2] = (void*)g_fake_code; /* writable data pointer MUST be refused by acceptCode */
+        \\    out->slots[3] = (void*)fake_noop;
+        \\    out->slots[4] = (void*)fake_noop;
+        \\    out->slots[5] = (void*)fake_noop;
+        \\    out->slots[7] = (void*)fake_noop;
+        \\    out->slots[8] = (void*)fake_noop;
+        \\    *written = sizeof(FakeEngineV2);
+        \\    return 0;
+        \\}}
+    , .{ @sizeOf(qe.Engine), qe.version });
+    defer gpa.free(data_slot_src);
+    const data_slot_out = try std.fmt.allocPrint(gpa, "libfake_data_slot_v2{s}", .{suffix});
+    defer gpa.free(data_slot_out);
+    const data_slot_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_data_slot_v2.c", data_slot_out, data_slot_src);
+    defer gpa.free(data_slot_path);
+    try std.testing.expectError(
+        error.InvalidEngineAbi,
+        qs.EngineHost.openDynamic(gpa, data_slot_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+
+    // Pre-dlopen (EngineLoadFailed) and missing symbol (EngineSymbolNotFound) clear verdict.
     try std.testing.expectError(
         error.EngineOpenFailed,
         qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
-    try std.testing.expectEqualStrings("fake-engine-refused", qe.items(u8, verdict.why));
+    try std.testing.expectEqualStrings("fake-engine-refused", verdict.whySlice());
     try std.testing.expectError(
         error.EngineLoadFailed,
         qs.EngineHost.openDynamic(gpa, "@rpath/libfake.dylib", .{ .model_dir = fail_dir }, 0, &verdict),
     );
     try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
-    try std.testing.expectEqual(@as(usize, 0), qe.items(u8, verdict.why).len);
+    try std.testing.expectEqual(@as(usize, 0), verdict.whySlice().len);
 
     const nosym_out = try std.fmt.allocPrint(gpa, "libfake_nosym_engine{s}", .{suffix});
     defer gpa.free(nosym_out);
@@ -2796,30 +2824,42 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         error.EngineOpenFailed,
         qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
-    try std.testing.expectEqualStrings("fake-engine-refused", qe.items(u8, verdict.why));
+    try std.testing.expectEqualStrings("fake-engine-refused", verdict.whySlice());
     try std.testing.expectError(
         error.EngineSymbolNotFound,
         qs.EngineHost.openDynamic(gpa, nosym_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
     try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
-    try std.testing.expectEqual(@as(usize, 0), qe.items(u8, verdict.why).len);
+    try std.testing.expectEqual(@as(usize, 0), verdict.whySlice().len);
 
-    // 2. Successful openDynamic + close() must NOT dlclose the plugin (process-lifetime residency)
-    //    and openDynamic must refuse symlinks / @rpath via fsopen.checkLoadable.
+    // 2. Successful copy-out v2 openDynamic + close() must NOT dlclose the plugin (process-lifetime residency)
+    //    and openDynamic must refuse FIFOs / directories / @rpath / bare names via plugin_boundary.open.
     const ok_src = try std.fmt.allocPrint(gpa,
         \\#include <stdint.h>
         \\#include <stdio.h>
+        \\#include <string.h>
         \\typedef struct {{ const char* ptr; size_t len; }} Str;
         \\typedef struct {{ uint32_t size; uint32_t _pad; Str model_dir; }} OpenHead;
+        \\typedef struct {{ uint32_t size; uint32_t vocab_size; uint64_t caps; uint8_t threading; uint8_t _p[3]; uint32_t ctx; uint32_t conc; uint32_t emb; uint32_t eos_len; uint32_t eos[32]; uint8_t name[64]; uint8_t version[32]; uint8_t startup[256]; uint8_t _p1[4]; }} InfoV2;
         \\static int g_dummy_handle = 1;
         \\static char g_marker[512] = {{0}};
         \\static int g_armed = 0;
-        \\static void* fake_open(const void* o_raw, void* info, void* out) {{
-        \\    (void)info; (void)out;
+        \\static void* fake_open(const void* o_raw, InfoV2* info, void* out) {{
+        \\    (void)out;
         \\    const OpenHead* o = (const OpenHead*)o_raw;
         \\    if (o && o->model_dir.ptr && o->model_dir.len > 0 && o->model_dir.len < 400) {{
         \\        snprintf(g_marker, sizeof(g_marker), "%.*s/unloaded", (int)o->model_dir.len, o->model_dir.ptr);
         \\        g_armed = 1;
+        \\    }}
+        \\    if (info) {{
+        \\        memset(info, 0, sizeof(*info));
+        \\        info->size = sizeof(InfoV2);
+        \\        info->vocab_size = 32;
+        \\        info->threading = 0;
+        \\        info->ctx = 128;
+        \\        info->conc = 1;
+        \\        memcpy(info->name, "fake-v2", 7);
+        \\        memcpy(info->version, "2.0", 3);
         \\    }}
         \\    return &g_dummy_handle;
         \\}}
@@ -2831,26 +2871,24 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         \\        if (f) {{ fputs("unloaded", f); fclose(f); }}
         \\    }}
         \\}}
-        \\typedef struct {{
-        \\    uint32_t size;
-        \\    uint32_t version;
-        \\    void* slots[24];
-        \\}} FakeEngine;
-        \\const FakeEngine qs_engine_v1 = {{
-        \\    .size = {d}u,
-        \\    .version = {d}u,
-        \\    .slots = {{
-        \\        (void*)fake_noop,
-        \\        (void*)fake_noop,
-        \\        (void*)fake_open,
-        \\        (void*)fake_close,
-        \\        (void*)fake_noop,
-        \\        (void*)fake_noop,
-        \\        NULL,
-        \\        (void*)fake_noop,
-        \\        (void*)fake_noop,
-        \\    }},
-        \\}};
+        \\typedef struct {{ uint32_t size; uint32_t version; void* slots[19]; }} FakeEngineV2;
+        \\int qs_engine_plugin_init_v2(FakeEngineV2* out, uint32_t cap, uint32_t* written) {{
+        \\    if (!out || !written || cap < sizeof(FakeEngineV2)) return -1;
+        \\    memset(out, 0, sizeof(*out));
+        \\    out->size = {d}u;
+        \\    out->version = {d}u;
+        \\    out->slots[0] = (void*)fake_noop;
+        \\    out->slots[1] = (void*)fake_noop;
+        \\    out->slots[2] = (void*)fake_open;
+        \\    out->slots[3] = (void*)fake_close;
+        \\    out->slots[4] = (void*)fake_noop;
+        \\    out->slots[5] = (void*)fake_noop;
+        \\    out->slots[6] = NULL;
+        \\    out->slots[7] = (void*)fake_noop;
+        \\    out->slots[8] = (void*)fake_noop;
+        \\    *written = sizeof(FakeEngineV2);
+        \\    return 0;
+        \\}}
     , .{ @sizeOf(qe.Engine), qe.version });
     defer gpa.free(ok_src);
 
@@ -2858,6 +2896,163 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
     defer gpa.free(ok_out);
     const ok_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_ok_engine.c", ok_out, ok_src);
     defer gpa.free(ok_path);
+
+    // 3. #896 exception: external comparison plugin exporting ONLY `mlx_serve_engine_v1` loads via
+    //    the single-owner copy-out compatibility reader, validates every slot via acceptCode,
+    //    copies Info/Verdict/Stats/Event into host memory immediately (even when plugin poisons
+    //    its buffers on close), and delivers a full streaming round-trip.
+    const v1_compat_src = try std.fmt.allocPrint(gpa,
+        \\#include <stdint.h>
+        \\#include <stddef.h>
+        \\#include <string.h>
+        \\typedef struct {{ const char* ptr; size_t len; }} Str;
+        \\typedef struct {{ const uint32_t* ptr; size_t len; }} SpanU32;
+        \\typedef struct {{ uint8_t code; Str why; }} VerdictV1;
+        \\typedef struct {{ uint32_t size; Str name; Str version; uint64_t caps; uint8_t threading; uint32_t ctx; uint32_t conc; uint32_t emb; SpanU32 eos; Str startup; uint32_t vocab; }} InfoV1;
+        \\typedef struct {{ uint32_t size; uint64_t rounds; uint64_t drafted; uint64_t accepted; uint64_t prefill_ns; uint64_t decode_ns; Str spec_mode; Str telemetry_json; }} StatsV1;
+        \\typedef struct {{
+        \\    uint32_t size; uint8_t kind; uint32_t cached; SpanU32 tokens;
+        \\    struct {{ const void* ptr; size_t len; }} logprobs;
+        \\    uint8_t reason; const StatsV1* stats; VerdictV1 verdict;
+        \\    uint32_t prompt_tokens;
+        \\    struct {{ const void* ptr; size_t len; }} prompt_logprobs;
+        \\    uint32_t constraint_at; uint32_t constraint_offset; Str finish_details;
+        \\    uint64_t loop_trim_start; uint64_t refused_needed; uint64_t refused_available;
+        \\    SpanU32 codes; struct {{ const float* ptr; size_t len; }} samples; uint32_t sample_rate;
+        \\}} EventV1;
+        \\typedef struct {{ void* ctx; uint8_t (*event)(void* ctx, uint64_t id, const EventV1* ev); }} SinkV1;
+        \\static int g_handle = 7;
+        \\static char g_name[32] = "default-mlx-v1";
+        \\static char g_ver[16] = "0.33.0";
+        \\static char g_startup[32] = "v1-startup";
+        \\static uint32_t g_eos[2] = {{ 2, 3 }};
+        \\static int fake_probe(Str a, Str b, VerdictV1* out) {{ (void)a; (void)b; if (out) {{ out->code = 0; out->why.ptr = NULL; out->why.len = 0; }} return 1; }}
+        \\static VerdictV1 fake_load_bytes(const void* o, uint64_t* bytes) {{ (void)o; if (bytes) *bytes = 0; VerdictV1 v = {{0, {{NULL, 0}}}}; return v; }}
+        \\static void* fake_open(const void* o, InfoV1* info, VerdictV1* out) {{
+        \\    (void)o;
+        \\    if (info) {{
+        \\        memset(info, 0, sizeof(*info));
+        \\        info->size = sizeof(InfoV1);
+        \\        info->name.ptr = g_name; info->name.len = strlen(g_name);
+        \\        info->version.ptr = g_ver; info->version.len = strlen(g_ver);
+        \\        info->threading = 0;
+        \\        info->ctx = 256;
+        \\        info->conc = 1;
+        \\        info->eos.ptr = g_eos; info->eos.len = 2;
+        \\        info->startup.ptr = g_startup; info->startup.len = strlen(g_startup);
+        \\        info->vocab = 64;
+        \\    }}
+        \\    if (out) {{ out->code = 0; out->why.ptr = NULL; out->why.len = 0; }}
+        \\    return &g_handle;
+        \\}}
+        \\static void fake_close(void* h) {{
+        \\    (void)h;
+        \\    /* Poison plugin buffers to prove host copied everything out at open/event time. */
+        \\    memset(g_name, 'Z', sizeof(g_name) - 1);
+        \\    memset(g_startup, 'Z', sizeof(g_startup) - 1);
+        \\}}
+        \\static VerdictV1 fake_submit(void* h, uint64_t id, const void* r, SinkV1 sink) {{
+        \\    (void)h; (void)r;
+        \\    EventV1 pre; memset(&pre, 0, sizeof(pre)); pre.size = sizeof(pre); pre.kind = 0; pre.prompt_tokens = 3;
+        \\    sink.event(sink.ctx, id, &pre);
+        \\    uint32_t toks[2] = {{ 200, 203 }};
+        \\    EventV1 tev; memset(&tev, 0, sizeof(tev)); tev.size = sizeof(tev); tev.kind = 1;
+        \\    tev.tokens.ptr = toks; tev.tokens.len = 2;
+        \\    sink.event(sink.ctx, id, &tev);
+        \\    char sm[16] = "v1-spec";
+        \\    StatsV1 st; memset(&st, 0, sizeof(st)); st.size = sizeof(st); st.rounds = 2; st.drafted = 4; st.accepted = 3;
+        \\    st.spec_mode.ptr = sm; st.spec_mode.len = 7;
+        \\    EventV1 fin; memset(&fin, 0, sizeof(fin)); fin.size = sizeof(fin); fin.kind = 2; fin.reason = 0; fin.stats = &st;
+        \\    sink.event(sink.ctx, id, &fin);
+        \\    memset(sm, 'X', 7);
+        \\    VerdictV1 ok = {{0, {{NULL, 0}}}};
+        \\    return ok;
+        \\}}
+        \\static void fake_cancel(void* h, uint64_t id) {{ (void)h; (void)id; }}
+        \\static void fake_status(void* h, void* out) {{ (void)h; (void)out; }}
+        \\static void fake_memory(void* h, void* out) {{ (void)h; (void)out; }}
+        \\typedef struct {{ uint32_t size; uint32_t version; void* slots[20]; }} EngineV1;
+        \\const EngineV1 mlx_serve_engine_v1 = {{
+        \\    .size = {d}u,
+        \\    .version = 1u,
+        \\    .slots = {{
+        \\        (void*)fake_probe,
+        \\        (void*)fake_load_bytes,
+        \\        (void*)fake_open,
+        \\        (void*)fake_close,
+        \\        (void*)fake_submit,
+        \\        (void*)fake_cancel,
+        \\        NULL,
+        \\        (void*)fake_status,
+        \\        (void*)fake_memory,
+        \\    }},
+        \\}};
+    , .{@sizeOf(qe.v1.Engine)});
+    defer gpa.free(v1_compat_src);
+    const v1_compat_out = try std.fmt.allocPrint(gpa, "libfake_mlx_v1_compat{s}", .{suffix});
+    defer gpa.free(v1_compat_out);
+    const v1_compat_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_mlx_v1_compat.c", v1_compat_out, v1_compat_src);
+    defer gpa.free(v1_compat_path);
+
+    var v1_host = try qs.EngineHost.openDynamic(gpa, v1_compat_path, .{ .model_dir = ok_dir }, 0, &verdict);
+    try std.testing.expectEqual(@as(u32, 1), v1_host.abiVersion());
+    try std.testing.expectEqualStrings("default-mlx-v1", v1_host.info.nameSlice());
+    try std.testing.expectEqualStrings("0.33.0", v1_host.info.versionSlice());
+    try std.testing.expectEqualStrings("v1-startup", v1_host.info.startupSlice());
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, v1_host.info.eosSlice());
+    // Run a streaming request through the v1 copy-out bridge and verify tokens + deep-copied stats.
+    var bridge = qs.RequestBridge.init(std.testing.io, null);
+    const prompt_v1 = [_]u32{ 1, 2, 3 };
+    const req_v1: qe.Request = .{ .prompt = qe.span(u32, &prompt_v1), .max_tokens = 4 };
+    const sv1 = v1_host.submit(1, &req_v1, bridge.sink());
+    try std.testing.expect(sv1.isOk());
+    const p1 = bridge.next();
+    try std.testing.expectEqual(@as(u32, 200), p1.token.ev.token_id);
+    const p2 = bridge.next();
+    try std.testing.expectEqual(@as(u32, 203), p2.token.ev.token_id);
+    const p3 = bridge.next();
+    try std.testing.expectEqual(qe.Reason.stop, p3.finished.reason);
+    try std.testing.expectEqualStrings("v1-spec", p3.finished.stats.specMode());
+    try std.testing.expectEqual(@as(u64, 4), p3.finished.stats.drafted);
+    try std.testing.expectEqual(@as(u64, 3), p3.finished.stats.accepted);
+    // Keep a value copy of host.info before closing (which poisons plugin static strings).
+    const copied_info = v1_host.info;
+    v1_host.close();
+    try std.testing.expectEqualStrings("default-mlx-v1", copied_info.nameSlice());
+    try std.testing.expectEqualStrings("v1-startup", copied_info.startupSlice());
+
+    // A malformed `mlx_serve_engine_v1` with a data pointer slot MUST be refused by acceptCode.
+    const v1_bad_slot_src = try std.fmt.allocPrint(gpa,
+        \\#include <stdint.h>
+        \\#include <stddef.h>
+        \\static unsigned char g_bad_v1_data[64] = {{0x99}};
+        \\static void fake_noop(void) {{}}
+        \\typedef struct {{ uint32_t size; uint32_t version; void* slots[20]; }} EngineV1;
+        \\const EngineV1 mlx_serve_engine_v1 = {{
+        \\    .size = {d}u,
+        \\    .version = 1u,
+        \\    .slots = {{
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        (void*)g_bad_v1_data,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        NULL,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\    }},
+        \\}};
+    , .{@sizeOf(qe.v1.Engine)});
+    defer gpa.free(v1_bad_slot_src);
+    const v1_bad_out = try std.fmt.allocPrint(gpa, "libfake_mlx_v1_badslot{s}", .{suffix});
+    defer gpa.free(v1_bad_out);
+    const v1_bad_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_mlx_v1_badslot.c", v1_bad_out, v1_bad_slot_src);
+    defer gpa.free(v1_bad_path);
+    try std.testing.expectError(
+        error.InvalidEngineAbi,
+        qs.EngineHost.openDynamic(gpa, v1_bad_path, .{ .model_dir = ok_dir }, 0, &verdict),
+    );
 
     // fsopen.checkLoadable preflight must refuse FIFOs (non-blocking), directories, @rpath, and
     // bare library names (no '/') with EngineLoadFailed BEFORE dlopen (on unpatched main,
@@ -3072,9 +3267,9 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
             .accepted = 8,
             .prefill_ns = 100,
             .decode_ns = 200,
-            .spec_mode = qe.Str.of("dflash2"),
+            .spec_mode = qe.encodeStrTrunc(qe.MAX_SPEC_MODE_BYTES, "dflash2"),
         };
-        const cap = qs.diag.CapturedStats.capture(&short_stats);
+        const cap = qs.diag.CapturedStats.capture(short_stats);
         try std.testing.expect(cap.present);
         try std.testing.expectEqual(@as(u64, 5), cap.rounds);
         try std.testing.expectEqual(@as(u64, 10), cap.drafted);
@@ -3085,14 +3280,13 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
     // 2. Known times + Stats -> exact six columns and all keys in request line,
     //    AND deep copy through RequestBridge.sink().event(.finished) when engine mutates Stats right after callback.
     {
-        var st_buf = [_]u8{ 's', 'p', 'e', 'c', 'u', 'l', 'a', 't', 'i', 'v', 'e' };
         var raw_stats: qe.Stats = .{
             .rounds = 42,
             .drafted = 100,
             .accepted = 47,
             .prefill_ns = 123,
             .decode_ns = 456,
-            .spec_mode = qe.Str.of(&st_buf),
+            .spec_mode = qe.encodeStrTrunc(qe.MAX_SPEC_MODE_BYTES, "speculative"),
         };
         var bridge = qs.RequestBridge.init(std.testing.io, null);
         const s = bridge.sink();
@@ -3100,11 +3294,11 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
             .kind = .finished,
             .reason = .length,
             .prompt_tokens = 1000,
-            .stats = &raw_stats,
+            .has_stats = 1,
+            .stats = raw_stats,
         };
         _ = s.event(s.ctx, 7, &fin_ev);
-        // Engine immediately overwrites its Stats struct & spec_mode bytes after callback returns.
-        @memset(&st_buf, 'X');
+        // Engine immediately overwrites its Stats struct after callback returns.
         raw_stats.rounds = 9999;
         raw_stats.drafted = 1;
         raw_stats.accepted = 0;
@@ -3154,7 +3348,7 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
             .t_first_ns = 500_000_000,
             .t_last_ns = 500_000_000,
             .t_end_ns = 600_000_000,
-            .stats = qs.diag.CapturedStats.capture(null),
+            .stats = .{},
             .peak_bytes = null,
         });
         try std.testing.expectEqualStrings(
@@ -3166,8 +3360,8 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
     // 4. 40-byte spec_mode prints cut with '~' at byte 32.
     {
         const long_mode = "0123456789012345678901234567890123456789"; // 40 bytes
-        const raw_stats: qe.Stats = .{ .rounds = 1, .drafted = 0, .accepted = 0, .spec_mode = qe.Str.of(long_mode) };
-        const cap = qs.diag.CapturedStats.capture(&raw_stats);
+        const raw_stats: qe.Stats = .{ .rounds = 1, .drafted = 0, .accepted = 0, .spec_mode = qe.encodeStrTrunc(qe.MAX_SPEC_MODE_BYTES, long_mode) };
+        const cap = qs.diag.CapturedStats.capture(raw_stats);
         try std.testing.expectEqual(@as(usize, 32), cap.specMode().len);
         try std.testing.expectEqual(@as(u8, '~'), cap.specMode()[31]);
         try std.testing.expectEqualStrings("0123456789012345678901234567890~", cap.specMode());
@@ -3281,24 +3475,24 @@ test "diag: 600-byte open refusal prints whole, 5000-byte refusal prints cut wit
         }
 
         fn openRefuse(o: *const qe.Open, _: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
-            o.host.log(o.host.ctx, 1, qe.Str.of("during-open-info"));
-            out.* = .{ .code = .failed, .why = qe.Str.of(refuse_msg) };
+            const lm = qe.LogMsg.from(1, "during-open-info");
+            o.host.log(o.host.ctx, &lm);
+            out.* = qe.Verdict.named(.failed, refuse_msg);
             return null;
         }
 
         fn openOk(o: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
             saved_host = o.host;
-            o.host.log(o.host.ctx, 1, qe.Str.of("during-open-info"));
+            const lm = qe.LogMsg.from(1, "during-open-info");
+            o.host.log(o.host.ctx, &lm);
             info.* = .{
-                .name = qe.Str.of("log-test"),
-                .version = qe.Str.of("1.0"),
+                .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, "log-test"),
+                .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "1.0"),
                 .caps = .{},
                 .threading = .own_thread,
                 .context_window = 128,
                 .max_concurrent = 1,
                 .embedding_dims = 0,
-                .eos = .{},
-                .startup = qe.Str.of(""),
                 .vocab_size = 16,
             };
             out.* = qe.Verdict.ok;
@@ -3316,7 +3510,7 @@ test "diag: 600-byte open refusal prints whole, 5000-byte refusal prints cut wit
     tbl_refuse.open = LogCapture.openRefuse;
     var v600: qe.Verdict = .{};
     try std.testing.expectError(error.EngineOpenFailed, qs.EngineHost.open(gpa, &tbl_refuse, .{ .model_dir = "m", .log_fn = LogCapture.logCb }, 0, &v600));
-    try std.testing.expectEqualStrings(msg600, qe.items(u8, v600.why));
+    try std.testing.expectEqualStrings(msg600, v600.whySlice());
 
     // 2. 5000-byte refusal cut at 4096 bytes with trailing '~'.
     const msg5000 = try gpa.alloc(u8, 5000);
@@ -3325,7 +3519,7 @@ test "diag: 600-byte open refusal prints whole, 5000-byte refusal prints cut wit
     LogCapture.refuse_msg = msg5000;
     var v5000: qe.Verdict = .{};
     try std.testing.expectError(error.EngineOpenFailed, qs.EngineHost.open(gpa, &tbl_refuse, .{ .model_dir = "m", .log_fn = LogCapture.logCb }, 0, &v5000));
-    const why5000 = qe.items(u8, v5000.why);
+    const why5000 = v5000.whySlice();
     try std.testing.expectEqual(@as(usize, qs.engine_host.MAX_OPEN_WHY_BYTES), why5000.len);
     try std.testing.expectEqual(@as(u8, '~'), why5000[why5000.len - 1]);
 
@@ -3339,8 +3533,10 @@ test "diag: 600-byte open refusal prints whole, 5000-byte refusal prints cut wit
     var host = try qs.EngineHost.open(gpa, &tbl_ok, .{ .model_dir = "m", .log_fn = LogCapture.logCb }, 0, null);
     defer host.close();
     const hcb = LogCapture.saved_host.?;
-    hcb.log(hcb.ctx, 1, qe.Str.of("after-open-info"));
-    hcb.log(hcb.ctx, 2, qe.Str.of("after-open-warn"));
+    const lm_info = qe.LogMsg.from(1, "after-open-info");
+    const lm_warn = qe.LogMsg.from(2, "after-open-warn");
+    hcb.log(hcb.ctx, &lm_info);
+    hcb.log(hcb.ctx, &lm_warn);
     try std.testing.expectEqual(@as(u32, 1), LogCapture.open_info_seen.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 0), LogCapture.post_info_seen.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 1), LogCapture.post_warn_seen.load(.monotonic));
@@ -4783,8 +4979,8 @@ test "#1028: EngineHost.open refuses over-budget model via load_bytes BEFORE cal
         fn memory(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
             out.* = .{};
         }
-        fn reportJson(_: *anyopaque, _: qe.Report, out: *qe.Str) callconv(.c) void {
-            out.* = .{};
+        fn reportJson(_: *anyopaque, _: qe.Report, _: ?[*]u8, _: usize) callconv(.c) usize {
+            return 0;
         }
         fn trim(_: *anyopaque, _: u64) callconv(.c) u64 {
             return 0;
@@ -4811,7 +5007,6 @@ test "#1028: EngineHost.open refuses over-budget model via load_bytes BEFORE cal
             .token_bytes = null,
             .chat_template = null,
             .render = null,
-            .admission = null,
             .context_for = null,
         };
     };
@@ -4826,7 +5021,7 @@ test "#1028: EngineHost.open refuses over-budget model via load_bytes BEFORE cal
         }, 0, &v),
     );
     try std.testing.expectEqual(@as(usize, 0), Spy.open_calls);
-    try std.testing.expect(std.mem.indexOf(u8, qe.items(u8, v.why), "load_bytes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "load_bytes") != null);
 }
 
 test "#1028: EngineHost.openDynamic narrows qs_ext_set_memory_budget BEFORE table.open and resets on error/close" {
@@ -4847,8 +5042,8 @@ test "#1028: EngineHost.openDynamic narrows qs_ext_set_memory_budget BEFORE tabl
         \\#include <stdint.h>
         \\#include <stddef.h>
         \\#include <string.h>
-        \\typedef struct {{ const char* ptr; size_t len; }} Str;
-        \\typedef struct {{ uint8_t code; Str why; }} Verdict;
+        \\typedef struct {{ uint8_t code; uint8_t _p0[3]; uint8_t why[4097]; uint8_t _p1[3]; }} VerdictV2;
+        \\typedef struct {{ uint32_t size; uint32_t vocab_size; uint64_t caps; uint8_t threading; uint8_t _p[3]; uint32_t ctx; uint32_t conc; uint32_t emb; uint32_t eos_len; uint32_t eos[32]; uint8_t name[64]; uint8_t version[32]; uint8_t startup[256]; uint8_t _p1[4]; }} InfoV2;
         \\static int g_dummy_handle = 1;
         \\static uint64_t g_cur_budget = 0;
         \\static uint64_t g_seen_in_open = 0;
@@ -4861,48 +5056,55 @@ test "#1028: EngineHost.openDynamic narrows qs_ext_set_memory_budget BEFORE tabl
         \\uint64_t fake_cur_budget(void) {{ return g_cur_budget; }}
         \\uint64_t fake_seen_in_open(void) {{ return g_seen_in_open; }}
         \\uint64_t fake_set_calls(void) {{ return g_set_calls; }}
-        \\static Verdict fake_load_bytes(const void* o, uint64_t* out_bytes) {{
+        \\static VerdictV2 fake_load_bytes(const void* o, uint64_t* out_bytes) {{
         \\    (void)o;
         \\    if (out_bytes) *out_bytes = 0;
-        \\    Verdict v = {{0, {{NULL, 0}}}};
+        \\    VerdictV2 v; memset(&v, 0, sizeof(v));
         \\    return v;
         \\}}
-        \\static void* fake_open(const void* o, void* info, Verdict* out) {{
-        \\    (void)o; (void)info;
+        \\static void* fake_open(const void* o, InfoV2* info, VerdictV2* out) {{
+        \\    (void)o;
         \\    g_seen_in_open = g_cur_budget;
         \\    if (g_cur_budget < (16ull * 1024ull * 1024ull)) {{
         \\        static const char msg[] = "weight alloc exceeds narrowed budget";
         \\        if (out) {{
+        \\            memset(out, 0, sizeof(*out));
         \\            out->code = 4;
-        \\            out->why.ptr = msg;
-        \\            out->why.len = sizeof(msg) - 1;
+        \\            memcpy(out->why, msg, sizeof(msg) - 1);
         \\        }}
         \\        return NULL;
+        \\    }}
+        \\    if (info) {{
+        \\        memset(info, 0, sizeof(*info));
+        \\        info->size = sizeof(InfoV2);
+        \\        info->vocab_size = 32;
+        \\        info->threading = 0;
+        \\        info->ctx = 128;
+        \\        info->conc = 1;
+        \\        memcpy(info->name, "budget-v2", 9);
         \\    }}
         \\    return &g_dummy_handle;
         \\}}
         \\static void fake_close(void* h) {{ (void)h; }}
         \\static void fake_noop(void) {{}}
-        \\typedef struct {{
-        \\    uint32_t size;
-        \\    uint32_t version;
-        \\    void* slots[24];
-        \\}} FakeEngine;
-        \\const FakeEngine qs_engine_v1 = {{
-        \\    .size = {d}u,
-        \\    .version = {d}u,
-        \\    .slots = {{
-        \\        (void*)fake_noop,
-        \\        (void*)fake_load_bytes,
-        \\        (void*)fake_open,
-        \\        (void*)fake_close,
-        \\        (void*)fake_noop,
-        \\        (void*)fake_noop,
-        \\        NULL,
-        \\        (void*)fake_noop,
-        \\        (void*)fake_noop,
-        \\    }},
-        \\}};
+        \\typedef struct {{ uint32_t size; uint32_t version; void* slots[19]; }} FakeEngineV2;
+        \\int qs_engine_plugin_init_v2(FakeEngineV2* out, uint32_t cap, uint32_t* written) {{
+        \\    if (!out || !written || cap < sizeof(FakeEngineV2)) return -1;
+        \\    memset(out, 0, sizeof(*out));
+        \\    out->size = {d}u;
+        \\    out->version = {d}u;
+        \\    out->slots[0] = (void*)fake_noop;
+        \\    out->slots[1] = (void*)fake_load_bytes;
+        \\    out->slots[2] = (void*)fake_open;
+        \\    out->slots[3] = (void*)fake_close;
+        \\    out->slots[4] = (void*)fake_noop;
+        \\    out->slots[5] = (void*)fake_noop;
+        \\    out->slots[6] = NULL;
+        \\    out->slots[7] = (void*)fake_noop;
+        \\    out->slots[8] = (void*)fake_noop;
+        \\    *written = sizeof(FakeEngineV2);
+        \\    return 0;
+        \\}}
     , .{ @sizeOf(qe.Engine), qe.version });
     defer gpa.free(c_src);
 
@@ -4932,7 +5134,7 @@ test "#1028: EngineHost.openDynamic narrows qs_ext_set_memory_budget BEFORE tabl
             .memory_budget = 8 * 1024 * 1024,
         }, 0, &v),
     );
-    try std.testing.expect(std.mem.indexOf(u8, qe.items(u8, v.why), "narrowed budget") != null);
+    try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), "narrowed budget") != null);
 
     var probe_lib = try std.DynLib.open(lib_path);
     const get_cur = probe_lib.lookup(*const fn () callconv(.c) u64, "fake_cur_budget").?;
@@ -5295,4 +5497,339 @@ test "http (#1576): exclusive port binding rejects duplicate and wildcard/loopba
         try std.testing.expect(std.mem.indexOf(u8, other, "127.0.0.1:8080") != null);
         try std.testing.expect(std.mem.indexOf(u8, other, "AccessDenied") != null);
     }
+}
+
+test "#896: RequestBridge refuses bad Event enum/bool bytes, short events, and oversized events via copyIn" {
+    const io = std.testing.io;
+    const term_ev: qe.Event = .{ .kind = .finished, .reason = .stop, .verdict = .ok };
+
+    // 1. Bad EventKind byte (99) -> returns .stop without finishing early; valid terminal .finished completes as .failed.
+    {
+        var bridge = qs.RequestBridge.init(io, null);
+        const s = bridge.sink();
+        const base_ev: qe.Event = .{};
+        var raw_bytes: [@sizeOf(qe.Event)]u8 align(@alignOf(qe.Event)) = std.mem.asBytes(&base_ev).*;
+        raw_bytes[@offsetOf(qe.Event, "kind")] = 99;
+        const act = s.event(s.ctx, 1, @ptrCast(&raw_bytes));
+        try std.testing.expectEqual(qe.Action.stop, act);
+        try std.testing.expect(!bridge.finished_atomic.load(.acquire));
+        _ = s.event(s.ctx, 1, &term_ev);
+        const term = bridge.waitFinished();
+        try std.testing.expectEqual(qe.Reason.failed, term.reason);
+        try std.testing.expectEqual(qe.Verdict.Code.failed, term.verdict.code);
+    }
+
+    // 2. Bad Verdict.Code byte inside Event.verdict -> refused; stays alive until valid .finished.
+    {
+        var bridge = qs.RequestBridge.init(io, null);
+        const s = bridge.sink();
+        const base_ev: qe.Event = .{ .kind = .finished };
+        var raw_bytes: [@sizeOf(qe.Event)]u8 align(@alignOf(qe.Event)) = std.mem.asBytes(&base_ev).*;
+        raw_bytes[@offsetOf(qe.Event, "verdict") + @offsetOf(qe.Verdict, "code")] = 77;
+        const act = s.event(s.ctx, 2, @ptrCast(&raw_bytes));
+        try std.testing.expectEqual(qe.Action.stop, act);
+        try std.testing.expect(!bridge.finished_atomic.load(.acquire));
+        _ = s.event(s.ctx, 2, &term_ev);
+        const term = bridge.waitFinished();
+        try std.testing.expectEqual(qe.Reason.failed, term.reason);
+        try std.testing.expectEqual(qe.Verdict.Code.failed, term.verdict.code);
+    }
+
+    // 3. Invalid has_stats wire bool byte (2) -> refused; stays alive until valid .finished.
+    {
+        var bridge = qs.RequestBridge.init(io, null);
+        const s = bridge.sink();
+        const base_ev: qe.Event = .{ .kind = .finished };
+        var raw_bytes: [@sizeOf(qe.Event)]u8 align(@alignOf(qe.Event)) = std.mem.asBytes(&base_ev).*;
+        raw_bytes[@offsetOf(qe.Event, "has_stats")] = 2;
+        const act = s.event(s.ctx, 3, @ptrCast(&raw_bytes));
+        try std.testing.expectEqual(qe.Action.stop, act);
+        try std.testing.expect(!bridge.finished_atomic.load(.acquire));
+        _ = s.event(s.ctx, 3, &term_ev);
+        const term = bridge.waitFinished();
+        try std.testing.expectEqual(qe.Reason.failed, term.reason);
+    }
+
+    // 4. Short Event (16 bytes right before a PROT_NONE guard page) -> refused after reading 4-byte size.
+    {
+        const page_sz: usize = 65536;
+        const mapping = try std.posix.mmap(
+            null,
+            page_sz * 2,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        defer std.posix.munmap(mapping);
+        const guard_slice: []align(std.heap.page_size_min) u8 = @alignCast(mapping[page_sz..][0..page_sz]);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.mprotect(@ptrCast(guard_slice.ptr), guard_slice.len, .{}));
+
+        const short_ptr = mapping.ptr + (page_sz - 16);
+        const short_sz: u32 = 16;
+        @memcpy(short_ptr[0..4], std.mem.asBytes(&short_sz));
+
+        var bridge = qs.RequestBridge.init(io, null);
+        const s = bridge.sink();
+        const act = s.event(s.ctx, 4, @ptrCast(@alignCast(short_ptr)));
+        try std.testing.expectEqual(qe.Action.stop, act);
+        try std.testing.expect(!bridge.finished_atomic.load(.acquire));
+        _ = s.event(s.ctx, 4, &term_ev);
+        const term = bridge.waitFinished();
+        try std.testing.expectEqual(qe.Reason.failed, term.reason);
+    }
+
+    // 5. Oversized Event (W2-class layout mismatch: size = @sizeOf(Event) + 128) -> refused cleanly.
+    {
+        var bridge = qs.RequestBridge.init(io, null);
+        const s = bridge.sink();
+        const base_ev: qe.Event = .{ .kind = .finished };
+        var raw_bytes: [@sizeOf(qe.Event)]u8 align(@alignOf(qe.Event)) = std.mem.asBytes(&base_ev).*;
+        const big_sz: u32 = @sizeOf(qe.Event) + 128;
+        @memcpy(raw_bytes[0..4], std.mem.asBytes(&big_sz));
+        const act = s.event(s.ctx, 5, @ptrCast(&raw_bytes));
+        try std.testing.expectEqual(qe.Action.stop, act);
+        try std.testing.expect(!bridge.finished_atomic.load(.acquire));
+        _ = s.event(s.ctx, 5, &term_ev);
+        const term = bridge.waitFinished();
+        try std.testing.expectEqual(qe.Reason.failed, term.reason);
+    }
+
+    // 6. B1 multi-threaded lifetime test (v2 path, TSan + std.testing.allocator):
+    //    Producer thread sends bad event -> gets .stop -> sends extra non-terminal event (ignored)
+    //    -> delivers valid terminal .finished. Main thread waits on waitFinished() and immediately
+    //    frees the heap-allocated RequestBridge before joining the producer (same order as ActiveGeneration.deinit).
+    {
+        const gpa = std.testing.allocator;
+        const bridge = try gpa.create(qs.RequestBridge);
+        bridge.* = qs.RequestBridge.init(io, null);
+        const s = bridge.sink();
+
+        const Producer = struct {
+            fn run(sink: qe.Sink) void {
+                const base_ev: qe.Event = .{};
+                var bad: [@sizeOf(qe.Event)]u8 align(@alignOf(qe.Event)) = std.mem.asBytes(&base_ev).*;
+                bad[@offsetOf(qe.Event, "kind")] = 99;
+                const a1 = sink.event(sink.ctx, 6, @ptrCast(&bad));
+                std.debug.assert(a1 == .stop);
+
+                // Extra non-terminal event after .stop must be ignored and return .stop.
+                var tok_ev: qe.Event = .{ .kind = .tokens };
+                tok_ev.setTokens(&.{42});
+                const a2 = sink.event(sink.ctx, 6, &tok_ev);
+                std.debug.assert(a2 == .stop);
+
+                // Engine delivers valid terminal .finished after .stop (matching real runtime).
+                const fin: qe.Event = .{ .kind = .finished, .reason = .stop, .verdict = .ok };
+                _ = sink.event(sink.ctx, 6, &fin);
+            }
+        };
+        const t = try std.Thread.spawn(.{}, Producer.run, .{s});
+        const term = bridge.waitFinished();
+        // Destroy bridge immediately after waitFinished(), BEFORE joining t (mirrors ActiveGeneration.deinit).
+        gpa.destroy(bridge);
+        t.join();
+        try std.testing.expectEqual(qe.Reason.failed, term.reason);
+        try std.testing.expectEqual(qe.Verdict.Code.failed, term.verdict.code);
+    }
+}
+
+test "#896: V1CompatAdapter handles min_size (160B) v1 table, short v1 Event (88B), and bad v1 EventKind without leak" {
+    const gpa = std.testing.allocator;
+    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+
+    // Compile a dynamic plugin exporting a 160-byte (min_size, no context_for) mlx_serve_engine_v1
+    // table that emits either a short 88-byte finished Event (prompt[0]==1) or a bad EventKind=99
+    // (prompt[0]==2). Using std.testing.allocator proves zero V1SinkBridge leak on bad EventKind.
+    const c_src =
+        \\#include <stdint.h>
+        \\#include <stdbool.h>
+        \\#include <stddef.h>
+        \\#include <string.h>
+        \\typedef struct { const uint8_t* ptr; size_t len; } Str;
+        \\typedef struct { const uint32_t* ptr; size_t len; } SpanU32;
+        \\typedef struct { uint8_t code; uint8_t _p[7]; Str why; } VerdictV1;
+        \\typedef struct { uint32_t size; uint32_t _p; void* ctx; void (*log)(void*, uint8_t, Str); void (*wake)(void*); void (*progress)(void*, uint8_t, int64_t); } HostV1;
+        \\typedef struct { uint32_t size; uint32_t _p; Str a; Str b; Str c; uint32_t ctx; uint32_t mc; uint64_t mb; Str s; Str o; const HostV1* host; } OpenV1;
+        \\typedef struct { uint32_t size; uint32_t _p; Str name; Str ver; uint64_t caps; uint8_t threading; uint8_t _p2[3]; uint32_t cw; uint32_t mc; uint32_t ed; SpanU32 eos; Str startup; uint32_t vocab; uint32_t _p3; } InfoV1;
+        \\typedef struct { uint32_t size; uint32_t _p; SpanU32 prompt; uint8_t rest[184]; } RequestV1;
+        \\typedef struct { uint32_t size; uint8_t kind; uint8_t _p0[3]; uint32_t cached; uint32_t _p1; SpanU32 tokens; SpanU32 logprobs; uint8_t reason; uint8_t _p2[7]; const void* stats; VerdictV1 verdict; } ShortEventV1;
+        \\_Static_assert(sizeof(ShortEventV1) == 88, "ShortEventV1 must be 88 bytes");
+        \\typedef struct { void* ctx; uint8_t (*event)(void*, uint64_t, const void*); } SinkV1;
+        \\typedef struct { uint32_t size; uint32_t version; void* slots[19]; } MinEngineV1;
+        \\_Static_assert(sizeof(MinEngineV1) == 160, "MinEngineV1 must be 160 bytes");
+        \\static int g_dummy = 1;
+        \\static bool v1_probe(Str a, Str b, VerdictV1* out) { (void)a; (void)b; (void)out; return true; }
+        \\static VerdictV1 v1_load_bytes(const OpenV1* o, uint64_t* b) { (void)o; *b = 1024; VerdictV1 v = {0}; return v; }
+        \\static void* v1_open(const OpenV1* o, InfoV1* info, VerdictV1* out) {
+        \\    (void)o; (void)out;
+        \\    memset(info, 0, sizeof(*info));
+        \\    info->size = sizeof(*info);
+        \\    info->name.ptr = (const uint8_t*)"v1-short"; info->name.len = 8;
+        \\    info->ver.ptr = (const uint8_t*)"1.0"; info->ver.len = 3;
+        \\    info->threading = 0; info->cw = 1024; info->mc = 1; info->vocab = 100;
+        \\    return &g_dummy;
+        \\}
+        \\static void v1_close(void* e) { (void)e; }
+        \\static VerdictV1 v1_submit(void* e, uint64_t id, const RequestV1* r, SinkV1 sink) {
+        \\    (void)e;
+        \\    ShortEventV1 ev;
+        \\    memset(&ev, 0, sizeof(ev));
+        \\    ev.size = sizeof(ev); /* 88 bytes: omits prompt_tokens..sample_rate */
+        \\    uint32_t mode = (r->prompt.ptr && r->prompt.len > 0) ? r->prompt.ptr[0] : 1u;
+        \\    if (mode == 2u) {
+        \\        /* B1: send bad EventKind=99 -> expect .stop (1), then an extra prefilled event
+        \\           (ignored, returns .stop), then valid terminal .finished like the real runtime. */
+        \\        ev.kind = 99u;
+        \\        uint8_t act1 = sink.event(sink.ctx, id, &ev);
+        \\        if (act1 != 1u) { VerdictV1 bad = {4u, {0}, {NULL, 0}}; return bad; }
+        \\        ev.kind = 0u; /* prefilled */
+        \\        uint8_t act2 = sink.event(sink.ctx, id, &ev);
+        \\        if (act2 != 1u) { VerdictV1 bad = {4u, {0}, {NULL, 0}}; return bad; }
+        \\        ev.kind = 2u; /* finished */
+        \\        ev.reason = 0u; /* stop */
+        \\        sink.event(sink.ctx, id, &ev);
+        \\    } else {
+        \\        ev.kind = 2u; /* finished */
+        \\        ev.cached = 7u;
+        \\        ev.reason = 0u; /* stop */
+        \\        sink.event(sink.ctx, id, &ev);
+        \\    }
+        \\    VerdictV1 v = {0};
+        \\    return v;
+        \\}
+        \\static void v1_cancel(void* e, uint64_t id) { (void)e; (void)id; }
+        \\static void v1_status(void* e, void* out) { (void)e; (void)out; }
+        \\static void v1_memory(void* e, void* out) { (void)e; (void)out; }
+        \\const MinEngineV1 mlx_serve_engine_v1 = {
+        \\    .size = 160u,
+        \\    .version = 1u,
+        \\    .slots = {
+        \\        (void*)v1_probe, (void*)v1_load_bytes, (void*)v1_open, (void*)v1_close,
+        \\        (void*)v1_submit, (void*)v1_cancel, NULL,
+        \\        (void*)v1_status, (void*)v1_memory, NULL, NULL,
+        \\        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+        \\    },
+        \\};
+    ;
+    const out_name = try std.fmt.allocPrint(gpa, "libfake_v1_min{s}", .{suffix});
+    defer gpa.free(out_name);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "fake_v1_min.c", .data = c_src });
+    const src_path = try std.fmt.allocPrint(gpa, "{s}/fake_v1_min.c", .{root});
+    defer gpa.free(src_path);
+    const lib_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ root, out_name });
+    defer gpa.free(lib_path);
+    {
+        const res = try std.process.run(gpa, std.testing.io, .{
+            .argv = &.{ "cc", "-shared", "-fPIC", "-O2", src_path, "-o", lib_path },
+        });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try std.testing.expect(res.term == .exited and res.term.exited == 0);
+    }
+
+    var verdict: qe.Verdict = .{};
+    var host = try qs.EngineHost.openDynamic(gpa, lib_path, .{ .model_dir = root }, 0, &verdict);
+    defer host.close();
+    try std.testing.expectEqual(@as(u32, 1), host.abiVersion());
+    try std.testing.expectEqualStrings("v1-short", host.servedModelName());
+
+    // 1. Short 88-byte v1 Event succeeds with safe defaults (loop_trim_start=maxInt, cached=7).
+    {
+        var bridge = qs.RequestBridge.init(std.testing.io, null);
+        const prompt = [_]u32{1};
+        const req: qe.Request = .{ .prompt = qe.Span(u32).of(&prompt), .max_tokens = 4 };
+        const sv = host.submit(1, &req, bridge.sink());
+        try std.testing.expect(sv.isOk());
+        const term = bridge.waitFinished();
+        try std.testing.expectEqual(qe.Reason.stop, term.reason);
+        try std.testing.expectEqual(@as(u32, 7), term.cached_tokens);
+    }
+
+    // 2. B1 (v1 path): bad v1 EventKind=99 followed by ignored prefilled + valid terminal .finished
+    //    keeps V1SinkBridge alive until terminal callback (no UAF, no leak under std.testing.allocator/TSan)
+    //    and delivers a single terminal .failed verdict to RequestBridge.
+    {
+        var bridge = qs.RequestBridge.init(std.testing.io, null);
+        const prompt = [_]u32{2};
+        const req: qe.Request = .{ .prompt = qe.Span(u32).of(&prompt), .max_tokens = 4 };
+        const sv = host.submit(2, &req, bridge.sink());
+        try std.testing.expect(sv.isOk());
+        const term = bridge.waitFinished();
+        try std.testing.expectEqual(qe.Reason.failed, term.reason);
+        try std.testing.expectEqual(qe.Verdict.Code.failed, term.verdict.code);
+    }
+}
+
+test "#896 B2: v2 plugin returning Verdict with invalid code=77 maps cleanly to engine_failed without panic" {
+    const gpa = std.testing.allocator;
+    const BadVerdictEngine = struct {
+        var dummy: u8 = 1;
+        fn probe(_: qe.Str, _: qe.Str, _: *qe.Verdict) callconv(.c) bool {
+            return true;
+        }
+        fn loadBytes(_: *const qe.Open, bytes: *u64) callconv(.c) qe.Verdict {
+            bytes.* = 64;
+            var raw: [@sizeOf(qe.Verdict)]u8 align(@alignOf(qe.Verdict)) = @splat(0);
+            raw[@offsetOf(qe.Verdict, "code")] = 77;
+            return @as(*const qe.Verdict, @ptrCast(&raw)).*;
+        }
+        fn open(_: *const qe.Open, info: *qe.Info, _: *qe.Verdict) callconv(.c) ?*anyopaque {
+            info.* = .{
+                .vocab_size = 16,
+                .context_window = 64,
+                .max_concurrent = 1,
+                .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, "bad-verdict"),
+                .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "1.0"),
+            };
+            return @ptrCast(&dummy);
+        }
+        fn close(_: *anyopaque) callconv(.c) void {}
+        fn submit(_: *anyopaque, _: u64, _: *const qe.Request, _: qe.Sink) callconv(.c) qe.Verdict {
+            var raw: [@sizeOf(qe.Verdict)]u8 align(@alignOf(qe.Verdict)) = @splat(0);
+            raw[@offsetOf(qe.Verdict, "code")] = 77;
+            return @as(*const qe.Verdict, @ptrCast(&raw)).*;
+        }
+        fn cancel(_: *anyopaque, _: u64) callconv(.c) void {}
+        fn status(_: *anyopaque, out: *qe.Status) callconv(.c) void {
+            out.* = .{};
+        }
+        fn memory(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+            out.* = .{};
+        }
+        const table: qe.Engine = .{
+            .probe = probe,
+            .load_bytes = loadBytes,
+            .open = open,
+            .close = close,
+            .submit = submit,
+            .cancel = cancel,
+            .status = status,
+            .memory = memory,
+        };
+    };
+
+    var verdict: qe.Verdict = .{};
+    var host = try qs.EngineHost.open(gpa, &BadVerdictEngine.table, .{
+        .model_dir = "synthetic",
+        .memory_budget = 1024,
+    }, 0, &verdict);
+    defer host.close();
+
+    var bridge = qs.RequestBridge.init(std.testing.io, null);
+    const prompt = [_]u32{1};
+    const req: qe.Request = .{ .prompt = qe.Span(u32).of(&prompt), .max_tokens = 4 };
+    const sv = host.submit(1, &req, bridge.sink());
+    try std.testing.expectEqual(qe.Verdict.Code.failed, sv.code);
+    try std.testing.expect(std.mem.indexOf(u8, sv.whySlice(), "invalid Verdict") != null);
+
+    // Must reach mapVerdictError without panicking on an invalid enum tag.
+    const mapped = qs.openai.mapVerdictError(sv);
+    try std.testing.expectEqualStrings("engine_failed", mapped.code.?);
+    try std.testing.expectEqual(std.http.Status.internal_server_error, mapped.status);
 }

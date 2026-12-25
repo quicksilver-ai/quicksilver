@@ -10,7 +10,7 @@ pub const rows = [_]Row{
         .added_by = "PG-V3",
         .scope = &.{""},
         .owners = &.{
-            .{ .path = "src/plugin_boundary.zig" },
+            .{ .path = "packages/fsopen/src/plugin_boundary.zig" },
             .{ .path = "src/backend/cuda_api.zig" },
         },
         .allow = &.{
@@ -34,13 +34,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "test-only extern dlclose for foreign-image RTLD_NOLOAD pin verification",
                 .remover = "none: test file top-level extern decl",
-            },
-            .{
-                .site = .{ .path = "packages/quickserve/src/engine_host.zig", .decl = "EngineHost" },
-                .name = "DynLib",
-                .count = 2,
-                .reason = "quickserve engine host dynamically loads and retains optional qs_engine_v1 / mlx_serve_engine_v1 engine plugin",
-                .remover = "none: quickserve engine plugin host",
             },
         },
         .include_tests = false,
@@ -105,6 +98,39 @@ pub const rows = [_]Row{
             },
         },
     },
+    // Bans direct field access (`.field`), deref (`.*`), and `@field` on pointers to plugin
+    // ABI structs outside the copy-in / struct-definition owners. Tracks function parameters,
+    // typed/untyped variable bindings, `@as`/`@ptrCast`/`@alignCast`/`@constCast`, `if`/`while`/
+    // `for`/`switch` captures, same-file type aliases (`const T = qe.Event`), and same-file
+    // struct fields of type `*const AbiType`. Single-file AST scope: pointer fields or type
+    // aliases declared in another file are not resolved across imports.
+    .{
+        .id = "PLG-COPYIN",
+        .added_by = "#896",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/fsopen/src/plugin_boundary.zig" },
+            .{ .path = "packages/quickengine/src/engine_abi.zig" },
+            .{ .path = "packages/quickengine/src/model_vtable.zig", .decl = "QsModelInfo" },
+            .{ .path = "packages/quickengine/src/model_vtable.zig", .decl = "QsModelVtable" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .no_ptr_field_access_on_abi_types = .{
+                .abi_type_names = &.{
+                    "Event",
+                    "LogMsg",
+                    "Info",
+                    "Stats",
+                    "Engine",
+                    "QsOpDesc",
+                    "QsModelVtable",
+                    "QsModelInfo",
+                },
+            },
+        },
+    },
 };
 
 test "zigcheck (#861): src/x_test.zig with extern \"c\" fn dlopen gives PLG-DLOPEN finding" {
@@ -133,7 +159,7 @@ test "zigcheck (#861): src/x_test.zig with extern \"c\" fn dlopen gives PLG-DLOP
     defer st.deinit(a);
     var rep: zc.Report = .{};
     defer rep.deinit(a);
-    try zc.rules.checkBytes(a, "src/plugin_boundary.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "packages/fsopen/src/plugin_boundary.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
     try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
     try zc.rules.checkBytes(a, "src/x_test.zig", bad_test_file, &single, NO_ALLOW, &st, &rep);
     try st.finalize(a, &single, NO_ALLOW, &rep);
@@ -153,7 +179,7 @@ test "zigcheck (#861): src/x_test.zig with extern \"c\" fn dlopen gives PLG-DLOP
     defer st2.deinit(a);
     var rep2: zc.Report = .{};
     defer rep2.deinit(a);
-    try zc.rules.checkBytes(a, "src/plugin_boundary.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
+    try zc.rules.checkBytes(a, "packages/fsopen/src/plugin_boundary.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
     try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
     try zc.rules.checkBytes(a, "src/x_test.zig", inside_test_only, &single, NO_ALLOW, &st2, &rep2);
     try st2.finalize(a, &single, NO_ALLOW, &rep2);
@@ -182,7 +208,7 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
     try std.testing.expectEqual(@as(usize, 1), dl_row.scope.len);
     try std.testing.expectEqualStrings("", dl_row.scope[0]);
     try std.testing.expectEqual(@as(usize, 2), dl_row.owners.len);
-    try std.testing.expectEqualStrings("src/plugin_boundary.zig", dl_row.owners[0].path);
+    try std.testing.expectEqualStrings("packages/fsopen/src/plugin_boundary.zig", dl_row.owners[0].path);
     try std.testing.expectEqualStrings("src/backend/cuda_api.zig", dl_row.owners[1].path);
 
     try std.testing.expectEqual(@as(usize, 3), mc_row.scope.len);
@@ -204,7 +230,7 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
         defer st1.deinit(a);
         var r1: zc.Report = .{};
         defer r1.deinit(a);
-        try zc.rules.checkBytes(a, "src/plugin_boundary.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "packages/fsopen/src/plugin_boundary.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
         try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
         try zc.rules.checkBytes(a, "src/device.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
         try st1.finalize(a, &single, NO_ALLOW, &r1);
@@ -240,7 +266,7 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
         }
 
         // Owner file produces zero PLG-DLOPEN findings (both owners already verified together above).
-        var r_ok = try zc.checkSource(a, "src/plugin_boundary.zig", bad_dlopen, &single, NO_ALLOW);
+        var r_ok = try zc.checkSource(a, "packages/fsopen/src/plugin_boundary.zig", bad_dlopen, &single, NO_ALLOW);
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "PLG-DLOPEN"));
     }
@@ -305,5 +331,103 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
         var r_ok = try zc.checkSource(a, "src/backend/metal.zig", bad_c, &single, NO_ALLOW);
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "PLG-METAL-C"));
+    }
+}
+
+test "PLG-COPYIN (#896): bans direct field access and deref on plugin ABI pointers outside copyIn" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const hasFindingId = th.hasFindingId;
+    const a = std.testing.allocator;
+
+    var copyin_row: ?zc.Row = null;
+    for (rows) |r| {
+        if (std.mem.eql(u8, r.id, "PLG-COPYIN")) {
+            copyin_row = r;
+            break;
+        }
+    }
+    const row_full = copyin_row orelse return error.TestUnexpectedResult;
+    var row_test = row_full;
+    row_test.owners = &.{.{ .path = "packages/fsopen/src/plugin_boundary.zig" }};
+    const single = [_]zc.Row{row_test};
+
+    // Every reviewed copy-out hole (Q1..Q4, v1 table deref, ModelRegistry.register) fails PLG-COPYIN:
+    const bad_cases = [_]struct { path: []const u8, src: []const u8 }{
+        // Q1: RequestBridge.onEvent reads ev.kind in place
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn onEvent(ev: *const qe.Event) void { _ = ev.kind; }\n" },
+        // Q2: defaultLog reads msg.level in place
+        .{ .path = "packages/quickserve/src/engine_host.zig", .src = "pub fn defaultLog(msg: *const qe.LogMsg) void { _ = msg.level; }\n" },
+        // Q3: V1SinkBridge.onEvent reads ev1.size in place
+        .{ .path = "packages/quickserve/src/engine_host.zig", .src = "pub fn onEvent(ev1: *const qe.v1.Event) void { _ = ev1.size; }\n" },
+        // Q4: implRegisterOp unwraps optional and dereferences d.*
+        .{ .path = "src/mlx_compat/c_abi.zig", .src = "pub fn implRegisterOp(desc: ?*const ext.QsOpDesc) void { const d = desc orelse return; _ = d.*; }\n" },
+        // Nit 1: local typed pointer raw_v1.*
+        .{ .path = "packages/quickserve/src/engine_host.zig", .src = "pub fn open(sym: *anyopaque) void { const raw_v1: *const qe.v1.Engine = @ptrCast(@alignCast(sym)); _ = raw_v1.*; }\n" },
+        // Nit 6: ModelRegistry.register reads vt.validate() before copyIn
+        .{ .path = "packages/quickengine/src/model_vtable.zig", .src = "pub const ModelRegistry = struct { pub fn register(vt: *const QsModelVtable) void { _ = vt.validate(); } };\n" },
+        // Optional payload capture + @field bypasses
+        .{ .path = "src/mlx_compat/c_abi.zig", .src = "pub fn f(desc: ?*const ext.QsOpDesc) void { if (desc) |d| _ = d.struct_size; }\n" },
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(ev: *const qe.Event) void { _ = @field(ev, \"kind\"); }\n" },
+        // B3-B: @as / @ptrCast on untyped var decl and inline expression
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(raw_ev: *const anyopaque) void { const p = @as(*const qe.Event, @ptrCast(raw_ev)); _ = p.kind; }\n" },
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(raw_ev: *const anyopaque) void { _ = @as(*const qe.Event, @ptrCast(raw_ev)).kind; }\n" },
+        // B3-C: same-file type alias and pointer-type alias
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "const PlantEv = qe.Event;\npub fn f(e: *const PlantEv) void { _ = e.kind; }\n" },
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "const PlantEvPtr = *const qe.Event;\npub fn f(e: PlantEvPtr) void { _ = e.kind; }\n" },
+        // B3-D: same-file struct field holding *const qe.Event
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "const Holder = struct { p: *const qe.Event };\npub fn f(h: Holder) void { _ = h.p.kind; }\n" },
+        // B3 captures: while, for (slice & tuple), and switch payload captures
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(ev: ?*const qe.Event) void { while (ev) |e| { _ = e.kind; break; } }\n" },
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(evs: []const *const qe.Event) void { for (evs) |e| { _ = e.kind; } }\n" },
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(ev: *const qe.Event) void { for (.{ev}) |e| { _ = e.kind; } }\n" },
+        .{ .path = "packages/quickserve/src/stream_bridge.zig", .src = "pub fn f(ev: *const qe.Event) void { switch (ev) { else => |e| _ = e.kind } }\n" },
+    };
+
+    for (bad_cases) |bc| {
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "packages/fsopen/src/plugin_boundary.zig", "pub fn copyIn() void {}\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, bc.path, bc.src, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expect(hasFindingId(&rep, "PLG-COPYIN"));
+    }
+
+    // Documented single-file AST limit: a struct field whose type is declared in another file
+    // cannot be inferred without cross-file type resolution.
+    {
+        const cross_file = "pub fn f(h: ExternalHolder) void { _ = h.p.kind; }\n";
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "packages/fsopen/src/plugin_boundary.zig", "pub fn copyIn() void {}\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickserve/src/stream_bridge.zig", cross_file, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+
+    // Passing control: passing raw_ev to pb.copyInExact and reading fields on the host copy passes.
+    {
+        const clean =
+            \\pub fn onEvent(raw_ev: *const qe.Event) void {
+            \\    const ev = pb.copyInExact(qe.Event, raw_ev) catch return;
+            \\    _ = ev.kind;
+            \\    _ = ev.verdict;
+            \\}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "packages/fsopen/src/plugin_boundary.zig", "pub fn copyIn() void {}\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickserve/src/stream_bridge.zig", clean, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 }

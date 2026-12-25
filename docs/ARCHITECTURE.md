@@ -55,10 +55,10 @@ For each kind, the runtime uses the loaded plugin if there is one, and otherwise
 
 `QS_BACKEND_ABI_VERSION` (`include/quicksilver_backend.h`) is the plugin ABI version. Any change to the invocation contract must bump it in the same PR. The contract includes call rules, such as who frees what, not only the struct layout. For the plugin ABI, the `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
 
-During discovery, the loader checks each candidate file before `dlopen` and records a file that fails as `PluginLoadFailed`. `scanBackendDir` in `src/backend/registry.zig` runs this check with `fsopen.checkLoadableInDir` (`packages/fsopen/src/fsopen.zig`). A direct load (`qs_backend_load`) skips that check. On both paths, `plugin_boundary.open` (`src/plugin_boundary.zig`) also checks the file before `dlopen`. The load also fails with `PluginLoadFailed` if `dlopen` fails, or if the library exports neither `qs_backend_plugin_init_v3` nor the legacy `qs_backend_plugin_init`. The loader refuses a plugin with `PluginAbiMismatch` in these cases, among other checks:
+During discovery, the loader checks each candidate file before `dlopen` and records a file that fails as `PluginLoadFailed`. `scanBackendDir` in `src/backend/registry.zig` runs this check with `fsopen.checkLoadableInDir` (`packages/fsopen/src/fsopen.zig`). A direct load (`qs_backend_load`) skips that check. On both paths, `plugin_boundary.open` (`packages/fsopen/src/plugin_boundary.zig`) also checks the file before `dlopen`. The load also fails with `PluginLoadFailed` if `dlopen` fails, or if the library exports neither `qs_backend_plugin_init_v3` nor the legacy `qs_backend_plugin_init`. The loader refuses a plugin with `PluginAbiMismatch` in these cases, among other checks:
 
 - Only the legacy `qs_backend_plugin_init` symbol is present. The loader refuses it without calling it.
-- `qs_backend_plugin_init_v3` is not executable code inside the opened plugin image. The loader checks this before it calls the function (`acceptCode` in `src/plugin_boundary.zig`).
+- `qs_backend_plugin_init_v3` is not executable code inside the opened plugin image. The loader checks this before it calls the function (`acceptCode` in `packages/fsopen/src/plugin_boundary.zig`).
 - A non-null slot of the copied vtable is not executable code inside the opened plugin image (`acceptCode`).
 - `qs_backend_plugin_init_v3` returns non-zero or writes `out_written != sizeof(QsBackendVTable)`.
 - The reported ABI version is not `QS_BACKEND_ABI_VERSION`.
@@ -214,7 +214,7 @@ Most directories under `packages/` are one package. A package that has a `quickp
 | `quickpack` (`qpk`) | YAML package manager (`quickpack.yaml`, `quickpack.lock`). It installs dependencies, backend plugins and vendored packages from external repositories, applies patches and checks licenses. |
 | `quickdevice` | Probes the hardware, writes the device profile `~/.quickdevice/device.yaml`, loads and selects serving recipes, and exposes a C ABI (`packages/quickdevice/include/quickdevice.h`). |
 | `quickserve` (`qsrv`) | OpenAI-compatible HTTP server. It uses the serving recipe that `quickdevice` selects, and `qsrv recipe show` prints it. |
-| `quickengine` | A C ABI engine (`qs_engine_v1`, `mlx_serve_engine_v1`) with no `libmlx` dependency. |
+| `quickengine` | A C ABI engine (`qs_engine_plugin_init_v2`) with no `libmlx` dependency. |
 
 Serving recipes live under `recipes/<backend>/*.yaml`. The [Quickdevice README](../packages/quickdevice/README.md#decisions) gives their identity and inheritance rules. `qpk` does not apply recipes. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#plan-before-changing-files) says when it reads them.
 

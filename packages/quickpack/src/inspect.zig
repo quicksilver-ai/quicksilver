@@ -247,12 +247,28 @@ const BuiltinContract = struct {
 
 const BUILTIN_CONTRACTS = [_]BuiltinContract{
     .{
+        .name = "qs_engine_plugin_init_v2",
+        .kind = .function,
+        .signature = "int qs_engine_plugin_init_v2(QsEngine* out_table, uint32_t cap, uint32_t* out_written)",
+        .return_type = "int",
+        .params = "QsEngine* out_table, uint32_t cap, uint32_t* out_written",
+        .doc = "Quicksilver copy-out model engine entrypoint (packages/quickengine/include/quickengine.h, QS_ENGINE_ABI_VERSION = 2). Copies QsEngine into the host buffer and returns 0 on success.",
+    },
+    .{
+        .name = "qs_engine_register_model",
+        .kind = .function,
+        .signature = "int qs_engine_register_model(const QsModelVtable* vtable)",
+        .return_type = "int",
+        .params = "const QsModelVtable* vtable",
+        .doc = "Registers a copy-out QsModelVtable (ABI v3) backend with quickengine (packages/quickengine/include/quickengine.h, QS_MODEL_ABI_VERSION = 3). Returns 0 on success.",
+    },
+    .{
         .name = "qs_engine_v1",
         .kind = .data,
         .signature = "extern const MlxServeEngine qs_engine_v1",
         .return_type = "const MlxServeEngine",
         .params = null,
-        .doc = "Quicksilver model engine vtable (packages/quickengine/include/quickengine.h, MLX_SERVE_ENGINE_ABI_VERSION = 1). Loaded via dlsym by qsrv; exposes open/close/info/admit/submit/cancel/status/memory/trim/report_json/tokenize/token_bytes/chat_template.",
+        .doc = "Removed legacy Quicksilver engine ABI v1 symbol (refused by qsrv; export qs_engine_plugin_init_v2 instead).",
     },
     .{
         .name = "mlx_serve_engine_v1",
@@ -260,7 +276,7 @@ const BUILTIN_CONTRACTS = [_]BuiltinContract{
         .signature = "extern const MlxServeEngine mlx_serve_engine_v1",
         .return_type = "const MlxServeEngine",
         .params = null,
-        .doc = "Binary-compatible mlx-serve engine vtable alias for qs_engine_v1 (packages/quickengine/include/quickengine.h, MLX_SERVE_ENGINE_ABI_VERSION = 1).",
+        .doc = "External mlx-serve ABI v1 engine vtable symbol (loaded by qsrv through the single-owner copy-out compatibility reader).",
     },
     .{
         .name = "qs_backend_plugin_init_v3",

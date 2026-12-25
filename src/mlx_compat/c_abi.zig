@@ -226,11 +226,11 @@ fn implGraphCmdCount(raw: ?*anyopaque) AbiError!usize {
 }
 
 fn implRegisterOp(desc: ?*const ext.QsOpDesc) AbiError!c_int {
-    const d = desc orelse {
+    if (desc == null) {
         Err.set("qs_ext_register_op: null descriptor");
         return error.InvalidArg;
-    };
-    ext.globalRegistry().registerOp(d.*) catch |err| {
+    }
+    ext.globalRegistry().registerOpPtr(desc) catch |err| {
         Err.setFmtIfEmpty("qs_ext_register_op: {s}", .{@errorName(err)});
         return error.Failed;
     };

@@ -510,6 +510,7 @@ const Walker = struct {
     has_no_inline_asm_rule: bool = false,
     has_no_error_dropping_handlers_rule: bool = false,
     has_no_method_on_call_result_rule: bool = false,
+    has_no_ptr_field_access_on_abi_types_rule: bool = false,
     has_no_raw_mul_in_len_guard_rule: bool = false,
     has_no_literal_launch_size_rule: bool = false,
     has_no_unrecorded_neg_one_return_rule: bool = false,
@@ -526,7 +527,7 @@ const Walker = struct {
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
-        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_raw_mul_in_len_guard_rule or self.has_no_literal_launch_size_rule or self.has_no_unrecorded_neg_one_return_rule or self.has_no_offset_to_unsigned_index_rule;
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_ptr_field_access_on_abi_types_rule or self.has_no_raw_mul_in_len_guard_rule or self.has_no_literal_launch_size_rule or self.has_no_unrecorded_neg_one_return_rule or self.has_no_offset_to_unsigned_index_rule;
     }
 
     fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
@@ -3293,6 +3294,421 @@ const Walker = struct {
         }
     }
 
+    fn evalNoPtrFieldAccessOnAbiTypesRules(self: *Walker) !void {
+        if (!self.has_no_ptr_field_access_on_abi_types_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            const spec = switch (row.rule) {
+                .no_ptr_field_access_on_abi_types => |s| s,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+            if (self.isOwnedHere(row, "")) continue;
+
+            const Binding = struct {
+                name: []const u8,
+                tracked: bool,
+                depth: usize,
+            };
+            const TypeAliasKind = enum { none, abi_type, abi_ptr_type };
+            const TypeAlias = struct {
+                name: []const u8,
+                kind: TypeAliasKind,
+                depth: usize,
+            };
+            const Ctx = struct {
+                walker: *Walker,
+                row_i: usize,
+                include_tests: bool,
+                spec: root.NoPtrFieldAccessOnAbiTypes,
+                bindings: std.ArrayListUnmanaged(Binding) = .empty,
+                type_aliases: std.ArrayListUnmanaged(TypeAlias) = .empty,
+                abi_ptr_fields: std.StringHashMapUnmanaged(void) = .empty,
+                switch_tracked: std.ArrayListUnmanaged(bool) = .empty,
+                depth: usize = 0,
+
+                fn isScopeNode(tag: Ast.Node.Tag) bool {
+                    return switch (tag) {
+                        .block,
+                        .block_semicolon,
+                        .block_two,
+                        .block_two_semicolon,
+                        .fn_decl,
+                        .test_decl,
+                        .@"if",
+                        .if_simple,
+                        .@"while",
+                        .while_simple,
+                        .while_cont,
+                        .@"for",
+                        .for_simple,
+                        .switch_case_one,
+                        .switch_case_inline_one,
+                        .switch_case,
+                        .switch_case_inline,
+                        .container_decl,
+                        .container_decl_trailing,
+                        .container_decl_two,
+                        .container_decl_two_trailing,
+                        .container_decl_arg,
+                        .container_decl_arg_trailing,
+                        => true,
+                        else => false,
+                    };
+                }
+
+                fn strInList(list: []const []const u8, s: []const u8) bool {
+                    for (list) |item| {
+                        if (std.mem.eql(u8, item, s)) return true;
+                    }
+                    return false;
+                }
+
+                fn isIdentTracked(self_ctx: *const @This(), name: []const u8) bool {
+                    var i = self_ctx.bindings.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        if (std.mem.eql(u8, self_ctx.bindings.items[i].name, name)) {
+                            return self_ctx.bindings.items[i].tracked;
+                        }
+                    }
+                    return false;
+                }
+
+                fn lookupTypeAlias(self_ctx: *const @This(), name: []const u8) TypeAliasKind {
+                    var i = self_ctx.type_aliases.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        if (std.mem.eql(u8, self_ctx.type_aliases.items[i].name, name)) {
+                            return self_ctx.type_aliases.items[i].kind;
+                        }
+                    }
+                    return .none;
+                }
+
+                fn unwrapTypeExpr(tree: *const Ast, start: Ast.Node.Index) Ast.Node.Index {
+                    var cur = start;
+                    while (true) {
+                        switch (tree.nodeTag(cur)) {
+                            .grouped_expression => cur = tree.nodeData(cur).node_and_token[0],
+                            .optional_type => cur = tree.nodeData(cur).node,
+                            else => return cur,
+                        }
+                    }
+                }
+
+                fn isAbiTypeExpr(self_ctx: *const @This(), type_node: Ast.Node.Index) !bool {
+                    const tree = self_ctx.walker.tree;
+                    const scratch = self_ctx.walker.scratch;
+                    const n = unwrapTypeExpr(tree, type_node);
+                    const type_name: []const u8 = switch (tree.nodeTag(n)) {
+                        .identifier => try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(n))),
+                        .field_access => try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeData(n).node_and_token[1])),
+                        else => return false,
+                    };
+                    if (strInList(self_ctx.spec.abi_type_names, type_name)) return true;
+                    return tree.nodeTag(n) == .identifier and self_ctx.lookupTypeAlias(type_name) == .abi_type;
+                }
+
+                fn isConstPtrToAbiType(self_ctx: *const @This(), type_node: Ast.Node.Index) !bool {
+                    const tree = self_ctx.walker.tree;
+                    const scratch = self_ctx.walker.scratch;
+                    const n = unwrapTypeExpr(tree, type_node);
+                    if (tree.nodeTag(n) == .identifier) {
+                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(n)));
+                        if (self_ctx.lookupTypeAlias(nm) == .abi_ptr_type) return true;
+                    }
+                    const ptr = tree.fullPtrType(n) orelse return false;
+                    if (ptr.size != .one or ptr.const_token == null) return false;
+                    return self_ctx.isAbiTypeExpr(ptr.ast.child_type);
+                }
+
+                fn isCollectionOfConstPtrToAbiType(self_ctx: *const @This(), type_node: Ast.Node.Index) !bool {
+                    const tree = self_ctx.walker.tree;
+                    const n = unwrapTypeExpr(tree, type_node);
+                    if (tree.fullPtrType(n)) |ptr| {
+                        if (ptr.size == .slice or ptr.size == .many or ptr.size == .c) {
+                            return self_ctx.isConstPtrToAbiType(ptr.ast.child_type);
+                        }
+                    }
+                    if (tree.fullArrayType(n)) |arr| {
+                        return self_ctx.isConstPtrToAbiType(arr.ast.elem_type);
+                    }
+                    return false;
+                }
+
+                fn unwrapValueExpr(tree: *const Ast, start: Ast.Node.Index) Ast.Node.Index {
+                    var cur = start;
+                    while (true) {
+                        switch (tree.nodeTag(cur)) {
+                            .grouped_expression => cur = tree.nodeData(cur).node_and_token[0],
+                            .unwrap_optional => cur = tree.nodeData(cur).node_and_token[0],
+                            .@"try", .@"comptime", .@"nosuspend" => cur = tree.nodeData(cur).node,
+                            .@"orelse", .@"catch" => cur = tree.nodeData(cur).node_and_node[0],
+                            else => return cur,
+                        }
+                    }
+                }
+
+                fn isTrackedPtrExpr(self_ctx: *const @This(), expr: Ast.Node.Index) !bool {
+                    const tree = self_ctx.walker.tree;
+                    const scratch = self_ctx.walker.scratch;
+                    const n = unwrapValueExpr(tree, expr);
+                    switch (tree.nodeTag(n)) {
+                        .identifier => {
+                            const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(n)));
+                            return self_ctx.isIdentTracked(nm);
+                        },
+                        .field_access => {
+                            const rhs_tok = tree.nodeData(n).node_and_token[1];
+                            const rhs_name = try ast.decodeIdent(scratch, tree.tokenSlice(rhs_tok));
+                            return self_ctx.abi_ptr_fields.contains(rhs_name);
+                        },
+                        .address_of => return self_ctx.isTrackedPtrExpr(tree.nodeData(n).node),
+                        .array_init,
+                        .array_init_comma,
+                        .array_init_one,
+                        .array_init_one_comma,
+                        .array_init_dot,
+                        .array_init_dot_comma,
+                        .array_init_dot_two,
+                        .array_init_dot_two_comma,
+                        => {
+                            var abuf: [2]Ast.Node.Index = undefined;
+                            if (tree.fullArrayInit(&abuf, n)) |ai| {
+                                if (ai.ast.type_expr.unwrap()) |te| {
+                                    if (try self_ctx.isCollectionOfConstPtrToAbiType(te)) return true;
+                                }
+                                for (ai.ast.elements) |el| {
+                                    if (try self_ctx.isTrackedPtrExpr(el)) return true;
+                                }
+                            }
+                            return false;
+                        },
+                        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                            const bname = tree.tokenSlice(tree.nodeMainToken(n));
+                            var pbuf: [2]Ast.Node.Index = undefined;
+                            const params = tree.builtinCallParams(&pbuf, n) orelse return false;
+                            if (std.mem.eql(u8, bname, "@as") and params.len == 2) {
+                                if (try self_ctx.isConstPtrToAbiType(params[0])) return true;
+                                return self_ctx.isTrackedPtrExpr(params[1]);
+                            }
+                            if ((std.mem.eql(u8, bname, "@ptrCast") or
+                                std.mem.eql(u8, bname, "@alignCast") or
+                                std.mem.eql(u8, bname, "@constCast")) and params.len == 1)
+                            {
+                                return self_ctx.isTrackedPtrExpr(params[0]);
+                            }
+                            return false;
+                        },
+                        else => return false,
+                    }
+                }
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    const scratch = ctx.walker.scratch;
+                    const main_tok = tree.nodeMainToken(node);
+                    const tag = tree.nodeTag(node);
+                    if (tag == .@"switch" or tag == .switch_comma) {
+                        const sw = tree.switchFull(node);
+                        const sw_tracked = try ctx.isTrackedPtrExpr(sw.ast.condition);
+                        try ctx.switch_tracked.append(scratch, sw_tracked);
+                    }
+                    if (Ctx.isScopeNode(tag)) {
+                        ctx.depth += 1;
+                        if (tag == .fn_decl) {
+                            var pbuf: [1]Ast.Node.Index = undefined;
+                            if (tree.fullFnProto(&pbuf, tree.nodeData(node).node_and_node[0])) |proto| {
+                                var pit = proto.iterate(tree);
+                                while (pit.next()) |param| {
+                                    if (param.name_token) |nt| {
+                                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(nt));
+                                        const tracked = if (param.type_expr) |te|
+                                            (try ctx.isConstPtrToAbiType(te)) or (try ctx.isCollectionOfConstPtrToAbiType(te))
+                                        else
+                                            false;
+                                        try ctx.bindings.append(scratch, .{ .name = nm, .tracked = tracked, .depth = ctx.depth });
+                                    }
+                                }
+                            }
+                        } else if (tag == .@"if" or tag == .if_simple) {
+                            if (tree.fullIf(node)) |if_full| {
+                                if (if_full.payload_token) |pt| {
+                                    const cap_tok = if (tree.tokenTag(pt) == .asterisk) pt + 1 else pt;
+                                    if (tree.tokenTag(cap_tok) == .identifier) {
+                                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(cap_tok));
+                                        const tracked = try ctx.isTrackedPtrExpr(if_full.ast.cond_expr);
+                                        try ctx.bindings.append(scratch, .{ .name = nm, .tracked = tracked, .depth = ctx.depth });
+                                    }
+                                }
+                            }
+                        } else if (tag == .@"while" or tag == .while_simple or tag == .while_cont) {
+                            if (tree.fullWhile(node)) |w_full| {
+                                if (w_full.payload_token) |pt| {
+                                    const cap_tok = if (tree.tokenTag(pt) == .asterisk) pt + 1 else pt;
+                                    if (tree.tokenTag(cap_tok) == .identifier) {
+                                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(cap_tok));
+                                        const tracked = try ctx.isTrackedPtrExpr(w_full.ast.cond_expr);
+                                        try ctx.bindings.append(scratch, .{ .name = nm, .tracked = tracked, .depth = ctx.depth });
+                                    }
+                                }
+                            }
+                        } else if (tag == .@"for" or tag == .for_simple) {
+                            if (tree.fullFor(node)) |f_full| {
+                                var tok = f_full.payload_token;
+                                var inp_i: usize = 0;
+                                while (tok < tree.tokens.len and tree.tokenTag(tok) != .pipe) : (tok += 1) {
+                                    if (tree.tokenTag(tok) == .comma or tree.tokenTag(tok) == .asterisk) continue;
+                                    if (tree.tokenTag(tok) == .identifier) {
+                                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tok));
+                                        const tracked = if (inp_i < f_full.ast.inputs.len)
+                                            try ctx.isTrackedPtrExpr(f_full.ast.inputs[inp_i])
+                                        else
+                                            false;
+                                        try ctx.bindings.append(scratch, .{ .name = nm, .tracked = tracked, .depth = ctx.depth });
+                                        inp_i += 1;
+                                    }
+                                }
+                            }
+                        } else if (tag == .switch_case_one or tag == .switch_case_inline_one or tag == .switch_case or tag == .switch_case_inline) {
+                            if (tree.fullSwitchCase(node)) |sc| {
+                                if (sc.payload_token) |pt| {
+                                    const cap_tok = if (tree.tokenTag(pt) == .asterisk) pt + 1 else pt;
+                                    if (tree.tokenTag(cap_tok) == .identifier) {
+                                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(cap_tok));
+                                        const tracked = if (ctx.switch_tracked.items.len > 0)
+                                            ctx.switch_tracked.items[ctx.switch_tracked.items.len - 1]
+                                        else
+                                            false;
+                                        try ctx.bindings.append(scratch, .{ .name = nm, .tracked = tracked, .depth = ctx.depth });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                    switch (tag) {
+                        .container_field, .container_field_init, .container_field_align => {
+                            if (tree.fullContainerField(node)) |cf| {
+                                if (cf.ast.type_expr.unwrap()) |te| {
+                                    if (try ctx.isConstPtrToAbiType(te)) {
+                                        if (tree.tokenTag(cf.ast.main_token) == .identifier) {
+                                            const fname = try ast.decodeIdent(scratch, tree.tokenSlice(cf.ast.main_token));
+                                            try ctx.abi_ptr_fields.put(scratch, fname, {});
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                            if (tree.fullVarDecl(node)) |vd| {
+                                const name_tok = vd.ast.mut_token + 1;
+                                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(name_tok));
+                                const tracked = if (vd.ast.type_node.unwrap()) |tn|
+                                    (try ctx.isConstPtrToAbiType(tn)) or (try ctx.isCollectionOfConstPtrToAbiType(tn))
+                                else if (vd.ast.init_node.unwrap()) |init_n|
+                                    try ctx.isTrackedPtrExpr(init_n)
+                                else
+                                    false;
+                                try ctx.bindings.append(scratch, .{ .name = nm, .tracked = tracked, .depth = ctx.depth });
+
+                                // Track same-file type aliases (`const PlantEv = qe.Event;` / `const PlantPtr = *const qe.Event;`).
+                                if (vd.ast.type_node.unwrap() == null) {
+                                    if (vd.ast.init_node.unwrap()) |init_n| {
+                                        const alias_kind: TypeAliasKind = if (try ctx.isConstPtrToAbiType(init_n))
+                                            .abi_ptr_type
+                                        else if (try ctx.isAbiTypeExpr(init_n))
+                                            .abi_type
+                                        else
+                                            .none;
+                                        try ctx.type_aliases.append(scratch, .{ .name = nm, .kind = alias_kind, .depth = ctx.depth });
+                                    }
+                                }
+                            }
+                        },
+                        .field_access => {
+                            const pair = tree.nodeData(node).node_and_token;
+                            if (try ctx.isTrackedPtrExpr(pair[0])) {
+                                const rhs_tok = pair[1];
+                                const rhs_name = try ast.decodeIdent(scratch, tree.tokenSlice(rhs_tok));
+                                const cur_decl = ctx.walker.tokDecl(rhs_tok);
+                                const msg = try std.fmt.allocPrint(
+                                    ctx.walker.allocator,
+                                    "direct field access '.{s}' on pointer to plugin ABI type; copy through plugin_boundary.copyIn first",
+                                    .{rhs_name},
+                                );
+                                defer ctx.walker.allocator.free(msg);
+                                try ctx.walker.emitRowHitAtDecl(ctx.row_i, rhs_tok, cur_decl, rhs_name, msg);
+                            }
+                        },
+                        .deref => {
+                            if (try ctx.isTrackedPtrExpr(tree.nodeData(node).node)) {
+                                const cur_decl = ctx.walker.tokDecl(main_tok);
+                                try ctx.walker.emitRowHitAtDecl(
+                                    ctx.row_i,
+                                    main_tok,
+                                    cur_decl,
+                                    ".*",
+                                    "direct dereference '.*' on pointer to plugin ABI type; copy through plugin_boundary.copyIn first",
+                                );
+                            }
+                        },
+                        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                            if (std.mem.eql(u8, tree.tokenSlice(main_tok), "@field")) {
+                                var pbuf: [2]Ast.Node.Index = undefined;
+                                const params = tree.builtinCallParams(&pbuf, node) orelse return true;
+                                if (params.len == 2 and try ctx.isTrackedPtrExpr(params[0])) {
+                                    const cur_decl = ctx.walker.tokDecl(main_tok);
+                                    try ctx.walker.emitRowHitAtDecl(
+                                        ctx.row_i,
+                                        main_tok,
+                                        cur_decl,
+                                        "@field",
+                                        "direct @field access on pointer to plugin ABI type; copy through plugin_boundary.copyIn first",
+                                    );
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                    return true;
+                }
+
+                pub fn exit(ctx: *Ctx, node: Ast.Node.Index) !void {
+                    const tag = ctx.walker.tree.nodeTag(node);
+                    if (Ctx.isScopeNode(tag)) {
+                        while (ctx.bindings.items.len > 0 and ctx.bindings.items[ctx.bindings.items.len - 1].depth == ctx.depth) {
+                            _ = ctx.bindings.pop();
+                        }
+                        while (ctx.type_aliases.items.len > 0 and ctx.type_aliases.items[ctx.type_aliases.items.len - 1].depth == ctx.depth) {
+                            _ = ctx.type_aliases.pop();
+                        }
+                        ctx.depth -= 1;
+                    }
+                    if (tag == .@"switch" or tag == .switch_comma) {
+                        if (ctx.switch_tracked.items.len > 0) _ = ctx.switch_tracked.pop();
+                    }
+                }
+            };
+
+            var cctx: Ctx = .{
+                .walker = self,
+                .row_i = ri,
+                .include_tests = row.include_tests,
+                .spec = spec,
+            };
+            defer cctx.bindings.deinit(self.scratch);
+            defer cctx.type_aliases.deinit(self.scratch);
+            defer cctx.abi_ptr_fields.deinit(self.scratch);
+            defer cctx.switch_tracked.deinit(self.scratch);
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
     fn evalNoErrorDroppingHandlersRules(self: *Walker, pm: *const ast.ParentMap) !void {
         if (!self.has_no_error_dropping_handlers_rule) return;
 
@@ -4981,6 +5397,7 @@ pub fn checkBytes(
     var has_no_inline_asm_rule = false;
     var has_no_error_dropping_handlers_rule = false;
     var has_no_method_on_call_result_rule = false;
+    var has_no_ptr_field_access_on_abi_types_rule = false;
     var has_no_raw_mul_in_len_guard_rule = false;
     var has_no_literal_launch_size_rule = false;
     var has_no_unrecorded_neg_one_return_rule = false;
@@ -5024,6 +5441,7 @@ pub fn checkBytes(
             .no_inline_asm => has_no_inline_asm_rule = true,
             .no_error_dropping_handlers => has_no_error_dropping_handlers_rule = true,
             .no_method_on_call_result => has_no_method_on_call_result_rule = true,
+            .no_ptr_field_access_on_abi_types => has_no_ptr_field_access_on_abi_types_rule = true,
             .no_raw_mul_in_len_guard => has_no_raw_mul_in_len_guard_rule = true,
             .no_literal_launch_size => has_no_literal_launch_size_rule = true,
             .no_unrecorded_neg_one_return => has_no_unrecorded_neg_one_return_rule = true,
@@ -5057,6 +5475,7 @@ pub fn checkBytes(
         .has_no_inline_asm_rule = has_no_inline_asm_rule,
         .has_no_error_dropping_handlers_rule = has_no_error_dropping_handlers_rule,
         .has_no_method_on_call_result_rule = has_no_method_on_call_result_rule,
+        .has_no_ptr_field_access_on_abi_types_rule = has_no_ptr_field_access_on_abi_types_rule,
         .has_no_raw_mul_in_len_guard_rule = has_no_raw_mul_in_len_guard_rule,
         .has_no_literal_launch_size_rule = has_no_literal_launch_size_rule,
         .has_no_unrecorded_neg_one_return_rule = has_no_unrecorded_neg_one_return_rule,
@@ -5089,6 +5508,7 @@ pub fn checkBytes(
     try walker.evalNoRawMulInLenGuardRules();
     try walker.evalNoOffsetToUnsignedIndexRules();
     try walker.evalNoMethodOnCallResultRules();
+    try walker.evalNoPtrFieldAccessOnAbiTypesRules();
     try walker.evalNoSelfAfterRmwRules();
     try walker.evalUntrustedGitRules();
     if (has_ep1_rule) {
@@ -6064,6 +6484,65 @@ test "error-path: Walker.evalNoUnrecordedNegOneReturnRules" {
             defer walker.deinit();
             try walker.evalNoUnrecordedNegOneReturnRules();
             try std.testing.expect(rep.findings.items.len >= 2);
+        }
+    }.runCheck, .{ &tree, &rows, &st });
+    try std.testing.expect(runs >= 3);
+}
+
+test "error-path: Walker.evalNoPtrFieldAccessOnAbiTypesRules" {
+    const qsgate = @import("qsgate");
+    const src_z =
+        \\const AliasEv = qe.Event;
+        \\const Holder = struct { p: *const AliasEv };
+        \\pub fn bad(ev: *const qe.Event, desc: ?*const ext.QsOpDesc, raw: *const anyopaque, h: Holder) void {
+        \\    _ = ev.kind;
+        \\    if (desc) |d| _ = d.*;
+        \\    while (desc) |d| { _ = d.struct_size; break; }
+        \\    for (.{ev}) |e| _ = e.kind;
+        \\    switch (ev) { else => |e| _ = e.kind }
+        \\    const p = @as(*const qe.Event, @ptrCast(raw));
+        \\    _ = p.kind;
+        \\    _ = h.p.kind;
+        \\    _ = @field(ev, "size");
+        \\}
+        \\
+    ;
+    const rows = [_]root.Row{.{
+        .id = "PLG-COPYIN-ep1-test",
+        .added_by = "#896",
+        .scope = &.{"packages/"},
+        .rule = .{
+            .no_ptr_field_access_on_abi_types = .{
+                .abi_type_names = &.{ "Event", "QsOpDesc" },
+            },
+        },
+    }};
+    var tree = try Ast.parse(std.testing.allocator, src_z, .{ .mode = .zig });
+    defer tree.deinit(std.testing.allocator);
+    var st = try RunState.init(std.testing.allocator, &rows, &.{});
+    defer st.deinit(std.testing.allocator);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: std.mem.Allocator, t: *const Ast, rs: []const root.Row, s: *RunState) !void {
+            var scratch_arena = std.heap.ArenaAllocator.init(a);
+            defer scratch_arena.deinit();
+            var rep: root.Report = .{};
+            defer rep.deinit(a);
+            var walker: Walker = .{
+                .allocator = a,
+                .scratch = scratch_arena.allocator(),
+                .rel_path = "packages/quickserve/src/stream_bridge.zig",
+                .tree = t,
+                .rows = rs,
+                .computed_allow = &.{},
+                .state = s,
+                .report = &rep,
+                .has_no_ptr_field_access_on_abi_types_rule = true,
+            };
+            defer walker.deinit();
+            try walker.initTokenTables();
+            try walker.evalNoPtrFieldAccessOnAbiTypesRules();
+            try std.testing.expectEqual(@as(usize, 8), rep.findings.items.len);
         }
     }.runCheck, .{ &tree, &rows, &st });
     try std.testing.expect(runs >= 3);

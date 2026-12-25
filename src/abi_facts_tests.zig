@@ -1150,12 +1150,12 @@ test "abi-facts (#337 C7 #5): translate-c quickdevice.h layouts, constants, and 
 }
 
 test "abi-facts (#409 E08): quickengine.Reason owns finish-reason parity with quickengine.h and quickstream.FinishReason" {
-    // 1. quickengine.Reason <-> packages/quickengine/include/quickengine.h (MlxServeReason)
+    // 1. quickengine.Reason <-> packages/quickengine/include/quickengine.h (QsReason)
     try std.testing.expectEqual(@as(usize, 4), @typeInfo(qe.Reason).@"enum".field_names.len);
-    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.stop)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_STOP)));
-    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.length)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_LENGTH)));
-    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.cancelled)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_CANCELLED)));
-    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.failed)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_FAILED)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.stop)), @as(c_uint, @intCast(c_qe.QS_REASON_STOP)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.length)), @as(c_uint, @intCast(c_qe.QS_REASON_LENGTH)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.cancelled)), @as(c_uint, @intCast(c_qe.QS_REASON_CANCELLED)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Reason.failed)), @as(c_uint, @intCast(c_qe.QS_REASON_FAILED)));
 
     // 2. Every non-.none quickstream.FinishReason maps 1-to-1 with quickengine.Reason and
     //    emits the exact same OpenAI finish_reason string.
@@ -1216,15 +1216,31 @@ test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig own
     try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_ERR_INVALID_STATE), @as(c_int, c_qd.QD_ERR_INVALID_STATE));
     try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_ERR_STALE_SLOT), @as(c_int, c_qd.QD_ERR_STALE_SLOT));
 
-    // 3. quickengine.h <-> packages/quickengine
-    try std.testing.expectEqual(@as(u64, qe.version), @as(u64, c_qe.MLX_SERVE_ENGINE_ABI_VERSION));
-    try std.testing.expectEqual(@as(u64, qe.no_token), @as(u64, c_qe.MLX_SERVE_NO_TOKEN));
-    try std.testing.expectEqual(@as(u64, qe.kv_configured), @as(u64, c_qe.MLX_SERVE_KV_CONFIGURED));
-    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.ok)), @as(c_uint, @intCast(c_qe.MLX_SERVE_OK)));
-    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.unsupported)), @as(c_uint, @intCast(c_qe.MLX_SERVE_UNSUPPORTED)));
-    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.too_large)), @as(c_uint, @intCast(c_qe.MLX_SERVE_TOO_LARGE)));
-    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.busy)), @as(c_uint, @intCast(c_qe.MLX_SERVE_BUSY)));
-    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.failed)), @as(c_uint, @intCast(c_qe.MLX_SERVE_FAILED)));
+    // 3. quickengine.h <-> packages/quickengine (bidirectional struct layouts + constants, #896)
+    const assertSameLayout = qs.backend.metal.comptimeAssertSameLayout;
+    comptime {
+        @setEvalBranchQuota(200_000);
+        assertSameLayout(qe.Verdict, c_qe.QsVerdict);
+        assertSameLayout(qe.LogMsg, c_qe.QsLogMsg);
+        assertSameLayout(qe.Host, c_qe.QsHost);
+        assertSameLayout(qe.Open, c_qe.QsOpen);
+        assertSameLayout(qe.Info, c_qe.QsInfo);
+        assertSameLayout(qe.Stats, c_qe.QsStats);
+        assertSameLayout(qe.Logprob, c_qe.QsLogprob);
+        assertSameLayout(qe.Event, c_qe.QsEvent);
+        assertSameLayout(qe.Engine, c_qe.QsEngine);
+        assertSameLayout(qe.QsModelInfo, c_qe.QsModelInfo);
+        assertSameLayout(qe.QsModelVtable, c_qe.QsModelVtable);
+    }
+    try std.testing.expectEqual(@as(u64, qe.version), @as(u64, c_qe.QS_ENGINE_ABI_VERSION));
+    try std.testing.expectEqual(@as(u64, qe.model_abi_version), @as(u64, c_qe.QS_MODEL_ABI_VERSION));
+    try std.testing.expectEqual(@as(u64, qe.no_token), @as(u64, c_qe.QS_ENGINE_NO_TOKEN));
+    try std.testing.expectEqual(@as(u64, qe.kv_configured), @as(u64, c_qe.QS_ENGINE_KV_CONFIGURED));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.ok)), @as(c_uint, @intCast(c_qe.QS_VERDICT_OK)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.unsupported)), @as(c_uint, @intCast(c_qe.QS_VERDICT_UNSUPPORTED)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.too_large)), @as(c_uint, @intCast(c_qe.QS_VERDICT_TOO_LARGE)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.busy)), @as(c_uint, @intCast(c_qe.QS_VERDICT_BUSY)));
+    try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.failed)), @as(c_uint, @intCast(c_qe.QS_VERDICT_FAILED)));
 
     // 4. K30: `qs_llm_transcendental.qk.hpp` file-scope `#define QS_LLM_MAX_HEAD_DIM` matches
     //    `quickgroup_llm.MAX_HEAD_DIM` and sizes the RoPE shared buffer plus both paged and dense

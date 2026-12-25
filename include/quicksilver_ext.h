@@ -45,7 +45,8 @@ typedef enum QsMathOrder {
     QS_MATH_ORDER_MLX = 1,
 } QsMathOrder;
 
-#define QS_PLUGIN_ABI_VERSION 1u
+#define QS_PLUGIN_ABI_VERSION 2u
+#define QS_OP_NAME_MAX 256u
 
 #define QS_BACKEND_MASK_METAL (1u << 0)
 #define QS_BACKEND_MASK_CUDA  (1u << 1)
@@ -287,13 +288,15 @@ typedef int (*QsOpInvokeFn)(struct QsOpContext* ctx, void* userdata);
 typedef void (*QsOpDeinitFn)(void* userdata);
 
 typedef struct QsOpDesc {
+    uint32_t struct_size;
     uint32_t abi_version;
     uint32_t backends_mask;
     uint32_t min_inputs;
     uint32_t max_inputs;
     uint32_t num_outputs;
     uint32_t flags;
-    const char* name;
+    uint32_t _pad;
+    char name[QS_OP_NAME_MAX];
     void* userdata;
     QsOpInvokeFn invoke;
     QsOpDeinitFn deinit;

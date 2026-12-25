@@ -104,6 +104,7 @@ pub fn build(b: *std.Build) void {
     const qterm_dep = b.dependency("quickterm", .{ .target = target, .optimize = optimize });
 
     const fsopen_mod = fsopen_dep.module("fsopen");
+    const plugin_boundary_mod = fsopen_dep.module("plugin_boundary");
     const qsyaml_mod = qsyaml_dep.module("qsyaml");
     const qsenv_mod = qsenv_dep.module("qsenv");
     const qslifecycle_mod = qslifecycle_dep.module("qslifecycle");
@@ -161,6 +162,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
     });
@@ -191,6 +193,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
             .{ .name = "quickengine", .module = qe_mod },
@@ -264,6 +267,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
+            .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
     });
@@ -296,6 +300,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
             .{ .name = "quickengine", .module = tsan_qe_mod },

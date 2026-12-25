@@ -255,6 +255,13 @@ pub const NoMethodOnCallResult = struct {
     forbidden_methods: []const []const u8,
 };
 
+/// Forbids direct field access (`p.<field>`, `@field(p, ...)`) or dereference (`p.*`) on
+/// `*const` / `?*const` pointers to listed plugin ABI struct types outside declared owners
+/// (`PLG-COPYIN`, #896), forcing plugin-to-host reads through `plugin_boundary.copyIn`.
+pub const NoPtrFieldAccessOnAbiTypes = struct {
+    abi_type_names: []const []const u8,
+};
+
 /// Forbids a hardcoded integer literal (e.g. `1024`) as a threadgroup launch size in
 /// `launchThreadgroups`/`launchThreads`/`dispatchThreadgroups`/`dispatchThreads` or `tg_x`/`tg2`
 /// launch-size bindings outside declared owners (#1293 follow-up).
@@ -304,6 +311,7 @@ pub const Rule = union(enum) {
     no_inline_asm: void,
     no_error_dropping_handlers: NoErrorDroppingHandlers,
     no_method_on_call_result: NoMethodOnCallResult,
+    no_ptr_field_access_on_abi_types: NoPtrFieldAccessOnAbiTypes,
     /// Forbids raw `*` / `*%` / `*|*` inside `.len` comparisons and `for (a..b)` range bounds
     /// outside owners so shape-product guards go through a checked helper (#1140).
     no_raw_mul_in_len_guard: void,

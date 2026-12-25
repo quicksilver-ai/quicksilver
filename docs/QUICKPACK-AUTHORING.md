@@ -61,16 +61,16 @@ package:
   kind: model
   license: Apache-2.0
   language: zig
-  description: "Standalone qs_engine_v1 runner"
+  description: "Standalone qs_engine_plugin_init_v2 runner"
 
 entrypoints:
   default:
     library: zig-out/lib/libmy_model{ext}
-    symbol: qs_engine_v1
+    symbol: qs_engine_plugin_init_v2
     build: zig build -Doptimize=ReleaseFast
   metal:
     library: zig-out/lib/libmy_model{ext}
-    symbol: qs_engine_v1
+    symbol: qs_engine_plugin_init_v2
     build: zig build -Doptimize=ReleaseFast
 
 weights:
@@ -143,7 +143,7 @@ qpk links commands only for a [user install](QUICKPACK-DESIGN.md#when-qpk-instal
 
 ## 3. Inspecting Dylib Binding Points (`qpk inspect`)
 
-`qpk inspect` extracts exported symbols from Mach-O 64-bit (including Universal/Fat) and ELF 64-bit shared libraries directly in pure Zig — without `dlopen` or external `nm` — and joins them with signatures and doc comments parsed from C headers (plus built-in Quicksilver contract summaries for `qs_engine_v1`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, and `qs_ext_shutdown`).
+`qpk inspect` extracts exported symbols from Mach-O 64-bit (including Universal/Fat) and ELF 64-bit shared libraries directly in pure Zig — without `dlopen` or external `nm` — and joins them with signatures and doc comments parsed from C headers (plus built-in Quicksilver contract summaries for `qs_engine_plugin_init_v2`, `qs_engine_register_model`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, and `qs_ext_shutdown`).
 
 ### Usage & Piping
 
@@ -220,7 +220,7 @@ Header-only mode: if a project or installed package declares `package.header` (o
 ```
 
 Field meanings:
-- `symbols[].kind`: `"function"`, `"data"` (e.g. `extern const MlxServeEngine qs_engine_v1`), or `"other"`.
+- `symbols[].kind`: `"function"`, `"data"` (e.g. `extern const MlxServeEngine mlx_serve_engine_v1`), or `"other"`.
 - `symbols[].role`: `"entrypoint"`, `"shutdown"`, `"exported"`, or `"header_only"`.
 - `symbols[].doc_source`: `"header"` (matched in parsed C headers), `"builtin_contract"` (well-known Quicksilver ABI symbol), or `"none"` (undocumented export).
 - `header_only`: declarations present in parsed C headers that are not exported by the built binary (useful for spotting stale headers or missing exports).
