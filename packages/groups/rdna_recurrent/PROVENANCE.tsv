@@ -4,5 +4,5 @@
 # `arch/gfx1151/engines/qwen4ctx/gfx12_asm.py` at the pinned commit; its `sha256` records
 # the local translated file digest.
 local_path	source_repo	commit_sha	source_path	license	sha256
-kernels/gfx1151/pf_gdn_scan.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/pf_gdn_scan.s	MIT	61e2cf2e330421ef3ffba844e5342a21c3f518cdfc26f0f4e96d29e709587aa9
+kernels/gfx1151/pf_gdn_scan.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/pf_gdn_scan.s	MIT	5acbd6e3a680b8a9d65d7afe98b851435c69c5b5785391b0bdef529cc180c481
 kernels/gfx1201/pf_gdn_scan.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/pf_gdn_scan.s	MIT	90505170c81ce8c124cec5f9b237e70401a06d6acf8f1855012c2360f8c16475

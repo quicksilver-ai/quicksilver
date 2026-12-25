@@ -7,9 +7,6 @@ package:
   language: zig
   description: "Native AMD RDNA assembly recurrent / Gated DeltaNet kernels (gfx1151, gfx1201); endpoints: [hip, rdna4] are package-matching labels for quickdevice's current mappings, not a runtime choice (#310)"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
 
 endpoints:
   - hip
