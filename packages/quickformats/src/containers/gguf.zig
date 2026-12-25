@@ -190,6 +190,28 @@ pub const StringArrayIterator = struct {
     }
 };
 
+pub const I32ArrayIterator = struct {
+    reader: BinaryReader,
+    remaining_count: u64,
+
+    pub fn next(self: *I32ArrayIterator) GgufError!?i32 {
+        if (self.remaining_count == 0) return null;
+        self.remaining_count -= 1;
+        return try self.reader.readInt(i32);
+    }
+};
+
+pub const F32ArrayIterator = struct {
+    reader: BinaryReader,
+    remaining_count: u64,
+
+    pub fn next(self: *F32ArrayIterator) GgufError!?f32 {
+        if (self.remaining_count == 0) return null;
+        self.remaining_count -= 1;
+        return try self.reader.readF32();
+    }
+};
+
 pub const ArrayInfo = struct {
     elem_type: GgufType,
     len: u64,
@@ -198,6 +220,22 @@ pub const ArrayInfo = struct {
 
     pub fn stringIterator(self: ArrayInfo) GgufError!StringArrayIterator {
         if (self.elem_type != .string) return error.InvalidMetadataType;
+        return .{
+            .reader = .{ .buf = self.raw_bytes },
+            .remaining_count = self.len,
+        };
+    }
+
+    pub fn i32Iterator(self: ArrayInfo) GgufError!I32ArrayIterator {
+        if (self.elem_type != .int32) return error.InvalidMetadataType;
+        return .{
+            .reader = .{ .buf = self.raw_bytes },
+            .remaining_count = self.len,
+        };
+    }
+
+    pub fn f32Iterator(self: ArrayInfo) GgufError!F32ArrayIterator {
+        if (self.elem_type != .float32) return error.InvalidMetadataType;
         return .{
             .reader = .{ .buf = self.raw_bytes },
             .remaining_count = self.len,
@@ -394,11 +432,35 @@ pub const GgufFile = struct {
         return parseBufferWithOptions(allocator, buf, .{});
     }
 
-    /// Parse a GGUF v2 or v3 binary image with explicit compatibility options.
-    pub fn parseBufferWithOptions(allocator: Allocator, buf: []const u8, opts: ParseOptions) GgufError!GgufFile {
+    /// Parse only the GGUF v2/v3 header and metadata KV table from a byte slice without
+    /// parsing tensor descriptors or payload bounds. Safe for GGUF files carrying tensor
+    /// quantization types outside `GgmlType` when only metadata (e.g. tokenizer, chat template)
+    /// is needed.
+    pub fn parseMetadataBuffer(allocator: Allocator, buf: []const u8) GgufError!GgufFile {
+        return parseMetadataBufferWithOptions(allocator, buf, .{});
+    }
+
+    /// Parse only the GGUF v2/v3 header and metadata KV table with explicit options.
+    pub fn parseMetadataBufferWithOptions(allocator: Allocator, buf: []const u8, opts: ParseOptions) GgufError!GgufFile {
+        var reader: BinaryReader = .{ .buf = buf };
+        const parsed = try parseHeaderAndMetadata(allocator, buf, opts, &reader, false);
+        return parsed.file;
+    }
+
+    const ParsedHeaderMeta = struct {
+        file: GgufFile,
+        tensor_count: usize,
+    };
+
+    fn parseHeaderAndMetadata(
+        allocator: Allocator,
+        buf: []const u8,
+        opts: ParseOptions,
+        reader: *BinaryReader,
+        check_tensors: bool,
+    ) GgufError!ParsedHeaderMeta {
         if (buf.len < HEADER_BYTES) return error.InvalidHeader;
 
-        var reader: BinaryReader = .{ .buf = buf };
         const magic = try reader.readInt(u32);
         if (magic != GGUF_MAGIC) return error.InvalidMagic;
 
@@ -410,8 +472,8 @@ pub const GgufFile = struct {
 
         // Quick feasibility checks before looping/allocating.
         if (kv_count_u64 > reader.remaining() / 12) return error.TruncatedFile;
-        if (tensor_count_u64 > reader.remaining() / 24) return error.TruncatedFile;
-        const tensor_count: usize = @intCast(tensor_count_u64);
+        if (check_tensors and tensor_count_u64 > reader.remaining() / 24) return error.TruncatedFile;
+        const tensor_count: usize = if (check_tensors) @intCast(tensor_count_u64) else 0;
         const kv_count: usize = @intCast(kv_count_u64);
 
         var self: GgufFile = .{
@@ -432,7 +494,7 @@ pub const GgufFile = struct {
             if (opts.reject_nul_in_names and std.mem.indexOfScalar(u8, key, 0) != null) return error.InvalidHeader;
             const val_type_raw = try reader.readInt(u32);
             const val_type = std.enums.fromInt(GgufType, val_type_raw) orelse return error.InvalidMetadataType;
-            const val = try parseValue(&reader, val_type, opts);
+            const val = try parseValue(reader, val_type, opts);
 
             if (std.mem.eql(u8, key, "general.alignment")) {
                 switch (val) {
@@ -452,6 +514,17 @@ pub const GgufFile = struct {
             }
             self.metadata.put(allocator, key, val) catch return error.OutOfMemory;
         }
+
+        return .{ .file = self, .tensor_count = tensor_count };
+    }
+
+    /// Parse a GGUF v2 or v3 binary image with explicit compatibility options.
+    pub fn parseBufferWithOptions(allocator: Allocator, buf: []const u8, opts: ParseOptions) GgufError!GgufFile {
+        var reader: BinaryReader = .{ .buf = buf };
+        const parsed = try parseHeaderAndMetadata(allocator, buf, opts, &reader, true);
+        var self = parsed.file;
+        errdefer self.deinitMapsOnly();
+        const tensor_count = parsed.tensor_count;
 
         // Re-check tensor_count against remaining bytes after metadata before reserving tensor map.
         if (tensor_count > reader.remaining() / 24) return error.TruncatedFile;
@@ -516,23 +589,59 @@ pub const GgufFile = struct {
         return self;
     }
 
+    fn mapFsopenErr(err: fsopen.Error) GgufError {
+        return switch (err) {
+            fsopen.Error.OutOfMemory => error.OutOfMemory,
+            fsopen.Error.NotRegular => error.NotRegularFile,
+            fsopen.Error.TooLarge => error.Overflow,
+            fsopen.Error.NotFound, fsopen.Error.AccessDenied, fsopen.Error.NotDir, fsopen.Error.IsSymlink, fsopen.Error.PathEscape => error.OpenFailed,
+            fsopen.Error.Changed, fsopen.Error.Io => error.MmapFailed,
+        };
+    }
+
     /// Open and zero-copy `mmap(PROT_READ, MAP_PRIVATE)` a `.gguf` file on disk.
     pub fn open(allocator: Allocator, path: []const u8) GgufError!GgufFile {
         var mapped = fsopen.mapReadOnly(allocator, fsopen.CWD, path, .{
             .source = .typed,
             .max_bytes = std.math.maxInt(usize),
-        }) catch |err| switch (err) {
-            fsopen.Error.OutOfMemory => return error.OutOfMemory,
-            fsopen.Error.NotRegular => return error.NotRegularFile,
-            fsopen.Error.TooLarge => return error.Overflow,
-            fsopen.Error.NotFound, fsopen.Error.AccessDenied, fsopen.Error.NotDir, fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.OpenFailed,
-            fsopen.Error.Changed, fsopen.Error.Io => return error.MmapFailed,
-        };
+        }) catch |err| return mapFsopenErr(err);
         errdefer mapped.close();
 
         if (mapped.data.len < HEADER_BYTES) return error.InvalidHeader;
 
         var file = try parseBuffer(allocator, mapped.data);
+        file.mapped = mapped.data;
+        return file;
+    }
+
+    /// Open and zero-copy `mmap` a `.gguf` file on disk, parsing only its header and metadata KV table.
+    pub fn openMetadata(allocator: Allocator, path: []const u8, opts: ParseOptions) GgufError!GgufFile {
+        var mapped = fsopen.mapReadOnly(allocator, fsopen.CWD, path, .{
+            .source = .typed,
+            .max_bytes = std.math.maxInt(usize),
+        }) catch |err| return mapFsopenErr(err);
+        errdefer mapped.close();
+
+        if (mapped.data.len < HEADER_BYTES) return error.InvalidHeader;
+
+        var file = try parseMetadataBufferWithOptions(allocator, mapped.data, opts);
+        file.mapped = mapped.data;
+        return file;
+    }
+
+    /// Open and zero-copy `mmap` a single-component `.gguf` entry inside an already-anchored
+    /// directory (`fsopen` `.entry` policy, supporting HF Hub snapshot blob symlinks), parsing
+    /// only its header and metadata KV table.
+    pub fn openMetadataAt(allocator: Allocator, dir_fd: fsopen.Fd, name: []const u8, opts: ParseOptions) GgufError!GgufFile {
+        var mapped = fsopen.mapReadOnly(allocator, dir_fd, name, .{
+            .source = .entry,
+            .max_bytes = std.math.maxInt(usize),
+        }) catch |err| return mapFsopenErr(err);
+        errdefer mapped.close();
+
+        if (mapped.data.len < HEADER_BYTES) return error.InvalidHeader;
+
+        var file = try parseMetadataBufferWithOptions(allocator, mapped.data, opts);
         file.mapped = mapped.data;
         return file;
     }
@@ -634,6 +743,9 @@ pub const MetadataEntryValue = union(enum) {
     u64: u64,
     i32: i32,
     f64: f64,
+    string_array: []const []const u8,
+    i32_array: []const i32,
+    f32_array: []const f32,
 };
 
 pub const MetadataEntry = struct {
@@ -656,6 +768,12 @@ const OwnedMetadataEntry = struct {
         allocator.free(self.key);
         switch (self.value) {
             .string => |s| allocator.free(s),
+            .string_array => |arr| {
+                for (arr) |s| allocator.free(s);
+                allocator.free(arr);
+            },
+            .i32_array => |arr| allocator.free(arr),
+            .f32_array => |arr| allocator.free(arr),
             else => {},
         }
     }
@@ -669,6 +787,9 @@ const OwnedMetadataValue = union(enum) {
     u64: u64,
     i32: i32,
     f64: f64,
+    string_array: [][]u8,
+    i32_array: []i32,
+    f32_array: []f32,
 };
 
 const OwnedTensorSpec = struct {
@@ -715,6 +836,24 @@ fn writeOwnedMetadata(w: *std.Io.Writer, entry: OwnedMetadataEntry) std.Io.Write
             try w.writeInt(u32, @intFromEnum(GgufType.float64), .little);
             try w.writeInt(u64, @bitCast(v), .little);
         },
+        .string_array => |arr| {
+            try w.writeInt(u32, @intFromEnum(GgufType.array), .little);
+            try w.writeInt(u32, @intFromEnum(GgufType.string), .little);
+            try w.writeInt(u64, @intCast(arr.len), .little);
+            for (arr) |s| try writeGgufString(w, s);
+        },
+        .i32_array => |arr| {
+            try w.writeInt(u32, @intFromEnum(GgufType.array), .little);
+            try w.writeInt(u32, @intFromEnum(GgufType.int32), .little);
+            try w.writeInt(u64, @intCast(arr.len), .little);
+            for (arr) |v| try w.writeInt(i32, v, .little);
+        },
+        .f32_array => |arr| {
+            try w.writeInt(u32, @intFromEnum(GgufType.array), .little);
+            try w.writeInt(u32, @intFromEnum(GgufType.float32), .little);
+            try w.writeInt(u64, @intCast(arr.len), .little);
+            for (arr) |v| try w.writeInt(u32, @bitCast(v), .little);
+        },
     }
 }
 
@@ -760,9 +899,30 @@ pub const GgufWriter = struct {
             .u64 => |v| .{ .u64 = v },
             .i32 => |v| .{ .i32 = v },
             .f64 => |v| .{ .f64 = v },
+            .string_array => |arr| blk: {
+                const dup = self.allocator.alloc([]u8, arr.len) catch return error.OutOfMemory;
+                var filled: usize = 0;
+                errdefer {
+                    for (dup[0..filled]) |s| self.allocator.free(s);
+                    self.allocator.free(dup);
+                }
+                for (arr, 0..) |s, idx| {
+                    dup[idx] = self.allocator.dupe(u8, s) catch return error.OutOfMemory;
+                    filled = idx + 1;
+                }
+                break :blk .{ .string_array = dup };
+            },
+            .i32_array => |arr| .{ .i32_array = self.allocator.dupe(i32, arr) catch return error.OutOfMemory },
+            .f32_array => |arr| .{ .f32_array = self.allocator.dupe(f32, arr) catch return error.OutOfMemory },
         };
         errdefer switch (owned_val) {
             .string => |s| self.allocator.free(s),
+            .string_array => |arr| {
+                for (arr) |s| self.allocator.free(s);
+                self.allocator.free(arr);
+            },
+            .i32_array => |arr| self.allocator.free(arr),
+            .f32_array => |arr| self.allocator.free(arr),
             else => {},
         };
 
@@ -786,6 +946,18 @@ pub const GgufWriter = struct {
 
     pub fn addMetadataBool(self: *GgufWriter, key: []const u8, val: bool) GgufError!void {
         return self.addMetadata(.{ .key = key, .value = .{ .bool_ = val } });
+    }
+
+    pub fn addMetadataStringArray(self: *GgufWriter, key: []const u8, val: []const []const u8) GgufError!void {
+        return self.addMetadata(.{ .key = key, .value = .{ .string_array = val } });
+    }
+
+    pub fn addMetadataI32Array(self: *GgufWriter, key: []const u8, val: []const i32) GgufError!void {
+        return self.addMetadata(.{ .key = key, .value = .{ .i32_array = val } });
+    }
+
+    pub fn addMetadataF32Array(self: *GgufWriter, key: []const u8, val: []const f32) GgufError!void {
+        return self.addMetadata(.{ .key = key, .value = .{ .f32_array = val } });
     }
 
     pub fn addTensor(self: *GgufWriter, spec: TensorSpec) GgufError!void {
@@ -989,4 +1161,191 @@ test "error-path: GgufFile.parseBufferWithOptions" {
     var gf5 = try GgufFile.parseBufferWithOptions(std.testing.allocator, raw5.items, .{ .max_dims = MAX_GGUF_BUFFER_DIMS });
     defer gf5.deinit();
     try std.testing.expectEqual(@as(u32, 5), gf5.getTensor("t5").?.n_dims);
+}
+
+test "GgufFile.parseMetadataBuffer tolerates unknown tensor types and reads typed arrays" {
+    const a = std.testing.allocator;
+    var w = GgufWriter.init(a);
+    defer w.deinit();
+    try w.addMetadataString("tokenizer.ggml.model", "llama");
+    try w.addMetadataStringArray("tokenizer.ggml.tokens", &.{ "<unk>", "<s>", "▁hi" });
+    try w.addMetadataI32Array("tokenizer.ggml.token_type", &.{ 2, 3, 1 });
+    try w.addMetadataF32Array("tokenizer.ggml.scores", &.{ 0.0, -1.5, -2.25 });
+    const dummy_f32 = [_]u8{ 0, 0, 0x80, 0x3f };
+    try w.addTensor(.{
+        .name = "w",
+        .dims = &.{1},
+        .ggml_type = .f32,
+        .data = &dummy_f32,
+    });
+    const bytes = try w.toBytes(a);
+    defer a.free(bytes);
+
+    // Corrupt the tensor's ggml_type to an unenumerated quant ID (99): full parseBuffer
+    // fails closed with InvalidTensorType, while parseMetadataBuffer succeeds cleanly.
+    var mutated = try a.dupe(u8, bytes);
+    defer a.free(mutated);
+    // Find tensor descriptor ("w", n_dims=1, dim0=1, ggml_type=0) near header end.
+    var full = try GgufFile.parseBuffer(a, bytes);
+    defer full.deinit();
+    // Overwrite the u32 ggml_type immediately preceding the u64 offset=0 before data_offset.
+    // Tensor descriptor layout: len(8) + "w"(1) + n_dims(4) + dim0(8) + ggml_type(4) + offset(8) = 33 bytes.
+    const desc_start = std.mem.indexOf(u8, mutated, "\x01\x00\x00\x00\x00\x00\x00\x00w\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00").?;
+    std.mem.writeInt(u32, mutated[desc_start + 21 ..][0..4], 99, .little);
+
+    try std.testing.expectError(error.InvalidTensorType, GgufFile.parseBuffer(a, mutated));
+
+    var meta = try GgufFile.parseMetadataBuffer(a, mutated);
+    defer meta.deinit();
+    try std.testing.expectEqual(@as(usize, 0), meta.tensorCount());
+    try std.testing.expectEqualStrings("llama", meta.getMetadataString("tokenizer.ggml.model").?);
+
+    var tok_it = try meta.getMetadata("tokenizer.ggml.tokens").?.array.stringIterator();
+    try std.testing.expectEqualStrings("<unk>", (try tok_it.next()).?);
+    try std.testing.expectEqualStrings("<s>", (try tok_it.next()).?);
+    try std.testing.expectEqualStrings("▁hi", (try tok_it.next()).?);
+    try std.testing.expect((try tok_it.next()) == null);
+
+    var tt_it = try meta.getMetadata("tokenizer.ggml.token_type").?.array.i32Iterator();
+    try std.testing.expectEqual(@as(i32, 2), (try tt_it.next()).?);
+    try std.testing.expectEqual(@as(i32, 3), (try tt_it.next()).?);
+    try std.testing.expectEqual(@as(i32, 1), (try tt_it.next()).?);
+    try std.testing.expect((try tt_it.next()) == null);
+
+    var sc_it = try meta.getMetadata("tokenizer.ggml.scores").?.array.f32Iterator();
+    try std.testing.expectEqual(@as(f32, 0.0), (try sc_it.next()).?);
+    try std.testing.expectEqual(@as(f32, -1.5), (try sc_it.next()).?);
+    try std.testing.expectEqual(@as(f32, -2.25), (try sc_it.next()).?);
+    try std.testing.expect((try sc_it.next()) == null);
+
+    try std.testing.expectError(error.InvalidMetadataType, meta.getMetadata("tokenizer.ggml.tokens").?.array.i32Iterator());
+    try std.testing.expectError(error.InvalidMetadataType, meta.getMetadata("tokenizer.ggml.tokens").?.array.f32Iterator());
+}
+
+test "error-path: GgufFile.parseMetadataBuffer" {
+    const qsgate = @import("qsgate");
+    var w = GgufWriter.init(std.testing.allocator);
+    defer w.deinit();
+    try w.addMetadataString("tokenizer.ggml.model", "gpt2");
+    try w.addMetadataStringArray("tokenizer.ggml.tokens", &.{ "a", "b" });
+    const bytes = try w.toBytes(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator, b: []const u8) !void {
+            var gf = try GgufFile.parseMetadataBuffer(a, b);
+            defer gf.deinit();
+            try std.testing.expectEqualStrings("gpt2", gf.getMetadataString("tokenizer.ggml.model").?);
+        }
+    }.go, .{bytes});
+    try std.testing.expect(runs >= 2);
+    try std.testing.expectError(error.InvalidHeader, GgufFile.parseMetadataBuffer(std.testing.allocator, "short"));
+}
+
+test "error-path: GgufFile.parseMetadataBufferWithOptions" {
+    const qsgate = @import("qsgate");
+    var w = GgufWriter.init(std.testing.allocator);
+    defer w.deinit();
+    try w.addMetadataString("k", "v");
+    const bytes = try w.toBytes(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+
+    const opts: ParseOptions = .{ .duplicate_keys = .last_wins };
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator, b: []const u8, o: ParseOptions) !void {
+            var gf = try GgufFile.parseMetadataBufferWithOptions(a, b, o);
+            defer gf.deinit();
+            try std.testing.expectEqualStrings("v", gf.getMetadataString("k").?);
+        }
+    }.go, .{ bytes, opts });
+    try std.testing.expect(runs >= 2);
+    try std.testing.expectError(error.InvalidMagic, GgufFile.parseMetadataBufferWithOptions(std.testing.allocator, "BAD!00000000000000000000", opts));
+}
+
+test "error-path: GgufFile.openMetadata" {
+    const qsgate = @import("qsgate");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var w = GgufWriter.init(std.testing.allocator);
+    defer w.deinit();
+    try w.addMetadataString("k", "v");
+    const bytes = try w.toBytes(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "m.gguf", .data = bytes });
+    const full_path = try tmp.dir.realPathFileAlloc(std.testing.io, "m.gguf", std.testing.allocator);
+    defer std.testing.allocator.free(full_path);
+
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator, p: []const u8) !void {
+            var gf = try GgufFile.openMetadata(a, p, .{});
+            defer gf.deinit();
+            try std.testing.expectEqualStrings("v", gf.getMetadataString("k").?);
+        }
+    }.go, .{full_path});
+    try std.testing.expect(runs >= 2);
+    try std.testing.expectError(error.OpenFailed, GgufFile.openMetadata(std.testing.allocator, "/nonexistent/gguf/file.gguf", .{}));
+}
+
+test "error-path: GgufFile.openMetadataAt" {
+    const qsgate = @import("qsgate");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var w = GgufWriter.init(std.testing.allocator);
+    defer w.deinit();
+    try w.addMetadataString("k", "v");
+    const bytes = try w.toBytes(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "m.gguf", .data = bytes });
+
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator, dir_fd: fsopen.Fd) !void {
+            var gf = try GgufFile.openMetadataAt(a, dir_fd, "m.gguf", .{});
+            defer gf.deinit();
+            try std.testing.expectEqualStrings("v", gf.getMetadataString("k").?);
+        }
+    }.go, .{tmp.dir.handle});
+    try std.testing.expect(runs >= 2);
+    try std.testing.expectError(error.OpenFailed, GgufFile.openMetadataAt(std.testing.allocator, tmp.dir.handle, "missing.gguf", .{}));
+}
+
+test "error-path: GgufWriter.addMetadataStringArray" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator) !void {
+            var w = GgufWriter.init(a);
+            defer w.deinit();
+            try w.addMetadataStringArray("arr", &.{ "x", "yz" });
+            const out = try w.toBytes(a);
+            defer a.free(out);
+        }
+    }.go, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: GgufWriter.addMetadataI32Array" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator) !void {
+            var w = GgufWriter.init(a);
+            defer w.deinit();
+            try w.addMetadataI32Array("arr", &.{ 1, 2, 3 });
+            const out = try w.toBytes(a);
+            defer a.free(out);
+        }
+    }.go, .{});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: GgufWriter.addMetadataF32Array" {
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn go(a: Allocator) !void {
+            var w = GgufWriter.init(a);
+            defer w.deinit();
+            try w.addMetadataF32Array("arr", &.{ 0.5, -1.25 });
+            const out = try w.toBytes(a);
+            defer a.free(out);
+        }
+    }.go, .{});
+    try std.testing.expect(runs >= 2);
 }

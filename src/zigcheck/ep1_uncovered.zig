@@ -558,7 +558,6 @@ pub const quickformats = [_]root.Site{
     .{ .path = "packages/quickformats/src/containers/config_json.zig", .decl = "parseU32List" },
     .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufFile.open" },
     .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufFile.parseBuffer" },
-    .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufWriter.addMetadata" },
     .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufWriter.addMetadataBool" },
     .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufWriter.addMetadataF32" },
     .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufWriter.addMetadataString" },

@@ -1093,6 +1093,20 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufFile.openMetadata" },
+                .name = "typed",
+                .count = 1,
+                .reason = "caller-supplied GGUF model file path for metadata-only read (#1661)",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufFile.openMetadataAt" },
+                .name = "entry",
+                .count = 1,
+                .reason = "single-component .gguf file inside anchored model directory for metadata-only read (supports HF Hub snapshot blob symlinks, #1661)",
+                .remover = "none: audited entry source",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "setCurrent" },
                 .name = "typed",
                 .count = 1,

@@ -17,11 +17,13 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const quickformats = @import("quickformats");
 const mlx_serve_text = @import("mlx_serve_text");
 
 pub const normalize = @import("normalize.zig");
 pub const diag = @import("diag.zig");
 const decode_stream = @import("decode_stream.zig");
+const gguf_loader = @import("gguf_loader.zig");
 
 const Allocator = std.mem.Allocator;
 const UpstreamTok = mlx_serve_text.tokenizer.Tokenizer;
@@ -1582,8 +1584,47 @@ pub const Tokenizer = struct {
         };
     }
 
+    /// Open a tokenizer directly from an in-memory GGUF v2/v3 binary image using
+    /// `quickformats.GgufFile` (metadata-only parse, no second GGUF parser).
+    pub fn openGgufBytes(io: std.Io, allocator: Allocator, gguf_bytes: []const u8) (Error || Allocator.Error)!Tokenizer {
+        diag.clear();
+        ensureUpstreamLogSilenced(io);
+        var gf = quickformats.GgufFile.parseMetadataBuffer(allocator, gguf_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                diag.setFmt("failed to parse GGUF metadata ({s})", .{@errorName(err)});
+                return error.LoadFailed;
+            },
+        };
+        defer gf.deinit();
+        return openFromParsedGguf(io, allocator, &gf);
+    }
+
+    /// Open a tokenizer directly from a `.gguf` file on disk using `quickformats.GgufFile.openMetadata`.
+    pub fn openGgufFile(io: std.Io, allocator: Allocator, gguf_path: []const u8) !Tokenizer {
+        diag.clear();
+        ensureUpstreamLogSilenced(io);
+        var gf = quickformats.GgufFile.openMetadata(allocator, gguf_path, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                diag.setFmt("failed to open GGUF metadata ({s})", .{@errorName(err)});
+                return error.LoadFailed;
+            },
+        };
+        defer gf.deinit();
+        return openFromParsedGguf(io, allocator, &gf);
+    }
+
+    fn openFromParsedGguf(io: std.Io, allocator: Allocator, gf: *const quickformats.GgufFile) (Error || Allocator.Error)!Tokenizer {
+        const json_bytes = try gguf_loader.synthesizeTokenizerJsonAlloc(allocator, gf);
+        defer allocator.free(json_bytes);
+        return openJsonBytes(io, allocator, json_bytes);
+    }
+
     /// Open `<model_dir>/tokenizer.json` via `fsopen` (`.typed` dir anchor + `.entry` read,
     /// supporting HF Hub snapshot blob symlinks while enforcing `MAX_TOKENIZER_JSON_BYTES`).
+    /// When `tokenizer.json` is absent, falls back to loading tokenizer metadata directly from
+    /// the first `.gguf` file in `<model_dir>` via `quickformats.GgufFile` (#1661).
     pub fn openModelDir(io: std.Io, allocator: Allocator, model_dir: []const u8) !Tokenizer {
         var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
             .source = .typed,
@@ -1591,13 +1632,31 @@ pub const Tokenizer = struct {
         });
         defer dir.close();
 
-        const raw = try fsopen.readAlloc(allocator, dir.fd, "tokenizer.json", .{
+        const raw_opt: ?[]u8 = fsopen.readAlloc(allocator, dir.fd, "tokenizer.json", .{
             .source = .entry,
             .max_bytes = MAX_TOKENIZER_JSON_BYTES,
-        });
-        defer allocator.free(raw);
+        }) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        if (raw_opt) |raw| {
+            defer allocator.free(raw);
+            return openJsonBytes(io, allocator, raw);
+        }
 
-        return openJsonBytes(io, allocator, raw);
+        const gguf_name = (try gguf_loader.findGgufEntryAlloc(allocator, dir.fd)) orelse
+            return error.NotFound;
+        defer allocator.free(gguf_name);
+
+        var gf = quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                diag.setFmt("failed to open GGUF metadata '{s}' ({s})", .{ gguf_name, @errorName(err) });
+                return error.LoadFailed;
+            },
+        };
+        defer gf.deinit();
+        return openFromParsedGguf(io, allocator, &gf);
     }
 
     pub fn deinit(self: *Tokenizer) void {
@@ -2246,9 +2305,71 @@ pub const Template = struct {
         return open(allocator, raw, special_tokens_json);
     }
 
+    /// Open a chat template directly from an in-memory GGUF v2/v3 binary image using
+    /// `quickformats.GgufFile` (metadata-only parse, no second GGUF parser).
+    pub fn openGgufBytes(
+        allocator: Allocator,
+        gguf_bytes: []const u8,
+        variant_name: ?[]const u8,
+    ) TemplateLoadError!Template {
+        diag.clear();
+        if (variant_name) |v| {
+            if (!isSafeVariantName(v)) return error.InvalidArg;
+        }
+        var gf = quickformats.GgufFile.parseMetadataBuffer(allocator, gguf_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                diag.setFmt("failed to parse GGUF metadata ({s})", .{@errorName(err)});
+                return error.LoadFailed;
+            },
+        };
+        defer gf.deinit();
+        return openFromParsedGguf(allocator, &gf, variant_name);
+    }
+
+    /// Open a chat template directly from a `.gguf` file on disk using `quickformats.GgufFile.openMetadata`.
+    pub fn openGgufFile(
+        allocator: Allocator,
+        gguf_path: []const u8,
+        variant_name: ?[]const u8,
+    ) TemplateLoadError!Template {
+        diag.clear();
+        if (variant_name) |v| {
+            if (!isSafeVariantName(v)) return error.InvalidArg;
+        }
+        var gf = quickformats.GgufFile.openMetadata(allocator, gguf_path, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                diag.setFmt("failed to open GGUF metadata ({s})", .{@errorName(err)});
+                return error.LoadFailed;
+            },
+        };
+        defer gf.deinit();
+        return openFromParsedGguf(allocator, &gf, variant_name);
+    }
+
+    fn openFromParsedGguf(
+        allocator: Allocator,
+        gf: *const quickformats.GgufFile,
+        variant_name: ?[]const u8,
+    ) TemplateLoadError!Template {
+        const tpl_bytes = try gguf_loader.extractChatTemplateFromGguf(allocator, gf, variant_name);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var specials: std.json.ObjectMap = .empty;
+        try gguf_loader.fillSpecialTokensFromGguf(aa, gf, &specials);
+        const sp_json: ?[]u8 = if (specials.count() > 0)
+            try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = specials }, .{})
+        else
+            null;
+        defer if (sp_json) |j| allocator.free(j);
+        return open(allocator, tpl_bytes, sp_json);
+    }
+
     /// Open a caller-supplied template file (`--chat-template <path>`) with special-token
     /// globals loaded from `<model_dir>` (`special_tokens_map.json` overlaid by
-    /// `tokenizer_config.json`).
+    /// `tokenizer_config.json`, falling back to GGUF metadata when absent).
     pub fn openFileForModelDir(
         allocator: Allocator,
         template_path: []const u8,
@@ -2283,6 +2404,16 @@ pub const Template = struct {
             if (parsed != .object) return error.InvalidTokenizerConfig;
             try copySpecialTokensFromObject(aa, &specials, parsed.object);
         }
+        if (cfg_bytes == null and sp_bytes == null) {
+            if (try gguf_loader.findGgufEntryAlloc(allocator, dir.fd)) |gguf_name| {
+                defer allocator.free(gguf_name);
+                if (quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, .{})) |gf_val| {
+                    var gf = gf_val;
+                    defer gf.deinit();
+                    try gguf_loader.fillSpecialTokensFromGguf(aa, &gf, &specials);
+                } else |_| {}
+            }
+        }
 
         const sp_json: ?[]u8 = if (specials.count() > 0)
             try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = specials }, .{})
@@ -2300,7 +2431,9 @@ pub const Template = struct {
     }
 
     /// Discover and open a model directory's chat template via `fsopen` (`.typed` dir anchor
-    /// + `.entry` single-component reads).
+    /// + `.entry` single-component reads). Falls back to `tokenizer.chat_template` (or
+    /// `tokenizer.chat_template.<variant_name>`) inside the directory's `.gguf` metadata when
+    /// no HF template file or `tokenizer_config.json` template is present (#1661).
     pub fn openModelDir(
         allocator: Allocator,
         model_dir: []const u8,
@@ -2360,12 +2493,35 @@ pub const Template = struct {
             cfg_obj = parsed.object;
         }
 
+        var gguf_file: ?quickformats.GgufFile = null;
+        defer if (gguf_file) |*gf| gf.deinit();
+
         const tpl_bytes: []const u8 = if (file_tpl) |ft|
             ft
-        else if (cfg_obj) |obj|
-            try extractTemplateFromConfig(obj, variant_name)
-        else
-            return error.TemplateNotFound;
+        else blk: {
+            if (cfg_obj) |obj| {
+                if (extractTemplateFromConfig(obj, variant_name)) |ct| {
+                    break :blk ct;
+                } else |err| switch (err) {
+                    error.TemplateNotFound => {},
+                    else => return err,
+                }
+            }
+            const gguf_name = (try gguf_loader.findGgufEntryAlloc(allocator, dir.fd)) orelse
+                return error.TemplateNotFound;
+            defer allocator.free(gguf_name);
+
+            gguf_file = quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    diag.setFmt("failed to open GGUF metadata '{s}' ({s})", .{ gguf_name, @errorName(err) });
+                    return error.LoadFailed;
+                },
+            };
+            const gt = try gguf_loader.extractChatTemplateFromGguf(allocator, &gguf_file.?, variant_name);
+            try gguf_loader.fillSpecialTokensFromGguf(aa, &gguf_file.?, &specials);
+            break :blk gt;
+        };
 
         const sp_json: ?[]u8 = if (specials.count() > 0)
             try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = specials }, .{})

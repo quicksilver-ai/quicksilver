@@ -2421,6 +2421,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "fsopen", .module = fsopen_mod },
+                .{ .name = "quickformats", .module = core.quickformats },
                 .{ .name = "mlx_serve_text", .module = mst_mod },
             },
         })
@@ -3283,6 +3284,7 @@ pub fn build(b: *std.Build) void {
             .sanitize_thread = true,
             .imports = &.{
                 .{ .name = "fsopen", .module = core_tsan.fsopen },
+                .{ .name = "quickformats", .module = core_tsan.quickformats },
                 .{ .name = "mlx_serve_text", .module = mst_tsan },
             },
         })
@@ -3396,6 +3398,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quickformats", .module = core.quickformats },
             },
         });
         const quicktok_tests = addQsTest(b, "quicktok-test", quicktok_test_mod, filters);
@@ -3410,6 +3413,7 @@ pub fn build(b: *std.Build) void {
             .sanitize_thread = true,
             .imports = &.{
                 .{ .name = "quicktok", .module = quicktok_tsan_mod },
+                .{ .name = "quickformats", .module = core_tsan.quickformats },
             },
         });
         const quicktok_tsan_tests = addQsTest(b, "quicktok-tsan-test", quicktok_tsan_test_mod, filters);
@@ -5815,6 +5819,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .imports = &.{
                     .{ .name = "fsopen", .module = fsopen_mod },
+                    .{ .name = "quickformats", .module = core.quickformats },
                     .{ .name = "mlx_serve_text", .module = ext_stub },
                 },
             });
