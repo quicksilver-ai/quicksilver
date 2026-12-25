@@ -14,7 +14,7 @@ The zero-overhead check tests that the generated glue code adds no instructions.
 
 Two precision tiers use this design for matmul. The Standard BF16 tier uses the `nax_bf16` group, and the Fast 8-bit tier uses the `nax_int8` group. In both, weight loaders plug into the core's `weight` slot, so one core serves many weight formats.
 
-`qs.llm.Step.linear` is the only path in the `quicksilver` runtime that selects a fused kernel. It picks one of 13 fused linear kernels of the two NAX groups (`src/llm_linear.zig`). In this repository, only tests call it with those kernels. The other fused kernels run only in GPU tests and in the Qwen4 parity and benchmark suites. [Gaps](#gaps) lists what is missing.
+`qs.llm.Step.linear` is the only path in the `quicksilver` runtime that selects a generated (KGDAG) fused kernel. It picks one of 13 generated linear kernels of the two NAX groups (`src/llm_linear.zig`). In this repository, only tests call it with those kernels. The other generated kernels run only in GPU tests and in the Qwen4 parity and benchmark suites. [Gaps](#gaps) lists what is missing.
 
 ### Why generate fused kernels
 
@@ -443,7 +443,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 
 | Gap | What closes it |
 |---|---|
-| `Step.linear` is the only path in the runtime that selects a fused kernel, and it picks its 13 linear kernels from a static table. In this repository, only tests call it with those kernels. Both NAX groups have a dispatch API, but only GPU tests call it. The registry holds only `capability_only` records for the linear kernels, and no load path resolves a `DispatchTable`. | Registration and load-time selection in #221 ("Registration"), and a runtime caller of the dispatch APIs. |
+| `Step.linear` is the only path in the runtime that selects a generated (KGDAG) fused kernel, and it picks its 13 linear kernels from a static table. In this repository, only tests call it with those kernels. Both NAX groups have a dispatch API, but only GPU tests call it. The registry holds only `capability_only` records for the linear kernels, and no load path resolves a `DispatchTable`. | Registration and load-time selection in #221 ("Registration"), and a runtime caller of the dispatch APIs. |
 | Nothing picks the tier for a model. No package or dependency chooses a tier, and no ruling says which mechanism will. | A ruling under #791, then a serving recipe or a kernel pin to choose the tier. |
 
 <details>
