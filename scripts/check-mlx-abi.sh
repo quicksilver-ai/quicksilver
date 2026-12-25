@@ -34,10 +34,14 @@ clang -std=c11 -Wall -Werror -I"$headers" scripts/mlx-abi-smoke.c \
   -Lzig-out/lib -lquicksilver -Wl,-rpath,"$PWD/zig-out/lib" -o "$tmp/smoke"
 "$tmp/smoke"
 echo 'C consumer passed'
+clang -std=c11 -Wall -Werror -I"$headers" scripts/abi/mlx-c-layout.c -o "$tmp/mlx-c-layout"
+"$tmp/mlx-c-layout" > "$tmp/c_layout"
+zig run --dep abi_types -Mroot=scripts/abi/mlx_layout_probe.zig -Mabi_types=src/mlx_compat/abi_types.zig > "$tmp/zig_layout"
 clang -std=c11 -I"$headers" -Xclang -ast-dump=json -fsyntax-only scripts/mlx-abi-smoke.c > "$tmp/ast"
 python3 scripts/abi/check-model.py --print-exports --exports-lib zig-out/lib/libquicksilver.dylib > "$tmp/exports"
+python3 -I bindings/mlx/tools/unexported.py --print-imports > "$tmp/binding_imports"
 qs_run_python_block python3 - "$tmp" <<'PY'
-import json, pathlib, re, sys
+import difflib, json, pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 api = {node['name'] for node in json.loads((root/'ast').read_text())['inner']
        if node['kind'] == 'FunctionDecl' and node.get('name','').startswith('mlx_')}
@@ -52,13 +56,27 @@ expected.add('mlx_slice_update_inplace')
 expected.add('mlx_empty')
 if exports != expected:
     sys.exit(f'ABI drift: missing {expected-exports}, unexpected {exports-expected}')
-cov_native = {
-    row.split('\t')[0]
-    for row in pathlib.Path('docs/MLX-COVERAGE.tsv').read_text().splitlines()[1:]
-    if row.split('\t')[3] == 'native'
-}
+cov_rows = [row.split('\t') for row in pathlib.Path('docs/MLX-COVERAGE.tsv').read_text().splitlines()[1:]]
+cov_native = {cols[0] for cols in cov_rows if cols[3] == 'native'}
 if exports != cov_native:
     sys.exit(f'MLX-COVERAGE.tsv export drift: missing {exports-cov_native}, unexpected {cov_native-exports}')
+qwen_imports = {cols[0] for cols in cov_rows if cols[5] != '-'}
+if not qwen_imports or not qwen_imports <= exports:
+    sys.exit(f'qwen4_hint8 import drift: missing {sorted(qwen_imports - exports)}')
+binding_imports = {line.strip() for line in (root/'binding_imports').read_text().splitlines() if line.strip()}
+if not binding_imports or not binding_imports <= exports:
+    sys.exit(f'bindings/mlx import drift: missing {sorted(binding_imports - exports)}')
+print(f'Client imports exported: bindings/mlx={len(binding_imports)}/{len(binding_imports)}, '
+      f'qwen4_hint8={len(qwen_imports)}/{len(qwen_imports)}')
+c_layout = (root/'c_layout').read_text().splitlines()
+zig_layout = (root/'zig_layout').read_text().splitlines()
+if c_layout != zig_layout:
+    diff = '\n'.join(difflib.unified_diff(c_layout, zig_layout, fromfile='mlx-c headers', tofile='abi_types.zig', lineterm=''))
+    sys.exit(f'MLX-C public struct/enum layout drift:\n{diff}')
+rogue = re.findall(r'^\s*pub\s+const\s+(mlx_\w+)\s*=\s*(?:extern\s+struct|enum\s*\()', pathlib.Path('src/mlx_compat/mlx.zig').read_text(), re.M)
+if rogue:
+    sys.exit(f'Public mlx_* ABI types must live in src/mlx_compat/abi_types.zig, found in mlx.zig: {rogue}')
+print(f'Public ABI layouts matched: {len(zig_layout)} types')
 PY
 python3 scripts/abi/generate.py
 scripts/ci/run-test scripts/abi/check-coverage-tsv.py

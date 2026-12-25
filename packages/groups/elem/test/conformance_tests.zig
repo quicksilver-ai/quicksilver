@@ -97,6 +97,14 @@ test "quickgroup-elem: manifests, unit-file set bijection, uniqueness, and sourc
     try std.testing.expect(kg_elem.sourceFor("qs_nonexistent_elem_kernel") == null);
 
     // Single-owner header tracking (#1364): every static unit records its inlined headers at assembly time.
-    try std.testing.expectEqual(@as(usize, 1), kg_elem.INDEX_SORT_QUANT_HEADERS.len);
+    try std.testing.expectEqual(@as(usize, 2), kg_elem.INDEX_SORT_QUANT_HEADERS.len);
     try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_elem.INDEX_SORT_QUANT_HEADERS[0].path);
+    try std.testing.expectEqualStrings(kg_elem.elem_abi.HEADER_PATH, kg_elem.INDEX_SORT_QUANT_HEADERS[1].path);
+
+    // Single-owner generated ABI header (#519 D1): on-disk header equals Zig-generated PORTABLE_HEADER,
+    // raw `.qk.hpp` has zero hand-written structs (and dead QsAlongAxisParams is removed).
+    try std.testing.expectEqualStrings(kg_elem.elem_abi.PORTABLE_HEADER, kg_elem.ELEM_ABI_HEADER_DISK);
+    try std.testing.expect(std.mem.indexOf(u8, kg_elem.INDEX_SORT_QUANT_SOURCE, "struct QsGatherMmParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_elem.INDEX_SORT_QUANT_SOURCE, "struct QsAlongAxisParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_elem.INDEX_SORT_QUANT_MSL, kg_elem.elem_abi.PORTABLE_HEADER) != null);
 }

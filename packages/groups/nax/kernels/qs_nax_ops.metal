@@ -12,12 +12,7 @@ using namespace mpp::tensor_ops;
 
 typedef bfloat bfloat16_t;
 
-struct QsGemmParams {
-    uint M;
-    uint N;
-    uint K;
-    uint swizzle_log;
-};
+// `QsGemmParams` is generated from `packages/groups/common/shared_abi.zig` (`#519 D1`).
 
 // ---------------------------------------------------------------------------
 // 1. Hardware-Accelerated NAX Tiled BF16 GEMM (`qs_bf16_gemm_nt_nax`)

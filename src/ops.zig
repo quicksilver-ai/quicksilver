@@ -24,228 +24,34 @@ const metal_units = @import("metal_units");
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
 pub const NAX_OPS_MSL = metal_units.get(.qs_nax_ops).source;
 
-const QsEmbedParams = extern struct {
-    M: u32,
-    H: u32,
-    V: u32,
-    tile_copies: u32,
-};
-
-const QsTakeAxisVec16Params = extern struct {
-    M: u32,
-    inner_v16: u32,
-    V: u32,
-    idx_is_u32: u32,
-};
-
-const QsRmsNormParams = extern struct {
-    M: u32,
-    H: u32,
-    eps: f32,
-    has_weight: u32,
-};
-
-const QsGemmParams = extern struct {
-    M: u32,
-    N: u32,
-    K: u32,
-    swizzle_log: u32 = 0,
-};
-
-const QsMlxDotParams = extern struct {
-    K: i32,
-    _pad: i32 = 0,
-};
-
-const QsMlxGemvWideParams = extern struct {
-    M: i32,
-    N: i32,
-    K: i32,
-    mat_ld: i32,
-    vec_ld: i32,
-    _pad: i32 = 0,
-    vec_batch_stride: i64 = 0,
-    mat_batch_stride: i64 = 0,
-    out_batch_stride: i64 = 0,
-};
-
-const QsMlxGemvParams = extern struct {
-    in_vec_size: i32,
-    out_vec_size: i32,
-    mat_ld: i32,
-    _pad: i32 = 0,
-    vec_batch_stride: i64 = 0,
-    mat_batch_stride: i64 = 0,
-    out_batch_stride: i64 = 0,
-};
-
-comptime {
-    if (@sizeOf(QsMlxDotParams) != 8) @compileError("QsMlxDotParams ABI size mismatch");
-    if (@sizeOf(QsMlxGemvWideParams) != 48) @compileError("QsMlxGemvWideParams ABI size mismatch");
-    if (@offsetOf(QsMlxGemvWideParams, "vec_batch_stride") != 24) @compileError("QsMlxGemvWideParams alignment mismatch");
-    if (@sizeOf(QsMlxGemvParams) != 40) @compileError("QsMlxGemvParams ABI size mismatch");
-    if (@offsetOf(QsMlxGemvParams, "vec_batch_stride") != 16) @compileError("QsMlxGemvParams alignment mismatch");
-}
-
-const QsSliceCopyParams = extern struct {
-    B: u32,
-    Q: u32,
-    q_start: u32,
-    E_d: u32,
-    H: u32,
-    _pad: u32 = 0,
-};
-
-const QsConcatParams = extern struct {
-    outer: u32,
-    a_dim: u32,
-    b_dim: u32,
-    inner: u32,
-};
-
-const QsElemParams = extern struct {
-    count: u32,
-    op: u32,
-    val_f: f32,
-    val_u: u32,
-};
-
-const QsTileParams = extern struct {
-    outer: u32,
-    inner: u32,
-    reps: u32,
-    _pad: u32,
-};
-
-const QsStridedCopyParams = extern struct {
-    total: u32,
-    ndim: u32,
-    shape: [8]i32,
-    strides: [8]i64,
-};
-
-const QsSdpaParams = extern struct {
-    B: u32,
-    HQ: u32,
-    HKV: u32,
-    SQ: u32,
-    SK: u32,
-    D: u32,
-    causal_offset: u32,
-    is_causal: u32,
-    scale: f32,
-    n_splits: u32 = 1,
-    k_sb: u64 = 0,
-    k_sh: u64 = 0,
-    k_ss: u64 = 0,
-    v_sb: u64 = 0,
-    v_sh: u64 = 0,
-    v_ss: u64 = 0,
-};
-
-const QsRopeParams = extern struct {
-    B: u32,
-    H: u32,
-    S: u32,
-    D: u32,
-    dims: u32,
-    traditional: u32,
-    static_offset: i32,
-    offset_stride_b: u32,
-    scale: f32,
-    inv_freq_scale: f32,
-    log2_base: f32 = 0.0,
-    inv_freq_scale_lo: f32 = 0.0,
-    x_sb: u64,
-    x_sh: u64,
-    x_ss: u64,
-};
-
-pub const ReduceOp = enum(u32) {
-    sum = 0,
-    mean = 1,
-    max = 2,
-    min = 3,
-    logsumexp = 4,
-    all = 5,
-    any = 6,
-};
-
-const QsReduceParams = extern struct {
-    outer: u32,
-    reduce_len: u32,
-    inner: u32,
-    op: u32,
-};
-
-const QsSliceUpdateParams = extern struct {
-    total: u32,
-    ndim: u32,
-    inner_len: u32,
-    outer_rows: u32,
-    upd_shape: [8]i32,
-    starts: [8]i32,
-    upd_strides: [8]i64,
-    dst_strides: [8]i64,
-};
-
-const QsKvAppendParams = extern struct {
-    B: u32,
-    HKV: u32,
-    S_new: u32,
-    D: u32,
-    step: u32,
-    _pad: u32 = 0,
-    src_sb: u64,
-    src_sh: u64,
-    src_ss: u64,
-    dst_sb: u64,
-    dst_sh: u64,
-    dst_ss: u64,
-};
-
-const QsConcatPlaceParams = extern struct {
-    outer: u32,
-    src_dim: u32,
-    dst_dim: u32,
-    dst_off: u32,
-    inner: u32,
-    _pad: u32 = 0,
-};
-
-const QsCopyStrided2dParams = extern struct {
-    rows: u32,
-    cols_v4: u32,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
-    src_row_stride: i64,
-};
-
-const QsTransposeTiledU16Params = extern struct {
-    B: u32,
-    R: u32,
-    C: u32,
-    _pad0: u32 = 0,
-    stride_b: i64,
-    stride_c: i64,
-};
-
-const QsCopyStrided2dGenParams = extern struct {
-    rows: u32,
-    cols: u32,
-    stride0: i64,
-    stride1: i64,
-};
-
-const QsCopyStrided3dGenParams = extern struct {
-    d0: u32,
-    d1: u32,
-    d2: u32,
-    _pad0: u32 = 0,
-    stride0: i64,
-    stride1: i64,
-    stride2: i64,
-};
+/// Single-owner launch ABI structs, op enums, and TG width re-exported from `quickgroup-ops` (`#519` D1).
+pub const ops_abi = kg_ops.ops_abi;
+pub const TG_WIDTH: u32 = ops_abi.TG_WIDTH;
+pub const QsEmbedParams = ops_abi.QsEmbedParams;
+pub const QsTakeAxisVec16Params = ops_abi.QsTakeAxisVec16Params;
+pub const QsRmsNormParams = ops_abi.QsRmsNormParams;
+pub const QsGemmParams = ops_abi.QsGemmParams;
+pub const QsMlxDotParams = ops_abi.QsMlxDotParams;
+pub const QsMlxGemvWideParams = ops_abi.QsMlxGemvWideParams;
+pub const QsMlxGemvParams = ops_abi.QsMlxGemvParams;
+pub const QsSliceCopyParams = ops_abi.QsSliceCopyParams;
+pub const QsConcatParams = ops_abi.QsConcatParams;
+pub const QsElemParams = ops_abi.QsElemParams;
+pub const QsTileParams = ops_abi.QsTileParams;
+pub const QsStridedCopyParams = ops_abi.QsStridedCopyParams;
+pub const QsSdpaParams = ops_abi.QsSdpaParams;
+pub const QsRopeParams = ops_abi.QsRopeParams;
+pub const ReduceOp = ops_abi.ReduceOp;
+pub const QsReduceParams = ops_abi.QsReduceParams;
+pub const QsSliceUpdateParams = ops_abi.QsSliceUpdateParams;
+pub const QsKvAppendParams = ops_abi.QsKvAppendParams;
+pub const QsConcatPlaceParams = ops_abi.QsConcatPlaceParams;
+pub const QsCopyStrided2dParams = ops_abi.QsCopyStrided2dParams;
+pub const QsTransposeTiledU16Params = ops_abi.QsTransposeTiledU16Params;
+pub const QsCopyStrided2dGenParams = ops_abi.QsCopyStrided2dGenParams;
+pub const QsCopyStrided3dGenParams = ops_abi.QsCopyStrided3dGenParams;
+pub const ElemOp = ops_abi.ElemOp;
+pub const QsBcastElemParams = ops_abi.QsBcastElemParams;
 
 fn unitPrimaryMathMode(id: metal_units.UnitId) types.MathMode {
     return metal_units.primaryMode(id);
@@ -1011,7 +817,7 @@ fn dispatchRmsNormMetal(
     const tg_x: u32 = if (is_mlx)
         mlxThreadgroupThreads(pso, v.dims.H, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS)
     else
-        256;
+        TG_WIDTH;
     try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ tg_x, 1, 1 });
 }
 
@@ -3630,24 +3436,6 @@ fn concatAxisWithCaller(
         .place => try dispatchConcatAxisPlace(dev, cache, enc, inputs, out, axis, v, caller),
     }
 }
-
-pub const ElemOp = enum(u32) {
-    add = 0,
-    mul = 1,
-    silu_mul = 2,
-    sub = 3,
-    div = 4,
-};
-
-const QsBcastElemParams = extern struct {
-    total: u32,
-    ndim: u32,
-    op: u32,
-    _pad: u32,
-    shape: [8]i32,
-    a_strides: [8]i64,
-    b_strides: [8]i64,
-};
 
 pub const ElemwiseBf16Arg = enum(u8) {
     a = 0,
@@ -7114,7 +6902,7 @@ fn dispatchReduceAxisMetal(
                 const tg_y = @min(v.dims.outer, 256 / tg_x);
                 try enc.launchThreads(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ tg_x, tg_y, 1 });
             } else {
-                try enc.launchThreadgroups(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ TG_WIDTH, 1, 1 });
             }
         },
     }
@@ -7888,7 +7676,7 @@ fn dispatchSoftmaxAxisMetal(
                 const tg_y = @min(v.dims.outer, 256 / tg_x);
                 try enc.launchThreads(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ tg_x, tg_y, 1 });
             } else {
-                try enc.launchThreadgroups(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ TG_WIDTH, 1, 1 });
             }
         },
     }

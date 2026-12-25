@@ -15,6 +15,7 @@
 //   - 1 threadgroup of 32 threads per 32-element block; wave-size-independent tree reductions in
 //     shared memory (identical on Wave32 and Wave64 targets).
 #include "qs_kernel.h"
+#include "qs_formats_abi.h"
 
 #if defined(__METAL_VERSION__)
 #define QS_FMT_Q_TG1_TID1_ATTRS \
@@ -28,12 +29,7 @@
 #define QS_FMT_Q_TID1_IDX() (QS_THREAD_IDX_X())
 #endif
 
-// Minimal ABI parameter block for `qs_fmt_quant_q8_1_f32` (zero dead fields).
-struct QsQ8_1F32QuantParams {
-    qs_u32 num_elems;
-};
-QS_STATIC_ASSERT(sizeof(QsQ8_1F32QuantParams) == 4, "QsQ8_1F32QuantParams size");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsQ8_1F32QuantParams, num_elems) == 0, "QsQ8_1F32QuantParams.num_elems offset");
+// Minimal ABI parameter block is generated from `packages/groups/formats/qs_formats_abi.zig` (`qs_formats_abi.h`).
 
 // Quantize contiguous f32 activations into 40-byte Q8_1 F32 blocks `{ f32 d, f32 s, i8 qs[32] }`.
 // Preconditions:

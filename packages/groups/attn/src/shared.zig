@@ -3,6 +3,7 @@
 //! and analytical float64 reference evaluators for `quickgroup-attn`.
 
 const std = @import("std");
+const attn_abi = @import("quickgroup_attn_msl").attn_abi;
 
 /// Apple10 / Metal 4 NAX threadgroup SRAM ceiling (`#488`).
 pub const TGP_SRAM_LIMIT_BYTES: usize = 16 * 1024;
@@ -33,116 +34,12 @@ pub const DenseNaxFlags = struct {
     pub const ALIGN_K: u32 = 1 << 5;
 };
 
-pub const QsAttnDenseNaxParams = extern struct {
-    B: i32,
-    H: i32,
-    DK: i32,
-    DV: i32,
-    qL: i32,
-    kL: i32,
-    gqa_factor: i32,
-    scale: f32,
-    NQ: i32,
-    NK: i32,
-    NQ_aligned: i32,
-    NK_aligned: i32,
-    qL_rem: i32,
-    kL_rem: i32,
-    qL_off: i32,
-    kb_begin: i32,
-    kb_end: i32,
-    window: i32,
-    flags: u32,
-    _pad: i32 = 0,
-    q_str: [3]i64,
-    k_str: [3]i64,
-    v_str: [3]i64,
-    o_str: [3]i64,
-};
-
-pub const QsAttnLanePartialParams = extern struct {
-    L: i32,
-    nch: i32,
-    nq: i32,
-    sga: i32,
-    gqa: i32,
-    sg: i32,
-    scale: f32,
-    _pad: i32 = 0,
-    k_sh: i64,
-    k_ss: i64,
-    v_sh: i64,
-    v_ss: i64,
-};
-
-pub const QsAttnLaneTailParams = extern struct {
-    P: i32,
-    PT: i32,
-    W: i32,
-    ncb: i32,
-    ca: i32,
-    rpa: i32,
-    gqa: i32,
-    maxd: i32,
-    tsg: i32,
-    scale: f32,
-    k_sh: i64,
-    k_ss: i64,
-    v_sh: i64,
-    v_ss: i64,
-};
-
-pub const QsAttnLaneMergeParams = extern struct {
-    gqa: i32,
-    ck: i32,
-    pt: i32,
-    w: i32,
-    ncb: i32,
-    ca: i32,
-    rpa: i32,
-    hkv: i32,
-};
-
-pub const QsAttnQkvPackedParams = extern struct {
-    hkv: i32,
-    gqa: i32,
-    tq: i32,
-    tk: i32,
-    nsplit: i32,
-    scale: f32,
-    kq_sh: i64,
-    kq_ss: i64,
-    ks_sh: i64,
-    ks_ss: i64,
-    vq_sh: i64,
-    vq_ss: i64,
-    vs_sh: i64,
-    vs_ss: i64,
-};
-
-pub const QsAttnSplitMergeParams = extern struct {
-    hkv: i32,
-    m_pad: i32,
-    gqa: i32,
-    tq: i32,
-    nsplit: i32,
-    head_dim: i32,
-    _pad0: i32 = 0,
-    _pad1: i32 = 0,
-};
-
-comptime {
-    std.debug.assert(@sizeOf(QsAttnDenseNaxParams) == 176);
-    std.debug.assert(@offsetOf(QsAttnDenseNaxParams, "q_str") == 80);
-    std.debug.assert(@sizeOf(QsAttnLanePartialParams) == 64);
-    std.debug.assert(@offsetOf(QsAttnLanePartialParams, "k_sh") == 32);
-    std.debug.assert(@sizeOf(QsAttnLaneTailParams) == 72);
-    std.debug.assert(@offsetOf(QsAttnLaneTailParams, "k_sh") == 40);
-    std.debug.assert(@sizeOf(QsAttnLaneMergeParams) == 32);
-    std.debug.assert(@sizeOf(QsAttnQkvPackedParams) == 88);
-    std.debug.assert(@offsetOf(QsAttnQkvPackedParams, "kq_sh") == 24);
-    std.debug.assert(@sizeOf(QsAttnSplitMergeParams) == 32);
-}
+pub const QsAttnDenseNaxParams = attn_abi.QsAttnDenseNaxParams;
+pub const QsAttnLanePartialParams = attn_abi.QsAttnLanePartialParams;
+pub const QsAttnLaneTailParams = attn_abi.QsAttnLaneTailParams;
+pub const QsAttnLaneMergeParams = attn_abi.QsAttnLaneMergeParams;
+pub const QsAttnQkvPackedParams = attn_abi.QsAttnQkvPackedParams;
+pub const QsAttnSplitMergeParams = attn_abi.QsAttnSplitMergeParams;
 
 pub fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;

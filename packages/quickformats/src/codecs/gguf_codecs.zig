@@ -1,4 +1,4 @@
-//! GGUF / llama.cpp legacy and K-quant CPU reference codecs (`Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q3_K`, `Q2_K`).
+//! GGUF / llama.cpp legacy, K-quant, and IQ4_XS CPU reference codecs (`Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q3_K`, `Q2_K`, `IQ4_XS`).
 
 const std = @import("std");
 const registry = @import("../registry.zig");
@@ -34,7 +34,7 @@ pub fn layout(fmt: registry.QuantFormat) ?common.CodecLayout {
     return switch (fmt) {
         .gguf_q8_0, .gguf_q4_0 => SYMMETRIC_32_LAYOUT,
         .q8_1_f32 => SYMMETRIC_32_F32_LAYOUT,
-        .gguf_q6_k, .gguf_q3_k => SYMMETRIC_256_LAYOUT,
+        .gguf_q6_k, .gguf_q3_k, .gguf_iq4_xs => SYMMETRIC_256_LAYOUT,
         .gguf_q5_k, .gguf_q4_k, .gguf_q2_k => AFFINE_256_LAYOUT,
         else => null,
     };
@@ -616,6 +616,98 @@ pub fn dequantizeGgufQ2K(blk: GgufQ2KBlock, dst: *[256]f32) void {
                 const q: u8 = (blk.qs[qs_off + l] >> shift) & 3;
                 dst[idx] = eff_s * @as(f32, @floatFromInt(q)) - eff_m;
             }
+        }
+    }
+}
+
+/// Exact llama.cpp `kvalues_iq4nl[16]` non-linear 4-bit codebook for `IQ4_NL` / `IQ4_XS`.
+pub const KVALUES_IQ4NL = [16]i8{
+    -127, -104, -83, -65, -49, -35, -22, -10,
+    1,    13,   25,  38,  53,  69,  89,  113,
+};
+
+/// Nearest codebook index in `KVALUES_IQ4NL` for a pre-scaled value (`x / dl`).
+pub fn encodeIq4Nl(scaled_v: f32) u4 {
+    if (!std.math.isFinite(scaled_v)) return 8;
+    var best_i: u4 = 0;
+    var best_err: f32 = std.math.inf(f32);
+    for (KVALUES_IQ4NL, 0..) |lvl, i| {
+        const e = @abs(scaled_v - @as(f32, @floatFromInt(lvl)));
+        if (e < best_err) {
+            best_err = e;
+            best_i = @intCast(i);
+        }
+    }
+    return best_i;
+}
+
+/// GGUF `IQ4_XS` super-block (exact llama.cpp `block_iq4_xs` layout: 256 weights = 8 sub-blocks
+/// of 32, 6-bit offset-binary sub-block scales `(ls - 32)` split across `scales_l[4]` + `scales_h`,
+/// 136 bytes, 4.25 bpw).
+pub const GgufIq4XsBlock = struct {
+    d_f16: u16,
+    scales_h: u16,
+    scales_l: [4]u8,
+    qs: [128]u8,
+};
+
+pub fn quantizeGgufIq4Xs(src: *const [256]f32) GgufIq4XsBlock {
+    var sub_sc: [8]f32 = @splat(0.0);
+    var max_sc: f32 = 0.0;
+    for (0..8) |ib| {
+        const mm = common.finiteMinMax(src[ib * 32 .. (ib + 1) * 32]);
+        const need_neg: f32 = if (mm.lo < 0.0) (-mm.lo) / 127.0 else 0.0;
+        const need_pos: f32 = if (mm.hi > 0.0) mm.hi / 113.0 else 0.0;
+        sub_sc[ib] = @max(need_neg, need_pos);
+        max_sc = @max(max_sc, sub_sc[ib]);
+    }
+    const d_bits = common.f16ScaleToBits(max_sc / 31.0);
+    const d = common.bitsToF16(d_bits);
+
+    var out: GgufIq4XsBlock = .{
+        .d_f16 = d_bits,
+        .scales_h = 0,
+        .scales_l = @splat(0),
+        .qs = @splat(0),
+    };
+    for (0..8) |ib| {
+        const q_sc: i32 = @intFromFloat(common.safeDivRoundClamp(sub_sc[ib], d, 0.0, 31.0));
+        const ls: u8 = @intCast(q_sc + 32);
+        const shift_l: u3 = @intCast(4 * (ib % 2));
+        out.scales_l[ib / 2] |= (ls & 0xF) << shift_l;
+        const shift_h: u4 = @intCast(2 * ib);
+        out.scales_h |= @as(u16, (ls >> 4) & 0x3) << shift_h;
+
+        const dl = d * @as(f32, @floatFromInt(q_sc));
+        const inv_dl = common.safeInvScale(dl);
+        const sub = src[ib * 32 ..][0..32];
+        const qs_sub = out.qs[ib * 16 ..][0..16];
+        for (0..16) |j| {
+            const v0 = if (std.math.isFinite(sub[j])) sub[j] * inv_dl else 0.0;
+            const v1 = if (std.math.isFinite(sub[j + 16])) sub[j + 16] * inv_dl else 0.0;
+            const q0: u8 = encodeIq4Nl(v0);
+            const q1: u8 = encodeIq4Nl(v1);
+            qs_sub[j] = q0 | (q1 << 4);
+        }
+    }
+    return out;
+}
+
+pub fn dequantizeGgufIq4Xs(blk: GgufIq4XsBlock, dst: *[256]f32) void {
+    const d = common.bitsToF16(blk.d_f16);
+    for (0..8) |ib| {
+        const shift_l: u3 = @intCast(4 * (ib % 2));
+        const shift_h: u4 = @intCast(2 * ib);
+        const ls_lo: u8 = (blk.scales_l[ib / 2] >> shift_l) & 0xF;
+        const ls_hi: u8 = @intCast((blk.scales_h >> shift_h) & 0x3);
+        const ls: i32 = @as(i32, ls_lo | (ls_hi << 4));
+        const dl = d * @as(f32, @floatFromInt(ls - 32));
+        const qs_sub = blk.qs[ib * 16 ..][0..16];
+        const out_sub = dst[ib * 32 ..][0..32];
+        for (0..16) |j| {
+            const b = qs_sub[j];
+            out_sub[j] = dl * @as(f32, @floatFromInt(KVALUES_IQ4NL[b & 0xF]));
+            out_sub[j + 16] = dl * @as(f32, @floatFromInt(KVALUES_IQ4NL[(b >> 4) & 0xF]));
         }
     }
 }

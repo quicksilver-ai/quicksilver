@@ -27,7 +27,7 @@ pub fn interleavedSpec(fmt: QuantFormat) InterleavedSpec {
         .nvfp4 => ocp_mx.NVFP4_LAYOUT,
         .hint8_h256, .hint4l_g16_h256, .hint4m_g32_h256 => hint.HINT_LAYOUT,
         .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q4_g32, .mlx_q3_g64, .mlx_q2_g64 => mlx_affine.layout(fmt).?,
-        .gguf_q8_0, .q8_1_f32, .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q4_0, .gguf_q3_k, .gguf_q2_k => gguf_codecs.layout(fmt).?,
+        .gguf_q8_0, .q8_1_f32, .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q4_0, .gguf_q3_k, .gguf_q2_k, .gguf_iq4_xs => gguf_codecs.layout(fmt).?,
         .awq_int4_g128 => awq_gptq.LAYOUT,
         .nf4_g64 => nf4.LAYOUT,
         .bitnet_i2_s => bitnet.LAYOUT,
@@ -170,6 +170,13 @@ pub fn quantizeRow(fmt: QuantFormat, src: []const f32, dst_bytes: []u8) !usize {
                 @memcpy(o[16..80], &blk.qs);
                 common.writeU16LE(o[80..82], blk.d_f16);
                 common.writeU16LE(o[82..84], blk.dmin_f16);
+            },
+            .gguf_iq4_xs => {
+                const blk = gguf_codecs.quantizeGgufIq4Xs(s[0..256]);
+                common.writeU16LE(o[0..2], blk.d_f16);
+                common.writeU16LE(o[2..4], blk.scales_h);
+                @memcpy(o[4..8], &blk.scales_l);
+                @memcpy(o[8..136], &blk.qs);
             },
             .awq_int4_g128 => {
                 const blk = awq_gptq.quantizeAwqInt4G128(s[0..128]);
@@ -343,6 +350,17 @@ pub fn dequantizeRow(fmt: QuantFormat, src_bytes: []const u8, dst: []f32) !void 
                 @memcpy(&blk.scales, i[0..16]);
                 @memcpy(&blk.qs, i[16..80]);
                 gguf_codecs.dequantizeGgufQ2K(blk, d[0..256]);
+            },
+            .gguf_iq4_xs => {
+                var blk: gguf_codecs.GgufIq4XsBlock = .{
+                    .d_f16 = common.readU16LE(i[0..2]),
+                    .scales_h = common.readU16LE(i[2..4]),
+                    .scales_l = undefined,
+                    .qs = undefined,
+                };
+                @memcpy(&blk.scales_l, i[4..8]);
+                @memcpy(&blk.qs, i[8..136]);
+                gguf_codecs.dequantizeGgufIq4Xs(blk, d[0..256]);
             },
             .awq_int4_g128 => {
                 var blk: awq_gptq.AwqInt4G128Block = .{

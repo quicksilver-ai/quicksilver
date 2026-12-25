@@ -3,62 +3,7 @@
 // Compiles cleanly on Metal 3.2+, CUDA (NVRTC / Clang PTX), and AMD HIP (Wave32 / Wave64)
 // via `qs_kernel.h` with zero backend-specific namespaces and zero deleted transcendentals.
 #include "qs_kernel.h"
-
-// ---------------------------------------------------------------------------
-// ABI Parameter Structs (mirrored by `packages/groups/llm/root.zig` with zero defaults)
-// ---------------------------------------------------------------------------
-
-struct QsArgmaxParams {
-    qs_u32 B;
-    qs_u32 V;
-};
-QS_STATIC_ASSERT(sizeof(QsArgmaxParams) == 8, "QsArgmaxParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsArgmaxParams, B) == 0, "QsArgmaxParams.B offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsArgmaxParams, V) == 4, "QsArgmaxParams.V offset");
-
-struct QsGdnStepParams {
-    qs_u32 B;
-    qs_u32 H;
-    qs_u32 DK;
-    qs_u32 DV;
-};
-QS_STATIC_ASSERT(sizeof(QsGdnStepParams) == 16, "QsGdnStepParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnStepParams, B) == 0, "QsGdnStepParams.B offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnStepParams, H) == 4, "QsGdnStepParams.H offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnStepParams, DK) == 8, "QsGdnStepParams.DK offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnStepParams, DV) == 12, "QsGdnStepParams.DV offset");
-
-struct QsPagedAppendParams {
-    qs_u32 M;
-    qs_u32 HKV;
-    qs_u32 D;
-    qs_u32 total_slots;
-};
-QS_STATIC_ASSERT(sizeof(QsPagedAppendParams) == 16, "QsPagedAppendParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAppendParams, M) == 0, "QsPagedAppendParams.M offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAppendParams, HKV) == 4, "QsPagedAppendParams.HKV offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAppendParams, D) == 8, "QsPagedAppendParams.D offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAppendParams, total_slots) == 12, "QsPagedAppendParams.total_slots offset");
-
-struct QsKvCowCopyParams {
-    qs_u32 src_page;
-    qs_u32 dst_page;
-    qs_u32 copy_tokens;
-    qs_u32 page_size;
-    qs_u32 HKV;
-    qs_u32 D;
-    qs_u32 num_pages;
-    qs_u32 _pad;
-};
-QS_STATIC_ASSERT(sizeof(QsKvCowCopyParams) == 32, "QsKvCowCopyParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, src_page) == 0, "QsKvCowCopyParams.src_page offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, dst_page) == 4, "QsKvCowCopyParams.dst_page offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, copy_tokens) == 8, "QsKvCowCopyParams.copy_tokens offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, page_size) == 12, "QsKvCowCopyParams.page_size offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, HKV) == 16, "QsKvCowCopyParams.HKV offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, D) == 20, "QsKvCowCopyParams.D offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, num_pages) == 24, "QsKvCowCopyParams.num_pages offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, _pad) == 28, "QsKvCowCopyParams._pad offset");
+#include "qs_llm_abi.h"
 
 // ---------------------------------------------------------------------------
 // 1. Deterministic Parallel Greedy Argmax (`qs_llm_greedy_argmax_bf16`, `_f32`)
@@ -76,8 +21,8 @@ QS_KERNEL qs_llm_greedy_argmax_bf16(
     if (tgid >= p.B || p.V == 0u) return;
     QS_GLOBAL_CONST_PTR(qs_native_bf16) row = logits + (qs_u64)tgid * (qs_u64)p.V;
 
-    QS_SHARED(float, tg_val, 256);
-    QS_SHARED(qs_u32, tg_idx, 256);
+    QS_SHARED(float, tg_val, QS_LLM_TG_WIDTH);
+    QS_SHARED(qs_u32, tg_idx, QS_LLM_TG_WIDTH);
 
     const bool have = (tid < p.V);
     float best_v = 0.0f;
@@ -85,7 +30,7 @@ QS_KERNEL qs_llm_greedy_argmax_bf16(
     if (have) {
         best_v = qs_nbf16_to_f32(row[tid]);
         qs_u32 max_mag = qs_f32_to_bits(best_v) & 0x7FFFFFFFu;
-        for (qs_u32 v = tid + 256u; v < p.V; v += 256u) {
+        for (qs_u32 v = tid + QS_LLM_TG_WIDTH; v < p.V; v += QS_LLM_TG_WIDTH) {
             const float fv = qs_nbf16_to_f32(row[v]);
             const qs_u32 mag = qs_f32_to_bits(fv) & 0x7FFFFFFFu;
             if (mag > max_mag) max_mag = mag;
@@ -97,7 +42,7 @@ QS_KERNEL qs_llm_greedy_argmax_bf16(
         if (max_mag > 0x7F800000u) {
             best_v = qs_nbf16_to_f32(row[tid]);
             best_i = tid;
-            for (qs_u32 v = tid + 256u; v < p.V; v += 256u) {
+            for (qs_u32 v = tid + QS_LLM_TG_WIDTH; v < p.V; v += QS_LLM_TG_WIDTH) {
                 const float fv = qs_nbf16_to_f32(row[v]);
                 if (qs_argmax_better_mlx(fv, v, best_v, best_i)) {
                     best_v = fv;
@@ -125,8 +70,8 @@ QS_KERNEL qs_llm_greedy_argmax_f32(
     if (tgid >= p.B || p.V == 0u) return;
     QS_GLOBAL_CONST_PTR(float) row = logits + (qs_u64)tgid * (qs_u64)p.V;
 
-    QS_SHARED(float, tg_val, 256);
-    QS_SHARED(qs_u32, tg_idx, 256);
+    QS_SHARED(float, tg_val, QS_LLM_TG_WIDTH);
+    QS_SHARED(qs_u32, tg_idx, QS_LLM_TG_WIDTH);
 
     const bool have = (tid < p.V);
     float best_v = 0.0f;
@@ -134,7 +79,7 @@ QS_KERNEL qs_llm_greedy_argmax_f32(
     if (have) {
         best_v = row[tid];
         qs_u32 max_mag = qs_f32_to_bits(best_v) & 0x7FFFFFFFu;
-        for (qs_u32 v = tid + 256u; v < p.V; v += 256u) {
+        for (qs_u32 v = tid + QS_LLM_TG_WIDTH; v < p.V; v += QS_LLM_TG_WIDTH) {
             const float fv = row[v];
             const qs_u32 mag = qs_f32_to_bits(fv) & 0x7FFFFFFFu;
             if (mag > max_mag) max_mag = mag;
@@ -146,7 +91,7 @@ QS_KERNEL qs_llm_greedy_argmax_f32(
         if (max_mag > 0x7F800000u) {
             best_v = row[tid];
             best_i = tid;
-            for (qs_u32 v = tid + 256u; v < p.V; v += 256u) {
+            for (qs_u32 v = tid + QS_LLM_TG_WIDTH; v < p.V; v += QS_LLM_TG_WIDTH) {
                 const float fv = row[v];
                 if (qs_argmax_better_mlx(fv, v, best_v, best_i)) {
                     best_v = fv;

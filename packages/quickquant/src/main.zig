@@ -148,6 +148,7 @@ pub fn main(init: std.process.Init) !void {
             .mlx_q4_g64,
             .hint4l_g16_h256,
             .gguf_q4_k,
+            .gguf_iq4_xs,
             .nvfp4,
             .mxfp4,
             .nf4_g64,

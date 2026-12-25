@@ -2,20 +2,22 @@
 //! Single-owner comptime Metal sources for standalone `.qk.hpp` units in `quickgroup-fusion` (#207).
 
 const common_header = @import("quickgroup_common_header");
+pub const routing_abi = @import("qs_routing_abi.zig");
 
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
+pub const ROUTING_ABI_HEADER_DISK: []const u8 = @embedFile("kernels/qs_routing_abi.h");
 
 pub const MOE_GROUP_DEDUP_SOURCE: []const u8 = @embedFile("kernels/qs_fusion_moe_group_dedup.qk.hpp");
-pub const MOE_GROUP_DEDUP_MSL: []const u8 = common_header.assembleStaticMsl(
-    common_header.QS_KERNEL_HEADER,
-    MOE_GROUP_DEDUP_SOURCE,
-);
+pub const MOE_GROUP_DEDUP_MSL: []const u8 = common_header.inlineHeaderStatic(
+    common_header.assembleStaticUnit(common_header.QS_KERNEL_HEADER_PATH, common_header.QS_KERNEL_HEADER, MOE_GROUP_DEDUP_SOURCE),
+    .{ .marker = routing_abi.HEADER_MARKER, .path = routing_abi.HEADER_PATH, .source = routing_abi.PORTABLE_HEADER },
+).source;
 
 pub const HEAD_PICK_SOURCE: []const u8 = @embedFile("kernels/qs_fusion_head_pick.qk.hpp");
-pub const HEAD_PICK_MSL: []const u8 = common_header.assembleStaticMsl(
-    common_header.QS_KERNEL_HEADER,
-    HEAD_PICK_SOURCE,
-);
+pub const HEAD_PICK_MSL: []const u8 = common_header.inlineHeaderStatic(
+    common_header.assembleStaticUnit(common_header.QS_KERNEL_HEADER_PATH, common_header.QS_KERNEL_HEADER, HEAD_PICK_SOURCE),
+    .{ .marker = routing_abi.HEADER_MARKER, .path = routing_abi.HEADER_PATH, .source = routing_abi.PORTABLE_HEADER },
+).source;
 
 pub const MOE_GROUP_DEDUP_ENTRIES = [_][:0]const u8{
     "qs_fusion_pf_gemm_moe_group_u32",

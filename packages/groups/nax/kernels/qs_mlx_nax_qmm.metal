@@ -26,42 +26,8 @@ using namespace metal;
   template [[host_name(name)]] [[kernel]] decltype(func<__VA_ARGS__>) func<__VA_ARGS__>;
 
 ///////////////////////////////////////////////////////////////////////////////
-// Parameter Structs (exact ABI match with `mlx_nax_qmm.zig`)
+// Parameter Structs: generated from `packages/groups/nax/qs_nax_qmm_abi.zig` (`#519 D1`).
 ///////////////////////////////////////////////////////////////////////////////
-
-struct QsMlxQmmParams {
-  int K;
-  int N;
-  int M;
-  int k_partition_size;
-  int64_t split_k_partition_stride;
-  int swizzle_log;
-  int tiles_n;
-};
-
-struct QsMlxQmmSplitKAccumParams {
-  int k_partitions;
-  int ldd;
-  int M;
-  int _pad;
-  int64_t partition_stride;
-};
-
-struct QsMlxQuantizeRowsParams {
-  int K;
-  int M;
-};
-
-struct QsMlxQmvParams {
-  uint M;
-  uint N;
-  uint K;
-  uint vecs_per_tg;
-};
-
-struct QsMlxCopyParams {
-  uint64_t count;
-};
 
 ///////////////////////////////////////////////////////////////////////////////
 // 0. Contiguous BF16 Copy (for unaligned x_byte_offset % 8 != 0 in split-K)

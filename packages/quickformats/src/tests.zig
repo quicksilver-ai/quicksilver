@@ -38,8 +38,8 @@ fn testSnrDb(ref: []const f32, approx: []const f32) f64 {
     return if (mse <= 1e-30) 999.0 else 10.0 * @log10(sig / mse);
 }
 
-test "quickformats.registry: all 29 formats round-trip names, parse aliases, and report block geometry" {
-    try std.testing.expectEqual(@as(usize, 29), qf.QuantFormat.ALL.len);
+test "quickformats.registry: all 30 formats round-trip names, parse aliases, and report block geometry" {
+    try std.testing.expectEqual(@as(usize, 30), qf.QuantFormat.ALL.len);
     for (qf.QuantFormat.ALL) |fmt| {
         try std.testing.expectEqual(fmt, qf.QuantFormat.fromString(fmt.name()).?);
         try std.testing.expect(fmt.blockSize() > 0 and fmt.blockBytes() > 0);
@@ -148,7 +148,7 @@ test "quickformats.gguf: invalid inputs and tensor sizing are rejected fail-clos
         }
     }
     try std.testing.expectEqual(mapped_count, reverse_count);
-    try std.testing.expectEqual(@as(usize, 10), mapped_count);
+    try std.testing.expectEqual(@as(usize, 11), mapped_count);
 }
 
 test "quickformats.codecs: canonical BF16 RNE ties-to-even, signed zeros, Inf, and NaN" {
@@ -326,6 +326,7 @@ test "quickformats.codecs: ALL 27 formats match pre-move main golden SHA-256 byt
         .{ .fmt = .gguf_q4_0, .bytes = 288, .q_sha256 = "aea0b4a8eb5f5dd3bb3f934067e563effad081657a597cc11d7795a06741e5e4".*, .d_sha256 = "53c03757defea444dd8c46bbf19fa74cbeda861aa9427e1c929dbce7081488c7".* },
         .{ .fmt = .gguf_q3_k, .bytes = 220, .q_sha256 = "fd05a20bdd075b77c9c1d614419f1387f1a45c5a559685da4c14e5e8dd88618d".*, .d_sha256 = "24464b9aff089b351fac74f9c3ceba66340d24846cdb587c7b476b4aea025b69".* },
         .{ .fmt = .gguf_q2_k, .bytes = 168, .q_sha256 = "54e3f393f4cd8ea42a0907f201cc88a838f7913a092bdedc2df625384b63fb63".*, .d_sha256 = "78163556354e1a598a40c4db8af97d8bcea85ff1331b6e95f025f37df8f90243".* },
+        .{ .fmt = .gguf_iq4_xs, .bytes = 272, .q_sha256 = "04ff8ff973d9ed4075e6fe08d199b6ca21ad8e81bd44fd0894b60cac78d469db".*, .d_sha256 = "eee3d1a033fe0fdf95bf0273e50cba9d0cda4dca31a8632072782cc4d340fc5d".* },
         .{ .fmt = .awq_int4_g128, .bytes = 268, .q_sha256 = "4a78f2e553fb51a39b925d573974a6b0376f4635e3665258ac955903e561977d".*, .d_sha256 = "b4315e029694636d0153e333d5c375460dfd16ad8c593c13ef8299b219a20f82".* },
         .{ .fmt = .nf4_g64, .bytes = 272, .q_sha256 = "d5ba3c9d656109e997830467013b4a5179fca4501f6053494dbab51ef8facba9".*, .d_sha256 = "4ddd7b6f836ef8374b24d80b6056b706053e98328a9e95ef5735db19c9226004".* },
         .{ .fmt = .bitnet_i2_s, .bytes = 136, .q_sha256 = "c0351ee30994e1049c473b7e3a8362687a9cee7e9aab5b5ee1d152fed67c4664".*, .d_sha256 = "694f9c887c5818c82ee0dd683841685ffca9bd7a4fc7b073c03c769164666bf3".* },
@@ -382,7 +383,7 @@ test "quickformats.codecs: ALL 27 formats quantizeRow/dequantizeRow round-trip q
         const min_cos: f64 = switch (fmt) {
             .fp32, .fp16, .bf16, .fp8_e4m3, .fp8_e5m2, .mxfp8_e4m3, .hint8_h256, .mlx_q8_g64, .gguf_q8_0, .q8_1_f32 => 0.995,
             .mxfp6_e3m2, .mlx_q6_g64, .gguf_q6_k, .gguf_q5_k => 0.99,
-            .hint4l_g16_h256, .hint4m_g32_h256, .nvfp4, .mlx_q4_g64, .mlx_q4_g32, .gguf_q4_k, .gguf_q4_0, .mxfp4, .awq_int4_g128, .nf4_g64 => 0.95,
+            .hint4l_g16_h256, .hint4m_g32_h256, .nvfp4, .mlx_q4_g64, .mlx_q4_g32, .gguf_q4_k, .gguf_q4_0, .gguf_iq4_xs, .mxfp4, .awq_int4_g128, .nf4_g64 => 0.95,
             .mlx_q3_g64, .gguf_q3_k => 0.90,
             .mlx_q2_g64, .gguf_q2_k => 0.80,
             .bitnet_i2_s => 0.55,
@@ -4147,4 +4148,99 @@ test "quickformats.codecs (#1149): IEEE f32ToF16Bits owner, unified finite-only 
     for (f32_inputs, f32_deq) |want, got| {
         try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
     }
+}
+
+test "quickformats.gguf_iq4_xs: exact llama.cpp/plasm block_iq4_xs decode, GGUF type 23 detect, and grid parity" {
+    // 1. Registry + GgmlType exact geometry (type ID 23, 256 elems, 136 bytes = 4.25 bpw).
+    try std.testing.expectEqual(@as(u32, 23), @intFromEnum(qf.GgmlType.iq4_xs));
+    try std.testing.expectEqual(qf.QuantFormat.gguf_iq4_xs, qf.GgmlType.iq4_xs.toQuantFormat().?);
+    try std.testing.expectEqual(qf.GgmlType.iq4_xs, qf.GgmlType.fromQuantFormat(.gguf_iq4_xs).?);
+    try std.testing.expectEqual(@as(usize, 256), qf.QuantFormat.gguf_iq4_xs.blockSize());
+    try std.testing.expectEqual(@as(usize, 136), qf.QuantFormat.gguf_iq4_xs.blockBytes());
+    try std.testing.expectEqual(qf.QuantFormat.gguf_iq4_xs, qf.QuantFormat.fromString("IQ4_XS").?);
+    try std.testing.expectEqual(qf.QuantFormat.gguf_iq4_xs, qf.QuantFormat.fromString("iq4_xs").?);
+    try std.testing.expectEqual(qf.QuantFormat.gguf_iq4_xs, qf.QuantFormat.fromString("gguf_iq4_xs").?);
+
+    // 2. Hand-built raw 136-byte block exercising BOTH negative and positive 6-bit offset-binary
+    //    sub-block scales `(ls - 32)` across every bit of `scales_l[0..4]` and `scales_h`, plus
+    //    every codebook entry `KVALUES_IQ4NL[0..15]` in both low and high nibbles.
+    const ls_vals = [8]u8{ 0, 15, 31, 32, 33, 47, 52, 63 }; // ls - 32 = -32, -17, -1, 0, +1, +15, +20, +31
+    var raw_blk: [136]u8 = @splat(0);
+    // d = 0.25 (f16 bits = 0x3400)
+    std.mem.writeInt(u16, raw_blk[0..2], 0x3400, .little);
+    var scales_h: u16 = 0;
+    var scales_l: [4]u8 = @splat(0);
+    for (ls_vals, 0..) |ls, ib| {
+        scales_l[ib / 2] |= (ls & 0xF) << @intCast(4 * (ib % 2));
+        scales_h |= @as(u16, (ls >> 4) & 3) << @intCast(2 * ib);
+    }
+    std.mem.writeInt(u16, raw_blk[2..4], scales_h, .little);
+    @memcpy(raw_blk[4..8], &scales_l);
+    for (0..8) |ib| {
+        for (0..16) |j| {
+            const lo_idx: u8 = @intCast((j + ib) & 0xF);
+            const hi_idx: u8 = @intCast((15 - j + ib) & 0xF);
+            raw_blk[8 + ib * 16 + j] = lo_idx | (hi_idx << 4);
+        }
+    }
+
+    var deq_manual: [256]f32 = undefined;
+    try qf.dequantizeRow(.gguf_iq4_xs, &raw_blk, &deq_manual);
+    for (0..8) |ib| {
+        const dl: f32 = 0.25 * @as(f32, @floatFromInt(@as(i32, ls_vals[ib]) - 32));
+        for (0..16) |j| {
+            const lo_idx = (j + ib) & 0xF;
+            const hi_idx = (15 - j + ib) & 0xF;
+            try std.testing.expectEqual(dl * @as(f32, @floatFromInt(qf.KVALUES_IQ4NL[lo_idx])), deq_manual[ib * 32 + j]);
+            try std.testing.expectEqual(dl * @as(f32, @floatFromInt(qf.KVALUES_IQ4NL[hi_idx])), deq_manual[ib * 32 + j + 16]);
+        }
+    }
+
+    // 3. Bit-exact parity between `quantizeRow`/`dequantizeRow` and `grid.computeBlockParams`/`quantizeScalar`.
+    var src: [256]f32 = undefined;
+    for (0..256) |i| {
+        const sub = i / 32;
+        if (sub == 3) {
+            src[i] = 0.0; // all-zero sub-block edge case
+        } else {
+            const amp: f32 = @as(f32, @floatFromInt(sub + 1)) * 0.35;
+            src[i] = @sin(@as(f32, @floatFromInt(i)) * 0.41) * amp;
+        }
+    }
+    var packed_row: [136]u8 = undefined;
+    var deq_row: [256]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, 136), try qf.quantizeRow(.gguf_iq4_xs, &src, &packed_row));
+    try qf.dequantizeRow(.gguf_iq4_xs, &packed_row, &deq_row);
+
+    var gp: [8]qf.codecs.grid.GroupParam = undefined;
+    qf.codecs.grid.computeBlockParams(.gguf_iq4_xs, &src, &gp);
+    for (0..256) |i| {
+        const got = qf.codecs.grid.quantizeScalar(src[i], gp[i / 32]);
+        try std.testing.expectEqual(@as(u32, @bitCast(deq_row[i])), @as(u32, @bitCast(got)));
+    }
+
+    // 4. GGUF v3 write -> parse -> detectGguf -> toCpuWeightPlan round-trip.
+    const a = std.testing.allocator;
+    var gw = qf.GgufWriter.init(a);
+    defer gw.deinit();
+    var two_rows: [2 * 136]u8 = undefined;
+    @memcpy(two_rows[0..136], &raw_blk);
+    @memcpy(two_rows[136..272], &packed_row);
+    try gw.addTensor(.{ .name = "blk.0.ffn_gate_exps.weight", .dims = &.{ 256, 2 }, .ggml_type = .iq4_xs, .data = &two_rows });
+    const raw_gguf = try gw.toBytes(a);
+    defer a.free(raw_gguf);
+
+    var gf = try qf.GgufFile.parseBuffer(a, raw_gguf);
+    defer gf.deinit();
+    var det = try qf.detectGguf(a, &gf);
+    defer det.deinit();
+    try std.testing.expect(det.isOk());
+    const wd = det.findWeight("blk.0.ffn_gate_exps.weight") orelse return error.MissingWeight;
+    try std.testing.expectEqualSlices(u64, &.{ 2, 256 }, wd.shapeSlice());
+    try std.testing.expect(wd.encoding.format.eql(.{ .quant = .gguf_iq4_xs }));
+    try std.testing.expect(wd.storage.data.storage_dtype.eql(.{ .ggml = .iq4_xs }));
+    try std.testing.expect(wd.encoding.canDecodeCpu());
+    const plan = try wd.toCpuWeightPlan(&.{raw_gguf});
+    try std.testing.expectEqual(@as(usize, 2), plan.rows);
+    try std.testing.expectEqual(@as(usize, 256), plan.width);
 }

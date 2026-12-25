@@ -14,24 +14,19 @@ pub const transcendental_table = @import("transcendental_table.zig");
 pub const backends_tsv = common_header.backends_tsv;
 
 pub const QS_KERNEL_HEADER = common_header.QS_KERNEL_HEADER;
+pub const InlineHeader = common_header.InlineHeader;
 pub const assembleStaticMsl = common_header.assembleStaticMsl;
 pub const assemblePortableMsl = common_header.assemblePortableMsl;
+pub const assemblePortableMslWithHeaders = common_header.assemblePortableMslWithHeaders;
 pub const QS_SMOKE_KERNEL_SRC: []const u8 = smoke_msl.QS_SMOKE_KERNEL_SRC;
 pub const SMOKE_MSL: []const u8 = smoke_msl.SMOKE_MSL;
 pub const QS_OWNER_PROBE_SRC: []const u8 = smoke_msl.QS_OWNER_PROBE_SRC;
 pub const OWNER_PROBE_MSL: []const u8 = smoke_msl.OWNER_PROBE_MSL;
 pub const QS_SMOKE_SM86_PTX: []const u8 = @embedFile("qs_smoke_sm86.ptx");
 
-pub const SmokeParams = extern struct {
-    rows: u32,
-    width: u32,
-    scale: f32,
-    pad: u32 = 0,
-};
-
-comptime {
-    if (@sizeOf(SmokeParams) != 16) @compileError("SmokeParams ABI size mismatch");
-}
+pub const SmokeParams = common_header.smoke_abi.SmokeParams;
+pub const OwnerProbeParams = common_header.smoke_abi.OwnerProbeParams;
+pub const SMOKE_ABI_HEADER_FILE: []const u8 = smoke_msl.SMOKE_ABI_HEADER_FILE;
 
 pub const PortableUnit = common_header.PortableUnit;
 pub const AssembleError = common_header.AssembleError;
@@ -39,6 +34,14 @@ pub const assemblePortableUnits = common_header.assemblePortableUnits;
 
 pub fn assembleSmokeMsl(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
     return allocator.dupe(u8, SMOKE_MSL);
+}
+
+test "quickgroup-common: qs_smoke_abi.h matches Zig leaf byte-for-byte (#519 D1)" {
+    try std.testing.expectEqualStrings(common_header.smoke_abi.PORTABLE_HEADER, SMOKE_ABI_HEADER_FILE);
+    try std.testing.expect(std.mem.indexOf(u8, QS_SMOKE_KERNEL_SRC, "struct QsSmokeParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, QS_OWNER_PROBE_SRC, "struct QsOwnerProbeParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, SMOKE_MSL, common_header.smoke_abi.PORTABLE_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, OWNER_PROBE_MSL, common_header.smoke_abi.PORTABLE_HEADER) != null);
 }
 
 test "quickgroup-common: assemblePortableUnits concatenates with #line and fails closed" {

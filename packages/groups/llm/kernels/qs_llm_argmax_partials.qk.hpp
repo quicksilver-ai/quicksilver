@@ -17,20 +17,9 @@
 //   4. Same-`id` ties (`+0.0` vs `-0.0` or distinct NaN payloads with duplicate `id`) break to
 //      lowest raw `u32` bit pattern (`+0.0` = `0x00000000` beats `-0.0` = `0x80000000`).
 #include "qs_kernel.h"
+#include "qs_llm_abi.h"
 
-// ---------------------------------------------------------------------------
-// ABI Parameter Struct (mirrored by `packages/groups/llm/root.zig` with zero defaults)
-// ---------------------------------------------------------------------------
-
-struct QsArgmaxPartialsParams {
-    qs_u32 B;
-    qs_u32 N;
-};
-QS_STATIC_ASSERT(sizeof(QsArgmaxPartialsParams) == 8, "QsArgmaxPartialsParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsArgmaxPartialsParams, B) == 0, "QsArgmaxPartialsParams.B offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsArgmaxPartialsParams, N) == 4, "QsArgmaxPartialsParams.N offset");
-
-// Launch contract: `tg_x = 256`, `grid_x = B` (threadgroups), `N >= 1`.
+// Launch contract: `tg_x = QS_LLM_TG_WIDTH`, `grid_x = B` (threadgroups), `N >= 1`.
 QS_KERNEL qs_llm_argmax_partials_f32(
     QS_BUF_IN(float, pval, 0),
     QS_BUF_IN(qs_u32, pid, 1),
@@ -47,16 +36,16 @@ QS_KERNEL qs_llm_argmax_partials_f32(
     QS_GLOBAL_CONST_PTR(float) row_val = pval + row_off;
     QS_GLOBAL_CONST_PTR(qs_u32) row_id = pid + row_off;
 
-    QS_SHARED(qs_u32, tg_ord, 256);
-    QS_SHARED(qs_u32, tg_id, 256);
-    QS_SHARED(qs_u32, tg_bits, 256);
+    QS_SHARED(qs_u32, tg_ord, QS_LLM_TG_WIDTH);
+    QS_SHARED(qs_u32, tg_id, QS_LLM_TG_WIDTH);
+    QS_SHARED(qs_u32, tg_bits, QS_LLM_TG_WIDTH);
 
     const qs_u64 n64 = (qs_u64)p.N;
     if ((qs_u64)tid < n64) {
         qs_u32 best_bits = qs_f32_to_bits(row_val[tid]);
         qs_u32 best_ord = qs_argmax_partials_ord(best_bits);
         qs_u32 best_id = row_id[tid];
-        for (qs_u64 i = (qs_u64)tid + 256u; i < n64; i += 256u) {
+        for (qs_u64 i = (qs_u64)tid + QS_LLM_TG_WIDTH; i < n64; i += QS_LLM_TG_WIDTH) {
             const qs_u32 bits = qs_f32_to_bits(row_val[i]);
             const qs_u32 ord = qs_argmax_partials_ord(bits);
             const qs_u32 id = row_id[i];

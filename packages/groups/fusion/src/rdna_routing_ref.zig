@@ -17,57 +17,13 @@ pub const Error = error{
     OutputTooSmall,
 };
 
-// ── Single-source ABI parameter structs (zero defaults, comptime-verified) ──
+// ── Single-source ABI parameter structs (`packages/groups/fusion/qs_routing_abi.zig`, #519 D1) ──
 
-pub const MoeGroupParams = extern struct {
-    C: u32,
-    K: u32,
-    E: u32,
-    _pad: u32,
-};
-
-pub const MoeDedupParams = extern struct {
-    B: u32,
-    K: u32,
-    out_cap: u32,
-    _pad: u32,
-};
-
-pub const HeadPickTopHParams = extern struct {
-    B: u32,
-    n_chunks: u32,
-    H: u32,
-    _pad: u32,
-};
-
-pub const HeadPickTop4x64Params = extern struct {
-    B: u32,
-    n_chunks: u32,
-};
-
-comptime {
-    if (@sizeOf(MoeGroupParams) != 16) @compileError("MoeGroupParams ABI size mismatch");
-    if (@offsetOf(MoeGroupParams, "C") != 0) @compileError("MoeGroupParams.C offset");
-    if (@offsetOf(MoeGroupParams, "K") != 4) @compileError("MoeGroupParams.K offset");
-    if (@offsetOf(MoeGroupParams, "E") != 8) @compileError("MoeGroupParams.E offset");
-    if (@offsetOf(MoeGroupParams, "_pad") != 12) @compileError("MoeGroupParams._pad offset");
-
-    if (@sizeOf(MoeDedupParams) != 16) @compileError("MoeDedupParams ABI size mismatch");
-    if (@offsetOf(MoeDedupParams, "B") != 0) @compileError("MoeDedupParams.B offset");
-    if (@offsetOf(MoeDedupParams, "K") != 4) @compileError("MoeDedupParams.K offset");
-    if (@offsetOf(MoeDedupParams, "out_cap") != 8) @compileError("MoeDedupParams.out_cap offset");
-    if (@offsetOf(MoeDedupParams, "_pad") != 12) @compileError("MoeDedupParams._pad offset");
-
-    if (@sizeOf(HeadPickTopHParams) != 16) @compileError("HeadPickTopHParams ABI size mismatch");
-    if (@offsetOf(HeadPickTopHParams, "B") != 0) @compileError("HeadPickTopHParams.B offset");
-    if (@offsetOf(HeadPickTopHParams, "n_chunks") != 4) @compileError("HeadPickTopHParams.n_chunks offset");
-    if (@offsetOf(HeadPickTopHParams, "H") != 8) @compileError("HeadPickTopHParams.H offset");
-    if (@offsetOf(HeadPickTopHParams, "_pad") != 12) @compileError("HeadPickTopHParams._pad offset");
-
-    if (@sizeOf(HeadPickTop4x64Params) != 8) @compileError("HeadPickTop4x64Params ABI size mismatch");
-    if (@offsetOf(HeadPickTop4x64Params, "B") != 0) @compileError("HeadPickTop4x64Params.B offset");
-    if (@offsetOf(HeadPickTop4x64Params, "n_chunks") != 4) @compileError("HeadPickTop4x64Params.n_chunks offset");
-}
+pub const routing_abi = standalone_msl.routing_abi;
+pub const MoeGroupParams = routing_abi.MoeGroupParams;
+pub const MoeDedupParams = routing_abi.MoeDedupParams;
+pub const HeadPickTopHParams = routing_abi.HeadPickTopHParams;
+pub const HeadPickTop4x64Params = routing_abi.HeadPickTop4x64Params;
 
 // ── 1. Deterministic MoE Grouping + M-Tile Worklists (`pf_gemm_moe_group`) ──
 
@@ -404,11 +360,16 @@ pub fn headPickTop4x64(
 
 test "quickgroup-fusion standalone units: static MSL, backends.tsv, entries, and zero metal::" {
     const a = std.testing.allocator;
-    const m1 = try common_header.assemblePortableMsl(a, common_header.QS_KERNEL_HEADER, standalone_msl.MOE_GROUP_DEDUP_SOURCE);
+    const extra_hdrs = [_]common_header.InlineHeader{.{
+        .marker = routing_abi.HEADER_MARKER,
+        .path = routing_abi.HEADER_PATH,
+        .source = routing_abi.PORTABLE_HEADER,
+    }};
+    const m1 = try common_header.assemblePortableMslWithHeaders(a, common_header.QS_KERNEL_HEADER, standalone_msl.MOE_GROUP_DEDUP_SOURCE, &extra_hdrs);
     defer a.free(m1);
     try std.testing.expectEqualStrings(m1, standalone_msl.MOE_GROUP_DEDUP_MSL);
 
-    const m2 = try common_header.assemblePortableMsl(a, common_header.QS_KERNEL_HEADER, standalone_msl.HEAD_PICK_SOURCE);
+    const m2 = try common_header.assemblePortableMslWithHeaders(a, common_header.QS_KERNEL_HEADER, standalone_msl.HEAD_PICK_SOURCE, &extra_hdrs);
     defer a.free(m2);
     try std.testing.expectEqualStrings(m2, standalone_msl.HEAD_PICK_MSL);
 
@@ -983,4 +944,14 @@ test "quickgroup-fusion: headPickTop4x64 total order (ties, -0/+0, NaN, +/-inf),
     try std.testing.expectError(error.InvalidShape, headPickTop4x64(&one_v, &one_i, &out256, std.math.maxInt(usize), 2));
     try std.testing.expectError(error.OutputTooSmall, headPickTop4x64(&one_v, &one_i, out256[0..255], 1, 1));
     try headPickTop4x64(&.{}, &.{}, &.{}, 0, 1);
+}
+
+test "rdna_routing_ref (#519 D1): standalone routing ABI structs and qs_routing_abi.h are single-owner Zig-generated" {
+    try std.testing.expectEqualStrings(routing_abi.PORTABLE_HEADER, standalone_msl.ROUTING_ABI_HEADER_DISK);
+    try std.testing.expect(std.mem.indexOf(u8, standalone_msl.MOE_GROUP_DEDUP_SOURCE, "struct QsMoeGroupParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, standalone_msl.MOE_GROUP_DEDUP_SOURCE, "struct QsMoeDedupParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, standalone_msl.HEAD_PICK_SOURCE, "struct QsHeadPickTopHParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, standalone_msl.HEAD_PICK_SOURCE, "struct QsHeadPickTop4x64Params") == null);
+    try std.testing.expect(std.mem.indexOf(u8, standalone_msl.MOE_GROUP_DEDUP_MSL, routing_abi.PORTABLE_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, standalone_msl.HEAD_PICK_MSL, routing_abi.PORTABLE_HEADER) != null);
 }

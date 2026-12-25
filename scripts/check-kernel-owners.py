@@ -37,19 +37,23 @@ CTRL_FIDELITY_PATH = "packages/groups/qwen4/reference/CTRL_FIDELITY.tsv"
 E1_PREFIX = "packages/groups/qwen4/reference/"
 
 # E2: MLX-verbatim files that do not include qs_kernel.h, pinned by SHA-256.
+# Pin update (#519 D1): parameter struct definitions and banners in
+# qs_mlx_nax_{gemm,gemm_thin,qmm,sdpa}.metal moved to Zig-generated
+# packages/groups/nax/qs_nax_{gemm,qmm,sdpa}_abi.zig (0 kernel code changes,
+# 0 Metal LLVM AIR diff verified across all declared modes).
 E2_PINNED_HASHES: dict[str, str] = {
     "packages/groups/nax/kernels/qs_mlx_nax_gemm.metal":
-        "9cacf22619fcacdf1feb3db5780fa94817726012c7ed9ff80b1cba434d12ff4f",
+        "be0089adeb0ae4ec01c084c5770745d35aa0a21a616bfb1a98d9053ccbddc39e",
     "packages/groups/nax/kernels/qs_mlx_nax_gemm_fused.metal":
         "6c7cbde12d17162496ee8fd8f40813145844d29f429e88f3b25a83fa885cbbd3",
     "packages/groups/nax/kernels/qs_mlx_nax_gemm_splitk.metal":
         "85647c166091b8c91b20770ae2e2d812835e7c42403add7647175bedb6638c5a",
     "packages/groups/nax/kernels/qs_mlx_nax_gemm_thin.metal":
-        "449c87feaf0b08d627fd0142b2114705bcd26c5161c0ff6ebed686d742210c6d",
+        "7da529d81188f7e28353b068c95b5e944bd97e1bdcb317aaf9286d08eb1d2ffc",
     "packages/groups/nax/kernels/qs_mlx_nax_qmm.metal":
-        "c77d43c90becbdde3b431c94d8a21324df6f55346d98d695e6ea5f8bf62fe547",
+        "0182db2a7f1500365fb159ae94885f26ad214dc4cda7e66a32d16d920f891b36",
     "packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal":
-        "b157c7f9fe312ff6f4abad8dc5beff9bd1a4e385966103b0e3589cf8392e2dbf",
+        "3ab8739ac6a90cae3f153c709e8949142f1eaef5ac40e8b5002b98128b833be0",
 }
 
 # All 19 design section 7 name families turned ON (zero violations under BOTH

@@ -430,6 +430,7 @@ pub const ValueType = union(enum) {
                 .gguf_q4_0,
                 .gguf_q3_k,
                 .gguf_q2_k,
+                .gguf_iq4_xs,
                 .awq_int4_g128,
                 .nf4_g64,
                 => "qs_u8",

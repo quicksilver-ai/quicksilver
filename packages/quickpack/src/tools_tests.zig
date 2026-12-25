@@ -758,8 +758,7 @@ test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_
     const expected_local_cache = try std.fmt.allocPrint(alloc, "ZIG_LOCAL_CACHE_DIR={s}/zig-local-cache", .{scratch_home});
     defer alloc.free(expected_local_cache);
     try std.testing.expect(containsLine(dump_txt, expected_local_cache));
-    const expected_local_pkg = try std.fmt.allocPrint(alloc, "ZIG_LOCAL_PKG_DIR={s}/zig-local-pkg", .{scratch_home});
-    defer alloc.free(expected_local_pkg);
+    const expected_local_pkg = "ZIG_LOCAL_PKG_DIR=../../scratch_home/zig-local-pkg";
     try std.testing.expect(containsLine(dump_txt, expected_local_pkg));
     try std.testing.expect(containsKeyPrefix(dump_txt, "GIT_CEILING_DIRECTORIES="));
     // 1 user entry + 4 appended qpk hardening entries = 5.

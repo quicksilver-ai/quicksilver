@@ -196,20 +196,7 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     const x_r6 = try x.tensor.sliceDim0(6, 1);
     const x_r7 = try x.tensor.sliceDim0(7, 1);
 
-    const QsGatherMmParams = extern struct {
-        M: u32,
-        N: u32,
-        K: u32,
-        E: u32,
-        lhs_rows: u32,
-        has_lhs_idx: u32,
-        has_rhs_idx: u32,
-        transpose_w: u32,
-        group_size: u32,
-        bits: u32,
-        lhs_is_u32: u32,
-        rhs_is_u32: u32,
-    };
+    const QsGatherMmParams = kg_elem.QsGatherMmParams;
     const gen_params: QsGatherMmParams = .{
         .M = @intCast(M),
         .N = @intCast(N),

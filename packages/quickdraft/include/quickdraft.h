@@ -403,6 +403,8 @@ int32_t  qd_ngram_lookup(
 // ── Batched Pooled Drafter Coordinator (`qd_batch_pool_*`, B = 1..64) ────────
 
 QdBatchPool* qd_batch_pool_create(uint16_t max_slots);
+// Callers MUST destroy any attached controllers (`qd_dflash2_destroy` / `qd_mtp_destroy`)
+// before destroying the pool.
 void         qd_batch_pool_destroy(QdBatchPool* pool);
 int32_t      qd_batch_pool_register_slot(QdBatchPool* pool, const QdSlotConfig* cfg, uint64_t* out_handle);
 int32_t      qd_batch_pool_remove_slot(QdBatchPool* pool, uint64_t slot_handle);
@@ -431,6 +433,8 @@ int32_t      qd_batch_pool_abort_slot(QdBatchPool* pool, uint64_t slot_handle, u
 void         qd_batch_pool_reset(QdBatchPool* pool);
 
 // ── DFlash2 & MTP Pool Controllers (`qd_dflash2_*`, `qd_mtp_*`) ──────────────
+// Lifetime: destroy attached controllers (`qd_dflash2_destroy` / `qd_mtp_destroy`)
+// BEFORE calling `qd_batch_pool_destroy` on the pool they are attached to.
 
 QdDFlash2* qd_dflash2_create(const QdDFlash2Config* cfg);
 void       qd_dflash2_destroy(QdDFlash2* ctl);

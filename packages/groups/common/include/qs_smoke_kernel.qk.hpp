@@ -5,14 +5,7 @@
 //   - qs_common_smoke_identity_bf16: empty-hook exact BF16 subnormal & NaN payload round-trip
 //   - qs_common_smoke_sync_u32: expands QS_FENCE_TG, QS_FENCE_DEV, QS_BARRIER_TG, QS_BARRIER_DEV, atomics
 #include "qs_kernel.h"
-
-struct QsSmokeParams {
-    qs_u32 rows;
-    qs_u32 width;
-    float  scale;
-    qs_u32 pad;
-};
-QS_STATIC_ASSERT(sizeof(QsSmokeParams) == 16, "QsSmokeParams ABI size");
+#include "qs_smoke_abi.h"
 
 struct QsScaleEpilogue {
     struct Params {

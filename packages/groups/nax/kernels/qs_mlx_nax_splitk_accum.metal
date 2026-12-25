@@ -2,12 +2,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct QsMlxSplitKAccumParams {
-  int k_partitions;
-  int partition_stride;
-  int ldd;
-  int M;
-};
+// `QsMlxSplitKAccumParams` is generated from `packages/groups/nax/qs_nax_gemm_abi.zig` (`#519 D1`).
 
 kernel void qs_mlx_gemm_splitk_accum_bf16_f32(
     const device float* C_split [[buffer(0)]],

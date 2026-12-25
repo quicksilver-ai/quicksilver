@@ -2,19 +2,34 @@
 //! `quickgroup-ops` — Single-owner foundation compute kernels migrated from `src/metal/qs_ops.metal`.
 
 const common_header = @import("quickgroup_common_header");
+pub const ops_abi = @import("qs_ops_abi.zig");
+
+pub const ABI_HEADER_FILE: []const u8 = @embedFile("kernels/qs_ops_abi.h");
+const OPS_ABI_INLINE_HEADER: common_header.InlineHeader = .{
+    .marker = ops_abi.HEADER_MARKER,
+    .path = ops_abi.HEADER_PATH,
+    .source = ops_abi.PORTABLE_HEADER,
+};
+
+fn assembleOpsUnit(comptime src: []const u8) []const u8 {
+    return common_header.inlineHeaderStatic(
+        common_header.assembleStaticUnit(common_header.QS_KERNEL_HEADER_PATH, common_header.QS_KERNEL_HEADER, src),
+        OPS_ABI_INLINE_HEADER,
+    ).source;
+}
 
 pub const COPY_SOURCE: []const u8 = @embedFile("kernels/qs_ops_copy.qk.hpp");
-pub const COPY_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, COPY_SOURCE);
+pub const COPY_MSL: []const u8 = assembleOpsUnit(COPY_SOURCE);
 pub const LAYOUT_SOURCE: []const u8 = @embedFile("kernels/qs_ops_layout.qk.hpp");
-pub const LAYOUT_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, LAYOUT_SOURCE);
+pub const LAYOUT_MSL: []const u8 = assembleOpsUnit(LAYOUT_SOURCE);
 pub const NORM_REDUCE_SOURCE: []const u8 = @embedFile("kernels/qs_ops_norm_reduce.qk.hpp");
-pub const NORM_REDUCE_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, NORM_REDUCE_SOURCE);
+pub const NORM_REDUCE_MSL: []const u8 = assembleOpsUnit(NORM_REDUCE_SOURCE);
 pub const MATMUL_MLX_SOURCE: []const u8 = @embedFile("kernels/qs_ops_matmul_mlx.qk.hpp");
-pub const MATMUL_MLX_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MATMUL_MLX_SOURCE);
+pub const MATMUL_MLX_MSL: []const u8 = assembleOpsUnit(MATMUL_MLX_SOURCE);
 pub const MATMUL_SOURCE: []const u8 = @embedFile("kernels/qs_ops_matmul.qk.hpp");
-pub const MATMUL_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MATMUL_SOURCE);
+pub const MATMUL_MSL: []const u8 = assembleOpsUnit(MATMUL_SOURCE);
 pub const SDPA_SOURCE: []const u8 = @embedFile("kernels/qs_ops_sdpa.qk.hpp");
-pub const SDPA_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, SDPA_SOURCE);
+pub const SDPA_MSL: []const u8 = assembleOpsUnit(SDPA_SOURCE);
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 

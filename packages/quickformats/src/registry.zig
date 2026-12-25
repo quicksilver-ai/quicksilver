@@ -1,4 +1,4 @@
-//! Weight-format registry: the 29 LLM quantization formats, their families,
+//! Weight-format registry: the 30 LLM quantization formats, their families,
 //! block geometry and bit-rates. Pure `std`-only; no codecs live here.
 
 const std = @import("std");
@@ -59,6 +59,7 @@ pub const QuantFormat = enum {
     gguf_q4_0,
     gguf_q3_k,
     gguf_q2_k,
+    gguf_iq4_xs,
     // AWQ / GPTQ, NF4 & BitNet
     awq_int4_g128,
     nf4_g64,
@@ -98,6 +99,7 @@ pub const QuantFormat = enum {
         if (std.mem.eql(u8, s, "gguf_q4_0") or std.mem.eql(u8, s, "q4_0") or std.mem.eql(u8, s, "Q4_0")) return .gguf_q4_0;
         if (std.mem.eql(u8, s, "gguf_q3_k") or std.mem.eql(u8, s, "q3_k") or std.mem.eql(u8, s, "q3_k_m") or std.mem.eql(u8, s, "Q3_K_M")) return .gguf_q3_k;
         if (std.mem.eql(u8, s, "gguf_q2_k") or std.mem.eql(u8, s, "q2_k") or std.mem.eql(u8, s, "Q2_K")) return .gguf_q2_k;
+        if (std.mem.eql(u8, s, "gguf_iq4_xs") or std.mem.eql(u8, s, "iq4_xs") or std.mem.eql(u8, s, "IQ4_XS")) return .gguf_iq4_xs;
         // AWQ / GPTQ / NF4 / BitNet
         if (std.mem.eql(u8, s, "awq_int4_g128") or std.mem.eql(u8, s, "awq") or std.mem.eql(u8, s, "gptq") or std.mem.eql(u8, s, "int4_g128")) return .awq_int4_g128;
         if (std.mem.eql(u8, s, "nf4_g64") or std.mem.eql(u8, s, "nf4") or std.mem.eql(u8, s, "bnb_nf4")) return .nf4_g64;
@@ -111,7 +113,7 @@ pub const QuantFormat = enum {
             .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4, .nvfp4 => .ocp_blackwell,
             .hint8_h256, .hint4l_g16_h256, .hint4m_g32_h256 => .hint_hadamard,
             .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q4_g32, .mlx_q3_g64, .mlx_q2_g64 => .mlx_affine,
-            .gguf_q8_0, .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q4_0, .gguf_q3_k, .gguf_q2_k => .gguf_kquant,
+            .gguf_q8_0, .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q4_0, .gguf_q3_k, .gguf_q2_k, .gguf_iq4_xs => .gguf_kquant,
             .q8_1_f32 => .activation,
             .awq_int4_g128, .nf4_g64, .bitnet_i2_s => .awq_nf4_bitnet,
         };
@@ -128,7 +130,7 @@ pub const QuantFormat = enum {
             .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q3_g64, .mlx_q2_g64 => 64,
             .mlx_q4_g32 => 32,
             .gguf_q8_0, .q8_1_f32, .gguf_q4_0 => 32,
-            .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q3_k, .gguf_q2_k => 256,
+            .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q3_k, .gguf_q2_k, .gguf_iq4_xs => 256,
             .awq_int4_g128 => 128,
             .nf4_g64 => 64,
             .bitnet_i2_s => 256,
@@ -162,6 +164,7 @@ pub const QuantFormat = enum {
             .gguf_q4_0 => 18, // 2B f16 d + 16B qs
             .gguf_q3_k => 110, // 32B hmask + 64B qs + 12B scales + 2B f16 d
             .gguf_q2_k => 84, // 16B scales + 64B qs + 2B d + 2B dmin
+            .gguf_iq4_xs => 136, // 2B f16 d + 2B scales_h + 4B scales_l + 128B qs
             .awq_int4_g128 => 67, // 64B packed nibbles + 2B f16 scale + 1B zp
             .nf4_g64 => 34, // 32B packed nibbles + 2B f16 absmax
             .bitnet_i2_s => 68, // 64B packed 2-bit ternary + 4B F32 gamma

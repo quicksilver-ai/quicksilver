@@ -32,46 +32,9 @@ constexpr constant float kNegInfF = -metal::numeric_limits<float>::max();
 constexpr constant float kLog2EF = 1.44269504089f;
 
 ///////////////////////////////////////////////////////////////////////////////
-// Parameter structs (exact byte-aligned match to Zig `extern struct`)
+// Parameter structs: generated from `packages/groups/nax/qs_nax_sdpa_abi.zig` (`#519 D1`)
+// and spliced into `namespace qs_mlx_attn` by `packages/groups/nax/root.zig`.
 ///////////////////////////////////////////////////////////////////////////////
-
-struct QsMlxAttnParams {
-  int B;            // offset 0
-  int H;            // offset 4
-  int D;            // offset 8
-
-  int qL;           // offset 12
-  int kL;           // offset 16
-
-  int gqa_factor;   // offset 20
-  float scale;      // offset 24
-
-  int NQ;           // offset 28
-  int NK;           // offset 32
-
-  int NQ_aligned;   // offset 36
-  int NK_aligned;   // offset 40
-
-  int qL_rem;       // offset 44
-  int kL_rem;       // offset 48
-  int qL_off;       // offset 52
-
-  uint align_Q;     // offset 56 (1 when qL % BQ == 0, else 0)
-  uint align_K;     // offset 60 (1 when kL % BK == 0, else 0)
-  uint do_causal;   // offset 64 (1 when causal, else 0)
-  int split_blocks; // offset 68 (used by attention_split_nax; 0 for full attn)
-
-  int64_t Q_strides[3]; // offset 72  (B, H, L; stride D == 1)
-  int64_t K_strides[3]; // offset 96  (B, H, L; stride D == 1)
-  int64_t V_strides[3]; // offset 120 (B, H, L; stride D == 1)
-  int64_t O_strides[3]; // offset 144 (B, H, L; stride D == 1)
-}; // total size = 168 bytes
-
-struct QsMlxSplitReduceParams {
-  int blocks;           // offset 0
-  int _pad;             // offset 4
-  int64_t out_strides[3]; // offset 8 (B, H, L; stride D == 1)
-}; // total size = 32 bytes
 
 ///////////////////////////////////////////////////////////////////////////////
 // Elementwise & Reduction Ops (exact MLX steel_attention_nax.h order)

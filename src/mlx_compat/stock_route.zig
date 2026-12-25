@@ -255,6 +255,8 @@ fn checkMatmulAccess(
 
 /// Exact ABI match to `mlx::steel::GEMMParams` (`steel/gemm/params.h`).
 pub const GemmParams = extern struct {
+    pub const qs_kernel_abi: @import("quickgroup_common_header").kernel_abi.ParamsTag = .stock_mlx;
+
     M: i32,
     N: i32,
     K: i32,
@@ -279,6 +281,8 @@ comptime {
 
 /// Exact ABI match to `mlx::steel::GEMMSpiltKParams` (`steel/gemm/params.h`).
 pub const GemmSplitKParams = extern struct {
+    pub const qs_kernel_abi: @import("quickgroup_common_header").kernel_abi.ParamsTag = .stock_mlx;
+
     M: i32,
     N: i32,
     K: i32,
@@ -301,6 +305,8 @@ comptime {
 
 /// Exact ABI match to `mlx::steel::GEMMAddMMParams` (`steel/gemm/params.h`).
 pub const GemmAddMMParams = extern struct {
+    pub const qs_kernel_abi: @import("quickgroup_common_header").kernel_abi.ParamsTag = .stock_mlx;
+
     ldc: i32,
     fdc: i32,
     batch_stride_c: i64,

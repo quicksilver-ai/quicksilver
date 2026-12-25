@@ -104,59 +104,9 @@ METAL_FUNC constexpr void const_for_loop(F f) {
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// GEMM Parameter Structs (exact ABI match with `mlx_nax_gemm.zig`)
+// GEMM Parameter Structs: generated from `packages/groups/nax/qs_nax_gemm_abi.zig` (`#519 D1`)
+// and spliced into `namespace qs_mlx_steel` by `packages/groups/nax/root.zig`.
 ///////////////////////////////////////////////////////////////////////////////
-
-struct QsMlxGemmParams {
-  int M;
-  int N;
-  int K;
-
-  int lda;
-  int ldb;
-  int ldd;
-
-  int tiles_n;
-  int tiles_m;
-
-  int64_t batch_stride_a;
-  int64_t batch_stride_b;
-  int64_t batch_stride_d;
-
-  int swizzle_log;
-  int gemm_k_iterations_aligned;
-
-  int batch_ndim;
-  int _pad;
-};
-
-struct QsMlxSplitKParams {
-  int M;
-  int N;
-  int K;
-
-  int lda;
-  int ldb;
-  int ldc;
-
-  int tiles_n;
-  int tiles_m;
-
-  int split_k_partitions;
-  int split_k_partition_stride;
-  int split_k_partition_size;
-
-  int swizzle_log;
-  int gemm_k_iterations_aligned;
-  int _pad;
-};
-
-struct QsMlxSplitKAccumParams {
-  int k_partitions;
-  int partition_stride;
-  int ldd;
-  int M;
-};
 
 ///////////////////////////////////////////////////////////////////////////////
 // NAX Fragment & Tile Primitives (verbatim from MLX `steel/gemm/nax.h`)

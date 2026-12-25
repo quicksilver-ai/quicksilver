@@ -26,6 +26,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const kg_nax = @import("quickgroup_nax");
 
 pub const THIN_SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_gemm_thin).source;
 pub const SPLITK_SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_gemm_splitk).source;
@@ -181,64 +182,9 @@ pub const DeviceClass = enum {
     base,
 };
 
-const QsMlxGemmParams = extern struct {
-    M: i32,
-    N: i32,
-    K: i32,
-
-    lda: i32,
-    ldb: i32,
-    ldd: i32,
-
-    tiles_n: i32,
-    tiles_m: i32,
-
-    batch_stride_a: i64 = 0,
-    batch_stride_b: i64 = 0,
-    batch_stride_d: i64 = 0,
-
-    swizzle_log: i32,
-    gemm_k_iterations_aligned: i32,
-
-    batch_ndim: i32 = 0,
-    _pad: i32 = 0,
-};
-
-const QsMlxSplitKParams = extern struct {
-    M: i32,
-    N: i32,
-    K: i32,
-
-    lda: i32,
-    ldb: i32,
-    ldc: i32,
-
-    tiles_n: i32,
-    tiles_m: i32,
-
-    split_k_partitions: i32,
-    split_k_partition_stride: i32,
-    split_k_partition_size: i32,
-
-    swizzle_log: i32,
-    gemm_k_iterations_aligned: i32,
-    _pad: i32 = 0,
-};
-
-const QsMlxSplitKAccumParams = extern struct {
-    k_partitions: i32,
-    partition_stride: i32,
-    ldd: i32,
-    M: i32,
-};
-
-comptime {
-    if (@sizeOf(QsMlxGemmParams) != 72) @compileError("QsMlxGemmParams ABI size mismatch");
-    if (@offsetOf(QsMlxGemmParams, "batch_stride_a") != 32) @compileError("QsMlxGemmParams alignment mismatch");
-    if (@offsetOf(QsMlxGemmParams, "swizzle_log") != 56) @compileError("QsMlxGemmParams swizzle_log offset mismatch");
-    if (@sizeOf(QsMlxSplitKParams) != 56) @compileError("QsMlxSplitKParams ABI size mismatch");
-    if (@sizeOf(QsMlxSplitKAccumParams) != 16) @compileError("QsMlxSplitKAccumParams ABI size mismatch");
-}
+pub const QsMlxGemmParams = kg_nax.gemm_abi.QsMlxGemmParams;
+pub const QsMlxSplitKParams = kg_nax.gemm_abi.QsMlxSplitKParams;
+pub const QsMlxSplitKAccumParams = kg_nax.gemm_abi.QsMlxSplitKAccumParams;
 
 const ceilDiv = types.ceilDiv;
 

@@ -53,3 +53,16 @@ test "quickgroup-ops: all declared unit entries are unique, present in unit MSL,
     try std.testing.expect(expected_total > 0);
     try std.testing.expectEqual(expected_total, seen.count());
 }
+
+test "quickgroup-ops: qs_ops_abi.h matches Zig leaf byte-for-byte with zero hand structs (#519 D1)" {
+    try std.testing.expectEqualStrings(kg_ops.ops_abi.PORTABLE_HEADER, kg_ops.ABI_HEADER_FILE);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.COPY_SOURCE, "struct QsEmbedParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.LAYOUT_SOURCE, "struct QsBcastElemParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.NORM_REDUCE_SOURCE, "struct QsRmsNormParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.MATMUL_MLX_SOURCE, "struct QsGemmParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.MATMUL_SOURCE, "struct QsGemmParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.SDPA_SOURCE, "struct QsSdpaParams") == null);
+    try std.testing.expect(qs.ops.QsGemmParams == kg_ops.ops_abi.QsGemmParams);
+    try std.testing.expect(qs.ops.ReduceOp == kg_ops.ops_abi.ReduceOp);
+    try std.testing.expect(qs.ops.ElemOp == kg_ops.ops_abi.ElemOp);
+}

@@ -4,6 +4,7 @@
 // See packages/groups/attn/NOTICE.
 
 #include "qs_kernel.h"
+#include "qs_attn_abi.h"
 #include <metal_stdlib>
 #include <metal_simdgroup>
 
@@ -12,29 +13,7 @@
 
 using namespace metal;
 
-struct QsAttnLaneMergeParams {
-  int gqa;
-  int ck;
-  int pt;
-  int w;
-  int ncb;
-  int ca;
-  int rpa;
-  int hkv;
-};
-static_assert(sizeof(QsAttnLaneMergeParams) == 32, "QsAttnLaneMergeParams size mismatch");
-
-struct QsAttnSplitMergeParams {
-  int hkv;
-  int m_pad;
-  int gqa;
-  int tq;
-  int nsplit;
-  int head_dim;
-  int _pad0;
-  int _pad1;
-};
-static_assert(sizeof(QsAttnSplitMergeParams) == 32, "QsAttnSplitMergeParams size mismatch");
+// `QsAttnLaneMergeParams` and `QsAttnSplitMergeParams` are generated from `packages/groups/attn/qs_attn_abi.zig`.
 
 template <int D>
 static inline void qs_attn_lane_merge_impl(

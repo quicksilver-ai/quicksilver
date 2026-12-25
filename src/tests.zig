@@ -16671,7 +16671,7 @@ test "#1231: views made from bufferless tensors are refused where created with o
 
     const checkRefusal = struct {
         fn run(c: *ErrCap, rc: c_int, want_op: []const u8, want_err: []const u8, want_shape: []const u8) !void {
-            try std.testing.expectEqual(@as(c_int, -1), rc);
+            try std.testing.expectEqual(m.MLX_ERR, rc);
             try std.testing.expectEqual(@as(usize, 1), c.calls);
             try std.testing.expect(std.mem.indexOf(u8, c.msg(), want_op) != null);
             try std.testing.expect(std.mem.indexOf(u8, c.msg(), want_err) != null);
@@ -16770,7 +16770,7 @@ test "#1231: runtime error-recording check catches unrecorded -1 and passes acro
 
     const assertRecorded = struct {
         fn check(c: *const ErrCap, rc: c_int, want_fn: []const u8) !void {
-            if (rc != -1) return error.ExpectedFailure;
+            if (rc != m.MLX_ERR) return error.ExpectedFailure;
             if (c.calls == 0 or c.len == 0) return error.UnrecordedFailure;
             if (c.calls != 1) return error.DuplicateErrorCallback;
             if (std.mem.indexOf(u8, c.msg(), want_fn) == null) return error.MissingFunctionName;
@@ -16782,9 +16782,9 @@ test "#1231: runtime error-recording check catches unrecorded -1 and passes acro
     defer m.mlx_set_error_handler(null, null, null);
     defer cap.reset();
 
-    // Negative proof: the checker itself fails closed when a -1 return records no message.
+    // Negative proof: the checker itself fails closed when an error return records no message.
     cap.reset();
-    try std.testing.expectError(error.UnrecordedFailure, assertRecorded(&cap, -1, "mlx_fake"));
+    try std.testing.expectError(error.UnrecordedFailure, assertRecorded(&cap, m.MLX_ERR, "mlx_fake"));
 
     const s = m.mlx_default_gpu_stream_new();
     const empty = m.mlx_array_new();
@@ -16976,7 +16976,7 @@ test "#1231 Row 5: swallowed stream-drain flush error leaves no ErrFrame or glob
     defer _ = m.mlx_vector_array_free(qvec);
     const cs = m.mlx_default_cpu_stream_new();
     defer _ = m.mlx_stream_free(cs);
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_quantize(&qvec, empty, .{ .value = 7, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", m.mlx_array_new(), cs));
+    try std.testing.expectEqual(m.MLX_ERR, m.mlx_quantize(&qvec, empty, .{ .value = 7, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", m.mlx_array_new(), cs));
     try std.testing.expectEqual(@as(usize, 1), cap.calls);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_quantize") != null);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "CommandBufferCommitFailed") == null);
@@ -17055,7 +17055,7 @@ test "#1231 Row 6 & Row 7a: map iterator return codes and cross-thread ErrFrame 
     var out_m = m.mlx_array_new();
     defer _ = m.mlx_array_free(out_m);
     for (0..32) |_| {
-        try std.testing.expectEqual(@as(c_int, -1), m.mlx_reshape(&out_m, e_m, &[_]c_int{1}, 1, s_m));
+        try std.testing.expectEqual(m.MLX_ERR, m.mlx_reshape(&out_m, e_m, &[_]c_int{1}, 1, s_m));
     }
     th.join();
     try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
@@ -17219,7 +17219,7 @@ test "#1231: concurrent mlx_set_error_handler dtor waits until in-flight error h
     const vals = [_]f64{ 1, 2, 3, 4 };
     const f = m.mlx_array_new_data(&vals, &[_]c_int{4}, 1, .float64);
     defer _ = m.mlx_array_free(f);
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_reshape(&out, f, &[_]c_int{ 2, 2 }, 2, m.mlx_default_gpu_stream_new()));
+    try std.testing.expectEqual(m.MLX_ERR, m.mlx_reshape(&out, f, &[_]c_int{ 2, 2 }, 2, m.mlx_default_gpu_stream_new()));
     t.join();
     try std.testing.expect(S.dtor_ran.load(.acquire));
     try std.testing.expect(!S.dtor_during.load(.acquire));
@@ -17484,14 +17484,14 @@ test "#1450: fallible handle constructors, closure rc, re-entrant handler, long 
     {
         var long_700: [700]u8 = @splat('x');
         cap.reset();
-        try std.testing.expectEqual(@as(c_int, -1), m.slice_a_test.runLongMsgForTest("op_long_test", &long_700));
+        try std.testing.expectEqual(m.MLX_ERR, m.slice_a_test.runLongMsgForTest("op_long_test", &long_700));
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
         try std.testing.expect(std.mem.startsWith(u8, cap.msg(), "op_long_test: "));
         try std.testing.expectEqual("op_long_test: ".len + 700, cap.msg().len);
 
         var long_1020: [1020]u8 = @splat('y');
         cap.reset();
-        try std.testing.expectEqual(@as(c_int, -1), m.slice_a_test.runLongMsgForTest("op_long_cap", &long_1020));
+        try std.testing.expectEqual(m.MLX_ERR, m.slice_a_test.runLongMsgForTest("op_long_cap", &long_1020));
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
         try std.testing.expect(std.mem.startsWith(u8, cap.msg(), "op_long_cap: "));
         try std.testing.expectEqual(@as(usize, 1023), cap.msg().len);
@@ -17518,7 +17518,7 @@ test "#1450: fallible handle constructors, closure rc, re-entrant handler, long 
     // Nested ErrFrame hand-off mutant check: inner wrapped call failing inside outer wrapped call fires handler ONCE.
     {
         cap.reset();
-        try std.testing.expectEqual(@as(c_int, -1), m.slice_a_test.runNestedErrFrameForTest("outer_op", "inner_op", "boom"));
+        try std.testing.expectEqual(m.MLX_ERR, m.slice_a_test.runNestedErrFrameForTest("outer_op", "inner_op", "boom"));
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
         try std.testing.expectEqualStrings("outer_op: boom", cap.msg());
         try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
@@ -17577,6 +17577,81 @@ test "#1450: fallible handle constructors, closure rc, re-entrant handler, long 
         _ = m.mlx_array_new_data(null, null, -1, .float32);
         try std.testing.expectEqual(@as(usize, 1), r2.replacement_calls);
     }
+}
+
+test "#546: mlx_* refusals return stock MLX error code 1 while map not-found/end stay 2" {
+    const m = qs.mlx;
+    try std.testing.expectEqual(@as(c_int, 1), m.MLX_ERR);
+    const ErrCap = struct {
+        calls: usize = 0,
+        len: usize = 0,
+        buf: [512]u8 = @splat(0),
+        fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.calls += 1;
+            const s = if (msg_z) |p| std.mem.span(p) else "";
+            const n = @min(s.len, self.buf.len);
+            @memcpy(self.buf[0..n], s[0..n]);
+            self.len = n;
+        }
+        fn reset(self: *@This()) void {
+            self.calls = 0;
+            self.len = 0;
+            var drain: [512]u8 = undefined;
+            _ = m.takeError(&drain);
+        }
+    };
+    var cap: ErrCap = .{};
+    m.mlx_set_error_handler(&ErrCap.onErr, &cap, null);
+    defer m.mlx_set_error_handler(null, null, null);
+    defer cap.reset();
+
+    const cs = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cs);
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    var qvec = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(qvec);
+
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, 1), m.mlx_reshape(&out, empty, &[_]c_int{1}, 1, cs));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(cap.len > 0);
+
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, 1), m.mlx_add(&out, empty, empty, cs));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(cap.len > 0);
+
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, 1), m.mlx_quantize(&qvec, empty, .{ .value = 7, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", m.mlx_array_new(), cs));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(cap.len > 0);
+
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, 1), m.mlx_detail_compile_clear_cache(.{ .ctx = null }));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(cap.len > 0);
+
+    // Map get & iterator_next return 1 on invalid handle, 2 on missing key / end with 0 errors.
+    const mp = m.mlx_map_string_to_array_new();
+    defer _ = m.mlx_map_string_to_array_free(mp);
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, 2), m.mlx_map_string_to_array_get(&out, mp, "missing"));
+    try std.testing.expectEqual(@as(usize, 0), cap.calls);
+    try std.testing.expectEqual(@as(c_int, 1), m.mlx_map_string_to_array_get(&out, .{ .ctx = null }, "k"));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+
+    const it = m.mlx_map_string_to_array_iterator_new(mp);
+    defer _ = m.mlx_map_string_to_array_iterator_free(it);
+    var k_out: ?[*:0]const u8 = null;
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, 2), m.mlx_map_string_to_array_iterator_next(&k_out, &out, it));
+    try std.testing.expectEqual(@as(usize, 0), cap.calls);
+    try std.testing.expectEqual(@as(c_int, 1), m.mlx_map_string_to_array_iterator_next(&k_out, &out, .{}));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
 }
 
 test {
