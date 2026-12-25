@@ -1603,7 +1603,7 @@ fn elemSlice5ExpectF32Bits(expected: f32, actual: f32) !void {
     }
 }
 
-test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
+test "gpu: #667 segmented matmul 0-ULP" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -1723,7 +1723,7 @@ test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
     }
 }
 
-test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
+test "gpu: #667 block-masked matmul bs=32/64 0-ULP" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -2698,7 +2698,7 @@ test "gpu: #579 f32 mlx_matmul of a strided view of a keeps its batch stride" {
 test "gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_qmv_nax_bf16 vs CPU f64" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try common.requireNax(ctx.dev.info, "#667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16");
 
     const LS = test_operands.LayoutSpec;
     const alloc = std.testing.allocator;

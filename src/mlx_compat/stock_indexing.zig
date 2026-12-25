@@ -742,6 +742,7 @@ pub fn decideMaskedScatter(
 
 pub const SliceUpdateOpPlan = struct {
     dtype: ext.DType,
+    is_complex64: bool = false,
     op: ScatterOp,
     large: bool,
     out_contiguous: bool,
@@ -830,6 +831,34 @@ pub fn decideSliceUpdateOp(
         .kernel_name = kname,
         .backing = if (precompiled) .{ .precompiled = .kg_ops_mlx_indexing_scatter_reduce } else .jit_tail,
     };
+}
+
+/// Stock MLX v0.33.0 `SliceUpdate::eval_gpu` for `complex64` (all four reduce ops: `sum`, `prod`,
+/// `max`, `min`, compiled via Stock's `slice_update_op_impl<complex64_t, ...>`).
+pub fn decideSliceUpdateOpComplex64(
+    op: ScatterOp,
+    shape: []const i32,
+    upd_strides: stock_kernel.Strides,
+    out_strides: stock_kernel.Strides,
+    upd_row_contiguous: bool,
+    upd_data_size: u64,
+    out_data_size: u64,
+    out_size: u64,
+) ext.Error!SliceUpdateOpPlan {
+    if (op == .none) return ext.Error.UnsupportedOperation;
+    var plan = try decideSliceUpdateOp(.uint64, op, shape, upd_strides, out_strides, upd_row_contiguous, upd_data_size, out_data_size, out_size);
+    plan.is_complex64 = true;
+    plan.backing = .jit_tail;
+    plan.kernel_name = KernelName.print("slice_update_{s}_complex64{s}_{s}_{s}_{s}_nw{d}_nd{d}", .{
+        op.opName(),
+        if (plan.large) "int64_t" else "int",
+        if (plan.out_contiguous) "oc_true" else "oc_false",
+        if (plan.upd_contiguous) "updc_true" else "updc_false",
+        if (plan.upd_scalar) "upds_true" else "upds_false",
+        plan.nwork,
+        plan.ndim_constant,
+    });
+    return plan;
 }
 
 // ============================================================================
@@ -996,7 +1025,7 @@ fn buildSliceUpdateOpJitSource(alloc: std.mem.Allocator, plan: *const SliceUpdat
     errdefer aw.deinit();
     const w = &aw.writer;
     try w.writeAll(metal_units.INDEXING_JIT_PREAMBLE_MSL);
-    const t = get_type_string(plan.dtype);
+    const t: []const u8 = if (plan.is_complex64) "complex64_t" else get_type_string(plan.dtype);
     var op_buf: [32]u8 = undefined;
     const op_t = plan.op.makeOpType(&op_buf, t);
     var args_buf: [160]u8 = undefined;

@@ -756,3 +756,18 @@ static void f_omlx_suite_qmm_1369(const row *r) {
         release_parts(part); release(x); release(w);
     }
 }
+
+// Opt-in int8-activation NAX affine quantized_matmul (#1501): dims = M,K;
+// param = N*10000 + group_size*10 + bits; seeds = w,x.
+// FORM: qmm_bf16_int_nax seeds=2 rank=2..2 param=int
+static void f_qmm_bf16_int_nax(const row *r) {
+    int N=r->param/10000, rem=r->param%10000, gs=rem/10, bits=rem%10;
+    int M=r->dims[0], K=r->dims[1];
+    note_input(r,r->dt);
+    mlx_array x=make_bf16_hashed_shape((int[]){M,K},2,r->seeds[1]);
+    mlx_array pw,sw,bw;
+    make_packed_affine(0,N,K,gs,bits,r->seeds[0],&pw,&sw,&bw);
+    mlx_optional_int ogs={gs,true}, ob={bits,true};
+    RUN(mlx_quantized_matmul(&y,x,pw,sw,bw,true,ogs,ob,"affine",s));
+    release(x); release(pw); release(sw); release(bw);
+}

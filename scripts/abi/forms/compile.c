@@ -1192,3 +1192,278 @@ static void f_compile_captured(const row *r) {
     OK(mlx_closure_free(compiled)); OK(mlx_closure_free(eager));
     release(c); release(b); release(one); release(a);
 }
+
+typedef struct { int calls; int kind; } shapeless_1484_ctx;
+
+static int shapeless_scan_1484(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    shapeless_1484_ctx *c=(shapeless_1484_ctx*)payload;
+    c->calls++;
+    mlx_array x=mlx_array_new(),o1=mlx_array_new(),o2=mlx_array_new(),o3=mlx_array_new(),o4=mlx_array_new(),o5=mlx_array_new();
+    mlx_array s1=mlx_array_new(),s2=mlx_array_new(),s3=mlx_array_new(),s4=mlx_array_new();
+    mlx_optional_dtype no_dt={0};
+    OK(mlx_vector_array_get(&x,in,0));
+    OK(mlx_cumsum_axis(&o1,x,1,false,true,no_dt,s));
+    OK(mlx_cumprod_axis(&o2,x,1,false,true,no_dt,s));
+    OK(mlx_cummax_axis(&o3,x,1,false,true,s));
+    OK(mlx_cummin_axis(&o4,x,1,false,true,s));
+    OK(mlx_logcumsumexp_axis(&o5,x,1,false,true,s));
+    OK(mlx_add(&s1,o1,o2,s));
+    OK(mlx_add(&s2,s1,o3,s));
+    OK(mlx_add(&s3,s2,o4,s));
+    OK(mlx_add(&s4,s3,o5,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(s4);
+    release(s4); release(s3); release(s2); release(s1);
+    release(o5); release(o4); release(o3); release(o2); release(o1); release(x);
+    return 0;
+}
+
+static int shapeless_unflatten_1484(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    shapeless_1484_ctx *c=(shapeless_1484_ctx*)payload;
+    c->calls++;
+    mlx_array x=mlx_array_new(),u=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    int rc=mlx_unflatten(&u,x,-1,(int[]){2,-1},2,s);
+    release(x);
+    if(rc!=0){ release(u); return rc; }
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(u);
+    release(u);
+    return 0;
+}
+
+static int shapeless_reduce_1484(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    shapeless_1484_ctx *c=(shapeless_1484_ctx*)payload;
+    c->calls++;
+    mlx_array x=mlx_array_new(),r1=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    if(c->kind==0) OK(mlx_sum_axis(&r1,x,1,false,s));
+    else OK(mlx_all(&r1,x,false,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(r1);
+    release(r1); release(x);
+    return 0;
+}
+
+static int shapeless_reshape_1484(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    shapeless_1484_ctx *c=(shapeless_1484_ctx*)payload;
+    c->calls++;
+    mlx_array x=mlx_array_new(),r1=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    int rc=(c->kind==0)
+        ? mlx_reshape(&r1,x,(int[]){6,-1},2,s)
+        : mlx_reshape(&r1,x,(int[]){2,3},2,s);
+    release(x);
+    if(rc!=0){ release(r1); return rc; }
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(r1);
+    release(r1);
+    return 0;
+}
+
+static int shapeless_mean_var_1484(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    shapeless_1484_ctx *c=(shapeless_1484_ctx*)payload;
+    c->calls++;
+    mlx_array x=mlx_array_new(),r1=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    if(c->kind==0) OK(mlx_mean_axis(&r1,x,-1,false,s));
+    else OK(mlx_var_axis(&r1,x,-1,false,1,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(r1);
+    release(r1); release(x);
+    return 0;
+}
+
+static int shapeless_flatten_cumsum_1484(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    shapeless_1484_ctx *c=(shapeless_1484_ctx*)payload;
+    c->calls++;
+    mlx_array x=mlx_array_new(),fl=mlx_array_new(),r1=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    OK(mlx_flatten(&fl,x,0,-1,s));
+    OK(mlx_cumsum(&r1,fl,false,true,(mlx_optional_dtype){0},s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(r1);
+    release(r1); release(fl); release(x);
+    return 0;
+}
+
+typedef struct { mlx_array cap; } uncaptured_1484_ctx;
+
+static int uncaptured_1484_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    uncaptured_1484_ctx *c=(uncaptured_1484_ctx*)payload;
+    mlx_array x=mlx_array_new(),sum=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    int rc=mlx_add(&sum,x,c->cap,s);
+    release(x);
+    if(rc!=0){ release(sum); return rc; }
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(sum);
+    release(sum);
+    return 0;
+}
+
+static int double_const_1484_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    (void)payload;
+    mlx_array x=mlx_array_new(),sq=mlx_array_new(),res=mlx_array_new();
+    mlx_array c=mlx_array_new_double(1.0 + 2.220446049250313e-16);
+    OK(mlx_vector_array_get(&x,in,0));
+    OK(mlx_multiply(&sq,x,x,cpu_s));
+    OK(mlx_multiply(&res,sq,c,cpu_s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(res);
+    release(res); release(sq); release(c); release(x);
+    return 0;
+}
+
+// #1484 / #1506: shapeless compile for scan/unflatten/reduce/reshape/mean/var/flatten + uncaptured/detachment + f64 constant.
+// FORM: compile_shapeless_1484 seeds=0 rank=1..3 param=0..10
+static void f_compile_shapeless_1484(const row *r) {
+    if(r->param==0) {
+        shapeless_1484_ctx ctx={0,0};
+        mlx_closure eager=mlx_closure_new_func_payload(shapeless_scan_1484,&ctx,NULL),comp={0};
+        OK(mlx_compile(&comp,eager,true)); OK(mlx_closure_free(eager));
+        mlx_array a1=make(MLX_FLOAT32,(int[]){2,3},2,11),a2=make(MLX_FLOAT32,(int[]){4,5},2,17);
+        mlx_vector_array i1=mlx_vector_array_new_value(a1),i2=mlx_vector_array_new_value(a2);
+        mlx_vector_array o1=mlx_vector_array_new(),o2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&o1,comp,i1));
+        OK(mlx_closure_apply(&o2,comp,i2));
+        assert(ctx.calls==1);
+        RUN(mlx_vector_array_get(&y,o2,0));
+        OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1));
+        OK(mlx_vector_array_free(i2)); OK(mlx_vector_array_free(i1));
+        OK(mlx_closure_free(comp)); release(a2); release(a1);
+    } else if(r->param==1) {
+        shapeless_1484_ctx ctx={0,0};
+        mlx_closure eager=mlx_closure_new_func_payload(shapeless_unflatten_1484,&ctx,NULL),comp={0};
+        OK(mlx_compile(&comp,eager,true)); OK(mlx_closure_free(eager));
+        mlx_array a1=make(MLX_FLOAT32,(int[]){2,8},2,11),a2=make(MLX_FLOAT32,(int[]){3,12},2,17);
+        mlx_array bad=make(MLX_FLOAT32,(int[]){2,5},2,19);
+        mlx_vector_array i1=mlx_vector_array_new_value(a1),i2=mlx_vector_array_new_value(a2),ib=mlx_vector_array_new_value(bad);
+        mlx_vector_array o1=mlx_vector_array_new(),o2=mlx_vector_array_new(),ob=mlx_vector_array_new();
+        OK(mlx_closure_apply(&o1,comp,i1));
+        OK(mlx_closure_apply(&o2,comp,i2));
+        assert(ctx.calls==1);
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        int bad_rc=mlx_closure_apply(&ob,comp,ib);
+        mlx_set_error_handler(report_error,NULL,NULL);
+        assert(bad_rc!=0);
+        RUN(mlx_vector_array_get(&y,o2,0));
+        OK(mlx_vector_array_free(ob)); OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1));
+        OK(mlx_vector_array_free(ib)); OK(mlx_vector_array_free(i2)); OK(mlx_vector_array_free(i1));
+        OK(mlx_closure_free(comp)); release(bad); release(a2); release(a1);
+    } else if(r->param==2) {
+        shapeless_1484_ctx ctx={0,0};
+        mlx_closure eager=mlx_closure_new_func_payload(shapeless_reduce_1484,&ctx,NULL),comp={0};
+        OK(mlx_compile(&comp,eager,true)); OK(mlx_closure_free(eager));
+        mlx_array a1=make(MLX_FLOAT32,(int[]){2,3},2,11),a2=make(MLX_FLOAT32,(int[]){4,1},2,17);
+        mlx_vector_array i1=mlx_vector_array_new_value(a1),i2=mlx_vector_array_new_value(a2);
+        mlx_vector_array o1=mlx_vector_array_new(),o2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&o1,comp,i1));
+        OK(mlx_closure_apply(&o2,comp,i2));
+        assert(ctx.calls==1);
+        RUN(mlx_vector_array_get(&y,o2,0));
+        OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1));
+        OK(mlx_vector_array_free(i2)); OK(mlx_vector_array_free(i1));
+        OK(mlx_closure_free(comp)); release(a2); release(a1);
+    } else if(r->param==3) {
+        shapeless_1484_ctx ctx={0,0};
+        mlx_closure eager=mlx_closure_new_func_payload(shapeless_reshape_1484,&ctx,NULL),comp={0};
+        OK(mlx_compile(&comp,eager,true)); OK(mlx_closure_free(eager));
+        mlx_array a1=make(MLX_FLOAT32,(int[]){2,3,4},3,11),a2=make(MLX_FLOAT32,(int[]){3,4,2},3,17);
+        mlx_array bad=make(MLX_FLOAT32,(int[]){5,5},2,19);
+        mlx_vector_array i1=mlx_vector_array_new_value(a1),i2=mlx_vector_array_new_value(a2),ib=mlx_vector_array_new_value(bad);
+        mlx_vector_array o1=mlx_vector_array_new(),o2=mlx_vector_array_new(),ob=mlx_vector_array_new();
+        OK(mlx_closure_apply(&o1,comp,i1));
+        OK(mlx_closure_apply(&o2,comp,i2));
+        assert(ctx.calls==1);
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        int bad_rc=mlx_closure_apply(&ob,comp,ib);
+        mlx_set_error_handler(report_error,NULL,NULL);
+        assert(bad_rc!=0);
+        RUN(mlx_vector_array_get(&y,o2,0));
+        OK(mlx_vector_array_free(ob)); OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1));
+        OK(mlx_vector_array_free(ib)); OK(mlx_vector_array_free(i2)); OK(mlx_vector_array_free(i1));
+        OK(mlx_closure_free(comp)); release(bad); release(a2); release(a1);
+    } else if(r->param==4) {
+        mlx_array base=make(MLX_FLOAT32,(int[]){4},1,11),one=mlx_array_new_float(1.0f),uneval=mlx_array_new();
+        OK(mlx_add(&uneval,base,one,s));
+        uncaptured_1484_ctx ctx={uneval};
+        mlx_closure eager=mlx_closure_new_func_payload(uncaptured_1484_closure,&ctx,NULL),comp={0};
+        OK(mlx_compile(&comp,eager,false)); OK(mlx_closure_free(eager));
+        mlx_vector_array ins=mlx_vector_array_new_value(base),outs=mlx_vector_array_new();
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        int rc=mlx_closure_apply(&outs,comp,ins);
+        mlx_set_error_handler(report_error,NULL,NULL);
+        int32_t res[1]={rc!=0?1:0};
+        emit_ints(r->id,res,1);
+        OK(mlx_vector_array_free(outs)); OK(mlx_vector_array_free(ins));
+        OK(mlx_closure_free(comp)); release(uneval); release(one); release(base);
+    } else if(r->param==5) {
+        note_input(r,MLX_FLOAT64);
+        double xv[1]={1.0};
+        mlx_array x=mlx_array_new_data(xv,(int[]){1},1,MLX_FLOAT64);
+        mlx_closure eager=mlx_closure_new_func_payload(double_const_1484_closure,NULL,NULL),comp={0};
+        OK(mlx_compile(&comp,eager,false)); OK(mlx_closure_free(eager));
+        mlx_vector_array ins=mlx_vector_array_new_value(x),outs=mlx_vector_array_new();
+        OK(mlx_closure_apply(&outs,comp,ins));
+        RUN(mlx_vector_array_get(&y,outs,0));
+        OK(mlx_vector_array_free(outs)); OK(mlx_vector_array_free(ins));
+        OK(mlx_closure_free(comp)); release(x);
+    } else if(r->param==6 || r->param==7) {
+        shapeless_1484_ctx ctx={0, r->param==6 ? 0 : 1};
+        mlx_closure eager=mlx_closure_new_func_payload(shapeless_mean_var_1484,&ctx,NULL),comp={0};
+        OK(mlx_compile(&comp,eager,true)); OK(mlx_closure_free(eager));
+        mlx_array a1=make(MLX_FLOAT32,(int[]){2,4},2,11),a2=make(MLX_FLOAT32,(int[]){2,8},2,17);
+        mlx_vector_array i1=mlx_vector_array_new_value(a1),i2=mlx_vector_array_new_value(a2);
+        mlx_vector_array o1=mlx_vector_array_new(),o2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&o1,comp,i1));
+        OK(mlx_closure_apply(&o2,comp,i2));
+        assert(ctx.calls==1);
+        RUN(mlx_vector_array_get(&y,o2,0));
+        OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1));
+        OK(mlx_vector_array_free(i2)); OK(mlx_vector_array_free(i1));
+        OK(mlx_closure_free(comp)); release(a2); release(a1);
+    } else if(r->param==8) {
+        shapeless_1484_ctx ctx={0,0};
+        mlx_closure eager=mlx_closure_new_func_payload(shapeless_flatten_cumsum_1484,&ctx,NULL),comp={0};
+        OK(mlx_compile(&comp,eager,true)); OK(mlx_closure_free(eager));
+        mlx_array a1=make(MLX_FLOAT32,(int[]){2,3},2,11),a2=make(MLX_FLOAT32,(int[]){4,4},2,17);
+        mlx_vector_array i1=mlx_vector_array_new_value(a1),i2=mlx_vector_array_new_value(a2);
+        mlx_vector_array o1=mlx_vector_array_new(),o2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&o1,comp,i1));
+        OK(mlx_closure_apply(&o2,comp,i2));
+        assert(ctx.calls==1);
+        RUN(mlx_vector_array_get(&y,o2,0));
+        OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1));
+        OK(mlx_vector_array_free(i2)); OK(mlx_vector_array_free(i1));
+        OK(mlx_closure_free(comp)); release(a2); release(a1);
+    } else if(r->param==9) {
+        shapeless_1484_ctx ctx={0,1};
+        mlx_closure eager=mlx_closure_new_func_payload(shapeless_reshape_1484,&ctx,NULL),comp={0};
+        OK(mlx_compile(&comp,eager,true)); OK(mlx_closure_free(eager));
+        mlx_array a1=make(MLX_FLOAT32,(int[]){2,3},2,11),a2=make(MLX_FLOAT32,(int[]){3,2},2,17);
+        mlx_vector_array i1=mlx_vector_array_new_value(a1),i2=mlx_vector_array_new_value(a2);
+        mlx_vector_array o1=mlx_vector_array_new(),o2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&o1,comp,i1));
+        OK(mlx_closure_apply(&o2,comp,i2));
+        assert(ctx.calls==1);
+        RUN(mlx_vector_array_get(&y,o2,0));
+        OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1));
+        OK(mlx_vector_array_free(i2)); OK(mlx_vector_array_free(i1));
+        OK(mlx_closure_free(comp)); release(a2); release(a1);
+    } else {
+        mlx_array base=make(MLX_FLOAT32,(int[]){4},1,11),one=mlx_array_new_float(1.0f),two=mlx_array_new_float(2.0f);
+        mlx_array mid=mlx_array_new(),leaf=mlx_array_new();
+        OK(mlx_add(&mid,base,one,s));
+        OK(mlx_multiply(&leaf,mid,two,s));
+        OK(mlx_array_eval(leaf));
+        uncaptured_1484_ctx ctx={mid};
+        mlx_closure eager=mlx_closure_new_func_payload(uncaptured_1484_closure,&ctx,NULL),comp={0};
+        OK(mlx_compile(&comp,eager,false)); OK(mlx_closure_free(eager));
+        mlx_vector_array ins=mlx_vector_array_new_value(base),outs=mlx_vector_array_new();
+        OK(mlx_closure_apply(&outs,comp,ins));
+        RUN(mlx_vector_array_get(&y,outs,0));
+        OK(mlx_vector_array_free(outs)); OK(mlx_vector_array_free(ins));
+        OK(mlx_closure_free(comp)); release(leaf); release(mid); release(two); release(one); release(base);
+    }
+}

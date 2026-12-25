@@ -159,11 +159,11 @@ struct Fwht256BlockEncoder {
     }
 };
 
-/// Round-to-nearest-even symmetric INT8 block-256 store (shares `qs_fwht::quant_i8_elem` with MOE-11).
+/// Round-to-nearest-even symmetric INT8 block-256 store (shares `qs_round_rne_clamp_i8_turbonax` with MOE-11).
 struct QuantI8Block256Store {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(float scaled, QS_CONST_REF(CtxT) ctx) {
-        const qs_i8 q8 = qs_fwht::quant_i8_elem(scaled);
+        const qs_i8 q8 = qs_round_rne_clamp_i8_turbonax(scaled);
         ctx.qs__op_out_i8[ctx.col_idx] = q8;
         return q8;
     }

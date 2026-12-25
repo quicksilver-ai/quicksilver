@@ -225,8 +225,10 @@ fn runScriptImpl(
         break :blk_s .{ .shell = m.findScript(script_name) orelse return error.ScriptNotFound };
     };
 
-    // Recover any interrupted journal before reading the active store.
-    var gen = try fetcher.openGeneration(allocator, io);
+    // Read-only generation check (waits out any live writer under LOCK_SH, fails closed
+    // on crashed pending/journal). Held while reading lockfile and store, then released
+    // strictly BEFORE spawning any script/build child so child `qpk install` cannot deadlock.
+    var gen = try fetcher.openGenerationRead(allocator, io);
     defer gen.deinit();
 
     var env = try base_env.clone(allocator);
@@ -434,6 +436,9 @@ fn runScriptImpl(
             }
         }
     }
+    // Release LOCK_SH BEFORE spawning `pre<script>`, `<script>`, or `post<script>` (#1522).
+    gen.releaseLock();
+
     // Run optional `pre<script>` hook.
     const pre_name = try std.fmt.allocPrint(allocator, "pre{s}", .{script_name});
     defer allocator.free(pre_name);

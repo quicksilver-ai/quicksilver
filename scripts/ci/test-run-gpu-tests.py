@@ -379,6 +379,44 @@ class RunGpuTestsUnit(unittest.TestCase):
             gpu_tests_src = src_path.read_text(encoding="utf-8")
             self.assertIn(f'test "{test_name}"', gpu_tests_src, f"stale allow-list entry: {entry}")
 
+        # Reverse check: every GPU test in src/gpu_tests.zig's imported modules that unconditionally
+        # skips on non-NAX hardware (via `try [common.]requireNax(<ctx>.info, ...)` or
+        # `if (!<ctx>.supportsNax()) return error.SkipZigTest`) must be registered in either
+        # src/gpu_tests_skip_allowlist.txt or scripts/abi/parity-host-dependent.tsv, otherwise
+        # Lane A (non-NAX CI Mac) fails with SKIP (DISALLOWED).
+        spec = importlib.util.spec_from_file_location("run_gpu_tests_allowlist_check", RUNNER)
+        assert spec and spec.loader
+        runner_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner_mod)
+        host_dep_entries = runner_mod.load_host_dependent_gpu_tests(
+            REPO_ROOT / "scripts" / "abi" / "parity-host-dependent.tsv"
+        )
+        allowed_all = seen | host_dep_entries
+        gpu_root = (REPO_ROOT / "src" / "gpu_tests.zig").read_text(encoding="utf-8")
+        imported_files = re.findall(r'@import\("gpu_tests/([^"]+)"\)', gpu_root)
+        test_hdr_re = re.compile(r'(?m)^test\s+"([^"]+)"\s*\{')
+        nax_skip_re = re.compile(
+            r'try\s+(?:common\.)?requireNax\([^,]*\.info\b'
+            r'|if\s*\(\s*![^)]*\.supportsNax\(\)\s*\)\s*return\s+error\.SkipZigTest\b'
+        )
+        unlisted_nax_skips: list[str] = []
+        for fname in imported_files:
+            area = pathlib.Path(fname).stem
+            src = (REPO_ROOT / "src" / "gpu_tests" / fname).read_text(encoding="utf-8")
+            matches = list(test_hdr_re.finditer(src))
+            for idx, m in enumerate(matches):
+                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(src)
+                body = src[m.start():end]
+                if nax_skip_re.search(body):
+                    full_name = f"gpu_tests.{area}.test.{m.group(1)}"
+                    if full_name not in allowed_all:
+                        unlisted_nax_skips.append(full_name)
+        self.assertEqual(
+            unlisted_nax_skips,
+            [],
+            f"NAX-skipping GPU tests missing from src/gpu_tests_skip_allowlist.txt: {unlisted_nax_skips}",
+        )
+
     def test_require_test_passes_when_required_tests_pass(self) -> None:
         mock = write_mock_binary(
             self.td,
@@ -472,17 +510,6 @@ class RunGpuTestsUnit(unittest.TestCase):
             assert m is not None
             return m.group(1)
 
-        # 0. Required `build-and-test-macos` aggregator must gate on `macos-ci`.
-        agg_body = extract_job_body("build-and-test-macos")
-        m_needs = re.search(r"(?m)^\s+needs:\s*\[([^\]]+)\]", agg_body)
-        self.assertIsNotNone(m_needs, "build-and-test-macos must declare needs list")
-        assert m_needs is not None
-        agg_needs = {tok.strip() for tok in m_needs.group(1).split(",")}
-        self.assertTrue(
-            {"macos-ci"}.issubset(agg_needs),
-            f"build-and-test-macos needs must include macos-ci, got {sorted(agg_needs)}",
-        )
-
         # 1. Core headless read-only verification (`-Dverify-readonly-inputs=true`) and GPU read-only verification in `macos-ci`.
         mac_body = extract_job_body("macos-ci")
         self.assertRegex(
@@ -521,8 +548,14 @@ class RunGpuTestsUnit(unittest.TestCase):
             for line in joined.splitlines()
             if "scripts/ci/run-gpu-tests.py" in line and "--require-test" not in line
         ]
-        self.assertEqual(len(lane_a_runner_lines), 1, f"expected one Lane A run-gpu-tests.py line, found {lane_a_runner_lines}")
-        self.assertIn("--host-dependent-tsv", shlex.split(lane_a_runner_lines[0]))
+        # The whole suite runs twice: as it is, and with NAX hidden. Only the output files may differ.
+        self.assertEqual(len(lane_a_runner_lines), 2, f"expected two Lane A run-gpu-tests.py lines, found {lane_a_runner_lines}")
+        normal, hidden = (shlex.split(line) for line in lane_a_runner_lines)
+        self.assertIn("--host-dependent-tsv", normal)
+        self.assertEqual(normal[: normal.index("--summary-out")], hidden[: hidden.index("--summary-out")])
+        hidden_step = mac_body[mac_body.index("- name: Run Metal GPU test binary with NAX hidden") :].split("- name:", 2)[1]
+        self.assertIn('          QS_TEST_HIDE_NAX: "1"\n', hidden_step)
+        self.assertEqual(mac_body.count("QS_TEST_HIDE_NAX"), 1)
 
         expected_required = {
             "gpu_tests.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent",

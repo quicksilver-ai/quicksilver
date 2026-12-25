@@ -176,6 +176,39 @@ pub const HostView = struct {
         return w;
     }
 
+    /// A subview of `self`'s backing starting at signed element offset `elem_off` from `self.base`
+    /// with `shape` and `self`'s strides, failing closed if any reachable element falls outside
+    /// `[self.lo, self.hi)`. Matches Stock MLX `compute_dynamic_offset` + `copy_general`.
+    pub fn shiftedWindow(self: HostView, elem_off: i64, shape: []const i32) Error!HostView {
+        if (shape.len != self.ndim) return Error.InvalidShape;
+        var sh: [MAX_DIMS]i64 = undefined;
+        const sw = try widen(shape, &sh);
+        const r = try reach(sw, self.strides[0..self.ndim]);
+        var w = self;
+        w.count = r.count;
+        if (r.count != 0) {
+            const eb: i128 = self.elem_bytes;
+            const byte_off: i128 = @as(i128, elem_off) * eb;
+            const min_b: i128 = byte_off + @as(i128, r.lo) * eb;
+            const max_b: i128 = byte_off + (@as(i128, r.hi) + 1) * eb;
+            if (min_b < self.lo or max_b > self.hi) return Error.InvalidShape;
+            const new_base = try shiftAddr(@intFromPtr(self.base), byte_off);
+            w.base = @ptrFromInt(new_base);
+            w.lo = std.math.cast(i64, @as(i128, self.lo) - byte_off) orelse return Error.InvalidShape;
+            w.hi = std.math.cast(i64, @as(i128, self.hi) - byte_off) orelse return Error.InvalidShape;
+        }
+        var expect: i64 = 1;
+        w.row_contiguous = true;
+        var d = self.ndim;
+        while (d > 0) {
+            d -= 1;
+            w.shape[d] = sw[d];
+            if (sw[d] != 1 and w.strides[d] != expect) w.row_contiguous = false;
+            expect *%= sw[d];
+        }
+        return w;
+    }
+
     pub inline fn shapeSlice(self: *const HostView) []const i64 {
         return self.shape[0..self.ndim];
     }

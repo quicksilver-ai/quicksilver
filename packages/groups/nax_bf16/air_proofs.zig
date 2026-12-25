@@ -34,8 +34,8 @@ pub const AIR_PROOFS = [_]Metal4AirProofSpec{
         \\}
         \\
         ,
-        .mut_needle = "dT[i] = bfloat(cT[i]);",
-        .mut_replacement = "dT[i] = bfloat(cT[i] + 1.0f);",
+        .mut_needle = "dT[i] = qs_f32_to_nbf16(cT[i]);",
+        .mut_replacement = "dT[i] = qs_f32_to_nbf16(cT[i] + 1.0f);",
         .file_gen = "zo_nax_bf16_gen.metal",
         .file_dir = "zo_nax_bf16_dir.metal",
         .file_mut = "zo_nax_bf16_mut.metal",
@@ -113,8 +113,8 @@ pub const AIR_PROOFS = [_]Metal4AirProofSpec{
         \\}
         \\
         ,
-        .mut_needle = "dT[i] = bfloat(cT[i] + float(dT[i]));",
-        .mut_replacement = "dT[i] = bfloat(cT[i] + float(dT[i]) + 1.0f);",
+        .mut_needle = "dT[i] = qs_f32_to_nbf16(cT[i] + float(dT[i]));",
+        .mut_replacement = "dT[i] = qs_f32_to_nbf16(cT[i] + float(dT[i]) + 1.0f);",
         .file_gen = "zo_nax_bf16_q4_res_gen.metal",
         .file_dir = "zo_nax_bf16_q4_res_dir.metal",
         .file_mut = "zo_nax_bf16_q4_res_mut.metal",
@@ -150,8 +150,8 @@ pub const AIR_PROOFS = [_]Metal4AirProofSpec{
         \\}
         \\
         ,
-        .mut_needle = "dst_lo[j] = bfloat(pair.lo);",
-        .mut_replacement = "dst_lo[j] = bfloat(pair.lo + 1.0f);",
+        .mut_needle = "dst_lo[j] = qs_f32_to_nbf16(pair.lo);",
+        .mut_replacement = "dst_lo[j] = qs_f32_to_nbf16(pair.lo + 1.0f);",
         .file_gen = "zo_nax_bf16_q4_0_gen.metal",
         .file_dir = "zo_nax_bf16_q4_0_dir.metal",
         .file_mut = "zo_nax_bf16_q4_0_mut.metal",
@@ -188,8 +188,8 @@ pub const AIR_PROOFS = [_]Metal4AirProofSpec{
         \\}
         \\
         ,
-        .mut_needle = "bfloat(qs_fmt_fp8_e4m3_to_f32(c0.x) * sc),",
-        .mut_replacement = "bfloat(qs_fmt_fp8_e4m3_to_f32(c0.x) * sc + 1.0f),",
+        .mut_needle = "qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c0.x) * sc),",
+        .mut_replacement = "qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(c0.x) * sc + 1.0f),",
         .file_gen = "zo_nax_bf16_fp8_b128_gen.metal",
         .file_dir = "zo_nax_bf16_fp8_b128_dir.metal",
         .file_mut = "zo_nax_bf16_fp8_b128_mut.metal",
@@ -307,8 +307,8 @@ pub const AIR_PROOFS = [_]Metal4AirProofSpec{
         \\}
         \\
         ,
-        .mut_needle = "dT[i] = bfloat(cT[i]);",
-        .mut_replacement = "dT[i] = bfloat(cT[i] + 1.0f);",
+        .mut_needle = "dT[i] = qs_f32_to_nbf16(cT[i]);",
+        .mut_replacement = "dT[i] = qs_f32_to_nbf16(cT[i] + 1.0f);",
         .file_gen = "zo_nax_bf16_moe_mxfp4_gen.metal",
         .file_dir = "zo_nax_bf16_moe_mxfp4_dir.metal",
         .file_mut = "zo_nax_bf16_moe_mxfp4_mut.metal",

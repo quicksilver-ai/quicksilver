@@ -6,6 +6,8 @@
 # Columns (tab-separated, sorted by script path):
 #   script   : repo-relative path under scripts/ (every test-* / check-* file except scripts/ci/test-lib.sh)
 #   runners  : comma-separated ci:<workflow>.yml:<job_id> list | box-queue | manual
+#              The Mac jobs ci.yml:macos-ci and air-equiv.yml:air-equiv are lists of steps that our own Mac test run executes. It
+#              checks the same receipts before it reports the commit status quicksilver/mac-tests.
 #   when     : always | push | pull_request (for ci:*); - (for box-queue/manual)
 #   owner    : owning subsystem (ci, quickpack, metal, quickserve, quicktok, kernel-groups, cuda-rdna, air-equiv)
 #   reason   : - (for ci:*); required explanation (for box-queue/manual)
@@ -47,7 +49,7 @@ scripts/test-check-llm-air-equiv.py	ci:air-equiv.yml:air-equiv	always	air-equiv	
 scripts/test-check-mlx-stock-metal.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-consumer-fixture.sh	ci:ci.yml:macos-ci:package-graph	always	ci	-
 scripts/test-cuda-recipe.sh	manual	-	cuda-rdna	Parked with CUDA/RDNA scope deferral (requires CUDA hardware / recipe target)
-scripts/test-mg1-core-graph.sh	ci:ci.yml:mg1-selftests	always	ci	-
+scripts/test-mg1-core-graph.sh	ci:ci.yml:macos-ci:cpu,ci:ci.yml:mg1-selftests	always	ci	-
 scripts/test-mg1-resolved-graph.sh	ci:ci.yml:mg1-selftests	always	ci	-
 scripts/test-package-qpk.sh	ci:ci.yml:macos-ci:cpu,ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-acceptance.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-

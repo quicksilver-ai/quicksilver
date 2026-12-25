@@ -343,18 +343,32 @@ if [[ ! -f "$proj_rec/.qpk-history/pending" ]]; then
 fi
 chmod 644 "$proj_rec/.qpk-history/journal"
 
-# H04b: journal truncated + T6b (second exit in RecoveryRequired message)
+# H04b: journal truncated + T6b (reader names `qpk recover`; `qpk recover` prints second exit)
 printf 'v1\nstage=' > "$proj_rec/.qpk-history/journal"
-run_expect_fail "H04-journal-truncated" "$proj_rec" "RecoveryRequired" "$qpk" list
-if [[ ! -f "$proj_rec/.qpk-history/pending" ]] || [[ ! -f "$proj_rec/.qpk-history/journal" ]]; then
-    echo "FAIL [H04-truncated]: recovery deleted pending or journal!" >&2
+pend_before=$(cat "$proj_rec/.qpk-history/pending")
+jour_before=$(cat "$proj_rec/.qpk-history/journal")
+run_expect_fail "H04-journal-truncated-list" "$proj_rec" "RecoveryRequired" "$qpk" list
+if grep -Fq "qpk recover" "$work/last.log"; then
+    :
+else
+    echo "FAIL [T6b-list]: reader RecoveryRequired message missing 'qpk recover'" >&2
+    cat "$work/last.log" >&2
     exit 1
 fi
+if [[ "$(cat "$proj_rec/.qpk-history/pending")" != "$pend_before" ]] || [[ "$(cat "$proj_rec/.qpk-history/journal")" != "$jour_before" ]]; then
+    echo "FAIL [H04-truncated-list]: reader modified pending or journal!" >&2
+    exit 1
+fi
+run_expect_fail "H04-journal-truncated-recover" "$proj_rec" "RecoveryRequired" "$qpk" recover
 if grep -Fq "move '.qpk-history' aside" "$work/last.log"; then
     :
 else
-    echo "FAIL [T6b]: RecoveryRequired message missing second recovery exit" >&2
+    echo "FAIL [T6b-recover]: RecoveryRequired message missing second recovery exit" >&2
     cat "$work/last.log" >&2
+    exit 1
+fi
+if [[ "$(cat "$proj_rec/.qpk-history/pending")" != "$pend_before" ]] || [[ "$(cat "$proj_rec/.qpk-history/journal")" != "$jour_before" ]]; then
+    echo "FAIL [H04-truncated-recover]: recover modified pending or journal!" >&2
     exit 1
 fi
 # Follow second exit (T6b): move .qpk-history aside, run qpk install, then qpk verify.
@@ -367,9 +381,14 @@ pass_count=$((pass_count + 1))
 mkdir -p "$proj_rec/.qpk-history"
 printf 'legacy-pending\n' > "$proj_rec/.qpk-history/pending"
 chmod 000 "$proj_rec/.quickpack/.qpk-lock"
-run_expect_fail "H05-live-marker-chmod000" "$proj_rec" "RecoveryRequired" "$qpk" list
-if [[ ! -f "$proj_rec/.qpk-history/pending" ]]; then
-    echo "FAIL [H05]: recovery deleted pending when live marker was unreadable!" >&2
+run_expect_fail "H05-live-marker-chmod000-list" "$proj_rec" "RecoveryRequired" "$qpk" list
+if [[ "$(cat "$proj_rec/.qpk-history/pending")" != "legacy-pending" ]]; then
+    echo "FAIL [H05-list]: reader modified pending when live marker was unreadable!" >&2
+    exit 1
+fi
+run_expect_fail "H05-live-marker-chmod000-recover" "$proj_rec" "RecoveryRequired" "$qpk" recover
+if [[ "$(cat "$proj_rec/.qpk-history/pending")" != "legacy-pending" ]]; then
+    echo "FAIL [H05-recover]: recover modified pending when live marker was unreadable!" >&2
     exit 1
 fi
 chmod 644 "$proj_rec/.quickpack/.qpk-lock"

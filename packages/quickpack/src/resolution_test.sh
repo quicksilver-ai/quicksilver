@@ -883,8 +883,10 @@ cp v1_v2entries.lock quickpack.lock
 "$qpk" lock --endpoint cpu --device apple-m4 >log 2>&1
 grep -q '^version: 5$' quickpack.lock
 
-# R18: interrupted publish + quickpack.lock replaced by a directory -> every command prints
-# the SAME recovery error and leaves quickpack.lock/ and .qpk-history/pending untouched.
+# R18: interrupted publish + quickpack.lock replaced by a directory:
+# - read-only commands refuse with RecoveryRequired naming `qpk recover` without mutating state;
+# - mutating commands and `qpk recover` attempt recovery and fail with PublishFailed;
+# both leave quickpack.lock/, .qpk-history/pending, and .qpk-history/journal untouched.
 mkdir -p "$work/lrrec/upstream"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/lrrec/upstream/LICENSE"
 printf 'rec-data\n' > "$work/lrrec/upstream/data"
@@ -906,7 +908,21 @@ live_ino=$(python3 -c 'import os; print(os.lstat(".quickpack").st_ino)')
 printf 'v1\nstage=.qpk-history/qpk-stage0/store\ninode=%s\nprior=\n' "$live_ino" > .qpk-history/journal
 rm -f quickpack.lock
 mkdir quickpack.lock
-for cmd_args in "list" "verify" "tree" "install --frozen --endpoint cpu --device apple-m4" "install --endpoint cpu --device apple-m4" "remove fixture" "patch edit fixture data"; do
+for cmd_args in "list" "verify" "tree"; do
+    # shellcheck disable=SC2086
+    REJECT_FAST_CASE="R18:$cmd_args" reject_fast "$qpk" $cmd_args
+    if grep -Fq "RecoveryRequired" log && grep -Fq "qpk recover" log; then
+        :
+    else
+        echo "FAIL [R18:$cmd_args]: expected RecoveryRequired naming qpk recover" >&2
+        cat log >&2
+        exit 1
+    fi
+    test -d quickpack.lock
+    test -f .qpk-history/pending
+    test -f .qpk-history/journal
+done
+for cmd_args in "install --frozen --endpoint cpu --device apple-m4" "install --endpoint cpu --device apple-m4" "remove fixture" "patch edit fixture data" "recover"; do
     # shellcheck disable=SC2086
     REJECT_FAST_CASE="R18:$cmd_args" reject_fast "$qpk" $cmd_args
     if grep -Fq "PublishFailed" log && grep -Fq "pending publish cannot complete: quickpack.lock is a directory" log; then
@@ -918,4 +934,5 @@ for cmd_args in "list" "verify" "tree" "install --frozen --endpoint cpu --device
     fi
     test -d quickpack.lock
     test -f .qpk-history/pending
+    test -f .qpk-history/journal
 done

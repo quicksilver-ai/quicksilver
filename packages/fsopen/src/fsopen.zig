@@ -1570,6 +1570,112 @@ pub const FileLock = struct {
     }
 };
 
+/// Opens single-component lock file `name` under `dir_fd` with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`.
+/// - `create_rw = true`: opens or creates (`0o600`) read-write for writers.
+/// - `create_rw = false`: opens read-only without creating (ROFS-safe); returns `null` if absent.
+/// Fails closed with `Error.IsSymlink` / `Error.NotRegular` on non-regular entries.
+pub fn openLockFileAt(allocator: Allocator, dir_fd: Fd, name: []const u8, create_rw: bool) Error!?Fd {
+    if (!isSafePathComponent(name)) return Error.PathEscape;
+    const name_z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(name_z);
+    const fd = if (create_rw)
+        std.posix.openatZ(dir_fd, name_z.ptr, .{
+            .ACCMODE = .RDWR,
+            .CREAT = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+            .NONBLOCK = true,
+        }, 0o600) catch |err| return mapPosixOpenErr(err)
+    else
+        std.posix.openatZ(dir_fd, name_z.ptr, .{
+            .ACCMODE = .RDONLY,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+            .NONBLOCK = true,
+        }, 0) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return mapPosixOpenErr(err),
+        };
+    errdefer _ = std.c.close(fd);
+
+    const st = try fstatFd(fd);
+    if (st.kind != .file) return Error.NotRegular;
+    return fd;
+}
+
+/// Non-blocking `flock(2)` attempt (`LOCK_NB`). Returns `true` if acquired, `false` if contended.
+pub fn flockTry(fd: Fd, exclusive: bool) Error!bool {
+    const op: c_int = (if (exclusive) LOCK_EX else LOCK_SH) | LOCK_NB;
+    while (true) {
+        const rc = c_sys.flock(fd, op);
+        if (rc == 0) return true;
+        const e = std.posix.errno(rc);
+        if (e == .INTR) continue;
+        if (e == .AGAIN) return false;
+        return mapErrno(e);
+    }
+}
+
+/// Blocking `flock(2)` acquisition (retries `EINTR`).
+pub fn flockBlocking(fd: Fd, exclusive: bool) Error!void {
+    const op: c_int = if (exclusive) LOCK_EX else LOCK_SH;
+    while (true) {
+        const rc = c_sys.flock(fd, op);
+        if (rc == 0) return;
+        const e = std.posix.errno(rc);
+        if (e == .INTR) continue;
+        return mapErrno(e);
+    }
+}
+
+/// Reads the PID line stored in a lock file via `pread` at offset 0.
+/// Returns `"unknown"` if the file is empty, unreadable, or contains non-digits.
+pub fn preadPidLine(fd: Fd, buf: []u8) []const u8 {
+    if (buf.len == 0) return "unknown";
+    const n_rc = std.c.pread(fd, buf.ptr, buf.len, 0);
+    if (n_rc <= 0) return "unknown";
+    const trimmed = std.mem.trim(u8, buf[0..@intCast(n_rc)], " \t\r\n");
+    if (trimmed.len == 0) return "unknown";
+    for (trimmed) |c| {
+        if (!std.ascii.isDigit(c)) return "unknown";
+    }
+    return trimmed;
+}
+
+/// Best-effort diagnostic write of the current process PID into an exclusively locked file.
+pub fn writePidLine(fd: Fd) void {
+    var buf: [32]u8 = undefined;
+    const pid = std.c.getpid();
+    const line = std.fmt.bufPrint(&buf, "{d}\n", .{pid}) catch return;
+    _ = std.c.ftruncate(fd, 0);
+    _ = std.c.pwrite(fd, line.ptr, line.len, 0);
+}
+
+/// Wraps an already-open `Fd` for `std.process.SpawnOptions.inherit_files` without exposing
+/// `std.Io.File` outside `fsopen`.
+pub fn asInheritFile(fd: Fd) std.Io.File {
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
+/// Opens a directory under `dir_fd` according to `policy`, returning `null` if absent (`ENOENT`).
+/// All other errors (including `IsSymlink`, `NotDir`, `PathEscape`, `AccessDenied`) propagate.
+pub fn openDirOptional(allocator: Allocator, dir_fd: Fd, path: []const u8, policy: Policy) Error!?Dir {
+    return openDir(allocator, dir_fd, path, policy) catch |err| switch (err) {
+        Error.NotFound => null,
+        else => return err,
+    };
+}
+
+/// Returns `true` if `name` exists under `dir_fd` (`lstat` / `O_NOFOLLOW`, any file type
+/// including symlinks/FIFOs), `false` if absent (`ENOENT`). Propagates other errors.
+pub fn existsNoFollowAt(allocator: Allocator, dir_fd: Fd, name: []const u8) Error!bool {
+    _ = statNoFollow(allocator, dir_fd, name) catch |err| switch (err) {
+        Error.NotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
 /// Opens (or creates `0o600`) single-component lock file `name` under `dir_fd` with
 /// `O_NOFOLLOW | O_CLOEXEC` and acquires an advisory `flock(2)`.
 /// Returns `null` ONLY for `.try_exclusive` when another holder holds a conflicting lock.
@@ -1990,6 +2096,18 @@ pub fn syncTreeAt(allocator: Allocator, dir_fd: Fd) Error!void {
     _ = try syncFd(dir_fd);
 }
 
+fn openSubdirForRemoval(parent_fd: Fd, name_z: [:0]const u8) Error!Fd {
+    return std.posix.openatZ(parent_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| switch (err) {
+        error.AccessDenied => {
+            const st = try statAtZ(parent_fd, name_z.ptr, false);
+            if (st.kind != .directory) return Error.NotDir;
+            try chmodDirNoFollowAtZ(parent_fd, name_z, (st.mode & 0o7777) | 0o700);
+            return std.posix.openatZ(parent_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err2| return mapPosixOpenErr(err2);
+        },
+        else => return mapPosixOpenErr(err),
+    };
+}
+
 fn removeTreeContentsRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!void {
     if (depth > MAX_TREE_DEPTH) return Error.PathEscape;
     tryChmodFd(dir_fd, 0o700);
@@ -2015,7 +2133,7 @@ fn removeTreeContentsRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!v
         const name_z = try allocator.dupeSentinel(u8, item.name, 0);
         defer allocator.free(name_z);
         if (item.is_dir) {
-            const sub = std.posix.openatZ(dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+            const sub = try openSubdirForRemoval(dir_fd, name_z);
             defer _ = std.c.close(sub);
             try removeTreeContentsRec(allocator, sub, depth + 1);
             try unlinkAtZ(dir_fd, name_z, true);
@@ -2025,7 +2143,7 @@ fn removeTreeContentsRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!v
     }
 }
 
-/// Recursively removes single-component `name` (file, symlink, or read-only directory tree)
+/// Recursively removes single-component `name` (file, symlink, or read-only/mode-000 directory tree)
 /// below `parent_fd` without following symlinks. Returns `false` if already absent.
 pub fn removeTreeAt(allocator: Allocator, parent_fd: Fd, name: []const u8) Error!bool {
     if (!isSafePathComponent(name)) return Error.PathEscape;
@@ -2039,11 +2157,53 @@ pub fn removeTreeAt(allocator: Allocator, parent_fd: Fd, name: []const u8) Error
         try unlinkWithWritableParentAtZ(parent_fd, name_z, false);
         return true;
     }
-    const sub = std.posix.openatZ(parent_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+    const sub = try openSubdirForRemoval(parent_fd, name_z);
     defer _ = std.c.close(sub);
     try removeTreeContentsRec(allocator, sub, 0);
     try unlinkWithWritableParentAtZ(parent_fd, name_z, true);
     return true;
+}
+
+/// Opens or creates directory `path` without following symlinks at the target leaf
+/// (or any component of a relative path). For absolute paths (e.g. test temp directories
+/// under macOS `/var -> private/var`), rejects `..`, ensures the parent via `.typed`,
+/// and creates/opens the final leaf via `.project` (`O_NOFOLLOW`).
+pub fn ensureDirLeafNoFollow(allocator: Allocator, path: []const u8) Error!Dir {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0 or std.mem.indexOfScalar(u8, trimmed, 0) != null) return Error.PathEscape;
+    if (trimmed[0] != '/') {
+        return makeDirBeneath(allocator, CWD, trimmed, .{ .source = .project, .max_bytes = 0 });
+    }
+    var segs = std.mem.splitScalar(u8, trimmed[1..], '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return Error.PathEscape;
+    }
+    const slash = std.mem.lastIndexOfScalar(u8, trimmed, '/') orelse return Error.PathEscape;
+    const parent = if (slash == 0) "/" else trimmed[0..slash];
+    const leaf = trimmed[slash + 1 ..];
+    if (!isSafePathComponent(leaf)) return Error.PathEscape;
+    var pdir = try makeDirBeneath(allocator, CWD, parent, .{ .source = .typed, .max_bytes = 0 });
+    defer pdir.close();
+    return makeDirBeneath(allocator, pdir.fd, leaf, .{ .source = .project, .max_bytes = 0 });
+}
+
+/// Opens a single-component child directory beneath `parent_fd` without following symlinks.
+/// When `allow_chmod` is true and `openat` returns `AccessDenied` on a mode-000/non-readable
+/// directory, relaxes owner permissions (`| 0o700`) via `chmodDirNoFollowAtZ` and retries once.
+pub fn openDirModeTolerantAt(allocator: Allocator, parent_fd: Fd, name: []const u8, allow_chmod: bool) Error!Dir {
+    if (!isSafePathComponent(name)) return Error.PathEscape;
+    const name_z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(name_z);
+    const fd = std.posix.openatZ(parent_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| switch (err) {
+        error.AccessDenied => if (allow_chmod) blk_ch: {
+            const st = try statAtZ(parent_fd, name_z.ptr, false);
+            if (st.kind != .directory) return Error.NotDir;
+            try chmodDirNoFollowAtZ(parent_fd, name_z, (st.mode & 0o7777) | 0o700);
+            break :blk_ch std.posix.openatZ(parent_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err2| return mapPosixOpenErr(err2);
+        } else return Error.AccessDenied,
+        else => return mapPosixOpenErr(err),
+    };
+    return .{ .fd = fd };
 }
 
 /// Best-effort cleanup wrapper around `removeTreeAt` for `defer` staging teardown.

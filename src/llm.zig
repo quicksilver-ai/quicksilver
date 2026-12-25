@@ -315,6 +315,7 @@ pub const Step = struct {
         if (graph.hasPatchIdAtOrAbove(shape.reserved_patch_base)) return error.InvalidShape;
 
         const tables = try kv.pool.KvPool.prepareCaptureTables(self.ctx, shape);
+        pool.retainStepBinding();
         self.step_kv_lease = .{
             .pool = pool,
             .ledger = pool.ledger,
@@ -387,6 +388,7 @@ pub const Step = struct {
             break :blk .{ .token = token, .view = lv, .tables = tables };
         };
 
+        pool.retainStepBinding();
         self.step_kv_lease = .{
             .pool = pool,
             .ledger = pool.ledger,
@@ -473,6 +475,7 @@ pub const Step = struct {
         if (!self.isEncoding()) return error.EncoderBeginFailed;
         const kl = &(self.step_kv_lease orelse return error.InvalidShape);
         if (kl.pool != lease.pool) return error.InvalidShape;
+        if (kl.pool.closed) return error.UnsupportedOperation;
         if (kl.token) |tok| {
             if (tok.id != lease.id) return error.InvalidShape;
         } else {
@@ -497,15 +500,19 @@ pub const Step = struct {
             } else kl.ledger.complete(tok, .cancelled);
             try res;
         }
+        const bound_pool = kl.pool;
         self.step_kv_lease.?.tables.deinit();
         self.step_kv_lease = null;
+        bound_pool.releaseStepBinding();
     }
 
     fn releaseCaptureKvTables(self: *Step) void {
         if (self.step_kv_lease) |*kl| {
             std.debug.assert(kl.token == null);
+            const bound_pool = kl.pool;
             kl.tables.deinit();
             self.step_kv_lease = null;
+            bound_pool.releaseStepBinding();
         }
     }
 

@@ -235,7 +235,7 @@ QS_KERNEL qs_llm_moe_route_topk_bf16(
                 probs[e] = pr;
                 mine[i] = (p.has_bias != 0u) ? (pr + bias[e]) : pr;
             } else {
-                mine[i] = -3.402823466e+38f;
+                mine[i] = QS_F32_LOWEST;
             }
         }
     } else {
@@ -259,7 +259,7 @@ QS_KERNEL qs_llm_moe_route_topk_bf16(
                 probs[e] = pr;
                 mine[i] = (p.has_bias != 0u) ? (pr + bias[e]) : pr;
             } else {
-                mine[i] = -3.402823466e+38f;
+                mine[i] = QS_F32_LOWEST;
             }
         }
     }
@@ -268,7 +268,7 @@ QS_KERNEL qs_llm_moe_route_topk_bf16(
     // Parallel simdgroup register Top-K (32 lanes in parallel, strict lowest-index tie break).
     qs_u16 used_mask = 0u;
     for (qs_u32 k = 0u; k < p.K; ++k) {
-        float best = -3.402823466e+38f;
+        float best = QS_F32_LOWEST;
         qs_u32 bslot = 0xffffffffu;
         bool have = false;
         for (qs_u32 i = 0u; i < epl; ++i) {
@@ -334,7 +334,7 @@ QS_KERNEL qs_llm_moe_route_topk_bf16_out_bf16(
             rk[e] = v;
             mine[i] = (p.has_bias != 0u) ? (v + bias[e]) : v;
         } else {
-            mine[i] = -3.402823466e+38f;
+            mine[i] = QS_F32_LOWEST;
         }
     }
     QS_SIMD_BARRIER_TG();
@@ -342,10 +342,10 @@ QS_KERNEL qs_llm_moe_route_topk_bf16_out_bf16(
     // Exact 4-wide virtual-thread softmax reduction tree matching MLX `softmax_single_row`.
     const qs_u32 vt_tot = (E + 3u) >> 2;
     const qs_u32 simds = (vt_tot + 31u) >> 5;
-    float lane_max = -3.402823466e+38f;
+    float lane_max = QS_F32_LOWEST;
     for (qs_u32 g = 0u; g < simds; ++g) {
         const qs_u32 vt = (g << 5) + lane;
-        float m = -3.402823466e+38f;
+        float m = QS_F32_LOWEST;
         for (qs_u32 j = 0u; j < 4u; ++j) {
             const qs_u32 e = (vt << 2) + j;
             if (e < E) m = qs_max_f32(m, rk[e]);
@@ -371,7 +371,7 @@ QS_KERNEL qs_llm_moe_route_topk_bf16_out_bf16(
     // Parallel simdgroup register Top-K selection (32 lanes, strict lowest-index tie break).
     qs_u16 used_mask = 0u;
     for (qs_u32 k = 0u; k < p.K; ++k) {
-        float best = -3.402823466e+38f;
+        float best = QS_F32_LOWEST;
         qs_u32 bslot = 0xffffffffu;
         bool have = false;
         for (qs_u32 i = 0u; i < epl; ++i) {

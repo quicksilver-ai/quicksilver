@@ -122,7 +122,7 @@ struct Wave2Hint4xlRecordLoader {
         const qs_u32 grp = col >> 4u;
         const qs_u32 byte_idx = col >> 1u;
         const qs_u32 shift = (col & 1u) << 2u;
-        QS_GLOBAL_CONST_PTR(qs_u8) rec = ctx.qs__op_records + (qs_u64)ctx.k_idx * 148ull;
+        QS_GLOBAL_CONST_PTR(qs_u8) rec = ctx.qs__op_records + (qs_u64)ctx.k_idx * (qs_u64)QS_BLOCK_BYTES_HINT4XL_REC;
         const qs_u32 sel = (qs_u32)rec[128u + grp];
         const qs_u32 code = ((qs_u32)rec[byte_idx] >> shift) & 0xFu;
         const float sc = qs_read_f32_le(rec + 144u);

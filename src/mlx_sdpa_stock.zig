@@ -1094,7 +1094,7 @@ fn vector1PassName(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
     };
 }
 
-fn vector2Pass1Name(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
+pub fn vector2Pass1Name(dt: types.DType, D: u32, V_D: u32) Error![:0]const u8 {
     if (D == 96 and V_D == 64) {
         return switch (dt) {
             .bfloat16 => "sdpa_vector_2pass_1_bfloat16_t_96_64",
@@ -1342,7 +1342,7 @@ fn splitSteelName(dt: types.DType, bq: u32, bk: u32, D: u32, wm: u32, wn: u32) E
     };
 }
 
-fn fullNaxName(dt: types.DType, D: u32, V_D: u32, bool_mask: bool) Error![:0]const u8 {
+pub fn fullNaxName(dt: types.DType, D: u32, V_D: u32, bool_mask: bool) Error![:0]const u8 {
     if (D == 96 and V_D == 64) {
         return switch (dt) {
             .bfloat16 => if (bool_mask) "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq64_bk32_bd96_bv64_wm4_wn1_maskbfloat16",
@@ -1381,7 +1381,7 @@ fn fullNaxName(dt: types.DType, D: u32, V_D: u32, bool_mask: bool) Error![:0]con
     };
 }
 
-fn fullSteelName(dt: types.DType, bk: u32, D: u32, V_D: u32, bool_mask: bool) Error![:0]const u8 {
+pub fn fullSteelName(dt: types.DType, bk: u32, D: u32, V_D: u32, bool_mask: bool) Error![:0]const u8 {
     if (D == 96 and V_D == 64) {
         return switch (dt) {
             .bfloat16 => if (bool_mask) "steel_attention_bfloat16_bq32_bk32_bd96_bv64_wm4_wn1_maskbool_" else "steel_attention_bfloat16_bq32_bk32_bd96_bv64_wm4_wn1_maskbfloat16",
@@ -1922,7 +1922,7 @@ pub const sdpa_stock_full_contract: op_contract.OpContract(
     .dims = fullDims,
 };
 
-fn buildVectorFc(
+pub fn buildVectorFc(
     has_mask: bool,
     bool_mask: bool,
     csl: bool,
@@ -1942,6 +1942,29 @@ fn buildVectorFc(
     }
     fc.putInt32(27, window_size) catch unreachable;
     return fc;
+}
+
+/// Representative decode shapes for background pre-warm SDPA 2-pass `blocks` (FC 26):
+/// single-token decode at 4K KV length (`vector2Pass1Name` on every Apple Silicon tier,
+/// including base/Pro/Phone/Paravirtual where 2-pass activates at `hkv < hq && n_keys >= 4096`).
+/// Both `gqa=4` (`blocks=64` on Max `'s'`) and `gqa=8` (`blocks=128` on Max `'s'`) are pre-warmed.
+pub const PREWARM_2PASS_GQA: u32 = 4;
+pub const PREWARM_2PASS_GQA_WIDE: u32 = 8;
+pub const PREWARM_2PASS_QL: u32 = 1;
+pub const PREWARM_2PASS_KL: u32 = 4096;
+
+/// Single-owner pre-warm function constants for `sdpa_vector_2pass_1_*` on Apple Silicon
+/// architecture tier `arch_char` (`'g'`, `'c'`, `'s'`, `'d'`, `'p'`, `'l'`) and GQA ratio `gqa`.
+pub fn prewarmVector2Pass1Fc(arch_char: u8, gqa: u32) device.FnConstants {
+    const blocks = stockSdpa2PassBlocks(
+        arch_char,
+        gqa,
+        PREWARM_2PASS_QL,
+        PREWARM_2PASS_KL,
+        -1,
+        false,
+    );
+    return buildVectorFc(false, false, false, false, @intCast(blocks), -1);
 }
 
 pub const ResolvedVector1PassPso = struct {
@@ -2349,6 +2372,26 @@ pub fn dispatchFull(
     return dispatchFullWithBacking(dev, cache, enc, q, k, v, mask_opt, mask_strides, sinks_opt, o, scale, is_causal, window_size, is_nax, bq, bk, wm, wn, 0, 0, caller);
 }
 
+pub fn buildFullFc(
+    align_q: bool,
+    align_k: bool,
+    has_mask: bool,
+    is_causal: bool,
+    has_sinks: bool,
+    save_lse: bool,
+    window_size: i32,
+) device.FnConstants {
+    var fc: device.FnConstants = .{};
+    fc.putBool(200, align_q) catch unreachable;
+    fc.putBool(201, align_k) catch unreachable;
+    fc.putBool(300, has_mask) catch unreachable;
+    fc.putBool(301, is_causal) catch unreachable;
+    fc.putBool(302, has_sinks) catch unreachable;
+    fc.putBool(303, save_lse) catch unreachable;
+    fc.putInt32(304, window_size) catch unreachable;
+    return fc;
+}
+
 pub fn dispatchFullWithBacking(
     dev: Device,
     cache: *PipelineCache,
@@ -2438,14 +2481,7 @@ pub fn dispatchFullWithBacking(
         .O_strides = .{ o.strides[0], o.strides[1], o.strides[2] },
     };
 
-    var fc: device.FnConstants = .{};
-    fc.putBool(200, ql_rem == 0) catch unreachable;
-    fc.putBool(201, eff_kl_rem == 0) catch unreachable;
-    fc.putBool(300, has_mask) catch unreachable;
-    fc.putBool(301, is_causal) catch unreachable;
-    fc.putBool(302, has_sinks) catch unreachable;
-    fc.putBool(303, false) catch unreachable; // save_lse
-    fc.putInt32(304, window_size) catch unreachable;
+    const fc = buildFullFc(ql_rem == 0, eff_kl_rem == 0, has_mask, is_causal, has_sinks, false, window_size);
 
     const unit_id = try steelUnitId(q.dtype, is_nax);
     const fn_name = if (is_nax)

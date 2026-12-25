@@ -624,3 +624,57 @@ test "quickcache (#1023): unrelated SSM entry in cache must never alter another 
     try std.testing.expectEqual(@as(u32, 0), mh_alone.matched_tokens);
     try std.testing.expectEqual(mh_alone.matched_tokens, mh_with_ssm.matched_tokens);
 }
+
+test "Ledger (#409 K11): single-pool binding checkBindPool and bindPool" {
+    const alloc = std.testing.allocator;
+    var led = try qc.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 4,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer led.deinit();
+
+    // checkBindPool is read-only: rejects queue 0, succeeds for queue 10 without mutating state.
+    try std.testing.expectError(qc.Error.InvalidArgument, led.checkBindPool(0));
+    try led.checkBindPool(10);
+    try std.testing.expect(!led.queue_bound);
+    try std.testing.expect(!led.pool_bound);
+
+    // bindPool rejects queue 0 or pool 0 without mutating state.
+    try std.testing.expectError(qc.Error.InvalidArgument, led.bindPool(0, 1));
+    try std.testing.expectError(qc.Error.InvalidArgument, led.bindPool(10, 0));
+    try std.testing.expect(!led.queue_bound);
+    try std.testing.expect(!led.pool_bound);
+
+    // First valid bindPool binds both queue and pool_id.
+    try led.bindPool(10, 101);
+    try std.testing.expect(led.queue_bound);
+    try std.testing.expectEqual(@as(u64, 10), led.bound_queue_id);
+    try std.testing.expect(led.pool_bound);
+    try std.testing.expectEqual(@as(u64, 101), led.bound_pool_id);
+
+    // Idempotent for exact same (queue, pool_id); rejects different queue or different pool_id.
+    try led.bindPool(10, 101);
+    try std.testing.expectError(qc.Error.WrongQueue, led.bindPool(20, 101));
+    try std.testing.expectError(qc.Error.WrongQueue, led.checkBindPool(20));
+    try std.testing.expectError(qc.Error.InvalidState, led.bindPool(10, 102));
+    try std.testing.expectError(qc.Error.InvalidState, led.checkBindPool(10));
+
+    // Closed ledger rejects bindPool and checkBindPool.
+    var led2 = try qc.Ledger.init(alloc, .{
+        .max_slots = 2,
+        .num_pages = 2,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    });
+    defer led2.deinit();
+    try led2.close();
+    try std.testing.expectError(qc.Error.InvalidState, led2.checkBindPool(10));
+    try std.testing.expectError(qc.Error.InvalidState, led2.bindPool(10, 201));
+
+    try led.close();
+}

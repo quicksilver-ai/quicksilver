@@ -19,7 +19,7 @@ struct NaxBf16ResidualAddStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
         const float res = qs_bf16_to_f32(ctx.qs__op_residual[ctx.col_idx]);
-        const qs_bf16 out = qs_f32_to_bf16_rne(v + res);
+        const qs_bf16 out = qs_bf16_from_f32_hw(v + res);
         ctx.qs__op_y_out[ctx.col_idx] = out;
         return out;
     }
@@ -52,7 +52,7 @@ struct NaxBf16ResidualAddStore {
             dT.load(tR);
             for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
                 if (cT.is_valid_element(i)) {
-                    dT[i] = bfloat(cT[i] + float(dT[i]));
+                    dT[i] = qs_f32_to_nbf16(cT[i] + float(dT[i]));
                 }
             }
             metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tC(
@@ -72,7 +72,7 @@ struct NaxBf16ResidualAddStore {
                 dT.load(tR);
                 for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
                     if (cT.is_valid_element(i)) {
-                        dT[i] = bfloat(cT[i] + float(dT[i]));
+                        dT[i] = qs_f32_to_nbf16(cT[i] + float(dT[i]));
                     }
                 }
                 metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tC(
@@ -89,7 +89,7 @@ struct NaxBf16ResidualAddStore {
                         const int row = (int)ids[1];
                         if (row < m_len && col < n_len) {
                             const size_t off = (size_t)(m0 + row) * (size_t)N + (size_t)(n0 + col);
-                            y_ptr[off] = bfloat(cT[i] + float(res_ptr[off]));
+                            y_ptr[off] = qs_f32_to_nbf16(cT[i] + float(res_ptr[off]));
                         }
                     }
                 }
@@ -107,7 +107,7 @@ struct NaxBf16BiasAddStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
         const float bv = qs_bf16_to_f32(ctx.qs__op_bias[ctx.col_idx]);
-        const qs_bf16 out = qs_f32_to_bf16_rne(v + bv);
+        const qs_bf16 out = qs_bf16_from_f32_hw(v + bv);
         ctx.qs__op_y_out[ctx.col_idx] = out;
         return out;
     }
@@ -136,7 +136,7 @@ struct NaxBf16BiasAddStore {
                 if (cT.is_valid_element(i)) {
                     const auto ids = cT.get_multidimensional_index(i);
                     const int col = (int)ids[0];
-                    dT[i] = bfloat(cT[i] + float(bias_ptr[n0 + col]));
+                    dT[i] = qs_f32_to_nbf16(cT[i] + float(bias_ptr[n0 + col]));
                 }
             }
             metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tC(
@@ -152,7 +152,7 @@ struct NaxBf16BiasAddStore {
                     if (cT.is_valid_element(i)) {
                         const auto ids = cT.get_multidimensional_index(i);
                         const int col = (int)ids[0];
-                        dT[i] = bfloat(cT[i] + float(bias_ptr[n0 + col]));
+                        dT[i] = qs_f32_to_nbf16(cT[i] + float(bias_ptr[n0 + col]));
                     }
                 }
                 metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tC(
@@ -169,7 +169,7 @@ struct NaxBf16BiasAddStore {
                         const int row = (int)ids[1];
                         if (row < m_len && col < n_len) {
                             y_ptr[(size_t)(m0 + row) * (size_t)N + (size_t)(n0 + col)] =
-                                bfloat(cT[i] + float(bias_ptr[n0 + col]));
+                                qs_f32_to_nbf16(cT[i] + float(bias_ptr[n0 + col]));
                         }
                     }
                 }
@@ -228,7 +228,7 @@ struct NaxBf16SiluStore {
                 for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
                     if (cT.is_valid_element(i)) {
                         const float acc = cT[i];
-                        dT[i] = bfloat(acc / (1.0f + qs_exp_f32(-acc)));
+                        dT[i] = qs_silu_mlx_bf16(qs_f32_to_nbf16(acc));
                     }
                 }
                 metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tC(

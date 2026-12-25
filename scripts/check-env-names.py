@@ -71,6 +71,7 @@ NON_TABLE_EXACT = {
     "QS_GPU_RUNNER_FIXTURE_BIN",
     "QS_REQUIRE_METAL_AOT",
     "QS_REQUIRE_NAX",
+    "QS_TEST_HIDE_NAX",
     # Recipe-declared QPK_SETTING_* keys tested in scripts/
     "QPK_SETTING_NAX",
     "QPK_SETTING_TILE",

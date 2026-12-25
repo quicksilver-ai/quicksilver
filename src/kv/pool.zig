@@ -103,7 +103,11 @@ pub const KvPool = struct {
     dtype: DType,
     k_layers: []Buffer,
     v_layers: []Buffer,
+    /// Number of live `llm.Step` instances holding a `StepKvLease` (live lease or capture binding)
+    /// pointing at this `KvPool` (`#409` K12; confined to `src/llm.zig` and `src/kv/pool.zig` by `KV-2`).
+    active_step_bindings: u32 = 0,
     closed: bool = false,
+    freed: bool = false,
 
     /// Total K+V device bytes per physical page across all layers (helper for `LedgerConfig.bytes_per_page`).
     pub fn bytesPerPage(cfg: KvPoolConfig, page_size: u32) Error!u64 {
@@ -143,9 +147,9 @@ pub const KvPool = struct {
             return Error.InvalidShape;
         }
 
-        // Bind the borrowed ledger to this Context's queue immediately (idempotent on same queue,
-        // fails closed with WrongQueue if bound to a different queue).
-        try ledger.bindQueue(ctx.queueId());
+        // Pre-check owner thread, open/non-faulted ledger, queue affinity, and single-pool
+        // ownership BEFORE allocating GPU buffers (`#409` K11), so failed init mutates nothing.
+        try ledger.checkBindPool(ctx.queueId());
 
         const slots_total = std.math.mul(u64, st.num_pages, st.page_size) catch return Error.InvalidShape;
         const per_slot_elems = std.math.mul(u64, cfg.num_kv_heads, cfg.head_dim) catch return Error.InvalidShape;
@@ -172,8 +176,13 @@ pub const KvPool = struct {
             v_init += 1;
         }
 
+        // Permanently bind the borrowed ledger to this single KvPool only after all buffers are
+        // allocated so OOM leaves the ledger cleanly unbound (`#409` K11).
+        const id = next_pool_id.fetchAdd(1, .monotonic);
+        try ledger.bindPool(ctx.queueId(), id);
+
         return .{
-            .id = next_pool_id.fetchAdd(1, .monotonic),
+            .id = id,
             .allocator = allocator,
             .ctx = ctx,
             .ledger = ledger,
@@ -183,25 +192,79 @@ pub const KvPool = struct {
             .dtype = cfg.dtype,
             .k_layers = k_layers,
             .v_layers = v_layers,
+            .active_step_bindings = 0,
             .closed = false,
+            .freed = false,
         };
     }
 
-    /// Checked close (`#225` P08): refuses while any lease is still active on the borrowed ledger.
-    /// Does not close or deinit the borrowed `Ledger` itself.
-    pub fn close(self: *KvPool) quickcache.Error!void {
-        try self.ledger.checkOwnerThread();
-        if (self.ledger.activeLeaseCount() > 0) return quickcache.Error.ActiveLease;
-        self.closed = true;
+    /// Step-only binding counter hooks (`#409` K12; confined by `zigcheck` `KV-2`).
+    pub fn retainStepBinding(self: *KvPool) void {
+        self.active_step_bindings += 1;
     }
 
-    /// Release per-layer device buffers. Does not deinit the borrowed `Ledger` or `Context`.
-    pub fn deinit(self: *KvPool) void {
+    /// Step-only binding counter hooks (`#409` K12; confined by `zigcheck` `KV-2`).
+    pub fn releaseStepBinding(self: *KvPool) void {
+        std.debug.assert(self.active_step_bindings > 0);
+        self.active_step_bindings -= 1;
+    }
+
+    /// Read-only count of live `llm.Step` instances currently bound to this pool.
+    pub fn activeStepBindings(self: *const KvPool) u32 {
+        return self.active_step_bindings;
+    }
+
+    fn freeLayerBuffers(self: *KvPool) void {
         self.closed = true;
+        if (self.freed) return;
+        self.freed = true;
         for (self.k_layers) |*b| b.deinit();
         for (self.v_layers) |*b| b.deinit();
         self.allocator.free(self.k_layers);
         self.allocator.free(self.v_layers);
+    }
+
+    /// Checked close (`#225` P08, `#409` K12): refuses while any `Step` still holds a live lease
+    /// or capture binding on this pool, or any lease is active on the borrowed ledger.
+    /// Does not close or deinit the borrowed `Ledger` itself.
+    pub fn close(self: *KvPool) quickcache.Error!void {
+        try self.ledger.checkOwnerThread();
+        if (self.active_step_bindings > 0 or self.ledger.activeLeaseCount() > 0) {
+            return quickcache.Error.ActiveLease;
+        }
+        self.closed = true;
+    }
+
+    /// Checked teardown (`#409` K12): refuses with `Error.ActiveLease` (leaving the pool open and
+    /// buffers intact) if any `Step` holds a live lease or capture binding, or any lease is active
+    /// on the borrowed ledger. Once idle, closes and frees per-layer device buffers. Idempotent.
+    pub fn deinitChecked(self: *KvPool) quickcache.Error!void {
+        if (self.freed) return;
+        try self.ledger.checkOwnerThread();
+        if (self.active_step_bindings > 0 or self.ledger.activeLeaseCount() > 0) {
+            return quickcache.Error.ActiveLease;
+        }
+        self.freeLayerBuffers();
+    }
+
+    /// Release per-layer device buffers. Does not deinit the borrowed `Ledger` or `Context`.
+    /// Panics in safety builds if called while any `Step` holds a live lease or capture binding
+    /// (`#409` K12; call `deinitChecked()` when explicit error handling is required).
+    /// Idempotent after `deinitChecked()`.
+    pub fn deinit(self: *KvPool) void {
+        if (self.freed) return;
+        if (self.active_step_bindings > 0 or self.ledger.activeLeaseCount() > 0) {
+            if (std.debug.runtime_safety) {
+                std.debug.panic(
+                    "kv.KvPool.deinit: called with active KV lease or step binding (bindings={}, leases={})",
+                    .{ self.active_step_bindings, self.ledger.activeLeaseCount() },
+                );
+            }
+            // ReleaseFast fail-closed: do not free k_layers/v_layers out from under a live Step.
+            self.closed = true;
+            return;
+        }
+        self.freeLayerBuffers();
     }
 
     pub fn numPages(self: *const KvPool) u32 {

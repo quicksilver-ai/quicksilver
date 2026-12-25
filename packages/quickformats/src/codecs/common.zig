@@ -55,6 +55,99 @@ pub inline fn f32ToBf16(x: f32) u16 {
     return @intCast((bits +% rounding_bias) >> 16);
 }
 
+/// Exact IEEE-754 RNE int32 -> bfloat16 (uint16 bit representation), single-rounded.
+/// Matches Metal `bfloat(int)` (`@air.convert.f.bf16.s.i32`) and `qs_i32_to_nbf16`.
+pub inline fn i32ToBf16Rne(v: i32) u16 {
+    if (v == 0) return 0;
+    const sign: u32 = if (v < 0) 0x8000 else 0;
+    const mag: u32 = if (v < 0) (0 -% @as(u32, @bitCast(v))) else @as(u32, @bitCast(v));
+    const msb: u5 = @intCast(31 - @clz(mag));
+    var exp: u32 = 127 + @as(u32, msb);
+    const mant: u32 = if (msb <= 7)
+        (mag << @intCast(7 - msb)) & 0x7F
+    else blk: {
+        const shift: u5 = msb - 7;
+        const q: u32 = mag >> shift;
+        const rem: u32 = mag & ((@as(u32, 1) << shift) - 1);
+        const half_way: u32 = @as(u32, 1) << (shift - 1);
+        var rounded: u32 = q + @as(u32, if (rem > half_way or (rem == half_way and (q & 1) != 0)) 1 else 0);
+        if (rounded == 0x100) {
+            rounded >>= 1;
+            exp += 1;
+        }
+        break :blk rounded & 0x7F;
+    };
+    return @intCast(sign | (exp << 7) | mant);
+}
+
+/// Exact bitwise IEEE-754 binary16 -> binary32 (preserves NaN sign and payload).
+/// CPU twin of `qs_f16_bits_to_f32_sw` / `qs_f16_to_f32` (#922 C04).
+pub inline fn f16BitsToF32Sw(bits: u16) u32 {
+    const sign: u32 = @as(u32, bits & 0x8000) << 16;
+    var exp: u32 = (bits >> 10) & 0x1F;
+    var mant: u32 = bits & 0x03FF;
+    if (exp == 0) {
+        if (mant == 0) return sign;
+        exp = 113;
+        while ((mant & 0x0400) == 0) {
+            mant <<= 1;
+            exp -= 1;
+        }
+        mant &= 0x03FF;
+        return sign | (exp << 23) | (mant << 13);
+    }
+    if (exp == 31) {
+        return sign | 0x7F80_0000 | (mant << 13);
+    }
+    return sign | ((exp + 112) << 23) | (mant << 13);
+}
+
+/// Hardware IEEE-754 binary16 -> binary32 (canonicalizes NaN to +qNaN `0x7FC0_0000`;
+/// bit-identical to `f16BitsToF32Sw` on all 63,488 finite/subnormal/Inf values).
+/// CPU twin of `qs_f16_bits_to_f32_hw` / `qs_fmt_f16_bits_to_f32` (#922 C04).
+pub inline fn f16BitsToF32Hw(bits: u16) u32 {
+    if ((bits & 0x7FFF) > 0x7C00) return 0x7FC0_0000;
+    return f16BitsToF32Sw(bits);
+}
+
+/// Symmetric INT8 RNE quantizer (`[-127, 127]`, `NaN -> 0`).
+/// CPU twin of `qs_round_rne_clamp_i8` (#922 C05 / RC5).
+pub fn roundRneClampI8(v: f32) i8 {
+    if (std.math.isNan(v)) return 0;
+    const r = rintEvenF32(v);
+    if (r > 127.0) return 127;
+    if (r < -127.0) return -127;
+    return @intFromFloat(r);
+}
+
+/// TurboNAX / MOE-11 symmetric INT8 RNE quantizer (`[-127, 127]`, `NaN -> -127`).
+/// CPU twin of `qs_round_rne_clamp_i8_turbonax` (#922 C05 / RC5).
+pub fn roundRneClampI8Turbonax(v: f32) i8 {
+    if (std.math.isNan(v)) return -127;
+    return roundRneClampI8(v);
+}
+
+/// Unsigned 2-bit RNE quantizer (`[0, 3]`, `NaN -> 0`).
+/// CPU twin of `qs_quant_rne_u2` (#922 C06).
+pub fn quantRneU2(v: f32) u32 {
+    if (std.math.isNan(v)) return 0;
+    const r = rintEvenF32(v);
+    if (r >= 3.0) return 3;
+    if (r <= 0.0) return 0;
+    return @intFromFloat(r);
+}
+
+/// Symmetric signed 4-bit RNE quantizer biased by +8 (`[-7, 7] + 8` -> `[1, 15]`, `NaN -> 8`).
+/// CPU twin of `qs_quant_rne_s4_bias8` (#922 C06).
+pub fn quantRneS4Bias8(v: f32) u32 {
+    if (std.math.isNan(v)) return 8;
+    const r = rintEvenF32(v);
+    if (r >= 7.0) return 15;
+    if (r <= -7.0) return 1;
+    const qi: i32 = @intFromFloat(r);
+    return @intCast(qi + 8);
+}
+
 /// Exact bfloat16 (uint16) -> float32.
 pub inline fn bf16ToF32(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
@@ -68,7 +161,7 @@ pub inline fn safeInvScale(scale: f32) f32 {
 }
 
 /// Exact IEEE-754 round-to-nearest-even for `f32` (matches `rintf`, `metal::rint`, `v_rndne_f32`, `qs_rint_rne`).
-pub inline fn rintEvenF32(x: f32) f32 {
+pub fn rintEvenF32(x: f32) f32 {
     if (!std.math.isFinite(x)) return x;
     const ax = @abs(x);
     if (ax >= 8388608.0) return x;
@@ -78,10 +171,10 @@ pub inline fn rintEvenF32(x: f32) f32 {
         fl
     else if (frac > 0.5)
         fl + 1.0
-    else blk: {
+    else if (frac == 0.5) blk: {
         const fl_int: u32 = @intFromFloat(fl);
         break :blk if ((fl_int & 1) == 0) fl else fl + 1.0;
-    };
+    } else x;
     return std.math.copysign(r, x);
 }
 

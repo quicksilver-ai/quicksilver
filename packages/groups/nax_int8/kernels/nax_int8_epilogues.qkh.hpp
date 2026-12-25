@@ -15,7 +15,7 @@ namespace qs_hooks {
 struct NaxStoreBf16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        const qs_bf16 out = qs_bf16_from_f32_hw(v);
         ctx.qs__op_y_out[ctx.col_idx] = out;
         return out;
     }
@@ -44,10 +44,10 @@ struct NaxStoreBf16 {
         auto dT = op.template get_destination_cooperative_tensor<A0, B0, bfloat>();
 #pragma clang loop unroll(full)
         for (short i = 0; i < (short)CAP; ++i) {
-            if (((hm >> i) & 1ul) != 0ul) dT[i] = bfloat(acc[i]);
+            if (((hm >> i) & 1ul) != 0ul) dT[i] = qs_f32_to_nbf16(acc[i]);
         }
         if (over) {
-            const bfloat qnan = bfloat(as_type<float>(0x7fc00000u));
+            const bfloat qnan = qs_f32_to_nbf16(as_type<float>(0x7fc00000u));
             for (ushort i = 0, cap = ushort(dT.get_capacity()); i < cap; ++i) {
                 if (dT.is_valid_element(i)) dT[i] = qnan;
             }
@@ -87,7 +87,7 @@ struct NaxStoreBf16 {
         int m0,
         int n0
     ) {
-        const bfloat qnan = bfloat(as_type<float>(0x7fc00000u));
+        const bfloat qnan = qs_f32_to_nbf16(as_type<float>(0x7fc00000u));
         device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
         if (over) {
             for (ushort i = 0, cap = ushort(ct_c.get_capacity()); i < cap; ++i) {
@@ -107,7 +107,7 @@ struct NaxStoreBf16 {
                 const int m = m0 + (int)ids[1];
                 const int n = n0 + (int)ids[0];
                 if (m < M && n < N) {
-                    y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(acc[i]);
+                    y_out[(size_t)m * (size_t)N + (size_t)n] = qs_f32_to_nbf16(acc[i]);
                 }
             }
         } else {
@@ -118,7 +118,7 @@ struct NaxStoreBf16 {
                     const int m = m0 + (int)ids[1];
                     const int n = n0 + (int)ids[0];
                     if (m < M && n < N) {
-                        y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(acc[i]);
+                        y_out[(size_t)m * (size_t)N + (size_t)n] = qs_f32_to_nbf16(acc[i]);
                     }
                 }
             }
@@ -134,7 +134,7 @@ struct NaxStoreBf16 {
         float val
     ) {
         device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
-        y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(val);
+        y_out[(size_t)m * (size_t)N + (size_t)n] = qs_f32_to_nbf16(val);
     }
 #endif
 };
@@ -143,7 +143,7 @@ struct NaxStoreBf16 {
 struct NaxRowScaleStoreBf16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_f32_to_bf16_rne(v * ctx.qs__op_w_s[ctx.col_idx]);
+        const qs_bf16 out = qs_bf16_from_f32_hw(v * ctx.qs__op_w_s[ctx.col_idx]);
         ctx.qs__op_y_out[ctx.col_idx] = out;
         return out;
     }
@@ -174,11 +174,11 @@ struct NaxRowScaleStoreBf16 {
         for (short i = 0; i < (short)CAP; ++i) {
             if (((hm >> i) & 1ul) != 0ul) {
                 const int n_safe = metal::min(n0 + (int)(rn_pack[i] & 0xffu), N - 1);
-                dT[i] = bfloat(acc[i] * b.qs__op_w_s[n_safe]);
+                dT[i] = qs_f32_to_nbf16(acc[i] * b.qs__op_w_s[n_safe]);
             }
         }
         if (over) {
-            const bfloat qnan = bfloat(as_type<float>(0x7fc00000u));
+            const bfloat qnan = qs_f32_to_nbf16(as_type<float>(0x7fc00000u));
             for (ushort i = 0, cap = ushort(dT.get_capacity()); i < cap; ++i) {
                 if (dT.is_valid_element(i)) dT[i] = qnan;
             }
@@ -382,8 +382,8 @@ struct NaxSwigluFwhtQuantStore {
                 char4 q0, q1;
 #pragma clang loop unroll(full)
                 for (int r = 0; r < 4; ++r) {
-                    q0[r] = qs_fwht::quant_i8_elem(v[r] * q.inv);
-                    q1[r] = qs_fwht::quant_i8_elem(v[4 + r] * q.inv);
+                    q0[r] = qs_round_rne_clamp_i8_turbonax(v[r] * q.inv);
+                    q1[r] = qs_round_rne_clamp_i8_turbonax(v[4 + r] * q.inv);
                 }
                 const int out_row = m0 + row;
                 *reinterpret_cast<device uint2*>(b.qs__op_act_q + (size_t)out_row * (size_t)INTER + (size_t)k0) =
@@ -401,7 +401,7 @@ struct NaxSwigluFwhtQuantStore {
 struct NaxResidualAddStoreBf16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_f32_to_bf16_rne(v + qs_bf16_to_f32(ctx.qs__op_residual[ctx.col_idx]));
+        const qs_bf16 out = qs_bf16_from_f32_hw(v + qs_bf16_to_f32(ctx.qs__op_residual[ctx.col_idx]));
         ctx.qs__op_y_out[ctx.col_idx] = out;
         return out;
     }
@@ -435,11 +435,11 @@ struct NaxResidualAddStoreBf16 {
                 const int m = m0 + (int)(rn_pack[i] >> 8);
                 const int n = n0 + (int)(rn_pack[i] & 0xffu);
                 const float r_val = (m < M && n < N) ? float(res_ptr[(size_t)m * (size_t)N + (size_t)n]) : 0.0f;
-                dT[i] = bfloat(acc[i] + r_val);
+                dT[i] = qs_f32_to_nbf16(acc[i] + r_val);
             }
         }
         if (over) {
-            const bfloat qnan = bfloat(as_type<float>(0x7fc00000u));
+            const bfloat qnan = qs_f32_to_nbf16(as_type<float>(0x7fc00000u));
             for (ushort i = 0, cap = ushort(dT.get_capacity()); i < cap; ++i) {
                 if (dT.is_valid_element(i)) dT[i] = qnan;
             }
@@ -478,7 +478,7 @@ struct NaxResidualAddStoreBf16 {
         int m0,
         int n0
     ) {
-        const bfloat qnan = bfloat(as_type<float>(0x7fc00000u));
+        const bfloat qnan = qs_f32_to_nbf16(as_type<float>(0x7fc00000u));
         const device bfloat* res_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_residual);
         device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
         if (over) {
@@ -500,7 +500,7 @@ struct NaxResidualAddStoreBf16 {
                 const int n = n0 + (int)ids[0];
                 if (m < M && n < N) {
                     const size_t off = (size_t)m * (size_t)N + (size_t)n;
-                    y_out[off] = bfloat(acc[i] + float(res_ptr[off]));
+                    y_out[off] = qs_f32_to_nbf16(acc[i] + float(res_ptr[off]));
                 }
             }
         } else {
@@ -512,7 +512,7 @@ struct NaxResidualAddStoreBf16 {
                     const int n = n0 + (int)ids[0];
                     if (m < M && n < N) {
                         const size_t off = (size_t)m * (size_t)N + (size_t)n;
-                        y_out[off] = bfloat(acc[i] + float(res_ptr[off]));
+                        y_out[off] = qs_f32_to_nbf16(acc[i] + float(res_ptr[off]));
                     }
                 }
             }
@@ -530,7 +530,7 @@ struct NaxResidualAddStoreBf16 {
         const device bfloat* res_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_residual);
         device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
         const size_t off = (size_t)m * (size_t)N + (size_t)n;
-        y_out[off] = bfloat(val + float(res_ptr[off]));
+        y_out[off] = qs_f32_to_nbf16(val + float(res_ptr[off]));
     }
 #endif
 };
@@ -539,7 +539,7 @@ struct NaxResidualAddStoreBf16 {
 struct NaxBiasAddStoreBf16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_f32_to_bf16_rne(v + qs_bf16_to_f32(ctx.qs__op_bias[ctx.col_idx]));
+        const qs_bf16 out = qs_bf16_from_f32_hw(v + qs_bf16_to_f32(ctx.qs__op_bias[ctx.col_idx]));
         ctx.qs__op_y_out[ctx.col_idx] = out;
         return out;
     }
@@ -571,11 +571,11 @@ struct NaxBiasAddStoreBf16 {
         for (short i = 0; i < (short)CAP; ++i) {
             if (((hm >> i) & 1ul) != 0ul) {
                 const int n_safe = metal::min(n0 + (int)(rn_pack[i] & 0xffu), N - 1);
-                dT[i] = bfloat(acc[i] + float(bias_ptr[n_safe]));
+                dT[i] = qs_f32_to_nbf16(acc[i] + float(bias_ptr[n_safe]));
             }
         }
         if (over) {
-            const bfloat qnan = bfloat(as_type<float>(0x7fc00000u));
+            const bfloat qnan = qs_f32_to_nbf16(as_type<float>(0x7fc00000u));
             for (ushort i = 0, cap = ushort(dT.get_capacity()); i < cap; ++i) {
                 if (dT.is_valid_element(i)) dT[i] = qnan;
             }
@@ -614,7 +614,7 @@ struct NaxBiasAddStoreBf16 {
         int m0,
         int n0
     ) {
-        const bfloat qnan = bfloat(as_type<float>(0x7fc00000u));
+        const bfloat qnan = qs_f32_to_nbf16(as_type<float>(0x7fc00000u));
         const device bfloat* bias_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_bias);
         device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
         if (over) {
@@ -635,7 +635,7 @@ struct NaxBiasAddStoreBf16 {
                 const int m = m0 + (int)ids[1];
                 const int n = n0 + (int)ids[0];
                 if (m < M && n < N) {
-                    y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(acc[i] + float(bias_ptr[n]));
+                    y_out[(size_t)m * (size_t)N + (size_t)n] = qs_f32_to_nbf16(acc[i] + float(bias_ptr[n]));
                 }
             }
         } else {
@@ -646,7 +646,7 @@ struct NaxBiasAddStoreBf16 {
                     const int m = m0 + (int)ids[1];
                     const int n = n0 + (int)ids[0];
                     if (m < M && n < N) {
-                        y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(acc[i] + float(bias_ptr[n]));
+                        y_out[(size_t)m * (size_t)N + (size_t)n] = qs_f32_to_nbf16(acc[i] + float(bias_ptr[n]));
                     }
                 }
             }
@@ -663,7 +663,7 @@ struct NaxBiasAddStoreBf16 {
     ) {
         const device bfloat* bias_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_bias);
         device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
-        y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(val + float(bias_ptr[n]));
+        y_out[(size_t)m * (size_t)N + (size_t)n] = qs_f32_to_nbf16(val + float(bias_ptr[n]));
     }
 #endif
 };

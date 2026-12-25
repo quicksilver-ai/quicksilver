@@ -21,7 +21,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
     const path = mode == .path;
     if ((tree and target_name != null) or (!tree and target_name == null)) return error.InvalidArgs;
     if (!path and from_parent != null) return error.InvalidArgs;
-    var gen = try fetcher.openGeneration(a, io);
+    var gen = try fetcher.openGenerationRead(a, io);
     defer gen.deinit();
     const cmd: lock_reader.Command = switch (mode) {
         .tree => .tree,

@@ -46,12 +46,13 @@ class CiPathRouterTests(unittest.TestCase):
             check=False,
         )
 
-    def _decide(self, paths: list[str], *, event: str = "pull_request", repo: pathlib.Path = REPO_ROOT) -> dict:
+    def _decide(self, paths: list[str], *extra: str, event: str = "pull_request", repo: pathlib.Path = REPO_ROOT) -> dict:
         res = self._run(
             "--repo", str(repo),
             "--event", event,
             "--changed-files-stdin",
             "--json",
+            *extra,
             stdin_text="\n".join(paths) + ("\n" if paths else ""),
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
@@ -245,32 +246,6 @@ class CiPathRouterTests(unittest.TestCase):
                 )
             return script
 
-        macos_script = assert_aggregator_wiring(
-            "build-and-test-macos",
-            {
-                "route": "RES_ROUTE",
-                "seed-mlx-wheel": "RES_SEED",
-                "macos-ci": "RES_MACOS_CI",
-                "air-equiv": "RES_AIR_EQUIV",
-                "quicktok": "RES_QUICKTOK",
-            },
-        )
-        macos_body = extract_job_block("build-and-test-macos")
-        self.assertRegex(
-            macos_body,
-            r"(?m)^\s+needs:\s*\[[^\]]*\bpr-fast-gate\b[^\]]*\]",
-            "build-and-test-macos needs: missing pr-fast-gate",
-        )
-        self.assertRegex(
-            macos_body,
-            r"(?m)^\s+RES_FAST_GATE:\s*\$\{\{\s*needs\.pr-fast-gate\.result\s*\}\}\s*$",
-            "build-and-test-macos env missing RES_FAST_GATE: ${{ needs.pr-fast-gate.result }}",
-        )
-        self.assertRegex(
-            macos_body,
-            r"(?m)^\s+RUN_E_CHECKS:\s*\$\{\{\s*needs\.pr-fast-gate\.outputs\.run_e_checks\s*\}\}\s*$",
-            "build-and-test-macos env missing RUN_E_CHECKS: ${{ needs.pr-fast-gate.outputs.run_e_checks }}",
-        )
         linux_script = assert_aggregator_wiring(
             "fsopen-linux",
             {
@@ -280,8 +255,16 @@ class CiPathRouterTests(unittest.TestCase):
                 "fsopen-core-linux": "RES_FSOPEN",
                 "quickpack-linux": "RES_QPK",
                 "quickpack-projects-linux": "RES_QPK_PROJECTS",
+                "quicktok": "RES_QUICKTOK",
+                "pr-fast-gate": "RES_FAST_GATE",
             },
         )
+        linux_body = extract_job_block("fsopen-linux")
+        self.assertRegex(linux_body, r"(?m)^\s+RUN_E_CHECKS:\s*\$\{\{\s*needs\.pr-fast-gate\.outputs\.run_e_checks\s*\}\}\s*$")
+        # GitHub counts a skipped required check as passed, so the job must always run.
+        self.assertRegex(linux_body, r"(?m)^    if: \$\{\{ always\(\) \}\}$")
+        self.assertNotIn("continue-on-error", linux_body)
+        self.assertNotIn("build-and-test-macos", ci_text, "our own Mac test run reports quicksilver/mac-tests instead")
 
         def run_agg(script: str, env_vars: dict[str, str]) -> int:
             return subprocess.run(
@@ -292,162 +275,12 @@ class CiPathRouterTests(unittest.TestCase):
                 check=False,
             ).returncode
 
-        base_mac = {
-            "EVENT_NAME": "pull_request",
-            "REF": "refs/pull/7/merge",
-            "RES_PLAN": "success",
-            "RUN_BUILDS": "true",
-            "RUN_MACOS": "false",
-            "BATCH_TREE_VERIFIED": "false",
-            "PARITY_SCOPE": "scoped",
-            "GPU_TEST_SCOPE": "scoped",
-            "RES_ROUTE": "skipped",
-            "RES_SEED": "skipped",
-            "RES_MACOS_CI": "skipped",
-            "RES_AIR_EQUIV": "skipped",
-            "RES_QUICKTOK": "skipped",
-            "RES_FAST_GATE": "success",
-            "RUN_E_CHECKS": "true",
-        }
-        pr_skip_pkg_mac = {
-            **base_mac,
-            "RUN_E_CHECKS": "false",
-        }
-        docs_mac = {
-            **pr_skip_pkg_mac,
-            "RUN_BUILDS": "false",
-            "RES_ROUTE": "skipped",
-            "RES_SEED": "skipped",
-            "RES_MACOS_CI": "skipped",
-            "RES_AIR_EQUIV": "skipped",
-            "RES_QUICKTOK": "skipped",
-        }
-        push_mac = {
-            **base_mac,
-            "EVENT_NAME": "push",
-            "REF": "refs/heads/main",
-            "RUN_MACOS": "true",
-            "PARITY_SCOPE": "full",
-            "GPU_TEST_SCOPE": "full",
-            "RES_ROUTE": "success",
-            "RES_SEED": "success",
-            "RES_MACOS_CI": "success",
-            "RES_AIR_EQUIV": "success",
-            "RES_QUICKTOK": "success",
-            "RES_FAST_GATE": "skipped",
-            "RUN_E_CHECKS": "",
-        }
-        push_batch_verified_mac = {
-            **push_mac,
-            "RUN_BUILDS": "false",
-            "RUN_MACOS": "false",
-            "BATCH_TREE_VERIFIED": "true",
-            "RES_ROUTE": "skipped",
-            "RES_SEED": "skipped",
-            "RES_MACOS_CI": "skipped",
-            "RES_AIR_EQUIV": "skipped",
-            "RES_QUICKTOK": "skipped",
-        }
-        pr_batch_verified_mac = {
-            **base_mac,
-            "RUN_BUILDS": "false",
-            "BATCH_TREE_VERIFIED": "true",
-            "PARITY_SCOPE": "full",
-            "GPU_TEST_SCOPE": "full",
-            "RES_ROUTE": "skipped",
-            "RES_SEED": "skipped",
-            "RES_MACOS_CI": "skipped",
-            "RES_AIR_EQUIV": "skipped",
-            "RES_QUICKTOK": "skipped",
-        }
-        merge_group_mac = {**push_mac, "EVENT_NAME": "merge_group"}
-
-        # Happy paths: PR with package-graph run, PR with package-graph skip, docs-only PR,
-        # push, batch-verified push, merge_group.
-        self.assertEqual(run_agg(macos_script, base_mac), 0)
-        self.assertEqual(run_agg(macos_script, pr_skip_pkg_mac), 0)
-        self.assertEqual(run_agg(macos_script, docs_mac), 0)
-        # A pull request never reuses a tree by itself: only the batch verdict step can make its rerun green.
-        self.assertNotEqual(run_agg(macos_script, pr_batch_verified_mac), 0)
-        self.assertEqual(run_agg(macos_script, push_mac), 0)
-        self.assertEqual(run_agg(macos_script, push_batch_verified_mac), 0)
-        self.assertEqual(run_agg(macos_script, merge_group_mac), 0)
-        self.assertEqual(run_agg(macos_script, {**push_batch_verified_mac, "EVENT_NAME": "schedule"}), 0)
-
-        # GitHub counts a skipped required check as passed, so the job must always run (test_25 covers its name).
-        self.assertRegex(macos_body, r"(?m)^    if: \$\{\{ always\(\) \}\}$")
-        # On a rerun of a pull request (docs-only apart) the batch verdict must run first and can fail the job.
-        cond = "github.event_name == 'pull_request' && github.run_attempt > 1 && needs.ci-plan.outputs.docs_only != 'true'"
-        self.assertEqual(macos_body.count("        if: ${{ " + cond + " }}\n"), 2)
-        self.assertIn("--pr-batch-verdict", macos_body)
-        # The verdict code comes from main, not from the pull request.
-        self.assertIn("          ref: main\n", macos_body)
-        self.assertNotIn("pull_request.head.sha }}\n          fetch-depth", macos_body)
-        self.assertNotIn("continue-on-error", macos_body)
-        self.assertLess(macos_body.index("--pr-batch-verdict"), macos_body.index("Require every planned macOS"))
-        # A pull request must not run a Mac job, and every other event must not drop it.
-        self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_MACOS": "true"}), 0)
-        for bad in ("false", "", "maybe"):
-            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RUN_MACOS": bad}), 0)
-            self.assertNotEqual(
-                run_agg(
-                    macos_script,
-                    {**push_mac, "RUN_MACOS": bad, "RES_ROUTE": "skipped", "RES_SEED": "skipped", "RES_MACOS_CI": "skipped",
-                     "RES_AIR_EQUIV": "skipped", "RES_QUICKTOK": "skipped"},
-                ),
-                0,
-            )
-
-        # A batch push must run everything itself.
-        self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "REF": "refs/heads/ci-batch/x"}), 0)
-        # Non-PR events must fail closed if parity_scope or gpu_test_scope is not `full`,
-        # or if batch_tree_verified is true on non-push/non-PR, or if batch_tree_verified=true with run_builds=true,
-        # or if run_builds=false without batch_tree_verified=true.
-        self.assertNotEqual(run_agg(macos_script, {**push_mac, "PARITY_SCOPE": "scoped"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**push_mac, "GPU_TEST_SCOPE": "scoped"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**merge_group_mac, "PARITY_SCOPE": "scoped"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**base_mac, "PARITY_SCOPE": ""}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**base_mac, "GPU_TEST_SCOPE": "bogus"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "EVENT_NAME": "merge_group", "REF": "refs/heads/gh-readonly-queue/main/x"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "BATCH_TREE_VERIFIED": "false"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**base_mac, "BATCH_TREE_VERIFIED": "true"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**pr_batch_verified_mac, "RES_FAST_GATE": "skipped"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**pr_batch_verified_mac, "RES_MACOS_CI": "failure"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**base_mac, "BATCH_TREE_VERIFIED": ""}), 0)
-
-        # ci-plan / macOS build parts fail-closed checks.
-        self.assertNotEqual(run_agg(macos_script, {**docs_mac, "EVENT_NAME": "push"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_PLAN": "failure"}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_BUILDS": ""}), 0)
-        for bad in ("failure", "cancelled", "success", ""):
-            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_ROUTE": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_SEED": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_MACOS_CI": bad}), 0)
-        for bad in ("failure", "cancelled", "skipped", ""):
-            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_ROUTE": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_SEED": bad}), 0)
-            for part in ("RES_MACOS_CI", "RES_AIR_EQUIV", "RES_QUICKTOK"):
-                self.assertNotEqual(run_agg(macos_script, {**push_mac, part: bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**merge_group_mac, "RES_MACOS_CI": bad}), 0)
-        for bad in ("failure", "cancelled", "success", ""):
-            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_ROUTE": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_MACOS_CI": bad}), 0)
-
-        # pr-fast-gate fail-closed checks (PR must succeed; non-PR must be skipped).
-        for bad in ("failure", "cancelled", "skipped", ""):
-            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_FAST_GATE": bad}), 0)
-            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_FAST_GATE": bad}), 0)
-        for bad in ("", "maybe"):
-            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_E_CHECKS": bad}), 0)
-        for bad in ("failure", "cancelled", "success", ""):
-            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_FAST_GATE": bad}), 0)
-
         base_lin = {
             "EVENT_NAME": "pull_request",
             "REF": "refs/pull/7/merge",
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
-            "BATCH_TREE_VERIFIED": "false",
+            "ALREADY_TESTED": "false",
             "RUN_LINUX_QPK": "true",
             "RUN_LINUX_FSOPEN": "true",
             "RUN_LINUX_TSAN": "true",
@@ -457,6 +290,9 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_FSOPEN": "success",
             "RES_QPK": "success",
             "RES_QPK_PROJECTS": "success",
+            "RES_QUICKTOK": "skipped",
+            "RES_FAST_GATE": "success",
+            "RUN_E_CHECKS": "true",
         }
         scoped_lin = {
             **base_lin,
@@ -474,30 +310,50 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_STATIC": "skipped",
             "RES_PORTABLE": "skipped",
         }
-        pr_batch_verified_lin = {
-            **docs_lin,
-            "BATCH_TREE_VERIFIED": "true",
-        }
-        push_batch_verified_lin = {
-            **docs_lin,
+        push_lin = {
+            **base_lin,
             "EVENT_NAME": "push",
             "REF": "refs/heads/main",
-            "BATCH_TREE_VERIFIED": "true",
+            "RES_QUICKTOK": "success",
+            "RES_FAST_GATE": "skipped",
+            "RUN_E_CHECKS": "",
+        }
+        # A scheduled run on a commit that an earlier scheduled run passed.
+        unchanged_lin = {
+            **docs_lin,
+            "EVENT_NAME": "schedule",
+            "REF": "refs/heads/main",
+            "ALREADY_TESTED": "true",
+            "RES_FAST_GATE": "skipped",
+            "RUN_E_CHECKS": "",
         }
         self.assertEqual(run_agg(linux_script, base_lin), 0)
         self.assertEqual(run_agg(linux_script, scoped_lin), 0)
         self.assertEqual(run_agg(linux_script, docs_lin), 0)
-        self.assertNotEqual(run_agg(linux_script, pr_batch_verified_lin), 0)
-        self.assertEqual(run_agg(linux_script, push_batch_verified_lin), 0)
-        self.assertNotEqual(run_agg(linux_script, {**push_batch_verified_lin, "REF": "refs/heads/ci-batch/x"}), 0)
-        self.assertNotEqual(run_agg(linux_script, {**base_lin, "BATCH_TREE_VERIFIED": "true"}), 0)
+        self.assertEqual(run_agg(linux_script, push_lin), 0)
+        self.assertEqual(run_agg(linux_script, {**push_lin, "EVENT_NAME": "merge_group", "REF": "refs/heads/gh-readonly-queue/main/x"}), 0)
+        self.assertEqual(run_agg(linux_script, unchanged_lin), 0)
+        # Only a scheduled run on main may skip its builds.
+        for other in ({"EVENT_NAME": "push"}, {"REF": "refs/heads/x"}, {"EVENT_NAME": "pull_request", "RES_FAST_GATE": "success", "RUN_E_CHECKS": "true"},
+                      {"EVENT_NAME": "merge_group"}, {"RUN_BUILDS": "true"}, {"ALREADY_TESTED": "false"}, {"ALREADY_TESTED": ""}):
+            self.assertNotEqual(run_agg(linux_script, {**unchanged_lin, **other}), 0, other)
+        self.assertNotEqual(run_agg(linux_script, {**base_lin, "ALREADY_TESTED": "true"}), 0)
+        # The fast gate must pass on a pull request and run nowhere else; quicktok runs everywhere but on a pull request.
+        for bad in ("failure", "cancelled", "skipped", ""):
+            self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_FAST_GATE": bad}), 0)
+            self.assertNotEqual(run_agg(linux_script, {**docs_lin, "RES_FAST_GATE": bad}), 0)
+            self.assertNotEqual(run_agg(linux_script, {**push_lin, "RES_QUICKTOK": bad}), 0)
+        for bad in ("failure", "cancelled", "success", ""):
+            self.assertNotEqual(run_agg(linux_script, {**push_lin, "RES_FAST_GATE": bad}), 0)
+            self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_QUICKTOK": bad}), 0)
+        for bad in ("", "maybe"):
+            self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_E_CHECKS": bad}), 0)
         # Non-PR events with run_builds=true must fail closed if any RUN_LINUX_* flag is false.
-        self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "EVENT_NAME": "push"}), 0)
-        self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "EVENT_NAME": "merge_group"}), 0)
+        self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "EVENT_NAME": "push", "RES_QUICKTOK": "success", "RES_FAST_GATE": "skipped"}), 0)
+        self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "EVENT_NAME": "merge_group", "RES_QUICKTOK": "success", "RES_FAST_GATE": "skipped"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_LINUX_QPK": ""}), 0)
         self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "RES_QPK": "failure"}), 0)
-        self.assertNotEqual(run_agg(linux_script, {**docs_lin, "EVENT_NAME": "push"}), 0)
-        self.assertNotEqual(run_agg(linux_script, {**push_batch_verified_lin, "EVENT_NAME": "merge_group", "REF": "refs/heads/gh-readonly-queue/main/x"}), 0)
+        self.assertNotEqual(run_agg(linux_script, {**docs_lin, "EVENT_NAME": "push", "RES_FAST_GATE": "skipped"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "RES_PLAN": "cancelled"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_BUILDS": ""}), 0)
         for bad in ("failure", "cancelled", "skipped", ""):
@@ -537,7 +393,7 @@ class CiPathRouterTests(unittest.TestCase):
                 assert m_needs is not None
                 needs = {tok.strip() for tok in m_needs.group(1).split(",")}
                 self.assertIn("ci-plan", needs, f"{job_id} must depend on ci-plan")
-                flag = "run_macos" if job_id in ("route", "seed-mlx-wheel", "macos-ci", "air-equiv", "quicktok") else "run_builds"
+                flag = "run_macos" if job_id in ("route", "seed-mlx-wheel", "macos-ci", "air-equiv") else "run_builds"
                 self.assertRegex(
                     body,
                     rf"(?m)^\s+if:.*needs\.ci-plan\.outputs\.{flag}\s*==\s*'true'",
@@ -815,7 +671,7 @@ class CiPathRouterTests(unittest.TestCase):
     def test_15_ci_yml_and_nax_trigger_wire_scopes_and_batch_branch(self) -> None:
         ci_text = CI_YML.read_text(encoding="utf-8")
         self.assertIn("'ci-batch/**'", ci_text)
-        for out_key in ("batch_tree_verified", "parity_scope", "parity_exports", "parity_rows", "gpu_test_scope", "gpu_test_filters"):
+        for out_key in ("already_tested", "parity_scope", "parity_exports", "parity_rows", "gpu_test_scope", "gpu_test_filters"):
             self.assertIn(f"steps.plan.outputs.{out_key}", ci_text)
             self.assertIn(f"needs.ci-plan.outputs.{out_key}", ci_text)
         nax_text = (REPO_ROOT / ".github" / "workflows" / "gpu-nax-trigger.yml").read_text(encoding="utf-8")
@@ -823,58 +679,20 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("quicksilver/gpu-nax-batch", nax_text)
         self.assertIn("--check-batch-tree", nax_text)
 
-    def test_16_match_verified_batch_run_identical_tree_and_fail_closed(self) -> None:
+    def test_16_only_a_scheduled_run_can_skip_its_builds(self) -> None:
         import importlib.util
         spec = importlib.util.spec_from_file_location("ci_path_router", ROUTER)
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
-        tree = "a" * 40
-        other_tree = "b" * 40
-        bsha = "c" * 40
-        good_runs = {
-            "workflow_runs": [{
-                "id": 999,
-                "event": "push",
-                "conclusion": "success",
-                "head_branch": "ci-batch/20261223T140000Z-1-1",
-                "head_sha": bsha,
-                "head_commit": {"tree_id": tree},
-            }]
-        }
-        good_jobs = lambda _rid: {"total_count": 3, "jobs": [
-            {"name": "macOS batch result", "conclusion": "success"},
-            {"name": "fsopen Linux tests", "conclusion": "success"},
-            {"name": mod.MACOS_CI_JOB_NAME, "conclusion": "success", "steps": [{"conclusion": "success"}]},
-        ]}
-        good_statuses = lambda _sha: [{"context": "quicksilver/gpu-nax-batch", "state": "success"}]
-
-        ok, why = mod.match_verified_batch_run(tree, good_runs, good_jobs, good_statuses)
-        self.assertTrue(ok, why)
-        self.assertIn("ci-batch/", why)
-
-        # Fail closed on tree mismatch, non-batch branch, missing job, failed NAX status, or missing API data.
-        self.assertFalse(mod.match_verified_batch_run(other_tree, good_runs, good_jobs, good_statuses)[0])
-        non_batch = {"workflow_runs": [{**good_runs["workflow_runs"][0], "head_branch": "main"}]}
-        self.assertFalse(mod.match_verified_batch_run(tree, non_batch, good_jobs, good_statuses)[0])
-        bad_jobs = lambda _rid: {"total_count": 2, "jobs": good_jobs(0)["jobs"][1:]}
-        self.assertFalse(mod.match_verified_batch_run(tree, good_runs, bad_jobs, good_statuses)[0])
-        bad_nax = lambda _sha: [{"context": "quicksilver/gpu-nax-batch", "state": "pending"}]
-        self.assertFalse(mod.match_verified_batch_run(tree, good_runs, good_jobs, bad_nax)[0])
-        self.assertFalse(mod.match_verified_batch_run(tree, None, good_jobs, good_statuses)[0])
-
-        # decide() sets run_builds=false ONLY on push with batch_tree_verified=True.
-        p_ok = mod.decide(REPO_ROOT, "push", [], ["HEAD"], batch_tree_verified=True, batch_reason="ok")
-        self.assertFalse(p_ok["run_builds"])
-        self.assertTrue(p_ok["batch_tree_verified"])
-        self.assertEqual(p_ok["outputs"]["batch_tree_verified"], "true")
-        self.assertEqual(p_ok["outputs"]["run_builds"], "false")
-
-        # Never skips on merge_group even if batch_tree_verified=True.
-        mg = mod.decide(REPO_ROOT, "merge_group", [], ["HEAD"], batch_tree_verified=True, batch_reason="ok")
-        self.assertTrue(mg["run_builds"])
-        self.assertFalse(mg["batch_tree_verified"])
+        skipped = mod.decide(REPO_ROOT, "schedule", [], ["HEAD"], already_tested=True, already_tested_reason="ok")
+        self.assertFalse(skipped["run_builds"])
+        self.assertTrue(skipped["already_tested"])
+        for event, files in (("push", []), ("merge_group", []), ("pull_request", ["src/ops.zig"])):
+            p = mod.decide(REPO_ROOT, event, files, ["HEAD"], already_tested=True, already_tested_reason="ok")
+            self.assertTrue(p["run_builds"], p)
+            self.assertFalse(p["already_tested"], p)
 
     def test_17_edited_mlx_exports_go_straight_to_parity_exports_or_fail_closed(self) -> None:
         # Regression test for PR #1436 review finding: editing mlx_maximum, mlx_minimum,
@@ -1101,12 +919,15 @@ class CiPathRouterTests(unittest.TestCase):
         ci_text = CI_YML.read_text(encoding="utf-8")
         self.assertIn("schedule:", ci_text)
         self.assertIn("--all-arms", ci_text)
-        # The Mac suite runs for every full event and never for a pull request.
-        self.assertEqual(p["outputs"]["run_macos"], "true", p)
-        for ev in ("push", "merge_group"):
-            self.assertEqual(self._decide([], event=ev)["outputs"]["run_macos"], "true")
+        # GitHub starts a Mac job only while the repository variable MAC_CI is `on`, and never for a pull request.
+        for ev in ("push", "merge_group", "schedule"):
+            for off in ((), ("--mac-ci", ""), ("--mac-ci", "off"), ("--mac-ci", "true"), ("--mac-ci", "ON")):
+                self.assertEqual(self._decide([], *off, event=ev)["outputs"]["run_macos"], "false", (ev, off))
+            self.assertEqual(self._decide([], "--mac-ci", "on", event=ev)["outputs"]["run_macos"], "true")
         for files in (["src/ops.zig"], ["build.zig"], [], ["docs/x.md"]):
-            self.assertEqual(self._decide(files, event="pull_request")["outputs"]["run_macos"], "false")
+            self.assertEqual(self._decide(files, "--mac-ci", "on", event="pull_request")["outputs"]["run_macos"], "false")
+        self.assertEqual(ci_text.count("vars.MAC_CI"), 1, "one switch, read in one place")
+        self.assertIn('--mac-ci "${{ vars.MAC_CI }}"', ci_text)
         # A scheduled run is skipped only when an earlier scheduled run passed on the same main commit.
         import importlib.util
 
@@ -1128,202 +949,30 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("check_jit_alive", ci_text)
         self.assertIn("trap cleanup_jit EXIT", ci_text)
 
-    def test_23_pr_required_check_only_for_next_merge_of_green_batch(self) -> None:
-        import importlib.util
-        import unittest.mock as mock
+    def test_23_no_workflow_starts_a_mac_job_on_its_own(self) -> None:
+        wf = REPO_ROOT / ".github" / "workflows"
+        texts = {p.name: p.read_text(encoding="utf-8") for p in sorted(wf.glob("*.yml"))}
+        mac = {name for name, text in texts.items() if re.search(r"macos_arm64|xcode-|macos-\d|macos-latest|self-hosted", re.sub(r"(?m)^\s*#.*$", "", text))}
+        self.assertEqual(mac - {"darkbloom-route.yml"}, {"air-equiv.yml", "ci.yml", "quicktok.yml", "release-qpk.yml"}, "a new workflow uses a Mac")
 
-        spec = importlib.util.spec_from_file_location("ci_path_router_mod23", ROUTER)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        def job(name: str, job_id: str) -> str:
+            m = re.search(rf"(?ms)^  {re.escape(job_id)}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", texts[name])
+            assert m is not None, (name, job_id)
+            return m.group(1)
 
-        # ci-plan ignores a verified tree on a pull request.
-        p_pr = mod.decide(REPO_ROOT, "pull_request", ["src/ops.zig"], ["HEAD"], batch_tree_verified=True, batch_reason="ok")
-        self.assertTrue(p_pr["run_builds"], p_pr)
-        self.assertFalse(p_pr["batch_tree_verified"], p_pr)
-
-        with tempfile.TemporaryDirectory() as td:
-            origin, work = pathlib.Path(td) / "origin", pathlib.Path(td) / "work"
-            env = _init_git_repo(origin)
-
-            def git(*args: str) -> str:
-                return subprocess.check_output(["git", "-C", str(origin), *args], text=True, env=env).strip()
-
-            def commit(branch: str, start: str, files: dict[str, str]) -> str:
-                git("checkout", "-q", "-B", branch, start)
-                for name, text in files.items():
-                    (origin / name).write_text(text, encoding="utf-8")
-                return _commit_all(origin, branch, env)
-
-            def merge(branch: str, start: str, *heads: str) -> list[str]:
-                git("checkout", "-q", "-B", branch, start)
-                out = []
-                for h in heads:
-                    git("merge", "-q", "--no-ff", "--no-edit", h)
-                    out.append(git("rev-parse", "HEAD"))
-                return out
-
-            git("checkout", "-q", "-b", "main")
-            (origin / "f").write_text("base\n", encoding="utf-8")
-            base = _commit_all(origin, "base", env)
-            a1 = commit("a", base, {"a": "1\n"})
-            b1 = commit("b", base, {"b": "1\n"})
-            c1 = commit("c", base, {"c": "1\n"})
-            batch = merge("ci-batch/x", base, a1, b1, c1)[-1]
-            after_a, after_b = merge("m-ab", base, a1, b1)
-            after_b_first = merge("m-b", base, b1)[0]
-            other_main = commit("m-other", base, {"z": "1\n"})
-            # A batch with a fix commit of its own between the merges.
-            merge("fix", base, a1)
-            fix = commit("fix", "fix", {"fix": "1\n"})
-            batch_fix = merge("ci-batch/fix", fix, b1)[-1]
-            # A hand-made batch pushed as the head of one pull request: merges plus a fix commit.
-            merge("hand", base, a1, b1)
-            hand = commit("hand", "hand", {"fix": "1\n"})
-            batch_hand = merge("ci-batch/hand", base, hand)[-1]
-            # A batch commit whose merge carries content that is in no pull request.
-            merge("ci-batch/evil", base, a1)
-            (origin / "evil").write_text("1\n", encoding="utf-8")
-            git("add", "-A")
-            git("commit", "-q", "--amend", "--no-edit")
-            evil = git("rev-parse", "HEAD")
-
-            cases = [
-                ("first PR on the batch base", a1, base, batch, True),
-                ("second PR after the first merged", b1, after_a, batch, True),
-                ("last PR after two merged", c1, after_b, batch, True),
-                ("hand-made batch as one PR", hand, base, batch_hand, True),
-                ("second PR before the first merged", b1, base, batch, False),
-                ("PR already merged", a1, after_a, batch, False),
-                ("other merge order", a1, after_b_first, batch, False),
-                ("main moved outside the batch", a1, other_main, batch, False),
-                ("fix commit of the batch is not on main", b1, after_a, batch_fix, False),
-                ("part of a hand-made batch", a1, base, batch_hand, False),
-                ("batch merge with extra content", a1, base, evil, False),
-                ("head not in the batch", other_main, base, batch, False),
-                ("unknown batch commit", a1, base, "f" * 40, False),
-                ("unknown main commit", a1, "f" * 40, batch, False),
-                ("empty head", "", base, batch, False),
-            ]
-            for label, head, main, batch_sha, want in cases:
-                with self.subTest(case=label):
-                    self.assertEqual(mod.pr_is_next_in_batch(origin, head, main, batch_sha)[0], want)
-
-            # Whole verdict: real fetches, faked GitHub answers.
-            git("checkout", "-q", "--detach", base)
-            git("branch", "-f", "main", base)
-            git("config", "uploadpack.allowAnySHA1InWant", "true")
-            subprocess.run(["git", "clone", "-q", str(origin), str(work)], check=True, env=env)
-            jobs = [{"name": n, "conclusion": "success", "steps": []} for n in mod.BATCH_REQUIRED_JOBS]
-            jobs.append({"name": mod.MACOS_CI_JOB_NAME, "conclusion": "success", "steps": [{"name": "s", "conclusion": "success"}]})
-            jobs.append({"name": mod.PR_ONLY_JOB_NAME, "conclusion": "skipped", "steps": []})
-            run = {"id": 7, "event": "push", "conclusion": "success", "head_branch": "ci-batch/x", "head_sha": batch}
-
-            def verdict(run=run, jobs=jobs, total=None, nax="success", head=a1, token="tok"):
-                def api(_url, path, _token):
-                    if "/workflows/ci.yml/runs" in path:
-                        return None if run is None else {"workflow_runs": [run]}
-                    if path.endswith("/runs/7/jobs?per_page=100"):
-                        return None if jobs is None else {"total_count": len(jobs) if total is None else total, "jobs": jobs}
-                    if f"/commits/{batch}/statuses" in path:
-                        return None if nax is None else [{"context": mod.BATCH_NAX_CONTEXT, "state": nax}]
-                    raise AssertionError(path)
-
-                with mock.patch.object(mod, "_gh_api_json", side_effect=api):
-                    return mod.verify_pr_next_in_green_batch(work, "o/r", "https://x", token, head)[0]
-
-            mac = next(i for i, j in enumerate(jobs) if j["name"] == mod.MACOS_CI_JOB_NAME)
-
-            def with_mac(**kw):
-                return [{**j, **kw} if i == mac else j for i, j in enumerate(jobs)]
-
-            self.assertTrue(verdict())
-            bad_verdicts = {
-                "no answer from GitHub": dict(run=None),
-                "no job list": dict(jobs=None),
-                "job list cut off": dict(total=len(jobs) + 1),
-                "red run": dict(run={**run, "conclusion": "failure"}),
-                "cancelled run": dict(run={**run, "conclusion": "cancelled"}),
-                "not a batch branch": dict(run={**run, "head_branch": "main"}),
-                "Mac job skipped": dict(jobs=with_mac(conclusion="skipped")),
-                "Mac job missing": dict(jobs=jobs[:mac] + jobs[mac + 1 :]),
-                "Mac step skipped": dict(jobs=with_mac(steps=[{"name": "s", "conclusion": "skipped"}])),
-                "Mac steps missing": dict(jobs=with_mac(steps=[])),
-                "another job failed": dict(jobs=jobs + [{"name": "x", "conclusion": "failure", "steps": []}]),
-                "another job skipped": dict(jobs=jobs + [{"name": "x", "conclusion": "skipped", "steps": []}]),
-                "GPU status pending": dict(nax="pending"),
-                "GPU status missing": dict(nax=None),
-                "not next in the batch": dict(head=b1),
-                "no token": dict(token=""),
-            }
-            for label, kw in bad_verdicts.items():
-                with self.subTest(verdict=label):
-                    self.assertFalse(verdict(**kw))
-            git("branch", "-f", "ci-batch/x", base)
-            self.assertFalse(verdict(), "batch branch moved")
-            git("branch", "-D", "ci-batch/x")
-            self.assertFalse(verdict(), "batch withdrawn by deleting its branch")
-
-        # Command line: an unexpected error is red, never green.
-        res = self._run("--event", "pull_request", "--pr-batch-verdict", "--repo-name", "o/r", "--head", "a" * 40)
-        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertIn("pr-batch-verdict: red", res.stdout)
-
-    def test_25_only_the_verdict_a_docs_change_or_main_can_report_the_required_mac_check(self) -> None:
-        import importlib.util
-        import unittest.mock as mock
-
-        spec = importlib.util.spec_from_file_location("ci_path_router_mod25", ROUTER)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-
-        # The rule has one owner: the `name:` of the job. Evaluate the real expression for every way a run can start.
-        ci_text = CI_YML.read_text(encoding="utf-8")
-        m = re.search(r"(?m)^  build-and-test-macos:\n    name: \$\{\{ (.+) \}\}$", ci_text)
-        self.assertIsNotNone(m)
-        assert m is not None
-        expr = m.group(1).replace("needs.ci-plan.outputs.docs_only", "docs").replace("github.", "gh_")
-        expr = re.sub(r"\bstartsWith\(", "starts_with(", expr).replace("&&", " and ").replace("||", " or ")
-
-        def job_name(event: str, ref: str, attempt: int = 1, docs: str = "false") -> str:
-            env = {"gh_event_name": event, "gh_ref": ref, "gh_run_attempt": attempt, "docs": docs}
-            return str(eval(expr, {"__builtins__": {}, "starts_with": lambda s, p: s.startswith(p)}, env))
-
-        required = "build-and-test-macos"
-        pr, main, batch = "refs/pull/7/merge", "refs/heads/main", "refs/heads/ci-batch/x"
-        self.assertEqual(job_name("pull_request", pr, 2), required)  # the verdict step decides the colour
-        self.assertEqual(job_name("pull_request", pr, 1, "true"), required)
-        self.assertEqual(job_name("push", main), required)
-        self.assertEqual(job_name("schedule", main), required)
-        self.assertEqual(job_name("merge_group", "refs/heads/gh-readonly-queue/main/pr-7-x"), required)
-        self.assertNotEqual(job_name("pull_request", pr, 1), required)
-        self.assertNotEqual(job_name("pull_request", pr, 1, ""), required)  # ci-plan failed
-        # A pull request head pushed as it is to a batch branch gets checks on its own commit: never the required one.
-        for attempt in (1, 2):
-            for docs in ("false", "true", ""):
-                self.assertNotEqual(job_name("push", batch, attempt, docs), required)
-        self.assertEqual(job_name("push", batch), mod.BATCH_REQUIRED_JOBS[0])
-
-        # Sequence: a batch is rebuilt on a tree that an earlier batch or a pull request run tested. It must run
-        # everything, because its own run is the evidence for its pull requests. GitHub is not even asked.
-        with mock.patch.object(mod, "_gh_api_json", side_effect=AssertionError("asked GitHub for reuse")):
-            ok, why = mod.verify_green_batch_for_tree(
-                REPO_ROOT, "o/r", "https://x", "tok", batch, event="push"
-            )
-        self.assertFalse(ok, why)
-
-        # Main reuses a batch only on the evidence that also turns a pull request green.
-        tree, sha = "a" * 40, "c" * 40
-        runs = {"workflow_runs": [{"id": 9, "event": "push", "conclusion": "success", "head_branch": "ci-batch/x",
-                                   "head_sha": sha, "head_commit": {"tree_id": tree}}]}
-        full = [{"name": n, "conclusion": "success", "steps": []} for n in mod.BATCH_REQUIRED_JOBS]
-        full.append({"name": mod.MACOS_CI_JOB_NAME, "conclusion": "success", "steps": [{"conclusion": "success"}]})
-        statuses = lambda _sha: [{"context": mod.BATCH_NAX_CONTEXT, "state": "success"}]
-        jobs = lambda js: (lambda _rid: {"total_count": len(js), "jobs": js})
-        self.assertTrue(mod.match_verified_batch_run(tree, runs, jobs(full), statuses)[0])
-        reused = full[:-1] + [{**full[-1], "conclusion": "skipped", "steps": []}]
-        self.assertFalse(mod.match_verified_batch_run(tree, runs, jobs(reused), statuses)[0])
+        gate = "needs.ci-plan.outputs.run_macos == 'true'"
+        for job_id in ("route", "seed-mlx-wheel", "macos-ci", "air-equiv"):
+            self.assertIn(gate, re.search(r"(?m)^    if: .*$", job("ci.yml", job_id)).group(0), job_id)
+        self.assertIn("      mac: ${{ " + gate + " }}\n", job("ci.yml", "quicktok"))
+        # air-equiv has no trigger of its own, and quicktok's Mac row needs the input that only ci.yml sets.
+        self.assertRegex(texts["air-equiv.yml"], r'(?m)^"on":\n  workflow_call: \{\}\n\n')
+        self.assertIn("    if: ${{ inputs.mac }}\n", job("quicktok.yml", "route-mac"))
+        self.assertIn("fromJSON(inputs.mac\n", job("quicktok.yml", "verify"))
+        # A release may use a Mac: a tag or a manual start, never a push to main.
+        release = "github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'"
+        self.assertIn("    if: ${{ " + release + " }}\n", job("release-qpk.yml", "route-mac"))
+        self.assertIn("fromJSON((" + release + ")\n", job("release-qpk.yml", "stage"))
+        self.assertIn("(" + release + ") }}\n", job("release-qpk.yml", "qualify"))
 
     def test_24_release_workflows_and_dist_scripts_never_enable_aot_cache(self):
         # Release builds must never enable the qs-aot metallib disk cache (#1427 Step 3).

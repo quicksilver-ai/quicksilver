@@ -1,6 +1,6 @@
 # Vendoring external source trees
 
-**Status:** adapter guide for quicksilver-ai/quicksilver main, checked against bd13b663 on 2026-12-22. "We" is the Quicksilver maintainers. We checked the serving-recipe sentence and the pin-a-kernel steps against deab2552 on 2026-12-23. We checked the overlay kind sentence against bfe67641 on 2026-12-23.
+**Status:** adapter guide for quicksilver-ai/quicksilver main, checked against bd13b663 on 2026-12-22. "We" is the Quicksilver maintainers. We checked the serving-recipe sentence and the pin-a-kernel steps against deab2552 on 2026-12-23. We checked the overlay kind sentence against bfe67641 on 2026-12-23, and the Hugging Face `files` map against merge batch 5 (fc2ebcc05) on 2026-12-24.
 
 An adapter lets `qpk` install a repository that has no `quickpack.yaml`. The installed package is a [vendored package](QUICKPACK-DESIGN.md#terms). [Q4 acceptance](QUICKPACK-EPIC.md#q4--prove-adapters-on-external-projects) covers source installation and the separate hardware qualification.
 
@@ -50,6 +50,8 @@ Pass one full lowercase mlx-serve commit SHA to `--pin` to override the example.
 ## Source selection and replay
 
 For Git, GitHub and local path sources, `files` is a list of literal paths relative to the repository root. Directories keep their internal layout. Do not combine this list with `subdir`. `qpk` rejects missing paths, overlaps, traversal and symlinked roots. It keeps the root license and notice files and scans the whole installed selection. `qpk` records the adapter's `include` path as metadata. It does not use it to select files or to set an include path for consumers.
+
+For a Hugging Face source, `files` can also be a map from each destination path to its SHA-256. A map value can instead give `source` (`hf://org/repo@<40-hex commit>`), `sha256` and `path`, to take that file from another pinned repository. `qpk` downloads only the listed files and checks each digest. Before it downloads anything, each listed file from the main repository must exist at the pinned commit. When the file is stored in Git LFS, its LFS object id must equal its pin. Paths must not overlap or contain wildcards (`PinnedFile` in [manifest.zig](../packages/quickpack/src/manifest.zig), [fetcher.zig](../packages/quickpack/src/fetcher.zig)).
 
 A historical manual run on an Apple M5 Ultra host installed the Metal revision in two clean workspaces with two installs each. Each replay compared the synthesized manifest, lock, notices and complete inventory. A direct GitHub installation also passed verification and offline replay. This run is not CI gate evidence, and no receipt of it is committed.
 

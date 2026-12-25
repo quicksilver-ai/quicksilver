@@ -1176,7 +1176,7 @@ inline void qs_reduce_small_float_impl(
         return;
     } else {
         // op == 4: logsumexp (matches stock logsumexp.h: finite_min max, fast::exp, precise log)
-        float m = -3.402823466e+38f;
+        float m = QS_F32_LOWEST;
         for (uint r = 0; r < R; ++r) {
             m = metal::max(m, float(src[base + size_t(r) * step]));
         }
@@ -1307,7 +1307,7 @@ inline void qs_reduce_tree_float_impl(
         }
     } else {
         // op == 4: logsumexp (2-pass numerically stable deterministic reduction matching stock logsumexp.h)
-        float acc_m = -3.402823466e+38f;
+        float acc_m = QS_F32_LOWEST;
         for (uint r = tid; r < R; r += 256u) {
             acc_m = metal::max(acc_m, float(src[base + size_t(r) * step]));
         }
@@ -1685,7 +1685,7 @@ inline void qs_logsumexp_block_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float maxval = -3.402823466e+38f;
+    float maxval = QS_F32_LOWEST;
     #pragma clang loop unroll(full)
     for (int i = 0; i < 4; ++i) {
         maxval = (maxval < ld[i]) ? ld[i] : maxval;
@@ -1741,7 +1741,7 @@ inline void qs_logsumexp_looped_impl(
     const uint chunk = 4u * lsize;
     const uint n_iters = (axis_size + chunk - 1u) / chunk;
     float prevmax;
-    float maxval = -3.402823466e+38f;
+    float maxval = QS_F32_LOWEST;
     float normalizer = 0.0f;
     for (uint r = 0u; r < n_iters; ++r) {
         const uint offset = r * chunk + lid * 4u;

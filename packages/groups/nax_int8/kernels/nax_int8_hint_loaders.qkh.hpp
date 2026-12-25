@@ -312,7 +312,7 @@ struct Hint8PackedTgpWeightLoader {
             );
             if (n_global < N) {
                 const size_t blk_idx = (size_t)n_global * nb_total + k_blk;
-                const size_t src_off = blk_idx * 260ul + k_in_blk + (size_t)k_ch * 16u;
+                const size_t src_off = blk_idx * (size_t)QS_BLOCK_BYTES_HINT8_H256 + k_in_blk + (size_t)k_ch * 16u;
                 const device uint* src_u32 = reinterpret_cast<const device uint*>(base_u8 + src_off);
                 *dst = uint4(src_u32[0], src_u32[1], src_u32[2], src_u32[3]);
             } else {
@@ -333,7 +333,7 @@ struct Hint8PackedTgpWeightLoader {
         const size_t nb_total = (size_t)K >> 8u;
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
         const size_t blk = (size_t)n_safe * nb_total + (size_t)blk_idx;
-        const device uint* src_u32 = reinterpret_cast<const device uint*>(base_u8 + blk * 260ul + (size_t)lk * 16u);
+        const device uint* src_u32 = reinterpret_cast<const device uint*>(base_u8 + blk * (size_t)QS_BLOCK_BYTES_HINT8_H256 + (size_t)lk * 16u);
         return uint4(src_u32[0], src_u32[1], src_u32[2], src_u32[3]);
     }
 
@@ -347,7 +347,7 @@ struct Hint8PackedTgpWeightLoader {
     ) {
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
         const size_t blk = (size_t)n_safe * (size_t)nb + (size_t)blk_idx;
-        return qs_hint8_h256_read_scale(base_u8 + blk * 260ul);
+        return qs_hint8_h256_read_scale(base_u8 + blk * (size_t)QS_BLOCK_BYTES_HINT8_H256);
     }
 #endif
 };
@@ -394,7 +394,7 @@ struct Hint8InlineScaleFold {
             const qs_u32 col = idx % BN;
             const int cc = metal::min(n0 + (int)col, N - 1);
             const size_t blk_idx = (size_t)cc * nb_total + (kb0 + (size_t)(g0 + (int)blk));
-            sw[idx] = qs_hint8_h256_read_scale(base_u8 + blk_idx * 260ul);
+            sw[idx] = qs_hint8_h256_read_scale(base_u8 + blk_idx * (size_t)QS_BLOCK_BYTES_HINT8_H256);
         }
     }
 
@@ -436,7 +436,7 @@ struct Hint8InlineScaleFold {
             const qs_u32 col = idx % BN;
             const int cc = metal::min(n0_local + (int)col, N - 1);
             const size_t blk_idx = (size_t)(expert_n_base + cc) * nb_total + (size_t)(g0 + (int)blk);
-            sw[idx] = qs_hint8_h256_read_scale(base_u8 + blk_idx * 260ul);
+            sw[idx] = qs_hint8_h256_read_scale(base_u8 + blk_idx * (size_t)QS_BLOCK_BYTES_HINT8_H256);
         }
     }
 

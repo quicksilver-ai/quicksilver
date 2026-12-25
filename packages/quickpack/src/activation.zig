@@ -1,12 +1,15 @@
-//! Single-process generation owner, durability barriers, and unified journaled
-//! atomic publication and crash recovery on Darwin/Linux.
+//! Per-project advisory kernel locking, generation owner, durability barriers,
+//! and unified journaled atomic publication and crash recovery on Darwin/Linux.
 //!
-//! Only one `qpk` command may run at a time per project and store. Cross-process
-//! locking is not implemented; crash recovery converges any interrupted
-//! transaction before the next command reads project state.
+//! Writers acquire an exclusive kernel `flock(LOCK_EX)` on `<history_rel>/.lock`
+//! before running crash recovery and hold it until the command ends.
+//! Readers acquire a shared `flock(LOCK_SH)` on `<history_rel>/.lock` (when present,
+//! `O_RDONLY`, ROFS-safe), NEVER run recovery, and fail closed with `RecoveryRequired`
+//! if an interrupted `pending`/`journal` exists.
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const project_lock = @import("project_lock.zig");
 const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -26,30 +29,6 @@ pub var test_post_delete_hook: ?*const fn (path: []const u8) anyerror!void = nul
 pub fn checkpoint(point: []const u8) !void {
     const root = @import("root");
     if (@hasDecl(root, "inject")) try root.inject(point);
-}
-
-/// Returns true if `history_rel` below `anchor_fd` has a `pending` or `journal` file,
-/// or if inspecting `history_rel` / either file fails with a non-NotFound error
-/// (including `NotDir`, `IsSymlink`, `NotRegular`, `AccessDenied`).
-/// Only `fsopen.Error.NotFound` counts as absent.
-pub fn hasPendingRecovery(allocator: Allocator, anchor_fd: fsopen.Fd, history_rel: []const u8) bool {
-    var dir = fsopen.openDir(allocator, anchor_fd, history_rel, .{
-        .source = .project,
-        .max_bytes = 0,
-    }) catch |err| switch (err) {
-        fsopen.Error.NotFound => return false,
-        else => return true,
-    };
-    defer dir.close();
-
-    for ([_][]const u8{ "pending", "journal" }) |name| {
-        const st = fsopen.statOptional(allocator, dir.fd, name, .{
-            .source = .walk,
-            .max_bytes = 0,
-        }, .file) catch return true;
-        if (st != null) return true;
-    }
-    return false;
 }
 
 pub fn temporary(a: Allocator, parent: []const u8) ![:0]u8 {
@@ -748,7 +727,7 @@ fn discardPendingJournal(allocator: Allocator, io: std.Io, cfg: JournalConfig) !
     switch (try probeLiveDir(a, cfg.anchor_fd, cfg.live_rel, live_path)) {
         .usable => {},
         .wrong_type => |reason| {
-            if (history_present and hasPendingRecovery(a, cfg.anchor_fd, cfg.history_rel)) {
+            if (history_present and try project_lock.hasPendingRecovery(a, cfg.anchor_fd, cfg.history_rel)) {
                 reportRecoveryRequired(cfg, history_path, live_path, reason);
                 return error.RecoveryRequired;
             }
@@ -756,7 +735,7 @@ fn discardPendingJournal(allocator: Allocator, io: std.Io, cfg: JournalConfig) !
             return error.PathEscape;
         },
         .unreadable => |reason| {
-            if (history_present and hasPendingRecovery(a, cfg.anchor_fd, cfg.history_rel)) {
+            if (history_present and try project_lock.hasPendingRecovery(a, cfg.anchor_fd, cfg.history_rel)) {
                 reportRecoveryRequired(cfg, history_path, live_path, reason);
                 return error.RecoveryRequired;
             }
@@ -1034,10 +1013,12 @@ fn recoverTransaction(
 const OpenedState = struct {
     manifest_read: FileRead = .absent,
     lock_read: FileRead = .absent,
+    project_lock: ?fsopen.FileLock = null,
 
     fn deinit(self: *OpenedState, allocator: Allocator) void {
         self.manifest_read.deinit(allocator);
         self.lock_read.deinit(allocator);
+        if (self.project_lock) |*l| l.release();
     }
 };
 
@@ -1045,6 +1026,7 @@ fn openCommon(
     allocator: Allocator,
     io: std.Io,
     cfg: JournalConfig,
+    mode: Generation.LockMode,
     allow_refused_live: bool,
 ) !OpenedState {
     const history_path = try cfg.historyPathAlloc(allocator);
@@ -1052,24 +1034,102 @@ fn openCommon(
     const live_path = try cfg.livePathAlloc(allocator);
     defer allocator.free(live_path);
 
-    // 1. Validate history dir: absent (NotFound) is ok; any refusal fails for both open and openScanView.
-    const history_present = (fsopen.statOptional(allocator, cfg.anchor_fd, cfg.history_rel, .{
-        .source = .project,
-        .max_bytes = 0,
-    }, .directory) catch |err| {
-        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
-        std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ history_path, @errorName(err) });
-        return mapDirOpenErr(err);
-    }) != null;
+    const Body = struct {
+        const ReadCtx = struct {
+            cfg: JournalConfig,
+            live_path: []const u8,
+            allow_refused_live: bool,
+        };
 
-    // 2. Classify live dir through `store.Store.probeDirBeneath` (O_DIRECTORY | O_NOFOLLOW)
-    //    so mode-000, symlinked, and non-directory live stores match `store.zig` exactly.
-    var live_probe = try probeLiveDir(allocator, cfg.anchor_fd, cfg.live_rel, live_path);
+        fn readManifestAndLock(a: Allocator, c: JournalConfig, live_p: []const u8, allow_refused: bool) anyerror!OpenedState {
+            const live_probe = try probeLiveDir(a, c.anchor_fd, c.live_rel, live_p);
+            if (!allow_refused) {
+                switch (live_probe) {
+                    .usable => {},
+                    .wrong_type => |reason| {
+                        std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_p, reason });
+                        return error.PathEscape;
+                    },
+                    .unreadable => |reason| {
+                        std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_p, reason });
+                        return error.IoFailed;
+                    },
+                }
+            }
 
-    // 3. Run crash recovery if any journal/pending exists.
-    //    B1: if recovery is pending and the live dir is refused, return RecoveryRequired BEFORE
-    //    `recoverTransaction` runs so nothing in history or through a symlink is touched.
-    if (history_present and hasPendingRecovery(allocator, cfg.anchor_fd, cfg.history_rel)) {
+            var state: OpenedState = .{};
+            errdefer {
+                state.manifest_read.deinit(a);
+                state.lock_read.deinit(a);
+            }
+
+            // Read lockfile with `.project` (no-follow, same rule as manifest; closes L01).
+            if (c.external_target) |ext| {
+                if (fsopen.readOptional(a, c.anchor_fd, ext, .{
+                    .source = .project,
+                    .max_bytes = 4 * 1024 * 1024,
+                })) |bytes_opt| {
+                    state.lock_read = if (bytes_opt) |b| .{ .present = b } else .absent;
+                } else |err| {
+                    if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+                    state.lock_read = .{ .refused = err };
+                }
+            }
+
+            // Read manifest with `.project` (no-follow).
+            if (c.manifest_target) |mpath| {
+                if (fsopen.readOptional(a, c.anchor_fd, mpath, .{
+                    .source = .project,
+                    .max_bytes = 4 * 1024 * 1024,
+                })) |bytes_opt| {
+                    state.manifest_read = if (bytes_opt) |b| .{ .present = b } else .absent;
+                } else |err| {
+                    if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+                    state.manifest_read = .{ .refused = err };
+                }
+            }
+
+            return state;
+        }
+
+        fn readCallback(rc: ReadCtx, a: Allocator) anyerror!OpenedState {
+            return readManifestAndLock(a, rc.cfg, rc.live_path, rc.allow_refused_live);
+        }
+
+        fn deinitOpened(s: *OpenedState, a: Allocator) void {
+            s.deinit(a);
+        }
+    };
+
+    if (mode == .read) {
+        var held_lock: ?fsopen.FileLock = null;
+        var state = try project_lock.readScoped(
+            OpenedState,
+            anyerror,
+            allocator,
+            cfg.anchor_fd,
+            cfg.history_rel,
+            history_path,
+            &held_lock,
+            Body.ReadCtx{
+                .cfg = cfg,
+                .live_path = live_path,
+                .allow_refused_live = allow_refused_live,
+            },
+            Body.readCallback,
+            Body.deinitOpened,
+        );
+        state.project_lock = held_lock;
+        return state;
+    }
+
+    // Writer path: acquire LOCK_EX BEFORE recovery, run recovery if pending/journal exists,
+    // then read lock and manifest bytes.
+    var lock_h = try project_lock.acquireWrite(allocator, cfg.anchor_fd, cfg.history_rel, history_path);
+    errdefer lock_h.release();
+
+    if (try project_lock.hasPendingRecovery(allocator, cfg.anchor_fd, cfg.history_rel)) {
+        const live_probe = try probeLiveDir(allocator, cfg.anchor_fd, cfg.live_rel, live_path);
         switch (live_probe) {
             .usable => {},
             .wrong_type => |reason| {
@@ -1082,73 +1142,32 @@ fn openCommon(
             },
         }
         try recoverTransaction(allocator, io, cfg);
-        live_probe = try probeLiveDir(allocator, cfg.anchor_fd, cfg.live_rel, live_path);
-    }
-
-    // 4. Writer / non-scan commands fail immediately on a refused live dir (T3b).
-    if (!allow_refused_live) {
-        switch (live_probe) {
-            .usable => {},
-            .wrong_type => |reason| {
-                std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, reason });
-                return error.PathEscape;
-            },
-            .unreadable => |reason| {
-                std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, reason });
-                return error.IoFailed;
-            },
-        }
     }
 
     if (cfg.open_checkpoint) |cp| {
         try checkpoint(cp);
     }
 
-    var state: OpenedState = .{};
-    errdefer state.deinit(allocator);
-
-    // 5. Read lockfile with `.project` (no-follow, same rule as manifest; closes L01).
-    if (cfg.external_target) |ext| {
-        if (fsopen.readOptional(allocator, cfg.anchor_fd, ext, .{
-            .source = .project,
-            .max_bytes = 4 * 1024 * 1024,
-        })) |bytes_opt| {
-            state.lock_read = if (bytes_opt) |b| .{ .present = b } else .absent;
-        } else |err| {
-            if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
-            state.lock_read = .{ .refused = err };
-        }
-    }
-
-    // 6. Read manifest with `.project` (no-follow).
-    if (cfg.manifest_target) |mpath| {
-        if (fsopen.readOptional(allocator, cfg.anchor_fd, mpath, .{
-            .source = .project,
-            .max_bytes = 4 * 1024 * 1024,
-        })) |bytes_opt| {
-            state.manifest_read = if (bytes_opt) |b| .{ .present = b } else .absent;
-        } else |err| {
-            if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
-            state.manifest_read = .{ .refused = err };
-        }
-    }
-
+    var state = try Body.readManifestAndLock(allocator, cfg, live_path, allow_refused_live);
+    state.project_lock = lock_h;
     return state;
 }
 
 /// Read-only view of a project generation used exclusively by `qpk scan`.
-/// `openScanView` runs the same crash recovery as `Generation.open` (refusing bad history
-/// or a refused live dir when recovery is pending), then returns a `ScanView` exposing only
-/// lock and manifest reads; live-store classification is owned by `store.Store.open` (#976).
+/// Holds an optional shared lock (`LOCK_SH`) on `.qpk-history/.lock` when present,
+/// NEVER runs crash recovery (fails closed with `RecoveryRequired` if pending/journal
+/// exists), and preserves a refused `live_rel` for `qpk scan` (#692/#976).
 pub const ScanView = struct {
     allocator: Allocator,
     cfg: JournalConfig,
     manifest_read: FileRead = .absent,
     lock_read: FileRead = .absent,
+    project_lock: ?fsopen.FileLock = null,
 
     pub fn deinit(self: *ScanView) void {
         self.manifest_read.deinit(self.allocator);
         self.lock_read.deinit(self.allocator);
+        if (self.project_lock) |*l| l.release();
     }
 
     pub fn manifest(self: *const ScanView) fsopen.Error!?[]const u8 {
@@ -1161,14 +1180,17 @@ pub const ScanView = struct {
 };
 
 /// Single owner of a project or runtime generation lifecycle:
-/// - `open` runs crash recovery before reading lock and manifest bytes.
-/// - `openScanView` runs crash recovery and returns a read-only `ScanView`.
+/// - `openWrite` acquires exclusive `LOCK_EX`, runs crash recovery, then reads lock and manifest.
+/// - `openRead` acquires shared `LOCK_SH` (when `.lock` exists, ROFS-safe), NEVER runs recovery,
+///   and fails closed with `RecoveryRequired` if a pending journal exists.
+/// - `openScanView` runs the same read-only check preserving a refused live dir for `qpk scan`.
 /// - `publish` returns a typed `Outcome` decided strictly from files on disk so
 ///   callers retain or delete history slots with one rule (`outcome == .not_started`).
 /// - `writeManifest` writes `quickpack.yaml` atomically (temp + rename) only
 ///   after a committed publish (or directly when no publish was started).
 pub const Generation = struct {
     pub const Outcome = enum { not_started, committed, recovery_required };
+    pub const LockMode = enum { write, read };
 
     pub const LockChange = union(enum) {
         replace: struct {
@@ -1188,37 +1210,103 @@ pub const Generation = struct {
     cfg: JournalConfig,
     manifest_read: FileRead = .absent,
     lock_read: FileRead = .absent,
+    project_lock: ?fsopen.FileLock = null,
+    lock_mode: LockMode = .read,
     publish_state: enum { idle, committed, failed } = .idle,
 
-    /// Runs crash recovery if a journal or `pending` file exists, then reads
-    /// lock and manifest bytes. Refuses symlinked, non-directory, or unreadable
-    /// `live_rel` and `history_rel`.
-    pub fn open(allocator: Allocator, io: std.Io, cfg: JournalConfig) !Generation {
-        const opened = try openCommon(allocator, io, cfg, false);
+    /// Acquires exclusive `LOCK_EX` on `<history_rel>/.lock`, runs crash recovery if a
+    /// journal or `pending` file exists, then reads lock and manifest bytes.
+    pub fn openWrite(allocator: Allocator, io: std.Io, cfg: JournalConfig) !Generation {
+        const opened = try openCommon(allocator, io, cfg, .write, false);
         return .{
             .allocator = allocator,
             .io = io,
             .cfg = cfg,
             .manifest_read = opened.manifest_read,
             .lock_read = opened.lock_read,
+            .project_lock = opened.project_lock,
+            .lock_mode = .write,
         };
     }
 
-    /// Runs crash recovery if pending, refuses a bad `history_rel`, and returns a
-    /// read-only `ScanView` that preserves a refused `live_rel` for `qpk scan` (#692).
+    /// Acquires shared `LOCK_SH` on `<history_rel>/.lock` (when present, ROFS-safe), NEVER
+    /// runs crash recovery (returns `RecoveryRequired` if pending/journal exists), and reads
+    /// lock and manifest bytes.
+    pub fn openRead(allocator: Allocator, io: std.Io, cfg: JournalConfig) !Generation {
+        const opened = try openCommon(allocator, io, cfg, .read, false);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .cfg = cfg,
+            .manifest_read = opened.manifest_read,
+            .lock_read = opened.lock_read,
+            .project_lock = opened.project_lock,
+            .lock_mode = .read,
+        };
+    }
+
+    /// Acquires shared `LOCK_SH` (when present), NEVER runs recovery, refuses a bad
+    /// `history_rel`, and returns a read-only `ScanView` preserving a refused `live_rel` (#692).
     pub fn openScanView(allocator: Allocator, io: std.Io, cfg: JournalConfig) !ScanView {
-        const opened = try openCommon(allocator, io, cfg, true);
+        const opened = try openCommon(allocator, io, cfg, .read, true);
         return .{
             .allocator = allocator,
             .cfg = cfg,
             .manifest_read = opened.manifest_read,
             .lock_read = opened.lock_read,
+            .project_lock = opened.project_lock,
         };
+    }
+
+    /// Acquires exclusive `LOCK_EX` and runs crash recovery if any `pending`/`journal` exists.
+    /// Returns `true` if an interrupted transaction was recovered, `false` if already clean.
+    pub fn recover(allocator: Allocator, io: std.Io, cfg: JournalConfig) !bool {
+        const history_path = try cfg.historyPathAlloc(allocator);
+        defer allocator.free(history_path);
+        const live_path = try cfg.livePathAlloc(allocator);
+        defer allocator.free(live_path);
+
+        var lock_h = try project_lock.acquireWrite(allocator, cfg.anchor_fd, cfg.history_rel, history_path);
+        defer lock_h.release();
+
+        if (!(try project_lock.hasPendingRecovery(allocator, cfg.anchor_fd, cfg.history_rel))) {
+            return false;
+        }
+        const live_probe = try probeLiveDir(allocator, cfg.anchor_fd, cfg.live_rel, live_path);
+        switch (live_probe) {
+            .usable => {},
+            .wrong_type => |reason| {
+                reportRecoveryRequired(cfg, history_path, live_path, reason);
+                return error.RecoveryRequired;
+            },
+            .unreadable => |reason| {
+                reportRecoveryRequired(cfg, history_path, live_path, reason);
+                return error.RecoveryRequired;
+            },
+        }
+        try recoverTransaction(allocator, io, cfg);
+        return true;
+    }
+
+    pub fn holdsWriteLock(self: *const Generation) bool {
+        return self.lock_mode == .write and self.project_lock != null;
+    }
+
+    pub fn lockFd(self: *const Generation) ?fsopen.Fd {
+        return if (self.project_lock) |l| l.fd else null;
+    }
+
+    pub fn releaseLock(self: *Generation) void {
+        if (self.project_lock) |*l| {
+            l.release();
+            self.project_lock = null;
+        }
     }
 
     pub fn deinit(self: *Generation) void {
         self.lock_read.deinit(self.allocator);
         self.manifest_read.deinit(self.allocator);
+        if (self.project_lock) |*l| l.release();
     }
 
     pub fn lock(self: *const Generation) fsopen.Error!?[]const u8 {
@@ -1537,45 +1625,48 @@ pub const Generation = struct {
     }
 
     /// Single owner of project store removal (`qpk clean`).
-    /// Concurrency: only one `qpk` command may run at a time per project (the #466 lease
-    /// goes here).
-    /// Named exception to "live changes only by exchange": moves `cfg.live_rel` into
-    /// `<history_rel>/.trash-XXXXXX` and sweeps `.trash-*`.
-    /// Order (#966 escape hatch): discard pending journal, open generation, trash live, sweep.
-    /// Edge cases: creates `cfg.history_rel` if missing when live exists; absent live counts as success.
+    /// Acquires exclusive `LOCK_EX` BEFORE discarding any pending journal and holds it
+    /// until trashing live and sweeping `.trash-*` complete.
     pub fn clearProject(allocator: Allocator, io: std.Io, cfg: JournalConfig) !void {
-        try discardPendingJournal(allocator, io, cfg);
-        var gen = try Generation.open(allocator, io, cfg);
-        defer gen.deinit();
-
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const a = arena.allocator();
+
+        const history_path = try cfg.historyPathAlloc(a);
+        const live_path = try cfg.livePathAlloc(a);
+
+        // Acquire exclusive project lock FIRST (before touching pending/journal or live store).
+        var lock_h = try project_lock.acquireWrite(a, cfg.anchor_fd, cfg.history_rel, history_path);
+        defer lock_h.release();
+
+        try discardPendingJournal(allocator, io, cfg);
+
+        switch (try probeLiveDir(a, cfg.anchor_fd, cfg.live_rel, live_path)) {
+            .usable => {},
+            .wrong_type => |reason| {
+                std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, reason });
+                return error.PathEscape;
+            },
+            .unreadable => |reason| {
+                std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, reason });
+                return error.IoFailed;
+            },
+        }
 
         const live_st = try fsopen.statOptional(a, cfg.anchor_fd, cfg.live_rel, .{
             .source = .project,
             .max_bytes = 0,
         }, .directory);
-        if (live_st == null) {
-            if (try fsopen.statOptional(a, cfg.anchor_fd, cfg.history_rel, .{
-                .source = .project,
-                .max_bytes = 0,
-            }, .directory) != null) {
-                var existing_hdir = try fsopen.openDir(a, cfg.anchor_fd, cfg.history_rel, .{
-                    .source = .project,
-                    .max_bytes = 0,
-                });
-                defer existing_hdir.close();
-                sweepTrashBestEffort(a, existing_hdir.fd);
-            }
-            return;
-        }
-
-        var hdir = try fsopen.makeDirBeneath(a, cfg.anchor_fd, cfg.history_rel, .{
+        var hdir = try fsopen.openDir(a, cfg.anchor_fd, cfg.history_rel, .{
             .source = .project,
             .max_bytes = 0,
         });
         defer hdir.close();
+
+        if (live_st == null) {
+            sweepTrashBestEffort(a, hdir.fd);
+            return;
+        }
 
         try checkpoint("enospc:clean");
         try trashSlot(a, cfg.anchor_fd, cfg.live_rel, hdir.fd);
@@ -1724,7 +1815,7 @@ test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProje
     try std.testing.expect(runs >= 2);
 }
 
-test "error-path: Generation.writeManifestTracked" {
+test "error-path: Generation.writeManifestTracked, Generation.openWrite, Generation.openRead, Generation.recover" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1750,26 +1841,35 @@ test "error-path: Generation.writeManifestTracked" {
         .verify_fn = Helpers.verify,
     };
 
-    var gen = try Generation.open(gpa, io, cfg);
-    defer gen.deinit();
+    {
+        var gen = try Generation.openWrite(gpa, io, cfg);
+        defer gen.deinit();
 
-    var renamed = false;
-    try gen.writeManifestTracked("package:\n  name: demo\n  version: 0.1.0\n", &renamed);
-    try std.testing.expect(renamed);
+        var renamed = false;
+        try gen.writeManifestTracked("package:\n  name: demo\n  version: 0.1.0\n", &renamed);
+        try std.testing.expect(renamed);
 
-    gen.publish_state = .failed;
-    try std.testing.expectError(
-        error.PublishNotCommitted,
-        gen.writeManifestTracked("package:\n  name: demo\n  version: 0.2.0\n", &renamed),
-    );
-    try std.testing.expect(!renamed);
+        gen.publish_state = .failed;
+        try std.testing.expectError(
+            error.PublishNotCommitted,
+            gen.writeManifestTracked("package:\n  name: demo\n  version: 0.2.0\n", &renamed),
+        );
+        try std.testing.expect(!renamed);
+    }
 
     const runs = try qsgate.run(struct {
         fn runWrite(a: Allocator, io_h: std.Io, jcfg: JournalConfig) !void {
-            var g = try Generation.open(a, io_h, jcfg);
-            defer g.deinit();
-            var did_rename = false;
-            try g.writeManifestTracked("package:\n  name: demo\n  version: 0.3.0\n", &did_rename);
+            {
+                var g = try Generation.openWrite(a, io_h, jcfg);
+                defer g.deinit();
+                var did_rename = false;
+                try g.writeManifestTracked("package:\n  name: demo\n  version: 0.3.0\n", &did_rename);
+            }
+            {
+                var gr = try Generation.openRead(a, io_h, jcfg);
+                defer gr.deinit();
+            }
+            _ = try Generation.recover(a, io_h, jcfg);
         }
     }.runWrite, .{ io, cfg });
     try std.testing.expect(runs >= 2);

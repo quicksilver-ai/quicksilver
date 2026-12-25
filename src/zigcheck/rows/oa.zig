@@ -312,7 +312,6 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "src/encoder.zig" },
-            .{ .path = "src/mlx_compat/mlx.zig" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -723,9 +722,10 @@ test "OA-V1, OA-V1-W, OA-V1-OLD, OA-V1-Z2: validate* camel_prefix semantics, wit
         }
     }
 
-    // 3. Live OA-V1-OLD row confines unticketed Encoder dispatch methods to encoder.zig + mlx.zig
-    //    and refuses unauthorized callers in op files; live OA-V1-Z2 confines backend dispatch symbols
-    //    below Encoder to src/encoder.zig + src/backend/*.zig.
+    // 3. Live OA-V1-OLD row confines unticketed Encoder dispatch methods to encoder.zig alone
+    //    (after #566 T1M migrated mlx.zig) and refuses unauthorized callers in op files and
+    //    mlx.zig; live OA-V1-Z2 confines backend dispatch symbols below Encoder to
+    //    src/encoder.zig + src/backend/*.zig.
     {
         var oa_old: ?zc.Row = null;
         var oa_z2: ?zc.Row = null;
@@ -741,16 +741,17 @@ test "OA-V1, OA-V1-W, OA-V1-OLD, OA-V1-Z2: validate* camel_prefix semantics, wit
             .{ .src = "pub fn bad(enc: anytype) !void { try enc.dispatchThreadgroups(.{1,1,1}, .{1,1,1}); }\n", .col = 42 },
             .{ .src = "pub fn bad(enc: anytype) !void { try enc.dispatchThreads(.{1,1,1}, .{1,1,1}); }\n", .col = 42 },
         };
-        for (bad_old_cases) |c| {
-            var st_o = try zc.rules.RunState.init(a, &single_old, NO_ALLOW);
-            defer st_o.deinit(a);
-            var r_o: zc.Report = .{};
-            defer r_o.deinit(a);
-            try zc.rules.checkBytes(a, "src/encoder.zig", "pub const ok = 1;\n", &single_old, NO_ALLOW, &st_o, &r_o);
-            try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", "pub const ok = 1;\n", &single_old, NO_ALLOW, &st_o, &r_o);
-            try zc.rules.checkBytes(a, "src/ops.zig", c.src, &single_old, NO_ALLOW, &st_o, &r_o);
-            try st_o.finalize(a, &single_old, NO_ALLOW, &r_o);
-            try expectSingleFinding(&r_o, "OA-V1-OLD", 1, c.col, "bad");
+        for ([_][]const u8{ "src/ops.zig", "src/mlx_compat/mlx.zig" }) |bad_path| {
+            for (bad_old_cases) |c| {
+                var st_o = try zc.rules.RunState.init(a, &single_old, NO_ALLOW);
+                defer st_o.deinit(a);
+                var r_o: zc.Report = .{};
+                defer r_o.deinit(a);
+                try zc.rules.checkBytes(a, "src/encoder.zig", "pub const ok = 1;\n", &single_old, NO_ALLOW, &st_o, &r_o);
+                try zc.rules.checkBytes(a, bad_path, c.src, &single_old, NO_ALLOW, &st_o, &r_o);
+                try st_o.finalize(a, &single_old, NO_ALLOW, &r_o);
+                try expectSingleFinding(&r_o, "OA-V1-OLD", 1, c.col, "bad");
+            }
         }
 
         var row_z2 = oa_z2.?;

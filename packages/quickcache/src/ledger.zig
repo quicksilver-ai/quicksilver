@@ -325,6 +325,8 @@ pub const Ledger = struct {
     owner_thread: ?std.Thread.Id,
     queue_bound: bool = false,
     bound_queue_id: u64 = 0,
+    pool_bound: bool = false,
+    bound_pool_id: u64 = 0,
     closed: bool = false,
     faulted: bool = false,
 
@@ -452,6 +454,36 @@ pub const Ledger = struct {
         if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
         self.queue_bound = true;
         self.bound_queue_id = queue_id;
+    }
+
+    /// Pure read-only pre-check before a `KvPool` allocates GPU buffers (`#409` K11).
+    /// Verifies owner thread, open/non-faulted ledger state, queue compatibility, and that no
+    /// `KvPool` has ever been bound to this ledger (live or after a prior pool's `deinit`).
+    pub fn checkBindPool(self: *const Ledger, queue_id: u64) Error!void {
+        try self.checkOwnerThread();
+        if (self.closed or self.faulted) return Error.InvalidState;
+        if (queue_id == 0) return Error.InvalidArgument;
+        if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
+        if (self.pool_bound) return Error.InvalidState;
+    }
+
+    /// Permanently bind this ledger to a single GPU `KvPool` (`pool_id != 0`, `#409` K11).
+    /// Because committed page bytes live exclusively in that backing `KvPool`, once bound no
+    /// second `KvPool` (live or after `pool1.deinit()`) may attach to this ledger.
+    /// Atomically validates and binds both queue affinity and pool identity.
+    pub fn bindPool(self: *Ledger, queue_id: u64, pool_id: u64) Error!void {
+        try self.checkOwnerThread();
+        if (self.closed or self.faulted) return Error.InvalidState;
+        if (queue_id == 0 or pool_id == 0) return Error.InvalidArgument;
+        if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
+        if (self.pool_bound) {
+            if (self.bound_pool_id != pool_id) return Error.InvalidState;
+            return;
+        }
+        self.queue_bound = true;
+        self.bound_queue_id = queue_id;
+        self.pool_bound = true;
+        self.bound_pool_id = pool_id;
     }
 
     /// Close the ledger. Refuses while any lease is still active (P08).

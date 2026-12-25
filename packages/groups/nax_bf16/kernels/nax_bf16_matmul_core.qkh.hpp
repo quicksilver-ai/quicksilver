@@ -95,7 +95,7 @@ struct Bf16DenseWeightLoader {
 struct NaxBf16StoreBf16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        const qs_bf16 out = qs_bf16_from_f32_hw(v);
         ctx.qs__op_y_out[ctx.col_idx] = out;
         return out;
     }
@@ -121,7 +121,7 @@ struct NaxBf16StoreBf16 {
             auto dT = op.template get_destination_cooperative_tensor<TA, TB, bfloat>();
             for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
                 if (cT.is_valid_element(i)) {
-                    dT[i] = bfloat(cT[i]);
+                    dT[i] = qs_f32_to_nbf16(cT[i]);
                 }
             }
             metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tC(
@@ -135,7 +135,7 @@ struct NaxBf16StoreBf16 {
                 auto dT = op.template get_destination_cooperative_tensor<TA, TB, bfloat>();
                 for (ushort i = 0, cap = ushort(cT.get_capacity()); i < cap; ++i) {
                     if (cT.is_valid_element(i)) {
-                        dT[i] = bfloat(cT[i]);
+                        dT[i] = qs_f32_to_nbf16(cT[i]);
                     }
                 }
                 metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tC(
@@ -151,7 +151,7 @@ struct NaxBf16StoreBf16 {
                         const int col = (int)ids[0];
                         const int row = (int)ids[1];
                         if (row < m_len && col < n_len) {
-                            y_ptr[(size_t)(m0 + row) * (size_t)N + (size_t)(n0 + col)] = bfloat(cT[i]);
+                            y_ptr[(size_t)(m0 + row) * (size_t)N + (size_t)(n0 + col)] = qs_f32_to_nbf16(cT[i]);
                         }
                     }
                 }

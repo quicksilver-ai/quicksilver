@@ -21,6 +21,7 @@ const Slot = struct {
     path: [:0]const u8,
     parent: ?[]const u8,
     keep: bool,
+    published: bool = false,
     legacy_store_pin: bool = false,
 };
 
@@ -81,19 +82,24 @@ fn protect(slots: *Slots, start: ?[]const u8) !void {
     }
 }
 
-// A slot with unknown metadata, a `<slot>/.pin` marker (outside the hashed
-// `store/` tree so pinning never breaks rollback digests), or an incomplete
-// staging tree is retained. Only published snapshots have an embedded lock.
+// A slot with unknown metadata or a `<slot>/.pin` marker (outside the hashed
+// `store/` tree so pinning never breaks rollback digests) is always retained.
+// Unpublished staging slots (no `store/.qpk-lock`) are guaranteed abandoned from
+// a crashed install ONLY while holding the exclusive project lock (or in `--dry-run`
+// under shared lock where nothing is deleted), so they are reclaimed instead of
+// leaking multi-GiB trees forever (#1522).
 // After `qpk rollback` swaps a slot's `store/`, its `<slot>/.pin` stays on the
 // slot and protects the generation now in that slot, and the displaced store
 // can point to its own slot, so reachability starts exclusively from real
 // roots, never from every predecessor reference.
-fn inspect(a: Allocator, path: [:0]const u8) !Slot {
-    var slot = Slot{ .path = path, .parent = null, .keep = true };
+fn inspect(a: Allocator, path: [:0]const u8, reclaim_unpublished: bool) !Slot {
+    var slot = Slot{ .path = path, .parent = null, .keep = true, .published = false };
     const store = try child(a, path, "store");
     if (try kind(a, store) != .directory) return slot;
     slot.parent = try previous(a, store);
-    if (try kind(a, try child(a, store, ".qpk-lock")) != .file) return slot;
+    const has_lock = (try kind(a, try child(a, store, ".qpk-lock"))) == .file;
+    slot.published = has_lock;
+    if (!has_lock and !reclaim_unpublished) return slot;
     // Any entry in `<slot>/` other than `store`, `lock`, or `digest` — including
     // `<slot>/.pin` — keeps the slot retained.
     var dir = try fsopen.openDir(a, fsopen.CWD, path, .{ .source = .project, .max_bytes = 0 });
@@ -117,8 +123,14 @@ fn sweepTrashNonFatal(a: Allocator, dir_fd: fsopen.Fd) void {
 }
 
 pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
-    var gen = try fetcher.openGeneration(allocator, io);
+    var gen = if (dry_run)
+        try fetcher.openGenerationRead(allocator, io)
+    else
+        try fetcher.openGenerationWrite(allocator, io);
     defer gen.deinit();
+    if (!dry_run and !gen.holdsWriteLock()) return error.LockRequired;
+    const reclaim_unpublished = dry_run or gen.holdsWriteLock();
+
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -141,7 +153,7 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
     if (partial_st != null) {
         var remaining_other: usize = 0;
         {
-            var pdir = try fsopen.openDirBeneath(a, dir.fd, hf_partial_dir_name);
+            var pdir = try fsopen.openDirModeTolerantAt(a, dir.fd, hf_partial_dir_name, !dry_run);
             defer pdir.close();
             var stale_partials: std.ArrayListUnmanaged([]u8) = .empty;
             var pit = try fsopen.iterate(a, pdir.fd);
@@ -172,6 +184,7 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
     }
 
     var slots: Slots = .empty;
+    var has_published_slot = false;
     {
         var it = try fsopen.iterate(a, dir.fd);
         defer it.deinit();
@@ -179,7 +192,9 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
             if (entry.kind != .directory or !validId(entry.name)) continue;
             const id = try a.dupe(u8, entry.name);
             const path = try child(a, history, id);
-            try slots.put(a, id, try inspect(a, path));
+            const inspected = try inspect(a, path, reclaim_unpublished);
+            if (inspected.published) has_published_slot = true;
+            try slots.put(a, id, inspected);
         }
     }
 
@@ -187,27 +202,32 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
     // `.qpk-previous`, e.g. `init` + `runtime use`), return the report with exit 0.
     if (slots.count() == 0) return report;
 
-    // No active pointer, no safe basis for deleting history slots.
-    var opened_live = try store_mod.Store.open(a, ".", .live);
-    defer opened_live.deinit(a);
-    const live_st = switch (opened_live) {
-        .ok => |*s| s,
-        .missing => |issue| {
-            std.debug.print("qpk gc: store path {s} ({s})\n", .{ issue.reason, issue.path });
-            return error.MissingActiveStore;
-        },
-        .wrong_type => |issue| {
-            std.debug.print("qpk gc: store path {s} ({s})\n", .{ issue.reason, issue.path });
-            return error.PathEscape;
-        },
-        .unreadable => |issue| {
-            std.debug.print("qpk gc: store path {s} ({s})\n", .{ issue.reason, issue.path });
-            return error.IoFailed;
-        },
-    };
-    const head = try previousAt(a, live_st.fd) orelse return error.MissingActiveGeneration;
-    // Complete all checks and mark every protected chain before unlinking.
-    try protect(&slots, head);
+    // Published slots require the live `.quickpack/.qpk-previous` pointer so reachable
+    // history is never deleted. When ONLY abandoned unpublished staging slots exist
+    // (e.g., first-ever install was SIGKILLed before `.quickpack` existed), reclaim them
+    // directly under the exclusive project lock.
+    if (has_published_slot) {
+        var opened_live = try store_mod.Store.open(a, ".", .live);
+        defer opened_live.deinit(a);
+        const live_st = switch (opened_live) {
+            .ok => |*s| s,
+            .missing => |issue| {
+                std.debug.print("qpk gc: store path {s} ({s})\n", .{ issue.reason, issue.path });
+                return error.MissingActiveStore;
+            },
+            .wrong_type => |issue| {
+                std.debug.print("qpk gc: store path {s} ({s})\n", .{ issue.reason, issue.path });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                std.debug.print("qpk gc: store path {s} ({s})\n", .{ issue.reason, issue.path });
+                return error.IoFailed;
+            },
+        };
+        const head = try previousAt(a, live_st.fd) orelse return error.MissingActiveGeneration;
+        // Complete all checks and mark every protected chain before unlinking.
+        try protect(&slots, head);
+    }
     var roots = slots.iterator();
     while (roots.next()) |entry| {
         if (entry.value_ptr.keep) try protect(&slots, entry.value_ptr.parent);

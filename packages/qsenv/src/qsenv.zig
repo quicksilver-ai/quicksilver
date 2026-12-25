@@ -138,15 +138,15 @@ pub const VarId = enum(usize) {
     // ── libquicksilver Metal background pre-warm opt-out (#1477) ─────────────
     no_prewarm = 26,
 
-    // ── libquicksilver mx.compile (#1351) ────────────────────────────────────
-    mlx_compile_wait = 27,
-
     // ── libquicksilver KV cache buffers (#1514) ──────────────────────────────
-    kv_trace = 28,
-    kv_exact = 29,
+    kv_trace = 27,
+    kv_exact = 28,
 
     // ── libquicksilver capacity wait spin (#1452) ────────────────────────────
-    capacity_spin_us = 30,
+    capacity_spin_us = 29,
+
+    // ── libquicksilver opt-in int8 quantized_matmul (#1501) ──────────────────
+    mlx_enable_int8_qmm = 30,
 };
 
 pub const VarSpec = struct {
@@ -470,16 +470,6 @@ pub const TABLE = [_]VarSpec{
         .doc = "Disable background pre-warming of precompiled Metal libraries and hot LLM pipelines on first MLX GPU runtime init (`1` = disabled, `0` = enabled).",
     },
     .{
-        .id = .mlx_compile_wait,
-        .name = "QUICKSILVER_COMPILE_WAIT",
-        .kind = .bool_01,
-        .images = .{ .libquicksilver = true },
-        .default_bool = false,
-        .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/mlx_compat/compile_kernel.zig (whenMissing)",
-        .doc = "What the first call of an `mlx_compile` function does while a kernel for its fused operations is not built: `0` = run them one by one and build it in the background, `1` = wait for it, as MLX does.",
-    },
-    .{
         .id = .kv_trace,
         .name = "QUICKSILVER_KV_TRACE",
         .kind = .bool_01,
@@ -507,9 +497,19 @@ pub const TABLE = [_]VarSpec{
         .default_uint = 2000,
         .min_uint = 0,
         .max_uint = 10_000,
-        .grammar_hint = "u32 microseconds (`0`..=`10000`)",
+        .grammar_hint = "microseconds (`0`..=`10000`)",
         .consumer = "src/mlx_compat/mlx.zig (Runtime.initInPlace -> HoldContext.setCapacitySpinNs)",
-        .doc = "Bounded spin duration in microseconds before sleeping in `HoldContext.waitForCapacity` on macOS (`0` = disabled, pure `pthread_cond_wait`). Prevents Apple Silicon CLPC GPU clock drops between decode command buffers (#1452).",
+        .doc = "For `mlx_*` contexts only: how long `HoldContext.waitForCapacity` spins on macOS before it sleeps (`0` = no spin; release builds then wait on the condition variable). Other contexts never spin. Added for #1452, to keep the Apple GPU clock and power controller (CLPC) from lowering the GPU clock between decode command buffers.",
+    },
+    .{
+        .id = .mlx_enable_int8_qmm,
+        .name = "MLX_ENABLE_INT8_QMM",
+        .kind = .bool_01,
+        .images = .{ .libquicksilver = true },
+        .default_bool = false,
+        .grammar_hint = "`0` \\| `1`",
+        .consumer = "src/mlx_compat/mlx.zig (effectiveEnableInt8Qmm)",
+        .doc = "Enable opt-in int8-activation NAX affine `quantized_matmul` (`qmm_int_nax`, matching Stock MLX `MLX_ENABLE_INT8_QMM`; `1` = enabled, `0` = disabled, default `0`) (#1501).",
     },
 };
 
@@ -690,10 +690,10 @@ pub const Config = struct {
     mlx_enable_tf32: bool = defaultValue(.mlx_enable_tf32),
     mlx_disable_compile: bool = defaultValue(.mlx_disable_compile),
     no_prewarm: bool = defaultValue(.no_prewarm),
-    mlx_compile_wait: bool = defaultValue(.mlx_compile_wait),
     kv_trace: bool = defaultValue(.kv_trace),
     kv_exact: bool = defaultValue(.kv_exact),
     capacity_spin_us: u64 = defaultValue(.capacity_spin_us),
+    mlx_enable_int8_qmm: bool = defaultValue(.mlx_enable_int8_qmm),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -803,10 +803,10 @@ pub const Config = struct {
             .mlx_enable_tf32 => cfg.mlx_enable_tf32 = parsed,
             .mlx_disable_compile => cfg.mlx_disable_compile = parsed,
             .no_prewarm => cfg.no_prewarm = parsed,
-            .mlx_compile_wait => cfg.mlx_compile_wait = parsed,
             .kv_trace => cfg.kv_trace = parsed,
             .kv_exact => cfg.kv_exact = parsed,
             .capacity_spin_us => cfg.capacity_spin_us = parsed,
+            .mlx_enable_int8_qmm => cfg.mlx_enable_int8_qmm = parsed,
         }
     }
 
@@ -841,10 +841,10 @@ pub const Config = struct {
             .mlx_enable_tf32 => self.mlx_enable_tf32,
             .mlx_disable_compile => self.mlx_disable_compile,
             .no_prewarm => self.no_prewarm,
-            .mlx_compile_wait => self.mlx_compile_wait,
             .kv_trace => self.kv_trace,
             .kv_exact => self.kv_exact,
             .capacity_spin_us => self.capacity_spin_us,
+            .mlx_enable_int8_qmm => self.mlx_enable_int8_qmm,
         };
     }
 
@@ -880,10 +880,10 @@ pub const Config = struct {
             .mlx_enable_tf32 => next.mlx_enable_tf32 = val,
             .mlx_disable_compile => next.mlx_disable_compile = val,
             .no_prewarm => next.no_prewarm = val,
-            .mlx_compile_wait => next.mlx_compile_wait = val,
             .kv_trace => next.kv_trace = val,
             .kv_exact => next.kv_exact = val,
             .capacity_spin_us => next.capacity_spin_us = val,
+            .mlx_enable_int8_qmm => next.mlx_enable_int8_qmm = val,
         }
         return next;
     }
@@ -931,7 +931,7 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
         \\
         \\- An unset variable or an empty string (`""`) gives the table default (`${X:-}` shell convention).
         \\- **Boolean (`0` | `1`)**: exact `"0"` or `"1"` only (no whitespace trimming, no `"true"` / `"false"` / `"on"` / `"off"`).
-        \\- **Unsigned integer**: ASCII decimal digits only, within `[min, max]` (no trimming, no clamping, no overflow). Used by `QUICKSILVER_WARM_POOL_MB` and `QSRV_MEMORY_BUDGET_MB` (MiB, `0`..`4294967295`).
+        \\- **Unsigned integer**: ASCII decimal digits only, within `[min, max]` (no trimming, no clamping, no overflow). The Grammar column of each unsigned integer row gives its unit and range.
         \\- **Enum**: exact lowercase token from the documented set.
         \\- **Path / string / formula**: any non-empty string. `libquicksilver` also validates `QPK_SETTING_CUDA_RMS_THREADS` as a chip-independent RMS thread formula on the first configuration load.
         \\- Malformed non-empty values fail closed. `libquicksilver` returns `Error.InvalidEnvValue` with a diagnostic naming the variable; `qpk`, `qsrv`, and `quickdevice` print the variable name and expected grammar, then exit with status 2. Path values that pass `qsenv` parsing can still fail at use (for example `ProjectOverlayNotCompleteProfile` or `InvalidEndpoint`).

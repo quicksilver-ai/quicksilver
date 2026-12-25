@@ -141,7 +141,7 @@ struct NaxBf16MoeCore {
             const int rem = K - (k0 + a_col);
 #pragma clang loop unroll(full)
             for (int j = 0; j < 8; ++j) {
-                dst[j] = (j < rem) ? src[j] : bfloat(0.0f);
+                dst[j] = (j < rem) ? src[j] : qs_f32_to_nbf16(0.0f);
             }
         } else {
             *reinterpret_cast<threadgroup uint4*>(dst) = uint4(0u);

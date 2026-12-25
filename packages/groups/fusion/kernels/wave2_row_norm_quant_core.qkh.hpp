@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Portable C++14 Wave 2A Row-Reduction / Norm / FWHT / Activation-Quant KGDAG Core (`RowNormQuantCore`)
 // plus swappable row-op & epilogue hooks (Metal MSL, CUDA/NVPTX, AMD HIP, Host).
-// Reuses single-owner `qs_fwht::{splitmix64_sign, fwht256_in_reg, block256_quant_scale, quant_i8_elem, precise_div_f32}`
-// and `qs_simd32_{sum,max}_precise` / `qs_rsqrt_precise` from `qs_kernel.h` — zero duplicated math.
+// Reuses single-owner `qs_fwht::{splitmix64_sign, fwht256_in_reg, block256_quant_scale, precise_div_f32}`,
+// `qs_round_rne_clamp_i8_turbonax` (shared with `MOE-11` / `LIN-04` B256F quant), and
+// `qs_simd32_{sum,max}_precise` / `qs_rsqrt_precise` from `qs_kernel.h` — zero duplicated math.
 // Compile-time policy tag `Binding::store_t::kRowOp` eliminates unused modes with zero runtime branch overhead.
 // Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
@@ -636,7 +637,8 @@ struct Wave2Row2DStoreBf16 {
 
 template <typename CtxT>
 static QS_DEVICE QS_FORCEINLINE qs_i8 qs_wave2_store_quant_i8(float scaled, QS_CONST_REF(CtxT) ctx) {
-    const qs_i8 q8 = qs_fwht::quant_i8_elem(scaled);
+    // Matches `MOE-11` / `LIN-04` B256F TurboNAX policy (`NaN -> -127` bit-identical to prior `qs_fwht::quant_i8_elem`).
+    const qs_i8 q8 = qs_round_rne_clamp_i8_turbonax(scaled);
     const qs_u64 off = (qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx;
     ctx.qs__op_x_q[off] = q8;
     return q8;

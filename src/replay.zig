@@ -923,6 +923,9 @@ pub const ReplayGraph = struct {
                         mode_u8,
                     );
                     enc.dispatch_count += @intCast(self.baked_cmds.items.len);
+                    for (self.cmds.items) |cmd| {
+                        encoder.recordLiveDispatchKernelId(cmd.pso.kernel_id);
+                    }
                     return;
                 }
             }

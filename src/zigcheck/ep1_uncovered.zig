@@ -100,7 +100,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "makeUniqueStagingDir" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "makeUniqueStagingDirIn" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "moveCheckoutInto" },
-    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "openGeneration" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "openScanView" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "pruneStore" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "removeEntryAt" },

@@ -1544,7 +1544,7 @@ test "gpu: #667 qs_elem_slice1 isfinite (bf16, f16) contiguous + strided exact" 
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // 1. qs_isfinite_bf16: finite (+/-0, normal, subnormal, max), +/-inf, +qNaN, -sNaN.
+    // 1. bf16 isfinite: finite (+/-0, normal, subnormal, max), +/-inf, +qNaN, -sNaN.
     const bf_bits = [_]u16{
         0x0000, // +0.0 (finite)
         0x8000, // -0.0 (finite)
@@ -1578,7 +1578,7 @@ test "gpu: #667 qs_elem_slice1 isfinite (bf16, f16) contiguous + strided exact" 
         }
     }
 
-    // 2. qs_isfinite_f16: finite (+/-0, normal, subnormal, max), +/-inf, +qNaN, -sNaN.
+    // 2. f16 isfinite: finite (+/-0, normal, subnormal, max), +/-inf, +qNaN, -sNaN.
     const f16_bits = [_]u16{
         0x0000, // +0.0 (finite)
         0x8000, // -0.0 (finite)
@@ -2749,7 +2749,7 @@ test "gpu: #667 qs_elem_slice2 pad (u8, u64) strided constant + edge exact" {
     const lo = [_]c_int{ 2, 1 };
     const hi = [_]c_int{ 1, 3 };
 
-    // 1. qs_pad_u8 (constant + edge)
+    // 1. u8 pad (constant + edge)
     {
         var back: [3 * 7]u8 = undefined;
         for (&back, 0..) |*v, i| v.* = @intCast(0x20 + i * 7);
@@ -2785,7 +2785,7 @@ test "gpu: #667 qs_elem_slice2 pad (u8, u64) strided constant + edge exact" {
         }
     }
 
-    // 2. qs_pad_u64 (constant with full 64-bit pad value + edge)
+    // 2. u64 pad (constant with full 64-bit pad value + edge)
     {
         var back: [3 * 7]u64 = undefined;
         for (&back, 0..) |*v, i| {
@@ -3161,7 +3161,7 @@ test "gpu: #667 qs_elem_tail movement & tile (where_u32, pad_u32, tile_general_u
         };
     }
 
-    // 2. qs_pad_u32 (constant + edge pad on [2, 3] -> [4, 6])
+    // 2. u32 pad (constant + edge pad on [2, 3] -> [4, 6])
     {
         const src_h = [_]u32{ 11, 22, 33, 44, 55, 66 };
         const pv: u32 = 0xDEAD_BEEF;
@@ -3193,7 +3193,7 @@ test "gpu: #667 qs_elem_tail movement & tile (where_u32, pad_u32, tile_general_u
         };
     }
 
-    // 3. qs_tile_general_u32 ([2, 3] tiled by [2, 3] -> [4, 9]; 3*4=12B not 16B aligned -> bypasses tile_vec16)
+    // 3. u32 general tile ([2, 3] tiled by [2, 3] -> [4, 9]; 3*4=12B non-16B-aligned inner width)
     {
         const src_h = [_]u32{ 101, 202, 303, 404, 505, 606 };
         const reps = [_]c_int{ 2, 3 };
@@ -3371,7 +3371,7 @@ test "gpu: #667 qs_elem_tail unary_bool, logical_bool, isfinite_f32, cmp_f32, bi
         try std.testing.expectEqualSlices(bool, &.{ false, true, true, true }, try elemTailRead(bool, or_ab, 4));
     }
 
-    // 2. qs_isfinite_f32 (finite, ±0.0, subnormal, ±inf, ±NaN)
+    // 2. f32 isfinite (finite, ±0.0, subnormal, ±inf, ±NaN)
     {
         const x_h = [_]f32{ 0.0, -0.0, 1.5, -1e-40, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), -std.math.nan(f32) };
         const xa = try mlxLiteral(&case, "isfin_f32", f32, .float32, &.{@intCast(x_h.len)}, &x_h, .default_inner_unit);
@@ -3486,9 +3486,8 @@ test "gpu: #667 qs_elem_tail unary_bool, logical_bool, isfinite_f32, cmp_f32, bi
 }
 
 // ============================================================================
-// #667 quickgroup-elem Slice 3b (#653): 6 remaining copy-into-slice / tile
-// kernels (qs_copy_into_slice_{u8,u64}, qs_tile_general_{u8,u16,u64},
-// qs_tile_vec16)
+// #667 Slice 3b (#653): copy-into-slice / tile coverage (u8, u16, u64,
+// strided non-16B-aligned and 16B-aligned contiguous inner dims)
 // ============================================================================
 
 fn elemSlice3bExpectShape(arr: qs.mlx.mlx_array, expected: []const c_int) !void {
@@ -3586,8 +3585,8 @@ test "gpu: #667 qs_elem_slice3b tile (general u8/u16/u64 + vec16) padded/strided
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // 1-3. qs_tile_general_{u8,u16,u64}: non-16B-aligned inner widths (5B, 10B, 24B) + transposed
-    //      strided inputs guarantee bypass of qs_tile_vec16 and exercise qs_tile_coord strides.
+    // 1-3. u8/u16/u64 general tile: non-16B-aligned inner widths (5B, 10B, 24B) + transposed
+    //      strided inputs exercise general strided coordinate strides.
     const GenHelper = struct {
         fn run(case_ptr: *test_operands.Case, comptime T: type, dt: qs.DType, comptime C: usize, seed: u64, stream: m.mlx_stream) !void {
             // Backing [2, C+2, 5] -> slice [0..2, 1..C+1, 1..4] -> [2, C, 3] -> transpose [0, 2, 1] -> [2, 3, C]
@@ -3632,7 +3631,7 @@ test "gpu: #667 qs_elem_slice3b tile (general u8/u16/u64 + vec16) padded/strided
     try GenHelper.run(&case, u16, .uint16, 5, 0x2200, s); // inner = 10B
     try GenHelper.run(&case, u64, .uint64, 3, 0x8000_0001, s); // inner = 24B
 
-    // 4. qs_tile_vec16: 16B-aligned contiguous inner dim (16 uint16 = 32B) with padded 16B-aligned
+    // 4. 16B-aligned tile: contiguous inner dim (16 uint16 = 32B) with padded 16B-aligned
     //    outer stride ([2, 5, 16] sliced to [2, 3, 16] -> outer stride 160B, 16B-aligned non-zero offset).
     //    Exercises both rep[last]==1 (out_inner_v4 == in_inner_v4) and rep[last]==3 (col % in_inner_v4).
     {
@@ -4512,7 +4511,7 @@ test "gpu: #1369 part2 #14 isfinite/pad-edge/tile/sdpa-d48 dispatch 0 quickgroup
         try std.testing.expectEqual(elem_before, m.elemPsoDispatchCountForTest());
     }
 
-    // #14e: bf16 SDPA D=48 with sinks + causal mask (previously fell through to qs_sdpa_masked_mlx_bf16 / 2pass).
+    // #14e: bf16 SDPA D=48 with sinks + causal mask (must stay on Stock MLX SDPA, zero elem dispatches).
     {
         const elem_before = m.elemPsoDispatchCountForTest();
         var q_h: [1 * 4 * 2 * 48]u16 = undefined;

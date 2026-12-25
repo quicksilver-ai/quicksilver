@@ -16,26 +16,6 @@ const OwnerProbeParams = extern struct {
     _pad: u32 = 0,
 };
 
-fn f16BitsToF32Ref(bits: u16) u32 {
-    const sign: u32 = @as(u32, bits & 0x8000) << 16;
-    var exp: u32 = (bits >> 10) & 0x1F;
-    var mant: u32 = bits & 0x03FF;
-    if (exp == 0) {
-        if (mant == 0) return sign;
-        exp = 113;
-        while ((mant & 0x0400) == 0) {
-            mant <<= 1;
-            exp -= 1;
-        }
-        mant &= 0x03FF;
-        return sign | (exp << 23) | (mant << 13);
-    }
-    if (exp == 31) {
-        return sign | 0x7F80_0000 | (mant << 13);
-    }
-    return sign | ((exp + 112) << 23) | (mant << 13);
-}
-
 fn f32ToOrdRef(bits: u32, fp32_mode: common.Fp32SubnormalMode) u32 {
     // Metal `qs_f32_to_ord` checks `if (x == 0.0f) x = 0.0f;`, which matches subnormals on `.ftz`
     // (DAZ) hosts and matches only +/-0.0 on `.ieee_subnormals` hosts.
@@ -94,14 +74,18 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         want_fp8[i] = @bitCast(qf.codecs.float_fp8.decodeFp8E4M3(@intCast(i)));
     }
 
-    // 2. f16 -> f32: all 65536 codes vs exact IEEE bit conversion.
+    // 2. f16 -> f32: all 65536 codes vs exact IEEE bit conversion (`f16BitsToF32Sw` CPU twin).
     const f16_codes = try std.testing.allocator.alloc(u16, 65536);
     defer std.testing.allocator.free(f16_codes);
     const want_f16 = try std.testing.allocator.alloc(u32, 65536);
     defer std.testing.allocator.free(want_f16);
+    const want_f16_hw = try std.testing.allocator.alloc(u32, 65536);
+    defer std.testing.allocator.free(want_f16_hw);
     for (0..65536) |i| {
-        f16_codes[i] = @intCast(i);
-        want_f16[i] = f16BitsToF32Ref(@intCast(i));
+        const bits: u16 = @intCast(i);
+        f16_codes[i] = bits;
+        want_f16[i] = qf.codecs.common.f16BitsToF32Sw(bits);
+        want_f16_hw[i] = qf.codecs.common.f16BitsToF32Hw(bits);
     }
 
     // 3. Edge f32 set covering +-0, +-subnormals, normals, RNE ties, +-127.5, +-inf, +-qNaN, +-sNaN.
@@ -109,30 +93,46 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
     var want_bf_rne: [edge_f32.len]u16 = undefined;
     var want_ord: [edge_f32.len]u32 = undefined;
     var want_i8_round: [edge_f32.len]i8 = undefined;
-    var want_i8_quant: [edge_f32.len]i8 = undefined;
+    var want_i8_turbonax: [edge_f32.len]i8 = undefined;
+    var want_u2: [edge_f32.len]u32 = undefined;
+    var want_s4_bias8: [edge_f32.len]u32 = undefined;
     for (edge_f32, 0..) |bits, i| {
         const f: f32 = @bitCast(bits);
         want_bf_rne[i] = qs.f32ToBf16(f);
         want_ord[i] = f32ToOrdRef(bits, fp32_mode);
-        if (std.math.isNan(f)) {
-            want_i8_round[i] = 0;
-            want_i8_quant[i] = -127;
-        } else if (f >= 127.0) {
-            want_i8_round[i] = 127;
-            want_i8_quant[i] = 127;
-        } else if (f <= -127.0) {
-            want_i8_round[i] = -127;
-            want_i8_quant[i] = -127;
-        } else {
-            // Ties-to-even for exact half-integers.
-            const fl = @floor(f);
-            const frac = f - fl;
-            const bi: i32 = @intFromFloat(fl);
-            const rne_i: i32 = if (frac > 0.5 or (frac == 0.5 and (@mod(bi, 2) != 0))) bi + 1 else bi;
-            const clamped: i8 = @intCast(std.math.clamp(rne_i, -127, 127));
-            want_i8_round[i] = clamped;
-            want_i8_quant[i] = clamped;
-        }
+        want_i8_round[i] = qf.codecs.common.roundRneClampI8(f);
+        want_i8_turbonax[i] = qf.codecs.common.roundRneClampI8Turbonax(f);
+        want_u2[i] = qf.codecs.common.quantRneU2(f);
+        want_s4_bias8[i] = qf.codecs.common.quantRneS4Bias8(f);
+    }
+
+    // 4. Edge i32 set covering 0, +-1, small exact integers, RNE ties, double-rounding traps
+    //    (e.g. 0x0102_FFFF where i32->f32->bf16 would double-round), INT32_MAX, and INT32_MIN.
+    const edge_i32 = [_]i32{
+        0,
+        1,
+        -1,
+        127,
+        -127,
+        255,
+        256,
+        257,
+        258,
+        259,
+        -257,
+        -259,
+        0x00FF_FFFF,
+        0x0100_FFFF,
+        0x0101_0000,
+        0x0102_FFFF,
+        0x0103_0000,
+        -0x0102_FFFF,
+        std.math.maxInt(i32),
+        std.math.minInt(i32),
+    };
+    var want_i32_bf16: [edge_i32.len]u16 = undefined;
+    for (edge_i32, 0..) |v, i| {
+        want_i32_bf16[i] = qf.codecs.common.i32ToBf16Rne(v);
     }
 
     for (modes, 0..) |mode, mi| {
@@ -146,6 +146,11 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         });
         const pso_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = "qs_probe_f16_to_f32",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_f16_hw = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_f16_bits_to_f32_hw",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
@@ -164,8 +169,23 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_i8q = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = "qs_probe_quant_i8_elem",
+        const pso_i8t = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_round_rne_clamp_i8_turbonax",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_u2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_quant_rne_u2",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_s4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_quant_rne_s4_bias8",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_i32_bf = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_i32_to_nbf16",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
@@ -175,16 +195,23 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
 
         const in_f16 = try case.input("f16_codes", .uint16, &.{65536}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = f16_codes } });
         const out_f16 = try case.output("f16_out", .uint32, &.{65536}, .{ .layout = .packed_no_contract });
+        const out_f16_hw = try case.output("f16_hw_out", .uint32, &.{65536}, .{ .layout = .packed_no_contract });
 
         const in_edge = try case.input("edge_f32", .uint32, &.{edge_f32.len}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &edge_f32 } });
         const out_bf_rne = try case.output("bf_rne", .uint16, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
         const out_ord = try case.output("ord", .uint32, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
         const out_i8r = try case.output("i8_round", .int8, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
-        const out_i8q = try case.output("i8_quant", .int8, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
+        const out_i8t = try case.output("i8_turbonax", .int8, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
+        const out_u2 = try case.output("u2_quant", .uint32, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
+        const out_s4 = try case.output("s4_quant", .uint32, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
+
+        const in_i32 = try case.input("edge_i32", .int32, &.{edge_i32.len}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &edge_i32 } });
+        const out_i32_bf = try case.output("i32_bf16", .uint16, &.{edge_i32.len}, .{ .layout = .packed_no_contract });
 
         const p256: OwnerProbeParams = .{ .count = 256 };
         const p65k: OwnerProbeParams = .{ .count = 65536 };
         const pedge: OwnerProbeParams = .{ .count = edge_f32.len };
+        const pi32: OwnerProbeParams = .{ .count = edge_i32.len };
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -198,6 +225,12 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         enc.setPipeline(pso_f16);
         try enc.setTensorReadOnly(in_f16.tensor, 0);
         try enc.setTensor(out_f16.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &p65k, 2);
+        try enc.dispatchThreadgroups(.{ 256, 1, 1 }, .{ 256, 1, 1 });
+
+        enc.setPipeline(pso_f16_hw);
+        try enc.setTensorReadOnly(in_f16.tensor, 0);
+        try enc.setTensor(out_f16_hw.tensor, 1);
         try enc.setValue(OwnerProbeParams, &p65k, 2);
         try enc.dispatchThreadgroups(.{ 256, 1, 1 }, .{ 256, 1, 1 });
 
@@ -219,10 +252,28 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         try enc.setValue(OwnerProbeParams, &pedge, 2);
         try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_i8q);
+        enc.setPipeline(pso_i8t);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
-        try enc.setTensor(out_i8q.tensor, 1);
+        try enc.setTensor(out_i8t.tensor, 1);
         try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.setPipeline(pso_u2);
+        try enc.setTensorReadOnly(in_edge.tensor, 0);
+        try enc.setTensor(out_u2.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.setPipeline(pso_s4);
+        try enc.setTensorReadOnly(in_edge.tensor, 0);
+        try enc.setTensor(out_s4.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.setPipeline(pso_i32_bf);
+        try enc.setTensorReadOnly(in_i32.tensor, 0);
+        try enc.setTensor(out_i32_bf.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pi32, 2);
         try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
 
         enc.end();
@@ -230,10 +281,14 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
 
         try out_fp8.expectEqual(u32, &want_fp8);
         try out_f16.expectEqual(u32, want_f16);
+        try out_f16_hw.expectEqual(u32, want_f16_hw);
         try out_bf_rne.expectEqual(u16, &want_bf_rne);
         try out_ord.expectEqual(u32, &want_ord);
         try out_i8r.expectEqual(i8, &want_i8_round);
-        try out_i8q.expectEqual(i8, &want_i8_quant);
+        try out_i8t.expectEqual(i8, &want_i8_turbonax);
+        try out_u2.expectEqual(u32, &want_u2);
+        try out_s4.expectEqual(u32, &want_s4_bias8);
+        try out_i32_bf.expectEqual(u16, &want_i32_bf16);
         try case.finish();
     }
 }

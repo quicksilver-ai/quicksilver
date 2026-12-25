@@ -663,6 +663,33 @@ fn onlyHere(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
     return c.give(res, &.{c.mul(c.add(c.mul(x, c.num(1351)), c.num(1512)), x)});
 }
 
+/// `exp(tanh(x) * 0.37) / (x + 1.7)`: one kernel for it rounds differently from a kernel for each operation.
+fn rounds(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const x = c.arg(in, 0);
+    const e = c.do("mlx_exp", .{c.mul(c.do("mlx_tanh", .{x}), c.num(0.37))});
+    return c.give(res, &.{c.do("mlx_divide", .{ e, c.add(x, c.num(1.7)) })});
+}
+
+test "gpu: #1351 the first call of a compiled function gives the bits of a later call" {
+    var pool: Pool = .{};
+    defer pool.deinit();
+    var v: [4096]f32 = undefined;
+    for (&v, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i)) / 777;
+    const x = pool.of(f32, &v, &.{4096}, .float32);
+    const f = try Compiled.init(rounds, null, false);
+    defer f.deinit();
+    const before = stats().generated_total;
+    var first: [1]Array = undefined;
+    _ = try pool.apply(f.compiled, &.{x}, &first);
+    try expectEqual(before + 1, stats().generated_total);
+    try expectEqual(0, m.mlx_array_eval(first[0]));
+    _ = std.c.nanosleep(&.{ .sec = 2, .nsec = 0 }, null);
+    var later: [1]Array = undefined;
+    _ = try pool.apply(f.compiled, &.{x}, &later);
+    try sameArray(&pool, first[0], later[0]);
+}
+
 test "gpu: #1351 a kernel is built once for all functions and shapes with the same text" {
     var pool: Pool = .{};
     defer pool.deinit();
@@ -674,21 +701,13 @@ test "gpu: #1351 a kernel is built once for all functions and shapes with the sa
     var got: [1]Array = undefined;
     const builds = &m.compile_kernel.builds_total;
     const before = builds.load(.monotonic);
-    // Nobody waits: these run the operations one by one, while one kernel is built.
-    for (fs, 1..) |f, n| _ = try pool.apply(f.compiled, &.{pool.of(f32, v[0 .. 4 * n], &.{ 4, @intCast(n) }, .float32)}, &got);
     const kernels = stats().generated_total;
-    const x = pool.of(f32, v[0..60], &.{ 4, 15 }, .float32);
-    for (0..2000) |_| {
-        _ = try pool.apply(fs[0].compiled, &.{x}, &got);
-        if (stats().generated_total > kernels) break;
-        _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
-    } else return error.NeverBuilt;
-    // A shape that nobody called with before takes it at once.
-    const y = pool.of(f32, v[0..52], &.{ 4, 13 }, .float32);
-    const used = stats().generated_total;
-    _ = try pool.apply(fs[5].compiled, &.{y}, &got);
-    try expectEqual(used + 1, stats().generated_total);
+    // The first call waits for the kernel, and the other functions and shapes find it.
+    for (fs, 1..) |f, n| _ = try pool.apply(f.compiled, &.{pool.of(f32, v[0 .. 4 * n], &.{ 4, @intCast(n) }, .float32)}, &got);
+    try expectEqual(kernels + fs.len, stats().generated_total);
     try expectEqual(before + 1, builds.load(.monotonic));
+    const y = pool.of(f32, v[0..52], &.{ 4, 13 }, .float32);
+    _ = try pool.apply(fs[5].compiled, &.{y}, &got);
     var want: [1]Array = undefined;
     _ = try pool.apply(fs[5].plain, &.{y}, &want);
     try sameArray(&pool, want[0], got[0]);
@@ -1069,14 +1088,14 @@ const Shaped = struct {
 };
 
 /// The results for `then` of a function that was traced with `first`, on each way to run a group: as MLX's kernel, which has
-/// the shape that MLX gives, one by one, and one by one until the kernel is there.
+/// the shape that MLX gives, and one by one.
 fn sameOnEveryPath(f: Fn, shapeless: bool, first: []const Array, then: []const Array, want: ?[]const c_int) !void {
     var p: Pool = .{};
     defer p.deinit();
     defer m.compile_kernel.setWhenMissingForTest(null);
     var kernel: [3]Array = undefined;
     var n: usize = 0;
-    inline for (.{ .wait, .separate, .separate_meanwhile }) |mode| {
+    inline for (.{ .wait, .separate }) |mode| {
         m.compile_kernel.setWhenMissingForTest(mode);
         errdefer std.debug.print("{s}\n", .{@tagName(mode)});
         const c = try Compiled.init(f, null, shapeless);
@@ -1625,6 +1644,7 @@ test "gpu: #1351 a traced array that leaves its function has no value" {
 fn f64CpuTanhSigmoidAdd(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
     var c: Calc = .{};
     const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
     const x = c.arg(in, 0);
     const y = c.arg(in, 1);
     const tx = c.out();
@@ -1702,4 +1722,428 @@ test "gpu: #1295 compiled float64 CPU ops match stock with no host work during t
     defer f_gpu.deinit();
     try expectRefusal(f_gpu, &.{x1}, "[mlx_tanh] float64 is not supported on the GPU");
     try expectEqual(zeros_before, m.compile_trace.runs_on_zeros.load(.monotonic));
+}
+
+fn checkF64Compiled(f: Fn, args1: []const Array, args2: []const Array) !void {
+    var p: Pool = .{};
+    defer p.deinit();
+    const c = try Compiled.init(f, null, false);
+    defer c.deinit();
+    var want1: [16]Array = undefined;
+    var want2: [16]Array = undefined;
+    var got1: [16]Array = undefined;
+    var got2: [16]Array = undefined;
+    const n1 = try p.apply(c.plain, args1, &want1);
+    const n2 = try p.apply(c.plain, args2, &want2);
+    const zeros_before = m.compile_trace.runs_on_zeros.load(.monotonic);
+    try expectEqual(n1, try p.apply(c.compiled, args1, &got1));
+    try expectEqual(n2, try p.apply(c.compiled, args2, &got2));
+    try expectEqual(zeros_before, m.compile_trace.runs_on_zeros.load(.monotonic));
+    for (want1[0..n1], got1[0..n1]) |w, g| try sameArray(&p, w, g);
+    for (want2[0..n2], got2[0..n2]) |w, g| try sameArray(&p, w, g);
+}
+
+fn f64CpuElemAndCompare(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const x = c.arg(in, 0);
+    const y = c.arg(in, 1);
+    const neg = c.out();
+    const lnot = c.out();
+    const isf = c.out();
+    const cp = c.out();
+    const prod = c.out();
+    const eq = c.out();
+    const lt = c.out();
+    const land = c.out();
+    const lor = c.out();
+    const wh = c.out();
+    const q = c.out();
+    const r = c.out();
+    c.failed = c.failed or m.mlx_negative(neg, x, cpu) != 0;
+    c.failed = c.failed or m.mlx_logical_not(lnot, x, cpu) != 0;
+    c.failed = c.failed or m.mlx_isfinite(isf, x, cpu) != 0;
+    c.failed = c.failed or m.mlx_copy(cp, x, cpu) != 0;
+    c.failed = c.failed or m.mlx_multiply(prod, x, y, cpu) != 0;
+    c.failed = c.failed or m.mlx_equal(eq, x, y, cpu) != 0;
+    c.failed = c.failed or m.mlx_less(lt, x, y, cpu) != 0;
+    c.failed = c.failed or m.mlx_logical_and(land, x, y, cpu) != 0;
+    c.failed = c.failed or m.mlx_logical_or(lor, x, y, cpu) != 0;
+    c.failed = c.failed or m.mlx_where(wh, lt.*, x, y, cpu) != 0;
+    var dm = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(dm);
+    c.failed = c.failed or m.mlx_divmod(&dm, x, y, cpu) != 0;
+    if (!c.failed) {
+        c.failed = c.failed or m.mlx_vector_array_get(q, dm, 0) != 0;
+        c.failed = c.failed or m.mlx_vector_array_get(r, dm, 1) != 0;
+    }
+    return c.give(res, &.{ neg.*, lnot.*, isf.*, cp.*, prod.*, eq.*, lt.*, land.*, lor.*, wh.*, q.*, r.* });
+}
+
+fn f64CpuIndexSortSearch(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const x = c.arg(in, 0); // [2, 3] f64
+    const idx1 = c.arg(in, 1); // [2] int32
+    const idx2 = c.arg(in, 2); // [2, 2] int32
+    const seq = c.arg(in, 3); // [4] f64 sorted
+    const amax = c.out();
+    const amin = c.out();
+    const tk = c.out();
+    const tka = c.out();
+    const srt = c.out();
+    const asrt = c.out();
+    const ss = c.out();
+    c.failed = c.failed or m.mlx_argmax_axis(amax, x, 1, false, cpu) != 0;
+    c.failed = c.failed or m.mlx_argmin_axis(amin, x, 1, true, cpu) != 0;
+    c.failed = c.failed or m.mlx_take_axis(tk, x, idx1, 1, cpu) != 0;
+    c.failed = c.failed or m.mlx_take_along_axis(tka, x, idx2, 1, cpu) != 0;
+    c.failed = c.failed or m.mlx_sort_axis(srt, x, 1, cpu) != 0;
+    c.failed = c.failed or m.mlx_argsort_axis(asrt, x, 1, cpu) != 0;
+    c.failed = c.failed or m.mlx_searchsorted(ss, seq, x, "left", cpu) != 0;
+    return c.give(res, &.{ amax.*, amin.*, tk.*, tka.*, srt.*, asrt.*, ss.* });
+}
+
+fn f64CpuReduceScanSoftmax(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const x = c.arg(in, 0);
+    const ax = [_]c_int{1};
+    const rsum = c.out();
+    const rmax = c.out();
+    const rany = c.out();
+    const rall = c.out();
+    const lse = c.out();
+    const sm = c.out();
+    const cs = c.out();
+    const cp = c.out();
+    const cmx = c.out();
+    const cmn = c.out();
+    const opt_none = m.mlx_optional_dtype.none();
+    c.failed = c.failed or m.mlx_sum_axes(rsum, x, &ax, 1, false, cpu) != 0;
+    c.failed = c.failed or m.mlx_max_axes(rmax, x, &ax, 1, true, cpu) != 0;
+    c.failed = c.failed or m.mlx_any_axes(rany, x, &ax, 1, false, cpu) != 0;
+    c.failed = c.failed or m.mlx_all_axes(rall, x, &ax, 1, true, cpu) != 0;
+    c.failed = c.failed or m.mlx_logsumexp_axes(lse, x, &ax, 1, false, cpu) != 0;
+    c.failed = c.failed or m.mlx_softmax_axes(sm, x, &ax, 1, false, cpu) != 0;
+    c.failed = c.failed or m.mlx_cumsum_axis(cs, x, 1, false, true, opt_none, cpu) != 0;
+    c.failed = c.failed or m.mlx_cumprod_axis(cp, x, 1, false, true, opt_none, cpu) != 0;
+    c.failed = c.failed or m.mlx_cummax_axis(cmx, x, 1, false, true, cpu) != 0;
+    c.failed = c.failed or m.mlx_cummin_axis(cmn, x, 1, false, true, cpu) != 0;
+    return c.give(res, &.{ rsum.*, rmax.*, rany.*, rall.*, lse.*, sm.*, cs.*, cp.*, cmx.*, cmn.* });
+}
+
+fn f64CpuMatmulConvPadConcatCastFp8(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const a = c.arg(in, 0); // [2, 3] f64
+    const b = c.arg(in, 1); // [3, 2] f64
+    const bias = c.arg(in, 2); // [2, 2] f64
+    const cin = c.arg(in, 3); // [1, 4, 2] f64
+    const cwt = c.arg(in, 4); // [2, 2, 2] f64
+    const pv = c.arg(in, 5); // scalar f64
+    const mm = c.out();
+    const am = c.out();
+    const cv = c.out();
+    const pd = c.out();
+    const cc = c.out();
+    const as32 = c.out();
+    const back64 = c.out();
+    const fp8 = c.out();
+    const unfp8 = c.out();
+    c.failed = c.failed or m.mlx_matmul(mm, a, b, cpu) != 0;
+    c.failed = c.failed or m.mlx_addmm(am, bias, a, b, 1.5, 0.5, cpu) != 0;
+    c.failed = c.failed or m.mlx_conv1d(cv, cin, cwt, 1, 0, 1, 1, cpu) != 0;
+    const p_axes = [_]c_int{ 0, 1 };
+    const p_lo = [_]c_int{ 1, 0 };
+    const p_hi = [_]c_int{ 0, 1 };
+    c.failed = c.failed or m.mlx_pad(pd, a, &p_axes, 2, &p_lo, 2, &p_hi, 2, pv, "constant", cpu) != 0;
+    const cat_v = m.mlx_vector_array_new_data(&.{ a, a }, 2);
+    defer _ = m.mlx_vector_array_free(cat_v);
+    c.failed = c.failed or m.mlx_concatenate_axis(cc, cat_v, 0, cpu) != 0;
+    c.failed = c.failed or m.mlx_astype(as32, a, .float32, cpu) != 0;
+    c.failed = c.failed or m.mlx_astype(back64, as32.*, .float64, cpu) != 0;
+    c.failed = c.failed or m.mlx_to_fp8(fp8, a, cpu) != 0;
+    c.failed = c.failed or m.mlx_from_fp8(unfp8, fp8.*, .float64, cpu) != 0;
+    return c.give(res, &.{ mm.*, am.*, cv.*, pd.*, cc.*, as32.*, back64.*, fp8.*, unfp8.* });
+}
+
+fn f64CpuCreationOps(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const x1d = c.arg(in, 0); // [4] f64
+    const x2d = c.arg(in, 1); // [2, 3] f64
+    const fill_s = c.arg(in, 2); // scalar f64
+    const s1 = [_]c_int{4};
+    const z = c.out();
+    const o = c.out();
+    const fl = c.out();
+    const ar = c.out();
+    const ls = c.out();
+    const tr = c.out();
+    const y0 = c.out();
+    const y1 = c.out();
+    const y2 = c.out();
+    const y3 = c.out();
+    const y4 = c.out();
+    const y5 = c.out();
+    c.failed = c.failed or m.mlx_zeros(z, &s1, 1, .float64, cpu) != 0;
+    c.failed = c.failed or m.mlx_ones(o, &s1, 1, .float64, cpu) != 0;
+    c.failed = c.failed or m.mlx_full(fl, &s1, 1, fill_s, .float64, cpu) != 0;
+    c.failed = c.failed or m.mlx_arange(ar, 0.0, 2.0, 0.5, .float64, cpu) != 0;
+    c.failed = c.failed or m.mlx_linspace(ls, -1.0, 2.0, 4, .float64, cpu) != 0;
+    c.failed = c.failed or m.mlx_tri(tr, 2, 3, 0, .float64, cpu) != 0;
+    c.failed = c.failed or m.mlx_add(y0, x1d, z.*, cpu) != 0;
+    c.failed = c.failed or m.mlx_add(y1, x1d, o.*, cpu) != 0;
+    c.failed = c.failed or m.mlx_add(y2, x1d, fl.*, cpu) != 0;
+    c.failed = c.failed or m.mlx_add(y3, x1d, ar.*, cpu) != 0;
+    c.failed = c.failed or m.mlx_add(y4, x1d, ls.*, cpu) != 0;
+    c.failed = c.failed or m.mlx_add(y5, x2d, tr.*, cpu) != 0;
+    return c.give(res, &.{ y0.*, y1.*, y2.*, y3.*, y4.*, y5.* });
+}
+
+test "gpu: #1295 compiled float64 CPU op sweep traces with zero host fallbacks" {
+    var p: Pool = .{};
+    defer p.deinit();
+
+    // 1. Unary, binary, compare, where, divmod, copy
+    const x1 = p.of(f64, &.{ 0.0, -2.5, 3.75, 1.25, -0.5, 4.5 }, &.{ 2, 3 }, .float64);
+    const y1 = p.of(f64, &.{ 1.5, -1.0, 2.0, 1.25, 0.5, -2.0 }, &.{ 2, 3 }, .float64);
+    const x2 = p.of(f64, &.{ -3.0, 0.0, 5.5, -1.25, 2.25, 0.75 }, &.{ 2, 3 }, .float64);
+    const y2 = p.of(f64, &.{ 2.0, 1.5, -2.5, -1.25, 1.0, 0.5 }, &.{ 2, 3 }, .float64);
+    try checkF64Compiled(f64CpuElemAndCompare, &.{ x1, y1 }, &.{ x2, y2 });
+
+    // 2. Reductions (sum, max, any, all), logsumexp, softmax, scans (cumsum/prod/max/min)
+    try checkF64Compiled(f64CpuReduceScanSoftmax, &.{x1}, &.{x2});
+
+    // 3. Matmul, addmm, conv1d, pad, concatenate, astype (both directions), to_fp8/from_fp8
+    const b1 = p.of(f64, &.{ 1.0, -0.5, 0.25, 2.0, -1.5, 0.75 }, &.{ 3, 2 }, .float64);
+    const b2 = p.of(f64, &.{ -0.5, 1.25, 0.5, -1.0, 2.0, 0.25 }, &.{ 3, 2 }, .float64);
+    const bias1 = p.of(f64, &.{ 0.5, -1.0, 2.0, 0.25 }, &.{ 2, 2 }, .float64);
+    const bias2 = p.of(f64, &.{ -0.25, 0.75, -1.5, 1.0 }, &.{ 2, 2 }, .float64);
+    const cin1 = p.of(f64, &.{ 1.0, -0.5, 0.25, 2.0, -1.0, 0.5, 1.5, -0.25 }, &.{ 1, 4, 2 }, .float64);
+    const cin2 = p.of(f64, &.{ -0.5, 1.0, 1.5, -2.0, 0.25, -0.75, 0.5, 1.25 }, &.{ 1, 4, 2 }, .float64);
+    const cwt1 = p.of(f64, &.{ 0.5, -0.25, 1.0, 0.75, -0.5, 1.25, 0.25, -1.0 }, &.{ 2, 2, 2 }, .float64);
+    const cwt2 = p.of(f64, &.{ -0.75, 0.5, -0.25, 1.5, 1.0, -0.5, 0.75, 0.25 }, &.{ 2, 2, 2 }, .float64);
+    const pv1 = p.of(f64, &.{3.25}, &.{}, .float64);
+    const pv2 = p.of(f64, &.{-1.75}, &.{}, .float64);
+    try checkF64Compiled(f64CpuMatmulConvPadConcatCastFp8, &.{ x1, b1, bias1, cin1, cwt1, pv1 }, &.{ x2, b2, bias2, cin2, cwt2, pv2 });
+
+    // 4. Creation ops (zeros, ones, full, arange, linspace, tri)
+    const v1 = p.of(f64, &.{ 0.25, -0.5, 1.0, 2.0 }, &.{4}, .float64);
+    const v2 = p.of(f64, &.{ -1.5, 0.75, 2.5, -0.25 }, &.{4}, .float64);
+    try checkF64Compiled(f64CpuCreationOps, &.{ v1, x1, pv1 }, &.{ v2, x2, pv2 });
+
+    // 5. Arg-reduces, take / take_along_axis, sort / argsort, searchsorted
+    const idx1 = p.of(i32, &.{ 2, 0 }, &.{2}, .int32);
+    const idx2 = p.of(i32, &.{ 2, 1, 0, 2 }, &.{ 2, 2 }, .int32);
+    const seq1 = p.of(f64, &.{ -3.0, 0.0, 2.0, 5.0 }, &.{4}, .float64);
+    const seq2 = p.of(f64, &.{ -2.0, 0.5, 1.5, 6.0 }, &.{4}, .float64);
+    try checkF64Compiled(f64CpuIndexSortSearch, &.{ x1, idx1, idx2, seq1 }, &.{ x2, idx1, idx2, seq2 });
+}
+
+fn f64CpuBucketBScatterSlice(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const a = c.arg(in, 0); // [2, 3] f64
+    const u = c.arg(in, 1); // [2, 2] f64
+    const idx2 = c.arg(in, 2); // [2, 2] i32
+    const mask = c.arg(in, 3); // [2, 3] bool
+    const msrc = c.arg(in, 4); // [3] f64
+    const st = c.arg(in, 5); // [2] i32
+    const sc_idx = c.arg(in, 6); // [2] i32
+    const sc_u = c.arg(in, 7); // [2, 1, 3] f64
+
+    const o0 = c.out();
+    const o1 = c.out();
+    const o2 = c.out();
+    const o3 = c.out();
+    const o4 = c.out();
+    const o5 = c.out();
+    const o6 = c.out();
+    const o7 = c.out();
+    const o8 = c.out();
+    const o9 = c.out();
+    const o10 = c.out();
+    const o11 = c.out();
+    const o12 = c.out();
+    const o13 = c.out();
+    const o14 = c.out();
+
+    c.failed = c.failed or m.mlx_put_along_axis(o0, a, idx2, u, 1, cpu) != 0;
+    c.failed = c.failed or m.mlx_scatter_add_axis(o1, a, idx2, u, 1, cpu) != 0;
+    c.failed = c.failed or m.mlx_masked_scatter(o2, a, mask, msrc, cpu) != 0;
+    const ax01 = [_]c_int{ 0, 1 };
+    const sz22 = [_]c_int{ 2, 2 };
+    c.failed = c.failed or m.mlx_slice_dynamic(o3, a, st, &ax01, 2, &sz22, 2, cpu) != 0;
+    c.failed = c.failed or m.mlx_slice_update_dynamic(o4, a, u, st, &ax01, 2, cpu) != 0;
+    const s0 = [_]c_int{ 0, 0 };
+    const sp = [_]c_int{ 2, 2 };
+    const sr = [_]c_int{ 1, 1 };
+    c.failed = c.failed or m.mlx_slice_update(o5, a, u, &s0, 2, &sp, 2, &sr, 2, cpu) != 0;
+    c.failed = c.failed or m.mlx_slice_update_add(o6, a, u, &s0, 2, &sp, 2, &sr, 2, cpu) != 0;
+    c.failed = c.failed or m.mlx_slice_update_max(o7, a, u, &s0, 2, &sp, 2, &sr, 2, cpu) != 0;
+    c.failed = c.failed or m.mlx_slice_update_min(o8, a, u, &s0, 2, &sp, 2, &sr, 2, cpu) != 0;
+    c.failed = c.failed or m.mlx_slice_update_prod(o9, a, u, &s0, 2, &sp, 2, &sr, 2, cpu) != 0;
+    const iv = m.mlx_vector_array_new_value(sc_idx);
+    defer _ = m.mlx_vector_array_free(iv);
+    const ax0 = [_]c_int{0};
+    c.failed = c.failed or m.mlx_scatter(o10, a, iv, sc_u, &ax0, 1, cpu) != 0;
+    c.failed = c.failed or m.mlx_scatter_add(o11, a, iv, sc_u, &ax0, 1, cpu) != 0;
+    c.failed = c.failed or m.mlx_scatter_max(o12, a, iv, sc_u, &ax0, 1, cpu) != 0;
+    c.failed = c.failed or m.mlx_scatter_min(o13, a, iv, sc_u, &ax0, 1, cpu) != 0;
+    c.failed = c.failed or m.mlx_scatter_prod(o14, a, iv, sc_u, &ax0, 1, cpu) != 0;
+    return c.give(res, &.{ o0.*, o1.*, o2.*, o3.*, o4.*, o5.*, o6.*, o7.*, o8.*, o9.*, o10.*, o11.*, o12.*, o13.*, o14.* });
+}
+
+fn f64CpuBucketBConvSegNormRopeDequant(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const cin = c.arg(in, 0); // [1, 3, 2] f64
+    const cwt = c.arg(in, 1); // [2, 2, 2] f64
+    const sm_a = c.arg(in, 2); // [2, 4] f64
+    const sm_b = c.arg(in, 3); // [4, 2] f64
+    const segs = c.arg(in, 4); // [2, 2] i32
+    const nw = c.arg(in, 5); // [4] f64
+    const nb = c.arg(in, 6); // [4] f64
+    const rope_x = c.arg(in, 7); // [1, 1, 2, 4] f64
+    const rope_off = c.arg(in, 8); // [1] i32
+    const dq_w = c.arg(in, 9); // [1, 4] u32
+    const dq_s = c.arg(in, 10); // [1, 1] f64
+    const dq_b = c.arg(in, 11); // [1, 1] f64
+    const fp_s = c.arg(in, 12); // [1, 2] u8
+    const fp_gs = c.arg(in, 13); // [] f32
+
+    const o0 = c.out();
+    const o1 = c.out();
+    const o2 = c.out();
+    const o3 = c.out();
+    const o4 = c.out();
+    const o5 = c.out();
+    const o6 = c.out();
+    const o7 = c.out();
+    const no_arr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(no_arr);
+
+    c.failed = c.failed or m.mlx_conv_transpose1d(o0, cin, cwt, 1, 0, 1, 0, 1, cpu) != 0;
+    c.failed = c.failed or m.mlx_segmented_mm(o1, sm_a, sm_b, segs, cpu) != 0;
+    c.failed = c.failed or m.mlx_fast_rms_norm(o2, sm_a, nw, 1e-5, cpu) != 0;
+    c.failed = c.failed or m.mlx_fast_layer_norm(o3, sm_a, nw, nb, 1e-5, cpu) != 0;
+    c.failed = c.failed or m.mlx_fast_rope(o4, rope_x, 4, false, .{ .value = 10000.0, .has_value = true }, 1.0, 2, no_arr, cpu) != 0;
+    c.failed = c.failed or m.mlx_fast_rope_dynamic(o5, rope_x, 4, true, .{ .value = 10000.0, .has_value = true }, 1.0, rope_off, no_arr, cpu) != 0;
+    c.failed = c.failed or m.mlx_dequantize(o6, dq_w, dq_s, dq_b, .{ .value = 32, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", no_arr, .{ .value = .float64, .has_value = true }, cpu) != 0;
+    c.failed = c.failed or m.mlx_dequantize(o7, dq_w, fp_s, no_arr, .{ .value = 16, .has_value = true }, .{ .value = 4, .has_value = true }, "nvfp4", fp_gs, .{ .value = .float64, .has_value = true }, cpu) != 0;
+    return c.give(res, &.{ o0.*, o1.*, o2.*, o3.*, o4.*, o5.*, o6.*, o7.* });
+}
+
+fn f64CpuBucketBRandom(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const key = c.arg(in, 0); // [2] u32
+    const loc = c.arg(in, 1); // [1, 3] f64
+    const sc = c.arg(in, 2); // [2, 1] f64
+    const prob = c.arg(in, 3); // [3] f64
+    const logits2 = c.arg(in, 4); // [2, 3] f64
+    const logits1 = c.arg(in, 5); // [3] f64
+
+    const sh23 = [_]c_int{ 2, 3 };
+    const o0 = c.out();
+    const o1 = c.out();
+    const o2 = c.out();
+    const o3 = c.out();
+    const o4 = c.out();
+    const o5 = c.out();
+    const o6 = c.out();
+    const o7 = c.out();
+    c.failed = c.failed or m.mlx_random_normal(o0, &sh23, 2, .float64, 0.5, 1.25, key, cpu) != 0;
+    c.failed = c.failed or m.mlx_random_normal_broadcast(o1, &sh23, 2, .float64, loc, sc, key, cpu) != 0;
+    c.failed = c.failed or m.mlx_random_laplace(o2, &sh23, 2, .float64, -0.25, 1.5, key, cpu) != 0;
+    c.failed = c.failed or m.mlx_random_gumbel(o3, &sh23, 2, .float64, key, cpu) != 0;
+    c.failed = c.failed or m.mlx_random_bernoulli(o4, prob, &sh23, 2, key, cpu) != 0;
+    c.failed = c.failed or m.mlx_random_categorical(o5, logits2, -1, key, cpu) != 0;
+    c.failed = c.failed or m.mlx_random_categorical_num_samples(o6, logits1, -1, 4, key, cpu) != 0;
+    c.failed = c.failed or m.mlx_random_categorical_shape(o7, logits1, -1, &sh23, 2, key, cpu) != 0;
+    return c.give(res, &.{ o0.*, o1.*, o2.*, o3.*, o4.*, o5.*, o6.*, o7.* });
+}
+
+test "gpu: #1295 compiled float64 Bucket B CPU ops trace with zero host fallbacks" {
+    var p: Pool = .{};
+    defer p.deinit();
+
+    // 1. Scatter & slice update family (15 ops)
+    const a1 = p.of(f64, &.{ 1.0, -2.0, 3.0, 4.0, -5.0, 6.0 }, &.{ 2, 3 }, .float64);
+    const a2 = p.of(f64, &.{ -1.5, 2.5, -3.5, 0.5, 1.5, -2.5 }, &.{ 2, 3 }, .float64);
+    const upd1 = p.of(f64, &.{ 10.0, -0.0, 0.0, 20.0 }, &.{ 2, 2 }, .float64);
+    const upd2 = p.of(f64, &.{ -7.0, 8.0, -9.0, 11.0 }, &.{ 2, 2 }, .float64);
+    const idx2 = p.of(i32, &.{ 2, 0, 1, 2 }, &.{ 2, 2 }, .int32);
+    const mask = p.of(bool, &.{ true, false, true, false, true, false }, &.{ 2, 3 }, .bool_);
+    const msrc1 = p.of(f64, &.{ 9.0, 8.0, 7.0 }, &.{3}, .float64);
+    const msrc2 = p.of(f64, &.{ -4.0, -5.0, -6.0 }, &.{3}, .float64);
+    const st = p.of(i32, &.{ 0, 1 }, &.{2}, .int32);
+    const sc_idx = p.of(i32, &.{ 1, 0 }, &.{2}, .int32);
+    const sc_u1 = p.of(f64, &.{ 1.5, 2.5, 3.5, -1.5, -2.5, -3.5 }, &.{ 2, 1, 3 }, .float64);
+    const sc_u2 = p.of(f64, &.{ 0.25, 0.5, 0.75, 4.0, 5.0, 6.0 }, &.{ 2, 1, 3 }, .float64);
+    try checkF64Compiled(
+        f64CpuBucketBScatterSlice,
+        &.{ a1, upd1, idx2, mask, msrc1, st, sc_idx, sc_u1 },
+        &.{ a2, upd2, idx2, mask, msrc2, st, sc_idx, sc_u2 },
+    );
+
+    // 2. Conv transpose, segmented_mm, fast_rms_norm, fast_layer_norm, fast_rope{,_dynamic}, dequantize
+    const cin1 = p.of(f64, &.{ 1.0, -0.5, 0.25, 2.0, -1.0, 0.5 }, &.{ 1, 3, 2 }, .float64);
+    const cin2 = p.of(f64, &.{ -0.5, 1.0, 1.5, -2.0, 0.25, -0.75 }, &.{ 1, 3, 2 }, .float64);
+    const cwt1 = p.of(f64, &.{ 0.5, -0.25, 1.0, 0.75, -0.5, 1.25, 0.25, -1.0 }, &.{ 2, 2, 2 }, .float64);
+    const cwt2 = p.of(f64, &.{ -0.75, 0.5, -0.25, 1.5, 1.0, -0.5, 0.75, 0.25 }, &.{ 2, 2, 2 }, .float64);
+    const sm_a1 = p.of(f64, &.{ 1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.5, -3.0 }, &.{ 2, 4 }, .float64);
+    const sm_a2 = p.of(f64, &.{ -2.0, 1.5, -0.5, 3.0, 4.0, -1.5, 0.25, 2.0 }, &.{ 2, 4 }, .float64);
+    const sm_b1 = p.of(f64, &.{ 0.5, -1.0, 2.0, 0.25, -0.5, 1.5, 1.0, -2.0 }, &.{ 4, 2 }, .float64);
+    const sm_b2 = p.of(f64, &.{ 1.5, 0.5, -1.0, 2.0, 0.75, -0.25, -1.5, 1.0 }, &.{ 4, 2 }, .float64);
+    const segs = p.of(i32, &.{ 0, 2, 1, 4 }, &.{ 2, 2 }, .int32);
+    const nw1 = p.of(f64, &.{ 1.0, 0.5, 1.5, 2.0 }, &.{4}, .float64);
+    const nw2 = p.of(f64, &.{ 0.75, 1.25, 0.5, 1.5 }, &.{4}, .float64);
+    const nb1 = p.of(f64, &.{ 0.1, -0.2, 0.3, -0.4 }, &.{4}, .float64);
+    const nb2 = p.of(f64, &.{ -0.3, 0.2, -0.1, 0.5 }, &.{4}, .float64);
+    const rx1 = p.of(f64, &.{ 1.0, -2.0, 3.0, -4.0, 0.5, 1.5, -2.5, 3.5 }, &.{ 1, 1, 2, 4 }, .float64);
+    const rx2 = p.of(f64, &.{ -1.0, 2.5, -0.5, 4.0, 2.0, -3.0, 1.0, -1.5 }, &.{ 1, 1, 2, 4 }, .float64);
+    const roff = p.of(i32, &.{3}, &.{1}, .int32);
+    const dq_w = p.of(u32, &.{ 0x01234567, 0x89abcdef, 0x76543210, 0xfedcba98 }, &.{ 1, 4 }, .uint32);
+    const dq_s1 = p.of(f64, &.{0.25}, &.{ 1, 1 }, .float64);
+    const dq_s2 = p.of(f64, &.{0.5}, &.{ 1, 1 }, .float64);
+    const dq_b1 = p.of(f64, &.{-0.5}, &.{ 1, 1 }, .float64);
+    const dq_b2 = p.of(f64, &.{0.75}, &.{ 1, 1 }, .float64);
+    const fp_s = p.of(u8, &.{ 0x38, 0x40 }, &.{ 1, 2 }, .uint8);
+    const fp_gs1 = p.of(f32, &.{3.5}, &.{}, .float32);
+    const fp_gs2 = p.of(f32, &.{1.25}, &.{}, .float32);
+    try checkF64Compiled(
+        f64CpuBucketBConvSegNormRopeDequant,
+        &.{ cin1, cwt1, sm_a1, sm_b1, segs, nw1, nb1, rx1, roff, dq_w, dq_s1, dq_b1, fp_s, fp_gs1 },
+        &.{ cin2, cwt2, sm_a2, sm_b2, segs, nw2, nb2, rx2, roff, dq_w, dq_s2, dq_b2, fp_s, fp_gs2 },
+    );
+
+    // 3. Random distributions (8 ops)
+    const key1 = p.of(u32, &.{ 0, 42 }, &.{2}, .uint32);
+    const key2 = p.of(u32, &.{ 0, 99 }, &.{2}, .uint32);
+    const loc1 = p.of(f64, &.{ 0.0, 1.0, -1.0 }, &.{ 1, 3 }, .float64);
+    const loc2 = p.of(f64, &.{ 2.0, -0.5, 0.5 }, &.{ 1, 3 }, .float64);
+    const sc1 = p.of(f64, &.{ 0.5, 1.5 }, &.{ 2, 1 }, .float64);
+    const sc2 = p.of(f64, &.{ 1.0, 2.0 }, &.{ 2, 1 }, .float64);
+    const prob1 = p.of(f64, &.{ 0.0, 0.5, 1.0 }, &.{3}, .float64);
+    const prob2 = p.of(f64, &.{ 0.25, 0.75, 0.5 }, &.{3}, .float64);
+    const log2_1 = p.of(f64, &.{ 0.1, 0.5, -0.2, 1.0, -1.0, 0.25 }, &.{ 2, 3 }, .float64);
+    const log2_2 = p.of(f64, &.{ -0.5, 1.2, 0.3, -0.2, 0.8, 0.1 }, &.{ 2, 3 }, .float64);
+    const log1_1 = p.of(f64, &.{ 0.2, 0.8, -0.4 }, &.{3}, .float64);
+    const log1_2 = p.of(f64, &.{ -0.3, 0.1, 0.9 }, &.{3}, .float64);
+    try checkF64Compiled(
+        f64CpuBucketBRandom,
+        &.{ key1, loc1, sc1, prob1, log2_1, log1_1 },
+        &.{ key2, loc2, sc2, prob2, log2_2, log1_2 },
+    );
 }

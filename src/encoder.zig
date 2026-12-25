@@ -227,6 +227,84 @@ pub fn setTestFailRegisterIdForTest(fail: bool) void {
     g_test_fail_register_id.store(fail, .release);
 }
 
+/// Test-only lock-free open-addressed set recording every `Pipeline.kernel_id`
+/// actually dispatched on a live GPU encoder (`#667` MU-2 dispatch gate).
+/// Compiles to `void` (0 bytes, 0 instructions) in all non-test builds.
+const TestDispatchSet = struct {
+    const CAP: usize = 16384;
+    const MASK: usize = CAP - 1;
+    slots: [CAP]std.atomic.Value(u64) = @splat(.init(0)),
+    len: std.atomic.Value(usize) = .init(0),
+
+    fn record(self: *TestDispatchSet, kernel_id: u64) void {
+        if (kernel_id == 0) return;
+        var idx: usize = @intCast(kernel_id & MASK);
+        var probes: usize = 0;
+        while (probes < CAP) : (probes += 1) {
+            const cur = self.slots[idx].load(.acquire);
+            if (cur == kernel_id) return;
+            if (cur == 0) {
+                if (self.slots[idx].cmpxchgStrong(0, kernel_id, .acq_rel, .acquire) == null) {
+                    _ = self.len.fetchAdd(1, .monotonic);
+                    return;
+                }
+                if (self.slots[idx].load(.acquire) == kernel_id) return;
+            }
+            idx = (idx + 1) & MASK;
+        }
+    }
+
+    fn contains(self: *const TestDispatchSet, kernel_id: u64) bool {
+        if (kernel_id == 0) return false;
+        var idx: usize = @intCast(kernel_id & MASK);
+        var probes: usize = 0;
+        while (probes < CAP) : (probes += 1) {
+            const cur = self.slots[idx].load(.acquire);
+            if (cur == kernel_id) return true;
+            if (cur == 0) return false;
+            idx = (idx + 1) & MASK;
+        }
+        return false;
+    }
+
+    fn clear(self: *TestDispatchSet) void {
+        for (&self.slots) |*s| s.store(0, .release);
+        self.len.store(0, .release);
+    }
+};
+
+var g_test_dispatched_kernels: if (builtin.is_test) TestDispatchSet else void =
+    if (builtin.is_test) .{} else {};
+
+/// Internal hook invoked on every live GPU dispatch (`dispatchThreadgroups`, `dispatchThreads`,
+/// and baked `ReplayGraph.replayWithMode`). Compiles to nothing outside `builtin.is_test`.
+pub inline fn recordLiveDispatchKernelId(kernel_id: u64) void {
+    if (comptime builtin.is_test) {
+        g_test_dispatched_kernels.record(kernel_id);
+    }
+}
+
+pub fn wasKernelDispatchedForTest(name: []const u8) bool {
+    comptime {
+        if (!builtin.is_test) @compileError("wasKernelDispatchedForTest is test-only");
+    }
+    return g_test_dispatched_kernels.contains(op_contract.pipelineKernelId(name));
+}
+
+pub fn dispatchedKernelCountForTest() usize {
+    comptime {
+        if (!builtin.is_test) @compileError("dispatchedKernelCountForTest is test-only");
+    }
+    return g_test_dispatched_kernels.len.load(.acquire);
+}
+
+pub fn resetDispatchedKernelsForTest() void {
+    comptime {
+        if (!builtin.is_test) @compileError("resetDispatchedKernelsForTest is test-only");
+    }
+    g_test_dispatched_kernels.clear();
+}
+
 /// Single owner of the post-completion sequence, invoked EXCLUSIVELY from the mandatory backend
 /// completion trampoline (`onCmdBufCompletedTrampoline`).
 ///
@@ -1454,6 +1532,7 @@ pub const Encoder = struct {
         const tg_total: u64 = @as(u64, tg_threads[0]) *| @as(u64, tg_threads[1]) *| @as(u64, tg_threads[2]);
         if (tg_total == 0 or tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
         if (self.raw) |raw| {
+            recordLiveDispatchKernelId(self.bound_kernel_id);
             self.vt.encLaunchBlocks(raw, grid_tg, tg_threads);
             self.dispatch_tgmem_mask = 0;
         }
@@ -1491,6 +1570,7 @@ pub const Encoder = struct {
         if (tg_total == 0 or tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
         const clamped_tg = [3]u32{ cx, cy, cz };
         if (self.raw) |raw| {
+            recordLiveDispatchKernelId(self.bound_kernel_id);
             self.vt.encLaunchThreads(raw, grid_threads, clamped_tg);
             self.dispatch_tgmem_mask = 0;
         }

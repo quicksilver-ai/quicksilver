@@ -32,7 +32,7 @@ Give Quickdevice a versioned profile and fixture corpus. Record the provenance o
 
 [test-qpk-device-profile.sh](../scripts/test-qpk-device-profile.sh) tests `quickdevice check`, profile selection with `qpk --device`, and the profile handling in `qpk`. It also checks that `qpk` refuses a narrowing project overlay named by `--device` or `QPK_DEVICE`.
 
-The `macos-ci` job in [ci.yml](../.github/workflows/ci.yml) runs all three ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when that job runs). [release-qpk.yml](../.github/workflows/release-qpk.yml) runs the native host matrix on tags, on manual dispatch, and on pushes to main that change Quickpack paths. On a push to main whose tree a green merge batch tested, it builds only the two Linux hosts and skips the Mac host and the `qualify` job.
+The `macos-ci` job in [ci.yml](../.github/workflows/ci.yml) runs all three ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says who runs that job and when). [release-qpk.yml](../.github/workflows/release-qpk.yml) runs all three native hosts on tags and on manual dispatch. On pushes to main that change Quickpack paths, it builds only the two Linux hosts and skips the Mac host and the `qualify` job.
 
 ## [Q3](https://github.com/quicksilver-ai/quicksilver/issues/42) · Install and recover
 

@@ -31,4 +31,6 @@ comptime {
     _ = @import("gpu_tests/nax_mxfp_codecs_parity.zig");
     _ = @import("gpu_tests/ops_matmul_mlx_parity.zig");
     _ = @import("gpu_tests/ops_mlx_parity.zig");
+    // MUST remain last so all GPU tests record their live dispatches before MU-2 verifies them.
+    _ = @import("gpu_tests/kernel_coverage_gate.zig");
 }

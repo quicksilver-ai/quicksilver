@@ -2163,13 +2163,25 @@ pub fn build(b: *std.Build) void {
     const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
 
     // The grouping rules of `mx.compile` against MLX's own passes, which run on a stand-in for its array class.
+    // It compares 70,000 random graphs. Debug takes minutes for that, so the test and the rules it tests use ReleaseSafe, which keeps
+    // every safety check.
+    const compile_groups_optimize: std.builtin.OptimizeMode = if (optimize == .debug) .safe else optimize;
+    const core_compile_groups = quicksilverModules(b, .{
+        .target = target,
+        .optimize = compile_groups_optimize,
+        .test_probes = false,
+        .precompile = false,
+        .kernel_units_gen = kernel_units_gen,
+        .fusion_metal_units = fusion_metal_units_lp,
+        .verify_readonly_inputs = verify_readonly_inputs,
+    });
     const compile_groups_mod = b.createModule(.{
         .root_source_file = b.path("src/mlx_compat/compile_groups_test.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = compile_groups_optimize,
         .link_libc = true,
         .link_libcpp = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{.{ .name = "quicksilver", .module = core_compile_groups.root }},
     });
     compile_groups_mod.addIncludePath(b.path("src/mlx_compat/compile_oracle"));
     compile_groups_mod.addIncludePath(b.path("packages/mlx_stock_metal"));
@@ -4039,6 +4051,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     qwen4_parity_mod.addOptions("qwen4_build_opts", qwen4_build_opts);
+    qwen4_parity_mod.addAnonymousImport("kernel_gpu_coverage.tsv", .{ .root_source_file = b.path("src/zigcheck/kernel_gpu_coverage.tsv") });
     const qwen4_parity_tests = addQsTest(b, "qwen4-fus-parity", qwen4_parity_mod, filters);
     const run_qwen4_parity = b.addRunArtifact(qwen4_parity_tests);
     run_qwen4_parity.has_side_effects = true;
@@ -5044,6 +5057,7 @@ pub fn build(b: *std.Build) void {
         core.appendAuthorized(b.allocator, &auth_modules, &auth_roots, &auth_tcs);
         core_host.appendAuthorized(b.allocator, &auth_modules, &auth_roots, &auth_tcs);
         core_tsan.appendAuthorized(b.allocator, &auth_modules, &auth_roots, &auth_tcs);
+        core_compile_groups.appendAuthorized(b.allocator, &auth_modules, &auth_roots, &auth_tcs);
         core_plugin.appendAuthorized(b.allocator, &auth_modules, &auth_roots, &auth_tcs);
         var test_gate_steps: std.ArrayList([]const u8) = .empty;
         test_gate_steps.appendSlice(b.allocator, &.{

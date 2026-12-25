@@ -30,7 +30,7 @@ struct MlxAffineG64LoaderImpl {
         const qs_u32 q = (word >> ((ctx.k_idx % pack_factor) * BITS)) & mask;
         const float ws = qs_bf16_to_f32(ctx.qs__op_w_scales[ctx.group_idx]);
         const float wb = qs_bf16_to_f32(ctx.qs__op_w_biases[ctx.group_idx]);
-        return qs_f32_to_bf16_rne(qs_affine_dequant_f32(q, ws, wb));
+        return qs_bf16_from_f32_hw(qs_affine_dequant_f32(q, ws, wb));
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
