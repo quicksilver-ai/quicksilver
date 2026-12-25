@@ -122,11 +122,11 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
     try case.finish();
 }
 
-/// Runs `call` and checks that it fails closed: rc -1 and a recorded diagnostic.
+/// Runs `call` and checks that it fails closed: rc `MLX_ERR` (1) and a recorded diagnostic.
 fn expectQuantRefused(err_buf: []u8, call: anytype, args: anytype) !void {
     const m = qs.mlx;
     _ = m.takeError(err_buf);
-    try std.testing.expectEqual(@as(c_int, -1), @call(.auto, call, args));
+    try std.testing.expectEqual(m.MLX_ERR, @call(.auto, call, args));
     const msg = m.takeError(err_buf) orelse return error.MissingDiagnostic;
     try std.testing.expect(msg.len > 0);
 }
@@ -836,7 +836,7 @@ test "gpu: #505 mlx bitwise and shift ops refuse float dtypes before dispatch" {
             var out = m.mlx_array_new();
             defer _ = m.mlx_array_free(out);
 
-            try std.testing.expectEqual(@as(c_int, -1), op_fn(&out, pair[0], pair[1], s));
+            try std.testing.expectEqual(m.MLX_ERR, op_fn(&out, pair[0], pair[1], s));
             try std.testing.expectEqual(ops_before, m.op_count.load(.acquire));
             try std.testing.expect(m.errorPending());
             const msg = m.takeError(&err_buf) orelse return error.MissingDiagnostic;
@@ -6611,7 +6611,7 @@ test "#1259 mlx_gather: single dispatch for 3-index int64/narrow/strided gathers
     defer _ = m.mlx_vector_array_free(vec_mix);
     var out_mix = m.mlx_array_new();
     defer _ = m.mlx_array_free(out_mix);
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_gather(&out_mix, src, vec_mix, &axes2, 2, &[_]c_int{ 1, 1, 1 }, 3, s));
+    try std.testing.expectEqual(m.MLX_ERR, m.mlx_gather(&out_mix, src, vec_mix, &axes2, 2, &[_]c_int{ 1, 1, 1 }, 3, s));
     try case.finish();
 }
 
@@ -8793,7 +8793,7 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
 
     // 1. mlx_take_along_axis: out-of-bounds axis names op, axis error, and both shapes/dtypes.
     cap.reset();
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_take_along_axis(&out, x_bf, idx_ok, 5, s));
+    try std.testing.expectEqual(m.MLX_ERR, m.mlx_take_along_axis(&out, x_bf, idx_ok, 5, s));
     try std.testing.expectEqual(@as(usize, 1), cap.calls);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_take_along_axis") != null);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "axis") != null);
@@ -8802,7 +8802,7 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
 
     // 2. mlx_take_along_axis: unbroadcastable indices preserves inner broadcast cause under single callback.
     cap.reset();
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_take_along_axis(&out, y_bf, idx_ok, 1, s));
+    try std.testing.expectEqual(m.MLX_ERR, m.mlx_take_along_axis(&out, y_bf, idx_ok, 1, s));
     try std.testing.expectEqual(@as(usize, 1), cap.calls);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_take_along_axis") != null);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "broadcast") != null);
@@ -8814,7 +8814,7 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
     const nobuf_arr = try m.fromArenaTensor(raw_nobuf);
     defer _ = m.mlx_array_free(nobuf_arr);
     cap.reset();
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_take_along_axis(&out, nobuf_arr, idx_ok, 1, s));
+    try std.testing.expectEqual(m.MLX_ERR, m.mlx_take_along_axis(&out, nobuf_arr, idx_ok, 1, s));
     try std.testing.expectEqual(@as(usize, 1), cap.calls);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_take_along_axis") != null);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "NoBackingBuffer") != null);
@@ -8823,7 +8823,7 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
 
     // 4. mlx_matmul: shape mismatch records op and both operand shapes/dtypes.
     cap.reset();
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_matmul(&out, x_bf, y_bf, s));
+    try std.testing.expectEqual(m.MLX_ERR, m.mlx_matmul(&out, x_bf, y_bf, s));
     try std.testing.expectEqual(@as(usize, 1), cap.calls);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_matmul") != null);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "bfloat16[2,4]") != null);
@@ -8831,7 +8831,7 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
 
     // 5. mlx_add: shape mismatch records op and both operand shapes/dtypes.
     cap.reset();
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_add(&out, x_bf, y_bf, s));
+    try std.testing.expectEqual(m.MLX_ERR, m.mlx_add(&out, x_bf, y_bf, s));
     try std.testing.expectEqual(@as(usize, 1), cap.calls);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_add") != null);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "bfloat16[2,4]") != null);
@@ -8839,7 +8839,7 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
 
     // 6. mlx_reshape: incompatible element count records op and operand shape/dtype.
     cap.reset();
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_reshape(&out, x_bf, &[_]c_int{ 3, 3 }, 2, s));
+    try std.testing.expectEqual(m.MLX_ERR, m.mlx_reshape(&out, x_bf, &[_]c_int{ 3, 3 }, 2, s));
     try std.testing.expectEqual(@as(usize, 1), cap.calls);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_reshape") != null);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "bfloat16[2,4]") != null);
@@ -8901,7 +8901,7 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
         var str_res = m.mlx_string_new();
         defer _ = m.mlx_string_free(str_res);
         cap.reset();
-        try std.testing.expectEqual(@as(c_int, -1), m.mlx_array_tostring(&str_res, fail_vec));
+        try std.testing.expectEqual(m.MLX_ERR, m.mlx_array_tostring(&str_res, fail_vec));
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
         var lbuf: [1024]u8 = undefined;
         const l1 = m.takeError(&lbuf) orelse return error.TestExpectedEqual;
@@ -8912,7 +8912,7 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
         // 7b: mlx_array_item_float32 (via scalarBits + ensureHostReadable)
         var f_item: f32 = 0;
         cap.reset();
-        try std.testing.expectEqual(@as(c_int, -1), m.mlx_array_item_float32(&f_item, fail_f_sum));
+        try std.testing.expectEqual(m.MLX_ERR, m.mlx_array_item_float32(&f_item, fail_f_sum));
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
         const l2 = m.takeError(&lbuf) orelse return error.TestExpectedEqual;
         try std.testing.expect(std.mem.indexOf(u8, l2, "mlx_array_item_float32") != null);
@@ -8921,7 +8921,7 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
         // 7c: mlx_array_item_int32 (direct ensureHostReadable)
         var i_item: i32 = 0;
         cap.reset();
-        try std.testing.expectEqual(@as(c_int, -1), m.mlx_array_item_int32(&i_item, fail_i_sum));
+        try std.testing.expectEqual(m.MLX_ERR, m.mlx_array_item_int32(&i_item, fail_i_sum));
         try std.testing.expectEqual(@as(usize, 1), cap.calls);
         const l3 = m.takeError(&lbuf) orelse return error.TestExpectedEqual;
         try std.testing.expect(std.mem.indexOf(u8, l3, "mlx_array_item_int32") != null);
@@ -8935,7 +8935,7 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
 
         // Drain the intentionally-failed epoch from ActiveStream.synced_through so subsequent
         // tests calling `mlx_synchronize(m.gpuStream())` start clean.
-        try std.testing.expectEqual(@as(c_int, -1), m.mlx_synchronize(s));
+        try std.testing.expectEqual(m.MLX_ERR, m.mlx_synchronize(s));
         _ = m.takeError(&lbuf);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
     }
@@ -9003,7 +9003,7 @@ test "gpu: #1231 Row 1 & Row 2 refuse-then-recover across calls and within same 
     var qvec = m.mlx_vector_array_new();
     defer _ = m.mlx_vector_array_free(qvec);
     cap.reset();
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_quantize(&qvec, w, .{ .value = 7, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", m.mlx_array_new(), s));
+    try std.testing.expectEqual(m.MLX_ERR, m.mlx_quantize(&qvec, w, .{ .value = 7, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", m.mlx_array_new(), s));
     try std.testing.expectEqual(@as(usize, 1), cap.calls);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "group_size") != null);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "slice_update") == null);
@@ -9015,7 +9015,7 @@ test "gpu: #1231 Row 1 & Row 2 refuse-then-recover across calls and within same 
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&x3, x1_in, s));
     const bad_u = (try case.mlxInput("bad_u", .float32, &.{ 3, 3 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
     cap.reset();
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_slice_update(&x3, x3, bad_u, &[_]c_int{ 2, 0 }, 2, &[_]c_int{ 0, 2 }, 2, &[_]c_int{ -1, 1 }, 2, s));
+    try std.testing.expectEqual(m.MLX_ERR, m.mlx_slice_update(&x3, x3, bad_u, &[_]c_int{ 2, 0 }, 2, &[_]c_int{ 0, 2 }, 2, &[_]c_int{ -1, 1 }, 2, s));
     try std.testing.expectEqual(@as(usize, 1), cap.calls);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_slice_update") != null);
     try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "cannot broadcast") != null or std.mem.indexOf(u8, cap.msg(), "shape mismatch") != null);

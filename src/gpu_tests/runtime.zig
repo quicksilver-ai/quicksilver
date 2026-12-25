@@ -2448,7 +2448,7 @@ test "gpu: #1060 stock utils() prelude (bf16 precise::exp/down_silu, fast::exp, 
 
         var outputs = m.mlx_vector_array_new();
         defer _ = m.mlx_vector_array_free(outputs);
-        try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outputs, bad_k, inputs, cfg, gs));
+        try std.testing.expectEqual(m.MLX_ERR, m.mlx_fast_metal_kernel_apply(&outputs, bad_k, inputs, cfg, gs));
         try std.testing.expect(cap.calls >= 1);
         const msg = cap.buf[0..cap.len];
         try std.testing.expect(std.mem.indexOf(u8, msg, "PipelineCompileFailed:") != null);

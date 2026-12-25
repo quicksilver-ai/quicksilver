@@ -585,9 +585,13 @@ pub const Lineage = struct {
     }
 };
 
+/// Single owner of the `mlx_*` C-ABI failure return code, matching stock `mlx-c` (`#546`).
+/// Map lookup/iterator end keeps `2` (not an error); `qs_*` C-ABI functions keep `-1` (`c_abi.zig`).
+pub const MLX_ERR: c_int = 1;
+
 pub fn failErr(msg: []const u8) c_int {
     writeFrameError(msg, null);
-    return -1;
+    return MLX_ERR;
 }
 
 /// `failErr` with a formatted text, for the refusals whose text MLX fills in.
@@ -8243,8 +8247,8 @@ fn vecWriteEpochs(vec: mlx_vector_array) ?RuntimeEpochVec {
 }
 
 /// Stock MLX `eval`: returns only after every array in `vec` is computed. It commits the command
-/// buffers that write those arrays, then blocks until their epochs succeeded, and returns -1 if one
-/// failed or was aborted. `mlx_async_eval` is the non-blocking form.
+/// buffers that write those arrays, then blocks until their epochs succeeded, and returns `MLX_ERR`
+/// (`1`) if one failed or was aborted. `mlx_async_eval` is the non-blocking form.
 pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
     if (tls_session != null) return 0;
     if (vec.ctx) |ctx_ptr| {
@@ -10569,12 +10573,9 @@ pub fn mlx_map_string_to_array_insert(map: mlx_map_string_to_array, key: [*:0]co
 }
 
 pub fn mlx_map_string_to_array_get(value: *mlx_array, map: mlx_map_string_to_array, key: [*:0]const u8) callconv(.c) c_int {
-    const m: *MapStrArrBox = @ptrCast(@alignCast(map.ctx orelse {
-        _ = failErr("expected a non-empty mlx_map_string_to_array");
-        return 1;
-    }));
+    const m: *MapStrArrBox = @ptrCast(@alignCast(map.ctx orelse return failErr("expected a non-empty mlx_map_string_to_array")));
     const found = m.entries.get(std.mem.span(key)) orelse return 2;
-    return if (mlx_array_set(value, found) == 0) 0 else 1;
+    return mlx_array_set(value, found);
 }
 
 pub fn mlx_map_string_to_string_new() callconv(.c) mlx_map_string_to_string {
@@ -10622,10 +10623,7 @@ pub fn mlx_map_string_to_string_insert(map: mlx_map_string_to_string, key: [*:0]
 }
 
 pub fn mlx_map_string_to_string_get(value: *[*:0]const u8, map: mlx_map_string_to_string, key: [*:0]const u8) callconv(.c) c_int {
-    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse {
-        _ = failErr("expected a non-empty mlx_map_string_to_string");
-        return 1;
-    }));
+    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse return failErr("expected a non-empty mlx_map_string_to_string")));
     const found = m.entries.get(std.mem.span(key)) orelse return 2;
     value.* = found.ptr;
     return 0;
@@ -11016,19 +11014,13 @@ fn saveNpyImpl(target: SaveTarget, a: mlx_array) !void {
 }
 
 pub fn mlx_save(file: [*:0]const u8, a: mlx_array) callconv(.c) c_int {
-    saveNpyImpl(.{ .file = file }, a) catch |err| {
-        _ = failWithError("mlx_save", err);
-        return 1;
-    };
+    saveNpyImpl(.{ .file = file }, a) catch |err| return failWithError("mlx_save", err);
     return 0;
 }
 
 pub fn mlx_save_writer(out_stream: mlx_io_writer, a: mlx_array) callconv(.c) c_int {
     const io = readyIo(out_stream.ctx, "[save] Failed to open ") orelse return failOp("mlx_save_writer", "invalid argument", &.{a});
-    saveNpyImpl(.{ .writer = io }, a) catch |err| {
-        _ = failWithError("mlx_save_writer", err);
-        return 1;
-    };
+    saveNpyImpl(.{ .writer = io }, a) catch |err| return failWithError("mlx_save_writer", err);
     return 0;
 }
 
@@ -11046,21 +11038,11 @@ pub fn mlx_save_safetensors(
 }
 
 fn saveSafetensorsTo(target: SaveTarget, param: mlx_map_string_to_array, metadata: mlx_map_string_to_string) c_int {
-    const pm: *MapStrArrBox = @ptrCast(@alignCast(param.ctx orelse {
-        _ = failErr("expected a non-empty mlx_map_string_to_array");
-        return 1;
-    }));
-    const mm: *MapStrStrBox = @ptrCast(@alignCast(metadata.ctx orelse {
-        _ = failErr("expected a non-empty mlx_map_string_to_string");
-        return 1;
-    }));
+    const pm: *MapStrArrBox = @ptrCast(@alignCast(param.ctx orelse return failErr("expected a non-empty mlx_map_string_to_array")));
+    const mm: *MapStrStrBox = @ptrCast(@alignCast(metadata.ctx orelse return failErr("expected a non-empty mlx_map_string_to_string")));
     saveSafetensorsImpl(target, pm, mm) catch |err| {
-        if (err == error.InvalidDType) {
-            _ = failErr("[save_safetensors] received invalid dtype.");
-            return 1;
-        }
-        _ = failOpErr("mlx_save_safetensors", err, &.{});
-        return 1;
+        if (err == error.InvalidDType) return failErr("[save_safetensors] received invalid dtype.");
+        return failOpErr("mlx_save_safetensors", err, &.{});
     };
     return 0;
 }
@@ -11108,18 +11090,11 @@ pub fn mlx_map_string_to_array_iterator_new(map: mlx_map_string_to_array) callco
 }
 
 pub fn mlx_map_string_to_array_iterator_next(key: *?[*:0]const u8, value: *mlx_array, it: mlx_map_string_to_array_iterator) callconv(.c) c_int {
-    const cur: *MapIterCursor = @ptrCast(@alignCast(it.ctx orelse {
-        _ = failErr("expected a non-empty mlx_map_string_to_array_iterator");
-        return 1;
-    }));
-    const m: *MapStrArrBox = @ptrCast(@alignCast(it.map_ctx orelse {
-        _ = failErr("expected a non-empty mlx_map_string_to_array");
-        return 1;
-    }));
+    const cur: *MapIterCursor = @ptrCast(@alignCast(it.ctx orelse return failErr("expected a non-empty mlx_map_string_to_array_iterator")));
+    const m: *MapStrArrBox = @ptrCast(@alignCast(it.map_ctx orelse return failErr("expected a non-empty mlx_map_string_to_array")));
     const entry = nextMapKey(mlx_array, cur, m.keys_z.items, &m.entries) orelse return 2;
     key.* = m.keys_z.items[cur.next - 1].ptr;
-    if (mlx_array_set(value, entry.value_ptr.*) != 0) return 1;
-    return 0;
+    return mlx_array_set(value, entry.value_ptr.*);
 }
 
 pub fn mlx_map_string_to_array_iterator_free(it: mlx_map_string_to_array_iterator) callconv(.c) c_int {
@@ -11134,14 +11109,8 @@ pub fn mlx_map_string_to_string_iterator_new(map: mlx_map_string_to_string) call
 }
 
 pub fn mlx_map_string_to_string_iterator_next(key: *?[*:0]const u8, value: *?[*:0]const u8, it: mlx_map_string_to_string_iterator) callconv(.c) c_int {
-    const cur: *MapIterCursor = @ptrCast(@alignCast(it.ctx orelse {
-        _ = failErr("expected a non-empty mlx_map_string_to_string_iterator");
-        return 1;
-    }));
-    const m: *MapStrStrBox = @ptrCast(@alignCast(it.map_ctx orelse {
-        _ = failErr("expected a non-empty mlx_map_string_to_string");
-        return 1;
-    }));
+    const cur: *MapIterCursor = @ptrCast(@alignCast(it.ctx orelse return failErr("expected a non-empty mlx_map_string_to_string_iterator")));
+    const m: *MapStrStrBox = @ptrCast(@alignCast(it.map_ctx orelse return failErr("expected a non-empty mlx_map_string_to_string")));
     const entry = nextMapKey([:0]u8, cur, m.keys_z.items, &m.entries) orelse return 2;
     key.* = m.keys_z.items[cur.next - 1].ptr;
     value.* = entry.value_ptr.*.ptr;

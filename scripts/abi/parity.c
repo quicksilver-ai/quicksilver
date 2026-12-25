@@ -135,9 +135,9 @@ static void emit_meta(const char *id,mlx_array a) {
 }
 #define RUN(expr) do { if ((expr)!=0) refuse(r->id,#expr); else emit(r->id,y); } while(0)
 #define RUN_EMPTY(expr) do { if ((expr)!=0) refuse(r->id,#expr); else emit_meta(r->id,y); } while(0)
-// For a row that expects a refusal: the output is whether the call was refused (1) or not (0), so
-// the row passes when both providers refuse. The rc values differ by provider (#546).
-#define REFUSAL(expr) emit_ints(r->id,(int32_t[]){(expr)!=0},1)
+// For a row that expects a refusal: emit the exact return code so both providers must match stock
+// MLX-C's error return value (1 on refusal, 0 on unexpected success; #546).
+#define REFUSAL(expr) emit_ints(r->id,(int32_t[]){(expr)},1)
 #define BEGIN(...) { const row row_={__VA_ARGS__}; fprintf(stderr,"CASE %s\n",row_.id); const row *r=&row_;
 #define END }
 

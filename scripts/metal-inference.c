@@ -34,8 +34,8 @@ static void normalization(void) {
     check(y,(float[]){.05960146,.44039854,.05960146,.44039854},4);
     OK(mlx_softmax_axes(&y,x,(int[]){0},1,false,stream));
     check(y,(float[]){.5,.5,.5,.5},4);
-    assert(mlx_softmax_axes(&y,x,(int[]){-1,1},2,false,stream)!=0);
-    assert(mlx_fast_layer_norm(&y,x,x,bias,0,stream)!=0);
+    assert(mlx_softmax_axes(&y,x,(int[]){-1,1},2,false,stream)==1);
+    assert(mlx_fast_layer_norm(&y,x,x,bias,0,stream)==1);
     release(y);release(x);release(weight);release(bias);
     puts("layer norm and softmax passed");
 }
@@ -51,7 +51,7 @@ static void sampling(void) {
     OK(mlx_array_eval(y));
     assert(mlx_array_size(y)==6 && mlx_array_dim(y,1)==2);
     for(int i=0;i<6;i++) assert(mlx_array_data_uint32(y)[i]==i%2);
-    assert(mlx_random_categorical_shape(&y,x,1,(int[]){3},1,key,stream)!=0);
+    assert(mlx_random_categorical_shape(&y,x,1,(int[]){3},1,key,stream)==1);
     release(x);release(key);release(y);
     puts("categorical passed");
 }
@@ -75,7 +75,7 @@ static void fp8(void) {
     OK(mlx_to_fp8(&again,e,stream));
     OK(mlx_array_eval(again));
     assert(!memcmp(mlx_array_data_uint8(again),(uint8_t[]){126,254,56,58,0,2},6));
-    assert(mlx_to_fp8(&again,packed,stream)!=0);
+    assert(mlx_to_fp8(&again,packed,stream)==1);
     release(e);release(packed);release(decoded);release(again);
     puts("FP8 passed");
 }
@@ -102,10 +102,10 @@ static void matrices(void) {
     mlx_array ranges=ARRAY(bounds,MLX_INT32,3,2), left=F(masks,1,2), out=F(scale,1,1);
     OK(mlx_segmented_mm(&y,x,w,ranges,stream));
     check(y,(float[]){2,31,0},3);
-    assert(mlx_segmented_mm(&y,x,w,left,stream)!=0);
+    assert(mlx_segmented_mm(&y,x,w,left,stream)==1);
     OK(mlx_block_masked_mm(&y,x,w,32,out,left,none,stream));
     check(y,(float[]){64},1);
-    assert(mlx_block_masked_mm(&y,x,w,16,out,left,none,stream)!=0);
+    assert(mlx_block_masked_mm(&y,x,w,16,out,left,none,stream)==1);
     release(x);release(w);release(left);release(out);release(ranges);
     puts("masked and segmented passed");
 
@@ -117,7 +117,7 @@ static void matrices(void) {
         OK(mlx_qqmm(&y,x,w,none,def,def,modes[i],none,none,stream));
         check(y,(float[]){1152,-1152},2);
     }
-    assert(mlx_qqmm(&y,x,w,none,def,def,"affine",none,none,stream)!=0);
+    assert(mlx_qqmm(&y,x,w,none,def,def,"affine",none,none,stream)==1);
     uint32_t codes[]={0x22222222,0x22222222,0xaaaaaaaa,0xaaaaaaaa};
     uint8_t scales[]={56,64};
     mlx_array packed=ARRAY(codes,MLX_UINT32,1,4), sc=ARRAY(scales,MLX_UINT8,1,2);
@@ -127,7 +127,7 @@ static void matrices(void) {
     mlx_array gain=F(g,1);
     OK(mlx_qqmm(&y,x,packed,sc,def,def,"nvfp4",gain,gain,stream));
     check(y,(float[]){-96},1);
-    assert(mlx_qqmm(&y,x,packed,sc,def,def,"nvfp4",gain,none,stream)!=0);
+    assert(mlx_qqmm(&y,x,packed,sc,def,def,"nvfp4",gain,none,stream)==1);
     release(gain);release(packed);release(sc);release(w);
     w=F(data,2,1,32);
     uint32_t order[]={1,0};
@@ -172,7 +172,7 @@ static void runtime(mlx_device dev) {
     OK(mlx_reset_peak_memory());OK(mlx_clear_cache());
     OK(mlx_set_cache_limit(&size,1048576));OK(mlx_set_cache_limit(&size,size));
     OK(mlx_set_memory_limit(&size,1048576));OK(mlx_set_wired_limit(&size,0));
-    assert(mlx_set_wired_limit(&size,SIZE_MAX)!=0); // above the recommended working set: MLX refuses
+    assert(mlx_set_wired_limit(&size,SIZE_MAX)==1); // above the recommended working set: MLX refuses
     int calls=0;
     mlx_closure f=mlx_closure_new_func_payload(identity,&calls,NULL),compiled={0};
     OK(mlx_compile(&compiled,f,false));OK(mlx_closure_free(f));
@@ -180,7 +180,7 @@ static void runtime(mlx_device dev) {
     mlx_vector_array inputs=mlx_vector_array_new_value(x),outputs=mlx_vector_array_new();
     OK(mlx_closure_apply(&outputs,compiled,inputs));assert(calls==1 && mlx_vector_array_size(outputs)==1);
     OK(mlx_async_eval(outputs));OK(mlx_eval(outputs));OK(mlx_closure_free(compiled));
-    assert(mlx_detail_compile_clear_cache((mlx_compile_cache){0})!=0); // mlx-c refuses the empty handle
+    assert(mlx_detail_compile_clear_cache((mlx_compile_cache){0})==1); // mlx-c refuses the empty handle
     mlx_vector_string in=mlx_vector_string_new_data((const char*[]){"src"},1);
     mlx_vector_string out=mlx_vector_string_new_data((const char*[]){"dst"},1);
     mlx_fast_metal_kernel kernel=mlx_fast_metal_kernel_new("qs_check",in,out,
@@ -279,7 +279,7 @@ static void decode_fixture(void) {
     mlx_fast_cuda_kernel_config cuda_cfg = mlx_fast_cuda_kernel_config_new();
     mlx_set_error_handler(ignore_refusal, NULL, NULL);
     mlx_fast_cuda_kernel cuda_k = mlx_fast_cuda_kernel_new("qs_cuda_unsupported", empty_names, empty_names, "", "", true, 0);
-    assert(mlx_fast_cuda_kernel_apply(&cuda_out, cuda_k, empty_in, cuda_cfg, stream) != 0);
+    assert(mlx_fast_cuda_kernel_apply(&cuda_out, cuda_k, empty_in, cuda_cfg, stream) == 1);
     mlx_set_error_handler(NULL, NULL, NULL);
     mlx_fast_cuda_kernel_free(cuda_k);
     mlx_fast_cuda_kernel_config_free(cuda_cfg);

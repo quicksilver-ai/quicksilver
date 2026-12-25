@@ -1713,7 +1713,7 @@ test "gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared c
 
         const rc = m.mlx_fast_metal_kernel_apply(&outs, k_cast, in_v, cfg, gs);
         if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
-            try std.testing.expectEqual(@as(c_int, -1), rc);
+            try std.testing.expectEqual(m.MLX_ERR, rc);
         } else {
             try std.testing.expectEqual(@as(c_int, 0), rc);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
@@ -1974,7 +1974,7 @@ test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and Q
         defer if (outs.ctx != null) {
             _ = m.mlx_vector_array_free(outs);
         };
-        try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, cfg, gs));
+        try std.testing.expectEqual(m.MLX_ERR, m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, cfg, gs));
         var ebuf: [256]u8 = undefined;
         const emsg = m.takeError(&ebuf) orelse "";
         try std.testing.expect(std.mem.indexOf(u8, emsg, "mlx_fast_metal_kernel_apply") != null);
@@ -2036,7 +2036,7 @@ test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and Q
         defer if (outs.ctx != null) {
             _ = m.mlx_vector_array_free(outs);
         };
-        try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, tiny_cfg, gs));
+        try std.testing.expectEqual(m.MLX_ERR, m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, tiny_cfg, gs));
         var ebuf: [256]u8 = undefined;
         const emsg = m.takeError(&ebuf) orelse "";
         try std.testing.expect(std.mem.indexOf(u8, emsg, "mlx_fast_metal_kernel_apply") != null);
@@ -2077,7 +2077,7 @@ test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and Q
         defer if (outs.ctx != null) {
             _ = m.mlx_vector_array_free(outs);
         };
-        try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, cfg, gs));
+        try std.testing.expectEqual(m.MLX_ERR, m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, cfg, gs));
         var ebuf: [256]u8 = undefined;
         const emsg = m.takeError(&ebuf) orelse "";
         try std.testing.expect(std.mem.indexOf(u8, emsg, "mlx_fast_metal_kernel_apply") != null);

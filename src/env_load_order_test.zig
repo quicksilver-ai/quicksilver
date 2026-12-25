@@ -64,7 +64,7 @@ test "ENV-O L5: invalid env fails Context.init then defaultOrder returns Invalid
     try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.config.envName(.trace_cuda)) != null);
     if (comptime builtin.os.tag.isDarwin()) {
         var avail: bool = true;
-        try std.testing.expectEqual(@as(c_int, -1), qs.mlx.mlx_metal_is_available(&avail));
+        try std.testing.expectEqual(qs.mlx.MLX_ERR, qs.mlx.mlx_metal_is_available(&avail));
         try std.testing.expect(!avail);
     }
 }

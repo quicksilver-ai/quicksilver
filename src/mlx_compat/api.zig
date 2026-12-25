@@ -14,7 +14,7 @@ fn isNonZeroCInt(rc: c_int) bool {
 }
 
 fn isIterErr(rc: c_int) bool {
-    return rc == 1;
+    return rc == raw.MLX_ERR;
 }
 
 fn isNullPtr(ptr: anytype) bool {
@@ -285,6 +285,7 @@ pub const compile_kernel = raw.compile_kernel;
 pub const order_window = raw.order_window;
 pub const abi_order = raw.abi_order;
 pub const abi_caller = raw.abi_caller;
+pub const MLX_ERR = raw.MLX_ERR;
 pub const mlx_array = raw.mlx_array;
 pub const mlx_stream = raw.mlx_stream;
 pub const mlx_device = raw.mlx_device;
