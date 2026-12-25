@@ -329,20 +329,20 @@ mlx_imported_function_apply_kwargs	defer	int (mlx_vector_array *, const mlx_impo
 mlx_imported_function_free	defer	int (mlx_imported_function)	missing	-	-	-	none	none
 mlx_imported_function_new	defer	mlx_imported_function (const char *)	missing	-	-	-	none	none
 mlx_inner	retain-native	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
-mlx_io_gguf_free	defer	int (mlx_io_gguf)	missing	-	-	-	none	none
-mlx_io_gguf_get_array	defer	int (mlx_array *, mlx_io_gguf, const char *)	missing	-	-	-	none	none
-mlx_io_gguf_get_keys	defer	int (mlx_vector_string *, mlx_io_gguf)	missing	-	-	-	none	none
-mlx_io_gguf_get_metadata_array	defer	int (mlx_array *, mlx_io_gguf, const char *)	missing	-	-	-	none	none
-mlx_io_gguf_get_metadata_string	defer	int (mlx_string *, mlx_io_gguf, const char *)	missing	-	-	-	none	none
-mlx_io_gguf_get_metadata_vector_string	defer	int (mlx_vector_string *, mlx_io_gguf, const char *)	missing	-	-	-	none	none
-mlx_io_gguf_has_metadata_array	defer	int (bool *, mlx_io_gguf, const char *)	missing	-	-	-	none	none
-mlx_io_gguf_has_metadata_string	defer	int (bool *, mlx_io_gguf, const char *)	missing	-	-	-	none	none
-mlx_io_gguf_has_metadata_vector_string	defer	int (bool *, mlx_io_gguf, const char *)	missing	-	-	-	none	none
-mlx_io_gguf_new	defer	mlx_io_gguf (void)	missing	-	-	-	none	none
-mlx_io_gguf_set_array	defer	int (mlx_io_gguf, const char *, const mlx_array)	missing	-	-	-	none	none
-mlx_io_gguf_set_metadata_array	defer	int (mlx_io_gguf, const char *, const mlx_array)	missing	-	-	-	none	none
-mlx_io_gguf_set_metadata_string	defer	int (mlx_io_gguf, const char *, const char *)	missing	-	-	-	none	none
-mlx_io_gguf_set_metadata_vector_string	defer	int (mlx_io_gguf, const char *, const mlx_vector_string)	missing	-	-	-	none	none
+mlx_io_gguf_free	retain-native	int (mlx_io_gguf)	native	fn(mlx_io_gguf) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_get_array	retain-native	int (mlx_array *, mlx_io_gguf, const char *)	native	fn(*mlx_array, mlx_io_gguf, [*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_get_keys	retain-native	int (mlx_vector_string *, mlx_io_gguf)	native	fn(*mlx_vector_string, mlx_io_gguf) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_get_metadata_array	retain-native	int (mlx_array *, mlx_io_gguf, const char *)	native	fn(*mlx_array, mlx_io_gguf, [*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_get_metadata_string	retain-native	int (mlx_string *, mlx_io_gguf, const char *)	native	fn(*mlx_string, mlx_io_gguf, [*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_get_metadata_vector_string	retain-native	int (mlx_vector_string *, mlx_io_gguf, const char *)	native	fn(*mlx_vector_string, mlx_io_gguf, [*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_has_metadata_array	retain-native	int (bool *, mlx_io_gguf, const char *)	native	fn(*bool, mlx_io_gguf, [*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_has_metadata_string	retain-native	int (bool *, mlx_io_gguf, const char *)	native	fn(*bool, mlx_io_gguf, [*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_has_metadata_vector_string	retain-native	int (bool *, mlx_io_gguf, const char *)	native	fn(*bool, mlx_io_gguf, [*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_new	retain-native	mlx_io_gguf (void)	native	fn() callconv(.c) mlx_io_gguf	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_set_array	retain-native	int (mlx_io_gguf, const char *, const mlx_array)	native	fn(mlx_io_gguf, [*:0]const u8, mlx_array) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_set_metadata_array	retain-native	int (mlx_io_gguf, const char *, const mlx_array)	native	fn(mlx_io_gguf, [*:0]const u8, mlx_array) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_set_metadata_string	retain-native	int (mlx_io_gguf, const char *, const char *)	native	fn(mlx_io_gguf, [*:0]const u8, [*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_io_gguf_set_metadata_vector_string	retain-native	int (mlx_io_gguf, const char *, const mlx_vector_string)	native	fn(mlx_io_gguf, [*:0]const u8, mlx_vector_string) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_io_reader_descriptor	defer	int (void **, mlx_io_reader)	missing	-	-	-	none	none
 mlx_io_reader_free	retain-native	int (mlx_io_reader)	native	fn(mlx_io_reader) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_io_reader_new	retain-native	mlx_io_reader (void *, mlx_io_vtable)	native	fn(?*anyopaque, mlx_io_vtable) callconv(.c) mlx_io_reader	-	scripts/abi/parity.c:main	device	none
@@ -386,7 +386,7 @@ mlx_linalg_tri_inv	retain-native	int (mlx_array *, const mlx_array, bool, const 
 mlx_linspace	retain-native	int (mlx_array *, double, double, int, mlx_dtype, const mlx_stream)	native	fn(*mlx_array, f64, f64, c_int, mlx_dtype, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_linspace_endpoint	retain-native	int (mlx_array *, double, double, int, bool, mlx_dtype, const mlx_stream)	native	fn(*mlx_array, f64, f64, c_int, bool, mlx_dtype, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_load	retain-native	int (mlx_array *, const char *, const mlx_stream)	native	fn(*mlx_array, [*:0]const u8, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main,src/gpu_tests/mlx_compat.zig:gpu: mlx_load npy refusals with byte swap and fortran order,src/gpu_tests/mlx_compat.zig:gpu: loaded arrays view the file mapping until the last array is freed	device	none
-mlx_load_gguf	defer	int (mlx_io_gguf *, const char *, const mlx_stream)	missing	-	-	-	none	none
+mlx_load_gguf	retain-native	int (mlx_io_gguf *, const char *, const mlx_stream)	native	fn(*mlx_io_gguf, [*:0]const u8, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_load_reader	retain-native	int (mlx_array *, mlx_io_reader, const mlx_stream)	native	fn(*mlx_array, mlx_io_reader, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_load_safetensors	retain-native	int (mlx_map_string_to_array *, mlx_map_string_to_string *, const char *, const mlx_stream)	native	fn(*mlx_map_string_to_array, *mlx_map_string_to_string, [*:0]const u8, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main,src/gpu_tests/mlx_compat.zig:gpu: mlx_load_safetensors refusals and map set semantics,src/gpu_tests/mlx_compat.zig:gpu: loaded arrays view the file mapping until the last array is freed	device	none
 mlx_load_safetensors_reader	retain-native	int (mlx_map_string_to_array *, mlx_map_string_to_string *, mlx_io_reader, const mlx_stream)	native	fn(*mlx_map_string_to_array, *mlx_map_string_to_string, mlx_io_reader, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
