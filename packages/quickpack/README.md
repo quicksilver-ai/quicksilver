@@ -79,13 +79,14 @@ Add `//folder` for a package inside a larger repository. Add `@version` for one 
 | Command | What it does |
 | --- | --- |
 | `qpk init <name>` | Makes a project in the current folder. |
-| `qpk add <what>`, `qpk remove <name>` | Changes the list in `quickpack.yaml`. |
+| `qpk add <what>`, `qpk remove <name>` | Changes the list in `quickpack.yaml`. In a folder without this file, it changes [the packages of your user](#install-for-your-user). |
 | `qpk lock` | Writes a new lock and downloads the packages. Run it after you edit `quickpack.yaml` by hand. Run `qpk install` afterwards to build them. |
 | `qpk install` | Installs and builds what the lock names, without optional weights. |
 | `qpk install --weight <name>` | Installs weights that the project marks as optional. `qpk uninstall --weight <name>` removes them again. |
 | `qpk update` | Moves to the newest versions that the list allows. Run `qpk install` afterwards to build them. |
 | `qpk verify` | Compares the installed files with the lock, for this kind of computer. |
 | `qpk approve <name>` | Allows the build command of one package. |
+| `qpk --version` | Prints the version, and the commit that `qpk` was built from. |
 | `qpk run <script>` | Runs a command from the `scripts` part of `quickpack.yaml`. |
 | `qpk build` | Builds the project itself. |
 | `qpk tree`, `qpk why <name>` | Show what is installed, and which package asked for it. |
@@ -139,6 +140,48 @@ On another computer, run `qpk install --frozen`. It installs exactly what the lo
 - Each build is approved on that computer.
 - The lock covers that kind of computer. If it does not, the error is `NoSectionForBackend`. On that computer, run `qpk lock`, then `qpk install`, and commit the new lock. The entries for other computers stay in it.
 
+### Install for your user
+
+Some packages bring a command that you want in every folder. Run `qpk install` with the package in a folder that has no `quickpack.yaml`. In a project, add `-g`. `qpk` then installs the package for your user, in `~/.quickpack/global/`.
+
+This example uses a folder `hello-tool` with an executable file `bin/hello.sh` and this `quickpack.yaml`:
+
+```yaml
+package:
+  name: hello-tool
+  version: 0.1.0
+  kind: lib
+  license: MIT
+
+bin:
+  hello-tool: bin/hello.sh
+```
+
+Run these commands in another folder next to it. In the output, `~` stands for your home folder:
+
+```sh
+$ qpk install path:../hello-tool
+qpk: installing [libs] hello-tool (path, endpoint=metal)...
+qpk: installed hello-tool -> .quickpack/libs/hello-tool (sha256=d8176f1c671673a1)
+qpk: linked command 'hello-tool' -> ~/.local/bin/hello-tool
+qpk: updated shell profile: ~/.zshenv
+To use installed commands in this shell, run:
+  . "$HOME/.local/bin/env"
+qpk: no project here: installed for your user
+qpk: done (1 package(s) installed, wrote quickpack.lock)
+
+$ qpk uninstall hello-tool
+qpk: unlinked 1 command(s) for 'hello-tool'
+qpk: no project here: removed for your user
+qpk: removed 'hello-tool' from user packages
+```
+
+If `~/.local/bin` is not on your `PATH`, `qpk` adds a line to the start file of your shell, as above. The option `--no-modify-path` stops that. `qpk uninstall` removes the link, but not the line.
+
+`qpk` looks for `quickpack.yaml` only in the current folder, not in the folders above it. So run `qpk add` in the main folder of your project. With `--local`, `qpk add` and `qpk install` never install for your user.
+
+Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. `qpk` downloads them from GitHub, and needs Zig 0.17.1 to build them. They do not declare a command yet, so `qpk` creates no link for them. [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
+
 ### Go back
 
 `qpk rollback` restores `.quickpack/` and `quickpack.lock` from before the last change. It does not restore `quickpack.yaml`. If you had also changed that file, restore it yourself, for example from Git. Otherwise `qpk verify`, `qpk run` and `qpk install --frozen` stop with `ResolutionDrift`, and a plain `qpk install` can undo the rollback.
@@ -161,6 +204,9 @@ On another computer, run `qpk install --frozen`. It installs exactly what the lo
 | `UnboundEdge` | `quickpack.yaml` names a package that is not in the lock. Run `qpk lock`, then `qpk install`. |
 | `RecoveryRequired` | An earlier command was interrupted. Run `qpk recover`. |
 | `LegacyLockfile` | An older version of `qpk` wrote the lock. Run `qpk lock`, then `qpk install`. |
+| `ZigToolchainMissing`, `ZigVersionMismatch` | The package needs Zig 0.17.1 to build. Install exactly this version, as the message shows. |
+| `ForeignCommandExists` | `~/.local/bin` already has a command with this name that belongs to something else. The message names it. Remove or rename it. |
+| `ManifestNotFound` | The current folder has no `quickpack.yaml`. Go to the main folder of your project, or run `qpk init`. |
 | `InvalidSpec` | `qpk` does not know this form, for example `backend:hip`. See [What you can add](#what-you-can-add). |
 | `spdx=MISSING` from `qpk licenses` | A package has no license. For your own project, add `license:` under `package:`. |
 

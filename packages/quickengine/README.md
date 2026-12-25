@@ -58,12 +58,10 @@ const builtin = @import("builtin");
 const qe = @import("quickengine");
 
 const Echo = struct {
-    eos: [1]u32 = .{2},
     prompt: std.ArrayList(u32) = .empty,
     next: usize = 0, // index of the prompt token to predict next
     busy: bool = false,
     generation: u32 = 1,
-    logits: []f32 = &.{},
 };
 
 const gpa = std.heap.smp_allocator;
@@ -74,12 +72,14 @@ fn self(model: *anyopaque) *Echo {
     return @ptrCast(@alignCast(model));
 }
 
-/// Makes one token certain: the next prompt token, or the end token after the last one.
-fn predict(m: *Echo) qe.QsLogitsView {
-    @memset(m.logits, -100);
-    m.logits[if (m.next < m.prompt.items.len) m.prompt.items[m.next] else eos_token] = 100;
+/// Writes one score per token. It makes one token certain: the next prompt token, or the end token after the last one.
+fn predict(m: *Echo, scores: []f32, written: *usize) qe.Verdict {
+    if (scores.len < vocab_size) return .refuse(.failed, "the score buffer is too small");
+    @memset(scores[0..vocab_size], -100);
+    scores[if (m.next < m.prompt.items.len) m.prompt.items[m.next] else eos_token] = 100;
     m.next += 1;
-    return .fromF32(m.logits);
+    written.* = vocab_size;
+    return .ok;
 }
 
 fn probe(_: qe.Str, _: qe.Str, _: *qe.Verdict) callconv(.c) bool {
@@ -97,25 +97,14 @@ fn open(_: *const qe.Open, info: *qe.QsModelInfo, why: *qe.Verdict) callconv(.c)
         return null;
     };
     m.* = .{};
-    m.logits = gpa.alloc(f32, vocab_size) catch {
-        gpa.destroy(m);
-        why.* = .refuse(.failed, "out of memory");
-        return null;
-    };
-    info.* = .{
-        .name = .of("echo"),
-        .version = .of("0.1.0"),
-        .vocab_size = vocab_size,
-        .context_window = 256,
-        .eos = qe.span(u32, &m.eos),
-    };
+    info.* = .{ .vocab_size = vocab_size, .context_window = 256 };
+    info.setEos(&.{eos_token});
     return m;
 }
 
 fn close(model: *anyopaque) callconv(.c) void {
     const m = self(model);
     m.prompt.deinit(gpa);
-    gpa.free(m.logits);
     gpa.destroy(m);
 }
 
@@ -140,14 +129,14 @@ fn rewindSlot(_: *anyopaque, _: u64, _: u32) callconv(.c) qe.Verdict {
     return .ok;
 }
 
-fn prefill(model: *anyopaque, _: u64, _: qe.Span(u32), _: u32, last: bool, out: *qe.QsLogitsView) callconv(.c) qe.Verdict {
-    if (last) out.* = predict(self(model));
-    return .ok;
+fn prefill(model: *anyopaque, _: u64, _: qe.Span(u32), _: u32, last: bool, scores: ?[*]f32, cap: usize, written: *usize) callconv(.c) qe.Verdict {
+    if (!last) return .ok; // only the last part of the prompt needs scores
+    const buffer = scores orelse return .refuse(.failed, "no score buffer");
+    return predict(self(model), buffer[0..cap], written);
 }
 
-fn decodeStep(model: *anyopaque, _: qe.Span(u64), _: qe.Span(u32), out: [*]qe.QsLogitsView) callconv(.c) qe.Verdict {
-    out[0] = predict(self(model));
-    return .ok;
+fn decodeStep(model: *anyopaque, _: qe.Span(u64), _: qe.Span(u32), scores: [*]f32, cap: usize, written: *usize) callconv(.c) qe.Verdict {
+    return predict(self(model), scores[0..cap], written);
 }
 
 fn memoryStats(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
@@ -155,7 +144,8 @@ fn memoryStats(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
 }
 
 const vtable: qe.QsModelVtable = .{
-    .name = .of("echo"),
+    .name = qe.QsModelVtable.encodeName("echo"),
+    .model_version = qe.QsModelVtable.encodeVersion("0.1.0"),
     .probe = probe,
     .load_bytes = loadBytes,
     .open = open,
@@ -169,7 +159,8 @@ const vtable: qe.QsModelVtable = .{
 };
 
 fn register() callconv(.c) void {
-    std.debug.assert(qe.qs_engine_register_model(&vtable) == qe.QS_ENGINE_OK);
+    if (qe.qs_engine_register_model(&vtable) != qe.QS_ENGINE_OK)
+        std.debug.print("echo: {s}\n", .{qe.lastRegisterError()});
 }
 
 const init_section = if (builtin.os.tag == .macos) "__DATA,__mod_init_func" else ".init_array";
@@ -232,8 +223,8 @@ On Linux the library is `libecho.so`. The [quickserve README](../quickserve/READ
 | [`QsModelVtable`](src/model_vtable.zig) | The functions that you write. The next table lists them. |
 | [`qs_engine_register_model`](src/root.zig) | Adds your model to the engine. Call it before the server opens the engine. |
 | [`QsModelInfo`](src/model_vtable.zig) | What your model reports when it opens: vocabulary size, context length, number of slots, end tokens. |
-| [`QsLogitsView`](src/model_vtable.zig) | Points to your scores for the next token, as `f32` or `f16`. |
-| [`Engine`](src/engine_abi.zig) | The table that a server calls. The library exports it as `qs_engine_v1`. |
+| [`lastRegisterError`](src/model_vtable.zig) | Says why `qs_engine_register_model` refused your model. |
+| [`Engine`](src/engine_abi.zig) | The table of functions that a server calls. The library exports [`qs_engine_plugin_init_v2`](src/root.zig), which copies this table to the server. |
 | [`Verdict`](src/engine_abi.zig) | Success, or a refusal with a reason. The server shows the reason when it starts or in its error reply. A streamed reply that has started does not show it. |
 
 | Function you write | When it runs |
@@ -242,13 +233,15 @@ On Linux the library is `libecho.so`. The [quickserve README](../quickserve/READ
 | `load_bytes` | To ask how much memory the model needs. |
 | `open`, `close` | Once each, to load and free the model. |
 | `alloc_slot`, `free_slot` | At the start and the end of each request. |
-| `prefill` | For each part of the prompt. The last part returns scores. |
-| `decode_step` | For each new token, for all running requests together. |
+| `prefill` | For each part of the prompt. For the last part, it writes scores. |
+| `decode_step` | For each new token, for all running requests together. It writes scores for each request, in the order of the slots. |
 | `rewind_slot` | To drop the last tokens of a request. |
 | `memory_stats` | To report the memory in use. |
 | `draft_step`, `verify_step` | Optional. To guess several tokens per step, write both and set `QsModelInfo.max_draft_tokens` above 0. They run only while one request is decoding, and not if it asked for logprobs. |
 
 `QsModelVtable` has a few more optional functions, for example `trim`, which frees cached memory.
+
+quickengine gives your functions the buffer for the scores. For each request, write one row: one `f32` per token of the vocabulary. `verify_step` writes a row for the last token and one for each guess. Store how many numbers you wrote in the last argument. Before the last part of the prompt, `prefill` gets no buffer and writes nothing.
 
 A slot holds the state of one running request. `alloc_slot` returns a 64-bit handle for it. The low 32 bits are the slot number. The high 32 bits are the generation, which starts at 1. Increase the generation each time you free the slot, so an old handle no longer fits. Do not use a slot again after its generation has reached the largest value. Set `QsModelInfo.max_concurrent` to the number of slots. The default is 1.
 
@@ -267,7 +260,7 @@ flowchart LR
 
 One worker thread calls `open`, `close` and every function that computes. Your model needs no locks for them. `probe` and `load_bytes` can run on other threads.
 
-`qsrv` looks up `qs_engine_v1` when it loads your library. In the example, the system runs `register` at that moment, so the model is known before `qsrv` opens it.
+When `qsrv` loads your library, the system runs `register` from the example, so the model is known. Then `qsrv` calls `qs_engine_plugin_init_v2` and checks the table that it gets. Last, it opens the model.
 
 ## Errors and limits
 
@@ -278,14 +271,17 @@ One worker thread calls `open`, `close` and every function that computes. Your m
 | `model reported vocab_size == 0` | `open` did not fill `QsModelInfo.vocab_size`. | Set it in `open`. |
 | `model load_bytes (…) exceeds memory_budget (…)` | The model needs more memory than the server allows. | Raise `--memory-budget-mb`, or use a smaller model. |
 | `the engine's queue is full` | Too many requests wait: four per slot, but at least 16. | Send the request again later. |
-| `QS_ENGINE_ERR_INVALID_ARG` | The `QsModelVtable` has no name, has a name longer than 256 bytes, or was built for another version of quickengine. | Correct `.name`, and build again with this version. |
+| `invalid prefill logits`, `invalid decode logits` | The function returned `ok` but did not report the expected number of scores. | Write one score per token for each request, and store the count. |
+| `legacy qs_engine_v1 ABI is removed; …` | The library was built with an older version of quickengine. | Change your functions to the present `QsModelVtable`, and build again. |
+| `QS_ENGINE_ERR_INVALID_ARG` | The `QsModelVtable` has no name, lacks a required function, or was built for another version of quickengine. | Print `lastRegisterError()`, which says more. |
 | `QS_ENGINE_ERR_ALREADY_REGISTERED` | A model with this name exists. | Choose another name. |
 
 - A process can register 64 models, and cannot remove one. Do not unload a library that registered a model.
+- `encodeName` cuts a name to 63 bytes, and `encodeVersion` cuts a version to 31. `setEos` keeps the first 32 end tokens.
 - The engine has no options of its own. It refuses `--engine-options`.
 
 ## Test and dependents
 
 Run `zig build quickengine-test -Dprecompile-metal=false` in the repository root.
 
-quickengine needs [qslifecycle](../qslifecycle/README.md). [quickserve](../quickserve/README.md) uses it.
+quickengine needs [qslifecycle](../qslifecycle/README.md) and [fsopen](../fsopen/README.md). [quickserve](../quickserve/README.md) uses it.

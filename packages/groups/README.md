@@ -78,10 +78,10 @@ pub fn main() void {
 }
 ```
 
-It prints the size and then the names:
+It prints the size, which changes with the version, and then the names:
 
 ```text
-119005 bytes of Metal source, with these kernels:
+121246 bytes of Metal source, with these kernels:
 qs_llm_greedy_argmax_bf16
 qs_llm_greedy_argmax_f32
 qs_llm_gdn_step_bf16
@@ -106,17 +106,22 @@ qs_llm_kv_cow_copy_bf16
 | [fusion](fusion/README.md) | Build one kernel from several parts. | Tests only |
 | [nax_bf16](nax_bf16/README.md) | Matrix multiply in BF16, built with fusion. | Tests only |
 | [nax_int8](nax_int8/README.md) | Matrix multiply with 8-bit and 4-bit weights, built with fusion. | Tests only |
-| [rdna_attn](rdna_attn/README.md) | Pick the best blocks for attention, in AMD assembly. | A test program for AMD |
+| [rdna_attn](rdna_attn/README.md) | Attention, and picking the blocks for it, in AMD assembly. | A test program for AMD |
 | [rdna_sampling](rdna_sampling/README.md) | Pick the 512 most likely tokens, in AMD assembly. | A test program for AMD |
+| [rdna_recurrent](rdna_recurrent/README.md) | Update a state that sums up earlier tokens, in AMD assembly. | A test program for AMD runs one of the four |
+| [rdna_matmul](rdna_matmul/README.md) | Matrix multiply for the prompt, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
+| [rdna_moe](rdna_moe/README.md) | The experts of a model, for the prompt, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
+| [rdna_drafter](rdna_drafter/README.md) | A small model that guesses the next tokens, in AMD assembly. | Nothing yet. CI only assembles and checks them. |
 | [common](common/README.md) | The shared header that lets one source run on several GPU types. | Most other groups |
 | [qwen4](qwen4/README.md) | Compares fusion kernels with the kernels of the Qwen4 model. | Tests only |
 
-Only the Metal kernels run through Quicksilver today. Sources for CUDA and AMD compile, but the runtime cannot run them yet. See [backends](../backends/README.md).
+Only the Metal kernels run through Quicksilver today. Sources for CUDA and AMD compile, but no operation of the runtime uses them yet. See [backends](../backends/README.md).
 
 ## How a group is organized
 
 - `kernels/` holds the kernels. Files that end in `.metal` are for Apple GPUs, and `.s` for AMD. Files that end in `.qk.hpp` use the shared header of [common](common/README.md). Some compile for several GPU types, others only for Apple GPUs. Files that end in `.qkh.hpp` are parts for [fusion](fusion/README.md).
 - A `.unit` file next to a kernel names its GPU types and its math modes. A math mode tells the compiler how freely it may reorder and round calculations. The build fails if it is missing. Parts for fusion have none.
+- A file named `qs_<name>_abi.zig` declares the parameters of the kernels, and the text for the kernels is generated from it. Some groups also keep this text as a `.h` file with the same name in `kernels/`. Do not change the `.h` file alone: a test compares it with the Zig file.
 - `quickpack.yaml` describes the package.
 
 [KERNEL-GROUPS.md](../../docs/KERNEL-GROUPS.md) explains the build, the math modes and how to add a kernel.
