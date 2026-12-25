@@ -198,4 +198,117 @@ if grep -Fq -- "--cache-dir" quickpack.yaml; then
   exit 1
 fi
 echo "PASS Z4: backend:metal omits special --cache-dir flag"
+
+# ── Z5 (#1548): fetched Zig dependency with relative `.path` sub-package builds cleanly ──
+# Build a fixture tarball `dep_parent.tar.gz` whose `build.zig.zon` depends on a local
+# relative `.path = "subpkg"` sub-package (mirroring Quicksilver's own `build.zig.zon`),
+# fetch it into `z5_consumer/build.zig.zon`, and verify `qpk install --allow-builds`
+# succeeds with a relative `ZIG_LOCAL_PKG_DIR` while leaving no `zig-pkg` or `.zig-cache`
+# inside the installed package tree.
+mkdir -p "$work/z5/serve" "$work/z5/src/dep_parent/subpkg" "$work/z5/upstream/z5_consumer"
+(cd "$work/z5/src/dep_parent/subpkg" && zig init >/dev/null 2>&1)
+cat > "$work/z5/src/dep_parent/subpkg/build.zig" <<'ZIG'
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addModule("subpkg", .{ .root_source_file = b.path("src/root.zig") });
+}
+ZIG
+cat > "$work/z5/src/dep_parent/subpkg/src/root.zig" <<'ZIG'
+pub const answer: u32 = 42;
+ZIG
+
+(cd "$work/z5/src/dep_parent" && zig init >/dev/null 2>&1)
+dep_parent_fp=$(awk '/\.fingerprint = / {gsub(/,.*/, "", $3); print $3; exit}' "$work/z5/src/dep_parent/build.zig.zon")
+cat > "$work/z5/src/dep_parent/build.zig.zon" <<ZON
+.{
+    .name = .dep_parent,
+    .version = "0.1.0",
+    .fingerprint = $dep_parent_fp,
+    .paths = .{ "build.zig", "build.zig.zon", "src", "subpkg" },
+    .dependencies = .{
+        .subpkg = .{ .path = "subpkg" },
+    },
+}
+ZON
+cat > "$work/z5/src/dep_parent/build.zig" <<'ZIG'
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const sub = b.dependency("subpkg", .{});
+    const mod = b.addModule("dep_parent", .{
+        .root_source_file = b.path("src/root.zig"),
+    });
+    mod.addImport("subpkg", sub.module("subpkg"));
+}
+ZIG
+cat > "$work/z5/src/dep_parent/src/root.zig" <<'ZIG'
+const subpkg = @import("subpkg");
+pub fn value() u32 {
+    return subpkg.answer;
+}
+ZIG
+
+tar -czf "$work/z5/serve/dep_parent.tar.gz" -C "$work/z5/src" dep_parent
+
+z5_port_file="$work/z5/http.port"
+python3 -c '
+import functools, http.server, os, sys
+root, pf = sys.argv[1], sys.argv[2]
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args): pass
+h = functools.partial(Quiet, directory=root)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
+tmp = pf + ".tmp"
+with open(tmp, "w") as f:
+    f.write(str(srv.server_address[1]) + "\n")
+os.replace(tmp, pf)
+srv.serve_forever()
+' "$work/z5/serve" "$z5_port_file" &
+z5_srv_pid=$!
+trap 'kill "$z5_srv_pid" 2>/dev/null || true; chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
+for _ in $(seq 1 50); do
+  [[ -s "$z5_port_file" ]] && break
+  sleep 0.1
+done
+z5_port=$(cat "$z5_port_file")
+
+printf '%s' "$mit_license" > "$work/z5/upstream/z5_consumer/LICENSE"
+(cd "$work/z5/upstream/z5_consumer" && zig init >/dev/null 2>&1)
+(cd "$work/z5/upstream/z5_consumer" && ZIG_LOCAL_CACHE_DIR="$work/z5/init-cache" zig fetch --save=dep_parent "http://127.0.0.1:${z5_port}/dep_parent.tar.gz" >/dev/null)
+rm -rf "$work/z5/upstream/z5_consumer/.zig-cache" "$work/z5/upstream/z5_consumer/zig-pkg"
+cat > "$work/z5/upstream/z5_consumer/build.zig" <<'ZIG'
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const dep = b.dependency("dep_parent", .{});
+    _ = dep.module("dep_parent");
+    const wf = b.addWriteFiles();
+    _ = wf.add("z5.txt", "built-with-relative-local-pkg\n");
+    b.getInstallStep().dependOn(&b.addInstallDirectory(.{
+        .source_dir = wf.getDirectory(),
+        .install_dir = .prefix,
+        .install_subdir = "share",
+    }).step);
+}
+ZIG
+cat > "$work/z5/quickpack.yaml" <<'YAML'
+package:
+  name: z5-relative-local-pkg
+  version: 0.1.0
+  license: MIT
+kernels:
+  z5_consumer:
+    source: path
+    path: ./upstream/z5_consumer
+    build: zig build
+YAML
+
+cd "$work/z5"
+"$qpk" approve z5_consumer --endpoint cpu
+"$qpk" install --endpoint cpu --allow-builds
+"$qpk" verify --endpoint cpu
+"$qpk" scan --endpoint cpu
+[[ -f .quickpack/kernels/z5_consumer/zig-out/share/z5.txt ]]
+[[ ! -e .quickpack/kernels/z5_consumer/.zig-cache ]]
+[[ ! -e .quickpack/kernels/z5_consumer/zig-pkg ]]
+kill "$z5_srv_pid" 2>/dev/null || true
+echo "PASS Z5: fetched Zig dep with relative .path sub-package builds cleanly and leaves no zig-pkg"
 echo "test-qpk-zig-build-cache: ALL CHECKS PASSED"
