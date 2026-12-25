@@ -38,6 +38,8 @@ const inspect_mod = @import("inspect.zig");
 const short_names = @import("short_names.zig");
 const zig_preflight = @import("zig_preflight.zig");
 const bin_links = @import("bin_links.zig");
+const publish_release = @import("publish_release.zig");
+const release_fetch = @import("release_fetch.zig");
 
 const version = @import("version.zig");
 const SKILL_MD = @embedFile("quickpack_skill");
@@ -81,7 +83,13 @@ const CliEnv = struct {
     }
 
     fn toolEnv(self: CliEnv) tools.EnvLookup {
-        return tools.EnvLookup.fromEnvironMapWithConfig(self.raw_map, self.cfg.get(.path), self.cfg.get(.hf_token));
+        return tools.EnvLookup.fromEnvironMapWithConfig(
+            self.raw_map,
+            self.cfg.get(.path),
+            self.cfg.get(.hf_token),
+            self.cfg.get(.gh_token),
+            self.cfg.get(.github_token),
+        );
     }
 };
 
@@ -623,6 +631,7 @@ const InstallOptions = struct {
     no_build: bool = false,
     no_modify_path: bool = false,
     allow_builds: bool = false,
+    from_source: bool = false,
     local_only: bool = false,
     rebuild: bool = false,
     request: ?@import("approval.zig").Request = null,
@@ -641,6 +650,7 @@ fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .no_build = parsed.has("--no-build"),
         .no_modify_path = parsed.has("--no-modify-path"),
         .allow_builds = parsed.has("--allow-builds"),
+        .from_source = parsed.has("--from-source"),
         .local_only = parsed.has("--local"),
         .rebuild = parsed.has("--rebuild"),
         .positionals = parsed.positionals.items,
@@ -652,6 +662,7 @@ fn cmdLock(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .mode = .lock,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
+        .from_source = parsed.has("--from-source"),
         .local_only = parsed.has("--local"),
         .positionals = parsed.positionals.items,
     });
@@ -663,6 +674,7 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
         .no_build = parsed.has("--no-build"),
+        .from_source = parsed.has("--from-source"),
         .local_only = parsed.has("--local"),
         .positionals = parsed.positionals.items,
     });
@@ -881,6 +893,18 @@ fn runInstallWithGen(
             offline,
             if (offline and !opts.local_only) ctx.cli_env.homeEnv() else null,
         );
+        if (frozen and !offline) {
+            try fetcher.verifyFrozenSectionReleasePins(
+                allocator,
+                io,
+                fm.section,
+                triple.os,
+                triple.arch,
+                opts.from_source,
+                ctx.cli_env.cfg.get(.qpk_github_api_url),
+                ctx.cli_env.toolEnv(),
+            );
+        }
         switch (replay) {
             .warm => {
                 if (!opts.rebuild) {
@@ -981,6 +1005,8 @@ fn runInstallWithGen(
             .tool_env = effective_tool_env,
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = augmented_build_path orelse ctx.cli_env.buildPath(),
+            .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
+            .from_source = opts.from_source,
             .legacy_v1 = lock_policy.legacy_v1,
             .pre_publish_bin_global_dir = if (sync_global_bins) ctx.global_dir else null,
         },
@@ -2453,10 +2479,12 @@ const PublishValidation = struct {
     publishable: bool,
     name: []u8,
     tag: ?[]u8,
+    version: ?[]u8 = null,
 
     fn deinit(self: *PublishValidation, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         if (self.tag) |s| allocator.free(s);
+        if (self.version) |v| allocator.free(v);
     }
 };
 
@@ -2670,13 +2698,16 @@ fn validatePublishPackage(
     }
 
     const is_scoped = is_subdir or is_monorepo_root;
-    const git_tag = try semver.formatPublishTagAlloc(allocator, m.name, target_ver, is_scoped);
+    const git_tag = try semver.formatPublishTagAlloc(allocator, m.name, m.tag_prefix, target_ver, is_scoped);
     errdefer allocator.free(git_tag);
+    const ver_dup = try allocator.dupe(u8, target_ver);
+    errdefer allocator.free(ver_dup);
 
     return .{
         .publishable = true,
         .name = name_dup,
         .tag = git_tag,
+        .version = ver_dup,
     };
 }
 
@@ -2694,12 +2725,14 @@ const AllPkgEntry = struct {
     rel: []u8,
     name: []u8,
     tag: []u8,
+    version: []u8,
     skip_existing: bool = false,
 
     fn deinit(self: *AllPkgEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.rel);
         allocator.free(self.name);
         allocator.free(self.tag);
+        allocator.free(self.version);
     }
 };
 
@@ -2785,6 +2818,13 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const env_map = ctx.env;
     const has_check = parsed.has("--check");
     const has_apply = parsed.has("--apply");
+    const tag_only = parsed.has("--tag-only");
+    const assume_yes = parsed.has("--yes");
+    const filter_pkg = parsed.get("--package");
+    const remote = parsed.get("--remote") orelse "origin";
+    const sign_key = parsed.get("--sign-key");
+    const extra_assets = try parsed.getAllAlloc(allocator, "--asset");
+    defer allocator.free(extra_assets);
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
     if (!has_check and !has_apply) {
@@ -2891,10 +2931,18 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             }
         }
 
+        if (filter_pkg) |fp| {
+            if (!std.mem.eql(u8, vres.name, fp)) {
+                try skipped.append(allocator, try allocator.dupe(u8, rel));
+                continue;
+            }
+        }
+
         try packages.append(allocator, .{
             .rel = try allocator.dupe(u8, rel),
             .name = try allocator.dupe(u8, vres.name),
             .tag = try allocator.dupe(u8, vres.tag.?),
+            .version = try allocator.dupe(u8, vres.version.?),
         });
     }
 
@@ -2902,6 +2950,61 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (packages.items.len == 0) {
         std.debug.print("error: no publishable packages found\n", .{});
         return error.NotPublishable;
+    }
+    if (extra_assets.len > 0 and packages.items.len > 1) {
+        std.debug.print("qpk publish: --asset requires --package <name> when publishing multiple packages\n", .{});
+        return error.InvalidArgs;
+    }
+
+    if (!check_only and !tag_only) {
+        try publish_release.ensurePublishPreflight(
+            allocator,
+            io,
+            wt.top,
+            wt.head,
+            remote,
+            assume_yes,
+            ctx.cli_env.toolEnv(),
+        );
+        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
+        var publish_failed = false;
+        for (packages.items) |p| {
+            const pkg_tree = if (std.mem.eql(u8, p.rel, "."))
+                try allocator.dupe(u8, inspect_root)
+            else
+                try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inspect_root, p.rel });
+            defer allocator.free(pkg_tree);
+
+            const outcome = publish_release.publishPackageRelease(allocator, io, .{
+                .rel = p.rel,
+                .name = p.name,
+                .version = p.version,
+                .tag = p.tag,
+                .commit = wt.head,
+                .pkg_dir = pkg_tree,
+                .repo_root_tree = inspect_root,
+            }, .{
+                .worktree_top = wt.top,
+                .stage_dir = stage_dir,
+                .remote = remote,
+                .extra_assets = extra_assets,
+                .sign_key = sign_key,
+                .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
+                .tool_env = ctx.cli_env.toolEnv(),
+            }) catch |err| {
+                std.debug.print("qpk publish: package '{s}' ({s}) failed ({s})\n", .{ p.name, p.tag, @errorName(err) });
+                publish_failed = true;
+                continue;
+            };
+            try writeStdoutFmt(allocator, io, "published {s} -> {s} ({d} assets{s})\n", .{
+                p.tag,
+                wt.head,
+                outcome.asset_count,
+                if (outcome.resumed_draft) ", resumed draft" else "",
+            });
+        }
+        if (publish_failed) return error.CommandFailed;
+        return;
     }
 
     for (packages.items) |*p| {

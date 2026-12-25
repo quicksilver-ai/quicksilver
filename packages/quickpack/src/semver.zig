@@ -983,20 +983,27 @@ pub fn selectTagForCommitsScoped(
     };
 }
 
-/// Computes the canonical `qpk publish` git tag:
-/// - `<pkg_name>@<version>` when publishing a monorepo subdirectory package
-/// - `v<version>` when publishing a repository-root package
+/// Computes the canonical `qpk publish` git tag (#1549):
+/// - `<tag_prefix>-v<version>` when `package.tag_prefix` is declared
+/// - `<pkg_name>-v<version>` when publishing a monorepo package without `tag_prefix`
+/// - `v<version>` when publishing a single-package repository without `tag_prefix`
 pub fn formatPublishTagAlloc(
     allocator: Allocator,
     pkg_name: []const u8,
+    tag_prefix: ?[]const u8,
     version_raw: []const u8,
-    is_monorepo_subdir: bool,
+    is_monorepo_scoped: bool,
 ) SemverError![]u8 {
     const parsed = try Version.parse(version_raw);
     const canonical = try parsed.formatAlloc(allocator);
     defer allocator.free(canonical);
-    if (is_monorepo_subdir) {
-        return std.fmt.allocPrint(allocator, "{s}@{s}", .{ pkg_name, canonical });
+    if (tag_prefix) |prefix| {
+        if (prefix.len > 0) {
+            return std.fmt.allocPrint(allocator, "{s}-v{s}", .{ prefix, canonical });
+        }
+    }
+    if (is_monorepo_scoped) {
+        return std.fmt.allocPrint(allocator, "{s}-v{s}", .{ pkg_name, canonical });
     }
     return std.fmt.allocPrint(allocator, "v{s}", .{canonical});
 }

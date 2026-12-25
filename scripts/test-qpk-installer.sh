@@ -363,26 +363,36 @@ fi
 grep -Fq "publisher key fingerprint mismatch" <<< "$bad_pem_err"
 test ! -e "$bad_home/.local/bin/qpk"
 
-# 5b. Multi-page GitHub releases selection: page 1 has only package tags + draft/prerelease qpk-v*;
-#     page 2 has older qpk-v0.5.9 and target qpk-v$version -> picks $version across pages.
+# 5b. Multi-page GitHub releases selection using shared >100-entry fixture
+#     (scripts/test_releases_fixture.py, shared with scripts/test-qpk-publish-release.py):
+#     feed raw HTTP responses with 301 redirect + Link: rel="next" header so the single
+#     resolve_latest_version() pagination/header/origin/cap code path is exercised end-to-end.
 pages_dir="$work/releases-pages"
 mkdir -p "$pages_dir"
-qs_run_python_block python3 - "$pages_dir" "$version" <<'PY'
-import json, sys
+python3 scripts/test_releases_fixture.py "$pages_dir" "$version"
+qs_run_python_block python3 - "$pages_dir" <<'PY'
 from pathlib import Path
-
-out_dir = Path(sys.argv[1])
-ver = sys.argv[2]
-page1 = [{"tag_name": f"quickserve-v0.1.{i}", "draft": False, "prerelease": False} for i in range(98)]
-page1.append({"tag_name": "qpk-v9.9.9", "draft": True, "prerelease": False})
-page1.append({"tag_name": "qpk-v8.8.8", "draft": False, "prerelease": True})
-page2 = [
-    {"tag_name": "qpk-v0.5.9", "draft": False, "prerelease": False},
-    {"tag_name": f"qpk-v{ver}", "draft": False, "prerelease": False},
-    {"tag_name": "qpk-v0.5.8", "draft": False, "prerelease": False},
-]
-(out_dir / "page-1.json").write_text(json.dumps(page1), encoding="utf-8")
-(out_dir / "page-2.json").write_text(json.dumps(page2), encoding="utf-8")
+import sys
+d = Path(sys.argv[1])
+p1 = (d / 'page-1.json').read_text(encoding='utf-8')
+p2 = (d / 'page-2.json').read_text(encoding='utf-8')
+(d / 'page-1.http').write_text(
+    'HTTP/1.1 301 Moved Permanently\r\n'
+    'Location: https://api.github.com/repos/quicksilver-ai/quicksilver/releases?per_page=100&page=1\r\n\r\n'
+    'HTTP/1.1 200 OK\r\n'
+    'Content-Type: application/json\r\n'
+    'Link: <https://api.github.com/repos/quicksilver-ai/quicksilver/releases?per_page=100&page=2>; rel="next"\r\n\r\n'
+    + p1,
+    encoding='utf-8',
+)
+(d / 'page-2.http').write_text(
+    'HTTP/1.1 200 OK\r\n'
+    'Content-Type: application/json\r\n\r\n'
+    + p2,
+    encoding='utf-8',
+)
+(d / 'page-1.json').unlink()
+(d / 'page-2.json').unlink()
 PY
 paged_home="$work/paged-home"
 mkdir -p "$paged_home"
@@ -395,6 +405,38 @@ paged_out=$(
 grep -Fq "Installed qpk $version and quickdevice in $paged_home/.local/bin" <<< "$paged_out"
 check_tool_versions "$paged_home/.local/bin"
 
+# Foreign-origin Link: rel="next" MUST fail closed.
+foreign_pages="$work/releases-pages-foreign"
+mkdir -p "$foreign_pages"
+printf 'HTTP/1.1 200 OK\r\nLink: <https://evil.example/repos/x/y/releases?page=2>; rel="next"\r\n\r\n[]' > "$foreign_pages/page-1.http"
+foreign_rc=0
+foreign_err=$(
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+    QPK_RELEASES_JSON_DIR="$foreign_pages" QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
+    sh -s -- --release-dir "$release" --no-modify-path < scripts/install-qpk.sh 2>&1
+) || foreign_rc=$?
+if [[ "$foreign_rc" -eq 0 ]]; then
+  echo "unexpected success: foreign-origin Link rel=next accepted" >&2
+  exit 1
+fi
+grep -Fq "unexpected GitHub pagination Link target" <<< "$foreign_err"
+
+# Infinite Link: rel="next" loop MUST fail closed at the 50-page cap.
+loop_pages="$work/releases-pages-loop"
+mkdir -p "$loop_pages"
+printf 'HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/quicksilver-ai/quicksilver/releases?per_page=100&page=2>; rel="next"\r\n\r\n[{"tag_name":"other-v0.1.0","draft":false,"prerelease":false}]' > "$loop_pages/loop.http"
+loop_rc=0
+loop_err=$(
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+    QPK_RELEASES_JSON_DIR="$loop_pages" QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
+    sh -s -- --release-dir "$release" --no-modify-path < scripts/install-qpk.sh 2>&1
+) || loop_rc=$?
+if [[ "$loop_rc" -eq 0 ]]; then
+  echo "unexpected success: infinite Link pagination accepted" >&2
+  exit 1
+fi
+grep -Fq "exceeded cap (50 pages)" <<< "$loop_err"
+
 # QPK_RELEASES_JSON_DIR must be refused without --release-dir.
 if QPK_RELEASES_JSON_DIR="$pages_dir" sh -s -- --no-modify-path < scripts/install-qpk.sh >/dev/null 2>&1; then
   echo "unexpected success: QPK_RELEASES_JSON_DIR without --release-dir" >&2
@@ -404,7 +446,8 @@ fi
 # Page set containing only non-qpk tags and drafts fails closed.
 empty_qpk_pages="$work/releases-pages-none"
 mkdir -p "$empty_qpk_pages"
-cp "$pages_dir/page-1.json" "$empty_qpk_pages/page-1.json"
+python3 scripts/test_releases_fixture.py "$empty_qpk_pages" "$version"
+rm -f "$empty_qpk_pages/page-2.json"
 none_rc=0
 none_err=$(
   env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY HOME="$paged_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \

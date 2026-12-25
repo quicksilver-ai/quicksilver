@@ -153,6 +153,11 @@ pub const VarId = enum(usize) {
     shell = 32,
     zdotdir = 33,
     xdg_config_home = 34,
+
+    // ── qpk GitHub Releases API base URL & tokens (#1549) ────────────────────
+    qpk_github_api_url = 35,
+    gh_token = 36,
+    github_token = 37,
 };
 
 pub const VarSpec = struct {
@@ -560,6 +565,36 @@ pub const TABLE = [_]VarSpec{
         .consumer = "packages/quickpack/src/bin_links.zig",
         .doc = "Optional XDG config directory (`$XDG_CONFIG_HOME/fish/conf.d/qpk.fish`) honored by `qpk` when adding `~/.local/bin` to fish PATH (#1550).",
     },
+    .{
+        .id = .qpk_github_api_url,
+        .name = "QPK_GITHUB_API_URL",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "https:// or loopback http:// URL, or `off`",
+        .consumer = "packages/quickpack/src/fetcher.zig + publish_release.zig",
+        .doc = "Override the GitHub Releases API base URL for `qpk` release resolution and stand-in testing; `off` disables release pins and the release-first tag filter (falling back to plain git tags for offline local-mirror tests); unset defaults to `https://api.github.com` (#1549).",
+    },
+    .{
+        .id = .gh_token,
+        .name = "GH_TOKEN",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "non-empty token",
+        .consumer = "packages/quickpack/src/main.zig + tools.zig (GitHub curl stdin & gh child)",
+        .doc = "GitHub bearer token passed to curl strictly via `-K -` stdin (never argv or child env) for requests to the configured GitHub API base (`QPK_GITHUB_API_URL`, default `https://api.github.com`) and `github.com` release downloads, and forwarded to `gh` during `qpk publish --apply`; takes precedence over `GITHUB_TOKEN` (empty value falls back to `GITHUB_TOKEN`) (#1549).",
+    },
+    .{
+        .id = .github_token,
+        .name = "GITHUB_TOKEN",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "non-empty token",
+        .consumer = "packages/quickpack/src/main.zig + tools.zig (GitHub curl stdin & gh child)",
+        .doc = "Fallback GitHub bearer token used when `GH_TOKEN` is unset or empty; passed to curl strictly via `-K -` stdin (never argv or child env) for requests to the configured GitHub API base (`QPK_GITHUB_API_URL`, default `https://api.github.com`) and `github.com` release downloads, and forwarded to `gh` during `qpk publish --apply` (#1549).",
+    },
 };
 
 comptime {
@@ -747,6 +782,9 @@ pub const Config = struct {
     shell: ?[]const u8 = defaultValue(.shell),
     zdotdir: ?[]const u8 = defaultValue(.zdotdir),
     xdg_config_home: ?[]const u8 = defaultValue(.xdg_config_home),
+    qpk_github_api_url: ?[]const u8 = defaultValue(.qpk_github_api_url),
+    gh_token: ?[]const u8 = defaultValue(.gh_token),
+    github_token: ?[]const u8 = defaultValue(.github_token),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -864,6 +902,9 @@ pub const Config = struct {
             .shell => cfg.shell = parsed,
             .zdotdir => cfg.zdotdir = parsed,
             .xdg_config_home => cfg.xdg_config_home = parsed,
+            .qpk_github_api_url => cfg.qpk_github_api_url = parsed,
+            .gh_token => cfg.gh_token = parsed,
+            .github_token => cfg.github_token = parsed,
         }
     }
 
@@ -906,6 +947,9 @@ pub const Config = struct {
             .shell => self.shell,
             .zdotdir => self.zdotdir,
             .xdg_config_home => self.xdg_config_home,
+            .qpk_github_api_url => self.qpk_github_api_url,
+            .gh_token => self.gh_token,
+            .github_token => self.github_token,
         };
     }
 
@@ -949,6 +993,9 @@ pub const Config = struct {
             .shell => next.shell = val,
             .zdotdir => next.zdotdir = val,
             .xdg_config_home => next.xdg_config_home = val,
+            .qpk_github_api_url => next.qpk_github_api_url = val,
+            .gh_token => next.gh_token = val,
+            .github_token => next.github_token = val,
         }
         return next;
     }

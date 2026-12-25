@@ -109,7 +109,7 @@ grep -Fq 'ok v1.2.3 (.)' "$logs/dry.log" || fail "$logs/dry.log"
 test ! -e THIRD_PARTY_NOTICES.md
 test -z "$(git tag -l)"
 test -z "$(git status --porcelain)"
-publish_qpk publish --apply >"$logs/tag.log" 2>&1 || fail "$logs/tag.log"
+publish_qpk publish --apply --tag-only >"$logs/tag.log" 2>&1 || fail "$logs/tag.log"
 grep -Fq 'created annotated tag v1.2.3' "$logs/tag.log" || fail "$logs/tag.log"
 test "$(git tag -l)" = 'v1.2.3'
 test "$(git cat-file -t v1.2.3)" = 'tag'
@@ -127,10 +127,10 @@ YAML
 printf 'Apache License\nVersion 2.0, January 2004\n' > packages/pkg/LICENSE
 git_fixture . add packages/pkg
 git_fixture . commit -qm init
-publish_qpk publish --apply >"$logs/sub.log" 2>&1 || fail "$logs/sub.log"
-grep -Fq 'created annotated tag subpkg@0.2.5' "$logs/sub.log" || fail "$logs/sub.log"
-test "$(git tag -l)" = 'subpkg@0.2.5'
-test "$(git cat-file -t 'subpkg@0.2.5')" = 'tag'
+publish_qpk publish --apply --tag-only >"$logs/sub.log" 2>&1 || fail "$logs/sub.log"
+grep -Fq 'created annotated tag subpkg-v0.2.5' "$logs/sub.log" || fail "$logs/sub.log"
+test "$(git tag -l)" = 'subpkg-v0.2.5'
+test "$(git cat-file -t 'subpkg-v0.2.5')" = 'tag'
 
 cd "$work/publish"
 git init -q gplrepo
@@ -146,7 +146,7 @@ printf 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n' > packages/gpl/CO
 git_fixture . add packages/gpl
 git_fixture . commit -qm init
 rc=0
-publish_qpk publish --apply >"$logs/gpl.log" 2>&1 || rc=$?
+publish_qpk publish --apply --tag-only >"$logs/gpl.log" 2>&1 || rc=$?
 test "$rc" -ne 0 || fail "$logs/gpl.log"
 grep -Fq 'LICENSE BLOCKED' "$logs/gpl.log" || fail "$logs/gpl.log"
 test -z "$(git tag -l)"
@@ -233,7 +233,7 @@ git_fixture . add quickpack.yaml quickpack.lock LICENSE
 cp quickpack.lock .quickpack/.qpk-lock
 git_fixture . commit -qm init
 rc=0
-publish_qpk publish --apply --endpoint metal --device apple-m4 >"$logs/locked.log" 2>&1 || rc=$?
+publish_qpk publish --apply --tag-only --endpoint metal --device apple-m4 >"$logs/locked.log" 2>&1 || rc=$?
 test "$rc" -ne 0 || fail "$logs/locked.log"
 grep -Fq 'LICENSE BLOCKED' "$logs/locked.log" || fail "$logs/locked.log"
 grep -Fq "gpl" "$logs/locked.log" || fail "$logs/locked.log"

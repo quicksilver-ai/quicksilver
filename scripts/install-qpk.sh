@@ -76,10 +76,12 @@ def select_latest_qpk_version(pages):
         raise SystemExit(f'no published qpk-v* release found in {repo}')
     return best[1]
 
-def curl_download(url, out_path, label, headers=()):
+def curl_download(url, out_path, label, headers=(), include_headers=False):
     # Do NOT pass `--retry` to curl: curl 8.14.1 (macOS 27.3) swallows non-retryable
     # transfer errors (18 truncated body, 22 HTTP 404/4xx, 33, 63) and exits 0.
     cmd = ['curl', '-q', '-fsSL', '--proto', '=https', '-w', '%{http_code}']
+    if include_headers:
+        cmd.append('-i')
     for h in headers:
         cmd.extend(['-H', h])
     cmd.extend(['-o', str(out_path), url])
@@ -110,23 +112,42 @@ def curl_download(url, out_path, label, headers=()):
         raise SystemExit(last_err)
     raise SystemExit(last_err)
 
+def parse_link_next(headers_text):
+    for line in headers_text.splitlines():
+        if ':' not in line:
+            continue
+        name, val = line.split(':', 1)
+        if name.strip().lower() != 'link':
+            continue
+        for part in val.split(','):
+            m = re.search(r'<([^>]+)>[^,]*;\s*rel="?next"?', part)
+            if m:
+                return m.group(1)
+    return None
+
+def parse_http_headers_and_body(raw):
+    cur = raw
+    headers_text = ''
+    for _ in range(16):
+        if not cur.startswith('HTTP/'):
+            break
+        sep = '\r\n\r\n' if '\r\n\r\n' in cur else ('\n\n' if '\n\n' in cur else None)
+        if sep is None:
+            raise SystemExit('unexpected GitHub releases response')
+        hdrs, rest = cur.split(sep, 1)
+        headers_text = hdrs
+        first_line = hdrs.splitlines()[0]
+        parts = first_line.split()
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        cur = rest
+        if code < 300 or code >= 400:
+            if code not in (100, 102):
+                break
+    return headers_text, cur
+
 def resolve_latest_version():
-    max_pages = 10
-    if releases_json_dir_env is not None:
-        fixture_dir = Path(releases_json_dir_env)
-        pages = []
-        for page_num in range(1, max_pages + 1):
-            page_path = fixture_dir/f'page-{page_num}.json'
-            if not page_path.is_file():
-                break
-            releases = json.loads(page_path.read_text(encoding='utf-8'))
-            if not isinstance(releases, list):
-                raise SystemExit('unexpected GitHub releases response')
-            if not releases:
-                break
-            pages.append(releases)
-        return select_latest_qpk_version(pages)
-    if args.release_dir:
+    max_pages = 50
+    if releases_json_dir_env is None and args.release_dir:
         prov_path = args.release_dir/'provenance.json'
         if not prov_path.is_file():
             raise SystemExit('missing provenance.json in release dir; pass --version X.Y.Z')
@@ -139,25 +160,58 @@ def resolve_latest_version():
         if not m:
             raise SystemExit('invalid release tag in provenance.json')
         return m.group(1)
-    pages = []
+
     with tempfile.TemporaryDirectory(prefix='qpk-releases-') as tmp_dir:
         tmp_root = Path(tmp_dir)
+        if releases_json_dir_env is not None:
+            fixture_dir = Path(releases_json_dir_env)
+            def fetch_page(page_num, url):
+                http_path = fixture_dir / f'page-{page_num}.http'
+                if http_path.is_file():
+                    return http_path.read_text(encoding='utf-8')
+                loop_http = fixture_dir / 'loop.http'
+                if loop_http.is_file():
+                    return loop_http.read_text(encoding='utf-8')
+                json_path = fixture_dir / f'page-{page_num}.json'
+                if json_path.is_file():
+                    return 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n' + json_path.read_text(encoding='utf-8')
+                return None
+        else:
+            def fetch_page(page_num, url):
+                page_file = tmp_root / f'page-{page_num}.http'
+                curl_download(
+                    url,
+                    page_file,
+                    f'GitHub releases page {page_num}',
+                    headers=('Accept: application/vnd.github+json', 'User-Agent: qpk-installer'),
+                    include_headers=True,
+                )
+                return page_file.read_text(encoding='utf-8')
+
+        pages = []
+        api_url = f'https://api.github.com/repos/{repo}/releases?per_page=100&page=1'
         for page_num in range(1, max_pages + 1):
-            api_url = f'https://api.github.com/repos/{repo}/releases?per_page=100&page={page_num}'
-            page_file = tmp_root / f'page-{page_num}.json'
-            curl_download(
-                api_url,
-                page_file,
-                f'GitHub releases page {page_num}',
-                headers=('Accept: application/vnd.github+json', 'User-Agent: qpk-installer'),
-            )
-            releases = json.loads(page_file.read_text(encoding='utf-8'))
+            raw = fetch_page(page_num, api_url)
+            if raw is None:
+                break
+            headers_text, body = parse_http_headers_and_body(raw)
+            releases = json.loads(body)
             if not isinstance(releases, list):
                 raise SystemExit('unexpected GitHub releases response')
-            if not releases:
-                break
-            pages.append(releases)
-            if len(releases) < 100:
+            if releases:
+                pages.append(releases)
+            next_url = parse_link_next(headers_text)
+            if next_url:
+                if not next_url.startswith('https://api.github.com/'):
+                    raise SystemExit('unexpected GitHub pagination Link target')
+                if page_num >= max_pages:
+                    raise SystemExit(f'GitHub releases pagination exceeded cap ({max_pages} pages)')
+                api_url = next_url
+            elif len(releases) >= 100:
+                if page_num >= max_pages:
+                    raise SystemExit(f'GitHub releases pagination exceeded cap ({max_pages} pages)')
+                api_url = f'https://api.github.com/repos/{repo}/releases?per_page=100&page={page_num + 1}'
+            else:
                 break
     return select_latest_qpk_version(pages)
 

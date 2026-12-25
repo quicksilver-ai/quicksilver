@@ -155,7 +155,7 @@ const TEXT_RULES = [_]PatternRule{
     .{ .needle = "AWS_SECRET_ACCESS_KEY", .severity = .high, .rule = "secret-env" },
     .{ .needle = "OPENAI_API_KEY", .severity = .high, .rule = "secret-env" },
     .{ .needle = "ANTHROPIC_API_KEY", .severity = .high, .rule = "secret-env" },
-    .{ .needle = "GITHUB_TOKEN", .severity = .medium, .rule = "secret-env" },
+    .{ .needle = declaration.GITHUB_TOKEN_VAR, .severity = .medium, .rule = "secret-env" },
     .{ .needle = declaration.HF_TOKEN_VAR, .severity = .medium, .rule = "secret-env" },
     .{ .needle = "find-generic-password", .severity = .high, .rule = "keychain-access" },
     // Persistence & library injection

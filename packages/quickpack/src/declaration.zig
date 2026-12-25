@@ -32,6 +32,8 @@ pub const HOME_VAR: [:0]const u8 = qsenv.name(.home);
 pub const QUICKSILVER_BACKEND_PATH_VAR: [:0]const u8 = qsenv.name(.backend_path);
 pub const OUTPUT_KEYS_VAR: [:0]const u8 = qsenv.name(.qpk_output_keys);
 pub const HF_TOKEN_VAR: [:0]const u8 = qsenv.name(.hf_token);
+pub const GH_TOKEN_VAR: [:0]const u8 = qsenv.name(.gh_token);
+pub const GITHUB_TOKEN_VAR: [:0]const u8 = qsenv.name(.github_token);
 
 /// The boundary declaration/device variables cleared before `Declaration.exportTo`.
 pub const TARGET_VARS = [_][:0]const u8{
