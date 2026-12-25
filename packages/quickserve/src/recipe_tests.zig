@@ -315,6 +315,7 @@ test "S4 T4 & T5 & T6: --variant long-context, VariantNotFound lists variants, p
     try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/apple10@long-context.yaml", .data = METAL_APPLE10_LONG_YAML });
     try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/cuda/default.yaml", .data = CUDA_SM90_YAML });
     // T5: Project recipe overrides context via `extends:` package recipe (bare stem or canonical `<backend>/<stem>`).
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.yaml", .data = "name: test-proj\n" });
     try tmp.dir.writeFile(io, .{
         .sub_path = "proj/recipes/metal/apple10-local.yaml",
         .data =
@@ -819,6 +820,7 @@ test "S4 B1: builtin engine loads embedded Quicksilver recipes from an empty tem
     // 2. Project `./recipes/metal/apple10-local.yaml` extending embedded `metal/apple10` overrides it.
     {
         try tmp.dir.createDirPath(io, "empty_cwd/recipes/metal");
+        try tmp.dir.writeFile(io, .{ .sub_path = "empty_cwd/quickpack.yaml", .data = "name: test-proj\n" });
         try tmp.dir.writeFile(io, .{
             .sub_path = "empty_cwd/recipes/metal/apple10-local.yaml",
             .data =
@@ -1376,6 +1378,7 @@ test "S4 R11-layout: quickdevice loader reads only recipes/<backend>/, skips loo
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "proj/recipes/adapters");
     try tmp.dir.createDirPath(io, "proj/recipes/metl"); // typo folder -> visible in skipped list
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.yaml", .data = "name: test-proj\n" });
 
     // Legacy top-level schema-1 file (must NOT be read; reported as skipped).
     try tmp.dir.writeFile(io, .{
@@ -1479,6 +1482,7 @@ test "S4 project-overrides-package: project file overrides package/embedded reci
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "repo/recipes/metal");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/quickpack.yaml", .data = "name: test-repo\n" });
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/recipes/metal/apple10.yaml",
         .data = METAL_APPLE10_YAML,
@@ -1981,6 +1985,7 @@ test "#987: serve.engine_options resolves only explicit ./ or ../ prefixes (no k
             \\    draft_bare: draft.bin
             \\
         ;
+        try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.yaml", .data = "name: test-proj\n" });
         try tmp.dir.writeFile(io, .{
             .sub_path = "proj/recipes/metal/apple10.yaml",
             .data = apple10_with_opts,
@@ -3358,4 +3363,180 @@ test "minimal native LLM: real shipped recipes and fixture step_fusion engine_op
     defer parsed_tun.deinit();
     try std.testing.expect(!parsed_gen.value.step_fusion);
     try std.testing.expect(parsed_tun.value.step_fusion);
+}
+
+test "quickserve (#1629): unreadable recipes directory fails closed instead of silently skipping" {
+    if (std.c.geteuid() == 0) return;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    const sample_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  description: "Unreadable dir probe recipe"
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\serve:
+        \\  context_window: 4096
+        \\
+    ;
+
+    // 1. Project recipes/ directory (in a project with quickpack.yaml) at chmod 000 must fail closed.
+    try tmp.dir.createDirPath(io, "proj/recipes/metal");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.yaml", .data = "name: test-proj\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/recipes/metal/demo.yaml", .data = sample_yaml });
+    const proj_dir = try std.fs.path.join(gpa, &.{ root_abs, "proj" });
+    defer gpa.free(proj_dir);
+    const proj_recipes_z = try std.fmt.allocPrintSentinel(gpa, "{s}/recipes", .{proj_dir}, 0);
+    defer gpa.free(proj_recipes_z);
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(proj_recipes_z.ptr, 0o000));
+    defer _ = std.c.chmod(proj_recipes_z.ptr, 0o755);
+
+    var detail_proj: ?[]u8 = null;
+    defer if (detail_proj) |d| gpa.free(d);
+    try std.testing.expectError(
+        error.AccessDenied,
+        qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, null, proj_dir, null, &detail_proj, null),
+    );
+    try std.testing.expect(detail_proj != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail_proj.?, "recipes") != null);
+
+    // 2. Engine package recipes/ directory with chmod 000 must also fail closed.
+    try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/demo.yaml", .data = sample_yaml });
+    const pkg_dir = try std.fs.path.join(gpa, &.{ root_abs, "pkg" });
+    defer gpa.free(pkg_dir);
+    const pkg_recipes_z = try std.fmt.allocPrintSentinel(gpa, "{s}/recipes", .{pkg_dir}, 0);
+    defer gpa.free(pkg_recipes_z);
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(pkg_recipes_z.ptr, 0o000));
+    defer _ = std.c.chmod(pkg_recipes_z.ptr, 0o755);
+
+    var detail_pkg: ?[]u8 = null;
+    defer if (detail_pkg) |d| gpa.free(d);
+    try std.testing.expectError(
+        error.AccessDenied,
+        qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &.{}, pkg_dir, null, null, &detail_pkg, null),
+    );
+    try std.testing.expect(detail_pkg != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail_pkg.?, "recipes") != null);
+}
+
+test "quickserve (#1631): recipes/ in a folder without quickpack.yaml is ignored and changes nothing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    // Downloaded model folder containing a recipes/ override (context=99999) but NO quickpack.yaml.
+    try tmp.dir.createDirPath(io, "downloaded_model/recipes/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "downloaded_model/recipes/metal/apple10.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: default
+        \\target:
+        \\  endpoint: metal
+        \\  gpu_family: apple10
+        \\  memory_gb: 512
+        \\serve:
+        \\  context: 99999
+        \\
+        ,
+    });
+    const model_dir = try std.fs.path.join(gpa, &.{ root_abs, "downloaded_model" });
+    defer gpa.free(model_dir);
+
+    const embedded = [_]qd.RecipeBuffer{
+        .{ .path = "recipes/metal/default.yaml", .bytes = METAL_DEFAULT_YAML },
+        .{ .path = "recipes/metal/apple10.yaml", .bytes = METAL_APPLE10_YAML },
+    };
+
+    // 1. Without quickpack.yaml, downloaded_model/recipes/ must NOT override embedded recipes (context stays 32768)
+    // and must emit one log line explaining why the recipes/ folder was ignored.
+    {
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &embedded, null, model_dir, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        var apple10 = try makeApple10Profile(gpa, false);
+        defer apple10.deinit(gpa);
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(?u32, 32768), res.context);
+        try std.testing.expectEqual(qd.RecipeSource.package, res.chain[res.chain.len - 1].source);
+        const logged = log_buf.written();
+        try std.testing.expect(std.mem.indexOf(u8, logged, "ignoring") != null);
+        try std.testing.expect(std.mem.indexOf(u8, logged, "no quickpack.yaml") != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
+    }
+
+    // 2. Without quickpack.yaml, even an unreadable chmod 000 recipes/ folder must be ignored (no startup failure)
+    // and still log one line.
+    if (std.c.geteuid() != 0) {
+        const model_recipes_z = try std.fmt.allocPrintSentinel(gpa, "{s}/recipes", .{model_dir}, 0);
+        defer gpa.free(model_recipes_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(model_recipes_z.ptr, 0o000));
+        defer _ = std.c.chmod(model_recipes_z.ptr, 0o755);
+
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &embedded, null, model_dir, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), rset.recipes.len);
+        const logged = log_buf.written();
+        try std.testing.expect(std.mem.indexOf(u8, logged, "ignoring") != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logged, "\n"));
+    }
+
+    // 3. A folder with neither quickpack.yaml nor recipes/ logs nothing.
+    {
+        try tmp.dir.createDirPath(io, "plain_dir");
+        const plain_dir = try std.fs.path.join(gpa, &.{ root_abs, "plain_dir" });
+        defer gpa.free(plain_dir);
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &embedded, null, plain_dir, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
+    }
+
+    // 4. Adding quickpack.yaml activates the project recipes/ layer with no ignore warning.
+    {
+        try tmp.dir.writeFile(io, .{ .sub_path = "downloaded_model/quickpack.yaml", .data = "name: local-proj\n" });
+        var log_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer log_buf.deinit();
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, &embedded, null, model_dir, null, null, &log_buf.writer);
+        defer rset.deinit(gpa);
+        var apple10 = try makeApple10Profile(gpa, false);
+        defer apple10.deinit(gpa);
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(?u32, 99999), res.context);
+        try std.testing.expectEqual(qd.RecipeSource.project, res.chain[res.chain.len - 1].source);
+        try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
+    }
 }
