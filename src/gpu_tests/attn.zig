@@ -18,6 +18,9 @@ const int8 = attn.int8;
 const shared = attn.shared;
 const common = @import("common.zig");
 
+/// Canonical quiet NaN in bfloat16 (`0x7FC0`; `0x7E00` is float16 qNaN = finite `+1.701e38` in bf16).
+const BF16_QNAN: u16 = 0x7FC0;
+
 fn fillBf16PseudoRandom(rng: *test_operands.Rng, dst_u16: []u16, dst_f32: []f32, scale: f32) void {
     for (dst_u16, dst_f32) |*u, *f| {
         const raw = rng.nextUnitF32() * scale;
@@ -476,8 +479,8 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
     defer allocator.free(kb_host);
     const vb_host = try allocator.alloc(u16, hkv * n_slots * row_stride);
     defer allocator.free(vb_host);
-    @memset(kb_host, 0x7E00);
-    @memset(vb_host, 0x7E00);
+    @memset(kb_host, BF16_QNAN);
+    @memset(vb_host, BF16_QNAN);
     for (0..hkv) |hk| {
         for (0..n_slots) |s| {
             const src_off = (hk * n_slots + s) * d;
@@ -564,8 +567,8 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
             for (gr, ref_row, bnd_row) |gu, rv, bv| {
                 const gv: f64 = @as(f64, qs.bf16ToF32(gu));
                 const diff = @abs(gv - rv);
-                if (diff > bv * 1.5 + 1e-3) {
-                    std.debug.print("[attn lane h={d} node={d}] FAIL diff={d:.6} > bound={d:.6}\n", .{ hi, node, diff, bv });
+                if (!std.math.isFinite(gv) or !(diff <= bv * 1.5 + 1e-3)) {
+                    std.debug.print("[attn lane h={d} node={d}] FAIL gv={d:.6} diff={d:.6} > bound={d:.6}\n", .{ hi, node, gv, diff, bv });
                     return error.ParityMismatch;
                 }
             }
@@ -639,6 +642,37 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
     try std.testing.expect(!std.mem.eql(u16, o1_u16[0..d], (try o1_bad_op.logical(u16))[0..d]));
     try o1_bad_op.checkPads();
     o1_bad_op.checked = true;
+
+    // Planted gap-read control: wrong K row stride (`d` instead of `d + 64`) makes slot 1 read
+    // slot 0's `BF16_QNAN` (`0x7FC0`) stride gap. Using all-zero Q proves the bf16 NaN guard
+    // poisons output to non-finite NaN even under `0.0 * gap` (whereas `0x7E00` is finite in bf16).
+    try std.testing.expect(std.math.isNan(qs.bf16ToF32(BF16_QNAN)));
+    const q_zero_u16 = try allocator.alloc(u16, h * d);
+    defer allocator.free(q_zero_u16);
+    @memset(q_zero_u16, 0);
+    const q_zero_op = try case.input("q_zero", .bfloat16, &.{ 1, @intCast(h), 1, @intCast(d) }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = q_zero_u16 },
+    });
+    var k_gap_t = k_t;
+    k_gap_t.strides = .{ @intCast(hkv * n_slots * d), @intCast(n_slots * d), @intCast(d), 1, 0, 0, 0, 0 };
+    const o1_gap_op = try case.output("o1_gap", .bfloat16, &.{ 1, @intCast(h), 1, @intCast(d) }, .{
+        .layout = .packed_no_contract,
+    });
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try bf16.laneAttnSdpaD256(ctx.dev, &ctx.pipelines, &enc, q_zero_op.tensor, k_gap_t, v_t, p1_op.tensor, d1_op.tensor, o1_gap_op.tensor, scratch, committed, max_depth, scale);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    var lane_gap_nan_count: usize = 0;
+    for (try o1_gap_op.logical(u16)) |u| {
+        if (!std.math.isFinite(qs.bf16ToF32(u))) lane_gap_nan_count += 1;
+    }
+    try std.testing.expect(lane_gap_nan_count > 0);
+    try o1_gap_op.checkPads();
+    o1_gap_op.checked = true;
     try case.finish();
 }
 
@@ -1155,8 +1189,8 @@ test "gpu: quickgroup-attn PR-10 BF16 sparse block batch (b_cap<=10 & b_cap<=5 s
     const strided_tmp_v = try allocator.alloc(u16, hkv * hist_cap * row_stride);
     defer allocator.free(strided_tmp_v);
     for (0..bf16.SPARSE_BLOCK_B5_CAP) |bi| {
-        @memset(strided_tmp_k, 0x7E00);
-        @memset(strided_tmp_v, 0x7E00);
+        @memset(strided_tmp_k, BF16_QNAN);
+        @memset(strided_tmp_v, BF16_QNAN);
         for (0..hkv) |hk| {
             for (0..hist_cap) |t| {
                 const s_off = (hk * hist_cap + t) * d;
@@ -1292,6 +1326,64 @@ test "gpu: quickgroup-attn PR-10 BF16 sparse block batch (b_cap<=10 & b_cap<=5 s
     try std.testing.expect(!std.mem.eql(u16, got10[0..d], (try out10_bad_op.logical(u16))[0..d]));
     try out10_bad_op.checkPads();
     out10_bad_op.checked = true;
+
+    // Planted gap-read control (b5 strided): wrong lane-0 V row stride (`d` instead of `row_stride`)
+    // reads straight into the `BF16_QNAN` (`0x7FC0`) stride gap and must poison lane 0's output to NaN.
+    var metab5_gap_i32 = metab5_i32;
+    packSparseLaneMeta(
+        &metab5_gap_i32,
+        bf16.SPARSE_BLOCK_B5_CAP,
+        0,
+        @intCast(row_offs[0]),
+        @intCast(lanes[0].q_len),
+        @intCast(lanes[0].p0),
+        1,
+        @intCast(hist_cap * row_stride),
+        @intCast(hist_cap * row_stride),
+        @intCast(lanes[0].q_len),
+        if (lanes[0].tree_mode) 1 else 0,
+        @intCast(lanes[0].kb),
+        @intCast(row_stride),
+        @intCast(d),
+        &.{},
+    );
+    const metab5_gap_op = try case.input("metab5_gap", .int32, &.{@intCast(metab5_gap_i32.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &metab5_gap_i32 } });
+    const out5_gap_op = try case.output("out5_gap", .bfloat16, &.{ @intCast(h_total), @intCast(m5), @intCast(d) }, .{ .layout = .packed_no_contract });
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try bf16.sparseBlockBatchB5StridedAttn(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            qb_op.tensor,
+            nkb_op.tensor,
+            nvb_op.tensor,
+            blkb_op.tensor,
+            ancb_op.tensor,
+            metab5_gap_op.tensor,
+            hk5_t,
+            hv5_t,
+            pacc5_op.tensor,
+            pml5_op.tensor,
+            out5_gap_op.tensor,
+            @intCast(hkv),
+            @intCast(m5),
+            ns,
+            ch,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const got5_gap = try out5_gap_op.logical(u16);
+    var b5_gap_nan_count: usize = 0;
+    for (got5_gap[0..d]) |u| {
+        if (!std.math.isFinite(qs.bf16ToF32(u))) b5_gap_nan_count += 1;
+    }
+    try std.testing.expect(b5_gap_nan_count > 0);
+    try std.testing.expect(!std.mem.eql(u16, got5[0..d], got5_gap[0..d]));
+    try out5_gap_op.checkPads();
+    out5_gap_op.checked = true;
     try case.finish();
 }
 
