@@ -635,6 +635,7 @@ jobs:
           # The script gives every qpk call a home folder of its own. This one is for a call that does not: never the real profile.
           env -u ZDOTDIR -u XDG_CONFIG_HOME HOME="$(mktemp -d "$RUNNER_TEMP/qpk-user-home.XXXXXX")" \
             scripts/ci/run-test scripts/test-qpk-bin-and-user-install.sh "$PWD/zig-out/bin/qpk"
+          scripts/ci/run-test scripts/test-qpk-rofs-enospc.sh "$PWD/zig-out/bin/qpk"
           skill_out=$(./zig-out/bin/qpk skill print)
           test -n "$skill_out"
           printf '%s\n' "$skill_out" | sed -n '1,5p'

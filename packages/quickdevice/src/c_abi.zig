@@ -226,6 +226,8 @@ fn implLoadFile(path_z: ?[*:0]const u8) AbiError!*QsDeviceHandle {
         fsopen.Error.TooLarge,
         fsopen.Error.Changed,
         fsopen.Error.AccessDenied,
+        fsopen.Error.ReadOnlyFs,
+        fsopen.Error.NoSpace,
         fsopen.Error.Io,
         => {
             Err.setFmt("qs_device_load_file: read failed ({s})", .{@errorName(err)});
