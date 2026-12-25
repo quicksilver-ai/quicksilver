@@ -28,6 +28,7 @@ from pathlib import Path
 import platform
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -1001,6 +1002,217 @@ def main():
             inst_qpk_r = run_cmd([os.path.join(t12_dest, "qpk"), "--version"])
             assert qpk_ver in (inst_qpk_r.stdout + inst_qpk_r.stderr)
             print("PASS T10b+T12: --repo bound to --remote URL and install-qpk.sh --release-dir installs cleanly from qpk publish --apply release")
+
+        # ── T13: Per-package release filter in a multi-package repo ──
+        # Repo already has public releases (pkg-b-v0.2.0, qpk-v*). Add pkg-tagonly with
+        # ONLY a version tag (pkg-tagonly-v0.1.0) and NO public release. Consumer resolving
+        # both pkg-b (^0.2.0) and pkg-tagonly (^0.1.0) must resolve pkg-b to its public
+        # release (ignoring unreleased tag pkg-b-v0.2.1) and pkg-tagonly to its git tag.
+        os.makedirs(os.path.join(repo_dir, "packages/pkg-tagonly"), exist_ok=True)
+        with open(os.path.join(repo_dir, "packages/pkg-tagonly/quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-tagonly\n  version: 0.1.0\n  license: Apache-2.0\n")
+        with open(os.path.join(repo_dir, "packages/pkg-tagonly/LICENSE"), "w") as f:
+            f.write("Apache License, Version 2.0\n")
+        with open(os.path.join(repo_dir, "packages/pkg-tagonly/tagonly.txt"), "w") as f:
+            f.write("tagonly-ok\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-tagonly 0.1.0"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        tagonly_head = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+        run_cmd(["git", "tag", "pkg-tagonly-v0.1.0", tagonly_head], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "refs/tags/pkg-tagonly-v0.1.0"], cwd=repo_dir)
+
+        consumer_t13 = os.path.join(work, "consumer-t13")
+        os.makedirs(consumer_t13)
+        with open(os.path.join(consumer_t13, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-t13\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-b:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-b\n"
+                "    version: \"^0.2.0\"\n"
+                "  pkg-tagonly:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-tagonly\n"
+                "    version: \"^0.1.0\"\n"
+            )
+        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t13, env=c_env)
+        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t13, env=c_env)
+        t13_lock = open(os.path.join(consumer_t13, "quickpack.lock")).read()
+        assert "tag: pkg-b-v0.2.0" in t13_lock, t13_lock
+        assert "pkg-b-v0.2.1" not in t13_lock, t13_lock
+        assert "tag: pkg-tagonly-v0.1.0" in t13_lock, t13_lock
+        assert os.path.isfile(os.path.join(consumer_t13, ".quickpack/libs/pkg-tagonly/tagonly.txt"))
+        print("PASS T13: per-package release filter resolves released pkg-b and tags-only pkg-tagonly in same repo")
+
+        # ── T14: Lock records chosen release archive (`--from-source` vs prebuilt, #1651) ──
+        # Publish pkg-prebuilt with BOTH source archive and a host-platform prebuilt archive
+        # containing distinct content so we prove:
+        # 1. `qpk lock --from-source` records `archive_name` + `archive_kind: source`;
+        # 2. plain `qpk install` and `qpk install --frozen` (NO `--from-source` flag) both
+        #    replay the locked source archive cleanly without HashMismatch;
+        # 3. `qpk lock` (plain) relocks to the prebuilt archive (`archive_kind: prebuilt`)
+        #    and plain `qpk install` installs the prebuilt bytes;
+        # 4. `qpk install --from-source` (warm AND cold `--frozen`) against a prebuilt lock
+        #    fails closed with a clear message naming the package and relock commands;
+        # 5. old lockfiles omitting `archive_name`/`archive_kind` keep previous behavior.
+        os.makedirs(os.path.join(repo_dir, "packages/pkg-prebuilt"), exist_ok=True)
+        with open(os.path.join(repo_dir, "packages/pkg-prebuilt/quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-prebuilt\n  version: 0.1.0\n  license: Apache-2.0\n")
+        with open(os.path.join(repo_dir, "packages/pkg-prebuilt/LICENSE"), "w") as f:
+            f.write("Apache License, Version 2.0\n")
+        with open(os.path.join(repo_dir, "packages/pkg-prebuilt/origin.txt"), "w") as f:
+            f.write("from-source-archive\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-prebuilt 0.1.0"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+
+        sys_name = os.uname().sysname
+        mach_name = os.uname().machine
+        if sys_name == "Darwin" and mach_name == "arm64":
+            host_plat = "darwin-arm64"
+        elif mach_name in ("aarch64", "arm64"):
+            host_plat = "linux-arm64"
+        else:
+            host_plat = "linux-x86_64"
+        pb_stage = os.path.join(work, "t14-prebuilt-stage")
+        os.makedirs(pb_stage)
+        with open(os.path.join(pb_stage, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-prebuilt\n  version: 0.1.0\n  license: Apache-2.0\n")
+        with open(os.path.join(pb_stage, "LICENSE"), "w") as f:
+            f.write("Apache License, Version 2.0\n")
+        with open(os.path.join(pb_stage, "origin.txt"), "w") as f:
+            f.write("from-prebuilt-archive\n")
+        pb_tar = os.path.join(work, f"pkg-prebuilt-0.1.0-{host_plat}.tar.gz")
+        run_cmd(["tar", "-C", pb_stage, "-czf", pb_tar, "quickpack.yaml", "LICENSE", "origin.txt"])
+
+        run_cmd([
+            qpk, "publish", "--apply", "--yes", "--package", "pkg-prebuilt",
+            "--asset", pb_tar,
+        ], cwd=repo_dir, env=base_env)
+
+        consumer_t14 = os.path.join(work, "consumer-t14")
+        os.makedirs(consumer_t14)
+        with open(os.path.join(consumer_t14, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-t14\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-prebuilt:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-prebuilt\n"
+                "    version: \"^0.1.0\"\n"
+            )
+        t14_env = c_env.copy()
+        t14_env["QUICKPACK_HOME"] = os.path.join(work, "t14-qpk-home")
+        os.makedirs(t14_env["QUICKPACK_HOME"], exist_ok=True)
+
+        # 14a+14b: lock --from-source -> plain install & cold plain --frozen (fresh QUICKPACK_HOME) replay source archive!
+        run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+        t14_lock_src = open(os.path.join(consumer_t14, "quickpack.lock")).read()
+        assert "archive_name: pkg-prebuilt-0.1.0-source.tar.gz" in t14_lock_src, t14_lock_src
+        assert "archive_kind: source" in t14_lock_src, t14_lock_src
+        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+        assert open(os.path.join(consumer_t14, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
+        shutil.rmtree(os.path.join(consumer_t14, ".quickpack"))
+        t14_cold_env = t14_env.copy()
+        t14_cold_env["QUICKPACK_HOME"] = os.path.join(work, "t14-cold-qpk-home")
+        os.makedirs(t14_cold_env["QUICKPACK_HOME"], exist_ok=True)
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_cold_env)
+        assert open(os.path.join(consumer_t14, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
+
+        # 14c+14d: plain `qpk lock` relocks prebuilt -> plain install gets prebuilt,
+        # while `qpk install --from-source` (warm + cold --frozen) refuses with clear relock command!
+        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+        t14_lock_pb = open(os.path.join(consumer_t14, "quickpack.lock")).read()
+        assert f"archive_name: pkg-prebuilt-0.1.0-{host_plat}.tar.gz" in t14_lock_pb, t14_lock_pb
+        assert "archive_kind: prebuilt" in t14_lock_pb, t14_lock_pb
+        shutil.rmtree(os.path.join(consumer_t14, ".quickpack"))
+        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+        assert open(os.path.join(consumer_t14, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-prebuilt-archive"
+
+        # Warm contradiction
+        r_warm_c = run_cmd([qpk, "install", "--from-source", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env, check=False)
+        assert r_warm_c.returncode != 0, r_warm_c.stdout + r_warm_c.stderr
+        assert "pkg-prebuilt" in r_warm_c.stderr and "qpk lock --from-source" in r_warm_c.stderr, r_warm_c.stderr
+
+        # Cold --frozen contradiction
+        shutil.rmtree(os.path.join(consumer_t14, ".quickpack"))
+        r_cold_c = run_cmd([qpk, "install", "--frozen", "--from-source", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env, check=False)
+        assert r_cold_c.returncode != 0, r_cold_c.stdout + r_cold_c.stderr
+        assert "pkg-prebuilt" in r_cold_c.stderr and "qpk lock --from-source" in r_cold_c.stderr, r_cold_c.stderr
+
+        # 14e: tampering + backward compatibility —
+        #   (1) stripping archive_name/archive_kind without updating `resolution:` must fail closed
+        #       with resolution drift (proves archive mode is covered by the v5 resolution fingerprint);
+        #   (2) a genuine pre-#1651 v5 lockfile (without archive_name/archive_kind AND with its
+        #       matching qpk-resolution-v5 digest) replays cleanly on cold --frozen install.
+        live_lock_pb = open(os.path.join(consumer_t14, "quickpack.lock")).read()
+        old_lock_lines = [
+            ln for ln in live_lock_pb.splitlines()
+            if not ln.lstrip().startswith(("archive_name:", "archive_kind:"))
+        ]
+        with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
+            f.write("\n".join(old_lock_lines) + "\n")
+        r_tamper = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_cold_env, check=False)
+        assert r_tamper.returncode != 0 and "resolution drift" in r_tamper.stderr, r_tamper.stderr
+
+        def _compute_t14_v5_resolution(lock_text: str) -> str:
+            lines = lock_text.splitlines()
+            sec_key = next(ln.strip().rstrip(":").strip('"') for ln in lines if ln.startswith("  ") and not ln.startswith("    ") and ln.strip().endswith(":"))
+            build_mode = next(ln.split(":", 1)[1].strip().strip('"') for ln in lines if ln.startswith("    build_mode:"))
+            pkg_start = next(i for i, ln in enumerate(lines) if ln == "    packages:")
+            pkg_block = "\n".join(ln[4:] for ln in lines[pkg_start:]) + "\n"
+            project = (
+                "schema: 1\n"
+                "package:\n"
+                "  name: consumer-t14\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "\n"
+                "libs:\n"
+                "  pkg-prebuilt:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-prebuilt\n"
+                "    version: ^0.1.0\n"
+            )
+            recipes = hashlib.sha256(b"").digest()
+            h = hashlib.sha256()
+            for field in (
+                b"qpk-resolution-v5",
+                project.encode(),
+                sec_key.encode(),
+                build_mode.encode(),
+                recipes,
+                pkg_block.encode(),
+            ):
+                h.update(struct.pack("<Q", len(field)))
+                h.update(field)
+            return h.hexdigest()
+
+        live_res = next(ln.split(":", 1)[1].strip().strip('"') for ln in live_lock_pb.splitlines() if ln.startswith("    resolution:"))
+        got_live_res = _compute_t14_v5_resolution(live_lock_pb)
+        assert got_live_res == live_res, f"helper mismatch: got={got_live_res} want={live_res}\n{live_lock_pb}"
+        old_res = _compute_t14_v5_resolution("\n".join(old_lock_lines) + "\n")
+        old_lock_valid = [
+            f'    resolution: "{old_res}"' if ln.startswith("    resolution:") else ln
+            for ln in old_lock_lines
+        ]
+        with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
+            f.write("\n".join(old_lock_valid) + "\n")
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_cold_env)
+        assert open(os.path.join(consumer_t14, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-prebuilt-archive"
+        print("PASS T14: lock remembers --from-source vs prebuilt, refuses contradicting flags with relock command, and preserves old-lock compatibility")
 
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")

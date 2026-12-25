@@ -88,6 +88,7 @@ if "$qpk" install >unpinned2.log 2>&1; then
 fi
 grep -q "UnboundEdge" unpinned2.log
 "$qpk" lock
+"$qpk" install
 git -C upstream show HEAD^:src/core/file.zig | cmp - "$pkg/src/core/file.zig"
 
 # The first parent permits the newest release, but a common older one
@@ -124,6 +125,7 @@ grep -q UnboundEdge log
 "$qpk" add ./a --no-install
 "$qpk" add ./b --no-install
 "$qpk" lock
+"$qpk" install --frozen
 left=$("$qpk" path selected --from a)
 test "$left" = "$("$qpk" path selected --from b)"
 git -C ../upstream show v1.0.0:src/core/file.zig | cmp - "$left/src/core/file.zig"
@@ -369,6 +371,7 @@ if "$qpk" install >unpinned_scoped.log 2>&1; then
 fi
 grep -q "UnboundEdge" unpinned_scoped.log
 "$qpk" lock
+"$qpk" install --frozen
 grep -Fxq scoped-1-2-0 .quickpack/libs/lib/lib.txt
 grep -Fxq other-1-5-0 .quickpack/libs/other/lib.txt
 grep -Fq "tag: lib@1.2.0" quickpack.lock
@@ -398,6 +401,7 @@ kernels:
     version: "^0.1.0"
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 grep -Fq "resolved: git+https://github.com/fixture/mono.git" quickpack.lock
 grep -Fq "subdir: packages/alpha" quickpack.lock
 grep -Fq "tag: alpha@0.1.0" quickpack.lock
@@ -696,6 +700,7 @@ libs:
 ${shape_yaml}
 YAML
   "$qpk" lock
+  "$qpk" install --frozen
   cp quickpack.lock lock.before
   test "$(cat .quickpack/libs/m13/data.txt)" = v1
 
@@ -738,6 +743,7 @@ YAML
   [ "$variant" = "unshallow" ] && touch "$tmp/m13-fail-depth1-fetch"
   [ "$variant" = "sparse-co-fail" ] && touch "$tmp/m13-fail-sparse-checkout"
   PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+  "$qpk" install
   test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
   grep -Fq "resolved: git+https://github.com/fixture/m13.git" quickpack.lock
   grep -Fq "commit: $m13_v130_sha" quickpack.lock
@@ -841,6 +847,7 @@ libs:
 YAML
 m13_reset
 "$qpk" lock
+"$qpk" install --frozen
 cp quickpack.lock lock.before
 cat > quickpack.yaml <<'YAML'
 package:
@@ -887,6 +894,7 @@ YAML
 m13_reset
 PATH="$tmp/m13-bin:$PATH" "$qpk" lock
 test "$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')" -eq 0
+"$qpk" install
 test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
 grep -Fq "resolved: git+https://github.com/fixture/m13.git" quickpack.lock
 grep -Fq "commit: $m13_v130_sha" quickpack.lock
@@ -968,6 +976,7 @@ m13_reset
 git -C "$tmp/m13-repo" tag -f main "$m13_v1_sha"
 PATH="$tmp/m13-bin:$PATH" "$qpk" lock
 git -C "$tmp/m13-repo" tag -d main >/dev/null
+"$qpk" install --frozen
 test "$(cat .quickpack/libs/m13/data.txt)" = v1
 grep -Fq "resolved: git+https://github.com/fixture/m13.git" quickpack.lock
 grep -Fq "commit: $m13_v1_sha" quickpack.lock
@@ -998,6 +1007,7 @@ if [ "$ls_lock_count" -ne 1 ]; then
   echo "expected 1 ls-remote call for two deps on same URL during qpk lock, got $ls_lock_count" >&2
   exit 1
 fi
+PATH="$tmp/m13-bin:$PATH" "$qpk" install --frozen
 grep -Fxq scoped-1-2-0 .quickpack/libs/lib/lib.txt
 grep -Fxq other-1-5-0 .quickpack/libs/other/lib.txt
 
@@ -1109,6 +1119,7 @@ libs:
     rev: refs/tags/HEAD
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 test "$(cat .quickpack/libs/unborn/data.txt)" = unborn-c1
 grep -Fq "resolved: git+https://github.com/fixture/unborn-head.git" quickpack.lock
 grep -Fq "commit: $unborn_c1" quickpack.lock
@@ -1308,6 +1319,7 @@ libs:
     path: $tmp/g1-b
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 test "$(cat .quickpack/libs/x/data.txt)" = head-1.4.0
 b_slot=$("$qpk" path x --from b)
 test "$b_slot" != ".quickpack/libs/x"
@@ -1326,6 +1338,7 @@ libs:
     path: $tmp/g1-z-head
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 test "$(cat .quickpack/libs/x/data.txt)" = head-1.4.0
 cat > quickpack.yaml <<YAML
 package:
@@ -1340,6 +1353,7 @@ libs:
     path: $tmp/g1-z-head
 YAML
 "$qpk" lock x
+"$qpk" install
 test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
 z_slot=$("$qpk" path x --from z)
 test "$z_slot" != ".quickpack/libs/x"
@@ -1362,6 +1376,7 @@ libs:
     path: $tmp/g1-z-head
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
 z_slot_b=$("$qpk" path x --from z)
 test "$(cat "$z_slot_b/data.txt")" = head-1.4.0
@@ -1473,6 +1488,7 @@ libs:
     path: $tmp/g2-p2
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1
 test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
 "$qpk" verify
@@ -1497,6 +1513,7 @@ libs:
     path: $pdir
 YAML
     "$qpk" lock
+    "$qpk" install --frozen
     test "$(find .quickpack/backends -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1
     test "$(cat .quickpack/backends/x/data.txt)" = v1.3.0
     "$qpk" verify
@@ -1555,8 +1572,6 @@ if [ "$ls_restart_cnt" -ne 1 ]; then
   echo "Group 2c/4: expected 1 ls-remote across singleton restart, got $ls_restart_cnt" >&2
   exit 1
 fi
-test "$(find .quickpack/backends -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1
-test "$(cat .quickpack/backends/x/data.txt)" = v1.0.0
 : > "$tmp/si-ls.count"
 PATH="$tmp/si-bin:$PATH" "$qpk" install
 PATH="$tmp/si-bin:$PATH" "$qpk" install --frozen
@@ -1565,6 +1580,8 @@ if [ "$ls_replay_cnt" -ne 0 ]; then
   echo "Group 4: expected 0 ls-remote on install/frozen, got $ls_replay_cnt" >&2
   exit 1
 fi
+test "$(find .quickpack/backends -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1
+test "$(cat .quickpack/backends/x/data.txt)" = v1.0.0
 "$qpk" verify
 
 # 2d & 2e: Stale edge (review 4, 1a) and Late pin (review 4, 1b):
@@ -1658,6 +1675,7 @@ if [ "$ls_stale_early" -ne 2 ]; then
   echo "Group 2d: expected 2 ls-remote calls (p and x), got $ls_stale_early" >&2
   exit 1
 fi
+"$qpk" install --frozen
 test "$(cat .quickpack/libs/p/p.txt)" = p-1.0.0
 test "$(cat .quickpack/backends/x/data.txt)" = v1.3.0
 "$qpk" verify
@@ -1689,6 +1707,7 @@ if [ "$ls_stale_late" -ne 2 ]; then
   echo "Group 2e: expected 2 ls-remote calls across late-pin restarts, got $ls_stale_late" >&2
   exit 1
 fi
+"$qpk" install --frozen
 test "$(cat .quickpack/libs/p/p.txt)" = p-1.0.0
 test "$(cat .quickpack/backends/x/data.txt)" = v1.3.0
 cmp "$tmp/g2-early-pin/quickpack.lock" "$tmp/g2-late-pin/quickpack.lock"
@@ -1747,6 +1766,7 @@ libs:
     rev: v0.1.0
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 grep -q 'quickbatch__qpk_' quickpack.lock
 grep -Fxq qb-020 .quickpack/libs/quickbatch/lib.txt
 qb_suf=$(find .quickpack/libs -maxdepth 1 -name 'quickbatch__qpk_*' -type d | head -n 1)
@@ -1771,6 +1791,7 @@ libs:
     rev: v0.1.0
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 grep -q 'quickbatch__qpk_' quickpack.lock
 grep -Fxq qb-untagged .quickpack/libs/quickbatch/lib.txt
 qb_suf_m=$(find .quickpack/libs -maxdepth 1 -name 'quickbatch__qpk_*' -type d | head -n 1)
@@ -1867,6 +1888,7 @@ libs:
     path: $tmp/rev-parents/parent_rev_$form
 YAML
   "$qpk" lock
+  "$qpk" install --frozen
   if grep -q 'quickbatch__qpk_' quickpack.lock; then
     echo "dedup-418-rev-$form: duplicate __qpk_ slot created in reverse visit order" >&2
     exit 1
@@ -1890,6 +1912,7 @@ libs:
     path: $tmp/rev-parents/parent_rev_v020
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 test "$(find .quickpack/libs -maxdepth 1 -name 'quickbatch*' -type d | wc -l)" -eq 2
 test "$(cat "$("$qpk" path quickbatch --from parent_range)/lib.txt")" = qb-010
 test "$(cat "$("$qpk" path quickbatch --from parent_rev_v020)/lib.txt")" = qb-020
@@ -1961,6 +1984,7 @@ libs:
     path: $tmp/nongit-418/mid
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 test "$(find .quickpack/libs -maxdepth 1 -name 'localdep*' -type d | wc -l)" -eq 1
 "$qpk" verify
 cat > quickpack.yaml <<YAML
@@ -2141,6 +2165,7 @@ libs:
     version: "=1.0.0"
 YAML
 "$qpk" lock
+"$qpk" install
 test "$(cat .quickpack/libs/x/data.txt)" = v1.0.0
 cat > "$tmp/g3/z_lt14/quickpack.yaml" <<'YAML'
 package:
@@ -2154,6 +2179,7 @@ libs:
     version: ">=1.0 <1.4"
 YAML
 "$qpk" lock
+"$qpk" install
 test "$(cat .quickpack/libs/x/data.txt)" = v1.0.0
 cp -Rp . "$tmp/g3-ii-full/"
 for dir in "$tmp/g3-ii-part" "$tmp/g3-ii-full"; do
@@ -2172,7 +2198,7 @@ done
 (cd "$tmp/g3-ii-part" && "$qpk" lock yy)
 (cd "$tmp/g3-ii-full" && "$qpk" lock)
 cmp "$tmp/g3-ii-part/quickpack.lock" "$tmp/g3-ii-full/quickpack.lock"
-(cd "$tmp/g3-ii-part" && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 2 && "$qpk" verify)
+(cd "$tmp/g3-ii-part" && "$qpk" install && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 2 && "$qpk" verify)
 
 # 3(iii): Kept z holds x rev:<v1.3.0 sha> and w holds x ^1; new yy needs x ^1 -> yy gets v1.3.0 in both!
 mkdir "$tmp/g3-iii-part" "$tmp/g3-iii-full"
@@ -2209,7 +2235,7 @@ done
 (cd "$tmp/g3-iii-part" && "$qpk" lock yy)
 (cd "$tmp/g3-iii-full" && "$qpk" lock)
 cmp "$tmp/g3-iii-part/quickpack.lock" "$tmp/g3-iii-full/quickpack.lock"
-(cd "$tmp/g3-iii-part" && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1 && test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0 && "$qpk" verify)
+(cd "$tmp/g3-iii-part" && "$qpk" install && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1 && test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0 && "$qpk" verify)
 
 # 3(iv): Lock binds backend x ^1.0 to v1.5.0; add transitive backend x rev:<v1.3.0 sha> ->
 # partial `qpk lock yy` escalates and yields ONE slot at v1.3.0, equal to fresh lock!
@@ -2224,6 +2250,7 @@ libs:
     path: $tmp/g3/be_v1
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 test "$(cat .quickpack/backends/x/data.txt)" = v1.5.0
 for dir in "$tmp/g3-iv-part" "$tmp/g3-iv-fresh"; do
   cat > "$dir/quickpack.yaml" <<YAML
@@ -2241,7 +2268,7 @@ done
 (cd "$tmp/g3-iv-part" && "$qpk" lock yy)
 (cd "$tmp/g3-iv-fresh" && "$qpk" lock)
 cmp "$tmp/g3-iv-part/quickpack.lock" "$tmp/g3-iv-fresh/quickpack.lock"
-(cd "$tmp/g3-iv-part" && test "$(cat .quickpack/backends/x/data.txt)" = v1.3.0 && "$qpk" verify)
+(cd "$tmp/g3-iv-part" && "$qpk" install && test "$(cat .quickpack/backends/x/data.txt)" = v1.3.0 && "$qpk" verify)
 
 # 3(iv-b): Multi-slot (libs) kept range edge rebound by newly added pinned commit:
 # Lock binds lib x ^1.0 (for z) to v1.5.0; add root yy pinning lib x rev:<v1.3.0 sha>.
@@ -2259,6 +2286,7 @@ libs:
     path: $tmp/g3/z_v1
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 test "$(cat .quickpack/libs/x/data.txt)" = v1.5.0
 cp -Rp . "$tmp/g3-ivb-full/"
 for dir in "$tmp/g3-ivb-part" "$tmp/g3-ivb-full"; do
@@ -2277,7 +2305,7 @@ done
 (cd "$tmp/g3-ivb-part" && "$qpk" lock yy)
 (cd "$tmp/g3-ivb-full" && "$qpk" lock)
 cmp "$tmp/g3-ivb-part/quickpack.lock" "$tmp/g3-ivb-full/quickpack.lock"
-(cd "$tmp/g3-ivb-part" && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1 && z_ivb=$("$qpk" path x --from z) && yy_ivb=$("$qpk" path x --from yy) && test "$z_ivb" = "$yy_ivb" && test "$(cat "$z_ivb/data.txt")" = v1.3.0 && "$qpk" verify)
+(cd "$tmp/g3-ivb-part" && "$qpk" install && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1 && z_ivb=$("$qpk" path x --from z) && yy_ivb=$("$qpk" path x --from yy) && test "$z_ivb" = "$yy_ivb" && test "$(cat "$z_ivb/data.txt")" = v1.3.0 && "$qpk" verify)
 
 # 3(v) M18: Lock has transitive x at v1.5.0 kept for z; add root x ^2 and run `qpk lock x` ->
 # escalates, root x owns plain x (v2.0.0), equal to full `qpk lock`!
@@ -2310,7 +2338,7 @@ done
 (cd "$tmp/g3-v-part" && "$qpk" lock x)
 (cd "$tmp/g3-v-full" && "$qpk" lock)
 cmp "$tmp/g3-v-part/quickpack.lock" "$tmp/g3-v-full/quickpack.lock"
-(cd "$tmp/g3-v-part" && test "$(cat .quickpack/libs/x/data.txt)" = v2.0.0 && test "$(cat "$("$qpk" path x --from z)/data.txt")" = v1.5.0 && "$qpk" verify)
+(cd "$tmp/g3-v-part" && "$qpk" install && test "$(cat .quickpack/libs/x/data.txt)" = v2.0.0 && test "$(cat "$("$qpk" path x --from z)/data.txt")" = v1.5.0 && "$qpk" verify)
 
 # 3(vi): Checked-in v2 lock pinning x at v1.3.0 (v1.5.0 exists): install/frozen fail LegacyLockfile;
 # `qpk lock` migrates to v3 and keeps v1.3.0!
@@ -2352,8 +2380,8 @@ done
 "$qpk" lock
 grep -q '^version: 5$' quickpack.lock
 grep -Fq "commit: $g2x_v130_sha" quickpack.lock
-test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
 "$qpk" install --frozen
+test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
 "$qpk" verify
 
 # ------------------------------------------------------------------------------
@@ -2396,6 +2424,7 @@ libs:
           version: "^1.0"
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1
 cp -Rp . "$tmp/g5-p02-full/"
 for dir in "$tmp/g5-p02-part" "$tmp/g5-p02-full"; do
@@ -2425,7 +2454,7 @@ done
 (cd "$tmp/g5-p02-part" && "$qpk" lock extra_y)
 (cd "$tmp/g5-p02-full" && "$qpk" lock)
 cmp "$tmp/g5-p02-part/quickpack.lock" "$tmp/g5-p02-full/quickpack.lock"
-(cd "$tmp/g5-p02-part" && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1 && test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0 && "$qpk" verify)
+(cd "$tmp/g5-p02-part" && "$qpk" install && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1 && test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0 && "$qpk" verify)
 
 # P06: yy@1 required x rev:<untagged HEAD> (manifest 1.4.0) sharing root x; bump yy to yy@2
 # requiring x ^1.0 -> partial `qpk lock yy` MUST bind tag v1.3.0 (NOT untagged HEAD)!
@@ -2467,6 +2496,7 @@ libs:
     path: $tmp/g5-p06/y_v1
 YAML
 "$qpk" lock
+"$qpk" install --frozen
 test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1
 cp -Rp . "$tmp/g5-p06-full/"
 for dir in "$tmp/g5-p06-part" "$tmp/g5-p06-full"; do
@@ -2486,7 +2516,7 @@ done
 (cd "$tmp/g5-p06-part" && "$qpk" lock yy)
 (cd "$tmp/g5-p06-full" && "$qpk" lock)
 cmp "$tmp/g5-p06-part/quickpack.lock" "$tmp/g5-p06-full/quickpack.lock"
-(cd "$tmp/g5-p06-part" && test "$(cat .quickpack/libs/x/data.txt)" = head-1.4.0 && test "$(cat "$("$qpk" path x --from yy)/data.txt")" = v1.3.0 && "$qpk" verify)
+(cd "$tmp/g5-p06-part" && "$qpk" install && test "$(cat .quickpack/libs/x/data.txt)" = head-1.4.0 && test "$(cat "$("$qpk" path x --from yy)/data.txt")" = v1.3.0 && "$qpk" verify)
 
 # ------------------------------------------------------------------------------
 # Group 6: Self-pinned install without lock + Hand-made v3 M22 lock fails UnboundEdge
@@ -2528,6 +2558,7 @@ libs:
     path: $tmp/g1-b
 YAML
 "$qpk" lock --endpoint metal --device apple-m5-max
+"$qpk" install --frozen --endpoint metal --device apple-m5-max
 # Tamper lock into M22 state: delete b's valid v1.3.0 suffixed slot and point nothing (or untagged HEAD) at b,
 # recomputing `resolution` so preflight reaches the warm transitive check!
 qs_run_python_block python3 - "$tmp/g6-m22/quickpack.lock" "$tmp/g6-m22/quickpack.yaml" "$qpk" <<'PY'

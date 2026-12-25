@@ -5,6 +5,7 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const activation = @import("activation.zig");
 const fetcher = @import("fetcher.zig");
+const home_env_mod = @import("home_env.zig");
 const store_mod = @import("store.zig");
 const Allocator = std.mem.Allocator;
 const history = fetcher.HISTORY_DIR;
@@ -122,11 +123,17 @@ fn sweepTrashNonFatal(a: Allocator, dir_fd: fsopen.Fd) void {
     };
 }
 
-pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
+pub fn collect(
+    allocator: Allocator,
+    io: std.Io,
+    dry_run: bool,
+    home_env: home_env_mod.HomeEnv,
+    explicit_global_dir: ?[]const u8,
+) !Report {
     var gen = if (dry_run)
         try fetcher.openGenerationRead(allocator, io)
     else
-        try fetcher.openGenerationWrite(allocator, io);
+        try fetcher.openGenerationWrite(allocator, io, home_env, explicit_global_dir);
     defer gen.deinit();
     if (!dry_run and !gen.holdsWriteLock()) return error.LockRequired;
     const reclaim_unpublished = dry_run or gen.holdsWriteLock();
