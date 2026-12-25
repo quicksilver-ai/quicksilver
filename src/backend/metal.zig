@@ -31,6 +31,8 @@ const c_raw_probes = if (has_test_probes) struct {
     pub extern "c" fn qs_metal_test_autorelease_cfdata(tag: u32) void;
     pub extern "c" fn qs_metal_test_unpooled_buffer_contents(buf: ?*anyopaque) ?*const anyopaque;
     pub extern "c" fn qs_metal_test_is_debug_device(dev: ?*anyopaque) c_int;
+    pub extern "c" fn qs_metal_reset_wait_counts() void;
+    pub extern "c" fn qs_metal_wait_counts(out_polls: *u64, out_blocks: *u64) void;
     pub extern "c" fn qs_queue_residency_stats(
         queue: ?*anyopaque,
         out_refs: ?*u32,
@@ -228,23 +230,14 @@ const CP_measure = if (builtin.is_test and has_test_probes)
     })
 else
     struct {};
-const C_bench = if (builtin.is_test)
-    objc_pool.Caller(c_raw, &(HOT ++ [_][]const u8{
-        "qs_encoder_set_bytes",
-        "qs_encoder_barrier_buffers",
-    }))
-else
-    struct {};
 const root_C = C;
 const root_CP = CP;
 const root_CP_measure = CP_measure;
-const root_C_bench = C_bench;
 
 const test_c_export = struct {
     pub const C = root_C;
     pub const CP = root_CP;
     pub const CP_measure = root_CP_measure;
-    pub const C_bench = root_C_bench;
     pub const QsCmdBufCompletedFn = hal.CmdCompletedFn;
     pub const checkPrecompiledHitOrMissForTest = checkPrecompiledHitOrMiss;
     pub const bufferViewForVerify = verify_c_impl.bufferViewForVerify;
@@ -606,6 +599,32 @@ pub fn eagerImpHitsForTest() ?u64 {
     if (hal.registry.isDynamicallyLoaded(.metal)) return null;
     if (comptime is_macos and has_test_probes) {
         return CP.call(.qs_metal_eager_imp_hits, .{});
+    }
+    return null;
+}
+
+/// What `cmdWait` did since `resetWaitCountsForTest`: status polls, and waits that had to block.
+pub const WaitCounts = struct { polls: u64, blocks: u64 };
+
+pub fn resetWaitCountsForTest() void {
+    comptime {
+        if (!builtin.is_test) @compileError("resetWaitCountsForTest is test-only");
+    }
+    if (hal.registry.isDynamicallyLoaded(.metal)) return;
+    if (comptime is_macos and has_test_probes) {
+        CP.call(.qs_metal_reset_wait_counts, .{});
+    }
+}
+
+pub fn waitCountsForTest() ?WaitCounts {
+    comptime {
+        if (!builtin.is_test) @compileError("waitCountsForTest is test-only");
+    }
+    if (hal.registry.isDynamicallyLoaded(.metal)) return null;
+    if (comptime is_macos and has_test_probes) {
+        var counts: WaitCounts = .{ .polls = 0, .blocks = 0 };
+        CP.call(.qs_metal_wait_counts, .{ &counts.polls, &counts.blocks });
+        return counts;
     }
     return null;
 }
@@ -1355,6 +1374,9 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "bufferTrackingInfoForTest",
     "resetEagerImpHitsForTest",
     "eagerImpHitsForTest",
+    "WaitCounts",
+    "resetWaitCountsForTest",
+    "waitCountsForTest",
 };
 
 comptime {

@@ -475,6 +475,19 @@ QS_HIDDEN int qs_metal_test_is_debug_device(void* dev) {
     const char* cls = class_getName(object_getClass((__bridge id)dev));
     return (cls != NULL && strstr(cls, "MTLDebug") != NULL) ? 1 : 0;
 }
+
+static _Atomic uint64_t g_wait_polls = 0;
+static _Atomic uint64_t g_wait_blocks = 0;
+
+QS_HIDDEN void qs_metal_reset_wait_counts(void) {
+    atomic_store_explicit(&g_wait_polls, 0ULL, memory_order_release);
+    atomic_store_explicit(&g_wait_blocks, 0ULL, memory_order_release);
+}
+
+QS_HIDDEN void qs_metal_wait_counts(uint64_t* out_polls, uint64_t* out_blocks) {
+    *out_polls = atomic_load_explicit(&g_wait_polls, memory_order_acquire);
+    *out_blocks = atomic_load_explicit(&g_wait_blocks, memory_order_acquire);
+}
 #endif
 
 typedef struct QsQueueState {
@@ -1949,6 +1962,9 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s
         if (spin_ns > 0) {
             const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             while (b.status < MTLCommandBufferStatusCompleted && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < spin_ns) {
+#ifdef QS_ENABLE_TEST_PROBES
+                atomic_fetch_add_explicit(&g_wait_polls, 1ULL, memory_order_acq_rel);
+#endif
                 for (int i = 0; i < 64; ++i) {
 #if defined(__aarch64__) || defined(__arm64__)
                     __asm__ __volatile__("yield");
@@ -1958,6 +1974,11 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s
                 }
             }
         }
+#ifdef QS_ENABLE_TEST_PROBES
+        if (b.status < MTLCommandBufferStatusCompleted) {
+            atomic_fetch_add_explicit(&g_wait_blocks, 1ULL, memory_order_acq_rel);
+        }
+#endif
         [b waitUntilCompleted];
         if (out_gpu_start_s != NULL) *out_gpu_start_s = b.GPUStartTime;
         if (out_gpu_end_s != NULL) *out_gpu_end_s = b.GPUEndTime;

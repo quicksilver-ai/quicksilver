@@ -44,6 +44,9 @@ QS_HIDDEN uint64_t qs_metal_eager_imp_hits(void);
 QS_HIDDEN void qs_metal_test_autorelease_cfdata(uint32_t tag);
 QS_HIDDEN const void* qs_metal_test_unpooled_buffer_contents(void* buf);
 QS_HIDDEN int qs_metal_test_is_debug_device(void* dev);
+// Counts of qs_cmdbuf_wait since the last reset: status polls, and waits that had to block.
+QS_HIDDEN void qs_metal_reset_wait_counts(void);
+QS_HIDDEN void qs_metal_wait_counts(uint64_t* out_polls, uint64_t* out_blocks);
 #endif
 
 QS_HIDDEN void* qs_device_default(void);
