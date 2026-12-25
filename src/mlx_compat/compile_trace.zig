@@ -875,9 +875,16 @@ fn runGroup(g: *const GroupStep, s: *const Step, slots: []mlx_array) c_int {
     return 0;
 }
 
+/// Test-only switch to bypass prebuilt KGDAG fusions and exercise the on-demand `compile_kernel` fallback.
+var g_skip_prebuilt_for_test: bool = false;
+
+pub fn setSkipPrebuiltForTest(skip: bool) void {
+    g_skip_prebuilt_for_test = skip;
+}
+
 /// Sets the slots of the group's results. They can still have a smaller shape than the group gives them.
 fn runOnePath(g: *const GroupStep, s: *const Step, slots: []mlx_array, in: []const mlx_array, boxes_in: []const *ArrayBox, shape: []const i32) c_int {
-    switch (g.prebuilt) {
+    if (!g_skip_prebuilt_for_test) switch (g.prebuilt) {
         .none => {},
         .one => |match| if (h.runChain(boxes_in, match)) |box| {
             compile_fuse.recordFused(match.kind);
@@ -890,7 +897,7 @@ fn runOnePath(g: *const GroupStep, s: *const Step, slots: []mlx_array, in: []con
             slots[s.outputs[1]] = h.handleOf(boxes[if (t.g_first) 1 else 0]);
             return 0;
         } else |_| {},
-    }
+    };
     if (g.kernel) |k| {
         var outs: [groups.MAX_ARRAYS]*ArrayBox = undefined;
         const ran = h.runGenerated(k, boxes_in, shape, outs[0..s.outputs.len]) catch |err| return m.failOpErr("mlx_closure_apply", err, &.{});

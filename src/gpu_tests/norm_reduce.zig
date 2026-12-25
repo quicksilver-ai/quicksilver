@@ -213,7 +213,7 @@ test "gpu: RMSNorm paired Zig and Metal BF16 rounding order" {
     // Exact sum of squares: every element is ±3.0 so mean(x^2) = 9 and eps = 16 give inverse RMS 1/5
     // exactly, while seeded signs on x and varied weights on w (with w[0] = 1.5 plus other exact bf16
     // weights) pin both the intermediate-cast rounding order (0x3f67 vs 0x3f66) and per-element indexing
-    // (`w[h]` / `x_row[h]` at qs_ops_norm_reduce.qk.hpp:263).
+    // (`w[h]` / `x_row[h]` in `ops_norm_reduce_core.qkh.hpp`).
     const expected_boundary = qs.f32ToBf16(reference.weighted(1.5, 3, 0.2));
     try std.testing.expectEqual(@as(u16, 0x3f67), expected_boundary);
     try std.testing.expectEqual(@as(u16, 0x3f66), qs.f32ToBf16(1.5 * 3.0 / 5.0));
@@ -289,7 +289,7 @@ test "gpu: RMSNorm paired Zig and Metal BF16 rounding order" {
 }
 
 // ---------------------------------------------------------------------------
-// #667 Group 3: qs_ops_norm_reduce GPU tests (all 16 non-MLX-order untested /
+// #667 Group 3: ops_norm_reduce GPU tests (all 16 non-MLX-order untested /
 // parity-only kernels from #655: ropeDynamic, reduceAxis, softmaxAxis).
 // The 8 MLX-order kernels are tracked in #760 for the stock-MLX parity table (#544).
 // ---------------------------------------------------------------------------
@@ -458,7 +458,7 @@ test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i3
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
 
-    // fast_lossless R=4 (unrolled sum/mean path at qs_ops_norm_reduce.qk.hpp:815-820),
+    // fast_lossless R=4 (unrolled sum/mean path in `ops_norm_reduce_core.qkh.hpp`),
     // R=7 (small <= 32), and R=601 (tree > 512: passes 0/1/2 + all 8 simdgroups)
     // for bf16->bf16, bf16->f32, f32->f32 (all 5 ops) and i32->i32 (sum/mean/max/min).
     {
@@ -1384,7 +1384,7 @@ test "gpu: ops.rmsNorm H>2048 vectorized loop and scalar H%8!=0 parity (#856 PD5
     const LS = test_operands.LayoutSpec;
     const eps: f32 = 1e-6;
 
-    // Cover both the H > 2048 vectorized uint4 loop (`qs_ops_norm_reduce.qk.hpp:94-119`, P248)
+    // Cover both the H > 2048 vectorized uint4 loop (`ops_norm_reduce_core.qkh.hpp`, P248)
     // and the scalar fallback (`H % 8 != 0`), weighted and unweighted.
     const d = try case.dims(.{ .M = 3, .H_big = 2560, .H_odd = 2563 });
     inline for (.{

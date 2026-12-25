@@ -377,7 +377,7 @@ pub const Step = struct {
         const graph = self.capture_graph orelse return error.UnsupportedOperation;
         if (!self.capture_active) return error.EncoderBeginFailed;
         if (self.step_kv_lease != null) return kv.Error.ActiveLease;
-        if (graph.kv_capture != null) return error.UnsupportedOperation;
+        if (graph.kvCaptureMeta() != null) return error.UnsupportedOperation;
         if (pool.closed) return kv.Error.InvalidState;
         if (pool.ctx.queueId() != self.ctx.queueId()) return kv.Error.WrongQueue;
         try pool.ledger.checkOwnerThread();
@@ -392,7 +392,7 @@ pub const Step = struct {
             .token = null,
             .tables = tables,
         };
-        graph.kv_capture = .{
+        graph.setReservedPatchMeta(.{
             .pool_id = pool.id,
             .batch_size = shape.batch_size,
             .slot_mapping_len = shape.slot_mapping_len,
@@ -400,7 +400,7 @@ pub const Step = struct {
             .block_tables_patch_id = shape.reserved_patch_base,
             .slot_mapping_patch_id = shape.reserved_patch_base + 1,
             .seq_lens_patch_id = shape.reserved_patch_base + 2,
-        };
+        });
         return .{
             .id = 0,
             .pool = pool,
@@ -723,7 +723,7 @@ pub const Step = struct {
                 };
                 self.capture_active = false;
                 self.enc.attachRecorder(null) catch unreachable;
-                if (g.kv_capture != null) {
+                if (g.kvCaptureMeta() != null) {
                     g.checkKvReservedPatches() catch |err| {
                         g.clear();
                         self.releaseCaptureKvTables();

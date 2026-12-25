@@ -359,6 +359,7 @@ const node_kit02_store = makeHookNode(
     null,
 );
 
+pub const meta_qwen4_kit02_kv_pair_append_d256: fusion.gen_table.GraphMeta = .{ .group = .qwen4 };
 pub const graph_qwen4_kit02_kv_pair_append_d256: tree.Graph = makeMapGraph(
     "qwen4_kit02_kv_pair_append_d256",
     "KvPairAppendCore",
@@ -414,6 +415,7 @@ const node_att17_store = makeHookNode(
     null,
     null,
 );
+pub const meta_qwen4_att17_qsa_tail_commit_batch_d128_r4: fusion.gen_table.GraphMeta = .{ .group = .qwen4 };
 pub const graph_qwen4_att17_qsa_tail_commit_batch_d128_r4: tree.Graph = makeMapGraph(
     "qwen4_att17_qsa_tail_commit_batch_d128_r4",
     "TailCommitBatchCore",
@@ -661,10 +663,15 @@ fn makeDenseNaxBf16Graph(comptime id: []const u8, comptime loader: *const tree.K
     );
 }
 
+pub const meta_attn_dense_nax_bf16_dk128_dv128_wn1: fusion.gen_table.GraphMeta = .{ .group = .attn_precise };
 pub const graph_attn_dense_nax_bf16_dk128_dv128_wn1 = makeDenseNaxBf16Graph("attn_dense_nax_bf16_dk128_dv128_wn1", &node_dense_dk128_dv128_wn1_loader, 0, .minimal);
+pub const meta_attn_dense_nax_bf16_dk128_dv128_wn2: fusion.gen_table.GraphMeta = .{ .group = .attn_precise };
 pub const graph_attn_dense_nax_bf16_dk128_dv128_wn2 = makeDenseNaxBf16Graph("attn_dense_nax_bf16_dk128_dv128_wn2", &node_dense_dk128_dv128_wn2_loader, 8192, .minimal);
+pub const meta_attn_dense_nax_bf16_dk192_dv128_wn1: fusion.gen_table.GraphMeta = .{ .group = .attn_precise };
 pub const graph_attn_dense_nax_bf16_dk192_dv128_wn1 = makeDenseNaxBf16Graph("attn_dense_nax_bf16_dk192_dv128_wn1", &node_dense_dk192_dv128_wn1_loader, 0, .minimal);
+pub const meta_attn_dense_nax_bf16_dk192_dv128_wn2: fusion.gen_table.GraphMeta = .{ .group = .attn_precise };
 pub const graph_attn_dense_nax_bf16_dk192_dv128_wn2 = makeDenseNaxBf16Graph("attn_dense_nax_bf16_dk192_dv128_wn2", &node_dense_dk192_dv128_wn2_loader, 8192, .minimal_u16);
+pub const meta_attn_dense_nax_bf16_dk256_dv256_wn2: fusion.gen_table.GraphMeta = .{ .group = .attn_precise };
 pub const graph_attn_dense_nax_bf16_dk256_dv256_wn2 = makeDenseNaxBf16Graph("attn_dense_nax_bf16_dk256_dv256_wn2", &node_dense_dk256_dv256_wn2_loader, 8192, .minimal_u16);
 
 // ============================================================================
@@ -1244,48 +1251,10 @@ pub const graph_attn_flash_int8_d128_f16: tree.Graph = makeMapGraph(
 // Matrices & Derived Host Params Types
 // ============================================================================
 
-pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
-    // Relocated PR-9b Qwen4 attention shims
-    .{ .graph = graph_qwen4_kit02_kv_pair_append_d256, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_att17_qsa_tail_commit_batch_d128_r4, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    // Shared online-softmax merges
-    .{ .graph = graph_attn_lane_merge_d256_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_split_merge_d128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_split_merge_d256_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_pml_split_merge_d256_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    // BF16 dense NAX SDPA (exact `.precise` mode)
-    .{ .graph = graph_attn_dense_nax_bf16_dk128_dv128_wn1, .math_order = .fast_lossless, .backend = .metal, .group = .attn_precise },
-    .{ .graph = graph_attn_dense_nax_bf16_dk128_dv128_wn2, .math_order = .fast_lossless, .backend = .metal, .group = .attn_precise },
-    .{ .graph = graph_attn_dense_nax_bf16_dk192_dv128_wn1, .math_order = .fast_lossless, .backend = .metal, .group = .attn_precise },
-    .{ .graph = graph_attn_dense_nax_bf16_dk192_dv128_wn2, .math_order = .fast_lossless, .backend = .metal, .group = .attn_precise },
-    .{ .graph = graph_attn_dense_nax_bf16_dk256_dv256_wn2, .math_order = .fast_lossless, .backend = .metal, .group = .attn_precise },
-    // BF16 split-KV lane attention (`.minimal_u16` partial + hoisted `#488` tail)
-    .{ .graph = graph_attn_lane_partial_d256_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_lane_tail_d256_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    // BF16 packed-page affine KV attention
-    .{ .graph = graph_attn_qkv_packed_d128_b4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_qkv_packed_d128_b8_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_qkv_packed_d256_b4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_qkv_packed_d256_b8_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    // PR-10 BF16 batched sparse+dense block attention (b_cap <= 10)
-    .{ .graph = graph_attn_sparse_block_batch_b10_d256_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_sparse_block_batch_b5_strided_d256_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    // PR-11 256-Q8 NAX SDPA
-    .{ .graph = graph_attn_dense_nax_256q8_wm4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_dense_nax_256q8_wm2_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    // PR-11 INT8 block quant & V-prep
-    .{ .graph = graph_attn_int8_quant_q1_d128, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_int8_quant_k32_d128_mean, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_int8_quant_q64_d256, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_int8_quant_q32_d256, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_int8_quant_k32_d256_mean, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_int8_vprep_d128, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    // PR-11 General Flash-INT8 D=128
-    .{ .graph = graph_attn_flash_int8_d128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-    .{ .graph = graph_attn_flash_int8_d128_f16, .math_order = .fast_lossless, .backend = .metal, .group = .attn },
-};
+const GROUP_DEFAULTS: fusion.gen_table.GroupDefaults = .{ .group = .attn };
 
-pub const PHASE1_AOT_MATRIX = DEVICE_SMOKE_GRAPHS;
+pub const DEVICE_SMOKE_GRAPHS = fusion.gen_table.collectDeviceGraphs(@This(), GROUP_DEFAULTS);
+pub const PHASE1_AOT_MATRIX = fusion.gen_table.collectAotMatrix(@This(), GROUP_DEFAULTS);
 
 pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
     return fusion_graphs.graphGroupIn(&DEVICE_SMOKE_GRAPHS, root_id);

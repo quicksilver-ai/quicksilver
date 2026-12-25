@@ -394,6 +394,58 @@ const BackendDispatch = union(enum) {
     v1_compat: V1CompatAdapter,
 };
 
+/// A loaded engine library with no model open. `EngineHost.openLibrary` opens the model through the
+/// same handle, so reading the option list first does not load the library twice.
+pub const EngineLibrary = struct {
+    image: pb.Image,
+    dlopen_ns: i128 = 0,
+    /// Set before the first call into the library. From then on it stays loaded until the process ends.
+    code_ran: bool = false,
+
+    pub fn load(allocator: Allocator, lib_path: []const u8, io_opt: ?std.Io) OpenError!EngineLibrary {
+        const t0: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
+        if (std.mem.indexOfScalar(u8, lib_path, 0) != null) return error.EngineLoadFailed;
+        const path_z = try allocator.dupeSentinel(u8, lib_path, 0);
+        defer allocator.free(path_z);
+        const image = pb.open(path_z) catch return error.EngineLoadFailed;
+        const t1: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
+        return .{ .image = image, .dlopen_ns = @max(t1 - t0, 0) };
+    }
+
+    /// Reads the engine's option list (`qs_engine_options_schema_v1`, #1656). Returns null if the
+    /// engine has none. The caller owns the result.
+    pub fn readOptionsSchema(
+        self: *EngineLibrary,
+        allocator: Allocator,
+        diag_out: *qe.OptionsDiagnostic,
+    ) qe.SchemaError!?qe.OptionsSchema {
+        const sym = pb.lookupSymbol(self.image, qe.OPTIONS_SCHEMA_SYMBOL) orelse return null;
+        if (!pb.acceptCode(self.image, @intFromPtr(sym))) {
+            diag_out.set(qe.OPTIONS_SCHEMA_SYMBOL ++ " is not a function of the engine library", .{});
+            return error.InvalidOptionsSchema;
+        }
+        const schema_fn: qe.EngineOptionsSchemaV1Fn = @ptrCast(@alignCast(sym));
+        self.code_ran = true;
+        const needed = schema_fn(null, 0);
+        if (needed == 0 or needed > qe.MAX_OPTIONS_SCHEMA_BYTES) {
+            diag_out.set(qe.OPTIONS_SCHEMA_SYMBOL ++ " returned {d} bytes; the limit is {d}", .{ needed, qe.MAX_OPTIONS_SCHEMA_BYTES });
+            return error.InvalidOptionsSchema;
+        }
+        const buf = try allocator.alloc(u8, needed);
+        defer allocator.free(buf);
+        const written = schema_fn(buf.ptr, buf.len);
+        pb.acceptLen(needed, written) catch {
+            diag_out.set(qe.OPTIONS_SCHEMA_SYMBOL ++ " returned {d} bytes, then {d}", .{ needed, written });
+            return error.InvalidOptionsSchema;
+        };
+        return try qe.parseOptionsSchemaJson(allocator, buf, diag_out);
+    }
+
+    fn closeUnused(self: EngineLibrary) void {
+        if (!self.code_ran) pb.closeUnused(self.image);
+    }
+};
+
 pub const EngineHost = struct {
     allocator: Allocator,
     dispatch: BackendDispatch,
@@ -676,12 +728,15 @@ pub const EngineHost = struct {
         created_unix: i64,
         out_verdict: ?*qe.Verdict,
     ) OpenError!EngineHost {
-        return openDynamicWithTiming(allocator, lib_path, cfg, created_unix, out_verdict, null, null);
+        if (out_verdict) |ov| ov.* = .{};
+        const library = try EngineLibrary.load(allocator, lib_path, null);
+        return openLibrary(allocator, library, cfg, created_unix, out_verdict, null, null);
     }
 
-    pub fn openDynamicWithTiming(
+    /// Open an engine from a library that `EngineLibrary.load` returned. Call it once per library.
+    pub fn openLibrary(
         allocator: Allocator,
-        lib_path: []const u8,
+        library: EngineLibrary,
         cfg: OpenConfig,
         created_unix: i64,
         out_verdict: ?*qe.Verdict,
@@ -691,13 +746,8 @@ pub const EngineHost = struct {
         if (out_verdict) |ov| ov.* = .{};
         if (out_timing) |ot| ot.* = .{};
 
-        const t0: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
-
-        if (std.mem.indexOfScalar(u8, lib_path, 0) != null) return error.EngineLoadFailed;
-        const path_z = try allocator.dupeSentinel(u8, lib_path, 0);
-        defer allocator.free(path_z);
-
-        const img = pb.open(path_z) catch return error.EngineLoadFailed;
+        const t0: i128 = if (io_opt) |io| std.Io.Clock.awake.now(io).nanoseconds - library.dlopen_ns else 0;
+        const img = library.image;
 
         // Resolve optional `qs_ext_set_memory_budget` and accept it ONLY if it resides in the
         // plugin image, our own host image, or a linked `libquicksilver` shared library.
@@ -706,7 +756,7 @@ pub const EngineHost = struct {
             const sym = pb.lookupSymbol(img, "qs_ext_set_memory_budget") orelse break :blk_bs null;
             const fp = @intFromPtr(sym);
             const sym_img = pb.acceptCodeInResolvedImage(fp) catch {
-                pb.closeUnused(img);
+                library.closeUnused();
                 return error.InvalidEngineAbi;
             };
             const self_imgs = pb.selfImage();
@@ -719,7 +769,7 @@ pub const EngineHost = struct {
                     break :blk_qs std.mem.startsWith(u8, base_name, "libquicksilver.");
                 };
             if (!in_allowed_image) {
-                pb.closeUnused(img);
+                library.closeUnused();
                 return error.InvalidEngineAbi;
             }
             break :blk_bs @ptrCast(@alignCast(sym));
@@ -728,7 +778,7 @@ pub const EngineHost = struct {
         // 1. Primary path: copy-out `qs_engine_plugin_init_v2`.
         if (pb.lookupSymbol(img, qe.init_symbol)) |init_sym| {
             if (!pb.acceptCode(img, @intFromPtr(init_sym))) {
-                pb.closeUnused(img);
+                library.closeUnused();
                 return error.InvalidEngineAbi;
             }
             const init_fn: qe.EnginePluginInitV2Fn = @ptrCast(@alignCast(init_sym));
@@ -764,19 +814,19 @@ pub const EngineHost = struct {
         //    `plugin_boundary.copyIn` and verify every slot with `acceptCode` before calling.
         if (pb.lookupSymbol(img, qe.legacy_mlx_serve_symbol)) |v1_sym| {
             const sym_img = pb.imageOf(@intFromPtr(v1_sym)) catch {
-                pb.closeUnused(img);
+                library.closeUnused();
                 return error.InvalidEngineAbi;
             };
             if (sym_img.base != img.base) {
-                pb.closeUnused(img);
+                library.closeUnused();
                 return error.InvalidEngineAbi;
             }
             const v1_tbl = pb.copyIn(qe.v1.Engine, v1_sym, qe.v1.Engine.min_size) catch {
-                pb.closeUnused(img);
+                library.closeUnused();
                 return error.InvalidEngineAbi;
             };
             if (!V1CompatAdapter.validateTable(v1_tbl, img)) {
-                pb.closeUnused(img);
+                library.closeUnused();
                 return error.InvalidEngineAbi;
             }
 
@@ -800,7 +850,7 @@ pub const EngineHost = struct {
 
         // 3. Presence-only refusal of legacy `qs_engine_v1` (never dereferenced or called).
         const has_legacy_qs = pb.lookupSymbol(img, qe.legacy_qs_symbol) != null;
-        pb.closeUnused(img);
+        library.closeUnused();
         if (has_legacy_qs) {
             if (out_verdict) |ov| {
                 ov.* = qe.Verdict.refuse(.unsupported, "legacy qs_engine_v1 ABI is removed; export qs_engine_plugin_init_v2");

@@ -743,7 +743,7 @@ pub fn submitOne(
     args: anytype,
     comptime encode_fn: fn (@TypeOf(args), *qs.Encoder) anyerror!void,
 ) !void {
-    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         const VerifyHold = struct {
             hold: qs.Hold,
             fn drop(h: *qs.Hold) void {

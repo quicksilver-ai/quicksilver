@@ -7,9 +7,10 @@
 //! the `QsMlxQmvParams`/`QsGemmParams` cross-pair).
 
 const kernel_abi = @import("kernel_abi.zig");
+const op_contract = @import("op_contract");
 
 pub const QsGemmParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: u32,
     N: u32,

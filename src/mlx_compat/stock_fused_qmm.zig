@@ -4,10 +4,12 @@
 //! core calls MLX's own functions. The result has the bits of the separate kernels (`src/gpu_tests/fusion_mlx.zig`).
 
 const std = @import("std");
+const qs_image_opts = @import("qs_image_opts");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const op_contract = root.op_contract;
 const metal_units = root.metal_units;
+const compiled_kernels = metal_units.compiled_kernels;
 const stock_route = @import("stock_route.zig");
 
 pub const Weights = struct { w: ext.Tensor, scales: ext.Tensor, biases: ext.Tensor };
@@ -102,7 +104,14 @@ pub fn kernelFor(plan: *const stock_route.QmmPlan) ?Kernel {
 }
 
 pub fn pipelineKey(kernel: Kernel) ?root.PipelineCache.StaticKey {
-    const unit = metal_units.fusionUnitFor(kernel.name) orelse return null;
+    const unit = if (comptime qs_image_opts.include_all_test_fusions)
+        (metal_units.findDeclared(&compiled_kernels.Q4_SWIGLU_KERNELS, kernel.name) orelse
+            metal_units.fusionUnitFor(kernel.name) orelse
+            return null)
+    else blk: {
+        if (comptime !qs_image_opts.include_mlx_fusions) return null;
+        break :blk metal_units.findDeclared(&compiled_kernels.Q4_SWIGLU_KERNELS, kernel.name) orelse return null;
+    };
     return .{ .source = unit.source, .name = kernel.name, .math_mode = unit.modes[0] };
 }
 
@@ -159,6 +168,8 @@ pub fn encode(
 comptime {
     @setEvalBranchQuota(100_000);
     for (KERNELS) |k| {
+        const require_unit = qs_image_opts.include_all_test_fusions or (qs_image_opts.include_mlx_fusions and compiled_kernels.isDeclared(k.name));
+        if (!require_unit) continue;
         const unit = metal_units.fusionUnitFor(k.name) orelse @compileError("missing fusion unit for " ++ k.name);
         if (unit.buffers.len != @typeInfo(Arg).@"enum".field_names.len) @compileError("buffer count mismatch for " ++ k.name);
         for (std.enums.values(Arg)) |a| {

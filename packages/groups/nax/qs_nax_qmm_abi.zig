@@ -3,9 +3,10 @@
 //! (`packages/groups/nax/kernels/qs_mlx_nax_qmm.metal`, #519 D1).
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
+const op_contract = @import("op_contract");
 
 pub const QsMlxQmmParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     K: i32,
     N: i32,
@@ -17,7 +18,7 @@ pub const QsMlxQmmParams = extern struct {
 };
 
 pub const QsMlxQmmSplitKAccumParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     k_partitions: i32,
     ldd: i32,
@@ -27,14 +28,14 @@ pub const QsMlxQmmSplitKAccumParams = extern struct {
 };
 
 pub const QsMlxQuantizeRowsParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     K: i32,
     M: i32,
 };
 
 pub const QsMlxQmvParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: u32,
     N: u32,
@@ -43,7 +44,7 @@ pub const QsMlxQmvParams = extern struct {
 };
 
 pub const QsMlxCopyParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     count: u64,
 };

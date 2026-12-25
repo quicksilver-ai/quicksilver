@@ -29,20 +29,19 @@ const nax_bf16_graphs = @import("nax_bf16_graphs");
 const attn_graphs = @import("attn_graphs");
 const nax_graphs = @import("nax_graphs");
 const ops_graphs = @import("ops_graphs");
+const kg_ops = @import("quickgroup_ops");
 
 const ALL_PHASE1_AOT_MATRIX =
-    graphs.PHASE1_AOT_MATRIX_HEAD ++
+    graphs.PHASE1_AOT_MATRIX ++
     nax_int8_graphs.PHASE1_AOT_MATRIX ++
-    graphs.PHASE1_AOT_MATRIX_TAIL ++
     nax_bf16_graphs.PHASE1_AOT_MATRIX ++
     attn_graphs.PHASE1_AOT_MATRIX ++
     nax_graphs.PHASE1_AOT_MATRIX ++
     ops_graphs.PHASE1_AOT_MATRIX;
 
 const ALL_DEVICE_SMOKE_GRAPHS =
-    graphs.DEVICE_SMOKE_GRAPHS_HEAD ++
+    graphs.DEVICE_SMOKE_GRAPHS ++
     nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
-    graphs.DEVICE_SMOKE_GRAPHS_TAIL ++
     nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
     attn_graphs.DEVICE_SMOKE_GRAPHS ++
     nax_graphs.DEVICE_SMOKE_GRAPHS ++
@@ -157,7 +156,9 @@ fn emitAllMatrixHeaders(
     try uw.writeAll("#pragma once\n");
     try uw.writeAll("#ifndef QS_HOST_ABI_CHECK\n#error \"Generated fusion ABI umbrella header is host-check only; define QS_HOST_ABI_CHECK\"\n#endif\n");
     try uw.writeAll("#include \"qs_kernel.h\"\n");
-    try uw.writeAll("#include \"qs_rope_math.h\"\n\n");
+    try uw.writeAll("#include \"qs_rope_math.h\"\n");
+    try uw.writeAll(kg_ops.ops_abi.OPS_CONSTS_HEADER);
+    try uw.writeAll("\n");
 
     for (AOT_MATRIX_SPECS) |spec| {
         switch (spec) {
@@ -239,35 +240,40 @@ const MLX_STOCK_ALLOWLIST = [_][]const u8{
     "nax_q4_g64_gemm_nax_smallm_bf16",
     "nax_q4_g64_mlx_qmv_nax_bf16",
     "nax_q4_g64_mlx_qmv_nax_m8_bf16",
-};
-
-const MODES_PRECISE_AND_MLX_STOCK = [_]c.MathMode{ .precise, .mlx_stock };
-const MODES_MLX_SAFE_AND_MLX_STOCK = [_]c.MathMode{ .mlx_safe, .mlx_stock };
-
-/// Explicit multi-mode AOT overrides for native graphs that precompile in more than one mode.
-const GRAPH_MODE_OVERRIDES = [_]graphs.GraphModeSpec{
-    .{ .graph_id = "ops_bf16_gemm_nt", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nt_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nt_small_n_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nn", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nn_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nn_small_n_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemv_n1", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_q4_g64_gemm_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_q4_g64_gemm_bm4_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_q4_g64_gemm_bm8_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_q2_g64_gemm_bm4_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_q2_g64_gemm_bm8_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "ops_bf16_gemm_nn_tiled", .modes = &MODES_PRECISE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_bf16_gemm_nt_nax", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_bf16_gemm_nn_nax", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_q4_g64_gemm_nax_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_q4_g64_gemm_nax_smallm_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_q4_g64_mlx_qmv_nax_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
-    .{ .graph_id = "nax_q4_g64_mlx_qmv_nax_m8_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    "ops_rms_norm_bf16",
+    "ops_rms_norm_mlx_bf16",
+    "ops_rms_norm_f16",
+    "ops_rms_norm_mlx_f16",
+    "ops_rms_norm_f32",
+    "ops_rms_norm_mlx_f32",
+    "ops_rope_bf16",
+    "ops_rope_f32",
+    "ops_rope_dynamic_bf16",
+    "ops_rope_dynamic_f32",
+    "ops_rope_mlx_bf16",
+    "ops_rope_mlx_f32",
+    "ops_rope_dynamic_mlx_bf16",
+    "ops_rope_dynamic_mlx_f32",
+    "ops_reduce_axis_small_bf16",
+    "ops_reduce_axis_small_minmax_bf16",
+    "ops_reduce_axis_small_bf16_to_f32",
+    "ops_reduce_axis_small_f32",
+    "ops_reduce_axis_small_i32",
+    "ops_reduce_axis_bf16",
+    "ops_reduce_axis_minmax_bf16",
+    "ops_reduce_axis_bf16_to_f32",
+    "ops_reduce_axis_f32",
+    "ops_reduce_axis_i32",
+    "ops_softmax_axis_small_bf16",
+    "ops_softmax_axis_small_bf16_to_f32",
+    "ops_softmax_axis_small_f32",
+    "ops_softmax_axis_bf16",
+    "ops_softmax_axis_bf16_to_f32",
+    "ops_softmax_axis_f32",
 };
 
 const ROPE_MATH_REQUIRE_MARKER = "// QS_REQUIRES: qs_rope_math.h";
+const OPS_ABI_CONSTS_REQUIRE_MARKER = "// QS_REQUIRES: qs_ops_abi.h";
 
 fn isMlxStockAllowlisted(rid: []const u8, allowlist: []const []const u8) bool {
     for (allowlist) |allowed| {
@@ -360,13 +366,11 @@ const MathModeMask = struct {
         rid: []const u8,
         order: c.MathOrder,
         group: c.KernelGroup,
-        overrides: []const graphs.GraphModeSpec,
+        explicit_modes: ?[]const c.MathMode,
         allowlist: []const []const u8,
     ) ModeResolveError!MathModeMask {
-        for (overrides) |ov| {
-            if (std.mem.eql(u8, ov.graph_id, rid)) {
-                return fromModesWithAllowlist(ov.modes, rid, allowlist);
-            }
+        if (explicit_modes) |modes| {
+            return fromModesWithAllowlist(modes, rid, allowlist);
         }
         const default_mode = c.pipelineMathMode(order, group);
         return fromModesWithAllowlist(&.{default_mode}, rid, allowlist);
@@ -522,7 +526,7 @@ fn writeHostParamsStruct(
     const HostT = params.HostParamsType(root);
     const info = @typeInfo(HostT).@"struct";
     try w.print("pub const {s} = extern struct {{\n", .{name});
-    try w.writeAll("    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;\n");
+    try w.writeAll("    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;\n");
     inline for (info.field_names, info.field_types) |fname, ftype| {
         try w.print("    {s}: {s},\n", .{ fname, @typeName(ftype) });
     }
@@ -546,7 +550,7 @@ fn emitFusionMetalUnitsModule(
             break;
         }
     }
-    try zw.writeAll("const kernel_abi = @import(\"quickgroup_common_header\").kernel_abi;\n\n");
+    try zw.writeAll("const op_contract = @import(\"op_contract\");\n\n");
     try zw.writeAll("pub const MathMode = enum { fast, precise, mlx_safe, mlx_stock };\n");
     try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n");
     try zw.writeAll("pub const BufferSlot = struct {\n");
@@ -565,6 +569,10 @@ fn emitFusionMetalUnitsModule(
     try writeHostParamsStruct(zw, "OpsMatmulParams", ops_graphs.graph_ops_bf16_gemm_nt.single);
     try writeHostParamsStruct(zw, "MlxQ4SwigluNaxParams", mg.graph_q4_swiglu_nax_bf16.single);
     try writeHostParamsStruct(zw, "MlxQ4SwigluQmvParams", mg.graph_q4_swiglu_qmv_bf16.single);
+    try writeHostParamsStruct(zw, "OpsRmsNormParams", ops_graphs.graph_ops_rms_norm_bf16.single);
+    try writeHostParamsStruct(zw, "OpsRopeStaticParams", ops_graphs.graph_ops_rope_bf16.single);
+    try writeHostParamsStruct(zw, "OpsRopeDynamicParams", ops_graphs.graph_ops_rope_dynamic_bf16.single);
+    try writeHostParamsStruct(zw, "OpsReduceParams", ops_graphs.graph_ops_reduce_axis_small_bf16.single);
     try zw.writeAll("pub const UnitSpec = struct {\n");
     try zw.writeAll("    name: []const u8,\n");
     try zw.writeAll("    fn_name: [:0]const u8,\n");
@@ -619,7 +627,7 @@ fn emitFusionMetalUnitsModule(
         if (!std.mem.eql(u8, entry.be_name, "metal")) continue;
         if (entry.params_buffer_index == null) continue;
         try zw.print("    if (comptime strEql(unit_name, \"{s}\")) return extern struct {{\n", .{entry.flat_fname});
-        try zw.writeAll("        pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;\n");
+        try zw.writeAll("        pub const qs_kernel_abi: op_contract.ParamsTag = .generated;\n");
         if (entry.param_fields.len == 0) {
             try zw.writeAll("        qs__empty: u32,\n");
         } else {
@@ -743,7 +751,7 @@ fn emitDeviceRootMsl(
     const rid = root.id();
     const be_name = backend.endpointName();
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
-    const math_modes = try MathModeMask.resolveForUnit(rid, order, group, &GRAPH_MODE_OVERRIDES, &MLX_STOCK_ALLOWLIST);
+    const math_modes = try MathModeMask.resolveForUnit(rid, order, group, spec.modes, &MLX_STOCK_ALLOWLIST);
 
     const abi_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ rid, be_name });
     defer allocator.free(abi_hdr_name);
@@ -761,11 +769,14 @@ fn emitDeviceRootMsl(
     defer allocator.free(dev_body);
 
     var needs_rope_math = false;
+    var needs_ops_abi_consts = false;
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
             needs_rope_math = true;
-            break;
+        }
+        if (std.mem.indexOf(u8, disk_unit.source, OPS_ABI_CONSTS_REQUIRE_MARKER) != null) {
+            needs_ops_abi_consts = true;
         }
     }
 
@@ -777,6 +788,9 @@ fn emitDeviceRootMsl(
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
     if (needs_rope_math) {
         try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
+    }
+    if (needs_ops_abi_consts) {
+        try units.append(allocator, .{ .name = "qs_ops_abi_consts.h", .source = kg_ops.ops_abi.OPS_CONSTS_HEADER });
     }
     try units.append(allocator, .{ .name = abi_hdr_name, .source = abi_body });
     for (req_headers) |hdr_name| {
@@ -850,17 +864,23 @@ fn emitDeviceHorizontalMsl(
     defer allocator.free(req_headers);
 
     var needs_rope_math = false;
+    var needs_ops_abi_consts = false;
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
             needs_rope_math = true;
-            break;
+        }
+        if (std.mem.indexOf(u8, disk_unit.source, OPS_ABI_CONSTS_REQUIRE_MARKER) != null) {
+            needs_ops_abi_consts = true;
         }
     }
 
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
     if (needs_rope_math) {
         try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
+    }
+    if (needs_ops_abi_consts) {
+        try units.append(allocator, .{ .name = "qs_ops_abi_consts.h", .source = kg_ops.ops_abi.OPS_CONSTS_HEADER });
     }
 
     for (h.branches, spec.branch_abis) |br, br_abi| {
@@ -879,7 +899,7 @@ fn emitDeviceHorizontalMsl(
     try units.append(allocator, .{ .name = h_hdr_name, .source = h_hdr_body });
 
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
-    const h_math_modes = try MathModeMask.resolveForUnit(hid, order, group, &GRAPH_MODE_OVERRIDES, &MLX_STOCK_ALLOWLIST);
+    const h_math_modes = try MathModeMask.resolveForUnit(hid, order, group, spec.modes, &MLX_STOCK_ALLOWLIST);
 
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
@@ -934,14 +954,101 @@ fn appendMetalUnitsOutput(
     try outputs.append(allocator, .{ .fname = metal_units_fname, .data = metal_units_src });
 }
 
+const DeviceEmitFilter = struct {
+    /// Optional path to `--only-file` list read inside `emitDeviceMslBundle`.
+    only_file_path: ?[]const u8 = null,
+    /// Optional map of requested graph root IDs (`qs_fus__` stripped) -> matched flag.
+    /// Every requested ID MUST match at least one emitted spec (fail-closed `UnknownRequestedGraph`).
+    only_ids: ?std.StringHashMapUnmanaged(bool) = null,
+    /// Optional backend filter mask; when non-null, only specs whose backend is set are emitted.
+    backends: ?c.BackendMask = null,
+    /// Populated on `error.UnknownRequestedGraph` with the first unmatched ID (borrowed from `only_ids`).
+    missing_graph: ?[]const u8 = null,
+
+    fn deinit(self: *DeviceEmitFilter, allocator: std.mem.Allocator) void {
+        if (self.only_ids) |*m| {
+            var it = m.keyIterator();
+            while (it.next()) |k| allocator.free(k.*);
+            m.deinit(allocator);
+        }
+    }
+
+    fn backendAllowed(self: *const DeviceEmitFilter, be: c.BackendKind) bool {
+        const mask = self.backends orelse return true;
+        return switch (be) {
+            .metal => mask.metal,
+            .cuda => mask.cuda,
+            .hip => mask.hip,
+            .rdna4_hsa => mask.rdna4_hsa,
+        };
+    }
+
+    fn wantsGraph(self: *DeviceEmitFilter, rid: []const u8, be: c.BackendKind) bool {
+        if (!self.backendAllowed(be)) return false;
+        if (self.only_ids) |*m| {
+            if (m.getPtr(rid)) |matched| {
+                matched.* = true;
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    fn verifyAllRequestedMatched(self: *DeviceEmitFilter) !void {
+        self.missing_graph = null;
+        if (self.only_ids) |m| {
+            var it = m.iterator();
+            while (it.next()) |kv| {
+                if (!kv.value_ptr.*) {
+                    self.missing_graph = kv.key_ptr.*;
+                    return error.UnknownRequestedGraph;
+                }
+            }
+        }
+    }
+};
+
+fn parseOnlyList(allocator: std.mem.Allocator, text: []const u8) !std.StringHashMapUnmanaged(bool) {
+    var map: std.StringHashMapUnmanaged(bool) = .empty;
+    errdefer {
+        var it = map.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        map.deinit(allocator);
+    }
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+        const rid = if (std.mem.startsWith(u8, trimmed, "qs_fus__"))
+            trimmed["qs_fus__".len..]
+        else
+            trimmed;
+        if (rid.len == 0) continue;
+        if (map.contains(rid)) continue;
+        const duped = try allocator.dupe(u8, rid);
+        errdefer allocator.free(duped);
+        try map.put(allocator, duped, false);
+    }
+    return map;
+}
+
 fn emitDeviceMslBundle(
     allocator: std.mem.Allocator,
     io: std.Io,
     out_dir_path: []const u8,
     kernel_paths: []const []const u8,
+    filter: *DeviceEmitFilter,
 ) !void {
     @setEvalBranchQuota(20_000_000);
     const cwd = std.Io.Dir.cwd();
+
+    if (filter.only_file_path) |only_path| {
+        if (filter.only_ids != null) return error.DuplicateOnlyFile;
+        const list_bytes = try cwd.readFileAlloc(io, only_path, allocator, .limited(4 * 1024 * 1024));
+        defer allocator.free(list_bytes);
+        filter.only_ids = try parseOnlyList(allocator, list_bytes);
+    }
 
     // Load and validate all inputs and assemble all device units in memory BEFORE creating
     // out_dir_path, so any missing/malformed kernel leaves neither an empty directory nor partial files.
@@ -977,10 +1084,18 @@ fn emitDeviceMslBundle(
 
     for (DEVICE_GRAPH_SPECS) |spec| {
         switch (spec) {
-            .root => |rs| try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, rs),
-            .horizontal => |hs| try emitDeviceHorizontalMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, hs),
+            .root => |rs| {
+                if (!filter.wantsGraph(rs.root.id(), rs.backend)) continue;
+                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, rs);
+            },
+            .horizontal => |hs| {
+                if (!filter.wantsGraph(hs.horizontal.id, hs.backend)) continue;
+                try emitDeviceHorizontalMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, hs);
+            },
         }
     }
+
+    try filter.verifyAllRequestedMatched();
 
     try appendMetalUnitsOutput(allocator, &outputs, mod_entries.items);
 
@@ -1029,12 +1144,56 @@ pub fn main(init: std.process.Init) !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--device-msl")) {
         if (args.len < 4) {
             std.debug.print(
-                "usage:\n  qs-fusion-gen --device-msl <output_dir> <kernel.qkh.hpp...>\n",
+                "usage:\n  qs-fusion-gen --device-msl <output_dir> [--only-file <list>] [--backend <be>] <kernel.qkh.hpp...>\n",
                 .{},
             );
             std.process.exit(2);
         }
-        emitDeviceMslBundle(allocator, init.io, args[2], args[3..]) catch |err| {
+        var filter: DeviceEmitFilter = .{};
+        defer filter.deinit(allocator);
+        var arg_idx: usize = 3;
+        while (arg_idx < args.len) {
+            if (std.mem.eql(u8, args[arg_idx], "--only-file")) {
+                if (arg_idx + 1 >= args.len) {
+                    std.debug.print("[qs-fusion-gen] --only-file requires a path argument\n", .{});
+                    std.process.exit(2);
+                }
+                if (filter.only_file_path != null) {
+                    std.debug.print("[qs-fusion-gen] duplicate --only-file flag\n", .{});
+                    std.process.exit(2);
+                }
+                filter.only_file_path = args[arg_idx + 1];
+                arg_idx += 2;
+            } else if (std.mem.eql(u8, args[arg_idx], "--backend")) {
+                if (arg_idx + 1 >= args.len) {
+                    std.debug.print("[qs-fusion-gen] --backend requires a backend argument\n", .{});
+                    std.process.exit(2);
+                }
+                const be = c.BackendKind.fromEndpointName(args[arg_idx + 1]) orelse {
+                    std.debug.print("[qs-fusion-gen] unknown --backend={s}\n", .{args[arg_idx + 1]});
+                    std.process.exit(2);
+                };
+                var mask = filter.backends orelse c.BackendMask{ .metal = false, .cuda = false, .hip = false, .rdna4_hsa = false };
+                switch (be) {
+                    .metal => mask.metal = true,
+                    .cuda => mask.cuda = true,
+                    .hip => mask.hip = true,
+                    .rdna4_hsa => mask.rdna4_hsa = true,
+                }
+                filter.backends = mask;
+                arg_idx += 2;
+            } else {
+                break;
+            }
+        }
+        if (arg_idx >= args.len) {
+            std.debug.print("[qs-fusion-gen] --device-msl requires at least one kernel header path\n", .{});
+            std.process.exit(2);
+        }
+        emitDeviceMslBundle(allocator, init.io, args[2], args[arg_idx..], &filter) catch |err| {
+            if (filter.missing_graph) |missing| {
+                std.debug.print("[qs-fusion-gen] requested graph not found in DEVICE_GRAPH_SPECS: {s}\n", .{missing});
+            }
             std.debug.print("[qs-fusion-gen] --device-msl failed dir={s} error={s}\n", .{
                 args[2],
                 @errorName(err),
@@ -1122,7 +1281,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
     try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".modes = &.{.mlx_safe}") != null);
     try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".metal_std = .metal4_0") != null);
     try std.testing.expect(std.mem.indexOf(u8, mu_emitted, "pub const MlxStrided2Params = extern struct {\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, "pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, "pub const qs_kernel_abi: op_contract.ParamsTag = .generated;\n") != null);
 
     try std.testing.expect(std.mem.indexOf(
         u8,
@@ -1185,9 +1344,10 @@ test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, dupl
     defer a.free(out_missing);
     const missing_kernel = try std.fs.path.join(a, &.{ tmp_abs, "does_not_exist.qkh.hpp" });
     defer a.free(missing_kernel);
+    var no_filter: DeviceEmitFilter = .{};
     try std.testing.expectError(
         error.FileNotFound,
-        emitDeviceMslBundle(a, io, out_missing, &.{missing_kernel}),
+        emitDeviceMslBundle(a, io, out_missing, &.{missing_kernel}, &no_filter),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing", .{}));
 
@@ -1204,7 +1364,7 @@ test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, dupl
     defer a.free(out_dup);
     try std.testing.expectError(
         error.DuplicateKernelFile,
-        emitDeviceMslBundle(a, io, out_dup, &.{ k_a, k_b }),
+        emitDeviceMslBundle(a, io, out_dup, &.{ k_a, k_b }, &no_filter),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_dup", .{}));
 
@@ -1213,7 +1373,7 @@ test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, dupl
     defer a.free(out_missing_hdr);
     try std.testing.expectError(
         error.MissingKernelHeader,
-        emitDeviceMslBundle(a, io, out_missing_hdr, &.{k_a}),
+        emitDeviceMslBundle(a, io, out_missing_hdr, &.{k_a}, &no_filter),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing_hdr", .{}));
 }
@@ -1360,7 +1520,8 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
 
     const out_dir = try std.fs.path.join(a, &.{ tmp_abs, "out_dev" });
     defer a.free(out_dir);
-    try emitDeviceMslBundle(a, io, out_dir, stub_paths.items);
+    var no_filter: DeviceEmitFilter = .{};
+    try emitDeviceMslBundle(a, io, out_dir, stub_paths.items, &no_filter);
 
     const manifest_bytes = try tmp.dir.readFileAlloc(io, "out_dev/manifest.tsv", a, .limited(4 * 1024 * 1024));
     defer a.free(manifest_bytes);
@@ -1441,8 +1602,17 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
     try std.testing.expectEqual(@as(usize, 22), dev_attn);
     try std.testing.expectEqual(@as(usize, 5), dev_attn_precise);
-    try std.testing.expectEqual(ops_graphs.DEVICE_SMOKE_GRAPHS.len, dev_native_precise);
-    try std.testing.expectEqual(fusion.mlx_references.TABLE.len, dev_mlx_abi);
+    var ops_dev_native_precise: usize = 0;
+    var ops_dev_mlx_abi: usize = 0;
+    for (ops_graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+        switch (entry.group) {
+            .native_precise => ops_dev_native_precise += 1,
+            .mlx_abi => ops_dev_mlx_abi += 1,
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(ops_dev_native_precise, dev_native_precise);
+    try std.testing.expectEqual(fusion.mlx_references.TABLE.len + ops_dev_mlx_abi, dev_mlx_abi);
     try std.testing.expectEqual(
         ALL_DEVICE_SMOKE_GRAPHS.len,
         dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_attn + dev_attn_precise + dev_native_precise + dev_mlx_abi,
@@ -1474,8 +1644,17 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
     try std.testing.expectEqual(@as(usize, 22), aot_attn);
     try std.testing.expectEqual(@as(usize, 5), aot_attn_precise);
-    try std.testing.expectEqual(ops_graphs.PHASE1_AOT_MATRIX.len, aot_native_precise);
-    try std.testing.expectEqual(fusion.mlx_references.TABLE.len, aot_mlx_abi);
+    var ops_aot_native_precise: usize = 0;
+    var ops_aot_mlx_abi: usize = 0;
+    for (ops_graphs.PHASE1_AOT_MATRIX) |entry| {
+        switch (entry.group) {
+            .native_precise => ops_aot_native_precise += 1,
+            .mlx_abi => ops_aot_mlx_abi += 1,
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(ops_aot_native_precise, aot_native_precise);
+    try std.testing.expectEqual(fusion.mlx_references.TABLE.len + ops_aot_mlx_abi, aot_mlx_abi);
     try std.testing.expectEqual(
         ALL_PHASE1_AOT_MATRIX.len,
         aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_attn + aot_attn_precise + aot_native_precise + aot_mlx_abi,
@@ -1525,6 +1704,7 @@ test "gen_main (#962): emitDeviceRootMsl failing allocator has no double-free or
                 .fast_lossless,
                 .metal,
                 .smoke,
+                null,
             );
             emitDeviceRootMsl(
                 alloc,
@@ -1589,6 +1769,7 @@ test "gen_main (#962): emitDeviceHorizontalMsl failing allocator has no double-f
                 .fast_lossless,
                 .metal,
                 .smoke,
+                null,
             );
             emitDeviceHorizontalMsl(
                 alloc,
@@ -1677,9 +1858,10 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
     const bad_out_dir = try std.fs.path.join(a, &.{ tmp_abs, "not_a_dir", "out_dev" });
     defer a.free(bad_out_dir);
 
+    var no_filter: DeviceEmitFilter = .{};
     try std.testing.expectError(
         error.NotDir,
-        emitDeviceMslBundle(a, io, bad_out_dir, stub_paths.items),
+        emitDeviceMslBundle(a, io, bad_out_dir, stub_paths.items, &no_filter),
     );
 }
 
@@ -1724,15 +1906,8 @@ test "gen_main (#962): appendMetalUnitsOutput failing allocator has no double-fr
 test "gen_main: multi-mode resolution enforces fail-closed mlx_stock allowlist and emits all modes" {
     const a = std.testing.allocator;
     const allowlist = [_][]const u8{"allowed_native_unit"};
-    const overrides = [_]graphs.GraphModeSpec{
-        .{ .graph_id = "allowed_native_unit", .modes = &.{ .precise, .mlx_stock } },
-        .{ .graph_id = "blocked_unit", .modes = &.{ .mlx_safe, .mlx_stock } },
-        .{ .graph_id = "dup_unit", .modes = &.{ .precise, .precise } },
-        .{ .graph_id = "empty_unit", .modes = &.{} },
-    };
-
     // Allowlisted unit admits both `.precise` and `.mlx_stock`.
-    const ok_mask = try MathModeMask.resolveForUnit("allowed_native_unit", .fast_lossless, .native_precise, &overrides, &allowlist);
+    const ok_mask = try MathModeMask.resolveForUnit("allowed_native_unit", .fast_lossless, .native_precise, &.{ .precise, .mlx_stock }, &allowlist);
     try std.testing.expect(ok_mask.precise);
     try std.testing.expect(ok_mask.mlx_stock);
     try std.testing.expect(!ok_mask.fast);
@@ -1741,20 +1916,20 @@ test "gen_main: multi-mode resolution enforces fail-closed mlx_stock allowlist a
     // Non-allowlisted unit requesting `.mlx_stock` fails closed.
     try std.testing.expectError(
         error.UnsupportedFusionMathMode,
-        MathModeMask.resolveForUnit("blocked_unit", .fast_lossless, .qwen4, &overrides, &allowlist),
+        MathModeMask.resolveForUnit("blocked_unit", .fast_lossless, .qwen4, &.{ .mlx_safe, .mlx_stock }, &allowlist),
     );
-    // Duplicate and empty mode overrides fail closed.
+    // Duplicate and empty mode lists fail closed.
     try std.testing.expectError(
         error.DuplicateMathMode,
-        MathModeMask.resolveForUnit("dup_unit", .fast_lossless, .native_precise, &overrides, &allowlist),
+        MathModeMask.resolveForUnit("dup_unit", .fast_lossless, .native_precise, &.{ .precise, .precise }, &allowlist),
     );
     try std.testing.expectError(
         error.EmptyMathModeMask,
-        MathModeMask.resolveForUnit("empty_unit", .fast_lossless, .native_precise, &overrides, &allowlist),
+        MathModeMask.resolveForUnit("empty_unit", .fast_lossless, .native_precise, &.{}, &allowlist),
     );
 
-    // Default resolution for `.native_precise` yields `.precise` without an override.
-    const def_mask = try MathModeMask.resolveForUnit("plain_native_unit", .fast_lossless, .native_precise, &overrides, &allowlist);
+    // Default resolution for `.native_precise` yields `.precise` without explicit modes.
+    const def_mask = try MathModeMask.resolveForUnit("plain_native_unit", .fast_lossless, .native_precise, null, &allowlist);
     try std.testing.expect(def_mask.precise and !def_mask.fast and !def_mask.mlx_safe and !def_mask.mlx_stock);
 
     // Emitted `fusion_metal_units.zig` contains both `.precise` and `.mlx_stock` in `.modes`.
@@ -1778,4 +1953,40 @@ test "gen_main: multi-mode resolution enforces fail-closed mlx_stock allowlist a
     try std.testing.expectEqualStrings("i32", try zigTypeForScalarRole(.scalar_i32));
     try std.testing.expectEqualStrings("f32", try zigTypeForScalarRole(.scalar_f32));
     try std.testing.expectError(error.UnsupportedScalarOperandRole, zigTypeForScalarRole(.buffer_ro));
+}
+
+test "error-path: parseOnlyList" {
+    const a = std.testing.allocator;
+    const list_src =
+        \\# declared subset
+        \\qs_fus__ops_bf16_gemm_nt
+        \\  nax_bf16_gemm_nt_nax  
+        \\qs_fus__ops_bf16_gemm_nt
+        \\
+    ;
+    var filter: DeviceEmitFilter = .{
+        .only_ids = try parseOnlyList(a, list_src),
+        .backends = .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false },
+    };
+    defer filter.deinit(a);
+
+    try std.testing.expect(!filter.wantsGraph("ops_bf16_gemm_nt", .cuda));
+    try std.testing.expect(filter.wantsGraph("ops_bf16_gemm_nt", .metal));
+    try std.testing.expect(!filter.wantsGraph("unrelated_graph", .metal));
+    // Missing second requested graph fails closed.
+    try std.testing.expectError(error.UnknownRequestedGraph, filter.verifyAllRequestedMatched());
+    try std.testing.expectEqualStrings("nax_bf16_gemm_nt_nax", filter.missing_graph.?);
+    try std.testing.expect(filter.wantsGraph("nax_bf16_gemm_nt_nax", .metal));
+    try filter.verifyAllRequestedMatched();
+
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn run(alloc: std.mem.Allocator, txt: []const u8) !void {
+            var m = try parseOnlyList(alloc, txt);
+            var it = m.keyIterator();
+            while (it.next()) |k| alloc.free(k.*);
+            m.deinit(alloc);
+        }
+    }.run, .{list_src});
+    try std.testing.expect(runs >= 2);
 }

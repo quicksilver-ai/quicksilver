@@ -812,66 +812,46 @@ pub fn dispatchPagedGqaAttention(
     try enc.launchThreadgroups(ticket, .{ v.dims.SQ, v.dims.HQ, v.dims.B }, .{ 32, 1, 1 });
 }
 
-fn contractKernelIds(comptime route_table: anytype) []const u64 {
-    @setEvalBranchQuota(100_000);
-    var ids: []const u64 = &.{};
+/// Checks that `op_contract.LEDGER_GOVERNED_KERNELS` has every kernel of `contract` with exactly the
+/// ledger table slots `slots`. Returns the kernel names.
+fn checkLedgerTable(comptime contract: anytype, comptime slots: []const op_contract.LedgerSlot) []const [:0]const u8 {
+    var names: []const [:0]const u8 = &.{};
     for (std.enums.values(MetalOnlyRoute)) |route| {
-        ids = ids ++ op_contract.comptimeKernelIds(route_table.get(route));
+        for (contract.kernels.get(route)) |name| {
+            const entry = op_contract.ledgerGovernedKernel(op_contract.kernelId(name)) orelse
+                @compileError("op_contract.LEDGER_GOVERNED_KERNELS lacks the KV kernel '" ++ name ++ "'");
+            if (entry.reserved.len != slots.len) {
+                @compileError("op_contract.LEDGER_GOVERNED_KERNELS has another number of slots for '" ++ name ++ "'");
+            }
+            for (slots) |s| {
+                if (op_contract.ledgerTableRole(op_contract.kernelId(name), s.slot) != s.role) {
+                    @compileError("op_contract.LEDGER_GOVERNED_KERNELS has another slot for '" ++ @tagName(s.role) ++ "' of '" ++ name ++ "'");
+                }
+            }
+            names = names ++ &[_][:0]const u8{name};
+        }
     }
-    return ids;
+    return names;
 }
 
-const kv_cow_copy_kernel_ids = contractKernelIds(kv_cow_copy_contract.kernels);
-const paged_append_kernel_ids = contractKernelIds(paged_append_contract.kernels);
-const rope_paged_kv_kernel_ids = contractKernelIds(rope_paged_kv_contract.kernels);
-const paged_gqa_attn_kernel_ids = contractKernelIds(paged_gqa_attn_contract.kernels);
-
-const kv_kernel_ids: []const u64 =
-    kv_cow_copy_kernel_ids ++
-    paged_append_kernel_ids ++
-    rope_paged_kv_kernel_ids ++
-    paged_gqa_attn_kernel_ids;
-
-/// Returns `true` when `kernel_id` matches any ledger-governed KV kernel owned by this module.
-/// Derived once at comptime from the four `op_contract` kernel tables above (zero runtime hashing
-/// and zero duplicated kernel names).
-pub fn isKvKernelId(kernel_id: u64) bool {
-    if (kernel_id == 0) return false;
-    inline for (kv_kernel_ids) |id| {
-        if (kernel_id == id) return true;
+comptime {
+    @setEvalBranchQuota(100_000);
+    const owned = checkLedgerTable(kv_cow_copy_contract, &.{}) ++
+        checkLedgerTable(paged_append_contract, &.{
+            .{ .slot = @backingInt(PagedAppendArg.slot_mapping), .role = .slot_mapping },
+        }) ++
+        checkLedgerTable(rope_paged_kv_contract, &.{
+            .{ .slot = @backingInt(RopePagedKvArg.slot_mapping), .role = .slot_mapping },
+        }) ++
+        checkLedgerTable(paged_gqa_attn_contract, &.{
+            .{ .slot = @backingInt(PagedGqaAttnArg.block_tables), .role = .block_tables },
+            .{ .slot = @backingInt(PagedGqaAttnArg.seq_lens), .role = .seq_lens },
+        });
+    for (op_contract.LEDGER_GOVERNED_KERNELS) |k| {
+        for (owned) |name| {
+            if (std.mem.eql(u8, k.name, name)) break;
+        } else @compileError("op_contract.LEDGER_GOVERNED_KERNELS has '" ++ k.name ++ "', which src/kv/kernels.zig does not own");
     }
-    return false;
-}
-
-pub const KvTableRole = enum(u8) {
-    block_tables,
-    slot_mapping,
-    seq_lens,
-};
-
-/// Returns which ledger-owned KV table role (`block_tables`, `slot_mapping`, `seq_lens`) is bound
-/// at `(kernel_id, slot)`, or `null` for any other kernel or buffer slot (`#225` Lane B).
-/// Derived at comptime from the kernel contracts and argument slot enums above.
-pub fn kvTableRoleForBinding(kernel_id: u64, slot: u8) ?KvTableRole {
-    if (kernel_id == 0) return null;
-    inline for (paged_append_kernel_ids) |id| {
-        if (kernel_id == id) {
-            return if (slot == @backingInt(PagedAppendArg.slot_mapping)) .slot_mapping else null;
-        }
-    }
-    inline for (rope_paged_kv_kernel_ids) |id| {
-        if (kernel_id == id) {
-            return if (slot == @backingInt(RopePagedKvArg.slot_mapping)) .slot_mapping else null;
-        }
-    }
-    inline for (paged_gqa_attn_kernel_ids) |id| {
-        if (kernel_id == id) {
-            if (slot == @backingInt(PagedGqaAttnArg.block_tables)) return .block_tables;
-            if (slot == @backingInt(PagedGqaAttnArg.seq_lens)) return .seq_lens;
-            return null;
-        }
-    }
-    return null;
 }
 
 /// Test-only GPU verification of the Metal kernel defensive bounds guards inside `src/kv/kernels.zig`:
