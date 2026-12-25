@@ -179,8 +179,10 @@ class Inputs(unittest.TestCase):
             self.assertIn("--allow-builds", doc)
         readme = (root/"README.md").read_text()
         rev = re.search(r"github:davidtai/turbonax@([0-9a-f]{40})", readme)
+        skill_rev = re.search(r"github:davidtai/turbonax@([0-9a-f]{40})", skill)
         self.assertIsNotNone(rev)
-        self.assertIn(f"rev: {rev.group(1)}", (root/"quickpack.yaml").read_text())
+        self.assertIsNotNone(skill_rev)
+        self.assertEqual(rev.group(1), skill_rev.group(1))
 
     def test_http(self):
         archive = self.lib.parent/"demo.tar.gz"
