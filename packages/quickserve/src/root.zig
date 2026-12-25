@@ -18,6 +18,7 @@ pub const recipes = @import("recipes.zig");
 pub const cli = @import("cli.zig");
 
 pub const EngineHost = engine_host.EngineHost;
+pub const EngineLibrary = engine_host.EngineLibrary;
 pub const OpenConfig = engine_host.OpenConfig;
 pub const RequestBridge = stream_bridge.RequestBridge;
 pub const Tokenizer = tokenizer.Tokenizer;

@@ -1641,6 +1641,291 @@ pub fn formatRecipeShow(
     try writer.writeAll(aw.written());
 }
 
+/// What `qsrv` knows about the option list of the selected engine (#1656).
+pub const EngineOptionList = union(enum) {
+    listed: *const qe.OptionsSchema,
+    /// The engine declares no list.
+    none,
+    not_built,
+    load_failed,
+
+    /// The options that can be shown, or null.
+    fn specs(self: EngineOptionList) ?[]const qe.OptionSpec {
+        return switch (self) {
+            .listed => |schema| if (schema.newer_format) null else schema.options,
+            .none, .not_built, .load_failed => null,
+        };
+    }
+
+    fn state(self: EngineOptionList) []const u8 {
+        return switch (self) {
+            .listed => |schema| if (schema.newer_format) "newer_format" else "listed",
+            .none, .not_built, .load_failed => @tagName(self),
+        };
+    }
+
+    fn notice(self: EngineOptionList) []const u8 {
+        return switch (self) {
+            .listed => "The engine's option list has a newer format than this qsrv can read. Update qsrv to see the descriptions.",
+            .none => "The engine does not declare its options.",
+            .not_built => "The engine is not built, so its options cannot be described. Build or install it first (`qpk build`).",
+            .load_failed => "The engine library is missing or cannot be loaded, so its options cannot be described. Check the path, or build or install the engine.",
+        };
+    }
+};
+
+const OPTION_TRACE_PREFIX = "engine_options.";
+
+/// Name of the engine option that `t` traces, or null if it traces another setting.
+fn optionTraceName(t: *const ValueTrace) ?[]const u8 {
+    if (!std.mem.startsWith(u8, t.key, OPTION_TRACE_PREFIX)) return null;
+    return t.key[OPTION_TRACE_PREFIX.len..];
+}
+
+fn findOptionTrace(resolved: *const ResolvedServe, name: []const u8) ?*const ValueTrace {
+    for (resolved.traces) |*t| {
+        const traced = optionTraceName(t) orelse continue;
+        if (std.mem.eql(u8, traced, name)) return t;
+    }
+    return null;
+}
+
+fn findOptionSpec(specs: []const qe.OptionSpec, name: []const u8) ?*const qe.OptionSpec {
+    for (specs) |*spec| {
+        if (std.mem.eql(u8, spec.name, name)) return spec;
+    }
+    return null;
+}
+
+fn optionSourceLabel(source: []const u8) []const u8 {
+    return if (std.mem.eql(u8, source, "flag")) "--engine-options" else source;
+}
+
+/// Checks the resolved engine options against the engine's own list, before anything is loaded (#1656).
+/// Options that this qsrv does not understand are left to the engine, with a note on `notes`.
+pub fn checkEngineOptions(
+    allocator: Allocator,
+    schema: *const qe.OptionsSchema,
+    resolved: *const ResolvedServe,
+    notes: *std.Io.Writer,
+    diag: *Diagnostic,
+) (std.Io.Writer.Error || error{ InvalidEngineOptions, OutOfMemory })!void {
+    for (resolved.traces) |*t| {
+        const name = optionTraceName(t) orelse continue;
+        if (schema.newer_format) {
+            try notes.writeAll("qsrv: note: the engine's option list has a newer format; the engine checks its options itself\n");
+            break;
+        }
+        const spec = schema.find(name) orelse continue;
+        if (spec.kind != .unknown) continue;
+        try notes.print("qsrv: note: this qsrv does not know how to check engine option '{s}'; the engine checks it\n", .{name});
+    }
+
+    var odiag: qe.OptionsDiagnostic = .{};
+    qe.validateOptionsJson(allocator, schema, resolved.options_json, &odiag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidOptions => {
+            if (findOptionTrace(resolved, odiag.key())) |t| {
+                diag.set("{s} (set in {s})", .{ odiag.message(), optionSourceLabel(t.source) });
+            } else {
+                diag.set("{s}", .{odiag.message()});
+            }
+            return error.InvalidEngineOptions;
+        },
+    };
+}
+
+/// JSON strings without quotes, unless they are empty or need escapes. Other values as JSON.
+fn displayJsonValue(aa: Allocator, json: []const u8) Allocator.Error![]const u8 {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, aa, json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return json,
+    };
+    if (value != .string or value.string.len == 0) return json;
+    for (value.string) |c| {
+        if (std.ascii.isControl(c)) return json;
+    }
+    return value.string;
+}
+
+fn writePadded(w: *std.Io.Writer, text: []const u8, width: usize) std.Io.Writer.Error!void {
+    try w.writeAll(text);
+    try w.splatByteAll(' ', width - text.len + 2);
+}
+
+fn writeJoined(w: *std.Io.Writer, list: []const []const u8) std.Io.Writer.Error!void {
+    for (list, 0..) |s, i| {
+        if (i > 0) try w.writeAll(", ");
+        try w.writeAll(s);
+    }
+}
+
+fn writeOptionBounds(w: *std.Io.Writer, min: anytype, max: anytype) std.Io.Writer.Error!void {
+    if (min) |m| try w.print(" (min: {d})", .{m});
+    if (max) |m| try w.print(" (max: {d})", .{m});
+}
+
+/// Format `qsrv recipe help` (text or `--json`, #1648): the options that the engine declares, with the
+/// value each one has now and where it comes from. Without a list, the values set by the recipe.
+pub fn formatRecipeHelp(
+    allocator: Allocator,
+    writer: *std.Io.Writer,
+    resolved: *const ResolvedServe,
+    list: EngineOptionList,
+    json_mode: bool,
+) !void {
+    const recipe_name: []const u8 = if (resolved.chain.len > 0) resolved.chain[resolved.chain.len - 1].name else "(none)";
+    const specs = list.specs() orelse &.{};
+    if (json_mode) return writeRecipeHelpJson(writer, resolved, recipe_name, list.state(), specs);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    try writer.print("Recipe: {s}\n", .{recipe_name});
+    for (resolved.root_mismatches) |mm| {
+        if (resolved.chain.len == 0) try writer.print("  mismatch {s}: {s}\n", .{ mm.recipe_name, mm.reason });
+    }
+    try writer.writeByte('\n');
+    const listed = list.specs() != null;
+    if (!listed) try writer.print("{s}\n\n", .{list.notice()});
+    try writer.writeAll("Engine options (set in a recipe's serve.engine_options, or with --engine-options '{\"name\":value}')\n");
+
+    const Row = struct { name: []const u8, type: []const u8, value: []const u8, source: []const u8, spec: ?*const qe.OptionSpec };
+    var rows: std.ArrayListUnmanaged(Row) = .empty;
+    for (specs) |*spec| {
+        const trace = findOptionTrace(resolved, spec.name);
+        try rows.append(aa, .{
+            .name = spec.name,
+            .type = spec.typeName(),
+            .value = try displayJsonValue(aa, if (trace) |t| t.effective_value else spec.default_json),
+            .source = if (trace) |t| try std.fmt.allocPrint(aa, "from {s}", .{optionSourceLabel(t.source)}) else "default",
+            .spec = spec,
+        });
+    }
+    for (resolved.traces) |*t| {
+        const name = optionTraceName(t) orelse continue;
+        if (findOptionSpec(specs, name) != null) continue;
+        try rows.append(aa, .{
+            .name = name,
+            .type = if (listed) "?" else "",
+            .value = try displayJsonValue(aa, t.effective_value),
+            .source = try std.fmt.allocPrint(aa, "from {s}{s}", .{
+                optionSourceLabel(t.source),
+                if (listed) " (not in the option list)" else "",
+            }),
+            .spec = null,
+        });
+    }
+    if (rows.items.len == 0) return writer.writeAll("  (none)\n");
+
+    var name_w: usize = 0;
+    var type_w: usize = 0;
+    var value_w: usize = 0;
+    for (rows.items) |r| {
+        name_w = @max(name_w, r.name.len);
+        type_w = @max(type_w, r.type.len);
+        value_w = @max(value_w, r.value.len);
+    }
+    for (rows.items) |r| {
+        try writer.writeAll("  ");
+        try writePadded(writer, r.name, name_w);
+        if (listed) try writePadded(writer, r.type, type_w);
+        try writePadded(writer, r.value, value_w);
+        try writer.print("{s}\n", .{r.source});
+
+        const spec = r.spec orelse continue;
+        try writer.splatByteAll(' ', name_w + 4);
+        try writer.print("{s}\n", .{spec.help});
+        try writer.splatByteAll(' ', name_w + 4);
+        if (spec.choices.len > 0) {
+            try writer.writeAll("Choices: ");
+            try writeJoined(writer, spec.choices);
+            try writer.writeAll(" | ");
+        }
+        if (spec.applies_to.len > 0) {
+            try writer.writeAll("Applies to: ");
+            try writeJoined(writer, spec.applies_to);
+            try writer.writeAll(" | ");
+        }
+        try writer.print("Default: {s}", .{try displayJsonValue(aa, spec.default_json)});
+        try writeOptionBounds(writer, spec.min_int, spec.max_int);
+        try writeOptionBounds(writer, spec.min_num, spec.max_num);
+        if (spec.kind == .unknown) try writer.writeAll(" | This qsrv does not know this kind of option. The engine checks it.");
+        try writer.writeByte('\n');
+    }
+}
+
+fn writeJsonBound(js: *std.json.Stringify, name: []const u8, bound: anytype) std.Io.Writer.Error!void {
+    const value = bound orelse return;
+    try js.objectField(name);
+    try js.write(value);
+}
+
+fn writeRecipeHelpJson(
+    w: *std.Io.Writer,
+    resolved: *const ResolvedServe,
+    recipe_name: []const u8,
+    list_state: []const u8,
+    specs: []const qe.OptionSpec,
+) std.Io.Writer.Error!void {
+    var js: std.json.Stringify = .{ .writer = w };
+    try js.beginObject();
+    try js.objectField("recipe_name");
+    try js.write(recipe_name);
+    try js.objectField("option_list");
+    try js.write(list_state);
+    try js.objectField("options");
+    try js.beginArray();
+    for (specs) |*spec| {
+        const trace = findOptionTrace(resolved, spec.name);
+        try js.beginObject();
+        try js.objectField("name");
+        try js.write(spec.name);
+        try js.objectField("type");
+        try js.write(spec.typeName());
+        try js.objectField("value");
+        try js.print("{s}", .{if (trace) |t| t.effective_value else spec.default_json});
+        try js.objectField("source");
+        try js.write(if (trace) |t| t.source else "default");
+        try js.objectField("default");
+        try js.print("{s}", .{spec.default_json});
+        try writeJsonBound(&js, "min", spec.min_int);
+        try writeJsonBound(&js, "max", spec.max_int);
+        try writeJsonBound(&js, "min", spec.min_num);
+        try writeJsonBound(&js, "max", spec.max_num);
+        if (spec.choices.len > 0) {
+            try js.objectField("choices");
+            try js.write(spec.choices);
+        }
+        if (spec.applies_to.len > 0) {
+            try js.objectField("applies_to");
+            try js.write(spec.applies_to);
+        }
+        try js.objectField("help");
+        try js.write(spec.help);
+        try js.endObject();
+    }
+    try js.endArray();
+    try js.objectField("unlisted");
+    try js.beginArray();
+    for (resolved.traces) |*t| {
+        const name = optionTraceName(t) orelse continue;
+        if (findOptionSpec(specs, name) != null) continue;
+        try js.beginObject();
+        try js.objectField("name");
+        try js.write(name);
+        try js.objectField("value");
+        try js.print("{s}", .{t.effective_value});
+        try js.objectField("source");
+        try js.write(t.source);
+        try js.endObject();
+    }
+    try js.endArray();
+    try js.endObject();
+    try w.writeByte('\n');
+}
+
 pub const ProjectBackendResolution = struct {
     resolution: qd.DeviceResolution,
     in_qpk_project: bool = false,
