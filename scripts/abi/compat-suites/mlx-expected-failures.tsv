@@ -10,8 +10,6 @@ test_fast_sdpa.py::TestFastSDPA::test_sdpa_fallback_masked_rows	#1484	Function t
 test_fast_sdpa.py::TestFastSDPA::test_sdpa_force_fused_metal	#1484	MLX_SDPA_D512_MIN_KL	changes MLX_SDPA_D512_MIN_KL at run time, which is not supported
 test_fft.py::TestFFT::test_fft_vmap	#1484	[vmap]	vmap is not supported
 test_fft.py::TestFFT::test_fft_vmap_explicit_size	#1484	[vmap]	vmap is not supported
-test_linalg.py::TestLinalg::test_eig	#1295	float64 is not supported	needs float64 matmul on the CPU stream
-test_load.py::TestLoad::test_load_gguf_quantized	#1484	[load_gguf]	mlx_load_gguf is not exported
 test_ops.py::TestOps::test_trig_ops	#1484	Function transformations	gradients are not supported; its value checks are subtests of their own
 test_ops.py::TestOps::test_unique	#1484	Function transformations	gradients are not supported; its value checks run first
 test_reduce.py::TestReduce::test_many_reduction_axes	#1484	too many dimensions	uses more than 8 dimensions, which is the limit here

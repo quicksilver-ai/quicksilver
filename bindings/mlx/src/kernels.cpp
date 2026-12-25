@@ -104,16 +104,7 @@ CustomKernelFunction metal_kernel(
         bridge::require("qs_mlx_fast_metal_kernel_set_math_mode"));
     int rc = set_mm(kernel.get(), static_cast<int>(compile_options.math_mode));
     if (rc != 0) {
-      if (bridge::exported("qs_ext_last_error")) {
-        using LastErrFn = const char* (*)();
-        static LastErrFn last_err = reinterpret_cast<LastErrFn>(
-            bridge::require("qs_ext_last_error"));
-        const char* msg = last_err();
-        if (msg != nullptr && msg[0] != '\0') {
-          throw std::invalid_argument(msg);
-        }
-      }
-      bridge::raise("qs_mlx_fast_metal_kernel_set_math_mode");
+      bridge::raise_qs_ext("qs_mlx_fast_metal_kernel_set_math_mode");
     }
   }
   return [kernel](

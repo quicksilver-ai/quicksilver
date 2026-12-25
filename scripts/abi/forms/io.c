@@ -758,3 +758,349 @@ static void f_complex64_io_1484(const row *r) {
     OK(mlx_map_string_to_string_free(mm));
     release(a);
 }
+
+static void gguf_put_u32(unsigned char *buf,size_t *pos,uint32_t v) {
+    for(int i=0;i<4;i++) buf[(*pos)++]=(unsigned char)(v>>(8*i));
+}
+static void gguf_put_u64(unsigned char *buf,size_t *pos,uint64_t v) {
+    for(int i=0;i<8;i++) buf[(*pos)++]=(unsigned char)(v>>(8*i));
+}
+static void gguf_put_str(unsigned char *buf,size_t *pos,const char *s) {
+    uint64_t n=(uint64_t)strlen(s);
+    gguf_put_u64(buf,pos,n);
+    memcpy(buf+*pos,s,(size_t)n);
+    *pos+=(size_t)n;
+}
+static void gguf_pad32(unsigned char *buf,size_t *pos) {
+    while((*pos)%32) buf[(*pos)++]=0;
+}
+
+// FORM: load_gguf_1484 seeds=0 rank=0..0 param=0..11
+static void f_load_gguf_1484(const row *r) {
+    if(r->param==5) {
+        mlx_io_gguf g=mlx_io_gguf_new();
+        float av[2]={1.5f,-2.25f};
+        mlx_array a=mlx_array_new_data(av,(int[]){2},1,MLX_FLOAT32);
+        int32_t mv[2]={7,-9};
+        mlx_array ma=mlx_array_new_data(mv,(int[]){2},1,MLX_INT32);
+        const char *sv[2]={"alpha","beta"};
+        mlx_vector_string vs=mlx_vector_string_new_data(sv,2);
+        OK(mlx_io_gguf_set_array(g,"w",a));
+        OK(mlx_io_gguf_set_metadata_array(g,"m_arr",ma));
+        OK(mlx_io_gguf_set_metadata_string(g,"m_str","hello"));
+        OK(mlx_io_gguf_set_metadata_vector_string(g,"m_vs",vs));
+
+        mlx_vector_string keys=mlx_vector_string_new();
+        OK(mlx_io_gguf_get_keys(&keys,g));
+        bool ha=false,hs=false,hv=false;
+        int rc_ha=mlx_io_gguf_has_metadata_array(&ha,g,"m_arr");
+        int rc_hs=mlx_io_gguf_has_metadata_string(&hs,g,"m_str");
+        int rc_hv=mlx_io_gguf_has_metadata_vector_string(&hv,g,"m_vs");
+        mlx_array got_a=mlx_array_new(),got_ma=mlx_array_new();
+        mlx_string got_s=mlx_string_new();
+        mlx_vector_string got_vs=mlx_vector_string_new();
+        OK(mlx_io_gguf_get_array(&got_a,g,"w"));
+        OK(mlx_io_gguf_get_metadata_array(&got_ma,g,"m_arr"));
+        OK(mlx_io_gguf_get_metadata_string(&got_s,g,"m_str"));
+        OK(mlx_io_gguf_get_metadata_vector_string(&got_vs,g,"m_vs"));
+        const char *vs0=NULL,*vs1=NULL;
+        OK(mlx_vector_string_get(&vs0,got_vs,0));
+        OK(mlx_vector_string_get(&vs1,got_vs,1));
+        int32_t out[64];
+        int n=0;
+        out[n++]=(int32_t)mlx_vector_string_size(keys);
+        out[n++]=rc_ha; out[n++]=ha?1:0;
+        out[n++]=rc_hs; out[n++]=hs?1:0;
+        out[n++]=rc_hv; out[n++]=hv?1:0;
+        { const float *ap=mlx_array_data_float32(got_a); int32_t b0,b1; memcpy(&b0,&ap[0],4); memcpy(&b1,&ap[1],4); out[n++]=b0; out[n++]=b1; }
+        out[n++]=mlx_array_data_int32(got_ma)[0];
+        out[n++]=mlx_array_data_int32(got_ma)[1];
+        n=put_text(out,n,mlx_string_data(got_s));
+        n=put_text(out,n,vs0);
+        n=put_text(out,n,vs1);
+        emit_ints(r->id,out,n);
+        OK(mlx_vector_string_free(got_vs));
+        OK(mlx_string_free(got_s));
+        release(got_ma); release(got_a);
+        OK(mlx_vector_string_free(keys));
+        OK(mlx_vector_string_free(vs));
+        release(ma); release(a);
+        OK(mlx_io_gguf_free(g));
+        return;
+    }
+
+    unsigned char buf[4096];
+    size_t pos=0;
+    memcpy(buf,"GGUF",4); pos=4;
+    gguf_put_u32(buf,&pos,3);
+
+    if(r->param<=2) {
+        const uint32_t tid=(r->param==0)?2u:((r->param==1)?3u:8u);
+        const int bits=(r->param==2)?8:4;
+        gguf_put_u64(buf,&pos,1);
+        gguf_put_u64(buf,&pos,0);
+        gguf_put_str(buf,&pos,"tensor.weight");
+        gguf_put_u32(buf,&pos,2);
+        gguf_put_u64(buf,&pos,64);
+        gguf_put_u64(buf,&pos,2);
+        gguf_put_u32(buf,&pos,tid);
+        gguf_put_u64(buf,&pos,0);
+        gguf_pad32(buf,&pos);
+        const uint16_t d_f16=0x3800;
+        const uint16_t m_f16=0xBD00;
+        for(int blk=0;blk<4;blk++) {
+            buf[pos++]=(unsigned char)(d_f16&0xff);
+            buf[pos++]=(unsigned char)(d_f16>>8);
+            if(tid==3) {
+                buf[pos++]=(unsigned char)(m_f16&0xff);
+                buf[pos++]=(unsigned char)(m_f16>>8);
+            }
+            if(tid==8) {
+                for(int j=0;j<32;j++) buf[pos++]=(unsigned char)((int8_t)(((blk*31+j*7)%255)-128));
+            } else {
+                for(int j=0;j<16;j++) {
+                    unsigned char lo=(unsigned char)((blk*3+j)&0x0f);
+                    unsigned char hi=(unsigned char)((blk*5+j+3)&0x0f);
+                    buf[pos++]=(unsigned char)(lo|(hi<<4));
+                }
+            }
+        }
+        char path[256];
+        temp_path(path,sizeof path,".gguf");
+        write_file(path,buf,pos);
+        mlx_io_gguf g=mlx_io_gguf_new();
+        OK(mlx_load_gguf(&g,path,load_s));
+        OK(remove(path));
+        mlx_array w=mlx_array_new(),sc=mlx_array_new(),bi=mlx_array_new();
+        OK(mlx_io_gguf_get_array(&w,g,"tensor.weight"));
+        OK(mlx_io_gguf_get_array(&sc,g,"tensor.scales"));
+        OK(mlx_io_gguf_get_array(&bi,g,"tensor.biases"));
+        mlx_optional_int gs={32,true},bt={bits,true};
+        mlx_optional_dtype dt={MLX_FLOAT32,true};
+        RUN(mlx_dequantize(&y,w,sc,bi,gs,bt,"affine",none,dt,s));
+        release(bi); release(sc); release(w);
+        OK(mlx_io_gguf_free(g));
+        return;
+    }
+
+    if(r->param==3) {
+        gguf_put_u64(buf,&pos,4);
+        gguf_put_u64(buf,&pos,0);
+        gguf_put_str(buf,&pos,"a_f32");
+        gguf_put_u32(buf,&pos,2); gguf_put_u64(buf,&pos,3); gguf_put_u64(buf,&pos,2);
+        gguf_put_u32(buf,&pos,0); gguf_put_u64(buf,&pos,0);
+        gguf_put_str(buf,&pos,"b_f16");
+        gguf_put_u32(buf,&pos,1); gguf_put_u64(buf,&pos,4);
+        gguf_put_u32(buf,&pos,1); gguf_put_u64(buf,&pos,32);
+        gguf_put_str(buf,&pos,"c_i32");
+        gguf_put_u32(buf,&pos,1); gguf_put_u64(buf,&pos,3);
+        gguf_put_u32(buf,&pos,26); gguf_put_u64(buf,&pos,64);
+        gguf_put_str(buf,&pos,"d_scalar");
+        gguf_put_u32(buf,&pos,0);
+        gguf_put_u32(buf,&pos,0); gguf_put_u64(buf,&pos,96);
+        gguf_pad32(buf,&pos);
+        size_t data0=pos;
+        float fv[6]={1.5f,-2.25f,3.0f,0.5f,-0.125f,7.75f};
+        memcpy(buf+data0,fv,sizeof fv);
+        uint16_t hv[4]={0x3c00,0xc000,0x3800,0x4200};
+        memcpy(buf+data0+32,hv,sizeof hv);
+        int32_t iv[3]={-11,0,42};
+        memcpy(buf+data0+64,iv,sizeof iv);
+        float sv=4.75f;
+        memcpy(buf+data0+96,&sv,sizeof sv);
+        pos=data0+96+sizeof sv;
+
+        char path[256];
+        temp_path(path,sizeof path,".gguf");
+        write_file(path,buf,pos);
+        mlx_io_gguf g=mlx_io_gguf_new();
+        OK(mlx_load_gguf(&g,path,load_s));
+        OK(remove(path));
+        mlx_vector_string keys=mlx_vector_string_new();
+        OK(mlx_io_gguf_get_keys(&keys,g));
+        mlx_array a=mlx_array_new(),b=mlx_array_new(),c=mlx_array_new(),d0=mlx_array_new(),miss=mlx_array_new();
+        OK(mlx_io_gguf_get_array(&a,g,"a_f32"));
+        OK(mlx_io_gguf_get_array(&b,g,"b_f16"));
+        OK(mlx_io_gguf_get_array(&c,g,"c_i32"));
+        OK(mlx_io_gguf_get_array(&d0,g,"d_scalar"));
+        int rc_miss=mlx_io_gguf_get_array(&miss,g,"nope");
+        int32_t out[32]; int n=0;
+        out[n++]=(int32_t)mlx_vector_string_size(keys);
+        out[n++]=rc_miss;
+        out[n++]=(int32_t)mlx_array_ndim(a); out[n++]=mlx_array_dim(a,0); out[n++]=mlx_array_dim(a,1);
+        const float *ap=mlx_array_data_float32(a);
+        for(int i=0;i<6;i++) { int32_t bits; memcpy(&bits,&ap[i],4); out[n++]=bits; }
+        const uint16_t *bp=(const uint16_t*)mlx_array_data_float16(b);
+        for(int i=0;i<4;i++) out[n++]=(int32_t)bp[i];
+        const int32_t *cp=mlx_array_data_int32(c);
+        for(int i=0;i<3;i++) out[n++]=cp[i];
+        out[n++]=(int32_t)mlx_array_ndim(d0);
+        { float sgot=mlx_array_data_float32(d0)[0]; int32_t sb; memcpy(&sb,&sgot,4); out[n++]=sb; }
+        emit_ints(r->id,out,n);
+        release(miss); release(d0); release(c); release(b); release(a);
+        OK(mlx_vector_string_free(keys));
+        OK(mlx_io_gguf_free(g));
+        return;
+    }
+
+    if(r->param==4) {
+        gguf_put_u64(buf,&pos,0);
+        gguf_put_u64(buf,&pos,7);
+        gguf_put_str(buf,&pos,"k_u32"); gguf_put_u32(buf,&pos,4); gguf_put_u32(buf,&pos,1234);
+        gguf_put_str(buf,&pos,"k_f64"); gguf_put_u32(buf,&pos,12);
+        { double dv=2.5; uint64_t db; memcpy(&db,&dv,8); gguf_put_u64(buf,&pos,db); }
+        gguf_put_str(buf,&pos,"k_str"); gguf_put_u32(buf,&pos,8); gguf_put_str(buf,&pos,"llama");
+        gguf_put_str(buf,&pos,"k_vstr"); gguf_put_u32(buf,&pos,9); gguf_put_u32(buf,&pos,8); gguf_put_u64(buf,&pos,2);
+        gguf_put_str(buf,&pos,"tok0"); gguf_put_str(buf,&pos,"tok1");
+        gguf_put_str(buf,&pos,"k_i32arr"); gguf_put_u32(buf,&pos,9); gguf_put_u32(buf,&pos,5); gguf_put_u64(buf,&pos,3);
+        gguf_put_u32(buf,&pos,(uint32_t)-5); gguf_put_u32(buf,&pos,0); gguf_put_u32(buf,&pos,9);
+        gguf_put_str(buf,&pos,"k_dup"); gguf_put_u32(buf,&pos,4); gguf_put_u32(buf,&pos,1);
+        gguf_put_str(buf,&pos,"k_dup"); gguf_put_u32(buf,&pos,4); gguf_put_u32(buf,&pos,2);
+        gguf_pad32(buf,&pos);
+
+        char path[256];
+        temp_path(path,sizeof path,".gguf");
+        write_file(path,buf,pos);
+        mlx_io_gguf g=mlx_io_gguf_new();
+        OK(mlx_load_gguf(&g,path,load_s));
+        OK(remove(path));
+
+        bool f1=false,f2=false,f3=false,f4=false,f5=false;
+        int r_ha=mlx_io_gguf_has_metadata_array(&f1,g,"k_u32");
+        int r_hs=mlx_io_gguf_has_metadata_string(&f2,g,"k_str");
+        int r_hv=mlx_io_gguf_has_metadata_vector_string(&f3,g,"k_vstr");
+        int r_hwrong=mlx_io_gguf_has_metadata_string(&f4,g,"k_u32");
+        int r_hmiss=mlx_io_gguf_has_metadata_array(&f5,g,"no_such");
+
+        mlx_array a_u32=mlx_array_new(),a_f64=mlx_array_new(),a_arr=mlx_array_new(),a_dup=mlx_array_new();
+        mlx_string s_val=mlx_string_new();
+        mlx_vector_string vs_val=mlx_vector_string_new();
+        OK(mlx_io_gguf_get_metadata_array(&a_u32,g,"k_u32"));
+        OK(mlx_io_gguf_get_metadata_array(&a_f64,g,"k_f64"));
+        OK(mlx_io_gguf_get_metadata_array(&a_arr,g,"k_i32arr"));
+        OK(mlx_io_gguf_get_metadata_array(&a_dup,g,"k_dup"));
+        OK(mlx_io_gguf_get_metadata_string(&s_val,g,"k_str"));
+        OK(mlx_io_gguf_get_metadata_vector_string(&vs_val,g,"k_vstr"));
+        int r_gwrong=mlx_io_gguf_get_metadata_string(&s_val,g,"k_u32");
+        int r_gmiss=mlx_io_gguf_get_metadata_array(&a_u32,g,"no_such");
+
+        int32_t out[64]; int n=0;
+        out[n++]=r_ha; out[n++]=f1?1:0;
+        out[n++]=r_hs; out[n++]=f2?1:0;
+        out[n++]=r_hv; out[n++]=f3?1:0;
+        out[n++]=r_hwrong; out[n++]=f4?1:0;
+        out[n++]=r_hmiss; out[n++]=f5?1:0;
+        out[n++]=r_gwrong; out[n++]=r_gmiss;
+        out[n++]=(int32_t)mlx_array_data_uint32(a_u32)[0];
+        out[n++]=(int32_t)mlx_array_dtype(a_f64);
+        { float fv=mlx_array_data_float32(a_f64)[0]; int32_t fb; memcpy(&fb,&fv,4); out[n++]=fb; }
+        out[n++]=mlx_array_data_int32(a_arr)[0];
+        out[n++]=mlx_array_data_int32(a_arr)[1];
+        out[n++]=mlx_array_data_int32(a_arr)[2];
+        out[n++]=(int32_t)mlx_array_data_uint32(a_dup)[0];
+        n=put_text(out,n,mlx_string_data(s_val));
+        const char *v0=NULL,*v1=NULL;
+        OK(mlx_vector_string_get(&v0,vs_val,0));
+        OK(mlx_vector_string_get(&v1,vs_val,1));
+        n=put_text(out,n,v0);
+        n=put_text(out,n,v1);
+        emit_ints(r->id,out,n);
+        OK(mlx_vector_string_free(vs_val));
+        OK(mlx_string_free(s_val));
+        release(a_dup); release(a_arr); release(a_f64); release(a_u32);
+        OK(mlx_io_gguf_free(g));
+        return;
+    }
+
+    if(r->param==6) {
+        static const uint16_t bf[16]={
+            0x0000,0x8000,0x3f80,0xbf80,0x3e99,0xbe99,0x4049,0xc125,
+            0x3880,0x3780,0x3680,0x3301,0x477f,0x4780,0xc780,0x3f81
+        };
+        gguf_put_u64(buf,&pos,1);
+        gguf_put_u64(buf,&pos,0);
+        gguf_put_str(buf,&pos,"t_bf16");
+        gguf_put_u32(buf,&pos,1); gguf_put_u64(buf,&pos,16);
+        gguf_put_u32(buf,&pos,30); gguf_put_u64(buf,&pos,0);
+        gguf_pad32(buf,&pos);
+        for(int i=0;i<16;i++) { buf[pos++]=(unsigned char)(bf[i]&0xff); buf[pos++]=(unsigned char)(bf[i]>>8); }
+        char path[256];
+        temp_path(path,sizeof path,".gguf");
+        write_file(path,buf,pos);
+        mlx_io_gguf g=mlx_io_gguf_new();
+        OK(mlx_load_gguf(&g,path,load_s));
+        OK(remove(path));
+        mlx_array t=mlx_array_new();
+        OK(mlx_io_gguf_get_array(&t,g,"t_bf16"));
+        emit(r->id,t);
+        release(t);
+        OK(mlx_io_gguf_free(g));
+        return;
+    }
+
+    if(r->param>=7 && r->param<=9) {
+        const uint32_t tid=(r->param==7)?10u:((r->param==8)?12u:14u);
+        gguf_put_u64(buf,&pos,1);
+        gguf_put_u64(buf,&pos,0);
+        gguf_put_str(buf,&pos,"t_kquant");
+        gguf_put_u32(buf,&pos,2); gguf_put_u64(buf,&pos,256); gguf_put_u64(buf,&pos,2);
+        gguf_put_u32(buf,&pos,tid); gguf_put_u64(buf,&pos,0);
+        gguf_pad32(buf,&pos);
+        const uint16_t ds[2]={0x34CD,0x3666};
+        const uint16_t dmins[2]={0x319A,0x32CD};
+        for(int blk=0;blk<2;blk++) {
+            uint16_t d=ds[blk],dm=dmins[blk];
+            if(tid==10u) {
+                for(int i=0;i<16;i++) buf[pos++]=(unsigned char)((((i*3+blk*5+1)&0x0f))|((((i*7+blk*3+2)&0x0f)<<4)));
+                for(int i=0;i<64;i++) buf[pos++]=(unsigned char)((i*37+blk*53+11)&0xff);
+                buf[pos++]=(unsigned char)(d&0xff); buf[pos++]=(unsigned char)(d>>8);
+                buf[pos++]=(unsigned char)(dm&0xff); buf[pos++]=(unsigned char)(dm>>8);
+            } else if(tid==12u) {
+                buf[pos++]=(unsigned char)(d&0xff); buf[pos++]=(unsigned char)(d>>8);
+                buf[pos++]=(unsigned char)(dm&0xff); buf[pos++]=(unsigned char)(dm>>8);
+                for(int i=0;i<12;i++) buf[pos++]=(unsigned char)((i*29+blk*41+17)&0xff);
+                for(int i=0;i<128;i++) buf[pos++]=(unsigned char)((i*19+blk*31+7)&0xff);
+            } else {
+                for(int i=0;i<128;i++) buf[pos++]=(unsigned char)((i*23+blk*37+5)&0xff);
+                for(int i=0;i<64;i++) buf[pos++]=(unsigned char)((i*43+blk*17+3)&0xff);
+                for(int i=0;i<16;i++) {
+                    int8_t sc=(int8_t)(((i*9+blk*5)%25)-12);
+                    buf[pos++]=(unsigned char)sc;
+                }
+                buf[pos++]=(unsigned char)(d&0xff); buf[pos++]=(unsigned char)(d>>8);
+            }
+        }
+        char path[256];
+        temp_path(path,sizeof path,".gguf");
+        write_file(path,buf,pos);
+        mlx_io_gguf g=mlx_io_gguf_new();
+        OK(mlx_load_gguf(&g,path,load_s));
+        OK(remove(path));
+        mlx_array t=mlx_array_new();
+        OK(mlx_io_gguf_get_array(&t,g,"t_kquant"));
+        emit(r->id,t);
+        release(t);
+        OK(mlx_io_gguf_free(g));
+        return;
+    }
+
+    const uint32_t bad_tid=(r->param==10)?11u:13u;
+    const size_t bad_len=(r->param==10)?110u:176u;
+    gguf_put_u64(buf,&pos,1);
+    gguf_put_u64(buf,&pos,0);
+    gguf_put_str(buf,&pos,"t_badk");
+    gguf_put_u32(buf,&pos,1); gguf_put_u64(buf,&pos,256);
+    gguf_put_u32(buf,&pos,bad_tid); gguf_put_u64(buf,&pos,0);
+    gguf_pad32(buf,&pos);
+    memset(buf+pos,0x11,bad_len);
+    pos+=bad_len;
+    char path[256];
+    temp_path(path,sizeof path,".gguf");
+    write_file(path,buf,pos);
+    mlx_io_gguf g=mlx_io_gguf_new();
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    REFUSAL(mlx_load_gguf(&g,path,load_s));
+    mlx_set_error_handler(report_error,NULL,NULL);
+    OK(remove(path));
+    OK(mlx_io_gguf_free(g));
+}

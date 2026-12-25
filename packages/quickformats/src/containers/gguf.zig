@@ -18,8 +18,18 @@ pub const GGUF_VERSION_MIN: u32 = 2;
 pub const GGUF_VERSION_MAX: u32 = 3;
 pub const GGUF_DEFAULT_ALIGNMENT: u32 = 32;
 pub const MAX_GGUF_DIMS: usize = 4;
+pub const MAX_GGUF_BUFFER_DIMS: usize = 8;
 pub const MAX_ARRAY_DEPTH: u8 = 8;
 pub const HEADER_BYTES: usize = 24;
+
+pub const ParseOptions = struct {
+    duplicate_keys: enum { error_on_dup, last_wins } = .error_on_dup,
+    allow_scalar_tensors: bool = false,
+    max_dims: u32 = MAX_GGUF_DIMS,
+    max_array_depth: u8 = MAX_ARRAY_DEPTH,
+    strict_bool: bool = true,
+    reject_nul_in_names: bool = false,
+};
 
 pub const GgufError = error{
     InvalidHeader,
@@ -79,6 +89,9 @@ pub const GgmlType = enum(u32) {
     q6_k = 14,
     q8_k = 15,
     iq4_xs = 23,
+    i8 = 24,
+    i16 = 25,
+    i32 = 26,
     bf16 = 30,
 
     /// Number of elements per quantization block along `dims[0]`.
@@ -86,6 +99,7 @@ pub const GgmlType = enum(u32) {
     pub fn blockSize(self: GgmlType) usize {
         if (self.toQuantFormat()) |fmt| return fmt.blockSize();
         return switch (self) {
+            .i8, .i16, .i32 => 1,
             .q4_1, .q5_0, .q5_1, .q8_1 => 32,
             .q8_k => 256,
             else => unreachable,
@@ -97,6 +111,9 @@ pub const GgmlType = enum(u32) {
     pub fn blockBytes(self: GgmlType) usize {
         if (self.toQuantFormat()) |fmt| return fmt.blockBytes();
         return switch (self) {
+            .i8 => 1,
+            .i16 => 2,
+            .i32 => 4,
             .q4_1 => 20,
             .q5_0 => 22,
             .q5_1 => 24,
@@ -120,7 +137,7 @@ pub const GgmlType = enum(u32) {
             .q5_k => .gguf_q5_k,
             .q6_k => .gguf_q6_k,
             .iq4_xs => .gguf_iq4_xs,
-            .q4_1, .q5_0, .q5_1, .q8_1, .q8_k => null,
+            .q4_1, .q5_0, .q5_1, .q8_1, .q8_k, .i8, .i16, .i32 => null,
         };
     }
 
@@ -143,9 +160,8 @@ pub const GgmlType = enum(u32) {
     }
 };
 
-/// Compute exact serialized byte length for a GGML tensor (`dims[0]` is the innermost block dimension).
-pub fn tensorByteLen(ggml_type: GgmlType, dims: []const u64) GgufError!usize {
-    if (dims.len == 0 or dims.len > MAX_GGUF_DIMS) return error.InvalidTensorDims;
+fn tensorByteLenMax(ggml_type: GgmlType, dims: []const u64, max_dims: usize) GgufError!usize {
+    if (dims.len == 0 or dims.len > max_dims) return error.InvalidTensorDims;
     const bs: u64 = @intCast(ggml_type.blockSize());
     const bb: u64 = @intCast(ggml_type.blockBytes());
     if (dims[0] % bs != 0) return error.InvalidTensorShape;
@@ -158,11 +174,35 @@ pub fn tensorByteLen(ggml_type: GgmlType, dims: []const u64) GgufError!usize {
     return std.math.cast(usize, bytes_u64) orelse return error.Overflow;
 }
 
+/// Compute exact serialized byte length for a GGML tensor (`dims[0]` is the innermost block dimension).
+pub fn tensorByteLen(ggml_type: GgmlType, dims: []const u64) GgufError!usize {
+    return tensorByteLenMax(ggml_type, dims, MAX_GGUF_DIMS);
+}
+
+pub const StringArrayIterator = struct {
+    reader: BinaryReader,
+    remaining_count: u64,
+
+    pub fn next(self: *StringArrayIterator) GgufError!?[]const u8 {
+        if (self.remaining_count == 0) return null;
+        self.remaining_count -= 1;
+        return try self.reader.readString();
+    }
+};
+
 pub const ArrayInfo = struct {
     elem_type: GgufType,
     len: u64,
     /// Raw encoded array element bytes inside the backing GGUF buffer.
     raw_bytes: []const u8,
+
+    pub fn stringIterator(self: ArrayInfo) GgufError!StringArrayIterator {
+        if (self.elem_type != .string) return error.InvalidMetadataType;
+        return .{
+            .reader = .{ .buf = self.raw_bytes },
+            .remaining_count = self.len,
+        };
+    }
 };
 
 pub const MetadataValue = union(enum) {
@@ -184,7 +224,7 @@ pub const MetadataValue = union(enum) {
 pub const TensorInfo = struct {
     name: []const u8,
     n_dims: u32,
-    dims: [MAX_GGUF_DIMS]u64 = .{ 0, 0, 0, 0 },
+    dims: [MAX_GGUF_BUFFER_DIMS]u64 = @splat(0),
     ggml_type: GgmlType,
     /// Byte offset relative to `GgufFile.data_offset`.
     offset: u64,
@@ -255,10 +295,10 @@ const BinaryReader = struct {
         return @bitCast(try self.readInt(u64));
     }
 
-    fn readBool(self: *BinaryReader) GgufError!bool {
+    fn readBool(self: *BinaryReader, strict_bool: bool) GgufError!bool {
         const raw = try self.readInt(u8);
-        if (raw > 1) return error.InvalidMetadata;
-        return raw == 1;
+        if (strict_bool and raw > 1) return error.InvalidMetadata;
+        return raw != 0;
     }
 
     fn readString(self: *BinaryReader) GgufError![]const u8 {
@@ -268,11 +308,11 @@ const BinaryReader = struct {
     }
 };
 
-fn skipValue(reader: *BinaryReader, val_type: GgufType, depth: u8) GgufError!void {
-    if (depth > MAX_ARRAY_DEPTH) return error.MaxNestingDepthExceeded;
+fn skipValue(reader: *BinaryReader, val_type: GgufType, depth: u8, opts: ParseOptions) GgufError!void {
+    if (depth > opts.max_array_depth) return error.MaxNestingDepthExceeded;
     switch (val_type) {
         .uint8, .int8 => _ = try reader.readBytes(1),
-        .bool_ => _ = try reader.readBool(),
+        .bool_ => _ = try reader.readBool(opts.strict_bool),
         .uint16, .int16 => _ = try reader.readBytes(2),
         .uint32, .int32, .float32 => _ = try reader.readBytes(4),
         .uint64, .int64, .float64 => _ = try reader.readBytes(8),
@@ -281,18 +321,19 @@ fn skipValue(reader: *BinaryReader, val_type: GgufType, depth: u8) GgufError!voi
             const elem_raw = try reader.readInt(u32);
             const elem_type = std.enums.fromInt(GgufType, elem_raw) orelse return error.InvalidMetadataType;
             const arr_len = try reader.readInt(u64);
-            try skipArrayElements(reader, elem_type, arr_len, depth + 1);
+            try skipArrayElements(reader, elem_type, arr_len, depth + 1, opts);
         },
     }
 }
 
-fn skipArrayElements(reader: *BinaryReader, elem_type: GgufType, arr_len: u64, depth: u8) GgufError!void {
-    if (depth > MAX_ARRAY_DEPTH) return error.MaxNestingDepthExceeded;
+fn skipArrayElements(reader: *BinaryReader, elem_type: GgufType, arr_len: u64, depth: u8, opts: ParseOptions) GgufError!void {
+    if (depth > opts.max_array_depth) return error.MaxNestingDepthExceeded;
+    if (elem_type == .array and opts.max_array_depth <= 1) return error.MaxNestingDepthExceeded;
     if (fixedScalarSize(elem_type)) |elem_sz| {
         const count = std.math.cast(usize, arr_len) orelse return error.TruncatedFile;
         const total = std.math.mul(usize, count, elem_sz) catch return error.TruncatedFile;
         const raw = try reader.readBytes(total);
-        if (elem_type == .bool_) {
+        if (elem_type == .bool_ and opts.strict_bool) {
             for (raw) |b| {
                 if (b > 1) return error.InvalidMetadata;
             }
@@ -304,11 +345,11 @@ fn skipArrayElements(reader: *BinaryReader, elem_type: GgufType, arr_len: u64, d
     if (arr_len > reader.remaining() / min_elem_bytes) return error.TruncatedFile;
     const count: usize = @intCast(arr_len);
     for (0..count) |_| {
-        try skipValue(reader, elem_type, depth);
+        try skipValue(reader, elem_type, depth, opts);
     }
 }
 
-fn parseValue(reader: *BinaryReader, val_type: GgufType) GgufError!MetadataValue {
+fn parseValue(reader: *BinaryReader, val_type: GgufType, opts: ParseOptions) GgufError!MetadataValue {
     return switch (val_type) {
         .uint8 => .{ .uint8 = try reader.readInt(u8) },
         .int8 => .{ .int8 = try reader.readInt(i8) },
@@ -317,7 +358,7 @@ fn parseValue(reader: *BinaryReader, val_type: GgufType) GgufError!MetadataValue
         .uint32 => .{ .uint32 = try reader.readInt(u32) },
         .int32 => .{ .int32 = try reader.readInt(i32) },
         .float32 => .{ .float32 = try reader.readF32() },
-        .bool_ => .{ .bool_ = try reader.readBool() },
+        .bool_ => .{ .bool_ = try reader.readBool(opts.strict_bool) },
         .string => .{ .string = try reader.readString() },
         .uint64 => .{ .uint64 = try reader.readInt(u64) },
         .int64 => .{ .int64 = try reader.readInt(i64) },
@@ -327,7 +368,7 @@ fn parseValue(reader: *BinaryReader, val_type: GgufType) GgufError!MetadataValue
             const elem_type = std.enums.fromInt(GgufType, elem_raw) orelse return error.InvalidMetadataType;
             const arr_len = try reader.readInt(u64);
             const start = reader.pos;
-            try skipArrayElements(reader, elem_type, arr_len, 1);
+            try skipArrayElements(reader, elem_type, arr_len, 1, opts);
             return .{ .array = .{
                 .elem_type = elem_type,
                 .len = arr_len,
@@ -350,6 +391,11 @@ pub const GgufFile = struct {
 
     /// Parse a GGUF v2 or v3 binary image from an in-memory or `mmap`ped byte slice.
     pub fn parseBuffer(allocator: Allocator, buf: []const u8) GgufError!GgufFile {
+        return parseBufferWithOptions(allocator, buf, .{});
+    }
+
+    /// Parse a GGUF v2 or v3 binary image with explicit compatibility options.
+    pub fn parseBufferWithOptions(allocator: Allocator, buf: []const u8, opts: ParseOptions) GgufError!GgufFile {
         if (buf.len < HEADER_BYTES) return error.InvalidHeader;
 
         var reader: BinaryReader = .{ .buf = buf };
@@ -379,17 +425,14 @@ pub const GgufFile = struct {
             const kv_cap = std.math.cast(u32, kv_count) orelse return error.Overflow;
             self.metadata.ensureTotalCapacity(allocator, kv_cap) catch return error.OutOfMemory;
         }
-        if (tensor_count > 0) {
-            const tensor_cap = std.math.cast(u32, tensor_count) orelse return error.Overflow;
-            self.tensors.ensureTotalCapacity(allocator, tensor_cap) catch return error.OutOfMemory;
-        }
 
         // 1. Parse metadata KV table.
         for (0..kv_count) |_| {
             const key = try reader.readString();
+            if (opts.reject_nul_in_names and std.mem.indexOfScalar(u8, key, 0) != null) return error.InvalidHeader;
             const val_type_raw = try reader.readInt(u32);
             const val_type = std.enums.fromInt(GgufType, val_type_raw) orelse return error.InvalidMetadataType;
-            const val = try parseValue(&reader, val_type);
+            const val = try parseValue(&reader, val_type, opts);
 
             if (std.mem.eql(u8, key, "general.alignment")) {
                 switch (val) {
@@ -401,17 +444,31 @@ pub const GgufFile = struct {
                 }
             }
 
-            if (self.metadata.contains(key)) return error.DuplicateKey;
+            if (self.metadata.contains(key)) {
+                switch (opts.duplicate_keys) {
+                    .error_on_dup => return error.DuplicateKey,
+                    .last_wins => {},
+                }
+            }
             self.metadata.put(allocator, key, val) catch return error.OutOfMemory;
         }
 
+        // Re-check tensor_count against remaining bytes after metadata before reserving tensor map.
+        if (tensor_count > reader.remaining() / 24) return error.TruncatedFile;
+        if (tensor_count > 0) {
+            const tensor_cap = std.math.cast(u32, tensor_count) orelse return error.Overflow;
+            self.tensors.ensureTotalCapacity(allocator, tensor_cap) catch return error.OutOfMemory;
+        }
+
         // 2. Parse tensor info table.
+        const dim_limit: usize = @min(@as(usize, opts.max_dims), MAX_GGUF_BUFFER_DIMS);
         for (0..tensor_count) |_| {
             const name = try reader.readString();
+            if (opts.reject_nul_in_names and std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidHeader;
             const n_dims = try reader.readInt(u32);
-            if (n_dims == 0 or n_dims > MAX_GGUF_DIMS) return error.InvalidTensorDims;
+            if (n_dims > dim_limit or (n_dims == 0 and !opts.allow_scalar_tensors)) return error.InvalidTensorDims;
 
-            var dims: [MAX_GGUF_DIMS]u64 = .{ 0, 0, 0, 0 };
+            var dims: [MAX_GGUF_BUFFER_DIMS]u64 = @splat(0);
             for (0..n_dims) |d_idx| {
                 dims[d_idx] = try reader.readInt(u64);
             }
@@ -419,7 +476,11 @@ pub const GgufFile = struct {
             const ggml_raw = try reader.readInt(u32);
             const ggml_type = std.enums.fromInt(GgmlType, ggml_raw) orelse return error.InvalidTensorType;
             const offset = try reader.readInt(u64);
-            const byte_len = try tensorByteLen(ggml_type, dims[0..n_dims]);
+            if (n_dims == 0 and ggml_type.blockSize() != 1) return error.InvalidTensorDims;
+            const byte_len: usize = if (n_dims == 0)
+                ggml_type.blockBytes()
+            else
+                try tensorByteLenMax(ggml_type, dims[0..n_dims], dim_limit);
 
             if (self.tensors.contains(name)) return error.DuplicateTensor;
 
@@ -737,7 +798,7 @@ pub const GgufWriter = struct {
         const owned_name = self.allocator.dupe(u8, spec.name) catch return error.OutOfMemory;
         errdefer self.allocator.free(owned_name);
 
-        var dims_copy: [MAX_GGUF_DIMS]u64 = .{ 0, 0, 0, 0 };
+        var dims_copy: [MAX_GGUF_DIMS]u64 = @splat(0);
         for (spec.dims, 0..) |d_val, idx| {
             dims_copy[idx] = d_val;
         }
@@ -839,3 +900,93 @@ pub const GgufWriter = struct {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
     }
 };
+
+test "error-path: GgufFile.parseBufferWithOptions" {
+    const qsgate = @import("qsgate");
+    var raw: std.ArrayListUnmanaged(u8) = .empty;
+    defer raw.deinit(std.testing.allocator);
+    const putU32 = struct {
+        fn run(b: *std.ArrayListUnmanaged(u8), a: Allocator, v: u32) !void {
+            var tmp: [4]u8 = undefined;
+            std.mem.writeInt(u32, &tmp, v, .little);
+            try b.appendSlice(a, &tmp);
+        }
+    }.run;
+    const putU64 = struct {
+        fn run(b: *std.ArrayListUnmanaged(u8), a: Allocator, v: u64) !void {
+            var tmp: [8]u8 = undefined;
+            std.mem.writeInt(u64, &tmp, v, .little);
+            try b.appendSlice(a, &tmp);
+        }
+    }.run;
+    try raw.appendSlice(std.testing.allocator, "GGUF");
+    try putU32(&raw, std.testing.allocator, 3);
+    try putU64(&raw, std.testing.allocator, 1); // 1 0-d scalar F32 tensor
+    try putU64(&raw, std.testing.allocator, 3); // 2 duplicate u32 + 1 string array
+    inline for (.{ @as(u32, 1), @as(u32, 2) }) |v| {
+        try putU64(&raw, std.testing.allocator, 1);
+        try raw.append(std.testing.allocator, 'k');
+        try putU32(&raw, std.testing.allocator, @intFromEnum(GgufType.uint32));
+        try putU32(&raw, std.testing.allocator, v);
+    }
+    try putU64(&raw, std.testing.allocator, 2);
+    try raw.appendSlice(std.testing.allocator, "vs");
+    try putU32(&raw, std.testing.allocator, @intFromEnum(GgufType.array));
+    try putU32(&raw, std.testing.allocator, @intFromEnum(GgufType.string));
+    try putU64(&raw, std.testing.allocator, 2);
+    try putU64(&raw, std.testing.allocator, 1);
+    try raw.append(std.testing.allocator, 'a');
+    try putU64(&raw, std.testing.allocator, 2);
+    try raw.appendSlice(std.testing.allocator, "bc");
+    try putU64(&raw, std.testing.allocator, 1);
+    try raw.append(std.testing.allocator, 't');
+    try putU32(&raw, std.testing.allocator, 0); // 0-d scalar
+    try putU32(&raw, std.testing.allocator, @intFromEnum(GgmlType.f32));
+    try putU64(&raw, std.testing.allocator, 0);
+    while (raw.items.len % 32 != 0) try raw.append(std.testing.allocator, 0);
+    try putU32(&raw, std.testing.allocator, 0x3f800000);
+
+    const opts: ParseOptions = .{
+        .duplicate_keys = .last_wins,
+        .allow_scalar_tensors = true,
+        .max_array_depth = 1,
+        .strict_bool = false,
+        .reject_nul_in_names = true,
+    };
+    const runs = try qsgate.run(struct {
+        fn runParse(a: Allocator, bytes: []const u8, o: ParseOptions) !void {
+            var gf = try GgufFile.parseBufferWithOptions(a, bytes, o);
+            defer gf.deinit();
+            try std.testing.expectEqual(@as(u32, 2), gf.getMetadataU32("k").?);
+            const arr = gf.getMetadata("vs").?.array;
+            var it = try arr.stringIterator();
+            try std.testing.expectEqualStrings("a", (try it.next()).?);
+            try std.testing.expectEqualStrings("bc", (try it.next()).?);
+            try std.testing.expect((try it.next()) == null);
+            try std.testing.expectEqual(@as(u32, 0), gf.getTensor("t").?.n_dims);
+        }
+    }.runParse, .{ raw.items, opts });
+    try std.testing.expect(runs >= 2);
+    const bad_arr: ArrayInfo = .{ .elem_type = .uint32, .len = 0, .raw_bytes = &.{} };
+    try std.testing.expectError(error.InvalidMetadataType, bad_arr.stringIterator());
+
+    // 5-D tensor is refused under default 4-D limit and accepted when max_dims = 8.
+    var raw5: std.ArrayListUnmanaged(u8) = .empty;
+    defer raw5.deinit(std.testing.allocator);
+    try raw5.appendSlice(std.testing.allocator, "GGUF");
+    try putU32(&raw5, std.testing.allocator, 3);
+    try putU64(&raw5, std.testing.allocator, 1);
+    try putU64(&raw5, std.testing.allocator, 0);
+    try putU64(&raw5, std.testing.allocator, 2);
+    try raw5.appendSlice(std.testing.allocator, "t5");
+    try putU32(&raw5, std.testing.allocator, 5);
+    for (0..5) |_| try putU64(&raw5, std.testing.allocator, 1);
+    try putU32(&raw5, std.testing.allocator, @intFromEnum(GgmlType.f32));
+    try putU64(&raw5, std.testing.allocator, 0);
+    while (raw5.items.len % 32 != 0) try raw5.append(std.testing.allocator, 0);
+    try putU32(&raw5, std.testing.allocator, 0x3f800000);
+    try std.testing.expectError(error.InvalidTensorDims, GgufFile.parseBuffer(std.testing.allocator, raw5.items));
+    var gf5 = try GgufFile.parseBufferWithOptions(std.testing.allocator, raw5.items, .{ .max_dims = MAX_GGUF_BUFFER_DIMS });
+    defer gf5.deinit();
+    try std.testing.expectEqual(@as(u32, 5), gf5.getTensor("t5").?.n_dims);
+}

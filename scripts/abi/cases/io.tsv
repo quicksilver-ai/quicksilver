@@ -125,3 +125,15 @@ complex64_io.npy_roundtrip	mlx_io_writer_new+mlx_save_writer+mlx_io_writer_free+
 complex64_io.safetensors_roundtrip	mlx_map_string_to_array_new+mlx_map_string_to_string_new+mlx_map_string_to_array_insert+mlx_io_writer_new+mlx_save_safetensors_writer+mlx_io_writer_free+mlx_io_reader_new+mlx_load_safetensors_reader+mlx_io_reader_free+mlx_map_string_to_array_get+mlx_map_string_to_array_free+mlx_map_string_to_string_free	complex64_io_1484	1	-	-	-
 complex64_io.npy_fortran	mlx_io_reader_new+mlx_load_reader+mlx_io_reader_free	complex64_io_1484	2	-	-	-
 complex64_io.npy_big_endian	mlx_io_reader_new+mlx_load_reader+mlx_io_reader_free	complex64_io_1484	3	-	-	-
+load_gguf.q4_0	mlx_io_gguf_new+mlx_load_gguf+mlx_io_gguf_get_array+mlx_dequantize+mlx_io_gguf_free	load_gguf_1484	0	-	-	-
+load_gguf.q4_1	mlx_io_gguf_new+mlx_load_gguf+mlx_io_gguf_get_array+mlx_dequantize+mlx_io_gguf_free	load_gguf_1484	1	-	-	-
+load_gguf.q8_0	mlx_io_gguf_new+mlx_load_gguf+mlx_io_gguf_get_array+mlx_dequantize+mlx_io_gguf_free	load_gguf_1484	2	-	-	-
+load_gguf.direct_tensors	mlx_io_gguf_new+mlx_load_gguf+mlx_io_gguf_get_keys+mlx_io_gguf_get_array+mlx_io_gguf_free	load_gguf_1484	3	-	-	-
+load_gguf.metadata	mlx_io_gguf_new+mlx_load_gguf+mlx_io_gguf_has_metadata_array+mlx_io_gguf_has_metadata_string+mlx_io_gguf_has_metadata_vector_string+mlx_io_gguf_get_metadata_array+mlx_io_gguf_get_metadata_string+mlx_io_gguf_get_metadata_vector_string+mlx_io_gguf_free	load_gguf_1484	4	-	-	-
+load_gguf.set_roundtrip	mlx_io_gguf_new+mlx_io_gguf_set_array+mlx_io_gguf_set_metadata_array+mlx_io_gguf_set_metadata_string+mlx_io_gguf_set_metadata_vector_string+mlx_io_gguf_get_keys+mlx_io_gguf_get_array+mlx_io_gguf_has_metadata_array+mlx_io_gguf_has_metadata_string+mlx_io_gguf_has_metadata_vector_string+mlx_io_gguf_get_metadata_array+mlx_io_gguf_get_metadata_string+mlx_io_gguf_get_metadata_vector_string+mlx_io_gguf_free	load_gguf_1484	5	-	-	-
+load_gguf.bf16	mlx_io_gguf_new+mlx_load_gguf+mlx_io_gguf_get_array+mlx_io_gguf_free	load_gguf_1484	6	-	-	-
+load_gguf.q2_k	mlx_io_gguf_new+mlx_load_gguf+mlx_io_gguf_get_array+mlx_io_gguf_free	load_gguf_1484	7	-	-	-
+load_gguf.q4_k	mlx_io_gguf_new+mlx_load_gguf+mlx_io_gguf_get_array+mlx_io_gguf_free	load_gguf_1484	8	-	-	-
+load_gguf.q6_k	mlx_io_gguf_new+mlx_load_gguf+mlx_io_gguf_get_array+mlx_io_gguf_free	load_gguf_1484	9	-	-	-
+load_gguf.q3_k_refuse	mlx_set_error_handler+mlx_io_gguf_new+mlx_load_gguf+mlx_io_gguf_free	load_gguf_1484	10	-	-	-
+load_gguf.q5_k_refuse	mlx_set_error_handler+mlx_io_gguf_new+mlx_load_gguf+mlx_io_gguf_free	load_gguf_1484	11	-	-	-

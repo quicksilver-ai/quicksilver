@@ -157,6 +157,13 @@ f64.matmul.1d_2d	mlx_matmul	f64_matmul_conv_1484	6	float64	4x3	11,17
 f64.matmul.3d_2d_flatten	mlx_matmul	f64_matmul_conv_1484	7	float64	4x64	11,17
 f64.matmul.trans_a_2d	mlx_transpose+mlx_matmul	f64_matmul_conv_1484	8	float64	3x4	11,17
 f64.matmul.col_slice	mlx_slice+mlx_matmul	f64_matmul_conv_1484	10	float64	4x5	11,17
+f64.matmul.f64_c64	mlx_matmul	f64_matmul_conv_1484	14	float64	2x2	11,17
+f64.matmul.c64_f64	mlx_matmul	f64_matmul_conv_1484	15	float64	2x3	11,17
+f64.addmm.f64_c64	mlx_addmm	f64_matmul_conv_1484	16	float64	2x3	11,17
+f64.addmm.f64_c64_beta_01	mlx_addmm	f64_matmul_conv_1484	18	float64	1x64	11,17
+f64.addmm.f32_inf_c64_gpu	mlx_addmm	f64_matmul_conv_1484	19	float32	1x1	11,17
+f64.addmm.f32_inf_c64_cpu	mlx_addmm	f64_matmul_conv_1484	20	float32	1x1	11,17
+f64.matmul.f64_c64_gpu_refuse	mlx_set_error_handler+mlx_matmul	f64_matmul_conv_1484	17	float64	2x2	11,17
 f64.conv.conv1d	mlx_conv1d	f64_matmul_conv_1484	2	float64	2x5	11,17
 f64.conv.conv1d_grouped	mlx_conv1d	f64_matmul_conv_1484	9	float64	2x12	11,17
 f64.conv.conv1d_grouped_flip	mlx_conv_general	f64_matmul_conv_1484	11	float64	2x8	11,17
