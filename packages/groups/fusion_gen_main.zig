@@ -1512,8 +1512,8 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 18), dev_smoke);
     try std.testing.expectEqual(nax_bf16_graphs.DEVICE_SMOKE_GRAPHS.len + nax_graphs.DEVICE_SMOKE_GRAPHS.len, dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
-    try std.testing.expectEqual(@as(usize, 21), dev_attn);
-    try std.testing.expectEqual(@as(usize, 3), dev_attn_precise);
+    try std.testing.expectEqual(@as(usize, 22), dev_attn);
+    try std.testing.expectEqual(@as(usize, 5), dev_attn_precise);
     try std.testing.expectEqual(ops_graphs.DEVICE_SMOKE_GRAPHS.len, dev_native_precise);
     try std.testing.expectEqual(fusion.mlx_references.TABLE.len, dev_mlx_abi);
     try std.testing.expectEqual(
@@ -1545,8 +1545,8 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 40), aot_smoke);
     try std.testing.expectEqual(nax_bf16_graphs.PHASE1_AOT_MATRIX.len + nax_graphs.PHASE1_AOT_MATRIX.len, aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
-    try std.testing.expectEqual(@as(usize, 21), aot_attn);
-    try std.testing.expectEqual(@as(usize, 3), aot_attn_precise);
+    try std.testing.expectEqual(@as(usize, 22), aot_attn);
+    try std.testing.expectEqual(@as(usize, 5), aot_attn_precise);
     try std.testing.expectEqual(ops_graphs.PHASE1_AOT_MATRIX.len, aot_native_precise);
     try std.testing.expectEqual(fusion.mlx_references.TABLE.len, aot_mlx_abi);
     try std.testing.expectEqual(

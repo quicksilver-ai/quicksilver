@@ -211,7 +211,7 @@ pub const Node = struct { inputs: []const u32, outputs: []const u32 };
 /// The order in which MLX runs the nodes that `outputs` need, as indices: `eval_impl` (`mlx/transforms.cpp`) walks from the
 /// results back in breadth, at most 20 wide, and runs that backwards. So what waits for nothing runs before what follows a
 /// long operation, where the order of the calls would put it after.
-pub fn runOrder(a: std.mem.Allocator, nodes: []const Node, outputs: []const u32, n_values: usize) error{OutOfMemory}![]const u32 {
+pub fn runOrder(a: std.mem.Allocator, nodes: []const Node, outputs: []const u32, n_values: usize) error{OutOfMemory}![]u32 {
     const MAX_WIDTH = 20;
     const NONE = std.math.maxInt(u32);
     const maker = try a.alloc(u32, n_values);
@@ -260,6 +260,28 @@ pub fn runOrder(a: std.mem.Allocator, nodes: []const Node, outputs: []const u32,
     const order = tape.items[1..];
     std.mem.reverse(u32, order);
     return order;
+}
+
+/// Moves each node of `order` whose result is small in front of the first large node after those that it waits for. MLX
+/// orders a compiled function with everything around it, so there a lookup runs beside the large operation before it; alone,
+/// the order above puts it behind, and what needs it waits twice. `may_move` leaves out the nodes that are not to move.
+pub fn smallNodesFirst(order: []u32, nodes: []const Node, large: []const bool, may_move: []const bool) void {
+    for (order, 0..) |n, i| {
+        if (large[n] or !may_move[n]) continue;
+        var to = i;
+        var j = i;
+        while (j > 0) {
+            j -= 1;
+            const before = order[j];
+            const waits = for (nodes[before].outputs) |o| {
+                if (std.mem.indexOfScalar(u32, nodes[n].inputs, o) != null) break true;
+            } else false;
+            if (waits) break;
+            if (large[before]) to = j;
+        }
+        std.mem.copyBackwards(u32, order[to + 1 .. i + 1], order[to..i]);
+        order[to] = n;
+    }
 }
 
 /// `array` reads the result that this one is; its input number `idx`.

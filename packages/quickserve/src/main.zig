@@ -173,7 +173,8 @@ pub fn main(init: std.process.Init) !void {
                 qs.recipes.builtinRecipeBuffers()
             else
                 &.{};
-            var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, ".", &conflict, &load_detail) catch |err| {
+            var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, ".", &conflict, &load_detail, &stderr_writer.interface) catch |err| {
+                stderr_writer.interface.flush() catch {};
                 if (load_detail) |detail| {
                     std.debug.print("qsrv: failed to load serving recipes ({s}): {s}\n", .{ @errorName(err), detail });
                 } else {
@@ -181,6 +182,7 @@ pub fn main(init: std.process.Init) !void {
                 }
                 std.process.exit(1);
             };
+            stderr_writer.interface.flush() catch {};
             defer rset.deinit(gpa);
 
             const forced_recipe = show_args.recipe orelse env_cfg.get(.qsrv_recipe);
@@ -348,7 +350,8 @@ pub fn main(init: std.process.Init) !void {
                 qs.recipes.builtinRecipeBuffers()
             else
                 &.{};
-            var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, ".", &conflict, &load_detail) catch |err| {
+            var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, ".", &conflict, &load_detail, &stderr_writer.interface) catch |err| {
+                stderr_writer.interface.flush() catch {};
                 if (load_detail) |detail| {
                     std.debug.print("qsrv: failed to load serving recipes ({s}): {s}\n", .{ @errorName(err), detail });
                 } else {
@@ -356,6 +359,7 @@ pub fn main(init: std.process.Init) !void {
                 }
                 std.process.exit(1);
             };
+            stderr_writer.interface.flush() catch {};
             defer rset.deinit(gpa);
 
             const forced_recipe = parsed.recipe orelse env_cfg.get(.qsrv_recipe);

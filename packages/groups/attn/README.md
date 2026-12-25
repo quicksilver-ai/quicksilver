@@ -25,17 +25,17 @@ The BF16 dispatchers are in [src/bf16.zig](src/bf16.zig) and the INT8 dispatcher
 | `int8VprepD128` | [src/int8.zig](src/int8.zig) | Per-channel INT8 V-prep quantization (`D=128`). |
 | `flashInt8D128` | [src/int8.zig](src/int8.zig) | General Flash-INT8 attention (`D=128`, `BF16` or `FP16` output). |
 
-[src/graphs.zig](src/graphs.zig) defines the 26 KGDAG graphs (24 attention graphs plus the 2 relocated Qwen4 KV/QSA shims), composed from `.qkh.hpp` cores and hooks under [kernels/](kernels/). Three standalone Metal speed-exception kernels remain in [msl.zig](msl.zig) while tracked in #1590. [src/shared.zig](src/shared.zig) provides exact CPU references that the tests compare against.
+[src/graphs.zig](src/graphs.zig) defines all 29 KGDAG graphs (27 attention graphs plus the 2 relocated Qwen4 KV/QSA shims), composed from `.qkh.hpp` cores and hooks under [kernels/](kernels/). [src/shared.zig](src/shared.zig) provides exact CPU references that the tests compare against.
 
 ## Errors and limits
 
 | Error | What to do |
 | --- | --- |
-| `UnsupportedOperation` | The GPU lacks NAX (where required), or there is no kernel for this head size, tile config, or bit width. The `*_ENTRIES` lists in [src/bf16.zig](src/bf16.zig) and [src/int8.zig](src/int8.zig) list supported variants. |
+| `UnsupportedOperation` | The GPU lacks NAX (where required), or there is no kernel for this head size, tile config, or bit width. The `*_ENTRIES` lists in [src/bf16.zig](src/bf16.zig) and the variant enums in [src/int8.zig](src/int8.zig) list supported variants. |
 | `InvalidShape`, `InvalidDType` | A tensor has an invalid shape, stride, extent, or dtype. The validation helpers and comments above each dispatcher document the exact constraints. |
 
 ## Test and dependents
 
 Run `zig build quickgroup-attn-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the GPU kernels (with NAX kernels exercised on NAX-capable hardware).
 
-It depends on [fusion](../fusion/README.md), [common](../common/README.md), and the Quicksilver runtime (`attn -> fusion -> common`, acyclic). [NOTICE](NOTICE) names the upstream projects that adapted kernels come from.
+It depends on [fusion](../fusion/README.md) and the Quicksilver runtime (`attn -> fusion -> common`, acyclic). [NOTICE](NOTICE) names the upstream projects that adapted kernels come from.

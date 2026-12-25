@@ -527,7 +527,7 @@ build_batch_hsacos() {
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
         -cuid=0000000000000000 \
         -std=c++14 -O2 "${precise_mm_flags[@]}" \
-        -I"$INC_DIR" "$Q8_WRONG_SRC" -o "${target_dir}/q8_wrong.hsaco"
+        -I"$INC_DIR" -I"${ROOT_DIR}/packages/groups/formats/kernels" "$Q8_WRONG_SRC" -o "${target_dir}/q8_wrong.hsaco"
     Q8_WRONG_SHA="$(file_sha256 "${target_dir}/q8_wrong.hsaco")"
 
     # 3. Assemble k_qsa_topk (real + 1-instruction planted wrong copy omitting OKEY negative-float inversion).

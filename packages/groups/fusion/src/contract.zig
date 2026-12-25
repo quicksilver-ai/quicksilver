@@ -124,6 +124,8 @@ pub const MetalAttrProfile = enum {
     full,
     /// Minimal 3 attributes (`QS_METAL_MIN_ATTRS`: tgid3, lane, sgi).
     minimal,
+    /// Minimal 3 attributes with 16-bit lane/sgi (`QS_METAL_MIN_U16_ATTRS`: tgid3, ushort lane, ushort sgi).
+    minimal_u16,
     /// Minimal + hardware flat threadgroup index (`QS_METAL_MIN_TIDX_ATTRS`: tgid3, tflat, lane, sgi).
     minimal_tidx,
     /// 1D global grid position only (`QS_METAL_GRID1_ATTRS`: `uint qs_gid1 [[thread_position_in_grid]]`).

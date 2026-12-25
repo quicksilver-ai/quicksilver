@@ -687,6 +687,10 @@ fn parseAndValidateMeta(
                 diag.set("tokenizer.json 'added_tokens' entry has invalid 'id' or 'content'");
                 return error.LoadFailed;
             }
+            if (content_v.string.len == 0) {
+                diag.set("tokenizer.json 'added_tokens' entry has empty 'content'");
+                return error.LoadFailed;
+            }
             inline for (.{ "single_word", "lstrip", "rstrip" }) |flag| {
                 if (item.object.get(flag)) |fv| {
                     if (fv == .bool and fv.bool) {

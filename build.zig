@@ -178,7 +178,6 @@ const CoreModules = struct {
     quickgroup_common_smoke_msl: *std.Build.Module,
     metal_verify_record: *std.Build.Module,
     quickgroup_formats_msl: *std.Build.Module,
-    quickgroup_attn_msl: *std.Build.Module,
     quickgroup_fusion_msl: *std.Build.Module,
     quickgroup_fusion_standalone_msl: *std.Build.Module,
     quickgroup_elem: *std.Build.Module,
@@ -237,7 +236,6 @@ const CoreModules = struct {
             self.quickgroup_common_smoke_msl,
             self.metal_verify_record,
             self.quickgroup_formats_msl,
-            self.quickgroup_attn_msl,
             self.quickgroup_fusion_msl,
             self.quickgroup_fusion_standalone_msl,
             self.quickgroup_elem,
@@ -372,12 +370,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const metal_verify_record_mod = kg_common_dep.module("metal_verify_record");
     const kg_formats_msl_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/formats/msl.zig"),
-        .target = opts.target,
-        .optimize = opts.optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
-    });
-    const kg_attn_msl_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/attn/msl.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
         .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
@@ -523,7 +515,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = kg_common_smoke_msl_mod },
             .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl_mod },
-            .{ .name = "quickgroup_attn_msl", .module = kg_attn_msl_mod },
             .{ .name = "quickgroup_fusion_msl", .module = kg_fusion_msl_mod },
             .{ .name = "quickgroup_fusion_standalone_msl", .module = kg_fusion_standalone_msl_mod },
         },
@@ -599,12 +590,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         kg_nax_host.addAnonymousImport("backends.tsv", .{
             .root_source_file = gen_units_dir.path(b, "backends/nax.tsv"),
         });
-        const kg_attn_msl_host = b.createModule(.{
-            .root_source_file = b.path("packages/groups/attn/msl.zig"),
-            .target = host,
-            .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
-        });
         const kg_fusion_msl_host = b.createModule(.{
             .root_source_file = fusion_msl_root_lp,
             .target = host,
@@ -643,7 +628,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_nax", .module = kg_nax_host },
                 .{ .name = "quickgroup_common_smoke_msl", .module = kg_smoke_host },
                 .{ .name = "quickgroup_formats_msl", .module = kg_formats_host },
-                .{ .name = "quickgroup_attn_msl", .module = kg_attn_msl_host },
                 .{ .name = "quickgroup_fusion_msl", .module = kg_fusion_msl_host },
                 .{ .name = "quickgroup_fusion_standalone_msl", .module = kg_fusion_standalone_msl_host },
             },
@@ -667,7 +651,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             kg_llm_host,
             kg_ops_host,
             kg_nax_host,
-            kg_attn_msl_host,
             kg_fusion_msl_host,
             kg_fusion_standalone_msl_host,
             generated_metal_units_host,
@@ -898,7 +881,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_common_smoke_msl = kg_common_smoke_msl_mod,
         .metal_verify_record = metal_verify_record_mod,
         .quickgroup_formats_msl = kg_formats_msl_mod,
-        .quickgroup_attn_msl = kg_attn_msl_mod,
         .quickgroup_fusion_msl = kg_fusion_msl_mod,
         .quickgroup_fusion_standalone_msl = kg_fusion_standalone_msl_mod,
         .quickgroup_elem = kg_elem_mod,
@@ -4242,7 +4224,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
-            .{ .name = "quickgroup_attn_msl", .module = core.quickgroup_attn_msl },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },

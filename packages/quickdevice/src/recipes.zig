@@ -597,15 +597,27 @@ pub fn loadRecipesLayered(
             };
             defer d.close();
 
-            var it = try fsopen.iterate(allocator, d.fd);
+            var it = fsopen.iterate(allocator, d.fd) catch |err| {
+                if (failed_path_out) |slot| slot.* = allocator.dupe(u8, dw.path) catch null;
+                return err;
+            };
             defer it.deinit();
-            while (try it.next()) |ent| {
+            while (it.next() catch |err| {
+                if (failed_path_out) |slot| slot.* = allocator.dupe(u8, dw.path) catch null;
+                return err;
+            }) |ent| {
                 if (ent.name.len == 0 or ent.name[0] == '.') continue;
                 const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dw.path, ent.name });
                 var full_owned = true;
                 defer if (full_owned) allocator.free(full);
 
-                const est = fsopen.statNoFollow(allocator, fsopen.CWD, full) catch continue;
+                const est = fsopen.statNoFollow(allocator, fsopen.CWD, full) catch |err| switch (err) {
+                    fsopen.Error.NotFound => continue,
+                    else => {
+                        if (failed_path_out) |slot| slot.* = allocator.dupe(u8, full) catch null;
+                        return err;
+                    },
+                };
                 if (dw.is_backend) {
                     if (est.kind == .file and isYamlFileName(ent.name)) {
                         try file_paths.append(allocator, full);

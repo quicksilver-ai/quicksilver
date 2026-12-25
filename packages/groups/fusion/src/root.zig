@@ -1448,6 +1448,18 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
         try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_MIN_ATTRS") != null);
         try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_ATTRS") == null);
     }
+
+    // Verify `MetalAttrProfile.minimal_u16` emits `QS_METAL_MIN_U16_ATTRS` / `QS_METAL_MIN_U16_PASS_ATTRS`.
+    {
+        var u16_root = graphs.graph_x1_fwht256_quant_i8.single;
+        u16_root.map.metal_attrs = .minimal_u16;
+        const u16_abi = comptime params.deriveRootAbiLayout(graphs.graph_x1_fwht256_quant_i8.single, .metal);
+        const u16_body = try codegen.emitDeviceKernelBody(std.testing.allocator, u16_root, u16_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(u16_body);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_U16_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_U16_PASS_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_ATTRS") == null);
+    }
 }
 
 test "MapCore smem_bytes and smem_decls enforce alignment, uniqueness, naming, mutual exclusion, and 32KiB cap" {
@@ -1751,6 +1763,18 @@ test "fusion Class-B extensions X8, X9, X11-X16: fail-closed contract refusals" 
         defer std.testing.allocator.free(min_body);
         try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_MIN_ATTRS") != null);
         try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_ATTRS") == null);
+    }
+
+    // Verify `MetalAttrProfile.minimal_u16` emits `QS_METAL_MIN_U16_ATTRS` / `QS_METAL_MIN_U16_PASS_ATTRS`.
+    {
+        var u16_root = graphs.graph_x1_fwht256_quant_i8.single;
+        u16_root.map.metal_attrs = .minimal_u16;
+        const u16_abi = comptime params.deriveRootAbiLayout(graphs.graph_x1_fwht256_quant_i8.single, .metal);
+        const u16_body = try codegen.emitDeviceKernelBody(std.testing.allocator, u16_root, u16_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(u16_body);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_U16_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_U16_PASS_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_ATTRS") == null);
     }
 }
 

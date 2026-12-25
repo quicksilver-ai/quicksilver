@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Composable Apple Metal 4.0 NAX BF16 Dense SDPA KGDAG core and hooks (`DK in {128, 192}`, `DV = 128`).
-// (`dk192_dv128_wn2` and `dk256_dv256_wn2` remain standalone in `attn_dense_nax_bf16.metal`, tracked in #1590.)
+// Composable Apple Metal 4.0 NAX BF16 Dense SDPA KGDAG core and hooks
+// (`DK/DV in {(128,128) wn=1|2, (192,128) wn=1|2, (256,256) wn=2}`).
 // Adapted from Apple MLX steel_attention_nax.h (Copyright (c) 2024-2025 Apple Inc., MIT)
 // and oMLX (https://github.com/jundot/omlx, Apache-2.0). See packages/groups/attn/NOTICE.
 // Static threadgroup SRAM: 0 B at WN=1, 8,192 B at WN=2 (within 16 KiB #488 budget).
@@ -98,6 +98,8 @@ struct NAME { \
 QS_DEFINE_ATTN_DENSE_BF16_LOADER(AttnDenseNaxBf16Dk128Dv128Wn1Loader, 128, 128, 4, 1)
 QS_DEFINE_ATTN_DENSE_BF16_LOADER(AttnDenseNaxBf16Dk128Dv128Wn2Loader, 128, 128, 2, 2)
 QS_DEFINE_ATTN_DENSE_BF16_LOADER(AttnDenseNaxBf16Dk192Dv128Wn1Loader, 192, 128, 4, 1)
+QS_DEFINE_ATTN_DENSE_BF16_LOADER(AttnDenseNaxBf16Dk192Dv128Wn2Loader, 192, 128, 2, 2)
+QS_DEFINE_ATTN_DENSE_BF16_LOADER(AttnDenseNaxBf16Dk256Dv256Wn2Loader, 256, 256, 2, 2)
 #undef QS_DEFINE_ATTN_DENSE_BF16_LOADER
 #undef QS_ATTN_DENSE_BF16_METAL_METHODS
 
@@ -129,14 +131,16 @@ namespace qs_cores {
 /// (`QsChain<AttnNaxTilePrologue, Loader, CausalWindowScoreHook>`) and `Binding::store_t`.
 /// Grid: `(NQ, H, B)`, TG: `(128, 1, 1)`.
 struct AttnDenseNaxBf16Core {
-    template <typename Binding, typename Bindings, typename Params>
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Binding, typename Bindings, typename Params, typename LaneT>
     static QS_DEVICE QS_FORCEINLINE void run_impl(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
-        QS_SHARED_PTR(qs_u8) smem_raw
-        QS_METAL_MIN_ATTRS
+        QS_SHARED_PTR(qs_u8) smem_raw,
+        uint3 qs_tgid3,
+        LaneT qs_lane,
+        LaneT qs_sgi
     ) {
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
 
         typedef typename Binding::in_t::prologue_t TileOps;
@@ -176,29 +180,61 @@ struct AttnDenseNaxBf16Core {
         const bool align_Q = (p.qs__op_flags & 16u) != 0u;
         const bool align_K = (p.qs__op_flags & 32u) != 0u;
 
-        const int64_t q_str0 = TileOps::unpack_i64(p.qs__op_q_str0_lo, p.qs__op_q_str0_hi);
-        const int64_t q_str1 = TileOps::unpack_i64(p.qs__op_q_str1_lo, p.qs__op_q_str1_hi);
-        const int64_t q_str2 = TileOps::unpack_i64(p.qs__op_q_str2_lo, p.qs__op_q_str2_hi);
-        const int64_t k_str0 = TileOps::unpack_i64(p.qs__op_k_str0_lo, p.qs__op_k_str0_hi);
-        const int64_t k_str1 = TileOps::unpack_i64(p.qs__op_k_str1_lo, p.qs__op_k_str1_hi);
-        const int64_t k_str2 = TileOps::unpack_i64(p.qs__op_k_str2_lo, p.qs__op_k_str2_hi);
-        const int64_t v_str0 = TileOps::unpack_i64(p.qs__op_v_str0_lo, p.qs__op_v_str0_hi);
-        const int64_t v_str1 = TileOps::unpack_i64(p.qs__op_v_str1_lo, p.qs__op_v_str1_hi);
-        const int64_t v_str2 = TileOps::unpack_i64(p.qs__op_v_str2_lo, p.qs__op_v_str2_hi);
-        const int64_t o_str0 = TileOps::unpack_i64(p.qs__op_o_str0_lo, p.qs__op_o_str0_hi);
-        const int64_t o_str1 = TileOps::unpack_i64(p.qs__op_o_str1_lo, p.qs__op_o_str1_hi);
-        const int64_t o_str2 = TileOps::unpack_i64(p.qs__op_o_str2_lo, p.qs__op_o_str2_hi);
-
+        constexpr bool kUseLazyGrouped = (WN == 2 && DK > 128);
+        const device bfloat* Q;
+        const device bfloat* K;
+        const device bfloat* V;
+        const device bfloat* sinks;
+        const device float* state_in;
+        device bfloat* O;
+        device float* state_out;
+        threadgroup float* xchg;
         const ulong3 tidl{tid.x, tid.y, tid.z};
-        const device bfloat* Q = Loader::q_ptr(b) + tidl.z * q_str0 + tidl.y * q_str1 + tidl.x * BQ * q_str2;
-        const ulong kv_head_idx = ulong(int(tid.y) / p.qs__op_gqa_factor);
-        const device bfloat* K = Loader::k_ptr(b) + tidl.z * k_str0 + kv_head_idx * k_str1;
-        const device bfloat* V = Loader::v_ptr(b) + tidl.z * v_str0 + kv_head_idx * v_str1;
-        const device bfloat* sinks = Loader::sinks_ptr(b);
-        const device float* state_in = Loader::state_in_ptr(b);
-        device bfloat* O = Store::out_ptr(b) + tidl.z * o_str0 + tidl.y * o_str1 + tidl.x * BQ * o_str2;
-        device float* state_out = Store::state_out_ptr(b);
-        threadgroup float* xchg = reinterpret_cast<threadgroup float*>(smem_raw);
+        int64_t q_str2_hoist = 0;
+        int64_t k_str2_hoist = 0;
+        int64_t v_str2_hoist = 0;
+        int64_t o_str2_hoist = 0;
+        if constexpr (kUseLazyGrouped) {
+            // Grouped pointer adds + lazy lo/hi stride unpacks avoid holding 64-bit strides
+            // live across the kb loop (measured -0.99% on dk192_wn2 / -0.97% on dk256_wn2).
+            Q = Loader::q_ptr(b) + (tidl.z * TileOps::unpack_i64(p.qs__op_q_str0_lo, p.qs__op_q_str0_hi) +
+                                    tidl.y * TileOps::unpack_i64(p.qs__op_q_str1_lo, p.qs__op_q_str1_hi) +
+                                    tidl.x * BQ * TileOps::unpack_i64(p.qs__op_q_str2_lo, p.qs__op_q_str2_hi));
+            const ulong kv_head_idx = ulong(int(tid.y) / p.qs__op_gqa_factor);
+            K = Loader::k_ptr(b) + (tidl.z * TileOps::unpack_i64(p.qs__op_k_str0_lo, p.qs__op_k_str0_hi) +
+                                    kv_head_idx * TileOps::unpack_i64(p.qs__op_k_str1_lo, p.qs__op_k_str1_hi));
+            V = Loader::v_ptr(b) + (tidl.z * TileOps::unpack_i64(p.qs__op_v_str0_lo, p.qs__op_v_str0_hi) +
+                                    kv_head_idx * TileOps::unpack_i64(p.qs__op_v_str1_lo, p.qs__op_v_str1_hi));
+            sinks = Loader::sinks_ptr(b);
+            state_in = Loader::state_in_ptr(b);
+            O = Store::out_ptr(b) + (tidl.z * TileOps::unpack_i64(p.qs__op_o_str0_lo, p.qs__op_o_str0_hi) +
+                                     tidl.y * TileOps::unpack_i64(p.qs__op_o_str1_lo, p.qs__op_o_str1_hi) +
+                                     tidl.x * BQ * TileOps::unpack_i64(p.qs__op_o_str2_lo, p.qs__op_o_str2_hi));
+            state_out = Store::state_out_ptr(b);
+            xchg = reinterpret_cast<threadgroup float*>(smem_raw);
+        } else {
+            const int64_t q_str0 = TileOps::unpack_i64(p.qs__op_q_str0_lo, p.qs__op_q_str0_hi);
+            const int64_t q_str1 = TileOps::unpack_i64(p.qs__op_q_str1_lo, p.qs__op_q_str1_hi);
+            q_str2_hoist = TileOps::unpack_i64(p.qs__op_q_str2_lo, p.qs__op_q_str2_hi);
+            const int64_t k_str0 = TileOps::unpack_i64(p.qs__op_k_str0_lo, p.qs__op_k_str0_hi);
+            const int64_t k_str1 = TileOps::unpack_i64(p.qs__op_k_str1_lo, p.qs__op_k_str1_hi);
+            k_str2_hoist = TileOps::unpack_i64(p.qs__op_k_str2_lo, p.qs__op_k_str2_hi);
+            const int64_t v_str0 = TileOps::unpack_i64(p.qs__op_v_str0_lo, p.qs__op_v_str0_hi);
+            const int64_t v_str1 = TileOps::unpack_i64(p.qs__op_v_str1_lo, p.qs__op_v_str1_hi);
+            v_str2_hoist = TileOps::unpack_i64(p.qs__op_v_str2_lo, p.qs__op_v_str2_hi);
+            const int64_t o_str0 = TileOps::unpack_i64(p.qs__op_o_str0_lo, p.qs__op_o_str0_hi);
+            const int64_t o_str1 = TileOps::unpack_i64(p.qs__op_o_str1_lo, p.qs__op_o_str1_hi);
+            o_str2_hoist = TileOps::unpack_i64(p.qs__op_o_str2_lo, p.qs__op_o_str2_hi);
+            Q = Loader::q_ptr(b) + tidl.z * q_str0 + tidl.y * q_str1 + tidl.x * BQ * q_str2_hoist;
+            const ulong kv_head_idx = ulong(int(tid.y) / p.qs__op_gqa_factor);
+            K = Loader::k_ptr(b) + tidl.z * k_str0 + kv_head_idx * k_str1;
+            V = Loader::v_ptr(b) + tidl.z * v_str0 + kv_head_idx * v_str1;
+            sinks = Loader::sinks_ptr(b);
+            state_in = Loader::state_in_ptr(b);
+            O = Store::out_ptr(b) + tidl.z * o_str0 + tidl.y * o_str1 + tidl.x * BQ * o_str2_hoist;
+            state_out = Store::state_out_ptr(b);
+            xchg = reinterpret_cast<threadgroup float*>(smem_raw);
+        }
 
         const float scale2 = p.qs__op_scale * QS_LOG2E_F;
 
@@ -209,7 +245,8 @@ struct AttnDenseNaxBf16Core {
         const short row_group = short(simd_group_id / WN);
         const short d_part = short(simd_group_id % WN);
         const short tm = kU * TQ * row_group;
-        Q += tm * int(q_str2) + d_part * (DK / WN);
+        const int q_ld_tm = kUseLazyGrouped ? int(TileOps::unpack_i64(p.qs__op_q_str2_lo, p.qs__op_q_str2_hi)) : int(q_str2_hoist);
+        Q += tm * q_ld_tm + d_part * (DK / WN);
         K += d_part * (DK / WN);
         V += d_part * (DV / WN);
         O += d_part * (DV / WN);
@@ -266,12 +303,14 @@ struct AttnDenseNaxBf16Core {
 
         const int kb_lo = max(p.qs__op_kb_begin, kb_min_window);
         const int kb_hi = min(kb_lim, p.qs__op_kb_end);
-        K += int64_t(kb_lo) * BK * k_str2;
-        V += int64_t(kb_lo) * BK * v_str2;
+        const int64_t k_str2_kb = kUseLazyGrouped ? TileOps::unpack_i64(p.qs__op_k_str2_lo, p.qs__op_k_str2_hi) : k_str2_hoist;
+        const int64_t v_str2_kb = kUseLazyGrouped ? TileOps::unpack_i64(p.qs__op_v_str2_lo, p.qs__op_v_str2_hi) : v_str2_hoist;
+        K += int64_t(kb_lo) * BK * k_str2_kb;
+        V += int64_t(kb_lo) * BK * v_str2_kb;
 
-        const int q_ld = int(q_str2);
-        const int k_ld = int(k_str2);
-        const int v_ld = int(v_str2);
+        const int q_ld = kUseLazyGrouped ? int(TileOps::unpack_i64(p.qs__op_q_str2_lo, p.qs__op_q_str2_hi)) : int(q_str2_hoist);
+        const int k_ld = kUseLazyGrouped ? int(TileOps::unpack_i64(p.qs__op_k_str2_lo, p.qs__op_k_str2_hi)) : int(k_str2_hoist);
+        const int v_ld = kUseLazyGrouped ? int(TileOps::unpack_i64(p.qs__op_v_str2_lo, p.qs__op_v_str2_hi)) : int(v_str2_hoist);
 
         typename TileOps::template Tile<bfloat, TQ, TD> Qreg;
         if (!align_Q && is_last_q) {
@@ -492,13 +531,42 @@ struct AttnDenseNaxBf16Core {
         }
         Otile.template row_bin_op<MulOpT>(rcp);
 
-        O += tm * int(o_str2);
+        const int o_ld_out = kUseLazyGrouped ? int(TileOps::unpack_i64(p.qs__op_o_str2_lo, p.qs__op_o_str2_hi)) : int(o_str2_hoist);
+        O += tm * o_ld_out;
         if (!align_Q && is_last_q) {
             if (lim_rows_q <= 0) return;
-            Otile.store_rows(O, int(o_str2), lim_rows_q);
+            Otile.store_rows(O, o_ld_out, lim_rows_q);
         } else {
-            Otile.store(O, int(o_str2));
+            Otile.store(O, o_ld_out);
         }
+    }
+#endif
+
+    // Overload for WN=1 (0 B static threadgroup memory, `.minimal` profile).
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        run_impl<Binding>(b, p, nullptr QS_METAL_MIN_PASS_ATTRS);
+#else
+        (void)b;
+        (void)p;
+#endif
+    }
+
+    // Overload for WN=2 with `.minimal_u16` (8,192 B static threadgroup memory; DK > 128).
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem_raw
+        QS_METAL_MIN_U16_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        run_impl<Binding>(b, p, smem_raw QS_METAL_MIN_U16_PASS_ATTRS);
 #else
         (void)b;
         (void)p;
@@ -506,17 +574,8 @@ struct AttnDenseNaxBf16Core {
 #endif
     }
 
-    // Overload for WN=1 (0 B static threadgroup memory).
-    template <typename Binding, typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE void run(
-        QS_CONST_REF(Bindings) b,
-        QS_PARAM_REF(Params) p
-        QS_METAL_MIN_ATTRS
-    ) {
-        run_impl<Binding>(b, p, nullptr QS_METAL_MIN_PASS_ATTRS);
-    }
-
-    // Overload for WN=2 (8,192 B static threadgroup memory).
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    // Metal overload for WN=2 with `.minimal` (8,192 B SMEM; dk128_dv128_wn2 kept byte-identical to v3).
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
@@ -526,6 +585,7 @@ struct AttnDenseNaxBf16Core {
     ) {
         run_impl<Binding>(b, p, smem_raw QS_METAL_MIN_PASS_ATTRS);
     }
+#endif
 };
 
 } // namespace qs_cores
