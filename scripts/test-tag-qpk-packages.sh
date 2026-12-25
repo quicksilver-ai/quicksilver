@@ -79,8 +79,8 @@ printf 'corrupt: [\n' > "$R1/packages/pkg-a/quickpack.yaml"
 rc1=0
 out1="$(cd "$R1" && "$QPK_BIN" publish --check 2>&1)" || rc1=$?
 if [ "$rc1" -eq 0 ] && grep -Fq "skip . (publish: false)" <<< "$out1" \
-   && grep -Fq "ok pkg-a@0.1.0 (packages/pkg-a)" <<< "$out1" \
-   && grep -Fq "ok pkg-b@0.2.0 (packages/backends/pkg-b)" <<< "$out1" \
+   && grep -Fq "ok pkg-a-v0.1.0 (packages/pkg-a)" <<< "$out1" \
+   && grep -Fq "ok pkg-b-v0.2.0 (packages/backends/pkg-b)" <<< "$out1" \
    && grep -Fq "2 package manifest(s) valid" <<< "$out1" \
    && assert_zero_tags "T01 --check" "$R1"; then
   pass "T01 --check validates ODB HEAD (ignores working-tree tampering) and creates zero tags"
@@ -92,15 +92,15 @@ git -C "$R1" config --unset user.name || true
 git -C "$R1" config --unset user.email || true
 HEAD1="$(git -C "$R1" rev-parse HEAD)"
 rc2=0
-out2="$(cd "$R1" && "$QPK_BIN" publish --apply 2>&1)" || rc2=$?
+out2="$(cd "$R1" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc2=$?
 rc2_obj=0
-tag_a_obj="$(git -C "$R1" cat-file -p refs/tags/pkg-a@0.1.0 2>&1)" || rc2_obj=$?
+tag_a_obj="$(git -C "$R1" cat-file -p refs/tags/pkg-a-v0.1.0 2>&1)" || rc2_obj=$?
 if [ "$rc2" -eq 0 ] && [ "$rc2_obj" -eq 0 ] \
-   && grep -Fq "created annotated tag pkg-a@0.1.0 -> ${HEAD1}" <<< "$out2" \
-   && grep -Fq "created annotated tag pkg-b@0.2.0 -> ${HEAD1}" <<< "$out2" \
-   && grep -Fq "git push origin pkg-b@0.2.0 pkg-a@0.1.0" <<< "$out2" \
-   && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}' 2>/dev/null || true)" = "$HEAD1" ] \
-   && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-b@0.2.0^{commit}' 2>/dev/null || true)" = "$HEAD1" ] \
+   && grep -Fq "created annotated tag pkg-a-v0.1.0 -> ${HEAD1}" <<< "$out2" \
+   && grep -Fq "created annotated tag pkg-b-v0.2.0 -> ${HEAD1}" <<< "$out2" \
+   && grep -Fq "git push origin pkg-b-v0.2.0 pkg-a-v0.1.0" <<< "$out2" \
+   && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-a-v0.1.0^{commit}' 2>/dev/null || true)" = "$HEAD1" ] \
+   && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-b-v0.2.0^{commit}' 2>/dev/null || true)" = "$HEAD1" ] \
    && grep -Eq '^tagger quickpack-release <quickpack-release> [0-9]+ [+-][0-9]{4}$' <<< "$tag_a_obj"; then
   pass "T02 --apply creates annotated tags at HEAD with exact quickpack-release tagger fallback"
 else
@@ -108,8 +108,8 @@ else
 fi
 
 rc3=0
-out3="$(cd "$R1" && "$QPK_BIN" publish --apply 2>&1)" || rc3=$?
-if [ "$rc3" -eq 0 ] && grep -Fq "skip pkg-a@0.1.0 (already points at HEAD)" <<< "$out3" \
+out3="$(cd "$R1" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc3=$?
+if [ "$rc3" -eq 0 ] && grep -Fq "skip pkg-a-v0.1.0 (already points at HEAD)" <<< "$out3" \
    && grep -Fq "nothing to push" <<< "$out3"; then
   pass "T03 --apply is idempotent when tags already point at HEAD"
 else
@@ -121,9 +121,9 @@ printf '# bump commit\n' >> "$R1/packages/pkg-a/quickpack.yaml"
 git_f "$R1" add packages/pkg-a/quickpack.yaml
 git_f "$R1" commit -qm "second commit"
 rc4=0
-out4="$(cd "$R1" && "$QPK_BIN" publish --apply 2>&1)" || rc4=$?
+out4="$(cd "$R1" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc4=$?
 if [ "$rc4" -ne 0 ] && grep -Fq "already exists at ${HEAD1}" <<< "$out4" \
-   && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$HEAD1" ]; then
+   && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-a-v0.1.0^{commit}')" = "$HEAD1" ]; then
   pass "T04 --apply refuses tag already pointing at an earlier commit and leaves it untouched"
 else
   fail "T04 existing tag conflict" "rc=$rc4 out=$out4"
@@ -132,12 +132,12 @@ fi
 R_BLOB="$TMP/blob-conflict"
 make_monorepo "$R_BLOB"
 blob_oid="$(git -C "$R_BLOB" hash-object -w --stdin <<< 'not-a-commit')"
-git -C "$R_BLOB" update-ref refs/tags/pkg-a@0.1.0 "$blob_oid"
+git -C "$R_BLOB" update-ref refs/tags/pkg-a-v0.1.0 "$blob_oid"
 rc4b=0
-out4b="$(cd "$R_BLOB" && "$QPK_BIN" publish --apply 2>&1)" || rc4b=$?
+out4b="$(cd "$R_BLOB" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc4b=$?
 if [ "$rc4b" -ne 0 ] && grep -Fq "does not point to a commit" <<< "$out4b" \
-   && [ "$(git -C "$R_BLOB" rev-parse refs/tags/pkg-a@0.1.0)" = "$blob_oid" ] \
-   && [ -z "$(git -C "$R_BLOB" tag -l 'pkg-b@0.2.0')" ]; then
+   && [ "$(git -C "$R_BLOB" rev-parse refs/tags/pkg-a-v0.1.0)" = "$blob_oid" ] \
+   && [ -z "$(git -C "$R_BLOB" tag -l 'pkg-b-v0.2.0')" ]; then
   pass "T04b --apply refuses pre-existing non-commit tag and creates no other tags"
 else
   fail "T04b non-commit tag conflict" "rc=$rc4b out=$out4b"
@@ -162,7 +162,7 @@ exec "$REAL_GIT" "\$@"
 SH
 chmod 755 "$ROLL_BIN/git"
 rc5=0
-out5="$(cd "$R_ROLL" && PATH="$ROLL_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply 2>&1)" || rc5=$?
+out5="$(cd "$R_ROLL" && PATH="$ROLL_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc5=$?
 if [ "$rc5" -ne 0 ] && assert_zero_tags "T05 atomic tx fail" "$R_ROLL"; then
   pass "T05 --apply leaves zero tags when update-ref transaction fails"
 else
@@ -200,7 +200,7 @@ exec "$REAL_GIT" "\$@"
 SH
 chmod 755 "$MIS_BIN/git"
 rc5b=0
-out5b="$(cd "$R_MISMATCH" && PATH="$MIS_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply 2>&1)" || rc5b=$?
+out5b="$(cd "$R_MISMATCH" && PATH="$MIS_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc5b=$?
 if [ "$rc5b" -ne 0 ] && [ -e "$MIS_FLAG" ] \
    && grep -Fq "does not point at validated commit" <<< "$out5b" \
    && assert_zero_tags "T05b post-create verify mismatch rollback" "$R_MISMATCH"; then
@@ -224,7 +224,7 @@ libs:
 YAML
 git_f "$R_VAL" add -A && git_f "$R_VAL" commit -qm "branch dep"
 rc6a=0
-out6a="$(cd "$R_VAL" && "$QPK_BIN" publish --apply 2>&1)" || rc6a=$?
+out6a="$(cd "$R_VAL" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc6a=$?
 if [ "$rc6a" -ne 0 ] && grep -Fq "UnpinnedDependency" <<< "$out6a" && assert_zero_tags "T06a branch dep" "$R_VAL"; then
   pass "T06a unpinned branch dependency refused with zero tags"
 else
@@ -266,7 +266,7 @@ sections:
 YAML
 git_f "$R_VAL" add -A && git_f "$R_VAL" commit -qm "root lock only"
 rc6b=0
-out6b="$(cd "$R_VAL" && "$QPK_BIN" publish --apply 2>&1)" || rc6b=$?
+out6b="$(cd "$R_VAL" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc6b=$?
 if [ "$rc6b" -ne 0 ] && grep -Fq "missing entry for required dependency" <<< "$out6b" && assert_zero_tags "T06b root lock only" "$R_VAL"; then
   pass "T06b package with only root lock refused with zero tags"
 else
@@ -296,7 +296,7 @@ expect_validation_refused() {
   local label="$1" repo="$2" needle="$3"
   local rc_c=0 out_c="" rc_a=0 out_a=""
   out_c="$(cd "$repo" && "$QPK_BIN" publish --check 2>&1)" || rc_c=$?
-  out_a="$(cd "$repo" && "$QPK_BIN" publish --apply 2>&1)" || rc_a=$?
+  out_a="$(cd "$repo" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc_a=$?
   if [ "$rc_c" -ne 0 ] && grep -Fq "$needle" <<< "$out_c" \
      && [ "$rc_a" -ne 0 ] && grep -Fq "$needle" <<< "$out_a" \
      && assert_zero_tags "$label" "$repo"; then
@@ -389,7 +389,7 @@ package:
   license: Apache-2.0
 YAML
 git_f "$R_M8" add -A && git_f "$R_M8" commit -qm "dot-name"
-expect_validation_refused "T06k leading-dot package name (.bad) refused by update-ref on --check and --apply with zero tags" "$R_M8" "package '.bad' (tag '.bad@0.2.0')"
+expect_validation_refused "T06k leading-dot package name (.bad) refused by update-ref on --check and --apply with zero tags" "$R_M8" "package '.bad' (tag '.bad-v0.2.0')"
 
 R_M9="$TMP/val-lock-tag"
 make_monorepo "$R_M9"
@@ -400,7 +400,7 @@ package:
   license: Apache-2.0
 YAML
 git_f "$R_M9" add -A && git_f "$R_M9" commit -qm "lock-tag"
-expect_validation_refused "T06l .lock tag suffix refused by update-ref on --check and --apply with zero tags" "$R_M9" "package 'pkg-a' (tag 'pkg-a@0.1.0-rc.lock')"
+expect_validation_refused "T06l .lock tag suffix refused by update-ref on --check and --apply with zero tags" "$R_M9" "package 'pkg-a' (tag 'pkg-a-v0.1.0-rc.lock')"
 
 R_M10="$TMP/val-namemax"
 make_monorepo "$R_M10"
@@ -413,20 +413,20 @@ package:
   license: Apache-2.0
 YAML
 git_f "$R_M10" add -A && git_f "$R_M10" commit -qm "namemax-tag"
-expect_validation_refused "T06m tag over NAME_MAX refused by update-ref on --check and --apply with zero tags" "$R_M10" "package '${LONG_NAME}' (tag '${LONG_NAME}@${LONG_VER}')"
+expect_validation_refused "T06m tag over NAME_MAX refused by update-ref on --check and --apply with zero tags" "$R_M10" "package '${LONG_NAME}' (tag '${LONG_NAME}-v${LONG_VER}')"
 
 R_M11="$TMP/val-existing-tag"
 make_monorepo "$R_M11"
 OLD_H11="$(git -C "$R_M11" rev-parse HEAD)"
-git_f "$R_M11" tag -a pkg-a@0.1.0 -m "old release" "$OLD_H11"
+git_f "$R_M11" tag -a pkg-a-v0.1.0 -m "old release" "$OLD_H11"
 printf '# second\n' >> "$R_M11/packages/pkg-a/quickpack.yaml"
 git_f "$R_M11" add -A && git_f "$R_M11" commit -qm "second commit"
 rc6n_c=0; out6n_c="$(cd "$R_M11" && "$QPK_BIN" publish --check 2>&1)" || rc6n_c=$?
-rc6n_a=0; out6n_a="$(cd "$R_M11" && "$QPK_BIN" publish --apply 2>&1)" || rc6n_a=$?
-if [ "$rc6n_c" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a@0.1.0')" <<< "$out6n_c" \
-   && [ "$rc6n_a" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a@0.1.0')" <<< "$out6n_a" \
-   && [ "$(git -C "$R_M11" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$OLD_H11" ] \
-   && [ -z "$(git -C "$R_M11" tag -l 'pkg-b@0.2.0')" ]; then
+rc6n_a=0; out6n_a="$(cd "$R_M11" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc6n_a=$?
+if [ "$rc6n_c" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a-v0.1.0')" <<< "$out6n_c" \
+   && [ "$rc6n_a" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a-v0.1.0')" <<< "$out6n_a" \
+   && [ "$(git -C "$R_M11" rev-parse 'refs/tags/pkg-a-v0.1.0^{commit}')" = "$OLD_H11" ] \
+   && [ -z "$(git -C "$R_M11" tag -l 'pkg-b-v0.2.0')" ]; then
   pass "T06n existing tag at earlier commit refused by --check and --apply with zero new refs"
 else
   fail "T06n existing tag conflict" "rc_c=$rc6n_c rc_a=$rc6n_a check=$out6n_c apply=$out6n_a"
@@ -435,14 +435,14 @@ fi
 R_M12="$TMP/val-df-conflict"
 make_monorepo "$R_M12"
 H12="$(git -C "$R_M12" rev-parse HEAD)"
-git -C "$R_M12" update-ref refs/tags/pkg-a@0.1.0/sub "$H12"
+git -C "$R_M12" update-ref refs/tags/pkg-a-v0.1.0/sub "$H12"
 rc6o_c=0; out6o_c="$(cd "$R_M12" && "$QPK_BIN" publish --check 2>&1)" || rc6o_c=$?
-rc6o_a=0; out6o_a="$(cd "$R_M12" && "$QPK_BIN" publish --apply 2>&1)" || rc6o_a=$?
-if [ "$rc6o_c" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a@0.1.0')" <<< "$out6o_c" \
-   && [ "$rc6o_a" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a@0.1.0')" <<< "$out6o_a" \
-   && [ "$(git -C "$R_M12" rev-parse refs/tags/pkg-a@0.1.0/sub)" = "$H12" ] \
-   && [ -z "$(git -C "$R_M12" tag -l 'pkg-a@0.1.0')" ] \
-   && [ -z "$(git -C "$R_M12" tag -l 'pkg-b@0.2.0')" ]; then
+rc6o_a=0; out6o_a="$(cd "$R_M12" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc6o_a=$?
+if [ "$rc6o_c" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a-v0.1.0')" <<< "$out6o_c" \
+   && [ "$rc6o_a" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a-v0.1.0')" <<< "$out6o_a" \
+   && [ "$(git -C "$R_M12" rev-parse refs/tags/pkg-a-v0.1.0/sub)" = "$H12" ] \
+   && [ -z "$(git -C "$R_M12" tag -l 'pkg-a-v0.1.0')" ] \
+   && [ -z "$(git -C "$R_M12" tag -l 'pkg-b-v0.2.0')" ]; then
   pass "T06o D/F ref conflict refused by --check and --apply with zero new refs"
 else
   fail "T06o D/F conflict" "rc_c=$rc6o_c rc_a=$rc6o_a check=$out6o_c apply=$out6o_a"
@@ -455,11 +455,11 @@ git -C "$R_M13" config --local user.email "alice@example.invalid"
 H13="$(git -C "$R_M13" rev-parse HEAD)"
 rc6p_c=0; out6p_c="$(cd "$R_M13" && "$QPK_BIN" publish --check 2>&1)" || rc6p_c=$?
 tags_after_check="$(git -C "$R_M13" tag -l)"
-rc6p_a=0; out6p_a="$(cd "$R_M13" && "$QPK_BIN" publish --apply 2>&1)" || rc6p_a=$?
-tag_p_obj="$(git -C "$R_M13" cat-file -p refs/tags/pkg-a@0.1.0 2>/dev/null || true)"
+rc6p_a=0; out6p_a="$(cd "$R_M13" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc6p_a=$?
+tag_p_obj="$(git -C "$R_M13" cat-file -p refs/tags/pkg-a-v0.1.0 2>/dev/null || true)"
 if [ "$rc6p_c" -eq 0 ] && [ -z "$tags_after_check" ] \
    && [ "$rc6p_a" -eq 0 ] \
-   && [ "$(git -C "$R_M13" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$H13" ] \
+   && [ "$(git -C "$R_M13" rev-parse 'refs/tags/pkg-a-v0.1.0^{commit}')" = "$H13" ] \
    && grep -Eq '^tagger Alice badline2 <alice@example\.invalid> [0-9]+ [+-][0-9]{4}$' <<< "$tag_p_obj"; then
   pass "T06p user.name with < and newline sanitized via GIT_COMMITTER_IDENT matches in --check and --apply"
 else
@@ -497,9 +497,9 @@ while IFS= read -r oid; do
      || ! grep -Eq '^tagger Release Checker <checker@example\.invalid> [0-9]+ [+-][0-9]{4}$' <<< "$tag_body"; then
     bad_tag_obj="${bad_tag_obj}[${oid}: ${tag_body}]"
   fi
-  if grep -Fxq "tag pkg-a@0.1.0" <<< "$tag_body"; then
+  if grep -Fxq "tag pkg-a-v0.1.0" <<< "$tag_body"; then
     seen_pkg_a=$((seen_pkg_a + 1))
-  elif grep -Fxq "tag pkg-b@0.2.0" <<< "$tag_body"; then
+  elif grep -Fxq "tag pkg-b-v0.2.0" <<< "$tag_body"; then
     seen_pkg_b=$((seen_pkg_b + 1))
   else
     bad_tag_obj="${bad_tag_obj}[unexpected tag ${oid}: ${tag_body}]"
@@ -565,9 +565,9 @@ if (cd "$R_ISO" && \
     GIT_TEMPLATE_DIR="$TMP/poison-tmpl" \
     GIT_CONFIG_PARAMETERS="'tag.gpgSign=true' 'gpg.program=/bin/false'" \
     GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=tag.gpgSign GIT_CONFIG_VALUE_0=true \
-    "$QPK_BIN" publish --apply >"$TMP/iso-apply.log" 2>&1) \
+    "$QPK_BIN" publish --apply --tag-only >"$TMP/iso-apply.log" 2>&1) \
    && [ ! -e "$HOOK_SENTINEL" ] && [ ! -e "$SMUDGE_SENTINEL" ] \
-   && [ "$(git -C "$R_ISO" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$ISO_HEAD" ] \
+   && [ "$(git -C "$R_ISO" rev-parse 'refs/tags/pkg-a-v0.1.0^{commit}')" = "$ISO_HEAD" ] \
    && assert_zero_tags "T07 poisoned env leaves other repo untouched" "$R_OTHER"; then
   pass "T07 poisoned GIT_DIR/OBJECT_DIRECTORY/CONFIG_*/TEMPLATE_DIR/refs/replace ignored on successful --check and --apply"
 else
@@ -577,7 +577,7 @@ fi
 R_SUB="$TMP/subdir-refuse"
 make_monorepo "$R_SUB"
 rc_s1=0
-out_s1="$(cd "$R_SUB/packages/pkg-a" && "$QPK_BIN" publish --apply 2>&1)" || rc_s1=$?
+out_s1="$(cd "$R_SUB/packages/pkg-a" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc_s1=$?
 if [ "$rc_s1" -ne 0 ] && grep -Eiq "top of the git worktree|subdirectory" <<< "$out_s1" \
    && assert_zero_tags "T08 subdir refused" "$R_SUB"; then
   pass "T08 design#1: qpk publish --apply from subdirectory refused with zero tags"
@@ -590,9 +590,9 @@ make_monorepo "$R_DOTGIT"
 R_BARE="$TMP/bare-refuse.git"
 git clone -q --bare "$R_DOTGIT" "$R_BARE"
 rc_s2a=0
-out_s2a="$(cd "$R_DOTGIT/.git" && "$QPK_BIN" publish --apply 2>&1)" || rc_s2a=$?
+out_s2a="$(cd "$R_DOTGIT/.git" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc_s2a=$?
 rc_s2b=0
-out_s2b="$(cd "$R_BARE" && "$QPK_BIN" publish --apply 2>&1)" || rc_s2b=$?
+out_s2b="$(cd "$R_BARE" && "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc_s2b=$?
 if [ "$rc_s2a" -ne 0 ] && grep -Fq "not inside a git worktree" <<< "$out_s2a" \
    && [ "$rc_s2b" -ne 0 ] && grep -Fq "not inside a git worktree" <<< "$out_s2b" \
    && assert_zero_tags "T09 .git and bare refused" "$R_DOTGIT" "$R_BARE"; then
@@ -674,7 +674,7 @@ exec "$REAL_GIT" "\$@"
 SH
 chmod 755 "$FAIL_LS_BIN/git"
 rc_s4=0
-out_s4="$(cd "$R_ROOTTAG" && PATH="$FAIL_LS_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply 2>&1)" || rc_s4=$?
+out_s4="$(cd "$R_ROOTTAG" && PATH="$FAIL_LS_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply --tag-only 2>&1)" || rc_s4=$?
 if [ "$rc_s4" -ne 0 ] && grep -Fq "root tag scope" <<< "$out_s4" \
    && assert_zero_tags "T11 root tag scope fail closed" "$R_ROOTTAG"; then
   pass "T11 design#4: root tag-name check git failure refuses run with zero tags (no unscoped v1.0.0)"
@@ -703,7 +703,7 @@ WRAP_HEAD="$(git -C "$R_WRAP" rev-parse HEAD)"
 if (cd "$TMP" && QPK="$FAKE_QPK_BIN/qpk" PATH="$FAKE_QPK_BIN:$PATH" bash "$R_WRAP/scripts/tag-qpk-packages.sh" --check >"$TMP/wrap-check.log" 2>&1) \
    && (cd "$TMP" && QPK="$FAKE_QPK_BIN/qpk" PATH="$FAKE_QPK_BIN:$PATH" bash "$R_WRAP/scripts/tag-qpk-packages.sh" --apply >"$TMP/wrap-apply.log" 2>&1) \
    && [ ! -e "$FAKE_QPK_SENTINEL" ] \
-   && [ "$(git -C "$R_WRAP" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$WRAP_HEAD" ]; then
+   && [ "$(git -C "$R_WRAP" rev-parse 'refs/tags/pkg-a-v0.1.0^{commit}')" = "$WRAP_HEAD" ]; then
   pass "T12 design#5: wrapper runs its checkout's zig-out/bin/qpk, ignoring QPK env and PATH"
 else
   fail "T12 design#5 wrapper qpk pinning" "sentinel=$(test -e "$FAKE_QPK_SENTINEL" && echo yes || echo no) log=$(cat "$TMP/wrap-check.log" "$TMP/wrap-apply.log" 2>/dev/null)"
@@ -721,9 +721,9 @@ fi
 R_CR="$(printf '%s/repo-cr\r' "$TMP")"
 make_monorepo "$R_CR"
 CR_HEAD="$(git -C "$R_CR" rev-parse HEAD)"
-out_cr="$(cd "$R_CR" && "$QPK_BIN" publish --apply 2>&1)"
-if [ "$(git -C "$R_CR" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$CR_HEAD" ] \
-   && [ "$(git -C "$R_CR" rev-parse 'refs/tags/pkg-b@0.2.0^{commit}')" = "$CR_HEAD" ]; then
+out_cr="$(cd "$R_CR" && "$QPK_BIN" publish --apply --tag-only 2>&1)"
+if [ "$(git -C "$R_CR" rev-parse 'refs/tags/pkg-a-v0.1.0^{commit}')" = "$CR_HEAD" ] \
+   && [ "$(git -C "$R_CR" rev-parse 'refs/tags/pkg-b-v0.2.0^{commit}')" = "$CR_HEAD" ]; then
   pass "T13 design#6: repository whose top path ends in \\r is tagged by --apply"
 else
   fail "T13 design#6 trailing CR repo" "out=$out_cr"
@@ -858,7 +858,7 @@ ZON
 git_f "$R_ISO_OK" add -A && git_f "$R_ISO_OK" commit -qm "valid standalone build.zig"
 rc_15d=0; out_15d="$(cd "$R_ISO_OK" && "$QPK_BIN" publish --check 2>&1)" || rc_15d=$?
 if [ "$rc_15d" -eq 0 ] \
-   && grep -Fq "ok pkg-a@0.1.0 (packages/pkg-a)" <<< "$out_15d"; then
+   && grep -Fq "ok pkg-a-v0.1.0 (packages/pkg-a)" <<< "$out_15d"; then
   pass "T15d standalone gate accepts valid standalone build.zig + build.zig.zon"
 else
   fail "T15d valid standalone build" "rc=$rc_15d out=$out_15d"

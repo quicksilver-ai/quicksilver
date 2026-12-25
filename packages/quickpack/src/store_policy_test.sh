@@ -389,7 +389,7 @@ git init -q -b main
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
 "$qpk" publish --check --endpoint metal --device apple-m4 >log 2>&1
-grep -Fq "ok subapp@0.1.0 (packages/sub)" log
+grep -Fq "ok subapp-v0.1.0 (packages/sub)" log
 if grep -q BLOCKED log; then
     echo "publish of sub read the cwd store instead of the package store" >&2
     exit 1

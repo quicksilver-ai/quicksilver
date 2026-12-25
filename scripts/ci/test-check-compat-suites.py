@@ -5,8 +5,13 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import random
+import subprocess
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "ci" / "check-compat-suites.py"
@@ -208,6 +213,51 @@ class CheckCompatSuitesTests(unittest.TestCase):
             ok, report = mod.compare_suite_results(fails, expected, {})
             self.assertEqual(ok, want, report)
             self.assertEqual(any("ANOTHER ERROR" in ln for ln in report), not want, report)
+
+    def test_10_each_mlx_test_starts_from_the_fixed_seed(self) -> None:
+        calls: list[tuple[str, int]] = []
+
+        def module(name: str, **parts: object) -> types.ModuleType:
+            m = types.ModuleType(name)
+            vars(m).update(parts)
+            return m
+
+        def seeded(name: str) -> types.SimpleNamespace:
+            return types.SimpleNamespace(seed=lambda n: calls.append((name, n)))
+
+        core = module("mlx.core", random=seeded("mlx"))
+        stand_ins = {
+            "mlx": module("mlx", core=core), "mlx.core": core, "numpy": module("numpy", random=seeded("numpy")),
+            "pytest": module("pytest", hookimpl=lambda **kw: lambda f: f),
+        }
+        plugin: dict = {}
+        draws = []
+        with mock.patch.dict(sys.modules, stand_ins):
+            exec(mod.SEED_PLUGIN, plugin)
+            self.assertEqual(calls, [])  # nothing at import: pytest's own process loads it too
+            for _ in range(2):
+                plugin["pytest_runtest_setup"](None)
+                draws.append(random.random())
+        self.assertEqual(calls, [("numpy", mod.MLX_SEED), ("mlx", mod.MLX_SEED)] * 2)
+        self.assertEqual(draws[0], draws[1])
+
+    def test_11_the_mlx_suite_runs_with_the_seed_plugin(self) -> None:
+        seen = []
+
+        def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess:
+            seen.append((cmd, kw["env"]))
+            return subprocess.CompletedProcess(cmd, 0, "1 passed in 0.10s\n", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            tests, out = pathlib.Path(td, "tests"), pathlib.Path(td, "out")
+            tests.mkdir()
+            (tests / "test_a.py").touch()
+            with mock.patch.object(mod.subprocess, "run", run), mock.patch.object(mod, "_verify_quicksilver_mlx", lambda *a: "ok"):
+                self.assertEqual(mod.run_mlx_suite(pathlib.Path("python"), tests, out, {}, {}), 0)
+            cmd, env = seen[0]
+            self.assertIn(("-p", "qs_fixed_seed"), list(zip(cmd, cmd[1:])))
+            self.assertTrue(any(pathlib.Path(d, "qs_fixed_seed.py").is_file() for d in env["PYTHONPATH"].split(":")))
+            self.assertEqual([p.name for p in tests.iterdir()], ["test_a.py"])  # MLX's folder is untouched
 
 
 if __name__ == "__main__":

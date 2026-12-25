@@ -487,8 +487,8 @@ test "tools (T3, I2): untrusted git rows enforce -c flags, GIT_TERMINAL_PROMPT=0
     try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/x.git");
     // Secrets that MUST NOT reach git:
     try env_map.put(alloc, declaration.HF_TOKEN_VAR, "hf_never_in_git");
-    try env_map.put(alloc, "GH_TOKEN", "ghp_never_in_git");
-    try env_map.put(alloc, "GITHUB_TOKEN", "ghs_never_in_git");
+    try env_map.put(alloc, declaration.GH_TOKEN_VAR, "ghp_never_in_git");
+    try env_map.put(alloc, declaration.GITHUB_TOKEN_VAR, "ghs_never_in_git");
 
     var res = try tools.run(alloc, io, .git_untrusted_meta, .{
         .git_args = &.{ "ls-remote", "--tags", "--", "https://github.com/fixture/x.git" },
@@ -1749,6 +1749,82 @@ test "fetcher (B2, R1 #1595): fake-curl cut-200 preserves .part and resumes with
         const cnt_u2 = try tmp.dir.readFileAlloc(io, "count.txt", a, .limited(32));
         defer a.free(cnt_u2);
         try std.testing.expectEqualStrings("1", cnt_u2);
+    }
+}
+
+test "tools (#1549): github_api GH_TOKEN wins over GITHUB_TOKEN, empty GH_TOKEN falls back, sent strictly via -K - stdin" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(a, io, &tmp.sub_path);
+    defer a.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    const curl_script = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\printf '%s\n' "$@" > "{s}/curl.argv"
+        \\env > "{s}/curl.env"
+        \\cat > "{s}/curl.stdin"
+        \\printf 'HTTP/1.1 200 OK\r\n\r\n[]'
+        \\
+    , .{ abs_root, abs_root, abs_root });
+    defer a.free(curl_script);
+    try writeExecScript(fakebin_dir, io, "curl", curl_script);
+
+    const fake_path = try std.fmt.allocPrint(a, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer a.free(fake_path);
+
+    // Case 1: empty GH_TOKEN="" must fall back to non-empty GITHUB_TOKEN.
+    {
+        var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+        defer env_map.deinit(a);
+        try env_map.put(a, "PATH", fake_path);
+        try env_map.put(a, declaration.GH_TOKEN_VAR, "");
+        try env_map.put(a, declaration.GITHUB_TOKEN_VAR, "ghp_fallback_token");
+        const lookup = tools.EnvLookup.fromMap(&env_map);
+        try std.testing.expectEqualStrings("ghp_fallback_token", lookup.effectiveGithubToken().?);
+
+        var res = try tools.run(a, io, .github_api, .{
+            .url = "http://127.0.0.1:9/repos/o/r/releases",
+            .env_lookup = lookup,
+        });
+        defer res.deinit(a);
+
+        const stdin_txt = try tmp.dir.readFileAlloc(io, "curl.stdin", a, .limited(4096));
+        defer a.free(stdin_txt);
+        const argv_txt = try tmp.dir.readFileAlloc(io, "curl.argv", a, .limited(4096));
+        defer a.free(argv_txt);
+        const env_txt = try tmp.dir.readFileAlloc(io, "curl.env", a, .limited(64 * 1024));
+        defer a.free(env_txt);
+        try std.testing.expect(std.mem.indexOf(u8, stdin_txt, "Authorization: Bearer ghp_fallback_token") != null);
+        try std.testing.expect(std.mem.indexOf(u8, argv_txt, "ghp_fallback_token") == null);
+        try std.testing.expect(!containsKeyPrefix(env_txt, "GH_TOKEN="));
+        try std.testing.expect(!containsKeyPrefix(env_txt, "GITHUB_TOKEN="));
+    }
+
+    // Case 2: non-empty GH_TOKEN wins over GITHUB_TOKEN.
+    {
+        var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+        defer env_map.deinit(a);
+        try env_map.put(a, "PATH", fake_path);
+        try env_map.put(a, declaration.GH_TOKEN_VAR, "ghp_primary_token");
+        try env_map.put(a, declaration.GITHUB_TOKEN_VAR, "ghp_fallback_token");
+        const lookup = tools.EnvLookup.fromMap(&env_map);
+        try std.testing.expectEqualStrings("ghp_primary_token", lookup.effectiveGithubToken().?);
+
+        var res = try tools.run(a, io, .github_api, .{
+            .url = "http://127.0.0.1:9/repos/o/r/releases",
+            .env_lookup = lookup,
+        });
+        defer res.deinit(a);
+
+        const stdin_txt = try tmp.dir.readFileAlloc(io, "curl.stdin", a, .limited(4096));
+        defer a.free(stdin_txt);
+        try std.testing.expect(std.mem.indexOf(u8, stdin_txt, "Authorization: Bearer ghp_primary_token") != null);
     }
 }
 

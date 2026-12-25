@@ -242,6 +242,25 @@ def _verify_quicksilver_mlx(python_bin: pathlib.Path, env: dict[str, str]) -> st
     return res.stdout.strip()
 
 
+# Many of MLX's tests draw random inputs without a seed. For some inputs MLX's own result differs from numpy's, for example the float16
+# quotient of divmod when it rounds up to a whole number. So each test starts from the same seed: one library gives one result.
+MLX_SEED = 0
+SEED_PLUGIN = f"""
+import random
+
+import pytest
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    import mlx.core as mx
+    import numpy as np
+    random.seed({MLX_SEED})
+    np.random.seed({MLX_SEED})
+    mx.random.seed({MLX_SEED})
+"""
+
+
 def run_mlx_suite(
     python_bin: pathlib.Path,
     tests_dir: pathlib.Path,
@@ -264,7 +283,11 @@ def run_mlx_suite(
     env["HOME"] = str(home_dir)
     env["COLUMNS"] = "4000"  # pytest cuts the error text at the width of the terminal
     prev_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{tests_dir}:{prev_pp}" if prev_pp else str(tests_dir)
+    plugin_dir = out_dir / "plugin"
+    plugin_dir.mkdir(exist_ok=True)
+    (plugin_dir / "qs_fixed_seed.py").write_text(SEED_PLUGIN, encoding="utf-8")
+    env["PYTHONPATH"] = f"{tests_dir}:{plugin_dir}:{prev_pp}" if prev_pp else f"{tests_dir}:{plugin_dir}"
+    print(f"mlx-suite: seed {MLX_SEED} for random, numpy.random and mx.random before each test", flush=True)
     print(f"mlx-suite: verified provider: {_verify_quicksilver_mlx(python_bin, env)}", flush=True)
 
     all_failures: dict[str, set[str]] = {}
@@ -276,7 +299,7 @@ def run_mlx_suite(
 
     for tf in test_files:
         cmd = [
-            str(python_bin), "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            str(python_bin), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "qs_fixed_seed",
             "-n", "1", "--max-worker-restart", "100",
             "-o", "faulthandler_timeout=60", "-o", "faulthandler_exit_on_timeout=true",
             "-rfE", "--tb=short", tf.name,

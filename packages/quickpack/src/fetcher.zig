@@ -28,6 +28,7 @@ const dep_manifest = @import("dep_manifest.zig");
 const tools = @import("tools.zig");
 const global_store = @import("global_store.zig");
 const receipt_mod = @import("receipt.zig");
+const release_fetch = @import("release_fetch.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1120,6 +1121,8 @@ pub const InstallOptions = struct {
     git_listings: ?*GitListingCache = null,
     /// Optional per-run in-memory HF revision cache shared across restarts.
     hf_revisions: ?*HfRevisionCache = null,
+    /// Optional per-run in-memory GitHub Releases API listing cache shared across deps (#1549).
+    release_listings: ?*release_fetch.ReleaseListingCache = null,
     /// Optional caller-owned Generation (when null, `installTransactional` opens one).
     gen: ?*activation.Generation = null,
     /// Calling command's legacy v1/v2 lockfile policy for `installTransactional`'s read.
@@ -1152,6 +1155,16 @@ pub const InstallOptions = struct {
     locked_source_sha256: ?[64]u8 = null,
     /// Internal: locked adapter string from snapshot paired with `locked_prepared_sha256`.
     locked_adapter: ?[]const u8 = null,
+    /// Optional GitHub Releases API base URL override (`QPK_GITHUB_API_URL`, #1549).
+    github_api_url: ?[]const u8 = null,
+    /// When true (`--from-source`), skip ready-built release archives and build from source (#1549).
+    from_source: bool = false,
+    /// Internal: tag bound during resolution (`bound.tag`) for release archive lookup (#1549).
+    bound_tag: ?[]const u8 = null,
+    /// Internal: locked release `tag` from snapshot (`LockEntry.tag`, #1549).
+    locked_tag: ?[]const u8 = null,
+    /// Internal: locked release `archive_sha256` from snapshot (`LockEntry.archive_sha256`, #1549).
+    locked_archive_sha256: ?[]const u8 = null,
     /// Internal: optional out-slot populated with the missing 64-hex digest on offline `StoreMiss`
     /// so `GraphResolver` can emit the full forward dependency chain without truncation.
     offline_miss_digest: ?*[64]u8 = null,
@@ -2267,6 +2280,92 @@ pub fn extractArchiveSubdirInStagingWithLimits(
     return try extractSubdirClean(allocator, io, stage_dir, subdir, install_rel, dep_name);
 }
 
+fn mapReleaseFetchErr(err: release_fetch.Error) FetchError {
+    return switch (err) {
+        release_fetch.Error.OutOfMemory => FetchError.OutOfMemory,
+        release_fetch.Error.InsecureUrl => FetchError.InsecureUrl,
+        release_fetch.Error.TagMoved => FetchError.RefMoved,
+        release_fetch.Error.ArchiveDigestMismatch => FetchError.HashMismatch,
+        release_fetch.Error.IoFailed => FetchError.IoFailed,
+        release_fetch.Error.ReleasePageLimitExceeded, release_fetch.Error.InvalidReleaseMetadata, release_fetch.Error.CommandFailed => FetchError.CommandFailed,
+    };
+}
+
+/// Verifies every release-pinned entry (`tag` / `archive_sha256`) in a locked section
+/// during `qpk install --frozen` (non-offline) using `GitListingCache` for remote tag
+/// lookup (`QPK-1` single owner) and `release_fetch` for release metadata/archive checks.
+pub fn verifyFrozenSectionReleasePins(
+    allocator: Allocator,
+    io: std.Io,
+    section: *const manifest.LockSection,
+    target_os: []const u8,
+    target_arch: []const u8,
+    from_source: bool,
+    api_base_opt: ?[]const u8,
+    tool_env: tools.EnvLookup,
+) FetchError!void {
+    var listings: GitListingCache = .{};
+    defer listings.deinit(allocator);
+
+    for (section.entries.items) |*entry| {
+        if (entry.source != .github) continue;
+        if (entry.tag == null) continue;
+        const slug = manifest.extractGithubSlug(entry.resolved) orelse entry.resolved;
+        const git_url = try std.fmt.allocPrint(allocator, "https://github.com/{s}.git", .{slug});
+        defer allocator.free(git_url);
+        const ls_out = try listings.getOrFetch(allocator, io, git_url, tool_env);
+        release_fetch.verifyFrozenEntryReleasePin(
+            allocator,
+            io,
+            entry,
+            slug,
+            git_url,
+            ls_out,
+            target_os,
+            target_arch,
+            from_source,
+            api_base_opt,
+            tool_env,
+        ) catch |err| return mapReleaseFetchErr(err);
+    }
+}
+
+fn extractArchiveRootInStagingWithLimits(
+    allocator: Allocator,
+    io: std.Io,
+    archive_path: []const u8,
+    install_rel: []const u8,
+    dep_name: []const u8,
+    staging_parent: []const u8,
+    limits: ArchiveLimits,
+) FetchError![64]u8 {
+    const kind = detectArchiveKind(archive_path) orelse return FetchError.UnsupportedArchive;
+
+    try validateArchiveWithLimits(allocator, io, archive_path, kind == .zip, limits);
+    defer pruneEmptyDir(allocator, staging_parent);
+    const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "relarc", dep_name);
+    defer allocator.free(stage_dir);
+    defer fsopen.deleteRelTreeBestEffort(allocator, stage_dir);
+
+    switch (kind) {
+        .tar_gz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_gz }),
+        .tar_xz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_xz }),
+        .tar_bz2 => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_bz2 }),
+        .tar => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar }),
+        .zip => try tools.runVoid(allocator, io, .zip_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir }),
+    }
+
+    try deleteRelTreeFsopen(allocator, install_rel);
+    try tools.runVoid(allocator, io, .copy_fs, .{
+        .copy_mode = .recursive_no_deref,
+        .copy_src = stage_dir,
+        .copy_dst = install_rel,
+    });
+    try admitTree(allocator, install_rel);
+    try runParanoidScan(allocator, install_rel, dep_name);
+    return try sha256Path(allocator, install_rel);
+}
+
 fn matchesAnyPattern(patterns: []const []u8, path: []const u8) bool {
     if (patterns.len == 0) return true;
     const base = if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[i + 1 ..] else path;
@@ -2437,7 +2536,15 @@ pub fn findMatchingRecord(
                 if (!rec.isRange()) continue;
                 if (dep.source == .github or dep.source == .git) {
                     const tag = rec.tag orelse continue;
-                    const parsed = semver.parseTagVersion(tag, scope_names, dep.subdir == null) orelse continue;
+                    const parsed = semver.parseTagVersion(tag, scope_names, dep.subdir == null) orelse blk_custom: {
+                        // A release-pinned lock entry (`entry.tag == rec.tag` + `archive_sha256`)
+                        // may carry a custom `package.tag_prefix` (e.g. `qpk-v0.7.0` for `quickpack`).
+                        const locked_tag = entry.tag orelse break :blk_custom null;
+                        if (entry.archive_sha256 == null or !std.mem.eql(u8, locked_tag, tag)) break :blk_custom null;
+                        const dash_v = std.mem.lastIndexOf(u8, tag, "-v") orelse break :blk_custom null;
+                        if (dash_v == 0) break :blk_custom null;
+                        break :blk_custom semver.parseTagVersion(tag, &.{tag[0..dash_v]}, false);
+                    } orelse continue;
                     var parsed_range = semver.Range.parse(allocator, ver_range) catch continue;
                     defer parsed_range.deinit(allocator);
                     if (!parsed_range.matches(parsed.version)) continue;
@@ -2479,6 +2586,8 @@ pub const BindTiers = struct {
     tier_c: []const []const u8 = &.{},
     peers: []const semver.Range = &.{},
     update_skip: bool = false,
+    github_api_url: ?[]const u8 = null,
+    release_listings: ?*release_fetch.ReleaseListingCache = null,
 };
 
 /// Replay-mode entry point to single-owner `bindEdge` (0 network).
@@ -2663,12 +2772,44 @@ pub fn bindEdge(
 
     const git_url = try depCloneUrlAlloc(allocator, dep);
     defer allocator.free(git_url);
-    const ls_out = try git_listings.getOrFetch(allocator, io, git_url, tool_env);
+    const raw_ls_out = try git_listings.getOrFetch(allocator, io, git_url, tool_env);
+    // Release-first SemVer resolution (#1549): when a `github:` repo has public releases,
+    // prefer tags that have a public release (ignoring drafts/prereleases) and also include
+    // any custom `package.tag_prefix` scopes advertised by those releases (e.g. `qpk` for `quickpack`).
+    var release_filtered_ls: ?[]u8 = null;
+    defer if (release_filtered_ls) |fl| allocator.free(fl);
+    var extra_prefixes: [][]u8 = &.{};
+    defer {
+        for (extra_prefixes) |p| allocator.free(p);
+        if (extra_prefixes.len > 0) allocator.free(extra_prefixes);
+    }
+    var eff_scope_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer eff_scope_list.deinit(allocator);
+    try eff_scope_list.appendSlice(allocator, scope_names);
+    if (dep.source == .github) {
+        if (dep.repo) |slug| {
+            var owned_pub_rels: ?[]release_fetch.PublicRelease = null;
+            defer if (owned_pub_rels) |rels| release_fetch.freePublicReleases(allocator, rels);
+            const pub_rels_opt: ?[]const release_fetch.PublicRelease = if (tiers.release_listings) |rc|
+                (rc.getOrFetch(allocator, io, slug, tiers.github_api_url, tool_env) catch |err| return mapReleaseFetchErr(err))
+            else blk_rels: {
+                owned_pub_rels = release_fetch.fetchPublicReleasesAlloc(allocator, io, slug, tiers.github_api_url, tool_env) catch |err| return mapReleaseFetchErr(err);
+                break :blk_rels owned_pub_rels;
+            };
+            if (pub_rels_opt) |rels| {
+                release_filtered_ls = try release_fetch.filterListingByPublicReleasesAlloc(allocator, raw_ls_out, rels);
+                extra_prefixes = try release_fetch.collectReleaseTagPrefixesForPackageAlloc(allocator, rels, scope_names);
+                for (extra_prefixes) |p| try eff_scope_list.append(allocator, p);
+            }
+        }
+    }
+    const ls_out = release_filtered_ls orelse raw_ls_out;
+    const eff_scopes = eff_scope_list.items;
     const allow_unscoped = dep.subdir == null;
 
     // Tier (a): pinned commits of the group (snapshot rev/HEAD + restart-computed commits).
     if (tiers.tier_a.len > 0) {
-        var match_a = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_a, &.{}, allow_unscoped) catch |err| switch (err) {
+        var match_a = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, eff_scopes, tiers.tier_a, &.{}, allow_unscoped) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             else => return FetchError.InvalidVersion,
         };
@@ -2706,7 +2847,7 @@ pub fn bindEdge(
 
     // Tier (b): commits of the group's snapshot slots (including v2 migration candidates).
     if (tiers.tier_b.len > 0) {
-        var match_b = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_b, &.{}, allow_unscoped) catch |err| switch (err) {
+        var match_b = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, eff_scopes, tiers.tier_b, &.{}, allow_unscoped) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             else => return FetchError.InvalidVersion,
         };
@@ -2728,7 +2869,7 @@ pub fn bindEdge(
 
     // Tier (c): bindings made in this run only, without a matching record.
     if (tiers.tier_c.len > 0) {
-        var match_c = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_c, &.{}, allow_unscoped) catch |err| switch (err) {
+        var match_c = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, eff_scopes, tiers.tier_c, &.{}, allow_unscoped) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             else => return FetchError.InvalidVersion,
         };
@@ -2749,7 +2890,7 @@ pub fn bindEdge(
     }
 
     // Fallback: peers (pending range edges of the group without a matching record), then highest version.
-    var match_fb = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, null, tiers.peers, allow_unscoped) catch |err| switch (err) {
+    var match_fb = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, eff_scopes, null, tiers.peers, allow_unscoped) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return FetchError.InvalidVersion,
     };
@@ -3345,6 +3486,8 @@ pub fn installDepWithOptions(
     defer standalone_git.deinit(allocator);
     var standalone_hf: HfRevisionCache = .{};
     defer standalone_hf.deinit(allocator);
+    var standalone_releases: release_fetch.ReleaseListingCache = .{};
+    defer standalone_releases.deinit(allocator);
     var empty_snap = manifest.Lockfile.init(allocator);
     defer empty_snap.deinit();
 
@@ -3360,7 +3503,11 @@ pub fn installDepWithOptions(
             base_id,
             "root:standalone",
             allow_res,
-            .{ .update_skip = options.allow_update },
+            .{
+                .update_skip = options.allow_update,
+                .github_api_url = options.github_api_url,
+                .release_listings = options.release_listings orelse &standalone_releases,
+            },
             options.git_listings orelse &standalone_git,
             options.hf_revisions orelse &standalone_hf,
             options.hf_api_base,
@@ -3372,6 +3519,8 @@ pub fn installDepWithOptions(
         if (standalone_bound) |*b| b.commit else null;
     const eff_fetch_ref: ?[]const u8 = options.bound_fetch_ref orelse
         if (standalone_bound) |*b| b.fetch_ref else eff_commit;
+    const eff_bound_tag: ?[]const u8 = options.bound_tag orelse
+        if (standalone_bound) |*b| b.tag else null;
 
     const cwd = std.Io.Dir.cwd();
     const store_root = std.mem.trimEnd(u8, options.store_root, "/");
@@ -3409,6 +3558,11 @@ pub fn installDepWithOptions(
     errdefer if (resolved) |r| allocator.free(r);
     var resolved_commit: ?[]u8 = null;
     errdefer if (resolved_commit) |c| allocator.free(c);
+    var resolved_tag: ?[]u8 = null;
+    errdefer if (resolved_tag) |t| allocator.free(t);
+    var resolved_archive_sha256: ?[]u8 = null;
+    errdefer if (resolved_archive_sha256) |h| allocator.free(h);
+    var skip_build_prebuilt = false;
 
     var url_dest_file: ?[]u8 = null;
     defer if (url_dest_file) |df| allocator.free(df);
@@ -3465,6 +3619,8 @@ pub fn installDepWithOptions(
                             computed_pre_digest = if (options.offline) locked_src else cloned_digest;
                             resolved = try depNormalizedLocationAlloc(allocator, dep);
                             if (eff_commit) |c| resolved_commit = try lowerHexAlloc(allocator, c);
+                            if (options.locked_tag) |lt| resolved_tag = try allocator.dupe(u8, lt);
+                            if (options.locked_archive_sha256) |la| resolved_archive_sha256 = try allocator.dupe(u8, la);
                         },
                         .miss => {
                             try deleteRelTreeFsopen(allocator, install_rel);
@@ -3577,33 +3733,127 @@ pub fn installDepWithOptions(
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
             const expected = try Expected.parse(bound_sha);
 
-            var verified = try fetchCheckout(
-                allocator,
-                io,
-                git_url,
-                target_ref,
-                expected,
-                if (dep.files.items.len > 0)
-                    .{ .files = dep.files.items }
-                else if (dep.subdir) |sd|
-                    .{ .subdir = sd }
-                else
-                    .full,
-                dep.name,
-                staging_parent,
-                options.tool_env,
-            );
-            defer verified.deinit(allocator, io);
-
-            if (dep.files.items.len > 0) {
-                try copyCheckoutSelection(allocator, io, verified, install_rel, dep.files.items);
-            } else if (dep.subdir) |sd| {
-                computed_pre_digest = try extractCheckoutSubdir(allocator, io, verified, sd, install_rel, dep.name);
-            } else {
-                try moveCheckoutInto(allocator, io, &verified, install_rel);
+            var fetched_from_release = false;
+            if (dep.source == .github and dep.files.items.len == 0) {
+                const candidate_tag = eff_bound_tag orelse options.locked_tag;
+                if (candidate_tag) |tag_s| {
+                    if (dep.repo) |slug| {
+                        var sel_opt: ?release_fetch.SelectedReleaseArchive = null;
+                        // Locked / replay installs (`!allow_resolution` with a locked tag) resolve
+                        // directly from GitHub's release asset download URL with 0 API listing calls (#1549).
+                        if (!options.allow_resolution and options.locked_tag != null) {
+                            sel_opt = release_fetch.resolveVerifiedArchiveDirect(
+                                allocator,
+                                io,
+                                slug,
+                                tag_s,
+                                expected.slice(),
+                                options.target_triple.os,
+                                options.target_triple.arch,
+                                options.from_source,
+                                options.github_api_url,
+                                options.tool_env,
+                            ) catch |err| return mapReleaseFetchErr(err);
+                        } else {
+                            var owned_rels: ?[]release_fetch.PublicRelease = null;
+                            defer if (owned_rels) |rs| release_fetch.freePublicReleases(allocator, rs);
+                            const pub_rels_opt: ?[]const release_fetch.PublicRelease = if (options.release_listings) |rc|
+                                (rc.getOrFetch(allocator, io, slug, options.github_api_url, options.tool_env) catch |err| return mapReleaseFetchErr(err))
+                            else blk_rs: {
+                                owned_rels = release_fetch.fetchPublicReleasesAlloc(allocator, io, slug, options.github_api_url, options.tool_env) catch |err| return mapReleaseFetchErr(err);
+                                break :blk_rs owned_rels;
+                            };
+                            if (pub_rels_opt) |rels| {
+                                for (rels) |*rel| {
+                                    if (!std.mem.eql(u8, rel.tag, tag_s)) continue;
+                                    sel_opt = release_fetch.resolveVerifiedArchiveForRelease(
+                                        allocator,
+                                        io,
+                                        rel,
+                                        expected.slice(),
+                                        options.target_triple.os,
+                                        options.target_triple.arch,
+                                        options.from_source,
+                                        options.tool_env,
+                                    ) catch |err| return mapReleaseFetchErr(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if (sel_opt) |*sel| {
+                            defer sel.deinit(allocator);
+                            if (!options.allow_resolution) {
+                                if (options.locked_archive_sha256) |locked_ash| {
+                                    if (!std.ascii.eqlIgnoreCase(&sel.sha256, locked_ash)) {
+                                        std.debug.print(
+                                            "qpk: locked release archive digest mismatch for '{s}' (locked={s}, remote={s})\n",
+                                            .{ dep.name, locked_ash, sel.sha256 },
+                                        );
+                                        return FetchError.HashMismatch;
+                                    }
+                                }
+                            }
+                            const dl_stage = try makeUniqueStagingDirIn(allocator, io, staging_parent, "reldl", dep.name);
+                            defer allocator.free(dl_stage);
+                            defer fsopen.deleteRelTreeBestEffort(allocator, dl_stage);
+                            const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, sel.asset_name });
+                            defer allocator.free(archive_file);
+                            try downloadVerified(allocator, io, sel.download_url, archive_file, &sel.sha256, options.tool_env);
+                            computed_pre_digest = try extractArchiveRootInStagingWithLimits(
+                                allocator,
+                                io,
+                                archive_file,
+                                install_rel,
+                                dep.name,
+                                staging_parent,
+                                archiveLimitsFor(dep),
+                            );
+                            resolved_commit = try lowerHexAlloc(allocator, expected.slice());
+                            resolved = try depNormalizedLocationAlloc(allocator, dep);
+                            // Write new `tag`/`archive_sha256` fields only during resolution (`lock`/`update`)
+                            // or when already present in the lockfile (#1549).
+                            if (options.allow_resolution or options.locked_tag != null or options.locked_archive_sha256 != null) {
+                                resolved_tag = try allocator.dupe(u8, sel.tag);
+                                resolved_archive_sha256 = try allocator.dupe(u8, &sel.sha256);
+                            }
+                            if (sel.is_prebuilt) skip_build_prebuilt = true;
+                            fetched_from_release = true;
+                        }
+                    }
+                }
             }
-            resolved_commit = try lowerHexAlloc(allocator, verified.commit);
-            resolved = try depNormalizedLocationAlloc(allocator, dep);
+
+            if (!fetched_from_release) {
+                var verified = try fetchCheckout(
+                    allocator,
+                    io,
+                    git_url,
+                    target_ref,
+                    expected,
+                    if (dep.files.items.len > 0)
+                        .{ .files = dep.files.items }
+                    else if (dep.subdir) |sd|
+                        .{ .subdir = sd }
+                    else
+                        .full,
+                    dep.name,
+                    staging_parent,
+                    options.tool_env,
+                );
+                defer verified.deinit(allocator, io);
+
+                if (dep.files.items.len > 0) {
+                    try copyCheckoutSelection(allocator, io, verified, install_rel, dep.files.items);
+                } else if (dep.subdir) |sd| {
+                    computed_pre_digest = try extractCheckoutSubdir(allocator, io, verified, sd, install_rel, dep.name);
+                } else {
+                    try moveCheckoutInto(allocator, io, &verified, install_rel);
+                }
+                resolved_commit = try lowerHexAlloc(allocator, verified.commit);
+                resolved = try depNormalizedLocationAlloc(allocator, dep);
+                if (options.locked_tag) |lt| resolved_tag = try allocator.dupe(u8, lt);
+                if (options.locked_archive_sha256) |la| resolved_archive_sha256 = try allocator.dupe(u8, la);
+            }
         },
         .hf => {
             const repo = dep.repo orelse return FetchError.MissingSourceField;
@@ -4075,7 +4325,8 @@ pub fn installDepWithOptions(
         }
     }
 
-    const ran_build = effective_build != null and options.run_builds;
+    const effective_run_dep_build = options.run_builds and !skip_build_prebuilt;
+    const ran_build = effective_build != null and effective_run_dep_build;
     var computed_build_key: ?[64]u8 = null;
     var built_hit_digest: ?[64]u8 = null;
     if (effective_build) |bcmd| {
@@ -4099,7 +4350,7 @@ pub fn installDepWithOptions(
         bcmd.writeDisplay(&cmd_disp_aw.writer) catch return FetchError.IoFailed;
         const bcmd_display = cmd_disp_aw.written();
 
-        if (options.request != null or (options.enforce_approval and options.run_builds)) {
+        if (options.request != null or (options.enforce_approval and effective_run_dep_build)) {
             if (options.request) |request| {
                 if (std.mem.eql(u8, request.name, slot_name)) {
                     request.digest = token;
@@ -4121,7 +4372,7 @@ pub fn installDepWithOptions(
                 };
             }
         }
-        if (options.run_builds) {
+        if (effective_run_dep_build) {
             if (!options.rebuild) {
                 if (options.global_store) |gs| {
                     const btmp = try makeUniqueStagingDirIn(allocator, io, staging_parent, "sbuilt", dep.name);
@@ -4354,6 +4605,8 @@ pub fn installDepWithOptions(
         .subdir = subdir_dup,
         .base_identity_sha256 = base_id,
         .commit = resolved_commit,
+        .tag = resolved_tag,
+        .archive_sha256 = resolved_archive_sha256,
         .adapter = resolved_adapter,
         .patches = applied_patches,
         .limits = dep.archive_limits,
@@ -4723,6 +4976,8 @@ const GraphResolver = struct {
     owned_git_listings: GitListingCache = .{},
     /// Reused per-run HF revision cache (owned only if caller did not supply `options.hf_revisions`).
     owned_hf_revisions: HfRevisionCache = .{},
+    /// Reused per-run GitHub Releases API cache (owned only if caller did not supply `options.release_listings`).
+    owned_release_listings: release_fetch.ReleaseListingCache = .{},
     /// Cache of staged trees keyed by `slot_key_hex`, reused across restart walks.
     staged_cache_root: ?[]u8 = null,
     staged_cache: std.StringHashMapUnmanaged(CachedSlot) = .empty,
@@ -4745,6 +5000,10 @@ const GraphResolver = struct {
 
     fn hfRevisions(self: *GraphResolver) *HfRevisionCache {
         return self.options.hf_revisions orelse &self.owned_hf_revisions;
+    }
+
+    fn releaseListings(self: *GraphResolver) *release_fetch.ReleaseListingCache {
+        return self.options.release_listings orelse &self.owned_release_listings;
     }
 
     fn clearWalkState(self: *GraphResolver) void {
@@ -4801,6 +5060,7 @@ const GraphResolver = struct {
         self.seen_vectors.deinit(a);
         self.owned_git_listings.deinit(a);
         self.owned_hf_revisions.deinit(a);
+        self.owned_release_listings.deinit(a);
         {
             var cit = self.staged_cache.iterator();
             while (cit.next()) |kv| {
@@ -5391,6 +5651,8 @@ const GraphResolver = struct {
                 .tier_c = tc_slice,
                 .peers = peers.items,
                 .update_skip = self.edgeUpdateSkipped(requester_from, base_id, want),
+                .github_api_url = self.options.github_api_url,
+                .release_listings = self.releaseListings(),
             },
             self.gitListings(),
             self.hfRevisions(),
@@ -5479,6 +5741,8 @@ const GraphResolver = struct {
         var locked_prep: ?[64]u8 = null;
         var locked_src: ?[64]u8 = null;
         var locked_adapter: ?[]const u8 = null;
+        var locked_tag: ?[]const u8 = null;
+        var locked_archive_sha: ?[]const u8 = null;
         if (!self.options.allow_update) {
             for (self.snapshot.entries.items) |*se| {
                 if (se.kind != dep.kind or se.source != dep.source) continue;
@@ -5499,6 +5763,8 @@ const GraphResolver = struct {
                     locked_src = locked_prep;
                 }
                 locked_adapter = se.adapter;
+                locked_tag = se.tag;
+                locked_archive_sha = se.archive_sha256;
                 break;
             }
         }
@@ -5555,12 +5821,18 @@ const GraphResolver = struct {
                     .build_path = self.options.build_path,
                     .git_listings = self.gitListings(),
                     .hf_revisions = self.hfRevisions(),
+                    .release_listings = self.releaseListings(),
                     .global_store = self.options.global_store,
                     .offline = self.options.offline,
                     .clone_mode_reported = self.options.clone_mode_reported,
                     .locked_prepared_sha256 = locked_prep,
                     .locked_source_sha256 = locked_src,
                     .locked_adapter = locked_adapter,
+                    .github_api_url = self.options.github_api_url,
+                    .from_source = self.options.from_source,
+                    .bound_tag = bound.tag,
+                    .locked_tag = locked_tag,
+                    .locked_archive_sha256 = locked_archive_sha,
                     .offline_miss_digest = &offline_miss_digest,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
@@ -5643,6 +5915,7 @@ const GraphResolver = struct {
                     .build_path = self.options.build_path,
                     .git_listings = self.gitListings(),
                     .hf_revisions = self.hfRevisions(),
+                    .release_listings = self.releaseListings(),
                     .rebuild = self.options.rebuild,
                     .global_store = self.options.global_store,
                     .offline = self.options.offline,
@@ -5652,6 +5925,11 @@ const GraphResolver = struct {
                     .locked_prepared_sha256 = locked_prep,
                     .locked_source_sha256 = locked_src,
                     .locked_adapter = locked_adapter,
+                    .github_api_url = self.options.github_api_url,
+                    .from_source = self.options.from_source,
+                    .bound_tag = bound.tag,
+                    .locked_tag = locked_tag,
+                    .locked_archive_sha256 = locked_archive_sha,
                     .offline_miss_digest = &offline_miss_digest,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
@@ -5992,6 +6270,8 @@ const GraphResolver = struct {
                         .tier_c = tc_slice,
                         .peers = &.{},
                         .update_skip = false,
+                        .github_api_url = self.options.github_api_url,
+                        .release_listings = self.releaseListings(),
                     },
                     self.gitListings(),
                     self.hfRevisions(),
@@ -6276,10 +6556,13 @@ pub fn installManifestDeps(
     defer shared_git.deinit(allocator);
     var shared_hf: HfRevisionCache = .{};
     defer shared_hf.deinit(allocator);
+    var shared_releases: release_fetch.ReleaseListingCache = .{};
+    defer shared_releases.deinit(allocator);
 
     var eff_opts = options;
     if (eff_opts.git_listings == null) eff_opts.git_listings = &shared_git;
     if (eff_opts.hf_revisions == null) eff_opts.hf_revisions = &shared_hf;
+    if (eff_opts.release_listings == null) eff_opts.release_listings = &shared_releases;
 
     const triple = eff_opts.target_triple;
 
@@ -8209,6 +8492,8 @@ pub fn installTransactional(
     defer shared_git.deinit(allocator);
     var shared_hf: HfRevisionCache = .{};
     defer shared_hf.deinit(allocator);
+    var shared_releases: release_fetch.ReleaseListingCache = .{};
+    defer shared_releases.deinit(allocator);
 
     // Open per-user shared store under a single `LOCK_SH` for the entire transaction (#1272).
     var gs_opt: ?global_store.GlobalStore = if (options.use_shared_store and options.request == null)
@@ -8264,6 +8549,7 @@ pub fn installTransactional(
     opts.rebuilt_refreshes = &rebuilt_refreshes;
     if (opts.git_listings == null) opts.git_listings = &shared_git;
     if (opts.hf_revisions == null) opts.hf_revisions = &shared_hf;
+    if (opts.release_listings == null) opts.release_listings = &shared_releases;
 
     var did_full_walk = !is_partial;
 
@@ -10459,7 +10745,7 @@ test "GraphResolver: Bug 4 companion — SemVer range edge whose group tier (a) 
     try std.testing.expectEqualStrings(c1, picked.commit.?);
 }
 
-test "error-path: openGenerationWrite, openGenerationRead, recoverProject" {
+test "error-path: openGenerationWrite, openGenerationRead, recoverProject, extractArchiveRootInStagingWithLimits, verifyFrozenSectionReleasePins" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -10484,6 +10770,16 @@ test "error-path: openGenerationWrite, openGenerationRead, recoverProject" {
                 gr.deinit();
             }
             _ = try recoverProject(a, io_h);
+            if (extractArchiveRootInStagingWithLimits(a, io_h, "missing.unknown", "out", "demo", ".staging", .{})) |_| {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+            var empty_sec: manifest.LockSection = .{
+                .key = @constCast("cpu/macos/arm64"),
+                .backend = @constCast("cpu"),
+                .os = @constCast("macos"),
+                .arch = @constCast("arm64"),
+            };
+            try verifyFrozenSectionReleasePins(a, io_h, &empty_sec, "macos", "arm64", false, null, .{});
         }
     }.runAll, .{io});
     try std.testing.expect(runs >= 2);

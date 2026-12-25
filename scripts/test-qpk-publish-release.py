@@ -1,0 +1,1020 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""End-to-end local GitHub stand-in tests for #1549 (`qpk publish --apply` + pinned consumer install).
+
+Covers:
+  T1: --check plan (zero mutations), non-TTY --yes gate, dirty worktree refusal,
+      non-default branch refusal, full publish with real SSH-signed annotated tag,
+      source tarball license/notice inclusion, release.json, SHA256SUMS + SHA256SUMS.sig.
+  T2: Crash after every step (after tag push, after draft create, after asset upload)
+      and clean idempotent resume on the second run.
+  T3: Immutability refusals: already-public version, tampered draft asset, corrupted
+      re-download asset (draft stays unpublished), moved remote tag.
+  T4: Multi-package monorepo isolation: one package fails, the other completes cleanly,
+      nothing is left half-public.
+  T5: Publish -> consumer install round-trip: `^` range chooses public release (ignoring draft),
+      lockfile v5 records `tag` + `archive_sha256`, `--frozen` passes, then fails closed after
+      asset mutation or tag move; ready-built asset selection vs `--from-source`.
+  T6: `package.tag_prefix` custom tag prefix (e.g. `tag_prefix: qpk` -> `qpk-v0.1.0`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_releases_fixture import build_paginated_releases
+
+APACHE_TEXT = (
+    "Apache License\n"
+    "Version 2.0, January 2004\n"
+    "http://www.apache.org/licenses/\n"
+)
+
+
+class StandInState:
+    def __init__(self, repo_slug: str, storage_dir: str, remote_dir: str):
+        self.repo_slug = repo_slug
+        self.storage_dir = storage_dir
+        self.remote_dir = remote_dir
+        self.lock = threading.Lock()
+        # tag -> {"tag_name": str, "isDraft": bool, "prerelease": bool, "targetCommitish": str, "assets": {name: path}}
+        self.releases: dict[str, dict] = {}
+        self.fail_on: dict[tuple[str, str], str] = {}
+        self.corrupt_download: set[tuple[str, str]] = set()
+        self.releases_http_override: int | None = None
+        self.releases_http_headers: dict[str, str] = {}
+        self.releases_infinite_link: bool = False
+        self.paginated_prefix_entries: list[dict] = []
+        self.releases_api_hits: int = 0
+        self.releases_api_page1_hits: int = 0
+        self.releases_api_auth_headers: list[str | None] = []
+        self.tag_verify_hits: int = 0
+        self.tag_verify_override: dict | None = None
+
+    def asset_path(self, tag: str, name: str) -> str:
+        d = os.path.join(self.storage_dir, tag)
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, name)
+
+
+def start_standin_server(state: StandInState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code: int, obj, extra_headers: dict[str, str] | None = None):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            base_url = self.headers.get("X-Standin-Base") or f"http://127.0.0.1:{self.server.server_port}"
+
+            if path == f"/repos/{state.repo_slug}/releases":
+                per_page = int(qs.get("per_page", ["100"])[0])
+                page = int(qs.get("page", ["1"])[0])
+                with state.lock:
+                    state.releases_api_hits += 1
+                    if page == 1:
+                        state.releases_api_page1_hits += 1
+                    state.releases_api_auth_headers.append(self.headers.get("Authorization"))
+                    if state.releases_http_override is not None:
+                        self._send_json(
+                            state.releases_http_override,
+                            {"message": "API rate limit exceeded"},
+                            extra_headers=dict(state.releases_http_headers),
+                        )
+                        return
+                    if state.releases_infinite_link:
+                        next_url = f"{base_url}/repos/{state.repo_slug}/releases?per_page={per_page}&page={page + 1}"
+                        self._send_json(
+                            200,
+                            [{"tag_name": f"loop-v0.{page}.0", "draft": False, "prerelease": False, "assets": []}],
+                            extra_headers={"Link": f'<{next_url}>; rel="next"'},
+                        )
+                        return
+                    all_entries = list(state.paginated_prefix_entries)
+                    for tag, rel in sorted(state.releases.items()):
+                        assets = []
+                        for aname in sorted(rel["assets"].keys()):
+                            assets.append({
+                                "name": aname,
+                                "browser_download_url": f"{base_url}/download/{urllib.parse.quote(tag)}/{urllib.parse.quote(aname)}",
+                            })
+                        all_entries.append({
+                            "tag_name": tag,
+                            "draft": rel["isDraft"],
+                            "prerelease": bool(rel.get("prerelease", False)),
+                            "target_commitish": rel["targetCommitish"],
+                            "assets": assets,
+                        })
+                start = (page - 1) * per_page
+                page_items = all_entries[start : start + per_page]
+                headers = {}
+                if start + per_page < len(all_entries):
+                    next_url = f"{base_url}/repos/{state.repo_slug}/releases?per_page={per_page}&page={page + 1}"
+                    headers["Link"] = f'<{next_url}>; rel="next"'
+                self._send_json(200, page_items, extra_headers=headers)
+                return
+
+            tag_api_prefix = f"/repos/{state.repo_slug}/git/tags/"
+            if path.startswith(tag_api_prefix):
+                tag_sha = path[len(tag_api_prefix):]
+                with state.lock:
+                    state.tag_verify_hits += 1
+                    override = dict(state.tag_verify_override) if state.tag_verify_override is not None else None
+                cat = subprocess.run(
+                    ["git", "--git-dir", state.remote_dir, "cat-file", "tag", tag_sha],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                )
+                if cat.returncode != 0:
+                    self._send_json(404, {"message": "Not Found"})
+                    return
+                obj_sha = ""
+                obj_type = ""
+                for line in cat.stdout.splitlines():
+                    if line.startswith("object "):
+                        obj_sha = line.split(" ", 1)[1].strip()
+                    elif line.startswith("type "):
+                        obj_type = line.split(" ", 1)[1].strip()
+                    elif line == "":
+                        break
+                has_sig = (
+                    "-----BEGIN SSH SIGNATURE-----" in cat.stdout
+                    or "-----BEGIN PGP SIGNATURE-----" in cat.stdout
+                )
+                verified = has_sig
+                reason = "valid" if has_sig else "unsigned"
+                if override is not None:
+                    if "object_sha" in override:
+                        obj_sha = override["object_sha"]
+                    if "object_type" in override:
+                        obj_type = override["object_type"]
+                    if "verified" in override:
+                        verified = bool(override["verified"])
+                    if "reason" in override:
+                        reason = override["reason"]
+                self._send_json(
+                    200,
+                    {
+                        "sha": tag_sha,
+                        "object": {"type": obj_type, "sha": obj_sha},
+                        "verification": {"verified": verified, "reason": reason},
+                    },
+                )
+                return
+
+            if path.startswith("/download/"):
+                parts = path[len("/download/"):].split("/", 1)
+                if len(parts) != 2:
+                    self.send_error(404)
+                    return
+                tag = urllib.parse.unquote(parts[0])
+                aname = urllib.parse.unquote(parts[1])
+                with state.lock:
+                    rel = state.releases.get(tag)
+                    if not rel or aname not in rel["assets"]:
+                        self.send_error(404)
+                        return
+                    fpath = rel["assets"][aname]
+                    corrupt = (tag, aname) in state.corrupt_download
+                with open(fpath, "rb") as f:
+                    data = f.read()
+                if corrupt:
+                    data = data + b"CORRUPTED"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            if path.startswith("/_gh/view/"):
+                tag = urllib.parse.unquote(path[len("/_gh/view/"):])
+                with state.lock:
+                    rel = state.releases.get(tag)
+                    if not rel:
+                        self._send_json(404, {"error": "not found"})
+                        return
+                    resp = {
+                        "tagName": tag,
+                        "isDraft": rel["isDraft"],
+                        "targetCommitish": rel["targetCommitish"],
+                        "assets": [{"name": k} for k in sorted(rel["assets"].keys())],
+                    }
+                self._send_json(200, resp)
+                return
+
+            self.send_error(404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b""
+            path = urllib.parse.urlparse(self.path).path
+
+            if path == "/_gh/create":
+                req = json.loads(raw.decode("utf-8"))
+                tag = req["tag"]
+                with state.lock:
+                    err = state.fail_on.pop(("create", tag), None)
+                    if err:
+                        self._send_json(500, {"error": err})
+                        return
+                    if tag in state.releases:
+                        self._send_json(422, {"error": "already exists"})
+                        return
+                    state.releases[tag] = {
+                        "tag_name": tag,
+                        "isDraft": bool(req.get("draft", True)),
+                        "targetCommitish": req.get("target", ""),
+                        "assets": {},
+                    }
+                self._send_json(201, {"ok": True})
+                return
+
+            if path.startswith("/_gh/upload/"):
+                parts = path[len("/_gh/upload/"):].split("/", 1)
+                tag = urllib.parse.unquote(parts[0])
+                aname = urllib.parse.unquote(parts[1])
+                with state.lock:
+                    err = state.fail_on.pop(("upload", tag), None)
+                    if err:
+                        self._send_json(500, {"error": err})
+                        return
+                    rel = state.releases.get(tag)
+                    if not rel:
+                        self._send_json(404, {"error": "missing release"})
+                        return
+                    if not rel["isDraft"]:
+                        self._send_json(403, {"error": "immutable public release"})
+                        return
+                    dest = state.asset_path(tag, aname)
+                    with open(dest, "wb") as f:
+                        f.write(raw)
+                    rel["assets"][aname] = dest
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/_gh/publish":
+                req = json.loads(raw.decode("utf-8"))
+                tag = req["tag"]
+                with state.lock:
+                    err = state.fail_on.pop(("publish", tag), None)
+                    if err:
+                        self._send_json(500, {"error": err})
+                        return
+                    rel = state.releases.get(tag)
+                    if not rel:
+                        self._send_json(404, {"error": "missing release"})
+                        return
+                    rel["isDraft"] = False
+                self._send_json(200, {"ok": True})
+                return
+
+            self.send_error(404)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv
+
+
+def write_mock_gh(bin_dir: str, port: int, log_path: str):
+    gh_path = os.path.join(bin_dir, "gh")
+    script = f"""#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.parse, urllib.request
+
+BASE = "http://127.0.0.1:{port}"
+LOG_PATH = {log_path!r}
+args = sys.argv[1:]
+with open(LOG_PATH, "a", encoding="utf-8") as lf:
+    lf.write(json.dumps({{
+        "args": args,
+        "GH_TOKEN": os.environ.get("GH_TOKEN"),
+        "GITHUB_TOKEN": os.environ.get("GITHUB_TOKEN"),
+        "GH_REPO": os.environ.get("GH_REPO"),
+    }}) + "\\n")
+if args == ["--version"]:
+    print("gh version 2.60.0-standin")
+    sys.exit(0)
+if len(args) < 2 or args[0] != "release":
+    sys.stderr.write("mock gh: unsupported args: " + repr(args) + "\\n")
+    sys.exit(2)
+
+sub = args[1]
+if sub == "view":
+    tag = args[2]
+    try:
+        with urllib.request.urlopen(f"{{BASE}}/_gh/view/{{urllib.parse.quote(tag)}}") as r:
+            sys.stdout.write(r.read().decode("utf-8"))
+            sys.exit(0)
+    except urllib.error.HTTPError as e:
+        sys.stderr.write(f"release not found: {{tag}} ({{e.code}})\\n")
+        sys.exit(1)
+
+if sub == "create":
+    tag = args[2]
+    draft = "--draft" in args
+    target = ""
+    if "--target" in args:
+        target = args[args.index("--target") + 1]
+    data = json.dumps({{"tag": tag, "draft": draft, "target": target}}).encode("utf-8")
+    req = urllib.request.Request(f"{{BASE}}/_gh/create", data=data, method="POST")
+    try:
+        with urllib.request.urlopen(req):
+            sys.exit(0)
+    except urllib.error.HTTPError as e:
+        sys.stderr.write(e.read().decode("utf-8", "replace") + "\\n")
+        sys.exit(1)
+
+if sub == "upload":
+    tag = args[2]
+    files = []
+    i = 3
+    while i < len(args):
+        if args[i] == "--repo":
+            i += 2
+            continue
+        if args[i].startswith("-"):
+            i += 1
+            continue
+        files.append(args[i])
+        i += 1
+    for fpath in files:
+        name = os.path.basename(fpath)
+        with open(fpath, "rb") as f:
+            payload = f.read()
+        req = urllib.request.Request(
+            f"{{BASE}}/_gh/upload/{{urllib.parse.quote(tag)}}/{{urllib.parse.quote(name)}}",
+            data=payload,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req):
+                pass
+        except urllib.error.HTTPError as e:
+            sys.stderr.write(e.read().decode("utf-8", "replace") + "\\n")
+            sys.exit(1)
+    sys.exit(0)
+
+if sub == "download":
+    tag = args[2]
+    out_dir = args[args.index("--dir") + 1]
+    os.makedirs(out_dir, exist_ok=True)
+    with urllib.request.urlopen(f"{{BASE}}/_gh/view/{{urllib.parse.quote(tag)}}") as r:
+        meta = json.loads(r.read().decode("utf-8"))
+    for a in meta.get("assets", []):
+        aname = a["name"]
+        url = f"{{BASE}}/download/{{urllib.parse.quote(tag)}}/{{urllib.parse.quote(aname)}}"
+        with urllib.request.urlopen(url) as dr:
+            with open(os.path.join(out_dir, aname), "wb") as wf:
+                wf.write(dr.read())
+    sys.exit(0)
+
+if sub == "edit":
+    tag = args[2]
+    if "--draft=false" in args:
+        data = json.dumps({{"tag": tag}}).encode("utf-8")
+        req = urllib.request.Request(f"{{BASE}}/_gh/publish", data=data, method="POST")
+        try:
+            with urllib.request.urlopen(req):
+                sys.exit(0)
+        except urllib.error.HTTPError as e:
+            sys.stderr.write(e.read().decode("utf-8", "replace") + "\\n")
+            sys.exit(1)
+    sys.exit(0)
+
+sys.stderr.write("mock gh: unhandled subcommand " + sub + "\\n")
+sys.exit(2)
+"""
+    with open(gh_path, "w") as f:
+        f.write(script)
+    os.chmod(gh_path, 0o755)
+
+
+def write_api_redirect_curl(bin_dir: str, real_curl: str, port: int):
+    """Test-only curl shim redirecting api.github.com & github.com/<slug>/releases/download -> local stand-in."""
+    curl_path = os.path.join(bin_dir, "curl")
+    script = f"""#!/usr/bin/env python3
+import os, sys
+raw_args = sys.argv[1:]
+rewrote_api = any("https://api.github.com" in a for a in raw_args)
+args = [
+    a.replace("https://api.github.com", "http://127.0.0.1:{port}")
+     .replace("https://github.com/demo/monorepo/releases/download", "http://127.0.0.1:{port}/download")
+    for a in raw_args
+]
+cleaned = []
+i = 0
+while i < len(args):
+    if args[i] in ("--proto", "--proto-redir") and i + 1 < len(args) and args[i + 1] == "=https":
+        cleaned.extend([args[i], "=http"])
+        i += 2
+        continue
+    cleaned.append(args[i])
+    i += 1
+if rewrote_api:
+    cleaned = cleaned[:1] + ["-H", "X-Standin-Base: https://api.github.com"] + cleaned[1:]
+os.execv({real_curl!r}, [{real_curl!r}] + cleaned)
+"""
+    with open(curl_path, "w") as f:
+        f.write(script)
+    os.chmod(curl_path, 0o755)
+
+
+def run_cmd(cmd, cwd=None, env=None, check=True):
+    p = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise AssertionError(f"cmd failed (rc={p.returncode}): {cmd}\nSTDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}")
+    return p
+
+
+def init_signed_repo(work: str, remote_dir: str, repo_dir: str, ssh_key: str, allowed_signers: str):
+    run_cmd(["git", "init", "--bare", "-b", "main", remote_dir])
+    os.makedirs(repo_dir, exist_ok=True)
+    run_cmd(["git", "init", "-b", "main"], cwd=repo_dir)
+    run_cmd(["git", "config", "user.name", "Release Tester"], cwd=repo_dir)
+    run_cmd(["git", "config", "user.email", "release@example.invalid"], cwd=repo_dir)
+    run_cmd(["git", "config", "gpg.format", "ssh"], cwd=repo_dir)
+    run_cmd(["git", "config", "user.signingkey", ssh_key], cwd=repo_dir)
+    run_cmd(["git", "config", "gpg.ssh.allowedSignersFile", allowed_signers], cwd=repo_dir)
+    run_cmd(["git", "config", "commit.gpgsign", "false"], cwd=repo_dir)
+    run_cmd(["git", "remote", "add", "origin", "https://github.com/demo/monorepo.git"], cwd=repo_dir)
+    run_cmd(["git", "config", f"url.file://{remote_dir}.insteadOf", "https://github.com/demo/monorepo.git"], cwd=repo_dir)
+
+
+def main():
+    qpk = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "zig-out", "bin", "qpk"))
+    assert os.access(qpk, os.X_OK), f"missing qpk binary: {qpk}"
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+    work = os.path.realpath(tempfile.mkdtemp(prefix="test-qpk-publish-rel."))
+    try:
+        ssh_key = os.path.join(work, "id_ed25519")
+        run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ssh_key])
+        allowed_signers = os.path.join(work, "allowed_signers")
+        pub_ssh = open(ssh_key + ".pub", "r", encoding="utf-8").read().strip()
+        with open(allowed_signers, "w", encoding="utf-8") as sf:
+            sf.write(f"release@example.invalid {pub_ssh}\n")
+
+        # Generate an OpenSSL signing key for SHA256SUMS.sig test
+        sign_priv = os.path.join(work, "release-sign.pem")
+        sign_pub = os.path.join(work, "release-pub.pem")
+        run_cmd(["openssl", "genrsa", "-out", sign_priv, "2048"])
+        run_cmd(["openssl", "rsa", "-in", sign_priv, "-pubout", "-out", sign_pub])
+
+        storage = os.path.join(work, "standin-storage")
+        os.makedirs(storage)
+        remote_dir = os.path.join(work, "remote.git")
+        repo_dir = os.path.join(work, "monorepo")
+        state = StandInState("demo/monorepo", storage, remote_dir)
+        srv = start_standin_server(state)
+        port = srv.server_port
+        api_url = f"http://127.0.0.1:{port}"
+
+        mock_bin = os.path.join(work, "mock-bin")
+        os.makedirs(mock_bin)
+        gh_log = os.path.join(work, "gh.jsonl")
+        write_mock_gh(mock_bin, port, gh_log)
+
+        base_env = os.environ.copy()
+        base_env["HOME"] = os.path.join(work, "home")
+        base_env["QUICKPACK_HOME"] = os.path.join(work, "qpk-home")
+        os.makedirs(base_env["HOME"], exist_ok=True)
+        os.makedirs(base_env["QUICKPACK_HOME"], exist_ok=True)
+        base_env["PATH"] = mock_bin + ":" + base_env.get("PATH", "/usr/bin:/bin")
+        base_env["QPK_GITHUB_API_URL"] = api_url
+        base_env["GIT_ALLOW_PROTOCOL"] = "file"
+        # Exercise GH_TOKEN pass-through and GH_REPO stripping (#1549 review items 2 & 10)
+        base_env["GH_TOKEN"] = "ghs_test_token_1549"
+        base_env["GH_REPO"] = "evil/hijack"
+
+        # ── Build monorepo with pkg-a (0.1.0), pkg-b (0.2.0), and custom-prefix pkg-qpk (tag_prefix: qpk) ──
+        init_signed_repo(work, remote_dir, repo_dir, ssh_key, allowed_signers)
+
+        with open(os.path.join(repo_dir, "LICENSE"), "w") as f:
+            f.write(APACHE_TEXT)
+        with open(os.path.join(repo_dir, "NOTICE"), "w") as f:
+            f.write("Demo Notice\n")
+        with open(os.path.join(repo_dir, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: demo-root\n  version: 0.1.0\n  license: Apache-2.0\n  publish: false\n")
+
+        for rel_path, yaml_body in [
+            ("packages/pkg-a", "package:\n  name: pkg-a\n  version: 0.1.0\n  license: Apache-2.0\n"),
+            ("packages/pkg-b", "package:\n  name: pkg-b\n  version: 0.2.0\n  license: Apache-2.0\n"),
+            ("packages/pkg-qpk", "package:\n  name: pkg-qpk\n  tag_prefix: qpk\n  version: 0.3.0\n  license: Apache-2.0\n"),
+        ]:
+            pdir = os.path.join(repo_dir, rel_path)
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "quickpack.yaml"), "w") as f:
+                f.write(yaml_body)
+            with open(os.path.join(pdir, "hello.txt"), "w") as f:
+                f.write(f"hello from {rel_path}\n")
+
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "initial monorepo"], cwd=repo_dir)
+        run_cmd(["git", "push", "-u", "origin", "main"], cwd=repo_dir)
+        head_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+
+        # ── T1a: --check creates 0 tags and 0 releases ──
+        r_chk = run_cmd([qpk, "publish", "--check"], cwd=repo_dir, env=base_env)
+        assert "ok pkg-a-v0.1.0" in r_chk.stdout, r_chk.stdout
+        assert "ok pkg-b-v0.2.0" in r_chk.stdout, r_chk.stdout
+        assert "ok qpk-v0.3.0" in r_chk.stdout, r_chk.stdout
+        assert len(state.releases) == 0
+        print("PASS T1a: --check validates packages with <pkg>-v<ver> and package.tag_prefix without mutating")
+
+        # ── T1b: non-TTY without --yes refused ──
+        r_noyes = run_cmd([qpk, "publish", "--apply", "--package", "pkg-a"], cwd=repo_dir, env=base_env, check=False)
+        assert r_noyes.returncode != 0 and "--yes" in r_noyes.stderr
+        print("PASS T1b: non-TTY --apply without --yes fails closed")
+
+        # ── T1c: dirty worktree refused ──
+        dirty_file = os.path.join(repo_dir, "untracked.tmp")
+        with open(dirty_file, "w") as f:
+            f.write("dirty\n")
+        r_dirty = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-a"], cwd=repo_dir, env=base_env, check=False)
+        os.remove(dirty_file)
+        assert r_dirty.returncode != 0 and "not clean" in r_dirty.stderr
+        print("PASS T1c: dirty worktree fails closed")
+
+        # ── T1d: non-default branch refused ──
+        run_cmd(["git", "checkout", "-b", "feature/not-main"], cwd=repo_dir)
+        r_br = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-a"], cwd=repo_dir, env=base_env, check=False)
+        run_cmd(["git", "checkout", "main"], cwd=repo_dir)
+        run_cmd(["git", "branch", "-D", "feature/not-main"], cwd=repo_dir)
+        assert r_br.returncode != 0 and "default branch is 'main'" in r_br.stderr
+        print("PASS T1d: non-default branch fails closed")
+
+        # ── T1e: full publish of pkg-a with --sign-key + SSH-signed tag + LICENSE/NOTICE in tarball ──
+        r_pub = run_cmd(
+            [qpk, "publish", "--apply", "--yes", "--package", "pkg-a", "--sign-key", sign_priv],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        assert "published pkg-a-v0.1.0" in r_pub.stdout, r_pub.stdout
+        rel_a = state.releases["pkg-a-v0.1.0"]
+        assert rel_a["isDraft"] is False
+        assert rel_a["targetCommitish"] == head_sha
+        for expected_asset in ["pkg-a-0.1.0-source.tar.gz", "release.json", "SHA256SUMS", "SHA256SUMS.sig"]:
+            assert expected_asset in rel_a["assets"], f"missing {expected_asset}"
+        # Verify signed tag object contains SSH SIGNATURE
+        tag_obj = run_cmd(["git", "cat-file", "-p", "refs/tags/pkg-a-v0.1.0"], cwd=repo_dir).stdout
+        assert "-----BEGIN SSH SIGNATURE-----" in tag_obj, tag_obj
+        # Verify OpenSSL signature on SHA256SUMS
+        run_cmd([
+            "openssl", "dgst", "-sha256", "-verify", sign_pub,
+            "-signature", rel_a["assets"]["SHA256SUMS.sig"],
+            rel_a["assets"]["SHA256SUMS"],
+        ])
+        # Verify LICENSE & NOTICE included inside source tarball
+        with tarfile.open(rel_a["assets"]["pkg-a-0.1.0-source.tar.gz"], "r:gz") as tf:
+            names = [m.name.lstrip("./") for m in tf.getmembers()]
+            assert "LICENSE" in names and "NOTICE" in names and "quickpack.yaml" in names, names
+        print("PASS T1e: full publish with SSH-signed tag, LICENSE/NOTICE in tarball, release.json, SHA256SUMS.sig")
+
+        # ── T3a: already-public version refused ──
+        r_dup = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-a"], cwd=repo_dir, env=base_env, check=False)
+        assert r_dup.returncode != 0 and "already public" in r_dup.stderr
+        print("PASS T3a: re-publishing public version refused")
+
+        # ── T2: crash after EVERY step on pkg-qpk (tag_prefix: qpk -> qpk-v0.3.0) & clean resume ──
+        # Crash 1: fail at draft create (tag already pushed!)
+        state.fail_on[("create", "qpk-v0.3.0")] = "injected crash after tag push"
+        r_c1 = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-qpk"], cwd=repo_dir, env=base_env, check=False)
+        assert r_c1.returncode != 0
+        assert "qpk-v0.3.0" not in state.releases
+
+        # Crash 2: fail at upload (draft created, no assets yet!)
+        state.fail_on[("upload", "qpk-v0.3.0")] = "injected crash after draft create"
+        r_c2 = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-qpk"], cwd=repo_dir, env=base_env, check=False)
+        assert r_c2.returncode != 0
+        assert state.releases["qpk-v0.3.0"]["isDraft"] is True
+
+        # Crash 3: fail at publish (draft has all assets uploaded!)
+        state.fail_on[("publish", "qpk-v0.3.0")] = "injected crash before public flip"
+        r_c3 = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-qpk"], cwd=repo_dir, env=base_env, check=False)
+        assert r_c3.returncode != 0
+        assert state.releases["qpk-v0.3.0"]["isDraft"] is True
+
+        # Tampered draft asset check (T3b): corrupt asset in draft -> must refuse to resume!
+        rel_qpk_src = state.releases["qpk-v0.3.0"]["assets"]["pkg-qpk-0.3.0-source.tar.gz"]
+        with open(rel_qpk_src, "rb") as f:
+            orig_bytes = f.read()
+        with open(rel_qpk_src, "wb") as f:
+            f.write(orig_bytes + b"TAMPERED")
+        r_tamper = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-qpk"], cwd=repo_dir, env=base_env, check=False)
+        assert r_tamper.returncode != 0 and "digest differs" in r_tamper.stderr
+        assert state.releases["qpk-v0.3.0"]["isDraft"] is True
+        # Restore original bytes
+        with open(rel_qpk_src, "wb") as f:
+            f.write(orig_bytes)
+
+        # Corrupted re-download check (T3c): corrupt download response -> draft stays unpublished!
+        state.corrupt_download.add(("qpk-v0.3.0", "release.json"))
+        r_cdl = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-qpk"], cwd=repo_dir, env=base_env, check=False)
+        state.corrupt_download.discard(("qpk-v0.3.0", "release.json"))
+        assert r_cdl.returncode != 0 and "digest" in r_cdl.stderr
+        assert state.releases["qpk-v0.3.0"]["isDraft"] is True
+
+        # Clean resume completes and publishes qpk-v0.3.0!
+        r_ok = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-qpk"], cwd=repo_dir, env=base_env)
+        assert "published qpk-v0.3.0" in r_ok.stdout and "resumed draft" in r_ok.stdout
+        assert state.releases["qpk-v0.3.0"]["isDraft"] is False
+        print("PASS T2+T3b+T3c+T6: crash-after-every-step resume, tampered draft/download refusal, and tag_prefix: qpk")
+
+        # ── T4: Multi-package isolation: pkg-a already public (fails), pkg-b succeeds completely ──
+        r_multi = run_cmd([qpk, "publish", "--apply", "--yes"], cwd=repo_dir, env=base_env, check=False)
+        assert r_multi.returncode != 0
+        assert "published pkg-b-v0.2.0" in r_multi.stdout, r_multi.stdout
+        assert state.releases["pkg-b-v0.2.0"]["isDraft"] is False
+        print("PASS T4: multi-package isolation — pkg-b published cleanly despite pkg-a/qpk already-public refusals")
+
+        # ── T3d: Moved tag on remote refused ──
+        with open(os.path.join(repo_dir, "packages/pkg-b/quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-b\n  version: 0.2.1\n  license: Apache-2.0\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "bump pkg-b 0.2.1"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        # Pre-create tag pkg-b-v0.2.1 on OLD commit head_sha on remote
+        run_cmd(["git", "tag", "pkg-b-v0.2.1", head_sha], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "refs/tags/pkg-b-v0.2.1"], cwd=repo_dir)
+        run_cmd(["git", "tag", "-d", "pkg-b-v0.2.1"], cwd=repo_dir)
+        r_moved = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
+        assert r_moved.returncode != 0 and "already points to" in r_moved.stderr
+        print("PASS T3d: moved remote tag refused")
+
+        # ── T5: Publish -> Consumer install (`^` range ignores draft, locks tag+archive_sha256, --frozen) ──
+        # Add an unpublished DRAFT pkg-a-v0.9.0 pointing at current HEAD to prove `^0.1.0` ignores drafts!
+        new_head = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+        run_cmd(["git", "tag", "pkg-a-v0.9.0", new_head], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "refs/tags/pkg-a-v0.9.0"], cwd=repo_dir)
+        state.releases["pkg-a-v0.9.0"] = {
+            "tag_name": "pkg-a-v0.9.0",
+            "isDraft": True,
+            "targetCommitish": new_head,
+            "assets": {},
+        }
+
+        consumer = os.path.join(work, "consumer")
+        os.makedirs(consumer)
+        with open(os.path.join(consumer, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-app\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-a:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-a\n"
+                "    version: \"^0.1.0\"\n"
+            )
+        c_env = base_env.copy()
+        c_env["GIT_CONFIG_COUNT"] = "1"
+        c_env["GIT_CONFIG_KEY_0"] = f"url.file://{remote_dir}.insteadOf"
+        c_env["GIT_CONFIG_VALUE_0"] = "https://github.com/demo/monorepo.git"
+
+        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer, env=c_env)
+        lock_txt = open(os.path.join(consumer, "quickpack.lock")).read()
+        assert "tag: pkg-a-v0.1.0" in lock_txt, lock_txt
+        assert "archive_sha256: " in lock_txt, lock_txt
+        assert "pkg-a-v0.9.0" not in lock_txt, lock_txt
+
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer, env=c_env)
+        assert os.path.isfile(os.path.join(consumer, ".quickpack/libs/pkg-a/hello.txt"))
+
+        # Tamper hosted archive -> --frozen MUST FAIL CLOSED!
+        state.corrupt_download.add(("pkg-a-v0.1.0", "pkg-a-0.1.0-source.tar.gz"))
+        r_f_asset = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer, env=c_env, check=False)
+        state.corrupt_download.discard(("pkg-a-v0.1.0", "pkg-a-0.1.0-source.tar.gz"))
+        assert r_f_asset.returncode != 0 and "digest mismatch" in r_f_asset.stderr, r_f_asset.stderr
+
+        # Move remote git tag pkg-a-v0.1.0 to new_head -> --frozen MUST FAIL CLOSED!
+        run_cmd(["git", "tag", "-f", "pkg-a-v0.1.0", new_head], cwd=repo_dir)
+        run_cmd(["git", "push", "--force", "origin", "refs/tags/pkg-a-v0.1.0"], cwd=repo_dir)
+        r_f_tag = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer, env=c_env, check=False)
+        assert r_f_tag.returncode != 0 and "moved" in r_f_tag.stderr, r_f_tag.stderr
+        print("PASS T5: consumer ^ range ignores draft, locks tag+archive_sha256, --frozen catches asset/tag tamper")
+
+        # Verify GH_TOKEN passed through and GH_REPO stripped in mock gh invocations
+        gh_calls = [json.loads(line) for line in open(gh_log, encoding="utf-8") if line.strip()]
+        assert len(gh_calls) > 0
+        assert all(c["GH_TOKEN"] == "ghs_test_token_1549" for c in gh_calls), gh_calls
+        assert all(c["GH_REPO"] is None for c in gh_calls), gh_calls
+        print("PASS T10a: GH_TOKEN passed to gh child and inherited GH_REPO stripped")
+
+        # ── T7: Unsigned existing tag (lightweight, unsigned annotated, unsigned remote) MUST be refused ──
+        with open(os.path.join(repo_dir, "packages/pkg-b/quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-b\n  version: 0.2.2\n  license: Apache-2.0\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "bump pkg-b 0.2.2"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        t7_head = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+
+        # T7a: pre-existing lightweight tag at HEAD -> refused
+        run_cmd(["git", "tag", "pkg-b-v0.2.2", t7_head], cwd=repo_dir)
+        r_lw = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
+        assert r_lw.returncode != 0 and "not an annotated tag" in r_lw.stderr, r_lw.stderr
+        assert "pkg-b-v0.2.2" not in state.releases
+        run_cmd(["git", "tag", "-d", "pkg-b-v0.2.2"], cwd=repo_dir)
+
+        # T7b: pre-existing unsigned annotated tag at HEAD (same shape as --tag-only / git mktag) -> refused
+        run_cmd(["git", "tag", "-a", "pkg-b-v0.2.2", "-m", "unsigned", t7_head], cwd=repo_dir)
+        r_ua = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
+        assert r_ua.returncode != 0 and "unsigned" in r_ua.stderr, r_ua.stderr
+        assert "pkg-b-v0.2.2" not in state.releases
+
+        # T7c: pre-existing unsigned remote tag (deleted locally) -> fetched & refused
+        run_cmd(["git", "push", "origin", "refs/tags/pkg-b-v0.2.2"], cwd=repo_dir)
+        run_cmd(["git", "tag", "-d", "pkg-b-v0.2.2"], cwd=repo_dir)
+        r_ur = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
+        assert r_ur.returncode != 0 and "unsigned" in r_ur.stderr, r_ur.stderr
+        assert "pkg-b-v0.2.2" not in state.releases
+        # Clean up unsigned remote tag for T7d-f
+        run_cmd(["git", "push", "origin", ":refs/tags/pkg-b-v0.2.2"], cwd=repo_dir)
+        run_cmd(["git", "tag", "-d", "pkg-b-v0.2.2"], cwd=repo_dir, check=False)
+
+        # T7d: newly pushed signed tag where GitHub reports verified=false -> refused with reason AND remote tag deleted!
+        state.tag_verify_override = {"verified": False, "reason": "unknown_key"}
+        r_unv = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
+        state.tag_verify_override = None
+        assert r_unv.returncode != 0 and "unknown_key" in r_unv.stderr, r_unv.stderr
+        assert "pkg-b-v0.2.2" not in state.releases
+        ls_after_del = run_cmd(["git", "ls-remote", "origin", "refs/tags/pkg-b-v0.2.2"], cwd=repo_dir).stdout.strip()
+        assert ls_after_del == "", f"expected newly pushed unverified remote tag to be deleted, got: {ls_after_del}"
+
+        # T7e: pre-existing remote signed tag where GitHub reports verified=false -> refused with reason AND remote tag NOT deleted!
+        run_cmd(["git", "push", "origin", "refs/tags/pkg-b-v0.2.2"], cwd=repo_dir)
+        state.tag_verify_override = {"verified": False, "reason": "expired_key"}
+        r_pre = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
+        state.tag_verify_override = None
+        assert r_pre.returncode != 0 and "expired_key" in r_pre.stderr, r_pre.stderr
+        assert "pkg-b-v0.2.2" not in state.releases
+        ls_kept = run_cmd(["git", "ls-remote", "origin", "refs/tags/pkg-b-v0.2.2"], cwd=repo_dir).stdout.strip()
+        assert "refs/tags/pkg-b-v0.2.2" in ls_kept, "pre-existing remote tag must NOT be deleted on verification failure"
+        run_cmd(["git", "push", "origin", ":refs/tags/pkg-b-v0.2.2"], cwd=repo_dir)
+
+        # T7f: newly pushed signed tag where GitHub reports mismatched object.sha -> refused AND remote tag deleted!
+        state.tag_verify_override = {"object_sha": "0" * 40, "verified": True, "reason": "valid"}
+        r_sha = run_cmd([qpk, "publish", "--apply", "--yes", "--package", "pkg-b"], cwd=repo_dir, env=base_env, check=False)
+        state.tag_verify_override = None
+        assert r_sha.returncode != 0 and "expected commit" in r_sha.stderr, r_sha.stderr
+        assert "pkg-b-v0.2.2" not in state.releases
+        ls_sha_del = run_cmd(["git", "ls-remote", "origin", "refs/tags/pkg-b-v0.2.2"], cwd=repo_dir).stdout.strip()
+        assert ls_sha_del == "", f"expected mismatched-commit newly pushed tag to be deleted, got: {ls_sha_del}"
+        run_cmd(["git", "tag", "-d", "pkg-b-v0.2.2"], cwd=repo_dir, check=False)
+        assert state.tag_verify_hits >= 5, f"expected GitHub tag verify API to run, hits={state.tag_verify_hits}"
+        print("PASS T7: lightweight, unsigned, GitHub-unverified (rollback vs preserve pre-existing), and mismatched-commit tags refused")
+
+        # ── T8+T9+T11: Shared >100-entry Link pagination + prerelease filtering + 403 rate-limit reset + 50-page cap
+        #    + 1-walk per-run ReleaseListingCache + 0-API-call locked/--frozen installs + GH_TOKEN auth header ──
+        # Restore pkg-a-v0.1.0 back to its original commit head_sha for consumer tests
+        run_cmd(["git", "tag", "-f", "pkg-a-v0.1.0", head_sha], cwd=repo_dir)
+        run_cmd(["git", "push", "--force", "origin", "refs/tags/pkg-a-v0.1.0"], cwd=repo_dir)
+
+        # Add a prerelease pkg-a-v0.8.0-rc.1 and 100+ page-1 entries from the shared fixture so real releases land on page 2!
+        run_cmd(["git", "tag", "pkg-a-v0.8.0-rc.1", new_head], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "refs/tags/pkg-a-v0.8.0-rc.1"], cwd=repo_dir)
+        state.releases["pkg-a-v0.8.0-rc.1"] = {
+            "tag_name": "pkg-a-v0.8.0-rc.1",
+            "isDraft": False,
+            "prerelease": True,
+            "targetCommitish": new_head,
+            "assets": {},
+        }
+        state.paginated_prefix_entries = build_paginated_releases(qpk_version="0.6.0")[:100]
+
+        # T8a: HTTP 403 rate limit with X-RateLimit-Reset MUST fail closed and print reset timestamp
+        state.releases_http_override = 403
+        state.releases_http_headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1999999999"}
+        consumer_rl = os.path.join(work, "consumer-rl")
+        os.makedirs(consumer_rl)
+        with open(os.path.join(consumer_rl, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-rl\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-a:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-a\n"
+                "    version: \"^0.1.0\"\n"
+            )
+        r_403 = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_rl, env=c_env, check=False)
+        state.releases_http_override = None
+        state.releases_http_headers = {}
+        assert r_403.returncode != 0 and "rate limit" in r_403.stderr and "1999999999" in r_403.stderr, r_403.stderr
+
+        # T8a2: Infinite Link: rel="next" MUST fail closed naming the 50-page cap
+        state.releases_infinite_link = True
+        r_cap = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_rl, env=c_env, check=False)
+        state.releases_infinite_link = False
+        assert r_cap.returncode != 0 and "50 pages" in r_cap.stderr, r_cap.stderr
+
+        # T8b + T9 + T11: With QPK_GITHUB_API_URL UNSET (production default via curl shim),
+        # consumer with 3 subdir deps on 1 repo (`pkg-a`, `pkg-b`, `pkg-qpk`):
+        #   - `qpk lock` makes EXACTLY 1 API walk (page-1 hit count == 1) with Bearer GH_TOKEN!
+        #   - `qpk install --frozen` makes ZERO Releases API calls!
+        #   - cold locked `qpk install` (fresh QUICKPACK_HOME + deleted .quickpack) makes ZERO Releases API calls!
+        real_curl = shutil.which("curl")
+        assert real_curl is not None
+        curl_shim_dir = os.path.join(work, "curl-shim")
+        os.makedirs(curl_shim_dir)
+        write_api_redirect_curl(curl_shim_dir, real_curl, port)
+
+        consumer_prod = os.path.join(work, "consumer-prod")
+        os.makedirs(consumer_prod)
+        with open(os.path.join(consumer_prod, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-prod\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-a:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-a\n"
+                "    version: \"^0.1.0\"\n"
+                "  pkg-b:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-b\n"
+                "    version: \"^0.2.0\"\n"
+                "  pkg-qpk:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-qpk\n"
+                "    version: \"^0.3.0\"\n"
+            )
+        prod_env = c_env.copy()
+        prod_env.pop("QPK_GITHUB_API_URL", None)
+        prod_env["PATH"] = curl_shim_dir + ":" + prod_env["PATH"]
+        with state.lock:
+            state.releases_api_hits = 0
+            state.releases_api_page1_hits = 0
+            state.releases_api_auth_headers.clear()
+        run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_prod, env=prod_env)
+        assert state.releases_api_page1_hits == 1, f"expected 1 Releases API walk for 3 deps on 1 repo, got {state.releases_api_page1_hits} (total hits={state.releases_api_hits})"
+        assert all(h == "Bearer ghs_test_token_1549" for h in state.releases_api_auth_headers), state.releases_api_auth_headers
+        prod_lock = open(os.path.join(consumer_prod, "quickpack.lock")).read()
+        assert "tag: pkg-a-v0.1.0" in prod_lock, prod_lock
+        assert "tag: pkg-b-v0.2.0" in prod_lock, prod_lock
+        assert "tag: qpk-v0.3.0" in prod_lock, prod_lock
+        assert "pkg-a-v0.8.0-rc.1" not in prod_lock, prod_lock
+        assert "pkg-a-v0.9.0" not in prod_lock, prod_lock
+        assert prod_lock.count("archive_sha256: ") == 3, prod_lock
+
+        with state.lock:
+            state.releases_api_hits = 0
+            state.releases_api_page1_hits = 0
+        run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_prod, env=prod_env)
+        assert state.releases_api_hits == 0, f"expected 0 Releases API calls on --frozen install, got {state.releases_api_hits}"
+
+        # Cold locked install (fresh QUICKPACK_HOME, no .quickpack) -> still ZERO Releases API calls!
+        shutil.rmtree(os.path.join(consumer_prod, ".quickpack"))
+        cold_env = prod_env.copy()
+        cold_env["QUICKPACK_HOME"] = os.path.join(work, "qpk-home-cold")
+        os.makedirs(cold_env["QUICKPACK_HOME"], exist_ok=True)
+        with state.lock:
+            state.releases_api_hits = 0
+            state.releases_api_page1_hits = 0
+        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_prod, env=cold_env)
+        assert state.releases_api_hits == 0, f"expected 0 Releases API calls on cold locked install, got {state.releases_api_hits}"
+        assert os.path.isfile(os.path.join(consumer_prod, ".quickpack/libs/pkg-a/hello.txt"))
+        assert os.path.isfile(os.path.join(consumer_prod, ".quickpack/libs/pkg-b/hello.txt"))
+        assert os.path.isfile(os.path.join(consumer_prod, ".quickpack/libs/pkg-qpk/hello.txt"))
+        print("PASS T8+T9+T11: 1-walk ReleaseListingCache, 0-API locked/--frozen installs, GH_TOKEN auth, rate-limit reset, 50-page cap, tag_prefix")
+
+        # ── T10b + T12: `--repo` bound to `--remote` URL + end-to-end compatibility between
+        #    `qpk publish --apply` and `scripts/install-qpk.sh --release-dir` ──
+        quickdevice_bin = os.path.join(os.path.dirname(qpk), "quickdevice")
+        if os.access(quickdevice_bin, os.X_OK):
+            sys_name = platform.system()
+            mach = platform.machine()
+            target = (
+                "darwin-arm64" if (sys_name == "Darwin" and mach == "arm64")
+                else ("linux-arm64" if mach in ("aarch64", "arm64") else "linux-x86_64")
+            )
+            qpk_ver_r = run_cmd([qpk, "--version"])
+            qpk_ver = (qpk_ver_r.stdout + qpk_ver_r.stderr).split()[1]
+            qd_ver_r = run_cmd([quickdevice_bin, "--version"])
+            qd_ver = (qd_ver_r.stdout + qd_ver_r.stderr).split()[1]
+            with open(os.path.join(repo_dir, "packages/pkg-qpk/quickpack.yaml"), "w") as f:
+                f.write(f"package:\n  name: pkg-qpk\n  version: {qpk_ver}\n  tag_prefix: qpk\n  license: Apache-2.0\n")
+            run_cmd(["git", "add", "-A"], cwd=repo_dir)
+            run_cmd(["git", "commit", "-m", f"bump pkg-qpk {qpk_ver}"], cwd=repo_dir)
+            run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+            t12_commit = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+
+            # Bind a GitHub-style remote URL (backed locally via repo insteadOf) to verify `--repo demo/monorepo`
+            run_cmd(["git", "remote", "add", "gh_origin", "https://github.com/demo/monorepo.git"], cwd=repo_dir)
+            run_cmd(["git", "config", f"url.file://{remote_dir}.insteadOf", "https://github.com/demo/monorepo.git"], cwd=repo_dir)
+
+            t12_stage = os.path.join(work, "t12-assets")
+            os.makedirs(t12_stage)
+            bin_tar = os.path.join(t12_stage, f"qpk-{qpk_ver}-{target}.tar.gz")
+            with tarfile.open(bin_tar, "w:gz") as tf:
+                tf.add(qpk, arcname="qpk")
+                tf.add(quickdevice_bin, arcname="quickdevice")
+            prov_path = os.path.join(t12_stage, "provenance.json")
+            with open(prov_path, "w", encoding="utf-8") as pf:
+                json.dump({
+                    "repository": "quicksilver-ai/quicksilver",
+                    "tag": f"qpk-v{qpk_ver}",
+                    "commit": t12_commit,
+                    "zig": "0.17.1",
+                    "quickdevice": qd_ver,
+                }, pf)
+            inst_copy = os.path.join(t12_stage, "install-qpk.sh")
+            shutil.copy2(os.path.join(repo_root, "scripts/install-qpk.sh"), inst_copy)
+            rel_pem = os.path.join(t12_stage, "release.pem")
+            run_cmd(["openssl", "pkey", "-pubin", "-in", sign_pub, "-outform", "PEM", "-out", rel_pem])
+            pub_sha = hashlib.sha256(
+                subprocess.check_output(["openssl", "pkey", "-pubin", "-in", rel_pem, "-outform", "DER"])
+            ).hexdigest()
+
+            gh_log_before = len(open(gh_log, encoding="utf-8").readlines())
+            run_cmd([
+                qpk, "publish", "--apply", "--yes", "--remote", "gh_origin", "--package", "pkg-qpk",
+                "--sign-key", sign_priv,
+                "--asset", bin_tar,
+                "--asset", prov_path,
+                "--asset", inst_copy,
+                "--asset", rel_pem,
+            ], cwd=repo_dir, env=base_env)
+            gh_t12_calls = [
+                json.loads(line)
+                for line in open(gh_log, encoding="utf-8").readlines()[gh_log_before:]
+                if line.strip()
+            ]
+            rel_calls = [c for c in gh_t12_calls if c["args"] and c["args"][0] == "release"]
+            assert len(rel_calls) >= 4, rel_calls
+            for c in rel_calls:
+                assert "--repo" in c["args"], c
+                assert c["args"][c["args"].index("--repo") + 1] == "demo/monorepo", c
+                assert c["GH_REPO"] is None, c
+            pub_rel_dir = os.path.join(storage, f"qpk-v{qpk_ver}")
+            t12_home = os.path.join(work, "t12-home")
+            t12_dest = os.path.join(work, "t12-dest")
+            os.makedirs(t12_home)
+            os.makedirs(t12_dest)
+            inst_env = os.environ.copy()
+            inst_env["HOME"] = t12_home
+            inst_env["QPK_INSTALL_DIR"] = t12_dest
+            inst_env["QPK_RELEASE_KEY_SHA256"] = pub_sha
+            inst_env.pop("QPK_RELEASE_KEY", None)
+            run_cmd([
+                "sh", os.path.join(repo_root, "scripts/install-qpk.sh"),
+                "--release-dir", pub_rel_dir,
+                "--no-modify-path",
+            ], env=inst_env)
+            assert os.access(os.path.join(t12_dest, "qpk"), os.X_OK)
+            inst_qpk_r = run_cmd([os.path.join(t12_dest, "qpk"), "--version"])
+            assert qpk_ver in (inst_qpk_r.stdout + inst_qpk_r.stderr)
+            print("PASS T10b+T12: --repo bound to --remote URL and install-qpk.sh --release-dir installs cleanly from qpk publish --apply release")
+
+        srv.shutdown()
+        print("test-qpk-publish-release: ALL CHECKS PASSED")
+    finally:
+        for root_d, dirs, files in os.walk(work):
+            for name in dirs + files:
+                p = os.path.join(root_d, name)
+                if not os.path.islink(p):
+                    try:
+                        os.chmod(p, os.stat(p).st_mode | stat.S_IRWXU)
+                    except OSError:
+                        pass
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

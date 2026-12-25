@@ -45,7 +45,7 @@ Quickpack 0.6.0 accepts the `backend:<name>` shorthands that the [backend status
 quickdevice init                           # Probe this machine -> ~/.quickdevice/device.yaml (re-run with --force after OS/driver upgrades)
 qpk init my-llm-app
 qpk add backend:metal                      # Stage quickmetal at the revision qpk was built from (no build)
-qpk add github:davidtai/turbonax@9392872688c4f6f79f021165c8f8227e6983b8bc
+qpk add github:davidtai/turbonax@f509461016512ab5a7fcf97e78a4c15b1a700819
 qpk install                                # Prompts once per version on a TTY, saves a user-global permit, and runs builds (--no-build skips)
 # In headless CI (non-TTY), pre-approve each package first:
 # qpk approve quickmetal --endpoint metal && qpk approve turbonax --endpoint metal && qpk install --allow-builds

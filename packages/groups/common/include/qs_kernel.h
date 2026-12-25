@@ -2364,6 +2364,9 @@ struct QsIdentityEpilogue {
 // Required for freestanding `-nogpulib -nogpuinc` AMDGPU (gfx1151/gfx1201/gfx942) Form A kernels
 // so bit-identical evaluation holds across Metal, CUDA, HIP, RDNA, CDNA, and CPU reference (#207).
 QS_FUNC QS_FORCEINLINE float qs_exp_freestanding_f32(float x) {
+#if defined(__clang__)
+    #pragma clang fp contract(off)
+#endif
     if (qs_isnan_f32(x)) return x;
     if (x <= -88.72283935546875f) return 0.0f;
     if (x >= 88.72283935546875f) return qs_bits_to_f32(0x7F800000u);
@@ -2404,6 +2407,10 @@ QS_FUNC QS_FORCEINLINE float qs_sigmoid_freestanding_f32(float x) {
 
 QS_FUNC QS_FORCEINLINE float qs_silu_freestanding_f32(float x) {
     return x * qs_sigmoid_freestanding_f32(x);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_swiglu_freestanding_f32(float gate, float up) {
+    return qs_silu_freestanding_f32(gate) * up;
 }
 
 struct qs__offsetof_self_check {

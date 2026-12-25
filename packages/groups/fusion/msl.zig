@@ -4,10 +4,12 @@
 const common_header = @import("quickgroup_common_header");
 pub const routing_abi = @import("qs_routing_abi.zig");
 pub const rdna_decode_ops_abi = @import("qs_rdna_decode_ops_abi.zig");
+pub const rdna_qwen4_aux_abi = @import("qs_rdna_qwen4_aux_abi.zig");
 
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const ROUTING_ABI_HEADER_DISK: []const u8 = @embedFile("kernels/qs_routing_abi.h");
 pub const RDNA_DECODE_OPS_ABI_HEADER_DISK: []const u8 = @embedFile("kernels/qs_rdna_decode_ops_abi.h");
+pub const RDNA_QWEN4_AUX_ABI_HEADER_DISK: []const u8 = @embedFile("kernels/qs_rdna_qwen4_aux_abi.h");
 
 pub const MOE_GROUP_DEDUP_SOURCE: []const u8 = @embedFile("kernels/qs_fusion_moe_group_dedup.qk.hpp");
 pub const MOE_GROUP_DEDUP_MSL: []const u8 = common_header.inlineHeaderStatic(
@@ -41,4 +43,28 @@ pub const RDNA_DECODE_OPS_ENTRIES = [_][:0]const u8{
     "qs_fusion_gdn_norm_gate_q8_f32",
     "qs_fusion_ple_conv_add_f32",
     "qs_fusion_hc_comb_norm_q8_f32",
+};
+pub const RDNA_QWEN4_AUX_SOURCE: []const u8 = @embedFile("kernels/qs_fusion_rdna_qwen4_aux.qk.hpp");
+pub const RDNA_QWEN4_AUX_MSL: []const u8 = common_header.inlineHeaderStatic(
+    common_header.assembleStaticUnit(common_header.QS_KERNEL_HEADER_PATH, common_header.QS_KERNEL_HEADER, RDNA_QWEN4_AUX_SOURCE),
+    .{ .marker = rdna_qwen4_aux_abi.HEADER_MARKER, .path = rdna_qwen4_aux_abi.HEADER_PATH, .source = rdna_qwen4_aux_abi.PORTABLE_HEADER },
+).source;
+
+
+pub const RDNA_QWEN4_AUX_ENTRIES = [_][:0]const u8{
+    "qs_fusion_init_hc_f32",
+    "qs_fusion_hc_norm_q8_f32",
+    "qs_fusion_hc_pre_mix_q8_f32",
+    "qs_fusion_scale_silu_q8_f32",
+    "qs_fusion_conv4_silu_f32",
+    "qs_fusion_ple_gate_f32",
+    "qs_fusion_qsa_qk_rope_f32",
+    "qs_fusion_qsa_iprep_f32",
+    "qs_fusion_qsa_pool_f16",
+    "qs_fusion_moe_router_f32",
+    "qs_fusion_swiglu_q8_f32",
+    "qs_fusion_rowdot_f32",
+    "qs_fusion_gemv_bf16_f32",
+    "qs_fusion_rmsnorm_q8_f32",
+    "qs_fusion_df_qk_norm_rope_f32",
 };

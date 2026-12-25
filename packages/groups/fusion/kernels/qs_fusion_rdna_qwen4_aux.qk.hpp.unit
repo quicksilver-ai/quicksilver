@@ -1,0 +1,5 @@
+id = kg_fusion_rdna_qwen4_aux
+backends = metal,cuda,hip,rdna4_hsa
+modes = precise
+metal_std = metal3_2
+source = kg_fusion_standalone_msl.RDNA_QWEN4_AUX_MSL

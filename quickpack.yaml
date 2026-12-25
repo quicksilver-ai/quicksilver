@@ -37,14 +37,3 @@ scripts:
   qquant: zig build qquant -Doptimize=ReleaseFast
   quickdevice: zig build quickdevice -Doptimize=ReleaseFast
   test: zig build test
-
-kernels:
-  turbonax:
-    source: github
-    repo: davidtai/turbonax
-    rev: 9392872688c4f6f79f021165c8f8227e6983b8bc
-    endpoints: [metal]
-    adapter:
-      kind: zig_pkg
-      language: zig
-      include: src

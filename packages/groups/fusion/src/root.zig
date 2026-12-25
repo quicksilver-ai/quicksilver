@@ -16,6 +16,7 @@ pub const wave2_ops = @import("wave2_ops.zig");
 pub const wave2b_ops = @import("wave2b_ops.zig");
 pub const rdna_routing_ref = @import("rdna_routing_ref.zig");
 pub const rdna_decode_ops_ref = @import("rdna_decode_ops_ref.zig");
+pub const rdna_qwen4_aux_ref = @import("rdna_qwen4_aux_ref.zig");
 
 test {
     _ = contract;
@@ -27,6 +28,7 @@ test {
     _ = wave2b_ops;
     _ = rdna_routing_ref;
     _ = rdna_decode_ops_ref;
+    _ = rdna_qwen4_aux_ref;
 }
 
 fn isFusionLocalType(comptime T: type) bool {
