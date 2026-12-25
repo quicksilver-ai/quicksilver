@@ -362,6 +362,82 @@ pub const PREFILL_MATMUL_SPECS = [_]PrefillMatmulSpec{
         .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_shexp_gu_c512.s"),
         .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_shexp_gu_c512.s"),
     },
+    // Lossless native Q8_0 trunk prefill GEMMs (no Q8_0 -> Q4_0 repacking).
+    .{
+        .entry = "pf_gemm_gdn_in_q8_c512",
+        .k = 2048,
+        .weight_fmt = .gguf_q8_0,
+        .n_segs = 1,
+        .seg_n = .{ 12288, 0, 0 },
+        .ldy_elems = 0,
+        .epilogue = .f32_linear,
+        .kernarg_bytes = 32,
+        .grid_wg = 3072,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_gdn_in_q8_c512.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_gdn_in_q8_c512.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_gdn_in_q8_c512.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_gdn_in_q8_c512.s"),
+    },
+    .{
+        .entry = "pf_gemm_out_q8_c512",
+        .k = 4096,
+        .weight_fmt = .gguf_q8_0,
+        .n_segs = 1,
+        .seg_n = .{ 2048, 0, 0 },
+        .ldy_elems = 0,
+        .epilogue = .f32_linear,
+        .kernarg_bytes = 32,
+        .grid_wg = 512,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_out_q8_c512.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_out_q8_c512.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_out_q8_c512.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_out_q8_c512.s"),
+    },
+    .{
+        .entry = "pf_gemm_qsa_in_q8_c512",
+        .k = 2048,
+        .weight_fmt = .gguf_q8_0,
+        .n_segs = 3,
+        .seg_n = .{ 8192, 512, 512 },
+        .ldy_elems = 0,
+        .epilogue = .f32_linear,
+        .kernarg_bytes = 64,
+        .grid_wg = 2304,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_qsa_in_q8_c512.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_qsa_in_q8_c512.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_qsa_in_q8_c512.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_qsa_in_q8_c512.s"),
+    },
+    .{
+        .entry = "pf_gemm_shexp_dn_q8_c512",
+        .k = 512,
+        .weight_fmt = .gguf_q8_0,
+        .n_segs = 1,
+        .seg_n = .{ 2048, 0, 0 },
+        .ldy_elems = 0,
+        .epilogue = .f32_linear,
+        .kernarg_bytes = 32,
+        .grid_wg = 512,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_shexp_dn_q8_c512.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_shexp_dn_q8_c512.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_shexp_dn_q8_c512.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_shexp_dn_q8_c512.s"),
+    },
+    .{
+        .entry = "pf_gemm_shexp_gu_q8_c512",
+        .k = 2048,
+        .weight_fmt = .gguf_q8_0,
+        .n_segs = 2,
+        .seg_n = .{ 512, 512, 0 },
+        .ldy_elems = 0,
+        .epilogue = .swiglu_q8_1,
+        .kernarg_bytes = 48,
+        .grid_wg = 256,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_shexp_gu_q8_c512.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_shexp_gu_q8_c512.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_shexp_gu_q8_c512.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_shexp_gu_q8_c512.s"),
+    },
 };
 
 /// 32-byte kernarg ABI for B=1 decode GEMVs (`k_gemv_q4_0`, `k_gemv_q8`, `k_gemv_q5k`).
@@ -918,9 +994,9 @@ pub fn decodeLmheadR128Ref(
 
 // ── Tests: Manifest, Provenance (all 62 .s blobs + mutants), and CPU Reference Checks ──
 
-test "quickgroup-rdna-matmul: manifests, 62 dual-chip contracts, and provenance + tampered mutants" {
+test "quickgroup-rdna-matmul: manifests, 72 dual-chip contracts, and provenance + tampered mutants" {
     const a = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 18), PREFILL_MATMUL_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 23), PREFILL_MATMUL_SPECS.len);
     try std.testing.expectEqual(@as(usize, 13), DECODE_MATMUL_SPECS.len);
 
     var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2]hsaco.ProvenanceBlob = undefined;
@@ -1036,9 +1112,9 @@ test "quickgroup-rdna-matmul: pfGemmQ8Ref, pfGemmBf16Ref, and pfGemmSwigluQ8Ref 
         }
     }
 
-    // 3. Fused SwiGLU + Q8_1 epilogue check (Q4_0).
-    {
-        const w_row_b = (k / 32) * 18;
+    // 3. Fused SwiGLU + Q8_1 epilogue check (Q4_0 and native Q8_0).
+    for ([_]qf.QuantFormat{ .gguf_q4_0, .gguf_q8_0 }) |fmt| {
+        const w_row_b = (k / fmt.blockSize()) * fmt.blockBytes();
         const wg = try a.alloc(u8, n * w_row_b);
         defer a.free(wg);
         const wu = try a.alloc(u8, n * w_row_b);
@@ -1047,13 +1123,13 @@ test "quickgroup-rdna-matmul: pfGemmQ8Ref, pfGemmBf16Ref, and pfGemmSwigluQ8Ref 
         defer a.free(tmp);
         for (0..n) |ni| {
             for (tmp) |*v| v.* = (rng.float(f32) - 0.5) * 0.3;
-            _ = try qf.quantizeRow(.gguf_q4_0, tmp, wg[ni * w_row_b ..][0..w_row_b]);
+            _ = try qf.quantizeRow(fmt, tmp, wg[ni * w_row_b ..][0..w_row_b]);
             for (tmp) |*v| v.* = (rng.float(f32) - 0.5) * 0.3;
-            _ = try qf.quantizeRow(.gguf_q4_0, tmp, wu[ni * w_row_b ..][0..w_row_b]);
+            _ = try qf.quantizeRow(fmt, tmp, wu[ni * w_row_b ..][0..w_row_b]);
         }
         const h_q8 = try a.alloc(u8, c * (n / 32) * 40);
         defer a.free(h_q8);
-        try pfGemmSwigluQ8Ref(a, x_q8, wg, wu, h_q8, c, k, n, .gguf_q4_0);
+        try pfGemmSwigluQ8Ref(a, x_q8, wg, wu, h_q8, c, k, n, fmt);
         const h_deq = try a.alloc(f32, n);
         defer a.free(h_deq);
         try qf.dequantizeRow(.q8_1_f32, h_q8[0..((n / 32) * 40)], h_deq);

@@ -64,3 +64,13 @@ kernels/gfx1201/k_shexp_gu_q4_0_b8.s	gfx1201	k_shexp_gu_q4_0_b8	64	48	48	-	32	r3
 kernels/gfx1201/k_hc_up_mix_b8.s	gfx1201	k_hc_up_mix_b8	3328	48	48	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_lmhead_q4_0_b8_r128.s	gfx1201	k_lmhead_q4_0_b8_r128	8192	48	40	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
 kernels/gfx1201/k_lmhead_q4_0_b1_r128.s	gfx1201	k_lmhead_q4_0_b1_r128	1024	48	24	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_gdn_in_q8_c512.s	gfx1151	pf_gemm_gdn_in_q8_c512	28160	32	174	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_gdn_in_q8_c512.s	gfx1201	pf_gemm_gdn_in_q8_c512	28160	32	156	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_out_q8_c512.s	gfx1151	pf_gemm_out_q8_c512	28160	32	174	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_out_q8_c512.s	gfx1201	pf_gemm_out_q8_c512	28160	32	156	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_qsa_in_q8_c512.s	gfx1151	pf_gemm_qsa_in_q8_c512	28160	64	174	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_qsa_in_q8_c512.s	gfx1201	pf_gemm_qsa_in_q8_c512	28160	64	156	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_shexp_dn_q8_c512.s	gfx1151	pf_gemm_shexp_dn_q8_c512	28160	32	174	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_shexp_dn_q8_c512.s	gfx1201	pf_gemm_shexp_dn_q8_c512	28160	32	156	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_shexp_gu_q8_c512.s	gfx1151	pf_gemm_shexp_gu_q8_c512	40448	48	242	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_shexp_gu_q8_c512.s	gfx1201	pf_gemm_shexp_gu_q8_c512	40448	48	218	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
