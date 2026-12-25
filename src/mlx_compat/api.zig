@@ -17,6 +17,10 @@ fn isIterErr(rc: c_int) bool {
     return rc == raw.MLX_ERR;
 }
 
+fn isGgufErr(rc: c_int) bool {
+    return rc == raw.MLX_ERR;
+}
+
 fn isNullPtr(ptr: anytype) bool {
     return ptr == null;
 }
@@ -872,6 +876,7 @@ pub const mlx_fast_cuda_kernel = raw.mlx_fast_cuda_kernel;
 pub const mlx_fast_cuda_kernel_config = raw.mlx_fast_cuda_kernel_config;
 pub const mlx_io_reader = raw.mlx_io_reader;
 pub const mlx_io_writer = raw.mlx_io_writer;
+pub const mlx_io_gguf = raw.mlx_io_gguf;
 pub const mlx_io_vtable = raw.mlx_io_vtable;
 pub const RandomSequence = raw.RandomSequence;
 pub const LayoutFlags = raw.LayoutFlags;
@@ -922,6 +927,22 @@ pub const mlx_io_reader_new = WrapCheck("mlx_io_reader_new", isNullHandle, true,
 pub const mlx_io_reader_free = raw.mlx_io_reader_free;
 pub const mlx_io_writer_new = WrapCheck("mlx_io_writer_new", isNullHandle, true, raw.mlx_io_writer_new).call;
 pub const mlx_io_writer_free = raw.mlx_io_writer_free;
+pub const mlx_io_gguf_new = WrapCheck("mlx_io_gguf_new", isNullHandle, true, raw.mlx_io_gguf_new).call;
+pub const mlx_io_gguf_free = raw.mlx_io_gguf_free;
+pub const mlx_io_gguf_get_keys = Wrap("mlx_io_gguf_get_keys", raw.mlx_io_gguf_get_keys).call;
+pub const mlx_io_gguf_get_array = WrapCheck("mlx_io_gguf_get_array", isGgufErr, true, raw.mlx_io_gguf_get_array).call;
+pub const mlx_io_gguf_get_metadata_array = WrapCheck("mlx_io_gguf_get_metadata_array", isGgufErr, true, raw.mlx_io_gguf_get_metadata_array).call;
+pub const mlx_io_gguf_get_metadata_string = WrapCheck("mlx_io_gguf_get_metadata_string", isGgufErr, true, raw.mlx_io_gguf_get_metadata_string).call;
+pub const mlx_io_gguf_get_metadata_vector_string = WrapCheck("mlx_io_gguf_get_metadata_vector_string", isGgufErr, true, raw.mlx_io_gguf_get_metadata_vector_string).call;
+pub const mlx_io_gguf_has_metadata_array = WrapCheck("mlx_io_gguf_has_metadata_array", isGgufErr, true, raw.mlx_io_gguf_has_metadata_array).call;
+pub const mlx_io_gguf_has_metadata_string = WrapCheck("mlx_io_gguf_has_metadata_string", isGgufErr, true, raw.mlx_io_gguf_has_metadata_string).call;
+pub const mlx_io_gguf_has_metadata_vector_string = WrapCheck("mlx_io_gguf_has_metadata_vector_string", isGgufErr, true, raw.mlx_io_gguf_has_metadata_vector_string).call;
+pub const mlx_io_gguf_set_array = Wrap("mlx_io_gguf_set_array", raw.mlx_io_gguf_set_array).call;
+pub const mlx_io_gguf_set_metadata_array = Wrap("mlx_io_gguf_set_metadata_array", raw.mlx_io_gguf_set_metadata_array).call;
+pub const mlx_io_gguf_set_metadata_string = Wrap("mlx_io_gguf_set_metadata_string", raw.mlx_io_gguf_set_metadata_string).call;
+pub const mlx_io_gguf_set_metadata_vector_string = Wrap("mlx_io_gguf_set_metadata_vector_string", raw.mlx_io_gguf_set_metadata_vector_string).call;
+pub const mlx_load_gguf = Wrap("mlx_load_gguf", raw.mlx_load_gguf).call;
+pub const ggufMetadataKeys = Wrap("ggufMetadataKeys", raw.ggufMetadataKeys).call;
 pub const mlx_save = Wrap("mlx_save", raw.mlx_save).call;
 pub const mlx_save_writer = Wrap("mlx_save_writer", raw.mlx_save_writer).call;
 pub const mlx_save_safetensors_writer = Wrap("mlx_save_safetensors_writer", raw.mlx_save_safetensors_writer).call;
@@ -1012,6 +1033,7 @@ pub const testRunGatedDeltaNonNax = if (builtin.is_test) Wrap("testRunGatedDelta
 
 const infallible_cint_decls = [_][]const u8{
     "mlx_fast_cuda_kernel_free",
+    "mlx_io_gguf_free",
     "mlx_io_reader_free",
     "mlx_io_writer_free",
     "_mlx_array_is_available",

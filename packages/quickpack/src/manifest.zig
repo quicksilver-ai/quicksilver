@@ -10,6 +10,7 @@ const semver = @import("semver.zig");
 const manifest_schema = @import("manifest_schema.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const scanner = @import("scanner.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const patchsrc = @import("patchsrc.zig");
@@ -23,7 +24,7 @@ pub const LOCK_MAX_VERSION: i64 = 5;
 
 pub const MANIFEST_ROOT_KEYS = [_][]const u8{
     "schema",    "package",     "name",     "version",        "description",
-    "license",   "publish",     "licenses", "license_policy",
+    "license",   "publish",     "licenses", "license_policy", "security",
     "endpoints", "entrypoints", "bin",      "scripts",
 } ++ DepKind.SECTION_KEYS ++ [_][]const u8{"dependencies"};
 pub const PACKAGE_KEYS = [_][]const u8{
@@ -1446,6 +1447,7 @@ pub const Manifest = struct {
     description: ?[]u8 = null,
     license: ?[]u8 = null,
     license_policy: ?license.LicensePolicy = null,
+    security_policy: ?scanner.SecurityPolicy = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     entrypoints: EntrypointMap = .empty,
     bin: std.StringArrayHashMapUnmanaged([]u8) = .empty,
@@ -1472,6 +1474,7 @@ pub const Manifest = struct {
         if (self.description) |d| a.free(d);
         if (self.license) |l| a.free(l);
         if (self.license_policy) |*lp| lp.deinit(a);
+        if (self.security_policy) |*sp| sp.deinit(a);
         for (self.endpoints.items) |ep| a.free(ep);
         self.endpoints.deinit(a);
         deinitEntrypointMap(&self.entrypoints, a);
@@ -1670,6 +1673,11 @@ pub const Manifest = struct {
             m.license_policy = try license.LicensePolicy.parseFromMap(allocator, lp_map);
         }
 
+        if (root_map.get("security")) |sec_val| {
+            const sec_map = sec_val.asMap("security", null) catch return error.InvalidManifest;
+            m.security_policy = try scanner.SecurityPolicy.parseFromMap(allocator, sec_map);
+        }
+
         if (root_map.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |eps| {
             for (eps) |item| {
                 const ep_s = item.asString("endpoints", null) catch return error.InvalidEndpoint;
@@ -1799,6 +1807,10 @@ pub const Manifest = struct {
 
         if (self.license_policy) |*lp| {
             try lp.serializeInto(w, allocator);
+        }
+
+        if (self.security_policy) |*sp| {
+            try sp.serializeInto(w, allocator);
         }
 
         if (self.entrypoints.count() > 0) {

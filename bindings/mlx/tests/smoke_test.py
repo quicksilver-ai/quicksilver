@@ -873,6 +873,73 @@ def selfcheck(pkg):
         checks.append(("loaded arrays", None, str(e)))
     else:
         accepted("loaded.__dlpack__(copy=True) is writable", dlpack_copy_writable(w))
+
+    def eig_f64_cpu():
+        with mx.stream(mx.cpu):
+            a = mx.array(np.array([[1.0, 1.0], [3.0, 4.0]], dtype=np.float64), dtype=mx.float64)
+            vals, vecs = mx.linalg.eig(a)
+            mx.eval(vals, vecs)
+            assert vals.dtype == mx.complex64 and vecs.dtype == mx.complex64
+            assert bool(mx.allclose(a @ vecs, vals[..., None, :] * vecs, rtol=1e-5, atol=1e-5).item())
+
+    accepted("linalg.eig float64 @ complex64 on CPU", eig_f64_cpu)
+
+    def load_gguf_quantized():
+        import struct
+        rows, cols = 2, 64
+        n_blocks = rows * cols // 32
+        rng = np.random.default_rng(7)
+        d = np.full((n_blocks, 1), 0.5, dtype=np.float16)
+        m = np.full((n_blocks, 1), -1.25, dtype=np.float16)
+        q4 = rng.integers(0, 16, size=(n_blocks, 32), dtype=np.uint8)
+        q8 = rng.integers(-128, 128, size=(n_blocks, 32), dtype=np.int8)
+        d32, m32 = d.astype(np.float32), m.astype(np.float32)
+        nib = (q4[:, :16] | (q4[:, 16:] << 4)).astype(np.uint8)
+        td = tempfile.mkdtemp()
+        for qname, tid, bits, blocks, expected in (
+            ("Q4_0", 2, 4, np.concatenate([d.view(np.uint8), nib], axis=1), d32 * (q4.astype(np.float32) - 8)),
+            ("Q4_1", 3, 4, np.concatenate([d.view(np.uint8), m.view(np.uint8), nib], axis=1), d32 * q4.astype(np.float32) + m32),
+            ("Q8_0", 8, 8, np.concatenate([d.view(np.uint8), q8.view(np.uint8)], axis=1), d32 * q8.astype(np.float32)),
+        ):
+            gp = os.path.join(td, f"{qname}.gguf")
+            with open(gp, "wb") as f:
+                f.write(b"GGUF")
+                f.write(struct.pack("<IQQ", 3, 1, 4))
+                for mk, mval in ((b"k_dup", 1), (b"k_dup", 2)):
+                    f.write(struct.pack("<Q", len(mk)) + mk + struct.pack("<II", 4, mval))
+                mk_s = b"general.architecture"
+                mv_s = b"llama"
+                f.write(struct.pack("<Q", len(mk_s)) + mk_s + struct.pack("<IQ", 8, len(mv_s)) + mv_s)
+                mk_vs = b"toks"
+                f.write(struct.pack("<Q", len(mk_vs)) + mk_vs + struct.pack("<IIQ", 9, 8, 2))
+                for tok in (b"a", b"bc"):
+                    f.write(struct.pack("<Q", len(tok)) + tok)
+                tname = b"tensor.weight"
+                f.write(struct.pack("<Q", len(tname)) + tname)
+                f.write(struct.pack("<IQQIQ", 2, cols, rows, tid, 0))
+                f.write(b"\x00" * (-f.tell() % 32))
+                f.write(blocks.tobytes())
+            if "+quicksilver" in getattr(mx, "__version__", ""):
+                ld, meta = mx.load(gp, return_metadata=True)
+                assert meta["general.architecture"] == "llama", meta
+                assert int(meta["k_dup"].item()) == 2, meta
+                assert meta["toks"] == ["a", "bc"], meta
+                assert ld["tensor.weight"].dtype == mx.uint32
+                assert ld["tensor.scales"].shape == (rows, cols // 32)
+                assert ld["tensor.biases"].shape == (rows, cols // 32)
+                dq = mx.dequantize(ld["tensor.weight"], ld["tensor.scales"], ld["tensor.biases"], group_size=32, bits=bits)
+                assert np.array_equal(np.array(dq, copy=False).astype(np.float32), expected.reshape(rows, cols)), qname
+            else:
+                for ret_meta in (False, True):
+                    try:
+                        mx.load(gp, return_metadata=ret_meta)
+                    except RuntimeError as e:
+                        msg = str(e)
+                        assert "qs_mlx_io_gguf_get_metadata_keys" in msg and "not exported by" in msg, msg
+                    else:
+                        raise AssertionError(f"expected refusal on stock libmlxc (return_metadata={ret_meta})")
+
+    accepted("load_gguf quantized Q4_0/Q4_1/Q8_0", load_gguf_quantized)
     print(f"selfcheck: {mx.__file__}")
     for label, ok, detail in checks:
         print(f"{'skip' if ok is None else 'pass' if ok else 'FAIL':5} {label}: {detail}")

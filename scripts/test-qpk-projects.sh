@@ -35,4 +35,5 @@ scripts/ci/run-test scripts/test-qpk-global-store.py "$qpk"
 scripts/ci/run-test scripts/test-qpk-build-mode.py "$qpk"
 scripts/ci/run-test scripts/test-qpk-sources.py
 scripts/ci/run-test scripts/test-qpk-publish-release.py "$qpk"
+scripts/ci/run-test scripts/test-qpk-release-dry-run.sh "$qpk" "$(dirname "$qpk")/quickdevice"
 python3 packages/quickpack/src/gc_test.py "$qpk"

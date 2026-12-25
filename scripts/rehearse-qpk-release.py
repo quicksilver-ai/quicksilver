@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Hermetic local-loopback dry-run rehearsal for `.github/workflows/release-qpk.yml`.
+
+Runs inside an ephemeral temp directory with zero writes to the repository, zero
+contact with github.com/origin, zero real tags, zero GitHub Releases, and zero
+uploaded artifacts. All ephemeral keys (RSA signing keypair + ED25519 SSH tag key)
+are created inside the temp directory and deleted in `finally`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.parse
+
+
+def run_cmd(cmd, cwd=None, env=None, check=True):
+    p = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise AssertionError(
+            f"cmd failed (rc={p.returncode}): {cmd}\nSTDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}"
+        )
+    return p
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_yaml_version(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("  version: "):
+                return line.split()[1].strip()
+    raise AssertionError(f"missing package version in {path}")
+
+
+class RehearsalState:
+    def __init__(self, repo_slug: str, storage_dir: str, bare_remote: str):
+        self.repo_slug = repo_slug
+        self.storage_dir = storage_dir
+        self.bare_remote = bare_remote
+        self.lock = threading.Lock()
+        self.releases: dict[str, dict] = {}
+        self.tag_verify_hits = 0
+
+    def asset_path(self, tag: str, name: str) -> str:
+        d = os.path.join(self.storage_dir, tag)
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, name)
+
+
+def start_loopback_standin(state: RehearsalState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code: int, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = urllib.parse.urlparse(self.path).path
+            tag_prefix = f"/repos/{state.repo_slug}/git/tags/"
+            if path.startswith(tag_prefix):
+                tag_sha = path[len(tag_prefix):]
+                with state.lock:
+                    state.tag_verify_hits += 1
+                cat = subprocess.run(
+                    ["git", "--git-dir", state.bare_remote, "cat-file", "tag", tag_sha],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                )
+                if cat.returncode != 0:
+                    self._send_json(404, {"message": "Not Found"})
+                    return
+                obj_sha = ""
+                obj_type = ""
+                for line in cat.stdout.splitlines():
+                    if line.startswith("object "):
+                        obj_sha = line.split(" ", 1)[1].strip()
+                    elif line.startswith("type "):
+                        obj_type = line.split(" ", 1)[1].strip()
+                    elif line == "":
+                        break
+                has_sig = "-----BEGIN SSH SIGNATURE-----" in cat.stdout
+                self._send_json(
+                    200,
+                    {
+                        "sha": tag_sha,
+                        "object": {"type": obj_type, "sha": obj_sha},
+                        "verification": {
+                            "verified": has_sig,
+                            "reason": "valid" if has_sig else "unsigned",
+                        },
+                    },
+                )
+                return
+
+            if path.startswith("/download/"):
+                parts = path[len("/download/"):].split("/", 1)
+                if len(parts) != 2:
+                    self.send_error(404)
+                    return
+                tag = urllib.parse.unquote(parts[0])
+                aname = urllib.parse.unquote(parts[1])
+                with state.lock:
+                    rel = state.releases.get(tag)
+                    if not rel or aname not in rel["assets"]:
+                        self.send_error(404)
+                        return
+                    fpath = rel["assets"][aname]
+                with open(fpath, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            if path.startswith("/_gh/view/"):
+                tag = urllib.parse.unquote(path[len("/_gh/view/"):])
+                with state.lock:
+                    rel = state.releases.get(tag)
+                    if not rel:
+                        self._send_json(404, {"error": "not found"})
+                        return
+                    resp = {
+                        "tagName": tag,
+                        "isDraft": rel["isDraft"],
+                        "targetCommitish": rel["targetCommitish"],
+                        "assets": [{"name": k} for k in sorted(rel["assets"].keys())],
+                    }
+                self._send_json(200, resp)
+                return
+
+            self.send_error(404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b""
+            path = urllib.parse.urlparse(self.path).path
+
+            if path == "/_gh/create":
+                req = json.loads(raw.decode("utf-8"))
+                tag = req["tag"]
+                with state.lock:
+                    if tag in state.releases:
+                        self._send_json(422, {"error": "already exists"})
+                        return
+                    state.releases[tag] = {
+                        "tag_name": tag,
+                        "isDraft": bool(req.get("draft", True)),
+                        "targetCommitish": req.get("target", ""),
+                        "assets": {},
+                    }
+                self._send_json(201, {"ok": True})
+                return
+
+            if path.startswith("/_gh/upload/"):
+                parts = path[len("/_gh/upload/"):].split("/", 1)
+                tag = urllib.parse.unquote(parts[0])
+                aname = urllib.parse.unquote(parts[1])
+                with state.lock:
+                    rel = state.releases.get(tag)
+                    if not rel or not rel["isDraft"]:
+                        self._send_json(403, {"error": "invalid state"})
+                        return
+                    dest = state.asset_path(tag, aname)
+                    with open(dest, "wb") as f:
+                        f.write(raw)
+                    rel["assets"][aname] = dest
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/_gh/publish":
+                req = json.loads(raw.decode("utf-8"))
+                tag = req["tag"]
+                with state.lock:
+                    rel = state.releases.get(tag)
+                    if not rel:
+                        self._send_json(404, {"error": "missing release"})
+                        return
+                    rel["isDraft"] = False
+                self._send_json(200, {"ok": True})
+                return
+
+            self.send_error(404)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv
+
+
+def write_mock_gh(bin_dir: str, port: int):
+    gh_path = os.path.join(bin_dir, "gh")
+    script = f"""#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.parse, urllib.request
+
+BASE = "http://127.0.0.1:{port}"
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("gh version 2.60.0-rehearsal")
+    sys.exit(0)
+if len(args) < 2 or args[0] != "release":
+    sys.stderr.write("mock gh: unsupported args: " + repr(args) + "\\n")
+    sys.exit(2)
+
+sub = args[1]
+if sub == "view":
+    tag = args[2]
+    try:
+        with urllib.request.urlopen(f"{{BASE}}/_gh/view/{{urllib.parse.quote(tag)}}") as r:
+            sys.stdout.write(r.read().decode("utf-8"))
+            sys.exit(0)
+    except urllib.error.HTTPError as e:
+        sys.stderr.write(f"release not found: {{tag}} ({{e.code}})\\n")
+        sys.exit(1)
+
+if sub == "create":
+    tag = args[2]
+    draft = "--draft" in args
+    target = args[args.index("--target") + 1] if "--target" in args else ""
+    data = json.dumps({{"tag": tag, "draft": draft, "target": target}}).encode("utf-8")
+    req = urllib.request.Request(f"{{BASE}}/_gh/create", data=data, method="POST")
+    with urllib.request.urlopen(req):
+        sys.exit(0)
+
+if sub == "upload":
+    tag = args[2]
+    i = 3
+    files = []
+    while i < len(args):
+        if args[i] == "--repo":
+            i += 2
+            continue
+        if args[i].startswith("-"):
+            i += 1
+            continue
+        files.append(args[i])
+        i += 1
+    for fpath in files:
+        name = os.path.basename(fpath)
+        with open(fpath, "rb") as f:
+            payload = f.read()
+        req = urllib.request.Request(
+            f"{{BASE}}/_gh/upload/{{urllib.parse.quote(tag)}}/{{urllib.parse.quote(name)}}",
+            data=payload,
+            method="POST",
+        )
+        with urllib.request.urlopen(req):
+            pass
+    sys.exit(0)
+
+if sub == "download":
+    tag = args[2]
+    out_dir = args[args.index("--dir") + 1]
+    os.makedirs(out_dir, exist_ok=True)
+    with urllib.request.urlopen(f"{{BASE}}/_gh/view/{{urllib.parse.quote(tag)}}") as r:
+        meta = json.loads(r.read().decode("utf-8"))
+    for a in meta.get("assets", []):
+        aname = a["name"]
+        url = f"{{BASE}}/download/{{urllib.parse.quote(tag)}}/{{urllib.parse.quote(aname)}}"
+        with urllib.request.urlopen(url) as dr:
+            with open(os.path.join(out_dir, aname), "wb") as wf:
+                wf.write(dr.read())
+    sys.exit(0)
+
+if sub == "edit":
+    tag = args[2]
+    if "--draft=false" in args:
+        data = json.dumps({{"tag": tag}}).encode("utf-8")
+        req = urllib.request.Request(f"{{BASE}}/_gh/publish", data=data, method="POST")
+        with urllib.request.urlopen(req):
+            sys.exit(0)
+    sys.exit(0)
+
+sys.stderr.write("mock gh: unhandled subcommand " + sub + "\\n")
+sys.exit(2)
+"""
+    with open(gh_path, "w", encoding="utf-8") as f:
+        f.write(script)
+    os.chmod(gh_path, 0o755)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo", required=True, help="Checked-out repository root")
+    parser.add_argument("--dist", required=True, help="Prepared release dist directory")
+    parser.add_argument("--qpk", required=True, help="Path to freshly packaged host qpk binary")
+    parser.add_argument("--target", required=True, choices=["linux-x86_64", "linux-arm64", "darwin-arm64"])
+    args = parser.parse_args()
+
+    repo = os.path.abspath(args.repo)
+    dist = os.path.abspath(args.dist)
+    qpk = os.path.abspath(args.qpk)
+    assert os.access(qpk, os.X_OK), f"missing executable qpk: {qpk}"
+
+    qpk_ver = parse_yaml_version(os.path.join(repo, "packages/quickpack/quickpack.yaml"))
+    qd_ver = parse_yaml_version(os.path.join(repo, "packages/quickdevice/quickpack.yaml"))
+    tag = f"qpk-v{qpk_ver}"
+
+    prepared_assets = [
+        f"qpk-{qpk_ver}-darwin-arm64.tar.gz",
+        f"qpk-{qpk_ver}-linux-arm64.tar.gz",
+        f"qpk-{qpk_ver}-linux-x86_64.tar.gz",
+        f"qpk-{qpk_ver}-source.tar.gz",
+        "provenance.json",
+        "install-qpk.sh",
+    ]
+    for name in prepared_assets:
+        p = os.path.join(dist, name)
+        assert os.path.isfile(p) and os.path.getsize(p) > 0, f"missing prepared asset: {p}"
+
+    work = os.path.realpath(tempfile.mkdtemp(prefix="qpk-release-rehearsal."))
+    srv = None
+    try:
+        # 1. Generate ephemeral keys inside temp dir (never written to repo or uploaded).
+        ssh_key = os.path.join(work, "id_ed25519")
+        run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ssh_key])
+
+        sign_priv = os.path.join(work, "ephemeral-sign.pem")
+        rel_pem = os.path.join(work, "release.pem")
+        run_cmd(["openssl", "genrsa", "-out", sign_priv, "2048"])
+        os.chmod(sign_priv, 0o600)
+        run_cmd(["openssl", "rsa", "-in", sign_priv, "-pubout", "-out", rel_pem])
+        pub_der = subprocess.check_output(["openssl", "pkey", "-pubin", "-in", rel_pem, "-outform", "DER"])
+        pub_sha = hashlib.sha256(pub_der).hexdigest()
+
+        # 2. Create an isolated single-commit bare remote + worktree from repo HEAD (`--no-tags`
+        #    so pre-bump dry runs against an existing version do not collide with historical tags).
+        #    Zero writes to the real repo or remote; `origin` rewrites to local bare_remote.
+        bare_remote = os.path.join(work, "bare-origin.git")
+        run_cmd(["git", "init", "--bare", "-b", "main", bare_remote])
+        run_cmd(["git", "config", "receive.shallowUpdate", "true"], cwd=bare_remote)
+        clone_dir = os.path.join(work, "clone")
+        run_cmd(["git", "clone", "--depth", "1", "--no-tags", f"file://{repo}", clone_dir])
+        run_cmd(["git", "checkout", "-B", "main"], cwd=clone_dir)
+        run_cmd(["git", "remote", "set-url", "origin", bare_remote], cwd=clone_dir)
+        run_cmd(["git", "push", "--no-verify", "-u", "origin", "main"], cwd=clone_dir)
+        run_cmd(["git", "config", "user.name", "Release Rehearsal"], cwd=clone_dir)
+        run_cmd(["git", "config", "user.email", "rehearsal@example.invalid"], cwd=clone_dir)
+        run_cmd(["git", "config", "gpg.format", "ssh"], cwd=clone_dir)
+        run_cmd(["git", "config", "user.signingkey", ssh_key], cwd=clone_dir)
+        run_cmd(["git", "config", "commit.gpgsign", "false"], cwd=clone_dir)
+        run_cmd(["git", "remote", "set-url", "origin", "https://github.com/quicksilver-ai/quicksilver.git"], cwd=clone_dir)
+        run_cmd(
+            ["git", "config", f"url.file://{bare_remote}.insteadOf", "https://github.com/quicksilver-ai/quicksilver.git"],
+            cwd=clone_dir,
+        )
+        head_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+
+        # 3. Run `qpk publish --check --package quickpack --source-archive ...` on the isolated clone.
+        chk_env = os.environ.copy()
+        chk_env["HOME"] = os.path.join(work, "home")
+        chk_env["QUICKPACK_HOME"] = os.path.join(work, "qpk-home")
+        os.makedirs(chk_env["HOME"], exist_ok=True)
+        os.makedirs(chk_env["QUICKPACK_HOME"], exist_ok=True)
+        src_archive = os.path.join(dist, f"qpk-{qpk_ver}-source.tar.gz")
+        r_chk = run_cmd(
+            [qpk, "publish", "--check", "--package", "quickpack", "--source-archive", src_archive],
+            cwd=clone_dir,
+            env=chk_env,
+            check=False,
+        )
+        if r_chk.returncode != 0:
+            sys.stderr.write(r_chk.stdout)
+            sys.stderr.write(r_chk.stderr)
+            if "SecurityScanFailed" in r_chk.stderr or "LicenseCheckFailed" in r_chk.stderr:
+                sys.stderr.write(
+                    "\nrehearse-qpk-release: waiver pins in packages/quickpack/quickpack.yaml may be stale.\n"
+                    "Run `scripts/prepare-qpk-release.sh --print-waivers` to inspect covered findings and refreshed pins.\n"
+                )
+            sys.exit(r_chk.returncode)
+        assert f"ok {tag}" in r_chk.stdout, r_chk.stdout
+        print(f"rehearse-qpk-release: PASS --check --source-archive ({tag})")
+
+        # 4. Start loopback stand-in + mock gh and execute the exact 7-asset `qpk publish --apply`.
+        storage = os.path.join(work, "standin-storage")
+        os.makedirs(storage)
+        state = RehearsalState("quicksilver-ai/quicksilver", storage, bare_remote)
+        srv = start_loopback_standin(state)
+        port = srv.server_port
+
+        mock_bin = os.path.join(work, "mock-bin")
+        os.makedirs(mock_bin)
+        write_mock_gh(mock_bin, port)
+
+        pub_env = chk_env.copy()
+        pub_env["PATH"] = mock_bin + ":" + pub_env.get("PATH", "/usr/bin:/bin")
+        pub_env["QPK_GITHUB_API_URL"] = f"http://127.0.0.1:{port}"
+        pub_env["GH_TOKEN"] = "ghs_rehearsal_ephemeral_token"
+        pub_env["GIT_ALLOW_PROTOCOL"] = "file"
+
+        r_pub = run_cmd(
+            [
+                qpk, "publish", "--apply", "--yes", "--package", "quickpack",
+                "--source-archive", src_archive,
+                "--sign-key", sign_priv,
+                "--asset", os.path.join(dist, f"qpk-{qpk_ver}-darwin-arm64.tar.gz"),
+                "--asset", os.path.join(dist, f"qpk-{qpk_ver}-linux-arm64.tar.gz"),
+                "--asset", os.path.join(dist, f"qpk-{qpk_ver}-linux-x86_64.tar.gz"),
+                "--asset", os.path.join(dist, "provenance.json"),
+                "--asset", os.path.join(dist, "install-qpk.sh"),
+                "--asset", rel_pem,
+            ],
+            cwd=clone_dir,
+            env=pub_env,
+            check=False,
+        )
+        if r_pub.returncode != 0:
+            sys.stderr.write(r_pub.stdout)
+            sys.stderr.write(r_pub.stderr)
+            if "SecurityScanFailed" in r_pub.stderr or "LicenseCheckFailed" in r_pub.stderr:
+                sys.stderr.write(
+                    "\nrehearse-qpk-release: waiver pins in packages/quickpack/quickpack.yaml may be stale.\n"
+                    "Run `scripts/prepare-qpk-release.sh --print-waivers` to inspect covered findings and refreshed pins.\n"
+                )
+            sys.exit(r_pub.returncode)
+        assert f"published {tag}" in r_pub.stdout, r_pub.stdout
+        assert state.tag_verify_hits == 1, f"expected 1 tag verify call, got {state.tag_verify_hits}"
+
+        rel = state.releases.get(tag)
+        assert rel is not None and rel["isDraft"] is False, rel
+        assert rel["targetCommitish"] == head_sha, rel
+
+        # Single source archive (qpk-<ver>-source.tar.gz only; NO duplicate quickpack-<ver>-source.tar.gz).
+        expected_uploaded = sorted(
+            [
+                f"qpk-{qpk_ver}-darwin-arm64.tar.gz",
+                f"qpk-{qpk_ver}-linux-arm64.tar.gz",
+                f"qpk-{qpk_ver}-linux-x86_64.tar.gz",
+                f"qpk-{qpk_ver}-source.tar.gz",
+                "provenance.json",
+                "install-qpk.sh",
+                "release.pem",
+                "release.json",
+                "SHA256SUMS",
+                "SHA256SUMS.sig",
+            ]
+        )
+        got_uploaded = sorted(rel["assets"].keys())
+        assert got_uploaded == expected_uploaded, f"asset set mismatch:\n  got:      {got_uploaded}\n  expected: {expected_uploaded}"
+
+        # Verify OpenSSL signature + SHA256SUMS + release.json digests against uploaded files and dist inputs.
+        run_cmd([
+            "openssl", "dgst", "-sha256", "-verify", rel_pem,
+            "-signature", rel["assets"]["SHA256SUMS.sig"],
+            rel["assets"]["SHA256SUMS"],
+        ])
+        sums_map: dict[str, str] = {}
+        with open(rel["assets"]["SHA256SUMS"], "r", encoding="utf-8") as sf:
+            for line in sf:
+                line = line.strip()
+                if not line:
+                    continue
+                digest, fname = line.split("  ", 1)
+                sums_map[fname] = digest
+        for fname in expected_uploaded:
+            if fname in ("SHA256SUMS", "SHA256SUMS.sig"):
+                continue
+            assert fname in sums_map, f"missing {fname} in SHA256SUMS"
+            assert sums_map[fname] == sha256_file(rel["assets"][fname]), f"SHA256SUMS mismatch for {fname}"
+        for fname in prepared_assets:
+            assert sums_map[fname] == sha256_file(os.path.join(dist, fname)), f"uploaded {fname} differs from prepared dist"
+
+        meta = json.load(open(rel["assets"]["release.json"], "r", encoding="utf-8"))
+        assert meta["schema"] == 1 and meta["tag"] == tag and meta["commit"] == head_sha, meta
+        print(f"rehearse-qpk-release: PASS loopback publish ({len(got_uploaded)} assets, SHA256SUMS + sig verified)")
+
+        # 5. Install from the staged stand-in release directory with install-qpk.sh --release-dir.
+        rel_dir = os.path.join(storage, tag)
+        inst_home = os.path.join(work, "inst-home")
+        inst_dest = os.path.join(work, "inst-dest")
+        os.makedirs(inst_home)
+        os.makedirs(inst_dest)
+        inst_env = os.environ.copy()
+        inst_env["HOME"] = inst_home
+        inst_env["QPK_INSTALL_DIR"] = inst_dest
+        inst_env["QPK_RELEASE_KEY_SHA256"] = pub_sha
+        inst_env.pop("QPK_RELEASE_KEY", None)
+        run_cmd(
+            [
+                "sh",
+                os.path.join(dist, "install-qpk.sh"),
+                "--release-dir",
+                rel_dir,
+                "--no-modify-path",
+            ],
+            env=inst_env,
+        )
+        r_qpk = run_cmd([os.path.join(inst_dest, "qpk"), "--version"])
+        r_qd = run_cmd([os.path.join(inst_dest, "quickdevice"), "--version"])
+        got_qpk = r_qpk.stdout + r_qpk.stderr
+        got_qd = r_qd.stdout + r_qd.stderr
+        assert f"qpk {qpk_ver}" in got_qpk, got_qpk
+        assert f"quickdevice {qd_ver}" in got_qd, got_qd
+        print(f"rehearse-qpk-release: PASS install-qpk.sh --release-dir ({args.target}: qpk {qpk_ver}, quickdevice {qd_ver})")
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

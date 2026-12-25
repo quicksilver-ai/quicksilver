@@ -19,6 +19,7 @@ const chat_completions = @import("chat_completions.zig");
 
 pub const RING_CAPACITY: usize = 1024;
 pub const MAX_TOP_LOGPROBS: usize = chat_completions.MAX_CHAT_TOP_LOGPROBS;
+pub const CLIENT_DISCONNECT_POLL_MS: i64 = 25;
 
 pub const TopLogprobSlot = struct {
     token: u32 = 0,
@@ -73,6 +74,7 @@ pub const PopResult = union(enum) {
         logprob: ?LogprobSnapshot,
     },
     finished: TerminalState,
+    client_disconnected,
 };
 
 pub const TerminalState = struct {
@@ -89,6 +91,7 @@ pub const RequestBridge = struct {
     ring: qst.SpscTokenRing(RING_CAPACITY) = .init(),
     logprob_ring: ?*SpscLogprobRing(RING_CAPACITY) = null,
     want_logprobs: bool = false,
+    client_fd: ?std.posix.fd_t = null,
 
     cancel_requested: std.atomic.Value(bool) = .init(false),
     overflowed: std.atomic.Value(bool) = .init(false),
@@ -111,6 +114,41 @@ pub const RequestBridge = struct {
             .logprob_ring = logprob_ring,
             .want_logprobs = logprob_ring != null,
         };
+    }
+
+    pub fn setClientFd(self: *RequestBridge, fd: ?std.posix.fd_t) void {
+        self.client_fd = fd;
+    }
+
+    /// Non-blocking check for whether the remote HTTP client has closed or reset its TCP socket.
+    /// Buffered pipelined request bytes (`recv(PEEK) > 0`) do NOT count as a disconnect.
+    pub fn isClientDisconnected(fd: std.posix.fd_t) bool {
+        var events: i16 = std.posix.POLL.IN;
+        if (@hasDecl(std.posix.POLL, "RDHUP")) {
+            events |= std.posix.POLL.RDHUP;
+        }
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = fd,
+            .events = events,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&pfd, 0) catch return false;
+        if (ready <= 0) return false;
+        if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) return true;
+        if (@hasDecl(std.posix.POLL, "RDHUP") and (pfd[0].revents & std.posix.POLL.RDHUP) != 0) {
+            return true;
+        }
+        if ((pfd[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
+            var peek_byte: [1]u8 = undefined;
+            const rc = std.c.recv(fd, &peek_byte, 1, @as(c_int, std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT));
+            if (rc == 0) return true;
+            if (rc < 0) {
+                const e = std.posix.errno(rc);
+                if (e != .AGAIN and e != .INTR) return true;
+                if ((pfd[0].revents & std.posix.POLL.HUP) != 0) return true;
+            }
+        }
+        return false;
     }
 
     pub fn sink(self: *RequestBridge) qe.Sink {
@@ -280,9 +318,34 @@ pub const RequestBridge = struct {
                 return .{ .finished = term };
             }
 
+            if (self.client_fd) |fd| {
+                if (isClientDisconnected(fd)) {
+                    self.requestCancel();
+                    return .client_disconnected;
+                }
+            }
+
             self.mu.lockUncancelable(self.io);
-            while (!self.has_update and !self.finished_atomic.load(.acquire) and self.ring.isEmpty()) {
-                self.cond.waitUncancelable(self.io, &self.mu);
+            if (self.client_fd != null) {
+                while (!self.has_update and !self.finished_atomic.load(.acquire) and self.ring.isEmpty()) {
+                    self.cond.waitTimeout(self.io, &self.mu, .{
+                        .duration = .{
+                            .raw = std.Io.Duration.fromMilliseconds(CLIENT_DISCONNECT_POLL_MS),
+                            .clock = .awake,
+                        },
+                    }) catch |err| switch (err) {
+                        error.Timeout => break,
+                        error.Canceled => {
+                            self.mu.unlock(self.io);
+                            self.requestCancel();
+                            return .client_disconnected;
+                        },
+                    };
+                }
+            } else {
+                while (!self.has_update and !self.finished_atomic.load(.acquire) and self.ring.isEmpty()) {
+                    self.cond.waitUncancelable(self.io, &self.mu);
+                }
             }
             self.has_update = false;
             self.mu.unlock(self.io);

@@ -2,10 +2,63 @@ package:
   name: quickpack
   tag_prefix: qpk
   version: 0.6.0
-  publish: false
   license: Apache-2.0
   kind: lib
   description: "YAML-configured Package Manager, Per-Endpoint Module Resolver, Script Runner & Supply-Chain Scanner (qpk) for Quicksilver"
+
+licenses:
+  waive:
+    - package: quickpack
+      path: build.zig
+      sha256: "3e83a9df4469034c8de43abb4c0b92cb81475922fe3b131be11ab37b45d32af1"
+      reason: "umbrella header SPDX generator string literal (1 line(s))"
+    - package: quickpack
+      path: packages/quickpack/src/git_meta_tests.zig
+      sha256: "555ebd180d8d6797d139ffdbc85aa29b519c5ac6d774fcb9bf5c19bc311aed59"
+      reason: "negative SPDX license-gate test fixtures (2 line(s))"
+    - package: quickpack
+      path: packages/quickpack/src/license.zig
+      sha256: "c1bc5f36a23190bf8490db29cd6acf527a0fcda0afa633a31950b4e7e44edaae"
+      reason: "negative SPDX license-gate test fixtures (18 line(s))"
+    - package: quickpack
+      path: packages/quickpack/src/publish_gate.zig
+      sha256: "36cd793ca5f15b47498a90de254082670612144c8132723c789878c9bc394939"
+      reason: "negative SPDX license-gate test fixtures (1 line(s))"
+    - package: quickpack
+      path: packages/quickpack/src/store_policy_test.sh
+      sha256: "e94c9b229f973fb8cd2c8d7c5fc64509d58e9c346290779a0572d0978f229d65"
+      reason: "negative SPDX license-gate test fixtures (1 line(s))"
+    - package: quickpack
+      path: packages/quickpack/src/tests.zig
+      sha256: "3dd275f66cf9d0f7a5dce68aa7ecae60ff343a5dd56079bdf1a609214af90602"
+      reason: "negative SPDX license-gate test fixtures (16 line(s))"
+
+security:
+  waive:
+    - path: packages/quickpack/skills/quickpack/SKILL.md
+      sha256: "ea17a0f2519de1fba42f07d0c2662a6e6c7e2cb97b12d0eab5573cbca3cd3245"
+      reason: "self-hosted scanner rules/docs/negative test fixtures (8 text finding(s))"
+    - path: packages/quickpack/src/git_meta_tests.zig
+      sha256: "555ebd180d8d6797d139ffdbc85aa29b519c5ac6d774fcb9bf5c19bc311aed59"
+      reason: "self-hosted scanner rules/docs/negative test fixtures (10 text finding(s))"
+    - path: packages/quickpack/src/patcher.zig
+      sha256: "a49b3e4cd437bc03b1b0aa93ffb20b527c9411c5a6fa05752b6c4ec12a99a2c7"
+      reason: "self-hosted scanner rules/docs/negative test fixtures (2 text finding(s))"
+    - path: packages/quickpack/src/patchsrc.zig
+      sha256: "d0311834f25dc3f4a1c9b8b03a49390d701895fb3630531e50a6c6d308316e36"
+      reason: "self-hosted scanner rules/docs/negative test fixtures (2 text finding(s))"
+    - path: packages/quickpack/src/scanner.zig
+      sha256: "5e564bc4b11f03582462ddd44166ea966c9b57c0e062a93790f1483bf062f460"
+      reason: "self-hosted scanner rules/docs/negative test fixtures (40 text finding(s))"
+    - path: packages/quickpack/src/store_policy_test.sh
+      sha256: "e94c9b229f973fb8cd2c8d7c5fc64509d58e9c346290779a0572d0978f229d65"
+      reason: "self-hosted scanner rules/docs/negative test fixtures (4 text finding(s))"
+    - path: packages/quickpack/src/tests.zig
+      sha256: "3dd275f66cf9d0f7a5dce68aa7ecae60ff343a5dd56079bdf1a609214af90602"
+      reason: "self-hosted scanner rules/docs/negative test fixtures (8 text finding(s))"
+    - path: scripts/install-qpk.sh
+      sha256: "a02355424b9161f0f7912cdbd652a72843b3fa0510d0b1e53c213ca109c3d4b3"
+      reason: "installer usage header comment (1 text finding(s))"
 
 scripts:
   build: zig build -Doptimize=ReleaseFast

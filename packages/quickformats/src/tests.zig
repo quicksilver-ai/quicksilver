@@ -355,6 +355,31 @@ test "quickformats.codecs: ALL 27 formats match pre-move main golden SHA-256 byt
     }
 }
 
+test "quickformats.codecs: Q4_K gives each of the 8 sub-blocks its own scale and min (hand-worked)" {
+    // Worked by hand from llama.cpp's definition (ggml-quants.c, get_scale_min_k4 and dequantize_row_q4_K), not from our decoder.
+    // gguflib, which stock MLX uses, decodes sub-blocks 1, 3, 5 and 7 with the scale and min of the sub-block before them.
+    var blk: [144]u8 = undefined;
+    std.mem.writeInt(u16, blk[0..2], 0x34CD, .little); // scale of scales = 1229/4096
+    std.mem.writeInt(u16, blk[2..4], 0x319A, .little); // scale of mins = 717/4096
+    blk[4..16].* = .{ 17, 46, 75, 104, 133, 162, 191, 220, 249, 22, 51, 80 };
+    for (blk[16..], 0..) |*b, i| b.* = @truncate(i * 19 + 7);
+    const scales = [8]i32{ 17, 46, 11, 40, 9, 6, 19, 16 };
+    const mins = [8]i32{ 5, 34, 63, 28, 47, 33, 35, 53 };
+
+    var got: [256]f32 = undefined;
+    try qf.dequantizeRow(.gguf_q4_k, &blk, &got);
+    for (got, 0..) |v, i| {
+        const j = i / 32;
+        const b: i32 = blk[16 + (j / 2) * 32 + i % 32];
+        const q = if (j % 2 == 0) b & 15 else b >> 4;
+        const want: f32 = @floatFromInt(1229 * scales[j] * q - 717 * mins[j]);
+        try std.testing.expectEqual(want / 4096.0, v);
+    }
+    // The first weight of each sub-block, times 4096.
+    const first = [8]f32{ 142666, -24378, 49462, 274884, 43728, 64827, 138362, 1327 };
+    for (first, 0..) |want, j| try std.testing.expectEqual(want / 4096.0, got[j * 32]);
+}
+
 test "quickformats.codecs: ALL 27 formats quantizeRow/dequantizeRow round-trip quality" {
     var x: [512]f32 = undefined;
     var rng: u64 = 0x5153_5155_414e_5431;

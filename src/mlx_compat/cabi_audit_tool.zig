@@ -164,6 +164,7 @@ comptime {
         checkSig("qs_mlx_quantized_matmul_global_scale", ext_h_c.qs_mlx_quantized_matmul_global_scale, c_abi.qs_mlx_quantized_matmul_global_scale),
         checkSig("qs_mlx_array_writable_data", ext_h_c.qs_mlx_array_writable_data, c_abi.qs_mlx_array_writable_data),
         checkSig("qs_mlx_empty_exact", ext_h_c.qs_mlx_empty_exact, c_abi.qs_mlx_empty_exact),
+        checkSig("qs_mlx_io_gguf_get_metadata_keys", ext_h_c.qs_mlx_io_gguf_get_metadata_keys, c_abi.qs_mlx_io_gguf_get_metadata_keys),
         checkSig("qs_ext_arena_create", ext_h_c.qs_ext_arena_create, c_abi.qs_ext_arena_create),
         checkSig("qs_ext_arena_destroy", ext_h_c.qs_ext_arena_destroy, c_abi.qs_ext_arena_destroy),
         checkSig("qs_ext_arena_reset", ext_h_c.qs_ext_arena_reset, c_abi.qs_ext_arena_reset),

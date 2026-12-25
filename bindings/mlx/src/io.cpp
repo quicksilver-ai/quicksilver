@@ -296,8 +296,104 @@ void save(std::shared_ptr<io::Writer> out_stream, array a) {
   bridge::check(rc, "mlx_save_writer");
 }
 
-GGUFLoad load_gguf(const std::string&, StreamOrDevice) {
-  bridge::refuse("[load_gguf] GGUF loading (not routed by this binding)");
+GGUFLoad load_gguf(const std::string& file, StreamOrDevice s) {
+  using MetaKeysFn = int (*)(void**, void*);
+  auto meta_keys_fn =
+      bridge::require_fn<MetaKeysFn>("qs_mlx_io_gguf_get_metadata_keys");
+
+  mlx_io_gguf gguf = MLXC_FN(mlx_io_gguf_new)();
+  struct FreeGguf {
+    mlx_io_gguf& g;
+    ~FreeGguf() {
+      MLXC_FN(mlx_io_gguf_free)(g);
+    }
+  } guard{gguf};
+  MLXC_CALL(mlx_load_gguf, &gguf, file.c_str(), bridge::S_io(s));
+
+  mlx_vector_string keys = MLXC_FN(mlx_vector_string_new)();
+  struct FreeKeys {
+    mlx_vector_string& k;
+    ~FreeKeys() {
+      MLXC_FN(mlx_vector_string_free)(k);
+    }
+  } keys_guard{keys};
+  MLXC_CALL(mlx_io_gguf_get_keys, &keys, gguf);
+
+  std::unordered_map<std::string, array> arrays;
+  size_t n = MLXC_FN(mlx_vector_string_size)(keys);
+  for (size_t i = 0; i < n; ++i) {
+    char* key = nullptr;
+    MLXC_CALL(mlx_vector_string_get, &key, keys, i);
+    bridge::OutArray out;
+    MLXC_CALL(mlx_io_gguf_get_array, out.out(), gguf, key);
+    arrays.insert_or_assign(key, out.take());
+  }
+
+  std::unordered_map<std::string, GGUFMetaData> metadata;
+  mlx_vector_string meta_keys = MLXC_FN(mlx_vector_string_new)();
+  FreeKeys meta_keys_guard{meta_keys};
+  if (meta_keys_fn(&meta_keys.ctx, gguf.ctx) != 0) {
+    bridge::raise_qs_ext("qs_mlx_io_gguf_get_metadata_keys");
+  }
+  size_t mn = MLXC_FN(mlx_vector_string_size)(meta_keys);
+  for (size_t i = 0; i < mn; ++i) {
+    char* key = nullptr;
+    MLXC_CALL(mlx_vector_string_get, &key, meta_keys, i);
+    bool has = false;
+    int rc = MLXC_FN(mlx_io_gguf_has_metadata_array)(&has, gguf, key);
+    if (rc != 0 && rc != kIteratorEnd) {
+      bridge::raise("mlx_io_gguf_has_metadata_array");
+    }
+    if (rc == 0 && has) {
+      bridge::OutArray out;
+      MLXC_CALL(mlx_io_gguf_get_metadata_array, out.out(), gguf, key);
+      metadata.insert_or_assign(key, GGUFMetaData{out.take()});
+      continue;
+    }
+
+    rc = MLXC_FN(mlx_io_gguf_has_metadata_string)(&has, gguf, key);
+    if (rc != 0 && rc != kIteratorEnd) {
+      bridge::raise("mlx_io_gguf_has_metadata_string");
+    }
+    if (rc == 0 && has) {
+      mlx_string str = MLXC_FN(mlx_string_new)();
+      struct FreeStr {
+        mlx_string& s;
+        ~FreeStr() {
+          MLXC_FN(mlx_string_free)(s);
+        }
+      } str_guard{str};
+      MLXC_CALL(mlx_io_gguf_get_metadata_string, &str, gguf, key);
+      const char* data = MLXC_FN(mlx_string_data)(str);
+      metadata.insert_or_assign(
+          key, GGUFMetaData{std::string(data ? data : "")});
+      continue;
+    }
+
+    rc = MLXC_FN(mlx_io_gguf_has_metadata_vector_string)(&has, gguf, key);
+    if (rc != 0 && rc != kIteratorEnd) {
+      bridge::raise("mlx_io_gguf_has_metadata_vector_string");
+    }
+    if (rc == 0 && has) {
+      mlx_vector_string vstr = MLXC_FN(mlx_vector_string_new)();
+      FreeKeys vstr_guard{vstr};
+      MLXC_CALL(mlx_io_gguf_get_metadata_vector_string, &vstr, gguf, key);
+      size_t vn = MLXC_FN(mlx_vector_string_size)(vstr);
+      std::vector<std::string> vec;
+      vec.reserve(vn);
+      for (size_t j = 0; j < vn; ++j) {
+        char* item = nullptr;
+        MLXC_CALL(mlx_vector_string_get, &item, vstr, j);
+        vec.emplace_back(item ? item : "");
+      }
+      metadata.insert_or_assign(key, GGUFMetaData{std::move(vec)});
+      continue;
+    }
+
+    throw std::runtime_error(
+        std::string("[load_gguf] Metadata key not found in handle: ") + key);
+  }
+  return {std::move(arrays), std::move(metadata)};
 }
 
 void save_gguf(

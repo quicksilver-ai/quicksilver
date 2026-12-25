@@ -65,6 +65,18 @@ pub const TemplateLoadError = Error || Allocator.Error || error{
 pub const lastErrorAlloc = diag.lastErrorAlloc;
 pub const MAX_JSON_NESTING_DEPTH = normalize.MAX_JSON_NESTING_DEPTH;
 pub const checkJsonNestingDepth = normalize.checkJsonNestingDepth;
+pub const ToolChoice = normalize.ToolChoice;
+
+pub fn validateToolChoice(val: std.json.Value) Error!ToolChoice {
+    diag.clear();
+    return normalize.validateToolChoice(val) catch |err| switch (err) {
+        error.InvalidArg => error.InvalidArg,
+        error.InvalidUtf8 => error.InvalidUtf8,
+        error.UnsupportedFeature => error.UnsupportedFeature,
+        error.UnsupportedContentPart => error.UnsupportedContentPart,
+        error.OutOfMemory => unreachable,
+    };
+}
 
 /// Explicit encoding flags (D5/D6): no defaults so every endpoint states its policy.
 pub const EncodeOptions = struct {
@@ -1778,6 +1790,42 @@ pub const Tokenizer = struct {
                 return utf8LossyAlloc(allocator, fused.items[start..]);
             },
         }
+    }
+
+    /// Decode a single vocabulary token ID into its exact raw byte sequence without
+    /// lossy UTF-8 replacement (unlike `decodeAlloc`). Returns `null` if `id` is not
+    /// in the tokenizer vocabulary.
+    pub fn decodeTokenRawBytesAlloc(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        id: u32,
+    ) Allocator.Error!?[]u8 {
+        diag.clear();
+        const token = self.inner.id_to_token.get(id) orelse return null;
+        if (self.added_token_ids.contains(id)) {
+            return try allocator.dupe(u8, token);
+        }
+        var raw: std.ArrayList(u8) = .empty;
+        errdefer raw.deinit(allocator);
+        switch (self.meta.decoder_kind) {
+            .byte_level => {
+                try self.appendByteLevelToken(allocator, &raw, token);
+            },
+            .sentencepiece => {
+                if (self.meta.decoder_byte_fallback) {
+                    if (UpstreamLoad.byteTokenValue(token)) |b| {
+                        try raw.append(allocator, b);
+                        return try raw.toOwnedSlice(allocator);
+                    }
+                }
+                if (self.meta.decoder_replace_metaspace) {
+                    try appendReplaceMetaspace(allocator, &raw, token);
+                } else {
+                    try raw.appendSlice(allocator, token);
+                }
+            },
+        }
+        return try raw.toOwnedSlice(allocator);
     }
 
     pub fn idToTokenAlloc(

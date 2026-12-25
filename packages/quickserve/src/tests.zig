@@ -17,6 +17,8 @@ const FakeEngineMode = enum {
     stop_seq,
     busy,
     hold_until_cancel,
+    /// Waits for `fakeCancel` BEFORE emitting `prefilled` or any token, modeling a long GPU prefill.
+    hold_prefill_until_cancel,
     /// When `max_tokens > 4`, emits token 0 then waits for `releaseDisconnect()` and steps
     /// 1 token per reader decode until socket disconnect triggers `fakeCancel`. When
     /// `max_tokens <= 4` (used by full-completion workers in mixed concurrent tests), emits
@@ -100,6 +102,8 @@ const FakeEngineState = struct {
     last_prompt_tokens: ?[]u32 = null,
     forced_cached_tokens: u32 = 0,
     submit_count: std.atomic.Value(u32) = .init(0),
+    pre_submit_ctx: ?*anyopaque = null,
+    pre_submit_fn: ?*const fn (ctx: *anyopaque) void = null,
     on_submit_ctx: ?*anyopaque = null,
     on_submit_fn: ?*const fn (ctx: *anyopaque, submit_idx: u32, prompt_len: u32, max_tokens: u32) ?qe.Verdict = null,
     last_render_json: ?[]u8 = null,
@@ -310,6 +314,39 @@ const FakeEngineState = struct {
 
     fn runJob(self: *FakeEngineState, job: FakeJob) void {
         if (job.cancelled) {
+            const fin: qe.Event = .{
+                .kind = .finished,
+                .reason = .cancelled,
+                .prompt_tokens = job.prompt_len,
+            };
+            self.deliverFinished(job, &fin);
+            return;
+        }
+
+        if (job.mode == .hold_prefill_until_cancel) {
+            var wait_ok = true;
+            {
+                self.mu.lockUncancelable(self.io);
+                defer self.mu.unlock(self.io);
+                const deadline = self.makeDeadline();
+                while (!self.isJobCancelledLocked(job.id)) {
+                    if (!self.waitCondLocked(deadline, "hold_prefill_until_cancel: wait for cancel")) {
+                        wait_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!wait_ok) {
+                const fail_fin: qe.Event = .{
+                    .kind = .finished,
+                    .reason = .failed,
+                    .verdict = qe.Verdict.refuse(.failed, "hold_prefill_until_cancel: wait for cancel"),
+                    .prompt_tokens = job.prompt_len,
+                };
+                self.deliverFinished(job, &fail_fin);
+                return;
+            }
+            _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
             const fin: qe.Event = .{
                 .kind = .finished,
                 .reason = .cancelled,
@@ -755,6 +792,9 @@ fn fakeClose(e: *anyopaque) callconv(.c) void {
 
 fn fakeSubmit(e: *anyopaque, id: u64, r: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
     const st: *FakeEngineState = @ptrCast(@alignCast(e));
+    if (st.pre_submit_fn) |pre_cb| {
+        pre_cb(st.pre_submit_ctx.?);
+    }
     st.mu.lockUncancelable(st.io);
     defer st.mu.unlock(st.io);
 
@@ -2326,7 +2366,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
 
         const collected = switch (qs.openai.collectNonStreaming(arena_state.allocator(), &gen, &tok, &stops, "", null)) {
             .ok => |c| c,
-            .err => return error.TestUnexpectedResult,
+            .err, .disconnected => return error.TestUnexpectedResult,
         };
         try std.testing.expectEqualStrings("Hello, ", collected.text);
         try std.testing.expectEqualStrings("stop", collected.finish_reason);
@@ -3446,11 +3486,38 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
         );
     }
 
-    // 6. macOS footprint reader returns live non-zero current & lifetime peak bytes.
-    if (builtin.os.tag == .macos) {
+    // 6. macOS and Linux footprint readers return live non-zero current & lifetime peak bytes.
+    if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
         const fp = qs.diag.readFootprint();
         try std.testing.expect(fp.current_bytes != null and fp.current_bytes.? > 0);
         try std.testing.expect(fp.peak_bytes != null and fp.peak_bytes.? >= fp.current_bytes.?);
+    }
+
+    // 7. Linux /proc/self/status parser handles VmRSS/VmHWM, CRLF, missing/malformed units, and overflow.
+    {
+        const sample =
+            "Name:\tqsrv\n" ++
+            "VmPeak:\t 524288 kB\n" ++
+            "VmHWM:\t 131072 kB\r\n" ++
+            "VmRSS:\t  65536 kB\n" ++
+            "Threads:\t4\n";
+        const fp = qs.diag.parseProcStatusFootprint(sample);
+        try std.testing.expectEqual(@as(?u64, 65536 * 1024), fp.current_bytes);
+        try std.testing.expectEqual(@as(?u64, 131072 * 1024), fp.peak_bytes);
+
+        const partial = "VmRSS:\t1024 kB\n";
+        const fp_partial = qs.diag.parseProcStatusFootprint(partial);
+        try std.testing.expectEqual(@as(?u64, 1024 * 1024), fp_partial.current_bytes);
+        try std.testing.expectEqual(@as(?u64, null), fp_partial.peak_bytes);
+
+        const bad = "VmRSS:\t1024 MB\nVmHWM:\t999999999999999999999 kB\n";
+        const fp_bad = qs.diag.parseProcStatusFootprint(bad);
+        try std.testing.expectEqual(@as(?u64, null), fp_bad.current_bytes);
+        try std.testing.expectEqual(@as(?u64, null), fp_bad.peak_bytes);
+
+        const empty = qs.diag.parseProcStatusFootprint("");
+        try std.testing.expectEqual(@as(?u64, null), empty.current_bytes);
+        try std.testing.expectEqual(@as(?u64, null), empty.peak_bytes);
     }
 }
 
@@ -4886,7 +4953,7 @@ test "#1413: FakeEngineState.setMode blocks until active worker job is idle" {
     // Pop the initial token emitted by `.hold_until_cancel` so we know the worker is active in `runJob`.
     switch (gen.bridge.next()) {
         .token => {},
-        .finished => return error.TestUnexpectedResult,
+        .finished, .client_disconnected => return error.TestUnexpectedResult,
     }
 
     const Setter = struct {
@@ -5886,5 +5953,516 @@ test "http (#1616): rejects deeply nested JSON in /v1/chat/completions with 400 
         var rh = try sendRawHttp(gpa, io, port, "GET", "/health", "", null);
         defer rh.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 200), rh.status);
+    }
+}
+
+test "http (#1619): tool_choice validation/honoring and top_logprobs=0 emits empty array" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. parseChatRequest: tool_choice="none" disables has_tools; invalid/unsupported rejected with 400.
+    {
+        var arena_impl = std.heap.ArenaAllocator.init(gpa);
+        defer arena_impl.deinit();
+        const a = arena_impl.allocator();
+
+        const res_none = try qs.chat_completions.parseChatRequest(
+            a,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"none\"}",
+            "m",
+            1000,
+            .{},
+        );
+        switch (res_none) {
+            .ok => |cr| try std.testing.expect(!cr.has_tools),
+            .err => return error.TestUnexpectedResult,
+        }
+
+        const res_auto = try qs.chat_completions.parseChatRequest(
+            a,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"auto\"}",
+            "m",
+            1000,
+            .{},
+        );
+        switch (res_auto) {
+            .ok => |cr| try std.testing.expect(cr.has_tools),
+            .err => return error.TestUnexpectedResult,
+        }
+
+        const invalid_cases = [_][]const u8{
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":12345}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"bogus\"}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"bogus\"}}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"\"}}}",
+        };
+        for (invalid_cases) |body| {
+            const res = try qs.chat_completions.parseChatRequest(a, body, "m", 1000, .{});
+            switch (res) {
+                .ok => return error.TestUnexpectedResult,
+                .err => |e| {
+                    try std.testing.expectEqual(std.http.Status.bad_request, e.status);
+                    try std.testing.expectEqualStrings("tool_choice", e.param.?);
+                    try std.testing.expect(e.code == null);
+                },
+            }
+        }
+
+        const unsupported_cases = [_][]const u8{
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"required\"}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}",
+        };
+        for (unsupported_cases) |body| {
+            const res = try qs.chat_completions.parseChatRequest(a, body, "m", 1000, .{});
+            switch (res) {
+                .ok => return error.TestUnexpectedResult,
+                .err => |e| {
+                    try std.testing.expectEqual(std.http.Status.bad_request, e.status);
+                    try std.testing.expectEqualStrings("tool_choice", e.param.?);
+                    try std.testing.expectEqualStrings("unsupported_capability", e.code.?);
+                },
+            }
+        }
+    }
+
+    // 2. HTTP /v1/chat/completions: logprobs=true with top_logprobs=0 (and omitted) emits `"top_logprobs":[]`.
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "lp-chat-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    const chat_tpl = makeMockChatTemplate(&fake);
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // Non-streaming, top_logprobs omitted (defaults to 0): chosen logprob present, top_logprobs empty.
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"lp-chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true}", null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"logprob\":-0.25") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[]") != null);
+    }
+
+    // Streaming, top_logprobs=0
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"lp-chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"logprobs\":true,\"top_logprobs\":0}", null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"logprob\":-0.25") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[]") != null);
+    }
+
+    // Non-streaming, top_logprobs=1 still emits 1 entry
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"lp-chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true,\"top_logprobs\":1}", null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[{\"token\":") != null);
+    }
+}
+
+fn readWithPollTimeout(gpa: Allocator, fd: std.posix.fd_t, timeout_ms: i32) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var buf: [2048]u8 = undefined;
+    const deadline_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() + timeout_ms;
+    while (true) {
+        const now_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+        const rem: i32 = @intCast(@max(@as(i64, 0), deadline_ms - now_ms));
+        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&pfd, rem) catch break;
+        if (ready <= 0) break;
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n <= 0) break;
+        try out.appendSlice(gpa, buf[0..@intCast(n)]);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "http (#1618 point 1): early SSE stream error closes keep-alive connection instead of serving pipelined request" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "sse-err-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    const FailOnSecondToken = struct {
+        fn decodeStep(_: ?*anyopaque, token_id: u32) qs.TokenizerError!?[]const u8 {
+            if (token_id == 201) return error.DecodeFailed;
+            return FakeEngineState.tokenBytesLookup(token_id);
+        }
+    };
+    var tok = qs.Tokenizer.initMock(.{
+        .ctx = @ptrCast(&fake),
+        .encode_fn = mockEncode,
+        .token_bytes_fn = mockTokenBytesWithState,
+        .decode_step_fn = FailOnSecondToken.decodeStep,
+    });
+    defer tok.deinit();
+    const chat_tpl = makeMockChatTemplate(&fake);
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const cases = [_]struct { path: []const u8, body: []const u8 }{
+        .{
+            .path = "/v1/completions",
+            .body = "{\"model\":\"sse-err-model\",\"prompt\":\"hi\",\"stream\":true,\"max_tokens\":4}",
+        },
+        .{
+            .path = "/v1/chat/completions",
+            .body = "{\"model\":\"sse-err-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"max_tokens\":4}",
+        },
+    };
+
+    for (cases) |tc| {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+
+        var wbuf: [4096]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.print(
+            "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}" ++
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n",
+            .{ tc.path, port, tc.body.len, tc.body, port },
+        );
+        try sw.interface.flush();
+
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+        defer gpa.free(raw);
+
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "data: [DONE]") == null);
+        // The server MUST close the connection rather than parsing and serving the pipelined
+        // GET /health onto the unterminated chunked SSE stream.
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"status\":\"ok\"") == null);
+    }
+}
+
+test "http (#1618 point 2): unauthenticated GET /health with huge Content-Length or chunked body never starves connection slots" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "health-dos-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .max_connections = 2,
+        .max_body_bytes = 4096,
+        .api_key = "secret-key",
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+
+    // Attacker 1: unauthenticated GET /health with 10 GiB Content-Length (and no body sent).
+    const s1 = try addr.connect(io, .{ .mode = .stream });
+    defer s1.close(io);
+    {
+        var wbuf: [512]u8 = undefined;
+        var sw = s1.writer(io, &wbuf);
+        try sw.interface.print(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 10737418240\r\n\r\n",
+            .{port},
+        );
+        try sw.interface.flush();
+    }
+
+    // Attacker 2: unauthenticated GET /health with Transfer-Encoding: chunked (and no body sent).
+    const s2 = try addr.connect(io, .{ .mode = .stream });
+    defer s2.close(io);
+    {
+        var wbuf: [512]u8 = undefined;
+        var sw = s2.writer(io, &wbuf);
+        try sw.interface.print(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nTransfer-Encoding: chunked\r\n\r\n",
+            .{port},
+        );
+        try sw.interface.flush();
+    }
+
+    const r1 = try readWithPollTimeout(gpa, s1.socket.handle, 1000);
+    defer gpa.free(r1);
+    const r2 = try readWithPollTimeout(gpa, s2.socket.handle, 1000);
+    defer gpa.free(r2);
+
+    try std.testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 413"));
+    try std.testing.expect(containsIgnoreCase(r1, "connection: close"));
+    try std.testing.expect(std.mem.startsWith(u8, r2, "HTTP/1.1 400"));
+    try std.testing.expect(containsIgnoreCase(r2, "connection: close"));
+
+    // Attacker 3: small non-zero Content-Length on GET /health must also fail closed immediately.
+    const s3 = try addr.connect(io, .{ .mode = .stream });
+    defer s3.close(io);
+    {
+        var wbuf: [512]u8 = undefined;
+        var sw = s3.writer(io, &wbuf);
+        try sw.interface.print(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 16\r\n\r\n",
+            .{port},
+        );
+        try sw.interface.flush();
+        const r3 = try readWithPollTimeout(gpa, s3.socket.handle, 1000);
+        defer gpa.free(r3);
+        try std.testing.expect(std.mem.startsWith(u8, r3, "HTTP/1.1 400"));
+        try std.testing.expect(containsIgnoreCase(r3, "connection: close"));
+    }
+
+    // Even with s1/s2/s3 client FDs still open locally, the server must have closed its side
+    // and freed both connection slots so an authenticated client succeeds immediately.
+    {
+        var r_auth = try sendRawHttp(gpa, io, port, "GET", "/v1/models", null, "secret-key");
+        defer r_auth.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_auth.status);
+    }
+    // Normal GET /health without a body (and with Content-Length: 0) still succeeds with 200.
+    {
+        var r_ok = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+        defer r_ok.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_ok.status);
+        var r_zero = try sendRawHttp(gpa, io, port, "GET", "/health", "", null);
+        defer r_zero.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_zero.status);
+    }
+}
+
+test "http (#1618 point 3): rapid bind/serve/stop cycles never race listener close with accept" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "stop-race-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var iter: usize = 0;
+    while (iter < 30) : (iter += 1) {
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .diag_sink = &g_quiet_sink,
+        });
+        const port = srv.boundPort();
+        const t = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        if (iter % 3 == 0) {
+            var r = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r.status);
+        } else if (iter % 3 == 1) {
+            io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        }
+        srv.stop();
+        t.join();
+        srv.deinit();
+    }
+}
+
+test "http (#1618 point 4): shutdown racing between registerInflight and host.submit still cancels submitted job" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .hold_prefill_until_cancel };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "submit-race-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+
+    const RaceHook = struct {
+        srv: *qs.HttpServer,
+        fired: std.atomic.Value(bool) = .init(false),
+        fn preSubmit(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.fired.swap(true, .acq_rel)) {
+                // Trigger shutdown right in the window after registerInflight() and before
+                // fakeSubmit() registers the job inside the engine.
+                self.srv.stop();
+            }
+        }
+    };
+    var hook: RaceHook = .{ .srv = &srv };
+    fake.pre_submit_ctx = @ptrCast(&hook);
+    fake.pre_submit_fn = RaceHook.preSubmit;
+    defer {
+        fake.pre_submit_fn = null;
+        fake.pre_submit_ctx = null;
+    }
+
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+
+    const ClientArgs = struct { gpa: Allocator, io: std.Io, port: u16 };
+    const client_thread = try std.Thread.spawn(.{}, struct {
+        fn run(a: ClientArgs) void {
+            const body = "{\"model\":\"submit-race-model\",\"prompt\":\"hi\",\"stream\":false,\"max_tokens\":4}";
+            if (sendRawHttp(a.gpa, a.io, a.port, "POST", "/v1/completions", body, null)) |resp| {
+                var r = resp;
+                r.deinit(a.gpa);
+            } else |_| {}
+        }
+    }.run, .{ClientArgs{ .gpa = gpa, .io = io, .port = port }});
+
+    srv_thread.join();
+    client_thread.join();
+    srv.deinit();
+
+    try std.testing.expect(hook.fired.load(.acquire));
+    try fake.expectNoWaitTimeout();
+    try std.testing.expect(fake.finished_count.load(.acquire) >= 1);
+}
+
+test "http (#1618 point 5): client TCP disconnect during blocked prefill cancels non-streaming and streaming jobs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .hold_prefill_until_cancel };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "prefill-disc-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const bodies = [_][]const u8{
+        "{\"model\":\"prefill-disc-model\",\"prompt\":\"hi\",\"stream\":false,\"max_tokens\":4}",
+        "{\"model\":\"prefill-disc-model\",\"prompt\":\"hi\",\"stream\":true,\"max_tokens\":4}",
+    };
+
+    for (bodies, 0..) |body, idx| {
+        const expected_submits: u32 = @intCast(idx + 1);
+        const expected_finishes: u32 = @intCast(idx + 1);
+
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        {
+            var wbuf: [1024]u8 = undefined;
+            var sw = stream.writer(io, &wbuf);
+            try sw.interface.print(
+                "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ port, body.len, body },
+            );
+            try sw.interface.flush();
+        }
+
+        // Wait until the engine has received the job and is parked in prefill.
+        const sub_deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 1500;
+        while (fake.submit_count.load(.acquire) < expected_submits) {
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= sub_deadline) {
+                stream.close(io);
+                return error.TestUnexpectedResult;
+            }
+            io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        }
+
+        // Drop the client TCP connection while prefill is still blocked (zero tokens emitted).
+        stream.close(io);
+
+        // Server MUST notice client disconnect, cancel the engine job, and drain without stop().
+        const fin_deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 1500;
+        while (fake.finished_count.load(.acquire) < expected_finishes) {
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= fin_deadline) {
+                return error.TestUnexpectedResult;
+            }
+            io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+        }
+        srv.waitConnectionsDrained();
+        try std.testing.expect(fake.running_cancel_observed.load(.acquire) >= expected_finishes);
+        try fake.expectNoWaitTimeout();
     }
 }

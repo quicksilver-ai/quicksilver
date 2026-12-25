@@ -1321,3 +1321,222 @@ test "plugin_boundary (#896): copyIn and copyInExact enforce size-first, zero-fi
     bad_nested_bool[@offsetOf(Wire, "inner") + @offsetOf(Inner, "flag")] = 0xff;
     try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.copyInExact(Wire, &bad_nested_bool));
 }
+
+test "fsopen: macOS mappings are VM_INHERIT_NONE over their whole length and survive fork+exec" {
+    if (comptime builtin.os.tag != .macos) return;
+
+    const vm_test = struct {
+        const VM_REGION_BASIC_INFO_64: c_int = 9;
+        const VM_INHERIT_COPY: u32 = 1;
+        const VM_INHERIT_NONE: u32 = 2;
+
+        extern "c" var mach_task_self_: u32;
+        extern "c" fn mach_vm_region(
+            target_task: u32,
+            address: *u64,
+            size: *u64,
+            flavor: c_int,
+            info: [*]u32,
+            info_cnt: *u32,
+            object_name: *u32,
+        ) c_int;
+        extern "c" fn mach_port_deallocate(task: u32, name: u32) c_int;
+        extern "c" fn fork() std.c.pid_t;
+        extern "c" fn execve(
+            path: [*:0]const u8,
+            argv: [*:null]const ?[*:0]const u8,
+            envp: [*:null]const ?[*:0]const u8,
+        ) c_int;
+        extern "c" fn waitpid(pid: std.c.pid_t, status: *c_int, options: c_int) std.c.pid_t;
+        extern "c" fn _exit(status: c_int) noreturn;
+
+        /// Expects `want` on every VM region that overlaps `[ptr, ptr + len)`.
+        fn expectInheritance(want: u32, ptr: [*]const u8, len: usize) !void {
+            const end: u64 = @intFromPtr(ptr) + len;
+            var next: u64 = @intFromPtr(ptr);
+            while (next < end) {
+                var addr = next;
+                var size: u64 = 0;
+                var info: [9]u32 = @splat(0);
+                var count: u32 = info.len;
+                var obj_name: u32 = 0;
+                const kr = mach_vm_region(
+                    mach_task_self_,
+                    &addr,
+                    &size,
+                    VM_REGION_BASIC_INFO_64,
+                    &info,
+                    &count,
+                    &obj_name,
+                );
+                if (obj_name != 0) _ = mach_port_deallocate(mach_task_self_, obj_name);
+                try std.testing.expectEqual(@as(c_int, 0), kr);
+                try std.testing.expect(addr <= next and addr + size > next);
+                try std.testing.expectEqual(want, info[2]);
+                next = addr + size;
+            }
+        }
+
+        fn runForkExecTrue() !void {
+            const pid = fork();
+            if (pid == 0) {
+                const argv = [_:null]?[*:0]const u8{ "/usr/bin/true", null };
+                const envp = [_:null]?[*:0]const u8{null};
+                _ = execve("/usr/bin/true", &argv, &envp);
+                _exit(127);
+            }
+            try std.testing.expect(pid > 0);
+            var status: c_int = 0;
+            while (true) {
+                const w = waitpid(pid, &status, 0);
+                if (w == pid) break;
+                try std.testing.expectEqual(std.c.E.INTR, std.posix.errno(w));
+            }
+            const ustatus: u32 = @bitCast(status);
+            try std.testing.expect(std.c.W.IFEXITED(ustatus));
+            try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(ustatus));
+        }
+    };
+
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const page_sz = std.heap.pageSize();
+
+    // Control check: a raw mmap without minherit has VM_INHERIT_COPY, confirming our Mach probe.
+    const raw_ctrl = try std.posix.mmap(
+        null,
+        page_sz,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(raw_ctrl);
+    try vm_test.expectInheritance(vm_test.VM_INHERIT_COPY, raw_ctrl.ptr, raw_ctrl.len);
+
+    // Read-only file mapping (including non-page-multiple length) gets VM_INHERIT_NONE.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+    const file_len: usize = page_sz * 4 + 37;
+    const file_bytes = try a.alloc(u8, file_len);
+    defer a.free(file_bytes);
+    for (file_bytes, 0..) |*b, i| b.* = @truncate((i * 131 + 17) ^ (i >> 8));
+    try tmp.dir.writeFile(io, .{ .sub_path = "weights.bin", .data = file_bytes });
+
+    var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    var mapped_ro = try fsopen.mapReadOnly(a, dir.fd, "weights.bin", .{ .source = .typed, .max_bytes = file_len });
+    defer mapped_ro.close();
+    try vm_test.expectInheritance(vm_test.VM_INHERIT_NONE, mapped_ro.data.ptr, mapped_ro.data.len);
+
+    const chunk_bytes: usize = 64 * 1024 * 1024;
+    const num_chunks: usize = 2;
+    var chunks: [num_chunks][]align(std.heap.page_size_min) u8 = undefined;
+    var mapped_count: usize = 0;
+    defer for (chunks[0..mapped_count]) |c| fsopen.unmapAnonymous(c);
+
+    for (0..num_chunks) |ci| {
+        const c = try fsopen.mapAnonymous(chunk_bytes);
+        chunks[ci] = c;
+        mapped_count += 1;
+        try vm_test.expectInheritance(vm_test.VM_INHERIT_NONE, c.ptr, c.len);
+        var off: usize = 0;
+        var pg: usize = 0;
+        while (off < c.len) : ({
+            off += page_sz;
+            pg += 1;
+        }) {
+            const tag: u8 = @truncate((ci * 37) ^ (pg * 13) ^ 0xA5);
+            c[off] = tag;
+            c[off + page_sz - 1] = ~tag;
+        }
+    }
+
+    try vm_test.runForkExecTrue();
+
+    // The parent still reads what it wrote.
+    for (chunks, 0..) |c, ci| {
+        var off: usize = 0;
+        var pg: usize = 0;
+        while (off < c.len) : ({
+            off += page_sz;
+            pg += 1;
+        }) {
+            const tag: u8 = @truncate((ci * 37) ^ (pg * 13) ^ 0xA5);
+            try std.testing.expectEqual(tag, c[off]);
+            try std.testing.expectEqual(~tag, c[off + page_sz - 1]);
+        }
+    }
+    try std.testing.expectEqualSlices(u8, file_bytes, mapped_ro.data);
+}
+
+test "fsopen: minherit failure is reported once and does not stop mapAnonymous or mapFileReadOnly" {
+    const hook = struct {
+        var calls: std.atomic.Value(usize) = .init(0);
+        var last_len: std.atomic.Value(usize) = .init(0);
+        var last_inherit: std.atomic.Value(c_int) = .init(0);
+
+        fn failMinherit(_: ?*anyopaque, len: usize, inherit: c_int) callconv(.c) c_int {
+            _ = calls.fetchAdd(1, .acq_rel);
+            last_len.store(len, .release);
+            last_inherit.store(inherit, .release);
+            return -1;
+        }
+    };
+    hook.calls.store(0, .release);
+    hook.last_len.store(0, .release);
+    hook.last_inherit.store(0, .release);
+
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const page_sz = std.heap.pageSize();
+    var warn_state: fsopen.ForkExcludeWarnState = .{};
+
+    // Direct helper check: non-page-aligned length rounds up, failure is non-fatal and warns once.
+    var dummy: [16]u8 = @splat(0);
+    try std.testing.expect(!fsopen.excludeRangeFromForkWith(&dummy, 17, hook.failMinherit, &warn_state));
+    try std.testing.expectEqual(page_sz, hook.last_len.load(.acquire));
+    try std.testing.expectEqual(@as(c_int, 2), hook.last_inherit.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), warn_state.warn_count.load(.acquire));
+
+    // Subsequent failures must not warn a second time.
+    try std.testing.expect(!fsopen.excludeRangeFromForkWith(&dummy, page_sz + 1, hook.failMinherit, &warn_state));
+    try std.testing.expectEqual(page_sz * 2, hook.last_len.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), warn_state.warn_count.load(.acquire));
+
+    // End-to-end mapAnonymous + mapFileReadOnly with failing minherit must still succeed and warn once.
+    var e2e_warn: fsopen.ForkExcludeWarnState = .{};
+    const m1 = try fsopen.mapAnonymousWithForkExclude(page_sz, hook.failMinherit, &e2e_warn);
+    defer fsopen.unmapAnonymous(m1);
+    m1[0] = 0x5A;
+    m1[page_sz - 1] = 0xA5;
+    try std.testing.expectEqual(@as(u8, 0x5A), m1[0]);
+    try std.testing.expectEqual(@as(u8, 0xA5), m1[page_sz - 1]);
+
+    const m2 = try fsopen.mapAnonymousWithForkExclude(page_sz, hook.failMinherit, &e2e_warn);
+    defer fsopen.unmapAnonymous(m2);
+    m2[0] = 0x33;
+    try std.testing.expectEqual(@as(u8, 0x33), m2[0]);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ro.bin", .data = "hello-weights" });
+    var dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    var f = try fsopen.openFile(a, dir.fd, "ro.bin", .{ .source = .typed, .max_bytes = 64 });
+    defer f.close();
+    var ro1 = try fsopen.mapFileReadOnlyWithForkExclude(&f, f.size, hook.failMinherit, &e2e_warn);
+    defer ro1.close();
+    try std.testing.expectEqualStrings("hello-weights", ro1.data);
+    var ro2 = try fsopen.mapFileReadOnlyWithForkExclude(&f, f.size, hook.failMinherit, &e2e_warn);
+    defer ro2.close();
+    try std.testing.expectEqualStrings("hello-weights", ro2.data);
+
+    if (comptime builtin.os.tag == .macos) {
+        try std.testing.expectEqual(@as(usize, 1), e2e_warn.warn_count.load(.acquire));
+    }
+}

@@ -604,6 +604,9 @@ _F64_CREATOR_MARKERS = (
     'allocHostF64Box(', 'allocHostF64BoxWithLayout(',
     'mlx_array_new_double(', 'mlx_linspace_endpoint(',
 )
+# Exports whose body looks like a float64 creator but makes no float64 array. In mlx_load_gguf, `.float64` is the GGUF
+# metadata type: it becomes float32, as in stock (mlx/io/gguf.cpp), and an F64 tensor is refused.
+_F64_NON_CREATORS = {'mlx_load_gguf'}
 
 
 _VIEW_MARKERS = (
@@ -684,7 +687,10 @@ def check_host_f64_ops(table_rows, tsv_path=None, mlx_zig_path=None, check_class
             if any(k in bodies.get(name, '') for k in _F64_CREATOR_MARKERS)
             or ('mlx_array_new_data(' in bodies.get(name, '') and '.float64' in bodies.get(name, ''))
         }
-        missing_creators = sorted(required_creators - seen)
+        stale = sorted(_F64_NON_CREATORS - required_creators)
+        if stale:
+            sys.exit(f'_F64_NON_CREATORS names exports that do not look like float64 creators: {stale}')
+        missing_creators = sorted(required_creators - _F64_NON_CREATORS - seen)
         if missing_creators:
             sys.exit(f'{tsv_path}: float64 creator ops missing from host_f64_ops.tsv: {missing_creators}')
         missing_class = sorted((required_views | required_meta_and_io) - seen)
