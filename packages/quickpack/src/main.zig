@@ -254,7 +254,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    var gen = try fetcher.openGenerationWriteWithEnv(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    var gen = try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
 
     var m = try parseManifestFromGen(allocator, &gen);
@@ -398,7 +398,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var gen = try fetcher.openGenerationWriteWithEnv(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    var gen = try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
     var m = try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
@@ -514,7 +514,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_dev = parsed.get("--device");
     const keep_cache = parsed.has("--keep-cache");
 
-    var gen = try fetcher.openGenerationWrite(allocator, io);
+    var gen = try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
     var m = try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
@@ -702,14 +702,37 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .request = .{ .name = arg },
         });
     }
-    if (manifest.looksLikeShorthandSpec(arg) or short_names.lookup(arg) != null) {
+    if (manifest.looksLikeShorthandSpec(arg)) {
         const specs = [_][]const u8{arg};
         return runInstall(ctx, .{
             .mode = .resolve_add,
             .explicit_ep = parsed.get("--endpoint"),
             .explicit_dev = parsed.get("--device"),
-            .request = .{ .name = "" },
+            .request = .{ .name = "", .include_transitive = true },
             .positionals = &specs,
+        });
+    }
+    if (short_names.lookup(arg) != null) {
+        var gen = try fetcher.openGenerationWrite(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
+        defer gen.deinit();
+        var m_opt = try parseOptionalManifest(ctx.gpa, &gen);
+        defer if (m_opt) |*m| m.deinit();
+        const already_declared = if (m_opt) |*m| m.findDepConst(arg) != null else false;
+        if (!already_declared) {
+            const specs = [_][]const u8{arg};
+            return runInstallWithGen(ctx, &gen, if (m_opt) |*m| m else null, null, .{
+                .mode = .resolve_add,
+                .explicit_ep = parsed.get("--endpoint"),
+                .explicit_dev = parsed.get("--device"),
+                .request = .{ .name = "", .include_transitive = true },
+                .positionals = &specs,
+            });
+        }
+        return runInstallWithGen(ctx, &gen, if (m_opt) |*m| m else null, null, .{
+            .mode = .install,
+            .explicit_ep = parsed.get("--endpoint"),
+            .explicit_dev = parsed.get("--device"),
+            .request = .{ .name = arg },
         });
     }
     if (!manifest.isSafeName(arg)) {
@@ -725,7 +748,7 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
-    var gen = try fetcher.openGenerationWriteWithEnv(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    var gen = try fetcher.openGenerationWrite(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
     return runInstallWithGen(ctx, &gen, null, null, opts);
 }
@@ -750,6 +773,7 @@ fn runInstallWithGen(
     const no_build = opts.no_build;
     const allow_builds = opts.allow_builds;
     var request = opts.request;
+    defer if (request) |*r| r.deinit(allocator);
 
     var filter_names: std.ArrayListUnmanaged([]const u8) = .empty;
     defer filter_names.deinit(allocator);
@@ -877,9 +901,10 @@ fn runInstallWithGen(
 
     // A direct approval should resolve just that root and its dependencies.
     // Transitive approvals still need the full graph to locate their slot.
-    if (request) |r| {
+    if (request) |*r| {
         if (filter_names.items.len == 0 and m.findDepConst(r.name) != null) {
             try filter_names.append(allocator, r.name);
+            if (mode == .update) r.include_transitive = true;
         }
     }
     for (filter_names.items) |name| {
@@ -897,11 +922,15 @@ fn runInstallWithGen(
             return error.UnsupportedEndpoint;
         }
     }
+    const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    defer if (user_scope_gdir) |g| allocator.free(g);
+    const is_user_scope = user_scope_gdir != null;
+    const mode_allows_builds = (mode == .install) or (is_user_scope and (mode == .resolve_add or (mode == .update and filter_names.items.len > 0)));
     var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
     var expected_section_key: ?[]const u8 = null;
     var sort_lists = true;
-    var effective_run_builds = (mode != .lock) and (request == null) and !no_build;
+    var effective_run_builds = mode_allows_builds and (request == null) and !no_build;
     if (locked_mode) {
         const fixed_builds: ?bool = if (no_build) false else if (allow_builds) true else null;
         const fm = try resolution.checkFingerprint(
@@ -1004,9 +1033,6 @@ fn runInstallWithGen(
         for (provided_backends) |pb| allocator.free(pb);
         if (provided_backends.len > 0) allocator.free(provided_backends);
     }
-    const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
-    defer if (user_scope_gdir) |g| allocator.free(g);
-    const is_user_scope = user_scope_gdir != null;
     const gflag: []const u8 = if (is_user_scope) " -g" else "";
     var approval_remedy_owned: ?[]u8 = null;
     defer if (approval_remedy_owned) |r| allocator.free(r);
@@ -1045,7 +1071,7 @@ fn runInstallWithGen(
             .lock_only = mode == .lock,
             .report_skipped_builds = no_build and mode != .lock,
             .explicit_allow_builds = allow_builds or (locked_mode and effective_run_builds),
-            .prompt_approval = (mode != .lock) and (request == null) and effective_run_builds and resolved_weight == null,
+            .prompt_approval = mode_allows_builds and (request == null) and effective_run_builds and resolved_weight == null,
             .approval_remedy = approval_remedy_owned,
             .approval_remedy_global = is_user_scope,
             .approval_remedy_update = mode == .update,
@@ -1871,7 +1897,17 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             }
             return err;
         };
-        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null);
+        _ = try resolution.checkEntryBuiltMatches(
+            allocator,
+            io,
+            s,
+            active_sec,
+            if (m_opt) |*m| m else null,
+            e,
+            pkg,
+            triple,
+        );
+        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key, if (rec_opt) |*r| r else null, true);
         defer digest_out.deinit(allocator);
         switch (digest_out) {
             .match => {},
@@ -2018,7 +2054,7 @@ fn verifyEntryDigest(
     pkg: *const store.Dir,
     rec_opt: ?*const receipt_mod.Receipt,
 ) !void {
-    var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt);
+    var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key, rec_opt, true);
     defer digest_out.deinit(allocator);
     switch (digest_out) {
         .match => {},
@@ -2094,7 +2130,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_dev = parsed.get("--device");
 
     var gen = if (write_notices)
-        try fetcher.openGenerationWrite(allocator, io)
+        try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir)
     else
         try fetcher.openGenerationRead(allocator, io);
     defer gen.deinit();
@@ -2199,7 +2235,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_dev = parsed.get("--device");
 
     var gen = if (write_file)
-        try fetcher.openGenerationWrite(allocator, io)
+        try fetcher.openGenerationWrite(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir)
     else
         try fetcher.openGenerationRead(allocator, io);
     defer gen.deinit();
@@ -3471,7 +3507,7 @@ fn scanLockedEntries(
                 continue;
             },
         };
-        var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec);
+        var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key, &rec, true);
         defer digest_out.deinit(gpa);
         switch (digest_out) {
             .match => {},
@@ -3501,7 +3537,7 @@ fn verifyStoreTrusted(
     trusted_files: *std.StringHashMapUnmanaged(void),
 ) !void {
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
-    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds);
+    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, target_os, &wired_kinds, true);
     try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, target_os, null, trusted_files);
 }
 
@@ -3754,7 +3790,7 @@ fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dry = parsed.has("--dry-run");
-    const report = try gc_mod.collect(ctx.gpa, ctx.io, dry);
+    const report = try gc_mod.collect(ctx.gpa, ctx.io, dry, ctx.cli_env.homeEnv(), ctx.global_dir);
     std.debug.print("qpk gc: eligible={d} removed={d} kept={d}\n", .{ report.eligible, report.removed, report.kept });
 }
 
@@ -3765,7 +3801,7 @@ fn cmdRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdRecover(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    const recovered = try fetcher.recoverProjectWithEnv(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
+    const recovered = try fetcher.recoverProject(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
     if (recovered) {
         std.debug.print("qpk recover: recovered interrupted transaction\n", .{});
     } else {
@@ -3812,7 +3848,7 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
     var gen = if (op == .list)
         try fetcher.openGenerationRead(ctx.gpa, ctx.io)
     else
-        try fetcher.openGenerationWrite(ctx.gpa, ctx.io);
+        try fetcher.openGenerationWrite(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer gen.deinit();
     var project = try parseManifestFromGen(ctx.gpa, &gen);
     defer project.deinit();
