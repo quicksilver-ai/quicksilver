@@ -8,25 +8,30 @@ MLX (https://github.com/ml-explore/mlx)
 Copyright (c) 2023-2025 Apple Inc.
 Licensed under the MIT License (below).
 
-`kernels/shared/attn_tiles.h` and `kernels/bf16/attn_dense_nax_bf16.metal` adapt
-NAX 16x16 cooperative tile primitives and steel NAX flash-attention scheduling
-from Apple MLX (`steel/attn/nax.h`, `steel/gemm/nax.h`, `steel_attention_nax.h`).
+`kernels/shared/attn_tiles.qkh.hpp`, `kernels/shared/attn_tiles.h`,
+`kernels/bf16/attn_dense_nax_bf16_core.qkh.hpp`, `kernels/bf16/attn_dense_nax_bf16.metal`,
+and `kernels/int8/attn_dense_nax_256q8_core.qkh.hpp` adapt NAX 16x16 cooperative tile
+primitives and steel NAX flash-attention scheduling from Apple MLX (`steel/attn/nax.h`,
+`steel/gemm/nax.h`, `steel_attention_nax.h`).
 
 --------------------------------------------------------------------------------
 oMLX (https://github.com/jundot/omlx)
 Copyright oMLX contributors
 Licensed under the Apache License, Version 2.0.
 
-`kernels/bf16/attn_dense_nax_bf16.metal` adapts separate value head-dim support,
-key-range multi-pass state handoff, and head-dim split scheduling from oMLX.
+`kernels/bf16/attn_dense_nax_bf16_core.qkh.hpp`, `kernels/bf16/attn_dense_nax_bf16.metal`,
+and `kernels/int8/attn_dense_nax_256q8_core.qkh.hpp`
+adapt separate value head-dim support, key-range multi-pass state handoff, and
+head-dim split scheduling from oMLX.
 
 --------------------------------------------------------------------------------
 TensorFold (https://github.com/ashhart/TensorFold)
 Copyright (c) 2026 TensorFold contributors
 Licensed under the MIT License (below).
 
-`kernels/bf16/attn_lane_bf16.metal` and `kernels/shared/attn_merge.qk.hpp` adapt
-row-invariant chunked split-KV lane attention from TensorFold's
+`kernels/bf16/attn_lane_bf16_core.qkh.hpp`, `kernels/bf16/attn_lane_bf16.metal`,
+and `kernels/shared/attn_merge_core.qkh.hpp`
+adapt row-invariant chunked split-KV lane attention from TensorFold's
 `lane_attention.py` and `stream_attention.py`.
 
 --------------------------------------------------------------------------------
@@ -37,7 +42,7 @@ mlx-serve (https://github.com/ddalcu/mlx-serve)
 Copyright (c) 2026 David Dalcu
 Licensed under the MIT License (below).
 
-`kernels/bf16/attn_qkv_packed_bf16.metal` adapts packed-page affine quantized KV
+`kernels/bf16/attn_qkv_packed_bf16_core.qkh.hpp` adapts packed-page affine quantized KV
 `matmul2d` attention and online-softmax split reduction from Inco Splash's
 `q8_attention_tile.h` and mlx-serve's `qkv_mpp.metal`.
 

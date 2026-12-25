@@ -17,11 +17,6 @@ scripts:
   test: zig build quickgroup-fusion-test
 
 dependencies:
-  quickgroup-attn:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/attn
-    version: "^0.1.0"
   quickgroup-common:
     source: github
     repo: quicksilver-ai/quicksilver

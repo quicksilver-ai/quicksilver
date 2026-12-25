@@ -371,9 +371,9 @@ METAL_FUNC void dense_nax_bf16_impl(
         simd_group_id, simd_lane_id, tid);                                       \
   }
 
-QS_ATTN_DEFINE_DENSE_NAX(qs_attn_dense_nax_bf16_dk128_dv128_wn1, 128, 128, 4, 1)
-QS_ATTN_DEFINE_DENSE_NAX(qs_attn_dense_nax_bf16_dk128_dv128_wn2, 128, 128, 2, 2)
-QS_ATTN_DEFINE_DENSE_NAX(qs_attn_dense_nax_bf16_dk192_dv128_wn1, 192, 128, 4, 1)
+// #1590 M5 Ultra speed exceptions: `dk128_dv128_wn1` (-3.9%), `dk128_dv128_wn2` (+0.01%),
+// and `dk192_dv128_wn1` (-1.2%) run via KGDAG (`attn_dense_nax_bf16_core.qkh.hpp`); these
+// two WN=2 shapes remain standalone until #1590 closes their +1.0%..+2.4% M5 Ultra delta.
 QS_ATTN_DEFINE_DENSE_NAX(qs_attn_dense_nax_bf16_dk192_dv128_wn2, 192, 128, 2, 2)
 QS_ATTN_DEFINE_DENSE_NAX(qs_attn_dense_nax_bf16_dk256_dv256_wn2, 256, 256, 2, 2)
 

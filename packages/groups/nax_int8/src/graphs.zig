@@ -1562,6 +1562,7 @@ pub const graph_nax_gemm_i8_b256f_splitk2: tree.Graph = .{
                 .smem_bytes = 0,
                 .smem_decls = &.{},
                 .metal_attrs = .full,
+                .metal_std = .metal3_2,
                 .cpu_ref = refMapCore,
                 .impls = ALL_BACKENDS,
                 .slots = .{

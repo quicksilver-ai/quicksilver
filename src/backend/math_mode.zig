@@ -75,6 +75,8 @@ pub const KernelGroup = enum {
     qwen4,
     nax_bf16,
     nax_int8,
+    attn,
+    attn_precise,
 };
 
 /// Metal language standard declared per compilation unit.
@@ -457,12 +459,13 @@ pub inline fn resolveFromOrder(
 }
 
 /// Single table mapping each `KernelGroup` to its D4 bespoke reference `MathMode` override:
-///   - `.qwen4`, `.nax_int8` -> `.mlx_safe` (matches Stock MLX `MTLMathModeSafe` + FP contraction ON;
-///     all NAX INT8 graphs share one group tag and one compile mode across the `nax_int8/` headers).
+///   - `.qwen4`, `.nax_int8`, `.attn` -> `.mlx_safe` (matches Stock MLX `MTLMathModeSafe` + FP contraction ON).
+///   - `.attn_precise` -> `.precise` (no FP contraction; preserves exact dense NAX BF16 SDPA bits).
 ///   - `.smoke`, `.nax_bf16` -> `null` (follows global `fromOrder(order)` mapping).
 pub fn groupMathMode(group: KernelGroup) ?MathMode {
     return switch (group) {
-        .qwen4, .nax_int8 => .mlx_safe,
+        .qwen4, .nax_int8, .attn => .mlx_safe,
+        .attn_precise => .precise,
         .smoke, .nax_bf16 => null,
     };
 }
@@ -647,6 +650,8 @@ test "math_mode T1: fromOrder, resolveMode, groupMathMode, and pipelineMathMode"
 
     try std.testing.expectEqual(@as(?MathMode, .mlx_safe), groupMathMode(.qwen4));
     try std.testing.expectEqual(@as(?MathMode, .mlx_safe), groupMathMode(.nax_int8));
+    try std.testing.expectEqual(@as(?MathMode, .mlx_safe), groupMathMode(.attn));
+    try std.testing.expectEqual(@as(?MathMode, .precise), groupMathMode(.attn_precise));
     try std.testing.expectEqual(@as(?MathMode, null), groupMathMode(.smoke));
     try std.testing.expectEqual(@as(?MathMode, null), groupMathMode(.nax_bf16));
 
@@ -654,6 +659,10 @@ test "math_mode T1: fromOrder, resolveMode, groupMathMode, and pipelineMathMode"
     try std.testing.expectEqual(MathMode.mlx_safe, pipelineMathMode(.mlx, .qwen4));
     try std.testing.expectEqual(MathMode.mlx_safe, pipelineMathMode(.fast_lossless, .nax_int8));
     try std.testing.expectEqual(MathMode.mlx_safe, pipelineMathMode(.mlx, .nax_int8));
+    try std.testing.expectEqual(MathMode.mlx_safe, pipelineMathMode(.fast_lossless, .attn));
+    try std.testing.expectEqual(MathMode.mlx_safe, pipelineMathMode(.mlx, .attn));
+    try std.testing.expectEqual(MathMode.precise, pipelineMathMode(.fast_lossless, .attn_precise));
+    try std.testing.expectEqual(MathMode.precise, pipelineMathMode(.mlx, .attn_precise));
     try std.testing.expectEqual(MathMode.fast, pipelineMathMode(.fast_lossless, .smoke));
     try std.testing.expectEqual(MathMode.precise, pipelineMathMode(.mlx, .smoke));
     try std.testing.expectEqual(MathMode.fast, pipelineMathMode(.fast_lossless, .nax_bf16));

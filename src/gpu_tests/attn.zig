@@ -14,6 +14,7 @@ const qs = @import("quicksilver");
 const test_operands = @import("qs_test_operands");
 const attn = @import("quickgroup_attn");
 const bf16 = attn.bf16;
+const int8 = attn.int8;
 const shared = attn.shared;
 const common = @import("common.zig");
 
@@ -718,6 +719,848 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
             max_wrong_head_diff = @max(max_wrong_head_diff, @abs(@as(f64, qs.bf16ToF32(gu)) - r1));
         }
         try std.testing.expect(max_wrong_head_diff > 0.05);
+        try case.finish();
+    }
+}
+
+fn packSparseLaneMeta(
+    metab: []i32,
+    b_cap: usize,
+    b_id: usize,
+    row_off: i32,
+    q_len: i32,
+    p0: i32,
+    nb_blk_limit: i32,
+    hk_st1: i64,
+    hv_st1: i64,
+    nk_len: i32,
+    tree_mode: i32,
+    kb: i32,
+    hk_st2: u32,
+    hv_st2: u32,
+    anc_masks: []const u32,
+) void {
+    const stride: usize = if (b_cap == bf16.SPARSE_BLOCK_B10_CAP) 20 else 16;
+    const m = 8 + b_id * stride;
+    const hks1 = shared.splitI64(hk_st1);
+    const hvs1 = shared.splitI64(hv_st1);
+    metab[m + 0] = row_off;
+    metab[m + 1] = q_len;
+    metab[m + 2] = p0;
+    metab[m + 3] = nb_blk_limit;
+    metab[m + 4] = @bitCast(hks1[0]);
+    metab[m + 5] = @bitCast(hks1[1]);
+    metab[m + 6] = @bitCast(hvs1[0]);
+    metab[m + 7] = @bitCast(hvs1[1]);
+    metab[m + 8] = nk_len;
+    metab[m + 9] = tree_mode;
+    metab[m + 10] = kb;
+    if (b_cap == bf16.SPARSE_BLOCK_B10_CAP) {
+        metab[m + 11] = 0;
+        for (0..8) |u| {
+            metab[m + 12 + u] = if (u < anc_masks.len) @bitCast(anc_masks[u]) else 0;
+        }
+    } else {
+        metab[m + 11] = @bitCast(hk_st2);
+        metab[m + 12] = @bitCast(hv_st2);
+        metab[m + 13] = 1;
+        metab[m + 14] = 1;
+        metab[m + 15] = 0;
+    }
+}
+
+test "gpu: quickgroup-attn PR-10 BF16 sparse block batch (b_cap<=10 & b_cap<=5 strided) f64 parity + planted control" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0xA77E_4000 });
+    defer case.deinit();
+
+    const hkv: usize = 2;
+    const gqa: usize = bf16.SPARSE_BLOCK_GQA;
+    const h_total: usize = hkv * gqa;
+    const d: usize = bf16.SPARSE_BLOCK_HEAD_DIM;
+    const ratio: usize = 4;
+    const bl_s2: usize = 8;
+    const ns: u32 = 4;
+    const ch: u32 = 32;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+
+    const LaneCfg = struct {
+        q_len: usize,
+        p0: usize,
+        kb: usize,
+        tree_mode: bool,
+        anc_masks: [4]u32,
+    };
+    const lanes = [bf16.SPARSE_BLOCK_B10_CAP]LaneCfg{
+        .{ .q_len = 2, .p0 = 25, .kb = 6, .tree_mode = false, .anc_masks = .{ 0, 0, 0, 0 } },
+        .{ .q_len = 1, .p0 = 31, .kb = 6, .tree_mode = false, .anc_masks = .{ 0, 0, 0, 0 } },
+        .{ .q_len = 3, .p0 = 42, .kb = 6, .tree_mode = false, .anc_masks = .{ 0, 0, 0, 0 } },
+        .{ .q_len = 2, .p0 = 27, .kb = 6, .tree_mode = true, .anc_masks = .{ 0b01, 0b11, 0, 0 } },
+        .{ .q_len = 3, .p0 = 30, .kb = 6, .tree_mode = true, .anc_masks = .{ 0b001, 0b011, 0b101, 0 } },
+        .{ .q_len = 4, .p0 = 34, .kb = 6, .tree_mode = true, .anc_masks = .{ 0b0001, 0b0011, 0b0101, 0b1011 } },
+        .{ .q_len = 2, .p0 = 17, .kb = 0, .tree_mode = false, .anc_masks = .{ 0, 0, 0, 0 } },
+        .{ .q_len = 3, .p0 = 29, .kb = 0, .tree_mode = false, .anc_masks = .{ 0, 0, 0, 0 } },
+        .{ .q_len = 2, .p0 = 13, .kb = 0, .tree_mode = true, .anc_masks = .{ 0b01, 0b11, 0, 0 } },
+        .{ .q_len = 3, .p0 = 21, .kb = 0, .tree_mode = true, .anc_masks = .{ 0b001, 0b011, 0b111, 0 } },
+    };
+
+    var m_chunk: usize = 0;
+    var row_offs: [bf16.SPARSE_BLOCK_B10_CAP]usize = undefined;
+    for (lanes, 0..) |ln, bi| {
+        row_offs[bi] = m_chunk;
+        m_chunk += ln.q_len;
+    }
+
+    var rng = test_operands.Rng.init(0xA77E_0004);
+    const qb_u16 = try allocator.alloc(u16, h_total * m_chunk * d);
+    defer allocator.free(qb_u16);
+    const qb_f32 = try allocator.alloc(f32, h_total * m_chunk * d);
+    defer allocator.free(qb_f32);
+    const nkb_u16 = try allocator.alloc(u16, hkv * m_chunk * d);
+    defer allocator.free(nkb_u16);
+    const nkb_f32 = try allocator.alloc(f32, hkv * m_chunk * d);
+    defer allocator.free(nkb_f32);
+    const nvb_u16 = try allocator.alloc(u16, hkv * m_chunk * d);
+    defer allocator.free(nvb_u16);
+    const nvb_f32 = try allocator.alloc(f32, hkv * m_chunk * d);
+    defer allocator.free(nvb_f32);
+    fillBf16PseudoRandom(&rng, qb_u16, qb_f32, 0.7);
+    fillBf16PseudoRandom(&rng, nkb_u16, nkb_f32, 0.7);
+    fillBf16PseudoRandom(&rng, nvb_u16, nvb_f32, 0.7);
+
+    const blkb_i32 = try allocator.alloc(i32, m_chunk * bl_s2);
+    defer allocator.free(blkb_i32);
+    @memset(blkb_i32, 0x7fffffff);
+
+    const hist_cap: usize = 48;
+    var hist_k_f32: [bf16.SPARSE_BLOCK_B10_CAP][]f32 = undefined;
+    var hist_v_f32: [bf16.SPARSE_BLOCK_B10_CAP][]f32 = undefined;
+    var hist_k_u16: [bf16.SPARSE_BLOCK_B10_CAP][]u16 = undefined;
+    var hist_v_u16: [bf16.SPARSE_BLOCK_B10_CAP][]u16 = undefined;
+    var hist_k_t: [bf16.SPARSE_BLOCK_B10_CAP]qs.Tensor = undefined;
+    var hist_v_t: [bf16.SPARSE_BLOCK_B10_CAP]qs.Tensor = undefined;
+    for (0..bf16.SPARSE_BLOCK_B10_CAP) |bi| {
+        hist_k_u16[bi] = try allocator.alloc(u16, hkv * hist_cap * d);
+        hist_v_u16[bi] = try allocator.alloc(u16, hkv * hist_cap * d);
+        hist_k_f32[bi] = try allocator.alloc(f32, hkv * hist_cap * d);
+        hist_v_f32[bi] = try allocator.alloc(f32, hkv * hist_cap * d);
+        fillBf16PseudoRandom(&rng, hist_k_u16[bi], hist_k_f32[bi], 0.7);
+        fillBf16PseudoRandom(&rng, hist_v_u16[bi], hist_v_f32[bi], 0.7);
+        var nm_k: [8]u8 = undefined;
+        var nm_v: [8]u8 = undefined;
+        const sk = std.fmt.bufPrint(&nm_k, "tk{d}", .{bi}) catch unreachable;
+        const sv = std.fmt.bufPrint(&nm_v, "tv{d}", .{bi}) catch unreachable;
+        hist_k_t[bi] = (try case.input(sk, .bfloat16, &.{ @intCast(hkv), @intCast(hist_cap), @intCast(d) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = hist_k_u16[bi] },
+        })).tensor;
+        hist_v_t[bi] = (try case.input(sv, .bfloat16, &.{ @intCast(hkv), @intCast(hist_cap), @intCast(d) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = hist_v_u16[bi] },
+        })).tensor;
+    }
+    defer {
+        for (0..bf16.SPARSE_BLOCK_B10_CAP) |bi| {
+            allocator.free(hist_k_u16[bi]);
+            allocator.free(hist_v_u16[bi]);
+            allocator.free(hist_k_f32[bi]);
+            allocator.free(hist_v_f32[bi]);
+        }
+    }
+
+    var metab10_i32: [8 + bf16.SPARSE_BLOCK_B10_CAP * 20]i32 = @splat(0);
+    metab10_i32[0] = @intCast(ratio);
+    metab10_i32[1] = @bitCast(scale);
+    metab10_i32[2] = @intCast(m_chunk);
+    metab10_i32[3] = @intCast(bl_s2);
+    metab10_i32[4] = @intCast(bf16.SPARSE_BLOCK_B10_CAP);
+    metab10_i32[5] = 0;
+    metab10_i32[6] = @intCast(m_chunk);
+    metab10_i32[7] = 0;
+
+    for (lanes, 0..) |ln, bi| {
+        const hist_complete = ln.p0 / ratio;
+        const n_htail = ln.p0 - hist_complete * ratio;
+        if (ln.kb > 0) {
+            for (0..ln.q_len) |s_loc| {
+                const row_i = row_offs[bi] + s_loc;
+                const avail_blocks: usize = if (ln.tree_mode) blk: {
+                    const n_anc = @popCount(ln.anc_masks[s_loc]);
+                    break :blk hist_complete + (n_htail + n_anc) / ratio;
+                } else (ln.p0 + s_loc + 1) / ratio;
+                // Select up to 4 non-contiguous valid blocks (including last complete block).
+                var cnt: usize = 0;
+                if (avail_blocks > 0) {
+                    const cand = [_]usize{ 0, 2, avail_blocks / 2, avail_blocks - 1 };
+                    for (cand) |b_idx| {
+                        if (b_idx < avail_blocks and cnt < ln.kb) {
+                            var dup = false;
+                            for (0..cnt) |prev| if (blkb_i32[row_i * bl_s2 + prev] == @as(i32, @intCast(b_idx))) {
+                                dup = true;
+                            };
+                            if (!dup) {
+                                blkb_i32[row_i * bl_s2 + cnt] = @intCast(b_idx);
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        packSparseLaneMeta(
+            &metab10_i32,
+            bf16.SPARSE_BLOCK_B10_CAP,
+            bi,
+            @intCast(row_offs[bi]),
+            @intCast(ln.q_len),
+            @intCast(ln.p0),
+            1,
+            @intCast(hist_cap * d),
+            @intCast(hist_cap * d),
+            @intCast(ln.q_len),
+            if (ln.tree_mode) 1 else 0,
+            @intCast(ln.kb),
+            @intCast(d),
+            @intCast(d),
+            ln.anc_masks[0..ln.q_len],
+        );
+    }
+
+    const qb_op = try case.input("qb", .bfloat16, &.{ @intCast(h_total), @intCast(m_chunk), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = qb_u16 } });
+    const nkb_op = try case.input("nkb", .bfloat16, &.{ @intCast(hkv), @intCast(m_chunk), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = nkb_u16 } });
+    const nvb_op = try case.input("nvb", .bfloat16, &.{ @intCast(hkv), @intCast(m_chunk), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = nvb_u16 } });
+    const blkb_op = try case.input("blkb", .int32, &.{ @intCast(m_chunk), @intCast(bl_s2) }, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = blkb_i32 } });
+    const metab10_op = try case.input("metab10", .int32, &.{@intCast(metab10_i32.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &metab10_i32 } });
+    const pacc_op = try case.scratch("pacc", .float32, &.{ @intCast(h_total), @intCast(m_chunk), @intCast(ns), @intCast(d) }, .{ .layout = .packed_no_contract });
+    const pml_op = try case.scratch("pml", .float32, &.{ @intCast(h_total), @intCast(m_chunk), @intCast(ns), 2 }, .{ .layout = .packed_no_contract });
+    const out10_op = try case.output("out10", .bfloat16, &.{ @intCast(h_total), @intCast(m_chunk), @intCast(d) }, .{ .layout = .packed_no_contract });
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try bf16.sparseBlockBatchB10Attn(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            qb_op.tensor,
+            nkb_op.tensor,
+            nvb_op.tensor,
+            blkb_op.tensor,
+            metab10_op.tensor,
+            hist_k_t,
+            hist_v_t,
+            pacc_op.tensor,
+            pml_op.tensor,
+            out10_op.tensor,
+            @intCast(hkv),
+            @intCast(m_chunk),
+            ns,
+            ch,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const got10 = try out10_op.logical(u16);
+    const ref_row = try allocator.alloc(f64, d);
+    defer allocator.free(ref_row);
+    const bnd_row = try allocator.alloc(f64, d);
+    defer allocator.free(bnd_row);
+
+    for (lanes, 0..) |ln, bi| {
+        for (0..h_total) |head| {
+            const hk = head / gqa;
+            const hk_head = hist_k_f32[bi][hk * hist_cap * d ..][0 .. hist_cap * d];
+            const hv_head = hist_v_f32[bi][hk * hist_cap * d ..][0 .. hist_cap * d];
+            const nk_lane = nkb_f32[(hk * m_chunk + row_offs[bi]) * d ..][0 .. ln.q_len * d];
+            const nv_lane = nvb_f32[(hk * m_chunk + row_offs[bi]) * d ..][0 .. ln.q_len * d];
+            for (0..ln.q_len) |s_loc| {
+                const row_i = row_offs[bi] + s_loc;
+                const q_row = qb_f32[(head * m_chunk + row_i) * d ..][0..d];
+                try shared.refSparseBlockRowF64(
+                    allocator,
+                    q_row,
+                    hk_head,
+                    hv_head,
+                    nk_lane,
+                    nv_lane,
+                    blkb_i32[row_i * bl_s2 ..][0..bl_s2],
+                    ln.p0,
+                    ln.q_len,
+                    ln.q_len,
+                    ratio,
+                    ln.kb,
+                    1,
+                    ln.tree_mode,
+                    ln.anc_masks[s_loc],
+                    s_loc,
+                    @as(f64, scale),
+                    ref_row,
+                    bnd_row,
+                );
+                const gr = got10[(head * m_chunk + row_i) * d ..][0..d];
+                for (gr, ref_row, bnd_row) |gu, rv, bv| {
+                    const diff = @abs(@as(f64, qs.bf16ToF32(gu)) - rv);
+                    if (diff > bv * 1.5 + 1e-3) {
+                        std.debug.print("[attn sparse b10 bi={d} h={d} s={d}] FAIL diff={d:.6} > bound={d:.6}\n", .{ bi, head, s_loc, diff, bv });
+                        return error.ParityMismatch;
+                    }
+                }
+            }
+        }
+    }
+    try out10_op.checkPads();
+    out10_op.checked = true;
+
+    // Part B: b_cap = 5 strided fallback with NaN stride-gap guards (first 5 lanes: m5 rows)
+    // Must match b10's first m5 rows 0-ULP bit-for-bit!
+    const m5: usize = row_offs[5];
+    const row_stride: usize = d + 64;
+    var hk5_t: [bf16.SPARSE_BLOCK_B5_CAP]qs.Tensor = undefined;
+    var hv5_t: [bf16.SPARSE_BLOCK_B5_CAP]qs.Tensor = undefined;
+    const strided_tmp_k = try allocator.alloc(u16, hkv * hist_cap * row_stride);
+    defer allocator.free(strided_tmp_k);
+    const strided_tmp_v = try allocator.alloc(u16, hkv * hist_cap * row_stride);
+    defer allocator.free(strided_tmp_v);
+    for (0..bf16.SPARSE_BLOCK_B5_CAP) |bi| {
+        @memset(strided_tmp_k, 0x7E00);
+        @memset(strided_tmp_v, 0x7E00);
+        for (0..hkv) |hk| {
+            for (0..hist_cap) |t| {
+                const s_off = (hk * hist_cap + t) * d;
+                const d_off = (hk * hist_cap + t) * row_stride;
+                @memcpy(strided_tmp_k[d_off..][0..d], hist_k_u16[bi][s_off..][0..d]);
+                @memcpy(strided_tmp_v[d_off..][0..d], hist_v_u16[bi][s_off..][0..d]);
+            }
+        }
+        var nm_k: [8]u8 = undefined;
+        var nm_v: [8]u8 = undefined;
+        const sk = std.fmt.bufPrint(&nm_k, "hk{d}", .{bi}) catch unreachable;
+        const sv = std.fmt.bufPrint(&nm_v, "hv{d}", .{bi}) catch unreachable;
+        hk5_t[bi] = (try case.input(sk, .bfloat16, &.{ @intCast(hkv), @intCast(hist_cap), @intCast(row_stride) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = strided_tmp_k },
+        })).tensor;
+        hv5_t[bi] = (try case.input(sv, .bfloat16, &.{ @intCast(hkv), @intCast(hist_cap), @intCast(row_stride) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = strided_tmp_v },
+        })).tensor;
+    }
+
+    const ancb_u32 = try allocator.alloc(u32, m_chunk);
+    defer allocator.free(ancb_u32);
+    @memset(ancb_u32, 0);
+    var metab5_i32: [8 + bf16.SPARSE_BLOCK_B5_CAP * 16]i32 = @splat(0);
+    metab5_i32[0] = @intCast(ratio);
+    metab5_i32[1] = @bitCast(scale);
+    metab5_i32[2] = @intCast(m5);
+    metab5_i32[3] = @intCast(bl_s2);
+    metab5_i32[4] = @intCast(bf16.SPARSE_BLOCK_B5_CAP);
+    metab5_i32[5] = 0;
+    metab5_i32[6] = @intCast(m_chunk);
+    metab5_i32[7] = 0;
+    for (0..bf16.SPARSE_BLOCK_B5_CAP) |bi| {
+        const ln = lanes[bi];
+        for (0..ln.q_len) |s_loc| ancb_u32[row_offs[bi] + s_loc] = ln.anc_masks[s_loc];
+        packSparseLaneMeta(
+            &metab5_i32,
+            bf16.SPARSE_BLOCK_B5_CAP,
+            bi,
+            @intCast(row_offs[bi]),
+            @intCast(ln.q_len),
+            @intCast(ln.p0),
+            1,
+            @intCast(hist_cap * row_stride),
+            @intCast(hist_cap * row_stride),
+            @intCast(ln.q_len),
+            if (ln.tree_mode) 1 else 0,
+            @intCast(ln.kb),
+            @intCast(row_stride),
+            @intCast(row_stride),
+            &.{},
+        );
+    }
+
+    const ancb_op = try case.input("ancb", .uint32, &.{@intCast(m_chunk)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = ancb_u32 } });
+    const metab5_op = try case.input("metab5", .int32, &.{@intCast(metab5_i32.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &metab5_i32 } });
+    const pacc5_op = try case.scratch("pacc5", .float32, &.{ @intCast(h_total), @intCast(m5), @intCast(ns), @intCast(d) }, .{ .layout = .packed_no_contract });
+    const pml5_op = try case.scratch("pml5", .float32, &.{ @intCast(h_total), @intCast(m5), @intCast(ns), 2 }, .{ .layout = .packed_no_contract });
+    const out5_op = try case.output("out5", .bfloat16, &.{ @intCast(h_total), @intCast(m5), @intCast(d) }, .{ .layout = .packed_no_contract });
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try bf16.sparseBlockBatchB5StridedAttn(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            qb_op.tensor,
+            nkb_op.tensor,
+            nvb_op.tensor,
+            blkb_op.tensor,
+            ancb_op.tensor,
+            metab5_op.tensor,
+            hk5_t,
+            hv5_t,
+            pacc5_op.tensor,
+            pml5_op.tensor,
+            out5_op.tensor,
+            @intCast(hkv),
+            @intCast(m5),
+            ns,
+            ch,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const got5 = try out5_op.logical(u16);
+    for (0..h_total) |head| {
+        try std.testing.expectEqualSlices(
+            u16,
+            got10[(head * m_chunk) * d ..][0 .. m5 * d],
+            got5[(head * m5) * d ..][0 .. m5 * d],
+        );
+    }
+    try out5_op.checkPads();
+    out5_op.checked = true;
+
+    // Planted control: perturbing lane 0's history key block 0 must change lane 0's output.
+    hist_k_u16[0][0] ^= 0x3F80;
+    hist_k_t[0] = (try case.input("tk0_bad", .bfloat16, &.{ @intCast(hkv), @intCast(hist_cap), @intCast(d) }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = hist_k_u16[0] },
+    })).tensor;
+    const out10_bad_op = try case.output("out10_bad", .bfloat16, &.{ @intCast(h_total), @intCast(m_chunk), @intCast(d) }, .{ .layout = .packed_no_contract });
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try bf16.sparseBlockBatchB10Attn(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            qb_op.tensor,
+            nkb_op.tensor,
+            nvb_op.tensor,
+            blkb_op.tensor,
+            metab10_op.tensor,
+            hist_k_t,
+            hist_v_t,
+            pacc_op.tensor,
+            pml_op.tensor,
+            out10_bad_op.tensor,
+            @intCast(hkv),
+            @intCast(m_chunk),
+            ns,
+            ch,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expect(!std.mem.eql(u16, got10[0..d], (try out10_bad_op.logical(u16))[0..d]));
+    try out10_bad_op.checkPads();
+    out10_bad_op.checked = true;
+    try case.finish();
+}
+
+test "gpu: quickgroup-attn PR-11 INT8 block quant (5 variants) and V-prep D=128 exact 0-ULP parity + planted control" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    var rng = test_operands.Rng.init(0xA77E_0005);
+    const variants = [_]int8.Int8QuantVariant{
+        .q1_d128,
+        .k32_d128_mean,
+        .q64_d256,
+        .q32_d256,
+        .k32_d256_mean,
+    };
+
+    for (variants, 0..) |variant, vi| {
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0xA77E_5000 + @as(u64, vi) * 16 });
+        defer case.deinit();
+
+        const b: usize = 2;
+        const h: usize = 3;
+        const seq_len: usize = 73; // non-multiple of 32 and 64
+        const d: usize = variant.headDim();
+        const rows: usize = variant.blockRows();
+        const nb: usize = shared.ceilDiv(@intCast(seq_len), @intCast(rows));
+        const eps: f32 = 1e-6;
+
+        const x_u16 = try allocator.alloc(u16, b * h * seq_len * d);
+        defer allocator.free(x_u16);
+        const x_f32 = try allocator.alloc(f32, b * h * seq_len * d);
+        defer allocator.free(x_f32);
+        fillBf16PseudoRandom(&rng, x_u16, x_f32, 3.0);
+
+        const x_op = try case.input("x", .bfloat16, &.{ @intCast(b), @intCast(h), @intCast(seq_len), @intCast(d) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = x_u16 },
+        });
+        var mean_f32_opt: ?[]f32 = null;
+        defer if (mean_f32_opt) |m| allocator.free(m);
+        const mean_t_opt: ?qs.Tensor = if (variant.hasMean()) blk: {
+            const mu = try allocator.alloc(u16, b * h * d);
+            defer allocator.free(mu);
+            const mf = try allocator.alloc(f32, b * h * d);
+            fillBf16PseudoRandom(&rng, mu, mf, 0.5);
+            mean_f32_opt = mf;
+            break :blk (try case.input("mean", .bfloat16, &.{ @intCast(b * h), @intCast(d) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = mu },
+            })).tensor;
+        } else null;
+
+        const q_op = try case.output("q", .int8, &.{ @intCast(b), @intCast(h), @intCast(seq_len), @intCast(d) }, .{ .layout = .packed_no_contract });
+        const s_op = try case.output("scales", .float32, &.{ @intCast(b * h * nb) }, .{ .layout = .packed_no_contract });
+
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try int8.int8BlockQuant(ctx.dev, &ctx.pipelines, &enc, variant, x_op.tensor, mean_t_opt, q_op.tensor, s_op.tensor, eps);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const ref_q = try allocator.alloc(i8, b * h * seq_len * d);
+        defer allocator.free(ref_q);
+        const ref_s = try allocator.alloc(f32, b * h * nb);
+        defer allocator.free(ref_s);
+        const divide = (variant == .q1_d128 or variant == .k32_d128_mean);
+        shared.refInt8Quant(x_f32, mean_f32_opt, b, h, seq_len, d, rows, eps, divide, ref_q, ref_s);
+
+        try q_op.expectEqual(i8, ref_q);
+        const got_s = try s_op.logical(f32);
+        for (got_s, ref_s) |gs, rs| {
+            try std.testing.expectEqual(@as(u32, @bitCast(rs)), @as(u32, @bitCast(gs)));
+        }
+        try s_op.checkPads();
+        s_op.checked = true;
+        try case.finish();
+    }
+
+    // Per-channel V-prep D=128 exact 0-ULP parity + planted control.
+    {
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0xA77E_5100 });
+        defer case.deinit();
+
+        const kvh: usize = 3;
+        const seq_len: usize = 45;
+        const d: usize = 128;
+        const v_u16 = try allocator.alloc(u16, kvh * seq_len * d);
+        defer allocator.free(v_u16);
+        const v_f32 = try allocator.alloc(f32, kvh * seq_len * d);
+        defer allocator.free(v_f32);
+        fillBf16PseudoRandom(&rng, v_u16, v_f32, 2.5);
+
+        const vm_f32 = try allocator.alloc(f32, kvh * d);
+        defer allocator.free(vm_f32);
+        @memset(vm_f32, 0.0);
+        for (0..kvh) |hk| {
+            for (0..seq_len) |t| {
+                for (0..d) |c| {
+                    vm_f32[hk * d + c] = @max(vm_f32[hk * d + c], @abs(v_f32[(hk * seq_len + t) * d + c]));
+                }
+            }
+        }
+
+        const v_op = try case.input("v", .bfloat16, &.{ @intCast(kvh), @intCast(seq_len), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = v_u16 } });
+        const vm_op = try case.input("vm", .float32, &.{ @intCast(kvh), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = vm_f32 } });
+        const vi_op = try case.output("vi", .int8, &.{ @intCast(kvh), @intCast(seq_len), @intCast(d) }, .{ .layout = .packed_no_contract });
+
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try int8.int8VprepD128(ctx.dev, &ctx.pipelines, &enc, v_op.tensor, vm_op.tensor, vi_op.tensor);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const ref_vi = try allocator.alloc(i8, kvh * seq_len * d);
+        defer allocator.free(ref_vi);
+        shared.refInt8Vprep(v_f32, vm_f32, kvh, seq_len, d, ref_vi);
+        try vi_op.expectEqual(i8, ref_vi);
+
+        // Planted control: negate v[0] -> vi[0] must change.
+        v_u16[0] ^= 0x8000;
+        const v_bad_op = try case.input("v_bad", .bfloat16, &.{ @intCast(kvh), @intCast(seq_len), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = v_u16 } });
+        const vi_bad_op = try case.output("vi_bad", .int8, &.{ @intCast(kvh), @intCast(seq_len), @intCast(d) }, .{ .layout = .packed_no_contract });
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try int8.int8VprepD128(ctx.dev, &ctx.pipelines, &enc, v_bad_op.tensor, vm_op.tensor, vi_bad_op.tensor);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expect(!std.mem.eql(i8, ref_vi[0..d], (try vi_bad_op.logical(i8))[0..d]));
+        try vi_bad_op.checkPads();
+        vi_bad_op.checked = true;
+        try case.finish();
+    }
+}
+
+test "gpu: quickgroup-attn PR-11 NAX 256-Q8 SDPA (WM=4/2 + 2-pass) and Flash-INT8 D=128 (BF16/F16) parity + planted control" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    try common.requireNax(ctx.dev.info, "quickgroup-attn PR-11 NAX INT8 SDPA");
+
+    var rng = test_operands.Rng.init(0xA77E_0006);
+
+    // Part A: 256-Q8 NAX SDPA (`WM=4/BQ=64` with 2-pass bit-exact handoff, and `WM=2/BQ=32` with window+sinks).
+    const Q256Case = struct {
+        name: []const u8,
+        wm: u32,
+        ql: usize,
+        kl: usize,
+        window: u32,
+        check_two_pass: bool,
+    };
+    const q256_cases = [_]Q256Case{
+        .{ .name = "wm4_bq64_sinks_twopass", .wm = 4, .ql = 80, .kl = 192, .window = 0, .check_two_pass = true },
+        .{ .name = "wm2_bq32_window_sinks", .wm = 2, .ql = 50, .kl = 140, .window = 64, .check_two_pass = false },
+    };
+
+    for (q256_cases, 0..) |c, ci| {
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0xA77E_6000 + @as(u64, ci) * 16 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+
+        const h: usize = 8;
+        const hkv: usize = 2;
+        const d: usize = 256;
+        const bq: usize = 16 * @as(usize, c.wm);
+        const nq: usize = shared.ceilDiv(@intCast(c.ql), @intCast(bq));
+        const nk: usize = shared.ceilDiv(@intCast(c.kl), shared.DENSE_BK);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+
+        const q_u16 = try allocator.alloc(u16, h * c.ql * d);
+        defer allocator.free(q_u16);
+        const q_f32 = try allocator.alloc(f32, h * c.ql * d);
+        defer allocator.free(q_f32);
+        const k_u16 = try allocator.alloc(u16, hkv * c.kl * d);
+        defer allocator.free(k_u16);
+        const k_f32 = try allocator.alloc(f32, hkv * c.kl * d);
+        defer allocator.free(k_f32);
+        const v_u16 = try allocator.alloc(u16, hkv * c.kl * d);
+        defer allocator.free(v_u16);
+        const v_f32 = try allocator.alloc(f32, hkv * c.kl * d);
+        defer allocator.free(v_f32);
+        const sinks_u16 = try allocator.alloc(u16, h);
+        defer allocator.free(sinks_u16);
+        const sinks_f32 = try allocator.alloc(f32, h);
+        defer allocator.free(sinks_f32);
+        fillBf16PseudoRandom(&rng, q_u16, q_f32, 0.8);
+        fillBf16PseudoRandom(&rng, k_u16, k_f32, 0.8);
+        fillBf16PseudoRandom(&rng, v_u16, v_f32, 0.8);
+        fillBf16PseudoRandom(&rng, sinks_u16, sinks_f32, 1.2);
+
+        const qi_host = try allocator.alloc(i8, h * c.ql * d);
+        defer allocator.free(qi_host);
+        const qs_host = try allocator.alloc(f32, h * nq);
+        defer allocator.free(qs_host);
+        const ki_host = try allocator.alloc(i8, hkv * c.kl * d);
+        defer allocator.free(ki_host);
+        const ks_host = try allocator.alloc(f32, hkv * nk);
+        defer allocator.free(ks_host);
+        shared.refInt8Quant(q_f32, null, 1, h, c.ql, d, bq, 1e-6, false, qi_host, qs_host);
+        shared.refInt8Quant(k_f32, null, 1, hkv, c.kl, d, 32, 1e-6, false, ki_host, ks_host);
+
+        const qi_op = try case.input("qi", .int8, &.{ 1, @intCast(h), @intCast(c.ql), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_i8 = qi_host } });
+        const ki_op = try case.input("ki", .int8, &.{ 1, @intCast(hkv), @intCast(c.kl), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_i8 = ki_host } });
+        const qs_op = try case.input("qs", .float32, &.{ 1, @intCast(h), @intCast(nq) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = qs_host } });
+        const ks_op = try case.input("ks", .float32, &.{ 1, @intCast(hkv), @intCast(nk) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = ks_host } });
+        const v_op = try case.input("v", .bfloat16, &.{ 1, @intCast(hkv), @intCast(c.kl), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = v_u16 } });
+        const sinks_op = try case.input("sinks", .bfloat16, &.{@intCast(h)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = sinks_u16 } });
+        const out_op = try case.output("out", .bfloat16, &.{ 1, @intCast(h), @intCast(c.ql), @intCast(d) }, .{ .layout = .packed_no_contract });
+
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try int8.denseNax256Q8SdpaPass(ctx.dev, &ctx.pipelines, &enc, qi_op.tensor, ki_op.tensor, qs_op.tensor, ks_op.tensor, v_op.tensor, out_op.tensor, .{
+                .scale = scale,
+                .causal = true,
+                .window = c.window,
+                .sinks = sinks_op.tensor,
+                .wm = c.wm,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const out_ref = try allocator.alloc(f64, h * c.ql * d);
+        defer allocator.free(out_ref);
+        try shared.refDense256Q8F64(allocator, qi_host, ki_host, qs_host, ks_host, v_f32, sinks_f32, h, hkv, c.ql, c.kl, bq, @as(f64, scale), true, c.window, out_ref);
+
+        const got_u16 = try out_op.logical(u16);
+        for (got_u16, out_ref) |gu, rv| {
+            const gv: f64 = @as(f64, qs.bf16ToF32(gu));
+            const diff = @abs(gv - rv);
+            if (diff > 1.5e-2 * @abs(rv) + 4e-3) {
+                std.debug.print("[attn 256q8 {s}] FAIL diff={d:.6} (got={d:.6}, ref={d:.6})\n", .{ c.name, diff, gv, rv });
+                return error.ParityMismatch;
+            }
+        }
+        try out_op.checkPads();
+        out_op.checked = true;
+
+        if (c.check_two_pass) {
+            const mid: u32 = @intCast(nk / 2);
+            const state_op = try case.scratch("state", .float32, &.{ 1, @intCast(h), @intCast(nq * bq), @intCast(d + 2) }, .{ .layout = .packed_no_contract });
+            const out2_op = try case.output("out2", .bfloat16, &.{ 1, @intCast(h), @intCast(c.ql), @intCast(d) }, .{ .layout = .packed_no_contract });
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try int8.denseNax256Q8SdpaPass(ctx.dev, &ctx.pipelines, &enc, qi_op.tensor, ki_op.tensor, qs_op.tensor, ks_op.tensor, v_op.tensor, out2_op.tensor, .{
+                    .scale = scale,
+                    .causal = true,
+                    .window = c.window,
+                    .sinks = sinks_op.tensor,
+                    .wm = c.wm,
+                    .kb_begin = 0,
+                    .kb_end = mid,
+                    .first_pass = true,
+                    .last_pass = false,
+                    .state_out = state_op.tensor,
+                });
+                enc.memoryBarrierBuffers();
+                try int8.denseNax256Q8SdpaPass(ctx.dev, &ctx.pipelines, &enc, qi_op.tensor, ki_op.tensor, qs_op.tensor, ks_op.tensor, v_op.tensor, out2_op.tensor, .{
+                    .scale = scale,
+                    .causal = true,
+                    .window = c.window,
+                    .sinks = sinks_op.tensor,
+                    .wm = c.wm,
+                    .kb_begin = mid,
+                    .kb_end = @intCast(nk),
+                    .first_pass = false,
+                    .last_pass = true,
+                    .state_in = state_op.tensor,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try out2_op.expectEqual(u16, got_u16);
+        }
+        try case.finish();
+    }
+
+    // Part B: General Flash-INT8 D=128 (`q8_qkv`) — BF16 and FP16 store hooks + planted control.
+    {
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0xA77E_6200 });
+        defer case.deinit();
+
+        const h: usize = 8;
+        const kvh: usize = 2;
+        const lq: usize = 73;
+        const seq_len: usize = 105;
+        const d: usize = 128;
+        const nb: usize = shared.ceilDiv(@intCast(seq_len), 32);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+
+        const q_u16 = try allocator.alloc(u16, h * lq * d);
+        defer allocator.free(q_u16);
+        const q_f32 = try allocator.alloc(f32, h * lq * d);
+        defer allocator.free(q_f32);
+        const k_u16 = try allocator.alloc(u16, kvh * seq_len * d);
+        defer allocator.free(k_u16);
+        const k_f32 = try allocator.alloc(f32, kvh * seq_len * d);
+        defer allocator.free(k_f32);
+        const v_u16 = try allocator.alloc(u16, kvh * seq_len * d);
+        defer allocator.free(v_u16);
+        const v_f32 = try allocator.alloc(f32, kvh * seq_len * d);
+        defer allocator.free(v_f32);
+        fillBf16PseudoRandom(&rng, q_u16, q_f32, 0.8);
+        fillBf16PseudoRandom(&rng, k_u16, k_f32, 0.8);
+        fillBf16PseudoRandom(&rng, v_u16, v_f32, 0.8);
+
+        const vm_f32 = try allocator.alloc(f32, kvh * d);
+        defer allocator.free(vm_f32);
+        @memset(vm_f32, 0.0);
+        for (0..kvh) |hk| {
+            for (0..seq_len) |t| {
+                for (0..d) |c| vm_f32[hk * d + c] = @max(vm_f32[hk * d + c], @abs(v_f32[(hk * seq_len + t) * d + c]));
+            }
+        }
+
+        const qi_host = try allocator.alloc(i8, h * lq * d);
+        defer allocator.free(qi_host);
+        const qs_host = try allocator.alloc(f32, h * lq);
+        defer allocator.free(qs_host);
+        const ki_host = try allocator.alloc(i8, kvh * seq_len * d);
+        defer allocator.free(ki_host);
+        const ks_host = try allocator.alloc(f32, kvh * nb);
+        defer allocator.free(ks_host);
+        const vi_host = try allocator.alloc(i8, kvh * seq_len * d);
+        defer allocator.free(vi_host);
+        shared.refInt8Quant(q_f32, null, 1, h, lq, d, 1, 1e-6, true, qi_host, qs_host);
+        shared.refInt8Quant(k_f32, null, 1, kvh, seq_len, d, 32, 1e-6, true, ki_host, ks_host);
+        shared.refInt8Vprep(v_f32, vm_f32, kvh, seq_len, d, vi_host);
+
+        const qi_op = try case.input("qi", .int8, &.{ @intCast(h), @intCast(lq), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_i8 = qi_host } });
+        const ki_op = try case.input("ki", .int8, &.{ @intCast(kvh), @intCast(seq_len), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_i8 = ki_host } });
+        const vi_op = try case.input("vi", .int8, &.{ @intCast(kvh), @intCast(seq_len), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_i8 = vi_host } });
+        const qs_op = try case.input("qs", .float32, &.{ @intCast(h), @intCast(lq) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = qs_host } });
+        const ks_op = try case.input("ks", .float32, &.{ @intCast(kvh), @intCast(nb) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = ks_host } });
+        const vm_op = try case.input("vm", .float32, &.{ @intCast(kvh), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = vm_f32 } });
+        const out_bf_op = try case.output("out_bf16", .bfloat16, &.{ @intCast(lq), @intCast(h), @intCast(d) }, .{ .layout = .packed_no_contract });
+        const out_f16_op = try case.output("out_f16", .float16, &.{ @intCast(lq), @intCast(h), @intCast(d) }, .{ .layout = .packed_no_contract });
+
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try int8.flashInt8D128(ctx.dev, &ctx.pipelines, &enc, qi_op.tensor, ki_op.tensor, vi_op.tensor, qs_op.tensor, ks_op.tensor, vm_op.tensor, out_bf_op.tensor, scale);
+            try int8.flashInt8D128(ctx.dev, &ctx.pipelines, &enc, qi_op.tensor, ki_op.tensor, vi_op.tensor, qs_op.tensor, ks_op.tensor, vm_op.tensor, out_f16_op.tensor, scale);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const out_ref = try allocator.alloc(f64, lq * h * d);
+        defer allocator.free(out_ref);
+        try shared.refFlashInt8D128F64(allocator, qi_host, ki_host, vi_host, qs_host, ks_host, vm_f32, h, kvh, lq, seq_len, @as(f64, scale), out_ref);
+
+        const got_bf = try out_bf_op.logical(u16);
+        for (got_bf, out_ref) |gu, rv| {
+            const gv: f64 = @as(f64, qs.bf16ToF32(gu));
+            const diff = @abs(gv - rv);
+            if (diff > 1.5e-2 * @abs(rv) + 4e-3) {
+                std.debug.print("[attn flash_int8 bf16] FAIL diff={d:.6} (got={d:.6}, ref={d:.6})\n", .{ diff, gv, rv });
+                return error.ParityMismatch;
+            }
+        }
+        try out_bf_op.checkPads();
+        out_bf_op.checked = true;
+
+        const got_f16 = try out_f16_op.logical(f16);
+        for (got_f16, out_ref) |gh, rv| {
+            const gv: f64 = @floatCast(gh);
+            const diff = @abs(gv - rv);
+            if (diff > 5e-3 * @abs(rv) + 2e-3) {
+                std.debug.print("[attn flash_int8 f16] FAIL diff={d:.6} (got={d:.6}, ref={d:.6})\n", .{ diff, gv, rv });
+                return error.ParityMismatch;
+            }
+        }
+        try out_f16_op.checkPads();
+        out_f16_op.checked = true;
+
+        // Planted control: negate vi[0..128] -> output must change.
+        for (0..d) |c| vi_host[c] = -vi_host[c];
+        const vi_bad_op = try case.input("vi_bad", .int8, &.{ @intCast(kvh), @intCast(seq_len), @intCast(d) }, .{ .layout = .packed_no_contract, .set = .{ .literal_i8 = vi_host } });
+        const out_bad_op = try case.output("out_bad", .bfloat16, &.{ @intCast(lq), @intCast(h), @intCast(d) }, .{ .layout = .packed_no_contract });
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try int8.flashInt8D128(ctx.dev, &ctx.pipelines, &enc, qi_op.tensor, ki_op.tensor, vi_bad_op.tensor, qs_op.tensor, ks_op.tensor, vm_op.tensor, out_bad_op.tensor, scale);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expect(!std.mem.eql(u16, got_bf[0..d], (try out_bad_op.logical(u16))[0..d]));
+        try out_bad_op.checkPads();
+        out_bad_op.checked = true;
         try case.finish();
     }
 }
