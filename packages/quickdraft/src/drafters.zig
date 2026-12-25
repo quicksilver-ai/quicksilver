@@ -386,9 +386,10 @@ pub const DFlash2Controller = struct {
         op.cond_window_start = ext.cond_window_start;
         op.cond_window_len = ext.cond_window_len;
         ext.pending_block_len = 0;
-        ext.last_anchor_token = vr.bonus_token;
-        ext.total_accepted_drafts += vr.draftAcceptedCount();
+        ext.last_anchor_token = slot.anchor_token;
+        ext.total_accepted_drafts += op.accepted_drafts;
         ext.total_rounds += 1;
+        _ = vr;
     }
 
     /// Construct the DFlash2 diffusion input block `[anchor_token, mask, mask, ...]`
@@ -648,13 +649,13 @@ pub const MtpController = struct {
     fn commitExtHook(
         _: *anyopaque,
         slot: *PoolSlot,
-        vr: *const verify_mod.VerifyResult,
+        _: *const verify_mod.VerifyResult,
         _: u32,
-        _: *SlotKvOp,
+        op: *SlotKvOp,
     ) void {
         const ext = &slot.ext.mtp;
         ext.pending_nodes = 0;
-        ext.total_accepted_drafts += vr.draftAcceptedCount();
+        ext.total_accepted_drafts += op.accepted_drafts;
         ext.total_rounds += 1;
     }
 
@@ -1056,7 +1057,10 @@ pub const PoolSlot = struct {
     emitted_total: u32 = 0,
     anchor_token: i32 = 0,
     drafter_kind: DrafterKind = .ngram,
+    /// Logical (unpadded) node count of the packed tree for the active round.
     pending_width: u16 = 0,
+    /// Physical packed stride for the active round (`uniform_width` when padded, `pending_width` when ragged).
+    pending_stride: u16 = 0,
     last_accepted_drafts: u16 = 0,
     ext: SlotExt = .{ .ngram = {} },
 };
@@ -1079,7 +1083,7 @@ pub const SlotKvOp = struct {
     slot_handle: Handle = Handle.invalid,
     kv_anchor_pos: u32 = 0,
     kv_new_pos: u32 = 0,
-    /// Speculative KV end before rewind (`kv_anchor_pos + pending_width`).
+    /// Speculative KV end before rewind (`kv_anchor_pos + physical packed stride`).
     kv_rewind_from: u32 = 0,
     /// Post-commit KV length after truncation (`kv_new_pos`).
     kv_rewind_to: u32 = 0,
@@ -1160,6 +1164,7 @@ pub const BatchDraftPool = struct {
     /// End every live slot's generation without zeroing table generations, so no pre-reset
     /// handle can ever become valid again.
     pub fn reset(self: *BatchDraftPool) void {
+        if (self.closed) return;
         var live_handles: [MAX_POOL_SLOTS]Handle = undefined;
         var count: usize = 0;
         var it = self.slots.liveIterator();
@@ -1175,6 +1180,7 @@ pub const BatchDraftPool = struct {
     }
 
     pub fn activeCount(self: *const BatchDraftPool) u16 {
+        if (self.closed) return 0;
         var c: u16 = 0;
         var it = self.slots.liveIterator();
         while (it.next()) |entry| {
@@ -1194,6 +1200,7 @@ pub const BatchDraftPool = struct {
         anchor_token: i32,
         drafter_kind: DrafterKind,
     ) DrafterError!Handle {
+        if (self.closed) return DrafterError.InvalidState;
         if (self.slots.live_count >= self.max_slots) return DrafterError.PoolFull;
 
         const ext: SlotExt = switch (drafter_kind) {
@@ -1214,6 +1221,7 @@ pub const BatchDraftPool = struct {
             .anchor_token = anchor_token,
             .drafter_kind = drafter_kind,
             .pending_width = 0,
+            .pending_stride = 0,
             .last_accepted_drafts = 0,
             .ext = ext,
         }) catch return DrafterError.OutOfMemory;
@@ -1221,23 +1229,26 @@ pub const BatchDraftPool = struct {
 
     /// Remove a live slot (legal in `.ready`, `.packed`, or `.finished`), ending its generation.
     pub fn removeSlot(self: *BatchDraftPool, handle: Handle) DrafterError!void {
+        if (self.closed) return DrafterError.InvalidState;
         if (!self.slots.retire(handle)) return DrafterError.StaleSlot;
     }
 
     pub fn slotState(self: *const BatchDraftPool, handle: Handle) ?*const PoolSlot {
+        if (self.closed) return null;
         return self.slots.resolve(handle);
     }
 
     /// Validate that `handle` is live, `.ready`, and matches `expected_kind` before a controller drafts.
     pub fn beginDraft(self: *BatchDraftPool, handle: Handle, expected_kind: DrafterKind) DrafterError!*PoolSlot {
+        if (self.closed) return DrafterError.InvalidState;
         const s = self.slots.resolve(handle) orelse return DrafterError.StaleSlot;
         if (s.state != .ready or s.drafter_kind != expected_kind) return DrafterError.InvalidState;
         return s;
     }
 
     /// Validate-then-mutate pack of active `.ready` slots' draft trees into one contiguous
-    /// verification batch. Refuses stale, duplicate, non-ready, or round-exhausted slots with
-    /// zero mutations to any slot.
+    /// verification batch. Refuses closed pools, stale, duplicate, non-ready, anchor-mismatched,
+    /// or round-exhausted slots with zero mutations to any slot.
     pub fn packTrees(
         self: *BatchDraftPool,
         slot_handles: []const Handle,
@@ -1247,6 +1258,7 @@ pub const BatchDraftPool = struct {
         out_positions: []i32,
         out_parents: ?[]i32,
     ) DrafterError!PackedDraftBatch {
+        if (self.closed) return DrafterError.InvalidState;
         if (slot_handles.len != trees.len or slot_handles.len > self.max_slots) return DrafterError.InvalidShape;
 
         // ── Phase 1: Pure validation (zero mutations) ────────────────────────
@@ -1272,6 +1284,7 @@ pub const BatchDraftPool = struct {
             const s = self.slots.resolve(h) orelse return DrafterError.StaleSlot;
             if (s.state != .ready) return DrafterError.InvalidState;
             if (s.round_issuer.exhausted) return DrafterError.InvalidState;
+            if (t.nodes[0].token_id != s.anchor_token) return DrafterError.InvalidState;
             const base_pos = std.math.cast(i32, s.kv_pos) orelse return DrafterError.InvalidShape;
             _ = std.math.add(i32, base_pos, @as(i32, t.max_depth)) catch return DrafterError.InvalidShape;
             for (t.nodes[0..t.len]) |nd| {
@@ -1326,7 +1339,7 @@ pub const BatchDraftPool = struct {
             s.state = .@"packed";
             s.active_round = round;
             s.pending_width = t.len;
-            s.anchor_token = t.nodes[0].token_id;
+            s.pending_stride = @intCast(stride);
             cursor += stride;
         }
 
@@ -1334,13 +1347,29 @@ pub const BatchDraftPool = struct {
     }
 
     /// Exit `.packed(round)` back to `.ready` without advancing `kv_pos` or `ext` (used when
-    /// a verify forward fails before commit). Refuses stale handles, non-packed slots, or
-    /// mismatched rounds.
+    /// a verify forward fails before commit). Refuses closed pools, stale handles, non-packed
+    /// slots, or mismatched rounds.
     pub fn abort(self: *BatchDraftPool, handle: Handle, round: u32) DrafterError!void {
+        if (self.closed) return DrafterError.InvalidState;
         const s = self.slots.resolve(handle) orelse return DrafterError.StaleSlot;
         if (s.state != .@"packed" or round == 0 or s.active_round != round) return DrafterError.InvalidState;
         s.state = .ready;
         s.pending_width = 0;
+        s.pending_stride = 0;
+    }
+
+    fn validateVerifyResult(s: *const PoolSlot, vr: *const verify_mod.VerifyResult) DrafterError!void {
+        if (vr.emitted_len == 0 or vr.emitted_len > MAX_TREE_NODES) return DrafterError.InvalidShape;
+        if (vr.accepted_nodes_len == 0 or vr.accepted_nodes_len > MAX_TREE_NODES) return DrafterError.InvalidShape;
+        if (vr.emitted_len != vr.accepted_nodes_len) return DrafterError.InvalidShape;
+        if (vr.accepted_nodes_len > s.pending_width) return DrafterError.InvalidShape;
+        if (vr.accepted_nodes[0] != 0) return DrafterError.InvalidShape;
+        for (1..vr.accepted_nodes_len) |j| {
+            const idx = vr.accepted_nodes[j];
+            if (idx <= vr.accepted_nodes[j - 1] or idx >= s.pending_width) {
+                return DrafterError.InvalidShape;
+            }
+        }
     }
 
     fn applyValidatedCommit(
@@ -1361,14 +1390,31 @@ pub const BatchDraftPool = struct {
             @min(n_commit_raw, emitted_capped)
         else
             n_commit_raw;
-        const pending: u32 = @max(@as(u32, s.pending_width), n_commit);
+        const accepted_drafts_capped: u16 = if (n_commit > 0) @intCast(n_commit - 1) else 0;
+        const pending: u32 = @max(@as(u32, s.pending_stride), n_commit);
         const kv_new = kv_anchor + n_commit;
+
+        const next_anchor: i32 = if (emitted_capped == 0)
+            s.anchor_token
+        else if (emitted_capped < emitted_raw)
+            vr.emitted_tokens[emitted_capped - 1]
+        else
+            vr.bonus_token;
+
+        var compact_needed = false;
+        for (0..n_commit) |j| {
+            if (vr.accepted_nodes[j] != @as(u16, @intCast(j))) {
+                compact_needed = true;
+                break;
+            }
+        }
 
         s.kv_pos = kv_new;
         s.emitted_total += emitted_capped;
-        s.anchor_token = vr.bonus_token;
+        s.anchor_token = next_anchor;
         s.pending_width = 0;
-        s.last_accepted_drafts = @intCast(vr.draftAcceptedCount());
+        s.pending_stride = 0;
+        s.last_accepted_drafts = accepted_drafts_capped;
         const is_finished = vr.stopped_on_eos or (s.max_new_tokens > 0 and s.emitted_total >= s.max_new_tokens);
         s.state = if (is_finished) .finished else .ready;
 
@@ -1378,13 +1424,13 @@ pub const BatchDraftPool = struct {
             .kv_new_pos = kv_new,
             .kv_rewind_from = kv_anchor + pending,
             .kv_rewind_to = kv_new,
-            .accepted_drafts = @intCast(vr.draftAcceptedCount()),
+            .accepted_drafts = accepted_drafts_capped,
             .emitted_len = @intCast(emitted_capped),
-            .kv_compact_needed = vr.kv_compact_needed,
+            .kv_compact_needed = compact_needed,
             .finished = is_finished,
-            .compact_len = @intCast(vr.accepted_nodes_len),
+            .compact_len = @intCast(n_commit),
         };
-        for (0..vr.accepted_nodes_len) |j| {
+        for (0..n_commit) |j| {
             op.compact_src_rows[j] = vr.accepted_nodes[j];
         }
 
@@ -1394,22 +1440,25 @@ pub const BatchDraftPool = struct {
         return op;
     }
 
-    /// Single commit entry point for one verified slot. Validates handle generation, `.packed`
-    /// state, and exact round token before mutating `kv_pos`, `state`, and controller `ext`.
+    /// Single commit entry point for one verified slot. Validates closed pool, handle generation,
+    /// `.packed` state, exact round token, and `VerifyResult` shape before mutating `kv_pos`,
+    /// `state`, and controller `ext`.
     pub fn commitSingleSlot(
         self: *BatchDraftPool,
         handle: Handle,
         round: u32,
         vr: *const verify_mod.VerifyResult,
     ) DrafterError!SlotKvOp {
+        if (self.closed) return DrafterError.InvalidState;
         const s = self.slots.resolve(handle) orelse return DrafterError.StaleSlot;
         if (s.state != .@"packed" or round == 0 or s.active_round != round) return DrafterError.InvalidState;
+        try validateVerifyResult(s, vr);
         return self.applyValidatedCommit(handle, s, vr);
     }
 
     /// Validate-then-mutate batch commit: pairs each `verify_res` entry to its `packed_batch`
-    /// slot by `(Handle, round)`, validates every slot first (zero partial mutation on failure),
-    /// and commits all slots into `out_kv_ops` in `packed_batch` order.
+    /// slot by `(Handle, round)`, validates every slot and `VerifyResult` first (zero partial
+    /// mutation on failure), and commits all slots into `out_kv_ops` in `packed_batch` order.
     /// If any slot was removed via `removeSlot` between pack and commit, the entire batch fails
     /// with `DrafterError.StaleSlot` and the remaining live slots stay `.packed` so the caller
     /// can commit them individually via `commitSingleSlot`.
@@ -1419,6 +1468,7 @@ pub const BatchDraftPool = struct {
         verify_res: *const verify_mod.BatchVerifyResult,
         out_kv_ops: []SlotKvOp,
     ) DrafterError!BatchCommitSummary {
+        if (self.closed) return DrafterError.InvalidState;
         if (packed_batch.slot_count != verify_res.count or packed_batch.slot_count > MAX_POOL_SLOTS) {
             return DrafterError.InvalidShape;
         }
@@ -1455,6 +1505,7 @@ pub const BatchDraftPool = struct {
             if (s.state != .@"packed" or expected_round == 0 or s.active_round != expected_round) {
                 return DrafterError.InvalidState;
             }
+            try validateVerifyResult(s, &verify_res.results[vi]);
 
             resolved[i] = s;
             verify_idx[i] = vi;

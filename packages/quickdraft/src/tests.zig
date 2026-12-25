@@ -674,10 +674,10 @@ test "quickdraft.drafters: B=64 BatchDraftPool ragged & padded pack, batch verif
     try std.testing.expectEqual(@as(usize, 224), summary.total_accepted_drafts);
     try std.testing.expectEqual(@as(usize, 288), summary.total_emitted_tokens);
 
-    // Check slot 0 (even: anchor_kv=32, pending=4, committed=3 -> rewind 36 -> 35).
+    // Check slot 0 (even: anchor_kv=32, logical_w=4, padded stride=6, committed=3 -> rewind 38 -> 35).
     try std.testing.expectEqual(@as(u32, 32), kv_ops[0].kv_anchor_pos);
     try std.testing.expectEqual(@as(u32, 35), kv_ops[0].kv_new_pos);
-    try std.testing.expectEqual(@as(u32, 36), kv_ops[0].kv_rewind_from);
+    try std.testing.expectEqual(@as(u32, 38), kv_ops[0].kv_rewind_from);
     try std.testing.expectEqual(@as(u32, 35), kv_ops[0].kv_rewind_to);
     try std.testing.expectEqual(@as(i32, 901), pool.slotState(slot_handles[0]).?.anchor_token);
 
@@ -1102,10 +1102,10 @@ test "quickdraft.pool: packTrees refuses kv_pos + depth i32 overflow without mut
     // 1. Zig API: kv_pos = INT32_MAX with 2-node tree (depth 1) and kv_pos = 2^31 with 1-node tree.
     const pool = try qd.BatchDraftPool.create(std.testing.allocator, 8);
     defer pool.destroy();
-    const h_ok = try pool.registerSlot(10, 32, 1, .ngram);
-    const h_max = try pool.registerSlot(std.math.maxInt(i32), 32, 2, .ngram);
-    const h_hi = try pool.registerSlot(@as(u32, std.math.maxInt(i32)) + 1, 32, 3, .ngram);
-    const h_fit = try pool.registerSlot(std.math.maxInt(i32) - 1, 32, 4, .ngram);
+    const h_ok = try pool.registerSlot(10, 32, 30, .ngram);
+    const h_max = try pool.registerSlot(std.math.maxInt(i32), 32, 20, .ngram);
+    const h_hi = try pool.registerSlot(@as(u32, std.math.maxInt(i32)) + 1, 32, 10, .ngram);
+    const h_fit = try pool.registerSlot(std.math.maxInt(i32) - 1, 32, 20, .ngram);
 
     var t1 = qd.TreeDraft.initRoot(10);
     var t2 = qd.TreeDraft.initRoot(20);
@@ -1203,12 +1203,244 @@ test "quickdraft.pool: packTrees refuses kv_pos + depth i32 overflow without mut
     try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
 
     // Slot ch_max is still .ready (round 1): packing a depth-0 tree (INT32_MAX + 0) succeeds.
+    const ct0 = c.qd_tree_create() orelse return error.UnexpectedNull;
+    defer c.qd_tree_destroy(ct0);
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_reset(ct0, 20));
     try std.testing.expectEqual(
         c.QD_OK,
-        c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_max}, &[_]?*const c.QdTree{ct1}, 1, false, &toks, &pos, &par, &p_off, &p_wid, toks.len, &p_info),
+        c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_max}, &[_]?*const c.QdTree{ct0}, 1, false, &toks, &pos, &par, &p_off, &p_wid, toks.len, &p_info),
     );
     try std.testing.expectEqual(@as(u32, 1), p_info.slot_rounds[0]);
     try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), pos[0]);
+}
+
+test "quickdraft.pool (#1100 PR1): closed pool, 0-emit/malformed verify, capped commit consistency, anchor check, and padded rewind" {
+    // 1. Anchor mismatch in packTrees refused with zero mutations across the batch (Zig & C ABI).
+    {
+        const pool = try qd.BatchDraftPool.create(std.testing.allocator, 4);
+        defer pool.destroy();
+        const h1 = try pool.registerSlot(10, 16, 100, .ngram);
+        const h2 = try pool.registerSlot(20, 16, 200, .ngram);
+
+        const t1_ok = try qd.TreeDraft.fromLinearDraft(100, &.{ 101, 102 });
+        const t2_bad = try qd.TreeDraft.fromLinearDraft(999, &.{ 201, 202 }); // root 999 != slot anchor 200
+        var toks: [16]i32 = undefined;
+        var pos: [16]i32 = undefined;
+
+        try std.testing.expectError(
+            qd.DrafterError.InvalidState,
+            pool.packTrees(&.{ h1, h2 }, &.{ &t1_ok, &t2_bad }, false, &toks, &pos, null),
+        );
+        // Zero partial mutation on h1 or h2.
+        try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h1).?.state);
+        try std.testing.expectEqual(@as(u32, 0), pool.slotState(h1).?.active_round);
+        try std.testing.expectEqual(@as(i32, 100), pool.slotState(h1).?.anchor_token);
+        try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h2).?.state);
+        try std.testing.expectEqual(@as(i32, 200), pool.slotState(h2).?.anchor_token);
+
+        // C ABI refuses anchor mismatch with QD_ERR_INVALID_STATE and non-empty qd_last_error.
+        const c = qd.c_abi;
+        const cpool = c.qd_batch_pool_create(2) orelse return error.UnexpectedNull;
+        defer c.qd_batch_pool_destroy(cpool);
+        const ct_bad = c.qd_tree_create() orelse return error.UnexpectedNull;
+        defer c.qd_tree_destroy(ct_bad);
+        try std.testing.expectEqual(c.QD_OK, c.qd_tree_reset(ct_bad, 999));
+        var ch: u64 = c.QD_HANDLE_INVALID;
+        const scfg = c.QdSlotConfig{ .initial_kv_pos = 10, .max_new_tokens = 8, .anchor_token = 100, .drafter_kind = 2 };
+        try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_register_slot(cpool, &scfg, &ch));
+        var p_off: [1]u32 = undefined;
+        var p_wid: [1]u16 = undefined;
+        var p_info: c.QdPackedBatchInfo = .{};
+        try std.testing.expectEqual(
+            c.QD_ERR_INVALID_STATE,
+            c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch}, &[_]?*const c.QdTree{ct_bad}, 1, false, &toks, &pos, null, &p_off, &p_wid, toks.len, &p_info),
+        );
+        try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
+    }
+
+    // 2. Zero-emitted and malformed VerifyResult refused in commitSingleSlot, unpackAndCommit, and C ABI.
+    {
+        const pool = try qd.BatchDraftPool.create(std.testing.allocator, 4);
+        defer pool.destroy();
+        const h1 = try pool.registerSlot(50, 10, 10, .ngram);
+        const h2 = try pool.registerSlot(60, 10, 20, .ngram);
+        const t1 = try qd.TreeDraft.fromLinearDraft(10, &.{ 11, 12 }); // logical len 3
+        const t2 = try qd.TreeDraft.fromLinearDraft(20, &.{ 21, 22, 23, 24 }); // logical len 5
+        var toks: [16]i32 = undefined;
+        var pos: [16]i32 = undefined;
+
+        // Pack padded to uniform_width = 5.
+        const pb = try pool.packTrees(&.{ h1, h2 }, &.{ &t1, &t2 }, true, &toks, &pos, null);
+        try std.testing.expectEqual(@as(u16, 5), pb.uniform_width);
+
+        // 2a. verifyGreedyWithOptions(max_emit_tokens = 0) produces emitted_len == 0 -> refused without mutating slot!
+        const vr_zero_budget = try qd.verifyGreedyWithOptions(&t1, &.{ 11, 12, 99 }, .{ .max_emit_tokens = 0 });
+        try std.testing.expectEqual(@as(usize, 0), vr_zero_budget.emitted_len);
+        try std.testing.expectError(
+            qd.DrafterError.InvalidShape,
+            pool.commitSingleSlot(h1, pb.slot_rounds[0], &vr_zero_budget),
+        );
+        try std.testing.expectEqual(qd.SlotState.@"packed", pool.slotState(h1).?.state);
+        try std.testing.expectEqual(@as(u32, 50), pool.slotState(h1).?.kv_pos);
+        try std.testing.expectEqual(@as(i32, 10), pool.slotState(h1).?.anchor_token);
+
+        // 2b. Zeroed VerifyResult refused.
+        const vr_empty: qd.VerifyResult = .{};
+        try std.testing.expectError(qd.DrafterError.InvalidShape, pool.commitSingleSlot(h1, pb.slot_rounds[0], &vr_empty));
+
+        // 2c. Accepted node pointing at a padding row (index 3 >= logical pending_width 3, even though stride is 5) refused!
+        var vr_pad_oob: qd.VerifyResult = .{
+            .accepted_nodes_len = 4,
+            .emitted_len = 4,
+            .bonus_token = 77,
+        };
+        vr_pad_oob.accepted_nodes[0] = 0;
+        vr_pad_oob.accepted_nodes[1] = 1;
+        vr_pad_oob.accepted_nodes[2] = 2;
+        vr_pad_oob.accepted_nodes[3] = 3; // padding row!
+        try std.testing.expectError(qd.DrafterError.InvalidShape, pool.commitSingleSlot(h1, pb.slot_rounds[0], &vr_pad_oob));
+
+        // 2d. accepted_nodes[0] != 0 or non-monotonic accepted_nodes refused.
+        var vr_bad_root = try qd.verifyGreedy(&t1, &.{ 11, 99, 88 });
+        vr_bad_root.accepted_nodes[0] = 1;
+        try std.testing.expectError(qd.DrafterError.InvalidShape, pool.commitSingleSlot(h1, pb.slot_rounds[0], &vr_bad_root));
+
+        // 2e. unpackAndCommit with one valid slot (h2) and one 0-emit slot (h1) fails atomically with ZERO mutation!
+        var bvr: qd.BatchVerifyResult = .{ .count = 2 };
+        bvr.slot_handles[0] = h2;
+        bvr.slot_rounds[0] = pb.slot_rounds[1];
+        bvr.results[0] = try qd.verifyGreedy(&t2, &.{ 21, 22, 99, 88, 77 });
+        bvr.slot_handles[1] = h1;
+        bvr.slot_rounds[1] = pb.slot_rounds[0];
+        bvr.results[1] = vr_zero_budget;
+        var ops: [2]qd.SlotKvOp = undefined;
+        try std.testing.expectError(qd.DrafterError.InvalidShape, pool.unpackAndCommit(&pb, &bvr, &ops));
+        try std.testing.expectEqual(qd.SlotState.@"packed", pool.slotState(h2).?.state);
+        try std.testing.expectEqual(@as(u32, 60), pool.slotState(h2).?.kv_pos);
+
+        // 2f. Valid padded commit on h1 rewinds from kv_anchor + uniform_width (50 + 5 = 55), not 50 + 3 = 53!
+        const vr_valid = try qd.verifyGreedy(&t1, &.{ 11, 99, 88 }); // 1 draft accepted + bonus 99 -> 2 committed
+        const op1 = try pool.commitSingleSlot(h1, pb.slot_rounds[0], &vr_valid);
+        try std.testing.expectEqual(@as(u32, 50), op1.kv_anchor_pos);
+        try std.testing.expectEqual(@as(u32, 52), op1.kv_new_pos);
+        try std.testing.expectEqual(@as(u32, 55), op1.kv_rewind_from);
+        try std.testing.expectEqual(@as(u32, 52), op1.kv_rewind_to);
+
+        // 2g. C ABI refuses zeroed QdVerifyResult with QD_ERR_INVALID_SHAPE and leaves slot intact.
+        const c = qd.c_abi;
+        const cpool = c.qd_batch_pool_create(2) orelse return error.UnexpectedNull;
+        defer c.qd_batch_pool_destroy(cpool);
+        const ct = c.qd_tree_create() orelse return error.UnexpectedNull;
+        defer c.qd_tree_destroy(ct);
+        try std.testing.expectEqual(c.QD_OK, c.qd_tree_reset(ct, 10));
+        var ch_h: u64 = c.QD_HANDLE_INVALID;
+        const scfg = c.QdSlotConfig{ .initial_kv_pos = 12, .max_new_tokens = 8, .anchor_token = 10, .drafter_kind = 2 };
+        try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_register_slot(cpool, &scfg, &ch_h));
+        var p_off: [1]u32 = undefined;
+        var p_wid: [1]u16 = undefined;
+        var p_info: c.QdPackedBatchInfo = .{};
+        try std.testing.expectEqual(
+            c.QD_OK,
+            c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_h}, &[_]?*const c.QdTree{ct}, 1, false, &toks, &pos, null, &p_off, &p_wid, toks.len, &p_info),
+        );
+        var zero_cvr: c.QdVerifyResult = .{ .slot_handle = ch_h, .round = p_info.slot_rounds[0] };
+        var c_op: c.QdSlotKvOp = .{};
+        try std.testing.expectEqual(c.QD_ERR_INVALID_SHAPE, c.qd_batch_pool_commit_slot(cpool, &zero_cvr, &c_op));
+        try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
+    }
+
+    // 3. max_new_tokens truncation keeps compact_len, kv_compact_needed, accepted_drafts, anchor_token, and controller ext consistent.
+    {
+        const pool = try qd.BatchDraftPool.create(std.testing.allocator, 4);
+        defer pool.destroy();
+        var df = try qd.DFlash2Controller.init(.{ .sliding_window = 32 });
+        try df.attach(pool);
+        defer df.deinit();
+        var mtp = try qd.MtpController.init(.{ .num_heads = 3 });
+        try mtp.attach(pool);
+        defer mtp.deinit();
+
+        // Branching tree: 0(100) -> 1(101), 2(102) -> 3(103); target accepts non-contiguous path [0, 2, 3] + bonus 999.
+        var branch = qd.TreeDraft.initRoot(100);
+        _ = try branch.addChild(0, 101, 0.6);
+        const right = try branch.addChild(0, 102, 0.4);
+        _ = try branch.addChild(right, 103, 0.8);
+        const vr_branch = try qd.verifyGreedy(&branch, &.{ 102, 777, 103, 999 });
+        try std.testing.expectEqual(@as(usize, 3), vr_branch.accepted_nodes_len);
+        try std.testing.expectEqual(@as(usize, 3), vr_branch.emitted_len);
+        try std.testing.expect(vr_branch.kv_compact_needed);
+
+        // 3a. DFlash2 slot with max_new_tokens = 1 -> truncates [0, 2, 3] to [0] (contiguous -> kv_compact_needed == false!).
+        const h_df = try pool.registerSlot(10, 1, 100, .dflash2);
+        var toks: [8]i32 = undefined;
+        var pos: [8]i32 = undefined;
+        const pb_df = try pool.packTrees(&.{h_df}, &.{&branch}, false, &toks, &pos, null);
+        const op_df = try pool.commitSingleSlot(h_df, pb_df.slot_rounds[0], &vr_branch);
+        try std.testing.expectEqual(@as(u32, 11), op_df.kv_new_pos);
+        try std.testing.expectEqual(@as(u16, 1), op_df.emitted_len);
+        try std.testing.expectEqual(@as(u16, 0), op_df.accepted_drafts);
+        try std.testing.expectEqual(@as(u16, 1), op_df.compact_len);
+        try std.testing.expectEqual(@as(u16, 0), op_df.compact_src_rows[0]);
+        try std.testing.expect(!op_df.kv_compact_needed);
+        try std.testing.expect(op_df.finished);
+        // Anchor is last emitted token (102), NOT discarded bonus_token (999); DFlash2 ext matches!
+        try std.testing.expectEqual(@as(i32, 102), pool.slotState(h_df).?.anchor_token);
+        try std.testing.expectEqual(@as(i32, 102), pool.slotState(h_df).?.ext.dflash2.last_anchor_token);
+        try std.testing.expectEqual(@as(u64, 0), pool.slotState(h_df).?.ext.dflash2.total_accepted_drafts);
+        try std.testing.expectEqual(@as(u16, 0), pool.slotState(h_df).?.last_accepted_drafts);
+
+        // 3b. MTP slot with max_new_tokens = 2 -> truncates [0, 2, 3] to [0, 2] (still non-contiguous -> compact_needed == true, 1 draft!).
+        const h_mtp = try pool.registerSlot(20, 2, 100, .mtp);
+        const pb_mtp = try pool.packTrees(&.{h_mtp}, &.{&branch}, false, &toks, &pos, null);
+        const op_mtp = try pool.commitSingleSlot(h_mtp, pb_mtp.slot_rounds[0], &vr_branch);
+        try std.testing.expectEqual(@as(u32, 22), op_mtp.kv_new_pos);
+        try std.testing.expectEqual(@as(u16, 2), op_mtp.emitted_len);
+        try std.testing.expectEqual(@as(u16, 1), op_mtp.accepted_drafts);
+        try std.testing.expectEqual(@as(u16, 2), op_mtp.compact_len);
+        try std.testing.expectEqualSlices(u16, &.{ 0, 2 }, op_mtp.compact_src_rows[0..op_mtp.compact_len]);
+        try std.testing.expect(op_mtp.kv_compact_needed);
+        try std.testing.expect(op_mtp.finished);
+        try std.testing.expectEqual(@as(i32, 103), pool.slotState(h_mtp).?.anchor_token);
+        try std.testing.expectEqual(@as(u64, 1), pool.slotState(h_mtp).?.ext.mtp.total_accepted_drafts);
+        try std.testing.expectEqual(@as(u16, 1), pool.slotState(h_mtp).?.last_accepted_drafts);
+    }
+
+    // 4. Closed pool refuses every mutating/lookup operation without mutating state.
+    {
+        const pool = try qd.BatchDraftPool.create(std.testing.allocator, 4);
+        defer {
+            pool.closed = false;
+            pool.destroy();
+        }
+        const h = try pool.registerSlot(10, 16, 55, .ngram);
+        const t = try qd.TreeDraft.fromLinearDraft(55, &.{ 56, 57 });
+        var toks: [8]i32 = undefined;
+        var pos: [8]i32 = undefined;
+        const pb = try pool.packTrees(&.{h}, &.{&t}, false, &toks, &pos, null);
+        const vr = try qd.verifyGreedy(&t, &.{ 56, 57, 99 });
+        var bvr: qd.BatchVerifyResult = .{ .count = 1 };
+        bvr.slot_handles[0] = h;
+        bvr.slot_rounds[0] = pb.slot_rounds[0];
+        bvr.results[0] = vr;
+        var ops: [1]qd.SlotKvOp = undefined;
+
+        // Simulate release-mode closed state (borrowed destroy() marks closed=true without freeing).
+        pool.closed = true;
+        try std.testing.expectEqual(@as(u16, 0), pool.activeCount());
+        try std.testing.expectEqual(@as(?*const qd.PoolSlot, null), pool.slotState(h));
+        try std.testing.expectError(qd.DrafterError.InvalidState, pool.registerSlot(0, 8, 1, .ngram));
+        try std.testing.expectError(qd.DrafterError.InvalidState, pool.beginDraft(h, .ngram));
+        try std.testing.expectError(qd.DrafterError.InvalidState, pool.packTrees(&.{h}, &.{&t}, false, &toks, &pos, null));
+        try std.testing.expectError(qd.DrafterError.InvalidState, pool.abort(h, pb.slot_rounds[0]));
+        try std.testing.expectError(qd.DrafterError.InvalidState, pool.commitSingleSlot(h, pb.slot_rounds[0], &vr));
+        try std.testing.expectError(qd.DrafterError.InvalidState, pool.unpackAndCommit(&pb, &bvr, &ops));
+        try std.testing.expectError(qd.DrafterError.InvalidState, pool.removeSlot(h));
+        pool.reset(); // no-op when closed
+        // Verify internal slot was untouched while closed.
+        pool.closed = false;
+        try std.testing.expectEqual(qd.SlotState.@"packed", pool.slotState(h).?.state);
+        try std.testing.expectEqual(@as(u32, 10), pool.slotState(h).?.kv_pos);
+    }
 }
 
 // ── 7. Best-First Marginal-EV Speculative Tree Expansion ─────────────────────
