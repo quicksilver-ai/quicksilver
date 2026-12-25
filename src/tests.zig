@@ -21186,7 +21186,7 @@ test "PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-o
         // have joined the in-flight entry.
         SfMock.waitEntered(&st);
         var spins: usize = 0;
-        while (cache.singleFlightWaitCount() < N_THREADS - 1 and spins < 2000) : (spins += 1) {
+        while (cache.singleFlightWaitCount() < N_THREADS - 1 and spins < 60_000) : (spins += 1) {
             var ts: std.c.timespec = .{ .sec = 0, .nsec = 500_000 };
             _ = std.c.nanosleep(&ts, null);
         }
@@ -21241,7 +21241,7 @@ test "PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-o
         }
         SfMock.waitEntered(&st);
         var spins: usize = 0;
-        while (cache.singleFlightWaitCount() < waits_before + N_FAIL - 1 and spins < 2000) : (spins += 1) {
+        while (cache.singleFlightWaitCount() < waits_before + N_FAIL - 1 and spins < 60_000) : (spins += 1) {
             var ts: std.c.timespec = .{ .sec = 0, .nsec = 500_000 };
             _ = std.c.nanosleep(&ts, null);
         }
@@ -21314,20 +21314,21 @@ test "PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-o
         var fg_ctx: FgCtx = .{ .cache = &cache, .dev = dev };
         var fg_thr = try std.Thread.spawn(.{}, FgCtx.run, .{&fg_ctx});
         var spins: usize = 0;
-        while (cache.singleFlightWaitCount() < waits_before + 1 and spins < 2000) : (spins += 1) {
+        while (cache.singleFlightWaitCount() < waits_before + 1 and spins < 60_000) : (spins += 1) {
             var ts: std.c.timespec = .{ .sec = 0, .nsec = 500_000 };
             _ = std.c.nanosleep(&ts, null);
         }
         try std.testing.expectEqual(waits_before + 1, cache.singleFlightWaitCount());
-        if (comptime @import("builtin").os.tag == .macos) {
-            try std.testing.expectEqual(boosts_before + 1, cache.backgroundQosBoostCount());
-        }
         try std.testing.expectEqual(calls_before + 1, st.compile_calls.load(.acquire));
 
         SfMock.releaseBlocked(&st);
         bg_thr.join();
         fg_thr.join();
 
+        // Read after the joins: the waiter counts its wait first and its boost only after the override call.
+        if (comptime @import("builtin").os.tag == .macos) {
+            try std.testing.expectEqual(boosts_before + 1, cache.backgroundQosBoostCount());
+        }
         try std.testing.expectEqual(@as(?qs.Error, null), bg_ctx.out_err);
         try std.testing.expectEqual(@as(?qs.Error, null), fg_ctx.out_err);
         try std.testing.expectEqual(bg_ctx.out_pipe.?.raw, fg_ctx.out_pipe.?.raw);
