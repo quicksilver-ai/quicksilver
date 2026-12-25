@@ -18,5 +18,7 @@
         "src",
         "test",
     },
-    .dependencies = .{},
+    .dependencies = .{
+        .op_contract = .{ .path = "../../../src/op_contract" },
+    },
 }

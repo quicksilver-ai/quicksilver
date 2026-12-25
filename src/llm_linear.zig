@@ -880,8 +880,8 @@ fn encodeKernel(
 
     const Params = comptime metal_units.FusionParams(unit);
     comptime {
-        if (!qs.kernel_abi.isAllowedSetValueType(Params)) {
-            @compileError("KGDAG linear Params must satisfy kernel_abi.isAllowedSetValueType");
+        if (!qs.op_contract.isAllowedSetValueType(Params)) {
+            @compileError("KGDAG linear Params must satisfy op_contract.isAllowedSetValueType");
         }
     }
     const params: Params = .{

@@ -24,6 +24,7 @@ const fsopen = @import("fsopen");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const qf = @import("quickformats");
+const gguf_io = @import("gguf.zig");
 const kg_elem = @import("quickgroup_elem");
 pub const dtype_rules = @import("dtype_rules.zig");
 pub const array_format = @import("array_format.zig");
@@ -155,6 +156,7 @@ pub const mlx_fast_cuda_kernel = abi_types.mlx_fast_cuda_kernel;
 pub const mlx_fast_cuda_kernel_config = abi_types.mlx_fast_cuda_kernel_config;
 pub const mlx_io_reader = abi_types.mlx_io_reader;
 pub const mlx_io_writer = abi_types.mlx_io_writer;
+pub const mlx_io_gguf = abi_types.mlx_io_gguf;
 pub const mlx_io_vtable = abi_types.mlx_io_vtable;
 pub const mlx_error_handler_func = abi_types.mlx_error_handler_func;
 pub const mlx_device_type = abi_types.mlx_device_type;
@@ -6405,7 +6407,7 @@ fn buildVerifyBindingsForCustomOp(
     outputs: []const *ArrayBox,
     reflected_write_inputs: u32,
     input_names: []const []const u8,
-    out: *[ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.VerifyBinding,
+    out: *[ext.types.MAX_METAL_BUFFERS]ext.verify_readonly.VerifyBinding,
 ) usize {
     var n: usize = 0;
     for (inputs, 0..) |ib, idx| {
@@ -6485,24 +6487,24 @@ fn encodeCustomOp(
                     }
                 }
             }
-        } else if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+        } else if (comptime ext.verify_readonly.VERIFY_READONLY_INPUTS) {
             for (inputs) |ib| ib.rootBox().ensureGpuResident();
             for (eff_outputs) |ob| ob.rootBox().ensureGpuResident();
             ext.device.Stream.flushResidencyForVerify(rs.ctx.queue.vt, rs.ctx.queue.raw);
             const vctx = try rs.enc.verifyFlushQueueForCustom();
             var reopened = false;
             errdefer if (!reopened) rs.enc.verifyReopenAfterCustom(vctx.queue_raw) catch {};
-            var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.VerifyBinding = undefined;
+            var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.verify_readonly.VerifyBinding = undefined;
             const n_vb = buildVerifyBindingsForCustomOp(inputs, eff_outputs, reflected_write_inputs, input_names, &vbinds);
             var before_hashes: [ext.types.MAX_METAL_BUFFERS]u64 = undefined;
-            try ext.custom_kernel.snapshotReadOnlyHashes(vctx.queue_raw, vbinds[0..n_vb], &before_hashes);
+            try ext.verify_readonly.snapshotReadOnlyHashes(vctx.queue_raw, vbinds[0..n_vb], &before_hashes);
             var iso_cb = try ext.encoder.CommandBuffer.beginIsolatedForVerify(rs.ctx.queue.vt, vctx.queue_raw, vctx.hold_ctx);
             defer iso_cb.release();
             var iso_enc = try iso_cb.beginCompute();
             try @call(.auto, body, .{ rs.ctx, &iso_enc, eff_outputs } ++ args);
             iso_enc.end();
             _ = try iso_cb.commitAndWait();
-            try ext.custom_kernel.checkReadOnlyHashes(vctx.queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
+            try ext.verify_readonly.checkReadOnlyHashes(vctx.queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
             try rs.enc.verifyReopenAfterCustom(vctx.queue_raw);
             reopened = true;
             return;
@@ -6543,7 +6545,7 @@ fn encodeCustomOp(
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
 
-    if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime ext.verify_readonly.VERIFY_READONLY_INPUTS) {
         if (st.isEagerOpenLocked()) {
             try st.flushEagerLocked();
         }
@@ -6557,10 +6559,10 @@ fn encodeCustomOp(
             _ = try fence_cb.commitAndWait();
         }
         const queue_raw = rt.ctx.queue.raw;
-        var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.VerifyBinding = undefined;
+        var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.verify_readonly.VerifyBinding = undefined;
         const n_vb = buildVerifyBindingsForCustomOp(inputs, eff_outputs, reflected_write_inputs, input_names, &vbinds);
         var before_hashes: [ext.types.MAX_METAL_BUFFERS]u64 = undefined;
-        try ext.custom_kernel.snapshotReadOnlyHashes(queue_raw, vbinds[0..n_vb], &before_hashes);
+        try ext.verify_readonly.snapshotReadOnlyHashes(queue_raw, vbinds[0..n_vb], &before_hashes);
         {
             var iso_cb = try ext.encoder.CommandBuffer.beginIsolatedForVerify(rt.ctx.queue.vt, queue_raw, rt.ctx.holdContext());
             defer iso_cb.release();
@@ -6569,7 +6571,7 @@ fn encodeCustomOp(
             iso_enc.end();
             _ = try iso_cb.commitAndWait();
         }
-        try ext.custom_kernel.checkReadOnlyHashes(queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
+        try ext.verify_readonly.checkReadOnlyHashes(queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
         return;
     }
 
@@ -7514,7 +7516,7 @@ pub const NativeGraph = struct {
                 .scheduled;
 
             const before = enc.dispatch_count;
-            if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+            if (comptime ext.verify_readonly.VERIFY_READONLY_INPUTS) {
                 for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
                 for (fresh_outs) |opt_fb| {
                     if (opt_fb) |fb| fb.rootBox().ensureGpuResident();
@@ -7721,7 +7723,7 @@ pub const NativeGraph = struct {
                 .scheduled
             else
                 .none;
-            if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+            if (comptime ext.verify_readonly.VERIFY_READONLY_INPUTS) {
                 for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
                 for (fresh_outs) |opt_fb| {
                     if (opt_fb) |fb| fb.rootBox().ensureGpuResident();
@@ -12213,6 +12215,531 @@ fn loadNpyFrom(res: *mlx_array, source: LoadSource, s: mlx_stream) c_int {
         return failWithError("mlx_load", err);
     };
     return replaceArray(res, arr);
+}
+
+// ── GGUF container handle & loader (`mlx/c/io_types.h`, `mlx/io/gguf.cpp`) ───
+
+const GgufMetaEntry = union(enum) {
+    array: mlx_array,
+    string: [:0]u8,
+    vector_string: [][:0]u8,
+
+    fn deinit(self: *GgufMetaEntry) void {
+        const alloc = std.heap.c_allocator;
+        switch (self.*) {
+            .array => |a| {
+                if (a.ctx != null) _ = mlx_array_free(a);
+            },
+            .string => |s| alloc.free(s),
+            .vector_string => |vs| {
+                for (vs) |s| alloc.free(s);
+                alloc.free(vs);
+            },
+        }
+    }
+};
+
+const GgufBox = struct {
+    arrays: std.StringHashMapUnmanaged(mlx_array) = .empty,
+    array_keys_z: std.ArrayListUnmanaged([:0]u8) = .empty,
+    metadata: std.StringHashMapUnmanaged(GgufMetaEntry) = .empty,
+    meta_keys_z: std.ArrayListUnmanaged([:0]u8) = .empty,
+
+    fn deinit(self: *GgufBox) void {
+        const alloc = std.heap.c_allocator;
+        var ait = self.arrays.valueIterator();
+        while (ait.next()) |v| {
+            if (v.ctx != null) _ = mlx_array_free(v.*);
+        }
+        self.arrays.deinit(alloc);
+        for (self.array_keys_z.items) |k| alloc.free(k);
+        self.array_keys_z.deinit(alloc);
+
+        var mit = self.metadata.valueIterator();
+        while (mit.next()) |v| v.deinit();
+        self.metadata.deinit(alloc);
+        for (self.meta_keys_z.items) |k| alloc.free(k);
+        self.meta_keys_z.deinit(alloc);
+    }
+
+    fn insertArrayUnique(self: *GgufBox, key: []const u8, arr: mlx_array, reject_dup: bool) !bool {
+        const alloc = std.heap.c_allocator;
+        if (self.arrays.contains(key)) {
+            if (reject_dup) return error.DuplicateKey;
+            return false;
+        }
+        var owned = mlx_array_new();
+        if (mlx_array_set(&owned, arr) != 0) {
+            _ = mlx_array_free(owned);
+            return error.ArraySetFailed;
+        }
+        errdefer _ = mlx_array_free(owned);
+        const k_dup = try alloc.dupeSentinel(u8, key, 0);
+        errdefer alloc.free(k_dup);
+        try self.array_keys_z.append(alloc, k_dup);
+        errdefer _ = self.array_keys_z.pop();
+        try self.arrays.put(alloc, k_dup, owned);
+        return true;
+    }
+
+    fn insertMetaIfAbsent(self: *GgufBox, key: []const u8, entry: GgufMetaEntry) !bool {
+        const alloc = std.heap.c_allocator;
+        if (self.metadata.contains(key)) return false;
+        const k_dup = try alloc.dupeSentinel(u8, key, 0);
+        errdefer alloc.free(k_dup);
+        try self.meta_keys_z.append(alloc, k_dup);
+        errdefer _ = self.meta_keys_z.pop();
+        try self.metadata.put(alloc, k_dup, entry);
+        return true;
+    }
+
+    fn putMetaOverwrite(self: *GgufBox, key: []const u8, entry: GgufMetaEntry) !void {
+        const alloc = std.heap.c_allocator;
+        if (self.metadata.getPtr(key)) |existing| {
+            existing.deinit();
+            existing.* = entry;
+            return;
+        }
+        const k_dup = try alloc.dupeSentinel(u8, key, 0);
+        errdefer alloc.free(k_dup);
+        try self.meta_keys_z.append(alloc, k_dup);
+        errdefer _ = self.meta_keys_z.pop();
+        try self.metadata.put(alloc, k_dup, entry);
+    }
+};
+
+fn ggufMetaScalarTypeToMlx(ty: qf.GgufType) ?mlx_dtype {
+    return switch (ty) {
+        .bool_ => .bool_,
+        .uint8 => .uint8,
+        .int8 => .int8,
+        .uint16 => .uint16,
+        .int16 => .int16,
+        .uint32 => .uint32,
+        .int32 => .int32,
+        .uint64 => .uint64,
+        .int64 => .int64,
+        .float32, .float64 => .float32,
+        .string, .array => null,
+    };
+}
+
+fn ggmlDirectTypeToMlx(ty: qf.GgmlType) mlx_dtype {
+    return switch (ty) {
+        .f32 => .float32,
+        .f16 => .float16,
+        .i8 => .int8,
+        .i16 => .int16,
+        .i32 => .int32,
+        else => unreachable,
+    };
+}
+
+pub fn ggufMetadataKeys(keys: *mlx_vector_string, io: mlx_io_gguf) c_int {
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const alloc = std.heap.c_allocator;
+    const n = box.meta_keys_z.items.len;
+    const ptrs = alloc.alloc(?[*:0]const u8, n) catch return failErr("qs_mlx_io_gguf_get_metadata_keys: out of memory");
+    defer alloc.free(ptrs);
+    for (box.meta_keys_z.items, 0..) |k, i| ptrs[i] = k.ptr;
+    const fresh = mlx_vector_string_new_data(if (n > 0) ptrs.ptr else null, n);
+    if (fresh.ctx == null) return failErr("qs_mlx_io_gguf_get_metadata_keys: out of memory");
+    if (keys.ctx != null) _ = mlx_vector_string_free(keys.*);
+    keys.* = fresh;
+    return 0;
+}
+
+pub fn mlx_io_gguf_new() callconv(.c) mlx_io_gguf {
+    const box = std.heap.c_allocator.create(GgufBox) catch {
+        _ = failErr("mlx_io_gguf_new: out of memory");
+        return .{ .ctx = null };
+    };
+    box.* = .{};
+    return .{ .ctx = @ptrCast(box) };
+}
+
+pub fn mlx_io_gguf_free(io: mlx_io_gguf) callconv(.c) c_int {
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return 0));
+    box.deinit();
+    std.heap.c_allocator.destroy(box);
+    return 0;
+}
+
+pub fn mlx_io_gguf_get_keys(keys: *mlx_vector_string, io: mlx_io_gguf) callconv(.c) c_int {
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const alloc = std.heap.c_allocator;
+    const n = box.array_keys_z.items.len;
+    const ptrs = alloc.alloc(?[*:0]const u8, n) catch return failErr("mlx_io_gguf_get_keys: out of memory");
+    defer alloc.free(ptrs);
+    for (box.array_keys_z.items, 0..) |k, i| ptrs[i] = k.ptr;
+    const fresh = mlx_vector_string_new_data(if (n > 0) ptrs.ptr else null, n);
+    if (fresh.ctx == null) return failErr("mlx_io_gguf_get_keys: out of memory");
+    if (keys.ctx != null) _ = mlx_vector_string_free(keys.*);
+    keys.* = fresh;
+    return 0;
+}
+
+pub fn mlx_io_gguf_get_array(arr: *mlx_array, io: mlx_io_gguf, key: [*:0]const u8) callconv(.c) c_int {
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const found = box.arrays.get(std.mem.span(key)) orelse return 2;
+    return mlx_array_set(arr, found);
+}
+
+pub fn mlx_io_gguf_get_metadata_array(arr: *mlx_array, io: mlx_io_gguf, key: [*:0]const u8) callconv(.c) c_int {
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const entry = box.metadata.get(std.mem.span(key)) orelse return 2;
+    return switch (entry) {
+        .array => |a| mlx_array_set(arr, a),
+        else => 3,
+    };
+}
+
+pub fn mlx_io_gguf_get_metadata_string(str: *mlx_string, io: mlx_io_gguf, key: [*:0]const u8) callconv(.c) c_int {
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const entry = box.metadata.get(std.mem.span(key)) orelse return 2;
+    return switch (entry) {
+        .string => |s| setString(str, s),
+        else => 3,
+    };
+}
+
+pub fn mlx_io_gguf_get_metadata_vector_string(vstr: *mlx_vector_string, io: mlx_io_gguf, key: [*:0]const u8) callconv(.c) c_int {
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const entry = box.metadata.get(std.mem.span(key)) orelse return 2;
+    switch (entry) {
+        .vector_string => |vs| {
+            const alloc = std.heap.c_allocator;
+            const ptrs = alloc.alloc(?[*:0]const u8, vs.len) catch return failErr("mlx_io_gguf_get_metadata_vector_string: out of memory");
+            defer alloc.free(ptrs);
+            for (vs, 0..) |s, i| ptrs[i] = s.ptr;
+            const fresh = mlx_vector_string_new_data(if (vs.len > 0) ptrs.ptr else null, vs.len);
+            if (fresh.ctx == null) return failErr("mlx_io_gguf_get_metadata_vector_string: out of memory");
+            if (vstr.ctx != null) _ = mlx_vector_string_free(vstr.*);
+            vstr.* = fresh;
+            return 0;
+        },
+        else => return 3,
+    }
+}
+
+pub fn mlx_io_gguf_has_metadata_array(flag: *bool, io: mlx_io_gguf, key: [*:0]const u8) callconv(.c) c_int {
+    flag.* = false;
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const entry = box.metadata.get(std.mem.span(key)) orelse return 2;
+    flag.* = (entry == .array);
+    return 0;
+}
+
+pub fn mlx_io_gguf_has_metadata_string(flag: *bool, io: mlx_io_gguf, key: [*:0]const u8) callconv(.c) c_int {
+    flag.* = false;
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const entry = box.metadata.get(std.mem.span(key)) orelse return 2;
+    flag.* = (entry == .string);
+    return 0;
+}
+
+pub fn mlx_io_gguf_has_metadata_vector_string(flag: *bool, io: mlx_io_gguf, key: [*:0]const u8) callconv(.c) c_int {
+    flag.* = false;
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const entry = box.metadata.get(std.mem.span(key)) orelse return 2;
+    flag.* = (entry == .vector_string);
+    return 0;
+}
+
+pub fn mlx_io_gguf_set_array(io: mlx_io_gguf, key: [*:0]const u8, arr: mlx_array) callconv(.c) c_int {
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    _ = box.insertArrayUnique(std.mem.span(key), arr, false) catch |e| return failOpErr("mlx_io_gguf_set_array", e, &.{arr});
+    return 0;
+}
+
+pub fn mlx_io_gguf_set_metadata_array(io: mlx_io_gguf, key: [*:0]const u8, marr: mlx_array) callconv(.c) c_int {
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const k = std.mem.span(key);
+    if (box.metadata.contains(k)) return 0;
+    var owned = mlx_array_new();
+    if (mlx_array_set(&owned, marr) != 0) {
+        _ = mlx_array_free(owned);
+        return failOpInner("mlx_io_gguf_set_metadata_array", &.{marr});
+    }
+    const inserted = box.insertMetaIfAbsent(k, .{ .array = owned }) catch |e| {
+        _ = mlx_array_free(owned);
+        return failOpErr("mlx_io_gguf_set_metadata_array", e, &.{marr});
+    };
+    if (!inserted) _ = mlx_array_free(owned);
+    return 0;
+}
+
+pub fn mlx_io_gguf_set_metadata_string(io: mlx_io_gguf, key: [*:0]const u8, mstr: [*:0]const u8) callconv(.c) c_int {
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const k = std.mem.span(key);
+    if (box.metadata.contains(k)) return 0;
+    const alloc = std.heap.c_allocator;
+    const s_dup = alloc.dupeSentinel(u8, std.mem.span(mstr), 0) catch |e| return failOpErr("mlx_io_gguf_set_metadata_string", e, &.{});
+    const inserted = box.insertMetaIfAbsent(k, .{ .string = s_dup }) catch |e| {
+        alloc.free(s_dup);
+        return failOpErr("mlx_io_gguf_set_metadata_string", e, &.{});
+    };
+    if (!inserted) alloc.free(s_dup);
+    return 0;
+}
+
+pub fn mlx_io_gguf_set_metadata_vector_string(io: mlx_io_gguf, key: [*:0]const u8, mvstr: mlx_vector_string) callconv(.c) c_int {
+    const box: *GgufBox = @ptrCast(@alignCast(io.ctx orelse return failErr("expected a non-empty mlx_io_gguf")));
+    const vb: *VecStringBox = @ptrCast(@alignCast(mvstr.ctx orelse return failErr("expected a non-empty mlx_vector_string")));
+    const k = std.mem.span(key);
+    if (box.metadata.contains(k)) return 0;
+    const alloc = std.heap.c_allocator;
+    const items = alloc.alloc([:0]u8, vb.items.items.len) catch |e| return failOpErr("mlx_io_gguf_set_metadata_vector_string", e, &.{});
+    var built: usize = 0;
+    for (vb.items.items, 0..) |s, i| {
+        items[i] = alloc.dupeSentinel(u8, s, 0) catch |e| {
+            for (items[0..built]) |prev| alloc.free(prev);
+            alloc.free(items);
+            return failOpErr("mlx_io_gguf_set_metadata_vector_string", e, &.{});
+        };
+        built += 1;
+    }
+    const inserted = box.insertMetaIfAbsent(k, .{ .vector_string = items }) catch |e| {
+        for (items) |s| alloc.free(s);
+        alloc.free(items);
+        return failOpErr("mlx_io_gguf_set_metadata_vector_string", e, &.{});
+    };
+    if (!inserted) {
+        for (items) |s| alloc.free(s);
+        alloc.free(items);
+    }
+    return 0;
+}
+
+pub fn mlx_load_gguf(gguf: *mlx_io_gguf, file: [*:0]const u8, _: mlx_stream) callconv(.c) c_int {
+    const alloc = std.heap.c_allocator;
+    const path = std.mem.span(file);
+    var opened = openLoadInput(file) catch {
+        return failErrFmt("[load_gguf] Failed to open {s}", .{path});
+    };
+    defer opened.close();
+    const size = std.math.cast(usize, opened.size) orelse return failErr("[load_gguf] gguf_init failed (Overflow)");
+    if (size < qf.HEADER_BYTES) return failErr("[load_gguf] gguf_init failed (InvalidHeader)");
+    const raw_buf = alloc.alloc(u8, size) catch return failErr("[load_gguf] out of memory");
+    defer alloc.free(raw_buf);
+    fsopen.preadExact(opened.fd, 0, raw_buf) catch {
+        return failErr("[load_gguf] File is truncated or tensor extends past end of file.");
+    };
+    var parsed = qf.GgufFile.parseBufferWithOptions(alloc, raw_buf, gguf_io.MLX_PARSE_OPTIONS) catch |err| {
+        return switch (err) {
+            error.OpenFailed => failErrFmt("[load_gguf] Failed to open {s}", .{path}),
+            error.MaxNestingDepthExceeded => failErr("[load_gguf] Only supports loading 1-layer of nested arrays."),
+            error.InvalidMetadataType => failErr("[load_gguf] Received unexpected type."),
+            error.DuplicateTensor => failErr("[load_gguf] Duplicate parameter name"),
+            error.TruncatedFile, error.InvalidTensorBounds => failErr("[load_gguf] File is truncated or tensor extends past end of file."),
+            else => failErrFmt("[load_gguf] gguf_init failed ({s})", .{@errorName(err)}),
+        };
+    };
+    defer parsed.deinit();
+
+    const box = alloc.create(GgufBox) catch return failErr("[load_gguf] out of memory");
+    box.* = .{};
+    var box_ok = false;
+    defer if (!box_ok) {
+        box.deinit();
+        alloc.destroy(box);
+    };
+
+    // 1. Populate metadata entries (duplicate keys already resolved last-wins by quickformats).
+    var meta_it = parsed.metadata.iterator();
+    while (meta_it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        switch (kv.value_ptr.*) {
+            .string => |s| {
+                const s_dup = alloc.dupeSentinel(u8, s, 0) catch return failErr("[load_gguf] out of memory");
+                box.putMetaOverwrite(key, .{ .string = s_dup }) catch |e| {
+                    alloc.free(s_dup);
+                    return failOpErr("mlx_load_gguf", e, &.{});
+                };
+            },
+            .array => |arr_info| {
+                const count = std.math.cast(usize, arr_info.len) orelse return failErr("[load_gguf] metadata array too large");
+                if (arr_info.elem_type == .string) {
+                    var str_it = arr_info.stringIterator() catch return failErr("[load_gguf] Received unexpected type.");
+                    const items = alloc.alloc([:0]u8, count) catch return failErr("[load_gguf] out of memory");
+                    var built: usize = 0;
+                    while (true) {
+                        const next_s = str_it.next() catch {
+                            for (items[0..built]) |prev| alloc.free(prev);
+                            alloc.free(items);
+                            return failErr("[load_gguf] File is truncated or tensor extends past end of file.");
+                        };
+                        const s = next_s orelse break;
+                        items[built] = alloc.dupeSentinel(u8, s, 0) catch {
+                            for (items[0..built]) |prev| alloc.free(prev);
+                            alloc.free(items);
+                            return failErr("[load_gguf] out of memory");
+                        };
+                        built += 1;
+                    }
+                    box.putMetaOverwrite(key, .{ .vector_string = items }) catch |e| {
+                        for (items) |s| alloc.free(s);
+                        alloc.free(items);
+                        return failOpErr("mlx_load_gguf", e, &.{});
+                    };
+                } else {
+                    const dt = ggufMetaScalarTypeToMlx(arr_info.elem_type) orelse return failErr("[load_gguf] Received unexpected type.");
+                    const dim = std.math.cast(c_int, count) orelse return failErr("[load_gguf] metadata array too large");
+                    const sh = [_]c_int{dim};
+                    var owned_bytes: ?[]u8 = null;
+                    defer if (owned_bytes) |b| alloc.free(b);
+                    const data_slice: []const u8 = if (arr_info.elem_type == .float64) blk: {
+                        const narrowed = gguf_io.narrowF64ToF32Bytes(alloc, arr_info.raw_bytes, count) catch return failErr("[load_gguf] out of memory");
+                        owned_bytes = narrowed;
+                        break :blk narrowed;
+                    } else if (arr_info.elem_type == .bool_) blk: {
+                        const norm = alloc.alloc(u8, arr_info.raw_bytes.len) catch return failErr("[load_gguf] out of memory");
+                        for (arr_info.raw_bytes, norm) |b, *d| d.* = if (b != 0) 1 else 0;
+                        owned_bytes = norm;
+                        break :blk norm;
+                    } else arr_info.raw_bytes;
+                    const arr = mlx_array_new_data(if (data_slice.len > 0) @ptrCast(data_slice.ptr) else null, &sh, 1, dt);
+                    if (arr.ctx == null) return failErr("[load_gguf] failed to allocate metadata array");
+                    box.putMetaOverwrite(key, .{ .array = arr }) catch |e| {
+                        _ = mlx_array_free(arr);
+                        return failOpErr("mlx_load_gguf", e, &.{});
+                    };
+                }
+            },
+            else => |scalar| {
+                const arr: mlx_array = switch (scalar) {
+                    .bool_ => |v| blk: {
+                        const b: u8 = if (v) 1 else 0;
+                        break :blk mlx_array_new_data(&b, null, 0, .bool_);
+                    },
+                    .uint8 => |v| mlx_array_new_data(&v, null, 0, .uint8),
+                    .int8 => |v| mlx_array_new_data(&v, null, 0, .int8),
+                    .uint16 => |v| mlx_array_new_data(&v, null, 0, .uint16),
+                    .int16 => |v| mlx_array_new_data(&v, null, 0, .int16),
+                    .uint32 => |v| mlx_array_new_data(&v, null, 0, .uint32),
+                    .int32 => |v| mlx_array_new_data(&v, null, 0, .int32),
+                    .uint64 => |v| mlx_array_new_data(&v, null, 0, .uint64),
+                    .int64 => |v| mlx_array_new_data(&v, null, 0, .int64),
+                    .float32 => |v| mlx_array_new_data(&v, null, 0, .float32),
+                    .float64 => |v| blk: {
+                        const f32_v: f32 = @floatCast(v);
+                        break :blk mlx_array_new_data(&f32_v, null, 0, .float32);
+                    },
+                    .string, .array => unreachable,
+                };
+                if (arr.ctx == null) return failErr("[load_gguf] failed to allocate metadata scalar array");
+                box.putMetaOverwrite(key, .{ .array = arr }) catch |e| {
+                    _ = mlx_array_free(arr);
+                    return failOpErr("mlx_load_gguf", e, &.{});
+                };
+            },
+        }
+    }
+
+    // 2. Populate tensors (matching mlx/io/gguf.cpp & gguf_quants.cpp).
+    var tensor_it = parsed.tensors.valueIterator();
+    while (tensor_it.next()) |t_info| {
+        const t = t_info.*;
+        const ndim: usize = @intCast(t.n_dims);
+        const shape = gguf_io.reverseShape(t) catch return failErr("[load_gguf] gguf_init failed (InvalidTensorShape)");
+        const elem_u64 = t.elementCount() orelse return failErr("[load_gguf] tensor size overflow");
+        const elem_count = std.math.cast(usize, elem_u64) orelse return failErr("[load_gguf] tensor size overflow");
+        const t_data = parsed.tensorBytes(t.name) orelse return failErr("[load_gguf] File is truncated or tensor extends past end of file.");
+        const kind = gguf_io.classifyTensor(t.ggml_type);
+        switch (kind) {
+            .direct => {
+                const dt = ggmlDirectTypeToMlx(t.ggml_type);
+                const arr = mlx_array_new_data(if (t_data.len > 0) @ptrCast(t_data.ptr) else null, if (ndim > 0) &shape else null, @intCast(ndim), dt);
+                if (arr.ctx == null) return failErr("[load_gguf] failed to allocate tensor array");
+                defer _ = mlx_array_free(arr);
+                _ = box.insertArrayUnique(t.name, arr, true) catch |e| {
+                    if (e == error.DuplicateKey) return failErrFmt("[load_gguf] Duplicate parameter name {s}", .{t.name});
+                    return failOpErr("mlx_load_gguf", e, &.{});
+                };
+            },
+            .quant_q4_0, .quant_q4_1, .quant_q8_0 => {
+                const last_dim: usize = @intCast(shape[ndim - 1]);
+                if (last_dim % 32 != 0) {
+                    return failErrFmt("[load_gguf] tensor {s} has incompatible last dim shape: {d}", .{ t.name, last_dim });
+                }
+                const wpb: usize = if (kind == .quant_q8_0) 1 else 2;
+                var w_shape = shape;
+                w_shape[ndim - 1] = @intCast(last_dim / (wpb * 4));
+                var sb_shape = shape;
+                sb_shape[ndim - 1] = @intCast(last_dim / 32);
+
+                const n_blocks = elem_count / 32;
+                const w_bytes_len = std.math.mul(usize, n_blocks, 32 / wpb) catch return failErr("[load_gguf] tensor size overflow");
+                const w_buf = alloc.alloc(u8, w_bytes_len) catch return failErr("[load_gguf] out of memory");
+                defer alloc.free(w_buf);
+                const s_buf = alloc.alloc(u16, n_blocks) catch return failErr("[load_gguf] out of memory");
+                defer alloc.free(s_buf);
+                const b_buf = alloc.alloc(u16, n_blocks) catch return failErr("[load_gguf] out of memory");
+                defer alloc.free(b_buf);
+
+                switch (kind) {
+                    .quant_q4_0 => gguf_io.unpackQ4_0(t_data, w_buf, s_buf, b_buf),
+                    .quant_q4_1 => gguf_io.unpackQ4_1(t_data, w_buf, s_buf, b_buf),
+                    .quant_q8_0 => gguf_io.unpackQ8_0(t_data, w_buf, s_buf, b_buf),
+                    else => unreachable,
+                }
+
+                const w_arr = mlx_array_new_data(if (w_buf.len > 0) @ptrCast(w_buf.ptr) else null, &w_shape, @intCast(ndim), .uint32);
+                if (w_arr.ctx == null) return failErr("[load_gguf] failed to allocate quantized weights");
+                defer _ = mlx_array_free(w_arr);
+                const s_arr = mlx_array_new_data(if (s_buf.len > 0) @ptrCast(s_buf.ptr) else null, &sb_shape, @intCast(ndim), .float16);
+                if (s_arr.ctx == null) return failErr("[load_gguf] failed to allocate quantized scales");
+                defer _ = mlx_array_free(s_arr);
+                const b_arr = mlx_array_new_data(if (b_buf.len > 0) @ptrCast(b_buf.ptr) else null, &sb_shape, @intCast(ndim), .float16);
+                if (b_arr.ctx == null) return failErr("[load_gguf] failed to allocate quantized biases");
+                defer _ = mlx_array_free(b_arr);
+
+                const weight_suffix = ".weight";
+                if (t.name.len < weight_suffix.len) {
+                    return failErrFmt("[load_gguf] quantized tensor name '{s}' is shorter than '.weight'", .{t.name});
+                }
+                const prefix = t.name[0 .. t.name.len - weight_suffix.len];
+                const scales_name = std.fmt.allocPrint(alloc, "{s}.scales", .{prefix}) catch return failErr("[load_gguf] out of memory");
+                defer alloc.free(scales_name);
+                const biases_name = std.fmt.allocPrint(alloc, "{s}.biases", .{prefix}) catch return failErr("[load_gguf] out of memory");
+                defer alloc.free(biases_name);
+
+                _ = box.insertArrayUnique(t.name, w_arr, true) catch |e| {
+                    if (e == error.DuplicateKey) return failErrFmt("[load_gguf] Duplicate parameter name {s}", .{t.name});
+                    return failOpErr("mlx_load_gguf", e, &.{});
+                };
+                _ = box.insertArrayUnique(scales_name, s_arr, true) catch |e| {
+                    if (e == error.DuplicateKey) return failErrFmt("[load_gguf] Duplicate parameter name {s}", .{scales_name});
+                    return failOpErr("mlx_load_gguf", e, &.{});
+                };
+                _ = box.insertArrayUnique(biases_name, b_arr, true) catch |e| {
+                    if (e == error.DuplicateKey) return failErrFmt("[load_gguf] Duplicate parameter name {s}", .{biases_name});
+                    return failOpErr("mlx_load_gguf", e, &.{});
+                };
+            },
+            .to_f16 => {
+                const cols: usize = if (ndim == 0) 1 else @intCast(shape[ndim - 1]);
+                const rows: usize = if (cols == 0) 0 else elem_count / cols;
+                const f16_buf = alloc.alloc(u16, elem_count) catch return failErr("[load_gguf] out of memory");
+                defer alloc.free(f16_buf);
+                gguf_io.dequantToF16(alloc, t.ggml_type, t_data, rows, cols, f16_buf) catch {
+                    return failErr("[load_gguf] gguf_tensor_to_f16 failed");
+                };
+                const arr = mlx_array_new_data(if (f16_buf.len > 0) @ptrCast(f16_buf.ptr) else null, if (ndim > 0) &shape else null, @intCast(ndim), .float16);
+                if (arr.ctx == null) return failErr("[load_gguf] failed to allocate f16 tensor");
+                defer _ = mlx_array_free(arr);
+                _ = box.insertArrayUnique(t.name, arr, true) catch |e| {
+                    if (e == error.DuplicateKey) return failErrFmt("[load_gguf] Duplicate parameter name {s}", .{t.name});
+                    return failOpErr("mlx_load_gguf", e, &.{});
+                };
+            },
+        }
+    }
+
+    if (gguf.ctx != null) _ = mlx_io_gguf_free(gguf.*);
+    gguf.* = .{ .ctx = @ptrCast(box) };
+    box_ok = true;
+    return 0;
 }
 
 // ── Internal Tensor Utilities (Contiguous Copy, Cast, Broadcast, Axis) ───────
@@ -26537,14 +27064,23 @@ fn runMatmulComplex64(
     s: mlx_stream,
 ) c_int {
     const max_dims = ext.types.MAX_DIMS;
-    const a_in = complexOrDeviceBoxFromArr(a) orelse return failDeviceBox(op_name, a);
-    const b_in = complexOrDeviceBoxFromArr(b) orelse return failDeviceBox(op_name, b);
+    const allow_f64 = comptime host_f64_ops.contains(op_name);
+    const a_in = (if (allow_f64) logicalBoxFromArr(op_name, a) else complexOrDeviceBoxFromArr(a)) orelse return failDeviceBox(op_name, a);
+    const b_in = (if (allow_f64) logicalBoxFromArr(op_name, b) else complexOrDeviceBoxFromArr(b)) orelse return failDeviceBox(op_name, b);
     if (a_in.isEmpty() or b_in.isEmpty()) return failOp(op_name, "the array handle is empty", &.{ a, b });
+    if (allow_f64) {
+        const has_f64 = a_in.meta().dtype == .float64 or b_in.meta().dtype == .float64 or
+            (if (c_opt) |ca| mlx_array_dtype(ca) == .float64 else false);
+        if (has_f64 and !isCpuStream(s)) {
+            const short_op = if (comptime std.mem.eql(u8, op_name, "mlx_addmm")) "addmm" else "matmul";
+            return failErr("[" ++ short_op ++ "] float64 is not supported on the GPU");
+        }
+    }
     const a_nd: usize = a_in.meta().ndim;
     const b_nd: usize = b_in.meta().ndim;
     if (a_nd == 0 or b_nd == 0) return failOp(op_name, "Got 0 dimension input. Inputs must have at least one dimension.", &.{ a, b });
     if (c_opt) |ca| {
-        const cb = complexOrDeviceBoxFromArr(ca) orelse return failDeviceBox(op_name, ca);
+        const cb = (if (allow_f64) logicalBoxFromArr(op_name, ca) else complexOrDeviceBoxFromArr(ca)) orelse return failDeviceBox(op_name, ca);
         if (cb.isEmpty()) return failOp(op_name, "the array handle is empty", &.{ ca, a, b });
         // Exact Stock `ops.cpp:6173-6178`: `add(multiply(matmul(a, b, s), array(alpha), s), multiply(array(beta), c, s), s)`.
         var mm = mlx_array_new();
@@ -27074,6 +27610,9 @@ fn runMatmulHostF64(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) 
 }
 
 pub fn mlx_matmul(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) {
+        return runMatmulComplex64("mlx_matmul", res, a, b, null, 1.0, 0.0, s);
+    }
     if (mlx_array_dtype(a) == .float64 or mlx_array_dtype(b) == .float64) {
         return runMatmulHostF64(res, a, b, s);
     }
@@ -27275,6 +27814,9 @@ fn runAddmmHostF64(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, al
 }
 
 pub fn mlx_addmm(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, alpha: f32, beta: f32, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(c) == .complex64 or mlx_array_dtype(a) == .complex64 or mlx_array_dtype(b) == .complex64) {
+        return runMatmulComplex64("mlx_addmm", res, a, b, c, alpha, beta, s);
+    }
     if (mlx_array_dtype(c) == .float64 or mlx_array_dtype(a) == .float64 or mlx_array_dtype(b) == .float64) {
         return runAddmmHostF64(res, c, a, b, alpha, beta, s);
     }

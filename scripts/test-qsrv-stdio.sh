@@ -143,7 +143,200 @@ if [ -z "$shared_recipe_line" ] || [ "$shared_recipe_line" -le 1 ]; then
 fi
 echo "PASS test 3: shared redirected stdout kept first command (line 1) followed by recipe show (line $shared_recipe_line)"
 
-# Test 4 (#1656): an engine that declares its options. `recipe help` lists them,
+# Test 4 (#1618): a qsrv process holding an in-flight request receives SIGINT twice;
+# the first SIGINT starts graceful drain (process stays alive while the held request
+# has not finished) and the second SIGINT forces immediate exit with code 130.
+sig_cc="${CC:-cc}"
+if command -v "$sig_cc" >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  sig_dir="$tmp/sig1618"
+  mkdir -p "$sig_dir/model"
+  cat > "$sig_dir/model/tokenizer.json" <<'EOF'
+{
+  "version": "1.0",
+  "added_tokens": [],
+  "normalizer": null,
+  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+  "post_processor": null,
+  "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+  "model": {
+    "type": "BPE",
+    "vocab": {"a": 0, "b": 1, "c": 2},
+    "merges": []
+  }
+}
+EOF
+  cat > "$sig_dir/hold_engine.c" <<EOF
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include "quickengine.h"
+
+static uint8_t g_dummy = 1;
+static bool hold_probe(QsStr md, QsStr cfg, QsVerdict* out) {
+  (void)md; (void)cfg;
+  memset(out, 0, sizeof(*out));
+  return true;
+}
+static QsVerdict hold_load_bytes(const QsOpen* o, uint64_t* bytes) {
+  (void)o;
+  *bytes = 64;
+  QsVerdict v; memset(&v, 0, sizeof(v)); return v;
+}
+static void* hold_open(const QsOpen* o, QsInfo* info, QsVerdict* out) {
+  (void)o;
+  memset(info, 0, sizeof(*info));
+  info->size = sizeof(QsInfo);
+  info->vocab_size = 16;
+  info->threading = QS_THREADING_OWN_THREAD;
+  info->context_window = 64;
+  info->max_concurrent = 4;
+  memcpy(info->name, "hold-sig", 9);
+  memcpy(info->version, "0.1", 4);
+  memset(out, 0, sizeof(*out));
+  return &g_dummy;
+}
+static void hold_close(void* e) { (void)e; }
+static QsVerdict hold_submit(void* e, uint64_t id, const QsRequest* r, QsSink sink) {
+  (void)e; (void)id; (void)r; (void)sink;
+  /* Intentionally never deliver .finished so graceful drain stays blocked until 2nd SIGINT. */
+  FILE* f = fopen("$sig_dir/submitted", "wb");
+  if (f) { fputc('1', f); fclose(f); }
+  QsVerdict v; memset(&v, 0, sizeof(v)); return v;
+}
+static void hold_cancel(void* e, uint64_t id) { (void)e; (void)id; }
+static void hold_status(void* e, QsStatus* out) { (void)e; memset(out, 0, sizeof(*out)); out->size = sizeof(*out); }
+static void hold_memory(void* e, QsMemory* out) { (void)e; memset(out, 0, sizeof(*out)); out->size = sizeof(*out); }
+
+int qs_engine_plugin_init_v2(QsEngine* out, uint32_t cap, uint32_t* written) {
+  if (!out || !written || cap < sizeof(QsEngine)) return -1;
+  memset(out, 0, sizeof(*out));
+  out->size = sizeof(QsEngine);
+  out->version = QS_ENGINE_ABI_VERSION;
+  out->probe = hold_probe;
+  out->load_bytes = hold_load_bytes;
+  out->open = hold_open;
+  out->close = hold_close;
+  out->submit = hold_submit;
+  out->cancel = hold_cancel;
+  out->status = hold_status;
+  out->memory = hold_memory;
+  *written = sizeof(QsEngine);
+  return 0;
+}
+EOF
+  if [ "$(uname -s)" = "Darwin" ]; then
+    sig_lib="$sig_dir/libhold_engine.dylib"
+    "$sig_cc" -shared -fPIC -I "$root/packages/quickengine/include" -o "$sig_lib" "$sig_dir/hold_engine.c"
+  else
+    sig_lib="$sig_dir/libhold_engine.so"
+    "$sig_cc" -shared -fPIC -I "$root/packages/quickengine/include" -o "$sig_lib" "$sig_dir/hold_engine.c"
+  fi
+
+  sig_err="$sig_dir/qsrv.err"
+  (
+    cd "$tmp/empty"
+    exec env -u QPK_DEVICE -u QSRV_RECIPE \
+      QUICKDEVICE_FILE="$tmp/device.yaml" \
+      QUICKSILVER_ENDPOINT=metal \
+      "$qsrv_bin" --engine "$sig_lib" --model "$sig_dir/model" --host 127.0.0.1 --port 0
+  ) >"$sig_dir/qsrv.out" 2>"$sig_err" &
+  qsrv_pid=$!
+
+  sig_port=""
+  for _ in $(seq 1 100); do
+    if ! kill -0 "$qsrv_pid" 2>/dev/null; then
+      echo "FAIL test 4: qsrv exited before listening:" >&2
+      cat "$sig_err" >&2
+      exit 1
+    fi
+    sig_port="$(sed -n 's/.*listening=127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' "$sig_err" | head -n 1)"
+    if [ -n "$sig_port" ]; then break; fi
+    sleep 0.05
+  done
+  if [ -z "$sig_port" ]; then
+    kill -KILL "$qsrv_pid" 2>/dev/null || true
+    echo "FAIL test 4: qsrv did not print listening port:" >&2
+    cat "$sig_err" >&2
+    exit 1
+  fi
+
+  python3 - "$sig_port" <<'PY' &
+import socket, sys, time
+port = int(sys.argv[1])
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+body = b'{"model":"hold-sig","prompt":"a","max_tokens":4}'
+req = (
+    b"POST /v1/completions HTTP/1.1\r\n"
+    + f"Host: 127.0.0.1:{port}\r\n".encode()
+    + b"Content-Type: application/json\r\n"
+    + f"Content-Length: {len(body)}\r\n\r\n".encode()
+    + body
+)
+s.sendall(req)
+try:
+    s.recv(4096)
+except Exception:
+    pass
+time.sleep(10)
+PY
+  client_pid=$!
+
+  for _ in $(seq 1 100); do
+    if [ -f "$sig_dir/submitted" ]; then break; fi
+    sleep 0.05
+  done
+  if [ ! -f "$sig_dir/submitted" ]; then
+    kill -KILL "$qsrv_pid" "$client_pid" 2>/dev/null || true
+    echo "FAIL test 4: held request was never submitted to fake engine:" >&2
+    cat "$sig_err" >&2
+    exit 1
+  fi
+
+  # 1st SIGINT: triggers graceful drain; process must remain alive waiting on the held request.
+  kill -INT "$qsrv_pid"
+  sleep 0.25
+  if ! kill -0 "$qsrv_pid" 2>/dev/null; then
+    kill -KILL "$client_pid" 2>/dev/null || true
+    echo "FAIL test 4: first SIGINT terminated qsrv instead of entering graceful drain" >&2
+    exit 1
+  fi
+
+  # 2nd SIGINT: must force immediate termination with POSIX exit status 130 (128 + SIGINT).
+  kill -INT "$qsrv_pid"
+  sig_rc=0
+  exited=0
+  for _ in $(seq 1 60); do
+    if ! kill -0 "$qsrv_pid" 2>/dev/null; then
+      exited=1
+      break
+    fi
+    sleep 0.05
+  done
+  kill -KILL "$client_pid" 2>/dev/null || true
+  wait "$client_pid" 2>/dev/null || true
+  if [ "$exited" -ne 1 ]; then
+    kill -KILL "$qsrv_pid" 2>/dev/null || true
+    wait "$qsrv_pid" 2>/dev/null || true
+    echo "FAIL test 4: second SIGINT did not terminate qsrv promptly" >&2
+    exit 1
+  fi
+  set +e
+  wait "$qsrv_pid"
+  sig_rc=$?
+  set -e
+  if [ "$sig_rc" -ne 130 ]; then
+    echo "FAIL test 4: expected exit status 130 on second SIGINT, got $sig_rc" >&2
+    exit 1
+  fi
+  echo "PASS test 4: first SIGINT enters drain and second SIGINT exits promptly with status 130"
+else
+  echo "FAIL test 4: cc and python3 are required for second-SIGINT test" >&2
+  exit 1
+fi
+
+# Test 5 (#1656): an engine that declares its options. `recipe help` lists them,
 # and a wrong option stops qsrv before it opens the tokenizer.
 cat > "$tmp/engine.c" <<'EOF'
 #include <stddef.h>
@@ -157,7 +350,7 @@ size_t qs_engine_options_schema_v1(uint8_t *out, size_t cap) {
   return sizeof(list) - 1;
 }
 EOF
-cc -shared -fPIC "$tmp/engine.c" -o "$tmp/libengine.so"
+"$sig_cc" -shared -fPIC "$tmp/engine.c" -o "$tmp/libengine.so"
 
 run_with_engine() {
   (
@@ -171,7 +364,7 @@ run_with_engine() {
 
 expect_line() {
   if ! grep -Fq -- "$1" "$tmp/engine.log"; then
-    echo "FAIL test 4: expected '$1' in:" >&2
+    echo "FAIL test 5: expected '$1' in:" >&2
     cat "$tmp/engine.log" >&2
     exit 1
   fi
@@ -185,19 +378,19 @@ run_with_engine recipe help --engine "$tmp/missing.so"
 expect_line "missing or cannot be loaded"
 
 if run_with_engine --engine "$tmp/libengine.so" --model "$tmp/empty" --engine-options '{"prefil_chunk":1}'; then
-  echo "FAIL test 4: qsrv accepted an unknown engine option" >&2
+  echo "FAIL test 5: qsrv accepted an unknown engine option" >&2
   exit 1
 fi
 expect_line 'unknown engine option "prefil_chunk"; the engine accepts: prefill_chunk (set in --engine-options)'
 if grep -Fq "tokenizer" "$tmp/engine.log"; then
-  echo "FAIL test 4: qsrv opened the tokenizer before it refused the option:" >&2
+  echo "FAIL test 5: qsrv opened the tokenizer before it refused the option:" >&2
   cat "$tmp/engine.log" >&2
   exit 1
 fi
 
 if run_with_engine --engine "$tmp/libengine.so" --model "$tmp/empty" --engine-options '{"prefill_chunk":1}'; then
-  echo "FAIL test 4: qsrv started without a tokenizer" >&2
+  echo "FAIL test 5: qsrv started without a tokenizer" >&2
   exit 1
 fi
 expect_line "tokenizer"
-echo "PASS test 4: recipe help lists the engine's options and a wrong option is refused before the tokenizer"
+echo "PASS test 5: recipe help lists the engine's options and a wrong option is refused before the tokenizer"

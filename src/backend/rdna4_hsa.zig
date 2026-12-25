@@ -469,12 +469,19 @@ const KernargSlab = struct {
 };
 
 const Stream = struct {
+    const COPY_STAGE_MIN_BYTES: usize = 64 * 1024;
+    const COPY_STAGE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
     refs: Ref = .init(1),
     d: *Device,
     queue: *hsa.Queue,
     submit_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     free_slabs: std.ArrayList(KernargSlab) = .empty,
     free_signals: std.ArrayList(hsa.Signal) = .empty,
+    copy_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    copy_stage_ptr: ?*anyopaque = null,
+    copy_stage_cap: usize = 0,
+    copy_sig: ?hsa.Signal = null,
 
     fn acquireKernargSlabLocked(s: *Stream, min_bytes: usize) Error!KernargSlab {
         // Best-fit reuse of an idle kernarg slab on this stream (0 ROCr allocs in steady state).
@@ -530,7 +537,66 @@ const Stream = struct {
         }
     }
 
+    fn acquireCopyStageLocked(s: *Stream, min_bytes: usize) Error!*anyopaque {
+        const need = @min(std.mem.alignForward(usize, @max(min_bytes, COPY_STAGE_MIN_BYTES), 4096), COPY_STAGE_MAX_BYTES);
+        if (s.copy_stage_ptr) |ptr| {
+            if (s.copy_stage_cap >= need) return ptr;
+        }
+        const hpool = s.d.host_fine_pool orelse {
+            return hsa.fail(Error.UnsupportedOperation, "discrete VRAM copy requires a host fine-grained staging pool", .{});
+        };
+        var stage_opt: ?*anyopaque = null;
+        if (s.d.rt.hsa_amd_memory_pool_allocate(hpool, need, 0, &stage_opt) != .success or stage_opt == null) {
+            return hsa.fail(Error.BufferAllocFailed, "DMA staging alloc failed (bytes={d})", .{need});
+        }
+        const new_stage = stage_opt.?;
+        const gpu_agents = [_]hsa.Agent{s.d.gpu};
+        if (s.d.rt.hsa_amd_agents_allow_access(1, &gpu_agents, null, new_stage) != .success) {
+            _ = s.d.rt.hsa_amd_memory_pool_free(new_stage);
+            return hsa.fail(Error.BufferAllocFailed, "hsa_amd_agents_allow_access failed for DMA stage", .{});
+        }
+        if (s.copy_stage_ptr) |old| {
+            _ = s.d.rt.hsa_amd_memory_pool_free(old);
+        }
+        s.copy_stage_ptr = new_stage;
+        s.copy_stage_cap = need;
+        return new_stage;
+    }
+
+    fn acquireCopySignalLocked(s: *Stream) Error!hsa.Signal {
+        if (s.copy_sig) |sig| {
+            s.d.rt.hsa_signal_store_screlease(sig, 1);
+            return sig;
+        }
+        var sig: hsa.Signal = .{};
+        if (s.d.rt.hsa_signal_create(1, 0, null, &sig) != .success) {
+            return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_signal_create failed for async copy", .{});
+        }
+        s.copy_sig = sig;
+        return sig;
+    }
+
+    fn asyncCopyLocked(s: *Stream, dst: *anyopaque, dst_agent: hsa.Agent, src: *const anyopaque, src_agent: hsa.Agent, len: usize) Error!void {
+        const sig = try s.acquireCopySignalLocked();
+        if (s.d.rt.hsa_amd_memory_async_copy(dst, dst_agent, src, src_agent, len, 0, null, sig) != .success) {
+            return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_amd_memory_async_copy failed", .{});
+        }
+        if (!waitSignalWithDeadline(s.d, sig, .blocked)) {
+            // Abandon BOTH stage and signal on timeout because DMA may still reference them.
+            s.copy_stage_ptr = null;
+            s.copy_stage_cap = 0;
+            s.copy_sig = null;
+            return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_amd_memory_async_copy timed out", .{});
+        }
+    }
+
     fn destroy(s: *Stream) void {
+        if (s.copy_stage_ptr) |stage| {
+            _ = s.d.rt.hsa_amd_memory_pool_free(stage);
+        }
+        if (s.copy_sig) |sig| {
+            _ = s.d.rt.hsa_signal_destroy(sig);
+        }
         for (s.free_slabs.items) |slab| {
             _ = s.d.rt.hsa_memory_free(slab.ptr);
         }
@@ -727,26 +793,6 @@ fn waitSignalWithDeadline(d: *Device, sig: hsa.Signal, wait_state: hsa.WaitState
     }
 }
 
-fn asyncCopySync(d: *Device, dst: *anyopaque, dst_agent: hsa.Agent, src: *const anyopaque, src_agent: hsa.Agent, len: usize) Error!void {
-    var sig: hsa.Signal = .{};
-    if (d.rt.hsa_signal_create(1, 0, null, &sig) != .success) {
-        return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_signal_create failed for async copy", .{});
-    }
-    var destroy_sig = true;
-    defer if (destroy_sig) {
-        _ = d.rt.hsa_signal_destroy(sig);
-    };
-
-    if (d.rt.hsa_amd_memory_async_copy(dst, dst_agent, src, src_agent, len, 0, null, sig) != .success) {
-        return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_amd_memory_async_copy failed", .{});
-    }
-    if (!waitSignalWithDeadline(d, sig, .blocked)) {
-        // Leave signal alive on real timeout because DMA may still reference it.
-        destroy_sig = false;
-        return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_amd_memory_async_copy timed out", .{});
-    }
-}
-
 fn copyH2D(p: H, dst_raw: H, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usize, src: []const u8) Error!void {
     if (dst_off > dst_len or src.len > dst_len - dst_off) return Error.InvalidShape;
     const s = as(Stream, p);
@@ -759,29 +805,18 @@ fn copyH2D(p: H, dst_raw: H, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usiz
         return;
     }
 
-    // Discrete device-local VRAM copy via HSA DMA engine (requires host fine-grained staging pool).
-    const hpool = s.d.host_fine_pool orelse {
-        return hsa.fail(Error.UnsupportedOperation, "H2D to non-host-visible VRAM requires a host fine-grained staging pool", .{});
-    };
-    const stage_len = std.mem.alignForward(usize, @max(src.len, 64), 64);
-    var stage_opt: ?*anyopaque = null;
-    if (s.d.rt.hsa_amd_memory_pool_allocate(hpool, stage_len, 0, &stage_opt) != .success or stage_opt == null) {
-        return hsa.fail(Error.BufferAllocFailed, "H2D staging alloc failed", .{});
+    // Discrete device-local VRAM copy via per-stream reusable host fine-grained DMA staging buffer.
+    _ = std.c.pthread_mutex_lock(&s.copy_mu);
+    defer _ = std.c.pthread_mutex_unlock(&s.copy_mu);
+    var off: usize = 0;
+    while (off < src.len) {
+        const chunk_len = @min(src.len - off, Stream.COPY_STAGE_MAX_BYTES);
+        const stage = try s.acquireCopyStageLocked(chunk_len);
+        const stage_bytes: [*]u8 = @ptrCast(stage);
+        @memcpy(stage_bytes[0..chunk_len], src[off .. off + chunk_len]);
+        try s.asyncCopyLocked(@ptrFromInt(dst_addr + off), s.d.gpu, stage, s.d.cpu, chunk_len);
+        off += chunk_len;
     }
-    const stage = stage_opt.?;
-    var free_stage = true;
-    defer if (free_stage) {
-        _ = s.d.rt.hsa_amd_memory_pool_free(stage);
-    };
-    const gpu_agents = [_]hsa.Agent{s.d.gpu};
-    _ = s.d.rt.hsa_amd_agents_allow_access(1, &gpu_agents, null, stage);
-    const stage_bytes: [*]u8 = @ptrCast(stage);
-    @memcpy(stage_bytes[0..src.len], src);
-    asyncCopySync(s.d, @ptrFromInt(dst_addr), s.d.gpu, stage, s.d.cpu, src.len) catch |err| {
-        // Keep stage alive on timeout in case DMA engine is still reading from it.
-        free_stage = false;
-        return err;
-    };
 }
 
 fn copyD2H(p: H, dst: []u8, src_raw: H, src_host_ptr: ?[*]const u8, src_len: usize, src_off: usize) Error!void {
@@ -797,27 +832,17 @@ fn copyD2H(p: H, dst: []u8, src_raw: H, src_host_ptr: ?[*]const u8, src_len: usi
         return;
     }
 
-    const hpool = s.d.host_fine_pool orelse {
-        return hsa.fail(Error.UnsupportedOperation, "D2H from non-host-visible VRAM requires a host fine-grained staging pool", .{});
-    };
-    const stage_len = std.mem.alignForward(usize, @max(dst.len, 64), 64);
-    var stage_opt: ?*anyopaque = null;
-    if (s.d.rt.hsa_amd_memory_pool_allocate(hpool, stage_len, 0, &stage_opt) != .success or stage_opt == null) {
-        return hsa.fail(Error.BufferAllocFailed, "D2H staging alloc failed", .{});
+    _ = std.c.pthread_mutex_lock(&s.copy_mu);
+    defer _ = std.c.pthread_mutex_unlock(&s.copy_mu);
+    var off: usize = 0;
+    while (off < dst.len) {
+        const chunk_len = @min(dst.len - off, Stream.COPY_STAGE_MAX_BYTES);
+        const stage = try s.acquireCopyStageLocked(chunk_len);
+        try s.asyncCopyLocked(stage, s.d.cpu, @ptrFromInt(src_addr + off), s.d.gpu, chunk_len);
+        const stage_bytes: [*]u8 = @ptrCast(stage);
+        @memcpy(dst[off .. off + chunk_len], stage_bytes[0..chunk_len]);
+        off += chunk_len;
     }
-    const stage = stage_opt.?;
-    var free_stage = true;
-    defer if (free_stage) {
-        _ = s.d.rt.hsa_amd_memory_pool_free(stage);
-    };
-    const gpu_agents = [_]hsa.Agent{s.d.gpu};
-    _ = s.d.rt.hsa_amd_agents_allow_access(1, &gpu_agents, null, stage);
-    asyncCopySync(s.d, stage, s.d.cpu, @ptrFromInt(src_addr), s.d.gpu, dst.len) catch |err| {
-        free_stage = false;
-        return err;
-    };
-    const stage_bytes: [*]const u8 = @ptrCast(stage);
-    @memcpy(dst, stage_bytes[0..dst.len]);
 }
 
 // ============================================================================
@@ -1788,6 +1813,7 @@ const MockHsaState = struct {
     shutdown_calls: u32 = 0,
     pool_allocs: u32 = 0,
     pool_frees: u32 = 0,
+    allow_access_calls: u32 = 0,
     locks: u32 = 0,
     unlocks: u32 = 0,
     async_copies: u32 = 0,
@@ -2000,6 +2026,7 @@ const MockHsaState = struct {
         return .success;
     }
     fn mAllowAccess(_: u32, _: [*]const hsa.Agent, _: ?[*]const u32, _: *anyopaque) callconv(.c) hsa.Status {
+        current.allow_access_calls += 1;
         return .success;
     }
     fn mAsyncCopy(dst: *anyopaque, _: hsa.Agent, src: *const anyopaque, _: hsa.Agent, size: usize, _: u32, _: ?[*]const hsa.Signal, _: hsa.Signal) callconv(.c) hsa.Status {
@@ -2769,6 +2796,104 @@ test "rdna4_hsa: two async in-flight CBs use distinct slabs and signals without 
     // Exactly 1 of the 2 slabs and 1 of the 2 signals were returned and freed; the timed-out pair stayed leaked safely.
     try std.testing.expectEqual(@as(u32, 2), mock.ka_allocs);
     try std.testing.expectEqual(@as(u32, 1), mock.ka_frees);
+    try std.testing.expectEqual(@as(u32, 2), mock.sig_creates);
+    try std.testing.expectEqual(@as(u32, 1), mock.sig_destroys);
+}
+
+test "rdna4_hsa: discrete VRAM copy reuses stream DMA stage + signal across steady-state H2D/D2H and grows cleanly" {
+    var mock: MockHsaState = .{ .gpu_isa = "gfx1201", .coarse_all_access = false };
+    mock.reset();
+
+    {
+        var info: hal.DeviceInfo = undefined;
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        defer deviceRelease(dev);
+        const stream = try streamCreate(dev);
+        defer streamRelease(stream);
+
+        const buf_sz: usize = 128 * 1024;
+        const buf = try bufferAlloc(dev, buf_sz, .device_local);
+        defer bufferRelease(buf.raw);
+        try std.testing.expect(buf.host_ptr == null);
+        // 1 pool alloc for device buffer so far, 0 staging allocs.
+        try std.testing.expectEqual(@as(u32, 1), mock.pool_allocs);
+
+        var src_small: [1024]u8 = undefined;
+        var dst_small: [1024]u8 = @splat(0);
+        for (&src_small, 0..) |*v, i| v.* = @truncate(i * 13 + 7);
+
+        // 5 H2D + 5 D2H copies <= 64 KiB: 1 staging alloc + 1 allow_access + 1 signal create, 0 frees!
+        for (0..5) |_| {
+            try copyH2D(stream, buf.raw, buf.host_ptr, buf_sz, 0, &src_small);
+            try copyD2H(stream, &dst_small, buf.raw, buf.host_ptr, buf_sz, 0);
+            try std.testing.expectEqualSlices(u8, &src_small, &dst_small);
+        }
+        try std.testing.expectEqual(@as(u32, 10), mock.async_copies);
+        try std.testing.expectEqual(@as(u32, 2), mock.pool_allocs); // 1 dev buf + 1 reusable 64 KiB stage
+        try std.testing.expectEqual(@as(u32, 0), mock.pool_frees);
+        try std.testing.expectEqual(@as(u32, 1), mock.allow_access_calls);
+        try std.testing.expectEqual(@as(u32, 1), mock.sig_creates);
+        try std.testing.expectEqual(@as(u32, 0), mock.sig_destroys);
+        try std.testing.expectEqual(@as(u32, 9), mock.sig_resets);
+
+        // Growing to 128 KiB replaces the 64 KiB stage cleanly (1 more alloc + 1 free of old stage).
+        const src_big = try std.testing.allocator.alloc(u8, buf_sz);
+        defer std.testing.allocator.free(src_big);
+        const dst_big = try std.testing.allocator.alloc(u8, buf_sz);
+        defer std.testing.allocator.free(dst_big);
+        for (src_big, 0..) |*v, i| v.* = @truncate(i * 31 + 3);
+        try copyH2D(stream, buf.raw, buf.host_ptr, buf_sz, 0, src_big);
+        try copyD2H(stream, dst_big, buf.raw, buf.host_ptr, buf_sz, 0);
+        try std.testing.expectEqualSlices(u8, src_big, dst_big);
+        try std.testing.expectEqual(@as(u32, 3), mock.pool_allocs);
+        try std.testing.expectEqual(@as(u32, 1), mock.pool_frees);
+        try std.testing.expectEqual(@as(u32, 2), mock.allow_access_calls);
+        try std.testing.expectEqual(@as(u32, 1), mock.sig_creates);
+    }
+
+    // Teardown frees device buffer + final 128 KiB stage and destroys the reusable copy signal.
+    try std.testing.expectEqual(mock.pool_allocs, mock.pool_frees);
+    try std.testing.expectEqual(mock.sig_creates, mock.sig_destroys);
+}
+
+test "rdna4_hsa: discrete VRAM copy timeout abandons stage + signal without reuse or free" {
+    var mock: MockHsaState = .{ .gpu_isa = "gfx1201", .coarse_all_access = false };
+    mock.reset();
+
+    {
+        var info: hal.DeviceInfo = undefined;
+        const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+        defer deviceRelease(dev);
+        const stream = try streamCreate(dev);
+        defer streamRelease(stream);
+
+        const buf = try bufferAlloc(dev, 4096, .device_local);
+        defer bufferRelease(buf.raw);
+
+        var data: [64]u8 = @splat(0x5A);
+        const d_ptr = as(Device, dev);
+        const orig_to = d_ptr.dispatch_timeout_ns;
+        d_ptr.dispatch_timeout_ns = 1;
+        mock.wait_return_val = 1;
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, copyH2D(stream, buf.raw, buf.host_ptr, 4096, 0, &data));
+
+        // Timed-out stage + signal must be abandoned (not freed, not reused on next copy).
+        const s_ptr = as(Stream, stream);
+        try std.testing.expect(s_ptr.copy_stage_ptr == null);
+        try std.testing.expect(s_ptr.copy_sig == null);
+
+        // Next healthy copy allocates a fresh stage + fresh signal cleanly.
+        d_ptr.dispatch_timeout_ns = orig_to;
+        mock.wait_return_val = 0;
+        var out: [64]u8 = @splat(0);
+        try copyH2D(stream, buf.raw, buf.host_ptr, 4096, 0, &data);
+        try copyD2H(stream, &out, buf.raw, buf.host_ptr, 4096, 0);
+        try std.testing.expectEqualSlices(u8, &data, &out);
+    }
+
+    // 1 dev buf + 2 stages allocated (1 timed-out stayed leaked safely, 1 healthy freed + dev buf freed).
+    try std.testing.expectEqual(@as(u32, 3), mock.pool_allocs);
+    try std.testing.expectEqual(@as(u32, 2), mock.pool_frees);
     try std.testing.expectEqual(@as(u32, 2), mock.sig_creates);
     try std.testing.expectEqual(@as(u32, 1), mock.sig_destroys);
 }

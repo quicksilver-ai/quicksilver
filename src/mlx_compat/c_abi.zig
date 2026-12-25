@@ -502,6 +502,30 @@ fn implEmptyExact(
     return 0;
 }
 
+fn implGgufMetadataKeys(keys_ctx: ?*?*anyopaque, gguf_ctx: ?*anyopaque) AbiError!c_int {
+    const out_slot = keys_ctx orelse {
+        Err.set("qs_mlx_io_gguf_get_metadata_keys: null keys_ctx");
+        return error.InvalidArg;
+    };
+    const gguf_ptr = gguf_ctx orelse {
+        Err.set("qs_mlx_io_gguf_get_metadata_keys: null gguf");
+        return error.InvalidArg;
+    };
+    var keys_vec: mlx.mlx_vector_string = .{ .ctx = out_slot.* };
+    const rc = mlx.ggufMetadataKeys(&keys_vec, .{ .ctx = gguf_ptr });
+    out_slot.* = keys_vec.ctx;
+    if (rc != 0) {
+        var msg_buf: [512]u8 = undefined;
+        if (mlx.takeError(&msg_buf)) |msg| {
+            if (msg.len > 0) Err.set(msg) else Err.set("qs_mlx_io_gguf_get_metadata_keys: failed");
+        } else {
+            Err.set("qs_mlx_io_gguf_get_metadata_keys: failed");
+        }
+        return error.Failed;
+    }
+    return 0;
+}
+
 fn implQuantizedMatmulGlobalScale(
     res_ctx: ?*?*anyopaque,
     x_ctx: ?*anyopaque,
@@ -754,6 +778,13 @@ pub export fn qs_mlx_empty_exact(
     return Err.callStatus("qs_mlx_empty_exact", mapStatus, implEmptyExact, .{ out_array_ctx, shape, shape_num, dtype });
 }
 
+pub export fn qs_mlx_io_gguf_get_metadata_keys(
+    keys_ctx: ?*?*anyopaque,
+    gguf_ctx: ?*anyopaque,
+) callconv(.c) c_int {
+    return Err.callStatus("qs_mlx_io_gguf_get_metadata_keys", mapStatus, implGgufMetadataKeys, .{ keys_ctx, gguf_ctx });
+}
+
 pub export fn qs_mlx_quantized_matmul_global_scale(
     res_ctx: ?*?*anyopaque,
     x_ctx: ?*anyopaque,
@@ -820,6 +851,7 @@ pub const exported_symbols = [_][]const u8{
     "qs_mlx_quantized_matmul_global_scale",
     "qs_mlx_array_writable_data",
     "qs_mlx_empty_exact",
+    "qs_mlx_io_gguf_get_metadata_keys",
 };
 
 /// Exhaustive list of `qs_*` prototypes declared in `include/quicksilver_ext.h`
@@ -846,6 +878,7 @@ pub const ext_header_symbols = [_][]const u8{
     "qs_mlx_quantized_matmul_global_scale",
     "qs_mlx_array_writable_data",
     "qs_mlx_empty_exact",
+    "qs_mlx_io_gguf_get_metadata_keys",
     "qs_ext_arena_create",
     "qs_ext_arena_destroy",
     "qs_ext_arena_reset",

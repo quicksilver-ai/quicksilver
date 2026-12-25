@@ -4,7 +4,8 @@ name: Quicksilver CI
   push:
     branches: [main, 'ci-batch/**']
   pull_request:
-    branches: [main]
+    # batch/**: a pull request into an open merge batch gets the same Linux checks. Pull requests never start Mac jobs (ci-path-router.py).
+    branches: [main, 'batch/**']
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
     types: [checks_requested]
@@ -932,7 +933,7 @@ jobs:
     name: Quickpack project suites (Linux)
     needs: [ci-plan]
     if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_quickpack == 'true' }}
-    timeout-minutes: 30
+    timeout-minutes: 60  # 20 min, and the release dry run added more than 10 (#1649)
     runs-on: ubuntu-24.04-arm
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-quickpack-projects-linux.tsv

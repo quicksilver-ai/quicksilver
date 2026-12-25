@@ -417,8 +417,8 @@ pub fn prepareChatWithClock(
 
     const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
-    // Single-owner D10 normalization + Jinja2 template render.
-    const rendered_prompt = chat_template.renderAlloc(arena, body, created, chat_req.has_tools) catch |err| {
+    // Single-owner D10 normalization + Origin-preserving Jinja2 template render (#1617).
+    const rendered_chat = chat_template.renderSpansAlloc(arena, body, created, chat_req.has_tools) catch |err| {
         const detail = (chat_template.lastErrorAlloc(arena) catch null);
         return .{ .err = switch (err) {
             error.OutOfMemory => .{
@@ -456,9 +456,10 @@ pub fn prepareChatWithClock(
     };
     const t_after_template = clock.nowNs(io);
 
-    // Encode rendered chat prompt with explicit D5/D6 policy:
-    // add_special_tokens=false (prevent double-BOS), encode_special_tokens=false (match control tokens).
-    const prompt_tokens = tok.encodeAlloc(arena, rendered_prompt, tokenizer.CHAT_ENCODE_OPTS) catch |err| {
+    // Encode rendered chat prompt with explicit D5/D6 policy + Origin enforcement (#1617):
+    // add_special_tokens=false (prevent double-BOS), encode_special_tokens=false (recognize
+    // control tokens ONLY in `.template`-origin spans; untrusted input encodes as plain text).
+    const prompt_tokens = tok.encodeChatAlloc(arena, &rendered_chat, tokenizer.CHAT_ENCODE_OPTS) catch |err| {
         return .{ .err = switch (err) {
             error.OutOfMemory => .{
                 .status = .internal_server_error,
@@ -588,6 +589,12 @@ pub fn handleChatCompletions(
     const chat_id = std.fmt.bufPrint(&id_buf, "chatcmpl-{d}", .{gen.req_id}) catch "chatcmpl-0";
 
     if (chat_req.stream) {
+        var stream_completed = false;
+        defer if (!stream_completed) {
+            // Never keep a connection alive after an unterminated chunked SSE response.
+            req.head.keep_alive = false;
+        };
+
         var stream_buf: [4096]u8 = undefined;
         var bw = req.respondStreaming(&stream_buf, .{
             .respond_options = .{
@@ -633,6 +640,7 @@ pub fn handleChatCompletions(
             gen.finish = .disconnected;
             return;
         };
+        stream_completed = true;
         return;
     }
 
@@ -640,6 +648,10 @@ pub fn handleChatCompletions(
         .ok => |c| c,
         .err => |e| {
             openai.respondError(req, arena, e);
+            return;
+        },
+        .disconnected => {
+            req.head.keep_alive = false;
             return;
         },
     };

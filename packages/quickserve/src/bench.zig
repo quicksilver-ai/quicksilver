@@ -466,6 +466,10 @@ fn runSinglePrompt(
             if (diag_out) |d| d.set("prompt '{s}' generation failed: {s}", .{ item.prompt_id, e.message });
             return error.GenerationFailed;
         },
+        .disconnected => {
+            if (diag_out) |d| d.set("prompt '{s}' generation disconnected", .{item.prompt_id});
+            return error.GenerationFailed;
+        },
     };
 
     const t_end_ns = opts.clock.nowNs(io);

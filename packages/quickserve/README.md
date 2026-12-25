@@ -164,7 +164,9 @@ When a request fails, the body contains an `error` object with a message:
 | 501 | The weight pack has no chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
 | 503 | The server is stopping, or more than `--max-connections` clients are connected, by default 32. |
 
-If a streamed request fails after it has started, the last event has the `finish_reason` `error` and no message.
+If a streamed request fails after it has started, the last event has the `finish_reason` `error` and no message, and the connection is closed.
+
+`qsrv` cancels an in-flight request if the client closes or half-closes (`shutdown(SHUT_WR)`) its TCP connection while waiting for generation (matching nginx). `GET` and `HEAD` requests with a non-empty body or `Transfer-Encoding: chunked` are refused and close the connection. Pressing Ctrl-C once starts a graceful drain; a second `SIGINT` or `SIGTERM` exits immediately (`130` / `143`).
 
 `qsrv` gives `tools` to the chat template, but it does not turn the answer of the model into tool calls.
 

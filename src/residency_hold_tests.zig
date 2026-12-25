@@ -4884,7 +4884,7 @@ test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and D
     var arena_a = try ctx_a.createArena(16384);
     const t_arena_a = try arena_a.allocTensor(&.{16}, .float32);
 
-    var sched_a = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx_a, 16384);
+    var sched_a = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx_a, 16384);
     const t_sched_a0 = try sched_a.arenas[0].allocTensor(&.{16}, .float32);
     const t_sched_a1 = try sched_a.arenas[1].allocTensor(&.{16}, .float32);
 
@@ -4941,7 +4941,7 @@ test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and D
     defer arena_b.deinit();
     const t_arena_b = try arena_b.allocTensor(&.{16}, .float32);
 
-    var sched_b = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx_b, 16384);
+    var sched_b = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx_b, 16384);
     defer sched_b.deinit();
     const t_sched_b0 = try sched_b.arenas[0].allocTensor(&.{16}, .float32);
     const t_sched_b1 = try sched_b.arenas[1].allocTensor(&.{16}, .float32);
@@ -5076,7 +5076,7 @@ test "#1130: setBufferHeld and setTensorAccess keep bound_inline_mask and custom
     try enc.setTensor(tensor_h, 1);
     try std.testing.expectEqual(@as(u32, 0b00), enc.bound_inline_mask);
     try std.testing.expectEqual(@as(usize, 2), Counter.set_buf_calls);
-    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
     } else {
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -5957,7 +5957,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     try env.initInPlace(alloc);
     defer env.deinit(alloc);
 
-    var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&env.ctx, 32768);
+    var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&env.ctx, 32768);
     defer sched.deinit();
 
     var ledger = try qs.kv.Ledger.init(alloc, .{
@@ -6007,7 +6007,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     // Off-owner-thread waitSlot(0) AND finish() MUST return Busy without popping inflight[0]
     // or freeing arenas/event under a live command buffer.
     const OffThread = struct {
-        sched: *qs.ext.DoubleBufferedScheduler,
+        sched: *qs.ext.DoubleBufferedScheduler(qs.llm.Step),
         wait_busy: bool = false,
         finish_busy: bool = false,
         fn run(st: *@This()) void {

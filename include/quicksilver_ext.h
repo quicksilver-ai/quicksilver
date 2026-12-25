@@ -210,6 +210,12 @@ int qs_mlx_empty_exact(
     const int* shape,
     size_t shape_num,
     int dtype);
+// Populate `*keys_ctx` (the `.ctx` field of an `mlx_vector_string`, releasing any previous
+// vector if non-NULL) with the metadata keys of `gguf_ctx` (`mlx_io_gguf.ctx`).
+// `mlx-c` has no function to list GGUF metadata keys; bindings call this helper instead of
+// re-reading the file.
+// Returns 0 on success, -1 on error (null argument or out of memory; sets `qs_ext_last_error()`).
+int qs_mlx_io_gguf_get_metadata_keys(void** keys_ctx, void* gguf_ctx);
 
 // Stream-0 exclusive session holder contract:
 // While a thread holds an open `NativeDirectSession` or `NativeGraph` replay on stream 0,

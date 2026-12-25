@@ -91,11 +91,18 @@ pub const rows = [_]Row{
                 .remover = "none: test harness tool outside quickpack",
             },
             .{
-                .site = .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "compileMetalAir" },
+                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runXcrunCandidate" },
                 .name = "argv",
-                .count = 9,
-                .reason = "zero-overhead harness builds metal compiler argv list",
-                .remover = "none: test harness tool outside quickpack",
+                .count = 1,
+                .reason = "single-owner Metal SDK resolver runs verified developer-dir xcrun",
+                .remover = "none: dev/build Metal toolchain helper outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/common/src/metal_cli.zig", .decl = "runMetalCompile" },
+                .name = "argv",
+                .count = 1,
+                .reason = "single-owner Metal compiler runner invokes verified metal binary with -isysroot",
+                .remover = "none: dev/build Metal toolchain helper outside quickpack",
             },
             .{
                 .site = .{ .path = "packages/qsyaml/src/oracle_runner.zig", .decl = "main" },

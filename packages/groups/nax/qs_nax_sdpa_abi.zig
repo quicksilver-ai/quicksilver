@@ -3,9 +3,10 @@
 //! (`packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal`, #519 D1).
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
+const op_contract = @import("op_contract");
 
 pub const QsMlxAttnParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: i32,
     H: i32,
@@ -39,7 +40,7 @@ pub const QsMlxAttnParams = extern struct {
 };
 
 pub const QsMlxSplitReduceParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     blocks: i32,
     _pad: i32 = 0,

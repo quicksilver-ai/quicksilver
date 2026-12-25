@@ -2791,8 +2791,11 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         try std.testing.expectEqual(qs.qsenv.MathOrder.mlx, cfg1.get(.math_order));
         try std.testing.expectEqual(@as(u64, 128), cfg1.get(.warm_pool_mb));
         try std.testing.expectEqual(true, cfg1.get(.trace_cuda));
-        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.select(100));
-        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.select(256));
+        try std.testing.expectEqual(@as(usize, 2), memo.rms_formula.len);
+        try std.testing.expectEqual(@as(u32, 128), memo.rms_formula.rules[0].limit);
+        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.rules[0].threads);
+        try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), memo.rms_formula.rules[1].limit);
+        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.rules[1].threads);
 
         const cfg2 = try memo.loadFromLookup(&env, CountingEnv.lookup);
         try std.testing.expectEqual(cfg1.get(.math_order), cfg2.get(.math_order));
@@ -3189,7 +3192,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         alloc: std.mem.Allocator,
         buf: std.ArrayListUnmanaged(u8) = .empty,
 
-        fn record(ctx: *anyopaque, ev: qs.ext.DoubleBufferedScheduler.TraceEvent) void {
+        fn record(ctx: *anyopaque, ev: qs.ext.DoubleBufferedScheduler(qs.llm.Step).TraceEvent) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             var line_buf: [128]u8 = undefined;
             const line = std.fmt.bufPrint(&line_buf, "{s}\t{d}\t{d}\t{d}\t{d}\t{s}\n", .{
@@ -3243,9 +3246,9 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
-        const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
+        const sink: qs.ext.DoubleBufferedScheduler(qs.llm.Step).TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
@@ -3340,9 +3343,9 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
-        const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
+        const sink: qs.ext.DoubleBufferedScheduler(qs.llm.Step).TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
@@ -3383,7 +3386,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
         sched.committed_timeline = std.math.maxInt(u64);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
@@ -3392,7 +3395,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     // 4. K20 (#409): submitAsync MUST refuse a Step bound to or holding the other slot's scratch arena
     //    or a forged ticket.arena pointer without mutating scheduler state; the ticket's own arena succeeds.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
 
         const t0 = try sched.beginRound();
@@ -7641,7 +7644,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         _ = try step.wait();
         try std.testing.expectEqual(@as(usize, 2), Mock.dispatched_len);
         try std.testing.expectEqualStrings("qs_elemwise_bf16_v8", Mock.dispatched[0]);
-        try std.testing.expectEqualStrings("qs_rms_norm_bf16", Mock.dispatched[1]);
+        try std.testing.expectEqualStrings("qs_fus__ops_rms_norm_bf16", Mock.dispatched[1]);
         try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
     }
 
@@ -7657,7 +7660,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         _ = try step.wait();
         try std.testing.expectEqual(@as(usize, 3), Mock.dispatched_len);
         try std.testing.expectEqualStrings("qs_elemwise_bf16_v8", Mock.dispatched[0]);
-        try std.testing.expectEqualStrings("qs_rms_norm_bf16", Mock.dispatched[2]);
+        try std.testing.expectEqualStrings("qs_fus__ops_rms_norm_bf16", Mock.dispatched[2]);
         try std.testing.expectEqual(@as(u32, 0), step.fusionStats().fusions_applied);
     }
 
@@ -9112,7 +9115,6 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
     inline for (.{
         .{ "ops.getGroupOpsCopyPso", qs.ops.groupOpsCopyBundle, mu.primaryMode(.kg_ops_copy) },
         .{ "ops.getGroupOpsLayoutPso", qs.ops.groupOpsLayoutBundle, mu.primaryMode(.kg_ops_layout) },
-        .{ "ops.getGroupOpsNormReducePso", qs.ops.groupOpsNormReduceBundle, mu.primaryMode(.kg_ops_norm_reduce) },
         .{ "ops.getGroupOpsMatmulMlxPso", qs.ops.groupOpsMatmulMlxBundle, mu.primaryMode(.kg_ops_matmul_mlx) },
         .{ "ops.getGroupOpsSdpaPso", qs.ops.groupOpsSdpaBundle, mu.primaryMode(.kg_ops_sdpa) },
     }) |s| {
@@ -9129,6 +9131,20 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         };
         n += 1;
     }
+    // KGDAG-generated `ops_norm_reduce` units: primaryMode (`.mlx_safe`) under native, `.mlx_stock` under `mlx_abi`.
+    try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.groupOpsNormReduceBundle("qs_nonexistent_fusion", .native));
+    sites[n] = .{
+        .name = "ops.getGroupOpsNormReducePso",
+        .bundles = .{
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .native),
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .native),
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .mlx_abi),
+            try qs.ops.groupOpsNormReduceBundle("qs_fus__ops_rms_norm_bf16", .mlx_abi),
+        },
+        .native_fast = mu.getFusion("qs_fus__ops_rms_norm_bf16").modes[0],
+        .native_mlx = mu.getFusion("qs_fus__ops_rms_norm_bf16").modes[0],
+    };
+    n += 1;
     // MM-2b Site 1 (`ops_matmul`, KGDAG-generated): primaryMode (`.precise`) under both native orders.
     try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.groupOpsMatmulFastBundle("qs_nonexistent_fusion", .fast_lossless, .native));
     try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.naxOpBundle("qs_nonexistent_fusion", .fast_lossless, .native));
@@ -10566,7 +10582,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
         },
         .env = try qs.config.snapshot(),
     };
-    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Readback(f32).initWithHoldContext(discrete_dev, hc, 4));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Readback(f32, qs.llm.Step).initWithHoldContext(discrete_dev, hc, 4));
 
     // 2. UMA device succeeds, refuses unbound read(), honors stream_epoch fault & success.
     const uma_dev: qs.Device = .{
@@ -10580,7 +10596,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
         .env = try qs.config.snapshot(),
     };
     FakeRb.buf_released = 0;
-    var rb = try qs.Readback(u32).initWithHoldContext(uma_dev, hc, 4);
+    var rb = try qs.Readback(u32, qs.llm.Step).initWithHoldContext(uma_dev, hc, 4);
     try std.testing.expectError(qs.Error.UnsupportedOperation, rb.read());
 
     const words: [*]u32 = @ptrCast(@alignCast(&FakeRb.backing[0]));
@@ -17731,6 +17747,471 @@ test "mlx_compat: #1514 kv_alloc scope: take closes the rule until leave" {
     try std.testing.expectEqual(kv.Rule.grow, kv.take().?);
 }
 
+test "#1484: CPU float64 x complex64 matmul/addmm (test_eig path) and mlx_load_gguf / mlx_io_gguf" {
+    const m = qs.mlx;
+    const cpu = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cpu);
+    const gpu = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(gpu);
+
+    // 1. Mixed float64 @ complex64 on CPU (exact test_eig pattern: A_f64 @ eig_vecs_f64 == eig_vals * eig_vecs).
+    {
+        const a_vals = [_]f64{ 1.0, 1.0, 3.0, 4.0 };
+        const a_f64 = m.mlx_array_new_data(&a_vals, &[_]c_int{ 2, 2 }, 2, .float64);
+        defer _ = m.mlx_array_free(a_f64);
+        var vals = m.mlx_array_new();
+        defer _ = m.mlx_array_free(vals);
+        var vecs = m.mlx_array_new();
+        defer _ = m.mlx_array_free(vecs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_eig(&vals, &vecs, a_f64, cpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(vals));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(vecs));
+
+        var lhs = m.mlx_array_new();
+        defer _ = m.mlx_array_free(lhs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&lhs, a_f64, vecs, cpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(lhs));
+
+        // Verify A_f64 @ vecs == vals[None, :] * vecs (`vecs` is col-major from eig).
+        var vecs_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(vecs_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&vecs_c, vecs, false, cpu));
+        const lhs_p: [*]const f32 = @ptrCast(@alignCast(m.mlx_array_data_uint8(lhs).?));
+        const val_p: [*]const f32 = @ptrCast(@alignCast(m.mlx_array_data_uint8(vals).?));
+        const vec_p: [*]const f32 = @ptrCast(@alignCast(m.mlx_array_data_uint8(vecs_c).?));
+        for (0..2) |r| {
+            for (0..2) |c| {
+                const vr = vec_p[(r * 2 + c) * 2 + 0];
+                const vi = vec_p[(r * 2 + c) * 2 + 1];
+                const lr = val_p[c * 2 + 0];
+                const li = val_p[c * 2 + 1];
+                const want_r = vr * lr - vi * li;
+                const want_i = vr * li + vi * lr;
+                try std.testing.expectApproxEqAbs(want_r, lhs_p[(r * 2 + c) * 2 + 0], 1e-5);
+                try std.testing.expectApproxEqAbs(want_i, lhs_p[(r * 2 + c) * 2 + 1], 1e-5);
+            }
+        }
+
+        // Mixed complex64 @ float64 on CPU also succeeds; GPU stream refuses float64.
+        var rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rev);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&rev, vecs, a_f64, cpu));
+        try std.testing.expectEqual(m.mlx_dtype.complex64, m.mlx_array_dtype(rev));
+
+        var bad = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bad);
+        try std.testing.expect(m.mlx_matmul(&bad, a_f64, vecs, gpu) != 0);
+        var ebuf: [256]u8 = undefined;
+        _ = m.takeError(&ebuf);
+
+        // addmm with float32 inf c and complex64 a, b keeps real beta*c so im stays 1.0 (not NaN).
+        {
+            const cv = [_]f32{std.math.inf(f32)};
+            const av = [_]f32{ 1.0, 1.0 };
+            const bv = [_]f32{ 1.0, 0.0 };
+            const c_arr = m.mlx_array_new_data(&cv, &[_]c_int{ 1, 1 }, 2, .float32);
+            defer _ = m.mlx_array_free(c_arr);
+            const a_arr = m.mlx_array_new_data(&av, &[_]c_int{ 1, 1 }, 2, .complex64);
+            defer _ = m.mlx_array_free(a_arr);
+            const b_arr = m.mlx_array_new_data(&bv, &[_]c_int{ 1, 1 }, 2, .complex64);
+            defer _ = m.mlx_array_free(b_arr);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&y, c_arr, a_arr, b_arr, 1.0, 1.0, cpu));
+            const yp: [*]const f32 = @ptrCast(@alignCast(m.mlx_array_data_uint8(y).?));
+            try std.testing.expect(std.math.isPositiveInf(yp[0]));
+            try std.testing.expectEqual(@as(f32, 1.0), yp[1]);
+        }
+
+        // addmm with float64 c and beta=0.1 computes beta*c in f64 before complex64 promotion.
+        {
+            const n = 64;
+            var cv: [n]f64 = undefined;
+            for (0..n) |i| cv[i] = (@as(f64, @floatFromInt(i)) + 1.0) / 7.0 + 1.0e-9 * @as(f64, @floatFromInt(i * i));
+            var zv: [2 * n]f32 = @splat(0);
+            const c_arr = m.mlx_array_new_data(&cv, &[_]c_int{ 1, n }, 2, .float64);
+            defer _ = m.mlx_array_free(c_arr);
+            const a_arr = m.mlx_array_new_data(&zv, &[_]c_int{ 1, 1 }, 2, .complex64);
+            defer _ = m.mlx_array_free(a_arr);
+            const b_arr = m.mlx_array_new_data(&zv, &[_]c_int{ 1, n }, 2, .complex64);
+            defer _ = m.mlx_array_free(b_arr);
+            var y = m.mlx_array_new();
+            defer _ = m.mlx_array_free(y);
+            const beta: f32 = 0.1;
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&y, c_arr, a_arr, b_arr, 1.0, beta, cpu));
+            const yp: [*]const f32 = @ptrCast(@alignCast(m.mlx_array_data_uint8(y).?));
+            for (0..n) |i| {
+                const want: f32 = @floatCast(@as(f64, beta) * cv[i]);
+                try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(yp[2 * i])));
+                try std.testing.expectEqual(@as(f32, 0.0), yp[2 * i + 1]);
+            }
+        }
+    }
+
+    // 2. mlx_load_gguf + mlx_io_gguf_* on Q4_0, Q4_1, Q8_0, direct tensors, metadata, and error paths.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        const Helper = struct {
+            fn putU32(list: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: u32) !void {
+                var b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b, v, .little);
+                try list.appendSlice(a, &b);
+            }
+            fn putU64(list: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: u64) !void {
+                var b: [8]u8 = undefined;
+                std.mem.writeInt(u64, &b, v, .little);
+                try list.appendSlice(a, &b);
+            }
+            fn putStr(list: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, s: []const u8) !void {
+                try putU64(list, a, s.len);
+                try list.appendSlice(a, s);
+            }
+        };
+
+        var file_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer file_bytes.deinit(std.testing.allocator);
+        try file_bytes.appendSlice(std.testing.allocator, "GGUF");
+        try Helper.putU32(&file_bytes, std.testing.allocator, 3);
+        try Helper.putU64(&file_bytes, std.testing.allocator, 2); // 1 Q4_0 + 1 F32
+        try Helper.putU64(&file_bytes, std.testing.allocator, 2); // 1 string + 1 u32
+
+        try Helper.putStr(&file_bytes, std.testing.allocator, "general.architecture");
+        try Helper.putU32(&file_bytes, std.testing.allocator, 8);
+        try Helper.putStr(&file_bytes, std.testing.allocator, "llama");
+
+        try Helper.putStr(&file_bytes, std.testing.allocator, "llama.block_count");
+        try Helper.putU32(&file_bytes, std.testing.allocator, 4);
+        try Helper.putU32(&file_bytes, std.testing.allocator, 12);
+
+        // Tensor 0: Q4_0 [cols=32, rows=1] -> MLX [1, 32] -> weights [1, 4] u32, scales/biases [1, 1] f16
+        try Helper.putStr(&file_bytes, std.testing.allocator, "layer.weight");
+        try Helper.putU32(&file_bytes, std.testing.allocator, 2);
+        try Helper.putU64(&file_bytes, std.testing.allocator, 32);
+        try Helper.putU64(&file_bytes, std.testing.allocator, 1);
+        try Helper.putU32(&file_bytes, std.testing.allocator, 2); // Q4_0
+        try Helper.putU64(&file_bytes, std.testing.allocator, 0);
+
+        // Tensor 1: F32 [cols=2, rows=1] -> offset 32
+        try Helper.putStr(&file_bytes, std.testing.allocator, "bias");
+        try Helper.putU32(&file_bytes, std.testing.allocator, 2);
+        try Helper.putU64(&file_bytes, std.testing.allocator, 2);
+        try Helper.putU64(&file_bytes, std.testing.allocator, 1);
+        try Helper.putU32(&file_bytes, std.testing.allocator, 0); // F32
+        try Helper.putU64(&file_bytes, std.testing.allocator, 32);
+
+        while (file_bytes.items.len % 32 != 0) try file_bytes.append(std.testing.allocator, 0);
+        // Q4_0 block: scale = 0.5 (0x3800), nibble j = 10 -> lo=10, hi=12
+        try file_bytes.appendSlice(std.testing.allocator, &[_]u8{ 0x00, 0x38 });
+        for (0..16) |_| try file_bytes.append(std.testing.allocator, 0xCA);
+        while (file_bytes.items.len % 32 != 0) try file_bytes.append(std.testing.allocator, 0);
+        const bias_vals = [_]f32{ 1.25, -3.5 };
+        try file_bytes.appendSlice(std.testing.allocator, std.mem.asBytes(&bias_vals));
+
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sample.gguf", .data = file_bytes.items });
+        const gguf_path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/sample.gguf", .{&tmp.sub_path}, 0);
+        defer std.testing.allocator.free(gguf_path);
+
+        var g = m.mlx_io_gguf_new();
+        defer _ = m.mlx_io_gguf_free(g);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_gguf(&g, gguf_path, cpu));
+
+        var keys = m.mlx_vector_string_new();
+        defer _ = m.mlx_vector_string_free(keys);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_get_keys(&keys, g));
+        try std.testing.expectEqual(@as(usize, 4), m.mlx_vector_string_size(keys));
+
+        var w = m.mlx_array_new();
+        var sc = m.mlx_array_new();
+        var bi = m.mlx_array_new();
+        var bv = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w);
+        defer _ = m.mlx_array_free(sc);
+        defer _ = m.mlx_array_free(bi);
+        defer _ = m.mlx_array_free(bv);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_get_array(&w, g, "layer.weight"));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_get_array(&sc, g, "layer.scales"));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_get_array(&bi, g, "layer.biases"));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_get_array(&bv, g, "bias"));
+        try std.testing.expectEqual(@as(c_int, 2), m.mlx_io_gguf_get_array(&bv, g, "missing"));
+
+        try std.testing.expectEqual(m.mlx_dtype.uint32, m.mlx_array_dtype(w));
+        try std.testing.expectEqual(@as(c_int, 4), m.mlx_array_dim(w, 1));
+        try std.testing.expectEqual(@as(u16, 0x3800), @as([*]const u16, @ptrCast(@alignCast(m.mlx_array_data_float16(sc).?)))[0]);
+        // -8 * 0.5 = -4.0 -> f16 0xC400
+        try std.testing.expectEqual(@as(u16, 0xC400), @as([*]const u16, @ptrCast(@alignCast(m.mlx_array_data_float16(bi).?)))[0]);
+        try std.testing.expectEqualSlices(f32, &bias_vals, m.mlx_array_data_float32(bv).?[0..2]);
+
+        var has_s = false;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_has_metadata_string(&has_s, g, "general.architecture"));
+        try std.testing.expect(has_s);
+        var has_wrong = true;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_has_metadata_array(&has_wrong, g, "general.architecture"));
+        try std.testing.expect(!has_wrong);
+        try std.testing.expectEqual(@as(c_int, 2), m.mlx_io_gguf_has_metadata_array(&has_wrong, g, "no_such"));
+
+        var arch = m.mlx_string_new();
+        defer _ = m.mlx_string_free(arch);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_get_metadata_string(&arch, g, "general.architecture"));
+        try std.testing.expectEqualStrings("llama", std.mem.span(m.mlx_string_data(arch)));
+        try std.testing.expectEqual(@as(c_int, 3), m.mlx_io_gguf_get_metadata_array(&bv, g, "general.architecture"));
+
+        var bc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_get_metadata_array(&bc, g, "llama.block_count"));
+        try std.testing.expectEqual(@as(u32, 12), m.mlx_array_data_uint32(bc).?[0]);
+
+        // Missing file fails closed with [load_gguf] Failed to open.
+        try std.testing.expect(m.mlx_load_gguf(&g, "/nonexistent/missing.gguf", cpu) != 0);
+        var ebuf: [256]u8 = undefined;
+        const msg = m.takeError(&ebuf) orelse "";
+        try std.testing.expect(std.mem.indexOf(u8, msg, "[load_gguf] Failed to open") != null);
+
+        // Broken GGUF files: sizes, offsets, counts, types, alignment, NUL bytes, duplicates.
+        const expectBroken = struct {
+            fn run(dir: std.Io.Dir, sub_path: []const u8, name: []const u8, data: []const u8, stream: m.mlx_stream, want_substr: []const u8) !void {
+                try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = data });
+                const p = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/{s}", .{ sub_path, name }, 0);
+                defer std.testing.allocator.free(p);
+                var gg = m.mlx_io_gguf_new();
+                defer _ = m.mlx_io_gguf_free(gg);
+                try std.testing.expectEqual(m.MLX_ERR, m.mlx_load_gguf(&gg, p, stream));
+                var b: [512]u8 = undefined;
+                const got = m.takeError(&b) orelse "";
+                try std.testing.expect(std.mem.indexOf(u8, got, want_substr) != null);
+            }
+        }.run;
+
+        // (a) Truncated header (< 24 bytes) & bad magic & unsupported version
+        try expectBroken(tmp.dir, &tmp.sub_path, "short.gguf", "GGUF\x03\x00\x00\x00", cpu, "[load_gguf]");
+        {
+            var bad_magic: [24]u8 = @splat(0);
+            @memcpy(bad_magic[0..8], "NOPE\x03\x00\x00\x00");
+            try expectBroken(tmp.dir, &tmp.sub_path, "badmagic.gguf", &bad_magic, cpu, "InvalidMagic");
+
+            var bad_ver: [24]u8 = @splat(0);
+            @memcpy(bad_ver[0..8], "GGUF\x04\x00\x00\x00");
+            try expectBroken(tmp.dir, &tmp.sub_path, "badver.gguf", &bad_ver, cpu, "UnsupportedVersion");
+        }
+
+        // (b) Huge kv_count & huge tensor_count (overflow / OOM guard)
+        {
+            var h: [32]u8 = @splat(0);
+            @memcpy(h[0..4], "GGUF");
+            std.mem.writeInt(u32, h[4..8], 3, .little);
+            std.mem.writeInt(u64, h[8..16], 0, .little);
+            std.mem.writeInt(u64, h[16..24], std.math.maxInt(u64), .little);
+            try expectBroken(tmp.dir, &tmp.sub_path, "huge_kv.gguf", &h, cpu, "truncated");
+
+            std.mem.writeInt(u64, h[8..16], std.math.maxInt(u64), .little);
+            std.mem.writeInt(u64, h[16..24], 0, .little);
+            try expectBroken(tmp.dir, &tmp.sub_path, "huge_tc.gguf", &h, cpu, "truncated");
+        }
+
+        // (c) Nested array metadata, unknown metadata type, truncated metadata array, bad alignment
+        {
+            var nested: std.ArrayListUnmanaged(u8) = .empty;
+            defer nested.deinit(std.testing.allocator);
+            try nested.appendSlice(std.testing.allocator, "GGUF");
+            try Helper.putU32(&nested, std.testing.allocator, 3);
+            try Helper.putU64(&nested, std.testing.allocator, 0);
+            try Helper.putU64(&nested, std.testing.allocator, 1);
+            try Helper.putStr(&nested, std.testing.allocator, "bad.nested");
+            try Helper.putU32(&nested, std.testing.allocator, 9); // ARRAY
+            try Helper.putU32(&nested, std.testing.allocator, 9); // elem_type = ARRAY
+            try Helper.putU64(&nested, std.testing.allocator, 1);
+            try expectBroken(tmp.dir, &tmp.sub_path, "nested.gguf", nested.items, cpu, "1-layer of nested arrays");
+
+            var unk: std.ArrayListUnmanaged(u8) = .empty;
+            defer unk.deinit(std.testing.allocator);
+            try unk.appendSlice(std.testing.allocator, "GGUF");
+            try Helper.putU32(&unk, std.testing.allocator, 3);
+            try Helper.putU64(&unk, std.testing.allocator, 0);
+            try Helper.putU64(&unk, std.testing.allocator, 1);
+            try Helper.putStr(&unk, std.testing.allocator, "bad.type");
+            try Helper.putU32(&unk, std.testing.allocator, 99);
+            try expectBroken(tmp.dir, &tmp.sub_path, "unk_meta.gguf", unk.items, cpu, "unexpected type");
+
+            var bad_align: std.ArrayListUnmanaged(u8) = .empty;
+            defer bad_align.deinit(std.testing.allocator);
+            try bad_align.appendSlice(std.testing.allocator, "GGUF");
+            try Helper.putU32(&bad_align, std.testing.allocator, 3);
+            try Helper.putU64(&bad_align, std.testing.allocator, 0);
+            try Helper.putU64(&bad_align, std.testing.allocator, 1);
+            try Helper.putStr(&bad_align, std.testing.allocator, "general.alignment");
+            try Helper.putU32(&bad_align, std.testing.allocator, 4); // UINT32
+            try Helper.putU32(&bad_align, std.testing.allocator, 3); // not power of two
+            try expectBroken(tmp.dir, &tmp.sub_path, "bad_align.gguf", bad_align.items, cpu, "InvalidAlignment");
+        }
+
+        // (d) Tensor bounds overflow, truncated payload, unaligned Q4_0 dim, embedded NUL, duplicate name
+        {
+            var bad_off: std.ArrayListUnmanaged(u8) = .empty;
+            defer bad_off.deinit(std.testing.allocator);
+            try bad_off.appendSlice(std.testing.allocator, "GGUF");
+            try Helper.putU32(&bad_off, std.testing.allocator, 3);
+            try Helper.putU64(&bad_off, std.testing.allocator, 1);
+            try Helper.putU64(&bad_off, std.testing.allocator, 0);
+            try Helper.putStr(&bad_off, std.testing.allocator, "t");
+            try Helper.putU32(&bad_off, std.testing.allocator, 1);
+            try Helper.putU64(&bad_off, std.testing.allocator, 4);
+            try Helper.putU32(&bad_off, std.testing.allocator, 0); // F32
+            try Helper.putU64(&bad_off, std.testing.allocator, std.math.maxInt(u64));
+            while (bad_off.items.len % 32 != 0) try bad_off.append(std.testing.allocator, 0);
+            try expectBroken(tmp.dir, &tmp.sub_path, "bad_off.gguf", bad_off.items, cpu, "truncated");
+
+            var bad_qdim: std.ArrayListUnmanaged(u8) = .empty;
+            defer bad_qdim.deinit(std.testing.allocator);
+            try bad_qdim.appendSlice(std.testing.allocator, "GGUF");
+            try Helper.putU32(&bad_qdim, std.testing.allocator, 3);
+            try Helper.putU64(&bad_qdim, std.testing.allocator, 1);
+            try Helper.putU64(&bad_qdim, std.testing.allocator, 0);
+            try Helper.putStr(&bad_qdim, std.testing.allocator, "bad.weight");
+            try Helper.putU32(&bad_qdim, std.testing.allocator, 1);
+            try Helper.putU64(&bad_qdim, std.testing.allocator, 33); // not divisible by 32
+            try Helper.putU32(&bad_qdim, std.testing.allocator, 2); // Q4_0
+            try Helper.putU64(&bad_qdim, std.testing.allocator, 0);
+            try expectBroken(tmp.dir, &tmp.sub_path, "bad_qdim.gguf", bad_qdim.items, cpu, "InvalidTensorShape");
+
+            var nul_name: std.ArrayListUnmanaged(u8) = .empty;
+            defer nul_name.deinit(std.testing.allocator);
+            try nul_name.appendSlice(std.testing.allocator, "GGUF");
+            try Helper.putU32(&nul_name, std.testing.allocator, 3);
+            try Helper.putU64(&nul_name, std.testing.allocator, 1);
+            try Helper.putU64(&nul_name, std.testing.allocator, 0);
+            try Helper.putStr(&nul_name, std.testing.allocator, "a\x00b");
+            try Helper.putU32(&nul_name, std.testing.allocator, 1);
+            try Helper.putU64(&nul_name, std.testing.allocator, 1);
+            try Helper.putU32(&nul_name, std.testing.allocator, 0);
+            try Helper.putU64(&nul_name, std.testing.allocator, 0);
+            try expectBroken(tmp.dir, &tmp.sub_path, "nul_name.gguf", nul_name.items, cpu, "InvalidHeader");
+
+            var dup_t: std.ArrayListUnmanaged(u8) = .empty;
+            defer dup_t.deinit(std.testing.allocator);
+            try dup_t.appendSlice(std.testing.allocator, "GGUF");
+            try Helper.putU32(&dup_t, std.testing.allocator, 3);
+            try Helper.putU64(&dup_t, std.testing.allocator, 2);
+            try Helper.putU64(&dup_t, std.testing.allocator, 0);
+            for (0..2) |_| {
+                try Helper.putStr(&dup_t, std.testing.allocator, "dup");
+                try Helper.putU32(&dup_t, std.testing.allocator, 1);
+                try Helper.putU64(&dup_t, std.testing.allocator, 1);
+                try Helper.putU32(&dup_t, std.testing.allocator, 0);
+                try Helper.putU64(&dup_t, std.testing.allocator, 0);
+            }
+            while (dup_t.items.len % 32 != 0) try dup_t.append(std.testing.allocator, 0);
+            try Helper.putU32(&dup_t, std.testing.allocator, 0);
+            try expectBroken(tmp.dir, &tmp.sub_path, "dup_t.gguf", dup_t.items, cpu, "Duplicate parameter name");
+        }
+
+        // (e) Duplicate metadata key in file: last value wins; set_metadata_* stays first-wins.
+        {
+            var dup_m: std.ArrayListUnmanaged(u8) = .empty;
+            defer dup_m.deinit(std.testing.allocator);
+            try dup_m.appendSlice(std.testing.allocator, "GGUF");
+            try Helper.putU32(&dup_m, std.testing.allocator, 3);
+            try Helper.putU64(&dup_m, std.testing.allocator, 0);
+            try Helper.putU64(&dup_m, std.testing.allocator, 2);
+            try Helper.putStr(&dup_m, std.testing.allocator, "k");
+            try Helper.putU32(&dup_m, std.testing.allocator, 4);
+            try Helper.putU32(&dup_m, std.testing.allocator, 1);
+            try Helper.putStr(&dup_m, std.testing.allocator, "k");
+            try Helper.putU32(&dup_m, std.testing.allocator, 4);
+            try Helper.putU32(&dup_m, std.testing.allocator, 2);
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dup_meta.gguf", .data = dup_m.items });
+            const p = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/dup_meta.gguf", .{&tmp.sub_path}, 0);
+            defer std.testing.allocator.free(p);
+            var h = m.mlx_io_gguf_new();
+            defer _ = m.mlx_io_gguf_free(h);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_gguf(&h, p, cpu));
+            var got = m.mlx_array_new();
+            defer _ = m.mlx_array_free(got);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_get_metadata_array(&got, h, "k"));
+            try std.testing.expectEqual(@as(u32, 2), m.mlx_array_data_uint32(got).?[0]);
+
+            // set_metadata_array keeps first value.
+            const v1 = m.mlx_array_new_int(11);
+            defer _ = m.mlx_array_free(v1);
+            const v2 = m.mlx_array_new_int(22);
+            defer _ = m.mlx_array_free(v2);
+            const h2 = m.mlx_io_gguf_new();
+            defer _ = m.mlx_io_gguf_free(h2);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_set_metadata_array(h2, "k", v1));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_set_metadata_array(h2, "k", v2));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_get_metadata_array(&got, h2, "k"));
+            try std.testing.expectEqual(@as(i32, 11), m.mlx_array_data_int32(got).?[0]);
+        }
+
+        // (f) Q3_K (11) and Q5_K (13) refused like stock; Q2_K/Q4_K/Q6_K/BF16 load as float16; 0-d F32 loads while 0-d Q4_0 refuses.
+        {
+            const buildOne = struct {
+                fn run(a: std.mem.Allocator, dims: []const u64, ty: u32, payload_len: usize) !std.ArrayListUnmanaged(u8) {
+                    var b: std.ArrayListUnmanaged(u8) = .empty;
+                    errdefer b.deinit(a);
+                    try b.appendSlice(a, "GGUF");
+                    try Helper.putU32(&b, a, 3);
+                    try Helper.putU64(&b, a, 1);
+                    try Helper.putU64(&b, a, 0);
+                    try Helper.putStr(&b, a, "t");
+                    try Helper.putU32(&b, a, @intCast(dims.len));
+                    for (dims) |d| try Helper.putU64(&b, a, d);
+                    try Helper.putU32(&b, a, ty);
+                    try Helper.putU64(&b, a, 0);
+                    while (b.items.len % 32 != 0) try b.append(a, 0);
+                    try b.appendNTimes(a, 0x11, payload_len);
+                    return b;
+                }
+            }.run;
+
+            var q3 = try buildOne(std.testing.allocator, &.{256}, 11, 110);
+            defer q3.deinit(std.testing.allocator);
+            try expectBroken(tmp.dir, &tmp.sub_path, "q3k.gguf", q3.items, cpu, "gguf_tensor_to_f16 failed");
+
+            var q5 = try buildOne(std.testing.allocator, &.{256}, 13, 176);
+            defer q5.deinit(std.testing.allocator);
+            try expectBroken(tmp.dir, &tmp.sub_path, "q5k.gguf", q5.items, cpu, "gguf_tensor_to_f16 failed");
+
+            var q4_0d = try buildOne(std.testing.allocator, &.{}, 2, 18);
+            defer q4_0d.deinit(std.testing.allocator);
+            try expectBroken(tmp.dir, &tmp.sub_path, "q4_0d.gguf", q4_0d.items, cpu, "InvalidTensorDims");
+
+            inline for (.{
+                .{ "q2k.gguf", 10, 84, 256 },
+                .{ "q4k.gguf", 12, 144, 256 },
+                .{ "q6k.gguf", 14, 210, 256 },
+                .{ "bf16.gguf", 30, 8, 4 },
+            }) |spec| {
+                var kb = try buildOne(std.testing.allocator, &.{spec[3]}, spec[1], spec[2]);
+                defer kb.deinit(std.testing.allocator);
+                try tmp.dir.writeFile(std.testing.io, .{ .sub_path = spec[0], .data = kb.items });
+                const p = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, spec[0] }, 0);
+                defer std.testing.allocator.free(p);
+                var h = m.mlx_io_gguf_new();
+                defer _ = m.mlx_io_gguf_free(h);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_gguf(&h, p, cpu));
+                var t = m.mlx_array_new();
+                defer _ = m.mlx_array_free(t);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_get_array(&t, h, "t"));
+                try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(t));
+            }
+
+            var scalar = try buildOne(std.testing.allocator, &.{}, 0, 4);
+            defer scalar.deinit(std.testing.allocator);
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "scalar.gguf", .data = scalar.items });
+            const sp = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/scalar.gguf", .{&tmp.sub_path}, 0);
+            defer std.testing.allocator.free(sp);
+            var hs = m.mlx_io_gguf_new();
+            defer _ = m.mlx_io_gguf_free(hs);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_gguf(&hs, sp, cpu));
+            var ts = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ts);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_io_gguf_get_array(&ts, hs, "t"));
+            try std.testing.expectEqual(@as(usize, 0), m.mlx_array_ndim(ts));
+        }
+    }
+}
+
 test "random keys: one sequence per thread, seeding one leaves the others alone" {
     const RandomSequence = qs.mlx.RandomSequence;
     const T = struct {
@@ -19878,7 +20359,7 @@ test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and p
     try graph.replayWithMode(&live_enc, &.{ live_buf, live_inline }, .scheduled);
     live_enc.end();
 
-    if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         try std.testing.expectEqual(@as(usize, 1), Spy.batch_calls);
         try std.testing.expectEqual(@as(usize, 0), Spy.fallback_dispatches);
         try std.testing.expectEqual(@as(u32, 2), Spy.last_n_patches);

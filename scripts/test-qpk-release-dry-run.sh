@@ -685,7 +685,7 @@ git -C "$fx_unused" archive --format=tar.gz HEAD -- \
   > "$work/t5x-unused.tar.gz"
 unused_out=$(env -C "$fx_unused" "$qpk_bin" publish --check --package quickpack --source-archive "$work/t5x-unused.tar.gz" 2>&1)
 grep -Fq "unused waiver packages/quickpack/src/nonexistent_unused.zig" <<<"$unused_out" || {
-  echo "FAIL [5x-unused-waiver]: expected unused waiver note, got:\n$unused_out" >&2
+  printf 'FAIL [5x-unused-waiver]: expected unused waiver note, got:\n%s\n' "$unused_out" >&2
   exit 1
 }
 echo "PASS 5: all 23 negative/security checks passed (archive traversal/links/dups/modes/closure/build, foreign libs, --package dup/bad/non-UTF-8, stale/unused waivers)"

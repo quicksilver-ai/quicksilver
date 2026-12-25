@@ -22,8 +22,13 @@
 
 namespace mlx::core::bridge {
 
-// Resolve an mlx_* symbol in the ABI library; throws if it is not exported.
+// Resolve an mlx_* or qs_mlx_* symbol in the ABI library; throws
+// `<name>: not exported by <library>` if absent (never falls back to a silent empty/default).
 void* require(const char* name);
+template <typename Fn>
+Fn require_fn(const char* name) {
+  return reinterpret_cast<Fn>(require(name));
+}
 // True if the ABI library exports `name` (no throw).
 bool exported(const char* name);
 // Name of the ABI library, for messages ("libquicksilver", "libmlxc").
@@ -31,6 +36,8 @@ const std::string& library_name();
 
 // Throw the error the ABI reported for a failing call of `fn`.
 [[noreturn]] void raise(const char* fn);
+// Throw the error reported by a failing `qs_*` extension call (`qs_ext_last_error()`, else `raise`).
+[[noreturn]] void raise_qs_ext(const char* fn);
 inline void check(int rc, const char* fn) {
   if (rc != 0) {
     raise(fn);

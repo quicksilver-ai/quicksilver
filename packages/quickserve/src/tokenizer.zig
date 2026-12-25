@@ -192,6 +192,28 @@ pub const Tokenizer = union(enum) {
         };
     }
 
+    /// Encode a rendered chat prompt preserving `Origin` spans on the `quicktok` path so
+    /// untrusted request text cannot inject special/control token IDs (#1617).
+    pub fn encodeChatAlloc(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        rendered: *const RenderedChat,
+        opts: EncodeOptions,
+    ) TokenizerError![]u32 {
+        return switch (self.*) {
+            .quicktok => |q| switch (rendered.*) {
+                .spans => |*s| q.tok.encodeSpansAlloc(allocator, s, opts) catch |err| switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => |e| mapQuicktokErr(e),
+                },
+                // Production `quicktok` chat encoding must always preserve byte-level `Origin`
+                // spans; refuse flat `.text` fail-closed so no caller can silently bypass #1617.
+                .text => error.InvalidArg,
+            },
+            .mock => |m| m.encode_fn(m.ctx, allocator, rendered.bytes(), opts),
+        };
+    }
+
     pub fn newDecodeStream(self: *const Tokenizer, skip_special_tokens: bool) TokenizerError!DecodeStream {
         return switch (self.*) {
             .quicktok => |q| .{
@@ -286,6 +308,26 @@ pub const QuicktokTemplateSet = struct {
     tool_use_tpl: ?*const qt.Template = null,
 };
 
+pub const RenderedChat = union(enum) {
+    spans: qt.RenderedSpans,
+    text: []u8,
+
+    pub fn bytes(self: *const RenderedChat) []const u8 {
+        return switch (self.*) {
+            .spans => |*s| s.bytes,
+            .text => |t| t,
+        };
+    }
+
+    pub fn deinit(self: *RenderedChat, allocator: Allocator) void {
+        switch (self.*) {
+            .spans => |*s| s.deinit(allocator),
+            .text => |t| allocator.free(t),
+        }
+        self.* = undefined;
+    }
+};
+
 pub const ChatTemplate = union(enum) {
     quicktok: QuicktokTemplateSet,
     mock: MockChatTemplate,
@@ -302,18 +344,18 @@ pub const ChatTemplate = union(enum) {
     }
 
     /// Normalize (D10) and render an OpenAI `/v1/chat/completions` JSON request body into
-    /// exact prompt text ready for `Tokenizer.encodeAlloc(..., CHAT_ENCODE_OPTS)`.
-    pub fn renderAlloc(
+    /// origin-tagged prompt spans ready for `Tokenizer.encodeChatAlloc(..., CHAT_ENCODE_OPTS)`.
+    pub fn renderSpansAlloc(
         self: *const ChatTemplate,
         allocator: Allocator,
         raw_req_json: []const u8,
         now_unix_secs: ?i64,
         has_tools: bool,
-    ) TemplateRenderError![]u8 {
+    ) TemplateRenderError!RenderedChat {
         return switch (self.*) {
             .quicktok => |set| blk: {
                 const tpl = if (has_tools and set.tool_use_tpl != null) set.tool_use_tpl.? else set.default_tpl;
-                break :blk tpl.renderAlloc(allocator, raw_req_json, now_unix_secs) catch |err| switch (err) {
+                const sp = tpl.renderSpansAlloc(allocator, raw_req_json, now_unix_secs) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.InvalidArg => error.InvalidArg,
                     error.InvalidUtf8 => error.InvalidUtf8,
@@ -321,8 +363,9 @@ pub const ChatTemplate = union(enum) {
                     error.UnsupportedContentPart => error.UnsupportedContentPart,
                     else => error.TemplateError,
                 };
+                break :blk .{ .spans = sp };
             },
-            .mock => |m| m.render_fn(m.ctx, allocator, raw_req_json, has_tools),
+            .mock => |m| .{ .text = try m.render_fn(m.ctx, allocator, raw_req_json, has_tools) },
         };
     }
 

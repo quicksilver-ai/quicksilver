@@ -721,9 +721,47 @@ QS_KERNEL qs_fusion_gemv_bf16_f32(
     if (row >= p.M || lane >= 32u || p.B == 0u || p.B > 8u) return;
 
     const qs_u64 w_base = (qs_u64)row * (qs_u64)p.K;
+    const qs_u64 xs = (qs_u64)p.x_stride_elems;
+    const qs_u64 ys = (qs_u64)p.y_stride_elems;
+
+    if (p.B == 1u) {
+        float acc = 0.0f;
+        const qs_u32 k_end = p.K & ~127u;
+        const qs_u64 lane_off = (qs_u64)lane;
+        for (qs_u32 k0 = 0u; k0 < k_end; k0 += 128u) {
+            const qs_u64 wk = w_base + (qs_u64)k0 + lane_off;
+            const qs_u64 xk = (qs_u64)k0 + lane_off;
+            const float w0 = qs_bits_to_f32((qs_u32)w_bf16[wk + 0u] << 16u);
+            const float x0 = x_in[xk + 0u];
+            const float w1 = qs_bits_to_f32((qs_u32)w_bf16[wk + 32u] << 16u);
+            const float x1 = x_in[xk + 32u];
+            const float w2 = qs_bits_to_f32((qs_u32)w_bf16[wk + 64u] << 16u);
+            const float x2 = x_in[xk + 64u];
+            const float w3 = qs_bits_to_f32((qs_u32)w_bf16[wk + 96u] << 16u);
+            const float x3 = x_in[xk + 96u];
+            acc = acc + w0 * x0;
+            acc = acc + w1 * x1;
+            acc = acc + w2 * x2;
+            acc = acc + w3 * x3;
+        }
+        for (qs_u32 k = k_end + lane; k < p.K; k += 32u) {
+            const float w = qs_bits_to_f32((qs_u32)w_bf16[w_base + (qs_u64)k] << 16u);
+            acc = acc + w * x_in[(qs_u64)k];
+        }
+        s_acc[lane] = acc;
+        QS_BARRIER_TG();
+        for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
+            if (lane < off) s_acc[lane] = s_acc[lane] + s_acc[lane + off];
+            QS_BARRIER_TG();
+        }
+        if (lane == 0u) {
+            y_out[(qs_u64)row] = s_acc[0];
+        }
+        return;
+    }
+
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    const qs_u64 xs = (qs_u64)p.x_stride_elems;
 
     for (qs_u32 k = lane; k < p.K; k += 32u) {
         const float w = qs_bits_to_f32((qs_u32)w_bf16[w_base + (qs_u64)k] << 16u);
@@ -737,7 +775,6 @@ QS_KERNEL qs_fusion_gemv_bf16_f32(
         if (p.B > 7u) a7 = a7 + w * x_in[7u * xs + (qs_u64)k];
     }
 
-    const qs_u64 ys = (qs_u64)p.y_stride_elems;
     for (qs_u32 b = 0u; b < p.B; ++b) {
         float v = a0;
         if (b == 1u) v = a1;
@@ -907,6 +944,41 @@ QS_KERNEL qs_fusion_gemv_f32_f32(
     const qs_u64 w_base = (qs_u64)row * (qs_u64)p.K;
     const qs_u64 xs = (qs_u64)p.x_stride_elems;
     const qs_u64 ys = (qs_u64)p.y_stride_elems;
+
+    if (p.B == 1u) {
+        float acc = 0.0f;
+        const qs_u32 k_end = p.K & ~127u;
+        const qs_u64 lane_off = (qs_u64)lane;
+        for (qs_u32 k0 = 0u; k0 < k_end; k0 += 128u) {
+            const qs_u64 wk = w_base + (qs_u64)k0 + lane_off;
+            const qs_u64 xk = (qs_u64)k0 + lane_off;
+            const float w0 = w_f32[wk + 0u];
+            const float x0 = x_in[xk + 0u];
+            const float w1 = w_f32[wk + 32u];
+            const float x1 = x_in[xk + 32u];
+            const float w2 = w_f32[wk + 64u];
+            const float x2 = x_in[xk + 64u];
+            const float w3 = w_f32[wk + 96u];
+            const float x3 = x_in[xk + 96u];
+            acc = acc + w0 * x0;
+            acc = acc + w1 * x1;
+            acc = acc + w2 * x2;
+            acc = acc + w3 * x3;
+        }
+        for (qs_u32 k = k_end + lane; k < p.K; k += 32u) {
+            acc = acc + w_f32[w_base + (qs_u64)k] * x_in[(qs_u64)k];
+        }
+        s_acc[lane] = acc;
+        QS_BARRIER_TG();
+        for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
+            if (lane < off) s_acc[lane] = s_acc[lane] + s_acc[lane + off];
+            QS_BARRIER_TG();
+        }
+        if (lane == 0u) {
+            y_out[(qs_u64)row] = s_acc[0];
+        }
+        return;
+    }
 
     for (qs_u32 b0 = 0u; b0 < p.B; b0 += 8u) {
         const qs_u32 rem = p.B - b0;

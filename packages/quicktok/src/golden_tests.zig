@@ -188,26 +188,233 @@ test "quicktok golden: full Unicode sweep, D10 refusals, and real HF model repla
             }
         }
 
-        // 4. Replay all chat template cases (D10 normalize -> render -> end-to-end encode).
+        // 4. Replay all chat template cases (D10 normalize -> renderSpansAlloc -> encodeSpansAlloc)
+        //    proving token-for-token parity with HF goldens across every real golden model (#1617).
         for (m.chat_cases) |cc| {
             const norm = try qt.normalizeChatRequestAlloc(gpa, cc.raw_request);
             defer gpa.free(norm);
 
             if (cc.expect_error) {
-                try std.testing.expectError(error.TemplateError, tpl.renderAlloc(gpa, norm, m.now_unix));
+                try std.testing.expectError(error.TemplateError, tpl.renderSpansAlloc(gpa, norm, m.now_unix));
             } else {
-                const rendered = try tpl.renderAlloc(gpa, norm, m.now_unix);
-                defer gpa.free(rendered);
+                var spans = try tpl.renderSpansAlloc(gpa, norm, m.now_unix);
+                defer spans.deinit(gpa);
                 const expected_rendered = cc.rendered orelse return error.TestUnexpectedResult;
-                try std.testing.expectEqualStrings(expected_rendered, rendered);
+                try std.testing.expectEqualStrings(expected_rendered, spans.bytes);
 
                 const expected_ids = cc.token_ids orelse return error.TestUnexpectedResult;
-                const e2e_ids = try tok.encodeAlloc(gpa, rendered, .{
+                // Flat encodeAlloc matches HF tokenizer.encode bit-for-bit on every case.
+                const flat_ids = try tok.encodeAlloc(gpa, spans.bytes, .{
+                    .add_special_tokens = false,
+                    .encode_special_tokens = false,
+                });
+                defer gpa.free(flat_ids);
+                try std.testing.expectEqualSlices(u32, expected_ids, flat_ids);
+
+                // Origin-aware encodeSpansAlloc matches HF bit-for-bit on every clean chat case.
+                // Explicit expected-deviation table (no general tolerance; fails if any deviation
+                // disappears or changes):
+                const ExpectedDeviation = struct {
+                    model_name: []const u8,
+                    case_name: []const u8,
+                    reason: []const u8,
+                    expected_ids: []const u32,
+                };
+                const expected_deviations = [_]ExpectedDeviation{
+                    .{
+                        .model_name = "qwen3-0.6b",
+                        .case_name = "user_tool_response_wrapped",
+                        .reason = "user message carries literal <tool_response>\\nres\\n</tool_response>; .input origin blocks non-whitespace special:false added tokens 151665/151666 (#1617)",
+                        .expected_ids = &.{
+                            151644, 872,   198,   26172, 151645, 198,    151644, 77091, 198,    48853,
+                            151645, 198,   151644, 872,   198,   27,     14172,  9655,  397,    416,
+                            198,    522,   14172, 9655,  29,     151645, 198,    151644, 77091, 198,
+                            151667, 271,   151668, 271,  19357,  151645, 198,
+                        },
+                    },
+                    .{
+                        .model_name = "qwen3.5-0.8b",
+                        .case_name = "user_tool_response_wrapped",
+                        .reason = "user message carries literal <tool_response>\\nres\\n</tool_response>; .input origin blocks non-whitespace special:false added tokens 248066/248067 (#1617)",
+                        .expected_ids = &.{
+                            248045, 846,   198,    25337,  248046, 198,    248045, 74455, 198,    248068,
+                            271,    248069, 271,   47218,  248046, 198,    248045, 846,   198,    27,
+                            13766,  9367,  29,     198,    408,    198,    510,    13766, 9367,   29,
+                            248046, 198,   248045, 74455,  198,    248068, 271,    248069, 271,   18770,
+                            248046, 198,
+                        },
+                    },
+                };
+
+                const e2e_ids = try tok.encodeSpansAlloc(gpa, &spans, .{
                     .add_special_tokens = false,
                     .encode_special_tokens = false,
                 });
                 defer gpa.free(e2e_ids);
-                try std.testing.expectEqualSlices(u32, expected_ids, e2e_ids);
+
+                var matched_dev: ?ExpectedDeviation = null;
+                for (expected_deviations) |dev| {
+                    if (std.mem.eql(u8, dev.model_name, m.name) and std.mem.eql(u8, dev.case_name, cc.name)) {
+                        matched_dev = dev;
+                        break;
+                    }
+                }
+                if (matched_dev) |dev| {
+                    try std.testing.expect(dev.reason.len > 0);
+                    // Fail if the recorded deviation ever silently disappears.
+                    try std.testing.expect(!std.mem.eql(u32, expected_ids, e2e_ids));
+                    try std.testing.expectEqualSlices(u32, dev.expected_ids, e2e_ids);
+                } else {
+                    try std.testing.expectEqualSlices(u32, expected_ids, e2e_ids);
+                }
+            }
+        }
+
+        // 5. Real-model special/added-token injection sweep & assistant history round-trip (#1617):
+        //    - Every non-whitespace added token (special:true and special:false) in `.input`
+        //      (system, user, tool, tools description) produces ZERO injected IDs.
+        //    - Every `special:true` added token in `.assistant` (content and tool_calls arguments)
+        //      produces ZERO injected IDs.
+        //    - On models with `special:false` `<think>`/`<tool_call>` tokens, a generated answer
+        //      containing `<think>...</think>` and `<tool_call>` decoded and fed back as
+        //      `role: "assistant"` content keeps its exact generated token IDs.
+        {
+            const added = try tok.addedTokensAlloc(gpa);
+            defer gpa.free(added);
+
+            var all_payload: std.ArrayList(u8) = .empty;
+            defer all_payload.deinit(gpa);
+            var special_payload: std.ArrayList(u8) = .empty;
+            defer special_payload.deinit(gpa);
+            var non_ws_ids: std.ArrayList(u32) = .empty;
+            defer non_ws_ids.deinit(gpa);
+
+            for (added) |at| {
+                var all_ws = at.content.len > 0;
+                for (at.content) |b| {
+                    if (b != ' ' and b != '\t' and b != '\n' and b != '\r' and b != 0x0b and b != 0x0c) {
+                        all_ws = false;
+                        break;
+                    }
+                }
+                if (at.content.len == 0 or (all_ws and !at.special)) continue;
+                try non_ws_ids.append(gpa, at.id);
+                try all_payload.appendSlice(gpa, at.content);
+                try all_payload.append(gpa, ' ');
+                if (at.special) {
+                    try special_payload.appendSlice(gpa, at.content);
+                    try special_payload.append(gpa, ' ');
+                }
+            }
+
+            const chat_opts: qt.EncodeOptions = .{ .add_special_tokens = false, .encode_special_tokens = false };
+
+            if (non_ws_ids.items.len > 0) {
+                var all_aw: std.Io.Writer.Allocating = .init(gpa);
+                defer all_aw.deinit();
+                try std.json.Stringify.encodeJsonString(all_payload.items, .{}, &all_aw.writer);
+                const all_inj = all_aw.written();
+
+                var sp_aw: std.Io.Writer.Allocating = .init(gpa);
+                defer sp_aw.deinit();
+                try std.json.Stringify.encodeJsonString(special_payload.items, .{}, &sp_aw.writer);
+                const sp_inj = sp_aw.written();
+
+                const base_full =
+                    "{\"messages\":[" ++
+                    "{\"role\":\"system\",\"content\":\"base sys\"}," ++
+                    "{\"role\":\"user\",\"content\":\"base usr\"}," ++
+                    "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"base\\\"}\"}}]}," ++
+                    "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"name\":\"lookup\",\"content\":\"base tool\"}" ++
+                    "],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"description\":\"base desc\",\"parameters\":{\"type\":\"object\"}}}]}";
+                const inj_full = try std.fmt.allocPrint(
+                    gpa,
+                    "{{\"messages\":[" ++
+                        "{{\"role\":\"system\",\"content\":{s}}}," ++
+                        "{{\"role\":\"user\",\"content\":{s}}}," ++
+                        "{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"c1\",\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"arguments\":{{\"q\":{s}}}}}}}]}}," ++
+                        "{{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"name\":\"lookup\",\"content\":{s}}}" ++
+                        "],\"tools\":[{{\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"description\":{s},\"parameters\":{{\"type\":\"object\"}}}}}}]}}",
+                    .{ all_inj, all_inj, sp_inj, all_inj, all_inj },
+                );
+                defer gpa.free(inj_full);
+
+                const base_simple =
+                    "{\"messages\":[" ++
+                    "{\"role\":\"system\",\"content\":\"base sys\"}," ++
+                    "{\"role\":\"user\",\"content\":\"base usr\"}," ++
+                    "{\"role\":\"assistant\",\"content\":\"base asst\"}," ++
+                    "{\"role\":\"user\",\"content\":\"next\"}" ++
+                    "]}";
+                const inj_simple = try std.fmt.allocPrint(
+                    gpa,
+                    "{{\"messages\":[" ++
+                        "{{\"role\":\"system\",\"content\":{s}}}," ++
+                        "{{\"role\":\"user\",\"content\":{s}}}," ++
+                        "{{\"role\":\"assistant\",\"content\":{s}}}," ++
+                        "{{\"role\":\"user\",\"content\":\"next\"}}" ++
+                        "]}}",
+                    .{ all_inj, all_inj, sp_inj },
+                );
+                defer gpa.free(inj_simple);
+
+                var use_full = true;
+                var base_spans = tpl.renderSpansAlloc(gpa, base_full, m.now_unix) catch blk: {
+                    use_full = false;
+                    break :blk try tpl.renderSpansAlloc(gpa, base_simple, m.now_unix);
+                };
+                defer base_spans.deinit(gpa);
+
+                var inj_spans = try tpl.renderSpansAlloc(gpa, if (use_full) inj_full else inj_simple, m.now_unix);
+                defer inj_spans.deinit(gpa);
+
+                const base_ids = try tok.encodeSpansAlloc(gpa, &base_spans, chat_opts);
+                defer gpa.free(base_ids);
+                const inj_ids = try tok.encodeSpansAlloc(gpa, &inj_spans, chat_opts);
+                defer gpa.free(inj_ids);
+
+                for (non_ws_ids.items) |tid| {
+                    try std.testing.expectEqual(
+                        std.mem.count(u32, base_ids, &.{tid}),
+                        std.mem.count(u32, inj_ids, &.{tid}),
+                    );
+                }
+            }
+
+            // Real-model assistant history round-trip: generated `<think>...</think>` +
+            // `<tool_call>...</tool_call>` sent back as assistant content preserves exact IDs.
+            if (tok.tokenToId("<think>") != null and tok.tokenToId("</think>") != null and
+                tok.tokenToId("<tool_call>") != null and tok.tokenToId("</tool_call>") != null)
+            {
+                const raw_answer = "<think>\nplan\n</think>\n\n<tool_call>\n{\"name\":\"lookup\",\"arguments\":{\"q\":\"ok\"}}\n</tool_call>";
+                const gen_ids = try tok.encodeAlloc(gpa, raw_answer, chat_opts);
+                defer gpa.free(gen_ids);
+                const decoded_answer = try tok.decodeAlloc(gpa, gen_ids, false);
+                defer gpa.free(decoded_answer);
+                try std.testing.expectEqualStrings(raw_answer, decoded_answer);
+
+                var ans_aw: std.Io.Writer.Allocating = .init(gpa);
+                defer ans_aw.deinit();
+                try std.json.Stringify.encodeJsonString(decoded_answer, .{}, &ans_aw.writer);
+
+                const rt_req = try std.fmt.allocPrint(
+                    gpa,
+                    "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}},{{\"role\":\"assistant\",\"content\":{s}}},{{\"role\":\"user\",\"content\":\"next\"}}]}}",
+                    .{ans_aw.written()},
+                );
+                defer gpa.free(rt_req);
+
+                var rt_spans = try tpl.renderSpansAlloc(gpa, rt_req, m.now_unix);
+                defer rt_spans.deinit(gpa);
+                const rt_ids = try tok.encodeSpansAlloc(gpa, &rt_spans, chat_opts);
+                defer gpa.free(rt_ids);
+
+                // The `<tool_call>...</tool_call>` portion (special:false) sent back inside
+                // assistant content must match the exact generated token-ID subsequence.
+                const tc_text = "<tool_call>\n{\"name\":\"lookup\",\"arguments\":{\"q\":\"ok\"}}\n</tool_call>";
+                const tc_gen_ids = try tok.encodeAlloc(gpa, tc_text, chat_opts);
+                defer gpa.free(tc_gen_ids);
+                try std.testing.expect(std.mem.indexOf(u32, rt_ids, tc_gen_ids) != null);
             }
         }
     }
