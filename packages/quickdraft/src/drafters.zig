@@ -612,7 +612,7 @@ pub const DFlash2Controller = struct {
         if (self.draft_cb) |cb| {
             var candidate: tree_mod.TreeDraft = .{};
             try cb(self.draft_cb_ctx.?, self, req, s.kv_pos, &candidate);
-            if (candidate.len == 0 or candidate.len > self.cfg.max_tree_nodes) {
+            if (candidate.len == 0 or candidate.len > self.cfg.max_tree_nodes or candidate.len > req.max_nodes) {
                 return DrafterError.InvalidShape;
             }
             if (candidate.nodes[0].token_id != req.anchor_token) {

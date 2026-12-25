@@ -142,6 +142,12 @@ pub const RoundSessionConfig = struct {
 
 /// Single-owner speculative round-control state machine for one decode request.
 pub const RoundSession = struct {
+    const PendingPlan = union(enum) {
+        plain,
+        copy: struct { drafts: u32, suffix: u32 },
+        draft: struct { cap: u32 },
+    };
+
     pos: u32,
     completion_tokens: u32,
     streamed: u32,
@@ -154,6 +160,7 @@ pub const RoundSession = struct {
     policy: SessionPolicy,
     depth_bounds: rounds_mod.DepthBounds,
     lookup: lookup_mod.SuffixIndex,
+    pending_plan: ?PendingPlan = null,
     finished: bool,
     finish_reason: FinishReason,
     spec_rounds: u64 = 0,
@@ -239,6 +246,12 @@ pub const RoundSession = struct {
         return !self.finished and self.streamed < self.max_tokens and self.pos < self.context_window;
     }
 
+    /// Clear any uncommitted plan returned by `planRound()` (e.g. if the caller aborts a
+    /// speculative round before GPU execution and chooses to fall back to a plain step).
+    pub fn clearPendingPlan(self: *RoundSession) void {
+        self.pending_plan = null;
+    }
+
     /// Maximum draft tokens allowed this round alongside the pending `anchor` token,
     /// respecting both remaining sink room (`max_tokens - streamed - 1` via
     /// `capAcceptedForTokenBudget`, avoiding a wasted verify row at the budget boundary)
@@ -277,19 +290,30 @@ pub const RoundSession = struct {
 
     /// Choose the authoritative plan for the next round (`.plain`, `.copy`, or `.draft`).
     /// Flushes any deferred prompt before checking `tailAgreement` / `matchBest` on active spec requests.
+    /// Records the returned plan on the session so `commitPlain` / `commitSpec` / `commitVerifyResult`
+    /// enforce matching kind and draft bounds.
     pub fn planRound(self: *RoundSession) SessionError!RoundPlan {
-        if (!self.isActive()) return .plain;
+        if (!self.isActive()) {
+            self.pending_plan = null;
+            return .plain;
+        }
         const budget = self.roundBudget();
-        if (self.arm == .off or budget == 0) return .plain;
+        if (self.arm == .off or budget == 0) {
+            self.pending_plan = .plain;
+            return .plain;
+        }
 
         // Flush deferred prompt lazily once we enter speculative planning (off TTFT).
         if (self.policy == .controlled and self.lookup.hasDeferredPrompt()) {
             self.lookup.flushDeferredPrompt() catch return SessionError.OutOfMemory;
         }
 
-        if (self.staysPlain()) return .plain;
+        if (self.staysPlain()) {
+            self.pending_plan = .plain;
+            return .plain;
+        }
 
-        return switch (self.policy) {
+        const plan: RoundPlan = switch (self.policy) {
             .plain_only => .plain,
             .unconditional_draft => blk: {
                 const block_cap = @min(self.native_block, budget);
@@ -348,9 +372,18 @@ pub const RoundSession = struct {
                 }
             },
         };
+
+        self.pending_plan = switch (plan) {
+            .plain => .plain,
+            .copy => |cp| .{ .copy = .{ .drafts = cp.drafts, .suffix = cp.suffix } },
+            .draft => |dr| .{ .draft = .{ .cap = dr.cap } },
+        };
+        return plan;
     }
 
     /// Commit a plain step that forwarded `self.anchor` and sampled `next_token`.
+    /// Refuses if an uncommitted speculative plan (`.copy`/`.draft`) is pending (call
+    /// `clearPendingPlan()` first to explicitly abort a speculative round).
     /// Indexes committed `self.anchor` (NOT `next_token`), calls `ctl.acc.idle()`, and clamps
     /// sink emission to `max_tokens -| streamed` before checking EOS.
     pub fn commitPlain(
@@ -358,12 +391,16 @@ pub const RoundSession = struct {
         next_token: i32,
         eos_tokens: []const i32,
     ) SessionError!SinkCommitPlan {
-        if (self.finished) return SessionError.InvalidState;
+        if (self.finished or self.pos >= self.context_window) return SessionError.InvalidState;
+        if (self.pending_plan) |pending| {
+            if (pending != .plain) return SessionError.InvalidState;
+        }
         if (self.policy == .controlled) {
             const anchor_u32 = [_]u32{@bitCast(self.anchor)};
             self.lookup.extend(&anchor_u32) catch return SessionError.OutOfMemory;
         }
 
+        self.pending_plan = null;
         self.pos += 1;
         self.completion_tokens += 1;
         self.plain_rounds += 1;
@@ -377,8 +414,9 @@ pub const RoundSession = struct {
 
     /// Commit a speculative round (`.copy` or `.draft`) that committed `self.anchor` plus
     /// `accepted_tokens` (`k_commit = 1 + accepted_tokens.len`) and produced `next_token`.
-    /// Clamps sink emission to `max_tokens -| streamed` BEFORE scanning EOS so out-of-budget
-    /// trailing EOS tokens never leak as `.stop`.
+    /// Enforces that `plan` matches the uncommitted plan issued by `planRound()`, that
+    /// `accepted_tokens.len` and `verified_drafts` stay within the plan's `drafts`/`cap`, and
+    /// that `pos + k_commit <= context_window` before mutating session state.
     pub fn commitSpec(
         self: *RoundSession,
         plan: *const RoundPlan,
@@ -391,8 +429,27 @@ pub const RoundSession = struct {
         if (plan.* == .plain) return SessionError.InvalidState;
         if (accepted_tokens.len + 1 > tree_mod.MAX_TREE_NODES) return SessionError.InvalidShape;
 
+        const pending = self.pending_plan orelse return SessionError.InvalidState;
+        const plan_limit: u32 = switch (pending) {
+            .plain => return SessionError.InvalidState,
+            .copy => |pcp| blk: {
+                if (plan.* != .copy) return SessionError.InvalidState;
+                if (plan.copy.drafts != pcp.drafts or plan.copy.suffix != pcp.suffix) {
+                    return SessionError.InvalidState;
+                }
+                break :blk pcp.drafts;
+            },
+            .draft => |pdr| blk: {
+                if (plan.* != .draft) return SessionError.InvalidState;
+                if (plan.draft.cap != pdr.cap) return SessionError.InvalidState;
+                break :blk pdr.cap;
+            },
+        };
+
         const acc: u32 = @intCast(accepted_tokens.len);
+        if (acc > plan_limit or verified_drafts > plan_limit) return SessionError.InvalidShape;
         const k_commit: u32 = 1 + acc;
+        if (self.pos + k_commit > self.context_window) return SessionError.InvalidShape;
 
         // Index only committed tokens (`[anchor] ++ accepted_tokens`), never `next_token`,
         // and only when the policy can read the index (`.controlled`).
@@ -403,6 +460,7 @@ pub const RoundSession = struct {
             self.lookup.extend(committed_u32[0..k_commit]) catch return SessionError.OutOfMemory;
         }
 
+        self.pending_plan = null;
         self.pos += k_commit;
         self.completion_tokens += k_commit;
         self.spec_rounds += 1;

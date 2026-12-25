@@ -2612,16 +2612,25 @@ test "quickdraft.session (#1100 PR3): SamplingProfile, boundary terminations, co
         // Non-copy draft keeps session's opt-in acceptance mode.
         try std.testing.expect(sess.effectiveAcceptanceMode(&p2) == .typical);
 
-        // Commit 2 accepted drafts (301, 302) + trailing next_token == EOS (999).
-        // Remaining room = max_tokens(6) - streamed(4) = 2 -> clamps BEFORE EOS scan!
-        // Must emit [301, 302] and terminate with .length (NOT .stop)!
-        const c2 = try sess.commitSpec(&p2, &.{ 301, 302 }, 999, 2, &.{999});
+        // PR 5b plan-authority enforcement:
+        // - Refuses acc > plan.draft.cap (2 > 1) and verified_drafts > cap without mutating state.
+        // - Refuses forged plan kind (.copy instead of .draft) and plain commit while .draft is pending.
+        try std.testing.expectError(qd.SessionError.InvalidShape, sess.commitSpec(&p2, &.{ 301, 302 }, 999, 1, &.{999}));
+        try std.testing.expectError(qd.SessionError.InvalidShape, sess.commitSpec(&p2, &.{301}, 302, 2, &.{999}));
+        const forged_copy = qd.RoundPlan{ .copy = .{ .drafts = 1, .suffix = 16, .tree = .{} } };
+        try std.testing.expectError(qd.SessionError.InvalidState, sess.commitSpec(&forged_copy, &.{301}, 302, 1, &.{999}));
+        try std.testing.expectError(qd.SessionError.InvalidState, sess.commitPlain(301, &.{999}));
+        try std.testing.expectEqual(@as(u32, 4), sess.streamed);
+
+        // Valid commit within plan cap (1 accepted draft + bonus 302): emits [301, 302], ends .length!
+        const c2 = try sess.commitSpec(&p2, &.{301}, 302, 1, &.{999});
         try std.testing.expectEqualSlices(i32, &.{ 301, 302 }, c2.emittedTokens());
         try std.testing.expect(!c2.hit_eos);
         try std.testing.expectEqual(qd.FinishReason.length, c2.finish_reason);
         try std.testing.expect(!sess.isActive());
         try std.testing.expectEqual(@as(u32, 6), sess.streamed);
         try std.testing.expectError(qd.SessionError.InvalidState, sess.commitPlain(400, &.{999}));
+        try std.testing.expectError(qd.SessionError.InvalidState, sess.commitSpec(&p2, &.{301}, 302, 1, &.{999}));
     }
 
     // 6. Plain step indexes committed anchor (NOT next_token) and fades losing acceptance via idle().
@@ -2643,6 +2652,8 @@ test "quickdraft.session (#1100 PR3): SamplingProfile, boundary terminations, co
 
         const p_init = try sess.planRound();
         try std.testing.expect(p_init == .draft);
+        // Explicit abort clears the pending draft plan so plain fallback is legal.
+        sess.clearPendingPlan();
         // Drive acceptance down to 0 so staysPlain becomes true.
         for (0..30) |_| sess.policy.controlled.acc.observe(7, 0);
         try std.testing.expect(sess.staysPlain());
@@ -2866,6 +2877,11 @@ test "quickdraft.drafters (PR 5): MtpController depth_bounds, callback drafting 
     try df.drafter().draft(.{ .slot_handle = h_df, .anchor_token = 55, .max_nodes = 8 }, &df_tree);
     try std.testing.expectEqual(@as(u16, 3), df_tree.len);
     try std.testing.expectEqual(@as(i32, 57), df_tree.nodes[2].token_id);
+    // Callback returning more nodes than req.max_nodes is refused cleanly.
+    try std.testing.expectError(
+        qd.DrafterError.InvalidShape,
+        df.drafter().draft(.{ .slot_handle = h_df, .anchor_token = 55, .max_nodes = 2 }, &df_tree),
+    );
     df.clearDraftCallback();
 }
 
@@ -3053,8 +3069,19 @@ test "quickdraft.c_abi (PR 5): additive ABI v3 layout pins, controllers, pool re
     try std.testing.expectEqual(c.QD_OK, c.qd_verify_greedy(plan_tree, &argmax, argmax.len, &eos_arr, eos_arr.len, 0, &vr));
 
     var commit1: c.QdSinkCommitPlan = .{};
+    // Forged C plan (tampered kind or cap) and duplicate commit without re-planning are refused.
+    var bad_plan = plan;
+    bad_plan.kind = c.QD_ROUND_PLAN_DRAFT;
+    try std.testing.expectEqual(
+        c.QD_ERR_INVALID_STATE,
+        c.qd_round_session_commit_verify(sess, &bad_plan, &vr, plan.drafts_or_cap, &eos_arr, eos_arr.len, &commit1),
+    );
     try std.testing.expectEqual(
         c.QD_OK,
+        c.qd_round_session_commit_verify(sess, &plan, &vr, plan.drafts_or_cap, &eos_arr, eos_arr.len, &commit1),
+    );
+    try std.testing.expectEqual(
+        c.QD_ERR_INVALID_STATE,
         c.qd_round_session_commit_verify(sess, &plan, &vr, plan.drafts_or_cap, &eos_arr, eos_arr.len, &commit1),
     );
     try std.testing.expectEqual(@as(u32, 3), commit1.emitted_len);
