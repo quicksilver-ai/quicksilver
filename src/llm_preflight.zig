@@ -12,6 +12,7 @@ const std = @import("std");
 const op_contract = @import("op_contract");
 const qs = @import("root.zig");
 const llm = @import("llm.zig");
+const llm_linear = @import("llm_linear.zig");
 const kg = qs.kernel_groups;
 const devmatch = kg.devmatch;
 const Error = qs.Error;
@@ -278,6 +279,50 @@ pub fn preflightWithRegistry(
 
     const order_bit = mathOrderBit(order);
     for (required) |r| {
+        const is_kgdag_linear = r.op == .linear and
+            (r.linear_prologue != .none or r.linear_epilogue != .none or
+                r.weight_format == .int8_b256f or r.weight_format == .hint4l_g16_h256);
+        if (is_kgdag_linear) {
+            if (backend != .metal) {
+                return fail(r, backend, .unsupported_backend, "fused KGDAG linear kernels require Metal with Apple10+ NAX support");
+            }
+            if (order != .fast_lossless) {
+                return fail(r, backend, .unsupported_math_order, "fused KGDAG linear kernels require MathOrder.fast_lossless");
+            }
+            const wf = r.weight_format orelse .bf16_nt;
+            const meta = llm_linear.lookupLinearKernel(wf, r.linear_prologue, r.linear_epilogue, false) orelse {
+                return fail(r, backend, .unsupported_op, "no fused KGDAG linear kernel matches this (weight_format, prologue, epilogue) combination");
+            };
+            const want_dt: qs.DType = if (meta.prologue == .int8_scales) .int8 else .bfloat16;
+            if (r.dtype != want_dt) {
+                return fail(r, backend, .unsupported_dtype, "activation dtype does not match the resolved KGDAG linear kernel");
+            }
+            if (r.state_mode != .none) {
+                return fail(r, backend, .unsupported_state_mode, "linear operation does not accept a cache or recurrent state mode");
+            }
+            if (profile.features.len > 0) {
+                const need_feat: []const u8 = switch (meta.group) {
+                    .nax_bf16 => "nax_bf16",
+                    .nax_int8 => "nax_int8",
+                };
+                var has_nax = false;
+                for (profile.features) |feat| {
+                    if (std.mem.eql(u8, feat, need_feat) or std.mem.eql(u8, feat, "nax")) {
+                        has_nax = true;
+                        break;
+                    }
+                }
+                if (!has_nax) {
+                    return fail(r, backend, .unsupported_op, "device profile lacks the NAX feature required for this fused KGDAG linear kernel");
+                }
+            }
+            if (validateMaxShape(backend, r)) |shape_err| return shape_err;
+            continue;
+        }
+        if (r.linear_prologue != .none or r.linear_epilogue != .none) {
+            return fail(r, backend, .unsupported_op, "linear prologue and epilogue options are only valid on Op.linear");
+        }
+
         const probe = (try reg.probeKernel(profile, null, .{
             .op_id = opId(r.op),
             .min_contract = LLM_CONTRACT_VERSION,

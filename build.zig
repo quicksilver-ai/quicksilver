@@ -470,12 +470,18 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         break :blk stub_wf.add("fusion_metal_units_stub.zig",
             \\pub const MathMode = enum { fast, precise, mlx_safe };
             \\pub const MetalStd = enum { metal3_2, metal4_0 };
+            \\pub const BufferSlot = struct {
+            \\    name: []const u8,
+            \\    index: u32,
+            \\};
             \\pub const UnitSpec = struct {
             \\    name: []const u8,
             \\    fn_name: [:0]const u8,
             \\    source: []const u8,
             \\    modes: []const MathMode,
             \\    metal_std: MetalStd,
+            \\    buffers: []const BufferSlot = &.{},
+            \\    params_buffer_index: ?u32 = null,
             \\};
             \\pub const units = [_]UnitSpec{};
             \\

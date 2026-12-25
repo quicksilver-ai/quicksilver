@@ -1226,7 +1226,7 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
 
         // Step 1 uses weight handle A.
         var step = try qs.llm.Step.begin(&ctx, &scratch);
-        const y_a = try step.linear(x.tensor, wa);
+        const y_a = try step.linear(x.tensor, wa, .{});
         try step.submit();
         _ = try step.wait();
         // Q4-G64 dequant is exact in FP32 and the GEMV kernel splits K across 8 lanes, reducing
@@ -1253,7 +1253,7 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
 
         // Rebinding a weight handle between steps: the same step path given handle B yields B's result.
         var step2 = try qs.llm.Step.begin(&ctx, &scratch);
-        const y_b = try step2.linear(x.tensor, wb);
+        const y_b = try step2.linear(x.tensor, wb, .{});
         try step2.submit();
         _ = try step2.wait();
         for (0..M) |mi| {
@@ -1278,16 +1278,16 @@ test "gpu: L1.3 qs.llm.Step.linear Q4-G64, weight handle rebind and failed-step 
         // and the next step still matches the oracle.
         var bad = try qs.llm.Step.begin(&ctx, &scratch);
         const mark_before = scratch.mark();
-        _ = try bad.linear(x.tensor, wa);
+        _ = try bad.linear(x.tensor, wa, .{});
         try bad.submit();
         try std.testing.expectError(error.CommandBufferCommitFailed, bad.submit());
-        try std.testing.expectError(error.EncoderBeginFailed, bad.linear(x.tensor, wa));
+        try std.testing.expectError(error.EncoderBeginFailed, bad.linear(x.tensor, wa, .{}));
         _ = try bad.wait();
         bad.deinit();
         try std.testing.expectEqual(mark_before.offset, scratch.mark().offset);
 
         var step3 = try qs.llm.Step.begin(&ctx, &scratch);
-        const y_a2 = try step3.linear(x.tensor, wa);
+        const y_a2 = try step3.linear(x.tensor, wa, .{});
         try step3.submit();
         _ = try step3.wait();
         for (0..M) |mi| {
@@ -1706,11 +1706,11 @@ test "gpu: L1.4 qs.llm.Step.linear bf16_nt/bf16_nn parity vs llm_ref" {
         const w_nn = try case.input("w_nn", .bfloat16, &.{ d.K, d.N }, .{ .layout = step_pack });
 
         var s1 = try qs.llm.Step.begin(&ctx, &scratch);
-        const y_nt = try s1.linear(x.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor });
+        const y_nt = try s1.linear(x.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, .{});
         try s1.submit();
         _ = try s1.wait();
         var s2 = try qs.llm.Step.begin(&ctx, &scratch);
-        const y_nn = try s2.linear(x.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor });
+        const y_nn = try s2.linear(x.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, .{});
         try s2.submit();
         _ = try s2.wait();
 

@@ -100,9 +100,9 @@ test "native llm: feed-forward prefill and decode match direct dispatch" {
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
         const normalized = try step.rmsNorm(x.tensor, n.tensor, 1e-5);
-        const gate_up = try step.linear(normalized, .{ .format = .bf16_nt, .weight = up.tensor });
+        const gate_up = try step.linear(normalized, .{ .format = .bf16_nt, .weight = up.tensor }, .{});
         const hidden = try step.gated(gate_up, .silu);
-        const result = try step.add(x.tensor, try step.linear(hidden, .{ .format = .bf16_nt, .weight = down.tensor }));
+        const result = try step.add(x.tensor, try step.linear(hidden, .{ .format = .bf16_nt, .weight = down.tensor }, .{}));
         try std.testing.expectEqual(enc.dispatch_count, step.enc.dispatch_count);
         try step.submit();
         try std.testing.expectError(error.CommandBufferCommitFailed, step.submit());
@@ -3936,5 +3936,524 @@ test "gpu: #225 Lane B KvPool.replay (full batch, padded B/S inert rows, live GP
     _ = try pool.end(seq2, 0, null);
     try pool.close();
     try led.close();
+    try case.finish();
+}
+
+test "gpu: Step.linear KGDAG prologue/epilogue dispatch (nax_bf16 & nax_int8) bit-exact vs direct dispatch and fail-closed refusals" {
+    const nax_bf16 = @import("quickgroup_nax_bf16");
+    const nax_int8 = @import("quickgroup_nax_int8");
+
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1110_a501 });
+    defer case.deinit();
+    var scratch = try case.stepScratch(16 * 1024 * 1024);
+    defer scratch.deinit();
+    const pack: test_operands.LayoutSpec = .packed_no_contract;
+
+    const d = try case.dims(.{ .M_SM = 5, .M_BG = 70, .N = 128, .K = 512, .KW = 64, .G64 = 8, .KH = 256, .NB = 2 });
+    const NB: i32 = d.NB;
+
+    const x_sm = try case.input("x_sm", .bfloat16, &.{ d.M_SM, d.K }, .{ .layout = pack });
+    const x_bg = try case.input("x_bg", .bfloat16, &.{ d.M_BG, d.K }, .{ .layout = pack });
+    const w_nt = try case.input("w_nt", .bfloat16, &.{ d.N, d.K }, .{ .layout = pack });
+    const w_nn = try case.input("w_nn", .bfloat16, &.{ d.K, d.N }, .{ .layout = pack });
+    const res_sm = try case.input("res_sm", .bfloat16, &.{ d.M_SM, d.N }, .{ .layout = pack });
+    const res_bg = try case.input("res_bg", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
+    const bias = try case.input("bias", .bfloat16, &.{d.N}, .{ .layout = pack });
+
+    const q4_c = try case.input("q4_c", .uint32, &.{ d.N, d.KW }, .{ .layout = pack });
+    const q4_s = try case.input("q4_s", .bfloat16, &.{ d.N, d.G64 }, .{ .layout = pack });
+    const q4_b = try case.input("q4_b", .bfloat16, &.{ d.N, d.G64 }, .{ .layout = pack });
+
+    const x_i8 = try case.input("x_i8", .int8, &.{ d.M_BG, d.K }, .{ .layout = pack });
+    const x_i8_s = try case.input("x_i8_s", .float32, &.{ NB, d.M_BG }, .{ .layout = pack });
+    const w_i8_q = try case.input("w_i8_q", .int8, &.{ d.N, d.K }, .{ .layout = pack });
+    const w_i8_s = try case.input("w_i8_s", .float32, &.{ NB, d.N }, .{ .layout = pack });
+    const w_h4_p = try case.input("w_h4_p", .uint8, &.{ d.N, d.KH }, .{ .layout = pack });
+    const w_h4_m = try case.input("w_h4_m", .uint64, &.{ d.N, NB }, .{ .layout = pack });
+
+    const w_nt_desc: qs.llm.Weight = .{ .format = .bf16_nt, .weight = w_nt.tensor };
+    const w_nn_desc: qs.llm.Weight = .{ .format = .bf16_nn, .weight = w_nn.tensor };
+    const w_q4_desc: qs.llm.Weight = .{ .format = .q4_g64_affine, .weight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor };
+    const w_i8_desc: qs.llm.Weight = .{ .format = .int8_b256f, .weight = w_i8_q.tensor, .scales = w_i8_s.tensor };
+    const w_h4_desc: qs.llm.Weight = .{ .format = .hint4l_g16_h256, .weight = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor };
+
+    // On non-NAX hosts (or QS_TEST_HIDE_NAX=1), fused KGDAG linear MUST fail closed with 0 dispatches & 0 scratch used.
+    if (!ctx.dev.info.supportsNax()) {
+        var st = try qs.llm.Step.begin(&ctx, &scratch);
+        defer st.deinit();
+        const used0 = scratch.used();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, st.linear(x_sm.tensor, w_nt_desc, .{ .epilogue = .{ .residual_add = res_sm.tensor } }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, st.linear(x_i8.tensor, w_i8_desc, .{ .prologue = .{ .int8_scales = x_i8_s.tensor }, .epilogue = .{ .bias_add = bias.tensor } }));
+        try std.testing.expectEqual(used0, scratch.used());
+        try std.testing.expectEqual(@as(u32, 0), st.enc.dispatch_count);
+        try case.finish();
+        return;
+    }
+
+    // 1. Fail-closed refusals on live NAX GPU: 0 dispatches, 0 scratch bytes consumed.
+    {
+        var st = try qs.llm.Step.begin(&ctx, &scratch);
+        defer st.deinit();
+        const used0 = scratch.used();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, st.linear(x_sm.tensor, w_nt_desc, .{ .prologue = .{ .rms_norm = .{ .eps = 1e-5 } } }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, st.linear(x_sm.tensor, w_nn_desc, .{ .epilogue = .{ .residual_add = res_sm.tensor } }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, st.linear(x_sm.tensor, w_nt_desc, .{ .epilogue = .silu }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, st.linear(x_sm.tensor, w_q4_desc, .{ .epilogue = .{ .bias_add = bias.tensor } }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, st.linear(x_i8.tensor, w_i8_desc, .{ .prologue = .{ .int8_scales = x_i8_s.tensor }, .epilogue = .{ .residual_add = res_bg.tensor } }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, st.linear(x_i8.tensor, w_h4_desc, .{ .prologue = .{ .int8_scales = x_i8_s.tensor }, .epilogue = .{ .bias_add = bias.tensor } }));
+        try std.testing.expectEqual(used0, scratch.used());
+        try std.testing.expectEqual(@as(u32, 0), st.enc.dispatch_count);
+    }
+
+    // 2. Direct reference outputs via quickgroup-nax-bf16 and quickgroup-nax-int8 dispatch APIs.
+    const ref_nt_res_sm = try case.output("ref_nt_res_sm", .bfloat16, &.{ d.M_SM, d.N }, .{ .layout = pack });
+    const ref_nt_res_bg = try case.output("ref_nt_res_bg", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
+    const ref_nt_bias_bg = try case.output("ref_nt_bias_bg", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
+    const ref_q4_res_bg = try case.output("ref_q4_res_bg", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
+    const ref_q4_silu_sm = try case.output("ref_q4_silu_sm", .bfloat16, &.{ d.M_SM, d.N }, .{ .layout = pack });
+    const ref_q4_silu_bg = try case.output("ref_q4_silu_bg", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
+    const ref_i8_b256f = try case.output("ref_i8_b256f", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
+    const ref_i8_bias = try case.output("ref_i8_bias", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
+    const ref_w8a16 = try case.output("ref_w8a16", .bfloat16, &.{ d.M_SM, d.N }, .{ .layout = pack });
+    const ref_h4_res_gemm = try case.output("ref_h4_res_gemm", .bfloat16, &.{ d.M_BG, d.N }, .{ .layout = pack });
+    const ref_h4_res_gemv = try case.output("ref_h4_res_gemv", .bfloat16, &.{ d.M_SM, d.N }, .{ .layout = pack });
+
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .narrow_bm16, x_sm.tensor, .{ .dense_bf16_nt = .{ .weight = w_nt.tensor } }, .{ .residual_add = .{ .residual = res_sm.tensor } }, ref_nt_res_sm.tensor);
+        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .dense_bf16_nt = .{ .weight = w_nt.tensor } }, .{ .residual_add = .{ .residual = res_bg.tensor } }, ref_nt_res_bg.tensor);
+        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .dense_bf16_nt = .{ .weight = w_nt.tensor } }, .{ .bias_add = .{ .bias = bias.tensor } }, ref_nt_bias_bg.tensor);
+        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .mlx_q4_g64 = .{ .qweight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor } }, .{ .residual_add = .{ .residual = res_bg.tensor } }, ref_q4_res_bg.tensor);
+        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .narrow_bm16, x_sm.tensor, .{ .mlx_q4_g64 = .{ .qweight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor } }, .silu, ref_q4_silu_sm.tensor);
+        _ = try nax_bf16.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .matmul_bm64, x_bg.tensor, .{ .mlx_q4_g64 = .{ .qweight = q4_c.tensor, .scales = q4_s.tensor, .biases = q4_b.tensor } }, .silu, ref_q4_silu_bg.tensor);
+
+        _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .none, ref_i8_b256f.tensor);
+        _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .{ .bias_add = .{ .bias = bias.tensor } }, ref_i8_bias.tensor);
+        _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .bf16 = .{ .data = x_sm.tensor } }, .{ .w8a16_b256f = .{ .qweight = w_i8_q.tensor, .scales = w_i8_s.tensor } }, .none, ref_w8a16.tensor);
+        _ = try nax_int8.dispatch.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = x_i8.tensor, .scales = x_i8_s.tensor } }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .{ .residual_add = .{ .residual = res_bg.tensor } }, ref_h4_res_gemm.tensor);
+        _ = try nax_int8.dispatch.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = x_sm.tensor }, .{ .hint4l_g16_h256 = .{ .packed_nibbles = w_h4_p.tensor, .mscales = w_h4_m.tensor, .scales = w_i8_s.tensor } }, .{ .residual_add = .{ .residual = res_sm.tensor } }, ref_h4_res_gemv.tensor);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // 3. Execute all 11 fused KGDAG compositions through `qs.llm.Step.linear` and prove 0-ULP bit-exact parity
+    //    and zero runtime Metal JIT compiles (hits AOT precompiled `.metallib` entries).
+    const precompiled_metallibs = @import("precompiled_metallibs");
+    const rt_jit_before = ctx.dev.runtimeCompileCount();
+    var st = try qs.llm.Step.begin(&ctx, &scratch);
+    defer st.deinit();
+    const y_nt_res_sm = try st.linear(x_sm.tensor, w_nt_desc, .{ .epilogue = .{ .residual_add = res_sm.tensor } });
+    const y_nt_res_bg = try st.linear(x_bg.tensor, w_nt_desc, .{ .epilogue = .{ .residual_add = res_bg.tensor } });
+    const y_nt_bias_bg = try st.linear(x_bg.tensor, w_nt_desc, .{ .epilogue = .{ .bias_add = bias.tensor } });
+    const y_q4_res_bg = try st.linear(x_bg.tensor, w_q4_desc, .{ .epilogue = .{ .residual_add = res_bg.tensor } });
+    const y_q4_silu_sm = try st.linear(x_sm.tensor, w_q4_desc, .{ .epilogue = .silu });
+    const y_q4_silu_bg = try st.linear(x_bg.tensor, w_q4_desc, .{ .epilogue = .silu });
+    const y_i8_b256f = try st.linear(x_i8.tensor, w_i8_desc, .{ .prologue = .{ .int8_scales = x_i8_s.tensor } });
+    const y_i8_bias = try st.linear(x_i8.tensor, w_i8_desc, .{ .prologue = .{ .int8_scales = x_i8_s.tensor }, .epilogue = .{ .bias_add = bias.tensor } });
+    const y_w8a16 = try st.linear(x_sm.tensor, w_i8_desc, .{});
+    const y_h4_res_gemm = try st.linear(x_i8.tensor, w_h4_desc, .{ .prologue = .{ .int8_scales = x_i8_s.tensor }, .epilogue = .{ .residual_add = res_bg.tensor } });
+    const y_h4_res_gemv = try st.linear(x_sm.tensor, w_h4_desc, .{ .epilogue = .{ .residual_add = res_sm.tensor } });
+    try std.testing.expectEqual(@as(u32, 11), st.enc.dispatch_count);
+    try std.testing.expectEqual(@as(u32, 9), st.fusionStats().fusions_applied);
+    if (precompiled_metallibs.precompile_enabled) {
+        try std.testing.expectEqual(rt_jit_before, ctx.dev.runtimeCompileCount());
+    }
+    try st.submit();
+    _ = try st.wait();
+
+    try ref_nt_res_sm.expectEqual(u16, y_nt_res_sm.hostSlice(u16).?);
+    try ref_nt_res_bg.expectEqual(u16, y_nt_res_bg.hostSlice(u16).?);
+    try ref_nt_bias_bg.expectEqual(u16, y_nt_bias_bg.hostSlice(u16).?);
+    try ref_q4_res_bg.expectEqual(u16, y_q4_res_bg.hostSlice(u16).?);
+    try ref_q4_silu_sm.expectEqual(u16, y_q4_silu_sm.hostSlice(u16).?);
+    try ref_q4_silu_bg.expectEqual(u16, y_q4_silu_bg.hostSlice(u16).?);
+    try ref_i8_b256f.expectEqual(u16, y_i8_b256f.hostSlice(u16).?);
+    try ref_i8_bias.expectEqual(u16, y_i8_bias.hostSlice(u16).?);
+    try ref_w8a16.expectEqual(u16, y_w8a16.hostSlice(u16).?);
+    try ref_h4_res_gemm.expectEqual(u16, y_h4_res_gemm.hostSlice(u16).?);
+    try ref_h4_res_gemv.expectEqual(u16, y_h4_res_gemv.hostSlice(u16).?);
+
+    try case.finish();
+}
+
+test "gpu: minimal native LLM engine fixture — same source on generic vs tuned recipe produces identical logits and greedy tokens" {
+    const alloc = std.testing.allocator;
+    const qd = qs.quickdevice;
+    const llm = qs.llm;
+
+    var ctx = qs.Context.init(alloc) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1110_e401 });
+    defer case.deinit();
+    const pack: test_operands.LayoutSpec = .packed_no_contract;
+
+    // Tiny portable 2-layer dense transformer decoder written purely against `qs.llm` (zero backend branches).
+    const Config = struct {
+        vocab: i32 = 32,
+        hidden: i32 = 64,
+        inter: i32 = 64,
+        layers: usize = 2,
+        hq: u32 = 4,
+        hkv: u32 = 2,
+        head_dim: u32 = 16,
+        page_size: u32 = 8,
+        num_pages: u32 = 8,
+        eps: f32 = 1e-5,
+    };
+    const cfg: Config = .{};
+    const qkv_out: i32 = @intCast((cfg.hq + 2 * cfg.hkv) * cfg.head_dim); // 128
+
+    const LayerWeights = struct {
+        attn_norm: qs.Tensor,
+        qkv_proj: llm.Weight,
+        o_proj: llm.Weight,
+        ffn_norm: qs.Tensor,
+        gate_up: llm.Weight,
+        down_proj: llm.Weight,
+    };
+
+    const RecipeTuning = struct {
+        recipe_name: []const u8,
+        step_fusion: bool,
+    };
+
+    const MinimalEngine = struct {
+        ctx: *qs.Context,
+        tuning: RecipeTuning,
+        embed: qs.Tensor,
+        layers: [cfg.layers]LayerWeights,
+        final_norm: qs.Tensor,
+        lm_head: llm.Weight,
+        ledger: qs.kv.Ledger,
+        kv_pool: qs.kv.KvPool,
+        scratch: qs.Arena,
+
+        fn requirements() [10]llm.Requirement {
+            return .{
+                .{ .layer = 0, .op = .gather, .dtype = .bfloat16 },
+                .{ .layer = 0, .op = .rms_norm, .dtype = .bfloat16 },
+                .{ .layer = 0, .op = .linear, .dtype = .bfloat16, .weight_format = .bf16_nt },
+                .{ .layer = 0, .op = .append_kv, .dtype = .bfloat16, .state_mode = .paged_kv },
+                .{ .layer = 0, .op = .attention, .dtype = .bfloat16, .state_mode = .paged_kv },
+                .{ .layer = 0, .op = .gated, .dtype = .bfloat16 },
+                .{ .layer = 0, .op = .add, .dtype = .bfloat16 },
+                .{ .layer = 1, .op = .linear, .dtype = .bfloat16, .weight_format = .bf16_nt },
+                .{ .layer = 1, .op = .attention, .dtype = .bfloat16, .state_mode = .paged_kv },
+                .{ .layer = 1, .op = .cast, .dtype = .bfloat16 },
+            };
+        }
+
+        fn init(
+            a: std.mem.Allocator,
+            c: *qs.Context,
+            test_case: *test_operands.Case,
+            tuning: RecipeTuning,
+            embed: qs.Tensor,
+            layers: [cfg.layers]LayerWeights,
+            final_norm: qs.Tensor,
+            lm_head: llm.Weight,
+        ) !@This() {
+            // Mandatory preflight BEFORE allocating persistent KV cache or scratch arena (#111).
+            const reqs = requirements();
+            if (llm.preflight(c.dev.vt.kind, c.dev.defaultOrder(), &reqs) != null) {
+                return qs.Error.UnsupportedOperation;
+            }
+            const bpp = try qs.kv.KvPool.bytesPerPage(.{
+                .num_layers = cfg.layers,
+                .num_kv_heads = cfg.hkv,
+                .head_dim = cfg.head_dim,
+            }, cfg.page_size);
+            var led = try qs.kv.Ledger.init(a, .{
+                .max_slots = 2,
+                .num_pages = cfg.num_pages,
+                .page_size = cfg.page_size,
+                .bytes_per_page = bpp,
+                .state_kinds = .attention_only,
+                .enforce_owner_thread = true,
+            });
+            errdefer led.deinit();
+            var scratch = try test_case.stepScratch(8 * 1024 * 1024);
+            errdefer scratch.deinit();
+            return .{
+                .ctx = c,
+                .tuning = tuning,
+                .embed = embed,
+                .layers = layers,
+                .final_norm = final_norm,
+                .lm_head = lm_head,
+                .ledger = led,
+                .kv_pool = undefined,
+                .scratch = scratch,
+            };
+        }
+
+        fn bindPool(self: *@This(), a: std.mem.Allocator) !void {
+            self.kv_pool = try qs.kv.KvPool.init(a, self.ctx, &self.ledger, .{
+                .num_layers = cfg.layers,
+                .num_kv_heads = cfg.hkv,
+                .head_dim = cfg.head_dim,
+            });
+        }
+
+        fn deinit(self: *@This()) void {
+            self.kv_pool.deinit();
+            self.ledger.deinit();
+            self.scratch.deinit();
+        }
+
+        const StepOut = struct {
+            logits_bf16: [cfg.vocab]u16,
+            logits_f32: [cfg.vocab]f32,
+            greedy_token: i32,
+            stats: llm.FusionStats,
+        };
+
+        /// Same forward pass source executed on BOTH generic and tuned recipes.
+        fn forward(
+            self: *@This(),
+            seq: qs.kv.SeqHandle,
+            tokens: []const i32,
+            ids_t: qs.Tensor,
+            pos_t: qs.Tensor,
+        ) !StepOut {
+            const seq_len: i32 = @intCast(tokens.len);
+            var step = if (self.tuning.step_fusion)
+                try llm.Step.beginFused(self.ctx, &self.scratch)
+            else
+                try llm.Step.begin(self.ctx, &self.scratch);
+            defer step.deinit();
+
+            const lease = try step.bindKv(&self.kv_pool, &.{.{
+                .seq = seq,
+                .append = @intCast(tokens.len),
+                .tokens = tokens,
+            }}, .{});
+
+            const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+            var x = try step.gather(self.embed, ids_t);
+            for (0..cfg.layers) |li| {
+                const lw = self.layers[li];
+                const h_attn = try step.rmsNorm(x, lw.attn_norm, cfg.eps);
+                const qkv = try step.linear(h_attn, lw.qkv_proj, .{});
+                const q_rot = try step.ropePagedAppend(lease, @intCast(li), qkv, null, null, pos_t, .{
+                    .hq = cfg.hq,
+                    .rope_dims = cfg.head_dim,
+                });
+                const q_4d = try step.view(q_rot, &.{ 1, seq_len, @intCast(cfg.hq), @intCast(cfg.head_dim) });
+                const attn_4d = try step.pagedAttention(lease, @intCast(li), q_4d, .{
+                    .scale = attn_scale,
+                    .is_causal = true,
+                });
+                const attn_2d = try step.view(attn_4d, &.{ seq_len, cfg.hidden });
+                const o = try step.linear(attn_2d, lw.o_proj, .{});
+                x = try step.add(x, o);
+
+                // `add -> rmsNorm` automatically fuses into single-launch `rmsNormResidual` on tuned recipe!
+                const h_ffn = try step.rmsNorm(x, lw.ffn_norm, cfg.eps);
+                const pair = try step.linear(h_ffn, lw.gate_up, .{});
+                const hidden = try step.gated(pair, .silu);
+                const down = try step.linear(hidden, lw.down_proj, .{});
+                x = try step.add(x, down);
+            }
+            const last_row = try step.slice(x, tokens.len - 1, 1);
+            const normed_last = try step.rmsNorm(last_row, self.final_norm, cfg.eps);
+            const logits_bf = try step.linear(normed_last, self.lm_head, .{});
+            const logits_f32 = try step.cast(logits_bf, .float32);
+
+            try step.submit();
+            _ = try step.wait();
+
+            var out: StepOut = .{
+                .logits_bf16 = undefined,
+                .logits_f32 = undefined,
+                .greedy_token = 0,
+                .stats = step.fusionStats(),
+            };
+            @memcpy(&out.logits_bf16, logits_bf.hostSlice(u16).?[0..cfg.vocab]);
+            @memcpy(&out.logits_f32, logits_f32.hostSlice(f32).?[0..cfg.vocab]);
+
+            var best_idx: usize = 0;
+            var best_val: f32 = out.logits_f32[0];
+            for (1..@as(usize, @intCast(cfg.vocab))) |vi| {
+                if (out.logits_f32[vi] > best_val) {
+                    best_val = out.logits_f32[vi];
+                    best_idx = vi;
+                }
+            }
+            out.greedy_token = @intCast(best_idx);
+            return out;
+        }
+    };
+
+    // Build shared immutable weights once.
+    const embed_op = try case.input("embed", .bfloat16, &.{ cfg.vocab, cfg.hidden }, .{ .layout = pack });
+    const fn_op = try case.input("final_norm", .bfloat16, &.{cfg.hidden}, .{ .layout = pack });
+    const head_op = try case.input("lm_head", .bfloat16, &.{ cfg.vocab, cfg.hidden }, .{ .layout = pack });
+    var layer_weights: [cfg.layers]LayerWeights = undefined;
+    const names = [cfg.layers][6][]const u8{
+        .{ "l0_an", "l0_qkv", "l0_o", "l0_fn", "l0_gu", "l0_dn" },
+        .{ "l1_an", "l1_qkv", "l1_o", "l1_fn", "l1_gu", "l1_dn" },
+    };
+    for (0..cfg.layers) |li| {
+        const an = try case.input(names[li][0], .bfloat16, &.{cfg.hidden}, .{ .layout = pack });
+        const qkv = try case.input(names[li][1], .bfloat16, &.{ qkv_out, cfg.hidden }, .{ .layout = pack });
+        const o = try case.input(names[li][2], .bfloat16, &.{ cfg.hidden, cfg.hidden }, .{ .layout = pack });
+        const ffn_n = try case.input(names[li][3], .bfloat16, &.{cfg.hidden}, .{ .layout = pack });
+        const gu = try case.input(names[li][4], .bfloat16, &.{ cfg.inter * 2, cfg.hidden }, .{ .layout = pack });
+        const dn = try case.input(names[li][5], .bfloat16, &.{ cfg.hidden, cfg.inter }, .{ .layout = pack });
+        layer_weights[li] = .{
+            .attn_norm = an.tensor,
+            .qkv_proj = .{ .format = .bf16_nt, .weight = qkv.tensor },
+            .o_proj = .{ .format = .bf16_nt, .weight = o.tensor },
+            .ffn_norm = ffn_n.tensor,
+            .gate_up = .{ .format = .bf16_nt, .weight = gu.tensor },
+            .down_proj = .{ .format = .bf16_nt, .weight = dn.tensor },
+        };
+    }
+
+    // Resolve generic (`metal/default`) and tuned (`metal/apple10`) recipes through `quickdevice.recipes`.
+    const generic_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  description: "Generic Metal recipe"
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  required_features: [simdgroup_matrix]
+        \\serve:
+        \\  engine_options:
+        \\    step_fusion: false
+        \\
+    ;
+    const tuned_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: default
+        \\  description: "Tuned Apple10 Metal recipe"
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\  required_features: [simdgroup_matrix]
+        \\serve:
+        \\  engine_options:
+        \\    step_fusion: true
+        \\
+    ;
+    const rbufs = [_]qd.RecipeBuffer{
+        .{ .path = "recipes/metal/default.yaml", .bytes = generic_yaml },
+        .{ .path = "recipes/metal/apple10.yaml", .bytes = tuned_yaml },
+    };
+    var diag: qd.SelectDiagnostic = .{};
+    var rset = try qd.recipes.loadRecipesWithBuffers(alloc, std.testing.io, &rbufs, &.{}, "serve", null);
+    defer rset.deinit(alloc);
+
+    var prof_generic: qd.DeviceProfile = .{};
+    defer prof_generic.deinit(alloc);
+    try prof_generic.setField(alloc, .vendor, .apple, .host);
+    try prof_generic.setField(alloc, .os, .macos, .host);
+    try prof_generic.setField(alloc, .arch, .arm64, .host);
+    try prof_generic.setField(alloc, .gpu_family, "apple9", .metal);
+    try prof_generic.addEndpointWithOrigin(alloc, "metal", .host);
+    try prof_generic.addFeatureWithOrigin(alloc, "simdgroup_matrix", .metal);
+
+    var prof_tuned: qd.DeviceProfile = .{};
+    defer prof_tuned.deinit(alloc);
+    try prof_tuned.setField(alloc, .vendor, .apple, .host);
+    try prof_tuned.setField(alloc, .os, .macos, .host);
+    try prof_tuned.setField(alloc, .arch, .arm64, .host);
+    try prof_tuned.setField(alloc, .gpu_family, "apple10", .metal);
+    try prof_tuned.addEndpointWithOrigin(alloc, "metal", .host);
+    try prof_tuned.addFeatureWithOrigin(alloc, "simdgroup_matrix", .metal);
+
+    var sel_gen = try qd.recipes.selectChain(alloc, &rset, &prof_generic, "metal", null, null, &diag);
+    defer sel_gen.deinit(alloc);
+    var sel_tun = try qd.recipes.selectChain(alloc, &rset, &prof_tuned, "metal", null, null, &diag);
+    defer sel_tun.deinit(alloc);
+    try std.testing.expectEqualStrings("metal/default", rset.recipes[sel_gen.chain[sel_gen.chain.len - 1]].name);
+    try std.testing.expectEqualStrings("metal/apple10", rset.recipes[sel_tun.chain[sel_tun.chain.len - 1]].name);
+
+    const generic_payload = rset.recipes[sel_gen.chain[sel_gen.chain.len - 1]].payload_raw;
+    const tuned_payload = rset.recipes[sel_tun.chain[sel_tun.chain.len - 1]].payload_raw;
+    const generic_tuning: RecipeTuning = .{
+        .recipe_name = rset.recipes[sel_gen.chain[sel_gen.chain.len - 1]].name,
+        .step_fusion = std.mem.indexOf(u8, generic_payload, "step_fusion: true") != null,
+    };
+    const tuned_tuning: RecipeTuning = .{
+        .recipe_name = rset.recipes[sel_tun.chain[sel_tun.chain.len - 1]].name,
+        .step_fusion = std.mem.indexOf(u8, tuned_payload, "step_fusion: true") != null,
+    };
+    try std.testing.expect(!generic_tuning.step_fusion);
+    try std.testing.expect(tuned_tuning.step_fusion);
+
+    var eng_generic = try MinimalEngine.init(alloc, &ctx, &case, generic_tuning, embed_op.tensor, layer_weights, fn_op.tensor, .{ .format = .bf16_nt, .weight = head_op.tensor });
+    try eng_generic.bindPool(alloc);
+    defer eng_generic.deinit();
+
+    var eng_tuned = try MinimalEngine.init(alloc, &ctx, &case, tuned_tuning, embed_op.tensor, layer_weights, fn_op.tensor, .{ .format = .bf16_nt, .weight = head_op.tensor });
+    try eng_tuned.bindPool(alloc);
+    defer eng_tuned.deinit();
+
+    const seq_g = try eng_generic.kv_pool.open();
+    const seq_t = try eng_tuned.kv_pool.open();
+
+    // Prefill (4 prompt tokens) + 3 autoregressive decode steps: exact 0-ULP bit-identical logits & tokens!
+    const prompt = [_]i32{ 3, 17, 5, 29 };
+    const pre_pos = [_]i32{ 0, 1, 2, 3 };
+    const pre_ids_op = try case.input("pre_ids", .int32, &.{4}, .{ .layout = pack, .set = .{ .literal_i32 = &prompt } });
+    const pre_pos_op = try case.input("pre_pos", .int32, &.{4}, .{ .layout = pack, .set = .{ .literal_i32 = &pre_pos } });
+    const pre_g = try eng_generic.forward(seq_g, &prompt, pre_ids_op.tensor, pre_pos_op.tensor);
+    const pre_t = try eng_tuned.forward(seq_t, &prompt, pre_ids_op.tensor, pre_pos_op.tensor);
+    try std.testing.expectEqualSlices(u16, &pre_g.logits_bf16, &pre_t.logits_bf16);
+    try std.testing.expectEqualSlices(f32, &pre_g.logits_f32, &pre_t.logits_f32);
+    try std.testing.expectEqual(pre_g.greedy_token, pre_t.greedy_token);
+    try std.testing.expectEqual(@as(u32, 0), pre_g.stats.fusions_applied);
+    try std.testing.expect(pre_t.stats.fusions_applied > 0);
+    try std.testing.expect(pre_t.stats.launches_after < pre_g.stats.launches_after);
+
+    var next_tok = pre_g.greedy_token;
+    var pos: i32 = @intCast(prompt.len);
+    _ = try case.dimsAllow(.{ .DEC = 1, .PRE = 4 }, .{ .one = &.{.DEC} });
+    const dec_id_names = [3][]const u8{ "dec_id0", "dec_id1", "dec_id2" };
+    const dec_pos_names = [3][]const u8{ "dec_pos0", "dec_pos1", "dec_pos2" };
+    for (0..3) |step_i| {
+        const tok_arr = [_]i32{next_tok};
+        const pos_arr = [_]i32{pos};
+        const d_id_op = try case.input(dec_id_names[step_i], .int32, &.{1}, .{ .layout = pack, .set = .{ .literal_i32 = &tok_arr } });
+        const d_pos_op = try case.input(dec_pos_names[step_i], .int32, &.{1}, .{ .layout = pack, .set = .{ .literal_i32 = &pos_arr } });
+        const dec_g = try eng_generic.forward(seq_g, &tok_arr, d_id_op.tensor, d_pos_op.tensor);
+        const dec_t = try eng_tuned.forward(seq_t, &tok_arr, d_id_op.tensor, d_pos_op.tensor);
+        try std.testing.expectEqualSlices(u16, &dec_g.logits_bf16, &dec_t.logits_bf16);
+        try std.testing.expectEqualSlices(f32, &dec_g.logits_f32, &dec_t.logits_f32);
+        try std.testing.expectEqual(dec_g.greedy_token, dec_t.greedy_token);
+        try std.testing.expect(dec_t.stats.fusions_applied > 0);
+        try std.testing.expect(dec_t.stats.launches_after < dec_g.stats.launches_after);
+        next_tok = dec_g.greedy_token;
+        pos += 1;
+    }
+
+    // Cancellation & teardown: unsubmitted step leaves KV pages, leases, and scratch intact.
+    const used_before_cancel = eng_tuned.scratch.used();
+    const free_before_cancel = eng_tuned.kv_pool.stats().free_pages;
+    {
+        var cancelled = try llm.Step.beginFused(&ctx, &eng_tuned.scratch);
+        defer cancelled.deinit();
+        _ = try cancelled.bindKv(&eng_tuned.kv_pool, &.{.{ .seq = seq_t, .append = 2, .tokens = &.{ 1, 2 } }}, .{});
+    }
+    try std.testing.expectEqual(used_before_cancel, eng_tuned.scratch.used());
+    try std.testing.expectEqual(free_before_cancel, eng_tuned.kv_pool.stats().free_pages);
+    try std.testing.expectEqual(@as(u32, 0), eng_tuned.kv_pool.stats().active_leases);
+
+    _ = try eng_generic.kv_pool.end(seq_g, 0, null);
+    _ = try eng_tuned.kv_pool.end(seq_t, 0, null);
+    try eng_generic.kv_pool.close();
+    try eng_tuned.kv_pool.close();
+    try eng_generic.ledger.close();
+    try eng_tuned.ledger.close();
     try case.finish();
 }

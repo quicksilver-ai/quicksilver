@@ -202,6 +202,11 @@ const GeneratedFile = struct {
     data: []u8,
 };
 
+const BufferSlotSpec = struct {
+    name: []const u8,
+    index: u32,
+};
+
 const KernelModuleEntry = struct {
     rid: []const u8,
     be_name: []const u8,
@@ -210,6 +215,8 @@ const KernelModuleEntry = struct {
     group: c.KernelGroup,
     has_params: bool,
     is_metal4: bool,
+    buffers: []const BufferSlotSpec = &.{},
+    params_buffer_index: ?u32 = null,
 };
 
 const ManifestUnitEntry = struct {
@@ -388,13 +395,19 @@ fn emitFusionMetalUnitsModule(
     try zw.writeAll("// AUTO-GENERATED build-time table of generated Metal fusion units (never committed).\n");
     try zw.writeAll("// Consumed by `src/metal_units.zig` so AOT precompilation and runtime use one single list (#851).\n\n");
     try zw.writeAll("pub const MathMode = enum { fast, precise, mlx_safe };\n");
-    try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n\n");
+    try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n");
+    try zw.writeAll("pub const BufferSlot = struct {\n");
+    try zw.writeAll("    name: []const u8,\n");
+    try zw.writeAll("    index: u32,\n");
+    try zw.writeAll("};\n\n");
     try zw.writeAll("pub const UnitSpec = struct {\n");
     try zw.writeAll("    name: []const u8,\n");
     try zw.writeAll("    fn_name: [:0]const u8,\n");
     try zw.writeAll("    source: []const u8,\n");
     try zw.writeAll("    modes: []const MathMode,\n");
     try zw.writeAll("    metal_std: MetalStd,\n");
+    try zw.writeAll("    buffers: []const BufferSlot = &.{},\n");
+    try zw.writeAll("    params_buffer_index: ?u32 = null,\n");
     try zw.writeAll("};\n\n");
     try zw.writeAll("pub const units = [_]UnitSpec{\n");
     for (entries) |entry| {
@@ -407,10 +420,20 @@ fn emitFusionMetalUnitsModule(
                 "        .fn_name = \"qs_fus__{s}\",\n" ++
                 "        .source = @embedFile(\"{s}\"),\n" ++
                 "        .modes = &.{{.{s}}},\n" ++
-                "        .metal_std = .{s},\n" ++
-                "    }},\n",
+                "        .metal_std = .{s},\n",
             .{ entry.flat_fname, entry.rid, entry.flat_fname, @tagName(mode), std_tag },
         );
+        if (entry.buffers.len > 0) {
+            try zw.writeAll("        .buffers = &.{\n");
+            for (entry.buffers) |bs| {
+                try zw.print("            .{{ .name = \"{s}\", .index = {d} }},\n", .{ bs.name, bs.index });
+            }
+            try zw.writeAll("        },\n");
+        }
+        if (entry.params_buffer_index) |pi| {
+            try zw.print("        .params_buffer_index = {d},\n", .{pi});
+        }
+        try zw.writeAll("    },\n");
     }
     try zw.writeAll("};\n");
     return allocator.dupe(u8, zig_mod.written());
@@ -562,6 +585,15 @@ fn emitDeviceRootMsl(
     try mod_entries.ensureUnusedCapacity(allocator, 1);
     try manifest_units.ensureUnusedCapacity(allocator, 1);
 
+    const buf_slots = comptime blk: {
+        var buf_list: [abi.buffers.len]BufferSlotSpec = undefined;
+        for (abi.buffers, 0..) |b, bi| {
+            buf_list[bi] = .{ .name = b.name, .index = b.index };
+        }
+        const final = buf_list;
+        break :blk final;
+    };
+
     outputs.appendAssumeCapacity(.{ .fname = flat_fname, .data = flat_src });
     mod_entries.appendAssumeCapacity(.{
         .rid = rid,
@@ -571,6 +603,8 @@ fn emitDeviceRootMsl(
         .group = group,
         .has_params = abi.hasParamsBinding(),
         .is_metal4 = is_metal4,
+        .buffers = &buf_slots,
+        .params_buffer_index = if (abi.hasParamsBinding()) abi.params_buffer_index else null,
     });
     manifest_units.appendAssumeCapacity(.{
         .path = flat_fname,

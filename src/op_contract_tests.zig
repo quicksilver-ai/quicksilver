@@ -1093,12 +1093,10 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try pool.close();
         try ledger.close();
 
-        // CUDA backend refusal on Step.pagedAppend, Step.ropePagedAppend, and Step.pagedAttention (0 dispatches).
+        // CUDA backend refusal at KvPool.init BEFORE allocating persistent K/V buffers or binding ledger (#111).
         var kv_cuda_vt = CountingMock.makeVTable(.cuda);
         var cuda_ctx = try qs.Context.initForTest(alloc, &kv_cuda_vt, kv_facts);
         defer cuda_ctx.deinit();
-        var cuda_arena = try cuda_ctx.createArena(65536);
-        defer cuda_arena.deinit();
         var cuda_ledger = try qs.kv.Ledger.init(alloc, .{
             .max_slots = 2,
             .num_pages = 4,
@@ -1108,38 +1106,15 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
             .enforce_owner_thread = true,
         });
         defer cuda_ledger.deinit();
-        var cuda_pool = try qs.kv.KvPool.init(alloc, &cuda_ctx, &cuda_ledger, .{
+        CountingMock.resetCounts();
+        try std.testing.expectError(Error.UnsupportedOperation, qs.kv.KvPool.init(alloc, &cuda_ctx, &cuda_ledger, .{
             .num_layers = 1,
             .num_kv_heads = 1,
             .head_dim = 8,
-        });
-        defer cuda_pool.deinit();
-        const cuda_seq = try cuda_pool.open();
-
-        var cuda_qkv_b = try cuda_ctx.allocBuffer(2 * 32 * 2);
-        defer cuda_qkv_b.deinit();
-        var cuda_pos_b = try cuda_ctx.allocBuffer(2 * 4);
-        defer cuda_pos_b.deinit();
-        var cuda_k_b = try cuda_ctx.allocBuffer(2 * 1 * 8 * 2);
-        defer cuda_k_b.deinit();
-        var cuda_v_b = try cuda_ctx.allocBuffer(2 * 1 * 8 * 2);
-        defer cuda_v_b.deinit();
-        var cuda_qa_b = try cuda_ctx.allocBuffer(1 * 2 * 2 * 8 * 2);
-        defer cuda_qa_b.deinit();
-
-        CountingMock.resetCounts();
-        {
-            var st = try qs.llm.Step.begin(&cuda_ctx, &cuda_arena);
-            defer st.deinit();
-            const lease = try st.bindKv(&cuda_pool, &.{.{ .seq = cuda_seq, .append = 2, .tokens = &toks2 }}, .{});
-            try std.testing.expectError(Error.UnsupportedOperation, st.ropePagedAppend(lease, 0, try cuda_qkv_b.asTensor(&.{ 2, 32 }, .bfloat16), null, null, try cuda_pos_b.asTensor(&.{2}, .int32), rcfg));
-            try std.testing.expectError(Error.UnsupportedOperation, st.pagedAppend(lease, 0, try cuda_k_b.asTensor(&.{ 2, 1, 8 }, .bfloat16), try cuda_v_b.asTensor(&.{ 2, 1, 8 }, .bfloat16)));
-            try std.testing.expectError(Error.UnsupportedOperation, st.pagedAttention(lease, 0, try cuda_qa_b.asTensor(&.{ 1, 2, 2, 8 }, .bfloat16), acfg));
-            try st.finish();
-        }
+        }));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
-        _ = try cuda_pool.end(cuda_seq, 0, null);
-        try cuda_pool.close();
+        // Ledger remains cleanly unbound because KvPool.init refused before allocating or binding.
+        try cuda_ledger.checkBindPool(cuda_ctx.queueId());
         try cuda_ledger.close();
     }
 

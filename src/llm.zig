@@ -1,5 +1,37 @@
-//! Composable model operations. All views borrow their backing storage.
-//! Keep the context, inputs and exclusive scratch arena alive through completion.
+//! Native composable LLM interface (`quicksilver.llm`).
+//!
+//! ## Contract Summary
+//! - **Tensor strides & layout**: Every `Step` compute operation expects positive-dimension,
+//!   row-contiguous (`strides[ndim - 1] == 1`, packed outer strides) tensors, with one deliberate
+//!   exception: `Step.attention(q, k, v, config)` accepts strided prefix views for `k` and `v`
+//!   (`shape[2] == kv_len`, preserving backing capacity strides with `strides[3] == 1`).
+//!   `view` / `slice` (and `Step.view` / `Step.slice`) are zero-copy strided views and return
+//!   `Error.InvalidShape` if a copy would be required.
+//! - **Ownership & lifetimes**: `Tensor` values are non-owning views. Callers own immutable model
+//!   weights and persistent KV (`qs.kv.KvPool` + `qs.kv.Ledger`) or recurrent state buffers, and
+//!   must keep `Context`, inputs, weights, and persistent state alive until GPU completion.
+//!   A `Step` borrows `*qs.Context` and an exclusive `*qs.Arena` scratch allocator; every returned
+//!   tensor borrows step scratch and becomes invalid once `Step.finish()` or `Step.deinit()`
+//!   restores the arena mark. Copy retained outputs (such as logits) before step teardown.
+//! - **Dtype conversions**: `Step.cast` converts between `bfloat16` and `float32` (identity when
+//!   `x.dtype == dtype`). BF16 projections, norms, and attention accumulate in FP32 and convert
+//!   outputs back to BF16 using round-to-nearest-even. `nax_int8` fused linear kernels accept
+//!   `int8` activations with block-256 FP32 scales (`.prologue = .{ .int8_scales = s }`) or
+//!   unquantized BF16 activations (`.prologue = .none`) and produce BF16 outputs.
+//! - **Streams & execution**: One `Step` records all operations onto a single command buffer on
+//!   `ctx.queue` (`Stream`). It does not implicitly synchronize with external streams or producers;
+//!   use `Step.beginWithWait` to order against an external `qs.Event`. Call `Step.submit()` once
+//!   and `Step.wait()` before host readback.
+//! - **Cache lifetime & cancellation**: Discarding an unsubmitted `Step` via `Step.deinit()`
+//!   releases the command buffer, cancels any bound KV lease without publishing appended lengths,
+//!   and restores the scratch arena mark. `Step.recurrent` mutates caller-owned state in place;
+//!   discard or restore that state from a snapshot if execution fails. `KvPool.close()` and
+//!   `KvPool.deinitChecked()` refuse teardown while any `Step` holds an active KV lease.
+//! - **Preflight & errors**: Call `preflight` (or `preflightWithDeviceProfile`) at model open
+//!   before allocating persistent weights, KV caches, or scratch arenas. Unsupported backends,
+//!   operators, dtypes, weight formats, state modes, or fused linear prologue/epilogue
+//!   combinations fail closed with `Error.UnsupportedOperation` (never a silent slow path) and
+//!   allocate zero persistent or scratch state.
 const std = @import("std");
 const qs = @import("root.zig");
 const kv = qs.kv;
@@ -15,6 +47,20 @@ pub const FusionRefusalReason = fusion.FusionRefusalReason;
 pub const FusionDiagnostic = fusion.FusionDiagnostic;
 pub const FusionStats = fusion.FusionStats;
 pub const MapOp = fusion.MapOp;
+
+pub const linear_mod = @import("llm_linear.zig");
+pub const LinearPrologueKind = linear_mod.LinearPrologueKind;
+pub const LinearRmsNormPrologue = linear_mod.LinearRmsNormPrologue;
+pub const LinearPrologue = linear_mod.LinearPrologue;
+pub const LinearEpilogueKind = linear_mod.LinearEpilogueKind;
+pub const LinearEpilogue = linear_mod.LinearEpilogue;
+pub const LinearOptions = linear_mod.LinearOptions;
+pub const LinearKernelGroup = linear_mod.LinearKernelGroup;
+pub const KgdagLinearId = linear_mod.KgdagLinearId;
+pub const LinearKernelMeta = linear_mod.LinearKernelMeta;
+pub const KGDAG_LINEAR_KERNELS = linear_mod.KGDAG_LINEAR_KERNELS;
+pub const resolveLinearKernel = linear_mod.resolveLinearKernel;
+pub const lookupLinearKernel = linear_mod.lookupLinearKernel;
 
 pub const preflight_mod = @import("llm_preflight.zig");
 pub const LLM_CONTRACT_VERSION = preflight_mod.LLM_CONTRACT_VERSION;
@@ -83,6 +129,8 @@ pub const Requirement = struct {
     weight_format: ?fused.QuantFormat = null,
     state_mode: StateMode = .none,
     max_shape: Shape = .{},
+    linear_prologue: LinearPrologueKind = .none,
+    linear_epilogue: LinearEpilogueKind = .none,
 };
 
 /// Validate every model requirement against the frozen built-in kernel registry for `backend`
@@ -147,18 +195,40 @@ pub fn outputWidth(w: Weight, k: i32) Error!i32 {
     switch (w.format) {
         .bf16_nt, .bf16_nn => {
             if (t.dtype != .bfloat16) return error.InvalidDType;
-            if (w.scales != null or w.biases != null) return error.InvalidShape;
+            if (w.scales != null or w.biases != null or w.mscales != null) return error.InvalidShape;
             const axis: usize = if (w.format == .bf16_nt) 1 else 0;
             if (t.shape[axis] != k) return error.InvalidShape;
             return t.shape[1 - axis];
         },
         .q4_g64_affine => {
             if (t.dtype != .uint32) return error.InvalidDType;
+            if (w.mscales != null) return error.InvalidShape;
             if (@mod(k, 64) != 0 or t.shape[1] != @divExact(k, 8)) return error.InvalidShape;
             const scales = w.scales orelse return error.InvalidShape;
             try same(scales, w.biases orelse return error.InvalidShape);
             if (scales.dtype != .bfloat16) return error.InvalidDType;
             if (scales.ndim != 2 or scales.shape[0] != t.shape[0] or scales.shape[1] != @divExact(k, 64)) return error.InvalidShape;
+            return t.shape[0];
+        },
+        .int8_b256f => {
+            if (t.dtype != .int8) return error.InvalidDType;
+            if (w.biases != null or w.mscales != null) return error.InvalidShape;
+            if (@mod(k, 256) != 0 or t.shape[1] != k) return error.InvalidShape;
+            const scales = w.scales orelse return error.InvalidShape;
+            if (scales.dtype != .float32) return error.InvalidDType;
+            if (scales.ndim != 2 or scales.shape[0] != @divExact(k, 256) or scales.shape[1] != t.shape[0]) return error.InvalidShape;
+            return t.shape[0];
+        },
+        .hint4l_g16_h256 => {
+            if (t.dtype != .uint8) return error.InvalidDType;
+            if (w.biases != null) return error.InvalidShape;
+            if (@mod(k, 256) != 0 or t.shape[1] != @divExact(k, 2)) return error.InvalidShape;
+            const mscales = w.mscales orelse return error.InvalidShape;
+            const scales = w.scales orelse return error.InvalidShape;
+            if (mscales.dtype != .uint64 or scales.dtype != .float32) return error.InvalidDType;
+            const nb = @divExact(k, 256);
+            if (mscales.ndim != 2 or mscales.shape[0] != t.shape[0] or mscales.shape[1] != nb) return error.InvalidShape;
+            if (scales.ndim != 2 or scales.shape[0] != nb or scales.shape[1] != t.shape[0]) return error.InvalidShape;
             return t.shape[0];
         },
     }
@@ -310,6 +380,11 @@ pub const Step = struct {
         if (graph.kv_capture != null) return error.UnsupportedOperation;
         if (pool.closed) return kv.Error.InvalidState;
         if (pool.ctx.queueId() != self.ctx.queueId()) return kv.Error.WrongQueue;
+        const sm: StateMode = if (pool.isContiguousMode()) .contiguous_kv else .paged_kv;
+        if (preflight(self.ctx.dev.vt.kind, self.order, &.{
+            .{ .op = .append_kv, .dtype = pool.dtype, .state_mode = sm },
+            .{ .op = .attention, .dtype = pool.dtype, .state_mode = sm },
+        }) != null) return error.UnsupportedOperation;
         try pool.ledger.checkOwnerThread();
         try self.flushPending();
         if (graph.hasPatchIdAtOrAbove(shape.reserved_patch_base)) return error.InvalidShape;
@@ -364,6 +439,11 @@ pub const Step = struct {
         if (self.step_kv_lease != null) return kv.Error.ActiveLease;
         if (pool.closed) return kv.Error.InvalidState;
         if (pool.ctx.queueId() != self.ctx.queueId()) return kv.Error.WrongQueue;
+        const sm: StateMode = if (pool.isContiguousMode()) .contiguous_kv else .paged_kv;
+        if (preflight(self.ctx.dev.vt.kind, self.order, &.{
+            .{ .op = .append_kv, .dtype = pool.dtype, .state_mode = sm },
+            .{ .op = .attention, .dtype = pool.dtype, .state_mode = sm },
+        }) != null) return error.UnsupportedOperation;
 
         const p1 = blk: {
             const token = try pool.ledger.bind(self.ctx.queueId(), items, opts);
@@ -731,10 +811,31 @@ pub const Step = struct {
     }
 
     /// Layer 1 explicit single-launch Add-Residual + RMSNorm returning both updated residual (`sum`)
-    /// and normalized output (`normed`). Fails closed when the contract does not match.
+    /// and normalized output (`normed`). Fails closed when the contract does not match without
+    /// consuming scratch memory.
     pub fn rmsNormResidual(self: *Step, x: Tensor, residual: Tensor, weight: ?Tensor, eps: f32) Error!RmsNormResidualOut {
         try self.flushPending();
         try self.check(.rms_norm, x);
+        if (self.ctx.dev.vt.kind != .metal) {
+            self.stats.recordRefusal(.{
+                .rule = .add_rms_norm_residual,
+                .slot = .map_chain,
+                .reason = .unsupported_backend,
+                .detail = "fused rmsnorm_residual requires Metal backend",
+            });
+            return error.UnsupportedOperation;
+        }
+        if (self.order == .mlx) {
+            self.stats.recordRefusal(.{
+                .rule = .add_rms_norm_residual,
+                .slot = .map_chain,
+                .reason = .unsupported_math_order,
+                .detail = "fused rmsnorm_residual uses fast_lossless reduction tree; unfused path required for MathOrder.mlx",
+            });
+            return error.UnsupportedOperation;
+        }
+        const pre_mark = self.scratch.mark();
+        errdefer self.scratch.restore(pre_mark) catch {};
         const sum_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
         const normed_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
         switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.order, x, residual, weight, sum_out, normed_out, eps, .map_chain)) {
@@ -792,15 +893,131 @@ pub const Step = struct {
         return y;
     }
 
-    pub fn linear(self: *Step, x: Tensor, w: Weight) Error!Tensor {
+    /// Linear projection `x @ W^T` (or `x @ W` for `.bf16_nn`) with optional compile-time
+    /// resolved KGDAG prologue and epilogue (`opts = .{ .prologue = ..., .epilogue = ... }`).
+    ///
+    /// - Pass `.{}` (no prologue, no epilogue) for a plain linear projection.
+    /// - Supported fused KGDAG compositions (`nax_bf16`, `nax_int8`):
+    ///   - `bf16_nt`: `.epilogue = .{ .residual_add = r }` or `.{ .bias_add = b }`
+    ///   - `q4_g64_affine`: `.epilogue = .{ .residual_add = r }` or `.silu`
+    ///   - `int8_b256f`: `.prologue = .{ .int8_scales = x_s }` (+ `.none` or `.{ .bias_add = b }`), or `.prologue = .none` (W8A16)
+    ///   - `hint4l_g16_h256`: `.prologue = .{ .int8_scales = x_s }` or `.none` (+ `.none` or `.{ .residual_add = r }`)
+    /// - Any unsupported `(format, prologue, epilogue)` combination, non-NAX device, or
+    ///   unsupported math order fails closed with `Error.UnsupportedOperation` without
+    ///   allocating scratch memory or falling back to an unfused slow path.
+    pub fn linear(self: *Step, x: Tensor, w: Weight, opts: anytype) Error!Tensor {
+        const parsed = linear_mod.parseLinearOptions(opts);
+        const ct_tags = comptime linear_mod.comptimeOptionTags(@TypeOf(opts));
+        if (comptime ct_tags.prologue != null and ct_tags.epilogue != null) {
+            if (comptime !linear_mod.hasKernelForOptions(ct_tags.prologue.?, ct_tags.epilogue.?)) {
+                if (!self.isEncoding()) return error.EncoderBeginFailed;
+                try self.flushPending();
+                self.stats.recordRefusal(.{
+                    .rule = .linear_kgdag,
+                    .slot = .linear_options,
+                    .reason = .no_prebuilt_kernel,
+                    .detail = "no fused KGDAG linear kernel supports this (prologue, epilogue) combination",
+                });
+                return error.UnsupportedOperation;
+            }
+        }
+
+        if (!self.isEncoding()) return error.EncoderBeginFailed;
         try self.flushPending();
-        try self.check(.linear, x);
-        const width = try outputWidth(w, x.shape[x.ndim - 1]);
-        const input = if (x.ndim == 1) try x.reshape(&.{ 1, x.shape[0] }) else x;
-        const y = try self.resized(x, width);
+
+        const pro_kind = std.meta.activeTag(parsed.prologue);
+        const epi_kind = std.meta.activeTag(parsed.epilogue);
+        const use_kgdag = pro_kind != .none or epi_kind != .none or
+            w.format == .int8_b256f or w.format == .hint4l_g16_h256;
+
+        if (!use_kgdag) {
+            try self.check(.linear, x);
+            if (preflight(self.ctx.dev.vt.kind, self.order, &.{.{
+                .layer = 0,
+                .op = .linear,
+                .dtype = x.dtype,
+                .weight_format = w.format,
+            }}) != null) return error.UnsupportedOperation;
+            const width = try outputWidth(w, x.shape[x.ndim - 1]);
+            const input = if (x.ndim == 1) try x.reshape(&.{ 1, x.shape[0] }) else x;
+            const pre_mark = self.scratch.mark();
+            errdefer self.scratch.restore(pre_mark) catch {};
+            const y = try self.resized(x, width);
+            errdefer self.abortRecording();
+            try fused.quantLinear(self.ctx.dev, &self.ctx.pipelines, &self.enc, input, w, y, self.order);
+            self.stats.recordUnfused(1);
+            return y;
+        }
+
+        // Fail-closed KGDAG pre-checks BEFORE allocating output scratch.
+        if (x.ndim == 0 or x.ndim > qs.types.MAX_DIMS) return error.InvalidShape;
+        const k_dim = x.shape[x.ndim - 1];
+        const total_x = x.elemCount();
+        if (k_dim <= 0 or total_x == 0) return error.InvalidShape;
+        const m_u64 = total_x / @as(u64, @intCast(k_dim));
+        const m_i32 = std.math.cast(i32, m_u64) orelse return error.InvalidShape;
+        const prefer_narrow = m_u64 <= 16;
+
+        if (linear_mod.lookupLinearKernel(w.format, pro_kind, epi_kind, prefer_narrow) == null) {
+            self.stats.recordRefusal(.{
+                .rule = .linear_kgdag,
+                .slot = .linear_options,
+                .reason = .no_prebuilt_kernel,
+                .detail = "no fused KGDAG linear kernel matches this (weight_format, prologue, epilogue) combination",
+            });
+            return error.UnsupportedOperation;
+        }
+        if (self.ctx.dev.vt.kind != .metal or !self.ctx.dev.info.supportsNax()) {
+            self.stats.recordRefusal(.{
+                .rule = .linear_kgdag,
+                .slot = .linear_options,
+                .reason = .unsupported_backend,
+                .detail = "fused KGDAG linear kernels require Metal with Apple10+ NAX support",
+            });
+            return error.UnsupportedOperation;
+        }
+        if (self.order != .fast_lossless) {
+            self.stats.recordRefusal(.{
+                .rule = .linear_kgdag,
+                .slot = .linear_options,
+                .reason = .unsupported_math_order,
+                .detail = "fused KGDAG linear kernels require MathOrder.fast_lossless",
+            });
+            return error.UnsupportedOperation;
+        }
+
+        const width = try outputWidth(w, k_dim);
+        const x_2d = x.tryReshapeView(&.{ m_i32, k_dim }) orelse return error.InvalidShape;
+
+        var y_dims = x.shape;
+        y_dims[x.ndim - 1] = width;
+        const epi_2d: ?Tensor = switch (parsed.epilogue) {
+            .none, .silu => null,
+            .residual_add => |r| blk: {
+                if (r.ndim != x.ndim or !std.mem.eql(i32, r.shapeSlice(), y_dims[0..x.ndim])) return error.InvalidShape;
+                break :blk r.tryReshapeView(&.{ m_i32, width }) orelse return error.InvalidShape;
+            },
+            .bias_add => |b| b,
+        };
+
+        const pre_mark = self.scratch.mark();
+        errdefer self.scratch.restore(pre_mark) catch {};
+        const y = try self.scratch.allocTensor(y_dims[0..x.ndim], .bfloat16);
+        const y_2d = y.tryReshapeView(&.{ m_i32, width }) orelse return error.InvalidShape;
         errdefer self.abortRecording();
-        try fused.quantLinear(self.ctx.dev, &self.ctx.pipelines, &self.enc, input, w, y, self.order);
-        self.stats.recordUnfused(1);
+        try linear_mod.dispatchKgdagLinear(
+            self.ctx.dev,
+            &self.ctx.pipelines,
+            &self.enc,
+            self.order,
+            &self.stats,
+            x_2d,
+            w,
+            parsed,
+            epi_2d,
+            y_2d,
+            prefer_narrow,
+        );
         return y;
     }
 
@@ -1034,9 +1251,16 @@ pub const Step = struct {
     pub fn groupedLinear(self: *Step, x: Tensor, bank: Weight, ids: Tensor) Error!Tensor {
         try self.flushPending();
         try self.check(.grouped_linear, x);
+        if (preflight(self.ctx.dev.vt.kind, self.order, &.{.{
+            .layer = 0,
+            .op = .grouped_linear,
+            .dtype = x.dtype,
+            .weight_format = bank.format,
+        }}) != null) return error.UnsupportedOperation;
         try dense(ids);
         if (ids.dtype != .int32) return error.InvalidDType;
         if (ids.ndim != 2 or (x.ndim != 2 and x.ndim != 3) or x.shape[0] != ids.shape[0] or (x.ndim == 3 and x.shape[1] != ids.shape[1])) return error.InvalidShape;
+        if (bank.format == .int8_b256f or bank.format == .hint4l_g16_h256) return error.UnsupportedOperation;
         const experts = bank.weight.shape[0];
         const k = x.shape[x.ndim - 1];
         var sample = bank;
@@ -1050,6 +1274,8 @@ pub const Step = struct {
         }
         const n = try outputWidth(sample, k);
         if (ids.elemCount() > std.math.maxInt(u32) / @as(u32, @intCast(n))) return error.InvalidShape;
+        const pre_mark = self.scratch.mark();
+        errdefer self.scratch.restore(pre_mark) catch {};
         const out = try self.scratch.allocTensor(&.{ ids.shape[0], ids.shape[1], n }, .bfloat16);
         errdefer self.abortRecording();
         try fused.dispatchGrouped(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, bank, ids, out);
