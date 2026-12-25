@@ -377,6 +377,17 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
+/// Resolves a CLI dependency argument to a declared manifest dependency name,
+/// checking the literal argument first and then a short-name alias's package name
+/// (e.g. `qsrv` -> declared `quickserve`).
+fn findDeclaredDepOrAlias(m: *const manifest.Manifest, arg: []const u8) ?[]const u8 {
+    if (m.findDepConst(arg) != null) return arg;
+    if (short_names.lookup(arg)) |se| {
+        if (m.findDepConst(se.package_name) != null) return se.package_name;
+    }
+    return null;
+}
+
 fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (parsed.get("--weight") != null) {
         if (parsed.positionals.items.len > 0) {
@@ -404,12 +415,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer m.deinit();
     const user_scope_gdir = try bin_links.detectUserScopeGlobalDir(allocator, io, ctx.cli_env.homeEnv(), ctx.global_dir);
     defer if (user_scope_gdir) |g| allocator.free(g);
-    const effective_name: []const u8 = if (m.findDepConst(dep_name) != null)
-        dep_name
-    else if (short_names.lookup(dep_name)) |se|
-        if (m.findDepConst(se.package_name) != null) se.package_name else dep_name
-    else
-        dep_name;
+    const effective_name: []const u8 = findDeclaredDepOrAlias(&m, dep_name) orelse dep_name;
     const removed_kind: manifest.DepKind = if (m.findDepConst(effective_name)) |d| d.kind else {
         if (user_scope_gdir) |gdir| {
             const stale_unlinked = try bin_links.removePackageBins(allocator, ctx.cli_env.homeEnv(), gdir, .lib, effective_name);
@@ -717,8 +723,8 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         defer gen.deinit();
         var m_opt = try parseOptionalManifest(ctx.gpa, &gen);
         defer if (m_opt) |*m| m.deinit();
-        const already_declared = if (m_opt) |*m| m.findDepConst(arg) != null else false;
-        if (!already_declared) {
+        const declared_name: ?[]const u8 = if (m_opt) |*m| findDeclaredDepOrAlias(m, arg) else null;
+        if (declared_name == null) {
             const specs = [_][]const u8{arg};
             return runInstallWithGen(ctx, &gen, if (m_opt) |*m| m else null, null, .{
                 .mode = .resolve_add,
@@ -732,7 +738,7 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .mode = .install,
             .explicit_ep = parsed.get("--endpoint"),
             .explicit_dev = parsed.get("--device"),
-            .request = .{ .name = arg },
+            .request = .{ .name = declared_name.? },
         });
     }
     if (!manifest.isSafeName(arg)) {

@@ -1569,6 +1569,56 @@ else
     note_fail "approve-short-name-locked-pin" "qpk approve quickdevice did not approve declared local pin (app=$(tr '\n' ' ' <"$work/qd-app.log") inst=$(tr '\n' ' ' <"$work/qd-inst.log"))"
 fi
 
+# 37b. Short-name alias (`qsrv` -> declared `quickserve` local path): on a fresh checkout with
+#      a committed `build_mode: build` lock, `qpk approve qsrv` resolves to the declared
+#      `quickserve` dependency rather than expanding the remote short name, and `qpk install --frozen`
+#      builds and materializes the locked local pin.
+qsrv_home="$work/qsrv-home"
+qsrv_qh_author="$work/qsrv-qh-author"
+qsrv_qh="$work/qsrv-qh"
+qsrv_pkg="$work/qsrv-local-pkg"
+qsrv_proj="$work/qsrv-proj"
+mkdir -p "$qsrv_home" "$qsrv_qh_author" "$qsrv_qh" "$qsrv_pkg" "$qsrv_proj"
+cat >"$qsrv_pkg/quickpack.yaml" <<'EOF'
+package:
+  name: quickserve
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+entrypoints:
+  default:
+    library: built/qsrv.txt
+    symbol: qsrv_init
+    build: mkdir -p built && printf 'local-qsrv-pin\n' > built/qsrv.txt
+EOF
+cat >"$qsrv_pkg/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+cat >"$qsrv_proj/quickpack.yaml" <<EOF
+package:
+  name: qsrv-consumer
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  quickserve:
+    source: path
+    path: $qsrv_pkg
+EOF
+: >"$work/qsrv-lock.log"
+: >"$work/qsrv-app.log"
+: >"$work/qsrv-inst.log"
+if (cd "$qsrv_proj" && HOME="$qsrv_home" QUICKPACK_HOME="$qsrv_qh_author" "$qpk" approve quickserve >"$work/qsrv-lock.log" 2>&1) \
+    && (cd "$qsrv_proj" && HOME="$qsrv_home" QUICKPACK_HOME="$qsrv_qh_author" "$qpk" install >>"$work/qsrv-lock.log" 2>&1) \
+    && rm -rf "$qsrv_proj/.quickpack" "$qsrv_proj/.qpk-history" \
+    && (cd "$qsrv_proj" && HOME="$qsrv_home" QUICKPACK_HOME="$qsrv_qh" "$qpk" approve qsrv >"$work/qsrv-app.log" 2>&1) \
+    && (cd "$qsrv_proj" && HOME="$qsrv_home" QUICKPACK_HOME="$qsrv_qh" "$qpk" install --frozen >"$work/qsrv-inst.log" 2>&1) \
+    && [ -f "$qsrv_proj/.quickpack/libs/quickserve/built/qsrv.txt" ] \
+    && [ "$(cat "$qsrv_proj/.quickpack/libs/quickserve/built/qsrv.txt")" = "local-qsrv-pin" ]; then
+    note_pass
+else
+    note_fail "approve-qsrv-alias-locked-pin" "qpk approve qsrv did not approve declared local quickserve pin (lock=$(tr '\n' ' ' <"$work/qsrv-lock.log") app=$(tr '\n' ' ' <"$work/qsrv-app.log") inst=$(tr '\n' ' ' <"$work/qsrv-inst.log"))"
+fi
+
 # 38. Rows 4 & 9 missing approval: forced full-walk `install -g --weight` and clean-path
 #     `remove -g` fail closed with BuildApprovalRequired without mutating live store or bins.
 rm -rf "$r49_qh/approvals"
