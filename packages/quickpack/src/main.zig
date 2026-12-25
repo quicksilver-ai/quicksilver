@@ -688,6 +688,15 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
     return runInstallWithGen(ctx, &gen, null, null, opts);
 }
 
+fn shouldSyncGlobalBins(
+    mode: InstallMode,
+    has_request: bool,
+    has_weight_name: bool,
+    no_build: bool,
+) bool {
+    return (mode == .install or mode == .update) and !has_request and !has_weight_name and !no_build;
+}
+
 fn runInstallWithGen(
     ctx: *Ctx,
     gen: *activation.Generation,
@@ -939,6 +948,8 @@ fn runInstallWithGen(
         for (provided_backends) |pb| allocator.free(pb);
         if (provided_backends.len > 0) allocator.free(provided_backends);
     }
+    const sync_global_bins = ctx.global_dir != null and
+        shouldSyncGlobalBins(mode, request != null, opts.weight_name != null, no_build);
     const installed = try fetcher.installTransactionalWithGen(
         allocator,
         io,
@@ -971,11 +982,19 @@ fn runInstallWithGen(
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = augmented_build_path orelse ctx.cli_env.buildPath(),
             .legacy_v1 = lock_policy.legacy_v1,
+            .pre_publish_bin_global_dir = if (sync_global_bins) ctx.global_dir else null,
         },
     );
 
-    if (ctx.global_dir) |gdir| {
-        if (mode != .lock and request == null and opts.weight_name == null and !no_build) {
+    if (preloaded_proposed orelse inline_proposed) |proposed| {
+        try fetcher.checkpoint("crash:before-manifest");
+        try fetcher.checkpoint("enospc:manifest-write");
+        try gen.writeManifest(proposed);
+    }
+
+    if (sync_global_bins) {
+        const gdir = ctx.global_dir.?;
+        {
             var total_linked: usize = 0;
             if (filter_names.items.len > 0) {
                 for (filter_names.items) |fname| {
@@ -996,12 +1015,6 @@ fn runInstallWithGen(
                 try bin_links.ensureBinDirOnPath(allocator, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath(), opts.no_modify_path);
             }
         }
-    }
-
-    if (preloaded_proposed orelse inline_proposed) |proposed| {
-        try fetcher.checkpoint("crash:before-manifest");
-        try fetcher.checkpoint("enospc:manifest-write");
-        try gen.writeManifest(proposed);
     }
 
     if (ctx.auto_global and (mode == .install or mode == .resolve_add)) {

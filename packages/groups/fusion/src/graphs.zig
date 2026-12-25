@@ -734,6 +734,7 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -878,6 +879,7 @@ pub const graph_smoke_map_identity: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -921,6 +923,7 @@ pub const graph_smoke_map_scaled: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -1155,6 +1158,7 @@ fn makePr3aMapGraph(
                 .smem_bytes = 0,
                 .smem_decls = &.{},
                 .metal_attrs = .minimal,
+                .metal_std = .metal3_2,
                 .cpu_ref = refMapCore,
                 .impls = METAL_ONLY_BACKEND,
                 .slots = .{ .in = loader, .store = store },
@@ -1376,6 +1380,7 @@ pub const graph_drf04_swiglu: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{
@@ -1497,6 +1502,7 @@ pub const graph_epi01_attn_gate_mul_rot: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{
@@ -1593,6 +1599,7 @@ pub const graph_att04_row_quant_i8: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -1795,6 +1802,7 @@ pub const graph_drf05_qkv_norm_rope: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_qkv_split_store },
@@ -1812,6 +1820,7 @@ pub const graph_drf06_kv_norm_rope_split: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_split_store },
@@ -1829,6 +1838,7 @@ pub const graph_drf06_kv_norm_rope_unified: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_unified_store },
@@ -1846,6 +1856,7 @@ pub const graph_drf06_kv_norm_rope_ring: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_ring_store },
@@ -1944,6 +1955,7 @@ pub const graph_att02_idx_q_norm_rope: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_idx_q_head_loader, .store = &node_transposed_head_store },
@@ -2142,6 +2154,7 @@ pub const graph_drf07_ring_copy_sync: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_kv_loader, .store = &node_ring_kv_store_with_sync },
@@ -2159,6 +2172,7 @@ pub const graph_drf07_pool_import: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_import_loader, .store = &node_ring_kv_store_with_sync },
@@ -2176,6 +2190,7 @@ pub const graph_drf07_ring_export: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_export_loader, .store = &node_ring_kv_store },
@@ -2193,6 +2208,7 @@ pub const graph_drf06_ring_write_inplace: tree.Graph = .{
             .smem_bytes = 0,
             .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_inplace_loader, .store = &node_ring_kv_store_with_sync },
@@ -2322,6 +2338,7 @@ fn makePr2MapGraph(
                 .smem_bytes = smem_bytes,
                 .smem_decls = &.{},
             .metal_attrs = .full,
+            .metal_std = .metal3_2,
                 .cpu_ref = refMapCore,
                 .impls = METAL_ONLY_BACKEND,
                 .slots = .{ .in = loader, .store = store },
@@ -2334,52 +2351,8 @@ fn makePr2MapGraph(
     };
 }
 
-// ── KIT-02: Fused K+V 4D slice-update append (1 dispatch, uint4 D=256) ──
-const node_kit02_loader = pr2HookNode(
-    "kit02_kv_pair_loader_d256",
-    .source_loader,
-    0,
-    .{ .in = VT_BF16, .out = VT_BF16 },
-    &.{
-        .{ .name = "k_new", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-        .{ .name = "v_new", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    },
-    "KvPairAppendLoaderD256",
-    "attn/shared/pr2_kv_append_core.qkh.hpp",
-    null,
-);
-const node_kit02_store = pr2HookNode(
-    "kit02_kv_pair_store_d256",
-    .hook_epilogue,
-    1,
-    .{ .in = VT_BF16, .out = VT_BF16 },
-    &.{
-        .{ .name = "k_cache", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-        .{ .name = "v_cache", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    },
-    "KvPairAppendStoreD256",
-    "attn/shared/pr2_kv_append_core.qkh.hpp",
-    null,
-);
-pub const graph_qwen4_kit02_kv_pair_append_d256: tree.Graph = makePr2MapGraph(
-    "qwen4_kit02_kv_pair_append_d256",
-    "KvPairAppendCore",
-    "attn/shared/pr2_kv_append_core.qkh.hpp",
-    .{ .in = VT_BF16, .out = VT_BF16 },
-    &.{
-        .{ .name = "bh_cnt", .spec = .scalar_u32, .required = true },
-        .{ .name = "new_len", .spec = .scalar_u32, .required = true },
-        .{ .name = "cap", .spec = .scalar_u32, .required = true },
-        .{ .name = "seq_off", .spec = .scalar_u32, .required = true },
-    },
-    0,
-    &node_kit02_loader,
-    &node_kit02_store,
-    &.{.{ .in = VT_BF16, .out = VT_BF16 }},
-    4,
-    &.{.{ .in = VT_BF16, .out = VT_BF16 }},
-    4,
-);
+// KIT-02 (`graph_qwen4_kit02_kv_pair_append_d256`) moved to `packages/groups/attn/src/graphs.zig`
+// so `quickgroup-attn -> quickgroup-fusion -> quickgroup-common` stays strictly acyclic (#807).
 
 // ── MOE-19: HINT4L MoE -> INT8 unpack (UNPACK_V4=3, 8 KiB TG lut_u16) ──
 const node_moe19_loader = pr2HookNode(
@@ -2653,56 +2626,8 @@ pub const graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048 = makePr3bMapGraph(
     4,
 );
 
-// ATT-17: qsaTailCommitBatch (26 RO buffers + 2 WO buffers = 28 <= 31, 0 B SMEM, 0 scalars)
-const ATT17_IN_OPS = [_]c.OperandDecl{
-    .{ .name = "raw_k_all", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "meta", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
-    .{ .name = "tail0", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail1", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail2", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail3", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail4", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail5", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail6", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail7", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail8", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail9", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail10", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail11", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail12", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail13", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail14", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail15", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail16", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail17", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail18", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail19", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail20", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail21", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail22", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "tail23", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-};
-const ATT17_OUT_OPS = [_]c.OperandDecl{
-    .{ .name = "full_k_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-    .{ .name = "new_tails_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-};
-const node_att17_loader = pr2HookNode("att17_tail_commit_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &ATT17_IN_OPS, "TailCommitBatchLoader", "attn/shared/pr3b_qsa_tail_commit_core.qkh.hpp", null);
-const node_att17_store = pr2HookNode("att17_tail_commit_store", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_BF16 }, &ATT17_OUT_OPS, "TailCommitBatchStore", "attn/shared/pr3b_qsa_tail_commit_core.qkh.hpp", null);
-
-pub const graph_qwen4_att17_qsa_tail_commit_batch_d128_r4 = makePr3bMapGraph(
-    "qwen4_att17_qsa_tail_commit_batch_d128_r4",
-    "TailCommitBatchCore",
-    "attn/shared/pr3b_qsa_tail_commit_core.qkh.hpp",
-    .{ .in = VT_BF16, .out = VT_BF16 },
-    &PR3B_NO_SCALARS,
-    0,
-    &node_att17_loader,
-    &node_att17_store,
-    &.{.{ .in = VT_BF16, .out = VT_BF16 }},
-    26,
-    &.{.{ .in = VT_BF16, .out = VT_BF16 }},
-    2,
-);
+// ATT-17 (`graph_qwen4_att17_qsa_tail_commit_batch_d128_r4`) moved to `packages/groups/attn/src/graphs.zig`
+// so `quickgroup-attn -> quickgroup-fusion -> quickgroup-common` stays strictly acyclic (#807).
 
 /// Graphs with complete portable device core + hook `.qkh.hpp` implementations emitted by
 /// `qs-fusion-gen --device-msl` into the build-time generated `qs_fusion_generated` module.
@@ -2726,7 +2651,6 @@ pub const DEVICE_SMOKE_GRAPHS_TAIL = [_]AotMatrixEntry{
     .{ .graph = graph_drf07_pool_import, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf07_ring_export, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf06_ring_write_inplace, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_kit02_kv_pair_append_d256, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe19_unpack_hint4l_g16_v4_3, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_head04_hint8_to_q2_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_head04_hint8_to_q4_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
@@ -2763,7 +2687,6 @@ pub const DEVICE_SMOKE_GRAPHS_TAIL = [_]AotMatrixEntry{
     .{ .graph = graph_qwen4_moe15_h4l_s2_n2048_k512_r2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe02_router_topk_e256_k8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_att17_qsa_tail_commit_batch_d128_r4, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x2_row_prepass_rmsnorm, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
@@ -2873,7 +2796,6 @@ pub const PHASE1_AOT_MATRIX_TAIL = [_]AotMatrixEntry{
     .{ .graph = graph_drf07_pool_import, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf07_ring_export, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf06_ring_write_inplace, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_kit02_kv_pair_append_d256, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe19_unpack_hint4l_g16_v4_3, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_head04_hint8_to_q2_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_head04_hint8_to_q4_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
@@ -2910,7 +2832,6 @@ pub const PHASE1_AOT_MATRIX_TAIL = [_]AotMatrixEntry{
     .{ .graph = graph_qwen4_moe15_h4l_s2_n2048_k512_r2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe02_router_topk_e256_k8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_att17_qsa_tail_commit_batch_d128_r4, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     // Class-B Fusion Extensions X1-X5 — portable across Metal, CUDA, HIP, RDNA4
     .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
@@ -3066,7 +2987,6 @@ pub const Drf06RingWriteInplaceParams = params.HostParamsType(graph_drf06_ring_w
 pub const Att02IdxQNormRopeParams = params.HostParamsType(graph_att02_idx_q_norm_rope.single);
 pub const Att04RowQuantI8Params = params.HostParamsType(graph_att04_row_quant_i8.single);
 pub const Epi01AttnGateMulRotParams = params.HostParamsType(graph_epi01_attn_gate_mul_rot.single);
-pub const Qwen4Kit02KvPairAppendD256Params = params.HostParamsType(graph_qwen4_kit02_kv_pair_append_d256.single);
 pub const Qwen4Moe19UnpackHint4lG16V43Params = params.HostParamsType(graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single);
 pub const Qwen4Head04Hint8ToQ2G64K2048Params = params.HostParamsType(graph_qwen4_head04_hint8_to_q2_g64_k2048.single);
 pub const Qwen4Head04Hint8ToQ4G64K2048Params = params.HostParamsType(graph_qwen4_head04_hint8_to_q4_g64_k2048.single);
@@ -3103,7 +3023,6 @@ pub const Qwen4Moe15H4lS1Params = params.HostParamsType(graph_qwen4_moe15_h4l_s1
 pub const Qwen4Moe15H4lS2Params = params.HostParamsType(graph_qwen4_moe15_h4l_s2_n2048_k512_r2.single);
 pub const Qwen4Moe02RouterTopKParams = params.HostParamsType(graph_qwen4_moe02_router_topk_e256_k8.single);
 pub const Qwen4Moe02RouterTopKGateParams = params.HostParamsType(graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048.single);
-pub const Qwen4Att17QsaTailCommitBatchParams = params.HostParamsType(graph_qwen4_att17_qsa_tail_commit_batch_d128_r4.single);
 pub const X1Fwht256QuantI8Params = params.HostParamsType(graph_x1_fwht256_quant_i8.single);
 pub const X2RowPrepassRmsNormParams = params.HostParamsType(graph_x2_row_prepass_rmsnorm.single);
 pub const X3TeeStoreParams = params.HostParamsType(graph_x3_tee_store.single);

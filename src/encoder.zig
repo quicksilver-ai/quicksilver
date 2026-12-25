@@ -23,6 +23,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const qs_image_opts = @import("qs_image_opts");
 const op_contract = @import("op_contract");
+const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 const types = @import("types.zig");
 const device = @import("device.zig");
 const hal = @import("backend/backend.zig");
@@ -1279,6 +1280,12 @@ pub const Encoder = struct {
     }
 
     pub fn setValue(self: *Encoder, comptime T: type, val: *const T, index: u32) Error!void {
+        comptime {
+            if (!kernel_abi.isAllowedSetValueType(T)) {
+                @compileError("Encoder.setValue refuses hand-written struct '" ++ @typeName(T) ++
+                    "': generate its header via kernel_abi (pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated / .stock_mlx) or use a KGDAG HostParamsType");
+            }
+        }
         return self.setBytes(@ptrCast(val), @sizeOf(T), index);
     }
 

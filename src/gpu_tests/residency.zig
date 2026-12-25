@@ -335,11 +335,11 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&dst, &dst_sh, 4, .float32, gs));
 
         const bg = try case.mlxInput("bg", .float32, &.{ d.B, d.H, d.CAP, d.D }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.slice_update_contract, .update, .vec16),
+            .layout = test_operands.LayoutSpec.default_inner_unit,
             .stride_align = 4,
         });
         const src = try case.mlxInput("src", .float32, &.{ d.UB, d.UH, d.US, d.UD }, .{
-            .layout = test_operands.LayoutSpec.fromContract(qs.ops.slice_update_contract, .update, .vec16),
+            .layout = test_operands.LayoutSpec.default_inner_unit,
             .stride_align = 4,
         });
         const st_all = [_]c_int{ 0, 0, 0, 0 };

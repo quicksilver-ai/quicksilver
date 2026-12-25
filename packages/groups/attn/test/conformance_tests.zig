@@ -9,9 +9,13 @@
 //!     `validateQkvPackedMeta`.
 
 const std = @import("std");
-const kg_common = @import("quickgroup_common");
+const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
+const fusion_gen = @import("qs_fusion_generated");
 const attn = @import("quickgroup_attn");
+const graphs = attn.graphs;
 const bf16 = attn.bf16;
+const int8 = attn.int8;
 const shared = attn.shared;
 
 const ParseError = error{
@@ -356,7 +360,7 @@ fn metalScalarSize(ty: []const u8) ParseError!usize {
         return 8;
     if (std.mem.eql(u8, ty, "char") or std.mem.eql(u8, ty, "uchar") or
         std.mem.eql(u8, ty, "int8_t") or std.mem.eql(u8, ty, "uint8_t") or
-        std.mem.eql(u8, ty, "bool"))
+        std.mem.eql(u8, ty, "qs_u8") or std.mem.eql(u8, ty, "bool"))
         return 1;
     return error.UnknownThreadgroupType;
 }
@@ -489,103 +493,138 @@ fn findAudit(audits: []const KernelAudit, name: []const u8) ?KernelAudit {
     return null;
 }
 
-test "quickgroup-attn: manifests, NOTICE attributions, and exact entry bijection" {
+test "quickgroup-attn: manifests, NOTICE attributions, KGDAG headers, and #488 non-mixed matmul2d check" {
     const allocator = std.testing.allocator;
     try std.testing.expect(std.mem.indexOf(u8, attn.PACKAGE_MANIFEST, "name: quickgroup-attn") != null);
+    try std.testing.expect(std.mem.indexOf(u8, attn.PACKAGE_MANIFEST, "quickgroup-fusion:") != null);
     try std.testing.expect(std.mem.indexOf(u8, attn.NOTICE_TEXT, "Apple Inc.") != null);
     try std.testing.expect(std.mem.indexOf(u8, attn.NOTICE_TEXT, "TensorFold") != null);
     try std.testing.expect(std.mem.indexOf(u8, attn.NOTICE_TEXT, "oMLX") != null);
     try std.testing.expect(std.mem.indexOf(u8, attn.NOTICE_TEXT, "Inco Splash") != null);
     try std.testing.expect(std.mem.indexOf(u8, attn.NOTICE_TEXT, "mlx-serve") != null);
 
-    // Every backends.tsv row must be listed in KERNEL_REL_PATHS (exact bijection),
-    // parsed via the single-owner `quickgroup_common.backends_tsv` parser.
-    var tsv_count: usize = 0;
-    var rows = kg_common.backends_tsv.Iterator.init(attn.BACKENDS_MANIFEST);
-    while (try rows.next()) |row| {
-        tsv_count += 1;
-        var found = false;
-        for (attn.KERNEL_REL_PATHS) |rel| {
-            if (std.mem.eql(u8, row.rel_path, rel)) {
-                found = true;
-                break;
-            }
-        }
-        try std.testing.expect(found);
+    // Every composable .qkh.hpp unit has SPDX header and zero `#define QS_FP_CONTRACT_ON`.
+    try std.testing.expectEqual(@as(usize, 13), attn.KERNEL_UNITS.len);
+    for (attn.KERNEL_SOURCES) |src| {
+        try std.testing.expect(std.mem.startsWith(u8, src, "// SPDX-License-Identifier: Apache-2.0\n"));
+        try std.testing.expect(std.mem.indexOf(u8, src, "#define QS_FP_CONTRACT_ON") == null);
     }
-    try std.testing.expectEqual(attn.KERNEL_REL_PATHS.len, tsv_count);
 
-    // Parse every embedded unit and verify exact 1-to-1 bijection with host entry tables.
-    const dense_audits = try auditMslUnit(allocator, bf16.DENSE_NAX_UNIT_MSL);
-    defer freeAudits(allocator, dense_audits);
-    try std.testing.expectEqual(bf16.DENSE_NAX_ENTRIES.len, dense_audits.len);
-    for (bf16.DENSE_NAX_ENTRIES) |name| try std.testing.expect(findAudit(dense_audits, name) != null);
+    // #488 structural checks: lane tail and qkv packed must load Q into register `qT`
+    // rather than passing device `tQ` / `q0` directly alongside threadgroup `tK16` / `t0`.
+    const lane_src = attn.source("bf16/attn_lane_bf16_core.qkh.hpp");
+    try std.testing.expect(std.mem.indexOf(u8, lane_src, "opS.run(tQ, tK16") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lane_src, "opS.run(qT, tK16, S)") != null);
 
-    const lane_audits = try auditMslUnit(allocator, bf16.LANE_UNIT_MSL);
-    defer freeAudits(allocator, lane_audits);
-    try std.testing.expectEqual(bf16.LANE_ENTRIES.len, lane_audits.len);
-    for (bf16.LANE_ENTRIES) |name| try std.testing.expect(findAudit(lane_audits, name) != null);
+    const qkv_src = attn.source("bf16/attn_qkv_packed_bf16_core.qkh.hpp");
+    try std.testing.expect(std.mem.indexOf(u8, qkv_src, "qk.run(q0, t0") == null);
+    try std.testing.expect(std.mem.indexOf(u8, qkv_src, "qk.run(qT, tk_sub, page_scores)") != null);
 
-    const merge_audits = try auditMslUnit(allocator, bf16.MERGE_UNIT_MSL);
-    defer freeAudits(allocator, merge_audits);
-    try std.testing.expectEqual(bf16.MERGE_ENTRIES.len, merge_audits.len);
-    for (bf16.MERGE_ENTRIES) |name| try std.testing.expect(findAudit(merge_audits, name) != null);
+    // All 26 KGDAG graphs validate under KGDAG rules, use `attn/` headers, obey <= 16 KiB SMEM & < 31 buffers,
+    // and match declared KernelGroup / MathMode counts (3 standalone #1590 exceptions live in `msl.zig`).
+    try std.testing.expectEqual(attn.EXPECTED_DEV_GRAPH_COUNT, graphs.DEVICE_SMOKE_GRAPHS.len);
+    try std.testing.expectEqual(attn.EXPECTED_AOT_GRAPH_COUNT, graphs.PHASE1_AOT_MATRIX.len);
 
-    const qkv_audits = try auditMslUnit(allocator, bf16.QKV_PACKED_UNIT_MSL);
-    defer freeAudits(allocator, qkv_audits);
-    try std.testing.expectEqual(bf16.QKV_PACKED_ENTRIES.len, qkv_audits.len);
-    for (bf16.QKV_PACKED_ENTRIES) |name| try std.testing.expect(findAudit(qkv_audits, name) != null);
+    var n_qwen4: usize = 0;
+    var n_attn: usize = 0;
+    var n_attn_precise: usize = 0;
+    inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+        switch (fusion.tree.validateGraph(entry.graph, entry.math_order, entry.backend)) {
+            .ok => {},
+            .err => return error.UnexpectedAttnGraphValidationFailure,
+        }
+        const root = entry.graph.single;
+        try std.testing.expect(root.map.smem_bytes <= shared.TGP_SRAM_LIMIT_BYTES);
+        const hdrs = try fusion.codegen.collectUniqueHeaders(allocator, root);
+        defer allocator.free(hdrs);
+        for (hdrs) |h| try std.testing.expect(std.mem.startsWith(u8, h, "attn/"));
+
+        const abi = comptime fusion.params.deriveRootAbiLayout(root, .metal);
+        const total_bufs = abi.buffers.len + @as(usize, if (abi.hasParamsBinding()) 1 else 0);
+        try std.testing.expect(total_bufs < shared.MAX_METAL_BUFFERS);
+        for (abi.buffers) |b| try std.testing.expect(b.index < shared.MAX_METAL_BUFFERS);
+        if (abi.hasParamsBinding()) try std.testing.expect(abi.params_buffer_index < shared.MAX_METAL_BUFFERS);
+
+        switch (entry.group) {
+            .qwen4 => n_qwen4 += 1,
+            .attn => n_attn += 1,
+            .attn_precise => n_attn_precise += 1,
+            else => return error.UnexpectedAttnKernelGroup,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), n_qwen4);
+    try std.testing.expectEqual(@as(usize, 21), n_attn);
+    try std.testing.expectEqual(@as(usize, 3), n_attn_precise);
 }
 
-test "quickgroup-attn: MSL-parsed static threadgroup SRAM <= 16 KiB and buffer slots < 31" {
+test "quickgroup-attn: generated KGDAG Metal units and #1590 standalone units preserve exact SMEM budgets, math modes, and mutant checks" {
     const allocator = std.testing.allocator;
 
-    const dense_audits = try auditMslUnit(allocator, bf16.DENSE_NAX_UNIT_MSL);
-    defer freeAudits(allocator, dense_audits);
-    try std.testing.expectEqual(@as(usize, 4), findAudit(dense_audits, "qs_attn_dense_nax_bf16_dk128_dv128_wn1").?.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 8192), findAudit(dense_audits, "qs_attn_dense_nax_bf16_dk128_dv128_wn2").?.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 4), findAudit(dense_audits, "qs_attn_dense_nax_bf16_dk192_dv128_wn1").?.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 8192), findAudit(dense_audits, "qs_attn_dense_nax_bf16_dk192_dv128_wn2").?.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 8192), findAudit(dense_audits, "qs_attn_dense_nax_bf16_dk256_dv256_wn2").?.tgp_bytes);
-    for (dense_audits) |a| {
-        try std.testing.expectEqual(@as(usize, 8), a.buffer_count);
-        try std.testing.expectEqual(@as(?usize, 7), a.max_buffer_idx);
+    // Exact static TG SRAM budgets across all 24 attn-group KGDAG graphs.
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_dense_nax_bf16_dk128_dv128_wn1.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 8192), graphs.graph_attn_dense_nax_bf16_dk128_dv128_wn2.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_dense_nax_bf16_dk192_dv128_wn1.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 10240), graphs.graph_attn_lane_tail_d256_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_lane_merge_d256_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_split_merge_d128_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_split_merge_d256_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_pml_split_merge_d256_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 12480), graphs.graph_attn_qkv_packed_d128_b4_g64_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 12480), graphs.graph_attn_qkv_packed_d128_b8_g64_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 10432), graphs.graph_attn_qkv_packed_d256_b4_g64_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 10432), graphs.graph_attn_qkv_packed_d256_b8_g64_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 8288), graphs.graph_attn_sparse_block_batch_b10_d256_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 8288), graphs.graph_attn_sparse_block_batch_b5_strided_d256_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 16384), graphs.graph_attn_dense_nax_256q8_wm4_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 8192), graphs.graph_attn_dense_nax_256q8_wm2_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_int8_quant_q1_d128.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_int8_quant_k32_d128_mean.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_int8_quant_q64_d256.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_int8_quant_q32_d256.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_int8_quant_k32_d256_mean.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_int8_vprep_d128.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_flash_int8_d128_bf16.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_flash_int8_d128_f16.single.map.smem_bytes);
+
+    // Audit the 3 retained standalone `#1590` exception kernels directly from embedded MSL.
+    {
+        const dense_audits = try auditMslUnit(allocator, attn.msl.DENSE_NAX_UNIT_MSL);
+        defer freeAudits(allocator, dense_audits);
+        try std.testing.expectEqual(@as(usize, 2), dense_audits.len);
+        const a192 = findAudit(dense_audits, "qs_attn_dense_nax_bf16_dk192_dv128_wn2") orelse return error.MissingAuditEntry;
+        const a256 = findAudit(dense_audits, "qs_attn_dense_nax_bf16_dk256_dv256_wn2") orelse return error.MissingAuditEntry;
+        try std.testing.expectEqual(@as(usize, 8192), a192.tgp_bytes);
+        try std.testing.expectEqual(@as(usize, 8192), a256.tgp_bytes);
+        try std.testing.expectEqual(@as(usize, 8), a192.buffer_count);
+        try std.testing.expectEqual(@as(usize, 8), a256.buffer_count);
+
+        const lane_audits = try auditMslUnit(allocator, attn.msl.LANE_UNIT_MSL);
+        defer freeAudits(allocator, lane_audits);
+        try std.testing.expectEqual(@as(usize, 1), lane_audits.len);
+        const ap = findAudit(lane_audits, "qs_attn_lane_partial_d256_bf16") orelse return error.MissingAuditEntry;
+        try std.testing.expectEqual(@as(usize, 0), ap.tgp_bytes);
+        try std.testing.expectEqual(@as(usize, 7), ap.buffer_count);
     }
 
-    const lane_audits = try auditMslUnit(allocator, bf16.LANE_UNIT_MSL);
-    defer freeAudits(allocator, lane_audits);
-    const lp = findAudit(lane_audits, "qs_attn_lane_partial_d256_bf16").?;
-    try std.testing.expectEqual(@as(usize, 0), lp.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 7), lp.buffer_count);
-    try std.testing.expectEqual(@as(?usize, 6), lp.max_buffer_idx);
-
-    const lt = findAudit(lane_audits, "qs_attn_lane_tail_d256_bf16").?;
-    try std.testing.expectEqual(@as(usize, 10240), lt.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 12), lt.buffer_count);
-    try std.testing.expectEqual(@as(?usize, 11), lt.max_buffer_idx);
-
-    const merge_audits = try auditMslUnit(allocator, bf16.MERGE_UNIT_MSL);
-    defer freeAudits(allocator, merge_audits);
-    try std.testing.expectEqual(@as(usize, 0), findAudit(merge_audits, "qs_attn_lane_merge_d256_bf16").?.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 8), findAudit(merge_audits, "qs_attn_lane_merge_d256_bf16").?.buffer_count);
-    try std.testing.expectEqual(@as(usize, 0), findAudit(merge_audits, "qs_attn_split_merge_d128_bf16").?.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 5), findAudit(merge_audits, "qs_attn_split_merge_d128_bf16").?.buffer_count);
-    try std.testing.expectEqual(@as(usize, 0), findAudit(merge_audits, "qs_attn_split_merge_d256_bf16").?.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 5), findAudit(merge_audits, "qs_attn_split_merge_d256_bf16").?.buffer_count);
-
-    const qkv_audits = try auditMslUnit(allocator, bf16.QKV_PACKED_UNIT_MSL);
-    defer freeAudits(allocator, qkv_audits);
-    try std.testing.expectEqual(@as(usize, 12480), findAudit(qkv_audits, "qs_attn_qkv_packed_d128_b4_g64_bf16").?.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 12480), findAudit(qkv_audits, "qs_attn_qkv_packed_d128_b8_g64_bf16").?.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 10432), findAudit(qkv_audits, "qs_attn_qkv_packed_d256_b4_g64_bf16").?.tgp_bytes);
-    try std.testing.expectEqual(@as(usize, 10432), findAudit(qkv_audits, "qs_attn_qkv_packed_d256_b8_g64_bf16").?.tgp_bytes);
-    for (qkv_audits) |a| {
-        try std.testing.expectEqual(@as(usize, 11), a.buffer_count);
-        try std.testing.expectEqual(@as(?usize, 10), a.max_buffer_idx);
-    }
+    // Exact math modes: `.precise` for BF16 dense NAX SDPA, `.mlx_safe` for all other attn graphs.
+    try std.testing.expectEqual(qs.MathMode.precise, fusion_gen.attn_dense_nax_bf16_dk128_dv128_wn1_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.precise, fusion_gen.attn_dense_nax_bf16_dk128_dv128_wn2_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.precise, fusion_gen.attn_dense_nax_bf16_dk192_dv128_wn1_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_lane_tail_d256_bf16_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_lane_merge_d256_bf16_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_qkv_packed_d128_b4_g64_bf16_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_sparse_block_batch_b10_d256_bf16_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_sparse_block_batch_b5_strided_d256_bf16_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_pml_split_merge_d256_bf16_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_dense_nax_256q8_wm2_bf16_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_int8_quant_q1_d128_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_int8_vprep_d128_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_flash_int8_d128_bf16_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_flash_int8_d128_f16_metal_math_mode);
 
     // Mutant self-checks: over-budget threadgroup SRAM (18 KiB lane KV, 18.4 KiB qkv probs)
-    // and out-of-range buffer slot ([[buffer(31)]]) must be rejected by the same parser.
+    // and out-of-range buffer slot ([[buffer(31)]]) must be rejected by the audit parser.
     const mutant_lane =
         \\kernel void mutant_lane_tail(const device bfloat* q [[buffer(0)]]) {
         \\  threadgroup half myP[16 * 64];
@@ -792,28 +831,151 @@ test "quickgroup-attn (#962): auditMslUnit checkAllAllocationFailures has no lea
     try std.testing.checkAllAllocationFailures(a, Scenario.run, .{msl});
 }
 
-test "quickgroup-attn (#922 PR 1a): attn getPso forwards each unit's declared math mode" {
-    const b_merge = bf16.attnBundleForTest(.kg_attn_merge, "qs_attn_test_fn");
-    const b_dense = bf16.attnBundleForTest(.kg_attn_dense_nax_bf16, "qs_attn_test_fn");
-    const b_lane = bf16.attnBundleForTest(.kg_attn_lane_bf16, "qs_attn_test_fn");
-    const b_qkv = bf16.attnBundleForTest(.kg_attn_qkv_packed_bf16, "qs_attn_test_fn");
-    try std.testing.expect(b_merge.math_mode == .mlx_safe);
-    try std.testing.expect(b_dense.math_mode == .precise);
-    try std.testing.expect(b_lane.math_mode == .mlx_safe);
-    try std.testing.expect(b_qkv.math_mode == .mlx_safe);
+test "quickgroup-attn: PR-10 sparse block batch and PR-11 INT8 validation & CPU reference self-tests" {
+    const TM = bf16.TensorMeta;
+    const allocator = std.testing.allocator;
+
+    // 1. PR-10 Sparse block batch validation (b_cap = 10 & b_cap = 5 strided)
+    {
+        const hkv: u32 = 2;
+        const h_tot: usize = hkv * bf16.SPARSE_BLOCK_GQA;
+        const m_chunk: u32 = 16;
+        const ns: u32 = 4;
+        const ch: u32 = 64;
+        const qb = TM.contiguous(.bfloat16, &.{ h_tot, m_chunk, 256 });
+        const nkb = TM.contiguous(.bfloat16, &.{ hkv, m_chunk, 256 });
+        const nvb = TM.contiguous(.bfloat16, &.{ hkv, m_chunk, 256 });
+        const blkb = TM.contiguous(.int32, &.{ m_chunk, 8 });
+        const ancb = TM.contiguous(.uint32, &.{m_chunk});
+        const metab10 = TM.contiguous(.int32, &.{8 + 10 * 20});
+        const metab5 = TM.contiguous(.int32, &.{8 + 5 * 16});
+        const pacc = TM.contiguous(.float32, &.{ h_tot, m_chunk, ns, 256 });
+        const pml = TM.contiguous(.float32, &.{ h_tot, m_chunk, ns, 2 });
+        const out = TM.contiguous(.bfloat16, &.{ h_tot, m_chunk, 256 });
+
+        const p10 = try bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, pacc, pml, out, 10, hkv, m_chunk, ns, ch);
+        try std.testing.expectEqual(@as(u32, 16), p10.h_total);
+        const p5 = try bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, ancb, metab5, pacc, pml, out, 5, hkv, m_chunk, ns, ch);
+        try std.testing.expectEqual(@as(u32, 16), p5.h_total);
+
+        // Negatives: unsupported b_cap, missing ancb for b_cap=5, undersized metab/pml.
+        try std.testing.expectError(error.UnsupportedOperation, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, pacc, pml, out, 8, hkv, m_chunk, ns, ch));
+        try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab5, pacc, pml, out, 5, hkv, m_chunk, ns, ch));
+        const metab_short = TM.contiguous(.int32, &.{8});
+        try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab_short, pacc, pml, out, 10, hkv, m_chunk, ns, ch));
+        const pml_short = TM.contiguous(.float32, &.{h_tot * m_chunk * ns});
+        try std.testing.expectError(error.InvalidShape, bf16.validateSparseBlockBatchMeta(qb, nkb, nvb, blkb, null, metab10, pacc, pml_short, out, 10, hkv, m_chunk, ns, ch));
+
+        // Direct pmlSplitMergeD256 bounds validation (fail-closed on undersized pacc/pml/out or zero dims).
+        const ms = try bf16.validatePmlSplitMergeMeta(pacc, pml, out, @intCast(h_tot), m_chunk, ns);
+        try std.testing.expectEqual(@as(u64, h_tot * m_chunk * ns * 256), ms.pacc_elems);
+        try std.testing.expectEqual(@as(u64, h_tot * m_chunk * ns * 2), ms.pml_elems);
+        try std.testing.expectEqual(@as(u64, h_tot * m_chunk * 256), ms.out_elems);
+        const pacc_short = TM.contiguous(.float32, &.{h_tot * m_chunk * ns * 256 - 1});
+        const out_short = TM.contiguous(.bfloat16, &.{h_tot * m_chunk * 256 - 1});
+        try std.testing.expectError(error.InvalidShape, bf16.validatePmlSplitMergeMeta(pacc_short, pml, out, @intCast(h_tot), m_chunk, ns));
+        try std.testing.expectError(error.InvalidShape, bf16.validatePmlSplitMergeMeta(pacc, pml_short, out, @intCast(h_tot), m_chunk, ns));
+        try std.testing.expectError(error.InvalidShape, bf16.validatePmlSplitMergeMeta(pacc, pml, out_short, @intCast(h_tot), m_chunk, ns));
+        try std.testing.expectError(error.InvalidShape, bf16.validatePmlSplitMergeMeta(pacc, pml, out, 0, m_chunk, ns));
+    }
+
+    // 2. PR-11 INT8 Quant validation + CPU reference self-test
+    {
+        const x128 = TM.contiguous(.bfloat16, &.{ 1, 4, 40, 128 });
+        const mean128 = TM.contiguous(.bfloat16, &.{ 4, 128 });
+        const q128 = TM.contiguous(.int8, &.{ 1, 4, 40, 128 });
+        const s_q1 = TM.contiguous(.float32, &.{ 1, 4, 40 });
+        const s_k32 = TM.contiguous(.float32, &.{ 1, 4, 2 });
+        _ = try int8.validateInt8QuantMeta(.q1_d128, x128, null, q128, s_q1, 1e-6);
+        _ = try int8.validateInt8QuantMeta(.k32_d128_mean, x128, mean128, q128, s_k32, 1e-6);
+        // Missing mean when required / unexpected mean when forbidden / invalid eps / wrong head dim.
+        try std.testing.expectError(error.InvalidShape, int8.validateInt8QuantMeta(.k32_d128_mean, x128, null, q128, s_k32, 1e-6));
+        try std.testing.expectError(error.InvalidShape, int8.validateInt8QuantMeta(.q1_d128, x128, mean128, q128, s_q1, 1e-6));
+        try std.testing.expectError(error.InvalidShape, int8.validateInt8QuantMeta(.q1_d128, x128, null, q128, s_q1, 0.0));
+        try std.testing.expectError(error.InvalidShape, int8.validateInt8QuantMeta(.q64_d256, x128, null, q128, s_q1, 1e-6));
+
+        // CPU refInt8Quant tie-to-even + scale sanity check.
+        var x_vals: [128]f32 = @splat(0.0);
+        x_vals[0] = 12.7;
+        x_vals[1] = -6.35;
+        var out_q: [128]i8 = @splat(0);
+        var out_s = [_]f32{0.0};
+        shared.refInt8Quant(&x_vals, null, 1, 1, 1, 128, 1, 1e-6, true, &out_q, &out_s);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.1), out_s[0], 1e-6);
+        try std.testing.expectEqual(@as(i8, 127), out_q[0]);
+        try std.testing.expectEqual(@as(i8, -64), out_q[1]); // -63.5 rounds to even -64
+    }
+
+    // 3. PR-11 INT8 V-prep validation
+    {
+        const v = TM.contiguous(.bfloat16, &.{ 2, 33, 128 });
+        const vm = TM.contiguous(.float32, &.{ 2, 128 });
+        const vi = TM.contiguous(.int8, &.{ 2, 33, 128 });
+        const vp = try int8.validateInt8VprepMeta(v, vm, vi);
+        try std.testing.expectEqual(@as(u32, 9), vp.grid_x);
+        const v_bad = TM.contiguous(.bfloat16, &.{ 2, 33, 256 });
+        try std.testing.expectError(error.InvalidShape, int8.validateInt8VprepMeta(v_bad, vm, vi));
+    }
+
+    // 4. PR-11 256-Q8 NAX SDPA validation
+    {
+        const qi = TM.contiguous(.int8, &.{ 1, 8, 80, 256 });
+        const ki = TM.contiguous(.int8, &.{ 1, 2, 160, 256 });
+        const qs_m = TM.contiguous(.float32, &.{ 1, 8, 2 }); // ceilDiv(80, 64) == 2
+        const ks_m = TM.contiguous(.float32, &.{ 1, 2, 5 }); // ceilDiv(160, 32) == 5
+        const v = TM.contiguous(.bfloat16, &.{ 1, 2, 160, 256 });
+        const out = TM.contiguous(.bfloat16, &.{ 1, 8, 80, 256 });
+        const p4 = try int8.validateDenseNax256Q8Meta(qi, ki, qs_m, ks_m, v, out, null, null, null, 0.0625, true, 0, 4, 0, null, true, true);
+        try std.testing.expectEqual(@as(u32, 256), p4.tg_threads);
+        try std.testing.expectEqual(@as(u32, 2), p4.nq);
+        const qs_m2 = TM.contiguous(.float32, &.{ 1, 8, 3 }); // ceilDiv(80, 32) == 3
+        const p2 = try int8.validateDenseNax256Q8Meta(qi, ki, qs_m2, ks_m, v, out, null, null, null, 0.0625, true, 64, 2, 0, null, true, true);
+        try std.testing.expectEqual(@as(u32, 128), p2.tg_threads);
+        try std.testing.expectEqual(@as(u32, 3), p2.nq);
+        try std.testing.expectError(error.UnsupportedOperation, int8.validateDenseNax256Q8Meta(qi, ki, qs_m, ks_m, v, out, null, null, null, 0.0625, true, 0, 1, 0, null, true, true));
+        try std.testing.expectError(error.InvalidShape, int8.validateDenseNax256Q8Meta(qi, ki, qs_m, ks_m, v, out, null, null, null, 0.0625, false, 64, 4, 0, null, true, true));
+        const cfg: int8.Int8AttnConfig = .{ .head_dim = 256, .block_q = 64, .block_k = 32, .layout = .q8_qk_bf16_v };
+        try std.testing.expect(cfg.fitsSramBudget(shared.denseNax256Q8TgpBytes(4)));
+        try std.testing.expect(cfg.fitsSramBudget(shared.denseNax256Q8TgpBytes(2)));
+        try std.testing.expect(!cfg.fitsSramBudget(shared.TGP_SRAM_LIMIT_BYTES + 1));
+    }
+
+    // 5. PR-11 Flash-INT8 D=128 validation + CPU reference self-test
+    {
+        const qi = TM.contiguous(.int8, &.{ 4, 70, 128 });
+        const ki = TM.contiguous(.int8, &.{ 2, 96, 128 });
+        const vi = TM.contiguous(.int8, &.{ 2, 96, 128 });
+        const qs_m = TM.contiguous(.float32, &.{ 4, 70 });
+        const ks_m = TM.contiguous(.float32, &.{ 2, 3 });
+        const vm = TM.contiguous(.float32, &.{ 2, 128 });
+        const out_bf16 = TM.contiguous(.bfloat16, &.{ 70, 4, 128 });
+        const out_f16 = TM.contiguous(.float16, &.{ 70, 4, 128 });
+        const out_f32 = TM.contiguous(.float32, &.{ 70, 4, 128 });
+        const pf_bf = try int8.validateFlashInt8D128Meta(qi, ki, vi, qs_m, ks_m, vm, out_bf16, 0.088388);
+        try std.testing.expectEqual(@as(u32, 2), pf_bf.grid_x);
+        _ = try int8.validateFlashInt8D128Meta(qi, ki, vi, qs_m, ks_m, vm, out_f16, 0.088388);
+        try std.testing.expectError(error.InvalidDType, int8.validateFlashInt8D128Meta(qi, ki, vi, qs_m, ks_m, vm, out_f32, 0.088388));
+        try std.testing.expectError(error.InvalidShape, int8.validateFlashInt8D128Meta(qi, ki, vi, qs_m, ks_m, vm, out_bf16, 0.0));
+
+        // Tiny CPU refFlashInt8D128F64 smoke: constant V -> output equals V.
+        const q_s: [128]i8 = @splat(1);
+        const k_s: [128]i8 = @splat(1);
+        const v_s: [128]i8 = @splat(127);
+        const qs_a = [_]f32{0.01};
+        const ks_a = [_]f32{0.01};
+        const vm_a: [128]f32 = @splat(2.0);
+        var out_ref: [128]f64 = @splat(0.0);
+        try shared.refFlashInt8D128F64(allocator, &q_s, &k_s, &v_s, &qs_a, &ks_a, &vm_a, 1, 1, 1, 1, 0.088388, &out_ref);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0), out_ref[0], 1e-6);
+    }
 }
 
-test "quickgroup-attn (#519 D1): launch ABI structs and qs_attn_abi.h are single-owner Zig-generated" {
+test "quickgroup-attn (#519 D1): retained #1590 standalone launch ABI structs are single-owner Zig-generated" {
     const msl = attn.msl;
-    try std.testing.expectEqualStrings(msl.attn_abi.PORTABLE_HEADER, msl.ATTN_ABI_HEADER_DISK);
-    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_MERGE_SOURCE, "struct QsAttnLaneMergeParams") == null);
-    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_MERGE_SOURCE, "struct QsAttnSplitMergeParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_DENSE_NAX_BF16_SOURCE, "struct QsAttnDenseNaxParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_LANE_BF16_SOURCE, "struct QsAttnLanePartialParams") == null);
-    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_LANE_BF16_SOURCE, "struct QsAttnLaneTailParams") == null);
-    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_QKV_PACKED_BF16_SOURCE, "struct QsAttnQkvPackedParams") == null);
-    try std.testing.expect(std.mem.indexOf(u8, msl.MERGE_UNIT_MSL, msl.attn_abi.PORTABLE_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_LANE_BF16_SOURCE, "qs_attn_lane_tail_d256_bf16") == null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.LANE_UNIT_MSL, "struct QsAttnLaneTailParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, msl.DENSE_NAX_UNIT_MSL, msl.attn_abi.DENSE_NAX_MSL_HEADER) != null);
     try std.testing.expect(std.mem.indexOf(u8, msl.LANE_UNIT_MSL, msl.attn_abi.LANE_MSL_HEADER) != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl.QKV_PACKED_UNIT_MSL, msl.attn_abi.QKV_PACKED_MSL_HEADER) != null);
 }

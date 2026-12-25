@@ -381,10 +381,13 @@ if (cd "$empty_cwd" && HOME="$own_home" QUICKPACK_HOME="$own_qpk_home" QPK_INSTA
         "$qpk" install "path:$pkg_b" >"$work/out.log" 2>&1) || rc=$?
     if [ "$rc" -ne 0 ] \
         && assert_contains "bin-owner-clash" "already owned by package 'pkg-a'" \
-        && [ "$("$own_bin/shared-cmd")" = "from-a" ]; then
+        && [ "$("$own_bin/shared-cmd")" = "from-a" ] \
+        && ! grep -q 'pkg-b' "$own_qpk_home/global/quickpack.yaml" \
+        && ! grep -q 'pkg-b' "$own_qpk_home/global/quickpack.lock" \
+        && [ ! -e "$own_qpk_home/global/.quickpack/libs/pkg-b" ]; then
         note_pass
     else
-        note_fail "bin-owner-clash" "expected pkg-b clash refusal preserving pkg-a link (rc=$rc)"
+        note_fail "bin-owner-clash" "expected pkg-b clash refusal before publish preserving pkg-a link (rc=$rc)"
     fi
 else
     note_fail "bin-owner-clash" "failed to install pkg-a"
@@ -460,6 +463,8 @@ fi
 #     and honors --no-modify-path and QPK_NO_MODIFY_PATH=1.
 # shellcheck disable=SC2016  # qpk writes $HOME itself into the profile
 env_line='. "$HOME/.local/bin/env"'
+# shellcheck disable=SC2016  # qpk writes $HOME itself into the fish conf.d snippet
+fish_env_line='source "$HOME/.local/bin/env.fish"'
 path_home="$work/path-zsh-home"
 path_qpk_home="$work/path-zsh-qpk-home"
 mkdir -p "$path_home" "$path_qpk_home"
@@ -535,6 +540,267 @@ if (cd "$fb_proj" && env -u QPK_INSTALL_DIR HOME="$fb_home" QUICKPACK_HOME="$fb_
     note_pass
 else
     note_fail "zig-fallback-local-bin" "zig in ~/.local/bin (off PATH) was not found during preflight/build"
+fi
+
+# 18. fish without ~/.config/fish/conf.d creates conf.d/qpk.fish cleanly (matching install-qpk.sh)
+fish_home="$work/fish-no-confd-home"
+fish_qh="$work/fish-no-confd-qh"
+mkdir -p "$fish_home" "$fish_qh"
+if (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+    HOME="$fish_home" QUICKPACK_HOME="$fish_qh" SHELL="/usr/bin/fish" PATH="/usr/bin:/bin" \
+    "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1) \
+    && [ -f "$fish_home/.config/fish/conf.d/qpk.fish" ] \
+    && [ "$(cat "$fish_home/.config/fish/conf.d/qpk.fish")" = "$fish_env_line" ] \
+    && [ -f "$fish_qh/global/quickpack.yaml" ]; then
+    note_pass
+else
+    note_fail "fish-missing-confd" "fish without ~/.config/fish/conf.d failed or did not create qpk.fish"
+fi
+
+# 19. zsh with missing ZDOTDIR creates parent dir and .zshenv; read-only parent skips with note
+#     while still committing quickpack.yaml + quickpack.lock + bin links
+zdot_home="$work/zdot-missing-home"
+zdot_dir="$work/zdot-missing-cfg/nested"
+zdot_qh="$work/zdot-missing-qh"
+mkdir -p "$zdot_home" "$zdot_qh"
+if (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u XDG_CONFIG_HOME \
+    HOME="$zdot_home" QUICKPACK_HOME="$zdot_qh" ZDOTDIR="$zdot_dir" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+    "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1) \
+    && [ -f "$zdot_dir/.zshenv" ] \
+    && [ "$(cat "$zdot_dir/.zshenv")" = "$env_line" ]; then
+    ro_parent="$work/zdot-ro-parent"
+    ro_home="$work/zdot-ro-home"
+    ro_qh="$work/zdot-ro-qh"
+    mkdir -p "$ro_parent" "$ro_home" "$ro_qh"
+    chmod 555 "$ro_parent"
+    ro_rc=0
+    (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u XDG_CONFIG_HOME \
+        HOME="$ro_home" QUICKPACK_HOME="$ro_qh" ZDOTDIR="$ro_parent/sub" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+        "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1) || ro_rc=$?
+    chmod 755 "$ro_parent"
+    if [ "$ro_rc" -eq 0 ] \
+        && assert_contains "zdot-ro" "skipped read-only shell profile" \
+        && [ -f "$ro_qh/global/quickpack.yaml" ] \
+        && [ -L "$ro_home/.local/bin/hello-cmd" ]; then
+        note_pass
+    else
+        note_fail "zdot-ro" "read-only ZDOTDIR parent failed install or skipped manifest commit (rc=$ro_rc)"
+    fi
+else
+    note_fail "zdot-missing" "zsh with missing ZDOTDIR failed to create $zdot_dir/.zshenv"
+fi
+
+# 20. Byte-identical parity between scripts/install-qpk.sh and qpk for env, env.fish, and
+#     shell start-file lines across zsh, bash, fish, and sh (default ~/.local/bin).
+parity_root="$work/parity"
+mkdir -p "$parity_root"
+parity_ok=1
+for spec in "zsh:/bin/zsh:.zshenv" "bash:/bin/bash:.profile" "fish:/usr/bin/fish:.config/fish/conf.d/qpk.fish" "sh:/bin/sh:.profile"; do
+    sname="${spec%%:*}"
+    rest="${spec#*:}"
+    spath="${rest%%:*}"
+    rcrel="${rest#*:}"
+    shared_home="$parity_root/shared-$sname-home"
+    ref_dir="$parity_root/ref-$sname"
+    qkh="$parity_root/qpk-$sname-qh"
+    rm -rf "$shared_home" "$ref_dir" "$qkh"
+    mkdir -p "$shared_home" "$ref_dir" "$qkh"
+    if ! qs_run_python_block python3 - "$repo_root/scripts/install-qpk.sh" "$shared_home" "$spath" <<'PY'
+import errno, os, re, secrets, sys
+from pathlib import Path
+
+inst_src = Path(sys.argv[1]).read_text(encoding="utf-8")
+home_dir = Path(sys.argv[2]).resolve()
+shell_path = sys.argv[3]
+m = re.search(r"exec python3 -I - \"\$@\" <<'PY'\n(.*)\nPY\n?$", inst_src, re.S)
+assert m, "could not extract python body from install-qpk.sh"
+py_body = m.group(1)
+end_idx = py_body.index("\ndef check_homebrew_conflict")
+start_idx = py_body.index("def write_text_atomic_if_changed")
+helpers_src = py_body[start_idx:end_idx]
+
+d = (home_dir / ".local" / "bin").resolve()
+d.mkdir(parents=True, exist_ok=True)
+ns = {
+    "errno": errno,
+    "os": os,
+    "secrets": secrets,
+    "Path": Path,
+    "dest": d,
+    "modify_path": True,
+    "sync_fd": lambda fd: None,
+    "fsync_path": lambda p, is_dir=False: None,
+}
+os.environ["HOME"] = str(home_dir)
+os.environ["SHELL"] = shell_path
+os.environ["PATH"] = "/usr/bin:/bin"
+for k in ("QPK_INSTALL_DIR", "ZDOTDIR", "XDG_CONFIG_HOME", "QPK_NO_MODIFY_PATH"):
+    os.environ.pop(k, None)
+exec(helpers_src, ns)
+ns["write_env_files"]()
+ns["configure_shell_path"]()
+PY
+    then
+        parity_ok=0
+        break
+    fi
+    cp "$shared_home/.local/bin/env" "$ref_dir/env"
+    cp "$shared_home/.local/bin/env.fish" "$ref_dir/env.fish"
+    cp "$shared_home/$rcrel" "$ref_dir/rc"
+    rm -rf "$shared_home"
+    mkdir -p "$shared_home"
+    if ! (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+        HOME="$shared_home" QUICKPACK_HOME="$qkh" SHELL="$spath" PATH="/usr/bin:/bin" \
+        "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1); then
+        parity_ok=0
+        break
+    fi
+    if ! cmp -s "$ref_dir/env" "$shared_home/.local/bin/env" \
+        || ! cmp -s "$ref_dir/env.fish" "$shared_home/.local/bin/env.fish" \
+        || ! cmp -s "$ref_dir/rc" "$shared_home/$rcrel"; then
+        parity_ok=0
+        break
+    fi
+done
+if [ "$parity_ok" -eq 1 ]; then
+    note_pass
+else
+    note_fail "env-rc-parity" "qpk and install-qpk.sh env/env.fish/start-file outputs differed"
+fi
+
+# 21. Pre-publish bin validation: ForeignCommandExists and missing bin: targets fail BEFORE
+#     publishing into .quickpack/, quickpack.lock, or quickpack.yaml, leaving nothing half done.
+clash_home="$work/clash-consist-home"
+clash_qh="$work/clash-consist-qh"
+clash_bin="$work/clash-consist-bin"
+mkdir -p "$clash_home" "$clash_qh" "$clash_bin"
+printf '#!/bin/sh\necho user-owned\n' >"$clash_bin/hello-cmd"
+chmod 0755 "$clash_bin/hello-cmd"
+clash_rc=0
+(cd "$empty_cwd" && HOME="$clash_home" QUICKPACK_HOME="$clash_qh" QPK_INSTALL_DIR="$clash_bin" \
+    "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1) || clash_rc=$?
+missing_bin_pkg="$work/missing-bin-pkg"
+mkdir -p "$missing_bin_pkg"
+cat >"$missing_bin_pkg/quickpack.yaml" <<'EOF'
+package:
+  name: missing-bin-pkg
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+bin:
+  ghost-cmd: bin/does-not-exist
+EOF
+cat >"$missing_bin_pkg/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+miss_home="$work/miss-bin-home"
+miss_qh="$work/miss-bin-qh"
+miss_bin="$work/miss-bin-dir"
+mkdir -p "$miss_home" "$miss_qh" "$miss_bin"
+miss_rc=0
+(cd "$empty_cwd" && HOME="$miss_home" QUICKPACK_HOME="$miss_qh" QPK_INSTALL_DIR="$miss_bin" \
+    "$qpk" install "path:$missing_bin_pkg" >"$work/out.log" 2>&1) || miss_rc=$?
+if [ "$clash_rc" -ne 0 ] \
+    && ! grep -q 'hello-pkg' "$clash_qh/global/quickpack.yaml" 2>/dev/null \
+    && [ ! -e "$clash_qh/global/quickpack.lock" ] \
+    && [ ! -e "$clash_qh/global/.quickpack/libs/hello-pkg" ] \
+    && [ "$("$clash_bin/hello-cmd")" = "user-owned" ] \
+    && [ "$miss_rc" -ne 0 ] \
+    && ! grep -q 'missing-bin-pkg' "$miss_qh/global/quickpack.yaml" 2>/dev/null \
+    && [ ! -e "$miss_qh/global/quickpack.lock" ] \
+    && [ ! -e "$miss_qh/global/.quickpack/libs/missing-bin-pkg" ]; then
+    note_pass
+else
+    note_fail "prepublish-bin-validation" "refused command name or missing bin target published half-done state (clash_rc=$clash_rc miss_rc=$miss_rc)"
+fi
+
+# 22. `qpk add` in user install does not attempt to link build-produced bin: targets
+#     before `qpk install --allow-builds` builds them.
+build_bin_pkg="$work/build-bin-pkg"
+mkdir -p "$build_bin_pkg"
+cat >"$build_bin_pkg/quickpack.yaml" <<'EOF'
+package:
+  name: build-bin-pkg
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+entrypoints:
+  default:
+    library: built/demo-cli
+    symbol: demo_entry
+    build: mkdir -p built && printf '#!/bin/sh\necho built-bin-ok\n' > built/demo-cli && chmod 0755 built/demo-cli
+bin:
+  demo-cli: built/demo-cli
+EOF
+cat >"$build_bin_pkg/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+add_home="$work/add-build-bin-home"
+add_qh="$work/add-build-bin-qh"
+add_bin="$work/add-build-bin-dir"
+mkdir -p "$add_home" "$add_qh" "$add_bin"
+if (cd "$empty_cwd" && HOME="$add_home" QUICKPACK_HOME="$add_qh" QPK_INSTALL_DIR="$add_bin" \
+    "$qpk" add "path:$build_bin_pkg" >"$work/out.log" 2>&1) \
+    && [ ! -e "$add_bin/demo-cli" ] \
+    && (cd "$empty_cwd" && HOME="$add_home" QUICKPACK_HOME="$add_qh" QPK_INSTALL_DIR="$add_bin" \
+        "$qpk" approve -g build-bin-pkg >"$work/out.log" 2>&1) \
+    && (cd "$empty_cwd" && HOME="$add_home" QUICKPACK_HOME="$add_qh" QPK_INSTALL_DIR="$add_bin" \
+        "$qpk" install -g --allow-builds >"$work/out.log" 2>&1) \
+    && [ -L "$add_bin/demo-cli" ] \
+    && [ "$("$add_bin/demo-cli")" = "built-bin-ok" ]; then
+    note_pass
+else
+    note_fail "add-skips-unbuilt-bin" "qpk add failed on unbuilt bin: target or subsequent qpk install failed to link it"
+fi
+
+# 23. `qpk update -g` syncs bin: links (links added command, removes dropped command from bin dir and ledger).
+upd_pkg="$work/upd-bin-pkg"
+mkdir -p "$upd_pkg/bin"
+cat >"$upd_pkg/quickpack.yaml" <<'EOF'
+package:
+  name: upd-bin-pkg
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+bin:
+  upd-a: bin/a
+EOF
+cat >"$upd_pkg/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+printf '#!/bin/sh\necho from-upd-a\n' >"$upd_pkg/bin/a"
+printf '#!/bin/sh\necho from-upd-b\n' >"$upd_pkg/bin/b"
+chmod 0755 "$upd_pkg/bin/a" "$upd_pkg/bin/b"
+upd_home="$work/upd-bin-home"
+upd_qh="$work/upd-bin-qh"
+upd_bin="$work/upd-bin-dir"
+mkdir -p "$upd_home" "$upd_qh" "$upd_bin"
+if (cd "$empty_cwd" && HOME="$upd_home" QUICKPACK_HOME="$upd_qh" QPK_INSTALL_DIR="$upd_bin" \
+    "$qpk" install "path:$upd_pkg" >"$work/out.log" 2>&1) \
+    && [ -L "$upd_bin/upd-a" ] \
+    && [ "$("$upd_bin/upd-a")" = "from-upd-a" ]; then
+    cat >"$upd_pkg/quickpack.yaml" <<'EOF'
+package:
+  name: upd-bin-pkg
+  version: 0.2.0
+  kind: lib
+  license: Apache-2.0
+bin:
+  upd-b: bin/b
+EOF
+    if (cd "$empty_cwd" && HOME="$upd_home" QUICKPACK_HOME="$upd_qh" QPK_INSTALL_DIR="$upd_bin" \
+        "$qpk" update -g upd-bin-pkg >"$work/out.log" 2>&1) \
+        && [ -L "$upd_bin/upd-b" ] \
+        && [ "$("$upd_bin/upd-b")" = "from-upd-b" ] \
+        && [ ! -e "$upd_bin/upd-a" ] && [ ! -L "$upd_bin/upd-a" ] \
+        && ! grep -q 'upd-a' "$upd_qh/global/.qpk-bin-links.tsv" \
+        && grep -q 'upd-b' "$upd_qh/global/.qpk-bin-links.tsv"; then
+        note_pass
+    else
+        note_fail "update-syncs-bins" "qpk update -g did not link upd-b or remove upd-a from bin dir and ledger"
+    fi
+else
+    note_fail "update-syncs-bins-setup" "initial install of upd-bin-pkg v1 failed"
 fi
 
 echo "test-qpk-bin-and-user-install: $pass_count passed, $fail_count failed"

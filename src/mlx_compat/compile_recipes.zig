@@ -70,7 +70,7 @@ pub const operations = .{
         "mlx_from_fp8",                "mlx_to_fp8",
     } },
     // Not in MLX.
-    .{ .Custom, .{ "mlx_embed_take_tile", "mlx_empty", "qsAllocUninit", "qsGemmNtWiden", "qsRowQmv", "qsSliceUpdateDonate", "testRunBlockedSdpaD512", "testRunGatedDeltaNonNax" } },
+    .{ .Custom, .{ "mlx_embed_take_tile", "mlx_empty", "qsAllocUninit", "qsSliceUpdateDonate", "testRunBlockedSdpaD512", "testRunGatedDeltaNonNax" } },
     // MLX's CustomKernel has no shape rule.
     .{ .CustomTransforms, .{"mlx_fast_cuda_kernel_apply"} },
 };

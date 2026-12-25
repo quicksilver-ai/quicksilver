@@ -1584,6 +1584,24 @@ pub fn openBatch(allocator: Allocator, io: std.Io, comptime purpose: Purpose, ar
     return .{ .child = child, .io = io };
 }
 
+/// Parses a 3-digit HTTP status code emitted by `curl -w %{http_code}`.
+pub fn parseDownloadHttpCode(raw: []const u8) ?u16 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len != 3) return null;
+    for (trimmed) |c| {
+        if (c < '0' or c > '9') return null;
+    }
+    return @as(u16, trimmed[0] - '0') * 100 + @as(u16, trimmed[1] - '0') * 10 + @as(u16, trimmed[2] - '0');
+}
+
+/// Returns true iff `raw` (captured via `curl -w %{http_code}`) is an accepted download
+/// HTTP status: `200`, or `206` when resuming (`allow_206`). Everything else (416, 404,
+/// 503, 000, empty, malformed) is rejected regardless of curl's process exit code.
+pub fn isSuccessfulDownloadHttpCode(raw: []const u8, allow_206: bool) bool {
+    const code = parseDownloadHttpCode(raw) orelse return false;
+    return code == 200 or (allow_206 and code == 206);
+}
+
 /// Runs an external tool according to its comptime `Purpose` policy row.
 pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error!RunResult {
     if (purpose == .git_publish_batch) return Error.IoFailed;
@@ -1638,13 +1656,13 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                 return err;
             };
             // `-q` MUST be first so curl disables ~/.curlrc.
+            // Do NOT pass `--retry` to curl: curl 8.14.1 (macOS 27.3) swallows non-retryable
+            // transfer errors (18, 22, 33, 63) and exits 0 whenever `--retry` is enabled.
             try argv.appendSlice(allocator, &.{
                 "-q",
                 "-fsS",
                 "-g",
                 "-L",
-                "--retry",
-                "3",
                 "--connect-timeout",
                 "30",
                 "--speed-limit",
@@ -1658,13 +1676,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             }
             if (purpose == .hf_download) {
                 if (args.resume_partial) {
-                    // When `out_status` is set, body goes to `-o <out_path>` so stdout carries
-                    // only the 3-digit HTTP status code (e.g. "416" vs "503") for resume classification.
-                    const resume_flags: []const []const u8 = if (args.out_status != null)
-                        &.{ "-C", "-", "-w", "%{http_code}" }
-                    else
-                        &.{ "-C", "-" };
-                    try argv.appendSlice(allocator, resume_flags);
+                    try argv.appendSlice(allocator, &.{ "-C", "-" });
                 }
                 if (args.max_filesize) |sz| {
                     if (sz > 0) {
@@ -1675,8 +1687,10 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                 }
             }
             if (purpose == .hf_download or purpose == .url_download) {
+                // Body goes to `-o <out_path>`, so stdout carries ONLY the 3-digit HTTP status
+                // code (`-w %{http_code}`), verified independently of curl's exit code.
                 const out_p = args.out_path orelse return Error.IoFailed;
-                try argv.appendSlice(allocator, &.{ "-o", out_p });
+                try argv.appendSlice(allocator, &.{ "-w", "%{http_code}", "-o", out_p });
             }
             if (auth_cfg != null) {
                 try argv.appendSlice(allocator, &.{ "-K", "-" });
@@ -1757,17 +1771,17 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         spec.deadline_ms;
 
     const effective_stdin: ?[]const u8 = auth_cfg orelse (if (purpose == .git_publish) args.stdin_data else null);
-    const capture_resume_http_code = purpose == .hf_download and args.resume_partial and args.out_status != null;
-    const effective_stdout_mode: StdoutMode = if (capture_resume_http_code)
+    const capture_download_http_code = purpose == .hf_download or purpose == .url_download;
+    const effective_stdout_mode: StdoutMode = if (capture_download_http_code)
         .{ .bytes = 32 }
     else switch (spec.stdout_mode) {
         .bytes => |cap| .{ .bytes = if (args.stdout_cap_override) |ov| @min(cap, ov) else cap },
         else => spec.stdout_mode,
     };
 
-    const return_nonzero = spec.return_nonzero_status or capture_resume_http_code;
+    const return_nonzero = spec.return_nonzero_status or (capture_download_http_code and args.out_status != null);
 
-    return spawnAndRun(
+    var res = try spawnAndRun(
         allocator,
         io,
         effective_tool,
@@ -1787,6 +1801,29 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         builtin.is_test and args.test_deadline_after_stdout and args.test_deadline_ms != null,
         args.out_status,
     );
+
+    // Judge download success by HTTP status in addition to curl's exit code: curl 8.14.1
+    // exits 0 on HTTP 416 with `-C -`, and any non-200/206 status must fail closed.
+    if (capture_download_http_code) {
+        const exited_zero = switch (res.status) {
+            .exited => |c| c == 0,
+            else => false,
+        };
+        if (exited_zero and !isSuccessfulDownloadHttpCode(res.stdout, purpose == .hf_download and args.resume_partial)) {
+            const code_s = std.mem.trim(u8, res.stdout, " \t\r\n");
+            res.status = .{ .exited = 22 };
+            if (args.out_status) |st_out| st_out.* = res.status;
+            if (!return_nonzero) {
+                std.debug.print(
+                    "qpk: curl download returned unexpected HTTP status {s}\n",
+                    .{if (code_s.len > 0) code_s else "000"},
+                );
+                res.deinit(allocator);
+                return Error.Exited;
+            }
+        }
+    }
+    return res;
 }
 
 /// Runs an external tool and discards captured stdout/stderr on success.

@@ -120,11 +120,13 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
         \\while [ -e "$rec_dir/call_$idx.argv" ]; do idx=$((idx + 1)); done
         \\: > "$rec_dir/call_$idx.argv"
         \\out_file=""
+        \\write_out=""
         \\prev=""
         \\url=""
         \\for a in "$@"; do
         \\  printf '%s\n' "$a" >> "$rec_dir/call_$idx.argv"
         \\  if [ "$prev" = "-o" ]; then out_file="$a"; fi
+        \\  if [ "$prev" = "-w" ]; then write_out="$a"; fi
         \\  prev="$a"
         \\  url="$a"
         \\done
@@ -139,12 +141,15 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
         \\    ;;
         \\  */resolve/*/LICENSE)
         \\    printf 'MIT License\n' > "$out_file"
+        \\    if [ "$write_out" = "%{{http_code}}" ]; then printf '200'; fi
         \\    ;;
         \\  */resolve/*/weights.bin)
         \\    printf '123456789' > "$out_file"
+        \\    if [ "$write_out" = "%{{http_code}}" ]; then printf '200'; fi
         \\    ;;
         \\  *)
         \\    if [ -n "$out_file" ]; then printf 'payload' > "$out_file"; fi
+        \\    if [ "$write_out" = "%{{http_code}}" ]; then printf '200'; fi
         \\    ;;
         \\esac
         \\
@@ -1300,5 +1305,450 @@ test "tools (TL-2): build_dep sets GIT_TERMINAL_PROMPT=0" {
         .build_home = scratch,
         .ceiling_dir = abs_root,
     });
+}
+
+test "tools: curl download rejects non-200/206 HTTP status even when curl exits 0 and omits --retry" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expect(tools.isSuccessfulDownloadHttpCode("200", false));
+    try std.testing.expect(!tools.isSuccessfulDownloadHttpCode("206", false));
+    try std.testing.expect(tools.isSuccessfulDownloadHttpCode("200", true));
+    try std.testing.expect(tools.isSuccessfulDownloadHttpCode("206", true));
+    try std.testing.expect(!tools.isSuccessfulDownloadHttpCode("416", true));
+    try std.testing.expect(!tools.isSuccessfulDownloadHttpCode("404", false));
+    try std.testing.expect(!tools.isSuccessfulDownloadHttpCode("503", true));
+    try std.testing.expect(!tools.isSuccessfulDownloadHttpCode("000", false));
+    try std.testing.expect(!tools.isSuccessfulDownloadHttpCode("", false));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    // Fake curl simulating curl 8.14.1: fails loudly if --retry is passed, and exits 0
+    // while printing the requested HTTP status code via `-w %{http_code}`.
+    try writeExecScript(fakebin_dir, io, "curl",
+        \\#!/bin/sh
+        \\set -eu
+        \\out=""
+        \\url=""
+        \\saw_w=0
+        \\while [ "$#" -gt 0 ]; do
+        \\  case "$1" in
+        \\    --retry) echo "unexpected --retry flag" >&2; exit 99 ;;
+        \\    -w) saw_w=1; shift 2 ;;
+        \\    -o) out="$2"; shift 2 ;;
+        \\    --) shift; url="$1"; shift ;;
+        \\    *) shift ;;
+        \\  esac
+        \\done
+        \\if [ "$saw_w" -ne 1 ]; then echo "missing -w" >&2; exit 98; fi
+        \\code="${url##*/}"
+        \\if [ -n "$out" ]; then printf 'body-%s' "$code" > "$out"; fi
+        \\printf '%s' "$code"
+        \\exit 0
+        \\
+    );
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+    const lookup = tools.EnvLookup.fromMap(&env_map);
+
+    const out_path = try std.fmt.allocPrint(alloc, "{s}/dl.part", .{abs_root});
+    defer alloc.free(out_path);
+
+    // 1. Fresh download: 200 succeeds; 404, 503, 416, 206, 000 all fail closed even with exit 0.
+    try tools.runVoid(alloc, io, .hf_download, .{
+        .url = "http://127.0.0.1:9/200",
+        .out_path = out_path,
+        .resume_partial = false,
+        .env_lookup = lookup,
+    });
+    for ([_][]const u8{ "404", "503", "416", "206", "000" }) |bad_code| {
+        const u = try std.fmt.allocPrint(alloc, "http://127.0.0.1:9/{s}", .{bad_code});
+        defer alloc.free(u);
+        try std.testing.expectError(tools.Error.Exited, tools.runVoid(alloc, io, .hf_download, .{
+            .url = u,
+            .out_path = out_path,
+            .resume_partial = false,
+            .env_lookup = lookup,
+        }));
+        try std.testing.expectError(tools.Error.Exited, tools.runVoid(alloc, io, .url_download, .{
+            .url = u,
+            .out_path = out_path,
+            .env_lookup = lookup,
+        }));
+    }
+
+    // 2. Resume download with out_status: 206 succeeds; 416 with curl exit 0 is rewritten to
+    //    exited(22) while preserving stdout="416" so fetcher resets .part and retries from byte 0.
+    {
+        var st206: tools.Status = .{ .unknown = 0 };
+        var r206 = try tools.run(alloc, io, .hf_download, .{
+            .url = "http://127.0.0.1:9/206",
+            .out_path = out_path,
+            .resume_partial = true,
+            .out_status = &st206,
+            .env_lookup = lookup,
+        });
+        defer r206.deinit(alloc);
+        try std.testing.expectEqual(tools.Status{ .exited = 0 }, st206);
+        try std.testing.expectEqualStrings("206", r206.stdout);
+    }
+    {
+        var st416: tools.Status = .{ .unknown = 0 };
+        var r416 = try tools.run(alloc, io, .hf_download, .{
+            .url = "http://127.0.0.1:9/416",
+            .out_path = out_path,
+            .resume_partial = true,
+            .out_status = &st416,
+            .env_lookup = lookup,
+        });
+        defer r416.deinit(alloc);
+        try std.testing.expectEqual(tools.Status{ .exited = 22 }, st416);
+        try std.testing.expectEqualStrings("416", r416.stdout);
+    }
+}
+
+test "fetcher (B1, R1 #1595): download failure formatter includes HTTP code, curl exit, stderr tail, and resume note; transient classifier rejects 404/4xx" {
+    const a = std.testing.allocator;
+    const m404 = try fetcher.formatDownloadFailureAlloc(
+        a,
+        "model.safetensors",
+        .{ .exited = 22 },
+        "404",
+        "curl: (22) The requested URL returned error: 404\n",
+        false,
+    );
+    defer a.free(m404);
+    try std.testing.expect(std.mem.indexOf(u8, m404, "model.safetensors") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m404, "HTTP 404") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m404, "curl exit 22") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m404, "returned error: 404") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m404, "rerun to resume") == null);
+
+    const m18 = try fetcher.formatDownloadFailureAlloc(
+        a,
+        "weights.bin",
+        .{ .exited = 18 },
+        "200",
+        "curl: (18) transfer closed with 1234 bytes remaining\n",
+        true,
+    );
+    defer a.free(m18);
+    try std.testing.expect(std.mem.indexOf(u8, m18, "HTTP 200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m18, "curl exit 18") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m18, "partial kept; rerun to resume") != null);
+
+    try std.testing.expect(fetcher.isTransientDownloadFailure(.{ .exited = 18 }, "200"));
+    try std.testing.expect(fetcher.isTransientDownloadFailure(.{ .exited = 28 }, "000"));
+    try std.testing.expect(fetcher.isTransientDownloadFailure(.{ .exited = 56 }, "206"));
+    try std.testing.expect(fetcher.isTransientDownloadFailure(.{ .exited = 22 }, "503"));
+    try std.testing.expect(fetcher.isTransientDownloadFailure(.{ .exited = 22 }, "429"));
+    try std.testing.expect(fetcher.isTransientDownloadFailure(.timed_out, "000"));
+    try std.testing.expect(!fetcher.isTransientDownloadFailure(.{ .exited = 22 }, "404"));
+    try std.testing.expect(!fetcher.isTransientDownloadFailure(.{ .exited = 22 }, "403"));
+    try std.testing.expect(!fetcher.isTransientDownloadFailure(.{ .exited = 22 }, "416"));
+    try std.testing.expect(!fetcher.isTransientDownloadFailure(.{ .exited = 63 }, "200"));
+    try std.testing.expect(!fetcher.isTransientDownloadFailure(.{ .exited = 23 }, "200"));
+}
+
+test "fetcher (B2, R1 #1595): fake-curl cut-200 preserves .part and resumes with 206 (in-run + cross-run); fresh 404/503 unlinks .part; url_download retries 503 and fails fast on 404" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(a, io, &tmp.sub_path);
+    defer a.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    const payload = "ABCDEFGHIJ0123456789"; // 20 bytes: first 10 + second 10
+    var sha_raw: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &sha_raw, .{});
+    const payload_sha = std.fmt.bytesToHex(sha_raw, .lower);
+    const commit_sha = "2222222222222222222222222222222222222222";
+
+    const mode_file = try std.fmt.allocPrint(a, "{s}/mode.txt", .{abs_root});
+    defer a.free(mode_file);
+    const count_file = try std.fmt.allocPrint(a, "{s}/count.txt", .{abs_root});
+    defer a.free(count_file);
+    const resume_flag_file = try std.fmt.allocPrint(a, "{s}/saw_resume.txt", .{abs_root});
+    defer a.free(resume_flag_file);
+
+    const curl_script = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\set -eu
+        \\out_file=""
+        \\has_resume=0
+        \\prev=""
+        \\url=""
+        \\for arg in "$@"; do
+        \\  case "$arg" in
+        \\    --retry) echo "unexpected --retry" >&2; exit 99 ;;
+        \\    -C) has_resume=1 ;;
+        \\  esac
+        \\  if [ "$prev" = "-o" ]; then out_file="$arg"; fi
+        \\  prev="$arg"
+        \\  url="$arg"
+        \\done
+        \\case "$url" in
+        \\  */api/models/*/tree/*)
+        \\    printf '[{{"type":"file","path":"w.bin","size":20}}]\n'
+        \\    exit 0
+        \\    ;;
+        \\esac
+        \\cnt=0
+        \\if [ -f "{s}" ]; then cnt="$(cat "{s}")"; fi
+        \\cnt=$((cnt + 1))
+        \\printf '%s' "$cnt" > "{s}"
+        \\if [ "$has_resume" -eq 1 ]; then printf '1' > "{s}"; fi
+        \\mode="$(cat "{s}")"
+        \\case "$mode" in
+        \\  cut_once_then_206)
+        \\    if [ "$cnt" -eq 1 ]; then
+        \\      printf 'ABCDEFGHIJ' > "$out_file"
+        \\      printf '200'
+        \\      echo "curl: (18) transfer closed early" >&2
+        \\      exit 18
+        \\    fi
+        \\    if [ "$has_resume" -ne 1 ]; then echo "expected -C -" >&2; exit 97; fi
+        \\    printf '0123456789' >> "$out_file"
+        \\    printf '206'
+        \\    exit 0
+        \\    ;;
+        \\  cut_three_then_206)
+        \\    if [ "$cnt" -eq 1 ]; then
+        \\      printf 'ABCDEFGHIJ' > "$out_file"
+        \\      printf '200'
+        \\      exit 18
+        \\    elif [ "$cnt" -le 3 ]; then
+        \\      if [ "$has_resume" -ne 1 ]; then echo "expected -C - on retry" >&2; exit 97; fi
+        \\      printf '206'
+        \\      exit 18
+        \\    fi
+        \\    if [ "$has_resume" -ne 1 ]; then echo "expected -C - on rerun" >&2; exit 97; fi
+        \\    printf '0123456789' >> "$out_file"
+        \\    printf '206'
+        \\    exit 0
+        \\    ;;
+        \\  fresh_404)
+        \\    printf 'not found body' > "$out_file"
+        \\    printf '404'
+        \\    echo "curl: (22) 404 Not Found" >&2
+        \\    exit 22
+        \\    ;;
+        \\  url_503_then_200)
+        \\    if [ "$cnt" -eq 1 ]; then
+        \\      printf '503'
+        \\      exit 22
+        \\    fi
+        \\    printf 'ABCDEFGHIJ0123456789' > "$out_file"
+        \\    printf '200'
+        \\    exit 0
+        \\    ;;
+        \\esac
+        \\exit 98
+        \\
+    , .{ count_file, count_file, count_file, resume_flag_file, mode_file });
+    defer a.free(curl_script);
+    try writeExecScript(fakebin_dir, io, "curl", curl_script);
+
+    const fake_path = try std.fmt.allocPrint(a, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer a.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(a);
+    try env_map.put(a, "PATH", fake_path);
+    const lookup = tools.EnvLookup.fromMap(&env_map);
+
+    const yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: b2-test
+        \\  version: 0.1.0
+        \\weights:
+        \\  w:
+        \\    source: hf://org/model@{s}
+        \\    files:
+        \\      w.bin: {s}
+        \\
+    , .{ commit_sha, payload_sha });
+    defer a.free(yaml);
+    var m = try manifest.Manifest.parseFromYaml(a, yaml);
+    defer m.deinit();
+    const dep = &m.deps.items[0];
+    const triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" };
+
+    // (a) In-run cut-200 -> resume-206 succeeds in one call.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mode.txt", .data = "cut_once_then_206" });
+    tmp.dir.deleteFile(io, "count.txt") catch {};
+    tmp.dir.deleteFile(io, "saw_resume.txt") catch {};
+    {
+        const store_a = try std.fmt.allocPrint(a, "{s}/store_a", .{abs_root});
+        defer a.free(store_a);
+        var le = try fetcher.installDepWithOptions(a, io, dep, "metal", .{
+            .target_triple = triple,
+            .store_root = store_a,
+            .hf_api_base = "http://127.0.0.1:9",
+            .tool_env = lookup,
+        });
+        defer le.deinit(a);
+        const cnt_s = try tmp.dir.readFileAlloc(io, "count.txt", a, .limited(32));
+        defer a.free(cnt_s);
+        try std.testing.expectEqualStrings("2", cnt_s);
+        const sr_s = try tmp.dir.readFileAlloc(io, "saw_resume.txt", a, .limited(32));
+        defer a.free(sr_s);
+        try std.testing.expectEqualStrings("1", sr_s);
+    }
+
+    // (b) 3x cut-200 exhausts in-run retries, leaves 10-byte .part intact; next call resumes with -C - + 206.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mode.txt", .data = "cut_three_then_206" });
+    tmp.dir.deleteFile(io, "count.txt") catch {};
+    tmp.dir.deleteFile(io, "saw_resume.txt") catch {};
+    {
+        const store_b = try std.fmt.allocPrint(a, "{s}/store_b", .{abs_root});
+        defer a.free(store_b);
+        try std.testing.expectError(
+            fetcher.FetchError.Exited,
+            fetcher.installDepWithOptions(a, io, dep, "metal", .{
+                .target_triple = triple,
+                .store_root = store_b,
+                .hf_api_base = "http://127.0.0.1:9",
+                .tool_env = lookup,
+            }),
+        );
+        const cnt_after_1 = try tmp.dir.readFileAlloc(io, "count.txt", a, .limited(32));
+        defer a.free(cnt_after_1);
+        try std.testing.expectEqualStrings("3", cnt_after_1);
+
+        // Verify `.part` is kept with exact 10 bytes.
+        var found_part_size: ?u64 = null;
+        const partial_b = try std.fmt.allocPrint(a, "{s}/.partial", .{store_b});
+        defer a.free(partial_b);
+        var pdir = try std.Io.Dir.cwd().openDir(io, partial_b, .{ .iterate = true });
+        defer pdir.close(io);
+        var pit = pdir.iterate();
+        while (try pit.next(io)) |entry| {
+            if (entry.kind != .directory) continue;
+            var sub = try pdir.openDir(io, entry.name, .{ .iterate = true });
+            defer sub.close(io);
+            var parts = try sub.openDir(io, "parts", .{ .iterate = true });
+            defer parts.close(io);
+            var pfit = parts.iterate();
+            while (try pfit.next(io)) |pf| {
+                if (std.mem.endsWith(u8, pf.name, ".part")) {
+                    const st = try parts.statFile(io, pf.name, .{});
+                    found_part_size = st.size;
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(?u64, 10), found_part_size);
+
+        // Second run resumes with -C - -> 206 and succeeds.
+        var le = try fetcher.installDepWithOptions(a, io, dep, "metal", .{
+            .target_triple = triple,
+            .store_root = store_b,
+            .hf_api_base = "http://127.0.0.1:9",
+            .tool_env = lookup,
+        });
+        defer le.deinit(a);
+        const cnt_after_2 = try tmp.dir.readFileAlloc(io, "count.txt", a, .limited(32));
+        defer a.free(cnt_after_2);
+        try std.testing.expectEqualStrings("4", cnt_after_2);
+    }
+
+    // (c) Fresh HTTP 404: never retried (count == 1) and .part is deleted.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mode.txt", .data = "fresh_404" });
+    tmp.dir.deleteFile(io, "count.txt") catch {};
+    {
+        const store_c = try std.fmt.allocPrint(a, "{s}/store_c", .{abs_root});
+        defer a.free(store_c);
+        try std.testing.expectError(
+            fetcher.FetchError.Exited,
+            fetcher.installDepWithOptions(a, io, dep, "metal", .{
+                .target_triple = triple,
+                .store_root = store_c,
+                .hf_api_base = "http://127.0.0.1:9",
+                .tool_env = lookup,
+            }),
+        );
+        const cnt_404 = try tmp.dir.readFileAlloc(io, "count.txt", a, .limited(32));
+        defer a.free(cnt_404);
+        try std.testing.expectEqualStrings("1", cnt_404);
+
+        var any_part = false;
+        const partial_c = try std.fmt.allocPrint(a, "{s}/.partial", .{store_c});
+        defer a.free(partial_c);
+        if (std.Io.Dir.cwd().openDir(io, partial_c, .{ .iterate = true })) |pdir_v| {
+            var pdir = pdir_v;
+            defer pdir.close(io);
+            var pit = pdir.iterate();
+            while (try pit.next(io)) |entry| {
+                if (entry.kind != .directory) continue;
+                var sub = try pdir.openDir(io, entry.name, .{ .iterate = true });
+                defer sub.close(io);
+                if (sub.openDir(io, "parts", .{ .iterate = true })) |parts_v| {
+                    var parts = parts_v;
+                    defer parts.close(io);
+                    var pfit = parts.iterate();
+                    while (try pfit.next(io)) |pf| {
+                        if (std.mem.endsWith(u8, pf.name, ".part")) any_part = true;
+                    }
+                } else |_| {}
+            }
+        } else |_| {}
+        try std.testing.expect(!any_part);
+    }
+
+    // (d) url_download retries transient 503 -> 200 and fails fast on 404 (count == 1).
+    {
+        var url_dep: manifest.DepSpec = .{
+            .name = try a.dupe(u8, "url_retry_test"),
+            .kind = .lib,
+            .source = .url,
+            .url = try a.dupe(u8, "http://127.0.0.1:9/blob.bin"),
+            .sha256 = try a.dupe(u8, &payload_sha),
+        };
+        defer url_dep.deinit(a);
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "mode.txt", .data = "url_503_then_200" });
+        tmp.dir.deleteFile(io, "count.txt") catch {};
+        const store_u1 = try std.fmt.allocPrint(a, "{s}/store_u1", .{abs_root});
+        defer a.free(store_u1);
+        var leu = try fetcher.installDepWithOptions(a, io, &url_dep, "metal", .{
+            .target_triple = triple,
+            .store_root = store_u1,
+            .tool_env = lookup,
+        });
+        defer leu.deinit(a);
+        const cnt_u1 = try tmp.dir.readFileAlloc(io, "count.txt", a, .limited(32));
+        defer a.free(cnt_u1);
+        try std.testing.expectEqualStrings("2", cnt_u1);
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "mode.txt", .data = "fresh_404" });
+        tmp.dir.deleteFile(io, "count.txt") catch {};
+        const store_u2 = try std.fmt.allocPrint(a, "{s}/store_u2", .{abs_root});
+        defer a.free(store_u2);
+        try std.testing.expectError(
+            fetcher.FetchError.Exited,
+            fetcher.installDepWithOptions(a, io, &url_dep, "metal", .{
+                .target_triple = triple,
+                .store_root = store_u2,
+                .tool_env = lookup,
+            }),
+        );
+        const cnt_u2 = try tmp.dir.readFileAlloc(io, "count.txt", a, .limited(32));
+        defer a.free(cnt_u2);
+        try std.testing.expectEqualStrings("1", cnt_u2);
+    }
 }
 

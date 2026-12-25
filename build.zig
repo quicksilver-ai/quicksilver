@@ -74,28 +74,16 @@ fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
     var unit_paths: std.ArrayList([]const u8) = .empty;
     var kernel_paths: std.ArrayList([]const u8) = .empty;
     var unit_targets: std.StringHashMapUnmanaged(void) = .empty;
-    var groups_dir = b.root.root_dir.handle.openDir(b.graph.io, "packages/groups", .{ .iterate = true }) catch |err| {
-        std.debug.panic("failed to open packages/groups: {s}", .{@errorName(err)});
-    };
-    defer groups_dir.close(b.graph.io);
-
-    var walker = groups_dir.walk(b.allocator) catch @panic("OOM");
-    defer walker.deinit();
-    while (walker.next(b.graph.io) catch |err| std.debug.panic("walk packages/groups failed: {s}", .{@errorName(err)})) |ent| {
-        if (ent.kind != .file) continue;
-        // Normalize Windows separators if ever cross-building; POSIX uses '/'.
-        const normalized = b.allocator.dupe(u8, ent.path) catch @panic("OOM");
-        for (normalized) |*c| {
-            if (c.* == '\\') c.* = '/';
-        }
-        if (std.mem.endsWith(u8, ent.basename, ".unit")) {
+    for (quickdevice_build.collectTrackedDirFiles(b, "packages/groups", .{ .recursive = true })) |normalized| {
+        const basename = std.fs.path.basename(normalized);
+        if (std.mem.endsWith(u8, basename, ".unit")) {
             const full = b.fmt("packages/groups/{s}", .{normalized});
             unit_paths.append(b.allocator, full) catch @panic("OOM");
             unit_targets.put(b.allocator, full[0 .. full.len - ".unit".len], {}) catch @panic("OOM");
         } else {
-            const is_standalone_ext = std.mem.endsWith(u8, ent.basename, ".metal") or
-                std.mem.endsWith(u8, ent.basename, ".qk.hpp") or
-                std.mem.endsWith(u8, ent.basename, ".s");
+            const is_standalone_ext = std.mem.endsWith(u8, basename, ".metal") or
+                std.mem.endsWith(u8, basename, ".qk.hpp") or
+                std.mem.endsWith(u8, basename, ".s");
             if (is_standalone_ext) {
                 const in_kernels = if (std.mem.indexOfScalar(u8, normalized, '/')) |slash|
                     std.mem.startsWith(u8, normalized[slash + 1 ..], "kernels/")
@@ -113,11 +101,6 @@ fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
             std.debug.panic("missing .unit sidecar for '{s}' (add '{s}.unit', #1424)", .{ kp, kp });
         }
     }
-    std.mem.sort([]const u8, unit_paths.items, {}, struct {
-        fn less(_: void, a: []const u8, c: []const u8) bool {
-            return std.mem.lessThan(u8, a, c);
-        }
-    }.less);
 
     const run_flatten = b.addRunArtifact(metal_flatten_exe);
     run_flatten.setName("metal-flatten (kernel units)");
@@ -470,14 +453,23 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         break :blk stub_wf.add("fusion_metal_units_stub.zig",
             \\pub const MathMode = enum { fast, precise, mlx_safe };
             \\pub const MetalStd = enum { metal3_2, metal4_0 };
+            \\pub const BufferSlot = struct {
+            \\    name: []const u8,
+            \\    index: u32,
+            \\};
             \\pub const UnitSpec = struct {
             \\    name: []const u8,
             \\    fn_name: [:0]const u8,
             \\    source: []const u8,
             \\    modes: []const MathMode,
             \\    metal_std: MetalStd,
+            \\    buffers: []const BufferSlot = &.{},
+            \\    params_buffer_index: ?u32 = null,
             \\};
             \\pub const units = [_]UnitSpec{};
+            \\pub fn ParamsType(comptime unit_name: []const u8) type {
+            \\    @compileError("bootstrap fusion_metal_units_stub has no ParamsType for '" ++ unit_name ++ "'");
+            \\}
             \\
         );
     };
@@ -485,6 +477,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .root_source_file = fusion_msl_root_lp,
         .target = opts.target,
         .optimize = opts.optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
     });
     const kg_fusion_standalone_msl_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/fusion/msl.zig"),
@@ -612,6 +605,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .root_source_file = fusion_msl_root_lp,
             .target = host,
             .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
         const kg_fusion_standalone_msl_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/fusion/msl.zig"),
@@ -1307,6 +1301,20 @@ fn addOpContractNegChecks(
             \\
             ,
         },
+        .{
+            .name = "encoder_set_value_hand_struct",
+            .with_core = true,
+            .expected = "or use a KGDAG HostParamsType",
+            .src =
+            \\const qs = @import("quicksilver");
+            \\const HandParams = extern struct { n: u32 };
+            \\pub fn call(enc: *qs.Encoder, p: *const HandParams) !void {
+            \\    try enc.setValue(HandParams, p, 0);
+            \\}
+            \\comptime { _ = &call; }
+            \\
+            ,
+        },
     };
 
     for (cases) |tc| {
@@ -1945,6 +1953,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
         },
     });
+    const kg_attn_graphs_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/attn/src/graphs.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
 
     const kg_fusion_gen_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/fusion_gen_main.zig"),
@@ -1955,6 +1971,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
+            .{ .name = "attn_graphs", .module = kg_attn_graphs_host_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
@@ -3477,6 +3494,15 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion_standalone_msl", .module = core.quickgroup_fusion_standalone_msl },
         },
     });
+    // The attention graphs for programs that use `kg_fusion_test_pkg_mod`: a file may belong to one module only.
+    const kg_attn_graphs_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/attn/src/graphs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+        },
+    });
     const kg_fusion_tests = addQsTest(b, "quickgroup-fusion-test", kg_fusion_test_pkg_mod, filters);
     const run_kg_fusion = b.addRunArtifact(kg_fusion_tests);
 
@@ -3622,6 +3648,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common", .module = kg_common_host_mod },
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
+            .{ .name = "attn_graphs", .module = kg_attn_graphs_host_mod },
             .{ .name = "nax_bf16_air_proofs", .module = kg_nax_bf16_air_proofs_mod },
             .{ .name = "nax_int8_air_proofs", .module = kg_nax_int8_air_proofs_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
@@ -3990,6 +4017,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
         },
     });
     kg_rdna_moe_mod.addAnonymousImport("backends.tsv", .{
@@ -4169,13 +4197,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_attn_msl", .module = core.quickgroup_attn_msl },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });
+    addKernelGroupUnitImports(b, "attn", kg_attn_mod);
     kg_attn_mod.addAnonymousImport("quickpack.yaml", .{
         .root_source_file = b.path("packages/groups/attn/quickpack.yaml"),
-    });
-    kg_attn_mod.addAnonymousImport("backends.tsv", .{
-        .root_source_file = gen_units_dir.path(b, "backends/attn.tsv"),
     });
     kg_attn_mod.addAnonymousImport("NOTICE", .{
         .root_source_file = b.path("packages/groups/attn/NOTICE"),
@@ -4185,8 +4213,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_attn", .module = kg_attn_mod },
-            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });
     const kg_attn_tests = addQsTest(b, "quickgroup-attn-test", kg_attn_test_mod, filters);
@@ -4381,6 +4411,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
+            .{ .name = "attn_graphs", .module = kg_attn_graphs_test_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });
@@ -5824,57 +5855,11 @@ pub fn build(b: *std.Build) void {
 
 /// Embeds schema-2 serving recipes under top-level `recipes/<backend>/*.{yaml,yml}`
 /// into a generated Zig module so `qsrv` with `--engine builtin` finds Quicksilver's
-/// own package recipes even when invoked outside a source checkout (#824).
+/// own package recipes even when invoked outside a source checkout (#824, #1591).
 fn addBuiltinRecipesModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
-    const backends = quickdevice_build.backend_catalog.ALL_BACKEND_SHORTHANDS;
-    const wf = b.addWriteFiles();
-    var paths: std.ArrayList([]const u8) = .empty;
-
-    for (backends) |be| {
-        const sub = b.fmt("recipes/{s}", .{be});
-        var dir = b.root.root_dir.handle.openDir(b.graph.io, sub, .{ .iterate = true }) catch continue;
-        defer dir.close(b.graph.io);
-
-        var it = dir.iterate();
-        while (it.next(b.graph.io) catch null) |ent| {
-            if (ent.kind != .file) continue;
-            if (!std.mem.endsWith(u8, ent.name, ".yaml") and !std.mem.endsWith(u8, ent.name, ".yml")) continue;
-            const rel = b.fmt("recipes/{s}/{s}", .{ be, ent.name });
-            _ = wf.addCopyFile(b.path(rel), rel);
-            paths.append(b.allocator, rel) catch @panic("OOM");
-        }
-    }
-
-    std.mem.sort([]const u8, paths.items, {}, struct {
-        fn less(_: void, a: []const u8, c: []const u8) bool {
-            return std.mem.lessThan(u8, a, c);
-        }
-    }.less);
-
-    var src: std.ArrayList(u8) = .empty;
-    src.appendSlice(b.allocator,
-        \\// Auto-generated by build.zig: embedded schema-2 recipes for `qsrv --engine builtin`.
-        \\pub const Entry = struct {
-        \\    path: []const u8,
-        \\    bytes: []const u8,
-        \\};
-        \\pub const entries: []const Entry = &.{
-        \\
-    ) catch @panic("OOM");
-    for (paths.items) |rel| {
-        const line = b.fmt("    .{{ .path = \"{s}\", .bytes = @embedFile(\"{s}\") }},\n", .{ rel, rel });
-        src.appendSlice(b.allocator, line) catch @panic("OOM");
-    }
-    src.appendSlice(b.allocator, "};\n") catch @panic("OOM");
-
-    const gen_file = wf.add("builtin_recipes.zig", src.items);
-    return b.createModule(.{
-        .root_source_file = gen_file,
-        .target = target,
-        .optimize = optimize,
-    });
+    return quickdevice_build.addBuiltinRecipesModule(b, "recipes", target, optimize);
 }

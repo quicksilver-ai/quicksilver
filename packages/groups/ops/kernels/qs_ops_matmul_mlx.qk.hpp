@@ -381,11 +381,6 @@ QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv2_kl32_bf16", qs_mlx_gemv_wide_impl,
 QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv3_kl32_bf16", qs_mlx_gemv_wide_impl, bfloat16_t, 3, 32)
 QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv4_kl32_bf16", qs_mlx_gemv_wide_impl, bfloat16_t, 4, 32)
 QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv5_kl32_bf16", qs_mlx_gemv_wide_impl, bfloat16_t, 5, 32)
-QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv3_kl16_f32", qs_mlx_gemv_wide_impl, float, 3, 16)
-QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv4_kl16_f32", qs_mlx_gemv_wide_impl, float, 4, 16)
-QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv2_kl32_f32", qs_mlx_gemv_wide_impl, float, 2, 32)
-QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv3_kl32_f32", qs_mlx_gemv_wide_impl, float, 3, 32)
-QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv4_kl32_f32", qs_mlx_gemv_wide_impl, float, 4, 32)
 
 // `QsMlxGemvParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 

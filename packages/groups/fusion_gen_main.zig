@@ -25,18 +25,21 @@ const codegen = fusion.codegen;
 const graphs = fusion.graphs;
 const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
+const attn_graphs = @import("attn_graphs");
 
 const ALL_PHASE1_AOT_MATRIX =
     graphs.PHASE1_AOT_MATRIX_HEAD ++
     nax_int8_graphs.PHASE1_AOT_MATRIX ++
     graphs.PHASE1_AOT_MATRIX_TAIL ++
-    nax_bf16_graphs.PHASE1_AOT_MATRIX;
+    nax_bf16_graphs.PHASE1_AOT_MATRIX ++
+    attn_graphs.PHASE1_AOT_MATRIX;
 
 const ALL_DEVICE_SMOKE_GRAPHS =
     graphs.DEVICE_SMOKE_GRAPHS_HEAD ++
     nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
     graphs.DEVICE_SMOKE_GRAPHS_TAIL ++
-    nax_bf16_graphs.DEVICE_SMOKE_GRAPHS;
+    nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
+    attn_graphs.DEVICE_SMOKE_GRAPHS;
 
 const FUSION_INC_PREFIX = "fusion/";
 
@@ -199,6 +202,16 @@ const GeneratedFile = struct {
     data: []u8,
 };
 
+const BufferSlotSpec = struct {
+    name: []const u8,
+    index: u32,
+};
+
+const ParamFieldSpec = struct {
+    name: []const u8,
+    zig_type: []const u8,
+};
+
 const KernelModuleEntry = struct {
     rid: []const u8,
     be_name: []const u8,
@@ -207,6 +220,9 @@ const KernelModuleEntry = struct {
     group: c.KernelGroup,
     has_params: bool,
     is_metal4: bool,
+    buffers: []const BufferSlotSpec = &.{},
+    param_fields: []const ParamFieldSpec = &.{},
+    params_buffer_index: ?u32 = null,
 };
 
 const ManifestUnitEntry = struct {
@@ -384,14 +400,30 @@ fn emitFusionMetalUnitsModule(
     try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
     try zw.writeAll("// AUTO-GENERATED build-time table of generated Metal fusion units (never committed).\n");
     try zw.writeAll("// Consumed by `src/metal_units.zig` so AOT precompilation and runtime use one single list (#851).\n\n");
+    var has_any_params = false;
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.be_name, "metal") and entry.params_buffer_index != null) {
+            has_any_params = true;
+            break;
+        }
+    }
+    if (has_any_params) {
+        try zw.writeAll("const kernel_abi = @import(\"quickgroup_common_header\").kernel_abi;\n\n");
+    }
     try zw.writeAll("pub const MathMode = enum { fast, precise, mlx_safe };\n");
-    try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n\n");
+    try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n");
+    try zw.writeAll("pub const BufferSlot = struct {\n");
+    try zw.writeAll("    name: []const u8,\n");
+    try zw.writeAll("    index: u32,\n");
+    try zw.writeAll("};\n\n");
     try zw.writeAll("pub const UnitSpec = struct {\n");
     try zw.writeAll("    name: []const u8,\n");
     try zw.writeAll("    fn_name: [:0]const u8,\n");
     try zw.writeAll("    source: []const u8,\n");
     try zw.writeAll("    modes: []const MathMode,\n");
     try zw.writeAll("    metal_std: MetalStd,\n");
+    try zw.writeAll("    buffers: []const BufferSlot = &.{},\n");
+    try zw.writeAll("    params_buffer_index: ?u32 = null,\n");
     try zw.writeAll("};\n\n");
     try zw.writeAll("pub const units = [_]UnitSpec{\n");
     for (entries) |entry| {
@@ -404,12 +436,48 @@ fn emitFusionMetalUnitsModule(
                 "        .fn_name = \"qs_fus__{s}\",\n" ++
                 "        .source = @embedFile(\"{s}\"),\n" ++
                 "        .modes = &.{{.{s}}},\n" ++
-                "        .metal_std = .{s},\n" ++
-                "    }},\n",
+                "        .metal_std = .{s},\n",
             .{ entry.flat_fname, entry.rid, entry.flat_fname, @tagName(mode), std_tag },
         );
+        if (entry.buffers.len > 0) {
+            try zw.writeAll("        .buffers = &.{\n");
+            for (entry.buffers) |bs| {
+                try zw.print("            .{{ .name = \"{s}\", .index = {d} }},\n", .{ bs.name, bs.index });
+            }
+            try zw.writeAll("        },\n");
+        }
+        if (entry.params_buffer_index) |pi| {
+            try zw.print("        .params_buffer_index = {d},\n", .{pi});
+        }
+        try zw.writeAll("    },\n");
     }
-    try zw.writeAll("};\n");
+    try zw.writeAll("};\n\n");
+    if (has_any_params) {
+        try zw.writeAll("fn strEql(comptime a: []const u8, comptime b: []const u8) bool {\n");
+        try zw.writeAll("    if (a.len != b.len) return false;\n");
+        try zw.writeAll("    for (a, b) |ca, cb| {\n");
+        try zw.writeAll("        if (ca != cb) return false;\n");
+        try zw.writeAll("    }\n");
+        try zw.writeAll("    return true;\n");
+        try zw.writeAll("}\n\n");
+    }
+    try zw.writeAll("pub fn ParamsType(comptime unit_name: []const u8) type {\n");
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.be_name, "metal")) continue;
+        if (entry.params_buffer_index == null) continue;
+        try zw.print("    if (comptime strEql(unit_name, \"{s}\")) return extern struct {{\n", .{entry.flat_fname});
+        try zw.writeAll("        pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;\n");
+        if (entry.param_fields.len == 0) {
+            try zw.writeAll("        qs__empty: u32,\n");
+        } else {
+            for (entry.param_fields) |pf| {
+                try zw.print("        {s}: {s},\n", .{ pf.name, pf.zig_type });
+            }
+        }
+        try zw.writeAll("    };\n");
+    }
+    try zw.writeAll("    @compileError(\"no generated fusion Params struct for unit '\" ++ unit_name ++ \"'\");\n");
+    try zw.writeAll("}\n");
     return allocator.dupe(u8, zig_mod.written());
 }
 
@@ -519,7 +587,7 @@ fn emitDeviceRootMsl(
     const rid = root.id();
     const be_name = backend.endpointName();
     const abi = comptime params.deriveRootAbiLayout(root, backend);
-    const is_metal4 = comptime (root == .matmul);
+    const is_metal4 = comptime (root == .matmul or (root == .map and root.map.metal_std == .metal4_0));
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
     const math_modes = try MathModeMask.fromMode(comptime c.pipelineMathMode(order, group), rid);
 
@@ -559,6 +627,31 @@ fn emitDeviceRootMsl(
     try mod_entries.ensureUnusedCapacity(allocator, 1);
     try manifest_units.ensureUnusedCapacity(allocator, 1);
 
+    const buf_slots = comptime blk: {
+        var buf_list: [abi.buffers.len]BufferSlotSpec = undefined;
+        for (abi.buffers, 0..) |b, bi| {
+            buf_list[bi] = .{ .name = b.name, .index = b.index };
+        }
+        const final = buf_list;
+        break :blk final;
+    };
+    const param_fields = comptime blk: {
+        var field_list: [abi.param_fields.len]ParamFieldSpec = undefined;
+        for (abi.param_fields, 0..) |pf, fi| {
+            field_list[fi] = .{
+                .name = pf.name,
+                .zig_type = switch (pf.role) {
+                    .scalar_u32 => "u32",
+                    .scalar_i32 => "i32",
+                    .scalar_f32 => "f32",
+                    else => @compileError("unsupported scalar OperandRole in fusion Params"),
+                },
+            };
+        }
+        const final = field_list;
+        break :blk final;
+    };
+
     outputs.appendAssumeCapacity(.{ .fname = flat_fname, .data = flat_src });
     mod_entries.appendAssumeCapacity(.{
         .rid = rid,
@@ -568,6 +661,9 @@ fn emitDeviceRootMsl(
         .group = group,
         .has_params = abi.hasParamsBinding(),
         .is_metal4 = is_metal4,
+        .buffers = &buf_slots,
+        .param_fields = &param_fields,
+        .params_buffer_index = if (abi.hasParamsBinding()) abi.params_buffer_index else null,
     });
     manifest_units.appendAssumeCapacity(.{
         .path = flat_fname,
@@ -1153,37 +1249,55 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     var dev_smoke: usize = 0;
     var dev_nax_bf16: usize = 0;
     var dev_nax_int8: usize = 0;
+    var dev_attn: usize = 0;
+    var dev_attn_precise: usize = 0;
     inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
         switch (entry.group) {
             .qwen4 => dev_qwen4 += 1,
             .smoke => dev_smoke += 1,
             .nax_bf16 => dev_nax_bf16 += 1,
             .nax_int8 => dev_nax_int8 += 1,
+            .attn => dev_attn += 1,
+            .attn_precise => dev_attn_precise += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 18), dev_smoke);
     try std.testing.expectEqual(@as(usize, 31), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
-    try std.testing.expectEqual(ALL_DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
+    try std.testing.expectEqual(@as(usize, 21), dev_attn);
+    try std.testing.expectEqual(@as(usize, 3), dev_attn_precise);
+    try std.testing.expectEqual(
+        ALL_DEVICE_SMOKE_GRAPHS.len,
+        dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_attn + dev_attn_precise,
+    );
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
     var aot_nax_bf16: usize = 0;
     var aot_nax_int8: usize = 0;
+    var aot_attn: usize = 0;
+    var aot_attn_precise: usize = 0;
     inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
         switch (entry.group) {
             .qwen4 => aot_qwen4 += 1,
             .smoke => aot_smoke += 1,
             .nax_bf16 => aot_nax_bf16 += 1,
             .nax_int8 => aot_nax_int8 += 1,
+            .attn => aot_attn += 1,
+            .attn_precise => aot_attn_precise += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 40), aot_smoke);
     try std.testing.expectEqual(@as(usize, 31), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
-    try std.testing.expectEqual(ALL_PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
+    try std.testing.expectEqual(@as(usize, 21), aot_attn);
+    try std.testing.expectEqual(@as(usize, 3), aot_attn_precise);
+    try std.testing.expectEqual(
+        ALL_PHASE1_AOT_MATRIX.len,
+        aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_attn + aot_attn_precise,
+    );
 }
 
 test "gen_main (#962): emitDeviceRootMsl failing allocator has no double-free or leak" {

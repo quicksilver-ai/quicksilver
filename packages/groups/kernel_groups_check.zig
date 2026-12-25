@@ -2910,7 +2910,7 @@ fn seedValidFixtureTree(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
         \\  - hip
         \\
     );
-    try writeTmpFile(a, root_fd, "repo/packages/groups/formats/kernels/qs_formats_decode.qk.hpp", "// fmt\n");
+    try writeTmpFile(a, root_fd, "repo/packages/groups/formats/kernels/qs_formats_quant.qk.hpp", "// fmt\n");
 
     // Non-package group `qwen4` (skipped by R3 and R4).
     try writeTmpFile(a, root_fd, "repo/packages/groups/qwen4/harness.zig", "const x = 1;\n");
@@ -2950,7 +2950,7 @@ const FIXTURE_GROUPS = [_]GroupUnitList{
 const FIXTURE_METAL_UNITS = [_]MetalUnitSpec{
     .{ .name = "qs_llm_core.qk.hpp", .modes = &.{"precise"} },
     .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"mlx_safe"} },
-    .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+    .{ .name = "qs_formats_quant.qk.hpp", .modes = &.{"precise"} },
     .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
     .{ .name = "smoke_metal.metal", .modes = &.{"fast"}, .metal_std = "metal3.2" },
 };
@@ -3333,7 +3333,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         const bad_mu = [_]MetalUnitSpec{
             .{ .name = "qs_llm_core.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"precise"} },
-            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_formats_quant.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
         };
         try std.testing.expectError(
@@ -3348,7 +3348,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
         const bad_mu = [_]MetalUnitSpec{
-            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"mlx_safe"} },
+            .{ .name = "qs_formats_quant.qk.hpp", .modes = &.{"mlx_safe"} },
         };
         try std.testing.expectError(
             error.MetalUnitMathModeMismatch,
@@ -3365,7 +3365,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         const ok_dual_mu = [_]MetalUnitSpec{
             .{ .name = "qs_llm_core.qk.hpp", .modes = &.{ "precise", "fast" } },
             .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{ "mlx_safe", "fast" } },
-            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_formats_quant.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "smoke_metal.metal", .modes = &.{"fast"}, .metal_std = "metal3.2" },
         };
@@ -3375,7 +3375,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         const ok_stock_mu = [_]MetalUnitSpec{
             .{ .name = "qs_llm_core.qk.hpp", .modes = &.{ "precise", "fast", "mlx_stock" } },
             .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"mlx_safe"} },
-            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{ "precise", "mlx_stock" } },
+            .{ .name = "qs_formats_quant.qk.hpp", .modes = &.{ "precise", "mlx_stock" } },
             .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "smoke_metal.metal", .modes = &.{"fast"}, .metal_std = "metal3.2" },
         };
@@ -3410,7 +3410,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         const missing_gen_mu = [_]MetalUnitSpec{
             .{ .name = "qs_llm_core.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"mlx_safe"} },
-            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_formats_quant.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
         };
         try std.testing.expectError(
@@ -3422,7 +3422,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         const bad_gen_mode_mu = [_]MetalUnitSpec{
             .{ .name = "qs_llm_core.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"mlx_safe"} },
-            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_formats_quant.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "smoke_metal.metal", .modes = &.{"precise"}, .metal_std = "metal3.2" },
         };
@@ -3435,7 +3435,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         const bad_gen_std_mu = [_]MetalUnitSpec{
             .{ .name = "qs_llm_core.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"mlx_safe"} },
-            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_formats_quant.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "smoke_metal.metal", .modes = &.{"fast"}, .metal_std = "metal4.0" },
         };

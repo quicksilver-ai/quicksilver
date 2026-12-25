@@ -7,6 +7,7 @@
 
 const quickcache = @import("quickcache");
 pub const pool = @import("pool.zig");
+pub const kernels = @import("kernels.zig");
 
 pub const restore_point = quickcache.restore_point;
 pub const ledger = quickcache.ledger;

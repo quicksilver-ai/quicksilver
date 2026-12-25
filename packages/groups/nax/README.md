@@ -18,7 +18,6 @@ To read the source, import the module `quickgroup_nax`. [root.zig](root.zig) has
 | `qs_mlx_nax_gemm*.metal`, `qs_mlx_nax_splitk_accum.metal` | Multiply matrices in the order that MLX uses. |
 | `qs_mlx_nax_qmm.metal` | Multiply by quantized weights in the format of MLX. |
 | `qs_mlx_nax_sdpa.metal` | Attention. |
-| `qs_mxfp.metal` | Multiply by weights in the MXFP formats: small floats in blocks of 32 that share one scale. |
 
 ## Limits
 

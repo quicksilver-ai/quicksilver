@@ -12,6 +12,131 @@ const std = @import("std");
 /// Build-script-time access to the single-owner backend extension catalog (#787).
 pub const backend_catalog = @import("src/backend_catalog.zig");
 
+pub const CollectTrackedDirFilesOptions = struct {
+    /// Descend recursively into subdirectories and register `b.dependOnDirectoryContents`
+    /// on the root directory and every visited subdirectory (Zig's
+    /// `dependOnDirectoryContents` is non-recursive).
+    recursive: bool = false,
+    /// When true, treat `error.FileNotFound` on `sub_path` as an empty listing and
+    /// poison the configure cache so creating `sub_path` later re-runs configure.
+    allow_missing: bool = false,
+};
+
+/// List regular files under `sub_path` (relative to `b.root`) while registering
+/// `b.dependOnDirectoryContents` on every directory read so adding, deleting, or
+/// renaming files or subdirectories invalidates Zig's cached configure graph (#1591).
+///
+/// Returned paths are slash-normalized relative to `sub_path` and sorted lexicographically.
+pub fn collectTrackedDirFiles(
+    b: *std.Build,
+    sub_path: []const u8,
+    opts: CollectTrackedDirFilesOptions,
+) []const []const u8 {
+    const clean_sub = std.mem.trimEnd(u8, sub_path, "/");
+    const open_sub = if (clean_sub.len == 0) "." else clean_sub;
+    var dir = b.root.root_dir.handle.openDir(b.graph.io, open_sub, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => if (opts.allow_missing) {
+            b.graph.poisonCache();
+            return &.{};
+        } else std.debug.panic("failed to open {s}: {s}", .{ open_sub, @errorName(err) }),
+        else => std.debug.panic("failed to open {s}: {s}", .{ open_sub, @errorName(err) }),
+    };
+    defer dir.close(b.graph.io);
+
+    const has_prefix = clean_sub.len > 0 and !std.mem.eql(u8, clean_sub, ".");
+    b.dependOnDirectoryContents(b.path(open_sub));
+
+    var files: std.ArrayList([]const u8) = .empty;
+    if (opts.recursive) {
+        var walker = dir.walk(b.allocator) catch @panic("OOM");
+        defer walker.deinit();
+        while (walker.next(b.graph.io) catch |err| std.debug.panic("walk {s} failed: {s}", .{ open_sub, @errorName(err) })) |ent| {
+            if (ent.kind != .file and ent.kind != .directory) continue;
+            const normalized = b.allocator.dupe(u8, ent.path) catch @panic("OOM");
+            for (normalized) |*c| {
+                if (c.* == '\\') c.* = '/';
+            }
+            if (ent.kind == .directory) {
+                const dep_path = if (has_prefix) b.fmt("{s}/{s}", .{ clean_sub, normalized }) else normalized;
+                b.dependOnDirectoryContents(b.path(dep_path));
+            } else {
+                files.append(b.allocator, normalized) catch @panic("OOM");
+            }
+        }
+    } else {
+        var it = dir.iterate();
+        while (it.next(b.graph.io) catch |err| std.debug.panic("iterate {s} failed: {s}", .{ open_sub, @errorName(err) })) |ent| {
+            if (ent.kind != .file) continue;
+            files.append(b.allocator, b.allocator.dupe(u8, ent.name) catch @panic("OOM")) catch @panic("OOM");
+        }
+    }
+
+    std.mem.sort([]const u8, files.items, {}, struct {
+        fn less(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.less);
+    return files.items;
+}
+
+fn isKnownBackendShorthand(be: []const u8) bool {
+    for (backend_catalog.ALL_BACKEND_SHORTHANDS) |known| {
+        if (std.mem.eql(u8, be, known)) return true;
+    }
+    return false;
+}
+
+/// Embeds schema-2 serving recipes under `<recipes_sub_path>/<backend>/*.{yaml,yml}`
+/// into a generated Zig module so `qsrv` with `--engine builtin` finds package recipes
+/// outside a source checkout while tracking directory listings for configure caching (#824, #1591).
+pub fn addBuiltinRecipesModule(
+    b: *std.Build,
+    recipes_sub_path: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const clean_root = std.mem.trimEnd(u8, recipes_sub_path, "/");
+    const wf = b.addWriteFiles();
+    var paths: std.ArrayList([]const u8) = .empty;
+
+    for (collectTrackedDirFiles(b, clean_root, .{ .recursive = true, .allow_missing = true })) |rel_in_recipes| {
+        const slash = std.mem.indexOfScalar(u8, rel_in_recipes, '/') orelse continue;
+        const be = rel_in_recipes[0..slash];
+        const fname = rel_in_recipes[slash + 1 ..];
+        if (std.mem.indexOfScalar(u8, fname, '/') != null) continue;
+        if (!isKnownBackendShorthand(be)) continue;
+        if (!std.mem.endsWith(u8, fname, ".yaml") and !std.mem.endsWith(u8, fname, ".yml")) continue;
+
+        const src_rel = b.fmt("{s}/{s}", .{ clean_root, rel_in_recipes });
+        const embed_rel = b.fmt("recipes/{s}", .{rel_in_recipes});
+        _ = wf.addCopyFile(b.path(src_rel), embed_rel);
+        paths.append(b.allocator, embed_rel) catch @panic("OOM");
+    }
+
+    var src: std.ArrayList(u8) = .empty;
+    src.appendSlice(b.allocator,
+        \\// Auto-generated by build.zig: embedded schema-2 recipes for `qsrv --engine builtin`.
+        \\pub const Entry = struct {
+        \\    path: []const u8,
+        \\    bytes: []const u8,
+        \\};
+        \\pub const entries: []const Entry = &.{
+        \\
+    ) catch @panic("OOM");
+    for (paths.items) |rel| {
+        const line = b.fmt("    .{{ .path = \"{s}\", .bytes = @embedFile(\"{s}\") }},\n", .{ rel, rel });
+        src.appendSlice(b.allocator, line) catch @panic("OOM");
+    }
+    src.appendSlice(b.allocator, "};\n") catch @panic("OOM");
+
+    const gen_file = wf.add("builtin_recipes.zig", src.items);
+    return b.createModule(.{
+        .root_source_file = gen_file,
+        .target = target,
+        .optimize = optimize,
+    });
+}
+
 /// Single authoritative Objective-C compile flags shared across `.m` translation units
 /// outside `qd_observe.m` (notably root `src/c/qs_metal.m`). Forces inclusion of
 /// `qs_no_env.h` (no direct env reads) and `qs_no_observe.h` (no direct capability observation).

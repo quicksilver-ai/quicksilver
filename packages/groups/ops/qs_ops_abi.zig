@@ -189,19 +189,6 @@ pub const QsReduceParams = extern struct {
     op: u32,
 };
 
-pub const QsSliceUpdateParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
-
-    total: u32,
-    ndim: u32,
-    inner_len: u32,
-    outer_rows: u32,
-    upd_shape: [8]i32,
-    starts: [8]i32,
-    upd_strides: [8]i64,
-    dst_strides: [8]i64,
-};
-
 pub const QsKvAppendParams = extern struct {
     pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
 
@@ -309,7 +296,6 @@ pub const PARAMS_TYPES = .{
     QsSdpaParams,
     QsRopeParams,
     QsReduceParams,
-    QsSliceUpdateParams,
     QsKvAppendParams,
     QsConcatPlaceParams,
     QsCopyStrided2dParams,
@@ -345,7 +331,6 @@ pub const PORTABLE_HEADER: []const u8 =
     kernel_abi.portableStruct(QsSdpaParams) ++ "\n" ++
     kernel_abi.portableStruct(QsRopeParams) ++ "\n" ++
     kernel_abi.portableStruct(QsReduceParams) ++ "\n" ++
-    kernel_abi.portableStruct(QsSliceUpdateParams) ++ "\n" ++
     kernel_abi.portableStruct(QsKvAppendParams) ++ "\n" ++
     kernel_abi.portableStruct(QsConcatPlaceParams) ++ "\n" ++
     kernel_abi.portableStruct(QsCopyStrided2dParams) ++ "\n" ++

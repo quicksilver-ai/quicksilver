@@ -1,6 +1,6 @@
 # quickgroup-attn
 
-This group holds attention kernels for Apple GPUs with [NAX](../README.md#the-groups). Attention lets a model weigh earlier tokens when it computes the next one.
+This group holds composable attention kernels for Apple GPUs (Metal 4.0 [NAX](../README.md#the-groups) and Metal 3.2 SIMD). Attention lets a model weigh earlier tokens when it computes the next one.
 
 ## When to use it
 
@@ -10,27 +10,32 @@ In your own program, call `attention` of `quicksilver.llm.Step`. It uses the ker
 
 ## Functions
 
-The functions are in [src/bf16.zig](src/bf16.zig). Each one checks the shapes and then records the kernels.
+The BF16 dispatchers are in [src/bf16.zig](src/bf16.zig) and the INT8 dispatchers are in [src/int8.zig](src/int8.zig). Each one checks shapes and dtypes fail-closed and then records the kernels.
 
-| Function | What it is for |
-| --- | --- |
-| `denseNaxSdpaPass` | Attention over plain BF16 keys and values. |
-| `laneAttnSdpaD256` | Attention for a tree of guessed tokens that share the same earlier tokens. |
-| `qkvPackedAttn` | Attention over keys and values that are stored quantized in pages. |
+| Function | File | What it is for |
+| --- | --- | --- |
+| `denseNaxSdpaPass` | [src/bf16.zig](src/bf16.zig) | Dense BF16 NAX scaled dot-product attention (single-pass or multi-pass). |
+| `laneAttnSdpaD256` | [src/bf16.zig](src/bf16.zig) | Split-KV lane attention (`D=256`) for speculative token trees sharing a prefix. |
+| `qkvPackedAttn` | [src/bf16.zig](src/bf16.zig) | Packed-page 4-bit and 8-bit affine quantized KV attention (`D=128, 256`). |
+| `sparseBlockBatchB10Attn` | [src/bf16.zig](src/bf16.zig) | Batched BF16 sparse+dense block attention (`b_cap <= 10`, contiguous history KV) + split-KV merge. |
+| `sparseBlockBatchB5StridedAttn` | [src/bf16.zig](src/bf16.zig) | Batched BF16 sparse+dense block attention (`b_cap <= 5`, strided history KV fallback) + split-KV merge. |
+| `pmlSplitMergeD256` | [src/bf16.zig](src/bf16.zig) | Interleaved `(pacc, pml)` online-softmax split-KV merge (`D=256`). |
+| `denseNax256Q8SdpaPass` | [src/int8.zig](src/int8.zig) | Dense 256-Q8 NAX SDPA (`INT8` Q/K with per-block scales, `BF16` V, `WM in {2, 4}`). |
+| `int8BlockQuant` | [src/int8.zig](src/int8.zig) | Symmetric per-block INT8 activation quantization (`q1_d128`, `k32_d128_mean`, `q64_d256`, `q32_d256`, `k32_d256_mean`). |
+| `int8VprepD128` | [src/int8.zig](src/int8.zig) | Per-channel INT8 V-prep quantization (`D=128`). |
+| `flashInt8D128` | [src/int8.zig](src/int8.zig) | General Flash-INT8 attention (`D=128`, `BF16` or `FP16` output). |
 
-[src/shared.zig](src/shared.zig) has slow, exact CPU versions, which the tests compare with. [kernels/](kernels/) holds the kernels.
+[src/graphs.zig](src/graphs.zig) defines the 26 KGDAG graphs (24 attention graphs plus the 2 relocated Qwen4 KV/QSA shims), composed from `.qkh.hpp` cores and hooks under [kernels/](kernels/). Three standalone Metal speed-exception kernels remain in [msl.zig](msl.zig) while tracked in #1590. [src/shared.zig](src/shared.zig) provides exact CPU references that the tests compare against.
 
 ## Errors and limits
 
 | Error | What to do |
 | --- | --- |
-| `UnsupportedOperation` | The GPU has no NAX, or there is no kernel for this head size or number of bits. The lists `*_ENTRIES` in [src/bf16.zig](src/bf16.zig) show the sizes. |
-| `InvalidShape`, `InvalidDType` | A tensor has the wrong shape or number type. The comment above the function lists the shapes. `laneAttnSdpaD256` also returns `InvalidShape` if the head size is not 256. |
-
-The file [src/int8.zig](src/int8.zig) only defines types for 8-bit attention. There are no 8-bit kernels.
+| `UnsupportedOperation` | The GPU lacks NAX (where required), or there is no kernel for this head size, tile config, or bit width. The `*_ENTRIES` lists in [src/bf16.zig](src/bf16.zig) and [src/int8.zig](src/int8.zig) list supported variants. |
+| `InvalidShape`, `InvalidDType` | A tensor has an invalid shape, stride, extent, or dtype. The validation helpers and comments above each dispatcher document the exact constraints. |
 
 ## Test and dependents
 
-Run `zig build quickgroup-attn-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels if the GPU has NAX.
+Run `zig build quickgroup-attn-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the GPU kernels (with NAX kernels exercised on NAX-capable hardware).
 
-It needs [common](../common/README.md) and the Quicksilver runtime. [fusion](../fusion/README.md) uses two of its files. [NOTICE](NOTICE) names the projects that some kernels come from.
+It depends on [fusion](../fusion/README.md), [common](../common/README.md), and the Quicksilver runtime (`attn -> fusion -> common`, acyclic). [NOTICE](NOTICE) names the upstream projects that adapted kernels come from.

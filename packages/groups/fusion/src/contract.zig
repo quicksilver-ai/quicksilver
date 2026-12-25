@@ -33,6 +33,7 @@ pub const QuantFormat = qf.QuantFormat;
 
 // Single-owner math-mode policy re-exports from `src/backend/math_mode.zig` (#520 MM-1).
 pub const KernelGroup = qs.math_mode.KernelGroup;
+pub const MetalStd = qs.math_mode.MetalStd;
 pub const fromOrder = qs.math_mode.fromOrder;
 pub const groupMathMode = qs.math_mode.groupMathMode;
 pub const pipelineMathMode = qs.math_mode.pipelineMathMode;

@@ -23,7 +23,6 @@ pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
     "qs_gather_mm_bf16",
     "qs_gather_qmm_affine_bf16",
-    "qs_qmm_affine_gen_bf16",
 };
 
 /// Returns the single-owner MSL translation unit for an elementwise kernel,

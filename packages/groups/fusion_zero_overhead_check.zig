@@ -25,6 +25,7 @@ const fusion = @import("quickgroup_fusion");
 const kg_common = @import("quickgroup_common");
 const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
+const attn_graphs = @import("attn_graphs");
 const nax_bf16_air_proofs = @import("nax_bf16_air_proofs");
 const nax_int8_air_proofs = @import("nax_int8_air_proofs");
 
@@ -267,7 +268,8 @@ fn mathModeForGraphId(graph_id: []const u8) !fusion.contract.MathMode {
         fusion.graphs.DEVICE_SMOKE_GRAPHS_HEAD ++
         nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
         fusion.graphs.DEVICE_SMOKE_GRAPHS_TAIL ++
-        nax_bf16_graphs.DEVICE_SMOKE_GRAPHS;
+        nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
+        attn_graphs.DEVICE_SMOKE_GRAPHS;
     inline for (all_device_graphs) |entry| {
         switch (entry.graph) {
             .single => |r| if (std.mem.eql(u8, r.id(), graph_id)) return fusion.contract.pipelineMathMode(entry.math_order, entry.group),

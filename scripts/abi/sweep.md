@@ -19,6 +19,18 @@ python3        scripts/abi/sweep.py cmp stock.tsv ours.tsv
 `cmp` exits with 0 only if both runs finished, every case ran on both sides with its kernel names recorded, and every case has equal bits. Its second list pairs stock's kernels with ours. A pair with equal bits
 can still be slow: look for general kernels and casts on our side. `--only "sdpa dtype=bfloat16"` runs a part.
 
+## Fixed CI selection (standalone C, no Python MLX binding)
+
+`scripts/check-sweep-selection.sh` runs the fixed selection in `scripts/abi/sweep-selection.tsv` (covering every op,
+dtype, bitwidth, group size, SDPA mask, RoPE mode, and binary form from `sweep.py`) as part of the Mac parity step:
+
+```
+scripts/check-sweep-selection.sh <mlx-c checkout> <oracle/lib> [quicksilver/lib]
+```
+
+It compiles `scripts/abi/sweep-selection.c` and `scripts/abi/kernel-trace.m` directly against stock `libmlxc.dylib` and
+`libquicksilver.dylib`, then checks bit equality and kernel-name coverage with `scripts/abi/sweep.py cmp`.
+
 **What it does not show:** speed, operations that are not in `cases()`, and what a model really calls. Many cases are corner
 cases that no known model uses.
 

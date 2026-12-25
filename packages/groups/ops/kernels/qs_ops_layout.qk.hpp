@@ -211,76 +211,8 @@ kernel void qs_elemwise_bcast_f32(
 }
 
 // ---------------------------------------------------------------------------
-// 12. In-Place Slice Update (`qs_slice_update_*`) & KV Append (`qs_kv_append_bf16`)
-//     Vectorized 128-bit `uint4` fast path when inner bytes and row strides are 16B-aligned.
+// 12. KV Append (`qs_kv_append_bf16`, `qs_kv_append_pair_bf16`)
 // ---------------------------------------------------------------------------
-// `QsSliceUpdateParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
-
-kernel void qs_slice_update_vec16(
-    const device uint4* update       [[buffer(0)]],
-    device uint4* dst                [[buffer(1)]],
-    constant QsSliceUpdateParams& p  [[buffer(2)]],
-    uint2 gid                        [[thread_position_in_grid]]) {
-    const uint vx = gid.x;
-    const uint row = gid.y;
-    if (vx >= p.inner_len || row >= p.outer_rows) return;
-
-    uint rem = row;
-    int64_t src_off = int64_t(vx);
-    int64_t dst_off = int64_t(p.starts[p.ndim - 1u]) + int64_t(vx);
-    for (int d = int(p.ndim) - 2; d >= 0; --d) {
-        const uint dim = uint(p.upd_shape[d]);
-        const uint idx = rem % dim;
-        rem /= dim;
-        src_off += int64_t(idx) * p.upd_strides[d];
-        dst_off += (int64_t(idx) + int64_t(p.starts[d])) * p.dst_strides[d];
-    }
-    dst[dst_off] = update[src_off];
-}
-
-template <typename T>
-inline void qs_slice_update_scalar_impl(
-    const device T* update,
-    device T* dst,
-    constant QsSliceUpdateParams& p,
-    uint tid) {
-    if (tid >= p.total) return;
-    uint rem = tid;
-    int64_t src_off = 0;
-    int64_t dst_off = 0;
-    for (int d = int(p.ndim) - 1; d >= 0; --d) {
-        const uint dim = uint(p.upd_shape[d]);
-        const uint idx = rem % dim;
-        rem /= dim;
-        src_off += int64_t(idx) * p.upd_strides[d];
-        dst_off += (int64_t(idx) + int64_t(p.starts[d])) * p.dst_strides[d];
-    }
-    dst[dst_off] = update[src_off];
-}
-
-kernel void qs_slice_update_u8(
-    const device uchar* update      [[buffer(0)]],
-    device uchar* dst               [[buffer(1)]],
-    constant QsSliceUpdateParams& p [[buffer(2)]],
-    uint tid                        [[thread_position_in_grid]]) {
-    qs_slice_update_scalar_impl(update, dst, p, tid);
-}
-
-kernel void qs_slice_update_u16(
-    const device ushort* update     [[buffer(0)]],
-    device ushort* dst              [[buffer(1)]],
-    constant QsSliceUpdateParams& p [[buffer(2)]],
-    uint tid                        [[thread_position_in_grid]]) {
-    qs_slice_update_scalar_impl(update, dst, p, tid);
-}
-
-kernel void qs_slice_update_u32(
-    const device uint* update       [[buffer(0)]],
-    device uint* dst                [[buffer(1)]],
-    constant QsSliceUpdateParams& p [[buffer(2)]],
-    uint tid                        [[thread_position_in_grid]]) {
-    qs_slice_update_scalar_impl(update, dst, p, tid);
-}
 
 // `QsKvAppendParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 

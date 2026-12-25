@@ -9,6 +9,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const kg_fusion = @import("quickgroup_fusion");
+const attn_graphs = @import("attn_graphs");
 const fusion_gen = @import("qs_fusion_generated");
 const ctl = @import("controls.zig");
 
@@ -66,10 +67,12 @@ comptime {
 
 // Comptime proof (R1): every PR 3b generated candidate MUST resolve to `KernelGroup.qwen4` / `.mlx_safe`.
 comptime {
+    if (attn_graphs.graphGroup("qwen4_att17_qsa_tail_commit_batch_d128_r4") != .qwen4) {
+        @compileError("PR 3b candidate graph must have KernelGroup.qwen4: qwen4_att17_qsa_tail_commit_batch_d128_r4");
+    }
     const ids = [_][]const u8{
         "qwen4_moe02_router_topk_e256_k8",
         "qwen4_moe02_router_topk_gate_e256_k8_gk2048",
-        "qwen4_att17_qsa_tail_commit_batch_d128_r4",
     };
     for (ids) |rid| {
         if (kg_fusion.graphs.graphGroup(rid) != .qwen4) {
@@ -96,7 +99,7 @@ comptime {
     const params_checks = [_]struct { root: kg_fusion.tree.Root, emitted: bool }{
         .{ .root = g.graph_qwen4_moe02_router_topk_e256_k8.single, .emitted = fusion_gen.qwen4_moe02_router_topk_e256_k8_metal_has_params },
         .{ .root = g.graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048.single, .emitted = fusion_gen.qwen4_moe02_router_topk_gate_e256_k8_gk2048_metal_has_params },
-        .{ .root = g.graph_qwen4_att17_qsa_tail_commit_batch_d128_r4.single, .emitted = fusion_gen.qwen4_att17_qsa_tail_commit_batch_d128_r4_metal_has_params },
+        .{ .root = attn_graphs.graph_qwen4_att17_qsa_tail_commit_batch_d128_r4.single, .emitted = fusion_gen.qwen4_att17_qsa_tail_commit_batch_d128_r4_metal_has_params },
     };
     for (params_checks) |chk| {
         const expected = kg_fusion.params.deriveRootAbiLayout(chk.root, .metal).hasParamsBinding();
@@ -195,8 +198,7 @@ pub fn launchDagAtt17(
     max_cat_len: u32,
     k_cnt: u32,
 ) !void {
-    const g = kg_fusion.graphs;
-    const root = g.graph_qwen4_att17_qsa_tail_commit_batch_d128_r4.single;
+    const root = attn_graphs.graph_qwen4_att17_qsa_tail_commit_batch_d128_r4.single;
     var ro_bufs: [2 + ctl.QSA_TAIL_COMMIT_MAX_SLOTS]qs.Tensor = undefined;
     ro_bufs[0] = raw_k_all;
     ro_bufs[1] = meta;
@@ -222,7 +224,7 @@ pub fn launchDagAtt17(
     }
     try enc.setTensor(full_k_out, fusionBufSlot(root, "full_k_out"));
     try enc.setTensor(new_tails_out, fusionBufSlot(root, "new_tails_out"));
-    try bindParamsIfRequired(root, fusion_gen.qwen4_att17_qsa_tail_commit_batch_d128_r4_metal_has_params, g.Qwen4Att17QsaTailCommitBatchParams, enc, .{ .qs__empty = 0 });
+    try bindParamsIfRequired(root, fusion_gen.qwen4_att17_qsa_tail_commit_batch_d128_r4_metal_has_params, attn_graphs.Qwen4Att17QsaTailCommitBatchParams, enc, .{ .qs__empty = 0 });
     try enc.launchThreadgroups(ticket, .{ 1, max_cat_len, k_cnt }, .{ 128, 1, 1 });
 }
 

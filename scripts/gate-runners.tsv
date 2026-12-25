@@ -32,6 +32,7 @@ scripts/check-mlx-abi.sh	ci:ci.yml:macos-ci:parity	always	metal	-
 scripts/check-mlx-stock-metal.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/check-package-graph.sh	ci:ci.yml:macos-ci:package-graph,ci:ci.yml:portable-tests-linux:package-graph	always	ci	-
 scripts/check-qpk-recovery.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/check-sweep-selection.sh	ci:ci.yml:macos-ci:parity	always	metal	-
 scripts/check-workflow-pipefail.rb	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/ci/check-compat-suites.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/ci/check-package-graph-trigger.py	ci:ci.yml:pr-fast-gate	pull_request	ci	-
@@ -46,6 +47,7 @@ scripts/ci/test-run-test.sh	ci:ci.yml:macos-ci:gpu,ci:ci.yml:fsopen-core-linux	a
 scripts/quicktok/test-local-template.py	manual	-	quicktok	Optional local chat-template harness requiring QUICKTOK_LOCAL_TEMPLATE
 scripts/sync-mlx-stock-metal.py	ci:ci.yml:macos-ci:parity	always	metal	-
 scripts/test-adapters.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-build-dir-watch.sh	ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/test-check-llm-air-equiv.py	ci:air-equiv.yml:air-equiv	always	air-equiv	-

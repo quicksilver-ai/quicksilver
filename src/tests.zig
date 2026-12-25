@@ -8961,7 +8961,6 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_sdpa).source, .mlx_safe));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .mlx_safe));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .fast));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_merge).source, .mlx_safe));
 
     // Single-owner math_mode.MathMode is shared directly by metal_units and runtime (no bridge needed).
     comptime std.debug.assert(mu.MathMode == qs.MathMode);
@@ -8971,7 +8970,6 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_kernel") == null);
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_dense_nax_bf16).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_lane_bf16).source, .mlx_safe));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_qkv_packed_bf16).source, .mlx_safe));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .mlx_safe));
 
     // PR 0b (#922): every migrated Metal unit inlines qs_kernel.h with no unexpanded include marker,
@@ -8983,10 +8981,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         .kg_ops_matmul,
         .kg_ops_matmul_mlx,
         .kg_ops_sdpa,
-        .kg_attn_merge,
         .kg_attn_dense_nax_bf16,
         .kg_attn_lane_bf16,
-        .kg_attn_qkv_packed_bf16,
         .qs_nax_ops,
         .qs_mlx_nax_splitk_accum,
     }) |uid| {
@@ -9032,8 +9028,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expect(!mu.expectsPrecompiled(mu.get(uid).source, .fast));
         try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .mlx_stock));
     }
-    // Sites 3 (`qs_mxfp`) and 7 (`qs_mlx_nax_sdpa`) retain `.fast` AOT variants per #520 D5 exceptions.
-    inline for (.{ .qs_mxfp, .qs_mlx_nax_sdpa }) |uid| {
+    // Site 7 (`qs_mlx_nax_sdpa`) retains `.fast` AOT variant per #520 D5 exception.
+    inline for (.{.qs_mlx_nax_sdpa}) |uid| {
         try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .fast));
         try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .mlx_stock));
     }
@@ -9105,7 +9101,7 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         native_fast: T.MathMode,
         native_mlx: T.MathMode,
     };
-    var sites: [13]Site = undefined;
+    var sites: [12]Site = undefined;
     var n: usize = 0;
     // Order-independent ops bundles (same native mode in .fast_lossless and .mlx).
     inline for (.{
@@ -9129,11 +9125,10 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         n += 1;
     }
     // MM-2b Sites 1, 2, 5, 6 compile declared primaryMode under both native orders;
-    // Sites 3 (`qs_mxfp`) and 7 (`qs_mlx_nax_sdpa`) stay `.fast` under native `.fast_lossless` (#520 D5 exceptions).
+    // Site 7 (`qs_mlx_nax_sdpa`) stays `.fast` under native `.fast_lossless` (#520 D5 exception).
     inline for (.{
         .{ "ops.getGroupOpsMatmulFastPso", qs.ops.groupOpsMatmulFastBundle, mu.primaryMode(.kg_ops_matmul), mu.primaryMode(.kg_ops_matmul) },
         .{ "ops.getNaxOpPso", qs.ops.naxOpBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
-        .{ "mlx_mxfp.getPso", qs.mlx_mxfp.bundle, T.MathMode.fast, mu.primaryMode(.qs_mxfp) },
         .{ "mlx_nax_qmm.getPso", qs.mlx_nax_qmm.bundle, mu.primaryMode(.qs_mlx_nax_qmm), mu.primaryMode(.qs_mlx_nax_qmm) },
         .{ "mlx_nax_qmm.getNaxOpsPso", qs.mlx_nax_qmm.naxOpsBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
         .{ "mlx_nax_sdpa.getPso", qs.mlx_nax_sdpa.bundle, T.MathMode.fast, mu.primaryMode(.qs_mlx_nax_sdpa) },
@@ -9382,9 +9377,6 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     const k_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
     const v_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
     const o_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
-    const mxfp_q = try arena.allocTensor(&.{ 4, 64 }, .uint8);
-    const mxfp_s = try arena.allocTensor(&.{ 4, 2 }, .uint8);
-    const mxfp_y = try arena.allocTensor(&.{ 4, 4 }, .bfloat16);
 
     var nax_dev = ctx.dev;
     nax_dev.info.matrix_accel = .apple_nax;
@@ -9429,10 +9421,6 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try std.testing.expectEqual(qs.MathMode.mlx_safe, p_nax_fast.math_mode);
     try std.testing.expectEqual(p_nax_fast.raw, p_nax_mlx.raw);
     _ = try qs.ops.mlx_abi.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", qs.mlx.abi_order);
-    // Site 8 (MM-2b Site 3): mlx_mxfp.getPso (stays .fast/.mlx_safe pending M5 Ultra check)
-    try qs.mlx_mxfp.qmv(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, null, mxfp_y, 1, 4, 4, 64, .fast_lossless);
-    try qs.mlx_mxfp.qmv(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, null, mxfp_y, 1, 4, 4, 64, active_order);
-    try qs.mlx_mxfp.mlx_abi.qmv(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, null, mxfp_y, 1, 4, 4, 64, qs.mlx.abi_order);
     // Site 9 (MM-2b Site 4): mlx_nax_gemm.getPsoFrom (both native orders share .precise; mlx_abi -> .mlx_stock)
     const p_gemm_fast = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", .fast_lossless);
     const p_gemm_mlx = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", active_order);
@@ -9476,9 +9464,6 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
         .mlx_safe,  .mlx_stock,
         // Site 7 (MM-2b Site 2): nax_ops (native .mlx_safe shared across orders, mlx_abi)
         .mlx_safe,  .mlx_stock,
-        // Site 8 (MM-2b Site 3): mlx_mxfp (native .fast_lossless, native .mlx, mlx_abi)
-        .fast,      .mlx_safe,
-        .mlx_stock,
         // Site 9 (MM-2b Site 4): mlx_nax_gemm (native .precise shared across orders, mlx_abi)
         .precise,
         .mlx_stock,
@@ -19828,5 +19813,583 @@ test "#484 ReplayGraph: bakeReplayBatch promotes divisible dispatchThreads and p
         try std.testing.expect(Spy.last_patches[1].mtl_buf == null);
         try std.testing.expectEqual(@as(?[*]const u8, &live_scalar), Spy.last_patches[1].inline_ptr);
         try std.testing.expectEqual(@as(usize, 4), Spy.last_patches[1].inline_len);
+    }
+}
+
+test "native llm: Step.linear comptime KGDAG resolution, metal_units ABI slots, dispatch, and fail-closed refusals" {
+    defer qs.types.setMathOrder(null);
+    qs.types.setMathOrder(.fast_lossless);
+
+    const llm = qs.llm;
+    const mu = qs.metal_units;
+
+    // 1. Comptime kernel resolution across both nax_bf16 and nax_int8, plus comptime refusal of unsupported pairs.
+    comptime {
+        std.debug.assert(llm.resolveLinearKernel(.bf16_nt, .none, .residual_add, false).?.id == .bf16_gemm_nt_residual);
+        std.debug.assert(llm.resolveLinearKernel(.bf16_nt, .none, .residual_add, true).?.id == .bf16_narrow_nt_residual);
+        std.debug.assert(llm.resolveLinearKernel(.bf16_nt, .none, .bias_add, false).?.id == .bf16_gemm_nt_bias);
+        std.debug.assert(llm.resolveLinearKernel(.q4_g64_affine, .none, .residual_add, false).?.id == .bf16_gemm_q4_residual);
+        std.debug.assert(llm.resolveLinearKernel(.q4_g64_affine, .none, .silu, false).?.id == .bf16_gemm_q4_silu);
+        std.debug.assert(llm.resolveLinearKernel(.q4_g64_affine, .none, .silu, true).?.id == .bf16_narrow_q4_silu);
+        std.debug.assert(llm.resolveLinearKernel(.int8_b256f, .int8_scales, .none, false).?.id == .int8_gemm_b256f);
+        std.debug.assert(llm.resolveLinearKernel(.int8_b256f, .int8_scales, .bias_add, false).?.id == .int8_gemm_b256f_bias);
+        std.debug.assert(llm.resolveLinearKernel(.int8_b256f, .none, .none, false).?.id == .int8_w8a16_b256f);
+        std.debug.assert(llm.resolveLinearKernel(.hint4l_g16_h256, .int8_scales, .none, false).?.id == .int8_gemm_hint4l);
+        std.debug.assert(llm.resolveLinearKernel(.hint4l_g16_h256, .int8_scales, .residual_add, false).?.id == .int8_gemm_hint4l_residual);
+        std.debug.assert(llm.resolveLinearKernel(.hint4l_g16_h256, .none, .none, false).?.id == .int8_gemv_hint4l);
+        std.debug.assert(llm.resolveLinearKernel(.hint4l_g16_h256, .none, .residual_add, false).?.id == .int8_gemv_hint4l_residual);
+        // Unsupported compositions resolve to null at compile time.
+        std.debug.assert(llm.resolveLinearKernel(.bf16_nn, .none, .residual_add, false) == null);
+        std.debug.assert(llm.resolveLinearKernel(.bf16_nt, .none, .silu, false) == null);
+        std.debug.assert(llm.resolveLinearKernel(.q4_g64_affine, .none, .bias_add, false) == null);
+        std.debug.assert(llm.resolveLinearKernel(.bf16_nt, .rms_norm, .none, false) == null);
+        std.debug.assert(llm.resolveLinearKernel(.int8_b256f, .int8_scales, .residual_add, false) == null);
+        std.debug.assert(llm.resolveLinearKernel(.hint4l_g16_h256, .int8_scales, .bias_add, false) == null);
+    }
+
+    // 2. Every KGDAG linear kernel in KGDAG_LINEAR_KERNELS exists in metal_units.units with ABI slots.
+    inline for (llm.KGDAG_LINEAR_KERNELS) |k| {
+        const u = comptime mu.findGeneratedUnit(k.fn_name) orelse
+            @compileError("missing generated metal_unit for KGDAG linear kernel: " ++ k.fn_name);
+        try std.testing.expect(u.buffers.len >= 3);
+        try std.testing.expect(u.params_buffer_index != null);
+        try std.testing.expect(mu.expectsPrecompiled(u.source, u.modes[0]));
+    }
+
+    // 3. Headless dispatch & fail-closed refusal verification with mock Metal (NAX and non-NAX) + CUDA VTables.
+    const Mock = struct {
+        var next_buf_id: usize = 0x10000;
+        var next_cmd_id: usize = 0x20000;
+        var next_enc_id: usize = 0x30000;
+        var buf_allocs: usize = 0;
+        var compiled_names: [64][]const u8 = undefined;
+        var compiled_len: usize = 0;
+        var current_kernel: []const u8 = "";
+        var dispatched: [64][]const u8 = undefined;
+        var dispatched_len: usize = 0;
+        var report_nax: bool = true;
+
+        fn reset() void {
+            buf_allocs = 0;
+            current_kernel = "";
+            dispatched_len = 0;
+        }
+
+        fn devInit(_: qs.backend.BackendConfig, info: *qs.DeviceInfo) qs.Error!*anyopaque {
+            info.matrix_accel = if (report_nax) .apple_nax else .none;
+            info.has_unified_memory = true;
+            return @ptrFromInt(0x100);
+        }
+        fn noop1(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x200);
+        }
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            buf_allocs += 1;
+            next_buf_id += 0x10000;
+            return .{ .raw = @ptrFromInt(next_buf_id), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufRetain(raw: *anyopaque) ?*anyopaque {
+            return raw;
+        }
+        fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
+        fn kernCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, fn_name_z: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            const name = fn_name_z[0..fn_name_z.len];
+            for (compiled_names[0..compiled_len], 0..) |existing, i| {
+                if (std.mem.eql(u8, existing, name)) {
+                    return .{ .raw = @ptrFromInt(0x400 + i * 0x10), .max_threads_per_block = 512, .warp_size = 32, .static_tg_memory_bytes = 8192 };
+                }
+            }
+            const idx = compiled_len;
+            compiled_names[idx] = name;
+            compiled_len += 1;
+            return .{ .raw = @ptrFromInt(0x400 + idx * 0x10), .max_threads_per_block = 512, .warp_size = 32, .static_tg_memory_bytes = 8192 };
+        }
+        fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x500);
+        }
+        fn evVal(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn evSig(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            next_cmd_id += 0x10;
+            return @ptrFromInt(next_cmd_id);
+        }
+        fn cmdWaitEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdSigEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            next_enc_id += 0x10;
+            return @ptrFromInt(next_enc_id);
+        }
+        fn encSetKernel(_: *anyopaque, kern: *anyopaque) void {
+            const idx = (@intFromPtr(kern) - 0x400) / 0x10;
+            current_kernel = if (idx < compiled_len) compiled_names[idx] else "unknown";
+        }
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBuffers(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) qs.Error!void {}
+        fn encReplayBatch(_: *anyopaque, _: [*]const qs.backend.ReplayCmd, _: u32, _: [*]const qs.backend.ReplayBind, _: u32, _: ?[*]const u8, _: usize, _: ?[*]const qs.backend.ReplayPatchTensor, _: u32, _: u8) qs.Error!void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetShared(_: *anyopaque, _: usize, _: u32) void {}
+        fn encBarrier(_: *anyopaque) void {}
+        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+            dispatched[dispatched_len] = current_kernel;
+            dispatched_len += 1;
+        }
+        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+            dispatched[dispatched_len] = current_kernel;
+            dispatched_len += 1;
+        }
+        var pending_fn: ?qs.backend.CmdCompletedFn = null;
+        var pending_ctx: ?*anyopaque = null;
+        fn cmdAddCompletedHandler(_: *anyopaque, f: qs.backend.CmdCompletedFn, ctx: ?*anyopaque) qs.Error!void {
+            pending_fn = f;
+            pending_ctx = ctx;
+        }
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {
+            if (pending_fn) |f| {
+                const c = pending_ctx;
+                pending_fn = null;
+                f(c, 0);
+            }
+        }
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
+            return .{};
+        }
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
+            return .{};
+        }
+        fn lastErr() []const u8 {
+            return "";
+        }
+
+        fn makeVt(comptime kind: qs.BackendKind) qs.backend.VTable {
+            return .{
+                .kind = kind,
+                .deviceInitDefault = devInit,
+                .deviceRelease = noop1,
+                .deviceArchName = null,
+                .captureStart = null,
+                .captureStop = null,
+                .streamCreate = streamCreate,
+                .streamRelease = noop1,
+                .residencyAdd = null,
+                .residencyRemove = null,
+                .residencyCommit = null,
+                .bufferAlloc = bufAlloc,
+                .bufferWrapHostNoCopy = bufWrap,
+                .bufferRetain = bufRetain,
+                .bufferRelease = noop1,
+                .copyH2D = copyH2D,
+                .copyD2H = copyD2H,
+                .kernelCompile = kernCompile,
+                .kernelCompileFc = null,
+                .kernelRegisterPrecompiled = null,
+                .kernelRuntimeCompileEntry = null,
+                .kernelRelease = noop1,
+                .eventCreate = evCreate,
+                .eventRelease = noop1,
+                .eventValue = evVal,
+                .eventSignalCpu = evSig,
+                .cmdBegin = cmdBegin,
+                .cmdWaitEvent = cmdWaitEv,
+                .cmdSignalEvent = cmdSigEv,
+                .cmdBeginCompute = cmdBeginCompute,
+                .cmdBeginComputeConcurrent = null,
+                .cmdAddCompletedHandler = cmdAddCompletedHandler,
+                .cmdCommitAsync = cmdCommitAsync,
+                .cmdWait = cmdWait,
+                .cmdCommitAndWait = cmdCommitAndWait,
+                .cmdRelease = noop1,
+                .encSetKernel = encSetKernel,
+                .encSetBuffer = encSetBuffer,
+                .encSetBuffers = encSetBuffers,
+                .encSetBytes = encSetBytes,
+                .encSetSharedMem = encSetShared,
+                .encBarrier = encBarrier,
+                .encLaunchBlocks = encLaunchBlocks,
+                .encLaunchThreads = encLaunchThreads,
+                .encReplayBatch = encReplayBatch,
+                .encEnd = noop1,
+                .lastError = lastErr,
+            };
+        }
+
+        const MockCtx = struct {
+            facts: *qs.device_facts.DeviceFacts,
+            ctx: qs.Context,
+
+            fn deinit(self: *MockCtx) void {
+                self.ctx.deinit();
+                qs.device_facts.deinitForTest(self.facts);
+            }
+        };
+
+        fn makeCtx(vt: *const qs.backend.VTable, kind: qs.BackendKind, has_nax: bool) !MockCtx {
+            var prof: qs.quickdevice.DeviceProfile = .{};
+            defer prof.deinit(std.testing.allocator);
+            try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+            try prof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+            try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+            const facts = try qs.device_facts.initForTest(&prof);
+            errdefer qs.device_facts.deinitForTest(facts);
+            const dev: qs.Device = .{
+                .vt = vt,
+                .raw = @ptrFromInt(0x100),
+                .info = .{
+                    .backend = kind,
+                    .matrix_accel = if (has_nax) .apple_nax else .none,
+                    .has_unified_memory = true,
+                },
+                .env = try qs.config.snapshot(),
+                .facts = facts,
+            };
+            const queue: qs.Stream = .{ .vt = vt, .raw = @ptrFromInt(0x200) };
+            const hc = try qs.HoldContext.createForQueue(queue.raw, queue.vt.residencyAdd, queue.vt.residencyRemove, queue.vt.residencyCommit, try dev.ledger());
+            return .{
+                .facts = facts,
+                .ctx = .{
+                    .allocator = std.testing.allocator,
+                    .dev = dev,
+                    .queue = queue,
+                    .queue_id = 1,
+                    .pipelines = qs.PipelineCache.init(std.testing.allocator),
+                    .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, vt, hc),
+                    .hold_ctx = hc,
+                },
+            };
+        }
+    };
+
+    const vt_metal = Mock.makeVt(.metal);
+    const vt_cuda = Mock.makeVt(.cuda);
+
+    // 3a. Live Metal+NAX dispatches exact KGDAG symbols for nax_bf16 and nax_int8, and refuses unsupported pairs with 0 dispatches and 0 scratch used.
+    Mock.reset();
+    var mctx = try Mock.makeCtx(&vt_metal, .metal, true);
+    defer mctx.deinit();
+    const ctx = &mctx.ctx;
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+    var weight_arena = try ctx.createArena(16 * 1024 * 1024);
+    defer weight_arena.deinit();
+
+    const x_bf = try weight_arena.allocTensor(&.{ 4, 256 }, .bfloat16);
+    const x_big = try weight_arena.allocTensor(&.{ 32, 256 }, .bfloat16);
+    const x_i8 = try weight_arena.allocTensor(&.{ 32, 256 }, .int8);
+    const x_s = try weight_arena.allocTensor(&.{ 1, 32 }, .float32);
+    const w_nt_t = try weight_arena.allocTensor(&.{ 64, 256 }, .bfloat16);
+    const w_nn_t = try weight_arena.allocTensor(&.{ 256, 64 }, .bfloat16);
+    const w_q4_c = try weight_arena.allocTensor(&.{ 64, 32 }, .uint32);
+    const w_q4_s = try weight_arena.allocTensor(&.{ 64, 4 }, .bfloat16);
+    const w_q4_b = try weight_arena.allocTensor(&.{ 64, 4 }, .bfloat16);
+    const w_i8_q = try weight_arena.allocTensor(&.{ 64, 256 }, .int8);
+    const w_i8_s = try weight_arena.allocTensor(&.{ 1, 64 }, .float32);
+    const w_h4_p = try weight_arena.allocTensor(&.{ 64, 128 }, .uint8);
+    const w_h4_m = try weight_arena.allocTensor(&.{ 64, 1 }, .uint64);
+    const res_small = try weight_arena.allocTensor(&.{ 4, 64 }, .bfloat16);
+    const res_big = try weight_arena.allocTensor(&.{ 32, 64 }, .bfloat16);
+    const bias_t = try weight_arena.allocTensor(&.{64}, .bfloat16);
+
+    const w_nt: llm.Weight = .{ .format = .bf16_nt, .weight = w_nt_t };
+    const w_nn: llm.Weight = .{ .format = .bf16_nn, .weight = w_nn_t };
+    const w_q4: llm.Weight = .{ .format = .q4_g64_affine, .weight = w_q4_c, .scales = w_q4_s, .biases = w_q4_b };
+    const w_i8: llm.Weight = .{ .format = .int8_b256f, .weight = w_i8_q, .scales = w_i8_s };
+    const w_h4: llm.Weight = .{ .format = .hint4l_g16_h256, .weight = w_h4_p, .mscales = w_h4_m, .scales = w_i8_s };
+
+    {
+        var step = try llm.Step.begin(ctx, &arena);
+        defer step.deinit();
+        const used0 = arena.used();
+        // Refused combinations allocate ZERO scratch and emit ZERO dispatches.
+        try std.testing.expectError(qs.Error.UnsupportedOperation, step.linear(x_bf, w_nt, .{ .prologue = .{ .rms_norm = .{ .eps = 1e-5 } } }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, step.linear(x_bf, w_nt, .{ .prologue = .rms_norm }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, step.linear(x_bf, w_nn, .{ .epilogue = .{ .residual_add = res_small } }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, step.linear(x_bf, w_nt, .{ .epilogue = .silu }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, step.linear(x_bf, w_q4, .{ .epilogue = .{ .bias_add = bias_t } }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, step.linear(x_i8, w_i8, .{ .prologue = .{ .int8_scales = x_s }, .epilogue = .{ .residual_add = res_big } }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, step.linear(x_i8, w_h4, .{ .prologue = .{ .int8_scales = x_s }, .epilogue = .{ .bias_add = bias_t } }));
+        try std.testing.expectEqual(used0, arena.used());
+        try std.testing.expectEqual(@as(usize, 0), Mock.dispatched_len);
+        try std.testing.expectEqual(llm.FusionRefusalReason.no_prebuilt_kernel, step.fusionStats().last_refusal.?.reason);
+
+        // Supported KGDAG compositions dispatch exact nax_bf16 and nax_int8 kernels.
+        _ = try step.linear(x_bf, w_nt, .{ .epilogue = .{ .residual_add = res_small } });
+        _ = try step.linear(x_big, w_nt, .{ .epilogue = .{ .residual_add = res_big } });
+        _ = try step.linear(x_big, w_nt, .{ .epilogue = .{ .bias_add = bias_t } });
+        _ = try step.linear(x_bf, w_q4, .{ .epilogue = .silu });
+        _ = try step.linear(x_big, w_q4, .{ .epilogue = .{ .residual_add = res_big } });
+        _ = try step.linear(x_i8, w_i8, .{ .prologue = .{ .int8_scales = x_s }, .epilogue = .{ .bias_add = bias_t } });
+        _ = try step.linear(x_i8, w_h4, .{ .prologue = .{ .int8_scales = x_s }, .epilogue = .{ .residual_add = res_big } });
+        _ = try step.linear(x_bf, w_h4, .{ .epilogue = .{ .residual_add = res_small } });
+        try step.submit();
+        _ = try step.wait();
+
+        try std.testing.expectEqual(@as(usize, 8), Mock.dispatched_len);
+        try std.testing.expectEqualStrings("qs_fus__nax_bf16_narrow_nt_residual_bf16", Mock.dispatched[0]);
+        try std.testing.expectEqualStrings("qs_fus__nax_bf16_gemm_nt_residual_bf16", Mock.dispatched[1]);
+        try std.testing.expectEqualStrings("qs_fus__nax_bf16_gemm_nt_bias_bf16", Mock.dispatched[2]);
+        try std.testing.expectEqualStrings("qs_fus__nax_bf16_narrow_q4_g64_silu_bf16", Mock.dispatched[3]);
+        try std.testing.expectEqualStrings("qs_fus__nax_bf16_gemm_q4_g64_residual_bf16", Mock.dispatched[4]);
+        try std.testing.expectEqualStrings("qs_fus__nax_int8_gemm_b256f_bias_bf16", Mock.dispatched[5]);
+        try std.testing.expectEqualStrings("qs_fus__nax_int8_gemm_hint4l_g16_residual_bf16", Mock.dispatched[6]);
+        try std.testing.expectEqualStrings("qs_fus__nax_int8_gemv_hint4l_g16_m1_residual_bf16", Mock.dispatched[7]);
+        try std.testing.expectEqual(@as(u32, 8), step.fusionStats().fusions_applied);
+    }
+
+    // 3b. Non-NAX Metal device and MathOrder.mlx refuse fused KGDAG linear with 0 dispatches & 0 scratch used.
+    {
+        qs.types.setMathOrder(.mlx);
+        defer qs.types.setMathOrder(.fast_lossless);
+        Mock.reset();
+        var step_mlx = try llm.Step.begin(ctx, &arena);
+        defer step_mlx.deinit();
+        const used0 = arena.used();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, step_mlx.linear(x_bf, w_nt, .{ .epilogue = .{ .residual_add = res_small } }));
+        try std.testing.expectEqual(used0, arena.used());
+        try std.testing.expectEqual(@as(usize, 0), Mock.dispatched_len);
+        try std.testing.expectEqual(llm.FusionRefusalReason.unsupported_math_order, step_mlx.fusionStats().last_refusal.?.reason);
+    }
+    {
+        Mock.reset();
+        var mctx_nonax = try Mock.makeCtx(&vt_metal, .metal, false);
+        defer mctx_nonax.deinit();
+        var arena_nonax = try mctx_nonax.ctx.createArena(1024 * 1024);
+        defer arena_nonax.deinit();
+        var step_nonax = try llm.Step.begin(&mctx_nonax.ctx, &arena_nonax);
+        defer step_nonax.deinit();
+        const used0 = arena_nonax.used();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, step_nonax.linear(x_bf, w_nt, .{ .epilogue = .{ .residual_add = res_small } }));
+        try std.testing.expectEqual(used0, arena_nonax.used());
+        try std.testing.expectEqual(@as(usize, 0), Mock.dispatched_len);
+        try std.testing.expectEqual(llm.FusionRefusalReason.unsupported_backend, step_nonax.fusionStats().last_refusal.?.reason);
+    }
+
+    // 4. Unsupported operators refused BEFORE persistent state allocation (#111):
+    //    - KvPool.init on CUDA refuses with 0 GPU buffer allocations and leaves ledger unbound.
+    //    - Step.rmsNormResidual on CUDA and Metal .mlx refuses with 0 scratch bytes consumed.
+    //    - preflight / preflightWithDeviceProfile refuses unsupported linear options & non-NAX profiles.
+    {
+        var mctx_cuda = try Mock.makeCtx(&vt_cuda, .cuda, false);
+        defer mctx_cuda.deinit();
+        var led_cuda = try qs.kv.Ledger.init(std.testing.allocator, .{
+            .max_slots = 2,
+            .num_pages = 4,
+            .page_size = 4,
+            .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
+            .enforce_owner_thread = true,
+        });
+        defer led_cuda.deinit();
+
+        Mock.reset();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, qs.kv.KvPool.init(std.testing.allocator, &mctx_cuda.ctx, &led_cuda, .{
+            .num_layers = 2,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+        }));
+        try std.testing.expectEqual(@as(usize, 0), Mock.buf_allocs);
+        try led_cuda.checkBindPool(mctx_cuda.ctx.queueId());
+        try led_cuda.close();
+
+        var arena_cuda = try mctx_cuda.ctx.createArena(65536);
+        defer arena_cuda.deinit();
+        var st_cuda = try llm.Step.begin(&mctx_cuda.ctx, &arena_cuda);
+        defer st_cuda.deinit();
+        const used_cuda = arena_cuda.used();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, st_cuda.rmsNormResidual(x_bf, x_bf, null, 1e-5));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, st_cuda.linear(x_bf, w_q4, .{}));
+        try std.testing.expectEqual(used_cuda, arena_cuda.used());
+    }
+
+    // 5. Preflight refuses fused linear options when no device profile has been matched (`llm.preflight`),
+    //    refuses bare `"nax"` and non-NAX profiles via `devmatch`, and admits only matching NAX feature sets.
+    {
+        const unmatched_err = llm.preflight(.metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+        }).?;
+        try std.testing.expectEqual(@as(u32, 0), unmatched_err.layer);
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, unmatched_err.reason);
+
+        const bad_pro = llm.preflight(.metal, .fast_lossless, &.{
+            .{ .layer = 2, .op = .linear, .weight_format = .bf16_nt, .linear_prologue = .rms_norm },
+        }).?;
+        try std.testing.expectEqual(@as(u32, 2), bad_pro.layer);
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, bad_pro.reason);
+
+        const bad_cuda = llm.preflight(.cuda, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+        }).?;
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, bad_cuda.reason);
+
+        const reg = try qs.ext.Registry.create(std.testing.allocator);
+        defer {
+            _ = reg.shutdown() catch {};
+            reg.deinit();
+        }
+        try llm.registerBuiltinKernels(reg);
+        try reg.freeze();
+
+        const qd_dm = qs.kernel_groups.devmatch;
+        const apple9_feats = [_][]const u8{"simdgroup_matrix"};
+        const bare_nax_feats = [_][]const u8{ "simdgroup_matrix", "nax" };
+        const metal_eps = [_][]const u8{"metal"};
+
+        const apple9_prof: qd_dm.DeviceProfile = .{
+            .vendor = .apple,
+            .arch = .arm64,
+            .os = .macos,
+            .gpu_family = "apple9",
+            .endpoints = &metal_eps,
+            .features = &apple9_feats,
+        };
+        const nonax_err = (try llm.preflightWithDeviceProfile(reg, &apple9_prof, .metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+        })).?;
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, nonax_err.reason);
+
+        // Bare "nax" is not emitted by quickdevice probe and must NOT satisfy nax_bf16/nax_int8.
+        const bare_nax_prof: qd_dm.DeviceProfile = .{
+            .vendor = .apple,
+            .arch = .arm64,
+            .os = .macos,
+            .gpu_family = "apple10",
+            .endpoints = &metal_eps,
+            .features = &bare_nax_feats,
+        };
+        const bare_err = (try llm.preflightWithDeviceProfile(reg, &bare_nax_prof, .metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+        })).?;
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, bare_err.reason);
+
+        // User-declared (unprobed) nax_bf16 must fail closed via devmatch feature-origin attestation.
+        var unattested_prof: qd_dm.DeviceProfile = .{};
+        defer unattested_prof.deinit(std.testing.allocator);
+        try unattested_prof.setField(std.testing.allocator, .vendor, .apple, .host);
+        try unattested_prof.setField(std.testing.allocator, .arch, .arm64, .host);
+        try unattested_prof.setField(std.testing.allocator, .os, .macos, .host);
+        try unattested_prof.setField(std.testing.allocator, .gpu_family, "apple10", .metal);
+        try unattested_prof.addEndpointWithOrigin(std.testing.allocator, "metal", .host);
+        try unattested_prof.addFeatureWithOrigin(std.testing.allocator, "nax_bf16", .user);
+        const unatt_err = (try llm.preflightWithDeviceProfile(reg, &unattested_prof, .metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+        })).?;
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, unatt_err.reason);
+
+        // Probed profile with only nax_bf16 admits nax_bf16 kernels and refuses nax_int8 kernels.
+        var bf16_only_prof: qd_dm.DeviceProfile = .{};
+        defer bf16_only_prof.deinit(std.testing.allocator);
+        try bf16_only_prof.setField(std.testing.allocator, .vendor, .apple, .host);
+        try bf16_only_prof.setField(std.testing.allocator, .arch, .arm64, .host);
+        try bf16_only_prof.setField(std.testing.allocator, .os, .macos, .host);
+        try bf16_only_prof.setField(std.testing.allocator, .gpu_family, "apple10", .metal);
+        try bf16_only_prof.addEndpointWithOrigin(std.testing.allocator, "metal", .host);
+        try bf16_only_prof.addFeatureWithOrigin(std.testing.allocator, "simdgroup_matrix", .metal);
+        try bf16_only_prof.addFeatureWithOrigin(std.testing.allocator, "nax_bf16", .metal);
+        try std.testing.expect((try llm.preflightWithDeviceProfile(reg, &bf16_only_prof, .metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+        })) == null);
+        const miss_i8 = (try llm.preflightWithDeviceProfile(reg, &bf16_only_prof, .metal, .fast_lossless, &.{
+            .{ .layer = 1, .op = .linear, .dtype = .int8, .weight_format = .int8_b256f, .linear_prologue = .int8_scales, .linear_epilogue = .bias_add },
+        })).?;
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_op, miss_i8.reason);
+
+        // Full probed Apple10 NAX profile admits both nax_bf16 and nax_int8 under fast_lossless, and refuses MathOrder.mlx.
+        var apple10_prof: qd_dm.DeviceProfile = .{};
+        defer apple10_prof.deinit(std.testing.allocator);
+        try apple10_prof.setField(std.testing.allocator, .vendor, .apple, .host);
+        try apple10_prof.setField(std.testing.allocator, .arch, .arm64, .host);
+        try apple10_prof.setField(std.testing.allocator, .os, .macos, .host);
+        try apple10_prof.setField(std.testing.allocator, .gpu_family, "apple10", .metal);
+        try apple10_prof.addEndpointWithOrigin(std.testing.allocator, "metal", .host);
+        try apple10_prof.addFeatureWithOrigin(std.testing.allocator, "simdgroup_matrix", .metal);
+        try apple10_prof.addFeatureWithOrigin(std.testing.allocator, "nax_bf16", .metal);
+        try apple10_prof.addFeatureWithOrigin(std.testing.allocator, "nax_int8", .metal);
+        try std.testing.expect((try llm.preflightWithDeviceProfile(reg, &apple10_prof, .metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+            .{ .layer = 1, .op = .linear, .dtype = .int8, .weight_format = .int8_b256f, .linear_prologue = .int8_scales, .linear_epilogue = .bias_add },
+        })) == null);
+        const bad_order = (try llm.preflightWithDeviceProfile(reg, &apple10_prof, .metal, .mlx, &.{
+            .{ .layer = 0, .op = .linear, .weight_format = .bf16_nt, .linear_epilogue = .residual_add },
+        })).?;
+        try std.testing.expectEqual(llm.PreflightReason.unsupported_math_order, bad_order.reason);
+    }
+
+    // 6. Synthetic fixture recipe selection (non-shadowing paths): non-NAX profile selects
+    //    `metal/fixture-generic`, while Apple10 NAX profile selects `metal/fixture-tuned` (`extends: fixture-generic`).
+    {
+        const qd = qs.quickdevice;
+        const generic_yaml =
+            \\recipe:
+            \\  schema: 2
+            \\  description: "Synthetic generic Metal fixture recipe"
+            \\target:
+            \\  vendor: apple
+            \\  os: macos
+            \\  arch: arm64
+            \\  required_features: [simdgroup_matrix]
+            \\serve:
+            \\  engine_options:
+            \\    step_fusion: false
+            \\
+        ;
+        const tuned_yaml =
+            \\recipe:
+            \\  schema: 2
+            \\  extends: fixture-generic
+            \\  description: "Synthetic tuned Apple10 NAX fixture recipe"
+            \\target:
+            \\  vendor: apple
+            \\  os: macos
+            \\  arch: arm64
+            \\  gpu_family: apple10
+            \\  required_features: [metal4, nax_bf16, simdgroup_matrix]
+            \\serve:
+            \\  engine_options:
+            \\    step_fusion: true
+            \\
+        ;
+        const bufs = [_]qd.RecipeBuffer{
+            .{ .path = "recipes/metal/fixture-generic.yaml", .bytes = generic_yaml },
+            .{ .path = "recipes/metal/fixture-tuned.yaml", .bytes = tuned_yaml },
+        };
+        var set = try qd.recipes.loadRecipesWithBuffers(std.testing.allocator, std.testing.io, &bufs, &.{}, "serve", null);
+        defer set.deinit(std.testing.allocator);
+
+        var prof_a9: qd.DeviceProfile = .{};
+        defer prof_a9.deinit(std.testing.allocator);
+        try prof_a9.setField(std.testing.allocator, .vendor, .apple, .host);
+        try prof_a9.setField(std.testing.allocator, .os, .macos, .host);
+        try prof_a9.setField(std.testing.allocator, .arch, .arm64, .host);
+        try prof_a9.setField(std.testing.allocator, .gpu_family, "apple9", .metal);
+        try prof_a9.addEndpointWithOrigin(std.testing.allocator, "metal", .host);
+        try prof_a9.addFeatureWithOrigin(std.testing.allocator, "simdgroup_matrix", .metal);
+
+        var sel_diag: qd.SelectDiagnostic = .{};
+        var sel_a9 = try qd.recipes.selectChain(std.testing.allocator, &set, &prof_a9, "metal", null, null, &sel_diag);
+        defer sel_a9.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 1), sel_a9.chain.len);
+        try std.testing.expectEqualStrings("metal/fixture-generic", set.recipes[sel_a9.chain[0]].name);
+
+        var prof_a10: qd.DeviceProfile = .{};
+        defer prof_a10.deinit(std.testing.allocator);
+        try prof_a10.setField(std.testing.allocator, .vendor, .apple, .host);
+        try prof_a10.setField(std.testing.allocator, .os, .macos, .host);
+        try prof_a10.setField(std.testing.allocator, .arch, .arm64, .host);
+        try prof_a10.setField(std.testing.allocator, .gpu_family, "apple10", .metal);
+        try prof_a10.addEndpointWithOrigin(std.testing.allocator, "metal", .host);
+        try prof_a10.addFeatureWithOrigin(std.testing.allocator, "simdgroup_matrix", .metal);
+        try prof_a10.addFeatureWithOrigin(std.testing.allocator, "metal4", .metal);
+        try prof_a10.addFeatureWithOrigin(std.testing.allocator, "nax_bf16", .metal);
+
+        var sel_a10 = try qd.recipes.selectChain(std.testing.allocator, &set, &prof_a10, "metal", null, null, &sel_diag);
+        defer sel_a10.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 2), sel_a10.chain.len);
+        try std.testing.expectEqualStrings("metal/fixture-generic", set.recipes[sel_a10.chain[0]].name);
+        try std.testing.expectEqualStrings("metal/fixture-tuned", set.recipes[sel_a10.chain[1]].name);
     }
 }

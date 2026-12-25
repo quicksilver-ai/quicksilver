@@ -1,6 +1,0 @@
-id = kg_attn_merge
-backends = metal
-modes = mlx_safe
-metal_std = metal3_2
-source = kg_attn_msl.MERGE_UNIT_MSL
-bf16_allow = *	native_only	-

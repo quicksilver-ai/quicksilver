@@ -1163,6 +1163,8 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     try std.testing.expectEqual(@as(?contract.MathMode, .mlx_safe), contract.groupMathMode(.qwen4));
     try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.nax_bf16));
     try std.testing.expectEqual(@as(?contract.MathMode, .mlx_safe), contract.groupMathMode(.nax_int8));
+    try std.testing.expectEqual(@as(?contract.MathMode, .mlx_safe), contract.groupMathMode(.attn));
+    try std.testing.expectEqual(@as(?contract.MathMode, .precise), contract.groupMathMode(.attn_precise));
 
     // Global MathOrder default unchanged (D5/MM-2 owns any global fast_lossless flip).
     try std.testing.expectEqual(contract.MathMode.fast, contract.pipelineMathMode(.fast_lossless, .smoke));
@@ -1184,6 +1186,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     var dev_smoke: usize = 0;
     var dev_nax_bf16: usize = 0;
     var dev_nax_int8: usize = 0;
+    var dev_attn: usize = 0;
     inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
         const mode = contract.pipelineMathMode(entry.math_order, entry.group);
         const want = contract.groupMathMode(entry.group) orelse switch (entry.math_order) {
@@ -1196,18 +1199,21 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .smoke => dev_smoke += 1,
             .nax_bf16 => dev_nax_bf16 += 1,
             .nax_int8 => dev_nax_int8 += 1,
+            .attn, .attn_precise => dev_attn += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 98), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 18), dev_smoke);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_int8);
-    try std.testing.expectEqual(graphs.DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
+    try std.testing.expectEqual(@as(usize, 0), dev_attn);
+    try std.testing.expectEqual(graphs.DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_attn);
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
     var aot_nax_bf16: usize = 0;
     var aot_nax_int8: usize = 0;
+    var aot_attn: usize = 0;
     inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
         const mode = contract.pipelineMathMode(entry.math_order, entry.group);
         const want = contract.groupMathMode(entry.group) orelse switch (entry.math_order) {
@@ -1220,13 +1226,15 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .smoke => aot_smoke += 1,
             .nax_bf16 => aot_nax_bf16 += 1,
             .nax_int8 => aot_nax_int8 += 1,
+            .attn, .attn_precise => aot_attn += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 98), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 40), aot_smoke);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_int8);
-    try std.testing.expectEqual(graphs.PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
+    try std.testing.expectEqual(@as(usize, 0), aot_attn);
+    try std.testing.expectEqual(graphs.PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_attn);
 }
 
 test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizontal validation" {

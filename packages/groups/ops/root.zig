@@ -74,10 +74,6 @@ pub const LAYOUT_ENTRIES = [_][:0]const u8{
     "qs_elemwise_bcast_bf16",
     "qs_elemwise_bcast_gate_mul_bf16",
     "qs_elemwise_bcast_f32",
-    "qs_slice_update_vec16",
-    "qs_slice_update_u8",
-    "qs_slice_update_u16",
-    "qs_slice_update_u32",
     "qs_kv_append_bf16",
     "qs_kv_append_pair_bf16",
     "qs_concat_place_u8",
@@ -124,12 +120,6 @@ pub const NORM_REDUCE_ENTRIES = [_][:0]const u8{
     "qs_softmax_axis_bf16",
     "qs_softmax_axis_bf16_to_f32",
     "qs_softmax_axis_f32",
-    "qs_logsumexp_block_f32",
-    "qs_logsumexp_block_bf16",
-    "qs_logsumexp_block_f16",
-    "qs_logsumexp_looped_f32",
-    "qs_logsumexp_looped_bf16",
-    "qs_logsumexp_looped_f16",
 };
 
 pub const MATMUL_MLX_ENTRIES = [_][:0]const u8{
@@ -143,11 +133,6 @@ pub const MATMUL_MLX_ENTRIES = [_][:0]const u8{
     "qs_bf16_mlx_gemv_wide_nv3_kl32_bf16",
     "qs_bf16_mlx_gemv_wide_nv4_kl32_bf16",
     "qs_bf16_mlx_gemv_wide_nv5_kl32_bf16",
-    "qs_f32_mlx_gemv_wide_nv3_kl16_f32",
-    "qs_f32_mlx_gemv_wide_nv4_kl16_f32",
-    "qs_f32_mlx_gemv_wide_nv2_kl32_f32",
-    "qs_f32_mlx_gemv_wide_nv3_kl32_f32",
-    "qs_f32_mlx_gemv_wide_nv4_kl32_f32",
     "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4",
     "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4",
     "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4",
@@ -181,7 +166,5 @@ pub const MATMUL_ENTRIES = [_][:0]const u8{
 
 pub const SDPA_ENTRIES = [_][:0]const u8{
     "qs_dense_sdpa_mlx_bf16",
-    "qs_dense_sdpa_mlx_2pass_1_bf16",
-    "qs_dense_sdpa_mlx_2pass_2_bf16",
     "qs_flash_sdpa_prefill_portable_bf16",
 };

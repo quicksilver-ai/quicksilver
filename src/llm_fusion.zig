@@ -20,11 +20,13 @@ const Tensor = qs.Tensor;
 pub const FusionRuleId = enum {
     add_rms_norm_residual,
     map_elemwise_chain,
+    linear_kgdag,
 };
 
 pub const FusionSlot = enum {
     map_chain,
     step_peephole,
+    linear_options,
 };
 
 pub const FusionRefusalReason = enum {
