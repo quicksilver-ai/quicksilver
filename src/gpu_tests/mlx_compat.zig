@@ -17917,6 +17917,59 @@ test "gpu: #1295 float64 Bucket B ops (scatter, slice updates, conv_transpose, s
         ErrCap.reset();
         try std.testing.expect(m.mlx_save_safetensors("/tmp/qs_f64_refuse_unused.safetensors", pmap, mmap) != 0);
         try std.testing.expect(std.mem.indexOf(u8, ErrCap.slice(), "[save_safetensors] received invalid dtype.") != null);
+
+        // 5. Stock slice_update check order on GPU float64 (ops.cpp:887-1020):
+        //    - whole-array same-dtype same-shape (2-D, 0-D, empty) returns upd directly -> succeeds on GPU.
+        //    - whole-array with f32 update or broadcast update -> refused by astype / broadcast_to on GPU.
+        //    - partial slice, negative step, non-full empty slice -> refused by SliceUpdate on GPU.
+        //    - slice_update_{add,max,min,prod} whole-array -> refused by binary op on GPU.
+        //    - slice_update_dynamic whole-array & empty -> refused by DynamicSliceUpdate on GPU.
+        const upd2 = try makeF64(&.{ 9, 10, 11, 12 }, &.{ 2, 2 }, cpu);
+        defer _ = m.mlx_array_free(upd2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, a2, upd2, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 2 }, 2, &[_]c_int{ 1, 1 }, 2, gpu));
+        try std.testing.expectEqualSlices(f64, &.{ 9, 10, 11, 12 }, m.mlx_array_data_float64(out).?[0..4]);
+
+        const s0 = m.mlx_array_new_double(1.5);
+        defer _ = m.mlx_array_free(s0);
+        const upd0 = m.mlx_array_new_double(7.25);
+        defer _ = m.mlx_array_free(upd0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, s0, upd0, null, 0, null, 0, null, 0, gpu));
+        try std.testing.expectEqual(@as(f64, 7.25), m.mlx_array_data_float64(out).?[0]);
+
+        var u_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(u_f32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&u_f32, &[_]c_int{ 2, 2 }, 2, .float32, cpu));
+        ErrCap.reset();
+        try std.testing.expect(m.mlx_slice_update(&out, a2, u_f32, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 2 }, 2, &[_]c_int{ 1, 1 }, 2, gpu) != 0);
+        try std.testing.expect(std.mem.indexOf(u8, ErrCap.slice(), "float64") != null);
+
+        const u_row = try makeF64(&.{ 9, 10 }, &.{ 1, 2 }, cpu);
+        defer _ = m.mlx_array_free(u_row);
+        ErrCap.reset();
+        try std.testing.expect(m.mlx_slice_update(&out, a2, u_row, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 2 }, 2, &[_]c_int{ 1, 1 }, 2, gpu) != 0);
+        try std.testing.expect(std.mem.indexOf(u8, ErrCap.slice(), "float64") != null);
+
+        // Partial slice, negative step, and empty non-full slice refuse on GPU.
+        try std.testing.expect(m.mlx_slice_update(&out, a2, u_row, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, 2 }, 2, &[_]c_int{ 1, 1 }, 2, gpu) != 0);
+        try std.testing.expect(m.mlx_slice_update(&out, a2, upd2, &[_]c_int{ 1, 1 }, 2, &[_]c_int{ -3, -3 }, 2, &[_]c_int{ -1, -1 }, 2, gpu) != 0);
+        var emp02 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(emp02);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&emp02, &[_]c_int{ 0, 2 }, 2, .float64, cpu));
+        try std.testing.expect(m.mlx_slice_update(&out, a2, emp02, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 0, 2 }, 2, &[_]c_int{ 1, 1 }, 2, gpu) != 0);
+        // Empty whole-array same-dtype same-shape succeeds on GPU.
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, emp02, emp02, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 0, 2 }, 2, &[_]c_int{ 1, 1 }, 2, gpu));
+
+        // Reduction slice_update_{add,max,min,prod} whole-array refuse on GPU.
+        try std.testing.expect(m.mlx_slice_update_add(&out, a2, upd2, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 2 }, 2, &[_]c_int{ 1, 1 }, 2, gpu) != 0);
+        try std.testing.expect(m.mlx_slice_update_max(&out, a2, upd2, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 2 }, 2, &[_]c_int{ 1, 1 }, 2, gpu) != 0);
+        try std.testing.expect(m.mlx_slice_update_min(&out, a2, upd2, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 2 }, 2, &[_]c_int{ 1, 1 }, 2, gpu) != 0);
+        try std.testing.expect(m.mlx_slice_update_prod(&out, a2, upd2, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 2, 2 }, 2, &[_]c_int{ 1, 1 }, 2, gpu) != 0);
+
+        // slice_update_dynamic whole-array and empty refuse on GPU.
+        const st0 = try makeI32(&.{0}, &.{1}, cpu);
+        defer _ = m.mlx_array_free(st0);
+        try std.testing.expect(m.mlx_slice_update_dynamic(&out, a2, upd2, st0, &[_]c_int{0}, 1, gpu) != 0);
+        try std.testing.expect(m.mlx_slice_update_dynamic(&out, emp02, emp02, st0, &[_]c_int{0}, 1, gpu) != 0);
     }
 }
 
