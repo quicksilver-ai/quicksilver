@@ -364,8 +364,141 @@ pub const PREFILL_MATMUL_SPECS = [_]PrefillMatmulSpec{
     },
 };
 
+/// 32-byte kernarg ABI for B=1 decode GEMVs (`k_gemv_q4_0`, `k_gemv_q8`, `k_gemv_q5k`).
+/// Computes `y[r] = dot(dequant(w[r, 0..k]), dequant(x_q8_1[0..k]))` for `r in 0..m`.
+pub const DecodeGemvB1Kernarg = extern struct {
+    y_ptr: u64,
+    w_ptr: u64,
+    x_q8_1_ptr: u64,
+    m: u32,
+    k: u32,
+};
+
+/// 48-byte kernarg ABI for B=8 decode GEMVs (`k_gemv_q4_0_b8_*`, `k_gemv_q8_b8_*`, `k_gemv_bf16_b8_fast`).
+/// Computes `y[t, r]` for `t in 0..8, r in 0..m` using byte strides `y_stride` and `x_stride`.
+/// For `k_gemv_bf16_b8_fast`, `x_base` is FP32 (`[8, k]`) and `w_ptr` is BF16 (`[m, k]`).
+pub const DecodeGemvB8Kernarg = extern struct {
+    y_base: u64,
+    w_ptr: u64,
+    x_base: u64,
+    m: u32,
+    k: u32,
+    y_stride: u32,
+    x_stride: u32,
+    reserved: [8]u8 = @splat(0),
+};
+
+/// 48-byte kernarg ABI for `k_shexp_gu_q4_0_b8`.
+/// Fixed Qwen4 shared-expert geometry (`M = 512`, `K = 2048`): computes FP32
+/// `out[t, r] = silu(dot(w_gate[r], x_q8[t])) * dot(w_up[r], x_q8[t])` with byte strides
+/// `y_stride` (2048 B/tok for packed FP32) and `x_stride` (2560 B/tok for packed Q8_1).
+pub const DecodeShexpGuB8Kernarg = extern struct {
+    out_base: u64,
+    w_gate: u64,
+    w_up: u64,
+    x_q8_base: u64,
+    y_stride: u32,
+    x_stride: u32,
+    reserved: [8]u8 = @splat(0),
+};
+
+/// 48-byte kernarg ABI for `k_hc_up_mix_b8`.
+/// Fixed Qwen4 Hyper-Connection B=8 decode layout (`C = 4`, `D = 2048`, `R = 256`):
+/// - `cur`: FP32 `[8, 2048]` output (stride 8192 B/tok)
+/// - `cur_q8`: Q8_1 `[8, 2048]` inline-quantized output (stride 2560 B/tok)
+/// - `w_up_q8_0`: Q8_0 `[4, 2048, 256]` weights (8192 rows x 272 B/row)
+/// - `hc_lo_inj`: FP32 `[8, 512]` input (stride 2048 B/tok; reads `[0..255]` per token)
+/// - `xn`: FP32 `[8, 4, 2048]` normalized stream states (stride 32768 B/tok, 8192 B/stream)
+pub const DecodeHcUpMixB8Kernarg = extern struct {
+    cur: u64,
+    cur_q8: u64,
+    w_up_q8_0: u64,
+    hc_lo_inj: u64,
+    xn: u64,
+    reserved: u64 = 0,
+};
+
+/// Fixed hidden dimension `K` hard-coded in `k_lmhead_q4_0_b1_r128` and `k_lmhead_q4_0_b8_r128`.
+pub const LMHEAD_K: usize = 2048;
+
+/// 48-byte kernarg ABI for `k_lmhead_q4_0_b8_r128` and `k_lmhead_q4_0_b1_r128` (`K = LMHEAD_K = 2048`).
+pub const DecodeLmheadR128Kernarg = extern struct {
+    partials_val: u64,
+    partials_idx: u64,
+    w_q4_0: u64,
+    x_q8_1_base: u64,
+    m: u32,
+    n_chunks: u32,
+    x_stride: u32,
+    reserved: u32 = 0,
+};
+
+pub const DecodeKernargKind = enum {
+    gemv_b1,
+    gemv_b8,
+    shexp_gu_b8,
+    hc_up_mix_b8,
+    lmhead_r128,
+
+    pub fn expectedBytes(self: DecodeKernargKind) u32 {
+        return switch (self) {
+            .gemv_b1 => @sizeOf(DecodeGemvB1Kernarg),
+            .gemv_b8 => @sizeOf(DecodeGemvB8Kernarg),
+            .shexp_gu_b8 => @sizeOf(DecodeShexpGuB8Kernarg),
+            .hc_up_mix_b8 => @sizeOf(DecodeHcUpMixB8Kernarg),
+            .lmhead_r128 => @sizeOf(DecodeLmheadR128Kernarg),
+        };
+    }
+};
+
+pub const DecodeMatmulSpec = struct {
+    entry: []const u8,
+    kernarg_kind: DecodeKernargKind,
+    kernarg_bytes: u32,
+    lds_bytes: u32,
+    wg_size: u16,
+    gfx1151_rel: []const u8,
+    gfx1201_rel: []const u8,
+    gfx1151_asm: []const u8,
+    gfx1201_asm: []const u8,
+};
+
+pub const DECODE_MATMUL_SPECS = [_]DecodeMatmulSpec{
+    // `k_gemv_q4_0_b8_fast.s`: +0x00..0x24 DecodeGemvB8Kernarg; 2-wave Q4_0xQ8_1 dot + LDS reduce -> FP32 y[t, r]
+    .{ .entry = "k_gemv_q4_0_b8_fast", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 64, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_gemv_q4_0_b8_fast.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q4_0_b8_fast.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q4_0_b8_fast.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q4_0_b8_fast.s") },
+    // `k_gemv_q4_0_b8_k512.s`: +0x00..0x24 DecodeGemvB8Kernarg; 1-wave K=512 Q4_0xQ8_1 dot -> FP32 y[t, r]
+    .{ .entry = "k_gemv_q4_0_b8_k512", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q4_0_b8_k512.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q4_0_b8_k512.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q4_0_b8_k512.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q4_0_b8_k512.s") },
+    // `k_gemv_q4_0.s`: +0x00..0x1C DecodeGemvB1Kernarg; B=1 Q4_0xQ8_1 dot -> FP32 y[r]
+    .{ .entry = "k_gemv_q4_0", .kernarg_kind = .gemv_b1, .kernarg_bytes = 32, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q4_0.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q4_0.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q4_0.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q4_0.s") },
+    // `k_gemv_q8_b8_fast.s`: +0x00..0x24 DecodeGemvB8Kernarg; 2-wave Q8_0xQ8_1 dot + LDS reduce -> FP32 y[t, r]
+    .{ .entry = "k_gemv_q8_b8_fast", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 64, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_gemv_q8_b8_fast.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q8_b8_fast.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q8_b8_fast.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q8_b8_fast.s") },
+    // `k_gemv_q8_b8_k256.s`: +0x00..0x24 DecodeGemvB8Kernarg; 1-wave K=256 Q8_0xQ8_1 dot -> FP32 y[t, r]
+    .{ .entry = "k_gemv_q8_b8_k256", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q8_b8_k256.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q8_b8_k256.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q8_b8_k256.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q8_b8_k256.s") },
+    // `k_gemv_q8_b8_k8192.s`: +0x00..0x24 DecodeGemvB8Kernarg; 8-wave K=8192 Q8_0xQ8_1 dot + LDS reduce -> FP32 y[t, r]
+    .{ .entry = "k_gemv_q8_b8_k8192", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 256, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_gemv_q8_b8_k8192.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q8_b8_k8192.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q8_b8_k8192.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q8_b8_k8192.s") },
+    // `k_gemv_q8.s`: +0x00..0x1C DecodeGemvB1Kernarg; B=1 Q8_0xQ8_1 dot -> FP32 y[r]
+    .{ .entry = "k_gemv_q8", .kernarg_kind = .gemv_b1, .kernarg_bytes = 32, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q8.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q8.s") },
+    // `k_gemv_q5k.s`: +0x00..0x1C DecodeGemvB1Kernarg; B=1 Q5_KxQ8_1 dot -> FP32 y[r]
+    .{ .entry = "k_gemv_q5k", .kernarg_kind = .gemv_b1, .kernarg_bytes = 32, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_gemv_q5k.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_q5k.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_q5k.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_q5k.s") },
+    // `k_gemv_bf16_b8_fast.s`: +0x00..0x24 DecodeGemvB8Kernarg; 4-wave FP32xBF16 dot + LDS reduce -> FP32 y[t, r]
+    .{ .entry = "k_gemv_bf16_b8_fast", .kernarg_kind = .gemv_b8, .kernarg_bytes = 48, .lds_bytes = 128, .wg_size = 128, .gfx1151_rel = "kernels/gfx1151/k_gemv_bf16_b8_fast.s", .gfx1201_rel = "kernels/gfx1201/k_gemv_bf16_b8_fast.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_gemv_bf16_b8_fast.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_gemv_bf16_b8_fast.s") },
+    // `k_shexp_gu_q4_0_b8.s`: +0x00..0x24 DecodeShexpGuB8Kernarg; Q4_0 gate+up SwiGLU -> FP32 out[t, 512] (global_store_b32)
+    .{ .entry = "k_shexp_gu_q4_0_b8", .kernarg_kind = .shexp_gu_b8, .kernarg_bytes = 48, .lds_bytes = 64, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_shexp_gu_q4_0_b8.s", .gfx1201_rel = "kernels/gfx1201/k_shexp_gu_q4_0_b8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_shexp_gu_q4_0_b8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_shexp_gu_q4_0_b8.s") },
+    // `k_hc_up_mix_b8.s`: :10..42 Phase-0 silu(hc_lo*0.25)->LDS Q8_1 (stride 2048B), Phase-1 Q8_0 W_up + 0.25*sum(sig*xn)->cur, Phase-2 inline Q8_1->cur_q8
+    .{ .entry = "k_hc_up_mix_b8", .kernarg_kind = .hc_up_mix_b8, .kernarg_bytes = 48, .lds_bytes = 3328, .wg_size = 1024, .gfx1151_rel = "kernels/gfx1151/k_hc_up_mix_b8.s", .gfx1201_rel = "kernels/gfx1201/k_hc_up_mix_b8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_hc_up_mix_b8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_hc_up_mix_b8.s") },
+    // `k_lmhead_q4_0_b8_r128.s`: +0x00..0x28 DecodeLmheadR128Kernarg; fixed K=2048, 128-row chunk local argmax (B=8)
+    .{ .entry = "k_lmhead_q4_0_b8_r128", .kernarg_kind = .lmhead_r128, .kernarg_bytes = 48, .lds_bytes = 8192, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_lmhead_q4_0_b8_r128.s", .gfx1201_rel = "kernels/gfx1201/k_lmhead_q4_0_b8_r128.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_lmhead_q4_0_b8_r128.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_lmhead_q4_0_b8_r128.s") },
+    // `k_lmhead_q4_0_b1_r128.s`: +0x00..0x28 DecodeLmheadR128Kernarg; fixed K=2048, 128-row chunk local argmax (B=1)
+    .{ .entry = "k_lmhead_q4_0_b1_r128", .kernarg_kind = .lmhead_r128, .kernarg_bytes = 48, .lds_bytes = 1024, .wg_size = 64, .gfx1151_rel = "kernels/gfx1151/k_lmhead_q4_0_b1_r128.s", .gfx1201_rel = "kernels/gfx1201/k_lmhead_q4_0_b1_r128.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_lmhead_q4_0_b1_r128.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_lmhead_q4_0_b1_r128.s") },
+};
+
 comptime {
-    @setEvalBranchQuota(5_000_000);
+    @setEvalBranchQuota(15_000_000);
+    if (@sizeOf(DecodeGemvB1Kernarg) != 32) @compileError("DecodeGemvB1Kernarg must be 32 bytes");
+    if (@sizeOf(DecodeGemvB8Kernarg) != 48) @compileError("DecodeGemvB8Kernarg must be 48 bytes");
+    if (@sizeOf(DecodeShexpGuB8Kernarg) != 48) @compileError("DecodeShexpGuB8Kernarg must be 48 bytes");
+    if (@sizeOf(DecodeHcUpMixB8Kernarg) != 48) @compileError("DecodeHcUpMixB8Kernarg must be 48 bytes");
+    if (@sizeOf(DecodeLmheadR128Kernarg) != 48) @compileError("DecodeLmheadR128Kernarg must be 48 bytes");
     for (PREFILL_MATMUL_SPECS) |spec| {
         const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
         const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
@@ -373,6 +506,19 @@ comptime {
             if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("asm_contracts.tsv entry mismatch");
             if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("asm_contracts.tsv kernarg_bytes mismatch");
             if (!c.fp_mode.isPreciseCompatible()) @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
+        }
+    }
+    for (DECODE_MATMUL_SPECS) |spec| {
+        if (spec.kernarg_kind.expectedBytes() != spec.kernarg_bytes) {
+            @compileError("DECODE_MATMUL_SPECS kernarg_kind size mismatch");
+        }
+        const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
+        const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
+        for ([_]hsaco.AsmKernelContract{ c11, c12 }) |c| {
+            if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("decode asm_contracts.tsv entry mismatch");
+            if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("decode asm_contracts.tsv kernarg_bytes mismatch");
+            if (c.lds_bytes != spec.lds_bytes) @compileError("decode asm_contracts.tsv lds_bytes mismatch");
+            if (!c.fp_mode.isPreciseCompatible()) @compileError("decode asm_contracts.tsv fp_mode is not precise-compatible");
         }
     }
 }
@@ -498,14 +644,288 @@ pub fn pfGemmSwigluQ8Ref(
     }
 }
 
-// ── Tests: Manifest, Provenance (all 36 .s blobs + mutants), and CPU Reference Checks ──
+/// CPU reference for quantized decode GEMV kernels (`k_gemv_q4_0`, `k_gemv_q4_0_b8_fast`,
+/// `k_gemv_q4_0_b8_k512`, `k_gemv_q8`, `k_gemv_q8_b8_fast`, `k_gemv_q8_b8_k256`,
+/// `k_gemv_q8_b8_k8192`, `k_gemv_q5k`).
+/// Supports `batch` in `1..8` with explicit per-token strides (`y_stride_elems >= m`,
+/// `x_stride_bytes >= (k/32) * 40`) to match both B=1 and strided B=8 arena layouts.
+pub fn decodeGemvQ8Ref(
+    allocator: std.mem.Allocator,
+    x_q8_1: []const u8,
+    w_q: []const u8,
+    y_out: []f32,
+    batch: usize,
+    m: usize,
+    k: usize,
+    y_stride_elems: usize,
+    x_stride_bytes: usize,
+    w_fmt: qf.QuantFormat,
+) MatmulRefError!void {
+    if (batch == 0 or batch > 8 or m == 0 or k == 0 or y_stride_elems < m) {
+        return MatmulRefError.InvalidShape;
+    }
+    const blk_elems = w_fmt.blockSize();
+    if ((k % 32) != 0 or (k % blk_elems) != 0) return MatmulRefError.InvalidShape;
+    const x_row_bytes = (k / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    const w_row_bytes = (k / blk_elems) * w_fmt.blockBytes();
+    if (x_stride_bytes < x_row_bytes) return MatmulRefError.InvalidShape;
+    if (x_q8_1.len < (batch - 1) * x_stride_bytes + x_row_bytes or
+        w_q.len < m * w_row_bytes or
+        y_out.len < (batch - 1) * y_stride_elems + m)
+    {
+        return MatmulRefError.BufferTooSmall;
+    }
 
-test "quickgroup-rdna-matmul: manifests, 36 dual-chip contracts, and provenance + tampered mutants" {
+    const x_f32 = allocator.alloc(f32, batch * k) catch return MatmulRefError.OutOfMemory;
+    defer allocator.free(x_f32);
+    const w_f32 = allocator.alloc(f32, k) catch return MatmulRefError.OutOfMemory;
+    defer allocator.free(w_f32);
+
+    for (0..batch) |t| {
+        const x_off = t * x_stride_bytes;
+        qf.dequantizeRow(.q8_1_f32, x_q8_1[x_off..][0..x_row_bytes], x_f32[t * k ..][0..k]) catch {
+            return MatmulRefError.BufferTooSmall;
+        };
+    }
+
+    for (0..m) |r| {
+        qf.dequantizeRow(w_fmt, w_q[r * w_row_bytes ..][0..w_row_bytes], w_f32) catch {
+            return MatmulRefError.BufferTooSmall;
+        };
+        for (0..batch) |t| {
+            var acc: f64 = 0.0;
+            for (0..k) |ki| acc += @as(f64, w_f32[ki]) * @as(f64, x_f32[t * k + ki]);
+            y_out[t * y_stride_elems + r] = @floatCast(acc);
+        }
+    }
+}
+
+/// CPU reference for `k_gemv_bf16_b8_fast`: FP32 `x` x BF16 `w` -> FP32 `y` (`batch` in `1..8`).
+pub fn decodeGemvBf16B8Ref(
+    x_f32: []const f32,
+    w_bf16: []const u16,
+    y_out: []f32,
+    batch: usize,
+    m: usize,
+    k: usize,
+    y_stride_elems: usize,
+    x_stride_elems: usize,
+) MatmulRefError!void {
+    if (batch == 0 or batch > 8 or m == 0 or k == 0 or y_stride_elems < m or x_stride_elems < k) {
+        return MatmulRefError.InvalidShape;
+    }
+    if (x_f32.len < (batch - 1) * x_stride_elems + k or
+        w_bf16.len < m * k or
+        y_out.len < (batch - 1) * y_stride_elems + m)
+    {
+        return MatmulRefError.BufferTooSmall;
+    }
+    for (0..batch) |t| {
+        for (0..m) |r| {
+            var acc: f64 = 0.0;
+            for (0..k) |ki| {
+                acc += @as(f64, x_f32[t * x_stride_elems + ki]) *
+                    @as(f64, qf.bf16ToF32(w_bf16[r * k + ki]));
+            }
+            y_out[t * y_stride_elems + r] = @floatCast(acc);
+        }
+    }
+}
+
+/// CPU reference for `k_shexp_gu_q4_0_b8`:
+/// computes FP32 `out[t, r] = silu(dot(w_gate[r], x_q8[t])) * dot(w_up[r], x_q8[t])`
+/// for `batch` in `1..8`, `m` rows (512 in Qwen4), `k` cols (2048 in Qwen4, multiple of 32).
+pub fn decodeShexpGuQ4_0B8Ref(
+    allocator: std.mem.Allocator,
+    x_q8_1: []const u8,
+    w_gate_q4_0: []const u8,
+    w_up_q4_0: []const u8,
+    y_out_f32: []f32,
+    batch: usize,
+    m: usize,
+    k: usize,
+    y_stride_elems: usize,
+    x_stride_bytes: usize,
+) MatmulRefError!void {
+    if (batch == 0 or batch > 8 or m == 0 or k == 0 or (k % 32) != 0 or y_stride_elems < m) {
+        return MatmulRefError.InvalidShape;
+    }
+    const g_f32 = allocator.alloc(f32, batch * m) catch return MatmulRefError.OutOfMemory;
+    defer allocator.free(g_f32);
+    const u_f32 = allocator.alloc(f32, batch * m) catch return MatmulRefError.OutOfMemory;
+    defer allocator.free(u_f32);
+
+    try decodeGemvQ8Ref(allocator, x_q8_1, w_gate_q4_0, g_f32, batch, m, k, m, x_stride_bytes, .gguf_q4_0);
+    try decodeGemvQ8Ref(allocator, x_q8_1, w_up_q4_0, u_f32, batch, m, k, m, x_stride_bytes, .gguf_q4_0);
+    if (y_out_f32.len < (batch - 1) * y_stride_elems + m) return MatmulRefError.BufferTooSmall;
+
+    for (0..batch) |t| {
+        for (0..m) |r| {
+            const g: f64 = @floatCast(g_f32[t * m + r]);
+            const u: f64 = @floatCast(u_f32[t * m + r]);
+            y_out_f32[t * y_stride_elems + r] = @floatCast((g / (1.0 + @exp(-g))) * u);
+        }
+    }
+}
+
+/// CPU reference for `k_hc_up_mix_b8` (fused Scale-SiLU + Q8_1 + HC Up Q8_0 GEMV +
+/// 4-stream sigmoid pre-mix + inline Q8_1 quantization).
+/// Matches the exact 3-phase flow of `k_hc_up_mix_b8.s`:
+///   Phase 0: `lo_q8[t, 0..r_dim] = quantize_q8_1(silu(hc_lo_inj[t, 0..r_dim] * 0.25))`
+///   Phase 1: `gate[t, c, d] = dot(dequant_q8_0(w_up[c * d_model + d, 0..r_dim]), dequant_q8_1(lo_q8[t]))`
+///            `cur[t, d] = 0.25 * sum_{c=0..n_streams-1} (sigmoid(gate[t, c, d]) * xn[t, c, d])`
+///   Phase 2: `cur_q8[t, 0..d_model] = quantize_q8_1(cur[t, 0..d_model])`
+/// Production Qwen4 geometry: `batch = 8`, `n_streams = 4`, `d_model = 2048`, `r_dim = 256`,
+/// `hc_lo_stride_elems = 512`.
+pub fn decodeHcUpMixB8Ref(
+    allocator: std.mem.Allocator,
+    hc_lo_inj: []const f32,
+    w_up_q8_0: []const u8,
+    xn: []const f32,
+    cur_out: []f32,
+    cur_q8_out: []u8,
+    batch: usize,
+    n_streams: usize,
+    d_model: usize,
+    r_dim: usize,
+    hc_lo_stride_elems: usize,
+) MatmulRefError!void {
+    if (batch == 0 or batch > 8 or n_streams == 0 or d_model == 0 or r_dim == 0 or
+        (d_model % 32) != 0 or (r_dim % 32) != 0 or hc_lo_stride_elems < r_dim)
+    {
+        return MatmulRefError.InvalidShape;
+    }
+    const w_row_bytes = (r_dim / 32) * qf.QuantFormat.gguf_q8_0.blockBytes();
+    const cur_q8_row_bytes = (d_model / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    const lo_q8_row_bytes = (r_dim / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    if (hc_lo_inj.len < (batch - 1) * hc_lo_stride_elems + r_dim or
+        w_up_q8_0.len < n_streams * d_model * w_row_bytes or
+        xn.len < batch * n_streams * d_model or
+        cur_out.len < batch * d_model or
+        cur_q8_out.len < batch * cur_q8_row_bytes)
+    {
+        return MatmulRefError.BufferTooSmall;
+    }
+
+    const lo_scaled = allocator.alloc(f32, r_dim) catch return MatmulRefError.OutOfMemory;
+    defer allocator.free(lo_scaled);
+    const lo_q8 = allocator.alloc(u8, batch * lo_q8_row_bytes) catch return MatmulRefError.OutOfMemory;
+    defer allocator.free(lo_q8);
+    const lo_deq = allocator.alloc(f32, batch * r_dim) catch return MatmulRefError.OutOfMemory;
+    defer allocator.free(lo_deq);
+    const w_row_f32 = allocator.alloc(f32, r_dim) catch return MatmulRefError.OutOfMemory;
+    defer allocator.free(w_row_f32);
+
+    // Phase 0: silu(hc_lo_inj[t, 0..r_dim] * 0.25) -> Q8_1 (matches QUANT_SILU_TO_LDS).
+    for (0..batch) |t| {
+        const src = hc_lo_inj[t * hc_lo_stride_elems ..][0..r_dim];
+        for (0..r_dim) |ki| {
+            const x: f64 = @as(f64, src[ki]) * 0.25;
+            lo_scaled[ki] = @floatCast(x / (1.0 + @exp(-x)));
+        }
+        const dst_q8 = lo_q8[t * lo_q8_row_bytes ..][0..lo_q8_row_bytes];
+        _ = qf.quantizeRow(.q8_1_f32, lo_scaled, dst_q8) catch return MatmulRefError.BufferTooSmall;
+        qf.dequantizeRow(.q8_1_f32, dst_q8, lo_deq[t * r_dim ..][0..r_dim]) catch return MatmulRefError.BufferTooSmall;
+    }
+
+    // Phase 1: W_up Q8_0 GEMV + 4-stream sigmoid mix with 0.25 scale -> cur[batch, d_model].
+    @memset(cur_out[0 .. batch * d_model], 0.0);
+    for (0..n_streams) |c| {
+        for (0..d_model) |d| {
+            const row = c * d_model + d;
+            qf.dequantizeRow(.gguf_q8_0, w_up_q8_0[row * w_row_bytes ..][0..w_row_bytes], w_row_f32) catch {
+                return MatmulRefError.BufferTooSmall;
+            };
+            for (0..batch) |t| {
+                var dot: f64 = 0.0;
+                for (0..r_dim) |ki| dot += @as(f64, w_row_f32[ki]) * @as(f64, lo_deq[t * r_dim + ki]);
+                const sig: f64 = 1.0 / (1.0 + @exp(-dot));
+                const x_val: f64 = @floatCast(xn[(t * n_streams + c) * d_model + d]);
+                cur_out[t * d_model + d] = @floatCast(@as(f64, cur_out[t * d_model + d]) + sig * x_val);
+            }
+        }
+    }
+
+    // Scale by 0.25 and Phase 2: inline Q8_1 quantization -> cur_q8_out.
+    for (0..batch) |t| {
+        const cur_row = cur_out[t * d_model ..][0..d_model];
+        for (cur_row) |*v| v.* = @floatCast(@as(f64, v.*) * 0.25);
+        _ = qf.quantizeRow(.q8_1_f32, cur_row, cur_q8_out[t * cur_q8_row_bytes ..][0..cur_q8_row_bytes]) catch {
+            return MatmulRefError.BufferTooSmall;
+        };
+    }
+}
+
+/// CPU reference for `k_lmhead_q4_0_b1_r128` and `k_lmhead_q4_0_b8_r128`:
+/// computes Q4_0 x Q8_1 logits per 128-row chunk for `batch` (1..8) rows with fixed
+/// hidden dimension `k == LMHEAD_K` (2048) and emits the exact per-chunk `(max_val, argmax_idx)`
+/// partial (lowest index wins on exact ties).
+pub fn decodeLmheadR128Ref(
+    allocator: std.mem.Allocator,
+    w_q4_0: []const u8,
+    x_q8_1: []const u8,
+    partials_val: []f32,
+    partials_idx: []u32,
+    vocab: usize,
+    k: usize,
+    batch: usize,
+) MatmulRefError!void {
+    if (vocab == 0 or k != LMHEAD_K or batch == 0 or batch > 8) return MatmulRefError.InvalidShape;
+    const n_chunks = (vocab + 127) / 128;
+    const w_row_bytes = (k / 32) * qf.QuantFormat.gguf_q4_0.blockBytes();
+    const x_row_bytes = (k / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    if (w_q4_0.len < vocab * w_row_bytes or x_q8_1.len < batch * x_row_bytes or
+        partials_val.len < batch * n_chunks or partials_idx.len < batch * n_chunks)
+    {
+        return MatmulRefError.BufferTooSmall;
+    }
+    const w_f32 = allocator.alloc(f32, k) catch return MatmulRefError.OutOfMemory;
+    defer allocator.free(w_f32);
+    const x_f32 = allocator.alloc(f32, batch * k) catch return MatmulRefError.OutOfMemory;
+    defer allocator.free(x_f32);
+    for (0..batch) |t| {
+        qf.dequantizeRow(.q8_1_f32, x_q8_1[t * x_row_bytes ..][0..x_row_bytes], x_f32[t * k ..][0..k]) catch {
+            return MatmulRefError.BufferTooSmall;
+        };
+    }
+    for (0..n_chunks) |ch| {
+        const r0 = ch * 128;
+        const r_len = @min(@as(usize, 128), vocab - r0);
+        var best_v: [8]f32 = @splat(-std.math.inf(f32));
+        var best_i: [8]u32 = @splat(std.math.maxInt(u32));
+        for (0..r_len) |dr| {
+            const row = r0 + dr;
+            qf.dequantizeRow(.gguf_q4_0, w_q4_0[row * w_row_bytes ..][0..w_row_bytes], w_f32) catch {
+                return MatmulRefError.BufferTooSmall;
+            };
+            for (0..batch) |t| {
+                var acc: f64 = 0.0;
+                for (0..k) |ki| acc += @as(f64, w_f32[ki]) * @as(f64, x_f32[t * k + ki]);
+                const val: f32 = @floatCast(acc);
+                const idx: u32 = @intCast(row);
+                if (val > best_v[t] or (val == best_v[t] and idx < best_i[t])) {
+                    best_v[t] = val;
+                    best_i[t] = idx;
+                }
+            }
+        }
+        for (0..batch) |t| {
+            partials_val[t * n_chunks + ch] = best_v[t];
+            partials_idx[t * n_chunks + ch] = best_i[t];
+        }
+    }
+}
+
+// ── Tests: Manifest, Provenance (all 62 .s blobs + mutants), and CPU Reference Checks ──
+
+test "quickgroup-rdna-matmul: manifests, 62 dual-chip contracts, and provenance + tampered mutants" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 18), PREFILL_MATMUL_SPECS.len);
+    try std.testing.expectEqual(@as(usize, 13), DECODE_MATMUL_SPECS.len);
 
-    var blobs: [PREFILL_MATMUL_SPECS.len * 2]hsaco.ProvenanceBlob = undefined;
-    for (PREFILL_MATMUL_SPECS, 0..) |spec, i| {
+    var blobs: [(PREFILL_MATMUL_SPECS.len + DECODE_MATMUL_SPECS.len) * 2]hsaco.ProvenanceBlob = undefined;
+    var idx: usize = 0;
+    for (PREFILL_MATMUL_SPECS) |spec| {
         try std.testing.expectEqual(
             common_header.backends_tsv.UnitMathMode.precise,
             try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.gfx1151_rel),
@@ -514,8 +934,24 @@ test "quickgroup-rdna-matmul: manifests, 36 dual-chip contracts, and provenance 
             common_header.backends_tsv.UnitMathMode.precise,
             try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.gfx1201_rel),
         );
-        blobs[i * 2 + 0] = .{ .local_path = spec.gfx1151_rel, .bytes = spec.gfx1151_asm };
-        blobs[i * 2 + 1] = .{ .local_path = spec.gfx1201_rel, .bytes = spec.gfx1201_asm };
+        blobs[idx] = .{ .local_path = spec.gfx1151_rel, .bytes = spec.gfx1151_asm };
+        idx += 1;
+        blobs[idx] = .{ .local_path = spec.gfx1201_rel, .bytes = spec.gfx1201_asm };
+        idx += 1;
+    }
+    for (DECODE_MATMUL_SPECS) |spec| {
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.gfx1151_rel),
+        );
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.gfx1201_rel),
+        );
+        blobs[idx] = .{ .local_path = spec.gfx1151_rel, .bytes = spec.gfx1151_asm };
+        idx += 1;
+        blobs[idx] = .{ .local_path = spec.gfx1201_rel, .bytes = spec.gfx1201_asm };
+        idx += 1;
     }
 
     const pins = [_]hsaco.ProvenancePin{
@@ -624,8 +1060,198 @@ test "quickgroup-rdna-matmul: pfGemmQ8Ref, pfGemmBf16Ref, and pfGemmSwigluQ8Ref 
         for (h_deq) |v| try std.testing.expect(std.math.isFinite(v));
     }
 
-    // 4. Fail-closed validation checks.
+    // 4. Decode GEMV Q4_0/Q8_0/Q5_K (B=1 and strided B=8), BF16 B=8, Shared-Expert SwiGLU FP32, and HC Up-Mix B=8.
+    {
+        const batch: usize = 3;
+        const y_stride: usize = n + 8;
+        const x_row_b: usize = (k / 32) * 40;
+        const x_stride_b: usize = x_row_b + 40;
+        const x_strided = try a.alloc(u8, batch * x_stride_b);
+        defer a.free(x_strided);
+        @memset(x_strided, 0);
+        for (0..batch) |t| {
+            @memcpy(x_strided[t * x_stride_b ..][0..x_row_b], x_q8[t * x_row_b ..][0..x_row_b]);
+        }
+
+        // 4a. Quantized decode GEMV (Q4_0, Q8_0, Q5_K) matches pfGemmQ8Ref exactly and preserves padding.
+        for ([_]qf.QuantFormat{ .gguf_q4_0, .gguf_q8_0, .gguf_q5_k }) |fmt| {
+            const w_src = try a.alloc(f32, n * k);
+            defer a.free(w_src);
+            for (w_src) |*v| v.* = (rng.float(f32) - 0.5) * 0.4;
+            const w_rb = (k / fmt.blockSize()) * fmt.blockBytes();
+            const w_q = try a.alloc(u8, n * w_rb);
+            defer a.free(w_q);
+            for (0..n) |ni| _ = try qf.quantizeRow(fmt, w_src[ni * k ..][0..k], w_q[ni * w_rb ..][0..w_rb]);
+
+            const y_dec = try a.alloc(f32, batch * y_stride);
+            defer a.free(y_dec);
+            @memset(y_dec, -777.0);
+            try decodeGemvQ8Ref(a, x_strided, w_q, y_dec, batch, n, k, y_stride, x_stride_b, fmt);
+
+            const y_pf = try a.alloc(f32, batch * n);
+            defer a.free(y_pf);
+            try pfGemmQ8Ref(a, x_q8, w_q, y_pf, batch, k, n, n, fmt);
+
+            for (0..batch) |t| {
+                for (0..n) |ni| try std.testing.expectEqual(y_pf[t * n + ni], y_dec[t * y_stride + ni]);
+                for (n..y_stride) |ni| try std.testing.expectEqual(@as(f32, -777.0), y_dec[t * y_stride + ni]);
+            }
+        }
+
+        // 4b. BF16 decode GEMV matches pfGemmBf16Ref with strided x and y.
+        {
+            const x_stride_e: usize = k + 16;
+            const x_f_strided = try a.alloc(f32, batch * x_stride_e);
+            defer a.free(x_f_strided);
+            @memset(x_f_strided, 0.0);
+            for (0..batch) |t| @memcpy(x_f_strided[t * x_stride_e ..][0..k], x_f32[t * k ..][0..k]);
+            const w_bf16 = try a.alloc(u16, n * k);
+            defer a.free(w_bf16);
+            for (w_bf16) |*w| w.* = qf.f32ToBf16((rng.float(f32) - 0.5) * 0.4);
+            const y_dec = try a.alloc(f32, batch * y_stride);
+            defer a.free(y_dec);
+            const y_pf = try a.alloc(f32, batch * n);
+            defer a.free(y_pf);
+            try decodeGemvBf16B8Ref(x_f_strided, w_bf16, y_dec, batch, n, k, y_stride, x_stride_e);
+            try pfGemmBf16Ref(x_f32, w_bf16, y_pf, batch, k, n, n);
+            for (0..batch) |t| {
+                for (0..n) |ni| try std.testing.expectEqual(y_pf[t * n + ni], y_dec[t * y_stride + ni]);
+            }
+        }
+
+        // 4c. Shared-expert decode gate*up FP32 matches standalone gate/up SwiGLU.
+        {
+            const w_rb = (k / 32) * 18;
+            const wg = try a.alloc(u8, n * w_rb);
+            defer a.free(wg);
+            const wu = try a.alloc(u8, n * w_rb);
+            defer a.free(wu);
+            const tmp_r = try a.alloc(f32, k);
+            defer a.free(tmp_r);
+            for (0..n) |ni| {
+                for (tmp_r) |*v| v.* = (rng.float(f32) - 0.5) * 0.3;
+                _ = try qf.quantizeRow(.gguf_q4_0, tmp_r, wg[ni * w_rb ..][0..w_rb]);
+                for (tmp_r) |*v| v.* = (rng.float(f32) - 0.5) * 0.3;
+                _ = try qf.quantizeRow(.gguf_q4_0, tmp_r, wu[ni * w_rb ..][0..w_rb]);
+            }
+            const out_f32 = try a.alloc(f32, batch * y_stride);
+            defer a.free(out_f32);
+            try decodeShexpGuQ4_0B8Ref(a, x_strided, wg, wu, out_f32, batch, n, k, y_stride, x_stride_b);
+            const g_ref = try a.alloc(f32, batch * n);
+            defer a.free(g_ref);
+            const u_ref = try a.alloc(f32, batch * n);
+            defer a.free(u_ref);
+            try pfGemmQ8Ref(a, x_q8, wg, g_ref, batch, k, n, n, .gguf_q4_0);
+            try pfGemmQ8Ref(a, x_q8, wu, u_ref, batch, k, n, n, .gguf_q4_0);
+            for (0..batch) |t| {
+                for (0..n) |ni| {
+                    const g: f64 = @floatCast(g_ref[t * n + ni]);
+                    const u: f64 = @floatCast(u_ref[t * n + ni]);
+                    const expected: f32 = @floatCast((g / (1.0 + @exp(-g))) * u);
+                    try std.testing.expectEqual(expected, out_f32[t * y_stride + ni]);
+                }
+            }
+        }
+
+        // 4d. Fused HC up-mix B=8 reference: zero W_up => sigmoid(0)=0.5 => cur = 0.125 * sum_c xn[c].
+        {
+            const hc_b: usize = 2;
+            const n_s: usize = 4;
+            const d_m: usize = 64;
+            const r_d: usize = 64;
+            const lo_stride: usize = 128;
+            const hc_lo = try a.alloc(f32, hc_b * lo_stride);
+            defer a.free(hc_lo);
+            for (hc_lo) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+            const w_up_z = try a.alloc(u8, n_s * d_m * (r_d / 32) * 34);
+            defer a.free(w_up_z);
+            @memset(w_up_z, 0);
+            const xn_buf = try a.alloc(f32, hc_b * n_s * d_m);
+            defer a.free(xn_buf);
+            for (xn_buf) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+            const cur_out = try a.alloc(f32, hc_b * d_m);
+            defer a.free(cur_out);
+            const cur_q8 = try a.alloc(u8, hc_b * (d_m / 32) * 40);
+            defer a.free(cur_q8);
+            try decodeHcUpMixB8Ref(a, hc_lo, w_up_z, xn_buf, cur_out, cur_q8, hc_b, n_s, d_m, r_d, lo_stride);
+            for (0..hc_b) |t| {
+                for (0..d_m) |d| {
+                    var s: f64 = 0.0;
+                    for (0..n_s) |sc| s += @as(f64, xn_buf[(t * n_s + sc) * d_m + d]);
+                    const expected: f32 = @floatCast(0.25 * 0.5 * s);
+                    try std.testing.expectApproxEqAbs(expected, cur_out[t * d_m + d], 1e-5);
+                }
+                const deq = try a.alloc(f32, d_m);
+                defer a.free(deq);
+                try qf.dequantizeRow(.q8_1_f32, cur_q8[t * (d_m / 32) * 40 ..][0 .. (d_m / 32) * 40], deq);
+                for (0..d_m) |d| try std.testing.expectApproxEqAbs(cur_out[t * d_m + d], deq[d], 0.05);
+            }
+        }
+    }
+
+    // 5. Decode LM head local argmax per 128-row chunk vs full-vocab argmax at pinned LMHEAD_K = 2048.
+    {
+        const vocab: usize = 300;
+        const n_chunks: usize = 3;
+        const batch: usize = 2;
+        const lm_k: usize = LMHEAD_K;
+        const x_lm_f = try a.alloc(f32, batch * lm_k);
+        defer a.free(x_lm_f);
+        for (x_lm_f) |*v| v.* = (rng.float(f32) - 0.5) * 1.5;
+        const x_lm_rb = (lm_k / 32) * 40;
+        const x_lm_q8 = try a.alloc(u8, batch * x_lm_rb);
+        defer a.free(x_lm_q8);
+        for (0..batch) |t| {
+            _ = try qf.quantizeRow(.q8_1_f32, x_lm_f[t * lm_k ..][0..lm_k], x_lm_q8[t * x_lm_rb ..][0..x_lm_rb]);
+        }
+        const w_rb = (lm_k / 32) * 18;
+        const w_q = try a.alloc(u8, vocab * w_rb);
+        defer a.free(w_q);
+        const tmp_row = try a.alloc(f32, lm_k);
+        defer a.free(tmp_row);
+        for (0..vocab) |r| {
+            for (tmp_row) |*v| v.* = (rng.float(f32) - 0.5) * 0.4;
+            _ = try qf.quantizeRow(.gguf_q4_0, tmp_row, w_q[r * w_rb ..][0..w_rb]);
+        }
+        const p_val = try a.alloc(f32, batch * n_chunks);
+        defer a.free(p_val);
+        const p_idx = try a.alloc(u32, batch * n_chunks);
+        defer a.free(p_idx);
+        try decodeLmheadR128Ref(a, w_q, x_lm_q8, p_val, p_idx, vocab, lm_k, batch);
+
+        const full_y = try a.alloc(f32, batch * vocab);
+        defer a.free(full_y);
+        try pfGemmQ8Ref(a, x_lm_q8, w_q, full_y, batch, lm_k, vocab, vocab, .gguf_q4_0);
+        for (0..batch) |t| {
+            var best_v: f32 = -std.math.inf(f32);
+            var best_i: u32 = std.math.maxInt(u32);
+            for (0..n_chunks) |ch| {
+                const v = p_val[t * n_chunks + ch];
+                const id = p_idx[t * n_chunks + ch];
+                if (v > best_v or (v == best_v and id < best_i)) {
+                    best_v = v;
+                    best_i = id;
+                }
+            }
+            var ref_v: f32 = -std.math.inf(f32);
+            var ref_i: u32 = std.math.maxInt(u32);
+            for (0..vocab) |r| {
+                const v = full_y[t * vocab + r];
+                if (v > ref_v or (v == ref_v and @as(u32, @intCast(r)) < ref_i)) {
+                    ref_v = v;
+                    ref_i = @intCast(r);
+                }
+            }
+            try std.testing.expectEqual(ref_i, best_i);
+            try std.testing.expectEqual(ref_v, best_v);
+        }
+        // Negative check: non-2048 K rejected fail-closed.
+        try std.testing.expectError(MatmulRefError.InvalidShape, decodeLmheadR128Ref(a, w_q, x_lm_q8, p_val, p_idx, vocab, 256, batch));
+    }
+
+    // 6. Fail-closed validation checks.
     try std.testing.expectError(MatmulRefError.InvalidChunkSize, pfGemmBf16Ref(x_f32, &.{}, &.{}, 0, k, n, n));
     try std.testing.expectError(MatmulRefError.InvalidChunkSize, pfGemmBf16Ref(x_f32, &.{}, &.{}, MAX_PREFILL_CHUNK + 1, k, n, n));
     try std.testing.expectError(MatmulRefError.InvalidShape, pfGemmBf16Ref(x_f32, &.{}, &.{}, 1, k, n, n - 1));
+    try std.testing.expectError(MatmulRefError.InvalidShape, decodeGemvQ8Ref(a, x_q8, &.{}, &.{}, 0, n, k, n, (k / 32) * 40, .gguf_q4_0));
 }
