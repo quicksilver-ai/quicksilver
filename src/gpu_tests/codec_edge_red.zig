@@ -577,13 +577,13 @@ test "gpu: #922 PR 1a D12: nax_int8 MXFP4 e8m0=254 refused at weight admission (
     const p: g.NaxInt8GemmMxfp4Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    enc.setPipeline(pso);
+    try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
     try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(root, "x_q"));
     try enc.setTensorReadOnly(w_p.tensor, fusionBufSlot(root, "w_packed"));
     try enc.setTensorReadOnly(x_s_small.tensor, fusionBufSlot(root, "x_scale"));
     try enc.setTensor(y_out.tensor, fusionBufSlot(root, "y_out"));
     try enc.setValue(g.NaxInt8GemmMxfp4Bf16Params, &p, fusionParamsSlot(root));
-    try enc.dispatchThreadgroups(.{ @intCast((N + 63) / 64), @intCast((M + 31) / 32), 1 }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast((N + 63) / 64), @intCast((M + 31) / 32), 1 }, .{ 128, 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 

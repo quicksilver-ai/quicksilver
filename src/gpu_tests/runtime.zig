@@ -1663,12 +1663,12 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         try enc.attachRecorder(&graph);
 
         const fill_val: f32 = 42.5;
-        enc.setPipeline(pso_fill);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_fill);
         try enc.setTensor(t_whole, 0);
         try enc.setValue(f32, &fill_val, 1);
         try enc.launchThreads(ticket, .{ @intCast(N_WHOLE), 1, 1 }, .{ 256, 1, 1 });
 
-        enc.setPipeline(pso_copy);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_copy);
         try enc.setTensorReadOnly(t_slice, 0);
         try enc.setTensor(out_t, 1);
         try enc.launchThreads(ticket, .{ @intCast(N_SLICE), 1, 1 }, .{ 256, 1, 1 });
@@ -1710,17 +1710,17 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
 
         const v1: f32 = 11.0;
         const v2: f32 = 99.25;
-        enc.setPipeline(pso_fill);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_fill);
         try enc.setTensor(t_whole, 0);
         try enc.setValue(f32, &v1, 1);
         try enc.launchThreads(ticket, .{ @intCast(N_WHOLE), 1, 1 }, .{ 256, 1, 1 });
 
-        enc.setPipeline(pso_fill);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_fill);
         try enc.setTensor(t_slice, 0);
         try enc.setValue(f32, &v2, 1);
         try enc.launchThreads(ticket, .{ @intCast(N_SLICE), 1, 1 }, .{ 256, 1, 1 });
 
-        enc.setPipeline(pso_copy);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_copy);
         try enc.setTensorReadOnly(t_whole, 0);
         try enc.setTensor(out_t, 1);
         try enc.launchThreads(ticket, .{ @intCast(N_WHOLE), 1, 1 }, .{ 256, 1, 1 });
@@ -1787,12 +1787,12 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         try enc.attachRecorder(&graph);
 
         const slice_val: f32 = 73.75;
-        enc.setPipeline(pso_fill);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_fill);
         try enc.setTensor(tb_slice, 0);
         try enc.setValue(f32, &slice_val, 1);
         try enc.launchThreads(ticket, .{ @intCast(N_SLICE), 1, 1 }, .{ 256, 1, 1 });
 
-        enc.setPipeline(pso_copy);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_copy);
         try enc.setTensorReadOnly(tb_whole, 0);
         try enc.setTensor(out_t, 1);
         try enc.launchThreads(ticket, .{ @intCast(N_WHOLE), 1, 1 }, .{ 256, 1, 1 });
@@ -1845,12 +1845,12 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         try enc.attachRecorder(&graph);
 
         const fill_val: f32 = 42.5;
-        enc.setPipeline(pso_fill);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_fill);
         try enc.setTensor(tr_whole, 0);
         try enc.setValue(f32, &fill_val, 1);
         try enc.launchThreads(ticket, .{ @intCast(N_WHOLE), 1, 1 }, .{ 256, 1, 1 });
 
-        enc.setPipeline(pso_copy);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_copy);
         try enc.setTensorReadOnly(tr_slice, 0);
         try enc.setTensor(out_t, 1);
         try enc.launchThreads(ticket, .{ @intCast(N_SLICE), 1, 1 }, .{ 256, 1, 1 });
@@ -2228,7 +2228,7 @@ test "gpu: #1155 encReplayBatch mutant-killing non-zero patch+rel offset readbac
     const ticket = qs.op_contract.mintTestTicket();
     const cap_in = try (try (try in_buf.asTensor(&.{4}, .uint32)).withPatch(0)).advanceBytes(16);
     const out_t = try out_buf.asTensor(&.{4}, .uint32);
-    rec_enc.setPipeline(pso);
+    try rec_enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
     try rec_enc.setTensorReadOnly(cap_in, 0);
     try rec_enc.setTensor(out_t, 1);
     try rec_enc.launchThreads(ticket, .{ 4, 1, 1 }, .{ 4, 1, 1 });
@@ -2759,7 +2759,7 @@ test "gpu: #484 qs_encoder_replay_batch inline-scalar patching and divisible dis
     const cap_x = try x_t.withPatch(0);
     const cap_y = try y_ref_t.withPatch(2);
 
-    rec_enc.setPipeline(pso_wrapped);
+    try rec_enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_wrapped);
     try rec_enc.setTensorReadOnly(cap_x, 0);
     try rec_enc.setTensorReadOnly(cap_alpha_1, 1);
     try rec_enc.setTensor(cap_y, 2);

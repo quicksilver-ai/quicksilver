@@ -2920,11 +2920,11 @@ test "gpu: #1123 qs_rope_math.h bf16 sin/cos exact 0-ULP across all 65,536 patte
         const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl_src, "qs_test_rope_bf16_sincos", mode);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensor(x.tensor, 0);
         try enc.setTensor(out_sin.tensor, 1);
         try enc.setTensor(out_cos.tensor, 2);
-        try enc.dispatchThreads(.{ @intCast(N), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreads(qs.op_contract.mintTestTicket(), .{ @intCast(N), 1, 1 }, .{ 256, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 

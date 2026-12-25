@@ -154,18 +154,18 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_unpack);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_unpack);
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(unpack_root, "w_packed"));
             try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(unpack_root, "mscales"));
             try enc.setTensor(op_wu.tensor, fusionBufSlot(unpack_root, "q_out"));
             try enc.setValue(@import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params, &p_unpack, fusionParamsSlot(unpack_root));
-            try enc.dispatchThreadgroups(.{ unpack_tgs, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ unpack_tgs, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
             var cb2 = try ctx.beginCommandBuffer(true);
             var enc2 = try cb2.beginCompute();
-            enc2.setPipeline(pso_ref_gemm);
+            try enc2.bindPipeline(qs.op_contract.mintTestTicket(), pso_ref_gemm);
             try enc2.setTensorReadOnly(op_xq.tensor, fusionBufSlot(ref_root, "x_q"));
             try enc2.setTensorReadOnly(op_wu.tensor, fusionBufSlot(ref_root, "w_q"));
             try enc2.setTensorReadOnly(op_xs.tensor, fusionBufSlot(ref_root, "x_s"));
@@ -173,7 +173,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
             try enc2.setTensor(op_y_ref.tensor, fusionBufSlot(ref_root, "y_out"));
             try enc2.setValue(g.NaxGemmI8B256fBf16Params, &p_ref, fusionParamsSlot(ref_root));
             const ref_tiles = ((M + 63) / 64) * ((N + 127) / 128);
-            try enc2.dispatchThreadgroups(.{ @intCast(ref_tiles), 1, 1 }, .{ 256, 1, 1 });
+            try enc2.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(ref_tiles), 1, 1 }, .{ 256, 1, 1 });
             enc2.end();
             _ = try cb2.commitAndWait();
         }
@@ -186,7 +186,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
             for ([_]qs.Tensor{ op_y_tgp.tensor, op_y_det.tensor }) |dst_y| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(pso_hint4l);
+                try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_hint4l);
                 try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(hint4l_root, "x_q"));
                 try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(hint4l_root, "w_packed"));
                 try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(hint4l_root, "mscales"));
@@ -194,7 +194,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
                 try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(hint4l_root, "w_s"));
                 try enc.setTensor(dst_y, fusionBufSlot(hint4l_root, "y_out"));
                 try enc.setValue(g.NaxInt8GemmHint4lG16Bf16Params, &p_tgp, fusionParamsSlot(hint4l_root));
-                try enc.dispatchThreadgroups(.{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
+                try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -237,7 +237,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
             @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_hint4l);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_hint4l);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(hint4l_root, "x_q"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(hint4l_root, "w_packed"));
             try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(hint4l_root, "mscales"));
@@ -245,7 +245,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
             try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(hint4l_root, "w_s"));
             try enc.setTensor(op_y.tensor, fusionBufSlot(hint4l_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmHint4lG16Bf16Params, &empty_p, fusionParamsSlot(hint4l_root));
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
             const got_y = try op_y.logical(u16);
@@ -367,14 +367,14 @@ test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpac
             const ref_tiles = ((M + 63) / 64) * ((N + 127) / 128);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_ref_gemm);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_ref_gemm);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(ref_root, "x_q"));
             try enc.setTensorReadOnly(op_wq.tensor, fusionBufSlot(ref_root, "w_q"));
             try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(ref_root, "x_s"));
             try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(ref_root, "w_s"));
             try enc.setTensor(op_y_ref.tensor, fusionBufSlot(ref_root, "y_out"));
             try enc.setValue(g.NaxGemmI8B256fBf16Params, &p_ref, fusionParamsSlot(ref_root));
-            try enc.dispatchThreadgroups(.{ @intCast(ref_tiles), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(ref_tiles), 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -387,13 +387,13 @@ test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpac
             for ([_]qs.Tensor{ op_y_tgp.tensor, op_y_det.tensor }) |dst_y| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(pso_hint8);
+                try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_hint8);
                 try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(hint8_root, "x_q"));
                 try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(hint8_root, "w_packed"));
                 try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(hint8_root, "x_s"));
                 try enc.setTensor(dst_y, fusionBufSlot(hint8_root, "y_out"));
                 try enc.setValue(g.NaxInt8GemmHint8PackedBf16Params, &p_tgp, fusionParamsSlot(hint8_root));
-                try enc.dispatchThreadgroups(.{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
+                try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -433,13 +433,13 @@ test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpac
             @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_hint8);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_hint8);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(hint8_root, "x_q"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(hint8_root, "w_packed"));
             try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(hint8_root, "x_s"));
             try enc.setTensor(op_y.tensor, fusionBufSlot(hint8_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmHint8PackedBf16Params, &empty_p, fusionParamsSlot(hint8_root));
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
             const got_y = try op_y.logical(u16);
@@ -556,13 +556,13 @@ test "gpu: nax_int8 native INT8 GGUF Q8_0 (FG=32) loader vs f64 reference" {
         for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst_y| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_q80);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_q80);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(q80_root, "x_q"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(q80_root, "w_packed"));
             try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(q80_root, "x_scale"));
             try enc.setTensor(dst_y, fusionBufSlot(q80_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmQ80Bf16Params, &p_q80, fusionParamsSlot(q80_root));
-            try enc.dispatchThreadgroups(.{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -620,13 +620,13 @@ test "gpu: nax_int8 native INT8 GGUF Q8_0 (FG=32) loader vs f64 reference" {
             @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_q80);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_q80);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(q80_root, "x_q"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(q80_root, "w_packed"));
             try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(q80_root, "x_scale"));
             try enc.setTensor(op_y.tensor, fusionBufSlot(q80_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmQ80Bf16Params, &empty_p, fusionParamsSlot(q80_root));
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
             const got_y = try op_y.logical(u16);
@@ -744,12 +744,12 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
             const p_unpack: @import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params = .{ .total_chunks16 = total_chunks16 };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_unpack);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_unpack);
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(unpack_root, "w_packed"));
             try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(unpack_root, "mscales"));
             try enc.setTensor(op_wu.tensor, fusionBufSlot(unpack_root, "q_out"));
             try enc.setValue(@import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params, &p_unpack, fusionParamsSlot(unpack_root));
-            try enc.dispatchThreadgroups(.{ unpack_tgs, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ unpack_tgs, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -762,7 +762,7 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
             for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst_y| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(pso_res);
+                try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_res);
                 try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(res_root, "x_q"));
                 try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(res_root, "w_packed"));
                 try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(res_root, "mscales"));
@@ -771,7 +771,7 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
                 try enc.setTensorReadOnly(op_res.tensor, fusionBufSlot(res_root, "residual"));
                 try enc.setTensor(dst_y, fusionBufSlot(res_root, "y_out"));
                 try enc.setValue(g.NaxInt8GemmHint4lG16ResidualBf16Params, &p_res, fusionParamsSlot(res_root));
-                try enc.dispatchThreadgroups(.{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
+                try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -834,7 +834,7 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
             @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_res);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_res);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(res_root, "x_q"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(res_root, "w_packed"));
             try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(res_root, "mscales"));
@@ -843,7 +843,7 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
             try enc.setTensorReadOnly(op_res.tensor, fusionBufSlot(res_root, "residual"));
             try enc.setTensor(op_y.tensor, fusionBufSlot(res_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmHint4lG16ResidualBf16Params, &empty_p, fusionParamsSlot(res_root));
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
             const got_y = try op_y.logical(u16);
@@ -943,7 +943,7 @@ test "gpu: nax_int8 swappable bias-add epilogue on direct B256f vs f64 reference
         for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst_y| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_bias);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_bias);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(bias_root, "x_q"));
             try enc.setTensorReadOnly(op_wq.tensor, fusionBufSlot(bias_root, "w_q"));
             try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(bias_root, "x_s"));
@@ -951,7 +951,7 @@ test "gpu: nax_int8 swappable bias-add epilogue on direct B256f vs f64 reference
             try enc.setTensorReadOnly(op_bias.tensor, fusionBufSlot(bias_root, "bias"));
             try enc.setTensor(dst_y, fusionBufSlot(bias_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmB256fBiasBf16Params, &p_bias, fusionParamsSlot(bias_root));
-            try enc.dispatchThreadgroups(.{ @intCast(tiles), 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(tiles), 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1010,7 +1010,7 @@ test "gpu: nax_int8 swappable bias-add epilogue on direct B256f vs f64 reference
             @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_bias);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_bias);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(bias_root, "x_q"));
             try enc.setTensorReadOnly(op_wq.tensor, fusionBufSlot(bias_root, "w_q"));
             try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(bias_root, "x_s"));
@@ -1018,7 +1018,7 @@ test "gpu: nax_int8 swappable bias-add epilogue on direct B256f vs f64 reference
             try enc.setTensorReadOnly(op_bias.tensor, fusionBufSlot(bias_root, "bias"));
             try enc.setTensor(op_y.tensor, fusionBufSlot(bias_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmB256fBiasBf16Params, &empty_p, fusionParamsSlot(bias_root));
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
             const got_y = try op_y.logical(u16);
@@ -1173,7 +1173,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
         for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst_y| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(root, "x_q"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(root, "w_packed"));
             try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(root, "mscales"));
@@ -1181,7 +1181,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
             try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(root, "w_s"));
             try enc.setTensor(dst_y, fusionBufSlot(root, "y_out"));
             try enc.setValue(g.NaxInt8GemmHint4mG32Bf16Params, &p, fusionParamsSlot(root));
-            try enc.dispatchThreadgroups(.{ @intCast(tiles), 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(tiles), 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1243,7 +1243,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
             @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(root, "x_q"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(root, "w_packed"));
             try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(root, "mscales"));
@@ -1251,7 +1251,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
             try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(root, "w_s"));
             try enc.setTensor(op_y.tensor, fusionBufSlot(root, "y_out"));
             try enc.setValue(g.NaxInt8GemmHint4mG32Bf16Params, &empty_p, fusionParamsSlot(root));
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
             const got_y = try op_y.logical(u16);
@@ -1348,13 +1348,13 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
         for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst_y| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(root, "x_q"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(root, "w_packed"));
             try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(root, "x_scale"));
             try enc.setTensor(dst_y, fusionBufSlot(root, "y_out"));
             try enc.setValue(g.NaxInt8GemmMxfp4Bf16Params, &p, fusionParamsSlot(root));
-            try enc.dispatchThreadgroups(.{ @intCast(tiles), 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(tiles), 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1451,13 +1451,13 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(root, "x_q"));
         try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(root, "w_packed"));
         try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(root, "x_scale"));
         try enc.setTensor(op_y.tensor, fusionBufSlot(root, "y_out"));
         try enc.setValue(g.NaxInt8GemmMxfp4Bf16Params, &p, fusionParamsSlot(root));
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1506,13 +1506,13 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
             @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(root, "x_q"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(root, "w_packed"));
             try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(root, "x_scale"));
             try enc.setTensor(op_y.tensor, fusionBufSlot(root, "y_out"));
             try enc.setValue(g.NaxInt8GemmMxfp4Bf16Params, &empty_p, fusionParamsSlot(root));
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
             const got_y = try op_y.logical(u16);
@@ -1653,7 +1653,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             for ([_]qs.Tensor{ op_y_grp.tensor, op_y_det.tensor }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(pso_grp);
+                try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_grp);
                 try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_grp, "expert_offsets"));
                 try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_grp, "token_indices"));
                 try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_grp, "x_q"));
@@ -1662,7 +1662,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
                 try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r_grp, "w_s"));
                 try enc.setTensor(dst, fusionBufSlot(r_grp, "y_out"));
                 try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_grp));
-                try enc.dispatchThreadgroups(grid, tg);
+                try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), grid, tg);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -1670,7 +1670,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(pso_scat);
+                try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_scat);
                 try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_scat, "expert_offsets"));
                 try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_scat, "token_indices"));
                 try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_scat, "x_q"));
@@ -1681,7 +1681,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
                 try enc.setTensorReadOnly(op_route_w.tensor, fusionBufSlot(r_scat, "route_weights"));
                 try enc.setTensor(op_y_scat.tensor, fusionBufSlot(r_scat, "y_out"));
                 try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_scat));
-                try enc.dispatchThreadgroups(grid, tg);
+                try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), grid, tg);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -1778,7 +1778,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(pso_grp);
+                try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_grp);
                 try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_grp, "expert_offsets"));
                 try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_grp, "token_indices"));
                 try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_grp, "x_q"));
@@ -1788,7 +1788,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
                 try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r_grp, "w_s"));
                 try enc.setTensor(op_y_grp.tensor, fusionBufSlot(r_grp, "y_out"));
                 try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_grp));
-                try enc.dispatchThreadgroups(grid, tg);
+                try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), grid, tg);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -1796,7 +1796,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(pso_scat);
+                try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_scat);
                 try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_scat, "expert_offsets"));
                 try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_scat, "token_indices"));
                 try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_scat, "x_q"));
@@ -1808,7 +1808,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
                 try enc.setTensorReadOnly(op_route_w.tensor, fusionBufSlot(r_scat, "route_weights"));
                 try enc.setTensor(op_y_scat.tensor, fusionBufSlot(r_scat, "y_out"));
                 try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_scat));
-                try enc.dispatchThreadgroups(grid, tg);
+                try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), grid, tg);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -1893,7 +1893,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_grp);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_grp);
             try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_grp, "expert_offsets"));
             try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_grp, "token_indices"));
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_grp, "x_q"));
@@ -1903,7 +1903,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r_grp, "w_s"));
             try enc.setTensor(op_y_grp.tensor, fusionBufSlot(r_grp, "y_out"));
             try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_grp));
-            try enc.dispatchThreadgroups(grid, tg);
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), grid, tg);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1966,7 +1966,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_grp);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_grp);
             try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_grp, "expert_offsets"));
             try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_grp, "token_indices"));
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_grp, "x_q"));
@@ -1974,7 +1974,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(r_grp, "x_s"));
             try enc.setTensor(op_y_grp.tensor, fusionBufSlot(r_grp, "y_out"));
             try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_grp));
-            try enc.dispatchThreadgroups(grid, tg);
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), grid, tg);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -2071,7 +2071,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_grp);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_grp);
             try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_grp, "expert_offsets"));
             try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_grp, "token_indices"));
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_grp, "x_q"));
@@ -2079,7 +2079,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(r_grp, "x_scale"));
             try enc.setTensor(op_y_grp.tensor, fusionBufSlot(r_grp, "y_out"));
             try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_grp));
-            try enc.dispatchThreadgroups(grid, tg);
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), grid, tg);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2087,7 +2087,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_scat);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_scat);
             try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_scat, "expert_offsets"));
             try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_scat, "token_indices"));
             try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_scat, "x_q"));
@@ -2097,7 +2097,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             try enc.setTensorReadOnly(op_route_w.tensor, fusionBufSlot(r_scat, "route_weights"));
             try enc.setTensor(op_y_scat.tensor, fusionBufSlot(r_scat, "y_out"));
             try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_scat));
-            try enc.dispatchThreadgroups(grid, tg);
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), grid, tg);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2231,13 +2231,13 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(pso);
+                try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
                 try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(r, "x_rot"));
                 try enc.setTensorReadOnly(op_w.tensor, fusionBufSlot(r, "w_q"));
                 try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r, "w_s"));
                 try enc.setTensor(dst, fusionBufSlot(r, "y_out"));
                 try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(r));
-                try enc.dispatchThreadgroups(.{ tn, tm, 1 }, .{ 128, 1, 1 });
+                try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ tn, tm, 1 }, .{ 128, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -2314,12 +2314,12 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             const r = g.graph_nax_int8_gemv_hint8_packed_m1_bf16.single;
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(r, "x_rot"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r, "w_packed"));
             try enc.setTensor(op_y.tensor, fusionBufSlot(r, "y_out"));
             try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(r));
-            try enc.dispatchThreadgroups(.{ tn, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ tn, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -2398,21 +2398,21 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(pso_p);
+                try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_p);
                 try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(rp, "x_rot"));
                 try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(rp, "w_packed"));
                 try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(rp, "mscales"));
                 try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(rp, "w_s"));
                 try enc.setTensor(op_y_plain.tensor, fusionBufSlot(rp, "y_out"));
                 try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(rp));
-                try enc.dispatchThreadgroups(.{ tn, 1, 1 }, .{ 128, 1, 1 });
+                try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ tn, 1, 1 }, .{ 128, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(pso_r);
+                try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_r);
                 try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(rr, "x_rot"));
                 try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(rr, "w_packed"));
                 try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(rr, "mscales"));
@@ -2420,7 +2420,7 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
                 try enc.setTensorReadOnly(op_res.tensor, fusionBufSlot(rr, "residual"));
                 try enc.setTensor(op_y_res.tensor, fusionBufSlot(rr, "y_out"));
                 try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(rr));
-                try enc.dispatchThreadgroups(.{ tn, 1, 1 }, .{ 128, 1, 1 });
+                try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ tn, 1, 1 }, .{ 128, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -2490,14 +2490,14 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(r, "x_rot"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r, "w_packed"));
             try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(r, "mscales"));
             try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r, "w_s"));
             try enc.setTensor(op_y.tensor, fusionBufSlot(r, "y_out"));
             try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(r));
-            try enc.dispatchThreadgroups(.{ tn, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ tn, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -2576,12 +2576,12 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(pso);
+                try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
                 try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(r, "x_rot"));
                 try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r, "w_packed"));
                 try enc.setTensor(dst, fusionBufSlot(r, "y_out"));
                 try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(r));
-                try enc.dispatchThreadgroups(.{ tn, 1, 1 }, .{ 128, 1, 1 });
+                try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ tn, 1, 1 }, .{ 128, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -2626,12 +2626,12 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(r, "x_rot"));
             try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r, "w_packed"));
             try enc.setTensor(op_y.tensor, fusionBufSlot(r, "y_out"));
             try enc.setValue(g.NaxInt8GemvParams, &empty_p, fusionParamsSlot(r));
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
             const got_y = try op_y.logical(u16);

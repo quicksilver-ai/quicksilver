@@ -10369,10 +10369,10 @@ test "custom_kernel: CbC reflection encoder invariants (written_slots OR, null r
             .math_mode = .fast,
             .kernel_id = ck_kid,
         };
-        rec.setPipeline(pso_no_refl);
+        try rec.bindPipeline(qs.op_contract.mintTestTicket(), pso_no_refl);
         try rec.setTensorReadOnly(t_a, 0);
         try rec.setTensor(t_out, 1);
-        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.dispatchThreads(.{ 4, 1, 1 }, .{ 4, 1, 1 }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.launchThreads(qs.op_contract.mintTestTicket(), .{ 4, 1, 1 }, .{ 4, 1, 1 }));
         try std.testing.expectEqual(@as(usize, 0), graph.cmds.items.len);
     }
 
@@ -10392,7 +10392,7 @@ test "custom_kernel: CbC reflection encoder invariants (written_slots OR, null r
             .math_mode = .fast,
             .kernel_id = ck_kid,
         };
-        rec.setPipeline(pso_w0);
+        try rec.bindPipeline(qs.op_contract.mintTestTicket(), pso_w0);
         try std.testing.expectError(qs.Error.UnsupportedOperation, rec.setBytes(&inline_val, @sizeOf(u32), 0));
         try std.testing.expectError(qs.Error.UnsupportedOperation, rec.setTensorReadOnly(t_inline, 0));
         // Slot 1 is NOT in `written_slots`, so inline bind at slot 1 succeeds.
@@ -10417,12 +10417,12 @@ test "custom_kernel: CbC reflection encoder invariants (written_slots OR, null r
             .math_mode = .fast,
             .kernel_id = ck_kid,
         };
-        rec.setPipeline(pso_refl);
+        try rec.bindPipeline(qs.op_contract.mintTestTicket(), pso_refl);
         try rec.setTensorReadOnly(t_a, 0); // reflected writable -> upgraded to true
         try rec.setTensor(t_b, 1); // caller writable, reflected ro -> stays true
         try rec.setTensorReadOnly(t_b, 2); // both ro -> false
         try rec.setTensor(t_out, 3); // both writable -> true
-        try rec.dispatchThreads(.{ 4, 1, 1 }, .{ 4, 1, 1 });
+        try rec.launchThreads(qs.op_contract.mintTestTicket(), .{ 4, 1, 1 }, .{ 4, 1, 1 });
         try std.testing.expectEqual(@as(usize, 4), graph.bindings.items.len);
         try std.testing.expect(graph.bindings.items[0].is_write);
         try std.testing.expect(graph.bindings.items[1].is_write);
@@ -10449,9 +10449,9 @@ test "custom_kernel: CbC reflection encoder invariants (written_slots OR, null r
             .math_mode = .fast,
             .kernel_id = ck_kid,
         };
-        rec.setPipeline(pso_w0);
-        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.dispatchThreads(.{ 4, 1, 1 }, .{ 4, 1, 1 }));
-        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 4, 1, 1 }));
+        try rec.bindPipeline(qs.op_contract.mintTestTicket(), pso_w0);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.launchThreads(qs.op_contract.mintTestTicket(), .{ 4, 1, 1 }, .{ 4, 1, 1 }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 4, 1, 1 }));
     }
 }
 
@@ -11953,22 +11953,22 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         const out2 = try qs.Tensor.initContiguous(cap_raw, 512, null, &.{64}, .float32);
         const out3 = try qs.Tensor.initContiguous(cap_raw, 768, null, &.{64}, .float32);
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensor(t_whole, 0);
         try enc.setTensor(out0, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(t_slice, 0);
         try enc.setTensor(out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(t_disjoint, 0);
         try enc.setTensor(out2, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(t_weight, 0);
         try enc.setTensor(out3, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -11995,17 +11995,17 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
         const out2 = try qs.Tensor.initContiguous(cap_raw, 512, null, &.{64}, .float32);
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensor(t_slice, 0);
         try enc.setTensor(out0, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(t_whole, 0);
         try enc.setTensor(out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensor(t_slice, 0);
         try enc.setTensor(out2, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -12031,17 +12031,17 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
         const out2 = try qs.Tensor.initContiguous(cap_raw, 512, null, &.{64}, .float32);
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensor(t_whole, 0);
         try enc.setTensor(out0, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensor(t_slice, 0);
         try enc.setTensor(out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensor(t_whole, 0);
         try enc.setTensor(out2, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -12084,12 +12084,12 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensor(p0_cap, 0);
         try enc.setTensor(out0, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(p1_cap, 0);
         try enc.setTensor(out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -12144,12 +12144,12 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
-        enc.setPipeline(metal_pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), metal_pso);
         try enc.setTensor(p0_cap, 0);
         try enc.setTensor(out0, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(metal_pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), metal_pso);
         try enc.setTensorReadOnly(p1_cap, 0);
         try enc.setTensor(out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -12200,12 +12200,12 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
-        enc.setPipeline(metal_pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), metal_pso);
         try enc.setTensor(p0_cap, 0);
         try enc.setTensor(out0, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(metal_pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), metal_pso);
         try enc.setTensorReadOnly(t_slice, 0);
         try enc.setTensor(out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -12271,12 +12271,12 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
-        enc.setPipeline(metal_pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), metal_pso);
         try enc.setTensor(t_whole, 0);
         try enc.setTensor(out0, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(metal_pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), metal_pso);
         try enc.setTensorReadOnly(t_slice, 0);
         try enc.setTensor(out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -12306,12 +12306,12 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
-        enc.setPipeline(metal_pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), metal_pso);
         try enc.setTensorReadOnly(t_whole, 0);
         try enc.setTensor(out0, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(metal_pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), metal_pso);
         try enc.setTensorReadOnly(t_slice, 0);
         try enc.setTensor(out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -12571,7 +12571,7 @@ test "replay: binding-metadata C-R4 post-schedule output patch slot live alias r
         const p0_cap = try (try qs.Tensor.initContiguous(h_other, 0, &host_other, &.{64}, .float32)).withPatch(0);
         const cap_out = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
 
-        enc.setPipeline(pso_cuda);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_cuda);
         try enc.setTensorReadOnly(p0_cap, 0);
         try enc.setTensor(cap_out, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -12615,7 +12615,7 @@ test "replay: binding-metadata C-R4 post-schedule output patch slot live alias r
         const t_ext = try qs.Tensor.initContiguous(h_ext, 0, &host_mem, &.{64}, .float32);
         const cap_out = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
 
-        enc.setPipeline(pso_metal);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_metal);
         try enc.setTensorReadOnly(t_ext, 0);
         try enc.setTensor(cap_out, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -12693,12 +12693,12 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
         const t_read_b_h2 = try qs.Tensor.initContiguous(h2, 0, &host_b, &.{64}, .float32);
         const cap_out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
-        enc.setPipeline(pso_metal);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_metal);
         try enc.setTensor(p0_cap, 0);
         try enc.setTensor(cap_out0, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(pso_metal);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_metal);
         try enc.setTensorReadOnly(t_read_b_h2, 0);
         try enc.setTensor(cap_out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -12732,12 +12732,12 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
         const t_write_a_h3 = try qs.Tensor.initContiguous(h3, 0, &host_a, &.{64}, .float32);
         const cap_out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
-        enc.setPipeline(pso_metal);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_metal);
         try enc.setTensor(p0_cap, 0);
         try enc.setTensor(cap_out0, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        enc.setPipeline(pso_metal);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_metal);
         try enc.setTensor(t_write_a_h3, 0);
         try enc.setTensor(cap_out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -12848,7 +12848,7 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
         const h_short: *anyopaque = @ptrFromInt(0x8580_0000);
         const t_short = try qs.Tensor.initContiguous(h_short, 0, big_arena[128..].ptr, &.{16}, .float32);
         const cap_out = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{16}, .float32);
-        enc.setPipeline(pso_metal);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_metal);
         try enc.setTensorReadOnly(t_enclosing, 0);
         try enc.setTensorReadOnly(t_short, 1);
         try enc.setTensor(cap_out, 2);
@@ -12858,7 +12858,7 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
             const off = 2048 + wi * 128;
             const wh: *anyopaque = @ptrFromInt(0x8600_0000 + wi * 0x100);
             const wt = try qs.Tensor.initContiguous(wh, 0, big_arena[off..].ptr, &.{16}, .float32);
-            enc.setPipeline(pso_metal);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_metal);
             try enc.setTensorReadOnly(wt, 0);
             try enc.setTensor(cap_out, 1);
             try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -13040,7 +13040,7 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
         var neg_t = try (try qs.Tensor.initContiguous(buf_raw, 0, &backing, &.{4}, .float32)).withPatch(0);
         neg_t.strides[0] = -1;
         neg_t = try neg_t.advanceBytes(16); // patch_rel_offset == 16; rel_span = (back=12, fwd=4, len=16)
-        rec_in.setPipeline(pso_plain);
+        try rec_in.bindPipeline(qs.op_contract.mintTestTicket(), pso_plain);
         try rec_in.setTensorReadOnly(neg_t, 0);
         try rec_in.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 

@@ -569,12 +569,12 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
             const geo = kg_fmt.launchGeometryFp8E5M2(@intCast(tc.n));
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc.setBufferHeld(raw_op.gpu_buf.?.raw, raw_op.gpu_buf.?.ownerHold().?, raw_op.layout.byte_offset, 0);
             try enc.setBufferHeld(sc_op.gpu_buf.?.raw, sc_op.gpu_buf.?.ownerHold().?, sc_op.layout.byte_offset, 1);
             try enc.setBufferHeld(out_op.gpu_buf.?.raw, out_op.gpu_buf.?.ownerHold().?, out_op.layout.byte_offset, 2);
             try enc.setValue(kg_fmt.Fp8E5M2DecodeParams, &p, 3);
-            try enc.dispatchThreads(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
+            try enc.launchThreads(qs.op_contract.mintTestTicket(), .{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -609,12 +609,12 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
             const geo = kg_fmt.launchGeometryFp8E5M2(256);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
             try enc.setBufferHeld(raw_op.gpu_buf.?.raw, raw_op.gpu_buf.?.ownerHold().?, raw_op.layout.byte_offset, 0);
             try enc.setBufferHeld(sc_op.gpu_buf.?.raw, sc_op.gpu_buf.?.ownerHold().?, sc_op.layout.byte_offset, 1);
             try enc.setBufferHeld(out_op.gpu_buf.?.raw, out_op.gpu_buf.?.ownerHold().?, out_op.layout.byte_offset, 2);
             try enc.setValue(kg_fmt.Fp8E5M2DecodeParams, &p, 3);
-            try enc.dispatchThreads(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
+            try enc.launchThreads(qs.op_contract.mintTestTicket(), .{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -668,13 +668,13 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setBufferHeld(in_op.gpu_buf.?.raw, in_op.gpu_buf.?.ownerHold().?, in_op.layout.byte_offset, 0);
         try enc.setBufferHeld(out_op.gpu_buf.?.raw, out_op.gpu_buf.?.ownerHold().?, out_op.layout.byte_offset, 1);
         try enc.setValue(kg_fmt.GgufDecodeParams, &p, 2);
         switch (gc.geo.kind) {
-            .threads => try enc.dispatchThreads(.{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
-            .threadgroups => try enc.dispatchThreadgroups(.{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
+            .threads => try enc.launchThreads(qs.op_contract.mintTestTicket(), .{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
+            .threadgroups => try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
         }
         enc.end();
         _ = try cb.commitAndWait();
@@ -722,11 +722,11 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setBufferHeld(in_op.gpu_buf.?.raw, in_op.gpu_buf.?.ownerHold().?, in_op.layout.byte_offset, 0);
         try enc.setBufferHeld(out_op.gpu_buf.?.raw, out_op.gpu_buf.?.ownerHold().?, out_op.layout.byte_offset, 1);
         try enc.setValue(kg_fmt.GgufDecodeParams, &p, 2);
-        try enc.dispatchThreadgroups(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -851,11 +851,11 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setBufferHeld(in_op.gpu_buf.?.raw, in_op.gpu_buf.?.ownerHold().?, in_op.layout.byte_offset, 0);
         try enc.setBufferHeld(out_op.gpu_buf.?.raw, out_op.gpu_buf.?.ownerHold().?, out_op.layout.byte_offset, 1);
         try enc.setValue(kg_fmt.Q8_1F32QuantParams, &p, 2);
-        try enc.dispatchThreadgroups(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1023,7 +1023,7 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
             const params: ref.MoeGroupParams = .{ .C = tc.c, .K = tc.k, .E = tc.e, ._pad = 0 };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_group);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_group);
             try enc.setTensorReadOnly(op_ids.tensor, 0);
             try enc.setTensorReadOnly(op_w.tensor, 1);
             try enc.setTensor(op_einfo.tensor, 2);
@@ -1034,7 +1034,7 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
             try enc.setTensor(op_t16.tensor, 7);
             try enc.setTensor(op_t32.tensor, 8);
             try enc.setValue(ref.MoeGroupParams, &params, 9);
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1088,14 +1088,14 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
             const params: ref.MoeDedupParams = .{ .B = 4, .K = 4, .out_cap = 64, ._pad = 0 };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_dedup);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_dedup);
             try enc.setTensorReadOnly(op_in.tensor, 0);
             try enc.setTensor(op_uids.tensor, 1);
             try enc.setTensor(op_umask.tensor, 2);
             try enc.setTensor(op_uslots.tensor, 3);
             try enc.setTensor(op_ucnt.tensor, 4);
             try enc.setValue(ref.MoeDedupParams, &params, 5);
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1139,14 +1139,14 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
             const params8: ref.MoeDedupParams = .{ .B = 8, .K = 8, .out_cap = 64, ._pad = 0 };
             var cb8 = try ctx.beginCommandBuffer(true);
             var enc8 = try cb8.beginCompute();
-            enc8.setPipeline(pso_dedup);
+            try enc8.bindPipeline(qs.op_contract.mintTestTicket(), pso_dedup);
             try enc8.setTensorReadOnly(op_in8.tensor, 0);
             try enc8.setTensor(op_uids8.tensor, 1);
             try enc8.setTensor(op_umask8.tensor, 2);
             try enc8.setTensor(op_uslots8.tensor, 3);
             try enc8.setTensor(op_ucnt8.tensor, 4);
             try enc8.setValue(ref.MoeDedupParams, &params8, 5);
-            try enc8.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+            try enc8.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
             enc8.end();
             _ = try cb8.commitAndWait();
 
@@ -1183,13 +1183,13 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
             const params: ref.HeadPickTopHParams = .{ .B = 1, .n_chunks = 10, .H = 10, ._pad = 0 };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_toph);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_toph);
             try enc.setTensorReadOnly(op_pv.tensor, 0);
             try enc.setTensorReadOnly(op_pi.tensor, 1);
             try enc.setTensor(op_hc.tensor, 2);
             try enc.setTensor(op_hr.tensor, 3);
             try enc.setValue(ref.HeadPickTopHParams, &params, 4);
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 64, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1232,13 +1232,13 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
             const params_b: ref.HeadPickTopHParams = .{ .B = 2, .n_chunks = 1940, .H = 32, ._pad = 0 };
             var cb2 = try ctx.beginCommandBuffer(true);
             var enc2 = try cb2.beginCompute();
-            enc2.setPipeline(pso_toph);
+            try enc2.bindPipeline(qs.op_contract.mintTestTicket(), pso_toph);
             try enc2.setTensorReadOnly(op_pvb.tensor, 0);
             try enc2.setTensorReadOnly(op_pib.tensor, 1);
             try enc2.setTensor(op_hcb.tensor, 2);
             try enc2.setTensor(op_hrb.tensor, 3);
             try enc2.setValue(ref.HeadPickTopHParams, &params_b, 4);
-            try enc2.dispatchThreadgroups(.{ 2, 1, 1 }, .{ 64, 1, 1 });
+            try enc2.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 2, 1, 1 }, .{ 64, 1, 1 });
             enc2.end();
             _ = try cb2.commitAndWait();
 
@@ -1288,12 +1288,12 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
             const params: ref.HeadPickTop4x64Params = .{ .B = 1, .n_chunks = nc };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pso_top4);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_top4);
             try enc.setTensorReadOnly(op_pv.tensor, 0);
             try enc.setTensorReadOnly(op_pi.tensor, 1);
             try enc.setTensor(op_out.tensor, 2);
             try enc.setValue(ref.HeadPickTop4x64Params, &params, 3);
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, 1, 1 }, .{ 64, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1373,13 +1373,13 @@ test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref
             const params: kg_llm.ArgmaxPartialsParams = .{ .B = b, .N = n };
             var cb = try c.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(p_pso);
+            try enc.bindPipeline(qs.op_contract.mintTestTicket(), p_pso);
             try enc.setBufferHeld(val_op.gpu_buf.?.raw, val_op.gpu_buf.?.ownerHold().?, val_op.layout.byte_offset, 0);
             try enc.setBufferHeld(id_op.gpu_buf.?.raw, id_op.gpu_buf.?.ownerHold().?, id_op.layout.byte_offset, 1);
             try enc.setBufferHeld(out_id_op.gpu_buf.?.raw, out_id_op.gpu_buf.?.ownerHold().?, out_id_op.layout.byte_offset, 2);
             try enc.setBufferHeld(out_val_op.gpu_buf.?.raw, out_val_op.gpu_buf.?.ownerHold().?, out_val_op.layout.byte_offset, 3);
             try enc.setValue(kg_llm.ArgmaxPartialsParams, &params, 4);
-            try enc.dispatchThreadgroups(.{ b, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ b, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 

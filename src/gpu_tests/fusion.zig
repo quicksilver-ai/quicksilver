@@ -785,11 +785,11 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
         const p: g.Drf04SwigluParams = .{ .total_elems = @intCast(total), .inter = @intCast(inter) };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(gu_op.tensor, fusionBufSlot(g.graph_drf04_swiglu.single, "gu"));
         try enc.setTensor(act_op.tensor, fusionBufSlot(g.graph_drf04_swiglu.single, "act"));
         try enc.setValue(g.Drf04SwigluParams, &p, fusionParamsSlot(g.graph_drf04_swiglu.single));
-        try enc.dispatchThreadgroups(.{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -833,12 +833,12 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
         };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(attn_op.tensor, fusionBufSlot(g.graph_epi01_attn_gate_mul_rot.single, "attn_out"));
         try enc.setTensorReadOnly(qp_op.tensor, fusionBufSlot(g.graph_epi01_attn_gate_mul_rot.single, "q_proj"));
         try enc.setTensor(out_op.tensor, fusionBufSlot(g.graph_epi01_attn_gate_mul_rot.single, "x_rot"));
         try enc.setValue(g.Epi01AttnGateMulRotParams, &p, fusionParamsSlot(g.graph_epi01_attn_gate_mul_rot.single));
-        try enc.dispatchThreadgroups(.{ @intCast(h_count), @intCast(m_rows), 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(h_count), @intCast(m_rows), 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -905,12 +905,12 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
         const p: g.Att04RowQuantI8Params = .{ .num_rows = @intCast(num_rows), .use_divide = 1, .eps = eps };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensor(sc_op.tensor, fusionBufSlot(g.graph_att04_row_quant_i8.single, "scales"));
         try enc.setTensorReadOnly(x_op.tensor, fusionBufSlot(g.graph_att04_row_quant_i8.single, "x_in"));
         try enc.setTensor(q_op.tensor, fusionBufSlot(g.graph_att04_row_quant_i8.single, "q_out"));
         try enc.setValue(g.Att04RowQuantI8Params, &p, fusionParamsSlot(g.graph_att04_row_quant_i8.single));
-        try enc.dispatchThreadgroups(.{ @intCast((num_rows + 3) / 4), 1, 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast((num_rows + 3) / 4), 1, 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -976,17 +976,17 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
         try enc.setTensorReadOnly(qn_op.tensor, fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "q_norm"));
         try enc.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "pos_arr"));
         try enc.setTensorReadOnly(qk_op.tensor, fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "qk_in"));
         try enc.setTensor(out_pos.tensor, fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "idx_q_out"));
         try enc.setValue(g.Att02IdxQNormRopeParams, &p, fusionParamsSlot(g.graph_att02_idx_q_norm_rope.single));
-        try enc.dispatchThreadgroups(.{ @intCast(n_q), 1, 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(n_q), 1, 1 }, .{ 128, 1, 1 });
 
         try enc.setTensor(out_off.tensor, fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "idx_q_out"));
         try enc.setValue(g.Att02IdxQNormRopeParams, &p_off, fusionParamsSlot(g.graph_att02_idx_q_norm_rope.single));
-        try enc.dispatchThreadgroups(.{ @intCast(n_q), 1, 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ @intCast(n_q), 1, 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1145,7 +1145,7 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso_qkv);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_qkv);
         try enc.setTensorReadOnly(qn_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "q_norm"));
         try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "k_norm"));
         try enc.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "pos_arr"));
@@ -1154,9 +1154,9 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
         try enc.setTensor(ko_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "k_out"));
         try enc.setTensor(vo_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "v_out"));
         try enc.setValue(g.Drf05QkvNormRopeParams, &p5, fusionParamsSlot(g.graph_drf05_qkv_norm_rope.single));
-        try enc.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(batch * nh) }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, @intCast(seq_len), @intCast(batch * nh) }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_kv_s);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_kv_s);
         try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "q_norm"));
         try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "k_norm"));
         try enc.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "pos_arr"));
@@ -1164,18 +1164,18 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
         try enc.setTensor(kvs_k_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "k_out"));
         try enc.setTensor(kvs_v_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "v_out"));
         try enc.setValue(g.Drf06KvNormRopeSplitParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_split.single));
-        try enc.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_kv_u);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_kv_u);
         try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "q_norm"));
         try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "k_norm"));
         try enc.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "pos_arr"));
         try enc.setTensorReadOnly(kv_in_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "packed_in"));
         try enc.setTensor(kvu_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "kv_out"));
         try enc.setValue(g.Drf06KvNormRopeUnifiedParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_unified.single));
-        try enc.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_kv_r);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_kv_r);
         try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
         try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
         try enc.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
@@ -1183,7 +1183,7 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
         try enc.setTensorReadOnly(rmeta_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
         try enc.setTensor(kvr_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
         try enc.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
-        try enc.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1354,7 +1354,7 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
             });
             var cb_g = try ctx.beginCommandBuffer(true);
             var enc_g = try cb_g.beginCompute();
-            enc_g.setPipeline(pso_kv_r);
+            try enc_g.bindPipeline(qs.op_contract.mintTestTicket(), pso_kv_r);
             try enc_g.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
             try enc_g.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
             try enc_g.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
@@ -1362,7 +1362,7 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
             try enc_g.setTensorReadOnly(m_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
             try enc_g.setTensor(g_ring.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
             try enc_g.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
-            try enc_g.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+            try enc_g.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
             enc_g.end();
             _ = try cb_g.commitAndWait();
 
@@ -1529,30 +1529,30 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso_sync);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_sync);
         try enc.setTensorReadOnly(wmeta_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "ring_meta"));
         try enc.setTensorReadOnly(src_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "src_kv"));
         try enc.setTensor(pool_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "dst_kv"));
         try enc.setTensorReadOnly(dep_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "dep"));
         try enc.setTensor(sync_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "sync_out"));
         try enc.setValue(g.Drf07RingCopySyncParams, &pw, fusionParamsSlot(g.graph_drf07_ring_copy_sync.single));
-        try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(m_acc) }, .{ @intCast(d_dim), 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, @intCast(2 * hkv), @intCast(m_acc) }, .{ @intCast(d_dim), 1, 1 });
 
-        enc.setPipeline(pso_exp);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_exp);
         try enc.setTensorReadOnly(emeta_op.tensor, fusionBufSlot(g.graph_drf07_ring_export.single, "ring_meta"));
         try enc.setTensorReadOnly(pool_op.tensor, fusionBufSlot(g.graph_drf07_ring_export.single, "src_kv"));
         try enc.setTensor(exp_op.tensor, fusionBufSlot(g.graph_drf07_ring_export.single, "dst_kv"));
         try enc.setValue(g.Drf07RingExportParams, &pe, fusionParamsSlot(g.graph_drf07_ring_export.single));
-        try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(d_dim), 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(d_dim), 1, 1 });
 
-        enc.setPipeline(pso_imp);
+        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso_imp);
         try enc.setTensorReadOnly(imeta_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "ring_meta"));
         try enc.setTensorReadOnly(imp_src_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "src_kv"));
         try enc.setTensor(pool_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "dst_kv"));
         try enc.setTensorReadOnly(sync_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "dep"));
         try enc.setTensor(dep_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "sync_out"));
         try enc.setValue(g.Drf07PoolImportParams, &pi, fusionParamsSlot(g.graph_drf07_pool_import.single));
-        try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(d_dim), 1, 1 });
+        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(d_dim), 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
