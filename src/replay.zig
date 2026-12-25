@@ -13,7 +13,6 @@ const device = @import("device.zig");
 const encoder = @import("encoder.zig");
 const verify_readonly = @import("verify_readonly.zig");
 const arena_mod = @import("arena.zig");
-const kv_kernels = @import("kv/kernels.zig");
 const Error = types.Error;
 const Pipeline = device.Pipeline;
 const Tensor = types.Tensor;
@@ -503,6 +502,12 @@ pub const ReplayGraph = struct {
         return self.kv_capture;
     }
 
+    /// Records the captured KV shape and reserved patch IDs. Called only by `Step.bindKvForCapture`
+    /// (`src/llm.zig`, `zigcheck` `KV-3`).
+    pub fn setReservedPatchMeta(self: *ReplayGraph, meta: KvCaptureMeta) void {
+        self.kv_capture = meta;
+    }
+
     /// Returns `true` if any recorded `.patch_tensor` binding already uses a patch ID `>= min_patch_id`.
     pub fn hasPatchIdAtOrAbove(self: *const ReplayGraph, min_patch_id: u16) bool {
         for (self.bindings.items) |b| {
@@ -529,7 +534,7 @@ pub const ReplayGraph = struct {
             const end: usize = start + cmd.binding_count;
             if (end > self.bindings.items.len) return Error.InvalidShape;
             for (self.bindings.items[start..end]) |b| {
-                if (kv_kernels.kvTableRoleForBinding(cmd.pso.kernel_id, b.slot)) |role| {
+                if (op_contract.ledgerTableRole(cmd.pso.kernel_id, b.slot)) |role| {
                     const expected_id: u16 = switch (role) {
                         .block_tables => meta.block_tables_patch_id,
                         .slot_mapping => meta.slot_mapping_patch_id,
@@ -546,12 +551,12 @@ pub const ReplayGraph = struct {
     }
 
     /// Returns `true` when this graph contains any ledger-governed KV kernel dispatch
-    /// (`src/kv/kernels.zig`). KV graphs are refused by `ReplayGraph.replay` and `replayWithMode`
+    /// (`op_contract.LEDGER_GOVERNED_KERNELS`). KV graphs are refused by `ReplayGraph.replay` and `replayWithMode`
     /// so callers cannot replay stale KV tables without a fresh ledger lease (`#225` Lane B).
     pub fn isKvGraph(self: *const ReplayGraph) bool {
         if (self.kv_capture != null) return true;
         for (self.cmds.items) |cmd| {
-            if (kv_kernels.isKvKernelId(cmd.pso.kernel_id)) return true;
+            if (op_contract.ledgerGovernedKernel(cmd.pso.kernel_id) != null) return true;
         }
         return false;
     }

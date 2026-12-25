@@ -2791,8 +2791,11 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         try std.testing.expectEqual(qs.qsenv.MathOrder.mlx, cfg1.get(.math_order));
         try std.testing.expectEqual(@as(u64, 128), cfg1.get(.warm_pool_mb));
         try std.testing.expectEqual(true, cfg1.get(.trace_cuda));
-        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.select(100));
-        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.select(256));
+        try std.testing.expectEqual(@as(usize, 2), memo.rms_formula.len);
+        try std.testing.expectEqual(@as(u32, 128), memo.rms_formula.rules[0].limit);
+        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.rules[0].threads);
+        try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), memo.rms_formula.rules[1].limit);
+        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.rules[1].threads);
 
         const cfg2 = try memo.loadFromLookup(&env, CountingEnv.lookup);
         try std.testing.expectEqual(cfg1.get(.math_order), cfg2.get(.math_order));
@@ -3189,7 +3192,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         alloc: std.mem.Allocator,
         buf: std.ArrayListUnmanaged(u8) = .empty,
 
-        fn record(ctx: *anyopaque, ev: qs.ext.DoubleBufferedScheduler.TraceEvent) void {
+        fn record(ctx: *anyopaque, ev: qs.ext.DoubleBufferedScheduler(qs.llm.Step).TraceEvent) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             var line_buf: [128]u8 = undefined;
             const line = std.fmt.bufPrint(&line_buf, "{s}\t{d}\t{d}\t{d}\t{d}\t{s}\n", .{
@@ -3243,9 +3246,9 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
-        const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
+        const sink: qs.ext.DoubleBufferedScheduler(qs.llm.Step).TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
@@ -3340,9 +3343,9 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
-        const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
+        const sink: qs.ext.DoubleBufferedScheduler(qs.llm.Step).TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
@@ -3383,7 +3386,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
         sched.committed_timeline = std.math.maxInt(u64);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
@@ -3392,7 +3395,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     // 4. K20 (#409): submitAsync MUST refuse a Step bound to or holding the other slot's scratch arena
     //    or a forged ticket.arena pointer without mutating scheduler state; the ticket's own arena succeeds.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16384);
         defer sched.deinit();
 
         const t0 = try sched.beginRound();
@@ -10566,7 +10569,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
         },
         .env = try qs.config.snapshot(),
     };
-    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Readback(f32).initWithHoldContext(discrete_dev, hc, 4));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Readback(f32, qs.llm.Step).initWithHoldContext(discrete_dev, hc, 4));
 
     // 2. UMA device succeeds, refuses unbound read(), honors stream_epoch fault & success.
     const uma_dev: qs.Device = .{
@@ -10580,7 +10583,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
         .env = try qs.config.snapshot(),
     };
     FakeRb.buf_released = 0;
-    var rb = try qs.Readback(u32).initWithHoldContext(uma_dev, hc, 4);
+    var rb = try qs.Readback(u32, qs.llm.Step).initWithHoldContext(uma_dev, hc, 4);
     try std.testing.expectError(qs.Error.UnsupportedOperation, rb.read());
 
     const words: [*]u32 = @ptrCast(@alignCast(&FakeRb.backing[0]));

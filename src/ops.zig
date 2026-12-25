@@ -7,6 +7,7 @@ const kg_ops = @import("quickgroup_ops");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
+const cuda_tuning = @import("cuda/tuning.zig");
 const mlx_nax_qmm = @import("mlx_nax_qmm.zig");
 const mlx_nax_gemm = @import("mlx_nax_gemm.zig");
 const mlx_nax_sdpa = @import("mlx_nax_sdpa.zig");
@@ -846,7 +847,7 @@ fn dispatchRmsNormCuda(
         .float32 => "qs_rms_norm_f32",
         else => unreachable,
     };
-    const cuda_threads = dev.env.cuda_rms_formula.select(v.dims.H);
+    const cuda_threads = cuda_tuning.select(&dev.env.cuda_rms_formula, v.dims.H);
     if (dev.env.trace_cuda) {
         std.debug.print("CUDA {s} {s} width={d} threads={d}\n", .{ dev.info.name(), fn_name, v.dims.H, cuda_threads });
     }

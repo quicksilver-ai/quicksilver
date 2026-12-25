@@ -330,6 +330,12 @@ pub const Context = struct {
     }
 };
 
+// Zig skips a file that no code uses. This import makes every build run the compile-time check of
+// `op_contract.LEDGER_GOVERNED_KERNELS`, which replay relies on.
+comptime {
+    _ = @import("kv/kernels.zig");
+}
+
 test {
     _ = types;
     _ = plugin_boundary;

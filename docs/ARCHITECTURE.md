@@ -120,6 +120,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 | `Encoder`, `CommandBuffer` | `src/encoder.zig` | Encode dispatches, constants, threadgroup memory and barriers. |
 | `ReplayGraph` | `src/replay.zig` | Records dispatches once and replays them with patched input and output pointers. |
 | `custom_kernel` | `src/custom_kernel.zig` | Compiles and caches custom Metal Shading Language (MSL) kernels with MLX template arguments. |
+| `verify_readonly` | `src/verify_readonly.zig` | With `-Dverify-readonly-inputs`, checks that a custom kernel did not change its read-only inputs. |
 | `KernelBundle` | `src/backend/backend.zig` | Holds the sources for one operation in several kernel languages. |
 | `SafetensorsFile`, `ShardedSafetensors` | `src/weights.zig` | Map single-file and sharded `.safetensors` checkpoints with `mmap`. |
 

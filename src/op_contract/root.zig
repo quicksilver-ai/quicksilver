@@ -92,6 +92,57 @@ pub fn kernelId(name: []const u8) u64 {
     return if (h == 0) 1 else h;
 }
 
+/// Role of a buffer slot that a ledger lease fills at replay.
+pub const LedgerTableRole = enum(u8) {
+    block_tables,
+    slot_mapping,
+    seq_lens,
+};
+
+pub const LedgerSlot = struct {
+    slot: u8,
+    role: LedgerTableRole,
+};
+
+pub const LedgerGovernedKernel = struct {
+    name: [:0]const u8,
+    reserved: []const LedgerSlot,
+};
+
+/// Kernels that `ReplayGraph` must not replay without a fresh KV ledger lease (`#225` Lane B).
+/// `src/kv/kernels.zig` owns these kernels and checks at compile time that its contracts match this
+/// table; the table only marks them as governed.
+pub const LEDGER_GOVERNED_KERNELS = [_]LedgerGovernedKernel{
+    .{ .name = "qs_llm_kv_cow_copy_bf16", .reserved = &.{} },
+    .{ .name = "qs_llm_paged_kv_append_bf16", .reserved = &.{
+        .{ .slot = 2, .role = .slot_mapping },
+    } },
+    .{ .name = "qs_llm_rope_paged_kv_bf16", .reserved = &.{
+        .{ .slot = 4, .role = .slot_mapping },
+    } },
+    .{ .name = "qs_llm_paged_gqa_attn_bf16", .reserved = &.{
+        .{ .slot = 3, .role = .block_tables },
+        .{ .slot = 4, .role = .seq_lens },
+    } },
+};
+
+/// The entry of `LEDGER_GOVERNED_KERNELS` for `kernel_id`, or `null`. The ids are hashed at compile time.
+pub fn ledgerGovernedKernel(kernel_id: u64) ?*const LedgerGovernedKernel {
+    inline for (&LEDGER_GOVERNED_KERNELS) |*k| {
+        if (kernel_id == comptime kernelId(k.name)) return k;
+    }
+    return null;
+}
+
+/// The ledger table role bound at `(kernel_id, slot)`, or `null` for any other kernel or slot.
+pub fn ledgerTableRole(kernel_id: u64, slot: u8) ?LedgerTableRole {
+    const k = ledgerGovernedKernel(kernel_id) orelse return null;
+    for (k.reserved) |r| {
+        if (r.slot == slot) return r.role;
+    }
+    return null;
+}
+
 /// Returns the `Pipeline.kernel_id` assigned when compiling entry point `name`.
 /// Runtime-generated `custom_kernel` entry points (`"qs_ck_..."`) carry the family ID
 /// `kernelId(CUSTOM_KERNEL_FAMILY_NAME)`; all static kernels carry `kernelId(name)`.
