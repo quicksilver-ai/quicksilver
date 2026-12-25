@@ -1590,7 +1590,7 @@ fn usage() noreturn {
             "  --hsaco-fd <fd>=3 --expected-hsaco-sha256 <64-hex> \\\n" ++
             "  --planted-wrong-fd <fd>=3 --expected-wrong-hsaco-sha256 <64-hex> \\\n" ++
             "  --script-fd <fd>=3 [--hsa-lib <abs-path>] [--seed <u64>] \\\n" ++
-            "  [--qst1-{exp,rcp,rsq,log}-fd <fd>=3 --expected-qst1-{exp,rcp,rsq,log}-sha256 <64-hex>]\n",
+            "  [--qst1-{{exp,rcp,rsq,log}}-fd <fd>=3 --expected-qst1-{{exp,rcp,rsq,log}}-sha256 <64-hex>]\n",
         .{},
     );
     std.process.exit(2);
@@ -2505,4 +2505,9 @@ test "rdna_hsa_parity: k_qsa_attn, k_qsa_combine, k_qsa_attn_pf, and pf_gdn_scan
             );
         }
     }
+}
+
+test "rdna_hsa_parity: usage() compiles cleanly (escaped braces in format string)" {
+    const u_fn: *const fn () noreturn = &usage;
+    try std.testing.expect(@intFromPtr(u_fn) != 0);
 }
