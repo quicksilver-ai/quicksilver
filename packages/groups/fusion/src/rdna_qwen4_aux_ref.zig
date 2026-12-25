@@ -30,6 +30,7 @@ pub const RowDotParams = rdna_qwen4_aux_abi.RowDotParams;
 pub const GemvBf16Params = rdna_qwen4_aux_abi.GemvBf16Params;
 pub const RmsNormQ8Params = rdna_qwen4_aux_abi.RmsNormQ8Params;
 pub const DfQkNormRopeParams = rdna_qwen4_aux_abi.DfQkNormRopeParams;
+pub const CopyStridedParams = rdna_qwen4_aux_abi.CopyStridedParams;
 
 comptime {
     if (@sizeOf(InitHcParams) != 16 or @offsetOf(InitHcParams, "dim") != 4) @compileError("InitHcParams layout");
@@ -617,9 +618,26 @@ pub fn dfQkNormRopeRef(
     }
 }
 
+pub fn copyStridedF32Ref(
+    dst: []f32,
+    src: []const f32,
+    p: CopyStridedParams,
+) Error!void {
+    if (p.B == 0 or p.cols == 0) return;
+    if (p.src_stride < p.cols or p.dst_stride < p.cols) return Error.InvalidShape;
+    const src_need = @as(usize, p.B - 1) * @as(usize, p.src_stride) + @as(usize, p.cols);
+    const dst_need = @as(usize, p.B - 1) * @as(usize, p.dst_stride) + @as(usize, p.cols);
+    if (src.len < src_need or dst.len < dst_need) return Error.OutputTooSmall;
+    for (0..p.B) |r| {
+        const s0 = r * @as(usize, p.src_stride);
+        const d0 = r * @as(usize, p.dst_stride);
+        @memcpy(dst[d0..][0..p.cols], src[s0..][0..p.cols]);
+    }
+}
+
 // ── Unit Tests ──────────────────────────────────────────────────────────────
 
-test "rdna_qwen4_aux: portable source embeds cleanly, matches manifest, and exports all 16 entries" {
+test "rdna_qwen4_aux: portable source embeds cleanly, matches manifest, and exports all 17 entries" {
     const a = std.testing.allocator;
     const extra_hdrs = [_]common_header.InlineHeader{.{
         .marker = rdna_qwen4_aux_abi.HEADER_MARKER,
@@ -633,7 +651,7 @@ test "rdna_qwen4_aux: portable source embeds cleanly, matches manifest, and expo
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_MSL, rdna_qwen4_aux_abi.PORTABLE_HEADER) != null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_SOURCE, "metal::") == null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_SOURCE, "define QS_FP_CONTRACT_ON") == null);
-    try std.testing.expectEqual(@as(usize, 16), standalone_msl.RDNA_QWEN4_AUX_ENTRIES.len);
+    try std.testing.expectEqual(@as(usize, 17), standalone_msl.RDNA_QWEN4_AUX_ENTRIES.len);
     for (standalone_msl.RDNA_QWEN4_AUX_ENTRIES) |entry| {
         try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_SOURCE, entry) != null);
         try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_MSL, entry) != null);
@@ -883,5 +901,20 @@ test "rdna_qwen4_aux: end-to-end CPU references for HC, conv4, PLE gate, QSA pre
             for (0..64) |k| acc += @as(f64, w_f32[r * 64 + k]) * @as(f64, x_f32[b * 72 + k]);
             try std.testing.expect(@abs(@as(f64, y_f32[b * 20 + r]) - acc) < 1e-4);
         }
+    }
+
+    // 10. copyStridedF32Ref (DFlash-2 tap scatter: [3, 64] -> [3, 320] at tap_col=2).
+    const tap_src = try a.alloc(f32, 3 * 64);
+    defer a.free(tap_src);
+    const tap_dst = try a.alloc(f32, 3 * 320);
+    defer a.free(tap_dst);
+    for (tap_src, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(idx)) * 0.25 - 10.0;
+    @memset(tap_dst, -999.0);
+    try copyStridedF32Ref(tap_dst[2 * 64 ..], tap_src, .{ .B = 3, .cols = 64, .src_stride = 64, .dst_stride = 320 });
+    for (0..3) |r| {
+        for (0..64) |c| {
+            try std.testing.expectEqual(tap_src[r * 64 + c], tap_dst[r * 320 + 2 * 64 + c]);
+        }
+        try std.testing.expectEqual(@as(f32, -999.0), tap_dst[r * 320]);
     }
 }

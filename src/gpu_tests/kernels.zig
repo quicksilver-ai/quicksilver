@@ -2848,6 +2848,7 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
     const pso_gemv_f32 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_gemv_f32_f32", .msl_source = msl, .math_mode = .precise });
     const pso_rmsnorm = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_rmsnorm_q8_f32", .msl_source = msl, .math_mode = .precise });
     const pso_df_rope = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_df_qk_norm_rope_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_copy_strided = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_copy_strided_f32", .msl_source = msl, .math_mode = .precise });
 
     var rng = test_operands.Rng.init(0x5153_4750_5541_5558);
 
@@ -3160,6 +3161,15 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         const op_dfkr = try case.inout("dfkr", .float32, &.{2048 * 2 * 128}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = zeros_ring } });
         const op_dfvr = try case.inout("dfvr", .float32, &.{2048 * 2 * 128}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = zeros_ring } });
 
+        var cp_src: [3 * 352]f32 = @splat(9999.0);
+        var cp_dst_init: [3 * 640]f32 = @splat(-77.5);
+        for (0..3) |r| {
+            for (0..300) |c| cp_src[r * 352 + c] = rng.nextUnitF32();
+        }
+        const pcp: ref.CopyStridedParams = .{ .B = 3, .cols = 300, .src_stride = 352, .dst_stride = 640 };
+        const op_cpsrc = try case.input("cpsrc", .float32, &.{3 * 352}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &cp_src } });
+        const op_cpdst = try case.inout("cpdst", .float32, &.{3 * 640}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &cp_dst_init } });
+
         const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -3317,6 +3327,13 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         try enc.setValue(ref.DfQkNormRopeParams, &pdf1, 7);
         try enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 128, 1, 1 });
 
+        // 2D strided F32 copy (non-multiple-of-256 cols=300, padded src_stride 352 -> dst_stride 640)
+        try enc.bindPipeline(tt, pso_copy_strided);
+        try enc.setTensor(op_cpdst.tensor, 0);
+        try enc.setTensorReadOnly(op_cpsrc.tensor, 1);
+        try enc.setValue(ref.CopyStridedParams, &pcp, 2);
+        try enc.launchThreadgroups(tt, .{ 3 * ((300 + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
+
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -3424,6 +3441,10 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         try op_df0k.expectEqual(f32, exp_df0k);
         try op_dfkr.expectEqual(f32, exp_df_kr);
         try op_dfvr.expectEqual(f32, exp_df_vr);
+
+        var exp_cpdst = cp_dst_init;
+        try ref.copyStridedF32Ref(&exp_cpdst, &cp_src, pcp);
+        try op_cpdst.expectEqual(f32, &exp_cpdst);
         try case.finish();
     }
 }
