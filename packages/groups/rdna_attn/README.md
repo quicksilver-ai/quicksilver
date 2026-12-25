@@ -1,39 +1,32 @@
 # quickgroup-rdna-attn
 
-This group holds two attention kernels for AMD GPUs, written in assembly. One gives each block of earlier tokens a score. The other picks the best 512 blocks.
-
-## When to use it
-
-Use it to study or to test the kernels on an AMD GPU. The runtime of Quicksilver cannot run them. Nobody has verified them on an AMD GPU yet ([PROVENANCE.tsv](PROVENANCE.tsv)).
-
-The group has no public Zig module. Only the tests and the test program in this repository import it.
+Native AMD RDNA 3.5 (`gfx1151`, Strix Halo) and RDNA 4 (`gfx1201`, R9700) AMDGPU assembly kernels for Qwen4 Query-Sparse Attention (QSA) lifted from `ROCm/plasm` (`03a86340`), compiled AOT into COv6 HSACO for Direct-ROCr HSA dispatch (`#207`, `#310`).
 
 ## Kernels
 
-| Kernel | What it does |
-| --- | --- |
-| `k_qsa_score` | Computes a score for each block, from the current token and a summary of the block. |
-| `k_qsa_topk` | Picks the 512 blocks with the best scores and lists their numbers in ascending order. If a row has 512 blocks or fewer, it writes only their count. |
+| Entry | Chips | LDS (`gfx1151`) | Kernarg | Wave | Summary |
+| --- | --- | --- | --- | --- | --- |
+| `k_qsa_score` | `gfx1151`, `gfx1201` | 0 B | 40 B | 32 | Indexer block-score GEMV (`iQ` x 4-key mean-pooled FP16 `iK`). |
+| `k_qsa_topk` | `gfx1151`, `gfx1201` | 17,920 B | 32 B | 32 | Exact top-512 block selector (4-pass 8-bit packed-u16x2 radix select). |
+| `k_qsa_attn` | `gfx1151`, `gfx1201` | 0 B | 64 B | 32 | Split-KV QSA attention emitting per-split partial `(O, m, l)` (used on `gfx1151` prefill and decode). |
+| `k_qsa_combine` | `gfx1151`, `gfx1201` | 0 B | 40 B | 32 | Online-softmax split-KV merge + sigmoid output gate. |
+| `k_qsa_attn_pf` | `gfx1151`, `gfx1201` | 0 B | 64 B | 32 | Single-pass prefill QSA attention (used on `gfx1201` prefill). |
 
-[kernels/](kernels/) has a folder for each chip: `gfx1151` (Strix Halo) and `gfx1201` (RDNA 4). The files come from the project ROCm/plasm. The files for `gfx1151` are unchanged, and those for `gfx1201` are translated to the newer instructions.
+[kernels/](kernels/) has one directory per chip (`gfx1151` and `gfx1201`). Exact source hashes and derivations are recorded in [PROVENANCE.tsv](PROVENANCE.tsv).
 
-[root.zig](root.zig) has a CPU version of each kernel, and functions that check the sizes before a launch.
-
-## Run it on AMD
-
-You need a computer with a `gfx1151` GPU, the ROCm runtime, and the LLVM version that the repository names. `scripts/run-rdna-hsa-parity.sh` compares `k_qsa_topk` with its CPU version. It does not run `k_qsa_score`. The script needs hashes that CI prints. Open "Check commands" in [KERNEL-GROUPS.md](../../../docs/KERNEL-GROUPS.md#checks), row "AMD HSA parity", to see how to get them.
+[root.zig](root.zig) holds the CPU reference implementations and dispatch contract validators (`validateScoreDispatch`, `validateDispatch`, `validateAttnDispatch`, `validateCombineDispatch`, `validateAttnPfDispatch`).
 
 ## Limits
 
-A block holds 4 tokens. A block is *visible* to a token if it is complete when the model reaches that token.
+A block holds 4 tokens and is visible once complete before the query position:
 
-- For `k_qsa_topk`, a row can have at most 1,048,560 visible blocks. For `k_qsa_score` the limit is 16,777,215.
-- `validateDispatch` checks a launch of `k_qsa_topk`, and `validateScoreDispatch` one of `k_qsa_score`. Their errors name the problem.
-- Each row of scores needs room for its number of visible blocks, rounded up to a multiple of 4. Otherwise `validateDispatch` returns `StrideTooSmall`.
-- An *endpoint* is the name of a backend that `qpk` installs for. The endpoints `hip` and `rdna4` in [quickpack.yaml](quickpack.yaml) are only labels. They do not mean that these [backends](../../backends/README.md) can run the kernels.
+- `k_qsa_topk` accepts up to 1,048,560 visible blocks per row; `k_qsa_score` up to 16,777,215.
+- Score rows must be padded to a multiple of 4 floats (`StrideTooSmall` otherwise).
 
-## Test and dependents
+## Verification
 
-Run `zig build quickgroup-rdna-attn-test -Dprecompile-metal=false` in the repository root. It checks the files and the CPU version, and needs no GPU.
+- `zig build quickgroup-rdna-attn-test -Dprecompile-metal=false` verifies all 10 dual-chip `asm_contracts.tsv` entries, `PROVENANCE.tsv` SHA-256 digests + mutant checks, and exact CPU references without a GPU.
+- `qs-kg-validate hsaco` checks assembled + linked HSACO code objects under pinned LLVM 19.1.1.
+- `scripts/run-rdna-hsa-parity.sh` runs Direct-ROCr HSA parity on `gfx1151` hardware.
 
-It needs [common](../common/README.md). Nothing else depends on it. [NOTICE](NOTICE) has the license of the original files.
+Depends on [common](../common/README.md). See [NOTICE](NOTICE) for upstream license notices.
