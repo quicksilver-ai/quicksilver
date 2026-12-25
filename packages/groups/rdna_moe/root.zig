@@ -1,0 +1,596 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `quickgroup-rdna-moe` — Native AMD RDNA assembly MoE kernels (#207).
+//!
+//! Covers Qwen4 grouped prefill MoE (`C <= 512`, 256 experts, top-8 routing, exact dynamic
+//! M-tile worklists for `BM=16` and `BM=32`): `pf_gemm_moe_group_c512`,
+//! `pf_gemm_moe_gu_{iq4xs,q4k,q5k}_c512`, `pf_gemm_moe_dn_{q5k,q6k}_c512`, and
+//! `pf_gemm_moe_combine`, for `gfx1151` (Strix Halo, RDNA 3.5) and `gfx1201` (RDNA 4).
+
+const std = @import("std");
+const common_header = @import("quickgroup_common_header");
+const common = @import("quickgroup_common");
+const qf = @import("quickformats");
+
+pub const hsaco = common.hsaco_validator;
+
+pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
+pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
+pub const ASM_CONTRACTS_MANIFEST: []const u8 = @embedFile("asm_contracts.tsv");
+pub const PROVENANCE_MANIFEST: []const u8 = @embedFile("PROVENANCE.tsv");
+pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
+
+pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
+pub const MAX_PREFILL_CHUNK: u32 = 512;
+pub const NUM_EXPERTS: usize = 256;
+pub const TOP_K_EXPERTS: usize = 8;
+pub const HIDDEN_DIM: usize = 2048;
+pub const EXPERT_FFN_DIM: usize = 512;
+
+/// `einfo` buffer layout written by `pf_gemm_moe_group_c512` (0x10000 B = 16384 u32s):
+///   +0x0000: `{ u32 off, u32 cnt }[256]` (u32 indices `0..512`)
+///   +0x0800: `u32 n_tiles_16` (u32 index `512`)
+///   +0x0804: `u32 n_tiles_32` (u32 index `513`)
+///   +0x1000: `tiles_16[n_tiles_16]` (`{ u32 e, u32 row0, u32 R, u32 0 }`, starting at u32 index `1024`)
+///   +0x3000: `tiles_32[n_tiles_32]` (`{ u32 e, u32 row0, u32 R, u32 0 }`, starting at u32 index `3072`)
+pub const EINFO_BYTES: usize = 0x10000;
+pub const EINFO_U32_LEN: usize = EINFO_BYTES / 4;
+pub const EINFO_NTILES16_U32_OFF: usize = 0x0800 / 4;
+pub const EINFO_NTILES32_U32_OFF: usize = 0x0804 / 4;
+pub const EINFO_TILES16_U32_OFF: usize = 0x1000 / 4;
+pub const EINFO_TILES32_U32_OFF: usize = 0x3000 / 4;
+
+/// 56-byte kernarg ABI for `pf_gemm_moe_group_c512`.
+pub const PfMoeGroupKernarg = extern struct {
+    topk_ids_ptr: u64,
+    topk_w_ptr: u64,
+    c: u32,
+    pad: u32 = 0,
+    einfo_ptr: u64,
+    slot_tok_ptr: u64,
+    slot_w_ptr: u64,
+    tok_slot_ptr: u64,
+};
+
+/// 56-byte kernarg ABI for `pf_gemm_moe_gu_{iq4xs,q4k,q5k}_c512`.
+pub const PfMoeGuKernarg = extern struct {
+    x_ptr: u64,
+    c: u32,
+    pad: u32 = 0,
+    wgate_ptr: u64,
+    wup_ptr: u64,
+    h_ptr: u64,
+    einfo_ptr: u64,
+    slot_tok_ptr: u64,
+};
+
+/// 48-byte kernarg ABI for `pf_gemm_moe_dn_{q5k,q6k}_c512`.
+pub const PfMoeDnKernarg = extern struct {
+    h_ptr: u64,
+    c: u32,
+    pad: u32 = 0,
+    wdown_ptr: u64,
+    ypair_ptr: u64,
+    einfo_ptr: u64,
+    slot_w_ptr: u64,
+};
+
+/// 24-byte kernarg ABI for `pf_gemm_moe_combine`.
+pub const PfMoeCombineKernarg = extern struct {
+    out_ptr: u64,
+    ypair_ptr: u64,
+    tok_slot_ptr: u64,
+};
+
+comptime {
+    if (@sizeOf(PfMoeGroupKernarg) != 56) @compileError("PfMoeGroupKernarg must be 56 bytes");
+    if (@offsetOf(PfMoeGroupKernarg, "c") != 0x10) @compileError("c offset mismatch");
+    if (@offsetOf(PfMoeGroupKernarg, "einfo_ptr") != 0x18) @compileError("einfo_ptr offset mismatch");
+    if (@offsetOf(PfMoeGroupKernarg, "tok_slot_ptr") != 0x30) @compileError("tok_slot_ptr offset mismatch");
+
+    if (@sizeOf(PfMoeGuKernarg) != 56) @compileError("PfMoeGuKernarg must be 56 bytes");
+    if (@offsetOf(PfMoeGuKernarg, "wgate_ptr") != 0x10) @compileError("wgate_ptr offset mismatch");
+    if (@offsetOf(PfMoeGuKernarg, "slot_tok_ptr") != 0x30) @compileError("slot_tok_ptr offset mismatch");
+
+    if (@sizeOf(PfMoeDnKernarg) != 48) @compileError("PfMoeDnKernarg must be 48 bytes");
+    if (@offsetOf(PfMoeDnKernarg, "wdown_ptr") != 0x10) @compileError("wdown_ptr offset mismatch");
+    if (@offsetOf(PfMoeDnKernarg, "slot_w_ptr") != 0x28) @compileError("slot_w_ptr offset mismatch");
+
+    if (@sizeOf(PfMoeCombineKernarg) != 24) @compileError("PfMoeCombineKernarg must be 24 bytes");
+    if (@offsetOf(PfMoeCombineKernarg, "ypair_ptr") != 0x08) @compileError("ypair_ptr offset mismatch");
+    if (@offsetOf(PfMoeCombineKernarg, "tok_slot_ptr") != 0x10) @compileError("tok_slot_ptr offset mismatch");
+}
+
+pub const MoeKernelSpec = struct {
+    entry: []const u8,
+    kernarg_bytes: u32,
+    workgroup_size: u16,
+    weight_fmt: ?qf.QuantFormat,
+    gfx1151_rel: []const u8,
+    gfx1201_rel: []const u8,
+    gfx1151_asm: []const u8,
+    gfx1201_asm: []const u8,
+};
+
+pub const PREFILL_MOE_SPECS = [_]MoeKernelSpec{
+    .{
+        .entry = "pf_gemm_moe_combine",
+        .kernarg_bytes = 24,
+        .workgroup_size = 256,
+        .weight_fmt = null,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_moe_combine.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_moe_combine.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_moe_combine.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_moe_combine.s"),
+    },
+    .{
+        .entry = "pf_gemm_moe_dn_q5k_c512",
+        .kernarg_bytes = 48,
+        .workgroup_size = 128,
+        .weight_fmt = .gguf_q5_k,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_moe_dn_q5k_c512.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_moe_dn_q5k_c512.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_moe_dn_q5k_c512.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_moe_dn_q5k_c512.s"),
+    },
+    .{
+        .entry = "pf_gemm_moe_dn_q6k_c512",
+        .kernarg_bytes = 48,
+        .workgroup_size = 128,
+        .weight_fmt = .gguf_q6_k,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_moe_dn_q6k_c512.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_moe_dn_q6k_c512.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_moe_dn_q6k_c512.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_moe_dn_q6k_c512.s"),
+    },
+    .{
+        .entry = "pf_gemm_moe_group_c512",
+        .kernarg_bytes = 56,
+        .workgroup_size = 1024,
+        .weight_fmt = null,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_moe_group_c512.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_moe_group_c512.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_moe_group_c512.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_moe_group_c512.s"),
+    },
+    .{
+        .entry = "pf_gemm_moe_gu_iq4xs_c512",
+        .kernarg_bytes = 56,
+        .workgroup_size = 128,
+        .weight_fmt = .gguf_iq4_xs,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_moe_gu_iq4xs_c512.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_moe_gu_iq4xs_c512.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_moe_gu_iq4xs_c512.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_moe_gu_iq4xs_c512.s"),
+    },
+    .{
+        .entry = "pf_gemm_moe_gu_q4k_c512",
+        .kernarg_bytes = 56,
+        .workgroup_size = 128,
+        .weight_fmt = .gguf_q4_k,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_moe_gu_q4k_c512.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_moe_gu_q4k_c512.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_moe_gu_q4k_c512.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_moe_gu_q4k_c512.s"),
+    },
+    .{
+        .entry = "pf_gemm_moe_gu_q5k_c512",
+        .kernarg_bytes = 56,
+        .workgroup_size = 128,
+        .weight_fmt = .gguf_q5_k,
+        .gfx1151_rel = "kernels/gfx1151/pf_gemm_moe_gu_q5k_c512.s",
+        .gfx1201_rel = "kernels/gfx1201/pf_gemm_moe_gu_q5k_c512.s",
+        .gfx1151_asm = @embedFile("kernels/gfx1151/pf_gemm_moe_gu_q5k_c512.s"),
+        .gfx1201_asm = @embedFile("kernels/gfx1201/pf_gemm_moe_gu_q5k_c512.s"),
+    },
+};
+
+comptime {
+    @setEvalBranchQuota(5_000_000);
+    for (PREFILL_MOE_SPECS) |spec| {
+        const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
+        const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
+        for ([_]hsaco.AsmKernelContract{ c11, c12 }) |c| {
+            if (!std.mem.eql(u8, c.entry, spec.entry)) @compileError("asm_contracts.tsv entry mismatch");
+            if (c.kernarg_bytes != spec.kernarg_bytes) @compileError("asm_contracts.tsv kernarg_bytes mismatch");
+            if (!c.fp_mode.isPreciseCompatible()) @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
+        }
+    }
+}
+
+pub const MoeRefError = error{
+    InvalidChunkSize,
+    InvalidExpertId,
+    DuplicateExpertForToken,
+    BufferTooSmall,
+    InvalidShape,
+    OutOfMemory,
+};
+
+/// Single-owner exact CPU reference for `pf_gemm_moe_group_c512`:
+/// groups `(token, expert)` pairs in ascending token order per expert and builds both dynamic
+/// M-tile worklists (`tiles_16` at `+0x1000`, `tiles_32` at `+0x3000`, counts at `+0x0800/+0x0804`).
+pub fn pfMoeGroupRef(
+    topk_ids: []const u32,
+    topk_w: []const f32,
+    c: usize,
+    einfo: []u32,
+    slot_tok: []u32,
+    slot_w: []f32,
+    tok_slot: []u32,
+) MoeRefError!void {
+    if (c == 0 or c > MAX_PREFILL_CHUNK) return MoeRefError.InvalidChunkSize;
+    const total_pairs = c * TOP_K_EXPERTS;
+    if (topk_ids.len < total_pairs or topk_w.len < total_pairs or
+        einfo.len < EINFO_U32_LEN or slot_tok.len < total_pairs or
+        slot_w.len < total_pairs or tok_slot.len < total_pairs)
+    {
+        return MoeRefError.BufferTooSmall;
+    }
+
+    var cnt: [NUM_EXPERTS]u32 = @splat(0);
+    for (0..c) |t| {
+        for (0..TOP_K_EXPERTS) |j| {
+            const e = topk_ids[t * TOP_K_EXPERTS + j];
+            if (e >= NUM_EXPERTS) return MoeRefError.InvalidExpertId;
+            for (0..j) |prev| {
+                if (topk_ids[t * TOP_K_EXPERTS + prev] == e) return MoeRefError.DuplicateExpertForToken;
+            }
+            cnt[e] += 1;
+        }
+    }
+
+    var off: [NUM_EXPERTS]u32 = undefined;
+    var acc: u32 = 0;
+    for (0..NUM_EXPERTS) |e| {
+        off[e] = acc;
+        acc += cnt[e];
+        einfo[2 * e + 0] = off[e];
+        einfo[2 * e + 1] = cnt[e];
+    }
+
+    var fill: [NUM_EXPERTS]u32 = @splat(0);
+    for (0..c) |t| {
+        for (0..TOP_K_EXPERTS) |j| {
+            const e = topk_ids[t * TOP_K_EXPERTS + j];
+            const s = off[e] + fill[e];
+            fill[e] += 1;
+            slot_tok[s] = @intCast(t);
+            slot_w[s] = topk_w[t * TOP_K_EXPERTS + j];
+            tok_slot[t * TOP_K_EXPERTS + j] = s;
+        }
+    }
+
+    // Dynamic M-tile worklists for BM=16 (+0x1000) and BM=32 (+0x3000).
+    inline for (.{
+        .{ @as(u32, 16), EINFO_NTILES16_U32_OFF, EINFO_TILES16_U32_OFF },
+        .{ @as(u32, 32), EINFO_NTILES32_U32_OFF, EINFO_TILES32_U32_OFF },
+    }) |cfg| {
+        const bm = cfg[0];
+        const cnt_off = cfg[1];
+        const list_off = cfg[2];
+        var t_idx: usize = 0;
+        for (0..NUM_EXPERTS) |e| {
+            const ec = cnt[e];
+            const n_et = (ec + bm - 1) / bm;
+            for (0..n_et) |ti| {
+                const base = list_off + t_idx * 4;
+                einfo[base + 0] = @intCast(e);
+                einfo[base + 1] = off[e] + @as(u32, @intCast(ti)) * bm;
+                einfo[base + 2] = @min(bm, ec - @as(u32, @intCast(ti)) * bm);
+                einfo[base + 3] = 0;
+                t_idx += 1;
+            }
+        }
+        einfo[cnt_off] = @intCast(t_idx);
+    }
+}
+
+/// Single-owner CPU reference for grouped MoE gate+up+SwiGLU -> Q8_1 (`pf_gemm_moe_gu_{iq4xs,q4k,q5k}_c512`).
+pub fn pfMoeGuSwigluQ8Ref(
+    allocator: std.mem.Allocator,
+    x_q8_1: []const u8,
+    w_gate_exps: []const u8,
+    w_up_exps: []const u8,
+    einfo: []const u32,
+    slot_tok: []const u32,
+    h_q8_1_out: []u8,
+    c: usize,
+    k: usize,
+    n: usize,
+    n_experts: usize,
+    w_fmt: qf.QuantFormat,
+) MoeRefError!void {
+    if (c == 0 or c > MAX_PREFILL_CHUNK) return MoeRefError.InvalidChunkSize;
+    if ((k % w_fmt.blockSize()) != 0 or (k % 32) != 0 or (n % 32) != 0 or n_experts > NUM_EXPERTS) {
+        return MoeRefError.InvalidShape;
+    }
+    const total_slots = c * TOP_K_EXPERTS;
+    const x_row_b = (k / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    const w_row_b = (k / w_fmt.blockSize()) * w_fmt.blockBytes();
+    const w_exp_b = n * w_row_b;
+    const h_row_b = (n / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    if (x_q8_1.len < c * x_row_b or w_gate_exps.len < n_experts * w_exp_b or
+        w_up_exps.len < n_experts * w_exp_b or einfo.len < n_experts * 2 or
+        slot_tok.len < total_slots or h_q8_1_out.len < total_slots * h_row_b)
+    {
+        return MoeRefError.BufferTooSmall;
+    }
+
+    const x_deq = try allocator.alloc(f32, c * k);
+    defer allocator.free(x_deq);
+    for (0..c) |m| {
+        qf.dequantizeRow(.q8_1_f32, x_q8_1[m * x_row_b ..][0..x_row_b], x_deq[m * k ..][0..k]) catch {
+            return MoeRefError.BufferTooSmall;
+        };
+    }
+
+    const wg_deq = try allocator.alloc(f32, n * k);
+    defer allocator.free(wg_deq);
+    const wu_deq = try allocator.alloc(f32, n * k);
+    defer allocator.free(wu_deq);
+    const h_row_f32 = try allocator.alloc(f32, n);
+    defer allocator.free(h_row_f32);
+
+    for (0..n_experts) |e| {
+        const off = einfo[2 * e + 0];
+        const cnt = einfo[2 * e + 1];
+        if (cnt == 0) continue;
+        for (0..n) |ni| {
+            qf.dequantizeRow(w_fmt, w_gate_exps[e * w_exp_b + ni * w_row_b ..][0..w_row_b], wg_deq[ni * k ..][0..k]) catch {
+                return MoeRefError.BufferTooSmall;
+            };
+            qf.dequantizeRow(w_fmt, w_up_exps[e * w_exp_b + ni * w_row_b ..][0..w_row_b], wu_deq[ni * k ..][0..k]) catch {
+                return MoeRefError.BufferTooSmall;
+            };
+        }
+        for (0..cnt) |si| {
+            const slot: usize = @intCast(off + @as(u32, @intCast(si)));
+            const tok: usize = @intCast(slot_tok[slot]);
+            const xr = x_deq[tok * k ..][0..k];
+            for (0..n) |ni| {
+                var g: f64 = 0.0;
+                var u: f64 = 0.0;
+                const wgr = wg_deq[ni * k ..][0..k];
+                const wur = wu_deq[ni * k ..][0..k];
+                for (0..k) |ki| {
+                    g += @as(f64, xr[ki]) * @as(f64, wgr[ki]);
+                    u += @as(f64, xr[ki]) * @as(f64, wur[ki]);
+                }
+                h_row_f32[ni] = @floatCast((g / (1.0 + @exp(-g))) * u);
+            }
+            _ = qf.quantizeRow(.q8_1_f32, h_row_f32, h_q8_1_out[slot * h_row_b ..][0..h_row_b]) catch {
+                return MoeRefError.BufferTooSmall;
+            };
+        }
+    }
+}
+
+/// Single-owner CPU reference for grouped MoE down projection scaled by routing weight
+/// (`pf_gemm_moe_dn_{q5k,q6k}_c512`): `Ypair[slot][ni] = slot_w[slot] * (H[slot] . Wdown[e][ni])`.
+pub fn pfMoeDnWeightedRef(
+    allocator: std.mem.Allocator,
+    h_q8_1: []const u8,
+    w_down_exps: []const u8,
+    einfo: []const u32,
+    slot_w: []const f32,
+    ypair_out: []f32,
+    c: usize,
+    k: usize,
+    n: usize,
+    n_experts: usize,
+    w_fmt: qf.QuantFormat,
+) MoeRefError!void {
+    if (c == 0 or c > MAX_PREFILL_CHUNK) return MoeRefError.InvalidChunkSize;
+    if ((k % w_fmt.blockSize()) != 0 or (k % 32) != 0 or n_experts > NUM_EXPERTS) {
+        return MoeRefError.InvalidShape;
+    }
+    const total_slots = c * TOP_K_EXPERTS;
+    const h_row_b = (k / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    const w_row_b = (k / w_fmt.blockSize()) * w_fmt.blockBytes();
+    const w_exp_b = n * w_row_b;
+    if (h_q8_1.len < total_slots * h_row_b or w_down_exps.len < n_experts * w_exp_b or
+        einfo.len < n_experts * 2 or slot_w.len < total_slots or ypair_out.len < total_slots * n)
+    {
+        return MoeRefError.BufferTooSmall;
+    }
+
+    const h_deq = try allocator.alloc(f32, k);
+    defer allocator.free(h_deq);
+    const wd_deq = try allocator.alloc(f32, n * k);
+    defer allocator.free(wd_deq);
+
+    for (0..n_experts) |e| {
+        const off = einfo[2 * e + 0];
+        const cnt = einfo[2 * e + 1];
+        if (cnt == 0) continue;
+        for (0..n) |ni| {
+            qf.dequantizeRow(w_fmt, w_down_exps[e * w_exp_b + ni * w_row_b ..][0..w_row_b], wd_deq[ni * k ..][0..k]) catch {
+                return MoeRefError.BufferTooSmall;
+            };
+        }
+        for (0..cnt) |si| {
+            const slot: usize = @intCast(off + @as(u32, @intCast(si)));
+            qf.dequantizeRow(.q8_1_f32, h_q8_1[slot * h_row_b ..][0..h_row_b], h_deq) catch {
+                return MoeRefError.BufferTooSmall;
+            };
+            const rw: f64 = @floatCast(slot_w[slot]);
+            for (0..n) |ni| {
+                var acc: f64 = 0.0;
+                const wr = wd_deq[ni * k ..][0..k];
+                for (0..k) |ki| acc += @as(f64, h_deq[ki]) * @as(f64, wr[ki]);
+                ypair_out[slot * n + ni] = @floatCast(acc * rw);
+            }
+        }
+    }
+}
+
+/// Single-owner exact CPU reference for `pf_gemm_moe_combine`:
+/// sums `Ypair[tok_slot[t][j]][ni]` in exact ascending `j = 0..7` order (no atomics).
+pub fn pfMoeCombineRef(
+    out: []f32,
+    ypair: []const f32,
+    tok_slot: []const u32,
+    c: usize,
+    n: usize,
+) MoeRefError!void {
+    if (c == 0 or c > MAX_PREFILL_CHUNK) return MoeRefError.InvalidChunkSize;
+    if (out.len < c * n or ypair.len < c * TOP_K_EXPERTS * n or tok_slot.len < c * TOP_K_EXPERTS) {
+        return MoeRefError.BufferTooSmall;
+    }
+    for (0..c) |t| {
+        const dst = out[t * n ..][0..n];
+        const s0: usize = @intCast(tok_slot[t * TOP_K_EXPERTS + 0]);
+        @memcpy(dst, ypair[s0 * n ..][0..n]);
+        for (1..TOP_K_EXPERTS) |j| {
+            const sj: usize = @intCast(tok_slot[t * TOP_K_EXPERTS + j]);
+            const src = ypair[sj * n ..][0..n];
+            for (0..n) |ni| dst[ni] += src[ni];
+        }
+    }
+}
+
+// ── Tests: Manifest, Provenance (all 14 .s blobs + mutants), Group + End-to-End MoE Oracle ──
+
+test "quickgroup-rdna-moe: manifests, 14 dual-chip contracts, and provenance + tampered mutants" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 7), PREFILL_MOE_SPECS.len);
+
+    var blobs: [PREFILL_MOE_SPECS.len * 2]hsaco.ProvenanceBlob = undefined;
+    for (PREFILL_MOE_SPECS, 0..) |spec, i| {
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.gfx1151_rel),
+        );
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, spec.gfx1201_rel),
+        );
+        blobs[i * 2 + 0] = .{ .local_path = spec.gfx1151_rel, .bytes = spec.gfx1151_asm };
+        blobs[i * 2 + 1] = .{ .local_path = spec.gfx1201_rel, .bytes = spec.gfx1201_asm };
+    }
+
+    const pins = [_]hsaco.ProvenancePin{
+        .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
+    };
+    try hsaco.verifyProvenanceTsv(&blobs, &pins, PROVENANCE_MANIFEST);
+
+    for ([_]usize{ 0, blobs.len - 1 }) |bi| {
+        var mut_blobs = blobs;
+        const dup = try a.dupe(u8, blobs[bi].bytes);
+        defer a.free(dup);
+        dup[0] ^= 0x01;
+        mut_blobs[bi].bytes = dup;
+        try std.testing.expectError(
+            hsaco.ProvenanceError.ProvenanceSha256Mismatch,
+            hsaco.verifyProvenanceTsv(&mut_blobs, &pins, PROVENANCE_MANIFEST),
+        );
+    }
+}
+
+test "quickgroup-rdna-moe: group worklists (BM=16/32) + end-to-end IQ4_XS/Q4_K/Q5_K/Q6_K MoE pipeline" {
+    const a = std.testing.allocator;
+    const c: usize = 35; // forces one expert to span >32 tokens (multi-tile for both BM=16 and BM=32!)
+    const n_exp: usize = 16;
+    const k_in: usize = 256;
+    const ffn_n: usize = 256;
+    const n_out: usize = 64;
+
+    var prng = std.Random.DefaultPrng.init(0x5153_4d4f_455f_5046);
+    const rng = prng.random();
+
+    const topk_ids = try a.alloc(u32, c * TOP_K_EXPERTS);
+    defer a.free(topk_ids);
+    const topk_w = try a.alloc(f32, c * TOP_K_EXPERTS);
+    defer a.free(topk_w);
+
+    for (0..c) |t| {
+        // Every token routes to expert 0 (cnt[0] == 35 -> 3 tiles of BM=16, 2 tiles of BM=32)
+        // plus 7 distinct experts in 1..n_exp-1.
+        topk_ids[t * TOP_K_EXPERTS + 0] = 0;
+        topk_w[t * TOP_K_EXPERTS + 0] = 0.25;
+        for (1..TOP_K_EXPERTS) |j| {
+            topk_ids[t * TOP_K_EXPERTS + j] = @intCast(((t + j) % (n_exp - 1)) + 1);
+            topk_w[t * TOP_K_EXPERTS + j] = 0.75 / 7.0;
+        }
+    }
+
+    const einfo = try a.alloc(u32, EINFO_U32_LEN);
+    defer a.free(einfo);
+    @memset(einfo, 0);
+    const slot_tok = try a.alloc(u32, c * TOP_K_EXPERTS);
+    defer a.free(slot_tok);
+    const slot_w = try a.alloc(f32, c * TOP_K_EXPERTS);
+    defer a.free(slot_w);
+    const tok_slot = try a.alloc(u32, c * TOP_K_EXPERTS);
+    defer a.free(tok_slot);
+
+    try pfMoeGroupRef(topk_ids, topk_w, c, einfo, slot_tok, slot_w, tok_slot);
+
+    // Check exact expert-0 grouping and BM=16/BM=32 worklists.
+    try std.testing.expectEqual(@as(u32, 0), einfo[0]);
+    try std.testing.expectEqual(@as(u32, 35), einfo[1]);
+    for (0..35) |i| try std.testing.expectEqual(@as(u32, @intCast(i)), slot_tok[i]);
+    // Expert 0's BM=16 tiles: {0, 0, 16, 0}, {0, 16, 16, 0}, {0, 32, 3, 0}
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 16, 0 }, einfo[EINFO_TILES16_U32_OFF..][0..4]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 16, 16, 0 }, einfo[EINFO_TILES16_U32_OFF + 4 ..][0..4]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 32, 3, 0 }, einfo[EINFO_TILES16_U32_OFF + 8 ..][0..4]);
+    // Expert 0's BM=32 tiles: {0, 0, 32, 0}, {0, 32, 3, 0}
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 32, 0 }, einfo[EINFO_TILES32_U32_OFF..][0..4]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 32, 3, 0 }, einfo[EINFO_TILES32_U32_OFF + 4 ..][0..4]);
+    try std.testing.expect(einfo[EINFO_NTILES16_U32_OFF] >= 3);
+    try std.testing.expect(einfo[EINFO_NTILES32_U32_OFF] >= 2);
+
+    // Run full GU -> DN -> Combine pipeline with IQ4_XS + Q5_K and Q4_K + Q6_K.
+    const x_q8 = try a.alloc(u8, c * (k_in / 32) * 40);
+    defer a.free(x_q8);
+    const tmp_k = try a.alloc(f32, k_in);
+    defer a.free(tmp_k);
+    for (0..c) |t| {
+        for (tmp_k) |*v| v.* = (rng.float(f32) - 0.5) * 1.2;
+        _ = try qf.quantizeRow(.q8_1_f32, tmp_k, x_q8[t * (k_in / 32) * 40 ..][0 .. (k_in / 32) * 40]);
+    }
+
+    for ([_]struct { gu: qf.QuantFormat, dn: qf.QuantFormat }{
+        .{ .gu = .gguf_iq4_xs, .dn = .gguf_q5_k },
+        .{ .gu = .gguf_q4_k, .dn = .gguf_q6_k },
+    }) |pair| {
+        const wg_row_b = (k_in / pair.gu.blockSize()) * pair.gu.blockBytes();
+        const wd_row_b = (ffn_n / pair.dn.blockSize()) * pair.dn.blockBytes();
+        const wg = try a.alloc(u8, n_exp * ffn_n * wg_row_b);
+        defer a.free(wg);
+        const wu = try a.alloc(u8, n_exp * ffn_n * wg_row_b);
+        defer a.free(wu);
+        const wd = try a.alloc(u8, n_exp * n_out * wd_row_b);
+        defer a.free(wd);
+        for (0..n_exp * ffn_n) |r| {
+            for (tmp_k) |*v| v.* = (rng.float(f32) - 0.5) * 0.25;
+            _ = try qf.quantizeRow(pair.gu, tmp_k, wg[r * wg_row_b ..][0..wg_row_b]);
+            for (tmp_k) |*v| v.* = (rng.float(f32) - 0.5) * 0.25;
+            _ = try qf.quantizeRow(pair.gu, tmp_k, wu[r * wg_row_b ..][0..wg_row_b]);
+        }
+        for (0..n_exp * n_out) |r| {
+            for (tmp_k) |*v| v.* = (rng.float(f32) - 0.5) * 0.25;
+            _ = try qf.quantizeRow(pair.dn, tmp_k, wd[r * wd_row_b ..][0..wd_row_b]);
+        }
+
+        const h_q8 = try a.alloc(u8, c * TOP_K_EXPERTS * (ffn_n / 32) * 40);
+        defer a.free(h_q8);
+        const ypair = try a.alloc(f32, c * TOP_K_EXPERTS * n_out);
+        defer a.free(ypair);
+        const out = try a.alloc(f32, c * n_out);
+        defer a.free(out);
+
+        try pfMoeGuSwigluQ8Ref(a, x_q8, wg, wu, einfo, slot_tok, h_q8, c, k_in, ffn_n, n_exp, pair.gu);
+        try pfMoeDnWeightedRef(a, h_q8, wd, einfo, slot_w, ypair, c, ffn_n, n_out, n_exp, pair.dn);
+        try pfMoeCombineRef(out, ypair, tok_slot, c, n_out);
+
+        for (out) |v| try std.testing.expect(std.math.isFinite(v));
+    }
+
+    // Negative check: duplicate expert for a single token must fail closed.
+    topk_ids[1] = topk_ids[0];
+    try std.testing.expectError(
+        MoeRefError.DuplicateExpertForToken,
+        pfMoeGroupRef(topk_ids, topk_w, c, einfo, slot_tok, slot_w, tok_slot),
+    );
+}
