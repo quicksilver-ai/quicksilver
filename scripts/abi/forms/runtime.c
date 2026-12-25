@@ -275,7 +275,7 @@ static void f_custom_kernel(const row *r) {
 // bytes of all outputs.
 // FORM: custom_init_value seeds=0 rank=1..1 param=-
 static void f_custom_init_value(const row *r) {
-    const float values[]={NAN,-INFINITY,-3.7f,-0.0f,0.4f,300.5f,1e10f};
+    const float values[]={NAN,-NAN,__builtin_nansf("0x201234"),-INFINITY,-3.7f,-0.0f,0.4f,300.5f,1e10f};
     const int n_values=sizeof values/sizeof values[0];
     note_input(r,r->dt);
     mlx_array x=mlx_array_new_data((float[]){1},(int[]){1},1,MLX_FLOAT32);

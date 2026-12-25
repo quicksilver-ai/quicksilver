@@ -2226,6 +2226,10 @@ test "gpu: a custom kernel's init_value fills every output dtype, with and witho
         .{ .dt = .bfloat16, .size = 2, .seven = 0x40e0, .one = 0x3f80 },
         .{ .dt = .float32, .size = 4, .seven = 0x40e0_0000, .one = 0x3f80_0000 },
         .{ .dt = .float16, .size = 2, .init = std.math.nan(f32), .seven = 0x7e00, .one = 0x3c00 },
+        // Stock's host bfloat16 has one NaN; float32 keeps the bits.
+        .{ .dt = .bfloat16, .size = 2, .init = @bitCast(@as(u32, 0xffc0_0000)), .seven = 0x7fc0, .one = 0x3f80 },
+        .{ .dt = .bfloat16, .size = 2, .init = @bitCast(@as(u32, 0x7fa0_1234)), .seven = 0x7fc0, .one = 0x3f80 },
+        .{ .dt = .float32, .size = 4, .init = @bitCast(@as(u32, 0x7fa0_1234)), .seven = 0x7fa0_1234, .one = 0x3f80_0000 },
         .{ .dt = .bool_, .size = 1, .init = 0.4, .seven = 1, .one = 1 },
         .{ .dt = .uint8, .size = 1, .init = 300.5, .seven = 44, .one = 1 },
     };
