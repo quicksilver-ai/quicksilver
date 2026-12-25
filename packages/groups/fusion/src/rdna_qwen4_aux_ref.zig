@@ -18,7 +18,16 @@ pub const InitHcParams = extern struct { B: u32, dim: u32, _pad0: u32 = 0, _pad1
 pub const HcNormQ8Params = extern struct { B: u32, dim: u32, write_q8: u32, eps: f32 };
 pub const HcPreMixQ8Params = extern struct { B: u32, dim: u32, _pad0: u32 = 0, _pad1: u32 = 0 };
 pub const ScaleSiluQ8Params = extern struct { B: u32, in_stride_elems: u32, n_elems: u32, _pad: u32 = 0 };
-pub const Conv4SiluParams = extern struct { B: u32, channels: u32, write_checkpoints: u32, _pad: u32 = 0 };
+pub const Conv4SiluParams = extern struct {
+    B: u32,
+    channels: u32,
+    write_checkpoints: u32,
+    in_row_stride: u32 = 0,
+    out_row_stride: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
 pub const PleGateParams = extern struct { B: u32, dim: u32, _pad0: u32 = 0, _pad1: u32 = 0 };
 pub const QsaQkRopeParams = extern struct { B: u32, pos0: u32, rope_theta: f32, eps: f32 };
 pub const QsaIprepParams = extern struct { B: u32, pos0: u32, rope_theta: f32, eps: f32 };
@@ -49,21 +58,21 @@ pub const DfQkNormRopeParams = extern struct {
 };
 
 comptime {
-    if (@sizeOf(InitHcParams) != 16) @compileError("InitHcParams size");
-    if (@sizeOf(HcNormQ8Params) != 16) @compileError("HcNormQ8Params size");
-    if (@sizeOf(HcPreMixQ8Params) != 16) @compileError("HcPreMixQ8Params size");
-    if (@sizeOf(ScaleSiluQ8Params) != 16) @compileError("ScaleSiluQ8Params size");
-    if (@sizeOf(Conv4SiluParams) != 16) @compileError("Conv4SiluParams size");
-    if (@sizeOf(PleGateParams) != 16) @compileError("PleGateParams size");
-    if (@sizeOf(QsaQkRopeParams) != 16) @compileError("QsaQkRopeParams size");
-    if (@sizeOf(QsaIprepParams) != 16) @compileError("QsaIprepParams size");
-    if (@sizeOf(QsaPoolF16Params) != 16) @compileError("QsaPoolF16Params size");
-    if (@sizeOf(MoeRouterParams) != 16) @compileError("MoeRouterParams size");
-    if (@sizeOf(SwigluQ8Params) != 16) @compileError("SwigluQ8Params size");
-    if (@sizeOf(RowDotParams) != 16) @compileError("RowDotParams size");
-    if (@sizeOf(GemvBf16Params) != 32) @compileError("GemvBf16Params size");
-    if (@sizeOf(RmsNormQ8Params) != 16) @compileError("RmsNormQ8Params size");
-    if (@sizeOf(DfQkNormRopeParams) != 32) @compileError("DfQkNormRopeParams size");
+    if (@sizeOf(InitHcParams) != 16 or @offsetOf(InitHcParams, "dim") != 4) @compileError("InitHcParams layout");
+    if (@sizeOf(HcNormQ8Params) != 16 or @offsetOf(HcNormQ8Params, "write_q8") != 8 or @offsetOf(HcNormQ8Params, "eps") != 12) @compileError("HcNormQ8Params layout");
+    if (@sizeOf(HcPreMixQ8Params) != 16 or @offsetOf(HcPreMixQ8Params, "dim") != 4) @compileError("HcPreMixQ8Params layout");
+    if (@sizeOf(ScaleSiluQ8Params) != 16 or @offsetOf(ScaleSiluQ8Params, "in_stride_elems") != 4 or @offsetOf(ScaleSiluQ8Params, "n_elems") != 8) @compileError("ScaleSiluQ8Params layout");
+    if (@sizeOf(Conv4SiluParams) != 32 or @offsetOf(Conv4SiluParams, "write_checkpoints") != 8 or @offsetOf(Conv4SiluParams, "in_row_stride") != 12 or @offsetOf(Conv4SiluParams, "out_row_stride") != 16) @compileError("Conv4SiluParams layout");
+    if (@sizeOf(PleGateParams) != 16 or @offsetOf(PleGateParams, "dim") != 4) @compileError("PleGateParams layout");
+    if (@sizeOf(QsaQkRopeParams) != 16 or @offsetOf(QsaQkRopeParams, "pos0") != 4 or @offsetOf(QsaQkRopeParams, "rope_theta") != 8 or @offsetOf(QsaQkRopeParams, "eps") != 12) @compileError("QsaQkRopeParams layout");
+    if (@sizeOf(QsaIprepParams) != 16 or @offsetOf(QsaIprepParams, "pos0") != 4 or @offsetOf(QsaIprepParams, "rope_theta") != 8 or @offsetOf(QsaIprepParams, "eps") != 12) @compileError("QsaIprepParams layout");
+    if (@sizeOf(QsaPoolF16Params) != 16 or @offsetOf(QsaPoolF16Params, "n_blocks") != 4) @compileError("QsaPoolF16Params layout");
+    if (@sizeOf(MoeRouterParams) != 16 or @offsetOf(MoeRouterParams, "B") != 0) @compileError("MoeRouterParams layout");
+    if (@sizeOf(SwigluQ8Params) != 16 or @offsetOf(SwigluQ8Params, "write_q8") != 4) @compileError("SwigluQ8Params layout");
+    if (@sizeOf(RowDotParams) != 16 or @offsetOf(RowDotParams, "K") != 4 or @offsetOf(RowDotParams, "out_stride_elems") != 8) @compileError("RowDotParams layout");
+    if (@sizeOf(GemvBf16Params) != 32 or @offsetOf(GemvBf16Params, "K") != 8 or @offsetOf(GemvBf16Params, "y_stride_elems") != 12 or @offsetOf(GemvBf16Params, "x_stride_elems") != 16) @compileError("GemvBf16Params layout");
+    if (@sizeOf(RmsNormQ8Params) != 16 or @offsetOf(RmsNormQ8Params, "write_q8") != 8 or @offsetOf(RmsNormQ8Params, "eps") != 12) @compileError("RmsNormQ8Params layout");
+    if (@sizeOf(DfQkNormRopeParams) != 32 or @offsetOf(DfQkNormRopeParams, "mode") != 8 or @offsetOf(DfQkNormRopeParams, "rope_theta") != 12 or @offsetOf(DfQkNormRopeParams, "eps") != 16) @compileError("DfQkNormRopeParams layout");
 }
 
 // ── Exact Freestanding IEEE-754 Helpers (bit-identical to `.qk.hpp`) ────────
@@ -263,7 +272,12 @@ pub fn scaleSiluQ8Ref(out_q8: []u8, in_f32: []const f32, p: ScaleSiluQ8Params) E
 pub fn conv4SiluRef(qkv_out: []f32, qkv_in: []const f32, state_in: []const f32, w_f32: []const f32, state_out: []f32, p: Conv4SiluParams) Error!void {
     if (p.B == 0 or p.channels == 0) return Error.InvalidShape;
     const C: usize = p.channels;
-    if (qkv_out.len < @as(usize, p.B) * C or qkv_in.len < @as(usize, p.B) * C or state_in.len < 3 * C or w_f32.len < 4 * C) return Error.InvalidShape;
+    const in_stride: usize = if (p.in_row_stride != 0) p.in_row_stride else C;
+    const out_stride: usize = if (p.out_row_stride != 0) p.out_row_stride else C;
+    if (in_stride < C or out_stride < C) return Error.InvalidShape;
+    if (qkv_in.len < (@as(usize, p.B) - 1) * in_stride + C) return Error.InvalidShape;
+    if (qkv_out.len < (@as(usize, p.B) - 1) * out_stride + C) return Error.OutputTooSmall;
+    if (state_in.len < 3 * C or w_f32.len < 4 * C) return Error.InvalidShape;
     const need_st = if (p.write_checkpoints != 0) @as(usize, p.B) * 3 * C else 3 * C;
     if (state_out.len < need_st) return Error.OutputTooSmall;
     for (0..C) |ch| {
@@ -275,8 +289,8 @@ pub fn conv4SiluRef(qkv_out: []f32, qkv_in: []const f32, state_in: []const f32, 
         var s1 = state_in[1 * C + ch];
         var s2 = state_in[2 * C + ch];
         for (0..p.B) |t| {
-            const x = qkv_in[t * C + ch];
-            qkv_out[t * C + ch] = auxSiluF32(((w0 * s0 + w1 * s1) + w2 * s2) + w3 * x);
+            const x = qkv_in[t * in_stride + ch];
+            qkv_out[t * out_stride + ch] = auxSiluF32(((w0 * s0 + w1 * s1) + w2 * s2) + w3 * x);
             s0 = s1;
             s1 = s2;
             s2 = x;
@@ -297,6 +311,7 @@ pub fn conv4SiluRef(qkv_out: []f32, qkv_in: []const f32, state_in: []const f32, 
 pub fn pleGateRef(gated_out: []f32, key_n: []const f32, query_n: []const f32, value_in: []const f32, p: PleGateParams) Error!void {
     if (p.B == 0 or p.dim == 0 or (p.dim & 255) != 0) return Error.InvalidShape;
     if (gated_out.len < @as(usize, p.B) * 4 * p.dim or key_n.len < @as(usize, p.B) * 4 * p.dim or query_n.len < @as(usize, p.B) * 4 * p.dim or value_in.len < @as(usize, p.B) * p.dim) return Error.InvalidShape;
+    const inv_sqrt_dim: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(p.dim)));
     for (0..@as(usize, p.B) * 4) |tgid| {
         const tok = tgid >> 2;
         const sb = tgid * p.dim;
@@ -308,9 +323,10 @@ pub fn pleGateRef(gated_out: []f32, key_n: []const f32, query_n: []const f32, va
             while (col < p.dim) : (col += 256) dot = dot + key_n[sb + col] * query_n[sb + col];
             s_red[tid] = dot;
         }
-        const s = treeSum(&s_red) / @sqrt(@as(f32, @floatFromInt(p.dim)));
+        const s = treeSum(&s_red) * inv_sqrt_dim;
         const abs_s = @abs(s);
-        const mag = @sqrt(@max(abs_s, @as(f32, 1e-6)));
+        const clamped: f32 = if (abs_s > 1e-6) abs_s else 1e-6;
+        const mag = clamped * (1.0 / @sqrt(clamped));
         const signed_mag: f32 = if (s > 0.0) mag else if (s < 0.0) -mag else 0.0;
         const gate = auxSigmoidF32(signed_mag);
         for (0..p.dim) |col| gated_out[sb + col] = value_in[vb + col] * gate;
@@ -570,7 +586,7 @@ pub fn dfQkNormRopeRef(
         const pos = p.pos0 + @as(u32, @intCast(tok));
         for (0..n_h) |h| {
             const is_q = (p.mode == 0 and h < 16);
-            const kvh = if (p.mode == 0) h - 16 else h;
+            const kvh = if (is_q) 0 else if (p.mode == 0) h - 16 else h;
             var s_red: [128]f32 = undefined;
             var normed: [128]f32 = undefined;
             for (0..128) |d| {
@@ -793,4 +809,58 @@ test "rdna_qwen4_aux: end-to-end CPU references for HC, conv4, PLE gate, QSA pre
     @memset(df_v, 0.75);
     try dfQkNormRopeRef(df_q, df_k, df_v, df_kr, df_vr, &norm128, &norm128, .{ .B = 1, .pos0 = 5, .mode = 1, .rope_theta = 1e7, .eps = 1e-6 });
     try std.testing.expectEqual(@as(f32, 0.75), df_vr[5 * 2 * 128]);
+
+    // 6. A3 regression: dfQkNormRopeRef mode=0 must not underflow usize for h < 16 and updates Q & K in place.
+    @memset(df_q, 0.5);
+    @memset(df_k, 0.25);
+    try dfQkNormRopeRef(df_q, df_k, df_v, df_kr, df_vr, &norm128, &norm128, .{ .B = 1, .pos0 = 7, .mode = 0, .rope_theta = 1e7, .eps = 1e-6 });
+    try std.testing.expect(std.math.isFinite(df_q[0]) and std.math.isFinite(df_k[0]));
+
+    // 7. A2 regression: conv4SiluRef with strided QKVZ input (in_row_stride > channels) matches packed channels.
+    const SC: usize = 320;
+    const S_IN: usize = 384;
+    const s_in = try a.alloc(f32, 3 * S_IN);
+    defer a.free(s_in);
+    const s_packed = try a.alloc(f32, 3 * SC);
+    defer a.free(s_packed);
+    for (0..3) |t| {
+        for (0..S_IN) |c_i| {
+            const v = (rng.float(f32) - 0.5) * 2.0;
+            s_in[t * S_IN + c_i] = v;
+            if (c_i < SC) s_packed[t * SC + c_i] = v;
+        }
+    }
+    const s_st0 = try a.alloc(f32, 3 * SC);
+    defer a.free(s_st0);
+    const s_cw = try a.alloc(f32, 4 * SC);
+    defer a.free(s_cw);
+    for (s_st0) |*v| v.* = (rng.float(f32) - 0.5);
+    for (s_cw) |*v| v.* = (rng.float(f32) - 0.5);
+    const s_out_a = try a.alloc(f32, 3 * SC);
+    defer a.free(s_out_a);
+    const s_out_b = try a.alloc(f32, 3 * SC);
+    defer a.free(s_out_b);
+    const s_st_a = try a.alloc(f32, 3 * SC);
+    defer a.free(s_st_a);
+    const s_st_b = try a.alloc(f32, 3 * SC);
+    defer a.free(s_st_b);
+    try conv4SiluRef(s_out_a, s_in, s_st0, s_cw, s_st_a, .{ .B = 3, .channels = SC, .write_checkpoints = 0, .in_row_stride = S_IN, .out_row_stride = SC });
+    try conv4SiluRef(s_out_b, s_packed, s_st0, s_cw, s_st_b, .{ .B = 3, .channels = SC, .write_checkpoints = 0 });
+    try std.testing.expectEqualSlices(f32, s_out_b, s_out_a);
+    try std.testing.expectEqualSlices(f32, s_st_b, s_st_a);
+
+    // 8. A5 & scale_silu non-256-multiple shapes (n_elems = 300 for swiglu Q8, n_elems = 96 for scale_silu).
+    const sw_g = try a.alloc(f32, 300);
+    defer a.free(sw_g);
+    const sw_u = try a.alloc(f32, 300);
+    defer a.free(sw_u);
+    for (sw_g) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+    for (sw_u) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+    const sw_q8_300 = try a.alloc(u8, 10 * 40);
+    defer a.free(sw_q8_300);
+    try swigluQ8Ref(null, sw_g, sw_u, sw_q8_300, .{ .n_elems = 300, .write_q8 = 1 });
+
+    const ss_q8_96 = try a.alloc(u8, B * 3 * 40);
+    defer a.free(ss_q8_96);
+    try scaleSiluQ8Ref(ss_q8_96, cur, .{ .B = B, .in_stride_elems = D, .n_elems = 96 });
 }

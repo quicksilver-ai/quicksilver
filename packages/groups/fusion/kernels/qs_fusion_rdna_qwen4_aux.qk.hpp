@@ -61,9 +61,13 @@ struct QsConv4SiluParams {
     qs_u32 B;
     qs_u32 channels;
     qs_u32 write_checkpoints;
-    qs_u32 _pad;
+    qs_u32 in_row_stride;
+    qs_u32 out_row_stride;
+    qs_u32 _pad0;
+    qs_u32 _pad1;
+    qs_u32 _pad2;
 };
-QS_STATIC_ASSERT(sizeof(QsConv4SiluParams) == 16, "QsConv4SiluParams size");
+QS_STATIC_ASSERT(sizeof(QsConv4SiluParams) == 32, "QsConv4SiluParams size");
 
 struct QsPleGateParams {
     qs_u32 B;
@@ -267,7 +271,8 @@ QS_FUNC QS_FORCEINLINE void qs_aux_store_q8_1_block(
     qs_u64 block_byte_off,
     qs_u32 lane,
     float val,
-    QS_SHARED_PTR(float) s_buf32
+    QS_SHARED_PTR(float) s_buf32,
+    bool active_write
 ) {
     const float xf = qs_q8_1_f32_sanitize_lane(val);
     s_buf32[lane] = qs_fabs(xf);
@@ -281,6 +286,7 @@ QS_FUNC QS_FORCEINLINE void qs_aux_store_q8_1_block(
     }
     const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(s_buf32[0]);
     const qs_i8 qi = qs_round_rne_clamp_i8(xf * sc.inv);
+    QS_BARRIER_TG();
 
     s_buf32[lane] = (float)((int)qi);
     QS_BARRIER_TG();
@@ -288,12 +294,14 @@ QS_FUNC QS_FORCEINLINE void qs_aux_store_q8_1_block(
         if (lane < off) s_buf32[lane] = s_buf32[lane] + s_buf32[lane + off];
         QS_BARRIER_TG();
     }
-    if (lane == 0u) {
-        QS_GLOBAL_PTR(float) hdr = (QS_GLOBAL_PTR(float))&out_q8[block_byte_off];
-        hdr[0] = sc.d;
-        hdr[1] = qs_q8_1_f32_compute_sum(sc.d, s_buf32[0]);
+    if (active_write) {
+        if (lane == 0u) {
+            QS_GLOBAL_PTR(float) hdr = (QS_GLOBAL_PTR(float))&out_q8[block_byte_off];
+            hdr[0] = sc.d;
+            hdr[1] = qs_q8_1_f32_compute_sum(sc.d, s_buf32[0]);
+        }
+        out_q8[block_byte_off + 8u + (qs_u64)lane] = (qs_u8)qi;
     }
-    out_q8[block_byte_off + 8u + (qs_u64)lane] = (qs_u8)qi;
     QS_BARRIER_TG();
 }
 
@@ -336,7 +344,7 @@ QS_KERNEL qs_fusion_hc_norm_q8_f32(
 
     const qs_u32 tgid = QS_TG1_IDX();
     const qs_u32 tid = QS_THREAD_IDX_FLAT();
-    if (tgid >= p.B * 4u || tid >= 256u || p.dim == 0u) return;
+    if (tgid >= p.B * 4u || tid >= 256u || p.dim == 0u || (p.dim & 255u) != 0u) return;
 
     const qs_u32 c = tgid & 3u;
     const qs_u64 x_base = (qs_u64)tgid * (qs_u64)p.dim;
@@ -366,7 +374,7 @@ QS_KERNEL qs_fusion_hc_norm_q8_f32(
         out_f32[x_base + (qs_u64)col] = y;
         if (p.write_q8 != 0u) {
             const qs_u64 boff = q8_base + (qs_u64)((base_col >> 5u) + grp) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
-            qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_red[grp * 32u]);
+            qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_red[grp * 32u], true);
         }
     }
 }
@@ -389,7 +397,7 @@ QS_KERNEL qs_fusion_hc_pre_mix_q8_f32(
     const qs_u32 wgs_per_tok = p.dim >> 8u;
     const qs_u32 tgid = QS_TG1_IDX();
     const qs_u32 tid = QS_THREAD_IDX_FLAT();
-    if (wgs_per_tok == 0u || tid >= 256u) return;
+    if (wgs_per_tok == 0u || (p.dim & 255u) != 0u || tid >= 256u) return;
     const qs_u32 tok = tgid / wgs_per_tok;
     const qs_u32 wg = tgid - tok * wgs_per_tok;
     if (tok >= p.B) return;
@@ -407,12 +415,12 @@ QS_KERNEL qs_fusion_hc_pre_mix_q8_f32(
     const qs_u32 grp = tid >> 5u;
     const qs_u32 lane = tid & 31u;
     const qs_u64 boff = ((qs_u64)tok * (qs_u64)(p.dim >> 5u) + (qs_u64)(wg * 8u + grp)) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
-    qs_aux_store_q8_1_block(cur_q8, boff, lane, y, &s_qbuf[grp * 32u]);
+    qs_aux_store_q8_1_block(cur_q8, boff, lane, y, &s_qbuf[grp * 32u], true);
 }
 
 // ---------------------------------------------------------------------------
 // 4. HC Bottleneck Scale(0.25) + SiLU -> Q8_1 (`qs_fusion_scale_silu_q8_f32`)
-//    Grid: (B, 1, 1), TG: (256, 1, 1). n_elems = 256 (8 Q8_1 blocks = 320 B/tok).
+//    Grid: (B, 1, 1), TG: (256, 1, 1). n_elems in {32, 64, ..., 256}.
 // ---------------------------------------------------------------------------
 QS_KERNEL qs_fusion_scale_silu_q8_f32(
     QS_BUF_OUT(qs_u8, out_q8, 0),
@@ -424,19 +432,22 @@ QS_KERNEL qs_fusion_scale_silu_q8_f32(
 
     const qs_u32 tok = QS_TG1_IDX();
     const qs_u32 tid = QS_THREAD_IDX_FLAT();
-    if (tok >= p.B || tid >= p.n_elems || tid >= 256u) return;
+    if (tok >= p.B || tid >= 256u || p.n_elems == 0u || (p.n_elems & 31u) != 0u || p.n_elems > 256u) return;
 
-    const float x = in_f32[(qs_u64)tok * (qs_u64)p.in_stride_elems + (qs_u64)tid] * 0.25f;
-    const float y = qs_silu_freestanding_f32(x);
+    const bool active = (tid < p.n_elems);
+    const float y = active
+        ? qs_silu_freestanding_f32(in_f32[(qs_u64)tok * (qs_u64)p.in_stride_elems + (qs_u64)tid] * 0.25f)
+        : 0.0f;
     const qs_u32 grp = tid >> 5u;
     const qs_u32 lane = tid & 31u;
     const qs_u64 boff = ((qs_u64)tok * (qs_u64)(p.n_elems >> 5u) + (qs_u64)grp) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
-    qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_qbuf[grp * 32u]);
+    qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_qbuf[grp * 32u], active);
 }
 
 // ---------------------------------------------------------------------------
 // 5. GDN Causal Depthwise Conv1d (k=4, hist=3) + SiLU (`qs_fusion_conv4_silu_f32`)
-//    Supports B=1..512 (prefill) or B=1..8 with per-token rollback checkpoints.
+//    Supports B=1..512 (prefill) or B=1..8 with per-token rollback checkpoints,
+//    plus independent `in_row_stride` / `out_row_stride` (e.g. 12288 QKVZ -> 8192 QKV).
 //    Grid: (ceil(channels / 256), 1, 1), TG: (256, 1, 1)
 // ---------------------------------------------------------------------------
 QS_KERNEL qs_fusion_conv4_silu_f32(
@@ -452,6 +463,8 @@ QS_KERNEL qs_fusion_conv4_silu_f32(
     if (ch >= p.channels) return;
 
     const qs_u64 C = (qs_u64)p.channels;
+    const qs_u64 in_stride = (p.in_row_stride != 0u) ? (qs_u64)p.in_row_stride : C;
+    const qs_u64 out_stride = (p.out_row_stride != 0u) ? (qs_u64)p.out_row_stride : C;
     const float w0 = w_f32[(qs_u64)ch * 4u + 0u];
     const float w1 = w_f32[(qs_u64)ch * 4u + 1u];
     const float w2 = w_f32[(qs_u64)ch * 4u + 2u];
@@ -462,9 +475,9 @@ QS_KERNEL qs_fusion_conv4_silu_f32(
     float s2 = state_in[2u * C + (qs_u64)ch];
 
     for (qs_u32 t = 0u; t < p.B; ++t) {
-        const float x = qkv_in[(qs_u64)t * C + (qs_u64)ch];
+        const float x = qkv_in[(qs_u64)t * in_stride + (qs_u64)ch];
         const float y = ((w0 * s0 + w1 * s1) + w2 * s2) + w3 * x;
-        qkv_out[(qs_u64)t * C + (qs_u64)ch] = qs_silu_freestanding_f32(y);
+        qkv_out[(qs_u64)t * out_stride + (qs_u64)ch] = qs_silu_freestanding_f32(y);
         s0 = s1;
         s1 = s2;
         s2 = x;
@@ -784,9 +797,8 @@ QS_KERNEL qs_fusion_swiglu_q8_f32(
         const qs_u32 grp = tid >> 5u;
         const qs_u32 lane = tid & 31u;
         const qs_u32 blk = QS_TG1_IDX() * 8u + grp;
-        if (blk * 32u < p.n_elems) {
-            qs_aux_store_q8_1_block(out_q8, (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32, lane, y, &s_qbuf[grp * 32u]);
-        }
+        const bool active_blk = (blk * 32u < p.n_elems);
+        qs_aux_store_q8_1_block(out_q8, (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32, lane, y, &s_qbuf[grp * 32u], active_blk);
     }
 }
 
@@ -896,7 +908,7 @@ QS_KERNEL qs_fusion_rmsnorm_q8_f32(
 
     const qs_u32 tok = QS_TG1_IDX();
     const qs_u32 tid = QS_THREAD_IDX_FLAT();
-    if (tok >= p.B || tid >= 256u || p.dim == 0u) return;
+    if (tok >= p.B || tid >= 256u || p.dim == 0u || (p.dim & 255u) != 0u) return;
 
     const qs_u64 x_base = (qs_u64)tok * (qs_u64)p.dim;
     float sq = 0.0f;
@@ -923,7 +935,7 @@ QS_KERNEL qs_fusion_rmsnorm_q8_f32(
         out_f32[x_base + (qs_u64)col] = y;
         if (p.write_q8 != 0u) {
             const qs_u64 boff = q8_base + (qs_u64)((base_col >> 5u) + grp) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
-            qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_red[grp * 32u]);
+            qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_red[grp * 32u], true);
         }
     }
 }
@@ -958,7 +970,7 @@ QS_KERNEL qs_fusion_df_qk_norm_rope_f32(
 
     const qs_u32 pos = p.pos0 + tok;
     const bool is_q = (p.mode == 0u && h < 16u);
-    const qs_u32 kvh = (p.mode == 0u) ? (h - 16u) : h;
+    const qs_u32 kvh = is_q ? 0u : ((p.mode == 0u) ? (h - 16u) : h);
 
     float x = 0.0f;
     float w = 0.0f;
