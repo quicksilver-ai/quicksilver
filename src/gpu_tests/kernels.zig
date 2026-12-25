@@ -3129,6 +3129,20 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         const op_gxf = try case.input("gxf", .float32, &.{@intCast(gxf.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &gxf } });
         const op_gyf = try case.inout("gyf", .float32, &.{11 * 20}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &gyf_init } });
 
+        // B == 1 fast path + tail coverage (K = 295 = 2*128 main loop + 39 non-multiple-of-32 tail)
+        var gw_b1: [16 * 295]u16 = undefined;
+        var gwf_b1: [16 * 295]f32 = undefined;
+        var gx_b1: [295]f32 = undefined;
+        for (&gw_b1) |*v| v.* = @as(u16, @truncate(@as(u32, @bitCast(rng.nextUnitF32())) >> 16));
+        for (&gwf_b1) |*v| v.* = rng.nextUnitF32();
+        for (&gx_b1) |*v| v.* = rng.nextUnitF32();
+        const pgv_b1: ref.GemvBf16Params = .{ .B = 1, .M = 16, .K = 295, .x_stride_elems = 295, .y_stride_elems = 16 };
+        const op_gw_b1 = try case.input("gw_b1", .uint16, &.{@intCast(gw_b1.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &gw_b1 } });
+        const op_gwf_b1 = try case.input("gwf_b1", .float32, &.{@intCast(gwf_b1.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &gwf_b1 } });
+        const op_gx_b1 = try case.input("gx_b1", .float32, &.{@intCast(gx_b1.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &gx_b1 } });
+        const op_gy_b1 = try case.output("gy_b1", .float32, &.{16}, .{ .layout = .packed_no_contract });
+        const op_gyf_b1 = try case.output("gyf_b1", .float32, &.{16}, .{ .layout = .packed_no_contract });
+
         const op_rnx = try case.input("rnx", .float32, &.{2 * 512}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = rn_x } });
         const op_rnw = try case.input("rnw", .float32, &.{512}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = rn_w } });
         const op_rno1 = try case.output("rno1", .float32, &.{2 * 512}, .{ .layout = .packed_no_contract });
@@ -3249,6 +3263,20 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         try enc.setValue(ref.GemvBf16Params, &pgvf, 3);
         try enc.launchThreadgroups(tt, .{ 16, 1, 1 }, .{ 32, 1, 1 });
 
+        try enc.bindPipeline(tt, pso_gemv_bf16);
+        try enc.setTensor(op_gy_b1.tensor, 0);
+        try enc.setTensorReadOnly(op_gw_b1.tensor, 1);
+        try enc.setTensorReadOnly(op_gx_b1.tensor, 2);
+        try enc.setValue(ref.GemvBf16Params, &pgv_b1, 3);
+        try enc.launchThreadgroups(tt, .{ 16, 1, 1 }, .{ 32, 1, 1 });
+
+        try enc.bindPipeline(tt, pso_gemv_f32);
+        try enc.setTensor(op_gyf_b1.tensor, 0);
+        try enc.setTensorReadOnly(op_gwf_b1.tensor, 1);
+        try enc.setTensorReadOnly(op_gx_b1.tensor, 2);
+        try enc.setValue(ref.GemvBf16Params, &pgv_b1, 3);
+        try enc.launchThreadgroups(tt, .{ 16, 1, 1 }, .{ 32, 1, 1 });
+
         try enc.bindPipeline(tt, pso_rmsnorm);
         try enc.setTensor(op_rno1.tensor, 0);
         try enc.setTensorReadOnly(op_rnx.tensor, 1);
@@ -3361,6 +3389,14 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         var exp_gyf: [11 * 20]f32 = @splat(-7.25);
         try ref.gemvF32Ref(&exp_gyf, &gwf, &gxf, pgvf);
         try op_gyf.expectEqual(f32, &exp_gyf);
+
+        var exp_gy_b1: [16]f32 = undefined;
+        try ref.gemvBf16Ref(&exp_gy_b1, &gw_b1, &gx_b1, pgv_b1);
+        try op_gy_b1.expectEqual(f32, &exp_gy_b1);
+
+        var exp_gyf_b1: [16]f32 = undefined;
+        try ref.gemvF32Ref(&exp_gyf_b1, &gwf_b1, &gx_b1, pgv_b1);
+        try op_gyf_b1.expectEqual(f32, &exp_gyf_b1);
 
         const exp_rn1 = try allocator.alloc(f32, 2 * 512);
         defer allocator.free(exp_rn1);

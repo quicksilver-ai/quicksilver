@@ -407,6 +407,8 @@ pub const Buffer = struct {
     ///
     /// - `logical_len` is preserved as `Buffer.len` (exact requested bytes, even when not a multiple
     ///   of the VM page size), while `GpuHold.len` and `pre_lease` track the page-aligned physical size.
+    /// - The backing anonymous VM mapping is marked `VM_INHERIT_NONE` by `fsopen.mapAnonymous` so
+    ///   a host `fork()` does not walk multi-GiB wired weight pages (a non-`exec` child must not touch it).
     /// - Caller must pre-admit `alignUp(logical_len, page)` into `pre_lease` (`MemoryLedger` admission);
     ///   ownership of `pre_lease.*` transfers into `GpuHold.owned_lease` on success.
     /// - Returns `Error.UnsupportedOperation` on non-macOS, non-Metal, mock VTables without NoCopy, or

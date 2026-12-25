@@ -105,6 +105,7 @@ const checked_names = [_][]const u8{
     "mlx_fast_metal_kernel",
     "mlx_fast_metal_kernel_config",
     "mlx_fft_norm",
+    "mlx_io_gguf",
     "mlx_io_reader",
     "mlx_io_vtable",
     "mlx_io_writer",
@@ -163,6 +164,7 @@ pub fn main(init: std.process.Init) !void {
     try emitCtxStruct(gpa, &out, "mlx_fast_metal_kernel", abi_types.mlx_fast_metal_kernel);
     try emitCtxStruct(gpa, &out, "mlx_fast_metal_kernel_config", abi_types.mlx_fast_metal_kernel_config);
     try emitEnum(gpa, &out, "mlx_fft_norm", abi_types.mlx_fft_norm);
+    try emitCtxStruct(gpa, &out, "mlx_io_gguf", abi_types.mlx_io_gguf);
     try emitCtxStruct(gpa, &out, "mlx_io_reader", abi_types.mlx_io_reader);
     try emitStruct(gpa, &out, "mlx_io_vtable", abi_types.mlx_io_vtable, &.{
         .{ .name = "is_open", .offset = @offsetOf(abi_types.mlx_io_vtable, "is_open"), .size = @sizeOf(@FieldType(abi_types.mlx_io_vtable, "is_open")) },

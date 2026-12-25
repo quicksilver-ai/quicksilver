@@ -1957,7 +1957,20 @@ pub fn validateSubdirContained(
 /// Runs the paranoid static supply-chain security scanner in package mode (skips nothing)
 /// over `target_path` and fails closed on any HIGH finding.
 pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: []const u8) FetchError!void {
-    return scanPackage(allocator, target_path, dep_name, null);
+    return scanPackage(allocator, target_path, dep_name, null, null);
+}
+
+/// Runs the paranoid security scanner for `qpk publish` on the root package tree, applying
+/// content-pinned root-only `security.waive:` entries to text-heuristic findings only.
+/// Structural, symlink, special-file, unexpected-binary, bidi, NUL, unsafe/spoofed-weight,
+/// and unreadable/oversized findings are never waived.
+pub fn runParanoidScanWithWaivers(
+    allocator: Allocator,
+    target_path: []const u8,
+    pkg_name: []const u8,
+    security_policy: ?*const scanner.SecurityPolicy,
+) FetchError!void {
+    return scanPackage(allocator, target_path, pkg_name, null, security_policy);
 }
 
 // At most the single declared entrypoint shared library produced by an approved build
@@ -2051,11 +2064,21 @@ fn verifyBuiltSharedLibrary(
     return true;
 }
 
+fn relativeScanPath(target_path: []const u8, finding_path: []const u8) ?[]const u8 {
+    const trimmed_root = std.mem.trimEnd(u8, target_path, "/");
+    if (trimmed_root.len == 0) return null;
+    if (!std.mem.startsWith(u8, finding_path, trimmed_root)) return null;
+    const rest = finding_path[trimmed_root.len..];
+    if (rest.len < 2 or rest[0] != '/') return null;
+    return rest[1..];
+}
+
 fn scanPackage(
     allocator: Allocator,
     target_path: []const u8,
     dep_name: []const u8,
     built_library: ?[]const u8,
+    security_policy: ?*const scanner.SecurityPolicy,
 ) FetchError!void {
     var rep = scanner.scanPath(allocator, target_path, .package) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
@@ -2063,21 +2086,93 @@ fn scanPackage(
     };
     defer rep.deinit();
 
-    var exempt_idx: ?usize = null;
+    var waived_flags = try allocator.alloc(bool, rep.findings.items.len);
+    defer allocator.free(waived_flags);
+    @memset(waived_flags, false);
+
     if (built_library) |expected| {
         for (rep.findings.items, 0..) |f, i| {
             if (f.severity == .high and std.mem.eql(u8, f.rule, "unexpected-native-binary") and
                 std.mem.eql(u8, f.path, expected))
             {
                 rep.high_count -= 1;
-                exempt_idx = i;
+                waived_flags[i] = true;
                 break;
             }
         }
     }
+
+    if (security_policy) |pol| {
+        if (pol.waive.items.len > 0) {
+            const waiver_counts = try allocator.alloc(usize, pol.waive.items.len);
+            defer allocator.free(waiver_counts);
+            @memset(waiver_counts, 0);
+
+            if (rep.high_count > 0) {
+                var root_dir = store.Dir.openPath(allocator, target_path) catch return FetchError.SecurityScanFailed;
+                defer root_dir.close();
+
+                var digest_cache: std.StringHashMapUnmanaged(?[64]u8) = .empty;
+                defer {
+                    var cit = digest_cache.keyIterator();
+                    while (cit.next()) |k| allocator.free(k.*);
+                    digest_cache.deinit(allocator);
+                }
+
+                for (rep.findings.items, 0..) |f, i| {
+                    if (waived_flags[i] or f.severity != .high or !f.waivable) continue;
+                    const rel = relativeScanPath(target_path, f.path) orelse continue;
+                    if (!pol.hasWaiverForPath(rel)) continue;
+
+                    const sha_opt: ?[64]u8 = if (digest_cache.get(rel)) |cached|
+                        cached
+                    else blk_hash: {
+                        const bytes_opt = fsopen.readOptional(allocator, root_dir.fd, rel, .{
+                            .source = .project,
+                            .max_bytes = 64 * 1024 * 1024,
+                        }) catch |err| switch (err) {
+                            fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+                            else => return FetchError.SecurityScanFailed,
+                        };
+                        const computed: ?[64]u8 = if (bytes_opt) |bytes| blk_c: {
+                            defer allocator.free(bytes);
+                            var digest: [32]u8 = undefined;
+                            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+                            break :blk_c std.fmt.bytesToHex(digest, .lower);
+                        } else null;
+                        const key_dup = try allocator.dupe(u8, rel);
+                        errdefer allocator.free(key_dup);
+                        try digest_cache.put(allocator, key_dup, computed);
+                        break :blk_hash computed;
+                    };
+                    const sha_hex = sha_opt orelse continue;
+                    for (pol.waive.items, 0..) |*wv, wi| {
+                        if (std.mem.eql(u8, wv.path, rel) and std.ascii.eqlIgnoreCase(wv.sha256, &sha_hex)) {
+                            waived_flags[i] = true;
+                            rep.high_count -= 1;
+                            waiver_counts[wi] += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for (pol.waive.items, 0..) |*wv, wi| {
+                if (waiver_counts[wi] > 0) {
+                    std.debug.print(
+                        "qpk: [SECURITY WAIVED] {s}:{s} (sha256={s}, {d} text finding(s)): {s}\n",
+                        .{ dep_name, wv.path, wv.sha256[0..@min(wv.sha256.len, 12)], waiver_counts[wi], wv.reason },
+                    );
+                } else {
+                    std.debug.print("qpk: [SECURITY NOTE] unused waiver {s}\n", .{wv.path});
+                }
+            }
+        }
+    }
+
     if (rep.high_count > 0) {
         for (rep.findings.items, 0..) |f, i| {
-            if (exempt_idx != null and i == exempt_idx.?) continue;
+            if (waived_flags[i]) continue;
             if (f.severity == .high) {
                 if (f.line > 0) {
                     std.debug.print("qpk: [HIGH] {s}:{d} ({s}): {s}\n", .{ f.path, f.line, f.rule, f.detail });
@@ -4268,7 +4363,7 @@ pub fn installDepWithOptions(
     if (wrote_adapter_files) {
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
         try runParanoidScan(allocator, install_rel, dep.name);
-        try scanPackage(allocator, install_rel, dep.name, null);
+        try scanPackage(allocator, install_rel, dep.name, null, null);
     }
 
     const effective_build = manifest.resolveBuildCommand(.{
@@ -4508,7 +4603,7 @@ pub fn installDepWithOptions(
                 }
             }
         }
-        try scanPackage(allocator, install_rel, dep.name, built_library);
+        try scanPackage(allocator, install_rel, dep.name, built_library, null);
     }
     if (dep.kind == .backend) {
         try validateBackendLibraries(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
@@ -10390,6 +10485,26 @@ test "error-path: verifyBuiltSharedLibrary, selectExpectedBuiltLibraryAlloc" {
             }
         }
     }.runCheck, .{ pkg_rel, dep_sel });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: runParanoidScanWithWaivers" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "clean.txt", .data = "hello\n" });
+    const clean_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(clean_rel);
+
+    try std.testing.expectError(FetchError.SecurityScanFailed, runParanoidScanWithWaivers(gpa, ".zig-cache/tmp/nonexistent-waiver-dir-xyz", "demo", null));
+    const runs = try qsgate.run(struct {
+        fn check(a: Allocator, path: []const u8) !void {
+            try runParanoidScanWithWaivers(a, path, "demo", null);
+        }
+    }.check, .{clean_rel});
     try std.testing.expect(runs >= 2);
 }
 

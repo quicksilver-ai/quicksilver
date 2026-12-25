@@ -1012,9 +1012,9 @@ static void f_f64_shape_1484(const row *r) {
     release(b); release(a);
 }
 
-// FORM: f64_matmul_conv_1484 seeds=2 rank=2..2 param=0..13
+// FORM: f64_matmul_conv_1484 seeds=2 rank=2..2 param=0..20
 static void f_f64_matmul_conv_1484(const row *r) {
-    note_input(r,MLX_FLOAT64);
+    note_input(r,(r->param==19||r->param==20)?MLX_FLOAT32:MLX_FLOAT64);
     switch(r->param){
         case 0: {
             mlx_array a=make_f64((int[]){3,5},2,r->seeds[0],false);
@@ -1123,6 +1123,72 @@ static void f_f64_matmul_conv_1484(const row *r) {
             mlx_array w=make_f64((int[]){2,2,2,2,4},5,r->seeds[1],false);
             RUN(mlx_conv_general(&y,a,w,(int[]){1,1,1},3,(int[]){0,0,0},3,(int[]){0,0,0},3,(int[]){2,1,1},3,(int[]){1,1,1},3,1,false,cpu_s));
             release(w); release(a);
+            break;
+        }
+        case 14: {
+            // Mixed float64 @ complex64 on CPU stream (matches test_linalg::test_eig).
+            double av[4]={1.0,1.0,3.0,4.0};
+            float bv[8]={0.5f,-0.25f,1.25f,0.75f,-0.5f,2.0f,0.25f,-1.5f};
+            mlx_array a=mlx_array_new_data(av,(int[]){2,2},2,MLX_FLOAT64);
+            mlx_array b=mlx_array_new_data(bv,(int[]){2,2},2,MLX_COMPLEX64);
+            RUN(mlx_matmul(&y,a,b,cpu_s));
+            release(b); release(a);
+            break;
+        }
+        case 15: {
+            // Mixed complex64 @ float64 on CPU stream.
+            float av[12]={1.0f,-0.5f,2.0f,0.25f,-1.5f,0.75f, 0.5f,1.5f,-0.25f,-1.0f,3.0f,0.5f};
+            mlx_array a=mlx_array_new_data(av,(int[]){2,3},2,MLX_COMPLEX64);
+            mlx_array b=make_f64((int[]){3,2},2,r->seeds[1],false);
+            RUN(mlx_matmul(&y,a,b,cpu_s));
+            release(b); release(a);
+            break;
+        }
+        case 16: {
+            // Mixed addmm(float64, float64, complex64) on CPU stream.
+            mlx_array c=make_f64((int[]){2,2},2,r->seeds[0],false);
+            mlx_array a=make_f64((int[]){2,3},2,r->seeds[1],false);
+            float bv[12]={0.5f,0.25f,-1.0f,0.5f, 1.5f,-0.75f,0.25f,1.25f, -0.5f,0.75f,2.0f,-0.25f};
+            mlx_array b=mlx_array_new_data(bv,(int[]){3,2},2,MLX_COMPLEX64);
+            RUN(mlx_addmm(&y,c,a,b,1.5f,0.5f,cpu_s));
+            release(b); release(a); release(c);
+            break;
+        }
+        case 17: {
+            // Mixed float64 @ complex64 on GPU stream must refuse.
+            double av[4]={1.0,1.0,3.0,4.0};
+            float bv[8]={1.0f,0.0f,0.0f,1.0f,0.0f,-1.0f,1.0f,0.0f};
+            mlx_array a=mlx_array_new_data(av,(int[]){2,2},2,MLX_FLOAT64);
+            mlx_array b=mlx_array_new_data(bv,(int[]){2,2},2,MLX_COMPLEX64);
+            mlx_set_error_handler(ignore_error,NULL,NULL);
+            REFUSAL(mlx_matmul(&y,a,b,s));
+            mlx_set_error_handler(report_error,NULL,NULL);
+            release(b); release(a);
+            break;
+        }
+        case 18: {
+            // addmm with float64 c and non-power-of-two beta=0.1: beta*c must round in f64 before complex64 promotion.
+            double cv[64];
+            for(int i=0;i<64;i++) cv[i]=((double)i+1.0)/7.0+1.0e-9*(double)(i*i);
+            float zv[128]={0};
+            mlx_array c=mlx_array_new_data(cv,(int[]){1,64},2,MLX_FLOAT64);
+            mlx_array a=mlx_array_new_data(zv,(int[]){1,1},2,MLX_COMPLEX64);
+            mlx_array b=mlx_array_new_data(zv,(int[]){1,64},2,MLX_COMPLEX64);
+            RUN(mlx_addmm(&y,c,a,b,1.0f,0.1f,cpu_s));
+            release(b); release(a); release(c);
+            break;
+        }
+        case 19:
+        case 20: {
+            // addmm with float32 inf c and complex64 a, b: multiply(beta, c) stays real so im stays 1.0 (not NaN).
+            float cv[1]={INFINITY};
+            float av[2]={1.0f,1.0f};
+            float bv[2]={1.0f,0.0f};
+            mlx_array c=mlx_array_new_data(cv,(int[]){1,1},2,MLX_FLOAT32);
+            mlx_array a=mlx_array_new_data(av,(int[]){1,1},2,MLX_COMPLEX64);
+            mlx_array b=mlx_array_new_data(bv,(int[]){1,1},2,MLX_COMPLEX64);
+            RUN(mlx_addmm(&y,c,a,b,1.0f,1.0f,r->param==19?s:cpu_s));
+            release(b); release(a); release(c);
             break;
         }
     }

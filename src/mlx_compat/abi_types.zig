@@ -24,6 +24,7 @@ pub const mlx_fast_metal_kernel = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_fast_metal_kernel_config = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_fast_cuda_kernel = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_fast_cuda_kernel_config = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_io_gguf = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_io_reader = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_io_writer = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_io_vtable = extern struct {

@@ -94,6 +94,28 @@ pub fn parseChatRequest(
         }
     }
 
+    if (root.get("tool_choice")) |tc| {
+        const choice = tokenizer.validateToolChoice(tc) catch |err| {
+            const detail = try tokenizer.lastQuicktokErrorAlloc(arena);
+            return .{ .err = switch (err) {
+                error.UnsupportedFeature => .{
+                    .status = .bad_request,
+                    .message = detail orelse "requested 'tool_choice' is not supported",
+                    .err_type = "invalid_request_error",
+                    .param = "tool_choice",
+                    .code = "unsupported_capability",
+                },
+                else => .{
+                    .status = .bad_request,
+                    .message = detail orelse "invalid 'tool_choice'",
+                    .err_type = "invalid_request_error",
+                    .param = "tool_choice",
+                },
+            } };
+        };
+        if (choice == .none) out.has_tools = false;
+    }
+
     if (root.get("chat_template_kwargs")) |kv| {
         switch (kv) {
             .null, .object => {},
@@ -198,24 +220,28 @@ fn writeChatLogprobsContent(
     w: *std.Io.Writer,
     tok: *const tokenizer.Tokenizer,
     snaps: []const stream_bridge.LogprobSnapshot,
+    top_logprobs_limit: u8,
 ) !void {
     try w.writeAll("{\"content\":[");
     for (snaps, 0..) |s, i| {
         if (i > 0) try w.writeByte(',');
         const piece = try tok.tokenBytesAlloc(arena, s.token);
+        const token_str = try tokenizer.formatLogprobTokenAlloc(arena, piece);
         try w.writeAll("{\"token\":");
-        try std.json.Stringify.encodeJsonString(piece, .{}, w);
+        try std.json.Stringify.encodeJsonString(token_str, .{}, w);
         try w.print(",\"logprob\":{d},\"bytes\":[", .{s.logprob});
         for (piece, 0..) |b, bi| {
             if (bi > 0) try w.writeByte(',');
             try w.print("{d}", .{b});
         }
         try w.writeAll("],\"top_logprobs\":[");
-        for (0..s.top_count) |j| {
+        const emit_top = @min(@as(usize, s.top_count), @as(usize, top_logprobs_limit));
+        for (0..emit_top) |j| {
             if (j > 0) try w.writeByte(',');
             const tp = try tok.tokenBytesAlloc(arena, s.top[j].token);
+            const tp_str = try tokenizer.formatLogprobTokenAlloc(arena, tp);
             try w.writeAll("{\"token\":");
-            try std.json.Stringify.encodeJsonString(tp, .{}, w);
+            try std.json.Stringify.encodeJsonString(tp_str, .{}, w);
             try w.print(",\"logprob\":{d},\"bytes\":[", .{s.top[j].logprob});
             for (tp, 0..) |b, bi| {
                 if (bi > 0) try w.writeByte(',');
@@ -239,6 +265,7 @@ fn writeChatSseChunk(
     reasoning_content: ?[]const u8,
     content: ?[]const u8,
     logprob: ?stream_bridge.LogprobSnapshot,
+    top_logprobs_limit: u8,
     finish_reason: ?[]const u8,
 ) !void {
     const w = &bw.writer;
@@ -267,7 +294,7 @@ fn writeChatSseChunk(
     try w.writeAll("},\"logprobs\":");
     if (logprob) |lp| {
         const snaps = [_]stream_bridge.LogprobSnapshot{lp};
-        try writeChatLogprobsContent(arena, w, tok, &snaps);
+        try writeChatLogprobsContent(arena, w, tok, &snaps, top_logprobs_limit);
     } else {
         try w.writeAll("null");
     }
@@ -311,6 +338,7 @@ const ChatSseEmitter = struct {
     created: i64,
     model: []const u8,
     has_think_split: bool,
+    top_logprobs_limit: u8,
 
     pub fn emitDelta(
         self: @This(),
@@ -329,7 +357,7 @@ const ChatSseEmitter = struct {
             ""
         else
             null;
-        try writeChatSseChunk(self.arena, self.bw, self.tok, self.id, self.created, self.model, null, rc_opt, c_opt, logprob, null);
+        try writeChatSseChunk(self.arena, self.bw, self.tok, self.id, self.created, self.model, null, rc_opt, c_opt, logprob, self.top_logprobs_limit, null);
     }
 };
 
@@ -560,6 +588,12 @@ pub fn handleChatCompletions(
     const chat_id = std.fmt.bufPrint(&id_buf, "chatcmpl-{d}", .{gen.req_id}) catch "chatcmpl-0";
 
     if (chat_req.stream) {
+        var stream_completed = false;
+        defer if (!stream_completed) {
+            // Never keep a connection alive after an unterminated chunked SSE response.
+            req.head.keep_alive = false;
+        };
+
         var stream_buf: [4096]u8 = undefined;
         var bw = req.respondStreaming(&stream_buf, .{
             .respond_options = .{
@@ -573,7 +607,7 @@ pub fn handleChatCompletions(
         }) catch return;
 
         // OpenAI chat SSE begins with an assistant role delta chunk.
-        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, "assistant", null, "", null, null) catch return;
+        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, "assistant", null, "", null, chat_req.top_logprobs, null) catch return;
 
         const emitter: ChatSseEmitter = .{
             .arena = arena,
@@ -583,10 +617,11 @@ pub fn handleChatCompletions(
             .created = created,
             .model = chat_req.model,
             .has_think_split = think_split != null,
+            .top_logprobs_limit = chat_req.top_logprobs,
         };
         const summary = openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, emitter) catch return;
 
-        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, null, summary.finish_reason) catch {
+        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, null, chat_req.top_logprobs, summary.finish_reason) catch {
             gen.finish = .disconnected;
             return;
         };
@@ -604,6 +639,7 @@ pub fn handleChatCompletions(
             gen.finish = .disconnected;
             return;
         };
+        stream_completed = true;
         return;
     }
 
@@ -611,6 +647,10 @@ pub fn handleChatCompletions(
         .ok => |c| c,
         .err => |e| {
             openai.respondError(req, arena, e);
+            return;
+        },
+        .disconnected => {
+            req.head.keep_alive = false;
             return;
         },
     };
@@ -630,7 +670,7 @@ pub fn handleChatCompletions(
         }
         w.writeAll("},\"logprobs\":") catch break :blk false;
         if (chat_req.logprobs) {
-            writeChatLogprobsContent(arena, w, tok, collected.logprobs) catch break :blk false;
+            writeChatLogprobsContent(arena, w, tok, collected.logprobs, chat_req.top_logprobs) catch break :blk false;
         } else {
             w.writeAll("null") catch break :blk false;
         }

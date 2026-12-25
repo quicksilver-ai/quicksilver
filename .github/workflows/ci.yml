@@ -181,6 +181,7 @@ jobs:
           scripts/ci/run-test scripts/check-kernel-owners.py
           scripts/ci/run-test scripts/test-check-mlx-stock-metal.py
           scripts/ci/run-test scripts/check-mlx-stock-metal.py
+          scripts/ci/run-test scripts/check-kernel-pages.py
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
@@ -731,6 +732,7 @@ jobs:
           scripts/ci/run-test scripts/check-kernel-owners.py
           scripts/ci/run-test scripts/test-check-mlx-stock-metal.py
           scripts/ci/run-test scripts/check-mlx-stock-metal.py
+          scripts/ci/run-test scripts/check-kernel-pages.py
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
@@ -930,7 +932,7 @@ jobs:
     name: Quickpack project suites (Linux)
     needs: [ci-plan]
     if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_quickpack == 'true' }}
-    timeout-minutes: 30
+    timeout-minutes: 60  # 20 min, and the release dry run added more than 10 (#1649)
     runs-on: ubuntu-24.04-arm
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-quickpack-projects-linux.tsv
