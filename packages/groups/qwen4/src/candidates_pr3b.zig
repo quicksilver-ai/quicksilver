@@ -198,7 +198,6 @@ pub fn launchDagAtt17(
     max_cat_len: u32,
     k_cnt: u32,
 ) !void {
-    const g = kg_fusion.graphs;
     const root = attn_graphs.graph_qwen4_att17_qsa_tail_commit_batch_d128_r4.single;
     var ro_bufs: [2 + ctl.QSA_TAIL_COMMIT_MAX_SLOTS]qs.Tensor = undefined;
     ro_bufs[0] = raw_k_all;
