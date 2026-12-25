@@ -36,16 +36,17 @@ pub fn main(init: std.process.Init) !void {
     var template = try quicktok.Template.openModelDir(gpa, folder, null); // null: the default template
     defer template.deinit();
 
-    // An OpenAI chat request becomes the text that the model expects.
+    // An OpenAI chat request becomes the prompt spans that preserve template vs client origins.
     const request = try quicktok.normalizeChatRequestAlloc(gpa,
         \\{"messages":[{"role":"user","content":"Hello world"}]}
     );
     defer gpa.free(request);
-    const prompt = try template.renderAlloc(gpa, request, null); // null: the template sees the current time
-    defer gpa.free(prompt);
+    var prompt = try template.renderSpansAlloc(gpa, request, null); // null: the template sees the current time
+    defer prompt.deinit(gpa);
 
-    // The template already contains the special tokens, so do not add them again.
-    const tokens = try tokenizer.encodeAlloc(gpa, prompt, .{ .add_special_tokens = false, .encode_special_tokens = false });
+    // The template already emits the special tokens; encodeSpansAlloc recognizes them only where
+    // their byte origin allows so untrusted request text cannot inject control token IDs.
+    const tokens = try tokenizer.encodeSpansAlloc(gpa, &prompt, .{ .add_special_tokens = false, .encode_special_tokens = false });
     defer gpa.free(tokens);
     const text = try tokenizer.decodeAlloc(gpa, tokens, true); // true: leave out special tokens
     defer gpa.free(text);
@@ -66,21 +67,24 @@ All of them are in [src/root.zig](src/root.zig).
 
 | Name | What it does |
 | --- | --- |
-| `Tokenizer` | Opens `tokenizer.json`. `encodeAlloc` makes tokens, `decodeAlloc` makes text. |
+| `Tokenizer` | Opens `tokenizer.json`. `encodeSpansAlloc` encodes chat prompts with origin isolation, `encodeAlloc` encodes raw text, `decodeAlloc` makes text. |
 | `EncodeOptions` | Two switches that you must always set. They have no default. |
 | `Tokenizer.newDecodeStream` | Decodes one token at a time. It waits until a character is complete. |
-| `Template` | Opens a chat template and fills it in with `renderAlloc`. |
+| `Template` | Opens a chat template and fills it in with `renderSpansAlloc` (or `renderAlloc` for text inspection only). |
+| `RenderedSpans` | Rendered chat prompt text plus per-byte `Origin` runs (`.template`, `.assistant`, `.input`). |
 | `normalizeChatRequestAlloc` | Turns the body of an OpenAI chat request into the input for a template. |
 | `lastErrorAlloc` | Returns more detail about an error inside a tokenizer or a template, for this thread. |
+
+### Chat origin isolation (`renderSpansAlloc` + `encodeSpansAlloc`)
+
+Chat callers must pair `Template.renderSpansAlloc` with `Tokenizer.encodeSpansAlloc` (never flat `renderAlloc` + `encodeAlloc`). Client input (`user`, `system`, `developer`, `tool` results, `tools` definitions, and `chat_template_kwargs`) carries `.input` origin: every `special: true` token and every non-whitespace `special: false` added token stays literal text, because models such as DeepSeek-V3 mark turn boundaries (`<｜User｜>`, `<｜Assistant｜>`) and tool delimiters with `special: false`. Pass tool results in `role: "tool"` messages so the template itself writes `<tool_response>` markers with `.template` origin. Prior `role: "assistant"` messages carry `.assistant` origin: `special: true` tokens stay blocked, while `special: false` added tokens (such as `<think>` and `<tool_call>`) keep their token IDs so multi-turn history matches generated output and hits the prefix cache.
 
 The two switches of `EncodeOptions`:
 
 | Switch | `true` | `false` |
 | --- | --- | --- |
 | `add_special_tokens` | Adds the start and end tokens that the tokenizer defines. | Adds nothing. Use it for a filled-in chat template. |
-| `encode_special_tokens` | Reads a special token such as `<\|end\|>` as normal characters. Use it for text from a user. | Reads it as the special token. |
-
-`encode_special_tokens = true` protects only the tokens that `tokenizer.json` marks as special. Some models have other added tokens, for example `<think>`. quicktok still recognizes those in the text of a user.
+| `encode_special_tokens` | Reads `special: true` tokens as normal characters (for raw text via `encodeAlloc`; refused by `encodeSpansAlloc`). | Recognizes special tokens (origin-gated in `encodeSpansAlloc`). |
 
 ## Errors and limits
 
