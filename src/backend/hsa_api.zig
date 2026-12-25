@@ -162,8 +162,7 @@ pub const KernelDispatchPacket = extern struct {
 };
 
 pub const BarrierAndPacket = extern struct {
-    header: u16,
-    reserved0: u16,
+    full_header: u32,
     reserved1: u32,
     dep_signal: [5]Signal,
     reserved2: u64,
@@ -194,6 +193,7 @@ comptime {
     if (@offsetOf(KernelDispatchPacket, "completion_signal") != 56) @compileError("packet.completion_signal offset mismatch");
 
     if (@sizeOf(BarrierAndPacket) != 64) @compileError("hsa_barrier_and_packet_t size mismatch");
+    if (@offsetOf(BarrierAndPacket, "full_header") != 0) @compileError("barrier.full_header offset mismatch");
     if (@offsetOf(BarrierAndPacket, "dep_signal") != 8) @compileError("barrier.dep_signal offset mismatch");
     if (@offsetOf(BarrierAndPacket, "completion_signal") != 56) @compileError("barrier.completion_signal offset mismatch");
 }
@@ -231,6 +231,7 @@ pub const HsaRuntime = struct {
     hsa_executable_symbol_get_info: *const fn (ExecutableSymbol, ExecutableSymbolInfo, *anyopaque) callconv(.c) Status,
     hsa_queue_create: *const fn (Agent, u32, QueueType, ?QueueErrCb, ?*anyopaque, u32, u32, *?*Queue) callconv(.c) Status,
     hsa_queue_destroy: *const fn (*Queue) callconv(.c) Status,
+    hsa_queue_load_read_index_scacquire: *const fn (*const Queue) callconv(.c) u64,
     hsa_queue_add_write_index_relaxed: *const fn (*const Queue, u64) callconv(.c) u64,
     hsa_signal_create: *const fn (i64, u32, ?[*]const Agent, *Signal) callconv(.c) Status,
     hsa_signal_destroy: *const fn (Signal) callconv(.c) Status,
@@ -250,6 +251,17 @@ pub fn buildDispatchFullHeader(dimensions: u16, barrier: bool) u32 {
         (FENCE_SCOPE_SYSTEM << PACKET_HEADER_SCRELEASE_SHIFT);
     const setup: u16 = dimensions << SETUP_DIMENSIONS_SHIFT;
     return @as(u32, hdr) | (@as(u32, setup) << 16);
+}
+
+/// Build the 32-bit AQL header word for a barrier-AND packet with `barrier = 1`
+/// and system-scope acquire/release fences so completion waits for all preceding
+/// packets in the queue before decrementing its completion signal.
+pub fn buildBarrierAndFullHeader() u32 {
+    const hdr: u16 = (PACKET_TYPE_BARRIER_AND << PACKET_HEADER_TYPE_SHIFT) |
+        (@as(u16, 1) << PACKET_HEADER_BARRIER_SHIFT) |
+        (FENCE_SCOPE_SYSTEM << PACKET_HEADER_SCACQUIRE_SHIFT) |
+        (FENCE_SCOPE_SYSTEM << PACKET_HEADER_SCRELEASE_SHIFT);
+    return @as(u32, hdr);
 }
 
 // ============================================================================
@@ -321,6 +333,7 @@ fn bindRuntime(img: plugin_boundary.Image) Error!HsaRuntime {
         .hsa_executable_symbol_get_info = try loadSym(img, *const fn (ExecutableSymbol, ExecutableSymbolInfo, *anyopaque) callconv(.c) Status, "hsa_executable_symbol_get_info"),
         .hsa_queue_create = try loadSym(img, *const fn (Agent, u32, QueueType, ?QueueErrCb, ?*anyopaque, u32, u32, *?*Queue) callconv(.c) Status, "hsa_queue_create"),
         .hsa_queue_destroy = try loadSym(img, *const fn (*Queue) callconv(.c) Status, "hsa_queue_destroy"),
+        .hsa_queue_load_read_index_scacquire = try loadSym(img, *const fn (*const Queue) callconv(.c) u64, "hsa_queue_load_read_index_scacquire"),
         .hsa_queue_add_write_index_relaxed = try loadSym(img, *const fn (*const Queue, u64) callconv(.c) u64, "hsa_queue_add_write_index_relaxed"),
         .hsa_signal_create = try loadSym(img, *const fn (i64, u32, ?[*]const Agent, *Signal) callconv(.c) Status, "hsa_signal_create"),
         .hsa_signal_destroy = try loadSym(img, *const fn (Signal) callconv(.c) Status, "hsa_signal_destroy"),

@@ -13,6 +13,8 @@
 //!     zero-copy host buffer wrapping.
 //!   - Accepts an injected `hsa_api.HsaRuntime` (`initWithRuntime`) so every lifecycle, kernarg,
 //!     AQL packet, barrier, completion-handler, and replay path runs headlessly in CI.
+//!   - Note: `cmdAddCompletedHandler` callbacks fire synchronously from `cmdWait` or `cmdRelease`
+//!     once the HSA completion signal drains (never from a detached background thread).
 
 const std = @import("std");
 const types = @import("../types.zig");
@@ -167,6 +169,7 @@ const Device = struct {
     coarse_pool: hsa.AmdMemoryPool,
     host_fine_pool: ?hsa.AmdMemoryPool = null,
     has_unified_memory: bool = false,
+    dispatch_timeout_ns: u64 = DEFAULT_DISPATCH_TIMEOUT_NS,
     max_threads_per_block: u32 = 1024,
     warp_size: u32 = WAVE_SIZE,
     arch_buf: [64]u8 = @splat(0),
@@ -630,19 +633,34 @@ fn bufferRelease(p: H) void {
     release(as(Buffer, p));
 }
 
+fn waitSignalWithDeadline(d: *Device, sig: hsa.Signal, wait_state: hsa.WaitState) bool {
+    const deadline_ns: i128 = monotonicNs() + @as(i128, d.dispatch_timeout_ns);
+    while (true) {
+        const now_ns = monotonicNs();
+        const remaining_ns: u64 = if (now_ns < deadline_ns) @intCast(deadline_ns - now_ns) else 0;
+        const val = d.rt.hsa_signal_wait_scacquire(sig, .eq, 0, remaining_ns, wait_state);
+        if (val == 0) return true;
+        if (monotonicNs() >= deadline_ns) return false;
+    }
+}
+
 fn asyncCopySync(d: *Device, dst: *anyopaque, dst_agent: hsa.Agent, src: *const anyopaque, src_agent: hsa.Agent, len: usize) Error!void {
     var sig: hsa.Signal = .{};
     if (d.rt.hsa_signal_create(1, 0, null, &sig) != .success) {
         return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_signal_create failed for async copy", .{});
     }
-    defer _ = d.rt.hsa_signal_destroy(sig);
+    var destroy_sig = true;
+    defer if (destroy_sig) {
+        _ = d.rt.hsa_signal_destroy(sig);
+    };
 
     if (d.rt.hsa_amd_memory_async_copy(dst, dst_agent, src, src_agent, len, 0, null, sig) != .success) {
         return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_amd_memory_async_copy failed", .{});
     }
-    const val = d.rt.hsa_signal_wait_scacquire(sig, .eq, 0, DEFAULT_DISPATCH_TIMEOUT_NS, .blocked);
-    if (val != 0) {
-        return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_amd_memory_async_copy timed out (signal={d})", .{val});
+    if (!waitSignalWithDeadline(d, sig, .blocked)) {
+        // Leave signal alive on real timeout because DMA may still reference it.
+        destroy_sig = false;
+        return hsa.fail(Error.CommandBufferExecutionFailed, "hsa_amd_memory_async_copy timed out", .{});
     }
 }
 
@@ -658,24 +676,29 @@ fn copyH2D(p: H, dst_raw: H, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usiz
         return;
     }
 
-    // Discrete device-local VRAM copy via HSA DMA engine (lock or stage host bytes).
-    if (s.d.host_fine_pool) |hpool| {
-        const stage_len = std.mem.alignForward(usize, @max(src.len, 64), 64);
-        var stage_opt: ?*anyopaque = null;
-        if (s.d.rt.hsa_amd_memory_pool_allocate(hpool, stage_len, 0, &stage_opt) != .success or stage_opt == null) {
-            return hsa.fail(Error.BufferAllocFailed, "H2D staging alloc failed", .{});
-        }
-        const stage = stage_opt.?;
-        defer _ = s.d.rt.hsa_amd_memory_pool_free(stage);
-        const gpu_agents = [_]hsa.Agent{s.d.gpu};
-        _ = s.d.rt.hsa_amd_agents_allow_access(1, &gpu_agents, null, stage);
-        const stage_bytes: [*]u8 = @ptrCast(stage);
-        @memcpy(stage_bytes[0..src.len], src);
-        try asyncCopySync(s.d, @ptrFromInt(dst_addr), s.d.gpu, stage, s.d.cpu, src.len);
-        return;
+    // Discrete device-local VRAM copy via HSA DMA engine (requires host fine-grained staging pool).
+    const hpool = s.d.host_fine_pool orelse {
+        return hsa.fail(Error.UnsupportedOperation, "H2D to non-host-visible VRAM requires a host fine-grained staging pool", .{});
+    };
+    const stage_len = std.mem.alignForward(usize, @max(src.len, 64), 64);
+    var stage_opt: ?*anyopaque = null;
+    if (s.d.rt.hsa_amd_memory_pool_allocate(hpool, stage_len, 0, &stage_opt) != .success or stage_opt == null) {
+        return hsa.fail(Error.BufferAllocFailed, "H2D staging alloc failed", .{});
     }
-
-    try asyncCopySync(s.d, @ptrFromInt(dst_addr), s.d.gpu, src.ptr, s.d.cpu, src.len);
+    const stage = stage_opt.?;
+    var free_stage = true;
+    defer if (free_stage) {
+        _ = s.d.rt.hsa_amd_memory_pool_free(stage);
+    };
+    const gpu_agents = [_]hsa.Agent{s.d.gpu};
+    _ = s.d.rt.hsa_amd_agents_allow_access(1, &gpu_agents, null, stage);
+    const stage_bytes: [*]u8 = @ptrCast(stage);
+    @memcpy(stage_bytes[0..src.len], src);
+    asyncCopySync(s.d, @ptrFromInt(dst_addr), s.d.gpu, stage, s.d.cpu, src.len) catch |err| {
+        // Keep stage alive on timeout in case DMA engine is still reading from it.
+        free_stage = false;
+        return err;
+    };
 }
 
 fn copyD2H(p: H, dst: []u8, src_raw: H, src_host_ptr: ?[*]const u8, src_len: usize, src_off: usize) Error!void {
@@ -691,23 +714,27 @@ fn copyD2H(p: H, dst: []u8, src_raw: H, src_host_ptr: ?[*]const u8, src_len: usi
         return;
     }
 
-    if (s.d.host_fine_pool) |hpool| {
-        const stage_len = std.mem.alignForward(usize, @max(dst.len, 64), 64);
-        var stage_opt: ?*anyopaque = null;
-        if (s.d.rt.hsa_amd_memory_pool_allocate(hpool, stage_len, 0, &stage_opt) != .success or stage_opt == null) {
-            return hsa.fail(Error.BufferAllocFailed, "D2H staging alloc failed", .{});
-        }
-        const stage = stage_opt.?;
-        defer _ = s.d.rt.hsa_amd_memory_pool_free(stage);
-        const gpu_agents = [_]hsa.Agent{s.d.gpu};
-        _ = s.d.rt.hsa_amd_agents_allow_access(1, &gpu_agents, null, stage);
-        try asyncCopySync(s.d, stage, s.d.cpu, @ptrFromInt(src_addr), s.d.gpu, dst.len);
-        const stage_bytes: [*]const u8 = @ptrCast(stage);
-        @memcpy(dst, stage_bytes[0..dst.len]);
-        return;
+    const hpool = s.d.host_fine_pool orelse {
+        return hsa.fail(Error.UnsupportedOperation, "D2H from non-host-visible VRAM requires a host fine-grained staging pool", .{});
+    };
+    const stage_len = std.mem.alignForward(usize, @max(dst.len, 64), 64);
+    var stage_opt: ?*anyopaque = null;
+    if (s.d.rt.hsa_amd_memory_pool_allocate(hpool, stage_len, 0, &stage_opt) != .success or stage_opt == null) {
+        return hsa.fail(Error.BufferAllocFailed, "D2H staging alloc failed", .{});
     }
-
-    try asyncCopySync(s.d, dst.ptr, s.d.cpu, @ptrFromInt(src_addr), s.d.gpu, dst.len);
+    const stage = stage_opt.?;
+    var free_stage = true;
+    defer if (free_stage) {
+        _ = s.d.rt.hsa_amd_memory_pool_free(stage);
+    };
+    const gpu_agents = [_]hsa.Agent{s.d.gpu};
+    _ = s.d.rt.hsa_amd_agents_allow_access(1, &gpu_agents, null, stage);
+    asyncCopySync(s.d, stage, s.d.cpu, @ptrFromInt(src_addr), s.d.gpu, dst.len) catch |err| {
+        free_stage = false;
+        return err;
+    };
+    const stage_bytes: [*]const u8 = @ptrCast(stage);
+    @memcpy(dst, stage_bytes[0..dst.len]);
 }
 
 // ============================================================================
@@ -921,7 +948,11 @@ fn cmdWaitEvent(p: H, raw: H, value: u64) Error!void {
     const ev = as(Timeline, raw);
     if (ev.d != c.stream.d) return Error.UnsupportedOperation;
     if (ev.producer.load(.acquire)) |owner| {
-        if (owner != c.stream) return Error.UnsupportedOperation;
+        // Every commit on a stream begins with AQL barrier=1, so same-stream waits
+        // are already serialized in queue order and succeed immediately.
+        if (owner == c.stream) return;
+        if (eventValue(raw) >= value) return;
+        return Error.UnsupportedOperation;
     }
     if (eventValue(raw) < value) return Error.UnsupportedOperation;
 }
@@ -968,6 +999,7 @@ const Command = struct {
     completed_fired: bool = false,
     submitted: bool = false,
     completed: bool = false,
+    timed_out: bool = false,
     failure: ?Error = null,
     start_ns: i128 = 0,
     end_ns: i128 = 0,
@@ -1000,13 +1032,15 @@ const Command = struct {
     }
 
     fn dispose(c: *Command) void {
-        c.freeKernargs();
-        if (c.completion_signal.handle != 0) {
-            _ = c.stream.d.rt.hsa_signal_destroy(c.completion_signal);
-            c.completion_signal = .{};
+        if (!c.timed_out) {
+            c.freeKernargs();
+            if (c.completion_signal.handle != 0) {
+                _ = c.stream.d.rt.hsa_signal_destroy(c.completion_signal);
+                c.completion_signal = .{};
+            }
+            for (c.kernels.items) |k| release(k);
+            for (c.buffers.items) |b| release(b);
         }
-        for (c.kernels.items) |k| release(k);
-        for (c.buffers.items) |b| release(b);
         for (c.signals.items) |sig| release(sig.event);
         c.arena.deinit();
         release(c.stream);
@@ -1020,21 +1054,17 @@ const Command = struct {
         }
         if (c.completion_signal.handle != 0) {
             const wait_state: hsa.WaitState = if (spin_ns > 0) .active else .blocked;
-            const val = c.stream.d.rt.hsa_signal_wait_scacquire(
-                c.completion_signal,
-                .eq,
-                0,
-                DEFAULT_DISPATCH_TIMEOUT_NS,
-                wait_state,
-            );
+            const done = waitSignalWithDeadline(c.stream.d, c.completion_signal, wait_state);
             c.end_ns = monotonicNs();
-            c.freeKernargs();
             c.completed = true;
-            if (val != 0) {
-                c.failure = hsa.fail(Error.CommandBufferExecutionFailed, "HSA dispatch completion timeout (signal={d})", .{val});
+            if (!done) {
+                // Real timeout: GPU may still be executing; leak kernargs, signal, kernels, and buffers safely.
+                c.timed_out = true;
+                c.failure = hsa.fail(Error.CommandBufferExecutionFailed, "HSA dispatch completion timeout", .{});
                 c.fireCompletedOnce(-1);
                 return c.failure.?;
             }
+            c.freeKernargs();
             for (c.signals.items) |sig| eventSignalCpu(sig.event, sig.value);
             c.fireCompletedOnce(0);
             return;
@@ -1354,6 +1384,32 @@ fn cmdAddCompletedHandler(p: H, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) Er
     c.completed_ctx = ctx;
 }
 
+fn acquireQueueSlot(
+    d: *Device,
+    queue: *hsa.Queue,
+    has_published: bool,
+    last_published_idx: u64,
+) Error!u64 {
+    const next_idx = d.rt.hsa_queue_add_write_index_relaxed(queue, 0);
+    var flushed = false;
+    const deadline_ns: i128 = monotonicNs() + @as(i128, d.dispatch_timeout_ns);
+    while (true) {
+        const read_idx = d.rt.hsa_queue_load_read_index_scacquire(queue);
+        if (next_idx -% read_idx < queue.size) {
+            return d.rt.hsa_queue_add_write_index_relaxed(queue, 1);
+        }
+        if (has_published and !flushed) {
+            // Wake the CP so packets already written into the ring can retire and free slots.
+            d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(last_published_idx));
+            flushed = true;
+        }
+        if (monotonicNs() >= deadline_ns) {
+            return hsa.fail(Error.CommandBufferCommitFailed, "AQL queue ring full timeout (write={d}, read={d}, size={d})", .{ next_idx, read_idx, queue.size });
+        }
+        std.atomic.spinLoopHint();
+    }
+}
+
 fn cmdCommitAsync(p: H) Error!void {
     const c = as(Command, p);
     if (c.failure) |err| return err;
@@ -1384,20 +1440,41 @@ fn cmdCommitAsync(p: H) Error!void {
     const queue = s.queue;
     const ring_mask: u64 = @as(u64, queue.size) - 1;
     const pkt_base: [*]hsa.KernelDispatchPacket = @ptrCast(@alignCast(queue.base_address.?));
+    const barrier_base: [*]hsa.BarrierAndPacket = @ptrCast(@alignCast(queue.base_address.?));
+    var has_published = false;
     var last_idx: u64 = 0;
+
+    // AQL executes packets out of order unless the barrier bit is set.
+    // 1) Packet 0 always sets barrier=1 to preserve stream order across commits.
+    // 2) If the last dispatch has barrier=0 (e.g. concurrent encoder or NONE/SCHEDULED replay),
+    //    we emit a trailing barrier-AND packet (barrier=1) carrying completion_signal so
+    //    completion never fires while earlier dispatches are still running.
+    const n_launches = c.launches.items.len;
+    const last_launch_has_barrier = (n_launches == 1) or c.launches.items[n_launches - 1].barrier_before;
 
     for (c.launches.items, 0..) |*launch, li| {
         var ka_ptr: ?*anyopaque = null;
         if (launch.kernarg_bytes.len > 0) {
             const alloc_sz = std.mem.alignForward(usize, @max(launch.kernarg_bytes.len, 64), 64);
             if (d.rt.hsa_memory_allocate(d.kernarg_region, alloc_sz, &ka_ptr) != .success or ka_ptr == null) {
-                c.freeKernargs();
+                if (has_published) {
+                    // Earlier packets were already published; leave their kernargs live.
+                    d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(last_idx));
+                    c.timed_out = true;
+                } else {
+                    c.freeKernargs();
+                }
                 c.failure = hsa.fail(Error.CommandBufferCommitFailed, "hsa_memory_allocate(kernarg) failed", .{});
                 return c.failure.?;
             }
             c.kernarg_ptrs.append(c.arena.allocator(), ka_ptr.?) catch {
                 _ = d.rt.hsa_memory_free(ka_ptr.?);
-                c.freeKernargs();
+                if (has_published) {
+                    d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(last_idx));
+                    c.timed_out = true;
+                } else {
+                    c.freeKernargs();
+                }
                 c.failure = Error.OutOfMemory;
                 return Error.OutOfMemory;
             };
@@ -1406,7 +1483,15 @@ fn cmdCommitAsync(p: H) Error!void {
             @memcpy(ka_dst[0..launch.kernarg_bytes.len], launch.kernarg_bytes);
         }
 
-        const idx = d.rt.hsa_queue_add_write_index_relaxed(queue, 1);
+        const idx = acquireQueueSlot(d, queue, has_published, last_idx) catch |err| {
+            if (has_published) {
+                c.timed_out = true;
+            } else {
+                c.freeKernargs();
+            }
+            c.failure = err;
+            return err;
+        };
         last_idx = idx;
         const pkt: *hsa.KernelDispatchPacket = &pkt_base[@intCast(idx & ring_mask)];
 
@@ -1424,7 +1509,7 @@ fn cmdCommitAsync(p: H) Error!void {
         pkt.group_segment_size = launch.kernel.group_segment_size + launch.dynamic_lds;
         pkt.kernel_object = launch.kernel.kernel_object;
         pkt.kernarg_address = ka_ptr;
-        pkt.completion_signal = if (li + 1 == c.launches.items.len) sig else .{ .handle = 0 };
+        pkt.completion_signal = if (last_launch_has_barrier and (li + 1 == n_launches)) sig else .{ .handle = 0 };
 
         const dims: u16 = if (launch.grid_threads[2] > 1 or launch.block[2] > 1)
             3
@@ -1432,11 +1517,27 @@ fn cmdCommitAsync(p: H) Error!void {
             2
         else
             1;
-        const full_hdr = hsa.buildDispatchFullHeader(dims, launch.barrier_before);
+        const pkt_barrier = (li == 0) or launch.barrier_before;
+        const full_hdr = hsa.buildDispatchFullHeader(dims, pkt_barrier);
         @atomicStore(u32, &pkt.full_header, full_hdr, .release);
+        has_published = true;
     }
 
-    // Ring the queue doorbell once for the entire command buffer batch.
+    if (!last_launch_has_barrier) {
+        const idx = acquireQueueSlot(d, queue, has_published, last_idx) catch |err| {
+            c.timed_out = true;
+            c.failure = err;
+            return err;
+        };
+        last_idx = idx;
+        const bpkt: *hsa.BarrierAndPacket = &barrier_base[@intCast(idx & ring_mask)];
+        const body_bytes: [*]u8 = @ptrCast(bpkt);
+        @memset(body_bytes[4..@sizeOf(hsa.BarrierAndPacket)], 0);
+        bpkt.completion_signal = sig;
+        @atomicStore(u32, &bpkt.full_header, hsa.buildBarrierAndFullHeader(), .release);
+    }
+
+    // Ring the queue doorbell once for the final packet of the command buffer batch.
     d.rt.hsa_signal_store_screlease(queue.doorbell_signal, @intCast(last_idx));
 }
 
@@ -1575,6 +1676,13 @@ const MockHsaState = struct {
     private_seg: u32 = 0,
     kernarg_size: u32 = 32,
     wait_return_val: i64 = 0,
+    spurious_wait_returns: u32 = 0,
+    queue_size_override: u32 = DEFAULT_QUEUE_SIZE,
+    auto_retire_on_doorbell: bool = true,
+    read_index: u64 = 0,
+    retired_packet_count: u32 = 0,
+    retired_headers: [16]u32 = @splat(0),
+    retired_grid_x: [16]u32 = @splat(0),
 
     // Observable runtime counters & captured state
     init_calls: u32 = 0,
@@ -1588,6 +1696,9 @@ const MockHsaState = struct {
     exe_destroys: u32 = 0,
     ka_allocs: u32 = 0,
     ka_frees: u32 = 0,
+    sig_creates: u32 = 0,
+    sig_destroys: u32 = 0,
+    wait_calls: u32 = 0,
     doorbell_rings: u32 = 0,
     last_doorbell_val: i64 = -1,
     write_index: u64 = 0,
@@ -1606,7 +1717,7 @@ const MockHsaState = struct {
             .features = 1,
             .base_address = &self.queue_packets,
             .doorbell_signal = .{ .handle = 0xD00B_E11 },
-            .size = DEFAULT_QUEUE_SIZE,
+            .size = self.queue_size_override,
             .reserved1 = 0,
             .id = 1,
         };
@@ -1641,6 +1752,7 @@ const MockHsaState = struct {
             .hsa_executable_symbol_get_info = mSymGetInfo,
             .hsa_queue_create = mQueueCreate,
             .hsa_queue_destroy = mQueueDestroy,
+            .hsa_queue_load_read_index_scacquire = mQueueLoadReadIdx,
             .hsa_queue_add_write_index_relaxed = mQueueAddWriteIdx,
             .hsa_signal_create = mSigCreate,
             .hsa_signal_destroy = mSigDestroy,
@@ -1863,16 +1975,21 @@ const MockHsaState = struct {
     fn mQueueDestroy(_: *hsa.Queue) callconv(.c) hsa.Status {
         return .success;
     }
+    fn mQueueLoadReadIdx(_: *const hsa.Queue) callconv(.c) u64 {
+        return current.read_index;
+    }
     fn mQueueAddWriteIdx(_: *const hsa.Queue, value: u64) callconv(.c) u64 {
         const old = current.write_index;
         current.write_index += value;
         return old;
     }
     fn mSigCreate(_: i64, _: u32, _: ?[*]const hsa.Agent, out: *hsa.Signal) callconv(.c) hsa.Status {
-        out.* = .{ .handle = 0x701 };
+        current.sig_creates += 1;
+        out.* = .{ .handle = 0x700 + current.sig_creates };
         return .success;
     }
     fn mSigDestroy(_: hsa.Signal) callconv(.c) hsa.Status {
+        current.sig_destroys += 1;
         return .success;
     }
     fn mSigStoreRelaxed(_: hsa.Signal, _: i64) callconv(.c) void {}
@@ -1880,21 +1997,39 @@ const MockHsaState = struct {
         if (sig.handle == current.queue.doorbell_signal.handle) {
             current.doorbell_rings += 1;
             current.last_doorbell_val = val;
-            // Snapshot kernargs before cmdWait frees them.
-            var i: usize = 0;
-            while (i < current.write_index and i < current.captured_ka.len) : (i += 1) {
-                const pkt = current.queue_packets[i];
-                if (pkt.kernarg_address) |kp| {
-                    const src: [*]const u8 = @ptrCast(kp);
-                    const n = @min(@as(usize, current.kernarg_size), current.captured_ka[i].len);
-                    @memcpy(current.captured_ka[i][0..n], src[0..n]);
-                    current.captured_ka_len[i] = n;
+            const ring_mask: u64 = @as(u64, current.queue.size) - 1;
+            // Snapshot kernargs and optionally retire packets up to val + 1 (mock CP).
+            var idx: u64 = current.read_index;
+            const target: u64 = if (val >= 0) @as(u64, @intCast(val)) + 1 else current.read_index;
+            while (idx < target and idx < current.write_index) : (idx += 1) {
+                const slot: usize = @intCast(idx & ring_mask);
+                const pkt = current.queue_packets[slot];
+                if (idx < current.captured_ka.len) {
+                    if (pkt.kernarg_address) |kp| {
+                        const src: [*]const u8 = @ptrCast(kp);
+                        const n = @min(@as(usize, current.kernarg_size), current.captured_ka[@intCast(idx)].len);
+                        @memcpy(current.captured_ka[@intCast(idx)][0..n], src[0..n]);
+                        current.captured_ka_len[@intCast(idx)] = n;
+                    }
                 }
+                if (current.retired_packet_count < current.retired_headers.len) {
+                    current.retired_headers[current.retired_packet_count] = pkt.full_header;
+                    current.retired_grid_x[current.retired_packet_count] = pkt.grid_size_x;
+                    current.retired_packet_count += 1;
+                }
+            }
+            if (current.auto_retire_on_doorbell and target > current.read_index) {
+                current.read_index = @min(target, current.write_index);
             }
             current.captured_ka_count = @intCast(current.write_index);
         }
     }
     fn mSigWait(_: hsa.Signal, _: hsa.SignalCondition, _: i64, _: u64, _: hsa.WaitState) callconv(.c) i64 {
+        current.wait_calls += 1;
+        if (current.spurious_wait_returns > 0) {
+            current.spurious_wait_returns -= 1;
+            return 1;
+        }
         return current.wait_return_val;
     }
 };
@@ -2007,9 +2142,9 @@ test "rdna4_hsa: MockHSA Strix Halo device init, PCI BDF, buffers, precompiled H
         try std.testing.expectEqual(@as(i64, 1), mock.last_doorbell_val);
         try std.testing.expectEqual(@as(u64, 2), mock.write_index);
 
-        // Verify AQL packet 0 (no barrier, grid = 4*256 = 1024, LDS = 17920 + 1024, no completion signal)
+        // Verify AQL packet 0 (barrier=1 for commit stream order, grid = 4*256 = 1024, LDS = 17920 + 1024, no completion signal)
         const p0 = mock.queue_packets[0];
-        try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, false), p0.full_header);
+        try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), p0.full_header);
         try std.testing.expectEqual(@as(u32, 1024), p0.grid_size_x);
         try std.testing.expectEqual(@as(u16, 256), p0.workgroup_size_x);
         try std.testing.expectEqual(@as(u32, 17920 + 1024), p0.group_segment_size);
@@ -2078,7 +2213,7 @@ test "rdna4_hsa: MockHSA discrete RDNA 4 DMA copy, non-zero private_segment refu
     try std.testing.expectError(Error.PipelineCompileFailed, kernelCompile(dev, .hsaco, fake_elf, "spiller", .fast));
     mock.private_seg = 0;
 
-    // Dispatch timeout fires completion handler with non-zero status (-1) and returns error
+    // Dispatch timeout loops until deadline, fires completion handler with -1, and leaks GPU-visible kernargs + signal safely (B4).
     const ck = try kernelCompile(dev, .hsaco, fake_elf, "ok_kernel", .fast);
     defer kernelRelease(ck.raw);
 
@@ -2092,8 +2227,11 @@ test "rdna4_hsa: MockHSA discrete RDNA 4 DMA copy, non-zero private_segment refu
         }
     };
     var hctx: HookCtx = .{};
-    mock.wait_return_val = 1; // Simulate timeout (signal never reached 0)
+    as(Device, dev).dispatch_timeout_ns = 2 * std.time.ns_per_ms;
+    mock.wait_return_val = 1; // Simulate real timeout (signal never reaches 0)
 
+    const ka_frees_before = mock.ka_frees;
+    const sig_destroys_before = mock.sig_destroys;
     const cmd = try cmdBegin(stream, false);
     try cmdAddCompletedHandler(cmd, HookCtx.cb, &hctx);
     const enc = try cmdBeginCompute(cmd);
@@ -2105,6 +2243,9 @@ test "rdna4_hsa: MockHSA discrete RDNA 4 DMA copy, non-zero private_segment refu
     try std.testing.expectError(Error.CommandBufferExecutionFailed, cmdWait(cmd, 0));
     try std.testing.expectEqual(@as(u32, 1), hctx.calls);
     try std.testing.expectEqual(@as(c_int, -1), hctx.last_status);
+    try std.testing.expectEqual(ka_frees_before, mock.ka_frees);
+    try std.testing.expectEqual(sig_destroys_before, mock.sig_destroys);
+    try std.testing.expect(mock.wait_calls >= 1);
 }
 
 test "rdna4_hsa: MockHSA encReplayBatch patches buffer addresses and honors barrier modes" {
@@ -2169,7 +2310,7 @@ test "rdna4_hsa: MockHSA encReplayBatch patches buffer addresses and honors barr
     _ = try cmdCommitAndWait(cmd, 0);
 
     try std.testing.expectEqual(@as(u64, 2), mock.write_index);
-    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, false), mock.queue_packets[0].full_header);
+    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), mock.queue_packets[0].full_header);
     try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), mock.queue_packets[1].full_header);
     try std.testing.expectEqual(@as(u32, 128), mock.queue_packets[0].grid_size_x);
     try std.testing.expectEqual(@as(u32, 128), mock.queue_packets[1].grid_size_x);
@@ -2180,4 +2321,165 @@ test "rdna4_hsa: MockHSA encReplayBatch patches buffer addresses and honors barr
     try std.testing.expectEqual(addr0, std.mem.readInt(u64, mock.captured_ka[0][0..8], .little));
     try std.testing.expectEqual(addr1, std.mem.readInt(u64, mock.captured_ka[1][0..8], .little));
     try std.testing.expectEqualSlices(u8, &scalar_pool, mock.captured_ka[1][8..12]);
+}
+
+test "rdna4_hsa: B1 ring backpressure handles 6 launches on a 4-slot ring without overwrite" {
+    var mock: MockHsaState = .{
+        .queue_size_override = 4,
+        .kernarg_size = 16,
+    };
+    mock.reset();
+
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    defer deviceRelease(dev);
+
+    const stream = try streamCreate(dev);
+    defer streamRelease(stream);
+    const buf = try bufferAlloc(dev, 128, .unified_shared);
+    defer bufferRelease(buf.raw);
+
+    const fake_elf = "\x7fELF\x02\x01\x01\x40ring-wrap";
+    const ck = try kernelCompile(dev, .hsaco, fake_elf, "k_ring", .fast);
+    defer kernelRelease(ck.raw);
+
+    const cmd = try cmdBegin(stream, false);
+    const enc = try cmdBeginCompute(cmd);
+    encSetKernel(enc, ck.raw);
+    encSetBuffer(enc, buf.raw, 0, 0);
+    for (1..7) |i| {
+        encLaunchBlocks(enc, .{ @intCast(i), 1, 1 }, .{ 32, 1, 1 });
+    }
+    encEnd(enc);
+    _ = try cmdCommitAndWait(cmd, 0);
+
+    try std.testing.expectEqual(@as(u64, 6), mock.write_index);
+    try std.testing.expectEqual(@as(u64, 6), mock.read_index);
+    try std.testing.expect(mock.doorbell_rings >= 2); // Flushed ring at slot 4 before wrapping
+    try std.testing.expectEqual(@as(u32, 6), mock.retired_packet_count);
+    for (0..6) |i| {
+        try std.testing.expectEqual(@as(u32, @intCast((i + 1) * 32)), mock.retired_grid_x[i]);
+    }
+}
+
+test "rdna4_hsa: B2 concurrent 2-launch CB appends barrier-AND packet carrying completion signal" {
+    var mock: MockHsaState = .{ .kernarg_size = 16 };
+    mock.reset();
+
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    defer deviceRelease(dev);
+
+    const stream = try streamCreate(dev);
+    defer streamRelease(stream);
+    const buf = try bufferAlloc(dev, 128, .unified_shared);
+    defer bufferRelease(buf.raw);
+
+    const fake_elf = "\x7fELF\x02\x01\x01\x40concurrent-b2";
+    const ck = try kernelCompile(dev, .hsaco, fake_elf, "k_conc", .fast);
+    defer kernelRelease(ck.raw);
+
+    const cmd = try cmdBegin(stream, false);
+    const enc = try cmdBeginComputeConcurrent(cmd);
+    encSetKernel(enc, ck.raw);
+    encSetBuffer(enc, buf.raw, 0, 0);
+    encLaunchBlocks(enc, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+    encLaunchBlocks(enc, .{ 2, 1, 1 }, .{ 32, 1, 1 });
+    encEnd(enc);
+    try cmdCommitAsync(cmd);
+
+    // 2 dispatches (p0 barrier=1, p1 barrier=0 concurrent) + 1 trailing barrier-AND carrying signal
+    try std.testing.expectEqual(@as(u64, 3), mock.write_index);
+    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), mock.queue_packets[0].full_header);
+    try std.testing.expectEqual(@as(u64, 0), mock.queue_packets[0].completion_signal.handle);
+    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, false), mock.queue_packets[1].full_header);
+    try std.testing.expectEqual(@as(u64, 0), mock.queue_packets[1].completion_signal.handle);
+
+    const bpkt: *const hsa.BarrierAndPacket = @ptrCast(@alignCast(&mock.queue_packets[2]));
+    try std.testing.expectEqual(hsa.buildBarrierAndFullHeader(), bpkt.full_header);
+    try std.testing.expect((bpkt.full_header & (@as(u32, 1) << hsa.PACKET_HEADER_BARRIER_SHIFT)) != 0);
+    try std.testing.expect(bpkt.completion_signal.handle != 0);
+    _ = try cmdWait(cmd, 0);
+}
+
+test "rdna4_hsa: B3 two commits set barrier=1 on first packet and allow pipelined same-stream cmdWaitEvent" {
+    var mock: MockHsaState = .{ .kernarg_size = 16 };
+    mock.reset();
+
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    defer deviceRelease(dev);
+
+    const stream = try streamCreate(dev);
+    defer streamRelease(stream);
+    const buf = try bufferAlloc(dev, 128, .unified_shared);
+    defer bufferRelease(buf.raw);
+    const ev = try eventCreate(dev);
+    defer eventRelease(ev);
+
+    const fake_elf = "\x7fELF\x02\x01\x01\x40stream-order-b3";
+    const ck = try kernelCompile(dev, .hsaco, fake_elf, "k_ord", .fast);
+    defer kernelRelease(ck.raw);
+
+    // Commit 1 signals event=1 (not yet awaited on host)
+    const cmd1 = try cmdBegin(stream, false);
+    try cmdSignalEvent(cmd1, ev, 1);
+    const enc1 = try cmdBeginComputeConcurrent(cmd1);
+    encSetKernel(enc1, ck.raw);
+    encSetBuffer(enc1, buf.raw, 0, 0);
+    encLaunchBlocks(enc1, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+    encEnd(enc1);
+    try cmdCommitAsync(cmd1);
+
+    // Commit 2 pipelines a same-stream wait on event=1 before cmd1 has drained on CPU
+    const cmd2 = try cmdBegin(stream, false);
+    try cmdWaitEvent(cmd2, ev, 1);
+    const enc2 = try cmdBeginComputeConcurrent(cmd2);
+    encSetKernel(enc2, ck.raw);
+    encSetBuffer(enc2, buf.raw, 0, 0);
+    encLaunchBlocks(enc2, .{ 2, 1, 1 }, .{ 32, 1, 1 });
+    encEnd(enc2);
+    try cmdCommitAsync(cmd2);
+
+    try std.testing.expectEqual(@as(u64, 2), mock.write_index);
+    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), mock.queue_packets[0].full_header);
+    try std.testing.expectEqual(hsa.buildDispatchFullHeader(1, true), mock.queue_packets[1].full_header);
+
+    _ = try cmdWait(cmd1, 0);
+    _ = try cmdWait(cmd2, 0);
+    try std.testing.expectEqual(@as(u64, 1), eventValue(ev));
+}
+
+test "rdna4_hsa: B4 spurious early signal wait returns loop until signal reaches 0" {
+    var mock: MockHsaState = .{
+        .kernarg_size = 16,
+        .spurious_wait_returns = 3,
+        .wait_return_val = 0,
+    };
+    mock.reset();
+
+    var info: hal.DeviceInfo = .{};
+    const dev = try initWithRuntime(MockHsaState.runtime(), null, .{}, &info);
+    defer deviceRelease(dev);
+
+    const stream = try streamCreate(dev);
+    defer streamRelease(stream);
+    const buf = try bufferAlloc(dev, 128, .unified_shared);
+    defer bufferRelease(buf.raw);
+
+    const fake_elf = "\x7fELF\x02\x01\x01\x40spurious-wait-b4";
+    const ck = try kernelCompile(dev, .hsaco, fake_elf, "k_wait", .fast);
+    defer kernelRelease(ck.raw);
+
+    const cmd = try cmdBegin(stream, false);
+    const enc = try cmdBeginCompute(cmd);
+    encSetKernel(enc, ck.raw);
+    encSetBuffer(enc, buf.raw, 0, 0);
+    encLaunchBlocks(enc, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+    encEnd(enc);
+    _ = try cmdCommitAndWait(cmd, 0);
+
+    try std.testing.expectEqual(@as(u32, 4), mock.wait_calls);
+    try std.testing.expectEqual(mock.ka_allocs, mock.ka_frees);
+    try std.testing.expectEqual(mock.sig_creates, mock.sig_destroys);
 }
