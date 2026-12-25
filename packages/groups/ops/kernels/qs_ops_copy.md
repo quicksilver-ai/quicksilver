@@ -52,7 +52,7 @@ flowchart LR
 | `qs_tile_bf16` | `src` (0), `dst` (1), `QsTileParams` (2) | bf16, `[outer, reps, inner]` |
 | `qs_copy_strided_u8/u16/u32` | `src` (0), `dst` (1), `QsStridedCopyParams` (2) | u8 / u16 / u32 |
 
-`QsEmbedParams {M, H, V, tile_copies}`, `QsTakeAxisVec16Params {M, inner_v16, V, idx_is_u32}`, `QsSliceCopyParams {B, Q, q_start, E_d, H, _pad}`, `QsConcatParams {outer, a_dim, b_dim, inner}`, `QsElemParams {count, op, val_f, val_u}`, `QsTileParams {outer, inner, reps, _pad}`, `QsStridedCopyParams {total, ndim, shape[8], strides[8]}`. Zig mirrors are in `packages/groups/ops/root.zig`.
+`QsEmbedParams {M, H, V, tile_copies}`, `QsTakeAxisVec16Params {M, inner_v16, V, idx_is_u32}`, `QsSliceCopyParams {B, Q, q_start, E_d, H, _pad}`, `QsConcatParams {outer, a_dim, b_dim, inner}`, `QsElemParams {count, op, val_f, val_u}`, `QsTileParams {outer, inner, reps, _pad}`, `QsStridedCopyParams {total, ndim, shape[8], strides[8]}`. The Zig `extern struct` mirrors are in `src/ops.zig`.
 
 ## Parts that can be swapped
 
@@ -62,14 +62,15 @@ None. The 26 entries are listed in `COPY_ENTRIES` in `packages/groups/ops/root.z
 
 | Kernel | Grid | Threadgroup |
 |---|---|---|
-| `qs_embed_take_bf16` (scalar) / `_f32` | `(ceil(H/8), M, 1)` for bf16 (8 per thread); `(H, M, 1)` for f32 | `tg_x = min(h_vecs or H, 256)`, `tg_y = 1` |
-| `qs_take_axis_vec16_bf16` | `(inner_v16, M, 1)` threads | `tg_x = min(inner_v16, 256)`, `tg_y = min(M, 256 / tg_x)` |
-| `qs_strided_slice_copy_bf16` | `(ceil(H/8), B*E_d, 1)` threads | 256 max |
-| `qs_concat2_*` | `(inner, outer * (a_dim + b_dim), 1)` for vec16; `(total, 1, 1)` scalar | `tg_x = min(inner, 256)`, `tg_y = 256 / tg_x` for vec16 |
-| `qs_fill_bf16` / `_vec8`, `qs_fill_u32` / `_vec4` / `_vec16`, `qs_fill_f32` / `_vec4` | 1-D: `count` or `count / 8`, `4`, `16` | `min(n, 256)` |
-| `qs_cast_*` | `(count, 1, 1)` | `min(count, 256)` |
-| `qs_tile_bf16` | `(outer * reps * inner, 1, 1)` | `min(total, 256)` |
-| `qs_copy_strided_*` | `(total, 1, 1)` | `min(total, 256)` |
+| `qs_embed_take_bf16` / `_f32` (`dispatchEmbedTakeTileScalar`) | bf16: `(h_vecs, M, 1)` threads with `h_vecs = ceilDiv(H, 8)`; f32: `(H, M, 1)` | bf16: `(min(h_vecs, 256), 1, 1)`; f32: `(min(H, 256), 1, 1)` |
+| `qs_take_axis_vec16_bf16` (`dispatchTakeAxisVec16Metal`, `dispatchEmbedTakeTileVec16`) | `(inner_v16, M, 1)` threads | `tg_x = min(inner_v16, 256)`, `tg_y = min(M, 256 / tg_x)` |
+| `qs_strided_slice_copy_bf16` (`dispatchStridedSliceCopyMetal`) | `(h_vecs, out_rows, 1)` threads with `h_vecs = ceilDiv(H, 8)` | `(min(h_vecs, 256), 1, 1)` |
+| `qs_concat2_vec16` (`dispatchConcatAxis2Vec16`) | `(inner_v, total_rows, 1)` threads, `inner_v = inner_bytes >> 4`, `total_rows = outer * (a_dim + b_dim)` | `tg_x = min(inner_v, 256)`, `tg_y = min(total_rows, 256 / tg_x)` |
+| `qs_concat2_u8/u16/u32` (`dispatchConcatAxis2Scalar`) | `(total, 1, 1)` | `(min(total, 256), 1, 1)` |
+| `qs_fill_*` (`dispatchFillBf16Metal`, `dispatchFillU32Metal`, `dispatchFillF32Metal`) | `n_threads` = `count` (scalar), `ceilDiv(count, 8)` (bf16 `.vec8`), `ceilDiv(count, 4)` (`.vec4`), `ceilDiv(count, 16)` (`.vec16`; the f32 fill's `.vec16` route runs `qs_fill_u32_vec16` with the bit pattern in `val_u`) | `(min(n_threads, 256), 1, 1)` |
+| `qs_cast_*` (`dispatchCastMetal`) | `(count, 1, 1)` | `(min(count, 256), 1, 1)` |
+| `qs_tile_bf16` (`dispatchTileBf16Metal`) | `(total, 1, 1)`, `total = outer * reps * inner` | `(min(total, 256), 1, 1)` |
+| `qs_copy_strided_u8/u16/u32` (`.generic_nd` route of `dispatchCopyStridedMetal`) | `(total, 1, 1)` | `(min(total, 256), 1, 1)` |
 
 - Threadgroup memory: none.
 - Backends: unit `kg_ops_copy` declares `backends = metal`, `modes = precise, mlx_stock`, `metal_std = metal3_2`. Under `MathCaller.mlx_abi` the bundle resolves to `mlx_stock`; native callers compile the primary mode `precise`.
@@ -94,9 +95,9 @@ None. The 26 entries are listed in `COPY_ENTRIES` in `packages/groups/ops/root.z
 
 ## Limits
 
-- `qs_concat2_vec16` takes `inner` as a count of `uint4` (16-byte) units; the scalar variants take elements. Its out-of-bounds guard is `vx >= inner || row >= outer * sum_dim`.
-- `qs_take_axis_vec16_bf16` requires `inner` to be a multiple of 16 bf16 (32-byte rows); alignment is tested at run time and falls back to scalar.
-- `qs_copy_strided_*` read `ndim <= 8` (`shape[8]`, `strides[8]`).
-- `qs_strided_slice_copy_bf16` copies only `gid.x` up to `ceil(H/8)`; rows shorter than 8 are handled per element.
-- `qs_cast_u32_to_u32` copies raw bits (used for int32/uint32 casts); it does no range check.
-- Only Metal backends are declared; the unit is not compiled for CUDA or RDNA.
+- `qs_concat2_vec16` takes `inner` as a count of `uint4` (16-byte) units; the scalar variants take elements. Its out-of-bounds guard is `vx >= p.inner || row >= total_rows` with `total_rows = p.outer * sum_dim`. `concatAxis2Route` (run time) picks `.vec16` only when all three buffers are Metal buffers with 16-byte-aligned byte offsets and `inner_bytes >= 16 and (inner_bytes & 15) == 0`; otherwise `.scalar`.
+- `qs_take_axis_vec16_bf16`: `takeAxisVec16Dims` returns `error.InvalidShape` at run time when `inner_elems == 0 or (inner_elems & 15) != 0` (inner row not a multiple of 16 bf16); there is no scalar fallback on that path. Through `embedTakeTile`, `embedTakeTileRoute` picks it only when `tile_copies == 1 and table.ndim == 2 and table.shape[1] >= 16 and (table.shape[1] & 15) == 0` and both tensors are Metal buffers, else `qs_embed_take_bf16`. Inside the kernel, pointer alignment `(table & 15) == 0 && (out & 15) == 0` selects two `uint4` copies, else a 16-element loop.
+- `qs_embed_take_bf16` and `qs_strided_slice_copy_bf16` return when `h_base >= p.H` and take the `uint4` path only when `h_base + 8u <= p.H`, `(p.H & 7u) == 0u` and both pointers are 16-byte aligned; otherwise they copy per element.
+- `qs_copy_strided_u8/u16/u32` read fixed `shape[8]` / `strides[8]` arrays; `planCopyStrided` returns `error.InvalidShape` when `sf.ndim == 0 or sf.ndim > op_contract.MAX_DIMS` (8).
+- `qs_cast_u32_to_u32` copies raw bits; it does no range check.
+- The `.unit` sidecar declares `backends = metal` only; `embedTakeTileRoute` and `concatAxis2Route` return `error.UnsupportedOperation` on `.cuda, .hip, .rdna4_hsa`.

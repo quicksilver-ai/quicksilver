@@ -34,16 +34,16 @@ Which slot each struct fills and the graphs that take it:
 |---|---|---|
 | `Int8DenseActLoader` | `act` | Every INT8-activation dense graph (all except the W8A16 graphs), narrow, paired, split-K, and all 10 MoE graphs (`makeNaxInt8MoeGraph`) |
 | `Bf16DenseActLoader` | `act` | `graph_nax_w8a16_b256f_bf16`, `graph_nax_w8a16_b256f_bn32_ks4_bf16` |
-| `Int8TileWeightLoader` | `weight` | `graph_nax_gemm_i8_b256f_bf16`, `graph_nax_gemm_i8_br_bf16`, `graph_nax_gemm_b256f_bias_bf16`, narrow and split-K graphs, `moe_i8_b256f_*`, `gemv_i8_b256f_*` |
-| `Int8PairedGateUpLoader` | `weight` | `graph_nax_gemm_i8_swiglu_fwht_quant`, `..._i1024_k2048` |
+| `Int8TileWeightLoader` | `weight` | `graph_nax_gemm_i8_b256f_bf16` and its `128x64` / `n9856_k2048` / `n12288_k2048` variants, `graph_nax_gemm_i8_br_bf16`, `graph_nax_gemm_i8_br_n2048_k4096_bf16`, `graph_nax_int8_gemm_b256f_bias_bf16`, `graph_nax_gemm_i8_narrow_b256f_bf16`, the four narrow M=16 graphs (listed in the `B256fMixedScaleFold` and `B256fBlkMajorDirectScaleFold` rows), `graph_nax_gemm_i8_b256f_splitk2` stage 1, `graph_nax_int8_moe_i8_b256f_bf16`, `graph_nax_int8_moe_i8_b256f_scatter_f32`, `graph_nax_int8_gemv_i8_b256f_m1_bf16`, `graph_nax_int8_gemv_i8_b256f_m4_bf16` |
+| `Int8PairedGateUpLoader` | `weight` | `graph_nax_gemm_i8_swiglu_fwht_quant`, `graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048` |
 | `W8a16Int8WeightLoader` | `weight` | `graph_nax_w8a16_b256f_bf16`, `graph_nax_w8a16_b256f_bn32_ks4_bf16` |
 | `B256fScaleFold` | `k_fold` | Most W8A8 dense graphs, the split-K stage 1, MoE graphs, and the HINT4L/HINT4M graphs (the paired gate/up graph uses `B256fPairedScaleFold`, the narrow graphs use the three direct folds below) |
 | `RowScaleFold` | `k_fold` | `graph_nax_gemm_i8_br_bf16`, `graph_nax_gemm_i8_br_n2048_k4096_bf16` |
-| `W8a16B256fScaleFold` | `k_fold` | W8A16 graphs and `gemv_i8_b256f_m1/m4` |
-| `B256fPairedScaleFold` | `k_fold` | `graph_nax_gemm_i8_swiglu_fwht_quant*` |
+| `W8a16B256fScaleFold` | `k_fold` | W8A16 graphs, `graph_nax_int8_gemv_i8_b256f_m1_bf16`, `graph_nax_int8_gemv_i8_b256f_m4_bf16`, and the HINT4L/HINT4M GEMV graphs |
+| `B256fPairedScaleFold` | `k_fold` | `graph_nax_gemm_i8_swiglu_fwht_quant`, `graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048` |
 | `B256fRowMajorScaleFold` | `k_fold` | `graph_nax_gemm_i8_narrow_b256f_bf16` |
-| `B256fMixedScaleFold` | `k_fold` | `graph_nax_gemm_i8_narrow_m16_bn64_bf16`, `..._bn32_bf16` |
-| `B256fBlkMajorDirectScaleFold` | `k_fold` | `graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16`, `..._bn32_xsbm_bf16` |
+| `B256fMixedScaleFold` | `k_fold` | `graph_nax_gemm_i8_narrow_m16_bn64_bf16`, `graph_nax_gemm_i8_narrow_m16_bn32_bf16` |
+| `B256fBlkMajorDirectScaleFold` | `k_fold` | `graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16`, `graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16` |
 | `GgufQ80InlineScaleFold` | `k_fold` | `graph_nax_int8_gemm_q8_0_bf16` |
 
 The `HINT8` and `MXFP4` graphs use their own inline-scale folds from `nax_int8_hint_loaders.qkh.hpp` and `nax_int8_mxfp4_loader.qkh.hpp`.
@@ -74,19 +74,19 @@ The `narrow_m16` graphs are not in the `GraphId` list of `dispatch.zig`; they ex
 
 The hooks add no dispatch of their own. They run inside the graph's core:
 
-- `graph_nax_gemm_i8_b256f_bf16`: 64x128x256 tile, NSG 8, mode 2 pipeline, tile swizzle 2, grid 1D flattened `ceil(M/64) * ceil(N/128)`, threadgroup 256 threads.
-- `graph_nax_gemm_i8_br_bf16`: 64x128x256, NSG 8, with `sg_b = 16` on the `n2048_k4096` graph.
-- Narrow M=16: 16x64x256 or 16x32x256, NSG 4, execution simdgroup, grid `ceil(M/16) * ceil(N/BN)`.
-- Threadgroup memory from `smem_bytes`: dense with SMEM fold `SG_B * (BM + BN) * 4`, plus `2 * (BM + BN) * (tgp_bk + 16)` when the weight loader stages tiles; narrow: `(NSG - 1) * 16 * BN * 4`; W8A16: `CB_PER_TG * (KS_PER_TG - 1) * 16 * 32 * 4`. Each core asserts at most 16,384 bytes.
+- `graph_nax_gemm_i8_b256f_bf16`: 64x128x256 tile, NSG 8, `mode2_pipe = true`, `swz = 2`. `planDispatch` sets the grid to `.{ ceil(m / 64) * ceil(n / 128), 1, 1 }` and the threadgroup to `.{ 8 * 32, 1, 1 }` (256 threads).
+- `graph_nax_gemm_i8_br_bf16`: 64x128x256, NSG 8, `sg_b = 8`; `graph_nax_gemm_i8_br_n2048_k4096_bf16` uses `sg_b = 16`.
+- Narrow M=16: 16x64x256 or 16x32x256, NSG 4, `execution_simdgroup`. The kernel reads a 1D grid as `tm = tg_id % TM`, `tn = tg_id / TM`, with `TM = (M + 15) / 16`.
+- Threadgroup memory from the `smem_bytes` functions in `nax_int8_matmul_core.qkh.hpp` (each rounded up to 16 bytes): single-weight `eff_sg_b * (BM + (uses_w_scales ? BN : 0)) * 4` when `uses_smem` (else 16), plus `2 * (BM + BN) * (tgp_bk + 16)` when the weight loader stages tiles; narrow: `max(NSG - 1, 1) * 16 * BN * 4`; W8A16: `CB_PER_TG * max(KS_PER_TG - 1, 1) * 16 * 32 * 4`. Only the TGP-staged single-weight path has `QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u, ...)`; for the other paths, `validatePsoOccupancy` in dispatch.zig returns `error.ThreadgroupSramExceeded` at run time when the PSO's static threadgroup memory is above 16,384 bytes.
 - Chips: Apple GPU with Metal 4.0 NAX.
 - Zig dispatch: `selectGraph`, `planDispatch`, `encode` in `packages/groups/nax_int8/src/dispatch.zig`.
 
 ## Exactness
 
 - Math mode: `mlx_safe`.
-- Every SMEM fold uses the same one-FMA expression: `metal::fma(c_val, sxb[r] * swb[n], acc)`, where `sxb` and `swb` are threadgroup float32 scales staged once per `SG_B` K blocks. `RowScaleFold` and `W8a16B256fScaleFold` fold with `metal::fma(c_val, sxb[r], acc)` and `metal::fma(c_val, w_s[col], acc)`.
-- The direct folds (`B256fRowMajorScaleFold`, `B256fMixedScaleFold`, `B256fBlkMajorDirectScaleFold`) read scales from the device buffer in the same `metal::fma(c_val, sv, acc)` form, with zero threadgroup staging and zero barriers.
-- Loader boundaries clamp out-of-range row or column indices to the last valid element and stage zero for rows past `N` and `M` in TGP staging.
+- `B256fScaleFold`, `B256fPairedScaleFold` and `GgufQ80InlineScaleFold` fold with `metal::fma(c_val, sxb[r] * swb[n], acc)`, where `sxb` and `swb` are threadgroup float32 scales staged once per `SG_B` K blocks. `RowScaleFold` folds with `metal::fma(c_val, sxb[r], acc)`. `W8a16B256fScaleFold::fold_w8a16` folds with `metal::fma(c_val, load_w_scale(b, g, col, N), acc)`.
+- The direct folds (`B256fRowMajorScaleFold`, `B256fMixedScaleFold`, `B256fBlkMajorDirectScaleFold`) return `xsv * wsv` from `load_scale_prod`, read straight from the device buffer; the core applies `metal::fma(float(c), sv, acc)`. No threadgroup staging and no barriers.
+- Boundaries: the staging folds clamp the row to `metal::min(m0 + (int)r, M - 1)` and the column to `metal::min(n0 + (int)col, N - 1)`. The direct folds read `xsv = 0.0f` when `m_row >= M`; `B256fRowMajorScaleFold` clamps the column to `metal::min(n_col, N - 1)`, the other two do not clamp it. `W8a16B256fScaleFold::load_w_scale` returns `0.0f` when `col >= N`. `Int8DenseActLoader::stage_tgp` stages zero for rows with `m_global >= M`.
 - The zero-overhead proofs compare the generated kernel with a hand-written call to the same binding; the mutant adds `+ 1.0f` to the fold and must differ.
 
 ## Tests
@@ -99,9 +99,8 @@ The hooks add no dispatch of their own. They run inside the graph's core:
 
 ## Limits
 
-- `B256fScaleFold`, `RowScaleFold` and `B256fPairedScaleFold` return `0.0f` from `load_scale_prod` and leave `acc` unchanged in `fold_direct`; they are only valid on the SMEM staging path.
-- The direct folds (`B256fRowMajorScaleFold`, `B256fMixedScaleFold`, `B256fBlkMajorDirectScaleFold`) do nothing in `stage_scales`/`fold_elem`; their `load_scale_prod` returns `x_s * w_s` and their `fold_direct` applies `metal::fma(c_val, x_s * w_s, acc)`. They are only valid where the core reads `load_scale_prod`, i.e. `uses_smem = false` paths.
-- `B256fMixedScaleFold` and `B256fBlkMajorDirectScaleFold` do nothing in `stage_scales`/`fold_elem`; they read scales directly through `load_scale_prod`, which `NaxMatmulDispatch<false, true>` calls with `m_row = m0 + id`, `n_col = n0 + id` and the absolute K-block index.
+- `B256fScaleFold`, `RowScaleFold` and `GgufQ80InlineScaleFold` return `0.0f` from `load_scale_prod` and leave `acc` unchanged in `fold_direct`. `B256fPairedScaleFold` defines neither. These folds give correct results only where the core stages scales: the single-weight `if constexpr (KFold::uses_smem)` branches and the paired dispatch. The narrow M=16 dispatch (`NaxMatmulDispatch<false, true>`) always calls `KFold::load_scale_prod`, so with one of these folds it would accumulate zeros; no assert prevents that pairing.
+- The direct folds (`B256fRowMajorScaleFold`, `B256fMixedScaleFold`, `B256fBlkMajorDirectScaleFold`) have empty `stage_scales` and a `fold_elem` that returns `acc`. They set `uses_smem = false`, so the single-weight core takes its `!KFold::uses_smem` branch and calls `load_scale_prod`. `NaxMatmulDispatch<false, true>` calls `load_scale_prod(b, p, m0 + (int)ids[1], n0 + (int)ids[0], (size_t)g, (size_t)nb)` with the absolute K-block index `g`.
 - `W8a16Int8WeightLoader` and `Bf16DenseActLoader` have no TGP staging (`uses_tgp_staging = false`).
-- `Int8TileWeightLoader.load_gemv_scale` reads `w_s [blk_idx * N + n]`; other weight layouts need their own loader (see the format loader files).
-- `GgufQ80InlineScaleFold` reads inline f16 scales from `w_packed`; it refuses the direct path by returning `acc` unchanged.
+- `Int8TileWeightLoader::load_gemv_scale` reads `w_s[(size_t)blk_idx * (size_t)N + (size_t)n_safe]`, and `load_gemv_16` reads 16 bytes at `blk_idx * 256u + lk * 16u` in the row; other weight layouts need their own loader (see the format loader files).
+- `GgufQ80InlineScaleFold` reads inline f16 scales from `w_packed` in `stage_scales_inline`; its `stage_scales` is empty.

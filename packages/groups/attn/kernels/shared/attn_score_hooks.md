@@ -28,7 +28,7 @@ Which files include it: `DENSE_NAX_UNIT_MSL` and `LANE_UNIT_MSL` in `packages/gr
 | Use | What a replacement must provide | Owner of the list |
 |---|---|---|
 | Dense score mask | `static inline float apply(float score, int q_pos, int k_pos, int window)` | `attn_dense_nax_bf16.metal` (`dense_nax_bf16_impl` template parameter `ScoreHook`; graph instantiates `CausalWindowScoreHook`) |
-| Tree path lookup | `static inline int resolve(...)` matching the signature above | `qs_attn_lane_tail_d256_bf16` calls `qs_attn::TreePathResolver::resolve` by name |
+| Tree path lookup | `static inline int resolve(int logical_k, int committed_prefix, int nmax, uint node, int max_depth, const device int* paths)` | `qs_attn_lane_tail_d256_bf16` calls `qs_attn::TreePathResolver::resolve` by name |
 
 ## Dispatch
 
@@ -47,11 +47,10 @@ Which files include it: `DENSE_NAX_UNIT_MSL` and `LANE_UNIT_MSL` in `packages/gr
 
 - `gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL` in `src/gpu_tests/attn.zig`.
 - `gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance` in `src/gpu_tests/attn.zig`.
-- Metal unit checks for `kg_attn_dense_nax_bf16` and `kg_attn_lane_bf16` in `src/tests.zig`.
 - No direct unit test of the header alone: No test found.
 
 ## Limits
 
-- `CausalWindowScoreHook` assumes `window` is 0 for no window; it never unsets causality. Non-causal with sliding window is refused by `validateDenseNaxMeta`.
-- `TreePathResolver::resolve` does no bounds check on `paths`; the caller must size it `[W, max_depth + 1]` (`validateLaneMeta` enforces this).
+- `CausalWindowScoreHook` assumes `window` is 0 for no window; it never unsets causality. `validateDenseNaxMeta` refuses a sliding window without causal at run time: `if (window > 0 and !causal) return qs.Error.InvalidShape`.
+- `TreePathResolver::resolve` does no bounds check on `paths`. The lane tail passes `p.maxd = max_depth + 1` as its `max_depth` argument, and `validateLaneMeta` refuses at run time any `paths` with `paths.shape[0] != W or paths.shape[1] != max_depth + 1` (or that is not 2-D and row-contiguous).
 - The header includes `<metal_stdlib>` only; it is not portable to CUDA or HIP.

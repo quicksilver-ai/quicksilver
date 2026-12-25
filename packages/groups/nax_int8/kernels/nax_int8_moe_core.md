@@ -58,9 +58,9 @@ All MoE graphs use the same core through `makeNaxInt8MoeGraph`. The `store` slot
 
 ## Dispatch
 
-- Grid: `(ceil(N / BN), ceil(total_assignments / BM), num_experts)`, `BM = 32`, `BN = 64`.
-- Threadgroup: `NSG * 32 = 128` threads (4 simdgroups).
-- Threadgroup memory: scale staging `SG_B * (BM + BN) * 4` (1,536 bytes at `SG_B = 4`) plus `2 * (BM + BN) * (tgp_bk + 16)` for tiles (9,216 bytes at `tgp_bk = 32`), 10,752 bytes in total; the core asserts at most 16,384 bytes.
+- Grid: `planMoeDispatch` (dispatch.zig) sets `.{ tn, max_m_tiles, num_experts }` with `tn = ceil(n / bn)` and `max_m_tiles = ceil(total_assignments / bm)`; every MoE graph has `BM = 32`, `BN = 64`. The kernel reads `expert = QS_BLOCK_IDX_Z()`, `m_tile_off = QS_BLOCK_IDX_Y() * BM`, `n0_local = QS_BLOCK_IDX_X() * BN`.
+- Threadgroup: `planMoeDispatch` sets `.{ nsg * 32, 1, 1 }`, 128 threads (4 simdgroups).
+- Threadgroup memory (`NaxInt8MoeCore::smem_bytes`, each part rounded up to 16 bytes): scale staging `eff_sg_b * (BM + (uses_w_scales ? BN : 0)) * 4` when `uses_smem` (else 16), 1,536 bytes at `sg_b = 4`; plus tiles `2 * (BM + BN) * (tgp_bk + 16)`, where `tgp_bk` is the loader's `tgp_bk` for TGP-staged loaders and 32 for direct ones, 9,216 bytes at 32. Total 10,752 bytes. Compile-time check: `QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u, ...)` in `NaxInt8MoeCore::run`.
 - Function constants or template arguments: none; `FG` is 256 for most graphs and 32 for the MXFP4 graphs.
 - Chips: Apple GPU with Metal 4.0 NAX (`METAL_ONLY_BACKEND`).
 - Zig dispatch: `selectMoeGraph`, `planMoeDispatch` and `encodeMoe` in `packages/groups/nax_int8/src/dispatch.zig`.
@@ -68,10 +68,10 @@ All MoE graphs use the same core through `makeNaxInt8MoeGraph`. The `store` slot
 ## Exactness
 
 - Math mode: `mlx_safe`.
-- Activations are gathered into `a_tg` by `token_indices`; rows past the expert's `row_end` or the tile length are zero padded.
-- Accumulation and fold are the same as the dense core: `matmul2d` int32 per `FG` block, folded into f32 with `KFold::fold_elem`.
-- `NaxStoreBf16` writes BF16 for valid rows below `row_end` and below `M`.
-- `NaxInt8MoeWeightedScatterStore` multiplies by `route_weights[sorted_row]` and adds with `atomic_fetch_add_explicit(..., memory_order_relaxed)` to `y_out[scatter_indices[sorted_row], n0 + c]`. The source states that relaxed atomics across experts make cross-expert summation order nondeterministic and are valid under `fast_lossless` only, not `.mlx` order.
+- `stage_gathered_a` copies `x_q[token_indices[row_start + m_tile_off + r], :]` into `a_tg` for `r < tile_m_len` and writes zero for the other rows of the tile, with `tile_m_len = min(expert_rows - m_tile_off, BM)`. `stage_expert_w` stages zero for weight rows with `n_global >= expert_n_end` (`(expert + 1) * N`).
+- Accumulation and fold are the same as the dense core: `matmul2d` int32 per `BK` step, accumulated over one `FG` block, folded into f32 with `KFold::fold_elem`.
+- The core calls the store with `row_end` in the `M` position and `sorted_m0 = row_start + m_tile_off` as `m0`. `NaxStoreBf16` stores the full tile when `rows == BM && cols == BN`, else only elements with `m < row_end && n < N`.
+- `NaxInt8MoeWeightedScatterStore` handles elements with `r < rows && c < cols`, multiplies by `route_weights[sorted_row]` and adds with `atomic_fetch_add_explicit(..., memory_order_relaxed)` at `y_out[scatter_indices[sorted_row] * N + n0 + c]`; on cooperative-tensor overflow it adds a quiet NaN. The source comment states that relaxed atomics across experts make cross-expert summation order nondeterministic and are valid under `.fast_lossless` only, not `.mlx` order; no code check enforces this.
 
 ## Tests
 
@@ -83,7 +83,8 @@ All MoE graphs use the same core through `makeNaxInt8MoeGraph`. The `store` slot
 
 ## Limits
 
-- Returns early without writes for non-positive counts or dimensions, `K % FG != 0`, an expert index at or past `num_experts`, `n0_local >= N`, or a tile starting past the expert's rows.
-- `selectMoeGraph` refuses `weighted_scatter_f32` for `hint4m_g32_h256` and `hint8_h256`, and refuses `b256f_row`, `w8a16_b256f` and `gguf_q8_0` for all MoE outputs.
-- The core requires a TGP-staged or direct weight loader with `k_quantum == FG`; the MXFP4 graphs use `FG = 32`, the others `FG = 256`.
+- Runtime returns in `NaxInt8MoeCore::run`, without writes: `if (num_experts <= 0 || num_tokens <= 0 || total_assignments <= 0 || N <= 0 || K <= 0) return;`, `if ((K % (int)FG) != 0) return;`, `if (expert >= num_experts || n0_local >= N) return;` and `if (m_tile_off >= expert_rows) return;` (`expert_rows = max(row_end - row_start, 0)`).
+- `planMoeDispatch` returns `error.InvalidShape` for `num_experts == 0 or num_tokens == 0 or total_assignments == 0 or n == 0 or k == 0` and for `(k % sel.tile.k_quantum) != 0`.
+- `selectMoeGraph` returns `error.UnsupportedComposition` for `weighted_scatter_f32` with `hint4m_g32_h256` and `hint8_h256`, and for `b256f_row`, `w8a16_b256f` and `gguf_q8_0` with either output.
+- Compile-time `QS_STATIC_ASSERT`s in `NaxInt8MoeCore::run`: `ActLoader::is_direct_tensor && !ActLoader::uses_tgp_staging`; `(WeightLoader::is_direct_tensor != WeightLoader::uses_tgp_staging) && (WeightLoader::k_quantum == T::FG)`; `BK >= 32u && (BK % 16u) == 0u && (FG % BK) == 0u`; the 16,384-byte limit. The MXFP4 graphs use `FG = 32`, the others `FG = 256`.
 - No FP16 path; grouped output is BF16 and scatter output is f32 only.

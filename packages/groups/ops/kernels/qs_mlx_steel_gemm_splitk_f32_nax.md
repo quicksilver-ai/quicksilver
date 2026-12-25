@@ -6,13 +6,14 @@ Stock MLX, kept as it is on purpose.
 Real steps: pass 1 writes float32 partials per K partition; `memoryBarrierBuffers`; pass 2 sums the partitions in order into `D`.
 ```mermaid
 flowchart LR
-  a["A float32 [M, K]"] --> p1["pass 1<br/>gemm_splitk_nax<br/>partition tid.z"]
+  a["A float32 [M, K]"] --> p1["pass 1<br/>gemm_splitk_nax<br/>partition tid_z"]
   b["B float32 [K, N]"] --> p1
   p1 --> part["partials float32<br/>[split_k_partitions, M, N]"]
   part --> bar["memoryBarrierBuffers"]
   bar --> p2["pass 2<br/>steel_gemm_splitk_accum"]
   p2 --> d["D float32 [M, N]"]
-```## Inputs and outputs
+```
+## Inputs and outputs
 | Buffer | Type | Shape | Layout |
 |---|---|---|---|
 | `A` (0), `B` (1) | float32 | `[M, K]`/`[K, M]`, `[K, N]`/`[N, K]` | `lda`, `ldb`; A moved to `k_start`. |
@@ -26,11 +27,11 @@ flowchart LR
 | Function constants | `align_M` 200, `align_N` 201 | `SteelSplitKPlan.fnConstants` (`use_fn_constants = true`) |
 ## Dispatch
 - Names `steel_gemm_splitk_nax_{nn,nt,tn,tt}_float32_float32_bm{BM}_bn{BN}_bk{BK}_wm{WM}_wn{WN}` for tiles `64x64x256 wm2 wn2`, `128x128x512 wm4 wn4`, `128x64x512 wm4 wn2`, `64x128x512 wm2 wn4`.
-- Selection (`routeMatmul`, case 3): `use_nax` true requires `enable_tf32` for float32; then the same `K`-to-`max(M, N)` condition as the 16-bit split-K kernels.
-- Grid `{tiles_per_partition * split_k_partitions, 1, 1}`; threadgroup `{32, WN, WM}`. Metal 4.0, unit `kg_ops_steel_gemm_splitk_f32_nax`; mode `mlx_safe`.
+- Selection (`routeMatmul`, case 3, runtime): `use_nax` needs `call.enable_tf32` for float32; then `call.batch_size_out == 1` and `k64 >= 3 * max_mn or (max_mn <= 1024 and k64 > 2 * max_mn)`, with tile and `part_size` as in `qs_mlx_steel_gemm_splitk_bf16_nax.md`.
+- Grid `{(tn << swizzle_log) * ceil(tm / (1 << swizzle_log)) * split_k_partitions, 1, 1}`; threadgroup `{32, wn, wm}`. Metal 4.0, unit `kg_ops_steel_gemm_splitk_f32_nax`.
 ## Exactness
-Math mode `mlx_safe`; TF32 active because the NAX route requires `enable_tf32` for float32. Float32 partials, partitions summed in order by pass 2. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f32.mn_splitk_*`, `scripts/abi/cases/matmul.tsv`).
+Math mode `mlx_safe` (`qs_mlx_steel_gemm_splitk_f32_nax.metal.unit`); TF32 active because the NAX route requires `enable_tf32` for float32. Float32 partials, partitions summed in order by pass 2. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f32.mn_splitk_*`, `scripts/abi/cases/matmul.tsv`).
 ## Tests
 - `stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)` in `src/tests.zig` (`steel_gemm_splitk_nax_*_float32_float32_*` name for `arch_size 's'`); parity rows `matmul_f32.mn_splitk_*`.
 ## Limits
-NAX with TF32 only; float32 split-K without NAX uses the non-NAX split-K kernels in `qs_mlx_steel_gemm_f32.metal`. `batch_size_out == 1` only. `split_k_partitions * M * N` must fit in `i32`.
+NAX with TF32 only; float32 split-K without NAX uses the non-NAX split-K kernels in `qs_mlx_steel_gemm_f32.metal`. `routeMatmul` returns `.invalid` when `part_size <= 0` or when `std.math.mul(i32, split_k_partitions, m * n)` overflows.

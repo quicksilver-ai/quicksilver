@@ -40,7 +40,7 @@ Which cores take them: `NaxBf16MatmulCore` (all five), `NaxBf16NarrowDecodeCore`
 | `Mxfp4SplitWeightLoader` | `w_nibbles` | uint8 or u32 | `[N, K/2]` u8 or `[N, K/8]` u32 | Row-major packed nibbles, 4-bit low first. |
 | | `w_scales` | uint8 | `[N, K/32]` | UE8M0 exponent per 32-element group. |
 
-Output of each loader is a BF16 tile. All loaders are TGP-staged (`uses_tgp_staging = true`, `k_quantum = 32`, `tgp_stride(bk) = bk + 8`) and require `BK == 32` and `NT == 2 * BN`.
+Output of each loader is a BF16 tile. All loaders are TGP-staged (`uses_tgp_staging = true`, `k_quantum = 32u`, `tgp_stride(bk)` returns `bk + 8u`), and each loader's `init` has `QS_STATIC_ASSERT(BK == 32u, ...)` and `QS_STATIC_ASSERT(NT == BN * 2u, ...)`.
 
 ## Parts that can be swapped
 
@@ -73,8 +73,9 @@ Output of each loader is a BF16 tile. All loaders are TGP-staged (`uses_tgp_stag
 
 ## Limits
 
-- All loaders require `BK == 32` and `NT == 2 * BN` at compile time and return early if `K % 32 != 0` or `K % k_quantum != 0`.
-- Rows past `N` are staged as zero; the split MXFP4 loader reads u8 or 8-byte-aligned u32 nibble rows but not other layouts.
-- `Mxfp4WeightLoader` reads 17-byte blocks only; `GgufQ40WeightLoader` and `GgufQ80WeightLoader` read 18- and 34-byte blocks only.
-- `Mxfp4SplitWeightLoader` expects one UE8M0 exponent byte per 32 elements and no separate bias.
+- Compile time: each loader's `init` asserts `BK == 32u` and `NT == BN * 2u` (`QS_STATIC_ASSERT`).
+- The loaders have no `K` check of their own. The core's TGP-staged path returns if `(K % (int)WeightLoader::k_quantum) != 0` (32 here). On the host, `naxBf16Dims` (the `encode` op_contract) returns `error.InvalidShape` when `(k % 32) != 0` for `.fp8_e4m3`, `.gguf_q4_0`, `.gguf_q8_0`, `.mxfp4` and `.mxfp4_split`, and `planDispatch` refuses `(k % sel.tile.k_quantum) != 0`.
+- Rows past `N` are staged as zero: `init` sets `s.valid = (global_n < N)`, and invalid rows fetch zero bytes (split MXFP4 also uses `e8m0 = 127u`).
+- Block sizes are checked on the host, not in the loaders: `naxBf16Dims` requires `w0` to be `uint8` with `row_bytes = (k / 32) * block_bytes`, where `block_bytes` is 18 for `.gguf_q4_0`, 34 for `.gguf_q8_0` and 17 for `.mxfp4`.
+- Split MXFP4: `validateMxfp4SplitNibbles` accepts `.uint8` nibbles (`k / 2` per row) or `.uint32` (`k / 8` per row) and returns `error.InvalidDType` for any other dtype; the scales must be `uint8` `[N, K/32]`. The loader uses 8-byte loads when `(reinterpret_cast<qs_u64>(b.qs__op_w_nibbles) & 7ull) == 0ull`, byte loads otherwise. There is no bias input.
 - Metal 4.0 only.

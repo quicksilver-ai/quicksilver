@@ -59,10 +59,11 @@ None inside the kernels. `QsFmtFp8E5M2Loader` in this file is a loader-hook cand
 ## Dispatch
 
 - Grid, threadgroup (single-owner launch geometry in `packages/groups/formats/src/root.zig`):
-  - FP8 E5M2: 1-D over threads, `grid_x = ceil(num_elems / 4)`, `tg_x = min(max(threads, 1), 256)` (`launchGeometryFp8E5M2`). `group_size > 0`; `raw` and `out` 4-byte aligned on the vec4 path.
-  - GGUF Q4_0: `grid_x = (num_elems / 32) * 16` threads, `tg_x` up to 256 (`launchGeometryGgufQ4_0`).
-  - GGUF Q8_0: `grid_x = (num_elems / 32) * 8` threads, `tg_x` up to 256; `out` 4-byte aligned (`launchGeometryGgufQ8_0`).
-  - GGUF Q4_K: threadgroups, `grid_x = num_elems / 256`, `tg_x = 32` (`launchGeometryGgufQ4K`); `blocks` 4-byte aligned.
+  - FP8 E5M2 (`launchGeometryFp8E5M2`): `.threads`, `threads = (num_elems + 3) / 4`, `grid_x = threads`, `tg_x = @min(@max(threads, 1), 256)`.
+  - GGUF Q4_0 (`launchGeometryGgufQ4_0`): `.threads`, `grid_x = (num_elems / 32) * 16`, `tg_x = @min(@max(threads, 1), 256)`.
+  - GGUF Q8_0 (`launchGeometryGgufQ8_0`): `.threads`, `grid_x = (num_elems / 32) * 8`, `tg_x = @min(@max(threads, 1), 256)`.
+  - GGUF Q4_K (`launchGeometryGgufQ4K`): `.threadgroups`, `grid_x = num_elems / 256`, `tg_x = 32`.
+  - None of these functions checks its input; the alignment and divisibility preconditions are listed under Limits.
 - Threadgroup memory: none.
 - Chips: no requirement. The unit `kg_formats_decode` declares `backends = metal,cuda,hip,rdna4_hsa`, `modes = precise`, `metal_std = metal3_2`.
 - Zig: the Zig ABI types and launch geometry are in `packages/groups/formats/src/root.zig` and `msl.zig`; no runtime dispatcher in `src/` calls these entries today. The GPU test `gpu: quickgroup-formats Metal bit-exact parity on served shapes against quickformats CPU reference` in `src/gpu_tests/kernels.zig` compiles and launches them directly, and the Kernel Groups AOT script compiles the unit for every declared backend.
@@ -84,7 +85,7 @@ None inside the kernels. `QsFmtFp8E5M2Loader` in this file is a loader-hook cand
 ## Limits
 
 - CUDA PTX and RDNA HSACO are marked `pending_hardware` in `FORMAT_SUPPORT_MATRIX`; no physical-hardware parity run exists yet.
-- Preconditions are caller obligations, not checked inside the kernels: `num_elems % 32 == 0` for Q4_0 and Q8_0, `num_elems % 256 == 0` for Q4_K, `group_size > 0` and alignment for FP8 and Q8_0.
-- `qs_fmt_decode_gguf_q4_k_bf16` relies on the threadgroup position (`QS_FMT_TG1_IDX`) as the super-block index and the simdgroup lane as the offset; it needs a 32-lane lane id. On CUDA/HIP targets the macros fall back to `QS_BLOCK_IDX_X()` and `QS_LANE_ID()`.
-- The FP8 kernel returns early when `group_size == 0`; it writes nothing in that case.
+- Preconditions written as comments in the kernel file and in `root.zig`, checked by no code (the comments say a caller `op_contract` enforces them, but no runtime dispatcher calls these entries): `num_elems % 32 == 0` for Q4_0 and Q8_0, `num_elems % 256 == 0` for Q4_K; `raw` and `out` 4-byte aligned for the FP8 vec4 path, `out` 4-byte aligned for Q8_0, `blocks` 4-byte aligned for Q4_K.
+- Run-time checks inside the kernels: every kernel returns when its first element `base >= p.num_elems`. `qs_fmt_decode_fp8_e5m2_bf16` also returns first when `p.group_size == 0u`, writing nothing, and takes the packed 4-element path only when `base + 4u <= p.num_elems && in_grp + 4u <= gs`; otherwise it decodes up to 4 elements one by one through `QsFmtFp8E5M2Loader::load`.
+- `qs_fmt_decode_gguf_q4_k_bf16` uses the threadgroup position (`QS_FMT_TG1_IDX`) as the super-block index and the simdgroup lane (`QS_FMT_LANE1_IDX`) as the offset, and writes 8 outputs per lane, so it needs 32 lanes per threadgroup. On CUDA/HIP targets the macros fall back to `QS_BLOCK_IDX_X()` and `QS_LANE_ID()`.
 - No fused epilogue, bias or store hook exists in this file.

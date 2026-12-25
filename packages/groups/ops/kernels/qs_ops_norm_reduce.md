@@ -50,7 +50,7 @@ flowchart LR
 | `qs_softmax_axis_small_*` / `qs_softmax_axis_*` | same `QsReduceParams` | `dst` same shape `[outer, reduce_len, inner]`; dtype pairs bf16->bf16, bf16->f32, f32->f32 |
 | `qs_logsumexp_block_f32/bf16/f16`, `_looped_*` | `src` `[n_rows, axis_size]`, `QsReduceParams` (`outer = n_rows`, `reduce_len = axis_size`, `inner = 1`) | `dst` `[n_rows]` same dtype |
 
-`QsRopeParams` is 112 bytes; `QsReduceParams` is 16 bytes. Zig mirrors live in `src/ops.zig` (`QsRmsNormParams`, `QsRopeParams`, `QsReduceParams`); the 35 entry names are `NORM_REDUCE_ENTRIES` in `packages/groups/ops/root.zig`.
+`QsRopeParams` holds twelve 4-byte fields and three `ulong` strides (72 bytes); `QsReduceParams` holds four `u32` (16 bytes). Zig mirrors live in `src/ops.zig` (`QsRmsNormParams`, `QsRopeParams`, `QsReduceParams`); the 36 entry names are `NORM_REDUCE_ENTRIES` in `packages/groups/ops/root.zig`.
 
 ## Parts that can be swapped
 
@@ -60,20 +60,20 @@ None. The file is a fixed set of entries; the fusion hooks that cover related sh
 
 | Kernel | Grid | Threadgroup | Threadgroup memory |
 |---|---|---|---|
-| `qs_rms_norm_*` (native) | `(M, 1, 1)` | `(256, 1, 1)` | `sg_sums float[8]` |
-| `qs_rms_norm_*_mlx_*` | `(M, 1, 1)` | `tg_x = mlxThreadgroupThreads(pso, H, 4, 4096, 32, 1024)` | `local_sums float[32]`, `local_inv_rms float[1]` |
-| `qs_rope_*` (fast-lossless) | `(total_x, S, B * h_chunks)` threads; `total_x = dims/2 + ceil((D - dims)/2)`, `h_tile = 1` when `S <= 4` else `min(H, 8)` | `tg_x = min(total_x, 64)`, `tg_y = min(S, 256 / tg_x)` | none |
-| `qs_rope_mlx_*` | `(ceil(D/4), S, B * H)` threads | `tg_x = min(ceil(D/4), 64)`, `tg_y = min(S, 256 / tg_x)` | none |
+| `qs_rms_norm_*` (native) | `(M, 1, 1)` threadgroups | `(256, 1, 1)` | `sg_sums float[8]` |
+| `qs_rms_norm_*_mlx_*` | `(M, 1, 1)` threadgroups | `tg_x = mlxThreadgroupThreads(pso, H, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS)` (`MLX_LOCAL_REDUCE_MAX_THREADS = 32 * 32`) | `local_sums float[32]`, `local_inv_rms float[1]` |
+| `qs_rope_*` (fast-lossless) | `(total_x, S, B * h_chunks)` threads; `total_x = (dims >> 1) + ceilDiv(D - dims, 2)`, `h_tile = 1` when `S <= 4` else `min(H, 8)`, `h_chunks = ceilDiv(H, h_tile)` | `tg_x = min(total_x, 64)`, `tg_y = min(S, 256 / tg_x)` | none |
+| `qs_rope_mlx_*` | `(n_quads, S, total_bh)` threads, `n_quads = ceilDiv(D, 4)`, `total_bh = B * H` | `tg_x = min(n_quads, 64)`, `tg_y = min(S, 256 / tg_x)` | none |
 | `qs_reduce_axis_small_*` | `(inner, outer, 1)` threads | `tg_x = min(inner, 256)`, `tg_y = min(outer, 256 / tg_x)` | none |
 | `qs_reduce_axis_*` (tree) | `(inner, outer, 1)` threadgroups | `(256, 1, 1)` | `sg_buf float[8]` (int for i32) |
 | `qs_softmax_axis_small_*` | as small reduce | as small reduce | none |
 | `qs_softmax_axis_*` (tree) | as tree reduce | `(256, 1, 1)` | `sg_buf float[8]` |
-| `qs_logsumexp_block_*` | `(n_rows, 1, 1)` threadgroups | `tg_x = mlxThreadgroupThreads(pso, axis_size, 4, 4096, 32, 1024)` | `local_max float[32]`, `local_normalizer float[32]` |
-| `qs_logsumexp_looped_*` | `(n_rows, 1, 1)` threadgroups | `tg_x = mlxThreadgroupThreads(pso, axis_size, 4, 0, 32, 1024)` | same |
+| `qs_logsumexp_block_*` | `(n_rows, 1, 1)` threadgroups | `tg_x = mlxThreadgroupThreads(pso, axis_size, 4, LOGSUMEXP_LOOPED_LIMIT, 32, MLX_LOCAL_REDUCE_MAX_THREADS)` (`LOGSUMEXP_LOOPED_LIMIT = 4096`) | `local_max float[32]`, `local_normalizer float[32]` |
+| `qs_logsumexp_looped_*` | `(n_rows, 1, 1)` threadgroups | `tg_x = mlxThreadgroupThreads(pso, axis_size, 4, 0, 32, MLX_LOCAL_REDUCE_MAX_THREADS)` | same |
 
 - Backends: unit `kg_ops_norm_reduce` declares `backends = metal`, `modes = mlx_safe, mlx_stock`, `metal_std = metal3_2`.
-- Route split: `reduceAxisRoute` and `softmaxAxisRoute` in `src/ops.zig` choose `small` when `reduce_len <= 32`, else `tree`; `qs_logsumexp` uses `block` for `axis_size <= 4096` and `looped` above, with a fallback to `looped` when a PSO's max threads cannot cover the row in one block pass.
-- Zig dispatch: `getGroupOpsNormReducePso` and `groupOpsNormReduceBundle` in `src/ops.zig`; dispatchers `dispatchRmsNormMetal`, `dispatchRopeMetal`, `dispatchReduceAxisMetal`, `dispatchSoftmaxAxisMetal`, `logsumexpLastDim`.
+- Route split (run time, `src/ops.zig`): `reduceAxisRoute` and `softmaxAxisRoute` choose `.small` when `reduce_len <= 32`, else `.tree` (`softmaxAxisRoute` first sends `order == .mlx and inner_u == 1` with matching bf16/f16/f32 dtypes to `.mlx_row`, which runs kernels outside this file). `logsumexpLastDimRoute` picks looped when `axis_i > LOGSUMEXP_LOOPED_LIMIT` (4096), and `logsumexpLastDim` switches a block route to looped when `active_v.dims.axis_size > tg_x * 4`.
+- Zig dispatch: `getGroupOpsNormReducePso` and `groupOpsNormReduceBundle` in `src/ops.zig`; dispatchers `dispatchRmsNormMetal`, `dispatchRopeMetal`, `dispatchRopeDynamicMetal`, `dispatchReduceAxisMetal`, `dispatchSoftmaxAxisMetal`, `logsumexpLastDim`.
 
 ## Exactness
 
@@ -89,14 +89,14 @@ None. The file is a fixed set of entries; the fusion hooks that cover related sh
 - `gpu: rmsNorm (M=16, H=2048) accuracy & 0-ULP repeat determinism`, `gpu: Wave 6 vectorized rmsNorm (H=2048, M=8) & strided concat u16x4 parity + 0-ULP determinism`, `gpu: RMSNorm paired Zig and Metal BF16 rounding order`, `gpu: ops.rmsNorm H>2048 vectorized loop and scalar H%8!=0 parity (#856 PD5)`, `gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None` in `src/gpu_tests/norm_reduce.zig`.
 - `gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)`, `gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i32)`, `gpu: #667 ops_norm_reduce softmaxAxis fast_lossless small/tree (bf16/f32)`, `gpu: #667 ops_norm_reduce softmaxAxis mlx looped fallback at 512-thread limit`, `gpu: logsumexpLastDim block (<=4096) and looped (>4096, 248320 vocab) across f32/bf16/f16 + inf/nan`, `gpu: #667 quickgroup-ops qs_logsumexp_block_f16 and qs_logsumexp_looped_f16 bit-exact vs Stock MLX & CPU f64`, `gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/min, clip on NaN, +-0, +-inf)`, `gpu: #1190 PR C softmax NaN and +-inf exact (ops.softmaxAxis small/tree and mlx_softmax_axis axis=0, f32/bf16/f16)`, `gpu: #1328 bf16 zero-fptrunc reduce minmax (small & tree) payload NaN, signed zero, subnormal` in the same file.
 - `gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + traditional + large offset) bit-exact vs Stock MLX 0.33.0`, `gpu: #667 qs_ops_mlx12 reduce_axis_mlx (small_bf16 + row_bf16, sum + mean) bit-exact vs Stock MLX 0.33.0`, `gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) bit-exact vs Stock MLX 0.33.0` in `src/gpu_tests/ops_mlx_parity.zig`.
-- `gpu: #667 quickgroup-ops qs_logsumexp_block_f16 and qs_logsumexp_looped_f16 bit-exact vs Stock MLX & CPU f64` and `gpu: op_contract rmsNorm refuses strided views on contiguous-only routes` in `src/gpu_tests/norm_reduce.zig`.
+- `gpu: op_contract rmsNorm refuses strided views on contiguous-only routes` in `src/gpu_tests/norm_reduce.zig`.
 - `gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)` in `src/gpu_tests/kernels.zig`; `quickgroup-ops: all declared unit entries are unique, present in unit MSL, and legacy OPS_MSL is retired` in `packages/groups/ops/test/conformance_tests.zig`.
 
 ## Limits
 
-- `qs_rms_norm_*` (native) always uses a 256-thread threadgroup and 8 reduction slots; the `_mlx_` variants take the threadgroup width from `mlxThreadgroupThreads` and require `lsize <= 1024`.
-- `qs_rope_*` reads strided input with stride 1 on the innermost dim and writes contiguous output; `dims` must be even and `<= D`.
-- Small reduce/softmax paths are chosen for `reduce_len <= 32`; the tree paths use 256 threads per `(inner, outer)` and `sg_buf[8]`, so they assume the 8-simdgroup layout.
-- `qs_logsumexp_looped_*` needs a full 32-simdgroup (1024-thread) threadgroup in `softmax_looped`; the logsumexp looped path computes `chunk = 4 * lsize` for any `lsize`.
-- The `qs_reduce_axis_small_bf16` output dtype is `bfloat16_t`; the `_to_f32` variant writes `float`. `qs_reduce_axis_small_i32` handles sum/mean/max/min only (no logsumexp for i32).
-- No CUDA or RDNA route: the unit declares `metal` only.
+- `qs_rms_norm_*` (native): `dispatchRmsNormMetal` always launches `tg_x = 256`, matching the kernel's 8 `sg_sums` slots. The `_mlx_` variants take `tg_x` from `mlxThreadgroupThreads`, which `mlxThreadgroupThreadsWithMax` caps at `min(pso_cap, array_cap)` with `array_cap` from `MLX_LOCAL_REDUCE_MAX_THREADS` (1024), the size of `local_sums[32]`. `rmsNormDims` returns an error at run time when the last dim `H` is not positive (`checkedPosDimU32`).
+- `qs_rope_*`: the contracts take `x` with rank `Rank.range(2, 4)` and an `.inner_unit` layout (stride 1 on the innermost dim) and write a `.row_contiguous` `out`. `computeRopeDims` returns `error.InvalidShape` at run time for `base <= 0.0 or !std.math.isFinite(base)`, negative strides, and `dims > D or (dims & 1) != 0`.
+- The tree reduce/softmax kernels declare `sg_buf[8]` and are always launched with `(256, 1, 1)` threads, so they rely on 8 simdgroups of 32.
+- `qs_logsumexp_looped_*` computes `chunk = 4u * lsize` and works for any `lsize` that `mlxThreadgroupThreads` returns; `logsumexpLastDim` has no minimum-threads check. The 1024-thread fail-closed check (`looped and tg_x < MLX_LOCAL_REDUCE_MAX_THREADS` returns `Error.ThreadgroupSizeExceeded`) is in the `.mlx_row` softmax route of `dispatchSoftmaxAxisMetal`, which runs Stock MLX softmax kernels from another unit.
+- The `qs_reduce_axis_small_bf16` output dtype is `bfloat16_t`; the `_to_f32` variant writes `float`. `isReduceDTypePairSupported` refuses `int32 -> int32` with `op == .logsumexp` and refuses `.all` / `.any` for every pair; `reduceAxisRoute` returns `Error.InvalidDType` for them at run time.
+- The `.unit` sidecar declares `backends = metal` only. `ropeRoute`, `reduceAxisRoute`, `softmaxAxisRoute` and `logsumexpLastDimRoute` return `Error.UnsupportedOperation` off Metal. `rmsNorm` has a separate `.cuda` route (`dispatchRmsNormCuda`, compiled from `CUDA_RMS_NORM`, not this file); `rmsNormRoute` returns `Error.UnsupportedOperation` on `.hip, .rdna4_hsa`.

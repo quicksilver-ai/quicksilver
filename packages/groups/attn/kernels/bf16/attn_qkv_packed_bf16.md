@@ -4,7 +4,7 @@ Packed-page affine quantized KV attention for Apple Metal 4.0 NAX matrix units. 
 
 ## Graph
 
-Not built from the KGDAG yet. It is the standalone unit `kg_attn_qkv_packed_bf16` in `src/metal_units.zig`, precompiled in `mlx_safe` mode.
+Not built from the KGDAG yet. It is the standalone unit `kg_attn_qkv_packed_bf16`, declared by its sidecar `attn_qkv_packed_bf16.metal.unit` (`modes = mlx_safe`); `scripts/metal_flatten.zig` generates the unit table that `src/metal_units.zig` imports.
 
 ```mermaid
 flowchart LR
@@ -52,12 +52,12 @@ The KGDAG core kinds (`GemvCore`, `MapCore`, `RopeCore`, `MatmulCore`) do not de
 
 ## Dispatch
 
-- Grid: `(1, HKV, nsplit)` threadgroups, threadgroup 256 threads (8 simdgroups, `execution_simdgroups<8>`).
-- Page size: `PAGE_N = 32` for `DK = 128`, `PAGE_N = 16` for `DK = 256`; `MPAD = 16`.
-- Threadgroup memory: `DK = 128` uses `tile[32*128]` bf16 plus scores, probs, rmax, rsum, pscale = 12,480 bytes; `DK = 256` uses `tile[16*256]` = 10,432 bytes; both under 16,384.
+- Grid: `qkvPackedAttn` launches `.{ 1, plan.hkv, nsplit }` threadgroups of `.{ 256, 1, 1 }` threads; the matmuls run as `execution_simdgroups<8>`.
+- Page size: the four `QS_ATTN_DEFINE_QKV_PACKED` instantiations use `PAGE_N = 32` for `DK = 128` and `PAGE_N = 16` for `DK = 256`, with `MPAD = 16`. Each split takes `per = (pages + nsplit - 1) / nsplit` pages, `pages = (p.tk + PAGE_N - 1) / PAGE_N`.
+- Threadgroup memory: the macro declares `tile[(PAGE_N) * (DK)]` bfloat, `scores` and `probs[(MPAD) * (PAGE_N)]` float, and `rmax`, `rsum`, `pscale[(MPAD)]` float: 12,480 bytes for `DK = 128` and 10,432 bytes for `DK = 256`. The conformance test checks both values from the parsed MSL.
 - Template parameters: `DK`, `BITS`, `GS`, `PAGE_N`, `MPAD`; no function constants.
-- Chips: Apple GPU with Metal 4.0 NAX (`supportsNax()`); `qkvPackedAttn` refuses without NAX.
-- Zig dispatch: `qkvPackedAttn` and `validateQkvPackedMeta` in `packages/groups/attn/src/bf16.zig`; split merge launched right after with grid `(HKV, GQA * TQ, 1)`, threadgroup 32.
+- Chips: Apple GPU with Metal 4.0 NAX. `qkvPackedAttn` returns `UnsupportedOperation` at run time when `!dev.info.supportsNax()`.
+- Zig dispatch: `qkvPackedAttn` and `validateQkvPackedMeta` in `packages/groups/attn/src/bf16.zig`; the split merge runs right after with grid `.{ plan.hkv, gqa * tq, 1 }` and threadgroup `.{ 32, 1, 1 }`.
 
 ## Exactness
 
@@ -69,13 +69,18 @@ The KGDAG core kinds (`GemvCore`, `MapCore`, `RopeCore`, `MatmulCore`) do not de
 ## Tests
 
 - `gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + planted control` in `src/gpu_tests/attn.zig` (listed in the skip allowlist for non-NAX runners).
-- `quickgroup-attn: MSL-parsed static threadgroup SRAM <= 16 KiB and buffer slots < 31` (checks 12,480 and 10,432 bytes) and host validation test in `packages/groups/attn/test/conformance_tests.zig`.
-- Metal unit checks for `kg_attn_qkv_packed_bf16` in `src/tests.zig`.
+- In `packages/groups/attn/test/conformance_tests.zig`: `quickgroup-attn: MSL-parsed static threadgroup SRAM <= 16 KiB and buffer slots < 31` (checks 12,480 and 10,432 bytes) and `quickgroup-attn: host shape, dtype, stride, and scratch validation (dense, lane, qkv_packed)`.
+- `metal_units: single-owner table invariants, compileOptions JIT macro parity (B-T8), and embedded metallibs` in `src/tests.zig` checks that `kg_attn_qkv_packed_bf16` is precompiled in `mlx_safe` mode.
 
 ## Limits
 
-- `DK` must be 128 or 256 and `BITS` 4 or 8; `GS = 64`; `q_padded` rows must be exactly 16 (`m_pad == 16`), `GQA * TQ <= 16`, `tk >= tq > 0`, `nsplit > 0`.
-- `kq`/`vq` last stride must be 1; `po`/`pm`/`pl` must be row-contiguous and sized for `HKV * nsplit * 16` rows.
-- Output shape must be `[HKV * GQA, TQ, DK]`; only this shape is produced.
+All checks below are run-time checks in `validateQkvPackedMeta`.
+
+- Kernel choice: only `dk == 128 or dk == 256` with `bits == 4 or bits == 8` selects a kernel; anything else returns `UnsupportedOperation`. `GS = 64` is fixed by the instantiations.
+- `InvalidShape` when `hkv == 0 or tk == 0 or tq == 0 or tk < tq or gqa == 0 or nsplit == 0 or m_pad != 16 or gqa * tq > m_pad`.
+- `kq`, `vq` must have shape `[hkv, tk, dk * bits / 32]`; `ksc`, `kbi`, `vsc`, `vbi` shape `[hkv, tk, dk / 64]`; `kbi` and `vbi` must share the first two strides of `ksc` and `vsc`.
+- `strides[2] == 1` on `kq`, `vq`, `ksc`, `kbi`, `vsc` and `vbi`; `q_padded`, `out`, `po`, `pm` and `pl` must be `isRowContiguous()`.
+- With `split_rows = hkv * nsplit * m_pad`: `po.elemCount() >= split_rows * dk`, `pm` and `pl` at least `split_rows`.
+- `out` shape must be exactly `[hkv * gqa, tq, dk]`.
 - No per-key mask except the `lim` rule; sliding window and sinks are not supported.
 - Metal 4.0 only.

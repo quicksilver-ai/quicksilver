@@ -37,7 +37,7 @@ flowchart LR
 
 | Kernel | Buffers | Type / shape |
 |---|---|---|
-| `qs_elemwise_bf16`, `_v8` | `a` (0), `b` (1), `out` (2), `QsElemParams` (3) | bf16 `[count]`; `op` 0 add, 1 mul |
+| `qs_elemwise_bf16`, `_v8` | `a` (0), `b` (1), `out` (2), `QsElemParams` (3) | bf16 `[count]`; `op == 0u` add, any other `op` mul |
 | `qs_elemwise_gate_mul_bf16`, `_v8` | same | bf16; `out = qs_silu_mul_mlx_bf16(a, b)` |
 | `qs_elemwise_bcast_bf16` | `a` (0), `b` (1), `out` (2), `QsBcastElemParams` (3) | bf16; `op` 0 add, 1 mul, 3 sub, else div |
 | `qs_elemwise_bcast_gate_mul_bf16` | same | bf16; `out = qs_silu_mul_mlx_bf16(a[oa], b[ob])` |
@@ -61,18 +61,18 @@ None inside the file. The fusion `store` and `in` hooks that cover some of its s
 
 ## Dispatch
 
-- Grid and threadgroup as dispatched by `src/ops.zig` (`getGroupOpsLayoutPso`):
-  - elementwise: `_v8` routes launch `ceil(count/8)` threads, scalar routes `count` threads, `tg_x = min(n, 256)`.
-  - broadcast: `(total, 1, 1)` threads, `tg_x = min(total, 256)`.
-  - sigmoid: `(count, 1, 1)` threads, `tg_x = min(count, 256)`.
-  - `qs_slice_update_vec16`: `(inner_v, outer_rows, 1)` threads, `tg_x = min(inner_v, 256)`, `tg_y = 256 / tg_x`. Scalar: `(total, 1, 1)` threads, `tg_x = min(total, 256)`.
-  - `qs_kv_append_bf16`: `(ceil(D/8), S_new, B*HKV)` threads, `tg_x = min(ceil(D/8), 256)`, `tg_y = 256 / tg_x`. `qs_kv_append_pair_bf16`: `(ceil(D/8), rows, 1)` threads, `tg_x = min(ceil(D/8), 256)`, `tg_y = min(rows, 256 / tg_x)`.
-  - concat-place: `(inner, rows, 1)` threads, `tg_x = min(inner, 256)`, `tg_y = 256 / tg_x`.
-  - `qs_copy_strided_2d_vec16`, `_nd_vec16`, `_2d_bf16x4`, `_nd_bf16x4`: `(cols_vec, rows, 1)` threads, `tg_x = min(cols_vec, 256)`, `tg_y = 256 / tg_x`.
-  - `qs_transpose_tiled_u16`: threadgroups `((R+31)/32, (C+31)/32, B)`, `(32, 8, 1)`, `threadgroup ushort tile[32][33]` (2112 bytes).
-  - `qs_copy_strided_2d_u16`: `(cols, rows, 1)` threads, `tg_x = min(cols, 256)`, `tg_y = max(1, 256 / tg_x)`.
-  - `qs_copy_strided_3d_u16`: `(d2, d1, d0)` threads, `tg_x = min(d2, 256)`, `tg_y = max(1, 256 / tg_x)`.
-  - generic N-D: `(total, 1, 1)` threads, `tg_x = min(total, 256)`.
+- Grid and threadgroup as each dispatcher in `src/ops.zig` launches them (every launch returns early when its element or row count is 0):
+  - elementwise (`dispatchElemwiseBf16Metal`): the `.metal_v8` route launches `n_v8 = (count + 7) >> 3` threads with `tg_x = min(n_v8, 256)`; the scalar route launches `count` threads with `tg_x = min(count, 256)`.
+  - broadcast (`dispatchElemwiseBroadcastMetal`): `(total, 1, 1)` threads, `tg_x = min(total, 256)`.
+  - sigmoid (`dispatchSigmoidMetal`): `(count, 1, 1)` threads, `tg_x = min(count, 256)`.
+  - `qs_slice_update_vec16` (`dispatchSliceUpdateMetal`): `(inner_v, outer_rows, 1)` threads, `tg_x = min(inner_v, 256)`, `tg_y = min(outer_rows, 256 / tg_x)`. Scalar: `(total, 1, 1)` threads, `tg_x = min(total, 256)`.
+  - `qs_kv_append_bf16` (`dispatchKvAppendMetal`): `(d_vecs, S_new, bh_total)` threads with `d_vecs = ceilDiv(D, 8)`, `tg_x = min(d_vecs, 256)`, `tg_y = min(S_new, 256 / tg_x)`. `qs_kv_append_pair_bf16` (`dispatchKvAppendPairFused`): `(d_vecs, total_rows, 1)` threads, `tg_x = min(d_vecs, 256)`, `tg_y = min(total_rows, 256 / tg_x)`.
+  - concat-place (`dispatchConcatAxisPlace`), one launch per non-empty input with `rows = outer * src_dim`: vec16 launches `(inner_v, rows, 1)` threads with `tg_x = min(inner_v, 256)`; the scalar kernels launch `(inner, rows, 1)` with `tg_x = min(inner, 256)`; both use `tg_y = min(rows, 256 / tg_x)`.
+  - `qs_copy_strided_2d_vec16`, `_nd_vec16`, `_2d_bf16x4`, `_nd_bf16x4` (`dispatchCopyStridedMetal`): `(cols_vec, rows, 1)` threads, `tg_x = min(cols_vec, 256)`, `tg_y = min(rows, 256 / tg_x)`.
+  - `qs_transpose_tiled_u16`: threadgroups `((R + 31) >> 5, (C + 31) >> 5, B)` of `(32, 8, 1)` threads, `threadgroup ushort tile[32][33]` (2112 bytes).
+  - `qs_copy_strided_2d_u16`: `(cols, rows, 1)` threads, `tg_x = min(cols, 256)`, `tg_y = min(rows, max(1, 256 / tg_x))`.
+  - `qs_copy_strided_3d_u16`: `(d2, d1, d0)` threads, `tg_x = min(d2, 256)`, `tg_y = min(d1, max(1, 256 / tg_x))`.
+  - The `.generic_nd` route of `dispatchCopyStridedMetal` runs `qs_copy_strided_u8/u16/u32` from `qs_ops_copy.qk.hpp` (through `getGroupOpsCopyPso`), not a kernel in this file.
 - Backends: unit `kg_ops_layout` declares `backends = metal`, `modes = precise, mlx_stock`, `metal_std = metal3_2`.
 - Zig dispatch: `dispatchElemwiseBf16Metal`, `dispatchElemwiseBroadcastMetal`, `dispatchSigmoidMetal`, `dispatchSliceUpdateMetal`, `dispatchKvAppendMetal`, `dispatchKvAppendPairFused`, `dispatchConcatAxisPlace`, `dispatchCopyStridedMetal` in `src/ops.zig`; `src/ops.zig` also starts `kvAppendBf16` and `sliceUpdateInplace`.
 
@@ -82,7 +82,7 @@ None inside the file. The fusion `store` and `in` hooks that cover some of its s
 - `qs_elemwise_bf16` / `_v8`, `qs_elemwise_bcast_bf16`: native `bfloat16_t` `+`, `*`, `-`, `/` with no runtime float->bfloat conversion (0 fptrunc).
 - `qs_sigmoid_*` and `qs_elemwise_gate_mul_*`: call the single-owner `qs_sigmoid_mlx_bf16` / `qs_sigmoid_mlx_f32` / `qs_silu_mul_mlx_bf16` in `qs_kernel.h`; the file's comment states `qs_sigmoid_mlx_bf16` is bit-for-bit exact to MLX `Sigmoid<bfloat16_t>` across all 65,536 BF16 patterns.
 - Copy kernels move raw bits; the aligned fast paths use 8/16-byte vector loads with a scalar fallback.
-- `qs_slice_update_*` writes `dst[dst_off] = update[src_off]`; `qs_kv_append_bf16` copies 8 BF16s (16 bytes) per thread when aligned (`d_base + 8 <= D`), else per element.
+- `qs_slice_update_*` writes `dst[dst_off] = update[src_off]`; `qs_kv_append_bf16` copies 8 BF16s (16 bytes) per thread when `d_base + 8u <= p.D` and both pointers are 16-byte aligned, else per element.
 
 ## Tests
 
@@ -95,9 +95,9 @@ None inside the file. The fusion `store` and `in` hooks that cover some of its s
 
 ## Limits
 
-- `QsSliceUpdateParams`, `QsStridedCopyParams` and `QsBcastElemParams` cap `ndim` at 8 (`shape[8]`, `strides[8]`).
-- `qs_copy_strided_nd_bf16x4` requires the innermost dim to be a multiple of 4 bf16; `qs_copy_strided_nd_vec16` requires it to be a multiple of 16 bytes. `ops.zig` chooses the generic scalar path otherwise.
-- `qs_slice_update_vec16` requires 16-byte aligned inner span and starts (`sliceUpdateDims` returns `InvalidShape` otherwise).
-- `qs_transpose_tiled_u16` handles only 2-D or batched 3-D with `R, C` up to the grid size; partial 32x32 tiles are bounds-checked.
-- `qs_kv_append_bf16` checks alignment at run time per thread (`d_base + 8 <= D` and 16-byte pointers) and falls back to scalar per element.
-- The unit declares `metal` only; no CUDA or RDNA compile is listed in its `.unit` sidecar.
+- `QsSliceUpdateParams`, `QsStridedCopyParams` and `QsBcastElemParams` hold fixed `[8]` shape and stride arrays, matching `op_contract.MAX_DIMS = 8`. The slice-update and strided-copy contracts take `Rank.range(1, op_contract.MAX_DIMS)`, and `planCopyStrided` returns `error.InvalidShape` for `sf.ndim == 0 or sf.ndim > op_contract.MAX_DIMS` (run time).
+- Strided-copy route choice is a run-time check in `planCopyStrided` (src/ops.zig), after it merges contiguous dims. The vec16 routes need `c_strides[last] == 1` and `row_bytes >= 16 and (row_bytes & 15) == 0`. The bf16x4 routes need a 2-byte dtype with `c_strides[last] == 1 and cols_i >= 4 and (cols_i & 3) == 0`. Otherwise 2-byte dtypes go to the transpose, `gen_2d_u16` or `gen_3d_u16` routes, and everything else to `.generic_nd`.
+- `qs_transpose_tiled_u16` is chosen only for `c_ndim == 2 and c_strides[0] == 1 and c_shape[0] >= 8 and c_shape[1] >= 8`, or `c_ndim == 3 and c_strides[1] == 1 and c_shape[1] >= 8 and c_shape[2] >= 8` (`planCopyStrided`). The kernel guards partial tiles with `r_in < p.R && c_in < p.C` and `r_out < p.R && c_out < p.C`.
+- `qs_slice_update_vec16`: `sliceUpdateRoute` picks `.scalar` unless both byte offsets are 16-byte aligned, `inner_bytes >= 16`, `(inner_bytes & 15) == 0`, `(start_last_bytes & 15) == 0`, and every outer stride in bytes has `(usb & 15) == 0` and `(dsb & 15) == 0`. `sliceUpdateDims` repeats these checks at run time and returns `error.InvalidShape` for a vec16 route that fails them. It also returns `error.InvalidShape` when `starts[d] + update.shape[d] > dst.shape[d]` or a start is negative.
+- `qs_kv_append_bf16` and `qs_kv_append_pair_bf16` take the `uint4` path only when `d_base + 8u <= p.D` and every pointer satisfies `(ptr & 15ul) == 0ul` (checked per thread in the kernel); otherwise they copy per element. `computeKvAppendSingleDims` returns `error.InvalidShape` when `step > Cap or S_new > Cap - step`, or when B, HKV or D differ between `src` and `dst`.
+- The unit declares `backends = metal` only in its `.unit` sidecar; the slice-update and strided-copy routes return `error.UnsupportedOperation` on `.cuda, .hip, .rdna4_hsa`.

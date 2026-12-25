@@ -12,19 +12,19 @@ flowchart LR
 ```
 
 ## Inputs and outputs
-`mat` (float16, buffer 0), `in_vec` (buffer 1), `bias` (buffer 2, when `axpby = 1`), `out_vec` (buffer 3), and the same scalar and batch buffers as `qs_mlx_gemv_bf16.md` (`gemv.h:452`, `:908`).
+`mat` (float16, buffer 0), `in_vec` (buffer 1), `bias` (buffer 2, when `axpby = 1`), `out_vec` (buffer 3), and the same scalar and batch buffers as `qs_mlx_gemv_bf16.md` (`gemv.h`).
 
 ## Parts that can be swapped
 Not built from the KGDAG; no slots. Route and grid: `src/mlx_compat/stock_route.zig` (`gemvUnit`, `routeGemv`, `routeGemvWide`, `encodeGemv`, `encodeGemvWide`).
 
 ## Dispatch
-`gemv` / `gemv_t`: grid `{ceil(out_vec_len / n_out_per_tgp), 1, batch_size}`, threadgroup `{32, bn, bm}`, same stock choice as bf16 (`stock_route.zig:1472`). `gemv_wide`: grid `{1 if n >= 65536 else passes, ceil(n / 4), batch_size}`, threadgroup `{32, k_lanes / 8, 1}`, same function constants `gemv_wide_has_batch` (0), `gemv_wide_do_axpby` (1). Names: `gemv_float16_...`, `gemv_t_float16_...`, `gemv_wide_float16_nv<..>_kl<..>`. Unit `kg_ops_gemv_f16`: Metal 3.2, `mlx_safe`, flattened source. Zig: `stock_route.encodeGemv` (`:1546`), `encodeGemvWide` (`:1403`).
+`gemv` / `gemv_t` (`routeGemv`, `stock_route.zig`): grid `{ceilDiv(out_vec_len, n_out_per_tgp), 1, batch_size}`, threadgroup `{32, bn, bm}`, same stock choice as bf16. `gemv_wide` (`routeGemvWide`): `tile_cap = 5`, `passes = ceilDiv(m, tile_cap)`, `nv = ceilDiv(m, passes)`; grid `{if (n >= 65536) 1 else passes, ceilDiv(n, 4), batch_size}`, threadgroup `{32, k_lanes / 8, 1}`, same function constants `gemv_wide_has_batch` (0), `gemv_wide_do_axpby` (1). Names: `gemv_float16_...`, `gemv_t_float16_...`, `gemv_wide_float16_nv<..>_kl<..>`. Unit `kg_ops_gemv_f16`: Metal 3.2, `mlx_safe`, flattened source. Zig: `stock_route.encodeGemv`, `encodeGemvWide`.
 
 ## Exactness
-`mlx_safe` (`stock_route.zig:1378`, `:1532`). The kernels are MLX v0.33.0 verbatim.
+`mlx_safe` (`.math_mode` in `routeGemv` and `routeGemvWide`). The kernels are MLX v0.33.0 verbatim.
 
 ## Tests
-`gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a wider array` (`src/gpu_tests/matmul.zig:2526`, runs float16). No bit-exact test of this unit found beyond that call.
+`gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a wider array` (`src/gpu_tests/matmul.zig`, runs float16). No bit-exact test of this unit found beyond that call.
 
 ## Limits
-float16 only here; bf16 and f32 have their own units. `gemv_wide` needs `arch_gen >= 15`, `m > 1`, `k % 4 == 0`, 16-byte alignment and at most 3 passes (`stock_route.zig:1359`). No KGDAG core or slots.
+float16 only here; bf16 and f32 have their own units. `routeGemvWide` returns null (run time) when `arch_gen < 15`, when `m <= 1 or n <= 1 or k <= 0 or batch_size == 0 or k % 4 != 0`, when `b_offset` or `a_offset` is not a multiple of `4 * dtype.byteSize()` (8 bytes for float16), when `ldb`, `lda` or a batch stride is not a multiple of 4, or when `passes > 3`. No KGDAG core or slots.

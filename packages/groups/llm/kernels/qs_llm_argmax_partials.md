@@ -45,15 +45,15 @@ None. The single entry is listed in `ARGMAX_PARTIALS_ENTRIES` in `packages/group
 
 ## Dispatch
 
-- Launch contract (comment at the kernel): `tg_x = 256`, `grid_x = B` threadgroups, `N >= 1`.
-- Thread mapping: threadgroup id is the row; `tid` steps over `N` as `tid, tid + 256, ...`. The final reduction runs `for stride = 128; stride > 0; stride >>= 1` with `tid < stride` and `tid + stride < N`.
-- Threadgroup memory: three arrays of 256 (`tg_ord` u32, `tg_id` u32, `tg_bits` u32), 3072 bytes total (`QS_SHARED`).
+- Launch contract (a comment above the kernel, not checked by code): `tg_x = 256`, `grid_x = B` threadgroups, `N >= 1`.
+- Thread mapping: threadgroup id is the row; `tid` steps over `N` as `tid`, `tid + 256`, and so on. The final reduction runs `for (qs_u32 stride = 128u; stride > 0u; stride >>= 1u)` and combines only when `tid < stride && (tid + stride) < n64`.
+- Threadgroup memory: `QS_SHARED(qs_u32, tg_ord, 256)`, `QS_SHARED(qs_u32, tg_id, 256)` and `QS_SHARED(qs_u32, tg_bits, 256)`, 3,072 bytes total.
 - Chips and backends: the unit `kg_llm_argmax_partials` declares `backends = metal,cuda,hip,rdna4_hsa`, `modes = precise`, `metal_std = metal3_2`; the header states a wave-size-independent reduction, so Wave32 and Wave64 give the same result.
 - Zig: `groupLlmArgmaxPartialsBundle` in `src/ext/llm.zig` builds the bundle (`precise` mode). No runtime op under `src/ext/llm.zig` or `src/ops.zig` dispatches this kernel today; the GPU test in `src/gpu_tests/kernels.zig` compiles and launches it directly, and `qs.llm_ref.greedyArgmaxPartials` (`src/llm_ref.zig`) is the CPU reference.
 
 ## Exactness
 
-- Math mode: `precise` (declared in `packages/groups/llm/backends.tsv`).
+- Math mode: `precise`, from the `modes` line of the kernel's sidecar `qs_llm_argmax_partials.qk.hpp.unit`. The build (`scripts/metal_flatten.zig`) generates the group's `backends.tsv` from the sidecars; `packages/groups/llm/root.zig` reads it into `ARGMAX_PARTIALS_MATH_MODE`.
 - Order on `(f32 bits, u32 id)` (`qs_argmax_partials_ord` and `qs_argmax_partials_beats` in `packages/groups/common/include/qs_kernel.h`, mirrored by `src/llm_ref.zig`): non-NaN beats every NaN; higher IEEE-754 value wins with subnormals preserved through integer ordering of the bits; value ties (including `-0.0` vs `+0.0`, and all-NaN rows) break to the lowest `id`; same-`id` ties break to the lowest raw `u32` bit pattern (`+0.0` beats `-0.0`).
 - The last tie-break reads bits stored from `row_val[tid]` with `qs_f32_to_bits`, and the final value is written back with `qs_bits_to_f32`, so the value is bit-identical to the input element.
 - The GPU test requires bit-exact equality of `out_id` and `out_val` against `llm_ref.greedyArgmaxPartials`.
@@ -67,7 +67,8 @@ None. The single entry is listed in `ARGMAX_PARTIALS_ENTRIES` in `packages/group
 
 ## Limits
 
-- Only `N >= 1` rows are valid; `N == 0` returns without writing any output (`if (tgid >= p.B || p.N == 0u) return;`).
+- Only `N >= 1` rows are valid. The run-time check `if (tgid >= p.B || p.N == 0u) return;` at the top of the kernel makes `N == 0` (and any threadgroup past `B`) return without writing output.
+- The reduction indexes 256-entry shared arrays and starts at `stride = 128u`, so the threadgroup must have exactly 256 threads; no code checks `tg_x`.
 - Ties on NaN rows: rule 3 gives lowest `id`, so all-NaN rows return the lowest id and the lowest bit pattern, not the first NaN seen.
 - The kernel uses one threadgroup of 256 threads per row regardless of `N`; for small `N` most threads are idle.
 - No runtime op in `src/ops.zig` or `src/ext/llm.zig` calls it; callers found are GPU test code only.

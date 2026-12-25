@@ -7,7 +7,7 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["mlx_fast_rope"] --> run["RopeDispatch.runAlloc (src/mlx_compat/mlx.zig:29937)"]
+  call["mlx_fast_rope"] --> run["RopeDispatch.runAlloc in runRopeImpl (src/mlx_compat/mlx.zig)"]
   run --> unit["unit kg_ops_rope_mlx"]
   unit --> vend["kernels/rope.metal (vendored)"]
   run -.-> copy["stock_copy.encodeCopyInplace (partial rotary tail)"]
@@ -19,21 +19,21 @@ flowchart LR
 |---|---|---|---|
 | `in` (0), `out` (1) | f16, bf16, f32 | `[B, N, T, D]` (single: `[B*N, D]`) | strided; strides in constants 4-6 |
 | `offset` (2) | int or int32 tensor | scalar or per batch | dynamic offset pointer, or static offset value |
-| `freqs` (10) | float32 | `[dims / 2]` | else buffer holds `base` and `inv_freq = exp2(-d * log2(base))` |
+| `freqs` (10) | float32 | `[dims / 2]` | without `freqs`, buffer 10 holds `log2(base)` (`base` defaults to 10000) |
 | constants (3-7, 11) | float, int64_t, int | scalar | `scale`, strides, offset stride, heads, freq stride; fc 1-3 forward/traditional/transpose |
 ## Parts that can be swapped
 
-None. Kernel names `rope[_freqs][_large]_<type>` and `rope_single[_freqs]_<type>` (`mlx.zig:29530-29562`).
+None. Kernel names `rope[_freqs][_large]_<type>` and `rope_single[_freqs]_<type>` (`stockRopeKernelName`, `src/mlx_compat/mlx.zig`).
 ## Dispatch
 
-- Single-token: grid `{half_dims, B*N, 1}`, threadgroup `{min(half_dims, 64), min(B*N, 256 / tg_x), 1}`; general: grid `{half_dims, T, B * ceil(N / 4)}`, threadgroup `{min(half_dims, 64), min(T, 256 / tg_x), 1}` (`mlx.zig:29963-29980`).
-- Unit `kg_ops_rope_mlx`: Metal 3.2, flattened source, prewarmed. The unit is built in both modes; dispatch uses mlx_stock (`mlx.zig:29944`).
+- `RopeDispatch.runAlloc` (runtime): `tg_x = @min(gx, 64)`, `tg_y = @min(gy, @max(1, 256 / tg_x))`. Single-token: grid `{half_dims, B * N, 1}`; general: grid `{half_dims, T, B * ceilDiv(N, 4)}`. `single` needs `!large`, a row-contiguous input, `T == 1` and at most one offset element.
+- Unit `kg_ops_rope_mlx` (`qs_mlx_rope.metal.unit`): `modes = mlx_safe, mlx_stock`, Metal 3.2, flattened source, `prewarm = mlx_stock`. `runAlloc` compiles the pipeline with `.mlx_stock`.
 ## Exactness
 
-- Body MLX 0.33.0 verbatim. Angle uses `metal::fast::cos` and `metal::fast::sin` (`rope.metal:25-26`). Partial rotary copies the unrotated tail with the stock copy kernel (`mlx.zig:29864-29892`).
+- Body MLX 0.33.0 verbatim. Angle uses `metal::fast::cos` and `metal::fast::sin` (`rope.metal`). Partial rotary (`dims < D`) copies the unrotated tail `[dims..D)` with the stock `GeneralGeneral` copy kernel (`stock_copy.planCopy` in `runRopeImpl`).
 ## Tests
 
-- `gpu: #1356 f16 mlx_fast_rope zero-cast single-dispatch (stock MLX rope.metal)` (`src/gpu_tests/norm_reduce.zig:3901`); `gpu: mlx_fast_rope partial rotary 0.75 and 0.5 runs out-of-place and copies only tail [dims..D)` (`src/gpu_tests/mlx_compat.zig:10296`); `src/gpu_tests/mlx_compat.zig:10969,4233`.
+- `gpu: #1356 f16 mlx_fast_rope zero-cast single-dispatch (stock MLX rope.metal)` (`src/gpu_tests/norm_reduce.zig`); `gpu: mlx_fast_rope partial rotary 0.75 and 0.5 runs out-of-place and copies only tail [dims..D)` and `gpu: #397 mlx_fast_* optional array shape and bounds validation` (`src/gpu_tests/mlx_compat.zig`).
 ## Limits
 
-- `dims` must be even and positive; only one of `base` or `freqs` (`mlx.zig:29580-29584`). `float64` runs on the CPU stream only (`:29578`). Other non-contiguous layouts are copied first (`:29855-29859`).
+- Runtime checks in `runRopeImpl` (`mlx.zig`): non-float `x` refused; refused on empty storage, `ndim < 2`, `dims <= 0` or `@rem(dims, 2) != 0`, and `dims > D`; `freqs` needs `ndim == 1` and `shape[0] == @divExact(dims, 2)`; a dynamic offset needs `ndim <= 1`, an integer dtype, and 1 or `B` elements. A partial rotary with a negative last-axis stride is refused. A `float64` `x` goes to `runRopeHostF64`, which refuses a GPU stream and also refuses both or neither of `base` and `freqs`; a `float64` `freqs` is refused on a GPU stream. A non-row-contiguous input that is neither a 3-D strided view nor the 4-D head/sequence transpose is copied to contiguous first.

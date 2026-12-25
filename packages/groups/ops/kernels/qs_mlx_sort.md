@@ -7,8 +7,8 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["mlx_sort_axis / mlx_argsort_axis"] --> plan["stock_sort.planSort (src/mlx_compat/stock_sort.zig:85)"]
-  plan --> enc["encodeSingleBlockSort / encodeMultiBlockSort (stock_sort.zig:460, 553)"]
+  call["mlx_sort_axis / mlx_argsort_axis"] --> plan["stock_sort.planSort (src/mlx_compat/stock_sort.zig)"]
+  plan --> enc["encodeSingleBlockSort / encodeMultiBlockSort (stock_sort.zig)"]
   enc --> unit["unit kg_ops_mlx_sort"]
   unit --> vend["kernels/sort.metal (vendored)"]
 ```
@@ -23,16 +23,17 @@ flowchart LR
 | constants | int, int64_t | small arrays | axis size, strides, non-contiguous shape and strides |
 ## Parts that can be swapped
 
-None. Names `<c|nc>[arg]_block_sort_<in>_<out>_bn<bn>_tn4`, or `sort_mbsort_*`, `partition_mbsort_*`, `merge_mbsort_*` (`stock_sort.zig:200-233`).
+None. Names `<c|nc>[arg]_block_sort_<in>_<out>_bn<bn>_tn4`, or `sort_mbsort_*`, `partition_mbsort_*`, `merge_mbsort_*` (`planSortImpl`, `stock_sort.zig`).
 ## Dispatch
 
-- `bn` 32, 64, 128, 256 or 512 from `ceil(axis_size / 4)`; 512 clamped to 256 for dtypes wider than 4 bytes (`stock_sort.zig:148-161`). Single block grid `{1, n_rows, 1}` threadgroup `{bn, 1, 1}` (`:548`); multi-block `{n_blocks, n_rows, 1}`, partition `{1, n_rows, 1}` (`:654-691`). Unit `kg_ops_mlx_sort`: Metal 3.2, `mlx_stock`, flattened source.
+- `planSortImpl` (runtime): `potential_bn = (size_sorted + TN - 1) / TN` with `TN = 4`; `bn` is 512, 256, 128, 64 or 32 for `potential_bn > 256`, `> 128`, `> 64`, `> 32`, else; `bn = 256` when `bn == 512 and in_dt.byteSize() > 4`. Multi-block when `n_blocks = ceil(size_sorted / (bn * TN)) > 1`.
+- `encodeSingleBlockSort` threadgroups `{1, plan.n_rows, 1}`, threadgroup `{plan.bn, 1, 1}`. `encodeMultiBlockSort`: block sort and each merge `{plan.n_blocks, plan.n_rows, 1}` with `{plan.bn, 1, 1}`; each partition `{1, plan.n_rows, 1}` with `n_thr_part = @min(@min(plan.n_blocks + 1, 1024), pso_part.max_tg_threads)`. Unit `kg_ops_mlx_sort`: Metal 3.2, `mlx_stock`, flattened source.
 ## Exactness
 
 - Math mode `mlx_stock` only; bodies MLX 0.33.0 verbatim. Ties and NaN order follow stock MLX's comparison; signed zero, NaN and subnormals checked.
 ## Tests
 
-- `stock_sort.planSort matches Stock MLX 0.33.0 sort.cpp bn/multi-block/contiguous routing (#1369)` (`src/tests.zig:15202`); `gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, and categorical exact on NaN, +-0, subnormals, +-inf` (`src/gpu_tests/norm_reduce.zig:3239`); `src/gpu_tests/codec_edge_red.zig:187`; `src/gpu_tests/mlx_compat.zig:13642,12608`.
+- `stock_sort.planSort matches Stock MLX 0.33.0 sort.cpp bn/multi-block/contiguous routing (#1369)` (`src/tests.zig`); `gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, and categorical exact on NaN, +-0, subnormals, +-inf` (`src/gpu_tests/norm_reduce.zig`); `gpu: #922 PR R K02/K03/K06/K05 exact: argsort +-0/subnormals and argmax NaN order` (`src/gpu_tests/codec_edge_red.zig`); `gpu: #1484 complex64 unary math, predicates, where, reductions, scans, sort, random, io, indexing, matmul (GPU + CPU)` and `gpu: #1468 class C mlx_compile binds lazy same-dtype astype, broadcast ones_like, and argpartition` (`src/gpu_tests/mlx_compat.zig`).
 ## Limits
 
-- `n_rows` and the axis stride must fit i32 (`stock_sort.zig:143-145`); a larger stride is made contiguous first (`mlx.zig:24646-24651`). `float64` and complex64 run on the CPU or complex64 path.
+- `planSortImpl` returns `InvalidShape` when `n_rows` or `n_blocks` does not fit `u32`, or an axis stride does not fit `i32`. `runStockSortAxis` (`src/mlx_compat/mlx.zig`) first makes the input contiguous when `strides[ax]` does not fit `i32`, refuses `ndim == 0` and a `kth` outside the axis, and returns an empty output for an empty input. `float64` goes to `runStockSortAxisHostF64`; complex64 goes to `runStockSortAxisComplex64` (`planSortComplex64`).

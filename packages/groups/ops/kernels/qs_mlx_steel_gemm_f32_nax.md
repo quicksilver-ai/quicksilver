@@ -13,7 +13,8 @@ flowchart LR
   mma --> epi["optional gemm_epilogue C add"]
   epi --> st["Dtile.store / store_safe"]
   st --> d["D float32 [M, N]"]
-```## Inputs and outputs
+```
+## Inputs and outputs
 | Buffer | Type | Shape | Layout |
 |---|---|---|---|
 | `A` (0), `B` (1), `D` (3) | float32 | `[M,K]`/`[K,M]`, `[K,N]`/`[N,K]`, `[M,N]` | `lda`, `ldb`, `ldd`. |
@@ -26,12 +27,12 @@ flowchart LR
 | Function constants | `has_batch` 10, `use_out_source` 100, `do_axpby` 110, `align_M` 200, `align_N` 201, `align_K` 202 | `SteelFusedPlan.fnConstants` in `stock_route.zig` |
 ## Dispatch
 - Names `steel_gemm_fused_nax_{nn,nt,tn,tt}_float32_float32_bm{BM}_bn{BN}_bk{BK}_wm{WM}_wn{WN}` for tiles `128x128x512 wm4 wn4`, `64x128x256 wm2 wn4`, `64x128x64 wm2 wn4`, `128x64x512 wm4 wn2`, `64x128x512 wm2 wn4`.
-- Selection: `use_nax = !is_complex64 && !force_regular_non_nax && supports_nax && (enable_tf32 || dtype != float32)`; float32 takes this route only with `enable_tf32` true. Tile choice by device class as for 16-bit.
-- Grid `{tn * 2^swizzle_log, ceil(tm / 2^swizzle_log), batch_size_out}`; threadgroup `{32, WN, WM}`. Metal 4.0, unit `kg_ops_steel_gemm_f32_nax`; mode `mlx_safe`.
+- Selection (`routeMatmul`, runtime): `use_nax = !call.is_complex64 and !call.force_regular_non_nax and call.supports_nax and (call.enable_tf32 or call.dtype != .float32)`; float32 takes this route only with `enable_tf32` true. Tile choice by device class as for 16-bit.
+- Grid `{tn << swizzle_log, ceil(tm / (1 << swizzle_log)), batch_size_out}` (`swizzle_log` 2 on `'s'`/`'c'`; on `'d'`, 0 when `m > n` else 2; else 0 when `tm <= 3` else 1); threadgroup `{32, wn, wm}`. Metal 4.0, unit `kg_ops_steel_gemm_f32_nax`.
 ## Exactness
-Math mode `mlx_safe`; TF32 tensor math. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f32.mn_*`); `gpu: #1369 MLX_ENABLE_TF32=0 switches f32 matmul, qmm, and sdpa from NAX TF32 to full IEEE-754 f32` covers both modes.
+Math mode `mlx_safe` (`qs_mlx_steel_gemm_f32_nax.metal.unit`); TF32 tensor math. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f32.mn_*`); `gpu: #1369 MLX_ENABLE_TF32=0 switches f32 matmul, qmm, and sdpa from NAX TF32 to full IEEE-754 f32` covers both modes.
 ## Tests
 - `stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)` in `src/tests.zig` (`steel_gemm_fused_nax_*_float32_float32_*` names, swizzle and grid).
 - `gpu: #1369 MLX_ENABLE_TF32=0 switches f32 matmul, qmm, and sdpa from NAX TF32 to full IEEE-754 f32` in `src/gpu_tests/mlx_compat.zig`; parity rows `matmul_f32.mn_*`.
 ## Limits
-Metal 4.0 NAX with TF32 only; with `enable_tf32` false, bank-size or complex inputs, float32 uses `qs_mlx_steel_gemm_f32.metal`. `m` or `n` below 2 is refused unless allowed. Thin and split-K shapes route elsewhere first.
+Metal 4.0 NAX with TF32 only; when `use_nax` is false (no NAX, `enable_tf32` false, complex64, or `force_regular_non_nax`), float32 uses `qs_mlx_steel_gemm_f32.metal`. `routeMatmul` returns `.invalid` when `call.m < min_m or call.n < min_n or call.k <= 0` (`min_m`, `min_n` are 1 only for `allow_unit_mn`/`allow_m1` callers, else 2). The thin route excludes float32 (`call.dtype != .float32`); with `batch_size_out == 1` the NAX split-K route (case 3) is tried first.

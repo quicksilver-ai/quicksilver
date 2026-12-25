@@ -7,7 +7,7 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["mlx_scatter"] --> enc["encodeScatter (src/mlx_compat/stock_indexing.zig:1716)"]
+  call["mlx_scatter"] --> enc["encodeScatter (src/mlx_compat/stock_indexing.zig)"]
   enc --> unit["unit kg_ops_mlx_indexing_scatter_none"]
   unit --> vend["indexing/scatter.h (vendored)"]
 ```
@@ -21,17 +21,17 @@ flowchart LR
 | constants (3-15) | int, int64_t, size_t | small arrays | update and output shapes, strides, ranks, sizes, axes |
 ## Parts that can be swapped
 
-None. Kernel names `scatter<type><idx>_none_<nidx>_updc_<true|false>_nwork<nwork>_<int|int64_t>` (`stock_indexing.zig:661-669`).
+None. Kernel names `scatter<type><idx>_none_<nidx>_updc_<true|false>_nwork<nwork>_<int|int64_t>` (`decideScatter`).
 ## Dispatch
 
-- `nwork`: 1 when index rank is at most 1 or `idx_to_out < 1`; else 4, 8, 16 or 32 (`stock_indexing.zig:646-656`). Grid `{upd_size, ceil((out_size / upd_size) / nwork), 1}`; threadgroup `get_block_dims_common(grid_x, grid_y, 1, 10)` (`:671-676`).
-- Precompiled only for `nidx` 0 to 2, int32, uint32 or int64 indices, and `nwork` 1 or 4; otherwise JIT (`:610-618,697`). Unit `kg_ops_mlx_indexing_scatter_none`: Metal 3.2, `mlx_stock`, flattened source.
+- `decideScatter` (`stock_indexing.zig`): with `idx_to_out = idx_size / out.size`, `nwork = 1` if `idx_ndim <= 1 or idx_to_out < 1`, else 4 (`<= 4`), 8 (`< 16`), 16 (`< 32`) or 32. `upd_size` is the product of `upd.shape[idx_ndim..]`; grid `{upd_size, ((upd.size / upd_size) + nwork - 1) / nwork, 1}`, each `std.math.cast(u32, ...)` or `InvalidShape`; threadgroup `get_block_dims_common(grid_x, grid_y, 1, 10)`.
+- `isScatterPrecompiled`: false when `large`; `nidx == 0` needs `nwork == 1`; `nidx == 1` needs an int32, uint32 or int64 index and `nwork == 1 or nwork == 4`; `nidx == 2` needs one of those index dtypes and `nwork == 1`; otherwise JIT. Unit `kg_ops_mlx_indexing_scatter_none`: Metal 3.2, `mlx_stock`, flattened source.
 ## Exactness
 
 - Math mode `mlx_stock` only; body MLX 0.33.0 verbatim. Negative signed indices add the axis size (`offset_neg_idx`).
 ## Tests
 
-- `gpu: #1369 stock scatter_add_axis (f32, bf16, i32) + scatter* + masked_scatter + JIT tail counter` (`src/gpu_tests/mlx_compat.zig:2040`); `gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views` (`:9362`); `src/tests.zig:15422`.
+- `gpu: #1369 stock scatter_add_axis (f32, bf16, i32) + scatter* + masked_scatter + JIT tail counter` (`src/gpu_tests/mlx_compat.zig`); `gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views` (`src/gpu_tests/mlx_compat.zig`, item 11); `stock_indexing (#1369): decideGather, decideGatherAxis, decideScatterAxis, decideScatter, decideMaskedScatter` (`src/tests.zig`).
 ## Limits
 
-- 8-byte output types, more than 20 index arrays, non-integer indices or `upd.ndim` below the index rank are refused (`stock_indexing.zig:629-643`). The caller copies `src` to `out_t` first (`:1715`).
+- Run-time checks in `decideScatter`: `out.dtype.byteSize() == 8`, `nidx > METAL_MAX_INDEX_ARRAYS` (20) or a non-integer index dtype returns `UnsupportedOperation`; `indices.len != nidx` or `upd.ndim < idx_ndim` returns `InvalidShape`. The caller copies `src` to `out_t` before `encodeScatter`.

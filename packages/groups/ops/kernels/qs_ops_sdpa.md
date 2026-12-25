@@ -11,7 +11,7 @@ flowchart LR
   unit["unit kg_ops_sdpa<br/>SDPA_MSL, mlx_safe / mlx_stock"] --> one["qs_dense_sdpa_mlx_bf16<br/>TG (1024,1,1), Grid (SQ,HQ,B)"]
   unit --> p1["qs_dense_sdpa_mlx_2pass_1_bf16<br/>partial_o/m/l"]
   p1 --> p2["qs_dense_sdpa_mlx_2pass_2_bf16<br/>combine -> O"]
-  unit --> pf["qs_flash_sdpa_prefill_portable_bf16<br/>4 TGs of 128, 16-key smem tile"]
+  unit --> pf["qs_flash_sdpa_prefill_portable_bf16<br/>TG (128,1,1) = 4 simdgroups, 16-key smem tile"]
   one --> o["O bf16 [B, HQ, SQ, D]"]
   p2 --> o
   pf --> o
@@ -47,19 +47,21 @@ None. The entries are fixed; the attention fusion/attention-group list is in `pa
 
 | Kernel | Grid | Threadgroup | Threadgroup memory |
 |---|---|---|---|
-| `qs_dense_sdpa_mlx_bf16` | `(SQ, HQ, B)` threadgroups | `(tg_x, 1, 1)` with `tg_x = mlxRequiredThreadgroupThreads(pso, 1024)`, BN = 32 simdgroups | `outputs[32*32]`, `max_scores[32]`, `sum_exp_scores[32]` f32 = 4352 B |
-| `qs_dense_sdpa_mlx_2pass_1_bf16` | `(grid_x, grid_y, blocks)` threadgroups; `gqa = HQ / HKV`, `tg_y = gqa` when `1 <= gqa <= 16`, `tg_z = SQ` when `SQ <= 8` and `tg_y * SQ <= 32`, `grid_x = HKV * (gqa / tg_y)`, `grid_y = B * (SQ / tg_z)` | `(32, tg_y, tg_z)` | none |
-| `qs_dense_sdpa_mlx_2pass_2_bf16` | `(SQ, HQ, B)` threadgroups | `(tg_x2, 1, 1)`, `tg_x2 = mlxRequiredThreadgroupThreads(pso, 1024)` | `outputs[32*32]` f32 = 4096 B |
-| `qs_flash_sdpa_prefill_portable_bf16` | `(ceil(SQ/4), HQ, B)` threadgroups | `(128, 1, 1)` (4 simdgroups) | `smKV_u4[16*32]` = 8192 B; `sm_ld = (D + 7) & ~7` |
+| `qs_dense_sdpa_mlx_bf16` | `(SQ, HQ, B)` threadgroups | `(tg_x, 1, 1)` with `tg_x = mlxRequiredThreadgroupThreads(pso, SDPA_MLX_THREADS)` (`SDPA_MLX_THREADS = 32 * 32`), BN = 32 simdgroups | `outputs[BN * BD]`, `max_scores[BN]`, `sum_exp_scores[BN]` f32 with `BN = BD = 32` = 4352 B |
+| `qs_dense_sdpa_mlx_2pass_1_bf16` | `(grid_x, grid_y, blocks)` threadgroups, from `denseSdpa2PassDims`: `gqa = HQ / HKV`, `tg_y = if (gqa > 0 and gqa <= 16) gqa else 1`, `tg_z = if (SQ > 0 and SQ <= 8 and tg_y * SQ <= 32) SQ else 1`, `grid_x = HKV * (gqa / tg_y)`, `grid_y = B * (SQ / tg_z)` | `(32, tg_y, tg_z)` | none |
+| `qs_dense_sdpa_mlx_2pass_2_bf16` | `(SQ, HQ, B)` threadgroups | `(tg_x2, 1, 1)`, `tg_x2 = mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS)` | `outputs[BN * BD]` f32 = 4096 B |
+| `qs_flash_sdpa_prefill_portable_bf16` | `(ceilDiv(SQ, 4), HQ, B)` threadgroups | `(128, 1, 1)` (4 simdgroups) | `smKV_u4[16 * 32]` (`uint4`) = 8192 B; row pitch `sm_ld = (D + 7u) & ~7u` |
 
-- Block count for the two-pass pair: `denseSdpa2PassDims` in `src/ops.zig` computes `blocks` from a split schedule (`denseSdpaMlx2PassBf16`, caller argument); `p.n_splits` is that `blocks` value.
-- Backends: unit `kg_ops_sdpa` declares `backends = metal`, `modes = mlx_safe, mlx_stock`, `metal_std = metal3_2`. The `.unit` sidecar records `bf16_allow = * stock_converts sdpa_vector_bfloat16_t_128_128`.
-- Zig dispatch: `dispatchDenseSdpaKernel` (`qs_dense_sdpa_mlx_bf16`), `dispatchDenseSdpa2PassMetal` (the two-pass pair, with `enc.memoryBarrierBuffers()` between the passes when not recording), `dispatchFlashSdpaPortableKernel` (`qs_flash_sdpa_prefill_portable_bf16`) in `src/ops.zig`; PSO helper `getGroupOpsSdpaPso` / `groupOpsSdpaBundle`. `sdpaWithCaller` picks decode (`qs_dense_sdpa_mlx_bf16`), prefill NAX, or prefill portable; `denseSdpaBf16` and `denseSdpaMlx2PassBf16` call the other entries directly.
+- `mlxRequiredThreadgroupThreads` (run time) returns `Error.ThreadgroupSizeExceeded` when `required == 0 or required > pso.maxTotalThreadsPerThreadgroup()`; it never shrinks the 1024-thread launch.
+- Block count for the two-pass pair: `blocks` is the caller's argument to `denseSdpaMlx2PassBf16`; `denseSdpa2PassDims` refuses `blocks == 0` with `error.InvalidShape` and passes it on as `p.n_splits`. The contract asks `partial_o` for at least `B * HQ * SQ * blocks * D` elements and `partial_m`, `partial_l` for at least `B * HQ * SQ * blocks`.
+- Every dispatch function returns without encoding when `d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0`.
+- Backends: the sidecar `qs_ops_sdpa.qk.hpp.unit` declares `id = kg_ops_sdpa`, `backends = metal`, `modes = mlx_safe, mlx_stock`, `metal_std = metal3_2`, and records `bf16_allow = * stock_converts sdpa_vector_bfloat16_t_128_128`.
+- Zig dispatch: `dispatchDenseSdpaKernel` (`qs_dense_sdpa_mlx_bf16`), `dispatchDenseSdpa2PassMetal` (the two-pass pair, with `enc.memoryBarrierBuffers()` between the passes when not recording), `dispatchFlashSdpaPortableKernel` (`qs_flash_sdpa_prefill_portable_bf16`) in `src/ops.zig`; PSO helper `getGroupOpsSdpaPso` / `groupOpsSdpaBundle`. `sdpaRoute` (run time) picks prefill when `q.ndim == 4 and q.shape[2] >= 16 and order != .mlx`: NAX when `dev.info.supportsNax() and mlx_nax_sdpa.supportsFullNax(d)`, else `qs_flash_sdpa_prefill_portable_bf16`; every other case is decode (`qs_dense_sdpa_mlx_bf16`). `flashSdpaPrefillRoute` makes the same NAX-or-portable choice without the `SQ` test. `denseSdpaBf16` and `denseSdpaMlx2PassBf16` call their entries directly.
 
 ## Exactness
 
 - Math mode: `groupOpsSdpaBundle` resolves native callers to the primary mode `mlx_safe` for both orders, and `mlx_abi` callers to `mlx_stock`. The kernel comment on `qs_dense_sdpa_mlx_bf16` says "compiled with MathMode.precise"; the declared unit modes are the ones above, with `mlx_safe` primary.
-- `qs_dense_sdpa_mlx_bf16` matches Stock MLX `sdpa_vector` (`sdpa_vector.h:25-211`) for `D <= 256`: pre-scales `q[i] = float(q_ptr[d]) * p.scale`, non-FMA `score += q[j] * float(k_row[j])`, `simd_sum`, `max_score` init `-FLT_MAX`, `metal::fast::exp`, cross-simdgroup reduction over 32 simdgroups, direct `o[i] / sum_exp_score`; a `D == 256` branch unrolls 8 elements per lane.
+- `qs_dense_sdpa_mlx_bf16` matches Stock MLX `sdpa_vector` (`sdpa_vector.h`) for `D <= 256`: pre-scales `q[i] = float(q_ptr[d]) * p.scale`, non-FMA `score += q[j] * float(k_row[j])`, `simd_sum`, `max_score` init `-FLT_MAX`, `metal::fast::exp`, cross-simdgroup reduction over 32 simdgroups, direct `o[i] / sum_exp_score`; a `D == 256` branch unrolls 8 elements per lane.
 - The two-pass pair matches `sdpa_vector_2pass_1` and `_2`: pass 1 loops `k = block_idx; k < max_k; k += blocks`, truncates `partial_o` to `bfloat16_t`, writes `partial_m`, `partial_l`; pass 2 finds the global max over `blocks`, rescales with `fast::exp(max - max_score)`, sums, and divides.
 - `qs_flash_sdpa_prefill_portable_bf16`: `scale_log2 = p.scale * QS_LOG2E_F` (`QS_LOG2E_F` from `qs_kernel.h`), `metal::exp2(scores[r] - m_new)`, `qs_softmax_rescale_zero_exp2_f32(m_max, m_new)`, 16-key K/V tiles loaded through `uint4` when aligned, online softmax, `metal::fma` accumulations, final `acc * inv_l` to `bfloat16_t`. One query per simdgroup, 4 simdgroups per threadgroup share the K/V tile.
 - GPU tests require bit-exact equality with Stock MLX 0.33.0 where the test says so, and parity with the fused branches.
@@ -74,8 +76,9 @@ None. The entries are fixed; the attention fusion/attention-group list is in `pa
 
 ## Limits
 
-- `D <= 256` and `stride_d == 1` for all kernels; `qs_dense_sdpa_mlx_bf16` and the two-pass pair hold `q[8]` / `o[8]` per lane, so `D > 256` would overrun.
-- `qs_flash_sdpa_prefill_portable_bf16` processes 4 query rows per threadgroup; the K/V tile is 16 keys, loaded once into `8 KiB` shared memory. It is the fallback when NAX is unavailable or `D` is not a NAX-attention size.
-- `qs_dense_sdpa_mlx_2pass_1_bf16` requires `p.n_splits >= 1` and `grid_x * tg_y >= HQ`, `grid_y * tg_z >= B * SQ`; the caller (`denseSdpa2PassDims`) guarantees both.
-- Softcap is not a feature of this file's kernels (no `softcap` field in `QsSdpaParams`); sliding window is not supported here either.
-- The unit declares `metal` only.
+- Shape checks run at run time in `sdpaCoreDimsMaxD` (called with `max_d = 256` by `sdpaCoreDims`) and `op_contract.sdpaDims`, both returning `error.InvalidShape`: `sd.D == 0 or sd.D > max_d`; any negative K or V stride in dims 0..2; `(HQ % HKV) != 0`; `HKV == 0` (`checkedPosDimU32`); K batch or head dim different from Q; V shape different from K; O shape different from Q. The kernels have no `D` check of their own and hold `q[8]` / `o[8]` per lane (`qk_per_thread = (D + 31u) >> 5`).
+- The contracts ask Q and O to be `.row_contiguous` and K, V to be `.inner_unit` (innermost stride 1).
+- `qs_flash_sdpa_prefill_portable_bf16` processes 4 query rows per threadgroup (one per simdgroup) and loads 16-key K/V tiles into the 8 KiB `smKV_u4`.
+- The NAX prefill routes also refuse a `causal_offset` that does not fit in `i32` (`std.math.cast(i32, s.causal_offset) orelse return error.InvalidShape`, in `sdpaContractDims` and `flashSdpaPrefillDims`); the portable and decode routes do not.
+- `QsSdpaParams` has no softcap or sliding-window field.
+- Every route function (`sdpaMetalOnlyRoute`, `sdpaRoute`, `flashSdpaPrefillRoute`) returns `Error.UnsupportedOperation` on any device kind other than `.metal`.

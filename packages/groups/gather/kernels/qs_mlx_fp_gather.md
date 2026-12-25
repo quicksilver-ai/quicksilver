@@ -19,17 +19,19 @@ flowchart LR
 | indices, offsets | uint32, int32 | per `gather_qmm_rhs` | Bounds from `gather_mm_offsets` |
 
 ## Parts that can be swapped
-Not built from the KGDAG, so no slots. Six entries chosen by `stock_gather_qmm.plan` in `src/mlx_compat/stock_gather_qmm.zig`.
+Not built from the KGDAG, so no slots. Six entries: `gather_qmm_rhs`, `gather_qmv` and `gather_qmv_fast`, each for mxfp8 and mxfp4. `stock_gather_qmm.plan` builds the same kernel names, but `Plan.unit` compiles them from the ops-group unit.
 
 ## Dispatch
-- `gather_qmm_rhs`: grid and threadgroup `(32, 2, 1)` (`stock_gather_qmm.plan`); function constants 201 (align_N), 202 (align_K). `gather_qmv*`: few rows, transposed weights.
-- Chips: Metal 3.2. Zig: `stock_gather_qmm.plan`/`encode` compile from `kg_ops_mlx_all_fp_quantized`, not this unit id `kg_gather_fp_quantized`.
+- `gather_qmm_rhs`, picked by `stock_gather_qmm.plan` when `c.m == 1 and c.b >= 16 and c.right_sorted and c.b / c.e >= 4` and NAX is off: grid `(ceilDiv(c.n, 32), @min(c.b, ceilDiv(c.b, 16) + c.e - 1), 1)`, threadgroup `(32, 2, 1)`; function constants 201 `align_n = c.n % 32 == 0`, 202 `align_k = c.k % 32 == 0`.
+- `gather_qmv*`, when `c.transpose` and `c.m < vector_limit` (`stock_route.getQmvBatchLimit`): grid `(c.m, ceilDiv(c.n, 8), c.b)`, threadgroup `(32, 2, 1)`; `_fast` when `c.n % 8 == 0 and c.k % stock_route.qmvFastKAlignment(c.bits) == 0`.
+- Chips: Metal 3.2. Zig: `stock_gather_qmm.plan`/`encode` compile from `kg_ops_mlx_all_fp_quantized` (`Plan.unit`), not this unit id `kg_gather_fp_quantized`.
 
 ## Exactness
-- Math mode `mlx_safe` (sidecar). Stock MLX body unchanged.
+- Math mode `mlx_safe` (`qs_mlx_fp_gather.metal.unit`). Stock MLX body unchanged.
 
 ## Tests
-- No test runs this unit. The listed tests run the ops-group copy.
+- No test runs this unit. Tests of `gather_qmm` run the ops-group copy.
 
 ## Limits
-- BF16, MXFP8/MXFP4 only; non-NAX forms only (NAX forms in `qs_mlx_fp_gather_nax.metal`).
+- Instantiated for BF16, MXFP8/MXFP4 only. No NAX `gather_qmm_rhs` here (see `qs_mlx_fp_gather_nax.metal`); `plan` also takes the qmv forms on NAX devices.
+- Run time, `stock_gather_qmm.dims`: refuses `cols % c.group_size != 0 or cols * c.bits % 32 != 0` (`InvalidShape`).

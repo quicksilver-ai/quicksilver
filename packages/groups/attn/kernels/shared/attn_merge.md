@@ -4,7 +4,7 @@ Split-KV online-softmax merge kernels for Apple Metal 3.2 and later. They take f
 
 ## Graph
 
-Not built from the KGDAG yet. It is the standalone Metal unit `kg_attn_merge` in `src/metal_units.zig`, precompiled in `mlx_safe` mode.
+Not built from the KGDAG yet. It is the standalone Metal unit `kg_attn_merge`, declared by its sidecar `attn_merge.qk.hpp.unit` (`modes = mlx_safe`, `metal_std = metal3_2`); `scripts/metal_flatten.zig` generates the unit table that `src/metal_units.zig` imports.
 
 ```mermaid
 flowchart LR
@@ -46,9 +46,9 @@ Fixed kernels; no slots. Callers supply the partial buffers in the layouts above
 
 ## Dispatch
 
-- Lane merge: grid `(HKV, GQA * W, 1)`, threadgroup 32 threads (one simdgroup); one thread per lane, output column `D / 32 = 8` elements per lane.
-- Split merge: grid `(HKV, GQA * TQ, 1)`, threadgroup 32 threads; one row of `D` per lane group.
-- Threadgroup memory: 0 bytes in all three kernels (no `threadgroup` declarations).
+- Lane merge: `laneAttnSdpaD256` launches grid `.{ geo.hkv, geo.gqa * geo.w, 1 }` with threadgroup `.{ 32, 1, 1 }` (one simdgroup); each lane writes `DP = D / 32 = 8` output elements of one row.
+- Split merge: `qkvPackedAttn` launches grid `.{ plan.hkv, gqa * tq, 1 }` with threadgroup `.{ 32, 1, 1 }`; each lane writes `DP = D / 32` elements of one row.
+- Threadgroup memory: 0 bytes in all three kernels (no `threadgroup` declarations); the conformance test checks `tgp_bytes == 0` from the parsed MSL.
 - Template parameters: `D = 256` or `128` chosen per kernel; `DP = D / 32`; no function constants.
 - Chips: any Metal GPU with Metal 3.2 or later (`metal_std = metal3_2` in the unit sidecar); no NAX requirement.
 - Zig dispatch: `laneAttnSdpaD256` (lane merge) and `qkvPackedAttn` (split merge) in `packages/groups/attn/src/bf16.zig`; `qkv_merge_contract` and `lane_merge_contract` in the same file.
@@ -63,11 +63,11 @@ Fixed kernels; no slots. Callers supply the partial buffers in the layouts above
 
 - `gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + planted control` (uses the split merge kernels) and `gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance` (uses the lane merge kernel) in `src/gpu_tests/attn.zig`.
 - `quickgroup-attn: manifests, NOTICE attributions, and exact entry bijection`, `quickgroup-attn: MSL-parsed static threadgroup SRAM <= 16 KiB and buffer slots < 31`, `quickgroup-attn: host shape, dtype, stride, and scratch validation (dense, lane, qkv_packed)` in `packages/groups/attn/test/conformance_tests.zig`.
-- Metal unit checks for `kg_attn_merge` in `src/tests.zig`.
+- `metal_units: single-owner table invariants, compileOptions JIT macro parity (B-T8), and embedded metallibs` in `src/tests.zig` checks that `kg_attn_merge` is precompiled in `mlx_safe` mode.
 
 ## Limits
 
-- Lane merge handles only `D = 256`; split merge only `D = 128` and `D = 256`.
-- Lane merge skips threads with `hk >= hkv` or `r >= gqa * w`; split merge skips `hk >= hkv` or `row_idx >= gqa * tq`.
+- Lane merge is instantiated only as `qs_attn_lane_merge_impl<256>`; split merge only as `qs_attn_split_merge_impl<128>` and `<256>`. `validateQkvPackedMeta` picks `qs_attn_split_merge_d128_bf16` when `dk == 128`, else the d256 kernel, after refusing any `dk` other than 128 or 256.
+- Run-time early returns in the kernels: `qs_attn_lane_merge_impl` returns when `int(hk) >= p.hkv || int(r) >= p.gqa * p.w`; `qs_attn_split_merge_impl` returns when `int(hk) >= p.hkv || int(row_idx) >= mr`, with `mr = p.gqa * p.tq`.
 - The kernels rely on the caller's partial layouts and parameter strides (`ca`, `rpa`, `pt`, `ck`, `ncb`, `w`) matching what the producer kernels wrote.
 - Output indexing in lane merge assumes `node = r / gqa` and `g = r % gqa` order.

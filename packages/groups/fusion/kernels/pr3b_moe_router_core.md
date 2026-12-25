@@ -73,8 +73,10 @@ Both nodes are Metal only (`METAL_ONLY_BACKEND`).
 
 | Core | Grid | Threadgroup | Threadgroup memory |
 |---|---|---|---|
-| `MoeRouterTopKCore` | `(1, M, 1)` | `(256, 1, 1)` (8 SIMD groups) | `1056` bytes (`256 * 4` for `rk` + `8 * 4` for `sel`) |
-| `MoeRouterTopKGateCore` | `(1, M, 1)` | `(256, 1, 1)` (8 SIMD groups) | `1088` bytes (adds `8 * 4` for `gp`) |
+| `MoeRouterTopKCore` | `.{ 1, rows, 1 }` | `.{ 256, 1, 1 }` (8 SIMD groups) | `1056` bytes, passed to `makePr3bMapGraph` (`256 * 4` for `rk` + `8 * 4` for `sel`) |
+| `MoeRouterTopKGateCore` | `.{ 1, rows, 1 }` | `.{ 256, 1, 1 }` (8 SIMD groups) | `1088` bytes, passed to `makePr3bMapGraph` (adds `8 * 4` for `gp`) |
+
+Both grids are literals in `launchDagMoe02` (`rows` is `M`). There is no compile-time check that the byte counts match the `rk`, `sel` and `gp` offsets the cores compute (`smem + NE * sizeof(float)`, `+ NK * sizeof(uint)`).
 
 - Template arguments: none at the core level; the helper `qs_moe_router_select_and_store<NE, NK, TG>` is instantiated from the loader.
 - Metal attributes: minimal set (`.metal_attrs = .minimal`).
@@ -83,23 +85,23 @@ Both nodes are Metal only (`METAL_ONLY_BACKEND`).
 
 ## Exactness
 
-- Softmax: `smax` is the max over all 256 logits (`simd_max` over SIMD-group maxima, then per-vector maxima). The normalizer `snorm = 1 / sum(exp(rk[e] - smax))` is computed in float32 with `metal::fast::exp`.
-- Top-K: `qs_topk_simd32_pick_min_idx(best, lane, bslot, true, NE)` selects the highest value, breaking equal values by the **lowest expert id** (the `true` argument). Each selected lane clears its entry to `-INFINITY` and the next pick runs.
-- Renormalization: the selected weights are `float(bfloat(fast::exp(logit - smax) * snorm))`, summed sequentially in `j = 0..7` with a bf16 round after each add (`tot = float(bfloat(shuffle(w, j) + tot))`); the final score is `bfloat(w / float(bfloat(tot)))`. This matches the MLX sequential bf16 renormalization.
-- Gate core: SIMD groups 1..7 each accumulate `gx_row[k] * gw[k]` over their share of `k < 2048` in float32, reduce with `simd_sum`, and thread 0 sums `gp[1..7]` into `glogit[row]` rounded to `bfloat16`.
-- The graphs carry the `qwen4` tag, so they compile in `mlx_safe` mode.
-- Parity rows `MOE-02/topk_*` and `MOE-02/topk_gate_*` require `bits=same` against the pinned control.
+- Softmax: `smax` is the max over all 256 logits. Each lane reads 4-element vectors `vt = g * 32 + lane` for `g < SIMDS` (`VT = (NE + 3) / 4`, `SIMDS = (VT + 31) / 32`); `simd_max` gives each group's max and a final `simd_max` combines them. The normalizer `snorm = 1.0f / simd_sum(lane_sum)` sums `metal::fast::exp(rk[e] - smax)` in float32 the same way.
+- Top-K: each lane holds `EPL = (NE + 31) / 32` entries (`e = lane + 32 * i`). `qs_topk_simd32_pick_min_idx(best, lane, bslot, true, NE)` (in `packages/groups/common/include/qs_kernel.h`) takes the SIMD max, then the minimum of `lane + (bslot << 5u)` over the lanes that hold it, so equal values resolve to the **lowest expert id**; the `true` argument is `have`, and the result is clamped to `limit - 1u` with `qs_min_u32`. The owning lane sets its entry to `-INFINITY` and the next pick runs.
+- Renormalization: lane `lane < NK` computes `w = float(bfloat(metal::fast::exp(float(logits_row[myidx]) - smax) * snorm))`; the weights are summed in order `for (int j = 0; j < int(NK); ++j)` with a bf16 round after each add (`tot = float(bfloat(simd_shuffle(w, ushort(j)) + tot))`); the final score is `bfloat(w / float(bfloat(tot)))`. This matches the MLX sequential bf16 renormalization.
+- Gate core: threads `tid >= 32u` (SIMD groups 1 to 7) accumulate `gx_row[k] * gw[k]` in float32 for `k = tid - 32u; k < GK; k += TG - 32u`, reduce with `simd_sum`, and write `gp[tid / 32u]`. After the barrier, thread 0 sums `for (uint g = 1u; g < TG / 32u; ++g) gt += gp[g]` and writes `glogit[row] = bfloat(gt)`.
+- The graphs carry the `qwen4` tag, so they compile in `mlx_safe` mode. A `comptime` block in `packages/groups/qwen4/src/candidates_pr3b.zig` raises `@compileError` if either graph's `_metal_math_mode` is not `.mlx_safe`, or if either emits a `Params` binding.
+- The `MOE-02` row (`runMoe02` in `packages/groups/qwen4/src/rows.zig`) compares outputs bit for bit (`h.BitCmp`) with the bespoke control.
 
 ## Tests
 
 - `qwen4_fus: MOE-02 moeRouterTopK` in `packages/groups/qwen4/src/tests_parity.zig`.
-- `qwen4_fus_unit: FUS2_PR3B_OWNERSHIP partitions all 10 served shapes cleanly` in `packages/groups/qwen4/src/candidates_pr3b.zig` (ownership table only).
+- `qwen4_fus_unit: FUS2_PR3B_OWNERSHIP partitions all 10 served shapes cleanly` in `packages/groups/qwen4/src/candidates_pr3b.zig` (ownership table only: `topk_M1`, `topk_M8`, `topk_M32` are `.bespoke`; `topk_M16` and the four `topk_gate_*` shapes are `.fused_dag`).
 - Both graphs are in `DEVICE_SMOKE_GRAPHS_TAIL` and `PHASE1_AOT_MATRIX_TAIL` in `packages/groups/fusion/src/graphs.zig`.
 
 ## Limits
 
-- Fixed served shape: `NE = 256`, `NK = 8`, `TG = 256`, and `GK = 2048` for the gate core. `NE` must be at most `32 * EPL` with `EPL = (NE + 31) / 32`; the selection loop assumes `NK <= 32`.
-- Only the first 32 threads (`tid < 32`) run the softmax/top-K helper; the others wait at the barriers.
-- The gate core assumes all `TG / 32 = 8` SIMD groups exist; its reduction sums `gp[1..7]` in order `1, 2, ..., 7`.
+- Fixed served shape from the loader constants: `kNe = 256u`, `kNk = 8u`, `kTg = 256u`, and `kGk = 2048u` for the gate core. There is no assert on these. The score step gives one selected expert to each lane (`if (lane < NK)`), so it relies on `NK <= 32`.
+- Only the first 32 threads (`tid < 32u`) run the softmax/top-K helper. In `MoeRouterTopKCore` the other threads do nothing after the load barrier; in `MoeRouterTopKGateCore` they compute the gate dot and meet SIMD group 0 at the final `threadgroup_barrier`.
+- The gate core relies on `TG / 32 = 8` SIMD groups; its reduction adds `gp[1]` to `gp[7]` in that order.
 - The store hooks' `apply()` functions are not called by the core.
 - Outside `__METAL_VERSION__` the bodies are empty.

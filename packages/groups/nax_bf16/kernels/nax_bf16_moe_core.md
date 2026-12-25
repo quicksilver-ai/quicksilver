@@ -56,18 +56,18 @@ The core takes the routing buffers from its own contract (`expert_offsets`, `tok
 
 ## Dispatch
 
-- Grid: `(ceil(N / BN), ceil(total_assignments / BM), num_experts)`, from `planMoeDispatch` or `moeLaunchGeometry`. All graphs use `BN = 64, BM = 32, BK = 32, NSG = 4, WM = 2, WN = 2, swz = 0`.
-- Threadgroup: `NSG * 32 = 128` threads (4 simdgroups).
-- Threadgroup memory: the gathered activation `smA` (2 buffers, stride `BK + 8` bfloat elements) is 5,120 bytes; TGP-staged weights add `2 * BN * tgp_stride(BK) * 2` bytes, total 15,360 bytes for `tgp_stride(32) = 40`, under the 16,384-byte cap.
+- Grid: `planMoeDispatch` returns `.{ ceilDivPos(n, sel.tile.bn), ceilDivPos(total_assignments, sel.tile.bm), num_experts }`. `moeLaunchGeometry` (root.zig) returns `(ceilDiv(n, tile.bn), max_m_tiles_per_expert, num_experts)` with the caller's tile count. All graphs use `BN = 64, BM = 32, BK = 32, NSG = 4, WM = 2, WN = 2, swz = 0`; a `comptime` block in dispatch.zig fails the build if `SUPPORTED_COMPOSITIONS` drifts from `bm == 32`, `bn == 64`, `bk == 32`, `nsg == 4` for MoE entries.
+- Threadgroup: `planMoeDispatch` returns `tg = .{ SIMD_WIDTH, sel.tile.nsg, 1 }`, that is `(32, 4, 1)`, 128 threads.
+- Threadgroup memory: `NaxBf16MoeCore::smem_bytes<Binding>()` is `(2 * BM * (BK + 8) * 2 + 15) & ~15` = 5,120 bytes for direct weights, plus `2 * BN * tgp_stride(BK) * 2` for TGP-staged weights, 15,360 bytes for `tgp_stride(32) = 40`. The core has `QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u, ...)` (compile time).
 - Template arguments: `Tile` fields for the graph; no function constants.
-- Chips: Apple GPU with Metal 4.0 NAX matrix units; `METAL_ONLY_BACKEND`; dispatch refuses devices without NAX.
+- Chips: Apple GPU with Metal 4.0 NAX matrix units; `METAL_ONLY_BACKEND`; `encodeMoe` and `compileAndValidatePipeline` return `error.UnsupportedOperation` when `dev.vt.kind != .metal or !dev.info.supportsNax()`.
 - Zig dispatch: `planMoeDispatch`, `encodeMoe`, `compileAndValidatePipeline` in `packages/groups/nax_bf16/src/dispatch.zig`; `moeLaunchGeometry` in `packages/groups/nax_bf16/src/root.zig`. Generated entries are `qs_fus__nax_bf16_moe_*`.
 
 ## Exactness
 
 - Math mode: the `nax_bf16` tag has no override, so `fast_lossless` maps to `fast`.
 - Accumulation is fp32 in the NAX cooperative tensor. The plain store converts to BF16 with hardware rounding; `NaxBf16MoeWeightedScatterStore` multiplies by the route weight and adds with `atomic_fetch_add_explicit(..., memory_order_relaxed)` on f32.
-- The scatter-add order is not fixed across threads, so results can differ in the last fp32 bits when several assignments of one token run concurrently; the GPU test uses unique tokens per assignment for its 0-ULP scatter check. The zero-overhead proofs `metal4-air-nax-bf16-moe-q4-g64`, `metal4-air-nax-bf16-moe-mxfp4` and `metal4-air-nax-bf16-moe-nt-scatter` require generated and hand-written AIR to be equal.
+- The scatter-add order is not fixed across threads, so results can differ in the last fp32 bits when several assignments of one token run concurrently. The skewed MoE section of `gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact parity vs interleaved across dense, narrow, and skewed MoE` uses one token per assignment for its 0-ULP scatter check. The zero-overhead proofs `metal4-air-nax-bf16-moe-q4-g64`, `metal4-air-nax-bf16-moe-mxfp4` and `metal4-air-nax-bf16-moe-nt-scatter` require generated and hand-written AIR to be equal.
 
 ## Tests
 
@@ -79,8 +79,8 @@ The core takes the routing buffers from its own contract (`expert_offsets`, `tok
 
 ## Limits
 
-- Compile-time assertions require `BM == 32`, `BK == 32`, `NT == 128`, `TRANSPOSE_B == true`, identity `k_fold`, and static threadgroup memory at most 16,384 bytes.
-- `K` must be a multiple of 32 for the TGP-staged path; the direct path has no such check.
-- Tiles past an expert's row count return early; rows past `K` or `N` are zeroed or masked.
-- Empty experts and `total_assignments == 0` are refused by `planMoeDispatch` (invalid shape); an empty expert inside a valid launch exits its threadgroups.
+- Compile-time assertions in `NaxBf16MoeCore::run` (`QS_STATIC_ASSERT`): `BM == 32u && BK == 32u && NT == 128u`, `TRANSPOSE_B`, identity `k_fold`, `WM * WN == NSG`, `(BM % WM) == 0u && (BN % WN) == 0u`, `smem_bytes<Binding>() <= 16384u`, and on the TGP-staged path `SMB_STRIDE >= BK`.
+- `planMoeDispatch` (runtime) returns `error.InvalidShape` when `num_experts == 0 or total_assignments == 0 or n == 0 or k == 0`, and when `(k % sel.tile.k_quantum) != 0`. That check runs for every MoE graph, direct included; the `SUPPORTED_COMPOSITIONS` `k_quantum` is 1 for the dense BF16 NT graphs, 64 for Q4_G64 and 32 for FP8-Block128, MXFP4 and split MXFP4.
+- The kernel (runtime) returns early if `num_experts <= 0 || total_assignments <= 0 || N <= 0 || K <= 0`, and on the TGP-staged path if `(K % (int)WeightLoader::k_quantum) != 0` (64 for `MlxAffineQ4G64WeightLoader`, 32 for the FP8-Block128 and MXFP4 loaders). The direct path has no `K` check in the kernel.
+- A threadgroup returns early when `expert >= num_experts || n0_local >= N` or `m_tile_off >= expert_rows`, so an empty expert inside a valid launch exits its threadgroups. Columns of `A` past `K` are staged as zero; rows past `tile_m_len` and columns past `N` are masked at the store.
 - Metal 4.0 only.

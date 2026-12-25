@@ -7,7 +7,7 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["stock_reduce (src/mlx_compat/stock_reduce.zig:1078,1144,1180,1224)"] --> unit["unit kg_ops_mlx_all_reduce"]
+  call["stock_reduce (encodeInitWithContract, encodePassWithContract, encodeInitComplex64Reduce, bindAndPrepare)"] --> unit["unit kg_ops_mlx_all_reduce"]
   unit --> vendor["packages/mlx_stock_metal/.../reduce.metal (vendored)"]
 ```
 
@@ -20,16 +20,16 @@ flowchart LR
 | `scratch` (two-pass strategies) | same | second-pass buffer | Bound by `stock_reduce.encodeReduce` when the plan has two passes. |
 
 ## Parts that can be swapped
-None. Kernel names from `stock_reduce.decideReduce` (`src/mlx_compat/stock_reduce.zig:493`) and `formatKernelName` (`:673`); the vendored macros list the kernels.
+None. Kernel names from `stock_reduce.decideReduce` and `formatKernelName` (`src/mlx_compat/stock_reduce.zig`); the vendored macros list the kernels.
 
 ## Dispatch and exactness
-- Strategy and grid: `get_reduction_plan` (`:195`), `get_2d_grid_dims_common` (`:349`), `output_grid_for_col_reduce` (`:434`), `encodeInitReduce` (`:1090`), `encodeReduce` (`:1248`).
+- Strategy and grid in `stock_reduce.zig`: `get_reduction_plan`, `get_2d_grid_dims_common`, `output_grid_for_col_reduce`, `encodeInitReduce`, `encodeReduce`.
 - Unit `kg_ops_mlx_all_reduce`: `mlx_stock`, Metal 3.2, `prewarm = mlx_stock` (`qs_mlx_all_reduce.metal.unit`). `reduce.metal` is MLX v0.33.0 verbatim; GPU tests require 0-ULP bit-exact output against Stock MLX 0.33.0.
 
 ## Tests
-- `stock_reduce (#1362): Stock MLX v0.33.0 reduction decision & kernel mapping contract` (`src/tests.zig:14661`).
-- `gpu: #1209 #1235 #1362 stock MLX reduce (bf16 + f32, col/row/all, sum + mean) 0-ULP bit-exact vs Stock MLX 0.33.0` (`src/gpu_tests/norm_reduce.zig:2482`).
-- `gpu: #1441 copy, compare, logical, and reduce preserve Stock MLX layout on transposed/broadcast/reversed inputs` (`src/gpu_tests/mlx_compat.zig:11811`).
+- `stock_reduce (#1362): Stock MLX v0.33.0 reduction decision & kernel mapping contract` (`src/tests.zig`).
+- `gpu: #1209 #1235 #1362 stock MLX reduce (bf16 + f32, col/row/all, sum + mean) 0-ULP bit-exact vs Stock MLX 0.33.0` (`src/gpu_tests/norm_reduce.zig`).
+- `gpu: #1441 copy, compare, logical, and reduce preserve Stock MLX layout on transposed/broadcast/reversed inputs` (`src/gpu_tests/mlx_compat.zig`).
 
 ## Limits
-- Two-pass strategies need a scratch tensor (`encodeReduce` takes `scratch_opt`) and refuse a missing one. Argmax/argmin are in `qs_mlx_arg_reduce.metal`.
+- The `all_2pass`, `col_longcolumn` and `col_2pass` strategies need a scratch tensor: `encodeReduce` runs `scratch_opt orelse return ext.Error.InvalidShape` at run time. Argmax/argmin are in `qs_mlx_arg_reduce.metal`.

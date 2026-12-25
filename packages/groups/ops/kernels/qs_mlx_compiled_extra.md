@@ -43,11 +43,11 @@ Not built from the KGDAG, so there are no slots. The chain list and functor name
 
 ## Dispatch
 
-- One-input and gated chains: same grid and threadgroup rules as `qs_mlx_compiled_act.metal` (see that page). `swiglu_oai` is always a binary op: the binding prefix is `ss`, `sv`, `vs`, `vv`, or `g1`/`g2`/`g3`/`gn2`/`gn4large`; the `SwigluOaiParams` struct is passed in buffer 7 for general, 3 for scalar-scalar and 5 or 4 for the small forms (`stock_binary.zig:687-748`).
-- `compiled_gdn_g` (`src/mlx_compat/mlx.zig:9990`): buffers 0 `a_log`, 1 `a`, 2 `dt_bias`, 3 `out_g`, 4 `total` (u32), 5 `heads` (u32). Grid `{total, 1, 1}`, threadgroup `{min(total, 256), 1, 1}`.
-- `compiled_gdn_g_beta` (`mlx.zig:10030`): buffers 0 `a_log`, 1 `a`, 2 `b`, 3 `dt_bias`, 4 `out_g`, 5 `out_beta`, 6 `total`, 7 `heads`. Same grid rule.
+- One-input and gated chains: same grid and threadgroup rules as `qs_mlx_compiled_act.metal` (see that page). `swiglu_oai` is always a binary op: the binding prefix is `ss`, `sv`, `vs`, `vv`, or `g1`/`g2`/`g3`/`gn2`/`gn4large`; `encodeBinaryWithContract` (`stock_binary.zig`) passes the `SwigluOaiParams` struct in buffer 7 for general layouts with more than 3 collapsed dimensions, 5 for general layouts with 1 to 3, 3 for scalar-scalar and 4 for the vector forms.
+- `compiled_gdn_g` (`dispatchFusedGdnGInputs` in `src/mlx_compat/mlx.zig`): buffers 0 `a_log`, 1 `a`, 2 `dt_bias`, 3 `out_g`, 4 `total` (u32), 5 `heads` (u32). Grid `{ total, 1, 1 }`, threadgroup `{ @min(total, 256), 1, 1 }`.
+- `compiled_gdn_g_beta` (`dispatchFusedGdnGBeta` in `mlx.zig`): buffers 0 `a_log`, 1 `a`, 2 `b`, 3 `dt_bias`, 4 `out_g`, 5 `out_beta`, 6 `total`, 7 `heads`. Same grid rule.
 - Template arguments: `binary_param_*` take `(T, U, Op, P, N, IdxT)`; `compiled_gdn_g` takes `(T, T_alog)`.
-- Function constants: none. Unit `kg_ops_mlx_compiled_extra`: Metal 3.2, mode `mlx_safe`, flattened source; prewarm probe `vv_FusedSwigluOaibfloat16` (`src/mlx_compat/prewarm.zig:188`).
+- Function constants: none. Unit `kg_ops_mlx_compiled_extra`: Metal 3.2, mode `mlx_safe`, flattened source; prewarm probe `vv_FusedSwigluOaibfloat16` (`src/mlx_compat/prewarm.zig`).
 - Chips: Metal only. Zig dispatch: `dispatchFusedChain`, `dispatchFusedGdnGInputs` and `dispatchFusedGdnGBeta` in `src/mlx_compat/mlx.zig`.
 
 ## Exactness
@@ -60,15 +60,17 @@ Not built from the KGDAG, so there are no slots. The chain list and functor name
 
 ## Tests
 
-- `gpu: #1351 PR 2 mlx_compile fuses extra nn activations, hc_act, gdn_g, and gdn_g_beta` — `src/gpu_tests/mlx_compat.zig:7639`.
-- `gpu: #1351 mlx_compile fuses SwigluOAI with captured alpha/limit, edge matrix, broadcasts, and mutants` — `src/gpu_tests/mlx_compat.zig:9084`.
-- `gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO cleanly with zero runtime JIT` — `src/gpu_tests/kernels.zig:2498`.
+- `gpu: #1351 PR 2 mlx_compile fuses extra nn activations, hc_act, gdn_g, and gdn_g_beta` — `src/gpu_tests/mlx_compat.zig`.
+- `gpu: #1351 mlx_compile fuses SwigluOAI with captured alpha/limit, edge matrix, broadcasts, and mutants` — `src/gpu_tests/mlx_compat.zig`.
+- `gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO cleanly with zero runtime JIT` — `src/gpu_tests/kernels.zig`.
 
 ## Limits
 
-- `swiglu_f32` is instantiated for float16 and bfloat16 only (`stock_binary.zig:422`).
-- `compiled_gdn_g` needs `a_log` to be a 1-D head vector `[H]` and one of `a`, `dt_bias` to be the matching head vector; otherwise `resolveGdnLayout` returns null and the call fails (`mlx.zig:9953`). `total` must fit in u32. `gdn_g_beta` also needs `b` row-contiguous with the same shape as `a`.
-- `relu` and `softplus` refuse a 0-D input (`mlx.zig:10077`, `:10080`); other one-input chains do not check rank.
-- Fused binary chains refuse a large non-scalar-scalar output (`stock_binary.zig:509`).
+All checks below run at run time.
+
+- `swiglu_f32` is float16 and bfloat16 only: `hasStockKernel` (`stock_binary.zig`) has `.fused_swiglu_f32 => dt == .float16 or dt == .bfloat16`, and `planBinary` returns null otherwise.
+- `resolveGdnLayout` (`mlx.zig`) returns null, and the dispatch returns `InvalidShape`, unless: `a_log` is row-contiguous with `elemCount() == heads` (its last dimension); one of `a`, `dt_bias` is a row-contiguous head vector and the other is row-contiguous with last dimension `heads`; neither `a_log` nor `dt_bias` has more dimensions than `a`; and `total = a.elemCount()` fits `u32` and is not 0. `dispatchFusedGdnGBeta` also needs `b` row-contiguous with the same shape as `a`. A `(T, T_alog)` pair with no kernel gives `UnsupportedDType` (`gdnKernelName`).
+- `dispatchFusedChain` returns `InvalidShape` for a 0-D input to `relu` or `softplus` (`in0.meta().ndim == 0`); other one-input chains do not check rank.
+- Fused binary chains refuse a large output that is not scalar-scalar: `planBinary` returns null when `plan.large and bopt != .ScalarScalar` and `op.isFusedCompiled()`.
 - Only the chains listed above; `swiglu_oai` scalar parameters are captured as target-dtype bit patterns, not runtime values.
 - No KGDAG core or slots.

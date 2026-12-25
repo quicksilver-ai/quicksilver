@@ -58,7 +58,7 @@ No node context beyond `col_idx`; the loader declares `col_idx`, the store decla
 
 ## Dispatch
 
-- The hooks add no launch of their own; the graph's `MapCore` sets grid and threadgroup. In the GPU tests: grid `(ceil(total_elems / 64), 1, 1)`, threadgroup `(64, 1, 1)` for the smoke graphs; the Wave 2A dispatchers use `(ceil(total_elems / 256), 1, 1)` with `(256, 1, 1)`.
+- The hooks add no launch of their own; the graph's `MapCore` sets grid and threadgroup. The smoke GPU test launches `.{ (n + 63) / 64, 1, 1 }, .{ 64, 1, 1 }`; the Wave 2A dispatchers in `wave2_ops.zig` launch `.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 }` (or `count` in place of `total`).
 - No function constants or template arguments. Attributes `QS_METAL_ATTRS`.
 - Tag `smoke` in both matrices; backends Metal and CUDA in `PHASE1_AOT_MATRIX`. `DEVICE_SMOKE_GRAPHS_HEAD` is Metal only.
 
@@ -75,7 +75,7 @@ No node context beyond `col_idx`; the loader declares `col_idx`, the store decla
 - Zero-overhead proof for `smoke_map_identity`: `packages/groups/fusion_zero_overhead_check.zig`.
 - `fusion: emitRootHeaderBody, collectUniqueHeaders, and emitDeviceKernelBody are unit-ready` in `packages/groups/fusion/src/root.zig` (checks `collectUniqueHeaders` returns `map_core.qkh.hpp` then `smoke_bf16_hooks.qkh.hpp`).
 - `gpu: wave2 family1 elementwise/gating MapCore parity (9 KGDAG graphs, 10 legacy helpers)` in `src/gpu_tests/fusion_wave2.zig` (uses `StoreBf16Elem` for 6 of the 9 graphs).
-- `fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrepassRmsNorm, TeeStore/Horizontal, ...` in `src/gpu_tests/fusion_x.zig`.
+- `fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrepassRmsNorm, TeeStore/Horizontal, BoundsCheckedGatherScatter, and FMA GroupedCombine` in `src/gpu_tests/fusion_x.zig`.
 
 ## Limits
 

@@ -7,8 +7,8 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["stock_route gemv (src/mlx_compat/stock_route.zig:1531)"] --> unit["unit kg_ops_mlx_all_gemv"]
-  ext["gathered GEMV (src/mlx_compat/stock_matmul_ext.zig:1578,1744)"] --> unit
+  call["stock_route gemv (stock_route.routeGemv)"] --> unit["unit kg_ops_mlx_all_gemv"]
+  ext["gathered GEMV (stock_matmul_ext.encodeGatherMv, encodeGatherMmWide)"] --> unit
   unit --> vendor["packages/mlx_stock_metal/.../gemv.metal (vendored)"]
 ```
 
@@ -25,13 +25,13 @@ flowchart LR
 None. Names `gemv_<t_><type>_bm{bm}_bn{bn}_sm{sm}_sn{sn}_tm{tm}_tn{tn}_nc{nc}_axpby{axpby}`, `gemv_gather_*`, `gemv_t_gather_*`, `gemv_wide[_gather]_<type>_nv{nv}_kl{kl}` (vendored file).
 
 ## Dispatch and exactness
-- Routes, grids and function constants: `src/mlx_compat/stock_route.zig` (`routeMatmul`, `GemvPlan`, `encodeGemv` at `:1546`) and `src/mlx_compat/stock_matmul_ext.zig` (`:1578`, `:1744`). Batch, `axpby`, gather addressing are function constants (`gemv_wide`) or template parameters.
-- Unit `kg_ops_mlx_all_gemv`: `mlx_stock` for this unit (`stock_route.zig:1531-1532`), Metal 3.2 (`qs_mlx_all_gemv.metal.unit`). `gemv.metal` is MLX v0.33.0 verbatim; GPU tests require bit-exact output against Stock MLX 0.33.0.
+- Routes, grids and function constants: `src/mlx_compat/stock_route.zig` (`routeGemv`, `GemvPlan`, `encodeGemv`) and `src/mlx_compat/stock_matmul_ext.zig` (`planGatherMv`, `encodeGatherMv`, `planGatherMmWide`, `encodeGatherMmWide`). `routeGemv` sets grid `{ceilDiv(out_vec_len, n_out_per_tgp), 1, batch_size}` and threadgroup `{32, bn, bm}`; `planGatherMv` uses the same form.
+- Unit `kg_ops_mlx_all_gemv`: `routeGemv` picks it only when `call.is_complex64`, with `math_mode = .mlx_stock`; other dtypes take `gemvUnit(call.dtype)`. Metal 3.2 (`qs_mlx_all_gemv.metal.unit`). `gemv.metal` is MLX v0.33.0 verbatim; GPU tests require bit-exact output against Stock MLX 0.33.0.
 
 ## Tests
-- `gpu: stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev tile, split-K complex64 partials)` (`src/tests.zig:18335`).
-- `stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)` (`src/tests.zig:14222`).
-- `gpu: #1468 mlx_qqmm and mlx_gather_qqmm on MLX 0.33.0 FP quantized kernels` (`src/gpu_tests/matmul.zig:1998`).
+- `stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev tile, split-K complex64 partials)` (`src/tests.zig`).
+- `stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)` (`src/tests.zig`).
+- `stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gather_mm routing` (`src/tests.zig`).
 
 ## Limits
-- `gemv` stays with `M == 1`; `gemv_wide` covers `nv` 2 to 5; larger matrices take the steel GEMM kernels (`gemv.metal` comment). Per-dtype units `kg_ops_gemv_{f16,bf16,f32}` serve the plain routes; this unit serves complex64 and gathered variants.
+- Run-time route checks, each returning `null` (no route): `routeGemv` needs `@min(call.m, call.n) == 1`, `call.k > 0` and `call.batch_size != 0`. `routeGemvWide`, which `planGatherMmWide` calls, needs `call.arch_gen >= 15`, `m > 1`, `n > 1`, `@rem(call.k, 4) == 0`, 4-element-aligned offsets, `lda`, `ldb` and batch strides, and `passes = ceilDiv(m, tile_cap) <= 3` with `tile_cap = 4` for float32 and 5 otherwise. Per-dtype units `kg_ops_gemv_{f16,bf16,f32}` serve the plain routes; this unit serves complex64 and gathered variants.

@@ -17,20 +17,20 @@ flowchart LR
 | `q`, `k`, `v` | `T` | `[B, T, Hk|Hv, 128]` | Buffers 0 to 2. |
 | `state_in`, `state_out` | float32 | `[B, Hv, 128, 128]` | Buffers 3, 7. |
 | `g`, `beta`, `y` | float32, float32, `T` | `[B, T, Hv]`, `[B, T, Hv]`, `[B, T, Hv, 128]` | Buffers 4 to 6. `T` int32 buffer 8. |
-| `state_cache`, `step`, `state_stride`, `mask` | optional | sequential kernel | Buffers 9 to 12. |
+| `step`, `state_stride`, `mask` | int32, uint64, mask | sequential kernel | Buffers 10, 11 bound only with `store_steps`; buffer 12 only with `has_mask`. Buffer 9 (`state_cache`) is not bound (`save_state` false). |
 
 ## Parts that can be swapped
 Not built from the KGDAG; no slots. Route and names: `src/mlx_compat/stock_gated_delta.zig`. Chunk-16 NAX: `qs_mlx_gated_delta_update_nax.metal`.
 
 ## Dispatch
-- Chunk 8: grid `{32, Dv / 8, B * Hv}`, threadgroup `{32, 4, 1}`. Sequential: grid `{32, Dv, B * Hv}`; function constants `save_state` (200), `vectorized_g` (201), `store_steps` (202), `has_mask` (203).
-- Chunk is 1 when `vectorized_g`, `store_steps`, `state_step > 0` or `has_mask`; else 16 with NAX or 8 (`stock_gated_delta.zig:105` to `:223`). Unit `kg_ops_mlx_gated_delta_update`: Metal 3.2, `mlx_stock`, flattened source. Zig dispatch: `stock_gated_delta.encodeGatedDelta` (`:578`).
+- `planGatedDelta` (`stock_gated_delta.zig`) sets the launch. Chunk 8: grid `{32, @divExact(Dv, 8), B * Hv}`, threadgroup `{32, 4, 1}`, no function constants. Sequential (chunk 0 or 1): grid `{32, Dv, B * Hv}`, threadgroup `{32, 4, 1}`; function constants `save_state` (200, false), `vectorized_g` (201), `store_steps` (202), `has_mask` (203).
+- Chunk is 1 when `store_steps or state_step > 0` or `has_mask`; otherwise `gated_delta_chunk_size`: 1 if `vectorized_g`, else with `nax = supports_nax and (enable_tf32 or dtype != .float32)` it is `if (T > 8) (if (nax) 16 else 8) else 1` (an env chunk overrides; 16 without `nax` becomes 8). Unit `kg_ops_mlx_gated_delta_update`: Metal 3.2, `mlx_stock`, flattened source. Zig dispatch: `stock_gated_delta.encodeGatedDelta`.
 
 ## Exactness
 `mlx_stock` (`MTLMathModeSafe`, precise FP32, contraction on), MLX v0.33.0 verbatim. Decay is `log(max(g, 1e-6))` with float32 prefix sums. Tests require bit-exact agreement with stock MLX.
 
 ## Tests
-`gpu: #1369 gated_delta_fused_chunk C=8 (non-NAX) bit-exact vs Stock MLX 0.33.0` (`src/gpu_tests/sdpa.zig:3261`); `gpu: #1484 fast gated_delta_update intermediate_states and state_at` (`src/gpu_tests/mlx_compat.zig:13510`); `stock_gated_delta & stock_sdpa_blocked (#1369)` (`src/tests.zig:15533`).
+`gpu: #1369 gated_delta_fused_chunk C=8 (non-NAX) bit-exact vs Stock MLX 0.33.0` (`src/gpu_tests/sdpa.zig`); `gpu: #1484 fast gated_delta_update intermediate_states and state_at` (`src/gpu_tests/mlx_compat.zig`); `stock_gated_delta & stock_sdpa_blocked (#1369): Stock MLX v0.33.0 decision and kernel-name contract` (`src/tests.zig`).
 
 ## Limits
-`Dk = Dv = 128` and the six `(Hk, Hv)` pairs only (`stock_gated_delta.zig:87`); other shapes or CPU stream return `.fallback`. No KGDAG core or slots.
+`supported_gated_delta_shape` (`stock_gated_delta.zig`, run time): `Dk != 128 or Dv != 128` fails, and `(Hk, Hv)` must be one of (24, 24), (32, 32), (16, 32), (16, 48), (16, 16), (16, 64). `planGatedDelta` returns `.fallback` when that fails, on a non-GPU stream (`use_fallback`) or with `env_fallback`. No KGDAG core or slots.

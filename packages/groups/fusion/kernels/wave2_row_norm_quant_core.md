@@ -95,7 +95,7 @@ All tensors are BF16 except `x_q` (int8), `x_s` (f32) and scalar `eps` / `floor_
 | 2 attn gate | `(h_cnt, m_rows, 1)` | `(32, 1, 1)` | 0 | `encodeAttnGateMulH256RotBf16` |
 | 3 group-32 quant | `(k_dim / 32, m_rows, 1)` | `(32, 1, 1)` | 0 | `encodeQuantActFg32` |
 | 4 group-256 quant | `(k_dim / 256, m_rows, 1)` | `(32, 1, 1)` | 0 | `encodeQuantActB256f` |
-| 5 stream mean | `(ceil(s_len * hidden / 256), 1, 1)` | `(256, 1, 1)` | 0 | `encodeHc4CollapseBf16`, `encodeHcDynamicMixBf16` |
+| 5 stream mean | `(ceilDivPos(total, 256), 1, 1)`, `total = s_len * hidden` | `(256, 1, 1)` | 0 | `encodeHc4CollapseBf16`, `encodeHcDynamicMixBf16` |
 | 6 Q/gate split | `(hq, s_len, 1)` | `(32, 1, 1)` | 0 | `encodeQsaSplitQGateNorm` |
 | 7 GDN split | `(2 * hk + hv, s_len, 1)` | `(32, 1, 1)` | 0 | `encodeGdnHfSplitQkNormV` |
 | 8 PLE gate | `(hc, s_len, 1)` | `(256, 1, 1)` | 96 | `encodePleHfGateNorm` |
@@ -107,14 +107,14 @@ All tensors are BF16 except `x_q` (int8), `x_s` (f32) and scalar `eps` / `floor_
 
 ## Exactness
 
-- Math mode: `mlx_safe` (`qwen4` tag, `math_mode.groupMathMode` in `src/backend/math_mode.zig`).
+- Math mode: `mlx_safe`. `pipelineMathMode` in `src/backend/math_mode.zig` takes it from `groupMathMode(.qwen4)`, which wins over the matrix math order `fast_lossless`.
 - Reduction order: every reduction uses `qs_simd32_sum_precise` (fixed 32-lane butterfly) or `qs_simd32_max_precise`; the multi-warp modes add sub-group partials in fixed index order. `qs_rsqrt_precise`, `qs_sqrt_precise_f32`, `qs_exp_precise_f32`, `qs_sigmoid_precise_f32`, `qs_silu_precise_f32` from `qs_kernel.h`.
 - Rounding to BF16 uses `qs_f32_to_bf16_rne` in every store hook. INT8 quantization uses `qs_round_rne_clamp_i8_turbonax` (`qs_wave2_store_quant_i8`); mode 3 divides by `max(amax / 127, eps)` with `qs_fwht::precise_div_f32` and writes the scale at `x_s[row * dim1 + blk]`; mode 4 uses `qs_fwht::block256_quant_scale(vals, eps, false)` and writes `x_s[blk * dim0 + row]`.
 - Mode 2: `qs_fwht::fwht256_in_reg(v, lane)` after multiplying each element by `qs_fwht::splitmix64_sign(col_idx)` in the `Wave2SplitmixRowSignHook` graph. `Wave2AttnGateRotLoadF32` loads `attn_out` times `qs_sigmoid_precise_f32(gate_in)` instead.
 - Mode 6: Q is normalized by `rsqrt(mean(q^2) + eps)` and multiplied by `q_norm`; the raw gate is rounded to BF16 with RNE.
 - Mode 7: Q and K are normalized by `rsqrt(mean(v^2) + eps)` then scaled by `1 / dk` (Q) or `1 / sqrt(dk)` (K); V is copied rounded.
 - Mode 8: gate is `sigmoid(sqrt(max(|dot|, 1e-6)) * sign(dot))` where `dot = sum(normed_key * normed_query) / sqrt(dim2)`; `gv = bf16(gate * val_in)`, `gvn = bf16(gv * irms(gv) * norm_conv)`.
-- Tests: modes 0, 1, 2 FWHT-256, 3, 4, 5 `collapse`, 6, 7 are compared bit-exact (`expectEqual`) against the CPU reference in `fusion_wave2.zig` and `fusion_wave2b.zig`; mode 2 attn gate, mode 5 `dynamic_mix`, mode 8 PLE gate, and the DC/SiLU outputs in family 4B allow 1 BF16 ULP (`expectUlp`).
+- Tests: modes 0, 1, 2 FWHT-256, 3, 4, 5 `collapse`, 6, 7 are compared bit-exact (`expectEqual`) against the CPU reference in `fusion_wave2.zig` and `fusion_wave2b.zig`; mode 2 attn gate, mode 5 `dynamic_mix` and mode 8 PLE gate (`gv_out`, `gvn_out`) allow 1 BF16 ULP (`expectUlp`).
 
 ## Tests
 
@@ -122,12 +122,18 @@ All tensors are BF16 except `x_q` (int8), `x_s` (f32) and scalar `eps` / `floor_
 - `gpu: wave2 family4 Split/Norm/RoPE/MLA-Pack parity (11 KGDAG graphs)` in `src/gpu_tests/fusion_wave2b.zig` (items 5..9).
 - `gpu: wave2 families 1-3 fail-closed InvalidShape probes (MapCore, StridedLayoutCore, RowNormQuantCore)` in `src/gpu_tests/fusion_wave2.zig`.
 - `gpu: wave2b families 4-7 fail-closed InvalidShape probes (PROBE-A, PROBE-B, all kernel family limits)` in `src/gpu_tests/fusion_wave2b.zig`.
-- Validator unit tests in `packages/groups/fusion/src/wave2_ops.zig` and `wave2b_ops.zig`.
+- `wave2_ops: fail-closed InvalidShape validation across Families 1-3 (MapCore, StridedLayoutCore, RowNormQuantCore)` in `packages/groups/fusion/src/wave2_ops.zig`.
+- `wave2b_ops: fail-closed InvalidShape validation across Families 4-7 (PROBE-A, PROBE-B, all kernel limits)` in `packages/groups/fusion/src/wave2b_ops.zig`.
 
 ## Limits
 
-- Validators refuse zero dims, wrong dtypes, undersized tensors, and: `eps < 0` or non-finite; `k_dim % 256 != 0` for mode 2, `k_dim % 32 != 0` for mode 3, `k_dim % 256 != 0` for mode 4; `floor_s` negative or non-finite for modes 3 and 4.
-- Mode 0 QSA idx split reads `h_idx + 1` head slots from `idx_qk`: the first `h_idx` go to `q_idx_bhsd`, the last goes to `k_idx_bhsd`.
-- Mode 7 returns immediately for `dk == 0` or `dv == 0`; the validator refuses both.
+- Runtime checks in the `validate` functions of `wave2_ops.zig` and `wave2b_ops.zig`, called first by each encoder. Each returns `InvalidShape` for:
+  - `headRmsNormBhsd`: `s_len == 0 or n_heads == 0 or d_head == 0 or !std.math.isFinite(eps) or eps < 0.0`. `hcGroupNormBf16`, `qsaSplitIdxQk`, `qsaSplitQGateNorm`, `gdnHfSplitQkNormV` and `pleHfGateNorm` use the same form over their own dims plus the `eps` test.
+  - `h256RotateBf16`: `m_rows == 0 or k_dim == 0 or (k_dim % 256) != 0`. `attnGateMulH256RotBf16`: `h_cnt == 0 or m_rows == 0` (it uses `k_dim = h_cnt * 256`).
+  - `quantActFg32`: `m_rows == 0 or k_dim == 0 or (k_dim % 32) != 0 or !std.math.isFinite(floor_s) or floor_s < 0.0`. `quantActB256f`: the same with `(k_dim % 256) != 0`.
+  - `hc4CollapseBf16`, `hcDynamicMixBf16`: `s_len == 0 or hc == 0 or hidden == 0` (no `eps`).
+  - Every validator then calls `checkTensor` on each tensor: the dtype must match, the layout must be `row_contiguous`, and the element count must be at least the formula. Products use the checked multiply helpers, so overflow is refused.
+- Mode 0 QSA idx split reads `h_idx + 1` head slots from `idx_qk`: `Wave2QsaSplitIdxQkTeeStoreBf16` sends `head_idx < batch_idx - 1` to `q_idx_bhsd` and the last slot to `k_idx_bhsd`.
+- Mode 7 returns early with `if (dk == 0u) return;` in the Q/K branch and `if (dv == 0u) return;` in the V branch; `gdnHfSplitQkNormV` refuses both at runtime.
 - `Wave2RowFlatStoreBf16` writes `dst_buf[row_idx * row_len + col_idx]`; mode 5 uses `row_idx = s` and `row_len = hidden`.
 - No runtime path calls these graphs today; only the GPU tests do.

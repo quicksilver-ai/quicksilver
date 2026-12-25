@@ -23,14 +23,17 @@ flowchart LR
 Not built from the KGDAG, so no slots. Picked by `stock_route.zig` (`qmmNaxPlanFromChoice`, `qmmNNaxPlan`).
 
 ## Dispatch
-- `affine_qmm_t_nax`: grid `(ceil(N/64), ceil(M/bm), 1)`, threadgroup `(32, 2, 2)`. Split-K: grid z = split_k, then the split-K accumulator. `affine_qmm_n_nax`: grid `(ceil(N/64), ceil(M/64), 1)`, threadgroup `(32, 2, 2)`.
+- `affine_qmm_t_nax{,_splitk}` (`qmmNaxPlanFromChoice`): grid `(ceilDiv(n, 64), ceilDiv(m, bm), split_k)`, threadgroup `(32, 2, 2)`; `bm = if (call.m > 32) 64 else 32`. Split-K then runs `steel_gemm_splitk_accum_float32_float32` from `kg_gather_quantized_qmm_f32` (`qmmAccumUnit`).
+- `affine_qmm_n_nax` (`qmmNNaxPlan`): grid `(ceilDiv(n, 64), ceilDiv(m, 64), b)`, threadgroup `(32, 2, 2)`. NAX at all needs `use_nax = call.supports_nax and (call.enable_tf32 or call.dtype != .float32)` (`chooseQmm`), so float32 takes this unit only with `enable_tf32`.
 - Chips: Metal 4.0 NAX. Zig: `routeQmm`, `encodeQmm` (`stock_route.zig`); unit id `kg_gather_quantized_qmm_f32_nax`.
 
 ## Exactness
-- Math mode `mlx_safe` (sidecar). Stock MLX body unchanged.
+- Math mode `mlx_safe` (`qs_mlx_quantized_qmm_f32_nax.metal.unit`). Stock MLX body unchanged.
 
 ## Tests
 - `stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)` (`src/tests.zig`).
 
 ## Limits
-- float32 only, non-batched; batched or 1-bit calls use `kg_ops_mlx_all_quantized_nax`. Float32 never uses staged (wm 4, wn 1) or `qmv_nax`; neither is instantiated. NAX only.
+- Instantiated for float32, `batched = 0`, NAX only. `qmmNaxPlanFromChoice` and `qmmNNaxPlan` send `use_all = batched or call.bits == 1` to `kg_ops_mlx_all_quantized_nax`.
+- No staged (wm 4, wn 1) or `qmv_nax` forms: `useQmmTNaxStaged` requires `call.dtype != .float32`, and `useQmvMma` returns false for float32 on NAX.
+- Run time, `encodeQmm` through `qmmDims`: refuses `d.transpose and d.k % d.split_k != 0` and `q_axis % d.group_size != 0` with `InvalidShape`.

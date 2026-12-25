@@ -94,9 +94,9 @@ The stores run inside whichever core graph selects them; they add no dispatch of
 
 ## Limits
 
-- `NaxStoreBf16` is the only store accepted by GEMV graphs without a residual.
-- `NaxBiasAddStoreBf16` is selected only for weight format `b256f`; `selectGraph` refuses `bias_add` for every other format.
-- `NaxRowScaleStoreBf16` is used only by the `b256f_row` graphs; the `RowScaleFold` hook leaves `w_s` to this store.
-- `NaxSwigluFwhtScale` requires `INTER >= 256` and an `INTER` multiple of 256 (the paired core returns on `INTER < 256` and tiles by 256).
-- `NaxResidualAddStoreBf16` and `NaxBiasAddStoreBf16` write BF16 only; there is no f16 or f32 output store.
-- The split-K partials store writes one f32 slice per `ks`; the reducer assumes `split_k > 0`.
+- Every GEMV graph without a residual declares `node_nax_store_bf16`. `selectGemvGraph` (dispatch.zig) returns `error.UnsupportedComposition` for `bias_add` on every format and for `residual_add` on every format except `hint4l_g16_h256` with batch tile `m1`.
+- `NaxBiasAddStoreBf16` is selected only for weight format `b256f`; `selectGraph` returns `error.UnsupportedComposition` for `bias_add` on every other format.
+- `NaxRowScaleStoreBf16` is used only by the `b256f_row` graphs; `RowScaleFold` sets `uses_w_scales = false` and leaves `w_s` to this store.
+- `NaxSwigluFwhtScale`: the paired core returns at run time on `INTER < 256` (`if (M <= 0 || INTER < 256 || K <= 0) return;`) and covers `NB_I = INTER >> 8` blocks of 256 columns. No check refuses an `INTER` that is not a multiple of 256; columns past the last full block are not written.
+- `NaxResidualAddStoreBf16` and `NaxBiasAddStoreBf16` write BF16 only.
+- The split-K partials store writes one f32 slice per `ks` at offset `ks * M * N`. `SplitKReduceLoader::apply` returns `0.0f` when `split_k == 0u`.

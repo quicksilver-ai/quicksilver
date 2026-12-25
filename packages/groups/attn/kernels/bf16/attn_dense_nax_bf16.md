@@ -4,7 +4,7 @@ Dense BF16 scaled dot-product attention for Apple Metal 4.0 NAX matrix units. It
 
 ## Graph
 
-Not built from the KGDAG yet. It is a standalone Metal unit registered in `src/metal_units.zig` as `kg_attn_dense_nax_bf16` and precompiled in `precise` mode.
+Not built from the KGDAG yet. It is a standalone Metal unit declared by its sidecar `attn_dense_nax_bf16.metal.unit` (id `kg_attn_dense_nax_bf16`, `modes = precise`); `scripts/metal_flatten.zig` generates the unit table that `src/metal_units.zig` imports.
 
 ```mermaid
 flowchart LR
@@ -57,11 +57,11 @@ The KGDAG core kinds (`GemvCore`, `MapCore`, `RopeCore`, `MatmulCore`) do not de
 
 ## Dispatch
 
-- Grid: `(NQ, H, B)` threadgroups, where `NQ = ceil(qL / BQ)`, `BQ = 16 * (4 / WN)` (`WM = 4 / WN`).
-- Threadgroup: 128 threads.
-- Threadgroup memory `xchg`: `WM * 2 * 16 * 32` floats = 8,192 bytes when `WN == 2`; 4 bytes when `WN == 1`.
+- Grid: `denseNaxSdpaPass` launches `.{ plan.nq, plan.h, plan.b }` threadgroups. `validateDenseNaxMeta` computes `wm = 4 / wn`, `bq = 16 * wm` and `nq = shared.ceilDiv(qL, bq)`; `wn` defaults to `if (DK == 256) 2 else 1`.
+- Threadgroup: `.{ shared.DENSE_THREADS, 1, 1 }`, with `DENSE_THREADS = 128`.
+- Threadgroup memory: the kernel macro `QS_ATTN_DEFINE_DENSE_NAX` declares `threadgroup float xchg[(WN) == 2 ? (WM) * 2 * 16 * 32 : 1]`: 8,192 bytes at `WN == 2` (`WM == 2`), 4 bytes at `WN == 1`.
 - Template parameters: `DK`, `DV`, `WM`, `WN`, and the score hook; `BK = 32`, `TQ = 1`.
-- Chips: Apple GPU with Metal 4.0 NAX (`supportsNax()`); `denseNaxSdpaPass` refuses without NAX.
+- Chips: Apple GPU with Metal 4.0 NAX. `denseNaxSdpaPass` returns `UnsupportedOperation` at run time when `!dev.info.supportsNax()`.
 - Zig dispatch: `denseNaxSdpaPass` and `validateDenseNaxMeta` in `packages/groups/attn/src/bf16.zig`; variants chosen by `selectDenseNaxKernel`.
 
 ## Exactness
@@ -74,12 +74,12 @@ The KGDAG core kinds (`GemvCore`, `MapCore`, `RopeCore`, `MatmulCore`) do not de
 
 - `gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL` in `src/gpu_tests/attn.zig` (listed in the skip allowlist for non-NAX runners).
 - `quickgroup-attn: manifests, NOTICE attributions, and exact entry bijection`, `quickgroup-attn: MSL-parsed static threadgroup SRAM <= 16 KiB and buffer slots < 31`, `quickgroup-attn: host shape, dtype, stride, and scratch validation (dense, lane, qkv_packed)` in `packages/groups/attn/test/conformance_tests.zig`.
-- Metal unit checks for `kg_attn_dense_nax_bf16` in `src/tests.zig`.
+- `metal_units: single-owner table invariants, compileOptions JIT macro parity (B-T8), and embedded metallibs` in `src/tests.zig` checks that `kg_attn_dense_nax_bf16` is precompiled in `precise` mode and inlines `qs_kernel.h`.
 
 ## Limits
 
-- `DK`/`DV` limited to the five instantiated pairs; other shapes return `UnsupportedOperation`.
-- `WN == 1 || WN == 2`; `DK` and `DV` must split evenly over `WN * 16`; `TDV % 2 == 0`.
-- Window requires causal; causal requires `kL >= qL`; `kb_begin <= kb_end <= NK`.
-- `state_in` is required when `first_pass` is false and `state_out` when `last_pass` is false; both must be row-contiguous f32 of at least the state size.
-- Handles `kL` not a multiple of 32 in the last block (`align_K` false) and `qL` not a multiple of `BQ` (`align_Q` false) with bounds-checked rows.
+- Run-time check in `selectDenseNaxKernel`: only `(DK, DV, wn)` = `(128, 128, 1|2)`, `(192, 128, 1|2)` and `(256, 256, 2)` select a kernel; anything else returns `UnsupportedOperation`.
+- Compile-time `static_assert`s in `dense_nax_bf16_impl`: `WN == 1 || WN == 2`, `TD * kU * WN == DK`, `TDV * kU * WN == DV` and `TDV % 2 == 0`.
+- Run-time checks in `validateDenseNaxMeta`, each returning `InvalidShape`: `wn != 1 and wn != 2`; `window > 0 and !causal`; `causal and kL < qL`; `kb_begin > kb_end or kb_end > nk`; `H % HKV != 0`; any of `q`, `k`, `v`, `out` with `strides[3] != 1`.
+- `validateDenseNaxMeta` also requires `state_in` when `!first_pass` and `state_out` when `!last_pass`: dtype float32 (else `InvalidDType`), `isRowContiguous()` and `elemCount() >= B * H * nq * bq * (DV + 2)` (else `InvalidShape`).
+- Partial tiles: `validateDenseNaxMeta` sets `ALIGN_Q` only when `qL % bq == 0` and `ALIGN_K` only when `kL % shared.DENSE_BK == 0`; without them the kernel uses `load_rows`/`store_rows` with `qL_rem` and `kL_rem`.

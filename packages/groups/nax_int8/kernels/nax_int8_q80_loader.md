@@ -51,19 +51,19 @@ The weight loader and the fold hook must be paired: the loader skips the scale b
 
 ## Dispatch
 
-- Grid: 1D flattened tiles, `ceil(M / 64) * ceil(N / 64)` threadgroups (`swz = 2` in the tile config).
-- Threadgroup: `NSG * 32 = 128` threads (4 simdgroups).
-- Threadgroup memory: scale staging `SG_B * (BM + BN) * 4 = 2048` bytes plus double-buffered staging `2 * (BM + BN) * (32 + 16) = 12,288` bytes, total 14,336 bytes, under the 16,384-byte cap.
+- Grid: `planDispatch` sets `.{ ceil(m / 64) * ceil(n / 64), 1, 1 }` because the tile config has `swz = 2`.
+- Threadgroup: `planDispatch` sets `.{ nsg * 32, 1, 1 }`, 128 threads (4 simdgroups).
+- Threadgroup memory (`NaxMatmulDispatch<false, false>::smem_bytes`): scale staging `sg_b * (BM + BN) * 4 = 4 * 128 * 4 = 2,048` bytes plus double-buffered staging `2 * (BM + BN) * (tgp_bk + 16) = 2 * 128 * 48 = 12,288` bytes, total 14,336 bytes. Compile-time check: `QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u, ...)` on the TGP-staged path of `NaxMatmulDispatch<false, false>::run`.
 - Function constants or template arguments: none; the graph is a plain single core. `FG = 32`, `SG_B = 4`, `tgp_bk = 32`, `mode2_pipe = false`.
 - Chips: Apple GPU with Metal 4.0 NAX matrix units. The graph is `METAL_ONLY_BACKEND`.
 - Zig dispatch: `selectGraph(.gguf_q8_0, .none)` and `planDispatch` in `packages/groups/nax_int8/src/dispatch.zig`; the generated kernel symbol is `qs_fus__nax_int8_gemm_q8_0_bf16`.
 
 ## Exactness
 
-- Math mode: `mlx_safe` (the `nax_int8` graph tag; `MTLMathModeSafe` with FP contraction on).
+- Math mode: `mlx_safe` (`groupMathMode` in `src/backend/math_mode.zig` maps `.nax_int8` to `.mlx_safe`: `MTLMathModeSafe` with FP contraction on).
 - The fold step is `metal::fma(c_val, sxb[r] * swb[n], acc)` over f32 threadgroup scales. The activation scale is staged as float32; the weight scale is the block's f16 scale converted to float32.
 - Each 32-element block integer dot product is scaled once, then added to the running f32 accumulator. The final store converts f32 to BF16; a cooperative-tensor overflow writes a BF16 quiet NaN.
-- The GPU test allows 1 BF16 ULP on at most max(2, M*N/100) elements against an f64 reference (`src/gpu_tests/fusion_nax_int8.zig:591-598`); the two runs must match bit for bit (`:590`).
+- `gpu: nax_int8 native INT8 GGUF Q8_0 (FG=32) loader vs f64 reference` (`src/gpu_tests/fusion_nax_int8.zig`) checks each element with `ulp <= 1` against an f64 reference rounded to BF16, and requires `nonzero_ulp <= @max(@as(usize, 2), (M * N) / 100)`. It also requires two runs to match bit for bit (`expectEqual(got[idx], det[idx])`).
 
 ## Tests
 
@@ -74,7 +74,7 @@ The weight loader and the fold hook must be paired: the loader skips the scale b
 
 ## Limits
 
-- Dense GEMM only, no epilogue other than plain BF16 store: `selectGraph` refuses `residual_add` and `bias_add` for `gguf_q8_0`, and `selectMoeGraph` and `selectGemvGraph` refuse the format.
-- `K` must be a multiple of 32 (`k_quantum`); `planDispatch` refuses other shapes.
-- Only the 34-byte `Q8_0` block layout with a 2-byte little-endian f16 scale is read. Other GGUF types are not handled by this file.
-- Rows past `N` are staged as zero.
+- Dense GEMM only, no epilogue other than plain BF16 store: `selectGraph` returns `error.UnsupportedComposition` for `residual_add` and `bias_add` with `gguf_q8_0`, and `selectMoeGraph` and `selectGemvGraph` return it for `gguf_q8_0` in every case.
+- `K` must be a multiple of 32: the loader sets `k_quantum = 32u`, and `planDispatch` returns `error.InvalidShape` when `(k % sel.tile.k_quantum) != 0`. `NaxMatmulCore` has no runtime `K` check of its own.
+- Only the 34-byte `Q8_0` block layout (`QS_BLOCK_BYTES_GGUF_Q8_0`) with a 2-byte little-endian f16 scale is read; `stage_tgp` reads the payload at `blk_idx * QS_BLOCK_BYTES_GGUF_Q8_0 + 2ul + k_in_blk + k_ch * 16u`. Other GGUF types are not handled by this file.
+- `stage_tgp` stages zero for rows with `n_global >= N`.

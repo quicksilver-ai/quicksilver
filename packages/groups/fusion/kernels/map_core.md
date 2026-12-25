@@ -38,12 +38,12 @@ The C++ hooks for these slots are in `smoke_bf16_hooks.qkh.hpp`, `drf04_hooks.qk
 
 ## Dispatch
 
-- Grid: `ceil(total_elems / block_dim_x)` threadgroups, 1-D; threadgroup size is chosen by the caller. Smoke graphs use 64 threads, `graph_drf04_swiglu` and Wave 2A use 256.
-- `TypedSmemMapCore`: grid `ceil(total_elems / 32)`, threadgroup `(32, 1, 1)`; nine typed shared arrays of 32 entries each (`SMOKE_TYPED_SMEM_DECLS`), no other shared memory. Emits `QS_METAL_MIN_TIDX_ATTRS`.
+- Grid: 1-D, one thread per element; the threadgroup size is chosen by the caller. The smoke test in `src/gpu_tests/fusion.zig` launches `((n + 63) / 64, 1, 1)` x `(64, 1, 1)`; `launchDrf04` launches `((total + 255) / 256, 1, 1)` x `(256, 1, 1)`; the Wave 2A family 1 encoders launch `(ceilDivPos(count, 256), 1, 1)` x `(256, 1, 1)` (or `total` in place of `count`). `MapCore::run` returns at runtime on `if (idx >= p.qs__op_total_elems) return;`.
+- `TypedSmemMapCore`: the GPU test launches `((n + 31) / 32, 1, 1)` x `(32, 1, 1)`; nine typed shared arrays of 32 entries each (`SMOKE_TYPED_SMEM_DECLS`), no other shared memory. Emits `QS_METAL_MIN_TIDX_ATTRS`.
 - `MapCore` has no function constants. The generated entry point is `qs_fus__<graph id>`; `Binding` is generated per graph.
-- `runPartitioned` is called by the horizontal composite entry point for `graph_x3_horizontal_sibling`; it loops with stride `branch_tgs * block_dim_x`.
-- Dispatch callers: `packages/groups/qwen4/src/candidates_pr1b.zig` (`launchDrf04`), `packages/groups/fusion/src/wave2_ops.zig` (`Dispatcher.encode*` for the 9 family 1 graphs) and the GPU tests in `src/gpu_tests/fusion.zig` and `src/gpu_tests/fusion_x.zig`.
-- Backends: `MapCore` is registered with `ALL_BACKENDS` in the smoke graphs and `METAL_ONLY_BACKEND` in `graph_drf04_swiglu` and Wave 2A. `TypedSmemMapCore` compiles for all backends; its atomic store uses `atomic_store_explicit` on Metal and a plain store elsewhere. Chips: any; the smoke graphs use ALL_BACKENDS.
+- `runPartitioned` is called by the horizontal composite entry point for `graph_x3_horizontal_sibling`; it loops with stride `(qs_u64)branch_tgs * (qs_u64)bdx`.
+- Dispatch callers: `packages/groups/qwen4/src/candidates_pr1b.zig` (`launchDrf04`), `packages/groups/fusion/src/wave2_ops.zig` (the `encode*` functions of `pub fn Dispatcher(comptime fusion_gen: type) type` for the 9 family 1 graphs) and the GPU tests in `src/gpu_tests/fusion.zig` and `src/gpu_tests/fusion_x.zig`.
+- Backends: `MapCore` is registered with `ALL_BACKENDS` in the smoke graphs and `METAL_ONLY_BACKEND` in `graph_drf04_swiglu` and the Wave 2A graphs (`makeMapGraph` in `wave2_graphs.zig`). `graph_smoke_map_typed_smem_tidx` is registered with `ALL_BACKENDS`; its atomic store uses `atomic_store_explicit` on Metal and a plain store elsewhere.
 
 ## Exactness
 
@@ -51,16 +51,16 @@ The C++ hooks for these slots are in `smoke_bf16_hooks.qkh.hpp`, `drf04_hooks.qk
 
 ## Tests
 
-- `packages/groups/fusion/src/root.zig`: `fusion: recursive zero-default check ...`, `fusion: single-check refusal tests ...`, `fusion: emitRootHeaderBody, collectUniqueHeaders, and emitDeviceKernelBody are unit-ready`.
+- `packages/groups/fusion/src/root.zig`: `fusion: recursive zero-default check across all pub structs, nested types, and unions`, `fusion: single-check refusal tests for every rule, root role/arity, identifiers, and buffer dtypes`, `fusion: emitRootHeaderBody, collectUniqueHeaders, and emitDeviceKernelBody are unit-ready`.
 - `packages/groups/fusion_zero_overhead_check.zig`: zero-overhead proofs for `smoke_map_identity` (generated body equals a direct `::qs_cores::MapCore::run` call, with a `+ 1.0f` mutant).
 - `src/gpu_tests/fusion.zig`: `gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCore empty slot)`, `gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI-01)`, `gpu: #667 quickgroup-fusion qs_fus__smoke_map_typed_smem_tidx 0-ULP vs CPU ref`.
-- `src/gpu_tests/fusion_x.zig`: `fusion X1-X5: ...` (X3 tee store and horizontal sibling).
+- `src/gpu_tests/fusion_x.zig`: `fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrepassRmsNorm, TeeStore/Horizontal, BoundsCheckedGatherScatter, and FMA GroupedCombine` (X3 tee store and horizontal sibling).
 - `src/gpu_tests/fusion_wave2.zig`: `gpu: wave2 family1 elementwise/gating MapCore parity (9 KGDAG graphs, 10 legacy helpers)`.
 
 ## Limits
 
 - One element per thread per launch; no tiling or register blocking.
 - `total_elems` is `u32`, so a single launch covers at most 2^32 - 1 elements.
-- `TypedSmemMapCore` computes `idx = QS_BLOCK_IDX_X() * 32u + tid` (with `peer = (tid ^ 1u) & 31u` always hitting a written slot). With a threadgroup larger than 32, threadgroups overlap in `idx` and write the same outputs more than once.
-- `runPartitioned` returns immediately if `branch_tgs` or the block size is zero.
-- The type-pair and context checks are on the Zig node contracts; an undeclared `Coord` field fails to compile because the generated `Ctx` has only the declared fields.
+- `TypedSmemMapCore` computes `idx = QS_BLOCK_IDX_X() * 32u + tid` (with `peer = (tid ^ 1u) & 31u` always hitting a written slot, since only `if (tid < 32u)` threads fill the arrays). No code checks the threadgroup size; with a threadgroup larger than 32, threadgroups overlap in `idx` and write the same outputs more than once.
+- `runPartitioned` returns at runtime on `if (stride == 0ull) return;`, with `stride = branch_tgs * bdx`.
+- The type-pair and context checks are on the Zig node contracts. A hook that reads a context field its node did not declare fails to compile, because the generated `<Sym>__Ctx` (`codegen.zig`) holds only the declared fields.

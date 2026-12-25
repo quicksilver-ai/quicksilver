@@ -16,7 +16,8 @@ flowchart LR
   lb --> mma
   mma --> st["store_result / store_result_safe"]
   st --> c["C [M, N]"]
-```## Inputs and outputs
+```
+## Inputs and outputs
 | Buffer | Type | Shape | Layout |
 |---|---|---|---|
 | `gather_mm_rhs`: 0 `A`, 1 `B`, 2 `offsets` i32, 3 `C`, 4 `params`, 5 `num_groups` i32 | half, bfloat16_t, float | `A` `[M,K]`; `B` `[E,K,N]`/`[E,N,K]`; `offsets` `[E]`, row indices in `[0, M]`; `C` `[M,N]` | `lda`, `ldb`, `ldd`. |
@@ -25,11 +26,11 @@ flowchart LR
 None. `planGatherMmRhs` (non-NAX `16x64x16 wm1 wn2`, nn/nt) and `planGatherMmSteel`. Names: `GATHER_RHS_PLAIN_KERNELS`, `GATHER_STEEL_KERNELS` in `stock_matmul_ext.zig`.
 ## Dispatch
 - Names `steel_gather_mm_rhs_{nn,nt}_{dtype}_{dtype}_bm16_bn64_bk16_wm1_wn2`; `steel_gather_mm_{nn,nt,tn,tt}_{dtype}_{dtype}_bm{BM}_bn{BN}_bk{BK}_wm{WM}_wn{WN}` for tiles `64x64x16 wm2 wn2`, `64x64x16 wm1 wn2`, `64x32x32 wm2 wn2`, `32x64x16 wm1 wn2`, `32x32x16 wm2 wn2`.
-- Grid `rhs` `{ceil(N/BN), min(M, ceil(M/BM)+E-1), 1}`, threadgroup `{32, 2, 1}`; `gather_mm` `{ceil(N/BN), ceil(M/BM), batch_size_out}`, threadgroup `{32, WN, WM}`.
-- Function constants: `align_N` 201, `align_K` 202 (`rhs`); `has_batch` 10, `align_M` 200, `align_N` 201, `align_K` 202 (`gather_mm`). Metal 3.2, unit `kg_ops_mlx_steel_gemm_gather`; `encodeGatherMmRhs`, `encodeGatherMmSteel` in `stock_matmul_ext.zig`, mode `mlx_stock`.
+- Grid `rhs` (`planGatherMmRhs`) `{ceilDiv(n, 64), @min(m_total, ceilDiv(m_total, 16) + num_groups - 1), 1}`, threadgroup `{32, 2, 1}`; `gather_mm` (`planGatherMmSteel`) `{ceilDiv(n, bn), ceilDiv(m, bm), batch_size_out}`, threadgroup `{32, wn, wm}`, tile from `steelTileForDev`.
+- Function constants: `align_N` 201, `align_K` 202 (`rhs`); `has_batch` 10 (`batch_ndim > 1`), `align_M` 200, `align_N` 201, `align_K` 202 (`gather_mm`). Metal 3.2, unit `kg_ops_mlx_steel_gemm_gather`; `encodeGatherMmRhs`, `encodeGatherMmSteel` in `stock_matmul_ext.zig`.
 ## Exactness
-Math mode `mlx_stock`; float32 accumulation. Must match stock MLX 0.33.0 bit for bit (parity rows `gather_mm.*`, `scripts/abi/cases/matmul.tsv`).
+Math mode `mlx_stock` (`qs_mlx_steel_gemm_gather.metal.unit`); float32 accumulation. Must match stock MLX 0.33.0 bit for bit (parity rows `gather_mm.*`, `scripts/abi/cases/matmul.tsv`).
 ## Tests
 - `stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gather_mm routing` in `src/tests.zig`; `gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock does`, `gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, not bf16`, `gpu: #1468 gather_mm takes 1-D operands and drops the dimension it adds`, `gpu: strided gather_qmm and gather_mm pass lhs/rhs indices without copy dispatches` in `src/gpu_tests/mlx_compat.zig`.
 ## Limits
-Non-NAX only; NAX `gather_mm_rhs` uses `qs_mlx_steel_gemm_gather_nax.metal` (`gather_mm` stays here). `gather_mm_rhs` is nn/nt only. `offsets` holds E int32 entries, row indices in `[0, M]`.
+`planGatherMmRhs` picks this unit when `use_nax = supports_nax and (enable_tf32 or dtype != .float32)` is false; otherwise `qs_mlx_steel_gemm_gather_nax.metal` (`gather_mm` always stays here). `gather_mm_rhs` is nn/nt only. Runtime contract checks: `gatherRhsDims` returns `error.InvalidShape` when `d.m == 0 or d.n == 0 or d.k == 0 or d.e == 0` and `error.InvalidDType` unless `a`, `b`, `out` match the dtype; `offsets` is `E` int32 entries written by `gather_mm_offsets` from uint32 indices (`offsets_contract`).

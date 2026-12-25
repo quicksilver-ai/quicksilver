@@ -27,7 +27,7 @@ flowchart LR
   st --> y["y_out bf16 [M, N]"]
 ```
 
-Which cores take it: `NaxBf16MatmulCore`, `NaxBf16NarrowDecodeCore`, `NaxBf16MoeCore`. In MoE graphs the weights and scales are stacked by expert: `w_fp8 [E, N, K]` and `w_scales [E, ceil(N/128), ceil(K/128)]`; the loader derives the expert index from `n0 / expert_n` where `expert_n` is `params.n_dim`.
+Which cores take it: `NaxBf16MatmulCore`, `NaxBf16NarrowDecodeCore`, `NaxBf16MoeCore`. In MoE graphs the weights and scales are stacked by expert: `w_fp8 [E, N, K]` and `w_scales [E, ceil(N/128), ceil(K/128)]`; `init` derives the expert index as `(expert_n > 0 && N > expert_n) ? (n0 / expert_n) : 0`, where `expert_n` is `p.qs__op_n_dim`.
 
 ## Inputs and outputs
 
@@ -48,7 +48,7 @@ Output is a BF16 tile. The loader sets `uses_tgp_staging = true`, `k_quantum = 3
 
 - No own launch: the loader runs inside the core of the graph that selects it; grid, threadgroup and memory are the core's.
 - Graph tile: `BM = 64, BN = 64, BK = 32, NSG = 4, WM = 2, WN = 2` dense, `BM = 16` narrow, `BM = 32` MoE.
-- Threadgroup memory: `2 * BN * tgp_stride(FG) * 2` bytes with `tgp_stride(32) = 40`.
+- Threadgroup memory: the core's `smem_bytes<Binding>()` with `tgp_stride(32) = 40`; the dense and narrow PSOs report 10,240 bytes in `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs`.
 - Chips: Apple GPU with Metal 4.0 NAX matrix units; `METAL_ONLY_BACKEND`.
 - Zig dispatch: `WeightFormat.fp8_block128` in `selectGraph`; `encode` and `encodeMoe` in `packages/groups/nax_bf16/src/dispatch.zig`; generated symbols `qs_fus__nax_bf16_gemm_fp8_b128_bf16`, `qs_fus__nax_bf16_narrow_fp8_b128_bf16`, `qs_fus__nax_bf16_moe_fp8_b128_bf16`.
 
@@ -56,7 +56,7 @@ Output is a BF16 tile. The loader sets `uses_tgp_staging = true`, `k_quantum = 3
 
 - Math mode: `nax_bf16` tag with `fast_lossless`, so `fast`.
 - Each element is `qs_f32_to_nbf16(qs_fmt_fp8_e4m3_to_f32(byte) * block_scale)`: one f32 multiply then one BF16 rounding. The FP8 E4M3 decoder lives in `qs_kernel.h` and is shared with the per-row FP8 loader.
-- The GPU test `nax_bf16: FP8-Block128 (2D 128x128 scales) GPU parity across M>64 non-aligned and multi-block scales` checks the result within 1.5 BF16 ULP of `f64(x * bf16(f32_dequant(w)))`. The zero-overhead proof `metal4-air-nax-bf16-fp8-b128` compares generated and hand-written AIR and a mutant must differ.
+- The GPU test `nax_bf16: FP8-Block128 (2D 128x128 scales) GPU parity across M>64 non-aligned and multi-block scales` checks each output within `0.015 * |acc| + 0.08` of an f64 reference and requires two runs to be bit-identical. The zero-overhead proof `metal4-air-nax-bf16-fp8-b128` compares generated and hand-written AIR and a mutant must differ.
 
 ## Tests
 
@@ -68,8 +68,9 @@ Output is a BF16 tile. The loader sets `uses_tgp_staging = true`, `k_quantum = 3
 
 ## Limits
 
-- Compile-time assertions require `BK == 32`, `NT == 2 * BN`, and `SMB_STRIDE % 8 == 0`; the core returns early if `K % 32 != 0`.
-- `w_fp8` must be at least row-contiguous; the loader takes an `uint4` vector load only when the base is 16-byte aligned, else byte loads.
-- One scale covers each 128 x 128 block; the loader reads `w_scales[step >> 2]` for step in K blocks of 32, so block scales change every four steps.
+- Compile-time assertions (`QS_STATIC_ASSERT`): `BK == 32u` and `NT == BN * 2u` in `init`, `(SMB_STRIDE & 7u) == 0u` in `store_tgp`.
+- Runtime: the core's TGP-staged path returns if `(K % (int)WeightLoader::k_quantum) != 0` (32). On the host, `naxBf16Dims` returns `error.InvalidShape` when `(k % 32) != 0` and checks `w_scales` with `validateBlockScales2D(w1f, ceil(n / 128), ceil(k / 128))` (float32, 2-D or flat 1-D).
+- The loader uses one `uint4` load per fetch when `(reinterpret_cast<qs_u64>(b.qs__op_w_fp8) & 15ull) == 0ull` (base pointer only), else 16 byte loads.
+- One scale covers each 128 x 128 block; `fetch` reads `w_scales[s.scale_row_off + (step >> 2)]` for K steps of 32, so the scale changes every four steps.
 - `selectGraph` accepts `fp8_block128` with no epilogue for dense and narrow graphs and, for MoE, only the plain BF16 store; it refuses `residual_add`, `bias_add`, `silu` and the scatter-add store with this loader.
 - Metal 4.0 only.

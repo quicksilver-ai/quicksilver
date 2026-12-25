@@ -7,7 +7,7 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["mlx_scatter_add_axis"] --> enc["encodeScatterAxis (src/mlx_compat/stock_indexing.zig:1579)"]
+  call["mlx_scatter_add_axis"] --> enc["encodeScatterAxis (src/mlx_compat/stock_indexing.zig)"]
   enc --> unit["unit kg_ops_mlx_indexing_scatter_axis_sum"]
   unit --> vend["indexing/scatter_axis.h (vendored)"]
 ```
@@ -21,17 +21,17 @@ flowchart LR
 | constants (3-10) | int, int64_t | shape minus axis, strides | axis, axis sizes, axis strides |
 ## Parts that can be swapped
 
-None. Kernel names `scatter_axis<type><idx>_sum_int<cc|cnc|ncc|ncnc>`; complex64 `scatter_axiscomplex64<idx>_sum_...` (`stock_indexing.zig:423-429,474-481`).
+None. Kernel names `scatter_axis<type><idx>_sum_int<cc|cnc|ncc|ncnc>`; complex64 `scatter_axiscomplex64<idx>_sum_...` (`decideScatterAxis`, `decideScatterAxisComplex64`).
 ## Dispatch
 
-- Grid `{size_post, idx_axis_size, size_pre}`; threadgroup `get_block_dims_common(gx, idx_ax_size, gz, 10)` (`stock_indexing.zig:483-490`).
-- Precompiled when `large` is false and the index dtype is integer; otherwise MLX's JIT template (`:510`). Unit `kg_ops_mlx_indexing_scatter_axis_sum`: Metal 3.2, `mlx_stock`, flattened source.
+- `decideScatterAxis` and `decideScatterAxisComplex64` (`stock_indexing.zig`): grid `{gx, idx_ax_size, gz}` with `gx = size_post`, `idx_ax_size = idx.shape[axis]`, `gz = size_pre`, each `std.math.cast(u32, ...)` or `InvalidShape`; threadgroup `get_block_dims_common(gx, idx_ax_size, gz, 10)`.
+- Precompiled when `!large and isIntegralIndexDType(idx.dtype)`; otherwise MLX's JIT template. Unit `kg_ops_mlx_indexing_scatter_axis_sum`: Metal 3.2, `mlx_stock`, flattened source.
 ## Exactness
 
 - Math mode `mlx_stock` only; body MLX 0.33.0 verbatim. Floating-point sums use atomic add, so order is not fixed; integer and dyadic values are tested exact.
 ## Tests
 
-- `gpu: #1369 stock scatter_add_axis (f32, bf16, i32) + scatter* + masked_scatter + JIT tail counter` (`src/gpu_tests/mlx_compat.zig:2040`); `gpu: #547 remaining f64 mlx_empty and complex64 ops (...)` (`:16492`); `src/tests.zig:15422`.
+- `gpu: #1369 stock scatter_add_axis (f32, bf16, i32) + scatter* + masked_scatter + JIT tail counter` (`src/gpu_tests/mlx_compat.zig`); `gpu: #1484 complex64 unary math, predicates, where, reductions, scans, sort, random, io, indexing, matmul (GPU + CPU)` (`src/gpu_tests/mlx_compat.zig`, complex64 `scatter_add_axis`); `stock_indexing (#1369): decideGather, decideGatherAxis, decideScatterAxis, decideScatter, decideMaskedScatter` (`src/tests.zig`).
 ## Limits
 
-- 8-byte data types and ops other than `none` and `sum` are refused (`stock_indexing.zig:465-466`); complex64 accepts only `sum` (`:415`); rank, shape and stride mismatches are refused (`:467-468`).
+- Run-time checks in `decideScatterAxis`: `src.dtype.byteSize() == 8` or `op != .none and op != .sum` returns `UnsupportedOperation`; `src.ndim == 0 or axis >= src.ndim or idx.ndim != src.ndim or upd.ndim != src.ndim` returns `InvalidShape`. `decideScatterAxisComplex64` returns `UnsupportedOperation` unless `src.dtype == .uint64` (the complex64 carrier) and `op == .sum`.

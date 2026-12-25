@@ -20,17 +20,18 @@ flowchart LR
 | `offsets` | int32 | `[e]` | Bounds from `gather_mm_offsets` |
 
 ## Parts that can be swapped
-Not built from the KGDAG, so no slots. Four entries: mxfp8/mxfp4 x `bm 32`/`bm 64` (`bm = 64` when `b / e >= 64`).
+Not built from the KGDAG, so no slots. Four entries: mxfp8/mxfp4 x `bm 32`/`bm 64`. `stock_gather_qmm.plan` sets `bm = if (c.b / c.e < 64) 32 else 64`.
 
 ## Dispatch
-- Grid `(ceil(n / 64), min(b, ceil(b / bm) + e - 1), 1)`, threadgroup `(32, 2, 2)` (`stock_gather_qmm.plan`); function constants 201 `align_n = (n % 64 == 0)`, 202 `align_k = (k % 64 == 0)`.
-- Chips: Metal 4.0 NAX. Zig: `stock_gather_qmm.plan`/`encode` compile from `kg_ops_mlx_all_fp_quantized_nax`, not this unit id `kg_gather_fp_quantized_nax`.
+- `stock_gather_qmm.plan`: grid `(ceilDiv(c.n, 64), @min(c.b, ceilDiv(c.b, bm) + c.e - 1), 1)`, threadgroup `(32, 2, 2)`; function constants 201 `align_n = c.n % 64 == 0`, 202 `align_k = c.k % 64 == 0`.
+- Chips: Metal 4.0 NAX. Zig: `stock_gather_qmm.plan`/`encode` compile from `kg_ops_mlx_all_fp_quantized_nax` (`Plan.unit`), not this unit id `kg_gather_fp_quantized_nax`.
 
 ## Exactness
-- Math mode `mlx_safe` (sidecar). Stock MLX body unchanged.
+- Math mode `mlx_safe` (`qs_mlx_fp_gather_nax.metal.unit`). Stock MLX body unchanged.
 
 ## Tests
-- No test runs this unit. The listed tests run the ops-group copy.
+- No test runs this unit. Tests of `gather_qmm` run the ops-group copy.
 
 ## Limits
-- BF16, MXFP8/MXFP4, transpose=true only; sorted `rhs` path only (`m == 1`, `b >= 16`, `right_sorted`, `b / e >= 4`). NAX only.
+- Instantiated for BF16, MXFP8/MXFP4, transpose=true only.
+- `stock_gather_qmm.plan` takes the `rhs` path when `c.m == 1 and c.b >= 16 and c.right_sorted and c.b / c.e >= 4`, and the NAX form when `may_nax = c.supports_nax and (c.enable_tf32 or c.dtype != .float32)`. Run-time routing, not a refusal.

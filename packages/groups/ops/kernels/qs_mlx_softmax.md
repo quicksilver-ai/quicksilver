@@ -7,7 +7,7 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["mlx_softmax_axes / ops.softmaxAxisPrecise"] --> disp["dispatchSoftmaxAxisMetal (src/ops.zig:7802)"]
+  call["mlx_softmax_axes / ops.softmaxAxisPrecise"] --> disp["dispatchSoftmaxAxisMetal (src/ops.zig)"]
   disp --> unit["unit kg_ops_softmax_mlx"]
   unit --> vend["kernels/softmax.metal (vendored)"]
 ```
@@ -20,17 +20,18 @@ flowchart LR
 | `axis_size` (2) | int | scalar | constant |
 ## Parts that can be swapped
 
-None. Kernel names `block_softmax_<type>`, `looped_softmax_<type>`, and `_precise_` forms for float16 and bfloat16 (`src/ops.zig:7763-7776`).
+None. Kernel names `block_softmax_<type>`, `looped_softmax_<type>`, and `_precise_` forms for float16 and bfloat16 (`stockSoftmaxKernelName`, `src/ops.zig`).
 ## Dispatch
 
-- `axis_size <= 4096` uses `block_softmax_*` when `axis_size <= 4 * tg_x`, else `looped_softmax_*`. Grid `{outer, 1, 1}`, threadgroup `{tg_x, 1, 1}` (`ops.zig:7826-7871`). Looped needs `tg_x == 1024`, else `ThreadgroupSizeExceeded` (`:7864-7866`).
-- Unit `kg_ops_softmax_mlx`: Metal 3.2, flattened source, prewarmed. The unit is built in both modes; dispatch uses mlx_stock (`ops.zig:298`).
+- `dispatchSoftmaxAxisMetal`, route `.mlx_row` (runtime): looped when `reduce_len > SOFTMAX_LOOPED_LIMIT` (4096); a block plan switches to looped when `reduce_len > tg_x * 4`. `tg_x` comes from `mlxThreadgroupThreads(pso, reduce_len, 4, limit, 32, MLX_LOCAL_REDUCE_MAX_THREADS)`. Threadgroups `{outer, 1, 1}`, threadgroup `{tg_x, 1, 1}`. A looped plan returns `ThreadgroupSizeExceeded` if `tg_x < MLX_LOCAL_REDUCE_MAX_THREADS` (`32 * 32`).
+- Unit `kg_ops_softmax_mlx` (`qs_mlx_softmax.metal.unit`): `modes = mlx_safe, mlx_stock`, Metal 3.2, flattened source, `prewarm = mlx_stock`. `groupOpsSoftmaxMlxBundle` always compiles with `.math_mode = .mlx_stock`.
 ## Exactness
 
 - Body MLX 0.33.0 verbatim. Exponent is `fast::exp(x - max)`; float32 accumulates in float32, non-precise float16 and bfloat16 in `T`.
 ## Tests
 
-- `gpu: #667 ops_norm_reduce softmaxAxis mlx looped fallback at 512-thread limit` (`src/gpu_tests/norm_reduce.zig:3085`); `gpu: #667 ops_norm_reduce softmaxAxis fast_lossless small/tree (bf16/f32)` (`:659`); `src/gpu_tests/mlx_compat.zig:14536,14695`.
+- `gpu: #667 ops_norm_reduce softmaxAxis mlx looped fallback at 512-thread limit` (`src/gpu_tests/norm_reduce.zig`).
+- `gpu: #547 complex64 floor_divide, logsumexp, softmax, 27 astype pairs, and dtype refusals` and `gpu: #1295 float64 CPU reductions, scans, sort, logsumexp, and non-last-axis softmax` (`src/gpu_tests/mlx_compat.zig`).
 ## Limits
 
-- Reaches this kernel only for the last axis, inner size 1 and equal source and destination dtypes; other shapes use `qs_softmax_axis_*` or a composition (`ops.zig:7789-7796`). `float64` is CPU-stream only.
+- `softmaxAxisRoute` (runtime) picks `.mlx_row` only when `order == .mlx and inner_u == 1 and src.dtype == dst.dtype` and the dtype is bfloat16, float16 or float32; other cases take `qs_softmax_axis_*`. `float64` goes to `runSoftmaxHostF64` (`src/mlx_compat/mlx.zig`), which refuses a GPU stream.

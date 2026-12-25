@@ -7,7 +7,7 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["mlx_fast_layer_norm"] --> run["Runner.run (src/mlx_compat/mlx.zig:33994)"]
+  call["mlx_fast_layer_norm"] --> run["Runner.run in mlx_fast_layer_norm (src/mlx_compat/mlx.zig)"]
   run --> unit["unit kg_ops_layer_norm_mlx"]
   unit --> vend["kernels/layer_norm.metal (vendored)"]
 ```
@@ -21,17 +21,19 @@ flowchart LR
 | constants (4-7) | float, uint | scalar | `eps`, `axis_size`, `w_stride`, `b_stride` |
 ## Parts that can be swapped
 
-None. Kernel names `layer_norm<type>` and `layer_norm_looped<type>` (`mlx.zig:29248-29256`); the VJP kernels have no dispatch site found.
+None. Kernel names `layer_norm<type>` and `layer_norm_looped<type>` (`stockLayerNormKernelName`, `src/mlx_compat/mlx.zig`; looped when `axis_size > 6656`); the VJP kernels have no dispatch site in `src/`.
 ## Dispatch
 
-- Single-row (`axis_size <= 6656`): threadgroup `32 * ceil(ceil(axis_size / 8) / 32)`, refused above `max_tg_threads`; looped otherwise: `max_tg_threads`. Grid `{chunk, 1, 1}` at most `2^32 - 1` rows per launch (`mlx.zig:29259-29273,34029-34036`).
-- Unit `kg_ops_layer_norm_mlx`: Metal 3.2, flattened source. The unit is built in both modes; dispatch uses mlx_stock (`mlx.zig:34014`).
+- `chooseStockLayerNorm` (`mlx.zig`, runtime): for `axis_size <= looped_limit` (6656) the threadgroup is `simd_size * ceilDiv(ceilDiv(axis_size, n_reads), simd_size)` with `n_reads = 8`, `simd_size = 32`, and returns `InvalidShape` if `tg > max_tg_threads`; otherwise `tg_size = max_tg_threads`. `Runner.run` launches `{chunk, 1, 1}` threadgroups with `chunk = @min(rows - row, maxInt(u32))` per loop step.
+- Unit `kg_ops_layer_norm_mlx` (`qs_mlx_layer_norm.metal.unit`): `modes = mlx_safe, mlx_stock`, Metal 3.2, flattened source. `Runner.run` compiles the pipeline with `.mlx_stock`.
 ## Exactness
 
-- Body MLX 0.33.0 verbatim. Normalizer `metal::precise::rsqrt(normalizer / axis_size + eps)`; two-stage `simd_sum`; output cast to `T` before the weight and bias multiply (`layer_norm.metal:109-120`).
+- Body MLX 0.33.0 verbatim. Normalizer `metal::precise::rsqrt(normalizer / axis_size + eps)`; two-stage `simd_sum`; output cast to `T` before the weight and bias multiply (`layer_norm.metal`).
 ## Tests
 
-- `gpu: #1356 f16 mlx_fast_rms_norm and mlx_fast_layer_norm zero-cast single-dispatch` (`src/gpu_tests/norm_reduce.zig:3969`); `chooseStockRmsNorm and chooseStockLayerNorm match Stock MLX 0.33.0 cutoffs and threadgroup sizing (#1356/#1369)` (`src/tests.zig:15324`); `gpu: #1484 signed shiftBytes reversed views...` (`src/gpu_tests/mlx_compat.zig:10969`); `gpu: #397 mlx_fast_* optional array shape and bounds validation` (`:4233`).
+- `gpu: #1356 f16 mlx_fast_rms_norm and mlx_fast_layer_norm zero-cast single-dispatch (stock MLX rms_norm.metal + layer_norm.metal)` (`src/gpu_tests/norm_reduce.zig`); `chooseStockRmsNorm and chooseStockLayerNorm match Stock MLX 0.33.0 cutoffs and threadgroup sizing (#1356/#1369)` (`src/tests.zig`).
+- `gpu: #1484 signed shiftBytes reversed views, lazy/loaded/f64 slices, and compiled non-contiguous layouts` and `gpu: #397 mlx_fast_* optional array shape and bounds validation` (`src/gpu_tests/mlx_compat.zig`).
 ## Limits
 
-- `x` rank at least 1; `weight` and `bias` 1-D of size `x.shape[-1]` (`mlx.zig:33943-33959`). Empty `axis_size`, `max_tg_threads < 32` or a single-row threadgroup too large refused (`:29263-29269`). `float64` runs on the CPU stream only.
+- Runtime checks in `mlx_fast_layer_norm` (`mlx.zig`): `x` with `ndim == 0` refused; `weight` and `bias` each need `ndim == 1` and `shape[0] == x.shape[-1]`; the promoted dtype must be floating; `axis_size` must fit `u32`. Empty `x` returns `mlx_astype` to the promoted dtype. `chooseStockLayerNorm` returns `InvalidShape` on `axis_size == 0 or max_tg_threads < simd_size` and on a single-row threadgroup above `max_tg_threads`.
+- A `float64` `x`, or a `float64` `weight` (or `bias` with a weight), goes to `runLayerNormHostF64`, which refuses a GPU stream and computes on the host. A `float64` `bias` without a weight is refused on a GPU stream (`!isCpuStream(s)`) and cast to `x`'s dtype on the CPU stream.

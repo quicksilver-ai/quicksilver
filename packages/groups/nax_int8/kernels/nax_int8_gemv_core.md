@@ -51,9 +51,9 @@ Other graphs swap the `act` loader to `Bf16GemvM4ActLoader` (`gemv_i8_b256f_m4_b
 
 ## Dispatch
 
-- Grid: `(ceil(N / BN), ceil(M / gemv_bm), 1)`. `BN = NSG * (32 / (FG / 16))`: 8 for `FG = 256`, 64 for `FG = 32`.
-- Threadgroup: `NSG * 32 = 128` threads; `NSG` must be 4.
-- Threadgroup memory: ping-pong `x_smem`, `2 * gemv_bm * FG * 2` bytes rounded up to 16: 1,024 bytes for `gemv_bm = 1`, `FG = 256`; 4,096 bytes for `gemv_bm = 4`. The core asserts at most 16,384 bytes.
+- Grid: `planGemvDispatch` (dispatch.zig) sets `.{ tn, tm, 1 }` with `tn = ceil(n / bn)` and `tm = ceil(m / bm)`, where `bm` is the batch tile (1 or 4). In the kernel, `BN = NSG * ROWS_SG` with `ROWS_SG = 32 / (FG / 16)`: 8 for `FG = 256`, 64 for `FG = 32`; `QS_STATIC_ASSERT(T::BN == BN, ...)` holds the graph's `bn` to that value.
+- Threadgroup: `planGemvDispatch` sets `.{ nsg * 32, 1, 1 }`; `QS_STATIC_ASSERT(NSG == 4u, ...)` in `NaxInt8GemvCore::run`, so 128 threads.
+- Threadgroup memory: `smem_bytes` returns `(2 * gemv_bm * FG * 2 + 15) & ~15`: 1,024 bytes for `gemv_bm = 1`, `FG = 256`; 4,096 bytes for `gemv_bm = 4`. `QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u, ...)` in `NaxInt8GemvCore::run`.
 - Function constants or template arguments: none; slot traits are compile-time template parameters of the generated kernel.
 - Chips: Apple GPU with Metal 4.0 NAX. `compileAndValidatePipeline` checks the PSO's threads, SIMD width and static threadgroup memory before any launch.
 - Zig dispatch: `selectGemvGraph`, `planGemvDispatch` and `encodeGemv` in `packages/groups/nax_int8/src/dispatch.zig`.
@@ -76,8 +76,8 @@ Other graphs swap the `act` loader to `Bf16GemvM4ActLoader` (`gemv_i8_b256f_m4_b
 
 ## Limits
 
-- Returns early with no write when `M`, `N` or `K` is zero, when `K % FG != 0`, or when `m0 >= M`.
-- `N` not a multiple of `BN` is handled by clamping the weight row index to `N - 1` and skipping stores for rows at or past `N`.
-- Requires `BM` in 1..8, `FG` in `{32, 64, 128, 256}`, `NSG == 4`, and `k_quantum == FG`.
+- Runtime returns in `NaxInt8GemvCore::run`, with no write: `if (M <= 0 || N <= 0 || K <= 0) return;`, `if ((K % (int)FG) != 0) return;` and `if (m0 >= M) return;`. `planGemvDispatch` returns `error.InvalidShape` first for `m == 0 or n == 0 or k == 0` and for `(k % sel.tile.k_quantum) != 0`.
+- `N` not a multiple of `BN`: the core reads weights at `n_safe = live_n ? n_row : (N - 1)` and stores only when `lk == 0 && live_n` (`live_n = n_row < N`). Rows of `M` past the end are read at `m_safe = (m_row < M) ? m_row : (M - 1)` and not stored.
+- Compile-time `QS_STATIC_ASSERT`s in `NaxInt8GemvCore::run`: `BM >= 1u && BM <= 8u` (`BM = ActLoader::gemv_bm`), `FG == 32u || FG == 64u || FG == 128u || FG == 256u`, `NSG == 4u`, `WeightLoader::k_quantum == FG`, `T::BN == BN`, and the 16,384-byte memory limit.
 - Activations must arrive already rotated; this core does not rotate.
 - No FP16 path; activations are BF16 only.

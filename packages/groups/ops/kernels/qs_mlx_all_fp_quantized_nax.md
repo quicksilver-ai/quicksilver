@@ -7,9 +7,9 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["mlx_qqmm / mlx_gather_qqmm (src/mlx_compat/stock_qqmm.zig:460)"] --> unit["unit kg_ops_mlx_all_fp_quantized_nax"]
-  route["stock_route qmm routes (src/mlx_compat/stock_route.zig:2108)"] --> unit
-  gather["stock_gather_qmm (src/mlx_compat/stock_gather_qmm.zig:72)"] --> unit
+  call["mlx_qqmm / mlx_gather_qqmm (stock_qqmm.QqmmPlan.unit)"] --> unit["unit kg_ops_mlx_all_fp_quantized_nax"]
+  route["stock_route qmm routes (stock_route.mapQmmChoice)"] --> unit
+  gather["stock_gather_qmm (stock_gather_qmm.Plan.unit)"] --> unit
   unit --> vendor["packages/mlx_stock_metal/.../fp_quantized_nax.metal (vendored)"]
 ```
 
@@ -27,11 +27,11 @@ flowchart LR
 None. One kernel per (mode, dtype, group size, bits, variant, aligned/batched/staged flags); the vendored macros list them, matched in `src/mlx_compat/stock_qqmm.zig` and `src/mlx_compat/stock_route.zig`.
 
 ## Dispatch and exactness
-- Zig dispatch: `QqmmPlan.unit` (`src/mlx_compat/stock_qqmm.zig:459`) returns this unit when `use_nax == true`; `mapQmmChoice` (`src/mlx_compat/stock_route.zig:2098`) selects NAX routes; `stock_gather_qmm.zig:71-72`. Grid and threadgroup per variant in `stock_qqmm.zig` and `stock_route.zig`.
+- Zig dispatch: `QqmmPlan.unit` and `GatherQqmmPlan.unit` (`src/mlx_compat/stock_qqmm.zig`) and `Plan.unit` (`src/mlx_compat/stock_gather_qmm.zig`) return this unit when `use_nax` is true; `mapQmmChoice` (`src/mlx_compat/stock_route.zig`) maps MLX's NAX choices to it. `chooseQmm` sets `use_nax = call.supports_nax and (call.enable_tf32 or call.dtype != .float32)`; the gather planners also need `k % 64 == 0`. Grid and threadgroup per variant in `stock_qqmm.zig` and `stock_route.zig`.
 - Unit `kg_ops_mlx_all_fp_quantized_nax`: `mlx_stock`, Metal 4.0, `prewarm = mlx_stock` (`qs_mlx_all_fp_quantized_nax.metal.unit`). `fp_quantized_nax.metal` is MLX v0.33.0 verbatim; GPU tests require bit-exact output against MLX 0.33.0.
 
 ## Tests
-- `gpu: #1468 mlx_qqmm and mlx_gather_qqmm on MLX 0.33.0 FP quantized kernels` (`src/gpu_tests/matmul.zig:1998`); `gpu: #1468 nvfp4 quantized_matmul odd scales byte offset declines qmv_mma/qmv_nax` (`src/gpu_tests/mlx_compat.zig:13343`); `gpu: #1501 MLX_ENABLE_INT8_QMM dispatches stock qmm_int_nax (split_k=1 and split_k>1) off by default` (`src/gpu_tests/mlx_compat.zig:17923`).
+- `gpu: #1468 mlx_qqmm and mlx_gather_qqmm on MLX 0.33.0 FP quantized kernels` (`src/gpu_tests/matmul.zig`); `gpu: #1468 nvfp4 quantized_matmul odd scales byte offset declines qmv_mma/qmv_nax` (`src/gpu_tests/mlx_compat.zig`).
 
 ## Limits
-- Needs Apple GPU NAX matrix units (Metal 4.0); the non-NAX unit is `qs_mlx_all_fp_quantized.metal`. `mxfp4`/`mxfp8`: group size 32, bits 4/8; `nvfp4`: group size 16, bits 4, optional `global_scale`.
+- Needs Apple GPU NAX matrix units (Metal 4.0); the non-NAX unit is `qs_mlx_all_fp_quantized.metal`. `chooseQmm` (`stock_route.zig`) returns `.unsupported` at run time unless `mxfp8` has `group_size == 32` and `bits == 8`, `mxfp4` has `group_size == 32` and `bits == 4`, and `nvfp4` has `group_size == 16` and `bits == 4`; a global scale with any mode other than `nvfp4` is also `.unsupported`.

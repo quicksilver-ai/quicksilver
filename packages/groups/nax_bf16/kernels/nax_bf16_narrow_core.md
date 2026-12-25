@@ -49,18 +49,18 @@ All seven narrow graphs are listed in `packages/groups/nax_bf16/src/graphs.zig` 
 
 ## Dispatch
 
-- Grid: `(ceil(N / BN), ceil(M / BM), 1)` with `BN = 64, BM = 16, BK = 32, NSG = 4, WM = 1, WN = 2, SPLIT_K = 2`; the K split is inside the threadgroup, so `grid_z = 1`.
-- Threadgroup: `NSG * 32 = 128` threads (4 simdgroups: two K-slices of two N-slices).
-- Threadgroup memory: `SPLIT_K == 1` direct path uses 16 bytes; `SPLIT_K == 2` reuses the same buffer for reduction, `(SPLIT_K - 1) * BM * BN * 4 = 4,096` bytes; TGP-staged path takes the larger of the double-buffered weight tile and the reduction buffer, rounded to 16 bytes, refused above 16,384 bytes.
+- Grid: `planDispatch` returns `.{ ceilDivPos(n, sel.tile.bn), ceilDivPos(m, sel.tile.bm), 1 }`; `narrowLaunchGeometry` (root.zig) returns `(ceilDiv(n, tile.bn), ceilDiv(m, tile.bm), 1)`. All narrow graphs use `BN = 64, BM = 16, BK = 32, NSG = 4, WM = 1, WN = 2, SPLIT_K = 2`; a `comptime` block in dispatch.zig fails the build if a `narrow_bm16` entry drifts from `bm == 16`, `split_k == 2`.
+- Threadgroup: `planDispatch` returns `tg = .{ SIMD_WIDTH, sel.tile.nsg, 1 }`, that is `(32, 4, 1)`, 128 threads (two K-slices of two N-slices, `sg_k = sg / WN`, `sg_n = sg % WN`).
+- Threadgroup memory (`NaxBf16NarrowDecodeCore::smem_bytes<Binding>()`): direct path `16u` for `SPLIT_K == 1`, else `((SPLIT_K - 1) * BM * BN * 4 + 15) & ~15` = 4,096 bytes; TGP-staged path the larger of `2 * BN * tgp_stride(FG) * 2` and the reduction buffer, rounded up to 16. `QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u, ...)` (compile time) covers every path.
 - Template arguments: `Tile` fields (`BM`, `BN`, `FG`, `NSG`, `WM`, `WN`, `SPLIT_K`, `TRANSPOSE_B`, `ALIGN_M/N/K`); no function constants.
-- Chips: Apple GPU with Metal 4.0 NAX matrix units; `METAL_ONLY_BACKEND`; dispatch refuses devices without NAX.
+- Chips: Apple GPU with Metal 4.0 NAX matrix units; `METAL_ONLY_BACKEND`; `encode` and `compileAndValidatePipeline` return `error.UnsupportedOperation` when `dev.vt.kind != .metal or !dev.info.supportsNax()`.
 - Zig dispatch: `planDispatch`, `encode`, `compileAndValidatePipeline` in `packages/groups/nax_bf16/src/dispatch.zig`; `narrowLaunchGeometry` in `packages/groups/nax_bf16/src/root.zig`. Generated entries are `qs_fus__nax_bf16_narrow_*`.
 
 ## Exactness
 
 - Math mode: `nax_bf16` tag with `fast_lossless`, so `fast`.
-- Accumulation is fp32 in the NAX cooperative tensor; with `SPLIT_K == 2` the second K-slice writes its partial to threadgroup memory and the first slice adds it in fixed order (`cT[i] += red[...]`), so the result is deterministic for a given tile.
-- The GPU test requires 1.5-BF16-ULP agreement with an f64 reference; the zero-overhead proof `metal4-air-nax-bf16-narrow-q4-g64` compares generated and hand-written AIR for equality.
+- Accumulation is fp32 in the NAX cooperative tensor; with `SPLIT_K == 2` the second K-slice writes its partial to threadgroup memory and the first slice adds it in fixed order (`acc += red[...]` for `r = 1 .. SPLIT_K - 1`, then `cT[i] = acc`), so the result is deterministic for a given tile.
+- The GPU test checks each output within `0.015 * |ref| + 0.08` of an f64 reference and requires two back-to-back runs to be bit-identical; the zero-overhead proof `metal4-air-nax-bf16-narrow-q4-g64` compares generated and hand-written AIR for equality.
 
 ## Tests
 
@@ -72,7 +72,7 @@ All seven narrow graphs are listed in `packages/groups/nax_bf16/src/graphs.zig` 
 
 ## Limits
 
-- Compile-time assertions require `WM == 1`, `SPLIT_K` of 1 or 2, `WM * WN * SPLIT_K == NSG`, `BN % WN == 0`, identity `k_fold`, and static threadgroup memory at most 16,384 bytes.
-- The TGP-staged path requires `TRANSPOSE_B == true` and `K % k_quantum == 0`.
+- Compile-time assertions in `NaxBf16NarrowDecodeCore::run` (`QS_STATIC_ASSERT`): identity `k_fold`, `WM == 1u`, `SPLIT_K == 1u || SPLIT_K == 2u`, `WM * WN * SPLIT_K == NSG`, `(BN % WN) == 0u`, `smem_bytes<Binding>() <= 16384u`; on the TGP-staged path also `TRANSPOSE_B` and `SMB_STRIDE >= BK`.
+- Runtime: the core returns if `M <= 0 || N <= 0 || K <= 0` or `m0 >= M || n0 >= N`; the TGP-staged path returns if `(K % (int)WeightLoader::k_quantum) != 0`. `planDispatch` returns `error.InvalidShape` for a zero dimension or `(k % sel.tile.k_quantum) != 0`.
 - Narrow graphs exist only for dense NT, MLX affine Q4_G64, FP8 block 128, MXFP4 and split MXFP4; `selectGraph` refuses dense NN, Q8, Q2, FP8 E4M3 per-row and GGUF for `narrow_bm16`.
 - Metal 4.0 only.

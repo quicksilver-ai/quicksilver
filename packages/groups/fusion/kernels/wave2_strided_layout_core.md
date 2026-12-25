@@ -1,6 +1,6 @@
 # wave2_strided_layout_core
 
-`wave2_strided_layout_core.qkh.hpp` holds the `StridedLayoutCore` core and 23 hooks. The core walks a flat index `gid` over `(dim0, dim1, dim2)`, splits it into `i0 = gid / (dim1 * dim2)`, `i1 = (gid / dim2) % dim1`, `i2 = gid % dim2`, and calls `store(in(...))`. The `in` and `store` hooks decide the source and destination layout: the core is a gather-map-scatter over a 3-D index space. Layout-preserving graphs return BF16 values unchanged, so all bit patterns pass through; graphs with an element transform (`Wave2AttnGateSigmoidMulHook`, `Wave2HcWriteLoadF32`) compute in float and round once to BF16. Wave 2A family 2 uses it for 11 layout, transpose, ring-write and head-write graphs, and Wave 2B family 4A for 4 DeepSeek-V4.1 split and MLA pack/unpack graphs.
+`wave2_strided_layout_core.qkh.hpp` holds the `StridedLayoutCore` core and 23 hooks. The core walks a flat index `gid` over `(dim0, dim1, dim2)`, splits it into `i0 = gid / (dim1 * dim2)`, `i1 = (gid / dim2) % dim1`, `i2 = gid % dim2`, and calls `Binding::eval_store(Binding::eval_in(b, p, coord), b, p, coord)`. The `in` and `store` hooks decide the source and destination layout: the core is a gather-map-scatter over a 3-D index space. Layout-preserving graphs return BF16 values unchanged, so all bit patterns pass through; graphs with an element transform (`Wave2AttnGateSigmoidMulHook`, `Wave2HcWriteLoadF32`) compute in float and round once to BF16. Wave 2A family 2 uses it for 11 layout, transpose, ring-write and head-write graphs, and Wave 2B family 4A for 4 DeepSeek-V4.1 split and MLA pack/unpack graphs.
 
 ## Graph
 
@@ -88,15 +88,15 @@ The core sees the generated `Binding::eval_in` and `Binding::eval_store`; the ge
 
 | Graph family | Grid | Threadgroup | Threadgroup memory | Encoders in `wave2_ops.zig` / `wave2b_ops.zig` |
 |---|---|---|---|---|
-| All `StridedLayoutCore` graphs | `(ceil(total / 256), 1, 1)`, `total = dim0 * dim1 * dim2` | `(256, 1, 1)` | 0 | `encodeTransposeBshdToBhsd`, `encodeTransposeBhsdToBshd`, `encodeAttnGateMulBhsdToBshd`, `encodeExtractStream0Bf16`, `encodeWriteStream0Bf16`, `encodeHc4ExpandBf16`, `encodeCopyTapRowsBf16`, `encodeDf2KvRingWriteBf16`, `encodeKvGatherContiguousBf16`, `encodeWriteCacheRowsBf16`, `encodeHcWriteBf16`, and in `wave2b_ops.zig` `encodeDs41SplitKv`, `encodeDs41PackQMla`, `encodeDs41PackKvMla`, `encodeDs41UnpackOMla` |
+| All `StridedLayoutCore` graphs | `(ceilDivPos(total, 256), 1, 1)`, where `total` is the count the validator returns, equal to `dim0 * dim1 * dim2` of the params | `(256, 1, 1)` | 0 | `encodeTransposeBshdToBhsd`, `encodeTransposeBhsdToBshd`, `encodeAttnGateMulBhsdToBshd`, `encodeExtractStream0Bf16`, `encodeWriteStream0Bf16`, `encodeHc4ExpandBf16`, `encodeCopyTapRowsBf16`, `encodeDf2KvRingWriteBf16`, `encodeKvGatherContiguousBf16`, `encodeWriteCacheRowsBf16`, `encodeHcWriteBf16`, and in `wave2b_ops.zig` `encodeDs41SplitKv`, `encodeDs41PackQMla`, `encodeDs41PackKvMla`, `encodeDs41UnpackOMla` |
 
-- In the core: `tid = warp_id * warp_size + lane_id`, `gid = blockIdx.x * 256 + tid`; return if `gid >= total` or any `dim0`, `dim1`, `dim2` is zero.
+- In the core: `tid = warp_id * warp_size + lane_id`, `gid64 = blockIdx.x * 256 + tid`; it returns on `d0 == 0u || d1 == 0u || d2 == 0u` and on `gid64 >= total`.
 - No template argument or function constant. Uses `QS_METAL_MIN_ATTRS`. Wave 2A graphs are tagged `qwen4` in the matrices and Wave 2B family 4A too; the GPU tests call `requireNax`, though the core body has no chip-specific instruction.
-- The `Meta` params of a graph are its `dim0`, `dim1`, `dim2` scalars plus the hook operands listed in `graphs.zig` and `wave2b_graphs.zig`. The dispatch functions are reached only through `Dispatcher(GraphId)` in the two `*_ops.zig` files; the tests call them directly.
+- The `Meta` params of a graph are its `dim0`, `dim1`, `dim2` scalars plus the hook operands listed in `graphs.zig` and `wave2b_graphs.zig`. The encoders are members of `pub fn Dispatcher(comptime fusion_gen: type) type` in both `wave2_ops.zig` and `wave2b_ops.zig`; only the GPU tests call them.
 
 ## Exactness
 
-- Math mode: `mlx_safe`, from the `qwen4` tag (`math_mode.groupMathMode` in `src/backend/math_mode.zig`); matrices use `fast_lossless` order.
+- Math mode: `mlx_safe`. `pipelineMathMode` in `src/backend/math_mode.zig` takes it from `groupMathMode(.qwen4)`, which wins over the matrix math order `fast_lossless`.
 - BF16-only graphs (`Wave2Flat*`, `Wave2BhsdLoadBf16/StoreBf16`, `Wave2Stream0*`, `Wave2SplitKv*`, `Wave2Pack*`, `Wave2Unpack*`, `Wave2Df2*`, `Wave2KvStrided*`, `Wave2RowOffset*`, `Wave2TapRows*`, `Wave2BroadcastDim1*`) copy `qs_bf16` bits unchanged through the core, so all 65,536 bit patterns pass through.
 - Float graphs round once with `qs_f32_to_bf16_rne` at the store hook. `Wave2AttnGateSigmoidMulHook` computes `av * qs_sigmoid_precise_f32(gate)`. `Wave2HcWriteLoadF32` computes `f32(h) + f32(branch_out) * f32(inj)`.
 - `Wave2Df2KvRingTeeStoreBf16` writes `src_v[k_idx]` into `dst_v` at the same ring position and `kv` into `dst_k`.
@@ -109,11 +109,16 @@ The core sees the generated `Binding::eval_in` and `Binding::eval_store`; the ge
 - `gpu: wave2 family4 Split/Norm/RoPE/MLA-Pack parity (11 KGDAG graphs)` in `src/gpu_tests/fusion_wave2b.zig` (items for `wave2_ds41_split_kv`, `pack_q_mla`, `pack_kv_mla`, `unpack_o_mla`).
 - `gpu: wave2 families 1-3 fail-closed InvalidShape probes (MapCore, StridedLayoutCore, RowNormQuantCore)` in `src/gpu_tests/fusion_wave2.zig`.
 - `gpu: wave2b families 4-7 fail-closed InvalidShape probes (PROBE-A, PROBE-B, all kernel family limits)` in `src/gpu_tests/fusion_wave2b.zig`.
-- Validator unit tests: `packages/groups/fusion/src/wave2_ops.zig` and `wave2b_ops.zig` (`fail-closed InvalidShape validation` tests).
+- `wave2_ops: fail-closed InvalidShape validation across Families 1-3 (MapCore, StridedLayoutCore, RowNormQuantCore)` in `packages/groups/fusion/src/wave2_ops.zig`.
+- `wave2b_ops: fail-closed InvalidShape validation across Families 4-7 (PROBE-A, PROBE-B, all kernel limits)` in `packages/groups/fusion/src/wave2b_ops.zig`.
 
 ## Limits
 
-- The validators refuse zero sizes, overflow in the size arithmetic, wrong dtypes, and smaller tensors than the shape formula requires. Graph-specific refusals: `copyTapRowsBf16` requires `tap_idx < n_taps`; `df2KvRingWriteBf16` requires `delta <= cap`; `kvGatherContiguousBf16` requires `kv_len <= cap`; `ds41SplitKv` requires `in_stride >= kvr` and `kvr >= dr` when `in_stride < kvr + dr`; `ds41UnpackOMla` requires `dk_mla >= kvr`.
-- The validator does not check aliasing between input and output buffers. The core reads `in` and writes `store` at the same `gid` in one expression; overlapping buffers would read what another thread already overwrote.
+- Runtime checks in the `validate` functions of `wave2_ops.zig` and `wave2b_ops.zig`, called first by each encoder. Every validator returns `InvalidShape` when one of its size arguments is 0, and calls `checkTensor` on each tensor (dtype, `row_contiguous` layout, element count at least the formula); products use the checked multiply and add helpers, so overflow is refused. Graph-specific refusals:
+  - `copyTapRowsBf16`: `tap_idx >= n_taps`.
+  - `df2KvRingWriteBf16`: `delta > cap`, and `sync_from + (delta - 1)` must not overflow u32.
+  - `kvGatherContiguousBf16`: `kv_len > cap`.
+  - `ds41SplitKv`: `in_stride < kvr`; and when `in_stride < kvr + dr`, `kvr < dr` (then `pe_off = kvr - dr`).
+  - `ds41UnpackOMla`: `dk_mla < kvr`.
 - `Wave2HcWriteLoadF32` reads `h_cur[k_idx]`, `branch_out` at `(row, col)` and `inj` at `(row, head_idx)`.
 - No runtime path calls these graphs today; only the GPU tests do.

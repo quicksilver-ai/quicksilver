@@ -1,14 +1,12 @@
 # qs_mlx_nax_gemm_fused.metal
 
-Entry-point template for the MLX-order NAX BF16 GEMM with compile-time alignment specialization: `qs_mlx_gemm_fused_nax_impl<T, BM, BN, BK, WM, WN, transpose_a, transpose_b, kAlignM, kAlignN, AccumType>`. The template computes `D[M, N] = A @ B` (NN or NT) with a tile of `BM x BN` and `BK` reduction, tiled over the grid and iterated over K by `gemm_loop` from `qs_mlx_nax_gemm.metal`, which is always prepended to this file when `src/mlx_nax_gemm.zig` builds `FUSED_SOURCE`. It is the MLX `steel_gemm_fused_nax.h` case (`selectKind == .fused`) for BF16 `MathOrder.mlx` matmul and batched matmul on NAX.
+Entry-point template for the MLX-order NAX BF16 GEMM with compile-time alignment specialization: `qs_mlx_gemm_fused_nax_impl<T, BM, BN, BK, WM, WN, transpose_a, transpose_b, kAlignM, kAlignN, AccumType>`. The template computes `D[M, N] = A @ B` (NN or NT) with a tile of `BM x BN` and `BK` reduction, tiled over the grid and iterated over K by `gemm_loop` from `qs_mlx_nax_gemm.metal`, which `buildCollapsedNaxUnit` in `src/metal_units.zig` always prepends to this file (`src/mlx_nax_gemm.zig` reads the result as `FUSED_SOURCE`). It is the MLX `steel_gemm_fused_nax.h` case (`selectKind == .fused`) for BF16 `MathOrder.mlx` matmul and batched matmul on NAX.
 
 ## Graph
-
 Stock MLX, kept as it is on purpose.
-
 ```mermaid
 flowchart LR
-  a["A bf16 [M, K] or [N, K] transposed"] --> tile["NAXTile load<br/>kAlignedM / kAlignedN"] 
+  a["A bf16 [M, K]"] --> tile["NAXTile load<br/>kAlignedM / kAlignedN"]
   b["B bf16 [K, N] or [N, K]"] --> tileb["NAXTile load"]
   tile --> mma["gemm_loop<br/>NAX 16x32x16 MMA"]
   tileb --> mma
@@ -17,42 +15,25 @@ flowchart LR
 ```
 
 ## Inputs and outputs
-
 | Buffer | Type | Shape | Layout |
 |---|---|---|---|
-| `A` (`buffer(0)`) | T (bfloat) | `[M, K]`; `[K, M]` when `transpose_a` | `lda` |
+| `A` (`buffer(0)`) | T (bfloat) | `[M, K]` (every entry has `transpose_a = false`) | `lda` |
 | `B` (`buffer(1)`) | T (bfloat) | `[N, K]` when `transpose_b`; `[K, N]` otherwise | `ldb` |
 | `D` (`buffer(2)`) | T (bfloat) | `[M, N]` | `ldd` |
-| `params` (`buffer(3)`) | `constant QsMlxGemmParams*` | 72 bytes | see `qs_mlx_nax_gemm.metal` |
-
-Batched (`tid.z`) offsets are `batch_stride_a`, `batch_stride_b`, `batch_stride_d` from `QsMlxGemmParams`.
-
+| `params` (`buffer(3)`) | `constant QsMlxGemmParams*` | 72 bytes (Zig comptime `@sizeOf` check) | see `qs_mlx_nax_gemm.metal`; `batch_stride_a/b/d` offset by `tid.z` |
 ## Parts that can be swapped
-
-Not built from the KGDAG, so no slots. The tile list is `metal_units.nax_fused_tiles` in `src/metal_units.zig`: `128x128x512` (wm 4, wn 4), `128x64x512` (4, 2), `64x128x512` (2, 4), `64x128x256` (2, 4) and `64x128x64` (2, 4). Each is instantiated for the 8 combinations of `(transpose_b, kAlignM, kAlignN)` (40 entries, `FUSED_KERNEL_NAMES` in `src/mlx_nax_gemm.zig`).
-
+Not built from the KGDAG, so no slots. The tile list is `metal_units.nax_fused_tiles` in `src/metal_units.zig`: `128x128x512` (wm 4, wn 4), `128x64x512` (4, 2), `64x128x512` (2, 4), `64x128x256` (2, 4) and `64x128x64` (2, 4). `buildCollapsedNaxUnit` instantiates each with `transpose_a = false` for the 8 combinations of `(transpose_b, kAlignM, kAlignN)` (40 entries, `FUSED_KERNEL_NAMES` in `src/mlx_nax_gemm.zig`). `selectFusedTile` picks the tile from the SKU class.
 ## Dispatch
-
-- Grid: `(tn * tile, ceil(tm / tile), batch)` where `tm = ceil(M/BM)`, `tn = ceil(N/BN)`, swizzle tile `= 1 << swizzle_log` (`swizzle_log` is 0 when `tm <= 1`; otherwise 2 on Max/Pro, 2 on Ultra when `M <= N` else 0, and 0 on base when `tm <= 3` else 1).
-- Threadgroup: `(32, wn, wm)` = 128 to 256 threads (`WM*WN*32`), bounded by `max_total_threads_per_threadgroup(WM * WN * 32)`.
-- Threadgroup memory: none (all operands load directly into register fragments with `NAXTile::load`/`load_safe`).
-- Template arguments: `T`, `BM`, `BN`, `BK`, `WM`, `WN`, `transpose_a`, `transpose_b`, `kAlignM`, `kAlignN`, `AccumType = float`. Entries are instantiated by `QS_INSTANTIATE_KERNEL` in the generated `nax_gemm_fused_all_msl` source; `kAlignM = (M % BM == 0)`, `kAlignN = (N % BN == 0)`, `gemm_k_iterations_aligned = K / BK`.
-- Chips: Metal 4.0 NAX (`supportsNax()`).
-- Zig dispatch: `dispatchFusedCoreWithTile` and `dispatchBf16GemmMlxNaxFused` in `src/mlx_nax_gemm.zig`; also `matmulFusedBatched`.
-
+- `dispatchFusedCoreWithTile`: grid `{ grid_x, grid_y, batch }` with `tm = ceilDiv(M, bm)`, `tn = ceilDiv(N, bn)`, `tile = 1 << swizzle_log`, `grid_x = tn * tile` (`std.math.mul` overflow returns `InvalidShape`), `grid_y = ceilDiv(tm, tile)`. `swizzle_log = if (tm <= 1) 0 else switch (dev_class) { .max_or_pro => 2, .ultra => if (M > N) 0 else 2, .base => if (tm <= 3) 0 else 1 }`.
+- Threadgroup `{ 32, wn, wm }`: 256 threads for the `(4, 2)` and `(2, 4)` tiles, 512 for `(4, 4)`; the kernel attribute is `max_total_threads_per_threadgroup(WM * WN * 32)`. No threadgroup memory: operands load into register fragments with `NAXTile::load`/`load_safe`.
+- Runtime arguments: `kAlignM = (M % bm) == 0`, `kAlignN = (N % bn) == 0` (picks the entry in `selectFusedSpec`), `gemm_k_iterations_aligned = K / bk`, `batch_ndim = if (batch > 1) 1 else 0`.
+- Chips: Metal 4.0 NAX (`metal_std = metal4_0`; `bf16GemmMlxNaxRoute` and `matmulFusedBatchedRoute` need `supportsNax()`). Zig dispatch: `dispatchBf16GemmMlxNaxFused` and `matmulFusedBatched` in `src/mlx_nax_gemm.zig`, both through `dispatchFusedCoreWithTile`.
 ## Exactness
-
-- Math mode: `precise` is the primary mode in `qs_mlx_nax_gemm_fused.metal.unit` (`mlx_stock` for the `mlx_abi` caller).
-- K-reduction order matches MLX: `BK` outer steps of `SK = 32` inner NAX MMAs into FP32 `NAXTile<float, TM, TN>`, with the remainder `K % BK` handled in `gemm_loop`'s tail using `load_safe` zero padding. `Dtile.store_safe` limits stores to `sgp_sm x sgp_sn`. 0-ULP parity with stock MLX.
-
+- Math mode: `qs_mlx_nax_gemm_fused.metal.unit` lists `modes = precise, mlx_stock`; `bundle` uses `resolvePrimaryMode(caller, PRIMARY_MODE)`, so native callers get `precise` and `mlx_abi` gets `mlx_stock`.
+- K-reduction order matches MLX: `BK` outer steps of `SK = 32` inner NAX MMAs into FP32 `NAXTile<float, TM, TN>`, then the `gemm_loop` tail with `load_safe` zero padding. `Dtile.store_safe` limits stores to `short2(sgp_sn, sgp_sm)`. 0-ULP parity with stock MLX.
 ## Tests
-
-- `gpu: #667 quickgroup-nax qs_mlx_nax_gemm all 81 thin/fused/splitk kernels vs CPU f64` in `src/gpu_tests/device_nax.zig`.
-- `quickgroup-nax: all 65 static NAX entries, manifests, templates, and host bindings are single-owner` in `packages/groups/nax/test/conformance_tests.zig`.
-
+- `gpu: #667 quickgroup-nax qs_mlx_nax_gemm all 81 thin/fused/splitk kernels vs CPU f64` in `src/gpu_tests/device_nax.zig`; `quickgroup-nax: all 65 static NAX entries, manifests, templates, and host bindings are single-owner` in `packages/groups/nax/test/conformance_tests.zig`.
 ## Limits
-
-- BF16 only. Requires NAX.
-- `K` must be a multiple of `BK` for the fast main loop to cover all of `K`; the rest is handled by the tail loop only, and the tail is valid only when `K - iters * BK > 0`. The dispatcher computes `gemm_k_iterations_aligned = K / BK`.
-- Unaligned tiles (`kAlignM` or `kAlignN` false) take the `load_safe`/`store_safe` branch.
-- `batch > 1` uses `tid.z` with the three batch strides; `params.batch_ndim` is informational.
+- BF16 only (the `bf16_gemm_mlx_nax_contract` and `buildCollapsedNaxUnit` take only `bfloat16`). No K alignment is needed: the tail runs when `K - gemm_k_iterations_ * BK > 0`.
+- Unaligned tiles take `load_safe`/`store_safe`; threadgroups with `tiles_n <= tid_x || tiles_m <= tid_y` return early. The kernel does not read `batch_ndim`.
+- `matmulFusedBatchedDims` refuses at runtime `K == 0`, `lda`, `ldb` or `ldd <= 0`, `M`, `N` or `K > maxInt(i32)`, `s.M > 1 and lda_u < s.K`, `b_rows > 1 and ldb_u < b_cols` and `s.M > 1 and ldd_u < s.N`, then runs `checkStridedAccess` on `a`, `b` and `out`.

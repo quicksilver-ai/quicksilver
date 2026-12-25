@@ -50,13 +50,13 @@ flowchart LR
 
 ## Dispatch
 
-- DRF-04 (`graph_drf04_swiglu`): grid `(ceil(total_elems / 256), 1, 1)`, threadgroup `(256, 1, 1)`, attributes `QS_METAL_ATTRS`, no threadgroup memory. One thread computes one output element. Dispatched by `launchDrf04` in `packages/groups/qwen4/src/candidates_pr1b.zig`; the launch validates `inter == 6144` and positive `b_len`.
-- EPI-01 (`graph_epi01_attn_gate_mul_rot`): grid `(h_count, m_rows, 1)`, threadgroup `(32, 1, 1)`, no threadgroup memory. Dispatched by `launchEpi01` in the same file.
-- Both graphs are `METAL_ONLY_BACKEND` and tagged `qwen4` in both matrices.
+- DRF-04 (`graph_drf04_swiglu`): grid `((total + 255) / 256, 1, 1)`, threadgroup `(256, 1, 1)`, attributes `QS_METAL_ATTRS`, no threadgroup memory. One thread computes one output element. Dispatched by `launchDrf04` in `packages/groups/qwen4/src/candidates_pr1b.zig`. Before the launch, the runtime check `validateDrf04Shape` returns `error.InvalidShape` if `b_len <= 0 or inter != 6144`, or if `b_len * inter` overflows u32 (`@mulWithOverflow`).
+- EPI-01 (`graph_epi01_attn_gate_mul_rot`): grid `(h_count, m_rows, 1)`, threadgroup `(32, 1, 1)`, no threadgroup memory. Dispatched by `launchEpi01` in the same file. The runtime check `validateEpi01Shape` returns `error.InvalidShape` if `h_count <= 0 or m_rows <= 0 or q_stride <= 0`.
+- Both graphs are `METAL_ONLY_BACKEND` and tagged `qwen4` in `DEVICE_SMOKE_GRAPHS_TAIL` and `PHASE1_AOT_MATRIX_TAIL` (`packages/groups/fusion/src/graphs.zig`).
 
 ## Exactness
 
-- Compile mode: `qwen4` tag, so `mlx_safe` (`MTLMathModeSafe` with fast FP32 functions and contraction on).
+- Compile mode: `qwen4` tag, so `mlx_safe` (`MTLMathModeSafe` with fast FP32 functions and contraction on). A `comptime` block in `candidates_pr1b.zig` raises `@compileError` if the generated `drf04_swiglu_metal_math_mode` or `epi01_attn_gate_mul_rot_metal_math_mode` is not `.mlx_safe`.
 - DRF-04 uses `qs_swiglu_turbonax(g, u) = (g / (1 + exp(-g))) * u`; inputs are converted BF16 -> FP32 exactly, the result is rounded to BF16 with round-to-nearest-even (`qs_bf16_from_f32_hw`). The GPU test checks within 1 BF16 ULP of the FP32 formula.
 - EPI-01 returns `a * qs_sigmoid_turbonax(g)` with `qs_sigmoid_turbonax(x) = 1 / (1 + exp(-x))`, before the FWHT stage in `Fwht256Core`.
 
@@ -67,6 +67,6 @@ flowchart LR
 
 ## Limits
 
-- `SplitGateUpSwigluLoader` hard-codes `kStaticInter = 6144` (`inter` is read from the parameter only when `kStaticInter == 0`). `launchDrf04` refuses any other `inter`. The loader divides `col_idx` by 6144 to find the token `t`, so callers with another interleave width cannot use this loader.
-- `TransposedAttnGateLoader` hard-codes a head width of 256 and the gate slice offset 256 inside a 512-wide stride (`h * 512 + 256 + k`); other head widths are not supported by this hook.
-- `StoreBf16HwElem` writes `act[col_idx]` only; there is no tail guard beyond what the core does (`idx >= total_elems` returns before the store).
+- `SplitGateUpSwigluLoader` hard-codes `kStaticInter = 6144u` (`inter` is read from the parameter only when `kStaticInter == 0u`). `validateDrf04Shape` refuses any other `inter` at runtime. The loader divides `col_idx` by 6144 to find the token `t`, so callers with another interleave width cannot use this loader.
+- `TransposedAttnGateLoader` uses constant offsets: `(h * m_rows + m) * 256ull + col_idx` for `attn_out` and `m * q_stride + h * 512ull + 256ull + col_idx` for `q_proj`. No check refuses other head widths; the hook simply reads the wrong elements.
+- `StoreBf16HwElem` writes `act[col_idx]` only. The only tail guard is the runtime check in `MapCore::run`: `if (idx >= p.qs__op_total_elems) return;` before the store.

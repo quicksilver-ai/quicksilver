@@ -20,16 +20,16 @@ flowchart LR
 `T` is float32, float16 or bfloat16. Masks are `bool` or `T`.
 
 ## Parts that can be swapped
-Not built from the KGDAG; no slots. Route, block table and names: `src/mlx_compat/stock_matmul_ext.zig` (`planBlockMaskedMm`, `MaskKind.name`, `encodeBlockMaskedMm` at `:834`).
+Not built from the KGDAG; no slots. Route, block table and names: `src/mlx_compat/stock_matmul_ext.zig` (`planBlockMaskedMm`, `MaskKind.name`, `encodeBlockMaskedMm`).
 
 ## Dispatch
-Grid `{ceil(out_vector_len / n_out_per_tgp), 1, batch_size_out}`, threadgroup `{32, bn, bm}`. Block choice (`stock_matmul_ext.zig:526` to `:550`): transposed `sm = 8, sn = 4, bm = 1`, `bn = 4` (block 64, `out_vector_len >= 2048`) else 2, `tm` = 4 (block 32) or 8 (block 64), `tn` = 1 if `out_vector_len < 4` else 4 (then `bn = 1`); else block 32 gives `sm = 4, sn = 8, bm = 2`, block 64 gives `sm = 2, sn = 16, bm = 4` if `>= 512` else 2, `tm` = 1 if `< 4` else 4 (then `bm = 2`). Threadgroup memory `BN * (blockM + TM)` accumulators when `BN > 1`, else 0 (`gemv_masked.h:92`). Names `gemv_outmask_<outm>_opmask_<opm>_<type>_bm<..>_..._nc<0|1>` and `gemv_t_outmask_...`. Unit `kg_ops_mlx_gemv_masked`: Metal 3.2, `mlx_stock`, flattened source. Zig dispatch: `stock_matmul_ext.encodeBlockMaskedMm` (`:786`).
+`planBlockMaskedMm` (`stock_matmul_ext.zig`, the `@min(call.m, call.n) == 1` branch): grid `{ceilDiv(out_vector_len, n_out_per_tgp), 1, batch_size_out}`, threadgroup `{32, bn, bm}`. Transposed: `sm = 8, sn = 4, bm = 1`, `bn = if (block_size == 64 and out_vector_len >= 2048) 4 else 2`, `tm = if (block_size == 32) 4 else 8`, `tn = if (out_vector_len < 4) 1 else 4`, `if (tn == 1) bn = 1`, `n_out_per_tgp = bn * sn * tn`. Not transposed: block 32 gives `sm = 4, sn = 8, bm = 2`; block 64 gives `sm = 2, sn = 16, bm = if (out_vector_len >= 512) 4 else 2`; `tm = if (out_vector_len < 4) 1 else 4`, `if (tm == 1) bm = 2`, `n_out_per_tgp = bm * sm * tm`. Threadgroup memory `BN * (blockM + TM)` accumulators when `BN > 1`, else 0 (`gemv_masked.h`). Names `gemv_outmask_<outm>_opmask_<opm>_<type>_bm<..>_..._nc<0|1>` and `gemv_t_outmask_...`. Unit `kg_ops_mlx_gemv_masked`: Metal 3.2, `mlx_stock`, flattened source. Zig dispatch: `stock_matmul_ext.encodeBlockMaskedMm`.
 
 ## Exactness
-`mlx_stock` (`stock_matmul_ext.zig:840`), MLX v0.33.0 verbatim, `AccT = float`.
+`mlx_stock` (the `.gemv_masked` arm of `encodeBlockMaskedMm`), MLX v0.33.0 verbatim, `AccT = float`.
 
 ## Tests
-`stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gather_mm routing` (`src/tests.zig:16003`) covers the plan and names. No GPU value test found.
+`stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gather_mm routing` (`src/tests.zig`) covers the plan and names. No GPU value test found.
 
 ## Limits
-Only when `min(M, N) == 1`; other shapes use `kg_ops_mlx_steel_gemm_masked` (`stock_matmul_ext.zig:580`). No KGDAG core or slots.
+Only when `@min(call.m, call.n) == 1` (run time, `planBlockMaskedMm`); other shapes use `kg_ops_mlx_steel_gemm_masked`. No KGDAG core or slots.

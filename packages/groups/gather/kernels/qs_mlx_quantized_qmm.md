@@ -17,20 +17,22 @@ flowchart LR
 | `x` | bfloat16_t | `[M, K]` | Row-major |
 | `w_q` | uint32 | `[N, K*bits/32]` | Packed low-bit integers |
 | `scales`, `biases` | bfloat16_t | `[N, K/group_size]` | Row-major |
-| `y` | bfloat16_t (float partials on split-K) | `[M, N]` | Row-major |
+| `y` | bfloat16_t (float32 partials on `affine_qmm_t_splitk`) | `[M, N]` | Row-major |
 
 ## Parts that can be swapped
 Not built from the KGDAG, so no slots. Picked by `stock_route.zig` (`qmmPlainPlan`, `qmmNPlainPlan`, `qvmPlan`, `qvmSplitKPlan`, `qmmSplitKPlan`).
 
 ## Dispatch
-- `affine_qmm_t`: grid `(ceil(N/32), ceil(M/32), 1)`, threadgroup `(32, 2, 2)`. `affine_qvm`: grid `(M, ceil(N/bn), 1)`, threadgroup `(32, 2, 1)`, `bn = min(group_size, 32) * 2`.
-- Split-K: grid z = split_k, then `steel_gemm_splitk_accum_bfloat16_float32`. Chips: Metal 3.2. Zig: `routeQmm`, `encodeQmm` (`stock_route.zig`); unit id `kg_gather_quantized_qmm`.
+- `affine_qmm_t` and `affine_qmm_n`: grid `(ceilDiv(n, 32), ceilDiv(m, 32), b)`, threadgroup `(32, 2, 2)`. `affine_qvm`: grid `(m, ceilDiv(n, bn), b)`, threadgroup `(32, 2, 1)`, `bn = @min(group_size, 32) * 2`.
+- `affine_qmm_t_splitk`: grid z `split_k`, then `steel_gemm_splitk_accum_bfloat16_float32` (`qmmAccumUnit`, also for the NAX split-K route). `affine_qvm_splitk`: grid z `b * split_k`, `split_k = if (call.k > 8192) 32 else 8` (`chooseQmm`).
+- Chips: Metal 3.2. Zig: `routeQmm`, `encodeQmm` (`stock_route.zig`); unit id `kg_gather_quantized_qmm`.
 
 ## Exactness
-- Math mode `mlx_safe` (sidecar). Stock MLX body unchanged.
+- Math mode `mlx_safe` (`qs_mlx_quantized_qmm.metal.unit`). Stock MLX body unchanged.
 
 ## Tests
 - `stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 6 and 8 bits` (`src/tests.zig`); `gpu: #579 quantized_matmul 2/4/8-bit known answers on the gs64 fast path and the generic path` (`src/gpu_tests/mlx_compat.zig`).
 
 ## Limits
-- BF16 only, non-batched (`batched=0`); batched or 1-bit calls use `kg_ops_mlx_all_quantized`. Non-NAX bodies only.
+- Instantiated for BF16, `batched = 0`, non-NAX only. The plan functions send `use_all = batched or call.bits == 1` (`batched = call.b > 1`) to `kg_ops_mlx_all_quantized`; `qmmSplitKPlan` uses `use_all = call.bits == 1`.
+- Run time, `encodeQmm` through `qmmDims`: refuses `d.transpose and d.k % d.split_k != 0` and `q_axis % d.group_size != 0` (`q_axis` is K when transposed, else N) with `InvalidShape`; transposed split-K needs a float32 `y`.

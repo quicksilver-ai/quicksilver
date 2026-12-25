@@ -7,9 +7,9 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["mlx_qqmm / mlx_gather_qqmm (src/mlx_compat/stock_qqmm.zig:460)"] --> unit["unit kg_ops_mlx_all_fp_quantized"]
-  route["stock_route qmm routes (src/mlx_compat/stock_route.zig:2194)"] --> unit
-  gather["stock_gather_qmm (src/mlx_compat/stock_gather_qmm.zig:72)"] --> unit
+  call["mlx_qqmm / mlx_gather_qqmm (stock_qqmm.QqmmPlan.unit)"] --> unit["unit kg_ops_mlx_all_fp_quantized"]
+  route["stock_route qmm routes (stock_route.mapQmmChoice)"] --> unit
+  gather["stock_gather_qmm (stock_gather_qmm.Plan.unit)"] --> unit
   unit --> vendor["packages/mlx_stock_metal/.../fp_quantized.metal (vendored)"]
 ```
 
@@ -27,11 +27,11 @@ flowchart LR
 None. One kernel per (mode, dtype, group size, bits, variant, aligned/batched flags); the vendored macros list them, matched in `src/mlx_compat/stock_qqmm.zig` and `src/mlx_compat/stock_route.zig`.
 
 ## Dispatch and exactness
-- Zig dispatch: `QqmmPlan.unit` (`src/mlx_compat/stock_qqmm.zig:459`) returns this unit when `use_nax == false`; `mapQmmChoice` (`src/mlx_compat/stock_route.zig:2098`) picks routes; `stock_gather_qmm.zig:71-72`. Grid and threadgroup per variant in `stock_qqmm.zig` and `stock_route.zig`.
+- Zig dispatch: `QqmmPlan.unit` and `GatherQqmmPlan.unit` (`src/mlx_compat/stock_qqmm.zig`) and `Plan.unit` (`src/mlx_compat/stock_gather_qmm.zig`) return this unit when `use_nax` is false; `mapQmmChoice` (`src/mlx_compat/stock_route.zig`) maps MLX's choice to a route. Grid and threadgroup per variant in `stock_qqmm.zig` and `stock_route.zig`.
 - Unit `kg_ops_mlx_all_fp_quantized`: `mlx_stock`, Metal 3.2, `prewarm = mlx_stock` (`qs_mlx_all_fp_quantized.metal.unit`). `fp_quantized.metal` is MLX v0.33.0 verbatim; GPU tests require bit-exact output against MLX 0.33.0.
 
 ## Tests
-- `gpu: #1468 mlx_qqmm and mlx_gather_qqmm on MLX 0.33.0 FP quantized kernels` (`src/gpu_tests/matmul.zig:1998`); `gpu: #1468 nvfp4 quantized_matmul global_scale across bf16/f16/f32, routes, and refusals` (`src/gpu_tests/mlx_compat.zig:10418`); `stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routing` (`src/tests.zig:15827`).
+- `gpu: #1468 mlx_qqmm and mlx_gather_qqmm on MLX 0.33.0 FP quantized kernels` (`src/gpu_tests/matmul.zig`); `gpu: #1468 nvfp4 quantized_matmul global_scale across bf16/f16/f32, routes, and refusals` (`src/gpu_tests/mlx_compat.zig`); `stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routing` (`src/tests.zig`).
 
 ## Limits
-- No NAX matrix units here (NAX is `qs_mlx_all_fp_quantized_nax.metal`). `mxfp4`/`mxfp8`: group size 32, bits 4/8; `nvfp4`: group size 16, bits 4, optional `global_scale`.
+- No NAX matrix units here (NAX is `qs_mlx_all_fp_quantized_nax.metal`). `chooseQmm` (`stock_route.zig`) returns `.unsupported` at run time unless `mxfp8` has `group_size == 32` and `bits == 8`, `mxfp4` has `group_size == 32` and `bits == 4`, and `nvfp4` has `group_size == 16` and `bits == 4`; a global scale with any mode other than `nvfp4` is also `.unsupported`.

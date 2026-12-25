@@ -48,8 +48,8 @@ The core reads `Binding::store_t::kUseDivideOnly`: when it is true, or when `p.q
 
 ## Dispatch
 
-- Grid `(ceil(num_rows / sg_per_tg), 1, 1)`, threadgroup `(sg_per_tg * 32, 1, 1)`, threadgroup memory 0. The GPU test uses 4 sub-groups: `.dispatchThreadgroups(.{ (num_rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 })`. The Qwen4 launcher `launchAtt04` uses `sg = 8`: grid `(ceil(num_rows / 8), 1, 1)`, threadgroup `(256, 1, 1)`.
-- Each threadgroup handles `sg_per_tg = blockDim.x / 32` 32-lane sub-groups, one row each; each lane handles 4 elements (`col0 = lane * 4`), so one 32-lane sub-group covers 128 columns. Rows past `num_rows` return.
+- The core does not fix the grid; the caller picks it. Threadgroup memory 0. The GPU test uses 4 sub-groups: `.dispatchThreadgroups(.{ (num_rows + 3) / 4, 1, 1 }, .{ 128, 1, 1 })`. The Qwen4 launcher `launchAtt04` sets `sg: u32 = 8`, `tgs = (num_blk + sg - 1) / sg` and launches `.{ tgs, 1, 1 }, .{ sg * 32, 1, 1 }`. Before that, `validateAtt04Shape` returns `error.InvalidShape` at run time when `num_blk <= 0`.
+- `RowQuantCore::run` computes `sg_per_tg = QS_BLOCK_DIM_X() >> 5u` and `id = QS_BLOCK_IDX_X() * sg_per_tg + <sub-group id>`, one row per 32-lane sub-group. Each lane handles 4 elements (`col0 = lane << 2u`), so one sub-group covers 128 columns. The only runtime check is `if (id >= p.qs__op_num_rows) return;`.
 - On Metal the core uses `QS_HW_WARP_ID`, `QS_HW_LANE_ID` and `qs_simd_max_fast`; elsewhere fixed 32-lane sub-groups and `qs_simd32_max_precise`.
 - No function constant; uses `QS_METAL_ATTRS`. Matrix tag `qwen4`, Metal only.
 - Encoded by `packages/groups/qwen4/src/candidates_pr1b.zig` (`launchAtt04`) through the generated `qs_fus__att04_row_quant_i8` kernel; the GPU test encodes it directly with `fusionBufSlot`.
@@ -64,10 +64,11 @@ The core reads `Binding::store_t::kUseDivideOnly`: when it is true, or when `p.q
 ## Tests
 
 - `gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI-01)` in `src/gpu_tests/fusion.zig` (item 3, ATT-04).
-- Qwen4 candidate parity and bench rows for ATT-04 (`qwen4-fus-parity`, `qwen4-fus-bench`), via `packages/groups/qwen4/src/candidates_pr1b.zig`.
+- `qwen4_fus: ATT-04 qsaQuantPooledK` in `packages/groups/qwen4/src/tests_parity.zig` (`qwen4-fus-parity`) and `packages/groups/qwen4/src/tests_bench.zig` (`qwen4-fus-bench`), both through `launchAtt04` in `packages/groups/qwen4/src/candidates_pr1b.zig`.
 
 ## Limits
 
-- Row width is fixed at 128 elements in the core (`col0 = lane * 4`, `row_len = 128`, offsets `row_idx * 128`). The graph's `D` is 128; a wider row would need a new core.
-- Writes `scales[id]` from lane 0 only; `scales` must have at least `num_rows` f32 elements.
+- Row width is fixed at 128 elements by the code, not by a check: the core sets `col0 = lane << 2u` and `coord.row_len = 128u`, and both hooks index `ctx.row_idx * 128ull + ctx.col_idx`. A wider row would need a new core.
+- The threadgroup width must be a multiple of 32; the core does not check it (`sg_per_tg = QS_BLOCK_DIM_X() >> 5u`).
+- Writes `scales[id]` from lane 0 only (`if (lane == 0u)`); `scales` must have at least `num_rows` f32 elements.
 - No aliasing check between `x_in` and `q_out`; they are different dtypes.

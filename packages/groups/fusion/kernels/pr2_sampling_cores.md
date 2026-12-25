@@ -96,10 +96,11 @@ All nodes are Metal only (`METAL_ONLY_BACKEND`).
 
 | Core | Grid | Threadgroup | Threadgroup memory |
 |---|---|---|---|
-| `SamplingTopkShardCore` | `(SHARDS, B * W, 1)` | `(256, 1, 1)` | `3056` bytes (`smem_bytes = 3056`; `sizeof(QsSmp05Smem) <= 3056` static assert) |
-| `SamplingTopkMergeCore` | `(1, B * W, 1)` | `(256, 1, 1)` | `512` bytes (`smem_bytes = 512`; `sizeof(QsSmp06Smem) <= 512`) |
-| `SamplingMassCore` | `(SHARDS, B * W, 1)` | `(256, 1, 1)` | `128` bytes (`smem_bytes = 128`; `sizeof(QsSmp07Smem) <= 128`) |
+| `SamplingTopkShardCore` | `.{ shards, rows, 1 }` (`launchDagSmp05`) | `.{ 256, 1, 1 }` | `3056` bytes (`makeSmp05Graph` passes `3056`; compile-time `static_assert(sizeof(QsSmp05Smem) <= 3056u, "QsSmp05Smem exceeds 3056 bytes")`) |
+| `SamplingTopkMergeCore` | `.{ 1, rows, 1 }` (`launchDagSmp06`) | `.{ 256, 1, 1 }` | `512` bytes (`makeSmp06Graph` passes `512`; compile-time `static_assert(sizeof(QsSmp06Smem) <= 512u, "QsSmp06Smem exceeds 512 bytes")`) |
+| `SamplingMassCore` | `.{ shards, rows, 1 }` (`launchDagSmp07`) | `.{ 256, 1, 1 }` | `128` bytes (`makeSmp07Graph` passes `128`; compile-time `static_assert(sizeof(QsSmp07Smem) <= 128u, "QsSmp07Smem exceeds 128 bytes")`) |
 
+- `rows` is `B * W` and `shards` is a launch argument. The launchers do not check `shards` against the loader's `kStaticShards = 16u`; the core reads its shard count from the loader.
 - Template arguments: none. The core reads all comptime policy from `Binding::in_t` (`L`).
 - Metal attributes: full set (from `makePr2MapGraph`).
 - Chips: Metal only. The cores use SIMD shuffle, `simd_max`, `simd_sum` and `threadgroup_barrier`; they need a 32-lane SIMD group.
@@ -107,12 +108,13 @@ All nodes are Metal only (`METAL_ONLY_BACKEND`).
 
 ## Exactness
 
-- All three graphs carry the `qwen4` tag, so they compile in `mlx_safe` mode.
-- SMP-05: exact 64-bin histogram zoom over the ordered float keys (`qs_smp05_f32_to_ord`, 8 zoom rounds) with a tie fallback that breaks equal values by the lower token id (`qs_smp05_sort_desc` compares `(value desc, id asc)`). When `temp <= 0` or `top_k == 1`, `k_lim = 1`; otherwise `k_lim = min(max(top_k, 1), 64)`.
-- SMP-05 masked rows: a shard with no valid value (`sadm == 0`, NaN max, or `smx <= -1e30f`) writes `-INFINITY` values and `-1` ids.
-- SMP-06: 16-lane warp-shuffle K-way merge with ties broken by smaller id then smaller source lane; `min_p` cutoff `rmax + log(min_p)`, `top_p` stops when cumulative mass reaches `top_p * topk_mass`; probabilities are `exp(v - rmax) / cm`. `accept_p` is 1 when greedy and the draft matches, else the draft's probability.
+- All three graphs carry the `qwen4` tag, so they compile in `mlx_safe` mode. A `comptime` block in `packages/groups/qwen4/src/candidates_pr2.zig` raises `@compileError` if any of the nine `qwen4_smp0*_metal_math_mode` values is not `.mlx_safe`.
+- SMP-05 and SMP-06 both compute `k_lim = (!sampled || top_k == 1u) ? 1u : metal::min(metal::max(top_k, 1u), K_CAP)` with `sampled = temp > 0.0f`.
+- SMP-05: when `sadm <= BCAP` (`BCAP = 256u`, at most 256 valid values in the shard), thread 0 sorts them directly with `qs_smp05_sort_desc`, which orders by value descending, then id ascending. Otherwise it runs up to 8 zoom rounds (`zoom < 8u`) of a 64-bin histogram (`NBINS = 64u`) over the ordered float keys (`qs_smp05_f32_to_ord`), with a tie fallback.
+- SMP-05 masked shards: when `sadm == 0u || isnan(smx) || smx <= -1e30f`, the shard writes `-INFINITY` values and `-1` ids. When `k_lim == 1u`, it writes only the shard argmax in slot 0.
+- SMP-06: lanes `lane < SHARDS` of SIMD group 0 each hold one shard list; a 32-lane `simd_shuffle_xor` K-way merge keeps the larger value, ties broken by smaller id, then smaller source lane. In the sampled path, `min_p_cut = (min_p > 0.0f) ? (rmax + metal::log(min_p)) : MASKED`; `top_p` applies only when `has_p = (top_p > 0.0f && top_p < 1.0f)` and stops once `cm >= top_p * topk_mass`; probabilities are `metal::exp(top_v[i] - rmax) / denom`. `accept_p` is 1 in the greedy path when the draft matches the best token, else the draft's probability if it is in the kept list, else 0.
 - SMP-07: online max and sum; `pmass` stores max, sum, count and the argmax id cast through `as_type<float>`.
-- Parity requires `bits=same` against the pinned controls in the `SMP-05`, `SMP-06` and `SMP-07` rows.
+- Each `SMP-05`, `SMP-06` and `SMP-07` row in `packages/groups/qwen4/src/rows.zig` compares the candidate's outputs bit for bit (`h.BitCmp`) with the bespoke control.
 
 ## Tests
 
@@ -122,8 +124,8 @@ All nodes are Metal only (`METAL_ONLY_BACKEND`).
 
 ## Limits
 
-- The served shapes are fixed at `V = 248320`, `SHARDS = 16`, `K_CAP = 64`. Another vocabulary size needs a new loader.
-- The merge core uses only SIMD group 0 (`if (sg != 0u) return`); the other 224 threads exit at once.
-- SMP-05 assumes 8 SIMD groups per threadgroup (`tg_mx[8]`, `sg_cnt[8]`); `sampled` with more bins than `BCAP = 256` in one bucket falls to the fallback path.
+- The served shapes are fixed by the loaders' constants: `kStaticV = 248320u`, `kStaticShards = 16u`, `kStaticKCap = 64u`. Another vocabulary size needs a new loader.
+- The merge core uses only SIMD group 0 (`if (sg != 0u) return;`); the other 224 threads exit at once.
+- SMP-05 and SMP-07 size their per-SIMD-group arrays for 8 SIMD groups (`float tg_mx[8]`) and thread 0 reduces `for (uint s = 0u; s < 8u; ++s)`, so they rely on the `(256, 1, 1)` threadgroup with 32-lane SIMD groups. There is no assert for this.
 - `pmass` packs the argmax id as float bits in slot 3; there is no separate integer output.
 - Outside `__METAL_VERSION__` the bodies are empty; there is no CPU path in the cores.

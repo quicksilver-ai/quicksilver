@@ -7,7 +7,7 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["mlx_logsumexp_axes"] --> enc["encodeLogSumExp (src/mlx_compat/stock_logsumexp.zig:21)"]
+  call["mlx_logsumexp_axes"] --> enc["encodeLogSumExp (src/mlx_compat/stock_logsumexp.zig)"]
   enc --> unit["unit kg_ops_mlx_logsumexp"]
   unit --> vend["kernels/logsumexp.metal (vendored)"]
 ```
@@ -20,17 +20,19 @@ flowchart LR
 | `axis_size` (2) | int | scalar | constant |
 ## Parts that can be swapped
 
-None. Kernel names `block_logsumexp_<type>` (`axis_size <= 4096`) and `looped_logsumexp_<type>` (`stock_logsumexp.zig:14-17`).
+None. Kernel names `block_logsumexp_<type>` (`axis_size <= LOGSUMEXP_LOOPED_LIMIT`, 4096) and `looped_logsumexp_<type>` (`kernelName`, `stock_logsumexp.zig`).
 ## Dispatch
 
-- Grid `{s.rows * group, 1, 1}`; `group = 32 * ceil(ceil(axis_size / 4) / 32)` block, else `bound.max_threads`; rows sliced by `sk.RowSlices` to fit uint32 thread counts (`stock_logsumexp.zig:30-42`, `stock_kernel.zig:236-245`).
-- Unit `kg_ops_mlx_logsumexp`: Metal 3.2, mode `mlx_stock`, flattened source, prewarmed. Zig caller `logSumExpLastAxis` (`src/mlx_compat/mlx.zig:20716`).
+- `encodeLogSumExp` (runtime): `group = simd_size * ((needed + simd_size - 1) / simd_size)` with `needed = (axis_size + n_reads - 1) / n_reads`, `n_reads = 4`, `simd_size = 32`, when `axis_size <= LOGSUMEXP_LOOPED_LIMIT`; else `bound.max_threads`. Each `sk.RowSlices` slice launches `{s.rows * group, 1, 1}` threads; `RowSlices.next` (`stock_kernel.zig`) caps a slice at `(maxInt(u32) / group_size) & ~15` rows.
+- Unit `kg_ops_mlx_logsumexp` (`qs_mlx_logsumexp.metal.unit`): Metal 3.2, `modes = mlx_stock`, flattened source, `prewarm = mlx_stock`. Zig caller `logSumExpLastAxis` (`src/mlx_compat/mlx.zig`), which copies the input to contiguous unless it is contiguous with last-axis stride 1.
 ## Exactness
 
-- Math mode `mlx_stock` only; body MLX 0.33.0 verbatim. `simd_max`, `fast::exp`, `simd_sum`; an infinite maximum is written as that maximum (`logsumexp.h:43-70`).
+- Math mode `mlx_stock` only; body MLX 0.33.0 verbatim. `simd_max`, `fast::exp`, `simd_sum`; an infinite maximum is written as that maximum (`logsumexp.h`).
 ## Tests
 
-- `stock_binary_two, logsumexp, searchsorted, cross_entropy, random (#1369): kernel names` (`src/tests.zig:14909`); `src/gpu_tests/mlx_compat.zig:14536,14695`.
+- `stock_binary_two, logsumexp, searchsorted, cross_entropy, random (#1369): kernel names` (`src/tests.zig`).
+- `gpu: #547 complex64 floor_divide, logsumexp, softmax, 27 astype pairs, and dtype refusals` and `gpu: #1295 float64 CPU reductions, scans, sort, logsumexp, and non-last-axis softmax` (`src/gpu_tests/mlx_compat.zig`).
 ## Limits
 
-- Last axis only, non-empty input (`mlx.zig:20717-20724`); float32, float16 or bfloat16 only (`stock_logsumexp.zig:45`); `float64` runs on the CPU stream only (`mlx.zig:20759`).
+- `mlx_logsumexp_axes` (`mlx.zig`, runtime) refuses `elemCount() == 0` and uses this kernel only when the axes reduce the last dimension (`reduce_last_dim`) and the input is not complex64; other axes and complex64 run a `max`/`exp`/`sum`/`log` composition. Non-float inputs are cast to float32 first.
+- `encodeLogSumExp` returns `InvalidDType` for any dtype other than float32, float16 or bfloat16. `float64` goes to `runLogSumExpHostF64Axes`, which refuses a GPU stream (`!isCpuStream(s)`).

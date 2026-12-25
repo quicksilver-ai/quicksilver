@@ -45,8 +45,8 @@ The nodes are Metal only (`METAL_ONLY_BACKEND`).
 
 ## Dispatch
 
-- Grid: `(128, M * TOPK, 1)` threadgroups. Width is `N_OUT / NSG = 1024 / 8 = 128`; each threadgroup holds 8 SIMD groups (`NSG = 8`), one output column `n` per SIMD group, `ROWS_SG = 1`.
-- Threadgroup: `(256, 1, 1)` (8 SIMD groups of 32 lanes).
+- Grid: `launchDagMoe06` launches the literal `.{ 128, total_pairs, 1 }` threadgroups. The 128 is `N_OUT / NSG = 1024 / 8`; each threadgroup holds 8 SIMD groups (`NSG = 8`), one output column `n = int(QS_BLOCK_IDX_X()) * NSG + int(sgid)` per SIMD group. The core returns at runtime when `n >= N_OUT`.
+- Threadgroup: `.{ 256, 1, 1 }` (8 SIMD groups of 32 lanes).
 - Threadgroup memory: `0` bytes.
 - Template arguments: none; shape constants come from the loader type.
 - Metal attributes: minimal set (`.metal_attrs = .minimal`).
@@ -55,12 +55,12 @@ The nodes are Metal only (`METAL_ONLY_BACKEND`).
 
 ## Exactness
 
-- Each K block of 256 is split between two half-SIMD groups of 16 lanes (`N_PAIRS256 = K / 512 = 4` steps, each half-group covers 256 K values via 16 lanes × 16 values). Each 16 values are decoded with `metal::dot` on four `float4` pairs in `K` order, then `acc = metal::fma(dot, ws[block], acc)`.
-- The 32-lane `simd_sum(acc)` reduces across the two half-groups; the result is rounded to `bfloat16` once at the store.
+- The loop runs `N_PAIRS256 = K / 512 = 4` steps. In each step the two half-SIMD groups of 16 lanes (`half_sg = lane >> 4`) each take one whole 256-block, `g = step * 2 + half_sg`; a lane covers 16 K values at `k0 = step * 512 + half_sg * 256 + sub * 16`. Each 16 values are decoded with `metal::dot` on four `float4` pairs in `K` order, then `acc = metal::fma(dot_val, ws_row[g], acc)`.
+- The 32-lane `simd_sum(acc)` reduces across both half-groups; the result is rounded to `bfloat16` once at the store.
 - No `top_k` normalization or activation happens here; `y1` is the raw linear output.
-- The graph carries the `qwen4` tag, so it compiles in `mlx_safe` mode.
+- The graph carries the `qwen4` tag, so it compiles in `mlx_safe` mode. A `comptime` block in `packages/groups/qwen4/src/candidates_pr3a.zig` raises `@compileError` if `qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_math_mode` is not `.mlx_safe`.
 - Hook `apply()` is required by the graph check (element granularity); the core body does not call it.
-- The `MOE-06` parity row requires `bits=same` against its pinned control.
+- The `MOE-06` row (`runMoe06` in `packages/groups/qwen4/src/rows.zig`) compares `y1` bit for bit (`h.compareTensorsBitExact`) with the bespoke control. `FUS2_PR3A_OWNERSHIP` gives shape `M16` to `.bespoke`.
 
 ## Tests
 
@@ -69,8 +69,8 @@ The nodes are Metal only (`METAL_ONLY_BACKEND`).
 
 ## Limits
 
-- Fixed served shape: `N_OUT = 1024`, `K = 2048`, `TOPK = 8`, `NSG = 8`. `K` must be a multiple of 512 for the pair loop.
+- Fixed served shape: `kNOut = 1024`, `kK = 2048`, `kTopK = 8` in the loader, `NSG = 8` in the core. There is no assert that `K` is a multiple of 512: `N_PAIRS256 = K / 512` drops any remainder.
 - The weight is assumed to be a plain `int8` tensor with an `[E, N, K]` layout; other HINT formats or transposed layouts are not handled here.
 - The store hook and the loader `apply()` are not called; only their constants matter.
-- `p` (the Params struct) is unused; the graph emits no parameters (`has_params = false`, checked in `candidates_pr3a.zig`).
+- `p` (the Params struct) is unused; the graph emits no parameters. A `comptime` block in `candidates_pr3a.zig` raises `@compileError("PR 3a served-shape candidate must elide Params (zero scalars)")` if `_metal_has_params` is true.
 - Outside `__METAL_VERSION__` the body is empty.

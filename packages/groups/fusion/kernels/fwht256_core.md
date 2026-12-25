@@ -47,15 +47,15 @@ The shared helpers (`splitmix64_sign`, `fwht256_in_reg`, `block256_quant_scale`,
 
 ## Dispatch
 
-- X1 (`Block256MapCore`, `graph_x1_fwht256_quant_i8`): grid `(ceil(total_elems / 256), 1, 1)`, threadgroup `(32, 1, 1)`. One simdgroup of 32 lanes holds 8 elements each in registers (`float v[8]`), with zero threadgroup memory and no barrier. Metal attributes are the minimal profile (`QS_METAL_MIN_ATTRS`: threadgroup id, simdgroup lane, simdgroup index). No function constants. Dispatched by the test in `src/gpu_tests/fusion_x.zig`.
+- X1 (`Block256MapCore`, `graph_x1_fwht256_quant_i8`): one threadgroup per 256-element block (`blk = QS_BLOCK_IDX_X()`), threadgroup `(32, 1, 1)`. The test in `src/gpu_tests/fusion_x.zig` dispatches `(n_blocks, 1, 1)` with `total_elems = n_blocks * 256`. One simdgroup of 32 lanes holds 8 elements each in registers (`float v[8]`), with zero threadgroup memory and no barrier. Metal attributes are the minimal profile (`QS_METAL_MIN_ATTRS`: threadgroup id, simdgroup lane, simdgroup index). No function constants.
 - EPI-01 (`Fwht256Core`): grid `(h_count, m_rows, 1)`, threadgroup `(32, 1, 1)`, attributes `QS_METAL_ATTRS`. Dispatched by `launchEpi01` in `packages/groups/qwen4/src/candidates_pr1b.zig`.
-- X1 is built for all backends and has Metal and CUDA matrix rows (`packages/groups/fusion/src/graphs.zig`). EPI-01 is Metal only.
+- X1 is registered with `ALL_BACKENDS`; `PHASE1_AOT_MATRIX_TAIL` has a Metal and a CUDA row and `DEVICE_SMOKE_GRAPHS_TAIL` a Metal row (`packages/groups/fusion/src/graphs.zig`). EPI-01 is `METAL_ONLY_BACKEND`.
 
 ## Exactness
 
-- Compile mode: X1 is tagged `smoke` in both matrices, so it compiles in `fast` mode for `.fast_lossless`. EPI-01 is tagged `qwen4` and compiles in `mlx_safe`.
+- Compile mode: `pipelineMathMode` (`src/backend/math_mode.zig`) picks it. X1 is tagged `smoke`, for which `groupMathMode` returns `null`, so `fromOrder(.fast_lossless)` gives `fast`. EPI-01 is tagged `qwen4`, for which `groupMathMode` returns `mlx_safe`.
 - FWHT-256 is the same in-register butterfly (`fwht256_in_reg`) followed by a multiply by `0.0625` (`inv_s256 = 0x3D800000`). The sign flip is SplitMix64 bit 0 of `k_global`: X1 uses `k_in_row = (blk % blocks_per_row) * 256 + k_idx`, EPI-01 uses `h * 256 + k_idx`.
-- Scale (X1): `sv = max(amax / 127.0f, floor_s)` with precise divide; `inv = 1.0f / sv`; when any element of the block is non-finite (detected across the simdgroup), `sv` is the canonical qNaN `0x7FC00000` and `out_scales[blk]` receives it.
+- Scale (X1, `block256_quant_scale`): `sv = force_qnan ? qnan_f32() : metal::max(metal::precise::divide(a, 127.0f), floor_s)` with `a = simd_max(amax)`, then `inv = metal::precise::divide(1.0f, sv)`. `force_qnan` is true when any element of the block is non-finite (`qs_simd32_or_u32_precise` across the simdgroup); `sv` is then the canonical qNaN `0x7FC00000` and lane 0 writes it to `out_scales[blk]`.
 - INT8 store: round-to-nearest-even, clamp to `[-127, 127]` (`QuantI8Block256Store`). NaN handling follows the shared helper's Metal policy (`clamp(rint(v), -127, 127)`).
 - EPI-01: `attn_out * sigmoid(q_proj)` via `qs_sigmoid_turbonax`, sign flip, FWHT-256, then BF16 RNE store. The GPU test checks BF16 results against a floor-bounded reference and X1 against exact scale and byte values.
 
@@ -68,8 +68,9 @@ The shared helpers (`splitmix64_sign`, `fwht256_in_reg`, `block256_quant_scale`,
 
 ## Limits
 
-- X1 assumes a threadgroup of one warp (32 lanes) and a row stride that is a multiple of 256 for the CPU reference (`refX1SplitmixSign` refuses other widths); the kernel clips each element index at `total_elems`.
-- X1's store writes `out_i8` directly at `col_idx`; elements at or beyond `total_elems` are skipped.
-- X1 handles `blocks_per_row == 0` by treating every block as block 0.
+- X1 needs a threadgroup of one 32-lane simdgroup; no code checks the threadgroup size (the only lane guard in `Block256MapCore::run` is `if (lane >= 32u) return;`). The kernel returns on `if (blk_base >= p.qs__op_total_elems) return;` and loads `(idx < p.qs__op_total_elems) ? Binding::eval_in(b, p, coord) : 0.0f`.
+- The CPU reference `refX1SplitmixSign` refuses a row stride that is not a multiple of 256 at runtime: `if ((row_stride % 256) != 0) return error.InvalidShape;`.
+- X1's store writes `out_i8` directly at `col_idx`; the core calls it only `if (idx < p.qs__op_total_elems)`.
+- `SplitmixBlockSignHook` computes `blk_in_row = (blocks_per_row != 0u) ? (group_idx % blocks_per_row) : 0u`, so `blocks_per_row == 0` treats every block as block 0.
 - EPI-01's store writes `x_rot` at `row_idx * (group_idx * 256) + head_idx * 256 + col_idx`. The core takes m_rows and h_count from Params and passes them to the hooks in k_idx and group_idx.
 - `Fwht256Core` and `Block256MapCore` have no mask or window; every element of a block is transformed.

@@ -45,10 +45,10 @@ There are 16 GEMV graphs, all built by `makeLin01GemvGraph` in `graphs.zig`. The
 | Graph suffix | Loader | N | K | Block | Row scale | Pair lookahead | M (`kBm`) |
 |---|---|---:|---:|---:|---|---|---:|
 | `qkvi_m1`, `qkvi_m8`, `qkvi_m16` | `Hint8GemvQkvi{M1Pair,M8Base,M16Base}Loader` | 9856 | 2048 | 256 | no | m1 only | 1 / 8 / 16 |
-| `qkvz_m1`, `qkvz_m8`, `qkvz_m16` | `Hint8GemvQkvz{...}Loader` | 12288 | 2048 | 256 | no | m1 only | 1 / 8 / 16 |
-| `oproj_m1`, `oproj_m8`, `oproj_m16` | `Hint8GemvOproj{...}Loader` | 2048 | 4096 | 256 | no | m1 only | 1 / 8 / 16 |
+| `qkvz_m1`, `qkvz_m8`, `qkvz_m16` | `Hint8GemvQkvz{M1Pair,M8Base,M16Base}Loader` | 12288 | 2048 | 256 | no | m1 only | 1 / 8 / 16 |
+| `oproj_m1`, `oproj_m8`, `oproj_m16` | `Hint8GemvOproj{M1Pair,M8Base,M16Base}Loader` | 2048 | 4096 | 256 | no | m1 only | 1 / 8 / 16 |
 | `oproj_rf_m1`, `oproj_rf_m8` | `Hint8GemvOprojRf{M1Pair,M8B128}Loader` | 2048 | 4096 | 256 / 128 | yes | m1 only | 1 / 8 |
-| `ple_kv_m1`, `ple_kv_m8`, `ple_kv_m16` | `Hint8GemvPleKv{...}Loader` | 10240 | 1024 | 256 | no | no | 1 / 8 / 16 |
+| `ple_kv_m1`, `ple_kv_m8`, `ple_kv_m16` | `Hint8GemvPleKv{M1Base,M8Base,M16Base}Loader` | 10240 | 1024 | 256 | no | no | 1 / 8 / 16 |
 | `mtp_fc_m1`, `mtp_fc_m2` | `Hint8GemvMtpFc{M1Pair,M2Base}Loader` | 2048 | 2048 | 256 | no | m1 only | 1 / 2 |
 
 ## Inputs and outputs
@@ -65,7 +65,7 @@ There are 16 GEMV graphs, all built by `makeLin01GemvGraph` in `graphs.zig`. The
 
 | Slot | What it must provide | File that owns the list |
 |---|---|---|
-| `in` (rotate) | A source loader with `QS_STATIC_CONSTEXPR qs_u32 kStaticK` and scalar `apply(ctx)` returning `x[col_idx]`. Three loaders via the `QS_PR3A_DEFINE_ROT_LOADER` macro. | `node_lin01_rot_k1024..k4096_loader` in `packages/groups/fusion/src/graphs.zig` |
+| `in` (rotate) | A source loader with `QS_STATIC_CONSTEXPR qs_u32 kStaticK` and scalar `apply(ctx)` returning `x[col_idx]`. Three loaders via the `QS_PR3A_DEFINE_ROT_LOADER` macro. | `node_lin01_rot_k1024_loader`, `node_lin01_rot_k2048_loader`, `node_lin01_rot_k4096_loader` in `packages/groups/fusion/src/graphs.zig` |
 | `in` (GEMV) | A source loader defining `kBm`, `kN`, `kK`, `kBBlk`, `kIsRowMode`, `kUsePair`, and scalar `apply(ctx)`. Sixteen loaders via the `QS_PR3A_DEFINE_GEMV_LOADER` macro. | `makeLin01GemvGraph` callers in `packages/groups/fusion/src/graphs.zig` |
 | `store` | `Hint8RotateStore` writes `x_rot`; `Hint8GemvStore` writes `y`. Both provide `apply(v, ctx)`. | `node_lin01_rot_store`, `node_lin01_gemv_store` in `packages/groups/fusion/src/graphs.zig` |
 
@@ -75,22 +75,25 @@ All nodes are Metal only. The core reads every operand from its bindings; the `a
 
 | Core | Grid | Threadgroup | Threadgroup memory |
 |---|---|---|---|
-| `Hint8RotateCore` | `(K / 1024, M, 1)` | `(128, 1, 1)` (4 SIMD groups) | 0 bytes |
-| `Hint8GemvCore` | `(ceil(N / BN), 1, 1)` where `BN = 4 * (32 / (BBlk / 16))` (256 for block 256, 128 for block 128) | `(128, 1, 1)` (4 SIMD groups) | 0 bytes |
+| `Hint8RotateCore` | `.{ tgs_x, m_rows, 1 }` with `tgs_x = comptime @divExact(k_dim, 1024)` | `.{ 128, 1, 1 }` (4 SIMD groups) | 0 bytes |
+| `Hint8GemvCore` | `.{ tgs_x, 1, 1 }` with `bn = comptime 4 * @divExact(32, @divExact(b_blk, 16))` and `tgs_x = comptime (n_dim + bn - 1) / bn` (`bn` is 8 output rows for block 256, 16 for block 128) | `.{ 128, 1, 1 }` (4 SIMD groups) | 0 bytes |
+
+- `launchDagLin01Rotate` accepts only `k_dim` 1024, 2048 or 4096; any other value hits `@compileError("unsupported LIN-01 rotate K")`. In the core, a SIMD group returns at runtime when `seg >= NB` (`seg = QS_BLOCK_IDX_X() * NSG + sgi`, `NB = K / 256`).
+- In `Hint8GemvImpl`, rows past `N` are clamped for loads (`n_safe = metal::min(n_row, N - 1)`) and skipped at the store (`if (lk == 0 && live_n)`, `live_n = n_row < N`).
 
 - Template arguments: none at the core level; `Hint8GemvCore` instantiates `Hint8GemvImpl<kBm, kN, kK, kBBlk, kIsRowMode, kUsePair>` from the loader.
 - Metal attributes: minimal set (`.metal_attrs = .minimal`).
 - Chips: Metal only. Both use `simd_shuffle_xor`, `simd_sum` or SIMD group ids.
-- Zig dispatch: `launchDagLin01Rotate` and `launchDagLin01Gemv` in `packages/groups/qwen4/src/candidates_pr3a.zig`. `launchDagLin01Gemv` picks the block `128` when `row_scale` is on and `bm >= 4` and `K % 128 == 0`; otherwise `256`.
+- Zig dispatch: `launchDagLin01Rotate` and `launchDagLin01Gemv` in `packages/groups/qwen4/src/candidates_pr3a.zig`. `launchDagLin01Gemv` sets `b_blk: u32 = if (row_scale and bm >= 4 and (k_dim % 128 == 0)) 128 else 256` for its grid, and picks the graph from `(row_scale, n_dim, k_dim, bm)`; an unknown tuple hits `@compileError("unsupported LIN-01 GEMV served shape")`.
 
 ## Exactness
 
 - `Hint8RotateCore`: each lane owns `RR = 8` values of a 256 block; sign comes from `qs_fwht::splitmix64_sign(k)`, then `qs_fwht::fwht256_in_reg(v, lane)` reduces across the 32 lanes of a SIMD group. Output is stored as `vec<bfloat, 2>` pairs.
-- `Hint8GemvCore` (non-pair): each lane covers 16 K values (`uint4` = 16 `int8`), decodes to `float4`, computes `metal::dot` of four pairs in K order, and `acc = metal::fma(d, ws[b*N + n], acc)`. The `LPR` lanes of a row reduce with `simd_shuffle_xor`; this 16-value chunk order is the `B256F`/`RF` order.
-- Row-mode (`kIsRowMode = true`): the per-block scale is applied as 0.0 inside the loop and the per-row scale `ws[n]` multiplies the sum once at the end. Pair mode (`kUsePair = true`) preloads the next two blocks and scales to hide load latency; the arithmetic order is the same as the base path (block order `b`, then `b+1`).
-- Output is rounded to `bfloat16` once at the store (`bfloat(acc[m] * w_scale)` in row mode).
-- Math mode: the graphs carry the `qwen4` tag, so they compile in `mlx_safe` mode.
-- Parity rows: `LIN-01/rotate_*` and `LIN-01/gemv_*` require `bits=same` against the pinned control.
+- `Hint8GemvCore` (non-pair): each output row has `LPR = BBlk / 16` lanes; each lane covers 16 K values per block (`uint4` = 16 `int8`), decodes to `float4`, computes `metal::dot` of four pairs in K order, and `acc[m] = metal::fma(d, w_scale, acc[m])` with `w_scale = ws[size_t(b) * size_t(N) + size_t(n_safe)]`. The `LPR` lanes of a row reduce with `simd_shuffle_xor` (`for (ushort off = 1; off < ushort(LPR); off <<= 1)`); this 16-value chunk order is the `B256F`/`RF` order.
+- Row mode (`kIsRowMode = true`): the loop adds `acc[m] += d` with no block scale, and the per-row scale `ws[n_row]` multiplies the sum once at the store. Pair mode (`kUsePair = true`) preloads the next two blocks and their scales to hide load latency; the arithmetic order is the same as the base path (block `b`, then `b + 1`).
+- Output is rounded to `bfloat16` once at the store (`bfloat(acc[m] * w_scale)` in row mode, `bfloat(acc[m])` otherwise).
+- Math mode: the graphs carry the `qwen4` tag, so they compile in `mlx_safe` mode. A `comptime` block in `packages/groups/qwen4/src/candidates_pr3a.zig` raises `@compileError` if any of the 19 graphs' `_metal_math_mode` is not `.mlx_safe`, or if one emits a `Params` binding.
+- The `LIN-01` row (`runLin01Part` in `packages/groups/qwen4/src/rows.zig`) compares outputs bit for bit (`h.compareTensorsBitExact`) with the bespoke control.
 
 ## Tests
 
@@ -101,7 +104,7 @@ All nodes are Metal only. The core reads every operand from its bindings; the `a
 ## Limits
 
 - Shapes are fixed: each GEMV graph accepts one served `(N, K, bm)` tuple. A new shape needs a new loader and graph (`launchDagLin01Gemv` fails to compile for an unknown tuple).
-- `K` must be a multiple of `BBlk` and `M` is the loader's `kBm` (1, 2, 8 or 16); the batch loop is fully unrolled over `Bm`.
+- There is no assert that `K` is a multiple of `BBlk`: `Hint8GemvImpl` computes `nb = K / BBlk` and drops any remainder. All served loaders use a `K` that divides evenly. `M` is the loader's `kBm` (1, 2, 8 or 16); the batch loop is fully unrolled over `Bm`.
 - The weight is assumed to be `int8` row-major with the scales in the layouts above; row-mode `ws` is `[N]` and block mode `ws` is `[nb, N]`.
 - The cores read buffers directly; `apply()` in the loaders and stores is not called.
 - Outside `__METAL_VERSION__` the bodies are empty.

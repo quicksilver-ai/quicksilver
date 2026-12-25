@@ -15,21 +15,23 @@ flowchart LR
   lb --> mma
   mma --> st["store_result / store_result_safe"]
   st --> c["C [batch, M, N]"]
-```## Inputs and outputs
+```
+## Inputs and outputs
 | Buffer | Type | Shape | Layout |
 |---|---|---|---|
 | `A` (0), `B` (1), `C` (3) | half, bfloat16_t, float | `[M, K]`, `[K, N]`, `[batch, M, N]` | Strided `lda`, `ldb`; `C` row-major, segment `tid.z` at `tid.z * batch_stride_d`. |
-| `segments` (2) | uint32 | `[batch, 2]` if `segments_contiguous`, else `[batch + 1]` | `(k_start, k_end)` pairs or shared boundaries. |
+| `segments` (2) | uint32 or int32 (others cast to uint32) | `[batch, 2]` if `segments_contiguous`, else `[batch + 1]` | `(k_start, k_end)` pairs or shared boundaries. |
 | `params` (4) | `GEMMParams` | one struct | `swizzle_log = 0`, `gemm_k_iterations_aligned = 0`, `batch_ndim = 0`; owner `stock_route.zig`. |
 ## Parts that can be swapped
 None. One template `segmented_mm<T, BM, BN, BK, WM, WN, transpose_a, transpose_b>`. Names: `SEG_PLAIN_KERNELS` in `stock_matmul_ext.zig`.
 ## Dispatch
 - Names `steel_segmented_mm_{nn,nt,tn,tt}_{dtype}_{dtype}_bm{BM}_bn{BN}_bk{BK}_wm{WM}_wn{WN}` for tiles `64x64x16 wm2 wn2`, `64x64x16 wm1 wn2`, `64x32x32 wm2 wn2`, `32x64x16 wm1 wn2`, `32x32x16 wm2 wn2`.
-- Grid `{tiles_n, tiles_m, batch_size_out}`; threadgroup `{32, WN, WM}`. Function constants `segments_contiguous` 199, `align_M` 200, `align_N` 201.
-- Metal 3.2, unit `kg_ops_mlx_steel_gemm_segmented`; `planSegmentedMm`, `encodeSegmentedMm` in `stock_matmul_ext.zig`, mode `mlx_stock`.
+- `planSegmentedMm` without NAX: tile from `steelTileForDev`; grid `{ceilDiv(n, bn), ceilDiv(m, bm), batch_size_out}`; threadgroup `{32, wn, wm}`. Function constants `segments_contiguous` 199, `align_M` 200, `align_N` 201.
+- Metal 3.2, unit `kg_ops_mlx_steel_gemm_segmented`; `encodeSegmentedMm` in `stock_matmul_ext.zig`.
 ## Exactness
-Math mode `mlx_stock`; float32 accumulation. Must match stock MLX 0.33.0 bit for bit (parity rows `segmented_mm.*`, `scripts/abi/cases/matmul.tsv`).
+Math mode `mlx_stock` (`qs_mlx_steel_gemm_segmented.metal.unit`); float32 accumulation. Must match stock MLX 0.33.0 bit for bit (parity rows `segmented_mm.*`, `scripts/abi/cases/matmul.tsv`).
 ## Tests
-- `stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gather_mm routing` in `src/tests.zig`; `gpu: #667 segmented matmul 0-ULP` in `src/gpu_tests/matmul.zig`; `gpu: #1295 float64 Bucket B ops (... segmented_mm ...)` in `src/gpu_tests/mlx_compat.zig`.
+- `stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gather_mm routing` in `src/tests.zig`; `gpu: #667 segmented matmul 0-ULP` in `src/gpu_tests/matmul.zig`.
+- `gpu: #1295 float64 Bucket B ops (scatter, slice updates, conv_transpose, segmented_mm, random, fast, dequantize)` in `src/gpu_tests/mlx_compat.zig`: float64 runs on the CPU stream and the GPU call fails.
 ## Limits
-Segment ranges must satisfy `0 <= start <= end <= K` (no clamp). At least one segment per batch entry. NAX sibling: `qs_mlx_steel_gemm_segmented_nax.metal`.
+Used when `planSegmentedMm` finds `use_nax = call.supports_nax and (call.enable_tf32 or call.dtype != .float32)` false; otherwise `qs_mlx_steel_gemm_segmented_nax.metal`. `segDims` (runtime) returns `error.InvalidShape` when `d.m == 0 or d.n == 0 or d.k == 0 or d.batch == 0`; `mlx_segmented_mm` answers empty batch, `M` or `N` with an empty output and `K == 0` with zeros before that. Segment values are not checked or clamped.

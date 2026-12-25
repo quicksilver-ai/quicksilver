@@ -8,7 +8,7 @@ Not built from the KGDAG yet.
 
 ```mermaid
 flowchart LR
-  x["x dtype [B, M, K]"] --> qmv["QMV 64 threads<br/>2 simdgroups x 4 rows"]
+  x["x dtype [B, M, K]"] --> qmv["QMV 64 threads<br/>2 simdgroups x 4 output columns"]
   w["w u8 packed [B, N, K*4/8]"] --> qmv
   sc["scales e8m0 or e4m3 [B, N, K/gs]"] --> qmv
   gs["gscale f32 (nvfp4)"] --> qmv
@@ -47,10 +47,10 @@ flowchart LR
 | `scales` | u8 e8m0 (MXFP8/4) or e4m3 (NVFP4) | `[..., N, K/32]` or `K/16` | One byte per group |
 | `gscale` | f32 | 1 element (per expert for gather) | NVFP4 global scale, divided by `448 * 6` |
 | `y` | same as x (f32 for widen) | `[B, M, N]` | Row-major |
-| `lhs_idx`, `rhs_idx` (gather) | int32 or uint32 | `[M_batch]` | Select input batch and expert; negative int32 wraps by `+ bound` |
+| `lhs_idx`, `rhs_idx` (gather) | int32 or uint32 | `[M_batch]` | Select input batch and expert. `qs_read_gather_idx` clamps uint32 with `min(idx[pos], bound - 1u)`; an int32 gets `if (v < 0) v += int(bound)`, then `clamp(v, 0, int(bound) - 1)` |
 | `a`, `b` (widen) | bf16, f16, f32 | `a [M, K]`, `b [N, K]` | Row-major; output `y f32 [M, N]` |
 
-Four parameter structs (`QsMxfpQmvParams` 48 bytes, `QsMxfpQmmNaxParams` 32, `QsMxfpGatherQmmParams` 48, `QsGemmNtWidenParams` 32) are ABI-checked in `src/mlx_mxfp.zig`.
+Four parameter structs (`QsMxfpQmvParams` 48 bytes, `QsMxfpQmmNaxParams` 32, `QsMxfpGatherQmmParams` 48, `QsGemmNtWidenParams` 32) are checked at compile time in `src/mlx_mxfp.zig` (`if (@sizeOf(QsMxfpQmvParams) != 48) @compileError("QsMxfpQmvParams ABI size mismatch");` and the same for the other three).
 
 ## Parts that can be swapped
 
@@ -58,17 +58,18 @@ Not built from the KGDAG, so no slots. The entry list is `MXFP_ENTRIES` in `pack
 
 ## Dispatch
 
-- QMV: grid `(M or 1, ceil(N/8), B)`, TG `(64, 1, 1)`. `_multi_RM` uses grid `(1, ceil(N/8), B)` and folds `RM` rows per threadgroup (MXFP8 `RM` 2..10, MXFP4 `RM` 2..8).
-- Gather QMM: grid `(M_batch * R, ceil(N/8), 1)`, TG 64.
-- NAX QMM: 64x64, TG 128, double-buffered `smB[2][64*40]` bf16 (10 KiB) for `qs_mxfp8_qmm_nax`, `qs_mxfp4_qmm_nax`, `qs_nvfp4_qmm_nax`; 128x64x64, TG 256, single `smB[64*72]` (9 KiB) for `qs_mxfp8_qmm_nax_128x64_bk64_8sg`; 64x128x32, TG 256, `smB0/smB1[128*40]` (20 KiB) for `qs_mxfp8_qmm_nax_64x128`. Grid `(tiles_m, tiles_n, B)` or swizzled `(tiles_n * tile, ceil(tiles_m/tile), B)` when `swizzle_log > 0`.
-- NAX widening: `qs_gemm_nt_widen[_f16|_f32]` grid `(tiles_m, tiles_n, 1)` TG 128; `qs_gemm_nt_widen_mixed` widens into threadgroup `smA/smB[64*36]` float (18 KiB), same grid and TG. Fallback: grid `(M, ceil(N/8), 1)` TG 64.
-- Template arguments: `qs_mx8_qmv_multi_impl<RM>`, `qs_mx4_qmv_multi_impl<RM>`, `qs_gemm_nt_widen_same_impl<T>`. NAX code is guarded by `__METAL_VERSION__ >= 400`.
+- QMV (`qmvWithCaller`): grid `(grid_m, ceilDiv(N, 8), B)`, TG `(64, 1, 1)`. `grid_m = 1` for the `_multi_RM` kernels, which MXFP8 picks for `M` 2..10 and MXFP4 for `M` 2..8; otherwise `grid_m = M`. NVFP4 always uses `qs_nvfp4_qmv`.
+- Gather QMM (`gatherQmmWithCaller`): grid `(total_m, ceilDiv(params.N, 8), 1)` with `total_m = M_batch * R`, TG `(64, 1, 1)`.
+- NAX QMM (`qmmNaxWithCaller`): 64x64, TG 128, double-buffered `smB[2][64 * SMB_STRIDE]` bf16 with `SMB_STRIDE = 40u` (10 KiB) for `qs_mxfp8_qmm_nax`, `qs_mxfp4_qmm_nax`, `qs_nvfp4_qmm_nax`; 128x64, TG 256, single `smB[64 * SMB_STRIDE]` with `SMB_STRIDE = 72u` (9 KiB) for `qs_mxfp8_qmm_nax_128x64_bk64_8sg`; 64x128, TG 256, `smB0`, `smB1[128 * SMB_STRIDE]` with `SMB_STRIDE = 40u` (20 KiB) for `qs_mxfp8_qmm_nax_64x128`. Grid `(tiles_m, tiles_n, B)`, or `(tiles_n * tile, ceilDiv(tiles_m, tile), B)` with `tile = 1 << swz` when `resolveSwizzleLog(tiles_m, tiles_n) > 0`.
+- MXFP8 NAX tile choice (run time, `qmmNaxWithCaller`): `qs_mxfp8_qmm_nax_128x64_bk64_8sg` when `M >= 128 and N >= 64 and (K % 64) == 0` and `B * ceilDiv(M, 128) * ceilDiv(N, 64) >= 240`; else `qs_mxfp8_qmm_nax_64x128` when `M >= 64 and N >= 128` and `B * ceilDiv(M, 64) * ceilDiv(N, 128) >= 160`; else `qs_mxfp8_qmm_nax`.
+- NAX widening (`gemmNtWidenWithCaller`): `qs_gemm_nt_widen`, `_f16`, `_f32` when `a.dtype == b.dtype`, else `qs_gemm_nt_widen_mixed`, which widens into threadgroup `smA`, `smB[64 * SM_STRIDE]` float with `SM_STRIDE = 36u` (18 KiB). Grid `(tiles_m, tiles_n, 1)` over 64x64 tiles (swizzled as above), TG `(128, 1, 1)`. Fallback `qs_gemm_nt_widen_fallback`: grid `(M, ceilDiv(N, 8), 1)`, TG `(64, 1, 1)`.
+- Template arguments: `qs_mx8_qmv_multi_impl<RM>`, `qs_mx4_qmv_multi_impl<RM>`, `qs_gemm_nt_widen_same_impl<T>`. NAX code is compiled only under `#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)`.
 - Chips: Metal 4.0 NAX for `_nax` and `_widen*` entries; Metal 3.2 for QMV, gather and fallback.
 - Zig dispatch: `qmv`, `qmm`, `qmmNax`, `gatherQmm`, `affineQmvRowInv`, `gemmNtWiden`, `gemmNtWidenFallbackForTest` in `src/mlx_mxfp.zig`.
 
 ## Exactness
 
-- Math mode: `mlx_safe` is the primary mode in `qs_mxfp.metal.unit` (also `fast`, `mlx_stock`); `bundle` resolves via `resolveOrderMode`.
+- Math mode: the sidecar `qs_mxfp.metal.unit` declares `modes = mlx_safe, fast, mlx_stock` with `mlx_safe` primary. `bundle` calls `resolveOrderMode(caller, order, metal_units.primaryMode(.qs_mxfp))`: native `fast_lossless` compiles `fast`, native `mlx` compiles `mlx_safe`, and `mlx_abi` callers compile `mlx_stock`.
 - Fixed K traversal: 8 lanes (`kl = lane & 7`) take groups `g = kl; g < ng; g += 8`, sum in FP32 per 32-element group, multiply by the group scale, then reduce with `simd_shuffle_down(4, 2, 1)` (MXFP/NVFP4 QMV and gather QMM) or `simd_shuffle_xor(4, 2, 1)` (affine row-inv). Zero float atomics.
 - E2M1 decode is `qs_fmt_e2m1x2_x2m14(w32, k) * 16384.0f`; NVFP4 multiplies by `gscale / (448.0f * 6.0f)` at the end of the row (per expert `gscale[e]` in gather).
 - `_multi_RM` keeps the per-row instruction sequence and reduction of the `M = 1` kernel, documented as 0-ULP identical across M for MXFP8 and MXFP4.
@@ -84,7 +85,11 @@ Not built from the KGDAG, so no slots. The entry list is `MXFP_ENTRIES` in `pack
 
 ## Limits
 
-- K must be a multiple of the group size (32 for MXFP8/MXFP4, 16 for NVFP4). `qs_affine_qmv_row_inv` requires `group_size >= 8`, a multiple of 8, dividing K.
-- `qs_mxfp8_qmm_nax_128x64_bk64_8sg` loops over `nk64 = (K >> 5) >> 1` blocks of 64, so it needs `K % 64 == 0`; its aligned fast path runs only when `m_len == 128 && n_len == 64`.
-- `qs_gemm_nt_widen_mixed` widens through threadgroup memory; same-dtype kernels use `tensor<device T>` directly. Inputs bf16, f16 or f32.
-- NAX entries need Metal 4.0; on other devices `mlx_mxfp.zig` falls back to `qs_gemm_nt_widen_fallback` or the QMV kernels.
+- Run-time refusals in `src/mlx_mxfp.zig`, all `Error.InvalidShape`:
+  - `qmvWithCaller`, `qmmNaxWithCaller`, `gatherQmmWithCaller`: `K == 0 or (K % mode.groupSize()) != 0`, with `groupSize()` 32 for MXFP8/MXFP4 and 16 for NVFP4. `gatherQmmWithCaller` also refuses `params.E == 0 or params.lhs_batches == 0`.
+  - `affineQmvRowInvWithCaller`: `group_size < 8 or (group_size % 8) != 0 or (K % group_size) != 0`.
+  - `computeWeightK`: `k == 0 or k > std.math.maxInt(i32) or (k % mode.groupSize()) != 0`, with `k = last_dim * 4` (MXFP8) or `* 8` (MXFP4/NVFP4) for `uint32` weights.
+- `qmvWithCaller` returns `Error.InvalidDType` when `x.dtype != y.dtype`; `dtypeCode` accepts only f32, bf16 and f16. `gemmNtWidenWithCaller` returns `Error.InvalidDType` unless `y.dtype == .float32`.
+- `qs_mxfp8_qmm_nax_128x64_bk64_8sg` loops over `nk64 = ng32 >> 1` with `ng32 = K >> 5` and has no `K` check of its own; `qmmNaxWithCaller` picks it only when `(K % 64) == 0`. Its aligned fast path runs only when `m_len == 128 && n_len == 64`.
+- `qs_gemm_nt_widen_mixed` widens through threadgroup memory; same-dtype kernels use `tensor<device T>` directly.
+- NAX fallbacks (run time): `qmmWithCaller` calls the NAX path only when `M > 10 and dev.info.supportsNax() and x.dtype == .bfloat16 and y.dtype == .bfloat16`, else QMV; `qmmNaxWithCaller` itself falls back to QMV when `!dev.info.supportsNax() or x.dtype != .bfloat16 or y.dtype != .bfloat16`; `gemmNtWidenWithCaller` takes `.nax` when `dev.info.supportsNax()`, else `qs_gemm_nt_widen_fallback`.

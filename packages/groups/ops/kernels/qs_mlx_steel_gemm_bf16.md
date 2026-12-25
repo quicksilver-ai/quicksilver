@@ -13,22 +13,23 @@ flowchart LR
   mma --> epi["epilogue: optional C add"]
   epi --> st["store_result / store_result_safe"]
   st --> d["D bfloat16 [M, N]"]
-```## Inputs and outputs
+```
+## Inputs and outputs
 | Buffer | Type | Shape | Layout |
 |---|---|---|---|
 | `A` (0), `B` (1) | bfloat16 | `[M,K]`/`[K,M]` (`transpose_a`), `[K,N]`/`[N,K]` (`transpose_b`) | Strided `lda`, `ldb`. |
 | `C` (2), `addmm_params` (5) | bfloat16, `GEMMAddMMParams` | `[M,N]` | Only when `use_out_source` (100) is true; `ldc`, `fdc`. |
 | `D` (3), `params` (4), batch meta (6, 7) | bfloat16, `GEMMParams`, int32/int64 | `[M,N]`, one struct, batch rank | `GEMMParams` owner: `stock_route.zig`; batch meta bound only when `has_batch` (10). |
 ## Parts that can be swapped
-None at dispatch: closed lists `fused_names`, `splitk_names` in `MatmulContracts(bfloat16)` (`stock_route.zig`). Function constants: `has_batch` 10, `use_out_source` 100, `do_axpby` 110, `align_M` 200, `align_N` 201, `align_K` 202.
+None at dispatch: closed lists `fused_names`, `splitk_names` in `MatmulContracts(bfloat16)` (`stock_route.zig`). Fused function constants (`SteelFusedPlan.fnConstants`): `has_batch` 10, `use_out_source` 100, `do_axpby` 110, `align_M` 200, `align_N` 201, `align_K` 202. The non-NAX split-K plan sets `use_fn_constants = false`, so it passes none.
 ## Dispatch
 - Fused names `steel_gemm_fused_{nn,nt,tn,tt}_bfloat16_bfloat16_bm{BM}_bn{BN}_bk{BK}_wm{WM}_wn{WN}` for tiles `64x64x16 wm2 wn2`, `64x64x16 wm1 wn2`, `64x32x32 wm2 wn2`, `32x64x16 wm1 wn2`, `32x32x16 wm2 wn2`.
 - Split-K `steel_gemm_splitk_{t}_bfloat16_float32_bm{16,32}_bn{16,32}_bk16_wm2_wn2_MN_{t,n}aligned_K_{t,n}aligned` (64 names); accum `steel_gemm_splitk_accum_bfloat16_float32[_axbpy]`.
-- Grid: fused `{tn * 2^swizzle_log, ceil(tm / 2^swizzle_log), batch_size_out}`, threadgroup `{32, WN, WM}`; split-K `{tiles_n, tiles_m, split_k_partitions}`, threadgroup `{32, 2, 2}`; accum threads `{N, M, 1}` with `getBlockDims2d`. Metal 3.2, unit `kg_ops_steel_gemm_bf16`; `encodeMatmul` in `stock_route.zig`, mode `mlx_safe`.
+- Grid (all from `routeMatmul`): fused `{tn << swizzle_log, ceil(tm / (1 << swizzle_log)), batch_size_out}` with `swizzle_log = 0` without NAX, threadgroup `{32, wn, wm}`; split-K `{tn, tm, split_k_partitions}`, threadgroup `{32, 2, 2}`; accum `launchThreads({N, M, 1}, getBlockDims2d(N, M, max_tg_threads))` in `encodeMatmul`. Metal 3.2, unit `kg_ops_steel_gemm_bf16`.
 ## Exactness
-Math mode `mlx_safe`; float32 accumulation, bfloat16 store; split-K partitions summed in order. Must match stock MLX 0.33.0 (parity rows `matmul_mn` bfloat16, `scripts/abi/cases/matmul.tsv`).
+Math mode `mlx_safe` (`modes` in `qs_mlx_steel_gemm_bf16.metal.unit`); float32 accumulation, bfloat16 store; split-K partitions summed in order. Must match stock MLX 0.33.0 (parity rows `matmul_bf16.mn_*`, `scripts/abi/cases/matmul.tsv`).
 ## Tests
 - `stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)` and `stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)` in `src/tests.zig`.
-- `gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a wider array` in `src/gpu_tests/matmul.zig`; `gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, not bf16` in `src/gpu_tests/mlx_compat.zig`. No test names this file directly.
+- `gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a wider array` in `src/gpu_tests/matmul.zig`. No test names this file directly.
 ## Limits
-bfloat16 non-NAX only. `m` or `n` below 2 is refused by `routeMatmul` unless the caller allows unit dimensions. Split-K only when `batch_size_out == 1`, non-NAX, and tile count and `K` are large enough (`routeMatmul` case 1).
+bfloat16 non-NAX only. `routeMatmul` (runtime) returns `.invalid` when `call.m < min_m or call.n < min_n or call.k <= 0`, with `min_m = 1` if `allow_unit_mn or allow_m1`, `min_n = 1` if `allow_unit_mn`, else 2. Split-K (case 1) needs `batch_size_out == 1`, no NAX, and `tm16 * tn16 <= min_tmn_threshold and tk16 >= 8 and call.k >= @max(call.m, call.n)` (16-wide tile counts; threshold 2048 on `'s'`/`'d'`, else 1024); partitions `splitKPartitionsNonNax(min(tk16 / (tm32 * tn32), 32))`, a power of two in 2..32; `.invalid` when `split_k_partitions * m * n` overflows `i32`.

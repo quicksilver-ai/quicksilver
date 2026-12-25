@@ -7,7 +7,7 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  call["mlx_masked_scatter"] --> enc["encodeMaskedScatter (src/mlx_compat/stock_indexing.zig:1770)"]
+  call["mlx_masked_scatter"] --> enc["encodeMaskedScatter (src/mlx_compat/stock_indexing.zig)"]
   enc --> unit["unit kg_ops_mlx_indexing_masked_scatter"]
   unit --> vend["indexing/masked_scatter.h (vendored)"]
 ```
@@ -24,14 +24,14 @@ flowchart LR
 None. Kernels `masked_assign_<type>_true` and `masked_assign_<type>_false` for 12 data types.
 ## Dispatch
 
-- Kernel name `masked_assign_<type>_<true|false>` from `src.row_contiguous`; grid `{mask_total, 1, 1}`; threadgroup `get_block_dims_common(total, 1, 1, 10)` (`stock_indexing.zig:723-730`).
-- Always precompiled (`stock_indexing.zig:739`). Unit `kg_ops_mlx_indexing_masked_scatter`: Metal 3.2, mode `mlx_stock`, flattened source.
+- `decideMaskedScatter` (`stock_indexing.zig`): kernel name `masked_assign_<type>_<true|false>` from `src.row_contiguous`; `total = std.math.cast(u32, mask_total)`; threadgroup `get_block_dims_common(total, 1, 1, 10)`. `encodeMaskedScatter` launches grid `{total, 1, 1}`.
+- Always precompiled (`.unit = .kg_ops_mlx_indexing_masked_scatter`, no JIT tail). Unit `kg_ops_mlx_indexing_masked_scatter`: Metal 3.2, mode `mlx_stock`, flattened source.
 ## Exactness
 
-- Math mode `mlx_stock` only; body MLX 0.33.0 verbatim. An out-of-range `scatter_offsets[idx]` is skipped with a debug log (`masked_scatter.h:24-28`); results match stock MLX bit for bit.
+- Math mode `mlx_stock` only; body MLX 0.33.0 verbatim. An out-of-range `scatter_offsets[idx]` is skipped with a debug log (`masked_scatter.h`); results match stock MLX bit for bit.
 ## Tests
 
-- `gpu: #1369 stock scatter_add_axis (f32, bf16, i32) + scatter* + masked_scatter + JIT tail counter` (`src/gpu_tests/mlx_compat.zig:2040`); `gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views` (`src/gpu_tests/mlx_compat.zig:9362`); `src/tests.zig:15422`.
+- `gpu: #1369 stock scatter_add_axis (f32, bf16, i32) + scatter* + masked_scatter + JIT tail counter` (`src/gpu_tests/mlx_compat.zig`); `gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views` (`src/gpu_tests/mlx_compat.zig`, item 7); `stock_indexing (#1369): decideGather, decideGatherAxis, decideScatterAxis, decideScatter, decideMaskedScatter` (`src/tests.zig`).
 ## Limits
 
-- `mask_dim0 <= 0`, scalar `src`, `src.shape[0] <= 0` or `mask_total` above uint32 are refused (`stock_indexing.zig:722-723`). The caller copies `dst` to `out` and computes the offsets first (`:1768-1769`).
+- Run-time checks in `decideMaskedScatter`: `mask_dim0 <= 0 or src.ndim == 0 or src.shape[0] <= 0` returns `InvalidShape`, and so does `mask_total` that does not fit u32. The caller copies `dst` to `out` and computes the offsets (exclusive uint32 cumsum of the mask) before `encodeMaskedScatter`.

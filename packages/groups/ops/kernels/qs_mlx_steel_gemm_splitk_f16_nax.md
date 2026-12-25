@@ -6,13 +6,14 @@ Stock MLX, kept as it is on purpose.
 Real steps: pass 1 writes float32 partials per K partition; `memoryBarrierBuffers`; pass 2 sums the partitions in order into `D`.
 ```mermaid
 flowchart LR
-  a["A float16 [M, K]"] --> p1["pass 1<br/>gemm_splitk_nax<br/>partition tid.z"]
+  a["A float16 [M, K]"] --> p1["pass 1<br/>gemm_splitk_nax<br/>partition tid_z"]
   b["B float16 [K, N]"] --> p1
   p1 --> part["partials float32<br/>[split_k_partitions, M, N]"]
   part --> bar["memoryBarrierBuffers"]
   bar --> p2["pass 2<br/>steel_gemm_splitk_accum"]
   p2 --> d["D float16 [M, N]"]
-```## Inputs and outputs
+```
+## Inputs and outputs
 | Buffer | Type | Shape | Layout |
 |---|---|---|---|
 | `A` (0), `B` (1) | float16 | `[M, K]`/`[K, M]`, `[K, N]`/`[N, K]` | `lda`, `ldb`; A moved to `k_start`. |
@@ -26,12 +27,12 @@ flowchart LR
 | Function constants | `align_M` 200, `align_N` 201 | `SteelSplitKPlan.fnConstants` (`use_fn_constants = true`) |
 ## Dispatch
 - Names `steel_gemm_splitk_nax_{nn,nt,tn,tt}_float16_float32_bm{BM}_bn{BN}_bk{BK}_wm{WM}_wn{WN}` for tiles `64x64x256 wm2 wn2`, `128x128x512 wm4 wn4`, `128x64x512 wm4 wn2`, `64x128x512 wm2 wn4`.
-- Selection (`routeMatmul`, case 3): same as bfloat16 split-K NAX: `K >= 3 * max(M, N)` or (`max(M, N) <= 1024` and `K > 2 * max(M, N)`), `batch_size_out == 1`, `use_nax` true.
-- Grid `{tiles_per_partition * split_k_partitions, 1, 1}`; threadgroup `{32, WN, WM}`. Metal 4.0, unit `kg_ops_steel_gemm_splitk_f16_nax`, `prewarm = mlx_safe`; mode `mlx_safe`.
+- Selection (`routeMatmul`, case 3, runtime), the same rules as `qs_mlx_steel_gemm_splitk_bf16_nax.md`: `use_nax and call.batch_size_out == 1` and `k64 >= 3 * max_mn or (max_mn <= 1024 and k64 > 2 * max_mn)`; tile and `part_size` from `m`, `n`, `k` and the device class; `split_k_partitions = ceil(k / part_size)`.
+- Grid `{(tn << swizzle_log) * ceil(tm / (1 << swizzle_log)) * split_k_partitions, 1, 1}`; threadgroup `{32, wn, wm}`. Metal 4.0, unit `kg_ops_steel_gemm_splitk_f16_nax`.
 ## Exactness
-Math mode `mlx_safe`; float32 partials, partitions summed in order by pass 2. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f16.mn_splitk_*`, `scripts/abi/cases/matmul.tsv`).
+Math mode `mlx_safe`, prewarmed in `mlx_safe` (`qs_mlx_steel_gemm_splitk_f16_nax.metal.unit`); float32 partials, partitions summed in order by pass 2. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f16.mn_splitk_*`, `scripts/abi/cases/matmul.tsv`).
 ## Tests
-- `stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)` in `src/tests.zig`.
-- `#1477 prewarm: build-generated manifest, SCHEDULE ordering, device filtering, and QS_NO_PREWARM opt-out` in `src/tests.zig` (`steel_gemm_splitk_nax_nt_float16_float32_bm64_bn64_bk256_wm2_wn2`); parity rows `matmul_f16.mn_splitk_*`.
+- `stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)` in `src/tests.zig` (route classes; its `.splitk_nax` cases use bfloat16).
+- `#1477 prewarm: build-generated manifest, SCHEDULE ordering, device filtering, and QS_NO_PREWARM opt-out` in `src/tests.zig` covers the prewarm `SCHEDULE` in `src/mlx_compat/prewarm.zig`, which lists `steel_gemm_splitk_nax_nt_float16_float32_bm64_bn64_bk256_wm2_wn2`; parity rows `matmul_f16.mn_splitk_*`.
 ## Limits
-NAX only; non-NAX split-K uses `qs_mlx_steel_gemm_f16.metal`. `batch_size_out == 1` only. `split_k_partitions * M * N` must fit in `i32`.
+NAX only; non-NAX split-K uses `qs_mlx_steel_gemm_f16.metal`. `routeMatmul` returns `.invalid` when `part_size <= 0` or when `std.math.mul(i32, split_k_partitions, m * n)` overflows.

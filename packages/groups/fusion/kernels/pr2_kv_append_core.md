@@ -50,8 +50,8 @@ The loader's `kStaticD` is the only value the core reads from its slots. Both no
 
 ## Dispatch
 
-- Grid: `(ceil((bh_cnt * new_len * 32) / 256), 1, 1)` threadgroups. The 32 is `kStaticD / 8`, the number of `uint4` vectors per row.
-- Threadgroup: `(256, 1, 1)`.
+- Grid: `launchDagKit02` computes `total_v4: u32 = bh_cnt * new_len * 32` and `ntgs: u32 = (total_v4 + 255) / 256`, and launches `.{ ntgs, 1, 1 }` threadgroups. The 32 is `kStaticD / 8`, the number of `uint4` vectors per row. In `KvPairAppendCore::run`, a thread returns at runtime when `tid >= total_v4`.
+- Threadgroup: `.{ 256, 1, 1 }`, set by `launchDagKit02`.
 - Threadgroup memory: `0` bytes (`smem_bytes = 0`).
 - Template arguments: none. `V4_PER_ROW = D_STATIC / 8 = 32` is used as a power of two (`tid & (V4_PER_ROW - 1)`, `tid >> 5`).
 - Metal attributes: full set (`.metal_attrs = .full`).
@@ -62,8 +62,8 @@ The loader's `kStaticD` is the only value the core reads from its slots. Both no
 
 - No arithmetic: each thread moves one `uint4` of K and one `uint4` of V by raw bits, so the copy is bit-identical to its input.
 - Row index: `s = 0` when `new_len == 1`; otherwise `s = row % new_len` and `bh = row / new_len`. The destination vector is `(bh * cap + seq_off + s) * 32 + v4_col`.
-- The graph carries the `qwen4` group tag, so it compiles in `mlx_safe` mode; the copy does not depend on it.
-- The `KIT-02` parity row requires `bits=same` against its pinned control.
+- The graph carries the `qwen4` group tag, so it compiles in `mlx_safe` mode; the copy does not depend on it. A `comptime` block in `packages/groups/qwen4/src/candidates_pr2.zig` raises `@compileError` if `qwen4_kit02_kv_pair_append_d256_metal_math_mode` is not `.mlx_safe`.
+- The `KIT-02` row (`runKit02` in `packages/groups/qwen4/src/rows.zig`) compares the first `prefix_len + t_new` rows of each head of K and V byte for byte against the `launchKvAppend4D` control.
 
 ## Tests
 
@@ -72,8 +72,8 @@ The loader's `kStaticD` is the only value the core reads from its slots. Both no
 
 ## Limits
 
-- `D` is fixed at 256. The `tid >> 5` and `& 31` split assumes `V4_PER_ROW == 32`, so another width would need its own core.
-- No bounds check against `cap`, `new_len` or `seq_off`; the caller must supply a destination that fits.
+- `D` is fixed at 256 (`kStaticD = 256u` in `KvPairAppendLoaderD256`). The core hard-codes `row = tid >> 5u` with no assert that `V4_PER_ROW == 32`, so another width would need its own core.
+- No bounds check against `cap`, `new_len` or `seq_off` in the core or in `launchDagKit02`; the caller must supply a destination that fits. The only runtime guard is `tid >= total_v4`.
 - Only contiguous K and V caches are handled. Paged or strided layouts are out of scope.
 - Outside `__METAL_VERSION__` the body is empty; there is no CPU path in the core.
 - The hook `apply()` functions are not called by this core, so swapping them changes only what the graph checker sees.

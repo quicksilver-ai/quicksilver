@@ -19,7 +19,7 @@ flowchart LR
   sync --> sout["sync_out buffer<br/>i32[1]"]
 ```
 
-The same core and slots serve the four graphs of the file's hooks: `graph_drf07_pool_import` (`RingPoolImportLoader`, mode 1), `graph_drf07_ring_export` (`RingPoolExportLoader`, `RingKvStore` without the sync epilogue, mode 2), `graph_drf07_ring_copy_sync` (`RingKvLoader`, mode 0), and `graph_drf06_ring_write_inplace` (`RingWriteInplaceLoader`, mode 3). All four are in both matrices with tag `qwen4`.
+The same core and slots serve the four graphs of the file's hooks: `graph_drf07_pool_import` (`RingPoolImportLoader`, mode 1), `graph_drf07_ring_export` (`RingPoolExportLoader`, `RingKvStore` without the sync epilogue, mode 2), `graph_drf07_ring_copy_sync` (`RingKvLoader`, mode 0), and `graph_drf06_ring_write_inplace` (`RingWriteInplaceLoader`, mode 3). All four are in `DEVICE_SMOKE_GRAPHS_TAIL` and `PHASE1_AOT_MATRIX_TAIL` with tag `qwen4`.
 
 ## Inputs and outputs
 
@@ -43,26 +43,27 @@ The kernel core reads `kRingMode`, `kStaticD` and `kStaticHkv` from the loader t
 
 ## Dispatch
 
-- Grid `(d_dim, 2 * hkv, m_limit)`, threadgroup `(d_dim, 1, 1)` (`d_dim = 128`). Thread `x` handles element `d` of head-pair row `kh` and item `m`. One element per thread; no loop over `d`.
-- Writes are skipped when `lane_idx == 0`, which is `valid_dst == 0` (out-of-range or tombstone row).
-- No threadgroup memory, no function constants; the mode is the compile-time `kRingMode` of the chosen loader (mode 4 reads `p.qs__op_mode`). Attributes `QS_METAL_ATTRS`.
-- Dispatched from `packages/groups/qwen4/src/candidates_pr1b.zig`: `launchDrf07RingCopySync` (modes 0, 1), `launchDrf07PoolExportRow` (mode 2), `launchDrf06RingWriteInplace` (mode 3), each checking `hkv == 2`, `head_dim == 128`, `ring_cap > 0`, `m_limit > 0`.
-- Registered with `ALL_BACKENDS`; the graphs are tagged `qwen4` with backend Metal only in the matrices.
+- The launchers call `launchThreadgroups` with threadgroup count `(1, 2 * hkv, m_limit)` and threadgroup size `(head_dim, 1, 1)`. `launchDrf07PoolExportRow` uses `(1, 2 * hkv, ring_cap)`; `launchDrf06RingWriteInplace` uses `m_limit = b_len`. Thread `x` handles element `d` of head-pair row `kh` (`QS_BLOCK_IDX_Y()`) and item `m` (`QS_BLOCK_IDX_Z()`). One element per thread; no loop over `d`.
+- `RingCopyCore::run` returns early at runtime on `if (d >= d_dim || m >= m_limit) return;`.
+- `RingKvStore` writes only when `ctx.lane_idx != 0u`; the core sets `lane_idx = valid_dst`, which stays 0 for an out-of-range or tombstone row.
+- No threadgroup memory, no function constants; the mode is the compile-time `kRingMode` of the chosen loader (`kRingMode < 4u`), else `p.qs__op_mode`. Attributes `QS_METAL_ATTRS`.
+- Dispatched from `packages/groups/qwen4/src/candidates_pr1b.zig`: `launchDrf07RingCopySync` (mode 1 binds `graph_drf07_pool_import`, any other mode binds `graph_drf07_ring_copy_sync`), `launchDrf07PoolExportRow` (mode 2), `launchDrf06RingWriteInplace` (mode 3). Each calls the runtime check `validateRingShape`, which returns `error.InvalidShape` if `hkv != 2 or head_dim != 128 or ring_cap <= 0 or m_limit <= 0 or mode > 3`.
+- The graphs are registered with `ALL_BACKENDS`; the matrices list them with backend `.metal` only.
 
 ## Exactness
 
-Copy only, no arithmetic: the raw `qs_bf16` value passes from `src_kv` to `dst_kv` without conversion. Seed value for an invalid source (`group_idx == 0`) is BF16 bits `0`. Compile mode is `mlx_safe` (`qwen4` tag). The sync state: `sync_out[0]` receives `dep[0] + 1` from thread `(row_idx | head_idx | col_idx) == 0` on write graphs; on export the store has no sync epilogue.
+Copy only, no arithmetic: the raw `qs_bf16` value passes from `src_kv` to `dst_kv` without conversion. Seed value for an invalid source (`group_idx == 0`) is BF16 bits `0`. Compile mode is `mlx_safe` (`qwen4` tag); a `comptime` block in `candidates_pr1b.zig` raises `@compileError` if a generated PR 1b math mode is not `.mlx_safe`. The sync state: `sync_out[0]` receives `dep[0] + 1` from thread `(row_idx | head_idx | col_idx) == 0` on write graphs; on export the store has no sync epilogue.
 
 ## Tests
 
 - `src/gpu_tests/fusion.zig`: `gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI-01)` (section 7: `ring_write_batch` with dep sync, `pool_export_row`, `pool_import_row`, distinct `cap`, `hkv`, `m_acc`, `src_cap`, `ring_cap`, `d_dim`; checks `sync_out = 42`, `dep_out = 43`, export bytes, import bytes).
 - `packages/groups/qwen4/src/tests_parity.zig`: `qwen4_fus: DRF-07 q4dflash2RingWriteBatch`, `qwen4_fus: DRF-06 q4dflash2KvNormRopeRing`.
-- `packages/groups/fusion/src/root.zig` checks graph validity through the matrix tests (`fusion: PHASE1_AOT_MATRIX has no .mlx entries and covers all four backends`).
+- `packages/groups/fusion/src/root.zig`: `fusion: PHASE1_AOT_MATRIX has no .mlx entries and covers all four backends` (checks every `PHASE1_AOT_MATRIX` entry has `math_order != .mlx`).
 
 ## Limits
 
-- `d_dim` is fixed at 128 (`kStaticD`) and `hkv` at 2 (`kStaticHkv`) in the loaders; `launchDrf07RingCopySync` and `validateRingShape` refuse other values.
-- Mode 1 (import) requires `ring_cap >= src_len`; a destination row is always `m` in `[0, ring_cap)`, so the caller passes `m_limit = src_len`.
-- Mode 0 skips any entry with a negative `dst_row` or `dst_pos`, or `dst_pos >= ring_cap` (both source and destination marks are 0, so nothing is written). Mode 2 exports `ring_cap` rows: slots `m < src_len` copy the wrapped pool row, slots `m >= src_len` write BF16 zero bits (the loader returns zero when `valid_src == 0`). Mode 3 writes nothing when `qs_ring_dst_pos` reports `valid == false`.
-- Only one write to `sync_out[0]` per launch: thread `(0, 0, 0)`.
+- `d_dim` is fixed at 128 (`kStaticD = 128u`) and `hkv` at 2 (`kStaticHkv = 2u`) in the loaders; the runtime check `validateRingShape` refuses `hkv != 2` and `head_dim != 128`.
+- Mode 1 (import): the core returns on `if ((qs_i32)m >= src_len) return;` (`src_len = ring_meta[2]`) and writes destination row `(dst_row * hkv2 + kh) * ring_cap + m`. No check compares `src_len` with `ring_cap`.
+- Mode 0 sets the source and destination marks only when `dst_row >= 0 && dst_pos >= 0 && (qs_u32)dst_pos < ring_cap`; otherwise both stay 0 and nothing is written. Mode 2 returns on `if ((qs_i32)m >= ring_cap) return;` (`ring_cap = ring_meta[3]`): slots `m < src_len` copy the wrapped pool row, other slots write BF16 zero bits (the loader returns zero when `group_idx == 0`). Mode 3 returns on `if (kh >= hkv2 || (qs_i32)m >= p_rows) return;` and writes nothing when `qs_ring_dst_pos` reports `valid == false`.
+- Only one write to `sync_out[0]` per launch: `DepSyncEpilogue` writes only when `(ctx.row_idx | ctx.head_idx | ctx.col_idx) == 0u`.
 - `RingKvStore` uses `lane_idx` as the destination-valid flag, not the hardware lane; the core sets `lane_idx = valid_dst` and `group_idx = valid_src` before calling the slots.

@@ -49,15 +49,15 @@ Output is a BF16 tile. In MoE graphs the rows are stacked per expert (`[E, N, ..
 
 - No own launch: the loader runs inside the core of the graph that selects it; grid, threadgroup and memory are the core's.
 - Graph tile: `BM = 64, BN = 64, BK = 32, NSG = 4, WM = 2, WN = 2` dense, `BM = 16` narrow, `BM = 32` MoE.
-- Threadgroup memory: `2 * BN * tgp_stride(FG) * 2` bytes, `tgp_stride(32) = 40`.
+- Threadgroup memory: the core's `smem_bytes<Binding>()` with `tgp_stride(32) = 40`; for `NaxBf16MatmulCore` that is `2 * BN * tgp_stride(FG) * 2` = 10,240 bytes.
 - Chips: Apple GPU with Metal 4.0 NAX matrix units; `METAL_ONLY_BACKEND`.
 - Zig dispatch: `WeightFormat.mlx_q4_g64`, `.mlx_q8_g64`, `.mlx_q2_g64` in `selectGraph`, `encode` and `encodeMoe` in `packages/groups/nax_bf16/src/dispatch.zig`; kernel symbols `qs_fus__nax_bf16_gemm_q4_g64_bf16`, `_q8_g64_`, `_q2_g64_` and the narrow and MoE variants.
 
 ## Exactness
 
 - Math mode: `nax_bf16` tag with `fast_lossless`, so `fast`.
-- Dequant is `qs_affine_dequant_f32(q, scale, bias)` (fma of q, float scale, float bias) rounded once to BF16, matching the MLX affine contract `w_bf16 = bfloat(fma(float(q), float(scale), float(bias)))`.
-- The GPU test `nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 reference and qs_q4_g64_gemm_nax_bf16` checks Q4_G64 bit for bit against the production `qs_q4_g64_gemm_nax_bf16` kernel and checks all formats within 1.5 BF16 ULP of an f64 reference. Zero-overhead proofs `metal4-air-nax-bf16-q4-g64`, `metal4-air-nax-bf16-q4-g64-residual`, `metal4-air-nax-bf16-narrow-q4-g64`, `metal4-air-nax-bf16-moe-q4-g64` compare generated and hand-written AIR, with a mutant required to differ.
+- `store_tgp` dequantizes with `metal::fma(q, ws, wb)` in `qs_affine_q4_u32_to_bf16_u4`, `qs_affine_q8_u32x2_to_bf16_u4` and `qs_affine_q2_u32_to_bf16_u4x2` (qs_kernel.h) and rounds once to BF16 with `vec<bfloat, 4>(...)`, that is `w_bf16 = bfloat(fma(float(q), float(scale), float(bias)))`. The scalar `apply` hook uses `qs_affine_dequant_f32` (`scale * (float)q + bias`).
+- The GPU test `nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 reference and qs_q4_g64_gemm_nax_bf16` requires Q4_G64 to match the production `qs_q4_g64_gemm_nax_bf16` kernel bit for bit (`prod_bit_diffs == 0`), and checks every format within `0.012 * |ref| + 1.5e-3` of an f64 reference built from BF16-rounded weights. Zero-overhead proofs `metal4-air-nax-bf16-q4-g64`, `metal4-air-nax-bf16-q4-g64-residual`, `metal4-air-nax-bf16-narrow-q4-g64`, `metal4-air-nax-bf16-moe-q4-g64` compare generated and hand-written AIR, with a mutant required to differ.
 
 ## Tests
 
@@ -69,8 +69,9 @@ Output is a BF16 tile. In MoE graphs the rows are stacked per expert (`[E, N, ..
 
 ## Limits
 
-- Only 2, 4 or 8 bits with group size 64 (`BITS == 2 || BITS == 4 || BITS == 8`); `K` must be a multiple of 64.
-- Each thread's weight slice must fit one 64-element group (`ELEMS_PER_THREAD <= group_size`), checked at compile time, as are `(BN * BK) % NT == 0` and divisibility conditions.
+- Compile-time assertions in `MlxAffineG64LoaderImpl::init` (`QS_STATIC_ASSERT`): `BITS == 2u || BITS == 4u || BITS == 8u`, `(BN * BK) % NT == 0u`, `ELEMS_PER_THREAD >= 16u && (ELEMS_PER_THREAD % 16u) == 0u` with `ELEMS_PER_THREAD = (BN * BK) / NT`, `(BK % ELEMS_PER_THREAD) == 0u`, and `ELEMS_PER_THREAD <= group_size` (64). `store_tgp` asserts `(SMB_STRIDE & 7u) == 0u`.
+- `K` multiple of 64: the core's TGP-staged path returns if `(K % (int)WeightLoader::k_quantum) != 0` (`k_quantum = 64u`); on the host `planDispatch` and `planMoeDispatch` return `error.InvalidShape` for `(k % sel.tile.k_quantum) != 0` (64 for these graphs), and `naxBf16Dims` refuses `(k % 64) != 0`.
+- Runtime masking in `fetch`: a slice is loaded only when `st.valid_n && (k_base + (int)ELEMS_PER_THREAD <= st.K) && (g < st.ng64)`; otherwise it stages zeros. `uint4` loads are used only when the `w_q` base pointer is 16-byte aligned (`st.w_al16`).
 - `Q8_G64` and `Q2_G64` exist only for dense `MatmulCore`; `selectGraph` refuses them for narrow and MoE.
 - No KV-quantized or per-row-scale MLX layout is handled here.
 - Metal 4.0 only.

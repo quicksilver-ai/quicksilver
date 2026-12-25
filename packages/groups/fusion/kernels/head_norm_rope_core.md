@@ -60,17 +60,17 @@ flowchart LR
 
 ## Dispatch
 
-- `HeadNormRopeCore` (DRF-05/06): grid `(1, seq_len, batch * (hq + 2 * hkv))`, threadgroup `(32, 1, 1)` (one simdgroup). Attributes `QS_METAL_ATTRS`, no threadgroup memory. Dispatched from `packages/groups/qwen4/src/candidates_pr1b.zig`: `launchDrf05` (grid z = `batch * (hq + 2 * hkv)`), `launchDrf06Split` and `launchDrf06Unified` (grid z = `2 * hkv`).
-- `IdxQNormRopeCore` (ATT-02): grid `(n_q, 1, 1)`, threadgroup `(128, 1, 1)` (four simdgroups, one per of 4 heads: warp `h` handles head `h`, 4 elements per lane). Dispatched by `launchAtt02` in the same file, which refuses `rope_dims` outside `(0, 256]` or odd, and `qk_stride == 0`.
-- Graphs are `METAL_ONLY_BACKEND`, tagged `qwen4` in both matrices. No function constants; specialization comes from the store hook's `enum` constants.
+- `HeadNormRopeCore` (DRF-05/06): threadgroup count `(1, seq_len, batch * (hq + 2 * hkv))`, threadgroup `(32, 1, 1)` (one simdgroup). Attributes `QS_METAL_ATTRS`, no threadgroup memory. Dispatched from `packages/groups/qwen4/src/candidates_pr1b.zig`: `launchDrf05` (`.{ 1, q_len, batch * nh }` with `nh = hq + 2 * hkv`), `launchDrf06Split` and `launchDrf06Unified` (`.{ 1, b_len, 2 * hkv }`). `graph_drf06_kv_norm_rope_ring` has no launcher in `candidates_pr1b.zig`; only the GPU test dispatches it.
+- `IdxQNormRopeCore` (ATT-02): threadgroup count `(n_q, 1, 1)`, threadgroup `(128, 1, 1)`: four simdgroups, and warp `h = QS_HW_WARP_ID()` handles head `h`, 4 elements per lane. The core returns at runtime on `if (r >= n_q) return;`. Dispatched by `launchAtt02` in the same file; its runtime check `validateAtt02Shape` returns `error.InvalidShape` if `n_q <= 0 or rope_dims == 0 or rope_dims > 256 or (rope_dims & 1) != 0 or qk_stride == 0`.
+- Graphs are `METAL_ONLY_BACKEND`, tagged `qwen4` in `DEVICE_SMOKE_GRAPHS_TAIL` and `PHASE1_AOT_MATRIX_TAIL`. No function constants; specialization comes from the store hook's `enum` constants.
 
 ## Exactness
 
-- Compile mode `mlx_safe`.
-- `HeadNormRopeCore` sums `v * v` per row over the simdgroup with `qs_simd_sum_fast`, then `inv = rsqrt(ss / head_dim + eps)`. With `kStaticHeadDim` 128 or 256 it multiplies by `1/128` or `1/256` instead of dividing. Traditional (interleaved, `trad != 0`) pairs `(2i, 2i+1)` with frequency `exp(-log_theta * 2i / D)`; the default half-split pairs `(i, i + D/2)` with `exp(-log_theta * i / (D/2))`.
+- Compile mode `mlx_safe`; a `comptime` block in `candidates_pr1b.zig` raises `@compileError` if a generated PR 1b math mode is not `.mlx_safe`.
+- `HeadNormRopeCore` sums `v * v` per row over the simdgroup with `qs_simd_sum_fast`, then `inv = qs_rsqrt_f32(ss / head_dim + eps)`. With `kStaticHeadDim` 128 or 256 it multiplies by `1.0f / 128.0f` or `1.0f / 256.0f` instead of dividing. Traditional (interleaved, `trad != 0`) pairs `(2i, 2i+1)` with frequency `exp(-log_theta * 2i / D)`; the default half-split pairs `(i, i + D/2)` with `exp(-log_theta * i / (D/2))`. All four stores set `kTradZeroOnly = 1`, so the condition `StoreNode::kTradZeroOnly || p.qs__op_trad == 0u` always takes the half-split branch.
 - Q and K heads apply the norm weights (`q_norm` for Q, `k_norm` for K); V heads pass through with no norm and no RoPE (`gh >= hq + hkv`).
 - Ring store writes at `qs_ring_dst_pos(ring_head, row_idx, ring_cap)` only when the slot is valid; `head_idx < hkv` is K, otherwise V with `head_idx - hkv`.
-- `IdxQNormRopeCore`: RMS over 128 elements, then `inv_rms = hs precise rsqrt(ss / 128 + eps)`, then an explicit intermediate BF16 round of `(v * inv_rms) * q_norm` before RoPE. When `rope_dims == 64` it rotates `(v0, v1)` = `(lane, lane + 32)` with precise `exp2`, `log2`, `cos`, `sin`; other `rope_dims` skip the rotation. Position is `offset + r` when `use_offset`, else `pos_arr[r]`.
+- `IdxQNormRopeCore`: RMS over 128 elements, then `inv_rms = qs_hw_precise_rsqrt_f32(ss * (1.0f / 128.0f) + p.qs__op_eps)`, then an explicit intermediate BF16 round of `(v * inv_rms) * q_norm` before RoPE. When `rope_dims == 64` it rotates `(v0, v1)` = `(lane, lane + 32)` with precise `exp2`, `log2`, `cos`, `sin`; other `rope_dims` skip the rotation. Position is `offset + r` when `use_offset`, else `pos_arr[r]`.
 
 ## Tests
 
@@ -79,9 +79,9 @@ flowchart LR
 
 ## Limits
 
-- `HeadNormRopeCore` assumes one simdgroup per block (`qs_simd_sum_fast` over 32 lanes). A different threadgroup size changes the sum.
-- `launchDrf05`, `launchDrf06Split` and `launchDrf06Unified` refuse `head_dim != 128`, `hkv != 2`, and `hq` not in {0, 16}; the stores carry `kStaticHeadDim = 128` and `kStaticHkv = 2`.
+- `HeadNormRopeCore` assumes one simdgroup per threadgroup (`qs_simd_sum_fast` over 32 lanes, lanes stride `i += 32u`). No code checks the threadgroup size.
+- `launchDrf05`, `launchDrf06Split` and `launchDrf06Unified` call the runtime check `validateHeadNormRopeShape`, which returns `error.InvalidShape` if `batch <= 0 or seq_len <= 0 or (hq != 0 and hq != 16) or hkv != 2 or head_dim != 128`. The DRF-06 launchers pass `batch = 1` and `hq = 0`. The stores carry `kStaticHeadDim = 128` and `kStaticHkv = 2`.
 - `KvRingStore` still reads `pos_arr` for the rotation position (the core computes `pos_i` before RoPE; with `kPosMode = 1` it uses `pos_arr[t]`), and it reads the ring head and capacity from `ring_meta[0]` and `ring_meta[2]`; both buffers must be bound for that graph.
 - In `KvRingStore` the head index is `ctx.head_idx`, so the grid z covers `2 * hkv` (K and V); V heads pass through the same store without rotation.
-- `IdxQNormRopeCore` handles `n_q` rows of 4 heads of width 128 only; a warp index `h >= 4` is not used because the threadgroup has 4 warps.
-- Ring writes outside the capacity are dropped (`dst.valid == false`).
+- `IdxQNormRopeCore` handles `n_q` rows of 4 heads of width 128 only: the head width 128 is a constant in the core and hooks, and the head count follows from the `(128, 1, 1)` threadgroup that `launchAtt02` uses. No code checks either.
+- Ring writes are dropped when `qs_ring_dst_pos` returns `valid = (pos >= 0 && pos < cap)` false, after one wrap `if (pos >= cap) pos -= cap;`.

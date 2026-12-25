@@ -16,7 +16,7 @@ flowchart LR
   store --> out["q_out buffer<br/>i8"]
 ```
 
-The graph is in both matrices with tag `qwen4`, backend Metal only.
+The graph is `METAL_ONLY_BACKEND` (`makePr2MapGraph`) and is in `DEVICE_SMOKE_GRAPHS_TAIL` and `PHASE1_AOT_MATRIX_TAIL` with tag `qwen4`, backend Metal only.
 
 ## Inputs and outputs
 
@@ -38,25 +38,25 @@ The core itself reads the `w_packed`, `mscales` and `q_out` buffers through `Bin
 
 ## Dispatch
 
-- Grid `(ceil(total_chunks16 / (256 * 32)), 1, 1)`, threadgroup `(256, 1, 1)`, threadgroup memory 8192 bytes (set in the graph as `smem_bytes = 8192` and declared by the generated entry point as a `QS_SHARED(qs_u8, ...)` array).
+- Grid `(ntgs, 1, 1)` with `ntgs = (total_chunks16 + chunks_per_tg - 1) / chunks_per_tg` and `chunks_per_tg = 256 * 32`, threadgroup `(256, 1, 1)`, threadgroup memory 8192 bytes (the `smem_bytes` argument `8192` to `makePr2MapGraph`, declared by the generated entry point as a `qs_u8` `QS_SHARED` array named `qs__tg_smem`).
 - Each threadgroup fills `lut_u16[4096]` (ushort pairs, 8 KiB): thread `tid` writes 16 entries, one per mode `m`, from the shared 256-entry `qs_hint4_lut_g16`, then a threadgroup barrier. `lut_u16[(m << 8) | tid]` packs two LUT bytes `v0 | (v1 << 8)` for nibbles `lo_nib = tid & 15` and `hi_nib = tid >> 4`.
-- Each thread processes `CHUNKS16_PER_THREAD = 32` chunks with stride 256 threads: `idx16 = block_idx * (256 * 32) + tid + u * 256`. A fast path runs when the whole simdgroup range is in bounds; it prefetches `W[idx16 + 256]` and the next scale word one chunk ahead and broadcasts the mode with `simd_shuffle(mu_cur, lane >> 4)`. A tail path checks `idx16 < total_chunks16` per chunk.
-- Dispatched by `launchDagMoe19` in `packages/groups/qwen4/src/candidates_pr2.zig`, which computes `total_chunks16 = e * n * (k / 16)` and `ntgs = ceil(total_chunks16 / (256 * 32))`.
+- Each thread processes `CHUNKS16_PER_THREAD = 32u` chunks with stride 256 threads: `idx16 = base16 + u * 256u` with `base16 = QS_BLOCK_IDX_X() * (256u * CHUNKS16_PER_THREAD) + tid`. The fast path runs when the runtime check `fast_full = (sg_base16 + (CHUNKS16_PER_THREAD - 1u) * 256u + 31u) < total_chunks16` holds; it prefetches `W[idx16 + 256u]` and the next scale word one chunk ahead and broadcasts the mode with `simd_shuffle(mu_cur, sg_half)`, `sg_half = lane >> 4`. The tail path sets `valid = (idx16 < total_chunks16)` per chunk and stores only `if (valid)`.
+- Dispatched by `launchDagMoe19` in `packages/groups/qwen4/src/candidates_pr2.zig`, which computes `total_chunks16 = e * n * (k / 16)`. The launcher has no shape checks.
 - The body is Metal-only (`#if defined(__METAL_VERSION__)`); other backends compile an empty body.
 
 ## Exactness
 
-Unpack only: the core looks up each byte-pair's two bytes through the per-mode 16-entry table and writes the resulting INT8 values unchanged. `q_out` is written as raw `uint4` bytes; the loader and store perform no arithmetic. Compile mode is `mlx_safe` (`qwen4` tag). The parity target is bit-exact equality with the two-pass unpack and with the pre-unpacked INT8 NAX GEMM (the GPU tests compare both).
+Unpack only: the core looks up each byte-pair's two bytes through the per-mode 16-entry table and writes the resulting INT8 values unchanged. `q_out` is written as raw `uint4` bytes; the loader and store perform no arithmetic. Compile mode is `mlx_safe` (`qwen4` tag); a `comptime` block in `candidates_pr2.zig` raises `@compileError` if a generated PR 2 math mode is not `.mlx_safe`. The parity target is bit-exact equality with the two-pass unpack and with the pre-unpacked INT8 NAX GEMM (the GPU tests compare both).
 
 ## Tests
 
 - `src/gpu_tests/fusion_nax_int8.zig`: `gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpack + INT8 NAX GEMM` and `gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 reference` (both dispatch the unpack kernel directly and compare against the unpacked reference).
-- `packages/groups/qwen4/src/tests_parity.zig`: `qwen4_fus: MOE-19 unpackHint4lMoeToI8` (bit-exact against the bespoke control, three shapes including a non-aligned tail `5 x 131 x 256`).
+- `packages/groups/qwen4/src/tests_parity.zig`: `qwen4_fus: MOE-19 unpackHint4lMoeToI8` (runs `runMoe19` in `rows.zig`: bit-exact against the bespoke control on three shapes, `gate_up` 256 x 1024 x 2048, `down` 256 x 2048 x 512 and `tail` 5 x 131 x 256).
 - `packages/groups/qwen4/src/tests_bench.zig`: `qwen4_fus: MOE-19 unpackHint4lMoeToI8`.
 
 ## Limits
 
 - Metal only; other backends have an empty body.
-- Threadgroup size must be 256: the LUT fill assumes `tid` in `[0, 256)` and the fast path assumes a 32-lane simdgroup at `tid & 31`.
-- `total_chunks16` must fit `u32`; the fast path's bounds check uses `sg_base16 + (CHUNKS16_PER_THREAD - 1) * 256 + 31 < total_chunks16`.
+- Threadgroup size must be 256, and no code checks it: the LUT fill `lut_u16[(m << 8) | tid]` covers all 4096 entries only when `tid` spans `[0, 256)`, the chunk stride is the constant `256u`, and the fast path takes `lane = tid & 31u`.
+- `total_chunks16` is a `u32` parameter, widened to `size_t` in the core.
 - `w_packed` must hold 8 bytes per chunk and `mscales` one u64 per 16 chunks; the kernel does not validate the buffer sizes.

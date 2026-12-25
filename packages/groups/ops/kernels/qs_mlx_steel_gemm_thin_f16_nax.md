@@ -14,7 +14,8 @@ flowchart LR
   red --> epi["optional use_out_source C add"]
   epi --> st["Dout store / masked store"]
   st --> d["D float16 [M, N]"]
-```## Inputs and outputs
+```
+## Inputs and outputs
 | Buffer | Type | Shape | Layout |
 |---|---|---|---|
 | `A` (0), `B` (1), `D` (3) | float16 | `[M, K]` (no transpose), `[K, N]`/`[N, K]`, `[M, N]` | `lda`, `ldb`, `ldd`. |
@@ -27,11 +28,11 @@ flowchart LR
 | Function constants | `use_out_source` 100, `do_axpby` 110, `align_M` 200, `align_N` 201, `align_K` 202 | `SteelFusedPlan.fnConstants` (`has_batch = null`) |
 ## Dispatch
 - Names `steel_gemm_thin_nax_{nn,nt}_float16_um2_un2_sm1_sn{SN}_ks{KS}`: `(SN, KS)` `(1, 4)` and `(2, 2)`.
-- Selection: same as bfloat16: `use_nax`, `batch_size_out == 1`, `!transpose_a`, `N <= 64` or (`M <= 64` and `transpose_b`), and `K * ldb` fits in `i32` when B is not transposed. `SN = 1` when `M < 2048`, else 2; `KS = 4 / SN`.
-- Grid `{ceil(M / 32) * ceil(N / (32 * SN)), 1, 1}`; threadgroup `{32 * SN * KS, 1, 1}` = `{128, 1, 1}`. Threadgroup memory `(KS - 1) * SM * SN * 1024` floats (12,288 or 8,192 bytes). Metal 4.0, unit `kg_ops_steel_gemm_thin_f16_nax`, mode `mlx_safe`.
+- Selection (`routeMatmul`, case 2, runtime): `use_nax and call.batch_size_out == 1 and !call.transpose_a and call.dtype != .float32 and (call.n <= 64 or (call.m <= 64 and call.transpose_b)) and (call.transpose_b or k * ldb <= maxInt(i32))`. `sn = if (call.m < 2048) 1 else 2`; `ks = @divExact(4, sn)`.
+- Grid `{ceil(m / 32) * ceil(n / (32 * sn)), 1, 1}` (`.invalid` if the product overflows `i32`); threadgroup `{32 * sn * ks, 1, 1}` = `{128, 1, 1}`. Threadgroup partials: `static_assert((KS - 1) * SM * SN * kBlockSize <= 4096)` in the header (compile time; `kBlockSize = 1024` floats, so 12,288 or 8,192 bytes). Metal 4.0, unit `kg_ops_steel_gemm_thin_f16_nax`.
 ## Exactness
-Math mode `mlx_safe`; K loop steps by `KS * BK`; group 0 adds partials of groups 1..`KS-1` in order. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f16.mn_thin_*`, `scripts/abi/cases/matmul.tsv`).
+Math mode `mlx_safe` (`qs_mlx_steel_gemm_thin_f16_nax.metal.unit`); K loop steps by `KS * BK`; group 0 adds partials of groups 1..`KS-1` in order. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f16.mn_thin_*`, `scripts/abi/cases/matmul.tsv`).
 ## Tests
-- `stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)` in `src/tests.zig`; parity rows `matmul_f16.mn_thin_*`.
+- `stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)` in `src/tests.zig` (its thin cases use bfloat16); parity rows `matmul_f16.mn_thin_*`.
 ## Limits
-16-bit only (float32 has no thin kernel). `transpose_a` false and `batch_size_out == 1` only. Only the four instantiated names.
+16-bit only: `routeMatmul` skips thin for float32 and `encodeMatmul` returns `error.InvalidShape` for a float32 thin plan. Only the four instantiated names (`steel_thin_contract`).

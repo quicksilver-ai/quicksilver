@@ -43,9 +43,9 @@ None. The single entry is listed in `QUANT_ENTRIES` in `packages/groups/formats/
 
 ## Dispatch
 
-- Grid: `(num_elems / 32, 1, 1)` threadgroups; threadgroup `(32, 1, 1)` (`launchGeometryQ8_1F32` in `packages/groups/formats/src/root.zig`).
-- Threadgroup memory: two `float[32]` arrays, `smax` and `ssum` (256 bytes total), declared through `QS_SHARED`.
-- Preconditions: `num_elems % 32 == 0`; `out` at least 4-byte aligned.
+- Grid: `launchGeometryQ8_1F32` in `packages/groups/formats/src/root.zig` returns `.threadgroups`, `grid_x = num_elems / 32`, `tg_x = 32`.
+- Threadgroup memory: `QS_SHARED(float, smax, 32)` and `QS_SHARED(float, ssum, 32)` (256 bytes total).
+- Preconditions: `launchGeometryQ8_1F32` calls `std.debug.assert(num_elems % 32 == 0)` (a run-time check in safe builds only). That `out` is at least 4-byte aligned is a comment in the kernel file; no code checks it.
 - Chips: no requirement. The unit `kg_formats_quant` declares `backends = metal,cuda,hip,rdna4_hsa`, `modes = precise`, `metal_std = metal3_2`.
 - Zig: ABI and launch geometry in `packages/groups/formats/src/root.zig` and `msl.zig`. No runtime dispatcher in `src/` launches it; the GPU test in `src/gpu_tests/kernels.zig` and the AMD HSA parity harness (`packages/groups/rdna_hsa_parity_main.zig`, `--kernel qs_fmt_quant_q8_1_f32`) run it.
 
@@ -66,8 +66,8 @@ None. The single entry is listed in `QUANT_ENTRIES` in `packages/groups/formats/
 
 ## Limits
 
-- `num_elems % 32 == 0` is a precondition; a trailing partial block is skipped because the kernel returns when `base + 32 > num_elems`.
-- `out` must be at least 4-byte aligned; the kernel writes `f32` header words through a `float*` cast.
+- `num_elems % 32 == 0` is a precondition (only the debug assert in `launchGeometryQ8_1F32` checks it). In the kernel, a trailing partial block is skipped by the run-time check `if (base + 32u > (qs_u64)p.num_elems) return;`.
+- `out` must be at least 4-byte aligned (a comment in the kernel file, not checked); the kernel writes `f32` header words through a `float*` cast.
 - No dispatcher under `src/ops.zig` or `src/ext/llm.zig` launches this kernel; the callers found are the GPU test in `src/gpu_tests/kernels.zig` and the HSA parity harness.
 - CUDA and RDNA status is `.pending_hardware` in `QUANT_SUPPORT_MATRIX`.
 - Only Q8_1 F32 is quantized here; no decode is in this file.

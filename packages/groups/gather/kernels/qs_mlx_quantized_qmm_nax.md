@@ -14,23 +14,26 @@ flowchart LR
 ## Inputs and outputs
 | Buffer | Type | Shape | Layout |
 |---|---|---|---|
-| `x` | bfloat | `[M, K]` | Row-major, 16B aligned for staged path |
+| `x` | bfloat | `[M, K]` | Row-major |
 | `w_q` | uint32 | `[N, K*bits/32]` | Packed low-bit integers |
 | `scales`, `biases` | bfloat | `[N, K/group_size]` | Row-major |
-| `y` | bfloat (float partials on split-K) | `[M, N]` | Row-major |
+| `y` | bfloat (float32 partials on split-K) | `[M, N]` | Row-major |
 
 ## Parts that can be swapped
 Not built from the KGDAG, so no slots. Picked by `stock_route.zig` (`qmmNaxPlanFromChoice`, `qmmNNaxPlan`, `qmvNaxPlan`).
 
 ## Dispatch
-- `affine_qmm_t_nax`: grid `(ceil(N/64), ceil(M/bm), 1)`, threadgroup `(32, wn, wm)` or `(128, 1, 1)` staged. `affine_qmm_n_nax`: grid `(ceil(N/64), ceil(M/64), 1)`, threadgroup `(32, 2, 2)`. `affine_qmv_nax`: grid `(N/32, 1, 1)`, threadgroup `(32, 8, 1)`.
+- `affine_qmm_t_nax{,_splitk}` (`qmmNaxPlanFromChoice`): grid `(ceilDiv(n, 64), ceilDiv(m, bm), split_k)`, threadgroup `(32 * wm, 1, 1)` staged, else `(32, wn, wm)`; `bm = if (staged or call.m > 32) 64 else 32`. `useQmmTNaxStaged`: `(call.n % 64 == 0) and (call.dtype != .float32) and ((call.x_offset % 8 == 0) or align_x)`, byte offset; split-K passes `align_x = true` and copies x when `x_offset % 8 != 0`.
+- `affine_qmm_n_nax` (`qmmNNaxPlan`): grid `(ceilDiv(n, 64), ceilDiv(m, 64), b)`, threadgroup `(32, 2, 2)`. `affine_qmv_nax` (`qmvNaxPlan`): grid `(call.n / 32, 1, 1)`, threadgroup `(32, 8, 1)`.
 - Chips: Metal 4.0 NAX. Zig: `routeQmm`, `encodeQmm` (`stock_route.zig`); unit id `kg_gather_quantized_qmm_nax`.
 
 ## Exactness
-- Math mode `mlx_safe` (sidecar). Stock MLX body unchanged.
+- Math mode `mlx_safe` (`qs_mlx_quantized_qmm_nax.metal.unit`). Stock MLX body unchanged.
 
 ## Tests
 - `stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 6 and 8 bits` (`src/tests.zig`); `gpu: #579 quantized_matmul 2/4/8-bit known answers on the gs64 fast path and the generic path` (`src/gpu_tests/mlx_compat.zig`).
 
 ## Limits
-- bfloat only, non-batched; batched or 1-bit calls use `kg_ops_mlx_all_quantized_nax`. NAX only. `qmv_nax` has no 2-bit instantiation.
+- Instantiated for bfloat, `batched = 0`, NAX only. `qmmNaxPlanFromChoice` and `qmmNNaxPlan` send `use_all = batched or call.bits == 1` to `kg_ops_mlx_all_quantized_nax`.
+- `qmv_nax` has no 2-bit instantiation; `useQmvMma` takes it only when `call.bits >= 3 and call.n >= 512 and call.k >= 1024 and call.n % 32 == 0`.
+- Run time, `encodeQmm` through `qmmDims`: refuses `d.transpose and d.k % d.split_k != 0` and `q_axis % d.group_size != 0` with `InvalidShape`.

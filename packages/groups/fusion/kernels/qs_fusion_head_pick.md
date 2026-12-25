@@ -27,7 +27,7 @@ flowchart LR
   end
 ```
 
-As a KGDAG, modelled on `graph_x15_bounded_topk` (a row-reducing map core with 2048 bytes of shared memory, `graphs.zig`): a partials loader in the `in` slot reads `partials_val[col_idx]` and `partials_idx[col_idx]` into the core's run-segment type, a row picker core with `smem_bytes` holds the chunk order and used flags and runs the H selection passes, and a `tee_store` in the `store` slot writes `hot_chunks` and `hot_rows`. Map graphs get their shared memory through `MapCore.smem_bytes` / `smem_decls` (`graphs.zig` `smem_decls`; `x15_bounded_topk` uses `initMinimalMetal(..., 2048, ...)`). The kernel stays standalone because no such graph exists today.
+As a KGDAG, modelled on `graph_x15_bounded_topk` (a row-reducing map core with 2048 bytes of shared memory, `graphs.zig`): a partials loader in the `in` slot reads `partials_val[col_idx]` and `partials_idx[col_idx]` into the core's run-segment type, a row picker core with `smem_bytes` holds the chunk order and used flags and runs the H selection passes, and a `tee_store` in the `store` slot writes `hot_chunks` and `hot_rows`. Map graphs get their shared memory through the `MapCore` fields `smem_bytes` / `smem_decls` (`packages/groups/fusion/src/tree.zig`); `graph_x15_bounded_topk` passes `smem_bytes = 2048` to `tree.MapCore.initMinimalMetal`. The kernel stays standalone because no such graph exists today.
 
 ```mermaid
 flowchart LR
@@ -82,12 +82,12 @@ None. The kernels are self-contained `.qk.hpp` units with no slots, nodes or gra
 
 - `gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs rdna_routing_ref` in `src/gpu_tests/kernels.zig` (item 3 `qs_fusion_head_pick_toph_f32`, item 4 `qs_fusion_head_pick_top4x64_f32`).
 - CPU reference tests `quickgroup-fusion: headPickTopH total order (ties, -0/+0, NaN, +/-inf, subnormals), TG64 parity, mutants, errors` and `quickgroup-fusion: headPickTop4x64 total order (ties, -0/+0, NaN, +/-inf), draft-only approximation proof, mutant, errors` in `packages/groups/fusion/src/rdna_routing_ref.zig`.
-- `quickgroup-fusion standalone units: static MSL, backends.tsv, entries, and zero metal::` in the same file.
+- `quickgroup-fusion standalone units: static MSL, backends.tsv, entries, and zero metal::` in the same file. The backends manifest it reads is not in git: the build generates it (`scripts/metal_flatten.zig`) from each kernel's `.unit` sidecar, here `qs_fusion_head_pick.qk.hpp.unit`.
 - Precompiled unit checks: `gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)` in `src/gpu_tests/kernels.zig`, and `metal_units: single-owner table invariants, compileOptions JIT macro parity (B-T8), and embedded metallibs` in `src/tests.zig`.
 
 ## Limits
 
-- `toph` refuses `n_chunks == 0`, `n_chunks > 2048`, `H == 0`, `H > n_chunks` or `H > 256` by returning without writing.
-- `top4x64` refuses `n_chunks == 0` by returning; it has no upper bound on `n_chunks`. Output padding for `n_chunks < 256` writes row id 0.
+- `toph` has a runtime check at the top of `qs_fusion_head_pick_toph_f32`: `if (tgid >= p.B || p.n_chunks == 0u || p.n_chunks > 2048u || p.H == 0u || p.H > p.n_chunks || p.H > 256u) return;`. The threadgroup then writes nothing. The threadgroup width of 64 (`tg_x = 64`) is a comment contract only; the kernel does not check it.
+- `top4x64` has a runtime check at the top of `qs_fusion_head_pick_top4x64_f32`: `if (tgid >= p.B || p.n_chunks == 0u) return;`. It has no upper bound on `n_chunks`. A lane that finds fewer than 4 candidates writes row id 0 in the empty slots (`vld[s] ? top_row[s] : 0u`), so this happens for some lanes whenever `n_chunks < 256`.
 - The kernels are standalone `.qk.hpp` units, not KGDAG parts and not in any fusion graph yet; only tests run them. Row-reducing map cores exist (`x14_row_argmax`, `x15_bounded_topk` in `graphs.zig`), so the proposed graph above fits the existing core family.
 - Not found in the code: any RDNA HSA parity script entry or Zig dispatch wrapper for either kernel.

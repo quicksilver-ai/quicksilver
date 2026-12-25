@@ -50,11 +50,11 @@ Swap the loader or the store hook for a quantized loader or a fused output; `nax
 
 ## Dispatch
 
-- Grid: for `swz == 0`, `(ceil(N/BN), ceil(M/BM), split_k)`; for `swz > 0`, a flat `1D` grid of `ceil(M/BM) * ceil(N/BN) * split_k` threadgroups swizzled inside the core. All 15 `nax_bf16_gemm_*` (`NaxBf16MatmulCore`) graphs use `swz = 0`, `split_k = 1`, `BM = 64, BN = 64, BK = 32, NSG = 4, WM = 2, WN = 2`.
-- Threadgroup: `NSG * 32 = 128` threads (4 simdgroups).
-- Threadgroup memory: 16 bytes on the direct-tensor path; on the TGP-staged path `2 * BN * tgp_stride(FG) * 2` bytes rounded up to 16, refused above 16,384 bytes.
+- Grid: `planDispatch` returns `.{ ceilDivPos(n, sel.tile.bn), ceilDivPos(m, sel.tile.bm), 1 }`. `launchGeometry` (root.zig) returns `(tn, tm, tile.split_k)` for `tile.swz == 0`, and a flat `grid_x = tm * tn * tile.split_k` for `tile.swz > 0`, which the core un-swizzles from `QS_BLOCK_IDX_X()`. All 15 `nax_bf16_gemm_*` (`NaxBf16MatmulCore`) graphs use `swz = 0`, `split_k = 1`, `BM = 64, BN = 64, BK = 32, NSG = 4, WM = 2, WN = 2`; a `comptime` block in dispatch.zig fails the build if a `SUPPORTED_COMPOSITIONS` entry drifts from that geometry.
+- Threadgroup: `planDispatch` returns `tg = .{ SIMD_WIDTH, sel.tile.nsg, 1 }`, that is `(32, 4, 1)`, 128 threads. `launchGeometry` gives `tg_x = tile.nsg * 32`.
+- Threadgroup memory: `smem_bytes<Binding>()` is `16u` on the direct-tensor path and `(2u * BN * tgp_stride(FG) * 2u + 15u) & ~15u` on the TGP-staged path. Only the TGP-staged path has `QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u, ...)` (compile time); `validatePsoOccupancy` returns `error.ThreadgroupSramExceeded` at runtime when the PSO's static threadgroup memory is above `MAX_STATIC_TG_SRAM_BYTES` (16,384).
 - Template arguments: `Tile` fields from the graph (`BM`, `BN`, `FG`, `NSG`, `WM`, `WN`, `TRANSPOSE_B`, `ALIGN_M/N/K`, `SWZ`, `COMPTIME_N/K`); no function constants.
-- Chips: Apple GPU with Metal 4.0 NAX matrix units. The graph is `METAL_ONLY_BACKEND`; the dispatch refuses devices without NAX.
+- Chips: Apple GPU with Metal 4.0 NAX matrix units. The graph is `METAL_ONLY_BACKEND`; `encode` and `compileAndValidatePipeline` return `error.UnsupportedOperation` when `dev.vt.kind != .metal or !dev.info.supportsNax()`.
 - Zig dispatch: `planDispatch`, `encode`, `compileAndValidatePipeline` and `validatePsoOccupancy` in `packages/groups/nax_bf16/src/dispatch.zig`; `launchGeometry` in `packages/groups/nax_bf16/src/root.zig`. Generated entries are `qs_fus__nax_bf16_gemm_*`.
 
 ## Exactness
@@ -73,8 +73,7 @@ Swap the loader or the store hook for a quantized loader or a fused output; `nax
 
 ## Limits
 
-- `k_fold` must be identity (`k_fold == null`); the core has a compile-time assertion against scale folds.
-- A weight loader must set exactly one of `is_direct_tensor` or `uses_tgp_staging`; the TGP-staged path requires `TRANSPOSE_B == true`.
-- Compile-time checks require `WM * WN == NSG`, `BM % WM == 0`, `BN % WN == 0`, and static threadgroup memory at most 16,384 bytes.
-- Short rows are handled by `make_tensor` and the store hook bounds checks; the TGP-staged path returns early if `K % k_quantum != 0`.
+- Compile-time assertions in `NaxBf16MatmulCore::run` (`QS_STATIC_ASSERT`): `IS_IDENTITY_KFOLD` (`k_fold == null`), `WeightLoader::is_direct_tensor != WeightLoader::uses_tgp_staging`, `WM * WN == NSG`, `(BM % WM) == 0u && (BN % WN) == 0u`. The TGP-staged path adds `TRANSPOSE_B`, `smem_bytes<Binding>() <= 16384u` and `SMB_STRIDE >= BK`.
+- Runtime: the core returns if `M <= 0 || N <= 0 || K <= 0` or `m0 >= M || n0 >= N`, and the TGP-staged path returns if `(K % (int)WeightLoader::k_quantum) != 0`. `planDispatch` returns `error.InvalidShape` when `m == 0 or n == 0 or k == 0` or `(k % sel.tile.k_quantum) != 0` (the table's `k_quantum` is 1 for dense BF16, 64 for MLX affine G64, 32 for the other formats), and `error.UnsupportedComposition` for `.moe_bm32`.
+- Partial tiles: `m_len` and `n_len` are clamped to `M - m0` and `N - n0` unless `ALIGN_M`/`ALIGN_N`, and `k_len` to `K - k0` unless `ALIGN_K`; `make_tensor` and the store hook use those lengths.
 - Metal 4.0 only; there is no fallback path on other backends or without NAX.

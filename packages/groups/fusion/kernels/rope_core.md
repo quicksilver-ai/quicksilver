@@ -19,7 +19,7 @@ flowchart LR
   end
 ```
 
-Graph `rope_append_kv` (`graph_rope_append_kv` in `packages/groups/fusion/src/graphs.zig`) puts `AppendKvEpilogue` in the epilogue slot but names `rope_core.qk.hpp`; this core is not built for it. Its node `node_append_kv` declares `kv_cache_dst`, `slot_mapping` and the scalars `head_dim`, `seq_len`, `pos_offset`, and uses the context fields `batch_idx` and `head_idx`. `AppendKvEpilogue` is defined only in the host check, `packages/groups/fusion_gen_verify.cpp`.
+Graph `rope_append_kv` (`graph_rope_append_kv` in `packages/groups/fusion/src/graphs.zig`) puts `AppendKvEpilogue` in the epilogue slot but names `rope_core.qk.hpp`; this core is not built for it. Its core contract declares `qk_in`, `cos_sin_table` and the scalars `head_dim`, `seq_len`, `pos_offset`. Its node `node_append_kv` declares `kv_cache_dst` and `slot_mapping`, and needs the context fields `row_idx`, `col_idx`, `batch_idx` and `head_idx`. `AppendKvEpilogue` is defined only in the host checks `packages/groups/fusion_gen_verify.cpp` and `packages/groups/fusion_neg_matrix_hook_mismatch.cpp`.
 
 `smoke_rope_empty` is the only graph built from this core.
 
@@ -28,7 +28,7 @@ Graph `rope_append_kv` (`graph_rope_append_kv` in `packages/groups/fusion/src/gr
 | Graph | Reads | Writes | Scalars |
 |---|---|---|---|
 | `smoke_rope_empty` | `q_in` bf16 `[total_elems]` | `q_out` bf16 `[total_elems]` | `total_elems` u32 |
-| `rope_append_kv` (not this core; host ABI row only) | from its node `node_append_kv`: `kv_cache_dst` bf16 rw, `slot_mapping` i32 ro | `kv_cache_dst` | `head_dim` u32, `seq_len` u32, `pos_offset` i32 |
+| `rope_append_kv` (not this core; host ABI row only) | core: `qk_in` bf16, `cos_sin_table` f32; node `node_append_kv`: `slot_mapping` i32, `kv_cache_dst` bf16 rw | `kv_cache_dst` | `head_dim` u32, `seq_len` u32, `pos_offset` i32 |
 
 ## Parts that can be swapped
 
@@ -38,8 +38,8 @@ Graph `rope_append_kv` (`graph_rope_append_kv` in `packages/groups/fusion/src/gr
 
 ## Dispatch
 
-- Grid `(ceil(total_elems / 64), 1, 1)`, threadgroup `(64, 1, 1)`, threadgroup memory 0. No function constants or template arguments. Uses `QS_METAL_ATTRS`.
-- `idx = blockIdx.x * 64 + threadIdx.x`; a thread with `idx >= total_elems` returns.
+- The core does not fix the grid. The GPU test launches grid `((n + 63) / 64, 1, 1)` with threadgroup `(64, 1, 1)`. Threadgroup memory 0. No function constants or template arguments. Uses `QS_METAL_ATTRS`.
+- `RopeCore::run` computes `idx = QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X()` and has one runtime check, `if (idx >= p.qs__op_total_elems) return;`.
 - The core fills `Coord` itself (`row_idx = 0`, `col_idx = idx`, `batch_idx = 0`, `group_idx = 0`, `k_idx = 0`, `head_idx = 0`, `row_len = total_elems`, `lane_idx`, `warp_idx`).
 - Zig: the GPU test in `src/gpu_tests/fusion.zig` encodes `qs_fus__smoke_rope_empty` directly with `fusionBufSlot`/`fusionParamsSlot`. No dispatch API function exists for these graphs; only the GPU test and the generator zero-overhead check run them.
 
@@ -58,4 +58,4 @@ Graph `rope_append_kv` (`graph_rope_append_kv` in `packages/groups/fusion/src/gr
 
 - The core only maps one BF16 element in and one out; it does not rotate, index heads or read `cos_sin_table` itself. Any such work must be in the epilogue hook.
 - No aliasing check between `q_in` and `q_out`; the core writes the same `idx` it reads.
-- Only the `smoke_rope_empty` graph is in the device build matrix (`DEVICE_SMOKE_GRAPHS_HEAD`). No runtime path calls it.
+- Only the `smoke_rope_empty` graph is in the device build matrix (`DEVICE_SMOKE_GRAPHS_HEAD`). `PHASE1_AOT_MATRIX_HEAD` lists `rope_append_kv` (metal, hip) and `smoke_rope_empty` (metal, cuda). No runtime path calls either graph.

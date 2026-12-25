@@ -32,10 +32,10 @@ Which struct fills which slot and which graphs take it:
 
 | Struct | Slot | Graphs |
 |---|---|---|
-| `Mxfp4Int8TgpWeightLoader` | `weight` | `graph_nax_int8_gemm_mxfp4_bf16`, `graph_nax_int8_moe_mxfp4_bf16`, `..._scatter_f32`, `graph_nax_int8_gemv_mxfp4_m1_bf16` |
+| `Mxfp4Int8TgpWeightLoader` | `weight` | `graph_nax_int8_gemm_mxfp4_bf16`, `graph_nax_int8_moe_mxfp4_bf16`, `graph_nax_int8_moe_mxfp4_scatter_f32`, `graph_nax_int8_gemv_mxfp4_m1_bf16` |
 | `Mxfp4Int8InlineScaleFold` | `k_fold` | Same dense and MoE graphs |
 | `Mxfp4GemvScaleFold` | `k_fold` | `graph_nax_int8_gemv_mxfp4_m1_bf16` |
-| `Mxfp4SplitInt8TgpWeightLoader` | `weight` | `graph_nax_int8_gemm_mxfp4_split_bf16`, `graph_nax_int8_moe_mxfp4_split_bf16`, `..._scatter_f32`, `graph_nax_int8_gemv_mxfp4_split_m1_bf16` |
+| `Mxfp4SplitInt8TgpWeightLoader` | `weight` | `graph_nax_int8_gemm_mxfp4_split_bf16`, `graph_nax_int8_moe_mxfp4_split_bf16`, `graph_nax_int8_moe_mxfp4_split_scatter_f32`, `graph_nax_int8_gemv_mxfp4_split_m1_bf16` |
 | `Mxfp4SplitInt8InlineScaleFold` | `k_fold` | Same dense and MoE graphs |
 | `Mxfp4SplitGemvScaleFold` | `k_fold` | `graph_nax_int8_gemv_mxfp4_split_m1_bf16` |
 
@@ -61,10 +61,10 @@ The interleaved and split loaders produce identical int8 bytes and scales; the d
 
 ## Dispatch
 
-- Dense MXFP4 graphs: 64x64x32 tile (`FG = 32`), NSG 4, 1D flattened grid (`swz = 2`), 128 threads; threadgroup memory 2,048 bytes of scales plus `2 * 128 * 48 = 12,288` bytes of tiles, 14,336 bytes.
-- MoE MXFP4 graphs: 32x64x32, NSG 4, grid `(ceil(N/64), ceil(total_assignments/32), num_experts)`; 10,752 bytes.
-- GEMV MXFP4 graphs: `FG = 32`, `BN = 64`, `gemv_bm = 1`, grid `(ceil(N/64), M, 1)`; ping-pong `x_smem` is 128 bytes.
-- Function constants or template arguments: none; `SG_B = 4`.
+- Dense MXFP4 graphs: 64x64x32 tile (`FG = 32`), NSG 4, `sg_b = 4`, `swz = 2`. `planDispatch` sets the grid to `.{ tm * tn, 1, 1 }` and the threadgroup to `.{ nsg * 32, 1, 1 }` (128 threads). Threadgroup memory (`NaxMatmulDispatch<false, false>::smem_bytes`): `4 * (64 + 64) * 4 = 2,048` bytes of scales plus `2 * (64 + 64) * (32 + 16) = 12,288` bytes of tiles, 14,336 bytes, under `QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u, ...)`.
+- MoE MXFP4 graphs: 32x64x32, NSG 4, `sg_b = 4`. `planMoeDispatch` sets the grid to `.{ ceil(n / 64), ceil(total_assignments / 32), num_experts }`. `NaxInt8MoeCore::smem_bytes` gives 1,536 + 9,216 = 10,752 bytes.
+- GEMV MXFP4 graphs: `FG = 32`, `BN = 64`, `gemv_bm = 1`. `planGemvDispatch` sets the grid to `.{ ceil(n / 64), ceil(m / 1), 1 }`; `NaxInt8GemvCore::smem_bytes` gives `2 * 1 * 32 * 2 = 128` bytes.
+- Function constants or template arguments: none.
 - Chips: Apple GPU with Metal 4.0 NAX.
 - Zig dispatch: `admitMxfp4G32` / `admitMxfp4Split` then `selectGraph`, `encode`, `encodeMoe`, `encodeGemv` in `packages/groups/nax_int8/src/dispatch.zig`.
 
@@ -87,9 +87,9 @@ The interleaved and split loaders produce identical int8 bytes and scales; the d
 
 ## Limits
 
-- Weights must be admitted on the host before encoding: `admitMxfp4G32` or `admitMxfp4Split` refuses any `e8m0 == 254`.
+- Weights must be admitted on the host before encoding: the MXFP4 `WeightSpec` variants take a `Mxfp4G32Weight` or `Mxfp4SplitWeight`, which carry an admission token set only by `admitMxfp4G32` and `admitMxfp4Split`. These run `admitMxfp4Blocks` (returns `error.InvalidShape` when `blocks.len % 17 != 0`, and `error.UnsupportedMxfp4Scale254` when `blocks[off] == 254` for any scale byte) or `admitMxfp4Scales` (`error.UnsupportedMxfp4Scale254` when `e8m0 == 254`). A tensor without host-readable bytes gives `error.UnreadableMxfp4Weight`.
 - `selectMoeGraph` allows both grouped BF16 and weighted scatter f32 for both MXFP4 formats.
-- GEMV supports only `gemv_bm = 1` and no epilogue.
-- `planDispatch` refuses `K % k_quantum != 0` (`k_quantum = 32`).
-- `load_scale_prod` and `fold_direct` in the C++ folds are compile-time refusals; these folds run only on the SMEM staging path.
+- `selectGemvGraph` returns `error.UnsupportedComposition` for batch tile `m4` and for `residual_add` and `bias_add` on both MXFP4 formats.
+- `planDispatch`, `planMoeDispatch` and `planGemvDispatch` return `error.InvalidShape` when `(k % sel.tile.k_quantum) != 0`; both loaders set `k_quantum = 32u`.
+- `load_scale_prod` and `fold_direct` in `Mxfp4Int8InlineScaleFold` and `Mxfp4SplitInt8InlineScaleFold` contain `QS_STATIC_ASSERT(sizeof(Bindings) == 0u, ...)`, so any core that instantiates them fails to compile; these folds run only on the staged-scale (`uses_smem = true`) path.
 - Activations are INT8 or BF16 (GEMV); FP16 is not handled.

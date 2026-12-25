@@ -9,8 +9,8 @@ Graph `graph_x2_row_prepass_rmsnorm` (`packages/groups/fusion/src/graphs.zig`), 
 ```mermaid
 flowchart LR
   subgraph G["graph x2_row_prepass_rmsnorm"]
-    xin["x_in buffer<br/>bf16 [num_rows, row_len]"]
-    w["w_in buffer<br/>bf16 [row_len]"]
+    xin["row_x buffer<br/>bf16 [num_rows, row_len]"]
+    w["rms_weight buffer<br/>bf16 [row_len]"]
     in["in slot<br/>RmsRowElemLoader + RmsWeightScalePrepass"]
     core["RowPrepassMapCore<br/>256 threads, 32 B smem"]
     st["store slot<br/>RmsRowStoreBf16"]
@@ -56,7 +56,7 @@ flowchart LR
 
 | Graph | Reads | Writes |
 |---|---|---|
-| `x2_row_prepass_rmsnorm` | `x_in` bf16 `[num_rows, row_len]`, `w_in` (rms_weight) bf16 `[row_len]` | `out_buf` bf16 `[num_rows, row_len]` |
+| `x2_row_prepass_rmsnorm` | `row_x` bf16 `[num_rows, row_len]`, `rms_weight` bf16 `[row_len]` | `out_buf` bf16 `[num_rows, row_len]` |
 | `x3_tee_store` | `x_in` bf16 `[N]`, `scale` f32 | `out_primary`, `out_secondary` bf16 `[N]` |
 | `x3_horizontal_sibling` | `x_in` bf16 `[N]`, `scale` f32 | `out_buf`, `out_primary`, `out_secondary` bf16 `[N]` |
 | `x4_indexed_gather_scatter` | `src_table` bf16 `[src_table_len]`, `gather_idx` i32 `[N]`, `scatter_idx` i32 `[N]` | `dst_table` bf16 `[dst_table_len]` |
@@ -73,38 +73,38 @@ Scalars: `num_rows`, `row_len`, `rms_eps` (X2); `total_elems`, `scale` (X3); `to
 
 ## Dispatch
 
-| Graph | Grid | Threadgroup | smem | Test in `src/gpu_tests/fusion_x.zig` |
+| Graph | Grid | Threadgroup | smem | Item in the X1-X5 test (see Tests) |
 |---|---|---|---|---|
-| `x2_row_prepass_rmsnorm` | `(num_rows, 1, 1)` | `(256, 1, 1)` | 32 | `fusion X1-X5` item 2 |
+| `x2_row_prepass_rmsnorm` | `(num_rows, 1, 1)` | `(256, 1, 1)` | 32 | item 2 |
 | `x3_tee_store` | `(1, 1, 1)` for `N = 64` | `(64, 1, 1)` | 0 | item 3 |
 | `x3_horizontal_sibling` | `x3HorizontalSiblingGridX(N, 64)` = 2 branches x `ceil(N / 64)` | `(64, 1, 1)` | 0 | item 4 |
 | `x4_indexed_gather_scatter` | `(1, 1, 1)` for `N = 64` | `(64, 1, 1)` | 0 | item 5 |
-| `x5_grouped_combine` | `(ceil(num_rows * hidden_dim / 256), 1, 1)` | `(256, 1, 1)` | 0 | item 6 |
+| `x5_grouped_combine` | `((total_out + 255) / 256, 1, 1)`, `total_out = num_rows * hidden_dim` | `(256, 1, 1)` | 0 | item 6 |
 
 - Test inputs call `getOrCompileBundle` with the generated `x*_metal_fn` / `x*_metal_msl` and launch with `dispatchThreadgroups`. There is no typed dispatcher function for these graphs; the `wave2_ops.zig` and `wave2b_ops.zig` dispatchers cover Wave 2 only.
-- `RowPrepassMapCore` maps one row per `blockIdx.x`; threads with `tid >= 256` return; it uses shared memory as `float[8]` for sub-group sums (`32` bytes).
-- `GroupedReduceMapCore` flattens `idx = blockIdx.x * 256 + tid` over `num_rows * hidden_dim`; `row = idx / hidden_dim`, `col = idx % hidden_dim`.
+- `RowPrepassMapCore` maps one row per `blockIdx.x`. It returns on `row >= p.qs__op_num_rows`, on `row_len == 0u` and on `tid >= 256u`; it uses shared memory as `float[8]` for sub-group sums (`32` bytes).
+- `GroupedReduceMapCore` flattens `idx = blockIdx.x * 256 + tid` over `num_rows * hidden_dim`; `row = idx / hidden_dim`, `col = idx % hidden_dim`. It returns on `num_rows == 0u || stride == 0u` (`stride = hidden_dim`) and on `idx >= total`.
 - `MapCore` (`map_core.qkh.hpp`) flattens `idx = blockIdx.x * blockDim.x + threadIdx.x` over `total_elems`; `runPartitioned` is the horizontal branch body with `local_tg` and `branch_tgs`.
-- No template argument; all graphs are tagged `smoke` in both build matrices (`PHASE1_AOT_MATRIX`, `DEVICE_SMOKE_GRAPHS`), backend Metal (graph `x2`..`x5` also have a CUDA matrix entry), order `fast_lossless`. The GPU tests do not call `requireNax`.
+- No template argument; all graphs are tagged `smoke` in both build matrices (`PHASE1_AOT_MATRIX`, `DEVICE_SMOKE_GRAPHS`), order `fast_lossless`. `DEVICE_SMOKE_GRAPHS` has a `.backend = .metal` entry for each; `PHASE1_AOT_MATRIX` has a `.metal` and a `.cuda` entry for each. The GPU tests do not call `requireNax`.
 
 ## Exactness
 
 - Math mode: from `math_mode.pipelineMathMode`, tag `smoke` follows `fromOrder(order)`; `fast_lossless` gives `fast` (`src/backend/math_mode.zig`).
-- X2: pass 1 sums `x * x` in f32 per thread (`tid`, `tid + 256`, ...), reduces each 32-lane warp with `qs_simd32_sum_precise`, stores the eight sub-group sums to `sm_warp[sg32]`, sub-group 0 reduces them with `qs_simd32_sum_precise`, `inv_rms = qs_rsqrt_precise(total / row_len + rms_eps)`; pass 2 stores `bf16_rne(x * inv_rms * rms_weight[col])`.
+- X2: pass 1 sums `x * x` in f32 per thread (`col = tid; col < row_len; col += 256`), reduces each 32-lane warp with `qs_simd32_sum_precise`, stores the eight sub-group sums to `sm_warp[sg32]`, sub-group 0 reduces them with `qs_simd32_sum_precise`, `inv_rms = qs_rsqrt_precise(total / row_len + rms_eps)`; pass 2 stores `bf16_rne(x * inv_rms * rms_weight[col])`.
 - X3: `Bf16TeeStore` rounds `f32_to_bf16_rne(v)` once and writes the same value to both outputs.
 - X4: `IndexedGatherBf16` returns `0.0f` when `raw_idx < 0` or `>= src_table_len`; `IndexedScatterBf16` skips the store when `raw_idx < 0` or `>= dst_table_len`. Non-atomic scatter assumes injective live indices.
-- X5: `sum = qs_fma(x_g, group_weights[route], sum)` over `g = 0..num_groups-1`, then `qs_bf16_from_f32_hw(sum)`; the test requires 0-ULP equality with `qs.ext.llm.combine` and the CPU FMA reference.
+- X5: `sum = qs_fma(x_g, group_weights[route], sum)` for `g = 0; g < num_groups; ++g`, then `qs_bf16_from_f32_hw(sum)`; the test requires 0-ULP equality with `qs.ext.llm.combine` and the CPU FMA reference.
 - X3 `ScaleF32Hook` computes `x * scale`; `StoreBf16Elem` rounds once with RNE. In `fusion_x.zig` all X1-X5 outputs are compared bit-exact (`expectEqual`) against the CPU references; X2 compares against a CPU reference that replays the 8x32 butterfly tree and the `bf16_rne(x * inv_rms * weight)` formula.
 
 ## Tests
 
-- `fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrepassRmsNorm, TeeStore/Horizontal, BoundsCheckedGatherScatter, and FMA GroupedCombine` in `src/gpu_tests/fusion_x.zig` (items 1..6).
-- `packages/groups/fusion/src/root.zig` graph-table tests.
+- `fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrepassRmsNorm, TeeStore/Horizontal, BoundsCheckedGatherScatter, and FMA GroupedCombine` in `src/gpu_tests/fusion_x.zig` (items 1 to 6).
+- `fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizontal validation` in `packages/groups/fusion/src/root.zig`.
 
 ## Limits
 
-- X4 indexes are `int32`; out-of-range indices are skipped and do not alias index 0. Duplicate live scatter indices are not supported by the non-atomic `IndexedScatterBf16`.
-- X5 has no bounds validation inside the hook; the caller passes `num_rows`, `hidden_dim`, `num_groups` matching the buffers. Zero `num_rows` or `hidden_dim` returns without writing (tested).
-- X2 uses one block per row, so `num_rows` must fit the grid limit, and `row_len` must be nonzero; `row_len == 0` returns immediately.
-- X5 requires `num_groups` at least 1; a zero `num_groups` gives `sum = 0.0f` and stores zero.
+- X4 indexes are `int32`. `IndexedGatherBf16` returns `0.0f` on `raw_idx < 0 || (qs_u32)raw_idx >= src_table_len`; `IndexedScatterBf16` stores only when `raw_idx >= 0 && (qs_u32)raw_idx < dst_table_len`. So out-of-range indices do not alias index 0. Duplicate live scatter indices are not supported by the non-atomic `IndexedScatterBf16`.
+- X5 has no bounds validation inside the hook; the caller passes `num_rows`, `hidden_dim`, `num_groups` matching the buffers. `GroupedReduceMapCore` returns without writing on `num_rows == 0u || stride == 0u` (the test checks this with an empty launch).
+- X2 returns at once on `row_len == 0u` (`RowPrepassMapCore`).
+- X5 does not check `num_groups`; with `num_groups == 0` the loop does not run and the store writes `qs_bf16_from_f32_hw(0.0f)`.
 - These graphs run only in GPU tests; no runtime path selects them.

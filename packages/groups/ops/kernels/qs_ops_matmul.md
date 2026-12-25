@@ -50,7 +50,7 @@ flowchart LR
 | `qs_q4_g64_gemm*` | bf16 `[M, K]` | u32 `[N, K/8]` packed Q4 | bf16 `[N, K/64]` each | bf16 `[M, N]` |
 | `qs_q2_g64_gemm*` | bf16 `[M, K]` | u32 `[N, K/16]` packed Q2 | bf16 `[N, K/64]` each | bf16 `[M, N]` |
 
-Params: `QsGemmParams {M, N, K, _pad}` at buffer 3 for the BF16 kernels and buffer 5 for the quantized kernels. Zig mirror in `packages/groups/ops/root.zig`; the 13 names are `MATMUL_ENTRIES` there.
+Params: `QsGemmParams {M, N, K, _pad}` at buffer 3 for the BF16 kernels and buffer 5 for the quantized kernels. The Zig mirror is `QsGemmParams` in `src/ops.zig` (its fourth field is `swizzle_log: u32 = 0`, unused by these kernels); the 13 names are `MATMUL_ENTRIES` in `packages/groups/ops/root.zig`.
 
 ## Parts that can be swapped
 
@@ -74,13 +74,18 @@ None inside the file. Fusion weight loaders that mirror the quantized formats li
 | `qs_q2_g64_gemm_bm8_bf16` | `(ceil(M/8), ceil(N/16), 1)` | `(128, 1, 1)` | none |
 | `qs_bf16_gemm_nn_tiled` | `(ceil(M/32), ceil(N/32), 1)` | `(128, 1, 1)` | `smA`, `smB` float[32][36], 9216 bytes |
 
-- Backends: unit `kg_ops_matmul` declares `backends = metal`, `modes = precise, mlx_stock`, `metal_std = metal3_2`.
-- Zig dispatch: `dispatchBf16GemmNtDirect`, `dispatchBf16GemmNnDirect`, `dispatchQ4G64GemmDirect`, `dispatchQ2G64GemmDirect` in `src/ops.zig` (PSO helper `getGroupOpsMatmulFastPso`, bundle from `groupOpsMatmulFastBundle`). Route selection (`bf16GemmNtRoute`, `bf16GemmNnRoute`, `q4G64GemmWithScratch`, `q2G64GemmWithScratch`) picks the NAX route first when the device has NAX.
+- Backends: the sidecar `qs_ops_matmul.qk.hpp.unit` declares `id = kg_ops_matmul`, `backends = metal`, `modes = precise, mlx_stock`, `metal_std = metal3_2`.
+- Zig dispatch: `dispatchBf16GemmNtDirect`, `dispatchBf16GemmNnDirect`, `dispatchQ4G64GemmDirect`, `dispatchQ2G64GemmDirect` in `src/ops.zig` (PSO helper `getGroupOpsMatmulFastPso`, bundle from `groupOpsMatmulFastBundle`). The grids and threadgroups in the table are the `grid` and `tg` switches in those functions; each returns without encoding when `M == 0 or N == 0`.
+- Route selection (run time) is `bf16GemmNtRoute`, `bf16GemmNnRoute`, `q4G64GemmRoute` and `q2G64GemmRoute` in `src/ops.zig`. With `order == .mlx` they pick the stock MLX routes. Otherwise the NAX routes come first when `dev.info.supportsNax()`, then:
+  - NT: `M >= 2 and M <= 15 and N <= 1024 and (K % 8) == 0` picks `_small_n_bm8`; `M >= 2 and (K % 8) == 0` picks `_bm8`; else the base kernel.
+  - NN: `N == 1` picks `qs_bf16_gemv_n1`; `M >= 16 and N >= 16 and K >= 32` picks `_tiled`; `M >= 2 and M <= 15 and N <= 1024 and (N & 3) == 0 and K >= 128` picks `_small_n_bm8`; `M >= 2 and (K % 8) == 0` picks `_bm8`; else the base kernel.
+  - Q4: `M >= 5` picks `_bm8`, `M >= 2` picks `_bm4`, else the base kernel.
+  - Q2: `M <= 4` picks `_bm4`, else `_bm8`.
 
 ## Exactness
 
 - Math mode: `groupOpsMatmulFastBundle` uses `resolvePrimaryMode` (`src/backend/math_mode.zig`): native callers compile the unit's primary mode `precise` for both `fast_lossless` and `mlx` orders; `mlx_abi` callers compile `mlx_stock`. The `.unit` sidecar records the Stock MLX kernel whose rounding the BF16 GEMV reproduces (`bf16_allow = * stock_converts gemv_bfloat16_bm8_bn1_sm1_sn32_tm4_tn4_nc0_axpby0`).
-- Accumulation is fp32. The BF16 kernels split K across 8 lanes per column, unroll K with `uint4` loads (8 bf16 per lane) when aligned and `(K % 8) == 0`, accumulate with `metal::fma` and reduce with `simd_shuffle_xor(acc, 4/2/1)`, then convert once with `bfloat16_t(acc)`.
+- Accumulation is fp32. The base NT and NN kernels split K across 8 lanes per column (`lk = lane & 7u`), reduce with `simd_shuffle_xor(acc, 4/2/1)`, then convert once with `bfloat16_t(acc)`. The NT kernels read 8 bf16 per lane with `uint4` loads when `(p.K & 7u) == 0u` and the row is 16-byte aligned; the NN base and `_bm8` kernels use scalar `metal::fma` loads only.
 - The `bm8` and `bm4` kernels are designed to be row-invariant to the base kernel at 0-ULP across `M = 1..15`: each output row uses the same K split, butterfly order and single BF16 conversion as the base.
 - `qs_q4_g64_gemm_*`: per 64-element group `acc = fma(d, ws, fma(s_sum, wb, acc))` with `d = (dp.x + dp.y) + (dp.z + dp.w)` and `s_sum = (xs.x + xs.y) + (xs.z + xs.w)`, after unpacking with `qs_affine_u32_q4_to_f32x4x2`. `qs_q2_g64_gemm_*` unpacks with `qs_affine_u32_q2_to_half4x4` and reduces with `simd_shuffle_xor(acc, 2/1)` (4 lanes per column).
 - `qs_bf16_gemm_nn_tiled`: `simdgroup_float8x8` cooperative matrices in fp32, 32x32x32 tiles.
@@ -95,9 +100,12 @@ None inside the file. Fusion weight loaders that mirror the quantized formats li
 
 ## Limits
 
-- Each kernel needs its own alignment guard at run time: the vector paths require 16-byte aligned rows (`x_al16`, `w_al16`), otherwise scalar loads are used.
-- `qs_q2_g64_gemm_*` and `qs_q4_g64_gemm_*` assume `group_size = 64` and `bits` 2 or 4 are packed as the header states; the NAX paths cover larger tiles and take precedence on NAX devices.
-- `qs_bf16_gemv_n1` handles only `N == 1`; used for the MoE shared gate.
-- `qs_bf16_gemm_nn_tiled` is the portable fallback when NAX is unavailable; its 8x8 simdgroup matrix path needs Apple7 or later.
-- `K` in `qs_bf16_gemm_nn` has no `(K % 8) == 0` requirement (scalar loop); `qs_bf16_gemm_nt` checks `(K & 7) == 0` for the vector path.
-- No runtime dispatch of these kernels happens on CUDA/RDNA; the unit declares `metal` only.
+- Alignment is a run-time choice inside each kernel, never a refusal; a failed check falls back to scalar loads:
+  - `qs_bf16_gemm_nt`: vector path only when `(p.K & 7u) == 0u`, then per row `(reinterpret_cast<ulong>(x_row) & 15ul) == 0ul` and the same test on `w_row`.
+  - `_nt_bm8`, `_nt_small_n_bm8`, `qs_q4_g64_gemm_bm4_bf16`, `_bm8_bf16`, `qs_q2_g64_gemm_*`: `x_al16 = ((reinterpret_cast<ulong>(x) & 15ul) == 0ul) && ((p.K & 7u) == 0u)`.
+  - `qs_bf16_gemm_nn_small_n_bm8`: `w_al8 = n_full && ((p.N & 3u) == 0u) && ((reinterpret_cast<ulong>(w) & 7ul) == 0ul)`.
+  - `qs_bf16_gemv_n1`: `vec8 = ((p.K & 7u) == 0u) && ((reinterpret_cast<ulong>(x_row) & 15ul) == 0ul) && ((reinterpret_cast<ulong>(w) & 15ul) == 0ul)`.
+  - `qs_bf16_gemm_nn` and `_nn_bm8` have no vector path, so `K` needs no multiple of 8.
+- Quantized shapes are checked at run time by `quantGemmDimsImpl` (pack factor 8 for Q4, 16 for Q2) in `src/ops.zig`: `K = w_q.shape[1] * pack_factor`, refused with `error.InvalidShape` when `K_u64 == 0 or K_u64 > op_contract.index_limit or (K_u64 % 64) != 0` or when the last dim of `x` is not `K`. The contract asks scales and biases (`.extent = .at_least`) for at least `N * (K / 64)` elements.
+- `qs_bf16_gemv_n1` reads only `w[k]`; `bf16GemmNnRoute` sends it only `N == 1`.
+- Every route function starts with `if (dev.vt.kind != .metal) return Error.UnsupportedOperation;`, and the unit declares `backends = metal` only.

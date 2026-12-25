@@ -4,7 +4,7 @@ Split-KV lane attention for `D = 256` on Apple Metal 4.0 NAX matrix units, built
 
 ## Graph
 
-Not built from the KGDAG yet. It is the standalone unit `kg_attn_lane_bf16` in `src/metal_units.zig`, precompiled in `mlx_safe` mode.
+Not built from the KGDAG yet. It is the standalone unit `kg_attn_lane_bf16`, declared by its sidecar `attn_lane_bf16.metal.unit` (`modes = mlx_safe`); `scripts/metal_flatten.zig` generates the unit table that `src/metal_units.zig` imports.
 
 ```mermaid
 flowchart LR
@@ -60,11 +60,12 @@ The KGDAG core kinds (`GemvCore`, `MapCore`, `RopeCore`, `MatmulCore`) do not de
 
 ## Dispatch
 
-- partial grid: `(HKV, CA, ceil(SGA / SG))`, threadgroup `SG * 32`; each threadgroup covers `SG` tiles of 16 query rows; `CK = 512`, `TK = 64`.
-- tail grid: `(HKV, NCB, W)`, threadgroup `4 * 32 = 128` threads; `tsg = 4` simdgroups stage K and V into threadgroup memory.
-- Threadgroup memory: partial 0 bytes; tail `myP[16*64]` half (2 KiB) plus `KV[16*256]` bfloat (8 KiB) = 10 KiB, under 16,384 bytes.
-- Template constants: `D = 256`, `CK = 512`, `TK = 64`, `K_STAGE_ROWS = 16`, `V_STAGE_ROWS = 32`; no function constants.
-- Chips: Apple GPU with Metal 4.0 NAX (`supportsNax()`); `laneAttnSdpaD256` refuses without NAX.
+- partial: `laneAttnSdpaD256` records it only when `geo.ca > 0`, with grid `.{ geo.hkv, geo.ca, shared.ceilDiv(geo.sga, geo.sg) }` and threadgroup `.{ geo.sg * 32, 1, 1 }`. `computeLaneGeometry` sets `sga = shared.ceilDiv(gqa * w, 16)` and `sg = @min(sga, shared.LANE_TILES_PER_GROUP)` (16). A simdgroup whose `tile >= p.sga` returns at once.
+- tail: grid `.{ geo.hkv, geo.ncb, geo.w }`, threadgroup `.{ shared.LANE_TAIL_SG * 32, 1, 1 }` (`LANE_TAIL_SG = 4`, 128 threads).
+- merge: grid `.{ geo.hkv, geo.gqa * geo.w, 1 }`, threadgroup `.{ 32, 1, 1 }`.
+- Threadgroup memory: partial 0 bytes; tail `threadgroup half myP[16 * 64]` (2,048 B) plus `threadgroup bfloat KV[16 * 256]` (8,192 B) = 10,240 B. The conformance test checks these values from the parsed MSL.
+- Kernel constants: `D = 256`, `CK = 512`, `TK = 64`, `K_STAGE_ROWS = 16`, `V_STAGE_ROWS = 32`; no function constants.
+- Chips: Apple GPU with Metal 4.0 NAX. `laneAttnSdpaD256` returns `UnsupportedOperation` at run time when `!dev.info.supportsNax()`.
 - Zig dispatch: `laneAttnSdpaD256`, `validateLaneMeta`, `computeLaneGeometry` in `packages/groups/attn/src/bf16.zig`; `shared.LANE_CK`, `LANE_TK`, `LANE_TAIL_SG`, `LANE_MAX_GQA`.
 
 ## Exactness
@@ -77,13 +78,16 @@ The KGDAG core kinds (`GemvCore`, `MapCore`, `RopeCore`, `MatmulCore`) do not de
 ## Tests
 
 - `gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance` in `src/gpu_tests/attn.zig` (listed in the skip allowlist for non-NAX runners).
-- `quickgroup-attn: MSL-parsed static threadgroup SRAM <= 16 KiB and buffer slots < 31` (checks partial 0 B and tail SRAM) and host validation test in `packages/groups/attn/test/conformance_tests.zig`.
-- Metal unit checks for `kg_attn_lane_bf16` in `src/tests.zig`.
+- In `packages/groups/attn/test/conformance_tests.zig`: `quickgroup-attn: MSL-parsed static threadgroup SRAM <= 16 KiB and buffer slots < 31` (partial 0 B, tail 10,240 B), `quickgroup-attn: launch geometry and multi-pass edge partitioning` (`computeLaneGeometry`) and `quickgroup-attn: host shape, dtype, stride, and scratch validation (dense, lane, qkv_packed)`.
+- `metal_units: single-owner table invariants, compileOptions JIT macro parity (B-T8), and embedded metallibs` in `src/tests.zig` checks that `kg_attn_lane_bf16` is precompiled in `mlx_safe` mode.
 
 ## Limits
 
-- `D` must be 256 (`validateLaneMeta` refuses any other); `GQA <= 16` (`LANE_MAX_GQA`); batch size must be 1.
-- `K` and `V` length must be at least `committed + max_depth + 1`; `paths` shape `[W, max_depth + 1]`; `depths [W]`.
-- Scratch buffers must be row-contiguous float32 and at least the computed sizes; the caller allocates them (`LaneScratch`).
-- The tail kernel launches 4 simdgroups (`tsg = 4`); all four stage K and V into threadgroup memory, and only `tsg == 0` computes scores, probabilities and output.
-- Metal 4.0 only.
+All checks below are run-time checks that return `InvalidShape` (or `InvalidDType` for a wrong dtype).
+
+- `validateLaneMeta`: `q.shape[3] != 256 or k.shape[3] != 256 or v.shape[3] != 256 or out.shape[3] != 256` is refused; so is `shape[0] != 1` on `q`, `k`, `v` or `out`. `q` and `out` must be `isRowContiguous()`; `k` and `v` need `strides[3] == 1`.
+- `computeLaneGeometry`: refuses `h == 0 or hkv == 0 or h % hkv != 0 or w == 0`, `gqa > shared.LANE_MAX_GQA` (16), and `committed + max_depth > std.math.maxInt(u32) - 1`.
+- `validateLaneMeta`: `k.shape[2] < committed + max_depth + 1` is refused; `paths` must be 2-D, row-contiguous, shape `[W, max_depth + 1]`; `depths` must be 1-D, row-contiguous, shape `[W]`.
+- `validateLaneMeta`: every scratch buffer must be float32 and row-contiguous, with `poa >= a_rows * 256`, `pma, pla >= a_rows`, `pob >= b_rows * 256` and `pmb, plb >= b_rows` elements, where `a_rows = hkv * @max(ca, 1) * rpa` and `b_rows = hkv * ncb * w * 16`. The caller allocates them (`LaneScratch`).
+- The tail kernel runs 4 simdgroups; all four stage K and V into threadgroup memory, and only `tsg == 0` computes scores, probabilities and output (`if (tsg != 0) return;` before the store).
+- Metal 4.0 only (`metal_std = metal4_0` in the sidecar).

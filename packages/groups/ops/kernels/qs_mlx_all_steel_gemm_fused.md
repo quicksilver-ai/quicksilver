@@ -7,7 +7,7 @@ Stock MLX, kept as it is on purpose.
 
 ```mermaid
 flowchart LR
-  route["stock_route complex64 fused (src/mlx_compat/stock_route.zig:745)"] --> unit["unit kg_ops_mlx_all_steel_gemm_fused"]
+  route["stock_route complex64 fused (stock_route.routeMatmul)"] --> unit["unit kg_ops_mlx_all_steel_gemm_fused"]
   unit --> vendor["packages/mlx_stock_metal/.../steel_gemm_fused.metal (vendored)"]
 ```
 
@@ -25,12 +25,12 @@ flowchart LR
 None. Template arguments `T`, `BM`, `BN`, `BK`, `WM`, `WN`, transpose flags; tile shapes are the vendored `instantiate_gemm_shapes_helper` (six rows).
 
 ## Dispatch and exactness
-- The live routes use the per-dtype units `kg_ops_steel_gemm_{f16,bf16,f32}` (and their `_nax` siblings); `kg_ops_mlx_all_steel_gemm_fused` is used only for `complex64` (`src/mlx_compat/stock_route.zig:745`).
+- The live routes use the per-dtype units `kg_ops_steel_gemm_{f16,bf16,f32}` (and their `_nax` siblings); `kg_ops_mlx_all_steel_gemm_fused` is used only for `complex64`: `routeMatmul` (`src/mlx_compat/stock_route.zig`) sets `.unit = if (call.is_complex64) .kg_ops_mlx_all_steel_gemm_fused else ...` on the fused route.
 - Unit `kg_ops_mlx_all_steel_gemm_fused`: `mlx_stock`, Metal 3.2 (`qs_mlx_all_steel_gemm_fused.metal.unit`). `steel_gemm_fused.metal` is MLX v0.33.0 verbatim.
 
 ## Tests
-- `stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev tile, split-K complex64 partials)` (`src/tests.zig:18335`) checks this unit as `r_small.fused.unit` (`src/tests.zig:18355`).
-- `stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)` (`src/tests.zig:13160`).
+- `stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev tile, split-K complex64 partials)` (`src/tests.zig`) checks this unit as `r_small.fused.unit`.
+- `stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)` (`src/tests.zig`).
 
 ## Limits
-- Non-NAX only; NAX kernels are in `qs_mlx_all_steel_gemm_fused_nax.metal`.
+- Non-NAX only; NAX kernels are in `qs_mlx_all_steel_gemm_fused_nax.metal`. `routeMatmul` never takes NAX for complex64: `use_nax = !call.is_complex64 and ...`.

@@ -70,7 +70,7 @@ The `x1_x5` hooks `RmsRowElemLoader` and `RmsRowStoreBf16` live in `x1_x5_extens
 | `x15_bounded_topk` | `(num_rows, 1, 1)` | `(256, 1, 1)` | 2048 | X15 |
 | `x16_int8_per_channel` | `(ceil(total_elems / 32), 1, 1)` in test | `(32, 1, 1)` | 0 | X16 |
 
-- X8 `IntMapCore`: `idx = blockIdx.x * 256 + tid`, returns when `idx >= total_elems`; sets `coord.col_idx = idx`, `coord.row_len = total_elems`.
+- X8 `IntMapCore`: `idx = QS_BLOCK_IDX_X() * 256u + tid`, `if (idx >= p.qs__op_total_elems) return;`; sets `coord.col_idx = idx`, `coord.row_len = total_elems`.
 - X11 `MaskedRowSoftmaxCore`: shared memory holds `sm_vals[0..8]` at offset 0, `sm_any[0..8]` (`u32`) at offset 64, `sm_sums[0..8]` at offset 128. Three passes with `QS_BARRIER_TG()`.
 - X14 `RowArgmaxMapCore` and X15 `RowBoundedTopKMapCore`: shared memory is `float[256] + u32[256]` and `u32 ord[256] + u32 idx[256]` respectively (2048 bytes each).
 - No template argument or function constant. Graphs tagged `smoke` in `PHASE1_AOT_MATRIX` and `DEVICE_SMOKE_GRAPHS` (Metal only; no CUDA entry). Tests launch `MapCore`-based graphs directly through `getOrCompileBundle`; there is no typed dispatcher for these graphs.
@@ -83,21 +83,21 @@ The `x1_x5` hooks `RmsRowElemLoader` and `RmsRowStoreBf16` live in `x1_x5_extens
 - X11: `TreeWindowMaskHook` returns `v` when the mask byte is nonzero, else `-inf` (`0xFF800000`). The softmax ignores `-inf` entries; masked keys get weight `0.0f`; a fully masked row writes `0.0f`; an unmasked NaN propagates.
 - X12: `acc` starts at `0.0f` and accumulates `f32(s0) * w0 + acc`, then `f32(s1) * w1 + acc`, `f32(s2) * w2 + acc`, `x_cur * w3 + acc`; it shifts `conv_state` rows 1 to 0, 2 to 1, and writes the exact `x_cur` BF16 bits to row 2 in place. `StoreBf16Elem` rounds the returned float with `qs_f32_to_bf16_rne`.
 - X13: `a * alpha + b * beta` in f32, one `bf16_rne` store.
-- X14: `qs_argmax_better_mlx(fv, col, best_v, best_i)` over `col = tid, tid + 256, ...`, then `QS_GREEDY_ARGMAX_REDUCE_TG256(have, best_v, best_i, tid, tg_val, tg_idx)`; thread 0 stores `(i32)win`. Lowest index wins on a tie; NaNs follow the MLX order.
-- X15: for each `slot < max_k` (at most `cap_k = min(max_k, 64)`): skip NaN and `-inf`, order `qs_f32_to_ord(cur)`, tie-break by lowest `j`, keep only entries below `(prev_ord, prev_idx)`; 256-thread reduction with `QS_BARRIER_TG()` per stride; pads with `-1` when `slot >= cap_k` or exhausted.
+- X14: `qs_argmax_better_mlx(fv, col, best_v, best_i)` over `col = tid; col < width; col += 256`, then `QS_GREEDY_ARGMAX_REDUCE_TG256(have, best_v, best_i, tid, tg_val, tg_idx)`; thread 0 stores `(i32)win`. Lowest index wins on a tie; NaNs follow the MLX order.
+- X15: for each `slot < max_k` that is below `k` (see Limits): skip NaN and `-inf`, order `qs_f32_to_ord(cur)`, tie-break by lowest `j`, keep only entries below `(prev_ord, prev_idx)`; 256-thread reduction with `QS_BARRIER_TG()` per stride; pads with `-1` when `slot >= k` or no candidate is left.
 - X16: `qs_int8_per_channel_dequant_f32(q_i8[idx], ch_scales[stat_idx], ch_means[stat_idx])` with `ch = idx % head_dim`, `head = (idx / head_dim) % num_heads`, `stat_idx = head * head_dim + ch`.
 - Tests: X8, X9, X12, X13, X14, X15, X16 outputs are bit-exact (`expectEqual`) against the CPU reference or production `qs.ext.llm.*`; X11 checks BF16 floors (`expectBf16Floors`, 1 ULP relative tolerance for finite rows), `0x0000` for fully masked rows, and `expectAllNan` for the NaN sub-case.
 
 ## Tests
 
 - `fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, MaskedSoftmax, CausalConv, DualLoader, Argmax, BoundedTopK, Int8PerChannel` in `src/gpu_tests/fusion_x.zig`.
-- `packages/groups/fusion/src/root.zig` graph-table tests.
+- `fusion Class-B extensions X8, X9, X11-X16: fail-closed contract refusals` in `packages/groups/fusion/src/root.zig`.
 
 ## Limits
 
-- X8 is non-deterministic only in atomic order; the sum of increments is deterministic. `total_elems` is a `u32`; `IntMapCore` uses one 256-thread block per grid step with no stride loop.
-- X9 requires `n_out > 0` for the per-row overflow bit; a zero `n_out` puts index 0 in `dst_row_ovf[0]` (`n_out == 0` maps `row_idx = 0`). `dst_ovf_flags` must have at least one element.
-- X11 `qs_simd_max_fast` and `qs_simd_sum_fast` map to the exact 32-lane precise reductions on Metal (`qs_kernel.h`); output width must be at most the grid's threads per row; rows are independent.
+- X8 is non-deterministic only in atomic order; the sum of increments is deterministic. `IntMapCore` has no stride loop: each thread handles one `idx`, so the grid must have at least `ceil(total_elems / 256)` threadgroups of 256.
+- X9 computes `row_idx = (ctx.qs__op_n_out > 0u) ? (idx / ctx.qs__op_n_out) : 0u`, so with `n_out == 0` every overflow sets bit 0 of `dst_row_ovf[0]`. It always writes `dst_ovf_flags[0]`; nothing checks the buffer sizes.
+- X11 reduces with `qs_simd_max_fast` and `qs_simd_sum_fast`, which on Metal are `metal::simd_max` and `metal::simd_sum` (`qs_kernel.h`), not the fixed-order precise butterflies. The core loops `col = tid; col < width; col += 256`, so any `row_width` works; it returns on `width == 0u`. Rows are independent.
 - X12 is a fixed `k = 4` stencil on one token position; it has no time length parameter and reads `x_in[ch]` for the current position.
-- X15 caps `k = min(row_k_bounds[row], min(max_k, 64))`. The loop runs `slot = 0..max_k-1`; for `slot >= k` it stores `-1`, so for `max_k > 64` the slots from 64 up to `max_k - 1` are written as `-1` even if the row has more candidates. For large vocab or large `k` the comment points to `SamplingTopkShardCore`.
+- X15 computes `cap_k = (max_k <= 64) ? max_k : 64` (`kMaxBoundedK = 64`) and `k = (req_k < cap_k) ? req_k : cap_k` with `req_k = row_k_bounds[row]`. The loop runs `slot = 0; slot < max_k`; for `slot >= k` it stores `-1`, so for `max_k > 64` the slots from 64 up to `max_k - 1` are written as `-1` even if the row has more candidates. For large vocab or large `k` the comment points to `SamplingTopkShardCore`.
 - No runtime path calls these graphs today; only the GPU tests do.

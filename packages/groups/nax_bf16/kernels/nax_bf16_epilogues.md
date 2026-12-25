@@ -55,7 +55,7 @@ The input is the fp32 cooperative tensor `cT` in the store slot; the type pair i
 ## Exactness
 
 - Math mode: follows the `nax_bf16` graph tag (`fast_lossless` -> `fast`).
-- `NaxBf16ResidualAddStore` and `NaxBf16BiasAddStore` add in fp32 (`cT[i] + float(residual)`) and round once to BF16 with `qs_f32_to_nbf16`; the full-tile path uses a cooperative load and store, the edge path is bounds-checked per element.
+- `NaxBf16ResidualAddStore` and `NaxBf16BiasAddStore` add in fp32 (`cT[i] + float(residual)`) and round once to BF16 with `qs_f32_to_nbf16`. On a full tile the residual hook loads `residual` and stores `y_out` with cooperative tensors, and the bias hook stores `y_out` with a cooperative tensor; on an edge tile both write per element.
 - `NaxBf16SiluStore` converts the fp32 accumulator to BF16 first (`qs_f32_to_nbf16`), then applies `qs_silu_mlx_bf16` (the MLX per-operation BF16 SiLU), giving `bf16(silu(bf16(acc)))`. The test `gpu: #922 PR 4 NaxBf16SiluStore interior tile on unaligned shape matches edge tile and MLX bf16 silu bit-for-bit` checks the interior path against the edge path and MLX.
 - The zero-overhead proof `metal4-air-nax-bf16-q4-g64-residual` compares generated and hand-written AIR with this store hook.
 
@@ -68,7 +68,7 @@ The input is the fp32 cooperative tensor `cT` in the store slot; the type pair i
 
 ## Limits
 
-- Partial tiles are handled element by element; `M` is unused in the cooperative store and rows are bounded by `m_len`, columns by `n_len`.
+- Each `store_coop_tile` takes the cooperative full-tile path when `ALIGN_M && ALIGN_N` (`if constexpr`, compile time) or when `m_len == (int)BM && n_len == (int)BN` (runtime). Otherwise it writes element by element under `row < m_len && col < n_len`. `M` is unused (`(void)M`).
 - `NaxBf16ResidualAddStore` writes into `y_out` and reads `residual`; it does not write `residual` in place.
 - `NaxBf16SiluStore` has no fused residual or bias input.
-- No `nax_bf16_moe_*` graph uses them, though the MoE store contract accepts `f32 -> bf16`.
+- No `nax_bf16_moe_*` graph uses them, though `NAX_BF16_MOE_SLOT_CONTRACTS.store` accepts `f32 -> bf16`.
