@@ -269,7 +269,8 @@ pub const AuditConfig = struct {
     /// (for example `"Err"`).
     slot_ident: []const u8 = "Err",
     /// Name of the exported `*_last_error()` getter function (for example `"qs_device_last_error"`).
-    getter_name: []const u8,
+    /// `null` when another audited file of the same library exports the getter.
+    getter_name: ?[]const u8,
     /// Optional exhaustive list of expected exported C function names in the file. When non-empty,
     /// every `export fn` must appear here and every listed name must be present in the file.
     expected_exports: []const []const u8 = &.{},
@@ -308,6 +309,11 @@ const Tok = struct {
     text: []const u8,
 };
 
+fn isGetter(config: AuditConfig, export_name: []const u8) bool {
+    const getter = config.getter_name orelse return false;
+    return std.mem.eql(u8, export_name, getter);
+}
+
 fn isWrapperName(name: []const u8) bool {
     return std.mem.eql(u8, name, "callValue") or
         std.mem.eql(u8, name, "callPtr") or
@@ -345,7 +351,7 @@ fn auditExportBody(
         if (tok.tag == .keyword_export) return error.ExportBypassesCabiError;
     }
 
-    if (std.mem.eql(u8, export_name, config.getter_name)) {
+    if (isGetter(config, export_name)) {
         // Getter body must be strictly: `return <slot_ident>.getCString();`
         if (body.len != 7) return error.InvalidGetterBody;
         if (body[0].tag != .keyword_return) return error.InvalidGetterBody;
@@ -578,7 +584,7 @@ pub fn auditExports(
 
             try auditExportBody(export_name, toks[open_idx + 1 .. close_idx], config, seen_infallible);
             report.export_count += 1;
-            if (std.mem.eql(u8, export_name, config.getter_name)) {
+            if (isGetter(config, export_name)) {
                 report.getter_found = true;
             }
             if (config.expected_exports.len > 0) {
@@ -592,7 +598,7 @@ pub fn auditExports(
     }
 
     if (report.export_count == 0) return error.NoExportsFound;
-    if (!report.getter_found) return error.MissingGetterExport;
+    if (config.getter_name != null and !report.getter_found) return error.MissingGetterExport;
     for (seen_expected) |was_seen| {
         if (!was_seen) return error.MissingExpectedExport;
     }
@@ -1223,6 +1229,20 @@ test "cabi_error: auditExports accepts compliant files and rejects every bypass 
         \\const Err = cabi_error.Slot(struct {}, 256);
         \\pub export fn demo_ver() callconv(.c) u32 { return Err.callValue(u32, implVer, .{}); }
     , .{ .getter_name = "demo_last_error", .infallible_exports = &.{"demo_ver"} }));
+
+    // 14b. With `getter_name = null` a file without a getter passes, and a raw getter body does not.
+    const no_getter = try auditExports(a,
+        \\const cabi_error = @import("cabi_error");
+        \\const Err = cabi_error.Slot(struct {}, 256);
+        \\pub export fn demo_ver() callconv(.c) u32 { return Err.callValue(u32, implVer, .{}); }
+    , .{ .getter_name = null, .infallible_exports = &.{"demo_ver"} });
+    try std.testing.expectEqual(@as(usize, 1), no_getter.export_count);
+    try std.testing.expect(!no_getter.getter_found);
+    try std.testing.expectError(error.ExportBypassesCabiError, auditExports(a,
+        \\const cabi_error = @import("cabi_error");
+        \\const Err = cabi_error.Slot(struct {}, 256);
+        \\pub export fn demo_last_error() callconv(.c) [*:0]const u8 { return Err.getCString(); }
+    , .{ .getter_name = null }));
 
     // 15. `callValue` on any export outside `infallible_exports` fails closed (blocks silent sentinel returns).
     try std.testing.expectError(error.InfallibleWrapperDisallowed, auditExports(a,

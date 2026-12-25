@@ -1,4 +1,5 @@
-//! Per-export C-ABI last-error tests for every exported symbol in `src/mlx_compat/c_abi.zig`.
+//! Per-export C-ABI last-error tests for every exported symbol in `src/c_abi.zig` and
+//! `src/mlx_compat/c_abi.zig`.
 //!
 //! Enforces the C-ABI last-error contract (#379, errno/GetLastError pattern) via the shared
 //! `cabi_error.Slot` module:
@@ -14,6 +15,8 @@ const cabi_error = @import("cabi_error");
 const qs = @import("quicksilver");
 const ext = qs.ext;
 const c_abi = @import("c_abi");
+const mlx_c_abi = @import("mlx_c_abi");
+const runtime_exports = mlx_c_abi.runtime_exports;
 
 const STALE_SENTINEL = "stale-ext-error-sentinel";
 
@@ -65,7 +68,7 @@ test "ext_cabi: 03 qs_ext_last_error reads without clearing" {
 
 test "ext_cabi: 04 qs_ext_init_backend sets fresh error on invalid backend kind" {
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_init_backend(999));
+    try std.testing.expectEqual(@as(c_int, -1), runtime_exports.qs_ext_init_backend(999));
     try expectFreshError();
 }
 
@@ -122,11 +125,11 @@ test "ext_cabi: 09 qs_ext_shutdown clears on success and sets Closed error on re
     defer ensureGlobalBuilding();
 
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_shutdown());
+    try std.testing.expectEqual(@as(c_int, 0), runtime_exports.qs_ext_shutdown());
     try expectCleared();
 
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_shutdown());
+    try std.testing.expectEqual(@as(c_int, -1), runtime_exports.qs_ext_shutdown());
     try expectFreshError();
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "closed") != null);
 }
@@ -152,11 +155,11 @@ test "ext_cabi: 11 qs_ext_get_math_order clears stale error" {
 
 test "ext_cabi: 12 qs_ext_arena_create sets fresh error on zero capacity and align-up overflow" {
     seedStale();
-    try std.testing.expectEqual(@as(?*anyopaque, null), c_abi.qs_ext_arena_create(0));
+    try std.testing.expectEqual(@as(?*anyopaque, null), runtime_exports.qs_ext_arena_create(0));
     try expectFreshError();
 
     seedStale();
-    try std.testing.expectEqual(@as(?*anyopaque, null), c_abi.qs_ext_arena_create(std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(?*anyopaque, null), runtime_exports.qs_ext_arena_create(std.math.maxInt(usize)));
     try expectFreshError();
 }
 
@@ -396,7 +399,7 @@ test "ext_cabi: 21 qs_ext_freeze clears on success and sets error when closed" {
     try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_freeze());
     try expectCleared();
 
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_shutdown());
+    try std.testing.expectEqual(@as(c_int, 0), runtime_exports.qs_ext_shutdown());
     seedStale();
     try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_freeze());
     try expectFreshError();
@@ -431,7 +434,7 @@ test "ext_cabi: 22 qs_ext_has_op clears on valid name, rejects null, and fails C
     try std.testing.expectEqual(@as(c_int, 1), c_abi.qs_ext_has_op("cabi.test.present"));
     try expectCleared();
 
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_shutdown());
+    try std.testing.expectEqual(@as(c_int, 0), runtime_exports.qs_ext_shutdown());
     seedStale();
     try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_has_op("cabi.test.present"));
     try expectFreshError();
@@ -483,7 +486,7 @@ test "ext_cabi: 23 qs_ext_invoke_op sets error on null/unfrozen/reserved/closed 
     try expectFreshError();
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "_reserved") != null);
 
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_shutdown());
+    try std.testing.expectEqual(@as(c_int, 0), runtime_exports.qs_ext_shutdown());
     seedStale();
     try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_invoke_op("cabi.test.inv", &ctx));
     try expectFreshError();
@@ -500,7 +503,7 @@ test "ext_cabi: 24 qs_ext_list_ops clears on success and sets error when closed"
     try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_list_ops(null, 0, &cnt, &req));
     try expectCleared();
 
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_shutdown());
+    try std.testing.expectEqual(@as(c_int, 0), runtime_exports.qs_ext_shutdown());
     seedStale();
     try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_list_ops(null, 0, &cnt, &req));
     try expectFreshError();
@@ -521,7 +524,7 @@ test "ext_cabi: 25 qs_ext_op_count clears on success, rejects null, and fails Cl
     try std.testing.expectEqual(@as(usize, 0), cnt);
     try expectCleared();
 
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_shutdown());
+    try std.testing.expectEqual(@as(c_int, 0), runtime_exports.qs_ext_shutdown());
     cnt = 999;
     seedStale();
     try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_op_count(&cnt));
@@ -536,7 +539,7 @@ test "ext_cabi: Busy qs_ext_shutdown leaves active mlx runtime untouched (kills 
 
     // Initialize Metal runtime when available (active on Apple Silicon GPU hosts; gracefully
     // skipped on headless VMs without a GPU device, where Busy registry retention still runs).
-    const has_metal = (c_abi.qs_ext_init_backend(0) == 0);
+    const has_metal = (runtime_exports.qs_ext_init_backend(0) == 0);
     var ctx_before: ?*qs.Context = null;
     var queue_before: ?*anyopaque = null;
     var cache_count_before: usize = 0;
@@ -567,7 +570,7 @@ test "ext_cabi: Busy qs_ext_shutdown leaves active mlx runtime untouched (kills 
 
         fn invoke(_: *ext.QsOpContext, ud: ?*anyopaque) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(ud.?));
-            self.busy_rc = c_abi.qs_ext_shutdown();
+            self.busy_rc = runtime_exports.qs_ext_shutdown();
             self.saw_busy_err = std.mem.indexOf(u8, lastErrSlice(), "busy") != null;
             if (self.ctx_before) |cb| {
                 const ctx_after = qs.mlx.getContext() catch return -1;
@@ -610,7 +613,7 @@ test "ext_cabi: Busy qs_ext_shutdown leaves active mlx runtime untouched (kills 
     try std.testing.expect(st.runtime_intact);
 
     // After the live reader exits, shutdown succeeds cleanly and tears down the runtime.
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_shutdown());
+    try std.testing.expectEqual(@as(c_int, 0), runtime_exports.qs_ext_shutdown());
     try expectCleared();
 }
 
@@ -635,16 +638,22 @@ test "ext_cabi: thread-local error isolation across threads" {
 }
 
 test "ext_cabi: static cabi_error.auditExports covers all 25 exports" {
-    const src = @embedFile("mlx_compat/c_abi.zig");
-    const report = try cabi_error.auditExports(std.testing.allocator, src, .{
+    const core_report = try cabi_error.auditExports(std.testing.allocator, @embedFile("c_abi.zig"), .{
         .slot_ident = "Err",
         .getter_name = "qs_ext_last_error",
         .expected_exports = &c_abi.exported_symbols,
         .infallible_exports = &c_abi.infallible_symbols,
+        .forbid_at_export = true,
+    });
+    try std.testing.expect(core_report.getter_found);
+    const mlx_report = try cabi_error.auditExports(std.testing.allocator, @embedFile("mlx_compat/c_abi.zig"), .{
+        .slot_ident = "Err",
+        .getter_name = null,
+        .expected_exports = &mlx_c_abi.mlx_exported_symbols,
+        .infallible_exports = &mlx_c_abi.mlx_infallible_symbols,
         .forbid_at_export = false,
     });
-    try std.testing.expectEqual(c_abi.exported_symbols.len, report.export_count);
-    try std.testing.expect(report.getter_found);
+    try std.testing.expectEqual(mlx_c_abi.exported_symbols.len, core_report.export_count + mlx_report.export_count);
 }
 
 test "ext_cabi (#428): qs_backend_load long path keeps non-empty diagnostic with filename in qs_ext_last_error" {
@@ -853,7 +862,7 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
 test "ext_cabi: 26 qs_mlx_fast_metal_kernel_set_write_mask validates handle/mask and clears stale error" {
     const m = qs.mlx;
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(null, 0));
+    try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_fast_metal_kernel_set_write_mask(null, 0));
     try expectFreshError();
 
     const in_names = [_][*:0]const u8{ "a", "b" };
@@ -881,7 +890,7 @@ test "ext_cabi: 26 qs_mlx_fast_metal_kernel_set_write_mask validates handle/mask
     // Bit 31 (other than 0xFFFF_FFFF) and bits at or above input_names.len (2) are refused.
     for ([_]u32{ 0x8000_0001, 0x8000_0000, 0b0100, 0b1001 }) |bad_mask| {
         seedStale();
-        try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, bad_mask));
+        try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, bad_mask));
         try expectFreshError();
         try std.testing.expectEqual(@as(u32, 0), try m.getFastMetalKernelDeclaredWriteInputs(k.ctx));
     }
@@ -889,7 +898,7 @@ test "ext_cabi: 26 qs_mlx_fast_metal_kernel_set_write_mask validates handle/mask
     // Explicit read-only (0) and specific bitmasks within input_names.len succeed and clear error.
     for ([_]u32{ 0, 0b0010, 0b0011 }) |mask| {
         seedStale();
-        try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, mask));
+        try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, mask));
         try expectCleared();
         try std.testing.expectEqual(mask, try m.getFastMetalKernelDeclaredWriteInputs(k.ctx));
         try std.testing.expectEqual(mask, try m.getFastMetalKernelWriteMask(k.ctx));
@@ -897,16 +906,16 @@ test "ext_cabi: 26 qs_mlx_fast_metal_kernel_set_write_mask validates handle/mask
 
     // 0xFFFF_FFFF maps to 0 ("writes no inputs").
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, 0xFFFF_FFFF));
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, 0xFFFF_FFFF));
     try expectCleared();
     try std.testing.expectEqual(@as(u32, 0), try m.getFastMetalKernelDeclaredWriteInputs(k.ctx));
     try std.testing.expectEqual(@as(u32, 0), try m.getFastMetalKernelWriteMask(k.ctx));
 
     // After first apply, further set_write_mask calls are refused.
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, 0b0001));
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, 0b0001));
     try m.markFastMetalKernelAppliedForTest(k.ctx);
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, 0));
+    try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, 0));
     try expectFreshError();
     try std.testing.expectEqual(@as(u32, 0b0001), try m.getFastMetalKernelDeclaredWriteInputs(k.ctx));
 }
@@ -993,6 +1002,7 @@ const HeadlessMlxFixture = struct {
     var res_commits: std.atomic.Value(u32) = .init(0);
     var ledger = qs.MemoryLedger.init(std.math.maxInt(u64));
     var vt: qs.backend.VTable = undefined;
+    var facts: ?*qs.DeviceFacts = null;
 
     fn devRelease(_: *anyopaque) void {}
     fn streamRelease(_: *anyopaque) void {}
@@ -1052,7 +1062,7 @@ const HeadlessMlxFixture = struct {
         env.warm_pool_bytes = 0;
         const ctx_val: qs.Context = .{
             .allocator = std.testing.allocator,
-            .dev = .{ .vt = v, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = env },
+            .dev = .{ .vt = v, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = env, .facts = facts },
             .queue = .{ .vt = v, .raw = @ptrFromInt(0x2000) },
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
             .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, v, hc),
@@ -1063,12 +1073,59 @@ const HeadlessMlxFixture = struct {
     }
 };
 
+test "ext_cabi: qs_ext_init_backend, qs_ext_arena_create and qs_ext_shutdown reach the process runtime" {
+    ensureGlobalBuilding();
+    defer ensureGlobalBuilding();
+    qs.mlx.shutdown();
+
+    // An arena needs the page size and the buffer limit of the device.
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+    HeadlessMlxFixture.facts = facts;
+    defer HeadlessMlxFixture.facts = null;
+
+    var vt = HeadlessMlxFixture.baseVTable();
+    vt.bufferAlloc = HeadlessMlxFixture.bufAlloc;
+    const installed = try HeadlessMlxFixture.install(&vt);
+    defer installed.deinit();
+
+    seedStale();
+    const a = runtime_exports.qs_ext_arena_create(4096) orelse return error.TestUnexpectedResult;
+    try expectCleared();
+    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_ext_arena_used(a));
+    c_abi.qs_ext_arena_destroy(a);
+
+    // An error of the runtime comes back as null with its name.
+    HeadlessMlxFixture.fail_alloc.store(true, .release);
+    seedStale();
+    try std.testing.expectEqual(@as(?*anyopaque, null), runtime_exports.qs_ext_arena_create(1 << 20));
+    try std.testing.expectEqualStrings("qs_ext_arena_create: BufferAllocFailed", lastErrSlice());
+    HeadlessMlxFixture.fail_alloc.store(false, .release);
+
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), runtime_exports.qs_ext_shutdown());
+    try expectCleared();
+
+    // Metal starts where a device exists. Without one the call fails and names the backend.
+    seedStale();
+    if (runtime_exports.qs_ext_init_backend(0) == 0) {
+        try expectCleared();
+    } else {
+        try std.testing.expect(std.mem.startsWith(u8, lastErrSlice(), "qs_ext_init_backend(metal): "));
+    }
+}
+
 test "ext_cabi: 28 qs_mlx_prewarm_pool clears stale error on budget 0 and explains every 0-byte failure (#396)" {
     qs.mlx.shutdown();
 
     // 1. budget_bytes == 0 is a strict no-op: returns 0 and clears stale last error.
     seedStale();
-    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(0));
+    try std.testing.expectEqual(@as(usize, 0), mlx_c_abi.qs_mlx_prewarm_pool(0));
     try expectCleared();
 
     // 2. Headless runtime tests covering success + every 0-byte failure reason (works on macOS + Linux).
@@ -1082,33 +1139,33 @@ test "ext_cabi: 28 qs_mlx_prewarm_pool clears stale error on budget 0 and explai
 
     // 2a. Budget smaller than minimum warm slab (64 KiB) returns 0 with diagnostic.
     seedStale();
-    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(1024));
+    try std.testing.expectEqual(@as(usize, 0), mlx_c_abi.qs_mlx_prewarm_pool(1024));
     try expectFreshError();
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "minimum warm slab") != null);
 
     // 2b. Valid budget warms slabs and clears stale error.
     seedStale();
-    try std.testing.expectEqual(@as(usize, 64 * 1024), c_abi.qs_mlx_prewarm_pool(64 * 1024));
+    try std.testing.expectEqual(@as(usize, 64 * 1024), mlx_c_abi.qs_mlx_prewarm_pool(64 * 1024));
     try expectCleared();
 
     // 2c. Pool already at cache limit returns 0 with diagnostic.
     _ = fx.pool.setCacheLimit(64 * 1024);
     seedStale();
-    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(64 * 1024));
+    try std.testing.expectEqual(@as(usize, 0), mlx_c_abi.qs_mlx_prewarm_pool(64 * 1024));
     try expectFreshError();
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "already at cache limit") != null);
 
     // 2d. Remaining cache headroom below minimum warm slab (96 KiB limit, 64 KiB pooled -> 32 KiB left).
     _ = fx.pool.setCacheLimit(96 * 1024);
     seedStale();
-    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(64 * 1024));
+    try std.testing.expectEqual(@as(usize, 0), mlx_c_abi.qs_mlx_prewarm_pool(64 * 1024));
     try expectFreshError();
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "remaining cache headroom") != null);
 
     // 2e. Cache limit == 0 returns 0 with diagnostic.
     _ = fx.pool.setCacheLimit(0);
     seedStale();
-    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 0), mlx_c_abi.qs_mlx_prewarm_pool(1024 * 1024));
     try expectFreshError();
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "cache limit is 0") != null);
 
@@ -1116,7 +1173,7 @@ test "ext_cabi: 28 qs_mlx_prewarm_pool clears stale error on budget 0 and explai
     _ = fx.pool.setCacheLimit(16 * 1024 * 1024);
     HeadlessMlxFixture.fail_alloc.store(true, .release);
     seedStale();
-    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 0), mlx_c_abi.qs_mlx_prewarm_pool(1024 * 1024));
     try expectFreshError();
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "failed to allocate") != null);
 }
@@ -1126,7 +1183,7 @@ test "ext_cabi: 29 qs_mlx_commit_residency clears stale error pre-init and commi
 
     // Pre-init: strictly infallible no-op that clears stale error.
     seedStale();
-    c_abi.qs_mlx_commit_residency();
+    mlx_c_abi.qs_mlx_commit_residency();
     try expectCleared();
 
     HeadlessMlxFixture.vt = HeadlessMlxFixture.baseVTable();
@@ -1141,7 +1198,7 @@ test "ext_cabi: 29 qs_mlx_commit_residency clears stale error pre-init and commi
     _ = fx.hc.addResident(@ptrFromInt(0x5000));
     const before = HeadlessMlxFixture.res_commits.load(.acquire);
     seedStale();
-    c_abi.qs_mlx_commit_residency();
+    mlx_c_abi.qs_mlx_commit_residency();
     try expectCleared();
     try std.testing.expectEqual(before + 1, HeadlessMlxFixture.res_commits.load(.acquire));
     _ = fx.hc.evictResident(@ptrFromInt(0x5000));
@@ -1154,7 +1211,7 @@ test "ext_cabi: 30 qs_mlx_set_stream_cb_dispatches reports error pre-init and cl
     seedStale();
     try std.testing.expectEqual(
         qs.FlushPolicy.defaults.decode_dispatches,
-        c_abi.qs_mlx_set_stream_cb_dispatches(128),
+        mlx_c_abi.qs_mlx_set_stream_cb_dispatches(128),
     );
     try expectFreshError();
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "not initialized") != null);
@@ -1169,90 +1226,90 @@ test "ext_cabi: 30 qs_mlx_set_stream_cb_dispatches reports error pre-init and cl
 
     // Active runtime: persists value, returns previous threshold, clears stale error.
     seedStale();
-    try std.testing.expectEqual(@as(u32, 48), c_abi.qs_mlx_set_stream_cb_dispatches(512));
+    try std.testing.expectEqual(@as(u32, 48), mlx_c_abi.qs_mlx_set_stream_cb_dispatches(512));
     try expectCleared();
 
     seedStale();
-    try std.testing.expectEqual(@as(u32, 512), c_abi.qs_mlx_set_stream_cb_dispatches(99999));
+    try std.testing.expectEqual(@as(u32, 512), mlx_c_abi.qs_mlx_set_stream_cb_dispatches(99999));
     try expectCleared();
 
     // 0 restores default (48) and returns the clamped previous value (8192).
     seedStale();
-    try std.testing.expectEqual(@as(u32, 8192), c_abi.qs_mlx_set_stream_cb_dispatches(0));
+    try std.testing.expectEqual(@as(u32, 8192), mlx_c_abi.qs_mlx_set_stream_cb_dispatches(0));
     try expectCleared();
 }
 
 test "ext_cabi: 31 qs_mlx_set_enable_tf32 / qs_mlx_get_enable_tf32 toggle, restore, and reject invalid values (#1369)" {
-    defer _ = c_abi.qs_mlx_set_enable_tf32(-1);
+    defer _ = mlx_c_abi.qs_mlx_set_enable_tf32(-1);
 
     // Invalid values fail closed with fresh qs_ext_last_error() populated.
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_set_enable_tf32(2));
+    try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_set_enable_tf32(2));
     try expectFreshError();
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_set_enable_tf32(-2));
+    try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_set_enable_tf32(-2));
     try expectFreshError();
 
     // Valid values clear stale errors and round-trip through getter.
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_tf32(0));
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_set_enable_tf32(0));
     try expectCleared();
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_get_enable_tf32());
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_get_enable_tf32());
     try expectCleared();
 
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_tf32(1));
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_set_enable_tf32(1));
     try expectCleared();
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 1), c_abi.qs_mlx_get_enable_tf32());
+    try std.testing.expectEqual(@as(c_int, 1), mlx_c_abi.qs_mlx_get_enable_tf32());
     try expectCleared();
 
     // -1 restores the qsenv default (enabled = 1 when MLX_ENABLE_TF32 is unset).
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_tf32(-1));
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_set_enable_tf32(-1));
     try expectCleared();
-    try std.testing.expectEqual(@as(c_int, 1), c_abi.qs_mlx_get_enable_tf32());
+    try std.testing.expectEqual(@as(c_int, 1), mlx_c_abi.qs_mlx_get_enable_tf32());
 }
 
 test "ext_cabi: 31b qs_mlx_set_enable_int8_qmm / qs_mlx_get_enable_int8_qmm toggle, restore, and reject invalid values (#1501)" {
-    defer _ = c_abi.qs_mlx_set_enable_int8_qmm(-1);
+    defer _ = mlx_c_abi.qs_mlx_set_enable_int8_qmm(-1);
 
     // Invalid values fail closed with fresh qs_ext_last_error() populated.
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_set_enable_int8_qmm(2));
+    try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_set_enable_int8_qmm(2));
     try expectFreshError();
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_set_enable_int8_qmm(-2));
+    try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_set_enable_int8_qmm(-2));
     try expectFreshError();
 
     // Valid values clear stale errors and round-trip through getter.
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_int8_qmm(1));
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_set_enable_int8_qmm(1));
     try expectCleared();
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 1), c_abi.qs_mlx_get_enable_int8_qmm());
+    try std.testing.expectEqual(@as(c_int, 1), mlx_c_abi.qs_mlx_get_enable_int8_qmm());
     try expectCleared();
 
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_int8_qmm(0));
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_set_enable_int8_qmm(0));
     try expectCleared();
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_get_enable_int8_qmm());
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_get_enable_int8_qmm());
     try expectCleared();
 
     // -1 restores the qsenv default (disabled = 0 when MLX_ENABLE_INT8_QMM is unset).
     seedStale();
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_set_enable_int8_qmm(-1));
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_set_enable_int8_qmm(-1));
     try expectCleared();
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_get_enable_int8_qmm());
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_get_enable_int8_qmm());
 }
 
 test "ext_cabi: 32 qs_mlx_quantized_matmul_global_scale null and error contract" {
     seedStale();
     try std.testing.expectEqual(
         @as(c_int, -1),
-        c_abi.qs_mlx_quantized_matmul_global_scale(null, null, null, null, null, true, false, 0, false, 0, "nvfp4", null, null),
+        mlx_c_abi.qs_mlx_quantized_matmul_global_scale(null, null, null, null, null, true, false, 0, false, 0, "nvfp4", null, null),
     );
     try expectFreshError();
 
@@ -1260,25 +1317,25 @@ test "ext_cabi: 32 qs_mlx_quantized_matmul_global_scale null and error contract"
     seedStale();
     try std.testing.expectEqual(
         @as(c_int, -1),
-        c_abi.qs_mlx_quantized_matmul_global_scale(&out, null, null, null, null, true, false, 0, false, 0, "nvfp4", null, null),
+        mlx_c_abi.qs_mlx_quantized_matmul_global_scale(&out, null, null, null, null, true, false, 0, false, 0, "nvfp4", null, null),
     );
     try expectFreshError();
 }
 
 test "ext_cabi: 33 qs_mlx_array_writable_data null contract" {
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_array_writable_data(null, null));
+    try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_array_writable_data(null, null));
     try expectFreshError();
     var out: ?*anyopaque = @ptrFromInt(8);
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_array_writable_data(&out, null));
+    try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_array_writable_data(&out, null));
     try expectFreshError();
     try std.testing.expect(out == null);
 }
 
 test "ext_cabi: 34 qs_mlx_fast_metal_kernel_set_math_mode null and invalid contract" {
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_fast_metal_kernel_set_math_mode(null, 0));
+    try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_fast_metal_kernel_set_math_mode(null, 0));
     try expectFreshError();
 }
 
@@ -1286,7 +1343,7 @@ test "ext_cabi: 35 qs_mlx_fast_gated_delta_update_states null and error contract
     seedStale();
     try std.testing.expectEqual(
         @as(c_int, -1),
-        c_abi.qs_mlx_fast_gated_delta_update_states(null, null, null, null, null, null, null, null, false, 0, true, null),
+        mlx_c_abi.qs_mlx_fast_gated_delta_update_states(null, null, null, null, null, null, null, null, false, 0, true, null),
     );
     try expectFreshError();
 
@@ -1294,25 +1351,25 @@ test "ext_cabi: 35 qs_mlx_fast_gated_delta_update_states null and error contract
     seedStale();
     try std.testing.expectEqual(
         @as(c_int, -1),
-        c_abi.qs_mlx_fast_gated_delta_update_states(&out, null, null, null, null, null, null, null, false, 0, true, null),
+        mlx_c_abi.qs_mlx_fast_gated_delta_update_states(&out, null, null, null, null, null, null, null, false, 0, true, null),
     );
     try expectFreshError();
 }
 
 test "ext_cabi: 36 qs_mlx_io_gguf_get_metadata_keys null and happy-path contract" {
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_io_gguf_get_metadata_keys(null, null));
+    try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_io_gguf_get_metadata_keys(null, null));
     try expectFreshError();
 
     var keys_ctx: ?*anyopaque = null;
     seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_io_gguf_get_metadata_keys(&keys_ctx, null));
+    try std.testing.expectEqual(@as(c_int, -1), mlx_c_abi.qs_mlx_io_gguf_get_metadata_keys(&keys_ctx, null));
     try expectFreshError();
 
     const g = qs.mlx.mlx_io_gguf_new();
     defer _ = qs.mlx.mlx_io_gguf_free(g);
     try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_io_gguf_set_metadata_string(g, "arch", "llama"));
-    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_io_gguf_get_metadata_keys(&keys_ctx, g.ctx));
+    try std.testing.expectEqual(@as(c_int, 0), mlx_c_abi.qs_mlx_io_gguf_get_metadata_keys(&keys_ctx, g.ctx));
     const keys: qs.mlx.mlx_vector_string = .{ .ctx = keys_ctx };
     defer _ = qs.mlx.mlx_vector_string_free(keys);
     try std.testing.expectEqual(@as(usize, 1), qs.mlx.mlx_vector_string_size(keys));

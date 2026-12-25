@@ -2010,7 +2010,7 @@ pub fn loadedBackendName(kind: BackendKind) ?[]const u8 {
 /// and failure recording (#943).
 pub const loadBackendPluginRecorded = loadBackendPlugin;
 
-// ── C ABI Helpers (exported via `src/mlx_compat/c_abi.zig` in `libquicksilver`) ──
+// ── C ABI Helpers (exported via `src/c_abi.zig` in `libquicksilver`) ──
 
 pub fn cBackendLoad(path_z: ?[*:0]const u8) c_int {
     const p = path_z orelse return -1;
