@@ -1385,7 +1385,7 @@ const ActiveStream = struct {
     open_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
     next_hold_token: u64 = 0,
     pending_dispatches: u32 = 0,
-    /// Elements of the distinct buffers bound by the open eager CB (`noteBindLocked`).
+    /// Sum of `data_size` over the distinct buffers bound by the open eager CB (`noteBindLocked`).
     pending_elems: u64 = 0,
     cb_has_heavy_op: bool = false,
     cb_has_graph_replay: bool = false,
@@ -2304,12 +2304,12 @@ const ActiveStream = struct {
         );
     }
 
-    /// Counts a box the open eager CB is about to bind, once per root buffer and CB, as stock's
+    /// Counts the `data_size` of a box the open eager CB is about to bind, once per root buffer and CB, as stock's
     /// `CommandEncoder::set_input_array` does. Call it before `markUsed` / `markWritten`.
     inline fn noteBindLocked(self: *ActiveStream, box: *ArrayBox, ep: RuntimeEpoch) void {
         if (!self.flush_policy.usesMlxRule()) return;
         if (box.rootBox().use_epochs[0].load(.monotonic).eql(ep)) return;
-        self.pending_elems += box.layout().elemCount(); // meta() refuses complex64
+        self.pending_elems += box.data_size;
     }
 
     fn noteSynchronized(self: *ActiveStream) void {

@@ -109,7 +109,7 @@ pub const FlushPolicy = struct {
         return self.mlx != null and self.decode_dispatches == defaults.decode_dispatches;
     }
 
-    /// Unified eager-CB flush predicate. `pending_elems` counts the elements of the distinct buffers the
+    /// Unified eager-CB flush predicate. `pending_elems` sums `data_size` over the distinct buffers the
     /// open CB binds; only the MLX rule reads it. A CB with a graph replay keeps the graph threshold.
     pub fn shouldFlush(
         self: FlushPolicy,
