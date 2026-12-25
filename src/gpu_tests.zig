@@ -1,7 +1,7 @@
 //! Live Apple Silicon Metal + Metal 4.0 NAX GPU verification suite for Quicksilver.
 //! Run ONLY on Apple Silicon GPU target hosts (e.g., `qualification-host-1`).
 //!
-//! New tests go in the matching src/gpu_tests/<area>.zig file. Shared helpers live in src/gpu_tests/common.zig.
+//! New tests go in the matching src/gpu_tests/<area>.zig file. Shared helpers live in packages/qs_test_support.
 
 comptime {
     _ = @import("gpu_tests/device_nax.zig");

@@ -595,7 +595,7 @@ fn verifyProvenanceWithLog(blobs: []const RefBlob, provenance_tsv: []const u8, l
     }
 }
 
-// ── Deterministic RNG & operand builders (owned by `qs_test_operands`, PD3) ──
+// ── Deterministic RNG & operand builders (owned by `qs_test_support.test_operands`, PD3) ──
 
 pub const Dist = test_operands.Dist;
 pub const Rng = test_operands.Rng;

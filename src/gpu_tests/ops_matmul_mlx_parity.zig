@@ -1,6 +1,6 @@
 //! #667 quickgroup-ops MLX-order BF16 matmul/GEMV/dot_product tests
 //! covering all 15 uncovered GPU-test kernels in `qs_ops_matmul_mlx.qk.hpp`.
-//! Built directly on `qs_test_operands` with contract-derived layouts, sentinel pads,
+//! Built directly on `qs_test_support.test_operands` with contract-derived layouts, sentinel pads,
 //! deterministic wide-dynamic-range cancellation inputs (+/-2^13 spikes -> +/-2^26
 //! products mixed with non-dyadic ~[-2.65, +2.65] terms so f32 reduction order
 //! directly affects bf16 output), and 0-ULP bit-exact Stock MLX 0.33.0 SHA-256 +
