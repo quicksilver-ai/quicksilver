@@ -979,6 +979,7 @@ pub fn emitDeviceKernelBody(
     const metal_attrs = switch (metal_attr_profile) {
         .full => "QS_METAL_ATTRS",
         .minimal => "QS_METAL_MIN_ATTRS",
+        .minimal_u16 => "QS_METAL_MIN_U16_ATTRS",
         .minimal_tidx => "QS_METAL_MIN_TIDX_ATTRS",
         .grid_1d => "QS_METAL_GRID1_ATTRS",
         .grid_3d => "QS_METAL_GRID3_ATTRS",
@@ -986,6 +987,7 @@ pub fn emitDeviceKernelBody(
     const metal_pass_attrs = switch (metal_attr_profile) {
         .full => "QS_METAL_PASS_ATTRS",
         .minimal => "QS_METAL_MIN_PASS_ATTRS",
+        .minimal_u16 => "QS_METAL_MIN_U16_PASS_ATTRS",
         .minimal_tidx => "QS_METAL_MIN_TIDX_PASS_ATTRS",
         .grid_1d => "QS_METAL_GRID1_PASS_ATTRS",
         .grid_3d => "QS_METAL_GRID3_PASS_ATTRS",

@@ -2,9 +2,6 @@
 # Single-owner inventory of Quicksilver-authored precompiled Metal kernels (MU-2, #667).
 # Format: <kernel_name>	<unit_name>	<gpu-test|qwen4-fus-parity>	<any|nax|m5|unreached:<reason>>
 # Enforced statically by zigcheck (bijection) and dynamically by each GPU test binary.
-qs_attn_dense_nax_bf16_dk192_dv128_wn2	attn_dense_nax_bf16.metal	gpu-test	nax
-qs_attn_dense_nax_bf16_dk256_dv256_wn2	attn_dense_nax_bf16.metal	gpu-test	nax
-qs_attn_lane_partial_d256_bf16	attn_lane_bf16.metal	gpu-test	nax
 qs_bf16_mlx_dot_product_bf16	qs_ops_matmul_mlx.qk.hpp	gpu-test	any
 qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4	qs_ops_matmul_mlx.qk.hpp	gpu-test	any
 qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4	qs_ops_matmul_mlx.qk.hpp	gpu-test	any
@@ -81,6 +78,8 @@ qs_fus__attn_dense_nax_256q8_wm4_bf16	attn_dense_nax_256q8_wm4_bf16_metal.metal	
 qs_fus__attn_dense_nax_bf16_dk128_dv128_wn1	attn_dense_nax_bf16_dk128_dv128_wn1_metal.metal	gpu-test	nax
 qs_fus__attn_dense_nax_bf16_dk128_dv128_wn2	attn_dense_nax_bf16_dk128_dv128_wn2_metal.metal	gpu-test	nax
 qs_fus__attn_dense_nax_bf16_dk192_dv128_wn1	attn_dense_nax_bf16_dk192_dv128_wn1_metal.metal	gpu-test	nax
+qs_fus__attn_dense_nax_bf16_dk192_dv128_wn2	attn_dense_nax_bf16_dk192_dv128_wn2_metal.metal	gpu-test	nax
+qs_fus__attn_dense_nax_bf16_dk256_dv256_wn2	attn_dense_nax_bf16_dk256_dv256_wn2_metal.metal	gpu-test	nax
 qs_fus__attn_flash_int8_d128_bf16	attn_flash_int8_d128_bf16_metal.metal	gpu-test	nax
 qs_fus__attn_flash_int8_d128_f16	attn_flash_int8_d128_f16_metal.metal	gpu-test	nax
 qs_fus__attn_int8_quant_k32_d128_mean	attn_int8_quant_k32_d128_mean_metal.metal	gpu-test	any
@@ -90,6 +89,7 @@ qs_fus__attn_int8_quant_q32_d256	attn_int8_quant_q32_d256_metal.metal	gpu-test	a
 qs_fus__attn_int8_quant_q64_d256	attn_int8_quant_q64_d256_metal.metal	gpu-test	any
 qs_fus__attn_int8_vprep_d128	attn_int8_vprep_d128_metal.metal	gpu-test	any
 qs_fus__attn_lane_merge_d256_bf16	attn_lane_merge_d256_bf16_metal.metal	gpu-test	nax
+qs_fus__attn_lane_partial_d256_bf16	attn_lane_partial_d256_bf16_metal.metal	gpu-test	nax
 qs_fus__attn_lane_tail_d256_bf16	attn_lane_tail_d256_bf16_metal.metal	gpu-test	nax
 qs_fus__attn_pml_split_merge_d256_bf16	attn_pml_split_merge_d256_bf16_metal.metal	gpu-test	any
 qs_fus__attn_qkv_packed_d128_b4_g64_bf16	attn_qkv_packed_d128_b4_g64_bf16_metal.metal	gpu-test	nax

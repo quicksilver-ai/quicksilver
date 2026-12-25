@@ -1,5 +1,0 @@
-id = kg_attn_lane_bf16
-backends = metal
-modes = mlx_safe
-metal_std = metal4_0
-source = kg_attn_msl.LANE_UNIT_MSL
