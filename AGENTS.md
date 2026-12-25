@@ -61,7 +61,7 @@ Minimum rules for every Quicksilver package:
    - Model engines export `symbol: qs_engine_plugin_init_v2` (see `packages/quickengine/include/quickengine.h`).
    - GPU backend plugins export `symbol: qs_backend_plugin_init_v3` (see `include/quicksilver_backend.h`, `QS_BACKEND_ABI_VERSION == 8`).
 3. **Optional model weights** (`weights:` section): mark large packs `optional: true`, include `size:` (bytes or human string) and per-file SHA-256 `files:` pins, and set `endpoints:` if a pack is backend-specific. Users install/uninstall on demand via `qpk install --weight <name>` / `qpk uninstall --weight <name>`, or accept the interactive `qsrv` prompt.
-4. **Commands** (`bin:` map, optional): give each command name a path relative to the package, to an executable regular file. A user install links these commands into `~/.local/bin`. Do not name a command `env` or `env.fish` ([Commands (`bin:`)](docs/QUICKPACK-AUTHORING.md#commands-bin)).
+4. **Commands** (`bin:` map, optional): give each command name a path relative to the package, to an executable regular file. A user install (`qpk install` outside a project, or with `-g`) links these commands into `~/.local/bin` (or `$QPK_INSTALL_DIR`). `qpk add` does not. Do not name a command `env` or `env.fish` ([Commands (`bin:`)](docs/QUICKPACK-AUTHORING.md#commands-bin)).
 5. **Serving recipes** (`recipes/<backend>/<device>.yaml`): use `recipe.schema: 2`, keep device/weight selection in recipes (`serve.weight`, `serve.engine_options`) rather than hard-coding device defaults in the engine. Verify with `qsrv recipe show --json`.
 6. **Pre-release validation**:
    ```sh
