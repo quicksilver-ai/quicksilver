@@ -78,6 +78,7 @@ pub const KernelGroup = enum {
     attn,
     attn_precise,
     native_precise,
+    mlx_abi,
 };
 
 /// Metal language standard declared per compilation unit.
@@ -460,12 +461,12 @@ pub inline fn resolveFromOrder(
 }
 
 /// Single table mapping each `KernelGroup` to its D4 bespoke reference `MathMode` override:
-///   - `.qwen4`, `.nax_int8`, `.attn` -> `.mlx_safe` (matches Stock MLX `MTLMathModeSafe` + FP contraction ON).
-///   - `.attn_precise` -> `.precise` (no FP contraction; preserves exact dense NAX BF16 SDPA bits).
+///   - `.qwen4`, `.nax_int8`, `.attn`, `.mlx_abi` -> `.mlx_safe` (matches Stock MLX `MTLMathModeSafe` + FP contraction ON).
+///   - `.attn_precise`, `.native_precise` -> `.precise` (no FP contraction; preserves exact bits).
 ///   - `.smoke`, `.nax_bf16` -> `null` (follows global `fromOrder(order)` mapping).
 pub fn groupMathMode(group: KernelGroup) ?MathMode {
     return switch (group) {
-        .qwen4, .nax_int8, .attn => .mlx_safe,
+        .qwen4, .nax_int8, .attn, .mlx_abi => .mlx_safe,
         .attn_precise, .native_precise => .precise,
         .smoke, .nax_bf16 => null,
     };
@@ -653,6 +654,8 @@ test "math_mode T1: fromOrder, resolveMode, groupMathMode, and pipelineMathMode"
     try std.testing.expectEqual(@as(?MathMode, .mlx_safe), groupMathMode(.nax_int8));
     try std.testing.expectEqual(@as(?MathMode, .mlx_safe), groupMathMode(.attn));
     try std.testing.expectEqual(@as(?MathMode, .precise), groupMathMode(.attn_precise));
+    try std.testing.expectEqual(@as(?MathMode, .mlx_safe), groupMathMode(.mlx_abi));
+    try std.testing.expectEqual(MathMode.mlx_safe, pipelineMathMode(.mlx, .mlx_abi));
     try std.testing.expectEqual(@as(?MathMode, null), groupMathMode(.smoke));
     try std.testing.expectEqual(@as(?MathMode, null), groupMathMode(.nax_bf16));
 

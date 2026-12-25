@@ -92,7 +92,7 @@ fn emitByIdAndBackend(
     graph_id: []const u8,
     backend: c.BackendKind,
 ) ![]u8 {
-    @setEvalBranchQuota(3_000_000);
+    @setEvalBranchQuota(10_000_000);
     inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
         if (entry.backend == backend) {
             switch (entry.graph) {
@@ -135,7 +135,7 @@ fn emitAllMatrixHeaders(
     io: std.Io,
     out_dir_path: []const u8,
 ) !void {
-    @setEvalBranchQuota(6_000_000);
+    @setEvalBranchQuota(20_000_000);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, out_dir_path);
 
@@ -718,6 +718,9 @@ fn emitDeviceRootMsl(
 
     var units: std.ArrayList(kg_common.PortableUnit) = .empty;
     defer units.deinit(allocator);
+    if (fusion.mlx_references.find(rid)) |ref| {
+        try units.append(allocator, lookupDiskUnit(disk_units, ref.prelude.unitName()) orelse return error.MissingMlxPrelude);
+    }
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
     if (needs_rope_math) {
         try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
@@ -914,7 +917,7 @@ fn emitDeviceMslBundle(
     out_dir_path: []const u8,
     kernel_paths: []const []const u8,
 ) !void {
-    @setEvalBranchQuota(6_000_000);
+    @setEvalBranchQuota(20_000_000);
     const cwd = std.Io.Dir.cwd();
 
     // Load and validate all inputs and assemble all device units in memory BEFORE creating
@@ -1326,6 +1329,7 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
                 const hdrs = try codegen.collectUniqueHeaders(a, root);
                 defer a.free(hdrs);
                 for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+                if (fusion.mlx_references.find(root.id())) |ref| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ref.prelude.unitName());
             },
             .two_stage => |ts| {
                 const h1 = try codegen.collectUniqueHeaders(a, ts.stage1);
@@ -1383,7 +1387,8 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     var dev_attn: usize = 0;
     var dev_attn_precise: usize = 0;
     var dev_native_precise: usize = 0;
-    inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
+    var dev_mlx_abi: usize = 0;
+    for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
         switch (entry.group) {
             .qwen4 => dev_qwen4 += 1,
             .smoke => dev_smoke += 1,
@@ -1392,6 +1397,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .attn => dev_attn += 1,
             .attn_precise => dev_attn_precise += 1,
             .native_precise => dev_native_precise += 1,
+            .mlx_abi => dev_mlx_abi += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
@@ -1401,9 +1407,10 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 21), dev_attn);
     try std.testing.expectEqual(@as(usize, 3), dev_attn_precise);
     try std.testing.expectEqual(@as(usize, 0), dev_native_precise);
+    try std.testing.expectEqual(fusion.mlx_references.TABLE.len, dev_mlx_abi);
     try std.testing.expectEqual(
         ALL_DEVICE_SMOKE_GRAPHS.len,
-        dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_attn + dev_attn_precise + dev_native_precise,
+        dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8 + dev_attn + dev_attn_precise + dev_native_precise + dev_mlx_abi,
     );
 
     var aot_qwen4: usize = 0;
@@ -1413,7 +1420,8 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     var aot_attn: usize = 0;
     var aot_attn_precise: usize = 0;
     var aot_native_precise: usize = 0;
-    inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
+    var aot_mlx_abi: usize = 0;
+    for (ALL_PHASE1_AOT_MATRIX) |entry| {
         switch (entry.group) {
             .qwen4 => aot_qwen4 += 1,
             .smoke => aot_smoke += 1,
@@ -1422,6 +1430,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .attn => aot_attn += 1,
             .attn_precise => aot_attn_precise += 1,
             .native_precise => aot_native_precise += 1,
+            .mlx_abi => aot_mlx_abi += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
@@ -1431,9 +1440,10 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 21), aot_attn);
     try std.testing.expectEqual(@as(usize, 3), aot_attn_precise);
     try std.testing.expectEqual(@as(usize, 0), aot_native_precise);
+    try std.testing.expectEqual(fusion.mlx_references.TABLE.len, aot_mlx_abi);
     try std.testing.expectEqual(
         ALL_PHASE1_AOT_MATRIX.len,
-        aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_attn + aot_attn_precise + aot_native_precise,
+        aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8 + aot_attn + aot_attn_precise + aot_native_precise + aot_mlx_abi,
     );
 }
 
@@ -1612,6 +1622,7 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
                 const hdrs = try codegen.collectUniqueHeaders(a, root);
                 defer a.free(hdrs);
                 for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+                if (fusion.mlx_references.find(root.id())) |ref| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, ref.prelude.unitName());
             },
             .two_stage => |ts| {
                 const h1 = try codegen.collectUniqueHeaders(a, ts.stage1);

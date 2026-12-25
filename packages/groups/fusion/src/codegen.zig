@@ -304,7 +304,8 @@ const BindingExprVisitor = struct {
         try self.w.writeAll("::QsIdentityHook");
     }
 
-    pub fn onChainOpen(self: *BindingExprVisitor, _: tree.WalkNodeInfo) anyerror!void {
+    pub fn onChainOpen(self: *BindingExprVisitor, info: tree.WalkNodeInfo) anyerror!void {
+        if (info.slot_kind == .epilogue_chain) try self.w.writeAll(", ");
         try self.w.writeAll("::QsChain<");
     }
 
@@ -318,7 +319,8 @@ const BindingExprVisitor = struct {
     }
 
     pub fn onNodeInOrder(self: *BindingExprVisitor, info: tree.WalkNodeInfo) anyerror!void {
-        if (info.slot_kind == .epilogue_chain) try self.w.writeAll(", ");
+        const is_chain = info.has_prologue or info.has_epilogue;
+        if (!is_chain and info.slot_kind == .epilogue_chain) try self.w.writeAll(", ");
         try self.w.print("::qs_hooks::{s}", .{info.node.contract.cpp_symbol});
     }
 

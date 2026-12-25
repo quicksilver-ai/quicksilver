@@ -12,6 +12,7 @@ const tree = @import("tree.zig");
 const params = @import("params.zig");
 const wave2_graphs_mod = @import("wave2_graphs.zig");
 const wave2b_graphs_mod = @import("wave2b_graphs.zig");
+pub const mlx_compiled = @import("mlx_compiled_graphs.zig");
 
 pub const wave2 = wave2_graphs_mod.build(
     graph_smoke_map_identity.single.map.contract,
@@ -2806,7 +2807,7 @@ pub const DEVICE_SMOKE_GRAPHS_TAIL = [_]AotMatrixEntry{
     .{ .graph = wave2b.graph_wave2_q4_masked_sdpa_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_chunked_mla_attn, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_engram_hint4xl_lookup_gate, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-};
+} ++ mlx_compiled.MATRIX;
 
 pub const DEVICE_SMOKE_GRAPHS = DEVICE_SMOKE_GRAPHS_HEAD ++ DEVICE_SMOKE_GRAPHS_TAIL;
 
@@ -2961,7 +2962,7 @@ pub const PHASE1_AOT_MATRIX_TAIL = [_]AotMatrixEntry{
     .{ .graph = wave2b.graph_wave2_q4_masked_sdpa_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_chunked_mla_attn, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_engram_hint4xl_lookup_gate, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-};
+} ++ mlx_compiled.MATRIX;
 
 pub const PHASE1_AOT_MATRIX = PHASE1_AOT_MATRIX_HEAD ++ PHASE1_AOT_MATRIX_TAIL;
 
@@ -2995,7 +2996,7 @@ pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
 /// Comptime proof that every AOT matrix entry satisfies all Phase 1 rules & backend
 /// availability, and that every device-matrix entry agrees on `.group` with the AOT matrix.
 pub fn validateMatrices(comptime aot_matrix: []const AotMatrixEntry, comptime dev_matrix: []const AotMatrixEntry) void {
-    @setEvalBranchQuota(12_000_000);
+    @setEvalBranchQuota(30_000_000);
     for (aot_matrix) |entry| {
         _ = tree.assertValidGraph(entry.graph, entry.math_order, entry.backend);
     }

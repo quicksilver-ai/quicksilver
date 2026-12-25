@@ -1987,6 +1987,7 @@ pub fn build(b: *std.Build) void {
             run_gen_dev.addFileArg(b.path("packages/groups/" ++ kg.name ++ "/kernels/" ++ unit));
         }
     }
+    run_gen_dev.addFileArg(kernel_units_gen.out_dir.path(b, "compiled_jit_preamble.metal"));
     const fusion_metal_units_lp = gen_dev_dir.path(b, "fusion_metal_units.zig");
 
     // Single owner for R0 (`quicksilver` and all its shared leaves):

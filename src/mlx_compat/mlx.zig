@@ -117,6 +117,7 @@ pub const stock_sdpa_blocked = @import("stock_sdpa_blocked.zig");
 pub const stock_qqmm = @import("stock_qqmm.zig");
 pub const prewarm = @import("prewarm.zig");
 pub const compile_fuse = @import("compile_fuse.zig");
+pub const kgdag_compiled = @import("kgdag_compiled.zig");
 pub const compile_groups = @import("compile_groups.zig");
 pub const compile_trace = @import("compile_trace.zig");
 pub const compile_kernel = @import("compile_kernel.zig");
@@ -9872,24 +9873,6 @@ fn tryReadConstScalarBits(box: *const ArrayBox, target_dt: ext.DType) ?u32 {
     return compile_fuse.f32ToDTypeBits(target_dt, val_f32);
 }
 
-fn gdnKernelName(comptime with_beta: bool, a_dt: ext.DType, a_log_dt: ext.DType) ?[:0]const u8 {
-    const pfx = if (with_beta) "compiled_gdn_g_beta_" else "compiled_gdn_g_";
-    return switch (a_dt) {
-        .bfloat16 => switch (a_log_dt) {
-            .bfloat16 => pfx ++ "bfloat16_bfloat16",
-            .float32 => pfx ++ "bfloat16_float32",
-            else => null,
-        },
-        .float16 => switch (a_log_dt) {
-            .float16 => pfx ++ "float16_float16",
-            .float32 => pfx ++ "float16_float32",
-            else => null,
-        },
-        .float32 => if (a_log_dt == .float32) pfx ++ "float32_float32" else null,
-        else => null,
-    };
-}
-
 fn isHeadVector(box: *const ArrayBox, heads_i: i32) bool {
     const m = box.meta();
     if (m.ndim < 1 or !m.isRowContiguous()) return false;
@@ -9930,34 +9913,18 @@ fn dispatchFusedGdnGInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchR
     const c0 = ext_inputs[m.in1.?];
     const c1 = ext_inputs[m.in2.?];
     const lay = resolveGdnLayout(a_log, c0, c1) orelse return ext.Error.InvalidShape;
-    const fn_name = gdnKernelName(false, m.dtype, m.aux_dtype.?) orelse return ext.Error.UnsupportedDType;
+    const a_log_dt = m.aux_dtype orelse return ext.Error.UnsupportedDType;
 
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, al_t: ext.Tensor, a_t: ext.Tensor, db_t: ext.Tensor, total: u32, heads: u32, nm: [:0]const u8) ext.Error!void {
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
-                ctx.dev,
-                .msl,
-                root.metal_units.get(.kg_ops_mlx_compiled_extra).source,
-                nm,
-                .mlx_safe,
-                &.none,
-            );
-            const ticket = root.op_contract.mintMlxCompatTicket();
-            try enc.bindPipeline(ticket, pso);
-            try enc.setTensorReadOnly(al_t, 0);
-            try enc.setTensorReadOnly(a_t, 1);
-            try enc.setTensorReadOnly(db_t, 2);
-            try enc.setTensor(outs[0].outputTensor(), 3);
-            try enc.setValue(u32, &total, 4);
-            try enc.setValue(u32, &heads, 5);
-            try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, a_dt: ext.DType, al_dt: ext.DType, al_t: ext.Tensor, a_t: ext.Tensor, db_t: ext.Tensor, total: u32, heads: u32) ext.Error!void {
+            try kgdag_compiled.encodeGdnG(ctx, enc, a_dt, al_dt, al_t, a_t, db_t, outs[0].outputTensor(), total, heads);
         }
     };
     return encodeOpAlloc1(
         &.{ a_log, lay.a, lay.dt_bias },
         .{ .dims = lay.a.meta().shapeSlice(), .dt = .float32 },
         Runner.run,
-        .{ try a_log.gpuTensor(), try lay.a.gpuTensor(), try lay.dt_bias.gpuTensor(), lay.total, lay.heads, fn_name },
+        .{ m.dtype, a_log_dt, try a_log.gpuTensor(), try lay.a.gpuTensor(), try lay.dt_bias.gpuTensor(), lay.total, lay.heads },
     );
 }
 
@@ -9970,29 +9937,10 @@ fn dispatchFusedGdnGBeta(ext_inputs: []const *ArrayBox, m: compile_fuse.TwoOutpu
     if (!b.meta().isRowContiguous() or b.meta().ndim != lay.a.meta().ndim or !std.mem.eql(i32, b.meta().shapeSlice(), lay.a.meta().shapeSlice())) {
         return ext.Error.InvalidShape;
     }
-    const fn_name = gdnKernelName(true, m.dtype, m.a_log_dtype) orelse return ext.Error.UnsupportedDType;
 
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, al_t: ext.Tensor, a_t: ext.Tensor, b_t: ext.Tensor, db_t: ext.Tensor, total: u32, heads: u32, nm: [:0]const u8) ext.Error!void {
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
-                ctx.dev,
-                .msl,
-                root.metal_units.get(.kg_ops_mlx_compiled_extra).source,
-                nm,
-                .mlx_safe,
-                &.none,
-            );
-            const ticket = root.op_contract.mintMlxCompatTicket();
-            try enc.bindPipeline(ticket, pso);
-            try enc.setTensorReadOnly(al_t, 0);
-            try enc.setTensorReadOnly(a_t, 1);
-            try enc.setTensorReadOnly(b_t, 2);
-            try enc.setTensorReadOnly(db_t, 3);
-            try enc.setTensor(outs[0].outputTensor(), 4);
-            try enc.setTensor(outs[1].outputTensor(), 5);
-            try enc.setValue(u32, &total, 6);
-            try enc.setValue(u32, &heads, 7);
-            try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, a_dt: ext.DType, al_dt: ext.DType, al_t: ext.Tensor, a_t: ext.Tensor, b_t: ext.Tensor, db_t: ext.Tensor, total: u32, heads: u32) ext.Error!void {
+            try kgdag_compiled.encodeGdnGBeta(ctx, enc, a_dt, al_dt, al_t, a_t, b_t, db_t, outs[0].outputTensor(), outs[1].outputTensor(), total, heads);
         }
     };
     return encodeOpAllocN(
@@ -10003,27 +9951,97 @@ fn dispatchFusedGdnGBeta(ext_inputs: []const *ArrayBox, m: compile_fuse.TwoOutpu
             .{ .dims = lay.a.meta().shapeSlice(), .dt = m.dtype },
         },
         Runner.run,
-        .{ try a_log.gpuTensor(), try lay.a.gpuTensor(), try b.gpuTensor(), try lay.dt_bias.gpuTensor(), lay.total, lay.heads, fn_name },
+        .{ m.dtype, m.a_log_dtype, try a_log.gpuTensor(), try lay.a.gpuTensor(), try b.gpuTensor(), try lay.dt_bias.gpuTensor(), lay.total, lay.heads },
+    );
+}
+
+fn runKgdagUnaryContig(kind: kgdag_compiled.UnaryKind, in0: *ArrayBox, target_dt: ext.DType) ext.Error!?*ArrayBox {
+    const ab = try castBox(in0, target_dt);
+    defer ab.release();
+    const m = ab.meta();
+    if (m.elemCount() == 0) {
+        return try allocOutputBox(m.shapeSlice(), target_dt);
+    }
+    const in_layout = ab.layout();
+    if (!in_layout.flags.contiguous) return null;
+    const total = std.math.cast(u32, in_layout.data_size) orelse return ext.Error.InvalidShape;
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.UnaryKind, dt: ext.DType, st: ext.Tensor, tot: u32) ext.Error!void {
+            try kgdag_compiled.encodeUnaryContig(ctx, enc, k, dt, st, outs[0].outputTensor(), tot);
+            if (k != .gelu_approx) return;
+            const id = fusion_match.noteGeluContig(enc, dt, tot, st, outs[0].outputTensor());
+            if (id != 0) outs[0].value_id.store(id, .monotonic);
+        }
+    };
+    return try encodeOpAlloc1(
+        &.{ab},
+        .{ .dims = m.shapeSlice(), .dt = target_dt, .layout = in_layout },
+        Runner.run,
+        .{ kind, target_dt, try ab.gpuTensor(), total },
+    );
+}
+
+fn runKgdagBinaryContig(
+    kind: kgdag_compiled.BinaryKind,
+    ab: *ArrayBox,
+    bb: *ArrayBox,
+    dt: ext.DType,
+    extra: stock_binary.BinaryExtraParams,
+) ext.Error!?*ArrayBox {
+    const bc = try computeBroadcast2(ab.layout(), bb.layout());
+    const out_tmp = try ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt);
+    const out_elems: u64 = out_tmp.elemCount();
+    if (out_elems == 0) {
+        return try allocOutputBox(bc.shape[0..bc.ndim], dt);
+    }
+    const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
+    const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
+    const bopt = stock_binary.get_binary_op_type(binaryLayout(la), binaryLayout(lb));
+    if (bopt != .VectorVector) return null;
+    const total = std.math.cast(u32, la.data_size) orelse return ext.Error.InvalidShape;
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.BinaryKind, d: ext.DType, at: ext.Tensor, bt: ext.Tensor, tot: u32, ex: stock_binary.BinaryExtraParams) ext.Error!void {
+            try kgdag_compiled.encodeBinaryContig(ctx, enc, k, d, at, bt, outs[0].outputTensor(), tot, ex);
+        }
+    };
+    return try encodeOpAlloc1(
+        &.{ ab, bb },
+        .{ .dims = bc.shape[0..bc.ndim], .dt = dt, .layout = binaryOutputLayout(bopt, la, lb) },
+        Runner.run,
+        .{ kind, dt, try ab.gpuTensor(), try bb.gpuTensor(), total, extra },
     );
 }
 
 fn dispatchFusedChain(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchResult) ext.Error!*ArrayBox {
     if (m.kind == .gdn_g) return dispatchFusedGdnGInputs(ext_inputs, m);
+    const in0 = ext_inputs[m.in0];
+    // Stock MLX fuses `maximum(x, 0)` and `logaddexp(x, 0)` only when scalar `0` requires a
+    // `Broadcast` primitive (`x.ndim >= 1`); 0-D scalars have no broadcast and stay unfused.
+    if ((m.kind == .relu or m.kind == .softplus) and in0.meta().ndim == 0) return ext.Error.InvalidShape;
+    if (kgdag_compiled.UnaryKind.fromChainKind(m.kind)) |uk| {
+        const target_dt: ext.DType = if (!isFloatDType(in0.meta().dtype)) .float32 else in0.meta().dtype;
+        if (try runKgdagUnaryContig(uk, in0, target_dt)) |box| return box;
+    } else if (kgdag_compiled.BinaryKind.fromChainKind(m.kind)) |bk| {
+        const in1 = ext_inputs[m.in1.?];
+        const extra: stock_binary.BinaryExtraParams = if (bk == .swiglu_oai) .{
+            .p0 = m.scalar0_bits,
+            .p1 = m.scalar1_bits,
+            .p2 = m.scalar2_bits,
+        } else .{};
+        if (try runKgdagBinaryContig(bk, in0, in1, m.dtype, extra)) |box| return box;
+    }
     var out_arr = mlx_array_new();
     errdefer _ = mlx_array_free(out_arr);
-    const in0 = ext_inputs[m.in0];
     const rc: c_int = switch (m.kind) {
         .silu => runStockUnary("compiled_silu", .FusedSilu, &out_arr, arrFromBox(in0), true),
         .gelu => runStockUnary("compiled_gelu", .FusedGelu, &out_arr, arrFromBox(in0), true),
         .gelu_approx => runStockUnary("compiled_gelu_approx", .FusedGeluApprox, &out_arr, arrFromBox(in0), true),
         .gelu_approx_plain => runStockUnary("compiled_gelu_approx_plain", .FusedGeluApproxPlain, &out_arr, arrFromBox(in0), true),
         .gelu_fast_approx => runStockUnary("compiled_gelu_fast_approx", .FusedGeluFastApprox, &out_arr, arrFromBox(in0), true),
-        // Stock MLX fuses `maximum(x, 0)` and `logaddexp(x, 0)` only when scalar `0` requires a
-        // `Broadcast` primitive (`x.ndim >= 1`); 0-D scalars have no broadcast and stay unfused.
-        .relu => if (in0.meta().ndim == 0) return ext.Error.InvalidShape else runStockUnary("compiled_relu", .FusedRelu, &out_arr, arrFromBox(in0), true),
+        .relu => runStockUnary("compiled_relu", .FusedRelu, &out_arr, arrFromBox(in0), true),
         .relu2 => runStockUnary("compiled_relu2", .FusedRelu2, &out_arr, arrFromBox(in0), true),
         .relu6 => runStockUnary("compiled_relu6", .FusedRelu6, &out_arr, arrFromBox(in0), true),
-        .softplus => if (in0.meta().ndim == 0) return ext.Error.InvalidShape else runStockUnary("compiled_softplus", .FusedSoftplus, &out_arr, arrFromBox(in0), true),
+        .softplus => runStockUnary("compiled_softplus", .FusedSoftplus, &out_arr, arrFromBox(in0), true),
         .log_sigmoid => runStockUnary("compiled_log_sigmoid", .FusedLogSigmoid, &out_arr, arrFromBox(in0), true),
         .softsign => runStockUnary("compiled_softsign", .FusedSoftsign, &out_arr, arrFromBox(in0), true),
         .mish => runStockUnary("compiled_mish", .FusedMish, &out_arr, arrFromBox(in0), true),

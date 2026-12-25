@@ -13,7 +13,7 @@ const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const mlx = @import("api.zig");
 const order_window = @import("order_window.zig");
-const stock_binary = @import("stock_binary.zig");
+const kgdag_compiled = @import("kgdag_compiled.zig");
 const stock_unary = @import("stock_unary.zig");
 
 /// Rows at which the fused kernel was measured faster than the two. MLP: 2560 -> 10240. Other sizes were not measured.
@@ -46,8 +46,12 @@ var g_gelus: [4]Gelu = @splat(.{});
 /// After `out = gelu_approx(x)` was encoded with `plan`: the id of its result, which the caller
 /// puts on the result's array. 0 if it is not followed.
 pub fn noteGelu(enc: *const ext.Encoder, plan: *const stock_unary.UnaryPlan, x: ext.Tensor, out: ext.Tensor) u32 {
-    if (plan.dt != .bfloat16 and plan.dt != .float16) return 0;
-    if (!x.isRowContiguous() or plan.total != out.elemCount() or !measured(out)) return 0;
+    return noteGeluContig(enc, plan.dt, plan.total, x, out);
+}
+
+pub fn noteGeluContig(enc: *const ext.Encoder, dt: ext.DType, total: u64, x: ext.Tensor, out: ext.Tensor) u32 {
+    if (dt != .bfloat16 and dt != .float16) return 0;
+    if (!x.isRowContiguous() or total != out.elemCount() or !measured(out)) return 0;
     g_gelu_misses +%= 1;
     if (!worthwhile(g_gelu_misses)) return 0;
     const window = order_window.forEncoder(enc) orelse return 0;
@@ -63,14 +67,13 @@ pub fn noteMultiply(ctx: *root.Context, enc: *ext.Encoder, gelu: u32, b: ext.Ten
     const g = &g_gelus[gelu % g_gelus.len];
     const n = out.elemCount();
     if (g.id != gelu or g.x.dtype != out.dtype or g.x.elemCount() != n or !b.isRowContiguous() or b.elemCount() != n) return;
-    const size = std.math.cast(i32, n) orelse return;
-    const flat: stock_binary.ArrayLayout = .{ .data_size = @intCast(n), .contiguous = true, .row_contiguous = true, .col_contiguous = false };
-    const plan = stock_binary.planBinary(.fused_geglu, out.dtype, 1, &.{size}, &.{1}, &.{1}, flat, flat, @intCast(n)) orelse return;
+    const total = std.math.cast(u32, n) orelse return;
+    const key = kgdag_compiled.pipelineKeyGeglu(out.dtype, total) orelse return;
     g_gelu_misses = 0;
-    if (!pipelineReady(ctx, stock_binary.pipelineKey(.fused_geglu, &plan))) return;
+    if (!pipelineReady(ctx, key)) return;
     if (!window.beginAlt(enc, &.{gelu})) return;
     const count = enc.dispatch_count;
-    const ok = if (stock_binary.encodeBinary(ctx, enc, g.x, b, out, plan)) true else |_| false;
+    const ok = if (kgdag_compiled.encodeBinaryContig(ctx, enc, .geglu, out.dtype, g.x, b, out, total, .{})) true else |_| false;
     endAlt(window, enc, count, ok);
 }
 

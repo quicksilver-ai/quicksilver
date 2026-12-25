@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const c = @import("contract.zig");
+const mlx_references = @import("mlx_references.zig");
 
 /// Runtime execution context passed through composed `cpu_ref` composition-order runners.
 pub const CpuRefContext = struct {
@@ -1367,21 +1368,23 @@ fn checkOperandConstraints(
 }
 
 fn checkNodeSelf(
+    root_id: []const u8,
     parent_id: []const u8,
     node_id: []const u8,
     slot_kind: c.SlotKind,
     nc: c.NodeContract,
     order: c.MathOrder,
 ) ?ValidationFailure {
-    // Single structural .mlx refusal: reads no node flags. Until OpContract unfused output
-    // dtypes and ledger-recorded parity evidence exist, every .mlx request fails closed.
-    if (order == .mlx) {
+    // Single structural .mlx refusal: reads no node flags. Only a graph whose root is listed
+    // in `mlx_references.TABLE` (with a flattened MLX prelude and bit-exact GPU test) may
+    // request `MathOrder.mlx`.
+    if (order == .mlx and mlx_references.find(root_id) == null) {
         return .{
             .parent = parent_id,
             .child = node_id,
             .slot = slot_kind,
             .rule = .rule6_schedule_and_math_order,
-            .reason = "mlx math order refused until OpContract unfused output dtypes and ledger evidence exist",
+            .reason = "mlx math order refused: graph names no MLX reference in mlx_references.zig",
         };
     }
     if (!c.isValidCppIdent(node_id)) {
@@ -1631,6 +1634,17 @@ pub fn validateEdge(
     child: *const KernelNode,
     order: c.MathOrder,
 ) ?ValidationFailure {
+    return validateEdgeWithRoot(parent_id, parent_id, slot_kind, slot, child, order);
+}
+
+fn validateEdgeWithRoot(
+    root_id: []const u8,
+    parent_id: []const u8,
+    slot_kind: c.SlotKind,
+    slot: c.SlotContract,
+    child: *const KernelNode,
+    order: c.MathOrder,
+) ?ValidationFailure {
     const nc = child.contract;
 
     // Rule 1: slot role & arity.
@@ -1645,7 +1659,7 @@ pub fn validateEdge(
     }
 
     // Single .mlx gate + identifier, arity, tile, type_pairs, and operand-safety checks.
-    if (checkNodeSelf(parent_id, child.id, slot_kind, nc, order)) |fail| return fail;
+    if (checkNodeSelf(root_id, parent_id, child.id, slot_kind, nc, order)) |fail| return fail;
 
     // Rule 2: strict granularity equality + non-empty tile intersection + loader block divisibility.
     if (nc.granularity != slot.accepted_granularity) {
@@ -1893,7 +1907,7 @@ const ValidateVisitor = struct {
             };
             return;
         }
-        if (checkNodeSelf(root.id(), root.id(), .root_core, core_contract, self.order)) |fail| {
+        if (checkNodeSelf(root.id(), root.id(), root.id(), .root_core, core_contract, self.order)) |fail| {
             self.failure = fail;
             return;
         }
@@ -1959,7 +1973,7 @@ const ValidateVisitor = struct {
     pub fn onNodeEnter(self: *ValidateVisitor, info: WalkNodeInfo) bool {
         if (self.failure != null) return false;
 
-        if (validateEdge(info.parent_id, info.slot_kind, info.slot_contract, info.node, self.order)) |fail| {
+        if (validateEdgeWithRoot(self.root_id, info.parent_id, info.slot_kind, info.slot_contract, info.node, self.order)) |fail| {
             self.failure = fail;
             return false;
         }

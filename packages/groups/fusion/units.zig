@@ -26,4 +26,6 @@ pub const KERNEL_UNITS = [_][]const u8{
     "wave2_moe_router_scatter_core.qkh.hpp",
     "wave2_seq_pool_conv_attn_core.qkh.hpp",
     "wave2_table_lookup_gate_core.qkh.hpp",
+    "mlx_compiled_cores.qkh.hpp",
+    "mlx_compiled_hooks.qkh.hpp",
 };
