@@ -120,7 +120,7 @@ Only the Metal kernels run through Quicksilver today. Sources for CUDA and AMD c
 ## How a group is organized
 
 - `kernels/` holds the kernels. Files that end in `.metal` are for Apple GPUs, and `.s` for AMD. Files that end in `.qk.hpp` use the shared header of [common](common/README.md). Some compile for several GPU types, others only for Apple GPUs. Files that end in `.qkh.hpp` are parts for [fusion](fusion/README.md).
-- A `.md` file next to a kernel is its page: inputs and outputs, how it is started, and its limits. The AMD groups have no such pages; their README describes the kernels.
+- A `.md` file next to a kernel is its page: inputs and outputs, how it is started, and its limits. Some groups do not have these pages yet. The AMD groups have none; their README describes the kernels.
 - A `.unit` file next to a kernel names its GPU types and its math modes. A math mode tells the compiler how freely it may reorder and round calculations. The build fails if it is missing. Parts for fusion have none.
 - A file named `qs_<name>_abi.zig` declares the parameters of the kernels, and the text for the kernels is generated from it. Some groups also keep this text as a `.h` file with the same name in `kernels/`. Do not change the `.h` file alone: a test compares it with the Zig file.
 - `quickpack.yaml` describes the package.
