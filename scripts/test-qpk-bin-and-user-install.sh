@@ -458,6 +458,8 @@ fi
 # 16. Automatic PATH setup when qpk links commands into ~/.local/bin not on PATH:
 #     writes env/env.fish, updates ~/.zshenv & ~/.profile idempotently, preserves pre-existing env,
 #     and honors --no-modify-path and QPK_NO_MODIFY_PATH=1.
+# shellcheck disable=SC2016  # qpk writes $HOME itself into the profile
+env_line='. "$HOME/.local/bin/env"'
 path_home="$work/path-zsh-home"
 path_qpk_home="$work/path-zsh-qpk-home"
 mkdir -p "$path_home" "$path_qpk_home"
@@ -466,15 +468,15 @@ if (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u ZDOTDIR -
     "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1); then
     if [ -f "$path_home/.local/bin/env" ] \
         && [ -f "$path_home/.local/bin/env.fish" ] \
-        && [ "$(grep -Fxc '. "$HOME/.local/bin/env"' "$path_home/.zshenv")" = "1" ] \
+        && [ "$(grep -Fxc "$env_line" "$path_home/.zshenv")" = "1" ] \
         && assert_contains "path-setup-zsh" "updated shell profile: $path_home/.zshenv" \
-        && assert_contains "path-setup-zsh" '. "$HOME/.local/bin/env"'; then
+        && assert_contains "path-setup-zsh" "$env_line"; then
         # Second run is idempotent (still 1 line, no duplicate) and preserves existing env file
         printf '# custom uv env\n' >"$path_home/.local/bin/env"
         if (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
             HOME="$path_home" QUICKPACK_HOME="$path_qpk_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
             "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1); then
-            if [ "$(grep -Fxc '. "$HOME/.local/bin/env"' "$path_home/.zshenv")" = "1" ] \
+            if [ "$(grep -Fxc "$env_line" "$path_home/.zshenv")" = "1" ] \
                 && [ "$(cat "$path_home/.local/bin/env")" = "# custom uv env" ]; then
                 note_pass
             else
