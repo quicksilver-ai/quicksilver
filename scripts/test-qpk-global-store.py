@@ -707,13 +707,20 @@ def main() -> int:
         run_qpk(qpk, ["install", "--endpoint", "cpu"], p_n1, env)
         assert (p_n1 / ".quickpack/.qpk-receipt").exists()
         run_qpk(qpk, ["install", "--no-build", "pa", "--endpoint", "cpu"], p_n1, env)
-        run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
         assert not (p_n1 / ".quickpack/.qpk-receipt").exists()
-        run_qpk(qpk, ["install", "--endpoint", "cpu"], p_n1, env)
+        # Lock keeps `built: true`; verify fails closed on the unbuilt tree, and warm `--frozen` rebuilds it.
+        v1 = run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env, check=False)
+        assert v1.returncode != 0, f"expected verify to fail on unbuilt tree:\n{v1.stdout}\n{v1.stderr}"
+        run_qpk(qpk, ["install", "--frozen", "--endpoint", "cpu"], p_n1, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
         assert (p_n1 / ".quickpack/.qpk-receipt").exists()
         run_qpk(qpk, ["update", "pa", "--endpoint", "cpu"], p_n1, env)
-        run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
         assert not (p_n1 / ".quickpack/.qpk-receipt").exists()
+        v2 = run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env, check=False)
+        assert v2.returncode != 0, f"expected verify to fail after --no-build update:\n{v2.stdout}\n{v2.stderr}"
+        run_qpk(qpk, ["install", "--frozen", "--endpoint", "cpu"], p_n1, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
+        assert (p_n1 / ".quickpack/.qpk-receipt").exists()
         print("PASS 14: N1 partial install/no-build/update prunes stale .qpk-receipt cleanly")
 
         # ── 15. Marker key == dir name check (global_store.zig:330) ──
