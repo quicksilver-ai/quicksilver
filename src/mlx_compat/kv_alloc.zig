@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Finds the arrays of the `mlx_*` layer that hold a KV cache, so that they get page-exact buffers (`SlabPool.acquireExact`)
+//! Finds the arrays of the `mlx_*` layer that hold a KV cache, so that they get page-exact buffers (`MemPool.acquireExact`)
 //! instead of a pool class up to 50% larger (#1514).
 //!
 //! The MLX API does not say what an array is for. These rules read it from what KV caches do (mlx-lm, mlx-vlm, oMLX):

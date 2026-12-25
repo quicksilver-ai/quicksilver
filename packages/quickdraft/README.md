@@ -112,6 +112,8 @@ $ zig cc main.c -I ~/quickdraft/include ~/quickdraft/lib/libquickdraft.a -o demo
 | [`verifyGreedy`](src/verify.zig) | Keeps the guesses that equal the model's choice. |
 | [`verifyGreedyWithOptions`](src/verify.zig) | The same, but it also stops at the end of the text and at a token limit. |
 | [`verifyStochasticFullVocab`](src/verify.zig) | Checks guesses for random sampling. |
+| [`verifyTreeStochasticLazy`](src/verify.zig) | The same, but it asks for the probabilities of a node only when it needs them. Its modes `.typical` and `.tokenv3` can accept other guesses, and then the tokens do not keep the probabilities of the model. |
+| [`RoundSession`](src/session.zig) | Runs the bookkeeping of one request. It plans each step, counts the tokens, and stops at the end of the text or at a limit. |
 | [`SpecPlanner`](src/planner.zig) | Decides how many tokens to guess, from past hits and step times. |
 | [`RoundController`](src/rounds.zig) | Picks a normal step, a copy of earlier text or a draft from the model, whichever gives the most tokens per millisecond. |
 | [`BatchDraftPool`](src/drafters.zig) | Keeps the state of up to 64 requests that share one model step. |

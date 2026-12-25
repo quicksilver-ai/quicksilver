@@ -75,7 +75,12 @@ pub const WalkedFile = struct {
 
 pub const WalkResult = struct {
     files: std.ArrayListUnmanaged(WalkedFile) = .empty,
-    root_zon_bytes: ?[]u8 = null,
+    /// All regular `build.zig.zon` files at any depth, sorted by `rel_path`.
+    zon_files: std.ArrayListUnmanaged(WalkedFile) = .empty,
+    /// All regular files walked (repo-relative paths, sorted).
+    all_files: std.ArrayListUnmanaged([]u8) = .empty,
+    /// All directories walked (repo-relative paths, sorted).
+    all_dirs: std.ArrayListUnmanaged([]u8) = .empty,
     root_zon_read_failed: bool = false,
     has_packages_dir: bool = false,
     package_dirs: std.ArrayListUnmanaged([]u8) = .empty,
@@ -84,7 +89,12 @@ pub const WalkResult = struct {
     pub fn deinit(self: *WalkResult, allocator: std.mem.Allocator) void {
         for (self.files.items) |*f| f.deinit(allocator);
         self.files.deinit(allocator);
-        if (self.root_zon_bytes) |b| allocator.free(b);
+        for (self.zon_files.items) |*z| z.deinit(allocator);
+        self.zon_files.deinit(allocator);
+        for (self.all_files.items) |f| allocator.free(f);
+        self.all_files.deinit(allocator);
+        for (self.all_dirs.items) |d| allocator.free(d);
+        self.all_dirs.deinit(allocator);
         for (self.package_dirs.items) |d| allocator.free(d);
         self.package_dirs.deinit(allocator);
         for (self.package_files.items) |f| allocator.free(f);
@@ -240,7 +250,8 @@ fn walkDir(
         const match: GitSources.Match = if (sources) |src| try src.match(allocator, child_rel, entry.kind) else .walk_whole;
         if (match == .skip) continue;
 
-        const is_root_zon = rel_prefix.len == 0 and std.mem.eql(u8, entry.name, "build.zig.zon");
+        const is_zon = std.mem.eql(u8, entry.name, "build.zig.zon");
+        const is_root_zon = rel_prefix.len == 0 and is_zon;
         const in_packages_dir = std.mem.eql(u8, rel_prefix, "packages");
 
         const kind = resolveEntryKind(dir, io, entry.name, entry.kind) catch |err| {
@@ -259,10 +270,15 @@ fn walkDir(
 
         switch (kind) {
             .directory => {
-                if (is_root_zon) {
-                    out.root_zon_read_failed = true;
+                if (is_zon) {
+                    if (is_root_zon) out.root_zon_read_failed = true;
                     try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", "non-regular build.zig.zon entry (directory) is forbidden", "");
                     continue;
+                }
+                {
+                    const dir_rel_owned = try allocator.dupe(u8, child_rel);
+                    errdefer allocator.free(dir_rel_owned);
+                    try out.all_dirs.append(allocator, dir_rel_owned);
                 }
                 if (rel_prefix.len == 0 and std.mem.eql(u8, entry.name, "packages")) {
                     out.has_packages_dir = true;
@@ -275,8 +291,8 @@ fn walkDir(
                 try walkDir(allocator, io, root_dir, child_rel, opts, child_sources, out, report);
             },
             .sym_link => {
-                if (is_root_zon) {
-                    out.root_zon_read_failed = true;
+                if (is_zon) {
+                    if (is_root_zon) out.root_zon_read_failed = true;
                     try report.addFinding(allocator, child_rel, 1, 1, "ZC-SYMLINK", "symlinked build.zig.zon is forbidden", "");
                     continue;
                 }
@@ -302,18 +318,25 @@ fn walkDir(
                 }
             },
             .file => {
-                if (is_root_zon) {
+                {
+                    const file_rel_owned = try allocator.dupe(u8, child_rel);
+                    errdefer allocator.free(file_rel_owned);
+                    try out.all_files.append(allocator, file_rel_owned);
+                }
+                if (is_zon) {
                     switch (try readFileLimited(allocator, io, child_fs)) {
                         .ok => |b| {
-                            if (out.root_zon_bytes) |old| allocator.free(old);
-                            out.root_zon_bytes = b;
+                            errdefer allocator.free(b);
+                            const rel_owned = try allocator.dupe(u8, child_rel);
+                            errdefer allocator.free(rel_owned);
+                            try out.zon_files.append(allocator, .{ .rel_path = rel_owned, .bytes = b });
                         },
                         .too_large => {
-                            out.root_zon_read_failed = true;
+                            if (is_root_zon) out.root_zon_read_failed = true;
                             try report.addFinding(allocator, child_rel, 1, 1, "ZC-BYTES", "file exceeds 16 MiB limit", "");
                         },
                         .read_err => |err| {
-                            out.root_zon_read_failed = true;
+                            if (is_root_zon) out.root_zon_read_failed = true;
                             const msg = try std.fmt.allocPrint(allocator, "cannot read file: {s}", .{@errorName(err)});
                             defer allocator.free(msg);
                             try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", msg, "");
@@ -350,8 +373,8 @@ fn walkDir(
                 try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", "directory entry has unknown kind after stat", "");
             },
             else => {
-                if (is_root_zon) {
-                    out.root_zon_read_failed = true;
+                if (is_zon) {
+                    if (is_root_zon) out.root_zon_read_failed = true;
                     const msg = try std.fmt.allocPrint(allocator, "non-regular build.zig.zon entry ({s}) is forbidden", .{@tagName(kind)});
                     defer allocator.free(msg);
                     try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", msg, "");
@@ -384,6 +407,9 @@ pub fn collectTree(
     defer if (sources) |*src| src.deinit();
     try walkDir(allocator, io, root_dir, "", opts, if (sources) |*src| src else null, &out, report);
     std.mem.sort(WalkedFile, out.files.items, {}, lessThanWalkedFile);
+    std.mem.sort(WalkedFile, out.zon_files.items, {}, lessThanWalkedFile);
+    std.mem.sort([]u8, out.all_files.items, {}, lessThanName);
+    std.mem.sort([]u8, out.all_dirs.items, {}, lessThanName);
     std.mem.sort([]u8, out.package_dirs.items, {}, lessThanName);
     std.mem.sort([]u8, out.package_files.items, {}, lessThanName);
     return out;

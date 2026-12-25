@@ -1,11 +1,11 @@
-//! Hold-Gated Size-Class `MTLBuffer` Memory Pool (`SlabPool` / MemPool, Residency rev 3.0).
+//! Hold-Gated Size-Class `MTLBuffer` Memory Pool (`MemPool`, Residency rev 3.0).
 //!
 //! Thread-safe GPU buffer pool backed directly by Quicksilver `Buffer` (each owning a `BufferHold`).
 //!
 //! - Size classes: power-of-2 + half-step (`1.0x`, `1.5x`) from 4 KiB up to 1 GiB (37 classes).
 //! - Buffers `> 1 GiB` bypass pooling and defer release to their `BufferHold`.
-//! - Memory lifetime is owned by each slab's `BufferHold`. Reuse is owned by `SlabPool.acquire*`
-//!   through a single predicate (`isSlabReusable(buf, mode, is_faulted)`):
+//! - Memory lifetime is owned by each slab's `BufferHold`. Reuse is owned by `MemPool.acquire*`
+//!   through a single predicate (`isBufReusable(buf, mode, is_faulted)`):
 //!   - `.timeline`: queue-order FIFO reuse for timeline GPU ops encoding into `ActiveStream`'s
 //!     open CB in the same call, allowed iff `foreign_holds == 0` and context is not faulted.
 //!   - `.idle`: every other acquirer (CPU host writes, `mlx_empty`, sessions, `NativeGraph.replay`,
@@ -213,7 +213,7 @@ const ExactBucketEntry = struct {
     buf: buffer.Buffer,
     capacity: usize,
     lru_seq: u64,
-    /// `SlabPool.exact_seq` when this buffer was parked in `exact_idle`.
+    /// `MemPool.exact_seq` when this buffer was parked in `exact_idle`.
     parked_seq: u64,
 };
 
@@ -242,7 +242,7 @@ fn touchBufferPages(buf: buffer.Buffer, page_size: usize) void {
     last.* = 0;
 }
 
-pub const SlabPool = struct {
+pub const MemPool = struct {
     pub const WarmSpec = WarmSpecImpl;
 
     allocator: std.mem.Allocator,
@@ -265,7 +265,7 @@ pub const SlabPool = struct {
     is_heap_core: bool = false,
     max_pool_bytes: usize = DEFAULT_MAX_POOL_BYTES,
     /// Optional static chip SLC exclusive budget (bytes; 0 = unset). Configured by callers via
-    /// `setSlcBudget(bytes)` (core `SlabPool` never imports `quickdevice` or reads `QUICKSILVER_SLC_*`).
+    /// `setSlcBudget(bytes)` (core `MemPool` never imports `quickdevice` or reads `QUICKSILVER_SLC_*`).
     slc_exclusive_bytes: usize = 0,
     live_pooled_bytes: usize = 0,
     kv_usage: KvUsage = .{},
@@ -299,7 +299,7 @@ pub const SlabPool = struct {
     pub fn createForContext(
         allocator: std.mem.Allocator,
         ctx: *root.Context,
-    ) types.Error!*SlabPool {
+    ) types.Error!*MemPool {
         return createHeapCore(allocator, ctx.dev, ctx.queue, ctx.holdContext());
     }
 
@@ -308,9 +308,9 @@ pub const SlabPool = struct {
         dev: device.Device,
         queue: device.Stream,
         alloc_hc: *hold.HoldContext,
-    ) types.Error!*SlabPool {
+    ) types.Error!*MemPool {
         if (!alloc_hc.matchesQueue(queue.raw)) return types.Error.UnsupportedOperation;
-        const core = std.heap.c_allocator.create(SlabPool) catch return types.Error.OutOfMemory;
+        const core = std.heap.c_allocator.create(MemPool) catch return types.Error.OutOfMemory;
         core.* = .{
             .allocator = allocator,
             .dev = dev,
@@ -330,10 +330,10 @@ pub const SlabPool = struct {
         dev: device.Device,
         queue: device.Stream,
         alloc_hc: *hold.HoldContext,
-    ) types.Error!SlabPool {
+    ) types.Error!MemPool {
         comptime {
             if (!builtin.is_test) {
-                @compileError("SlabPool.initWithHoldContext is test-only; use Context.createPool or SlabPool.createForContext");
+                @compileError("MemPool.initWithHoldContext is test-only; use Context.createPool or MemPool.createForContext");
             }
         }
         if (!alloc_hc.matchesQueue(queue.raw)) return types.Error.UnsupportedOperation;
@@ -349,15 +349,15 @@ pub const SlabPool = struct {
 
     /// Set the static chip SLC exclusive budget (bytes; `0` = unset).
     /// Core budget seam for #483 (callers pass the `quickdevice` `slc_exclusive_bytes` field in
-    /// the subsequent memory-budgeting milestone; `SlabPool` never imports `quickdevice`).
-    pub fn setSlcBudget(self: *SlabPool, bytes: usize) void {
+    /// the subsequent memory-budgeting milestone; `MemPool` never imports `quickdevice`).
+    pub fn setSlcBudget(self: *MemPool, bytes: usize) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.slc_exclusive_bytes = bytes;
     }
 
     /// Read the active static chip SLC exclusive budget (bytes; `0` = unset).
-    pub fn slcBudget(self: *SlabPool) usize {
+    pub fn slcBudget(self: *MemPool) usize {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.slc_exclusive_bytes;
@@ -369,20 +369,20 @@ pub const SlabPool = struct {
         dev: device.Device,
         queue: device.Stream,
         alloc_hc: *hold.HoldContext,
-    ) types.Error!*SlabPool {
+    ) types.Error!*MemPool {
         comptime {
             if (!builtin.is_test) @compileError("createHeapForTest is test-only");
         }
         return createHeapCore(allocator, dev, queue, alloc_hc);
     }
 
-    /// Test-only helper: returns true iff a heap `SlabPool` core has been destroyed and poisoned.
-    pub fn isPoisonedForTest(self: *const SlabPool) bool {
+    /// Test-only helper: returns true iff a heap `MemPool` core has been destroyed and poisoned.
+    pub fn isPoisonedForTest(self: *const MemPool) bool {
         comptime {
             if (!builtin.is_test) @compileError("isPoisonedForTest is test-only");
         }
         const bytes: [*]const u8 = @ptrCast(self);
-        for (bytes[0..@min(16, @sizeOf(SlabPool))]) |b| {
+        for (bytes[0..@min(16, @sizeOf(MemPool))]) |b| {
             if (b != 0xDD) return false;
         }
         return true;
@@ -392,7 +392,7 @@ pub const SlabPool = struct {
     /// owning `alloc_hold_ctx` (Clause 1a: no separate `hold_ctx` parameter).
     /// Pass all `null`s to disable backpressure.
     pub fn setBackpressure(
-        self: *SlabPool,
+        self: *MemPool,
         active_bytes_ptr: ?*const std.atomic.Value(usize),
         memory_limit_ptr: ?*const std.atomic.Value(usize),
         flush_ctx: ?*anyopaque,
@@ -407,27 +407,27 @@ pub const SlabPool = struct {
         self.backpressure_enabled = (active_bytes_ptr != null or memory_limit_ptr != null or flush_fn != null);
     }
 
-    pub fn inflightDeadBytes(self: *const SlabPool) usize {
+    pub fn inflightDeadBytes(self: *const MemPool) usize {
         return self.alloc_hold_ctx.inflightDeadBytes();
     }
 
-    fn destroyCore(self: *SlabPool) void {
+    fn destroyCore(self: *MemPool) void {
         _ = std.c.pthread_mutex_destroy(&self.mu);
         if (comptime builtin.is_test) {
             // Poison and quarantine destroyed heap cores in test builds so any UAF traps
             // deterministically instead of silently reading reused heap memory.
             const bytes: [*]u8 = @ptrCast(self);
-            @memset(bytes[0..@sizeOf(SlabPool)], 0xDD);
+            @memset(bytes[0..@sizeOf(MemPool)], 0xDD);
             return;
         }
         std.heap.c_allocator.destroy(self);
     }
 
     /// Owner teardown (Clause 2 / OG-2) returning the idle wide-reserve bytes evicted and freed
-    /// during teardown (preserving Metal commit-before-purge via `deinitBucketSlabLocked`).
+    /// during teardown (preserving Metal commit-before-purge via `deinitBucketBufLocked`).
     /// For heap-owned cores (`is_heap_core == true`), drops the owner's reference and destroys
     /// the core immediately if `checked_out == 0` (otherwise the last late `release()` destroys it).
-    pub fn deinitReportingWideFreed(self: *SlabPool) usize {
+    pub fn deinitReportingWideFreed(self: *MemPool) usize {
         std.debug.assert(self.alloc_hold_ctx.inflightHandlers() == 0);
         var destroy_now = false;
         var freed_wide_idle: usize = 0;
@@ -436,12 +436,12 @@ pub const SlabPool = struct {
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             for (&self.buckets) |*bucket| {
                 for (bucket.items) |*ent| {
-                    self.deinitBucketSlabLocked(&ent.buf);
+                    self.deinitBucketBufLocked(&ent.buf);
                 }
                 bucket.deinit(self.allocator);
             }
             for (self.exact_idle.items) |*ent| {
-                self.deinitBucketSlabLocked(&ent.buf);
+                self.deinitBucketBufLocked(&ent.buf);
             }
             self.exact_idle.deinit(self.allocator);
             self.exact_history = @splat(.{});
@@ -452,7 +452,7 @@ pub const SlabPool = struct {
             self.wide_generation +%= 1;
             if (self.wide_generation == 0) self.wide_generation = 1;
             for (self.wide_idle.items) |*ent| {
-                self.deinitBucketSlabLocked(&ent.buf);
+                self.deinitBucketBufLocked(&ent.buf);
             }
             self.wide_idle.deinit(self.allocator);
             self.wide_floor = 0;
@@ -477,7 +477,7 @@ pub const SlabPool = struct {
     /// Idempotent owner teardown (`#1121` D4). Drains all idle slabs (evicting + committing
     /// residency before purge via `Buffer.evictAtOwnerTeardown()`), marks the pool closed, and
     /// destroys the core once all checked-out slabs are returned.
-    pub fn deinit(self: *SlabPool) void {
+    pub fn deinit(self: *MemPool) void {
         if (self.is_heap_core) {
             _ = self.deinitReportingWideFreed();
             return;
@@ -486,12 +486,12 @@ pub const SlabPool = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         for (&self.buckets) |*bucket| {
             for (bucket.items) |*ent| {
-                self.deinitBucketSlabLocked(&ent.buf);
+                self.deinitBucketBufLocked(&ent.buf);
             }
             bucket.deinit(self.allocator);
         }
         for (self.exact_idle.items) |*ent| {
-            self.deinitBucketSlabLocked(&ent.buf);
+            self.deinitBucketBufLocked(&ent.buf);
         }
         self.exact_idle.deinit(self.allocator);
         self.exact_history = @splat(.{});
@@ -499,7 +499,7 @@ pub const SlabPool = struct {
         self.exact_prev_high = 0;
         self.exact_epoch_start_seq = self.exact_seq;
         for (self.wide_idle.items) |*ent| {
-            self.deinitBucketSlabLocked(&ent.buf);
+            self.deinitBucketBufLocked(&ent.buf);
         }
         self.wide_idle.deinit(self.allocator);
         self.wide_floor = 0;
@@ -518,7 +518,7 @@ pub const SlabPool = struct {
         return @intCast(aligned);
     }
 
-    fn allocBufferRaw(self: *SlabPool, size: usize, alloc_hc: *hold.HoldContext) types.Error!buffer.Buffer {
+    fn allocBufferRaw(self: *MemPool, size: usize, alloc_hc: *hold.HoldContext) types.Error!buffer.Buffer {
         return if (self.dev.info.backend == .cuda)
             buffer.Buffer.allocDomainWithHoldContext(self.dev, size, .unified_shared, alloc_hc)
         else
@@ -529,7 +529,7 @@ pub const SlabPool = struct {
     /// GPU completions once (bounded by `MAX_BACKPRESSURE_WAITS`) on `#1028` ledger `OutOfMemory`
     /// before failing. Deadlock-free: only waits while `alloc_hc.inflightHandlers() > 0`.
     fn allocBufferWithOomRetry(
-        self: *SlabPool,
+        self: *MemPool,
         alloc_size: usize,
         alloc_hc: *hold.HoldContext,
     ) types.Error!buffer.Buffer {
@@ -583,8 +583,8 @@ pub const SlabPool = struct {
     /// Acquire a GPU-idle exact-sized unpooled buffer (for static weight loads and fusions so
     /// large weight banks do not waste memory on power-of-two/1.5x size-class rounding).
     /// Intentionally skips the pooled-cache backpressure loop: these allocations are long-lived
-    /// static weights that bypass `SlabPool` buckets and are never recycled into `live_pooled_bytes`.
-    pub fn acquireExactIdle(self: *SlabPool, exact_bytes: usize) types.Error!PooledBuf {
+    /// static weights that bypass `MemPool` buckets and are never recycled into `live_pooled_bytes`.
+    pub fn acquireExactIdle(self: *MemPool, exact_bytes: usize) types.Error!PooledBuf {
         const alloc_sz = @max(exact_bytes, 16);
         const charge_bytes = pageAlignedCharge(self.dev, alloc_sz);
         var alloc_hc: *hold.HoldContext = undefined;
@@ -611,7 +611,7 @@ pub const SlabPool = struct {
             if (destroy_core) self.destroyCore();
         }
         var buf = try self.allocBufferWithOomRetry(alloc_sz, alloc_hc);
-        _ = self.tryRegisterSlabResidency(&buf);
+        _ = self.tryRegisterBufResidency(&buf);
         return .{
             .buf = buf,
             .class_idx = UNPOOLED_CLASS,
@@ -627,26 +627,26 @@ pub const SlabPool = struct {
     /// page size (16 KiB on Apple Silicon, `WARM_PAGE_STRIDE` fallback) with overflow protection.
     /// A size earns reuse only when requested again AFTER a buffer of that size was freed within
     /// the live-step window, so monotonically growing caches hold 0 parked bytes.
-    pub fn acquireExact(self: *SlabPool, min_bytes: usize, mode: AcquireMode) types.Error!PooledBuf {
+    pub fn acquireExact(self: *MemPool, min_bytes: usize, mode: AcquireMode) types.Error!PooledBuf {
         const clamped = @max(min_bytes, types.MIN_METAL_BUFFER_LEN);
         const page = self.dev.pageSize() catch WARM_PAGE_STRIDE;
         const rounded = types.alignUpChecked(clamped, page) orelse return types.Error.OutOfMemory;
         return self.acquireCounted(rounded, min_bytes, mode, true);
     }
 
-    inline fn exactWindowLocked(self: *const SlabPool) u64 {
+    inline fn exactWindowLocked(self: *const MemPool) u64 {
         const basis: u64 = @intCast(@max(self.exact_live, @max(self.exact_cur_high, self.exact_prev_high)));
         return @max(basis *| 2, 4);
     }
 
-    fn findExactTrackLocked(self: *SlabPool, size: usize) ?*ExactSizeTrack {
+    fn findExactTrackLocked(self: *MemPool, size: usize) ?*ExactSizeTrack {
         for (&self.exact_history) |*slot| {
             if (slot.size == size) return slot;
         }
         return null;
     }
 
-    fn findOrAllocExactTrackLocked(self: *SlabPool, size: usize) *ExactSizeTrack {
+    fn findOrAllocExactTrackLocked(self: *MemPool, size: usize) *ExactSizeTrack {
         if (self.findExactTrackLocked(size)) |slot| return slot;
         var victim: *ExactSizeTrack = &self.exact_history[0];
         var oldest_seq: u64 = std.math.maxInt(u64);
@@ -665,7 +665,7 @@ pub const SlabPool = struct {
         return victim;
     }
 
-    fn sweepExpiredExactLocked(self: *SlabPool, window: u64) void {
+    fn sweepExpiredExactLocked(self: *MemPool, window: u64) void {
         for (&self.exact_history) |*slot| {
             if (slot.size == 0) continue;
             const touch = @max(slot.last_alloc_seq, slot.last_free_seq);
@@ -681,12 +681,12 @@ pub const SlabPool = struct {
             if (self.exact_seq -| ent.parked_seq > window) {
                 var expired = self.exact_idle.swapRemove(i);
                 self.live_pooled_bytes -= expired.capacity;
-                self.releaseSlabLocked(&expired.buf);
+                self.releaseBufLocked(&expired.buf);
             }
         }
     }
 
-    fn recordExactAcquireLocked(self: *SlabPool, size: usize, window: u64) void {
+    fn recordExactAcquireLocked(self: *MemPool, size: usize, window: u64) void {
         const slot = self.findOrAllocExactTrackLocked(size);
         if (slot.has_free and (self.exact_seq -| slot.last_free_seq) <= window) {
             slot.reused = true;
@@ -695,7 +695,7 @@ pub const SlabPool = struct {
     }
 
     fn tryPopExactLocked(
-        self: *SlabPool,
+        self: *MemPool,
         exact_bytes: usize,
         mode: AcquireMode,
         is_faulted: bool,
@@ -710,7 +710,7 @@ pub const SlabPool = struct {
             while (i > 0) {
                 i -= 1;
                 if (items[i].capacity != exact_bytes) continue;
-                if (isSlabReusable(&items[i].buf, .idle, is_faulted)) {
+                if (isBufReusable(&items[i].buf, .idle, is_faulted)) {
                     var ent = self.exact_idle.swapRemove(i);
                     self.live_pooled_bytes -= ent.capacity;
                     if (!ent.buf.isWired()) _ = ent.buf.wire();
@@ -730,7 +730,7 @@ pub const SlabPool = struct {
         var first_reusable_idx: ?usize = null;
         for (items, 0..) |ent, idx| {
             if (ent.capacity != exact_bytes) continue;
-            if (!isSlabReusable(&ent.buf, mode, is_faulted)) continue;
+            if (!isBufReusable(&ent.buf, mode, is_faulted)) continue;
             if (first_reusable_idx == null) first_reusable_idx = idx;
             if (hasZeroOpenHolds(&ent.buf)) {
                 var picked = self.exact_idle.orderedRemove(idx);
@@ -758,11 +758,11 @@ pub const SlabPool = struct {
         };
     }
 
-    fn drainExactIdleLocked(self: *SlabPool) void {
+    fn drainExactIdleLocked(self: *MemPool) void {
         while (self.exact_idle.pop()) |ent_val| {
             var ent = ent_val;
             self.live_pooled_bytes -= ent.capacity;
-            self.releaseSlabLocked(&ent.buf);
+            self.releaseBufLocked(&ent.buf);
         }
         self.exact_history = @splat(.{});
         self.exact_prev_high = 0;
@@ -770,7 +770,7 @@ pub const SlabPool = struct {
         self.exact_epoch_start_seq = self.exact_seq;
     }
 
-    fn evictOneExactSlabLocked(self: *SlabPool) bool {
+    fn evictOneExactBufLocked(self: *MemPool) bool {
         if (self.exact_idle.items.len == 0) return false;
         var best_idx: usize = 0;
         var best_lru: u64 = self.exact_idle.items[0].lru_seq;
@@ -782,18 +782,18 @@ pub const SlabPool = struct {
         }
         var ent = self.exact_idle.swapRemove(best_idx);
         self.live_pooled_bytes -= ent.capacity;
-        self.releaseSlabLocked(&ent.buf);
+        self.releaseBufLocked(&ent.buf);
         return true;
     }
 
     /// Acquire a GPU-idle buffer for CPU host writes (LIFO idle scan, condition (b)).
-    pub fn acquire(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
+    pub fn acquire(self: *MemPool, min_bytes: usize) types.Error!PooledBuf {
         return self.acquireCounted(min_bytes, min_bytes, .idle, false);
     }
 
     /// Acquire a GPU-idle buffer for non-timeline callers (sessions, `mlx_empty`, `NativeGraph.replay`,
     /// `llm.Step`, scheduler — condition (b): `open_holds == 0 and gpu_holds == 0`).
-    pub fn acquireForGpu(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
+    pub fn acquireForGpu(self: *MemPool, min_bytes: usize) types.Error!PooledBuf {
         return self.acquireCounted(min_bytes, min_bytes, .idle, false);
     }
 
@@ -801,12 +801,12 @@ pub const SlabPool = struct {
     /// same call (condition (a), enforced by zigcheck row `MP-1`). Prefers slabs not bound in the
     /// currently open CB (`open_holds == 0`) to avoid false barriers; without one, small classes allocate and
     /// larger ones fall back to oldest FIFO.
-    pub fn acquireForGpuTimeline(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
+    pub fn acquireForGpuTimeline(self: *MemPool, min_bytes: usize) types.Error!PooledBuf {
         return self.acquireCounted(min_bytes, min_bytes, .timeline, false);
     }
 
     fn acquireCounted(
-        self: *SlabPool,
+        self: *MemPool,
         alloc_min_bytes: usize,
         requested_bytes: usize,
         mode: AcquireMode,
@@ -823,7 +823,7 @@ pub const SlabPool = struct {
     /// (Residency rev 3.0 §3):
     /// - Condition (a): `.timeline` and context healthy -> `foreign_holds == 0`.
     /// - Condition (b): `.idle` or lost context -> `open_holds == 0 and gpu_holds == 0`.
-    inline fn isSlabReusable(buf: *const buffer.Buffer, mode: AcquireMode, is_faulted: bool) bool {
+    inline fn isBufReusable(buf: *const buffer.Buffer, mode: AcquireMode, is_faulted: bool) bool {
         const h = buf.ownerHold() orelse return true;
         if (mode == .timeline and !is_faulted) {
             return h.foreignCount() == 0;
@@ -834,7 +834,7 @@ pub const SlabPool = struct {
     /// Single owner predicate deciding whether MemPool may synchronously evict, purge, and free
     /// a slab now (Residency rev 3.0 Rule 5): sole reference (`refCount() == 1`) and GPU-idle
     /// (single atomic snapshot via `Hold.isSoleIdle`).
-    inline fn isSlabSoleIdleForFree(buf: *const buffer.Buffer) bool {
+    inline fn isBufSoleIdleForFree(buf: *const buffer.Buffer) bool {
         const h = buf.ownerHold() orelse return true;
         return h.isSoleIdle();
     }
@@ -845,7 +845,7 @@ pub const SlabPool = struct {
     }
 
     fn tryPopFromBucketLocked(
-        self: *SlabPool,
+        self: *MemPool,
         cidx: u8,
         mode: AcquireMode,
         is_faulted: bool,
@@ -858,7 +858,7 @@ pub const SlabPool = struct {
             var i: usize = bucket.items.len;
             while (i > 0) {
                 i -= 1;
-                if (isSlabReusable(&bucket.items[i].buf, .idle, is_faulted)) {
+                if (isBufReusable(&bucket.items[i].buf, .idle, is_faulted)) {
                     var ent = bucket.swapRemove(i);
                     self.live_pooled_bytes -= ent.capacity;
                     if (!ent.buf.isWired()) _ = ent.buf.wire();
@@ -873,13 +873,13 @@ pub const SlabPool = struct {
             return null;
         }
 
-        // Condition (a): timeline FIFO reuse (`isSlabReusable` enforces `foreign_holds == 0` when
+        // Condition (a): timeline FIFO reuse (`isBufReusable` enforces `foreign_holds == 0` when
         // healthy and falls back to `isIdle()` when `is_faulted`). Prefer oldest entry not bound
         // in the currently open CB (`open_holds == 0`) to avoid false barriers, falling back to
         // oldest FIFO reusable entry where `WaveEngine` emits the exact barrier.
         var first_reusable_idx: ?usize = null;
         for (bucket.items, 0..) |ent, idx| {
-            if (!isSlabReusable(&ent.buf, mode, is_faulted)) continue;
+            if (!isBufReusable(&ent.buf, mode, is_faulted)) continue;
             if (first_reusable_idx == null) first_reusable_idx = idx;
             if (hasZeroOpenHolds(&ent.buf)) {
                 var picked = bucket.orderedRemove(idx);
@@ -910,7 +910,7 @@ pub const SlabPool = struct {
         };
     }
 
-    inline fn overMemoryPressureLocked(self: *const SlabPool, miss_bytes: usize) bool {
+    inline fn overMemoryPressureLocked(self: *const MemPool, miss_bytes: usize) bool {
         const ab = self.active_bytes_ptr orelse return false;
         const ml = self.memory_limit_ptr orelse return false;
         const limit = ml.load(.acquire);
@@ -919,7 +919,7 @@ pub const SlabPool = struct {
         return (ab.load(.monotonic) +| dead +| miss_bytes) > limit;
     }
 
-    fn computeMissEvictTargetLocked(self: *const SlabPool, class_opt: ?u8, miss_bytes: usize, is_exact: bool) usize {
+    fn computeMissEvictTargetLocked(self: *const MemPool, class_opt: ?u8, miss_bytes: usize, is_exact: bool) usize {
         var target: usize = if (class_opt) |cidx|
             self.max_pool_bytes -| CLASS_SIZES[cidx]
         else if (is_exact)
@@ -938,7 +938,7 @@ pub const SlabPool = struct {
     }
 
     fn acquireImpl(
-        self: *SlabPool,
+        self: *MemPool,
         min_bytes: usize,
         mode: AcquireMode,
         is_exact: bool,
@@ -1137,7 +1137,7 @@ pub const SlabPool = struct {
         var buf = try self.allocBufferWithOomRetry(alloc_size, alloc_hc.?);
         // Mark residency dirty only — qs_cmdbuf_commit commits the MTLResidencySet
         // once per command buffer instead of issuing an IOGPU ioctl per alloc.
-        _ = self.tryRegisterSlabResidency(&buf);
+        _ = self.tryRegisterBufResidency(&buf);
         return .{
             .buf = buf,
             .class_idx = class_opt orelse UNPOOLED_CLASS,
@@ -1151,14 +1151,14 @@ pub const SlabPool = struct {
     /// unpoolable / over budget / OOM, deferring backend buffer free + residency eviction to
     /// `BufferHold.drop` while any CB still holds the slab). If the pool is already closed and
     /// this was the last checked-out slab, destroys the heap core after unlocking `mu` (Clause 2).
-    pub fn release(self: *SlabPool, pb: PooledBuf) void {
+    pub fn release(self: *MemPool, pb: PooledBuf) void {
         _ = self.releaseReportingWideFreed(pb);
     }
 
     /// Like `release`, and returns the byte capacity freed iff `pb` belonged to the wide reserve
     /// (`wide_gen != 0`) and was actually freed rather than returned to `wide_idle` (so callers
     /// track `g_active_bytes` without double-counting or underflow).
-    pub fn releaseReportingWideFreed(self: *SlabPool, pb: PooledBuf) usize {
+    pub fn releaseReportingWideFreed(self: *MemPool, pb: PooledBuf) usize {
         var local_pb = pb;
         var destroy_core = false;
         var freed_wide_bytes: usize = 0;
@@ -1181,7 +1181,7 @@ pub const SlabPool = struct {
 
             if (self.closed) {
                 if (local_pb.wide_gen != 0) freed_wide_bytes = local_pb.capacity;
-                self.releaseSlabLocked(&local_pb.buf);
+                self.releaseBufLocked(&local_pb.buf);
                 destroy_core = self.is_heap_core and (self.checked_out == 0);
             } else if (local_pb.exact) {
                 const exact_w = self.exactWindowLocked();
@@ -1195,7 +1195,7 @@ pub const SlabPool = struct {
                     (self.exact_seq -| slot.last_alloc_seq) <= exact_w;
 
                 if (!can_park) {
-                    self.releaseSlabLocked(&local_pb.buf);
+                    self.releaseBufLocked(&local_pb.buf);
                     return 0;
                 }
 
@@ -1204,7 +1204,7 @@ pub const SlabPool = struct {
                     self.evictToLimitLocked(target);
                 }
                 if (self.live_pooled_bytes > target) {
-                    self.releaseSlabLocked(&local_pb.buf);
+                    self.releaseBufLocked(&local_pb.buf);
                     return 0;
                 }
 
@@ -1215,7 +1215,7 @@ pub const SlabPool = struct {
                     .lru_seq = self.lru_counter,
                     .parked_seq = self.exact_seq,
                 }) catch {
-                    self.releaseSlabLocked(&local_pb.buf);
+                    self.releaseBufLocked(&local_pb.buf);
                     return 0;
                 };
                 self.live_pooled_bytes += local_pb.capacity;
@@ -1231,13 +1231,13 @@ pub const SlabPool = struct {
                         if (self.wide_total_buffers > 0) self.wide_total_buffers -= 1;
                         self.wide_total_bytes -|= local_pb.capacity;
                         freed_wide_bytes = local_pb.capacity;
-                        self.releaseSlabLocked(&local_pb.buf);
+                        self.releaseBufLocked(&local_pb.buf);
                         return freed_wide_bytes;
                     };
                     self.wide_idle_bytes += local_pb.capacity;
                 } else {
                     freed_wide_bytes = local_pb.capacity;
-                    self.releaseSlabLocked(&local_pb.buf);
+                    self.releaseBufLocked(&local_pb.buf);
                 }
                 return freed_wide_bytes;
             } else {
@@ -1246,7 +1246,7 @@ pub const SlabPool = struct {
                     local_pb.capacity <= self.max_pool_bytes;
 
                 if (!is_poolable) {
-                    self.releaseSlabLocked(&local_pb.buf);
+                    self.releaseBufLocked(&local_pb.buf);
                     return 0;
                 }
 
@@ -1256,7 +1256,7 @@ pub const SlabPool = struct {
                 }
 
                 if (self.live_pooled_bytes > target) {
-                    self.releaseSlabLocked(&local_pb.buf);
+                    self.releaseBufLocked(&local_pb.buf);
                     return 0;
                 }
 
@@ -1267,7 +1267,7 @@ pub const SlabPool = struct {
                     .lru_seq = self.lru_counter,
                 };
                 self.buckets[local_pb.class_idx].append(self.allocator, entry) catch {
-                    self.releaseSlabLocked(&local_pb.buf);
+                    self.releaseBufLocked(&local_pb.buf);
                     return 0;
                 };
                 self.live_pooled_bytes += local_pb.capacity;
@@ -1282,7 +1282,7 @@ pub const SlabPool = struct {
     /// Evict all pooled buffers across every size-class bucket and exact-reuse list
     /// (busy slabs defer backend free and residency eviction to their last `BufferHold` drop
     /// and are never purged while held).
-    pub fn clearCache(self: *SlabPool) void {
+    pub fn clearCache(self: *MemPool) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
@@ -1291,14 +1291,14 @@ pub const SlabPool = struct {
             while (bucket.pop()) |ent_val| {
                 var ent = ent_val;
                 self.live_pooled_bytes -= ent.capacity;
-                self.releaseSlabLocked(&ent.buf);
+                self.releaseBufLocked(&ent.buf);
             }
         }
     }
 
     /// Update the maximum pooled byte budget and return the previous limit.
     /// Immediately evicts oldest entries if `live_pooled_bytes > limit_bytes`.
-    pub fn setCacheLimit(self: *SlabPool, limit_bytes: usize) usize {
+    pub fn setCacheLimit(self: *MemPool, limit_bytes: usize) usize {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
@@ -1314,7 +1314,7 @@ pub const SlabPool = struct {
     /// without altering `max_pool_bytes` (`#554` `mlx_set_memory_limit` enforcement).
     /// `limit_bytes == 0` means no limit (consistent with `overMemoryPressureLocked` and
     /// `computeMissEvictTargetLocked`).
-    pub fn trimForMemoryLimit(self: *SlabPool, limit_bytes: usize) void {
+    pub fn trimForMemoryLimit(self: *MemPool, limit_bytes: usize) void {
         if (limit_bytes == 0) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -1329,7 +1329,7 @@ pub const SlabPool = struct {
 
     /// Evict residency (without freeing warm slabs) from idle pooled slabs (`buckets` and
     /// `wide_idle`) until `alloc_hold_ctx.wiredBytes() <= alloc_hold_ctx.wiredLimit()` (`#554`, `#1056`).
-    pub fn trimResidencyToBudget(self: *SlabPool) void {
+    pub fn trimResidencyToBudget(self: *MemPool) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.closed) return;
@@ -1339,7 +1339,7 @@ pub const SlabPool = struct {
     /// Evict residency from idle pooled slabs (`buckets` and `wide_idle`) down to `target_bytes`
     /// BEFORE lowering `MemoryLedger.setWiredLimit(target_bytes)` + `syncWiredToLedger()` so idle
     /// cached slabs are always unwired before live weights or arenas (`#554`, `#1056`).
-    pub fn trimResidencyToLimit(self: *SlabPool, target_bytes: usize) void {
+    pub fn trimResidencyToLimit(self: *MemPool, target_bytes: usize) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.closed) return;
@@ -1348,26 +1348,26 @@ pub const SlabPool = struct {
 
     /// Evict residency from idle pooled slabs to free headroom for an upcoming `extra_bytes`
     /// residency registration (`#554`, e.g., weight registration under `wired_limit`).
-    pub fn trimResidencyFor(self: *SlabPool, extra_bytes: usize) void {
+    pub fn trimResidencyFor(self: *MemPool, extra_bytes: usize) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.closed) return;
         self.trimIdleResidencyForLocked(extra_bytes);
     }
 
-    pub fn pooledBytes(self: *SlabPool) usize {
+    pub fn pooledBytes(self: *MemPool) usize {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.live_pooled_bytes;
     }
 
-    pub fn backpressureWaitCount(self: *SlabPool) u64 {
+    pub fn backpressureWaitCount(self: *MemPool) u64 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.backpressure_wait_count;
     }
 
-    pub fn cacheLimit(self: *SlabPool) usize {
+    pub fn cacheLimit(self: *MemPool) usize {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.max_pool_bytes;
@@ -1382,18 +1382,18 @@ pub const SlabPool = struct {
     /// `WARM_PAGE_STRIDE`), and register residency for `specs` up to `budget_bytes` (also bounded
     /// by `self.max_pool_bytes`). Returns total bytes added.
     /// Commits Metal residency at most once before returning (including on partial-success exits).
-    pub fn warmSpecs(self: *SlabPool, specs: []const WarmSpecImpl, budget_bytes: usize) usize {
+    pub fn warmSpecs(self: *MemPool, specs: []const WarmSpecImpl, budget_bytes: usize) usize {
         return self.warmSpecsImpl(specs, budget_bytes, false).bytes;
     }
 
     /// Top up each size class in `specs` ONLY by the deficit above slabs already cached in
     /// `self.buckets[cidx]` (avoiding duplicate allocations when earlier boot prewarms already
     /// populated large slabs). Returns `{ bytes, slabs }` actually added.
-    pub fn topUpSpecs(self: *SlabPool, specs: []const WarmSpecImpl, budget_bytes: usize) WarmStats {
+    pub fn topUpSpecs(self: *MemPool, specs: []const WarmSpecImpl, budget_bytes: usize) WarmStats {
         return self.warmSpecsImpl(specs, budget_bytes, true);
     }
 
-    fn warmSpecsImpl(self: *SlabPool, specs: []const WarmSpecImpl, budget_bytes: usize, deficit_only: bool) WarmStats {
+    fn warmSpecsImpl(self: *MemPool, specs: []const WarmSpecImpl, budget_bytes: usize, deficit_only: bool) WarmStats {
         if (budget_bytes == 0 or specs.len == 0) return .{};
 
         _ = std.c.pthread_mutex_lock(&self.mu);
@@ -1450,7 +1450,7 @@ pub const SlabPool = struct {
 
                 touchBufferPages(buf, self.dev.pageSize() catch WARM_PAGE_STRIDE);
 
-                if (self.tryRegisterSlabResidencyLocked(&buf)) {
+                if (self.tryRegisterBufResidencyLocked(&buf)) {
                     residency_dirty = true;
                 }
 
@@ -1472,22 +1472,22 @@ pub const SlabPool = struct {
 
     /// Pre-warm the pool with the balanced default slab ladder (`64 KiB .. 64 MiB`) up to
     /// `budget_bytes`. Returns total bytes added to the pool.
-    pub fn warmBufferPool(self: *SlabPool, budget_bytes: usize) usize {
+    pub fn warmBufferPool(self: *MemPool, budget_bytes: usize) usize {
         return self.warmSpecs(&DEFAULT_WARM_SPECS, budget_bytes);
     }
 
-    fn insertWideIdleSortedLocked(self: *SlabPool, ent: BucketEntry) !void {
+    fn insertWideIdleSortedLocked(self: *MemPool, ent: BucketEntry) !void {
         var idx: usize = 0;
         while (idx < self.wide_idle.items.len and self.wide_idle.items[idx].capacity < ent.capacity) : (idx += 1) {}
         try self.wide_idle.insert(self.allocator, idx, ent);
     }
 
-    fn wideReserveDisarmLocked(self: *SlabPool) usize {
+    fn wideReserveDisarmLocked(self: *MemPool) usize {
         const prev_idle_bytes = self.wide_idle_bytes;
         self.wide_generation +%= 1;
         if (self.wide_generation == 0) self.wide_generation = 1;
         for (self.wide_idle.items) |*ent| {
-            self.releaseSlabLocked(&ent.buf);
+            self.releaseBufLocked(&ent.buf);
         }
         self.wide_idle.clearRetainingCapacity();
         self.wide_floor = 0;
@@ -1504,7 +1504,7 @@ pub const SlabPool = struct {
     /// Disarms any existing reserve first; when `min_bytes == 0` or `sizes.len == 0`, leaves disarmed.
     /// Pre-faults every `Device.pageSize()` VM page (`WARM_PAGE_STRIDE` fallback) and registers
     /// residency with a single commit.
-    pub fn wideReserveSet(self: *SlabPool, min_bytes: usize, sizes: []const usize) WideReserveArmResult {
+    pub fn wideReserveSet(self: *MemPool, min_bytes: usize, sizes: []const usize) WideReserveArmResult {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
@@ -1538,7 +1538,7 @@ pub const SlabPool = struct {
                     continue;
                 };
             touchBufferPages(buf, self.dev.pageSize() catch WARM_PAGE_STRIDE);
-            if (self.tryRegisterSlabResidencyLocked(&buf)) {
+            if (self.tryRegisterBufResidencyLocked(&buf)) {
                 residency_dirty = true;
             }
             self.lru_counter += 1;
@@ -1547,7 +1547,7 @@ pub const SlabPool = struct {
                 .capacity = buf.len,
                 .lru_seq = self.lru_counter,
             }) catch {
-                self.releaseSlabLocked(&buf);
+                self.releaseBufLocked(&buf);
                 rc = -1;
                 continue;
             };
@@ -1562,7 +1562,7 @@ pub const SlabPool = struct {
         return .{ .rc = rc, .freed_bytes = freed_bytes, .armed_bytes = self.wide_total_bytes };
     }
 
-    pub fn wideReserveStats(self: *SlabPool) WideReserveStats {
+    pub fn wideReserveStats(self: *MemPool) WideReserveStats {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return .{
@@ -1577,7 +1577,7 @@ pub const SlabPool = struct {
     }
 
     fn tryAcquireWideLocked(
-        self: *SlabPool,
+        self: *MemPool,
         min_bytes: usize,
         mode: AcquireMode,
         is_faulted: bool,
@@ -1589,7 +1589,7 @@ pub const SlabPool = struct {
         var fallback_idx: ?usize = null;
         for (items, 0..) |ent, idx| {
             if (ent.capacity < min_bytes) continue;
-            if (!isSlabReusable(&ent.buf, mode, is_faulted)) continue;
+            if (!isBufReusable(&ent.buf, mode, is_faulted)) continue;
             if (fallback_idx == null) fallback_idx = idx;
             if (mode == .idle or hasZeroOpenHolds(&ent.buf)) {
                 var picked = self.wide_idle.orderedRemove(idx);
@@ -1621,7 +1621,7 @@ pub const SlabPool = struct {
         return null;
     }
 
-    inline fn hugeEvictThresholdLocked(self: *const SlabPool) usize {
+    inline fn hugeEvictThresholdLocked(self: *const MemPool) usize {
         const DEFAULT_HUGE_EVICT_MIN_BYTES: usize = 64 * 1024 * 1024;
         return if (self.slc_exclusive_bytes > 0) self.slc_exclusive_bytes else DEFAULT_HUGE_EVICT_MIN_BYTES;
     }
@@ -1630,21 +1630,21 @@ pub const SlabPool = struct {
         return @as(u64, @intCast(extra_bytes)) <= hc.wiredUnreservedCap();
     }
 
-    fn idleWiredBytesLocked(self: *const SlabPool) u64 {
+    fn idleWiredBytesLocked(self: *const MemPool) u64 {
         var total: u64 = 0;
         for (self.wide_idle.items) |ent| {
-            if (ent.buf.isWired() and isSlabSoleIdleForFree(&ent.buf)) {
+            if (ent.buf.isWired() and isBufSoleIdleForFree(&ent.buf)) {
                 total +|= @intCast(ent.buf.len);
             }
         }
         for (self.exact_idle.items) |ent| {
-            if (ent.buf.isWired() and isSlabSoleIdleForFree(&ent.buf)) {
+            if (ent.buf.isWired() and isBufSoleIdleForFree(&ent.buf)) {
                 total +|= @intCast(ent.buf.len);
             }
         }
         for (&self.buckets) |*bucket| {
             for (bucket.items) |ent| {
-                if (ent.buf.isWired() and isSlabSoleIdleForFree(&ent.buf)) {
+                if (ent.buf.isWired() and isBufSoleIdleForFree(&ent.buf)) {
                     total +|= @intCast(ent.buf.len);
                 }
             }
@@ -1652,7 +1652,7 @@ pub const SlabPool = struct {
         return total;
     }
 
-    fn canFitResidencyAfterIdleTrimLocked(self: *const SlabPool, extra_bytes: usize, reserved_backed: bool) bool {
+    fn canFitResidencyAfterIdleTrimLocked(self: *const MemPool, extra_bytes: usize, reserved_backed: bool) bool {
         const hc = self.alloc_hold_ctx;
         const extra_u64: u64 = @intCast(extra_bytes);
         if (!reserved_backed and !canEverFitUnreservedWired(hc, extra_bytes)) return false;
@@ -1660,7 +1660,7 @@ pub const SlabPool = struct {
         return extra_u64 <= (base_headroom +| self.idleWiredBytesLocked());
     }
 
-    fn tryRegisterSlabResidency(self: *SlabPool, buf: *buffer.Buffer) bool {
+    fn tryRegisterBufResidency(self: *MemPool, buf: *buffer.Buffer) bool {
         if (buf.wire()) return true;
         if (!self.queue.supportsResidency() or buf.len == 0) return false;
         const reserved_backed = buf.hasReservedBacking();
@@ -1673,7 +1673,7 @@ pub const SlabPool = struct {
         return buf.wire();
     }
 
-    fn tryRegisterSlabResidencyLocked(self: *SlabPool, buf: *buffer.Buffer) bool {
+    fn tryRegisterBufResidencyLocked(self: *MemPool, buf: *buffer.Buffer) bool {
         if (buf.wire()) return true;
         if (!self.queue.supportsResidency() or buf.len == 0) return false;
         const reserved_backed = buf.hasReservedBacking();
@@ -1685,12 +1685,12 @@ pub const SlabPool = struct {
     /// Evict one idle pooled slab's residency (never freeing the buffer or touching busy slabs)
     /// in exact-first, then huge-first (`wide_idle` and `>= slc_exclusive_bytes` buckets),
     /// oldest-LRU order.
-    fn evictOneIdleResidencyLocked(self: *SlabPool, huge_evict_min: usize) bool {
+    fn evictOneIdleResidencyLocked(self: *MemPool, huge_evict_min: usize) bool {
         var best_exact_idx: ?usize = null;
         var best_exact_lru: u64 = std.math.maxInt(u64);
         for (self.exact_idle.items, 0..) |ent, idx| {
             if (!ent.buf.isWired()) continue;
-            if (!isSlabSoleIdleForFree(&ent.buf)) continue;
+            if (!isBufSoleIdleForFree(&ent.buf)) continue;
             if (ent.lru_seq < best_exact_lru) {
                 best_exact_lru = ent.lru_seq;
                 best_exact_idx = idx;
@@ -1712,7 +1712,7 @@ pub const SlabPool = struct {
         // Scan `wide_idle` first (all wide-reserve slabs are huge) alongside huge buckets.
         for (self.wide_idle.items, 0..) |ent, idx| {
             if (!ent.buf.isWired()) continue;
-            if (!isSlabSoleIdleForFree(&ent.buf)) continue;
+            if (!isBufSoleIdleForFree(&ent.buf)) continue;
             if (ent.lru_seq < best_huge_lru) {
                 best_huge_lru = ent.lru_seq;
                 best_huge_is_wide = true;
@@ -1725,7 +1725,7 @@ pub const SlabPool = struct {
             const is_huge = CLASS_SIZES[cidx] >= huge_evict_min;
             for (bucket.items, 0..) |ent, idx| {
                 if (!ent.buf.isWired()) continue;
-                if (!isSlabSoleIdleForFree(&ent.buf)) continue;
+                if (!isBufSoleIdleForFree(&ent.buf)) continue;
                 if (is_huge) {
                     if (ent.lru_seq < best_huge_lru) {
                         best_huge_lru = ent.lru_seq;
@@ -1754,12 +1754,12 @@ pub const SlabPool = struct {
     /// Evict residency (never freeing buffers or touching busy slabs) from idle pooled slabs in
     /// huge-first (`wide_idle` and `>= slc_exclusive_bytes` buckets), oldest-LRU order until
     /// headroom reaches `extra_bytes` (or no idle resident slabs remain).
-    fn trimIdleResidencyForLocked(self: *SlabPool, extra_bytes: usize) void {
+    fn trimIdleResidencyForLocked(self: *MemPool, extra_bytes: usize) void {
         if (!self.canFitResidencyAfterIdleTrimLocked(extra_bytes, true)) return;
         self.trimIdleResidencyForBufLocked(extra_bytes, true);
     }
 
-    fn trimIdleResidencyForBufLocked(self: *SlabPool, extra_bytes: usize, reserved_backed: bool) void {
+    fn trimIdleResidencyForBufLocked(self: *MemPool, extra_bytes: usize, reserved_backed: bool) void {
         const hc = self.alloc_hold_ctx;
         if (!hc.hasOwnerResidency()) return;
         const extra_u64: u64 = @intCast(extra_bytes);
@@ -1769,7 +1769,7 @@ pub const SlabPool = struct {
         }
     }
 
-    fn trimIdleResidencyToTargetLocked(self: *SlabPool, target: usize) void {
+    fn trimIdleResidencyToTargetLocked(self: *MemPool, target: usize) void {
         const hc = self.alloc_hold_ctx;
         if (!hc.hasOwnerResidency()) return;
         const target_u64: u64 = @intCast(target);
@@ -1783,8 +1783,8 @@ pub const SlabPool = struct {
     /// `Buffer.evictAtOwnerTeardown()` helper strictly BEFORE `buf.deinit()` (preserving
     /// Metal's commit-before-release invariant both before and after `HoldContext.closeOwner()`).
     /// Busy slabs defer cleanup to `GpuHold.drop` (Rule 5).
-    fn deinitBucketSlabLocked(_: *SlabPool, buf: *buffer.Buffer) void {
-        if (isSlabSoleIdleForFree(buf)) {
+    fn deinitBucketBufLocked(_: *MemPool, buf: *buffer.Buffer) void {
+        if (isBufSoleIdleForFree(buf)) {
             buf.evictAtOwnerTeardown();
             buf.deinit();
         } else {
@@ -1801,8 +1801,8 @@ pub const SlabPool = struct {
     /// inside `withOwner` and releases the buffer); busy slabs mark `Hold.counted` + add
     /// `inflight_dead_bytes` before `buf.deinit()`, deferring residency eviction + release to
     /// `GpuHold.drop`.
-    fn releaseSlabLocked(_: *SlabPool, buf: *buffer.Buffer) void {
-        if (isSlabSoleIdleForFree(buf)) {
+    fn releaseBufLocked(_: *MemPool, buf: *buffer.Buffer) void {
+        if (isBufSoleIdleForFree(buf)) {
             buf.deinit();
         } else {
             if (buf.ownerHold()) |h| {
@@ -1814,7 +1814,7 @@ pub const SlabPool = struct {
     }
 
     /// Evict one pooled slab from `self.buckets` in huge-first, oldest-LRU order.
-    fn evictOneBucketSlabLocked(self: *SlabPool, huge_evict_min: usize) bool {
+    fn evictOneBucketBufLocked(self: *MemPool, huge_evict_min: usize) bool {
         var best_huge_class: ?usize = null;
         var best_huge_idx: usize = 0;
         var best_huge_lru: u64 = std.math.maxInt(u64);
@@ -1846,30 +1846,30 @@ pub const SlabPool = struct {
         const victim_idx = if (best_huge_class != null) best_huge_idx else best_any_idx;
         var ent = self.buckets[cidx].swapRemove(victim_idx);
         self.live_pooled_bytes -= ent.capacity;
-        self.releaseSlabLocked(&ent.buf);
+        self.releaseBufLocked(&ent.buf);
         return true;
     }
 
     /// Evict pooled slabs (exact-reuse list first, then huge-first oldest-LRU size-class buckets)
     /// until `allocHeadroom() >= need_bytes` or no pooled slabs remain (`#1028`, `#1514`).
-    fn evictForAllocHeadroomLocked(self: *SlabPool, need_bytes: u64) void {
+    fn evictForAllocHeadroomLocked(self: *MemPool, need_bytes: u64) void {
         const hc = self.alloc_hold_ctx;
         const huge_evict_min = self.hugeEvictThresholdLocked();
         while (hc.allocHeadroom() < need_bytes) {
-            if (self.evictOneExactSlabLocked()) continue;
-            if (!self.evictOneBucketSlabLocked(huge_evict_min)) break;
+            if (self.evictOneExactBufLocked()) continue;
+            if (!self.evictOneBucketBufLocked(huge_evict_min)) break;
         }
     }
 
     /// Drain all pooled slabs across the exact-reuse list and every size-class bucket
     /// (used on `#1028` OOM retry).
-    fn evictAllIdleLocked(self: *SlabPool) void {
+    fn evictAllIdleLocked(self: *MemPool) void {
         self.drainExactIdleLocked();
         for (&self.buckets) |*bucket| {
             while (bucket.pop()) |ent_val| {
                 var ent = ent_val;
                 self.live_pooled_bytes -= ent.capacity;
-                self.releaseSlabLocked(&ent.buf);
+                self.releaseBufLocked(&ent.buf);
             }
         }
     }
@@ -1878,11 +1878,11 @@ pub const SlabPool = struct {
     /// Evicts parked exact-reuse buffers first (oldest-LRU), then huge size-class slabs
     /// (`>= 64 MiB`), then smaller size-class slabs so boot-prewarmed / hot decode slabs
     /// are never displaced while parked exact buffers or dead huge slabs occupy the budget.
-    fn evictToLimitLocked(self: *SlabPool, target_bytes: usize) void {
+    fn evictToLimitLocked(self: *MemPool, target_bytes: usize) void {
         const huge_evict_min = self.hugeEvictThresholdLocked();
         while (self.live_pooled_bytes > target_bytes) {
-            if (self.evictOneExactSlabLocked()) continue;
-            if (!self.evictOneBucketSlabLocked(huge_evict_min)) break;
+            if (self.evictOneExactBufLocked()) continue;
+            if (!self.evictOneBucketBufLocked(huge_evict_min)) break;
         }
     }
 };

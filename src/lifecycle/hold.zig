@@ -460,7 +460,7 @@ pub const HoldContext = struct {
     has_owned_test_ledger: bool = false,
     owned_test_ledger: MemoryLedger = undefined,
     /// Mutex protecting `residency_slots` and queue residency transitions
-    /// (lock order: `SlabPool.mu -> HoldContext.residency_mu -> MemoryLedger.mu` (leaf) and
+    /// (lock order: `MemPool.mu -> HoldContext.residency_mu -> MemoryLedger.mu` (leaf) and
     /// `HoldContext.residency_mu -> HoldContext.mu` via `withOwner` wake path only).
     residency_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     /// Live tracked `ResidencySlot`s (both currently wired and unwired-awaiting-growth).
@@ -827,7 +827,7 @@ pub const HoldContext = struct {
     }
 
     /// Single owner-teardown eviction + commit helper (`#1121` P3 / TD-3):
-    /// - If the owner gate is still open (e.g., standalone `SlabPool.deinit()` before `Context.deinit()`),
+    /// - If the owner gate is still open (e.g., standalone `MemPool.deinit()` before `Context.deinit()`),
     ///   routes through live `evictSlotDetailed` (`withOwner`).
     /// - If `closeOwner()` has already run (`Runtime.finishDestroyAfterQuiesce`), asserts
     ///   `inflightHandlers() == 0` and evicts + commits directly on `owner_queue_raw` before
@@ -1108,7 +1108,7 @@ pub const HoldContext = struct {
     }
 
     /// Blocks until at least one drop advances `drop_epoch` past `seen_epoch`, OR no handlers
-    /// remain in flight / context is faulted (used by `SlabPool` backpressure).
+    /// remain in flight / context is faulted (used by `MemPool` backpressure).
     pub fn waitForDropAfter(self: *HoldContext, seen_epoch: u64) bool {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);

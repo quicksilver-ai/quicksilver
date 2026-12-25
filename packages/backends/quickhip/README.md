@@ -1,35 +1,40 @@
-# QuickHIP
+# quickhip
 
-**Status:** backend package README for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. We checked the plugin entry file path against d19347a2 on 2026-12-22. "We" is the Quicksilver maintainers. AMD work is deferred ([scope](../../../docs/EPIC.md#scope)).
+quickhip is a placeholder for an AMD backend that uses HIP, the GPU interface of ROCm. It cannot open a GPU yet.
 
-QuickHIP is the package of the AMD ROCm/HIP backend plugin. HIP is AMD's C++ GPU runtime API. The backend kind is `hip`, and its code is in `src/backend/hip.zig`. `packages/backends/quickhip/src/plugin.zig` exports `qs_backend_plugin_init_v3`, which copies the `hip` vtable into the host-owned buffer. [Backend plugins](../../../docs/ARCHITECTURE.md#backend-plugins) owns the plugin contract.
+## When to use it
 
-The [backend plugin overview](../README.md) lists every in-tree backend package and shows the install, load and run flow in a [diagram](../../../docs/diagrams/backend-plugins.svg).
+Do not use it to run a model. It is only useful to a contributor who wants to write this backend. It builds, loads as a plugin and returns an error when a program opens the GPU.
 
-## Build
+`qpk` does not accept `backend:hip`.
 
-Run this from the repository root:
+## Build and load it
+
+Run this in the repository root:
 
 ```sh
-zig build quickhip -Doptimize=ReleaseFast
+zig build quickhip -Doptimize=ReleaseFast -Dprecompile-metal=false
 ```
 
-The build writes `zig-out/lib/libquickhip` with the shared library suffix of the target. The backend catalog (`packages/quickdevice/src/backend_catalog.zig`) lists Linux on x86-64 as the platform of this backend.
+This writes the library `libquickhip` to `zig-out/lib`. The [backend overview](../README.md#example) has a program that loads it. The program prints:
 
-## What quickpack.yaml declares
+```text
+hip (plugin): UnsupportedOperation
+```
 
-- The package `quickhip`, of kind `backend`, under the Apache-2.0 license.
-- The entrypoints `default` and `hip`. Both name the library `zig-out/lib/libquickhip{ext}` and the symbol `qs_backend_plugin_init_v3`. qpk replaces `{ext}` with the shared library suffix of the target.
-- `target: amd-hip` on the `hip` entrypoint. qpk parses this key and then ignores it ([QUICKPACK-DESIGN.md](../../../docs/QUICKPACK-DESIGN.md#plan-before-changing-files)).
-- The build script `zig build quickhip -Doptimize=ReleaseFast`.
+## What is there
 
-qpk does not accept the `backend:hip` shorthand today. The [backend status](../../../docs/ARCHITECTURE.md#backend-status) table owns that fact.
+| File | What it holds |
+| --- | --- |
+| [src/backend/hip.zig](../../../src/backend/hip.zig) | The backend. Its first comment maps each function to the HIP call that it needs. |
+| [src/plugin.zig](src/plugin.zig) | Exports the backend as a plugin. |
+| [quickpack.yaml](quickpack.yaml) | Describes the package for `qpk`. |
 
-## Status on main
+## Limits
 
-The [backend status](../../../docs/ARCHITECTURE.md#backend-status) table gives the status of the `hip` backend. Device creation returns `UnsupportedOperation`, so the runtime cannot open a HIP device. The stream, buffer, copy, event and command buffer calls also return `UnsupportedOperation`. Kernel compiles fail in `preflightCompile`, because the backend has no run-time HIP compiler. The encoder calls, such as set kernel, set buffer, barrier and launch, do nothing. `lastError` always returns a message that says the backend is not enabled in this build.
+- Opening a device, a buffer, a kernel or a queue returns `UnsupportedOperation`.
+- Kernels for this backend must be compiled in advance. Some [kernel groups](../../groups/README.md) already compile for AMD.
 
-## Related pages
+## Test and dependents
 
-- [Backend status](../../../docs/ARCHITECTURE.md#backend-status) gives the status of every backend kind.
-- [HIP client compatibility](../../../docs/HIP-COMPAT-EPIC.md) is the HIP track page. It plans a HIP client frontend, which would run HIP host programs on Quicksilver.
+CI builds the library. There is no test on a GPU. The Quicksilver runtime contains the same code. Work on AMD is deferred at the moment ([scope](../../../docs/EPIC.md#scope)).

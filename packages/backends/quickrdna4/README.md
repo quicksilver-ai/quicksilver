@@ -1,39 +1,40 @@
-# QuickRDNA4
+# quickrdna4
 
-**Status:** backend package README for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. We checked the plugin entry file path against d19347a2 on 2026-12-22. "We" is the Quicksilver maintainers. AMD work is deferred ([scope](../../../docs/EPIC.md#scope)).
+quickrdna4 is a placeholder for a backend that talks to AMD RDNA 4 GPUs directly, without HIP. It cannot open a GPU yet.
 
-QuickRDNA4 is the package of the direct AMD RDNA 4 backend plugin. The backend kind is `rdna4_hsa`, and its code is in `src/backend/rdna4_hsa.zig`. The comments in that file describe the planned design. The backend would dispatch AMD code objects (HSACO) through HSA queues, without the HIP runtime. The [Terms](../../../docs/ARCHITECTURE.md#terms) table defines HSA and HSACO. `packages/backends/quickrdna4/src/plugin.zig` exports `qs_backend_plugin_init_v3`, which copies the `rdna4_hsa` vtable into the host-owned buffer. [Backend plugins](../../../docs/ARCHITECTURE.md#backend-plugins) owns the plugin contract.
+## When to use it
 
-The [backend plugin overview](../README.md) lists every in-tree backend package and shows the install, load and run flow in a [diagram](../../../docs/diagrams/backend-plugins.svg).
+Do not use it to run a model. It is only useful to a contributor who wants to write this backend. It builds, loads as a plugin and returns an error when a program opens the GPU.
 
-## Build
+`qpk` does not accept `backend:rdna4`.
 
-Run this from the repository root:
+## Build and load it
+
+Run this in the repository root:
 
 ```sh
-zig build quickrdna4 -Doptimize=ReleaseFast
+zig build quickrdna4 -Doptimize=ReleaseFast -Dprecompile-metal=false
 ```
 
-The build writes `zig-out/lib/libquickrdna4` with the shared library suffix of the target. The backend catalog (`packages/quickdevice/src/backend_catalog.zig`) lists Linux on x86-64 as the platform of this backend.
+This writes the library `libquickrdna4` to `zig-out/lib`. The [backend overview](../README.md#example) has a program that loads it. The program prints:
 
-## Target chips
+```text
+rdna4_hsa (plugin): UnsupportedOperation
+```
 
-The code names the RDNA 4 chips `gfx1200` and `gfx1201`. `DEFAULT_MCPU`, the default compiler target, is `gfx1201`. `isSupportedRdna4Isa` accepts gfx12 target names, such as `gfx1200`, `gfx1201` and `gfx1202`. It rejects older RDNA names (`gfx10xx`, `gfx11xx`) and CDNA names (`gfx9xx`). Only tests call it today. It rejects `gfx1151`, the RDNA 3.5 chip that the [RDNA track page](../../../docs/RDNA-COMPAT-EPIC.md) names as the first RDNA target.
+## What is there
 
-## What quickpack.yaml declares
+| File | What it holds |
+| --- | --- |
+| [src/backend/rdna4_hsa.zig](../../../src/backend/rdna4_hsa.zig) | The backend. Its first comment describes the plan. `isSupportedRdna4Isa` tells whether a chip name is an RDNA 4 chip. |
+| [src/plugin.zig](src/plugin.zig) | Exports the backend as a plugin. |
+| [quickpack.yaml](quickpack.yaml) | Describes the package for `qpk`. |
 
-- The package `quickrdna4`, of kind `backend`, under the Apache-2.0 license.
-- The entrypoints `default` and `rdna4`. Both name the library `zig-out/lib/libquickrdna4{ext}` and the symbol `qs_backend_plugin_init_v3`. qpk replaces `{ext}` with the shared library suffix of the target.
-- `target: amdgcn-amdhsa` and `arch: gfx1201` on the `rdna4` entrypoint. qpk parses these keys and then ignores them ([QUICKPACK-DESIGN.md](../../../docs/QUICKPACK-DESIGN.md#plan-before-changing-files)).
-- The build script `zig build quickrdna4 -Doptimize=ReleaseFast`.
+## Limits
 
-qpk does not accept the `backend:rdna4` shorthand today. The [backend status](../../../docs/ARCHITECTURE.md#backend-status) table owns that fact.
+- Opening a device, a buffer, a kernel or a queue returns `UnsupportedOperation`.
+- The plan covers only RDNA 4 chips, such as `gfx1201`. It does not cover older chips, such as `gfx1151` (Strix Halo).
 
-## Status on main
+## Test and dependents
 
-The [backend status](../../../docs/ARCHITECTURE.md#backend-status) table gives the status of the `rdna4_hsa` backend. Device creation returns `UnsupportedOperation`, so the runtime cannot open an RDNA 4 device. The stream, buffer, copy, kernel compile, event and command buffer calls also return `UnsupportedOperation`. The encoder calls, such as set kernel, set buffer, barrier and launch, do nothing. `lastError` always returns a message that says the backend is not enabled in this build.
-
-## Related pages
-
-- [Backend status](../../../docs/ARCHITECTURE.md#backend-status) gives the status of every backend kind.
-- [RDNA device and kernel compatibility](../../../docs/RDNA-COMPAT-EPIC.md) is the RDNA track page. It plans how RDNA GPUs would qualify as hardware targets.
+CI builds the library. `zig build test` checks `isSupportedRdna4Isa`. There is no test on a GPU. The Quicksilver runtime contains the same code. Work on AMD is deferred at the moment ([scope](../../../docs/EPIC.md#scope)). [RDNA-COMPAT-EPIC.md](../../../docs/RDNA-COMPAT-EPIC.md) has the plans.

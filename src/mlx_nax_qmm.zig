@@ -333,7 +333,7 @@ pub fn selectDispatchPlan(
     ).plan;
 }
 
-/// Pure scratch byte calculation (caller-allocated `SlabPool` / `Arena` tensor, 256B-aligned sub-slices)
+/// Pure scratch byte calculation (caller-allocated `MemPool` / `Arena` tensor, 256B-aligned sub-slices)
 /// for an explicit `QmmDispatchMode`. Returns `0` for single-stage kernels that require no scratch.
 pub fn scratchBytesNeededForWithMode(
     dev_class: DeviceClass,
@@ -414,7 +414,7 @@ pub fn scratchBytesNeededFor(
     );
 }
 
-/// Exact scratch bytes needed from caller's `SlabPool` / `Arena` for an explicit `QmmDispatchMode`.
+/// Exact scratch bytes needed from caller's `MemPool` / `Arena` for an explicit `QmmDispatchMode`.
 pub fn scratchBytesNeededWithMode(
     dev: Device,
     M: u32,
@@ -441,7 +441,7 @@ pub fn scratchBytesNeededWithMode(
     );
 }
 
-/// Exact scratch bytes needed from caller's `SlabPool` / `Arena` for default BF16 `q4G64Mlx` / `q2G64Mlx`.
+/// Exact scratch bytes needed from caller's `MemPool` / `Arena` for default BF16 `q4G64Mlx` / `q2G64Mlx`.
 /// Returns `0` when the selected MLX path is single-stage and requires no scratch buffer.
 pub fn scratchBytesNeeded(
     dev: Device,

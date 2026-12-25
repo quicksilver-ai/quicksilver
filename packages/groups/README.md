@@ -1,0 +1,132 @@
+# Kernel groups
+
+A *kernel* is a function that runs on the GPU. A kernel group is a package with the kernels for one kind of work, for example attention. The Quicksilver runtime uses some of these groups. Only tests use the others.
+
+These words appear on the pages of the groups:
+
+- *Weights* are the trained numbers of a model. *Quantized* weights are stored with fewer bits, usually in blocks that share a scale.
+- *Attention* is the step in which a model weighs earlier tokens.
+- *BF16* is a 16-bit number format with the range of a 32-bit float but fewer digits.
+- *MLX* is Apple's library for machine learning. *GGUF* is a file type for weights, with its own quantized formats.
+- *Experts* are small networks inside some models. Such a model uses only a few of them for each token. This is a *mixture of experts*, or *MoE*.
+
+## When to use one
+
+Most programs never use a group directly. They call the operations of the runtime, and the runtime picks the kernel.
+
+Use a group directly in these cases:
+
+- You want the source of a kernel, to compile or study it yourself.
+- You add a kernel to Quicksilver.
+- You want a kernel that the runtime does not use yet. Your program can import three such groups: [fusion](fusion/README.md), [nax_bf16](nax_bf16/README.md) and [nax_int8](nax_int8/README.md).
+
+## Run a kernel through the runtime
+
+This program adds two rows of numbers on the GPU. `step.add` runs a kernel of the group [ops](ops/README.md). It needs a Mac with Apple silicon.
+
+Make `build.zig.zon` and `build.zig` as the [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows. Write `quicksilver` in place of `quickformats`, in both places. Keep `precompile-metal = false`: the program then compiles its kernels when it first uses them.
+
+```zig
+const std = @import("std");
+const qs = @import("quicksilver");
+
+pub fn main(init: std.process.Init) !void {
+    // Open the GPU, and reserve 1 MiB of GPU memory for the tensors.
+    var gpu = try qs.Context.init(init.gpa);
+    defer gpu.deinit();
+    var memory = try gpu.createArena(1 << 20);
+    defer memory.deinit();
+
+    // Two inputs with one row of four BF16 numbers.
+    const a = try memory.allocTensor(&.{ 1, 4 }, .bfloat16);
+    const b = try memory.allocTensor(&.{ 1, 4 }, .bfloat16);
+    for (a.hostSlice(u16).?, b.hostSlice(u16).?, [_]f32{ 1, 2, 3, 4 }) |*x, *y, value| {
+        x.* = qs.f32ToBf16(value);
+        y.* = qs.f32ToBf16(10 * value);
+    }
+
+    // Record the operation, send it to the GPU and wait for the result.
+    var step = try qs.llm.Step.begin(&gpu, &memory);
+    defer step.deinit();
+    const sum = try step.add(a, b);
+    try step.submit();
+    _ = try step.wait();
+
+    for (sum.hostSlice(u16).?) |value| std.debug.print("{d} ", .{qs.bf16ToF32(value)});
+    std.debug.print("\n", .{});
+}
+```
+
+It prints:
+
+```text
+11 22 33 44
+```
+
+## Read the source of a kernel
+
+You can import the source of these groups as a Zig module: `quickgroup_ops`, `quickgroup_llm`, `quickgroup_nax` and `quickgroup_elem`. This program needs no GPU. Use the same two build files with the module name `quickgroup_llm`.
+
+```zig
+const std = @import("std");
+const llm = @import("quickgroup_llm");
+
+pub fn main() void {
+    // The complete Metal source of one kernel file, with its headers included.
+    std.debug.print("{d} bytes of Metal source, with these kernels:\n", .{llm.CORE_MSL.len});
+    for (llm.CORE_ENTRIES) |name| std.debug.print("{s}\n", .{name});
+}
+```
+
+It prints the size and then the names:
+
+```text
+119005 bytes of Metal source, with these kernels:
+qs_llm_greedy_argmax_bf16
+qs_llm_greedy_argmax_f32
+qs_llm_gdn_step_bf16
+qs_llm_combine_bf16
+qs_llm_paged_kv_append_bf16
+qs_llm_kv_cow_copy_bf16
+```
+
+## The groups
+
+*NAX* is the name in this repository for the matrix units of newer Apple GPUs. If your GPU has them, `quickdevice probe` lists the features `nax_int8` and `nax_bf16`.
+
+| Group | What its kernels do | Who runs them |
+| --- | --- | --- |
+| [ops](ops/README.md) | General operations: copy, matrix multiply, attention, norms, sorting and many more. | The runtime |
+| [llm](llm/README.md) | Steps of a language model, such as picking the next token. | The runtime |
+| [nax](nax/README.md) | Matrix multiply and attention on NAX. | The runtime |
+| [elem](elem/README.md) | Matrix multiply with a different weight matrix for each row. | The runtime |
+| [gather](gather/README.md) | Matrix multiply with quantized weights, from MLX. | The runtime, for `mlx_quantized_matmul` |
+| [formats](formats/README.md) | Convert GGUF and FP8 numbers. | Tests, and a test program for AMD |
+| [attn](attn/README.md) | Attention on NAX, with several memory layouts. | Tests only |
+| [fusion](fusion/README.md) | Build one kernel from several parts. | Tests only |
+| [nax_bf16](nax_bf16/README.md) | Matrix multiply in BF16, built with fusion. | Tests only |
+| [nax_int8](nax_int8/README.md) | Matrix multiply with 8-bit and 4-bit weights, built with fusion. | Tests only |
+| [rdna_attn](rdna_attn/README.md) | Pick the best blocks for attention, in AMD assembly. | A test program for AMD |
+| [rdna_sampling](rdna_sampling/README.md) | Pick the 512 most likely tokens, in AMD assembly. | A test program for AMD |
+| [common](common/README.md) | The shared header that lets one source run on several GPU types. | Most other groups |
+| [qwen4](qwen4/README.md) | Compares fusion kernels with the kernels of the Qwen4 model. | Tests only |
+
+Only the Metal kernels run through Quicksilver today. Sources for CUDA and AMD compile, but the runtime cannot run them yet. See [backends](../backends/README.md).
+
+## How a group is organized
+
+- `kernels/` holds the kernels. Files that end in `.metal` are for Apple GPUs, and `.s` for AMD. Files that end in `.qk.hpp` use the shared header of [common](common/README.md). Some compile for several GPU types, others only for Apple GPUs. Files that end in `.qkh.hpp` are parts for [fusion](fusion/README.md).
+- A `.unit` file next to a kernel names its GPU types and its math modes. A math mode tells the compiler how freely it may reorder and round calculations. The build fails if it is missing. Parts for fusion have none.
+- `quickpack.yaml` describes the package.
+
+[KERNEL-GROUPS.md](../../docs/KERNEL-GROUPS.md) explains the build, the math modes and how to add a kernel.
+
+## Test
+
+Run these commands in the repository root:
+
+| Command | What it checks |
+| --- | --- |
+| `zig build kernel-groups-check -Dprecompile-metal=false` | The files and the manifests of all groups. |
+| `zig build quickgroup-llm-test -Dprecompile-metal=false` | One group, without a GPU. Most READMEs name their command. |
+| `zig build gpu-test -Dprecompile-metal=false` | The Metal kernels on a real GPU. |

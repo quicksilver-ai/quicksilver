@@ -430,6 +430,8 @@ mkdir -p "$tmp/fakebin"
 cat > "$tmp/fakebin/zig" <<EOF
 #!/bin/sh
 set -eu
+# qpk asks for the version before it builds; only builds are recorded.
+if [ "\$1" = version ]; then echo 0.17.1; exit 0; fi
 printf '%s\n' "\$*" >> "$tmp/fakebin/invoked"
 mkdir -p zig-out/lib
 case "\$2" in

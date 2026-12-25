@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-owner AMDGPU assembly kernel descriptor contracts for `packages/groups/rdna_matmul/`.
+# Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
+rel_path	chip	entry	lds_bytes	kernarg_bytes	vgpr_count	sgpr_count	wave_size	fp_mode	sgpr_inputs	vgpr_inputs
+kernels/gfx1151/pf_gemm_bf16_indexer_c512.s	gfx1151	pf_gemm_bf16_indexer_c512	34816	48	155	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_bf16_indexer_c512.s	gfx1201	pf_gemm_bf16_indexer_c512	34816	48	155	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_bf16_ple_c512.s	gfx1151	pf_gemm_bf16_ple_c512	34816	48	155	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_bf16_ple_c512.s	gfx1201	pf_gemm_bf16_ple_c512	34816	48	155	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_bf16_router_c512.s	gfx1151	pf_gemm_bf16_router_c512	34816	32	155	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_bf16_router_c512.s	gfx1201	pf_gemm_bf16_router_c512	34816	32	155	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_gdn_ba_c512.s	gfx1151	pf_gemm_gdn_ba_c512	28160	32	174	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_gdn_ba_c512.s	gfx1201	pf_gemm_gdn_ba_c512	28160	32	156	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_gdn_in_c512.s	gfx1151	pf_gemm_gdn_in_c512	30208	32	196	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_gdn_in_c512.s	gfx1201	pf_gemm_gdn_in_c512	30208	32	179	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_hc_dn_c512.s	gfx1151	pf_gemm_hc_dn_c512	28160	32	174	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_hc_dn_c512.s	gfx1201	pf_gemm_hc_dn_c512	28160	32	156	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_hc_up_c512.s	gfx1151	pf_gemm_hc_up_c512	28160	32	108	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_hc_up_c512.s	gfx1201	pf_gemm_hc_up_c512	28160	32	91	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_mtp_eh_c512.s	gfx1151	pf_gemm_mtp_eh_c512	32256	32	211	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_mtp_eh_c512.s	gfx1201	pf_gemm_mtp_eh_c512	32256	32	192	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_mtp_hc_dn_c512.s	gfx1151	pf_gemm_mtp_hc_dn_c512	22016	32	165	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_mtp_hc_dn_c512.s	gfx1201	pf_gemm_mtp_hc_dn_c512	22016	32	146	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_mtp_hc_up_c512.s	gfx1151	pf_gemm_mtp_hc_up_c512	32256	32	127	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_mtp_hc_up_c512.s	gfx1201	pf_gemm_mtp_hc_up_c512	32256	32	108	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_mtp_out_c512.s	gfx1151	pf_gemm_mtp_out_c512	32256	32	211	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_mtp_out_c512.s	gfx1201	pf_gemm_mtp_out_c512	32256	32	192	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_mtp_qsa_in_c512.s	gfx1151	pf_gemm_mtp_qsa_in_c512	32256	64	211	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_mtp_qsa_in_c512.s	gfx1201	pf_gemm_mtp_qsa_in_c512	32256	64	192	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_mtp_shexp_dn_c512.s	gfx1151	pf_gemm_mtp_shexp_dn_c512	32256	32	211	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_mtp_shexp_dn_c512.s	gfx1201	pf_gemm_mtp_shexp_dn_c512	32256	32	192	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_mtp_shexp_gu_c512.s	gfx1151	pf_gemm_mtp_shexp_gu_c512	33280	48	252	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_mtp_shexp_gu_c512.s	gfx1201	pf_gemm_mtp_shexp_gu_c512	33280	48	226	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_out_c512.s	gfx1151	pf_gemm_out_c512	30208	32	196	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_out_c512.s	gfx1201	pf_gemm_out_c512	30208	32	179	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_qsa_in_c512.s	gfx1151	pf_gemm_qsa_in_c512	30208	64	196	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_qsa_in_c512.s	gfx1201	pf_gemm_qsa_in_c512	30208	64	179	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_shexp_dn_c512.s	gfx1151	pf_gemm_shexp_dn_c512	30208	32	196	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_shexp_dn_c512.s	gfx1201	pf_gemm_shexp_dn_c512	30208	32	179	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1151/pf_gemm_shexp_gu_c512.s	gfx1151	pf_gemm_shexp_gu_c512	29184	48	222	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/pf_gemm_shexp_gu_c512.s	gfx1201	pf_gemm_shexp_gu_c512	29184	48	200	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x

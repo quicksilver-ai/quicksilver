@@ -3909,6 +3909,85 @@ pub fn build(b: *std.Build) void {
     kg_rdna_attn_step.dependOn(&run_kg_rdna_attn.step);
     test_step.dependOn(kg_rdna_attn_step);
 
+    // Native AMD RDNA assembly DFlash-2 drafter group (#207).
+    const kg_rdna_drafter_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_drafter/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
+    });
+    kg_rdna_drafter_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = gen_units_dir.path(b, "backends/rdna_drafter.tsv"),
+    });
+    const kg_rdna_drafter_tests = addQsTest(b, "quickgroup-rdna-drafter-test", kg_rdna_drafter_mod, filters);
+    const run_kg_rdna_drafter = b.addRunArtifact(kg_rdna_drafter_tests);
+    const kg_rdna_drafter_step = b.step("quickgroup-rdna-drafter-test", "Run quickgroup-rdna-drafter provenance, ABI, and CPU reference tests");
+    kg_rdna_drafter_step.dependOn(&run_kg_rdna_drafter.step);
+    test_step.dependOn(kg_rdna_drafter_step);
+
+    // Native AMD RDNA assembly recurrent / Gated DeltaNet group (#207).
+    const kg_rdna_recurrent_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_recurrent/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+        },
+    });
+    kg_rdna_recurrent_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = gen_units_dir.path(b, "backends/rdna_recurrent.tsv"),
+    });
+    const kg_rdna_recurrent_tests = addQsTest(b, "quickgroup-rdna-recurrent-test", kg_rdna_recurrent_mod, filters);
+    const run_kg_rdna_recurrent = b.addRunArtifact(kg_rdna_recurrent_tests);
+    const kg_rdna_recurrent_step = b.step("quickgroup-rdna-recurrent-test", "Run quickgroup-rdna-recurrent provenance, ABI, and CPU reference tests");
+    kg_rdna_recurrent_step.dependOn(&run_kg_rdna_recurrent.step);
+    test_step.dependOn(kg_rdna_recurrent_step);
+
+    // Native AMD RDNA assembly matmul group (#207).
+    const kg_rdna_matmul_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_matmul/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
+    });
+    kg_rdna_matmul_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = gen_units_dir.path(b, "backends/rdna_matmul.tsv"),
+    });
+    const kg_rdna_matmul_tests = addQsTest(b, "quickgroup-rdna-matmul-test", kg_rdna_matmul_mod, filters);
+    const run_kg_rdna_matmul = b.addRunArtifact(kg_rdna_matmul_tests);
+    const kg_rdna_matmul_step = b.step("quickgroup-rdna-matmul-test", "Run quickgroup-rdna-matmul provenance, ABI, and CPU reference tests");
+    kg_rdna_matmul_step.dependOn(&run_kg_rdna_matmul.step);
+    test_step.dependOn(kg_rdna_matmul_step);
+
+    // Native AMD RDNA assembly MoE group (#207).
+    const kg_rdna_moe_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_moe/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
+    });
+    kg_rdna_moe_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = gen_units_dir.path(b, "backends/rdna_moe.tsv"),
+    });
+    const kg_rdna_moe_tests = addQsTest(b, "quickgroup-rdna-moe-test", kg_rdna_moe_mod, filters);
+    const run_kg_rdna_moe = b.addRunArtifact(kg_rdna_moe_tests);
+    const kg_rdna_moe_step = b.step("quickgroup-rdna-moe-test", "Run quickgroup-rdna-moe provenance, ABI, and CPU reference tests");
+    kg_rdna_moe_step.dependOn(&run_kg_rdna_moe.step);
+    test_step.dependOn(kg_rdna_moe_step);
+
     // Standalone direct-ROCr HSA parity harness for AMD RDNA kernel groups (#207, #310).
     const rdna_hsa_parity_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/rdna_hsa_parity_main.zig"),
@@ -3921,6 +4000,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_rdna_sampling", .module = kg_rdna_sampling_mod },
             .{ .name = "quickgroup_rdna_attn", .module = kg_rdna_attn_mod },
+            .{ .name = "quickgroup_rdna_recurrent", .module = kg_rdna_recurrent_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
             .{ .name = "quickformats", .module = qf_mod },
         },

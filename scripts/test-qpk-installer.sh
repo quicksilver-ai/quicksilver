@@ -566,4 +566,18 @@ if [[ "$brew_rc" -eq 0 ]]; then
 fi
 grep -Fq "Homebrew" <<< "$brew_err"
 test ! -e "$brew_home/.local/bin/qpk"
+
+# 6i. Relative QPK_INSTALL_DIR is rejected with the shared rule naming QPK_INSTALL_DIR.
+rel_rc=0
+rel_err=$(
+  env -u QPK_RELEASE_KEY -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$brew_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+    QPK_INSTALL_DIR="rel/bin" QPK_RELEASE_KEY_SHA256="$QPK_RELEASE_KEY_SHA256" \
+    sh -s -- --release-dir "$release" --no-modify-path < scripts/install-qpk.sh 2>&1
+) || rel_rc=$?
+if [[ "$rel_rc" -eq 0 ]]; then
+  echo "expected refusal for relative QPK_INSTALL_DIR" >&2
+  exit 1
+fi
+grep -Fq "QPK_INSTALL_DIR must be an absolute path" <<< "$rel_err"
 fi

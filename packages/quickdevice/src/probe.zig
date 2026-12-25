@@ -108,6 +108,16 @@ const FEAT_AMD_RDNA4 = [_][]const u8{
     "wave32",
     "flash_attn",
 };
+const FEAT_AMD_RDNA35 = [_][]const u8{
+    "rdna35",
+    "wmma_bf16",
+    "wmma_int8",
+    "bf16",
+    "fp16",
+    "int8",
+    "wave32",
+    "flash_attn",
+};
 const FEAT_AMD_CDNA3 = [_][]const u8{
     "mfma",
     "fp8",
@@ -444,7 +454,24 @@ pub const CATALOG = [_]CatalogEntry{
         .endpoints = &EP_APPLE_METAL,
         .features = &FEAT_APPLE_M1_M2,
     },
-    // AMD RDNA 4 (GFX12) & CDNA3
+    // AMD RDNA 3.5 (Strix Halo APU, gfx1151), RDNA 4 (GFX12) & CDNA3
+    .{
+        .match_substring = "8060S",
+        .device_id = "amd-strix-halo-gfx1151",
+        .chip = "AMD Radeon 8060S Graphics",
+        .vendor = .amd,
+        .gpu_family = "gfx1151",
+        .pci_vendor = 0x1002,
+        .pci_device = 0x1586,
+        .default_gpu_cores = 40,
+        .default_vram_gb = 128,
+        .unified_memory = true,
+        .memory_bandwidth_gbs = 256,
+        .shared_mem_kb = 64,
+        .max_threads_per_group = 1024,
+        .endpoints = &EP_AMD_RDNA4,
+        .features = &FEAT_AMD_RDNA35,
+    },
     .{
         .match_substring = "RX 9070 XT",
         .device_id = "amd-rx-9070-xt-rdna4",
@@ -1825,6 +1852,12 @@ pub fn buildLinuxHostProbeWithMem(
                     try p.addFeature(allocator, "rdna4");
                     try p.addFeature(allocator, "wmma_bf16");
                     try p.addFeature(allocator, "wmma_fp8");
+                    try p.addFeature(allocator, "wave32");
+                } else if (std.mem.eql(u8, fam, "gfx1151")) {
+                    try p.addEndpoint(allocator, "rdna4");
+                    try p.addFeature(allocator, "rdna35");
+                    try p.addFeature(allocator, "wmma_bf16");
+                    try p.addFeature(allocator, "wmma_int8");
                     try p.addFeature(allocator, "wave32");
                 }
                 try p.addEndpoint(allocator, "hip");

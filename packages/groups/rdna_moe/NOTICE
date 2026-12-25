@@ -1,0 +1,38 @@
+Quicksilver `packages/groups/rdna_moe` — AMD RDNA MoE Kernel Group
+Copyright 2026 Quicksilver Contributors
+Licensed under the Apache License, Version 2.0 (see repository LICENSE).
+
+This package includes AMDGPU LLVM assembly kernel sources generated from
+ROCm/plasm's `pfgen.py` (modified from upstream for gfx1151 to add explicit
+`.amdhsa_ieee_mode 0`, `.amdhsa_dx10_clamp 0`, and
+`.amdhsa_float_denorm_mode_{32,16_64} 3` matching Quicksilver's precise FP
+contract, and generated via `gfx12_asm.py` for gfx1201). Every file is
+tracked in `PROVENANCE.tsv` with its upstream repository, 40-hex commit SHA,
+upstream path, license, and local file SHA-256 digest.
+
+--------------------------------------------------------------------------------
+ROCm/plasm (https://github.com/ROCm/plasm)
+Commit: 03a86340fd07f29eeaeb0d4f21139b60143998b2 (ROCm/plasm PR #104)
+Source: arch/gfx1151/engines/qwen4ctx/pf_gemm/gen/pfgen.py
+        arch/gfx1151/engines/qwen4ctx/gfx12_asm.py
+Files:  kernels/{gfx1151,gfx1201}/pf_gemm_moe_{combine,dn_q5k_c512,dn_q6k_c512,group_c512,gu_iq4xs_c512,gu_q4k_c512,gu_q5k_c512}.s
+Copyright (c) 2026 Plasm Contributors
+Licensed under the MIT License.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
