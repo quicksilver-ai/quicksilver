@@ -7239,10 +7239,14 @@ fn dispatchSoftmaxAxisMetal(
                 return Error.ThreadgroupSizeExceeded;
             }
             try enc.bindPipeline(ticket, pso);
-            try enc.setTensorReadOnly(src, 0);
-            try enc.setTensor(dst, 1);
-            try enc.setValue(i32, &axis_size_i32, 2);
-            try enc.launchThreadgroups(ticket, .{ v.dims.outer, 1, 1 }, .{ tg_x, 1, 1 });
+            const row_bytes = @as(usize, v.dims.reduce_len) * src.dtype.byteSize();
+            var slices: encoder.RowSlices = .{ .n_rows = v.dims.outer, .group_size = tg_x };
+            while (slices.next()) |sl| {
+                try enc.setTensorReadOnly(try src.advanceBytes(sl.start * row_bytes), 0);
+                try enc.setTensor(try dst.advanceBytes(sl.start * row_bytes), 1);
+                try enc.setValue(i32, &axis_size_i32, 2);
+                try enc.launchThreadgroups(ticket, .{ sl.rows, 1, 1 }, .{ tg_x, 1, 1 });
+            }
         },
         .small, .tree => {
             const small = v.route == .small;
