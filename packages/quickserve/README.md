@@ -16,9 +16,20 @@ Do not use it in these cases:
 
 `qsrv` has no TLS (encrypted connections). If clients connect over a network, put a proxy with TLS in front of it and set `--api-key`.
 
-## Build it
+## Install it
 
-You need Zig 0.17.1. Run these commands in the repository root, in this order. The second one downloads the tokenizer code from GitHub. The last one lets your shell find `qsrv`.
+These commands work from release qpk 0.7.0 on. `qpk` builds `qsrv` on your computer, so install Zig first, as [Getting started](../../docs/guides/getting-started.md#1-install-zig-0171) shows.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+qpk install qsrv
+```
+
+With Homebrew, run `brew install quicksilver-ai/tap/qpk` in place of the first command. Getting started also shows how to start a model.
+
+## Build it from source
+
+This is the way for contributors. You need Zig 0.17.1. Run these commands in the repository root, in this order. The second one downloads the tokenizer code from GitHub. The last one lets your shell find `qsrv`.
 
 ```sh
 zig build qpk -Doptimize=ReleaseSafe -Dprecompile-metal=false
@@ -162,7 +173,7 @@ If a streamed request fails after it has started, the last event has the `finish
 
 ## Test and dependents
 
-[Build it](#build-it) first. The tests need the downloaded tokenizer code, but no GPU.
+[Build it from source](#build-it-from-source) first. The tests need the downloaded tokenizer code, but no GPU.
 
 ```sh
 zig build quickserve-test -Dprecompile-metal=false

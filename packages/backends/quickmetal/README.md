@@ -20,7 +20,7 @@ scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
 If the check fails, it prints what it expected. Install that version with Xcode. Or skip `qpk` and [build the plugin yourself](#build-it-yourself) with `-Dprecompile-metal=false`.
 
-Then build `qpk` as the [quickpack README](../../quickpack/README.md#build-it) shows. Leave the repository and make a project:
+Then install `qpk` as the [quickpack README](../../quickpack/README.md#install-it) shows. Leave the repository and make a project:
 
 ```sh
 mkdir my-app && cd my-app

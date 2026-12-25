@@ -216,7 +216,7 @@ export const echo_init: *const fn () callconv(.c) void linksection(init_section)
 {% for message in messages %}{{ message.content }}{% endfor %}
 ```
 
-First [build `qsrv`](../quickserve/README.md#build-it). Then run these commands in the folder that contains `build.zig`:
+First [install `qsrv`](../quickserve/README.md#install-it). Then run these commands in the folder that contains `build.zig`:
 
 ```sh
 zig build

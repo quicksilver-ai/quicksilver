@@ -10,9 +10,20 @@ Use it to set up a project for [`qsrv`](../quickserve/README.md), or to publish 
 
 It is not a general package manager for Zig or C libraries. It installs files and runs their build commands, but it does not change your `build.zig`.
 
-## Build it
+## Install it
 
-You need Zig 0.17.1. Run this in the repository root:
+These commands work from release qpk 0.7.0 on. The first one installs `qpk`. The second one uses it to install the server [`qsrv`](../quickserve/README.md), and needs Zig, as [Getting started](../../docs/guides/getting-started.md#1-install-zig-0171) shows.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+qpk install qsrv
+```
+
+With Homebrew, run `brew install quicksilver-ai/tap/qpk` in place of the first command.
+
+## Build it from source
+
+This is the way for contributors. You need Zig 0.17.1. Run this in the repository root:
 
 ```sh
 zig build qpk -Doptimize=ReleaseSafe -Dprecompile-metal=false

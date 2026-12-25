@@ -165,4 +165,4 @@ flowchart LR
 
 Each README names the command that tests its own package.
 
-`zig build test -Dprecompile-metal=false` in the repository root runs the CPU tests of all packages, except `quickserve-quicktok-test`. It needs Ruby, Python 3 and the tokenizer code. The [quickserve README](quickserve/README.md#build-it) shows how to download that code.
+`zig build test -Dprecompile-metal=false` in the repository root runs the CPU tests of all packages, except `quickserve-quicktok-test`. It needs Ruby, Python 3 and the tokenizer code. The [quickserve README](quickserve/README.md#build-it-from-source) shows how to download that code.
