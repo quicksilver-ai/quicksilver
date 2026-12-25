@@ -186,6 +186,7 @@ jobs:
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
           scripts/ci/run-test --isolated scripts/ci/test-check-compat-suites.py -v
           scripts/ci/run-test scripts/ci/check-compat-suites.py --check-static
+          scripts/ci/run-test --isolated scripts/ci/test-compat-suites.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           python3 scripts/abi/gen_layout_cases.py --check
@@ -210,7 +211,7 @@ jobs:
     name: macOS CI (CPU, Quickpack, GPU, MLX parity, package-graph)
     needs: [ci-plan, route, seed-mlx-wheel, pr-fast-gate]
     if: ${{ !cancelled() && needs.ci-plan.outputs.run_macos == 'true' }}
-    timeout-minutes: 105
+    timeout-minutes: 165
     runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-ci']) || 'ubuntu-24.04' }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-ci.tsv
@@ -404,6 +405,15 @@ jobs:
         if: ${{ !cancelled() && steps.build-lib-mlx.outcome == 'success' && steps.verify-mlx-wheel.outcome == 'success' }}
         run: python3 scripts/check-gate-runners.py --verify-receipts "${QS_GATE_RECEIPT_FILE}.parity" --runner ci:ci.yml:macos-ci:parity --event "${{ github.event_name }}"
 
+      # The saved MLX-ABI library, not zig-out/lib: the parity step may not have run, and the next step builds a library without the MLX ABI there.
+      # The binding build reads the MLX wheel offline from the cache that the wheel step filled.
+      - name: Run the MLX and oMLX Python test suites (`scripts/ci/compat-suites.sh`, #1484)
+        timeout-minutes: 60
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.build-lib-mlx.outcome == 'success' && steps.verify-mlx-wheel.outcome == 'success' }}
+        run: |
+          bash scripts/ci/compat-suites.sh prepare
+          bash scripts/ci/compat-suites.sh run "$RUNNER_TEMP/lib-mlx/libquicksilver.dylib" "$(mktemp -d "$RUNNER_TEMP/compat-suites.XXXXXX")"
+
       # ---- Phase 3: ext-only library, bindings, backends, toolchain & Metal GPU tests ----
       - name: Build `libquicksilver` (ext-only C ABI, reuses precompiled metallibs)
         id: build-lib-ext
@@ -461,6 +471,7 @@ jobs:
         run: |
           scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
           scripts/ci/run-test scripts/ci/test-run-test.sh
+          scripts/ci/run-test --isolated scripts/ci/test-compat-suites.py -v
 
       - name: Compile kernel groups to Metal metallibs (`check-kernel-groups-aot.sh --metal`)
         timeout-minutes: 10
@@ -718,6 +729,7 @@ jobs:
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
           scripts/ci/run-test --isolated scripts/ci/test-check-compat-suites.py -v
           scripts/ci/run-test scripts/ci/check-compat-suites.py --check-static
+          scripts/ci/run-test --isolated scripts/ci/test-compat-suites.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           python3 scripts/abi/gen_layout_cases.py --check

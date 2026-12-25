@@ -37,6 +37,7 @@ scripts/ci/check-compat-suites.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks
 scripts/ci/check-package-graph-trigger.py	ci:ci.yml:pr-fast-gate	pull_request	ci	-
 scripts/ci/test-check-compat-suites.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/ci/test-ci-path-router.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
+scripts/ci/test-compat-suites.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux,ci:ci.yml:macos-ci:gpu	always	ci	-
 scripts/ci/test-fetch-pinned.sh	ci:ci.yml:macos-ci:gpu	always	ci	-
 scripts/ci/test-gpu-nax-trigger.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/ci/test-package-graph-trigger.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-

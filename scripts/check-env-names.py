@@ -69,6 +69,7 @@ NON_TABLE_EXACT = {
     "QPK_VERSION",
     # CI test harness & host build-tool toggles (outside runtime qsenv)
     "QS_AOT_CACHE_DIR",
+    "QS_COMPAT_SUITES_HOME",
     "QS_GATE_RECEIPT_FILE",
     "QS_GPU_RUNNER_FIXTURE_BIN",
     "QS_REQUIRE_METAL_AOT",

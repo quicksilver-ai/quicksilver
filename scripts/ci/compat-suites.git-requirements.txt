@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Git packages for the MLX and oMLX suites (compat-suites.sh), at the commits that oMLX 0.8.9 names in its pyproject.toml.
+mlx-audio @ git+https://github.com/Neywa-Labs/mlx-audio@a6fd88e302b25cbb65bba75fa95b62f9fe431e56
+mlx-embeddings @ git+https://github.com/Blaizzy/mlx-embeddings@32981fa4e8064ed664b52071789dd18271fe4206
+mlx-lm @ git+https://github.com/ml-explore/mlx-lm@0d4d3d04f8ab7ce4a51e7209e8615755a48ba94d
+mlx-vlm @ git+https://github.com/Neywa-Labs/mlx-vlm@36494b42c7676081aa3c14878b3175b90c2fedf4
