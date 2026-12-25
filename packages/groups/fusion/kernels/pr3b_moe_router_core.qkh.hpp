@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 David Dalcu (mlx-serve, MIT, see packages/groups/fusion/NOTICE).
+// Copyright © 2023-2024 Apple Inc.
+// From mlx-serve (https://github.com/ddalcu/mlx-serve, MIT) router kit kernels and MLX v0.33.0 mlx/backend/metal/kernels/softmax.h (MIT, see THIRD-PARTY-MLX.txt). Changes: refactored into portable KGDAG MoeRouterTopK*Core hooks.
 // Portable C++14 FUS-2 PR 3b MoE router softmax top-K (+ optional shared gate dot) cores (MOE-02).
 // Implements `moeRouterTopK` (`NE=256, NK=8, TG=256, GK=2048, TOUT=bf16`) with exact MLX
 // lowest-expert-id tie-break and sequential bf16 renormalization sum.

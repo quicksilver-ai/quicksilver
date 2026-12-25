@@ -65,7 +65,9 @@ stage_and_check() {
   shift 4
   local stage="$tmp/staged-$name"
   mkdir -p "$stage"
-  tar --exclude=.zig-cache --exclude=zig-out -C "$root" -cf - "$@" LICENSE | tar -C "$stage" -xf -
+  tar --exclude=.zig-cache --exclude=zig-out -C "$root" -cf - "$@" | tar -C "$stage" -xf -
+  test -f "$stage/LICENSE"
+  test -f "$stage/THIRD-PARTY-MLX.txt"
   test ! -e "$stage/packages/quickpack"
   test ! -e "$stage/.git"
   (cd "$stage" && "$ZIG" build --help "-Dtarget=$target" "-Dprecompile-metal=$precompile" -Doptimize=ReleaseFast > "$tmp/help-$name.txt")

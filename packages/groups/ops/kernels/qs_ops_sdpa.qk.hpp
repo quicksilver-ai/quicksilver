@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2024 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/sdpa_vector.h (MIT, see THIRD-PARTY-MLX.txt). Changes: qs_dense_sdpa_mlx_* adapted for QsSdpaParams and D=256 fast path; portable prefill kernel is Quicksilver-authored.
 // Single-owner deterministic Dense GQA SDPA & Portable Flash SDPA Prefill kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
 #include "qs_kernel.h"

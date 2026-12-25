@@ -3,7 +3,7 @@ package:
   version: 0.1.0
   publish: false
   kind: kernel
-  license: Apache-2.0
+  license: Apache-2.0 AND MIT
   language: zig
   description: "Generic composable attention kernel group with mirrored shared, BF16, and INT8 lanes for Apple Metal 4.0 NAX and Metal 3.2 SIMD"
 

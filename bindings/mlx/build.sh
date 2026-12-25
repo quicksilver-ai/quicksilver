@@ -149,7 +149,16 @@ package() {
   cp "$out/wheel/mlx/lib/mlx.metallib" "$pkg/lib/mlx.metallib"
   cp "$core" "$pkg/core$ext"
   local di="$out/$backend/mlx-$version.dist-info"
-  mkdir -p "$di"
+  mkdir -p "$di/licenses"
+  cp "$here/vendor/LICENSE" "$di/licenses/LICENSE-MLX"
+  cp "$here/vendor/NOTICE" "$di/licenses/NOTICE-MLX"
+  cp "$here/vendor/ACKNOWLEDGMENTS.md" "$di/licenses/ACKNOWLEDGMENTS-MLX.md"
+  if [[ $backend == qs ]]; then
+    cp "$repo/LICENSE" "$di/licenses/LICENSE"
+    cp "$repo/THIRD-PARTY-MLX.txt" "$di/licenses/THIRD-PARTY-MLX.txt"
+    cp "$repo/LICENSE" "$pkg/LICENSE"
+    cp "$repo/THIRD-PARTY-MLX.txt" "$pkg/THIRD-PARTY-MLX.txt"
+  fi
   printf 'Metadata-Version: 2.1\nName: mlx\nVersion: %s\nSummary: MLX Python API over the mlx-c ABI (%s)\n' \
     "$version" "$backend" > "$di/METADATA"
   echo mlx > "$di/top_level.txt"

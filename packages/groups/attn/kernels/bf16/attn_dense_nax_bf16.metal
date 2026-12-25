@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2024-2026 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h (MIT, see THIRD-PARTY-MLX.txt and packages/groups/attn/NOTICE). Changes: separate DV support, multi-pass key-range handoff, and score hooks (also adapted from oMLX, https://github.com/jundot/omlx, Apache-2.0).
 // Apple Metal 4.0 NAX BF16 Dense SDPA kernels (`DK in {128, 192, 256}`, `DV in {128, 256}`).
-// Adapted from Apple MLX steel_attention_nax.h (Copyright (c) 2024-2025 Apple Inc., MIT)
-// and oMLX (https://github.com/jundot/omlx, Apache-2.0). See packages/groups/attn/NOTICE.
 // Static threadgroup SRAM <= 8 KiB at WN=2, <= 4 B at WN=1 (within 16 KiB budget).
 // Expects `attn_tiles.h` and `attn_score_hooks.h` to be prepended.
 

@@ -1,6 +1,5 @@
 // Copyright © 2023-2025 Apple Inc.
-// Flattened Stock MLX v0.33.0 indexing header preamble (MIT) for runtime-compiled tail
-// specializations outside the precompiled hot set (#1369).
+// From MLX v0.33.0 mlx/backend/metal/kernels/{utils,reduce_utils,indexing/gather_front,indexing/gather,indexing/gather_axis,indexing/scatter_axis,indexing/scatter}.h (MIT, see THIRD-PARTY-MLX.txt). Changes: flattened preamble for runtime-compiled indexing tail specializations (#1369).
 
 // clang-format off
 #include "mlx/backend/metal/kernels/utils.h"

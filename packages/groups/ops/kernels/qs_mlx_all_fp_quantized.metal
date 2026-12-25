@@ -1,4 +1,4 @@
-// Copyright © 2023-2024 Apple Inc.
-// All of MLX v0.33.0 kernels/fp_quantized.metal (MIT), verbatim from packages/mlx_stock_metal (#1369).
+// Copyright © 2025-2026 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/fp_quantized.metal (MIT, see THIRD-PARTY-MLX.txt). Changes: none.
 
 #include "mlx/backend/metal/kernels/fp_quantized.metal"

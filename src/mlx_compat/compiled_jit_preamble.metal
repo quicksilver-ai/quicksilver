@@ -1,5 +1,5 @@
 // Copyright © 2023-2024 Apple Inc.
-// MLX 0.33.0's operator headers (MIT), flattened: what `Compiled::eval_gpu` puts before a compiled kernel (#1351).
+// From MLX v0.33.0 mlx/backend/metal/kernels/{utils,unary_ops,binary_ops,ternary_ops}.h (MIT, see THIRD-PARTY-MLX.txt). Changes: flattened operator header preamble for compiled JIT kernels (#1351).
 
 // clang-format off
 #include "mlx/backend/metal/kernels/utils.h"
