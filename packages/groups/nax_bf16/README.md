@@ -56,7 +56,7 @@ All of them are in [src/dispatch.zig](src/dispatch.zig).
 
 | Error | What to do |
 | --- | --- |
-| `UnsupportedComposition` | There is no kernel for this combination. Do the last step in a separate operation, or use another main loop or weight format. For several experts, call `encodeMoe`. |
+| `UnsupportedComposition` | There is no kernel for this combination. Do the last step in a separate operation, or use another main loop or weight format. |
 | `UnsupportedOperation` | The GPU has no NAX. |
 | `InvalidShape`, `InvalidDType` | A tensor does not fit the kernel. Check the sizes and the number types. |
 | `OccupancyFloorFailed`, `ThreadgroupSramExceeded` | The compiled kernel does not fit this GPU. Use another kernel. |
