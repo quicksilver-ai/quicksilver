@@ -18438,3 +18438,680 @@ test "gpu: slice write owner (4) lazy 1 MiB mlx_zeros via qsSliceUpdateDonate an
     }
     try ok(@as(c_int, 0), m.mlx_synchronize(s));
 }
+
+test "gpu: #112 deferred evaluation proves zero CB/buffer on lazy-init chains and zero commit before eval/readback" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1120_defe });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const x_vals = [_]f32{ 3.0, 4.0, 0.0, 0.0 };
+    const b_vals = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    const one_vals = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
+    const gx_op = try case.mlxInput("gx", .float32, &.{ 1, 4 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &x_vals } });
+    const gb_op = try case.mlxInput("gb", .float32, &.{ 1, 4 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &b_vals } });
+    const g1_op = try case.mlxInput("g1", .float32, &.{ 1, 4 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &one_vals } });
+    const gw_op = try case.mlxInput("gw", .float32, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &one_vals } });
+
+    const q_vals: [64]f32 = @splat(1.0);
+    const seed_a = (try case.mlxInput("seed_a", .float32, &.{ 1, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &q_vals } })).mlx_arr.?;
+    const lo_arr = (try case.mlxInput("lo", .float32, &.{}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &.{0.0} } })).mlx_arr.?;
+    const hi_arr = (try case.mlxInput("hi", .float32, &.{}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &.{1.0} } })).mlx_arr.?;
+    const init_v = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const step_v = [_]f32{ 0.5, 0.5, 0.5, 0.5 };
+    const step_arr = (try case.mlxInput("step", .float32, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &step_v } })).mlx_arr.?;
+    const init_arr = (try case.mlxInput("init", .float32, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &init_v } })).mlx_arr.?;
+
+    // One 1-element input per GPU dtype for typed eager-graph readback checks.
+    const bf3 = [_]u16{qs.f32ToBf16(3.0)};
+    var scalar_by_dt = std.EnumArray(qs.ext.DType, m.mlx_array).initUndefined();
+    for (std.enums.values(qs.ext.DType)) |dt| {
+        const set: test_operands.ValueSet = switch (dt) {
+            .bool_ => .{ .literal_bool = &.{true} },
+            .uint8 => .{ .literal_u8 = &.{3} },
+            .uint16 => .{ .literal_u16 = &.{3} },
+            .uint32 => .{ .literal_u32 = &.{3} },
+            .uint64 => .{ .literal_u64 = &.{3} },
+            .int8 => .{ .literal_i8 = &.{3} },
+            .int16 => .{ .literal_i16 = &.{3} },
+            .int32 => .{ .literal_i32 = &.{3} },
+            .int64 => .{ .literal_i64 = &.{3} },
+            .float16 => .{ .literal_f16 = &.{3.0} },
+            .float32 => .{ .literal_f32 = &.{3.0} },
+            .bfloat16 => .{ .literal_u16 = &bf3 },
+        };
+        const op = try case.mlxInput(@tagName(dt), dt, &.{1}, .{ .layout = .packed_no_contract, .set = set });
+        scalar_by_dt.set(dt, op.mlx_arr.?);
+    }
+
+    const MemWriter = struct {
+        buf: std.ArrayListUnmanaged(u8) = .empty,
+        fn isOpen(_: ?*anyopaque) callconv(.c) bool { return true; }
+        fn good(_: ?*anyopaque) callconv(.c) bool { return true; }
+        fn tell(p: ?*anyopaque) callconv(.c) usize {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
+            return self.buf.items.len;
+        }
+        fn seek(_: ?*anyopaque, _: i64, _: c_int) callconv(.c) c_int { return 0; }
+        fn read(_: ?*anyopaque, _: [*]u8, _: usize) callconv(.c) usize { return 0; }
+        fn readAt(_: ?*anyopaque, _: [*]u8, _: usize, _: usize) callconv(.c) usize { return 0; }
+        fn write(p: ?*anyopaque, data: [*]const u8, n: usize) callconv(.c) usize {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
+            self.buf.appendSlice(std.testing.allocator, data[0..n]) catch return 0;
+            return n;
+        }
+        fn label(_: ?*anyopaque) callconv(.c) [*:0]const u8 { return "mem_writer"; }
+        fn free(_: ?*anyopaque) callconv(.c) void {}
+        fn vtable() m.mlx_io_vtable {
+            return .{
+                .is_open = isOpen,
+                .good = good,
+                .tell = tell,
+                .seek = seek,
+                .read = read,
+                .read_at_offset = readAt,
+                .write = write,
+                .label = label,
+                .free = free,
+            };
+        }
+    };
+
+    const GraphInputs = struct {
+        x: m.mlx_array,
+        b: m.mlx_array,
+        ones: m.mlx_array,
+        w: m.mlx_array,
+        scalars: *const std.EnumArray(qs.ext.DType, m.mlx_array),
+    };
+    const gin: GraphInputs = .{
+        .x = gx_op.mlx_arr.?,
+        .b = gb_op.mlx_arr.?,
+        .ones = g1_op.mlx_arr.?,
+        .w = gw_op.mlx_arr.?,
+        .scalars = &scalar_by_dt,
+    };
+
+    const Helper = struct {
+        fn idleSync(stream: m.mlx_stream) !struct { sub: u64, active: usize } {
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(stream));
+            try std.testing.expect(!m.streamHasOpenCbForTest());
+            var active: usize = 0;
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active));
+            return .{ .sub = m.streamSubmittedEpochForTest(), .active = active };
+        }
+
+        fn expectLazyZeroWork(arr: m.mlx_array, sub_before: u64, active_before: usize) !void {
+            try std.testing.expect(m.arrayIsLazyForTest(arr));
+            try std.testing.expect(m.arrayTensorForTest(arr).?.mtlBuf() == null);
+            try std.testing.expect(!m.streamHasOpenCbForTest());
+            try std.testing.expectEqual(sub_before, m.streamSubmittedEpochForTest());
+            var active_now: usize = 0;
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_now));
+            try std.testing.expectEqual(active_before, active_now);
+        }
+
+        /// Builds a 3-op GPU graph (`add -> multiply -> rms_norm`) well below FlushPolicy's commit limit
+        /// and asserts it stays in the open CB with zero GPU commit before eval/readback.
+        fn buildUncommittedF32Graph(stream: m.mlx_stream, inp: GraphInputs, sub_before: u64) !m.mlx_array {
+            var t1 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(t1);
+            var t2 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(t2);
+            var out = m.mlx_array_new();
+            errdefer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&t1, inp.x, inp.b, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&t2, t1, inp.ones, stream));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&out, t2, inp.w, 1e-5, stream));
+
+            try std.testing.expect(m.streamHasOpenCbForTest());
+            try std.testing.expectEqual(sub_before, m.streamSubmittedEpochForTest());
+            try std.testing.expect(!m.arrayWritesTerminalForTest(out));
+            return out;
+        }
+
+        /// Builds a 1-element typed GPU op (`add(a, a)` or `logical_or(a, a)` for bool) in the open CB
+        /// and asserts zero GPU commit before eval/readback.
+        fn buildUncommittedTypedScalar(stream: m.mlx_stream, inp: GraphInputs, dt: m.mlx_dtype, sub_before: u64) !m.mlx_array {
+            const a = inp.scalars.get(m.toQsDType(dt) catch unreachable);
+            var out = m.mlx_array_new();
+            errdefer _ = m.mlx_array_free(out);
+            if (dt == .bool_) {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_logical_or(&out, a, a, stream));
+            } else {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, a, a, stream));
+            }
+            try std.testing.expect(m.streamHasOpenCbForTest());
+            try std.testing.expectEqual(sub_before, m.streamSubmittedEpochForTest());
+            try std.testing.expect(!m.arrayWritesTerminalForTest(out));
+            return out;
+        }
+    };
+
+    // ── Part A: Lazy-init producers & chains allocate ZERO buffer, open ZERO CB, commit ZERO work ──
+    {
+        // A1. Unevaluated lazy producers dropped without eval: zeros, ones, arange, random, quantize, file_load->file_cast.
+        const st_path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/lazy_src.safetensors", .{&tmp.sub_path}, 0);
+        defer std.testing.allocator.free(st_path);
+        {
+            const tmap = m.mlx_map_string_to_array_new();
+            defer _ = m.mlx_map_string_to_array_free(tmap);
+            const mmap = m.mlx_map_string_to_string_new();
+            defer _ = m.mlx_map_string_to_string_free(mmap);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(tmap, "w", seed_a));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(st_path.ptr, tmap, mmap));
+        }
+
+        var key = m.mlx_array_new();
+        defer _ = m.mlx_array_free(key);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_key(&key, 42));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(key));
+
+        const base = try Helper.idleSync(s);
+        {
+            const sh = [_]c_int{ 4, 8 };
+            var z = m.mlx_array_new();
+            defer _ = m.mlx_array_free(z);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&z, &sh, 2, .float32, s));
+            try Helper.expectLazyZeroWork(z, base.sub, base.active);
+
+            var o = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&o, &sh, 2, .float32, s));
+            try Helper.expectLazyZeroWork(o, base.sub, base.active);
+
+            var ar = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ar);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&ar, 0.0, 16.0, 1.0, .float32, s));
+            try Helper.expectLazyZeroWork(ar, base.sub, base.active);
+
+            var ru = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ru);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_uniform(&ru, lo_arr, hi_arr, &sh, 2, .float32, key, s));
+            try Helper.expectLazyZeroWork(ru, base.sub, base.active);
+
+            var rn = m.mlx_array_new();
+            defer _ = m.mlx_array_free(rn);
+            const none_arr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(none_arr);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&rn, &sh, 2, .float32, 0.0, 1.0, key, s));
+            try Helper.expectLazyZeroWork(rn, base.sub, base.active);
+
+            // 3-stage lazy chain: file_load -> file_cast -> quant_out (all zero buffer / zero CB / zero commit).
+            var loaded_arrs = m.mlx_map_string_to_array_new();
+            defer _ = m.mlx_map_string_to_array_free(loaded_arrs);
+            var loaded_meta = m.mlx_map_string_to_string_new();
+            defer _ = m.mlx_map_string_to_string_free(loaded_meta);
+            const cpu_s = m.mlx_default_cpu_stream_new();
+            defer _ = m.mlx_stream_free(cpu_s);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_safetensors(&loaded_arrs, &loaded_meta, st_path.ptr, cpu_s));
+            var fw = m.mlx_array_new();
+            defer _ = m.mlx_array_free(fw);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&fw, loaded_arrs, "w"));
+            try Helper.expectLazyZeroWork(fw, base.sub, base.active);
+
+            var fcast = m.mlx_array_new();
+            defer _ = m.mlx_array_free(fcast);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&fcast, fw, .bfloat16, s));
+            try Helper.expectLazyZeroWork(fcast, base.sub, base.active);
+
+            var qvec = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(qvec);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(&qvec, fcast, m.mlx_optional_int.some(64), m.mlx_optional_int.some(4), "affine", none_arr, s));
+            var qw = m.mlx_array_new();
+            defer _ = m.mlx_array_free(qw);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&qw, qvec, 0));
+            try Helper.expectLazyZeroWork(qw, base.sub, base.active);
+        }
+        // Dropping every unevaluated lazy producer above left zero open CB, zero commit, and zero active allocation.
+        try std.testing.expect(!m.streamHasOpenCbForTest());
+        try std.testing.expectEqual(base.sub, m.streamSubmittedEpochForTest());
+        var active_after_drop: usize = 0;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_after_drop));
+        try std.testing.expectEqual(base.active, active_after_drop);
+
+        // A2. Every evaluating & readback entry point triggers materialization of a lazy-init array.
+        const sh1 = [_]c_int{1};
+        // mlx_eval
+        {
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, .float32, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            const v = m.mlx_vector_array_new_value(a);
+            defer _ = m.mlx_vector_array_free(v);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_eval(v));
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+            try std.testing.expect(m.arrayWritesTerminalForTest(a));
+            try std.testing.expectEqual(@as(f32, 1.0), m.mlx_array_data_float32(a).?[0]);
+        }
+        // mlx_async_eval
+        {
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, .float32, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            const v = m.mlx_vector_array_new_value(a);
+            defer _ = m.mlx_vector_array_free(v);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_async_eval(v));
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+            try std.testing.expectEqual(@as(f32, 1.0), m.mlx_array_data_float32(a).?[0]);
+        }
+        // mlx_array_eval
+        {
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, .float32, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(a));
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+            try std.testing.expect(m.arrayWritesTerminalForTest(a));
+            try std.testing.expectEqual(@as(f32, 1.0), m.mlx_array_data_float32(a).?[0]);
+        }
+        // All 12 GPU mlx_array_data_* + mlx_array_data_raw on lazy-init arrays
+        inline for ([_]m.mlx_dtype{
+            .bool_, .uint8, .uint16, .uint32, .uint64,
+            .int8, .int16, .int32, .int64,
+            .float16, .float32, .bfloat16,
+        }) |dt| {
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, dt, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            switch (dt) {
+                .bool_ => try std.testing.expectEqual(true, m.mlx_array_data_bool(a).?[0]),
+                .uint8 => try std.testing.expectEqual(@as(u8, 1), m.mlx_array_data_uint8(a).?[0]),
+                .uint16 => try std.testing.expectEqual(@as(u16, 1), m.mlx_array_data_uint16(a).?[0]),
+                .uint32 => try std.testing.expectEqual(@as(u32, 1), m.mlx_array_data_uint32(a).?[0]),
+                .uint64 => try std.testing.expectEqual(@as(u64, 1), m.mlx_array_data_uint64(a).?[0]),
+                .int8 => try std.testing.expectEqual(@as(i8, 1), m.mlx_array_data_int8(a).?[0]),
+                .int16 => try std.testing.expectEqual(@as(i16, 1), m.mlx_array_data_int16(a).?[0]),
+                .int32 => try std.testing.expectEqual(@as(i32, 1), m.mlx_array_data_int32(a).?[0]),
+                .int64 => try std.testing.expectEqual(@as(i64, 1), m.mlx_array_data_int64(a).?[0]),
+                .float16 => try std.testing.expectEqual(@as(f16, 1.0), m.mlx_array_data_float16(a).?[0]),
+                .float32 => try std.testing.expectEqual(@as(f32, 1.0), m.mlx_array_data_float32(a).?[0]),
+                .bfloat16 => try std.testing.expectEqual(qs.f32ToBf16(1.0), m.mlx_array_data_bfloat16(a).?[0]),
+                else => unreachable,
+            }
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+            try std.testing.expect(m.arrayWritesTerminalForTest(a));
+        }
+        {
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, .uint32, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            const raw_p = m.mlx_array_data_raw(a) orelse return error.NullRawPtr;
+            try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, raw_p[0..4], .little));
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+            try std.testing.expect(m.arrayWritesTerminalForTest(a));
+        }
+        // All 13 mlx_array_item_* on lazy-init arrays
+        inline for ([_]m.mlx_dtype{
+            .bool_, .uint8, .uint16, .uint32, .uint64,
+            .int8, .int16, .int32, .int64,
+            .float16, .float32, .bfloat16,
+        }) |dt| {
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, dt, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            switch (dt) {
+                .bool_ => { var v: bool = false; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_bool(&v, a)); try std.testing.expectEqual(true, v); },
+                .uint8 => { var v: u8 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_uint8(&v, a)); try std.testing.expectEqual(@as(u8, 1), v); },
+                .uint16 => { var v: u16 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_uint16(&v, a)); try std.testing.expectEqual(@as(u16, 1), v); },
+                .uint32 => { var v: u32 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_uint32(&v, a)); try std.testing.expectEqual(@as(u32, 1), v); },
+                .uint64 => { var v: u64 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_uint64(&v, a)); try std.testing.expectEqual(@as(u64, 1), v); },
+                .int8 => { var v: i8 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int8(&v, a)); try std.testing.expectEqual(@as(i8, 1), v); },
+                .int16 => { var v: i16 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int16(&v, a)); try std.testing.expectEqual(@as(i16, 1), v); },
+                .int32 => { var v: i32 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int32(&v, a)); try std.testing.expectEqual(@as(i32, 1), v); },
+                .int64 => { var v: i64 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int64(&v, a)); try std.testing.expectEqual(@as(i64, 1), v); },
+                .float16 => { var v: f16 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float16(&v, a)); try std.testing.expectEqual(@as(f16, 1.0), v); },
+                .float32 => { var v: f32 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v, a)); try std.testing.expectEqual(@as(f32, 1.0), v); },
+                .bfloat16 => { var v: u16 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_bfloat16(&v, a)); try std.testing.expectEqual(qs.f32ToBf16(1.0), v); },
+                else => unreachable,
+            }
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+            try std.testing.expect(m.arrayWritesTerminalForTest(a));
+        }
+        {
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, .float32, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            var v64: f64 = 0.0;
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float64(&v64, a));
+            try std.testing.expectEqual(@as(f64, 1.0), v64);
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+        }
+        // mlx_array_tostring on lazy-init array
+        {
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, .int32, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            var txt = m.mlx_string_new();
+            defer _ = m.mlx_string_free(txt);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_tostring(&txt, a));
+            try std.testing.expect(std.mem.indexOf(u8, std.mem.span(m.mlx_string_data(txt)), "1") != null);
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+            try std.testing.expect(m.arrayWritesTerminalForTest(a));
+        }
+        // mlx_save, mlx_save_writer, mlx_save_safetensors, mlx_save_safetensors_writer on lazy-init arrays
+        {
+            const p_npy = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/lazy.npy", .{&tmp.sub_path}, 0);
+            defer std.testing.allocator.free(p_npy);
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, .float32, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_save(p_npy.ptr, a));
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+            try std.testing.expect(m.arrayWritesTerminalForTest(a));
+        }
+        {
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, .float32, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            var mw: MemWriter = .{};
+            defer mw.buf.deinit(std.testing.allocator);
+            const w = m.mlx_io_writer_new(&mw, MemWriter.vtable());
+            defer _ = m.mlx_io_writer_free(w);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_writer(w, a));
+            try std.testing.expect(mw.buf.items.len >= 16 and std.mem.startsWith(u8, mw.buf.items, "\x93NUMPY"));
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+            try std.testing.expect(m.arrayWritesTerminalForTest(a));
+        }
+        {
+            const p_st = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/lazy_out.safetensors", .{&tmp.sub_path}, 0);
+            defer std.testing.allocator.free(p_st);
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, .float32, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            const tmap = m.mlx_map_string_to_array_new();
+            defer _ = m.mlx_map_string_to_array_free(tmap);
+            const mmap = m.mlx_map_string_to_string_new();
+            defer _ = m.mlx_map_string_to_string_free(mmap);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(tmap, "x", a));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(p_st.ptr, tmap, mmap));
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+            try std.testing.expect(m.arrayWritesTerminalForTest(a));
+        }
+        {
+            const b0 = try Helper.idleSync(s);
+            var a = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh1, 1, .float32, s));
+            try Helper.expectLazyZeroWork(a, b0.sub, b0.active);
+            const tmap = m.mlx_map_string_to_array_new();
+            defer _ = m.mlx_map_string_to_array_free(tmap);
+            const mmap = m.mlx_map_string_to_string_new();
+            defer _ = m.mlx_map_string_to_string_free(mmap);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(tmap, "x", a));
+            var mw: MemWriter = .{};
+            defer mw.buf.deinit(std.testing.allocator);
+            const w = m.mlx_io_writer_new(&mw, MemWriter.vtable());
+            defer _ = m.mlx_io_writer_free(w);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors_writer(w, tmap, mmap));
+            try std.testing.expect(mw.buf.items.len >= 16);
+            try std.testing.expect(!m.arrayIsLazyForTest(a));
+            try std.testing.expect(m.arrayWritesTerminalForTest(a));
+        }
+    }
+
+    // ── Part B: Eager-encoded GPU graph within FlushPolicy stays uncommitted until eval/sync/readback ──
+    {
+        const inv_rms: f32 = 1.0 / @sqrt(@as(f32, 6.25001));
+        const want_g = [_]f32{ 3.0 * inv_rms, 4.0 * inv_rms, 0.0, 0.0 };
+
+        // mlx_eval
+        {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedF32Graph(s, gin, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            const v = m.mlx_vector_array_new_value(out);
+            defer _ = m.mlx_vector_array_free(v);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_eval(v));
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+            const p = m.mlx_array_data_float32(out).?;
+            for (want_g, 0..) |w, i| try std.testing.expectApproxEqAbs(w, p[i], 1e-5);
+        }
+        // mlx_async_eval
+        {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedF32Graph(s, gin, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            const v = m.mlx_vector_array_new_value(out);
+            defer _ = m.mlx_vector_array_free(v);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_async_eval(v));
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            const p = m.mlx_array_data_float32(out).?;
+            for (want_g, 0..) |w, i| try std.testing.expectApproxEqAbs(w, p[i], 1e-5);
+        }
+        // mlx_array_eval
+        {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedF32Graph(s, gin, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+            const p = m.mlx_array_data_float32(out).?;
+            for (want_g, 0..) |w, i| try std.testing.expectApproxEqAbs(w, p[i], 1e-5);
+        }
+        // mlx_synchronize, mlx_synchronize_default, mlx_synchronize_thread_local
+        {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedF32Graph(s, gin, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+        {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedF32Graph(s, gin, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize_default());
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+        {
+            const dev = m.mlx_device_new_type(.gpu, 0);
+            defer _ = m.mlx_device_free(dev);
+            const tls = m.mlx_stream_thread_local_new(dev);
+            defer _ = m.mlx_stream_thread_local_free(tls);
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedF32Graph(s, gin, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize_thread_local(tls));
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+        // All 12 GPU mlx_array_data_* + mlx_array_data_raw on uncommitted GPU results
+        inline for ([_]m.mlx_dtype{
+            .bool_, .uint8, .uint16, .uint32, .uint64,
+            .int8, .int16, .int32, .int64,
+            .float16, .float32, .bfloat16,
+        }) |dt| {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedTypedScalar(s, gin, dt, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            switch (dt) {
+                .bool_ => try std.testing.expectEqual(true, m.mlx_array_data_bool(out).?[0]),
+                .uint8 => try std.testing.expectEqual(@as(u8, 6), m.mlx_array_data_uint8(out).?[0]),
+                .uint16 => try std.testing.expectEqual(@as(u16, 6), m.mlx_array_data_uint16(out).?[0]),
+                .uint32 => try std.testing.expectEqual(@as(u32, 6), m.mlx_array_data_uint32(out).?[0]),
+                .uint64 => try std.testing.expectEqual(@as(u64, 6), m.mlx_array_data_uint64(out).?[0]),
+                .int8 => try std.testing.expectEqual(@as(i8, 6), m.mlx_array_data_int8(out).?[0]),
+                .int16 => try std.testing.expectEqual(@as(i16, 6), m.mlx_array_data_int16(out).?[0]),
+                .int32 => try std.testing.expectEqual(@as(i32, 6), m.mlx_array_data_int32(out).?[0]),
+                .int64 => try std.testing.expectEqual(@as(i64, 6), m.mlx_array_data_int64(out).?[0]),
+                .float16 => try std.testing.expectEqual(@as(f16, 6.0), m.mlx_array_data_float16(out).?[0]),
+                .float32 => try std.testing.expectEqual(@as(f32, 6.0), m.mlx_array_data_float32(out).?[0]),
+                .bfloat16 => try std.testing.expectEqual(qs.f32ToBf16(6.0), m.mlx_array_data_bfloat16(out).?[0]),
+                else => unreachable,
+            }
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+        {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedTypedScalar(s, gin, .uint32, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            const raw_p = m.mlx_array_data_raw(out) orelse return error.NullRawPtr;
+            try std.testing.expectEqual(@as(u32, 6), std.mem.readInt(u32, raw_p[0..4], .little));
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+        // All 13 mlx_array_item_* on uncommitted GPU results
+        inline for ([_]m.mlx_dtype{
+            .bool_, .uint8, .uint16, .uint32, .uint64,
+            .int8, .int16, .int32, .int64,
+            .float16, .float32, .bfloat16,
+        }) |dt| {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedTypedScalar(s, gin, dt, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            switch (dt) {
+                .bool_ => { var v: bool = false; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_bool(&v, out)); try std.testing.expectEqual(true, v); },
+                .uint8 => { var v: u8 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_uint8(&v, out)); try std.testing.expectEqual(@as(u8, 6), v); },
+                .uint16 => { var v: u16 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_uint16(&v, out)); try std.testing.expectEqual(@as(u16, 6), v); },
+                .uint32 => { var v: u32 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_uint32(&v, out)); try std.testing.expectEqual(@as(u32, 6), v); },
+                .uint64 => { var v: u64 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_uint64(&v, out)); try std.testing.expectEqual(@as(u64, 6), v); },
+                .int8 => { var v: i8 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int8(&v, out)); try std.testing.expectEqual(@as(i8, 6), v); },
+                .int16 => { var v: i16 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int16(&v, out)); try std.testing.expectEqual(@as(i16, 6), v); },
+                .int32 => { var v: i32 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int32(&v, out)); try std.testing.expectEqual(@as(i32, 6), v); },
+                .int64 => { var v: i64 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_int64(&v, out)); try std.testing.expectEqual(@as(i64, 6), v); },
+                .float16 => { var v: f16 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float16(&v, out)); try std.testing.expectEqual(@as(f16, 6.0), v); },
+                .float32 => { var v: f32 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&v, out)); try std.testing.expectEqual(@as(f32, 6.0), v); },
+                .bfloat16 => { var v: u16 = 0; try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_bfloat16(&v, out)); try std.testing.expectEqual(qs.f32ToBf16(6.0), v); },
+                else => unreachable,
+            }
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+        {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedTypedScalar(s, gin, .float32, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            var v64: f64 = 0.0;
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float64(&v64, out));
+            try std.testing.expectEqual(@as(f64, 6.0), v64);
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+        // mlx_array_tostring on uncommitted GPU result
+        {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedTypedScalar(s, gin, .int32, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            var txt = m.mlx_string_new();
+            defer _ = m.mlx_string_free(txt);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_tostring(&txt, out));
+            try std.testing.expect(std.mem.indexOf(u8, std.mem.span(m.mlx_string_data(txt)), "6") != null);
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+        // mlx_save, mlx_save_writer, mlx_save_safetensors, mlx_save_safetensors_writer on uncommitted GPU results
+        {
+            const p_npy = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/eager.npy", .{&tmp.sub_path}, 0);
+            defer std.testing.allocator.free(p_npy);
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedF32Graph(s, gin, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_save(p_npy.ptr, out));
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+        {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedF32Graph(s, gin, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            var mw: MemWriter = .{};
+            defer mw.buf.deinit(std.testing.allocator);
+            const w = m.mlx_io_writer_new(&mw, MemWriter.vtable());
+            defer _ = m.mlx_io_writer_free(w);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_writer(w, out));
+            try std.testing.expect(mw.buf.items.len >= 16 and std.mem.startsWith(u8, mw.buf.items, "\x93NUMPY"));
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+        {
+            const p_st = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/eager.safetensors", .{&tmp.sub_path}, 0);
+            defer std.testing.allocator.free(p_st);
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedF32Graph(s, gin, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            const tmap = m.mlx_map_string_to_array_new();
+            defer _ = m.mlx_map_string_to_array_free(tmap);
+            const mmap = m.mlx_map_string_to_string_new();
+            defer _ = m.mlx_map_string_to_string_free(mmap);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(tmap, "y", out));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(p_st.ptr, tmap, mmap));
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+        {
+            const b0 = try Helper.idleSync(s);
+            const out = try Helper.buildUncommittedF32Graph(s, gin, b0.sub);
+            defer _ = m.mlx_array_free(out);
+            const tmap = m.mlx_map_string_to_array_new();
+            defer _ = m.mlx_map_string_to_array_free(tmap);
+            const mmap = m.mlx_map_string_to_string_new();
+            defer _ = m.mlx_map_string_to_string_free(mmap);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(tmap, "y", out));
+            var mw: MemWriter = .{};
+            defer mw.buf.deinit(std.testing.allocator);
+            const w = m.mlx_io_writer_new(&mw, MemWriter.vtable());
+            defer _ = m.mlx_io_writer_free(w);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors_writer(w, tmap, mmap));
+            try std.testing.expect(mw.buf.items.len >= 16);
+            try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+            try std.testing.expect(m.arrayWritesTerminalForTest(out));
+        }
+    }
+
+    // ── Part C: Exceeding FlushPolicy's dispatch limit auto-commits before eval ──
+    {
+        const b0 = try Helper.idleSync(s);
+        var cur = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_set(&cur, init_arr));
+        defer _ = m.mlx_array_free(cur);
+        for (0..60) |_| {
+            var next = m.mlx_array_new();
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&next, cur, step_arr, s));
+            _ = m.mlx_array_free(cur);
+            cur = next;
+        }
+        // 60 dispatches exceeds FlushPolicy's 40/50-dispatch limit, so at least one CB auto-committed.
+        try std.testing.expect(m.streamSubmittedEpochForTest() > b0.sub);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cur));
+        try std.testing.expect(m.arrayWritesTerminalForTest(cur));
+        const p = m.mlx_array_data_float32(cur).?;
+        for (init_v, 0..) |v, i| try std.testing.expectEqual(v + 30.0, p[i]);
+    }
+
+    try case.finish();
+}

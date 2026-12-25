@@ -214,6 +214,83 @@ static void runtime(mlx_device dev) {
     mlx_set_error_handler(NULL,NULL,NULL);
     puts("runtime and custom Metal passed");
 }
+static void ignore_refusal(const char *msg, void *data) { (void)msg; (void)data; }
+static void decode_fixture(void) {
+    // Deterministic MLX-C client fixture: RMSNorm, projection, 4 greedy decode steps,
+    // and one explicit unsupported-path refusal on Metal.
+    const float eps = 1e-5f;
+    const float emb_data[16] = {
+        3.f, 4.f, 0.f, 0.f,
+        0.f, 3.f, 4.f, 0.f,
+        0.f, 0.f, 3.f, 4.f,
+        4.f, 0.f, 0.f, 3.f,
+    };
+    const float norm_w_data[4] = { 1.5f, 0.5f, 1.5f, 0.5f };
+    const float proj_w_data[16] = {
+        0.f, 2.f, 0.f, 0.f,
+        0.f, 0.f, 2.f, 0.f,
+        0.f, 0.f, 0.f, 2.f,
+        2.f, 0.f, 0.f, 0.f,
+    };
+    mlx_array emb = F(emb_data, 4, 4);
+    mlx_array norm_w = F(norm_w_data, 4);
+    mlx_array proj_w = F(proj_w_data, 4, 4);
+    mlx_array h = mlx_array_new(), normed = mlx_array_new(), logits = mlx_array_new(), tok_arr = mlx_array_new();
+
+    uint32_t tok = 0;
+    for (int step = 0; step < 4; ++step) {
+        int32_t cur_id[1] = { (int32_t)tok };
+        mlx_array idx = ARRAY(cur_id, MLX_INT32, 1);
+        OK(mlx_take_axis(&h, emb, idx, 0, stream));
+        OK(mlx_fast_rms_norm(&normed, h, norm_w, eps, stream));
+        OK(mlx_matmul(&logits, normed, proj_w, stream));
+        OK(mlx_argmax_axis(&tok_arr, logits, -1, false, stream));
+
+        // Exact C float32 reference for RMSNorm, projection logits, and greedy token.
+        float ref_norm[4], ref_logits[4];
+        float sum_sq = 0.f;
+        for (int d = 0; d < 4; ++d) {
+            float v = emb_data[tok * 4 + d];
+            sum_sq += v * v;
+        }
+        float inv_rms = 1.f / sqrtf(sum_sq * 0.25f + eps);
+        for (int d = 0; d < 4; ++d) {
+            ref_norm[d] = emb_data[tok * 4 + d] * inv_rms * norm_w_data[d];
+        }
+        uint32_t want_tok = 0;
+        for (int c = 0; c < 4; ++c) {
+            float acc = 0.f;
+            for (int d = 0; d < 4; ++d) acc += ref_norm[d] * proj_w_data[d * 4 + c];
+            ref_logits[c] = acc;
+            if (acc > ref_logits[want_tok]) want_tok = (uint32_t)c;
+        }
+        check(normed, ref_norm, 4);
+        check(logits, ref_logits, 4);
+        uint32_t got_tok = 99;
+        OK(mlx_array_item_uint32(&got_tok, tok_arr));
+        assert(got_tok == want_tok);
+        tok = got_tok;
+        release(idx);
+    }
+
+    // Unsupported-path refusal on Metal: CUDA custom kernel apply must fail closed.
+    mlx_vector_string empty_names = mlx_vector_string_new();
+    mlx_vector_array empty_in = mlx_vector_array_new(), cuda_out = mlx_vector_array_new();
+    mlx_fast_cuda_kernel_config cuda_cfg = mlx_fast_cuda_kernel_config_new();
+    mlx_set_error_handler(ignore_refusal, NULL, NULL);
+    mlx_fast_cuda_kernel cuda_k = mlx_fast_cuda_kernel_new("qs_cuda_unsupported", empty_names, empty_names, "", "", true, 0);
+    assert(mlx_fast_cuda_kernel_apply(&cuda_out, cuda_k, empty_in, cuda_cfg, stream) != 0);
+    mlx_set_error_handler(NULL, NULL, NULL);
+    mlx_fast_cuda_kernel_free(cuda_k);
+    mlx_fast_cuda_kernel_config_free(cuda_cfg);
+    OK(mlx_vector_array_free(cuda_out));
+    OK(mlx_vector_array_free(empty_in));
+    OK(mlx_vector_string_free(empty_names));
+
+    release(tok_arr); release(logits); release(normed); release(h);
+    release(proj_w); release(norm_w); release(emb);
+    puts("decode fixture and refusal passed");
+}
 int main(void) {
     setbuf(stdout,NULL);
     mlx_device dev=mlx_device_new_type(MLX_GPU,0);
@@ -223,7 +300,7 @@ int main(void) {
     bool nax=false;
     OK(mlx_metal_is_nax_available(&nax));
     printf("Metal stream, NAX=%d\n",nax);
-    normalization();sampling();fp8();gated();matrices();runtime(dev);
+    normalization();sampling();fp8();gated();matrices();runtime(dev);decode_fixture();
     OK(mlx_synchronize_default());
     OK(mlx_stream_free(stream));OK(mlx_stream_free(gpu));OK(mlx_device_free(dev));
     return 0;

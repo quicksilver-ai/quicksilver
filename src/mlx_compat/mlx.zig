@@ -41,13 +41,9 @@ pub const stock_fft = @import("stock_fft.zig");
 pub const stock_binary = @import("stock_binary.zig");
 pub const stock_copy = @import("stock_copy.zig");
 pub const stock_slicing = @import("stock_slicing.zig");
+const abi_types = @import("abi_types.zig");
 
-pub const mlx_fft_norm = enum(c_int) {
-    backward = 0,
-    ortho = 1,
-    forward = 2,
-    _,
-};
+pub const mlx_fft_norm = abi_types.mlx_fft_norm;
 
 // Forwarded #1369 exports (implementations in `random_ext.zig`, `ops_compositions.zig`, `linalg.zig`, `stock_fft.zig`).
 pub fn mlx_fft_fftn(res: *mlx_array, a: mlx_array, n: ?[*]const c_int, n_num: usize, axes: ?[*]const c_int, axes_num: usize, norm: mlx_fft_norm, s: mlx_stream) callconv(.c) c_int { return stock_fft.mlx_fft_fftn(res, a, n, n_num, axes, axes_num, norm, s); }
@@ -136,99 +132,34 @@ pub const abi_order: root.MathOrder = .mlx;
 /// their `main` math modes in both `.fast_lossless` and `.mlx`.
 pub const abi_caller: root.types.MathCaller = .mlx_abi;
 
-// ── Exact `mlx-c` ABI Types (matching `include/mlx/c/*.h`) ───────────────────
+// ── Exact `mlx-c` ABI Types (single owner: `src/mlx_compat/abi_types.zig`) ──
 
-pub const mlx_array = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_stream = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_device = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_device_info = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_string = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_vector_array = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_vector_string = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_closure = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_compile_cache = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_map_string_to_array = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_map_string_to_string = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_map_string_to_array_iterator = extern struct { ctx: ?*anyopaque = null, map_ctx: ?*anyopaque = null };
-pub const mlx_map_string_to_string_iterator = extern struct { ctx: ?*anyopaque = null, map_ctx: ?*anyopaque = null };
-pub const mlx_fast_metal_kernel = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_fast_metal_kernel_config = extern struct { ctx: ?*anyopaque = null };
-
-pub const mlx_fast_cuda_kernel = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_fast_cuda_kernel_config = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_io_reader = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_io_writer = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_io_vtable = extern struct {
-    is_open: *const fn (?*anyopaque) callconv(.c) bool,
-    good: *const fn (?*anyopaque) callconv(.c) bool,
-    tell: *const fn (?*anyopaque) callconv(.c) usize,
-    seek: *const fn (?*anyopaque, i64, c_int) callconv(.c) c_int,
-    read: *const fn (?*anyopaque, [*]u8, usize) callconv(.c) usize,
-    read_at_offset: *const fn (?*anyopaque, [*]u8, usize, usize) callconv(.c) usize,
-    write: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) usize,
-    label: *const fn (?*anyopaque) callconv(.c) [*:0]const u8,
-    free: *const fn (?*anyopaque) callconv(.c) void,
-};
-
-pub const mlx_error_handler_func = ?*const fn ([*:0]const u8, ?*anyopaque) callconv(.c) void;
-
-pub const mlx_device_type = enum(c_int) {
-    cpu = 0,
-    gpu = 1,
-};
-
-pub const mlx_dtype = enum(c_int) {
-    bool_ = 0,
-    uint8 = 1,
-    uint16 = 2,
-    uint32 = 3,
-    uint64 = 4,
-    int8 = 5,
-    int16 = 6,
-    int32 = 7,
-    int64 = 8,
-    float16 = 9,
-    float32 = 10,
-    float64 = 11,
-    bfloat16 = 12,
-    complex64 = 13,
-};
-
-pub const mlx_optional_int = extern struct {
-    value: c_int = 0,
-    has_value: bool = false,
-
-    pub fn none() mlx_optional_int {
-        return .{ .value = 0, .has_value = false };
-    }
-    pub fn some(v: c_int) mlx_optional_int {
-        return .{ .value = v, .has_value = true };
-    }
-};
-
-pub const mlx_optional_float = extern struct {
-    value: f32 = 0,
-    has_value: bool = false,
-
-    pub fn none() mlx_optional_float {
-        return .{ .value = 0, .has_value = false };
-    }
-    pub fn some(v: f32) mlx_optional_float {
-        return .{ .value = v, .has_value = true };
-    }
-};
-
-pub const mlx_optional_dtype = extern struct {
-    value: mlx_dtype = .float32,
-    has_value: bool = false,
-
-    pub fn none() mlx_optional_dtype {
-        return .{ .value = .float32, .has_value = false };
-    }
-    pub fn some(v: mlx_dtype) mlx_optional_dtype {
-        return .{ .value = v, .has_value = true };
-    }
-};
+pub const mlx_array = abi_types.mlx_array;
+pub const mlx_stream = abi_types.mlx_stream;
+pub const mlx_device = abi_types.mlx_device;
+pub const mlx_device_info = abi_types.mlx_device_info;
+pub const mlx_string = abi_types.mlx_string;
+pub const mlx_vector_array = abi_types.mlx_vector_array;
+pub const mlx_vector_string = abi_types.mlx_vector_string;
+pub const mlx_closure = abi_types.mlx_closure;
+pub const mlx_compile_cache = abi_types.mlx_compile_cache;
+pub const mlx_map_string_to_array = abi_types.mlx_map_string_to_array;
+pub const mlx_map_string_to_string = abi_types.mlx_map_string_to_string;
+pub const mlx_map_string_to_array_iterator = abi_types.mlx_map_string_to_array_iterator;
+pub const mlx_map_string_to_string_iterator = abi_types.mlx_map_string_to_string_iterator;
+pub const mlx_fast_metal_kernel = abi_types.mlx_fast_metal_kernel;
+pub const mlx_fast_metal_kernel_config = abi_types.mlx_fast_metal_kernel_config;
+pub const mlx_fast_cuda_kernel = abi_types.mlx_fast_cuda_kernel;
+pub const mlx_fast_cuda_kernel_config = abi_types.mlx_fast_cuda_kernel_config;
+pub const mlx_io_reader = abi_types.mlx_io_reader;
+pub const mlx_io_writer = abi_types.mlx_io_writer;
+pub const mlx_io_vtable = abi_types.mlx_io_vtable;
+pub const mlx_error_handler_func = abi_types.mlx_error_handler_func;
+pub const mlx_device_type = abi_types.mlx_device_type;
+pub const mlx_dtype = abi_types.mlx_dtype;
+pub const mlx_optional_int = abi_types.mlx_optional_int;
+pub const mlx_optional_float = abi_types.mlx_optional_float;
+pub const mlx_optional_dtype = abi_types.mlx_optional_dtype;
 
 pub fn toQsDType(dt: mlx_dtype) ext.Error!ext.DType {
     return switch (dt) {
@@ -8145,7 +8076,7 @@ pub fn mlx_stream_free(_: mlx_stream) callconv(.c) c_int {
     return 0;
 }
 
-pub const mlx_stream_thread_local = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_stream_thread_local = abi_types.mlx_stream_thread_local;
 
 /// Gives each thread its own stream (`mlx_stream_from_thread_local`), as stock does.
 pub fn mlx_stream_thread_local_new(dev: mlx_device) callconv(.c) mlx_stream_thread_local {
@@ -36530,6 +36461,21 @@ pub fn streamSubmittedEpochForTest() u64 {
     const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return 0;
     defer lease.release();
     return lease.rt.streams[0].submitted_epoch.load(.acquire);
+}
+
+/// Test-only helper: true iff stream 0 currently has an open (unsubmitted) command buffer.
+pub fn streamHasOpenCbForTest() bool {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return false;
+    defer lease.release();
+    return lease.rt.streams[0].currentOpenEpochFast() != EPOCH_NONE;
+}
+
+/// Test-only helper: true iff `arr`'s root box is still an unmaterialized `.lazy_init` node.
+pub fn arrayIsLazyForTest(arr: mlx_array) bool {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const box = deviceBoxFromArr("arrayIsLazyForTest", arr) orelse return false;
+    return box.isLazy();
 }
 
 /// Test-only helper: true when every GPU write to `arr` (its root box) is terminal on stream 0,
