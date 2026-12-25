@@ -20,6 +20,11 @@ The 4-wide virtual-thread softmax reduction tree in
 `kernels/pr3b_moe_router_core.qkh.hpp` replicates MLX `softmax_single_row`
 (`mlx/backend/metal/kernels/softmax.h`).
 
+`kernels/mlx_compiled_cores.qkh.hpp` and `kernels/mlx_compiled_hooks.qkh.hpp`
+adapt MLX v0.33.0 compiled Metal schedules and invoke its vendored operator
+functors (`mlx/backend/metal/kernels/utils.h`, `unary_ops.h`, `binary_ops.h`,
+`ternary_ops.h`).
+
 --------------------------------------------------------------------------------
 MIT License Text (applies to MIT-licensed upstream components above):
 

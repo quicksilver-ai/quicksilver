@@ -114,10 +114,14 @@ typedef atomic_uint        qs_atomic_u32;
     , uint  qs_sgi    [[simdgroup_index_in_threadgroup]]
 #define QS_METAL_MIN_TIDX_PASS_ATTRS , qs_tgid3, qs_tflat, qs_lane, qs_sgi
 // Exact-attribute Metal parameter macros for verbatim-AIR portable kernels (empty on CUDA/HIP).
+#define QS_METAL_GRID1_ATTRS \
+    , uint qs_gid1 [[thread_position_in_grid]]
+#define QS_METAL_GRID1_PASS_ATTRS , qs_gid1
 #define QS_METAL_GRID2_ATTRS \
     , uint2 qs_gid2 [[thread_position_in_grid]]
 #define QS_METAL_GRID3_ATTRS \
     , uint3 qs_gid3 [[thread_position_in_grid]]
+#define QS_METAL_GRID3_PASS_ATTRS , qs_gid3
 #define QS_METAL_TG1_TID_ATTRS \
     , uint qs_tg1 [[threadgroup_position_in_grid]] \
     , uint qs_tflat [[thread_index_in_threadgroup]]
@@ -147,6 +151,7 @@ typedef atomic_uint        qs_atomic_u32;
 #define QS_BLOCK_DIM_Y()      (qs_lsize3.y)
 #define QS_HW_LANE_ID()       (qs_lane)
 #define QS_HW_WARP_ID()       (qs_sgi)
+#define QS_GRID1_X()          (qs_gid1)
 #define QS_GRID2_X()          (qs_gid2.x)
 #define QS_GRID2_Y()          (qs_gid2.y)
 #define QS_GRID3_X()          (qs_gid3.x)
@@ -256,13 +261,17 @@ typedef qs_u32             qs_atomic_u32;
 #define QS_METAL_MIN_PASS_ATTRS
 #define QS_METAL_MIN_TIDX_ATTRS
 #define QS_METAL_MIN_TIDX_PASS_ATTRS
+#define QS_METAL_GRID1_ATTRS
+#define QS_METAL_GRID1_PASS_ATTRS
 #define QS_METAL_GRID2_ATTRS
 #define QS_METAL_GRID3_ATTRS
+#define QS_METAL_GRID3_PASS_ATTRS
 #define QS_METAL_TG1_TID_ATTRS
 #define QS_METAL_TG1_TID_LANE_SG_ATTRS
 #define QS_METAL_TG1_LANE_ATTRS
 #define QS_METAL_TG2_LANE_ATTRS
 #define QS_METAL_TG3_LANE_ATTRS
+#define QS_GRID1_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_GRID2_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_GRID2_Y()          (QS_BLOCK_IDX_Y() * QS_BLOCK_DIM_Y() + QS_THREAD_IDX_Y())
 #define QS_GRID3_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
@@ -773,6 +782,28 @@ QS_STATIC_ASSERT(sizeof(qs_u64) == 8, "qs_u64 must be 8 bytes");
 QS_STATIC_ASSERT(sizeof(qs_i64) == 8, "qs_i64 must be 8 bytes");
 QS_STATIC_ASSERT(sizeof(qs_bf16) == 2, "qs_bf16 must be 2 bytes");
 QS_STATIC_ASSERT(sizeof(qs_f16) == 2, "qs_f16 must be 2 bytes");
+
+// Portable aligned vector register structs for KGDAG `ValueType.vec` hooks (lanes in {4, 8, 16}).
+struct alignas(8) qs_bf16x4 {
+    qs_bf16 v[4];
+};
+struct alignas(16) qs_bf16x8 {
+    qs_bf16 v[8];
+};
+struct alignas(16) qs_f32x4 {
+    float v[4];
+};
+struct alignas(16) qs_u32x4 {
+    qs_u32 v[4];
+};
+struct alignas(16) qs_u8x16 {
+    qs_u8 v[16];
+};
+QS_STATIC_ASSERT(sizeof(qs_bf16x4) == 8u && alignof(qs_bf16x4) == 8u, "qs_bf16x4 layout");
+QS_STATIC_ASSERT(sizeof(qs_bf16x8) == 16u && alignof(qs_bf16x8) == 16u, "qs_bf16x8 layout");
+QS_STATIC_ASSERT(sizeof(qs_f32x4) == 16u && alignof(qs_f32x4) == 16u, "qs_f32x4 layout");
+QS_STATIC_ASSERT(sizeof(qs_u32x4) == 16u && alignof(qs_u32x4) == 16u, "qs_u32x4 layout");
+QS_STATIC_ASSERT(sizeof(qs_u8x16) == 16u && alignof(qs_u8x16) == 16u, "qs_u8x16 layout");
 
 // Bit-identical BF16/FP16 conversions across Metal, CUDA, and AMD (RNE + exact quiet-NaN payload).
 // Policy (#922 PD9):

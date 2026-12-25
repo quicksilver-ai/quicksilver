@@ -4,11 +4,10 @@
 //!
 //! Pure decision module: knows nothing about GPU buffers, encoders, or Metal pipelines.
 //! Matches recorded elementwise tapes against the fixed prebuilt activation table
-//! (`packages/groups/ops/kernels/qs_mlx_compiled_act.metal`).
+//! (`packages/groups/fusion/src/mlx_compiled_graphs.zig`, `src/mlx_compat/kgdag_compiled.zig`).
 
 const std = @import("std");
 const ext = @import("../ext/root.zig");
-const stock_binary = @import("stock_binary.zig");
 
 pub const MAX_TAPE_NODES: usize = 32;
 pub const MAX_TAPE_INPUTS: usize = 16;
@@ -60,21 +59,21 @@ pub const TapeNode = struct {
     rhs: ?Operand = null,
 };
 
-/// Single authoritative list of prebuilt fused chains for `mlx_compile`.
+/// Single authoritative list of prebuilt fused chains for `mlx_compile` (all built via KGDAG).
 pub const ChainKind = enum(u8) {
-    // 1-input activations (qs_mlx_compiled_act.metal)
+    // 1-input activations
     silu,
     gelu,
     gelu_approx,
     gelu_approx_plain,
     gelu_fast_approx,
-    // 2-input gated activations (qs_mlx_compiled_act.metal; in0 = gate, in1 = x)
+    // 2-input gated activations (in0 = gate, in1 = x)
     swiglu,
     geglu,
     geglu_plain,
     geglu_exact,
     geglu_fast,
-    // Extra 1-input activations & Qwen4 hc_act (qs_mlx_compiled_extra.metal)
+    // Extra 1-input activations & Qwen4 hc_act
     relu,
     relu2,
     relu6,
@@ -86,7 +85,7 @@ pub const ChainKind = enum(u8) {
     hard_tanh,
     celu1,
     hc_act,
-    // Qwen3.5 GDN & GPT-OSS chains (qs_mlx_compiled_extra.metal)
+    // Qwen3.5 GDN & GPT-OSS chains
     swiglu_f32,
     swiglu_oai,
     gdn_g,
@@ -96,41 +95,6 @@ pub const ChainKind = enum(u8) {
         return switch (self) {
             .swiglu, .swiglu_f32, .swiglu_oai, .geglu, .geglu_plain, .geglu_exact, .geglu_fast => true,
             else => false,
-        };
-    }
-
-    pub fn stockUnaryOpName(self: ChainKind) ?[]const u8 {
-        return switch (self) {
-            .silu => "FusedSilu",
-            .gelu => "FusedGelu",
-            .gelu_approx => "FusedGeluApprox",
-            .gelu_approx_plain => "FusedGeluApproxPlain",
-            .gelu_fast_approx => "FusedGeluFastApprox",
-            .relu => "FusedRelu",
-            .relu2 => "FusedRelu2",
-            .relu6 => "FusedRelu6",
-            .softplus => "FusedSoftplus",
-            .log_sigmoid => "FusedLogSigmoid",
-            .softsign => "FusedSoftsign",
-            .mish => "FusedMish",
-            .hardswish => "FusedHardswish",
-            .hard_tanh => "FusedHardTanh",
-            .celu1 => "FusedCelu1",
-            .hc_act => "FusedHcAct",
-            else => null,
-        };
-    }
-
-    pub fn stockBinaryOp(self: ChainKind) ?stock_binary.BinaryOp {
-        return switch (self) {
-            .swiglu => .fused_swiglu,
-            .swiglu_f32 => .fused_swiglu_f32,
-            .swiglu_oai => .fused_swiglu_oai,
-            .geglu => .fused_geglu,
-            .geglu_plain => .fused_geglu_plain,
-            .geglu_exact => .fused_geglu_exact,
-            .geglu_fast => .fused_geglu_fast,
-            else => null,
         };
     }
 };

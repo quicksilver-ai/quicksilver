@@ -101,8 +101,8 @@ jobs:
       - name: Run native Quickpack and Quickdevice tests
         run: |
           test "$(zig version)" = 0.17.1
-          zig build quickpack-test
-          zig build quickdevice-test
+          zig build quickpack-test --test-timeout 30m
+          zig build quickdevice-test --test-timeout 30m
           scripts/ci/run-test scripts/check-qpk-recovery.sh
       - name: Rehearse binary and source installation
         run: |

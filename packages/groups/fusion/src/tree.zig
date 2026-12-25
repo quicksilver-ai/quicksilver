@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const c = @import("contract.zig");
+const mlx_references = @import("mlx_references.zig");
 
 /// Runtime execution context passed through composed `cpu_ref` composition-order runners.
 pub const CpuRefContext = struct {
@@ -80,12 +81,136 @@ pub const GemvSlotContracts = struct {
     store: c.SlotContract,
 };
 
+/// Optional pre-core coordinate/offset transform slots on a GEMV/Matmul core (zero defaults).
+/// Orthogonal to value loaders: each `index_map` hook maps coordinates to a `u32`/`i32` index/offset.
+pub const GemvIndexSlots = struct {
+    lhs_index: ?*const KernelNode,
+    rhs_index: ?*const KernelNode,
+
+    pub const none: GemvIndexSlots = .{
+        .lhs_index = null,
+        .rhs_index = null,
+    };
+};
+
+pub const GemvIndexSlotContracts = struct {
+    lhs_index: c.SlotContract,
+    rhs_index: c.SlotContract,
+
+    pub const default_contracts: GemvIndexSlotContracts = .{
+        .lhs_index = DEFAULT_INDEX_SLOT_CONTRACT,
+        .rhs_index = DEFAULT_INDEX_SLOT_CONTRACT,
+    };
+};
+
+const INDEX_SLOT_DTYPES = [_]c.DType{ .uint8, .int8, .uint16, .int16, .uint32, .int32, .uint64, .int64, .float32, .bfloat16 };
+const INDEX_SLOT_TILES = [_]c.TileShape{
+    .{ .m = 1, .n = 64, .k = 16 },
+    .{ .m = 16, .n = 16, .k = 16 },
+    .{ .m = 64, .n = 64, .k = 32 },
+    .{ .m = 64, .n = 64, .k = 64 },
+    .{ .m = 64, .n = 128, .k = 64 },
+    .{ .m = 128, .n = 64, .k = 64 },
+    .{ .m = 128, .n = 128, .k = 64 },
+};
+const INDEX_SLOT_TYPE_PAIRS = [_]c.TypePair{
+    .{ .in = .{ .dtype = .uint32 }, .out = .{ .dtype = .uint32 } },
+    .{ .in = .{ .dtype = .int32 }, .out = .{ .dtype = .int32 } },
+    .{ .in = .{ .dtype = .uint32 }, .out = .{ .dtype = .int32 } },
+    .{ .in = .{ .dtype = .int32 }, .out = .{ .dtype = .uint32 } },
+};
+
+pub const DEFAULT_INDEX_SLOT_CONTRACT: c.SlotContract = .{
+    .accepted_granularity = .element,
+    .accepted_tiles = &INDEX_SLOT_TILES,
+    .accepted_type_pairs = &INDEX_SLOT_TYPE_PAIRS,
+    .accepted_width_ratio = .{ .in_width = 1, .out_width = 1 },
+    .accepted_transforms = c.TransformSet.only_none,
+    .available_context = .{
+        .row_idx = true,
+        .col_idx = true,
+        .k_idx = true,
+        .batch_idx = true,
+        .group_idx = true,
+        .lane_idx = true,
+        .warp_idx = true,
+        .row_len = true,
+        .head_idx = true,
+    },
+    .operand_constraints = .{
+        .allowed_value_types = .{ .dtypes = &INDEX_SLOT_DTYPES, .quants = &.{} },
+        .allowed_addr_spaces = .{ .device_global = true, .constant = true, .threadgroup = false },
+        .allowed_index_domains = .{
+            .element = true,
+            .row = true,
+            .col = true,
+            .block = true,
+            .group = true,
+            .tile = true,
+            .flat_param = true,
+            .indexed_list = true,
+            .mask = true,
+            .stencil_state = false,
+        },
+        .max_buffers = 4,
+    },
+    .supports_load_before_prologue = false,
+};
+
+/// Explicit slot-consumption mask declared by a `GemvCore` or `MatmulCore` (zero defaults).
+/// `validateGraph` refuses any populated slot whose bit is `false`, preventing cores from
+/// silently ignoring attached hooks or store prologue/epilogue chains.
+pub const GemvConsumedSlots = struct {
+    act_prepass: bool,
+    act: bool,
+    k_fold: bool,
+    store_chain: bool,
+    lhs_index: bool,
+    rhs_index: bool,
+
+    pub const standard: GemvConsumedSlots = .{
+        .act_prepass = true,
+        .act = true,
+        .k_fold = true,
+        .store_chain = true,
+        .lhs_index = false,
+        .rhs_index = false,
+    };
+
+    pub const direct_matmul: GemvConsumedSlots = .{
+        .act_prepass = false,
+        .act = true,
+        .k_fold = false,
+        .store_chain = false,
+        .lhs_index = false,
+        .rhs_index = false,
+    };
+};
+
+/// Explicit slot-consumption mask declared by a `MapCore` (zero defaults).
+pub const MapConsumedSlots = struct {
+    store_chain: bool,
+    src_index: bool,
+    dst_index: bool,
+
+    pub const standard: MapConsumedSlots = .{
+        .store_chain = true,
+        .src_index = false,
+        .dst_index = false,
+    };
+};
+
 pub const GemvCore = struct {
     id: []const u8,
     contract: c.NodeContract,
     operand_constraints: c.OperandConstraints,
+    smem_bytes: u32,
+    metal_std: c.MetalStd,
+    consumed_slots: GemvConsumedSlots,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
+    index_slots: GemvIndexSlots,
+    index_slot_contracts: GemvIndexSlotContracts,
     slots: GemvSlots,
     slot_contracts: GemvSlotContracts,
 
@@ -102,12 +227,95 @@ pub const GemvCore = struct {
             .id = id,
             .contract = contract,
             .operand_constraints = operand_constraints,
+            .smem_bytes = 0,
+            .metal_std = .metal3_2,
+            .consumed_slots = GemvConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
+            .index_slots = GemvIndexSlots.none,
+            .index_slot_contracts = GemvIndexSlotContracts.default_contracts,
             .slots = gemv_slots,
             .slot_contracts = gemv_slot_contracts,
         };
     }
+
+    pub fn initWithSmem(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        smem_bytes: u32,
+        metal_std: c.MetalStd,
+        consumed_slots: GemvConsumedSlots,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        gemv_slots: GemvSlots,
+        gemv_slot_contracts: GemvSlotContracts,
+    ) GemvCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .smem_bytes = smem_bytes,
+            .metal_std = metal_std,
+            .consumed_slots = consumed_slots,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .index_slots = GemvIndexSlots.none,
+            .index_slot_contracts = GemvIndexSlotContracts.default_contracts,
+            .slots = gemv_slots,
+            .slot_contracts = gemv_slot_contracts,
+        };
+    }
+
+    pub fn initWithIndex(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        metal_std: c.MetalStd,
+        consumed_slots: GemvConsumedSlots,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        index_slots: GemvIndexSlots,
+        index_slot_contracts: GemvIndexSlotContracts,
+        gemv_slots: GemvSlots,
+        gemv_slot_contracts: GemvSlotContracts,
+    ) GemvCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .smem_bytes = 0,
+            .metal_std = metal_std,
+            .consumed_slots = consumed_slots,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .index_slots = index_slots,
+            .index_slot_contracts = index_slot_contracts,
+            .slots = gemv_slots,
+            .slot_contracts = gemv_slot_contracts,
+        };
+    }
+};
+
+/// Optional pre-core coordinate/offset transform slots on a Map core (zero defaults).
+pub const MapIndexSlots = struct {
+    src_index: ?*const KernelNode,
+    dst_index: ?*const KernelNode,
+
+    pub const none: MapIndexSlots = .{
+        .src_index = null,
+        .dst_index = null,
+    };
+};
+
+pub const MapIndexSlotContracts = struct {
+    src_index: c.SlotContract,
+    dst_index: c.SlotContract,
+
+    pub const default_contracts: MapIndexSlotContracts = .{
+        .src_index = DEFAULT_INDEX_SLOT_CONTRACT,
+        .dst_index = DEFAULT_INDEX_SLOT_CONTRACT,
+    };
 };
 
 /// Named slots on a Map core (standalone decode = `MapCore{ .in = LoaderTree, .store = Store }`).
@@ -129,8 +337,11 @@ pub const MapCore = struct {
     smem_decls: []const c.SmemArrayDecl,
     metal_attrs: c.MetalAttrProfile,
     metal_std: c.MetalStd,
+    consumed_slots: MapConsumedSlots,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
+    index_slots: MapIndexSlots,
+    index_slot_contracts: MapIndexSlotContracts,
     slots: MapSlots,
     slot_contracts: MapSlotContracts,
 
@@ -151,8 +362,11 @@ pub const MapCore = struct {
             .smem_decls = &.{},
             .metal_attrs = .full,
             .metal_std = .metal3_2,
+            .consumed_slots = MapConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
+            .index_slots = MapIndexSlots.none,
+            .index_slot_contracts = MapIndexSlotContracts.default_contracts,
             .slots = map_slots,
             .slot_contracts = map_slot_contracts,
         };
@@ -176,8 +390,11 @@ pub const MapCore = struct {
             .smem_decls = &.{},
             .metal_attrs = .minimal,
             .metal_std = .metal3_2,
+            .consumed_slots = MapConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
+            .index_slots = MapIndexSlots.none,
+            .index_slot_contracts = MapIndexSlotContracts.default_contracts,
             .slots = map_slots,
             .slot_contracts = map_slot_contracts,
         };
@@ -202,8 +419,11 @@ pub const MapCore = struct {
             .smem_decls = smem_decls,
             .metal_attrs = metal_attrs,
             .metal_std = .metal3_2,
+            .consumed_slots = MapConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
+            .index_slots = MapIndexSlots.none,
+            .index_slot_contracts = MapIndexSlotContracts.default_contracts,
             .slots = map_slots,
             .slot_contracts = map_slot_contracts,
         };
@@ -231,6 +451,42 @@ pub const MapCore = struct {
             .metal_std = .metal4_0,
             .cpu_ref = cpu_ref,
             .impls = impls,
+            .index_slots = MapIndexSlots.none,
+            .index_slot_contracts = MapIndexSlotContracts.default_contracts,
+            .slots = map_slots,
+            .slot_contracts = map_slot_contracts,
+        };
+    }
+
+    pub fn initWithIndex(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        smem_bytes: u32,
+        smem_decls: []const c.SmemArrayDecl,
+        metal_attrs: c.MetalAttrProfile,
+        metal_std: c.MetalStd,
+        consumed_slots: MapConsumedSlots,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        index_slots: MapIndexSlots,
+        index_slot_contracts: MapIndexSlotContracts,
+        map_slots: MapSlots,
+        map_slot_contracts: MapSlotContracts,
+    ) MapCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .smem_bytes = smem_bytes,
+            .smem_decls = smem_decls,
+            .metal_attrs = metal_attrs,
+            .metal_std = metal_std,
+            .consumed_slots = consumed_slots,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .index_slots = index_slots,
+            .index_slot_contracts = index_slot_contracts,
             .slots = map_slots,
             .slot_contracts = map_slot_contracts,
         };
@@ -268,8 +524,11 @@ pub const MatmulCore = struct {
     /// (e.g. W8A16 consuming `int8` weights with `bfloat16` activations). When `null`,
     /// `.weight` must output `core_tp.out` or `core_tp.in`.
     weight_value_type: ?c.ValueType,
+    consumed_slots: GemvConsumedSlots,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
+    index_slots: GemvIndexSlots,
+    index_slot_contracts: GemvIndexSlotContracts,
     slots: GemvSlots,
     slot_contracts: GemvSlotContracts,
 
@@ -290,8 +549,69 @@ pub const MatmulCore = struct {
             .operand_constraints = operand_constraints,
             .tile_config = tile_config,
             .weight_value_type = weight_value_type,
+            .consumed_slots = GemvConsumedSlots.standard,
             .cpu_ref = cpu_ref,
             .impls = impls,
+            .index_slots = GemvIndexSlots.none,
+            .index_slot_contracts = GemvIndexSlotContracts.default_contracts,
+            .slots = matmul_slots,
+            .slot_contracts = matmul_slot_contracts,
+        };
+    }
+
+    pub fn initWithConsumed(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        tile_config: c.MatmulTileConfig,
+        weight_value_type: ?c.ValueType,
+        consumed_slots: GemvConsumedSlots,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        matmul_slots: GemvSlots,
+        matmul_slot_contracts: GemvSlotContracts,
+    ) MatmulCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .tile_config = tile_config,
+            .weight_value_type = weight_value_type,
+            .consumed_slots = consumed_slots,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .index_slots = GemvIndexSlots.none,
+            .index_slot_contracts = GemvIndexSlotContracts.default_contracts,
+            .slots = matmul_slots,
+            .slot_contracts = matmul_slot_contracts,
+        };
+    }
+
+    pub fn initWithIndex(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        tile_config: c.MatmulTileConfig,
+        weight_value_type: ?c.ValueType,
+        consumed_slots: GemvConsumedSlots,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        index_slots: GemvIndexSlots,
+        index_slot_contracts: GemvIndexSlotContracts,
+        matmul_slots: GemvSlots,
+        matmul_slot_contracts: GemvSlotContracts,
+    ) MatmulCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .tile_config = tile_config,
+            .weight_value_type = weight_value_type,
+            .consumed_slots = consumed_slots,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .index_slots = index_slots,
+            .index_slot_contracts = index_slot_contracts,
             .slots = matmul_slots,
             .slot_contracts = matmul_slot_contracts,
         };
@@ -370,7 +690,11 @@ pub fn expectedCoreInArity(core_tag: RootTag) u8 {
 /// Adding a slot field without mapping it here is a Zig compile error (never fail-open).
 pub fn slotKindForField(comptime core_tag: RootTag, comptime field_name: []const u8) c.SlotKind {
     return switch (core_tag) {
-        .gemv, .matmul => if (std.mem.eql(u8, field_name, "act_prepass"))
+        .gemv, .matmul => if (std.mem.eql(u8, field_name, "lhs_index"))
+            .lhs_index
+        else if (std.mem.eql(u8, field_name, "rhs_index"))
+            .rhs_index
+        else if (std.mem.eql(u8, field_name, "act_prepass"))
             .act_prepass
         else if (std.mem.eql(u8, field_name, "act"))
             .act
@@ -382,7 +706,11 @@ pub fn slotKindForField(comptime core_tag: RootTag, comptime field_name: []const
             .store
         else
             @compileError("unmapped GemvSlots field: " ++ field_name),
-        .map => if (std.mem.eql(u8, field_name, "in"))
+        .map => if (std.mem.eql(u8, field_name, "src_index"))
+            .src_index
+        else if (std.mem.eql(u8, field_name, "dst_index"))
+            .dst_index
+        else if (std.mem.eql(u8, field_name, "in"))
             .map_in
         else if (std.mem.eql(u8, field_name, "store"))
             .store
@@ -395,8 +723,9 @@ pub fn slotKindForField(comptime core_tag: RootTag, comptime field_name: []const
     };
 }
 
-// Comptime proof that every `Root` core's `slots` and `slot_contracts` have identical fields,
-// fit within `MAX_ROOT_SLOTS`, are ordered pre-core before post-core, and map through `slotKindForField`.
+// Comptime proof that every `Root` core's `index_slots`/`slots` and matching contract structs
+// have identical fields, fit within `MAX_ROOT_SLOTS`, are ordered pre-core before post-core,
+// and map through `slotKindForField`.
 comptime {
     const root_fields = @typeInfo(Root).@"union";
     for (root_fields.field_names, root_fields.field_types) |tag_name, CoreT| {
@@ -408,7 +737,27 @@ comptime {
         if (s_names.len != c_names.len) {
             @compileError("slots and slot_contracts field count mismatch on " ++ tag_name);
         }
-        if (s_names.len > MAX_ROOT_SLOTS) {
+        var total_slots: usize = s_names.len;
+        if (@hasField(CoreT, "index_slots")) {
+            const IdxSlotsT = @FieldType(CoreT, "index_slots");
+            const IdxContractsT = @FieldType(CoreT, "index_slot_contracts");
+            const is_names = @typeInfo(IdxSlotsT).@"struct".field_names;
+            const ic_names = @typeInfo(IdxContractsT).@"struct".field_names;
+            if (is_names.len != ic_names.len) {
+                @compileError("index_slots and index_slot_contracts field count mismatch on " ++ tag_name);
+            }
+            for (is_names, ic_names) |isn, icn| {
+                if (!std.mem.eql(u8, isn, icn)) {
+                    @compileError("index_slots/index_slot_contracts field name mismatch on " ++ tag_name ++ ": " ++ isn ++ " vs " ++ icn);
+                }
+                const ikind = slotKindForField(tag, isn);
+                if (ikind.phase() != .pre_core) {
+                    @compileError("index_slots field must be pre_core on " ++ tag_name ++ ": " ++ isn);
+                }
+            }
+            total_slots += is_names.len;
+        }
+        if (total_slots > MAX_ROOT_SLOTS) {
             @compileError("slot count exceeds MAX_ROOT_SLOTS on " ++ tag_name);
         }
         var seen_post = false;
@@ -608,9 +957,46 @@ pub fn walk(root: Root, visitor: anytype) WalkReturnType(@TypeOf(visitor)) {
 
     switch (root) {
         inline else => |core, core_tag| {
+            const base_idx: usize = comptime switch (core_tag) {
+                .map, .gemv, .matmul => 2,
+                .rope => 0,
+            };
+            const idx_entries = switch (core_tag) {
+                .map => .{
+                    .{ "src_index", c.SlotKind.src_index, core.index_slot_contracts.src_index, core.index_slots.src_index },
+                    .{ "dst_index", c.SlotKind.dst_index, core.index_slot_contracts.dst_index, core.index_slots.dst_index },
+                },
+                .gemv, .matmul => .{
+                    .{ "lhs_index", c.SlotKind.lhs_index, core.index_slot_contracts.lhs_index, core.index_slots.lhs_index },
+                    .{ "rhs_index", c.SlotKind.rhs_index, core.index_slot_contracts.rhs_index, core.index_slots.rhs_index },
+                },
+                .rope => .{},
+            };
+            inline for (idx_entries, 0..) |entry, idx_slot_i| {
+                const fname = entry[0];
+                const kind = entry[1];
+                const slot_contract: c.SlotContract = entry[2];
+                const child_opt: ?*const KernelNode = entry[3];
+                if (comptime @hasDecl(V, "onSlot")) {
+                    const r = invokeVoid(fallible, visitor.onSlot(fname, idx_slot_i, kind, slot_contract, child_opt));
+                    if (comptime fallible) try r;
+                }
+                if (child_opt) |child| {
+                    const r = walkNode(core.id, kind, slot_contract, child, 0, true, visitor);
+                    if (comptime fallible) try r;
+                } else if (comptime @hasDecl(V, "onEmptySlot")) {
+                    const r = invokeVoid(fallible, visitor.onEmptySlot(fname, idx_slot_i, kind));
+                    if (comptime fallible) try r;
+                }
+                if (comptime @hasDecl(V, "onSlotEnd")) {
+                    const r = invokeVoid(fallible, visitor.onSlotEnd(fname, idx_slot_i, kind, slot_contract, child_opt));
+                    if (comptime fallible) try r;
+                }
+            }
             const field_names = @typeInfo(@TypeOf(core.slots)).@"struct".field_names;
             var core_invoked = false;
-            inline for (field_names, 0..) |fname, slot_idx| {
+            inline for (field_names, 0..) |fname, slot_i| {
+                const slot_idx = base_idx + slot_i;
                 const kind = comptime slotKindForField(core_tag, fname);
                 if (comptime kind.phase() == .post_core) {
                     if (!core_invoked) {
@@ -798,6 +1184,7 @@ fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind, slot_gran
             (role == .row_select_epilogue and in_arity == 1) or
             (role == .bounded_topk and in_arity == 1) or
             (role == .int8_attn_quant and in_arity == 1),
+        .src_index, .dst_index, .lhs_index, .rhs_index => role == .index_map and (in_arity == 0 or in_arity == 1),
         .root_core => false,
     };
 }
@@ -884,25 +1271,55 @@ fn corePairCompatibleWithSlot(
             child_tp.out.eql(core_tp.out) or child_tp.out.eql(core_tp.in),
         .k_fold => child_tp.in.eql(core_tp.out) and child_tp.out.eql(core_tp.out),
         .store, .rope_epilogue => child_tp.in.eql(core_tp.out),
+        .src_index, .dst_index, .lhs_index, .rhs_index => child_tp.out.eql(.{ .dtype = .uint32 }) or child_tp.out.eql(.{ .dtype = .int32 }),
         .prologue_chain, .epilogue_chain, .root_core => unreachable,
     };
 }
 
 /// Check that every writable buffer (`buffer_rw` or `buffer_wo`) operand declared on a node
 /// matches the node's `TypePair` (`.stencil_state` rolling state buffers match `pair.in`;
-/// all other writable output buffers match `pair.out`).
+/// for `.tee_store`, every writable buffer must match at least one `tp.out` declared in `nc.type_pairs`;
+/// for all other roles, writable buffers must match `pair.out` via `matchesBufferType`).
 fn checkWritableBuffersMatchOutputType(
     parent_id: []const u8,
     node_id: []const u8,
     slot_kind: c.SlotKind,
-    operands: []const c.OperandDecl,
+    nc: c.NodeContract,
     pair: c.TypePair,
 ) ?ValidationFailure {
-    for (operands) |op| {
+    for (nc.operands) |op| {
         if (op.spec.role().isWritten()) {
             const buf = op.spec.buffer() orelse unreachable;
-            const expected_vt = if (buf.index_domain == .stencil_state) pair.in else pair.out;
-            if (!buf.value_type.eql(expected_vt)) {
+            if (buf.index_domain == .stencil_state) {
+                if (!pair.in.matchesBufferType(buf.value_type)) {
+                    return .{
+                        .parent = parent_id,
+                        .child = node_id,
+                        .slot = slot_kind,
+                        .rule = .rule3_type_pair_width_transform,
+                        .reason = "writable stencil_state buffer operand value_type disagrees with node input type",
+                    };
+                }
+                continue;
+            }
+            if (nc.role == .tee_store) {
+                var matched = false;
+                for (nc.type_pairs) |tp| {
+                    if (tp.out.matchesBufferType(buf.value_type)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    return .{
+                        .parent = parent_id,
+                        .child = node_id,
+                        .slot = slot_kind,
+                        .rule = .rule3_type_pair_width_transform,
+                        .reason = "tee_store writable buffer operand value_type disagrees with all declared type_pairs",
+                    };
+                }
+            } else if (!pair.out.matchesBufferType(buf.value_type)) {
                 return .{
                     .parent = parent_id,
                     .child = node_id,
@@ -962,6 +1379,15 @@ fn validateNodeOperandInvariants(
             }
         }
         if (op.spec.buffer()) |buf| {
+            if (buf.value_type == .vec) {
+                return .{
+                    .parent = parent_id,
+                    .child = node_id,
+                    .slot = slot_kind,
+                    .rule = .rule5_operands_and_bindings,
+                    .reason = "buffer operands must declare scalar dtype or quant value_type (use ValueType.vec on type_pairs)",
+                };
+            }
             if (buf.addr_space == .threadgroup) {
                 return .{
                     .parent = parent_id,
@@ -1029,21 +1455,23 @@ fn checkOperandConstraints(
 }
 
 fn checkNodeSelf(
+    root_id: []const u8,
     parent_id: []const u8,
     node_id: []const u8,
     slot_kind: c.SlotKind,
     nc: c.NodeContract,
     order: c.MathOrder,
 ) ?ValidationFailure {
-    // Single structural .mlx refusal: reads no node flags. Until OpContract unfused output
-    // dtypes and ledger-recorded parity evidence exist, every .mlx request fails closed.
-    if (order == .mlx) {
+    // Single structural .mlx refusal: reads no node flags. Only a graph whose root is listed
+    // in `mlx_references.TABLE` (with a flattened MLX prelude and bit-exact GPU test) may
+    // request `MathOrder.mlx`.
+    if (order == .mlx and mlx_references.find(root_id) == null) {
         return .{
             .parent = parent_id,
             .child = node_id,
             .slot = slot_kind,
             .rule = .rule6_schedule_and_math_order,
-            .reason = "mlx math order refused until OpContract unfused output dtypes and ledger evidence exist",
+            .reason = "mlx math order refused: graph names no MLX reference in mlx_references.zig",
         };
     }
     if (!c.isValidCppIdent(node_id)) {
@@ -1065,18 +1493,30 @@ fn checkNodeSelf(
         };
     }
     if (nc.role == .tee_store) {
-        if (nc.out_arity != 2) {
-            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule1_role_and_arity, .reason = "tee_store (X3) must declare out_arity == 2" };
+        if (nc.out_arity < 2 or nc.out_arity > 8) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule1_role_and_arity, .reason = "tee_store must declare out_arity in 2..=8" };
         }
         var written_bufs: u8 = 0;
         for (nc.operands) |op| {
             if (op.spec.role().isWritten()) written_bufs += 1;
         }
         if (written_bufs < nc.out_arity) {
-            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "tee_store (X3) must declare at least out_arity writable output buffers" };
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "tee_store must declare at least out_arity writable output buffers" };
         }
     } else if (nc.out_arity != 1) {
         return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule1_role_and_arity, .reason = "non-tee_store nodes must declare out_arity == 1" };
+    }
+    if (nc.role == .index_map) {
+        for (nc.type_pairs) |tp| {
+            if (!tp.out.eql(.{ .dtype = .uint32 }) and !tp.out.eql(.{ .dtype = .int32 })) {
+                return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule3_type_pair_width_transform, .reason = "index_map output ValueType must be uint32 or int32" };
+            }
+        }
+        for (nc.operands) |op| {
+            if (op.spec.role().isWritten()) {
+                return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "index_map cannot declare writable buffer operands" };
+            }
+        }
     }
     if (nc.role == .block_encoder) {
         if (nc.granularity != .block_1d or nc.block_k != 256) {
@@ -1260,6 +1700,11 @@ fn checkNodeSelf(
     if (nc.type_pairs.len == 0) {
         return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule3_type_pair_width_transform, .reason = "empty type_pairs" };
     }
+    for (nc.type_pairs) |tp| {
+        if (!tp.in.isValid() or !tp.out.isValid()) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule3_type_pair_width_transform, .reason = "unsupported ValueType.vec elem/lanes pair in type_pairs" };
+        }
+    }
     if (!nc.width_ratio.isValid()) {
         return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule3_type_pair_width_transform, .reason = "zero width_ratio dimension" };
     }
@@ -1270,6 +1715,17 @@ fn checkNodeSelf(
 /// Validate a single `parent -> child` edge against all 6 Phase 1 rules.
 /// `slot_kind` is derived by the caller from the enclosing core's slot field name (single owner).
 pub fn validateEdge(
+    parent_id: []const u8,
+    slot_kind: c.SlotKind,
+    slot: c.SlotContract,
+    child: *const KernelNode,
+    order: c.MathOrder,
+) ?ValidationFailure {
+    return validateEdgeWithRoot(parent_id, parent_id, slot_kind, slot, child, order);
+}
+
+fn validateEdgeWithRoot(
+    root_id: []const u8,
     parent_id: []const u8,
     slot_kind: c.SlotKind,
     slot: c.SlotContract,
@@ -1290,7 +1746,7 @@ pub fn validateEdge(
     }
 
     // Single .mlx gate + identifier, arity, tile, type_pairs, and operand-safety checks.
-    if (checkNodeSelf(parent_id, child.id, slot_kind, nc, order)) |fail| return fail;
+    if (checkNodeSelf(root_id, parent_id, child.id, slot_kind, nc, order)) |fail| return fail;
 
     // Rule 2: strict granularity equality + non-empty tile intersection + loader block divisibility.
     if (nc.granularity != slot.accepted_granularity) {
@@ -1322,7 +1778,7 @@ pub fn validateEdge(
             .reason = "no matching (in -> out) TypePair",
         };
     };
-    if (checkWritableBuffersMatchOutputType(parent_id, child.id, slot_kind, nc.operands, matched_tp)) |fail| return fail;
+    if (checkWritableBuffersMatchOutputType(parent_id, child.id, slot_kind, nc, matched_tp)) |fail| return fail;
     if (!nc.width_ratio.eql(slot.accepted_width_ratio)) {
         return .{
             .parent = parent_id,
@@ -1427,6 +1883,8 @@ const ValidateVisitor = struct {
     buffer_name_count: usize,
     seen_symbols: [MAX_GRAPH_TRACKED_ITEMS][]const u8,
     symbol_count: usize,
+    consumed_gemv: ?GemvConsumedSlots,
+    consumed_map: ?MapConsumedSlots,
 
     fn recordOperandsAndSymbol(
         self: *ValidateVisitor,
@@ -1538,7 +1996,7 @@ const ValidateVisitor = struct {
             };
             return;
         }
-        if (checkNodeSelf(root.id(), root.id(), .root_core, core_contract, self.order)) |fail| {
+        if (checkNodeSelf(root.id(), root.id(), root.id(), .root_core, core_contract, self.order)) |fail| {
             self.failure = fail;
             return;
         }
@@ -1582,6 +2040,26 @@ const ValidateVisitor = struct {
                 }
             }
         }
+        // Record core's declared slot-consumption mask; `onNodeEnter` enforces fail-closed
+        // rejection for every visited slot/chain via the single-owner `walk` traversal (FUS-1).
+        switch (root) {
+            .gemv => |g| {
+                self.consumed_gemv = g.consumed_slots;
+                self.consumed_map = null;
+            },
+            .matmul => |m| {
+                self.consumed_gemv = m.consumed_slots;
+                self.consumed_map = null;
+            },
+            .map => |m| {
+                self.consumed_gemv = null;
+                self.consumed_map = m.consumed_slots;
+            },
+            .rope => {
+                self.consumed_gemv = null;
+                self.consumed_map = null;
+            },
+        }
         if (self.recordOperandsAndSymbol(root.id(), root.id(), .root_core, core_contract)) |fail| {
             self.failure = fail;
             return;
@@ -1604,7 +2082,49 @@ const ValidateVisitor = struct {
     pub fn onNodeEnter(self: *ValidateVisitor, info: WalkNodeInfo) bool {
         if (self.failure != null) return false;
 
-        if (validateEdge(info.parent_id, info.slot_kind, info.slot_contract, info.node, self.order)) |fail| {
+        if (info.is_slot_root) {
+            if (self.consumed_gemv) |cg| {
+                const slot_reason: ?[]const u8 = switch (info.slot_kind) {
+                    .act_prepass => if (!cg.act_prepass) "core does not consume act_prepass slot" else null,
+                    .act => if (!cg.act) "core does not consume act slot" else null,
+                    .k_fold => if (!cg.k_fold) "core does not consume k_fold slot" else null,
+                    .lhs_index => if (!cg.lhs_index) "core does not consume lhs_index slot" else null,
+                    .rhs_index => if (!cg.rhs_index) "core does not consume rhs_index slot" else null,
+                    .store => if ((info.has_prologue or info.has_epilogue) and !cg.store_chain) "core does not consume store prologue/epilogue chain" else null,
+                    else => null,
+                };
+                if (slot_reason) |reason| {
+                    self.failure = .{
+                        .parent = info.parent_id,
+                        .child = info.node.id,
+                        .slot = info.slot_kind,
+                        .rule = .rule1_role_and_arity,
+                        .reason = reason,
+                    };
+                    return false;
+                }
+            }
+            if (self.consumed_map) |cm| {
+                const slot_reason: ?[]const u8 = switch (info.slot_kind) {
+                    .src_index => if (!cm.src_index) "core does not consume src_index slot" else null,
+                    .dst_index => if (!cm.dst_index) "core does not consume dst_index slot" else null,
+                    .store => if ((info.has_prologue or info.has_epilogue) and !cm.store_chain) "core does not consume store prologue/epilogue chain" else null,
+                    else => null,
+                };
+                if (slot_reason) |reason| {
+                    self.failure = .{
+                        .parent = info.parent_id,
+                        .child = info.node.id,
+                        .slot = info.slot_kind,
+                        .rule = .rule1_role_and_arity,
+                        .reason = reason,
+                    };
+                    return false;
+                }
+            }
+        }
+
+        if (validateEdgeWithRoot(self.root_id, info.parent_id, info.slot_kind, info.slot_contract, info.node, self.order)) |fail| {
             self.failure = fail;
             return false;
         }
@@ -1653,7 +2173,7 @@ const ValidateVisitor = struct {
 
         self.pair_stack[info.depth] = matched_pair;
 
-        if (checkWritableBuffersMatchOutputType(info.parent_id, info.node.id, info.slot_kind, info.node.contract.operands, matched_pair)) |fail| {
+        if (checkWritableBuffersMatchOutputType(info.parent_id, info.node.id, info.slot_kind, info.node.contract, matched_pair)) |fail| {
             self.failure = fail;
             return false;
         }
@@ -1734,6 +2254,8 @@ fn validateRoot(
         .buffer_name_count = 0,
         .seen_symbols = undefined,
         .symbol_count = 0,
+        .consumed_gemv = null,
+        .consumed_map = null,
     };
 
     walk(root, &v);
@@ -1746,7 +2268,7 @@ fn validateRoot(
     var any_core_pair_fits = false;
     var first_mismatch: ?ValidationFailure = null;
     for (core_contract.type_pairs) |core_tp| {
-        if (checkWritableBuffersMatchOutputType(root.id(), root.id(), .root_core, core_contract.operands, core_tp)) |buf_fail| {
+        if (checkWritableBuffersMatchOutputType(root.id(), root.id(), .root_core, core_contract, core_tp)) |buf_fail| {
             if (first_mismatch == null) first_mismatch = buf_fail;
             continue;
         }
@@ -2177,4 +2699,166 @@ pub fn runComposedCpuRef(graph: Graph, ctx: *CpuRefContext) anyerror!void {
 
 test "tree: RuleId unknown integer fails closed" {
     try std.testing.expectError(c.ParseError.UnknownEnumValue, RuleId.fromInt(99));
+}
+
+test "tree: ValueType.vec, generalized tee_store, and index_map slots validate positive and fail closed on negatives" {
+    const graphs_mod = @import("graphs.zig");
+    const base_map = graphs_mod.graph_smoke_map_identity.single.map;
+    const all_be = graphs_mod.ALL_BACKENDS;
+    const vt_u32: c.ValueType = .{ .dtype = .uint32 };
+    const vt_i32: c.ValueType = .{ .dtype = .int32 };
+    const vt_f32: c.ValueType = .{ .dtype = .float32 };
+    const vt_bf16: c.ValueType = .{ .dtype = .bfloat16 };
+    const vt_bf16x8: c.ValueType = .{ .vec = .{ .elem = .bfloat16, .lanes = 8 } };
+    const vt_bad_vec: c.ValueType = .{ .vec = .{ .elem = .bfloat16, .lanes = 2 } };
+    const noop_ref = base_map.cpu_ref;
+
+    const idx_node: KernelNode = KernelNode.init("test_src_idx", .{
+        .role = .index_map,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &.{.{ .m = 1, .n = 64, .k = 16 }},
+        .type_pairs = &.{.{ .in = vt_u32, .out = vt_i32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "slot_map", .spec = .{ .buffer_ro = .{ .value_type = vt_i32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = false, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "TestSrcIdxMap",
+        .cpp_header = "fusion/map_core.qkh.hpp",
+    }, noop_ref, all_be, null, null);
+
+    // 1a. Unconsumed index slot on base MapCore (`consumed_slots.src_index == false`) fails closed (rule1).
+    var m_unconsumed = base_map;
+    m_unconsumed.index_slots.src_index = &idx_node;
+    switch (validateGraph(.{ .single = .{ .map = m_unconsumed } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(RuleId.rule1_role_and_arity, e.rule),
+    }
+
+    // 1b. Valid index_map (in_arity=0 -> i32) passes when core explicitly declares `consumed_slots.src_index = true`.
+    var m_ok = base_map;
+    m_ok.consumed_slots.src_index = true;
+    m_ok.index_slots.src_index = &idx_node;
+    try std.testing.expect(validateGraph(.{ .single = .{ .map = m_ok } }, .fast_lossless, .metal) == .ok);
+
+    // 2. index_map returning f32 fails closed (rule3).
+    var bad_idx_type = idx_node;
+    bad_idx_type.contract.type_pairs = &.{.{ .in = vt_u32, .out = vt_f32 }};
+    var m_bad_idx = m_ok;
+    m_bad_idx.index_slots.src_index = &bad_idx_type;
+    switch (validateGraph(.{ .single = .{ .map = m_bad_idx } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(RuleId.rule3_type_pair_width_transform, e.rule),
+    }
+
+    // 3. index_map with writable buffer fails closed (rule5).
+    var bad_idx_rw = idx_node;
+    bad_idx_rw.contract.operands = &.{
+        .{ .name = "bad_rw", .spec = .{ .buffer_rw = .{ .value_type = vt_i32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+    };
+    m_bad_idx.index_slots.src_index = &bad_idx_rw;
+    switch (validateGraph(.{ .single = .{ .map = m_bad_idx } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(RuleId.rule5_operands_and_bindings, e.rule),
+    }
+
+    // 4. Heterogeneous tee_store (i32 + f32, out_arity=2) passes when both out dtypes are in type_pairs,
+    //    and fails closed when an undeclared bf16 writable buffer is added.
+    const het_tee: KernelNode = KernelNode.init("test_het_tee", .{
+        .role = .tee_store,
+        .in_arity = 1,
+        .out_arity = 2,
+        .granularity = .element,
+        .supported_tiles = &.{.{ .m = 1, .n = 64, .k = 16 }},
+        .type_pairs = &.{
+            .{ .in = vt_i32, .out = vt_i32 },
+            .{ .in = vt_f32, .out = vt_f32 },
+        },
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_id", .spec = .{ .buffer_wo = .{ .value_type = vt_i32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "out_val", .spec = .{ .buffer_wo = .{ .value_type = vt_f32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = false, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "TestHetTeeStore",
+        .cpp_header = "fusion/map_core.qkh.hpp",
+    }, noop_ref, all_be, null, null);
+
+    var m_tee = base_map;
+    m_tee.slots.store = &het_tee;
+    m_tee.slot_contracts.store.accepted_type_pairs = &.{.{ .in = vt_f32, .out = vt_f32 }};
+    try std.testing.expect(validateGraph(.{ .single = .{ .map = m_tee } }, .fast_lossless, .metal) == .ok);
+
+    var bad_tee = het_tee;
+    bad_tee.contract.operands = &.{
+        .{ .name = "out_id", .spec = .{ .buffer_wo = .{ .value_type = vt_i32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        .{ .name = "out_bad", .spec = .{ .buffer_wo = .{ .value_type = vt_bf16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+    };
+    m_tee.slots.store = &bad_tee;
+    switch (validateGraph(.{ .single = .{ .map = m_tee } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(RuleId.rule3_type_pair_width_transform, e.rule),
+    }
+
+    // 5. ValueType.vec (bf16x8 -> bf16 buffer) passes; unsupported lane-2 vec fails closed; .vec on BufferOperand fails closed.
+    const vec_store: KernelNode = KernelNode.init("test_vec_store", .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &.{.{ .m = 1, .n = 64, .k = 16 }},
+        .type_pairs = &.{.{ .in = vt_bf16x8, .out = vt_bf16x8 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_v", .spec = .{ .buffer_wo = .{ .value_type = vt_bf16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "TestVecStore",
+        .cpp_header = "fusion/map_core.qkh.hpp",
+    }, noop_ref, all_be, null, null);
+
+    var vec_in = base_map.slots.in.*;
+    vec_in.id = "test_vec_in";
+    vec_in.contract.cpp_symbol = "TestVecIn";
+    vec_in.contract.type_pairs = &.{.{ .in = vt_bf16x8, .out = vt_bf16x8 }};
+
+    var m_vec = base_map;
+    m_vec.contract.type_pairs = &.{.{ .in = vt_bf16x8, .out = vt_bf16x8 }};
+    m_vec.slots.in = &vec_in;
+    m_vec.slots.store = &vec_store;
+    m_vec.slot_contracts.in.accepted_type_pairs = &.{.{ .in = vt_bf16x8, .out = vt_bf16x8 }};
+    m_vec.slot_contracts.store.accepted_type_pairs = &.{.{ .in = vt_bf16x8, .out = vt_bf16x8 }};
+    try std.testing.expect(validateGraph(.{ .single = .{ .map = m_vec } }, .fast_lossless, .metal) == .ok);
+
+    var bad_vec_store = vec_store;
+    bad_vec_store.contract.type_pairs = &.{.{ .in = vt_bad_vec, .out = vt_bad_vec }};
+    m_vec.slots.store = &bad_vec_store;
+    switch (validateGraph(.{ .single = .{ .map = m_vec } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(RuleId.rule3_type_pair_width_transform, e.rule),
+    }
+
+    var bad_vec_buf = vec_store;
+    bad_vec_buf.contract.operands = &.{
+        .{ .name = "out_v", .spec = .{ .buffer_wo = .{ .value_type = vt_bf16x8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    };
+    m_vec.slots.store = &bad_vec_buf;
+    switch (validateGraph(.{ .single = .{ .map = m_vec } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(RuleId.rule5_operands_and_bindings, e.rule),
+    }
 }

@@ -8960,8 +8960,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_layout).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul_mlx).source, .mlx_safe));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_sdpa).source, .mlx_safe));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .mlx_safe));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax").source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax").source, .fast));
 
     // Single-owner math_mode.MathMode is shared directly by metal_units and runtime (no bridge needed).
     comptime std.debug.assert(mu.MathMode == qs.MathMode);
@@ -8979,12 +8979,10 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         .kg_elem_index_sort_quant,
         .kg_ops_copy,
         .kg_ops_layout,
-        .kg_ops_matmul,
         .kg_ops_matmul_mlx,
         .kg_ops_sdpa,
         .kg_attn_dense_nax_bf16,
         .kg_attn_lane_bf16,
-        .qs_nax_ops,
         .qs_mlx_nax_splitk_accum,
     }) |uid| {
         const src = mu.get(uid).source;
@@ -9016,9 +9014,19 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
     // #520 MM-2b: Sites 1, 2, 4, 5, 6 dropped `.fast` AOT variants (compile primaryMode + `.mlx_stock` only).
+    {
+        const fu = mu.getFusion("qs_fus__ops_bf16_gemm_nt");
+        try std.testing.expect(mu.expectsPrecompiled(fu.source, .precise));
+        try std.testing.expect(!mu.expectsPrecompiled(fu.source, .fast));
+        try std.testing.expect(mu.expectsPrecompiled(fu.source, .mlx_stock));
+    }
+    {
+        const fu = mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax");
+        try std.testing.expect(mu.expectsPrecompiled(fu.source, .mlx_safe));
+        try std.testing.expect(!mu.expectsPrecompiled(fu.source, .fast));
+        try std.testing.expect(mu.expectsPrecompiled(fu.source, .mlx_stock));
+    }
     inline for (.{
-        .kg_ops_matmul,
-        .qs_nax_ops,
         .qs_mlx_nax_qmm,
         .qs_mlx_nax_gemm_thin,
         .qs_mlx_nax_gemm_splitk,
@@ -9125,13 +9133,51 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         };
         n += 1;
     }
-    // MM-2b Sites 1, 2, 5, 6 compile declared primaryMode under both native orders;
+    // MM-2b Site 1 (`ops_matmul`, KGDAG-generated): primaryMode (`.precise`) under both native orders.
+    try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.groupOpsMatmulFastBundle("qs_nonexistent_fusion", .fast_lossless, .native));
+    try std.testing.expectError(qs.Error.FunctionNotFound, qs.ops.naxOpBundle("qs_nonexistent_fusion", .fast_lossless, .native));
+    try std.testing.expectError(qs.Error.FunctionNotFound, qs.mlx_nax_qmm.naxOpsBundle("qs_nonexistent_fusion", .fast_lossless, .native));
+    sites[n] = .{
+        .name = "ops.getGroupOpsMatmulFastPso",
+        .bundles = .{
+            try qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .fast_lossless, .native),
+            try qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .mlx, .native),
+            try qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .fast_lossless, .mlx_abi),
+            try qs.ops.groupOpsMatmulFastBundle("qs_fus__ops_bf16_gemm_nt", .mlx, .mlx_abi),
+        },
+        .native_fast = mu.getFusion("qs_fus__ops_bf16_gemm_nt").modes[0],
+        .native_mlx = mu.getFusion("qs_fus__ops_bf16_gemm_nt").modes[0],
+    };
+    n += 1;
+    // MM-2b Sites 2 & 6 (`nax_ops`, KGDAG-generated): primaryMode (`.mlx_safe`) under both native orders.
+    sites[n] = .{
+        .name = "ops.getNaxOpPso",
+        .bundles = .{
+            try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .native),
+            try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .mlx, .native),
+            try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless, .mlx_abi),
+            try qs.ops.naxOpBundle("qs_fus__nax_bf16_gemm_nt_nax", .mlx, .mlx_abi),
+        },
+        .native_fast = mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax").modes[0],
+        .native_mlx = mu.getFusion("qs_fus__nax_bf16_gemm_nt_nax").modes[0],
+    };
+    n += 1;
+    sites[n] = .{
+        .name = "mlx_nax_qmm.getNaxOpsPso",
+        .bundles = .{
+            try qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .fast_lossless, .native),
+            try qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .mlx, .native),
+            try qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .fast_lossless, .mlx_abi),
+            try qs.mlx_nax_qmm.naxOpsBundle("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .mlx, .mlx_abi),
+        },
+        .native_fast = mu.getFusion("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16").modes[0],
+        .native_mlx = mu.getFusion("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16").modes[0],
+    };
+    n += 1;
+    // MM-2b Site 5 compiles declared primaryMode under both native orders;
     // Site 7 (`qs_mlx_nax_sdpa`) stays `.fast` under native `.fast_lossless` (#520 D5 exception).
     inline for (.{
-        .{ "ops.getGroupOpsMatmulFastPso", qs.ops.groupOpsMatmulFastBundle, mu.primaryMode(.kg_ops_matmul), mu.primaryMode(.kg_ops_matmul) },
-        .{ "ops.getNaxOpPso", qs.ops.naxOpBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
         .{ "mlx_nax_qmm.getPso", qs.mlx_nax_qmm.bundle, mu.primaryMode(.qs_mlx_nax_qmm), mu.primaryMode(.qs_mlx_nax_qmm) },
-        .{ "mlx_nax_qmm.getNaxOpsPso", qs.mlx_nax_qmm.naxOpsBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
         .{ "mlx_nax_sdpa.getPso", qs.mlx_nax_sdpa.bundle, T.MathMode.fast, mu.primaryMode(.qs_mlx_nax_sdpa) },
     }) |s| {
         sites[n] = .{
@@ -9408,8 +9454,8 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try qs.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
     try qs.ops.mlx_abi.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, vec_a, vec_b, dot_out, 64);
     // Site 5 (MM-2b Site 1): ops.getGroupOpsMatmulFastPso (both native orders share .precise; mlx_abi -> .mlx_stock)
-    const p_mm_fast = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", .fast_lossless);
-    const p_mm_mlx = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", active_order);
+    const p_mm_fast = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__ops_bf16_gemm_nt", .fast_lossless);
+    const p_mm_mlx = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__ops_bf16_gemm_nt", active_order);
     try std.testing.expectEqual(qs.MathMode.precise, p_mm_fast.math_mode);
     try std.testing.expectEqual(p_mm_fast.raw, p_mm_mlx.raw);
     try qs.ops.mlx_abi.matmul(ctx.dev, &ctx.pipelines, &enc, mm_a, mm_b, mm_c, true, .fast_lossless);
@@ -9417,11 +9463,11 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q_dec, k_dec, v_dec, o_dec, 0.125, false, 0, active_order);
     try qs.mlx_sdpa_stock.dispatchFused(ctx.dev, &ctx.pipelines, &enc, .{ .vector_1pass = .{ .csl = false } }, q_dec, k_dec, v_dec, o_dec, 0.125, .{});
     // Site 7 (MM-2b Site 2): ops.getNaxOpPso (both native orders share .mlx_safe; mlx_abi -> .mlx_stock)
-    const p_nax_fast = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", .fast_lossless);
-    const p_nax_mlx = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", active_order);
+    const p_nax_fast = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", .fast_lossless);
+    const p_nax_mlx = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", active_order);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, p_nax_fast.math_mode);
     try std.testing.expectEqual(p_nax_fast.raw, p_nax_mlx.raw);
-    _ = try qs.ops.mlx_abi.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", qs.mlx.abi_order);
+    _ = try qs.ops.mlx_abi.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", qs.mlx.abi_order);
     // Site 9 (MM-2b Site 4): mlx_nax_gemm.getPsoFrom (both native orders share .precise; mlx_abi -> .mlx_stock)
     const p_gemm_fast = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", .fast_lossless);
     const p_gemm_mlx = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", active_order);
@@ -9435,11 +9481,11 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try std.testing.expectEqual(p_qmm_fast.raw, p_qmm_mlx.raw);
     _ = try qs.mlx_nax_qmm.getPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_general_bf16", qs.mlx.abi_order, .mlx_abi);
     // Site 11 (MM-2b Site 6): mlx_nax_qmm.getNaxOpsPso (both native orders share .mlx_safe; mlx_abi -> .mlx_stock)
-    const p_qmm_ops_fast = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", .fast_lossless);
-    const p_qmm_ops_mlx = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", active_order);
+    const p_qmm_ops_fast = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", .fast_lossless);
+    const p_qmm_ops_mlx = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(nax_dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", active_order);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, p_qmm_ops_fast.math_mode);
     try std.testing.expectEqual(p_qmm_ops_fast.raw, p_qmm_ops_mlx.raw);
-    _ = try qs.mlx_nax_qmm.getNaxOpsPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_nax_bf16", qs.mlx.abi_order, .mlx_abi);
+    _ = try qs.mlx_nax_qmm.getNaxOpsPsoWithCallerForTest(nax_dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", qs.mlx.abi_order, .mlx_abi);
     // Site 12 (MM-2b Site 7): mlx_nax_sdpa.getPso (stays .fast/.precise per D5 exception)
     _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", .fast_lossless);
     _ = try qs.mlx_nax_sdpa.getPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_sdpa_d64_bf16", active_order);
@@ -16247,19 +16293,50 @@ test "compile_fuse (#1351): prebuilt activation chain matcher and stock_binary r
             try std.testing.expectEqual(cf.ChainKind.gelu_fast_approx, (cf.matchChain(&n_fast, 2, &dts1) orelse return error.ExpectedMatch).kind);
         }
 
-        // 6. stock_binary unit mapping & kernel names for fused binary ops
+        // 6. KGDAG fusion catalog & strided planner for fused binary ops (and legacy hand-written ops removed)
+        const kc = qs.mlx.kgdag_compiled;
         const shp = [_]i32{ 2, 16 };
-        const str = [_]i64{ 16, 1 };
-        const dense: sb.ArrayLayout = .{ .data_size = 32, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
-        const p_swi = sb.planBinary(.fused_swiglu, dt, 2, &shp, &str, &str, dense, dense, 32) orelse return error.ExpectedPlan;
-        try std.testing.expect(std.mem.startsWith(u8, p_swi.fnNameZ(), "vv_FusedSwiglu"));
-        const p_geg = sb.planBinary(.fused_geglu, dt, 2, &shp, &str, &str, dense, dense, 32) orelse return error.ExpectedPlan;
-        try std.testing.expect(std.mem.startsWith(u8, p_geg.fnNameZ(), "vv_FusedGeglu"));
+        const str_a = [_]i64{ 16, 1 };
+        const str_b = [_]i64{ 0, 1 };
+        try std.testing.expectEqual(@as(?kc.BinaryKind, .swiglu), kc.BinaryKind.fromChainKind(.swiglu));
+        try std.testing.expectEqual(@as(?kc.BinaryKind, .geglu), kc.BinaryKind.fromChainKind(.geglu));
+        const sp2 = kc.planBinaryStrided(dt, .General, &shp, &str_a, &str_b, 32) orelse return error.ExpectedPlan;
+        try std.testing.expectEqual(@as(u32, 2), sp2.params.ndim);
+        try std.testing.expectEqual(@as(u32, 16), sp2.params.dim0);
+        try std.testing.expectEqual(@as(u32, 2), sp2.params.dim1);
+        try std.testing.expectEqual(@as(i32, 16), sp2.params.a1);
+        try std.testing.expectEqual(@as(i32, 0), sp2.params.b1);
+        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_vv_bf16") != null);
+        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_g_bf16") != null);
+        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_geglu_vv_bf16") != null);
+        try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_geglu_g_bf16") != null);
     }
 
-    // Fused binary ops reject non-float dtypes cleanly.
-    try std.testing.expect(!sb.hasStockKernel(.fused_swiglu, .int32));
-    try std.testing.expect(!sb.hasStockKernel(.fused_geglu, .bool_));
+    // Legacy hand-written compiled fusion units are deleted; only KGDAG units serve them.
+    try std.testing.expect(!@hasField(sb.BinaryOp, "fused_swiglu"));
+    try std.testing.expect(!@hasField(sb.BinaryOp, "fused_geglu"));
+    // Strided planner refuses i32 offset overflow cleanly (falls through to 64-bit compile_kernel).
+    const huge_shp = [_]i32{ 1024, 1024 };
+    const huge_str = [_]i64{ 4_000_000, 1 };
+    try std.testing.expectEqual(@as(?qs.mlx.kgdag_compiled.StridedPlan1, null), qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &huge_shp, &huge_str, 1024 * 1024));
+    // Negative-stride flipped 7D view fits in i32 and produces exact negative strides.
+    const flip_shp = [_]i32{ 2, 2, 2, 2, 2, 2, 3 };
+    const flip_str = [_]i64{ -96, -48, -24, -12, -6, -3, -1 };
+    const fp = qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &flip_shp, &flip_str, 192) orelse return error.ExpectedPlan;
+    try std.testing.expectEqual(@as(i32, -1), fp.params.a0);
+    // Transposed 2D inputs (non-unit innermost stride) select wpt=1; unit/broadcast inputs keep wide wpt.
+    const trans_shp = [_]i32{ 2048, 2560 };
+    const trans_str = [_]i64{ 1, 2048 };
+    const bcast_str = [_]i64{ 0, 1 };
+    const tp1 = qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &trans_shp, &trans_str, 2048 * 2560) orelse return error.ExpectedPlan;
+    try std.testing.expectEqual(@as(u32, 1), tp1.params.wpt);
+    const tp2 = qs.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .General, &trans_shp, &trans_str, &bcast_str, 2048 * 2560) orelse return error.ExpectedPlan;
+    try std.testing.expectEqual(@as(u32, 1), tp2.params.wpt);
+    const svp = qs.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .ScalarVector, &.{ 2048, 9216 }, &.{ 0, 0 }, &.{ 9216, 1 }, 2048 * 9216) orelse return error.ExpectedPlan;
+    try std.testing.expectEqual(@as(u32, 4), svp.params.wpt);
+    const s4p = qs.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .General, &.{ 16, 8, 64, 64 }, &.{ 32768, 64, 512, 1 }, &.{ 0, 4096, 64, 1 }, 16 * 8 * 64 * 64) orelse return error.ExpectedPlan;
+    try std.testing.expectEqual(@as(u32, 2), s4p.params.wpt);
+    try std.testing.expectEqual(@as(?qs.mlx.kgdag_compiled.StridedPlan1, null), qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &.{}, &.{}, @as(u64, qs.mlx.kgdag_compiled.MAX_CONTIG_ELEMS) + 1));
 }
 
 test "#1369: captureStart / captureStop route through hal.VTable and QsBackendVTable C bridge" {
@@ -16593,15 +16670,16 @@ test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_bet
                 try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_oai, 7, &dts_mix));
             }
 
-            // stock_binary kernel availability & naming for fused_swiglu_oai
+            // KGDAG kernel availability & strided planning for swiglu_oai
+            const kc = qs.mlx.kgdag_compiled;
             const shp = [_]i32{ 2, 16 };
-            const str = [_]i64{ 16, 1 };
-            const dense: sb.ArrayLayout = .{ .data_size = 32, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
-            const p_oai = sb.planBinary(.fused_swiglu_oai, dt, 2, &shp, &str, &str, dense, dense, 32) orelse return error.ExpectedPlan;
-            try std.testing.expect(std.mem.startsWith(u8, p_oai.fnNameZ(), "vv_FusedSwigluOai"));
-            try std.testing.expect(sb.hasStockKernel(.fused_swiglu_oai, dt));
-            try std.testing.expect(!sb.hasStockKernel(.fused_swiglu_oai, .int32));
-            try std.testing.expect(!sb.hasStockKernel(.fused_swiglu_oai, .bool_));
+            const str_a = [_]i64{ 16, 1 };
+            const str_b = [_]i64{ 1, 2 };
+            try std.testing.expectEqual(@as(?kc.BinaryKind, .swiglu_oai), kc.BinaryKind.fromChainKind(.swiglu_oai));
+            try std.testing.expect(kc.planBinaryStrided(dt, .General, &shp, &str_a, &str_b, 32) != null);
+            try std.testing.expect(!@hasField(sb.BinaryOp, "fused_swiglu_oai"));
+            try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_oai_vv_bf16") != null);
+            try std.testing.expect(qs.metal_units.fusionUnitFor("qs_fus__mlx_b2_swiglu_oai_g_bf16") != null);
         }
     }
 }

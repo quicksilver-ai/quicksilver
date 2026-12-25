@@ -20,6 +20,8 @@ const attn_units = @import("packages/groups/attn/units.zig");
 const fusion_units = @import("packages/groups/fusion/units.zig");
 const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
 const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
+const nax_units = @import("packages/groups/nax/units.zig");
+const ops_units = @import("packages/groups/ops/units.zig");
 
 const KernelGroupUnits = struct {
     name: []const u8,
@@ -31,6 +33,8 @@ const KERNEL_GROUPS = [_]KernelGroupUnits{
     .{ .name = "fusion", .units = &fusion_units.KERNEL_UNITS },
     .{ .name = "nax_int8", .units = &nax_int8_units.KERNEL_UNITS },
     .{ .name = "nax_bf16", .units = &nax_bf16_units.KERNEL_UNITS },
+    .{ .name = "nax", .units = &nax_units.KERNEL_UNITS },
+    .{ .name = "ops", .units = &ops_units.KERNEL_UNITS },
 };
 
 fn addKernelGroupUnitImports(
@@ -451,7 +455,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const fusion_msl_root_lp: std.Build.LazyPath = opts.fusion_metal_units orelse blk: {
         const stub_wf = b.addWriteFiles();
         break :blk stub_wf.add("fusion_metal_units_stub.zig",
-            \\pub const MathMode = enum { fast, precise, mlx_safe };
+            \\pub const MathMode = enum { fast, precise, mlx_safe, mlx_stock };
             \\pub const MetalStd = enum { metal3_2, metal4_0 };
             \\pub const BufferSlot = struct {
             \\    name: []const u8,
@@ -1961,19 +1965,40 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
         },
     });
+    const kg_nax_graphs_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax/src/graphs.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
+    const kg_ops_graphs_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/ops/src/graphs.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
 
     const kg_fusion_gen_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/fusion_gen_main.zig"),
         .target = b.graph.host,
-        .optimize = optimize,
+        .optimize = .debug, // it runs for seconds, once: in release mode the compile takes longer than it saves
         .imports = &.{
             .{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
             .{ .name = "attn_graphs", .module = kg_attn_graphs_host_mod },
+            .{ .name = "nax_graphs", .module = kg_nax_graphs_host_mod },
+            .{ .name = "ops_graphs", .module = kg_ops_graphs_host_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
+    });
+    kg_fusion_gen_mod.addAnonymousImport("mlx_compiled_prelude", .{
+        .root_source_file = kernel_units_gen.out_dir.path(b, "compiled_jit_preamble.metal"),
     });
     const kg_fusion_gen = b.addExecutable(.{
         .name = "qs-fusion-gen",
@@ -3741,7 +3766,7 @@ pub fn build(b: *std.Build) void {
         \\const fusion = @import("quickgroup_fusion");
         \\comptime {
         \\    var bad_store = fusion.graphs.node_x3_bf16_tee_store;
-        \\    bad_store.contract.out_arity = 3;
+        \\    bad_store.contract.out_arity = 9;
         \\    var bad_graph = fusion.graphs.graph_x3_tee_store;
         \\    bad_graph.single.map.slots.store = &bad_store;
         \\    _ = fusion.tree.assertValidGraph(bad_graph, .fast_lossless, .metal);
@@ -3760,7 +3785,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     kg_fusion_neg_tee_obj.expect_errors = .{
-        .contains = "tee_store (X3) must declare out_arity == 2",
+        .contains = "tee_store must declare out_arity in 2..=8",
     };
 
     const kg_fusion_rq_w64_precise_mod = b.createModule(.{
@@ -3850,6 +3875,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_llm_step);
 
     // Single-owner foundation ops kernel group conformance tests.
+    const kg_ops_graphs_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/ops/src/graphs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+        },
+    });
     const kg_ops_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/ops/test/conformance_tests.zig"),
         .target = target,
@@ -3857,6 +3890,9 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "ops_graphs", .module = kg_ops_graphs_test_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });
     const kg_ops_tests = addQsTest(b, "quickgroup-ops-test", kg_ops_test_mod, filters);
@@ -3880,6 +3916,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_elem_step);
 
     // Single-owner Metal 4.0 NAX kernel group conformance tests.
+    const kg_nax_graphs_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax/src/graphs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+        },
+    });
     const kg_nax_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/nax/test/conformance_tests.zig"),
         .target = target,
@@ -3887,6 +3931,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "nax_graphs", .module = kg_nax_graphs_test_mod },
         },
     });
     const kg_nax_tests = addQsTest(b, "quickgroup-nax-test", kg_nax_test_mod, filters);

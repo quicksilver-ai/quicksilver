@@ -1340,3 +1340,80 @@ test "quicktok: tokenToId, DecodeStream.reset, and multi-turn reasoning_content 
         );
     }
 }
+
+test "quicktok (#1616): rejects deeply nested JSON before std.json.Stringify" {
+    const gpa = std.testing.allocator;
+
+    // 1. Direct depth scanner handles escaped quotes and brackets inside string literals.
+    try std.testing.expect(qt.checkJsonNestingDepth("{\"s\":\"[[[[[[\\\"{\\\"]]]]]]\" }", 1));
+    try std.testing.expect(!qt.checkJsonNestingDepth("{\"a\":{\"b\":1}}", 1));
+    try std.testing.expect(qt.checkJsonNestingDepth("{\"a\":{\"b\":1}}", 2));
+
+    // Helper to build nested `[...]` of exact depth `d`.
+    const makeNested = struct {
+        fn build(alloc: std.mem.Allocator, prefix: []const u8, d: usize, suffix: []const u8) ![]u8 {
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(alloc);
+            try buf.appendSlice(alloc, prefix);
+            try buf.appendNTimes(alloc, '[', d);
+            try buf.appendNTimes(alloc, ']', d);
+            try buf.appendSlice(alloc, suffix);
+            return buf.toOwnedSlice(alloc);
+        }
+    }.build;
+
+    // 2. Depth 260 in `tools` (previously panicked in std.BitStack / overflowed ReleaseFast stack).
+    {
+        const body = try makeNested(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[", 260, "]}");
+        defer gpa.free(body);
+        try std.testing.expectError(error.InvalidArg, qt.normalizeChatRequestAlloc(gpa, body));
+        const msg = try qt.lastErrorAlloc(gpa);
+        defer gpa.free(msg);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "nesting depth") != null);
+    }
+
+    // 3. Depth 260 in `chat_template_kwargs` and extra message key.
+    {
+        const body_kw = try makeNested(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"x\":", 260, "}}");
+        defer gpa.free(body_kw);
+        try std.testing.expectError(error.InvalidArg, qt.normalizeChatRequestAlloc(gpa, body_kw));
+
+        const body_extra = try makeNested(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\",\"extra\":", 260, "}]}");
+        defer gpa.free(body_extra);
+        try std.testing.expectError(error.InvalidArg, qt.normalizeChatRequestAlloc(gpa, body_extra));
+    }
+
+    // 4. Depth 260 inside string-encoded `tool_calls[].function.arguments`.
+    {
+        const body_args = try makeNested(
+            gpa,
+            "{\"messages\":[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":",
+            260,
+            "}\"}}]}]}",
+        );
+        defer gpa.free(body_args);
+        try std.testing.expectError(error.InvalidArg, qt.normalizeChatRequestAlloc(gpa, body_args));
+    }
+
+    // 5. Brackets inside user string content are NOT counted as container nesting.
+    {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(gpa);
+        try body.appendSlice(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"");
+        try body.appendNTimes(gpa, '[', 400);
+        try body.appendNTimes(gpa, ']', 400);
+        try body.appendSlice(gpa, "\"}]}");
+        const norm = try qt.normalizeChatRequestAlloc(gpa, body.items);
+        defer gpa.free(norm);
+    }
+
+    // 6. Direct `Template.renderAlloc` call also rejects depth 260.
+    {
+        var tpl = try qt.Template.open(gpa, "{% for m in messages %}{{ m.content }}{% endfor %}", null);
+        defer tpl.deinit();
+
+        const raw_norm = try makeNested(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[", 260, "]}");
+        defer gpa.free(raw_norm);
+        try std.testing.expectError(error.InvalidArg, tpl.renderAlloc(gpa, raw_norm, 0));
+    }
+}

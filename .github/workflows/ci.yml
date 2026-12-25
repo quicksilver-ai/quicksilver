@@ -600,12 +600,15 @@ jobs:
         env:
           QS_GATE_RECEIPT_FILE: ${{ env.QS_GATE_RECEIPT_FILE }}.cpu
         run: |
-          zig build test-macos -Dprecompile-metal=false
+          # --test-timeout: on macOS, Zig 0.17.1 can hand a pipe of one test program to a program started at the same moment. Zig sees the
+          # end of the tests only when that other program ends, and by default gives up after 60 s although every test passed. So the limit
+          # is longer than this step. The same holds for every `zig build` that runs tests on a Mac.
+          zig build test-macos -Dprecompile-metal=false --test-timeout 30m
 
       - name: Core headless read-only input verification tests (`verify-readonly-headless-test`, `-Dverify-readonly-inputs=true`, #1066)
         timeout-minutes: 15
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: zig build verify-readonly-headless-test -Dprecompile-metal=false -Dverify-readonly-inputs=true
+        run: zig build verify-readonly-headless-test -Dprecompile-metal=false -Dverify-readonly-inputs=true --test-timeout 30m
 
       - name: MG-1 macOS-only checker self-tests (C4b/C9; full suites run in mg1-selftests on Linux)
         timeout-minutes: 10
@@ -622,7 +625,7 @@ jobs:
         run: |
           scripts/ci/run-test scripts/test-package-qpk.sh
           scripts/ci/run-test scripts/test-package-qpk.sh --native
-          (cd packages/quickdevice && zig build test cli --cache-dir "$RUNNER_TEMP/quickdevice-zig-cache" && python3 test-selection.py)
+          (cd packages/quickdevice && zig build test cli --cache-dir "$RUNNER_TEMP/quickdevice-zig-cache" --test-timeout 30m && python3 test-selection.py)
           scripts/ci/run-test scripts/test-qpk-device-profile.sh
           scripts/ci/run-test packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"
           scripts/ci/run-test packages/quickpack/src/store_policy_test.sh "$PWD/zig-out/bin/qpk"
