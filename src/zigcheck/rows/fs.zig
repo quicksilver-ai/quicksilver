@@ -1183,6 +1183,20 @@ pub const rows = [_]Row{
                 .remover = "none: test helper in *_tests.zig",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/inspect.zig", .decl = "inspectBinaryTyped" },
+                .name = "typed",
+                .count = 1,
+                .reason = "CLI/caller-supplied shared library path for read-only qpk inspect export parsing",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/inspect.zig", .decl = "parseHeaderTyped" },
+                .name = "typed",
+                .count = 1,
+                .reason = "anchors local #include traversal strictly beneath CLI/caller-supplied --header parent directory with .project policy",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdSkillInstall" },
                 .name = "typed",
                 .count = 1,

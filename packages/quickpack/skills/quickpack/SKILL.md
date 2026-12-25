@@ -28,11 +28,13 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk add https://<host>/<file>[//subdir][#sha256=<hex>]` | Add a direct URL asset or archive/tarball subdir (always pin `#sha256=`) |
 | `qpk add path:<../local-pkg>[//subdir]` | Add a local package directory or monorepo subdir |
 | `qpk approve <name> [--endpoint <ep>] [--device <dev>]` | Review and record a local permit for that package's exact build inputs (stages inputs, runs no build) |
-| `qpk install [name\|spec...] [--endpoint <ep>] [--local] [--rebuild] [-g\|--global]` / `qpk i` | Fetch dependencies into `.quickpack/` (reusing verified entries from `$QUICKPACK_HOME/store/` via copy-on-write clone unless `--local`; `--rebuild` forces fresh builds; `-g`/`--global` targets `$QUICKPACK_HOME/global/`), run approved builds by default in an isolated scratch dir (prompting once `[y/N]` on an interactive TTY for unapproved versions, failing closed on non-TTY; `--no-build` skips builds; `--allow-builds` remains accepted), and write portable v5 YAML `quickpack.lock` (plus `.quickpack/.qpk-receipt` when any package was built) |
+| `qpk install [name\|spec...] [--weight <name>] [--endpoint <ep>] [--local] [--rebuild] [-g\|--global]` / `qpk i` | Fetch dependencies into `.quickpack/` (reusing verified entries from `$QUICKPACK_HOME/store/` via copy-on-write clone unless `--local`; `--weight <name>` installs an optional weight pack declared in the project or an installed model; `--rebuild` forces fresh builds; `-g`/`--global` targets `$QUICKPACK_HOME/global/`), run approved builds by default in an isolated scratch dir (prompting once `[y/N]` on an interactive TTY for unapproved versions, failing closed on non-TTY; `--no-build` skips builds; `--allow-builds` remains accepted), and write portable v5 YAML `quickpack.lock` (plus `.quickpack/.qpk-receipt` when any package was built) |
+| `qpk uninstall --weight <name>` | Uninstall an installed optional weight pack from `.quickpack/weights/` and `quickpack.lock` without editing `quickpack.yaml` |
 | `qpk store <gc [--dry-run] [--all] \| path>` | Print `$QUICKPACK_HOME/store` path or garbage-collect orphaned staging dirs, corrupted entries, and unreferenced cached sources/builds |
 | `qpk update [name...] [--endpoint <ep>]` | Re-resolve highest satisfying SemVer tag within manifest range (like `npm update`), run paranoid scan, and refresh `quickpack.lock` (or `qpk update quicksilver` for runtime) |
 | `qpk list` / `qpk ls` / `qpk status` | List entrypoints, dependencies (including `subdir`, SemVer `version` range, and locked version/commit), and scripts |
 | `qpk resolve [dep] [--endpoint <metal\|cuda\|cpu>]` | Resolve per-endpoint module entrypoint (`endpoint`, `library`, `symbol`, `shutdown_symbol`, `build`) via hierarchical fallback |
+| `qpk inspect [target] [--format json\|md] [--header <path>] [--endpoint <ep>]` | Inspect a project, installed package, or standalone `.dylib`/`.so` for exported C ABI binding points + C header signatures & doc comments (pure-Zig Mach-O 64/Fat + ELF 64 parser; zero `dlopen`/`nm`; pipe-safe JSON `quickpack.inspect.v1` on stdout by default, or `--format md`) |
 | `qpk scan [path]` | **MANDATORY**: Run the built-in paranoid static supply-chain scanner over `.quickpack/` or a target path |
 | `qpk verify` | Verify every file in `.quickpack/` against `quickpack.lock` SHA-256 digests |
 | `qpk run <script> [-- args...]` | Run a `scripts:` entry with `pre<script>`/`post<script>` hooks and `.quickpack` + endpoint env injected |
@@ -109,6 +111,13 @@ Environment variables automatically injected by `qpk run`:
 - `QPK_DEVICE_ID=<resolved_device_id>` (output for scripts when a device id or profile with an id was declared)
 - `QPK_OUTPUT_KEYS=<colon_separated_keys>` (tracks non-target runner outputs so a nested `qpk run` strips stale parent outputs)
 
+### Canonical Quickpack Authoring & ABI Inspection
+
+- **Package manifest (`quickpack.yaml`)**: declare `package.name`, `package.version`, `package.kind` (`lib`, `backend`, `kernel`, `model`, `weight`, `asset`), `package.license` (SPDX), and `package.header` (e.g. `include/my_lib.h`) whenever exporting a C ABI.
+- **Entrypoints**: use `{ext}` in `library:` (`zig-out/lib/libfoo{ext}` -> `.dylib` on macOS, `.so` on Linux) and explicit `symbol` (`qs_engine_v1` for models, `qs_backend_plugin_init_v3` for GPU backends).
+- **Optional weights**: mark large model packs `optional: true` with `size:` and per-file SHA-256 `files:` maps under `weights:`; users install on demand via `qpk install --weight <name>` (or interactively through `qsrv`) and remove via `qpk uninstall --weight <name>`.
+- **Pipe-safe ABI inspection**: run `qpk inspect [target] > bindings.json` (machine-usable `quickpack.inspect.v1` JSON) or `qpk inspect [target] --format md > BINDINGS.md` (Markdown API reference). See [QUICKPACK-AUTHORING.md](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-AUTHORING.md) for templates and the full schema.
+
 ### Device Profiles & Safe Dependency Patching
 
 - **Device profiles (`--device` / `QPK_DEVICE`)**: `--device <path/to/device.yaml>` (or `QPK_DEVICE`, or `--device <name>`) selects the active `(backend, os, arch)` lock section (for example, locking `cuda/linux/x86_64` from a macOS host). `qpk` installs every dependency whose `endpoints:` includes the active backend (`target:` on a dependency is not supported: put device-specific choices in a serving recipe under `recipes/<backend>/<device>.yaml`). `quickdevice.yaml` is reserved for the narrowing project overlay and is refused by `--device` / `QPK_DEVICE`; capability overlays (`./quickdevice.yaml`, `~/.quickdevice/device.yaml`) are owned and enforced by `quickdevice`, and serving recipes are owned by `qsrv`.
@@ -157,6 +166,7 @@ Before running ANY `build` command, loading ANY `.dylib`/`.so`, or invoking `qpk
 
 ### Gate 5 — Check Backend & Entrypoint ABI Boundaries
 - Verify `qpk resolve <dep> --endpoint <ep>` resolves ONLY a safe store-relative `library` path and expected C `symbol` / `shutdown_symbol` identifiers.
+- Run `qpk inspect <dep>` (or `qpk inspect <path/to/lib.dylib> --header <path.h>`) to verify the actual Mach-O/ELF exported symbol table against declared headers without calling `dlopen` (pipe to a file or `jq` to audit `undocumented` exports).
 - For Quicksilver GPU backends (`kind: backend`): verify `qs_backend_plugin_init_v3` matches `QS_BACKEND_ABI_VERSION == 8` and only links sanctioned system GPU APIs (`Metal.framework`, `libcuda`).
 - For a built `libquickmetal.dylib`, run `zig build metal-plugin-abi-guard` in the Quicksilver checkout, then `zig-out/bin/metal-plugin-abi-guard <plugin-path>`. It loads the plugin into the current host with zero GPU calls, and exits non-zero if the host refuses it (for example with `PluginAbiMismatch`).
 

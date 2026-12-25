@@ -62,6 +62,7 @@ scripts/test-qpk-build-prompt.py	ci:ci.yml:quickpack-projects-linux,ci:release-q
 scripts/test-qpk-device-profile.sh	ci:ci.yml:macos-ci:cpu,ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-global-store.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-graph.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-inspect.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-installer.sh	ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-license-gate.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-licenses.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-

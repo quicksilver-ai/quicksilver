@@ -29,12 +29,14 @@ const receipt_tests = @import("receipt.zig");
 const global_store_tests = @import("global_store.zig");
 const resolution_mod = @import("resolution.zig");
 const project_lock = @import("project_lock.zig");
+const inspect_mod = @import("inspect.zig");
 
 comptime {
     _ = receipt_tests;
     _ = global_store_tests;
     _ = resolution_mod;
     _ = project_lock;
+    _ = inspect_mod;
 }
 
 test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {
