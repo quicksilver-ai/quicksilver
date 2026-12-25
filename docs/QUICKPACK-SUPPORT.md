@@ -39,8 +39,9 @@ The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), a
 - The `qualify` job and the `publish` job both run `scripts/verify-qpk-receipts.py`. The `publish` job records that output in `provenance.json`.
 - `scripts/ci/pins.tsv` pins the Zig distribution hashes. If you set the repository variables `QPK_ZIG_MAC_ARM64_SHA256`, `QPK_ZIG_LINUX_X64_SHA256` and `QPK_ZIG_LINUX_ARM64_SHA256`, each must match its pin.
 - Set the secret `QPK_SIGNING_KEY_PEM` and the variable `QPK_RELEASE_PUBLIC_PEM` on the protected `qpk-release` environment.
-- The signing step of the `publish` job writes `dist/release.pem` from `QPK_RELEASE_PUBLIC_PEM`. It checks the key's SPKI SHA-256 against the pin in `scripts/install-qpk.sh`.
-- The same step writes `SHA256SUMS` and signs it. `SHA256SUMS` covers each native archive, the source archive, `provenance.json`, `install-qpk.sh` and `release.pem`. The step then checks `SHA256SUMS.sig` with `openssl dgst -verify`.
+- In the `publish` job, `scripts/prepare-qpk-release.sh` writes `dist/release.pem` from `QPK_RELEASE_PUBLIC_PEM`. It checks the key's SPKI SHA-256 against the pin in `scripts/install-qpk.sh`.
+- The job then runs `qpk publish --apply --package quickpack` with `--source-archive`, `--sign-key` and one `--asset` for each other file. `qpk publish` writes `release.json` and `SHA256SUMS`, and signs `SHA256SUMS`. `SHA256SUMS` covers each native archive, the source archive, `provenance.json`, `install-qpk.sh`, `release.pem` and `release.json`. Before any upload, `qpk publish` checks `SHA256SUMS.sig` against `release.pem` with `openssl dgst -verify`.
+- A manual start of the workflow has the input `dry_run`, which is on by default. A dry run assembles the release files and rehearses `qpk publish` and the installer against a local stand-in for GitHub (`scripts/rehearse-qpk-release.py`). It tags and publishes nothing. Only a pushed `qpk-v*` tag runs the `publish` job.
 - The release holds `SHA256SUMS`, `SHA256SUMS.sig` and every file that `SHA256SUMS` lists.
 - Before you cut the next release tag, change the deployment tag policy of the `qpk-release` environment from the single tag `qpk-v0.6.0` to the pattern `qpk-v*`. This is a manual repository setting.
 - CI artifacts expire under the repository retention settings.
