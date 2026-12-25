@@ -13499,7 +13499,7 @@ const SliceUpdatePlan = struct {
 };
 
 /// Stock MLX `normalize_slice` + `ops.cpp:910-913` / `988-1001` whole-array check (including 0-d).
-/// Single owner shared by `sliceCoversSource`, `mlx_slice_update`, and `runSliceUpdateOp`.
+/// Single owner shared by `sliceUpdateImpl`, `runSliceUpdateOp`, `runSliceUpdateHostF64`, and `runSliceUpdateComplex64`.
 fn normalizeSliceUpdate(
     shape: []const i32,
     start: ?[*]const c_int,
@@ -13549,23 +13549,6 @@ fn normalizeSliceUpdate(
         plan.total_elems = std.math.mul(u64, plan.total_elems, @intCast(len_i32)) catch return error.Overflow;
     }
     return plan;
-}
-
-/// `normalize_slice` + `ops.cpp:910-913`: no negative step and a slice shape equal to `src`'s shape
-/// (including 0-d arrays). Such a slice_update is the update itself in MLX, never a SliceUpdate.
-fn sliceCoversSource(
-    src_arr: mlx_array,
-    start: ?[*]const c_int,
-    start_num: usize,
-    stop: ?[*]const c_int,
-    stop_num: usize,
-    strides: ?[*]const c_int,
-    strides_num: usize,
-) bool {
-    const src = deviceBoxFromArr("slice_update", src_arr) orelse return false;
-    if (src.storage == .empty) return false;
-    const plan = normalizeSliceUpdate(src.meta().shapeSlice(), start, start_num, stop, stop_num, strides, strides_num) catch return false;
-    return plan.full_overwrite;
 }
 
 /// Stock MLX `ContiguousIterator::contiguous_suffix` (`mlx/backend/common/utils.h:145-187`):
@@ -13745,6 +13728,166 @@ fn runSliceUpdateHostF64(
     return 0;
 }
 
+/// Encodes a GPU slice write of `upd` (already cast to `dst`'s dtype and broadcast-validated)
+/// into `dst` according to `slice_plan`, using `dst`'s own strides.
+fn encodeSliceUpdatePlan(
+    dst: *ArrayBox,
+    upd: *ArrayBox,
+    slice_plan: *const SliceUpdatePlan,
+    is_inplace: bool,
+) ext.Error!void {
+    if (slice_plan.total_elems == 0) return;
+    const nd: usize = dst.meta().ndim;
+    const slice_dims = slice_plan.slice_dims;
+    const starts_arr = slice_plan.starts;
+    const steps_arr = slice_plan.steps;
+    // Broadcast `upd` to `slice_dims` via stock MLX `broadcast()` (`broadcasting.cpp:15`),
+    // zeroing strides on size-1 input axes whenever shapes differ.
+    const upd_bcast = broadcastLayout(upd.layout(), slice_dims[0..nd]);
+    const upd_bcast_strides = upd_bcast.strides;
+
+    // Stock MLX SliceUpdate::eval_gpu (`indexing.cpp:740-757`): prepare_slice + copy_gpu_inplace(GeneralGeneral).
+    var out_elem_off: i64 = 0;
+    var slice_out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
+    for (0..nd) |d| {
+        out_elem_off += starts_arr[d] * dst.meta().strides[d];
+        slice_out_strides[d] = dst.meta().strides[d] * steps_arr[d];
+    }
+    const dt = dst.meta().dtype;
+    const out_byte_off = std.math.cast(isize, @as(i128, out_elem_off) * @as(i128, dt.byteSize())) orelse
+        return ext.Error.InvalidShape;
+    const plan = try stock_copy.planCopy(
+        dt,
+        dt,
+        slice_dims[0..nd],
+        upd_bcast_strides[0..nd],
+        slice_out_strides[0..nd],
+        upd.meta().elemCount(),
+        dst.meta().elemCount(),
+        .GeneralGeneral,
+        false,
+    );
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off_b: isize, dims: [ext.types.MAX_DIMS]i32, out_st: [ext.types.MAX_DIMS]i64, pl: stock_copy.CopyPlan) ext.Error!void {
+            var dst_t = try ot.shiftBytes(off_b);
+            dst_t.shape = dims;
+            dst_t.strides = out_st;
+            return stock_copy.encodeCopyInplace(ctx, enc, ut, dst_t, &pl);
+        }
+    };
+    const est_threads: ?usize = if (is_inplace) @intCast(@min(slice_plan.total_elems, std.math.maxInt(u32))) else null;
+    try encodeOpImpl(
+        false,
+        false,
+        &.{upd},
+        &.{dst},
+        &.{},
+        &.{},
+        est_threads,
+        Runner.run,
+        .{ try upd.gpuTensor(), dst.outputTensor(), out_byte_off, slice_dims, slice_out_strides, plan },
+    );
+}
+
+/// Single owner of slice-update dispatch across `mlx_slice_update` and `qsSliceUpdateDonate`:
+/// validates/normalizes once, preserves `ops.cpp:910-913` full-overwrite broadcast layout,
+/// materializes lazy sources under `KvPolicy.forWrite`, and asks `resolveSliceWriteTarget`
+/// whether and into which box (with which strides) an in-place write is permitted.
+fn sliceUpdateImpl(
+    comptime op_name: []const u8,
+    res: *mlx_array,
+    src_arr: mlx_array,
+    update_arr: mlx_array,
+    start: ?[*]const c_int,
+    start_num: usize,
+    stop: ?[*]const c_int,
+    stop_num: usize,
+    strides: ?[*]const c_int,
+    strides_num: usize,
+    allow_donate: bool,
+    s: mlx_stream,
+) c_int {
+    if (mlx_array_dtype(src_arr) == .complex64) {
+        return runSliceUpdateComplex64(res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s);
+    }
+    if (mlx_array_dtype(src_arr) == .float64) {
+        return runSliceUpdateHostF64("mlx_slice_update", res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, .none, s);
+    }
+    if (mlx_array_dtype(update_arr) == .float64 or mlx_array_dtype(update_arr) == .complex64) {
+        if (mlx_array_dtype(update_arr) == .float64 and !isCpuStream(s)) return failErr("[slice_update] float64 is not supported on the GPU");
+        var upd_cast = mlx_array_new();
+        defer _ = mlx_array_free(upd_cast);
+        if (mlx_astype(&upd_cast, update_arr, mlx_array_dtype(src_arr), s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
+        return sliceUpdateImpl(op_name, res, src_arr, upd_cast, start, start_num, stop, stop_num, strides, strides_num, allow_donate, s);
+    }
+    const src = deviceBoxFromArr("slice_update", src_arr) orelse return failDeviceBox(op_name, src_arr);
+    const upd_raw = deviceBoxFromArr("slice_update", update_arr) orelse return failDeviceBox(op_name, update_arr);
+    if (src.storage == .empty or upd_raw.storage == .empty) return failOp(op_name, "empty array", &.{ src_arr, update_arr });
+    const nd: usize = src.meta().ndim;
+    const slice_plan = normalizeSliceUpdate(src.meta().shapeSlice(), start, start_num, stop, stop_num, strides, strides_num) catch |err| return switch (err) {
+        error.InvalidArg => failOp(op_name, "invalid argument", &.{ src_arr, update_arr }),
+        error.NullSlicePtr => failOp(op_name, "null slice pointer", &.{ src_arr, update_arr }),
+        error.NullStridesPtr => failOp(op_name, "null strides pointer", &.{ src_arr, update_arr }),
+        error.ZeroStep => failOp(op_name, "ndim exceeds MAX_DIMS", &.{ src_arr, update_arr }),
+        error.Overflow => failOpErr(op_name, error.Overflow, &.{ src_arr, update_arr }),
+    };
+
+    var upd_owned: ?*ArrayBox = null;
+    defer if (upd_owned) |u| u.release();
+    const upd = if (upd_raw.meta().dtype == src.meta().dtype)
+        upd_raw
+    else blk: {
+        const c = castBox(upd_raw, src.meta().dtype) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
+        upd_owned = c;
+        break :blk c;
+    };
+
+    // Match stock ops.cpp:986 (`broadcast_to(astype(update), upd_shape)`): refuse when `update`
+    // has more dims than the slice or any right-aligned dim cannot broadcast into `slice_dims`,
+    // including on empty slices (`total_elems == 0`) and 0-d arrays (`nd == 0`).
+    if (!broadcastsInto(upd, slice_plan.slice_dims[0..nd])) {
+        return failOp(op_name, "cannot broadcast update into slice shape", &.{ src_arr, update_arr });
+    }
+
+    // `ops.cpp:910-913`: a slice with no negative step whose shape equals `src`'s returns the update
+    // itself, cast and broadcast to `src`'s shape, so the result has the update's layout (#1441).
+    if (slice_plan.full_overwrite) {
+        var dst_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
+        for (0..nd) |d| dst_shape[d] = @intCast(slice_plan.slice_dims[d]);
+        if (mlx_broadcast_to(res, arrFromBox(upd), if (nd > 0) &dst_shape else null, nd, s) != 0) return failOpInner(op_name, &.{ src_arr, update_arr });
+        return 0;
+    }
+
+    // `a = slice_update(a, ...)` or `qsSliceUpdateDonate`: try donating `src`'s buffer through
+    // the single write-target owner (`resolveSliceWriteTarget`).
+    const same_slot = (res.ctx != null and res.ctx == src_arr.ctx);
+    if (allow_donate or same_slot) {
+        if (same_slot and tls_session == null and slice_plan.total_elems > 0) {
+            if (appendSliceUpdate(src, upd, start.?, stop.?, strides.?)) return 0;
+        }
+        if (src.mat_state.load(.acquire) != 0 and (allow_donate or tls_session == null)) {
+            materializeForSliceWrite(src) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
+        }
+        if (resolveSliceWriteTarget(src, upd, slice_plan.full_overwrite, slice_plan.steps[0..nd])) |dst| {
+            encodeSliceUpdatePlan(dst, upd, &slice_plan, true) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
+            if (res.ctx != arrFromBox(dst).ctx) assignRetained(res, dst);
+            return 0;
+        }
+        if (same_slot and tls_session == null and slice_plan.total_elems > 0) {
+            if (deferSliceUpdate(src, upd, start.?, stop.?, strides.?)) |lazy| {
+                assignResult(res, lazy);
+                return 0;
+            }
+        }
+    }
+
+    const out = copyBoxForWrite(src) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
+    defer out.release();
+    encodeSliceUpdatePlan(out, upd, &slice_plan, false) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
+    assignRetained(res, out);
+    return 0;
+}
+
 pub fn mlx_slice_update(
     res: *mlx_array,
     src_arr: mlx_array,
@@ -13757,131 +13900,7 @@ pub fn mlx_slice_update(
     strides_num: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    if (mlx_array_dtype(src_arr) == .complex64) {
-        return runSliceUpdateComplex64(res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s);
-    }
-    if (mlx_array_dtype(src_arr) == .float64) {
-        return runSliceUpdateHostF64("mlx_slice_update", res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, .none, s);
-    }
-    if (mlx_array_dtype(update_arr) == .float64 or mlx_array_dtype(update_arr) == .complex64) {
-        if (mlx_array_dtype(update_arr) == .float64 and !isCpuStream(s)) return failErr("[slice_update] float64 is not supported on the GPU");
-        var upd_cast = mlx_array_new();
-        defer _ = mlx_array_free(upd_cast);
-        if (mlx_astype(&upd_cast, update_arr, mlx_array_dtype(src_arr), s) != 0) return failOpInner("mlx_slice_update", &.{ src_arr, update_arr });
-        return mlx_slice_update(res, src_arr, upd_cast, start, start_num, stop, stop_num, strides, strides_num, s);
-    }
-    // `a = slice_update(a, ...)`: assigning `res` ends the value `src_arr` holds, so its buffer can
-    // take the update in place, as MLX donates it (SliceUpdate::eval). A slice that covers all of
-    // `src` never reaches SliceUpdate in MLX (ops.cpp:910-913), so it is not donated either.
-    if (res.ctx != null and res.ctx == src_arr.ctx and
-        !sliceCoversSource(src_arr, start, start_num, stop, stop_num, strides, strides_num) and
-        sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) return 0;
-    const src = deviceBoxFromArr("slice_update", src_arr) orelse return failDeviceBox("mlx_slice_update", src_arr);
-    const upd_raw = deviceBoxFromArr("slice_update", update_arr) orelse return failDeviceBox("mlx_slice_update", update_arr);
-    if (src.storage == .empty or upd_raw.storage == .empty) return failOp("mlx_slice_update", "empty array", &.{ src_arr, update_arr });
-    const nd: usize = src.meta().ndim;
-    const slice_plan = normalizeSliceUpdate(src.meta().shapeSlice(), start, start_num, stop, stop_num, strides, strides_num) catch |err| return switch (err) {
-        error.InvalidArg => failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr }),
-        error.NullSlicePtr => failOp("mlx_slice_update", "null slice pointer", &.{ src_arr, update_arr }),
-        error.NullStridesPtr => failOp("mlx_slice_update", "null strides pointer", &.{ src_arr, update_arr }),
-        error.ZeroStep => failOp("mlx_slice_update", "ndim exceeds MAX_DIMS", &.{ src_arr, update_arr }),
-        error.Overflow => failOpErr("mlx_slice_update", error.Overflow, &.{ src_arr, update_arr }),
-    };
-
-    var upd_owned: ?*ArrayBox = null;
-    defer if (upd_owned) |u| u.release();
-    const upd = if (upd_raw.meta().dtype == src.meta().dtype)
-        upd_raw
-    else blk: {
-        const c = castBox(upd_raw, src.meta().dtype) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
-        upd_owned = c;
-        break :blk c;
-    };
-
-    const slice_dims = slice_plan.slice_dims;
-    const starts_arr = slice_plan.starts;
-    const steps_arr = slice_plan.steps;
-    const total_elems = slice_plan.total_elems;
-    const full_overwrite = slice_plan.full_overwrite;
-    // Match stock ops.cpp:986 (`broadcast_to(astype(update), upd_shape)`): refuse when `update`
-    // has more dims than the slice or any right-aligned dim cannot broadcast into `slice_dims`,
-    // including on empty slices (`total_elems == 0`) and 0-d arrays (`nd == 0`).
-    if (!broadcastsInto(upd, slice_dims[0..nd])) {
-        return failOp("mlx_slice_update", "cannot broadcast update into slice shape", &.{ src_arr, update_arr });
-    }
-    if (total_elems == 0) {
-        const out_empty = copyBoxForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
-        assignResult(res, out_empty);
-        return 0;
-    }
-    if (res.ctx != null and res.ctx == src_arr.ctx and !full_overwrite and tls_session == null) {
-        const st_p = start.?;
-        const sp_p = stop.?;
-        const sr_p = strides.?;
-        if (appendSliceUpdate(src, upd, st_p, sp_p, sr_p)) return 0;
-        if (src.mat_state.load(.acquire) != 0) {
-            // A source made only now belongs to nobody else, so it needs no second buffer.
-            const kv_scope = kv_alloc.enter(KvPolicy.forWrite(src));
-            defer kv_alloc.leave(kv_scope);
-            src.materializeIfLazy() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
-            if (sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) return 0;
-        }
-        if (deferSliceUpdate(src, upd, st_p, sp_p, sr_p)) |lazy| {
-            assignResult(res, lazy);
-            return 0;
-        }
-    }
-    // Broadcast `upd` to `slice_dims` via stock MLX `broadcast()` (`broadcasting.cpp:15`),
-    // zeroing strides on size-1 input axes whenever shapes differ.
-    const upd_bcast = broadcastLayout(upd.layout(), slice_dims[0..nd]);
-    const upd_bcast_strides = upd_bcast.strides;
-
-    // `ops.cpp:910-913`: a slice with no negative step whose shape equals `src`'s returns the update
-    // itself, cast and broadcast to `src`'s shape, so the result has the update's layout (#1441).
-    if (full_overwrite) {
-        var dst_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
-        for (0..nd) |d| dst_shape[d] = @intCast(slice_dims[d]);
-        if (mlx_broadcast_to(res, arrFromBox(upd), if (nd > 0) &dst_shape else null, nd, s) != 0) return failOpInner("mlx_slice_update", &.{ src_arr, update_arr });
-        return 0;
-    }
-
-    const out = copyBoxForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
-    defer out.release();
-
-    // Stock MLX SliceUpdate::eval_gpu (`indexing.cpp:740-757`): prepare_slice + copy_gpu_inplace(GeneralGeneral).
-    var out_elem_off: i64 = 0;
-    var slice_out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
-    for (0..nd) |d| {
-        out_elem_off += starts_arr[d] * out.meta().strides[d];
-        slice_out_strides[d] = out.meta().strides[d] * steps_arr[d];
-    }
-    const out_byte_off = std.math.cast(isize, @as(i128, out_elem_off) * @as(i128, out.meta().dtype.byteSize())) orelse
-        return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
-    const dt = src.meta().dtype;
-    const plan = stock_copy.planCopy(
-        dt,
-        dt,
-        slice_dims[0..nd],
-        upd_bcast_strides[0..nd],
-        slice_out_strides[0..nd],
-        upd.meta().elemCount(),
-        out.meta().elemCount(),
-        .GeneralGeneral,
-        false,
-    ) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
-    const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, ut: ext.Tensor, ot: ext.Tensor, off_b: isize, dims: [ext.types.MAX_DIMS]i32, out_st: [ext.types.MAX_DIMS]i64, pl: stock_copy.CopyPlan) ext.Error!void {
-            var dst_t = try ot.shiftBytes(off_b);
-            dst_t.shape = dims;
-            dst_t.strides = out_st;
-            return stock_copy.encodeCopyInplace(ctx, enc, ut, dst_t, &pl);
-        }
-    };
-    encodeOp(&.{upd}, &.{out}, Runner.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr })), out.outputTensor(), out_byte_off, slice_dims, slice_out_strides, plan }) catch {
-        return failOp("mlx_slice_update", "invalid argument", &.{ src_arr, update_arr });
-    };
-    assignRetained(res, out);
-    return 0;
+    return sliceUpdateImpl("mlx_slice_update", res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, false, s);
 }
 
 fn runSliceUpdateOp(
@@ -15284,27 +15303,93 @@ fn ownsPooledBufferAlone(box: *ArrayBox) bool {
     };
 }
 
-/// Runs deferred slice updates: in place when the spec is the last holder of the source, otherwise into one copy.
+/// True when `upd` shares `src`'s underlying allocation and cannot safely be read while
+/// `src` is overwritten in place.
+fn sliceUpdateAliasesSource(src: *ArrayBox, upd: *ArrayBox) bool {
+    if (upd.rootBox() == src.rootBox()) return true;
+    const st = src.outputTensor();
+    if (!upd.isLazy() and st.mtlBuf() != null and upd.outputTensor().mtlBuf() == st.mtlBuf()) return true;
+    return false;
+}
+
+/// Single owner of slice-update write-target / donation decisions across `mlx_slice_update`,
+/// `qsSliceUpdateDonate`, and `materializeSliceUpdate`.
+/// Decides whether `src` may be written in place, into which concrete box, and with which
+/// strides (guaranteed to match `src`'s row-contiguous strides):
+/// - Refuses full-slice overwrites (`ops.cpp:910-913` returns `broadcast_to(astype(upd), shape)`),
+///   0-d arrays, non-positive steps, lazy/shared/non-row-contiguous/non-pooled sources, foreign
+///   holds, and updates that alias `src`.
+/// - Unwraps a `.view_of` `.pooled_buf` ONLY when the parent matches `src`'s `logical_dtype`,
+///   `shapeSlice()`, AND `stridesSlice()` so repeated updates never stack views and a
+///   differently-strided (e.g. transposed) parent is never written or bound with the wrong strides.
+fn resolveSliceWriteTarget(
+    src: *ArrayBox,
+    upd: *ArrayBox,
+    full_overwrite: bool,
+    steps: []const i64,
+) ?*ArrayBox {
+    if (full_overwrite) return null;
+    const nd: usize = src.meta().ndim;
+    if (nd == 0 or steps.len != nd) return null;
+    for (steps) |step| if (step <= 0) return null;
+    if (!ownsPooledBufferAlone(src) or !src.meta().isRowContiguous()) return null;
+    const st = src.outputTensor();
+    if (st.owner) |own| if (own.foreignCount() > 0) return null;
+    if (sliceUpdateAliasesSource(src, upd)) return null;
+    return switch (src.storage) {
+        .view_of => |v| blk: {
+            const pm = v.parent.toLogical().meta();
+            const sm = src.meta();
+            if (v.parent.logical_dtype == src.logical_dtype and
+                std.mem.eql(i32, pm.shapeSlice(), sm.shapeSlice()) and
+                std.mem.eql(i64, pm.stridesSlice(), sm.stridesSlice()))
+            {
+                break :blk v.parent;
+            }
+            break :blk src;
+        },
+        else => src,
+    };
+}
+
+/// Single owner of lazy-source materialization before a donated slice write: enters
+/// `KvPolicy.forWrite(src)` so unread `>= 1 MiB` zero-fill KV buffers stay page-exact (`.born`).
+fn materializeForSliceWrite(src: *ArrayBox) ext.Error!void {
+    if (src.mat_state.load(.acquire) == 0) return;
+    const kv_scope = kv_alloc.enter(KvPolicy.forWrite(src));
+    defer kv_alloc.leave(kv_scope);
+    try src.materializeIfLazy();
+}
+
+/// Runs deferred slice updates: asks `resolveSliceWriteTarget` whether `u.src` may be donated
+/// across every queued item, otherwise writes all items into one fresh copy (`copyBoxForWrite`).
 fn materializeSliceUpdate(u: *const LazySliceUpdate) ext.Error!*ArrayBox {
     const nd: usize = u.src.meta().ndim;
     const items = u.items.items;
-    const first = &items[0];
-    var box: *ArrayBox = undefined;
-    if (sliceUpdateDonated(arrFromBox(u.src), arrFromBox(first.upd), &first.start, nd, &first.stop, nd, &first.strides, nd, .{ .ctx = null })) {
-        // Hand on the buffer itself, so repeated updates do not stack one view on another.
-        box = switch (u.src.storage) {
-            .view_of => |v| if (v.parent.logical_dtype == u.src.logical_dtype and
-                std.mem.eql(i32, v.parent.toLogical().meta().shapeSlice(), u.src.meta().shapeSlice())) v.parent else u.src,
-            else => u.src,
-        };
-        box.retain();
-    } else {
-        box = try copyBoxForWrite(u.src);
-        errdefer box.release();
-        try applySliceUpdate(box, first, nd);
+    var first_steps: [ext.types.MAX_DIMS]i64 = @splat(0);
+    for (0..nd) |d| first_steps[d] = items[0].strides[d];
+    var donated = resolveSliceWriteTarget(u.src, items[0].upd, false, first_steps[0..nd]);
+    if (donated != null) {
+        for (items[1..]) |*item| {
+            if (sliceUpdateAliasesSource(u.src, item.upd)) {
+                donated = null;
+                break;
+            }
+            for (0..nd) |d| {
+                if (item.strides[d] <= 0) {
+                    donated = null;
+                    break;
+                }
+            }
+            if (donated == null) break;
+        }
     }
+    const box = if (donated) |dst| blk: {
+        dst.retain();
+        break :blk dst;
+    } else try copyBoxForWrite(u.src);
     errdefer box.release();
-    for (items[1..]) |*item| try applySliceUpdate(box, item, nd);
+    for (items) |*item| try applySliceUpdate(box, item, nd);
     return box;
 }
 
@@ -15356,47 +15441,9 @@ fn appendSliceUpdate(src: *ArrayBox, upd: *ArrayBox, start: [*]const c_int, stop
     return true;
 }
 
-/// Writes the update into `src_arr`'s own buffer and returns true when nothing else can see the
-/// old value: `src_arr` alone owns a row-contiguous pooled buffer (`ownsPooledBufferAlone`) with no
-/// foreign holds, and `update_arr` does not alias it.
-/// Otherwise writes nothing and returns false.
-fn sliceUpdateDonated(
-    src_arr: mlx_array,
-    update_arr: mlx_array,
-    start: ?[*]const c_int,
-    start_num: usize,
-    stop: ?[*]const c_int,
-    stop_num: usize,
-    strides: ?[*]const c_int,
-    strides_num: usize,
-    s: mlx_stream,
-) bool {
-    const src = deviceBoxFromArr("slice_update", src_arr) orelse return false;
-    const upd = deviceBoxFromArr("slice_update", update_arr) orelse return false;
-    if (!ownsPooledBufferAlone(src) or !src.meta().isRowContiguous()) return false;
-    const st = src.outputTensor();
-    if (upd.rootBox() == src.rootBox()) return false;
-    if (!upd.isLazy() and st.mtlBuf() != null and upd.outputTensor().mtlBuf() == st.mtlBuf()) return false;
-    if (st.owner) |own| if (own.foreignCount() > 0) return false;
-    if (mlx_slice_update_inplace(
-        src_arr,
-        update_arr,
-        start orelse return false,
-        start_num,
-        stop orelse return false,
-        stop_num,
-        strides orelse return false,
-        strides_num,
-        s,
-    ) != 0) {
-        clearRecoveredError();
-        return false;
-    }
-    return true;
-}
-
-/// Slice update that may consume `src_arr`: donates its buffer when `sliceUpdateDonated` allows it
-/// and retains `src_arr` into `res`; otherwise copies out like `mlx_slice_update`.
+/// Slice update that may consume `src_arr`: routes through `sliceUpdateImpl` with `allow_donate = true`
+/// so full-overwrite broadcast layout, `KvPolicy.forWrite` lazy materialization, and write-target
+/// donation share one owner with `mlx_slice_update` and `materializeSliceUpdate`.
 pub fn qsSliceUpdateDonate(
     res: *mlx_array,
     src_arr: mlx_array,
@@ -15409,13 +15456,7 @@ pub fn qsSliceUpdateDonate(
     strides_num: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    // Updates that still wait run first: the array they leave belongs to `src_arr` alone.
-    if (deviceBoxFromArr("slice_update", src_arr)) |src| src.materializeIfLazy() catch |e| return failOpErr("qsSliceUpdateDonate", e, &.{src_arr});
-    if (sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) {
-        assignRetained(res, deviceBoxFromArr("qsSliceUpdateDonate", src_arr).?);
-        return 0;
-    }
-    return mlx_slice_update(res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s);
+    return sliceUpdateImpl("qsSliceUpdateDonate", res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, true, s);
 }
 
 pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {

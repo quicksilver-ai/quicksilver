@@ -18121,3 +18121,264 @@ test "gpu: #1501 MLX_ENABLE_INT8_QMM dispatches stock qmm_int_nax (split_k=1 and
 
     try case.finish();
 }
+
+test "gpu: slice write owner (1) deferred update on row-contiguous view of transposed parent" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const ok = std.testing.expectEqual;
+
+    const a_vals = [_]f32{
+        0,  1,  2,  3,
+        4,  5,  6,  7,
+        8,  9,  10, 11,
+        12, 13, 14, 15,
+    };
+    const sh = [_]c_int{ 4, 4 };
+    const a = test_operands.mlxValues(&a_vals, &sh, .float32);
+    defer _ = m.mlx_array_free(a);
+
+    var at = m.mlx_array_new();
+    defer _ = m.mlx_array_free(at);
+    try ok(@as(c_int, 0), m.mlx_transpose(&at, a, s));
+
+    // `p` is a col-contiguous `.pooled_buf` with shape (4, 4) and strides (1, 4).
+    var p = m.mlx_array_new();
+    var p_alive = true;
+    defer if (p_alive) {
+        _ = m.mlx_array_free(p);
+    };
+    try ok(@as(c_int, 0), m.mlx_copy(&p, at, s));
+    try ok(@as(usize, 1), m.mlx_array_strides(p)[0]);
+    try ok(@as(usize, 4), m.mlx_array_strides(p)[1]);
+
+    // `b = p.T` is a row-contiguous `.view_of(p)` with strides (4, 1) while `p` still holds ref #2.
+    var b = m.mlx_array_new();
+    defer _ = m.mlx_array_free(b);
+    try ok(@as(c_int, 0), m.mlx_transpose(&b, p, s));
+    try ok(@as(usize, 4), m.mlx_array_strides(b)[0]);
+    try ok(@as(usize, 1), m.mlx_array_strides(b)[1]);
+
+    const r0_vals = [_]f32{ 100, 101, 102, 103 };
+    const rsh = [_]c_int{ 1, 4 };
+    const r0 = test_operands.mlxValues(&r0_vals, &rsh, .float32);
+    defer _ = m.mlx_array_free(r0);
+
+    // 1 queued deferred update while `p` is alive, then drop `p` before eval so `materializeSliceUpdate` donates.
+    try ok(@as(c_int, 0), m.mlx_slice_update(&b, b, r0, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    _ = m.mlx_array_free(p);
+    p_alive = false;
+
+    try ok(@as(c_int, 0), m.mlx_array_eval(b));
+    const got = m.mlx_array_data_float32(b) orelse return error.NoData;
+    const want = [_]f32{
+        100, 101, 102, 103,
+        4,   5,   6,   7,
+        8,   9,   10,  11,
+        12,  13,  14,  15,
+    };
+    try std.testing.expectEqualSlices(f32, &want, got[0..16]);
+}
+
+test "gpu: slice write owner (2) several deferred updates on row-contiguous view of transposed parent" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const ok = std.testing.expectEqual;
+
+    const a_vals = [_]f32{
+        0,  1,  2,  3,
+        4,  5,  6,  7,
+        8,  9,  10, 11,
+        12, 13, 14, 15,
+    };
+    const sh = [_]c_int{ 4, 4 };
+    const a = test_operands.mlxValues(&a_vals, &sh, .float32);
+    defer _ = m.mlx_array_free(a);
+
+    var at = m.mlx_array_new();
+    defer _ = m.mlx_array_free(at);
+    try ok(@as(c_int, 0), m.mlx_transpose(&at, a, s));
+
+    var p = m.mlx_array_new();
+    var p_alive = true;
+    defer if (p_alive) {
+        _ = m.mlx_array_free(p);
+    };
+    try ok(@as(c_int, 0), m.mlx_copy(&p, at, s));
+
+    var b = m.mlx_array_new();
+    defer _ = m.mlx_array_free(b);
+    try ok(@as(c_int, 0), m.mlx_transpose(&b, p, s));
+
+    const r0_vals = [_]f32{ 100, 101, 102, 103 };
+    const r2_vals = [_]f32{ 200, 201, 202, 203 };
+    const rsh = [_]c_int{ 1, 4 };
+    const r0 = test_operands.mlxValues(&r0_vals, &rsh, .float32);
+    defer _ = m.mlx_array_free(r0);
+    const r2 = test_operands.mlxValues(&r2_vals, &rsh, .float32);
+    defer _ = m.mlx_array_free(r2);
+
+    // 2 queued deferred updates while `p` is alive, then drop `p` before eval.
+    try ok(@as(c_int, 0), m.mlx_slice_update(&b, b, r0, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try ok(@as(c_int, 0), m.mlx_slice_update(&b, b, r2, &[_]c_int{ 2, 0 }, 2, &[_]c_int{ 3, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    _ = m.mlx_array_free(p);
+    p_alive = false;
+
+    try ok(@as(c_int, 0), m.mlx_array_eval(b));
+    const got = m.mlx_array_data_float32(b) orelse return error.NoData;
+    const want = [_]f32{
+        100, 101, 102, 103,
+        4,   5,   6,   7,
+        200, 201, 202, 203,
+        12,  13,  14,  15,
+    };
+    try std.testing.expectEqualSlices(f32, &want, got[0..16]);
+}
+
+test "gpu: slice write owner (3) qsSliceUpdateDonate full overwrite with broadcast update preserves broadcast layout" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const ok = std.testing.expectEqual;
+
+    const a_vals = [_]f32{
+        0,  1,  2,  3,
+        4,  5,  6,  7,
+        8,  9,  10, 11,
+        12, 13, 14, 15,
+    };
+    const sh = [_]c_int{ 4, 4 };
+    const a = test_operands.mlxValues(&a_vals, &sh, .float32);
+    defer _ = m.mlx_array_free(a);
+
+    // Copy to a sole-owner `.pooled_buf` so donation is otherwise eligible.
+    var src = m.mlx_array_new();
+    defer _ = m.mlx_array_free(src);
+    try ok(@as(c_int, 0), m.mlx_copy(&src, a, s));
+    try ok(@as(c_int, 0), m.mlx_array_eval(src));
+    const src_buf = m.arrayTensorForTest(src).?.mtlBuf().?;
+
+    const row_vals = [_]f32{ 10, 20, 30, 40 };
+    const row_sh = [_]c_int{ 1, 4 };
+    const upd = test_operands.mlxValues(&row_vals, &row_sh, .float32);
+    defer _ = m.mlx_array_free(upd);
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try ok(@as(c_int, 0), m.qsSliceUpdateDonate(&out, src, upd, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 4, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    // Must match Stock `ops.cpp:910-913`: return broadcast view (stride 0 on broadcast axis), not overwrite `src`.
+    try ok(@as(usize, 0), m.mlx_array_strides(out)[0]);
+    try ok(@as(usize, 1), m.mlx_array_strides(out)[1]);
+    try std.testing.expect(src_buf != m.arrayTensorForTest(out).?.mtlBuf().?);
+
+    var out_contig = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_contig);
+    try ok(@as(c_int, 0), m.mlx_contiguous(&out_contig, out, false, s));
+    try ok(@as(c_int, 0), m.mlx_array_eval(out_contig));
+    try ok(@as(c_int, 0), m.mlx_array_eval(src));
+    const want_out = [_]f32{
+        10, 20, 30, 40,
+        10, 20, 30, 40,
+        10, 20, 30, 40,
+        10, 20, 30, 40,
+    };
+    try std.testing.expectEqualSlices(f32, &want_out, m.mlx_array_data_float32(out_contig).?[0..16]);
+    try std.testing.expectEqualSlices(f32, &a_vals, m.mlx_array_data_float32(src).?[0..16]);
+}
+
+test "gpu: slice write owner (4) lazy 1 MiB mlx_zeros via qsSliceUpdateDonate and mx.compile stays page-exact" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const ok = std.testing.expectEqual;
+
+    // 1 * 8 * 512 * 128 * 2 bytes = 1,048,576 bytes (exactly 1 MiB = kv_alloc.MIN_BYTES).
+    const chunk = [_]c_int{ 1, 8, 512, 128 };
+    const from = [_]c_int{ 0, 0, 0, 0 };
+    const to = [_]c_int{ 1, 8, 2, 128 };
+    const step = [_]c_int{ 1, 1, 1, 1 };
+
+    const three = test_operands.mlxValues(&[_]f32{3.0}, &.{}, .float32);
+    defer _ = m.mlx_array_free(three);
+    var patch = m.mlx_array_new();
+    defer _ = m.mlx_array_free(patch);
+    try ok(@as(c_int, 0), m.mlx_full(&patch, &[_]c_int{ 1, 8, 2, 128 }, 4, three, .float16, s));
+
+    // (a) Direct `qsSliceUpdateDonate` on a lazy 1 MiB `mlx_zeros` must enter `KvPolicy.forWrite` (.born).
+    {
+        var z = m.mlx_array_new();
+        defer _ = m.mlx_array_free(z);
+        try ok(@as(c_int, 0), m.mlx_zeros(&z, &chunk, 4, .float16, s));
+        const before = m.kvAllocStats();
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try ok(@as(c_int, 0), m.qsSliceUpdateDonate(&out, z, patch, &from, 4, &to, 4, &step, 4, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expect(m.arrayIsExact(out));
+        try ok(before.n_born + 1, m.kvAllocStats().n_born);
+
+        var head = m.mlx_array_new();
+        defer _ = m.mlx_array_free(head);
+        try ok(@as(c_int, 0), m.mlx_slice(&head, out, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, 1, 3, 128 }, 4, &step, 4, s));
+        var head32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(head32);
+        try ok(@as(c_int, 0), m.mlx_astype(&head32, head, .float32, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(head32));
+        const got = m.mlx_array_data_float32(head32) orelse return error.NoData;
+        try ok(@as(f32, 3.0), got[0]);
+        try ok(@as(f32, 0.0), got[2 * 128]);
+    }
+
+    // (b) Inside a compiled function (`mx.compile`), both `qsSliceUpdateDonate` and `mlx_slice_update`
+    //     on a lazy 1 MiB `mlx_zeros` must stay page-exact (`.born`).
+    const f = struct {
+        fn call(res: *m.mlx_vector_array, inp: m.mlx_vector_array, _: ?*anyopaque) callconv(.c) c_int {
+            const st = m.gpuStream();
+            var a: [5]m.mlx_array = undefined;
+            for (&a) |*v| v.* = m.mlx_array_new();
+            defer for (a) |v| {
+                _ = m.mlx_array_free(v);
+            };
+            const lo = [_]c_int{ 0, 0, 0, 0 };
+            const hi = [_]c_int{ 1, 8, 2, 128 };
+            const sr = [_]c_int{ 1, 1, 1, 1 };
+            const sh1m = [_]c_int{ 1, 8, 512, 128 };
+            if (m.mlx_vector_array_get(&a[0], inp, 0) != 0) return -1;
+            if (m.mlx_zeros(&a[1], &sh1m, 4, .float16, st) != 0) return -1;
+            if (m.qsSliceUpdateDonate(&a[2], a[1], a[0], &lo, 4, &hi, 4, &sr, 4, st) != 0) return -1;
+            if (m.mlx_zeros(&a[3], &sh1m, 4, .float16, st) != 0) return -1;
+            if (m.mlx_slice_update(&a[4], a[3], a[0], &lo, 4, &hi, 4, &sr, 4, st) != 0) return -1;
+            if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
+            res.* = m.mlx_vector_array_new_data(&[_]m.mlx_array{ a[2], a[4] }, 2);
+            return 0;
+        }
+    }.call;
+    const eager = m.mlx_closure_new_func_payload(f, null, null);
+    defer _ = m.mlx_closure_free(eager);
+    var fun = m.mlx_closure{ .ctx = null };
+    try ok(@as(c_int, 0), m.mlx_compile(&fun, eager, false));
+    defer _ = m.mlx_closure_free(fun);
+
+    const ins = m.mlx_vector_array_new_value(patch);
+    defer _ = m.mlx_vector_array_free(ins);
+    const before = m.kvAllocStats();
+    var outs = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(outs);
+    try ok(@as(c_int, 0), m.mlx_closure_apply(&outs, fun, ins));
+    try ok(@as(c_int, 0), m.mlx_eval(outs));
+    try ok(before.n_born + 2, m.kvAllocStats().n_born);
+    for (0..2) |i| {
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try ok(@as(c_int, 0), m.mlx_vector_array_get(&y, outs, i));
+        try std.testing.expect(m.arrayIsExact(y));
+        var head = m.mlx_array_new();
+        defer _ = m.mlx_array_free(head);
+        try ok(@as(c_int, 0), m.mlx_slice(&head, y, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, 1, 3, 128 }, 4, &step, 4, s));
+        var head32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(head32);
+        try ok(@as(c_int, 0), m.mlx_astype(&head32, head, .float32, s));
+        try ok(@as(c_int, 0), m.mlx_array_eval(head32));
+        const got = m.mlx_array_data_float32(head32) orelse return error.NoData;
+        try ok(@as(f32, 3.0), got[0]);
+        try ok(@as(f32, 0.0), got[2 * 128]);
+    }
+    try ok(@as(c_int, 0), m.mlx_synchronize(s));
+}
