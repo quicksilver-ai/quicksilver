@@ -657,6 +657,24 @@ test "gpu: #1351 the kernel of a group reads every layout as MLX does" {
     for (got) |x| try expectEqual(0, m.mlx_array_size(x));
 }
 
+test "gpu: #1666 a compiled function reads a view past element 2^32" {
+    var pool: Pool = .{};
+    defer pool.deinit();
+    const row: usize = 1 << 30;
+    const base = blk: {
+        const host = try std.heap.page_allocator.alloc(u8, 5 * row);
+        defer std.heap.page_allocator.free(host);
+        for (0..5) |i| host[i * row] = @intCast(10 + i);
+        break :blk pool.of(u8, host, &.{ 5, @intCast(row) }, .uint8);
+    };
+    var column: Array = .{};
+    try ok(m.mlx_slice(&column, base, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 5, 1 }, 2, &[_]c_int{ 1, 1 }, 2, gpu()));
+    _ = pool.keep(column);
+    // Row 4 starts at element 2^32, which a 32-bit index turns into element 0.
+    try std.testing.expectEqualSlices(u8, &.{ 10, 11, 12, 13, 14 }, try bytesOf(&pool, column));
+    try checkKernels(twoResults, &.{ column, column }, false, 1);
+}
+
 fn onlyHere(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
     var c: Calc = .{};
     const x = c.arg(in, 0);
