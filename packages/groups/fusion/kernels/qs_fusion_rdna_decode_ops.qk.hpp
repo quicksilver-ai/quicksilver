@@ -67,50 +67,8 @@ QS_STATIC_ASSERT(QS_OFFSETOF(QsHcCombNormQ8Params, eps) == 20, "QsHcCombNormQ8Pa
 QS_STATIC_ASSERT(QS_OFFSETOF(QsHcCombNormQ8Params, _pad0) == 24, "QsHcCombNormQ8Params._pad0 offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsHcCombNormQ8Params, _pad1) == 28, "QsHcCombNormQ8Params._pad1 offset");
 
-// Self-contained freestanding IEEE-754 exp/sigmoid/silu (zero external libcalls, zero ocml/libdevice,
-// bit-identical across Metal, CUDA, HIP, RDNA4, CDNA3, and CPU reference).
-QS_FUNC QS_FORCEINLINE float qs_fusion_exp_f32(float x) {
-    if (qs_isnan_f32(x)) return x;
-    if (x <= -88.72283935546875f) return 0.0f;
-    if (x >= 88.72283935546875f) return qs_bits_to_f32(0x7F800000u);
-    const float kf = qs_rint_rne(x * QS_LOG2E_F);
-    const int k = (int)kf;
-    const float ln2_hi = 0.693145751953125f;
-    const float ln2_lo = 1.428606765330187045e-6f;
-    const float r = (x - kf * ln2_hi) - kf * ln2_lo;
-    float p = 1.98412698e-4f;       // 1/5040
-    p = p * r + 1.38888889e-3f;     // 1/720
-    p = p * r + 8.33333333e-3f;     // 1/120
-    p = p * r + 4.16666667e-2f;     // 1/24
-    p = p * r + 1.66666667e-1f;     // 1/6
-    p = p * r + 0.5f;
-    p = p * r + 1.0f;
-    p = p * r + 1.0f;
-    if (k < -126) {
-        const float s1 = qs_bits_to_f32((qs_u32)(k + 191) << 23u);
-        const float s2 = qs_bits_to_f32((qs_u32)(63) << 23u); // 2^-64
-        return (p * s1) * s2;
-    }
-    if (k > 127) {
-        const float s1 = qs_bits_to_f32((qs_u32)(k + 63) << 23u);
-        const float s2 = qs_bits_to_f32((qs_u32)(191) << 23u); // 2^64
-        return (p * s1) * s2;
-    }
-    const float scale = qs_bits_to_f32((qs_u32)(k + 127) << 23u);
-    return p * scale;
-}
-
-QS_FUNC QS_FORCEINLINE float qs_fusion_sigmoid_f32(float x) {
-    if (x >= 0.0f) {
-        return 1.0f / (1.0f + qs_fusion_exp_f32(-x));
-    }
-    const float e = qs_fusion_exp_f32(x);
-    return e / (1.0f + e);
-}
-
-QS_FUNC QS_FORCEINLINE float qs_fusion_silu_f32(float x) {
-    return x * qs_fusion_sigmoid_f32(x);
-}
+// Uses single-owner freestanding `qs_sigmoid_freestanding_f32` and `qs_silu_freestanding_f32`
+// from `packages/groups/common/include/qs_kernel.h`.
 
 // ---------------------------------------------------------------------------
 // 1. GDN Output RMSNorm * Sigmoid(z) -> Q8_1 F32 (`qs_fusion_gdn_norm_gate_q8_f32`)
@@ -166,7 +124,7 @@ QS_KERNEL qs_fusion_gdn_norm_gate_q8_f32(
     const qs_u64 q8_head_base = (qs_u64)tok * (qs_u64)p.out_q8_row_stride_bytes + (qs_u64)hv * 4u * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
 
     for (qs_u32 c = 0u; c < 4u; ++c) {
-        const float y = v_out[c] * inv_rms * v_norm[c] * qs_fusion_sigmoid_f32(v_z[c]);
+        const float y = v_out[c] * inv_rms * v_norm[c] * qs_sigmoid_freestanding_f32(v_z[c]);
         const float xf = qs_q8_1_f32_sanitize_lane(y);
 
         smem[lane] = qs_fabs(xf);
@@ -251,7 +209,7 @@ QS_KERNEL qs_fusion_ple_conv_add_f32(
         const qs_u64 toff = (qs_u64)t * ch_stride + c64;
         const float nt = normed[toff];
         const float y = ((w0 * h0 + w1 * h3) + w2 * h6) + w3 * nt;
-        const float s = qs_fusion_silu_f32(y);
+        const float s = qs_silu_freestanding_f32(y);
         hidden[toff] = (hidden[toff] + gated[toff]) + s;
 
         h0 = h1;
@@ -328,9 +286,9 @@ QS_KERNEL qs_fusion_hc_comb_norm_q8_f32(
     const qs_u64 tok_base = (qs_u64)tok * 2048u;
     const qs_u64 norm_base = (qs_u64)c * 2048u;
 
-    const float w_inj = 2.0f * qs_fusion_sigmoid_f32(inject[(qs_u64)tok * (qs_u64)p.inject_stride_elems + (qs_u64)c] * 0.25f);
+    const float w_inj = 2.0f * qs_sigmoid_freestanding_f32(inject[(qs_u64)tok * (qs_u64)p.inject_stride_elems + (qs_u64)c] * 0.25f);
     const float w_shexp = (p.has_shexp != 0u)
-        ? qs_fusion_sigmoid_f32(shexp_gate[(qs_u64)tok * (qs_u64)p.shexp_gate_stride_elems])
+        ? qs_sigmoid_freestanding_f32(shexp_gate[(qs_u64)tok * (qs_u64)p.shexp_gate_stride_elems])
         : 0.0f;
 
     float cached[8];
