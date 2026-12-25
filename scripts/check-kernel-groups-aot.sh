@@ -468,6 +468,9 @@ make_qkh_wrapper() {
         if grep -Fq 'qs_rope_math.h' "$qsrc"; then
             echo '#include "qs_rope_math.h"'
         fi
+        if grep -Fq 'qs_ops_abi.h' "$qsrc"; then
+            echo '#include "qs_ops_abi.h"'
+        fi
         cat "$qsrc"
         cat <<'EOF'
 QS_KERNEL qs_aot_qkh_probe(QS_BUF_OUT(float, y, 0) QS_METAL_ATTRS) {
@@ -874,6 +877,9 @@ ALLOW = {
         "qs_sigmoid_bf16",
         "qs_sigmoid_mlx_bf16",
     }),
+    "ops_rms_norm_mlx_bf16_metal.metal": frozenset({
+        "qs_fus__ops_rms_norm_mlx_bf16",
+    }),
 }
 allowed = ALLOW.get(unit_name, frozenset())
 defs = list(re.finditer(r"define\b[^\n]*@([A-Za-z0-9_$.]+)\b.*?\n\}\n", ir, re.S))
@@ -1037,14 +1043,18 @@ if [ "$MODE" = "metal" ]; then
                 -I"$INC_DIR" -c "$FSRC" -o "$AIR_FILE"
             "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
             test -s "$LIB_FILE"
-            # #1190 bf16 NaN canonicalization AIR gate for KGDAG-generated minmax reduce units.
-            case "$(basename "$FSRC")" in
-                ops_reduce_axis_small_minmax_bf16_metal.metal|ops_reduce_axis_minmax_bf16_metal.metal)
+            # #636 raw-bf16 AIR gate + #1190 bf16 NaN canonicalization AIR gate for converted KGDAG ops_* and nax units.
+            FBASE="$(basename "$FSRC")"
+            case "$FBASE" in
+                ops_*_metal.metal|nax_bf16_gemm_*_nax_metal.metal|nax_q4_g64_*_nax*_metal.metal)
                     FLL_FILE="${TMP_DIR}/${FTAG}_${FMM}.ll"
                     metal_mm_flags_for_mode "$FMM"
                     "$METAL_BIN" -std="$MSTD" -O2 "${METAL_MM_FLAGS[@]}" \
                         -I"$INC_DIR" -S -emit-llvm "$FSRC" -o "$FLL_FILE"
-                    qs_run_python_block python3 - "$FLL_FILE" "$(basename "$FSRC")" <<'PY'
+                    check_metal_no_raw_bf16_arith_air "$FLL_FILE" "$FBASE" "${FTAG}:${FMM}"
+                    case "$FBASE" in
+                        ops_reduce_axis_small_minmax_bf16_metal.metal|ops_reduce_axis_minmax_bf16_metal.metal)
+                            qs_run_python_block python3 - "$FLL_FILE" "$FBASE" <<'PY'
 import re, sys
 ir = open(sys.argv[1], "r", encoding="utf-8").read()
 src = sys.argv[2]
@@ -1089,6 +1099,8 @@ print(
     f"(0x7FC0_refs={qnan_hits}, fptrunc_to_bfloat={fp_hits})"
 )
 PY
+                            ;;
+                    esac
                     ;;
             esac
             case "$PROBED_FUSION_MODES" in

@@ -392,7 +392,9 @@ fn checkAirHygiene(
             } else if (is_metal4 and (std.mem.startsWith(u8, sym, "_ZN5metal") or std.mem.startsWith(u8, sym, "_ZN3mpp"))) {
                 // Metal 4.0 tensor / cooperative_tensor intrinsic wrapper.
             } else {
-                std.debug.print("[zero-overhead] FAIL (air-hygiene): unexpected outlined define @{s} in {s}\n", .{ sym, expected_kernel_sym });
+                if (!builtin.is_test) {
+                    std.debug.print("[zero-overhead] FAIL (air-hygiene): unexpected outlined define @{s} in {s}\n", .{ sym, expected_kernel_sym });
+                }
                 return error.OutlinedHelperCallDetected;
             }
         }
@@ -413,7 +415,9 @@ fn checkAirHygiene(
         {
             continue;
         }
-        std.debug.print("[zero-overhead] FAIL (air-hygiene): unexpected private stack alloca in {s}: {s}\n", .{ expected_kernel_sym, line });
+        if (!builtin.is_test) {
+            std.debug.print("[zero-overhead] FAIL (air-hygiene): unexpected private stack alloca in {s}: {s}\n", .{ expected_kernel_sym, line });
+        }
         return error.UnexpectedAllocaInMetalAir;
     }
 }

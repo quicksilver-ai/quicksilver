@@ -1,6 +1,6 @@
 # ops_norm_reduce_core.qkh.hpp
 
-Composable KGDAG cores and hooks for deterministic RMSNorm, RoPE, axis reduction, and axis softmax in `quickgroup-ops` (replaces standalone `qs_ops_norm_reduce.qk.hpp`).
+Composable KGDAG cores and hooks for deterministic RMSNorm, RoPE, axis reduction, and axis softmax in `quickgroup-ops`.
 
 ## Kernels (30 AOT-generated Metal 3.2 units)
 

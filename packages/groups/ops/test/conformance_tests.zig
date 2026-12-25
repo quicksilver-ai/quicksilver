@@ -122,6 +122,16 @@ test "quickgroup-ops: all declared unit entries are unique, present in unit MSL,
 
 test "quickgroup-ops: qs_ops_abi.h matches Zig leaf byte-for-byte with zero hand structs (#519 D1)" {
     try std.testing.expectEqualStrings(kg_ops.ops_abi.PORTABLE_HEADER, kg_ops.ABI_HEADER_FILE);
+    try std.testing.expect(!@hasDecl(kg_ops.ops_abi, "QsRopeParams"));
+    try std.testing.expect(!@hasDecl(kg_ops.ops_abi, "QsReduceParams"));
+    try std.testing.expect(!@hasDecl(qs.ops, "QsRopeParams"));
+    try std.testing.expect(!@hasDecl(qs.ops, "QsReduceParams"));
+    // Pin #519 single-owner QS_OPS_TG_WIDTH & QS_REDUCE_OP_* in generated ops_norm_reduce units.
+    for (kg_ops.NORM_REDUCE_ENTRIES) |entry| {
+        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        try std.testing.expect(std.mem.indexOf(u8, fu.source, kg_ops.ops_abi.OPS_CONSTS_HEADER) != null);
+        try std.testing.expect(std.mem.indexOf(u8, fu.source, "OpsNormReduceConst") == null);
+    }
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.COPY_SOURCE, "struct QsEmbedParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.LAYOUT_SOURCE, "struct QsBcastElemParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.MATMUL_MLX_SOURCE, "struct QsGemmParams") == null);

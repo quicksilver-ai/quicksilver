@@ -29,6 +29,7 @@ const nax_bf16_graphs = @import("nax_bf16_graphs");
 const attn_graphs = @import("attn_graphs");
 const nax_graphs = @import("nax_graphs");
 const ops_graphs = @import("ops_graphs");
+const kg_ops = @import("quickgroup_ops");
 
 const ALL_PHASE1_AOT_MATRIX =
     graphs.PHASE1_AOT_MATRIX_HEAD ++
@@ -157,7 +158,9 @@ fn emitAllMatrixHeaders(
     try uw.writeAll("#pragma once\n");
     try uw.writeAll("#ifndef QS_HOST_ABI_CHECK\n#error \"Generated fusion ABI umbrella header is host-check only; define QS_HOST_ABI_CHECK\"\n#endif\n");
     try uw.writeAll("#include \"qs_kernel.h\"\n");
-    try uw.writeAll("#include \"qs_rope_math.h\"\n\n");
+    try uw.writeAll("#include \"qs_rope_math.h\"\n");
+    try uw.writeAll(kg_ops.ops_abi.OPS_CONSTS_HEADER);
+    try uw.writeAll("\n");
 
     for (AOT_MATRIX_SPECS) |spec| {
         switch (spec) {
@@ -328,6 +331,7 @@ const GRAPH_MODE_OVERRIDES = [_]graphs.GraphModeSpec{
 };
 
 const ROPE_MATH_REQUIRE_MARKER = "// QS_REQUIRES: qs_rope_math.h";
+const OPS_ABI_CONSTS_REQUIRE_MARKER = "// QS_REQUIRES: qs_ops_abi.h";
 
 fn isMlxStockAllowlisted(rid: []const u8, allowlist: []const []const u8) bool {
     for (allowlist) |allowed| {
@@ -825,11 +829,14 @@ fn emitDeviceRootMsl(
     defer allocator.free(dev_body);
 
     var needs_rope_math = false;
+    var needs_ops_abi_consts = false;
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
             needs_rope_math = true;
-            break;
+        }
+        if (std.mem.indexOf(u8, disk_unit.source, OPS_ABI_CONSTS_REQUIRE_MARKER) != null) {
+            needs_ops_abi_consts = true;
         }
     }
 
@@ -841,6 +848,9 @@ fn emitDeviceRootMsl(
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
     if (needs_rope_math) {
         try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
+    }
+    if (needs_ops_abi_consts) {
+        try units.append(allocator, .{ .name = "qs_ops_abi_consts.h", .source = kg_ops.ops_abi.OPS_CONSTS_HEADER });
     }
     try units.append(allocator, .{ .name = abi_hdr_name, .source = abi_body });
     for (req_headers) |hdr_name| {
@@ -914,17 +924,23 @@ fn emitDeviceHorizontalMsl(
     defer allocator.free(req_headers);
 
     var needs_rope_math = false;
+    var needs_ops_abi_consts = false;
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
             needs_rope_math = true;
-            break;
+        }
+        if (std.mem.indexOf(u8, disk_unit.source, OPS_ABI_CONSTS_REQUIRE_MARKER) != null) {
+            needs_ops_abi_consts = true;
         }
     }
 
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
     if (needs_rope_math) {
         try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
+    }
+    if (needs_ops_abi_consts) {
+        try units.append(allocator, .{ .name = "qs_ops_abi_consts.h", .source = kg_ops.ops_abi.OPS_CONSTS_HEADER });
     }
 
     for (h.branches, spec.branch_abis) |br, br_abi| {

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single-owner Zig launch ABI leaf for `quickgroup-ops` (`#519` KA-2 / D1).
 //!
-//! Owns all 22 `quickgroup-ops` parameter `extern struct`s (plus re-exports cross-group
+//! Owns all 20 standalone `quickgroup-ops` parameter `extern struct`s (plus re-exports cross-group
 //! `QsGemmParams` from `quickgroup_common_header.shared_abi`), `ReduceOp`, `ElemOp`,
 //! `TG_WIDTH` (256), and `SwigluOaiParams` for `qs_mlx_compiled_extra.metal`.
 
 const common_header = @import("quickgroup_common_header");
 const kernel_abi = common_header.kernel_abi;
 
-/// Shared exact-256 threadgroup width for `qs_ops_norm_reduce` and `ops_matmul_core`.
+/// Shared exact-256 threadgroup width for `ops_norm_reduce_core` and `ops_matmul_core`.
 pub const TG_WIDTH: u32 = 256;
 
 /// Single-owner cross-group GEMM params shared with `quickgroup-nax` (`nax_ops_core.qkh.hpp`).
@@ -160,35 +160,6 @@ pub const QsSdpaParams = extern struct {
     v_ss: u64 = 0,
 };
 
-pub const QsRopeParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
-
-    B: u32,
-    H: u32,
-    S: u32,
-    D: u32,
-    dims: u32,
-    traditional: u32,
-    static_offset: i32,
-    offset_stride_b: u32,
-    scale: f32,
-    inv_freq_scale: f32,
-    log2_base: f32 = 0.0,
-    inv_freq_scale_lo: f32 = 0.0,
-    x_sb: u64,
-    x_sh: u64,
-    x_ss: u64,
-};
-
-pub const QsReduceParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
-
-    outer: u32,
-    reduce_len: u32,
-    inner: u32,
-    op: u32,
-};
-
 pub const QsKvAppendParams = extern struct {
     pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
 
@@ -294,8 +265,6 @@ pub const PARAMS_TYPES = .{
     QsTileParams,
     QsStridedCopyParams,
     QsSdpaParams,
-    QsRopeParams,
-    QsReduceParams,
     QsKvAppendParams,
     QsConcatPlaceParams,
     QsCopyStrided2dParams,
@@ -309,13 +278,18 @@ pub const PARAMS_TYPES = .{
 pub const HEADER_PATH: []const u8 = "packages/groups/ops/kernels/qs_ops_abi.h";
 pub const HEADER_MARKER: []const u8 = "#include \"qs_ops_abi.h\"";
 
+pub const OPS_CONSTS_HEADER: []const u8 =
+    "#ifndef QS_OPS_ABI_CONSTS_H\n#define QS_OPS_ABI_CONSTS_H\n" ++
+    kernel_abi.portableConst("QS_OPS_TG_WIDTH", TG_WIDTH) ++ "\n" ++
+    kernel_abi.portableEnum("REDUCE_OP", ReduceOp) ++ "\n" ++
+    kernel_abi.portableEnum("ELEM_OP", ElemOp) ++
+    "#endif\n";
+
 pub const PORTABLE_HEADER: []const u8 =
     "// SPDX-License-Identifier: Apache-2.0\n" ++
     "// Generated from packages/groups/ops/qs_ops_abi.zig (#519 D1). Do not edit by hand.\n" ++
     "#ifndef QS_OPS_ABI_H\n#define QS_OPS_ABI_H\n\n" ++
-    kernel_abi.portableConst("QS_OPS_TG_WIDTH", TG_WIDTH) ++ "\n" ++
-    kernel_abi.portableEnum("REDUCE_OP", ReduceOp) ++ "\n" ++
-    kernel_abi.portableEnum("ELEM_OP", ElemOp) ++ "\n" ++
+    OPS_CONSTS_HEADER ++ "\n" ++
     kernel_abi.portableStruct(QsGemmParams) ++ "\n" ++
     kernel_abi.portableStruct(QsEmbedParams) ++ "\n" ++
     kernel_abi.portableStruct(QsTakeAxisVec16Params) ++ "\n" ++
@@ -329,8 +303,6 @@ pub const PORTABLE_HEADER: []const u8 =
     kernel_abi.portableStruct(QsTileParams) ++ "\n" ++
     kernel_abi.portableStruct(QsStridedCopyParams) ++ "\n" ++
     kernel_abi.portableStruct(QsSdpaParams) ++ "\n" ++
-    kernel_abi.portableStruct(QsRopeParams) ++ "\n" ++
-    kernel_abi.portableStruct(QsReduceParams) ++ "\n" ++
     kernel_abi.portableStruct(QsKvAppendParams) ++ "\n" ++
     kernel_abi.portableStruct(QsConcatPlaceParams) ++ "\n" ++
     kernel_abi.portableStruct(QsCopyStrided2dParams) ++ "\n" ++

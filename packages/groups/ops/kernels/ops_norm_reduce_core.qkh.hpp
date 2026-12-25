@@ -7,6 +7,7 @@
 // Portable C++14 / Metal 3.2+ (`#if defined(__METAL_VERSION__)` guards device bodies so host C++14
 // `QS_HOST_ABI_CHECK` verifies all bindings cleanly).
 // QS_REQUIRES: qs_rope_math.h
+// QS_REQUIRES: qs_ops_abi.h
 
 #ifndef QS_OPS_NORM_REDUCE_CORE_QKH_HPP
 #define QS_OPS_NORM_REDUCE_CORE_QKH_HPP
@@ -141,15 +142,6 @@ struct OpsRopeDynamicOffsetIndex {
 
 namespace qs_cores {
 
-struct OpsNormReduceConst {
-    QS_STATIC_CONSTEXPR qs_u32 kTgWidth = 256u;
-    QS_STATIC_CONSTEXPR qs_u32 kReduceOpSum = 0u;
-    QS_STATIC_CONSTEXPR qs_u32 kReduceOpMean = 1u;
-    QS_STATIC_CONSTEXPR qs_u32 kReduceOpMax = 2u;
-    QS_STATIC_CONSTEXPR qs_u32 kReduceOpMin = 3u;
-    QS_STATIC_CONSTEXPR qs_u32 kReduceOpLogSumExp = 4u;
-};
-
 // ═════════════════════════════════════════════════════════════════════════════
 // 1. Deterministic RMSNorm (Native + MLX-order, BF16 / FP16 / FP32)
 // ═════════════════════════════════════════════════════════════════════════════
@@ -185,7 +177,7 @@ struct OpsRmsNormNativeBf16Core {
             const device uint4* wv = reinterpret_cast<const device uint4*>(w);
             device uint4* ov = reinterpret_cast<device uint4*>(o_row);
 
-            if (h_v8 <= OpsNormReduceConst::kTgWidth) {
+            if (h_v8 <= QS_OPS_TG_WIDTH) {
                 float4 x0 = float4(0.0f);
                 float4 x1 = float4(0.0f);
                 float sum_sq = 0.0f;
@@ -227,7 +219,7 @@ struct OpsRmsNormNativeBf16Core {
             }
 
             float4 sq_acc = float4(0.0f);
-            for (uint v = tid; v < h_v8; v += OpsNormReduceConst::kTgWidth) {
+            for (uint v = tid; v < h_v8; v += QS_OPS_TG_WIDTH) {
                 const uint4 xu = xv[v];
                 const float4 x0 = float4(as_type<vec<bfloat, 4>>(xu.xy));
                 const float4 x1 = float4(as_type<vec<bfloat, 4>>(xu.zw));
@@ -248,7 +240,7 @@ struct OpsRmsNormNativeBf16Core {
             const float inv_rms = sg_sums[0];
 
             if (p.qs__op_has_weight != 0u) {
-                for (uint v = tid; v < h_v8; v += OpsNormReduceConst::kTgWidth) {
+                for (uint v = tid; v < h_v8; v += QS_OPS_TG_WIDTH) {
                     const uint4 xu = xv[v];
                     const uint4 wu = wv[v];
                     const float4 x0 = float4(as_type<vec<bfloat, 4>>(xu.xy));
@@ -260,7 +252,7 @@ struct OpsRmsNormNativeBf16Core {
                     ov[v] = uint4(lo.x, lo.y, hi.x, hi.y);
                 }
             } else {
-                for (uint v = tid; v < h_v8; v += OpsNormReduceConst::kTgWidth) {
+                for (uint v = tid; v < h_v8; v += QS_OPS_TG_WIDTH) {
                     const uint4 xu = xv[v];
                     const float4 x0 = float4(as_type<vec<bfloat, 4>>(xu.xy));
                     const float4 x1 = float4(as_type<vec<bfloat, 4>>(xu.zw));
@@ -273,7 +265,7 @@ struct OpsRmsNormNativeBf16Core {
         }
 
         float sum_sq = 0.0f;
-        for (uint h = tid; h < H; h += OpsNormReduceConst::kTgWidth) {
+        for (uint h = tid; h < H; h += QS_OPS_TG_WIDTH) {
             const float v = float(x_row[h]);
             sum_sq = metal::fma(v, v, sum_sq);
         }
@@ -290,11 +282,11 @@ struct OpsRmsNormNativeBf16Core {
         const float inv_rms = sg_sums[0];
 
         if (p.qs__op_has_weight != 0u) {
-            for (uint h = tid; h < H; h += OpsNormReduceConst::kTgWidth) {
+            for (uint h = tid; h < H; h += QS_OPS_TG_WIDTH) {
                 o_row[h] = bfloat(float(x_row[h]) * inv_rms * float(w[h]));
             }
         } else {
-            for (uint h = tid; h < H; h += OpsNormReduceConst::kTgWidth) {
+            for (uint h = tid; h < H; h += QS_OPS_TG_WIDTH) {
                 o_row[h] = bfloat(float(x_row[h]) * inv_rms);
             }
         }
@@ -442,7 +434,7 @@ struct OpsRmsNormNativeF16Core {
         device half* o_row = Binding::store_t::out_ptr(b) + size_t(tgid) * size_t(H);
 
         float sum_sq = 0.0f;
-        for (uint h = tid; h < H; h += OpsNormReduceConst::kTgWidth) {
+        for (uint h = tid; h < H; h += QS_OPS_TG_WIDTH) {
             const float v = float(x_row[h]);
             sum_sq = metal::fma(v, v, sum_sq);
         }
@@ -459,11 +451,11 @@ struct OpsRmsNormNativeF16Core {
         const float inv_rms = sg_sums[0];
 
         if (p.qs__op_has_weight != 0u) {
-            for (uint h = tid; h < H; h += OpsNormReduceConst::kTgWidth) {
+            for (uint h = tid; h < H; h += QS_OPS_TG_WIDTH) {
                 o_row[h] = half(float(x_row[h]) * inv_rms * float(w[h]));
             }
         } else {
-            for (uint h = tid; h < H; h += OpsNormReduceConst::kTgWidth) {
+            for (uint h = tid; h < H; h += QS_OPS_TG_WIDTH) {
                 o_row[h] = half(float(x_row[h]) * inv_rms);
             }
         }
@@ -575,7 +567,7 @@ struct OpsRmsNormNativeF32Core {
         device float* o_row = Binding::store_t::out_ptr(b) + size_t(tgid) * size_t(H);
 
         float sum_sq = 0.0f;
-        for (uint h = tid; h < H; h += OpsNormReduceConst::kTgWidth) {
+        for (uint h = tid; h < H; h += QS_OPS_TG_WIDTH) {
             const float v = x_row[h];
             sum_sq = metal::fma(v, v, sum_sq);
         }
@@ -592,11 +584,11 @@ struct OpsRmsNormNativeF32Core {
         const float inv_rms = sg_sums[0];
 
         if (p.qs__op_has_weight != 0u) {
-            for (uint h = tid; h < H; h += OpsNormReduceConst::kTgWidth) {
+            for (uint h = tid; h < H; h += QS_OPS_TG_WIDTH) {
                 o_row[h] = x_row[h] * inv_rms * w[h];
             }
         } else {
-            for (uint h = tid; h < H; h += OpsNormReduceConst::kTgWidth) {
+            for (uint h = tid; h < H; h += QS_OPS_TG_WIDTH) {
                 o_row[h] = x_row[h] * inv_rms;
             }
         }
@@ -993,7 +985,7 @@ struct OpsReduceHelpers {
         const size_t base = size_t(o) * size_t(R) * size_t(inner) + size_t(i);
         const size_t step = size_t(inner);
 
-        if (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMax) {
+        if (p.qs__op_op_kind == QS_REDUCE_OP_MAX) {
             float acc = -INFINITY;
             float nan_chk = 0.0f;
             for (uint r = 0u; r < R; ++r) {
@@ -1047,13 +1039,13 @@ struct OpsReduceHelpers {
         const size_t base = size_t(o) * size_t(R) * size_t(inner) + size_t(i);
         const size_t step = size_t(inner);
 
-        if (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMax) {
+        if (p.qs__op_op_kind == QS_REDUCE_OP_MAX) {
             float a0 = -INFINITY, a1 = -INFINITY, a2 = -INFINITY, a3 = -INFINITY;
             float nan_chk = 0.0f;
             uint r = tid;
             for (; r + 768u < R; r += 1024u) {
                 const float v0 = float(src[base + size_t(r) * step]);
-                const float v1 = float(src[base + size_t(r + OpsNormReduceConst::kTgWidth) * step]);
+                const float v1 = float(src[base + size_t(r + QS_OPS_TG_WIDTH) * step]);
                 const float v2 = float(src[base + size_t(r + 512u) * step]);
                 const float v3 = float(src[base + size_t(r + 768u) * step]);
                 a0 = metal::fmax(a0, v0);
@@ -1066,14 +1058,14 @@ struct OpsReduceHelpers {
                 nan_chk = metal::fma(v3, 0.0f, nan_chk);
             }
             float acc = metal::fmax(metal::fmax(a0, a1), metal::fmax(a2, a3));
-            for (; r < R; r += OpsNormReduceConst::kTgWidth) {
+            for (; r < R; r += QS_OPS_TG_WIDTH) {
                 const float v = float(src[base + size_t(r) * step]);
                 acc = metal::fmax(acc, v);
                 nan_chk = metal::fma(v, 0.0f, nan_chk);
             }
             if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
                 acc = -INFINITY;
-                for (uint rk = tid; rk < R; rk += OpsNormReduceConst::kTgWidth) {
+                for (uint rk = tid; rk < R; rk += QS_OPS_TG_WIDTH) {
                     acc = qs_fmax_mlx_ge(acc, float(src[base + size_t(rk) * step]));
                 }
             }
@@ -1091,7 +1083,7 @@ struct OpsReduceHelpers {
             uint r = tid;
             for (; r + 768u < R; r += 1024u) {
                 const float v0 = float(src[base + size_t(r) * step]);
-                const float v1 = float(src[base + size_t(r + OpsNormReduceConst::kTgWidth) * step]);
+                const float v1 = float(src[base + size_t(r + QS_OPS_TG_WIDTH) * step]);
                 const float v2 = float(src[base + size_t(r + 512u) * step]);
                 const float v3 = float(src[base + size_t(r + 768u) * step]);
                 a0 = metal::fmin(a0, v0);
@@ -1104,14 +1096,14 @@ struct OpsReduceHelpers {
                 nan_chk = metal::fma(v3, 0.0f, nan_chk);
             }
             float acc = metal::fmin(metal::fmin(a0, a1), metal::fmin(a2, a3));
-            for (; r < R; r += OpsNormReduceConst::kTgWidth) {
+            for (; r < R; r += QS_OPS_TG_WIDTH) {
                 const float v = float(src[base + size_t(r) * step]);
                 acc = metal::fmin(acc, v);
                 nan_chk = metal::fma(v, 0.0f, nan_chk);
             }
             if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
                 acc = INFINITY;
-                for (uint rk = tid; rk < R; rk += OpsNormReduceConst::kTgWidth) {
+                for (uint rk = tid; rk < R; rk += QS_OPS_TG_WIDTH) {
                     acc = qs_fmin_mlx_le(acc, float(src[base + size_t(rk) * step]));
                 }
             }
@@ -1144,7 +1136,7 @@ struct OpsReduceHelpers {
         const size_t step = size_t(inner);
 
         float res = 0.0f;
-        if (p.qs__op_op_kind <= OpsNormReduceConst::kReduceOpMean) {
+        if (p.qs__op_op_kind <= QS_REDUCE_OP_MEAN) {
             if (R == 4u) {
                 const float v0 = float(src[base + 0ul * step]);
                 const float v1 = float(src[base + 1ul * step]);
@@ -1158,8 +1150,8 @@ struct OpsReduceHelpers {
                 }
                 res = acc;
             }
-            if (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMean) res /= float(R);
-        } else if (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMax) {
+            if (p.qs__op_op_kind == QS_REDUCE_OP_MEAN) res /= float(R);
+        } else if (p.qs__op_op_kind == QS_REDUCE_OP_MAX) {
             float acc = -INFINITY;
             float nan_chk = 0.0f;
             for (uint r = 0u; r < R; ++r) {
@@ -1175,7 +1167,7 @@ struct OpsReduceHelpers {
             }
             dst[size_t(o) * size_t(inner) + size_t(i)] = store_mlx_order(acc, OutT(0));
             return;
-        } else if (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMin) {
+        } else if (p.qs__op_op_kind == QS_REDUCE_OP_MIN) {
             float acc = INFINITY;
             float nan_chk = 0.0f;
             for (uint r = 0u; r < R; ++r) {
@@ -1230,9 +1222,9 @@ struct OpsReduceHelpers {
         const size_t base = size_t(o) * size_t(R) * size_t(inner) + size_t(i);
         const size_t step = size_t(inner);
 
-        if (p.qs__op_op_kind <= OpsNormReduceConst::kReduceOpMean) {
+        if (p.qs__op_op_kind <= QS_REDUCE_OP_MEAN) {
             float acc = 0.0f;
-            for (uint r = tid; r < R; r += OpsNormReduceConst::kTgWidth) {
+            for (uint r = tid; r < R; r += QS_OPS_TG_WIDTH) {
                 acc += float(src[base + size_t(r) * step]);
             }
             const float sg = simd_sum(acc);
@@ -1241,16 +1233,16 @@ struct OpsReduceHelpers {
             if (tid == 0u) {
                 float tot = 0.0f;
                 for (uint s = 0u; s < 8u; ++s) tot += sg_buf[s];
-                if (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMean) tot /= float(R);
+                if (p.qs__op_op_kind == QS_REDUCE_OP_MEAN) tot /= float(R);
                 dst[size_t(o) * size_t(inner) + size_t(i)] = OutT(tot);
             }
-        } else if (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMax) {
+        } else if (p.qs__op_op_kind == QS_REDUCE_OP_MAX) {
             float a0 = -INFINITY, a1 = -INFINITY, a2 = -INFINITY, a3 = -INFINITY;
             float nan_chk = 0.0f;
             uint r = tid;
             for (; r + 768u < R; r += 1024u) {
                 const float v0 = float(src[base + size_t(r) * step]);
-                const float v1 = float(src[base + size_t(r + OpsNormReduceConst::kTgWidth) * step]);
+                const float v1 = float(src[base + size_t(r + QS_OPS_TG_WIDTH) * step]);
                 const float v2 = float(src[base + size_t(r + 512u) * step]);
                 const float v3 = float(src[base + size_t(r + 768u) * step]);
                 a0 = metal::fmax(a0, v0);
@@ -1263,14 +1255,14 @@ struct OpsReduceHelpers {
                 nan_chk = metal::fma(v3, 0.0f, nan_chk);
             }
             float acc = metal::fmax(metal::fmax(a0, a1), metal::fmax(a2, a3));
-            for (; r < R; r += OpsNormReduceConst::kTgWidth) {
+            for (; r < R; r += QS_OPS_TG_WIDTH) {
                 const float v = float(src[base + size_t(r) * step]);
                 acc = metal::fmax(acc, v);
                 nan_chk = metal::fma(v, 0.0f, nan_chk);
             }
             if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
                 acc = -INFINITY;
-                for (uint rk = tid; rk < R; rk += OpsNormReduceConst::kTgWidth) {
+                for (uint rk = tid; rk < R; rk += QS_OPS_TG_WIDTH) {
                     acc = qs_fmax_mlx_ge(acc, float(src[base + size_t(rk) * step]));
                 }
             }
@@ -1282,13 +1274,13 @@ struct OpsReduceHelpers {
                 for (uint s = 1u; s < 8u; ++s) tot = qs_fmax_mlx_ge(tot, sg_buf[s]);
                 dst[size_t(o) * size_t(inner) + size_t(i)] = store_mlx_order(tot, OutT(0));
             }
-        } else if (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMin) {
+        } else if (p.qs__op_op_kind == QS_REDUCE_OP_MIN) {
             float a0 = INFINITY, a1 = INFINITY, a2 = INFINITY, a3 = INFINITY;
             float nan_chk = 0.0f;
             uint r = tid;
             for (; r + 768u < R; r += 1024u) {
                 const float v0 = float(src[base + size_t(r) * step]);
-                const float v1 = float(src[base + size_t(r + OpsNormReduceConst::kTgWidth) * step]);
+                const float v1 = float(src[base + size_t(r + QS_OPS_TG_WIDTH) * step]);
                 const float v2 = float(src[base + size_t(r + 512u) * step]);
                 const float v3 = float(src[base + size_t(r + 768u) * step]);
                 a0 = metal::fmin(a0, v0);
@@ -1301,14 +1293,14 @@ struct OpsReduceHelpers {
                 nan_chk = metal::fma(v3, 0.0f, nan_chk);
             }
             float acc = metal::fmin(metal::fmin(a0, a1), metal::fmin(a2, a3));
-            for (; r < R; r += OpsNormReduceConst::kTgWidth) {
+            for (; r < R; r += QS_OPS_TG_WIDTH) {
                 const float v = float(src[base + size_t(r) * step]);
                 acc = metal::fmin(acc, v);
                 nan_chk = metal::fma(v, 0.0f, nan_chk);
             }
             if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
                 acc = INFINITY;
-                for (uint rk = tid; rk < R; rk += OpsNormReduceConst::kTgWidth) {
+                for (uint rk = tid; rk < R; rk += QS_OPS_TG_WIDTH) {
                     acc = qs_fmin_mlx_le(acc, float(src[base + size_t(rk) * step]));
                 }
             }
@@ -1322,7 +1314,7 @@ struct OpsReduceHelpers {
             }
         } else {
             float acc_m = QS_F32_LOWEST;
-            for (uint r = tid; r < R; r += OpsNormReduceConst::kTgWidth) {
+            for (uint r = tid; r < R; r += QS_OPS_TG_WIDTH) {
                 acc_m = metal::max(acc_m, float(src[base + size_t(r) * step]));
             }
             const float sg_m = simd_max(acc_m);
@@ -1340,7 +1332,7 @@ struct OpsReduceHelpers {
                 return;
             }
             float acc_s = 0.0f;
-            for (uint r = tid; r < R; r += OpsNormReduceConst::kTgWidth) {
+            for (uint r = tid; r < R; r += QS_OPS_TG_WIDTH) {
                 acc_s += metal::fast::exp(float(src[base + size_t(r) * step]) - m_tot);
             }
             const float sg_s = simd_sum(acc_s);
@@ -1417,11 +1409,11 @@ struct OpsReduceSmallI32Core {
         const size_t step = size_t(inner);
 
         int res = 0;
-        if (p.qs__op_op_kind <= OpsNormReduceConst::kReduceOpMean) {
+        if (p.qs__op_op_kind <= QS_REDUCE_OP_MEAN) {
             int64_t acc = 0;
             for (uint r = 0u; r < R; ++r) acc += int64_t(src[base + size_t(r) * step]);
-            res = (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMean) ? int(acc / int64_t(R)) : int(acc);
-        } else if (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMax) {
+            res = (p.qs__op_op_kind == QS_REDUCE_OP_MEAN) ? int(acc / int64_t(R)) : int(acc);
+        } else if (p.qs__op_op_kind == QS_REDUCE_OP_MAX) {
             int acc = metal::numeric_limits<int>::min();
             for (uint r = 0u; r < R; ++r) acc = metal::max(acc, src[base + size_t(r) * step]);
             res = acc;
@@ -1522,20 +1514,20 @@ struct OpsReduceTreeI32Core {
         const size_t base = size_t(o) * size_t(R) * size_t(inner) + size_t(i);
         const size_t step = size_t(inner);
 
-        if (p.qs__op_op_kind <= OpsNormReduceConst::kReduceOpMean) {
+        if (p.qs__op_op_kind <= QS_REDUCE_OP_MEAN) {
             int acc = 0;
-            for (uint r = qs_tflat; r < R; r += OpsNormReduceConst::kTgWidth) acc += src[base + size_t(r) * step];
+            for (uint r = qs_tflat; r < R; r += QS_OPS_TG_WIDTH) acc += src[base + size_t(r) * step];
             const int sg = simd_sum(acc);
             if (qs_lane == 0u) sg_buf[qs_sgi] = sg;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (qs_tflat == 0u) {
                 int64_t tot = 0;
                 for (uint s = 0u; s < 8u; ++s) tot += int64_t(sg_buf[s]);
-                dst[size_t(o) * size_t(inner) + size_t(i)] = (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMean) ? int(tot / int64_t(R)) : int(tot);
+                dst[size_t(o) * size_t(inner) + size_t(i)] = (p.qs__op_op_kind == QS_REDUCE_OP_MEAN) ? int(tot / int64_t(R)) : int(tot);
             }
-        } else if (p.qs__op_op_kind == OpsNormReduceConst::kReduceOpMax) {
+        } else if (p.qs__op_op_kind == QS_REDUCE_OP_MAX) {
             int acc = metal::numeric_limits<int>::min();
-            for (uint r = qs_tflat; r < R; r += OpsNormReduceConst::kTgWidth) acc = metal::max(acc, src[base + size_t(r) * step]);
+            for (uint r = qs_tflat; r < R; r += QS_OPS_TG_WIDTH) acc = metal::max(acc, src[base + size_t(r) * step]);
             const int sg = simd_max(acc);
             if (qs_lane == 0u) sg_buf[qs_sgi] = sg;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1546,7 +1538,7 @@ struct OpsReduceTreeI32Core {
             }
         } else {
             int acc = metal::numeric_limits<int>::max();
-            for (uint r = qs_tflat; r < R; r += OpsNormReduceConst::kTgWidth) acc = metal::min(acc, src[base + size_t(r) * step]);
+            for (uint r = qs_tflat; r < R; r += QS_OPS_TG_WIDTH) acc = metal::min(acc, src[base + size_t(r) * step]);
             const int sg = simd_min(acc);
             if (qs_lane == 0u) sg_buf[qs_sgi] = sg;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1622,7 +1614,7 @@ struct OpsSoftmaxHelpers {
         const size_t step = size_t(inner);
 
         float acc_m = -metal::numeric_limits<float>::max();
-        for (uint r = tid; r < R; r += OpsNormReduceConst::kTgWidth) {
+        for (uint r = tid; r < R; r += QS_OPS_TG_WIDTH) {
             acc_m = qs_fmax_mlx_ge(acc_m, float(src[base + size_t(r) * step]));
         }
         const float sg_m = qs_simd32_max_mlx_f32(acc_m);
@@ -1637,7 +1629,7 @@ struct OpsSoftmaxHelpers {
         const float m_tot = sg_buf[0];
 
         float acc_s = 0.0f;
-        for (uint r = tid; r < R; r += OpsNormReduceConst::kTgWidth) {
+        for (uint r = tid; r < R; r += QS_OPS_TG_WIDTH) {
             acc_s += metal::exp(float(src[base + size_t(r) * step]) - m_tot);
         }
         const float sg_s = simd_sum(acc_s);
@@ -1651,7 +1643,7 @@ struct OpsSoftmaxHelpers {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float inv_s = sg_buf[0];
 
-        for (uint r = tid; r < R; r += OpsNormReduceConst::kTgWidth) {
+        for (uint r = tid; r < R; r += QS_OPS_TG_WIDTH) {
             const float w = metal::exp(float(src[base + size_t(r) * step]) - m_tot) * inv_s;
             dst[base + size_t(r) * step] = OutT(w);
         }

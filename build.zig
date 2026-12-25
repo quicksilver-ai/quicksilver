@@ -1993,6 +1993,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "attn_graphs", .module = kg_attn_graphs_host_mod },
             .{ .name = "nax_graphs", .module = kg_nax_graphs_host_mod },
             .{ .name = "ops_graphs", .module = kg_ops_graphs_host_mod },
+            .{ .name = "quickgroup_ops", .module = core_host.quickgroup_ops },
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
