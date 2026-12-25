@@ -804,10 +804,19 @@ pub const LazyVerifyOptions = struct {
 ///
 /// `row_provider` must implement:
 /// - `prepareRow(node_idx: u16) RowDist`, where `RowDist` implements:
-///   - `probOf(token_id: i32) f64`
+///   - `probOf(token_id: i32) f64` (MUST return probabilities from a normalized target row, `sum == 1`)
 ///   - `sampleResidual(rejected: []const i32, rem_mass: f64, u: f64) i32`
+///   - optionally `sampleFull(u: f64) i32` for `.typical` bonus draws (defaults to `sampleResidual(&.{}, 1.0, u)`)
 ///   - optionally `typicalThreshold(delta: f64, eps: f64) f64` when using `.typical`
 ///   - optionally `peakProb() f64` when using `.tokenv3`
+///
+/// Precision note: `verifyTreeStochasticLazy` tracks `rem_mass` in `f64` while eager
+/// `verifyStochasticFullVocab` renormalizes `p_cur` in `f32`; both implement the same exact
+/// residual distribution, though a PRNG coin landing within ~1e-7 of a boundary can fall on
+/// either side. For `.typical`, Medusa's rule draws the first-reject bonus token from the full
+/// target distribution `p` rather than the residual `p \ rejected`. For `.tokenv3` with a
+/// point-mass draft `q = e_{tok}`, Eq. 11 gives `pi(x) = p(x)` on deferred positions, matching
+/// the residual draw.
 pub fn verifyTreeStochasticLazy(
     comptime Provider: type,
     comptime RowDist: type,
@@ -944,7 +953,13 @@ pub fn verifyTreeStochasticLazy(
         } else {
             const u_res: f64 = @floatCast(rng.uniformF32(draw_idx));
             draw_idx +%= 1;
-            const bonus = dist.sampleResidual(rejected[0..n_rej], rem_mass, u_res);
+            const bonus = switch (effective_mode) {
+                .typical => if (@hasDecl(RowDist, "sampleFull"))
+                    dist.sampleFull(u_res)
+                else
+                    dist.sampleResidual(&.{}, 1.0, u_res),
+                .exact, .tokenv3 => dist.sampleResidual(rejected[0..n_rej], rem_mass, u_res),
+            };
             emitTerminalToken(&res, bonus, opts.eos_tokens);
             break;
         }

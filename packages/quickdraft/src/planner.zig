@@ -1502,7 +1502,10 @@ pub const SpecPlanner = struct {
 
         if (lanes > 1) {
             const chosen_gp = self.group_planner.chooseWidthInRange(lanes, current_w, min_w, max_w);
-            const knee_cap = self.width_plan.knee.effectiveMaxWidth(lanes, max_w);
+            const knee_cap = @min(
+                self.width_plan.knee.effectiveMaxWidth(lanes, max_w),
+                MAX_GROUP_WIDTH,
+            );
             const pred_ms = self.costs.predictMs(lanes, chosen_gp, self.width_plan.fallback_base_ms, self.width_plan.fallback_step_ms);
             const ev = self.budget.expectedCommittedTokens(&depth_probs, chosen_gp, is_sampled);
             const score = if (pred_ms > 0.0) ev / pred_ms else 0.0;
@@ -1554,3 +1557,121 @@ pub const SpecPlanner = struct {
         return allocateSplashTreeBudget(cfg, &probs_buf);
     }
 };
+
+// ── 9. Grouped Execution `.prime` Barrier, Probing & Recovery (`B = 1..64`) ──
+
+pub const MAX_GROUP_ROWS: usize = 64;
+pub const GROUP_MAX_DEPTH: u8 = 16;
+pub const GROUP_PROBES_NARROW: u8 = 12;
+pub const GROUP_PROBES_DONE: u8 = 16;
+pub const GROUP_PROBE_MIN_REMAINING: u32 = 32;
+pub const GROUP_RECOVERY_GAP: u32 = 48;
+
+pub const GroupAction = enum(u8) {
+    plain = 0,
+    prime = 1,
+    speculate = 2,
+};
+
+/// Map a slot's planned draft width (`0` = plain) and hidden-state staleness to an execution action.
+/// Any selected speculative row (`width > 0`) whose conditioning/hidden state is stale MUST `.prime` first.
+pub fn groupAction(width: u8, hidden_stale: bool) GroupAction {
+    return if (width == 0) .plain else if (hidden_stale) .prime else .speculate;
+}
+
+pub const GroupEntry = enum(u8) {
+    wait_predraft = 0,
+    drain = 1,
+    choose = 2,
+};
+
+/// Decide whether a grouped scheduler step waits on an in-flight predraft, drains a returning plain
+/// pipeline so new speculative rows can regroup, or enters width selection directly.
+pub fn groupEntry(pending_pipeline: bool, pending_draft: bool) GroupEntry {
+    return if (pending_draft) .wait_predraft else if (pending_pipeline) .drain else .choose;
+}
+
+/// Calibration probe width schedule for a grouped request (`1 -> 2 -> 4`, stopping near token budget).
+pub fn groupProbeWidth(rounds: u8, remaining: u32, cap: u8) ?u8 {
+    if (remaining < GROUP_PROBE_MIN_REMAINING or rounds >= GROUP_PROBES_DONE) return null;
+    const width: u8 = if (rounds < 4) 1 else if (rounds < GROUP_PROBES_NARROW) 2 else 4;
+    return if (width <= cap) width else null;
+}
+
+/// Returns `true` while narrow calibration rounds remain, or if the latest group decision picked all plain (`0`).
+pub fn shouldProbeGroup(widths: []const u8, rounds: u8) bool {
+    if (rounds < GROUP_PROBES_NARROW) return true;
+    for (widths) |w| {
+        if (w > 0) return false;
+    }
+    return true;
+}
+
+/// Bounded recovery bursts after a grouped request falls back to plain output:
+/// retries narrow depth `min(2, cap)` in 4-round bursts separated by exponential token gaps
+/// (`48 -> 384`, hard-capped at `8` total recovery rounds).
+pub const GroupRecovery = struct {
+    last_spec_tokens: u32 = 0,
+    rounds: u8 = 0,
+    burst: u8 = 0,
+
+    pub fn width(self: GroupRecovery, completed: u32, remaining: u32, cap: u8, probes: u8) ?u8 {
+        if (probes < GROUP_PROBES_NARROW or remaining < 96 or cap == 0 or self.rounds >= 8) return null;
+        const shift: u5 = @intCast(3 * (self.rounds / 4));
+        const gap: u32 = GROUP_RECOVERY_GAP << shift;
+        if (self.burst == 0 and completed -| self.last_spec_tokens < gap) return null;
+        return @min(2, cap);
+    }
+
+    pub fn observe(self: *GroupRecovery, completed: u32, recovering: bool) void {
+        self.last_spec_tokens = completed;
+        if (recovering) self.rounds +|= 1;
+        self.burst = if (recovering) (self.burst + 1) % 4 else 0;
+    }
+};
+
+/// Split of a grouped tick into a plain batch and a speculative verify group, enforcing the
+/// `.prime` barrier: if ANY selected row (`width > 0`) has stale hidden state, ALL rows execute
+/// in one plain tick and every `width > 0` row captures fresh hidden state (`capture[row] == true`)
+/// before speculation resumes.
+pub const GroupExecution = struct {
+    n: usize = 0,
+    prime: bool = false,
+    plain: [MAX_GROUP_ROWS]usize = @splat(0),
+    speculative: [MAX_GROUP_ROWS]usize = @splat(0),
+    plain_n: usize = 0,
+    speculative_n: usize = 0,
+    capture: [MAX_GROUP_ROWS]bool = @splat(false),
+
+    pub fn plainRows(self: *const GroupExecution) []const usize {
+        return self.plain[0..self.plain_n];
+    }
+
+    pub fn speculativeRows(self: *const GroupExecution) []const usize {
+        return self.speculative[0..self.speculative_n];
+    }
+};
+
+/// Partition `widths[0..n]` (`0` = plain, `1..GROUP_MAX_DEPTH` = speculative drafts) and
+/// `stale[0..n]` into a single `GroupExecution` plan. Returns an empty plan (`n == 0`) on
+/// invalid inputs (`widths.len == 0`, `widths.len > MAX_GROUP_ROWS`, length mismatch, or
+/// any `width > GROUP_MAX_DEPTH`).
+pub fn planGroupExecution(widths: []const u8, stale: []const bool) GroupExecution {
+    if (widths.len == 0 or widths.len > MAX_GROUP_ROWS or stale.len != widths.len) return .{};
+    var result: GroupExecution = .{ .n = widths.len };
+    for (widths, stale) |w, hidden_stale| {
+        if (w > GROUP_MAX_DEPTH) return .{};
+        if (groupAction(w, hidden_stale) == .prime) result.prime = true;
+    }
+    for (widths, 0..) |w, row| {
+        if (result.prime or w == 0) {
+            result.plain[result.plain_n] = row;
+            result.plain_n += 1;
+            result.capture[row] = result.prime and w > 0;
+        } else {
+            result.speculative[result.speculative_n] = row;
+            result.speculative_n += 1;
+        }
+    }
+    return result;
+}

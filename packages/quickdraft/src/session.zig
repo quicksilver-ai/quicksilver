@@ -45,7 +45,8 @@ pub const SamplingProfile = struct {
     has_constraint: bool = false,
     /// Non-zero when top-logprobs are requested.
     logprobs_n: u32 = 0,
-    /// Optional separate temperature used during a thinking phase (`think_bound`).
+    /// Optional separate temperature used during a thinking phase.
+    /// Callers MUST set this only when a thinking-phase bound (`think_bound`) is active.
     thinking_temperature: ?f32 = null,
 
     /// Decide whether speculative decoding is off, greedy, or stochastic.
@@ -180,7 +181,8 @@ pub const RoundSession = struct {
 
         var idx = lookup_mod.SuffixIndex.initWithConfig(allocator, cfg.lookup_cfg);
         errdefer idx.deinit();
-        if (cfg.prompt_tokens.len > 0) {
+        // Only `.controlled` sessions ever query the suffix index; skip prompt indexing otherwise.
+        if (policy == .controlled and cfg.prompt_tokens.len > 0) {
             if (cfg.defer_prompt_index) {
                 idx.deferPrompt(cfg.prompt_tokens) catch return SessionError.OutOfMemory;
             } else {
@@ -238,13 +240,14 @@ pub const RoundSession = struct {
     }
 
     /// Maximum draft tokens allowed this round alongside the pending `anchor` token,
-    /// respecting both `max_tokens` (via `capAcceptedForTokenBudget`) and `context_window`
-    /// (`pos + 1 + drafts <= context_window`).
+    /// respecting both remaining sink room (`max_tokens - streamed - 1` via
+    /// `capAcceptedForTokenBudget`, avoiding a wasted verify row at the budget boundary)
+    /// and `context_window` (`pos + 1 + drafts <= context_window`).
     pub fn roundBudget(self: *const RoundSession) u32 {
         if (!self.isActive()) return 0;
         const tok_budget = verify_mod.capAcceptedForTokenBudget(
             rounds_mod.MAX_DRAFTS,
-            self.completion_tokens,
+            self.streamed,
             self.max_tokens,
         );
         const ctx_cap = self.context_window -| self.pos -| 1;
@@ -356,8 +359,10 @@ pub const RoundSession = struct {
         eos_tokens: []const i32,
     ) SessionError!SinkCommitPlan {
         if (self.finished) return SessionError.InvalidState;
-        const anchor_u32 = [_]u32{@bitCast(self.anchor)};
-        self.lookup.extend(&anchor_u32) catch return SessionError.OutOfMemory;
+        if (self.policy == .controlled) {
+            const anchor_u32 = [_]u32{@bitCast(self.anchor)};
+            self.lookup.extend(&anchor_u32) catch return SessionError.OutOfMemory;
+        }
 
         self.pos += 1;
         self.completion_tokens += 1;
@@ -389,11 +394,14 @@ pub const RoundSession = struct {
         const acc: u32 = @intCast(accepted_tokens.len);
         const k_commit: u32 = 1 + acc;
 
-        // Index only committed tokens (`[anchor] ++ accepted_tokens`), never `next_token`.
-        var committed_u32: [tree_mod.MAX_TREE_NODES]u32 = undefined;
-        committed_u32[0] = @bitCast(self.anchor);
-        for (accepted_tokens, 0..) |tok, i| committed_u32[1 + i] = @bitCast(tok);
-        self.lookup.extend(committed_u32[0..k_commit]) catch return SessionError.OutOfMemory;
+        // Index only committed tokens (`[anchor] ++ accepted_tokens`), never `next_token`,
+        // and only when the policy can read the index (`.controlled`).
+        if (self.policy == .controlled) {
+            var committed_u32: [tree_mod.MAX_TREE_NODES]u32 = undefined;
+            committed_u32[0] = @bitCast(self.anchor);
+            for (accepted_tokens, 0..) |tok, i| committed_u32[1 + i] = @bitCast(tok);
+            self.lookup.extend(committed_u32[0..k_commit]) catch return SessionError.OutOfMemory;
+        }
 
         self.pos += k_commit;
         self.completion_tokens += k_commit;

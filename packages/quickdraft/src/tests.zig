@@ -2602,11 +2602,12 @@ test "quickdraft.session (#1100 PR3): SamplingProfile, boundary terminations, co
         try std.testing.expectEqual(@as(u32, 42), sess.pos);
         try std.testing.expectEqual(@as(i32, 300), sess.anchor);
 
-        // Round 2: no copy match for anchor 300 -> chooses .draft with budget = min(15, 6 - 3 - 1 = 2) = 2!
-        try std.testing.expectEqual(@as(u32, 2), sess.roundBudget());
+        // Round 2: no copy match for anchor 300 -> chooses .draft with budget = min(15, 6 - 4 - 1 = 1) = 1
+        // (sized against `streamed` so no verify row is wasted at the budget boundary).
+        try std.testing.expectEqual(@as(u32, 1), sess.roundBudget());
         const p2 = try sess.planRound();
         try std.testing.expect(p2 == .draft);
-        try std.testing.expectEqual(@as(u32, 2), p2.draft.cap);
+        try std.testing.expectEqual(@as(u32, 1), p2.draft.cap);
         try std.testing.expectEqual(@as(usize, 8), p2.draft.round_ms.len);
         // Non-copy draft keeps session's opt-in acceptance mode.
         try std.testing.expect(sess.effectiveAcceptanceMode(&p2) == .typical);
@@ -2657,4 +2658,416 @@ test "quickdraft.session (#1100 PR3): SamplingProfile, boundary terminations, co
         try std.testing.expect(!sess.staysPlain());
         try std.testing.expect((try sess.planRound()) == .draft);
     }
+}
+
+test "quickdraft.verify & session (PR 5): typical full-p bonus draw and skipped lookup indexing" {
+    // 1. Typical acceptance draws first-reject bonus from full `p` (Medusa rule), NOT residual `p \ rejected`.
+    {
+        const FullDrawRow = struct {
+            saw_sample_full: *bool,
+            pub fn probOf(_: @This(), tok: i32) f64 {
+                return switch (tok) {
+                    1 => 0.05,
+                    2 => 0.95,
+                    else => 0.0,
+                };
+            }
+            pub fn typicalThreshold(_: @This(), _: f64, _: f64) f64 {
+                return 0.2;
+            }
+            pub fn sampleFull(self: @This(), _: f64) i32 {
+                self.saw_sample_full.* = true;
+                return 1; // rejected token itself CAN be drawn from full `p`
+            }
+            pub fn sampleResidual(_: @This(), _: []const i32, _: f64, _: f64) i32 {
+                unreachable;
+            }
+        };
+        const Provider = struct {
+            saw_sample_full: *bool,
+            pub fn prepareRow(self: *@This(), _: u16) FullDrawRow {
+                return .{ .saw_sample_full = self.saw_sample_full };
+            }
+        };
+
+        var saw_full = false;
+        var prov = Provider{ .saw_sample_full = &saw_full };
+        const t = try qd.TreeDraft.fromLinearDraft(10, &.{1});
+        const vr = try qd.verifyTreeStochasticLazy(Provider, FullDrawRow, &t, &prov, .{ .request_id = 1, .round_id = 1 }, .{
+            .acceptance = .{ .typical = .{ .delta = 0.2 } },
+        });
+        try std.testing.expect(saw_full);
+        try std.testing.expectEqual(@as(usize, 1), vr.accepted_nodes_len);
+        try std.testing.expectEqual(@as(i32, 1), vr.bonus_token);
+
+        // Fallback when RowDist has no `sampleFull`: calls `sampleResidual(&.{}, 1.0, u)` (empty rejected!).
+        const FallbackRow = struct {
+            rej_len: *usize,
+            rem_seen: *f64,
+            pub fn probOf(_: @This(), tok: i32) f64 {
+                return if (tok == 1) 0.05 else 0.95;
+            }
+            pub fn typicalThreshold(_: @This(), _: f64, _: f64) f64 {
+                return 0.2;
+            }
+            pub fn sampleResidual(self: @This(), rejected: []const i32, rem_mass: f64, _: f64) i32 {
+                self.rej_len.* = rejected.len;
+                self.rem_seen.* = rem_mass;
+                return 2;
+            }
+        };
+        const FallbackProv = struct {
+            rej_len: *usize,
+            rem_seen: *f64,
+            pub fn prepareRow(self: *@This(), _: u16) FallbackRow {
+                return .{ .rej_len = self.rej_len, .rem_seen = self.rem_seen };
+            }
+        };
+        var rej_len: usize = 99;
+        var rem_seen: f64 = 0.0;
+        var fprov = FallbackProv{ .rej_len = &rej_len, .rem_seen = &rem_seen };
+        _ = try qd.verifyTreeStochasticLazy(FallbackProv, FallbackRow, &t, &fprov, .{ .request_id = 1, .round_id = 2 }, .{
+            .acceptance = .{ .typical = .{ .delta = 0.2 } },
+        });
+        try std.testing.expectEqual(@as(usize, 0), rej_len);
+        try std.testing.expectEqual(@as(f64, 1.0), rem_seen);
+    }
+
+    // 2. Non-controlled sessions (`.plain_only` and `.unconditional_draft`) skip SuffixIndex work.
+    {
+        var plain_sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 4,
+            .max_tokens = 16,
+            .context_window = 1024,
+            .raw_block = 8,
+            .first_token = 10,
+            .prompt_tokens = &.{ 1, 2, 3, 4 },
+            .defer_prompt_index = false,
+        });
+        defer plain_sess.deinit();
+        try std.testing.expectEqual(@as(usize, 0), plain_sess.lookup.len());
+        _ = try plain_sess.commitPlain(11, &.{});
+        try std.testing.expectEqual(@as(usize, 0), plain_sess.lookup.len());
+
+        var uncond_sess = try qd.RoundSession.init(std.testing.allocator, .{
+            .prompt_len = 4,
+            .max_tokens = 16,
+            .context_window = 1024,
+            .raw_block = 8,
+            .first_token = 10,
+            .every_round = true,
+            .prompt_tokens = &.{ 1, 2, 3, 4 },
+            .defer_prompt_index = true,
+        });
+        defer uncond_sess.deinit();
+        try std.testing.expect(!uncond_sess.lookup.hasDeferredPrompt());
+        const p = try uncond_sess.planRound();
+        try std.testing.expect(p == .draft);
+        _ = try uncond_sess.commitSpec(&p, &.{20}, 21, 1, &.{});
+        try std.testing.expectEqual(@as(usize, 0), uncond_sess.lookup.len());
+    }
+}
+
+test "quickdraft.drafters (PR 5): MtpController depth_bounds, callback drafting & DFlash2Controller overflow/callback" {
+    // 1. MtpController rejects invalid depth_bounds and clamps effectiveDepth cleanly.
+    try std.testing.expectError(qd.DrafterError.InvalidConfig, qd.MtpController.init(.{
+        .num_heads = 4,
+        .depth_bounds = .{ .min = 5, .max = 2 },
+    }));
+    var mtp = try qd.MtpController.init(.{
+        .num_heads = 6,
+        .max_nodes = 16,
+        .depth_bounds = .{ .min = 2, .max = 4 },
+    });
+    try std.testing.expectEqual(@as(u32, 2), mtp.effectiveDepth(1));
+    try std.testing.expectEqual(@as(u32, 3), mtp.effectiveDepth(3));
+    try std.testing.expectEqual(@as(u32, 4), mtp.effectiveDepth(6));
+
+    // 2. Attach MtpController & DFlash2Controller to pool, exercise callback drafting + negative checks.
+    const pool = try qd.BatchDraftPool.create(std.testing.allocator, 4);
+    defer pool.destroy();
+    try mtp.attach(pool);
+    defer mtp.deinit();
+
+    var df = try qd.DFlash2Controller.init(.{ .block_size = 8, .mask_token_id = 999, .max_tree_nodes = 16 });
+    try df.attach(pool);
+    defer df.deinit();
+
+    const h_mtp = try pool.registerSlot(10, 32, 42, .mtp);
+    const MtpCbState = struct {
+        bad_root: bool = false,
+        calls: usize = 0,
+        fn draft(
+            ctx: *anyopaque,
+            ctl: *qd.MtpController,
+            req: qd.DraftRequest,
+            kv_pos: u32,
+            max_depth: u32,
+            out_tree: *qd.TreeDraft,
+        ) anyerror!void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            st.calls += 1;
+            try std.testing.expectEqual(@as(u32, 10), kv_pos);
+            try std.testing.expectEqual(@as(u32, 4), max_depth);
+            const root = if (st.bad_root) req.anchor_token + 1 else req.anchor_token;
+            try ctl.expandSequential(root, &.{ 101, 102, 103 }, &.{ 0.9, 0.8, 0.7 }, out_tree);
+        }
+    };
+    var cb_st: MtpCbState = .{};
+    mtp.setDraftCallback(@ptrCast(&cb_st), MtpCbState.draft);
+
+    var tree: qd.TreeDraft = .{};
+    try mtp.drafter().draft(.{
+        .slot_handle = h_mtp,
+        .anchor_token = 42,
+        .max_nodes = 8,
+        .max_depth = 6,
+    }, &tree);
+    try std.testing.expectEqual(@as(usize, 1), cb_st.calls);
+    try std.testing.expectEqual(@as(u16, 4), tree.len);
+    try std.testing.expectEqual(@as(u16, 4), pool.slotState(h_mtp).?.ext.mtp.pending_nodes);
+
+    // Bad-root callback output is refused cleanly without corrupting out_tree.
+    cb_st.bad_root = true;
+    var untouched = qd.TreeDraft.initRoot(777);
+    try std.testing.expectError(qd.DrafterError.InvalidShape, mtp.drafter().draft(.{
+        .slot_handle = h_mtp,
+        .anchor_token = 42,
+        .max_nodes = 8,
+        .max_depth = 6,
+    }, &untouched));
+    try std.testing.expectEqual(@as(i32, 777), untouched.nodes[0].token_id);
+
+    // 3. DFlash2Controller buildMaskBlock refuses i32 position overflow & supports runner callback.
+    const h_ovf = try pool.registerSlot(@intCast(std.math.maxInt(i32) - 1), 16, 5, .dflash2);
+    var blk_toks: [8]i32 = undefined;
+    var blk_pos: [8]i32 = undefined;
+    try std.testing.expectError(
+        qd.DrafterError.InvalidShape,
+        df.buildMaskBlock(h_ovf, 5, 4, &blk_toks, &blk_pos),
+    );
+
+    const h_df = try pool.registerSlot(20, 16, 55, .dflash2);
+    const DfCb = struct {
+        fn draft(
+            _: *anyopaque,
+            _: *qd.DFlash2Controller,
+            req: qd.DraftRequest,
+            kv_pos: u32,
+            out_tree: *qd.TreeDraft,
+        ) anyerror!void {
+            try std.testing.expectEqual(@as(u32, 20), kv_pos);
+            out_tree.* = try qd.TreeDraft.fromLinearDraft(req.anchor_token, &.{ 56, 57 });
+        }
+    };
+    var dummy: u8 = 0;
+    df.setDraftCallback(@ptrCast(&dummy), DfCb.draft);
+    var df_tree: qd.TreeDraft = .{};
+    try df.drafter().draft(.{ .slot_handle = h_df, .anchor_token = 55, .max_nodes = 8 }, &df_tree);
+    try std.testing.expectEqual(@as(u16, 3), df_tree.len);
+    try std.testing.expectEqual(@as(i32, 57), df_tree.nodes[2].token_id);
+    df.clearDraftCallback();
+}
+
+test "quickdraft.planner (PR 5): grouped .prime barrier, probing, recovery, and knee_clamped" {
+    // 1. groupAction & groupEntry
+    try std.testing.expectEqual(qd.GroupAction.plain, qd.groupAction(0, false));
+    try std.testing.expectEqual(qd.GroupAction.plain, qd.groupAction(0, true));
+    try std.testing.expectEqual(qd.GroupAction.prime, qd.groupAction(2, true));
+    try std.testing.expectEqual(qd.GroupAction.speculate, qd.groupAction(2, false));
+
+    try std.testing.expectEqual(qd.GroupEntry.wait_predraft, qd.groupEntry(false, true));
+    try std.testing.expectEqual(qd.GroupEntry.wait_predraft, qd.groupEntry(true, true));
+    try std.testing.expectEqual(qd.GroupEntry.drain, qd.groupEntry(true, false));
+    try std.testing.expectEqual(qd.GroupEntry.choose, qd.groupEntry(false, false));
+
+    // 2. groupProbeWidth & shouldProbeGroup
+    try std.testing.expectEqual(@as(?u8, 1), qd.groupProbeWidth(0, 300, 4));
+    try std.testing.expectEqual(@as(?u8, 2), qd.groupProbeWidth(4, 300, 4));
+    try std.testing.expectEqual(@as(?u8, 4), qd.groupProbeWidth(12, 300, 4));
+    try std.testing.expect(qd.groupProbeWidth(16, 300, 4) == null);
+    try std.testing.expect(qd.groupProbeWidth(0, 31, 4) == null);
+    try std.testing.expect(qd.shouldProbeGroup(&.{ 2, 0 }, 11));
+    try std.testing.expect(!qd.shouldProbeGroup(&.{ 2, 0 }, 12));
+    try std.testing.expect(qd.shouldProbeGroup(&.{ 0, 0 }, 12));
+
+    // 3. GroupRecovery: 48 -> 384 gap bursts, capped at 8 rounds, sustained spec resets burst.
+    var rec: qd.GroupRecovery = .{};
+    rec.observe(30, false);
+    try std.testing.expect(rec.width(77, 200, 4, 12) == null);
+    try std.testing.expectEqual(@as(?u8, 2), rec.width(78, 200, 4, 12));
+    for (0..4) |r| {
+        const comp: u32 = 78 + @as(u32, @intCast(r)) * 2;
+        try std.testing.expectEqual(@as(?u8, 2), rec.width(comp, 200, 4, 12));
+        rec.observe(comp + 2, true);
+    }
+    try std.testing.expect(rec.width(469, 160, 4, 12) == null);
+    try std.testing.expectEqual(@as(?u8, 2), rec.width(470, 160, 4, 12));
+    for (0..4) |r| rec.observe(472 + @as(u32, @intCast(r)) * 2, true);
+    try std.testing.expect(rec.width(2000, 160, 4, 12) == null); // capped at 8
+
+    // 4. planGroupExecution: clean split vs .prime barrier vs refusal on >64 or >16.
+    const split = qd.planGroupExecution(&.{ 0, 2, 0, 4 }, &.{ true, false, true, false });
+    try std.testing.expect(!split.prime);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, split.plainRows());
+    try std.testing.expectEqualSlices(usize, &.{ 1, 3 }, split.speculativeRows());
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, false }, split.capture[0..4]);
+
+    const primed = qd.planGroupExecution(&.{ 0, 2, 4 }, &.{ false, true, false });
+    try std.testing.expect(primed.prime);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, primed.plainRows());
+    try std.testing.expectEqual(@as(usize, 0), primed.speculativeRows().len);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true }, primed.capture[0..3]);
+
+    const too_many: [qd.MAX_GROUP_ROWS + 1]u8 = @splat(1);
+    const stale_many: [qd.MAX_GROUP_ROWS + 1]bool = @splat(false);
+    try std.testing.expectEqual(@as(usize, 0), qd.planGroupExecution(&too_many, &stale_many).n);
+    try std.testing.expectEqual(@as(usize, 0), qd.planGroupExecution(&.{17}, &.{false}).n);
+
+    // 5. SpecPlanner.chooseWidth reflects SplashGroupPlanner.MAX_GROUP_WIDTH in knee_clamped.
+    var sp = qd.SpecPlanner.init(.{
+        .knee = .{ .max_batch_tokens_knee = 1024, .max_pooled_width = 16 },
+    });
+    const dec = sp.chooseWidth(2, 2, 1, 16, false);
+    try std.testing.expect(dec.knee_clamped);
+    try std.testing.expect(dec.chosen_w <= qd.planner.MAX_GROUP_WIDTH);
+}
+
+test "quickdraft.c_abi (PR 5): additive ABI v3 layout pins, controllers, pool reset, GDN, SuffixIndex & RoundSession" {
+    const c = qd.c_abi;
+
+    // 1. Additive ABI v3 struct pins (QD_ABI_VERSION stays 3).
+    try std.testing.expectEqual(@as(u32, 3), c.qd_abi_version());
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(c.QdDFlash2Config));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(c.QdDFlash2Config, "abi_version"));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(c.QdMtpConfig));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(c.QdMtpConfig, "abi_version"));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(c.QdRoundSessionConfig));
+    try std.testing.expectEqual(@as(usize, 60), @offsetOf(c.QdRoundSessionConfig, "abi_version"));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(c.QdRoundPlan));
+    try std.testing.expectEqual(@as(usize, 2072), @sizeOf(c.QdSinkCommitPlan));
+
+    // 2. Old ABI version (v2) refused on every new config struct.
+    var bad_df: c.QdDFlash2Config = .{ .abi_version = 2 };
+    try std.testing.expectEqual(@as(?*c.QdDFlash2, null), c.qd_dflash2_create(&bad_df));
+    var bad_mtp: c.QdMtpConfig = .{ .abi_version = 2 };
+    try std.testing.expectEqual(@as(?*c.QdMtp, null), c.qd_mtp_create(&bad_mtp));
+    var bad_sess: c.QdRoundSessionConfig = .{ .abi_version = 2 };
+    try std.testing.expectEqual(@as(?*c.QdRoundSession, null), c.qd_round_session_create(&bad_sess, null, null, 0, null, 0));
+
+    // 3. Attach QdDFlash2 & QdMtp to QdBatchPool so .dflash2/.mtp slots register + commit + reset cleanly via FFI!
+    const pool = c.qd_batch_pool_create(4) orelse return error.UnexpectedNull;
+    defer c.qd_batch_pool_destroy(pool);
+
+    const df_cfg: c.QdDFlash2Config = .{ .block_size = 8, .sliding_window = 64 };
+    const df = c.qd_dflash2_create(&df_cfg) orelse return error.UnexpectedNull;
+    defer c.qd_dflash2_destroy(df);
+    try std.testing.expectEqual(c.QD_OK, c.qd_dflash2_attach(df, pool));
+
+    const mtp_cfg: c.QdMtpConfig = .{ .num_heads = 4, .min_depth = 1, .max_depth = 4 };
+    const mtp = c.qd_mtp_create(&mtp_cfg) orelse return error.UnexpectedNull;
+    defer c.qd_mtp_destroy(mtp);
+    try std.testing.expectEqual(c.QD_OK, c.qd_mtp_attach(mtp, pool));
+
+    var h_df: u64 = c.QD_HANDLE_INVALID;
+    const sc_df: c.QdSlotConfig = .{ .initial_kv_pos = 10, .max_new_tokens = 16, .anchor_token = 7, .drafter_kind = 0 };
+    try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_register_slot(pool, &sc_df, &h_df));
+    var h_mtp: u64 = c.QD_HANDLE_INVALID;
+    const sc_mtp: c.QdSlotConfig = .{ .initial_kv_pos = 20, .max_new_tokens = 16, .anchor_token = 9, .drafter_kind = 1 };
+    try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_register_slot(pool, &sc_mtp, &h_mtp));
+    try std.testing.expectEqual(@as(u16, 2), c.qd_batch_pool_active_count(pool));
+
+    c.qd_batch_pool_reset(pool);
+    try std.testing.expectEqual(@as(u16, 0), c.qd_batch_pool_active_count(pool));
+    try std.testing.expectEqual(c.QD_ERR_STALE_SLOT, c.qd_batch_pool_remove_slot(pool, h_df));
+
+    // 4. Tree linear-chain & GDN table FFI exports.
+    const t = c.qd_tree_create() orelse return error.UnexpectedNull;
+    defer c.qd_tree_destroy(t);
+    const lin = [_]i32{ 11, 12, 13 };
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_from_linear(t, 10, &lin, lin.len));
+    try std.testing.expect(c.qd_tree_is_linear_chain(t));
+    var gdn_tbl: [24]i32 = @splat(-99);
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_fill_gdn_table(t, &gdn_tbl, gdn_tbl.len));
+    try std.testing.expectEqualSlices(i32, &.{ -1, 0, 1, 2 }, gdn_tbl[0..4]);
+    try std.testing.expectEqualSlices(i32, &.{ 0, 0, 0, 0 }, gdn_tbl[20..24]);
+
+    // 5. SuffixIndex FFI: deferred prompt -> copy_ahead_tree -> tail_agreement -> reset.
+    const idx = c.qd_suffix_index_create(0) orelse return error.UnexpectedNull;
+    defer c.qd_suffix_index_destroy(idx);
+    var prompt_i32: [39]i32 = undefined;
+    for (0..16) |i| prompt_i32[i] = @intCast(100 + i);
+    for (0..8) |i| prompt_i32[16 + i] = @intCast(200 + i);
+    for (0..15) |i| prompt_i32[24 + i] = @intCast(100 + i);
+    try std.testing.expectEqual(c.QD_OK, c.qd_suffix_index_defer_prompt(idx, &prompt_i32, prompt_i32.len));
+
+    const copy_t = c.qd_tree_create() orelse return error.UnexpectedNull;
+    defer c.qd_tree_destroy(copy_t);
+    var matched_suf: u32 = 0;
+    const n_draft = c.qd_suffix_index_copy_ahead_tree(idx, 115, 7, 16, copy_t, &matched_suf);
+    try std.testing.expectEqual(@as(c_int, 7), n_draft);
+    try std.testing.expectEqual(@as(u32, 16), matched_suf);
+    try std.testing.expect(c.qd_tree_is_linear_chain(copy_t));
+    try std.testing.expectEqual(@as(u16, 8), c.qd_tree_len(copy_t));
+
+    const commit_tok = [_]i32{115};
+    try std.testing.expectEqual(c.QD_OK, c.qd_suffix_index_extend(idx, &commit_tok, 1));
+    try std.testing.expectEqual(@as(u32, 16), c.qd_suffix_index_tail_agreement(idx));
+    c.qd_suffix_index_reset(idx);
+    try std.testing.expectEqual(@as(u32, 0), c.qd_suffix_index_tail_agreement(idx));
+
+    // 6. RoundSession FFI: controlled ladder -> copy plan -> qd_verify_greedy -> commit_verify -> commit_plain -> .length.
+    const lad_str: [*:0]const u8 = "10.0;11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26;12.5,13.5,14.5,15.5,16.5,17.5,18.5,19.5";
+    const eos_arr = [_]i32{999};
+    const sess_cfg: c.QdRoundSessionConfig = .{
+        .prompt_len = 39,
+        .max_tokens = 5,
+        .context_window = 1024,
+        .raw_block = 8,
+        .first_token = 115,
+        .temperature = 0.0,
+        .acceptance_mode = c.QD_ACCEPT_TYPICAL,
+        .acceptance_value = 0.2,
+        .acceptance_eps = 1.0,
+        .defer_prompt_index = 1,
+    };
+    const sess = c.qd_round_session_create(&sess_cfg, lad_str, &prompt_i32, prompt_i32.len, &eos_arr, eos_arr.len) orelse return error.UnexpectedNull;
+    defer c.qd_round_session_destroy(sess);
+
+    try std.testing.expect(c.qd_round_session_is_active(sess));
+    try std.testing.expectEqual(@as(u32, 3), c.qd_round_session_round_budget(sess));
+
+    var plan: c.QdRoundPlan = .{};
+    const plan_tree = c.qd_tree_create() orelse return error.UnexpectedNull;
+    defer c.qd_tree_destroy(plan_tree);
+    try std.testing.expectEqual(c.QD_OK, c.qd_round_session_plan_round(sess, &plan, plan_tree));
+    try std.testing.expectEqual(c.QD_ROUND_PLAN_COPY, plan.kind);
+    // Copied draft forces .exact even though session opted into .typical!
+    try std.testing.expectEqual(c.QD_ACCEPT_EXACT, plan.effective_acceptance_mode);
+    try std.testing.expectEqual(@as(u32, 16), plan.suffix);
+    try std.testing.expectEqual(@as(u16, 4), c.qd_tree_len(plan_tree)); // root 115 + 3 drafts
+
+    // Verify greedy: accept 2 drafts (200, 201) + bonus 300.
+    const argmax = [_]i32{ 200, 201, 300, 400 };
+    var vr: c.QdVerifyResult = .{};
+    try std.testing.expectEqual(c.QD_OK, c.qd_verify_greedy(plan_tree, &argmax, argmax.len, &eos_arr, eos_arr.len, 0, &vr));
+
+    var commit1: c.QdSinkCommitPlan = .{};
+    try std.testing.expectEqual(
+        c.QD_OK,
+        c.qd_round_session_commit_verify(sess, &plan, &vr, plan.drafts_or_cap, &eos_arr, eos_arr.len, &commit1),
+    );
+    try std.testing.expectEqual(@as(u32, 3), commit1.emitted_len);
+    try std.testing.expectEqualSlices(i32, &.{ 200, 201, 300 }, commit1.emitted_tokens[0..3]);
+    try std.testing.expectEqual(c.QD_FINISH_NONE, commit1.finish_reason);
+    // Streamed is now 4 of 5 -> round_budget == 0 -> stays_plain == true!
+    try std.testing.expectEqual(@as(u32, 0), c.qd_round_session_round_budget(sess));
+    try std.testing.expect(c.qd_round_session_stays_plain(sess));
+
+    var commit2: c.QdSinkCommitPlan = .{};
+    try std.testing.expectEqual(c.QD_OK, c.qd_round_session_commit_plain(sess, 301, &eos_arr, eos_arr.len, &commit2));
+    try std.testing.expectEqual(@as(u32, 1), commit2.emitted_len);
+    try std.testing.expectEqual(@as(i32, 301), commit2.emitted_tokens[0]);
+    try std.testing.expectEqual(c.QD_FINISH_LENGTH, commit2.finish_reason);
+    try std.testing.expect(!c.qd_round_session_is_active(sess));
 }

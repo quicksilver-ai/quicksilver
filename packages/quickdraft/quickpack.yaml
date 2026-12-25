@@ -9,10 +9,6 @@ package:
   header: include/quickdraft.h
   description: "Deterministic Speculative Decoding, Tree Drafting, EV Width Planning & B=64 Pool (libquickdraft) for Quicksilver"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 entrypoints:
   default:
     library: zig-out/lib/libquickdraft{ext}
@@ -55,4 +51,9 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickdevice
+    version: "^0.1.0"
+  qslifecycle:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/qslifecycle
     version: "^0.1.0"

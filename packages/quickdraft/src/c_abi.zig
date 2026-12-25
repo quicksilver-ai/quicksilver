@@ -20,6 +20,8 @@ const verify_mod = @import("verify.zig");
 const planner_mod = @import("planner.zig");
 const drafters_mod = @import("drafters.zig");
 const lookup_mod = @import("lookup.zig");
+const rounds_mod = @import("rounds.zig");
+const session_mod = @import("session.zig");
 
 const Handle = lifecycle.Handle;
 
@@ -32,6 +34,19 @@ pub const QD_VERSION_STR: [:0]const u8 = "0.3.0";
 
 pub const QD_PROPOSAL_POINT_MASS: u32 = @backingInt(verify_mod.ProposalKind.point_mass);
 pub const QD_PROPOSAL_Q_ROWS: u32 = @backingInt(verify_mod.ProposalKind.q_rows);
+
+pub const QD_ACCEPT_EXACT: u8 = 0;
+pub const QD_ACCEPT_TYPICAL: u8 = 1;
+pub const QD_ACCEPT_TOKENV3: u8 = 2;
+
+pub const QD_ROUND_PLAN_PLAIN: u8 = 0;
+pub const QD_ROUND_PLAN_COPY: u8 = 1;
+pub const QD_ROUND_PLAN_DRAFT: u8 = 2;
+
+pub const QD_FINISH_NONE: u8 = 0;
+pub const QD_FINISH_STOP: u8 = 1;
+pub const QD_FINISH_LENGTH: u8 = 2;
+pub const QD_FINISH_CONTEXT_LIMIT: u8 = 3;
 
 pub const QD_HANDLE_INVALID: u64 = Handle.invalid.toU64();
 
@@ -64,6 +79,8 @@ pub const exported_symbols: []const []const u8 = &.{
     "qd_tree_build_mask_u8",
     "qd_tree_build_mask_bitset",
     "qd_tree_extract_path",
+    "qd_tree_is_linear_chain",
+    "qd_tree_fill_gdn_table",
     "qd_verify_philox_uniform",
     "qd_verify_greedy",
     "qd_verify_stochastic_vocab",
@@ -87,6 +104,28 @@ pub const exported_symbols: []const []const u8 = &.{
     "qd_batch_pool_pack_trees",
     "qd_batch_pool_commit_slot",
     "qd_batch_pool_abort_slot",
+    "qd_batch_pool_reset",
+    "qd_dflash2_create",
+    "qd_dflash2_destroy",
+    "qd_dflash2_attach",
+    "qd_mtp_create",
+    "qd_mtp_destroy",
+    "qd_mtp_attach",
+    "qd_suffix_index_create",
+    "qd_suffix_index_destroy",
+    "qd_suffix_index_reset",
+    "qd_suffix_index_defer_prompt",
+    "qd_suffix_index_extend",
+    "qd_suffix_index_tail_agreement",
+    "qd_suffix_index_copy_ahead_tree",
+    "qd_round_session_create",
+    "qd_round_session_destroy",
+    "qd_round_session_is_active",
+    "qd_round_session_stays_plain",
+    "qd_round_session_round_budget",
+    "qd_round_session_plan_round",
+    "qd_round_session_commit_plain",
+    "qd_round_session_commit_verify",
 };
 
 pub const infallible_symbols: []const []const u8 = &.{
@@ -100,6 +139,12 @@ pub const infallible_symbols: []const []const u8 = &.{
     "qd_ngram_destroy",
     "qd_ngram_reset",
     "qd_batch_pool_destroy",
+    "qd_batch_pool_reset",
+    "qd_dflash2_destroy",
+    "qd_mtp_destroy",
+    "qd_suffix_index_destroy",
+    "qd_suffix_index_reset",
+    "qd_round_session_destroy",
 };
 
 // ── Pinned `extern struct` ABI Layouts ───────────────────────────────────────
@@ -193,6 +238,82 @@ pub const QdSlotKvOp = extern struct {
     compact_src_rows: [tree_mod.MAX_TREE_NODES]u16 = @splat(0),
 };
 
+const dflash2_defaults: drafters_mod.DFlash2Config = .{};
+const mtp_defaults: drafters_mod.MtpConfig = .{};
+
+pub const QdDFlash2Config = extern struct {
+    block_size: u16 = dflash2_defaults.block_size,
+    selector_top_k: u16 = dflash2_defaults.selector_top_k,
+    max_tree_nodes: u16 = dflash2_defaults.max_tree_nodes,
+    is_causal: u8 = if (dflash2_defaults.is_causal) 1 else 0,
+    anchor_row_drafts: u8 = if (dflash2_defaults.anchor_row_drafts) 1 else 0,
+    mask_token_id: i32 = dflash2_defaults.mask_token_id,
+    sliding_window: u32 = dflash2_defaults.sliding_window,
+    edge_weight: f32 = dflash2_defaults.edge_weight,
+    temperature: f32 = dflash2_defaults.temperature,
+    _pad: u32 = 0,
+    abi_version: u32 = QD_ABI_VERSION,
+};
+
+pub const QdMtpConfig = extern struct {
+    num_heads: u16 = mtp_defaults.num_heads,
+    top_k: u16 = mtp_defaults.top_k,
+    max_nodes: u16 = mtp_defaults.max_nodes,
+    preorder_flatten: u8 = if (mtp_defaults.preorder_flatten) 1 else 0,
+    _pad0: u8 = 0,
+    min_branch_prob: f32 = mtp_defaults.min_branch_prob,
+    log_prob_threshold: f32 = mtp_defaults.log_prob_threshold,
+    min_depth: u32 = 0,
+    max_depth: u32 = 0,
+    _pad1: u32 = 0,
+    abi_version: u32 = QD_ABI_VERSION,
+};
+
+pub const QdRoundSessionConfig = extern struct {
+    prompt_len: u32 = 0,
+    max_tokens: u32 = 0,
+    context_window: u32 = 0,
+    raw_block: u32 = 0,
+    first_token: i32 = 0,
+    temperature: f32 = 0.0,
+    top_k: u32 = 0,
+    logprobs_n: u32 = 0,
+    thinking_temperature: f32 = 0.0,
+    acceptance_value: f32 = 0.0,
+    acceptance_eps: f32 = 1.0,
+    min_depth: u32 = 0,
+    max_depth: u32 = 0,
+    has_thinking_temperature: u8 = 0,
+    penalized: u8 = 0,
+    has_constraint: u8 = 0,
+    acceptance_mode: u8 = QD_ACCEPT_EXACT,
+    every_round: u8 = 0,
+    defer_prompt_index: u8 = 1,
+    _pad: [2]u8 = @splat(0),
+    abi_version: u32 = QD_ABI_VERSION,
+};
+
+pub const QdRoundPlan = extern struct {
+    kind: u8 = QD_ROUND_PLAN_PLAIN,
+    effective_acceptance_mode: u8 = QD_ACCEPT_EXACT,
+    _pad: [2]u8 = @splat(0),
+    drafts_or_cap: u32 = 0,
+    suffix: u32 = 0,
+    _pad_end: u32 = 0,
+};
+
+pub const QdSinkCommitPlan = extern struct {
+    emitted_len: u32 = 0,
+    committed_count: u32 = 0,
+    accepted_drafts: u32 = 0,
+    next_anchor: i32 = 0,
+    finish_reason: u8 = QD_FINISH_NONE,
+    hit_eos: u8 = 0,
+    _pad: [2]u8 = @splat(0),
+    emitted_tokens: [tree_mod.MAX_TREE_NODES]i32 = @splat(0),
+    _pad_end: u32 = 0,
+};
+
 // Compile-time ABI layout pins (must match `include/quickdraft.h` byte-for-byte).
 comptime {
     if (QD_HANDLE_INVALID != 0x0000_0000_FFFF_FFFF) @compileError("QD_HANDLE_INVALID mismatch");
@@ -227,6 +348,25 @@ comptime {
     if (@sizeOf(QdSlotKvOp) != 1056) @compileError("QdSlotKvOp ABI size drift");
     if (@offsetOf(QdSlotKvOp, "slot_handle") != 0) @compileError("QdSlotKvOp.slot_handle offset drift");
     if (@offsetOf(QdSlotKvOp, "compact_src_rows") != 32) @compileError("QdSlotKvOp.compact_src_rows offset drift");
+
+    if (@sizeOf(QdDFlash2Config) != 32) @compileError("QdDFlash2Config ABI size drift");
+    if (@offsetOf(QdDFlash2Config, "mask_token_id") != 8) @compileError("QdDFlash2Config.mask_token_id offset drift");
+    if (@offsetOf(QdDFlash2Config, "abi_version") != 28) @compileError("QdDFlash2Config.abi_version offset drift");
+
+    if (@sizeOf(QdMtpConfig) != 32) @compileError("QdMtpConfig ABI size drift");
+    if (@offsetOf(QdMtpConfig, "min_branch_prob") != 8) @compileError("QdMtpConfig.min_branch_prob offset drift");
+    if (@offsetOf(QdMtpConfig, "abi_version") != 28) @compileError("QdMtpConfig.abi_version offset drift");
+
+    if (@sizeOf(QdRoundSessionConfig) != 64) @compileError("QdRoundSessionConfig ABI size drift");
+    if (@offsetOf(QdRoundSessionConfig, "first_token") != 16) @compileError("QdRoundSessionConfig.first_token offset drift");
+    if (@offsetOf(QdRoundSessionConfig, "acceptance_mode") != 55) @compileError("QdRoundSessionConfig.acceptance_mode offset drift");
+    if (@offsetOf(QdRoundSessionConfig, "abi_version") != 60) @compileError("QdRoundSessionConfig.abi_version offset drift");
+
+    if (@sizeOf(QdRoundPlan) != 16) @compileError("QdRoundPlan ABI size drift");
+    if (@offsetOf(QdRoundPlan, "drafts_or_cap") != 4) @compileError("QdRoundPlan.drafts_or_cap offset drift");
+
+    if (@sizeOf(QdSinkCommitPlan) != 2072) @compileError("QdSinkCommitPlan ABI size drift");
+    if (@offsetOf(QdSinkCommitPlan, "emitted_tokens") != 20) @compileError("QdSinkCommitPlan.emitted_tokens offset drift");
 }
 
 // Opaque C handle types.
@@ -234,6 +374,10 @@ pub const QdTree = opaque {};
 pub const QdPlanner = opaque {};
 pub const QdNgram = opaque {};
 pub const QdBatchPool = opaque {};
+pub const QdDFlash2 = opaque {};
+pub const QdMtp = opaque {};
+pub const QdSuffixIndex = opaque {};
+pub const QdRoundSession = opaque {};
 
 // ── Unified Error Set & Translation Helpers ──────────────────────────────────
 
@@ -305,6 +449,46 @@ fn fromDrafterErr(err: drafters_mod.DrafterError) ApiError {
         error.BufferTooSmall, error.InvalidShape => error.InvalidShape,
         error.OutOfMemory => error.Alloc,
     };
+}
+
+fn fromSessionErr(err: session_mod.SessionError) ApiError {
+    return switch (err) {
+        error.OutOfMemory => error.Alloc,
+        error.InvalidConfig => error.InvalidArg,
+        error.InvalidState => error.InvalidState,
+        error.InvalidShape => error.InvalidShape,
+    };
+}
+
+fn encodeAcceptanceMode(mode: verify_mod.AcceptanceMode) u8 {
+    return switch (mode) {
+        .exact => QD_ACCEPT_EXACT,
+        .typical => QD_ACCEPT_TYPICAL,
+        .tokenv3 => QD_ACCEPT_TOKENV3,
+    };
+}
+
+fn encodeFinishReason(reason: session_mod.FinishReason) u8 {
+    return switch (reason) {
+        .none => QD_FINISH_NONE,
+        .stop => QD_FINISH_STOP,
+        .length => QD_FINISH_LENGTH,
+        .context_limit => QD_FINISH_CONTEXT_LIMIT,
+    };
+}
+
+fn copySinkCommitToC(src: *const session_mod.SinkCommitPlan, dst: *QdSinkCommitPlan) void {
+    dst.* = .{
+        .emitted_len = @intCast(src.emitted_len),
+        .committed_count = src.committed_count,
+        .accepted_drafts = src.accepted_drafts,
+        .next_anchor = src.next_anchor,
+        .finish_reason = encodeFinishReason(src.finish_reason),
+        .hit_eos = if (src.hit_eos) 1 else 0,
+    };
+    if (src.emitted_len > 0) {
+        @memcpy(dst.emitted_tokens[0..src.emitted_len], src.emitted_tokens[0..src.emitted_len]);
+    }
 }
 
 fn copyVerifyResultToC(src: *const verify_mod.VerifyResult, dst: *QdVerifyResult) void {
@@ -458,6 +642,18 @@ fn treeExtractPathImpl(
     const np = out_nodes orelse return error.InvalidArg;
     const n = t.extractPath(leaf_idx, np[0..cap]) catch |err| return fromTreeErr(err);
     if (out_len) |ol| ol.* = n;
+    return QD_OK;
+}
+
+fn treeIsLinearChainImpl(raw: ?*const QdTree) ApiError!bool {
+    const t: *const tree_mod.TreeDraft = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    return t.isLinearChain();
+}
+
+fn treeFillGdnTableImpl(raw: ?*const QdTree, out_table: ?[*]i32, cap: usize) ApiError!c_int {
+    const t: *const tree_mod.TreeDraft = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const tp = out_table orelse return error.InvalidArg;
+    t.fillGdnTreeTable(tp[0..cap]) catch |err| return fromTreeErr(err);
     return QD_OK;
 }
 
@@ -882,6 +1078,363 @@ fn batchPoolAbortSlotImpl(raw: ?*QdBatchPool, slot_handle: u64, round: u32) ApiE
     return QD_OK;
 }
 
+fn batchPoolResetImpl(raw: ?*QdBatchPool) void {
+    const pool: *drafters_mod.BatchDraftPool = @ptrCast(@alignCast(raw orelse return));
+    pool.reset();
+}
+
+fn dflash2CreateImpl(cfg_opt: ?*const QdDFlash2Config) ApiError!*QdDFlash2 {
+    if (cfg_opt) |c| {
+        try checkCallerAbi("qd_dflash2_create", c.abi_version);
+    }
+    const cfg: drafters_mod.DFlash2Config = if (cfg_opt) |c| .{
+        .block_size = c.block_size,
+        .mask_token_id = c.mask_token_id,
+        .sliding_window = c.sliding_window,
+        .is_causal = c.is_causal != 0,
+        .anchor_row_drafts = c.anchor_row_drafts != 0,
+        .selector_top_k = c.selector_top_k,
+        .max_tree_nodes = c.max_tree_nodes,
+        .edge_weight = c.edge_weight,
+        .temperature = c.temperature,
+    } else .{};
+    const ctl = std.heap.c_allocator.create(drafters_mod.DFlash2Controller) catch return error.Alloc;
+    errdefer std.heap.c_allocator.destroy(ctl);
+    ctl.* = drafters_mod.DFlash2Controller.init(cfg) catch |err| return fromDrafterErr(err);
+    return @ptrCast(ctl);
+}
+
+fn dflash2DestroyImpl(raw: ?*QdDFlash2) void {
+    const ctl: *drafters_mod.DFlash2Controller = @ptrCast(@alignCast(raw orelse return));
+    ctl.deinit();
+    std.heap.c_allocator.destroy(ctl);
+}
+
+fn dflash2AttachImpl(raw: ?*QdDFlash2, raw_pool: ?*QdBatchPool) ApiError!c_int {
+    const ctl: *drafters_mod.DFlash2Controller = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const pool: *drafters_mod.BatchDraftPool = @ptrCast(@alignCast(raw_pool orelse return error.InvalidArg));
+    ctl.attach(pool) catch |err| return fromDrafterErr(err);
+    return QD_OK;
+}
+
+fn mtpCreateImpl(cfg_opt: ?*const QdMtpConfig) ApiError!*QdMtp {
+    if (cfg_opt) |c| {
+        try checkCallerAbi("qd_mtp_create", c.abi_version);
+    }
+    const cfg: drafters_mod.MtpConfig = if (cfg_opt) |c| .{
+        .num_heads = c.num_heads,
+        .top_k = c.top_k,
+        .max_nodes = c.max_nodes,
+        .min_branch_prob = c.min_branch_prob,
+        .log_prob_threshold = c.log_prob_threshold,
+        .preorder_flatten = c.preorder_flatten != 0,
+        .depth_bounds = .{
+            .min = if (c.min_depth > 0) c.min_depth else 1,
+            .max = c.max_depth,
+        },
+    } else .{};
+    const ctl = std.heap.c_allocator.create(drafters_mod.MtpController) catch return error.Alloc;
+    errdefer std.heap.c_allocator.destroy(ctl);
+    ctl.* = drafters_mod.MtpController.init(cfg) catch |err| return fromDrafterErr(err);
+    return @ptrCast(ctl);
+}
+
+fn mtpDestroyImpl(raw: ?*QdMtp) void {
+    const ctl: *drafters_mod.MtpController = @ptrCast(@alignCast(raw orelse return));
+    ctl.deinit();
+    std.heap.c_allocator.destroy(ctl);
+}
+
+fn mtpAttachImpl(raw: ?*QdMtp, raw_pool: ?*QdBatchPool) ApiError!c_int {
+    const ctl: *drafters_mod.MtpController = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const pool: *drafters_mod.BatchDraftPool = @ptrCast(@alignCast(raw_pool orelse return error.InvalidArg));
+    ctl.attach(pool) catch |err| return fromDrafterErr(err);
+    return QD_OK;
+}
+
+fn suffixIndexCreateImpl(max_tokens: usize) ApiError!*QdSuffixIndex {
+    const idx = std.heap.c_allocator.create(lookup_mod.SuffixIndex) catch return error.Alloc;
+    idx.* = lookup_mod.SuffixIndex.initWithConfig(std.heap.c_allocator, .{
+        .max_tokens = if (max_tokens > 0) max_tokens else null,
+    });
+    return @ptrCast(idx);
+}
+
+fn suffixIndexDestroyImpl(raw: ?*QdSuffixIndex) void {
+    const idx: *lookup_mod.SuffixIndex = @ptrCast(@alignCast(raw orelse return));
+    idx.deinit();
+    std.heap.c_allocator.destroy(idx);
+}
+
+fn suffixIndexResetImpl(raw: ?*QdSuffixIndex) void {
+    const idx: *lookup_mod.SuffixIndex = @ptrCast(@alignCast(raw orelse return));
+    idx.reset();
+}
+
+fn suffixIndexDeferPromptImpl(raw: ?*QdSuffixIndex, tokens: ?[*]const i32, len: usize) ApiError!c_int {
+    const idx: *lookup_mod.SuffixIndex = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    if (len == 0) return QD_OK;
+    const tp = tokens orelse return error.InvalidArg;
+    const u32_buf = std.heap.c_allocator.alloc(u32, len) catch return error.Alloc;
+    defer std.heap.c_allocator.free(u32_buf);
+    for (tp[0..len], 0..) |tok, i| u32_buf[i] = @bitCast(tok);
+    idx.deferPrompt(u32_buf) catch return error.Alloc;
+    return QD_OK;
+}
+
+fn suffixIndexExtendImpl(raw: ?*QdSuffixIndex, tokens: ?[*]const i32, len: usize) ApiError!c_int {
+    const idx: *lookup_mod.SuffixIndex = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    if (len == 0) return QD_OK;
+    const tp = tokens orelse return error.InvalidArg;
+    idx.extendI32(tp[0..len]) catch return error.Alloc;
+    return QD_OK;
+}
+
+fn suffixIndexTailAgreementImpl(raw: ?*const QdSuffixIndex) ApiError!u32 {
+    const idx: *const lookup_mod.SuffixIndex = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    return idx.tailAgreement();
+}
+
+fn suffixIndexCopyAheadTreeImpl(
+    raw: ?*QdSuffixIndex,
+    anchor_token: i32,
+    max_draft: u32,
+    min_suffix: u32,
+    raw_tree: ?*QdTree,
+    out_suffix: ?*u32,
+) ApiError!c_int {
+    const idx: *lookup_mod.SuffixIndex = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const tree: *tree_mod.TreeDraft = @ptrCast(@alignCast(raw_tree orelse return error.InvalidArg));
+    const m = idx.copyAheadTree(anchor_token, max_draft, min_suffix, tree) catch |err| switch (err) {
+        error.OutOfMemory => return error.Alloc,
+        error.InvalidConfig, error.NgramLenTooLarge => return error.InvalidArg,
+        else => return error.InvalidTree,
+    };
+    if (m) |match| {
+        if (out_suffix) |os| os.* = match.suffix;
+        return @intCast(match.draft.len);
+    }
+    if (out_suffix) |os| os.* = 0;
+    return 0;
+}
+
+fn roundSessionCreateImpl(
+    cfg_opt: ?*const QdRoundSessionConfig,
+    fixed_ladder: ?[*:0]const u8,
+    prompt_tokens: ?[*]const i32,
+    prompt_tokens_len: usize,
+    eos_tokens: ?[*]const i32,
+    eos_len: usize,
+) ApiError!*QdRoundSession {
+    const c = cfg_opt orelse return error.InvalidArg;
+    try checkCallerAbi("qd_round_session_create", c.abi_version);
+
+    const acc_mode: verify_mod.AcceptanceMode = switch (c.acceptance_mode) {
+        QD_ACCEPT_EXACT => .exact,
+        QD_ACCEPT_TYPICAL => blk: {
+            const eps = if (c.acceptance_eps == 0.0) @as(f32, 1.0) else c.acceptance_eps;
+            if (!std.math.isFinite(c.acceptance_value) or c.acceptance_value <= 0.0 or
+                !std.math.isFinite(eps) or eps <= 0.0)
+            {
+                return error.InvalidArg;
+            }
+            break :blk .{ .typical = .{ .delta = c.acceptance_value, .eps = eps } };
+        },
+        QD_ACCEPT_TOKENV3 => blk: {
+            if (!std.math.isFinite(c.acceptance_value) or c.acceptance_value < 0.0 or c.acceptance_value > 1.0) {
+                return error.InvalidArg;
+            }
+            break :blk .{ .tokenv3 = c.acceptance_value };
+        },
+        else => return error.InvalidArg,
+    };
+
+    const ladder: ?rounds_mod.RoundLadder = if (fixed_ladder) |fl|
+        rounds_mod.RoundLadder.parseFixed(std.mem.span(fl)) catch return error.InvalidArg
+    else
+        null;
+
+    const eos_slice: []const i32 = if (eos_len == 0)
+        &.{}
+    else if (eos_tokens) |ep|
+        ep[0..eos_len]
+    else
+        return error.InvalidArg;
+
+    var prompt_u32: ?[]u32 = null;
+    defer if (prompt_u32) |buf| std.heap.c_allocator.free(buf);
+    if (prompt_tokens_len > 0) {
+        const pp = prompt_tokens orelse return error.InvalidArg;
+        const buf = std.heap.c_allocator.alloc(u32, prompt_tokens_len) catch return error.Alloc;
+        for (pp[0..prompt_tokens_len], 0..) |tok, i| buf[i] = @bitCast(tok);
+        prompt_u32 = buf;
+    }
+
+    const sess = std.heap.c_allocator.create(session_mod.RoundSession) catch return error.Alloc;
+    errdefer std.heap.c_allocator.destroy(sess);
+    sess.* = session_mod.RoundSession.init(std.heap.c_allocator, .{
+        .prompt_len = c.prompt_len,
+        .max_tokens = c.max_tokens,
+        .context_window = c.context_window,
+        .raw_block = c.raw_block,
+        .first_token = c.first_token,
+        .eos_tokens = eos_slice,
+        .sampling = .{
+            .temperature = c.temperature,
+            .top_k = c.top_k,
+            .penalized = c.penalized != 0,
+            .has_constraint = c.has_constraint != 0,
+            .logprobs_n = c.logprobs_n,
+            .thinking_temperature = if (c.has_thinking_temperature != 0) c.thinking_temperature else null,
+        },
+        .acceptance_mode = acc_mode,
+        .ladder = ladder,
+        .every_round = c.every_round != 0,
+        .depth_bounds = .{
+            .min = if (c.min_depth > 0) c.min_depth else 1,
+            .max = c.max_depth,
+        },
+        .prompt_tokens = prompt_u32 orelse &.{},
+        .defer_prompt_index = c.defer_prompt_index != 0,
+    }) catch |err| return fromSessionErr(err);
+    return @ptrCast(sess);
+}
+
+fn roundSessionDestroyImpl(raw: ?*QdRoundSession) void {
+    const sess: *session_mod.RoundSession = @ptrCast(@alignCast(raw orelse return));
+    sess.deinit();
+    std.heap.c_allocator.destroy(sess);
+}
+
+fn roundSessionIsActiveImpl(raw: ?*const QdRoundSession) ApiError!bool {
+    const sess: *const session_mod.RoundSession = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    return sess.isActive();
+}
+
+fn roundSessionStaysPlainImpl(raw: ?*const QdRoundSession) ApiError!bool {
+    const sess: *const session_mod.RoundSession = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    return sess.staysPlain();
+}
+
+fn roundSessionRoundBudgetImpl(raw: ?*const QdRoundSession) ApiError!u32 {
+    const sess: *const session_mod.RoundSession = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    return sess.roundBudget();
+}
+
+fn roundSessionPlanRoundImpl(
+    raw: ?*QdRoundSession,
+    out_plan: ?*QdRoundPlan,
+    out_copy_tree: ?*QdTree,
+) ApiError!c_int {
+    const sess: *session_mod.RoundSession = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const dst = out_plan orelse return error.InvalidArg;
+    const plan = sess.planRound() catch |err| return fromSessionErr(err);
+    const eff_mode = encodeAcceptanceMode(sess.effectiveAcceptanceMode(&plan));
+    switch (plan) {
+        .plain => dst.* = .{
+            .kind = QD_ROUND_PLAN_PLAIN,
+            .effective_acceptance_mode = eff_mode,
+            .drafts_or_cap = 0,
+            .suffix = 0,
+        },
+        .copy => |cp| {
+            if (out_copy_tree) |raw_t| {
+                const t: *tree_mod.TreeDraft = @ptrCast(@alignCast(raw_t));
+                t.* = cp.tree;
+            }
+            dst.* = .{
+                .kind = QD_ROUND_PLAN_COPY,
+                .effective_acceptance_mode = eff_mode,
+                .drafts_or_cap = cp.drafts,
+                .suffix = cp.suffix,
+            };
+        },
+        .draft => |dr| dst.* = .{
+            .kind = QD_ROUND_PLAN_DRAFT,
+            .effective_acceptance_mode = eff_mode,
+            .drafts_or_cap = dr.cap,
+            .suffix = 0,
+        },
+    }
+    return QD_OK;
+}
+
+fn roundSessionCommitPlainImpl(
+    raw: ?*QdRoundSession,
+    next_token: i32,
+    eos_tokens: ?[*]const i32,
+    eos_len: usize,
+    out_commit: ?*QdSinkCommitPlan,
+) ApiError!c_int {
+    const sess: *session_mod.RoundSession = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const dst = out_commit orelse return error.InvalidArg;
+    const eos_slice: []const i32 = if (eos_len == 0)
+        &.{}
+    else if (eos_tokens) |ep|
+        ep[0..eos_len]
+    else
+        return error.InvalidArg;
+    const commit = sess.commitPlain(next_token, eos_slice) catch |err| return fromSessionErr(err);
+    copySinkCommitToC(&commit, dst);
+    return QD_OK;
+}
+
+fn roundSessionCommitVerifyImpl(
+    raw: ?*QdRoundSession,
+    c_plan: ?*const QdRoundPlan,
+    c_verify_res: ?*const QdVerifyResult,
+    verified_drafts: u32,
+    eos_tokens: ?[*]const i32,
+    eos_len: usize,
+    out_commit: ?*QdSinkCommitPlan,
+) ApiError!c_int {
+    const sess: *session_mod.RoundSession = @ptrCast(@alignCast(raw orelse return error.InvalidArg));
+    const cp = c_plan orelse return error.InvalidArg;
+    const cvr = c_verify_res orelse return error.InvalidArg;
+    const dst = out_commit orelse return error.InvalidArg;
+    const eos_slice: []const i32 = if (eos_len == 0)
+        &.{}
+    else if (eos_tokens) |ep|
+        ep[0..eos_len]
+    else
+        return error.InvalidArg;
+
+    if (cvr.accepted_nodes_len > tree_mod.MAX_TREE_NODES or cvr.emitted_len > tree_mod.MAX_TREE_NODES) {
+        return error.InvalidShape;
+    }
+
+    const zig_plan: session_mod.RoundPlan = switch (cp.kind) {
+        QD_ROUND_PLAN_PLAIN => return error.InvalidState,
+        QD_ROUND_PLAN_COPY => .{ .copy = .{
+            .drafts = cp.drafts_or_cap,
+            .suffix = cp.suffix,
+            .tree = .{},
+        } },
+        QD_ROUND_PLAN_DRAFT => .{ .draft = .{
+            .cap = cp.drafts_or_cap,
+            .round_ms = &.{},
+        } },
+        else => return error.InvalidArg,
+    };
+
+    var vr: verify_mod.VerifyResult = .{
+        .accepted_nodes_len = cvr.accepted_nodes_len,
+        .emitted_len = cvr.emitted_len,
+        .terminal_node = cvr.terminal_node,
+        .bonus_token = cvr.bonus_token,
+        .kv_compact_needed = cvr.kv_compact_needed != 0,
+        .stopped_on_eos = cvr.stopped_on_eos != 0,
+    };
+    @memcpy(vr.accepted_nodes[0..cvr.accepted_nodes_len], cvr.accepted_nodes[0..cvr.accepted_nodes_len]);
+    @memcpy(vr.emitted_tokens[0..cvr.emitted_len], cvr.emitted_tokens[0..cvr.emitted_len]);
+
+    const commit = sess.commitVerifyResult(&zig_plan, &vr, verified_drafts, eos_slice) catch |err| {
+        return fromSessionErr(err);
+    };
+    copySinkCommitToC(&commit, dst);
+    return QD_OK;
+}
+
 // ── Error & Version Exports ──────────────────────────────────────────────────
 
 pub export fn qd_last_error() callconv(.c) [*:0]const u8 {
@@ -1024,6 +1577,18 @@ pub export fn qd_tree_extract_path(
         cap,
         out_len,
     });
+}
+
+pub export fn qd_tree_is_linear_chain(raw: ?*const QdTree) callconv(.c) bool {
+    return Err.callOrDefault(bool, "qd_tree_is_linear_chain", false, treeIsLinearChainImpl, .{raw});
+}
+
+pub export fn qd_tree_fill_gdn_table(
+    raw: ?*const QdTree,
+    out_table: ?[*]i32,
+    cap: usize,
+) callconv(.c) c_int {
+    return Err.callStatus("qd_tree_fill_gdn_table", mapApiErr, treeFillGdnTableImpl, .{ raw, out_table, cap });
 }
 
 // ── Verify Exports (`qd_verify_*`) ───────────────────────────────────────────
@@ -1292,5 +1857,179 @@ pub export fn qd_batch_pool_abort_slot(raw: ?*QdBatchPool, slot_handle: u64, rou
         raw,
         slot_handle,
         round,
+    });
+}
+
+pub export fn qd_batch_pool_reset(raw: ?*QdBatchPool) callconv(.c) void {
+    Err.callValue(void, batchPoolResetImpl, .{raw});
+}
+
+// ── DFlash2 & MTP Controller Exports (`qd_dflash2_*`, `qd_mtp_*`) ────────────
+
+pub export fn qd_dflash2_create(cfg_opt: ?*const QdDFlash2Config) callconv(.c) ?*QdDFlash2 {
+    return Err.callPtr(*QdDFlash2, "qd_dflash2_create", dflash2CreateImpl, .{cfg_opt});
+}
+
+pub export fn qd_dflash2_destroy(raw: ?*QdDFlash2) callconv(.c) void {
+    Err.callValue(void, dflash2DestroyImpl, .{raw});
+}
+
+pub export fn qd_dflash2_attach(raw: ?*QdDFlash2, raw_pool: ?*QdBatchPool) callconv(.c) c_int {
+    return Err.callStatus("qd_dflash2_attach", mapApiErr, dflash2AttachImpl, .{ raw, raw_pool });
+}
+
+pub export fn qd_mtp_create(cfg_opt: ?*const QdMtpConfig) callconv(.c) ?*QdMtp {
+    return Err.callPtr(*QdMtp, "qd_mtp_create", mtpCreateImpl, .{cfg_opt});
+}
+
+pub export fn qd_mtp_destroy(raw: ?*QdMtp) callconv(.c) void {
+    Err.callValue(void, mtpDestroyImpl, .{raw});
+}
+
+pub export fn qd_mtp_attach(raw: ?*QdMtp, raw_pool: ?*QdBatchPool) callconv(.c) c_int {
+    return Err.callStatus("qd_mtp_attach", mapApiErr, mtpAttachImpl, .{ raw, raw_pool });
+}
+
+// ── SuffixIndex Exports (`qd_suffix_index_*`) ────────────────────────────────
+
+pub export fn qd_suffix_index_create(max_tokens: usize) callconv(.c) ?*QdSuffixIndex {
+    return Err.callPtr(*QdSuffixIndex, "qd_suffix_index_create", suffixIndexCreateImpl, .{max_tokens});
+}
+
+pub export fn qd_suffix_index_destroy(raw: ?*QdSuffixIndex) callconv(.c) void {
+    Err.callValue(void, suffixIndexDestroyImpl, .{raw});
+}
+
+pub export fn qd_suffix_index_reset(raw: ?*QdSuffixIndex) callconv(.c) void {
+    Err.callValue(void, suffixIndexResetImpl, .{raw});
+}
+
+pub export fn qd_suffix_index_defer_prompt(
+    raw: ?*QdSuffixIndex,
+    tokens: ?[*]const i32,
+    len: usize,
+) callconv(.c) c_int {
+    return Err.callStatus("qd_suffix_index_defer_prompt", mapApiErr, suffixIndexDeferPromptImpl, .{
+        raw,
+        tokens,
+        len,
+    });
+}
+
+pub export fn qd_suffix_index_extend(
+    raw: ?*QdSuffixIndex,
+    tokens: ?[*]const i32,
+    len: usize,
+) callconv(.c) c_int {
+    return Err.callStatus("qd_suffix_index_extend", mapApiErr, suffixIndexExtendImpl, .{
+        raw,
+        tokens,
+        len,
+    });
+}
+
+pub export fn qd_suffix_index_tail_agreement(raw: ?*const QdSuffixIndex) callconv(.c) u32 {
+    return Err.callOrDefault(u32, "qd_suffix_index_tail_agreement", 0, suffixIndexTailAgreementImpl, .{raw});
+}
+
+pub export fn qd_suffix_index_copy_ahead_tree(
+    raw: ?*QdSuffixIndex,
+    anchor_token: i32,
+    max_draft: u32,
+    min_suffix: u32,
+    out_tree: ?*QdTree,
+    out_suffix: ?*u32,
+) callconv(.c) c_int {
+    return Err.callStatus("qd_suffix_index_copy_ahead_tree", mapApiErr, suffixIndexCopyAheadTreeImpl, .{
+        raw,
+        anchor_token,
+        max_draft,
+        min_suffix,
+        out_tree,
+        out_suffix,
+    });
+}
+
+// ── RoundSession Exports (`qd_round_session_*`) ──────────────────────────────
+
+pub export fn qd_round_session_create(
+    cfg_opt: ?*const QdRoundSessionConfig,
+    fixed_ladder: ?[*:0]const u8,
+    prompt_tokens: ?[*]const i32,
+    prompt_tokens_len: usize,
+    eos_tokens: ?[*]const i32,
+    eos_len: usize,
+) callconv(.c) ?*QdRoundSession {
+    return Err.callPtr(*QdRoundSession, "qd_round_session_create", roundSessionCreateImpl, .{
+        cfg_opt,
+        fixed_ladder,
+        prompt_tokens,
+        prompt_tokens_len,
+        eos_tokens,
+        eos_len,
+    });
+}
+
+pub export fn qd_round_session_destroy(raw: ?*QdRoundSession) callconv(.c) void {
+    Err.callValue(void, roundSessionDestroyImpl, .{raw});
+}
+
+pub export fn qd_round_session_is_active(raw: ?*const QdRoundSession) callconv(.c) bool {
+    return Err.callOrDefault(bool, "qd_round_session_is_active", false, roundSessionIsActiveImpl, .{raw});
+}
+
+pub export fn qd_round_session_stays_plain(raw: ?*const QdRoundSession) callconv(.c) bool {
+    return Err.callOrDefault(bool, "qd_round_session_stays_plain", true, roundSessionStaysPlainImpl, .{raw});
+}
+
+pub export fn qd_round_session_round_budget(raw: ?*const QdRoundSession) callconv(.c) u32 {
+    return Err.callOrDefault(u32, "qd_round_session_round_budget", 0, roundSessionRoundBudgetImpl, .{raw});
+}
+
+pub export fn qd_round_session_plan_round(
+    raw: ?*QdRoundSession,
+    out_plan: ?*QdRoundPlan,
+    out_copy_tree: ?*QdTree,
+) callconv(.c) c_int {
+    return Err.callStatus("qd_round_session_plan_round", mapApiErr, roundSessionPlanRoundImpl, .{
+        raw,
+        out_plan,
+        out_copy_tree,
+    });
+}
+
+pub export fn qd_round_session_commit_plain(
+    raw: ?*QdRoundSession,
+    next_token: i32,
+    eos_tokens: ?[*]const i32,
+    eos_len: usize,
+    out_commit: ?*QdSinkCommitPlan,
+) callconv(.c) c_int {
+    return Err.callStatus("qd_round_session_commit_plain", mapApiErr, roundSessionCommitPlainImpl, .{
+        raw,
+        next_token,
+        eos_tokens,
+        eos_len,
+        out_commit,
+    });
+}
+
+pub export fn qd_round_session_commit_verify(
+    raw: ?*QdRoundSession,
+    plan: ?*const QdRoundPlan,
+    verify_res: ?*const QdVerifyResult,
+    verified_drafts: u32,
+    eos_tokens: ?[*]const i32,
+    eos_len: usize,
+    out_commit: ?*QdSinkCommitPlan,
+) callconv(.c) c_int {
+    return Err.callStatus("qd_round_session_commit_verify", mapApiErr, roundSessionCommitVerifyImpl, .{
+        raw,
+        plan,
+        verify_res,
+        verified_drafts,
+        eos_tokens,
+        eos_len,
+        out_commit,
     });
 }
