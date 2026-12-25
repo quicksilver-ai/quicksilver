@@ -10,62 +10,9 @@
 // (gfx1151, gfx1201 Wave32/Wave64, gfx942 Wave64) via `qs_kernel.h` with zero backend-specific
 // namespaces, zero atomics, zero external libcalls, and zero unused Metal attributes.
 #include "qs_kernel.h"
+#include "qs_rdna_decode_ops_abi.h"
 
-// ---------------------------------------------------------------------------
-// ABI Parameter Structs (mirrored by `packages/groups/fusion/src/rdna_decode_ops_ref.zig`)
-// ---------------------------------------------------------------------------
-
-struct QsGdnNormGateQ8Params {
-    qs_u32 B;
-    qs_u32 v_heads;
-    qs_u32 out_row_stride_elems;
-    qs_u32 out_offset_elems;
-    qs_u32 z_row_stride_elems;
-    qs_u32 out_q8_row_stride_bytes;
-    float eps;
-    qs_u32 _pad;
-};
-QS_STATIC_ASSERT(sizeof(QsGdnNormGateQ8Params) == 32, "QsGdnNormGateQ8Params size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnNormGateQ8Params, B) == 0, "QsGdnNormGateQ8Params.B offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnNormGateQ8Params, v_heads) == 4, "QsGdnNormGateQ8Params.v_heads offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnNormGateQ8Params, out_row_stride_elems) == 8, "QsGdnNormGateQ8Params.out_row_stride_elems offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnNormGateQ8Params, out_offset_elems) == 12, "QsGdnNormGateQ8Params.out_offset_elems offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnNormGateQ8Params, z_row_stride_elems) == 16, "QsGdnNormGateQ8Params.z_row_stride_elems offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnNormGateQ8Params, out_q8_row_stride_bytes) == 20, "QsGdnNormGateQ8Params.out_q8_row_stride_bytes offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnNormGateQ8Params, eps) == 24, "QsGdnNormGateQ8Params.eps offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnNormGateQ8Params, _pad) == 28, "QsGdnNormGateQ8Params._pad offset");
-
-struct QsPleConvAddParams {
-    qs_u32 B;
-    qs_u32 channels;
-    qs_u32 write_checkpoints;
-    qs_u32 _pad;
-};
-QS_STATIC_ASSERT(sizeof(QsPleConvAddParams) == 16, "QsPleConvAddParams size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPleConvAddParams, B) == 0, "QsPleConvAddParams.B offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPleConvAddParams, channels) == 4, "QsPleConvAddParams.channels offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPleConvAddParams, write_checkpoints) == 8, "QsPleConvAddParams.write_checkpoints offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsPleConvAddParams, _pad) == 12, "QsPleConvAddParams._pad offset");
-
-struct QsHcCombNormQ8Params {
-    qs_u32 B;
-    qs_u32 dim;
-    qs_u32 inject_stride_elems;
-    qs_u32 shexp_gate_stride_elems;
-    qs_u32 has_shexp;
-    float eps;
-    qs_u32 _pad0;
-    qs_u32 _pad1;
-};
-QS_STATIC_ASSERT(sizeof(QsHcCombNormQ8Params) == 32, "QsHcCombNormQ8Params size mismatch");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHcCombNormQ8Params, B) == 0, "QsHcCombNormQ8Params.B offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHcCombNormQ8Params, dim) == 4, "QsHcCombNormQ8Params.dim offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHcCombNormQ8Params, inject_stride_elems) == 8, "QsHcCombNormQ8Params.inject_stride_elems offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHcCombNormQ8Params, shexp_gate_stride_elems) == 12, "QsHcCombNormQ8Params.shexp_gate_stride_elems offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHcCombNormQ8Params, has_shexp) == 16, "QsHcCombNormQ8Params.has_shexp offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHcCombNormQ8Params, eps) == 20, "QsHcCombNormQ8Params.eps offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHcCombNormQ8Params, _pad0) == 24, "QsHcCombNormQ8Params._pad0 offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsHcCombNormQ8Params, _pad1) == 28, "QsHcCombNormQ8Params._pad1 offset");
+// ABI Parameter Structs are generated from `packages/groups/fusion/qs_rdna_decode_ops_abi.zig` (`qs_rdna_decode_ops_abi.h`).
 
 // Uses single-owner freestanding `qs_sigmoid_freestanding_f32` and `qs_silu_freestanding_f32`
 // from `packages/groups/common/include/qs_kernel.h`.
