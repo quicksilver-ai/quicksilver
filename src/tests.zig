@@ -13769,17 +13769,50 @@ test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX d
         try std.testing.expectEqual(sr.MlxQmmChoice{ .qmv_wide = .{ .vecs_per_tg = 6 } }, sr.chooseQmm(c_mma));
         try std.testing.expectEqualStrings("affine_qmv_wide_bfloat16_t_gs_64_b_4_hgs_0_nv_6_kl_8_batch_0", sr.routeQmm(c_mma).stock.kernel_name.slice());
 
-        // Opt-in MLX_ENABLE_INT8_QMM: Layer 1 chooses qmm_int_nax, Layer 2 declines (not instantiated).
+        // Opt-in MLX_ENABLE_INT8_QMM (#1501): off by default (BF16 NAX); when enabled on NAX
+        // for bf16, bits in {4, 6, 8}, group_size >= 64, maps to stock affine_qmm_t_int_nax[_splitk].
         var c_int8 = base;
-        c_int8.m = 128;
+        c_int8.m = 256;
         c_int8.n = 2048;
-        c_int8.k = 2048;
+        c_int8.k = 1024;
+        c_int8.gpu_cores = 80;
+        try std.testing.expect(sr.chooseQmm(c_int8) != .qmm_int_nax);
         c_int8.enable_int8_qmm = true;
-        const ch_int = sr.chooseQmm(c_int8);
-        try std.testing.expect(ch_int == .qmm_int_nax);
-        const r_int = sr.mapQmmChoice(c_int8, ch_int);
-        try std.testing.expect(r_int == .unavailable);
-        try std.testing.expect(std.mem.indexOf(u8, r_int.unavailable.unavailableMessage(), "qmm_int_nax") != null);
+        const ch_int_sk = sr.chooseQmm(c_int8);
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_int_nax = .{ .split_k = 2 } }, ch_int_sk);
+        const p_int_sk = sr.mapQmmChoice(c_int8, ch_int_sk).stock;
+        try std.testing.expect(p_int_sk.is_int_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_quantized_nax, p_int_sk.unit);
+        try std.testing.expectEqualStrings("affine_quantize_rows_bfloat16_t_gs_64_b_4", p_int_sk.quantizeRowsKernelName().slice());
+        try std.testing.expectEqualStrings("affine_qmm_t_int_nax_splitk_bfloat16_t_gs_64_b_4", p_int_sk.kernel_name.slice());
+
+        c_int8.k = 256;
+        const ch_int_1 = sr.chooseQmm(c_int8);
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_int_nax = .{ .split_k = 1 } }, ch_int_1);
+        const p_int_1 = sr.mapQmmChoice(c_int8, ch_int_1).stock;
+        try std.testing.expectEqualStrings("affine_qmm_t_int_nax_bfloat16_t_gs_64_b_4", p_int_1.kernel_name.slice());
+
+        // Stock v0.33.0 supports bits in {4, 6, 8} and group_size >= 64 (64, 128); declines bits=2 or gs=32.
+        for ([_]u32{ 64, 128 }) |gs| for ([_]u32{ 4, 6, 8 }) |bits| {
+            var c_ok = c_int8;
+            c_ok.group_size = gs;
+            c_ok.bits = bits;
+            c_ok.k = 512;
+            const r_ok = sr.routeQmm(c_ok);
+            try std.testing.expect(r_ok == .stock and r_ok.stock.is_int_nax);
+        };
+        var c_no_gs = c_int8;
+        c_no_gs.group_size = 32;
+        try std.testing.expect(sr.chooseQmm(c_no_gs) != .qmm_int_nax);
+        var c_no_bits = c_int8;
+        c_no_bits.bits = 2;
+        try std.testing.expect(sr.chooseQmm(c_no_bits) != .qmm_int_nax);
+        // k_align = max(64, group_size): gs=128 with K=640 (640 % 256 != 0) keeps split_k=1.
+        var c_g128 = c_int8;
+        c_g128.group_size = 128;
+        c_g128.bits = 6;
+        c_g128.k = 640;
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_int_nax = .{ .split_k = 1 } }, sr.chooseQmm(c_g128));
 
         // All group sizes (32, 64, 128), bit widths (2, 3, 4, 5, 6, 8), and non-transposed
         // routes now map to .stock for bf16 (symmetric with f16 and f32).
@@ -17840,20 +17873,24 @@ test "mlx_compat: #1369 single-owner MLX_ENABLE_TF32 and MLX_DISABLE_COMPILE fol
     const m = qs.mlx;
     defer {
         m.setEnableTf32Override(null);
+        m.setEnableInt8QmmOverride(null);
         m.setCompileEnabledOverride(null);
         qs.config.resetForTest();
     }
 
-    // Default qsenv: TF32 enabled, compile enabled.
+    // Default qsenv: TF32 enabled, INT8 QMM disabled, compile enabled.
     try qs.config.setForTest(qs.EnvConfig{});
     m.setEnableTf32Override(null);
+    m.setEnableInt8QmmOverride(null);
     m.setCompileEnabledOverride(null);
     try std.testing.expectEqual(true, try m.effectiveEnableTf32());
+    try std.testing.expectEqual(false, try m.effectiveEnableInt8Qmm());
     try std.testing.expectEqual(true, try m.effectiveCompileEnabled());
 
-    // qsenv MLX_ENABLE_TF32=0 and MLX_DISABLE_COMPILE=1 take effect through the single owner.
-    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.mlx_enable_tf32, false).withOverride(.mlx_disable_compile, true));
+    // qsenv MLX_ENABLE_TF32=0, MLX_ENABLE_INT8_QMM=1, and MLX_DISABLE_COMPILE=1 take effect through the single owner.
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.mlx_enable_tf32, false).withOverride(.mlx_enable_int8_qmm, true).withOverride(.mlx_disable_compile, true));
     try std.testing.expectEqual(false, try m.effectiveEnableTf32());
+    try std.testing.expectEqual(true, try m.effectiveEnableInt8Qmm());
     try std.testing.expectEqual(false, try m.effectiveCompileEnabled());
 
     // Runtime overrides take precedence over env and null restores env.
@@ -17861,6 +17898,11 @@ test "mlx_compat: #1369 single-owner MLX_ENABLE_TF32 and MLX_DISABLE_COMPILE fol
     try std.testing.expectEqual(true, try m.effectiveEnableTf32());
     m.setEnableTf32Override(null);
     try std.testing.expectEqual(false, try m.effectiveEnableTf32());
+
+    m.setEnableInt8QmmOverride(false);
+    try std.testing.expectEqual(false, try m.effectiveEnableInt8Qmm());
+    m.setEnableInt8QmmOverride(null);
+    try std.testing.expectEqual(true, try m.effectiveEnableInt8Qmm());
 
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_enable_compile());
     try std.testing.expectEqual(true, try m.effectiveCompileEnabled());

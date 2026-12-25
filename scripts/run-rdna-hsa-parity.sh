@@ -487,10 +487,34 @@ build_batch_hsacos() {
     SAMP_TOPK_WRONG_SHA="$(file_sha256 "${target_dir}/samp_topk_wrong.hsaco")"
 
     # 2. Compile qs_fmt_quant_q8_1_f32 (real + 1-line planted wrong copy that zeroes block sum hdr[1]).
+    # Read single-owner precise flags from `packages/groups/common/math-mode-args.tsv` (#520 MM-3).
+    local mm_tsv="${ROOT_DIR}/packages/groups/common/math-mode-args.tsv"
+    if [ ! -f "$mm_tsv" ]; then
+        echo "[run-rdna-hsa-parity] ERROR: missing single-owner math-mode args file: ${mm_tsv}" >&2
+        exit 1
+    fi
+    local mm_raw="" mm_t mm_m mm_flags
+    while IFS=$'\t' read -r mm_t mm_m mm_flags; do
+        case "$mm_t" in
+            ""|\#*) continue ;;
+        esac
+        if [ "$mm_t" = "zig_nvptx" ] && [ "$mm_m" = "precise" ]; then
+            mm_raw="$mm_flags"
+            break
+        fi
+    done < "$mm_tsv"
+    if [ -z "$mm_raw" ]; then
+        echo "[run-rdna-hsa-parity] ERROR: missing zig_nvptx/precise entry in ${mm_tsv}" >&2
+        exit 1
+    fi
+    local -a precise_mm_flags=()
+    # shellcheck disable=SC2206
+    precise_mm_flags=($mm_raw)
+
     "$CLANG_CXX" -x hip --offload-arch="$CHIP" -mcode-object-version=6 \
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
         -cuid=0000000000000000 \
-        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -std=c++14 -O2 "${precise_mm_flags[@]}" \
         -I"$INC_DIR" "$Q8_SRC" -o "${target_dir}/q8.hsaco"
 
     Q8_WRONG_SRC="${target_dir}/qs_formats_quant_wrong.qk.hpp"
@@ -502,7 +526,7 @@ build_batch_hsacos() {
     "$CLANG_CXX" -x hip --offload-arch="$CHIP" -mcode-object-version=6 \
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
         -cuid=0000000000000000 \
-        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -std=c++14 -O2 "${precise_mm_flags[@]}" \
         -I"$INC_DIR" "$Q8_WRONG_SRC" -o "${target_dir}/q8_wrong.hsaco"
     Q8_WRONG_SHA="$(file_sha256 "${target_dir}/q8_wrong.hsaco")"
 
