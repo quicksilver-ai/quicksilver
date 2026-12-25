@@ -362,3 +362,6 @@ f64.bucket_b.fast_norms.transposed	mlx_transpose+mlx_fast_rms_norm+mlx_fast_laye
 f64.bucket_b.fast_rope.large_theta_8lane	mlx_fast_rope+mlx_fast_rope_dynamic+mlx_vector_array_new_data+mlx_stack_axis+mlx_vector_array_free	f64_bucket_b_1295	34	float64	8	-
 f64.bucket_b.block_masked_mm.f64_mask	mlx_astype+mlx_block_masked_mm	f64_bucket_b_1295	35	float64	8	-
 f64.bucket_b.dynamic_and_segmented.neg_idx	mlx_arange+mlx_slice_dynamic+mlx_slice_update_dynamic+mlx_slice+mlx_segmented_mm+mlx_flatten+mlx_vector_array_new_data+mlx_concatenate_axis+mlx_vector_array_free	f64_bucket_b_1295	36	float64	8	-
+f64.bucket_b.slice_update.gpu_whole_same	mlx_slice_update	f64_bucket_b_1295	37	float64	8	-
+f64.bucket_b.slice_update.gpu_whole_f32	mlx_set_error_handler+mlx_slice_update	f64_bucket_b_1295	38	float64	8	-
+f64.bucket_b.slice_update.gpu_whole_bcast	mlx_set_error_handler+mlx_slice_update	f64_bucket_b_1295	39	float64	8	-

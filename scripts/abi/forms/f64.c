@@ -601,7 +601,7 @@ static void f_f64_gpu_refusals(const row *r) {
     refused[209]=check_f64_gpu_refused(mlx_put_along_axis(&out,a,idx2,a,0,s));
     refused[210]=check_f64_gpu_refused(mlx_masked_scatter(&out,a,m2,ms_src,s));
     refused[211]=check_f64_gpu_refused(mlx_slice_dynamic(&out,a,st1,(int[]){0},1,(int[]){2,4},2,s));
-    refused[212]=check_f64_gpu_refused(mlx_slice_update(&out,a,a,(int[]){0,0},2,(int[]){3,4},2,(int[]){1,1},2,s));
+    refused[212]=check_f64_gpu_refused(mlx_slice_update(&out,a,upd24,(int[]){0,0},2,(int[]){2,4},2,(int[]){1,1},2,s));
     refused[213]=check_f64_gpu_refused(mlx_slice_update_dynamic(&out,a,upd24,st1,(int[]){0},1,s));
     refused[214]=check_f64_gpu_refused(mlx_slice_update_add(&out,a,a,(int[]){0,0},2,(int[]){3,4},2,(int[]){1,1},2,s));
     refused[215]=check_f64_gpu_refused(mlx_slice_update_max(&out,a,a,(int[]){0,0},2,(int[]){3,4},2,(int[]){1,1},2,s));
@@ -1831,7 +1831,7 @@ static void f_f64_probe_1263(const row *r) {
     }
 }
 
-// FORM: f64_bucket_b_1295 seeds=0 rank=1..1 param=0..36
+// FORM: f64_bucket_b_1295 seeds=0 rank=1..1 param=0..39
 static void f_f64_bucket_b_1295(const row *r) {
     note_input(r,MLX_FLOAT64);
     mlx_array no_arr=mlx_array_new();
@@ -2209,6 +2209,40 @@ static void f_f64_bucket_b_1295(const row *r) {
             mlx_vector_array_free(v);
             release(smm_f); release(smm); release(segs); release(bm); release(am);
             release(sud_sub); release(sud); release(sd); release(upd); release(neg1); release(arr);
+            break;
+        }
+        case 37: {
+            // Whole-array same-dtype same-shape slice_update returns upd directly (no SliceUpdate primitive -> succeeds on GPU).
+            mlx_array a=make_f64((int[]){3,4},2,11,false);
+            mlx_array u=make_f64((int[]){3,4},2,17,false);
+            RUN(mlx_slice_update(&y,a,u,(int[]){0,0},2,(int[]){3,4},2,(int[]){1,1},2,s));
+            release(u); release(a);
+            break;
+        }
+        case 38: {
+            // Whole-array slice_update with f32 update refuses on GPU (astype float32 -> float64 on GPU).
+            mlx_array a=make_f64((int[]){3,4},2,11,false);
+            mlx_array u32=make(MLX_FLOAT32,(int[]){3,4},2,17);
+            mlx_array out=mlx_array_new();
+            g_f64_gpu_msg_hit=0;
+            mlx_set_error_handler(count_f64_gpu_error,NULL,NULL);
+            int32_t ref=check_f64_gpu_refused(mlx_slice_update(&out,a,u32,(int[]){0,0},2,(int[]){3,4},2,(int[]){1,1},2,s));
+            mlx_set_error_handler(report_error,NULL,NULL);
+            emit_ints(r->id,&ref,1);
+            release(out); release(u32); release(a);
+            break;
+        }
+        case 39: {
+            // Whole-array slice_update with broadcast update refuses on GPU (broadcast_to float64 on GPU).
+            mlx_array a=make_f64((int[]){3,4},2,11,false);
+            mlx_array row14=make_f64((int[]){1,4},2,17,false);
+            mlx_array out=mlx_array_new();
+            g_f64_gpu_msg_hit=0;
+            mlx_set_error_handler(count_f64_gpu_error,NULL,NULL);
+            int32_t ref=check_f64_gpu_refused(mlx_slice_update(&out,a,row14,(int[]){0,0},2,(int[]){3,4},2,(int[]){1,1},2,s));
+            mlx_set_error_handler(report_error,NULL,NULL);
+            emit_ints(r->id,&ref,1);
+            release(out); release(row14); release(a);
             break;
         }
     }
