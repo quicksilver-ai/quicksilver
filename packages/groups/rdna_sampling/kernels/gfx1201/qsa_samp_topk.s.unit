@@ -1,2 +1,2 @@
-backends = hip
+backends = rdna4_hsa
 modes = precise

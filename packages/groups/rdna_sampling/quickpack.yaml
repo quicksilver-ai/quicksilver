@@ -5,10 +5,11 @@ package:
   kind: kernel
   license: Apache-2.0
   language: zig
-  description: "Native AMD RDNA assembly sampling kernels (gfx1151); endpoints: [hip] is a package-matching label for quickdevice's current gfx1151 mapping, not a runtime choice (#310)"
+  description: "Native AMD RDNA assembly sampling kernels (gfx1151, gfx1201); endpoints: [hip, rdna4] are package-matching labels for quickdevice's current mappings, not a runtime choice (#310)"
 
 endpoints:
   - hip
+  - rdna4
 
 scripts:
   test: zig build quickgroup-rdna-sampling-test
