@@ -1,0 +1,886 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portable C++14 `quickgroup-fusion` Qwen4 RDNA Form A auxiliary kernels (#207):
+// Closes every non-WMMA row/elementwise/prep op required for the complete end-to-end
+// Qwen4 125B-A6B + QSA + DFlash-2 forward pass on AMD RDNA (gfx1151, gfx1201) and Metal/CUDA:
+//   1. `qs_fusion_init_hc_f32`         : broadcast emb[B, H] -> res_hc[B, 4, H]
+//   2. `qs_fusion_hc_norm_q8_f32`      : grouped RMSNorm[B, 4, H] -> f32 + optional Q8_1
+//   3. `qs_fusion_hc_pre_mix_q8_f32`   : 0.25 * sum_{c=0..3} xn[c] * sigmoid(gate[c]) -> f32 + Q8_1
+//   4. `qs_fusion_scale_silu_q8_f32`   : silu(0.25 * x) -> Q8_1 (HC bottleneck)
+//   5. `qs_fusion_conv4_silu_f32`      : GDN causal depthwise conv1d (k=4, hist=3) + SiLU + B=1..8 ckpts
+//   6. `qs_fusion_ple_gate_f32`        : PLE Layer-1 signed-sqrt-sigmoid gate
+//   7. `qs_fusion_qsa_qk_rope_f32`     : Q/gate split + QK RMSNorm (D=256) + partial NeoX RoPE (64) + KV append
+//   8. `qs_fusion_qsa_iprep_f32`       : QSA indexer Q/K RMSNorm (D=128) + partial RoPE (64)
+//   9. `qs_fusion_qsa_pool_f16`        : QSA indexer 4-key mean pool -> f16 bits
+//  10. `qs_fusion_moe_router_f32`      : softmax[256] + deterministic top-8 + weight renorm
+//  11. `qs_fusion_swiglu_q8_f32`       : silu(gate) * up -> f32 or Q8_1
+//  12. `qs_fusion_rowdot_f32`          : row dot product [B, K] . w[K] -> out[B] (shared expert gate)
+//  13. `qs_fusion_gemv_bf16_f32`       : batched BF16 [M, K] x F32 [B, K] GEMV (B=1..8, single weight read)
+//  14. `qs_fusion_rmsnorm_q8_f32`      : RMSNorm[B, H] -> f32 + optional Q8_1 (final norm & DFlash-2)
+//  15. `qs_fusion_df_qk_norm_rope_f32` : DFlash-2 QK RMSNorm (D=128) + full NeoX RoPE (half=64) + 2048-ring inject
+//
+// Zero backend-specific namespaces, zero external libcalls (`-nogpulib -nogpuinc`), zero spills.
+#include "qs_kernel.h"
+#include "qs_rdna_qwen4_aux_abi.h"
+
+// ABI Parameter Structs are generated from `packages/groups/fusion/qs_rdna_qwen4_aux_abi.zig` (`qs_rdna_qwen4_aux_abi.h`).
+
+// ---------------------------------------------------------------------------
+// Freestanding IEEE-754 Math Helpers (zero external libcalls, 0-ULP portable)
+// ---------------------------------------------------------------------------
+
+// Uses single-owner freestanding `qs_exp_freestanding_f32`, `qs_sigmoid_freestanding_f32`,
+// `qs_silu_freestanding_f32`, and `qs_swiglu_freestanding_f32` from `qs_kernel.h`.
+
+QS_FUNC QS_FORCEINLINE float qs_aux_log_f32(float x) {
+    if (qs_isnan_f32(x) || x < 0.0f) return qs_bits_to_f32(0x7FC00000u);
+    if (x == 0.0f) return qs_bits_to_f32(0xFF800000u);
+    qs_u32 bits = qs_f32_to_bits(x);
+    int e = (int)((bits >> 23u) & 0xFFu) - 127;
+    if (e == -127) {
+        x *= 8388608.0f;
+        bits = qs_f32_to_bits(x);
+        e = (int)((bits >> 23u) & 0xFFu) - 127 - 23;
+    }
+    float m = qs_bits_to_f32((bits & 0x007FFFFFu) | 0x3F800000u);
+    if (m >= 1.4142135623730951f) {
+        m *= 0.5f;
+        e += 1;
+    }
+    const float t = (m - 1.0f) / (m + 1.0f);
+    const float t2 = t * t;
+    float p = 0.0909090909f;      // 1/11
+    p = p * t2 + 0.1111111111f;   // 1/9
+    p = p * t2 + 0.1428571429f;   // 1/7
+    p = p * t2 + 0.2f;            // 1/5
+    p = p * t2 + 0.3333333333f;   // 1/3
+    p = p * t2 + 1.0f;
+    const float ln_m = 2.0f * t * p;
+    const float ln2_hi = 0.693145751953125f;
+    const float ln2_lo = 1.428606765330187045e-6f;
+    return (float)e * ln2_hi + ((float)e * ln2_lo + ln_m);
+}
+
+struct QsAuxSinCos {
+    float s;
+    float c;
+};
+
+QS_FUNC QS_FORCEINLINE QsAuxSinCos qs_aux_sincos_f32(float x) {
+    const float inv_pio2 = 0.6366197723675814f;
+    const float kf = qs_rint_rne(x * inv_pio2);
+    const int q = (int)kf;
+    const float p1 = 1.5707962512969971f;
+    const float p2 = 7.5497894158615964e-8f;
+    const float p3 = 5.3903025299577648e-15f;
+    const float r = ((x - kf * p1) - kf * p2) - kf * p3;
+    const float r2 = r * r;
+
+    float sp = 2.75573192e-6f;
+    sp = sp * r2 - 1.98412698e-4f;
+    sp = sp * r2 + 8.33333333e-3f;
+    sp = sp * r2 - 1.66666667e-1f;
+    const float s = r + r * r2 * sp;
+
+    float cp = 2.48015873e-5f;
+    cp = cp * r2 - 1.38888889e-3f;
+    cp = cp * r2 + 4.16666667e-2f;
+    cp = cp * r2 - 0.5f;
+    const float c = 1.0f + r2 * cp;
+
+    QsAuxSinCos res;
+    const qs_u32 quad = (qs_u32)q & 3u;
+    if (quad == 0u) {
+        res.s = s;
+        res.c = c;
+    } else if (quad == 1u) {
+        res.s = c;
+        res.c = -s;
+    } else if (quad == 2u) {
+        res.s = -s;
+        res.c = -c;
+    } else {
+        res.s = -c;
+        res.c = s;
+    }
+    return res;
+}
+
+
+QS_FUNC QS_FORCEINLINE qs_u16 qs_aux_f32_to_f16_bits(float v) {
+    const qs_u32 x = qs_f32_to_bits(v);
+    const qs_u32 sign = (x >> 16u) & 0x8000u;
+    const qs_u32 mag = x & 0x7FFFFFFFu;
+    if (mag >= 0x7F800000u) {
+        return (qs_u16)(sign | 0x7C00u | ((mag > 0x7F800000u) ? 0x0200u : 0u));
+    }
+    if (mag > 0x477FEFFFu) {
+        return (qs_u16)(sign | 0x7C00u);
+    }
+    if (mag < 0x38800000u) {
+        if (mag < 0x33000000u) return (qs_u16)sign;
+        const qs_u32 exp = (mag >> 23u);
+        const qs_u32 mant = (mag & 0x007FFFFFu) | 0x00800000u;
+        const qs_u32 shift = 113u - exp;
+        const qs_u32 round_bit = 1u << (shift + 12u);
+        const qs_u32 sticky = ((mant & ((1u << (shift + 12u)) - 1u)) != 0u) ? 1u : 0u;
+        const qs_u32 q = mant >> (shift + 13u);
+        const qs_u32 inc = ((mant & round_bit) != 0u && (sticky != 0u || (q & 1u) != 0u)) ? 1u : 0u;
+        return (qs_u16)(sign | (q + inc));
+    }
+    const qs_u32 bias = mag - 0x38000000u;
+    const qs_u32 lsb = (bias >> 13u) & 1u;
+    const qs_u32 rounded = bias + 0x00000FFFu + lsb;
+    return (qs_u16)(sign | (rounded >> 13u));
+}
+
+QS_FUNC QS_FORCEINLINE void qs_aux_store_q8_1_block(
+    QS_GLOBAL_PTR(qs_u8) out_q8,
+    qs_u64 block_byte_off,
+    qs_u32 lane,
+    float val,
+    QS_SHARED_PTR(float) s_buf32,
+    bool active_write
+) {
+    const float xf = qs_q8_1_f32_sanitize_lane(val);
+    s_buf32[lane] = qs_fabs(xf);
+    QS_BARRIER_TG();
+    for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
+        if (lane < off) {
+            const float o = s_buf32[lane + off];
+            if (o > s_buf32[lane]) s_buf32[lane] = o;
+        }
+        QS_BARRIER_TG();
+    }
+    const QsQ8_1F32Scale sc = qs_q8_1_f32_compute_scale(s_buf32[0]);
+    const qs_i8 qi = qs_round_rne_clamp_i8(xf * sc.inv);
+    QS_BARRIER_TG();
+
+    s_buf32[lane] = (float)((int)qi);
+    QS_BARRIER_TG();
+    for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
+        if (lane < off) s_buf32[lane] = s_buf32[lane] + s_buf32[lane + off];
+        QS_BARRIER_TG();
+    }
+    if (active_write) {
+        if (lane == 0u) {
+            QS_GLOBAL_PTR(float) hdr = (QS_GLOBAL_PTR(float))&out_q8[block_byte_off];
+            hdr[0] = sc.d;
+            hdr[1] = qs_q8_1_f32_compute_sum(sc.d, s_buf32[0]);
+        }
+        out_q8[block_byte_off + 8u + (qs_u64)lane] = (qs_u8)qi;
+    }
+    QS_BARRIER_TG();
+}
+
+// ---------------------------------------------------------------------------
+// 1. Broadcast Embedding -> 4 HC Streams (`qs_fusion_init_hc_f32`)
+//    Grid: (ceil(B * dim / 256), 1, 1), TG: (256, 1, 1)
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_init_hc_f32(
+    QS_BUF_OUT(float, res_hc, 0),
+    QS_BUF_IN(float, emb, 1),
+    QS_PARAM(QsInitHcParams, p, 2)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 gid = QS_TG1_IDX() * 256u + QS_THREAD_IDX_FLAT();
+    const qs_u32 total = p.B * p.dim;
+    if (gid >= total || p.dim == 0u) return;
+    const qs_u32 tok = gid / p.dim;
+    const qs_u32 col = gid - tok * p.dim;
+    const float v = emb[(qs_u64)gid];
+    const qs_u64 base = (qs_u64)tok * 4u * (qs_u64)p.dim + (qs_u64)col;
+    res_hc[base + 0u * (qs_u64)p.dim] = v;
+    res_hc[base + 1u * (qs_u64)p.dim] = v;
+    res_hc[base + 2u * (qs_u64)p.dim] = v;
+    res_hc[base + 3u * (qs_u64)p.dim] = v;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Grouped HC RMSNorm + Optional Q8_1 (`qs_fusion_hc_norm_q8_f32`)
+//    Grid: (B * 4, 1, 1), TG: (256, 1, 1). Supports dim multiple of 256 (2048).
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_hc_norm_q8_f32(
+    QS_BUF_OUT(float, out_f32, 0),
+    QS_BUF_IN(float, x_in, 1),
+    QS_BUF_IN(float, w_in, 2),
+    QS_BUF_OUT(qs_u8, out_q8, 3),
+    QS_PARAM(QsHcNormQ8Params, p, 4)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_red, 256);
+
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tgid >= p.B * 4u || tid >= 256u || p.dim == 0u || (p.dim & 255u) != 0u) return;
+
+    const qs_u32 c = tgid & 3u;
+    const qs_u64 x_base = (qs_u64)tgid * (qs_u64)p.dim;
+    const qs_u64 w_base = (qs_u64)c * (qs_u64)p.dim;
+
+    float sq = 0.0f;
+    for (qs_u32 col = tid; col < p.dim; col += 256u) {
+        const float v = x_in[x_base + (qs_u64)col];
+        sq = sq + v * v;
+    }
+    s_red[tid] = sq;
+    QS_BARRIER_TG();
+    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] = s_red[tid] + s_red[tid + off];
+        QS_BARRIER_TG();
+    }
+    const float inv_rms = qs_rsqrt_precise(s_red[0] / (float)p.dim + p.eps);
+    QS_BARRIER_TG();
+
+    const qs_u32 grp = tid >> 5u;
+    const qs_u32 lane = tid & 31u;
+    const qs_u64 q8_base = (qs_u64)tgid * (qs_u64)(p.dim >> 5u) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
+
+    for (qs_u32 base_col = 0u; base_col < p.dim; base_col += 256u) {
+        const qs_u32 col = base_col + tid;
+        const float y = (x_in[x_base + (qs_u64)col] * inv_rms) * w_in[w_base + (qs_u64)col];
+        out_f32[x_base + (qs_u64)col] = y;
+        if (p.write_q8 != 0u) {
+            const qs_u64 boff = q8_base + (qs_u64)((base_col >> 5u) + grp) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
+            qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_red[grp * 32u], true);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. HC Pre-Mix + Inline Q8_1 (`qs_fusion_hc_pre_mix_q8_f32`)
+//    cur[tok, i] = 0.25 * sum_{c=0..3} xn[tok, c, i] * sigmoid(gate[tok, c, i])
+//    Grid: (B * (dim / 256), 1, 1), TG: (256, 1, 1)
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_hc_pre_mix_q8_f32(
+    QS_BUF_OUT(float, cur_out, 0),
+    QS_BUF_IN(float, xn_in, 1),
+    QS_BUF_IN(float, gate_in, 2),
+    QS_BUF_OUT(qs_u8, cur_q8, 3),
+    QS_PARAM(QsHcPreMixQ8Params, p, 4)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_qbuf, 256);
+
+    const qs_u32 wgs_per_tok = p.dim >> 8u;
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (wgs_per_tok == 0u || (p.dim & 255u) != 0u || tid >= 256u) return;
+    const qs_u32 tok = tgid / wgs_per_tok;
+    const qs_u32 wg = tgid - tok * wgs_per_tok;
+    if (tok >= p.B) return;
+
+    const qs_u32 col = wg * 256u + tid;
+    const qs_u64 sbase = (qs_u64)tok * 4u * (qs_u64)p.dim + (qs_u64)col;
+    float acc = 0.0f;
+    acc = acc + xn_in[sbase + 0u * (qs_u64)p.dim] * qs_sigmoid_freestanding_f32(gate_in[sbase + 0u * (qs_u64)p.dim]);
+    acc = acc + xn_in[sbase + 1u * (qs_u64)p.dim] * qs_sigmoid_freestanding_f32(gate_in[sbase + 1u * (qs_u64)p.dim]);
+    acc = acc + xn_in[sbase + 2u * (qs_u64)p.dim] * qs_sigmoid_freestanding_f32(gate_in[sbase + 2u * (qs_u64)p.dim]);
+    acc = acc + xn_in[sbase + 3u * (qs_u64)p.dim] * qs_sigmoid_freestanding_f32(gate_in[sbase + 3u * (qs_u64)p.dim]);
+    const float y = acc * 0.25f;
+    cur_out[(qs_u64)tok * (qs_u64)p.dim + (qs_u64)col] = y;
+
+    const qs_u32 grp = tid >> 5u;
+    const qs_u32 lane = tid & 31u;
+    const qs_u64 boff = ((qs_u64)tok * (qs_u64)(p.dim >> 5u) + (qs_u64)(wg * 8u + grp)) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
+    qs_aux_store_q8_1_block(cur_q8, boff, lane, y, &s_qbuf[grp * 32u], true);
+}
+
+// ---------------------------------------------------------------------------
+// 4. HC Bottleneck Scale(0.25) + SiLU -> Q8_1 (`qs_fusion_scale_silu_q8_f32`)
+//    Grid: (B, 1, 1), TG: (256, 1, 1). n_elems in {32, 64, ..., 256}.
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_scale_silu_q8_f32(
+    QS_BUF_OUT(qs_u8, out_q8, 0),
+    QS_BUF_IN(float, in_f32, 1),
+    QS_PARAM(QsScaleSiluQ8Params, p, 2)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_qbuf, 256);
+
+    const qs_u32 tok = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tok >= p.B || tid >= 256u || p.n_elems == 0u || (p.n_elems & 31u) != 0u || p.n_elems > 256u) return;
+
+    const bool active = (tid < p.n_elems);
+    const float y = active
+        ? qs_silu_freestanding_f32(in_f32[(qs_u64)tok * (qs_u64)p.in_stride_elems + (qs_u64)tid] * 0.25f)
+        : 0.0f;
+    const qs_u32 grp = tid >> 5u;
+    const qs_u32 lane = tid & 31u;
+    const qs_u64 boff = ((qs_u64)tok * (qs_u64)(p.n_elems >> 5u) + (qs_u64)grp) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
+    qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_qbuf[grp * 32u], active);
+}
+
+// ---------------------------------------------------------------------------
+// 5. GDN Causal Depthwise Conv1d (k=4, hist=3) + SiLU (`qs_fusion_conv4_silu_f32`)
+//    Supports B=1..512 (prefill) or B=1..8 with per-token rollback checkpoints,
+//    plus independent `in_row_stride` / `out_row_stride` (e.g. 12288 QKVZ -> 8192 QKV).
+//    Grid: (ceil(channels / 256), 1, 1), TG: (256, 1, 1)
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_conv4_silu_f32(
+    QS_BUF_OUT(float, qkv_out, 0),
+    QS_BUF_IN(float, qkv_in, 1),
+    QS_BUF_IN(float, state_in, 2),
+    QS_BUF_IN(float, w_f32, 3),
+    QS_BUF_OUT(float, state_out, 4),
+    QS_PARAM(QsConv4SiluParams, p, 5)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 ch = QS_TG1_IDX() * 256u + QS_THREAD_IDX_FLAT();
+    if (ch >= p.channels) return;
+
+    const qs_u64 C = (qs_u64)p.channels;
+    const qs_u64 in_stride = (p.in_row_stride != 0u) ? (qs_u64)p.in_row_stride : C;
+    const qs_u64 out_stride = (p.out_row_stride != 0u) ? (qs_u64)p.out_row_stride : C;
+    const float w0 = w_f32[(qs_u64)ch * 4u + 0u];
+    const float w1 = w_f32[(qs_u64)ch * 4u + 1u];
+    const float w2 = w_f32[(qs_u64)ch * 4u + 2u];
+    const float w3 = w_f32[(qs_u64)ch * 4u + 3u];
+
+    float s0 = state_in[0u * C + (qs_u64)ch];
+    float s1 = state_in[1u * C + (qs_u64)ch];
+    float s2 = state_in[2u * C + (qs_u64)ch];
+
+    for (qs_u32 t = 0u; t < p.B; ++t) {
+        const float x = qkv_in[(qs_u64)t * in_stride + (qs_u64)ch];
+        const float y = ((w0 * s0 + w1 * s1) + w2 * s2) + w3 * x;
+        qkv_out[(qs_u64)t * out_stride + (qs_u64)ch] = qs_silu_freestanding_f32(y);
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+        if (p.write_checkpoints != 0u) {
+            const qs_u64 cbase = (qs_u64)t * 3u * C + (qs_u64)ch;
+            state_out[cbase + 0u * C] = s0;
+            state_out[cbase + 1u * C] = s1;
+            state_out[cbase + 2u * C] = s2;
+        }
+    }
+    if (p.write_checkpoints == 0u) {
+        state_out[0u * C + (qs_u64)ch] = s0;
+        state_out[1u * C + (qs_u64)ch] = s1;
+        state_out[2u * C + (qs_u64)ch] = s2;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. PLE Layer-1 Signed-Sqrt-Sigmoid Gate (`qs_fusion_ple_gate_f32`)
+//    Grid: (B * 4, 1, 1), TG: (256, 1, 1). dim = 2048.
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_ple_gate_f32(
+    QS_BUF_OUT(float, gated_out, 0),
+    QS_BUF_IN(float, key_n, 1),
+    QS_BUF_IN(float, query_n, 2),
+    QS_BUF_IN(float, value_in, 3),
+    QS_PARAM(QsPleGateParams, p, 4)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_red, 256);
+
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tgid >= p.B * 4u || tid >= 256u || p.dim == 0u) return;
+
+    const qs_u32 tok = tgid >> 2u;
+    const qs_u64 s_base = (qs_u64)tgid * (qs_u64)p.dim;
+    const qs_u64 v_base = (qs_u64)tok * (qs_u64)p.dim;
+
+    float dot = 0.0f;
+    for (qs_u32 col = tid; col < p.dim; col += 256u) {
+        dot = dot + key_n[s_base + (qs_u64)col] * query_n[s_base + (qs_u64)col];
+    }
+    s_red[tid] = dot;
+    QS_BARRIER_TG();
+    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] = s_red[tid] + s_red[tid + off];
+        QS_BARRIER_TG();
+    }
+    const float s = s_red[0] * qs_rsqrt_precise((float)p.dim);
+    const float abs_s = qs_fabs(s);
+    const float clamped = (abs_s > 1e-6f) ? abs_s : 1e-6f;
+    const float mag = clamped * qs_rsqrt_precise(clamped);
+    const float signed_mag = (s > 0.0f) ? mag : ((s < 0.0f) ? -mag : 0.0f);
+    const float gate = qs_sigmoid_freestanding_f32(signed_mag);
+
+    for (qs_u32 col = tid; col < p.dim; col += 256u) {
+        gated_out[s_base + (qs_u64)col] = value_in[v_base + (qs_u64)col] * gate;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. QSA Q/Gate Split + QK RMSNorm (D=256) + Partial NeoX RoPE (64) + KV Store
+//    (`qs_fusion_qsa_qk_rope_f32`)
+//    Grid: (B * 18, 1, 1), TG: (256, 1, 1).
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_qsa_qk_rope_f32(
+    QS_BUF_OUT(float, q_out, 0),
+    QS_BUF_OUT(float, gate_out, 1),
+    QS_BUF_IN(float, q_full, 2),
+    QS_BUF_IN(float, k_in, 3),
+    QS_BUF_IN(float, v_in, 4),
+    QS_BUF_OUT(float, k_cache, 5),
+    QS_BUF_OUT(float, v_cache, 6),
+    QS_BUF_IN(float, q_norm, 7),
+    QS_BUF_IN(float, k_norm, 8),
+    QS_PARAM(QsQsaQkRopeParams, p, 9)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_red, 256);
+    QS_SHARED(float, s_normed, 256);
+
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 d = QS_THREAD_IDX_FLAT();
+    if (d >= 256u) return;
+    const qs_u32 tok = tgid / 18u;
+    const qs_u32 wg = tgid - tok * 18u;
+    if (tok >= p.B) return;
+
+    const qs_u32 pos = p.pos0 + tok;
+    float x = 0.0f;
+    float w = 0.0f;
+    if (wg < 16u) {
+        const qs_u64 qf_base = (qs_u64)tok * 8192u + (qs_u64)wg * 512u;
+        const qs_u64 q_base = (qs_u64)tok * 4096u + (qs_u64)wg * 256u;
+        x = q_full[qf_base + (qs_u64)d];
+        gate_out[q_base + (qs_u64)d] = q_full[qf_base + 256u + (qs_u64)d];
+        w = q_norm[d];
+    } else {
+        const qs_u32 kvh = wg - 16u;
+        const qs_u64 in_base = (qs_u64)tok * 512u + (qs_u64)kvh * 256u;
+        const qs_u64 c_base = ((qs_u64)pos * 2u + (qs_u64)kvh) * 256u;
+        x = k_in[in_base + (qs_u64)d];
+        v_cache[c_base + (qs_u64)d] = v_in[in_base + (qs_u64)d];
+        w = k_norm[d];
+    }
+
+    s_red[d] = x * x;
+    QS_BARRIER_TG();
+    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
+        if (d < off) s_red[d] = s_red[d] + s_red[d + off];
+        QS_BARRIER_TG();
+    }
+    const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 256.0f) + p.eps);
+    const float yn = (x * inv_rms) * w;
+    s_normed[d] = yn;
+    QS_BARRIER_TG();
+
+    float out_v = yn;
+    if (d < 64u) {
+        const qs_u32 pair = (d < 32u) ? d : (d - 32u);
+        const float freq = qs_exp_freestanding_f32(-((float)pair * (2.0f / 64.0f)) * qs_aux_log_f32(p.rope_theta));
+        const float angle = (float)pos * freq;
+        const QsAuxSinCos sc = qs_aux_sincos_f32(angle);
+        const float sv = sc.s;
+        const float cv = sc.c;
+        const float a = s_normed[pair];
+        const float b = s_normed[pair + 32u];
+        out_v = (d < 32u) ? (a * cv - b * sv) : (a * sv + b * cv);
+    }
+
+    if (wg < 16u) {
+        q_out[(qs_u64)tok * 4096u + (qs_u64)wg * 256u + (qs_u64)d] = out_v;
+    } else {
+        const qs_u32 kvh = wg - 16u;
+        k_cache[((qs_u64)pos * 2u + (qs_u64)kvh) * 256u + (qs_u64)d] = out_v;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. QSA Indexer Q/K RMSNorm (D=128) + Partial RoPE (64) (`qs_fusion_qsa_iprep_f32`)
+//    Grid: (B * 5, 1, 1), TG: (128, 1, 1)
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_qsa_iprep_f32(
+    QS_BUF_IN(float, iqk_in, 0),
+    QS_BUF_OUT(float, iq_out, 1),
+    QS_BUF_OUT(float, ik_cache, 2),
+    QS_BUF_IN(float, q_norm, 3),
+    QS_BUF_IN(float, k_norm, 4),
+    QS_PARAM(QsQsaIprepParams, p, 5)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_red, 128);
+    QS_SHARED(float, s_normed, 128);
+
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 d = QS_THREAD_IDX_FLAT();
+    if (d >= 128u) return;
+    const qs_u32 tok = tgid / 5u;
+    const qs_u32 h = tgid - tok * 5u;
+    if (tok >= p.B) return;
+
+    const qs_u32 pos = p.pos0 + tok;
+    const float x = iqk_in[((qs_u64)tok * 5u + (qs_u64)h) * 128u + (qs_u64)d];
+    const float w = (h < 4u) ? q_norm[d] : k_norm[d];
+
+    s_red[d] = x * x;
+    QS_BARRIER_TG();
+    for (qs_u32 off = 64u; off > 0u; off >>= 1u) {
+        if (d < off) s_red[d] = s_red[d] + s_red[d + off];
+        QS_BARRIER_TG();
+    }
+    const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 128.0f) + p.eps);
+    const float yn = (x * inv_rms) * w;
+    s_normed[d] = yn;
+    QS_BARRIER_TG();
+
+    float out_v = yn;
+    if (d < 64u) {
+        const qs_u32 pair = (d < 32u) ? d : (d - 32u);
+        const float freq = qs_exp_freestanding_f32(-((float)pair * (2.0f / 64.0f)) * qs_aux_log_f32(p.rope_theta));
+        const float angle = (float)pos * freq;
+        const QsAuxSinCos sc = qs_aux_sincos_f32(angle);
+        const float sv = sc.s;
+        const float cv = sc.c;
+        const float a = s_normed[pair];
+        const float b = s_normed[pair + 32u];
+        out_v = (d < 32u) ? (a * cv - b * sv) : (a * sv + b * cv);
+    }
+
+    if (h < 4u) {
+        iq_out[((qs_u64)tok * 4u + (qs_u64)h) * 128u + (qs_u64)d] = out_v;
+    } else {
+        ik_cache[(qs_u64)pos * 128u + (qs_u64)d] = out_v;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. QSA Indexer 4-Key Mean Pool -> F16 Bits (`qs_fusion_qsa_pool_f16`)
+//    Grid: (n_blocks, 1, 1), TG: (128, 1, 1)
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_qsa_pool_f16(
+    QS_BUF_OUT(qs_u16, ip_f16, 0),
+    QS_BUF_IN(float, ik_cache, 1),
+    QS_PARAM(QsQsaPoolF16Params, p, 2)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    const qs_u32 bi = QS_TG1_IDX();
+    const qs_u32 d = QS_THREAD_IDX_FLAT();
+    if (bi >= p.n_blocks || d >= 128u) return;
+    const qs_u32 blk = p.first_block + bi;
+    const qs_u64 t0 = (qs_u64)blk * 4u;
+    const float sum = (ik_cache[(t0 + 0u) * 128u + (qs_u64)d] + ik_cache[(t0 + 1u) * 128u + (qs_u64)d]) +
+                      (ik_cache[(t0 + 2u) * 128u + (qs_u64)d] + ik_cache[(t0 + 3u) * 128u + (qs_u64)d]);
+    ip_f16[(qs_u64)blk * 128u + (qs_u64)d] = qs_aux_f32_to_f16_bits(sum * 0.25f);
+}
+
+// ---------------------------------------------------------------------------
+// 10. MoE Softmax[256] + Deterministic Top-8 + Weight Renorm (`qs_fusion_moe_router_f32`)
+//     Grid: (B, 1, 1), TG: (256, 1, 1)
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_moe_router_f32(
+    QS_BUF_OUT(qs_u32, topk_ids, 0),
+    QS_BUF_OUT(float, topk_w, 1),
+    QS_BUF_IN(float, logits, 2),
+    QS_PARAM(QsMoeRouterParams, p, 3)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_prob, 256);
+    QS_SHARED(float, s_val, 256);
+    QS_SHARED(qs_u32, s_idx, 256);
+
+    const qs_u32 tok = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tok >= p.B || tid >= 256u) return;
+
+    const float v = logits[(qs_u64)tok * 256u + (qs_u64)tid];
+    s_val[tid] = v;
+    QS_BARRIER_TG();
+    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off && s_val[tid + off] > s_val[tid]) s_val[tid] = s_val[tid + off];
+        QS_BARRIER_TG();
+    }
+    const float max_v = s_val[0];
+    QS_BARRIER_TG();
+
+    const float ev = qs_exp_freestanding_f32(v - max_v);
+    s_val[tid] = ev;
+    QS_BARRIER_TG();
+    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) s_val[tid] = s_val[tid] + s_val[tid + off];
+        QS_BARRIER_TG();
+    }
+    const float inv_sum = 1.0f / s_val[0];
+    s_prob[tid] = ev * inv_sum;
+    QS_BARRIER_TG();
+
+    float w_sum = 0.0f;
+    for (qs_u32 k = 0u; k < 8u; ++k) {
+        s_val[tid] = s_prob[tid];
+        s_idx[tid] = tid;
+        QS_BARRIER_TG();
+        for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) {
+                const float ov = s_val[tid + off];
+                const qs_u32 oi = s_idx[tid + off];
+                const float cv = s_val[tid];
+                const qs_u32 ci = s_idx[tid];
+                if (ov > cv || (ov == cv && oi < ci)) {
+                    s_val[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            QS_BARRIER_TG();
+        }
+        if (tid == 0u) {
+            const qs_u32 best_i = s_idx[0];
+            const float best_v = s_val[0];
+            topk_ids[(qs_u64)tok * 8u + (qs_u64)k] = best_i;
+            topk_w[(qs_u64)tok * 8u + (qs_u64)k] = best_v;
+            w_sum = w_sum + best_v;
+            s_prob[best_i] = -1.0f;
+        }
+        QS_BARRIER_TG();
+    }
+    if (tid == 0u && w_sum > 0.0f) {
+        const float inv_w = 1.0f / w_sum;
+        for (qs_u32 k = 0u; k < 8u; ++k) {
+            topk_w[(qs_u64)tok * 8u + (qs_u64)k] = topk_w[(qs_u64)tok * 8u + (qs_u64)k] * inv_w;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. SwiGLU + Optional Inline Q8_1 (`qs_fusion_swiglu_q8_f32`)
+//     Grid: (ceil(n_elems / 256), 1, 1), TG: (256, 1, 1)
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_swiglu_q8_f32(
+    QS_BUF_OUT(float, out_f32, 0),
+    QS_BUF_IN(float, gate_in, 1),
+    QS_BUF_IN(float, up_in, 2),
+    QS_BUF_OUT(qs_u8, out_q8, 3),
+    QS_PARAM(QsSwigluQ8Params, p, 4)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_qbuf, 256);
+
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tid >= 256u) return;
+    const qs_u32 gid = QS_TG1_IDX() * 256u + tid;
+    const float y = (gid < p.n_elems)
+        ? qs_swiglu_freestanding_f32(gate_in[(qs_u64)gid], up_in[(qs_u64)gid])
+        : 0.0f;
+    if (p.write_q8 == 0u) {
+        if (gid < p.n_elems) out_f32[(qs_u64)gid] = y;
+    } else {
+        const qs_u32 grp = tid >> 5u;
+        const qs_u32 lane = tid & 31u;
+        const qs_u32 blk = QS_TG1_IDX() * 8u + grp;
+        const bool active_blk = (blk * 32u < p.n_elems);
+        qs_aux_store_q8_1_block(out_q8, (qs_u64)blk * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32, lane, y, &s_qbuf[grp * 32u], active_blk);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Row Dot Product (`qs_fusion_rowdot_f32`) — Shared Expert Gate
+//     Grid: (B, 1, 1), TG: (256, 1, 1)
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_rowdot_f32(
+    QS_BUF_OUT(float, out_scalar, 0),
+    QS_BUF_IN(float, x_in, 1),
+    QS_BUF_IN(float, w_in, 2),
+    QS_PARAM(QsRowDotParams, p, 3)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_red, 256);
+
+    const qs_u32 tok = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tok >= p.B || tid >= 256u) return;
+
+    const qs_u64 x_base = (qs_u64)tok * (qs_u64)p.K;
+    float acc = 0.0f;
+    for (qs_u32 k = tid; k < p.K; k += 256u) {
+        acc = acc + x_in[x_base + (qs_u64)k] * w_in[(qs_u64)k];
+    }
+    s_red[tid] = acc;
+    QS_BARRIER_TG();
+    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] = s_red[tid] + s_red[tid + off];
+        QS_BARRIER_TG();
+    }
+    if (tid == 0u) {
+        out_scalar[(qs_u64)tok * (qs_u64)p.out_stride_elems] = s_red[0];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Batched BF16 GEMV (`qs_fusion_gemv_bf16_f32`) — B=1..8, single weight read
+//     Grid: (M, 1, 1), TG: (32, 1, 1). Reads W_bf16[row, K] ONCE across B rows!
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_gemv_bf16_f32(
+    QS_BUF_OUT(float, y_out, 0),
+    QS_BUF_IN(qs_u16, w_bf16, 1),
+    QS_BUF_IN(float, x_in, 2),
+    QS_PARAM(QsGemvBf16Params, p, 3)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_acc, 32);
+
+    const qs_u32 row = QS_TG1_IDX();
+    const qs_u32 lane = QS_THREAD_IDX_FLAT();
+    if (row >= p.M || lane >= 32u || p.B == 0u || p.B > 8u) return;
+
+    const qs_u64 w_base = (qs_u64)row * (qs_u64)p.K;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    const qs_u64 xs = (qs_u64)p.x_stride_elems;
+
+    for (qs_u32 k = lane; k < p.K; k += 32u) {
+        const float w = qs_bits_to_f32((qs_u32)w_bf16[w_base + (qs_u64)k] << 16u);
+        a0 = a0 + w * x_in[0u * xs + (qs_u64)k];
+        if (p.B > 1u) a1 = a1 + w * x_in[1u * xs + (qs_u64)k];
+        if (p.B > 2u) a2 = a2 + w * x_in[2u * xs + (qs_u64)k];
+        if (p.B > 3u) a3 = a3 + w * x_in[3u * xs + (qs_u64)k];
+        if (p.B > 4u) a4 = a4 + w * x_in[4u * xs + (qs_u64)k];
+        if (p.B > 5u) a5 = a5 + w * x_in[5u * xs + (qs_u64)k];
+        if (p.B > 6u) a6 = a6 + w * x_in[6u * xs + (qs_u64)k];
+        if (p.B > 7u) a7 = a7 + w * x_in[7u * xs + (qs_u64)k];
+    }
+
+    const qs_u64 ys = (qs_u64)p.y_stride_elems;
+    for (qs_u32 b = 0u; b < p.B; ++b) {
+        float v = a0;
+        if (b == 1u) v = a1;
+        else if (b == 2u) v = a2;
+        else if (b == 3u) v = a3;
+        else if (b == 4u) v = a4;
+        else if (b == 5u) v = a5;
+        else if (b == 6u) v = a6;
+        else if (b == 7u) v = a7;
+        s_acc[lane] = v;
+        QS_BARRIER_TG();
+        for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
+            if (lane < off) s_acc[lane] = s_acc[lane] + s_acc[lane + off];
+            QS_BARRIER_TG();
+        }
+        if (lane == 0u) {
+            y_out[(qs_u64)b * ys + (qs_u64)row] = s_acc[0];
+        }
+        QS_BARRIER_TG();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. RMSNorm + Optional Q8_1 (`qs_fusion_rmsnorm_q8_f32`) — Final Norm & DFlash-2
+//     Grid: (B, 1, 1), TG: (256, 1, 1). dim multiple of 256.
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_rmsnorm_q8_f32(
+    QS_BUF_OUT(float, out_f32, 0),
+    QS_BUF_IN(float, x_in, 1),
+    QS_BUF_IN(float, w_in, 2),
+    QS_BUF_OUT(qs_u8, out_q8, 3),
+    QS_PARAM(QsRmsNormQ8Params, p, 4)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_red, 256);
+
+    const qs_u32 tok = QS_TG1_IDX();
+    const qs_u32 tid = QS_THREAD_IDX_FLAT();
+    if (tok >= p.B || tid >= 256u || p.dim == 0u || (p.dim & 255u) != 0u) return;
+
+    const qs_u64 x_base = (qs_u64)tok * (qs_u64)p.dim;
+    float sq = 0.0f;
+    for (qs_u32 col = tid; col < p.dim; col += 256u) {
+        const float v = x_in[x_base + (qs_u64)col];
+        sq = sq + v * v;
+    }
+    s_red[tid] = sq;
+    QS_BARRIER_TG();
+    for (qs_u32 off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] = s_red[tid] + s_red[tid + off];
+        QS_BARRIER_TG();
+    }
+    const float inv_rms = qs_rsqrt_precise(s_red[0] / (float)p.dim + p.eps);
+    QS_BARRIER_TG();
+
+    const qs_u32 grp = tid >> 5u;
+    const qs_u32 lane = tid & 31u;
+    const qs_u64 q8_base = (qs_u64)tok * (qs_u64)(p.dim >> 5u) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
+
+    for (qs_u32 base_col = 0u; base_col < p.dim; base_col += 256u) {
+        const qs_u32 col = base_col + tid;
+        const float y = (x_in[x_base + (qs_u64)col] * inv_rms) * w_in[(qs_u64)col];
+        out_f32[x_base + (qs_u64)col] = y;
+        if (p.write_q8 != 0u) {
+            const qs_u64 boff = q8_base + (qs_u64)((base_col >> 5u) + grp) * (qs_u64)QS_BLOCK_BYTES_Q8_1_F32;
+            qs_aux_store_q8_1_block(out_q8, boff, lane, y, &s_red[grp * 32u], true);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. DFlash-2 QK RMSNorm (D=128) + Full NeoX RoPE (half=64) + 2048 Ring Inject
+//     (`qs_fusion_df_qk_norm_rope_f32`)
+//     mode == 0: grid = B * 18, TG = 128 (in-place Q[B, 16, 128] & K[B, 2, 128])
+//     mode == 1: grid = B * 2,  TG = 128 (K/V -> K_ring/V_ring[(pos0 + tok) & 2047])
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_df_qk_norm_rope_f32(
+    QS_BUF_OUT(float, q_io, 0),
+    QS_BUF_OUT(float, k_io, 1),
+    QS_BUF_IN(float, v_in, 2),
+    QS_BUF_OUT(float, k_ring, 3),
+    QS_BUF_OUT(float, v_ring, 4),
+    QS_BUF_IN(float, q_norm, 5),
+    QS_BUF_IN(float, k_norm, 6),
+    QS_PARAM(QsDfQkNormRopeParams, p, 7)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_red, 128);
+    QS_SHARED(float, s_normed, 128);
+
+    const qs_u32 tgid = QS_TG1_IDX();
+    const qs_u32 d = QS_THREAD_IDX_FLAT();
+    if (d >= 128u) return;
+    const qs_u32 n_heads_per_tok = (p.mode == 0u) ? 18u : 2u;
+    const qs_u32 tok = tgid / n_heads_per_tok;
+    const qs_u32 h = tgid - tok * n_heads_per_tok;
+    if (tok >= p.B) return;
+
+    const qs_u32 pos = p.pos0 + tok;
+    const bool is_q = (p.mode == 0u && h < 16u);
+    const qs_u32 kvh = is_q ? 0u : ((p.mode == 0u) ? (h - 16u) : h);
+
+    float x = 0.0f;
+    float w = 0.0f;
+    if (is_q) {
+        x = q_io[((qs_u64)tok * 16u + (qs_u64)h) * 128u + (qs_u64)d];
+        w = q_norm[d];
+    } else {
+        x = k_io[((qs_u64)tok * 2u + (qs_u64)kvh) * 128u + (qs_u64)d];
+        w = k_norm[d];
+        if (p.mode != 0u) {
+            const qs_u32 slot = pos & 2047u;
+            v_ring[((qs_u64)slot * 2u + (qs_u64)kvh) * 128u + (qs_u64)d] =
+                v_in[((qs_u64)tok * 2u + (qs_u64)kvh) * 128u + (qs_u64)d];
+        }
+    }
+
+    s_red[d] = x * x;
+    QS_BARRIER_TG();
+    for (qs_u32 off = 64u; off > 0u; off >>= 1u) {
+        if (d < off) s_red[d] = s_red[d] + s_red[d + off];
+        QS_BARRIER_TG();
+    }
+    const float inv_rms = qs_rsqrt_precise(s_red[0] * (1.0f / 128.0f) + p.eps);
+    const float yn = (x * inv_rms) * w;
+    s_normed[d] = yn;
+    QS_BARRIER_TG();
+
+    const qs_u32 pair = (d < 64u) ? d : (d - 64u);
+    const float freq = qs_exp_freestanding_f32(-((float)pair * (2.0f / 128.0f)) * qs_aux_log_f32(p.rope_theta));
+    const float angle = (float)pos * freq;
+    const QsAuxSinCos sc = qs_aux_sincos_f32(angle);
+    const float sv = sc.s;
+    const float cv = sc.c;
+    const float a = s_normed[pair];
+    const float b = s_normed[pair + 64u];
+    const float out_v = (d < 64u) ? (a * cv - b * sv) : (a * sv + b * cv);
+
+    if (is_q) {
+        q_io[((qs_u64)tok * 16u + (qs_u64)h) * 128u + (qs_u64)d] = out_v;
+    } else if (p.mode == 0u) {
+        k_io[((qs_u64)tok * 2u + (qs_u64)kvh) * 128u + (qs_u64)d] = out_v;
+    } else {
+        const qs_u32 slot = pos & 2047u;
+        k_ring[((qs_u64)slot * 2u + (qs_u64)kvh) * 128u + (qs_u64)d] = out_v;
+    }
+}
