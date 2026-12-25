@@ -1138,6 +1138,10 @@ pub const InstallOptions = struct {
     global_store: ?*const global_store.GlobalStore = null,
     /// Internal: staging receipt accumulator written to `stage/.qpk-receipt`.
     stage_receipt: ?*receipt_mod.Receipt = null,
+    /// When set (user-global `qpk install` / `qpk update`), pre-validates staged package
+    /// `bin:` targets and command-name ownership against `QPK_INSTALL_DIR` / `~/.local/bin`
+    /// BEFORE `gen.publishWithHooks` publishes `.quickpack/` and `quickpack.lock`.
+    pre_publish_bin_global_dir: ?[]const u8 = null,
     /// Internal: first clone mode observed during this install (reported once).
     clone_mode_reported: ?*?fsopen.CloneMode = null,
     /// Internal: built entries to refresh in `store/built/` after releasing `LOCK_SH` (`--rebuild`).
@@ -8472,6 +8476,19 @@ pub fn installTransactional(
         }
     } else {
         try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-previous"), std.fs.path.basename(slot));
+    }
+    if (options.pre_publish_bin_global_dir) |gdir| {
+        const bin_links = @import("bin_links.zig");
+        try bin_links.validateStagedGlobalDepBins(
+            allocator,
+            io,
+            options.home_env,
+            gdir,
+            stage,
+            m,
+            filter,
+            endpoint,
+        );
     }
     try checkpoint("crash:staged");
     const lock_change: activation.Generation.LockChange = if (options.expected_fingerprint != null) blk: {

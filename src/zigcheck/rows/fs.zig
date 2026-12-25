@@ -1105,6 +1105,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed bin anchor",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "ensureLineInRcFileImpl" },
+                .name = "typed",
+                .count = 1,
+                .reason = "single-owner shell profile parent directory anchor (HOME, ZDOTDIR, XDG_CONFIG_HOME/fish/conf.d) matching install-qpk.sh (#1550)",
+                .remover = "none: audited typed shell profile anchor",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "writeFileDurable" },
                 .name = "typed",
                 .count = 1,
