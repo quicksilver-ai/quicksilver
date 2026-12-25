@@ -224,7 +224,7 @@ Serving recipes live under `recipes/<backend>/*.yaml`. The [Quickdevice README](
 <details>
 <summary>Package tags, publishing and the qsrv lock check</summary>
 
-A package in a repository subdirectory resolves by its path and a SemVer Git tag. `qpk publish --check` validates each publishable package at `HEAD`. `qpk publish --apply` publishes each one as a GitHub release with a signed tag: `<tag_prefix>-vX.Y.Z` when the package sets `tag_prefix`, `<pkg>-vX.Y.Z` for a package in a subdirectory, and `vX.Y.Z` at the repository root. With `--tag-only`, it only makes the local tags. `scripts/tag-qpk-packages.sh --check` runs `qpk publish --check`, and `--apply` runs `qpk publish --apply --tag-only`. The tag parser accepts `<pkg>@`, `<pkg>-` or `<pkg>/`, followed by `X.Y.Z` or `vX.Y.Z` (`packages/quickpack/src/semver.zig`).
+A package in a repository subdirectory resolves by its path and a SemVer Git tag. `qpk publish --check` validates each publishable package at `HEAD`. `qpk publish --apply` publishes each one as a GitHub release with a signed tag: `<tag_prefix>-vX.Y.Z` when the package sets `tag_prefix`, `<pkg>-vX.Y.Z` for a package in a repository that holds several packages, and `vX.Y.Z` for the package of a single-package repository. With `--tag-only`, it only makes the local tags. `scripts/tag-qpk-packages.sh --check` runs `qpk publish --check`, and `--apply` runs `qpk publish --apply --tag-only`. The tag parser accepts `<pkg>@`, `<pkg>-` or `<pkg>/`, followed by `X.Y.Z` or `vX.Y.Z` (`packages/quickpack/src/semver.zig`).
 
 In a qpk project, `qsrv` checks the machine's [section](QUICKPACK-DESIGN.md#terms) of `quickpack.lock` and its fingerprint when it resolves the backend (`resolveProjectBackend` in `packages/quickserve/src/recipes.zig`).
 
