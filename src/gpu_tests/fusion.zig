@@ -1666,3 +1666,213 @@ test "gpu: #667 quickgroup-fusion qs_fus__smoke_map_typed_smem_tidx 0-ULP vs CPU
     try y2.expectEqual(u16, want);
     try case.finish();
 }
+
+test "gpu: #577 DRF-07 RingKvStore pins bf16 sNaN payloads (0x7f81/0xff81) bit-identically across modes 0/1/2" {
+    const kg_fusion = @import("quickgroup_fusion");
+    const g = kg_fusion.graphs;
+    const fgen = @import("qs_fusion_generated");
+
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x0577_DF07 });
+    defer case.deinit();
+
+    const pso_sync = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fgen.drf07_ring_copy_sync_metal_fn,
+        .msl_source = fgen.drf07_ring_copy_sync_metal_msl,
+        .math_mode = fgen.drf07_ring_copy_sync_metal_math_mode,
+    });
+    const pso_exp = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fgen.drf07_ring_export_metal_fn,
+        .msl_source = fgen.drf07_ring_export_metal_msl,
+        .math_mode = fgen.drf07_ring_export_metal_math_mode,
+    });
+    const pso_imp = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fgen.drf07_pool_import_metal_fn,
+        .msl_source = fgen.drf07_pool_import_metal_msl,
+        .math_mode = fgen.drf07_pool_import_metal_math_mode,
+    });
+
+    const d = try case.dimsAllow(.{ .cap = 3, .hkv = 2, .m_acc = 4, .src_cap = 9, .ring_cap = 13, .d_dim = 128, .ONE = 1 }, .{ .one = &.{.ONE} });
+    const cap: usize = @intCast(d.cap);
+    const hkv: usize = @intCast(d.hkv);
+    const m_acc: usize = @intCast(d.m_acc);
+    const src_cap: usize = @intCast(d.src_cap);
+    const ring_cap: usize = @intCast(d.ring_cap);
+    const d_dim: usize = @intCast(d.d_dim);
+
+    // Signaling-NaN bf16 payloads (0x7f81..0x7fbf, 0xff81..0xffbf) are quietened to
+    // 0x7fc1..0x7fff / 0xffc1..0xffff by any bf16 -> f32 -> bf16 conversion; raw 16-bit
+    // copy in RingKvStore must preserve every single bit identically across modes 0, 1, and 2.
+    const special_bits = [_]u16{
+        0x7f81, // +sNaN minimal payload (quietens to 0x7fc1 on f32 round-trip)
+        0x7f82, // +sNaN payload 2
+        0x7fbf, // +sNaN maximal payload
+        0xff81, // -sNaN minimal payload (quietens to 0xffc1 on f32 round-trip)
+        0xffbf, // -sNaN maximal payload
+        0x7fc1, // +qNaN with payload
+        0xffc1, // -qNaN with payload
+        0x7f80, // +Inf
+        0xff80, // -Inf
+        0x0001, // +min subnormal
+        0x8001, // -min subnormal
+        0x0000, // +0
+        0x8000, // -0
+    };
+
+    const src_elems = 2 * hkv * m_acc * d_dim;
+    const src_host = try alloc.alloc(u16, src_elems);
+    defer alloc.free(src_host);
+    for (src_host, 0..) |*v, i| v.* = special_bits[i % special_bits.len];
+
+    const imp_elems = 2 * hkv * src_cap * d_dim;
+    const imp_host = try alloc.alloc(u16, imp_elems);
+    defer alloc.free(imp_host);
+    for (imp_host, 0..) |*v, i| v.* = special_bits[(i + 3) % special_bits.len];
+
+    const src_op = try case.input("src_kv_snan", .bfloat16, &.{@intCast(src_elems)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = src_host },
+    });
+    const imp_src_op = try case.input("imp_src_kv_snan", .bfloat16, &.{@intCast(imp_elems)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = imp_host },
+    });
+    const pool_elems = cap * 2 * hkv * ring_cap * d_dim;
+    const pool_init = try alloc.alloc(u16, pool_elems);
+    defer alloc.free(pool_init);
+    @memset(pool_init, 0x3C00);
+    const pool_op = try case.inout("dst_pool_snan", .bfloat16, &.{@intCast(pool_elems)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = pool_init },
+    });
+    const exp_op = try case.output("exp_kv_snan", .bfloat16, &.{@intCast(2 * hkv * ring_cap * d_dim)}, .{ .layout = .packed_no_contract });
+
+    const wmeta_lit = [_]i32{ 1, 11, 1, 12, 1, 0, -1, 0 };
+    const wmeta_op = try case.input("wmeta_snan", .int32, &.{@intCast(m_acc * 2)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &wmeta_lit },
+    });
+    const emeta_lit = [_]i32{ 1, 11, 3, @intCast(ring_cap) };
+    const emeta_op = try case.input("emeta_snan", .int32, &.{4}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &emeta_lit },
+    });
+    const imp_dst_row: usize = 2;
+    const imp_src_head: usize = 6;
+    const imp_src_len: usize = 5;
+    const imeta_lit = [_]i32{
+        @intCast(imp_dst_row),
+        @intCast(imp_src_head),
+        @intCast(imp_src_len),
+        @intCast(src_cap),
+        @intCast(ring_cap),
+    };
+    const imeta_op = try case.input("imeta_snan", .int32, &.{5}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &imeta_lit },
+    });
+    const dep_init = [_]i32{7};
+    const sync_init = [_]i32{0};
+    const dep_op = try case.inout("dep_snan", .int32, &.{d.ONE}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &dep_init },
+    });
+    const sync_op = try case.inout("sync_out_snan", .int32, &.{d.ONE}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &sync_init },
+    });
+
+    const pw: g.Drf07RingCopySyncParams = .{
+        .d_dim = @intCast(d_dim),
+        .hkv = @intCast(hkv),
+        .m_limit = @intCast(m_acc),
+        .ring_cap = @intCast(ring_cap),
+        .mode = 0,
+    };
+    const pe: g.Drf07RingExportParams = .{
+        .d_dim = @intCast(d_dim),
+        .hkv = @intCast(hkv),
+        .m_limit = @intCast(ring_cap),
+        .ring_cap = @intCast(ring_cap),
+        .mode = 2,
+    };
+    const pi: g.Drf07PoolImportParams = .{
+        .d_dim = @intCast(d_dim),
+        .hkv = @intCast(hkv),
+        .m_limit = @intCast(ring_cap),
+        .ring_cap = @intCast(ring_cap),
+        .mode = 1,
+    };
+
+    const tt = qs.op_contract.mintTestTicket();
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try enc.bindPipeline(tt, pso_sync);
+    try enc.setTensorReadOnly(wmeta_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "ring_meta"));
+    try enc.setTensorReadOnly(src_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "src_kv"));
+    try enc.setTensor(pool_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "dst_kv"));
+    try enc.setTensorReadOnly(dep_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "dep"));
+    try enc.setTensor(sync_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "sync_out"));
+    try enc.setValue(g.Drf07RingCopySyncParams, &pw, fusionParamsSlot(g.graph_drf07_ring_copy_sync.single));
+    try enc.launchThreadgroups(tt, .{ 1, @intCast(2 * hkv), @intCast(m_acc) }, .{ @intCast(d_dim), 1, 1 });
+
+    try enc.bindPipeline(tt, pso_exp);
+    try enc.setTensorReadOnly(emeta_op.tensor, fusionBufSlot(g.graph_drf07_ring_export.single, "ring_meta"));
+    try enc.setTensorReadOnly(pool_op.tensor, fusionBufSlot(g.graph_drf07_ring_export.single, "src_kv"));
+    try enc.setTensor(exp_op.tensor, fusionBufSlot(g.graph_drf07_ring_export.single, "dst_kv"));
+    try enc.setValue(g.Drf07RingExportParams, &pe, fusionParamsSlot(g.graph_drf07_ring_export.single));
+    try enc.launchThreadgroups(tt, .{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(d_dim), 1, 1 });
+
+    try enc.bindPipeline(tt, pso_imp);
+    try enc.setTensorReadOnly(imeta_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "ring_meta"));
+    try enc.setTensorReadOnly(imp_src_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "src_kv"));
+    try enc.setTensor(pool_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "dst_kv"));
+    try enc.setTensorReadOnly(sync_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "dep"));
+    try enc.setTensor(dep_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "sync_out"));
+    try enc.setValue(g.Drf07PoolImportParams, &pi, fusionParamsSlot(g.graph_drf07_pool_import.single));
+    try enc.launchThreadgroups(tt, .{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(d_dim), 1, 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    try sync_op.expectEqual(i32, &.{8});
+    try dep_op.expectEqual(i32, &.{9});
+
+    const want_exp = try alloc.alloc(u16, 2 * hkv * ring_cap * d_dim);
+    defer alloc.free(want_exp);
+    @memset(want_exp, 0);
+    for (0..2 * hkv) |kh| {
+        for (0..3) |t| {
+            @memcpy(
+                want_exp[(kh * ring_cap + t) * d_dim ..][0..d_dim],
+                src_host[(kh * m_acc + t) * d_dim ..][0..d_dim],
+            );
+        }
+    }
+    try exp_op.expectEqual(u16, want_exp);
+
+    const want_pool = try alloc.alloc(u16, pool_elems);
+    defer alloc.free(want_pool);
+    @memset(want_pool, 0x3C00);
+    const w_pos = [_]usize{ 11, 12, 0 };
+    for (0..2 * hkv) |kh| {
+        for (w_pos, 0..) |pos_dst, t| {
+            @memcpy(
+                want_pool[((1 * 2 * hkv + kh) * ring_cap + pos_dst) * d_dim ..][0..d_dim],
+                src_host[(kh * m_acc + t) * d_dim ..][0..d_dim],
+            );
+        }
+        for (0..imp_src_len) |t| {
+            const sp = (imp_src_head + t) % src_cap;
+            @memcpy(
+                want_pool[((imp_dst_row * 2 * hkv + kh) * ring_cap + t) * d_dim ..][0..d_dim],
+                imp_host[(kh * src_cap + sp) * d_dim ..][0..d_dim],
+            );
+        }
+    }
+    try pool_op.expectEqual(u16, want_pool);
+    // Explicitly assert the leading sNaN sentinel (0x7f81) was NOT quietened to 0x7fc1.
+    try std.testing.expectEqual(@as(u16, 0x7f81), (try exp_op.logical(u16))[0]);
+    try case.finish();
+}

@@ -467,6 +467,7 @@ KERNEL_PATH_GLOBS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 # Fusion / NAX-composable kernel globs (explicitly mapped to `fusion` family).
 FUSION_KERNEL_GLOBS: tuple[str, ...] = (
+    "packages/groups/attn/kernels/**/*.qkh.hpp",
     "packages/groups/fusion/kernels/*.qkh.hpp",
     "packages/groups/fusion/kernels/*.qk.hpp",
     "packages/groups/nax_bf16/kernels/*.qkh.hpp",

@@ -2,9 +2,10 @@
 //! Host-independent kernel-group invariant checker (`zig build kernel-groups-check`).
 //!
 //! Enforces five invariants across `packages/groups/`:
-//!   - R1: Composable headers (`packages/groups/**/*.qkh.hpp`) sit directly in `<g>/kernels/`,
-//!         equal each group's `units.zig` `KERNEL_UNITS` table entry, belong to a tabled group,
-//!         and have globally unique basenames across all groups.
+//!   - R1: Composable headers (`packages/groups/**/*.qkh.hpp`) sit directly in `<g>/kernels/`
+//!         (or in a mirrored sub-lane `<g>/kernels/{shared,bf16,int8}/`), equal each group's
+//!         `units.zig` `KERNEL_UNITS` table entry, belong to a tabled group, and have globally
+//!         unique basenames across all groups.
 //!   - R2: No `backends.tsv` row names a `*.qkh.hpp`. Standalone units (`kernels/**/*.qk.hpp`,
 //!         `kernels/**/*.metal`, and `kernels/<chip>/*.s`, excluding `.h` includes) equal
 //!         `backends.tsv` rows when the file exists (groups without `backends.tsv` default to
@@ -442,13 +443,38 @@ pub fn parseManifestSummary(
     return info;
 }
 
-fn findComposableOwnerGroup(kernel_groups: []const GroupUnitList, basename: []const u8) ?[]const u8 {
+fn isValidComposableUnitRel(rel: []const u8) bool {
+    if (!std.mem.endsWith(u8, rel, ".qkh.hpp")) return false;
+    if (rel.len <= ".qkh.hpp".len or rel[0] == '/' or std.mem.indexOf(u8, rel, "..") != null) return false;
+    if (std.mem.indexOfScalar(u8, rel, '/')) |slash| {
+        const sublane = rel[0..slash];
+        const base = rel[slash + 1 ..];
+        if (std.mem.indexOfScalar(u8, base, '/') != null) return false;
+        if (base.len <= ".qkh.hpp".len) return false;
+        return std.mem.eql(u8, sublane, "shared") or
+            std.mem.eql(u8, sublane, "bf16") or
+            std.mem.eql(u8, sublane, "int8");
+    }
+    return true;
+}
+
+fn findComposableOwnerGroup(kernel_groups: []const GroupUnitList, name: []const u8) ?[]const u8 {
     for (kernel_groups) |kg| {
         for (kg.units) |u| {
-            if (std.mem.eql(u8, u, basename)) return kg.group;
+            if (std.mem.eql(u8, u, name) or std.mem.eql(u8, pathBasename(u), name)) return kg.group;
         }
     }
     return null;
+}
+
+fn groupOwnsComposableUnit(kernel_groups: []const GroupUnitList, group: []const u8, unit_rel: []const u8) bool {
+    for (kernel_groups) |kg| {
+        if (!std.mem.eql(u8, kg.group, group)) continue;
+        for (kg.units) |u| {
+            if (std.mem.eql(u8, u, unit_rel)) return true;
+        }
+    }
+    return false;
 }
 
 fn isTabledComposableGroup(kernel_groups: []const GroupUnitList, group: []const u8) bool {
@@ -592,12 +618,13 @@ pub fn resolveKernelHeaderPackage(
     packages: []const PackageInfo,
     kernel_groups: []const GroupUnitList,
     prefix: []const u8,
-    basename: []const u8,
+    unit_rel_or_base: []const u8,
 ) ?[]const u8 {
-    if (std.mem.endsWith(u8, basename, ".qkh.hpp")) {
-        const owner_group = findComposableOwnerGroup(kernel_groups, basename) orelse return null;
-        if (!std.mem.eql(u8, prefix, owner_group)) return null;
-        return findPackageByDir(packages, owner_group);
+    if (std.mem.endsWith(u8, unit_rel_or_base, ".qkh.hpp")) {
+        if (groupOwnsComposableUnit(kernel_groups, prefix, unit_rel_or_base)) {
+            return findPackageByDir(packages, prefix);
+        }
+        return null;
     }
     return resolveHeaderPrefixPackage(packages, prefix);
 }
@@ -730,12 +757,12 @@ pub fn scanZigSource(
             defer a.free(hdr);
             const slash = std.mem.indexOfScalar(u8, hdr, '/') orelse return error.UnknownCppHeaderPrefix;
             const prefix = hdr[0..slash];
-            const base = pathBasename(hdr);
-            const target_pkg = resolveKernelHeaderPackage(packages, kernel_groups, prefix, base) orelse {
+            const unit_rel = hdr[slash + 1 ..];
+            const target_pkg = resolveKernelHeaderPackage(packages, kernel_groups, prefix, unit_rel) orelse {
                 logFail(
                     allowlist.quiet,
                     "[kernel-groups-check] R4 FAIL {s}: unknown .cpp_header '{s}' (prefix='{s}', unit='{s}' not owned by that group in KERNEL_UNITS)\n",
-                    .{ rel_file, hdr, prefix, base },
+                    .{ rel_file, hdr, prefix, unit_rel },
                 );
                 return error.UnknownCppHeaderPrefix;
             };
@@ -748,23 +775,31 @@ pub fn scanZigSource(
             const lit = std.zig.string_literal.parseAlloc(a, raw) catch continue;
             defer a.free(lit);
             if (!isKernelHeaderLiteral(lit)) continue;
-            const prefix = blk: {
+            const PrefixRel = struct { prefix: []const u8, unit_rel: []const u8 };
+            const prefix_and_rel: PrefixRel = blk: {
                 if (std.mem.startsWith(u8, lit, "packages/groups/")) {
                     const rest = lit["packages/groups/".len..];
                     const next_slash = std.mem.indexOfScalar(u8, rest, '/') orelse continue;
-                    break :blk rest[0..next_slash];
+                    const after_pkg = rest[next_slash + 1 ..];
+                    const unit_rel = if (std.mem.startsWith(u8, after_pkg, "kernels/"))
+                        after_pkg["kernels/".len..]
+                    else
+                        pathBasename(lit);
+                    break :blk .{ .prefix = rest[0..next_slash], .unit_rel = unit_rel };
                 }
                 const slash = std.mem.indexOfScalar(u8, lit, '/') orelse continue;
-                break :blk lit[0..slash];
+                break :blk .{ .prefix = lit[0..slash], .unit_rel = lit[slash + 1 ..] };
             };
+            const prefix = prefix_and_rel.prefix;
             if (hasValidFmtPlaceholder(prefix)) continue;
             if (std.mem.eql(u8, prefix, "kernels") or std.mem.eql(u8, prefix, "include")) continue;
-            const base = pathBasename(lit);
-            const target_pkg = resolveKernelHeaderPackage(packages, kernel_groups, prefix, base) orelse {
+            if (groupOwnsComposableUnit(kernel_groups, pkg.dir_name, lit)) continue;
+            const unit_rel = prefix_and_rel.unit_rel;
+            const target_pkg = resolveKernelHeaderPackage(packages, kernel_groups, prefix, unit_rel) orelse {
                 logFail(
                     allowlist.quiet,
                     "[kernel-groups-check] R4 FAIL {s}: unknown kernel header '{s}' (prefix='{s}', unit='{s}')\n",
-                    .{ rel_file, lit, prefix, base },
+                    .{ rel_file, lit, prefix, unit_rel },
                 );
                 return error.UnknownCppHeaderPrefix;
             };
@@ -1925,23 +1960,24 @@ pub fn checkTree(
             }
         }
         for (kg.units, 0..) |unit, ui| {
-            if (!std.mem.endsWith(u8, unit, ".qkh.hpp") or std.mem.indexOfScalar(u8, unit, '/') != null) {
+            if (!isValidComposableUnitRel(unit)) {
                 logFail(q, "[kernel-groups-check] R1 FAIL packages/groups/{s}/units.zig: invalid unit name '{s}'\n", .{ kg.group, unit });
                 recordErr(&first_err, error.InvalidGroupTable);
             }
+            const unit_base = pathBasename(unit);
             for (kg.units[0..ui]) |prev_u| {
-                if (std.mem.eql(u8, prev_u, unit)) {
+                if (std.mem.eql(u8, prev_u, unit) or std.mem.eql(u8, pathBasename(prev_u), unit_base)) {
                     logFail(q, "[kernel-groups-check] R1 FAIL packages/groups/{s}/units.zig: duplicate unit '{s}'\n", .{ kg.group, unit });
                     recordErr(&first_err, error.InvalidGroupTable);
                 }
             }
             for (kernel_groups[0..gi]) |other_kg| {
                 for (other_kg.units) |other_u| {
-                    if (std.mem.eql(u8, other_u, unit)) {
+                    if (std.mem.eql(u8, pathBasename(other_u), unit_base)) {
                         logFail(
                             q,
                             "[kernel-groups-check] R1 FAIL duplicate composable header basename '{s}' in groups '{s}' and '{s}'\n",
-                            .{ unit, other_kg.group, kg.group },
+                            .{ unit_base, other_kg.group, kg.group },
                         );
                         recordErr(&first_err, error.DuplicateComposableHeaderBasename);
                     }
@@ -2269,12 +2305,12 @@ pub fn checkTree(
 
     // ── R1: compare disk `.qkh.hpp` files against `kernel_groups` ──
     for (disk_composables.items) |dc| {
-        const expected_rel = try std.fmt.allocPrint(a, "kernels/{s}", .{dc.basename});
-        defer a.free(expected_rel);
-        if (!std.mem.eql(u8, dc.rel_in_group, expected_rel)) {
+        const valid_loc = std.mem.startsWith(u8, dc.rel_in_group, "kernels/") and
+            isValidComposableUnitRel(dc.rel_in_group["kernels/".len..]);
+        if (!valid_loc) {
             logFail(
                 q,
-                "[kernel-groups-check] R1 FAIL packages/groups/{s}/{s}: composable header must sit directly in packages/groups/{s}/kernels/\n",
+                "[kernel-groups-check] R1 FAIL packages/groups/{s}/{s}: composable header must sit directly in packages/groups/{s}/kernels/ or kernels/{{shared,bf16,int8}}/\n",
                 .{ dc.group, dc.rel_in_group, dc.group },
             );
             recordErr(&first_err, error.MisplacedComposableHeader);
@@ -2290,15 +2326,15 @@ pub fn checkTree(
     }
 
     for (kernel_groups) |kg| {
-        // Every disk `.qkh.hpp` in `<kg.group>/kernels/` must appear in `kg.units`.
+        // Every disk `.qkh.hpp` in `<kg.group>/kernels/` (or valid sub-lane) must appear in `kg.units`.
         for (disk_composables.items) |dc| {
             if (!std.mem.eql(u8, dc.group, kg.group)) continue;
-            const expected_rel = try std.fmt.allocPrint(a, "kernels/{s}", .{dc.basename});
-            defer a.free(expected_rel);
-            if (!std.mem.eql(u8, dc.rel_in_group, expected_rel)) continue;
+            if (!std.mem.startsWith(u8, dc.rel_in_group, "kernels/")) continue;
+            const after_k = dc.rel_in_group["kernels/".len..];
+            if (!isValidComposableUnitRel(after_k)) continue;
             var listed = false;
             for (kg.units) |u| {
-                if (std.mem.eql(u8, u, dc.basename)) {
+                if (std.mem.eql(u8, u, after_k)) {
                     listed = true;
                     break;
                 }
@@ -2306,13 +2342,13 @@ pub fn checkTree(
             if (!listed) {
                 logFail(
                     q,
-                    "[kernel-groups-check] R1 FAIL packages/groups/{s}/kernels/{s}: file on disk is not listed in packages/groups/{s}/units.zig\n",
-                    .{ kg.group, dc.basename, kg.group },
+                    "[kernel-groups-check] R1 FAIL packages/groups/{s}/{s}: file on disk is not listed in packages/groups/{s}/units.zig\n",
+                    .{ kg.group, dc.rel_in_group, kg.group },
                 );
                 recordErr(&first_err, error.UnlistedComposableHeader);
             }
         }
-        // Every listed unit in `kg.units` must exist on disk in `<kg.group>/kernels/`.
+        // Every listed unit in `kg.units` must exist on disk in `<kg.group>/kernels/<u_rel>`.
         for (kg.units) |u| {
             const expected_rel = try std.fmt.allocPrint(a, "kernels/{s}", .{u});
             defer a.free(expected_rel);
@@ -2999,6 +3035,44 @@ test "kernel-groups-check: R1 rejects unlisted header, missing listed header, su
         try std.testing.expectError(
             error.UntabledComposableGroup,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 6. Mirrored sub-lane (`kernels/shared/<name>.qkh.hpp`, #807 PR-9b) passes when listed and fails closed when unlisted.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/attn/quickpack.yaml",
+            \\package:
+            \\  name: quickgroup-attn
+            \\endpoints:
+            \\  - metal
+            \\
+        );
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/attn/kernels/shared/attn_core.qkh.hpp", "// attn\n");
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "gen_dev/manifest.tsv",
+            "kind\tpath\tgraphs\tbackends\tmetal_std\tmath_modes\n" ++
+                "unit\tsmoke_metal.metal\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
+                "header\tmap_core.qkh.hpp\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
+                "header\tnax_int8/nax_int8_core.qkh.hpp\tnax_g\tmetal\tmetal4.0\tfast\n" ++
+                "header\tattn/shared/attn_core.qkh.hpp\tattn_g\tmetal\tmetal3.2\tmlx_safe\n",
+        );
+        const attn_groups = [_]GroupUnitList{
+            .{ .group = "attn", .units = &.{"shared/attn_core.qkh.hpp"} },
+            .{ .group = "fusion", .units = &.{"map_core.qkh.hpp"} },
+            .{ .group = "nax_int8", .units = &.{"nax_int8_core.qkh.hpp"} },
+        };
+        try runFixtureCheck(a, tmp.dir.handle, &attn_groups, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
+
+        // Unlisted file inside valid sub-lane fails closed with UnlistedComposableHeader.
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/attn/kernels/shared/stray.qkh.hpp", "// stray\n");
+        try std.testing.expectError(
+            error.UnlistedComposableHeader,
+            runFixtureCheck(a, tmp.dir.handle, &attn_groups, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
     }
 }

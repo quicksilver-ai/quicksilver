@@ -493,7 +493,7 @@ Every step moved to `test-portable` (11 steps) and every package moved to `PORTA
 | `macos-gpu (macos_arm64)` | `scripts/ci/run-test scripts/ci/test-fetch-pinned.sh` | `macos-ci (macos_arm64)` | `verbatim` | - |
 | `macos-gpu (macos_arm64)` | `scripts/ci/run-test scripts/ci/test-run-test.sh` | `macos-ci (macos_arm64)` | `verbatim` | - |
 | `macos-gpu (macos_arm64)` | `zig build qs-fusion-gen qs-kg-validate` | `macos-ci (macos_arm64)` | `verbatim` | - |
-| `macos-gpu (macos_arm64)` | `zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/*/kernels/*.qkh.hpp` | `macos-ci (macos_arm64)` | `verbatim` | - |
+| `macos-gpu (macos_arm64)` | `zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/*/kernels/*.qkh.hpp packages/groups/*/kernels/*/*.qkh.hpp` | `macos-ci (macos_arm64)` | `verbatim` | - |
 | `macos-gpu (macos_arm64)` | `scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal --fusion-dir "${FUSION_OUT}"` | `macos-ci (macos_arm64)` | `verbatim` | - |
 | `macos-gpu (macos_arm64)` | `IFS=',' read -r -a _filters <<< "$GPU_TEST_FILTERS"` | `macos-ci (macos_arm64)` | `verbatim` | - |
 | `macos-gpu (macos_arm64)` | `zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true "${filter_args[@]+"${filter_args[@]}"}"` | `macos-ci (macos_arm64)` | `verbatim` | - |

@@ -379,12 +379,20 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
                         ;;
                     */*)
                         pkg_name="${rel_path%%/*}"
-                        hdr_base="${rel_path#*/}"
-                        if [ -z "$pkg_name" ] || [ -z "$hdr_base" ] || [[ "$hdr_base" == */* ]]; then
+                        hdr_rel="${rel_path#*/}"
+                        if [ -z "$pkg_name" ] || [ -z "$hdr_rel" ]; then
                             echo "ERROR: malformed multi-package header path '${rel_path}' at row ${line_no}" >&2
                             exit 1
                         fi
-                        full_hdr="${ROOT_DIR}/packages/groups/${pkg_name}/kernels/${hdr_base}"
+                        if [[ "$hdr_rel" == */* ]]; then
+                            hdr_sub="${hdr_rel%%/*}"
+                            hdr_base="${hdr_rel#*/}"
+                            if [ -z "$hdr_base" ] || [[ "$hdr_base" == */* ]] || { [ "$hdr_sub" != "shared" ] && [ "$hdr_sub" != "bf16" ] && [ "$hdr_sub" != "int8" ]; }; then
+                                echo "ERROR: malformed multi-package header path '${rel_path}' at row ${line_no}" >&2
+                                exit 1
+                            fi
+                        fi
+                        full_hdr="${ROOT_DIR}/packages/groups/${pkg_name}/kernels/${hdr_rel}"
                         ;;
                     *)
                         full_hdr="${FUSION_HDR_INC_DIR}/${rel_path}"

@@ -2345,7 +2345,7 @@ const node_kit02_loader = pr2HookNode(
         .{ .name = "v_new", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
     },
     "KvPairAppendLoaderD256",
-    "fusion/pr2_kv_append_core.qkh.hpp",
+    "attn/shared/pr2_kv_append_core.qkh.hpp",
     null,
 );
 const node_kit02_store = pr2HookNode(
@@ -2358,13 +2358,13 @@ const node_kit02_store = pr2HookNode(
         .{ .name = "v_cache", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
     },
     "KvPairAppendStoreD256",
-    "fusion/pr2_kv_append_core.qkh.hpp",
+    "attn/shared/pr2_kv_append_core.qkh.hpp",
     null,
 );
 pub const graph_qwen4_kit02_kv_pair_append_d256: tree.Graph = makePr2MapGraph(
     "qwen4_kit02_kv_pair_append_d256",
     "KvPairAppendCore",
-    "fusion/pr2_kv_append_core.qkh.hpp",
+    "attn/shared/pr2_kv_append_core.qkh.hpp",
     .{ .in = VT_BF16, .out = VT_BF16 },
     &.{
         .{ .name = "bh_cnt", .spec = .scalar_u32, .required = true },
@@ -2686,13 +2686,13 @@ const ATT17_OUT_OPS = [_]c.OperandDecl{
     .{ .name = "full_k_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
     .{ .name = "new_tails_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
 };
-const node_att17_loader = pr2HookNode("att17_tail_commit_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &ATT17_IN_OPS, "TailCommitBatchLoader", "fusion/pr3b_qsa_tail_commit_core.qkh.hpp", null);
-const node_att17_store = pr2HookNode("att17_tail_commit_store", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_BF16 }, &ATT17_OUT_OPS, "TailCommitBatchStore", "fusion/pr3b_qsa_tail_commit_core.qkh.hpp", null);
+const node_att17_loader = pr2HookNode("att17_tail_commit_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &ATT17_IN_OPS, "TailCommitBatchLoader", "attn/shared/pr3b_qsa_tail_commit_core.qkh.hpp", null);
+const node_att17_store = pr2HookNode("att17_tail_commit_store", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_BF16 }, &ATT17_OUT_OPS, "TailCommitBatchStore", "attn/shared/pr3b_qsa_tail_commit_core.qkh.hpp", null);
 
 pub const graph_qwen4_att17_qsa_tail_commit_batch_d128_r4 = makePr3bMapGraph(
     "qwen4_att17_qsa_tail_commit_batch_d128_r4",
     "TailCommitBatchCore",
-    "fusion/pr3b_qsa_tail_commit_core.qkh.hpp",
+    "attn/shared/pr3b_qsa_tail_commit_core.qkh.hpp",
     .{ .in = VT_BF16, .out = VT_BF16 },
     &PR3B_NO_SCALARS,
     0,
