@@ -54,8 +54,10 @@ pub const HttpServer = struct {
     default_diag_sink: diag.LogSink = diag.LogSink.stderr(),
     listener: std.Io.net.Server,
     bound_port: u16,
+    wake_fds: [2]std.posix.fd_t,
 
     shutting_down: std.atomic.Value(bool) = .init(false),
+    listener_closed: std.atomic.Value(bool) = .init(false),
 
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
@@ -77,6 +79,21 @@ pub const HttpServer = struct {
             try listenExclusiveLinux(addr)
         else
             try addr.listen(io, .{ .reuse_address = false });
+        errdefer listener.socket.close(io);
+
+        setFdNonBlocking(listener.socket.handle, true) catch return error.Unexpected;
+
+        var wake_fds: [2]std.posix.fd_t = .{ -1, -1 };
+        if (std.c.pipe(&wake_fds) != 0) return error.SystemResources;
+        errdefer {
+            _ = std.c.close(wake_fds[0]);
+            _ = std.c.close(wake_fds[1]);
+        }
+        setFdCloexec(wake_fds[0]);
+        setFdCloexec(wake_fds[1]);
+        setFdNonBlocking(wake_fds[0], true) catch return error.Unexpected;
+        setFdNonBlocking(wake_fds[1], true) catch return error.Unexpected;
+
         const port = switch (listener.socket.address) {
             .ip4 => |a| a.port,
             .ip6 => |a| a.port,
@@ -89,7 +106,72 @@ pub const HttpServer = struct {
             .config = config,
             .listener = listener,
             .bound_port = port,
+            .wake_fds = wake_fds,
         };
+    }
+
+    fn setFdCloexec(fd: std.posix.fd_t) void {
+        _ = std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+    }
+
+    fn setFdNonBlocking(fd: std.posix.fd_t, enable: bool) error{Unexpected}!void {
+        const cur = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
+        if (cur < 0) return error.Unexpected;
+        const mask: c_int = @intCast(@as(usize, 1) << @bitOffsetOf(std.posix.O, "NONBLOCK"));
+        const next: c_int = if (enable) (cur | mask) else (cur & ~mask);
+        if (std.c.fcntl(fd, std.posix.F.SETFL, next) < 0) return error.Unexpected;
+    }
+
+    fn acceptNonBlocking(listen_fd: std.posix.fd_t) error{AcceptFailed}!?std.Io.net.Stream {
+        while (true) {
+            var storage: std.c.sockaddr.storage = std.mem.zeroes(std.c.sockaddr.storage);
+            var sa_len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
+            const rc = std.c.accept(listen_fd, @ptrCast(&storage), &sa_len);
+            if (rc >= 0) {
+                const fd: std.posix.fd_t = @intCast(rc);
+                setFdCloexec(fd);
+                // macOS/BSD inherit O_NONBLOCK from the listening socket; restore blocking mode
+                // on the accepted client socket for `std.Io.net.Stream.reader/writer`.
+                setFdNonBlocking(fd, false) catch {
+                    _ = std.c.close(fd);
+                    return null;
+                };
+                const peer_addr: std.Io.net.IpAddress = switch (storage.family) {
+                    std.c.AF.INET => blk: {
+                        const sa_in: *const std.c.sockaddr.in = @ptrCast(&storage);
+                        break :blk .{ .ip4 = .{
+                            .bytes = @bitCast(sa_in.addr),
+                            .port = std.mem.bigToNative(u16, sa_in.port),
+                        } };
+                    },
+                    std.c.AF.INET6 => blk: {
+                        const sa_in6: *const std.c.sockaddr.in6 = @ptrCast(&storage);
+                        break :blk .{ .ip6 = .{
+                            .bytes = sa_in6.addr,
+                            .port = std.mem.bigToNative(u16, sa_in6.port),
+                            .flow = std.mem.bigToNative(u32, sa_in6.flowinfo),
+                            .interface = .{ .index = sa_in6.scope_id },
+                        } };
+                    },
+                    else => .{ .ip4 = .loopback(0) },
+                };
+                return .{ .socket = .{
+                    .handle = fd,
+                    .address = peer_addr,
+                } };
+            }
+            switch (std.posix.errno(rc)) {
+                .INTR => continue,
+                .AGAIN, .CONNABORTED => return null,
+                else => return error.AcceptFailed,
+            }
+        }
+    }
+
+    fn closeListenerOnce(self: *HttpServer) void {
+        if (!self.listener_closed.swap(true, .acq_rel)) {
+            self.listener.socket.close(self.io);
+        }
     }
 
     fn mapSocketErrno(e: anytype) error{
@@ -210,15 +292,16 @@ pub const HttpServer = struct {
         return self.bound_port;
     }
 
-    /// Initiate graceful shutdown: mark draining, close listening socket to unblock `accept`,
+    /// Initiate graceful shutdown: mark draining, wake the accept loop via the self-pipe
+    /// (never closing the listener FD from another thread while `accept()` is active),
     /// shut down every tracked live client socket (unblocking idle keep-alive `receiveHead`),
     /// and cancel all in-flight engine requests.
     pub fn stop(self: *HttpServer) void {
         if (self.shutting_down.swap(true, .acq_rel)) return;
 
-        // Shut down and close listener socket to unblock `serve()`'s accept loop on all OSes.
-        _ = std.c.shutdown(self.listener.socket.handle, std.posix.SHUT.RDWR);
-        self.listener.socket.close(self.io);
+        // Wake `serve()`'s `poll()` loop without closing `self.listener` concurrently.
+        const wake_byte = [_]u8{1};
+        _ = std.c.write(self.wake_fds[1], &wake_byte, 1);
 
         // Shut down live client sockets and cancel every in-flight engine request under `mu`.
         self.mu.lockUncancelable(self.io);
@@ -233,9 +316,13 @@ pub const HttpServer = struct {
     }
 
     /// Wait for all active connection threads to finish and release server resources.
+    /// Call only after `serve()` has returned, or when `serve()` was never called.
     pub fn deinit(self: *HttpServer) void {
         self.stop();
         self.waitConnectionsDrained();
+        self.closeListenerOnce();
+        if (self.wake_fds[0] >= 0) _ = std.c.close(self.wake_fds[0]);
+        if (self.wake_fds[1] >= 0) _ = std.c.close(self.wake_fds[1]);
         self.live_sockets.deinit(self.allocator);
         self.inflight.deinit(self.allocator);
         self.* = undefined;
@@ -250,15 +337,30 @@ pub const HttpServer = struct {
     }
 
     /// Accept and dispatch incoming HTTP connections until `stop()` is called.
+    /// Single-owner listener lifecycle: closes the listener socket on this thread right after
+    /// the accept loop exits, before draining active connections.
     pub fn serve(self: *HttpServer) void {
+        const listen_fd = self.listener.socket.handle;
+        const wake_rfd = self.wake_fds[0];
+
         while (!self.shutting_down.load(.acquire)) {
-            const stream = self.listener.accept(self.io) catch |err| {
-                if (self.shutting_down.load(.acquire)) break;
-                switch (err) {
-                    error.ConnectionAborted, error.WouldBlock => continue,
-                    else => break,
-                }
+            var pfds = [_]std.posix.pollfd{
+                .{ .fd = listen_fd, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = wake_rfd, .events = std.posix.POLL.IN, .revents = 0 },
             };
+            const ready = std.posix.poll(&pfds, -1) catch |err| switch (err) {
+                error.SystemResources => continue,
+                else => break,
+            };
+            if (self.shutting_down.load(.acquire)) break;
+            if (ready <= 0) continue;
+            if ((pfds[1].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                if (self.shutting_down.load(.acquire)) break;
+            }
+            if ((pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) break;
+            if ((pfds[0].revents & std.posix.POLL.IN) == 0) continue;
+
+            const stream = (acceptNonBlocking(listen_fd) catch break) orelse continue;
 
             const max_conn = @max(self.config.max_connections, 1);
             const fd = stream.socket.handle;
@@ -290,6 +392,7 @@ pub const HttpServer = struct {
             };
             t.detach();
         }
+        self.closeListenerOnce();
         self.waitConnectionsDrained();
     }
 
@@ -316,16 +419,24 @@ pub const HttpServer = struct {
         self.mu.unlock(io);
     }
 
-    fn registerInflight(ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) Allocator.Error!void {
+    fn registerInflight(ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) openai.InflightTracker.RegisterError!void {
         const self: *HttpServer = @ptrCast(@alignCast(ctx));
         self.mu.lockUncancelable(self.io);
-        self.inflight.append(self.allocator, .{ .req_id = req_id, .bridge = bridge }) catch |err| {
-            self.mu.unlock(self.io);
-            return err;
-        };
+        defer self.mu.unlock(self.io);
+        if (self.shutting_down.load(.acquire)) {
+            return error.ServerShuttingDown;
+        }
+        try self.inflight.append(self.allocator, .{ .req_id = req_id, .bridge = bridge });
+    }
+
+    fn confirmSubmitted(ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) void {
+        const self: *HttpServer = @ptrCast(@alignCast(ctx));
+        self.mu.lockUncancelable(self.io);
         const draining = self.shutting_down.load(.acquire);
         self.mu.unlock(self.io);
         if (draining) {
+            // `stop()` raced between `registerInflight()` and `host.submit()`; now that `req_id`
+            // is registered in the engine, re-deliver cancel so prefill/decode aborts promptly.
             bridge.requestCancel();
             self.host.cancel(req_id);
         }
@@ -343,11 +454,13 @@ pub const HttpServer = struct {
         self.mu.unlock(self.io);
     }
 
-    fn tracker(self: *HttpServer) openai.InflightTracker {
+    fn tracker(self: *HttpServer, client_fd: std.posix.fd_t) openai.InflightTracker {
         return .{
             .ctx = @ptrCast(self),
             .register_fn = registerInflight,
+            .confirm_submitted_fn = confirmSubmitted,
             .unregister_fn = unregisterInflight,
+            .client_fd = client_fd,
         };
     }
 
@@ -384,12 +497,12 @@ pub const HttpServer = struct {
                 else => return,
             };
 
-            self.handleRequest(&req);
+            self.handleRequest(&req, fd);
             if (!req.head.keep_alive) return;
         }
     }
 
-    fn handleRequest(self: *HttpServer, req: *std.http.Server.Request) void {
+    fn handleRequest(self: *HttpServer, req: *std.http.Server.Request, client_fd: std.posix.fd_t) void {
         const t_start_ns = self.config.diag_clock.nowNs(self.io);
         const t_start_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
         var arena_impl = std.heap.ArenaAllocator.init(self.allocator);
@@ -405,6 +518,31 @@ pub const HttpServer = struct {
         };
         const path = stripQuery(raw_target);
         const content_length = req.head.content_length;
+        const transfer_encoding = req.head.transfer_encoding;
+
+        // Fail closed on GET/HEAD requests carrying a body (non-zero Content-Length or chunked
+        // Transfer-Encoding) BEFORE routing (including unauthenticated GET /health) so
+        // `std.http.Server.Request.discardBody` never blocks draining an arbitrary unread body
+        // or panics on truncated/aborted keep-alive bodies.
+        const has_request_body = (content_length != null and content_length.? > 0) or transfer_encoding != .none;
+        if ((method == .GET or method == .HEAD) and has_request_body) {
+            if (content_length) |cl| {
+                if (cl > self.config.max_body_bytes) {
+                    openai.respondError(req, arena, .{
+                        .status = .payload_too_large,
+                        .message = "request body exceeds max_body_bytes limit",
+                        .err_type = "invalid_request_error",
+                    });
+                    return;
+                }
+            }
+            openai.respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "request body is not allowed for GET/HEAD requests",
+                .err_type = "invalid_request_error",
+            });
+            return;
+        }
 
         var auth_header: ?[]const u8 = null;
         var auth_count: usize = 0;
@@ -525,7 +663,7 @@ pub const HttpServer = struct {
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
             var comp_diag = diag_ctx;
             comp_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(), comp_diag);
+            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(client_fd), comp_diag);
             return;
         }
 
@@ -554,7 +692,7 @@ pub const HttpServer = struct {
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
             var chat_diag = diag_ctx;
             chat_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(), chat_diag);
+            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(client_fd), chat_diag);
             return;
         }
 
