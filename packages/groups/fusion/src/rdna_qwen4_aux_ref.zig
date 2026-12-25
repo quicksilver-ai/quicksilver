@@ -619,7 +619,7 @@ pub fn dfQkNormRopeRef(
 
 // ── Unit Tests ──────────────────────────────────────────────────────────────
 
-test "rdna_qwen4_aux: portable source embeds cleanly, matches manifest, and exports all 15 entries" {
+test "rdna_qwen4_aux: portable source embeds cleanly, matches manifest, and exports all 16 entries" {
     const a = std.testing.allocator;
     const extra_hdrs = [_]common_header.InlineHeader{.{
         .marker = rdna_qwen4_aux_abi.HEADER_MARKER,

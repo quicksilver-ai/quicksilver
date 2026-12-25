@@ -2824,7 +2824,7 @@ test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) par
     }
 }
 
-test "gpu: rdna_qwen4_aux (all 15 portable Qwen4 Form A ops) parity" {
+test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
     const allocator = std.testing.allocator;
     const ref = @import("quickgroup_fusion").rdna_qwen4_aux_ref;
     const msl = ref.standalone_msl.RDNA_QWEN4_AUX_MSL;
@@ -3120,13 +3120,14 @@ test "gpu: rdna_qwen4_aux (all 15 portable Qwen4 Form A ops) parity" {
         const op_gy = try case.output("gy", .float32, &.{2 * 16}, .{ .layout = .packed_no_contract });
 
         var gwf: [16 * 64]f32 = undefined;
-        var gxf: [11 * 64]f32 = undefined;
+        var gxf: [11 * 72]f32 = undefined;
+        var gyf_init: [11 * 20]f32 = @splat(-7.25);
         for (&gwf) |*v| v.* = rng.nextUnitF32();
         for (&gxf) |*v| v.* = rng.nextUnitF32();
-        const pgvf: ref.GemvBf16Params = .{ .B = 11, .M = 16, .K = 64, .x_stride_elems = 64, .y_stride_elems = 16 };
+        const pgvf: ref.GemvBf16Params = .{ .B = 11, .M = 16, .K = 64, .x_stride_elems = 72, .y_stride_elems = 20 };
         const op_gwf = try case.input("gwf", .float32, &.{@intCast(gwf.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &gwf } });
         const op_gxf = try case.input("gxf", .float32, &.{@intCast(gxf.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &gxf } });
-        const op_gyf = try case.output("gyf", .float32, &.{11 * 16}, .{ .layout = .packed_no_contract });
+        const op_gyf = try case.inout("gyf", .float32, &.{11 * 20}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &gyf_init } });
 
         const op_rnx = try case.input("rnx", .float32, &.{2 * 512}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = rn_x } });
         const op_rnw = try case.input("rnw", .float32, &.{512}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = rn_w } });
@@ -3357,7 +3358,7 @@ test "gpu: rdna_qwen4_aux (all 15 portable Qwen4 Form A ops) parity" {
         try ref.gemvBf16Ref(&exp_gy, &gw, &gx, pgv);
         try op_gy.expectEqual(f32, &exp_gy);
 
-        var exp_gyf: [11 * 16]f32 = undefined;
+        var exp_gyf: [11 * 20]f32 = @splat(-7.25);
         try ref.gemvF32Ref(&exp_gyf, &gwf, &gxf, pgvf);
         try op_gyf.expectEqual(f32, &exp_gyf);
 
