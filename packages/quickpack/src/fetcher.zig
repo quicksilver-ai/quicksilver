@@ -253,6 +253,121 @@ fn shouldResetPartialOnResumeFailure(status: tools.Status, http_code_raw: []cons
     return false;
 }
 
+const DOWNLOAD_MAX_ATTEMPTS: u8 = 3;
+
+fn isSuccessfulDownloadOk(status: tools.Status, http_code_raw: []const u8, allow_206: bool) bool {
+    const exited_zero = switch (status) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    return exited_zero and tools.isSuccessfulDownloadHttpCode(http_code_raw, allow_206);
+}
+
+fn shouldPreserveFreshPartialOnError(status: tools.Status, http_code_raw: []const u8) bool {
+    // Only preserve a fresh `.part` after an interrupted 200/206 transfer (e.g. curl 18);
+    // never keep a `.part` on HTTP errors (404/403/416/503/000) or max-filesize (curl 63).
+    switch (status) {
+        .exited => |c| if (c == 63) return false,
+        else => {},
+    }
+    return tools.isSuccessfulDownloadHttpCode(http_code_raw, true);
+}
+
+/// Single retry classifier for both `.hf_download` and `.url_download` (#1595):
+/// retries network errors, cut bodies (curl 18), HTTP 5xx, and HTTP 429;
+/// never retries HTTP 404 or other 4xx, write/ENOSPC errors (23), or max-filesize (63).
+pub fn isTransientDownloadFailure(status: tools.Status, http_code_raw: []const u8) bool {
+    switch (status) {
+        .timed_out => return true,
+        .exited => |code| {
+            if (tools.parseDownloadHttpCode(http_code_raw)) |http_code| {
+                if (http_code == 429 or (http_code >= 500 and http_code <= 599)) return true;
+                if (http_code >= 400 and http_code <= 499) return false;
+            }
+            return switch (code) {
+                6, 7, 18, 28, 35, 52, 56 => true,
+                else => false,
+            };
+        },
+        .signaled, .stopped, .unknown => return false,
+    }
+}
+
+fn downloadRetryWait(attempt: u8) void {
+    const wait_ms: u64 = if (builtin.is_test) 5 else @as(u64, attempt + 1) * 250;
+    const req: std.c.timespec = .{
+        .sec = @intCast(wait_ms / 1000),
+        .nsec = @intCast((wait_ms % 1000) * std.time.ns_per_ms),
+    };
+    _ = std.c.nanosleep(&req, null);
+}
+
+fn stderrTailLine(stderr_raw: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, stderr_raw, " \t\r\n");
+    if (trimmed.len == 0) return "";
+    const line = if (std.mem.lastIndexOfScalar(u8, trimmed, '\n')) |nl|
+        std.mem.trim(u8, trimmed[nl + 1 ..], " \t\r")
+    else
+        trimmed;
+    return if (line.len > 240) line[0..240] else line;
+}
+
+/// Formats a clear diagnostic line naming the target, HTTP status, curl exit status,
+/// whether a partial file was kept for resume, and the curl stderr tail.
+pub fn formatDownloadFailureAlloc(
+    allocator: Allocator,
+    label: []const u8,
+    status: tools.Status,
+    http_code_raw: []const u8,
+    stderr_raw: []const u8,
+    preserved_part: bool,
+) Allocator.Error![]u8 {
+    var code_buf: [3]u8 = undefined;
+    const code_str: []const u8 = if (tools.parseDownloadHttpCode(http_code_raw)) |c| blk: {
+        code_buf[0] = '0' + @as(u8, @intCast((c / 100) % 10));
+        code_buf[1] = '0' + @as(u8, @intCast((c / 10) % 10));
+        code_buf[2] = '0' + @as(u8, @intCast(c % 10));
+        break :blk code_buf[0..];
+    } else "000";
+
+    const status_str = switch (status) {
+        .exited => |c| try std.fmt.allocPrint(allocator, "curl exit {d}", .{c}),
+        .signaled => |s| try std.fmt.allocPrint(allocator, "curl signal {d}", .{s}),
+        .stopped => |s| try std.fmt.allocPrint(allocator, "curl stopped {d}", .{s}),
+        .timed_out => try allocator.dupe(u8, "curl timed out"),
+        .unknown => |u| try std.fmt.allocPrint(allocator, "curl status {d}", .{u}),
+    };
+    defer allocator.free(status_str);
+
+    const resume_note = if (preserved_part) " (partial kept; rerun to resume)" else "";
+    const tail = stderrTailLine(stderr_raw);
+    if (tail.len > 0) {
+        return std.fmt.allocPrint(
+            allocator,
+            "qpk: download of '{s}' failed: HTTP {s} ({s}){s}: {s}",
+            .{ label, code_str, status_str, resume_note, tail },
+        );
+    }
+    return std.fmt.allocPrint(
+        allocator,
+        "qpk: download of '{s}' failed: HTTP {s} ({s}){s}",
+        .{ label, code_str, status_str, resume_note },
+    );
+}
+
+fn reportDownloadFailure(
+    allocator: Allocator,
+    label: []const u8,
+    status: tools.Status,
+    http_code_raw: []const u8,
+    stderr_raw: []const u8,
+    preserved_part: bool,
+) Allocator.Error!void {
+    const msg = try formatDownloadFailureAlloc(allocator, label, status, http_code_raw, stderr_raw, preserved_part);
+    defer allocator.free(msg);
+    std.debug.print("{s}\n", .{msg});
+}
+
 fn mapResumeFailureErr(status: tools.Status) FetchError {
     return switch (status) {
         .timed_out => FetchError.TimedOut,
@@ -406,15 +521,29 @@ fn downloadHfFileResumable(
     // Unpinned non-LFS file (no cryptographic hash): never skip or resume on size alone.
     if (expected_sha256 == null) {
         try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_final);
-        try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
-        try tools.runVoid(allocator, io, .hf_download, .{
-            .url = dl_url,
-            .out_path = part_path,
-            .max_filesize = max_filesize,
-            .resume_partial = false,
-            .env_lookup = tool_env,
-            .inherit_lock_fd = lock_fd,
-        });
+        var attempt: u8 = 0;
+        while (attempt < DOWNLOAD_MAX_ATTEMPTS) : (attempt += 1) {
+            try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
+            var dl_status: tools.Status = .{ .unknown = 0 };
+            var dl_res = try tools.run(allocator, io, .hf_download, .{
+                .url = dl_url,
+                .out_path = part_path,
+                .max_filesize = max_filesize,
+                .resume_partial = false,
+                .out_status = &dl_status,
+                .env_lookup = tool_env,
+                .inherit_lock_fd = lock_fd,
+            });
+            defer dl_res.deinit(allocator);
+            if (isSuccessfulDownloadOk(dl_status, dl_res.stdout, false)) break;
+            try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
+            if (attempt + 1 < DOWNLOAD_MAX_ATTEMPTS and isTransientDownloadFailure(dl_status, dl_res.stdout)) {
+                downloadRetryWait(attempt);
+                continue;
+            }
+            try reportDownloadFailure(allocator, rel_dest, dl_status, dl_res.stdout, dl_res.stderr, false);
+            return mapResumeFailureErr(dl_status);
+        }
         try verifyPartWithinCap(allocator, dep_name, partial_dir_fd, rel_part, rel_dest, max_filesize);
         try renameRelAt(allocator, partial_dir_fd, rel_part, rel_final);
         return;
@@ -435,73 +564,108 @@ fn downloadHfFileResumable(
         try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_final);
     }
 
-    // Step 2: check existing `.part` file (promote if already complete; discard if oversized/corrupt).
-    var existing_part_size: u64 = 0;
-    if (try regularFileSizeAt(allocator, partial_dir_fd, rel_part)) |part_sz| {
-        if (part_sz == 0) {
-            try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
-        } else if (max_filesize != null and part_sz > max_filesize.?) {
-            try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
-        } else {
-            if (expected_size == null or part_sz == expected_size.?) {
-                const got = try sha256File(allocator, part_path);
-                if (std.ascii.eqlIgnoreCase(exp, &got)) {
-                    try renameRelAt(allocator, partial_dir_fd, rel_part, rel_final);
-                    return;
-                }
-            }
-            if (expected_size != null and part_sz >= expected_size.?) {
+    // Step 2+3: bounded retry loop (up to 3 attempts); each attempt re-checks `.part` so
+    // an interrupted 200/206 transfer resumes via `curl -C -` on the next attempt.
+    var did_resume = false;
+    var attempt: u8 = 0;
+    while (attempt < DOWNLOAD_MAX_ATTEMPTS) : (attempt += 1) {
+        var existing_part_size: u64 = 0;
+        if (try regularFileSizeAt(allocator, partial_dir_fd, rel_part)) |part_sz| {
+            if (part_sz == 0) {
+                try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
+            } else if (max_filesize != null and part_sz > max_filesize.?) {
                 try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
             } else {
-                existing_part_size = part_sz;
+                if (expected_size == null or part_sz == expected_size.?) {
+                    const got = try sha256File(allocator, part_path);
+                    if (std.ascii.eqlIgnoreCase(exp, &got)) {
+                        try renameRelAt(allocator, partial_dir_fd, rel_part, rel_final);
+                        return;
+                    }
+                }
+                if (expected_size != null and part_sz >= expected_size.?) {
+                    try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
+                } else {
+                    existing_part_size = part_sz;
+                }
             }
         }
-    }
 
-    // Step 3: download (resuming via `curl -C -` when a partial `.part` exists).
-    var did_resume = existing_part_size > 0;
-    if (did_resume) {
-        var resume_status: tools.Status = .{ .unknown = 0 };
-        var resume_res = try tools.run(allocator, io, .hf_download, .{
-            .url = dl_url,
-            .out_path = part_path,
-            .max_filesize = max_filesize,
-            .resume_partial = true,
-            .out_status = &resume_status,
-            .env_lookup = tool_env,
-            .inherit_lock_fd = lock_fd,
-        });
-        defer resume_res.deinit(allocator);
-        const resume_ok = switch (resume_status) {
-            .exited => |code| code == 0,
-            else => false,
-        };
-        if (!resume_ok) {
+        did_resume = existing_part_size > 0;
+        if (did_resume) {
+            var resume_status: tools.Status = .{ .unknown = 0 };
+            var resume_res = try tools.run(allocator, io, .hf_download, .{
+                .url = dl_url,
+                .out_path = part_path,
+                .max_filesize = max_filesize,
+                .resume_partial = true,
+                .out_status = &resume_status,
+                .env_lookup = tool_env,
+                .inherit_lock_fd = lock_fd,
+            });
+            defer resume_res.deinit(allocator);
+            if (isSuccessfulDownloadOk(resume_status, resume_res.stdout, true)) break;
+
             if (!shouldResetPartialOnResumeFailure(resume_status, resume_res.stdout)) {
                 // Preserve `.part` on transient/5xx/write/ENOSPC errors!
+                if (attempt + 1 < DOWNLOAD_MAX_ATTEMPTS and isTransientDownloadFailure(resume_status, resume_res.stdout)) {
+                    downloadRetryWait(attempt);
+                    continue;
+                }
+                try reportDownloadFailure(allocator, rel_dest, resume_status, resume_res.stdout, resume_res.stderr, true);
                 return mapResumeFailureErr(resume_status);
             }
             // Range/resume error (HTTP 416, curl 33/36): reset `.part` and retry once from byte 0.
             try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
             did_resume = false;
-            try tools.runVoid(allocator, io, .hf_download, .{
+            var retry_status: tools.Status = .{ .unknown = 0 };
+            var retry_res = try tools.run(allocator, io, .hf_download, .{
                 .url = dl_url,
                 .out_path = part_path,
                 .max_filesize = max_filesize,
                 .resume_partial = false,
+                .out_status = &retry_status,
                 .env_lookup = tool_env,
                 .inherit_lock_fd = lock_fd,
             });
+            defer retry_res.deinit(allocator);
+            if (isSuccessfulDownloadOk(retry_status, retry_res.stdout, false)) break;
+
+            const kept = shouldPreserveFreshPartialOnError(retry_status, retry_res.stdout);
+            if (!kept) {
+                try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
+            }
+            if (attempt + 1 < DOWNLOAD_MAX_ATTEMPTS and isTransientDownloadFailure(retry_status, retry_res.stdout)) {
+                downloadRetryWait(attempt);
+                continue;
+            }
+            try reportDownloadFailure(allocator, rel_dest, retry_status, retry_res.stdout, retry_res.stderr, kept);
+            return mapResumeFailureErr(retry_status);
+        } else {
+            var dl_status: tools.Status = .{ .unknown = 0 };
+            var dl_res = try tools.run(allocator, io, .hf_download, .{
+                .url = dl_url,
+                .out_path = part_path,
+                .max_filesize = max_filesize,
+                .resume_partial = false,
+                .out_status = &dl_status,
+                .env_lookup = tool_env,
+                .inherit_lock_fd = lock_fd,
+            });
+            defer dl_res.deinit(allocator);
+            if (isSuccessfulDownloadOk(dl_status, dl_res.stdout, false)) break;
+
+            const kept = shouldPreserveFreshPartialOnError(dl_status, dl_res.stdout);
+            if (!kept) {
+                try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
+            }
+            if (attempt + 1 < DOWNLOAD_MAX_ATTEMPTS and isTransientDownloadFailure(dl_status, dl_res.stdout)) {
+                downloadRetryWait(attempt);
+                continue;
+            }
+            try reportDownloadFailure(allocator, rel_dest, dl_status, dl_res.stdout, dl_res.stderr, kept);
+            return mapResumeFailureErr(dl_status);
         }
-    } else {
-        try tools.runVoid(allocator, io, .hf_download, .{
-            .url = dl_url,
-            .out_path = part_path,
-            .max_filesize = max_filesize,
-            .resume_partial = false,
-            .env_lookup = tool_env,
-            .inherit_lock_fd = lock_fd,
-        });
     }
 
     // Step 3b: enforce exact `max_filesize` cap post-download (never allow redirect headroom or
@@ -513,14 +677,25 @@ fn downloadHfFileResumable(
     if (!std.ascii.eqlIgnoreCase(exp, &got)) {
         if (did_resume) {
             try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
-            try tools.runVoid(allocator, io, .hf_download, .{
+            var retry_status: tools.Status = .{ .unknown = 0 };
+            var retry_res = try tools.run(allocator, io, .hf_download, .{
                 .url = dl_url,
                 .out_path = part_path,
                 .max_filesize = max_filesize,
                 .resume_partial = false,
+                .out_status = &retry_status,
                 .env_lookup = tool_env,
                 .inherit_lock_fd = lock_fd,
             });
+            defer retry_res.deinit(allocator);
+            if (!isSuccessfulDownloadOk(retry_status, retry_res.stdout, false)) {
+                const kept = shouldPreserveFreshPartialOnError(retry_status, retry_res.stdout);
+                if (!kept) {
+                    try unlinkFileIfExistsAt(allocator, partial_dir_fd, rel_part);
+                }
+                try reportDownloadFailure(allocator, rel_dest, retry_status, retry_res.stdout, retry_res.stderr, kept);
+                return mapResumeFailureErr(retry_status);
+            }
             try verifyPartWithinCap(allocator, dep_name, partial_dir_fd, rel_part, rel_dest, max_filesize);
             const got_retry = try sha256File(allocator, part_path);
             if (!std.ascii.eqlIgnoreCase(exp, &got_retry)) {
@@ -986,11 +1161,24 @@ fn parentDirOf(path: []const u8) []const u8 {
 }
 
 fn downloadVerified(a: Allocator, io: std.Io, url: []const u8, path: []const u8, expected: []const u8, tool_env: tools.EnvLookup) FetchError!void {
-    try tools.runVoid(a, io, .url_download, .{
-        .url = url,
-        .out_path = path,
-        .env_lookup = tool_env,
-    });
+    var attempt: u8 = 0;
+    while (attempt < DOWNLOAD_MAX_ATTEMPTS) : (attempt += 1) {
+        var dl_status: tools.Status = .{ .unknown = 0 };
+        var dl_res = try tools.run(a, io, .url_download, .{
+            .url = url,
+            .out_path = path,
+            .out_status = &dl_status,
+            .env_lookup = tool_env,
+        });
+        defer dl_res.deinit(a);
+        if (isSuccessfulDownloadOk(dl_status, dl_res.stdout, false)) break;
+        if (attempt + 1 < DOWNLOAD_MAX_ATTEMPTS and isTransientDownloadFailure(dl_status, dl_res.stdout)) {
+            downloadRetryWait(attempt);
+            continue;
+        }
+        try reportDownloadFailure(a, url, dl_status, dl_res.stdout, dl_res.stderr, false);
+        return mapResumeFailureErr(dl_status);
+    }
     const digest = try sha256File(a, path);
     if (!std.ascii.eqlIgnoreCase(expected, &digest)) {
         std.debug.print("qpk: SHA-256 mismatch for download: expected {s}, got {s}\n", .{ expected, digest });

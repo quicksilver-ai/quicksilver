@@ -580,4 +580,125 @@ if [[ "$rel_rc" -eq 0 ]]; then
   exit 1
 fi
 grep -Fq "QPK_INSTALL_DIR must be an absolute path" <<< "$rel_err"
+
+# 7. Download fault handling (#1595): never passes --retry to curl; 404 (even with curl exit 0)
+#    and cut downloads (curl exit 18) fail with plain download messages (never checksum mismatch);
+#    transient 503 retries in Python and succeeds.
+dl_fake_bin="$work/dl-fake-bin"
+dl_state="$work/dl-state"
+mkdir -p "$dl_fake_bin" "$dl_state"
+cat > "$dl_fake_bin/curl" <<'SH'
+#!/bin/sh
+set -eu
+out_file=""
+prev=""
+url=""
+for a in "$@"; do
+  case "$a" in
+    --retry) echo "unexpected --retry flag" >&2; exit 99 ;;
+  esac
+  if [ "$prev" = "-o" ]; then out_file="$a"; fi
+  prev="$a"
+  url="$a"
+done
+mode="$(cat "$DL_MODE_FILE")"
+case "$mode" in
+  404_exit0)
+    printf 'not found' > "$out_file"
+    printf '404'
+    exit 0
+    ;;
+  cut_exit18)
+    printf 'truncated' > "$out_file"
+    printf '200'
+    exit 18
+    ;;
+  503_then_200)
+    count=0
+    if [ -f "$DL_COUNT_FILE" ]; then count="$(cat "$DL_COUNT_FILE")"; fi
+    count=$((count + 1))
+    printf '%s' "$count" > "$DL_COUNT_FILE"
+    if [ "$count" -eq 1 ]; then
+      printf '503'
+      exit 22
+    fi
+    case "$url" in
+      */releases/download/*)
+        fname="$(basename "$url")"
+        cp "$DL_RELEASE_DIR/$fname" "$out_file"
+        printf '200'
+        exit 0
+        ;;
+      *)
+        printf '[{"tag_name":"qpk-v%s","draft":false,"prerelease":false}]' "$DL_VERSION" > "$out_file"
+        printf '200'
+        exit 0
+        ;;
+    esac
+    ;;
+  *)
+    echo "unknown mode: $mode" >&2
+    exit 98
+    ;;
+esac
+SH
+chmod +x "$dl_fake_bin/curl"
+
+# 7a. HTTP 404 with curl exit 0 fails with plain HTTP 404 message (never checksum mismatch).
+printf '404_exit0' > "$dl_state/mode"
+dl404_rc=0
+dl404_err=$(
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 \
+    HOME="$work/dl404-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+    DL_MODE_FILE="$dl_state/mode" \
+    sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh 2>&1
+) || dl404_rc=$?
+if [[ "$dl404_rc" -eq 0 ]]; then
+  echo "expected failure on HTTP 404" >&2
+  exit 1
+fi
+grep -Fq "HTTP 404" <<< "$dl404_err"
+if grep -Fq "checksum" <<< "$dl404_err"; then
+  echo "HTTP 404 must not turn into a checksum error: $dl404_err" >&2
+  exit 1
+fi
+
+# 7b. Cut download (curl exit 18) fails with plain curl exit 18 message (never checksum mismatch).
+printf 'cut_exit18' > "$dl_state/mode"
+dl18_rc=0
+dl18_err=$(
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 \
+    HOME="$work/dl18-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+    DL_MODE_FILE="$dl_state/mode" \
+    sh -s -- --version "$version" --no-modify-path < scripts/install-qpk.sh 2>&1
+) || dl18_rc=$?
+if [[ "$dl18_rc" -eq 0 ]]; then
+  echo "expected failure on cut download (exit 18)" >&2
+  exit 1
+fi
+grep -Fq "curl exited 18" <<< "$dl18_err"
+if grep -Fq "checksum" <<< "$dl18_err"; then
+  echo "cut download must not turn into a checksum error: $dl18_err" >&2
+  exit 1
+fi
+
+# 7c. Transient HTTP 503 retries in Python and succeeds (without passing --retry to curl);
+#     stops cleanly at key fingerprint check after downloading release.pem (proving both API
+#     resolution and asset fetch retried and succeeded without --retry).
+printf '503_then_200' > "$dl_state/mode"
+rm -f "$dl_state/count"
+dl503_rc=0
+dl503_err=$(
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 \
+    HOME="$work/dl503-home" PATH="$dl_fake_bin:/usr/bin:/bin" \
+    DL_MODE_FILE="$dl_state/mode" DL_COUNT_FILE="$dl_state/count" \
+    DL_RELEASE_DIR="$release" DL_VERSION="$version" \
+    sh -s -- --no-modify-path < scripts/install-qpk.sh 2>&1
+) || dl503_rc=$?
+if [[ "$dl503_rc" -eq 0 ]]; then
+  echo "expected test key fingerprint mismatch after download" >&2
+  exit 1
+fi
+grep -Fq "publisher key fingerprint mismatch" <<< "$dl503_err"
+test "$(cat "$dl_state/count")" -ge 3
 fi

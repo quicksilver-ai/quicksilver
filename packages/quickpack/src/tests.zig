@@ -13384,6 +13384,8 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
     }
 
     // 2. Real mid-file byte-range resume (`curl -C -` sends `Range: bytes=16384-` -> `206 Partial Content`).
+    //    With in-run transient retry (#1595 R1), a one-shot drop at 16384 bytes recovers inside
+    //    the same `installDepWithOptions` call via Range resume.
     {
         const store_b = try std.fmt.allocPrint(alloc, "{s}/store_b", .{root2});
         defer alloc.free(store_b);
@@ -13393,24 +13395,6 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
         const u_drop = try std.fmt.allocPrint(alloc, "{s}/__set__/drop16k", .{base_url});
         defer alloc.free(u_drop);
         alloc.free(try httpGet(alloc, io, u_drop));
-
-        // Attempt 1 drops TCP at 16384 bytes -> fails and leaves `.part` in `.partial/hf-<key>/`.
-        try std.testing.expectError(
-            fetcher.FetchError.Exited,
-            fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-                .target_triple = triple,
-                .store_root = store_b,
-                .hf_api_base = base_url,
-            }),
-        );
-
-        // Allow completion and clear log; attempt 2 must resume from byte 16384 via Range header.
-        const u_nd = try std.fmt.allocPrint(alloc, "{s}/__set__/nodrop", .{base_url});
-        defer alloc.free(u_nd);
-        alloc.free(try httpGet(alloc, io, u_nd));
-        const u_clr = try std.fmt.allocPrint(alloc, "{s}/__set__/clear_log", .{base_url});
-        defer alloc.free(u_clr);
-        alloc.free(try httpGet(alloc, io, u_clr));
 
         var le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
             .target_triple = triple,
@@ -13423,6 +13407,7 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
         defer alloc.free(u_log);
         const log_json = try httpGet(alloc, io, u_log);
         defer alloc.free(log_json);
+        try std.testing.expect(std.mem.indexOf(u8, log_json, "\"dropped_at\": 16384") != null);
         try std.testing.expect(std.mem.indexOf(u8, log_json, "\"range\": \"bytes=16384-\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, log_json, "\"status\": 206") != null);
 
@@ -13820,6 +13805,13 @@ test "quickpack.fetcher: transactional qpk install --weight resumes across delet
         \\    def _serve_bytes(self, data, drop_at=None):
         \\        rng = self.headers.get("Range")
         \\        if rng and rng.startswith("bytes="):
+        \\            if drop_at is not None:
+        \\                with LOCK:
+        \\                    STATE["log"].append({{"path": self.path, "range": rng, "status": 503}})
+        \\                self.send_response(503)
+        \\                self.send_header("Content-Length", "0")
+        \\                self.end_headers()
+        \\                return
         \\            start_s, end_s = rng[6:].strip().split("-", 1)
         \\            start = int(start_s)
         \\            end = int(end_s) if end_s else (len(data) - 1)
