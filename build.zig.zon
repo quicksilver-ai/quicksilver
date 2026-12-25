@@ -31,7 +31,9 @@
         "packages/quickweights",
         "scripts",
         "docs",
+        "LICENSE",
         "README.md",
+        "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
         .fsopen = .{ .path = "packages/fsopen" },
