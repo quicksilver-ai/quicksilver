@@ -27,6 +27,42 @@ fn fillBf16PseudoRandom(rng: *test_operands.Rng, dst_u16: []u16, dst_f32: []f32,
     }
 }
 
+/// Plants a dominant key spike on `dim_off..dim_off+32` so `dot(q_row, k_row) / sqrt(dk)` hits
+/// `target_logit` with a distinct `v_val` on `v_row[dim_off..dim_off+32]`.
+/// Combined with a competing secondary peak (opposite-sign `v_val`), this makes the f64 parity
+/// checks sensitive to a single dropped key (e.g. `key + 1 < n`) and to modest `qk_scale` errors.
+fn plantDominantKey(
+    q_u16: []u16,
+    q_f32: []f32,
+    k_u16: []u16,
+    k_f32: []f32,
+    v_u16: []u16,
+    v_f32: []f32,
+    dk: usize,
+    dim_off: usize,
+    target_logit: f32,
+    v_val: f32,
+) void {
+    const span: usize = 32;
+    std.debug.assert(dim_off + span <= dk);
+    const q_amp: f32 = 2.0;
+    const k_amp_raw: f32 = target_logit * @sqrt(@as(f32, @floatFromInt(dk))) / (@as(f32, @floatFromInt(span)) * q_amp);
+    const qb = qs.f32ToBf16(q_amp);
+    const qf = qs.bf16ToF32(qb);
+    const kb = qs.f32ToBf16(k_amp_raw);
+    const kf = qs.bf16ToF32(kb);
+    const vb = qs.f32ToBf16(v_val);
+    const vf = qs.bf16ToF32(vb);
+    for (dim_off..dim_off + span) |c| {
+        q_u16[c] = qb;
+        q_f32[c] = qf;
+        k_u16[c] = kb;
+        k_f32[c] = kf;
+        v_u16[c] = vb;
+        v_f32[c] = vf;
+    }
+}
+
 fn quantizeAffineGroup64(
     allocator: std.mem.Allocator,
     src_f32: []const f32,
@@ -152,6 +188,48 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
         fillBf16PseudoRandom(&rng, q_u16, q_f32, 0.8);
         fillBf16PseudoRandom(&rng, k_u16, k_f32, 0.8);
         fillBf16PseudoRandom(&rng, v_u16, v_f32, 0.8);
+
+        // Plant dominant last-valid and early-valid keys on the final query row of each KV group
+        // so f64 parity catches a dropped boundary key or scale error.
+        const gqa_dense = c.h / c.hkv;
+        const q_last = c.ql - 1;
+        const k_last = c.kl - 1;
+        const k_early: usize = if (c.causal and c.window > 0 and k_last + 1 > c.window) (k_last + 1 - c.window) else 0;
+        for (0..c.hkv) |hk| {
+            const hi = hk * gqa_dense;
+            const qr_off = (hi * c.ql + q_last) * c.dk;
+            const kl_off_k = (hk * c.kl + k_last) * c.dk;
+            const kl_off_v = (hk * c.kl + k_last) * c.dv;
+            const v_sign: f32 = if (hk % 2 == 0) 1.5 else -1.5;
+            if (k_early != k_last) {
+                const ke_off_k = (hk * c.kl + k_early) * c.dk;
+                const ke_off_v = (hk * c.kl + k_early) * c.dv;
+                plantDominantKey(
+                    q_u16[qr_off..][0..c.dk],
+                    q_f32[qr_off..][0..c.dk],
+                    k_u16[ke_off_k..][0..c.dk],
+                    k_f32[ke_off_k..][0..c.dk],
+                    v_u16[ke_off_v..][0..c.dv],
+                    v_f32[ke_off_v..][0..c.dv],
+                    c.dk,
+                    0,
+                    5.5,
+                    -v_sign,
+                );
+            }
+            plantDominantKey(
+                q_u16[qr_off..][0..c.dk],
+                q_f32[qr_off..][0..c.dk],
+                k_u16[kl_off_k..][0..c.dk],
+                k_f32[kl_off_k..][0..c.dk],
+                v_u16[kl_off_v..][0..c.dv],
+                v_f32[kl_off_v..][0..c.dv],
+                c.dk,
+                0,
+                8.0,
+                v_sign,
+            );
+        }
 
         const q_op = try case.input("q", .bfloat16, &.{ 1, @intCast(c.h), @intCast(c.ql), @intCast(c.dk) }, .{
             .layout = .packed_no_contract,
@@ -341,10 +419,6 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
     const q_f32 = try allocator.alloc(f32, h * w * d);
     defer allocator.free(q_f32);
     fillBf16PseudoRandom(&rng, q_u16, q_f32, 0.7);
-    const q_op = try case.input("q", .bfloat16, &.{ 1, @intCast(h), @intCast(w), @intCast(d) }, .{
-        .layout = .packed_no_contract,
-        .set = .{ .literal_u16 = q_u16 },
-    });
 
     const k_packed_u16 = try allocator.alloc(u16, hkv * n_slots * d);
     defer allocator.free(k_packed_u16);
@@ -356,6 +430,46 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
     defer allocator.free(v_packed_f32);
     fillBf16PseudoRandom(&rng, k_packed_u16, k_packed_f32, 0.7);
     fillBf16PseudoRandom(&rng, v_packed_u16, v_packed_f32, 0.7);
+
+    // Build a non-trivial branching verify tree for W=16 nodes (depths 0..7) before planting
+    // dominant keys so each target verify-tree leaf key (`n - 1`) carries strong softmax mass.
+    const maxd_cols: usize = @as(usize, max_depth) + 1;
+    var paths_i32: [w * maxd_cols]i32 = @splat(0);
+    var depths_i32: [w]i32 = undefined;
+    for (0..w) |node| {
+        const dep: usize = node % maxd_cols;
+        depths_i32[node] = @intCast(dep);
+        for (0..dep + 1) |lvl| {
+            // Relative physical slot offset from `committed` (resolved by TreePathResolver as `committed + paths[...]`).
+            paths_i32[node * maxd_cols + lvl] = @intCast((node + lvl * 3) % w);
+        }
+    }
+
+    // Plant competing dominant keys on orthogonal 32-dim subspaces for shallow (`node=0`, leaf=580)
+    // and deep (`node=7`, leaf=592) verify-tree nodes so f64 parity catches dropped last keys
+    // (e.g. `key + 1 < n` in `lane_tail`) and `+5%` `qk_scale` errors across both `partial` and `tail`.
+    const leaf0_slot: usize = @as(usize, committed) + @as(usize, @intCast(paths_i32[0]));
+    const leaf7_slot: usize = @as(usize, committed) + @as(usize, @intCast(paths_i32[7 * maxd_cols + 7]));
+    for (0..hkv) |hk| {
+        const hi = hk * gqa;
+        const v_sign: f32 = if (hk % 2 == 0) 1.5 else -1.5;
+        const q0_off = (hi * w + 0) * d;
+        const kp_off = (hk * n_slots + 7) * d; // inside first CK=512 partial chunk
+        const kl0_off = (hk * n_slots + leaf0_slot) * d;
+        plantDominantKey(q_u16[q0_off..][0..d], q_f32[q0_off..][0..d], k_packed_u16[kp_off..][0..d], k_packed_f32[kp_off..][0..d], v_packed_u16[kp_off..][0..d], v_packed_f32[kp_off..][0..d], d, 0, 5.5, -v_sign);
+        plantDominantKey(q_u16[q0_off..][0..d], q_f32[q0_off..][0..d], k_packed_u16[kl0_off..][0..d], k_packed_f32[kl0_off..][0..d], v_packed_u16[kl0_off..][0..d], v_packed_f32[kl0_off..][0..d], d, 0, 8.0, v_sign);
+
+        const q7_off = (hi * w + 7) * d;
+        const kt_off = (hk * n_slots + 515) * d; // inside tail chunk `[512..committed)`
+        const kl7_off = (hk * n_slots + leaf7_slot) * d;
+        plantDominantKey(q_u16[q7_off..][0..d], q_f32[q7_off..][0..d], k_packed_u16[kt_off..][0..d], k_packed_f32[kt_off..][0..d], v_packed_u16[kt_off..][0..d], v_packed_f32[kt_off..][0..d], d, 32, 5.5, -v_sign);
+        plantDominantKey(q_u16[q7_off..][0..d], q_f32[q7_off..][0..d], k_packed_u16[kl7_off..][0..d], k_packed_f32[kl7_off..][0..d], v_packed_u16[kl7_off..][0..d], v_packed_f32[kl7_off..][0..d], d, 32, 8.0, v_sign);
+    }
+
+    const q_op = try case.input("q", .bfloat16, &.{ 1, @intCast(h), @intCast(w), @intCast(d) }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = q_u16 },
+    });
 
     // Build strided KV backing storage with NaN guard padding in stride gaps.
     const kb_host = try allocator.alloc(u16, hkv * n_slots * row_stride);
@@ -387,18 +501,6 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
     v_t.shape = k_t.shape;
     v_t.strides = k_t.strides;
 
-    // Build a non-trivial branching verify tree for W=16 nodes (depths 0..7).
-    const maxd_cols: usize = @as(usize, max_depth) + 1;
-    var paths_i32: [w * maxd_cols]i32 = @splat(0);
-    var depths_i32: [w]i32 = undefined;
-    for (0..w) |node| {
-        const dep: usize = node % maxd_cols;
-        depths_i32[node] = @intCast(dep);
-        for (0..dep + 1) |lvl| {
-            // Relative physical slot offset from `committed` (resolved by TreePathResolver as `committed + paths[...]`).
-            paths_i32[node * maxd_cols + lvl] = @intCast((node + lvl * 3) % w);
-        }
-    }
     const paths_op = try case.indices("paths", &.{ @intCast(w), @intCast(maxd_cols) }, .{
         .lo = 0,
         .hi = @intCast(w),
@@ -569,6 +671,31 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
         defer allocator.free(q_f32);
         fillBf16PseudoRandom(&rng, q_u16, q_f32, 0.8);
 
+        const k_raw_u16 = try allocator.alloc(u16, hkv * c.tk * c.dk);
+        defer allocator.free(k_raw_u16);
+        const k_raw_f32 = try allocator.alloc(f32, hkv * c.tk * c.dk);
+        defer allocator.free(k_raw_f32);
+        const v_raw_u16 = try allocator.alloc(u16, hkv * c.tk * c.dk);
+        defer allocator.free(v_raw_u16);
+        const v_raw_f32 = try allocator.alloc(f32, hkv * c.tk * c.dk);
+        defer allocator.free(v_raw_f32);
+        fillBf16PseudoRandom(&rng, k_raw_u16, k_raw_f32, 1.0);
+        fillBf16PseudoRandom(&rng, v_raw_u16, v_raw_f32, 1.0);
+
+        // Plant dominant last-causal and early-split keys (opposite signs across KV heads to keep
+        // heads distinct for the `next_head` planted control) before affine quantization.
+        const qi_last: usize = @as(usize, c.tq) - 1;
+        const k_last: usize = c.tk - 1;
+        for (0..hkv) |hk| {
+            const hi = hk * gqa;
+            const qr_off = (hi * c.tq + qi_last) * c.dk;
+            const ke_off = (hk * c.tk + 7) * c.dk;
+            const kl_off = (hk * c.tk + k_last) * c.dk;
+            const v_sign: f32 = if (hk % 2 == 0) 1.5 else -1.5;
+            plantDominantKey(q_u16[qr_off..][0..c.dk], q_f32[qr_off..][0..c.dk], k_raw_u16[ke_off..][0..c.dk], k_raw_f32[ke_off..][0..c.dk], v_raw_u16[ke_off..][0..c.dk], v_raw_f32[ke_off..][0..c.dk], c.dk, 0, 5.5, -v_sign);
+            plantDominantKey(q_u16[qr_off..][0..c.dk], q_f32[qr_off..][0..c.dk], k_raw_u16[kl_off..][0..c.dk], k_raw_f32[kl_off..][0..c.dk], v_raw_u16[kl_off..][0..c.dk], v_raw_f32[kl_off..][0..c.dk], c.dk, 0, 8.0, v_sign);
+        }
+
         // Pack `q_padded [HKV, 16, DK]` with row layout `g * tq + qi`.
         const qp_u16 = try allocator.alloc(u16, hkv * m_pad * c.dk);
         defer allocator.free(qp_u16);
@@ -589,17 +716,6 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
             .layout = .packed_no_contract,
             .set = .{ .literal_u16 = qp_u16 },
         });
-
-        const k_raw_u16 = try allocator.alloc(u16, hkv * c.tk * c.dk);
-        defer allocator.free(k_raw_u16);
-        const k_raw_f32 = try allocator.alloc(f32, hkv * c.tk * c.dk);
-        defer allocator.free(k_raw_f32);
-        const v_raw_u16 = try allocator.alloc(u16, hkv * c.tk * c.dk);
-        defer allocator.free(v_raw_u16);
-        const v_raw_f32 = try allocator.alloc(f32, hkv * c.tk * c.dk);
-        defer allocator.free(v_raw_f32);
-        fillBf16PseudoRandom(&rng, k_raw_u16, k_raw_f32, 1.0);
-        fillBf16PseudoRandom(&rng, v_raw_u16, v_raw_f32, 1.0);
 
         const kq_data = try quantizeAffineGroup64(allocator, k_raw_f32, hkv, c.tk, c.dk, c.bits);
         defer allocator.free(kq_data.packed_u32);
@@ -849,6 +965,19 @@ test "gpu: quickgroup-attn PR-10 BF16 sparse block batch (b_cap<=10 & b_cap<=5 s
         hist_v_f32[bi] = try allocator.alloc(f32, hkv * hist_cap * d);
         fillBf16PseudoRandom(&rng, hist_k_u16[bi], hist_k_f32[bi], 0.7);
         fillBf16PseudoRandom(&rng, hist_v_u16[bi], hist_v_f32[bi], 0.7);
+        if (bi == 0) {
+            // Plant dominant last-tail key (`new_k[1]`) and selected history key (`hist_k[0][0]`)
+            // on lane 0 row 1 so f64 parity catches a dropped tail or block key.
+            for (0..hkv) |hk| {
+                const head = hk * gqa;
+                const qr_off = (head * m_chunk + 1) * d;
+                const nk_off = (hk * m_chunk + 1) * d;
+                const hk_off = (hk * hist_cap + 0) * d;
+                const v_sign: f32 = if (hk % 2 == 0) 1.5 else -1.5;
+                plantDominantKey(qb_u16[qr_off..][0..d], qb_f32[qr_off..][0..d], hist_k_u16[0][hk_off..][0..d], hist_k_f32[0][hk_off..][0..d], hist_v_u16[0][hk_off..][0..d], hist_v_f32[0][hk_off..][0..d], d, 0, 5.5, -v_sign);
+                plantDominantKey(qb_u16[qr_off..][0..d], qb_f32[qr_off..][0..d], nkb_u16[nk_off..][0..d], nkb_f32[nk_off..][0..d], nvb_u16[nk_off..][0..d], nvb_f32[nk_off..][0..d], d, 0, 8.0, v_sign);
+            }
+        }
         var nm_k: [8]u8 = undefined;
         var nm_v: [8]u8 = undefined;
         const sk = std.fmt.bufPrint(&nm_k, "tk{d}", .{bi}) catch unreachable;
@@ -1359,6 +1488,21 @@ test "gpu: quickgroup-attn PR-11 NAX 256-Q8 SDPA (WM=4/2 + 2-pass) and Flash-INT
         fillBf16PseudoRandom(&rng, k_u16, k_f32, 0.8);
         fillBf16PseudoRandom(&rng, v_u16, v_f32, 0.8);
         fillBf16PseudoRandom(&rng, sinks_u16, sinks_f32, 1.2);
+        {
+            const gqa_q8 = h / hkv;
+            const q_last = c.ql - 1;
+            const k_last = c.kl - 1;
+            const k_early: usize = if (c.window > 0 and k_last + 1 > c.window) (k_last + 1 - c.window) else 0;
+            for (0..hkv) |hk| {
+                const hi = hk * gqa_q8;
+                const qr_off = (hi * c.ql + q_last) * d;
+                const ke_off = (hk * c.kl + k_early) * d;
+                const kl_off = (hk * c.kl + k_last) * d;
+                const v_sign: f32 = if (hk % 2 == 0) 1.5 else -1.5;
+                plantDominantKey(q_u16[qr_off..][0..d], q_f32[qr_off..][0..d], k_u16[ke_off..][0..d], k_f32[ke_off..][0..d], v_u16[ke_off..][0..d], v_f32[ke_off..][0..d], d, 0, 5.5, -v_sign);
+                plantDominantKey(q_u16[qr_off..][0..d], q_f32[qr_off..][0..d], k_u16[kl_off..][0..d], k_f32[kl_off..][0..d], v_u16[kl_off..][0..d], v_f32[kl_off..][0..d], d, 0, 8.0, v_sign);
+            }
+        }
 
         const qi_host = try allocator.alloc(i8, h * c.ql * d);
         defer allocator.free(qi_host);
@@ -1477,6 +1621,20 @@ test "gpu: quickgroup-attn PR-11 NAX 256-Q8 SDPA (WM=4/2 + 2-pass) and Flash-INT
         fillBf16PseudoRandom(&rng, q_u16, q_f32, 0.8);
         fillBf16PseudoRandom(&rng, k_u16, k_f32, 0.8);
         fillBf16PseudoRandom(&rng, v_u16, v_f32, 0.8);
+        {
+            const gqa_f8 = h / kvh;
+            const q_last = lq - 1;
+            const k_last = seq_len - 1;
+            for (0..kvh) |hk| {
+                const hi = hk * gqa_f8;
+                const qr_off = (hi * lq + q_last) * d;
+                const ke_off = (hk * seq_len + 0) * d;
+                const kl_off = (hk * seq_len + k_last) * d;
+                const v_sign: f32 = if (hk % 2 == 0) 1.5 else -1.5;
+                plantDominantKey(q_u16[qr_off..][0..d], q_f32[qr_off..][0..d], k_u16[ke_off..][0..d], k_f32[ke_off..][0..d], v_u16[ke_off..][0..d], v_f32[ke_off..][0..d], d, 0, 5.5, -v_sign);
+                plantDominantKey(q_u16[qr_off..][0..d], q_f32[qr_off..][0..d], k_u16[kl_off..][0..d], k_f32[kl_off..][0..d], v_u16[kl_off..][0..d], v_f32[kl_off..][0..d], d, 0, 8.0, v_sign);
+            }
+        }
 
         const vm_f32 = try allocator.alloc(f32, kvh * d);
         defer allocator.free(vm_f32);

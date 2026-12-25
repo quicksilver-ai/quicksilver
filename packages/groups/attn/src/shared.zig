@@ -3,7 +3,6 @@
 //! and analytical float64 reference evaluators for `quickgroup-attn`.
 
 const std = @import("std");
-const attn_abi = @import("quickgroup_attn_msl").attn_abi;
 
 /// Apple10 / Metal 4 NAX threadgroup SRAM ceiling (`#488`).
 pub const TGP_SRAM_LIMIT_BYTES: usize = 16 * 1024;
@@ -33,9 +32,6 @@ pub const DenseNaxFlags = struct {
     pub const ALIGN_Q: u32 = 1 << 4;
     pub const ALIGN_K: u32 = 1 << 5;
 };
-
-pub const QsAttnDenseNaxParams = attn_abi.QsAttnDenseNaxParams;
-pub const QsAttnLanePartialParams = attn_abi.QsAttnLanePartialParams;
 
 pub fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;

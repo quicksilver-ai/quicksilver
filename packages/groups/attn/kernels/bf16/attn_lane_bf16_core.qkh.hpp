@@ -19,6 +19,33 @@
 
 namespace qs_hooks {
 
+struct AttnLanePartialLoaderD256 {
+    QS_STATIC_CONSTEXPR int kD = 256;
+    QS_STATIC_CONSTEXPR int kCK = 512;
+    QS_STATIC_CONSTEXPR int kTK = 64;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 x, QS_CONST_REF(CtxT) ctx) {
+        (void)x;
+        return ctx.qs__op_q[(size_t)ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device bfloat* q_ptr(QS_CONST_REF(Bindings) b) {
+        return reinterpret_cast<const device bfloat*>(b.qs__op_q);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device bfloat* k_ptr(QS_CONST_REF(Bindings) b) {
+        return reinterpret_cast<const device bfloat*>(b.qs__op_k);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device bfloat* v_ptr(QS_CONST_REF(Bindings) b) {
+        return reinterpret_cast<const device bfloat*>(b.qs__op_v);
+    }
+#endif
+};
+
 struct AttnLaneTailLoaderD256 {
     QS_STATIC_CONSTEXPR int kD = 256;
     QS_STATIC_CONSTEXPR int kCK = 512;
@@ -94,6 +121,162 @@ struct AttnLanePartialStore {
 } // namespace qs_hooks
 
 namespace qs_cores {
+
+/// Lane BF16 prefix partial core (`0 B` SMEM, both `matmul2d` operands in device/register memory,
+/// `.minimal_u16` profile so 16-bit lane/sg attrs match AGX hardware registers).
+/// Grid: `(hkv, ca, ceilDiv(sga, sg))`, TG: `(sg * 32, 1, 1)`.
+struct AttnLanePartialBf16Core {
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_U16_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        using namespace metal;
+        using namespace mpp::tensor_ops;
+
+        typedef typename Binding::in_t::prologue_t TileOps;
+        typedef typename Binding::in_t::node_t Loader;
+        typedef typename Binding::store_t Store;
+
+        constexpr int D = Loader::kD;
+        constexpr int CK = Loader::kCK;
+        constexpr int TK = Loader::kTK;
+
+        const ushort lane = ushort(QS_HW_LANE_ID());
+        const ushort sg = ushort(QS_HW_WARP_ID());
+        const uint3 tgid = qs_tgid3;
+
+        const int tile = int(tgid.z) * p.qs__op_sg + int(sg);
+        if (tile >= p.qs__op_sga) return;
+        const uint hk = tgid.x;
+        const uint c = tgid.y;
+        const int rp = 16 * p.qs__op_sga;
+
+        const int64_t k_sh = TileOps::unpack_i64(p.qs__op_k_sh_lo, p.qs__op_k_sh_hi);
+        const int64_t k_ss = TileOps::unpack_i64(p.qs__op_k_ss_lo, p.qs__op_k_ss_hi);
+        const int64_t v_sh = TileOps::unpack_i64(p.qs__op_v_sh_lo, p.qs__op_v_sh_hi);
+        const int64_t v_ss = TileOps::unpack_i64(p.qs__op_v_ss_lo, p.qs__op_v_ss_hi);
+
+        const short qid = short(lane >> 2);
+        const short fm = (qid & 4) | short((lane >> 1) & 3);
+        const short fn = ((qid & 2) | short(lane & 1)) * 4;
+        const int r0 = tile * 16 + fm;
+        const int r1 = r0 + 8;
+        const int n0 = (r0 < p.qs__op_gqa * p.qs__op_nq) ? p.qs__op_L : 0;
+        const int n1 = (r1 < p.qs__op_gqa * p.qs__op_nq) ? p.qs__op_L : 0;
+
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ(
+            const_cast<device bfloat*>(Loader::q_ptr(b)) + int64_t(hk) * p.qs__op_gqa * p.qs__op_nq * D,
+            dextents<int32_t, 2>(D, p.qs__op_gqa * p.qs__op_nq));
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK(
+            const_cast<device bfloat*>(Loader::k_ptr(b)) + int64_t(hk) * k_sh,
+            dextents<int32_t, 2>(D, p.qs__op_L),
+            array<int32_t, 2>({1, int32_t(k_ss)}));
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tV(
+            const_cast<device bfloat*>(Loader::v_ptr(b)) + int64_t(hk) * v_sh,
+            dextents<int32_t, 2>(D, p.qs__op_L),
+            array<int32_t, 2>({1, int32_t(v_ss)}));
+
+        using p_tensor = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+        constexpr auto dS = matmul2d_descriptor(16, TK, D, false, true, false, matmul2d_descriptor::mode::multiply);
+        constexpr auto dO = matmul2d_descriptor(16, 128, TK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<dS, execution_simdgroup> opS;
+        matmul2d<dO, execution_simdgroup> opO;
+
+        auto aQ = tQ.slice(0, tile * 16);
+        auto bV0 = tV.slice(0, 0);
+        auto Olo = opO.template get_destination_cooperative_tensor<p_tensor, decltype(bV0), float>();
+        auto Ohi = opO.template get_destination_cooperative_tensor<p_tensor, decltype(bV0), float>();
+        for (int i = 0; i < 64; ++i) {
+            Olo[i] = 0.0f;
+            Ohi[i] = 0.0f;
+        }
+
+        float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+        const int kbeg = int(c) * CK;
+        const int kend = min(kbeg + CK, p.qs__op_L);
+        for (int kt = kbeg; kt < kend; kt += TK) {
+            auto bK = tK.slice(0, kt);
+            auto S = opS.template get_destination_cooperative_tensor<decltype(aQ), decltype(bK), float>();
+            opS.run(aQ, bK, S);
+
+            float s[TK / 2];
+            for (int i = 0; i < TK / 2; ++i) {
+                const int key = kt + (i >> 3) * 16 + fn + (i & 3);
+                s[i] = (key < ((i & 4) ? n1 : n0)) ? (S[i] * p.qs__op_scale) : -INFINITY;
+            }
+
+            float x0 = -INFINITY, x1 = -INFINITY;
+            for (int i = 0; i < TK / 2; ++i) {
+                if (i & 4) x1 = max(x1, s[i]);
+                else x0 = max(x0, s[i]);
+            }
+            x0 = max(x0, simd_shuffle_xor(x0, ushort(1)));
+            x0 = max(x0, simd_shuffle_xor(x0, ushort(8)));
+            x1 = max(x1, simd_shuffle_xor(x1, ushort(1)));
+            x1 = max(x1, simd_shuffle_xor(x1, ushort(8)));
+
+            const float nm0 = max(m0, x0), nm1 = max(m1, x1);
+            const float f0 = qs_softmax_rescale_tile_fast_f32(x0, m0, nm0);
+            const float f1 = qs_softmax_rescale_tile_fast_f32(x1, m1, nm1);
+
+            float prob[TK / 2];
+            for (int i = 0; i < TK / 2; ++i) {
+                prob[i] = qs_softmax_prob_fast_f32(s[i], (i & 4) ? nm1 : nm0);
+            }
+
+            float y0 = 0.0f, y1 = 0.0f;
+            for (int blk = 0; blk < TK / 16; ++blk) {
+                y0 += (prob[blk * 8] + prob[blk * 8 + 1]) + (prob[blk * 8 + 2] + prob[blk * 8 + 3]);
+                y1 += (prob[blk * 8 + 4] + prob[blk * 8 + 5]) + (prob[blk * 8 + 6] + prob[blk * 8 + 7]);
+            }
+            y0 += simd_shuffle_xor(y0, ushort(1));
+            y0 += simd_shuffle_xor(y0, ushort(8));
+            y1 += simd_shuffle_xor(y1, ushort(1));
+            y1 += simd_shuffle_xor(y1, ushort(8));
+
+            if (x0 != -INFINITY) { l0 = l0 * f0 + y0; m0 = nm0; }
+            if (x1 != -INFINITY) { l1 = l1 * f1 + y1; m1 = nm1; }
+
+            auto Pc = opS.template get_destination_cooperative_tensor<decltype(aQ), decltype(bK), half>();
+            for (int i = 0; i < TK / 2; ++i) Pc[i] = half(prob[i]);
+            auto Pin = opO.template get_left_input_cooperative_tensor<half, bfloat, float>(Pc);
+            for (int i = 0; i < 64; ++i) {
+                const float f = (i & 4) ? f1 : f0;
+                Olo[i] *= f;
+                Ohi[i] *= f;
+            }
+
+            auto bVlo = tV.slice(0, kt);
+            auto bVhi = tV.slice(128, kt);
+            opO.run(Pin, bVlo, Olo);
+            opO.run(Pin, bVhi, Ohi);
+        }
+
+        device float* PO = Store::po_ptr(b);
+        device float* PM = Store::pm_ptr(b);
+        device float* PL = Store::pl_ptr(b);
+
+        const int64_t base = (int64_t(hk) * p.qs__op_nch + int64_t(c)) * rp;
+        for (int q = 0; q < 16; ++q) {
+            device float* dst = PO + (base + tile * 16 + fm + (q & 1) * 8) * D + (q >> 1) * 16 + fn;
+            *(device float4*)dst = float4(Olo[4 * q], Olo[4 * q + 1], Olo[4 * q + 2], Olo[4 * q + 3]);
+            *(device float4*)(dst + 128) = float4(Ohi[4 * q], Ohi[4 * q + 1], Ohi[4 * q + 2], Ohi[4 * q + 3]);
+        }
+        if ((lane & 9) == 0) {
+            PM[base + r0] = m0;
+            PL[base + r0] = l0;
+            PM[base + r1] = m1;
+            PL[base + r1] = l1;
+        }
+#else
+        (void)b;
+        (void)p;
+#endif
+    }
+};
 
 /// Lane BF16 verify-tree tail core (`10,240 B <= 16 KiB` SMEM, zero mixed device/threadgroup `matmul2d` per `#488`).
 /// `qT` is hoisted once before the `kt` loop (`-11.1%` vs standalone on M5 Ultra).

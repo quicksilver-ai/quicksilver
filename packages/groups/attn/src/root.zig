@@ -4,14 +4,12 @@
 //!
 //! Single-owner header and graph package: hosts `packages/groups/attn/kernels/**/*.qkh.hpp`
 //! (loaded by `qs-fusion-gen --device-msl` under the `attn/` include prefix), owns all
-//! 26 canonical attention KGDAG graphs (`graphs.zig`), retains the 3 standalone `#1590`
-//! M5 Ultra speed-exception kernels (`msl.zig`), and provides typed `op_contract`-gated
+//! 29 canonical attention KGDAG graphs (`graphs.zig`), and provides typed `op_contract`-gated
 //! runtime dispatchers (`bf16.zig`, `int8.zig`).
 
 const std = @import("std");
 const units = @import("units");
 
-pub const msl = @import("quickgroup_attn_msl");
 pub const graphs = @import("graphs.zig");
 pub const shared = @import("shared.zig");
 pub const bf16 = @import("bf16.zig");
@@ -34,8 +32,8 @@ pub fn source(comptime name: []const u8) []const u8 {
     @compileError("kernel unit not in KERNEL_UNITS: " ++ name);
 }
 
-pub const EXPECTED_DEV_GRAPH_COUNT: usize = 26;
-pub const EXPECTED_AOT_GRAPH_COUNT: usize = 26;
+pub const EXPECTED_DEV_GRAPH_COUNT: usize = 29;
+pub const EXPECTED_AOT_GRAPH_COUNT: usize = 29;
 
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");

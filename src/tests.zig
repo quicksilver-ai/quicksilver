@@ -8969,8 +8969,6 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expectEqual(mu.get(id).modes[0], mu.primaryMode(id));
     }
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_kernel") == null);
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_dense_nax_bf16).source, .precise));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_lane_bf16).source, .mlx_safe));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .mlx_safe));
 
     // PR 0b (#922): every migrated Metal unit inlines qs_kernel.h with no unexpanded include marker,
@@ -8981,8 +8979,6 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         .kg_ops_layout,
         .kg_ops_matmul_mlx,
         .kg_ops_sdpa,
-        .kg_attn_dense_nax_bf16,
-        .kg_attn_lane_bf16,
         .qs_mlx_nax_splitk_accum,
     }) |uid| {
         const src = mu.get(uid).source;

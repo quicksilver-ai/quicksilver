@@ -486,13 +486,6 @@ fn freeAudits(allocator: std.mem.Allocator, audits: []KernelAudit) void {
     allocator.free(audits);
 }
 
-fn findAudit(audits: []const KernelAudit, name: []const u8) ?KernelAudit {
-    for (audits) |a| {
-        if (std.mem.eql(u8, a.name, name)) return a;
-    }
-    return null;
-}
-
 test "quickgroup-attn: manifests, NOTICE attributions, KGDAG headers, and #488 non-mixed matmul2d check" {
     const allocator = std.testing.allocator;
     try std.testing.expect(std.mem.indexOf(u8, attn.PACKAGE_MANIFEST, "name: quickgroup-attn") != null);
@@ -520,8 +513,8 @@ test "quickgroup-attn: manifests, NOTICE attributions, KGDAG headers, and #488 n
     try std.testing.expect(std.mem.indexOf(u8, qkv_src, "qk.run(q0, t0") == null);
     try std.testing.expect(std.mem.indexOf(u8, qkv_src, "qk.run(qT, tk_sub, page_scores)") != null);
 
-    // All 26 KGDAG graphs validate under KGDAG rules, use `attn/` headers, obey <= 16 KiB SMEM & < 31 buffers,
-    // and match declared KernelGroup / MathMode counts (3 standalone #1590 exceptions live in `msl.zig`).
+    // All 29 KGDAG graphs validate under KGDAG rules, use `attn/` headers, obey <= 16 KiB SMEM & < 31 buffers,
+    // and match declared KernelGroup / MathMode counts.
     try std.testing.expectEqual(attn.EXPECTED_DEV_GRAPH_COUNT, graphs.DEVICE_SMOKE_GRAPHS.len);
     try std.testing.expectEqual(attn.EXPECTED_AOT_GRAPH_COUNT, graphs.PHASE1_AOT_MATRIX.len);
 
@@ -553,17 +546,20 @@ test "quickgroup-attn: manifests, NOTICE attributions, KGDAG headers, and #488 n
         }
     }
     try std.testing.expectEqual(@as(usize, 2), n_qwen4);
-    try std.testing.expectEqual(@as(usize, 21), n_attn);
-    try std.testing.expectEqual(@as(usize, 3), n_attn_precise);
+    try std.testing.expectEqual(@as(usize, 22), n_attn);
+    try std.testing.expectEqual(@as(usize, 5), n_attn_precise);
 }
 
-test "quickgroup-attn: generated KGDAG Metal units and #1590 standalone units preserve exact SMEM budgets, math modes, and mutant checks" {
+test "quickgroup-attn: generated KGDAG Metal units preserve exact SMEM budgets, math modes, and mutant checks" {
     const allocator = std.testing.allocator;
 
-    // Exact static TG SRAM budgets across all 24 attn-group KGDAG graphs.
+    // Exact static TG SRAM budgets across all 27 attn-group KGDAG graphs.
     try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_dense_nax_bf16_dk128_dv128_wn1.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 8192), graphs.graph_attn_dense_nax_bf16_dk128_dv128_wn2.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_dense_nax_bf16_dk192_dv128_wn1.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 8192), graphs.graph_attn_dense_nax_bf16_dk192_dv128_wn2.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 8192), graphs.graph_attn_dense_nax_bf16_dk256_dv256_wn2.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_lane_partial_d256_bf16.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 10240), graphs.graph_attn_lane_tail_d256_bf16.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_lane_merge_d256_bf16.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_split_merge_d128_bf16.single.map.smem_bytes);
@@ -586,30 +582,13 @@ test "quickgroup-attn: generated KGDAG Metal units and #1590 standalone units pr
     try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_flash_int8_d128_bf16.single.map.smem_bytes);
     try std.testing.expectEqual(@as(u32, 0), graphs.graph_attn_flash_int8_d128_f16.single.map.smem_bytes);
 
-    // Audit the 3 retained standalone `#1590` exception kernels directly from embedded MSL.
-    {
-        const dense_audits = try auditMslUnit(allocator, attn.msl.DENSE_NAX_UNIT_MSL);
-        defer freeAudits(allocator, dense_audits);
-        try std.testing.expectEqual(@as(usize, 2), dense_audits.len);
-        const a192 = findAudit(dense_audits, "qs_attn_dense_nax_bf16_dk192_dv128_wn2") orelse return error.MissingAuditEntry;
-        const a256 = findAudit(dense_audits, "qs_attn_dense_nax_bf16_dk256_dv256_wn2") orelse return error.MissingAuditEntry;
-        try std.testing.expectEqual(@as(usize, 8192), a192.tgp_bytes);
-        try std.testing.expectEqual(@as(usize, 8192), a256.tgp_bytes);
-        try std.testing.expectEqual(@as(usize, 8), a192.buffer_count);
-        try std.testing.expectEqual(@as(usize, 8), a256.buffer_count);
-
-        const lane_audits = try auditMslUnit(allocator, attn.msl.LANE_UNIT_MSL);
-        defer freeAudits(allocator, lane_audits);
-        try std.testing.expectEqual(@as(usize, 1), lane_audits.len);
-        const ap = findAudit(lane_audits, "qs_attn_lane_partial_d256_bf16") orelse return error.MissingAuditEntry;
-        try std.testing.expectEqual(@as(usize, 0), ap.tgp_bytes);
-        try std.testing.expectEqual(@as(usize, 7), ap.buffer_count);
-    }
-
     // Exact math modes: `.precise` for BF16 dense NAX SDPA, `.mlx_safe` for all other attn graphs.
     try std.testing.expectEqual(qs.MathMode.precise, fusion_gen.attn_dense_nax_bf16_dk128_dv128_wn1_metal_math_mode);
     try std.testing.expectEqual(qs.MathMode.precise, fusion_gen.attn_dense_nax_bf16_dk128_dv128_wn2_metal_math_mode);
     try std.testing.expectEqual(qs.MathMode.precise, fusion_gen.attn_dense_nax_bf16_dk192_dv128_wn1_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.precise, fusion_gen.attn_dense_nax_bf16_dk192_dv128_wn2_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.precise, fusion_gen.attn_dense_nax_bf16_dk256_dv256_wn2_metal_math_mode);
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_lane_partial_d256_bf16_metal_math_mode);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_lane_tail_d256_bf16_metal_math_mode);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_lane_merge_d256_bf16_metal_math_mode);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, fusion_gen.attn_qkv_packed_d128_b4_g64_bf16_metal_math_mode);
@@ -970,12 +949,15 @@ test "quickgroup-attn: PR-10 sparse block batch and PR-11 INT8 validation & CPU 
     }
 }
 
-test "quickgroup-attn (#519 D1): retained #1590 standalone launch ABI structs are single-owner Zig-generated" {
-    const msl = attn.msl;
-    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_DENSE_NAX_BF16_SOURCE, "struct QsAttnDenseNaxParams") == null);
-    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_LANE_BF16_SOURCE, "struct QsAttnLanePartialParams") == null);
-    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_LANE_BF16_SOURCE, "qs_attn_lane_tail_d256_bf16") == null);
-    try std.testing.expect(std.mem.indexOf(u8, msl.LANE_UNIT_MSL, "struct QsAttnLaneTailParams") == null);
-    try std.testing.expect(std.mem.indexOf(u8, msl.DENSE_NAX_UNIT_MSL, msl.attn_abi.DENSE_NAX_MSL_HEADER) != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl.LANE_UNIT_MSL, msl.attn_abi.LANE_MSL_HEADER) != null);
+test "quickgroup-attn (#1590): dk192_wn2, dk256_wn2, and lane_partial KGDAG graphs use minimal_u16 while wn1 and dk128_wn2 keep minimal" {
+    try std.testing.expectEqual(fusion.contract.MetalAttrProfile.minimal, graphs.graph_attn_dense_nax_bf16_dk128_dv128_wn1.single.map.metal_attrs);
+    try std.testing.expectEqual(fusion.contract.MetalAttrProfile.minimal, graphs.graph_attn_dense_nax_bf16_dk128_dv128_wn2.single.map.metal_attrs);
+    try std.testing.expectEqual(fusion.contract.MetalAttrProfile.minimal, graphs.graph_attn_dense_nax_bf16_dk192_dv128_wn1.single.map.metal_attrs);
+    try std.testing.expectEqual(fusion.contract.MetalAttrProfile.minimal_u16, graphs.graph_attn_dense_nax_bf16_dk192_dv128_wn2.single.map.metal_attrs);
+    try std.testing.expectEqual(fusion.contract.MetalAttrProfile.minimal_u16, graphs.graph_attn_dense_nax_bf16_dk256_dv256_wn2.single.map.metal_attrs);
+    try std.testing.expectEqual(fusion.contract.MetalAttrProfile.minimal_u16, graphs.graph_attn_lane_partial_d256_bf16.single.map.metal_attrs);
+
+    try std.testing.expect(std.mem.indexOf(u8, fusion_gen.attn_dense_nax_bf16_dk192_dv128_wn2_metal_msl, "QS_METAL_MIN_U16_ATTRS") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fusion_gen.attn_dense_nax_bf16_dk256_dv256_wn2_metal_msl, "QS_METAL_MIN_U16_ATTRS") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fusion_gen.attn_lane_partial_d256_bf16_metal_msl, "QS_METAL_MIN_U16_ATTRS") != null);
 }

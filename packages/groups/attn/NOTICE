@@ -8,8 +8,8 @@ MLX (https://github.com/ml-explore/mlx)
 Copyright (c) 2023-2026 Apple Inc.
 Licensed under the MIT License (below).
 
-`kernels/shared/attn_tiles.qkh.hpp`, `kernels/shared/attn_tiles.h`,
-`kernels/bf16/attn_dense_nax_bf16_core.qkh.hpp`, `kernels/bf16/attn_dense_nax_bf16.metal`,
+`kernels/shared/attn_tiles.qkh.hpp`,
+`kernels/bf16/attn_dense_nax_bf16_core.qkh.hpp`,
 and `kernels/int8/attn_dense_nax_256q8_core.qkh.hpp` adapt NAX 16x16 cooperative tile
 primitives and steel NAX flash-attention scheduling from Apple MLX (`steel/attn/nax.h`,
 `steel/gemm/nax.h`, `steel_attention_nax.h`).
@@ -19,7 +19,7 @@ oMLX (https://github.com/jundot/omlx)
 Copyright oMLX contributors
 Licensed under the Apache License, Version 2.0.
 
-`kernels/bf16/attn_dense_nax_bf16_core.qkh.hpp`, `kernels/bf16/attn_dense_nax_bf16.metal`,
+`kernels/bf16/attn_dense_nax_bf16_core.qkh.hpp`
 and `kernels/int8/attn_dense_nax_256q8_core.qkh.hpp`
 adapt separate value head-dim support, key-range multi-pass state handoff, and
 head-dim split scheduling from oMLX.
@@ -29,7 +29,7 @@ TensorFold (https://github.com/ashhart/TensorFold)
 Copyright (c) 2026 TensorFold contributors
 Licensed under the MIT License (below).
 
-`kernels/bf16/attn_lane_bf16_core.qkh.hpp`, `kernels/bf16/attn_lane_bf16.metal`,
+`kernels/bf16/attn_lane_bf16_core.qkh.hpp`
 and `kernels/shared/attn_merge_core.qkh.hpp`
 adapt row-invariant chunked split-KV lane attention from TensorFold's
 `lane_attention.py` and `stream_attention.py`.

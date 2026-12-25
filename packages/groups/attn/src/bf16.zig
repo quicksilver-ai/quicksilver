@@ -5,16 +5,15 @@
 //! PSO occupancy/SRAM floor checks (`<= 16 KiB`, `#488`).
 //!
 //! Families covered:
-//!   - Dense Metal 4.0 NAX BF16 SDPA (`AttnDenseNaxBf16Core`: `dk128_dv128_wn{1,2}`, `dk192_dv128_wn1`;
-//!     `dk192_dv128_wn2` & `dk256_dv256_wn2` remain standalone in `msl.zig`, tracked in `#1590`)
-//!   - Split-KV Lane Attention (standalone partial `#1590` + hoisted KGDAG `AttnLaneTailBf16Core` `#488` + `AttnLaneMergeCore`)
+//!   - Dense Metal 4.0 NAX BF16 SDPA (`AttnDenseNaxBf16Core`: `dk128_dv128_wn{1,2}`,
+//!     `dk192_dv128_wn{1,2}`, `dk256_dv256_wn2`)
+//!   - Split-KV Lane Attention (`AttnLanePartialBf16Core` + hoisted `AttnLaneTailBf16Core` `#488` + `AttnLaneMergeCore`)
 //!   - Packed-Page Affine KV Attention (`AttnQkvPackedBf16Core` + `AttnSplitMergeCore`, `#488`)
 //!   - PR-10 Batched Sparse+Dense Block Attention (`AttnSparseBlockBatchBf16Core` `b_cap <= 10` &
 //!     `b_cap <= 5` strided + `AttnSplitMergeCore` interleaved `(pacc, pml)` loader)
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const msl = @import("quickgroup_attn_msl");
 const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("qs_fusion_generated");
 const op_contract = qs.op_contract;
@@ -27,15 +26,12 @@ pub const DENSE_NAX_ENTRIES = [_][:0]const u8{
     fusion_gen.attn_dense_nax_bf16_dk128_dv128_wn1_metal_fn,
     fusion_gen.attn_dense_nax_bf16_dk128_dv128_wn2_metal_fn,
     fusion_gen.attn_dense_nax_bf16_dk192_dv128_wn1_metal_fn,
-    // #1590 M5 Ultra speed exceptions (standalone Metal).
-    "qs_attn_dense_nax_bf16_dk192_dv128_wn2",
-    "qs_attn_dense_nax_bf16_dk256_dv256_wn2",
+    fusion_gen.attn_dense_nax_bf16_dk192_dv128_wn2_metal_fn,
+    fusion_gen.attn_dense_nax_bf16_dk256_dv256_wn2_metal_fn,
 };
 
 pub const LANE_ENTRIES = [_][:0]const u8{
-    // #1590 M5 Ultra speed exception (standalone Metal).
-    "qs_attn_lane_partial_d256_bf16",
-    // #488 non-mixed register-hoisted KGDAG tail.
+    fusion_gen.attn_lane_partial_d256_bf16_metal_fn,
     fusion_gen.attn_lane_tail_d256_bf16_metal_fn,
 };
 
@@ -197,8 +193,8 @@ fn denseNaxFnName(v: DenseNaxVariant) [:0]const u8 {
         .dk128_dv128_wn1 => fusion_gen.attn_dense_nax_bf16_dk128_dv128_wn1_metal_fn,
         .dk128_dv128_wn2 => fusion_gen.attn_dense_nax_bf16_dk128_dv128_wn2_metal_fn,
         .dk192_dv128_wn1 => fusion_gen.attn_dense_nax_bf16_dk192_dv128_wn1_metal_fn,
-        .dk192_dv128_wn2 => "qs_attn_dense_nax_bf16_dk192_dv128_wn2",
-        .dk256_dv256_wn2 => "qs_attn_dense_nax_bf16_dk256_dv256_wn2",
+        .dk192_dv128_wn2 => fusion_gen.attn_dense_nax_bf16_dk192_dv128_wn2_metal_fn,
+        .dk256_dv256_wn2 => fusion_gen.attn_dense_nax_bf16_dk256_dv256_wn2_metal_fn,
     };
 }
 
@@ -424,62 +420,6 @@ fn dispatchDenseNaxGraph(
     try enc.launchThreadgroups(ticket, .{ plan.nq, plan.h, plan.b }, .{ shared.DENSE_THREADS, 1, 1 });
 }
 
-fn dispatchDenseNaxStandalone(
-    fn_z: [:0]const u8,
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    ticket: anytype,
-    q: qs.Tensor,
-    k: qs.Tensor,
-    v: qs.Tensor,
-    out: qs.Tensor,
-    opts: DenseNaxOpts,
-    plan: DenseNaxPlan,
-) qs.Error!void {
-    const pso = try cache.getOrCompileBundle(dev, .{
-        .fn_name_z = fn_z,
-        .msl_source = msl.DENSE_NAX_UNIT_MSL,
-        .math_mode = .precise,
-    });
-    try checkPsoOccupancy(pso, shared.DENSE_THREADS);
-    const sp: shared.QsAttnDenseNaxParams = .{
-        .B = plan.params.B,
-        .H = plan.params.H,
-        .DK = plan.params.DK,
-        .DV = plan.params.DV,
-        .qL = plan.params.qL,
-        .kL = plan.params.kL,
-        .gqa_factor = plan.params.gqa_factor,
-        .scale = plan.params.scale,
-        .NQ = plan.params.NQ,
-        .NK = plan.params.NK,
-        .NQ_aligned = plan.params.NQ_aligned,
-        .NK_aligned = plan.params.NK_aligned,
-        .qL_rem = plan.params.qL_rem,
-        .kL_rem = plan.params.kL_rem,
-        .qL_off = plan.params.qL_off,
-        .kb_begin = plan.params.kb_begin,
-        .kb_end = plan.params.kb_end,
-        .window = plan.params.window,
-        .flags = plan.params.flags,
-        .q_str = .{ q.strides[0], q.strides[1], q.strides[2] },
-        .k_str = .{ k.strides[0], k.strides[1], k.strides[2] },
-        .v_str = .{ v.strides[0], v.strides[1], v.strides[2] },
-        .o_str = .{ out.strides[0], out.strides[1], out.strides[2] },
-    };
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensorReadOnly(q, 0);
-    try enc.setTensorReadOnly(k, 1);
-    try enc.setTensorReadOnly(v, 2);
-    try enc.setTensorReadOnly(opts.sinks orelse q, 3);
-    try enc.setTensorReadOnly(opts.state_in orelse out, 4);
-    try enc.setTensor(out, 5);
-    try enc.setTensor(opts.state_out orelse out, 6);
-    try enc.setValue(shared.QsAttnDenseNaxParams, &sp, 7);
-    try enc.launchThreadgroups(ticket, .{ plan.nq, plan.h, plan.b }, .{ shared.DENSE_THREADS, 1, 1 });
-}
-
 /// Dispatch one pass of composable Metal 4.0 NAX BF16 Dense SDPA.
 pub fn denseNaxSdpaPass(
     dev: qs.Device,
@@ -574,9 +514,11 @@ pub fn denseNaxSdpaPass(
             opts,
             plan,
         ),
-        // #1590 M5 Ultra speed exceptions: keep standalone Metal until closed.
-        .dk192_dv128_wn2 => try dispatchDenseNaxStandalone(
-            "qs_attn_dense_nax_bf16_dk192_dv128_wn2",
+        .dk192_dv128_wn2 => try dispatchDenseNaxGraph(
+            graphs.graph_attn_dense_nax_bf16_dk192_dv128_wn2,
+            fusion_gen.attn_dense_nax_bf16_dk192_dv128_wn2_metal_fn,
+            fusion_gen.attn_dense_nax_bf16_dk192_dv128_wn2_metal_msl,
+            fusion_gen.attn_dense_nax_bf16_dk192_dv128_wn2_metal_math_mode,
             dev,
             cache,
             enc,
@@ -588,8 +530,11 @@ pub fn denseNaxSdpaPass(
             opts,
             plan,
         ),
-        .dk256_dv256_wn2 => try dispatchDenseNaxStandalone(
-            "qs_attn_dense_nax_bf16_dk256_dv256_wn2",
+        .dk256_dv256_wn2 => try dispatchDenseNaxGraph(
+            graphs.graph_attn_dense_nax_bf16_dk256_dv256_wn2,
+            fusion_gen.attn_dense_nax_bf16_dk256_dv256_wn2_metal_fn,
+            fusion_gen.attn_dense_nax_bf16_dk256_dv256_wn2_metal_msl,
+            fusion_gen.attn_dense_nax_bf16_dk256_dv256_wn2_metal_math_mode,
             dev,
             cache,
             enc,
@@ -605,7 +550,7 @@ pub fn denseNaxSdpaPass(
 }
 
 // ============================================================================
-// 2. Split-KV Lane Attention (standalone partial [#1590] + hoisted KGDAG tail [#488] + KGDAG merge)
+// 2. Split-KV Lane Attention (KGDAG partial + hoisted KGDAG tail [#488] + KGDAG merge)
 // ============================================================================
 
 const LANE_PARTIAL_ARG = enum { q, k, v, poa, pma, pla };
@@ -618,7 +563,7 @@ const lane_partial_contract = op_contract.OpContract(LANE_PARTIAL_ARG, SingleAtt
         .pma = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
         .pla = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(SingleAttnRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
-    .kernels = .init(.{ .nax = &.{"qs_attn_lane_partial_d256_bf16"} }),
+    .kernels = .init(.{ .nax = &.{fusion_gen.attn_lane_partial_d256_bf16_metal_fn} }),
     .dims = struct {
         fn check(_: *const op_contract.Facts(LANE_PARTIAL_ARG), _: void) op_contract.Error!op_contract.Need(LANE_PARTIAL_ARG, void) {
             return .{ .dims = {}, .elems = .initFill(1) };
@@ -836,7 +781,6 @@ pub fn laneAttnSdpaD256(
     const v_ss = shared.splitI64(v.strides[2]);
 
     if (geo.ca > 0) {
-        // #1590 M5 Ultra speed exception: keep standalone `qs_attn_lane_partial_d256_bf16`.
         const pf: op_contract.Facts(LANE_PARTIAL_ARG) = .init(.{
             .q = q.facts(),
             .k = k.facts(),
@@ -847,13 +791,14 @@ pub fn laneAttnSdpaD256(
         });
         const vp = try op_contract.validate(&lane_partial_contract, .nax, &pf, {});
         const tp_ticket = vp.ticket();
+        const root_p = graphs.graph_attn_lane_partial_d256_bf16.single;
         const pso_p = try cache.getOrCompileBundle(dev, .{
-            .fn_name_z = "qs_attn_lane_partial_d256_bf16",
-            .msl_source = msl.LANE_UNIT_MSL,
-            .math_mode = .mlx_safe,
+            .fn_name_z = fusion_gen.attn_lane_partial_d256_bf16_metal_fn,
+            .msl_source = fusion_gen.attn_lane_partial_d256_bf16_metal_msl,
+            .math_mode = fusion_gen.attn_lane_partial_d256_bf16_metal_math_mode,
         });
         try checkPsoOccupancy(pso_p, geo.sg * SIMD_WIDTH);
-        const pp: shared.QsAttnLanePartialParams = .{
+        const pp: graphs.AttnLanePartialParams = .{
             .L = @intCast(geo.pt),
             .nch = @intCast(geo.ca),
             .nq = @intCast(geo.w),
@@ -861,19 +806,23 @@ pub fn laneAttnSdpaD256(
             .gqa = @intCast(geo.gqa),
             .sg = @intCast(geo.sg),
             .scale = scale,
-            .k_sh = k.strides[1],
-            .k_ss = k.strides[2],
-            .v_sh = v.strides[1],
-            .v_ss = v.strides[2],
+            .k_sh_lo = k_sh[0],
+            .k_sh_hi = k_sh[1],
+            .k_ss_lo = k_ss[0],
+            .k_ss_hi = k_ss[1],
+            .v_sh_lo = v_sh[0],
+            .v_sh_hi = v_sh[1],
+            .v_ss_lo = v_ss[0],
+            .v_ss_hi = v_ss[1],
         };
         try enc.bindPipeline(tp_ticket, pso_p);
-        try enc.setTensorReadOnly(q, 0);
-        try enc.setTensorReadOnly(k, 1);
-        try enc.setTensorReadOnly(v, 2);
-        try enc.setTensor(scratch.poa, 3);
-        try enc.setTensor(scratch.pma, 4);
-        try enc.setTensor(scratch.pla, 5);
-        try enc.setValue(shared.QsAttnLanePartialParams, &pp, 6);
+        try enc.setTensorReadOnly(q, comptime bufSlot(root_p, "q"));
+        try enc.setTensorReadOnly(k, comptime bufSlot(root_p, "k"));
+        try enc.setTensorReadOnly(v, comptime bufSlot(root_p, "v"));
+        try enc.setTensor(scratch.poa, comptime bufSlot(root_p, "po"));
+        try enc.setTensor(scratch.pma, comptime bufSlot(root_p, "pm"));
+        try enc.setTensor(scratch.pla, comptime bufSlot(root_p, "pl"));
+        try enc.setValue(graphs.AttnLanePartialParams, &pp, comptime paramsSlot(root_p));
         try enc.launchThreadgroups(tp_ticket, .{ geo.hkv, geo.ca, shared.ceilDiv(geo.sga, geo.sg) }, .{ geo.sg * SIMD_WIDTH, 1, 1 });
         enc.memoryBarrierBuffers();
     }
