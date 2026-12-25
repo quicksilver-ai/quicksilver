@@ -1962,7 +1962,6 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
                         .in_place_with = @intFromEnum(Wave2bArg.r0),
                     },
                 }),
-                .index = .initFill(.unread),
                 .kernels = kernels,
                 .dims = struct {
                     fn check(_: *const qs.op_contract.Facts(Wave2bArg), _: void) qs.op_contract.Error!qs.op_contract.Need(Wave2bArg, void) {

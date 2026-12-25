@@ -438,7 +438,6 @@ fn u1Contract(comptime fn_name: [:0]const u8, comptime dt: ext.DType, comptime s
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{ .kgdag = &.{fn_name} }),
         .dims = if (strided) u1StridedDims else u1ContigDims,
     };
@@ -592,7 +591,6 @@ fn b2Contract(comptime fn_name: [:0]const u8, comptime dt: ext.DType, comptime s
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{ .kgdag = &.{fn_name} }),
         .dims = if (strided) b2StridedDims else b2ContigDims,
     };
@@ -840,7 +838,6 @@ fn gdnGContract(comptime a_dt: ext.DType, comptime a_log_dt: ext.DType) op_contr
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{ .kgdag = &.{fn_name} }),
         .dims = gdnGDims,
     };
@@ -958,7 +955,6 @@ fn gdnGBetaContract(comptime a_dt: ext.DType, comptime a_log_dt: ext.DType) op_c
             .b_in = arg(.buffer_ro, a_dt),
             .beta_out = arg(.buffer_wo, a_dt),
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{ .kgdag = &.{fn_name} }),
         .dims = gdnGBetaDims,
     };

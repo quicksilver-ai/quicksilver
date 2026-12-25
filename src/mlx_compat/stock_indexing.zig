@@ -1269,7 +1269,6 @@ fn srcOutContractRole(
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = kernels }),
         .dims = srcOutDims,
     };

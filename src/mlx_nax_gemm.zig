@@ -539,7 +539,6 @@ pub const bf16_gemm_mlx_nax_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
-    .index = .initFill(.unread),
     .kernels = .init(.{
         .thin = &THIN_KERNEL_NAMES,
         .splitk = &SPLITK_KERNEL_NAMES,
@@ -1138,7 +1137,6 @@ pub const matmul_fused_batched_contract: op_contract.OpContract(
             .in_place_with = null,
         },
     }),
-    .index = .initFill(.unread),
     .kernels = .init(.{
         .metal_nax = &FUSED_KERNEL_NAMES,
     }),

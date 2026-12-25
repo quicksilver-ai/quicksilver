@@ -5,7 +5,8 @@
 //!
 //! Design invariants:
 //! - Zero default field values on contract declaration structs (`ArgContract`,
-//!   `OpContract`, `Rank`, `DTypeSet`): omitting any field is a compile error.
+//!   `OpContract`, `Rank`, `DTypeSet`): omitting any field is a compile error. The one
+//!   exception is `OpContract.index`, whose default is the strict 32-bit limit.
 //! - Comptime declaration validation refuses invalid contracts (including
 //!   `in_place_with != null` on any role other than `.buffer_rw`).
 //! - `Validated(Route, Dims)` is returned by `validate` to carry the checked route,
@@ -482,7 +483,7 @@ pub fn takeLimitRefusal() ?LimitRefusal {
     return last_limit_refusal;
 }
 
-/// Full declarative contract for one public GPU op (zero defaults).
+/// Full declarative contract for one public GPU op (no defaults except `index`).
 pub fn OpContract(comptime Arg: type, comptime Route: type, comptime Scalars: type, comptime Dims: type) type {
     return struct {
         pub const ArgType = Arg;
@@ -491,7 +492,8 @@ pub fn OpContract(comptime Arg: type, comptime Route: type, comptime Scalars: ty
         pub const DimsType = Dims;
 
         args: std.enums.EnumArray(Arg, ArgContract(Route)),
-        index: std.enums.EnumArray(Route, IndexRule),
+        /// The only field with a default: a contract that states nothing keeps the 32-bit limit.
+        index: std.enums.EnumArray(Route, IndexRule) = .initFill(.unread),
         kernels: std.enums.EnumArray(Route, []const [:0]const u8),
         dims: *const fn (f: *const Facts(Arg), s: Scalars) Error!Need(Arg, Dims),
     };
@@ -1293,7 +1295,6 @@ test "op_contract: validate checks all 7 steps in exact order, per-route LayoutC
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{
             .contig_only = &.{"k_contig"},
             .stride_ok = &.{ "k_stride_a", "k_stride_b", "k_stride_c" },
@@ -1449,7 +1450,6 @@ test "op_contract: Rank max bound and 3x3 LayoutCap matrix (row_contiguous, inne
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{
             .rc = &.{"k_rc"},
             .iu = &.{"k_iu"},

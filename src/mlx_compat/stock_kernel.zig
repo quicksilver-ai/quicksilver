@@ -183,7 +183,6 @@ pub fn Kernels(
                 .out0 = argContract(outs[0], true),
                 .out1 = argContract(if (outs.len > 1) outs[1] else null, true),
             }),
-            .index = .initFill(.unread),
             .kernels = .init(.{ .stock = names }),
             .dims = needs,
         };

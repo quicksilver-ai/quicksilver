@@ -215,7 +215,6 @@ fn contractForPair(comptime op: UnaryOp, comptime in_dt: ext.DType, comptime out
     };
     return .{
         .args = .init(.{ .in = arg_in, .out = arg_out }),
-        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = kernelNamesPair(op, in_dt, out_dt) }),
         .dims = dims,
     };

@@ -588,7 +588,6 @@ fn stockBinaryContract(comptime op: BinaryOp, comptime dt: ext.DType) op_contrac
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = comptimeKernelList(op, dt) }),
         .dims = stockBinaryDims,
     };

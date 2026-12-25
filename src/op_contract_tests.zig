@@ -477,7 +477,6 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
                     .in_place_with = null,
                 },
             }),
-            .index = .initFill(.unread),
             .kernels = .init(.{ .metal = &.{"s4_kernel"} }),
             .dims = s4Dims,
         };
@@ -576,7 +575,6 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
                     .in_place_with = null,
                 },
             }),
-            .index = .initFill(.unread),
             .kernels = .init(.{ .metal = &.{"pair_kernel"} }),
             .dims = pairDims,
         };
@@ -704,7 +702,6 @@ test "op_contract DispatchTicket: bindPipeline enforces route kernel IDs with ze
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{
             .fast = &.{ "op_a_fast_v0", "op_a_fast_v1" },
             .fallback = &.{"op_a_fallback"},
@@ -725,7 +722,6 @@ test "op_contract DispatchTicket: bindPipeline enforces route kernel IDs with ze
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{ .metal = &.{"op_b_kernel"} }),
         .dims = dimsFn,
     };

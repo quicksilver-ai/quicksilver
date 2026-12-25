@@ -875,7 +875,6 @@ pub const q4_g64_mlx_contract: op_contract.OpContract(
     MlxQmmDims,
 ) = .{
     .args = makeQmmArgsContract(Q4G64MlxRoute),
-    .index = .initFill(.unread),
     .kernels = .init(.{
         .qmv_quad = &Q4_QMV_QUAD_KERNELS,
         .qmv_general = &Q4_QMV_GENERAL_KERNELS,
@@ -897,7 +896,6 @@ pub const q2_g64_mlx_contract: op_contract.OpContract(
     MlxQmmDims,
 ) = .{
     .args = makeQmmArgsContract(Q2G64MlxRoute),
-    .index = .initFill(.unread),
     .kernels = .init(.{
         .qmv_quad = &Q2_QMV_QUAD_KERNELS,
         .qmv_general = &Q2_QMV_GENERAL_KERNELS,

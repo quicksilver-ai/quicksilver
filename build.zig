@@ -1145,7 +1145,6 @@ fn addOpContractNegChecks(
             \\        .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
             \\        .y = .{ .role = .buffer_wo, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = 0 },
             \\    }),
-            \\    .index = .initFill(.unread),
             \\    .kernels = .init(.{ .metal = &.{"k0"} }),
             \\    .dims = dims,
             \\};
@@ -1169,7 +1168,6 @@ fn addOpContractNegChecks(
             \\        .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
             \\        .y = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = 0 },
             \\    }),
-            \\    .index = .initFill(.unread),
             \\    .kernels = .init(.{ .metal = &.{"k0"} }),
             \\    .dims = dims,
             \\};
@@ -1193,7 +1191,6 @@ fn addOpContractNegChecks(
             \\        .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
             \\        .y = .{ .role = .buffer_wo, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
             \\    }),
-            \\    .index = .initFill(.unread),
             \\    .kernels = .init(.{ .metal = &.{"k0"} }),
             \\    .dims = dims,
             \\};
@@ -1216,7 +1213,6 @@ fn addOpContractNegChecks(
             \\    .args = .init(.{
             \\        .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
             \\    }),
-            \\    .index = .initFill(.unread),
             \\    .dims = dims,
             \\};
             \\comptime { _ = bad; }
@@ -1238,7 +1234,6 @@ fn addOpContractNegChecks(
             \\    .args = .init(.{
             \\        .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
             \\    }),
-            \\    .index = .initFill(.unread),
             \\    .kernels = .init(.{ .metal = &.{} }),
             \\    .dims = dims,
             \\};
@@ -1261,7 +1256,6 @@ fn addOpContractNegChecks(
             \\    .args = .init(.{
             \\        .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
             \\    }),
-            \\    .index = .initFill(.unread),
             \\    .kernels = .init(.{ .metal = &.{ "dup_k", "dup_k" } }),
             \\    .dims = dims,
             \\};
@@ -1284,7 +1278,6 @@ fn addOpContractNegChecks(
             \\    .args = .init(.{
             \\        .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
             \\    }),
-            \\    .index = .initFill(.unread),
             \\    .kernels = .init(.{ .metal = &.{"qs_ck_specific_kernel"} }),
             \\    .dims = dims,
             \\};
@@ -1333,7 +1326,6 @@ fn addOpContractNegChecks(
             \\    .args = .init(.{
             \\        .x = .{ .role = .buffer_ro, .required = true, .rank = oc.Rank.any, .dtypes = oc.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
             \\    }),
-            \\    .index = .initFill(.unread),
             \\    .kernels = .init(.{ .metal = &.{"k_ok"} }),
             \\    .dims = dims,
             \\};

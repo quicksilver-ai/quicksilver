@@ -2102,7 +2102,6 @@ pub fn graphContract(comptime graph_id: GraphId) op_contract.OpContract(
     }
     return .{
         .args = SHARED_CONTRACT_ARGS,
-        .index = .initFill(.unread),
         .kernels = .init(.{
             .metal = &.{sel.kernel_symbol},
         }),
@@ -2124,7 +2123,6 @@ pub fn moeGraphContract(comptime graph_id: GraphId) op_contract.OpContract(
     }
     return .{
         .args = moeContractArgs(sel.moe_output.?),
-        .index = .initFill(.unread),
         .kernels = .init(.{
             .metal = &.{sel.kernel_symbol},
         }),

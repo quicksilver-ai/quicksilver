@@ -379,7 +379,6 @@ const seg_contract: op_contract.OpContract(SegArg, SegRoute, SegDims, SegDims) =
         .segments = stridedArg(SegRoute, .buffer_ro, true, op_contract.DTypeSet.fromSlice(&.{ .uint32, .int32 })),
         .out = contigArg(SegRoute, .buffer_wo, true, FLOAT_DTYPES),
     }),
-    .index = .initFill(.unread),
     .kernels = .init(.{
         .plain = &SEG_PLAIN_KERNELS,
         .nax = &SEG_NAX_KERNELS,
@@ -745,7 +744,6 @@ fn maskedContract(comptime kernels: []const [:0]const u8) op_contract.OpContract
             .rhs_mask = stridedArg(MaskedSingleRoute, .buffer_ro, false, MASK_DTYPES),
             .out = contigArg(MaskedSingleRoute, .buffer_wo, true, FLOAT_DTYPES),
         }),
-        .index = .initFill(.unread),
         .kernels = .initFill(kernels),
         .dims = maskedDims,
     };
@@ -1267,7 +1265,6 @@ const offsets_contract: op_contract.OpContract(OffsetsArg, OffsetsRoute, Offsets
         .indices = contigArg(OffsetsRoute, .buffer_ro, true, op_contract.DTypeSet.only(.uint32)),
         .offsets = contigArg(OffsetsRoute, .buffer_wo, true, op_contract.DTypeSet.only(.int32)),
     }),
-    .index = .initFill(.unread),
     .kernels = .init(.{ .offsets = &.{"gather_mm_offsets"} }),
     .dims = offsetsDims,
 };
@@ -1327,7 +1324,6 @@ const gather_rhs_contract: op_contract.OpContract(GatherRhsArg, GatherRhsRoute, 
         .offsets = contigArg(GatherRhsRoute, .buffer_ro, true, op_contract.DTypeSet.only(.int32)),
         .out = contigArg(GatherRhsRoute, .buffer_wo, true, FLOAT_DTYPES),
     }),
-    .index = .initFill(.unread),
     .kernels = .init(.{
         .plain = &GATHER_RHS_PLAIN_KERNELS,
         .nax = &GATHER_RHS_NAX_KERNELS,
@@ -1441,7 +1437,6 @@ const gather_gen_contract: op_contract.OpContract(GatherGenArg, GatherGenRoute, 
         .rhs_indices = stridedArg(GatherGenRoute, .buffer_ro, true, op_contract.DTypeSet.only(.uint32)),
         .out = contigArg(GatherGenRoute, .buffer_wo, true, FLOAT_DTYPES),
     }),
-    .index = .initFill(.unread),
     .kernels = .init(.{
         .mv = &GATHER_MV_KERNELS,
         .wide = &GATHER_WIDE_KERNELS,

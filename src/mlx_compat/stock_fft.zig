@@ -392,7 +392,6 @@ fn copyComplexContract(comptime in_dt: ext.DType, comptime out_dt: ext.DType, co
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = comptimeCopyComplexKernelNames(in_name, out_name) }),
         .dims = copyDimsFn,
     };
@@ -1196,7 +1195,6 @@ fn unaryComplexContract(comptime op: ComplexUnaryOp) op_contract.OpContract(Unar
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = names }),
         .dims = unaryDimsFn,
     };
@@ -1485,7 +1483,6 @@ fn binaryComplexContract(comptime op: ComplexBinaryOp) op_contract.OpContract(Bi
                 .in_place_with = null,
             },
         }),
-        .index = .initFill(.unread),
         .kernels = .init(.{ .stock = comptimeBinaryComplexKernelNames(op) }),
         .dims = binaryDimsFn,
     };
@@ -2004,7 +2001,6 @@ const FFT_CONTRACT: op_contract.OpContract(FftArg, StockRoute, FftDims, FftDims)
             .in_place_with = null,
         },
     }),
-    .index = .initFill(.unread),
     .kernels = .init(.{ .stock = FFT_KERNEL_NAMES }),
     .dims = fftDimsFn,
 };

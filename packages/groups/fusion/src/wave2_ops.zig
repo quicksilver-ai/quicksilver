@@ -1001,7 +1001,6 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
                     .w1 = .{ .role = .buffer_wo, .required = false, .rank = .at_least_1, .dtypes = .any, .dtype_as = null, .layout = layout_rc, .extent = .at_least, .in_place_with = null },
                     .rw0 = .{ .role = .buffer_rw, .required = false, .rank = .at_least_1, .dtypes = .any, .dtype_as = null, .layout = layout_rc, .extent = .at_least, .in_place_with = @intFromEnum(WaveArg.r0) },
                 }),
-                .index = .initFill(.unread),
                 .kernels = kernels,
                 .dims = struct {
                     fn check(_: *const qs.op_contract.Facts(WaveArg), _: void) qs.op_contract.Error!qs.op_contract.Need(WaveArg, void) {
