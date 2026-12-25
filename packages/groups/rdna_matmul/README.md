@@ -8,10 +8,10 @@ These kernels are not wired into the Quicksilver runtime yet, and none of them h
 
 ## Kernels
 
-Covers 18 dual-chip chunked prefill GEMMs (`C <= 512`) over native GGUF weights (`Q4_0`, `Q8_0`, `Q5_K`, `BF16`):
+Covers 23 dual-chip chunked prefill GEMMs (`C <= 512`) and 13 decode GEMVs over native GGUF weights (`Q4_0`, `Q8_0`, `Q5_K`, `BF16`):
 
-- Attention and GDN projections: `pf_gemm_gdn_in_c512`, `pf_gemm_gdn_ba_c512`, `pf_gemm_qsa_in_c512`, `pf_gemm_out_c512`
-- Hyper-Connections and shared expert: `pf_gemm_hc_dn_c512`, `pf_gemm_hc_up_c512`, `pf_gemm_shexp_gu_c512`, `pf_gemm_shexp_dn_c512`
+- Attention and GDN projections (`Q4_0` and native lossless `Q8_0`): `pf_gemm_gdn_in{,_q8}_c512`, `pf_gemm_gdn_ba_c512`, `pf_gemm_qsa_in{,_q8}_c512`, `pf_gemm_out{,_q8}_c512`
+- Hyper-Connections and shared expert (`Q4_0` and native lossless `Q8_0`): `pf_gemm_hc_dn_c512`, `pf_gemm_hc_up_c512`, `pf_gemm_shexp_gu{,_q8}_c512`, `pf_gemm_shexp_dn{,_q8}_c512`
 - BF16 projections: `pf_gemm_bf16_router_c512`, `pf_gemm_bf16_ple_c512`, `pf_gemm_bf16_indexer_c512`
 - MTP (NextN) projections: `pf_gemm_mtp_{eh,hc_dn,hc_up,qsa_in,out,shexp_gu,shexp_dn}_c512`
 
