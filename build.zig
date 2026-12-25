@@ -4628,23 +4628,6 @@ pub fn build(b: *std.Build) void {
             objc_pool_gpu_step.dependOn(&run.step);
         }
         gpu_step.dependOn(objc_pool_gpu_step);
-
-        // Microbenchmark for pooled vs unpooled `qs_encoder_set_bytes` and `qs_encoder_barrier_buffers` (#906).
-        const objc_pool_bench_step = b.step("objc-pool-bench", "Microbenchmark pooled vs unpooled qs_encoder_set_bytes and qs_encoder_barrier_buffers (#906)");
-        const op_bench_mod = b.createModule(.{
-            .root_source_file = b.path("src/gpu_tests/objc_pool_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = qs_test_mod },
-                .{ .name = "objc_pool", .module = core.objc_pool },
-            },
-        });
-        const op_bench_exe = addQsTest(b, "objc-pool-bench", op_bench_mod, filters);
-        const run_bench = b.addRunArtifact(op_bench_exe);
-        run_bench.has_side_effects = true;
-        objc_pool_bench_step.dependOn(&run_bench.step);
     }
 
     // Quantized mlx_* admission rows (#579): one process per row, so a row that panics fails alone.
@@ -5733,15 +5716,11 @@ pub fn build(b: *std.Build) void {
             "quicktok-golden-test",
             "quickpack-e4-stage-test",
         }) catch @panic("OOM");
-        if (target.result.os.tag == .macos) {
-            test_gate_steps.append(b.allocator, "objc-pool-bench") catch @panic("OOM");
-        }
 
         var unconfigured_test_paths: std.ArrayList([]const u8) = .empty;
         if (target.result.os.tag != .macos) {
             unconfigured_test_paths.appendSlice(b.allocator, &.{
                 "src/gpu_tests/objc_pool_runtime_test.zig",
-                "src/gpu_tests/objc_pool_bench.zig",
             }) catch @panic("OOM");
         }
         if (quicktok_mod_opt == null) {

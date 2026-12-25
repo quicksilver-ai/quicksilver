@@ -6600,7 +6600,7 @@ test "runtime lifetime #777 (D2/T4): MemPool.acquireImpl pins heap core and Hold
     try std.testing.expect(pool.isPoisonedForTest());
 }
 
-test "runtime lifetime #777 (D1/T1): RuntimeOwner concurrent readers vs shutdown, B1 dtor deadlock-free, re-entrancy & ns bench" {
+test "runtime lifetime #777 (D1/T1): RuntimeOwner concurrent readers vs shutdown, B1 dtor deadlock-free & re-entrancy" {
     FakeBackend.reset();
     // Ensure no stale global runtime exists at entry.
     qs.mlx.shutdown();
@@ -6761,36 +6761,6 @@ test "runtime lifetime #777 (D1/T1): RuntimeOwner concurrent readers vs shutdown
         a.join();
         b.join();
         try std.testing.expectEqual([2]usize{ 100, 100 }, right);
-    }
-
-    // 4. D6 RuntimeLease host microbenchmark (uncontended root vs nested TLS re-entrancy).
-    {
-        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
-        defer qs.mlx.shutdown();
-        const N: u64 = 1_000_000;
-        const io = std.testing.io;
-        const t0 = std.Io.Clock.awake.now(io);
-        var sink: u64 = 0;
-        for (0..N) |_| {
-            const l = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
-            sink +%= l.rt.ctx.id;
-            l.release();
-        }
-        const t1 = std.Io.Clock.awake.now(io);
-        const root_ns = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / @as(f64, @floatFromInt(N));
-
-        const outer = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
-        defer outer.release();
-        const t2 = std.Io.Clock.awake.now(io);
-        for (0..N) |_| {
-            const l = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
-            sink +%= l.rt.ctx.id;
-            l.release();
-        }
-        const t3 = std.Io.Clock.awake.now(io);
-        const nested_ns = @as(f64, @floatFromInt(t2.durationTo(t3).nanoseconds)) / @as(f64, @floatFromInt(N));
-        try std.testing.expect(sink != 0);
-        std.debug.print("[#777 D6 bench] RuntimeLease root={d:.2} ns/op, nested={d:.2} ns/op ({d} iters)\n", .{ root_ns, nested_ns, N });
     }
 }
 
