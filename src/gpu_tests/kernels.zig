@@ -60,6 +60,21 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
     };
     try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(missing_fn_bundle));
 
+    // C35 (#239): isolate the `math_mode.forbidsPrebuilt()` gate (`backend.zig` / `metal.zig`) using
+    // the exact valid `(metallib, "qs_mlx_bf16_copy")` pair proven to compile and run under `.fast` below.
+    for ([_]qs.MathMode{ .precise, .mlx_safe, .mlx_stock }) |disallowed_mode| {
+        const mismatched_bundle: qs.KernelBundle = .{
+            .fn_name_z = "qs_mlx_bf16_copy",
+            .metallib_binary = metallib,
+            .math_mode = disallowed_mode,
+        };
+        try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(mismatched_bundle));
+        try std.testing.expectError(
+            qs.Error.PipelineCompileFailed,
+            ctx.dev.compileKernel(.metallib, metallib, "qs_mlx_bf16_copy", disallowed_mode),
+        );
+    }
+
     // Compile strictly from raw prebuilt `.metallib` bytes (no `.msl_source`), dispatch, and check output.
     const bundle: qs.KernelBundle = .{
         .fn_name_z = "qs_mlx_bf16_copy",
