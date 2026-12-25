@@ -505,12 +505,13 @@ test "quickgroup-rdna-moe: group worklists (BM=16/32) + end-to-end IQ4_XS/Q4_K/Q
 
     for (0..c) |t| {
         // Every token routes to expert 0 (cnt[0] == 35 -> 3 tiles of BM=16, 2 tiles of BM=32)
-        // plus 7 distinct experts in 1..n_exp-1.
+        // plus 7 distinct experts in 1..n_exp-1, with distinct per-(t, j) routing weights so any
+        // slot_w / slot_tok / tok_slot permutation is caught immediately.
         topk_ids[t * TOP_K_EXPERTS + 0] = 0;
-        topk_w[t * TOP_K_EXPERTS + 0] = 0.25;
+        topk_w[t * TOP_K_EXPERTS + 0] = 0.15 + 0.002 * @as(f32, @floatFromInt(t));
         for (1..TOP_K_EXPERTS) |j| {
             topk_ids[t * TOP_K_EXPERTS + j] = @intCast(((t + j) % (n_exp - 1)) + 1);
-            topk_w[t * TOP_K_EXPERTS + j] = 0.75 / 7.0;
+            topk_w[t * TOP_K_EXPERTS + j] = 0.06 + 0.017 * @as(f32, @floatFromInt(j)) + 0.001 * @as(f32, @floatFromInt(t));
         }
     }
 
@@ -537,8 +538,16 @@ test "quickgroup-rdna-moe: group worklists (BM=16/32) + end-to-end IQ4_XS/Q4_K/Q
     // Expert 0's BM=32 tiles: {0, 0, 32, 0}, {0, 32, 3, 0}
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 32, 0 }, einfo[EINFO_TILES32_U32_OFF..][0..4]);
     try std.testing.expectEqualSlices(u32, &.{ 0, 32, 3, 0 }, einfo[EINFO_TILES32_U32_OFF + 4 ..][0..4]);
-    try std.testing.expect(einfo[EINFO_NTILES16_U32_OFF] >= 3);
-    try std.testing.expect(einfo[EINFO_NTILES32_U32_OFF] >= 2);
+    // Verify exact total tile counts = sum_e ceil(cnt[e] / BM) across all 256 experts.
+    var exp_ntiles16: u32 = 0;
+    var exp_ntiles32: u32 = 0;
+    for (0..NUM_EXPERTS) |e| {
+        const cnt_e = einfo[2 * e + 1];
+        exp_ntiles16 += (cnt_e + 15) / 16;
+        exp_ntiles32 += (cnt_e + 31) / 32;
+    }
+    try std.testing.expectEqual(exp_ntiles16, einfo[EINFO_NTILES16_U32_OFF]);
+    try std.testing.expectEqual(exp_ntiles32, einfo[EINFO_NTILES32_U32_OFF]);
 
     // Run full GU -> DN -> Combine pipeline with IQ4_XS + Q5_K and Q4_K + Q6_K.
     const x_q8 = try a.alloc(u8, c * (k_in / 32) * 40);
@@ -584,7 +593,70 @@ test "quickgroup-rdna-moe: group worklists (BM=16/32) + end-to-end IQ4_XS/Q4_K/Q
         try pfMoeDnWeightedRef(a, h_q8, wd, einfo, slot_w, ypair, c, ffn_n, n_out, n_exp, pair.dn);
         try pfMoeCombineRef(out, ypair, tok_slot, c, n_out);
 
-        for (out) |v| try std.testing.expect(std.math.isFinite(v));
+        // Direct ungrouped oracle (zero einfo / slot_tok / slot_w / tok_slot):
+        //   out_direct[t] = sum_{j=0..7} topk_w[t, j] * down_e(q8_1(silu(gate_e x_t) * up_e x_t))
+        // Must match the grouped pipeline BIT-FOR-BIT across every token and channel.
+        const out_direct = try a.alloc(f32, c * n_out);
+        defer a.free(out_direct);
+        const x_deq = try a.alloc(f32, k_in);
+        defer a.free(x_deq);
+        const w_k = try a.alloc(f32, k_in);
+        defer a.free(w_k);
+        const w_u = try a.alloc(f32, k_in);
+        defer a.free(w_u);
+        const h_f32 = try a.alloc(f32, ffn_n);
+        defer a.free(h_f32);
+        const h_q8_one = try a.alloc(u8, (ffn_n / 32) * 40);
+        defer a.free(h_q8_one);
+        const h_deq = try a.alloc(f32, ffn_n);
+        defer a.free(h_deq);
+        const wd_row = try a.alloc(f32, ffn_n);
+        defer a.free(wd_row);
+
+        for (0..c) |t| {
+            try qf.dequantizeRow(.q8_1_f32, x_q8[t * (k_in / 32) * 40 ..][0 .. (k_in / 32) * 40], x_deq);
+            var tok_acc: [64]f32 = @splat(0.0);
+            for (0..TOP_K_EXPERTS) |j| {
+                const e: usize = @intCast(topk_ids[t * TOP_K_EXPERTS + j]);
+                const rw: f64 = @floatCast(topk_w[t * TOP_K_EXPERTS + j]);
+                for (0..ffn_n) |fi| {
+                    const row_idx = e * ffn_n + fi;
+                    try qf.dequantizeRow(pair.gu, wg[row_idx * wg_row_b ..][0..wg_row_b], w_k);
+                    try qf.dequantizeRow(pair.gu, wu[row_idx * wg_row_b ..][0..wg_row_b], w_u);
+                    var g_acc: f64 = 0.0;
+                    var u_acc: f64 = 0.0;
+                    for (0..k_in) |ki| {
+                        g_acc += @as(f64, x_deq[ki]) * @as(f64, w_k[ki]);
+                        u_acc += @as(f64, x_deq[ki]) * @as(f64, w_u[ki]);
+                    }
+                    h_f32[fi] = @floatCast((g_acc / (1.0 + @exp(-g_acc))) * u_acc);
+                }
+                _ = try qf.quantizeRow(.q8_1_f32, h_f32, h_q8_one);
+                try qf.dequantizeRow(.q8_1_f32, h_q8_one, h_deq);
+                for (0..n_out) |oi| {
+                    const row_idx = e * n_out + oi;
+                    try qf.dequantizeRow(pair.dn, wd[row_idx * wd_row_b ..][0..wd_row_b], wd_row);
+                    var d_acc: f64 = 0.0;
+                    for (0..ffn_n) |fi| d_acc += @as(f64, h_deq[fi]) * @as(f64, wd_row[fi]);
+                    const contrib: f32 = @floatCast(d_acc * rw);
+                    tok_acc[oi] += contrib;
+                }
+            }
+            @memcpy(out_direct[t * n_out ..][0..n_out], tok_acc[0..n_out]);
+        }
+        try std.testing.expectEqualSlices(f32, out_direct, out);
+
+        // Mutant check: corrupting slot_w[0] MUST cause grouped output to diverge from out_direct.
+        const bad_slot_w = try a.dupe(f32, slot_w);
+        defer a.free(bad_slot_w);
+        bad_slot_w[0] = slot_w[1] + 0.5;
+        const bad_ypair = try a.alloc(f32, c * TOP_K_EXPERTS * n_out);
+        defer a.free(bad_ypair);
+        const bad_out = try a.alloc(f32, c * n_out);
+        defer a.free(bad_out);
+        try pfMoeDnWeightedRef(a, h_q8, wd, einfo, bad_slot_w, bad_ypair, c, ffn_n, n_out, n_exp, pair.dn);
+        try pfMoeCombineRef(bad_out, bad_ypair, tok_slot, c, n_out);
+        try std.testing.expect(!std.mem.eql(f32, out_direct, bad_out));
     }
 
     // Negative check: duplicate expert for a single token must fail closed.
