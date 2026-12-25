@@ -1,0 +1,39 @@
+# quickgroup-llm
+
+This group holds GPU kernels for steps of a language model. They pick the most likely token and combine the results of several experts. They also update a recurrent state, a summary of earlier tokens that some models carry from step to step. Others copy pages of the cache, which stores the attention data of earlier tokens.
+
+Two of the three source files compile for Metal, CUDA and AMD. `qs_llm_transcendental.qk.hpp` is for Metal only. Today only the Metal versions run.
+
+## When to use it
+
+You do not call it directly. Call the operations of the runtime. They run these kernels:
+
+- `quicksilver.llm.Step` records the steps of a model ([src/llm.zig](../../../src/llm.zig)).
+- `quicksilver.kv` keeps the cache of a model and copies its pages ([src/kv/](../../../src/kv/)).
+- `quicksilver.ext.llm.greedyArgmax` picks the most likely token ([src/ext/llm.zig](../../../src/ext/llm.zig)).
+
+The [group overview](../README.md#run-a-kernel-through-the-runtime) shows how to run a `Step`.
+
+To read the source, import the module `quickgroup_llm`. The overview has a [complete program](../README.md#read-the-source-of-a-kernel).
+
+## Kernels
+
+[kernels/](kernels/) holds three files:
+
+| File | What it does |
+| --- | --- |
+| `qs_llm_core.qk.hpp` | Most likely token, expert results, recurrent state and cache pages. |
+| `qs_llm_argmax_partials.qk.hpp` | The most likely token, when the choice is split into parts. Only tests run it. |
+| `qs_llm_transcendental.qk.hpp` | Operations that need functions such as `exp`, `sin` and `cos`. |
+
+[root.zig](root.zig) also defines the parameter structs. Their layout must equal the structs in the kernels, and the compiler checks their size.
+
+## Limits
+
+On CUDA and AMD, the operations of this group return `UnsupportedOperation`.
+
+## Test and dependents
+
+Run `zig build quickgroup-llm-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test` runs the kernels and compares them with a CPU version.
+
+It needs [common](../common/README.md). The Quicksilver runtime uses it.

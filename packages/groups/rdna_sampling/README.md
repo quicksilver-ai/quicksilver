@@ -1,0 +1,35 @@
+# quickgroup-rdna-sampling
+
+This group holds one kernel for AMD GPUs, written in assembly. It picks the 512 most likely tokens from the output of a model.
+
+## When to use it
+
+Use it to study or to test the kernel on an AMD GPU. The runtime of Quicksilver cannot run it. No run on AMD hardware is recorded for it yet.
+
+The group has no public Zig module. Only the tests and the test program in this repository import it.
+
+## The kernel
+
+`k_qsa_samp_topk` is in [kernels/gfx1151/](kernels/gfx1151/), for the chip `gfx1151` (Strix Halo). The file is an unchanged copy from the project ROCm/plasm. [PROVENANCE.tsv](PROVENANCE.tsv) names its exact version.
+
+For each row of scores it writes 512 token numbers and their scores, in the order of the token numbers.
+
+[root.zig](root.zig) has a CPU version, and `validateDispatch`, which checks the sizes before a launch.
+
+## Run it on AMD
+
+You need a computer with a `gfx1151` GPU, the ROCm runtime, and the LLVM version that the repository names. `scripts/run-rdna-hsa-parity.sh` compares the kernel with its CPU version. The script needs hashes that CI prints. Open "Check commands" in [KERNEL-GROUPS.md](../../../docs/KERNEL-GROUPS.md#checks), row "AMD HSA parity", to see how to get them.
+
+## Limits
+
+- A model can have at most 1,048,560 tokens.
+- Pad the scores of the last row to a multiple of 4 numbers. Otherwise `validateDispatch` returns `UnpaddedLogitsBuffer`.
+- If the model has fewer than 512 tokens, the kernel leaves the rest of the output unchanged. `validateDispatch` returns the number of valid entries.
+- A score that is not a number counts as the lowest score.
+- An *endpoint* is the name of a backend that `qpk` installs for. The endpoint `hip` in [quickpack.yaml](quickpack.yaml) is only a label. It does not mean that this [backend](../../backends/README.md) can run the kernel.
+
+## Test and dependents
+
+Run `zig build quickgroup-rdna-sampling-test -Dprecompile-metal=false` in the repository root. It checks the files and the CPU version, and needs no GPU.
+
+It needs [common](../common/README.md). Nothing else depends on it. [NOTICE](NOTICE) has the license of the original file.
