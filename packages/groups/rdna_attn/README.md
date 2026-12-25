@@ -1,20 +1,24 @@
 # quickgroup-rdna-attn
 
-Native AMD RDNA 3.5 (`gfx1151`, Strix Halo) and RDNA 4 (`gfx1201`, R9700) AMDGPU assembly kernels for Qwen4 Query-Sparse Attention (QSA) lifted from `ROCm/plasm` (`03a86340`), compiled AOT into COv6 HSACO for Direct-ROCr HSA dispatch (`#207`, `#310`).
+This group holds five Query-Sparse Attention (QSA) kernels for AMD GPUs (`gfx1151` Strix Halo and `gfx1201` RDNA 4), lifted from `ROCm/plasm` (`03a86340`).
+
+## Status
+
+These kernels are not wired into the Quicksilver runtime yet, and none of them have been verified on AMD hardware yet ([PROVENANCE.tsv](PROVENANCE.tsv)). The `hip` and `rdna4` endpoints in [quickpack.yaml](quickpack.yaml) are labels only.
 
 ## Kernels
 
-| Entry | Chips | LDS (`gfx1151`) | Kernarg | Wave | Summary |
+| Entry | Chips | LDS (`gfx1151`) | Kernarg | Wave | What it does |
 | --- | --- | --- | --- | --- | --- |
-| `k_qsa_score` | `gfx1151`, `gfx1201` | 0 B | 40 B | 32 | Indexer block-score GEMV (`iQ` x 4-key mean-pooled FP16 `iK`). |
-| `k_qsa_topk` | `gfx1151`, `gfx1201` | 17,920 B | 32 B | 32 | Exact top-512 block selector (4-pass 8-bit packed-u16x2 radix select). |
-| `k_qsa_attn` | `gfx1151`, `gfx1201` | 0 B | 64 B | 32 | Split-KV QSA attention emitting per-split partial `(O, m, l)` (used on `gfx1151` prefill and decode). |
-| `k_qsa_combine` | `gfx1151`, `gfx1201` | 0 B | 40 B | 32 | Online-softmax split-KV merge + sigmoid output gate. |
-| `k_qsa_attn_pf` | `gfx1151`, `gfx1201` | 0 B | 64 B | 32 | Single-pass prefill QSA attention (used on `gfx1201` prefill). |
+| `k_qsa_score` | `gfx1151`, `gfx1201` | 0 B | 40 B | 32 | Scores each 4-token block from the query and mean-pooled block keys. |
+| `k_qsa_topk` | `gfx1151`, `gfx1201` | 17,920 B | 32 B | 32 | Picks the top 512 blocks in ascending block-index order. |
+| `k_qsa_attn` | `gfx1151`, `gfx1201` | 0 B | 64 B | 32 | Split-KV attention that writes per-split partial `(O, m, l)` (used by upstream plasm on `gfx1151` prefill and decode). |
+| `k_qsa_combine` | `gfx1151`, `gfx1201` | 0 B | 40 B | 32 | Merges split-KV partials with online softmax and applies the sigmoid output gate. |
+| `k_qsa_attn_pf` | `gfx1151`, `gfx1201` | 0 B | 64 B | 32 | Single-pass prefill attention with fused sigmoid gate (used by upstream plasm on `gfx1201` prefill). |
 
-[kernels/](kernels/) has one directory per chip (`gfx1151` and `gfx1201`). Exact source hashes and derivations are recorded in [PROVENANCE.tsv](PROVENANCE.tsv).
+[kernels/](kernels/) has one folder per chip (`gfx1151` and `gfx1201`). Exact source hashes are recorded in [PROVENANCE.tsv](PROVENANCE.tsv).
 
-[root.zig](root.zig) holds the CPU reference implementations and dispatch contract validators (`validateScoreDispatch`, `validateDispatch`, `validateAttnDispatch`, `validateCombineDispatch`, `validateAttnPfDispatch`).
+[root.zig](root.zig) holds the CPU references (following each kernel's exact order) and launch validators (`validateScoreDispatch`, `validateDispatch`, `validateAttnDispatch`, `validateCombineDispatch`, `validateAttnPfDispatch`).
 
 ## Limits
 
@@ -25,8 +29,8 @@ A block holds 4 tokens and is visible once complete before the query position:
 
 ## Verification
 
-- `zig build quickgroup-rdna-attn-test -Dprecompile-metal=false` verifies all 10 dual-chip `asm_contracts.tsv` entries, `PROVENANCE.tsv` SHA-256 digests + mutant checks, and exact CPU references without a GPU.
-- `qs-kg-validate hsaco` checks assembled + linked HSACO code objects under pinned LLVM 19.1.1.
+- `zig build quickgroup-rdna-attn-test -Dprecompile-metal=false` checks all 10 dual-chip `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, and CPU references without a GPU.
+- `qs-kg-validate hsaco` checks assembled and linked code objects under pinned LLVM 19.1.1.
 - `scripts/run-rdna-hsa-parity.sh` runs Direct-ROCr HSA parity on `gfx1151` hardware.
 
 Depends on [common](../common/README.md). See [NOTICE](NOTICE) for upstream license notices.
