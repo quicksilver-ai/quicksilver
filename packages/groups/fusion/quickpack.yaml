@@ -3,7 +3,7 @@ package:
   version: 0.1.0
   publish: false
   kind: kernel
-  license: Apache-2.0
+  license: Apache-2.0 AND MIT
   language: zig
   description: "Comptime KernelGroup binary tree, named core slots, 6-rule validator, host Params builder, and C++14 generator"
 

@@ -1769,7 +1769,7 @@ test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with p
         };
         const ov = qe.runtime.EngineRuntime.validateOpenJsonFields(&open_cfg);
         try std.testing.expectEqual(qe.Verdict.Code.unsupported, ov.code);
-        try std.testing.expect(std.mem.indexOf(u8, qe.items(u8, ov.why), "cuda_rms_threads") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ov.whySlice(), "cuda_rms_threads") != null);
     }
 
     // 5. Negative CUDA controls: RTX 3090 Ti, RTX 3080, and sm89 -> no match (empty options_json).

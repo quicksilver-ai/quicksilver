@@ -1,5 +1,6 @@
+// Copyright © 2024-2026 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/steel/gemm/{nax,gemm_nax,params,transforms}.h (MIT, see THIRD-PARTY-MLX.txt). Changes: self-contained MSL 4.0 shared NAX primitives for Quicksilver MathOrder.mlx.
 // Shared MLX NAX BF16 GEMM Primitives for Quicksilver (`MathOrder.mlx` 0-ULP bit-exact parity).
-// Ported from Apple MLX `steel/gemm` (Copyright (c) 2024-2026 Apple Inc., MIT License).
 //
 // Self-contained MSL 4.0 (Apple9+/M5 NAX MPP) common header prepended at comptime to:
 //   - `qs_mlx_nax_gemm_splitk.metal` (Case 3: split-K NAX, specialized on `(kAlignM, kAlignN)`)

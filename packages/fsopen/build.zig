@@ -11,12 +11,23 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    const pb_mod = b.addModule("plugin_boundary", .{
+        .root_source_file = b.path("src/plugin_boundary.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "fsopen", .module = mod }},
+    });
+
     const tests_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "fsopen", .module = mod }},
+        .imports = &.{
+            .{ .name = "fsopen", .module = mod },
+            .{ .name = "plugin_boundary", .module = pb_mod },
+        },
     });
     const suite_tests = b.addTest(.{
         .name = "fsopen-test",

@@ -1518,7 +1518,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     };
     const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
     const m40_lv = qs.metal_units.MetalStd.metal4_0.langVer();
-    var expected_checks: usize = 8 + 1;
+    var expected_checks: usize = 9 + 1;
     for (ops_checks) |chk| {
         const u = qs.metal_units.get(chk.id);
         expected_checks += u.modes.len;
@@ -1605,6 +1605,20 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.ptr,
         kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.len,
+        m32_lv,
+        @intFromEnum(qs.types.MathMode.precise),
+    }));
+    checks_run += 1;
+
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_gdn_norm_gate_q8_f32",
+        .msl_source = kg_fusion.rdna_decode_ops_ref.standalone_msl.RDNA_DECODE_OPS_MSL,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw,
+        kg_fusion.rdna_decode_ops_ref.standalone_msl.RDNA_DECODE_OPS_MSL.ptr,
+        kg_fusion.rdna_decode_ops_ref.standalone_msl.RDNA_DECODE_OPS_MSL.len,
         m32_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
@@ -2809,5 +2823,225 @@ test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; 
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&y_qmm, x_qmm, qw_packed, qw_scales, qw_biases, true, opt_gs, opt_bits, "affine", gs));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_qmm));
         try std.testing.expectEqual(count_before, ctx.pipelines.count());
+    }
+}
+
+test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) parity" {
+    const allocator = std.testing.allocator;
+    const ref = @import("quickgroup_fusion").rdna_decode_ops_ref;
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const pso_gdn = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_gdn_norm_gate_q8_f32",
+        .msl_source = ref.standalone_msl.RDNA_DECODE_OPS_MSL,
+        .math_mode = .precise,
+    });
+    const pso_ple = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_ple_conv_add_f32",
+        .msl_source = ref.standalone_msl.RDNA_DECODE_OPS_MSL,
+        .math_mode = .precise,
+    });
+    const pso_hc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_hc_comb_norm_q8_f32",
+        .msl_source = ref.standalone_msl.RDNA_DECODE_OPS_MSL,
+        .math_mode = .precise,
+    });
+
+    var rng = test_operands.Rng.init(0x5153_4750_5552_444e);
+
+    // 1. `qs_fusion_gdn_norm_gate_q8_f32`
+    {
+        const B: u32 = 2;
+        const H: u32 = 4;
+        const out_stride: u32 = 1024;
+        const out_off: u32 = 128;
+        const z_stride: u32 = 768;
+        const q8_stride: u32 = H * 4 * 40;
+
+        const out_in = try allocator.alloc(f32, B * out_stride);
+        defer allocator.free(out_in);
+        const z_in = try allocator.alloc(f32, B * z_stride);
+        defer allocator.free(z_in);
+        var ssm_norm: [128]f32 = undefined;
+        const ref_q8 = try allocator.alloc(u8, B * q8_stride);
+        defer allocator.free(ref_q8);
+        for (out_in) |*v| v.* = rng.nextUnitF32() * 1.5;
+        for (z_in) |*v| v.* = rng.nextUnitF32() * 2.0;
+        for (&ssm_norm) |*v| v.* = 0.5 + @abs(rng.nextUnitF32());
+
+        const params: ref.GdnNormGateQ8Params = .{
+            .B = B,
+            .v_heads = H,
+            .out_row_stride_elems = out_stride,
+            .out_offset_elems = out_off,
+            .z_row_stride_elems = z_stride,
+            .out_q8_row_stride_bytes = q8_stride,
+            .eps = 1e-6,
+            ._pad = 0,
+        };
+        try ref.gdnNormGateQ8Ref(out_in, &ssm_norm, z_in, ref_q8, params);
+
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x7264_0201 });
+        defer case.deinit();
+        const op_out = try case.input("out_in", .float32, &.{@intCast(out_in.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = out_in } });
+        const op_norm = try case.input("ssm_norm", .float32, &.{@intCast(ssm_norm.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &ssm_norm } });
+        const op_z = try case.input("z_in", .float32, &.{@intCast(z_in.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = z_in } });
+        const op_q8 = try case.output("out_q8", .uint8, &.{@intCast(ref_q8.len)}, .{ .layout = .packed_no_contract });
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso_gdn);
+        try enc.setTensorReadOnly(op_out.tensor, 0);
+        try enc.setTensorReadOnly(op_norm.tensor, 1);
+        try enc.setTensorReadOnly(op_z.tensor, 2);
+        try enc.setTensor(op_q8.tensor, 3);
+        try enc.setValue(ref.GdnNormGateQ8Params, &params, 4);
+        try enc.launchThreadgroups(tt, .{ B * H, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try op_q8.expectEqual(u8, ref_q8);
+        try case.finish();
+    }
+
+    // 2. `qs_fusion_ple_conv_add_f32` (B=8 checkpoints)
+    {
+        const B: u32 = 8;
+        const ch: u32 = 512;
+        const hidden_ref = try allocator.alloc(f32, B * ch);
+        defer allocator.free(hidden_ref);
+        const hidden_init = try allocator.alloc(f32, B * ch);
+        defer allocator.free(hidden_init);
+        const gated = try allocator.alloc(f32, B * ch);
+        defer allocator.free(gated);
+        const normed = try allocator.alloc(f32, B * ch);
+        defer allocator.free(normed);
+        const hist_in = try allocator.alloc(f32, 9 * ch);
+        defer allocator.free(hist_in);
+        const w_f16 = try allocator.alloc(u16, 4 * ch);
+        defer allocator.free(w_f16);
+        const hist_ref = try allocator.alloc(f32, B * 9 * ch);
+        defer allocator.free(hist_ref);
+
+        for (hidden_init) |*v| v.* = rng.nextUnitF32();
+        @memcpy(hidden_ref, hidden_init);
+        for (gated) |*v| v.* = rng.nextUnitF32();
+        for (normed) |*v| v.* = rng.nextUnitF32();
+        for (hist_in) |*v| v.* = rng.nextUnitF32();
+        for (w_f16) |*w| {
+            const fh: f16 = @floatCast(rng.nextUnitF32() * 0.75);
+            w.* = @bitCast(fh);
+        }
+
+        const params: ref.PleConvAddParams = .{ .B = B, .channels = ch, .write_checkpoints = 1, ._pad = 0 };
+        try ref.pleConvAddRef(hidden_ref, gated, normed, hist_in, w_f16, hist_ref, params);
+
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x7264_0202 });
+        defer case.deinit();
+        const op_hid = try case.inout("hidden", .float32, &.{@intCast(hidden_init.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = hidden_init } });
+        const op_gate = try case.input("gated", .float32, &.{@intCast(gated.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = gated } });
+        const op_norm = try case.input("normed", .float32, &.{@intCast(normed.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = normed } });
+        const op_hin = try case.input("hist_in", .float32, &.{@intCast(hist_in.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = hist_in } });
+        const op_w = try case.input("w_f16", .uint16, &.{@intCast(w_f16.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = w_f16 } });
+        const op_hout = try case.output("hist_out", .float32, &.{@intCast(hist_ref.len)}, .{ .layout = .packed_no_contract });
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso_ple);
+        try enc.setTensor(op_hid.tensor, 0);
+        try enc.setTensorReadOnly(op_gate.tensor, 1);
+        try enc.setTensorReadOnly(op_norm.tensor, 2);
+        try enc.setTensorReadOnly(op_hin.tensor, 3);
+        try enc.setTensorReadOnly(op_w.tensor, 4);
+        try enc.setTensor(op_hout.tensor, 5);
+        try enc.setValue(ref.PleConvAddParams, &params, 6);
+        try enc.launchThreadgroups(tt, .{ (ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try op_hid.expectEqual(f32, hidden_ref);
+        try op_hout.expectEqual(f32, hist_ref);
+        try case.finish();
+    }
+
+    // 3. `qs_fusion_hc_comb_norm_q8_f32` (with shared expert)
+    {
+        const B: u32 = 2;
+        const D: u32 = 2048;
+        const res_ref = try allocator.alloc(f32, B * 4 * D);
+        defer allocator.free(res_ref);
+        const res_init = try allocator.alloc(f32, B * 4 * D);
+        defer allocator.free(res_init);
+        const blk_out = try allocator.alloc(f32, B * D);
+        defer allocator.free(blk_out);
+        const inj = try allocator.alloc(f32, B * 512);
+        defer allocator.free(inj);
+        const sh_out = try allocator.alloc(f32, B * D);
+        defer allocator.free(sh_out);
+        const sh_gate = try allocator.alloc(f32, B * 4);
+        defer allocator.free(sh_gate);
+        const nw = try allocator.alloc(f32, 4 * D);
+        defer allocator.free(nw);
+        const xn_ref = try allocator.alloc(f32, B * 4 * D);
+        defer allocator.free(xn_ref);
+        const q8_ref = try allocator.alloc(u8, B * 4 * 64 * 40);
+        defer allocator.free(q8_ref);
+
+        for (res_init) |*v| v.* = rng.nextUnitF32();
+        @memcpy(res_ref, res_init);
+        for (blk_out) |*v| v.* = rng.nextUnitF32() * 0.75;
+        for (inj) |*v| v.* = rng.nextUnitF32() * 1.5;
+        for (sh_out) |*v| v.* = rng.nextUnitF32() * 0.75;
+        for (sh_gate) |*v| v.* = rng.nextUnitF32();
+        for (nw) |*v| v.* = 0.5 + @abs(rng.nextUnitF32());
+
+        const params: ref.HcCombNormQ8Params = .{
+            .B = B,
+            .dim = D,
+            .inject_stride_elems = 512,
+            .shexp_gate_stride_elems = 4,
+            .has_shexp = 1,
+            .eps = 1e-6,
+            ._pad0 = 0,
+            ._pad1 = 0,
+        };
+        try ref.hcCombNormQ8Ref(res_ref, blk_out, inj, sh_out, sh_gate, nw, xn_ref, q8_ref, params);
+
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x7264_0203 });
+        defer case.deinit();
+        const op_res = try case.inout("res_hc", .float32, &.{@intCast(res_init.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = res_init } });
+        const op_blk = try case.input("blk_out", .float32, &.{@intCast(blk_out.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = blk_out } });
+        const op_inj = try case.input("inject", .float32, &.{@intCast(inj.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = inj } });
+        const op_sho = try case.input("shexp_out", .float32, &.{@intCast(sh_out.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = sh_out } });
+        const op_shg = try case.input("shexp_gate", .float32, &.{@intCast(sh_gate.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = sh_gate } });
+        const op_nw = try case.input("next_norm_w", .float32, &.{@intCast(nw.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = nw } });
+        const op_xn = try case.output("out_xn", .float32, &.{@intCast(xn_ref.len)}, .{ .layout = .packed_no_contract });
+        const op_q8 = try case.output("out_q8", .uint8, &.{@intCast(q8_ref.len)}, .{ .layout = .packed_no_contract });
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso_hc);
+        try enc.setTensor(op_res.tensor, 0);
+        try enc.setTensorReadOnly(op_blk.tensor, 1);
+        try enc.setTensorReadOnly(op_inj.tensor, 2);
+        try enc.setTensorReadOnly(op_sho.tensor, 3);
+        try enc.setTensorReadOnly(op_shg.tensor, 4);
+        try enc.setTensorReadOnly(op_nw.tensor, 5);
+        try enc.setTensor(op_xn.tensor, 6);
+        try enc.setTensor(op_q8.tensor, 7);
+        try enc.setValue(ref.HcCombNormQ8Params, &params, 8);
+        try enc.launchThreadgroups(tt, .{ B * 4, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try op_res.expectEqual(f32, res_ref);
+        try op_xn.expectEqual(f32, xn_ref);
+        try op_q8.expectEqual(u8, q8_ref);
+        try case.finish();
     }
 }

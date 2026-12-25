@@ -80,6 +80,123 @@ def _probe_c_header_facts() -> dict[str, object]:
 
 
 _HEADER_FACTS: dict[str, object] | None = None
+_TEST_OPS_LIB_DIR: tempfile.TemporaryDirectory[str] | None = None
+_TEST_OPS_LIB_PATH: str | None = None
+
+
+def _get_test_ops_lib_path() -> str:
+    """Compile a tiny C shared library providing real image-backed `QsOpInvokeFn` callbacks
+    so Python binding tests satisfy `#896` `acceptCode` verification."""
+    global _TEST_OPS_LIB_DIR, _TEST_OPS_LIB_PATH
+    if _TEST_OPS_LIB_PATH is not None:
+        return _TEST_OPS_LIB_PATH
+    c_src = textwrap.dedent(
+        """
+        #include <pthread.h>
+        #include <stdint.h>
+        #include <stdlib.h>
+        #include "quicksilver_ext.h"
+
+        typedef struct {
+            int count;
+            int backend_kind;
+        } CountState;
+
+        typedef struct {
+            pthread_mutex_t mu;
+            pthread_cond_t cv;
+            int entered;
+            int release;
+            int worker_rc;
+            int (*invoke_op_fn)(const char*, QsOpContext*);
+        } BusyHolderState;
+
+        void* qs_py_test_busy_new(void* invoke_op_fn) {
+            BusyHolderState* st = (BusyHolderState*)calloc(1, sizeof(BusyHolderState));
+            if (!st) return NULL;
+            pthread_mutex_init(&st->mu, NULL);
+            pthread_cond_init(&st->cv, NULL);
+            st->invoke_op_fn = (int (*)(const char*, QsOpContext*))invoke_op_fn;
+            return st;
+        }
+
+        void qs_py_test_busy_wait_entered(void* ud) {
+            BusyHolderState* st = (BusyHolderState*)ud;
+            pthread_mutex_lock(&st->mu);
+            while (!st->entered) pthread_cond_wait(&st->cv, &st->mu);
+            pthread_mutex_unlock(&st->mu);
+        }
+
+        void qs_py_test_busy_release(void* ud) {
+            BusyHolderState* st = (BusyHolderState*)ud;
+            pthread_mutex_lock(&st->mu);
+            st->release = 1;
+            pthread_cond_broadcast(&st->cv);
+            pthread_mutex_unlock(&st->mu);
+        }
+
+        void qs_py_test_busy_free(void* ud) {
+            BusyHolderState* st = (BusyHolderState*)ud;
+            if (!st) return;
+            pthread_mutex_destroy(&st->mu);
+            pthread_cond_destroy(&st->cv);
+            free(st);
+        }
+
+        int qs_py_test_noop(QsOpContext* ctx, void* ud) {
+            (void)ctx; (void)ud;
+            return 0;
+        }
+
+        int qs_py_test_count(QsOpContext* ctx, void* ud) {
+            if (ud) {
+                CountState* st = (CountState*)ud;
+                st->count += 1;
+                st->backend_kind = ctx ? ctx->backend_kind : -1;
+            }
+            return 0;
+        }
+
+        int qs_py_test_busy_holder(QsOpContext* ctx, void* ud) {
+            BusyHolderState* st = (BusyHolderState*)ud;
+            if (!st) return -1;
+            pthread_mutex_lock(&st->mu);
+            st->entered = 1;
+            pthread_cond_broadcast(&st->cv);
+            while (!st->release) {
+                pthread_cond_wait(&st->cv, &st->mu);
+            }
+            pthread_mutex_unlock(&st->mu);
+            if (st->invoke_op_fn) {
+                st->worker_rc = st->invoke_op_fn("py.test.busy_worker", ctx);
+            }
+            return st->worker_rc;
+        }
+        """
+    )
+    _TEST_OPS_LIB_DIR = tempfile.TemporaryDirectory(prefix="qs-py-test-ops-")
+    td = Path(_TEST_OPS_LIB_DIR.name)
+    src = td / "test_ops.c"
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    out = td / f"libqs_py_test_ops{ext}"
+    src.write_text(c_src, encoding="utf-8")
+    cc = os.environ.get("CC", "cc")
+    comp = subprocess.run(
+        [cc, "-shared", "-fPIC", "-O2", "-pthread", f"-I{_INCLUDE_DIR}", str(src), "-o", str(out)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if comp.returncode != 0:
+        raise RuntimeError(f"failed to compile test ops helper library: {comp.stderr}")
+    _TEST_OPS_LIB_PATH = str(out)
+    return _TEST_OPS_LIB_PATH
+
+
+def _c_invoke_fn(symbol: str = "qs_py_test_noop") -> qs.OpInvokeFn:
+    lib = ctypes.CDLL(_get_test_ops_lib_path())
+    addr = ctypes.cast(getattr(lib, symbol), ctypes.c_void_p).value
+    return qs.OpInvokeFn(addr)
 
 
 def _get_header_facts() -> dict[str, object]:
@@ -96,6 +213,9 @@ def _run_isolated(case: unittest.TestCase, body: str) -> None:
         "import ctypes, gc, os, sys, threading, time\n"
         "import quicksilver as qs\n"
         "qs.load_lib()\n"
+        f"_OPS_LIB = ctypes.CDLL({_get_test_ops_lib_path()!r})\n"
+        "def _c_fn(name='qs_py_test_noop'):\n"
+        "    return qs.OpInvokeFn(ctypes.cast(getattr(_OPS_LIB, name), ctypes.c_void_p).value)\n"
         + textwrap.dedent(body)
     )
     proc = subprocess.run(
@@ -205,10 +325,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             _ = graph.cmd_count
 
     def test_plugin_registry_rejects_forbidden_override_flag_while_building(self) -> None:
-        @qs.OpInvokeFn
-        def _invoke(_ctx_ptr: ctypes.POINTER(qs.OpContext), _userdata: int) -> int:
-            return 0
-
         desc = qs.OpDesc(
             abi_version=qs.QS_PLUGIN_ABI_VERSION,
             backends_mask=qs.QS_BACKEND_MASK_ALL,
@@ -218,12 +334,48 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             flags=qs.QS_OP_FLAG_DETERMINISTIC | (1 << 3),
             name=b"py.test.override_flag",
             userdata=None,
-            invoke=_invoke,
+            invoke=_c_invoke_fn(),
         )
         with self.assertRaises(qs.QuicksilverError):
             qs.PluginRegistry.register_op(desc)
         self.assertFalse(qs.PluginRegistry.has_op("py.test.override_flag"))
         self.assertEqual(qs.PluginRegistry.op_count(), 0)
+
+    def test_register_op_refuses_non_image_jit_trampoline_and_data_ptr(self) -> None:
+        @qs.OpInvokeFn
+        def _jit_trampoline(_ctx_ptr: ctypes.POINTER(qs.OpContext), _userdata: int) -> int:
+            return 0
+
+        desc_jit = qs.OpDesc(
+            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+            backends_mask=qs.QS_BACKEND_MASK_ALL,
+            min_inputs=0,
+            max_inputs=1,
+            num_outputs=0,
+            flags=qs.QS_OP_FLAG_DETERMINISTIC,
+            name=b"py.test.jit_refused",
+            userdata=None,
+            invoke=_jit_trampoline,
+        )
+        with self.assertRaises(qs.QuicksilverError):
+            qs.PluginRegistry.register_op(desc_jit)
+        self.assertFalse(qs.PluginRegistry.has_op("py.test.jit_refused"))
+
+        buf = ctypes.create_string_buffer(64)
+        desc_data = qs.OpDesc(
+            abi_version=qs.QS_PLUGIN_ABI_VERSION,
+            backends_mask=qs.QS_BACKEND_MASK_ALL,
+            min_inputs=0,
+            max_inputs=1,
+            num_outputs=0,
+            flags=qs.QS_OP_FLAG_DETERMINISTIC,
+            name=b"py.test.data_refused",
+            userdata=None,
+            invoke=qs.OpInvokeFn(ctypes.addressof(buf)),
+        )
+        with self.assertRaises(qs.QuicksilverError):
+            qs.PluginRegistry.register_op(desc_data)
+        self.assertFalse(qs.PluginRegistry.has_op("py.test.data_refused"))
 
     def test_null_arg_registry_call_sets_error(self) -> None:
         rc = int(qs.get_lib().qs_ext_register_op(None))
@@ -231,10 +383,6 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         self.assertIn("null descriptor", qs.last_error())
 
     def test_python_register_op_rejects_deinit_callback(self) -> None:
-        @qs.OpInvokeFn
-        def _invoke(_ctx_ptr: ctypes.POINTER(qs.OpContext), _userdata: int) -> int:
-            return 0
-
         @qs.OpDeinitFn
         def _deinit(_userdata: int) -> None:
             return None
@@ -248,7 +396,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             flags=qs.QS_OP_FLAG_DETERMINISTIC,
             name=b"py.test.nonnull_deinit",
             userdata=None,
-            invoke=_invoke,
+            invoke=_c_invoke_fn(),
             deinit=_deinit,
         )
         with self.assertRaises(qs.QuicksilverError):
@@ -272,13 +420,11 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             assert reg.list_ops() == []
             assert not reg.has_op("py.test.noop")
 
-            invoked = {"count": 0, "backend_kind": -1}
+            class _CountState(ctypes.Structure):
+                _fields_ = [("count", ctypes.c_int), ("backend_kind", ctypes.c_int)]
 
-            @qs.OpInvokeFn
-            def _invoke(ctx_ptr, _userdata):
-                invoked["count"] += 1
-                invoked["backend_kind"] = ctx_ptr.contents.backend_kind
-                return 0
+            st = _CountState(0, -1)
+            _invoke = _c_fn("qs_py_test_count")
 
             desc = qs.OpDesc(
                 abi_version=qs.QS_PLUGIN_ABI_VERSION,
@@ -288,7 +434,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
                 num_outputs=0,
                 flags=qs.QS_OP_FLAG_DETERMINISTIC | qs.QS_OP_FLAG_REPLAYABLE,
                 name=b"py.test.noop",
-                userdata=None,
+                userdata=ctypes.addressof(st),
                 invoke=_invoke,
             )
             reg.register_op(desc)
@@ -305,12 +451,12 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
                 raise AssertionError("expected NotFrozen before freeze")
             except qs.QuicksilverError:
                 pass
-            assert invoked["count"] == 0
+            assert st.count == 0
 
             reg.freeze()
             reg.invoke_op("py.test.noop", ctx)
-            assert invoked["count"] == 1
-            assert invoked["backend_kind"] == int(qs.BackendKind.METAL)
+            assert st.count == 1
+            assert st.backend_kind == int(qs.BackendKind.METAL)
 
             try:
                 reg.register_op(desc)
@@ -343,14 +489,12 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         _run_isolated(
             self,
             """
-            calls = {"n": 0}
+            class _CountState(ctypes.Structure):
+                _fields_ = [("count", ctypes.c_int), ("backend_kind", ctypes.c_int)]
+
+            st = _CountState(0, -1)
 
             def _register_ephemeral():
-                @qs.OpInvokeFn
-                def _ephemeral_invoke(_ctx_ptr, _userdata):
-                    calls["n"] += 1
-                    return 0
-
                 desc = qs.OpDesc(
                     abi_version=qs.QS_PLUGIN_ABI_VERSION,
                     backends_mask=qs.QS_BACKEND_MASK_ALL,
@@ -359,8 +503,8 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
                     num_outputs=0,
                     flags=qs.QS_OP_FLAG_DETERMINISTIC,
                     name=b"py.test.gc_safe",
-                    userdata=None,
-                    invoke=_ephemeral_invoke,
+                    userdata=ctypes.addressof(st),
+                    invoke=_c_fn("qs_py_test_count"),
                 )
                 qs.PluginRegistry.register_op(desc)
 
@@ -374,7 +518,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
                 backend_kind=int(qs.BackendKind.METAL),
             )
             qs.PluginRegistry.invoke_op("py.test.gc_safe", ctx)
-            assert calls["n"] == 1
+            assert st.count == 1
 
             qs.shutdown()
             assert qs.PluginRegistry._registered_ops == {}
@@ -392,9 +536,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         _run_isolated(
             self,
             """
-            @qs.OpInvokeFn
-            def _invoke(_ctx_ptr, _userdata):
-                return 0
+            _invoke = _c_fn()
 
             desc = qs.OpDesc(
                 abi_version=qs.QS_PLUGIN_ABI_VERSION,
@@ -441,67 +583,70 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         _run_isolated(
             self,
             """
-            worker_result = {"value": 0}
-            entered = threading.Event()
-            shutdown_failed = threading.Event()
-            holder_errors = []
+            class _CountState(ctypes.Structure):
+                _fields_ = [("count", ctypes.c_int), ("backend_kind", ctypes.c_int)]
 
-            @qs.OpInvokeFn
-            def _worker(_ctx_ptr, _userdata):
-                worker_result["value"] = 42
-                return 0
+            _OPS_LIB.qs_py_test_busy_new.argtypes = [ctypes.c_void_p]
+            _OPS_LIB.qs_py_test_busy_new.restype = ctypes.c_void_p
+            _OPS_LIB.qs_py_test_busy_wait_entered.argtypes = [ctypes.c_void_p]
+            _OPS_LIB.qs_py_test_busy_release.argtypes = [ctypes.c_void_p]
+            _OPS_LIB.qs_py_test_busy_free.argtypes = [ctypes.c_void_p]
 
-            @qs.OpInvokeFn
-            def _holder(ctx_ptr, _userdata):
-                try:
-                    entered.set()
-                    assert shutdown_failed.wait(timeout=5.0)
-                    # After Busy qs.shutdown() returned -1, the live reader must still be able
-                    # to invoke ops and read the intact registry cleanly.
-                    qs.PluginRegistry.invoke_op("py.test.busy_worker", ctx_ptr.contents)
-                except BaseException as exc:
-                    holder_errors.append(exc)
-                    return -1
-                return 0
-
-            for name, fn in ((b"py.test.busy_worker", _worker), (b"py.test.busy_holder", _holder)):
-                desc = qs.OpDesc(
-                    abi_version=qs.QS_PLUGIN_ABI_VERSION,
-                    backends_mask=qs.QS_BACKEND_MASK_ALL,
-                    min_inputs=0,
-                    max_inputs=1,
-                    num_outputs=0,
-                    flags=qs.QS_OP_FLAG_DETERMINISTIC,
-                    name=name,
-                    userdata=None,
-                    invoke=fn,
-                )
-                qs.PluginRegistry.register_op(desc)
-            qs.PluginRegistry.freeze()
-
-            ctx = qs.OpContext(
-                abi_version=qs.QS_PLUGIN_ABI_VERSION,
-                backend_kind=int(qs.BackendKind.METAL),
-            )
-            t = threading.Thread(target=qs.PluginRegistry.invoke_op, args=("py.test.busy_holder", ctx))
-            t.start()
-            assert entered.wait(timeout=5.0)
-
+            worker_st = _CountState(0, -1)
+            invoke_sym = ctypes.cast(qs.get_lib().qs_ext_invoke_op, ctypes.c_void_p).value
+            busy_ud = _OPS_LIB.qs_py_test_busy_new(invoke_sym)
             try:
+                for name, fn, ud in (
+                    (b"py.test.busy_worker", _c_fn("qs_py_test_count"), ctypes.addressof(worker_st)),
+                    (b"py.test.busy_holder", _c_fn("qs_py_test_busy_holder"), busy_ud),
+                ):
+                    desc = qs.OpDesc(
+                        abi_version=qs.QS_PLUGIN_ABI_VERSION,
+                        backends_mask=qs.QS_BACKEND_MASK_ALL,
+                        min_inputs=0,
+                        max_inputs=1,
+                        num_outputs=0,
+                        flags=qs.QS_OP_FLAG_DETERMINISTIC,
+                        name=name,
+                        userdata=ud,
+                        invoke=fn,
+                    )
+                    qs.PluginRegistry.register_op(desc)
+                qs.PluginRegistry.freeze()
+
+                ctx = qs.OpContext(
+                    abi_version=qs.QS_PLUGIN_ABI_VERSION,
+                    backend_kind=int(qs.BackendKind.METAL),
+                )
+                holder_err = []
+
+                def _run_holder():
+                    try:
+                        qs.PluginRegistry.invoke_op("py.test.busy_holder", ctx)
+                    except BaseException as exc:
+                        holder_err.append(exc)
+
+                t = threading.Thread(target=_run_holder)
+                t.start()
+                _OPS_LIB.qs_py_test_busy_wait_entered(busy_ud)
+
+                try:
+                    qs.shutdown()
+                    raise AssertionError("expected Busy while reader holds registry")
+                except qs.QuicksilverError as exc:
+                    assert "busy" in str(exc).lower(), repr(exc)
+                assert b"py.test.busy_worker" in qs.PluginRegistry._registered_ops
+
+                _OPS_LIB.qs_py_test_busy_release(busy_ud)
+                t.join(timeout=5.0)
+                assert holder_err == [], repr(holder_err)
+                assert worker_st.count == 1
+
+                # Retry now succeeds once all readers have exited.
                 qs.shutdown()
-                raise AssertionError("expected Busy while reader holds registry")
-            except qs.QuicksilverError as exc:
-                assert "busy" in str(exc).lower(), repr(exc)
-            assert b"py.test.busy_worker" in qs.PluginRegistry._registered_ops
-
-            shutdown_failed.set()
-            t.join(timeout=5.0)
-            assert holder_errors == [], repr(holder_errors)
-            assert worker_result["value"] == 42
-
-            # Retry now succeeds once all readers have exited.
-            qs.shutdown()
-            assert qs.PluginRegistry._registered_ops == {}
+                assert qs.PluginRegistry._registered_ops == {}
+            finally:
+                _OPS_LIB.qs_py_test_busy_free(busy_ud)
             """,
         )
 
@@ -509,9 +654,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         _run_isolated(
             self,
             """
-            @qs.OpInvokeFn
-            def _invoke(_ctx_ptr, _userdata):
-                return 0
+            _invoke = _c_fn()
 
             names = [f"py.test.race_{i}" for i in range(8)]
             for name in names:
@@ -592,9 +735,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
                         for j in range(16):
                             op_name = f"py.test.reg_race.t{tid}.n{j}"
 
-                            @qs.OpInvokeFn
-                            def _cb(_ctx_ptr, _userdata):
-                                return 0
+                            _cb = _c_fn()
 
                             desc = qs.OpDesc(
                                 abi_version=qs.QS_PLUGIN_ABI_VERSION,
@@ -649,9 +790,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         _run_isolated(
             self,
             """
-            @qs.OpInvokeFn
-            def _seed_invoke(_ctx_ptr, _userdata):
-                return 0
+            _seed_invoke = _c_fn()
 
             seed_desc = qs.OpDesc(
                 abi_version=qs.QS_PLUGIN_ABI_VERSION,
@@ -696,9 +835,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
 
                 def _do_register():
                     try:
-                        @qs.OpInvokeFn
-                        def _late_cb(_ctx_ptr, _userdata):
-                            return 0
+                        _late_cb = _c_fn()
 
                         desc = qs.OpDesc(
                             abi_version=qs.QS_PLUGIN_ABI_VERSION,
@@ -769,9 +906,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             try:
                 def _do_register():
                     try:
-                        @qs.OpInvokeFn
-                        def _cb(_ctx_ptr, _userdata):
-                            return 0
+                        _cb = _c_fn()
 
                         desc = qs.OpDesc(
                             abi_version=qs.QS_PLUGIN_ABI_VERSION,
@@ -822,20 +957,14 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         _run_isolated(
             self,
             """
-            calls = {"ff": 0, "fe": 0}
+            class _CountState(ctypes.Structure):
+                _fields_ = [("count", ctypes.c_int), ("backend_kind", ctypes.c_int)]
+
+            st_ff = _CountState(0, -1)
+            st_fe = _CountState(0, -1)
 
             def _register_pair():
-                @qs.OpInvokeFn
-                def _cb_ff(_ctx_ptr, _userdata):
-                    calls["ff"] += 1
-                    return 0
-
-                @qs.OpInvokeFn
-                def _cb_fe(_ctx_ptr, _userdata):
-                    calls["fe"] += 1
-                    return 0
-
-                for raw_name, cb in ((b"py.probe.\\xff", _cb_ff), (b"py.probe.\\xfe", _cb_fe)):
+                for raw_name, st in ((b"py.probe.\\xff", st_ff), (b"py.probe.\\xfe", st_fe)):
                     desc = qs.OpDesc(
                         abi_version=qs.QS_PLUGIN_ABI_VERSION,
                         backends_mask=qs.QS_BACKEND_MASK_ALL,
@@ -844,8 +973,8 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
                         num_outputs=0,
                         flags=qs.QS_OP_FLAG_DETERMINISTIC,
                         name=raw_name,
-                        userdata=None,
-                        invoke=cb,
+                        userdata=ctypes.addressof(st),
+                        invoke=_c_fn("qs_py_test_count"),
                     )
                     qs.PluginRegistry.register_op(desc)
 
@@ -863,7 +992,7 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
             )
             qs.PluginRegistry.invoke_op(b"py.probe.\\xff", ctx)
             qs.PluginRegistry.invoke_op(b"py.probe.\\xfe", ctx)
-            assert calls == {"ff": 1, "fe": 1}
+            assert st_ff.count == 1 and st_fe.count == 1
             qs.shutdown()
             """,
         )
@@ -1223,12 +1352,11 @@ class TestCtypesBoundaryValidation(unittest.TestCase):
         _run_isolated(
             self,
             """
-            calls = {"n": 0}
+            class _CountState(ctypes.Structure):
+                _fields_ = [("count", ctypes.c_int), ("backend_kind", ctypes.c_int)]
 
-            @qs.OpInvokeFn
-            def _invoke(_ctx_ptr, _ud):
-                calls["n"] += 1
-                return 0
+            st = _CountState(0, -1)
+            _invoke = _c_fn("qs_py_test_count")
 
             desc = qs.OpDesc(
                 abi_version=qs.QS_PLUGIN_ABI_VERSION,
@@ -1238,7 +1366,7 @@ class TestCtypesBoundaryValidation(unittest.TestCase):
                 num_outputs=0,
                 flags=qs.QS_OP_FLAG_DETERMINISTIC,
                 name=b"py.probe.nul",
-                userdata=None,
+                userdata=ctypes.addressof(st),
                 invoke=_invoke,
             )
             qs.PluginRegistry.register_op(desc)
@@ -1263,12 +1391,12 @@ class TestCtypesBoundaryValidation(unittest.TestCase):
                 except ValueError:
                     pass
 
-            assert calls["n"] == 0, f"NUL-suffixed invoke_op ran callback {calls['n']} times"
+            assert st.count == 0, f"NUL-suffixed invoke_op ran callback {st.count} times"
 
             # Control: exact registered name still works cleanly.
             assert qs.PluginRegistry.has_op("py.probe.nul")
             qs.PluginRegistry.invoke_op("py.probe.nul", ctx)
-            assert calls["n"] == 1
+            assert st.count == 1
 
             # OpDesc construction and mutation refuse embedded NUL before ctypes truncates.
             try:
@@ -1382,13 +1510,13 @@ class TestCtypesBoundaryValidation(unittest.TestCase):
         with self.assertRaises(AttributeError):
             qs.OpDesc(nonexistent_field=1)
         with self.assertRaises(TypeError):
-            qs.OpDesc(1, abi_version=1)
+            qs.OpDesc(1, struct_size=1)
         with self.assertRaises(ValueError):
             qs.TensorView(shape=(1, 2, 3, 4, 5, 6, 7, 8, 9))
 
-        # Controls: None name, non-UTF-8 bytes without NUL, valid IntEnum, and valid shape tuple pass.
+        # Controls: None name clears inline char[256], non-UTF-8 bytes without NUL, valid IntEnum, and valid shape tuple pass.
         d_null = qs.OpDesc(name=None)
-        self.assertIsNone(d_null.name)
+        self.assertEqual(d_null.name, b"")
         d_raw = qs.OpDesc(name=b"py.ok.\xff")
         self.assertEqual(d_raw.name, b"py.ok.\xff")
         tv = qs.TensorView(dtype=qs.DType.FLOAT32, ndim=2, shape=(4, 8))

@@ -1,3 +1,5 @@
+// Copyright © 2025 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused_nax.h (MIT, see THIRD-PARTY-MLX.txt). Changes: compile-time (kAlignM, kAlignN) specialization without dispatch_bool.
 // Case 4: Compile-Time `(kAlignM, kAlignN)`-Specialized Fused NAX GEMM
 // (from Apple MLX `steel_gemm_fused_nax.h`, 0-ULP bit-exact, zero runtime 4-way `dispatch_bool`).
 // Prepended with `qs_mlx_nax_gemm.metal` shared NAX primitives and a single `QS_INSTANTIATE_KERNEL`

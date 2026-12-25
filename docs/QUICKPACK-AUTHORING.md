@@ -61,16 +61,16 @@ package:
   kind: model
   license: Apache-2.0
   language: zig
-  description: "Standalone qs_engine_v1 runner"
+  description: "Standalone qs_engine_plugin_init_v2 runner"
 
 entrypoints:
   default:
     library: zig-out/lib/libmy_model{ext}
-    symbol: qs_engine_v1
+    symbol: qs_engine_plugin_init_v2
     build: zig build -Doptimize=ReleaseFast
   metal:
     library: zig-out/lib/libmy_model{ext}
-    symbol: qs_engine_v1
+    symbol: qs_engine_plugin_init_v2
     build: zig build -Doptimize=ReleaseFast
 
 weights:
@@ -122,11 +122,28 @@ entrypoints:
 
 Backend plugins must export `qs_backend_plugin_init_v3` matching `QS_BACKEND_ABI_VERSION` in `include/quicksilver_backend.h`.
 
+### Commands (`bin:`)
+
+A package that ships a command-line program declares it in the root `bin:` map. Each key is a command name, and each value is a path relative to the package folder:
+
+```yaml
+bin:
+  mytool: zig-out/bin/mytool
+```
+
+- A command name has 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`. It must not be `.`, start with `-`, contain `..`, or be a Git metadata name such as `.git` or `git~1` (`isSafeName` in `packages/quickpack/src/manifest.zig`).
+- A path must not be empty, start with `/` or `-`, or contain `\`, control characters, or empty, `.` or `..` parts (`isSafeRelPath`).
+- qpk refuses a bad name or path, or a repeated name, with `InvalidManifest` when it reads the manifest.
+- Do not name a command `env` or `env.fish`. qpk accepts these names in the manifest, but it writes its own `PATH` files with these names into the same folder.
+- The target must exist after the build, be a regular file and be executable. Otherwise the install stops with `BinTargetNotFound`, `BinTargetNotRegular` or `BinTargetNotExecutable` (`packages/quickpack/src/bin_links.zig`).
+
+qpk links commands only for a [user install](QUICKPACK-DESIGN.md#when-qpk-installs-for-your-user). It links only the packages that the user names, or that the user-global manifest lists directly. A project install, `--no-build` and `--weight` link nothing. qpk ignores the `bin:` map of the root project. For the example above, the user gets the symlink `~/.local/bin/mytool`, which points to `zig-out/bin/mytool` in the installed copy of the package under `$QUICKPACK_HOME/global/.quickpack/`. The first package that links a name keeps it. [Package commands](QUICKPACK-DESIGN.md#package-commands-bin) describes the name clashes that qpk refuses, and [PATH and shell start files](QUICKPACK-DESIGN.md#path-and-shell-start-files) the start files that it can edit.
+
 ---
 
 ## 3. Inspecting Dylib Binding Points (`qpk inspect`)
 
-`qpk inspect` extracts exported symbols from Mach-O 64-bit (including Universal/Fat) and ELF 64-bit shared libraries directly in pure Zig — without `dlopen` or external `nm` — and joins them with signatures and doc comments parsed from C headers (plus built-in Quicksilver contract summaries for `qs_engine_v1`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, and `qs_ext_shutdown`).
+`qpk inspect` extracts exported symbols from Mach-O 64-bit (including Universal/Fat) and ELF 64-bit shared libraries directly in pure Zig — without `dlopen` or external `nm` — and joins them with signatures and doc comments parsed from C headers (plus built-in Quicksilver contract summaries for `qs_engine_plugin_init_v2`, `qs_engine_register_model`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, and `qs_ext_shutdown`).
 
 ### Usage & Piping
 
@@ -203,7 +220,7 @@ Header-only mode: if a project or installed package declares `package.header` (o
 ```
 
 Field meanings:
-- `symbols[].kind`: `"function"`, `"data"` (e.g. `extern const MlxServeEngine qs_engine_v1`), or `"other"`.
+- `symbols[].kind`: `"function"`, `"data"` (e.g. `extern const MlxServeEngine mlx_serve_engine_v1`), or `"other"`.
 - `symbols[].role`: `"entrypoint"`, `"shutdown"`, `"exported"`, or `"header_only"`.
 - `symbols[].doc_source`: `"header"` (matched in parsed C headers), `"builtin_contract"` (well-known Quicksilver ABI symbol), or `"none"` (undocumented export).
 - `header_only`: declarations present in parsed C headers that are not exported by the built binary (useful for spotting stale headers or missing exports).

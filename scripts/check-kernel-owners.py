@@ -37,23 +37,21 @@ CTRL_FIDELITY_PATH = "packages/groups/qwen4/reference/CTRL_FIDELITY.tsv"
 E1_PREFIX = "packages/groups/qwen4/reference/"
 
 # E2: MLX-verbatim files that do not include qs_kernel.h, pinned by SHA-256.
-# Pin update (#519 D1): parameter struct definitions and banners in
-# qs_mlx_nax_{gemm,gemm_thin,qmm,sdpa}.metal moved to Zig-generated
-# packages/groups/nax/qs_nax_{gemm,qmm,sdpa}_abi.zig (0 kernel code changes,
-# 0 Metal LLVM AIR diff verified across all declared modes).
+# Pin update (#1555): comment-only Apple Inc. MIT attribution headers added/standardized
+# (0 non-comment token diff, 0 Metal LLVM AIR diff verified across all declared modes).
 E2_PINNED_HASHES: dict[str, str] = {
     "packages/groups/nax/kernels/qs_mlx_nax_gemm.metal":
-        "be0089adeb0ae4ec01c084c5770745d35aa0a21a616bfb1a98d9053ccbddc39e",
+        "0704d58fc310eb8921d7512f25383e8f3af5626e90a623048df2e53ef9beac01",
     "packages/groups/nax/kernels/qs_mlx_nax_gemm_fused.metal":
-        "6c7cbde12d17162496ee8fd8f40813145844d29f429e88f3b25a83fa885cbbd3",
+        "1cc7120f4dbf3a97ec45521a295771f7de4b38c16c743473317ad8a6c10d4c90",
     "packages/groups/nax/kernels/qs_mlx_nax_gemm_splitk.metal":
-        "85647c166091b8c91b20770ae2e2d812835e7c42403add7647175bedb6638c5a",
+        "018cd3bc5a5c33be8523a50f60a7151a57ea0368b822550430ab8d7edf3a45f4",
     "packages/groups/nax/kernels/qs_mlx_nax_gemm_thin.metal":
-        "7da529d81188f7e28353b068c95b5e944bd97e1bdcb317aaf9286d08eb1d2ffc",
+        "f8145f2480dc46610e6b8af3a71d8288cfe2cbf90a328ce6ab093268df3f6fdf",
     "packages/groups/nax/kernels/qs_mlx_nax_qmm.metal":
-        "0182db2a7f1500365fb159ae94885f26ad214dc4cda7e66a32d16d920f891b36",
+        "353f5131753c11a9961bf57c56c411a1183284d51de648a30bd9182c3e635a63",
     "packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal":
-        "3ab8739ac6a90cae3f153c709e8949142f1eaef5ac40e8b5002b98128b833be0",
+        "8465eddb10a2360bd1cf7e9a1e5ff494a73659317b56971f74f292e38c8e7f37",
 }
 
 # All 19 design section 7 name families turned ON (zero violations under BOTH

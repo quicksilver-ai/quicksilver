@@ -4,6 +4,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const plugin_boundary = @import("plugin_boundary");
+
+comptime {
+    _ = plugin_boundary;
+}
 
 const c_test = struct {
     extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
@@ -1189,4 +1194,130 @@ test "openLockFileAt, flockTry, pid line, openDirOptional, and existsNoFollowAt 
     try fsopen.createSymlinkAtZ(root_dir.fd, ".lock", ".sym-lock");
     try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.openLockFileAt(a, root_dir.fd, ".sym-lock", false));
     try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.openLockFileAt(a, root_dir.fd, ".sym-lock", true));
+}
+
+test "plugin_boundary: acceptStr, acceptStruct, acceptLen, and self acceptCode" {
+    const pb = plugin_boundary;
+    // acceptStr: NUL required inside fixed buffer
+    var good = [_]u8{ 'a', 'b', 0, 'x' };
+    try std.testing.expectEqualStrings("ab", try pb.acceptStr(&good));
+    var empty = [_]u8{ 0, 'x' };
+    try std.testing.expectEqualStrings("", try pb.acceptStr(&empty));
+    var unterminated = [_]u8{ 'a', 'b', 'c', 'd' };
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.acceptStr(&unterminated));
+
+    // acceptStruct
+    const Dummy = extern struct { a: u64, b: u32, _pad: u32 };
+    try pb.acceptStruct(Dummy, @sizeOf(Dummy), 3, 3);
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.acceptStruct(Dummy, @sizeOf(Dummy) - 4, 3, 3));
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.acceptStruct(Dummy, @sizeOf(Dummy), 2, 3));
+
+    // acceptLen
+    try pb.acceptLen(4096, 4096);
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.acceptLen(4096, 2048));
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.acceptLen(4096, 8192));
+
+    // imageOf + acceptCode + acceptCodeInResolvedImage on host function vs writable data vs zero
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.imageOf(0));
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.acceptCodeInResolvedImage(0));
+    const Anchor = struct {
+        fn probe() callconv(.c) void {}
+    };
+    const self_fn_addr = @intFromPtr(&Anchor.probe);
+    const self_img = try pb.acceptCodeInResolvedImage(self_fn_addr);
+    try std.testing.expect(pb.acceptCode(self_img, self_fn_addr));
+    try std.testing.expect(!pb.acceptCode(self_img, 0));
+
+    // RTLD_NOLOAD mode must include a binding flag (RTLD_NOW) for POSIX / Linux glibc (#997).
+    try std.testing.expect((pb.rtld_noload_mode & pb.RTLD_NOW) != 0);
+    try std.testing.expect((pb.rtld_noload_mode & pb.RTLD_NOLOAD) != 0);
+
+    // Writable data variable in our own image MUST be refused by acceptCode.
+    const DataHolder = struct {
+        var writable_data: [64]u8 align(16) = @splat(0x42);
+    };
+    try std.testing.expect(!pb.acceptCode(self_img, @intFromPtr(&DataHolder.writable_data)));
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.acceptCodeInResolvedImage(@intFromPtr(&DataHolder.writable_data)));
+}
+
+test "plugin_boundary (#896): copyIn and copyInExact enforce size-first, zero-fill tail, enum and bool validation" {
+    const pb = plugin_boundary;
+
+    const Kind = enum(u8) { alpha = 0, beta = 1 };
+    const Inner = extern struct {
+        code: Kind = .alpha,
+        flag: bool = false,
+        _pad: [2]u8 = @splat(0),
+    };
+    const Wire = extern struct {
+        size: u32 = @sizeOf(@This()),
+        kind: Kind = .alpha,
+        active: bool = false,
+        _pad: [2]u8 = @splat(0),
+        inner: Inner = .{},
+        tail_val: u64 = 0,
+    };
+
+    // 1. Null pointer fails closed.
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.copyIn(Wire, null, 8));
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.copyInExact(Wire, null));
+
+    // 2. Exact copy succeeds.
+    const good: Wire = .{
+        .size = @sizeOf(Wire),
+        .kind = .beta,
+        .active = true,
+        .inner = .{ .code = .beta, .flag = true },
+        .tail_val = 0x1122_3344_5566_7788,
+    };
+    const copied_exact = try pb.copyInExact(Wire, &good);
+    try std.testing.expectEqual(good, copied_exact);
+
+    // 3. Prefix copy (size < @sizeOf(Wire), >= min_size): only `size` bytes read, tail zero-filled.
+    var short_buf: [@offsetOf(Wire, "tail_val")]u8 align(8) = @splat(0);
+    const short_sz: u32 = @intCast(short_buf.len);
+    @memcpy(short_buf[0..4], std.mem.asBytes(&short_sz));
+    short_buf[@offsetOf(Wire, "kind")] = 1; // .beta
+    short_buf[@offsetOf(Wire, "active")] = 1; // true
+    const copied_short = try pb.copyIn(Wire, &short_buf, short_buf.len);
+    try std.testing.expectEqual(short_sz, copied_short.size);
+    try std.testing.expectEqual(Kind.beta, copied_short.kind);
+    try std.testing.expect(copied_short.active);
+    try std.testing.expectEqual(@as(u64, 0), copied_short.tail_val);
+
+    // 4. Truncated below min_size refused after reading only 4 bytes (buffer is literally 4 bytes!).
+    var tiny_buf: [4]u8 align(4) = undefined;
+    const tiny_sz: u32 = 4;
+    @memcpy(&tiny_buf, std.mem.asBytes(&tiny_sz));
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.copyIn(Wire, &tiny_buf, 12));
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.copyInExact(Wire, &tiny_buf));
+
+    // 5. Oversized rejected by copyInExact (catches W2-class layout mismatch).
+    var big_bytes: [@sizeOf(Wire)]u8 align(8) = std.mem.asBytes(&good).*;
+    const big_sz: u32 = @sizeOf(Wire) + 128;
+    @memcpy(big_bytes[0..4], std.mem.asBytes(&big_sz));
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.copyInExact(Wire, &big_bytes));
+    // copyIn accepts forward-compatible larger size and clamps copy to @sizeOf(Wire).
+    const copied_big = try pb.copyIn(Wire, &big_bytes, @sizeOf(Wire));
+    try std.testing.expectEqual(big_sz, copied_big.size);
+    try std.testing.expectEqual(good.tail_val, copied_big.tail_val);
+
+    // 6. Invalid top-level enum byte refused before constructing Wire.
+    var bad_enum: [@sizeOf(Wire)]u8 align(8) = std.mem.asBytes(&good).*;
+    bad_enum[@offsetOf(Wire, "kind")] = 99;
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.copyInExact(Wire, &bad_enum));
+
+    // 7. Invalid nested enum byte refused before constructing Wire.
+    var bad_nested_enum: [@sizeOf(Wire)]u8 align(8) = std.mem.asBytes(&good).*;
+    bad_nested_enum[@offsetOf(Wire, "inner") + @offsetOf(Inner, "code")] = 42;
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.copyInExact(Wire, &bad_nested_enum));
+
+    // 8. Invalid bool byte (> 1) refused (top-level and nested).
+    var bad_bool: [@sizeOf(Wire)]u8 align(8) = std.mem.asBytes(&good).*;
+    bad_bool[@offsetOf(Wire, "active")] = 2;
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.copyInExact(Wire, &bad_bool));
+
+    var bad_nested_bool: [@sizeOf(Wire)]u8 align(8) = std.mem.asBytes(&good).*;
+    bad_nested_bool[@offsetOf(Wire, "inner") + @offsetOf(Inner, "flag")] = 0xff;
+    try std.testing.expectError(pb.Error.PluginAbiMismatch, pb.copyInExact(Wire, &bad_nested_bool));
 }

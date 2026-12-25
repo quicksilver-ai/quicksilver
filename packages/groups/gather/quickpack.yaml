@@ -3,7 +3,7 @@ package:
   version: 0.1.0
   publish: false
   kind: kernel
-  license: Apache-2.0
+  license: Apache-2.0 AND MIT
   language: zig
   description: "MLX 0.33.0 gather matmul kernels: instantiation wrappers over packages/mlx_stock_metal (MIT, see NOTICE)"
 

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2024 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/{utils,unary_ops,binary_ops,unary,binary}.h (MIT, see THIRD-PARTY-MLX.txt). Changes: prebuilt fused activation chains, parameterized binary templates, and GDN helpers for mlx_compile.
 // Prebuilt fused elementwise chains for `mlx_compile` (#1351 PR 2):
 // remaining `nn` activations (`relu`, `relu2`, `relu6`, `softplus`, `log_sigmoid`,
 // `softsign`, `mish`, `hardswish`, `hard_tanh`, `celu`), Qwen4 `hc_act`, and

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2025 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/quantized_nax.h and mlx/backend/metal/kernels/steel/gemm/nax.h (MIT, see THIRD-PARTY-MLX.txt). Changes: qs_q4_g64_mlx_qmv_nax{,_m8}_bf16 adapted for QsGemmParams and compact M<=8 TG SRAM; remaining kernels are Quicksilver-authored.
 // Quicksilver Metal 4.0 NAX (Apple Silicon M5 / Apple9+ MPP) Tiled Matrix Kernels.
 // Compiled lazily ONLY when `dev.info.supportsNax()` is true (macOS 26+ / Metal 4.0).
 // Bit-for-bit deterministic: fixed K-dimension reduction order, zero float atomics.

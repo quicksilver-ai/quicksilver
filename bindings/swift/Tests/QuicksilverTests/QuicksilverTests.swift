@@ -429,7 +429,7 @@ final class QuicksilverTests: XCTestCase {
     func testStructABISizes() {
         XCTAssertEqual(MemoryLayout<QsTensorView>.size, 136)
         XCTAssertEqual(MemoryLayout<QsOpContext>.size, 96)
-        XCTAssertEqual(MemoryLayout<QsOpDesc>.size, 56)
+        XCTAssertEqual(MemoryLayout<QsOpDesc>.size, 312)
     }
 
     func testVersionAndABI() throws {

@@ -11,6 +11,7 @@
         "quickpack.yaml",
     },
     .dependencies = .{
+        .fsopen = .{ .path = "../fsopen" },
         .qslifecycle = .{ .path = "../qslifecycle" },
     },
 }

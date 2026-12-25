@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const root = @import("root.zig");
+const mlx_attribution = @import("mlx_attribution.zig");
 
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -81,6 +82,8 @@ pub const WalkResult = struct {
     all_files: std.ArrayListUnmanaged([]u8) = .empty,
     /// All directories walked (repo-relative paths, sorted).
     all_dirs: std.ArrayListUnmanaged([]u8) = .empty,
+    attr_files: std.ArrayListUnmanaged(WalkedFile) = .empty,
+    mlx_kernel_names: std.ArrayListUnmanaged([]const u8) = .empty,
     root_zon_read_failed: bool = false,
     has_packages_dir: bool = false,
     package_dirs: std.ArrayListUnmanaged([]u8) = .empty,
@@ -95,6 +98,10 @@ pub const WalkResult = struct {
         self.all_files.deinit(allocator);
         for (self.all_dirs.items) |d| allocator.free(d);
         self.all_dirs.deinit(allocator);
+        for (self.attr_files.items) |*f| f.deinit(allocator);
+        self.attr_files.deinit(allocator);
+        for (self.mlx_kernel_names.items) |n| allocator.free(n);
+        self.mlx_kernel_names.deinit(allocator);
         for (self.package_dirs.items) |d| allocator.free(d);
         self.package_dirs.deinit(allocator);
         for (self.package_files.items) |f| allocator.free(f);
@@ -203,6 +210,10 @@ fn lessThanWalkedFile(_: void, a: WalkedFile, b: WalkedFile) bool {
 }
 
 fn lessThanName(_: void, a: []u8, b: []u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+fn lessThanSlice(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
@@ -349,7 +360,14 @@ fn walkDir(
                     errdefer allocator.free(file_owned);
                     try out.package_files.append(allocator, file_owned);
                 }
-                if (!isZigFilename(entry.name)) continue;
+                if (mlx_attribution.isVendoredMlxKernelPath(child_rel)) {
+                    const bn = try allocator.dupe(u8, entry.name);
+                    errdefer allocator.free(bn);
+                    try out.mlx_kernel_names.append(allocator, bn);
+                }
+                const want_zig = isZigFilename(entry.name);
+                const want_attr = mlx_attribution.wantsFileBytes(child_rel);
+                if (!want_zig and !want_attr) continue;
                 const raw = switch (try readFileLimited(allocator, io, child_fs)) {
                     .ok => |b| b,
                     .too_large => {
@@ -366,7 +384,11 @@ fn walkDir(
                 errdefer allocator.free(raw);
                 const rel_owned = try allocator.dupe(u8, child_rel);
                 errdefer allocator.free(rel_owned);
-                try out.files.append(allocator, .{ .rel_path = rel_owned, .bytes = raw });
+                if (want_zig) {
+                    try out.files.append(allocator, .{ .rel_path = rel_owned, .bytes = raw });
+                } else {
+                    try out.attr_files.append(allocator, .{ .rel_path = rel_owned, .bytes = raw });
+                }
             },
             .unknown => {
                 if (is_root_zon) out.root_zon_read_failed = true;
@@ -410,6 +432,8 @@ pub fn collectTree(
     std.mem.sort(WalkedFile, out.zon_files.items, {}, lessThanWalkedFile);
     std.mem.sort([]u8, out.all_files.items, {}, lessThanName);
     std.mem.sort([]u8, out.all_dirs.items, {}, lessThanName);
+    std.mem.sort(WalkedFile, out.attr_files.items, {}, lessThanWalkedFile);
+    std.mem.sort([]const u8, out.mlx_kernel_names.items, {}, lessThanSlice);
     std.mem.sort([]u8, out.package_dirs.items, {}, lessThanName);
     std.mem.sort([]u8, out.package_files.items, {}, lessThanName);
     return out;
@@ -439,9 +463,13 @@ test "error-path: collectTree, collectZigFiles" {
 
     try tmp.dir.createDirPath(io, "src");
     try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "pub const x: u32 = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "pub fn build() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "LICENSE", .data = "Apache-2.0\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = ".{ .paths = .{ \"packages/p\" } }\n" });
     try tmp.dir.createDirPath(io, "packages/p");
     try tmp.dir.writeFile(io, .{ .sub_path = "packages/README.md", .data = "# p\n" });
+    try tmp.dir.createDirPath(io, "packages/mlx_stock_metal/mlx/backend/metal/kernels");
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/mlx_stock_metal/mlx/backend/metal/kernels/gemv.h", .data = "" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 

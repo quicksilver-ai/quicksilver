@@ -968,7 +968,7 @@ pub fn parseCompletionRequest(
 }
 
 pub fn mapVerdictError(verdict: qe.Verdict) ErrorResponse {
-    const why = qe.items(u8, verdict.why);
+    const why = verdict.whySlice();
     const msg = if (why.len > 0) why else switch (verdict.code) {
         .ok => "ok",
         .unsupported => "unsupported capability or option",
@@ -1085,7 +1085,7 @@ pub const ActiveGeneration = struct {
             .prompt = qe.span(u32, prompt_tokens),
             .max_tokens = max_tokens,
             .sampling = qe_sampling,
-            .eos = host.info.eos,
+            .eos = qe.span(u32, host.info.eosSlice()),
             .logprobs = req_logprobs,
             .cache = cache,
         };

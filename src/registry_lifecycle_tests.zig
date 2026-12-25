@@ -286,7 +286,7 @@ test "registry_lifecycle: phase discipline, override refusal, and duplicate refu
         .max_inputs = 1,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC | (1 << 3),
-        .name = "lc.override_bad",
+        .name = ext.QsOpDesc.encodeName("lc.override_bad"),
         .invoke = Dummy.invoke,
     }));
 
@@ -297,7 +297,7 @@ test "registry_lifecycle: phase discipline, override refusal, and duplicate refu
         .max_inputs = 1,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "lc.op1",
+        .name = ext.QsOpDesc.encodeName("lc.op1"),
         .invoke = Dummy.invoke,
     });
 
@@ -309,7 +309,7 @@ test "registry_lifecycle: phase discipline, override refusal, and duplicate refu
         .max_inputs = 1,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "lc.op1",
+        .name = ext.QsOpDesc.encodeName("lc.op1"),
         .invoke = Dummy.invoke,
     }));
 
@@ -338,7 +338,7 @@ test "registry_lifecycle: phase discipline, override refusal, and duplicate refu
         .max_inputs = 1,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "lc.op2",
+        .name = ext.QsOpDesc.encodeName("lc.op2"),
         .invoke = Dummy.invoke,
     }));
 
@@ -423,7 +423,7 @@ test "registry_lifecycle: P21 userdata holds, conflicting deinit refused, LIFO, 
         .max_inputs = 0,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "p21.first",
+        .name = ext.QsOpDesc.encodeName("p21.first"),
         .userdata = @ptrCast(&st_a),
         .invoke = StateA.invokeSelfShutdown,
         .deinit = StateA.deinitA,
@@ -435,7 +435,7 @@ test "registry_lifecycle: P21 userdata holds, conflicting deinit refused, LIFO, 
         .max_inputs = 0,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "p21.second_same_pair",
+        .name = ext.QsOpDesc.encodeName("p21.second_same_pair"),
         .userdata = @ptrCast(&st_a),
         .invoke = StateA.invokeSelfShutdown,
         .deinit = StateA.deinitA,
@@ -449,7 +449,7 @@ test "registry_lifecycle: P21 userdata holds, conflicting deinit refused, LIFO, 
         .max_inputs = 0,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "p21.conflict_deinit",
+        .name = ext.QsOpDesc.encodeName("p21.conflict_deinit"),
         .userdata = @ptrCast(&st_a),
         .invoke = StateA.invokeSelfShutdown,
         .deinit = StateA.deinitConflicting,
@@ -464,7 +464,7 @@ test "registry_lifecycle: P21 userdata holds, conflicting deinit refused, LIFO, 
         .max_inputs = 0,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "p21.third_latched",
+        .name = ext.QsOpDesc.encodeName("p21.third_latched"),
         .userdata = @ptrCast(&st_b),
         .invoke = StateB.invokeLatched,
         .deinit = StateB.deinitB,
@@ -546,7 +546,7 @@ test "registry_lifecycle: Rev 4 P21 + 7c null-userdata refusal and no-deinit bor
             .max_inputs = 0,
             .num_outputs = 0,
             .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-            .name = "nullud.bad_deinit",
+            .name = ext.QsOpDesc.encodeName("nullud.bad_deinit"),
             .userdata = null,
             .invoke = NullUd.invoke,
             .deinit = NullUd.d1,
@@ -561,7 +561,7 @@ test "registry_lifecycle: Rev 4 P21 + 7c null-userdata refusal and no-deinit bor
             .max_inputs = 0,
             .num_outputs = 0,
             .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-            .name = "nullud.ok1",
+            .name = ext.QsOpDesc.encodeName("nullud.ok1"),
             .userdata = null,
             .invoke = NullUd.invoke,
             .deinit = null,
@@ -573,7 +573,7 @@ test "registry_lifecycle: Rev 4 P21 + 7c null-userdata refusal and no-deinit bor
             .max_inputs = 0,
             .num_outputs = 0,
             .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-            .name = "nullud.ok2",
+            .name = ext.QsOpDesc.encodeName("nullud.ok2"),
             .userdata = null,
             .invoke = NullUd.invoke,
             .deinit = null,
@@ -620,7 +620,7 @@ test "registry_lifecycle: Rev 4 P21 + 7c null-userdata refusal and no-deinit bor
             .max_inputs = 0,
             .num_outputs = 0,
             .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-            .name = "borrow.owner",
+            .name = ext.QsOpDesc.encodeName("borrow.owner"),
             .userdata = @ptrCast(&x),
             .invoke = SharedState.invokeFn,
             .deinit = SharedState.deinitFn,
@@ -632,7 +632,7 @@ test "registry_lifecycle: Rev 4 P21 + 7c null-userdata refusal and no-deinit bor
             .max_inputs = 0,
             .num_outputs = 0,
             .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-            .name = "borrow.reader",
+            .name = ext.QsOpDesc.encodeName("borrow.reader"),
             .userdata = @ptrCast(&x),
             .invoke = SharedState.invokeFn,
             .deinit = null,
@@ -667,7 +667,7 @@ test "registry_lifecycle: Rev 4 P21 + 7c null-userdata refusal and no-deinit bor
             .max_inputs = 0,
             .num_outputs = 0,
             .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-            .name = "borrow_rev.reader",
+            .name = ext.QsOpDesc.encodeName("borrow_rev.reader"),
             .userdata = @ptrCast(&y),
             .invoke = SharedState.invokeFn,
             .deinit = null,
@@ -679,7 +679,7 @@ test "registry_lifecycle: Rev 4 P21 + 7c null-userdata refusal and no-deinit bor
             .max_inputs = 0,
             .num_outputs = 0,
             .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-            .name = "borrow_rev.owner",
+            .name = ext.QsOpDesc.encodeName("borrow_rev.owner"),
             .userdata = @ptrCast(&y),
             .invoke = SharedState.invokeFn,
             .deinit = SharedState.deinitFn,
@@ -710,7 +710,7 @@ test "registry_lifecycle: P29 listOpNames copies bytes into caller buffer, retur
         .max_inputs = 0,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "p29.alpha",
+        .name = ext.QsOpDesc.encodeName("p29.alpha"),
         .invoke = Dummy.invoke,
     });
     try reg.registerOp(.{
@@ -720,7 +720,7 @@ test "registry_lifecycle: P29 listOpNames copies bytes into caller buffer, retur
         .max_inputs = 0,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "p29.beta",
+        .name = ext.QsOpDesc.encodeName("p29.beta"),
         .invoke = Dummy.invoke,
     });
     try reg.freeze();
@@ -799,7 +799,7 @@ test "registry_lifecycle: Rev 4 exclusive image claim at registration, P03 RTLD_
         .max_inputs = 0,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "foreign.direct_op",
+        .name = ext.QsOpDesc.encodeName("foreign.direct_op"),
         .invoke = invoke_fn,
     });
 
@@ -824,7 +824,7 @@ test "registry_lifecycle: Rev 4 exclusive image claim at registration, P03 RTLD_
         .abi_version = ext.QS_PLUGIN_ABI_VERSION,
         .backends_mask = ext.QS_BACKEND_MASK_ALL,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "foreign.stolen_op",
+        .name = ext.QsOpDesc.encodeName("foreign.stolen_op"),
         .invoke = invoke_fn,
     }));
     try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "fake_foreign_claim") != null);
@@ -842,7 +842,7 @@ test "registry_lifecycle: Rev 4 exclusive image claim at registration, P03 RTLD_
                 .abi_version = ext.QS_PLUGIN_ABI_VERSION,
                 .backends_mask = ext.QS_BACKEND_MASK_ALL,
                 .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-                .name = "foreign.helper_stolen",
+                .name = ext.QsOpDesc.encodeName("foreign.helper_stolen"),
                 .invoke = a.fn_ptr,
             })) |_| {
                 a.got_err = null;
@@ -865,7 +865,7 @@ test "registry_lifecycle: Rev 4 exclusive image claim at registration, P03 RTLD_
         .max_inputs = 0,
         .num_outputs = 0,
         .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-        .name = "foreign.reclaimed_op",
+        .name = ext.QsOpDesc.encodeName("foreign.reclaimed_op"),
         .invoke = invoke_fn,
     });
     try std.testing.expect(try reg_b.hasOp("foreign.reclaimed_op"));
@@ -1127,7 +1127,7 @@ test "registry_lifecycle: P19/P20/P24/P29 8-reader vs 1-shutdown kill race" {
             .max_inputs = 0,
             .num_outputs = 0,
             .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-            .name = "race.op",
+            .name = ext.QsOpDesc.encodeName("race.op"),
             .userdata = @ptrCast(&counter),
             .invoke = Race.opInvoke,
         });
@@ -1202,7 +1202,7 @@ test "registry_lifecycle: P19/P20/P24/P29 8-reader vs 1-shutdown kill race" {
                 .max_inputs = 0,
                 .num_outputs = 0,
                 .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-                .name = "race.op",
+                .name = ext.QsOpDesc.encodeName("race.op"),
                 .userdata = @ptrCast(&counter),
                 .invoke = Race.opInvoke,
             });
@@ -1250,7 +1250,7 @@ test "registry_lifecycle: P19/P20/P24/P29 8-reader vs 1-shutdown kill race" {
                 .max_inputs = 0,
                 .num_outputs = 0,
                 .flags = ext.QS_OP_FLAG_DETERMINISTIC,
-                .name = "race.after_close",
+                .name = ext.QsOpDesc.encodeName("race.after_close"),
                 .invoke = Race.opInvoke,
             }));
             var lbuf: [32]u8 = undefined;

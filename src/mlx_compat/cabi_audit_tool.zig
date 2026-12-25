@@ -586,12 +586,10 @@ test "cabi_audit_tool: abiTypesMatch rejects width, signedness, const, field-ord
     try std.testing.expect(!comptime abiTypesMatch(*NodeA, *NodeB_bad_arg));
 }
 
-/// Closed export surface of `libquickengine` (#339 Test 5): append-only model registry
-/// (`qs_engine_unregister_model` is permanently absent).
+/// Closed export surface of `libquickengine` (#339 Test 5, #896): copy-out v2 init +
+/// append-only model registry (`qs_engine_unregister_model` and legacy `qs_engine_v1` absent).
 const quickengine_expected_symbols = [_][]const u8{
-    "mlx_serve_engine_v1",
-    "qs_engine_v1",
-    "qs_engine_get_v1",
+    "qs_engine_plugin_init_v2",
     "qs_engine_register_model",
     "qs_engine_registered_model_count",
 };
@@ -659,23 +657,19 @@ test "cabi_audit_tool (#339 Test 5): auditQuickengineSymbols enforces closed exp
     const clean_macos =
         \\___dso_handle D 1eefa0 0
         \\__mh_dylib_header D 1eefa0 0
-        \\_mlx_serve_engine_v1 S 1eeea0 0
-        \\_qs_engine_get_v1 T 134598 0
+        \\_qs_engine_plugin_init_v2 T 134598 0
         \\_qs_engine_register_model T 133904 0
         \\_qs_engine_registered_model_count T 133818 0
-        \\_qs_engine_v1 S 1edee0 0
         \\_malloc U 0 0
         \\
     ;
     try auditQuickengineSymbols(clean_macos, true, &off);
 
     const with_unregister =
-        \\_mlx_serve_engine_v1 S 1eeea0 0
-        \\_qs_engine_get_v1 T 134598 0
+        \\_qs_engine_plugin_init_v2 T 134598 0
         \\_qs_engine_register_model T 133904 0
         \\_qs_engine_registered_model_count T 133818 0
         \\_qs_engine_unregister_model T 134000 0
-        \\_qs_engine_v1 S 1edee0 0
         \\
     ;
     off = "";
@@ -683,10 +677,8 @@ test "cabi_audit_tool (#339 Test 5): auditQuickengineSymbols enforces closed exp
     try std.testing.expectEqualStrings("qs_engine_unregister_model", off);
 
     const missing_count =
-        \\mlx_serve_engine_v1 D 100 0
-        \\qs_engine_get_v1 T 200 0
+        \\qs_engine_plugin_init_v2 T 200 0
         \\qs_engine_register_model T 300 0
-        \\qs_engine_v1 D 400 0
         \\
     ;
     off = "";

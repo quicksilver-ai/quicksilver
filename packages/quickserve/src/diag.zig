@@ -172,19 +172,18 @@ pub const CapturedStats = struct {
         return self.spec_mode_buf[0..self.spec_mode_len];
     }
 
-    /// Copy fields present within `stats.size` into a self-contained `CapturedStats`.
-    pub fn capture(stats_ptr: ?*const qe.Stats) CapturedStats {
-        const s = stats_ptr orelse return .{};
-        if (s.size < @offsetOf(qe.Stats, "size") + @sizeOf(u32)) return .{};
+    /// Copy fields present within `stats.size` from a host-owned `qe.Stats` copy into `CapturedStats`.
+    pub fn capture(stats: qe.Stats) CapturedStats {
+        if (stats.size < @offsetOf(qe.Stats, "size") + @sizeOf(u32)) return .{};
 
         var out: CapturedStats = .{ .present = true };
-        if (s.size >= @offsetOf(qe.Stats, "rounds") + @sizeOf(u64)) out.rounds = s.rounds;
-        if (s.size >= @offsetOf(qe.Stats, "drafted") + @sizeOf(u64)) out.drafted = s.drafted;
-        if (s.size >= @offsetOf(qe.Stats, "accepted") + @sizeOf(u64)) out.accepted = s.accepted;
-        if (s.size >= @offsetOf(qe.Stats, "prefill_ns") + @sizeOf(u64)) out.prefill_ns = s.prefill_ns;
-        if (s.size >= @offsetOf(qe.Stats, "decode_ns") + @sizeOf(u64)) out.decode_ns = s.decode_ns;
-        if (s.size >= @offsetOf(qe.Stats, "spec_mode") + @sizeOf(qe.Str)) {
-            const raw = qe.items(u8, s.spec_mode);
+        if (stats.size >= @offsetOf(qe.Stats, "rounds") + @sizeOf(u64)) out.rounds = stats.rounds;
+        if (stats.size >= @offsetOf(qe.Stats, "drafted") + @sizeOf(u64)) out.drafted = stats.drafted;
+        if (stats.size >= @offsetOf(qe.Stats, "accepted") + @sizeOf(u64)) out.accepted = stats.accepted;
+        if (stats.size >= @offsetOf(qe.Stats, "prefill_ns") + @sizeOf(u64)) out.prefill_ns = stats.prefill_ns;
+        if (stats.size >= @offsetOf(qe.Stats, "decode_ns") + @sizeOf(u64)) out.decode_ns = stats.decode_ns;
+        if (stats.size >= @offsetOf(qe.Stats, "spec_mode") + @sizeOf(@FieldType(qe.Stats, "spec_mode"))) {
+            const raw = stats.specModeSlice();
             if (raw.len > 0) {
                 const kept = sanitizeTokenValue(&out.spec_mode_buf, raw);
                 out.spec_mode_len = @intCast(kept.len);

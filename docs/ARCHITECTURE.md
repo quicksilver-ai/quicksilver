@@ -4,7 +4,7 @@
 
 ## Summary
 
-Quicksilver is a GPU compute runtime for large language model (LLM) inference, written in Zig. It encodes GPU dispatches directly instead of building a lazy operation graph, as MLX does. Engines reach it through a Zig module (`quicksilver.mlx`, `quicksilver.llm`, `quicksilver.ext`) and through the C ABI of `libquicksilver`, which includes a partial `mlx-c` compatible API. All of them call the same operations, which call a backend through one vtable. Apple Metal is the live backend. CUDA is partial, and the AMD backends are stubs ([backend status](#backend-status)). The `quick*` packages add a package manager, a device prober and a serving stack around the runtime. The main gaps are the missing non-Metal operations, the partial MLX C ABI and the AMD backends.
+Quicksilver is a GPU compute runtime for large language model (LLM) inference, written in Zig. It encodes GPU dispatches directly instead of building a lazy operation graph, as MLX does. Engines reach it through a Zig module (`quicksilver.mlx`, `quicksilver.llm`, `quicksilver.ext`) and through the C ABI of `libquicksilver`, which includes a partial `mlx-c` compatible API. All of them call the same operations, which call a backend through one vtable. Apple Metal is the live backend. CUDA is partial. The direct AMD HSA backend opens a device but runs no operation, and the HIP backend is a stub ([backend status](#backend-status)). The `quick*` packages add a package manager, a device prober and a serving stack around the runtime. The main gaps are the missing non-Metal operations, the partial MLX C ABI and the AMD backends.
 
 ## 1. Runtime Layers and Abstractions
 
@@ -35,7 +35,7 @@ This table owns the "Status on main" column. The [project scope](EPIC.md#scope) 
 | --- | --- | --- | --- |
 | `metal` | `quickmetal` | Live. Apple Metal 3.2 and Metal 4.x, including the Neural Accelerator (NAX) matrix units. Built into `libquicksilver`, and also builds as the plugin `libquickmetal.dylib` ([QuickMetal README](../packages/backends/quickmetal/README.md)). | `backend:metal`: Yes |
 | `cuda` | `quickcuda` | Partial, on 64-bit Linux and WSL (`src/backend/cuda.zig`). Device setup, streams, device and managed buffers, host and device copies, NVRTC compile and event creation work. Host-pinned buffers, zero-copy host wrap, function-constant compiles and the Metal-only math modes (`mlx_safe`, `mlx_stock`; see [Precision Rules](#precision-rules)) return `UnsupportedOperation`. Command buffers cannot commit. `commitAsync` registers a completion handler first, and CUDA has none. So no kernel launch runs through the runtime (`src/encoder.zig`, `src/cuda_driver_test.zig`). The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that select a CUDA kernel. | `backend:cuda`: Yes |
-| `rdna4_hsa` | `quickrdna4` | Stub for direct AMD RDNA 4 HSA queues (`src/backend/rdna4_hsa.zig`). Device creation returns `UnsupportedOperation`. | `backend:rdna4`: No |
+| `rdna4_hsa` | `quickrdna4` | Device layer only, on 64-bit Linux (`src/backend/rdna4_hsa.zig`). It opens the ROCr library `libhsa-runtime64.so` with `dlopen` from fixed paths (`src/backend/hsa_api.zig`). It uses the first GPU agent that is `gfx1151` (RDNA 3.5) or `gfx12*` (RDNA 4). It implements streams, buffers, host wrap, copies, events, command encoding and HSACO code objects. Capture, residency, function-constant compiles and the runtime compile entry are not implemented. `kernelCompile` refuses every math mode except `fast`, and every RDNA group kernel declares `precise`. No operation selects this backend: the operation routes return `UnsupportedOperation` (`src/ops.zig`, `src/ext/llm.zig`). Only unit tests with a mock ROCr cover it. This repository has no receipt of a run on hardware. | `backend:rdna4`: No |
 | `hip` | `quickhip` | Stub for AMD ROCm/HIP (`src/backend/hip.zig`). Device creation returns `UnsupportedOperation`. | `backend:hip`: No |
 
 #### Backend plugins
@@ -55,10 +55,10 @@ For each kind, the runtime uses the loaded plugin if there is one, and otherwise
 
 `QS_BACKEND_ABI_VERSION` (`include/quicksilver_backend.h`) is the plugin ABI version. Any change to the invocation contract must bump it in the same PR. The contract includes call rules, such as who frees what, not only the struct layout. For the plugin ABI, the `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
 
-During discovery, the loader checks each candidate file before `dlopen` and records a file that fails as `PluginLoadFailed`. `scanBackendDir` in `src/backend/registry.zig` runs this check with `fsopen.checkLoadableInDir` (`packages/fsopen/src/fsopen.zig`). A direct load (`qs_backend_load`) skips that check. On both paths, `plugin_boundary.open` (`src/plugin_boundary.zig`) also checks the file before `dlopen`. The load also fails with `PluginLoadFailed` if `dlopen` fails, or if the library exports neither `qs_backend_plugin_init_v3` nor the legacy `qs_backend_plugin_init`. The loader refuses a plugin with `PluginAbiMismatch` in these cases, among other checks:
+During discovery, the loader checks each candidate file before `dlopen` and records a file that fails as `PluginLoadFailed`. `scanBackendDir` in `src/backend/registry.zig` runs this check with `fsopen.checkLoadableInDir` (`packages/fsopen/src/fsopen.zig`). A direct load (`qs_backend_load`) skips that check. On both paths, `plugin_boundary.open` (`packages/fsopen/src/plugin_boundary.zig`) also checks the file before `dlopen`. The load also fails with `PluginLoadFailed` if `dlopen` fails, or if the library exports neither `qs_backend_plugin_init_v3` nor the legacy `qs_backend_plugin_init`. The loader refuses a plugin with `PluginAbiMismatch` in these cases, among other checks:
 
 - Only the legacy `qs_backend_plugin_init` symbol is present. The loader refuses it without calling it.
-- `qs_backend_plugin_init_v3` is not executable code inside the opened plugin image. The loader checks this before it calls the function (`acceptCode` in `src/plugin_boundary.zig`).
+- `qs_backend_plugin_init_v3` is not executable code inside the opened plugin image. The loader checks this before it calls the function (`acceptCode` in `packages/fsopen/src/plugin_boundary.zig`).
 - A non-null slot of the copied vtable is not executable code inside the opened plugin image (`acceptCode`).
 - `qs_backend_plugin_init_v3` returns non-zero or writes `out_written != sizeof(QsBackendVTable)`.
 - The reported ABI version is not `QS_BACKEND_ABI_VERSION`.
@@ -214,7 +214,7 @@ Most directories under `packages/` are one package. A package that has a `quickp
 | `quickpack` (`qpk`) | YAML package manager (`quickpack.yaml`, `quickpack.lock`). It installs dependencies, backend plugins and vendored packages from external repositories, applies patches and checks licenses. |
 | `quickdevice` | Probes the hardware, writes the device profile `~/.quickdevice/device.yaml`, loads and selects serving recipes, and exposes a C ABI (`packages/quickdevice/include/quickdevice.h`). |
 | `quickserve` (`qsrv`) | OpenAI-compatible HTTP server. It uses the serving recipe that `quickdevice` selects, and `qsrv recipe show` prints it. |
-| `quickengine` | A C ABI engine (`qs_engine_v1`, `mlx_serve_engine_v1`) with no `libmlx` dependency. |
+| `quickengine` | A C ABI engine (`qs_engine_plugin_init_v2`) with no `libmlx` dependency. |
 
 Serving recipes live under `recipes/<backend>/*.yaml`. The [Quickdevice README](../packages/quickdevice/README.md#decisions) gives their identity and inheritance rules. `qpk` does not apply recipes. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#plan-before-changing-files) says when it reads them.
 

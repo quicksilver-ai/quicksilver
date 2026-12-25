@@ -136,6 +136,12 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "c.S", .kind = .constant },
     .{ .path = "c.W", .kind = .constant },
     .{ .path = "c.X_OK", .kind = .constant },
+    .{ .path = "c.AF", .kind = .constant },
+    .{ .path = "c.SOCK", .kind = .constant },
+    .{ .path = "c.SOL", .kind = .constant },
+    .{ .path = "c.SO", .kind = .constant },
+    .{ .path = "c.sockaddr", .kind = .constant },
+    .{ .path = "c.socklen_t", .kind = .constant },
     .{ .path = "c.close", .kind = .member },
     .{ .path = "c.read", .kind = .member },
     .{ .path = "c.write", .kind = .member },
@@ -785,28 +791,28 @@ pub const rows = [_]Row{
                 .remover = "none: build negative-check tool",
             },
             .{
-                .site = .{ .path = "src/plugin_boundary.zig", .decl = "dlopen" },
+                .site = .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "dlopen" },
                 .name = "dlopen",
                 .count = 1,
                 .reason = "single plugin-boundary owner extern dlopen declaration (#896)",
                 .remover = "none: plugin_boundary single owner (#896)",
             },
             .{
-                .site = .{ .path = "src/plugin_boundary.zig", .decl = "open" },
+                .site = .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "open" },
                 .name = "dlopen",
                 .count = 1,
                 .reason = "dlopen immediately after fsopen preflight inside plugin_boundary.open (#896)",
                 .remover = "none: plugin_boundary single owner (#896)",
             },
             .{
-                .site = .{ .path = "src/plugin_boundary.zig", .decl = "pinImage" },
+                .site = .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "pinImage" },
                 .name = "dlopen",
                 .count = 1,
                 .reason = "RTLD_NOLOAD image pin for already-loaded code images (#896)",
                 .remover = "none: plugin_boundary single owner (#896)",
             },
             .{
-                .site = .{ .path = "src/plugin_boundary.zig", .decl = "selfImage" },
+                .site = .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "selfImage" },
                 .name = "dlopen",
                 .count = 1,
                 .reason = "dlopen(null, RTLD_NOW) main executable base lookup on Linux (#896)",
@@ -1358,21 +1364,14 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/engine_host.zig", .decl = "EngineHost.openDynamicWithTiming" },
-                .name = "typed",
-                .count = 1,
-                .reason = "CLI / host explicit dynamic engine plugin library path",
-                .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "src/plugin_boundary.zig", .decl = "open" },
+                .site = .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "open" },
                 .name = "typed",
                 .count = 1,
                 .reason = "C ABI / CLI explicit plugin library path preflight (#896)",
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "src/plugin_boundary.zig", .decl = "resolveOpenedImageBaseDarwin" },
+                .site = .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "resolveOpenedImageBaseDarwin" },
                 .name = "typed",
                 .count = 2,
                 .reason = "dyld loaded image path fstat (dev, ino) match against opened plugin (#896)",
@@ -2392,6 +2391,22 @@ pub const rows = [_]Row{
                 .remover = "none: OS process footprint telemetry",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.listenExclusiveLinux" },
+                .name = "std.Io.net.IpAddress",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Linux SO_REUSEADDR-only exclusive TCP listener (#1576)",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.listenExclusiveLinux" },
+                .name = "std.Io.net.Server",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Linux SO_REUSEADDR-only exclusive TCP listener (#1576)",
+                .remover = "none: network socket transport",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer" },
                 .name = "std.Io.net.Server",
                 .count = 1,
@@ -2404,6 +2419,41 @@ pub const rows = [_]Row{
                 .name = "std.Io.net.IpAddress.parse",
                 .count = 1,
                 .reason = "quickserve HTTP server TCP listener and stream transport",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.listenExclusiveLinux" },
+                .name = "std.c.socket",
+                .count = 1,
+                .reason = "Linux SO_REUSEADDR-only exclusive TCP listener without SO_REUSEPORT (#1576)",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.listenExclusiveLinux" },
+                .name = "std.c.setsockopt",
+                .count = 1,
+                .reason = "Linux SO_REUSEADDR-only exclusive TCP listener without SO_REUSEPORT (#1576)",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.listenExclusiveLinux" },
+                .name = "std.c.bind",
+                .count = 1,
+                .reason = "Linux SO_REUSEADDR-only exclusive TCP listener without SO_REUSEPORT (#1576)",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.listenExclusiveLinux" },
+                .name = "std.c.listen",
+                .count = 1,
+                .reason = "Linux SO_REUSEADDR-only exclusive TCP listener without SO_REUSEPORT (#1576)",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.listenExclusiveLinux" },
+                .name = "std.c.getsockname",
+                .count = 1,
+                .reason = "Linux SO_REUSEADDR-only exclusive TCP listener without SO_REUSEPORT (#1576)",
                 .remover = "none: network socket transport",
             },
             .{
@@ -2545,7 +2595,7 @@ pub const rows = [_]Row{
                 .remover = "none: build audit tool",
             },
             .{
-                .site = .{ .path = "src/plugin_boundary.zig", .decl = "linuxAddressInExecPtLoad.Cb.visit" },
+                .site = .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "linuxAddressInExecPtLoad.Cb.visit" },
                 .name = "std.c.dl_phdr_info",
                 .count = 1,
                 .allow_type = true,
@@ -2553,7 +2603,7 @@ pub const rows = [_]Row{
                 .remover = "none: plugin_boundary owner",
             },
             .{
-                .site = .{ .path = "src/plugin_boundary.zig", .decl = "linuxAddressInExecPtLoad" },
+                .site = .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "linuxAddressInExecPtLoad" },
                 .name = "std.c.dl_iterate_phdr",
                 .count = 1,
                 .reason = "single-owner plugin boundary inspects loaded ELF program headers for acceptCode (B01/B09)",
@@ -2807,12 +2857,12 @@ pub const rows = [_]Row{
         .include_tests = false,
         .rule = .{
             .extern_gate = .{
-                .exempt_prefixes = &.{"packages/fsopen/"},
+                .exempt_prefixes = &.{ "packages/fsopen/src/fsopen.zig", "packages/fsopen/src/tests.zig" },
                 .owner_rows = &.{
                     .{ .path = "src/backend/metal.zig", .plg_row_id = "PLG-METAL-C", .allow_pub = true },
                     .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi", .prefixes = &.{"qd_"}, .allow_pub = true, .forbid_pub_container = true },
                     .{ .path = "packages/quickdevice/src/objc_pool.zig", .decl = "raw_pool", .prefixes = &.{"objc_"}, .allow_pub = false, .forbid_pub_container = true },
-                    .{ .path = "src/plugin_boundary.zig", .plg_row_id = "PLG-DLOPEN", .allow_pub = false },
+                    .{ .path = "packages/fsopen/src/plugin_boundary.zig", .plg_row_id = "PLG-DLOPEN", .allow_pub = false },
                     .{
                         .path = "src/mlx_compat/linalg.zig",
                         .decl = "accel",
@@ -3580,7 +3630,7 @@ test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2
             defer r2.deinit(a);
             try std.testing.expectEqual(@as(usize, 0), r2.findings.items.len);
 
-            var r3 = try runCombo(a, &combo, "src/plugin_boundary.zig", "const std = @import(\"std\");\npub fn f() void { _ = std.c.dlopen(\"a\", .{}); }\n");
+            var r3 = try runCombo(a, &combo, "packages/fsopen/src/plugin_boundary.zig", "const std = @import(\"std\");\npub fn f() void { _ = std.c.dlopen(\"a\", .{}); }\n");
             defer r3.deinit(a);
             try std.testing.expectEqual(@as(usize, 0), r3.findings.items.len);
         }
@@ -4280,7 +4330,7 @@ test "FS-N5 extern_gate & FS-N6 no_inline_asm: catches all extern/asm forms, enf
     {
         const pub_dlopen = "pub extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n";
         try expectCleanParse(a, pub_dlopen);
-        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "src/plugin_boundary.zig", .src = pub_dlopen }}, NO_ALLOW);
+        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "packages/fsopen/src/plugin_boundary.zig", .src = pub_dlopen }}, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expect(hasFindingId(&r, "FS-N5"));
     }

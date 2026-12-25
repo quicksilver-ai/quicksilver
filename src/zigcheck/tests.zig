@@ -2025,7 +2025,7 @@ pub fn runExternGateFixture(
         .{ .path = "packages/quickdevice/src/objc_pool.zig", .src = "const raw_pool = struct { extern \"c\" fn objc_autoreleasePoolPush() ?*anyopaque; };\n" },
         .{ .path = "src/mlx_compat/linalg.zig", .src = "const accel = struct { extern \"c\" fn @\"spotrf$NEWLAPACK\"() void; };\n" },
         .{ .path = "src/mlx_compat/host_libm.zig", .src = "const sys = struct { extern \"c\" fn expf(x: f32) f32; };\n" },
-        .{ .path = "src/plugin_boundary.zig", .src = "extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n" },
+        .{ .path = "packages/fsopen/src/plugin_boundary.zig", .src = "extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n" },
     };
 
     for (default_stubs) |stub| {
@@ -2211,6 +2211,7 @@ test "live table invariants: unique row ids, sorted families, non-empty allow .n
 test {
     _ = @import("ep1.zig");
     _ = @import("kernel_coverage.zig");
+    _ = @import("mlx_attribution.zig");
     _ = @import("resolved_graph.zig");
     _ = @import("root.zig");
     _ = @import("rules.zig");

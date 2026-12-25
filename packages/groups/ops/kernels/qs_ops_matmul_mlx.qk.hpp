@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright © 2023-2024 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/gemv.h and mlx/backend/metal/kernels/dot.h (MIT, see THIRD-PARTY-MLX.txt). Changes: standalone BF16/F32 GEMV, GEMVT, gemv_wide, and dot_product ports with Qs* params and aligned load fast paths.
 // Single-owner MathOrder.mlx BF16 GEMV / dot kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
 #include "qs_kernel.h"

@@ -1,5 +1,6 @@
+// Copyright © 2026 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h (MIT, see THIRD-PARTY-MLX.txt). Changes: standalone BF16 thin NAX GEMM instantiations for Quicksilver MathOrder.mlx.
 // Exact MLX NAX BF16 Thin GEMM Kernels for Quicksilver (`MathOrder.mlx` 0-ULP bit-exact parity).
-// Ported from Apple MLX `steel/gemm/kernels/steel_gemm_thin_nax.h` (Copyright (c) 2024-2026 Apple Inc., MIT License).
 //
 // Standalone compact MSL 4.0 family source — zero shared-tile/loop boilerplate so cold compile is minimal.
 // Compiled lazily with `MTLMathModeSafe` (`.precise`) ONLY when `dev.info.supportsNax()` is true.

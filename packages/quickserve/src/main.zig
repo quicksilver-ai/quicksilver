@@ -550,12 +550,12 @@ pub fn main(init: std.process.Init) !void {
             const t_load_start = diag_clock.nowNs(io);
             var host = if (engine_lib_path) |lib_p|
                 qs.EngineHost.openDynamicWithTiming(gpa, lib_p, open_cfg, created, &verdict, io, &open_timing) catch |err| {
-                    std.debug.print("qsrv: failed to open engine '{s}' ({s}): {s}\n", .{ lib_p, @errorName(err), qe.items(u8, verdict.why) });
+                    std.debug.print("qsrv: failed to open engine '{s}' ({s}): {s}\n", .{ lib_p, @errorName(err), verdict.whySlice() });
                     std.process.exit(1);
                 }
             else blk_open: {
-                const h = qs.EngineHost.open(gpa, &qe.qs_engine_v1, open_cfg, created, &verdict) catch |err| {
-                    std.debug.print("qsrv: failed to open builtin engine ({s}): {s}\n", .{ @errorName(err), qe.items(u8, verdict.why) });
+                const h = qs.EngineHost.open(gpa, &qe.builtin_engine, open_cfg, created, &verdict) catch |err| {
+                    std.debug.print("qsrv: failed to open builtin engine ({s}): {s}\n", .{ @errorName(err), verdict.whySlice() });
                     std.process.exit(1);
                 };
                 const t_builtin_end = diag_clock.nowNs(io);
@@ -583,16 +583,16 @@ pub fn main(init: std.process.Init) !void {
             diag_sink.writeStartupReport(io, .{
                 .engine = engine_lib_path orelse backend_res.selected_engine_name orelse parsed.engine,
                 .sha256_hex = if (sha_opt) |*sh| sh[0..] else null,
-                .abi_version = host.table.version,
-                .name = qe.items(u8, host.info.name),
-                .version = qe.items(u8, host.info.version),
+                .abi_version = host.abiVersion(),
+                .name = host.info.nameSlice(),
+                .version = host.info.versionSlice(),
                 .model_dir = resolved_model_dir,
                 .context_window = host.info.context_window,
                 .max_concurrent = host.info.max_concurrent,
                 .caps = host.info.caps,
                 .load_s = load_s,
                 .footprint_bytes = fp_after_load.current_bytes,
-                .engine_says = qe.items(u8, host.info.startup),
+                .engine_says = host.info.startupSlice(),
             });
 
             var tok = qs.Tokenizer.initQuicktok(&qt_tok);
@@ -611,7 +611,7 @@ pub fn main(init: std.process.Init) !void {
             }
 
             if (qs.openai.checkDefaultsAgainstCaps(host.info.caps, sampling_defaults)) |cap_verdict| {
-                std.debug.print("qsrv: resolved sampling defaults require unsupported engine capability: {s}\n", .{qe.items(u8, cap_verdict.why)});
+                std.debug.print("qsrv: resolved sampling defaults require unsupported engine capability: {s}\n", .{cap_verdict.whySlice()});
                 std.process.exit(1);
             }
 
@@ -656,7 +656,8 @@ pub fn main(init: std.process.Init) !void {
                 .diag_clock = diag_clock,
                 .diag_sink = &diag_sink,
             }) catch |err| {
-                std.debug.print("qsrv: failed to bind {s}:{d} ({s})\n", .{ parsed.host, parsed.port, @errorName(err) });
+                var err_buf: [256]u8 = undefined;
+                std.debug.print("{s}\n", .{qs.HttpServer.formatBindError(&err_buf, parsed.host, parsed.port, err)});
                 std.process.exit(1);
             };
 

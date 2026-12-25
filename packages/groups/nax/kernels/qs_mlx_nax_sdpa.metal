@@ -1,6 +1,6 @@
+// Copyright © 2024-2026 Apple Inc.
+// From MLX v0.33.0 mlx/backend/metal/kernels/{steel/attn/kernels/steel_attention_nax.h,steel/attn/nax.h,steel/attn/params.h,sdpa_vector.h} (MIT, see THIRD-PARTY-MLX.txt). Changes: self-contained BF16 NAX SDPA and split-KV kernels with QsMlxAttnParams.
 // Quicksilver Exact MLX NAX BF16 Attention Kernels (Apple Silicon M5 / Apple10 Metal 4.0 MPP).
-// Ported from Apple MLX steel/attn (`steel_attention_nax.h`, `nax.h`, `params.h`) & `sdpa_vector.h`, MIT License.
-// Copyright (c) 2024-2026 Apple Inc. (upstream MLX algorithms & tile layout).
 //
 // Compiled with `MTLMathModeSafe` (`.precise`) for 0-ULP bit-exact parity with Stock MLX
 // `scaled_dot_product_attention.cpp` while delivering full M5 Ultra NAX prefill & split-KV speed:

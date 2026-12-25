@@ -18,6 +18,7 @@ pub const table = @import("table.zig");
 pub const resolved_graph = @import("resolved_graph.zig");
 pub const kernel_coverage = @import("kernel_coverage.zig");
 pub const zon_paths = @import("zon_paths.zig");
+pub const mlx_attribution = @import("mlx_attribution.zig");
 
 /// Identifies a file and optional dotted declaration path (e.g. `"Ledger.complete"`).
 pub const Site = struct {
@@ -254,6 +255,13 @@ pub const NoMethodOnCallResult = struct {
     forbidden_methods: []const []const u8,
 };
 
+/// Forbids direct field access (`p.<field>`, `@field(p, ...)`) or dereference (`p.*`) on
+/// `*const` / `?*const` pointers to listed plugin ABI struct types outside declared owners
+/// (`PLG-COPYIN`, #896), forcing plugin-to-host reads through `plugin_boundary.copyIn`.
+pub const NoPtrFieldAccessOnAbiTypes = struct {
+    abi_type_names: []const []const u8,
+};
+
 /// Forbids a hardcoded integer literal (e.g. `1024`) as a threadgroup launch size in
 /// `launchThreadgroups`/`launchThreads`/`dispatchThreadgroups`/`dispatchThreads` or `tg_x`/`tg2`
 /// launch-size bindings outside declared owners (#1293 follow-up).
@@ -303,6 +311,7 @@ pub const Rule = union(enum) {
     no_inline_asm: void,
     no_error_dropping_handlers: NoErrorDroppingHandlers,
     no_method_on_call_result: NoMethodOnCallResult,
+    no_ptr_field_access_on_abi_types: NoPtrFieldAccessOnAbiTypes,
     /// Forbids raw `*` / `*%` / `*|*` inside `.len` comparisons and `for (a..b)` range bounds
     /// outside owners so shape-product guards go through a checked helper (#1140).
     no_raw_mul_in_len_guard: void,
@@ -461,6 +470,7 @@ pub fn checkTreeWithOptions(
     try state.finalize(allocator, rows, computed_allow, &report);
     try kernel_coverage.checkRepoFiles(allocator, tree.files.items, &report);
     try zon_paths.checkTreeMetadata(allocator, &tree, &report);
+    try mlx_attribution.checkRepoTree(allocator, tree.files.items, tree.attr_files.items, tree.mlx_kernel_names.items, tree.all_dirs.items, &report);
     return report;
 }
 

@@ -3,7 +3,7 @@ package:
   version: 0.1.0
   publish: false
   kind: kernel
-  license: Apache-2.0
+  license: Apache-2.0 AND MIT
   language: zig
   description: "Portable C++14 qs.llm kernel group (single-owner kernels and ABI)"
 
