@@ -17,6 +17,7 @@
 //  13. `qs_fusion_gemv_bf16_f32`       : batched BF16 [M, K] x F32 [B, K] GEMV (B=1..8, single weight read)
 //  14. `qs_fusion_rmsnorm_q8_f32`      : RMSNorm[B, H] -> f32 + optional Q8_1 (final norm & DFlash-2)
 //  15. `qs_fusion_df_qk_norm_rope_f32` : DFlash-2 QK RMSNorm (D=128) + full NeoX RoPE (half=64) + 2048-ring inject
+//  16. `qs_fusion_gemv_f32_f32`        : batched F32 [M, K] x F32 [B, K] GEMV (any B >= 1 in 8-token chunks)
 //
 // Zero backend-specific namespaces, zero external libcalls (`-nogpulib -nogpuinc`), zero spills.
 #include "qs_kernel.h"
@@ -882,5 +883,68 @@ QS_KERNEL qs_fusion_df_qk_norm_rope_f32(
     } else {
         const qs_u32 slot = pos & 2047u;
         k_ring[((qs_u64)slot * 2u + (qs_u64)kvh) * 128u + (qs_u64)d] = out_v;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. Batched F32 GEMV (`qs_fusion_gemv_f32_f32`) — lossless native F32 router
+//     for both prefill and decode (any B >= 1 in 8-token chunks, single weight
+//     read per 8 tokens). Grid: (M, 1, 1), TG: (32, 1, 1).
+// ---------------------------------------------------------------------------
+QS_KERNEL qs_fusion_gemv_f32_f32(
+    QS_BUF_OUT(float, y_out, 0),
+    QS_BUF_IN(float, w_f32, 1),
+    QS_BUF_IN(float, x_in, 2),
+    QS_PARAM(QsGemvBf16Params, p, 3)
+    QS_METAL_TG1_TID_ATTRS
+) {
+    QS_SHARED(float, s_acc, 32);
+
+    const qs_u32 row = QS_TG1_IDX();
+    const qs_u32 lane = QS_THREAD_IDX_FLAT();
+    if (row >= p.M || lane >= 32u || p.B == 0u) return;
+
+    const qs_u64 w_base = (qs_u64)row * (qs_u64)p.K;
+    const qs_u64 xs = (qs_u64)p.x_stride_elems;
+    const qs_u64 ys = (qs_u64)p.y_stride_elems;
+
+    for (qs_u32 b0 = 0u; b0 < p.B; b0 += 8u) {
+        const qs_u32 rem = p.B - b0;
+        const qs_u32 bn = (rem < 8u) ? rem : 8u;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+        for (qs_u32 k = lane; k < p.K; k += 32u) {
+            const float w = w_f32[w_base + (qs_u64)k];
+            a0 = a0 + w * x_in[(qs_u64)(b0 + 0u) * xs + (qs_u64)k];
+            if (bn > 1u) a1 = a1 + w * x_in[(qs_u64)(b0 + 1u) * xs + (qs_u64)k];
+            if (bn > 2u) a2 = a2 + w * x_in[(qs_u64)(b0 + 2u) * xs + (qs_u64)k];
+            if (bn > 3u) a3 = a3 + w * x_in[(qs_u64)(b0 + 3u) * xs + (qs_u64)k];
+            if (bn > 4u) a4 = a4 + w * x_in[(qs_u64)(b0 + 4u) * xs + (qs_u64)k];
+            if (bn > 5u) a5 = a5 + w * x_in[(qs_u64)(b0 + 5u) * xs + (qs_u64)k];
+            if (bn > 6u) a6 = a6 + w * x_in[(qs_u64)(b0 + 6u) * xs + (qs_u64)k];
+            if (bn > 7u) a7 = a7 + w * x_in[(qs_u64)(b0 + 7u) * xs + (qs_u64)k];
+        }
+
+        for (qs_u32 bi = 0u; bi < bn; ++bi) {
+            float v = a0;
+            if (bi == 1u) v = a1;
+            else if (bi == 2u) v = a2;
+            else if (bi == 3u) v = a3;
+            else if (bi == 4u) v = a4;
+            else if (bi == 5u) v = a5;
+            else if (bi == 6u) v = a6;
+            else if (bi == 7u) v = a7;
+            s_acc[lane] = v;
+            QS_BARRIER_TG();
+            for (qs_u32 off = 16u; off > 0u; off >>= 1u) {
+                if (lane < off) s_acc[lane] = s_acc[lane] + s_acc[lane + off];
+                QS_BARRIER_TG();
+            }
+            if (lane == 0u) {
+                y_out[(qs_u64)(b0 + bi) * ys + (qs_u64)row] = s_acc[0];
+            }
+            QS_BARRIER_TG();
+        }
     }
 }

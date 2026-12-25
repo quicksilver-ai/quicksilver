@@ -521,6 +521,27 @@ pub fn gemvBf16Ref(y_out: []f32, w_bf16: []const u16, x_in: []const f32, p: Gemv
     }
 }
 
+pub fn gemvF32Ref(y_out: []f32, w_f32: []const f32, x_in: []const f32, p: GemvBf16Params) Error!void {
+    if (p.B == 0 or p.M == 0 or p.K == 0) return Error.InvalidShape;
+    if (w_f32.len < @as(usize, p.M) * p.K) return Error.InvalidShape;
+    if (x_in.len < (@as(usize, p.B) - 1) * p.x_stride_elems + p.K) return Error.InvalidShape;
+    if (y_out.len < (@as(usize, p.B) - 1) * p.y_stride_elems + p.M) return Error.OutputTooSmall;
+    for (0..p.M) |row| {
+        for (0..p.B) |b| {
+            var s_acc: [32]f32 = undefined;
+            for (0..32) |lane| {
+                var acc: f32 = 0.0;
+                var k = lane;
+                while (k < p.K) : (k += 32) {
+                    acc = acc + w_f32[row * p.K + k] * x_in[b * p.x_stride_elems + k];
+                }
+                s_acc[lane] = acc;
+            }
+            y_out[b * p.y_stride_elems + row] = treeSum(&s_acc);
+        }
+    }
+}
+
 pub fn rmsNormQ8Ref(out_f32: []f32, x_in: []const f32, w_in: []const f32, out_q8: ?[]u8, p: RmsNormQ8Params) Error!void {
     if (p.B == 0 or p.dim == 0 or (p.dim & 255) != 0) return Error.InvalidShape;
     if (x_in.len < @as(usize, p.B) * p.dim or out_f32.len < @as(usize, p.B) * p.dim or w_in.len < p.dim) return Error.InvalidShape;
@@ -612,7 +633,7 @@ test "rdna_qwen4_aux: portable source embeds cleanly, matches manifest, and expo
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_MSL, rdna_qwen4_aux_abi.PORTABLE_HEADER) != null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_SOURCE, "metal::") == null);
     try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_SOURCE, "define QS_FP_CONTRACT_ON") == null);
-    try std.testing.expectEqual(@as(usize, 15), standalone_msl.RDNA_QWEN4_AUX_ENTRIES.len);
+    try std.testing.expectEqual(@as(usize, 16), standalone_msl.RDNA_QWEN4_AUX_ENTRIES.len);
     for (standalone_msl.RDNA_QWEN4_AUX_ENTRIES) |entry| {
         try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_SOURCE, entry) != null);
         try std.testing.expect(std.mem.indexOf(u8, standalone_msl.RDNA_QWEN4_AUX_MSL, entry) != null);
@@ -844,4 +865,23 @@ test "rdna_qwen4_aux: end-to-end CPU references for HC, conv4, PLE gate, QSA pre
     const ss_q8_96 = try a.alloc(u8, B * 3 * 40);
     defer a.free(ss_q8_96);
     try scaleSiluQ8Ref(ss_q8_96, cur, .{ .B = B, .in_stride_elems = D, .n_elems = 96 });
+
+    // 9. gemvF32Ref multi-chunk (B = 11 > 8) with strided X and Y.
+    const w_f32 = try a.alloc(f32, 16 * 64);
+    defer a.free(w_f32);
+    const x_f32 = try a.alloc(f32, 11 * 72);
+    defer a.free(x_f32);
+    const y_f32 = try a.alloc(f32, 11 * 20);
+    defer a.free(y_f32);
+    for (w_f32) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+    for (x_f32) |*v| v.* = (rng.float(f32) - 0.5) * 2.0;
+    @memset(y_f32, 0.0);
+    try gemvF32Ref(y_f32, w_f32, x_f32, .{ .B = 11, .M = 16, .K = 64, .x_stride_elems = 72, .y_stride_elems = 20 });
+    for (0..11) |b| {
+        for (0..16) |r| {
+            var acc: f64 = 0.0;
+            for (0..64) |k| acc += @as(f64, w_f32[r * 64 + k]) * @as(f64, x_f32[b * 72 + k]);
+            try std.testing.expect(@abs(@as(f64, y_f32[b * 20 + r]) - acc) < 1e-4);
+        }
+    }
 }
