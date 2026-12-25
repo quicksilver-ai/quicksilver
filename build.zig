@@ -1194,7 +1194,7 @@ fn addOpContractNegChecks(
         .{
             .name = "deleted_set_pipeline",
             .with_core = true,
-            .expected = "no field or member function named 'setPipeline'",
+            .expected = "no field or member function named 'setPipeline' in 'encoder.Encoder'",
             .src =
             \\const qs = @import("quicksilver");
             \\fn runBad(enc: *qs.Encoder, pso: qs.Pipeline) void {
@@ -1207,7 +1207,7 @@ fn addOpContractNegChecks(
         .{
             .name = "deleted_dispatch_threadgroups",
             .with_core = true,
-            .expected = "no field or member function named 'dispatchThreadgroups'",
+            .expected = "no field or member function named 'dispatchThreadgroups' in 'encoder.Encoder'",
             .src =
             \\const qs = @import("quicksilver");
             \\fn runBad(enc: *qs.Encoder) qs.Error!void {
@@ -1220,7 +1220,7 @@ fn addOpContractNegChecks(
         .{
             .name = "deleted_dispatch_threads",
             .with_core = true,
-            .expected = "no field or member function named 'dispatchThreads'",
+            .expected = "no field or member function named 'dispatchThreads' in 'encoder.Encoder'",
             .src =
             \\const qs = @import("quicksilver");
             \\fn runBad(enc: *qs.Encoder) qs.Error!void {
