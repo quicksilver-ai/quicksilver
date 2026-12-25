@@ -4064,6 +4064,187 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
     }
 }
 
+/// Arrays of more than 2^32 bytes for the tests of #1666.
+const Large = struct {
+    const m = qs.mlx;
+    /// Bytes that repeat after 251: a part that is written to or read from a wrong place does not match.
+    const PERIOD = 251;
+
+    s: m.mlx_stream,
+    made: [16]m.mlx_array = undefined,
+    n: usize = 0,
+
+    fn init(gib: u64) !Large {
+        const dev = m.mlx_device_new_type(.gpu, 0);
+        defer _ = m.mlx_device_free(dev);
+        var info = m.mlx_device_info_new();
+        defer _ = m.mlx_device_info_free(info);
+        var memory: usize = 0;
+        try std.testing.expectEqual(0, m.mlx_device_info_get(&info, dev));
+        try std.testing.expectEqual(0, m.mlx_device_info_get_size(&memory, info, "memory_size"));
+        // Twice the need, because the machine does other work too.
+        if (memory < 2 * gib << 30) {
+            std.debug.print("skipped: needs {d} GiB, this machine has {d} GiB in all\n", .{ gib, memory >> 30 });
+            return error.SkipZigTest;
+        }
+        return .{ .s = m.mlx_default_gpu_stream_new() };
+    }
+    fn deinit(self: *Large) void {
+        for (self.made[0..self.n]) |a| _ = m.mlx_array_free(a);
+        _ = m.mlx_stream_free(self.s);
+    }
+    fn keep(self: *Large, a: m.mlx_array) m.mlx_array {
+        self.made[self.n] = a;
+        self.n += 1;
+        return a;
+    }
+    fn pattern(self: *Large, shape: []const c_int) !m.mlx_array {
+        var n: usize = 1;
+        for (shape) |d| n *= @intCast(d);
+        const host = try std.heap.page_allocator.alloc(u8, n);
+        defer std.heap.page_allocator.free(host);
+        var unit: [PERIOD * 4096]u8 = undefined;
+        for (&unit, 0..) |*b, i| b.* = @intCast(i % PERIOD);
+        var at: usize = 0;
+        while (at < n) : (at += unit.len) {
+            const k = @min(unit.len, n - at);
+            @memcpy(host[at..][0..k], unit[0..k]);
+        }
+        return self.keep(test_operands.mlxElements(u8, host, shape, .uint8));
+    }
+    /// The bytes of a row-contiguous array.
+    fn bytes(a: m.mlx_array) ![]const u8 {
+        try std.testing.expectEqual(0, m.mlx_array_eval(a));
+        return (m.mlx_array_data_uint8(a) orelse return error.NoData)[0..m.mlx_array_nbytes(a)];
+    }
+    fn expectPattern(got: []const u8) !void {
+        var unit: [PERIOD * 4096]u8 = undefined;
+        for (&unit, 0..) |*b, i| b.* = @intCast(i % PERIOD);
+        var at: usize = 0;
+        while (at < got.len) : (at += unit.len) {
+            const k = @min(unit.len, got.len - at);
+            if (std.mem.eql(u8, unit[0..k], got[at..][0..k])) continue;
+            for (unit[0..k], got[at..][0..k], at..) |want, v, i| if (want != v) {
+                std.debug.print("element {d} of {d}: {d}, right is {d}\n", .{ i, got.len, v, want });
+                return error.WrongElement;
+            };
+        }
+    }
+};
+
+test "gpu: #1666 128 shards are joined into more than 2^32 elements" {
+    const m = qs.mlx;
+    var l = try Large.init(5);
+    defer l.deinit();
+    const shard = try l.pattern(&.{ 262_400, 128 });
+    const shards: [128]m.mlx_array = @splat(shard);
+    const vec = m.mlx_vector_array_new_data(&shards, shards.len);
+    defer _ = m.mlx_vector_array_free(vec);
+    var joined: m.mlx_array = .{};
+    try std.testing.expectEqual(0, m.mlx_concatenate_axis(&joined, vec, 0, l.s));
+    _ = l.keep(joined);
+    const got = try Large.bytes(joined);
+    try std.testing.expectEqual(128 * 262_400 * 128, got.len);
+    const size = got.len / shards.len;
+    for (0..shards.len) |i| {
+        errdefer std.debug.print("in shard {d}\n", .{i});
+        try Large.expectPattern(got[i * size ..][0..size]);
+    }
+}
+
+test "gpu: #1666 a table of more than 2^32 elements is sliced, updated, filled and transposed" {
+    const m = qs.mlx;
+    var l = try Large.init(18);
+    defer l.deinit();
+    const rows = 33_600_000;
+    const last = [_]c_int{ rows - 1, 0 };
+    const table = try l.pattern(&.{ rows, 128 });
+    const want_last = (try Large.bytes(table))[(rows - 1) * 128 ..];
+
+    var row: m.mlx_array = .{};
+    const start = l.keep(test_operands.mlxElements(i32, &.{rows - 1}, &.{1}, .int32));
+    try std.testing.expectEqual(0, m.mlx_slice_dynamic(&row, table, start, &[_]c_int{0}, 1, &[_]c_int{ 1, 128 }, 2, l.s));
+    _ = l.keep(row);
+    try std.testing.expectEqualSlices(u8, want_last, try Large.bytes(row));
+
+    // The table has another handle, so the update copies it first.
+    const sevens: [128]u8 = @splat(7);
+    const update = l.keep(test_operands.mlxElements(u8, &sevens, &.{ 1, 128 }, .uint8));
+    {
+        var updated: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(updated);
+        try std.testing.expectEqual(0, m.mlx_slice_update(&updated, table, update, &last, 2, &[_]c_int{ rows, 128 }, 2, &[_]c_int{ 1, 1 }, 2, l.s));
+        const got = try Large.bytes(updated);
+        try Large.expectPattern(got[0 .. (rows - 1) * 128]);
+        try std.testing.expectEqualSlices(u8, &sevens, got[(rows - 1) * 128 ..]);
+    }
+    {
+        var zeros: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(zeros);
+        try std.testing.expectEqual(0, m.mlx_zeros(&zeros, &[_]c_int{ rows, 128 }, 2, .uint8, l.s));
+        var updated: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(updated);
+        try std.testing.expectEqual(0, m.mlx_slice_update(&updated, zeros, update, &last, 2, &[_]c_int{ rows, 128 }, 2, &[_]c_int{ 1, 1 }, 2, l.s));
+        const got = try Large.bytes(updated);
+        try std.testing.expect(std.mem.allEqual(u8, got[0 .. (rows - 1) * 128], 0));
+        try std.testing.expectEqualSlices(u8, &sevens, got[(rows - 1) * 128 ..]);
+    }
+    {
+        // Copying the transposed table reads with strides; transposed back it is the table again.
+        var turned: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(turned);
+        try std.testing.expectEqual(0, m.mlx_transpose(&turned, table, l.s));
+        var dense: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(dense);
+        try std.testing.expectEqual(0, m.mlx_contiguous(&dense, turned, false, l.s));
+        const got = try Large.bytes(dense);
+        for ([_]usize{ 0, 1, 127 }) |c| for ([_]usize{ 0, 1, rows / 2, rows - 2, rows - 1 }) |r| {
+            try std.testing.expectEqual((r * 128 + c) % Large.PERIOD, got[c * rows + r]);
+        };
+    }
+}
+
+test "gpu: #1666 copy and fill are right around 2^32 elements" {
+    const m = qs.mlx;
+    // The last size of the 32-bit kernels, the first one of the 64-bit kernels, 2^32 - 1, 2^32 and 2^32 + 1.
+    for ([_][2]c_int{ .{ 8, 536870911 }, .{ 3, 1431655763 }, .{ 65537, 65535 }, .{ 65536, 65536 }, .{ 641, 6700417 } }, [_]usize{ 0, 1, 7, 8, 9 }) |shape, above| {
+        errdefer std.debug.print("shape {any}\n", .{shape});
+        var l = try Large.init(14);
+        defer l.deinit();
+        const x = try l.pattern(&shape);
+        try std.testing.expectEqual((1 << 32) - 8 + above, m.mlx_array_size(x));
+        var cast: m.mlx_array = .{};
+        try std.testing.expectEqual(0, m.mlx_astype(&cast, x, .int8, l.s));
+        _ = l.keep(cast);
+        try Large.expectPattern(try Large.bytes(cast));
+        var full: m.mlx_array = .{};
+        try std.testing.expectEqual(0, m.mlx_full(&full, &shape, 2, l.keep(test_operands.mlxElements(u8, &.{9}, &.{}, .uint8)), .uint8, l.s));
+        _ = l.keep(full);
+        try std.testing.expect(std.mem.allEqual(u8, try Large.bytes(full), 9));
+    }
+}
+
+test "gpu: #1666 a refusal names the size and the limit" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const one = test_operands.mlxElements(f32, &.{1}, &.{}, .float32);
+    defer _ = m.mlx_array_free(one);
+    var wide: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(wide);
+    try std.testing.expectEqual(0, m.mlx_broadcast_to(&wide, one, &[_]c_int{ 65536, 65536 }, 2, s));
+    var buf: [1024]u8 = undefined;
+    _ = m.takeError(&buf);
+    var res: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(res);
+    // The unary kernels are `unread`. The array itself has one element in memory.
+    try std.testing.expect(m.mlx_exp(&res, wide, s) != 0);
+    const text = m.takeError(&buf) orelse return error.NoMessage;
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(std.mem.indexOf(u8, text, "4294967296 elements") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "4294967295") != null);
+}
+
 test "gpu: #1445 cross-dtype mlx_full and mlx_pad convert scalars in Stock GPU copy kernel" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
