@@ -1,23 +1,50 @@
 # quickgroup-rdna-moe
 
-This group holds Mixture-of-Experts (256 experts, top-8 routing) kernels for AMD GPUs (`gfx1151` Strix Halo and `gfx1201` RDNA 4), lifted from `ROCm/plasm` (`03a86340`).
+This group holds kernels for AMD GPUs, written in assembly. They compute the expert layers of the Qwen4 model.
 
-## Status
+A model with a *mixture of experts* (MoE) has many small networks, the experts, and sends each token to a few of them. Here a layer has 256 experts, and each token uses 8. *Prefill* reads the prompt. *Decoding* produces new tokens.
 
-These kernels are not wired into the Quicksilver runtime yet, and none of them have been verified on AMD hardware yet ([PROVENANCE.tsv](PROVENANCE.tsv)). The `hip` and `rdna4` endpoints in [quickpack.yaml](quickpack.yaml) are labels only.
+## When to use it
+
+Use it to study or to test the kernels. The runtime of Quicksilver cannot run them, and no run on AMD hardware is recorded for them.
+
+The group has no public Zig module. Only its own tests import it.
 
 ## Kernels
 
-| Entry | Chips | LDS (`gfx1151`) | Kernarg | Wave | What it does |
-| --- | --- | --- | --- | --- | --- |
-| `pf_gemm_moe_group_c512` | `gfx1151`, `gfx1201` | 18,432 B | 56 B | 32 | Groups tokens by expert into CSR tables and dynamic `BM=16`/`BM=32` tile worklists. |
-| `pf_gemm_moe_gu_{iq4xs,q4k,q5k}_c512` | `gfx1151`, `gfx1201` | 28,160–29,184 B | 56 B | 32 | Grouped MoE gate+up GEMM with fused SwiGLU and inline `Q8_1` output over `IQ4_XS`/`Q4_K`/`Q5_K`. |
-| `pf_gemm_moe_dn_{q5k,q6k}_c512` | `gfx1151`, `gfx1201` | 16,896–37,376 B | 48 B | 32 | Grouped weighted MoE down GEMM over `Q5_K`/`Q6_K`. |
-| `pf_gemm_moe_combine` | `gfx1151`, `gfx1201` | 0 B | 24 B | 32 | Sums the 8 weighted expert outputs per token. |
+Each kernel has two source files: one in [kernels/gfx1151/](kernels/gfx1151/) for `gfx1151` (Strix Halo), and one in [kernels/gfx1201/](kernels/gfx1201/) for `gfx1201` (RDNA 4).
 
-## Verification
+An expert has three weight matrices: *gate*, *up* and *down*. The name of a kernel shows the weight format, for example `q5k` for the GGUF format Q5_K.
 
-- `zig build quickgroup-rdna-moe-test -Dprecompile-metal=false` checks all 14 dual-chip `asm_contracts.tsv` rows, `PROVENANCE.tsv` SHA-256 digests and mutant checks, bit-exact references (`pfMoeGroupRef`, `pfMoeCombineRef`), and `f64` math models for tolerance-bounded parity (`pfMoeGuSwigluQ8Ref`, `pfMoeDnWeightedRef`) without a GPU.
-- `qs-kg-validate hsaco` checks assembled and linked code objects under pinned LLVM 19.1.1.
+For prefill, with up to 512 tokens at a time:
 
-Depends on [common](../common/README.md). Exact source hashes are recorded in [PROVENANCE.tsv](PROVENANCE.tsv); see [NOTICE](NOTICE) for upstream license notices.
+| Kernel | What it does |
+| --- | --- |
+| `pf_gemm_moe_group_c512` | Groups the tokens by expert. |
+| `pf_gemm_moe_gu_iq4xs_c512`, `pf_gemm_moe_gu_q4k_c512`, `pf_gemm_moe_gu_q5k_c512` | Multiply by the gate and up weights, and join the two results (SwiGLU). The output is in the format `q8_1_f32`. |
+| `pf_gemm_moe_dn_q5k_c512`, `pf_gemm_moe_dn_q6k_c512` | Multiply by the down weights, and by the weight of the expert for the token. |
+| `pf_gemm_moe_combine` | Adds the 8 results of each token. |
+
+For decoding, with up to 8 tokens at a time:
+
+| Kernel | What it does |
+| --- | --- |
+| `k_moe_gu_iq4xs_b8_sr`, `k_moe_gu_q4k_b8_sr`, `k_moe_gu_q5k_b8_sr` | Multiply by the gate and up weights, and join the two results (SwiGLU). The output is in 32-bit floats. |
+| `k_moe_gu_iq4xs_b8_sr_q8`, `k_moe_gu_q4k_b8_sr_q8`, `k_moe_gu_q5k_b8_sr_q8` | The same, with the output in the format `q8_1_f32`. |
+| `k_moe_dn_q5k_b8_pipe`, `k_moe_dn_q6k_b8_pipe` | Multiply by the down weights, and add the 8 weighted results of each token. |
+
+The decode kernels read the weights of each expert once, also when several tokens use it. They need a list of these experts, which `qs_fusion_moe_dedup_u32` in the group [fusion](../fusion/README.md) makes.
+
+[root.zig](root.zig) has the arguments of each kernel and CPU versions. [asm_contracts.tsv](asm_contracts.tsv) has the memory and the registers that each kernel uses.
+
+An *endpoint* is the name of a backend that `qpk` installs for. The endpoints `hip` and `rdna4` in [quickpack.yaml](quickpack.yaml) are only labels. They do not mean that these [backends](../../backends/README.md) can run the kernels.
+
+## Where the kernels come from
+
+They come from the project ROCm/plasm. [PROVENANCE.tsv](PROVENANCE.tsv) has the exact version and the checksum of each file. [NOTICE](NOTICE) has the license, and says what Quicksilver changed.
+
+## Test and dependents
+
+Run `zig build quickgroup-rdna-moe-test -Dprecompile-metal=false` in the repository root. It checks the files against their checksums and tests the CPU versions. It needs no GPU and does not run the kernels.
+
+It needs [common](../common/README.md), [fusion](../fusion/README.md) and [quickformats](../../quickformats/README.md). Nothing else depends on it.

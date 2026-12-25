@@ -277,7 +277,8 @@ When `qsrv` loads your library, the system runs `register` from the example, so 
 | `QS_ENGINE_ERR_ALREADY_REGISTERED` | A model with this name exists. | Choose another name. |
 
 - A process can register 64 models, and cannot remove one. Do not unload a library that registered a model.
-- `encodeName` cuts a name to 63 bytes, and `encodeVersion` cuts a version to 31. `setEos` keeps the first 32 end tokens.
+- `encodeName` keeps a name of up to 63 bytes. It cuts a longer name to its first 62 bytes and adds `~`. So two long names with the same first 62 bytes become equal, and the second model fails with `QS_ENGINE_ERR_ALREADY_REGISTERED`.
+- `encodeVersion` keeps a version of up to 31 bytes, and cuts a longer one to 30 bytes and `~`. `setEos` keeps the first 32 end tokens.
 - The engine has no options of its own. It refuses `--engine-options`.
 
 ## Test and dependents
