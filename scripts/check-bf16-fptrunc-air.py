@@ -154,10 +154,10 @@ def load_allowlist(path: pathlib.Path) -> list[dict[str, str]]:
 
 
 def match_row(rows: list[dict[str, str]], unit: str, kernel: str) -> int | None:
-    for idx, r in enumerate(rows):
-        if fnmatch.fnmatchcase(unit, r["unit"]) and fnmatch.fnmatchcase(kernel, r["kernel"]):
-            return idx
-    return None
+    """The row that names the kernel exactly, else the first whose patterns match."""
+    matches = [i for i, r in enumerate(rows) if fnmatch.fnmatchcase(unit, r["unit"]) and fnmatch.fnmatchcase(kernel, r["kernel"])]
+    exact = [i for i in matches if rows[i]["kernel"] == kernel]
+    return next(iter(exact or matches), None)
 
 
 def scan_metallibs(met_dir: pathlib.Path, air_opt: str) -> tuple[int, dict[tuple[str, str], dict[str, list[str]]]]:

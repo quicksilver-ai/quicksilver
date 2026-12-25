@@ -115,6 +115,13 @@ fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
     run_flatten.addFileArg(b.path("src/mlx_compat/indexing_jit_preamble.metal"));
     run_flatten.addArg("--preamble");
     run_flatten.addFileArg(b.path("src/mlx_compat/compiled_jit_preamble.metal"));
+    const mlx_preludes = b.addWriteFiles();
+    inline for (MLX_PRELUDES) |pre| {
+        comptime var src: []const u8 = "";
+        inline for (pre.headers) |h| src = src ++ "#include \"mlx/backend/metal/kernels/" ++ h ++ "\"\n";
+        run_flatten.addArg("--preamble");
+        run_flatten.addFileArg(mlx_preludes.add(pre.name ++ ".metal", src));
+    }
     for (unit_paths.items) |up| {
         run_flatten.addFileArg(b.path(up));
         run_flatten.addFileInput(b.path(up[0 .. up.len - ".unit".len]));
@@ -124,6 +131,16 @@ fn addKernelUnitsGen(b: *std.Build) KernelUnitsGen {
         .flatten_mod = metal_flatten_mod,
     };
 }
+
+/// Vendored MLX headers in front of the fusion units that call MLX's functions (`fusion/src/mlx_references.zig`).
+const MLX_PRELUDES = [_]struct { name: []const u8, headers: []const []const u8 }{
+    .{ .name = "mlx_prelude_quantized", .headers = &.{
+        "utils.h", "steel/gemm/gemm.h", "quantized_utils.h", "quantized.h", "unary_ops.h", "binary_ops.h",
+    } },
+    .{ .name = "mlx_prelude_quantized_nax", .headers = &.{
+        "utils.h", "steel/gemm/gemm.h", "steel/gemm/nax.h", "steel/gemm/loader.h", "quantized_nax.h", "unary_ops.h", "binary_ops.h",
+    } },
+};
 
 const CoreModulesOpts = struct {
     target: std.Build.ResolvedTarget,
@@ -1982,6 +1999,11 @@ pub fn build(b: *std.Build) void {
     kg_fusion_gen_mod.addAnonymousImport("mlx_compiled_prelude", .{
         .root_source_file = kernel_units_gen.out_dir.path(b, "compiled_jit_preamble.metal"),
     });
+    inline for (MLX_PRELUDES) |pre| {
+        kg_fusion_gen_mod.addAnonymousImport(pre.name, .{
+            .root_source_file = kernel_units_gen.out_dir.path(b, pre.name ++ ".metal"),
+        });
+    }
     const kg_fusion_gen = b.addExecutable(.{
         .name = "qs-fusion-gen",
         .root_module = kg_fusion_gen_mod,

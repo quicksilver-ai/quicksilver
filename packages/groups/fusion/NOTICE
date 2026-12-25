@@ -25,6 +25,11 @@ adapt MLX v0.33.0 compiled Metal schedules and invoke its vendored operator
 functors (`mlx/backend/metal/kernels/utils.h`, `unary_ops.h`, `binary_ops.h`,
 `ternary_ops.h`).
 
+`kernels/mlx_q4_pair_hooks.qkh.hpp`, `kernels/mlx_qmm_pair_nax_core.qkh.hpp`,
+and `kernels/mlx_qmv_pair_core.qkh.hpp` invoke MLX v0.33.0 quantized matmul
+and operator headers (`mlx/backend/metal/kernels/quantized.h`,
+`quantized_nax.h`, `unary_ops.h`, `binary_ops.h`).
+
 --------------------------------------------------------------------------------
 MIT License Text (applies to MIT-licensed upstream components above):
 

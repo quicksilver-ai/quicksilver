@@ -8,13 +8,19 @@ const fusion = @import("quickgroup_fusion");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 
+const route = qs.mlx.stock_route;
 const binary = qs.mlx.stock_binary;
+const fused = qs.mlx.stock_fused_qmm;
+const g = fusion.graphs.mlx;
 
 pub const Dt = enum {
     bf16,
     f16,
 
     fn dtype(self: Dt) qs.DType {
+        return if (self == .bf16) .bfloat16 else .float16;
+    }
+    fn routeType(self: Dt) route.FloatDType {
         return if (self == .bf16) .bfloat16 else .float16;
     }
     fn bits(self: Dt, v: f32) u16 {
@@ -52,7 +58,11 @@ fn compiledKernels(comptime dt: []const u8, comptime t: []const u8) []const u8 {
     var s: []const u8 = "";
     for ([_]u32{ 1, 4 }) |n| {
         const end = dt ++ (if (n == 1) "_contiguous" else "_contiguous_n");
-        s = s ++ compiledKernel("gelu1_" ++ end, t, n, &.{"x"}, &.{
+        s = s ++ compiledKernel("swiglu_" ++ end, t, n, &.{ "gate", "up" }, &.{
+            "sig = Sigmoid()(tmp_gate)",
+            "silu = Multiply()(tmp_gate, tmp_sig)",
+            "out = Multiply()(tmp_silu, tmp_up)",
+        }) ++ compiledKernel("gelu1_" ++ end, t, n, &.{"x"}, &.{
             "a = Maximum()(tmp_x, static_cast<" ++ t ++ ">(-10.0f))",
             "out = Minimum()(tmp_a, static_cast<" ++ t ++ ">(10.0f))",
         }) ++ compiledKernel("gelu2_" ++ end, t, n, &.{"t"}, &.{
@@ -80,7 +90,7 @@ const COMPILED_SRC: []const u8 = blk: {
     break :blk qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++ compiledKernels("bf16", "bfloat16_t") ++ compiledKernels("f16", "float16_t");
 };
 
-const Compiled = enum { gelu1, gelu2, gelu3 };
+const Compiled = enum { swiglu, gelu1, gelu2, gelu3 };
 
 /// MLX compiles its generated kernels with `MathModeSafe` and default functions, which is `.mlx_safe`.
 fn encodeCompiled(ctx: *qs.Context, enc: *qs.Encoder, dt: Dt, comptime which: Compiled, ins: []const qs.Tensor, out: qs.Tensor) !void {
@@ -92,6 +102,14 @@ fn encodeCompiled(ctx: *qs.Context, enc: *qs.Encoder, dt: Dt, comptime which: Co
         .f16 => if (wpt == 1) @tagName(which) ++ "_f16" ++ n else @tagName(which) ++ "_f16" ++ n ++ "_n",
     };
     try encodeElems(enc, dt, try compile(ctx, COMPILED_SRC, name), ins, out, wpt);
+}
+
+fn encodeCompiledSwiglu(ctx: *qs.Context, enc: *qs.Encoder, dt: Dt, gate: qs.Tensor, up: qs.Tensor, out: qs.Tensor) !void {
+    try encodeCompiled(ctx, enc, dt, .swiglu, &.{ gate, up }, out);
+}
+
+fn encodePrebuiltSwiglu(ctx: *qs.Context, enc: *qs.Encoder, dt: Dt, gate: qs.Tensor, up: qs.Tensor, out: qs.Tensor) !void {
+    try qs.mlx.kgdag_compiled.encodeBinaryContig(ctx, enc, .swiglu, dt.dtype(), gate, up, out, @intCast(out.elemCount()), .{});
 }
 
 /// The kernels of stock's gelu, for a caller that puts something between them. `t` and `c` hold what they pass on.
@@ -879,6 +897,499 @@ test "fusion_mlx: kgdag_compiled op_contract refuses invalid dtype, zero size, a
     enc.end();
 }
 
+// ── 4-bit matmul pair + SwiGLU KGDAG fusion (#9) ───────────────────────────────
+
+const Q4Shape = struct { m: u32, n: u32, k: u32 };
+const Q4Weights = fused.Weights;
+
+fn q4Plan(ctx: *qs.Context, dt: Dt, s: Q4Shape) !route.QmmPlan {
+    const info = ctx.dev.info;
+    return switch (route.routeQmm(.{
+        .mode = .affine,
+        .dtype = dt.routeType(),
+        .bits = 4,
+        .group_size = 64,
+        .transpose = true,
+        .m = s.m,
+        .n = s.n,
+        .k = s.k,
+        .x_offset = 0,
+        .w_offset = 0,
+        .supports_nax = info.supportsNax(),
+        .arch_gen = 17,
+        .arch_size = 's',
+        .gpu_cores = info.gpuCoreCount(),
+    })) {
+        .stock => |p| p,
+        .unavailable => error.NoStockKernel,
+    };
+}
+
+fn q4EncodeMatmul(ctx: *qs.Context, enc: *qs.Encoder, p: route.QmmPlan, s: Q4Shape, x: qs.Tensor, w: Q4Weights, y: qs.Tensor) !void {
+    try route.encodeQmm(ctx, enc, p, x, w.w, w.scales, w.biases, null, y, s.m, @intCast(s.n), @intCast(s.k));
+}
+
+fn q4EncodeFused(ctx: *qs.Context, enc: *qs.Encoder, p: route.QmmPlan, s: Q4Shape, x: qs.Tensor, gate: Q4Weights, up: Q4Weights, y: qs.Tensor) !void {
+    try fused.encode(ctx, enc, &p, x, gate, up, y, s.m, s.n, s.k);
+}
+
+const Q4_GUARD: usize = 4096;
+const Q4_GUARD_BITS: u16 = 0xa5a5;
+
+const Q4Case = struct {
+    ctx: *qs.Context,
+    dt: Dt,
+    s: Q4Shape,
+    bufs: [11]test_operands.OwnedTensor = undefined,
+    n_bufs: usize = 0,
+    x: qs.Tensor = undefined,
+    gate: Q4Weights = undefined,
+    up: Q4Weights = undefined,
+    gate_y: qs.Tensor = undefined,
+    up_y: qs.Tensor = undefined,
+    ref: qs.Tensor = undefined,
+    out: []u16 = undefined,
+    out_t: qs.Tensor = undefined,
+
+    fn init(self: *Q4Case, ctx: *qs.Context, dt: Dt, s: Q4Shape) !void {
+        self.* = .{ .ctx = ctx, .dt = dt, .s = s };
+        errdefer self.deinit();
+        const m: i32 = @intCast(s.m);
+        const n: i32 = @intCast(s.n);
+        const k: i32 = @intCast(s.k);
+        self.x = try self.tensor(&.{ m, k }, dt.dtype());
+        for ([_]*Q4Weights{ &self.gate, &self.up }) |w| {
+            w.* = .{
+                .w = try self.tensor(&.{ n, @divExact(k, 8) }, .uint32),
+                .scales = try self.tensor(&.{ n, @divExact(k, 64) }, dt.dtype()),
+                .biases = try self.tensor(&.{ n, @divExact(k, 64) }, dt.dtype()),
+            };
+        }
+        self.gate_y = try self.tensor(&.{ m, n }, dt.dtype());
+        self.up_y = try self.tensor(&.{ m, n }, dt.dtype());
+        self.ref = try self.tensor(&.{ m, n }, dt.dtype());
+        const total = @as(usize, s.m) * s.n;
+        const whole = try self.tensor(&.{@intCast(total + 2 * Q4_GUARD)}, dt.dtype());
+        self.out = self.slice(u16, self.n_bufs - 1);
+        self.out_t = try whole.advanceBytes(Q4_GUARD * 2);
+        self.out_t.ndim = 2;
+        self.out_t.shape[0] = m;
+        self.out_t.shape[1] = n;
+        self.out_t.strides[0] = n;
+        self.out_t.strides[1] = 1;
+    }
+
+    fn deinit(self: *Q4Case) void {
+        for (self.bufs[0..self.n_bufs]) |*b| b.deinit();
+        self.n_bufs = 0;
+    }
+
+    fn tensor(self: *Q4Case, dims: []const i32, dt: qs.DType) !qs.Tensor {
+        self.bufs[self.n_bufs] = try test_operands.allocOut(self.ctx, dims, dt);
+        self.n_bufs += 1;
+        return self.bufs[self.n_bufs - 1].tensor;
+    }
+
+    fn slice(self: *Q4Case, comptime T: type, idx: usize) []T {
+        return @alignCast(std.mem.bytesAsSlice(T, self.bufs[idx].bytesMut()));
+    }
+
+    fn fillRandom(self: *Q4Case, seed: u64, special_rows: bool) void {
+        var r = test_operands.Rng.init(seed);
+        const sp = self.dt.specials();
+        for (self.slice(u16, 0), 0..) |*v, i| {
+            v.* = self.dt.bits(r.nextUnitF32() * 2);
+            if (i % 97 == 0) v.* = sp[r.nextU64() % 8];
+            if (special_rows and i % (self.s.k * 5) == 3) v.* = sp[11 + (i / (self.s.k * 5)) % 5];
+        }
+        for ([_]usize{ 1, 4 }) |base| {
+            for (self.slice(u32, base)) |*v| v.* = @truncate(r.nextU64());
+            for (self.slice(u16, base + 1)) |*v| v.* = self.dt.bits(r.nextUnitF32() * 0.01);
+            for (self.slice(u16, base + 2)) |*v| v.* = self.dt.bits(r.nextUnitF32() * 0.075);
+        }
+    }
+
+    fn fillExhaustive(self: *Q4Case, pass: usize) void {
+        const sp = self.dt.specials();
+        const groups = self.s.k / 64;
+        for (self.slice(u16, 0), 0..) |*v, i| v.* = if (i % self.s.k < 128) self.dt.bits(1.0 / 64.0) else 0;
+        for (0..6) |i| @memset(std.mem.sliceAsBytes(self.slice(u8, 1 + i)), 0);
+        const gate_b = self.slice(u16, 3);
+        const up_b = self.slice(u16, 6);
+        for (0..self.s.n) |n| {
+            gate_b[n * groups] = @truncate(n);
+            up_b[n * groups + 1] = sp[(n + pass) % sp.len];
+        }
+    }
+
+    fn run(self: *Q4Case) !void {
+        const p = try q4Plan(self.ctx, self.dt, self.s);
+        @memset(self.out, Q4_GUARD_BITS);
+        {
+            var cb = try self.ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            try q4EncodeMatmul(self.ctx, &enc, p, self.s, self.x, self.gate, self.gate_y);
+            try q4EncodeMatmul(self.ctx, &enc, p, self.s, self.x, self.up, self.up_y);
+            enc.memoryBarrierBuffers();
+            try encodeCompiledSwiglu(self.ctx, &enc, self.dt, self.gate_y, self.up_y, self.ref);
+            try q4EncodeFused(self.ctx, &enc, p, self.s, self.x, self.gate, self.up, self.out_t);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const want = self.slice(u16, 9);
+        try expectBits(want, self.out[Q4_GUARD .. self.out.len - Q4_GUARD], .{ .m = self.s.m, .n = self.s.n }, "MLX's kernels");
+        for (self.out[0..Q4_GUARD], self.out[self.out.len - Q4_GUARD ..]) |a, b| {
+            if (a != Q4_GUARD_BITS or b != Q4_GUARD_BITS) return error.WriteOutsideOutput;
+        }
+        const first = try std.testing.allocator.dupe(u16, want);
+        defer std.testing.allocator.free(first);
+        var cb = try self.ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try encodePrebuiltSwiglu(self.ctx, &enc, self.dt, self.gate_y, self.up_y, self.ref);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try expectBits(first, want, .{ .m = self.s.m, .n = self.s.n }, "KGDAG swiglu");
+    }
+};
+
+fn q4NeedsNax(s: Q4Shape) bool {
+    return s.m > 1;
+}
+
+const Q4_SHAPES = [_]Q4Shape{
+    .{ .m = 1, .n = 9216, .k = 2560 },
+    .{ .m = 1, .n = 8192, .k = 3072 },
+    .{ .m = 2048, .n = 9216, .k = 2560 },
+    .{ .m = 2048, .n = 8192, .k = 3072 },
+    .{ .m = 2047, .n = 9216, .k = 2560 },
+    .{ .m = 2033, .n = 9216, .k = 2560 },
+    .{ .m = 1985, .n = 9216, .k = 2560 },
+};
+
+test "fusion_mlx: Q4 SwiGLU dispatcher has the kernels, slots and parameters of the graphs" {
+    try std.testing.expectEqual(fusion.mlx_references.Q4_PAIR_REFS.len, fused.KERNELS.len);
+    for (fusion.mlx_references.Q4_PAIR_REFS, fused.KERNELS) |r, k| {
+        try std.testing.expectEqualStrings(r.matmul, k.matmul);
+        try std.testing.expectEqualStrings(r.graph_id, k.name["qs_fus__".len..]);
+        const unit = qs.metal_units.fusionUnitFor(k.name).?;
+        try std.testing.expectEqualSlices(qs.math_mode.MathMode, &.{.mlx_safe}, unit.modes);
+    }
+    inline for (.{ g.graph_q4_swiglu_nax_bf16, g.graph_q4_swiglu_nax_f16, g.graph_q4_swiglu_qmv_bf16, g.graph_q4_swiglu_qmv_f16 }) |graph| {
+        inline for (comptime std.enums.values(fused.Arg)) |a| {
+            try std.testing.expectEqual(@as(u32, @backingInt(a)), comptime common.fusionBufSlot(graph.single, @tagName(a)));
+        }
+        try std.testing.expectEqual(fused.PARAMS_SLOT, comptime common.fusionParamsSlot(graph.single));
+    }
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&g.NaxParams{ .m_dim = 1, .n_dim = 2, .k_dim = 3 }), std.mem.asBytes(&fused.NaxParams{ .m_dim = 1, .n_dim = 2, .k_dim = 3 }));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&g.QmvParams{ .n_dim = 2, .k_dim = 3 }), std.mem.asBytes(&fused.QmvParams{ .n_dim = 2, .k_dim = 3 }));
+}
+
+test "fusion_mlx: Q4 SwiGLU dispatcher refuses overlap with output, wrong type, and unsupported shape" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const s: Q4Shape = .{ .m = 1, .n = 64, .k = 512 };
+    var c: Q4Case = undefined;
+    try c.init(&ctx, .bf16, s);
+    defer c.deinit();
+    const p = try q4Plan(&ctx, .bf16, s);
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+    try std.testing.expect(std.meta.isError(fused.encode(&ctx, &enc, &p, c.x, c.gate, c.up, c.gate.scales, 1, 64, 512)));
+    try std.testing.expect(std.meta.isError(fused.encode(&ctx, &enc, &p, c.x, .{ .w = c.gate.w, .scales = c.gate.w, .biases = c.gate.biases }, c.up, c.gate_y, 1, 64, 512)));
+    try std.testing.expect(std.meta.isError(fused.encode(&ctx, &enc, &p, c.x, c.gate, c.up, c.gate_y, 1, 60, 512)));
+    try std.testing.expect(std.meta.isError(fused.encode(&ctx, &enc, &p, c.x, c.gate, c.up, c.gate_y, 1, 64, 448)));
+    try fused.encode(&ctx, &enc, &p, c.x, c.gate, c.up, c.gate_y, 1, 64, 512);
+}
+
+test "fusion_mlx: gate + up + swiglu has MLX's bits at MLP shapes" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const nax = try common.checkOptionalNaxSection(ctx.dev.info, "fusion_mlx shapes");
+    for (DTYPES) |dt| {
+        for (Q4_SHAPES, 0..) |s, i| {
+            if (q4NeedsNax(s) and !nax) continue;
+            var c: Q4Case = undefined;
+            try c.init(&ctx, dt, s);
+            defer c.deinit();
+            c.fillRandom(0x5316_1000 + @as(u64, @intFromEnum(dt)) * 100 + i, true);
+            try c.run();
+        }
+    }
+}
+
+test "fusion_mlx: gate + up + swiglu has MLX's bits for all 65,536 gate values, through the matmuls" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const nax = try common.checkOptionalNaxSection(ctx.dev.info, "fusion_mlx gates");
+    for (DTYPES) |dt| {
+        for ([_]Q4Shape{ .{ .m = 1, .n = 65536, .k = 512 }, .{ .m = 33, .n = 65536, .k = 512 } }) |s| {
+            if (q4NeedsNax(s) and !nax) continue;
+            var c: Q4Case = undefined;
+            try c.init(&ctx, dt, s);
+            defer c.deinit();
+            for (0..dt.specials().len) |pass| {
+                c.fillExhaustive(pass);
+                try c.run();
+            }
+            var seen = @as(std.StaticBitSet(65536), .empty);
+            for (c.slice(u16, 7)) |v| seen.set(v);
+            try std.testing.expect(seen.count() > 60000);
+        }
+    }
+}
+
+const ELEM_KERNEL =
+    \\
+    \\[[kernel]] void mlx_store_elem_test(
+    \\    const device STORE::T* up [[buffer(0)]],
+    \\    device STORE::Elem* y [[buffer(1)]],
+    \\    uint i [[thread_position_in_grid]]) {
+    \\  y[i] = static_cast<STORE::Elem>(float(up[i]));
+    \\}
+    \\
+;
+
+fn storeMismatches(ctx: *qs.Context, dt: Dt, source: []const u8) !usize {
+    const N = 65536 * 16;
+    const pso = ctx.pipelines.getOrCompile(ctx.dev, source, "mlx_store_elem_test", .mlx_safe) catch |err| {
+        std.debug.print("[quicksilver] mlx_store_elem_test: {s}\n", .{qs.lastError()});
+        return err;
+    };
+    var bufs: [4]test_operands.OwnedTensor = undefined;
+    var t: [4]qs.Tensor = undefined;
+    for (&bufs, &t) |*b, *view| {
+        b.* = try test_operands.allocOut(ctx, &.{N}, dt.dtype());
+        view.* = b.tensor;
+    }
+    defer for (&bufs) |*b| b.deinit();
+    const sp = dt.specials();
+    for (bufs[0].buf.sliceAs(u16, N).?, bufs[1].buf.sliceAs(u16, N).?, bufs[3].buf.sliceAs(u16, N).?, 0..) |*gate, *up, *y, i| {
+        gate.* = @truncate(i);
+        y.* = gate.*;
+        up.* = sp[i >> 16];
+    }
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    try encodeCompiledSwiglu(ctx, &enc, dt, t[0], t[1], t[2]);
+    try encodeElems(&enc, dt, pso, &.{t[1]}, t[3], 1);
+    enc.end();
+    _ = try cb.commitAndWait();
+    var bad: usize = 0;
+    for (bufs[2].buf.sliceAs(u16, N).?, bufs[3].buf.sliceAs(u16, N).?) |a, b| bad += @intFromBool(a != b);
+    return bad;
+}
+
+test "fusion_mlx: Q4 SwiGLU store has MLX's bits for every gate pattern, and skipping one rounding differs" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const a = std.testing.allocator;
+    for (DTYPES) |dt| {
+        const unit_name = if (dt == .bf16) "qs_fus__mlx_q4_swiglu_qmv_bf16" else "qs_fus__mlx_q4_swiglu_qmv_f16";
+        const store = if (dt == .bf16) "qs_hooks::MlxSwigluStoreBf16" else "qs_hooks::MlxSwigluStoreF16";
+        const line = "v = Multiply()(silu, up.v);";
+        const wrong_line = "v = T(float(gate) * float(sigmoid) * float(up.v));";
+        const kernel = try std.mem.replaceOwned(u8, a, ELEM_KERNEL, "STORE", store);
+        defer a.free(kernel);
+        const source = try std.mem.concat(a, u8, &.{ qs.metal_units.fusionUnitFor(unit_name).?.source, kernel });
+        defer a.free(source);
+        try std.testing.expectEqual(@as(usize, 0), try storeMismatches(&ctx, dt, source));
+
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, line));
+        const wrong = try std.mem.replaceOwned(u8, a, source, line, wrong_line);
+        defer a.free(wrong);
+        const caught = try storeMismatches(&ctx, dt, wrong);
+        try std.testing.expect(caught > 1000);
+    }
+}
+
+fn swigluBody(out: *abi.mlx_vector_array, in: abi.mlx_vector_array, _: ?*anyopaque) callconv(.c) c_int {
+    const st = abi.mlx_default_gpu_stream_new();
+    var a: [5]abi.mlx_array = undefined;
+    for (&a) |*v| v.* = abi.mlx_array_new();
+    defer for (a) |v| {
+        _ = abi.mlx_array_free(v);
+    };
+    if (abi.mlx_vector_array_get(&a[0], in, 0) != 0) return -1;
+    if (abi.mlx_vector_array_get(&a[1], in, 1) != 0) return -1;
+    if (abi.mlx_sigmoid(&a[2], a[0], st) != 0) return -1;
+    if (abi.mlx_multiply(&a[3], a[0], a[2], st) != 0) return -1;
+    if (abi.mlx_multiply(&a[4], a[3], a[1], st) != 0) return -1;
+    if (out.ctx != null) _ = abi.mlx_vector_array_free(out.*);
+    out.* = abi.mlx_vector_array_new_value(a[4]);
+    return 0;
+}
+
+const SwigluUse = enum {
+    freed,
+    gate_kept,
+    up_kept,
+    gate_view_kept,
+    gate_read_twice,
+    gate_evaluated,
+    other_x,
+    rows_512,
+    up_first,
+};
+
+const SwigluMlp = struct {
+    x: abi.mlx_array,
+    x2: abi.mlx_array,
+    gate: [3]abi.mlx_array,
+    up: [3]abi.mlx_array,
+    swiglu: abi.mlx_closure,
+    st: abi.mlx_stream,
+
+    fn matmul(self: *const SwigluMlp, x: abi.mlx_array, w: [3]abi.mlx_array) !abi.mlx_array {
+        var y = abi.mlx_array_new();
+        errdefer _ = abi.mlx_array_free(y);
+        try call(abi.mlx_quantized_matmul(&y, x, w[0], w[1], w[2], true, .{ .value = 64, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", self.st));
+        return y;
+    }
+
+    fn run(self: *const SwigluMlp, use: SwigluUse, act_bits: []u16, kept_bits: []u16) !void {
+        var gate: abi.mlx_array = undefined;
+        var up: abi.mlx_array = undefined;
+        if (use == .up_first) {
+            up = try self.matmul(self.x, self.up);
+            gate = try self.matmul(self.x, self.gate);
+        } else {
+            gate = try self.matmul(self.x, self.gate);
+            up = try self.matmul(if (use == .other_x) self.x2 else self.x, self.up);
+        }
+        if (use == .gate_evaluated) try call(abi.mlx_array_eval(gate));
+        var kept = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(kept);
+        if (use == .gate_read_twice) try call(abi.mlx_negative(&kept, gate, self.st));
+
+        const both = [2]abi.mlx_array{ gate, up };
+        const ins = abi.mlx_vector_array_new_data(&both, 2);
+        var outs = abi.mlx_vector_array_new();
+        const rc = abi.mlx_closure_apply(&outs, self.swiglu, ins);
+        _ = abi.mlx_vector_array_free(ins);
+        try call(rc);
+        var act = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(act);
+        try call(abi.mlx_vector_array_get(&act, outs, 0));
+        _ = abi.mlx_vector_array_free(outs);
+
+        switch (use) {
+            .gate_kept => try call(abi.mlx_array_set(&kept, gate)),
+            .up_kept => try call(abi.mlx_array_set(&kept, up)),
+            .gate_view_kept => {
+                const flat = [_]c_int{-1};
+                try call(abi.mlx_reshape(&kept, gate, &flat, 1, self.st));
+            },
+            else => {},
+        }
+        _ = abi.mlx_array_free(gate);
+        _ = abi.mlx_array_free(up);
+        var neg = abi.mlx_array_new();
+        defer _ = abi.mlx_array_free(neg);
+        try call(abi.mlx_negative(&neg, act, self.st));
+        try call(abi.mlx_array_eval(neg));
+        try read(neg, act_bits);
+        if (kept_bits.len > 0) try read(kept, kept_bits);
+    }
+};
+
+fn swigluReference(mlp: *const SwigluMlp, use: SwigluUse, act_bits: []u16, kept_bits: []u16) !void {
+    const gate = try mlp.matmul(mlp.x, mlp.gate);
+    defer _ = abi.mlx_array_free(gate);
+    const up = try mlp.matmul(if (use == .other_x) mlp.x2 else mlp.x, mlp.up);
+    defer _ = abi.mlx_array_free(up);
+    try call(abi.mlx_array_eval(gate));
+    try call(abi.mlx_array_eval(up));
+    var t: [4]abi.mlx_array = undefined;
+    for (&t) |*v| v.* = abi.mlx_array_new();
+    defer for (t) |v| {
+        _ = abi.mlx_array_free(v);
+    };
+    try call(abi.mlx_sigmoid(&t[0], gate, mlp.st));
+    try call(abi.mlx_multiply(&t[1], gate, t[0], mlp.st));
+    try call(abi.mlx_multiply(&t[2], t[1], up, mlp.st));
+    try call(abi.mlx_negative(&t[3], t[2], mlp.st));
+    try read(t[3], act_bits);
+    if (kept_bits.len == 0) return;
+    if (use == .gate_read_twice) {
+        try call(abi.mlx_negative(&t[0], gate, mlp.st));
+        return read(t[0], kept_bits);
+    }
+    try read(if (use == .up_kept) up else gate, kept_bits);
+}
+
+fn waitForSwigluFusion(mlp: SwigluMlp, use: SwigluUse, out: []u16) !void {
+    const start = qs.mlx.order_window.fusedCount();
+    for (0..10_000) |_| {
+        try mlp.run(use, out, &.{});
+        if (qs.mlx.order_window.fusedCount() != start) return;
+    }
+    return error.NeverFused;
+}
+
+test "fusion_mlx: Q4 gate+up+swiglu fuses only when gate and up are freed, and gives separate calls' bits either way" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const a = std.testing.allocator;
+    const st = abi.mlx_default_gpu_stream_new();
+    const raw = abi.mlx_closure_new_func_payload(swigluBody, null, null);
+    defer _ = abi.mlx_closure_free(raw);
+    var swiglu: abi.mlx_closure = .{ .ctx = null };
+    try call(abi.mlx_compile(&swiglu, raw, true));
+    defer _ = abi.mlx_closure_free(swiglu);
+
+    for (DTYPES) |dt| for (std.enums.values(SwigluUse)) |use| {
+        const rows: i32 = if (use == .rows_512) 512 else 1;
+        if (rows > 1 and !ctx.dev.info.supportsNax()) continue;
+        const n = 9216;
+        const k = 2560;
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x5316_3000 + @as(u64, @backingInt(use)) });
+        defer case.deinit();
+        if (rows == 1) _ = try case.dimsAllow(.{ .M = rows }, .{ .one = &.{.M} });
+        const opts: test_operands.InputOpts = .{ .layout = .packed_no_contract };
+        var mlp: SwigluMlp = .{
+            .x = (try case.mlxInput("x", dt.dtype(), &.{ rows, k }, opts)).mlx_arr.?,
+            .x2 = (try case.mlxInput("x2", dt.dtype(), &.{ rows, k }, opts)).mlx_arr.?,
+            .gate = undefined,
+            .up = undefined,
+            .swiglu = swiglu,
+            .st = st,
+        };
+        for ([_]*[3]abi.mlx_array{ &mlp.gate, &mlp.up }, [_][3][]const u8{ .{ "gw", "gs", "gb" }, .{ "uw", "us", "ub" } }) |w, names| {
+            w.* = .{
+                (try case.mlxInput(names[0], .uint32, &.{ n, k / 8 }, opts)).mlx_arr.?,
+                (try case.mlxInput(names[1], dt.dtype(), &.{ n, k / 64 }, opts)).mlx_arr.?,
+                (try case.mlxInput(names[2], dt.dtype(), &.{ n, k / 64 }, opts)).mlx_arr.?,
+            };
+        }
+
+        const total: usize = @intCast(rows * n);
+        const keeps = switch (use) {
+            .gate_kept, .up_kept, .gate_view_kept, .gate_read_twice => true,
+            else => false,
+        };
+        const bits = try a.alloc(u16, 4 * total);
+        defer a.free(bits);
+        const kept_len = if (keeps) total else 0;
+        const before = qs.mlx.order_window.fusedCount();
+        try swigluReference(&mlp, use, bits[0..total], bits[total..][0..kept_len]);
+        try std.testing.expectEqual(before, qs.mlx.order_window.fusedCount());
+        if (use == .freed or use == .up_first) try waitForSwigluFusion(mlp, use, bits[2 * total ..][0..total]);
+        const start = qs.mlx.order_window.fusedCount();
+        try mlp.run(use, bits[2 * total ..][0..total], bits[3 * total ..][0..kept_len]);
+        const fusions = qs.mlx.order_window.fusedCount() - start;
+        try std.testing.expectEqual(@as(u64, if (use == .freed or use == .up_first) 1 else 0), fusions);
+        const shape: Shape = .{ .m = @intCast(rows), .n = n };
+        try expectBits(bits[0..total], bits[2 * total ..][0..total], shape, "separate mlx_* calls");
+        try expectBits(bits[total..][0..kept_len], bits[3 * total ..][0..kept_len], shape, "the kept array of separate calls");
+        try case.finish();
+    };
+}
+
 // ── Strided & broadcast KGDAG compiled kernel parity (all 68 strided graphs) ──
 
 fn materializeStridedView(
@@ -938,6 +1449,12 @@ test "fusion_mlx: kgdag_compiled params and buffer slots match mlx_compiled_grap
     try std.testing.expectEqual(@as(u32, 2), comptime common.fusionBufSlot(mc.graph_mlx_b2_swiglu_g_bf16.single, "y_out"));
     try std.testing.expectEqual(@as(u32, 3), comptime common.fusionParamsSlot(mc.graph_mlx_b2_swiglu_g_bf16.single));
     try std.testing.expectEqual(@as(u32, 3), comptime common.fusionParamsSlot(mc.graph_mlx_b2_swiglu_oai_g_bf16.single));
+
+    const mg = fusion.mlx_graphs;
+    try expectExactAbiMatch(mg.NaxParams, qs.mlx.stock_fused_qmm.NaxParams);
+    try expectExactAbiMatch(mg.QmvParams, qs.mlx.stock_fused_qmm.QmvParams);
+    try std.testing.expectEqual(@as(u32, qs.mlx.stock_fused_qmm.PARAMS_SLOT), comptime common.fusionParamsSlot(mg.graph_q4_swiglu_nax_bf16.single));
+    try std.testing.expectEqual(@as(u32, qs.mlx.stock_fused_qmm.PARAMS_SLOT), comptime common.fusionParamsSlot(mg.graph_q4_swiglu_qmv_bf16.single));
 }
 
 test "fusion_mlx: all 48 KGDAG 1-input strided kernels match vendored MLX functors across 1D/2D-wpt/5D/6D/7D/8D views" {
@@ -1225,23 +1742,6 @@ test "fusion_mlx: mlx_compile routes contiguous, flipped negative-stride, and tr
         try std.testing.expectEqualSlices(u16, &want_bits, &got_bits);
     }
     try case.finish();
-}
-
-fn swigluBody(out: *abi.mlx_vector_array, in: abi.mlx_vector_array, _: ?*anyopaque) callconv(.c) c_int {
-    const st = abi.mlx_default_gpu_stream_new();
-    var a: [5]abi.mlx_array = undefined;
-    for (&a) |*v| v.* = abi.mlx_array_new();
-    defer for (a) |v| {
-        _ = abi.mlx_array_free(v);
-    };
-    if (abi.mlx_vector_array_get(&a[0], in, 0) != 0) return -1;
-    if (abi.mlx_vector_array_get(&a[1], in, 1) != 0) return -1;
-    if (abi.mlx_sigmoid(&a[2], a[0], st) != 0) return -1;
-    if (abi.mlx_multiply(&a[3], a[0], a[2], st) != 0) return -1;
-    if (abi.mlx_multiply(&a[4], a[3], a[1], st) != 0) return -1;
-    if (out.ctx != null) _ = abi.mlx_vector_array_free(out.*);
-    out.* = abi.mlx_vector_array_new_value(a[4]);
-    return 0;
 }
 
 test "fusion_mlx: compiled swiglu on broadcast scalars [64, 64] and col-contiguous+broadcast allocates full row-contiguous output" {

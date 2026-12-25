@@ -49,12 +49,16 @@ const ALL_DEVICE_SMOKE_GRAPHS =
 
 const FUSION_INC_PREFIX = "fusion/";
 const EMBEDDED_MLX_COMPILED_PRELUDE: []const u8 = @embedFile("mlx_compiled_prelude");
+const EMBEDDED_MLX_PRELUDE_QUANTIZED: []const u8 = @embedFile("mlx_prelude_quantized");
+const EMBEDDED_MLX_PRELUDE_QUANTIZED_NAX: []const u8 = @embedFile("mlx_prelude_quantized_nax");
 
 fn embeddedMlxPrelude(prelude: fusion.mlx_references.Prelude) kg_common.PortableUnit {
-    return switch (prelude) {
-        .compiled => .{
-            .name = prelude.unitName(),
-            .source = EMBEDDED_MLX_COMPILED_PRELUDE,
+    return .{
+        .name = prelude.unitName(),
+        .source = switch (prelude) {
+            .compiled => EMBEDDED_MLX_COMPILED_PRELUDE,
+            .quantized => EMBEDDED_MLX_PRELUDE_QUANTIZED,
+            .quantized_nax => EMBEDDED_MLX_PRELUDE_QUANTIZED_NAX,
         },
     };
 }
@@ -587,6 +591,7 @@ fn emitFusionMetalUnitsModule(
     try zw.writeAll("};\n\n");
     // Build-generated launch parameter structs derived from single-owner KGDAG HostParamsType (#519).
     const mc = fusion.mlx_compiled_graphs;
+    const mg = fusion.mlx_graphs;
     try writeHostParamsStruct(zw, "MlxElemContigParams", mc.graph_mlx_u1_silu_v_bf16.single);
     try writeHostParamsStruct(zw, "MlxSwigluOaiContigParams", mc.graph_mlx_b2_swiglu_oai_vv_bf16.single);
     try writeHostParamsStruct(zw, "MlxGdnGParams", mc.graph_mlx_gdn_g_bf16_bf16.single);
@@ -594,6 +599,8 @@ fn emitFusionMetalUnitsModule(
     try writeHostParamsStruct(zw, "MlxStrided2Params", mc.graph_mlx_b2_swiglu_g_bf16.single);
     try writeHostParamsStruct(zw, "MlxSwigluOaiStridedParams", mc.graph_mlx_b2_swiglu_oai_g_bf16.single);
     try writeHostParamsStruct(zw, "OpsMatmulParams", ops_graphs.graph_ops_bf16_gemm_nt.single);
+    try writeHostParamsStruct(zw, "MlxQ4SwigluNaxParams", mg.graph_q4_swiglu_nax_bf16.single);
+    try writeHostParamsStruct(zw, "MlxQ4SwigluQmvParams", mg.graph_q4_swiglu_qmv_bf16.single);
     try zw.writeAll("pub const UnitSpec = struct {\n");
     try zw.writeAll("    name: []const u8,\n");
     try zw.writeAll("    fn_name: [:0]const u8,\n");

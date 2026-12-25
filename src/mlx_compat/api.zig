@@ -274,6 +274,7 @@ pub const copyIntoWindow = raw.copyIntoWindow;
 pub const host_f64_ops = raw.host_f64_ops;
 pub const stock_route = raw.stock_route;
 pub const stock_binary = raw.stock_binary;
+pub const stock_fused_qmm = raw.stock_fused_qmm;
 pub const stock_copy = raw.stock_copy;
 pub const stock_reduce = raw.stock_reduce;
 pub const stock_sort = raw.stock_sort;
