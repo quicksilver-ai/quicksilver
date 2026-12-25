@@ -282,7 +282,7 @@ run_e2() {
     if ! (
       cd "$work_dir" &&
       ZIG_GLOBAL_CACHE_DIR="$gc" "$ZIG" build --prefix "$pkg_tmp/out" &&
-      ZIG_GLOBAL_CACHE_DIR="$gc" "$ZIG" build test --prefix "$pkg_tmp/out"
+      ZIG_GLOBAL_CACHE_DIR="$gc" "$ZIG" build test --test-timeout 30m --prefix "$pkg_tmp/out"
     ); then
       echo "FAIL E2 per-package $d: fetched build failed (check build.zig.zon .paths or git add)" >&2
       exit 1
@@ -303,7 +303,7 @@ run_e4() {
   echo "=== E4: Staged metal backend & manifest files: builds ==="
   (
     cd "$ROOT"
-    "$ZIG" build quickpack-e4-stage-test
+    "$ZIG" build quickpack-e4-stage-test --test-timeout 30m
   )
   echo "PASS E4"
 }

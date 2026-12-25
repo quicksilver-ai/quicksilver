@@ -569,13 +569,13 @@ def main(argv: list[str] | None = None) -> int:
         "zig build test -Dprecompile-metal=false": (
             [
                 ("portable-tests-linux", "zig build test-portable -Dprecompile-metal=false"),
-                ("macos-ci", "zig build test-macos -Dprecompile-metal=false"),
+                ("macos-ci", "zig build test-macos -Dprecompile-metal=false --test-timeout 30m"),
             ],
             "Exact disjoint partition proved by Zig build graph (`test == test-portable U test-macos`)",
         ),
         "zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true": (
             [
-                ("macos-ci", "zig build verify-readonly-headless-test -Dprecompile-metal=false -Dverify-readonly-inputs=true"),
+                ("macos-ci", "zig build verify-readonly-headless-test -Dprecompile-metal=false -Dverify-readonly-inputs=true --test-timeout 30m"),
             ],
             "Auto-derived build-graph superset of all `quicksilver`/`qs_image_opts`-importing steps",
         ),
