@@ -21,6 +21,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const ops_kernels = metal_units.ops_kernels;
 
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
 
@@ -87,7 +88,7 @@ pub const OpsRopeDynamicParams = metal_units.OpsRopeDynamicParams;
 pub const OpsReduceParams = metal_units.OpsReduceParams;
 
 pub fn groupOpsNormReduceBundle(fn_name_z: [:0]const u8, caller: MathCaller) Error!KernelBundle {
-    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
+    const u = metal_units.findDeclared(&ops_kernels.OPS_NORM_REDUCE, fn_name_z) orelse return Error.FunctionNotFound;
     const native = u.modes[0];
     return .{
         .fn_name_z = fn_name_z,
@@ -146,7 +147,7 @@ pub const OpsMatmulParams = metal_units.OpsMatmulParams;
 /// for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn groupOpsMatmulFastBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!KernelBundle {
     _ = order;
-    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
+    const u = metal_units.findDeclared(&ops_kernels.OPS_MATMUL, fn_name_z) orelse return Error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
@@ -185,7 +186,7 @@ fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
 /// for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!KernelBundle {
     _ = order;
-    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
+    const u = metal_units.findDeclared(&ops_kernels.NAX_OPS, fn_name_z) orelse return Error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
@@ -7239,10 +7240,14 @@ fn dispatchSoftmaxAxisMetal(
                 return Error.ThreadgroupSizeExceeded;
             }
             try enc.bindPipeline(ticket, pso);
-            try enc.setTensorReadOnly(src, 0);
-            try enc.setTensor(dst, 1);
-            try enc.setValue(i32, &axis_size_i32, 2);
-            try enc.launchThreadgroups(ticket, .{ v.dims.outer, 1, 1 }, .{ tg_x, 1, 1 });
+            const row_bytes = @as(usize, v.dims.reduce_len) * src.dtype.byteSize();
+            var slices: encoder.RowSlices = .{ .n_rows = v.dims.outer, .group_size = tg_x };
+            while (slices.next()) |sl| {
+                try enc.setTensorReadOnly(try src.advanceBytes(sl.start * row_bytes), 0);
+                try enc.setTensor(try dst.advanceBytes(sl.start * row_bytes), 1);
+                try enc.setValue(i32, &axis_size_i32, 2);
+                try enc.launchThreadgroups(ticket, .{ sl.rows, 1, 1 }, .{ tg_x, 1, 1 });
+            }
         },
         .small, .tree => {
             const small = v.route == .small;

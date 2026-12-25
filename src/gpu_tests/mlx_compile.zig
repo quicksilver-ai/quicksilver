@@ -657,6 +657,97 @@ test "gpu: #1351 the kernel of a group reads every layout as MLX does" {
     for (got) |x| try expectEqual(0, m.mlx_array_size(x));
 }
 
+test "gpu: #1681 a compiled function reads a view past element 2^32" {
+    var memory: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    try expectEqual(0, std.c.sysctlbyname("hw.memsize", &memory, &len, null, 0));
+    if (memory < 16 << 30) {
+        std.debug.print("skipped: needs 10 GiB of free memory, this machine has {d} GiB in all\n", .{memory >> 30});
+        return error.SkipZigTest;
+    }
+    var pool: Pool = .{};
+    defer pool.deinit();
+    const row: usize = 1 << 30;
+    const base = blk: {
+        const host = try std.heap.page_allocator.alloc(u8, 5 * row);
+        defer std.heap.page_allocator.free(host);
+        for (0..5) |i| host[i * row] = @intCast(10 + i);
+        break :blk pool.of(u8, host, &.{ 5, @intCast(row) }, .uint8);
+    };
+    var column: Array = .{};
+    try ok(m.mlx_slice(&column, base, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 5, 1 }, 2, &[_]c_int{ 1, 1 }, 2, gpu()));
+    _ = pool.keep(column);
+    // Row 4 starts at element 2^32, which a 32-bit index turns into element 0.
+    try std.testing.expectEqualSlices(u8, &.{ 10, 11, 12, 13, 14 }, try bytesOf(&pool, column));
+    try checkKernels(twoResults, &.{ column, column }, false, 1);
+}
+
+/// `f` over 2^27 + 64 rows of two elements. At 32 threads a row that is more than 2^32 threads on one axis.
+fn checkManyRows(f: *const fn (*Array, Array) c_int) !void {
+    var pool: Pool = .{};
+    defer pool.deinit();
+    const rows: usize = (1 << 27) + 64;
+    const one: u32 = @as(u16, @bitCast(@as(f16, 1)));
+    var few: [7]u32 = undefined;
+    for (&few, 1..) |*x, i| x.* = one | @as(u32, @as(u16, @bitCast(@as(f16, @floatFromInt(i + 1))))) << 16;
+    // Whole blocks of the 7 rows are copied and compared: 2^27 rows one by one take long in Debug.
+    var block: [7 * 4096]u32 = undefined;
+    const x = blk: {
+        const host = try std.heap.page_allocator.alloc(u32, rows);
+        defer std.heap.page_allocator.free(host);
+        for (&block, 0..) |*b, i| b.* = few[i % 7];
+        var at: usize = 0;
+        while (at < rows) : (at += block.len) {
+            const n = @min(block.len, rows - at);
+            @memcpy(host[at..][0..n], block[0..n]);
+        }
+        break :blk pool.of(u32, host, &.{ @intCast(rows), 2 }, .float16);
+    };
+    var want: Array = .{};
+    try expectEqual(0, f(&want, pool.of(u32, &few, &.{ 7, 2 }, .float16)));
+    _ = pool.keep(want);
+    var got: Array = .{};
+    try expectEqual(0, f(&got, x));
+    _ = pool.keep(got);
+    const w = std.mem.bytesAsSlice(u32, try bytesOf(&pool, want));
+    const g = std.mem.bytesAsSlice(u32, try bytesOf(&pool, got));
+    try expectEqual(rows, g.len);
+    for (&block, 0..) |*b, i| b.* = w[i % 7];
+    var at: usize = 0;
+    while (at < rows) : (at += block.len) {
+        const n = @min(block.len, rows - at);
+        if (std.mem.eql(u8, std.mem.sliceAsBytes(block[0..n]), std.mem.sliceAsBytes(g[at..][0..n]))) continue;
+        for (block[0..n], g[at..][0..n], at..) |b, v, i| if (b != v) {
+            std.debug.print("row {d} of {d} is wrong\n", .{ i, rows });
+            return error.WrongRow;
+        };
+    }
+}
+
+test "gpu: #1681 rms_norm with more than 2^32 threads on one axis" {
+    try checkManyRows(struct {
+        fn f(res: *Array, x: Array) c_int {
+            return m.mlx_fast_rms_norm(res, x, .{}, 1e-5, gpu());
+        }
+    }.f);
+}
+
+test "gpu: #1681 layer_norm with more than 2^32 threads on one axis" {
+    try checkManyRows(struct {
+        fn f(res: *Array, x: Array) c_int {
+            return m.mlx_fast_layer_norm(res, x, .{}, .{}, 1e-5, gpu());
+        }
+    }.f);
+}
+
+test "gpu: #1681 softmax with more than 2^32 threads on one axis" {
+    try checkManyRows(struct {
+        fn f(res: *Array, x: Array) c_int {
+            return m.mlx_softmax_axis(res, x, 1, false, gpu());
+        }
+    }.f);
+}
+
 fn onlyHere(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
     var c: Calc = .{};
     const x = c.arg(in, 0);
@@ -2479,4 +2570,245 @@ test "gpu: #1295 compiled float64 Bucket B CPU ops trace with zero host fallback
         &.{ key1, loc1, sc1, prob1, log2_1, log1_1 },
         &.{ key2, loc2, sc2, prob2, log2_2, log1_2 },
     );
+}
+
+fn swigluPairForParity(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const gate = c.arg(in, 0);
+    const up = c.arg(in, 1);
+    return c.give(res, &.{c.mul(c.mul(gate, c.do("mlx_sigmoid", .{gate})), up)});
+}
+
+fn siluForParity(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
+    var c: Calc = .{};
+    const x = c.arg(in, 0);
+    return c.give(res, &.{c.mul(x, c.do("mlx_sigmoid", .{x}))});
+}
+
+test "gpu: single-flight stampede compiles a missing kernel once across threads and second run adds zero compiles" {
+    const ctx = try m.getContext();
+    const N_THREADS = 6;
+
+    // Distinct missing kernel source unique to this test so it is never prebuilt or cached yet.
+    const unique_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_sf_gpu_stampede_unique_k(
+        \\    const device float* x [[buffer(0)]],
+        \\    device float* y [[buffer(1)]],
+        \\    uint gid [[thread_position_in_grid]]) {
+        \\    y[gid] = fma(x[gid], 1652.0f, 1351.0f);
+        \\}
+    ;
+
+    const Barrier = struct {
+        mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+        cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+        arrived: usize = 0,
+        target: usize,
+        fn wait(self: *@This()) void {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.arrived += 1;
+            if (self.arrived >= self.target) {
+                _ = std.c.pthread_cond_broadcast(&self.cv);
+            } else {
+                while (self.arrived < self.target) {
+                    _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+                }
+            }
+        }
+    };
+
+    var barrier: Barrier = .{ .target = N_THREADS };
+    defer {
+        _ = std.c.pthread_cond_destroy(&barrier.cv);
+        _ = std.c.pthread_mutex_destroy(&barrier.mu);
+    }
+
+    const rt_before = ctx.dev.runtimeCompileCount();
+
+    const Worker = struct {
+        ctx: *qs.Context,
+        barrier: *Barrier,
+        src: []const u8,
+        pipe: ?qs.Pipeline = null,
+        err: ?qs.Error = null,
+        built_new: bool = false,
+        fn run(self: *@This()) void {
+            self.barrier.wait();
+            self.pipe = self.ctx.pipelines.getOrCompileTracked(
+                self.ctx.dev,
+                self.src,
+                "qs_sf_gpu_stampede_unique_k",
+                .mlx_safe,
+                &self.built_new,
+            ) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+
+    var workers: [N_THREADS]Worker = undefined;
+    var threads: [N_THREADS]std.Thread = undefined;
+    for (0..N_THREADS) |i| {
+        workers[i] = .{ .ctx = ctx, .barrier = &barrier, .src = unique_src };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+    }
+    for (&threads) |*t| t.join();
+
+    const rt_after_first = ctx.dev.runtimeCompileCount();
+    try expectEqual(rt_before + 1, rt_after_first);
+
+    var built_count: usize = 0;
+    const first_raw = workers[0].pipe.?.raw;
+    for (&workers) |*w| {
+        try expectEqual(@as(?qs.Error, null), w.err);
+        try expectEqual(first_raw, w.pipe.?.raw);
+        if (w.built_new) built_count += 1;
+    }
+    try expectEqual(@as(usize, 1), built_count);
+
+    // Second run on the same kernel adds 0 runtime compiles.
+    var second_built = false;
+    const second_pipe = try ctx.pipelines.getOrCompileTracked(
+        ctx.dev,
+        unique_src,
+        "qs_sf_gpu_stampede_unique_k",
+        .mlx_safe,
+        &second_built,
+    );
+    try expectEqual(false, second_built);
+    try expectEqual(first_raw, second_pipe.raw);
+    try expectEqual(rt_after_first, ctx.dev.runtimeCompileCount());
+
+    // Foreground arriving on the same key as a QOS_CLASS_UTILITY background compile never
+    // double-builds (runtimeCompileCount rises by exactly 1) and boosts the background thread.
+    const unique_bg_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_sf_gpu_bg_join_unique_k(
+        \\    const device float* x [[buffer(0)]],
+        \\    device float* y [[buffer(1)]],
+        \\    uint gid [[thread_position_in_grid]]) {
+        \\    y[gid] = fma(x[gid], 2026.0f, 1652.0f);
+        \\}
+    ;
+    const rt_before_bg = ctx.dev.runtimeCompileCount();
+    const BgWorker = struct {
+        ctx: *qs.Context,
+        src: []const u8,
+        started: std.atomic.Value(bool) = .init(false),
+        pipe: ?qs.Pipeline = null,
+        err: ?qs.Error = null,
+        fn run(self: *@This()) void {
+            if (comptime @import("builtin").os.tag == .macos) {
+                const qos = struct {
+                    extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, rel: c_int) c_int;
+                };
+                _ = qos.pthread_set_qos_class_self_np(0x11, 0); // QOS_CLASS_UTILITY
+            }
+            self.started.store(true, .release);
+            self.pipe = self.ctx.pipelines.getOrCompileStaticFcBackground(
+                self.ctx.dev,
+                .msl,
+                self.src,
+                "qs_sf_gpu_bg_join_unique_k",
+                .mlx_safe,
+                &.none,
+            ) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+    var bg_w: BgWorker = .{ .ctx = ctx, .src = unique_bg_src };
+    var bg_t = try std.Thread.spawn(.{}, BgWorker.run, .{&bg_w});
+    while (!bg_w.started.load(.acquire)) {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 100_000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+    var ts_wait: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+    _ = std.c.nanosleep(&ts_wait, null);
+    var t0: std.c.timespec = undefined;
+    var t1: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t0);
+    const fg_pipe = try ctx.pipelines.getOrCompileStaticFc(
+        ctx.dev,
+        .msl,
+        unique_bg_src,
+        "qs_sf_gpu_bg_join_unique_k",
+        .mlx_safe,
+        &.none,
+    );
+    _ = std.c.clock_gettime(.MONOTONIC, &t1);
+    bg_t.join();
+    try expectEqual(@as(?qs.Error, null), bg_w.err);
+    try expectEqual(bg_w.pipe.?.raw, fg_pipe.raw);
+    try expectEqual(rt_before_bg + 1, ctx.dev.runtimeCompileCount());
+    const wait_ns = (@as(i64, t1.sec) - @as(i64, t0.sec)) * 1_000_000_000 + (@as(i64, t1.nsec) - @as(i64, t0.nsec));
+    try std.testing.expect(wait_ns >= 0);
+}
+
+test "gpu: dropped prebuilt variant compiled on demand matches prebuilt KGDAG bits and second run adds zero compiles" {
+    var pool: Pool = .{};
+    defer pool.deinit();
+    defer m.compile_trace.setSkipPrebuiltForTest(false);
+
+    var g_vals: [256]f32 = undefined;
+    var u_vals: [256]f32 = undefined;
+    for (0..256) |i| {
+        g_vals[i] = (@as(f32, @floatFromInt((i * 37 + 11) % 97)) - 48.0) / 13.0;
+        u_vals[i] = (@as(f32, @floatFromInt((i * 53 + 3) % 89)) - 44.0) / 11.0;
+    }
+
+    const dtypes = [_]m.mlx_dtype{ .bfloat16, .float32 };
+    for (dtypes) |dt| {
+        const gate = try pool.as(&g_vals, &.{ 16, 16 }, dt);
+        const up = try pool.as(&u_vals, &.{ 16, 16 }, dt);
+
+        // 1. Prebuilt KGDAG SwiGLU
+        m.compile_trace.setSkipPrebuiltForTest(false);
+        const f_prebuilt = try Compiled.init(swigluPairForParity, null, false);
+        defer f_prebuilt.deinit();
+        const fused_before = stats().fused_total;
+        var want: [1]Array = undefined;
+        _ = try pool.apply(f_prebuilt.compiled, &.{ gate, up }, &want);
+        try expectEqual(fused_before + 1, stats().fused_total);
+
+        // 2. Dropped/on-demand compile_kernel SwiGLU -> bit-identical 0-ULP output
+        m.compile_trace.setSkipPrebuiltForTest(true);
+        const f_ondemand = try Compiled.init(swigluPairForParity, null, false);
+        defer f_ondemand.deinit();
+        const gen_before = stats().generated_total;
+        var got1: [1]Array = undefined;
+        _ = try pool.apply(f_ondemand.compiled, &.{ gate, up }, &got1);
+        try expectEqual(gen_before + 1, stats().generated_total);
+        try sameArray(&pool, want[0], got1[0]);
+
+        // 3. Second run of the same step adds 0 runtime compiles
+        const ctx = try m.getContext();
+        const rt_before_second = ctx.dev.runtimeCompileCount();
+        const builds_before_second = m.compile_kernel.builds_total.load(.monotonic);
+        var got2: [1]Array = undefined;
+        _ = try pool.apply(f_ondemand.compiled, &.{ gate, up }, &got2);
+        try sameArray(&pool, want[0], got2[0]);
+        try expectEqual(rt_before_second, ctx.dev.runtimeCompileCount());
+        try expectEqual(builds_before_second, m.compile_kernel.builds_total.load(.monotonic));
+
+        // 4. Same check for 1-input SiLU
+        m.compile_trace.setSkipPrebuiltForTest(false);
+        const f_silu_pre = try Compiled.init(siluForParity, null, false);
+        defer f_silu_pre.deinit();
+        var silu_want: [1]Array = undefined;
+        _ = try pool.apply(f_silu_pre.compiled, &.{gate}, &silu_want);
+
+        m.compile_trace.setSkipPrebuiltForTest(true);
+        const f_silu_od = try Compiled.init(siluForParity, null, false);
+        defer f_silu_od.deinit();
+        var silu_got: [1]Array = undefined;
+        _ = try pool.apply(f_silu_od.compiled, &.{gate}, &silu_got);
+        try sameArray(&pool, silu_want[0], silu_got[0]);
+    }
 }

@@ -53,6 +53,7 @@ LINUX_JOBS = (
     "fsopen-core-linux",
     "quickpack-linux",
     "quickpack-projects-linux",
+    "quickpack-release-linux",
     "mg1-selftests",
 )
 PORTABLE_ALLOWED_IMPORTS = frozenset(

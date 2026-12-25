@@ -796,6 +796,13 @@ pub const rows = [_]Row{
                 .remover = "none: best-effort shell rc update owner",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "post-publish shared-store maintenance is opportunistic after publish+reconcile (#1628 point 2); logs non-OOM ENOSPC/EROFS and continues so manifest write is not skipped",
+                .remover = "none: post-commit opportunistic shared-store maintenance",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/cli_args.zig", .decl = "formatCmdPrefix" },
                 .name = "catch",
                 .count = 2,

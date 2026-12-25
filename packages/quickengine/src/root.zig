@@ -13,6 +13,7 @@ pub const v1 = @import("engine_abi_v1.zig");
 pub const model_vtable = @import("model_vtable.zig");
 pub const sampler = @import("sampler.zig");
 pub const runtime = @import("runtime.zig");
+pub const options_schema = @import("options_schema.zig");
 
 // Core ABI v2 re-exports
 pub const version = engine_abi.version;
@@ -96,6 +97,22 @@ pub const RepetitionLoopDetector = sampler.RepetitionLoopDetector;
 pub const SamplerScratch = sampler.SamplerScratch;
 pub const SpecVerifyOutcome = sampler.SpecVerifyOutcome;
 
+// Engine option list re-exports (#1656)
+pub const OPTIONS_SCHEMA_SYMBOL = options_schema.OPTIONS_SCHEMA_SYMBOL;
+pub const MAX_OPTIONS_SCHEMA_BYTES = options_schema.MAX_OPTIONS_SCHEMA_BYTES;
+pub const EngineOptionsSchemaV1Fn = options_schema.EngineOptionsSchemaV1Fn;
+pub const OptionKind = options_schema.OptionKind;
+pub const OptionSpec = options_schema.OptionSpec;
+pub const OptionsSchema = options_schema.OptionsSchema;
+pub const OptionsDiagnostic = options_schema.OptionsDiagnostic;
+pub const SchemaError = options_schema.SchemaError;
+pub const formatOptionsSchemaJsonAlloc = options_schema.formatOptionsSchemaJsonAlloc;
+pub const copyOutOptionsSchemaJson = options_schema.copyOutOptionsSchemaJson;
+pub const checkOptionSpecs = options_schema.checkOptionSpecs;
+pub const parseOptionsSchemaJson = options_schema.parseOptionsSchemaJson;
+pub const validateOptionsJson = options_schema.validateOptionsJson;
+pub const validateOptionsJsonSpecs = options_schema.validateOptionsJsonSpecs;
+
 // Runtime re-exports
 pub const EngineRuntime = runtime.EngineRuntime;
 pub const makeEngineTable = runtime.makeEngineTable;
@@ -148,4 +165,5 @@ test {
     _ = model_vtable;
     _ = sampler;
     _ = runtime;
+    _ = options_schema;
 }

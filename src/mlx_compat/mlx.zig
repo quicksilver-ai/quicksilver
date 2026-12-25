@@ -1385,7 +1385,7 @@ const ActiveStream = struct {
     open_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
     next_hold_token: u64 = 0,
     pending_dispatches: u32 = 0,
-    /// Elements of the distinct buffers bound by the open eager CB (`noteBindLocked`).
+    /// Sum of `data_size` over the distinct buffers bound by the open eager CB (`noteBindLocked`).
     pending_elems: u64 = 0,
     cb_has_heavy_op: bool = false,
     cb_has_graph_replay: bool = false,
@@ -2304,12 +2304,12 @@ const ActiveStream = struct {
         );
     }
 
-    /// Counts a box the open eager CB is about to bind, once per root buffer and CB, as stock's
+    /// Counts the `data_size` of a box the open eager CB is about to bind, once per root buffer and CB, as stock's
     /// `CommandEncoder::set_input_array` does. Call it before `markUsed` / `markWritten`.
     inline fn noteBindLocked(self: *ActiveStream, box: *ArrayBox, ep: RuntimeEpoch) void {
         if (!self.flush_policy.usesMlxRule()) return;
         if (box.rootBox().use_epochs[0].load(.monotonic).eql(ep)) return;
-        self.pending_elems += box.layout().elemCount(); // meta() refuses complex64
+        self.pending_elems += box.data_size;
     }
 
     fn noteSynchronized(self: *ActiveStream) void {
@@ -30011,20 +30011,18 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
             const plan = try chooseStockRmsNorm(out_dt, ax, pso.max_tg_threads);
             const ticket = root.op_contract.mintMlxCompatTicket();
             try enc.bindPipeline(ticket, pso);
-            try bindStockNormParam(enc, in_w, out_dt, true, 1);
-            try enc.setValue(f32, &e, 3);
-            try enc.setValue(u32, &ax, 4);
-            try enc.setValue(u32, &ws, 5);
             const yt = outs[0].outputTensor();
             const row_bytes = std.math.mul(usize, @as(usize, ax), out_dt.byteSize()) catch return ext.Error.InvalidShape;
-            var row: usize = 0;
-            while (row < rows) {
-                const chunk = @min(rows - row, @as(usize, std.math.maxInt(u32)));
-                const row_off = std.math.mul(usize, row, row_bytes) catch return ext.Error.InvalidShape;
+            var slices: stock_kernel.RowSlices = .{ .n_rows = rows, .group_size = plan.tg_size };
+            while (slices.next()) |sl| {
+                const row_off = std.math.mul(usize, sl.start, row_bytes) catch return ext.Error.InvalidShape;
+                try bindStockNormParam(enc, in_w, out_dt, true, 1);
+                try enc.setValue(f32, &e, 3);
+                try enc.setValue(u32, &ax, 4);
+                try enc.setValue(u32, &ws, 5);
                 try enc.setTensorReadOnly(try in_x.advanceBytes(row_off), 0);
                 try enc.setTensor(try yt.advanceBytes(row_off), 2);
-                try enc.launchThreadgroups(ticket, .{ @intCast(chunk), 1, 1 }, .{ plan.tg_size, 1, 1 });
-                row += chunk;
+                try enc.launchThreadgroups(ticket, .{ sl.rows, 1, 1 }, .{ plan.tg_size, 1, 1 });
             }
         }
     };
@@ -34526,22 +34524,20 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
             const plan = try chooseStockLayerNorm(out_dt, ax, pso.max_tg_threads);
             const ticket = root.op_contract.mintMlxCompatTicket();
             try enc.bindPipeline(ticket, pso);
-            try bindStockNormParam(enc, in_w, out_dt, true, 1);
-            try bindStockNormParam(enc, in_b, out_dt, false, 2);
-            try enc.setValue(f32, &e, 4);
-            try enc.setValue(u32, &ax, 5);
-            try enc.setValue(u32, &ws, 6);
-            try enc.setValue(u32, &bs, 7);
             const yt = outs[0].outputTensor();
             const row_bytes = std.math.mul(usize, @as(usize, ax), out_dt.byteSize()) catch return ext.Error.InvalidShape;
-            var row: usize = 0;
-            while (row < rows) {
-                const chunk = @min(rows - row, @as(usize, std.math.maxInt(u32)));
-                const row_off = std.math.mul(usize, row, row_bytes) catch return ext.Error.InvalidShape;
+            var slices: stock_kernel.RowSlices = .{ .n_rows = rows, .group_size = plan.tg_size };
+            while (slices.next()) |sl| {
+                const row_off = std.math.mul(usize, sl.start, row_bytes) catch return ext.Error.InvalidShape;
+                try bindStockNormParam(enc, in_w, out_dt, true, 1);
+                try bindStockNormParam(enc, in_b, out_dt, false, 2);
+                try enc.setValue(f32, &e, 4);
+                try enc.setValue(u32, &ax, 5);
+                try enc.setValue(u32, &ws, 6);
+                try enc.setValue(u32, &bs, 7);
                 try enc.setTensorReadOnly(try in_x.advanceBytes(row_off), 0);
                 try enc.setTensor(try yt.advanceBytes(row_off), 3);
-                try enc.launchThreadgroups(ticket, .{ @intCast(chunk), 1, 1 }, .{ plan.tg_size, 1, 1 });
-                row += chunk;
+                try enc.launchThreadgroups(ticket, .{ sl.rows, 1, 1 }, .{ plan.tg_size, 1, 1 });
             }
         }
     };

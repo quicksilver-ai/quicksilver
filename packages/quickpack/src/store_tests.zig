@@ -596,7 +596,7 @@ test "store (#589): verifyGenerationKinds filters by kind and verifyRuntimeLibra
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/libs/lib_one/a.txt", .data = "CHANGED\n" });
     try std.testing.expectError(error.HashMismatch, fetcher.verifyGeneration(a, store_root, &lf));
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
-    try fetcher.verifyGenerationKinds(a, store_root, &lf, &wired_kinds);
+    try fetcher.verifyGenerationKinds(a, store_root, &lf, &wired_kinds, true);
 
     var trusted: std.StringHashMapUnmanaged(void) = .empty;
     defer {
@@ -618,7 +618,7 @@ test "store (#589): verifyGenerationKinds filters by kind and verifyRuntimeLibra
 
     // Mutating the backend package fails verifyGenerationKinds too.
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/backends/be_one/extra.txt", .data = "TAMPER\n" });
-    try std.testing.expectError(error.HashMismatch, fetcher.verifyGenerationKinds(a, store_root, &lf, &wired_kinds));
+    try std.testing.expectError(error.HashMismatch, fetcher.verifyGenerationKinds(a, store_root, &lf, &wired_kinds, true));
 }
 
 test "store (#1086): Opened outcomes and verifyLockedDigest classify missing, wrong_type, unreadable, mismatch" {
@@ -673,14 +673,14 @@ test "store (#1086): Opened outcomes and verifyLockedDigest classify missing, wr
     defer entry.deinit(a);
 
     {
-        var d_ok = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64", null);
+        var d_ok = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64", null, true);
         defer d_ok.deinit(a);
         try std.testing.expect(d_ok == .match);
     }
 
     try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/good/data.txt", .data = "tampered\n" });
     {
-        var d_mm = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64", null);
+        var d_mm = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64", null, true);
         defer d_mm.deinit(a);
         try std.testing.expect(d_mm == .mismatch);
         try std.testing.expectEqualStrings("cpu/macos/arm64", d_mm.mismatch.section.?);
@@ -692,7 +692,7 @@ test "store (#1086): Opened outcomes and verifyLockedDigest classify missing, wr
         defer a.free(data_z);
         try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(data_z.ptr, 0));
         defer _ = std.c.chmod(data_z.ptr, 0o644);
-        var d_ur = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64", null);
+        var d_ur = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64", null, true);
         defer d_ur.deinit(a);
         try std.testing.expect(d_ur == .unreadable);
         try std.testing.expectEqualStrings(".quickpack/libs/good", d_ur.unreadable.path);

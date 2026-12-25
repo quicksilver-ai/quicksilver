@@ -486,6 +486,17 @@ int qs_engine_plugin_init_v2(QsEngine* out_table, uint32_t cap, uint32_t* out_wr
 int qs_engine_register_model(const QsModelVtable* vtable);
 size_t qs_engine_registered_model_count(void);
 
+/*
+ * Optional symbol of an engine library that has open-time options (#1656). libquickengine itself has
+ * none and does not export it. It returns the byte length of the engine's option list, a JSON text of
+ * at most QS_MAX_OPTIONS_SCHEMA_BYTES bytes. If out_buf is not NULL and cap is at least that length,
+ * it also copies the text to out_buf, without a terminating NUL. Otherwise it writes nothing. It must
+ * not open a model or allocate GPU resources.
+ */
+#define QS_ENGINE_OPTIONS_SCHEMA_SYMBOL "qs_engine_options_schema_v1"
+#define QS_MAX_OPTIONS_SCHEMA_BYTES     65536u
+typedef size_t (*QsEngineOptionsSchemaV1Fn)(uint8_t* out_buf, size_t cap);
+
 /* ── Compile-Time 64-Bit ABI Size Assertions ───────────────────────────────── */
 
 #if (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L) || (defined(__cplusplus) && __cplusplus >= 201103L)
