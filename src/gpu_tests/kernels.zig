@@ -513,8 +513,6 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
     const kg_fmt = @import("quickgroup_formats");
     const qf = @import("quickformats");
     const allocator = std.testing.allocator;
-    const msl = try kg_fmt.assembleFormatsMsl(allocator);
-    defer allocator.free(msl);
 
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -529,222 +527,6 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
     for (0..n_served) |i| {
         const centered: i32 = @as(i32, @intCast((i * 37 + 11) % 257)) - 128;
         src_f32[i] = @as(f32, @floatFromInt(centered)) * 0.03125;
-    }
-
-    // 1. OCP FP8 E5M2 -> BF16 (served 4x2048, non-multiple-of-4 tail 515, and gs not multiple of 4)
-    {
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = "qs_fmt_decode_fp8_e5m2_bf16",
-            .msl_source = msl,
-            .math_mode = .precise,
-        });
-        const cases = [_]struct { n: usize, gs: usize }{
-            .{ .n = n_served, .gs = 128 },
-            .{ .n = 515, .gs = 128 },
-            .{ .n = 135, .gs = 6 },
-        };
-        for (cases, 0..) |tc, ci| {
-            const n_groups = (tc.n + tc.gs - 1) / tc.gs;
-            const raw_h = try allocator.alloc(u8, tc.n);
-            defer allocator.free(raw_h);
-            for (0..tc.n) |i| {
-                const v: u8 = @intCast((i * 5 + 3) & 0xFF);
-                // Keep all finite normals, subnormals, signed zeros; avoid Inf/NaN * scale ambiguity.
-                raw_h[i] = if (((v >> 2) & 0x1F) == 0x1F) (v & 0x80) | 0x7B else v;
-            }
-            const sc_h = try allocator.alloc(f32, n_groups);
-            defer allocator.free(sc_h);
-            for (0..n_groups) |g| sc_h[g] = 0.125 * @as(f32, @floatFromInt((g % 7) + 1));
-
-            const want_bf16 = try allocator.alloc(u16, tc.n);
-            defer allocator.free(want_bf16);
-            for (0..tc.n) |i| {
-                const fv = qf.codecs.float_fp8.decodeFp8E5M2(raw_h[i]) * sc_h[i / tc.gs];
-                want_bf16[i] = qs.f32ToBf16(fv);
-            }
-
-            var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x666D_0100 + @as(u64, ci) });
-            defer case.deinit();
-            const raw_op = try case.input("raw", .uint8, &.{@intCast(tc.n)}, .{
-                .layout = .packed_no_contract,
-                .set = .{ .literal_u8 = raw_h },
-            });
-            const sc_op = try case.input("scales", .float32, &.{@intCast(n_groups)}, .{
-                .layout = .packed_no_contract,
-                .set = .{ .literal_f32 = sc_h },
-            });
-            const out_op = try case.output("out", .bfloat16, &.{@intCast(tc.n)}, .{ .layout = .packed_no_contract });
-
-            const p: kg_fmt.Fp8E5M2DecodeParams = .{
-                .num_elems = @intCast(tc.n),
-                .group_size = @intCast(tc.gs),
-            };
-            const geo = kg_fmt.launchGeometryFp8E5M2(@intCast(tc.n));
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
-            try enc.setBufferHeld(raw_op.gpu_buf.?.raw, raw_op.gpu_buf.?.ownerHold().?, raw_op.layout.byte_offset, 0);
-            try enc.setBufferHeld(sc_op.gpu_buf.?.raw, sc_op.gpu_buf.?.ownerHold().?, sc_op.layout.byte_offset, 1);
-            try enc.setBufferHeld(out_op.gpu_buf.?.raw, out_op.gpu_buf.?.ownerHold().?, out_op.layout.byte_offset, 2);
-            try enc.setValue(kg_fmt.Fp8E5M2DecodeParams, &p, 3);
-            try enc.launchThreads(qs.op_contract.mintTestTicket(), .{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
-            enc.end();
-            _ = try cb.commitAndWait();
-
-            try out_op.expectEqual(u16, want_bf16);
-            try case.finish();
-        }
-
-        // Exhaustive 256-code OCP FP8 E5M2 parity including +-inf, NaNs, subnormals, and +-0 (scale = 1.0).
-        {
-            var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x0564_0256 });
-            defer case.deinit();
-            _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
-
-            var raw_vals: [256]u8 = undefined;
-            var want_vals: [256]u16 = undefined;
-            for (0..256) |i| {
-                raw_vals[i] = @intCast(i);
-                want_vals[i] = qs.f32ToBf16(qf.codecs.float_fp8.decodeFp8E5M2(@intCast(i)));
-            }
-            const sc_vals = [_]f32{1.0};
-            const raw_op = try case.input("raw_256", .uint8, &.{256}, .{
-                .layout = .packed_no_contract,
-                .set = .{ .literal_u8 = &raw_vals },
-            });
-            const sc_op = try case.input("sc_256", .float32, &.{1}, .{
-                .layout = .packed_no_contract,
-                .set = .{ .literal_f32 = &sc_vals },
-            });
-            const out_op = try case.output("out_256", .bfloat16, &.{256}, .{ .layout = .packed_no_contract });
-
-            const p: kg_fmt.Fp8E5M2DecodeParams = .{ .num_elems = 256, .group_size = 256 };
-            const geo = kg_fmt.launchGeometryFp8E5M2(256);
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
-            try enc.setBufferHeld(raw_op.gpu_buf.?.raw, raw_op.gpu_buf.?.ownerHold().?, raw_op.layout.byte_offset, 0);
-            try enc.setBufferHeld(sc_op.gpu_buf.?.raw, sc_op.gpu_buf.?.ownerHold().?, sc_op.layout.byte_offset, 1);
-            try enc.setBufferHeld(out_op.gpu_buf.?.raw, out_op.gpu_buf.?.ownerHold().?, out_op.layout.byte_offset, 2);
-            try enc.setValue(kg_fmt.Fp8E5M2DecodeParams, &p, 3);
-            try enc.launchThreads(qs.op_contract.mintTestTicket(), .{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
-            enc.end();
-            _ = try cb.commitAndWait();
-
-            try out_op.expectEqual(u16, &want_vals);
-            try case.finish();
-        }
-    }
-
-    // 2-4. GGUF Q4_0, Q8_0, Q4_K -> BF16 (bit-exact against quickformats.decode_cpu.WeightPlan.bf16 on 4x2048)
-    const gguf_cases = [_]struct {
-        fmt: qf.QuantFormat,
-        entry: [:0]const u8,
-        geo: kg_fmt.LaunchGeometry,
-    }{
-        .{ .fmt = .gguf_q4_0, .entry = "qs_fmt_decode_gguf_q4_0_bf16", .geo = kg_fmt.launchGeometryGgufQ4_0(n_served) },
-        .{ .fmt = .gguf_q8_0, .entry = "qs_fmt_decode_gguf_q8_0_bf16", .geo = kg_fmt.launchGeometryGgufQ8_0(n_served) },
-        .{ .fmt = .gguf_q4_k, .entry = "qs_fmt_decode_gguf_q4_k_bf16", .geo = kg_fmt.launchGeometryGgufQ4K(n_served) },
-    };
-    const scratch = try allocator.alloc(f32, cols);
-    defer allocator.free(scratch);
-    const ref_all_bf16 = try allocator.alloc(u16, n_served);
-    defer allocator.free(ref_all_bf16);
-
-    for (gguf_cases, 0..) |gc, gi| {
-        const total_bytes = try qf.codecs.row_codec.serializedBytes(gc.fmt, n_served);
-        const packed_bytes = try allocator.alloc(u8, total_bytes);
-        defer allocator.free(packed_bytes);
-        _ = try qf.codecs.row_codec.quantizeRow(gc.fmt, src_f32, packed_bytes);
-
-        const plan = try qf.decode_cpu.WeightPlan.init(.{ .blocks = gc.fmt }, cols, packed_bytes);
-        try std.testing.expectEqual(rows, plan.rows);
-        for (0..rows) |r| {
-            try plan.bf16(r, ref_all_bf16[r * cols .. (r + 1) * cols], scratch);
-        }
-
-        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x666D_0200 + @as(u64, gi) });
-        defer case.deinit();
-        const in_op = try case.input("packed", .uint8, &.{@intCast(total_bytes)}, .{
-            .layout = .packed_no_contract,
-            .set = .{ .literal_u8 = packed_bytes },
-        });
-        const out_op = try case.output("out", .bfloat16, &.{@intCast(n_served)}, .{ .layout = .packed_no_contract });
-
-        const p: kg_fmt.GgufDecodeParams = .{
-            .num_elems = n_served,
-        };
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = gc.entry,
-            .msl_source = msl,
-            .math_mode = .precise,
-        });
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
-        try enc.setBufferHeld(in_op.gpu_buf.?.raw, in_op.gpu_buf.?.ownerHold().?, in_op.layout.byte_offset, 0);
-        try enc.setBufferHeld(out_op.gpu_buf.?.raw, out_op.gpu_buf.?.ownerHold().?, out_op.layout.byte_offset, 1);
-        try enc.setValue(kg_fmt.GgufDecodeParams, &p, 2);
-        switch (gc.geo.kind) {
-            .threads => try enc.launchThreads(qs.op_contract.mintTestTicket(), .{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
-            .threadgroups => try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
-        }
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        try out_op.expectEqual(u16, ref_all_bf16);
-        try case.finish();
-    }
-
-    // 5. GGUF Q4_K discriminating fixture: raw-packed super-block with distinct high bits
-    //    (sc[j] >> 4 != mn[j] >> 4 for all sub-blocks j = 4..7) so swapping scale/min high bits fails.
-    {
-        var sb: [144]u8 = @splat(0);
-        // d = 0.5 (f16 0x3800), dmin = 0.25 (f16 0x3400)
-        std.mem.writeInt(u16, sb[0..2], 0x3800, .little);
-        std.mem.writeInt(u16, sb[2..4], 0x3400, .little);
-        const sc = [8]u8{ 11, 22, 33, 44, 0b110101, 0b101011, 0b010110, 0b001101 };
-        const mn = [8]u8{ 5, 19, 27, 41, 0b011010, 0b000101, 0b111001, 0b100010 };
-        for (0..4) |j| {
-            sb[4 + j] = (sc[j] & 63) | (((sc[j + 4] >> 4) & 3) << 6);
-            sb[4 + j + 4] = (mn[j] & 63) | (((mn[j + 4] >> 4) & 3) << 6);
-            sb[4 + j + 8] = (sc[j + 4] & 0x0F) | ((mn[j + 4] & 0x0F) << 4);
-        }
-        for (0..128) |i| {
-            sb[16 + i] = @intCast(((i * 7 + 3) & 0x0F) | (((i * 11 + 5) & 0x0F) << 4));
-        }
-
-        const plan = try qf.decode_cpu.WeightPlan.init(.{ .blocks = .gguf_q4_k }, 256, &sb);
-        var ref_sb: [256]u16 = undefined;
-        try plan.bf16(0, &ref_sb, scratch[0..256]);
-
-        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x666D_0300 });
-        defer case.deinit();
-        const in_op = try case.input("sb", .uint8, &.{@intCast(sb.len)}, .{
-            .layout = .packed_no_contract,
-            .set = .{ .literal_u8 = &sb },
-        });
-        const out_op = try case.output("out", .bfloat16, &.{256}, .{ .layout = .packed_no_contract });
-
-        const p: kg_fmt.GgufDecodeParams = .{ .num_elems = 256 };
-        const geo = kg_fmt.launchGeometryGgufQ4K(256);
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = "qs_fmt_decode_gguf_q4_k_bf16",
-            .msl_source = msl,
-            .math_mode = .precise,
-        });
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try enc.bindPipeline(qs.op_contract.mintTestTicket(), pso);
-        try enc.setBufferHeld(in_op.gpu_buf.?.raw, in_op.gpu_buf.?.ownerHold().?, in_op.layout.byte_offset, 0);
-        try enc.setBufferHeld(out_op.gpu_buf.?.raw, out_op.gpu_buf.?.ownerHold().?, out_op.layout.byte_offset, 1);
-        try enc.setValue(kg_fmt.GgufDecodeParams, &p, 2);
-        try enc.launchThreadgroups(qs.op_contract.mintTestTicket(), .{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        try out_op.expectEqual(u16, &ref_sb);
-        try case.finish();
     }
 
     // 6. Q8_1 F32 activation quantize (`qs_fmt_quant_q8_1_f32`, 40-byte `{f32 d, f32 s, i8 qs[32]}`)
@@ -1518,7 +1300,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     };
     const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
     const m40_lv = qs.metal_units.MetalStd.metal4_0.langVer();
-    var expected_checks: usize = 8 + 1;
+    var expected_checks: usize = 7 + 1;
     for (ops_checks) |chk| {
         const u = qs.metal_units.get(chk.id);
         expected_checks += u.modes.len;
@@ -1605,22 +1387,6 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.ptr,
         kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.len,
-        m32_lv,
-        @intFromEnum(qs.types.MathMode.precise),
-    }));
-    checks_run += 1;
-
-    const fmt_msl = try kg_formats.assembleFormatsMsl(allocator);
-    defer allocator.free(fmt_msl);
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_fmt_decode_fp8_e5m2_bf16",
-        .msl_source = fmt_msl,
-        .math_mode = .precise,
-    });
-    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
-        ctx.dev.raw,
-        fmt_msl.ptr,
-        fmt_msl.len,
         m32_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));

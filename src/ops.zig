@@ -43,7 +43,6 @@ pub const QsSdpaParams = ops_abi.QsSdpaParams;
 pub const QsRopeParams = ops_abi.QsRopeParams;
 pub const ReduceOp = ops_abi.ReduceOp;
 pub const QsReduceParams = ops_abi.QsReduceParams;
-pub const QsSliceUpdateParams = ops_abi.QsSliceUpdateParams;
 pub const QsKvAppendParams = ops_abi.QsKvAppendParams;
 pub const QsConcatPlaceParams = ops_abi.QsConcatPlaceParams;
 pub const QsCopyStrided2dParams = ops_abi.QsCopyStrided2dParams;
@@ -905,14 +904,6 @@ pub const BF16_GEMV_WIDE_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
 };
 
-const F32_GEMV_WIDE_KERNELS = [_][:0]const u8{
-    "qs_f32_mlx_gemv_wide_nv2_kl32_f32",
-    "qs_f32_mlx_gemv_wide_nv3_kl32_f32",
-    "qs_f32_mlx_gemv_wide_nv4_kl32_f32",
-    "qs_f32_mlx_gemv_wide_nv3_kl16_f32",
-    "qs_f32_mlx_gemv_wide_nv4_kl16_f32",
-};
-
 pub const BF16_GEMV_NO_TRANS_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4",
     "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4",
@@ -1119,12 +1110,12 @@ fn bf16DotProductMlxWithCaller(
     }
 }
 
-/// Vectors one register tile holds in stock's `gemv_wide_config`: 5 for bf16, 4 for f32.
-fn gemvWideTileCap(dtype: types.DType) u32 {
-    return if (dtype == .float32) 4 else 5;
+/// Vectors one register tile holds in stock's `gemv_wide_config`: 5 for bf16.
+fn gemvWideTileCap() u32 {
+    return 5;
 }
 
-/// Exact Stock MLX `gemv_wide_config` (`matmul.cpp:1472-1533`) eligibility predicate for bf16 and f32 NT matmuls,
+/// Exact Stock MLX `gemv_wide_config` (`matmul.cpp:1472-1533`) eligibility predicate for bf16 NT matmuls,
 /// without its GPU generation check.
 pub fn canUseGemvWideMlx(
     dtype: types.DType,
@@ -1138,8 +1129,8 @@ pub fn canUseGemvWideMlx(
     a_batch_stride: i64,
     b_batch_stride: i64,
 ) bool {
-    if (dtype != .bfloat16 and dtype != .float32) return false;
-    if (M < 2 or M > 3 * gemvWideTileCap(dtype) or N <= 1 or K == 0 or (K % 4) != 0) return false;
+    if (dtype != .bfloat16) return false;
+    if (M < 2 or M > 3 * gemvWideTileCap() or N <= 1 or K == 0 or (K % 4) != 0) return false;
     const vec4_bytes = 4 * dtype.byteSize();
     if (a_byte_offset % vec4_bytes != 0 or b_byte_offset % vec4_bytes != 0) return false;
     if ((a_ld & 3) != 0 or (b_ld & 3) != 0) return false;
@@ -1241,7 +1232,7 @@ pub const gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{.bfloat16}),
             .dtype_as = null,
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
@@ -1251,7 +1242,7 @@ pub const gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{.bfloat16}),
             .dtype_as = @backingInt(GemvWideArg.a),
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
@@ -1261,7 +1252,7 @@ pub const gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .role = .buffer_wo,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{.bfloat16}),
             .dtype_as = @backingInt(GemvWideArg.a),
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
@@ -1269,7 +1260,7 @@ pub const gemv_wide_batched_mlx_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &(BF16_GEMV_WIDE_KERNELS ++ F32_GEMV_WIDE_KERNELS),
+        .metal = &BF16_GEMV_WIDE_KERNELS,
     }),
     .dims = gemvWideBatchedMlxDims,
 };
@@ -1298,8 +1289,7 @@ fn dispatchGemvWideBatchedMlxMetal(
     const M = v.dims.M;
     const N = v.dims.N;
     const K = v.dims.K;
-    const f32_in = a.dtype == .float32;
-    const passes: u32 = ceilDiv(M, gemvWideTileCap(a.dtype));
+    const passes: u32 = ceilDiv(M, gemvWideTileCap());
     const vecs_per_tg: u32 = ceilDiv(M, passes);
     const vocab_wide = N >= 65536;
     const full_simd = (passes == 1) or (N <= 64);
@@ -1307,14 +1297,7 @@ fn dispatchGemvWideBatchedMlxMetal(
     const grid_x: u32 = if (vocab_wide) 1 else passes;
 
     // `k_lanes == 16` requires two passes or more, where `ceilDiv(M, passes) >= 3` always.
-    const fn_name: [:0]const u8 = if (f32_in) (if (k_lanes == 32) switch (vecs_per_tg) {
-        2 => "qs_f32_mlx_gemv_wide_nv2_kl32_f32",
-        3 => "qs_f32_mlx_gemv_wide_nv3_kl32_f32",
-        else => "qs_f32_mlx_gemv_wide_nv4_kl32_f32",
-    } else switch (vecs_per_tg) {
-        3 => "qs_f32_mlx_gemv_wide_nv3_kl16_f32",
-        else => "qs_f32_mlx_gemv_wide_nv4_kl16_f32",
-    }) else if (k_lanes == 32) switch (vecs_per_tg) {
+    const fn_name: [:0]const u8 = if (k_lanes == 32) switch (vecs_per_tg) {
         2 => "qs_bf16_mlx_gemv_wide_nv2_kl32_bf16",
         3 => "qs_bf16_mlx_gemv_wide_nv3_kl32_bf16",
         4 => "qs_bf16_mlx_gemv_wide_nv4_kl32_bf16",
@@ -5397,274 +5380,6 @@ fn denseSdpaBf16WithCaller(
     }
 }
 
-pub const DenseSdpa2PassArg = enum(u8) {
-    q = 0,
-    k = 1,
-    v = 2,
-    partial_o = 3,
-    partial_m = 4,
-    partial_l = 5,
-    out = 6,
-};
-
-pub const DenseSdpa2PassDims = struct {
-    base: SdpaValidatedDims,
-    blocks: u32,
-    tg_y: u32,
-    tg_z: u32,
-    grid_x: u32,
-    grid_y: u32,
-};
-
-fn denseSdpa2PassDims(
-    facts: *const op_contract.Facts(DenseSdpa2PassArg),
-    blocks: u32,
-) op_contract.Error!op_contract.Need(DenseSdpa2PassArg, DenseSdpa2PassDims) {
-    if (blocks == 0) return error.InvalidShape;
-    const qf = facts.get(.q) orelse return error.InvalidShape;
-    const kf = facts.get(.k) orelse return error.InvalidShape;
-    const vf = facts.get(.v) orelse return error.InvalidShape;
-    const of = facts.get(.out) orelse return error.InvalidShape;
-    const base = try sdpaCoreDims(qf, kf, vf, of);
-    const d = base.sdpa;
-
-    const b_hq = try op_contract.checkedMulU64(d.B, d.HQ);
-    const bh_sq = try op_contract.checkedMulU64(b_hq, d.SQ);
-    const ml_need = try op_contract.checkedMulU64(bh_sq, blocks);
-    const po_need = try op_contract.checkedMulU64(ml_need, d.D);
-
-    const gqa = d.HQ / d.HKV;
-    const tg_y: u32 = if (gqa > 0 and gqa <= 16) gqa else 1;
-    const tg_z: u32 = if (d.SQ > 0 and d.SQ <= 8 and tg_y * d.SQ <= 32) d.SQ else 1;
-    const grid_x = d.HKV * (gqa / tg_y);
-    const grid_y = std.math.mul(u32, d.B, d.SQ / tg_z) catch return error.InvalidShape;
-
-    return .{
-        .dims = .{
-            .base = base,
-            .blocks = blocks,
-            .tg_y = tg_y,
-            .tg_z = tg_z,
-            .grid_x = grid_x,
-            .grid_y = grid_y,
-        },
-        .elems = .init(.{
-            .q = d.q_elems,
-            .k = d.k_elems,
-            .v = d.k_elems,
-            .partial_o = po_need,
-            .partial_m = ml_need,
-            .partial_l = ml_need,
-            .out = d.q_elems,
-        }),
-    };
-}
-
-pub const dense_sdpa_mlx_2pass_bf16_contract: op_contract.OpContract(
-    DenseSdpa2PassArg,
-    SdpaMetalOnlyRoute,
-    u32,
-    DenseSdpa2PassDims,
-) = .{
-    .args = .init(.{
-        .q = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .k = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @backingInt(DenseSdpa2PassArg.q),
-            .layout = .init(.{ .metal = .inner_unit }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .v = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @backingInt(DenseSdpa2PassArg.q),
-            .layout = .init(.{ .metal = .inner_unit }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .partial_o = .{
-            .role = .buffer_rw,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @backingInt(DenseSdpa2PassArg.q),
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .partial_m = .{
-            .role = .buffer_rw,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .partial_l = .{
-            .role = .buffer_rw,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .out = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @backingInt(DenseSdpa2PassArg.q),
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{
-        .metal = &.{
-            "qs_dense_sdpa_mlx_2pass_1_bf16",
-            "qs_dense_sdpa_mlx_2pass_2_bf16",
-        },
-    }),
-    .dims = denseSdpa2PassDims,
-};
-
-fn dispatchDenseSdpa2PassMetal(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    partial_o: Tensor,
-    partial_m: Tensor,
-    partial_l: Tensor,
-    out: Tensor,
-    scale: f32,
-    is_causal: bool,
-    causal_offset: u32,
-    val: op_contract.Validated(SdpaMetalOnlyRoute, DenseSdpa2PassDims),
-    caller: MathCaller,
-) Error!void {
-    const d = val.dims.base.sdpa;
-    if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
-
-    const ticket = val.ticket();
-
-    const params: QsSdpaParams = .{
-        .B = d.B,
-        .HQ = d.HQ,
-        .HKV = d.HKV,
-        .SQ = d.SQ,
-        .SK = d.SK,
-        .D = d.D,
-        .causal_offset = causal_offset,
-        .is_causal = if (is_causal) 1 else 0,
-        .scale = scale,
-        .n_splits = val.dims.blocks,
-        .k_sb = val.dims.base.k_sb,
-        .k_sh = val.dims.base.k_sh,
-        .k_ss = val.dims.base.k_ss,
-        .v_sb = val.dims.base.v_sb,
-        .v_sh = val.dims.base.v_sh,
-        .v_ss = val.dims.base.v_ss,
-    };
-
-    const pso1 = try getGroupOpsSdpaPso(dev, cache, "qs_dense_sdpa_mlx_2pass_1_bf16", caller);
-    try enc.bindPipeline(ticket, pso1);
-    try enc.setTensorReadOnly(q, 0);
-    try enc.setTensorReadOnly(k, 1);
-    try enc.setTensorReadOnly(v, 2);
-    try enc.setTensor(partial_o, 3);
-    try enc.setTensor(partial_m, 4);
-    try enc.setTensor(partial_l, 5);
-    try enc.setValue(QsSdpaParams, &params, 6);
-    try enc.launchThreadgroups(ticket, .{ val.dims.grid_x, val.dims.grid_y, val.dims.blocks }, .{ 32, val.dims.tg_y, val.dims.tg_z });
-    if (enc.recorder == null) enc.memoryBarrierBuffers();
-
-    const pso2 = try getGroupOpsSdpaPso(dev, cache, "qs_dense_sdpa_mlx_2pass_2_bf16", caller);
-    try enc.bindPipeline(ticket, pso2);
-    try enc.setTensorReadOnly(partial_o, 0);
-    try enc.setTensorReadOnly(partial_m, 1);
-    try enc.setTensorReadOnly(partial_l, 2);
-    try enc.setTensor(out, 3);
-    try enc.setValue(QsSdpaParams, &params, 4);
-    const tg_x2 = try mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS);
-    try enc.launchThreadgroups(ticket, .{ d.SQ, d.HQ, d.B }, .{ tg_x2, 1, 1 });
-}
-
-/// Exact MathOrder.mlx 2-pass GQA SDPA (`qs_dense_sdpa_mlx_2pass_1_bf16` + `qs_dense_sdpa_mlx_2pass_2_bf16`),
-/// matching Stock MLX `sdpa_vector_2pass_1` + `sdpa_vector_2pass_2` (bf16 partial_o, metal::fast::exp, direct division).
-pub fn denseSdpaMlx2PassBf16(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    partial_o: Tensor, // bfloat16 [B * HQ, SQ, blocks, D]
-    partial_m: Tensor, // float32  [B * HQ, SQ, blocks]
-    partial_l: Tensor, // float32  [B * HQ, SQ, blocks]
-    out: Tensor, // bfloat16 [B, HQ, SQ, D]
-    scale: f32,
-    is_causal: bool,
-    causal_offset: u32,
-    blocks: u32,
-) Error!void {
-    return denseSdpaMlx2PassBf16WithCaller(dev, cache, enc, q, k, v, partial_o, partial_m, partial_l, out, scale, is_causal, causal_offset, blocks, .native);
-}
-
-fn denseSdpaMlx2PassBf16WithCaller(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    partial_o: Tensor, // bfloat16 [B * HQ, SQ, blocks, D]
-    partial_m: Tensor, // float32  [B * HQ, SQ, blocks]
-    partial_l: Tensor, // float32  [B * HQ, SQ, blocks]
-    out: Tensor, // bfloat16 [B, HQ, SQ, D]
-    scale: f32,
-    is_causal: bool,
-    causal_offset: u32,
-    blocks: u32,
-    caller: MathCaller,
-) Error!void {
-    const r = try sdpaMetalOnlyRoute(dev);
-    const facts: op_contract.Facts(DenseSdpa2PassArg) = .init(.{
-        .q = q.facts(),
-        .k = k.facts(),
-        .v = v.facts(),
-        .partial_o = partial_o.facts(),
-        .partial_m = partial_m.facts(),
-        .partial_l = partial_l.facts(),
-        .out = out.facts(),
-    });
-    const val = try op_contract.validate(&dense_sdpa_mlx_2pass_bf16_contract, r, &facts, blocks);
-    switch (val.route) {
-        .metal => try dispatchDenseSdpa2PassMetal(dev, cache, enc, q, k, v, partial_o, partial_m, partial_l, out, scale, is_causal, causal_offset, val, caller),
-    }
-}
-
 pub const FlashSdpaPrefillRoute = enum(u8) {
     metal_nax = 0,
     metal_portable = 1,
@@ -7277,171 +6992,6 @@ pub fn argminAxis(
     return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, false, .native);
 }
 
-pub const LOGSUMEXP_LOOPED_LIMIT: u32 = 4096;
-
-pub const LogsumexpLastDimArg = enum(u8) {
-    src = 0,
-    dst = 1,
-};
-
-pub const LogsumexpLastDimRoute = enum(u8) {
-    block_f32 = 0,
-    block_bf16 = 1,
-    block_f16 = 2,
-    looped_f32 = 3,
-    looped_bf16 = 4,
-    looped_f16 = 5,
-};
-
-pub const LogsumexpLastDimDims = struct {
-    n_rows: u32,
-    axis_size: u32,
-};
-
-fn logsumexpLastDimDims(
-    facts: *const op_contract.Facts(LogsumexpLastDimArg),
-    _: void,
-) op_contract.Error!op_contract.Need(LogsumexpLastDimArg, LogsumexpLastDimDims) {
-    const sf = facts.get(.src) orelse return error.InvalidShape;
-    const df = facts.get(.dst) orelse return error.InvalidShape;
-    if (sf.dtype != df.dtype) return error.InvalidDType;
-    if (sf.ndim == 0) return error.InvalidShape;
-    const axis_size = try op_contract.checkedPosDimU32(sf.shape[sf.ndim - 1]);
-    var n_rows_u64: u64 = 1;
-    for (0..sf.ndim - 1) |d| {
-        n_rows_u64 = try op_contract.checkedMulU64(n_rows_u64, try op_contract.checkedDimU32(sf.shape[d]));
-    }
-    if (n_rows_u64 > op_contract.index_limit) return error.InvalidShape;
-    const total = try op_contract.checkedElemCount(sf);
-    return .{
-        .dims = .{ .n_rows = @intCast(n_rows_u64), .axis_size = axis_size },
-        .elems = .init(.{ .src = total, .dst = n_rows_u64 }),
-    };
-}
-
-pub const logsumexp_last_dim_contract: op_contract.OpContract(LogsumexpLastDimArg, LogsumexpLastDimRoute, void, LogsumexpLastDimDims) = .{
-    .args = .init(.{
-        .src = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.at_least_1,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float32, .bfloat16, .float16 }),
-            .dtype_as = null,
-            .layout = .init(.{
-                .block_f32 = .row_contiguous,
-                .block_bf16 = .row_contiguous,
-                .block_f16 = .row_contiguous,
-                .looped_f32 = .row_contiguous,
-                .looped_bf16 = .row_contiguous,
-                .looped_f16 = .row_contiguous,
-            }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .dst = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float32, .bfloat16, .float16 }),
-            .dtype_as = @backingInt(LogsumexpLastDimArg.src),
-            .layout = .init(.{
-                .block_f32 = .row_contiguous,
-                .block_bf16 = .row_contiguous,
-                .block_f16 = .row_contiguous,
-                .looped_f32 = .row_contiguous,
-                .looped_bf16 = .row_contiguous,
-                .looped_f16 = .row_contiguous,
-            }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{
-        .block_f32 = &.{"qs_logsumexp_block_f32"},
-        .block_bf16 = &.{"qs_logsumexp_block_bf16"},
-        .block_f16 = &.{"qs_logsumexp_block_f16"},
-        .looped_f32 = &.{"qs_logsumexp_looped_f32"},
-        .looped_bf16 = &.{"qs_logsumexp_looped_bf16"},
-        .looped_f16 = &.{"qs_logsumexp_looped_f16"},
-    }),
-    .dims = logsumexpLastDimDims,
-};
-
-fn logsumexpLastDimRoute(dev: Device, src: Tensor, dst: Tensor) Error!LogsumexpLastDimRoute {
-    if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
-    if (src.ndim == 0) return Error.InvalidShape;
-    const axis_i = src.shape[src.ndim - 1];
-    if (axis_i <= 0) return Error.InvalidShape;
-    if (dst.dtype != src.dtype) return Error.InvalidDType;
-    const looped = @as(u32, @intCast(axis_i)) > LOGSUMEXP_LOOPED_LIMIT;
-    return switch (src.dtype) {
-        .float32 => if (looped) .looped_f32 else .block_f32,
-        .bfloat16 => if (looped) .looped_bf16 else .block_bf16,
-        .float16 => if (looped) .looped_f16 else .block_f16,
-        else => Error.InvalidDType,
-    };
-}
-
-/// Stock-MLX-matched last-dimension `logsumexp` (`block_logsumexp` for `axis_size <= 4096`,
-/// single-pass online `looped_logsumexp` with `N_READS = 4` for `axis_size > 4096` or when a lower
-/// PSO maximum cannot cover `axis_size` in one block pass).
-pub fn logsumexpLastDim(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    src: Tensor,
-    dst: Tensor,
-) Error!void {
-    const r = try logsumexpLastDimRoute(dev, src, dst);
-    const facts: op_contract.Facts(LogsumexpLastDimArg) = .init(.{
-        .src = src.facts(),
-        .dst = dst.facts(),
-    });
-    var active_v = try op_contract.validate(&logsumexp_last_dim_contract, r, &facts, {});
-    if (active_v.dims.n_rows == 0) return;
-
-    const fn_name: [:0]const u8 = switch (active_v.route) {
-        .block_f32 => "qs_logsumexp_block_f32",
-        .block_bf16 => "qs_logsumexp_block_bf16",
-        .block_f16 => "qs_logsumexp_block_f16",
-        .looped_f32 => "qs_logsumexp_looped_f32",
-        .looped_bf16 => "qs_logsumexp_looped_bf16",
-        .looped_f16 => "qs_logsumexp_looped_f16",
-    };
-    var pso = try getGroupOpsNormReducePso(dev, cache, fn_name, .native);
-    var tg_x: u32 = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, LOGSUMEXP_LOOPED_LIMIT, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
-    if (active_v.dims.axis_size > tg_x * 4) {
-        const looped_route: LogsumexpLastDimRoute = switch (active_v.route) {
-            .block_f32, .looped_f32 => .looped_f32,
-            .block_bf16, .looped_bf16 => .looped_bf16,
-            .block_f16, .looped_f16 => .looped_f16,
-        };
-        if (looped_route != active_v.route) {
-            active_v = try op_contract.validate(&logsumexp_last_dim_contract, looped_route, &facts, {});
-            const looped_fn: [:0]const u8 = switch (looped_route) {
-                .looped_f32 => "qs_logsumexp_looped_f32",
-                .looped_bf16 => "qs_logsumexp_looped_bf16",
-                .looped_f16 => "qs_logsumexp_looped_f16",
-                else => unreachable,
-            };
-            pso = try getGroupOpsNormReducePso(dev, cache, looped_fn, .native);
-            tg_x = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, 0, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
-        }
-    }
-    const params: QsReduceParams = .{
-        .outer = active_v.dims.n_rows,
-        .reduce_len = active_v.dims.axis_size,
-        .inner = 1,
-        .op = 4,
-    };
-    const ticket = active_v.ticket();
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensorReadOnly(src, 0);
-    try enc.setTensor(dst, 1);
-    try enc.setValue(QsReduceParams, &params, 2);
-    try enc.launchThreadgroups(ticket, .{ active_v.dims.n_rows, 1, 1 }, .{ tg_x, 1, 1 });
-}
-
 pub const SoftmaxAxisArg = enum(u8) {
     src = 0,
     dst = 1,
@@ -7731,407 +7281,6 @@ pub fn softmaxAxis(
     order: MathOrder,
 ) Error!void {
     return softmaxAxisPrecise(dev, cache, enc, src, dst, axis, true, order);
-}
-
-pub const SliceUpdateArg = enum(u8) {
-    dst = 0,
-    update = 1,
-};
-
-pub const SliceUpdateRoute = enum(u8) {
-    vec16 = 0,
-    scalar = 1,
-};
-
-pub const SliceUpdateScalars = struct {
-    starts: []const i32,
-    route: SliceUpdateRoute,
-};
-
-pub const SliceUpdateDims = struct {
-    total: u32,
-    ndim: u32,
-    inner_v: u32,
-    outer_rows: u32,
-    starts_arr: [8]i32,
-    starts_v: [8]i32,
-    upd_st_v: [8]i64,
-    dst_st_v: [8]i64,
-};
-
-fn sliceUpdateDims(
-    facts: *const op_contract.Facts(SliceUpdateArg),
-    s: SliceUpdateScalars,
-) op_contract.Error!op_contract.Need(SliceUpdateArg, SliceUpdateDims) {
-    const df = facts.get(.dst) orelse return error.InvalidShape;
-    const uf = facts.get(.update) orelse return error.InvalidShape;
-    if (uf.ndim != df.ndim or s.starts.len != df.ndim) return error.InvalidShape;
-    const nd: usize = df.ndim;
-    var starts_arr: [8]i32 = @splat(0);
-    for (0..nd) |d| {
-        if (s.starts[d] < 0 or uf.shape[d] < 0) return error.InvalidShape;
-        const end_d = std.math.add(i64, @as(i64, s.starts[d]), @as(i64, uf.shape[d])) catch return error.InvalidShape;
-        if (end_d > @as(i64, df.shape[d])) return error.InvalidShape;
-        starts_arr[d] = s.starts[d];
-    }
-    const total_u64 = try op_contract.checkedElemCount(uf);
-    const dst_elems = try op_contract.checkedElemCount(df);
-
-    var inner_v: u32 = 0;
-    var outer_rows: u32 = 0;
-    var starts_v: [8]i32 = starts_arr;
-    var upd_st_v: [8]i64 = @splat(0);
-    var dst_st_v: [8]i64 = @splat(0);
-
-    if (s.route == .vec16 and total_u64 > 0) {
-        const last = nd - 1;
-        const elem_bytes = df.dtype.byteSize();
-        const inner_elems: u64 = @intCast(uf.shape[last]);
-        const inner_bytes = try op_contract.checkedMulU64(inner_elems, elem_bytes);
-        const start_last_bytes = try op_contract.checkedMulU64(@intCast(starts_arr[last]), elem_bytes);
-        if (inner_bytes < 16 or (inner_bytes & 15) != 0 or (start_last_bytes & 15) != 0) return error.InvalidShape;
-        const iv_u64 = inner_bytes >> 4;
-        const or_u64 = total_u64 / inner_elems;
-        if (iv_u64 > op_contract.index_limit or or_u64 > op_contract.index_limit) return error.InvalidShape;
-        inner_v = @intCast(iv_u64);
-        outer_rows = @intCast(or_u64);
-        starts_v[last] = std.math.cast(i32, start_last_bytes >> 4) orelse return error.InvalidShape;
-        for (0..last) |d| {
-            const us = uf.strides[d];
-            const ds = df.strides[d];
-            if (us < 0 or ds < 0) return error.InvalidShape;
-            const usb = std.math.mul(i64, us, @as(i64, @intCast(elem_bytes))) catch return error.InvalidShape;
-            const dsb = std.math.mul(i64, ds, @as(i64, @intCast(elem_bytes))) catch return error.InvalidShape;
-            if ((usb & 15) != 0 or (dsb & 15) != 0) return error.InvalidShape;
-            upd_st_v[d] = @divExact(usb, 16);
-            dst_st_v[d] = @divExact(dsb, 16);
-        }
-    }
-
-    return .{
-        .dims = .{
-            .total = @intCast(total_u64),
-            .ndim = df.ndim,
-            .inner_v = inner_v,
-            .outer_rows = outer_rows,
-            .starts_arr = starts_arr,
-            .starts_v = starts_v,
-            .upd_st_v = upd_st_v,
-            .dst_st_v = dst_st_v,
-        },
-        .elems = .init(.{ .dst = dst_elems, .update = total_u64 }),
-    };
-}
-
-pub const slice_update_contract: op_contract.OpContract(
-    SliceUpdateArg,
-    SliceUpdateRoute,
-    SliceUpdateScalars,
-    SliceUpdateDims,
-) = .{
-    .args = .init(.{
-        .dst = .{
-            .role = .buffer_rw,
-            .required = true,
-            .rank = op_contract.Rank.range(1, op_contract.MAX_DIMS),
-            .dtypes = DTYPE_124_BYTES,
-            .dtype_as = null,
-            .layout = .init(.{ .vec16 = .inner_unit, .scalar = .strided }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .update = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.range(1, op_contract.MAX_DIMS),
-            .dtypes = DTYPE_124_BYTES,
-            .dtype_as = @backingInt(SliceUpdateArg.dst),
-            .layout = .init(.{ .vec16 = .inner_unit, .scalar = .strided }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{
-        .vec16 = &.{"qs_slice_update_vec16"},
-        .scalar = &.{ "qs_slice_update_u8", "qs_slice_update_u16", "qs_slice_update_u32" },
-    }),
-    .dims = sliceUpdateDims,
-};
-
-fn sliceUpdateRoute(dev: Device, dst: Tensor, update: Tensor, starts: []const i32) Error!SliceUpdateRoute {
-    return switch (dev.vt.kind) {
-        .metal => blk: {
-            if (!DTYPE_124_BYTES.contains(dst.dtype)) return Error.InvalidDType;
-            const df = dst.facts();
-            const uf = update.facts();
-            if (df.ndim == 0 or df.ndim > op_contract.MAX_DIMS or uf.ndim != df.ndim or starts.len != df.ndim) {
-                break :blk .scalar;
-            }
-            const dl = op_contract.layoutOf(df) catch break :blk .scalar;
-            const ul = op_contract.layoutOf(uf) catch break :blk .scalar;
-            if (!dl.satisfies(.inner_unit) or !ul.satisfies(.inner_unit)) break :blk .scalar;
-            if (dst.mtlBuf() == null or update.mtlBuf() == null) break :blk .scalar;
-            if (!op_contract.isByteOffsetAligned(df, 16) or !op_contract.isByteOffsetAligned(uf, 16)) break :blk .scalar;
-            const last: usize = df.ndim - 1;
-            const elem_bytes = df.dtype.byteSize();
-            if (uf.shape[last] <= 0 or starts[last] < 0) break :blk .scalar;
-            const inner_bytes = op_contract.checkedMulU64(@intCast(uf.shape[last]), elem_bytes) catch break :blk .scalar;
-            const start_last_bytes = op_contract.checkedMulU64(@intCast(starts[last]), elem_bytes) catch break :blk .scalar;
-            if (inner_bytes < 16 or (inner_bytes & 15) != 0 or (start_last_bytes & 15) != 0) break :blk .scalar;
-            if (std.math.cast(i32, start_last_bytes >> 4) == null) break :blk .scalar;
-            for (0..last) |d| {
-                const us = uf.strides[d];
-                const ds = df.strides[d];
-                if (us < 0 or ds < 0) break :blk .scalar;
-                const usb = std.math.mul(i64, us, @as(i64, @intCast(elem_bytes))) catch break :blk .scalar;
-                const dsb = std.math.mul(i64, ds, @as(i64, @intCast(elem_bytes))) catch break :blk .scalar;
-                if ((usb & 15) != 0 or (dsb & 15) != 0) break :blk .scalar;
-            }
-            break :blk .vec16;
-        },
-        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
-    };
-}
-
-fn dispatchSliceUpdateMetal(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    dst: Tensor,
-    update: Tensor,
-    v: op_contract.Validated(SliceUpdateRoute, SliceUpdateDims),
-    caller: MathCaller,
-) Error!void {
-    if (v.dims.total == 0) return;
-    const ticket = v.ticket();
-    switch (v.route) {
-        .vec16 => {
-            const params_v: QsSliceUpdateParams = .{
-                .total = v.dims.total,
-                .ndim = v.dims.ndim,
-                .inner_len = v.dims.inner_v,
-                .outer_rows = v.dims.outer_rows,
-                .upd_shape = update.shape,
-                .starts = v.dims.starts_v,
-                .upd_strides = v.dims.upd_st_v,
-                .dst_strides = v.dims.dst_st_v,
-            };
-            const pso_v = try getGroupOpsLayoutPso(dev, cache, "qs_slice_update_vec16", caller);
-            try enc.bindPipeline(ticket, pso_v);
-            try enc.setTensorReadOnly(update, 0);
-            try enc.setTensor(dst, 1);
-            try enc.setValue(QsSliceUpdateParams, &params_v, 2);
-            const tg_x = @min(v.dims.inner_v, 256);
-            const tg_y = @min(v.dims.outer_rows, 256 / tg_x);
-            try enc.launchThreads(ticket, .{ v.dims.inner_v, v.dims.outer_rows, 1 }, .{ tg_x, tg_y, 1 });
-        },
-        .scalar => {
-            const fn_name: [:0]const u8 = switch (dst.dtype.byteSize()) {
-                1 => "qs_slice_update_u8",
-                2 => "qs_slice_update_u16",
-                4 => "qs_slice_update_u32",
-                else => unreachable,
-            };
-            const params: QsSliceUpdateParams = .{
-                .total = v.dims.total,
-                .ndim = v.dims.ndim,
-                .inner_len = 0,
-                .outer_rows = 0,
-                .upd_shape = update.shape,
-                .starts = v.dims.starts_arr,
-                .upd_strides = update.strides,
-                .dst_strides = dst.strides,
-            };
-            const pso = try getGroupOpsLayoutPso(dev, cache, fn_name, caller);
-            try enc.bindPipeline(ticket, pso);
-            try enc.setTensorReadOnly(update, 0);
-            try enc.setTensor(dst, 1);
-            try enc.setValue(QsSliceUpdateParams, &params, 2);
-            try enc.launchThreads(ticket, .{ v.dims.total, 1, 1 }, .{ @min(v.dims.total, 256), 1, 1 });
-        },
-    }
-}
-
-/// In-place slice update: writes contiguous or strided `update` into `dst` at `starts[0..ndim]`.
-/// Supports 1/2/4-byte dtypes with a 128-bit `uint4` coalesced fast path when inner bytes are 16B-aligned.
-pub fn sliceUpdate(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    dst: Tensor,
-    update: Tensor,
-    starts: []const i32,
-) Error!void {
-    return sliceUpdateWithCaller(dev, cache, enc, dst, update, starts, .native);
-}
-
-fn sliceUpdateWithCaller(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    dst: Tensor,
-    update: Tensor,
-    starts: []const i32,
-    caller: MathCaller,
-) Error!void {
-    const r = try sliceUpdateRoute(dev, dst, update, starts);
-    const facts: op_contract.Facts(SliceUpdateArg) = .init(.{
-        .dst = dst.facts(),
-        .update = update.facts(),
-    });
-    const scalars: SliceUpdateScalars = .{ .starts = starts, .route = r };
-    const v = try op_contract.validate(&slice_update_contract, r, &facts, scalars);
-    switch (v.route) {
-        .vec16, .scalar => try dispatchSliceUpdateMetal(dev, cache, enc, dst, update, v, caller),
-    }
-}
-
-pub const SliceUpdateInplaceRoute = enum(u8) {
-    kv_append = 0,
-    generic = 1,
-};
-
-pub const SliceUpdateInplaceDims = struct {
-    step: u32,
-};
-
-fn sliceUpdateInplaceDims(
-    facts: *const op_contract.Facts(SliceUpdateArg),
-    starts: []const i32,
-) op_contract.Error!op_contract.Need(SliceUpdateArg, SliceUpdateInplaceDims) {
-    const df = facts.get(.dst) orelse return error.InvalidShape;
-    const uf = facts.get(.update) orelse return error.InvalidShape;
-    if (uf.ndim != df.ndim or starts.len != df.ndim) return error.InvalidShape;
-    for (0..df.ndim) |d| {
-        if (starts[d] < 0 or uf.shape[d] < 0) return error.InvalidShape;
-        const end_d = std.math.add(i64, @as(i64, starts[d]), @as(i64, uf.shape[d])) catch return error.InvalidShape;
-        if (end_d > @as(i64, df.shape[d])) return error.InvalidShape;
-    }
-    const step: u32 = if (starts.len == 4) @intCast(starts[2]) else 0;
-    return .{
-        .dims = .{ .step = step },
-        .elems = .init(.{
-            .dst = try op_contract.checkedElemCount(df),
-            .update = try op_contract.checkedElemCount(uf),
-        }),
-    };
-}
-
-pub const slice_update_inplace_contract: op_contract.OpContract(
-    SliceUpdateArg,
-    SliceUpdateInplaceRoute,
-    []const i32,
-    SliceUpdateInplaceDims,
-) = .{
-    .args = .init(.{
-        .dst = .{
-            .role = .buffer_rw,
-            .required = true,
-            .rank = op_contract.Rank.range(1, op_contract.MAX_DIMS),
-            .dtypes = DTYPE_124_BYTES,
-            .dtype_as = null,
-            .layout = .init(.{ .kv_append = .inner_unit, .generic = .strided }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .update = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.range(1, op_contract.MAX_DIMS),
-            .dtypes = DTYPE_124_BYTES,
-            .dtype_as = @backingInt(SliceUpdateArg.dst),
-            .layout = .init(.{ .kv_append = .inner_unit, .generic = .strided }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{
-        .kv_append = &.{"qs_kv_append_bf16"},
-        .generic = &.{ "qs_slice_update_vec16", "qs_slice_update_u8", "qs_slice_update_u16", "qs_slice_update_u32" },
-    }),
-    .dims = sliceUpdateInplaceDims,
-};
-
-fn sliceUpdateInplaceRoute(dev: Device, dst: Tensor, update: Tensor, starts: []const i32) Error!SliceUpdateInplaceRoute {
-    return switch (dev.vt.kind) {
-        .metal => blk: {
-            if (!DTYPE_124_BYTES.contains(dst.dtype)) return Error.InvalidDType;
-            const df = dst.facts();
-            const uf = update.facts();
-            const dl = op_contract.layoutOf(df) catch break :blk .generic;
-            const ul = op_contract.layoutOf(uf) catch break :blk .generic;
-            if (dst.dtype == .bfloat16 and update.dtype == .bfloat16 and
-                dst.ndim == 4 and update.ndim == 4 and starts.len == 4 and
-                starts[0] == 0 and starts[1] == 0 and starts[2] >= 0 and starts[3] == 0 and
-                dst.shape[0] == update.shape[0] and dst.shape[1] == update.shape[1] and dst.shape[3] == update.shape[3] and
-                dl.satisfies(.inner_unit) and ul.satisfies(.inner_unit))
-            {
-                break :blk .kv_append;
-            }
-            break :blk .generic;
-        },
-        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
-    };
-}
-
-fn dispatchSliceUpdateInplaceKv(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    dst: Tensor,
-    update: Tensor,
-    v: op_contract.Validated(SliceUpdateInplaceRoute, SliceUpdateInplaceDims),
-    caller: MathCaller,
-) Error!void {
-    return kvAppendBf16WithCaller(dev, cache, enc, update, dst, v.dims.step, caller);
-}
-
-fn dispatchSliceUpdateInplaceGeneric(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    dst: Tensor,
-    update: Tensor,
-    starts: []const i32,
-    _: op_contract.Validated(SliceUpdateInplaceRoute, SliceUpdateInplaceDims),
-    caller: MathCaller,
-) Error!void {
-    return sliceUpdateWithCaller(dev, cache, enc, dst, update, starts, caller);
-}
-
-/// Fast in-place slice update writing ONLY `update.elemCount()` elements into `dst` at `starts[0..ndim]`.
-/// Fast-paths 4D axis-2 BF16 KV cache appends (`[B, HKV, S_new, D] -> [B, HKV, Cap, D]`) through
-/// `kvAppendBf16` (zero div/mod) and all other 1/2/4-byte slices through `sliceUpdate` (`qs_slice_update_vec16`).
-pub fn sliceUpdateInplace(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    dst: Tensor,
-    update: Tensor,
-    starts: []const i32,
-) Error!void {
-    return sliceUpdateInplaceWithCaller(dev, cache, enc, dst, update, starts, .native);
-}
-
-fn sliceUpdateInplaceWithCaller(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    dst: Tensor,
-    update: Tensor,
-    starts: []const i32,
-    caller: MathCaller,
-) Error!void {
-    const r = try sliceUpdateInplaceRoute(dev, dst, update, starts);
-    const facts: op_contract.Facts(SliceUpdateArg) = .init(.{
-        .dst = dst.facts(),
-        .update = update.facts(),
-    });
-    const v = try op_contract.validate(&slice_update_inplace_contract, r, &facts, starts);
-    switch (v.route) {
-        .kv_append => try dispatchSliceUpdateInplaceKv(dev, cache, enc, dst, update, v, caller),
-        .generic => try dispatchSliceUpdateInplaceGeneric(dev, cache, enc, dst, update, starts, v, caller),
-    }
 }
 
 pub const KvAppendArg = enum(u8) {

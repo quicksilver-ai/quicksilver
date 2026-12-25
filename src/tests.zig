@@ -9031,8 +9031,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         try std.testing.expect(!mu.expectsPrecompiled(mu.get(uid).source, .fast));
         try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .mlx_stock));
     }
-    // Sites 3 (`qs_mxfp`) and 7 (`qs_mlx_nax_sdpa`) retain `.fast` AOT variants per #520 D5 exceptions.
-    inline for (.{ .qs_mxfp, .qs_mlx_nax_sdpa }) |uid| {
+    // Site 7 (`qs_mlx_nax_sdpa`) retains `.fast` AOT variant per #520 D5 exception.
+    inline for (.{.qs_mlx_nax_sdpa}) |uid| {
         try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .fast));
         try std.testing.expect(mu.expectsPrecompiled(mu.get(uid).source, .mlx_stock));
     }
@@ -9104,7 +9104,7 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         native_fast: T.MathMode,
         native_mlx: T.MathMode,
     };
-    var sites: [13]Site = undefined;
+    var sites: [12]Site = undefined;
     var n: usize = 0;
     // Order-independent ops bundles (same native mode in .fast_lossless and .mlx).
     inline for (.{
@@ -9128,11 +9128,10 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
         n += 1;
     }
     // MM-2b Sites 1, 2, 5, 6 compile declared primaryMode under both native orders;
-    // Sites 3 (`qs_mxfp`) and 7 (`qs_mlx_nax_sdpa`) stay `.fast` under native `.fast_lossless` (#520 D5 exceptions).
+    // Site 7 (`qs_mlx_nax_sdpa`) stays `.fast` under native `.fast_lossless` (#520 D5 exception).
     inline for (.{
         .{ "ops.getGroupOpsMatmulFastPso", qs.ops.groupOpsMatmulFastBundle, mu.primaryMode(.kg_ops_matmul), mu.primaryMode(.kg_ops_matmul) },
         .{ "ops.getNaxOpPso", qs.ops.naxOpBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
-        .{ "mlx_mxfp.getPso", qs.mlx_mxfp.bundle, T.MathMode.fast, mu.primaryMode(.qs_mxfp) },
         .{ "mlx_nax_qmm.getPso", qs.mlx_nax_qmm.bundle, mu.primaryMode(.qs_mlx_nax_qmm), mu.primaryMode(.qs_mlx_nax_qmm) },
         .{ "mlx_nax_qmm.getNaxOpsPso", qs.mlx_nax_qmm.naxOpsBundle, mu.primaryMode(.qs_nax_ops), mu.primaryMode(.qs_nax_ops) },
         .{ "mlx_nax_sdpa.getPso", qs.mlx_nax_sdpa.bundle, T.MathMode.fast, mu.primaryMode(.qs_mlx_nax_sdpa) },
@@ -9381,9 +9380,6 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     const k_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
     const v_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
     const o_pre = try arena.allocTensor(&.{ 1, 4, 16, 64 }, .bfloat16);
-    const mxfp_q = try arena.allocTensor(&.{ 4, 64 }, .uint8);
-    const mxfp_s = try arena.allocTensor(&.{ 4, 2 }, .uint8);
-    const mxfp_y = try arena.allocTensor(&.{ 4, 4 }, .bfloat16);
 
     var nax_dev = ctx.dev;
     nax_dev.info.matrix_accel = .apple_nax;
@@ -9428,10 +9424,6 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     try std.testing.expectEqual(qs.MathMode.mlx_safe, p_nax_fast.math_mode);
     try std.testing.expectEqual(p_nax_fast.raw, p_nax_mlx.raw);
     _ = try qs.ops.mlx_abi.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", qs.mlx.abi_order);
-    // Site 8 (MM-2b Site 3): mlx_mxfp.getPso (stays .fast/.mlx_safe pending M5 Ultra check)
-    try qs.mlx_mxfp.qmv(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, null, mxfp_y, 1, 4, 4, 64, .fast_lossless);
-    try qs.mlx_mxfp.qmv(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, null, mxfp_y, 1, 4, 4, 64, active_order);
-    try qs.mlx_mxfp.mlx_abi.qmv(nax_dev, &ctx.pipelines, &enc, .mxfp8, x, mxfp_q, mxfp_s, null, mxfp_y, 1, 4, 4, 64, qs.mlx.abi_order);
     // Site 9 (MM-2b Site 4): mlx_nax_gemm.getPsoFrom (both native orders share .precise; mlx_abi -> .mlx_stock)
     const p_gemm_fast = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", .fast_lossless);
     const p_gemm_mlx = try qs.mlx_nax_gemm.getThinPsoForTest(nax_dev, &ctx.pipelines, "qs_mlx_nax_bf16_gemm_nt_thin", active_order);
@@ -9475,9 +9467,6 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
         .mlx_safe,  .mlx_stock,
         // Site 7 (MM-2b Site 2): nax_ops (native .mlx_safe shared across orders, mlx_abi)
         .mlx_safe,  .mlx_stock,
-        // Site 8 (MM-2b Site 3): mlx_mxfp (native .fast_lossless, native .mlx, mlx_abi)
-        .fast,      .mlx_safe,
-        .mlx_stock,
         // Site 9 (MM-2b Site 4): mlx_nax_gemm (native .precise shared across orders, mlx_abi)
         .precise,
         .mlx_stock,

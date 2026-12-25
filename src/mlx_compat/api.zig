@@ -786,9 +786,7 @@ pub const validateCustomWriteInputsForTest = raw.validateCustomWriteInputsForTes
 pub const isTinyConstSlotInUseForTest = raw.isTinyConstSlotInUseForTest;
 pub const acquireRuntimeLeaseNoWaitForTest = raw.acquireRuntimeLeaseNoWaitForTest;
 pub const acquireRuntimeLeaseExistingForTest = raw.acquireRuntimeLeaseExistingForTest;
-pub const qsRowQmv = Wrap("qsRowQmv", raw.qsRowQmv).call;
 pub const qsAllocUninit = Wrap("qsAllocUninit", raw.qsAllocUninit).call;
-pub const qsGemmNtWiden = Wrap("qsGemmNtWiden", raw.qsGemmNtWiden).call;
 
 // Exports and helpers of the stock-kernel port (#1369).
 pub const stock_gather_qmm = raw.stock_gather_qmm;

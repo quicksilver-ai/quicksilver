@@ -187,7 +187,6 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     const y_r3 = try case.output("y_r3", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
     const y_r6 = try case.output("y_r6", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
     const y_r7 = try case.output("y_r7", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
-    const y_gen = try case.output("y_gen", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
 
     const x_m7 = try x.tensor.sliceDim0(0, 7);
     const x_m4 = try x.tensor.sliceDim0(0, 4);
@@ -195,27 +194,6 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     const x_r3 = try x.tensor.sliceDim0(3, 1);
     const x_r6 = try x.tensor.sliceDim0(6, 1);
     const x_r7 = try x.tensor.sliceDim0(7, 1);
-
-    const QsGatherMmParams = kg_elem.QsGatherMmParams;
-    const gen_params: QsGatherMmParams = .{
-        .M = @intCast(M),
-        .N = @intCast(N),
-        .K = @intCast(K),
-        .E = 1,
-        .lhs_rows = @intCast(M),
-        .has_lhs_idx = 0,
-        .has_rhs_idx = 0,
-        .transpose_w = 1,
-        .group_size = 64,
-        .bits = 2,
-        .lhs_is_u32 = 0,
-        .rhs_is_u32 = 0,
-    };
-    const gen_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_qmm_affine_gen_bf16",
-        .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
-        .math_mode = qs.metal_units.primaryMode(.kg_elem_index_sort_quant),
-    });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
@@ -226,16 +204,6 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r3, wq.tensor, sc.tensor, bi.tensor, y_r3.tensor, .fast_lossless);
     try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r6, wq.tensor, sc.tensor, bi.tensor, y_r6.tensor, .fast_lossless);
     try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r7, wq.tensor, sc.tensor, bi.tensor, y_r7.tensor, .fast_lossless);
-
-    const tt = qs.op_contract.mintTestTicket();
-    try enc.bindPipeline(tt, gen_pso);
-    try enc.setTensorReadOnly(x.tensor, 0);
-    try enc.setTensorReadOnly(wq.tensor, 1);
-    try enc.setTensorReadOnly(sc.tensor, 2);
-    try enc.setTensorReadOnly(bi.tensor, 3);
-    try enc.setTensor(y_gen.tensor, 4);
-    try enc.setValue(QsGatherMmParams, &gen_params, 5);
-    try enc.launchThreadgroups(tt, .{ @intCast(M), (@as(u32, @intCast(N)) + 7) / 8, 1 }, .{ 64, 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -250,8 +218,7 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     try std.testing.expectEqualSlices(u16, ym8[6 * N .. 7 * N], (try y_r6.logical(u16))[0..N]);
     try std.testing.expectEqualSlices(u16, ym8[7 * N .. 8 * N], (try y_r7.logical(u16))[0..N]);
 
-    // Parity vs qs_qmm_affine_gen_bf16 and vs CPU FP64 dequant reference with analytical floors.
-    const yg = try y_gen.logical(u16);
+    // Parity vs CPU FP64 dequant reference with analytical floors.
     const xs = try x.logical(u16);
     const wqs = try wq.logical(u32);
     const scs = try sc.logical(u16);
@@ -276,11 +243,6 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
             }
             want[m * N + n] = qs.f32ToBf16(@floatCast(acc));
             fl[m * N + n] = test_operands.dotFloor(K, abs_sum);
-            const got_u16 = ym8[m * N + n];
-            const gen_u16 = yg[m * N + n];
-            if (@abs(qs.bf16ToF32(gen_u16)) >= fl[m * N + n]) {
-                try std.testing.expect(bf16UlpDiff(got_u16, gen_u16) <= 1);
-            }
         }
     }
     try y_m8.expectBf16Floors(want, fl, test_operands.BF16_1ULP_REL);
@@ -290,7 +252,6 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     try y_r3.expectBf16Floors(want[3 * N .. 4 * N], fl[3 * N .. 4 * N], test_operands.BF16_1ULP_REL);
     try y_r6.expectBf16Floors(want[6 * N .. 7 * N], fl[6 * N .. 7 * N], test_operands.BF16_1ULP_REL);
     try y_r7.expectBf16Floors(want[7 * N .. 8 * N], fl[7 * N .. 8 * N], test_operands.BF16_1ULP_REL);
-    try y_gen.expectBf16Floors(want, fl, test_operands.BF16_1ULP_REL);
 
     // Verify `mlx_quantized_matmul` with group_size=64, bits=2 routes to `q2G64Gemm` 0-ULP identically.
     const m_api = qs.mlx;

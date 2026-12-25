@@ -170,18 +170,6 @@ struct QsReduceParams {
 };
 QS_STATIC_ASSERT(sizeof(QsReduceParams) == 16, "");
 
-struct QsSliceUpdateParams {
-    qs_u32 total;
-    qs_u32 ndim;
-    qs_u32 inner_len;
-    qs_u32 outer_rows;
-    qs_i32 upd_shape[8];
-    qs_i32 starts[8];
-    qs_i64 upd_strides[8];
-    qs_i64 dst_strides[8];
-};
-QS_STATIC_ASSERT(sizeof(QsSliceUpdateParams) == 208, "");
-
 struct QsKvAppendParams {
     qs_u32 B;
     qs_u32 HKV;
