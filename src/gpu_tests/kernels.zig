@@ -2884,33 +2884,28 @@ test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) par
         };
         try ref.gdnNormGateQ8Ref(out_in, &ssm_norm, z_in, ref_q8, params);
 
-        var b_out = try ctx.allocBuffer(out_in.len * @sizeOf(f32));
-        defer b_out.deinit();
-        var b_norm = try ctx.allocBuffer(ssm_norm.len * @sizeOf(f32));
-        defer b_norm.deinit();
-        var b_z = try ctx.allocBuffer(z_in.len * @sizeOf(f32));
-        defer b_z.deinit();
-        var b_q8 = try ctx.allocBuffer(ref_q8.len);
-        defer b_q8.deinit();
-        @memcpy(b_out.sliceAs(f32, out_in.len).?, out_in);
-        @memcpy(b_norm.sliceAs(f32, ssm_norm.len).?, &ssm_norm);
-        @memcpy(b_z.sliceAs(f32, z_in.len).?, z_in);
-        @memset(b_q8.sliceAs(u8, ref_q8.len).?, 0);
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x7264_0201 });
+        defer case.deinit();
+        const op_out = try case.input("out_in", .float32, &.{@intCast(out_in.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = out_in } });
+        const op_norm = try case.input("ssm_norm", .float32, &.{@intCast(ssm_norm.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &ssm_norm } });
+        const op_z = try case.input("z_in", .float32, &.{@intCast(z_in.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = z_in } });
+        const op_q8 = try case.output("out_q8", .uint8, &.{@intCast(ref_q8.len)}, .{ .layout = .packed_no_contract });
 
         const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_gdn);
-        try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 0);
-        try enc.setBufferHeld(b_norm.raw, b_norm.ownerHold().?, 0, 1);
-        try enc.setBufferHeld(b_z.raw, b_z.ownerHold().?, 0, 2);
-        try enc.setBufferHeld(b_q8.raw, b_q8.ownerHold().?, 0, 3);
+        try enc.setTensorReadOnly(op_out.tensor, 0);
+        try enc.setTensorReadOnly(op_norm.tensor, 1);
+        try enc.setTensorReadOnly(op_z.tensor, 2);
+        try enc.setTensor(op_q8.tensor, 3);
         try enc.setValue(ref.GdnNormGateQ8Params, &params, 4);
         try enc.launchThreadgroups(tt, .{ B * H, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqualSlices(u8, ref_q8, b_q8.sliceAs(u8, ref_q8.len).?);
+        try op_q8.expectEqual(u8, ref_q8);
+        try case.finish();
     }
 
     // 2. `qs_fusion_ple_conv_add_f32` (B=8 checkpoints)
@@ -2945,42 +2940,33 @@ test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) par
         const params: ref.PleConvAddParams = .{ .B = B, .channels = ch, .write_checkpoints = 1, ._pad = 0 };
         try ref.pleConvAddRef(hidden_ref, gated, normed, hist_in, w_f16, hist_ref, params);
 
-        var b_hid = try ctx.allocBuffer(hidden_init.len * @sizeOf(f32));
-        defer b_hid.deinit();
-        var b_gate = try ctx.allocBuffer(gated.len * @sizeOf(f32));
-        defer b_gate.deinit();
-        var b_norm = try ctx.allocBuffer(normed.len * @sizeOf(f32));
-        defer b_norm.deinit();
-        var b_hin = try ctx.allocBuffer(hist_in.len * @sizeOf(f32));
-        defer b_hin.deinit();
-        var b_w = try ctx.allocBuffer(w_f16.len * @sizeOf(u16));
-        defer b_w.deinit();
-        var b_hout = try ctx.allocBuffer(hist_ref.len * @sizeOf(f32));
-        defer b_hout.deinit();
-        @memcpy(b_hid.sliceAs(f32, hidden_init.len).?, hidden_init);
-        @memcpy(b_gate.sliceAs(f32, gated.len).?, gated);
-        @memcpy(b_norm.sliceAs(f32, normed.len).?, normed);
-        @memcpy(b_hin.sliceAs(f32, hist_in.len).?, hist_in);
-        @memcpy(b_w.sliceAs(u16, w_f16.len).?, w_f16);
-        @memset(b_hout.sliceAs(f32, hist_ref.len).?, 0);
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x7264_0202 });
+        defer case.deinit();
+        const op_hid = try case.inout("hidden", .float32, &.{@intCast(hidden_init.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = hidden_init } });
+        const op_gate = try case.input("gated", .float32, &.{@intCast(gated.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = gated } });
+        const op_norm = try case.input("normed", .float32, &.{@intCast(normed.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = normed } });
+        const op_hin = try case.input("hist_in", .float32, &.{@intCast(hist_in.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = hist_in } });
+        const op_w = try case.input("w_f16", .uint16, &.{@intCast(w_f16.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = w_f16 } });
+        const op_hout = try case.output("hist_out", .float32, &.{@intCast(hist_ref.len)}, .{ .layout = .packed_no_contract });
 
         const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_ple);
-        try enc.setBufferHeld(b_hid.raw, b_hid.ownerHold().?, 0, 0);
-        try enc.setBufferHeld(b_gate.raw, b_gate.ownerHold().?, 0, 1);
-        try enc.setBufferHeld(b_norm.raw, b_norm.ownerHold().?, 0, 2);
-        try enc.setBufferHeld(b_hin.raw, b_hin.ownerHold().?, 0, 3);
-        try enc.setBufferHeld(b_w.raw, b_w.ownerHold().?, 0, 4);
-        try enc.setBufferHeld(b_hout.raw, b_hout.ownerHold().?, 0, 5);
+        try enc.setTensor(op_hid.tensor, 0);
+        try enc.setTensorReadOnly(op_gate.tensor, 1);
+        try enc.setTensorReadOnly(op_norm.tensor, 2);
+        try enc.setTensorReadOnly(op_hin.tensor, 3);
+        try enc.setTensorReadOnly(op_w.tensor, 4);
+        try enc.setTensor(op_hout.tensor, 5);
         try enc.setValue(ref.PleConvAddParams, &params, 6);
         try enc.launchThreadgroups(tt, .{ (ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqualSlices(f32, hidden_ref, b_hid.sliceAs(f32, hidden_ref.len).?);
-        try std.testing.expectEqualSlices(f32, hist_ref, b_hout.sliceAs(f32, hist_ref.len).?);
+        try op_hid.expectEqual(f32, hidden_ref);
+        try op_hout.expectEqual(f32, hist_ref);
+        try case.finish();
     }
 
     // 3. `qs_fusion_hc_comb_norm_q8_f32` (with shared expert)
@@ -3026,50 +3012,37 @@ test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) par
         };
         try ref.hcCombNormQ8Ref(res_ref, blk_out, inj, sh_out, sh_gate, nw, xn_ref, q8_ref, params);
 
-        var b_res = try ctx.allocBuffer(res_init.len * @sizeOf(f32));
-        defer b_res.deinit();
-        var b_blk = try ctx.allocBuffer(blk_out.len * @sizeOf(f32));
-        defer b_blk.deinit();
-        var b_inj = try ctx.allocBuffer(inj.len * @sizeOf(f32));
-        defer b_inj.deinit();
-        var b_sho = try ctx.allocBuffer(sh_out.len * @sizeOf(f32));
-        defer b_sho.deinit();
-        var b_shg = try ctx.allocBuffer(sh_gate.len * @sizeOf(f32));
-        defer b_shg.deinit();
-        var b_nw = try ctx.allocBuffer(nw.len * @sizeOf(f32));
-        defer b_nw.deinit();
-        var b_xn = try ctx.allocBuffer(xn_ref.len * @sizeOf(f32));
-        defer b_xn.deinit();
-        var b_q8 = try ctx.allocBuffer(q8_ref.len);
-        defer b_q8.deinit();
-        @memcpy(b_res.sliceAs(f32, res_init.len).?, res_init);
-        @memcpy(b_blk.sliceAs(f32, blk_out.len).?, blk_out);
-        @memcpy(b_inj.sliceAs(f32, inj.len).?, inj);
-        @memcpy(b_sho.sliceAs(f32, sh_out.len).?, sh_out);
-        @memcpy(b_shg.sliceAs(f32, sh_gate.len).?, sh_gate);
-        @memcpy(b_nw.sliceAs(f32, nw.len).?, nw);
-        @memset(b_xn.sliceAs(f32, xn_ref.len).?, 0);
-        @memset(b_q8.sliceAs(u8, q8_ref.len).?, 0);
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x7264_0203 });
+        defer case.deinit();
+        const op_res = try case.inout("res_hc", .float32, &.{@intCast(res_init.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = res_init } });
+        const op_blk = try case.input("blk_out", .float32, &.{@intCast(blk_out.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = blk_out } });
+        const op_inj = try case.input("inject", .float32, &.{@intCast(inj.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = inj } });
+        const op_sho = try case.input("shexp_out", .float32, &.{@intCast(sh_out.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = sh_out } });
+        const op_shg = try case.input("shexp_gate", .float32, &.{@intCast(sh_gate.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = sh_gate } });
+        const op_nw = try case.input("next_norm_w", .float32, &.{@intCast(nw.len)}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = nw } });
+        const op_xn = try case.output("out_xn", .float32, &.{@intCast(xn_ref.len)}, .{ .layout = .packed_no_contract });
+        const op_q8 = try case.output("out_q8", .uint8, &.{@intCast(q8_ref.len)}, .{ .layout = .packed_no_contract });
 
         const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_hc);
-        try enc.setBufferHeld(b_res.raw, b_res.ownerHold().?, 0, 0);
-        try enc.setBufferHeld(b_blk.raw, b_blk.ownerHold().?, 0, 1);
-        try enc.setBufferHeld(b_inj.raw, b_inj.ownerHold().?, 0, 2);
-        try enc.setBufferHeld(b_sho.raw, b_sho.ownerHold().?, 0, 3);
-        try enc.setBufferHeld(b_shg.raw, b_shg.ownerHold().?, 0, 4);
-        try enc.setBufferHeld(b_nw.raw, b_nw.ownerHold().?, 0, 5);
-        try enc.setBufferHeld(b_xn.raw, b_xn.ownerHold().?, 0, 6);
-        try enc.setBufferHeld(b_q8.raw, b_q8.ownerHold().?, 0, 7);
+        try enc.setTensor(op_res.tensor, 0);
+        try enc.setTensorReadOnly(op_blk.tensor, 1);
+        try enc.setTensorReadOnly(op_inj.tensor, 2);
+        try enc.setTensorReadOnly(op_sho.tensor, 3);
+        try enc.setTensorReadOnly(op_shg.tensor, 4);
+        try enc.setTensorReadOnly(op_nw.tensor, 5);
+        try enc.setTensor(op_xn.tensor, 6);
+        try enc.setTensor(op_q8.tensor, 7);
         try enc.setValue(ref.HcCombNormQ8Params, &params, 8);
         try enc.launchThreadgroups(tt, .{ B * 4, 1, 1 }, .{ 256, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqualSlices(f32, res_ref, b_res.sliceAs(f32, res_ref.len).?);
-        try std.testing.expectEqualSlices(f32, xn_ref, b_xn.sliceAs(f32, xn_ref.len).?);
-        try std.testing.expectEqualSlices(u8, q8_ref, b_q8.sliceAs(u8, q8_ref.len).?);
+        try op_res.expectEqual(f32, res_ref);
+        try op_xn.expectEqual(f32, xn_ref);
+        try op_q8.expectEqual(u8, q8_ref);
+        try case.finish();
     }
 }
