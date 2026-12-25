@@ -51,6 +51,7 @@ pub const INDEXING_JIT_PREAMBLE_MSL: []const u8 = gen_units.INDEXING_JIT_PREAMBL
 pub const COMPILED_JIT_PREAMBLE_MSL: []const u8 = gen_units.COMPILED_JIT_PREAMBLE_MSL;
 
 pub const HeaderInput = kg_llm.HeaderInput;
+pub const BufferSlot = kg_fusion_msl.BufferSlot;
 
 pub const Unit = struct {
     id: ?UnitId = null,
@@ -66,6 +67,8 @@ pub const Unit = struct {
     jit_reason: ?[]const u8 = null,
     is_generated: bool = false,
     is_stock_mlx: bool = false,
+    buffers: []const BufferSlot = &.{},
+    params_buffer_index: ?u32 = null,
 };
 
 /// Single-owner mapping from `quickgroup_llm.UnitMathMode` to `MathMode`.
@@ -245,6 +248,8 @@ pub const units: [static_units.len + kg_fusion_msl.units.len]Unit = blk: {
             .metal_std = fusionMetalStd(fu.metal_std),
             .aot = .precompiled,
             .is_generated = true,
+            .buffers = fu.buffers,
+            .params_buffer_index = fu.params_buffer_index,
         };
     }
     break :blk all;
@@ -290,6 +295,37 @@ pub fn get(id: UnitId) Unit {
 /// Primary (safe/default) math mode declared for `id` in `static_units`.
 pub fn primaryMode(id: UnitId) MathMode {
     return get(id).modes[0];
+}
+
+/// Comptime lookup of a generated KGDAG fusion unit by entry function name (`qs_fus__*`).
+/// Returns `null` only in host-bootstrap builds where `fusion_metal_units` is empty.
+pub fn findGeneratedUnit(comptime fn_name: [:0]const u8) ?Unit {
+    comptime {
+        @setEvalBranchQuota(2_000_000);
+        for (units) |u| {
+            if (!u.is_generated) continue;
+            if (u.fn_name) |f| {
+                if (std.mem.eql(u8, f, fn_name)) return u;
+            }
+        }
+        return null;
+    }
+}
+
+/// Comptime lookup of a named Metal buffer slot index on a generated KGDAG fusion unit.
+pub fn bufferSlot(comptime u: Unit, comptime name: []const u8) u32 {
+    comptime {
+        for (u.buffers) |b| {
+            if (std.mem.eql(u8, b.name, name)) return b.index;
+        }
+        @compileError("metal_units.bufferSlot: unknown buffer '" ++ name ++ "' on unit '" ++ u.name ++ "'");
+    }
+}
+
+/// Comptime lookup of the build-derived `Params` extern struct emitted by `qs-fusion-gen`
+/// for a generated KGDAG fusion unit (carrying `qs_kernel_abi = .generated`, #519/#111).
+pub fn FusionParams(comptime u: Unit) type {
+    return kg_fusion_msl.ParamsType(u.name);
 }
 
 /// Single-owner lookup from a `quickgroup-elem` kernel entry name to its `metal_units.Unit`

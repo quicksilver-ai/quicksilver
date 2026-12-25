@@ -65,9 +65,9 @@ A model can compose operations inside a single command buffer. This BF16 feed-fo
 fn feedForward(step: *qs.llm.Step, x: qs.Tensor, norm: qs.Tensor,
     up: qs.llm.Weight, down: qs.llm.Weight) !qs.Tensor {
     const h = try step.rmsNorm(x, norm, 1e-5);
-    const pair = try step.linear(h, up);
+    const pair = try step.linear(h, up, .{});
     const hidden = try step.gated(pair, .silu);
-    return step.add(x, try step.linear(hidden, down));
+    return step.add(x, try step.linear(hidden, down, .{}));
 }
 ```
 
