@@ -127,19 +127,22 @@ run_standalone_pkg() {
   return "$rc"
 }
 
+# Every committed packages/**/<name>, sorted. From git, not from a walk of the folders: the lanes run at the same time, and a walk stops
+# early when the other lane deletes a file in a .zig-cache. Then packages would be left out.
+package_files() {
+  local out
+  out="$(git -C "$ROOT" ls-files -- ":(glob)packages/**/$1")" || out=""
+  [ -n "$out" ] || { echo "FAIL: git lists no packages/**/$1" >&2; return 1; }
+  LC_ALL=C sort <<<"$out"
+}
+
 run_e1() {
   echo "=== E1: Standalone package builds ==="
-  local dirs=()
+  local dirs=() found
+  found="$(package_files build.zig)"
   while IFS= read -r f; do
     dirs+=("$(dirname "$f")")
-  done < <(
-    cd "$ROOT" && find packages -name build.zig \
-      -not -path '*/.zig-cache/*' \
-      -not -path '*/zig-out/*' \
-      -not -path '*/.quickpack/*' \
-      -not -path '*/zig-pkg/*' \
-      | LC_ALL=C sort
-  )
+  done <<<"$found"
 
   if [ "${#dirs[@]}" -eq 0 ]; then
     echo "FAIL E1: no packages/**/build.zig discovered" >&2
@@ -202,17 +205,11 @@ run_e2() {
   fi
 
   # 2. Per-package archive fetches for every packages/**/build.zig.zon without `../` deps.
-  local zons=()
+  local zons=() found
+  found="$(package_files build.zig.zon)"
   while IFS= read -r f; do
     zons+=("$(dirname "$f")")
-  done < <(
-    cd "$ROOT" && find packages -name build.zig.zon \
-      -not -path '*/.zig-cache/*' \
-      -not -path '*/zig-out/*' \
-      -not -path '*/.quickpack/*' \
-      -not -path '*/zig-pkg/*' \
-      | LC_ALL=C sort
-  )
+  done <<<"$found"
 
   local fetchable=()
   local non_fetchable=()
