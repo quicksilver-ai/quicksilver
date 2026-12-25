@@ -17,6 +17,10 @@ const stock_kernel = @import("stock_kernel.zig");
 
 pub const WPT_THRESHOLD: u32 = 1 << 16;
 
+/// Upper bound on total elements handled by 32-bit KGDAG index math (`base + WPT` never wraps `u32`).
+/// Larger tensors fall through cleanly to `compile_kernel.zig`'s 64-bit kernel.
+pub const MAX_CONTIG_ELEMS: u32 = std.math.maxInt(u32) - 4;
+
 /// Extra 32-bit bit-packed scalar parameters (e.g. `swiglu_oai` alpha/limit/neg_limit).
 pub const ExtraParams = struct {
     p0: u32 = 0,
@@ -121,7 +125,15 @@ fn wptFor(comptime dt: ext.DType, wide: bool) u32 {
     };
 }
 
-fn stridedWptFor(dt: ext.DType, dim0: u32, total: u32) u32 {
+fn isUnitOrBroadcast(stride: i32) bool {
+    return stride >= -1 and stride <= 1;
+}
+
+/// Picks work-per-thread along collapsed innermost axis `dim0`. Non-unit innermost strides
+/// (`|a0| > 1` or `|b0| > 1`, e.g., 2D/ND transposes) always use `wpt = 1` so each 32x32
+/// threadgroup preserves L1 cache-line locality and takes the zero-loop `ndim <= 2` fast path.
+pub fn stridedWptFor(dt: ext.DType, dim0: u32, total: u32, a0: i32, b0: i32) u32 {
+    if (!isUnitOrBroadcast(a0) or !isUnitOrBroadcast(b0)) return 1;
     if (dim0 >= WPT_THRESHOLD) return @max(@as(u32, 1), 8 / @as(u32, @intCast(dt.byteSize())));
     if (total >= WPT_THRESHOLD and dim0 >= 4) return 2;
     return 1;
@@ -291,8 +303,8 @@ pub const StridedPlan2 = struct {
 /// total elements exceed `u32` or any signed input offset exceeds `i32` (caller falls through to
 /// `compile_kernel.zig`'s 64-bit kernel).
 pub fn planUnaryStrided(dt: ext.DType, shape: []const i32, strides: []const i64, total_u64: u64) ?StridedPlan1 {
-    if (total_u64 == 0 or shape.len > 8) return null;
-    const total = std.math.cast(u32, total_u64) orelse return null;
+    if (total_u64 == 0 or total_u64 > MAX_CONTIG_ELEMS or shape.len > 8) return null;
+    const total: u32 = @intCast(total_u64);
     if (shape.len == 0) {
         return .{
             .total = total,
@@ -301,7 +313,7 @@ pub fn planUnaryStrided(dt: ext.DType, shape: []const i32, strides: []const i64,
                 .dim0 = total,
                 .dim1 = 1,
                 .rest = 1,
-                .wpt = stridedWptFor(dt, total, total),
+                .wpt = stridedWptFor(dt, total, total, 0, 0),
                 .s2 = 1,
                 .s3 = 1,
                 .s4 = 1,
@@ -335,7 +347,7 @@ pub fn planUnaryStrided(dt: ext.DType, shape: []const i32, strides: []const i64,
             .dim0 = dim0,
             .dim1 = dim1,
             .rest = rest,
-            .wpt = stridedWptFor(dt, dim0, total),
+            .wpt = stridedWptFor(dt, dim0, total, a[0], 0),
             .s2 = if (nd >= 3) @intCast(c.shape[nd - 3]) else 1,
             .s3 = if (nd >= 4) @intCast(c.shape[nd - 4]) else 1,
             .s4 = if (nd >= 5) @intCast(c.shape[nd - 5]) else 1,
@@ -364,8 +376,8 @@ pub fn planBinaryStrided(
     b_strides: []const i64,
     total_u64: u64,
 ) ?StridedPlan2 {
-    if (total_u64 == 0 or shape.len > 8) return null;
-    const total = std.math.cast(u32, total_u64) orelse return null;
+    if (total_u64 == 0 or total_u64 > MAX_CONTIG_ELEMS or shape.len > 8) return null;
+    const total: u32 = @intCast(total_u64);
 
     switch (bopt) {
         .ScalarScalar, .ScalarVector, .VectorScalar => {
@@ -381,7 +393,7 @@ pub fn planBinaryStrided(
                     .dim0 = total,
                     .dim1 = 1,
                     .rest = 1,
-                    .wpt = stridedWptFor(dt, total, total),
+                    .wpt = stridedWptFor(dt, total, total, a0, b0),
                     .s2 = 1,
                     .s3 = 1,
                     .s4 = 1,
@@ -441,7 +453,7 @@ pub fn planBinaryStrided(
             .dim0 = dim0,
             .dim1 = dim1,
             .rest = rest,
-            .wpt = stridedWptFor(dt, dim0, total),
+            .wpt = stridedWptFor(dt, dim0, total, a[0], b[0]),
             .s2 = if (nd >= 3) @intCast(c.shape[nd - 3]) else 1,
             .s3 = if (nd >= 4) @intCast(c.shape[nd - 4]) else 1,
             .s4 = if (nd >= 5) @intCast(c.shape[nd - 5]) else 1,

@@ -13,9 +13,9 @@ struct MlxElemContigCore {
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_GRID3_ATTRS
+        QS_METAL_GRID1_ATTRS
     ) {
-        const qs_u32 idx = QS_GRID3_X();
+        const qs_u32 idx = QS_GRID1_X();
         if (idx >= p.qs__op_total_elems) return;
         typename Binding::Coord coord;
         coord.row_idx = idx;
@@ -34,20 +34,18 @@ struct MlxElemContigCore {
 
 // Multi-element-per-thread contiguous 1D schedule (matches MLX `unary_v<..., WorkPerThread<T>::n>`
 // and `binary_vv<..., WorkPerThread<T>::n>`: WPT = 4 for bf16/f16, WPT = 2 for f32).
+// Host enforces `total_elems <= UINT32_MAX - 4` so `base + WPT` never wraps 32-bit unsigned arithmetic.
 struct MlxElemContigWideCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_GRID3_ATTRS
+        QS_METAL_GRID1_ATTRS
     ) {
         typedef typename Binding::store_t Store;
         constexpr qs_u32 WPT = Store::WPT;
-        const qs_u32 tid = QS_GRID3_X();
         const qs_u32 total = p.qs__op_total_elems;
-        const qs_u64 base64 = (qs_u64)tid * (qs_u64)WPT;
-        if (base64 >= (qs_u64)total) return;
-        const qs_u32 base = (qs_u32)base64;
+        const qs_u32 base = QS_GRID1_X() * WPT;
         typename Binding::Coord coord;
         coord.row_idx = 0u;
         coord.col_idx = 0u;
@@ -58,7 +56,7 @@ struct MlxElemContigWideCore {
         coord.warp_idx = 0u;
         coord.row_len = total;
         coord.head_idx = 0u;
-        if ((qs_u64)(total - base) < (qs_u64)WPT) {
+        if (base + WPT > total) {
             for (qs_u32 i = 0u; base + i < total; ++i) {
                 const qs_u32 idx = base + i;
                 coord.row_idx = idx;
@@ -81,8 +79,9 @@ struct MlxElemContigWideCore {
 };
 
 // General 1D..8D strided and broadcast 3D-grid schedule using composable `src_index` / `dst_index`
-// (`NodeRole.index_map`) hooks. Zero divisions for collapsed ndim <= 3; decomposes `gz` once per
-// thread for ndim in 4..8 and amortizes across `wpt` elements along the innermost axis `dim0`.
+// (`NodeRole.index_map`) hooks. Fast path for collapsed `ndim <= 2 && wpt == 1` passes compile-time
+// `row_len = 2u` so higher-dim loads/arithmetic fold away; `ndim > 3` uses a single-divide loop
+// to keep register pressure low, and `wpt > 1` steps offsets incrementally along `dim0`.
 struct MlxElemStridedCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -90,41 +89,92 @@ struct MlxElemStridedCore {
         QS_PARAM_REF(Params) p
         QS_METAL_GRID3_ATTRS
     ) {
+        const qs_u32 gx_raw = QS_GRID3_X();
+        const qs_u32 gy = QS_GRID3_Y();
+        const qs_u32 gz = QS_GRID3_Z();
         const qs_u32 wpt = p.qs__op_wpt;
         const qs_u32 dim0 = p.qs__op_dim0;
         const qs_u32 dim1 = p.qs__op_dim1;
-        const qs_u64 gx64 = (qs_u64)QS_GRID3_X() * (qs_u64)wpt;
-        const qs_u32 gy = QS_GRID3_Y();
-        const qs_u32 gz = QS_GRID3_Z();
-        if (gx64 >= (qs_u64)dim0 || gy >= dim1 || gz >= p.qs__op_rest) return;
-        const qs_u32 gx_base = (qs_u32)gx64;
         const qs_u32 ndim = p.qs__op_ndim;
 
-        typename Binding::Coord idx_coord;
-        idx_coord.row_idx = gx_base;
-        idx_coord.col_idx = gy;
-        idx_coord.row_len = ndim;
-        if (ndim <= 3u) {
-            idx_coord.k_idx = gz;
+        if (ndim <= 2u && wpt == 1u) {
+            if (gx_raw >= dim0 || gy >= dim1) return;
+            typename Binding::Coord idx_coord;
+            idx_coord.row_idx = gx_raw;
+            idx_coord.col_idx = gy;
+            idx_coord.k_idx = 0u;
             idx_coord.batch_idx = 0u;
             idx_coord.group_idx = 0u;
             idx_coord.lane_idx = 0u;
             idx_coord.warp_idx = 0u;
+            idx_coord.row_len = 2u;
             idx_coord.head_idx = 0u;
-        } else {
-            qs_u32 rem = gz;
-            idx_coord.k_idx = rem % p.qs__op_s2;
-            rem /= p.qs__op_s2;
-            idx_coord.batch_idx = rem % p.qs__op_s3;
-            rem /= p.qs__op_s3;
-            idx_coord.group_idx = (ndim > 4u) ? (rem % p.qs__op_s4) : 0u;
-            if (ndim > 4u) rem /= p.qs__op_s4;
-            idx_coord.lane_idx = (ndim > 5u) ? (rem % p.qs__op_s5) : 0u;
-            if (ndim > 5u) rem /= p.qs__op_s5;
-            idx_coord.warp_idx = (ndim > 6u) ? (rem % p.qs__op_s6) : 0u;
-            if (ndim > 6u) rem /= p.qs__op_s6;
-            idx_coord.head_idx = (ndim > 7u) ? rem : 0u;
+            const qs_i32 a_off = Binding::eval_src_index((qs_i32)0, b, p, idx_coord);
+            const qs_i32 b_off = Binding::eval_dst_index((qs_i32)0, b, p, idx_coord);
+            typename Binding::Coord op_coord;
+            op_coord.row_idx = gy * dim0 + gx_raw;
+            op_coord.col_idx = (qs_u32)a_off;
+            op_coord.k_idx = (qs_u32)b_off;
+            op_coord.batch_idx = 0u;
+            op_coord.group_idx = 0u;
+            op_coord.lane_idx = 0u;
+            op_coord.warp_idx = 0u;
+            op_coord.row_len = dim0;
+            op_coord.head_idx = 0u;
+            const auto v = Binding::eval_in(b, p, op_coord);
+            (void)Binding::eval_store(v, b, p, op_coord);
+            return;
         }
+
+        const qs_u32 gx_base = gx_raw * wpt;
+        if (gx_base >= dim0 || gy >= dim1 || gz >= p.qs__op_rest) return;
+
+        typename Binding::Coord idx_coord;
+        idx_coord.row_idx = gx_base;
+        idx_coord.col_idx = gy;
+        idx_coord.k_idx = 0u;
+        idx_coord.batch_idx = 0u;
+        idx_coord.group_idx = 0u;
+        idx_coord.lane_idx = 0u;
+        idx_coord.warp_idx = 0u;
+        idx_coord.row_len = ndim;
+        idx_coord.head_idx = 0u;
+        if (ndim == 3u) {
+            idx_coord.k_idx = gz;
+        } else if (ndim > 3u) {
+            qs_u32 rem = gz;
+            for (qs_u32 d = 2u; d < ndim; ++d) {
+                qs_u32 dim_d = 1u;
+                if (d == 2u) dim_d = p.qs__op_s2;
+                else if (d == 3u) dim_d = p.qs__op_s3;
+                else if (d == 4u) dim_d = p.qs__op_s4;
+                else if (d == 5u) dim_d = p.qs__op_s5;
+                else if (d == 6u) dim_d = p.qs__op_s6;
+                const qs_u32 c_d = (d + 1u == ndim) ? rem : (rem % dim_d);
+                if (d + 1u < ndim) rem /= dim_d;
+                if (d == 2u) idx_coord.k_idx = c_d;
+                else if (d == 3u) idx_coord.batch_idx = c_d;
+                else if (d == 4u) idx_coord.group_idx = c_d;
+                else if (d == 5u) idx_coord.lane_idx = c_d;
+                else if (d == 6u) idx_coord.warp_idx = c_d;
+                else idx_coord.head_idx = c_d;
+            }
+        }
+
+        const qs_i32 a_base = Binding::eval_src_index((qs_i32)0, b, p, idx_coord);
+        const qs_i32 b_base = Binding::eval_dst_index((qs_i32)0, b, p, idx_coord);
+        typename Binding::Coord step_coord;
+        step_coord.row_idx = 1u;
+        step_coord.col_idx = 0u;
+        step_coord.k_idx = 0u;
+        step_coord.batch_idx = 0u;
+        step_coord.group_idx = 0u;
+        step_coord.lane_idx = 0u;
+        step_coord.warp_idx = 0u;
+        step_coord.row_len = 1u;
+        step_coord.head_idx = 0u;
+        const qs_u32 a_step = (qs_u32)Binding::eval_src_index((qs_i32)0, b, p, step_coord);
+        const qs_u32 b_step = (qs_u32)Binding::eval_dst_index((qs_i32)0, b, p, step_coord);
 
         const qs_u32 out_base = (gz * dim1 + gy) * dim0 + gx_base;
         typename Binding::Coord op_coord;
@@ -137,15 +187,16 @@ struct MlxElemStridedCore {
 
         const qs_u32 rem_x = dim0 - gx_base;
         const qs_u32 count = (rem_x < wpt) ? rem_x : wpt;
+        qs_u32 a_cur = (qs_u32)a_base;
+        qs_u32 b_cur = (qs_u32)b_base;
         for (qs_u32 i = 0u; i < count; ++i) {
-            idx_coord.row_idx = gx_base + i;
-            const qs_i32 a_off = Binding::eval_src_index((qs_i32)0, b, p, idx_coord);
-            const qs_i32 b_off = Binding::eval_dst_index((qs_i32)0, b, p, idx_coord);
             op_coord.row_idx = out_base + i;
-            op_coord.col_idx = (qs_u32)a_off;
-            op_coord.k_idx = (qs_u32)b_off;
+            op_coord.col_idx = a_cur;
+            op_coord.k_idx = b_cur;
             const auto v = Binding::eval_in(b, p, op_coord);
             (void)Binding::eval_store(v, b, p, op_coord);
+            a_cur += a_step;
+            b_cur += b_step;
         }
     }
 };

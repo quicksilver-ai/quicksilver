@@ -114,6 +114,9 @@ typedef atomic_uint        qs_atomic_u32;
     , uint  qs_sgi    [[simdgroup_index_in_threadgroup]]
 #define QS_METAL_MIN_TIDX_PASS_ATTRS , qs_tgid3, qs_tflat, qs_lane, qs_sgi
 // Exact-attribute Metal parameter macros for verbatim-AIR portable kernels (empty on CUDA/HIP).
+#define QS_METAL_GRID1_ATTRS \
+    , uint qs_gid1 [[thread_position_in_grid]]
+#define QS_METAL_GRID1_PASS_ATTRS , qs_gid1
 #define QS_METAL_GRID2_ATTRS \
     , uint2 qs_gid2 [[thread_position_in_grid]]
 #define QS_METAL_GRID3_ATTRS \
@@ -148,6 +151,7 @@ typedef atomic_uint        qs_atomic_u32;
 #define QS_BLOCK_DIM_Y()      (qs_lsize3.y)
 #define QS_HW_LANE_ID()       (qs_lane)
 #define QS_HW_WARP_ID()       (qs_sgi)
+#define QS_GRID1_X()          (qs_gid1)
 #define QS_GRID2_X()          (qs_gid2.x)
 #define QS_GRID2_Y()          (qs_gid2.y)
 #define QS_GRID3_X()          (qs_gid3.x)
@@ -257,6 +261,8 @@ typedef qs_u32             qs_atomic_u32;
 #define QS_METAL_MIN_PASS_ATTRS
 #define QS_METAL_MIN_TIDX_ATTRS
 #define QS_METAL_MIN_TIDX_PASS_ATTRS
+#define QS_METAL_GRID1_ATTRS
+#define QS_METAL_GRID1_PASS_ATTRS
 #define QS_METAL_GRID2_ATTRS
 #define QS_METAL_GRID3_ATTRS
 #define QS_METAL_GRID3_PASS_ATTRS
@@ -265,6 +271,7 @@ typedef qs_u32             qs_atomic_u32;
 #define QS_METAL_TG1_LANE_ATTRS
 #define QS_METAL_TG2_LANE_ATTRS
 #define QS_METAL_TG3_LANE_ATTRS
+#define QS_GRID1_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_GRID2_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_GRID2_Y()          (QS_BLOCK_IDX_Y() * QS_BLOCK_DIM_Y() + QS_THREAD_IDX_Y())
 #define QS_GRID3_X()          (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())

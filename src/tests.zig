@@ -16277,6 +16277,19 @@ test "compile_fuse (#1351): prebuilt activation chain matcher and stock_binary r
     const flip_str = [_]i64{ -96, -48, -24, -12, -6, -3, -1 };
     const fp = qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &flip_shp, &flip_str, 192) orelse return error.ExpectedPlan;
     try std.testing.expectEqual(@as(i32, -1), fp.params.a0);
+    // Transposed 2D inputs (non-unit innermost stride) select wpt=1; unit/broadcast inputs keep wide wpt.
+    const trans_shp = [_]i32{ 2048, 2560 };
+    const trans_str = [_]i64{ 1, 2048 };
+    const bcast_str = [_]i64{ 0, 1 };
+    const tp1 = qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &trans_shp, &trans_str, 2048 * 2560) orelse return error.ExpectedPlan;
+    try std.testing.expectEqual(@as(u32, 1), tp1.params.wpt);
+    const tp2 = qs.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .General, &trans_shp, &trans_str, &bcast_str, 2048 * 2560) orelse return error.ExpectedPlan;
+    try std.testing.expectEqual(@as(u32, 1), tp2.params.wpt);
+    const svp = qs.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .ScalarVector, &.{ 2048, 9216 }, &.{ 0, 0 }, &.{ 9216, 1 }, 2048 * 9216) orelse return error.ExpectedPlan;
+    try std.testing.expectEqual(@as(u32, 4), svp.params.wpt);
+    const s4p = qs.mlx.kgdag_compiled.planBinaryStrided(.bfloat16, .General, &.{ 16, 8, 64, 64 }, &.{ 32768, 64, 512, 1 }, &.{ 0, 4096, 64, 1 }, 16 * 8 * 64 * 64) orelse return error.ExpectedPlan;
+    try std.testing.expectEqual(@as(u32, 2), s4p.params.wpt);
+    try std.testing.expectEqual(@as(?qs.mlx.kgdag_compiled.StridedPlan1, null), qs.mlx.kgdag_compiled.planUnaryStrided(.bfloat16, &.{}, &.{}, @as(u64, qs.mlx.kgdag_compiled.MAX_CONTIG_ELEMS) + 1));
 }
 
 test "#1369: captureStart / captureStop route through hal.VTable and QsBackendVTable C bridge" {

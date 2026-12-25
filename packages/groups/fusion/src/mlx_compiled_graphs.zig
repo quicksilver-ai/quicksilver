@@ -386,9 +386,10 @@ fn sameTypeSlot(comptime vt: c.ValueType) c.SlotContract {
     };
 }
 
-fn initMapGrid3(
+fn initMap(
     comptime id: []const u8,
     comptime nc: c.NodeContract,
+    comptime metal_attrs: c.MetalAttrProfile,
     comptime idx_slots: tree.MapIndexSlots,
     comptime map_slots: tree.MapSlots,
     comptime map_slot_contracts: tree.MapSlotContracts,
@@ -401,7 +402,7 @@ fn initMapGrid3(
                 ROOT_CONSTRAINTS,
                 0,
                 &.{},
-                .grid_3d,
+                metal_attrs,
                 .metal3_2,
                 refCore,
                 METAL_ONLY_BACKEND,
@@ -450,9 +451,10 @@ fn makeUnaryGraph(
     const graph_id = if (variant) |v| mlx_ref.unaryContigGraphId(chain, v, dt) else mlx_ref.unaryStridedGraphId(chain, dt);
     const core = if (variant) |v| coreContract(v, vt, vt) else stridedCoreContract(vt, vt);
     const idx_slots = if (signed) IDX_SLOTS_1 else tree.MapIndexSlots.none;
-    return initMapGrid3(
+    return initMap(
         graph_id,
         core,
+        if (signed) .grid_3d else .grid_1d,
         idx_slots,
         .{ .in = &load_node, .store = storePtr(dt) },
         .{ .in = slot_contract, .store = slot_contract },
@@ -495,9 +497,10 @@ fn makeBinaryGatedGraph(
     const graph_id = if (variant) |v| mlx_ref.binaryContigGraphId(chain.id, v, dt) else mlx_ref.binaryStridedGraphId(chain.id, dt);
     const core = if (variant) |v| coreContract(v, vt, vt) else stridedCoreContract(vt, vt);
     const idx_slots = if (signed) IDX_SLOTS_2 else tree.MapIndexSlots.none;
-    return initMapGrid3(
+    return initMap(
         graph_id,
         core,
+        if (signed) .grid_3d else .grid_1d,
         idx_slots,
         .{ .in = &load_node, .store = storePtr(dt) },
         .{ .in = slot_contract, .store = slot_contract },
@@ -628,9 +631,10 @@ fn makeSwigluF32Graph(
     const graph_id = if (variant) |v| mlx_ref.binaryContigGraphId("swiglu_f32", v, dt) else mlx_ref.binaryStridedGraphId("swiglu_f32", dt);
     const core = if (variant) |v| coreContract(v, vt, vt) else stridedCoreContract(vt, vt);
     const idx_slots = if (signed) IDX_SLOTS_2 else tree.MapIndexSlots.none;
-    return initMapGrid3(
+    return initMap(
         graph_id,
         core,
+        if (signed) .grid_3d else .grid_1d,
         idx_slots,
         .{ .in = &load_node, .store = storePtr(dt) },
         .{ .in = in_slot, .store = out_slot },
@@ -677,9 +681,10 @@ fn makeSwigluOaiGraph(
     const graph_id = if (variant) |v| mlx_ref.binaryContigGraphId("swiglu_oai", v, dt) else mlx_ref.binaryStridedGraphId("swiglu_oai", dt);
     const core = if (variant) |v| coreContract(v, vt, vt) else stridedCoreContract(vt, vt);
     const idx_slots = if (signed) IDX_SLOTS_2 else tree.MapIndexSlots.none;
-    return initMapGrid3(
+    return initMap(
         graph_id,
         core,
+        if (signed) .grid_3d else .grid_1d,
         idx_slots,
         .{ .in = &load_node, .store = storePtr(dt) },
         .{ .in = slot_contract, .store = slot_contract },
@@ -734,9 +739,10 @@ fn makeGdnGGraph(comptime pair: mlx_ref.GdnDTypePair) tree.Graph {
         .supports_load_before_prologue = false,
     };
     const out_slot = comptime sameTypeSlot(VT_F32);
-    return initMapGrid3(
+    return initMap(
         mlx_ref.gdnGGraphId(pair),
         coreContract(.v, VT_F32, VT_F32),
+        .grid_1d,
         tree.MapIndexSlots.none,
         .{ .in = &load_node, .store = &store_f32 },
         .{ .in = in_slot, .store = out_slot },
@@ -807,9 +813,10 @@ fn makeGdnGBetaGraph(comptime pair: mlx_ref.GdnDTypePair) tree.Graph {
         .operand_constraints = SLOT_CONSTRAINTS,
         .supports_load_before_prologue = false,
     };
-    return initMapGrid3(
+    return initMap(
         mlx_ref.gdnGBetaGraphId(pair),
         coreContract(.v, VT_F32, VT_F32),
+        .grid_1d,
         tree.MapIndexSlots.none,
         .{ .in = &load_node, .store = &g_store_with_beta },
         .{ .in = in_slot, .store = out_slot },

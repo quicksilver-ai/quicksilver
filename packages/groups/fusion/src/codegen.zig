@@ -980,12 +980,14 @@ pub fn emitDeviceKernelBody(
         .full => "QS_METAL_ATTRS",
         .minimal => "QS_METAL_MIN_ATTRS",
         .minimal_tidx => "QS_METAL_MIN_TIDX_ATTRS",
+        .grid_1d => "QS_METAL_GRID1_ATTRS",
         .grid_3d => "QS_METAL_GRID3_ATTRS",
     };
     const metal_pass_attrs = switch (metal_attr_profile) {
         .full => "QS_METAL_PASS_ATTRS",
         .minimal => "QS_METAL_MIN_PASS_ATTRS",
         .minimal_tidx => "QS_METAL_MIN_TIDX_PASS_ATTRS",
+        .grid_1d => "QS_METAL_GRID1_PASS_ATTRS",
         .grid_3d => "QS_METAL_GRID3_PASS_ATTRS",
     };
     try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    {s}\n) {{\n", .{
@@ -1343,6 +1345,13 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_native_f16, qs__tg_buf_f16, 16u) __attribute__((aligned(16)));") != null);
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, "qs__tg_smem") == null);
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, ", qs__tg_sg_cnt, qs__tg_sort_cnt, qs__tg_warp_e, qs__tg_buf_bf16, qs__tg_buf_f16 QS_METAL_MIN_TIDX_PASS_ATTRS);") != null);
+
+        var grid1_root = graphs.graph_smoke_map_identity.single;
+        grid1_root.map.metal_attrs = .grid_1d;
+        const grid1_body = try emitDeviceKernelBody(std.testing.allocator, grid1_root, full_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(grid1_body);
+        try std.testing.expect(std.mem.indexOf(u8, grid1_body, "QS_METAL_GRID1_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, grid1_body, "QS_METAL_GRID1_PASS_ATTRS") != null);
 
         var grid3_root = graphs.graph_smoke_map_identity.single;
         grid3_root.map.metal_attrs = .grid_3d;

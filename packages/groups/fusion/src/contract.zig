@@ -126,6 +126,8 @@ pub const MetalAttrProfile = enum {
     minimal,
     /// Minimal + hardware flat threadgroup index (`QS_METAL_MIN_TIDX_ATTRS`: tgid3, tflat, lane, sgi).
     minimal_tidx,
+    /// 1D global grid position only (`QS_METAL_GRID1_ATTRS`: `uint qs_gid1 [[thread_position_in_grid]]`).
+    grid_1d,
     /// 3D global grid position only (`QS_METAL_GRID3_ATTRS`: `uint3 qs_gid3 [[thread_position_in_grid]]`).
     grid_3d,
 };

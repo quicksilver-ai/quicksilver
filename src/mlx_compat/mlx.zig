@@ -9972,7 +9972,8 @@ fn runKgdagUnary(kind: kgdag_compiled.UnaryKind, in0: *ArrayBox, target_dt: ext.
     }
     const in_layout = ab.layout();
     if (in_layout.flags.contiguous and !layoutHasNegativeStride(in_layout)) {
-        const total = std.math.cast(u32, in_layout.data_size) orelse return ext.Error.InvalidShape;
+        if (in_layout.data_size > kgdag_compiled.MAX_CONTIG_ELEMS) return ext.Error.InvalidShape;
+        const total: u32 = @intCast(in_layout.data_size);
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.UnaryKind, dt: ext.DType, st: ext.Tensor, tot: u32) ext.Error!void {
                 try kgdag_compiled.encodeUnaryContig(ctx, enc, k, dt, st, outs[0].outputTensor(), tot);
@@ -10025,7 +10026,8 @@ fn runKgdagBinary(
     const has_neg = layoutHasNegativeStride(la) or layoutHasNegativeStride(lb);
     const bopt: stock_binary.BinaryOpType = if (has_neg) .General else stock_binary.get_binary_op_type(binaryLayout(la), binaryLayout(lb));
     if (bopt == .VectorVector) {
-        const total = std.math.cast(u32, la.data_size) orelse return ext.Error.InvalidShape;
+        if (la.data_size > kgdag_compiled.MAX_CONTIG_ELEMS) return ext.Error.InvalidShape;
+        const total: u32 = @intCast(la.data_size);
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, k: kgdag_compiled.BinaryKind, d: ext.DType, at: ext.Tensor, bt: ext.Tensor, tot: u32, ex: kgdag_compiled.ExtraParams) ext.Error!void {
                 try kgdag_compiled.encodeBinaryContig(ctx, enc, k, d, at, bt, outs[0].outputTensor(), tot, ex);
