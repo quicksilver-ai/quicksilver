@@ -1,0 +1,150 @@
+# quickbatch
+
+quickbatch decides which requests a language model works on in its next step. It lets many requests share the model, splits long prompts into parts, and keeps the cache memory inside a limit.
+
+## When to use it
+
+Use it when you write your own serving loop. You ask for a plan, run the plan on your model, and report the result.
+
+Do not use it if you want a finished server. [quickserve](../quickserve/README.md) has one, and its engine [quickengine](../quickengine/README.md) does its own batching without this package. quickbatch runs no model and does not use the GPU.
+
+## Example
+
+Add the package to `build.zig.zon`, then import its module in `build.zig`. The [package overview](../README.md#use-a-package-from-your-project) shows both files in full.
+
+```zig
+// build.zig.zon, in .dependencies
+.quickbatch = .{ .path = "../quicksilver/packages/quickbatch" },
+
+// build.zig
+const quickbatch = b.dependency("quickbatch", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("quickbatch", quickbatch.module("quickbatch"));
+```
+
+```zig
+const std = @import("std");
+const quickbatch = @import("quickbatch");
+
+pub fn main(init: std.process.Init) !void {
+    var scheduler = try quickbatch.Scheduler.init(init.gpa, .{
+        .total_kv_pages = 64,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    });
+    defer scheduler.deinit();
+
+    const long: [40]i32 = @splat(7);
+    try scheduler.submit(.{ .request_id = 1, .prompt_tokens = &long, .max_new_tokens = 3 });
+    try scheduler.submit(.{ .request_id = 2, .prompt_tokens = &.{ 1, 2, 3 }, .max_new_tokens = 2 });
+
+    var produced = [_]u32{ 0, 0, 0 }; // by request id
+    const wanted = [_]u32{ 0, 3, 2 };
+    while (true) {
+        const plan = try scheduler.planNextStep();
+        switch (plan.stepKind()) {
+            .idle => break,
+            .prefill_chunk => for (plan.slice()) |item| {
+                std.debug.print("step {d}: prefill request {d}, {d} tokens\n", .{ plan.step_id, item.request_id, item.token_count });
+                // Run the model on these prompt tokens here.
+                try scheduler.commitPrefill(item.slot_handle, item.token_count, 0);
+            },
+            .decode_batch => for (plan.slice()) |item| {
+                const token: i32 = 42; // Sample the next token here.
+                produced[item.request_id] += 1;
+                const done = produced[item.request_id] == wanted[item.request_id];
+                std.debug.print("step {d}: decode request {d}{s}\n", .{ plan.step_id, item.request_id, if (done) ", done" else "" });
+                _ = try scheduler.commitDecode(item.slot_handle, &.{token}, done, 0);
+            },
+        }
+    }
+}
+```
+
+It prints:
+
+```text
+step 1: prefill request 1, 40 tokens
+step 1: prefill request 2, 3 tokens
+step 2: decode request 1
+step 2: decode request 2
+step 3: decode request 1
+step 3: decode request 2, done
+step 4: decode request 1, done
+```
+
+### From C
+
+Build the library in `packages/quickbatch`. The command writes the header and the library to the folder after `--prefix`.
+
+```sh
+zig build --prefix ~/quickbatch
+```
+
+```c
+// main.c
+#include <stdio.h>
+#include "quickbatch.h"
+
+int main(void) {
+    QbSchedulerConfig config;
+    qb_scheduler_config_default(&config);
+    config.bytes_per_page = 1024;
+    config.state_kinds = QB_STATE_ATTENTION_ONLY;
+    QbScheduler *scheduler = qb_scheduler_create(&config);
+    if (!scheduler) { fprintf(stderr, "%s\n", qb_last_error()); return 1; }
+
+    int32_t prompt[] = {1, 2, 3};
+    QbSubmitRequest request = {.request_id = 1, .prompt_tokens = prompt, .prompt_len = 3,
+                               .max_new_tokens = 2, .priority = QB_PRIORITY_NORMAL};
+    if (qb_scheduler_submit(scheduler, &request) != QB_OK) { fprintf(stderr, "%s\n", qb_last_error()); return 1; }
+
+    QbStepPlan plan;
+    if (qb_scheduler_plan_step(scheduler, &plan) != QB_OK) { fprintf(stderr, "%s\n", qb_last_error()); return 1; }
+    printf("prefill step: %d, requests: %u, tokens: %u\n",
+           plan.kind == QB_STEP_PREFILL_CHUNK, plan.item_count, plan.items[0].token_count);
+
+    qb_scheduler_destroy(scheduler);
+    return 0;
+}
+```
+
+```sh
+$ zig cc main.c -I ~/quickbatch/include ~/quickbatch/lib/libquickbatch.a -o demo && ./demo
+prefill step: 1, requests: 1, tokens: 3
+```
+
+[include/quickbatch.h](include/quickbatch.h) declares every C function. After a failed call, `qb_last_error()` returns the reason.
+
+## Main types
+
+| Name | What it does |
+| --- | --- |
+| [`Scheduler`](src/scheduler.zig) | Takes requests (`submit`), makes plans (`planNextStep`) and records results (`commitPrefill`, `commitDecode`). `cancel` removes a request. |
+| [`SchedulerConfig`](src/scheduler.zig) | Batch size, number and size of cache pages, and length of a prompt part. |
+| [`StepPlan`, `StepItem`](src/scheduler.zig) | One step: idle, prompt parts, or one decode step for up to 64 requests. |
+| [`Bill`](src/scheduler.zig) | The memory that a request needs, compared with what is free. |
+| [`SlotPool`](src/slot_pool.zig) | The slots and cache pages behind the scheduler. |
+
+## How it works
+
+- A request waits until a slot and enough cache pages are free. Requests with a higher priority usually go first, and a request that waits for a long time moves up. While another prompt is being processed, a short prompt can go before both.
+- Prompts are processed in parts. Between two parts, the scheduler gives running requests decode steps, so they do not stall.
+- When a request ends, its full cache pages stay available until the memory is needed. A later request with the same start reuses them and has less prompt work. A model with recurrent state can reuse them only where you recorded a checkpoint.
+
+The page rules come from [quickcache](../quickcache/README.md).
+
+## Errors and limits
+
+| Error | Cause |
+| --- | --- |
+| `InvalidConfig` | `bytes_per_page` or `state_kinds` is missing, a size is 0, the batch size is above 64, or `decode_share_bps` is above 9000. |
+| `RefusedMemory` | The request does not fit, even in an empty pool. Shorten it, add pages, or raise `memory_budget_bytes` if you set it. |
+| `DuplicateRequestId` | A request with this number is waiting or running. |
+| `StaleHandle` | The plan is old: the request ended or was cancelled. |
+| `WrongThread` | One thread owns a scheduler. Make every call from that thread. |
+
+## Test and dependents
+
+Run `zig build quickbatch-test -Dprecompile-metal=false` in the repository root.
+
+quickbatch needs [quickcache](../quickcache/README.md), [qslifecycle](../qslifecycle/README.md) and [quickdevice](../quickdevice/README.md), from which it takes only the error handling of the C interface. No other package in this repository uses it yet.

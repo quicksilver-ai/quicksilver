@@ -1,0 +1,142 @@
+# Packages
+
+Quicksilver runs large language models on GPUs. It is written in Zig. This folder holds its packages: command-line tools, and libraries that you can use in your own program. Each package has a README with a complete example.
+
+## Which package do I need?
+
+- To serve an existing model, start with [quickserve](quickserve/README.md).
+- To serve a model that you wrote, start with [quickengine](quickengine/README.md).
+- To use one library in your own program, pick it from the table.
+
+| Package | What it does | Use it from |
+| --- | --- | --- |
+| [quickpack](quickpack/README.md) | `qpk`, the package manager. It installs GPU backends, kernels, engines and model weights into a project. | Command line |
+| [quickserve](quickserve/README.md) | `qsrv`, the server. It serves one model over an HTTP interface that follows OpenAI's. | Command line |
+| [quickdevice](quickdevice/README.md) | Detects the GPU and picks the matching recipe, a YAML file with settings for one kind of device. | Command line, Zig, C |
+| [quickengine](quickengine/README.md) | Turns a model you write into an engine that `qsrv` can run. | Zig, C |
+| [quickbatch](quickbatch/README.md) | Decides which requests run in the next model step. | Zig, C |
+| [quickcache](quickcache/README.md) | Tracks which cache pages each sequence owns and which can be shared. | Zig |
+| [quickdraft](quickdraft/README.md) | Guesses several tokens ahead and checks the guesses against the model. | Zig, C |
+| [quicktok](quicktok/README.md) | Turns text into tokens and back, and renders chat templates. | Zig |
+| [quickstream](quickstream/README.md) | Cleans up streamed text, and plans which weights to load next. | Zig |
+| [quickformats](quickformats/README.md) | Reads GGUF and Safetensors files and converts number formats on the CPU. | Zig |
+| [quickquant](quickquant/README.md) | Makes model weights smaller, and measures the error. | Command line, Zig |
+| [quickweights](quickweights/README.md) | Checks the axis order of weight tensors when you compile. | Zig |
+| [backends](backends/README.md) | Drivers for one GPU interface each: Metal, CUDA, HIP and RDNA 4. | `qpk` |
+| [groups](groups/README.md) | GPU kernels, grouped by what they compute. | Zig |
+| [mlx_stock_metal](mlx_stock_metal/README.md) | Unchanged source files from MLX, mostly Metal kernels. | Zig |
+
+These small packages support the others:
+
+| Package | What it does |
+| --- | --- |
+| [fsopen](fsopen/README.md) | Opens and replaces files with strict rules for paths, links and size. |
+| [qsyaml](qsyaml/README.md) | Reads a small, strict part of YAML. |
+| [qsenv](qsenv/README.md) | Reads the environment variables of Quicksilver. |
+| [qslifecycle](qslifecycle/README.md) | Gives out handles that become invalid when the object is gone. |
+| [quickterm](quickterm/README.md) | Asks the user to pick an item from a list. |
+| [qsgate](qsgate/README.md) | Finds memory bugs on error paths, in tests. |
+
+## Use a package from your project
+
+You need Zig 0.17.1 and a copy of this repository. The example assumes that the copy is in `../quicksilver`.
+
+A package with its own `build.zig.zon` can be a dependency on its own. This is the case for qsyaml:
+
+```zig
+// build.zig.zon
+.{
+    .name = .demo,
+    .version = "0.1.0",
+    .fingerprint = 0xd642dfa0234e2987,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .dependencies = .{
+        .qsyaml = .{ .path = "../quicksilver/packages/qsyaml" },
+    },
+}
+```
+
+```zig
+// build.zig
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const qsyaml = b.dependency("qsyaml", .{ .target = target, .optimize = optimize });
+
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "qsyaml", .module = qsyaml.module("qsyaml") }},
+        }),
+    });
+    b.installArtifact(exe);
+    b.step("run", "Run the demo").dependOn(&b.addRunArtifact(exe).step);
+}
+```
+
+Copy `main.zig` from the [qsyaml README](qsyaml/README.md#example) into the same folder and run `zig build run`. For another package, replace `qsyaml` in both files.
+
+If you change `.name`, the build stops and prints a new fingerprint. Copy it into `.fingerprint`.
+
+quicktok, quickformats, quickquant, quickweights and mlx_stock_metal have no `build.zig.zon`. Depend on the whole repository instead and take the module from it:
+
+```zig
+// build.zig.zon, in .dependencies
+.quicksilver = .{ .path = "../quicksilver" },
+
+// build.zig
+const quicksilver = b.dependency("quicksilver", .{ .target = target, .optimize = optimize, .@"precompile-metal" = false });
+exe.root_module.addImport("quickformats", quicksilver.module("quickformats"));
+```
+
+`precompile-metal = false` skips the GPU kernels, which these packages do not need. For quicktok, first download the tokenizer code, as the [quicktok README](quicktok/README.md) describes.
+
+## How the packages depend on each other
+
+An arrow points to a package that is needed. Solid arrows come from the `build.zig.zon` files. Dotted arrows are packages that the build file includes by path.
+
+```mermaid
+flowchart LR
+    quickserve --> quickpack
+    quickserve --> quickdevice
+    quickserve --> qslifecycle
+    quickserve --> fsopen
+    quickserve --> qsyaml
+    quickserve --> qsenv
+    quickserve --> quickterm
+    quickserve -.-> quickengine
+    quickserve -.-> quickstream
+    quickserve -.-> quicktok
+    quickpack --> quickdevice
+    quickpack --> fsopen
+    quickpack --> qsyaml
+    quickpack --> qsenv
+    quickpack --> qsgate
+    quickpack --> quickterm
+    quickdevice --> fsopen
+    quickdevice --> qsyaml
+    quickdevice --> qsenv
+    quickdevice --> qsgate
+    quickengine --> qslifecycle
+    quickbatch --> quickcache
+    quickbatch --> quickdevice
+    quickbatch --> qslifecycle
+    quickcache --> qslifecycle
+    quickdraft --> quickdevice
+    quickdraft --> qslifecycle
+    quickstream --> fsopen
+    quicktok -.-> fsopen
+    qsyaml --> qsgate
+```
+
+## Test
+
+Each README names the command that tests its own package.
+
+`zig build test -Dprecompile-metal=false` in the repository root runs the CPU tests of all packages, except `quickserve-quicktok-test`. It needs Ruby, Python 3 and the tokenizer code. The [quickserve README](quickserve/README.md#build-it) shows how to download that code.
