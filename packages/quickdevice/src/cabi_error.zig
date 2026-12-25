@@ -1244,7 +1244,7 @@ test "cabi_error: auditExports accepts compliant files and rejects every bypass 
         \\pub export fn demo_last_error() callconv(.c) [*:0]const u8 { return Err.getCString(); }
     , .{ .getter_name = null }));
 
-    // 15.`callValue` on any export outside `infallible_exports` fails closed (blocks silent sentinel returns).
+    // 15. `callValue` on any export outside `infallible_exports` fails closed (blocks silent sentinel returns).
     try std.testing.expectError(error.InfallibleWrapperDisallowed, auditExports(a,
         \\const cabi_error = @import("cabi_error");
         \\const Err = cabi_error.Slot(struct {}, 256);

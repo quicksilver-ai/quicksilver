@@ -521,7 +521,7 @@ pub const mlx_infallible_symbols = [_][]const u8{
 //   returns); it intentionally does NOT route through `cabi_error.Slot` / `qs_ext_last_error()`.
 // - `ext-cabi-audit` permits `@export` in `c_abi.zig` (`forbid_at_export = false`) solely for
 //   this conditional `build_opts.export_mlx_abi` block while auditing all `pub export fn`
-//   definitions strictly against `exported_symbols` and `infallible_symbols`.
+//   definitions strictly against `mlx_exported_symbols` and `mlx_infallible_symbols`.
 // - On the compiled shared library (`nm` step 4):
 //   * Default build (`-Dexport-mlx-abi=false`): defined globals must match `exported_symbols`
 //     exactly (`allowed_extra_symbols = &.{}`, `allowed_prefixes = &.{}`).

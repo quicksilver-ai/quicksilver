@@ -10,7 +10,7 @@ pub const rows = [_]Row{
         // 1. Global error commit (`commitGlobalError`) is confined to `finalizeErrFrame`,
         //    `latchErrorForTest`, and `check`; direct `@import` of `mlx.zig` is confined to
         //    `src/mlx_compat/api.zig` so every C ABI and Zig caller enters through `ErrFrame`.
-        // 2. Inside `src/mlx_compat/`: no unrecorded `return -1` outside `failErr` / `mapStatus`,
+        // 2. Inside `src/mlx_compat/`: no unrecorded `return -1` outside `failErr`,
         //    no bare `failErr(@errorName(...))`, and no ignored `_ = f(...)` on any `c_int`
         //    function declared in `mlx.zig` (excluding `*_free` destructors and `fail*` helpers).
         .id = "ME-1",
@@ -18,7 +18,6 @@ pub const rows = [_]Row{
         .scope = &.{"src/"},
         .owners = &.{
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "failErr" },
-            .{ .path = "src/c_abi.zig", .decl = "mapStatus" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -66,20 +65,12 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
             \\pub const mlx_ok = raw.mlx_ok;
             \\
         ;
-        const ok_cabi =
-            \\fn mapStatus(err: anyerror) c_int {
-            \\    _ = err;
-            \\    return -1;
-            \\}
-            \\
-        ;
         const ok_root =
             \\pub const mlx = @import("mlx_compat/api.zig");
             \\
         ;
         try expectCleanParse(a, ok_mlx);
         try expectCleanParse(a, ok_api);
-        try expectCleanParse(a, ok_cabi);
         try expectCleanParse(a, ok_root);
         var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
         defer st.deinit(a);
@@ -87,7 +78,6 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         defer r.deinit(a);
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", ok_mlx, &single, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "src/mlx_compat/api.zig", ok_api, &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/c_abi.zig", ok_cabi, &single, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "src/root.zig", ok_root, &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
@@ -99,7 +89,6 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         \\fn helperStatus() c_int { return 0; }
         \\
     ;
-    const owner_cabi = "fn mapStatus(err: anyerror) c_int { _ = err; return -1; }\n";
 
     // Planted failures inside src/mlx_compat/mlx.zig (Row 6 + Row 8).
     const mlx_reds = [_][]const u8{
@@ -123,7 +112,6 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         var r: zc.Report = .{};
         defer r.deinit(a);
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", combined, &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/c_abi.zig", owner_cabi, &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
         try std.testing.expectEqualStrings("ME-1", r.findings.items[0].row_id);
@@ -142,7 +130,6 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         var r: zc.Report = .{};
         defer r.deinit(a);
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", owner_mlx, &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/c_abi.zig", owner_cabi, &single, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, case.path, case.src, &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
