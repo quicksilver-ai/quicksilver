@@ -675,6 +675,63 @@ test "gpu: #1666 a compiled function reads a view past element 2^32" {
     try checkKernels(twoResults, &.{ column, column }, false, 1);
 }
 
+/// `f` over 2^27 + 64 rows of two elements. At 32 threads a row that is more than 2^32 threads on one axis.
+fn checkManyRows(f: *const fn (*Array, Array) c_int) !void {
+    var pool: Pool = .{};
+    defer pool.deinit();
+    const rows: usize = (1 << 27) + 64;
+    const one: u32 = @as(u16, @bitCast(@as(f16, 1)));
+    var few: [7]u32 = undefined;
+    for (&few, 1..) |*x, i| x.* = one | @as(u32, @as(u16, @bitCast(@as(f16, @floatFromInt(i + 1))))) << 16;
+    const x = blk: {
+        const host = try std.heap.page_allocator.alloc(u32, rows);
+        defer std.heap.page_allocator.free(host);
+        for (host, 0..) |*h, i| h.* = few[i % 7];
+        break :blk pool.of(u32, host, &.{ @intCast(rows), 2 }, .float16);
+    };
+    var want: Array = .{};
+    try expectEqual(0, f(&want, pool.of(u32, &few, &.{ 7, 2 }, .float16)));
+    _ = pool.keep(want);
+    var got: Array = .{};
+    try expectEqual(0, f(&got, x));
+    _ = pool.keep(got);
+    const w = std.mem.bytesAsSlice(u32, try bytesOf(&pool, want));
+    const g = std.mem.bytesAsSlice(u32, try bytesOf(&pool, got));
+    try expectEqual(rows, g.len);
+    var wrong: usize = 0;
+    var first: usize = rows;
+    for (g, 0..) |v, i| if (v != w[i % 7]) {
+        wrong += 1;
+        first = @min(first, i);
+    };
+    if (wrong > 0) std.debug.print("{d} of {d} rows are wrong, the first is {d}\n", .{ wrong, rows, first });
+    try expectEqual(0, wrong);
+}
+
+test "gpu: #1681 rms_norm with more than 2^32 threads on one axis" {
+    try checkManyRows(struct {
+        fn f(res: *Array, x: Array) c_int {
+            return m.mlx_fast_rms_norm(res, x, .{}, 1e-5, gpu());
+        }
+    }.f);
+}
+
+test "gpu: #1681 layer_norm with more than 2^32 threads on one axis" {
+    try checkManyRows(struct {
+        fn f(res: *Array, x: Array) c_int {
+            return m.mlx_fast_layer_norm(res, x, .{}, .{}, 1e-5, gpu());
+        }
+    }.f);
+}
+
+test "gpu: #1681 softmax with more than 2^32 threads on one axis" {
+    try checkManyRows(struct {
+        fn f(res: *Array, x: Array) c_int {
+            return m.mlx_softmax_axis(res, x, 1, false, gpu());
+        }
+    }.f);
+}
+
 fn onlyHere(res: *Vector, in: Vector, _: ?*anyopaque) callconv(.c) c_int {
     var c: Calc = .{};
     const x = c.arg(in, 0);
