@@ -2154,10 +2154,15 @@ test "error-path: parseMachO64, parseMachOFat, parseElf64, parseBinaryExports" {
 
 test "error-path: inspectBinaryTyped, inspectBinaryProject, parseHeaderTyped, parseHeaderProject, readOptionalInclude, looksLikeBinaryPath" {
     const a = std.testing.allocator;
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_fd: fsopen.Fd = @intCast(tmp.dir.handle);
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+    const dir_fd = root_dir.fd;
 
     try std.testing.expectError(error.InspectTargetMissing, inspectBinaryTyped(a, dir_fd, "missing.dylib"));
     try std.testing.expectError(error.InspectTargetMissing, inspectBinaryProject(a, dir_fd, "missing.dylib"));
@@ -2165,9 +2170,10 @@ test "error-path: inspectBinaryTyped, inspectBinaryProject, parseHeaderTyped, pa
     try std.testing.expectError(error.InspectTargetMissing, parseHeaderProject(a, dir_fd, "missing.h"));
 
     const macho_bytes = TestFixtures.syntheticMachO64();
-    try fsopen.replaceFile(a, dir_fd, "libdemo.dylib", &macho_bytes, .{ .source = .project, .max_bytes = 0 });
-    try fsopen.replaceFile(a, dir_fd, "include/child.h", "// Child fn.\nvoid qs_child_fn(void);\n", .{ .source = .project, .max_bytes = 0 });
-    try fsopen.replaceFile(a, dir_fd, "include/root.h", "#include \"child.h\"\n// Root fn.\nint qs_demo_init(void);\n", .{ .source = .project, .max_bytes = 0 });
+    try tmp.dir.createDirPath(io, "include");
+    try tmp.dir.writeFile(io, .{ .sub_path = "libdemo.dylib", .data = &macho_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "include/child.h", .data = "// Child fn.\nvoid qs_child_fn(void);\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "include/root.h", .data = "#include \"child.h\"\n// Root fn.\nint qs_demo_init(void);\n" });
 
     var hp = try parseHeaderProject(a, dir_fd, "include/root.h");
     defer hp.deinit(a);

@@ -117,8 +117,8 @@ PY
 
 (cd "$standalone" && "$qpk" inspect "$pkg_src/zig-out/lib/libmylib$dylib_ext" --header "$pkg_src/include/mylib.h" --format md > "$work/direct.md" 2> "$work/direct_md.err")
 grep -Fq "| Symbol | Role | Kind | Source | Signature |" "$work/direct.md"
-grep -Fq '`mylib_init`' "$work/direct.md"
-grep -Fq '`mylib_add`' "$work/direct.md"
+grep -Fq "\`mylib_init\`" "$work/direct.md"
+grep -Fq "\`mylib_add\`" "$work/direct.md"
 
 # 4. Installed dependency by name + unknown dependency refusal (InspectTargetMissing).
 consumer="$work/consumer"
