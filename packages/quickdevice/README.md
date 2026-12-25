@@ -12,15 +12,20 @@ Use it when a program must behave differently on different GPUs, for example on 
 
 ## Commands
 
-Run `zig build quickdevice -Doptimize=ReleaseSafe -Dprecompile-metal=false` in the repository root to build the command. It is then in `zig-out/bin`.
+You need Zig 0.17.1. Run this in the repository root:
+
+```sh
+zig build quickdevice -Doptimize=ReleaseSafe -Dprecompile-metal=false
+export PATH="$PWD/zig-out/bin:$PATH"
+```
 
 | Command | What it does |
 | --- | --- |
 | `quickdevice probe` | Detects this computer and prints the result. `--no-overlay` ignores your own device files. |
-| `quickdevice show` | Prints the device that `qpk` and `qsrv` use, or the one in `--file <path>`. |
-| `quickdevice check --recipe <file>` | Tells whether a recipe fits this computer, or the one in `--file <path>`. Repeat `--recipe` for each file. |
-| `quickdevice init` | Detects this computer and writes the result to `~/.quickdevice/device.yaml`. |
-| `quickdevice declare` | Changes values in that file, or in the one in `--file <path>`. |
+| `quickdevice show` | Prints the first GPU after your device files are applied, or the device in `--file <path>`. |
+| `quickdevice check --recipe <file>` | Tells whether a recipe fits this computer, or the one in `--file <path>`. Repeat `--recipe` for each file, or pass a folder. |
+| `quickdevice init` | Detects this computer and writes the result to `~/.quickdevice/device.yaml`. `--force` replaces an existing file. |
+| `quickdevice declare` | Changes values in that file, or in the one in `--file <path>`. Example: `--feature <name>`. |
 
 This is the output of `quickdevice probe --no-overlay` on an Apple M5 Max, shortened:
 
@@ -43,7 +48,7 @@ features:
   - nax_bf16
 ```
 
-`endpoints` lists the backends that the computer can use. `features` lists what the GPU supports.
+`endpoints` lists the interfaces to the GPU and the CPU that this computer has. `metal` and `cuda` are also the names of Quicksilver backends. `metal4` is not: it only says that the system has Metal 4. `features` lists what the GPU supports.
 
 ## Use it from Zig
 
@@ -68,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
     defer device.deinit(init.gpa);
 
     std.debug.print("{s}, {s}, {d} GB\n", .{ device.chip, device.gpu_family, device.vram_gb });
-    std.debug.print("backends:", .{});
+    std.debug.print("endpoints:", .{});
     for (device.endpoints) |endpoint| std.debug.print(" {s}", .{endpoint});
     std.debug.print("\n", .{});
 }
@@ -78,7 +83,7 @@ On the same computer it prints:
 
 ```text
 Apple M5 Max, apple10, 128 GB
-backends: metal metal4 cpu
+endpoints: metal metal4 cpu
 ```
 
 ## Use it from C
@@ -107,6 +112,8 @@ int main(void) {
 }
 ```
 
+The `5` is the length of the text `metal`.
+
 ```sh
 $ zig cc main.c -I ~/quickdevice/include -L ~/quickdevice/lib -lquickdevice -Wl,-rpath,$HOME/quickdevice/lib -o demo && ./demo
 GPU cores: 40, memory: 128 GB, Metal: 1
@@ -119,7 +126,7 @@ GPU cores: 40, memory: 128 GB, Metal: 1
 | Name | What it does |
 | --- | --- |
 | [`probeHost`](src/probe.zig) | Detects this computer. Returns a `DeviceProfile`. |
-| [`DeviceProfile`](src/profile.zig) | Chip, memory, GPU cores, backends and features, with the origin of each value. |
+| [`DeviceProfile`](src/profile.zig) | Chip, memory, GPU cores, endpoints and features, with the origin of each value. |
 | [`resolveDevice`](src/resolve.zig) | Picks one GPU and one backend when there are several. |
 | [`loadRecipes`, `selectChain`](src/recipes.zig) | Read recipe files and pick the ones that fit. |
 | [`parseCompleteProfile`, `serializeYaml`](src/yaml.zig) | Read and write a device file. |
@@ -128,7 +135,7 @@ GPU cores: 40, memory: 128 GB, Metal: 1
 
 A recipe is a YAML file with settings for one kind of device. Its `target` section lists the values that the device must have. Every listed value must be equal, and every listed feature must be present. There are no ranges and no wildcards.
 
-A recipe can extend a more general one with `extends`. The most specific recipe that fits wins, and the settings of its parents apply first:
+A recipe can extend a more general one with `extends`. The most specific recipe that fits wins, and the settings of its parents apply first. Run this example in the repository root:
 
 ```sh
 $ quickdevice check --file packages/quickdevice/src/fixtures/apple10.yaml \
@@ -144,20 +151,30 @@ SELECTED MATCH device=apple-m5 recipe=recipes/metal/apple10.yaml name=metal/appl
 quickdevice starts with the detected values and then applies these files, if they exist. A later file wins.
 
 1. `~/.quickdevice/device.yaml`, for this user.
-2. `./quickdevice.yaml`, for this project. This file may only take something away, for example a feature.
-3. The file in the environment variable `QUICKDEVICE_FILE`. If you set this variable, the file must exist.
+2. `./quickdevice.yaml`, for this project. This file may only take something away or change `name`.
+3. The file in the environment variable `QUICKDEVICE_FILE`. If you set this variable, the file must exist, and its name must not be `quickdevice.yaml`.
 
-No file can raise the memory limits that were detected.
+`qpk` does not read `QUICKDEVICE_FILE`. For `qpk`, pass `--device <file>` or set `QPK_DEVICE`.
+
+For example, this project file turns off a feature, so that recipes that need it no longer fit:
+
+```yaml
+# quickdevice.yaml
+remove_features:
+  - metal4
+```
+
+No file can raise the memory that was detected. A file may only lower `max_buffer_bytes` and `recommended_working_set_bytes`. No file can add the features `metal4`, `nax_int8` and `nax_bf16` either: the computer itself must report them.
 
 ## Errors
 
 | Error | What to do |
 | --- | --- |
-| `UntrustedOverlayElevation` | The project's `quickdevice.yaml` adds something that was not detected. Remove it, or put it in the user file. |
-| `OverlayCapacityElevation` | A device file raises a memory limit. Remove that line. |
+| `UntrustedOverlayElevation` | The project's `quickdevice.yaml` adds or changes something. Remove that line, or put it in the user file. |
+| `OverlayCapacityElevation` | A device file raises a memory limit, or its memory size differs from the detected one. Remove that line. |
 | `MissingFallback` | You passed a recipe without the recipe that it extends. Pass both to `check`. |
 | `AmbiguousOffChain` | Two recipes could fit the same device, and neither extends the other. Make one more specific. |
-| `BackendChoiceNeeded` | Several backends or GPUs fit. Set `QUICKSILVER_ENDPOINT`, or pass `--endpoint`. |
+| `BackendChoiceNeeded` | The computer has two or more usable GPUs. Set `QUICKSILVER_ENDPOINT`, or pass `--endpoint`. This takes the first GPU with that backend. |
 
 ## Test and dependents
 

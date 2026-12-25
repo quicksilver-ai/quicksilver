@@ -2,6 +2,8 @@
 
 Quicksilver runs large language models on GPUs. It is written in Zig. This folder holds its packages: command-line tools, and libraries that you can use in your own program. Each package has a README with a complete example.
 
+These words appear on many pages. A *kernel* is a function that runs on the GPU. A *backend* is the driver for one GPU interface, for example Metal. An *engine* is a shared library that runs a model. The *runtime* is the core library of Quicksilver, in `src/`.
+
 ## Which package do I need?
 
 - To serve an existing model, start with [quickserve](quickserve/README.md).
@@ -84,15 +86,39 @@ Copy `main.zig` from the [qsyaml README](qsyaml/README.md#example) into the same
 
 If you change `.name`, the build stops and prints a new fingerprint. Copy it into `.fingerprint`.
 
-quicktok, quickformats, quickquant, quickweights and mlx_stock_metal have no `build.zig.zon`. Depend on the whole repository instead and take the module from it:
+### Use a package that has no build.zig.zon
+
+quicktok, quickformats, quickquant, quickweights and mlx_stock_metal have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. Start from the two files above.
+
+In `build.zig.zon`, replace the `.qsyaml` line with this one:
 
 ```zig
-// build.zig.zon, in .dependencies
 .quicksilver = .{ .path = "../quicksilver" },
+```
 
+Use this `build.zig`. For another package, replace `quickformats` in both places.
+
+```zig
 // build.zig
-const quicksilver = b.dependency("quicksilver", .{ .target = target, .optimize = optimize, .@"precompile-metal" = false });
-exe.root_module.addImport("quickformats", quicksilver.module("quickformats"));
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const quicksilver = b.dependency("quicksilver", .{ .target = target, .optimize = optimize, .@"precompile-metal" = false });
+
+    const exe = b.addExecutable(.{
+        .name = "demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "quickformats", .module = quicksilver.module("quickformats") }},
+        }),
+    });
+    b.installArtifact(exe);
+    b.step("run", "Run the demo").dependOn(&b.addRunArtifact(exe).step);
+}
 ```
 
 `precompile-metal = false` skips the GPU kernels, which these packages do not need. For quicktok, first download the tokenizer code, as the [quicktok README](quicktok/README.md) describes.
