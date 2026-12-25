@@ -527,6 +527,7 @@ qs_fusion_conv4_silu_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_df_qk_norm_rope_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_gdn_norm_gate_q8_f32	qs_fusion_rdna_decode_ops.qk.hpp	gpu-test	any
 qs_fusion_gemv_bf16_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
+qs_fusion_gemv_f32_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_hc_comb_norm_q8_f32	qs_fusion_rdna_decode_ops.qk.hpp	gpu-test	any
 qs_fusion_hc_norm_q8_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
 qs_fusion_hc_pre_mix_q8_f32	qs_fusion_rdna_qwen4_aux.qk.hpp	gpu-test	any
