@@ -71,48 +71,58 @@ fn isCollectedMatrixDecl(comptime name: []const u8) bool {
         std.mem.eql(u8, name, "PHASE1_AOT_MATRIX_HEAD") or
         std.mem.eql(u8, name, "PHASE1_AOT_MATRIX_TAIL") or
         std.mem.eql(u8, name, "DEVICE_SMOKE_GRAPHS_HEAD") or
-        std.mem.eql(u8, name, "DEVICE_SMOKE_GRAPHS_TAIL");
+        std.mem.eql(u8, name, "DEVICE_SMOKE_GRAPHS_TAIL") or
+        std.mem.eql(u8, name, "MATRIX");
+}
+
+fn moduleHasDecl(comptime Module: type, comptime name: []const u8) bool {
+    return @hasDecl(Module, name);
+}
+
+fn moduleGraph(comptime Module: type, comptime name: []const u8) ?tree.Graph {
+    const val = @field(Module, name);
+    return if (@TypeOf(val) == tree.Graph) val else null;
+}
+
+fn moduleMeta(comptime Module: type, comptime name: []const u8) ?GraphMeta {
+    if (!@hasDecl(Module, name)) return null;
+    const val = @field(Module, name);
+    if (@TypeOf(val) != GraphMeta) {
+        @compileError("gen_table: '" ++ name ++ "' must have type gen_table.GraphMeta");
+    }
+    return val;
 }
 
 fn validateModuleDecls(comptime Module: type) void {
-    const decls = @typeInfo(Module).@"struct".decls;
-    for (decls) |decl| {
-        if (isCollectedMatrixDecl(decl.name)) continue;
-        if (std.mem.startsWith(u8, decl.name, "meta_")) {
-            const graph_name = "graph_" ++ decl.name["meta_".len..];
-            if (!@hasDecl(Module, graph_name)) {
-                @compileError("gen_table: orphan metadata '" ++ decl.name ++ "' has no matching '" ++ graph_name ++ "'");
+    const decl_names = @typeInfo(Module).@"struct".decl_names;
+    for (decl_names) |decl_name| {
+        if (isCollectedMatrixDecl(decl_name)) continue;
+        if (std.mem.startsWith(u8, decl_name, "meta_")) {
+            const graph_name = "graph_" ++ decl_name["meta_".len..];
+            if (!moduleHasDecl(Module, graph_name)) {
+                @compileError("gen_table: orphan metadata '" ++ decl_name ++ "' has no matching '" ++ graph_name ++ "'");
             }
-            const mv = @field(Module, decl.name);
-            if (@TypeOf(mv) != GraphMeta) {
-                @compileError("gen_table: '" ++ decl.name ++ "' must have type gen_table.GraphMeta");
-            }
+            _ = moduleMeta(Module, decl_name);
             continue;
         }
-        const val = @field(Module, decl.name);
-        if (@TypeOf(val) == tree.Graph and !std.mem.startsWith(u8, decl.name, "graph_")) {
-            @compileError("gen_table: public tree.Graph declaration '" ++ decl.name ++ "' must start with 'graph_' so it is auto-collected");
+        if (moduleGraph(Module, decl_name) != null and !std.mem.startsWith(u8, decl_name, "graph_")) {
+            @compileError("gen_table: public tree.Graph declaration '" ++ decl_name ++ "' must start with 'graph_' so it is auto-collected");
         }
     }
 }
 
 fn metaForGraph(comptime Module: type, comptime decl_name: []const u8) GraphMeta {
-    const meta_name = "meta_" ++ decl_name["graph_".len..];
-    if (@hasDecl(Module, meta_name)) {
-        return @field(Module, meta_name);
-    }
-    return .{};
+    return moduleMeta(Module, "meta_" ++ decl_name["graph_".len..]) orelse .{};
 }
 
 pub fn aotMatrixLen(comptime Module: type, comptime defaults: GroupDefaults) usize {
     @setEvalBranchQuota(2_000_000);
     validateModuleDecls(Module);
     var total: usize = 0;
-    for (@typeInfo(Module).@"struct".decls) |decl| {
-        if (!std.mem.startsWith(u8, decl.name, "graph_")) continue;
-        const val = @field(Module, decl.name);
-        if (@TypeOf(val) != tree.Graph) continue;
-        const meta = metaForGraph(Module, decl.name);
+    for (@typeInfo(Module).@"struct".decl_names) |decl_name| {
+        if (!std.mem.startsWith(u8, decl_name, "graph_")) continue;
+        _ = moduleGraph(Module, decl_name) orelse continue;
+        const meta = metaForGraph(Module, decl_name);
         const backends = meta.aot_backends orelse defaults.aot_backends;
         total += backends.len;
     }
@@ -123,11 +133,10 @@ pub fn deviceGraphsLen(comptime Module: type, comptime defaults: GroupDefaults) 
     @setEvalBranchQuota(2_000_000);
     validateModuleDecls(Module);
     var total: usize = 0;
-    for (@typeInfo(Module).@"struct".decls) |decl| {
-        if (!std.mem.startsWith(u8, decl.name, "graph_")) continue;
-        const val = @field(Module, decl.name);
-        if (@TypeOf(val) != tree.Graph) continue;
-        const meta = metaForGraph(Module, decl.name);
+    for (@typeInfo(Module).@"struct".decl_names) |decl_name| {
+        if (!std.mem.startsWith(u8, decl_name, "graph_")) continue;
+        _ = moduleGraph(Module, decl_name) orelse continue;
+        const meta = metaForGraph(Module, decl_name);
         const emit_dev = meta.emit_device orelse defaults.emit_device;
         if (emit_dev) total += 1;
     }
@@ -144,11 +153,10 @@ pub fn collectAotMatrix(
     const total = aotMatrixLen(Module, defaults);
     var out: [total]graphs.AotMatrixEntry = undefined;
     var idx: usize = 0;
-    for (@typeInfo(Module).@"struct".decls) |decl| {
-        if (!std.mem.startsWith(u8, decl.name, "graph_")) continue;
-        const val = @field(Module, decl.name);
-        if (@TypeOf(val) != tree.Graph) continue;
-        const meta = metaForGraph(Module, decl.name);
+    for (@typeInfo(Module).@"struct".decl_names) |decl_name| {
+        if (!std.mem.startsWith(u8, decl_name, "graph_")) continue;
+        const val = moduleGraph(Module, decl_name) orelse continue;
+        const meta = metaForGraph(Module, decl_name);
         const backends = meta.aot_backends orelse defaults.aot_backends;
         const order = meta.math_order orelse defaults.math_order;
         const grp = meta.group orelse defaults.group;
@@ -184,11 +192,10 @@ pub fn collectDeviceGraphs(
     const total = deviceGraphsLen(Module, defaults);
     var out: [total]graphs.AotMatrixEntry = undefined;
     var idx: usize = 0;
-    for (@typeInfo(Module).@"struct".decls) |decl| {
-        if (!std.mem.startsWith(u8, decl.name, "graph_")) continue;
-        const val = @field(Module, decl.name);
-        if (@TypeOf(val) != tree.Graph) continue;
-        const meta = metaForGraph(Module, decl.name);
+    for (@typeInfo(Module).@"struct".decl_names) |decl_name| {
+        if (!std.mem.startsWith(u8, decl_name, "graph_")) continue;
+        const val = moduleGraph(Module, decl_name) orelse continue;
+        const meta = metaForGraph(Module, decl_name);
         const emit_dev = meta.emit_device orelse defaults.emit_device;
         if (!emit_dev) continue;
         const be = meta.device_backend orelse defaults.device_backend;
@@ -335,8 +342,8 @@ pub fn buildEntryTable(comptime entries: []const graphs.AotMatrixEntry) []const 
 
 test "gen_table: buildEntryTable flattens single, two_stage, and horizontal graphs with exact ABI metadata and row order" {
     const sample = [_]graphs.AotMatrixEntry{
-        .{ .graph = graphs.graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-        .{ .graph = graphs.graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+        .{ .graph = graphs.graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal, .group = .smoke, .modes = null },
+        .{ .graph = graphs.graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke, .modes = null },
     };
     const specs = comptime buildEntryTable(&sample);
     try std.testing.expectEqual(@as(usize, 2), specs.len);

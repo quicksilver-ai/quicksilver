@@ -954,14 +954,101 @@ fn appendMetalUnitsOutput(
     try outputs.append(allocator, .{ .fname = metal_units_fname, .data = metal_units_src });
 }
 
+const DeviceEmitFilter = struct {
+    /// Optional path to `--only-file` list read inside `emitDeviceMslBundle`.
+    only_file_path: ?[]const u8 = null,
+    /// Optional map of requested graph root IDs (`qs_fus__` stripped) -> matched flag.
+    /// Every requested ID MUST match at least one emitted spec (fail-closed `UnknownRequestedGraph`).
+    only_ids: ?std.StringHashMapUnmanaged(bool) = null,
+    /// Optional backend filter mask; when non-null, only specs whose backend is set are emitted.
+    backends: ?c.BackendMask = null,
+    /// Populated on `error.UnknownRequestedGraph` with the first unmatched ID (borrowed from `only_ids`).
+    missing_graph: ?[]const u8 = null,
+
+    fn deinit(self: *DeviceEmitFilter, allocator: std.mem.Allocator) void {
+        if (self.only_ids) |*m| {
+            var it = m.keyIterator();
+            while (it.next()) |k| allocator.free(k.*);
+            m.deinit(allocator);
+        }
+    }
+
+    fn backendAllowed(self: *const DeviceEmitFilter, be: c.BackendKind) bool {
+        const mask = self.backends orelse return true;
+        return switch (be) {
+            .metal => mask.metal,
+            .cuda => mask.cuda,
+            .hip => mask.hip,
+            .rdna4_hsa => mask.rdna4_hsa,
+        };
+    }
+
+    fn wantsGraph(self: *DeviceEmitFilter, rid: []const u8, be: c.BackendKind) bool {
+        if (!self.backendAllowed(be)) return false;
+        if (self.only_ids) |*m| {
+            if (m.getPtr(rid)) |matched| {
+                matched.* = true;
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    fn verifyAllRequestedMatched(self: *DeviceEmitFilter) !void {
+        self.missing_graph = null;
+        if (self.only_ids) |m| {
+            var it = m.iterator();
+            while (it.next()) |kv| {
+                if (!kv.value_ptr.*) {
+                    self.missing_graph = kv.key_ptr.*;
+                    return error.UnknownRequestedGraph;
+                }
+            }
+        }
+    }
+};
+
+fn parseOnlyList(allocator: std.mem.Allocator, text: []const u8) !std.StringHashMapUnmanaged(bool) {
+    var map: std.StringHashMapUnmanaged(bool) = .empty;
+    errdefer {
+        var it = map.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        map.deinit(allocator);
+    }
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+        const rid = if (std.mem.startsWith(u8, trimmed, "qs_fus__"))
+            trimmed["qs_fus__".len..]
+        else
+            trimmed;
+        if (rid.len == 0) continue;
+        if (map.contains(rid)) continue;
+        const duped = try allocator.dupe(u8, rid);
+        errdefer allocator.free(duped);
+        try map.put(allocator, duped, false);
+    }
+    return map;
+}
+
 fn emitDeviceMslBundle(
     allocator: std.mem.Allocator,
     io: std.Io,
     out_dir_path: []const u8,
     kernel_paths: []const []const u8,
+    filter: *DeviceEmitFilter,
 ) !void {
     @setEvalBranchQuota(20_000_000);
     const cwd = std.Io.Dir.cwd();
+
+    if (filter.only_file_path) |only_path| {
+        if (filter.only_ids != null) return error.DuplicateOnlyFile;
+        const list_bytes = try cwd.readFileAlloc(io, only_path, allocator, .limited(4 * 1024 * 1024));
+        defer allocator.free(list_bytes);
+        filter.only_ids = try parseOnlyList(allocator, list_bytes);
+    }
 
     // Load and validate all inputs and assemble all device units in memory BEFORE creating
     // out_dir_path, so any missing/malformed kernel leaves neither an empty directory nor partial files.
@@ -997,10 +1084,18 @@ fn emitDeviceMslBundle(
 
     for (DEVICE_GRAPH_SPECS) |spec| {
         switch (spec) {
-            .root => |rs| try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, rs),
-            .horizontal => |hs| try emitDeviceHorizontalMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, hs),
+            .root => |rs| {
+                if (!filter.wantsGraph(rs.root.id(), rs.backend)) continue;
+                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, rs);
+            },
+            .horizontal => |hs| {
+                if (!filter.wantsGraph(hs.horizontal.id, hs.backend)) continue;
+                try emitDeviceHorizontalMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, hs);
+            },
         }
     }
+
+    try filter.verifyAllRequestedMatched();
 
     try appendMetalUnitsOutput(allocator, &outputs, mod_entries.items);
 
@@ -1049,12 +1144,56 @@ pub fn main(init: std.process.Init) !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--device-msl")) {
         if (args.len < 4) {
             std.debug.print(
-                "usage:\n  qs-fusion-gen --device-msl <output_dir> <kernel.qkh.hpp...>\n",
+                "usage:\n  qs-fusion-gen --device-msl <output_dir> [--only-file <list>] [--backend <be>] <kernel.qkh.hpp...>\n",
                 .{},
             );
             std.process.exit(2);
         }
-        emitDeviceMslBundle(allocator, init.io, args[2], args[3..]) catch |err| {
+        var filter: DeviceEmitFilter = .{};
+        defer filter.deinit(allocator);
+        var arg_idx: usize = 3;
+        while (arg_idx < args.len) {
+            if (std.mem.eql(u8, args[arg_idx], "--only-file")) {
+                if (arg_idx + 1 >= args.len) {
+                    std.debug.print("[qs-fusion-gen] --only-file requires a path argument\n", .{});
+                    std.process.exit(2);
+                }
+                if (filter.only_file_path != null) {
+                    std.debug.print("[qs-fusion-gen] duplicate --only-file flag\n", .{});
+                    std.process.exit(2);
+                }
+                filter.only_file_path = args[arg_idx + 1];
+                arg_idx += 2;
+            } else if (std.mem.eql(u8, args[arg_idx], "--backend")) {
+                if (arg_idx + 1 >= args.len) {
+                    std.debug.print("[qs-fusion-gen] --backend requires a backend argument\n", .{});
+                    std.process.exit(2);
+                }
+                const be = c.BackendKind.fromEndpointName(args[arg_idx + 1]) orelse {
+                    std.debug.print("[qs-fusion-gen] unknown --backend={s}\n", .{args[arg_idx + 1]});
+                    std.process.exit(2);
+                };
+                var mask = filter.backends orelse c.BackendMask{ .metal = false, .cuda = false, .hip = false, .rdna4_hsa = false };
+                switch (be) {
+                    .metal => mask.metal = true,
+                    .cuda => mask.cuda = true,
+                    .hip => mask.hip = true,
+                    .rdna4_hsa => mask.rdna4_hsa = true,
+                }
+                filter.backends = mask;
+                arg_idx += 2;
+            } else {
+                break;
+            }
+        }
+        if (arg_idx >= args.len) {
+            std.debug.print("[qs-fusion-gen] --device-msl requires at least one kernel header path\n", .{});
+            std.process.exit(2);
+        }
+        emitDeviceMslBundle(allocator, init.io, args[2], args[arg_idx..], &filter) catch |err| {
+            if (filter.missing_graph) |missing| {
+                std.debug.print("[qs-fusion-gen] requested graph not found in DEVICE_GRAPH_SPECS: {s}\n", .{missing});
+            }
             std.debug.print("[qs-fusion-gen] --device-msl failed dir={s} error={s}\n", .{
                 args[2],
                 @errorName(err),
@@ -1205,9 +1344,10 @@ test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, dupl
     defer a.free(out_missing);
     const missing_kernel = try std.fs.path.join(a, &.{ tmp_abs, "does_not_exist.qkh.hpp" });
     defer a.free(missing_kernel);
+    var no_filter: DeviceEmitFilter = .{};
     try std.testing.expectError(
         error.FileNotFound,
-        emitDeviceMslBundle(a, io, out_missing, &.{missing_kernel}),
+        emitDeviceMslBundle(a, io, out_missing, &.{missing_kernel}, &no_filter),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing", .{}));
 
@@ -1224,7 +1364,7 @@ test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, dupl
     defer a.free(out_dup);
     try std.testing.expectError(
         error.DuplicateKernelFile,
-        emitDeviceMslBundle(a, io, out_dup, &.{ k_a, k_b }),
+        emitDeviceMslBundle(a, io, out_dup, &.{ k_a, k_b }, &no_filter),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_dup", .{}));
 
@@ -1233,7 +1373,7 @@ test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, dupl
     defer a.free(out_missing_hdr);
     try std.testing.expectError(
         error.MissingKernelHeader,
-        emitDeviceMslBundle(a, io, out_missing_hdr, &.{k_a}),
+        emitDeviceMslBundle(a, io, out_missing_hdr, &.{k_a}, &no_filter),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing_hdr", .{}));
 }
@@ -1380,7 +1520,8 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
 
     const out_dir = try std.fs.path.join(a, &.{ tmp_abs, "out_dev" });
     defer a.free(out_dir);
-    try emitDeviceMslBundle(a, io, out_dir, stub_paths.items);
+    var no_filter: DeviceEmitFilter = .{};
+    try emitDeviceMslBundle(a, io, out_dir, stub_paths.items, &no_filter);
 
     const manifest_bytes = try tmp.dir.readFileAlloc(io, "out_dev/manifest.tsv", a, .limited(4 * 1024 * 1024));
     defer a.free(manifest_bytes);
@@ -1563,6 +1704,7 @@ test "gen_main (#962): emitDeviceRootMsl failing allocator has no double-free or
                 .fast_lossless,
                 .metal,
                 .smoke,
+                null,
             );
             emitDeviceRootMsl(
                 alloc,
@@ -1627,6 +1769,7 @@ test "gen_main (#962): emitDeviceHorizontalMsl failing allocator has no double-f
                 .fast_lossless,
                 .metal,
                 .smoke,
+                null,
             );
             emitDeviceHorizontalMsl(
                 alloc,
@@ -1715,9 +1858,10 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
     const bad_out_dir = try std.fs.path.join(a, &.{ tmp_abs, "not_a_dir", "out_dev" });
     defer a.free(bad_out_dir);
 
+    var no_filter: DeviceEmitFilter = .{};
     try std.testing.expectError(
         error.NotDir,
-        emitDeviceMslBundle(a, io, bad_out_dir, stub_paths.items),
+        emitDeviceMslBundle(a, io, bad_out_dir, stub_paths.items, &no_filter),
     );
 }
 
@@ -1809,4 +1953,40 @@ test "gen_main: multi-mode resolution enforces fail-closed mlx_stock allowlist a
     try std.testing.expectEqualStrings("i32", try zigTypeForScalarRole(.scalar_i32));
     try std.testing.expectEqualStrings("f32", try zigTypeForScalarRole(.scalar_f32));
     try std.testing.expectError(error.UnsupportedScalarOperandRole, zigTypeForScalarRole(.buffer_ro));
+}
+
+test "error-path: parseOnlyList" {
+    const a = std.testing.allocator;
+    const list_src =
+        \\# declared subset
+        \\qs_fus__ops_bf16_gemm_nt
+        \\  nax_bf16_gemm_nt_nax  
+        \\qs_fus__ops_bf16_gemm_nt
+        \\
+    ;
+    var filter: DeviceEmitFilter = .{
+        .only_ids = try parseOnlyList(a, list_src),
+        .backends = .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false },
+    };
+    defer filter.deinit(a);
+
+    try std.testing.expect(!filter.wantsGraph("ops_bf16_gemm_nt", .cuda));
+    try std.testing.expect(filter.wantsGraph("ops_bf16_gemm_nt", .metal));
+    try std.testing.expect(!filter.wantsGraph("unrelated_graph", .metal));
+    // Missing second requested graph fails closed.
+    try std.testing.expectError(error.UnknownRequestedGraph, filter.verifyAllRequestedMatched());
+    try std.testing.expectEqualStrings("nax_bf16_gemm_nt_nax", filter.missing_graph.?);
+    try std.testing.expect(filter.wantsGraph("nax_bf16_gemm_nt_nax", .metal));
+    try filter.verifyAllRequestedMatched();
+
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn run(alloc: std.mem.Allocator, txt: []const u8) !void {
+            var m = try parseOnlyList(alloc, txt);
+            var it = m.keyIterator();
+            while (it.next()) |k| alloc.free(k.*);
+            m.deinit(alloc);
+        }
+    }.run, .{list_src});
+    try std.testing.expect(runs >= 2);
 }

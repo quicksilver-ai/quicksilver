@@ -20964,7 +20964,7 @@ test "PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-o
             next_handle: std.atomic.Value(usize) = .init(0x1000),
         };
 
-        fn deviceInitDefault(_: std.mem.Allocator) qs.Error!qs.backend.DeviceInitResult {
+        fn deviceInitDefault(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
             return error.UnsupportedOperation;
         }
         fn deviceRelease(_: *anyopaque) void {}
@@ -20972,7 +20972,7 @@ test "PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-o
             return @ptrFromInt(0x200);
         }
         fn streamRelease(_: *anyopaque) void {}
-        fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.AllocResult {
+        fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
             return .{ .raw = @ptrFromInt(0x300), .host_ptr = null, .len = len, .domain = domain };
         }
         fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
@@ -20983,7 +20983,7 @@ test "PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-o
         }
         fn bufferRelease(_: *anyopaque) void {}
         fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]u8, _: usize, _: usize) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
         fn kernelCompile(
             dev_raw: *anyopaque,
             _: qs.KernelLanguage,
@@ -21149,7 +21149,7 @@ test "PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-o
         .vt = &SfMock.vtable,
         .raw = @ptrCast(&st),
         .info = std.mem.zeroes(qs.DeviceInfo),
-        .env = .{},
+        .env = try qs.config.snapshot(),
     };
 
     var cache = qs.PipelineCache.init(std.testing.allocator);
@@ -21319,7 +21319,7 @@ test "PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-o
             _ = std.c.nanosleep(&ts, null);
         }
         try std.testing.expectEqual(waits_before + 1, cache.singleFlightWaitCount());
-        if (comptime builtin.os.tag == .macos) {
+        if (comptime @import("builtin").os.tag == .macos) {
             try std.testing.expectEqual(boosts_before + 1, cache.backgroundQosBoostCount());
         }
         try std.testing.expectEqual(calls_before + 1, st.compile_calls.load(.acquire));
@@ -21346,4 +21346,33 @@ test "PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-o
             }
         }.run, .{dev});
     }
+}
+
+test "metal_units declared subset: getDeclared/findDeclared enforce owner manifests and track dispatches" {
+    const ops_kernels = qs.metal_units.ops_kernels;
+    const mlx_nax_qmm_kernels = qs.metal_units.mlx_nax_qmm_kernels;
+    const llm_linear_kernels = qs.metal_units.llm_linear_kernels;
+    const compiled_kernels = qs.metal_units.compiled_kernels;
+
+    try std.testing.expectEqual(@as(usize, 47), ops_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 2), mlx_nax_qmm_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 13), llm_linear_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 13), compiled_kernels.USED_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 62), qs.metal_units.CORE_RUNTIME_DECLARED_KERNELS.len);
+    try std.testing.expect(compiled_kernels.isDeclared("qs_fus__mlx_b2_swiglu_vv_bf16"));
+    try std.testing.expect(compiled_kernels.isDeclared("qs_fus__mlx_q4_swiglu_nax_bf16"));
+    try std.testing.expect(!compiled_kernels.isDeclared("qs_fus__mlx_u1_celu1_v_f32"));
+    try std.testing.expect(!compiled_kernels.isDeclared("qs_fus__mlx_q4_swiglu_nax_f16"));
+
+    // Declared kernel lookup succeeds and undeclared kernel name is rejected by findDeclared.
+    const u_ops = qs.metal_units.findDeclared(&ops_kernels.OPS_MATMUL, "qs_fus__ops_bf16_gemm_nt") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("qs_fus__ops_bf16_gemm_nt", u_ops.fn_name.?);
+    try std.testing.expectEqual(@as(?qs.metal_units.Unit, null), qs.metal_units.findDeclared(&ops_kernels.OPS_MATMUL, "qs_fus__nax_bf16_gemm_nt_nax"));
+
+    const u_nax = qs.metal_units.getDeclared(&ops_kernels.NAX_OPS, "qs_fus__nax_bf16_gemm_nt_nax");
+    try std.testing.expectEqualStrings("qs_fus__nax_bf16_gemm_nt_nax", u_nax.fn_name.?);
+
+    const summary = qs.metal_units.declaredDispatchSummary();
+    try std.testing.expectEqual(@as(usize, 62), summary.declared_core);
+    try std.testing.expect(summary.dispatched_core >= 2);
 }

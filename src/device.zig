@@ -362,6 +362,19 @@ pub const Pipeline = struct {
 /// - Dynamic / heap-allocated shader sources (`getOrCompile` / `getOrCompileLang`, e.g. `custom_kernel`)
 ///   hash full source bytes via `hashKey` so freed/reused heap buffers never alias, while still
 ///   benefiting from lock-free fast-table hits.
+const darwin_qos = if (builtin.os.tag == .macos) struct {
+    const Pthread = *opaque {};
+    const QOS_CLASS_USER_INITIATED: c_uint = 0x19;
+    extern "c" fn pthread_self() Pthread;
+    extern "c" fn qos_class_self() c_uint;
+    extern "c" fn pthread_override_qos_class_start_np(
+        thread: Pthread,
+        qos_class: c_uint,
+        relative_priority: c_int,
+    ) ?*anyopaque;
+    extern "c" fn pthread_override_qos_class_end_np(override: *anyopaque) c_int;
+} else struct {};
+
 pub const PipelineCache = struct {
     const FAST_SETS: usize = 512;
     const FAST_MASK: usize = FAST_SETS - 1;
@@ -372,25 +385,13 @@ pub const PipelineCache = struct {
         verify_name_owned: ?[]u8 = null,
     };
 
-    const darwin_qos = if (builtin.os.tag == .macos) struct {
-        const QOS_CLASS_USER_INITIATED: c_uint = 0x19;
-        extern "c" fn pthread_self() std.c.pthread_t;
-        extern "c" fn qos_class_self() c_uint;
-        extern "c" fn pthread_override_qos_class_start_np(
-            thread: std.c.pthread_t,
-            qos_class: c_uint,
-            relative_priority: c_int,
-        ) ?*anyopaque;
-        extern "c" fn pthread_override_qos_class_end_np(override: *anyopaque) c_int;
-    } else struct {};
-
     /// Single-flight coordinator for one in-progress backend compile of `key`.
     /// Owned by `self.in_flight` while building, then destroyed by whichever thread
     /// (builder if `waiters == 0`, otherwise the last waking waiter) sees `waiters == 0`
     /// after `done == true` under `self.mu`.
     const InFlight = struct {
         cond: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
-        owner_thread: if (builtin.os.tag == .macos) std.c.pthread_t else void,
+        owner_thread: if (builtin.os.tag == .macos) darwin_qos.Pthread else void,
         is_background: bool,
         done: bool = false,
         waiters: usize = 0,

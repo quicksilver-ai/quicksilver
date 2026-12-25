@@ -1336,7 +1336,7 @@ pub const AotMatrixEntry = struct {
     group: c.KernelGroup,
     /// Optional explicit multi-mode AOT list for `mlx_*`-reachable native graphs; `null` uses
     /// `contract.pipelineMathMode(math_order, group)`.
-    modes: ?[]const c.MathMode = null,
+    modes: ?[]const c.MathMode,
 };
 
 /// Explicit multi-mode AOT entry for `mlx_*`-reachable native graphs that precompile in more
