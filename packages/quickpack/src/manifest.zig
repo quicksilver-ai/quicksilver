@@ -23,13 +23,12 @@ pub const LOCK_MAX_VERSION: i64 = 5;
 
 pub const MANIFEST_ROOT_KEYS = [_][]const u8{
     "schema",    "package",     "name",     "version",        "description",
-    "license",   "publish",     "licenses", "license_policy", "toolchain",
+    "license",   "publish",     "licenses", "license_policy",
     "endpoints", "entrypoints", "scripts",
 } ++ DepKind.SECTION_KEYS ++ [_][]const u8{"dependencies"};
 pub const PACKAGE_KEYS = [_][]const u8{
     "name", "version", "description", "license", "publish", "kind", "header", "language", "cli",
 };
-pub const TOOLCHAIN_KEYS = [_][]const u8{ "quicksilver", "repo", "sha256" };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
 pub const DEP_KEYS = [_][]const u8{
     "kind",               "source",  "repo",     "url",   "path",
@@ -1410,18 +1409,6 @@ pub const ScriptEntry = struct {
     }
 };
 
-pub const ToolchainSpec = struct {
-    quicksilver: []u8,
-    repo: []u8,
-    sha256: ?[]u8 = null,
-
-    pub fn deinit(self: *ToolchainSpec, a: Allocator) void {
-        a.free(self.quicksilver);
-        a.free(self.repo);
-        if (self.sha256) |s| a.free(s);
-    }
-};
-
 pub const Manifest = struct {
     allocator: Allocator,
     name: []u8,
@@ -1435,7 +1422,6 @@ pub const Manifest = struct {
     description: ?[]u8 = null,
     license: ?[]u8 = null,
     license_policy: ?license.LicensePolicy = null,
-    toolchain: ?ToolchainSpec = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     entrypoints: EntrypointMap = .empty,
     scripts: std.ArrayListUnmanaged(ScriptEntry) = .empty,
@@ -1460,7 +1446,6 @@ pub const Manifest = struct {
         if (self.description) |d| a.free(d);
         if (self.license) |l| a.free(l);
         if (self.license_policy) |*lp| lp.deinit(a);
-        if (self.toolchain) |*tc| tc.deinit(a);
         for (self.endpoints.items) |ep| a.free(ep);
         self.endpoints.deinit(a);
         deinitEntrypointMap(&self.entrypoints, a);
@@ -1577,6 +1562,13 @@ pub const Manifest = struct {
         errdefer m.deinit();
 
         const root_map = doc.asMap(null) catch return error.InvalidManifest;
+        if (root_map.get("toolchain") != null) {
+            std.debug.print(
+                "qpk: quickpack.yaml: `toolchain:` was removed in qpk 0.7.0; delete the section (Quicksilver is a regular `libs:` dependency now)\n",
+                .{},
+            );
+            return error.InvalidManifest;
+        }
         root_map.expectOnly(&MANIFEST_ROOT_KEYS, null) catch return error.InvalidManifest;
 
         if (root_map.getOptionalInt(i64, "schema", null) catch return error.InvalidManifest) |sv| {
@@ -1638,22 +1630,6 @@ pub const Manifest = struct {
         if (lic_a orelse lic_b) |lp_val| {
             const lp_map = lp_val.asMap("licenses", null) catch return error.InvalidLicensePolicy;
             m.license_policy = try license.LicensePolicy.parseFromMap(allocator, lp_map);
-        }
-
-        if (root_map.getOptionalMap("toolchain", null) catch return error.InvalidManifest) |tc| {
-            tc.expectOnly(&TOOLCHAIN_KEYS, null) catch return error.InvalidManifest;
-            const qs_ver = (tc.getOptionalString("quicksilver", null) catch return error.InvalidManifest) orelse "main";
-            const repo = (tc.getOptionalString("repo", null) catch return error.InvalidManifest) orelse DEFAULT_QS_REPO;
-            const qs_d = try allocator.dupe(u8, qs_ver);
-            errdefer allocator.free(qs_d);
-            const repo_d = try allocator.dupe(u8, repo);
-            errdefer allocator.free(repo_d);
-            const sha_d = if (tc.getOptionalString("sha256", null) catch return error.InvalidManifest) |h| try allocator.dupe(u8, h) else null;
-            m.toolchain = .{
-                .quicksilver = qs_d,
-                .repo = repo_d,
-                .sha256 = sha_d,
-            };
         }
 
         if (root_map.getOptionalList("endpoints", null) catch return error.InvalidEndpoint) |eps| {
@@ -1764,19 +1740,6 @@ pub const Manifest = struct {
 
         if (self.license_policy) |*lp| {
             try lp.serializeInto(w, allocator);
-        }
-
-        if (self.toolchain) |tc| {
-            try w.writeAll("\ntoolchain:\n  quicksilver: ");
-            try qsyaml.writeScalar(w, tc.quicksilver);
-            try w.writeAll("\n  repo: ");
-            try qsyaml.writeScalar(w, tc.repo);
-            try w.writeByte('\n');
-            if (tc.sha256) |h| {
-                try w.writeAll("  sha256: ");
-                try qsyaml.writeScalar(w, h);
-                try w.writeByte('\n');
-            }
         }
 
         if (self.entrypoints.count() > 0) {

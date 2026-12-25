@@ -426,7 +426,7 @@ def find_library(explicit_path: str | os.PathLike[str] | None = None) -> str:
 
     raise FileNotFoundError(
         f"Could not locate libquicksilver ({', '.join(_lib_filenames())}). "
-        "Set QUICKSILVER_LIB or install a runtime with `qpk runtime install`."
+        "Set QUICKSILVER_LIB or install quicksilver with `qpk install`."
     )
 
 

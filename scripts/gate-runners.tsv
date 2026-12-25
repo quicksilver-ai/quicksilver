@@ -75,7 +75,6 @@ scripts/test-qpk-patches.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.ym
 scripts/test-qpk-projects.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-receipts.py	ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-recovery.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
-scripts/test-qpk-runtime.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-s3-no-recipes.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-selection.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-sources.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-

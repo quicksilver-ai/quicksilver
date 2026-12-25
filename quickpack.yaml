@@ -29,41 +29,6 @@ entrypoints:
     symbol: qs_ext_init_backend
     shutdown_symbol: qs_ext_shutdown
     build: zig build lib -Doptimize=ReleaseFast
-  macos-arm64:
-    library: zig-out/lib/libquicksilver{ext}
-    symbol: qs_ext_init_backend
-    shutdown_symbol: qs_ext_shutdown
-    build: zig build lib -Doptimize=ReleaseFast
-  metal:
-    library: zig-out/lib/libquicksilver{ext}
-    symbol: qs_ext_init_backend
-    shutdown_symbol: qs_ext_shutdown
-    build: zig build lib -Doptimize=ReleaseFast
-  linux-x86_64:
-    library: zig-out/lib/libquicksilver{ext}
-    symbol: qs_ext_init_backend
-    shutdown_symbol: qs_ext_shutdown
-    build: zig build lib -Doptimize=ReleaseFast
-  linux-arm64:
-    library: zig-out/lib/libquicksilver{ext}
-    symbol: qs_ext_init_backend
-    shutdown_symbol: qs_ext_shutdown
-    build: zig build lib -Doptimize=ReleaseFast
-  cuda:
-    library: zig-out/lib/libquicksilver{ext}
-    symbol: qs_ext_init_backend
-    shutdown_symbol: qs_ext_shutdown
-    build: zig build lib -Doptimize=ReleaseFast
-  rdna4:
-    library: zig-out/lib/libquicksilver{ext}
-    symbol: qs_ext_init_backend
-    shutdown_symbol: qs_ext_shutdown
-    build: zig build lib -Doptimize=ReleaseFast
-  hip:
-    library: zig-out/lib/libquicksilver{ext}
-    symbol: qs_ext_init_backend
-    shutdown_symbol: qs_ext_shutdown
-    build: zig build lib -Doptimize=ReleaseFast
 
 scripts:
   backends: zig build backends -Doptimize=ReleaseFast

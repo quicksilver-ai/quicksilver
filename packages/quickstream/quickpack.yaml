@@ -6,10 +6,6 @@ package:
   license: Apache-2.0
   description: "Weight Streaming, Host DMA Staging Transfer Ring & Lock-Free Token/SSE Output Streaming for Quicksilver"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test

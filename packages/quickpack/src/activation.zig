@@ -453,17 +453,16 @@ fn probeLiveDir(a: Allocator, anchor_fd: std.posix.fd_t, rel: []const u8, disp_p
 
 pub const JournalConfig = struct {
     /// Directory fd that `history_rel`, `live_rel`, `external_target`, and `manifest_target`
-    /// are relative to (`fsopen.CWD` for project generations, `toolchainsRoot` opened with
-    /// `.typed` for runtime generations).
+    /// are relative to (`fsopen.CWD` for project generations).
     anchor_fd: fsopen.Fd = fsopen.CWD,
-    /// Path string `anchor_fd` was opened from (`"."` for project, `toolchainsRoot` for runtime).
+    /// Path string `anchor_fd` was opened from (`"."` for project).
     anchor_path: []const u8 = ".",
-    /// Optional realpath of `anchor_path` so runtime journals written across a symlinked
-    /// HOME/temp ancestor normalize identically.
+    /// Optional realpath of `anchor_path` so journals written across a symlinked
+    /// ancestor normalize identically.
     anchor_realpath: ?[]const u8 = null,
-    /// History directory path relative to `anchor_fd` (e.g. `.qpk-history` or `.history/<v>`).
+    /// History directory path relative to `anchor_fd` (e.g. `.qpk-history`).
     history_rel: []const u8,
-    /// Live directory path relative to `anchor_fd` (e.g. `.quickpack` or `<v>`).
+    /// Live directory path relative to `anchor_fd` (e.g. `.quickpack`).
     live_rel: []const u8,
     /// Filename inside both `stage_dir` and `live_dir` holding the authoritative generation payload.
     marker_name: []const u8,
@@ -669,13 +668,12 @@ fn mapDirOpenErr(err: fsopen.Error) anyerror {
 }
 
 fn reportRecoveryRequired(cfg: JournalConfig, hist_display: []const u8, file: []const u8, reason: []const u8) void {
-    const is_runtime = cfg.external_target == null and cfg.manifest_target == null;
-    const rebuild_cmd = if (is_runtime) "qpk runtime install <version>" else "qpk install";
+    _ = cfg;
     std.debug.print(
         "qpk: recovery required — cannot use '{s}' ({s}).\n" ++
             "  Fix '{s}' (permissions or symlink) and re-run the command so recovery finishes,\n" ++
-            "  or move '{s}' aside and run `{s}` to rebuild from your manifest and lockfile.\n",
-        .{ file, reason, file, hist_display, rebuild_cmd },
+            "  or move '{s}' aside and run `qpk install` to rebuild from your manifest and lockfile.\n",
+        .{ file, reason, file, hist_display },
     );
 }
 

@@ -7,10 +7,6 @@ package:
   language: zig
   description: "MLX 0.33.0 gather matmul kernels: instantiation wrappers over packages/mlx_stock_metal (MIT, see NOTICE)"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 endpoints:
   - metal
 

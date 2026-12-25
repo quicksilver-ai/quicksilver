@@ -6,10 +6,6 @@ package:
   license: Apache-2.0
   description: "Comptime-typed model tensor layouts, declarative SafeTensors weight transforms, and single-owner BufferPlan for Quicksilver model runners"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 scripts:
   test: zig build quickweights-test
 

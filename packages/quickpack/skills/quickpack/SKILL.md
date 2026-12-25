@@ -31,14 +31,13 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk install [name\|spec...] [--weight <name>] [--endpoint <ep>] [--local] [--rebuild] [-g\|--global]` / `qpk i` | Fetch dependencies into `.quickpack/` (reusing verified entries from `$QUICKPACK_HOME/store/` via copy-on-write clone unless `--local`; `--weight <name>` installs an optional weight pack declared in the project or an installed model; `--rebuild` forces fresh builds; `-g`/`--global` targets `$QUICKPACK_HOME/global/`), run approved builds by default in an isolated scratch dir (prompting once `[y/N]` on an interactive TTY for unapproved versions, failing closed on non-TTY; `--no-build` skips builds; `--allow-builds` remains accepted), and write portable v5 YAML `quickpack.lock` (plus `.quickpack/.qpk-receipt` when any package was built) |
 | `qpk uninstall --weight <name>` | Uninstall an installed optional weight pack from `.quickpack/weights/` and `quickpack.lock` without editing `quickpack.yaml` |
 | `qpk store <gc [--dry-run] [--all] \| path>` | Print `$QUICKPACK_HOME/store` path or garbage-collect orphaned staging dirs, corrupted entries, and unreferenced cached sources/builds |
-| `qpk update [name...] [--endpoint <ep>]` | Re-resolve highest satisfying SemVer tag within manifest range (like `npm update`), run paranoid scan, and refresh `quickpack.lock` (or `qpk update quicksilver` for runtime) |
+| `qpk update [name...] [--endpoint <ep>]` | Re-resolve highest satisfying SemVer tag within manifest range (like `npm update`), run paranoid scan, and refresh `quickpack.lock` |
 | `qpk list` / `qpk ls` / `qpk status` | List entrypoints, dependencies (including `subdir`, SemVer `version` range, and locked version/commit), and scripts |
 | `qpk resolve [dep] [--endpoint <metal\|cuda\|cpu>]` | Resolve per-endpoint module entrypoint (`endpoint`, `library`, `symbol`, `shutdown_symbol`, `build`) via hierarchical fallback |
 | `qpk inspect [target] [--format json\|md] [--header <path>] [--endpoint <ep>]` | Inspect a project, installed package, or standalone `.dylib`/`.so` for exported C ABI binding points + C header signatures & doc comments (pure-Zig Mach-O 64/Fat + ELF 64 parser; zero `dlopen`/`nm`; pipe-safe JSON `quickpack.inspect.v1` on stdout by default, or `--format md`) |
 | `qpk scan [path]` | **MANDATORY**: Run the built-in paranoid static supply-chain scanner over `.quickpack/` or a target path |
 | `qpk verify` | Verify every file in `.quickpack/` against `quickpack.lock` SHA-256 digests |
 | `qpk run <script> [-- args...]` | Run a `scripts:` entry with `pre<script>`/`post<script>` hooks and `.quickpack` + endpoint env injected |
-| `qpk runtime <install\|use\|update\|list\|which> [ver]` | Manage Quicksilver runtime versions (`~/.quickpack/toolchains/quicksilver/`) |
 | `qpk skill [print\|install [--global\|--local]]` | Print or install this `quickpack` agent skill |
 | `qpk remove <name>` / `qpk clean` | Remove a dependency or wipe `.quickpack/` |
 

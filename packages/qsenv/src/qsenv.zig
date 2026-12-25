@@ -295,8 +295,8 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .qpk = true, .python_binding = true },
         .default_path = null,
         .grammar_hint = "non-empty path",
-        .consumer = "packages/quickpack/src/main.zig (runtime store) + declaration.zig + bindings/python",
-        .doc = "Override the `qpk` home directory (toolchains, active runtime, and build permits); unset or empty resolves to `$HOME/.quickpack`. Read by both `qpk` and the Python binding (`bindings/python`).",
+        .consumer = "packages/quickpack/src/home_env.zig + declaration.zig + bindings/python",
+        .doc = "Override the `qpk` home directory (shared store, global installs, and build permits); unset or empty resolves to `$HOME/.quickpack`. Read by both `qpk` and the Python binding (`bindings/python`).",
     },
     .{
         .id = .hf_token,
@@ -326,8 +326,8 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .python_binding = true, .qpk = true },
         .default_path = null,
         .grammar_hint = "non-empty path",
-        .consumer = "packages/quickpack/src/runtime.zig + bindings/python",
-        .doc = "Explicit path to `libquicksilver.{dylib,so}` or `quicksilver.dll` (explicit user override for `qpk runtime.resolve` and the Python binding; below `QPK_RUNTIME_LIB` there).",
+        .consumer = "packages/quickpack/src/declaration.zig + bindings/python",
+        .doc = "Explicit path to `libquicksilver.{dylib,so}` or `quicksilver.dll` (explicit user override for the Python/Swift bindings; below `QPK_RUNTIME_LIB` there).",
     },
     .{
         .id = .qpk_device_id,
@@ -370,8 +370,8 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .qpk = true, .python_binding = true },
         .default_path = null,
         .grammar_hint = "resolved libquicksilver path",
-        .consumer = "child processes of qpk run + bindings/python",
-        .doc = "Resolved `libquicksilver.{dylib,so}` or `quicksilver.dll` path exported to child processes by `qpk run` (highest priority in `bindings/python`; reserved: no env or adapter override).",
+        .consumer = "packages/quickpack/src/runner.zig (stripped/reserved) + bindings/python",
+        .doc = "Explicit `libquicksilver.{dylib,so}` or `quicksilver.dll` path override (highest priority in `bindings/python`; reserved and stripped by `qpk run` so package adapters cannot override it).",
     },
     .{
         .id = .qpk_output_keys,

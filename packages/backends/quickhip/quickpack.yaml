@@ -6,14 +6,7 @@ package:
   license: Apache-2.0
   description: "AMD ROCm/HIP / hipRTC / hipGraph GPU Backend Extension for Quicksilver"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 entrypoints:
-  default:
-    library: zig-out/lib/libquickhip{ext}
-    symbol: qs_backend_plugin_init_v3
   hip:
     library: zig-out/lib/libquickhip{ext}
     symbol: qs_backend_plugin_init_v3

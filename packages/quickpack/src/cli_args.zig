@@ -70,7 +70,6 @@ pub const CommandId = enum {
     install,
     build,
     update,
-    update_quicksilver,
     adapt,
     resolve,
     inspect,
@@ -84,14 +83,6 @@ pub const CommandId = enum {
     skill_install,
     list,
     run,
-    runtime_group,
-    runtime_list,
-    runtime_which,
-    runtime_use,
-    runtime_rollback,
-    runtime_approve,
-    runtime_install,
-    runtime_update,
     rollback,
     recover,
     gc,
@@ -174,17 +165,6 @@ const STORE_SUBS = [_]Spec{
     },
 };
 
-const RUNTIME_INSTALL_FLAGS = [_]Flag{
-    .{ .name = "--repo", .value = .required, .value_hint = "<url>" },
-    .{ .name = "--commit", .value = .required, .value_hint = "<sha>" },
-    .{ .name = "--allow-builds", .value = .none },
-};
-
-const RUNTIME_APPROVE_FLAGS = [_]Flag{
-    .{ .name = "--repo", .value = .required, .value_hint = "<url>" },
-    .{ .name = "--commit", .value = .required, .value_hint = "<sha>" },
-};
-
 const ADD_SPECS_HELP =
     \\    Specs (support monorepo `//<subdir>` and npm SemVer `@^0.2.0`, `@~1.2.3`, `@1.2.x`, `@*`):
     \\      backend:<metal|cuda>[@ref|^range]      Quicksilver GPU backend plugin (quickmetal, quickcuda)
@@ -223,16 +203,6 @@ const PATCH_SUBS = [_]Spec{
     },
 };
 
-const UPDATE_SUBS = [_]Spec{
-    .{
-        .id = .update_quicksilver,
-        .name = "quicksilver",
-        .flags = &RUNTIME_INSTALL_FLAGS,
-        .positionals = .{ .names = &.{"[ver]"}, .min = 0, .max = 1 },
-        .summary = "Update the Quicksilver runtime (alias for `qpk runtime update`)",
-    },
-};
-
 const SKILL_SUBS = [_]Spec{
     .{
         .id = .skill_print,
@@ -248,53 +218,6 @@ const SKILL_SUBS = [_]Spec{
         },
         .conflicts = &.{.{ "--local", "--global" }},
         .summary = "Install the bundled paranoid `quickpack` agent skill",
-    },
-};
-
-const RUNTIME_SUBS = [_]Spec{
-    .{
-        .id = .runtime_list,
-        .name = "list",
-        .aliases = &.{"ls"},
-        .summary = "List installed Quicksilver runtimes",
-    },
-    .{
-        .id = .runtime_which,
-        .name = "which",
-        .summary = "Print the active Quicksilver runtime path",
-    },
-    .{
-        .id = .runtime_use,
-        .name = "use",
-        .positionals = .{ .names = &.{"<ver>"}, .min = 1, .max = 1 },
-        .summary = "Switch the active Quicksilver runtime version",
-    },
-    .{
-        .id = .runtime_rollback,
-        .name = "rollback",
-        .positionals = .{ .names = &.{"<ver>"}, .min = 1, .max = 1 },
-        .summary = "Roll back a Quicksilver runtime version",
-    },
-    .{
-        .id = .runtime_approve,
-        .name = "approve",
-        .flags = &RUNTIME_APPROVE_FLAGS,
-        .positionals = .{ .names = &.{"[ver]"}, .min = 0, .max = 1 },
-        .summary = "Grant a commit-bound build permit for a runtime version",
-    },
-    .{
-        .id = .runtime_install,
-        .name = "install",
-        .flags = &RUNTIME_INSTALL_FLAGS,
-        .positionals = .{ .names = &.{"[ver]"}, .min = 0, .max = 1 },
-        .summary = "Install a Quicksilver runtime version",
-    },
-    .{
-        .id = .runtime_update,
-        .name = "update",
-        .flags = &RUNTIME_INSTALL_FLAGS,
-        .positionals = .{ .names = &.{"[ver]"}, .min = 0, .max = 1 },
-        .summary = "Update a Quicksilver runtime version",
     },
 };
 
@@ -429,9 +352,7 @@ pub const COMMANDS = [_]Spec{
         .flags = &UPDATE_FLAGS,
         .conflicts = &.{.{ "--local", "--global" }},
         .positionals = .{ .names = &.{"[name...]"}, .min = 0, .max = null },
-        .summary = "Re-resolve highest satisfying SemVer tags (or `qpk update quicksilver`)",
-        .sub = &UPDATE_SUBS,
-        .sub_is_optional = true,
+        .summary = "Re-resolve highest satisfying SemVer tags for dependencies",
     },
     .{
         .id = .adapt,
@@ -532,13 +453,6 @@ pub const COMMANDS = [_]Spec{
         .positionals = .{ .names = &.{"<script>"}, .min = 1, .max = 1 },
         .passthrough = .after_script,
         .summary = "Run a `scripts:` entry with .quickpack and endpoint env injected",
-    },
-    .{
-        .id = .runtime_group,
-        .name = "runtime",
-        .summary = "Manage Quicksilver runtime versions",
-        .sub = &RUNTIME_SUBS,
-        .default_sub = "list",
     },
     .{
         .id = .store_group,
@@ -697,6 +611,17 @@ pub fn isRemovedRecipeCommand(tok: []const u8) bool {
 pub fn printRemovedRecipeCommandError() void {
     std.debug.print(
         "qpk: 'qpk recipe' was removed; recipes now belong to qsrv (use `qsrv recipe show` or `qsrv --recipe <name>`)\n",
+        .{},
+    );
+}
+
+pub fn isRemovedRuntimeCommand(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "runtime");
+}
+
+pub fn printRemovedRuntimeCommandError() void {
+    std.debug.print(
+        "qpk: 'qpk runtime' was removed in qpk 0.7.0; declare Quicksilver as a regular `libs:` dependency in quickpack.yaml instead\n",
         .{},
     );
 }
@@ -1082,7 +1007,7 @@ pub fn formatGlobalUsageAlloc(allocator: std.mem.Allocator) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
-    try w.writeAll("qpk (Quickpack) — Package manager, script runner & runtime updater for Quicksilver\n\nUsage:\n");
+    try w.writeAll("qpk (Quickpack) — Package manager & script runner for Quicksilver\n\nUsage:\n");
     for (&COMMANDS) |*spec| {
         if (!spec.show_in_global_help) continue;
         if (spec.sub.len > 0 and !spec.sub_is_optional) {

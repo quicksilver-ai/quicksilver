@@ -111,7 +111,7 @@ qpk flushes files and parent directories at each step. It writes `quickpack.yaml
 
 **Ships.** The [release workflow](../.github/workflows/release-qpk.yml) publishes `qpk-v*` archives with a signed `SHA256SUMS`. `scripts/install-qpk.sh` verifies the signature and each archive digest before extraction. It installs `qpk` and `quickdevice` as a pair, and switches both at once through `.qpk-generations/current`. [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#support-matrix) owns the targets, the key checks and the installer options.
 
-**Proposed.** Keep the runtime version selection independent of CLI upgrades. Today `qpk runtime` keeps one directory per runtime version ([runtime.zig](../packages/quickpack/src/runtime.zig)). `scripts/test-qpk-runtime.sh` checks that each version installs in its own `toolchains/quicksilver/<version>/` directory.
+**Proposed.** Keep Quicksilver library versions independent of CLI upgrades via standard `libs:` declarations in `quickpack.yaml`.
 
 ## Verification
 

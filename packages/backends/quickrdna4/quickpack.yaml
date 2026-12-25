@@ -6,14 +6,7 @@ package:
   license: Apache-2.0
   description: "Direct AMD RDNA 4 (GFX12: gfx1200/gfx1201) /dev/kfd HSA-AQL + HSACO GPU Backend Extension for Quicksilver"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 entrypoints:
-  default:
-    library: zig-out/lib/libquickrdna4{ext}
-    symbol: qs_backend_plugin_init_v3
   rdna4:
     library: zig-out/lib/libquickrdna4{ext}
     symbol: qs_backend_plugin_init_v3
