@@ -4,7 +4,8 @@ name: Quicksilver CI
   push:
     branches: [main, 'ci-batch/**']
   pull_request:
-    branches: [main]
+    # batch/**: a pull request into an open merge batch gets the same Linux checks. Pull requests never start Mac jobs (ci-path-router.py).
+    branches: [main, 'batch/**']
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
     types: [checks_requested]
