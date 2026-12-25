@@ -2568,6 +2568,11 @@ fn validatePublishPackage(
     io: std.Io,
     env_map: *const std.process.Environ.Map,
     stage_dir: []const u8,
+    worktree_top: []const u8,
+    remote: []const u8,
+    odb_tree_root: []const u8,
+    pkg_rel: []const u8,
+    source_archive_path: ?[]const u8,
     target_env: declaration.EnvInput,
     explicit_ep: ?[]const u8,
     explicit_dev: ?[]const u8,
@@ -2649,28 +2654,125 @@ fn validatePublishPackage(
         }
     }
 
-    const has_build_zig = try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m);
+    const is_scoped = is_subdir or is_monorepo_root;
+    const git_tag = try semver.formatPublishTagAlloc(allocator, m.name, m.tag_prefix, target_ver, is_scoped);
+    errdefer allocator.free(git_tag);
 
-    try fetcher.runParanoidScan(allocator, validate_dir, m.name);
+    var all_deps_bundled_in_archive = false;
+    var unpacked_archive_dir: ?fsopen.Dir = null;
+    defer if (unpacked_archive_dir) |*ud| ud.close();
+    var unpacked_archive_path: ?[]u8 = null;
+    defer if (unpacked_archive_path) |up| allocator.free(up);
+
+    const has_build_zig = if (source_archive_path) |arch_path| blk_sa: {
+        const tool_env = tools.EnvLookup.fromEnvironMap(env_map);
+        try publish_release.verifySuppliedSourceArchive(
+            allocator,
+            io,
+            odb_tree_root,
+            pkg_rel,
+            m.name,
+            target_ver,
+            git_tag,
+            is_scoped,
+            stage_dir,
+            arch_path,
+            tool_env,
+        );
+        const unpack_path = try std.fmt.allocPrint(allocator, "{s}/src-archive-check", .{stage_dir});
+        unpacked_archive_path = unpack_path;
+        unpacked_archive_dir = try publish_release.openTypedDir(allocator, unpack_path, false);
+        const unpack_fd = unpacked_archive_dir.?.fd;
+
+        // Treat declared deps as bundled in the verified `--source-archive` ONLY when every
+        // dep is a same-repo GitHub monorepo subdir present inside the archive (and has no
+        // external patches). Foreign-repo deps still require a valid locked section.
+        if (m.deps.items.len == 0) {
+            all_deps_bundled_in_archive = true;
+        } else {
+            const remote_repo_slug = try publish_release.resolveRemoteRepoSlugAlloc(
+                allocator,
+                io,
+                worktree_top,
+                remote,
+                tool_env,
+            );
+            defer if (remote_repo_slug) |s| allocator.free(s);
+            if (remote_repo_slug) |slug| {
+                var bundled = true;
+                for (m.deps.items) |*dep| {
+                    if (dep.source != .github or dep.patches.items.len > 0) {
+                        bundled = false;
+                        break;
+                    }
+                    const dep_repo = dep.repo orelse {
+                        bundled = false;
+                        break;
+                    };
+                    if (!std.ascii.eqlIgnoreCase(dep_repo, slug)) {
+                        bundled = false;
+                        break;
+                    }
+                    const sd = dep.subdir orelse {
+                        bundled = false;
+                        break;
+                    };
+                    const st = try fsopen.statOptional(allocator, unpack_fd, sd, .{
+                        .source = .project,
+                        .max_bytes = 0,
+                    }, .directory);
+                    if (st == null) {
+                        bundled = false;
+                        break;
+                    }
+                }
+                all_deps_bundled_in_archive = bundled;
+            }
+        }
+
+        const bz_rel = if (pkg_rel.len == 0 or std.mem.eql(u8, pkg_rel, "."))
+            try allocator.dupe(u8, "build.zig")
+        else
+            try std.fmt.allocPrint(allocator, "{s}/build.zig", .{pkg_rel});
+        defer allocator.free(bz_rel);
+        const bz_st = try fsopen.statOptional(allocator, unpack_fd, bz_rel, .{
+            .source = .project,
+            .max_bytes = 0,
+        }, .file);
+        if (bz_st == null and publish_gate.manifestInvokesZigBuild(&m)) {
+            std.debug.print("qpk publish: {s}: manifest runs 'zig build' without '{s}' in --source-archive\n", .{ m.name, bz_rel });
+            return error.NotStandalone;
+        }
+        break :blk_sa (bz_st != null);
+    } else try publish_gate.validateStandalonePackage(allocator, pkg_dir_h.fd, &m);
+
+    const scan_target_dir = unpacked_archive_path orelse validate_dir;
+    const sec_policy_opt: ?*const scanner.SecurityPolicy = if (m.security_policy) |*sp| sp else null;
+    try fetcher.runParanoidScanWithWaivers(allocator, scan_target_dir, m.name, sec_policy_opt);
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
     defer allocator.free(lock_path);
     const resolution = @import("resolution.zig");
     var lf = try resolution.loadReader(allocator, io, lock_path, lock_reader.policyFor(.publish));
     defer lf.deinit();
-    const sel = try selectTargetLockSection(
-        allocator,
-        io,
-        target_env,
-        &m,
-        explicit_ep,
-        explicit_dev,
-        &lf,
-        "qpk publish",
-        true,
-    );
-    const pub_entries = sel.entries;
-    try fetcher.validatePublishLockSection(allocator, &m, &lf, pub_entries);
+    var pub_entries: []const manifest.LockEntry = &.{};
+    var pub_section_key: ?[]const u8 = null;
+    if (!all_deps_bundled_in_archive) {
+        const sel = try selectTargetLockSection(
+            allocator,
+            io,
+            target_env,
+            &m,
+            explicit_ep,
+            explicit_dev,
+            &lf,
+            "qpk publish",
+            true,
+        );
+        pub_entries = sel.entries;
+        pub_section_key = sel.section_key;
+        try fetcher.validatePublishLockSection(allocator, &m, &lf, pub_entries);
+    }
 
     var opened_pst: ?store.Opened(store.Store) = if (pub_entries.len > 0)
         try store.Store.openOptional(allocator, worktree_pkg_dir, .live)
@@ -2691,7 +2793,11 @@ fn validatePublishPackage(
     } else null;
 
     const policy_opt: ?*const license.LicensePolicy = if (m.license_policy) |*lp| lp else null;
-    const proj_dir_view: store.Dir = .{
+    const proj_dir_view: store.Dir = if (unpacked_archive_dir) |ud| .{
+        .allocator = allocator,
+        .fd = ud.fd,
+        .path = @constCast(unpacked_archive_path.?),
+    } else .{
         .allocator = allocator,
         .fd = pkg_dir_h.fd,
         .path = @constCast(validate_dir),
@@ -2702,7 +2808,7 @@ fn validatePublishPackage(
         .project_dir = &proj_dir_view,
         .store_opt = pst,
         .entries = pub_entries,
-        .section_key = sel.section_key,
+        .section_key = pub_section_key,
         .policy = policy_opt,
         .mode = .publish,
     });
@@ -2726,9 +2832,10 @@ fn validatePublishPackage(
         const iso_pkg = try std.fmt.allocPrint(allocator, "{s}/pkg", .{iso_root});
         defer allocator.free(iso_pkg);
 
+        const iso_copy_src = unpacked_archive_path orelse validate_dir;
         var cp_res = try tools.run(allocator, io, .copy_fs, .{
             .copy_mode = .recursive_no_deref,
-            .copy_src = validate_dir,
+            .copy_src = iso_copy_src,
             .copy_dst = iso_pkg,
             .env_lookup = tools.EnvLookup.fromEnvironMap(env_map),
         });
@@ -2738,8 +2845,14 @@ fn validatePublishPackage(
             return error.NotStandalone;
         }
 
+        const iso_build_dir = if (unpacked_archive_path != null and pkg_rel.len > 0 and !std.mem.eql(u8, pkg_rel, "."))
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_pkg, pkg_rel })
+        else
+            try allocator.dupe(u8, iso_pkg);
+        defer allocator.free(iso_build_dir);
+
         if (pst) |st| {
-            const iso_store = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_pkg, std.fs.path.basename(st.root_path) });
+            const iso_store = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ iso_build_dir, std.fs.path.basename(st.root_path) });
             defer allocator.free(iso_store);
             var cp_st = try tools.run(allocator, io, .copy_fs, .{
                 .copy_mode = .recursive_no_deref,
@@ -2755,7 +2868,7 @@ fn validatePublishPackage(
         }
 
         var b_res = tools.run(allocator, io, .zig_build_runtime, .{
-            .cwd = .{ .path = iso_pkg },
+            .cwd = .{ .path = iso_build_dir },
             .zig_args = &.{"build"},
             .build_home = iso_home,
             .zig_global_cache_dir = env_map.get("ZIG_GLOBAL_CACHE_DIR"),
@@ -2772,9 +2885,6 @@ fn validatePublishPackage(
         }
     }
 
-    const is_scoped = is_subdir or is_monorepo_root;
-    const git_tag = try semver.formatPublishTagAlloc(allocator, m.name, m.tag_prefix, target_ver, is_scoped);
-    errdefer allocator.free(git_tag);
     const ver_dup = try allocator.dupe(u8, target_ver);
     errdefer allocator.free(ver_dup);
 
@@ -2896,6 +3006,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const tag_only = parsed.has("--tag-only");
     const assume_yes = parsed.has("--yes");
     const filter_pkg = parsed.get("--package");
+    const source_archive = parsed.get("--source-archive");
     const remote = parsed.get("--remote") orelse "origin";
     const sign_key = parsed.get("--sign-key");
     const extra_assets = try parsed.getAllAlloc(allocator, "--asset");
@@ -2905,6 +3016,10 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (!has_check and !has_apply) {
         std.debug.print("qpk publish: expected exactly one mode flag (--check or --apply)\n", .{});
         cli_args.printUsage(allocator, parsed.parent, parsed.spec);
+        return error.InvalidArgs;
+    }
+    if (source_archive != null and filter_pkg == null) {
+        std.debug.print("qpk publish: --source-archive requires --package <name>\n", .{});
         return error.InvalidArgs;
     }
     const check_only = has_check;
@@ -2925,6 +3040,37 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.Io.Dir.cwd().deleteTree(io, stage_dir) catch {};
         allocator.free(stage_dir);
     }
+
+    // Copy any caller-supplied `--source-archive` ONCE into our private 0700 stage dir before
+    // any validation, then use ONLY that staged copy for both validation and upload (no TOCTOU).
+    var staged_source_archive: ?[]u8 = null;
+    defer if (staged_source_archive) |sa| allocator.free(sa);
+    if (source_archive) |raw_arch| {
+        const base = std.fs.path.basename(raw_arch);
+        if (!manifest.isSafeName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
+            std.debug.print("qpk publish: --source-archive '{s}' must have a safe .tar.gz filename\n", .{raw_arch});
+            return error.InvalidAsset;
+        }
+        const supplied_dir_path = try std.fmt.allocPrint(allocator, "{s}/supplied-source", .{stage_dir});
+        defer allocator.free(supplied_dir_path);
+        var supplied_dir = try publish_release.openTypedDir(allocator, supplied_dir_path, true);
+        supplied_dir.close();
+        const staged_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ supplied_dir_path, base });
+        errdefer allocator.free(staged_path);
+        var cp_arch = try tools.run(allocator, io, .copy_fs, .{
+            .copy_mode = .plain,
+            .copy_src = raw_arch,
+            .copy_dst = staged_path,
+            .env_lookup = tools.EnvLookup.fromEnvironMap(env_map),
+        });
+        defer cp_arch.deinit(allocator);
+        if (cp_arch.status != .exited or cp_arch.status.exited != 0) {
+            std.debug.print("qpk publish: failed to stage --source-archive '{s}'\n", .{raw_arch});
+            return error.InvalidAsset;
+        }
+        staged_source_archive = staged_path;
+    }
+
     const inspect_root = try std.fmt.allocPrint(allocator, "{s}/tree", .{stage_dir});
     defer allocator.free(inspect_root);
     try publish_odb.extractCommitTreeFromOdb(
@@ -2955,7 +3101,62 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     var had_errors = false;
 
+    // When `--package <name>` is supplied, first scan all manifests lightly to detect
+    // duplicate publishable names/tags across the repo without failing on unrelated
+    // packages' standalone/license validation.
+    var filter_identities: std.ArrayList(publish_release.ManifestIdentity) = .empty;
+    defer {
+        for (filter_identities.items) |*id| id.deinit(allocator);
+        filter_identities.deinit(allocator);
+    }
+    if (filter_pkg != null) {
+        var odb_root = try publish_release.openTypedDir(allocator, inspect_root, false);
+        defer odb_root.close();
+        for (discovered.items) |rel| {
+            const is_sub = !std.mem.eql(u8, rel, ".");
+            const is_scoped = is_sub or is_monorepo;
+            const ident_opt = publish_release.parseManifestIdentity(allocator, odb_root.fd, rel, is_scoped) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                had_errors = true;
+                continue;
+            };
+            if (ident_opt) |ident_val| {
+                var ident = ident_val;
+                errdefer ident.deinit(allocator);
+                try filter_identities.append(allocator, ident);
+            }
+        }
+        for (filter_identities.items, 0..) |cur, i| {
+            if (!cur.publishable) continue;
+            for (filter_identities.items[0..i]) |prev| {
+                if (!prev.publishable) continue;
+                if (std.mem.eql(u8, prev.name, cur.name)) {
+                    std.debug.print("error: {s}: duplicate package name '{s}' (also in {s})\n", .{ cur.rel, cur.name, prev.rel });
+                    had_errors = true;
+                }
+                if (prev.tag != null and cur.tag != null and std.mem.eql(u8, prev.tag.?, cur.tag.?)) {
+                    std.debug.print("error: {s}: duplicate tag '{s}' (also in {s})\n", .{ cur.rel, cur.tag.?, prev.rel });
+                    had_errors = true;
+                }
+            }
+        }
+    }
+
     for (discovered.items) |rel| {
+        if (filter_pkg) |fp| {
+            var matches_filter = false;
+            for (filter_identities.items) |ident| {
+                if (std.mem.eql(u8, ident.rel, rel) and std.mem.eql(u8, ident.name, fp)) {
+                    matches_filter = true;
+                    break;
+                }
+            }
+            if (!matches_filter) {
+                try skipped.append(allocator, try allocator.dupe(u8, rel));
+                continue;
+            }
+        }
+
         const pkg_path = if (std.mem.eql(u8, rel, "."))
             try allocator.dupe(u8, inspect_root)
         else
@@ -2976,6 +3177,11 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             io,
             env_map,
             stage_dir,
+            wt.top,
+            remote,
+            inspect_root,
+            rel,
+            staged_source_archive,
             ctx.cli_env.targetEnv(),
             explicit_ep,
             explicit_dev,
@@ -2995,21 +3201,16 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             continue;
         }
 
-        for (packages.items) |prev| {
-            if (std.mem.eql(u8, prev.name, vres.name)) {
-                std.debug.print("error: {s}: duplicate package name '{s}' (also in {s})\n", .{ rel, vres.name, prev.rel });
-                had_errors = true;
-            }
-            if (std.mem.eql(u8, prev.tag, vres.tag.?)) {
-                std.debug.print("error: {s}: duplicate tag '{s}' (also in {s})\n", .{ rel, vres.tag.?, prev.rel });
-                had_errors = true;
-            }
-        }
-
-        if (filter_pkg) |fp| {
-            if (!std.mem.eql(u8, vres.name, fp)) {
-                try skipped.append(allocator, try allocator.dupe(u8, rel));
-                continue;
+        if (filter_pkg == null) {
+            for (packages.items) |prev| {
+                if (std.mem.eql(u8, prev.name, vres.name)) {
+                    std.debug.print("error: {s}: duplicate package name '{s}' (also in {s})\n", .{ rel, vres.name, prev.rel });
+                    had_errors = true;
+                }
+                if (std.mem.eql(u8, prev.tag, vres.tag.?)) {
+                    std.debug.print("error: {s}: duplicate tag '{s}' (also in {s})\n", .{ rel, vres.tag.?, prev.rel });
+                    had_errors = true;
+                }
             }
         }
 
@@ -3062,6 +3263,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 .worktree_top = wt.top,
                 .stage_dir = stage_dir,
                 .remote = remote,
+                .source_archive_path = staged_source_archive,
                 .extra_assets = extra_assets,
                 .sign_key = sign_key,
                 .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),

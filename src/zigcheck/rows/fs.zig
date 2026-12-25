@@ -166,6 +166,8 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "posix.AT", .kind = .constant },
     .{ .path = "posix.O", .kind = .constant },
     .{ .path = "posix.F", .kind = .constant },
+    .{ .path = "posix.FD_CLOEXEC", .kind = .constant },
+    .{ .path = "posix.MSG", .kind = .constant },
     .{ .path = "posix.S", .kind = .constant },
     .{ .path = "posix.W", .kind = .constant },
     .{ .path = "posix.POLL", .kind = .constant },
@@ -270,6 +272,13 @@ pub const rows = [_]Row{
                 .name = "createDirPath",
                 .count = 1,
                 .reason = "build-time fusion header and MSL code generator tool",
+                .remover = "none: build codegen tool",
+            },
+            .{
+                .site = .{ .path = "packages/groups/fusion_gen_main.zig", .decl = "emitDeviceMslBundle" },
+                .name = "readFileAlloc",
+                .count = 1,
+                .reason = "build-time fusion header and MSL code generator tool reading --only-file subset list",
                 .remover = "none: build codegen tool",
             },
             .{
@@ -1250,6 +1259,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "stream-hash engine shared library or qsrv binary for startup diagnostic report",
                 .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/diag.zig", .decl = "readLinuxProcStatusFootprint" },
+                .name = "typed",
+                .count = 1,
+                .reason = "fixed Linux /proc/self/status process footprint telemetry (VmRSS/VmHWM)",
+                .remover = "none: audited fixed system path",
             },
             .{
                 .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "loadWorkloads" },
@@ -2510,6 +2526,43 @@ pub const rows = [_]Row{
                 .remover = "none: network socket transport",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.acceptNonBlocking" },
+                .name = "std.Io.net.Stream",
+                .count = 1,
+                .allow_type = true,
+                .reason = "single-owner non-blocking accept on poll-ready listener (#1618)",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.acceptNonBlocking" },
+                .name = "std.Io.net.IpAddress",
+                .count = 1,
+                .allow_type = true,
+                .reason = "single-owner non-blocking accept on poll-ready listener (#1618)",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.acceptNonBlocking" },
+                .name = "std.c.accept",
+                .count = 1,
+                .reason = "single-owner non-blocking accept on poll-ready listener (#1618)",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/main.zig", .decl = "handleSignal" },
+                .name = "std.c._exit",
+                .count = 1,
+                .reason = "async-signal-safe immediate termination on second SIGINT/SIGTERM during drain (#1618)",
+                .remover = "none: POSIX signal handler",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/stream_bridge.zig", .decl = "RequestBridge.isClientDisconnected" },
+                .name = "std.c.recv",
+                .count = 1,
+                .reason = "non-blocking MSG_PEEK disconnect probe on active client socket (#1618)",
+                .remover = "none: network socket transport",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.connectionThreadMain" },
                 .name = "std.Io.net.Stream",
                 .count = 1,
@@ -2648,6 +2701,14 @@ pub const rows = [_]Row{
                 .remover = "none: build audit tool",
             },
             .{
+                .site = .{ .path = "src/op_contract/build.zig", .decl = "build" },
+                .name = "std.Build",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Zig build script type signature",
+                .remover = "none: build.zig build graph",
+            },
+            .{
                 .site = .{ .path = "packages/fsopen/src/plugin_boundary.zig", .decl = "linuxAddressInExecPtLoad.Cb.visit" },
                 .name = "std.c.dl_phdr_info",
                 .count = 1,
@@ -2772,6 +2833,34 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "process exit cleanup hook for qwen4 benchmark harness",
                 .remover = "none: non-filesystem libc process exit hook",
+            },
+            .{
+                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_self" },
+                .name = "pthread_self",
+                .count = 1,
+                .reason = "records builder pthread handle for single-flight background-compile QoS promotion on macOS",
+                .remover = "none: non-filesystem Darwin libc thread identity query",
+            },
+            .{
+                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.qos_class_self" },
+                .name = "qos_class_self",
+                .count = 1,
+                .reason = "reads foreground waiter QoS class for single-flight background-compile promotion on macOS",
+                .remover = "none: non-filesystem Darwin libc thread QoS query",
+            },
+            .{
+                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_override_qos_class_start_np" },
+                .name = "pthread_override_qos_class_start_np",
+                .count = 1,
+                .reason = "temporarily boosts an in-flight background pre-warm thread when a foreground caller waits on the same key on macOS",
+                .remover = "none: non-filesystem Darwin libc thread QoS override",
+            },
+            .{
+                .site = .{ .path = "src/device.zig", .decl = "darwin_qos.pthread_override_qos_class_end_np" },
+                .name = "pthread_override_qos_class_end_np",
+                .count = 1,
+                .reason = "releases temporary QoS boost once the foreground single-flight waiter wakes on macOS",
+                .remover = "none: non-filesystem Darwin libc thread QoS override",
             },
             .{
                 .site = .{ .path = "src/mlx_compat/prewarm.zig", .decl = "darwin_qos.pthread_set_qos_class_self_np" },
@@ -3048,15 +3137,16 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369); all 6 #909 FS-N raw path-op entries are now routed through fsopen.
     try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (22 allow rows, 0 follow-up rows, 6 owner rows:
+    // FS-N5 whole-repo extern gate invariants (26 allow rows, 0 follow-up rows, 6 owner rows:
     // scattered libm allow rows consolidated into single host_libm.zig owner row, #1484;
     // +1 Darwin pthread_set_qos_class_self_np for #1477 QOS_CLASS_UTILITY pre-warm worker;
+    // +4 Darwin pthread QoS override externs in PipelineCache for single-flight bg->fg promotion;
     // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 22), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 26), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

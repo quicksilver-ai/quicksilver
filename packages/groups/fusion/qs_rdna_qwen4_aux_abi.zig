@@ -3,9 +3,10 @@
 //! kernels in `quickgroup-fusion` (`qs_fusion_rdna_qwen4_aux.qk.hpp`, #519 D1, #207).
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
+const op_contract = @import("op_contract");
 
 pub const InitHcParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     dim: u32,
@@ -14,7 +15,7 @@ pub const InitHcParams = extern struct {
 };
 
 pub const HcNormQ8Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     dim: u32,
@@ -23,7 +24,7 @@ pub const HcNormQ8Params = extern struct {
 };
 
 pub const HcPreMixQ8Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     dim: u32,
@@ -32,7 +33,7 @@ pub const HcPreMixQ8Params = extern struct {
 };
 
 pub const ScaleSiluQ8Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     in_stride_elems: u32,
@@ -41,7 +42,7 @@ pub const ScaleSiluQ8Params = extern struct {
 };
 
 pub const Conv4SiluParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     channels: u32,
@@ -54,7 +55,7 @@ pub const Conv4SiluParams = extern struct {
 };
 
 pub const PleGateParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     dim: u32,
@@ -63,7 +64,7 @@ pub const PleGateParams = extern struct {
 };
 
 pub const QsaQkRopeParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     pos0: u32,
@@ -72,7 +73,7 @@ pub const QsaQkRopeParams = extern struct {
 };
 
 pub const QsaIprepParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     pos0: u32,
@@ -81,7 +82,7 @@ pub const QsaIprepParams = extern struct {
 };
 
 pub const QsaPoolF16Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     first_block: u32,
     n_blocks: u32,
@@ -90,7 +91,7 @@ pub const QsaPoolF16Params = extern struct {
 };
 
 pub const MoeRouterParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     _pad0: u32 = 0,
@@ -99,7 +100,7 @@ pub const MoeRouterParams = extern struct {
 };
 
 pub const SwigluQ8Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     n_elems: u32,
     write_q8: u32,
@@ -108,7 +109,7 @@ pub const SwigluQ8Params = extern struct {
 };
 
 pub const RowDotParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     K: u32,
@@ -117,7 +118,7 @@ pub const RowDotParams = extern struct {
 };
 
 pub const GemvBf16Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     M: u32,
@@ -130,7 +131,7 @@ pub const GemvBf16Params = extern struct {
 };
 
 pub const RmsNormQ8Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     dim: u32,
@@ -139,7 +140,7 @@ pub const RmsNormQ8Params = extern struct {
 };
 
 pub const DfQkNormRopeParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     pos0: u32,

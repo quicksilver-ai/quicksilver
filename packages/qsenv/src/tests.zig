@@ -258,6 +258,18 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     }
 }
 
+test "qsenv.RmsFormula parses the thread rules and refuses malformed formulas" {
+    const f = try qsenv.RmsFormula.parse("128:32,max:256");
+    try std.testing.expectEqual(@as(usize, 2), f.len);
+    try std.testing.expectEqual(qsenv.RmsFormula.Rule{ .limit = 128, .threads = 32 }, f.rules[0]);
+    try std.testing.expectEqual(qsenv.RmsFormula.Rule{ .limit = std.math.maxInt(u32), .threads = 256 }, f.rules[1]);
+    try std.testing.expectEqual(@as(usize, 0), (try qsenv.RmsFormula.parse(null)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try qsenv.RmsFormula.parse("")).len);
+    for ([_][]const u8{ "max:33", "max:0", "max:512", "8:32", "max:32,4:64", "4:32,3:64,max:128" }) |bad| {
+        try std.testing.expectError(error.InvalidShape, qsenv.RmsFormula.parse(bad));
+    }
+}
+
 test "qsenv.Config.withOverride returns an immutable copy without global mutable state" {
     const base = qsenv.Config.defaults;
     try std.testing.expectEqual(false, base.get(.trace_cuda));

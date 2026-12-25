@@ -1712,7 +1712,7 @@ test "gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared c
         defer _ = m.mlx_vector_array_free(outs);
 
         const rc = m.mlx_fast_metal_kernel_apply(&outs, k_cast, in_v, cfg, gs);
-        if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        if (comptime qs.verify_readonly.VERIFY_READONLY_INPUTS) {
             try std.testing.expectEqual(m.MLX_ERR, rc);
         } else {
             try std.testing.expectEqual(@as(c_int, 0), rc);

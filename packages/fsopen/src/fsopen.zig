@@ -783,6 +783,9 @@ pub fn readFdAlloc(allocator: Allocator, fd: Fd, max_bytes: usize) Error![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
+/// The most bytes that one read or write call may ask for: macOS refuses more with `EINVAL` (#1669).
+const MAX_IO_BYTES: usize = std.math.maxInt(i32);
+
 /// Reads exactly `dst.len` bytes from `fd` starting at `offset` via POSIX `pread`, without
 /// modifying the file descriptor's seek offset (safe to call concurrently from multiple threads
 /// on the same `fd`). Retries `EINTR` and loops on short reads; returns `Error.Io` on EOF before
@@ -793,7 +796,7 @@ pub fn preadExact(fd: Fd, offset: u64, dst: []u8) Error!void {
         const cur_off = std.math.add(u64, offset, @as(u64, @intCast(done))) catch return Error.Io;
         const off_i64 = std.math.cast(i64, cur_off) orelse return Error.Io;
         const remaining = dst.len - done;
-        const want: usize = @min(remaining, std.math.maxInt(i32));
+        const want = @min(remaining, MAX_IO_BYTES);
         const rc = std.c.pread(fd, dst.ptr + done, want, off_i64);
         if (rc < 0) {
             if (std.posix.errno(rc) == .INTR) continue;
@@ -969,11 +972,76 @@ pub fn globMatch(pattern: []const u8, text: []const u8) bool {
     return pi == pattern.len;
 }
 
+pub const MinheritFn = *const fn (addr: ?*anyopaque, len: usize, inherit: c_int) callconv(.c) c_int;
+
+pub const ForkExcludeWarnState = struct {
+    warned: std.atomic.Value(bool) = .init(false),
+    warn_count: std.atomic.Value(usize) = .init(0),
+};
+
+const macos_vm = if (builtin.os.tag == .macos) struct {
+    pub const VM_INHERIT_NONE: c_int = 2;
+    pub extern "c" fn minherit(addr: ?*anyopaque, len: usize, inherit: c_int) c_int;
+} else struct {
+    pub const VM_INHERIT_NONE: c_int = 2;
+};
+
+var g_fork_exclude_warn: ForkExcludeWarnState = .{};
+
+/// Marks `[ptr, alignUp(len, pageSize))` non-inherited across `fork()` (`VM_INHERIT_NONE`)
+/// through `minherit_fn`. Failure is non-fatal and logged once via `warn_state` so model
+/// loads never fail if the OS refuses `minherit`.
+///
+/// Post-fork invariant: a child created via `fork()` that does not immediately `exec` must
+/// not touch this mapping (its pages are absent from the child's address space).
+pub fn excludeRangeFromForkWith(
+    ptr: [*]const u8,
+    len: usize,
+    minherit_fn: MinheritFn,
+    warn_state: *ForkExcludeWarnState,
+) bool {
+    if (len == 0) return true;
+    const aligned_len = std.mem.alignForward(usize, len, std.heap.pageSize());
+    const rc = minherit_fn(@constCast(@ptrCast(ptr)), aligned_len, macos_vm.VM_INHERIT_NONE);
+    if (rc != 0) {
+        const err: c_int = if (comptime builtin.os.tag == .macos) std.c._errno().* else 0;
+        if (!warn_state.warned.swap(true, .acq_rel)) {
+            _ = warn_state.warn_count.fetchAdd(1, .acq_rel);
+            std.log.warn(
+                "fsopen: minherit(VM_INHERIT_NONE) failed (errno={d}, len={d}); keeping mapping with default fork inheritance",
+                .{ err, aligned_len },
+            );
+        }
+        return false;
+    }
+    return true;
+}
+
+fn platformMinherit(addr: ?*anyopaque, len: usize, inherit: c_int) callconv(.c) c_int {
+    if (comptime builtin.os.tag == .macos) {
+        return macos_vm.minherit(addr, len, inherit);
+    }
+    return 0;
+}
+
 /// Maps an already-open regular `File` read-only (`MAP_PRIVATE`) for `len` bytes.
+/// On macOS, marks the mapping `VM_INHERIT_NONE` so a host `fork()` does not walk
+/// mapped model shards; a child that does not `exec` must not touch these pages.
 /// Refuses `len == 0` before calling `mmap`. Callers that open, stat, admit, and map the
 /// same fd (without reopening by path) call this directly so file-swap races cannot widen
 /// the mapped length beyond what was admitted.
 pub fn mapFileReadOnly(file: *const File, len: usize) Error!MappedFile {
+    return mapFileReadOnlyWithForkExclude(file, len, platformMinherit, &g_fork_exclude_warn);
+}
+
+/// Internal testable entrypoint mirroring `mapFileReadOnly` with an injected `minherit_fn`
+/// and isolated `warn_state`.
+pub fn mapFileReadOnlyWithForkExclude(
+    file: *const File,
+    len: usize,
+    minherit_fn: MinheritFn,
+    warn_state: *ForkExcludeWarnState,
+) Error!MappedFile {
     if (len == 0) return Error.NotRegular;
     const mapped = std.posix.mmap(
         null,
@@ -983,15 +1051,30 @@ pub fn mapFileReadOnly(file: *const File, len: usize) Error!MappedFile {
         file.fd,
         0,
     ) catch return Error.Io;
+    if (comptime builtin.os.tag == .macos) {
+        _ = excludeRangeFromForkWith(mapped.ptr, mapped.len, minherit_fn, warn_state);
+    }
     return .{ .data = mapped };
 }
 
 /// Allocates `len` bytes of read-write anonymous virtual memory (`MAP_PRIVATE | MAP_ANONYMOUS`),
 /// page-aligned for zero-copy Metal `newBufferWithBytesNoCopy` weight buffers (`#1422`).
+/// On macOS, marks the mapping `VM_INHERIT_NONE` so a host `fork()` does not walk or split
+/// multi-GiB wired weight mappings; a child that does not `exec` must not touch these pages.
 /// Caller must release with `unmapAnonymous`. Refuses `len == 0`.
 pub fn mapAnonymous(len: usize) Error![]align(std.heap.page_size_min) u8 {
+    return mapAnonymousWithForkExclude(len, platformMinherit, &g_fork_exclude_warn);
+}
+
+/// Internal testable entrypoint mirroring `mapAnonymous` with an injected `minherit_fn`
+/// and isolated `warn_state`.
+pub fn mapAnonymousWithForkExclude(
+    len: usize,
+    minherit_fn: MinheritFn,
+    warn_state: *ForkExcludeWarnState,
+) Error![]align(std.heap.page_size_min) u8 {
     if (len == 0) return Error.NotRegular;
-    return std.posix.mmap(
+    const mapped = std.posix.mmap(
         null,
         len,
         .{ .READ = true, .WRITE = true },
@@ -999,6 +1082,10 @@ pub fn mapAnonymous(len: usize) Error![]align(std.heap.page_size_min) u8 {
         -1,
         0,
     ) catch return Error.Io;
+    if (comptime builtin.os.tag == .macos) {
+        _ = excludeRangeFromForkWith(mapped.ptr, mapped.len, minherit_fn, warn_state);
+    }
+    return mapped;
 }
 
 /// Releases an anonymous mapping created by `mapAnonymous`, returning physical pages to the OS.
@@ -1068,7 +1155,7 @@ pub fn syncFd(fd: Fd) Error!SyncMethod {
 fn writeAllFd(fd: Fd, bytes: []const u8) Error!void {
     var written: usize = 0;
     while (written < bytes.len) {
-        const n = std.c.write(fd, bytes.ptr + written, bytes.len - written);
+        const n = std.c.write(fd, bytes.ptr + written, @min(bytes.len - written, MAX_IO_BYTES));
         if (n < 0) {
             if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return mapErrno(std.posix.errno(n));
@@ -1802,18 +1889,7 @@ fn copyFileHandleStream(src_fd: Fd, dst_fd: Fd) Error!void {
             if (e == .INTR) continue;
             return mapErrno(e);
         }
-        const n: usize = @intCast(n_rc);
-        var off: usize = 0;
-        while (off < n) {
-            const w_rc = std.c.write(dst_fd, buf[off..n].ptr, n - off);
-            if (w_rc < 0) {
-                const e = std.posix.errno(w_rc);
-                if (e == .INTR) continue;
-                return mapErrno(e);
-            }
-            if (w_rc == 0) return Error.Io;
-            off += @intCast(w_rc);
-        }
+        try writeAllFd(dst_fd, buf[0..@intCast(n_rc)]);
     }
 }
 

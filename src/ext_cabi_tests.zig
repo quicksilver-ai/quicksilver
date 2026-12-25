@@ -1298,3 +1298,25 @@ test "ext_cabi: 35 qs_mlx_fast_gated_delta_update_states null and error contract
     );
     try expectFreshError();
 }
+
+test "ext_cabi: 36 qs_mlx_io_gguf_get_metadata_keys null and happy-path contract" {
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_io_gguf_get_metadata_keys(null, null));
+    try expectFreshError();
+
+    var keys_ctx: ?*anyopaque = null;
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_io_gguf_get_metadata_keys(&keys_ctx, null));
+    try expectFreshError();
+
+    const g = qs.mlx.mlx_io_gguf_new();
+    defer _ = qs.mlx.mlx_io_gguf_free(g);
+    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_io_gguf_set_metadata_string(g, "arch", "llama"));
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_io_gguf_get_metadata_keys(&keys_ctx, g.ctx));
+    const keys: qs.mlx.mlx_vector_string = .{ .ctx = keys_ctx };
+    defer _ = qs.mlx.mlx_vector_string_free(keys);
+    try std.testing.expectEqual(@as(usize, 1), qs.mlx.mlx_vector_string_size(keys));
+    var got: [*:0]const u8 = "";
+    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_vector_string_get(&got, keys, 0));
+    try std.testing.expectEqualStrings("arch", std.mem.span(got));
+}

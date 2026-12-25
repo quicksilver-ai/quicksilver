@@ -24,6 +24,7 @@ scripts/check-env-names.py	ci:ci.yml:static-checks-linux,ci:ci.yml:macos-ci:cpu	
 scripts/check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/check-kernel-groups-aot.sh	ci:ci.yml:macos-ci:gpu,ci:kernel-groups-aot.yml:aot-cuda-rdna4-cdna-ir	always	kernel-groups	-
 scripts/check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
+scripts/check-kernel-pages.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	kernel-groups	-
 scripts/check-license.sh	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/check-llm-air-equiv.py	ci:air-equiv.yml:air-equiv	always	air-equiv	-
 scripts/check-math-order.sh	ci:ci.yml:macos-ci:parity	always	metal	-
@@ -80,6 +81,7 @@ scripts/test-qpk-projects.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.y
 scripts/test-qpk-publish-release.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-receipts.py	ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-recovery.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-release-dry-run.sh	ci:ci.yml:quickpack-release-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-s3-no-recipes.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-selection.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-sources.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-

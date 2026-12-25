@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Run MLX's own Python tests and oMLX's tests on Quicksilver's `mlx` package (#1484 item 1).
+# Run the `mlx` binding's self-check, MLX's own Python tests and oMLX's tests on Quicksilver's `mlx` package (#1484 item 1).
 #
 #   scripts/ci/compat-suites.sh prepare
 #   scripts/ci/compat-suites.sh run <libquicksilver.dylib> <out dir>
@@ -9,10 +9,11 @@
 #          ${QS_COMPAT_SUITES_HOME:-$HOME/.cache/quicksilver/compat-suites}/<key>
 #          The key is a hash of everything that defines the inputs, so a changed pin gets a new folder. The folder gets its
 #          name only when it is complete. The inputs are read-only by convention: a run works on copies.
-# run      Prepares if needed, builds the binding (bindings/mlx) for the library, installs it and oMLX in a copy of the Python
+# run      Prepares if needed, builds the binding (bindings/mlx) once for the library and for the stock libmlxc of the inputs,
+#          and runs the binding's self-check on both packages. Then it installs our package and oMLX in a copy of the Python
 #          environment, and runs both suites with check-compat-suites.py. It needs a GPU. The library must be built with
 #          -Dexport-mlx-abi=true. <out dir> must be empty or new. The logs stay there; the copies stay only after a failure.
-#          Exit code: 0 if both suites pass, 1 if one or both fail.
+#          Exit code: 0 if the self-checks and both suites pass, 1 if one or more fail.
 set -euo pipefail
 
 # The suites under test. Each is a full commit; the comment names its tag.
@@ -20,7 +21,7 @@ mlx_url=https://github.com/ml-explore/mlx.git
 mlx_commit=e3bfb83227c593f289824ee011d1e13e1f44ceb7 # v0.33.0
 # oMLX v0.8.9 needs MLX 0.32.5; its drafter fails on MLX 0.33.0 itself. This fork of it is moved to MLX 0.33.0.
 omlx_url=https://github.com/davidtai/omlx.git
-omlx_commit=eebd4dc2485dc543cfaa98b22c2c9b797dfe0041 # main, 2026-12-24
+omlx_commit=bd4138ad5972aad1f3d2f10def4cb5391b1e5522 # main, 2026-12-25
 mlx_c_url=https://github.com/ml-explore/mlx-c.git
 
 ci=$(cd "$(dirname "$0")" && pwd -P)
@@ -54,7 +55,7 @@ drop_new() { if [ -n "$new" ] && [ -d "$new" ]; then rm -rf -- "$new"; fi; }
 
 # Sets `inputs` to the complete input folder and makes it first if it is missing.
 prepare() {
-  local home mlx_c_commit python_sha vocab_sha key parts py f hash
+  local home mlx_c_commit python_sha vocab_sha wheel_sha key parts py f hash
   home=${QS_COMPAT_SUITES_HOME:-${HOME:?}/.cache/quicksilver/compat-suites}
   case $home in /?*) ;; *) die "QS_COMPAT_SUITES_HOME must be an absolute path: '$home'" ;; esac
   # scripts/check-mlx-abi.sh owns the mlx-c pin.
@@ -62,6 +63,7 @@ prepare() {
   [ "${#mlx_c_commit}" -eq 40 ] || die "no mlx-c pin in scripts/check-mlx-abi.sh"
   python_sha=$(bash "$ci/fetch-pinned.sh" --sha256 cpython-3.12)
   vocab_sha=$(bash "$ci/fetch-pinned.sh" --sha256 o200k-base-vocab)
+  wheel_sha=$(bash "$ci/fetch-pinned.sh" --sha256 mlx-metal)
   # This script is part of the key: it holds the two commits and the way in which the inputs are made.
   parts=$(
     set -e
@@ -69,8 +71,11 @@ prepare() {
     echo "python $python_sha"
     echo "vocab $vocab_sha"
     echo "mlx-c $mlx_c_commit"
-    for f in compat-suites.sh compat-suites.requirements.txt compat-suites.git-requirements.txt; do
-      hash=$(sha256 < "$ci/$f")
+    echo "mlx-metal $wheel_sha"
+    # oracle-profiles.tsv holds the hash of each mlx-c patch.
+    for f in ci/compat-suites.sh ci/compat-suites.requirements.txt ci/compat-suites.git-requirements.txt \
+      abi/oracle.sh abi/oracle-profiles.tsv; do
+      hash=$(sha256 < "$repo/scripts/$f")
       echo "$f $hash"
     done
   )
@@ -99,6 +104,7 @@ prepare() {
   checkout "$mlx_url" "$mlx_commit" "$new/mlx"
   checkout "$omlx_url" "$omlx_commit" "$new/omlx"
   checkout "$mlx_c_url" "$mlx_c_commit" "$new/mlx-c"
+  bash "$repo/scripts/abi/oracle.sh" "$new/mlx-c" "$new/stock" >&2
   # openai-harmony otherwise downloads this file in each test process, and they can read each other's half-written copy.
   mkdir "$new/vocab"
   bash "$ci/fetch-pinned.sh" o200k-base-vocab "$new/vocab/o200k_base.tiktoken" >&2
@@ -114,7 +120,7 @@ prepare() {
 }
 
 run() {
-  local lib=$1 out=$2 py failed="" suite where
+  local lib=$1 out=$2 py failed="" backend suite where
   [ "$(basename "$lib")" = libquicksilver.dylib ] && [ -f "$lib" ] || die "not a libquicksilver.dylib: $lib"
   lib=$(cd "$(dirname "$lib")" && pwd -P)/libquicksilver.dylib
   [ -n "$out" ] || die "the out dir must not be empty"
@@ -130,7 +136,17 @@ run() {
   copy "$inputs/mlx/python/tests" "$out/mlx-tests"
   copy "$inputs/omlx" "$out/omlx-src"
   py=$out/python/bin/python3.12
-  bash "$repo/bindings/mlx/build.sh" --mlx-c "$inputs/mlx-c" --python "$py" --qs "$lib" --out "$out/binding"
+  bash "$repo/bindings/mlx/build.sh" --mlx-c "$inputs/mlx-c" --python "$py" --qs "$lib" --stock "$inputs/stock" --out "$out/binding"
+  for backend in stock qs; do
+    SECONDS=0
+    if "$py" "$repo/bindings/mlx/tests/smoke_test.py" selfcheck "$out/binding/$backend" > "$out/selfcheck-$backend.log" 2>&1; then
+      say "selfcheck-$backend: passed in ${SECONDS}s"
+    else
+      failed="$failed selfcheck-$backend"
+      cat "$out/selfcheck-$backend.log" >&2
+      say "selfcheck-$backend: FAILED"
+    fi
+  done
   cp -R "$out/binding/qs/." "$out/python/$site/"
   "$py" -I -m pip install --no-deps --no-build-isolation --no-index -e "$out/omlx-src" > "$out/omlx-install.log" 2>&1 ||
     { cat "$out/omlx-install.log" >&2; die "cannot install oMLX"; }
@@ -151,7 +167,7 @@ run() {
   done
   [ -z "$failed" ] || die "FAILED:$failed. Logs and the environment are in $out"
   rm -rf -- "${out:?}/python" "${out:?}/mlx-tests" "${out:?}/omlx-src" "${out:?}/binding"
-  say "both suites passed. Logs are in $out"
+  say "the self-checks and both suites passed. Logs are in $out"
 }
 
 inputs=""

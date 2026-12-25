@@ -909,3 +909,22 @@ test "quickquant (#395): safetensors constants and dtype facts match quickformat
         sw.addTensor("rank_overflow", "U8", &too_many_dims, &one_byte),
     );
 }
+
+test "quickquant converter: refuses 5-D safetensors tensor for GGUF output" {
+    const a = std.testing.allocator;
+    var sw = qq.SafetensorsWriter.init(a);
+    defer sw.deinit();
+    const val = [_]f32{1.0};
+    try sw.addTensor("w5d", "F32", &.{ 1, 1, 1, 1, 1 }, std.mem.sliceAsBytes(&val));
+    const st_bytes = try sw.toBytes(a);
+    defer a.free(st_bytes);
+    const page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_bytes.len);
+    defer a.free(page);
+    @memcpy(page, st_bytes);
+    var sf = try qs.SafetensorsFile.parseBuffer(a, page, false);
+    defer sf.deinit();
+    try std.testing.expectError(
+        error.InvalidShape,
+        qq.converter.convertSafetensorsToGgufBytes(a, &sf, .fp32, "in5d.safetensors"),
+    );
+}

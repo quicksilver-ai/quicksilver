@@ -4884,7 +4884,7 @@ test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and D
     var arena_a = try ctx_a.createArena(16384);
     const t_arena_a = try arena_a.allocTensor(&.{16}, .float32);
 
-    var sched_a = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx_a, 16384);
+    var sched_a = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx_a, 16384);
     const t_sched_a0 = try sched_a.arenas[0].allocTensor(&.{16}, .float32);
     const t_sched_a1 = try sched_a.arenas[1].allocTensor(&.{16}, .float32);
 
@@ -4941,7 +4941,7 @@ test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and D
     defer arena_b.deinit();
     const t_arena_b = try arena_b.allocTensor(&.{16}, .float32);
 
-    var sched_b = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx_b, 16384);
+    var sched_b = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx_b, 16384);
     defer sched_b.deinit();
     const t_sched_b0 = try sched_b.arenas[0].allocTensor(&.{16}, .float32);
     const t_sched_b1 = try sched_b.arenas[1].allocTensor(&.{16}, .float32);
@@ -5076,7 +5076,7 @@ test "#1130: setBufferHeld and setTensorAccess keep bound_inline_mask and custom
     try enc.setTensor(tensor_h, 1);
     try std.testing.expectEqual(@as(u32, 0b00), enc.bound_inline_mask);
     try std.testing.expectEqual(@as(usize, 2), Counter.set_buf_calls);
-    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
     } else {
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -5957,7 +5957,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     try env.initInPlace(alloc);
     defer env.deinit(alloc);
 
-    var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&env.ctx, 32768);
+    var sched = try qs.ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&env.ctx, 32768);
     defer sched.deinit();
 
     var ledger = try qs.kv.Ledger.init(alloc, .{
@@ -6007,7 +6007,7 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     // Off-owner-thread waitSlot(0) AND finish() MUST return Busy without popping inflight[0]
     // or freeing arenas/event under a live command buffer.
     const OffThread = struct {
-        sched: *qs.ext.DoubleBufferedScheduler,
+        sched: *qs.ext.DoubleBufferedScheduler(qs.llm.Step),
         wait_busy: bool = false,
         finish_busy: bool = false,
         fn run(st: *@This()) void {
@@ -7471,6 +7471,43 @@ test "residency #1317 D6: noteBindLocked counts runtime-1 array at matching epoc
     // Binding a second time in the SAME runtime 2 epoch 1 deduplicates (stays 16).
     const elems2_dup = try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt2, arr);
     try std.testing.expectEqual(@as(u64, 16), elems2_dup);
+}
+
+test "residency #1667: the commit rule counts an array's data_size, as stock's set_input_array does (time-limited)" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    defer qs.mlx.shutdown();
+
+    const m = qs.mlx;
+    const sa = m.slice_a_test;
+    const rt = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    sa.runtimeSetMlxFlushRuleForTest(rt);
+    const s = m.mlx_default_gpu_stream_new();
+    const vals: [32]f32 = @splat(1.0);
+
+    // A KV cache of 4 heads with room for 8 rows, 5 in use: rows 0..5 of each head reach from element 0 to 3 * 8 + 4.
+    const kv = m.mlx_array_new_data(&vals, &[_]c_int{ 4, 8 }, 2, .float32);
+    defer _ = m.mlx_array_free(kv);
+    var used = m.mlx_array_new();
+    defer _ = m.mlx_array_free(used);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&used, kv, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 4, 5 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try std.testing.expectEqual(@as(usize, 20), m.mlx_array_size(used));
+
+    // One element broadcast to 64.
+    const one = m.mlx_array_new_data(&vals, &[_]c_int{1}, 1, .float32);
+    defer _ = m.mlx_array_free(one);
+    var wide = m.mlx_array_new();
+    defer _ = m.mlx_array_free(wide);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&wide, one, &[_]c_int{ 4, 16 }, 2, s));
+    try std.testing.expectEqual(@as(usize, 64), m.mlx_array_size(wide));
+
+    _ = try sa.runtimeOpenStream0Unflushed(rt);
+    try std.testing.expectEqual(@as(u64, 29), try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt, used));
+    // The whole cache is the same buffer: the first array bound counts for it.
+    try std.testing.expectEqual(@as(u64, 29), try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt, kv));
+    try std.testing.expectEqual(@as(u64, 30), try sa.runtimeNoteBindAndMarkUsedOpenStream0(rt, wide));
 }
 
 test "residency #1317 D7: waitForEpoch on saved runtime-1 tokens returns at once on runtime 2 (time-limited)" {

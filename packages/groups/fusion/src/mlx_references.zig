@@ -12,13 +12,53 @@ const std = @import("std");
 pub const Prelude = enum {
     /// Stock MLX `utils.h`, `unary_ops.h`, `binary_ops.h`, `ternary_ops.h` (`compiled_jit_preamble.metal`).
     compiled,
+    /// Stock MLX quantized SIMT (`quantized.h`) + `unary_ops.h` + `binary_ops.h`.
+    quantized,
+    /// Stock MLX quantized NAX (`quantized_nax.h`) + `unary_ops.h` + `binary_ops.h`.
+    quantized_nax,
 
     /// Unit name as `qs-fusion-gen` receives it via `unitIncludeName`.
     pub fn unitName(self: Prelude) []const u8 {
         return switch (self) {
             .compiled => "fusion/compiled_jit_preamble.metal",
+            .quantized => "fusion/mlx_prelude_quantized.metal",
+            .quantized_nax => "fusion/mlx_prelude_quantized_nax.metal",
         };
     }
+};
+
+pub const Q4PairRef = struct {
+    graph_id: []const u8,
+    prelude: Prelude,
+    matmul: []const u8,
+    compiled_tape: []const u8,
+};
+
+pub const Q4_PAIR_REFS = [_]Q4PairRef{
+    .{
+        .graph_id = "mlx_q4_swiglu_nax_bf16",
+        .prelude = .quantized_nax,
+        .matmul = "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1",
+        .compiled_tape = "Sigmoid Multiply Multiply",
+    },
+    .{
+        .graph_id = "mlx_q4_swiglu_nax_f16",
+        .prelude = .quantized_nax,
+        .matmul = "affine_qmm_t_nax_float16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1",
+        .compiled_tape = "Sigmoid Multiply Multiply",
+    },
+    .{
+        .graph_id = "mlx_q4_swiglu_qmv_bf16",
+        .prelude = .quantized,
+        .matmul = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
+        .compiled_tape = "Sigmoid Multiply Multiply",
+    },
+    .{
+        .graph_id = "mlx_q4_swiglu_qmv_f16",
+        .prelude = .quantized,
+        .matmul = "affine_qmv_fast_float16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
+        .compiled_tape = "Sigmoid Multiply Multiply",
+    },
 };
 
 pub const Reference = struct {
@@ -178,17 +218,28 @@ pub fn gdnGBetaGraphId(comptime pair: GdnDTypePair) []const u8 {
     return "mlx_gdn_g_beta_" ++ pair.suffix();
 }
 
-pub const TABLE_LEN: usize =
+pub const COMPILED_TABLE_LEN: usize =
     (GDN_DTYPE_PAIRS.len * 2) +
     (BINARY_GATED_CHAINS.len * (CONTIG_VARIANTS.len + 1) * FLOAT_DTYPES.len) +
     (HALF_DTYPES.len * (CONTIG_VARIANTS.len + 1)) +
     (FLOAT_DTYPES.len * (CONTIG_VARIANTS.len + 1)) +
     (UNARY_CHAINS.len * (CONTIG_VARIANTS.len + 1) * FLOAT_DTYPES.len);
 
+pub const TABLE_LEN: usize = Q4_PAIR_REFS.len + COMPILED_TABLE_LEN;
+
 pub const TABLE: [TABLE_LEN]Reference = blk: {
     @setEvalBranchQuota(300_000);
     var out: [TABLE_LEN]Reference = undefined;
     var idx: usize = 0;
+
+    for (Q4_PAIR_REFS) |qref| {
+        out[idx] = .{
+            .graph_id = qref.graph_id,
+            .prelude = qref.prelude,
+            .ref_desc = qref.compiled_tape,
+        };
+        idx += 1;
+    }
 
     for (GDN_DTYPE_PAIRS) |pair| {
         out[idx] = .{

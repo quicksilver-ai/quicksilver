@@ -15,7 +15,6 @@ const std = @import("std");
 const qsenv = @import("qsenv");
 const qs_image_opts = @import("qs_image_opts");
 const types = @import("types.zig");
-const cuda_tuning = @import("cuda/tuning.zig");
 
 // `qsenv.MathOrder` and `types.MathOrder` are kept as separate enums so `types.zig` stays
 // free of `qsenv` imports (`ENV-2`); this comptime check pins their integer representation.
@@ -43,7 +42,7 @@ fn toTypesMathOrder(m: qsenv.MathOrder) types.MathOrder {
 pub const Snapshot = struct {
     math_order: types.MathOrder,
     warm_pool_bytes: usize,
-    cuda_rms_formula: cuda_tuning.RmsFormula,
+    cuda_rms_formula: qsenv.RmsFormula,
     trace_cuda: bool,
     strict_cow: bool,
     no_prewarm: bool,
@@ -55,10 +54,10 @@ pub const Snapshot = struct {
 };
 
 /// Single load-once state machine wrapping `qsenv.Memo(.libquicksilver)` plus the validated
-/// `cuda/tuning.RmsFormula`. Exported for deterministic lookup-callback unit tests.
+/// `qsenv.RmsFormula`. Exported for deterministic lookup-callback unit tests.
 pub const Memo = struct {
     inner: qsenv.Memo(.libquicksilver) = .{},
-    rms_formula: cuda_tuning.RmsFormula = cuda_tuning.RmsFormula.default,
+    rms_formula: qsenv.RmsFormula = qsenv.RmsFormula.default,
 
     pub fn loadFromLookup(
         self: *Memo,
@@ -80,7 +79,7 @@ pub const Memo = struct {
 
     fn validateAndCommit(self: *Memo, cfg: qsenv.Config) types.Error!qsenv.Config {
         const formula_raw = cfg.get(.cuda_rms_threads);
-        const parsed_formula = cuda_tuning.RmsFormula.parse(formula_raw) catch {
+        const parsed_formula = qsenv.RmsFormula.parse(formula_raw) catch {
             self.inner.fail(.{
                 .var_name = qsenv.name(.cuda_rms_threads),
                 .raw_value = formula_raw,
@@ -96,7 +95,7 @@ pub const Memo = struct {
         return self.inner.loaded() catch return types.Error.InvalidEnvValue;
     }
 
-    pub fn loadedRmsFormula(self: *const Memo) types.Error!*const cuda_tuning.RmsFormula {
+    pub fn loadedRmsFormula(self: *const Memo) types.Error!*const qsenv.RmsFormula {
         _ = self.inner.loaded() catch return types.Error.InvalidEnvValue;
         return &self.rms_formula;
     }
@@ -131,7 +130,7 @@ pub const Memo = struct {
     pub fn resetForTest(self: *Memo) void {
         if (comptime !@import("builtin").is_test) @compileError("config.Memo.resetForTest is test-only");
         self.inner.resetForTest();
-        self.rms_formula = cuda_tuning.RmsFormula.default;
+        self.rms_formula = qsenv.RmsFormula.default;
     }
 };
 

@@ -265,6 +265,64 @@ fn checkContinueFinalMessage(val: std.json.Value) NormalizeError!void {
     }
 }
 
+pub const ToolChoice = enum {
+    auto,
+    none,
+};
+
+/// Single-owner OpenAI `tool_choice` validator shared by `quicktok` and `quickserve` (#1619).
+/// - `null` or `"auto"` -> `.auto` (keep `tools`)
+/// - `"none"` -> `.none` (suppress `tools` from template rendering)
+/// - `"required"` or `{"type":"function","function":{"name":"..."}}` -> `error.UnsupportedFeature`
+/// - any other type, string, or malformed object -> `error.InvalidArg`
+pub fn validateToolChoice(val: std.json.Value) NormalizeError!ToolChoice {
+    switch (val) {
+        .null => return .auto,
+        .string => |s| {
+            if (std.mem.eql(u8, s, "auto")) return .auto;
+            if (std.mem.eql(u8, s, "none")) return .none;
+            if (std.mem.eql(u8, s, "required")) {
+                diag.set("'tool_choice': \"required\" is not supported");
+                return error.UnsupportedFeature;
+            }
+            diag.set("'tool_choice' must be \"auto\", \"none\", \"required\", or a function object");
+            return error.InvalidArg;
+        },
+        .object => |obj| {
+            const tv = obj.get("type") orelse {
+                diag.set("'tool_choice' object missing string 'type'");
+                return error.InvalidArg;
+            };
+            if (tv != .string or !std.mem.eql(u8, tv.string, "function")) {
+                diag.set("'tool_choice' object 'type' must be \"function\"");
+                return error.InvalidArg;
+            }
+            const fv = obj.get("function") orelse {
+                diag.set("'tool_choice' function object missing 'function'");
+                return error.InvalidArg;
+            };
+            if (fv != .object) {
+                diag.set("'tool_choice.function' must be an object");
+                return error.InvalidArg;
+            }
+            const nv = fv.object.get("name") orelse {
+                diag.set("'tool_choice.function' missing non-empty string 'name'");
+                return error.InvalidArg;
+            };
+            if (nv != .string or nv.string.len == 0) {
+                diag.set("'tool_choice.function.name' must be a non-empty string");
+                return error.InvalidArg;
+            }
+            diag.set("forced function 'tool_choice' is not supported");
+            return error.UnsupportedFeature;
+        },
+        else => {
+            diag.set("'tool_choice' must be a string or object");
+            return error.InvalidArg;
+        },
+    }
+}
+
 pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) NormalizeError![]u8 {
     diag.clear();
     if (!std.unicode.utf8ValidateSlice(raw_json)) {
@@ -299,6 +357,10 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
             return error.UnsupportedFeature;
         }
     }
+    const tool_choice: ToolChoice = if (root.get("tool_choice")) |tc|
+        try validateToolChoice(tc)
+    else
+        .auto;
 
     const msgs_val = root.get("messages") orelse {
         diag.set("'messages' must be a non-empty array");
@@ -335,7 +397,7 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
     if (root.get("tools")) |tools| {
         switch (tools) {
             .null => {},
-            .array => try out.put(aa, "tools", tools),
+            .array => if (tool_choice != .none) try out.put(aa, "tools", tools),
             else => {
                 diag.set("'tools' must be an array");
                 return error.InvalidArg;

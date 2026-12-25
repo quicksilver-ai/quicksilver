@@ -351,13 +351,7 @@ fn buildAllowListedEnv(
     tmp_dir: []const u8,
     home_dir: []const u8,
 ) !std.process.Environ.Map {
-    var env = std.process.Environ.Map.init(allocator);
-    errdefer env.deinit();
-    try env.put("DEVELOPER_DIR", developer_dir);
-    try env.put("PATH", "/usr/bin:/bin");
-    try env.put("TMPDIR", tmp_dir);
-    try env.put("HOME", home_dir);
-    return env;
+    return metal_verify_record.cli.buildAllowListedEnv(allocator, developer_dir, tmp_dir, home_dir);
 }
 
 fn runProcess(
@@ -564,27 +558,14 @@ fn isExecutableFile(io: std.Io, path: []const u8) bool {
 fn runXcrunQuery(
     allocator: std.mem.Allocator,
     io: std.Io,
-    xcrun_bin: []const u8,
+    developer_dir: []const u8,
     clean_env: *const std.process.Environ.Map,
     arg: []const u8,
 ) ![]u8 {
-    const res = try runProcess(allocator, io, &.{ xcrun_bin, "-sdk", "macosx", arg }, clean_env);
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
-    const ok = switch (res.term) {
-        .exited => |c| c == 0,
-        else => false,
+    return metal_verify_record.cli.queryXcrun(allocator, io, developer_dir, clean_env, arg) catch |err| {
+        std.debug.print("[qs-aot] ERROR: xcrun -sdk macosx {s} failed ({s})\n", .{ arg, @errorName(err) });
+        return error.XcrunQueryFailed;
     };
-    if (!ok) {
-        std.debug.print("[qs-aot] ERROR: '{s} -sdk macosx {s}' failed:\n{s}\n", .{ xcrun_bin, arg, res.stderr });
-        return error.XcrunQueryFailed;
-    }
-    const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-    if (trimmed.len == 0 or std.mem.indexOfAny(u8, trimmed, "\r\n") != null) {
-        std.debug.print("[qs-aot] ERROR: '{s} -sdk macosx {s}' returned empty or multi-line value\n", .{ xcrun_bin, arg });
-        return error.XcrunQueryFailed;
-    }
-    return try allocator.dupe(u8, trimmed);
 }
 
 fn lessThanStrings(_: void, a: []const u8, b: []const u8) bool {
@@ -1061,15 +1042,11 @@ fn runIdentityMode(
 
     try verifyMetalInCleanEnv(gpa, io, &clean_env, verified.metal_bin, verified.admitted, verified.installed_dir);
 
-    const dev_xcrun = try std.fs.path.join(gpa, &.{ verified.developer_dir, "usr", "bin", "xcrun" });
-    defer gpa.free(dev_xcrun);
-    const xcrun_bin: []const u8 = if (isExecutableFile(io, dev_xcrun)) dev_xcrun else "/usr/bin/xcrun";
-
-    const sdk_path = runXcrunQuery(gpa, io, xcrun_bin, &clean_env, "--show-sdk-path") catch return error.ReportedFailure;
+    const sdk_path = runXcrunQuery(gpa, io, verified.developer_dir, &clean_env, "--show-sdk-path") catch return error.ReportedFailure;
     defer gpa.free(sdk_path);
-    const sdk_version = runXcrunQuery(gpa, io, xcrun_bin, &clean_env, "--show-sdk-version") catch return error.ReportedFailure;
+    const sdk_version = runXcrunQuery(gpa, io, verified.developer_dir, &clean_env, "--show-sdk-version") catch return error.ReportedFailure;
     defer gpa.free(sdk_version);
-    const sdk_build_version = runXcrunQuery(gpa, io, xcrun_bin, &clean_env, "--show-sdk-build-version") catch return error.ReportedFailure;
+    const sdk_build_version = runXcrunQuery(gpa, io, verified.developer_dir, &clean_env, "--show-sdk-build-version") catch return error.ReportedFailure;
     defer gpa.free(sdk_build_version);
 
     if (!std.fs.path.isAbsolute(sdk_path)) {
@@ -1246,10 +1223,17 @@ fn runClassifiedProbe(
 ) !ProbeOutcome {
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(allocator);
-    try argv.append(allocator, id.metal_bin);
-    try argv.appendSlice(allocator, &.{ "-isysroot", id.sdk_path });
-    try argv.appendSlice(allocator, extra_flags);
-    try argv.appendSlice(allocator, &.{ "-c", src_path, "-o", air_path });
+    try metal_verify_record.cli.appendMetalCompileArgs(allocator, &argv, .{
+        .metal_bin = id.metal_bin,
+        .flags = .{
+            .sdk_path = id.sdk_path,
+            .opt_flag = null,
+            .extra_flags = extra_flags,
+        },
+        .output_kind = .air_object,
+        .src_path = src_path,
+        .out_path = air_path,
+    });
 
     const r1 = runProcess(allocator, io, argv.items, clean_env) catch |err| {
         std.debug.print("[qs-aot] ERROR: probe '{s}' failed to spawn metal '{s}': {}\n", .{ probe_name, id.metal_bin, err });
@@ -1760,46 +1744,17 @@ fn buildMetalCompileFlags(
     out_flags: *std.ArrayListUnmanaged([]const u8),
     err_msg_out: *?[]const u8,
 ) bool {
-    out_flags.appendSlice(allocator, &.{ "-isysroot", id.sdk_path }) catch {
-        err_msg_out.* = "oom";
-        return false;
+    const min_os_flag: ?[]const u8 = switch (metal_std) {
+        .metal3_2 => if (probe.metal32_needs_min_os) opts.min_os_flag else null,
+        .metal4_0 => if (probe.metal4_needs_min_os) opts.min_os_flag else null,
     };
-    out_flags.append(allocator, opts.std_flag) catch {
-        err_msg_out.* = "oom";
-        return false;
-    };
-    switch (metal_std) {
-        .metal3_2 => {
-            if (probe.metal32_needs_min_os) {
-                out_flags.append(allocator, opts.min_os_flag) catch {
-                    err_msg_out.* = "oom";
-                    return false;
-                };
-            }
-        },
-        .metal4_0 => {
-            if (probe.metal4_needs_min_os) {
-                out_flags.append(allocator, opts.min_os_flag) catch {
-                    err_msg_out.* = "oom";
-                    return false;
-                };
-            }
-        },
-    }
-    out_flags.append(allocator, "-O2") catch {
-        err_msg_out.* = "oom";
-        return false;
-    };
+    var math_buf: [2][]const u8 = undefined;
+    var math_len: usize = 0;
     switch (probe.math_flag_kind) {
         .fmetal_math_mode => {
-            out_flags.append(allocator, opts.metal_math_mode_flag) catch {
-                err_msg_out.* = "oom";
-                return false;
-            };
-            out_flags.append(allocator, opts.metal_fp32_functions_flag) catch {
-                err_msg_out.* = "oom";
-                return false;
-            };
+            math_buf[0] = opts.metal_math_mode_flag;
+            math_buf[1] = opts.metal_fp32_functions_flag;
+            math_len = 2;
         },
         .fmath_mode, .legacy_fast_math => {
             if (mode != .fast) {
@@ -1810,18 +1765,22 @@ fn buildMetalCompileFlags(
                 ) catch "oom";
                 return false;
             }
-            const legacy_flag = if (probe.math_flag_kind == .fmath_mode)
+            math_buf[0] = if (probe.math_flag_kind == .fmath_mode)
                 opts.legacy_math_mode_flag
             else
                 opts.fallback_fast_math_flag;
-            out_flags.append(allocator, legacy_flag) catch {
-                err_msg_out.* = "oom";
-                return false;
-            };
+            math_len = 1;
         },
     }
-    out_flags.appendSlice(allocator, opts.macros) catch {
-        err_msg_out.* = "oom";
+    metal_verify_record.cli.appendMetalCompileFlags(allocator, out_flags, .{
+        .sdk_path = id.sdk_path,
+        .std_flag = opts.std_flag,
+        .min_os_flag = min_os_flag,
+        .opt_flag = "-O2",
+        .math_flags = math_buf[0..math_len],
+        .extra_flags = opts.macros,
+    }) catch |err| {
+        err_msg_out.* = if (err == error.OutOfMemory) "oom" else @errorName(err);
         return false;
     };
     return true;
@@ -2244,7 +2203,7 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
     };
     // Compile with relative `<stable_stem>.metal` / `<stable_stem>.air` inside `<tmp>/<mode>/`
     // so zero build-directory path or positional job index enters AIR or `.metallib` (#1406).
-    argv.appendSlice(ctx.allocator, &.{ "-c", src_name, "-o", air_name }) catch {
+    metal_verify_record.cli.appendMetalCompileFinalArgs(ctx.allocator, &argv, .air_object, src_name, air_name) catch {
         job.err_msg = "oom";
         return;
     };

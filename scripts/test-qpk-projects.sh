@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Use only fixture sources and the CLI in zig-out/bin.
+# Use only fixture sources and the CLI in zig-out/bin. The release dry run (test-qpk-release-dry-run.sh) runs beside this one, not in it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/ci/test-lib.sh

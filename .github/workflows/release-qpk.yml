@@ -20,7 +20,12 @@ name: Release Quickpack
       - 'docs/QUICKPACK-SUPPORT.md'
       - 'docs/evidence/**'
       - '.github/workflows/release-qpk.yml'
-  workflow_dispatch: {} # rehearsal only
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Rehearse release assembly and local loopback publish without tagging or publishing"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -124,7 +129,9 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           mkdir -p zig-out/bin
           cp "$QPK" zig-out/bin/qpk
+          cp "$QUICKDEVICE" zig-out/bin/quickdevice
           scripts/ci/run-test scripts/test-qpk-projects.sh
+          scripts/ci/run-test scripts/test-qpk-release-dry-run.sh "$PWD/zig-out/bin/qpk" "$PWD/zig-out/bin/quickdevice"
           scripts/ci/run-test scripts/test-qpk-receipts.py "$QPK_ARCHIVE" "acceptance-${{ matrix.target }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -164,6 +171,70 @@ jobs:
           [[ "$pinned" =~ ^[0-9a-f]{64}$ ]]
           grep -Fq "$pinned" docs/QUICKPACK-SUPPORT.md
 
+  rehearse-publish:
+    needs: [qualify]
+    if: ${{ !cancelled() && needs.qualify.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve pinned Zig cache key (linux-x86_64)
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned Zig download (linux-x86_64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+      - name: Install pinned Zig 0.17.1 for isolated source-archive build check
+        timeout-minutes: 10
+        env:
+          CONFIGURED_PIN: ${{ vars.QPK_ZIG_LINUX_X64_SHA256 }}
+        run: |
+          SHA256=$(bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --sha256 zig)
+          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
+            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
+            exit 1
+          fi
+          cd "$(mktemp -d "$RUNNER_TEMP/qpk-zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: qpk-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/qpk-dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: acceptance-*
+          path: ${{ runner.temp }}/qpk-evidence
+      - name: Require matched receipts from all three native hosts
+        run: python3 scripts/verify-qpk-receipts.py "$RUNNER_TEMP/qpk-dist" "$RUNNER_TEMP/qpk-evidence" > "$RUNNER_TEMP/native.json"
+      - name: Assemble release assets and verify filenames, archives, and checksums
+        run: >-
+          scripts/prepare-qpk-release.sh
+          --dist "$RUNNER_TEMP/qpk-dist"
+          --native-json "$RUNNER_TEMP/native.json"
+          --bin-dir "$RUNNER_TEMP/qpk-bin"
+          --host-target linux-x86_64
+          --summary "$GITHUB_STEP_SUMMARY"
+      - name: Rehearse qpk publish and installer against isolated loopback stand-in
+        run: >-
+          python3 scripts/rehearse-qpk-release.py
+          --repo "$GITHUB_WORKSPACE"
+          --dist "$RUNNER_TEMP/qpk-dist"
+          --qpk "$RUNNER_TEMP/qpk-bin/qpk"
+          --target linux-x86_64
+
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/qpk-v') && github.repository == 'quicksilver-ai/quicksilver'
     needs: qualify
@@ -177,6 +248,32 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Resolve pinned Zig cache key (linux-x86_64)
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned Zig download (linux-x86_64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+      - name: Install pinned Zig 0.17.1 for isolated source-archive build check
+        timeout-minutes: 10
+        env:
+          CONFIGURED_PIN: ${{ vars.QPK_ZIG_LINUX_X64_SHA256 }}
+        run: |
+          SHA256=$(bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --sha256 zig)
+          if [[ -n "$CONFIGURED_PIN" && "$CONFIGURED_PIN" != "$SHA256" ]]; then
+            echo "::error::Repository Zig pin disagrees with reviewed distribution checksum"
+            exit 1
+          fi
+          cd "$(mktemp -d "$RUNNER_TEMP/qpk-zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: qpk-*
@@ -200,41 +297,26 @@ jobs:
         run: |
           dist="$RUNNER_TEMP/qpk-dist"
           version=${GITHUB_REF_NAME#qpk-v}
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          manifest_ver=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
-          test "$manifest_ver" = "$version"
-          device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
-          pinned=$(awk -F"'" '/^pinned_key_sha256 = / {print $2; exit}' scripts/install-qpk.sh)
-          [[ "$pinned" =~ ^[0-9a-f]{64}$ ]]
-          scripts/qpk-source-archive.sh "$dist/qpk-$version-source.tar.gz"
-          git show HEAD:scripts/install-qpk.sh > "$dist/install-qpk.sh"
-          chmod 0755 "$dist/install-qpk.sh"
-          jq -n --slurpfile native "$RUNNER_TEMP/native.json" --arg repository "$GITHUB_REPOSITORY" --arg tag "$GITHUB_REF_NAME" \
-            --arg commit "$(git rev-parse HEAD)" --arg quickdevice "$device" \
-            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
-            '{$repository,$tag,$commit,$quickdevice,$run,zig:"0.17.1",native:$native[0]}' > "$dist/provenance.json"
-          for target in darwin-arm64 linux-arm64 linux-x86_64 source; do
-            test -s "$dist/qpk-$version-$target.tar.gz"
-          done
-          openssl pkey -pubin -in <(printf '%s\n' "$PUBLIC_PEM") -outform PEM -out "$dist/release.pem"
-          test -s "$dist/release.pem"
-          actual=$(openssl pkey -pubin -in "$dist/release.pem" -outform DER | sha256sum | awk '{print $1}')
-          if [[ "$actual" != "$pinned" ]]; then
-            echo "::error::QPK_RELEASE_PUBLIC_PEM fingerprint ($actual) disagrees with scripts/install-qpk.sh pin ($pinned)"
-            exit 1
-          fi
-          mkdir -p "$RUNNER_TEMP/qpk-bin"
-          tar -xzf "$dist/qpk-$version-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/qpk-bin"
+          pub_pem="$RUNNER_TEMP/qpk-public.pem"
           sign_key="$RUNNER_TEMP/qpk-sign.pem"
+          trap 'rm -f "$pub_pem" "$sign_key"' EXIT
+          printf '%s\n' "$PUBLIC_PEM" > "$pub_pem"
+          scripts/prepare-qpk-release.sh \
+            --dist "$dist" \
+            --native-json "$RUNNER_TEMP/native.json" \
+            --bin-dir "$RUNNER_TEMP/qpk-bin" \
+            --tag "$GITHUB_REF_NAME" \
+            --host-target linux-x86_64 \
+            --public-pem-file "$pub_pem" \
+            --summary "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$PRIVATE_PEM" > "$sign_key"
           chmod 0600 "$sign_key"
-          trap 'rm -f "$sign_key"' EXIT
           "$RUNNER_TEMP/qpk-bin/qpk" publish --apply --yes --package quickpack \
+            --source-archive "$dist/qpk-$version-source.tar.gz" \
             --sign-key "$sign_key" \
             --asset "$dist/qpk-$version-darwin-arm64.tar.gz" \
             --asset "$dist/qpk-$version-linux-arm64.tar.gz" \
             --asset "$dist/qpk-$version-linux-x86_64.tar.gz" \
-            --asset "$dist/qpk-$version-source.tar.gz" \
             --asset "$dist/provenance.json" \
             --asset "$dist/install-qpk.sh" \
             --asset "$dist/release.pem"

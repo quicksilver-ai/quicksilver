@@ -709,7 +709,7 @@ fn buildSpecInvokesZigBuild(spec: manifest.BuildSpec) bool {
     };
 }
 
-fn manifestInvokesZigBuild(m: *const manifest.Manifest) bool {
+pub fn manifestInvokesZigBuild(m: *const manifest.Manifest) bool {
     var ep_it = m.entrypoints.iterator();
     while (ep_it.next()) |entry| {
         if (entry.value_ptr.build) |spec| {
@@ -822,6 +822,237 @@ pub fn validateStandalonePackage(
     return false;
 }
 
+/// Resolves `raw_rel` (a relative path containing `..` segments) relative to `base_dir`
+/// inside an archive root. Returns `null` if the path escapes above the archive root or
+/// is absolute; otherwise returns the normalized archive-relative path (owned by `allocator`).
+fn resolveRelativeInsideArchiveAlloc(
+    allocator: Allocator,
+    base_dir: []const u8,
+    raw_rel: []const u8,
+) Allocator.Error!?[]u8 {
+    if (isAbsolutePath(raw_rel)) return null;
+    var segs: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer segs.deinit(allocator);
+
+    if (base_dir.len > 0 and !std.mem.eql(u8, base_dir, ".")) {
+        var bit = std.mem.splitScalar(u8, base_dir, '/');
+        while (bit.next()) |s| {
+            if (s.len == 0 or std.mem.eql(u8, s, ".")) continue;
+            try segs.append(allocator, s);
+        }
+    }
+    var rit = std.mem.splitScalar(u8, raw_rel, '/');
+    while (rit.next()) |s| {
+        if (s.len == 0 or std.mem.eql(u8, s, ".")) continue;
+        if (std.mem.eql(u8, s, "..")) {
+            if (segs.items.len == 0) return null;
+            _ = segs.pop();
+        } else {
+            try segs.append(allocator, s);
+        }
+    }
+    if (segs.items.len == 0) return null;
+    return try std.mem.join(allocator, "/", segs.items);
+}
+
+fn appendUniquePath(
+    allocator: Allocator,
+    list: *std.ArrayListUnmanaged([]u8),
+    rel: []const u8,
+) Allocator.Error!void {
+    for (list.items) |prev| {
+        if (std.mem.eql(u8, prev, rel)) return;
+    }
+    const duped = try allocator.dupe(u8, rel);
+    errdefer allocator.free(duped);
+    try list.append(allocator, duped);
+}
+
+fn checkArchiveRelativeLiteral(
+    allocator: Allocator,
+    archive_root_fd: fsopen.Fd,
+    pkg_name: []const u8,
+    file_rel: []const u8,
+    file_dir_rel: []const u8,
+    literal: []const u8,
+    reject_absolute: bool,
+    referenced_paths: ?*std.ArrayListUnmanaged([]u8),
+) !void {
+    if (reject_absolute and isAbsolutePath(literal)) {
+        std.debug.print("qpk publish: {s}: {s} contains absolute path ('{s}')\n", .{ pkg_name, file_rel, literal });
+        return error.NotStandalone;
+    }
+    if (!hasParentEscapeSegment(literal)) return;
+    const resolved = (try resolveRelativeInsideArchiveAlloc(allocator, file_dir_rel, literal)) orelse {
+        std.debug.print("qpk publish: {s}: {s} contains path escaping source archive ('{s}')\n", .{ pkg_name, file_rel, literal });
+        return error.NotStandalone;
+    };
+    defer allocator.free(resolved);
+
+    const st_opt = try fsopen.statAnyOptional(allocator, archive_root_fd, resolved, .{
+        .source = .project,
+        .max_bytes = 0,
+    });
+    if (st_opt) |st| {
+        if (st.kind == .file or st.kind == .directory) {
+            if (referenced_paths) |refs| {
+                try appendUniquePath(allocator, refs, resolved);
+            }
+            return;
+        }
+    }
+
+    std.debug.print(
+        "qpk publish: {s}: {s} references '{s}' (resolved '{s}'), which is missing from --source-archive\n",
+        .{ pkg_name, file_rel, literal, resolved },
+    );
+    return error.NotStandalone;
+}
+
+fn checkZigFileInArchive(
+    allocator: Allocator,
+    archive_root_fd: fsopen.Fd,
+    pkg_name: []const u8,
+    file_rel: []const u8,
+    file_dir_rel: []const u8,
+    bytes: []const u8,
+    reject_absolute: bool,
+    referenced_paths: ?*std.ArrayListUnmanaged([]u8),
+) !void {
+    if (std.mem.indexOfScalar(u8, bytes, 0) != null) {
+        std.debug.print("qpk publish: {s}: {s} contains NUL byte\n", .{ pkg_name, file_rel });
+        return error.NotStandalone;
+    }
+    const src_z = try allocator.dupeSentinel(u8, bytes, 0);
+    defer allocator.free(src_z);
+
+    var tok = std.zig.Tokenizer.init(src_z);
+    while (true) {
+        const t = tok.next();
+        switch (t.tag) {
+            .eof => break,
+            .invalid => {
+                std.debug.print("qpk publish: {s}: {s} has invalid Zig token\n", .{ pkg_name, file_rel });
+                return error.NotStandalone;
+            },
+            .string_literal => {
+                const raw = src_z[t.loc.start..t.loc.end];
+                const decoded = std.zig.string_literal.parseAlloc(allocator, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        std.debug.print("qpk publish: {s}: {s} has invalid string literal\n", .{ pkg_name, file_rel });
+                        return error.NotStandalone;
+                    },
+                };
+                defer allocator.free(decoded);
+                try checkArchiveRelativeLiteral(allocator, archive_root_fd, pkg_name, file_rel, file_dir_rel, decoded, reject_absolute, referenced_paths);
+            },
+            .multiline_string_literal_line => {
+                const raw = src_z[t.loc.start..t.loc.end];
+                const line = if (std.mem.startsWith(u8, raw, "\\\\")) raw[2..] else raw;
+                try checkArchiveRelativeLiteral(allocator, archive_root_fd, pkg_name, file_rel, file_dir_rel, line, reject_absolute, referenced_paths);
+            },
+            else => {},
+        }
+    }
+}
+
+fn validateArchiveDirRecursive(
+    allocator: Allocator,
+    archive_root_fd: fsopen.Fd,
+    dir_fd: fsopen.Fd,
+    dir_rel: []const u8,
+    pkg_name: []const u8,
+    referenced_paths: ?*std.ArrayListUnmanaged([]u8),
+) !void {
+    var it = try fsopen.iterate(allocator, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |entry| {
+        const child_rel = if (dir_rel.len == 0)
+            try allocator.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_rel, entry.name });
+        defer allocator.free(child_rel);
+
+        switch (entry.kind) {
+            .directory => {
+                var sub = try fsopen.openDir(allocator, dir_fd, entry.name, .{
+                    .source = .walk,
+                    .max_bytes = 0,
+                });
+                defer sub.close();
+                try validateArchiveDirRecursive(allocator, archive_root_fd, sub.fd, child_rel, pkg_name, referenced_paths);
+            },
+            .file => {
+                const is_zon = std.mem.eql(u8, entry.name, "build.zig.zon");
+                const is_bz = std.mem.eql(u8, entry.name, "build.zig");
+                if (!is_zon and !is_bz) continue;
+                if (is_zon) {
+                    const bz_st = try fsopen.statOptional(allocator, dir_fd, "build.zig", .{
+                        .source = .walk,
+                        .max_bytes = 0,
+                    }, .file);
+                    if (bz_st == null) {
+                        std.debug.print("qpk publish: {s}: {s} present without sibling build.zig\n", .{ pkg_name, child_rel });
+                        return error.NotStandalone;
+                    }
+                }
+                const bytes = try fsopen.readAlloc(allocator, dir_fd, entry.name, .{
+                    .source = .walk,
+                    .max_bytes = MAX_ZIG_BUILD_FILE_BYTES,
+                });
+                defer allocator.free(bytes);
+                try checkZigFileInArchive(allocator, archive_root_fd, pkg_name, child_rel, dir_rel, bytes, is_zon, referenced_paths);
+            },
+            else => {
+                std.debug.print("qpk publish: {s}: unsupported non-regular entry '{s}' in --source-archive\n", .{ pkg_name, child_rel });
+                return error.NotStandalone;
+            },
+        }
+    }
+}
+
+/// Moves the standalone check onto an unpacked `--source-archive` tree (#1549):
+/// - Verifies a root `LICENSE` (`LICENSE` / `LICENSE.md` / `LICENSE.txt`) exists in the archive;
+/// - Refuses symlinks and non-regular files anywhere in the archive;
+/// - Verifies every `build.zig.zon` and `build.zig` inside the archive has no escaping `..`
+///   path literals (every `..` path resolves inside the archive AND exists there) and no
+///   absolute paths in `build.zig.zon`;
+/// - Optionally collects every resolved `..` target path into `referenced_paths` so the caller
+///   can verify full-subtree presence against the committed ODB tree.
+pub fn validateStandaloneArchiveCollectRefs(
+    allocator: Allocator,
+    archive_root_fd: fsopen.Fd,
+    pkg_name: []const u8,
+    referenced_paths: ?*std.ArrayListUnmanaged([]u8),
+) !void {
+    const lic_names = [_][]const u8{ "LICENSE", "LICENSE.md", "LICENSE.txt" };
+    var has_license = false;
+    for (lic_names) |ln| {
+        if ((try fsopen.statOptional(allocator, archive_root_fd, ln, .{
+            .source = .walk,
+            .max_bytes = 0,
+        }, .file)) != null) {
+            has_license = true;
+            break;
+        }
+    }
+    if (!has_license) {
+        std.debug.print("qpk publish: {s}: --source-archive is missing root LICENSE file\n", .{pkg_name});
+        return error.NotStandalone;
+    }
+
+    try validateArchiveDirRecursive(allocator, archive_root_fd, archive_root_fd, "", pkg_name, referenced_paths);
+}
+
+pub fn validateStandaloneArchive(
+    allocator: Allocator,
+    archive_root_fd: fsopen.Fd,
+    pkg_name: []const u8,
+) !void {
+    return validateStandaloneArchiveCollectRefs(allocator, archive_root_fd, pkg_name, null);
+}
+
 test "error-path: validateStandalonePackage" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
@@ -929,6 +1160,140 @@ test "error-path: validateStandalonePackage" {
         var m_plain = try manifest.Manifest.initDefault(gpa, "plain");
         defer m_plain.deinit();
         try std.testing.expectEqual(false, try validateStandalonePackage(gpa, dir_h.fd, &m_plain));
+    }
+}
+
+test "error-path: validateStandaloneArchive, validateStandaloneArchiveCollectRefs" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd_path = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd_path);
+
+    // 1. Valid closure archive with ../ sibling inside archive + root LICENSE passes and collects refs.
+    var ok_tmp = std.testing.tmpDir(.{});
+    defer ok_tmp.cleanup();
+    try ok_tmp.dir.createDirPath(io, "packages/pkg");
+    try ok_tmp.dir.createDirPath(io, "packages/sib");
+    try ok_tmp.dir.writeFile(io, .{ .sub_path = "LICENSE", .data = "Apache-2.0\n" });
+    try ok_tmp.dir.writeFile(io, .{ .sub_path = "packages/pkg/build.zig", .data = "const p = \"../sib/lib.zig\";\n" });
+    try ok_tmp.dir.writeFile(io, .{
+        .sub_path = "packages/pkg/build.zig.zon",
+        .data = ".{ .name = .pkg, .version = \"0.1.0\", .dependencies = .{ .sib = .{ .path = \"../sib\" } } }\n",
+    });
+    try ok_tmp.dir.writeFile(io, .{ .sub_path = "packages/sib/lib.zig", .data = "pub const x = 1;\n" });
+    const ok_root = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &ok_tmp.sub_path });
+    defer gpa.free(ok_root);
+
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator, root_p: []const u8) !void {
+            var dir_h = try fsopen.openDir(a, fsopen.CWD, root_p, .{ .source = .typed, .max_bytes = 0 });
+            defer dir_h.close();
+            try validateStandaloneArchive(a, dir_h.fd, "pkg");
+            var refs: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (refs.items) |r| a.free(r);
+                refs.deinit(a);
+            }
+            try validateStandaloneArchiveCollectRefs(a, dir_h.fd, "pkg", &refs);
+            try std.testing.expect(refs.items.len >= 2);
+        }
+    }.body, .{ok_root});
+    try std.testing.expect(runs >= 2);
+
+    // 2. Missing sibling target inside archive -> NotStandalone.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "packages/pkg");
+        try tmp.dir.writeFile(io, .{ .sub_path = "LICENSE", .data = "Apache-2.0\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/pkg/build.zig", .data = "pub fn build() void {}\n" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "packages/pkg/build.zig.zon",
+            .data = ".{ .name = .pkg, .version = \"0.1.0\", .dependencies = .{ .sib = .{ .path = \"../missing\" } } }\n",
+        });
+        const r = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+        defer gpa.free(r);
+        var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
+        defer dh.close();
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
+    }
+
+    // 3. Escaping archive root (../../../outside) -> NotStandalone.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "packages/pkg");
+        try tmp.dir.writeFile(io, .{ .sub_path = "LICENSE", .data = "Apache-2.0\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/pkg/build.zig", .data = "const p = \"../../../outside\";\n" });
+        const r = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+        defer gpa.free(r);
+        var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
+        defer dh.close();
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
+    }
+
+    // 4. Missing root LICENSE -> NotStandalone.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "packages/pkg");
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/pkg/build.zig", .data = "pub fn build() void {}\n" });
+        const r = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+        defer gpa.free(r);
+        var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
+        defer dh.close();
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
+    }
+
+    // 5. Absolute path in build.zig.zon -> NotStandalone.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "packages/pkg");
+        try tmp.dir.writeFile(io, .{ .sub_path = "LICENSE", .data = "Apache-2.0\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/pkg/build.zig", .data = "pub fn build() void {}\n" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "packages/pkg/build.zig.zon",
+            .data = ".{ .name = .pkg, .version = \"0.1.0\", .dependencies = .{ .ext = .{ .path = \"/opt/ext\" } } }\n",
+        });
+        const r = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+        defer gpa.free(r);
+        var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
+        defer dh.close();
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
+    }
+
+    // 6. build.zig.zon without sibling build.zig -> NotStandalone.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "packages/pkg");
+        try tmp.dir.writeFile(io, .{ .sub_path = "LICENSE", .data = "Apache-2.0\n" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "packages/pkg/build.zig.zon",
+            .data = ".{ .name = .pkg, .version = \"0.1.0\", .dependencies = .{} }\n",
+        });
+        const r = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+        defer gpa.free(r);
+        var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
+        defer dh.close();
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
+    }
+
+    // 7. Symlink inside archive -> NotStandalone.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "packages/pkg");
+        try tmp.dir.writeFile(io, .{ .sub_path = "LICENSE", .data = "Apache-2.0\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "packages/pkg/build.zig", .data = "pub fn build() void {}\n" });
+        try tmp.dir.symLink(io, "LICENSE", "packages/pkg/link.txt", .{});
+        const r = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}", .{ cwd_path, &tmp.sub_path });
+        defer gpa.free(r);
+        var dh = try fsopen.openDir(gpa, fsopen.CWD, r, .{ .source = .typed, .max_bytes = 0 });
+        defer dh.close();
+        try std.testing.expectError(error.NotStandalone, validateStandaloneArchive(gpa, dh.fd, "pkg"));
     }
 }
 

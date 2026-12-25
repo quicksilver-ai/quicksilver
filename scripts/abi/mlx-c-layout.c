@@ -56,6 +56,7 @@ int main(void) {
            sizeof(mlx_fft_norm), alignof(mlx_fft_norm),
            (int)MLX_FFT_NORM_BACKWARD, (int)MLX_FFT_NORM_ORTHO, (int)MLX_FFT_NORM_FORWARD);
 
+    STRUCT_1(mlx_io_gguf, ctx);
     STRUCT_1(mlx_io_reader, ctx);
     printf("S mlx_io_vtable size=%zu align=%zu ", sizeof(mlx_io_vtable), alignof(mlx_io_vtable));
     FIELD(mlx_io_vtable, is_open); putchar(',');

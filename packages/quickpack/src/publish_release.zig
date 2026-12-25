@@ -17,10 +17,94 @@ const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 const quickterm = @import("quickterm");
 const manifest = @import("manifest.zig");
+const publish_gate = @import("publish_gate.zig");
 const release_fetch = @import("release_fetch.zig");
+const semver = @import("semver.zig");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
+
+pub const ManifestIdentity = struct {
+    rel: []u8,
+    name: []u8,
+    tag: ?[]u8,
+    publishable: bool,
+
+    pub fn deinit(self: *ManifestIdentity, allocator: Allocator) void {
+        allocator.free(self.rel);
+        allocator.free(self.name);
+        if (self.tag) |t| allocator.free(t);
+    }
+};
+
+pub const ManifestIdentityError = error{
+    OutOfMemory,
+    InvalidManifest,
+    InvalidVersion,
+    IoFailed,
+};
+
+/// Reads `<rel>/quickpack.yaml` from an already-open ODB root directory and returns its
+/// package identity and computed publish tag (`null` when the file is absent or has no
+/// explicit `package.name`). Prints a diagnostic naming `rel` on any manifest/version error.
+pub fn parseManifestIdentity(
+    allocator: Allocator,
+    odb_root_fd: fsopen.Fd,
+    rel: []const u8,
+    is_scoped: bool,
+) ManifestIdentityError!?ManifestIdentity {
+    const mrel = if (std.mem.eql(u8, rel, "."))
+        try allocator.dupe(u8, manifest.MANIFEST_FILE)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel, manifest.MANIFEST_FILE });
+    defer allocator.free(mrel);
+    const mtext = (fsopen.readOptional(allocator, odb_root_fd, mrel, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    }) catch |err| {
+        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+        std.debug.print("error: {s}: failed to read quickpack.yaml ({s})\n", .{ rel, @errorName(err) });
+        return error.IoFailed;
+    }) orelse return null;
+    defer allocator.free(mtext);
+    if (!std.unicode.utf8ValidateSlice(mtext)) {
+        std.debug.print("error: {s}: quickpack.yaml is not valid UTF-8\n", .{rel});
+        return error.InvalidManifest;
+    }
+    var hm = manifest.Manifest.parseFromYaml(allocator, mtext) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        std.debug.print("error: {s}: failed to parse quickpack.yaml ({s})\n", .{ rel, @errorName(err) });
+        return error.InvalidManifest;
+    };
+    defer hm.deinit();
+    if (!hm.has_package_section or !hm.has_explicit_name) return null;
+    var tag_opt: ?[]u8 = null;
+    if (hm.publishable) {
+        if (hm.version) |vs| {
+            const pv = semver.Version.parse(vs) catch {
+                std.debug.print("error: {s}: invalid SemVer package.version '{s}'\n", .{ rel, vs });
+                return error.InvalidVersion;
+            };
+            const tv = try pv.formatAlloc(allocator);
+            defer allocator.free(tv);
+            tag_opt = semver.formatPublishTagAlloc(allocator, hm.name, hm.tag_prefix, tv, is_scoped) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                std.debug.print("error: {s}: invalid publish tag ({s})\n", .{ rel, @errorName(err) });
+                return error.InvalidVersion;
+            };
+        }
+    }
+    errdefer if (tag_opt) |t| allocator.free(t);
+    const rel_dup = try allocator.dupe(u8, rel);
+    errdefer allocator.free(rel_dup);
+    const name_dup = try allocator.dupe(u8, hm.name);
+    return .{
+        .rel = rel_dup,
+        .name = name_dup,
+        .tag = tag_opt,
+        .publishable = hm.publishable,
+    };
+}
 
 pub const Error = error{
     OutOfMemory,
@@ -36,6 +120,7 @@ pub const Error = error{
     ReleaseAssetMismatch,
     InvalidAsset,
     InvalidChecksums,
+    NotStandalone,
     CommandFailed,
     IoFailed,
 };
@@ -86,6 +171,7 @@ pub const PublishPackageOptions = struct {
     worktree_top: []const u8,
     stage_dir: []const u8,
     remote: []const u8 = "origin",
+    source_archive_path: ?[]const u8 = null,
     extra_assets: []const []const u8 = &.{},
     sign_key: ?[]const u8 = null,
     github_api_url: ?[]const u8 = null,
@@ -387,7 +473,7 @@ fn mapFsErr(err: fsopen.Error) Error {
 }
 
 /// Single-owner audited `.typed` anchor for staging/verifying release files on disk.
-fn openTypedDir(a: Allocator, path: []const u8, create: bool) Error!fsopen.Dir {
+pub fn openTypedDir(a: Allocator, path: []const u8, create: bool) Error!fsopen.Dir {
     if (create) {
         return fsopen.makeDirBeneath(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 0 }) catch |err| return mapFsErr(err);
     }
@@ -540,7 +626,7 @@ pub fn parseGithubRepoSlugFromRemoteUrl(raw_url: []const u8) ?[]const u8 {
     return tail;
 }
 
-fn resolveRemoteRepoSlugAlloc(
+pub fn resolveRemoteRepoSlugAlloc(
     a: Allocator,
     io: std.Io,
     worktree_top: []const u8,
@@ -925,6 +1011,436 @@ fn appendGhRepoArgs(args: *std.ArrayListUnmanaged([]const u8), a: Allocator, rep
     }
 }
 
+fn compareArchiveTreeToCommitOdb(
+    a: Allocator,
+    archive_dir_fd: fsopen.Fd,
+    odb_root_fd: fsopen.Fd,
+    dir_rel: []const u8,
+) Error!void {
+    var it = fsopen.iterate(a, archive_dir_fd) catch |err| return mapFsErr(err);
+    defer it.deinit();
+    while (it.next() catch |err| return mapFsErr(err)) |entry| {
+        const child_rel = if (dir_rel.len == 0)
+            try a.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_rel, entry.name });
+        defer a.free(child_rel);
+
+        switch (entry.kind) {
+            .directory => {
+                var sub = fsopen.openDir(a, archive_dir_fd, entry.name, .{
+                    .source = .walk,
+                    .max_bytes = 0,
+                }) catch |err| return mapFsErr(err);
+                defer sub.close();
+                try compareArchiveTreeToCommitOdb(a, sub.fd, odb_root_fd, child_rel);
+            },
+            .file => {
+                if ((entry.stat.mode & 0o6000) != 0) {
+                    std.debug.print(
+                        "qpk publish: --source-archive entry '{s}' has forbidden setuid/setgid mode (0o{o})\n",
+                        .{ child_rel, entry.stat.mode & 0o7777 },
+                    );
+                    return error.InvalidAsset;
+                }
+                const got_sha = try hashFileInDir(a, archive_dir_fd, entry.name);
+                const odb_st = (fsopen.statOptional(a, odb_root_fd, child_rel, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                }, .file) catch |err| return mapFsErr(err)) orelse {
+                    std.debug.print(
+                        "qpk publish: --source-archive contains '{s}', which does not exist at the tagged commit\n",
+                        .{child_rel},
+                    );
+                    return error.InvalidAsset;
+                };
+                const arch_exec = (entry.stat.mode & 0o100) != 0;
+                const odb_exec = (odb_st.mode & 0o100) != 0;
+                if (arch_exec != odb_exec) {
+                    std.debug.print(
+                        "qpk publish: --source-archive file '{s}' exec mode differs from the tagged commit (archive=0o{o}, commit=0o{o})\n",
+                        .{ child_rel, entry.stat.mode & 0o777, odb_st.mode & 0o777 },
+                    );
+                    return error.InvalidAsset;
+                }
+                const exp_sha = hashFileInDir(a, odb_root_fd, child_rel) catch |err| return err;
+                if (!std.mem.eql(u8, &got_sha, &exp_sha)) {
+                    std.debug.print(
+                        "qpk publish: --source-archive file '{s}' differs from the tagged commit (archive={s}, commit={s})\n",
+                        .{ child_rel, got_sha, exp_sha },
+                    );
+                    return error.InvalidAsset;
+                }
+            },
+            else => {
+                std.debug.print("qpk publish: --source-archive contains non-regular entry '{s}'\n", .{child_rel});
+                return error.InvalidAsset;
+            },
+        }
+    }
+}
+
+fn verifyPackageFilesPresentInArchive(
+    a: Allocator,
+    odb_pkg_fd: fsopen.Fd,
+    archive_root_fd: fsopen.Fd,
+    dir_rel: []const u8,
+) Error!void {
+    var it = fsopen.iterate(a, odb_pkg_fd) catch |err| return mapFsErr(err);
+    defer it.deinit();
+    while (it.next() catch |err| return mapFsErr(err)) |entry| {
+        const child_rel = if (dir_rel.len == 0 or std.mem.eql(u8, dir_rel, "."))
+            try a.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_rel, entry.name });
+        defer a.free(child_rel);
+
+        switch (entry.kind) {
+            .directory => {
+                var sub = fsopen.openDir(a, odb_pkg_fd, entry.name, .{
+                    .source = .walk,
+                    .max_bytes = 0,
+                }) catch |err| return mapFsErr(err);
+                defer sub.close();
+                try verifyPackageFilesPresentInArchive(a, sub.fd, archive_root_fd, child_rel);
+            },
+            .file => {
+                const got_st = fsopen.statOptional(a, archive_root_fd, child_rel, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                }, .file) catch |err| return mapFsErr(err);
+                if (got_st == null) {
+                    std.debug.print(
+                        "qpk publish: --source-archive is missing committed package file '{s}'\n",
+                        .{child_rel},
+                    );
+                    return error.InvalidAsset;
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn verifyOdbPathPresentInArchive(
+    a: Allocator,
+    odb_root_fd: fsopen.Fd,
+    archive_root_fd: fsopen.Fd,
+    rel_path: []const u8,
+) Error!void {
+    const clean = std.mem.trim(u8, rel_path, "/");
+    if (clean.len == 0 or std.mem.eql(u8, clean, ".")) {
+        return verifyPackageFilesPresentInArchive(a, odb_root_fd, archive_root_fd, "");
+    }
+    const st = (fsopen.statAnyOptional(a, odb_root_fd, clean, .{
+        .source = .project,
+        .max_bytes = 0,
+    }) catch |err| return mapFsErr(err)) orelse {
+        std.debug.print(
+            "qpk publish: --source-archive closure path '{s}' does not exist at the tagged commit\n",
+            .{clean},
+        );
+        return error.InvalidAsset;
+    };
+    switch (st.kind) {
+        .directory => {
+            var odb_sub = fsopen.openDir(a, odb_root_fd, clean, .{
+                .source = .project,
+                .max_bytes = 0,
+            }) catch |err| return mapFsErr(err);
+            defer odb_sub.close();
+            try verifyPackageFilesPresentInArchive(a, odb_sub.fd, archive_root_fd, clean);
+        },
+        .file => {
+            const got_st = fsopen.statOptional(a, archive_root_fd, clean, .{
+                .source = .project,
+                .max_bytes = 0,
+            }, .file) catch |err| return mapFsErr(err);
+            if (got_st == null) {
+                std.debug.print(
+                    "qpk publish: --source-archive is missing committed closure file '{s}'\n",
+                    .{clean},
+                );
+                return error.InvalidAsset;
+            }
+        },
+        else => {
+            std.debug.print(
+                "qpk publish: --source-archive closure path '{s}' is not a regular file or directory\n",
+                .{clean},
+            );
+            return error.InvalidAsset;
+        },
+    }
+}
+
+/// If `scripts/qpk-paths.tsv` exists at the tagged commit and lists `pkg_rel` under
+/// `qpk_packages`, verifies that EVERY `qpk_archive` path (file or full directory tree)
+/// from `scripts/qpk-paths.tsv` is present in `archive_root_fd`.
+fn verifyQpkPathsClosurePresentInArchive(
+    a: Allocator,
+    odb_root_fd: fsopen.Fd,
+    archive_root_fd: fsopen.Fd,
+    pkg_rel: []const u8,
+) Error!void {
+    const tsv_bytes = (fsopen.readOptional(a, odb_root_fd, "scripts/qpk-paths.tsv", .{
+        .source = .project,
+        .max_bytes = 1024 * 1024,
+    }) catch |err| return mapFsErr(err)) orelse return;
+    defer a.free(tsv_bytes);
+
+    var pkg_in_closure = false;
+    var archive_entries: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer archive_entries.deinit(a);
+
+    var lines = std.mem.splitScalar(u8, tsv_bytes, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse {
+            std.debug.print("qpk publish: malformed row in scripts/qpk-paths.tsv: '{s}'\n", .{line});
+            return error.InvalidAsset;
+        };
+        const sec = line[0..tab];
+        const rel = line[tab + 1 ..];
+        if (rel.len == 0 or std.mem.indexOfScalar(u8, rel, '\t') != null) {
+            std.debug.print("qpk publish: malformed row in scripts/qpk-paths.tsv: '{s}'\n", .{line});
+            return error.InvalidAsset;
+        }
+        if (std.mem.eql(u8, sec, "qpk_packages")) {
+            if (std.mem.eql(u8, rel, pkg_rel)) pkg_in_closure = true;
+        } else if (std.mem.eql(u8, sec, "qpk_archive")) {
+            try archive_entries.append(a, rel);
+        } else if (std.mem.eql(u8, sec, "metal_files") or
+            std.mem.eql(u8, sec, "cuda_files") or
+            std.mem.eql(u8, sec, "hip_files") or
+            std.mem.eql(u8, sec, "rdna4_files"))
+        {
+            // Valid backend file-list sections ignored by source-archive closure check.
+        } else {
+            std.debug.print("qpk publish: unknown section '{s}' in scripts/qpk-paths.tsv\n", .{sec});
+            return error.InvalidAsset;
+        }
+    }
+    if (!pkg_in_closure) return;
+    for (archive_entries.items) |arch_rel| {
+        try verifyOdbPathPresentInArchive(a, odb_root_fd, archive_root_fd, arch_rel);
+    }
+}
+
+fn normalizeTarMember(raw_line: []const u8) ?[]const u8 {
+    var s = std.mem.trim(u8, raw_line, " \t\r");
+    if (s.len == 0) return null;
+    while (std.mem.startsWith(u8, s, "./")) {
+        s = s[2..];
+    }
+    s = std.mem.trimEnd(u8, s, "/");
+    if (s.len == 0 or std.mem.eql(u8, s, ".")) return ".";
+    return s;
+}
+
+/// Validates a caller-supplied `--source-archive <tar.gz>` against the tagged commit tree
+/// already extracted to `odb_tree_root`:
+/// 1. Safe `.tar.gz` filename and pre-extract tar listing (refuses `..`, `/abs`, symlinks,
+///    hardlinks, devices/FIFOs, setuid/setgid modes, and duplicate member names).
+/// 2. Unpacks into `stage_dir` and checks every file matches `odb_tree_root` byte-for-byte
+///    and in owner exec mode (and has no setuid/setgid bits).
+/// 3. Checks every file of `pkg_rel`, every `../` sibling directory referenced by `build.zig` /
+///    `build.zig.zon`, and (for `qpk_packages`) every `qpk_archive` closure entry from
+///    `scripts/qpk-paths.tsv` is present in the archive.
+/// 4. Checks `<pkg_rel>/quickpack.yaml` in the archive matches `pkg_name`, `pkg_version`, and `expected_tag`.
+/// 5. Runs `publish_gate.validateStandaloneArchiveCollectRefs` (root `LICENSE` present; every `../`
+///    in every `build.zig` / `build.zig.zon` resolves inside the archive and exists there).
+pub fn verifySuppliedSourceArchive(
+    a: Allocator,
+    io: std.Io,
+    odb_tree_root: []const u8,
+    pkg_rel: []const u8,
+    pkg_name: []const u8,
+    pkg_version: []const u8,
+    expected_tag: []const u8,
+    is_scoped: bool,
+    stage_dir: []const u8,
+    archive_path: []const u8,
+    tool_env: tools.EnvLookup,
+) Error!void {
+    const base = std.fs.path.basename(archive_path);
+    if (!manifest.isSafeName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
+        std.debug.print("qpk publish: --source-archive '{s}' must have a safe .tar.gz filename\n", .{archive_path});
+        return error.InvalidAsset;
+    }
+
+    // Pre-extract verbose listing: refuse symlinks, hardlinks, devices/FIFOs, and setuid/setgid BEFORE tar -xzf.
+    var verbose_res = tools.run(a, io, .tar_list, .{
+        .archive_path = archive_path,
+        .archive_verbose = true,
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolsErr(err);
+    defer verbose_res.deinit(a);
+    if (!runOk(verbose_res)) {
+        std.debug.print("qpk publish: failed to inspect --source-archive '{s}'\n", .{archive_path});
+        return error.InvalidAsset;
+    }
+    var verbose_count: usize = 0;
+    var vlines = std.mem.splitScalar(u8, verbose_res.stdout, '\n');
+    while (vlines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        if (line.len < 10) {
+            std.debug.print("qpk publish: --source-archive contains malformed tar listing line '{s}'\n", .{line});
+            return error.InvalidAsset;
+        }
+        const entry_type = line[0];
+        if (entry_type != '-' and entry_type != 'd') {
+            std.debug.print(
+                "qpk publish: --source-archive contains forbidden tar entry type '{c}' ('{s}')\n",
+                .{ entry_type, line },
+            );
+            return error.InvalidAsset;
+        }
+        if (line[3] == 's' or line[3] == 'S' or line[6] == 's' or line[6] == 'S') {
+            std.debug.print(
+                "qpk publish: --source-archive contains forbidden setuid/setgid tar member ('{s}')\n",
+                .{line},
+            );
+            return error.InvalidAsset;
+        }
+        verbose_count += 1;
+    }
+    if (verbose_count == 0) {
+        std.debug.print("qpk publish: --source-archive '{s}' is empty\n", .{archive_path});
+        return error.InvalidAsset;
+    }
+
+    var list_res = tools.run(a, io, .tar_list, .{
+        .archive_path = archive_path,
+        .archive_verbose = false,
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolsErr(err);
+    defer list_res.deinit(a);
+    if (!runOk(list_res)) {
+        std.debug.print("qpk publish: failed to inspect --source-archive '{s}'\n", .{archive_path});
+        return error.InvalidAsset;
+    }
+
+    var seen_members: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_members.deinit(a);
+
+    var name_count: usize = 0;
+    var lines = std.mem.splitScalar(u8, list_res.stdout, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        name_count += 1;
+        const clean = if (std.mem.startsWith(u8, line, "./")) line[2..] else line;
+        if (clean.len > 0 and clean[0] == '/') {
+            std.debug.print("qpk publish: --source-archive contains absolute member '{s}'\n", .{line});
+            return error.InvalidAsset;
+        }
+        var segs = std.mem.splitScalar(u8, clean, '/');
+        while (segs.next()) |s| {
+            if (std.mem.eql(u8, s, "..")) {
+                std.debug.print("qpk publish: --source-archive contains unsafe member '{s}'\n", .{line});
+                return error.InvalidAsset;
+            }
+        }
+        const norm = normalizeTarMember(line) orelse continue;
+        if (std.mem.eql(u8, norm, ".")) continue;
+        const gop = try seen_members.getOrPut(a, norm);
+        if (gop.found_existing) {
+            std.debug.print("qpk publish: --source-archive contains duplicate member '{s}'\n", .{norm});
+            return error.InvalidAsset;
+        }
+    }
+    if (name_count == 0 or name_count != verbose_count) {
+        std.debug.print(
+            "qpk publish: --source-archive tar listing count mismatch (names={d}, verbose={d})\n",
+            .{ name_count, verbose_count },
+        );
+        return error.InvalidAsset;
+    }
+
+    const unpack_path = try std.fmt.allocPrint(a, "{s}/src-archive-check", .{stage_dir});
+    defer a.free(unpack_path);
+    var unpack_dir = try openTypedDir(a, unpack_path, true);
+    defer unpack_dir.close();
+
+    var ext_res = tools.run(a, io, .tar_extract, .{
+        .archive_path = archive_path,
+        .extract_dir = unpack_path,
+        .tar_extract_kind = .tar_gz,
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolsErr(err);
+    defer ext_res.deinit(a);
+    if (!runOk(ext_res)) {
+        std.debug.print("qpk publish: failed to extract --source-archive '{s}'\n", .{archive_path});
+        return error.InvalidAsset;
+    }
+
+    var odb_root = try openTypedDir(a, odb_tree_root, false);
+    defer odb_root.close();
+
+    // 1. Every file in the archive must match the tagged commit ODB tree byte-for-byte and in exec mode.
+    try compareArchiveTreeToCommitOdb(a, unpack_dir.fd, odb_root.fd, "");
+
+    // 2. Every committed file under pkg_rel must be included in the archive.
+    try verifyOdbPathPresentInArchive(a, odb_root.fd, unpack_dir.fd, pkg_rel);
+
+    // 3. Manifest inside the unpacked archive must match package name, version, and tag.
+    const arch_mpath = if (pkg_rel.len == 0 or std.mem.eql(u8, pkg_rel, "."))
+        try a.dupe(u8, manifest.MANIFEST_FILE)
+    else
+        try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg_rel, manifest.MANIFEST_FILE });
+    defer a.free(arch_mpath);
+    const arch_mtext = fsopen.readAlloc(a, unpack_dir.fd, arch_mpath, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    }) catch |err| return mapFsErr(err);
+    defer a.free(arch_mtext);
+    var arch_m = manifest.Manifest.parseFromYaml(a, arch_mtext) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAsset,
+    };
+    defer arch_m.deinit();
+    const arch_ver_s = arch_m.version orelse return error.InvalidAsset;
+    const arch_pv = semver.Version.parse(arch_ver_s) catch return error.InvalidAsset;
+    const arch_ver = try arch_pv.formatAlloc(a);
+    defer a.free(arch_ver);
+    const arch_tag = semver.formatPublishTagAlloc(a, arch_m.name, arch_m.tag_prefix, arch_ver, is_scoped) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAsset,
+    };
+    defer a.free(arch_tag);
+    if (!std.mem.eql(u8, arch_m.name, pkg_name) or
+        !std.mem.eql(u8, arch_ver, pkg_version) or
+        !std.mem.eql(u8, arch_tag, expected_tag))
+    {
+        std.debug.print(
+            "qpk publish: --source-archive manifest ({s} {s}, tag {s}) disagrees with package ({s} {s}, tag {s})\n",
+            .{ arch_m.name, arch_ver, arch_tag, pkg_name, pkg_version, expected_tag },
+        );
+        return error.InvalidAsset;
+    }
+
+    // 4. Standalone check moved onto the unpacked archive (root LICENSE + all ../ inside archive),
+    //    and every referenced ../ sibling plus any scripts/qpk-paths.tsv closure entry must be
+    //    complete against the tagged commit ODB tree.
+    var ref_paths: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (ref_paths.items) |rp| a.free(rp);
+        ref_paths.deinit(a);
+    }
+    publish_gate.validateStandaloneArchiveCollectRefs(a, unpack_dir.fd, pkg_name, &ref_paths) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotStandalone => return error.NotStandalone,
+        else => return error.IoFailed,
+    };
+    for (ref_paths.items) |rp| {
+        try verifyOdbPathPresentInArchive(a, odb_root.fd, unpack_dir.fd, rp);
+    }
+    try verifyQpkPathsClosurePresentInArchive(a, odb_root.fd, unpack_dir.fd, pkg_rel);
+}
+
 /// Runs Steps 2-5 for ONE package independently: builds archives + metadata + checksums,
 /// checks remote tag/release state, creates & pushes signed annotated tag, creates/resumes
 /// draft release, uploads assets, re-downloads & verifies every digest, and flips public.
@@ -957,24 +1473,40 @@ pub fn publishPackageRelease(
         assets.deinit(a);
     }
 
-    // Step 2: Build a deterministic `.tar.gz` source archive directly from `<commit>[:<rel>]`
-    // in the repository ODB (with root license/notice files injected when absent).
+    // Step 2: Emit the single `.source` `.tar.gz` archive (either the verified caller-supplied
+    // `--source-archive` for monorepo-closure CLI releases, or a deterministic ODB archive of
+    // `<commit>[:<rel>]` with root license/notice files injected when absent).
     {
-        const src_archive_name = try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ plan.name, plan.version });
+        const src_archive_name = if (opts.source_archive_path) |supplied| blk_s: {
+            const base = std.fs.path.basename(supplied);
+            if (!manifest.isSafeName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) return error.InvalidAsset;
+            break :blk_s try a.dupe(u8, base);
+        } else try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ plan.name, plan.version });
         errdefer a.free(src_archive_name);
         const src_archive_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dist_dir_path, src_archive_name });
         errdefer a.free(src_archive_path);
 
-        try buildDeterministicSourceArchive(
-            a,
-            io,
-            opts.worktree_top,
-            plan.rel,
-            plan.commit,
-            pkg_stage_root,
-            src_archive_path,
-            opts.tool_env,
-        );
+        if (opts.source_archive_path) |supplied| {
+            var scp = tools.run(a, io, .copy_fs, .{
+                .copy_mode = .plain,
+                .copy_src = supplied,
+                .copy_dst = src_archive_path,
+                .env_lookup = opts.tool_env,
+            }) catch |err| return mapToolsErr(err);
+            defer scp.deinit(a);
+            if (!runOk(scp)) return error.InvalidAsset;
+        } else {
+            try buildDeterministicSourceArchive(
+                a,
+                io,
+                opts.worktree_top,
+                plan.rel,
+                plan.commit,
+                pkg_stage_root,
+                src_archive_path,
+                opts.tool_env,
+            );
+        }
 
         const src_sha = try hashFileInDir(a, dist_dir.fd, src_archive_name);
         try assets.append(a, .{
@@ -1381,7 +1913,7 @@ pub fn publishPackageRelease(
     };
 }
 
-test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, ensurePublishPreflight, buildDeterministicSourceArchive, appendGhRepoArgs, publishPackageRelease" {
+test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, verifySuppliedSourceArchive, ensurePublishPreflight, buildDeterministicSourceArchive, appendGhRepoArgs, publishPackageRelease" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1521,6 +2053,9 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
             if (verifyRemoteTagOnGithub(alloc, io_h, ".", "origin", "o/r", p.tag, p.commit, p.commit, false, "off", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
+            if (verifySuppliedSourceArchive(alloc, io_h, p.repo_root_tree, p.rel, p.name, p.version, p.tag, true, stage_root, "/nonexistent/src.tar.gz", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
             if (buildDeterministicSourceArchive(alloc, io_h, ".", p.rel, p.commit, stage_root, "/nonexistent/out.tar.gz", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
@@ -1536,5 +2071,166 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
             }
         }
     }.body, .{ io, plan, &sample_assets, tmp_abs });
+    try std.testing.expect(runs >= 4);
+}
+
+test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mismatch" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "odb/packages/demo");
+    try tmp.dir.createDirPath(io, "stage-ok");
+    try tmp.dir.createDirPath(io, "stage-bad");
+    try tmp.dir.writeFile(io, .{ .sub_path = "odb/LICENSE", .data = "Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "odb/packages/demo/quickpack.yaml",
+        .data = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n",
+    });
+
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const odb_abs = try std.fmt.allocPrint(a, "{s}/odb", .{tmp_abs});
+    defer a.free(odb_abs);
+    const arc_abs = try std.fmt.allocPrint(a, "{s}/demo-0.1.0-source.tar.gz", .{tmp_abs});
+    defer a.free(arc_abs);
+    const stage_ok = try std.fmt.allocPrint(a, "{s}/stage-ok", .{tmp_abs});
+    defer a.free(stage_ok);
+    const stage_bad = try std.fmt.allocPrint(a, "{s}/stage-bad", .{tmp_abs});
+    defer a.free(stage_bad);
+
+    var mk_arc = try tools.run(a, io, .tar_create, .{
+        .cwd = .{ .path = odb_abs },
+        .tool_args = &.{ "-czf", arc_abs, "LICENSE", "packages/demo/quickpack.yaml" },
+        .env_lookup = .{ .path_override = "/usr/bin:/bin" },
+    });
+    defer mk_arc.deinit(a);
+    try std.testing.expect(runOk(mk_arc));
+
+    // Matching name/version/tag succeeds.
+    try verifySuppliedSourceArchive(
+        a,
+        io,
+        odb_abs,
+        "packages/demo",
+        "demo",
+        "0.1.0",
+        "demo-v0.1.0",
+        true,
+        stage_ok,
+        arc_abs,
+        .{ .path_override = "/usr/bin:/bin" },
+    );
+
+    // Manifest version/tag mismatch fails closed with error.InvalidAsset.
+    try std.testing.expectError(
+        error.InvalidAsset,
+        verifySuppliedSourceArchive(
+            a,
+            io,
+            odb_abs,
+            "packages/demo",
+            "demo",
+            "0.2.0",
+            "demo-v0.2.0",
+            true,
+            stage_bad,
+            arc_abs,
+            .{ .path_override = "/usr/bin:/bin" },
+        ),
+    );
+
+    // Unknown section in scripts/qpk-paths.tsv fails closed with error.InvalidAsset.
+    try tmp.dir.createDirPath(io, "odb/scripts");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "odb/scripts/qpk-paths.tsv",
+        .data = "qpk_packages\tpackages/demo\nbogus_section\tLICENSE\n",
+    });
+    var odb_d = try openTypedDir(a, odb_abs, false);
+    defer odb_d.close();
+    var ok_d = try openTypedDir(a, stage_ok, false);
+    defer ok_d.close();
+    try std.testing.expectError(
+        error.InvalidAsset,
+        verifyQpkPathsClosurePresentInArchive(a, odb_d.fd, ok_d.fd, "packages/demo"),
+    );
+
+    // Directory inheriting setgid (common under Linux setgid TMPDIR) is allowed in post-extract comparison.
+    try tmp.dir.createDirPath(io, "sgid-arc/packages/demo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sgid-arc/LICENSE", .data = "Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sgid-arc/packages/demo/quickpack.yaml",
+        .data = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n",
+    });
+    const sgid_abs = try std.fmt.allocPrint(a, "{s}/sgid-arc", .{tmp_abs});
+    defer a.free(sgid_abs);
+    var sgid_d = try openTypedDir(a, sgid_abs, false);
+    defer sgid_d.close();
+    const pkg_sub = try fsopen.openDir(a, sgid_d.fd, "packages", .{ .source = .walk, .max_bytes = 0 });
+    defer _ = std.c.close(pkg_sub.fd);
+    fsopen.tryChmodFd(pkg_sub.fd, 0o2755);
+    try compareArchiveTreeToCommitOdb(a, sgid_d.fd, odb_d.fd, "");
+}
+
+test "error-path: parseManifestIdentity" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "packages/ok");
+    try tmp.dir.createDirPath(io, "packages/bad-utf8");
+    try tmp.dir.createDirPath(io, "packages/bad-yaml");
+    try tmp.dir.createDirPath(io, "packages/bad-ver");
+    try tmp.dir.createDirPath(io, "packages/no-name");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "packages/ok/quickpack.yaml",
+        .data = "package:\n  name: demo\n  version: 0.2.0\n  tag_prefix: dm\n  license: Apache-2.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "packages/bad-utf8/quickpack.yaml",
+        .data = &[_]u8{ 0xff, 0xfe, '\n' },
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "packages/bad-yaml/quickpack.yaml",
+        .data = "package: [unterminated\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "packages/bad-ver/quickpack.yaml",
+        .data = "package:\n  name: badver\n  version: not-a-semver\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "packages/no-name/quickpack.yaml",
+        .data = "package:\n  version: 0.1.0\n",
+    });
+
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    var root = try openTypedDir(a, tmp_abs, false);
+    defer root.close();
+
+    // Missing manifest -> null.
+    try std.testing.expectEqual(@as(?ManifestIdentity, null), try parseManifestIdentity(a, root.fd, ".", true));
+    // Missing explicit package.name -> null.
+    try std.testing.expectEqual(@as(?ManifestIdentity, null), try parseManifestIdentity(a, root.fd, "packages/no-name", true));
+
+    // Non-UTF-8, malformed YAML, bad SemVer, and path traversal fail closed.
+    try std.testing.expectError(error.InvalidManifest, parseManifestIdentity(a, root.fd, "packages/bad-utf8", true));
+    try std.testing.expectError(error.InvalidManifest, parseManifestIdentity(a, root.fd, "packages/bad-yaml", true));
+    try std.testing.expectError(error.InvalidVersion, parseManifestIdentity(a, root.fd, "packages/bad-ver", true));
+    try std.testing.expectError(error.IoFailed, parseManifestIdentity(a, root.fd, "../escape", true));
+
+    // Happy path + OOM injection sweep.
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, fd: fsopen.Fd) !void {
+            var ident = (try parseManifestIdentity(alloc, fd, "packages/ok", true)).?;
+            defer ident.deinit(alloc);
+            try std.testing.expectEqualStrings("packages/ok", ident.rel);
+            try std.testing.expectEqualStrings("demo", ident.name);
+            try std.testing.expectEqualStrings("dm-v0.2.0", ident.tag.?);
+            try std.testing.expect(ident.publishable);
+        }
+    }.body, .{root.fd});
     try std.testing.expect(runs >= 4);
 }

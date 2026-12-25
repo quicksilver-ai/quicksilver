@@ -10,6 +10,8 @@
 
 const std = @import("std");
 
+pub const cli = @import("metal_cli.zig");
+
 pub const FIELD_COUNT: usize = 6;
 
 pub const ParseError = error{
@@ -271,4 +273,8 @@ test "metal_verify_record: conformance_cases and formatNamedFields" {
             );
         }
     }
+}
+
+test {
+    std.testing.refAllDecls(cli);
 }

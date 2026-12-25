@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `quicksilver.readback.Readback(T)` — Single-owner typed D2H readback over landed `Hold`.
+//! `quicksilver.readback.Readback(T, Job)` — Single-owner typed D2H readback over landed `Hold`.
 //!
 //! Epic #464 Rev 2.8 §3.3 invariants:
-//! - Explicit producer binding (no nameless writer): every `Readback(T)` names its producer
+//! - Explicit producer binding (no nameless writer): every readback names its producer
 //!   when bound (`.stream_epoch`, `.command_buffer`, or `.scheduler_slot`). Reading an unbound
 //!   readback fails closed with `Error.UnsupportedOperation`.
 //! - Zero duplicate fault state on `Hold`: `read()` queries the recorded producer's own single
@@ -32,26 +32,28 @@ const Encoder = encoder_mod.Encoder;
 const HoldContext = hold_mod.HoldContext;
 const DoubleBufferedScheduler = scheduler_mod.DoubleBufferedScheduler;
 
-/// Explicit named producer bound to a `Readback(T)` (zero nameless writers).
-pub const Producer = union(enum) {
-    /// An `ActiveStream` epoch: `check_fn(ctx, epoch)` queries Slice A's `failed_epochs`
-    /// directly and returns `Error.CommandBufferExecutionFailed` if `epoch` failed or aborted.
-    stream_epoch: struct {
-        ctx: *anyopaque,
-        epoch: u64,
-        check_fn: *const fn (ctx: *anyopaque, epoch: u64) Error!void,
-    },
-    /// A raw `CommandBuffer`: `read()` awaits `cb.wait()` (propagating execution failure) before
-    /// verifying hold completion via `Hold.waitForReuse()`.
-    command_buffer: *CommandBuffer,
-    /// A `DoubleBufferedScheduler` ping-pong slot: `read()` awaits `sched.waitSlot(slot)` if
-    /// still in-flight for `gen` and checks `sched.poisoned`.
-    scheduler_slot: struct {
-        sched: *DoubleBufferedScheduler,
-        slot: u1,
-        gen: u64,
-    },
-};
+/// Explicit named producer bound to a `Readback(T, Job)` (zero nameless writers).
+pub fn Producer(comptime Job: type) type {
+    return union(enum) {
+        /// An `ActiveStream` epoch: `check_fn(ctx, epoch)` queries Slice A's `failed_epochs`
+        /// directly and returns `Error.CommandBufferExecutionFailed` if `epoch` failed or aborted.
+        stream_epoch: struct {
+            ctx: *anyopaque,
+            epoch: u64,
+            check_fn: *const fn (ctx: *anyopaque, epoch: u64) Error!void,
+        },
+        /// A raw `CommandBuffer`: `read()` awaits `cb.wait()` (propagating execution failure) before
+        /// verifying hold completion via `Hold.waitForReuse()`.
+        command_buffer: *CommandBuffer,
+        /// A `DoubleBufferedScheduler(Job)` ping-pong slot: `read()` awaits `sched.waitSlot(slot)` if
+        /// still in-flight for `gen` and checks `sched.poisoned`.
+        scheduler_slot: struct {
+            sched: *DoubleBufferedScheduler(Job),
+            slot: u1,
+            gen: u64,
+        },
+    };
+}
 
 fn comptimeDType(comptime T: type) DType {
     return switch (T) {
@@ -70,7 +72,8 @@ fn comptimeDType(comptime T: type) DType {
     };
 }
 
-pub fn Readback(comptime T: type) type {
+/// `Job` is the job type of the `DoubleBufferedScheduler` that may produce this readback.
+pub fn Readback(comptime T: type, comptime Job: type) type {
     comptime {
         _ = comptimeDType(T);
     }
@@ -86,7 +89,7 @@ pub fn Readback(comptime T: type) type {
 
         buf: Buffer,
         count: usize,
-        producer: ?Producer = null,
+        producer: ?Producer(Job) = null,
         cmd_state: CmdState = .pending,
 
         /// Allocate a unified-memory readback buffer bound to `hold_ctx` (obtain via `ctx.holdContext()`).
@@ -127,7 +130,7 @@ pub fn Readback(comptime T: type) type {
 
         /// Bind this readback tensor as a write target on `enc` at `slot` (taking a GPU hold via
         /// `Encoder.setTensor` -> `setTensorAccess`) and record its explicit named `producer`.
-        pub fn bind(self: *Self, enc: *Encoder, slot: u32, producer: Producer) Error!void {
+        pub fn bind(self: *Self, enc: *Encoder, slot: u32, producer: Producer(Job)) Error!void {
             const t = try self.tensor();
             try enc.setTensor(t, slot);
             self.producer = producer;
@@ -136,7 +139,7 @@ pub fn Readback(comptime T: type) type {
 
         /// Record a named `producer` after binding `self.tensor()` manually through a higher-level
         /// kernel launcher (e.g. `ops.*` or `ext.llm.*`) that already called `enc.setTensor`.
-        pub fn attachProducer(self: *Self, producer: Producer) void {
+        pub fn attachProducer(self: *Self, producer: Producer(Job)) void {
             self.producer = producer;
             self.cmd_state = .pending;
         }

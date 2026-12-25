@@ -705,6 +705,8 @@ const Slot = u32;
 const ABSENT: Slot = std.math.maxInt(Slot);
 const EMPTY: Slot = ABSENT - 1;
 const MAX_STACK_SLOTS = 48;
+/// A step whose results have at most this many bytes may run earlier than in MLX's order.
+const SMALL_RESULT = 64 << 10;
 pub const MAX_GROUP_ARRAYS = groups.MAX_ARRAYS;
 
 const Step = struct {
@@ -873,9 +875,16 @@ fn runGroup(g: *const GroupStep, s: *const Step, slots: []mlx_array) c_int {
     return 0;
 }
 
+/// Test-only switch to bypass prebuilt KGDAG fusions and exercise the on-demand `compile_kernel` fallback.
+var g_skip_prebuilt_for_test: bool = false;
+
+pub fn setSkipPrebuiltForTest(skip: bool) void {
+    g_skip_prebuilt_for_test = skip;
+}
+
 /// Sets the slots of the group's results. They can still have a smaller shape than the group gives them.
 fn runOnePath(g: *const GroupStep, s: *const Step, slots: []mlx_array, in: []const mlx_array, boxes_in: []const *ArrayBox, shape: []const i32) c_int {
-    switch (g.prebuilt) {
+    if (!g_skip_prebuilt_for_test) switch (g.prebuilt) {
         .none => {},
         .one => |match| if (h.runChain(boxes_in, match)) |box| {
             compile_fuse.recordFused(match.kind);
@@ -888,7 +897,7 @@ fn runOnePath(g: *const GroupStep, s: *const Step, slots: []mlx_array, in: []con
             slots[s.outputs[1]] = h.handleOf(boxes[if (t.g_first) 1 else 0]);
             return 0;
         } else |_| {},
-    }
+    };
     if (g.kernel) |k| {
         var outs: [groups.MAX_ARRAYS]*ArrayBox = undefined;
         const ran = h.runGenerated(k, boxes_in, shape, outs[0..s.outputs.len]) catch |err| return m.failOpErr("mlx_closure_apply", err, &.{});
@@ -1324,6 +1333,23 @@ fn build(t: *Trace, args: []const mlx_array, default_stream: ?*anyopaque) !*Prog
     const nodes = try a.alloc(groups.Node, steps.items.len);
     for (steps.items, nodes) |s, *n| n.* = .{ .inputs = s.inputs, .outputs = s.outputs };
     const order = try groups.runOrder(a, nodes, outputs, b.n_slots);
+    // A step that can write into its input stays: moved, it could come before another reader and would copy.
+    const bytes = try a.alloc(u64, b.n_slots);
+    @memset(bytes, std.math.maxInt(u64));
+    var slots = b.slot_of.iterator();
+    while (slots.next()) |e| {
+        const arr = graph.arrays.items[e.key_ptr.*];
+        bytes[e.value_ptr.*] = arr.size() * arr.itemsize;
+    }
+    const large = try a.alloc(bool, nodes.len);
+    const may_move = try a.alloc(bool, nodes.len);
+    for (steps.items, large, may_move) |s, *is_large, *may| {
+        is_large.* = for (s.outputs) |o| {
+            if (bytes[o] > SMALL_RESULT) break true;
+        } else false;
+        may.* = !s.can_write;
+    }
+    groups.smallNodesFirst(order, nodes, large, may_move);
     const in_order = try a.alloc(Step, order.len);
     for (order, in_order) |from, *to| to.* = steps.items[from];
     try b.addFrees(in_order, outputs);

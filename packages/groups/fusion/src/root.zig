@@ -12,7 +12,9 @@ pub const tree = @import("tree.zig");
 pub const params = @import("params.zig");
 pub const codegen = @import("codegen.zig");
 pub const graphs = @import("graphs.zig");
+pub const gen_table = @import("gen_table.zig");
 pub const mlx_references = @import("mlx_references.zig");
+pub const mlx_graphs = @import("mlx_graphs.zig");
 pub const mlx_compiled_graphs = @import("mlx_compiled_graphs.zig");
 pub const wave2_ops = @import("wave2_ops.zig");
 pub const wave2b_ops = @import("wave2b_ops.zig");
@@ -26,7 +28,9 @@ test {
     _ = params;
     _ = codegen;
     _ = graphs;
+    _ = gen_table;
     _ = mlx_references;
+    _ = mlx_graphs;
     _ = mlx_compiled_graphs;
     _ = wave2_ops;
     _ = wave2b_ops;
@@ -1448,6 +1452,18 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
         try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_MIN_ATTRS") != null);
         try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_ATTRS") == null);
     }
+
+    // Verify `MetalAttrProfile.minimal_u16` emits `QS_METAL_MIN_U16_ATTRS` / `QS_METAL_MIN_U16_PASS_ATTRS`.
+    {
+        var u16_root = graphs.graph_x1_fwht256_quant_i8.single;
+        u16_root.map.metal_attrs = .minimal_u16;
+        const u16_abi = comptime params.deriveRootAbiLayout(graphs.graph_x1_fwht256_quant_i8.single, .metal);
+        const u16_body = try codegen.emitDeviceKernelBody(std.testing.allocator, u16_root, u16_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(u16_body);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_U16_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_U16_PASS_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_ATTRS") == null);
+    }
 }
 
 test "MapCore smem_bytes and smem_decls enforce alignment, uniqueness, naming, mutual exclusion, and 32KiB cap" {
@@ -1751,6 +1767,18 @@ test "fusion Class-B extensions X8, X9, X11-X16: fail-closed contract refusals" 
         defer std.testing.allocator.free(min_body);
         try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_MIN_ATTRS") != null);
         try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_ATTRS") == null);
+    }
+
+    // Verify `MetalAttrProfile.minimal_u16` emits `QS_METAL_MIN_U16_ATTRS` / `QS_METAL_MIN_U16_PASS_ATTRS`.
+    {
+        var u16_root = graphs.graph_x1_fwht256_quant_i8.single;
+        u16_root.map.metal_attrs = .minimal_u16;
+        const u16_abi = comptime params.deriveRootAbiLayout(graphs.graph_x1_fwht256_quant_i8.single, .metal);
+        const u16_body = try codegen.emitDeviceKernelBody(std.testing.allocator, u16_root, u16_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(u16_body);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_U16_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_U16_PASS_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, u16_body, "QS_METAL_MIN_ATTRS") == null);
     }
 }
 
@@ -2075,5 +2103,153 @@ test "fusion #1335: granularity-gated CheckSig emits strict apply on .element an
         try std.testing.expect(std.mem.indexOf(u8, tile_hdr, "(granularity=.tile_2d)") != null);
         try std.testing.expect(std.mem.indexOf(u8, tile_hdr, "QS_STATIC_ASSERT(qs__complete, \"hint8_loader_16x16: non-element HookT must be a complete type\")") != null);
         try std.testing.expect(std.mem.indexOf(u8, tile_hdr, "QS_STATIC_ASSERT(!qs__has_apply || qs__sig_ok, \"hint8_loader_16x16: non-element HookT::apply signature mismatch vs matched TypePair\")") != null);
+    }
+}
+
+test "fusion mlx_graphs: q4-swiglu pair cores fail closed on unconsumed slots" {
+    // Both NAX MatmulCore and QMV GemvCore declare `direct_matmul` consumed_slots:
+    // attaching `act_prepass`, `k_fold`, `lhs_index`, or a `store` prologue chain must fail validation.
+    const c = contract;
+    const vt_f32: c.ValueType = .{ .dtype = .float32 };
+    const vt_u32: c.ValueType = .{ .dtype = .uint32 };
+    const vt_i32: c.ValueType = .{ .dtype = .int32 };
+
+    inline for (.{ mlx_graphs.graph_q4_swiglu_nax_bf16, mlx_graphs.graph_q4_swiglu_qmv_bf16 }) |base_graph| {
+        switch (tree.validateGraph(base_graph, .mlx, .metal)) {
+            .ok => {},
+            .err => return error.UnexpectedValidationFailure,
+        }
+        const core_contract = switch (base_graph.single) {
+            .matmul => |m| m.contract,
+            .gemv => |gv| gv.contract,
+            else => unreachable,
+        };
+        const noop_ref = switch (base_graph.single) {
+            .matmul => |m| m.cpu_ref,
+            .gemv => |gv| gv.cpu_ref,
+            else => unreachable,
+        };
+        const dummy_prepass = tree.KernelNode.init("neg_act_prepass", .{
+            .role = .hook_prologue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .element,
+            .supported_tiles = core_contract.supported_tiles,
+            .type_pairs = &.{.{ .in = vt_f32, .out = vt_f32 }},
+            .width_ratio = graphs.RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{},
+            .needs_context = c.ContextMask.empty,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 1,
+            .cpp_symbol = "NegActPrepassHook",
+            .cpp_header = "fusion/mlx_q4_pair_hooks.qkh.hpp",
+        }, noop_ref, graphs.METAL_ONLY_BACKEND, null, null);
+        const dummy_kfold = tree.KernelNode.init("neg_k_fold", .{
+            .role = .k_fold,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = core_contract.supported_tiles,
+            .type_pairs = &.{.{ .in = vt_f32, .out = vt_f32 }},
+            .width_ratio = graphs.RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{},
+            .needs_context = c.ContextMask.empty,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 1,
+            .cpp_symbol = "NegKFoldHook",
+            .cpp_header = "fusion/mlx_q4_pair_hooks.qkh.hpp",
+        }, noop_ref, graphs.METAL_ONLY_BACKEND, null, null);
+        const dummy_idx = tree.KernelNode.init("neg_lhs_idx", .{
+            .role = .index_map,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .element,
+            .supported_tiles = core_contract.supported_tiles,
+            .type_pairs = &.{.{ .in = vt_u32, .out = vt_i32 }},
+            .width_ratio = graphs.RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{},
+            .needs_context = c.ContextMask.empty,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 1,
+            .cpp_symbol = "NegLhsIdxHook",
+            .cpp_header = "fusion/mlx_q4_pair_hooks.qkh.hpp",
+        }, noop_ref, graphs.METAL_ONLY_BACKEND, null, null);
+
+        // 1. Populated `act_prepass` refused
+        {
+            var g = base_graph;
+            switch (g.single) {
+                .matmul => |*m| m.slots.act_prepass = &dummy_prepass,
+                .gemv => |*gv| gv.slots.act_prepass = &dummy_prepass,
+                else => unreachable,
+            }
+            switch (tree.validateGraph(g, .mlx, .metal)) {
+                .ok => return error.ExpectedFailure,
+                .err => |e| {
+                    try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+                    try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume act_prepass") != null);
+                },
+            }
+        }
+        // 2. Populated `k_fold` refused
+        {
+            var g = base_graph;
+            switch (g.single) {
+                .matmul => |*m| m.slots.k_fold = &dummy_kfold,
+                .gemv => |*gv| gv.slots.k_fold = &dummy_kfold,
+                else => unreachable,
+            }
+            switch (tree.validateGraph(g, .mlx, .metal)) {
+                .ok => return error.ExpectedFailure,
+                .err => |e| {
+                    try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+                    try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume k_fold") != null);
+                },
+            }
+        }
+        // 3. Populated `lhs_index` refused
+        {
+            var g = base_graph;
+            switch (g.single) {
+                .matmul => |*m| m.index_slots.lhs_index = &dummy_idx,
+                .gemv => |*gv| gv.index_slots.lhs_index = &dummy_idx,
+                else => unreachable,
+            }
+            switch (tree.validateGraph(g, .mlx, .metal)) {
+                .ok => return error.ExpectedFailure,
+                .err => |e| {
+                    try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+                    try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume lhs_index") != null);
+                },
+            }
+        }
+        // 4. Store prologue chain refused
+        {
+            var g = base_graph;
+            var chained_store = switch (g.single) {
+                .matmul => |m| m.slots.store.*,
+                .gemv => |gv| gv.slots.store.*,
+                else => unreachable,
+            };
+            chained_store.prologue = &graphs.node_scale_f32_hook;
+            switch (g.single) {
+                .matmul => |*m| m.slots.store = &chained_store,
+                .gemv => |*gv| gv.slots.store = &chained_store,
+                else => unreachable,
+            }
+            switch (tree.validateGraph(g, .mlx, .metal)) {
+                .ok => return error.ExpectedFailure,
+                .err => |e| {
+                    try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+                    try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume store") != null);
+                },
+            }
+        }
     }
 }

@@ -40,7 +40,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
     // Direct CustomKernel dispatch with SharedEvent signal (value 1).
     // Under `-Dverify-readonly-inputs`, direct dispatch on a caller-owned live encoder is refused;
     // exercise that refusal and record into a ReplayGraph for verified execution.
-    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         {
             var cb_refuse = try ctx.beginCommandBuffer(true);
             defer cb_refuse.release();
@@ -896,7 +896,7 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
     const mid_t = mid_op.tensor;
 
     const Params = extern struct {
-        pub const qs_kernel_abi: qs.kernel_abi.ParamsTag = .generated;
+        pub const qs_kernel_abi: qs.op_contract.ParamsTag = .generated;
         count: u32,
         scale: f32,
         bias: f32,
@@ -1560,7 +1560,7 @@ test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late G
     });
 
     // 1. Healthy CommandBuffer producer: GPU fills Readback(f32) + guarded output, commitAsync, read() awaits + returns 0-ULP slice.
-    var rb = try qs.Readback(f32).init(&ctx, N);
+    var rb = try qs.Readback(f32, qs.llm.Step).init(&ctx, N);
     defer rb.deinit();
     const rb_t = try rb.tensor();
 
@@ -1581,7 +1581,7 @@ test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late G
     try case.finish();
 
     // 2. Dropping Readback while CB is in flight keeps GPU buffer alive until completion handler finishes.
-    var rb2 = try qs.Readback(f32).init(&ctx, N);
+    var rb2 = try qs.Readback(f32, qs.llm.Step).init(&ctx, N);
     const rb2_t = try rb2.tensor();
     var cb2 = try ctx.beginCommandBuffer(true);
     errdefer cb2.release();
@@ -1947,7 +1947,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
     //    (a) ReplayGraph catches a cast-away write to an undeclared read-only input (`ImmutableBuffer`).
     //    (b) ReplayGraph passes when a shared backing buffer (`arena`) has a declared-written input
     //        mutated in place while the read-only input on the same backing buffer is untouched.
-    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         const ro_shared = try arena.allocTensor(&.{16}, .float32);
         const rw_shared = try arena.allocTensor(&.{16}, .float32);
         const out_shared = try arena.allocTensor(&.{16}, .float32);
@@ -2014,7 +2014,7 @@ test "gpu: #875 live encoder qs_ck dispatch refused under verify mode" {
     @memset(ro.hostSlice(f32).?, 3.0);
     @memset(out.hostSlice(f32).?, 0.0);
     const tt = qs.op_contract.mintTestTicket();
-    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         const desc: qs.custom_kernel.KernelDesc = .{
             .name = "cbc_live_enc_refusal",
             .input_names = &.{"ro_in"},
@@ -2254,7 +2254,7 @@ test "gpu: #1155 encReplayBatch mutant-killing non-zero patch+rel offset readbac
         enc.end();
         _ = try cb.commitAndWait();
     }
-    if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         try std.testing.expectEqual(@as(usize, 1), Wrap.batch_calls);
     }
     try std.testing.expectEqualSlices(u32, &.{ 0x4444_0000, 0x4444_0001, 0x4444_0002, 0x4444_0003 }, out_words);
@@ -2811,7 +2811,7 @@ test "gpu: #484 qs_encoder_replay_batch inline-scalar patching and divisible dis
             enc.end();
             _ = try cb.commitAndWait();
         }
-        if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
             try std.testing.expectEqual(step + 1, Wrap.batch_calls);
         }
         try std.testing.expectEqualSlices(f32, y_ref_s[0..n], y_baked_s[0..n]);

@@ -362,10 +362,6 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     # The whole-file ports of MLX's kernels (`packages/groups/ops/kernels/qs_mlx_*.metal`) are left out on
     # purpose: one file serves many exports, so a change to it runs the full set.
     # Attention / SDPA
-    "packages/groups/attn/kernels/bf16/attn_dense_nax_bf16.metal": ("sdpa",),
-    "packages/groups/attn/kernels/bf16/attn_lane_bf16.metal": ("sdpa",),
-    "packages/groups/attn/kernels/shared/attn_score_hooks.h": ("sdpa",),
-    "packages/groups/attn/kernels/shared/attn_tiles.h": ("sdpa",),
     "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/sdpa_vector.h": ("sdpa",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h": ("sdpa",),
@@ -400,7 +396,7 @@ KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/quantized_nax.h": ("quant",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/quantized_utils.h": ("quant",),
     # Norm / Softmax
-    "packages/groups/ops/kernels/qs_ops_norm_reduce.qk.hpp": ("norm", "reduce"),
+    "packages/groups/ops/kernels/ops_norm_reduce_core.qkh.hpp": ("norm", "reduce", "rope"),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/layer_norm.metal": ("norm",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/rms_norm.metal": ("norm",),
     "packages/mlx_stock_metal/mlx/backend/metal/kernels/softmax.h": ("norm",),

@@ -67,7 +67,7 @@ pub const rows = [_]Row{
     .{
         // #225 Lane B: `ReplayGraph.replayWithModeForKvPool` bypasses the public KV-graph refusal
         // only after `KvPool.replay` binds a fresh KV lease and fills reserved table patch slots,
-        // and `ReplayGraph.kv_capture` is written only by `src/replay.zig` and `src/llm.zig`.
+        // and only `src/llm.zig` sets the capture data, through `ReplayGraph.setReservedPatchMeta`.
         .id = "KV-3",
         .added_by = "kv-ownership-lane-b",
         .scope = &.{ "src/", "packages/" },
@@ -81,6 +81,7 @@ pub const rows = [_]Row{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "replayWithModeForKvPool" },
+                    .{ .exact = "setReservedPatchMeta" },
                     .{ .exact = "kv_capture" },
                 },
             },
@@ -174,7 +175,7 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 
-    // 3. KV-3: `replayWithModeForKvPool` and `kv_capture` are forbidden outside `src/replay.zig` and `src/llm.zig` (including tests).
+    // 3. KV-3: `replayWithModeForKvPool`, `setReservedPatchMeta` and `kv_capture` are forbidden outside `src/replay.zig` and `src/llm.zig` (including tests).
     {
         const row = findLiveRow("KV-3") orelse return error.MissingKv3Row;
         try std.testing.expect(row.include_tests);
@@ -182,6 +183,7 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
 
         const red_srcs = [_][]const u8{
             "pub fn f(g: anytype) void { _ = g.replayWithModeForKvPool; }\n",
+            "pub fn f(g: anytype, m: anytype) void { g.setReservedPatchMeta(m); }\n",
             "pub fn f(g: anytype) void { g.kv_capture = null; }\n",
         };
         for (red_srcs) |red| {
@@ -191,7 +193,7 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
             try std.testing.expect(hasFindingId(&red_rep, "KV-3"));
         }
 
-        const green = "pub fn ok(g: anytype) void { _ = g.replayWithModeForKvPool; _ = g.kv_capture; }\n";
+        const green = "pub fn ok(g: anytype) void { _ = g.replayWithModeForKvPool; _ = g.setReservedPatchMeta; }\n";
         try expectCleanParse(a, green);
         var rep: zc.Report = .{};
         defer rep.deinit(a);

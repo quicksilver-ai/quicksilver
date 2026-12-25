@@ -104,6 +104,13 @@ typedef atomic_uint        qs_atomic_u32;
     , uint  qs_lane   [[thread_index_in_simdgroup]] \
     , uint  qs_sgi    [[simdgroup_index_in_threadgroup]]
 #define QS_METAL_MIN_PASS_ATTRS , qs_tgid3, qs_lane, qs_sgi
+// Minimal Metal system attributes with 16-bit lane/simdgroup indices matching Apple AGX
+// hardware registers (avoids 32-bit GPR widening and 16-bit mask overhead on NAX kernels).
+#define QS_METAL_MIN_U16_ATTRS \
+    , uint3 qs_tgid3  [[threadgroup_position_in_grid]] \
+    , ushort qs_lane  [[thread_index_in_simdgroup]] \
+    , ushort qs_sgi   [[simdgroup_index_in_threadgroup]]
+#define QS_METAL_MIN_U16_PASS_ATTRS , qs_tgid3, qs_lane, qs_sgi
 // Minimal Metal system attributes plus hardware flat thread index in threadgroup
 // (for TG-memory-heavy MapCore kernels where hardware sr_tidx avoids sgi*32+lane
 // overhead without reserving unused tid3/lsize3 registers).
@@ -259,6 +266,8 @@ typedef qs_u32             qs_atomic_u32;
 #define QS_METAL_PASS_ATTRS
 #define QS_METAL_MIN_ATTRS
 #define QS_METAL_MIN_PASS_ATTRS
+#define QS_METAL_MIN_U16_ATTRS
+#define QS_METAL_MIN_U16_PASS_ATTRS
 #define QS_METAL_MIN_TIDX_ATTRS
 #define QS_METAL_MIN_TIDX_PASS_ATTRS
 #define QS_METAL_GRID1_ATTRS

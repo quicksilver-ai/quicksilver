@@ -465,6 +465,12 @@ make_qkh_wrapper() {
     local out_file="$2"
     {
         echo '#include "qs_kernel.h"'
+        if grep -Fq 'qs_rope_math.h' "$qsrc"; then
+            echo '#include "qs_rope_math.h"'
+        fi
+        if grep -Fq 'qs_ops_abi.h' "$qsrc"; then
+            echo '#include "qs_ops_abi.h"'
+        fi
         cat "$qsrc"
         cat <<'EOF'
 QS_KERNEL qs_aot_qkh_probe(QS_BUF_OUT(float, y, 0) QS_METAL_ATTRS) {
@@ -772,12 +778,20 @@ portable_clang_mm_flags_for_mode() {
 portable_clang_mm_flags_for_mode "precise"
 PORTABLE_PRECISE_FLAGS=("${PORTABLE_MM_FLAGS[@]}")
 
-verify_metal_math_mode_probe() {
-    local metal_bin="$1"
-    local mstd="$2"
-    local mm="$3"
-    local tag="$4"
+run_metal_compile() {
+    local mstd="$1"
+    local kind="$2"
+    local src="$3"
+    local out="$4"
     shift 4
+    "$VALIDATOR_BIN" metal-compile "$METAL_BIN" "$METAL_SDK" "-std=${mstd}" "$kind" "$src" "$out" -- "$@"
+}
+
+verify_metal_math_mode_probe() {
+    local mstd="$1"
+    local mm="$2"
+    local tag="$3"
+    shift 3
     local probe_file="${TMP_DIR}/${tag}_${mm}_mm_probe.metal"
     case "$mm" in
         fast)
@@ -834,7 +848,7 @@ EOF
             ;;
     esac
     metal_mm_flags_for_mode "$mm"
-    "$metal_bin" -std="$mstd" -O2 "${METAL_MM_FLAGS[@]}" "$@" -c "$probe_file" -o "${TMP_DIR}/${tag}_${mm}_mm_probe.air"
+    run_metal_compile "$mstd" air "$probe_file" "${TMP_DIR}/${tag}_${mm}_mm_probe.air" "${METAL_MM_FLAGS[@]}" "$@"
 }
 
 # #636 Option A AIR gate: keep `qs_native_bf16` for storage and buffer types only; refuse
@@ -871,8 +885,8 @@ ALLOW = {
         "qs_sigmoid_bf16",
         "qs_sigmoid_mlx_bf16",
     }),
-    "qs_ops_norm_reduce.qk.hpp": frozenset({
-        "qs_rms_norm_mlx_bf16",
+    "ops_rms_norm_mlx_bf16_metal.metal": frozenset({
+        "qs_fus__ops_rms_norm_mlx_bf16",
     }),
 }
 allowed = ALLOW.get(unit_name, frozenset())
@@ -920,23 +934,30 @@ if [ "$MODE" = "metal" ]; then
     METAL_BIN=""
     METALLIB_BIN=""
     METAL_FULL_VER=""
+    METAL_DEV_DIR=""
     while IFS= read -r kv_line; do
         case "$kv_line" in
             metal_bin=*) METAL_BIN="${kv_line#metal_bin=}" ;;
             metallib_bin=*) METALLIB_BIN="${kv_line#metallib_bin=}" ;;
             full_ver=*) METAL_FULL_VER="${kv_line#full_ver=}" ;;
-            admitted_ver=*|installed_dir=*|developer_dir=*) ;;
+            developer_dir=*) METAL_DEV_DIR="${kv_line#developer_dir=}" ;;
+            admitted_ver=*|installed_dir=*) ;;
             *)
                 echo "[kg-aot] ERROR: unexpected output from qs-kg-validate parse-verify: ${kv_line}" >&2
                 exit 1
                 ;;
         esac
     done <<< "$PARSED_VERIFY"
-    if [ -z "$METAL_BIN" ] || [ -z "$METALLIB_BIN" ] || [ -z "$METAL_FULL_VER" ]; then
+    if [ -z "$METAL_BIN" ] || [ -z "$METALLIB_BIN" ] || [ -z "$METAL_FULL_VER" ] || [ -z "$METAL_DEV_DIR" ]; then
         echo "[kg-aot] ERROR: qs-kg-validate parse-verify returned incomplete named fields" >&2
         exit 1
     fi
-    echo "[kg-aot] Metal toolchain verified: ${METAL_FULL_VER} (${METAL_BIN})"
+    METAL_SDK="$("$VALIDATOR_BIN" metal-sdk "$METAL_DEV_DIR")"
+    if [ -z "$METAL_SDK" ]; then
+        echo "[kg-aot] ERROR: qs-kg-validate metal-sdk returned empty SDK path" >&2
+        exit 1
+    fi
+    echo "[kg-aot] Metal toolchain verified: ${METAL_FULL_VER} (${METAL_BIN}, sdk=${METAL_SDK})"
     METAL_QK_COUNT=0
     for i in "${!KERNEL_SRCS[@]}"; do
         KSRC="${KERNEL_SRCS[$i]}"
@@ -957,82 +978,18 @@ if [ "$MODE" = "metal" ]; then
             AIR_FILE="${TMP_DIR}/${KTAG}_${KMM}.air"
             LIB_FILE="${TMP_DIR}/${KTAG}_${KMM}.metallib"
             metal_mm_flags_for_mode "$KMM"
-            "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
-                -I"$INC_DIR" -I"$KDIR" -c "$MSL_FILE" -o "$AIR_FILE"
+            run_metal_compile "metal3.2" air "$MSL_FILE" "$AIR_FILE" "${METAL_MM_FLAGS[@]}" -I"$INC_DIR" -I"$KDIR"
             "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
             test -s "$LIB_FILE"
             # Prove the declared math_mode actually reached the Metal compile for this unit.
-            verify_metal_math_mode_probe "$METAL_BIN" "metal3.2" "$KMM" "$KTAG" -I"$INC_DIR" -I"$KDIR"
+            verify_metal_math_mode_probe "metal3.2" "$KMM" "$KTAG" -I"$INC_DIR" -I"$KDIR"
             # #636 Option A AIR opcode gate: emit LLVM AIR and refuse raw scalar/vector bfloat
             # arithmetic (`fadd`/`fsub`/`fmul`/`fdiv`/`frem`/`fneg` and `fma`/`fmuladd` on
             # `bfloat` or `<N x bfloat>`) outside the explicit MLX-parity bf16 allowlist.
             LL_FILE="${TMP_DIR}/${KTAG}_${KMM}.ll"
             metal_mm_flags_for_mode "$KMM"
-            "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
-                -I"$INC_DIR" -I"$KDIR" -S -emit-llvm "$MSL_FILE" -o "$LL_FILE"
+            run_metal_compile "metal3.2" ll "$MSL_FILE" "$LL_FILE" "${METAL_MM_FLAGS[@]}" -I"$INC_DIR" -I"$KDIR"
             check_metal_no_raw_bf16_arith_air "$LL_FILE" "$(basename "$KSRC")" "${KTAG}:${KMM}"
-            # #1190 bf16 NaN canonicalization AIR gate: fail deterministically on every Mac if any
-            # MLX-order bf16 max/min kernel re-introduces runtime float->bfloat fptrunc on NaN
-            # (which yields 0x7FFF on pre-native-BF16 Paravirtual GPUs instead of Stock MLX's 0x7FC0).
-            case "$(basename "$KSRC")" in
-                qs_ops_norm_reduce.qk.hpp)
-                    qs_run_python_block python3 - "$LL_FILE" "$(basename "$KSRC")" <<'PY'
-import re, sys
-ir = open(sys.argv[1], "r", encoding="utf-8").read()
-src = sys.argv[2]
-defs = {}
-for m in re.finditer(r"define\b[^\n]*@([A-Za-z0-9_$.]+)\b.*?\n\}\n", ir, re.S):
-    defs[m.group(1)] = m.group(0)
-
-def collect_ir(root):
-    if root not in defs:
-        return None
-    seen, stack, out = set(), [root], []
-    while stack:
-        fn = stack.pop()
-        if fn in seen or fn not in defs:
-            continue
-        seen.add(fn)
-        body = defs[fn]
-        out.append(body)
-        for callee in re.findall(r"@([A-Za-z0-9_$.]+)\s*\(", body):
-            if callee in defs and callee not in seen:
-                stack.append(callee)
-    return "\n".join(out)
-
-# Per-kernel AIR invariants:
-# - Reduce bf16 max/min: literal `0xR7FC0`/`32704` per max/min branch plus capped fptrunc.
-# (Binary bf16 max/min now run verbatim Stock MLX kernels in qs_mlx_binary_float.metal, #1362.)
-rules = {
-    "qs_ops_norm_reduce.qk.hpp": [
-        ("qs_reduce_axis_small_minmax_bf16", {"qnan": 2, "max_fp": 0}),
-        ("qs_reduce_axis_minmax_bf16", {"qnan": 2, "max_fp": 0}),
-    ],
-}[src]
-for name, req in rules:
-    body = collect_ir(name)
-    if body is None:
-        sys.exit(f"[kg-aot] FAIL #1190 AIR check: missing @{name} in {src}")
-    lines = body.splitlines()
-    qnan_hits = sum(1 for l in lines if ("0xR7FC0" in l or "32704" in l))
-    ogt_hits = sum(1 for l in lines if "fcmp ogt bfloat" in l)
-    olt_hits = sum(1 for l in lines if "fcmp olt bfloat" in l)
-    fp_hits = sum(1 for l in lines if ("fptrunc" in l and "to bfloat" in l))
-    if ("qnan" in req and qnan_hits < req["qnan"]) or \
-       ("ogt" in req and ogt_hits < req["ogt"]) or \
-       ("olt" in req and olt_hits < req["olt"]) or \
-       fp_hits > req["max_fp"]:
-        sys.exit(
-            f"[kg-aot] FAIL #1190 AIR check @{name}: 0x7FC0_refs={qnan_hits}, "
-            f"ogt_bf16={ogt_hits}, olt_bf16={olt_hits}, fptrunc_to_bfloat={fp_hits}, req={req}"
-        )
-    print(
-        f"[kg-aot] verified #1190 bf16 NaN AIR @{name} "
-        f"(0x7FC0_refs={qnan_hits}, ogt_bf16={ogt_hits}, olt_bf16={olt_hits}, fptrunc_to_bfloat={fp_hits})"
-    )
-PY
-                    ;;
-            esac
             echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=${KMM} (verified)"
         done
         IFS="$OLD_IFS"
@@ -1060,14 +1017,13 @@ PY
             AIR_FILE="${TMP_DIR}/${QTAG}_${QMM}.air"
             LIB_FILE="${TMP_DIR}/${QTAG}_${QMM}.metallib"
             metal_mm_flags_for_mode "$QMM"
-            "$METAL_BIN" -std="$MSTD" -O2 "${METAL_MM_FLAGS[@]}" \
-                -I"$INC_DIR" -I"$FUSION_HDR_INC_DIR" -I"$QDIR" -c "$MSL_FILE" -o "$AIR_FILE"
+            run_metal_compile "$MSTD" air "$MSL_FILE" "$AIR_FILE" "${METAL_MM_FLAGS[@]}" -I"$INC_DIR" -I"$FUSION_HDR_INC_DIR" -I"$QDIR"
             "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
             test -s "$LIB_FILE"
             case "$PROBED_QKH_MODES" in
                 *",${MSTD}:${QMM},"*) ;;
                 *)
-                    verify_metal_math_mode_probe "$METAL_BIN" "$MSTD" "$QMM" "${QTAG}" -I"$INC_DIR"
+                    verify_metal_math_mode_probe "$MSTD" "$QMM" "${QTAG}" -I"$INC_DIR"
                     PROBED_QKH_MODES="${PROBED_QKH_MODES}${MSTD}:${QMM},"
                     ;;
             esac
@@ -1095,14 +1051,72 @@ PY
             AIR_FILE="${TMP_DIR}/${FTAG}_${FMM}.air"
             LIB_FILE="${TMP_DIR}/${FTAG}_${FMM}.metallib"
             metal_mm_flags_for_mode "$FMM"
-            "$METAL_BIN" -std="$MSTD" -O2 "${METAL_MM_FLAGS[@]}" \
-                -I"$INC_DIR" -c "$FSRC" -o "$AIR_FILE"
+            run_metal_compile "$MSTD" air "$FSRC" "$AIR_FILE" "${METAL_MM_FLAGS[@]}" -I"$INC_DIR"
             "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
             test -s "$LIB_FILE"
+            # #636 raw-bf16 AIR gate + #1190 bf16 NaN canonicalization AIR gate for converted KGDAG ops_* and nax units.
+            FBASE="$(basename "$FSRC")"
+            case "$FBASE" in
+                ops_*_metal.metal|nax_bf16_gemm_*_nax_metal.metal|nax_q4_g64_*_nax*_metal.metal)
+                    FLL_FILE="${TMP_DIR}/${FTAG}_${FMM}.ll"
+                    metal_mm_flags_for_mode "$FMM"
+                    run_metal_compile "$MSTD" ll "$FSRC" "$FLL_FILE" "${METAL_MM_FLAGS[@]}" -I"$INC_DIR"
+                    check_metal_no_raw_bf16_arith_air "$FLL_FILE" "$FBASE" "${FTAG}:${FMM}"
+                    case "$FBASE" in
+                        ops_reduce_axis_small_minmax_bf16_metal.metal|ops_reduce_axis_minmax_bf16_metal.metal)
+                            qs_run_python_block python3 - "$FLL_FILE" "$FBASE" <<'PY'
+import re, sys
+ir = open(sys.argv[1], "r", encoding="utf-8").read()
+src = sys.argv[2]
+defs = {}
+for m in re.finditer(r"define\b[^\n]*@([A-Za-z0-9_$.]+)\b.*?\n\}\n", ir, re.S):
+    defs[m.group(1)] = m.group(0)
+
+def collect_ir(root):
+    if root not in defs:
+        return None
+    seen, stack, out = set(), [root], []
+    while stack:
+        fn = stack.pop()
+        if fn in seen or fn not in defs:
+            continue
+        seen.add(fn)
+        body = defs[fn]
+        out.append(body)
+        for callee in re.findall(r"@([A-Za-z0-9_$.]+)\s*\(", body):
+            if callee in defs and callee not in seen:
+                stack.append(callee)
+    return "\n".join(out)
+
+rules = {
+    "ops_reduce_axis_small_minmax_bf16_metal.metal": ("qs_fus__ops_reduce_axis_small_minmax_bf16", {"qnan": 2, "max_fp": 0}),
+    "ops_reduce_axis_minmax_bf16_metal.metal": ("qs_fus__ops_reduce_axis_minmax_bf16", {"qnan": 2, "max_fp": 0}),
+}
+name, req = rules[src]
+body = collect_ir(name)
+if body is None:
+    sys.exit(f"[kg-aot] FAIL #1190 AIR check: missing @{name} in {src}")
+lines = body.splitlines()
+qnan_hits = sum(1 for l in lines if ("0xR7FC0" in l or "32704" in l))
+fp_hits = sum(1 for l in lines if ("fptrunc" in l and "to bfloat" in l))
+if qnan_hits < req["qnan"] or fp_hits > req["max_fp"]:
+    sys.exit(
+        f"[kg-aot] FAIL #1190 AIR check @{name}: 0x7FC0_refs={qnan_hits}, "
+        f"fptrunc_to_bfloat={fp_hits}, req={req}"
+    )
+print(
+    f"[kg-aot] verified #1190 bf16 NaN AIR @{name} "
+    f"(0x7FC0_refs={qnan_hits}, fptrunc_to_bfloat={fp_hits})"
+)
+PY
+                            ;;
+                    esac
+                    ;;
+            esac
             case "$PROBED_FUSION_MODES" in
                 *",${MSTD}:${FMM},"*) ;;
                 *)
-                    verify_metal_math_mode_probe "$METAL_BIN" "$MSTD" "$FMM" "${FTAG}" -I"$INC_DIR"
+                    verify_metal_math_mode_probe "$MSTD" "$FMM" "${FTAG}" -I"$INC_DIR"
                     PROBED_FUSION_MODES="${PROBED_FUSION_MODES}${MSTD}:${FMM},"
                     ;;
             esac
@@ -1114,7 +1128,7 @@ PY
 
     cp "$BAD_CPP" "${TMP_DIR}/bad_bf16.metal"
     expect_compile_error "Metal opaque qs_bf16" "$BF16_ERR_RE" \
-        "$METAL_BIN" -std=metal3.2 -I"$INC_DIR" -c "${TMP_DIR}/bad_bf16.metal" -o "${TMP_DIR}/bad.air"
+        run_metal_compile "metal3.2" air "${TMP_DIR}/bad_bf16.metal" "${TMP_DIR}/bad.air" -I"$INC_DIR"
 
     # #636 negative fixtures: raw scalar `bfloat` and vector `<4 x bfloat>` arithmetic on
     # `qs_native_bf16` compiles under Metal, so the AIR opcode gate MUST reject both.
@@ -1129,7 +1143,7 @@ QS_KERNEL bad_native_bf16_scalar(
 }
 EOF
     BAD_NBF16_SCALAR_LL="${TMP_DIR}/bad_native_bf16_scalar.ll"
-    "$METAL_BIN" -std=metal3.2 -O2 -I"$INC_DIR" -S -emit-llvm "$BAD_NBF16_SCALAR" -o "$BAD_NBF16_SCALAR_LL"
+    run_metal_compile "metal3.2" ll "$BAD_NBF16_SCALAR" "$BAD_NBF16_SCALAR_LL" -I"$INC_DIR"
     expect_compile_error "Metal #636 scalar qs_native_bf16 fadd" "FAIL #636 raw bfloat arithmetic" \
         check_metal_no_raw_bf16_arith_air "$BAD_NBF16_SCALAR_LL" "bad_native_bf16_scalar.qk.hpp" "bad_native_bf16_scalar"
 
@@ -1144,7 +1158,7 @@ QS_KERNEL bad_native_bf16_vec(
 }
 EOF
     BAD_NBF16_VEC_LL="${TMP_DIR}/bad_native_bf16_vec.ll"
-    "$METAL_BIN" -std=metal3.2 -O2 -I"$INC_DIR" -S -emit-llvm "$BAD_NBF16_VEC" -o "$BAD_NBF16_VEC_LL"
+    run_metal_compile "metal3.2" ll "$BAD_NBF16_VEC" "$BAD_NBF16_VEC_LL" -I"$INC_DIR"
     expect_compile_error "Metal #636 vector qs_native_bf16 fmul" "FAIL #636 raw bfloat arithmetic" \
         check_metal_no_raw_bf16_arith_air "$BAD_NBF16_VEC_LL" "bad_native_bf16_vec.qk.hpp" "bad_native_bf16_vec"
 
@@ -1163,7 +1177,7 @@ QS_KERNEL bad_native_bf16_fma(
 EOF
     BAD_NBF16_FMA_LL="${TMP_DIR}/bad_native_bf16_fma.ll"
     metal_mm_flags_for_mode "mlx_safe"
-    "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" -I"$INC_DIR" -S -emit-llvm "$BAD_NBF16_FMA" -o "$BAD_NBF16_FMA_LL"
+    run_metal_compile "metal3.2" ll "$BAD_NBF16_FMA" "$BAD_NBF16_FMA_LL" "${METAL_MM_FLAGS[@]}" -I"$INC_DIR"
     expect_compile_error "Metal #636 contracted qs_native_bf16 fmuladd" "FAIL #636 raw bfloat arithmetic" \
         check_metal_no_raw_bf16_arith_air "$BAD_NBF16_FMA_LL" "bad_native_bf16_fma.qk.hpp" "bad_native_bf16_fma"
     echo "[kg-aot] negative fixture PASS: #636 raw scalar/vector/fma bfloat arithmetic rejected by Metal AIR gate"
@@ -1171,7 +1185,7 @@ EOF
     cp "$BAD_FAST_IN_PRECISE" "${TMP_DIR}/bad_fp.metal"
     metal_mm_flags_for_mode "precise"
     expect_compile_error "Metal QS_FAST_MATH+QS_REQUIRE_PRECISE" "$FAST_PRECISE_ERR_RE" \
-        "$METAL_BIN" -std=metal3.2 "${METAL_MM_FLAGS[@]}" -I"$INC_DIR" -c "${TMP_DIR}/bad_fp.metal" -o "${TMP_DIR}/bad_fp.air"
+        run_metal_compile "metal3.2" air "${TMP_DIR}/bad_fp.metal" "${TMP_DIR}/bad_fp.air" "${METAL_MM_FLAGS[@]}" -I"$INC_DIR"
 
     echo "[kg-aot] Metal AOT compile finished (${METAL_QK_COUNT} .qk.hpp, ${METAL_QKH_COUNT} .qkh.hpp, ${METAL_UNIT_COUNT} generated fusion kernel(s); compile-only, no precision claim)"
 elif [ "$MODE" = "zig-cuda" ]; then

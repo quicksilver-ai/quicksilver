@@ -12,6 +12,7 @@ const qsenv = @import("qsenv");
 const qs = @import("quickserve");
 
 var g_sig_write_fd: std.atomic.Value(std.posix.fd_t) = .init(-1);
+var g_sig_count: std.atomic.Value(u32) = .init(0);
 var g_argv0: ?[]const u8 = null;
 
 fn runQpkInstallWeight(
@@ -62,11 +63,18 @@ fn leafRecipeLabel(resolved: *const qs.recipes.ResolvedServe) ?[]const u8 {
     return resolved.chain[resolved.chain.len - 1].name;
 }
 
-fn handleSignal(_: std.posix.SIG) callconv(.c) void {
-    const fd = g_sig_write_fd.load(.acquire);
-    if (fd >= 0) {
-        const byte = [_]u8{1};
-        _ = std.c.write(fd, &byte, 1);
+fn handleSignal(sig: std.posix.SIG) callconv(.c) void {
+    const prev = g_sig_count.fetchAdd(1, .acq_rel);
+    if (prev == 0) {
+        const fd = g_sig_write_fd.load(.acquire);
+        if (fd >= 0) {
+            const byte = [_]u8{1};
+            _ = std.c.write(fd, &byte, 1);
+        }
+    } else {
+        // Second SIGINT/SIGTERM during graceful drain forces immediate exit (POSIX 128 + signo).
+        const code: c_int = 128 + @as(c_int, @intCast(@intFromEnum(sig)));
+        std.c._exit(code);
     }
 }
 
@@ -173,7 +181,8 @@ pub fn main(init: std.process.Init) !void {
                 qs.recipes.builtinRecipeBuffers()
             else
                 &.{};
-            var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, ".", &conflict, &load_detail) catch |err| {
+            var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, ".", &conflict, &load_detail, &stderr_writer.interface) catch |err| {
+                stderr_writer.interface.flush() catch {};
                 if (load_detail) |detail| {
                     std.debug.print("qsrv: failed to load serving recipes ({s}): {s}\n", .{ @errorName(err), detail });
                 } else {
@@ -181,6 +190,7 @@ pub fn main(init: std.process.Init) !void {
                 }
                 std.process.exit(1);
             };
+            stderr_writer.interface.flush() catch {};
             defer rset.deinit(gpa);
 
             const forced_recipe = show_args.recipe orelse env_cfg.get(.qsrv_recipe);
@@ -348,7 +358,8 @@ pub fn main(init: std.process.Init) !void {
                 qs.recipes.builtinRecipeBuffers()
             else
                 &.{};
-            var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, ".", &conflict, &load_detail) catch |err| {
+            var rset = qs.recipes.loadServeRecipeSetWithEmbeddedDetail(gpa, io, embedded_recipes, backend_res.engine_package_dir, ".", &conflict, &load_detail, &stderr_writer.interface) catch |err| {
+                stderr_writer.interface.flush() catch {};
                 if (load_detail) |detail| {
                     std.debug.print("qsrv: failed to load serving recipes ({s}): {s}\n", .{ @errorName(err), detail });
                 } else {
@@ -356,6 +367,7 @@ pub fn main(init: std.process.Init) !void {
                 }
                 std.process.exit(1);
             };
+            stderr_writer.interface.flush() catch {};
             defer rset.deinit(gpa);
 
             const forced_recipe = parsed.recipe orelse env_cfg.get(.qsrv_recipe);
@@ -665,6 +677,7 @@ pub fn main(init: std.process.Init) !void {
             var pipe_fds: [2]std.posix.fd_t = .{ -1, -1 };
             var watcher_thread: ?std.Thread = null;
             if (@hasDecl(std.posix, "sigaction") and std.c.pipe(&pipe_fds) == 0) {
+                g_sig_count.store(0, .release);
                 g_sig_write_fd.store(pipe_fds[1], .release);
                 watcher_thread = std.Thread.spawn(.{}, signalWatcherMain, .{ pipe_fds[0], &server }) catch null;
                 if (watcher_thread != null) {

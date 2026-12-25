@@ -320,7 +320,7 @@ class MlxAbiGatesTests(unittest.TestCase):
         )
         self.assertEqual(zig_res.returncode, 0, zig_res.stderr + zig_res.stdout)
         zig_lines = zig_res.stdout.splitlines()
-        self.assertEqual(len(zig_lines), 28)
+        self.assertEqual(len(zig_lines), 29)
 
         # Verify mlx.zig defines no public mlx_* struct/enum outside abi_types.zig.
         mlx_src = (REPO_ROOT / "src" / "mlx_compat" / "mlx.zig").read_text(encoding="utf-8")
@@ -351,6 +351,7 @@ typedef struct { void* ctx; } mlx_fast_metal_kernel;
 typedef struct { void* ctx; } mlx_fast_metal_kernel_config;
 typedef struct { void* ctx; } mlx_fast_cuda_kernel;
 typedef struct { void* ctx; } mlx_fast_cuda_kernel_config;
+typedef struct { void* ctx; } mlx_io_gguf;
 typedef struct { void* ctx; } mlx_io_reader;
 typedef struct { void* ctx; } mlx_io_writer;
 typedef struct {

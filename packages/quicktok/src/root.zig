@@ -65,6 +65,18 @@ pub const TemplateLoadError = Error || Allocator.Error || error{
 pub const lastErrorAlloc = diag.lastErrorAlloc;
 pub const MAX_JSON_NESTING_DEPTH = normalize.MAX_JSON_NESTING_DEPTH;
 pub const checkJsonNestingDepth = normalize.checkJsonNestingDepth;
+pub const ToolChoice = normalize.ToolChoice;
+
+pub fn validateToolChoice(val: std.json.Value) Error!ToolChoice {
+    diag.clear();
+    return normalize.validateToolChoice(val) catch |err| switch (err) {
+        error.InvalidArg => error.InvalidArg,
+        error.InvalidUtf8 => error.InvalidUtf8,
+        error.UnsupportedFeature => error.UnsupportedFeature,
+        error.UnsupportedContentPart => error.UnsupportedContentPart,
+        error.OutOfMemory => unreachable,
+    };
+}
 
 /// Explicit encoding flags (D5/D6): no defaults so every endpoint states its policy.
 pub const EncodeOptions = struct {
@@ -685,6 +697,10 @@ fn parseAndValidateMeta(
             };
             if (id_v != .integer or id_v.integer < 0 or id_v.integer > std.math.maxInt(u32) or content_v != .string) {
                 diag.set("tokenizer.json 'added_tokens' entry has invalid 'id' or 'content'");
+                return error.LoadFailed;
+            }
+            if (content_v.string.len == 0) {
+                diag.set("tokenizer.json 'added_tokens' entry has empty 'content'");
                 return error.LoadFailed;
             }
             inline for (.{ "single_word", "lstrip", "rstrip" }) |flag| {
@@ -1426,6 +1442,42 @@ fn encodeClassicByteLevelSegment(
     }
 }
 
+pub const Origin = UpstreamTemplate.Origin;
+pub const SpanRun = UpstreamTemplate.Run;
+
+/// Rendered chat prompt paired with per-byte `Origin` spans (`.template` vs `.input`/`.assistant`)
+/// so `Tokenizer.encodeSpansAlloc` recognizes special/control tokens ONLY in template-emitted bytes.
+pub const RenderedSpans = struct {
+    bytes: []u8,
+    origin: Origin = .template,
+    runs: []SpanRun = &.{},
+
+    pub fn deinit(self: *RenderedSpans, allocator: Allocator) void {
+        allocator.free(self.bytes);
+        if (self.runs.len > 0) allocator.free(self.runs);
+        self.* = undefined;
+    }
+
+    pub fn asUpstreamStr(self: *const RenderedSpans) UpstreamTemplate.Str {
+        return .{
+            .bytes = self.bytes,
+            .origin = self.origin,
+            .runs = self.runs,
+        };
+    }
+};
+
+fn isAllAsciiWhitespace(bytes: []const u8) bool {
+    if (bytes.len == 0) return false;
+    for (bytes) |b| {
+        switch (b) {
+            ' ', '\t', '\n', '\r', 0x0b, 0x0c => {},
+            else => return false,
+        }
+    }
+    return true;
+}
+
 pub const Tokenizer = struct {
     allocator: Allocator,
     inner: UpstreamTok,
@@ -1433,6 +1485,10 @@ pub const Tokenizer = struct {
     /// `special: false` added tokens (used when `encode_special_tokens == true`).
     /// Never double-frees `inner`'s shared maps or `string_slab`.
     non_special_view: UpstreamTok,
+    /// Shallow copy of `inner` with EMPTY `special_tokens` / `special_index`, used by
+    /// `encodeSpansAlloc` to encode plain text segments without re-matching any blocked
+    /// special or template-control added token.
+    plain_view: UpstreamTok,
     flagged_special_ids: std.AutoHashMapUnmanaged(u32, void),
     added_token_ids: std.AutoHashMapUnmanaged(u32, void),
     meta: TokenizerMeta,
@@ -1492,6 +1548,12 @@ pub const Tokenizer = struct {
             }
         }
 
+        // Guarantee `inner.special_index` is always populated so `encodeSpansAlloc` never
+        // dereferences a null index regardless of tokenizer pipeline.
+        if (inner.special_index == null) {
+            inner.special_index = try UpstreamTok.SpecialIndex.init(allocator, &inner.special_tokens);
+        }
+
         var non_special_index = try UpstreamTok.SpecialIndex.init(allocator, &non_special_tokens);
         errdefer non_special_index.deinit(allocator);
 
@@ -1499,11 +1561,21 @@ pub const Tokenizer = struct {
         non_special_view.special_tokens = non_special_tokens;
         non_special_view.special_index = non_special_index;
 
+        var plain_tokens = std.StringHashMap(u32).init(allocator);
+        errdefer plain_tokens.deinit();
+        var plain_index = try UpstreamTok.SpecialIndex.init(allocator, &plain_tokens);
+        errdefer plain_index.deinit(allocator);
+
+        var plain_view = inner;
+        plain_view.special_tokens = plain_tokens;
+        plain_view.special_index = plain_index;
+
         return .{
             .allocator = allocator,
             .total_vocab_size = @intCast(inner.id_to_token.count()),
             .inner = inner,
             .non_special_view = non_special_view,
+            .plain_view = plain_view,
             .flagged_special_ids = flagged_special_ids,
             .added_token_ids = added_token_ids,
             .meta = meta,
@@ -1529,6 +1601,8 @@ pub const Tokenizer = struct {
     }
 
     pub fn deinit(self: *Tokenizer) void {
+        if (self.plain_view.special_index) |*idx| idx.deinit(self.allocator);
+        self.plain_view.special_tokens.deinit();
         if (self.non_special_view.special_index) |*idx| idx.deinit(self.allocator);
         self.non_special_view.special_tokens.deinit();
         self.flagged_special_ids.deinit(self.allocator);
@@ -1536,6 +1610,30 @@ pub const Tokenizer = struct {
         self.meta.deinit(self.allocator);
         self.inner.deinit();
         self.* = undefined;
+    }
+
+    pub const AddedToken = struct {
+        id: u32,
+        content: []const u8,
+        special: bool,
+    };
+
+    /// Return every added token registered in this tokenizer (borrowed `content` slices valid
+    /// for the lifetime of `self`; caller owns the returned slice).
+    pub fn addedTokensAlloc(self: *const Tokenizer, allocator: Allocator) Allocator.Error![]AddedToken {
+        var out: std.ArrayList(AddedToken) = .empty;
+        errdefer out.deinit(allocator);
+        try out.ensureTotalCapacity(allocator, self.inner.special_tokens.count());
+        var it = self.inner.special_tokens.iterator();
+        while (it.next()) |e| {
+            const id = e.value_ptr.*;
+            out.appendAssumeCapacity(.{
+                .id = id,
+                .content = e.key_ptr.*,
+                .special = self.flagged_special_ids.contains(id),
+            });
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     pub fn vocabSize(self: *const Tokenizer, with_added_tokens: bool) u32 {
@@ -1676,6 +1774,92 @@ pub const Tokenizer = struct {
         return out.toOwnedSlice(allocator);
     }
 
+    /// Origin-aware chat prompt encoder (#1617):
+    /// - `.template`: all added tokens (`special: true` and `special: false`) are recognized.
+    /// - `.assistant`: `special: true` tokens stay blocked; `special: false` added tokens
+    ///   (e.g. `<think>`, `</think>`, `<tool_call>`) keep their token IDs for multi-turn /
+    ///   prefix-cache parity.
+    /// - `.input` or mixed-origin boundary spans: ALL `special: true` tokens and ALL
+    ///   non-whitespace `special: false` added tokens are encoded as plain literal subwords;
+    ///   only non-special all-ASCII-whitespace added tokens (e.g. `"\n\n"`) match.
+    ///
+    /// Requires `opts.encode_special_tokens == false` (fails closed with `error.InvalidArg`
+    /// otherwise; use `encodeAlloc` for raw flat text).
+    pub fn encodeSpansAlloc(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        spans: *const RenderedSpans,
+        opts: EncodeOptions,
+    ) (Error || Allocator.Error)![]u32 {
+        diag.clear();
+        const text = spans.bytes;
+        if (!std.unicode.utf8ValidateSlice(text)) {
+            diag.set("encode input is not valid UTF-8");
+            return error.InvalidUtf8;
+        }
+        if (opts.encode_special_tokens) {
+            diag.set("encodeSpansAlloc requires encode_special_tokens=false (use encodeAlloc for raw flat text)");
+            return error.InvalidArg;
+        }
+
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(allocator);
+
+        if (opts.add_special_tokens and self.meta.post_bos_ids.len > 0) {
+            try out.appendSlice(allocator, self.meta.post_bos_ids);
+        }
+
+        if (text.len > 0) {
+            const index = &self.inner.special_index.?;
+            const str = spans.asUpstreamStr();
+            var cursor: usize = 0;
+            var pos: usize = 0;
+            var seg_start: usize = 0;
+            while (pos < text.len) {
+                var matched: ?UpstreamTok.SpecialIndex.Cand = null;
+                // Narrow via `longestAt` (O(longest * log specials) even on large `<`-prefixed
+                // placeholder buckets), walking strictly shorter prefixes only when a longer
+                // match is rejected by origin policy.
+                var max_len: usize = text.len - pos;
+                while (max_len > 0) {
+                    const cand = index.longestAt(text[pos .. pos + max_len]) orelse break;
+                    const span_origin = str.originOfFrom(&cursor, pos, pos + cand.bytes.len);
+                    const is_special = self.flagged_special_ids.contains(cand.id);
+                    const is_ordinary_ws = !is_special and isAllAsciiWhitespace(cand.bytes);
+                    const allow_token: bool = if (span_origin) |orig| switch (orig) {
+                        .template => true,
+                        .assistant => !is_special,
+                        .input => is_ordinary_ws,
+                    } else is_ordinary_ws;
+                    if (allow_token) {
+                        matched = cand;
+                        break;
+                    }
+                    max_len = cand.bytes.len - 1;
+                }
+                if (matched) |m| {
+                    if (pos > seg_start) {
+                        try self.encodePlainSegment(&self.plain_view, allocator, text[seg_start..pos], seg_start == 0, &out);
+                    }
+                    try out.append(allocator, m.id);
+                    pos += m.bytes.len;
+                    seg_start = pos;
+                } else {
+                    pos += 1;
+                }
+            }
+            if (seg_start < text.len) {
+                try self.encodePlainSegment(&self.plain_view, allocator, text[seg_start..], seg_start == 0, &out);
+            }
+        }
+
+        if (opts.add_special_tokens and self.meta.post_eos_ids.len > 0) {
+            try out.appendSlice(allocator, self.meta.post_eos_ids);
+        }
+
+        return out.toOwnedSlice(allocator);
+    }
+
     fn appendByteLevelToken(self: *const Tokenizer, allocator: Allocator, out: *std.ArrayList(u8), raw: []const u8) Allocator.Error!void {
         var i: usize = 0;
         while (i < raw.len) {
@@ -1774,6 +1958,42 @@ pub const Tokenizer = struct {
                 return utf8LossyAlloc(allocator, fused.items[start..]);
             },
         }
+    }
+
+    /// Decode a single vocabulary token ID into its exact raw byte sequence without
+    /// lossy UTF-8 replacement (unlike `decodeAlloc`). Returns `null` if `id` is not
+    /// in the tokenizer vocabulary.
+    pub fn decodeTokenRawBytesAlloc(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        id: u32,
+    ) Allocator.Error!?[]u8 {
+        diag.clear();
+        const token = self.inner.id_to_token.get(id) orelse return null;
+        if (self.added_token_ids.contains(id)) {
+            return try allocator.dupe(u8, token);
+        }
+        var raw: std.ArrayList(u8) = .empty;
+        errdefer raw.deinit(allocator);
+        switch (self.meta.decoder_kind) {
+            .byte_level => {
+                try self.appendByteLevelToken(allocator, &raw, token);
+            },
+            .sentencepiece => {
+                if (self.meta.decoder_byte_fallback) {
+                    if (UpstreamLoad.byteTokenValue(token)) |b| {
+                        try raw.append(allocator, b);
+                        return try raw.toOwnedSlice(allocator);
+                    }
+                }
+                if (self.meta.decoder_replace_metaspace) {
+                    try appendReplaceMetaspace(allocator, &raw, token);
+                } else {
+                    try raw.appendSlice(allocator, token);
+                }
+            },
+        }
+        return try raw.toOwnedSlice(allocator);
     }
 
     pub fn idToTokenAlloc(
@@ -2156,14 +2376,106 @@ pub const Template = struct {
         return open(allocator, tpl_bytes, sp_json);
     }
 
-    /// Render a raw or normalized OpenAI chat request JSON payload (always enforces D10 normalization).
-    /// Pass `now_unix_secs` for deterministic `strftime_now` rendering or `null` for live UTC.
-    pub fn renderAlloc(
+    const OriginContext = struct {
+        messages_json: []const u8,
+        tools_json: ?[]const u8,
+        trusted_extra_json: []const u8,
+        kwargs_json: ?[]const u8,
+
+        fn context(self: *const OriginContext) UpstreamTemplate.Context {
+            return .{ .ptr = self, .build = build };
+        }
+
+        fn retagOrigin(val: *UpstreamTemplate.Value, origin: Origin) void {
+            switch (val.*) {
+                .string => |*s| {
+                    s.origin = origin;
+                    s.runs = &.{};
+                },
+                .list => |l| {
+                    for (l.items.items) |*item| retagOrigin(item, origin);
+                },
+                .dict => |d| {
+                    for (d.entries.items) |*entry| retagOrigin(&entry.value, origin);
+                },
+                else => {},
+            }
+        }
+
+        fn build(
+            ptr: *const anyopaque,
+            arena: Allocator,
+            _: *UpstreamTemplate.Diagnostic,
+        ) UpstreamTemplate.Error!UpstreamTemplate.Vars {
+            const self: *const OriginContext = @ptrCast(@alignCast(ptr));
+            const messages = UpstreamTemplate.fromJson(arena, self.messages_json, .input) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.TemplateRuntime,
+            };
+            // Tag `role == "assistant"` history messages with `.assistant` origin so
+            // `encodeSpansAlloc` preserves `special: false` model output tokens (`<think>`,
+            // `<tool_call>`) while continuing to block all `special: true` tokens (#1617).
+            if (messages == .list) {
+                for (messages.list.items.items) |*msg| {
+                    if (msg.* != .dict) continue;
+                    var is_assistant = false;
+                    for (msg.dict.entries.items) |entry| {
+                        if (entry.key == .string and std.mem.eql(u8, entry.key.string.bytes, "role") and
+                            entry.value == .string and std.mem.eql(u8, entry.value.string.bytes, "assistant"))
+                        {
+                            is_assistant = true;
+                            break;
+                        }
+                    }
+                    if (is_assistant) retagOrigin(msg, .assistant);
+                }
+            }
+            const tools: ?UpstreamTemplate.Value = if (self.tools_json) |tj|
+                UpstreamTemplate.fromJson(arena, tj, .input) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.TemplateRuntime,
+                }
+            else
+                null;
+            const extra = UpstreamTemplate.fromJson(arena, self.trusted_extra_json, .template) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.TemplateRuntime,
+            };
+            if (self.kwargs_json) |kj| {
+                const kw_val = UpstreamTemplate.fromJson(arena, kj, .input) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.TemplateRuntime,
+                };
+                if (kw_val == .dict and extra == .dict) {
+                    for (kw_val.dict.entries.items) |ke| {
+                        const k_bytes = if (ke.key == .string) ke.key.string.bytes else continue;
+                        var replaced = false;
+                        for (extra.dict.entries.items) |*ee| {
+                            if (ee.key == .string and std.mem.eql(u8, ee.key.string.bytes, k_bytes)) {
+                                ee.value = ke.value;
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if (!replaced) {
+                            try extra.dict.entries.append(arena, ke);
+                        }
+                    }
+                }
+            }
+            return .{ .messages = messages, .tools = tools, .extra = extra };
+        }
+    };
+
+    /// Render a raw or normalized OpenAI chat request JSON payload (always enforces D10 normalization)
+    /// and preserve per-byte `Origin` spans (`.template` for template literals and model special-token
+    /// globals; `.input` for all request-supplied `messages`, `tools`, and `chat_template_kwargs`).
+    pub fn renderSpansAlloc(
         self: *const Template,
         allocator: Allocator,
         raw_or_normalized_json: []const u8,
         now_unix_secs: ?i64,
-    ) (Error || Allocator.Error)![]u8 {
+    ) (Error || Allocator.Error)!RenderedSpans {
         diag.clear();
 
         // Mandatory D10 normalization (idempotent on already-normalized JSON).
@@ -2207,21 +2519,25 @@ pub const Template = struct {
         else
             null;
 
-        // Build extra globals matching HF transformers precedence:
-        // special_tokens -> defaults (documents=null, tools=null when absent) -> chat_template_kwargs
-        // (skipping keys owned by top-level messages / add_generation_prompt / tools so
-        // top-level fields always beat chat_template_kwargs).
-        var extra_obj: std.json.ObjectMap = .empty;
+        // Trusted globals (`.template` origin): model special_tokens + default nulls.
+        var trusted_extra: std.json.ObjectMap = .empty;
         var sp_it = self.special_tokens.iterator();
         while (sp_it.next()) |e| {
-            try extra_obj.put(aa, e.key_ptr.*, e.value_ptr.*);
+            try trusted_extra.put(aa, e.key_ptr.*, e.value_ptr.*);
         }
-        try extra_obj.put(aa, "documents", .null);
+        try trusted_extra.put(aa, "documents", .null);
         if (!has_top_tools) {
-            try extra_obj.put(aa, "tools", .null);
+            try trusted_extra.put(aa, "tools", .null);
         }
+        const trusted_extra_json = try std.json.Stringify.valueAlloc(aa, std.json.Value{ .object = trusted_extra }, .{});
+
+        // Untrusted globals (`.input` origin): request-supplied chat_template_kwargs
+        // (skipping keys owned by top-level messages / add_generation_prompt / tools so
+        // top-level fields always beat chat_template_kwargs).
+        var kwargs_json: ?[]const u8 = null;
         if (req_obj.get("chat_template_kwargs")) |kw_val| {
             if (kw_val == .object) {
+                var kw_obj: std.json.ObjectMap = .empty;
                 var kw_it = kw_val.object.iterator();
                 while (kw_it.next()) |e| {
                     const k = e.key_ptr.*;
@@ -2231,20 +2547,23 @@ pub const Template = struct {
                     {
                         continue;
                     }
-                    try extra_obj.put(aa, k, e.value_ptr.*);
+                    try kw_obj.put(aa, k, e.value_ptr.*);
+                }
+                if (kw_obj.count() > 0) {
+                    kwargs_json = try std.json.Stringify.valueAlloc(aa, std.json.Value{ .object = kw_obj }, .{});
                 }
             }
         }
-        const extra_json = try std.json.Stringify.valueAlloc(aa, std.json.Value{ .object = extra_obj }, .{});
 
-        const json_ctx: UpstreamTemplate.JsonContext = .{
-            .messages = messages_json,
-            .tools = tools_json,
-            .extra = extra_json,
+        const origin_ctx: OriginContext = .{
+            .messages_json = messages_json,
+            .tools_json = tools_json,
+            .trusted_extra_json = trusted_extra_json,
+            .kwargs_json = kwargs_json,
         };
         var t_diag: UpstreamTemplate.Diagnostic = .{};
-        const rendered = self.compiled.render(aa, .{
-            .context = json_ctx.context(),
+        const rendered = self.compiled.renderSpans(aa, .{
+            .context = origin_ctx.context(),
             .add_generation_prompt = add_generation_prompt,
             .now_unix = now_unix_secs,
         }, &t_diag) catch |err| switch (err) {
@@ -2255,7 +2574,31 @@ pub const Template = struct {
             },
         };
 
-        return allocator.dupe(u8, rendered);
+        const out_bytes = try allocator.dupe(u8, rendered.bytes);
+        errdefer allocator.free(out_bytes);
+        const out_runs: []SpanRun = if (rendered.runs.len > 0)
+            try allocator.dupe(SpanRun, rendered.runs)
+        else
+            &.{};
+
+        return .{
+            .bytes = out_bytes,
+            .origin = rendered.origin,
+            .runs = out_runs,
+        };
+    }
+
+    /// Flat string render helper for tests and golden diagnostics (discards `Origin` spans).
+    /// Serving callers MUST use `renderSpansAlloc` + `Tokenizer.encodeSpansAlloc` (#1617).
+    pub fn renderAlloc(
+        self: *const Template,
+        allocator: Allocator,
+        raw_or_normalized_json: []const u8,
+        now_unix_secs: ?i64,
+    ) (Error || Allocator.Error)![]u8 {
+        const spans = try self.renderSpansAlloc(allocator, raw_or_normalized_json, now_unix_secs);
+        if (spans.runs.len > 0) allocator.free(spans.runs);
+        return spans.bytes;
     }
 
     pub fn deinit(self: *Template) void {
