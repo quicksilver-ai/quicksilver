@@ -7,22 +7,27 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const kg_ops = @import("quickgroup_ops");
+const fusion = @import("quickgroup_fusion");
+const ops_graphs = @import("ops_graphs");
 
 fn hasKernelDef(msl: []const u8, entry: []const u8, buf: []u8) !bool {
     const sig = try std.fmt.bufPrint(buf, "kernel void {s}(", .{entry});
     if (std.mem.indexOf(u8, msl, sig) != null) return true;
+    const fus_sig = try std.fmt.bufPrint(buf, "QS_KERNEL {s}(", .{entry});
+    if (std.mem.indexOf(u8, msl, fus_sig) != null) return true;
     const inst = try std.fmt.bufPrint(buf, "QS_OPS_INSTANTIATE(\"{s}\",", .{entry});
     return std.mem.indexOf(u8, msl, inst) != null;
 }
 
 test "quickgroup-ops: all declared unit entries are unique, present in unit MSL, and legacy OPS_MSL is retired" {
     try std.testing.expect(!@hasDecl(qs.ops, "OPS_MSL"));
+    try std.testing.expect(!@hasDecl(kg_ops, "MATMUL_MSL"));
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.PACKAGE_MANIFEST, "name: quickgroup-ops") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_copy.qk.hpp\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_layout.qk.hpp\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_norm_reduce.qk.hpp\tmetal\tmlx_safe") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_matmul_mlx.qk.hpp\tmetal\tmlx_safe") != null);
-    try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_matmul.qk.hpp\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_matmul.qk.hpp") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_sdpa.qk.hpp\tmetal\tmlx_safe") != null);
 
     const Unit = struct {
@@ -34,7 +39,6 @@ test "quickgroup-ops: all declared unit entries are unique, present in unit MSL,
         .{ .msl = kg_ops.LAYOUT_MSL, .entries = &kg_ops.LAYOUT_ENTRIES },
         .{ .msl = kg_ops.NORM_REDUCE_MSL, .entries = &kg_ops.NORM_REDUCE_ENTRIES },
         .{ .msl = kg_ops.MATMUL_MLX_MSL, .entries = &kg_ops.MATMUL_MLX_ENTRIES },
-        .{ .msl = kg_ops.MATMUL_MSL, .entries = &kg_ops.MATMUL_ENTRIES },
         .{ .msl = kg_ops.SDPA_MSL, .entries = &kg_ops.SDPA_ENTRIES },
     };
 
@@ -50,8 +54,31 @@ test "quickgroup-ops: all declared unit entries are unique, present in unit MSL,
             try std.testing.expect(try hasKernelDef(u.msl, entry, &buf));
         }
     }
+    // KGDAG-generated ops matmul entries are precompiled in metal_units in both precise & mlx_stock.
+    expected_total += kg_ops.MATMUL_ENTRIES.len;
+    for (kg_ops.MATMUL_ENTRIES) |entry| {
+        const gop = try seen.getOrPut(entry);
+        try std.testing.expect(!gop.found_existing);
+        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        try std.testing.expect(fu.is_generated);
+        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, fu.metal_std);
+        try std.testing.expectEqual(@as(usize, 2), fu.modes.len);
+        try std.testing.expectEqual(qs.MathMode.precise, fu.modes[0]);
+        try std.testing.expectEqual(qs.MathMode.mlx_stock, fu.modes[1]);
+        try std.testing.expect(try hasKernelDef(fu.source, entry, &buf));
+    }
     try std.testing.expect(expected_total > 0);
     try std.testing.expectEqual(expected_total, seen.count());
+
+    // Pin runtime OpsMatmulParams layout and buffer slot indices to the KGDAG graph ABI.
+    try std.testing.expectEqual(@sizeOf(ops_graphs.OpsMatmulParams), @sizeOf(qs.ops.OpsMatmulParams));
+    try std.testing.expectEqual(@alignOf(ops_graphs.OpsMatmulParams), @alignOf(qs.ops.OpsMatmulParams));
+    const nt_abi = comptime fusion.params.deriveRootAbiLayout(ops_graphs.graph_ops_bf16_gemm_nt.single, .metal);
+    try std.testing.expectEqual(@as(usize, 3), nt_abi.buffers.len);
+    try std.testing.expectEqual(@as(u8, 3), nt_abi.params_buffer_index);
+    const q4_abi = comptime fusion.params.deriveRootAbiLayout(ops_graphs.graph_ops_q4_g64_gemm_bf16.single, .metal);
+    try std.testing.expectEqual(@as(usize, 5), q4_abi.buffers.len);
+    try std.testing.expectEqual(@as(u8, 5), q4_abi.params_buffer_index);
 }
 
 test "quickgroup-ops: qs_ops_abi.h matches Zig leaf byte-for-byte with zero hand structs (#519 D1)" {
@@ -60,9 +87,138 @@ test "quickgroup-ops: qs_ops_abi.h matches Zig leaf byte-for-byte with zero hand
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.LAYOUT_SOURCE, "struct QsBcastElemParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.NORM_REDUCE_SOURCE, "struct QsRmsNormParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.MATMUL_MLX_SOURCE, "struct QsGemmParams") == null);
-    try std.testing.expect(std.mem.indexOf(u8, kg_ops.MATMUL_SOURCE, "struct QsGemmParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.SDPA_SOURCE, "struct QsSdpaParams") == null);
     try std.testing.expect(qs.ops.QsGemmParams == kg_ops.ops_abi.QsGemmParams);
     try std.testing.expect(qs.ops.ReduceOp == kg_ops.ops_abi.ReduceOp);
     try std.testing.expect(qs.ops.ElemOp == kg_ops.ops_abi.ElemOp);
+}
+
+test "quickgroup-ops: ops_matmul cores fail closed on unconsumed k_fold, index, act_prepass, and store chains" {
+    const c = fusion.contract;
+    const tree = fusion.tree;
+    const base_g = ops_graphs.graph_ops_bf16_gemm_nt.single.gemv;
+    const vt_f32: c.ValueType = .{ .dtype = .float32 };
+    const vt_u32: c.ValueType = .{ .dtype = .uint32 };
+    const vt_i32: c.ValueType = .{ .dtype = .int32 };
+    const noop_ref = base_g.cpu_ref;
+    const metal_only: c.BackendImpls = .{
+        .metal = .{ .entry_symbol = "noop", .source_file = "ops/ops_matmul_core.qkh.hpp" },
+        .cuda = null,
+        .hip = null,
+        .rdna4_hsa = null,
+    };
+
+    const k_fold_node: tree.KernelNode = tree.KernelNode.init("neg_k_fold", .{
+        .role = .k_fold,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = base_g.contract.supported_tiles,
+        .type_pairs = &.{.{ .in = vt_f32, .out = vt_f32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "NegKFoldHook",
+        .cpp_header = "ops/ops_matmul_core.qkh.hpp",
+    }, noop_ref, metal_only, null, null);
+
+    var g_kf = base_g;
+    g_kf.slots.k_fold = &k_fold_node;
+    switch (tree.validateGraph(.{ .single = .{ .gemv = g_kf } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+            try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume k_fold") != null);
+        },
+    }
+
+    const act_pre_node: tree.KernelNode = tree.KernelNode.init("neg_act_prepass", .{
+        .role = .hook_prologue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = base_g.contract.supported_tiles,
+        .type_pairs = &.{.{ .in = vt_f32, .out = vt_f32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "NegActPrepassHook",
+        .cpp_header = "ops/ops_matmul_core.qkh.hpp",
+    }, noop_ref, metal_only, null, null);
+
+    var g_ap = base_g;
+    g_ap.slots.act_prepass = &act_pre_node;
+    switch (tree.validateGraph(.{ .single = .{ .gemv = g_ap } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+            try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume act_prepass") != null);
+        },
+    }
+
+    const idx_node: tree.KernelNode = tree.KernelNode.init("neg_lhs_idx", .{
+        .role = .index_map,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &.{.{ .m = 1, .n = 64, .k = 16 }},
+        .type_pairs = &.{.{ .in = vt_u32, .out = vt_i32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "NegLhsIdxHook",
+        .cpp_header = "ops/ops_matmul_core.qkh.hpp",
+    }, noop_ref, metal_only, null, null);
+
+    var g_idx = base_g;
+    g_idx.index_slots.lhs_index = &idx_node;
+    switch (tree.validateGraph(.{ .single = .{ .gemv = g_idx } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+            try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume lhs_index") != null);
+        },
+    }
+
+    const epi_node: tree.KernelNode = tree.KernelNode.init("neg_store_pro", .{
+        .role = .hook_prologue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = base_g.contract.supported_tiles,
+        .type_pairs = &.{.{ .in = vt_f32, .out = vt_f32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "NegStoreProHook",
+        .cpp_header = "ops/ops_matmul_core.qkh.hpp",
+    }, noop_ref, metal_only, null, null);
+
+    var chained_store = base_g.slots.store.*;
+    chained_store.prologue = &epi_node;
+    var g_sc = base_g;
+    g_sc.slots.store = &chained_store;
+    switch (tree.validateGraph(.{ .single = .{ .gemv = g_sc } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| {
+            try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule);
+            try std.testing.expect(std.mem.indexOf(u8, e.reason, "core does not consume store prologue/epilogue chain") != null);
+        },
+    }
 }

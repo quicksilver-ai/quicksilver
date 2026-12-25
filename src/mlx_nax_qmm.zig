@@ -10,7 +10,7 @@
 //!   - `qmv_fast`: exact MLX `affine_qmv_fast` for `Q2-G64 M=1`
 //!
 //! Pipeline math mode is owned by `math_mode.resolvePrimaryMode` (`SOURCE` -> `.precise`,
-//! `NAX_OPS_SOURCE` -> `.mlx_safe`, `#520` MM-2b; `.mlx_abi` compiles `.mlx_stock`).
+//! `nax_ops` KGDAG units -> `.mlx_safe`, `#520` MM-2b; `.mlx_abi` compiles `.mlx_stock`).
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -31,7 +31,6 @@ const metal_units = @import("metal_units");
 const kg_nax = @import("quickgroup_nax");
 
 pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_qmm).source;
-const NAX_OPS_SOURCE: []const u8 = metal_units.get(.qs_nax_ops).source;
 
 pub const DeviceClass = enum {
     ultra,
@@ -492,21 +491,20 @@ pub fn getPsoWithCallerForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:
     return getPso(dev, cache, fn_name_z, order, caller);
 }
 
-/// Site 6 (#520 MM-2b): compiles `qs_nax_ops` in its declared `primaryMode` (`.mlx_safe`,
-/// confirmed on Apple M5 Ultra two-process 12-round ABBA: `q4_g64_mlx_qmv_nax` Process 2 all 6
-/// shapes within 0.28%: M=4 1.0001x, M=8 0.9996x/1.0028x, M=12 1.0017x, M=16 1.0001x/1.0006x,
-/// 0 diffs across all shapes) for native callers and `.mlx_stock` for `mlx_abi`.
-pub fn naxOpsBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+/// Site 6 (#520 MM-2b): compiles KGDAG-generated `nax_ops` QMV units in their primary mode (`.mlx_safe`)
+/// for native callers and `.mlx_stock` for `mlx_abi`.
+pub fn naxOpsBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!KernelBundle {
     _ = order;
+    const u = metal_units.findFusion(fn_name_z) orelse return Error.FunctionNotFound;
     return .{
         .fn_name_z = fn_name_z,
-        .msl_source = NAX_OPS_SOURCE,
-        .math_mode = types.resolvePrimaryMode(caller, metal_units.primaryMode(.qs_nax_ops)),
+        .msl_source = u.source,
+        .math_mode = types.resolvePrimaryMode(caller, u.modes[0]),
     };
 }
 
 fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, naxOpsBundle(fn_name_z, order, caller));
+    return cache.getOrCompileBundle(dev, try naxOpsBundle(fn_name_z, order, caller));
 }
 
 pub fn getNaxOpsPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
@@ -540,8 +538,8 @@ pub const Q4_QMV_WIDE_KERNELS = [_][:0]const u8{
     "qs_q4_g64_mlx_qmv_wide_vec_nv8_bf16",
 };
 pub const Q4_QMV_NAX_KERNELS = [_][:0]const u8{
-    "qs_q4_g64_mlx_qmv_nax_m8_bf16",
-    "qs_q4_g64_mlx_qmv_nax_bf16",
+    "qs_fus__nax_q4_g64_mlx_qmv_nax_m8_bf16",
+    "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16",
 };
 pub const Q4_QMM_INT_NAX_KERNELS = [_][:0]const u8{
     "qs_q4_g64_mlx_quantize_rows_bf16",
@@ -1180,7 +1178,7 @@ fn dispatchQ4QmvNax(
     const K = v.dims.K;
     if (M == 0 or N == 0) return;
     const ticket = v.ticket();
-    const fn_name: [:0]const u8 = if (M <= 8) "qs_q4_g64_mlx_qmv_nax_m8_bf16" else "qs_q4_g64_mlx_qmv_nax_bf16";
+    const fn_name: [:0]const u8 = if (M <= 8) "qs_fus__nax_q4_g64_mlx_qmv_nax_m8_bf16" else "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16";
     const pso = try getNaxOpsPso(dev, cache, fn_name, order, caller);
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
     try enc.bindPipeline(ticket, pso);

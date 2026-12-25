@@ -20,6 +20,8 @@ const attn_units = @import("packages/groups/attn/units.zig");
 const fusion_units = @import("packages/groups/fusion/units.zig");
 const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
 const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
+const nax_units = @import("packages/groups/nax/units.zig");
+const ops_units = @import("packages/groups/ops/units.zig");
 
 const KernelGroupUnits = struct {
     name: []const u8,
@@ -31,6 +33,8 @@ const KERNEL_GROUPS = [_]KernelGroupUnits{
     .{ .name = "fusion", .units = &fusion_units.KERNEL_UNITS },
     .{ .name = "nax_int8", .units = &nax_int8_units.KERNEL_UNITS },
     .{ .name = "nax_bf16", .units = &nax_bf16_units.KERNEL_UNITS },
+    .{ .name = "nax", .units = &nax_units.KERNEL_UNITS },
+    .{ .name = "ops", .units = &ops_units.KERNEL_UNITS },
 };
 
 fn addKernelGroupUnitImports(
@@ -1961,6 +1965,22 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
         },
     });
+    const kg_nax_graphs_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax/src/graphs.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
+    const kg_ops_graphs_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/ops/src/graphs.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
 
     const kg_fusion_gen_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/fusion_gen_main.zig"),
@@ -1972,6 +1992,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
             .{ .name = "attn_graphs", .module = kg_attn_graphs_host_mod },
+            .{ .name = "nax_graphs", .module = kg_nax_graphs_host_mod },
+            .{ .name = "ops_graphs", .module = kg_ops_graphs_host_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
@@ -3853,6 +3875,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_llm_step);
 
     // Single-owner foundation ops kernel group conformance tests.
+    const kg_ops_graphs_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/ops/src/graphs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+        },
+    });
     const kg_ops_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/ops/test/conformance_tests.zig"),
         .target = target,
@@ -3860,6 +3890,9 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "ops_graphs", .module = kg_ops_graphs_test_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });
     const kg_ops_tests = addQsTest(b, "quickgroup-ops-test", kg_ops_test_mod, filters);
@@ -3883,6 +3916,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_elem_step);
 
     // Single-owner Metal 4.0 NAX kernel group conformance tests.
+    const kg_nax_graphs_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax/src/graphs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+        },
+    });
     const kg_nax_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/nax/test/conformance_tests.zig"),
         .target = target,
@@ -3890,6 +3931,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "nax_graphs", .module = kg_nax_graphs_test_mod },
         },
     });
     const kg_nax_tests = addQsTest(b, "quickgroup-nax-test", kg_nax_test_mod, filters);

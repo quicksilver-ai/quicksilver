@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Cross-group shared launch ABI definitions (`#519` D1).
 //!
-//! `QsGemmParams` is shared across `quickgroup-ops` (`qs_ops_matmul.qk.hpp`,
-//! `qs_ops_matmul_mlx.qk.hpp`), `quickgroup-nax` (`qs_nax_ops.metal`), `src/ops.zig`,
+//! `QsGemmParams` is shared across `quickgroup-ops` (`ops_matmul_core.qkh.hpp`,
+//! `qs_ops_matmul_mlx.qk.hpp`), `quickgroup-nax` (`nax_ops_core.qkh.hpp`), `src/ops.zig`,
 //! and `src/mlx_nax_qmm.zig` (resolving both word-4 `swizzle_log`/`_pad` drift and
 //! the `QsMlxQmvParams`/`QsGemmParams` cross-pair).
 

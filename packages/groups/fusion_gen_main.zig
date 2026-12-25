@@ -26,20 +26,26 @@ const graphs = fusion.graphs;
 const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
 const attn_graphs = @import("attn_graphs");
+const nax_graphs = @import("nax_graphs");
+const ops_graphs = @import("ops_graphs");
 
 const ALL_PHASE1_AOT_MATRIX =
     graphs.PHASE1_AOT_MATRIX_HEAD ++
     nax_int8_graphs.PHASE1_AOT_MATRIX ++
     graphs.PHASE1_AOT_MATRIX_TAIL ++
     nax_bf16_graphs.PHASE1_AOT_MATRIX ++
-    attn_graphs.PHASE1_AOT_MATRIX;
+    attn_graphs.PHASE1_AOT_MATRIX ++
+    nax_graphs.PHASE1_AOT_MATRIX ++
+    ops_graphs.PHASE1_AOT_MATRIX;
 
 const ALL_DEVICE_SMOKE_GRAPHS =
     graphs.DEVICE_SMOKE_GRAPHS_HEAD ++
     nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
     graphs.DEVICE_SMOKE_GRAPHS_TAIL ++
     nax_bf16_graphs.DEVICE_SMOKE_GRAPHS ++
-    attn_graphs.DEVICE_SMOKE_GRAPHS;
+    attn_graphs.DEVICE_SMOKE_GRAPHS ++
+    nax_graphs.DEVICE_SMOKE_GRAPHS ++
+    ops_graphs.DEVICE_SMOKE_GRAPHS;
 
 const FUSION_INC_PREFIX = "fusion/";
 const EMBEDDED_MLX_COMPILED_PRELUDE: []const u8 = @embedFile("mlx_compiled_prelude");
@@ -239,10 +245,53 @@ const KernelModuleEntry = struct {
 
 /// Single-owner fail-closed allowlist of `mlx_*`-reachable native graph IDs permitted to
 /// precompile in `.mlx_stock` mode. Arbitrary fused graphs requesting `.mlx_stock` fail closed.
-const MLX_STOCK_ALLOWLIST = [_][]const u8{};
+const MLX_STOCK_ALLOWLIST = [_][]const u8{
+    "ops_bf16_gemm_nt",
+    "ops_bf16_gemm_nt_bm8",
+    "ops_bf16_gemm_nt_small_n_bm8",
+    "ops_bf16_gemm_nn",
+    "ops_bf16_gemm_nn_bm8",
+    "ops_bf16_gemm_nn_small_n_bm8",
+    "ops_bf16_gemv_n1",
+    "ops_q4_g64_gemm_bf16",
+    "ops_q4_g64_gemm_bm4_bf16",
+    "ops_q4_g64_gemm_bm8_bf16",
+    "ops_q2_g64_gemm_bm4_bf16",
+    "ops_q2_g64_gemm_bm8_bf16",
+    "ops_bf16_gemm_nn_tiled",
+    "nax_bf16_gemm_nt_nax",
+    "nax_bf16_gemm_nn_nax",
+    "nax_q4_g64_gemm_nax_bf16",
+    "nax_q4_g64_gemm_nax_smallm_bf16",
+    "nax_q4_g64_mlx_qmv_nax_bf16",
+    "nax_q4_g64_mlx_qmv_nax_m8_bf16",
+};
+
+const MODES_PRECISE_AND_MLX_STOCK = [_]c.MathMode{ .precise, .mlx_stock };
+const MODES_MLX_SAFE_AND_MLX_STOCK = [_]c.MathMode{ .mlx_safe, .mlx_stock };
 
 /// Explicit multi-mode AOT overrides for native graphs that precompile in more than one mode.
-const GRAPH_MODE_OVERRIDES = [_]graphs.GraphModeSpec{};
+const GRAPH_MODE_OVERRIDES = [_]graphs.GraphModeSpec{
+    .{ .graph_id = "ops_bf16_gemm_nt", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nt_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nt_small_n_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nn", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nn_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nn_small_n_bm8", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemv_n1", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_q4_g64_gemm_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_q4_g64_gemm_bm4_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_q4_g64_gemm_bm8_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_q2_g64_gemm_bm4_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_q2_g64_gemm_bm8_bf16", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "ops_bf16_gemm_nn_tiled", .modes = &MODES_PRECISE_AND_MLX_STOCK },
+    .{ .graph_id = "nax_bf16_gemm_nt_nax", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "nax_bf16_gemm_nn_nax", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "nax_q4_g64_gemm_nax_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "nax_q4_g64_gemm_nax_smallm_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "nax_q4_g64_mlx_qmv_nax_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+    .{ .graph_id = "nax_q4_g64_mlx_qmv_nax_m8_bf16", .modes = &MODES_MLX_SAFE_AND_MLX_STOCK },
+};
 
 const ROPE_MATH_REQUIRE_MARKER = "// QS_REQUIRES: qs_rope_math.h";
 
@@ -544,6 +593,7 @@ fn emitFusionMetalUnitsModule(
     try writeHostParamsStruct(zw, "MlxStrided1Params", mc.graph_mlx_u1_silu_g_bf16.single);
     try writeHostParamsStruct(zw, "MlxStrided2Params", mc.graph_mlx_b2_swiglu_g_bf16.single);
     try writeHostParamsStruct(zw, "MlxSwigluOaiStridedParams", mc.graph_mlx_b2_swiglu_oai_g_bf16.single);
+    try writeHostParamsStruct(zw, "OpsMatmulParams", ops_graphs.graph_ops_bf16_gemm_nt.single);
     try zw.writeAll("pub const UnitSpec = struct {\n");
     try zw.writeAll("    name: []const u8,\n");
     try zw.writeAll("    fn_name: [:0]const u8,\n");
@@ -1458,11 +1508,11 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     }
     try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 18), dev_smoke);
-    try std.testing.expectEqual(@as(usize, 31), dev_nax_bf16);
+    try std.testing.expectEqual(nax_bf16_graphs.DEVICE_SMOKE_GRAPHS.len + nax_graphs.DEVICE_SMOKE_GRAPHS.len, dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
     try std.testing.expectEqual(@as(usize, 21), dev_attn);
     try std.testing.expectEqual(@as(usize, 3), dev_attn_precise);
-    try std.testing.expectEqual(@as(usize, 0), dev_native_precise);
+    try std.testing.expectEqual(ops_graphs.DEVICE_SMOKE_GRAPHS.len, dev_native_precise);
     try std.testing.expectEqual(fusion.mlx_references.TABLE.len, dev_mlx_abi);
     try std.testing.expectEqual(
         ALL_DEVICE_SMOKE_GRAPHS.len,
@@ -1491,11 +1541,11 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     }
     try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 40), aot_smoke);
-    try std.testing.expectEqual(@as(usize, 31), aot_nax_bf16);
+    try std.testing.expectEqual(nax_bf16_graphs.PHASE1_AOT_MATRIX.len + nax_graphs.PHASE1_AOT_MATRIX.len, aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
     try std.testing.expectEqual(@as(usize, 21), aot_attn);
     try std.testing.expectEqual(@as(usize, 3), aot_attn_precise);
-    try std.testing.expectEqual(@as(usize, 0), aot_native_precise);
+    try std.testing.expectEqual(ops_graphs.PHASE1_AOT_MATRIX.len, aot_native_precise);
     try std.testing.expectEqual(fusion.mlx_references.TABLE.len, aot_mlx_abi);
     try std.testing.expectEqual(
         ALL_PHASE1_AOT_MATRIX.len,

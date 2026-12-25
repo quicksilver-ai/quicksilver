@@ -26,8 +26,6 @@ pub const NORM_REDUCE_SOURCE: []const u8 = @embedFile("kernels/qs_ops_norm_reduc
 pub const NORM_REDUCE_MSL: []const u8 = assembleOpsUnit(NORM_REDUCE_SOURCE);
 pub const MATMUL_MLX_SOURCE: []const u8 = @embedFile("kernels/qs_ops_matmul_mlx.qk.hpp");
 pub const MATMUL_MLX_MSL: []const u8 = assembleOpsUnit(MATMUL_MLX_SOURCE);
-pub const MATMUL_SOURCE: []const u8 = @embedFile("kernels/qs_ops_matmul.qk.hpp");
-pub const MATMUL_MSL: []const u8 = assembleOpsUnit(MATMUL_SOURCE);
 pub const SDPA_SOURCE: []const u8 = @embedFile("kernels/qs_ops_sdpa.qk.hpp");
 pub const SDPA_MSL: []const u8 = assembleOpsUnit(SDPA_SOURCE);
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
@@ -149,19 +147,19 @@ pub const MATMUL_MLX_ENTRIES = [_][:0]const u8{
 };
 
 pub const MATMUL_ENTRIES = [_][:0]const u8{
-    "qs_bf16_gemm_nt",
-    "qs_bf16_gemm_nt_bm8",
-    "qs_bf16_gemm_nt_small_n_bm8",
-    "qs_bf16_gemm_nn",
-    "qs_bf16_gemm_nn_bm8",
-    "qs_bf16_gemm_nn_small_n_bm8",
-    "qs_bf16_gemv_n1",
-    "qs_q4_g64_gemm_bf16",
-    "qs_q4_g64_gemm_bm4_bf16",
-    "qs_q4_g64_gemm_bm8_bf16",
-    "qs_q2_g64_gemm_bm4_bf16",
-    "qs_q2_g64_gemm_bm8_bf16",
-    "qs_bf16_gemm_nn_tiled",
+    "qs_fus__ops_bf16_gemm_nt",
+    "qs_fus__ops_bf16_gemm_nt_bm8",
+    "qs_fus__ops_bf16_gemm_nt_small_n_bm8",
+    "qs_fus__ops_bf16_gemm_nn",
+    "qs_fus__ops_bf16_gemm_nn_bm8",
+    "qs_fus__ops_bf16_gemm_nn_small_n_bm8",
+    "qs_fus__ops_bf16_gemv_n1",
+    "qs_fus__ops_q4_g64_gemm_bf16",
+    "qs_fus__ops_q4_g64_gemm_bm4_bf16",
+    "qs_fus__ops_q4_g64_gemm_bm8_bf16",
+    "qs_fus__ops_q2_g64_gemm_bm4_bf16",
+    "qs_fus__ops_q2_g64_gemm_bm8_bf16",
+    "qs_fus__ops_bf16_gemm_nn_tiled",
 };
 
 pub const SDPA_ENTRIES = [_][:0]const u8{

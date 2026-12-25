@@ -61,6 +61,7 @@ pub const MlxGdnGParams = kg_fusion_msl.MlxGdnGParams;
 pub const MlxStrided1Params = kg_fusion_msl.MlxStrided1Params;
 pub const MlxStrided2Params = kg_fusion_msl.MlxStrided2Params;
 pub const MlxSwigluOaiStridedParams = kg_fusion_msl.MlxSwigluOaiStridedParams;
+pub const OpsMatmulParams = kg_fusion_msl.OpsMatmulParams;
 
 pub const Unit = struct {
     id: ?UnitId = null,
@@ -333,6 +334,29 @@ pub fn bufferSlot(comptime u: Unit, comptime name: []const u8) u32 {
 /// for a generated KGDAG fusion unit (carrying `qs_kernel_abi = .generated`, #519/#111).
 pub fn FusionParams(comptime u: Unit) type {
     return kg_fusion_msl.ParamsType(u.name);
+}
+
+/// Look up a generated KGDAG fusion unit by its exact entry symbol (`qs_fus__<id>`).
+pub fn findFusion(fn_name_z: [:0]const u8) ?Unit {
+    for (units[static_units.len..]) |u| {
+        if (u.fn_name) |f| {
+            if (std.mem.eql(u8, f, fn_name_z)) return u;
+        }
+    }
+    return null;
+}
+
+/// Comptime-checked lookup for a generated KGDAG fusion unit by exact entry symbol (`qs_fus__<id>`).
+pub fn getFusion(comptime fn_name_z: [:0]const u8) Unit {
+    return comptime blk: {
+        @setEvalBranchQuota(2_000_000);
+        for (units[static_units.len..]) |u| {
+            if (u.fn_name) |f| {
+                if (std.mem.eql(u8, f, fn_name_z)) break :blk u;
+            }
+        }
+        @compileError("metal_units.getFusion: unknown generated fusion entry '" ++ fn_name_z ++ "'");
+    };
 }
 
 /// Single-owner lookup from a `quickgroup-elem` kernel entry name to its `metal_units.Unit`

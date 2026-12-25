@@ -15,12 +15,6 @@ pub const gemm_abi = @import("qs_nax_gemm_abi.zig");
 pub const qmm_abi = @import("qs_nax_qmm_abi.zig");
 pub const sdpa_abi = @import("qs_nax_sdpa_abi.zig");
 
-pub const NAX_OPS_SOURCE: []const u8 = @embedFile("kernels/qs_nax_ops.metal");
-pub const NAX_OPS_MSL: []const u8 = common_header.assembleStaticMslWithPrelude(
-    common_header.QS_KERNEL_HEADER,
-    shared_abi.MSL_HEADER,
-    NAX_OPS_SOURCE,
-);
 pub const GEMM_COMMON_SOURCE: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm.metal");
 pub const GEMM_COMMON_MSL: []const u8 = common_header.insertAfterMarker(
     GEMM_COMMON_SOURCE,
@@ -55,12 +49,12 @@ pub const QMM_MSL: []const u8 = common_header.insertAfterMarker(
 );
 
 pub const NAX_OPS_ENTRIES = [_][:0]const u8{
-    "qs_bf16_gemm_nt_nax",
-    "qs_q4_g64_gemm_nax_bf16",
-    "qs_q4_g64_gemm_nax_smallm_bf16",
-    "qs_bf16_gemm_nn_nax",
-    "qs_q4_g64_mlx_qmv_nax_bf16",
-    "qs_q4_g64_mlx_qmv_nax_m8_bf16",
+    "qs_fus__nax_bf16_gemm_nt_nax",
+    "qs_fus__nax_q4_g64_gemm_nax_bf16",
+    "qs_fus__nax_q4_g64_gemm_nax_smallm_bf16",
+    "qs_fus__nax_bf16_gemm_nn_nax",
+    "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16",
+    "qs_fus__nax_q4_g64_mlx_qmv_nax_m8_bf16",
 };
 
 pub const GEMM_THIN_ENTRIES = [_][:0]const u8{
