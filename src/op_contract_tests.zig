@@ -1475,7 +1475,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
 
     // Valid custom_kernel pipeline succeeds via dispatchPsoRw and dispatch (or refuses live
     // caller-owned encoders under `-Dverify-readonly-inputs`, where recorder-only encoders work).
-    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         CountingMock.resetCounts();
         try std.testing.expectError(
             Error.UnsupportedOperation,
@@ -1499,7 +1499,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     try std.testing.expectEqual(@as(u64, 13_880_000 * 4096), big_span.byte_hi);
     try std.testing.expectError(Error.InvalidShape, op_contract.computeSpan(big_in.facts()));
 
-    if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         const want_repeat_binds: usize = 0;
         CountingMock.resetCounts();
         try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
@@ -1540,7 +1540,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
-    if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+    if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         CountingMock.resetCounts();
         try qs.custom_kernel.dispatch(
             std.testing.allocator,

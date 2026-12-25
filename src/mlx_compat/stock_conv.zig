@@ -22,7 +22,7 @@ pub const KernelName = stock_route.KernelName;
 /// `MLXConvParams<NDIM>` (kernels/steel/conv/params.h:5-47).
 pub fn MLXConvParams(comptime NDIM: usize) type {
     return extern struct {
-        pub const qs_kernel_abi: @import("quickgroup_common_header").kernel_abi.ParamsTag = .stock_mlx;
+        pub const qs_kernel_abi: @import("op_contract").ParamsTag = .stock_mlx;
 
         N: i32,
         C: i32,
@@ -60,7 +60,7 @@ pub fn MLXConvParams(comptime NDIM: usize) type {
 }
 
 pub const ImplicitGemmConv2DParams = extern struct {
-    pub const qs_kernel_abi: @import("quickgroup_common_header").kernel_abi.ParamsTag = .stock_mlx;
+    pub const qs_kernel_abi: @import("op_contract").ParamsTag = .stock_mlx;
 
     M: i32,
     N: i32,
@@ -75,7 +75,7 @@ pub const ImplicitGemmConv2DParams = extern struct {
 };
 
 pub const ImplicitGemmConv3DParams = extern struct {
-    pub const qs_kernel_abi: @import("quickgroup_common_header").kernel_abi.ParamsTag = .stock_mlx;
+    pub const qs_kernel_abi: @import("op_contract").ParamsTag = .stock_mlx;
 
     M: i32,
     N: i32,
@@ -91,7 +91,7 @@ pub const ImplicitGemmConv3DParams = extern struct {
 };
 
 pub const Conv2DGeneralJumpParams = extern struct {
-    pub const qs_kernel_abi: @import("quickgroup_common_header").kernel_abi.ParamsTag = .stock_mlx;
+    pub const qs_kernel_abi: @import("op_contract").ParamsTag = .stock_mlx;
 
     f_wgt_jump_h: i32,
     f_wgt_jump_w: i32,
@@ -104,7 +104,7 @@ pub const Conv2DGeneralJumpParams = extern struct {
 };
 
 pub const Conv2DGeneralBaseInfo = extern struct {
-    pub const qs_kernel_abi: @import("quickgroup_common_header").kernel_abi.ParamsTag = .stock_mlx;
+    pub const qs_kernel_abi: @import("op_contract").ParamsTag = .stock_mlx;
 
     weight_base: i32,
     weight_size: i32,

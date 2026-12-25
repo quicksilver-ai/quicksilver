@@ -3,9 +3,10 @@
 //! in `quickgroup-fusion` (`qs_fusion_moe_group_dedup.qk.hpp`, `qs_fusion_head_pick.qk.hpp`, #519 D1).
 
 const kernel_abi = @import("quickgroup_common_header").kernel_abi;
+const op_contract = @import("op_contract");
 
 pub const MoeGroupParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     C: u32,
     K: u32,
@@ -14,7 +15,7 @@ pub const MoeGroupParams = extern struct {
 };
 
 pub const MoeDedupParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     K: u32,
@@ -23,7 +24,7 @@ pub const MoeDedupParams = extern struct {
 };
 
 pub const HeadPickTopHParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     n_chunks: u32,
@@ -32,7 +33,7 @@ pub const HeadPickTopHParams = extern struct {
 };
 
 pub const HeadPickTop4x64Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     n_chunks: u32,

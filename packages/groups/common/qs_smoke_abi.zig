@@ -2,9 +2,10 @@
 //! Single-owner Zig launch ABI leaf for `quickgroup-common` smoke & owner-probe kernels (`#519` D1).
 
 const kernel_abi = @import("kernel_abi.zig");
+const op_contract = @import("op_contract");
 
 pub const SmokeParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     rows: u32,
     width: u32,
@@ -13,7 +14,7 @@ pub const SmokeParams = extern struct {
 };
 
 pub const OwnerProbeParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     count: u32,
     _pad: u32 = 0,

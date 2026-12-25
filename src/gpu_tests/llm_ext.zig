@@ -12,7 +12,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    var sched = try ext.DoubleBufferedScheduler.initWithContext(&ctx, 16 * 1024 * 1024);
+    var sched = try ext.DoubleBufferedScheduler(qs.llm.Step).initWithContext(&ctx, 16 * 1024 * 1024);
     defer sched.deinit();
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_2101 });

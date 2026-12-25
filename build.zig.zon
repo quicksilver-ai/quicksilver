@@ -37,6 +37,7 @@
     },
     .dependencies = .{
         .fsopen = .{ .path = "packages/fsopen" },
+        .op_contract = .{ .path = "src/op_contract" },
         .qsenv = .{ .path = "packages/qsenv" },
         .qsgate = .{ .path = "packages/qsgate" },
         .qslifecycle = .{ .path = "packages/qslifecycle" },

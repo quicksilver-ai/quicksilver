@@ -6,6 +6,7 @@
 //! `TG_WIDTH` (256), and `SwigluOaiParams` for `qs_mlx_compiled_extra.metal`.
 
 const common_header = @import("quickgroup_common_header");
+const op_contract = @import("op_contract");
 const kernel_abi = common_header.kernel_abi;
 
 /// Shared exact-256 threadgroup width for `qs_ops_norm_reduce` and `ops_matmul_core`.
@@ -33,7 +34,7 @@ pub const ElemOp = enum(u32) {
 };
 
 pub const QsEmbedParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: u32,
     H: u32,
@@ -42,7 +43,7 @@ pub const QsEmbedParams = extern struct {
 };
 
 pub const QsTakeAxisVec16Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: u32,
     inner_v16: u32,
@@ -51,7 +52,7 @@ pub const QsTakeAxisVec16Params = extern struct {
 };
 
 pub const QsRmsNormParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: u32,
     H: u32,
@@ -60,14 +61,14 @@ pub const QsRmsNormParams = extern struct {
 };
 
 pub const QsMlxDotParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     K: i32,
     _pad: i32 = 0,
 };
 
 pub const QsMlxGemvWideParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     M: i32,
     N: i32,
@@ -81,7 +82,7 @@ pub const QsMlxGemvWideParams = extern struct {
 };
 
 pub const QsMlxGemvParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     in_vec_size: i32,
     out_vec_size: i32,
@@ -93,7 +94,7 @@ pub const QsMlxGemvParams = extern struct {
 };
 
 pub const QsSliceCopyParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     Q: u32,
@@ -104,7 +105,7 @@ pub const QsSliceCopyParams = extern struct {
 };
 
 pub const QsConcatParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     outer: u32,
     a_dim: u32,
@@ -113,7 +114,7 @@ pub const QsConcatParams = extern struct {
 };
 
 pub const QsElemParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     count: u32,
     op: u32,
@@ -122,7 +123,7 @@ pub const QsElemParams = extern struct {
 };
 
 pub const QsTileParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     outer: u32,
     inner: u32,
@@ -131,7 +132,7 @@ pub const QsTileParams = extern struct {
 };
 
 pub const QsStridedCopyParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     total: u32,
     ndim: u32,
@@ -140,7 +141,7 @@ pub const QsStridedCopyParams = extern struct {
 };
 
 pub const QsSdpaParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     HQ: u32,
@@ -161,7 +162,7 @@ pub const QsSdpaParams = extern struct {
 };
 
 pub const QsRopeParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     H: u32,
@@ -181,7 +182,7 @@ pub const QsRopeParams = extern struct {
 };
 
 pub const QsReduceParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     outer: u32,
     reduce_len: u32,
@@ -190,7 +191,7 @@ pub const QsReduceParams = extern struct {
 };
 
 pub const QsKvAppendParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     HKV: u32,
@@ -207,7 +208,7 @@ pub const QsKvAppendParams = extern struct {
 };
 
 pub const QsConcatPlaceParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     outer: u32,
     src_dim: u32,
@@ -218,7 +219,7 @@ pub const QsConcatPlaceParams = extern struct {
 };
 
 pub const QsCopyStrided2dParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     rows: u32,
     cols_v4: u32,
@@ -228,7 +229,7 @@ pub const QsCopyStrided2dParams = extern struct {
 };
 
 pub const QsTransposeTiledU16Params = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     B: u32,
     R: u32,
@@ -239,7 +240,7 @@ pub const QsTransposeTiledU16Params = extern struct {
 };
 
 pub const QsCopyStrided2dGenParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     rows: u32,
     cols: u32,
@@ -248,7 +249,7 @@ pub const QsCopyStrided2dGenParams = extern struct {
 };
 
 pub const QsCopyStrided3dGenParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     d0: u32,
     d1: u32,
@@ -260,7 +261,7 @@ pub const QsCopyStrided3dGenParams = extern struct {
 };
 
 pub const QsBcastElemParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     total: u32,
     ndim: u32,
@@ -273,7 +274,7 @@ pub const QsBcastElemParams = extern struct {
 
 /// Single-owner inline scalar parameter block for `qs_mlx_compiled_extra.metal` (`SwigluOaiParams`).
 pub const SwigluOaiParams = extern struct {
-    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;
+    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;
 
     alpha_bits: u32 = 0,
     limit_bits: u32 = 0,

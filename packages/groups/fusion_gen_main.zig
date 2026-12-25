@@ -522,7 +522,7 @@ fn writeHostParamsStruct(
     const HostT = params.HostParamsType(root);
     const info = @typeInfo(HostT).@"struct";
     try w.print("pub const {s} = extern struct {{\n", .{name});
-    try w.writeAll("    pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;\n");
+    try w.writeAll("    pub const qs_kernel_abi: op_contract.ParamsTag = .generated;\n");
     inline for (info.field_names, info.field_types) |fname, ftype| {
         try w.print("    {s}: {s},\n", .{ fname, @typeName(ftype) });
     }
@@ -546,7 +546,7 @@ fn emitFusionMetalUnitsModule(
             break;
         }
     }
-    try zw.writeAll("const kernel_abi = @import(\"quickgroup_common_header\").kernel_abi;\n\n");
+    try zw.writeAll("const op_contract = @import(\"op_contract\");\n\n");
     try zw.writeAll("pub const MathMode = enum { fast, precise, mlx_safe, mlx_stock };\n");
     try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n");
     try zw.writeAll("pub const BufferSlot = struct {\n");
@@ -619,7 +619,7 @@ fn emitFusionMetalUnitsModule(
         if (!std.mem.eql(u8, entry.be_name, "metal")) continue;
         if (entry.params_buffer_index == null) continue;
         try zw.print("    if (comptime strEql(unit_name, \"{s}\")) return extern struct {{\n", .{entry.flat_fname});
-        try zw.writeAll("        pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;\n");
+        try zw.writeAll("        pub const qs_kernel_abi: op_contract.ParamsTag = .generated;\n");
         if (entry.param_fields.len == 0) {
             try zw.writeAll("        qs__empty: u32,\n");
         } else {
@@ -1122,7 +1122,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
     try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".modes = &.{.mlx_safe}") != null);
     try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".metal_std = .metal4_0") != null);
     try std.testing.expect(std.mem.indexOf(u8, mu_emitted, "pub const MlxStrided2Params = extern struct {\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, "pub const qs_kernel_abi: kernel_abi.ParamsTag = .generated;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, "pub const qs_kernel_abi: op_contract.ParamsTag = .generated;\n") != null);
 
     try std.testing.expect(std.mem.indexOf(
         u8,
