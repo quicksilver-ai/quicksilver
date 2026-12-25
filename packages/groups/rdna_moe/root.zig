@@ -184,37 +184,83 @@ pub const PREFILL_MOE_SPECS = [_]MoeKernelSpec{
     },
 };
 
-/// 64-byte kernarg ABI for `k_moe_gu_{iq4xs,q4k,q5k}_b8_sr` and `*_b8_sr_q8`.
+/// Maximum unique experts across a B=8, K=8 decode step (`8 * 8 = 64`).
+pub const MAX_DECODE_UNIQUE_EXPERTS: usize = 64;
+/// Sentinel value in `uniq_ids[u]` marking unused entries beyond `n_uniq`.
+pub const DECODE_UNIQ_SENTINEL: u32 = 0xFFFF_FFFF;
+
+/// 64-byte kernarg ABI for `k_moe_gu_{iq4xs,q4k,q5k}_b8_sr` (FP32 out) and `*_b8_sr_q8` (Q8_1 out).
+///
+/// Deduplication worklist (built once per layer by `qs_fusion_moe_dedup_u32` / `decodeMoeDedupB8Ref`):
+///   - `uniq_ids [64] u32`: unique expert IDs in `0..255` (`0xFFFF_FFFF` sentinel for unused slots).
+///   - `uniq_mask [64] u32`: 8-bit bitmask of active tokens `t in 0..7` routing to unique expert `u`.
+///   - `uniq_slots [64 * 8] u8`: for `(u, t)`, which top-8 slot `j in 0..7` of token `t` owns expert `uniq_ids[u]`.
+/// Each unique expert weight is read ONCE and scattered to `(tok, uniq_slots[u * 8 + tok])`.
 pub const DecodeMoeGuB8SrKernarg = extern struct {
+    /// `+0x00`: output buffer `[B, 8, N]` — FP32 for `*_b8_sr`, Q8_1 F32 (40 B/32 elems) for `*_b8_sr_q8`.
     out_base: u64,
+    /// `+0x08`: packed gate expert weights `[E, N, K]` (IQ4_XS, Q4_K, or Q5_K), expert stride `exp_stride` bytes.
     w_gate: u64,
+    /// `+0x10`: packed up expert weights `[E, N, K]`, expert stride `exp_stride` bytes.
     w_up: u64,
+    /// `+0x18`: Q8_1 F32 input activations `[B, K]` (stride `2560` B/tok for `K = 2048`).
     x_q8_base: u64,
+    /// `+0x20`: dedup unique expert IDs `[64] u32` (`DECODE_UNIQ_SENTINEL` for unused entries).
     uniq_ids: u64,
+    /// `+0x28`: dedup active-token bitmask `[64] u32` (bit `t` set iff token `t` routes to `uniq_ids[u]`).
     uniq_mask: u64,
+    /// `+0x30`: dedup per-token slot index `[64][8] u8` (`slot in 0..7` where token `t` placed `uniq_ids[u]`).
     uniq_slots: u64,
+    /// `+0x38`: byte stride between consecutive experts in `w_gate` and `w_up`.
     exp_stride: u32,
+    /// `+0x3C`: reserved zero padding to 64 bytes.
     reserved: u32 = 0,
 };
 
-/// 64-byte kernarg ABI for `k_moe_dn_{q5k,q6k}_b8_pipe`.
+/// 64-byte kernarg ABI for `k_moe_dn_{q5k,q6k}_b8_pipe` (2x double-buffered pipelined decode MoE down).
+/// Uses the exact same `(uniq_ids, uniq_mask, uniq_slots)` dedup worklist as `DecodeMoeGuB8SrKernarg`,
+/// reads each unique expert's down weight ONCE across its active tokens, multiplies by `topk_w[t, slot]`,
+/// and accumulates the weighted sum over all 8 experts into `out_base [B, M]`.
 pub const DecodeMoeDnB8PipeKernarg = extern struct {
+    /// `+0x00`: FP32 combined MoE output `[B, M]` (`M = 2048`, stride `8192` B/tok).
     out_base: u64,
+    /// `+0x08`: packed down expert weights `[E, M, N]` (Q5_K or Q6_K), expert stride `exp_stride` bytes.
     w_down: u64,
+    /// `+0x10`: Q8_1 F32 hidden activations `[B, 8, N]` emitted by `k_moe_gu_*_b8_sr_q8`.
     x_q8_base: u64,
+    /// `+0x18`: FP32 renormalized routing weights `topk_w [B, 8]`.
     topk_w: u64,
+    /// `+0x20`: dedup unique expert IDs `[64] u32` (`DECODE_UNIQ_SENTINEL` for unused entries).
     uniq_ids: u64,
+    /// `+0x28`: dedup active-token bitmask `[64] u32`.
     uniq_mask: u64,
+    /// `+0x30`: dedup per-token slot index `[64][8] u8`.
     uniq_slots: u64,
+    /// `+0x38`: byte stride between consecutive experts in `w_down`.
     exp_stride: u32,
+    /// `+0x3C`: reserved zero padding to 64 bytes.
     reserved: u32 = 0,
+};
+
+pub const DecodeMoeKernargKind = enum {
+    gu_b8_sr,
+    dn_b8_pipe,
+
+    pub fn byteSize(self: DecodeMoeKernargKind) u32 {
+        return switch (self) {
+            .gu_b8_sr => @sizeOf(DecodeMoeGuB8SrKernarg),
+            .dn_b8_pipe => @sizeOf(DecodeMoeDnB8PipeKernarg),
+        };
+    }
 };
 
 pub const DecodeMoeSpec = struct {
     entry: []const u8,
+    kernarg_kind: DecodeMoeKernargKind,
     kernarg_bytes: u32,
     lds_bytes: u32,
     wg_size: u16,
+    oracle: []const u8,
     gfx1151_rel: []const u8,
     gfx1201_rel: []const u8,
     gfx1151_asm: []const u8,
@@ -222,14 +268,14 @@ pub const DecodeMoeSpec = struct {
 };
 
 pub const DECODE_MOE_SPECS = [_]DecodeMoeSpec{
-    .{ .entry = "k_moe_gu_iq4xs_b8_sr", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_iq4xs_b8_sr.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_iq4xs_b8_sr.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_iq4xs_b8_sr.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_iq4xs_b8_sr.s") },
-    .{ .entry = "k_moe_gu_q4k_b8_sr", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q4k_b8_sr.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q4k_b8_sr.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q4k_b8_sr.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q4k_b8_sr.s") },
-    .{ .entry = "k_moe_gu_q5k_b8_sr", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q5k_b8_sr.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q5k_b8_sr.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q5k_b8_sr.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q5k_b8_sr.s") },
-    .{ .entry = "k_moe_gu_iq4xs_b8_sr_q8", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_iq4xs_b8_sr_q8.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_iq4xs_b8_sr_q8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_iq4xs_b8_sr_q8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_iq4xs_b8_sr_q8.s") },
-    .{ .entry = "k_moe_gu_q4k_b8_sr_q8", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q4k_b8_sr_q8.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q4k_b8_sr_q8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q4k_b8_sr_q8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q4k_b8_sr_q8.s") },
-    .{ .entry = "k_moe_gu_q5k_b8_sr_q8", .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q5k_b8_sr_q8.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q5k_b8_sr_q8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q5k_b8_sr_q8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q5k_b8_sr_q8.s") },
-    .{ .entry = "k_moe_dn_q5k_b8_pipe", .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_moe_dn_q5k_b8_pipe.s", .gfx1201_rel = "kernels/gfx1201/k_moe_dn_q5k_b8_pipe.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_dn_q5k_b8_pipe.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_dn_q5k_b8_pipe.s") },
-    .{ .entry = "k_moe_dn_q6k_b8_pipe", .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .gfx1151_rel = "kernels/gfx1151/k_moe_dn_q6k_b8_pipe.s", .gfx1201_rel = "kernels/gfx1201/k_moe_dn_q6k_b8_pipe.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_dn_q6k_b8_pipe.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_dn_q6k_b8_pipe.s") },
+    .{ .entry = "k_moe_gu_iq4xs_b8_sr", .kernarg_kind = .gu_b8_sr, .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .oracle = "decodeMoeGuB8SrRef(.gguf_iq4_xs, f32)", .gfx1151_rel = "kernels/gfx1151/k_moe_gu_iq4xs_b8_sr.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_iq4xs_b8_sr.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_iq4xs_b8_sr.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_iq4xs_b8_sr.s") },
+    .{ .entry = "k_moe_gu_q4k_b8_sr", .kernarg_kind = .gu_b8_sr, .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .oracle = "decodeMoeGuB8SrRef(.gguf_q4_k, f32)", .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q4k_b8_sr.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q4k_b8_sr.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q4k_b8_sr.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q4k_b8_sr.s") },
+    .{ .entry = "k_moe_gu_q5k_b8_sr", .kernarg_kind = .gu_b8_sr, .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .oracle = "decodeMoeGuB8SrRef(.gguf_q5_k, f32)", .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q5k_b8_sr.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q5k_b8_sr.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q5k_b8_sr.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q5k_b8_sr.s") },
+    .{ .entry = "k_moe_gu_iq4xs_b8_sr_q8", .kernarg_kind = .gu_b8_sr, .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .oracle = "decodeMoeGuB8SrRef(.gguf_iq4_xs, q8_1)", .gfx1151_rel = "kernels/gfx1151/k_moe_gu_iq4xs_b8_sr_q8.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_iq4xs_b8_sr_q8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_iq4xs_b8_sr_q8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_iq4xs_b8_sr_q8.s") },
+    .{ .entry = "k_moe_gu_q4k_b8_sr_q8", .kernarg_kind = .gu_b8_sr, .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .oracle = "decodeMoeGuB8SrRef(.gguf_q4_k, q8_1)", .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q4k_b8_sr_q8.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q4k_b8_sr_q8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q4k_b8_sr_q8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q4k_b8_sr_q8.s") },
+    .{ .entry = "k_moe_gu_q5k_b8_sr_q8", .kernarg_kind = .gu_b8_sr, .kernarg_bytes = 64, .lds_bytes = 1024, .wg_size = 256, .oracle = "decodeMoeGuB8SrRef(.gguf_q5_k, q8_1)", .gfx1151_rel = "kernels/gfx1151/k_moe_gu_q5k_b8_sr_q8.s", .gfx1201_rel = "kernels/gfx1201/k_moe_gu_q5k_b8_sr_q8.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_gu_q5k_b8_sr_q8.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_gu_q5k_b8_sr_q8.s") },
+    .{ .entry = "k_moe_dn_q5k_b8_pipe", .kernarg_kind = .dn_b8_pipe, .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .oracle = "decodeMoeDnB8PipeRef(.gguf_q5_k)", .gfx1151_rel = "kernels/gfx1151/k_moe_dn_q5k_b8_pipe.s", .gfx1201_rel = "kernels/gfx1201/k_moe_dn_q5k_b8_pipe.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_dn_q5k_b8_pipe.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_dn_q5k_b8_pipe.s") },
+    .{ .entry = "k_moe_dn_q6k_b8_pipe", .kernarg_kind = .dn_b8_pipe, .kernarg_bytes = 64, .lds_bytes = 0, .wg_size = 32, .oracle = "decodeMoeDnB8PipeRef(.gguf_q6_k)", .gfx1151_rel = "kernels/gfx1151/k_moe_dn_q6k_b8_pipe.s", .gfx1201_rel = "kernels/gfx1201/k_moe_dn_q6k_b8_pipe.s", .gfx1151_asm = @embedFile("kernels/gfx1151/k_moe_dn_q6k_b8_pipe.s"), .gfx1201_asm = @embedFile("kernels/gfx1201/k_moe_dn_q6k_b8_pipe.s") },
 };
 
 comptime {
@@ -248,6 +294,8 @@ comptime {
         }
     }
     for (DECODE_MOE_SPECS) |spec| {
+        if (spec.kernarg_kind.byteSize() != spec.kernarg_bytes) @compileError("decode moe kernarg_kind size mismatch");
+        if (spec.oracle.len == 0) @compileError("decode moe spec missing oracle");
         const c11 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1151_rel);
         const c12 = hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, spec.gfx1201_rel);
         for ([_]hsaco.AsmKernelContract{ c11, c12 }) |c| {
@@ -745,4 +793,303 @@ test "quickgroup-rdna-moe: group worklists (BM=16/32) + end-to-end IQ4_XS/Q4_K/Q
         MoeRefError.DuplicateExpertForToken,
         pfMoeGroupRef(topk_ids, topk_w, c, einfo, slot_tok, slot_w, tok_slot),
     );
+}
+
+/// Builds the `(uniq_ids, uniq_mask, uniq_slots)` decode MoE dedup worklist for `batch` (1..8)
+/// tokens matching `qs_fusion_moe_dedup_u32` and consumed by all 8 `k_moe_{gu,dn}_*_b8_*` kernels.
+pub fn decodeMoeDedupB8Ref(
+    topk_ids: []const u32,
+    batch: usize,
+    uniq_ids: *[MAX_DECODE_UNIQUE_EXPERTS]u32,
+    uniq_mask: *[MAX_DECODE_UNIQUE_EXPERTS]u32,
+    uniq_slots: *[MAX_DECODE_UNIQUE_EXPERTS * 8]u8,
+) MoeRefError!usize {
+    if (batch == 0 or batch > 8) return MoeRefError.InvalidChunkSize;
+    if (topk_ids.len < batch * TOP_K_EXPERTS) return MoeRefError.BufferTooSmall;
+    @memset(uniq_ids, DECODE_UNIQ_SENTINEL);
+    @memset(uniq_mask, 0);
+    @memset(uniq_slots, 0);
+
+    var n_uniq: usize = 0;
+    for (0..batch) |t| {
+        for (0..TOP_K_EXPERTS) |j| {
+            const e = topk_ids[t * TOP_K_EXPERTS + j];
+            if (e >= NUM_EXPERTS) return MoeRefError.InvalidExpertId;
+            for (0..j) |prev| {
+                if (topk_ids[t * TOP_K_EXPERTS + prev] == e) return MoeRefError.DuplicateExpertForToken;
+            }
+            var found: ?usize = null;
+            for (0..n_uniq) |u| {
+                if (uniq_ids[u] == e) {
+                    found = u;
+                    break;
+                }
+            }
+            const u_idx = found orelse blk: {
+                const u = n_uniq;
+                uniq_ids[u] = e;
+                n_uniq += 1;
+                break :blk u;
+            };
+            uniq_mask[u_idx] |= (@as(u32, 1) << @intCast(t));
+            uniq_slots[u_idx * 8 + t] = @intCast(j);
+        }
+    }
+    return n_uniq;
+}
+
+/// Single-owner CPU reference for all 6 single-read B=8 decode MoE gate+up+SwiGLU kernels:
+///   - `k_moe_gu_{iq4xs,q4k,q5k}_b8_sr` (`out_f32` non-null, `out_q8` null)
+///   - `k_moe_gu_{iq4xs,q4k,q5k}_b8_sr_q8` (`out_q8` non-null, inline Q8_1 F32)
+pub fn decodeMoeGuB8SrRef(
+    allocator: std.mem.Allocator,
+    x_q8_1: []const u8,
+    w_gate_exps: []const u8,
+    w_up_exps: []const u8,
+    uniq_ids: *const [MAX_DECODE_UNIQUE_EXPERTS]u32,
+    uniq_mask: *const [MAX_DECODE_UNIQUE_EXPERTS]u32,
+    uniq_slots: *const [MAX_DECODE_UNIQUE_EXPERTS * 8]u8,
+    out_f32: ?[]f32,
+    out_q8: ?[]u8,
+    batch: usize,
+    k: usize,
+    n: usize,
+    n_experts: usize,
+    w_fmt: qf.QuantFormat,
+) MoeRefError!void {
+    if (batch == 0 or batch > 8) return MoeRefError.InvalidChunkSize;
+    if ((k % w_fmt.blockSize()) != 0 or (k % 32) != 0 or (n % 32) != 0 or n_experts > NUM_EXPERTS) {
+        return MoeRefError.InvalidShape;
+    }
+    const x_row_b = (k / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    const w_row_b = (k / w_fmt.blockSize()) * w_fmt.blockBytes();
+    const w_exp_b = n * w_row_b;
+    const h_row_b = (n / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    if (x_q8_1.len < batch * x_row_b or w_gate_exps.len < n_experts * w_exp_b or w_up_exps.len < n_experts * w_exp_b) {
+        return MoeRefError.BufferTooSmall;
+    }
+    if (out_f32) |of| if (of.len < batch * TOP_K_EXPERTS * n) return MoeRefError.BufferTooSmall;
+    if (out_q8) |oq| if (oq.len < batch * TOP_K_EXPERTS * h_row_b) return MoeRefError.BufferTooSmall;
+
+    const x_deq = try allocator.alloc(f32, batch * k);
+    defer allocator.free(x_deq);
+    for (0..batch) |t| {
+        qf.dequantizeRow(.q8_1_f32, x_q8_1[t * x_row_b ..][0..x_row_b], x_deq[t * k ..][0..k]) catch {
+            return MoeRefError.BufferTooSmall;
+        };
+    }
+    const wg_deq = try allocator.alloc(f32, n * k);
+    defer allocator.free(wg_deq);
+    const wu_deq = try allocator.alloc(f32, n * k);
+    defer allocator.free(wu_deq);
+    const h_row = try allocator.alloc(f32, n);
+    defer allocator.free(h_row);
+
+    for (0..MAX_DECODE_UNIQUE_EXPERTS) |u| {
+        const e_raw = uniq_ids[u];
+        if (e_raw == DECODE_UNIQ_SENTINEL) break;
+        const e: usize = @intCast(e_raw);
+        if (e >= n_experts) return MoeRefError.InvalidExpertId;
+        const mask = uniq_mask[u];
+        if (mask == 0) continue;
+
+        for (0..n) |ni| {
+            qf.dequantizeRow(w_fmt, w_gate_exps[e * w_exp_b + ni * w_row_b ..][0..w_row_b], wg_deq[ni * k ..][0..k]) catch {
+                return MoeRefError.BufferTooSmall;
+            };
+            qf.dequantizeRow(w_fmt, w_up_exps[e * w_exp_b + ni * w_row_b ..][0..w_row_b], wu_deq[ni * k ..][0..k]) catch {
+                return MoeRefError.BufferTooSmall;
+            };
+        }
+
+        for (0..batch) |t| {
+            if ((mask & (@as(u32, 1) << @intCast(t))) == 0) continue;
+            const slot: usize = uniq_slots[u * 8 + t];
+            const xr = x_deq[t * k ..][0..k];
+            for (0..n) |ni| {
+                var g: f64 = 0.0;
+                var up: f64 = 0.0;
+                const wgr = wg_deq[ni * k ..][0..k];
+                const wur = wu_deq[ni * k ..][0..k];
+                for (0..k) |ki| {
+                    g += @as(f64, xr[ki]) * @as(f64, wgr[ki]);
+                    up += @as(f64, xr[ki]) * @as(f64, wur[ki]);
+                }
+                h_row[ni] = @floatCast((g / (1.0 + @exp(-g))) * up);
+            }
+            if (out_f32) |of| {
+                @memcpy(of[(t * TOP_K_EXPERTS + slot) * n ..][0..n], h_row);
+            }
+            if (out_q8) |oq| {
+                const off = (t * TOP_K_EXPERTS + slot) * h_row_b;
+                _ = qf.quantizeRow(.q8_1_f32, h_row, oq[off .. off + h_row_b]) catch {
+                    return MoeRefError.BufferTooSmall;
+                };
+            }
+        }
+    }
+}
+
+/// Single-owner CPU reference for both pipelined B=8 decode MoE down kernels
+/// (`k_moe_dn_q5k_b8_pipe`, `k_moe_dn_q6k_b8_pipe`): reads each unique expert's down weight ONCE
+/// across its active tokens, multiplies by `topk_w[t, slot]`, and accumulates into `out_f32 [B, n_out]`.
+pub fn decodeMoeDnB8PipeRef(
+    allocator: std.mem.Allocator,
+    h_q8_1: []const u8,
+    w_down_exps: []const u8,
+    topk_w: []const f32,
+    uniq_ids: *const [MAX_DECODE_UNIQUE_EXPERTS]u32,
+    uniq_mask: *const [MAX_DECODE_UNIQUE_EXPERTS]u32,
+    uniq_slots: *const [MAX_DECODE_UNIQUE_EXPERTS * 8]u8,
+    out_f32: []f32,
+    batch: usize,
+    k_ffn: usize,
+    n_out: usize,
+    n_experts: usize,
+    w_fmt: qf.QuantFormat,
+) MoeRefError!void {
+    if (batch == 0 or batch > 8) return MoeRefError.InvalidChunkSize;
+    if ((k_ffn % w_fmt.blockSize()) != 0 or (k_ffn % 32) != 0 or n_out == 0 or n_experts > NUM_EXPERTS) {
+        return MoeRefError.InvalidShape;
+    }
+    const h_row_b = (k_ffn / 32) * qf.QuantFormat.q8_1_f32.blockBytes();
+    const w_row_b = (k_ffn / w_fmt.blockSize()) * w_fmt.blockBytes();
+    const w_exp_b = n_out * w_row_b;
+    if (h_q8_1.len < batch * TOP_K_EXPERTS * h_row_b or w_down_exps.len < n_experts * w_exp_b or
+        topk_w.len < batch * TOP_K_EXPERTS or out_f32.len < batch * n_out)
+    {
+        return MoeRefError.BufferTooSmall;
+    }
+
+    @memset(out_f32[0 .. batch * n_out], 0.0);
+    const h_deq = try allocator.alloc(f32, k_ffn);
+    defer allocator.free(h_deq);
+    const wd_row = try allocator.alloc(f32, k_ffn);
+    defer allocator.free(wd_row);
+
+    for (0..MAX_DECODE_UNIQUE_EXPERTS) |u| {
+        const e_raw = uniq_ids[u];
+        if (e_raw == DECODE_UNIQ_SENTINEL) break;
+        const e: usize = @intCast(e_raw);
+        if (e >= n_experts) return MoeRefError.InvalidExpertId;
+        const mask = uniq_mask[u];
+        if (mask == 0) continue;
+
+        for (0..n_out) |oi| {
+            qf.dequantizeRow(w_fmt, w_down_exps[e * w_exp_b + oi * w_row_b ..][0..w_row_b], wd_row) catch {
+                return MoeRefError.BufferTooSmall;
+            };
+            for (0..batch) |t| {
+                if ((mask & (@as(u32, 1) << @intCast(t))) == 0) continue;
+                const slot: usize = uniq_slots[u * 8 + t];
+                const h_off = (t * TOP_K_EXPERTS + slot) * h_row_b;
+                qf.dequantizeRow(.q8_1_f32, h_q8_1[h_off .. h_off + h_row_b], h_deq) catch {
+                    return MoeRefError.BufferTooSmall;
+                };
+                var acc: f64 = 0.0;
+                for (0..k_ffn) |ki| acc += @as(f64, h_deq[ki]) * @as(f64, wd_row[ki]);
+                const contrib: f32 = @floatCast(acc * @as(f64, topk_w[t * TOP_K_EXPERTS + slot]));
+                out_f32[t * n_out + oi] += contrib;
+            }
+        }
+    }
+}
+
+test "quickgroup-rdna-moe: decode dedup -> single-read gate+up (FP32 & Q8_1) -> pipelined down matches prefill oracle across IQ4_XS/Q4_K/Q5_K/Q6_K" {
+    const a = std.testing.allocator;
+    const batch: usize = 4;
+    const k_in: usize = 256;
+    const ffn_n: usize = 256;
+    const n_out: usize = 64;
+    const n_exp: usize = 16;
+
+    var prng = std.Random.DefaultPrng.init(0x5153_4445_434d_4f45);
+    const rng = prng.random();
+
+    const topk_ids = try a.alloc(u32, batch * TOP_K_EXPERTS);
+    defer a.free(topk_ids);
+    const topk_w = try a.alloc(f32, batch * TOP_K_EXPERTS);
+    defer a.free(topk_w);
+    for (0..batch) |t| {
+        var ws: f32 = 0.0;
+        for (0..TOP_K_EXPERTS) |j| {
+            topk_ids[t * TOP_K_EXPERTS + j] = @intCast((t * 3 + j) % n_exp);
+            const w = 0.1 + rng.float(f32);
+            topk_w[t * TOP_K_EXPERTS + j] = w;
+            ws += w;
+        }
+        for (0..TOP_K_EXPERTS) |j| topk_w[t * TOP_K_EXPERTS + j] /= ws;
+    }
+
+    var uniq_ids: [MAX_DECODE_UNIQUE_EXPERTS]u32 = undefined;
+    var uniq_mask: [MAX_DECODE_UNIQUE_EXPERTS]u32 = undefined;
+    var uniq_slots: [MAX_DECODE_UNIQUE_EXPERTS * 8]u8 = undefined;
+    const n_uniq = try decodeMoeDedupB8Ref(topk_ids, batch, &uniq_ids, &uniq_mask, &uniq_slots);
+    try std.testing.expect(n_uniq >= TOP_K_EXPERTS and n_uniq <= n_exp);
+
+    const x_f32 = try a.alloc(f32, batch * k_in);
+    defer a.free(x_f32);
+    for (x_f32) |*v| v.* = (rng.float(f32) - 0.5) * 1.2;
+    const x_q8 = try a.alloc(u8, batch * (k_in / 32) * 40);
+    defer a.free(x_q8);
+    for (0..batch) |t| _ = try qf.quantizeRow(.q8_1_f32, x_f32[t * k_in ..][0..k_in], x_q8[t * (k_in / 32) * 40 ..][0 .. (k_in / 32) * 40]);
+
+    const einfo = try a.alloc(u32, EINFO_U32_LEN);
+    defer a.free(einfo);
+    const slot_tok = try a.alloc(u32, batch * TOP_K_EXPERTS);
+    defer a.free(slot_tok);
+    const slot_w = try a.alloc(f32, batch * TOP_K_EXPERTS);
+    defer a.free(slot_w);
+    const tok_slot = try a.alloc(u32, batch * TOP_K_EXPERTS);
+    defer a.free(tok_slot);
+    try pfMoeGroupRef(topk_ids, topk_w, batch, einfo, slot_tok, slot_w, tok_slot);
+
+    for ([_]struct { gu: qf.QuantFormat, dn: qf.QuantFormat }{
+        .{ .gu = .gguf_iq4_xs, .dn = .gguf_q5_k },
+        .{ .gu = .gguf_q4_k, .dn = .gguf_q6_k },
+        .{ .gu = .gguf_q5_k, .dn = .gguf_q5_k },
+    }) |pair| {
+        const wg_rb = (k_in / pair.gu.blockSize()) * pair.gu.blockBytes();
+        const wd_rb = (ffn_n / pair.dn.blockSize()) * pair.dn.blockBytes();
+        const wg = try a.alloc(u8, n_exp * ffn_n * wg_rb);
+        defer a.free(wg);
+        const wu = try a.alloc(u8, n_exp * ffn_n * wg_rb);
+        defer a.free(wu);
+        const wd = try a.alloc(u8, n_exp * n_out * wd_rb);
+        defer a.free(wd);
+        var tmp: [256]f32 = undefined;
+        for (0..n_exp * ffn_n) |r| {
+            for (&tmp) |*v| v.* = (rng.float(f32) - 0.5) * 0.25;
+            _ = try qf.quantizeRow(pair.gu, &tmp, wg[r * wg_rb ..][0..wg_rb]);
+            for (&tmp) |*v| v.* = (rng.float(f32) - 0.5) * 0.25;
+            _ = try qf.quantizeRow(pair.gu, &tmp, wu[r * wg_rb ..][0..wg_rb]);
+        }
+        for (0..n_exp * n_out) |r| {
+            for (&tmp) |*v| v.* = (rng.float(f32) - 0.5) * 0.25;
+            _ = try qf.quantizeRow(pair.dn, &tmp, wd[r * wd_rb ..][0..wd_rb]);
+        }
+
+        const dec_h_f32 = try a.alloc(f32, batch * TOP_K_EXPERTS * ffn_n);
+        defer a.free(dec_h_f32);
+        const dec_h_q8 = try a.alloc(u8, batch * TOP_K_EXPERTS * (ffn_n / 32) * 40);
+        defer a.free(dec_h_q8);
+        const dec_out = try a.alloc(f32, batch * n_out);
+        defer a.free(dec_out);
+
+        try decodeMoeGuB8SrRef(a, x_q8, wg, wu, &uniq_ids, &uniq_mask, &uniq_slots, dec_h_f32, dec_h_q8, batch, k_in, ffn_n, n_exp, pair.gu);
+        try decodeMoeDnB8PipeRef(a, dec_h_q8, wd, topk_w, &uniq_ids, &uniq_mask, &uniq_slots, dec_out, batch, ffn_n, n_out, n_exp, pair.dn);
+
+        // Compare against prefill grouped pipeline (must agree within 1e-5 — order of expert sum differs by <=1 ULP).
+        const pf_h_q8 = try a.alloc(u8, batch * TOP_K_EXPERTS * (ffn_n / 32) * 40);
+        defer a.free(pf_h_q8);
+        const pf_ypair = try a.alloc(f32, batch * TOP_K_EXPERTS * n_out);
+        defer a.free(pf_ypair);
+        const pf_out = try a.alloc(f32, batch * n_out);
+        defer a.free(pf_out);
+        try pfMoeGuSwigluQ8Ref(a, x_q8, wg, wu, einfo, slot_tok, pf_h_q8, batch, k_in, ffn_n, n_exp, pair.gu);
+        try pfMoeDnWeightedRef(a, pf_h_q8, wd, einfo, slot_w, pf_ypair, batch, ffn_n, n_out, n_exp, pair.dn);
+        try pfMoeCombineRef(pf_out, pf_ypair, tok_slot, batch, n_out);
+
+        for (pf_out, dec_out) |p, d| try std.testing.expect(@abs(p - d) < 1e-5);
+    }
 }
