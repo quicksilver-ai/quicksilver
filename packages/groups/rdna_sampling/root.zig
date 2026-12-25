@@ -20,6 +20,7 @@ pub const PROVENANCE_MANIFEST: []const u8 = @embedFile("PROVENANCE.tsv");
 pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
 
 pub const QSA_SAMP_TOPK_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_samp_topk.s");
+pub const QSA_SAMP_TOPK_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_samp_topk.s");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 
@@ -58,17 +59,21 @@ comptime {
     if (@offsetOf(QsaSampTopkKernarg, "batch_size") != 0x14) @compileError("batch_size offset mismatch");
 }
 
-/// Hardware binary contract for `k_qsa_samp_topk` on `gfx1151`, derived at comptime from
-/// the single-owner `asm_contracts.tsv` through `common.hsaco_validator.lookupAsmContractComptime`.
+/// Hardware binary contracts for `k_qsa_samp_topk` on `gfx1151` and `gfx1201`, derived at comptime
+/// from the single-owner `asm_contracts.tsv` through `common.hsaco_validator.lookupAsmContractComptime`.
 pub const QSA_SAMP_TOPK_GFX1151_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_samp_topk.s");
+pub const QSA_SAMP_TOPK_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_samp_topk.s");
 
 comptime {
-    if (QSA_SAMP_TOPK_GFX1151_CONTRACT.kernarg_bytes != @sizeOf(QsaSampTopkKernarg)) {
-        @compileError("asm_contracts.tsv kernarg_bytes disagrees with QsaSampTopkKernarg");
-    }
-    if (!QSA_SAMP_TOPK_GFX1151_CONTRACT.fp_mode.isPreciseCompatible()) {
-        @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
+    for ([_]hsaco.AsmKernelContract{ QSA_SAMP_TOPK_GFX1151_CONTRACT, QSA_SAMP_TOPK_GFX1201_CONTRACT }) |c| {
+        if (c.kernarg_bytes != @sizeOf(QsaSampTopkKernarg)) {
+            @compileError("asm_contracts.tsv kernarg_bytes disagrees with QsaSampTopkKernarg");
+        }
+        if (!c.fp_mode.isPreciseCompatible()) {
+            @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
+        }
     }
 }
 
@@ -290,29 +295,33 @@ test "rdna_sampling: manifest, backends.tsv, asm_contracts.tsv, and PROVENANCE.t
 
     const b_rows = try common_header.backends_tsv.parseAllAlloc(a, BACKENDS_MANIFEST);
     defer a.free(b_rows);
-    try std.testing.expectEqual(@as(usize, 1), b_rows.len);
-    try std.testing.expectEqualStrings("kernels/gfx1151/qsa_samp_topk.s", b_rows[0].rel_path);
-    try std.testing.expect(b_rows[0].backends.hip and !b_rows[0].backends.metal and !b_rows[0].backends.cuda and !b_rows[0].backends.rdna4_hsa);
-    try std.testing.expectEqual(common_header.backends_tsv.UnitMathMode.precise, b_rows[0].math_mode);
+    try std.testing.expectEqual(@as(usize, 2), b_rows.len);
+    for (b_rows) |row| {
+        try std.testing.expect(row.backends.hip and !row.backends.metal and !row.backends.cuda and !row.backends.rdna4_hsa);
+        try std.testing.expectEqual(common_header.backends_tsv.UnitMathMode.precise, row.math_mode);
+    }
 
-    // asm_contracts.tsv matches the comptime Zig contract exactly.
+    // asm_contracts.tsv matches the comptime Zig contracts for both chips.
     const c_rows = try hsaco.parseAsmContractsAlloc(a, ASM_CONTRACTS_MANIFEST);
     defer a.free(c_rows);
-    try std.testing.expectEqual(@as(usize, 1), c_rows.len);
-    try std.testing.expectEqualStrings(QSA_SAMP_TOPK_GFX1151_CONTRACT.rel_path, c_rows[0].rel_path);
-    try std.testing.expectEqualStrings(QSA_SAMP_TOPK_GFX1151_CONTRACT.chip, c_rows[0].chip);
-    try std.testing.expectEqualStrings(QSA_SAMP_TOPK_GFX1151_CONTRACT.entry, c_rows[0].entry);
-    try std.testing.expectEqual(QSA_SAMP_TOPK_GFX1151_CONTRACT.lds_bytes, c_rows[0].lds_bytes);
-    try std.testing.expectEqual(QSA_SAMP_TOPK_GFX1151_CONTRACT.kernarg_bytes, c_rows[0].kernarg_bytes);
-    try std.testing.expectEqual(QSA_SAMP_TOPK_GFX1151_CONTRACT.vgpr_count, c_rows[0].vgpr_count);
-    try std.testing.expectEqual(QSA_SAMP_TOPK_GFX1151_CONTRACT.wave_size, c_rows[0].wave_size);
-    try std.testing.expect(QSA_SAMP_TOPK_GFX1151_CONTRACT.fp_mode.eql(c_rows[0].fp_mode));
-    try std.testing.expect(c_rows[0].fp_mode.isPreciseCompatible());
+    try std.testing.expectEqual(@as(usize, 2), c_rows.len);
+    for ([_]hsaco.AsmKernelContract{ QSA_SAMP_TOPK_GFX1151_CONTRACT, QSA_SAMP_TOPK_GFX1201_CONTRACT }, 0..) |want, ci| {
+        try std.testing.expectEqualStrings(want.rel_path, c_rows[ci].rel_path);
+        try std.testing.expectEqualStrings(want.chip, c_rows[ci].chip);
+        try std.testing.expectEqualStrings(want.entry, c_rows[ci].entry);
+        try std.testing.expectEqual(want.lds_bytes, c_rows[ci].lds_bytes);
+        try std.testing.expectEqual(want.kernarg_bytes, c_rows[ci].kernarg_bytes);
+        try std.testing.expectEqual(want.vgpr_count, c_rows[ci].vgpr_count);
+        try std.testing.expectEqual(want.wave_size, c_rows[ci].wave_size);
+        try std.testing.expect(want.fp_mode.eql(c_rows[ci].fp_mode));
+        try std.testing.expect(c_rows[ci].fp_mode.isPreciseCompatible());
+    }
 
     // PROVENANCE.tsv SHA-256 verification via the single owner in `common.hsaco_validator`
     // (positive + red-first tampered byte, appended byte, wrong pin, unlisted file, orphan row mutants).
     const blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/qsa_samp_topk.s", .bytes = QSA_SAMP_TOPK_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/qsa_samp_topk.s", .bytes = QSA_SAMP_TOPK_GFX1201_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
@@ -324,17 +333,19 @@ test "rdna_sampling: manifest, backends.tsv, asm_contracts.tsv, and PROVENANCE.t
     mutated[0] ^= 0x01;
     const bad_blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/qsa_samp_topk.s", .bytes = mutated },
+        .{ .local_path = "kernels/gfx1201/qsa_samp_topk.s", .bytes = QSA_SAMP_TOPK_GFX1201_ASM },
     };
     try std.testing.expectError(
         hsaco.ProvenanceError.ProvenanceSha256Mismatch,
         hsaco.verifyProvenanceTsv(&bad_blobs, &pins, PROVENANCE_MANIFEST),
     );
-    var appended = try a.alloc(u8, QSA_SAMP_TOPK_GFX1151_ASM.len + 1);
+    var appended = try a.alloc(u8, QSA_SAMP_TOPK_GFX1201_ASM.len + 1);
     defer a.free(appended);
-    @memcpy(appended[0..QSA_SAMP_TOPK_GFX1151_ASM.len], QSA_SAMP_TOPK_GFX1151_ASM);
-    appended[QSA_SAMP_TOPK_GFX1151_ASM.len] = '\n';
+    @memcpy(appended[0..QSA_SAMP_TOPK_GFX1201_ASM.len], QSA_SAMP_TOPK_GFX1201_ASM);
+    appended[QSA_SAMP_TOPK_GFX1201_ASM.len] = '\n';
     const appended_blobs = [_]hsaco.ProvenanceBlob{
-        .{ .local_path = "kernels/gfx1151/qsa_samp_topk.s", .bytes = appended },
+        .{ .local_path = "kernels/gfx1151/qsa_samp_topk.s", .bytes = QSA_SAMP_TOPK_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/qsa_samp_topk.s", .bytes = appended },
     };
     try std.testing.expectError(
         hsaco.ProvenanceError.ProvenanceSha256Mismatch,
@@ -349,6 +360,7 @@ test "rdna_sampling: manifest, backends.tsv, asm_contracts.tsv, and PROVENANCE.t
     );
     const extra_blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/qsa_samp_topk.s", .bytes = QSA_SAMP_TOPK_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/qsa_samp_topk.s", .bytes = QSA_SAMP_TOPK_GFX1201_ASM },
         .{ .local_path = "kernels/gfx1151/unlisted.s", .bytes = "s_endpgm\n" },
     };
     try std.testing.expectError(
