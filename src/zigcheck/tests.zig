@@ -2217,4 +2217,5 @@ test {
     _ = @import("table.zig");
     _ = @import("twin_ns.zig");
     _ = @import("walk.zig");
+    _ = @import("zon_paths.zig");
 }

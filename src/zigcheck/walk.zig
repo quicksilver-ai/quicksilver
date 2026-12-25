@@ -73,6 +73,25 @@ pub const WalkedFile = struct {
     }
 };
 
+pub const WalkResult = struct {
+    files: std.ArrayListUnmanaged(WalkedFile) = .empty,
+    root_zon_bytes: ?[]u8 = null,
+    root_zon_read_failed: bool = false,
+    has_packages_dir: bool = false,
+    package_dirs: std.ArrayListUnmanaged([]u8) = .empty,
+    package_files: std.ArrayListUnmanaged([]u8) = .empty,
+
+    pub fn deinit(self: *WalkResult, allocator: std.mem.Allocator) void {
+        for (self.files.items) |*f| f.deinit(allocator);
+        self.files.deinit(allocator);
+        if (self.root_zon_bytes) |b| allocator.free(b);
+        for (self.package_dirs.items) |d| allocator.free(d);
+        self.package_dirs.deinit(allocator);
+        for (self.package_files.items) |f| allocator.free(f);
+        self.package_files.deinit(allocator);
+    }
+};
+
 fn isSkippedRootDir(name: []const u8, have_git: bool, opts: WalkOptions) bool {
     // With git, a listed folder holds sources whatever its name is.
     if (!have_git) for (SKIP_ROOT_DIRS) |skip| {
@@ -173,6 +192,10 @@ fn lessThanWalkedFile(_: void, a: WalkedFile, b: WalkedFile) bool {
     return std.mem.order(u8, a.rel_path, b.rel_path) == .lt;
 }
 
+fn lessThanName(_: void, a: []u8, b: []u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
 fn walkDir(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -180,7 +203,7 @@ fn walkDir(
     rel_prefix: []const u8,
     opts: WalkOptions,
     sources: ?*GitSources,
-    out: *std.ArrayListUnmanaged(WalkedFile),
+    out: *WalkResult,
     report: *root.Report,
 ) !void {
     const fs_dir = if (rel_prefix.len == 0)
@@ -217,7 +240,11 @@ fn walkDir(
         const match: GitSources.Match = if (sources) |src| try src.match(allocator, child_rel, entry.kind) else .walk_whole;
         if (match == .skip) continue;
 
+        const is_root_zon = rel_prefix.len == 0 and std.mem.eql(u8, entry.name, "build.zig.zon");
+        const in_packages_dir = std.mem.eql(u8, rel_prefix, "packages");
+
         const kind = resolveEntryKind(dir, io, entry.name, entry.kind) catch |err| {
+            if (is_root_zon) out.root_zon_read_failed = true;
             const msg = try std.fmt.allocPrint(allocator, "cannot stat directory entry: {s}", .{@errorName(err)});
             defer allocator.free(msg);
             try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", msg, "");
@@ -232,10 +259,27 @@ fn walkDir(
 
         switch (kind) {
             .directory => {
+                if (is_root_zon) {
+                    out.root_zon_read_failed = true;
+                    try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", "non-regular build.zig.zon entry (directory) is forbidden", "");
+                    continue;
+                }
+                if (rel_prefix.len == 0 and std.mem.eql(u8, entry.name, "packages")) {
+                    out.has_packages_dir = true;
+                } else if (in_packages_dir) {
+                    const dir_owned = try allocator.dupe(u8, entry.name);
+                    errdefer allocator.free(dir_owned);
+                    try out.package_dirs.append(allocator, dir_owned);
+                }
                 const child_sources = if (match == .walk_whole) null else sources;
                 try walkDir(allocator, io, root_dir, child_rel, opts, child_sources, out, report);
             },
             .sym_link => {
+                if (is_root_zon) {
+                    out.root_zon_read_failed = true;
+                    try report.addFinding(allocator, child_rel, 1, 1, "ZC-SYMLINK", "symlinked build.zig.zon is forbidden", "");
+                    continue;
+                }
                 if (isZigFilename(entry.name)) {
                     try report.addFinding(allocator, child_rel, 1, 1, "ZC-SYMLINK", "symlinked .zig file is forbidden", "");
                     continue;
@@ -258,6 +302,30 @@ fn walkDir(
                 }
             },
             .file => {
+                if (is_root_zon) {
+                    switch (try readFileLimited(allocator, io, child_fs)) {
+                        .ok => |b| {
+                            if (out.root_zon_bytes) |old| allocator.free(old);
+                            out.root_zon_bytes = b;
+                        },
+                        .too_large => {
+                            out.root_zon_read_failed = true;
+                            try report.addFinding(allocator, child_rel, 1, 1, "ZC-BYTES", "file exceeds 16 MiB limit", "");
+                        },
+                        .read_err => |err| {
+                            out.root_zon_read_failed = true;
+                            const msg = try std.fmt.allocPrint(allocator, "cannot read file: {s}", .{@errorName(err)});
+                            defer allocator.free(msg);
+                            try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", msg, "");
+                        },
+                    }
+                    continue;
+                }
+                if (in_packages_dir) {
+                    const file_owned = try allocator.dupe(u8, entry.name);
+                    errdefer allocator.free(file_owned);
+                    try out.package_files.append(allocator, file_owned);
+                }
                 if (!isZigFilename(entry.name)) continue;
                 const raw = switch (try readFileLimited(allocator, io, child_fs)) {
                     .ok => |b| b,
@@ -275,12 +343,20 @@ fn walkDir(
                 errdefer allocator.free(raw);
                 const rel_owned = try allocator.dupe(u8, child_rel);
                 errdefer allocator.free(rel_owned);
-                try out.append(allocator, .{ .rel_path = rel_owned, .bytes = raw });
+                try out.files.append(allocator, .{ .rel_path = rel_owned, .bytes = raw });
             },
             .unknown => {
+                if (is_root_zon) out.root_zon_read_failed = true;
                 try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", "directory entry has unknown kind after stat", "");
             },
             else => {
+                if (is_root_zon) {
+                    out.root_zon_read_failed = true;
+                    const msg = try std.fmt.allocPrint(allocator, "non-regular build.zig.zon entry ({s}) is forbidden", .{@tagName(kind)});
+                    defer allocator.free(msg);
+                    try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", msg, "");
+                    continue;
+                }
                 if (isZigFilename(entry.name)) {
                     const msg = try std.fmt.allocPrint(allocator, "non-regular .zig entry ({s}) is forbidden", .{@tagName(kind)});
                     defer allocator.free(msg);
@@ -289,6 +365,28 @@ fn walkDir(
             },
         }
     }
+}
+
+/// Walks `root_dir`, collecting regular `.zig` files plus root `build.zig.zon` and direct
+/// `packages/` entries in deterministic sorted order, recording `ZC-SYMLINK`, `ZC-READ`, and
+/// oversize `ZC-BYTES` findings in `report`.
+pub fn collectTree(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root_dir: []const u8,
+    opts: WalkOptions,
+    report: *root.Report,
+) !WalkResult {
+    var out: WalkResult = .{};
+    errdefer out.deinit(allocator);
+
+    var sources = try listGitSources(allocator, io, root_dir, report);
+    defer if (sources) |*src| src.deinit();
+    try walkDir(allocator, io, root_dir, "", opts, if (sources) |*src| src else null, &out, report);
+    std.mem.sort(WalkedFile, out.files.items, {}, lessThanWalkedFile);
+    std.mem.sort([]u8, out.package_dirs.items, {}, lessThanName);
+    std.mem.sort([]u8, out.package_files.items, {}, lessThanName);
+    return out;
 }
 
 /// Collects all regular `.zig` files under `root_dir` in deterministic sorted order, recording
@@ -300,20 +398,14 @@ pub fn collectZigFiles(
     opts: WalkOptions,
     report: *root.Report,
 ) !std.ArrayListUnmanaged(WalkedFile) {
-    var files: std.ArrayListUnmanaged(WalkedFile) = .empty;
-    errdefer {
-        for (files.items) |*f| f.deinit(allocator);
-        files.deinit(allocator);
-    }
-
-    var sources = try listGitSources(allocator, io, root_dir, report);
-    defer if (sources) |*src| src.deinit();
-    try walkDir(allocator, io, root_dir, "", opts, if (sources) |*src| src else null, &files, report);
-    std.mem.sort(WalkedFile, files.items, {}, lessThanWalkedFile);
+    var tree = try collectTree(allocator, io, root_dir, opts, report);
+    const files = tree.files;
+    tree.files = .empty;
+    tree.deinit(allocator);
     return files;
 }
 
-test "error-path: collectZigFiles" {
+test "error-path: collectTree, collectZigFiles" {
     const qsgate = @import("qsgate");
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -321,6 +413,9 @@ test "error-path: collectZigFiles" {
 
     try tmp.dir.createDirPath(io, "src");
     try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "pub const x: u32 = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = ".{ .paths = .{ \"packages/p\" } }\n" });
+    try tmp.dir.createDirPath(io, "packages/p");
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/README.md", .data = "# p\n" });
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
@@ -328,6 +423,8 @@ test "error-path: collectZigFiles" {
         fn runCheck(a: std.mem.Allocator, root_path: []const u8, test_io: std.Io) !void {
             var rep: root.Report = .{};
             defer rep.deinit(a);
+            var tree = try collectTree(a, test_io, root_path, .{}, &rep);
+            defer tree.deinit(a);
             var tree_files = try collectZigFiles(a, test_io, root_path, .{}, &rep);
             defer {
                 for (tree_files.items) |*f| f.deinit(a);
