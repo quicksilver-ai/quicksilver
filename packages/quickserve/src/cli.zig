@@ -35,6 +35,7 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  --chat-template-variant <n> Optional named chat template variant (e.g. tool_use)
     \\  --use-generation-config     Load default sampling params from <model>/generation_config.json
     \\  --api-key <secret>          Optional Bearer API key required on /v1/* routes
+    \\  --prompt-logits-dump <path> diagnostic: writes the logits of every echoed prompt (non-streaming echo+logprobs) to disk; forces max_concurrent=1; unsupported engines refuse on first request (default: off)
     \\  -h, --help                  Show this help and exit 0
     \\
 , .{
@@ -88,6 +89,7 @@ pub const CliArgs = struct {
     chat_template_variant: ?[]const u8 = null,
     use_generation_config: bool = false,
     api_key: ?[]const u8 = null,
+    prompt_logits_dump: ?[]const u8 = null,
     help: bool = false,
 };
 
@@ -257,6 +259,7 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
     var seen_template_variant = false;
     var seen_gen_config = false;
     var seen_api_key = false;
+    var seen_prompt_logits_dump = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -378,6 +381,11 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             if (next_val.len == 0) return error.InvalidValue;
             seen_api_key = true;
             out.serve.api_key = next_val;
+        } else if (mode == .serve and std.mem.eql(u8, arg, "--prompt-logits-dump")) {
+            if (seen_prompt_logits_dump) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_prompt_logits_dump = true;
+            out.serve.prompt_logits_dump = next_val;
         } else {
             return error.UnknownFlag;
         }

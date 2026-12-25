@@ -38,6 +38,7 @@ pub const ServerConfig = struct {
     diag_clock: diag.Clock = diag.Clock.monotonic(),
     diag_footprint: diag.FootprintReader = diag.FootprintReader.system(),
     diag_sink: ?*diag.LogSink = null,
+    prompt_logits_dump_enabled: bool = false,
 };
 
 const InflightEntry = struct {
@@ -650,6 +651,21 @@ pub const HttpServer = struct {
             .sink = self.config.diag_sink orelse &self.default_diag_sink,
         };
 
+        // POST /tokenize
+        if (std.mem.eql(u8, path, "/tokenize")) {
+            if (method != .POST) {
+                openai.respondError(req, arena, .{
+                    .status = .method_not_allowed,
+                    .message = "POST required for /tokenize",
+                    .err_type = "invalid_request_error",
+                });
+                return;
+            }
+            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
+            openai.handleTokenize(req, arena, self.tok, body);
+            return;
+        }
+
         // POST /v1/completions
         if (std.mem.eql(u8, path, "/v1/completions")) {
             if (method != .POST) {
@@ -663,7 +679,7 @@ pub const HttpServer = struct {
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
             var comp_diag = diag_ctx;
             comp_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(client_fd), comp_diag);
+            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(client_fd), comp_diag, self.config.prompt_logits_dump_enabled);
             return;
         }
 
