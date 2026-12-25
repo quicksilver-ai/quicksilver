@@ -91,6 +91,30 @@ class Sweep(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.cmp([["a", "x", "k"]], [["b", "x", "k"]])
 
+    def test_fixed_selection_is_valid_subset_with_full_coverage(self):
+        sel_path = Path(__file__).with_name("sweep-selection.tsv")
+        selected = [
+            line.strip()
+            for line in sel_path.read_text().splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+        self.assertGreaterEqual(len(selected), 200)
+        self.assertEqual(len(selected), len(set(selected)), "duplicate case in sweep-selection.tsv")
+
+        all_cases = {sweep.key(name, p): (name, p) for name, p in sweep.cases()}
+        missing = [c for c in selected if c not in all_cases]
+        self.assertEqual(missing, [], f"selected cases not in sweep.cases(): {missing[:5]}")
+
+        all_ops = {name for name, _ in all_cases.values()}
+        sel_pairs = [all_cases[c] for c in selected]
+        self.assertEqual({name for name, _ in sel_pairs}, all_ops)
+        self.assertEqual({p["dtype"] for _, p in sel_pairs}, set(sweep.FLOATS))
+        self.assertEqual({p["bits"] for n, p in sel_pairs if n == "qmm"}, {2, 3, 4, 5, 6, 8})
+        self.assertEqual({p["group"] for n, p in sel_pairs if n == "qmm"}, {32, 64, 128})
+        self.assertEqual({p["mask"] for n, p in sel_pairs if n == "sdpa"}, {"none", "causal", "bool", "float"})
+        self.assertEqual({p["freqs"] for n, p in sel_pairs if n == "rope"}, {False, True})
+        self.assertEqual({p["form"] for _, p in sel_pairs if "form" in p}, {"vs", "sv", "vv", "row", "odd"})
+
 
 if __name__ == "__main__":
     unittest.main()

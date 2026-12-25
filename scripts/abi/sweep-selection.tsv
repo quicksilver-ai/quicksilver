@@ -1,0 +1,485 @@
+# Fixed selection of scripts/abi/sweep.py cases run by scripts/check-sweep-selection.sh (#1369).
+# Every non-comment line is an exact case key from sweep.py cases(), verified by test-sweep.py.
+qmm dtype=bfloat16 bits=4 group=64 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=1 n=100 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=1 n=2560 k=2560
+qmm dtype=bfloat16 bits=4 group=64 m=2 n=96 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=2 n=100 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=2 n=2560 k=2560
+qmm dtype=bfloat16 bits=4 group=64 m=8 n=96 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=8 n=100 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=8 n=2560 k=2560
+qmm dtype=bfloat16 bits=4 group=64 m=32 n=96 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=32 n=100 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=32 n=2560 k=2560
+qmm dtype=bfloat16 bits=4 group=64 m=33 n=96 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=33 n=100 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=33 n=2560 k=2560
+qmm dtype=bfloat16 bits=4 group=64 m=700 n=96 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=700 n=100 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=700 n=2560 k=2560
+qmm dtype=bfloat16 bits=4 group=64 m=2048 n=96 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=2048 n=100 k=512
+qmm dtype=bfloat16 bits=4 group=64 m=2048 n=2560 k=2560
+qmm dtype=bfloat16 bits=4 group=64 m=2048 n=32 k=2560
+qmm dtype=float16 bits=4 group=64 m=1 n=100 k=512
+qmm dtype=float16 bits=4 group=64 m=2 n=96 k=512
+qmm dtype=float16 bits=4 group=64 m=8 n=512 k=512
+qmm dtype=float16 bits=4 group=64 m=32 n=32 k=2560
+qmm dtype=float16 bits=4 group=64 m=33 n=100 k=512
+qmm dtype=float16 bits=4 group=64 m=700 n=512 k=2560
+qmm dtype=float16 bits=4 group=64 m=2048 n=2560 k=2560
+qmm dtype=float32 bits=4 group=64 m=1 n=100 k=512
+qmm dtype=float32 bits=4 group=64 m=2 n=96 k=512
+qmm dtype=float32 bits=4 group=64 m=8 n=512 k=512
+qmm dtype=float32 bits=4 group=64 m=32 n=32 k=2560
+qmm dtype=float32 bits=4 group=64 m=33 n=100 k=512
+qmm dtype=float32 bits=4 group=64 m=700 n=512 k=2560
+qmm dtype=float32 bits=4 group=64 m=2048 n=2560 k=2560
+qmm dtype=bfloat16 bits=2 group=64 m=1 n=100 k=512
+qmm dtype=bfloat16 bits=2 group=64 m=8 n=96 k=512
+qmm dtype=bfloat16 bits=2 group=64 m=33 n=512 k=2560
+qmm dtype=float16 bits=2 group=64 m=1 n=100 k=512
+qmm dtype=float16 bits=2 group=64 m=8 n=96 k=512
+qmm dtype=float16 bits=2 group=64 m=33 n=512 k=2560
+qmm dtype=float32 bits=2 group=64 m=1 n=100 k=512
+qmm dtype=float32 bits=2 group=64 m=8 n=96 k=512
+qmm dtype=float32 bits=2 group=64 m=33 n=512 k=2560
+qmm dtype=bfloat16 bits=3 group=64 m=1 n=100 k=512
+qmm dtype=bfloat16 bits=3 group=64 m=8 n=96 k=512
+qmm dtype=bfloat16 bits=3 group=64 m=33 n=512 k=2560
+qmm dtype=float16 bits=3 group=64 m=1 n=100 k=512
+qmm dtype=float16 bits=3 group=64 m=8 n=96 k=512
+qmm dtype=float16 bits=3 group=64 m=33 n=512 k=2560
+qmm dtype=float32 bits=3 group=64 m=1 n=100 k=512
+qmm dtype=float32 bits=3 group=64 m=8 n=96 k=512
+qmm dtype=float32 bits=3 group=64 m=33 n=512 k=2560
+qmm dtype=bfloat16 bits=5 group=64 m=1 n=100 k=512
+qmm dtype=bfloat16 bits=5 group=64 m=8 n=96 k=512
+qmm dtype=bfloat16 bits=5 group=64 m=33 n=512 k=2560
+qmm dtype=float16 bits=5 group=64 m=1 n=100 k=512
+qmm dtype=float16 bits=5 group=64 m=8 n=96 k=512
+qmm dtype=float16 bits=5 group=64 m=33 n=512 k=2560
+qmm dtype=float32 bits=5 group=64 m=1 n=100 k=512
+qmm dtype=float32 bits=5 group=64 m=8 n=96 k=512
+qmm dtype=float32 bits=5 group=64 m=33 n=512 k=2560
+qmm dtype=bfloat16 bits=6 group=64 m=1 n=100 k=512
+qmm dtype=bfloat16 bits=6 group=64 m=8 n=96 k=512
+qmm dtype=bfloat16 bits=6 group=64 m=33 n=512 k=2560
+qmm dtype=float16 bits=6 group=64 m=1 n=100 k=512
+qmm dtype=float16 bits=6 group=64 m=8 n=96 k=512
+qmm dtype=float16 bits=6 group=64 m=33 n=512 k=2560
+qmm dtype=float32 bits=6 group=64 m=1 n=100 k=512
+qmm dtype=float32 bits=6 group=64 m=8 n=96 k=512
+qmm dtype=float32 bits=6 group=64 m=33 n=512 k=2560
+qmm dtype=bfloat16 bits=8 group=64 m=1 n=100 k=512
+qmm dtype=bfloat16 bits=8 group=64 m=8 n=96 k=512
+qmm dtype=bfloat16 bits=8 group=64 m=33 n=512 k=2560
+qmm dtype=float16 bits=8 group=64 m=1 n=100 k=512
+qmm dtype=float16 bits=8 group=64 m=8 n=96 k=512
+qmm dtype=float16 bits=8 group=64 m=33 n=512 k=2560
+qmm dtype=float32 bits=8 group=64 m=1 n=100 k=512
+qmm dtype=float32 bits=8 group=64 m=8 n=96 k=512
+qmm dtype=float32 bits=8 group=64 m=33 n=512 k=2560
+qmm dtype=bfloat16 bits=2 group=32 m=1 n=96 k=512
+qmm dtype=float16 bits=2 group=32 m=1 n=96 k=512
+qmm dtype=float32 bits=2 group=32 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=2 group=32 m=2048 n=512 k=512
+qmm dtype=bfloat16 bits=3 group=32 m=1 n=96 k=512
+qmm dtype=float16 bits=3 group=32 m=1 n=96 k=512
+qmm dtype=float32 bits=3 group=32 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=3 group=32 m=2048 n=512 k=512
+qmm dtype=bfloat16 bits=4 group=32 m=1 n=96 k=512
+qmm dtype=float16 bits=4 group=32 m=1 n=96 k=512
+qmm dtype=float32 bits=4 group=32 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=4 group=32 m=2048 n=512 k=512
+qmm dtype=bfloat16 bits=5 group=32 m=1 n=96 k=512
+qmm dtype=float16 bits=5 group=32 m=1 n=96 k=512
+qmm dtype=float32 bits=5 group=32 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=5 group=32 m=2048 n=512 k=512
+qmm dtype=bfloat16 bits=6 group=32 m=1 n=96 k=512
+qmm dtype=float16 bits=6 group=32 m=1 n=96 k=512
+qmm dtype=float32 bits=6 group=32 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=6 group=32 m=2048 n=512 k=512
+qmm dtype=bfloat16 bits=8 group=32 m=1 n=96 k=512
+qmm dtype=float16 bits=8 group=32 m=1 n=96 k=512
+qmm dtype=float32 bits=8 group=32 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=8 group=32 m=2048 n=512 k=512
+qmm dtype=bfloat16 bits=2 group=128 m=1 n=96 k=512
+qmm dtype=float16 bits=2 group=128 m=1 n=96 k=512
+qmm dtype=float32 bits=2 group=128 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=2 group=128 m=2048 n=512 k=512
+qmm dtype=bfloat16 bits=3 group=128 m=1 n=96 k=512
+qmm dtype=float16 bits=3 group=128 m=1 n=96 k=512
+qmm dtype=float32 bits=3 group=128 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=3 group=128 m=2048 n=512 k=512
+qmm dtype=bfloat16 bits=4 group=128 m=1 n=96 k=512
+qmm dtype=float16 bits=4 group=128 m=1 n=96 k=512
+qmm dtype=float32 bits=4 group=128 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=4 group=128 m=2048 n=512 k=512
+qmm dtype=bfloat16 bits=5 group=128 m=1 n=96 k=512
+qmm dtype=float16 bits=5 group=128 m=1 n=96 k=512
+qmm dtype=float32 bits=5 group=128 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=5 group=128 m=2048 n=512 k=512
+qmm dtype=bfloat16 bits=6 group=128 m=1 n=96 k=512
+qmm dtype=float16 bits=6 group=128 m=1 n=96 k=512
+qmm dtype=float32 bits=6 group=128 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=6 group=128 m=2048 n=512 k=512
+qmm dtype=bfloat16 bits=8 group=128 m=1 n=96 k=512
+qmm dtype=float16 bits=8 group=128 m=1 n=96 k=512
+qmm dtype=float32 bits=8 group=128 m=1 n=96 k=512
+qmm dtype=bfloat16 bits=8 group=128 m=2048 n=512 k=512
+matmul dtype=bfloat16 m=1 n=1 k=64
+matmul dtype=bfloat16 m=1 n=32 k=512
+matmul dtype=bfloat16 m=1 n=100 k=2560
+matmul dtype=bfloat16 m=1 n=2560 k=2560
+matmul dtype=bfloat16 m=2 n=100 k=512
+matmul dtype=bfloat16 m=2 n=512 k=2560
+matmul dtype=bfloat16 m=33 n=32 k=64
+matmul dtype=bfloat16 m=33 n=100 k=512
+matmul dtype=bfloat16 m=33 n=2560 k=2560
+matmul dtype=bfloat16 m=700 n=512 k=512
+matmul dtype=bfloat16 m=700 n=100 k=2560
+matmul dtype=bfloat16 m=2048 n=2560 k=2560
+matmul dtype=float16 m=1 n=1 k=64
+matmul dtype=float16 m=1 n=32 k=512
+matmul dtype=float16 m=1 n=100 k=2560
+matmul dtype=float16 m=1 n=2560 k=2560
+matmul dtype=float16 m=2 n=100 k=512
+matmul dtype=float16 m=2 n=512 k=2560
+matmul dtype=float16 m=33 n=32 k=64
+matmul dtype=float16 m=33 n=100 k=512
+matmul dtype=float16 m=33 n=2560 k=2560
+matmul dtype=float16 m=700 n=512 k=512
+matmul dtype=float16 m=700 n=100 k=2560
+matmul dtype=float16 m=2048 n=2560 k=2560
+matmul dtype=float32 m=1 n=1 k=64
+matmul dtype=float32 m=1 n=32 k=512
+matmul dtype=float32 m=1 n=100 k=2560
+matmul dtype=float32 m=1 n=2560 k=2560
+matmul dtype=float32 m=2 n=100 k=512
+matmul dtype=float32 m=2 n=512 k=2560
+matmul dtype=float32 m=33 n=32 k=64
+matmul dtype=float32 m=33 n=100 k=512
+matmul dtype=float32 m=33 n=2560 k=2560
+matmul dtype=float32 m=700 n=512 k=512
+matmul dtype=float32 m=700 n=100 k=2560
+matmul dtype=float32 m=2048 n=2560 k=2560
+sdpa dtype=bfloat16 dim=64 heads=8 kv=8 q=1 keys=1 mask=none
+sdpa dtype=bfloat16 dim=64 heads=8 kv=4 q=1 keys=1024 mask=causal
+sdpa dtype=bfloat16 dim=96 heads=16 kv=2 q=1 keys=1024 mask=bool
+sdpa dtype=bfloat16 dim=128 heads=28 kv=4 q=1 keys=4097 mask=none
+sdpa dtype=bfloat16 dim=128 heads=8 kv=4 q=1 keys=4097 mask=causal
+sdpa dtype=bfloat16 dim=128 heads=16 kv=2 q=1 keys=17001 mask=none
+sdpa dtype=bfloat16 dim=256 heads=8 kv=4 q=1 keys=1024 mask=float
+sdpa dtype=bfloat16 dim=256 heads=28 kv=4 q=1 keys=17001 mask=causal
+sdpa dtype=bfloat16 dim=64 heads=8 kv=8 q=2 keys=1025 mask=none
+sdpa dtype=bfloat16 dim=128 heads=8 kv=4 q=8 keys=1031 mask=causal
+sdpa dtype=bfloat16 dim=128 heads=16 kv=2 q=9 keys=1032 mask=causal
+sdpa dtype=bfloat16 dim=256 heads=8 kv=4 q=8 keys=8 mask=bool
+sdpa dtype=bfloat16 dim=96 heads=28 kv=4 q=9 keys=9 mask=float
+sdpa dtype=bfloat16 dim=64 heads=8 kv=8 q=64 keys=64 mask=causal
+sdpa dtype=bfloat16 dim=96 heads=8 kv=4 q=64 keys=1087 mask=bool
+sdpa dtype=bfloat16 dim=128 heads=28 kv=4 q=512 keys=512 mask=causal
+sdpa dtype=bfloat16 dim=128 heads=8 kv=4 q=700 keys=1723 mask=float
+sdpa dtype=bfloat16 dim=256 heads=16 kv=2 q=1024 keys=1024 mask=causal
+sdpa dtype=bfloat16 dim=256 heads=8 kv=4 q=2048 keys=3071 mask=bool
+sdpa dtype=bfloat16 dim=128 heads=8 kv=8 q=2048 keys=2048 mask=causal
+sdpa dtype=float16 dim=64 heads=8 kv=8 q=1 keys=1 mask=none
+sdpa dtype=float16 dim=64 heads=8 kv=4 q=1 keys=1024 mask=causal
+sdpa dtype=float16 dim=96 heads=16 kv=2 q=1 keys=1024 mask=bool
+sdpa dtype=float16 dim=128 heads=28 kv=4 q=1 keys=4097 mask=none
+sdpa dtype=float16 dim=128 heads=8 kv=4 q=1 keys=4097 mask=causal
+sdpa dtype=float16 dim=128 heads=16 kv=2 q=1 keys=17001 mask=none
+sdpa dtype=float16 dim=256 heads=8 kv=4 q=1 keys=1024 mask=float
+sdpa dtype=float16 dim=256 heads=28 kv=4 q=1 keys=17001 mask=causal
+sdpa dtype=float16 dim=64 heads=8 kv=8 q=2 keys=1025 mask=none
+sdpa dtype=float16 dim=128 heads=8 kv=4 q=8 keys=1031 mask=causal
+sdpa dtype=float16 dim=128 heads=16 kv=2 q=9 keys=1032 mask=causal
+sdpa dtype=float16 dim=256 heads=8 kv=4 q=8 keys=8 mask=bool
+sdpa dtype=float16 dim=96 heads=28 kv=4 q=9 keys=9 mask=float
+sdpa dtype=float16 dim=64 heads=8 kv=8 q=64 keys=64 mask=causal
+sdpa dtype=float16 dim=96 heads=8 kv=4 q=64 keys=1087 mask=bool
+sdpa dtype=float16 dim=128 heads=28 kv=4 q=512 keys=512 mask=causal
+sdpa dtype=float16 dim=128 heads=8 kv=4 q=700 keys=1723 mask=float
+sdpa dtype=float32 dim=64 heads=8 kv=8 q=1 keys=1 mask=none
+sdpa dtype=float32 dim=64 heads=8 kv=4 q=1 keys=1024 mask=causal
+sdpa dtype=float32 dim=96 heads=16 kv=2 q=1 keys=1024 mask=bool
+sdpa dtype=float32 dim=128 heads=28 kv=4 q=1 keys=4097 mask=none
+sdpa dtype=float32 dim=128 heads=8 kv=4 q=1 keys=4097 mask=causal
+sdpa dtype=float32 dim=128 heads=16 kv=2 q=1 keys=17001 mask=none
+sdpa dtype=float32 dim=256 heads=8 kv=4 q=1 keys=1024 mask=float
+sdpa dtype=float32 dim=256 heads=28 kv=4 q=1 keys=17001 mask=causal
+sdpa dtype=float32 dim=64 heads=8 kv=8 q=2 keys=1025 mask=none
+sdpa dtype=float32 dim=128 heads=8 kv=4 q=8 keys=1031 mask=causal
+sdpa dtype=float32 dim=128 heads=16 kv=2 q=9 keys=1032 mask=causal
+sdpa dtype=float32 dim=256 heads=8 kv=4 q=8 keys=8 mask=bool
+sdpa dtype=float32 dim=96 heads=28 kv=4 q=9 keys=9 mask=float
+sdpa dtype=float32 dim=64 heads=8 kv=8 q=64 keys=64 mask=causal
+sdpa dtype=float32 dim=96 heads=8 kv=4 q=64 keys=1087 mask=bool
+sdpa dtype=float32 dim=128 heads=28 kv=4 q=512 keys=512 mask=causal
+sdpa dtype=float32 dim=128 heads=8 kv=4 q=700 keys=1723 mask=float
+rope dtype=bfloat16 dim=64 q=1 offset=0 freqs=False
+rope dtype=bfloat16 dim=64 q=700 offset=5000 freqs=True
+rope dtype=bfloat16 dim=128 q=1 offset=5000 freqs=False
+rope dtype=bfloat16 dim=128 q=2048 offset=0 freqs=True
+rope dtype=bfloat16 dim=256 q=1 offset=0 freqs=True
+rope dtype=bfloat16 dim=256 q=700 offset=5000 freqs=False
+rope dtype=float16 dim=64 q=1 offset=0 freqs=False
+rope dtype=float16 dim=64 q=700 offset=5000 freqs=True
+rope dtype=float16 dim=128 q=1 offset=5000 freqs=False
+rope dtype=float16 dim=128 q=2048 offset=0 freqs=True
+rope dtype=float16 dim=256 q=1 offset=0 freqs=True
+rope dtype=float16 dim=256 q=700 offset=5000 freqs=False
+rope dtype=float32 dim=64 q=1 offset=0 freqs=False
+rope dtype=float32 dim=64 q=700 offset=5000 freqs=True
+rope dtype=float32 dim=128 q=1 offset=5000 freqs=False
+rope dtype=float32 dim=128 q=2048 offset=0 freqs=True
+rope dtype=float32 dim=256 q=1 offset=0 freqs=True
+rope dtype=float32 dim=256 q=700 offset=5000 freqs=False
+rms_norm dtype=bfloat16 rows=1 n=100
+rms_norm dtype=bfloat16 rows=1 n=10240
+rms_norm dtype=bfloat16 rows=700 n=512
+rms_norm dtype=bfloat16 rows=700 n=2560
+rms_norm dtype=float16 rows=1 n=100
+rms_norm dtype=float16 rows=1 n=10240
+rms_norm dtype=float16 rows=700 n=512
+rms_norm dtype=float16 rows=700 n=2560
+rms_norm dtype=float32 rows=1 n=100
+rms_norm dtype=float32 rows=1 n=10240
+rms_norm dtype=float32 rows=700 n=512
+rms_norm dtype=float32 rows=700 n=2560
+softmax dtype=bfloat16 rows=1 n=100
+softmax dtype=bfloat16 rows=1 n=10240
+softmax dtype=bfloat16 rows=700 n=512
+softmax dtype=bfloat16 rows=700 n=2560
+softmax dtype=float16 rows=1 n=100
+softmax dtype=float16 rows=1 n=10240
+softmax dtype=float16 rows=700 n=512
+softmax dtype=float16 rows=700 n=2560
+softmax dtype=float32 rows=1 n=100
+softmax dtype=float32 rows=1 n=10240
+softmax dtype=float32 rows=700 n=512
+softmax dtype=float32 rows=700 n=2560
+softmax_precise dtype=bfloat16 rows=1 n=100
+softmax_precise dtype=bfloat16 rows=1 n=10240
+softmax_precise dtype=bfloat16 rows=700 n=512
+softmax_precise dtype=bfloat16 rows=700 n=2560
+softmax_precise dtype=float16 rows=1 n=100
+softmax_precise dtype=float16 rows=1 n=10240
+softmax_precise dtype=float16 rows=700 n=512
+softmax_precise dtype=float16 rows=700 n=2560
+softmax_precise dtype=float32 rows=1 n=100
+softmax_precise dtype=float32 rows=1 n=10240
+softmax_precise dtype=float32 rows=700 n=512
+softmax_precise dtype=float32 rows=700 n=2560
+logsumexp dtype=bfloat16 rows=1 n=100
+logsumexp dtype=bfloat16 rows=1 n=10240
+logsumexp dtype=bfloat16 rows=700 n=512
+logsumexp dtype=bfloat16 rows=700 n=2560
+logsumexp dtype=float16 rows=1 n=100
+logsumexp dtype=float16 rows=1 n=10240
+logsumexp dtype=float16 rows=700 n=512
+logsumexp dtype=float16 rows=700 n=2560
+logsumexp dtype=float32 rows=1 n=100
+logsumexp dtype=float32 rows=1 n=10240
+logsumexp dtype=float32 rows=700 n=512
+logsumexp dtype=float32 rows=700 n=2560
+argmax dtype=bfloat16 rows=1 n=100
+argmax dtype=bfloat16 rows=1 n=10240
+argmax dtype=bfloat16 rows=700 n=512
+argmax dtype=bfloat16 rows=700 n=2560
+argmax dtype=float16 rows=1 n=100
+argmax dtype=float16 rows=1 n=10240
+argmax dtype=float16 rows=700 n=512
+argmax dtype=float16 rows=700 n=2560
+argmax dtype=float32 rows=1 n=100
+argmax dtype=float32 rows=1 n=10240
+argmax dtype=float32 rows=700 n=512
+argmax dtype=float32 rows=700 n=2560
+sum dtype=bfloat16 rows=1 n=100
+sum dtype=bfloat16 rows=1 n=10240
+sum dtype=bfloat16 rows=700 n=512
+sum dtype=bfloat16 rows=700 n=2560
+sum dtype=float16 rows=1 n=100
+sum dtype=float16 rows=1 n=10240
+sum dtype=float16 rows=700 n=512
+sum dtype=float16 rows=700 n=2560
+sum dtype=float32 rows=1 n=100
+sum dtype=float32 rows=1 n=10240
+sum dtype=float32 rows=700 n=512
+sum dtype=float32 rows=700 n=2560
+mean dtype=bfloat16 rows=1 n=100
+mean dtype=bfloat16 rows=1 n=10240
+mean dtype=bfloat16 rows=700 n=512
+mean dtype=bfloat16 rows=700 n=2560
+mean dtype=float16 rows=1 n=100
+mean dtype=float16 rows=1 n=10240
+mean dtype=float16 rows=700 n=512
+mean dtype=float16 rows=700 n=2560
+mean dtype=float32 rows=1 n=100
+mean dtype=float32 rows=1 n=10240
+mean dtype=float32 rows=700 n=512
+mean dtype=float32 rows=700 n=2560
+max dtype=bfloat16 rows=1 n=100
+max dtype=bfloat16 rows=1 n=10240
+max dtype=bfloat16 rows=700 n=512
+max dtype=bfloat16 rows=700 n=2560
+max dtype=float16 rows=1 n=100
+max dtype=float16 rows=1 n=10240
+max dtype=float16 rows=700 n=512
+max dtype=float16 rows=700 n=2560
+max dtype=float32 rows=1 n=100
+max dtype=float32 rows=1 n=10240
+max dtype=float32 rows=700 n=512
+max dtype=float32 rows=700 n=2560
+tanh dtype=bfloat16 rows=1 n=100
+tanh dtype=bfloat16 rows=700 n=2560
+tanh dtype=bfloat16 rows=1 n=10240
+tanh dtype=float16 rows=1 n=100
+tanh dtype=float16 rows=700 n=2560
+tanh dtype=float16 rows=1 n=10240
+tanh dtype=float32 rows=1 n=100
+tanh dtype=float32 rows=700 n=2560
+tanh dtype=float32 rows=1 n=10240
+sigmoid dtype=bfloat16 rows=1 n=100
+sigmoid dtype=bfloat16 rows=700 n=2560
+sigmoid dtype=bfloat16 rows=1 n=10240
+sigmoid dtype=float16 rows=1 n=100
+sigmoid dtype=float16 rows=700 n=2560
+sigmoid dtype=float16 rows=1 n=10240
+sigmoid dtype=float32 rows=1 n=100
+sigmoid dtype=float32 rows=700 n=2560
+sigmoid dtype=float32 rows=1 n=10240
+exp dtype=bfloat16 rows=1 n=100
+exp dtype=bfloat16 rows=700 n=2560
+exp dtype=bfloat16 rows=1 n=10240
+exp dtype=float16 rows=1 n=100
+exp dtype=float16 rows=700 n=2560
+exp dtype=float16 rows=1 n=10240
+exp dtype=float32 rows=1 n=100
+exp dtype=float32 rows=700 n=2560
+exp dtype=float32 rows=1 n=10240
+log dtype=bfloat16 rows=1 n=100
+log dtype=bfloat16 rows=700 n=2560
+log dtype=bfloat16 rows=1 n=10240
+log dtype=float16 rows=1 n=100
+log dtype=float16 rows=700 n=2560
+log dtype=float16 rows=1 n=10240
+log dtype=float32 rows=1 n=100
+log dtype=float32 rows=700 n=2560
+log dtype=float32 rows=1 n=10240
+sqrt dtype=bfloat16 rows=1 n=100
+sqrt dtype=bfloat16 rows=700 n=2560
+sqrt dtype=bfloat16 rows=1 n=10240
+sqrt dtype=float16 rows=1 n=100
+sqrt dtype=float16 rows=700 n=2560
+sqrt dtype=float16 rows=1 n=10240
+sqrt dtype=float32 rows=1 n=100
+sqrt dtype=float32 rows=700 n=2560
+sqrt dtype=float32 rows=1 n=10240
+add dtype=bfloat16 rows=700 n=2560 form=vs
+add dtype=bfloat16 rows=1 n=10240 form=sv
+add dtype=bfloat16 rows=700 n=2560 form=vv
+add dtype=bfloat16 rows=700 n=100 form=row
+add dtype=bfloat16 rows=700 n=2560 form=odd
+add dtype=float16 rows=700 n=2560 form=vs
+add dtype=float16 rows=1 n=10240 form=sv
+add dtype=float16 rows=700 n=2560 form=vv
+add dtype=float16 rows=700 n=100 form=row
+add dtype=float16 rows=700 n=2560 form=odd
+add dtype=float32 rows=700 n=2560 form=vs
+add dtype=float32 rows=1 n=10240 form=sv
+add dtype=float32 rows=700 n=2560 form=vv
+add dtype=float32 rows=700 n=100 form=row
+add dtype=float32 rows=700 n=2560 form=odd
+multiply dtype=bfloat16 rows=700 n=2560 form=vs
+multiply dtype=bfloat16 rows=1 n=10240 form=sv
+multiply dtype=bfloat16 rows=700 n=2560 form=vv
+multiply dtype=bfloat16 rows=700 n=100 form=row
+multiply dtype=bfloat16 rows=700 n=2560 form=odd
+multiply dtype=float16 rows=700 n=2560 form=vs
+multiply dtype=float16 rows=1 n=10240 form=sv
+multiply dtype=float16 rows=700 n=2560 form=vv
+multiply dtype=float16 rows=700 n=100 form=row
+multiply dtype=float16 rows=700 n=2560 form=odd
+multiply dtype=float32 rows=700 n=2560 form=vs
+multiply dtype=float32 rows=1 n=10240 form=sv
+multiply dtype=float32 rows=700 n=2560 form=vv
+multiply dtype=float32 rows=700 n=100 form=row
+multiply dtype=float32 rows=700 n=2560 form=odd
+subtract dtype=bfloat16 rows=700 n=2560 form=vs
+subtract dtype=bfloat16 rows=1 n=10240 form=sv
+subtract dtype=bfloat16 rows=700 n=2560 form=vv
+subtract dtype=bfloat16 rows=700 n=100 form=row
+subtract dtype=bfloat16 rows=700 n=2560 form=odd
+subtract dtype=float16 rows=700 n=2560 form=vs
+subtract dtype=float16 rows=1 n=10240 form=sv
+subtract dtype=float16 rows=700 n=2560 form=vv
+subtract dtype=float16 rows=700 n=100 form=row
+subtract dtype=float16 rows=700 n=2560 form=odd
+subtract dtype=float32 rows=700 n=2560 form=vs
+subtract dtype=float32 rows=1 n=10240 form=sv
+subtract dtype=float32 rows=700 n=2560 form=vv
+subtract dtype=float32 rows=700 n=100 form=row
+subtract dtype=float32 rows=700 n=2560 form=odd
+divide dtype=bfloat16 rows=700 n=2560 form=vs
+divide dtype=bfloat16 rows=1 n=10240 form=sv
+divide dtype=bfloat16 rows=700 n=2560 form=vv
+divide dtype=bfloat16 rows=700 n=100 form=row
+divide dtype=bfloat16 rows=700 n=2560 form=odd
+divide dtype=float16 rows=700 n=2560 form=vs
+divide dtype=float16 rows=1 n=10240 form=sv
+divide dtype=float16 rows=700 n=2560 form=vv
+divide dtype=float16 rows=700 n=100 form=row
+divide dtype=float16 rows=700 n=2560 form=odd
+divide dtype=float32 rows=700 n=2560 form=vs
+divide dtype=float32 rows=1 n=10240 form=sv
+divide dtype=float32 rows=700 n=2560 form=vv
+divide dtype=float32 rows=700 n=100 form=row
+divide dtype=float32 rows=700 n=2560 form=odd
+maximum dtype=bfloat16 rows=700 n=2560 form=vs
+maximum dtype=bfloat16 rows=1 n=10240 form=sv
+maximum dtype=bfloat16 rows=700 n=2560 form=vv
+maximum dtype=bfloat16 rows=700 n=100 form=row
+maximum dtype=bfloat16 rows=700 n=2560 form=odd
+maximum dtype=float16 rows=700 n=2560 form=vs
+maximum dtype=float16 rows=1 n=10240 form=sv
+maximum dtype=float16 rows=700 n=2560 form=vv
+maximum dtype=float16 rows=700 n=100 form=row
+maximum dtype=float16 rows=700 n=2560 form=odd
+maximum dtype=float32 rows=700 n=2560 form=vs
+maximum dtype=float32 rows=1 n=10240 form=sv
+maximum dtype=float32 rows=700 n=2560 form=vv
+maximum dtype=float32 rows=700 n=100 form=row
+maximum dtype=float32 rows=700 n=2560 form=odd
+minimum dtype=bfloat16 rows=700 n=2560 form=vs
+minimum dtype=bfloat16 rows=1 n=10240 form=sv
+minimum dtype=bfloat16 rows=700 n=2560 form=vv
+minimum dtype=bfloat16 rows=700 n=100 form=row
+minimum dtype=bfloat16 rows=700 n=2560 form=odd
+minimum dtype=float16 rows=700 n=2560 form=vs
+minimum dtype=float16 rows=1 n=10240 form=sv
+minimum dtype=float16 rows=700 n=2560 form=vv
+minimum dtype=float16 rows=700 n=100 form=row
+minimum dtype=float16 rows=700 n=2560 form=odd
+minimum dtype=float32 rows=700 n=2560 form=vs
+minimum dtype=float32 rows=1 n=10240 form=sv
+minimum dtype=float32 rows=700 n=2560 form=vv
+minimum dtype=float32 rows=700 n=100 form=row
+minimum dtype=float32 rows=700 n=2560 form=odd
+power dtype=bfloat16 rows=700 n=2560 form=vs
+power dtype=bfloat16 rows=1 n=10240 form=sv
+power dtype=bfloat16 rows=700 n=2560 form=vv
+power dtype=bfloat16 rows=700 n=100 form=row
+power dtype=bfloat16 rows=700 n=2560 form=odd
+power dtype=float16 rows=700 n=2560 form=vs
+power dtype=float16 rows=1 n=10240 form=sv
+power dtype=float16 rows=700 n=2560 form=vv
+power dtype=float16 rows=700 n=100 form=row
+power dtype=float16 rows=700 n=2560 form=odd
+power dtype=float32 rows=700 n=2560 form=vs
+power dtype=float32 rows=1 n=10240 form=sv
+power dtype=float32 rows=700 n=2560 form=vv
+power dtype=float32 rows=700 n=100 form=row
+power dtype=float32 rows=700 n=2560 form=odd

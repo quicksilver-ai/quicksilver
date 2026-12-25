@@ -352,7 +352,7 @@ jobs:
           git -C "$RUNNER_TEMP/mlx-c" checkout --detach FETCH_HEAD
           scripts/ci/run-test scripts/check-mlx-abi.sh "$RUNNER_TEMP/mlx-c"
           check_jit_alive
-          clang -std=c11 -Wall -Werror -fsyntax-only -I"$RUNNER_TEMP/mlx-c" scripts/metal-inference.c scripts/math-order.c
+          clang -std=c11 -Wall -Werror -fsyntax-only -I"$RUNNER_TEMP/mlx-c" scripts/metal-inference.c scripts/math-order.c scripts/abi/sweep-selection.c
           python3 scripts/abi/parity.py --compile "$RUNNER_TEMP/mlx-c"
           scripts/ci/run-test scripts/abi/test-check-model.py -v
           scripts/ci/run-test scripts/abi/test-opdiff.py -v
@@ -400,6 +400,7 @@ jobs:
           fi
           python3 scripts/abi/parity.py "${parity_args[@]+"${parity_args[@]}"}" "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"
           QUICKSILVER_MATH_ORDER=mlx scripts/ci/run-test scripts/check-math-order.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle/lib"
+          scripts/ci/run-test scripts/check-sweep-selection.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle/lib" "$PWD/zig-out/lib"
 
       - name: Verify MLX parity gate-runner receipts
         if: ${{ !cancelled() && steps.build-lib-mlx.outcome == 'success' && steps.verify-mlx-wheel.outcome == 'success' }}

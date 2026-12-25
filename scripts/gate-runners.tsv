@@ -32,6 +32,7 @@ scripts/check-mlx-abi.sh	ci:ci.yml:macos-ci:parity	always	metal	-
 scripts/check-mlx-stock-metal.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/check-package-graph.sh	ci:ci.yml:macos-ci:package-graph,ci:ci.yml:portable-tests-linux:package-graph	always	ci	-
 scripts/check-qpk-recovery.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/check-sweep-selection.sh	ci:ci.yml:macos-ci:parity	always	metal	-
 scripts/check-workflow-pipefail.rb	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/ci/check-compat-suites.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:static-checks-linux	always	ci	-
 scripts/ci/check-package-graph-trigger.py	ci:ci.yml:pr-fast-gate	pull_request	ci	-
