@@ -2791,11 +2791,12 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         try std.testing.expectEqual(qs.qsenv.MathOrder.mlx, cfg1.get(.math_order));
         try std.testing.expectEqual(@as(u64, 128), cfg1.get(.warm_pool_mb));
         try std.testing.expectEqual(true, cfg1.get(.trace_cuda));
-        try std.testing.expectEqual(@as(usize, 2), memo.rms_formula.len);
-        try std.testing.expectEqual(@as(u32, 128), memo.rms_formula.rules[0].limit);
-        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.rules[0].threads);
-        try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), memo.rms_formula.rules[1].limit);
-        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.rules[1].threads);
+        const rms = try memo.loadedRmsFormula();
+        try std.testing.expectEqual(@as(usize, 2), rms.len);
+        try std.testing.expectEqual(@as(u32, 128), rms.rules[0].limit);
+        try std.testing.expectEqual(@as(u32, 64), rms.rules[0].threads);
+        try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), rms.rules[1].limit);
+        try std.testing.expectEqual(@as(u32, 256), rms.rules[1].threads);
 
         const cfg2 = try memo.loadFromLookup(&env, CountingEnv.lookup);
         try std.testing.expectEqual(cfg1.get(.math_order), cfg2.get(.math_order));

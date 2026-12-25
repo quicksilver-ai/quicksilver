@@ -343,6 +343,7 @@ test {
     _ = mlx.host_view;
     _ = mlx.compile_kernel;
     _ = mlx.compile_trace;
+    _ = mlx.fusion_match;
     _ = mlx_nax_qmm;
     _ = mlx_nax_gemm;
     _ = ops;

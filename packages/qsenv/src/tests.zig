@@ -327,7 +327,8 @@ test "qsenv.formatEnvError (item 36): CLI full value and C ABI 96-char cut share
     try qsenv.formatEnvError(&cabi_aw.writer, diag, 96);
 
     var memo: qsenv.Memo(.libquicksilver) = .{};
-    memo.fail(diag);
+    const bad: SingleVarLookup = .{ .key = qsenv.name(.cuda_rms_threads), .val = &long_val };
+    try std.testing.expectError(error.InvalidEnvValue, memo.loadFromLookup(bad, SingleVarLookup.lookup));
     try std.testing.expectEqualStrings(cabi_aw.written(), memo.lastError());
 
     const expected_cli = try std.fmt.allocPrint(

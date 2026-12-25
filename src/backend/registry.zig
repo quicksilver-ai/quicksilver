@@ -500,6 +500,12 @@ var g_c_vtables: [NUM_KINDS]QsBackendVTable = @splat(std.mem.zeroes(QsBackendVTa
 var g_c_vtable_loaded: [NUM_KINDS]std.atomic.Value(bool) = @splat(.init(false));
 var g_dl_handles: [NUM_KINDS]?*anyopaque = @splat(null);
 var g_registered_vtables: [NUM_KINDS]?*const VTable = @splat(null);
+var g_load_count: std.atomic.Value(u32) = .init(0);
+
+/// How many plugins loaded so far. What was refused before the last one can be possible now.
+pub fn loadCount() u32 {
+    return g_load_count.load(.acquire);
+}
 
 pub const MAX_DISCOVERY_DIAG_BYTES = 512;
 
@@ -665,6 +671,7 @@ fn commitLoadedVTableLocked(kind: BackendKind, c_vt_copy: *const QsBackendVTable
     g_registered_vtables[idx] = dyn_vt;
     if (handle) |h| g_dl_handles[idx] = h;
     clearKindFailureLocked(kind);
+    _ = g_load_count.fetchAdd(1, .release);
 }
 
 fn recordLoadFailureWithDiag(kind: ?BackendKind, diag_text: []const u8, err: Error) void {
