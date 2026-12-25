@@ -24,6 +24,7 @@ scripts/ci/run-test scripts/test-qpk-device-profile.sh
 scripts/ci/run-test scripts/test-tag-qpk-packages.sh
 scripts/ci/run-test scripts/test-qpk-notices-symlink.sh "$qpk"
 scripts/ci/run-test scripts/test-qpk-argv.sh "$qpk"
+scripts/ci/run-test scripts/test-qpk-inspect.sh "$qpk"
 scripts/ci/run-test scripts/test-qpk-boundary.sh "$qpk"
 scripts/ci/run-test scripts/test-qpk-optional-read-class.sh "$qpk"
 scripts/ci/run-test scripts/test-package-qpk.sh

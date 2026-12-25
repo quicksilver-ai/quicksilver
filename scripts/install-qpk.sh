@@ -1,10 +1,15 @@
-#!/usr/bin/env bash
-# Usage: QPK_RELEASE_KEY=/trusted/publisher.pem scripts/install-qpk.sh --version 0.6.0 [--from-source]
+#!/bin/sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+#        scripts/install-qpk.sh [--version X.Y.Z] [--from-source] [--no-modify-path]
 #        scripts/install-qpk.sh --recover
 # The installer pins the publisher public key SPKI SHA-256 in-repo.
 # --release-dir DIR uses an offline copy of the same signed release.
 # QPK_RELEASE_KEY_SHA256 overrides the pinned fingerprint only with --release-dir.
-set -euo pipefail
+set -eu
+if ! command -v python3 >/dev/null 2>&1 || { [ "$(uname -s)" = "Darwin" ] && [ "$(command -v python3)" = "/usr/bin/python3" ] && ! xcode-select -p >/dev/null 2>&1; }; then
+  printf 'install-qpk.sh: python3 is required. On macOS run: xcode-select --install (or install Python 3) and re-run.\n' >&2
+  exit 1
+fi
 exec python3 -I - "$@" <<'PY'
 import argparse, errno, fcntl, hashlib, json, os, platform, re, secrets, shutil, subprocess, tarfile, tempfile
 from pathlib import Path
@@ -13,17 +18,14 @@ parser = argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('--version')
 parser.add_argument('--release-dir', type=Path)
 parser.add_argument('--from-source', action='store_true')
+parser.add_argument('--no-modify-path', action='store_true')
 parser.add_argument('--recover', action='store_true')
 args = parser.parse_args()
 if args.recover:
-    if args.version or args.from_source or args.release_dir:
+    if args.version or args.from_source or args.release_dir or args.no_modify_path:
         parser.error('--recover cannot be combined with install options')
-else:
-    if not args.version:
-        parser.error('--version is required unless --recover is passed')
-    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', args.version):
-        parser.error('expected --version X.Y.Z')
-version = args.version
+elif args.version and not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', args.version):
+    parser.error('expected --version X.Y.Z')
 target = platform.system().lower() + '-' + {'aarch64':'arm64'}.get(platform.machine(), platform.machine())
 if target not in ('darwin-arm64', 'linux-arm64', 'linux-x86_64'):
     parser.error('unsupported platform ' + target)
@@ -31,6 +33,8 @@ dest = Path(os.getenv('QPK_INSTALL_DIR') or Path.home()/'.local/bin').resolve()
 repo = 'quicksilver-ai/quicksilver'
 tools = ('qpk', 'quickdevice')
 zig_version = '0.17.1'
+env_no_modify_path = os.getenv('QPK_NO_MODIFY_PATH', '').strip().lower() not in ('', '0', 'false', 'no')
+modify_path = not (args.no_modify_path or env_no_modify_path)
 valid_faults = ('between_tool_renames', 'before_current_swap', 'after_current_swap')
 fault_point = os.getenv('QPK_INSTALL_FAULT')
 if fault_point is not None:
@@ -42,11 +46,86 @@ if fault_point is not None:
 # SHA-256 of the publisher public key SubjectPublicKeyInfo (DER):
 #   openssl pkey -pubin -in release.pem -outform DER | shasum -a 256
 pinned_key_sha256 = '7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f'
+
+releases_json_dir_env = os.getenv('QPK_RELEASES_JSON_DIR')
+if releases_json_dir_env is not None and not args.release_dir:
+    parser.error('QPK_RELEASES_JSON_DIR is only permitted with --release-dir')
+
+def select_latest_qpk_version(pages):
+    best = None
+    for releases in pages:
+        if not isinstance(releases, list):
+            raise SystemExit('unexpected GitHub releases response')
+        for rel in releases:
+            if not isinstance(rel, dict) or rel.get('draft') or rel.get('prerelease'):
+                continue
+            raw_tag = rel.get('tag_name')
+            m = re.fullmatch(r'qpk-v([0-9]+)\.([0-9]+)\.([0-9]+)', raw_tag) if isinstance(raw_tag, str) else None
+            if not m:
+                continue
+            key_tuple = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            if best is None or key_tuple > best[0]:
+                best = (key_tuple, f'{m.group(1)}.{m.group(2)}.{m.group(3)}')
+    if best is None:
+        raise SystemExit(f'no published qpk-v* release found in {repo}')
+    return best[1]
+
+def resolve_latest_version():
+    max_pages = 10
+    if releases_json_dir_env is not None:
+        fixture_dir = Path(releases_json_dir_env)
+        pages = []
+        for page_num in range(1, max_pages + 1):
+            page_path = fixture_dir/f'page-{page_num}.json'
+            if not page_path.is_file():
+                break
+            releases = json.loads(page_path.read_text(encoding='utf-8'))
+            if not isinstance(releases, list):
+                raise SystemExit('unexpected GitHub releases response')
+            if not releases:
+                break
+            pages.append(releases)
+        return select_latest_qpk_version(pages)
+    if args.release_dir:
+        prov_path = args.release_dir/'provenance.json'
+        if not prov_path.is_file():
+            raise SystemExit('missing provenance.json in release dir; pass --version X.Y.Z')
+        try:
+            prov = json.loads(prov_path.read_text(encoding='utf-8'))
+        except Exception as exc:
+            raise SystemExit('invalid provenance.json in release dir') from exc
+        raw_tag = prov.get('tag')
+        m = re.fullmatch(r'qpk-v([0-9]+\.[0-9]+\.[0-9]+)', raw_tag) if isinstance(raw_tag, str) else None
+        if not m:
+            raise SystemExit('invalid release tag in provenance.json')
+        return m.group(1)
+    pages = []
+    for page_num in range(1, max_pages + 1):
+        api_url = f'https://api.github.com/repos/{repo}/releases?per_page=100&page={page_num}'
+        raw = subprocess.check_output(
+            [
+                'curl', '-q', '-fsSL', '--proto', '=https', '--retry', '2',
+                '-H', 'Accept: application/vnd.github+json',
+                '-H', 'User-Agent: qpk-installer',
+                api_url,
+            ],
+            text=True,
+        )
+        releases = json.loads(raw)
+        if not isinstance(releases, list):
+            raise SystemExit('unexpected GitHub releases response')
+        if not releases:
+            break
+        pages.append(releases)
+        if len(releases) < 100:
+            break
+    return select_latest_qpk_version(pages)
+
+version = None
+tag = None
+explicit_key = None
+expected_key_sha256 = pinned_key_sha256
 if not args.recover:
-    key = Path(os.getenv('QPK_RELEASE_KEY') or Path.home()/'.config/qpk/release.pem')
-    if not key.is_file():
-        parser.error('set QPK_RELEASE_KEY to an independently trusted publisher public PEM')
-    tag = 'qpk-v' + version
     key_pin_override = os.getenv('QPK_RELEASE_KEY_SHA256')
     if key_pin_override is not None:
         if not re.fullmatch(r'[0-9a-f]{64}', key_pin_override):
@@ -54,8 +133,17 @@ if not args.recover:
         if key_pin_override != pinned_key_sha256 and not args.release_dir:
             parser.error('QPK_RELEASE_KEY_SHA256 override is only permitted with --release-dir')
         expected_key_sha256 = key_pin_override
+    env_key = os.getenv('QPK_RELEASE_KEY')
+    if env_key:
+        explicit_key = Path(env_key)
+        if not explicit_key.is_file():
+            parser.error('QPK_RELEASE_KEY does not point to an existing file: ' + env_key)
     else:
-        expected_key_sha256 = pinned_key_sha256
+        default_key = Path.home()/'.config/qpk/release.pem'
+        if default_key.is_file():
+            explicit_key = default_key
+    version = args.version or resolve_latest_version()
+    tag = 'qpk-v' + version
 
 def verify_publisher_key(key_path):
     resolved = str(key_path.resolve())
@@ -404,6 +492,185 @@ def activate():
             recover_journal()
             raise
 
+def write_text_atomic_if_changed(path, text, mode=0o644):
+    if path.is_file() and not path.is_symlink():
+        try:
+            if path.read_text(encoding='utf-8') == text:
+                return False
+        except OSError:
+            pass
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp')
+    try:
+        with open(tmp, 'w', encoding='utf-8') as out:
+            out.write(text)
+            out.flush()
+            sync_fd(out.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        fsync_path(path.parent, is_dir=True)
+        return True
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+
+def sh_single_quote(value):
+    return "'" + value.replace("'", "'\\''") + "'"
+
+def fish_single_quote(value):
+    return "'" + value.replace('\\', '\\\\').replace("'", "\\'") + "'"
+
+def sh_double_quote_inner(value):
+    return (
+        value.replace('\\', '\\\\')
+        .replace('"', '\\"')
+        .replace('$', '\\$')
+        .replace('`', '\\`')
+    )
+
+def write_env_files():
+    dest_str = str(dest)
+    sh_q = sh_single_quote(dest_str)
+    posix_env = (
+        '#!/bin/sh\n'
+        '# Add Quickpack bin directory to PATH if not already present.\n'
+        'case ":${PATH:-}:" in\n'
+        f'    *:{sh_q}:*)\n'
+        '        ;;\n'
+        '    *)\n'
+        f'        export PATH={sh_q}${{PATH:+:$PATH}}\n'
+        '        ;;\n'
+        'esac\n'
+    )
+    fish_q = fish_single_quote(dest_str)
+    fish_env = (
+        '# Add Quickpack bin directory to PATH if not already present.\n'
+        f'if not contains -- {fish_q} $PATH\n'
+        f'    set -gx PATH {fish_q} $PATH\n'
+        'end\n'
+    )
+    write_text_atomic_if_changed(dest/'env', posix_env, 0o644)
+    write_text_atomic_if_changed(dest/'env.fish', fish_env, 0o644)
+
+def dest_in_path():
+    raw_path = os.environ.get('PATH', '')
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        try:
+            if Path(entry).expanduser().resolve() == dest:
+                return True
+        except OSError:
+            if os.path.normpath(entry) == str(dest):
+                return True
+    return False
+
+def shell_source_commands():
+    default_dest = (Path.home()/'.local/bin').resolve()
+    if dest == default_dest:
+        posix_cmd = '. "$HOME/.local/bin/env"'
+        fish_cmd = 'source "$HOME/.local/bin/env.fish"'
+    else:
+        posix_cmd = f'. "{sh_double_quote_inner(str(dest / "env"))}"'
+        fish_cmd = f'source {fish_single_quote(str(dest / "env.fish"))}'
+    return posix_cmd, fish_cmd
+
+def ensure_line_in_rc(rc_path, line):
+    if rc_path.exists():
+        if not rc_path.is_file():
+            return 'readonly'
+        try:
+            existing = rc_path.read_text(encoding='utf-8')
+        except OSError:
+            return 'readonly'
+        if any(existing_line.strip() == line for existing_line in existing.splitlines()):
+            return 'unchanged'
+        if not os.access(rc_path, os.W_OK):
+            return 'readonly'
+        prefix = '' if (not existing or existing.endswith('\n')) else '\n'
+        try:
+            with open(rc_path, 'a', encoding='utf-8') as out:
+                out.write(prefix + line + '\n')
+                out.flush()
+                sync_fd(out.fileno())
+            return 'updated'
+        except OSError:
+            return 'readonly'
+    try:
+        rc_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return 'readonly'
+    if not os.access(rc_path.parent, os.W_OK):
+        return 'readonly'
+    try:
+        with open(rc_path, 'w', encoding='utf-8') as out:
+            out.write(line + '\n')
+            out.flush()
+            sync_fd(out.fileno())
+        fsync_path(rc_path.parent, is_dir=True)
+        return 'updated'
+    except OSError:
+        return 'readonly'
+
+def configure_shell_path():
+    posix_cmd, fish_cmd = shell_source_commands()
+    shell_name = Path(os.getenv('SHELL', '')).name
+    active_cmd = fish_cmd if shell_name == 'fish' else posix_cmd
+    already_in_path = dest_in_path()
+    updated = []
+    readonly = []
+    if not modify_path or already_in_path:
+        return already_in_path, active_cmd, updated, readonly
+    home = Path.home()
+    if shell_name == 'zsh':
+        zdotdir = Path(os.environ['ZDOTDIR']) if os.getenv('ZDOTDIR') else home
+        targets = [(zdotdir/'.zshenv', posix_cmd)]
+    elif shell_name == 'bash':
+        targets = [(home/'.profile', posix_cmd)]
+        for name in ('.bash_profile', '.bash_login', '.bashrc'):
+            candidate = home/name
+            if candidate.exists():
+                targets.append((candidate, posix_cmd))
+    elif shell_name == 'fish':
+        xdg_cfg = Path(os.environ['XDG_CONFIG_HOME']) if os.getenv('XDG_CONFIG_HOME') else home/'.config'
+        targets = [(xdg_cfg/'fish'/'conf.d'/'qpk.fish', fish_cmd)]
+    else:
+        targets = [(home/'.profile', posix_cmd)]
+    for rc_path, cmd in targets:
+        status = ensure_line_in_rc(rc_path, cmd)
+        if status == 'updated':
+            updated.append(rc_path)
+        elif status == 'readonly':
+            readonly.append((rc_path, cmd))
+    return already_in_path, active_cmd, updated, readonly
+
+def check_homebrew_conflict():
+    if os.getenv('QPK_INSTALL_DIR'):
+        return
+    existing = shutil.which('qpk')
+    if not existing:
+        return
+    existing_path = Path(existing)
+    try:
+        resolved = existing_path.resolve()
+    except OSError:
+        resolved = existing_path
+    if resolved.parent == dest or existing_path.parent == dest:
+        return
+    parts = resolved.parts
+    is_brew = (
+        ('Cellar' in parts and 'qpk' in parts)
+        or (len(parts) >= 3 and parts[1:3] == ('opt', 'homebrew'))
+        or ('homebrew' in [p.lower() for p in parts])
+    )
+    if is_brew:
+        raise SystemExit(
+            f'qpk is already installed via Homebrew at {existing_path} (resolves to {resolved}). '
+            'Keep one installation: run `brew upgrade quicksilver-ai/tap/qpk` to update it, '
+            'or `brew uninstall qpk` before running this script '
+            '(or set QPK_INSTALL_DIR to install separately).'
+        )
+
 if args.recover:
     dest.mkdir(parents=True, exist_ok=True)
     with (dest/'.qpk-install.lock').open('a') as lock:
@@ -412,10 +679,12 @@ if args.recover:
     print(f'Recovered Quickpack installation state in {dest}')
     raise SystemExit(0)
 
-canonical_pem_sha256 = verify_publisher_key(key)
+check_homebrew_conflict()
 dest.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
     stage = Path(tmp)
+    key = explicit_key if explicit_key is not None else fetch('release.pem')
+    canonical_pem_sha256 = verify_publisher_key(key)
     sums = fetch('SHA256SUMS')
     subprocess.run(['openssl','dgst','-sha256','-verify',key,'-signature',
                     fetch('SHA256SUMS.sig'),sums], check=True)
@@ -503,5 +772,14 @@ with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
             data.get('arch') != arch or data.get('provenance', {}).get('arch') != 'host'):
         raise SystemExit('invalid device profile')
     activate()
+write_env_files()
+already_in_path, active_cmd, updated_files, readonly_files = configure_shell_path()
 print(f'Installed qpk {version} and quickdevice in {dest}')
+if updated_files:
+    print('Updated shell profile: ' + ', '.join(str(p) for p in updated_files))
+for ro_path, ro_cmd in readonly_files:
+    print(f'Note: skipped read-only shell profile {ro_path}; add manually: {ro_cmd}')
+if not already_in_path:
+    print('To use qpk in this shell, run:')
+    print(f'  {active_cmd}')
 PY

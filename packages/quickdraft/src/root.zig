@@ -11,9 +11,13 @@
 //!   verification deriving stochastic seeds from `(Handle, round)`
 //! - `planner`: Online EMA `AcceptanceTracker` (keyed by full `Handle`), IRLS `VerifyBudget`, exact-shape `StepCosts`,
 //!   compute-knee guard, `AdaptiveWidthPlan`, `SplashGroupPlanner`, and best-first marginal-EV `allocateSplashTreeBudget`
-//! - `drafters`: `Drafter` interface + `DFlash2Controller`, `MtpController`, O(1) rolling-hash `NgramDrafter`,
+//! - `drafters`: `Drafter` interface + `DFlash2Controller`, `MtpController`,
 //!   and heap-owned `BatchDraftPool` (`B=1..64` generation-tagged slot state machine, round tokens, `abort`,
 //!   validate-then-mutate pack/unpack/commit, and controller `ext` hooks)
+//! - `lookup`: Single-owner `SuffixIndex` (lossless 4-gram `u128` hash + 8-candidate chain, `STRONG_SUFFIX`,
+//!   committed-only `tailAgreement`, deferred prompt indexing, linked-list `copyAheadTree`) and stateless PLD helpers
+//! - `rounds`: Startup `Timing` / `RoundLadder` (with fail-closed `parseFixed`), `Calibration`, `CopyStats`,
+//!   conditional `RoundAcceptance` with idle fade, `RoundController`, and `DepthBounds`
 //! - `c_abi`: Pinned `extern struct` + `callconv(.c)` FFI exports routed through `cabi_error`
 //!   (`qd_last_error`, `qd_version`, `qd_abi_version`, `qd_version_string`, `qd_tree_*`, `qd_verify_*`,
 //!   `qd_planner_*`, `qd_ngram_*`, `qd_batch_pool_*`)
@@ -24,6 +28,8 @@ pub const tree = @import("tree.zig");
 pub const verify = @import("verify.zig");
 pub const planner = @import("planner.zig");
 pub const drafters = @import("drafters.zig");
+pub const lookup = @import("lookup.zig");
+pub const rounds = @import("rounds.zig");
 pub const c_abi = @import("c_abi.zig");
 pub const tree_draft = @import("tree_draft.zig");
 
@@ -93,9 +99,28 @@ pub const DFlash2Controller = drafters.DFlash2Controller;
 pub const MtpConfig = drafters.MtpConfig;
 pub const MtpStepCandidates = drafters.MtpStepCandidates;
 pub const MtpController = drafters.MtpController;
-pub const NgramMatch = drafters.NgramMatch;
-pub const NgramDrafter = drafters.NgramDrafter;
 pub const PackedDraftBatch = drafters.PackedDraftBatch;
 pub const SlotKvOp = drafters.SlotKvOp;
 pub const BatchCommitSummary = drafters.BatchCommitSummary;
 pub const BatchDraftPool = drafters.BatchDraftPool;
+
+pub const LookupError = lookup.LookupError;
+pub const LookupCosts = lookup.LookupCosts;
+pub const SuffixMatch = lookup.SuffixMatch;
+pub const TailLookupMatch = lookup.TailLookupMatch;
+pub const SuffixIndexConfig = lookup.SuffixIndexConfig;
+pub const SuffixIndex = lookup.SuffixIndex;
+pub const PldLookup = lookup.PldLookup;
+pub const BackedCopy = lookup.BackedCopy;
+
+pub const LadderParseError = rounds.LadderParseError;
+pub const RoundCosts = rounds.Costs;
+pub const RoundChoice = rounds.Choice;
+pub const RoundCalibration = rounds.Calibration;
+pub const CopyStats = rounds.CopyStats;
+pub const RoundAcceptance = rounds.RoundAcceptance;
+pub const RoundLadder = rounds.RoundLadder;
+pub const RoundTiming = rounds.Timing;
+pub const RoundController = rounds.RoundController;
+pub const DepthBoundsError = rounds.DepthBoundsError;
+pub const DepthBounds = rounds.DepthBounds;

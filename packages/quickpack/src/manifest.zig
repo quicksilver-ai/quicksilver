@@ -1430,6 +1430,7 @@ pub const Manifest = struct {
     has_explicit_name: bool = false,
     has_explicit_version: bool = false,
     package_kind: ?DepKind = null,
+    package_header: ?[]u8 = null,
     publishable: bool = true,
     description: ?[]u8 = null,
     license: ?[]u8 = null,
@@ -1455,6 +1456,7 @@ pub const Manifest = struct {
         const a = self.allocator;
         a.free(self.name);
         if (self.version) |v| a.free(v);
+        if (self.package_header) |h| a.free(h);
         if (self.description) |d| a.free(d);
         if (self.license) |l| a.free(l);
         if (self.license_policy) |*lp| lp.deinit(a);
@@ -1596,7 +1598,10 @@ pub const Manifest = struct {
                 else
                     DepKind.fromString(pk);
             }
-            _ = pm.getOptionalString("header", null) catch return error.InvalidManifest;
+            if (pm.getOptionalString("header", null) catch return error.InvalidManifest) |hdr| {
+                if (!isSafeRelPath(hdr)) return error.InvalidManifest;
+                m.package_header = try allocator.dupe(u8, hdr);
+            }
             _ = pm.getOptionalString("language", null) catch return error.InvalidManifest;
             _ = pm.getOptionalString("cli", null) catch return error.InvalidManifest;
             break :blk_pm pm;

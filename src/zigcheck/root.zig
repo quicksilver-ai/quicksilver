@@ -17,6 +17,7 @@ pub const twin_ns = @import("twin_ns.zig");
 pub const table = @import("table.zig");
 pub const resolved_graph = @import("resolved_graph.zig");
 pub const kernel_coverage = @import("kernel_coverage.zig");
+pub const zon_paths = @import("zon_paths.zig");
 
 /// Identifies a file and optional dotted declaration path (e.g. `"Ledger.complete"`).
 pub const Site = struct {
@@ -448,20 +449,18 @@ pub fn checkTreeWithOptions(
     var report: Report = .{};
     errdefer report.deinit(allocator);
 
-    var files = try walk.collectZigFiles(allocator, io, root_dir, opts, &report);
-    defer {
-        for (files.items) |*f| f.deinit(allocator);
-        files.deinit(allocator);
-    }
+    var tree = try walk.collectTree(allocator, io, root_dir, opts, &report);
+    defer tree.deinit(allocator);
 
     var state = try rules.RunState.init(allocator, rows, computed_allow);
     defer state.deinit(allocator);
 
-    for (files.items) |f| {
+    for (tree.files.items) |f| {
         try rules.checkBytes(allocator, f.rel_path, f.bytes, rows, computed_allow, &state, &report);
     }
     try state.finalize(allocator, rows, computed_allow, &report);
-    try kernel_coverage.checkRepoFiles(allocator, files.items, &report);
+    try kernel_coverage.checkRepoFiles(allocator, tree.files.items, &report);
+    try zon_paths.checkTreeMetadata(allocator, &tree, &report);
     return report;
 }
 

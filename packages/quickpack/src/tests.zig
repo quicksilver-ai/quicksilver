@@ -29,12 +29,16 @@ const receipt_tests = @import("receipt.zig");
 const global_store_tests = @import("global_store.zig");
 const resolution_mod = @import("resolution.zig");
 const project_lock = @import("project_lock.zig");
+const inspect_mod = @import("inspect.zig");
+const test_port = @import("test_port.zig");
 
 comptime {
     _ = receipt_tests;
     _ = global_store_tests;
     _ = resolution_mod;
     _ = project_lock;
+    _ = inspect_mod;
+    _ = test_port;
 }
 
 test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comments, and round-trip" {
@@ -4469,7 +4473,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         \\
         \\srv = FastHTTPServer(("127.0.0.1", 0), H)
         \\with open(port_file + ".tmp", "w") as f:
-        \\    f.write(str(srv.server_address[1]))
+        \\    f.write(str(srv.server_address[1]) + "\n")
         \\os.replace(port_file + ".tmp", port_file)
         \\srv.serve_forever()
         \\
@@ -4486,19 +4490,8 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         child.kill(io);
     }
 
-    var port_str: ?[]u8 = null;
-    defer if (port_str) |ps| alloc.free(ps);
-    var tries: usize = 0;
-    while (tries < 600) : (tries += 1) {
-        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, alloc, .limited(32))) |s| {
-            port_str = s;
-            break;
-        } else |_| {
-            std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
-        }
-    }
-    try std.testing.expect(port_str != null);
-    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    const port = try test_port.waitForPortFile(alloc, io, port_file);
+    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
     defer alloc.free(base_url);
     const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
     defer alloc.free(store);
@@ -8068,7 +8061,7 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
         \\        self.server_port = self.server_address[1]
         \\srv = FastHTTPServer(("127.0.0.1", 0), H)
         \\with open(port_file + ".tmp", "w") as f:
-        \\    f.write(str(srv.server_address[1]))
+        \\    f.write(str(srv.server_address[1]) + "\n")
         \\os.replace(port_file + ".tmp", port_file)
         \\srv.serve_forever()
         \\
@@ -8083,19 +8076,8 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
     });
     defer child.kill(io);
 
-    var port_str: ?[]u8 = null;
-    defer if (port_str) |ps| alloc.free(ps);
-    var tries: usize = 0;
-    while (tries < 600) : (tries += 1) {
-        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, alloc, .limited(32))) |s| {
-            port_str = s;
-            break;
-        } else |_| {
-            std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
-        }
-    }
-    try std.testing.expect(port_str != null);
-    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    const port = try test_port.waitForPortFile(alloc, io, port_file);
+    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
     defer alloc.free(base_url);
 
     // Start from a checked-in v2 lockfile with a full-SHA hf pin.
@@ -13708,7 +13690,7 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
     defer alloc.free(server_py);
 
     const py_code = try std.fmt.allocPrint(alloc,
-        \\import http.server, json, sys, threading
+        \\import http.server, json, os, sys, threading
         \\
         \\COMMIT_MAIN = "{s}"
         \\COMMIT_TOK = "{s}"
@@ -13852,8 +13834,9 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
         \\        self.end_headers()
         \\
         \\srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-        \\with open(sys.argv[1], "w") as f:
-        \\    f.write(str(srv.server_address[1]))
+        \\with open(sys.argv[1] + ".tmp", "w") as f:
+        \\    f.write(str(srv.server_address[1]) + "\n")
+        \\os.replace(sys.argv[1] + ".tmp", sys.argv[1])
         \\srv.serve_forever()
         \\
     , .{
@@ -13873,19 +13856,8 @@ test "quickpack.fetcher: HF resumable downloads (Range resume, mid-pack skip, 41
     });
     defer child.kill(io);
 
-    var port_str: ?[]u8 = null;
-    defer if (port_str) |ps| alloc.free(ps);
-    var tries: usize = 0;
-    while (tries < 600) : (tries += 1) {
-        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, alloc, .limited(32))) |s| {
-            port_str = s;
-            break;
-        } else |_| {
-            std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
-        }
-    }
-    try std.testing.expect(port_str != null);
-    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    const port = try test_port.waitForPortFile(alloc, io, port_file);
+    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
     defer alloc.free(base_url);
 
     const httpGet = struct {
@@ -14394,7 +14366,7 @@ test "quickpack.fetcher: transactional qpk install --weight resumes across delet
     defer a.free(server_py);
 
     const py_code = try std.fmt.allocPrint(a,
-        \\import http.server, json, sys, threading
+        \\import http.server, json, os, sys, threading
         \\
         \\COMMIT_MAIN = "{s}"
         \\COMMIT_TOK = "{s}"
@@ -14483,8 +14455,9 @@ test "quickpack.fetcher: transactional qpk install --weight resumes across delet
         \\        self.end_headers()
         \\
         \\srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-        \\with open(sys.argv[1], "w") as f:
-        \\    f.write(str(srv.server_address[1]))
+        \\with open(sys.argv[1] + ".tmp", "w") as f:
+        \\    f.write(str(srv.server_address[1]) + "\n")
+        \\os.replace(sys.argv[1] + ".tmp", sys.argv[1])
         \\srv.serve_forever()
         \\
     , .{
@@ -14504,19 +14477,8 @@ test "quickpack.fetcher: transactional qpk install --weight resumes across delet
     });
     defer child.kill(io);
 
-    var port_str: ?[]u8 = null;
-    defer if (port_str) |ps| a.free(ps);
-    var tries: usize = 0;
-    while (tries < 600) : (tries += 1) {
-        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, a, .limited(32))) |s| {
-            port_str = s;
-            break;
-        } else |_| {
-            std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
-        }
-    }
-    try std.testing.expect(port_str != null);
-    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    const port = try test_port.waitForPortFile(a, io, port_file);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
     defer a.free(base_url);
 
     const httpGet = struct {
@@ -14920,7 +14882,7 @@ test "#1522: SIGKILLed parent leaves orphan curl holding project LOCK_EX until c
     const srv_py = try std.fmt.allocPrint(a, "{s}/slow_srv.py", .{root_abs});
     defer a.free(srv_py);
     const py = try std.fmt.allocPrint(a,
-        \\import http.server, sys, threading
+        \\import http.server, os, sys, threading
         \\ev = threading.Event()
         \\class H(http.server.BaseHTTPRequestHandler):
         \\    def log_message(self, *a): pass
@@ -14940,7 +14902,9 @@ test "#1522: SIGKILLed parent leaves orphan curl holding project LOCK_EX until c
         \\        else:
         \\            self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
         \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-        \\open(sys.argv[1], "w").write(str(s.server_address[1]))
+        \\with open(sys.argv[1] + ".tmp", "w") as f:
+        \\    f.write(str(s.server_address[1]) + "\n")
+        \\os.replace(sys.argv[1] + ".tmp", sys.argv[1])
         \\s.serve_forever()
     , .{});
     defer a.free(py);
@@ -14953,20 +14917,10 @@ test "#1522: SIGKILLed parent leaves orphan curl holding project LOCK_EX until c
     });
     defer srv_child.kill(io);
 
-    var port_str: ?[]u8 = null;
-    defer if (port_str) |ps| a.free(ps);
-    var tries: usize = 0;
-    while (tries < 400) : (tries += 1) {
-        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, a, .limited(32))) |s| {
-            port_str = s;
-            break;
-        } else |_| std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
-    }
-    try std.testing.expect(port_str != null);
-    const port = std.mem.trim(u8, port_str.?, " \t\r\n");
-    const dl_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}/slow", .{port});
+    const port = try test_port.waitForPortFile(a, io, port_file);
+    const dl_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/slow", .{port});
     defer a.free(dl_url);
-    const rel_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}/__release__", .{port});
+    const rel_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/__release__", .{port});
     defer a.free(rel_url);
     const out_file = try std.fmt.allocPrint(a, "{s}/slow.part", .{root_abs});
     defer a.free(out_file);
@@ -14995,7 +14949,7 @@ test "#1522: SIGKILLed parent leaves orphan curl holding project LOCK_EX until c
 
     // Wait until curl is actively streaming bytes from the server.
     var saw_connected = false;
-    tries = 0;
+    var tries: usize = 0;
     while (tries < 400) : (tries += 1) {
         if (std.Io.Dir.cwd().statFile(io, connected_file, .{})) |_| {
             saw_connected = true;
@@ -15253,7 +15207,7 @@ test "#1523 item 2: preserve .part on transient/503 error during resume, reset o
     defer a.free(srv_py);
 
     const py =
-        \\import http.server, json, sys
+        \\import http.server, json, os, sys
         \\DATA = open(sys.argv[2], "rb").read()
         \\COMMIT = "1111111111111111111111111111111111111111"
         \\STATE = {"mode": "drop16k", "log": []}
@@ -15305,7 +15259,9 @@ test "#1523 item 2: preserve .part on transient/503 error during resume, reset o
         \\            return
         \\        self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
         \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-        \\open(sys.argv[1], "w").write(str(s.server_address[1]))
+        \\with open(sys.argv[1] + ".tmp", "w") as f:
+        \\    f.write(str(s.server_address[1]) + "\n")
+        \\os.replace(sys.argv[1] + ".tmp", sys.argv[1])
         \\s.serve_forever()
     ;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = srv_py, .data = py });
@@ -15317,17 +15273,8 @@ test "#1523 item 2: preserve .part on transient/503 error during resume, reset o
     });
     defer srv.kill(io);
 
-    var port_str: ?[]u8 = null;
-    defer if (port_str) |ps| a.free(ps);
-    var tries: usize = 0;
-    while (tries < 400) : (tries += 1) {
-        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, a, .limited(32))) |s| {
-            port_str = s;
-            break;
-        } else |_| std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
-    }
-    try std.testing.expect(port_str != null);
-    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    const port = try test_port.waitForPortFile(a, io, port_file);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
     defer a.free(base_url);
 
     const yaml = try std.fmt.allocPrint(a,
@@ -15568,7 +15515,7 @@ test "#1523 item 7: pinned foo.part + foo coexist without collision and case-ali
     const srv_py = try std.fmt.allocPrint(a, "{s}/item7_srv.py", .{root_abs});
     defer a.free(srv_py);
     const py =
-        \\import http.server, json, sys
+        \\import http.server, json, os, sys
         \\COMMIT = "3333333333333333333333333333333333333333"
         \\FILES = {"foo": b"real-foo-contents", "foo.part": b"real-foo-dot-part-contents"}
         \\class H(http.server.BaseHTTPRequestHandler):
@@ -15587,7 +15534,9 @@ test "#1523 item 7: pinned foo.part + foo coexist without collision and case-ali
         \\                return
         \\        self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
         \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-        \\open(sys.argv[1], "w").write(str(s.server_address[1]))
+        \\with open(sys.argv[1] + ".tmp", "w") as f:
+        \\    f.write(str(s.server_address[1]) + "\n")
+        \\os.replace(sys.argv[1] + ".tmp", sys.argv[1])
         \\s.serve_forever()
     ;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = srv_py, .data = py });
@@ -15599,17 +15548,8 @@ test "#1523 item 7: pinned foo.part + foo coexist without collision and case-ali
     });
     defer srv.kill(io);
 
-    var port_str: ?[]u8 = null;
-    defer if (port_str) |ps| a.free(ps);
-    var tries: usize = 0;
-    while (tries < 400) : (tries += 1) {
-        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, a, .limited(32))) |s| {
-            port_str = s;
-            break;
-        } else |_| std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
-    }
-    try std.testing.expect(port_str != null);
-    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    const port = try test_port.waitForPortFile(a, io, port_file);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
     defer a.free(base_url);
 
     // Order `foo.part` BEFORE `foo` so downloading `foo` would clobber `foo.part` if `.part` shared its namespace!
@@ -15683,7 +15623,7 @@ test "#1523 item 8: exact HF max_filesize cap post-download rejects +1 byte over
     const srv_py = try std.fmt.allocPrint(a, "{s}/item8_srv.py", .{root_abs});
     defer a.free(srv_py);
     const py =
-        \\import http.server, json, sys
+        \\import http.server, json, os, sys
         \\C_MAIN = "4444444444444444444444444444444444444444"
         \\C_EXTRA = "5555555555555555555555555555555555555555"
         \\EXTRA_LEN = 64 * 1024 * 1024 + 1
@@ -15716,7 +15656,9 @@ test "#1523 item 8: exact HF max_filesize cap post-download rejects +1 byte over
         \\            return
         \\        self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
         \\s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-        \\open(sys.argv[1], "w").write(str(s.server_address[1]))
+        \\with open(sys.argv[1] + ".tmp", "w") as f:
+        \\    f.write(str(s.server_address[1]) + "\n")
+        \\os.replace(sys.argv[1] + ".tmp", sys.argv[1])
         \\s.serve_forever()
     ;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = srv_py, .data = py });
@@ -15728,17 +15670,8 @@ test "#1523 item 8: exact HF max_filesize cap post-download rejects +1 byte over
     });
     defer srv.kill(io);
 
-    var port_str: ?[]u8 = null;
-    defer if (port_str) |ps| a.free(ps);
-    var tries: usize = 0;
-    while (tries < 400) : (tries += 1) {
-        if (std.Io.Dir.cwd().readFileAlloc(io, port_file, a, .limited(32))) |s| {
-            port_str = s;
-            break;
-        } else |_| std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
-    }
-    try std.testing.expect(port_str != null);
-    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}", .{std.mem.trim(u8, port_str.?, " \t\r\n")});
+    const port = try test_port.waitForPortFile(a, io, port_file);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
     defer a.free(base_url);
     const triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" };
 

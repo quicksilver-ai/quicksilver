@@ -1467,3 +1467,28 @@ static void f_compile_shapeless_1484(const row *r) {
         OK(mlx_closure_free(comp)); release(leaf); release(mid); release(two); release(one); release(base);
     }
 }
+
+static int slice_update_zeros_1mib_1533_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    (void)payload;
+    mlx_array patch=mlx_array_new(), z=mlx_array_new(), upd=mlx_array_new(), win=mlx_array_new();
+    OK(mlx_vector_array_get(&patch,in,0));
+    OK(mlx_zeros(&z,(int[]){1,8,512,128},4,MLX_FLOAT16,s));
+    OK(mlx_slice_update(&upd,z,patch,(int[]){0,0,0,0},4,(int[]){1,8,2,128},4,(int[]){1,1,1,1},4,s));
+    OK(mlx_slice(&win,upd,(int[]){0,0,0,0},4,(int[]){1,2,4,8},4,(int[]){1,1,1,1},4,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(win);
+    release(win); release(upd); release(z); release(patch);
+    return 0;
+}
+
+// FORM: compile_slice_update_zeros_1533 seeds=1 rank=4..4 param=-
+static void f_compile_slice_update_zeros_1533(const row *r) {
+    mlx_array patch=in(r,0);
+    mlx_closure eager=mlx_closure_new_func_payload(slice_update_zeros_1mib_1533_closure,NULL,NULL),comp={0};
+    OK(mlx_compile(&comp,eager,false)); OK(mlx_closure_free(eager));
+    mlx_vector_array ins=mlx_vector_array_new_value(patch),outs=mlx_vector_array_new();
+    OK(mlx_closure_apply(&outs,comp,ins));
+    RUN(mlx_vector_array_get(&y,outs,0));
+    OK(mlx_vector_array_free(outs)); OK(mlx_vector_array_free(ins));
+    OK(mlx_closure_free(comp)); release(patch);
+}
