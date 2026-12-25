@@ -2236,7 +2236,7 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
         };
         try ctx.dev.registerPrecompiledLibrary(owned_probe, &manifest);
 
-        const rt_before = ctx.dev.runtimeCompileCount();
+        const rt_mark = ctx.dev.markRuntimeCompiles();
         const loaded_before = mc.C.call(.qs_library_precompiled_loaded_count, .{});
 
         var fc_a: qs.FnConstants = .{};
@@ -2253,7 +2253,7 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
         var p_b = try ctx.dev.compileKernelFc(.msl, fake_src_b, "fc_signed_k", .mlx_safe, &fc_signed);
         defer p_b.deinit();
 
-        try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+        try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForNames(rt_mark, &.{ "fc_shared_a_k", "fc_signed_k" }));
         try std.testing.expectEqual(loaded_after_a, mc.C.call(.qs_library_precompiled_loaded_count, .{}));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
@@ -2274,12 +2274,12 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
     // 2b. Zero-copy embedded .metallib open + cached static SHA on a large stock unit (all_reduce).
     {
         const ar_src = qs.metal_units.get(.kg_ops_mlx_all_reduce).source;
-        const rt_before_ar = ctx.dev.runtimeCompileCount();
+        const rt_mark_ar = ctx.dev.markRuntimeCompiles();
         const p_ar1 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, ar_src, "all_reduce_sumfloat16", .mlx_stock, &.none);
         const p_ar2 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, ar_src, "all_reduce_maxfloat16", .mlx_stock, &.none);
         try std.testing.expect(p_ar1.raw != p_ar2.raw);
         if (comptime @import("precompiled_metallibs").precompile_enabled) {
-            try std.testing.expectEqual(rt_before_ar, ctx.dev.runtimeCompileCount());
+            try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForNames(rt_mark_ar, &.{ "all_reduce_sumfloat16", "all_reduce_maxfloat16" }));
         }
     }
 
@@ -2289,17 +2289,15 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
         \\using namespace metal;
         \\kernel void qs_test_aot_jit_probe_kernel(device uint* out [[buffer(0)]]) { out[0] = 42u; }
     ;
-    const rt_pre_jit = ctx.dev.runtimeCompileCount();
+    const rt_mark_jit = ctx.dev.markRuntimeCompiles();
     var p_jit = try ctx.dev.compileKernel(.msl, jit_src, "qs_test_aot_jit_probe_kernel", .fast);
     defer p_jit.deinit();
-    try std.testing.expectEqual(rt_pre_jit + 1, ctx.dev.runtimeCompileCount());
-    var name_buf: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("qs_test_aot_jit_probe_kernel", ctx.dev.runtimeCompileName(rt_pre_jit, &name_buf));
+    try std.testing.expectEqual(@as(u64, 1), try ctx.dev.runtimeCompileCountForName(rt_mark_jit, "qs_test_aot_jit_probe_kernel"));
 
     // Re-compiling the same source hits the in-memory library cache (no second runtime compile).
     var p_jit2 = try ctx.dev.compileKernel(.msl, jit_src, "qs_test_aot_jit_probe_kernel", .fast);
     defer p_jit2.deinit();
-    try std.testing.expectEqual(rt_pre_jit + 1, ctx.dev.runtimeCompileCount());
+    try std.testing.expectEqual(@as(u64, 1), try ctx.dev.runtimeCompileCountForName(rt_mark_jit, "qs_test_aot_jit_probe_kernel"));
 }
 
 test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO cleanly with zero runtime JIT" {
@@ -2310,7 +2308,8 @@ test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO clean
     defer ctx.deinit();
 
     const supports_nax = ctx.dev.info.supportsNax();
-    const rt_before = ctx.dev.runtimeCompileCount();
+    const rt_mark = ctx.dev.markRuntimeCompiles();
+    var compiled_names: [pw.SCHEDULE.len][]const u8 = undefined;
     var compiled_count: usize = 0;
 
     for (pw.SCHEDULE) |item| {
@@ -2336,6 +2335,7 @@ test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO clean
             &resolved.fc,
         );
         try std.testing.expect(pso.maxTotalThreadsPerThreadgroup() > 0);
+        compiled_names[compiled_count] = resolved.fn_name;
         compiled_count += 1;
     }
 
@@ -2343,7 +2343,7 @@ test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO clean
     try std.testing.expect(compiled_count >= min_expected);
     if (comptime precompiled.precompile_enabled) {
         // Every build-generated prewarm unit MUST hit an AOT precompiled .metallib (zero JIT).
-        try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+        try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForNames(rt_mark, compiled_names[0..compiled_count]));
     }
 }
 

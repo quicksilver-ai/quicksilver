@@ -939,14 +939,14 @@ static QsPrecompiledDataEntry g_precompiled_data_cache[QS_PRECOMPILED_DATA_CAP];
 static int g_precompiled_data_count = 0;
 
 #define QS_RUNTIME_COMPILE_LOG_CAP 256
-#define QS_RUNTIME_COMPILE_NAME_MAX 128
+#define QS_RUNTIME_COMPILE_NAME_MAX 256
 static pthread_mutex_t g_runtime_compile_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_runtime_compile_count = 0;
 static char g_runtime_compile_names[QS_RUNTIME_COMPILE_LOG_CAP][QS_RUNTIME_COMPILE_NAME_MAX];
 
 static void record_runtime_compile(const char* fn_name) {
     pthread_mutex_lock(&g_runtime_compile_mu);
-    uint64_t idx = atomic_fetch_add_explicit(&g_runtime_compile_count, 1ULL, memory_order_relaxed);
+    uint64_t idx = atomic_load_explicit(&g_runtime_compile_count, memory_order_relaxed);
     char* slot = g_runtime_compile_names[idx % (uint64_t)QS_RUNTIME_COMPILE_LOG_CAP];
     if (fn_name != NULL) {
         size_t n = strnlen(fn_name, QS_RUNTIME_COMPILE_NAME_MAX - 1);
@@ -955,11 +955,12 @@ static void record_runtime_compile(const char* fn_name) {
     } else {
         slot[0] = '\0';
     }
+    atomic_store_explicit(&g_runtime_compile_count, idx + 1ULL, memory_order_release);
     pthread_mutex_unlock(&g_runtime_compile_mu);
 }
 
 QS_HIDDEN uint64_t qs_library_runtime_compile_count(void) {
-    return atomic_load_explicit(&g_runtime_compile_count, memory_order_relaxed);
+    return atomic_load_explicit(&g_runtime_compile_count, memory_order_acquire);
 }
 
 QS_HIDDEN size_t qs_library_runtime_compile_name(
@@ -968,7 +969,7 @@ QS_HIDDEN size_t qs_library_runtime_compile_name(
     char* out_buf,
     size_t out_cap) {
     pthread_mutex_lock(&g_runtime_compile_mu);
-    uint64_t total = atomic_load_explicit(&g_runtime_compile_count, memory_order_relaxed);
+    uint64_t total = atomic_load_explicit(&g_runtime_compile_count, memory_order_acquire);
     if (out_total != NULL) *out_total = total;
     size_t written = 0;
     if (out_buf != NULL && out_cap > 0) {
