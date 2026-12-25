@@ -3446,11 +3446,38 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
         );
     }
 
-    // 6. macOS footprint reader returns live non-zero current & lifetime peak bytes.
-    if (builtin.os.tag == .macos) {
+    // 6. macOS and Linux footprint readers return live non-zero current & lifetime peak bytes.
+    if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
         const fp = qs.diag.readFootprint();
         try std.testing.expect(fp.current_bytes != null and fp.current_bytes.? > 0);
         try std.testing.expect(fp.peak_bytes != null and fp.peak_bytes.? >= fp.current_bytes.?);
+    }
+
+    // 7. Linux /proc/self/status parser handles VmRSS/VmHWM, CRLF, missing/malformed units, and overflow.
+    {
+        const sample =
+            "Name:\tqsrv\n" ++
+            "VmPeak:\t 524288 kB\n" ++
+            "VmHWM:\t 131072 kB\r\n" ++
+            "VmRSS:\t  65536 kB\n" ++
+            "Threads:\t4\n";
+        const fp = qs.diag.parseProcStatusFootprint(sample);
+        try std.testing.expectEqual(@as(?u64, 65536 * 1024), fp.current_bytes);
+        try std.testing.expectEqual(@as(?u64, 131072 * 1024), fp.peak_bytes);
+
+        const partial = "VmRSS:\t1024 kB\n";
+        const fp_partial = qs.diag.parseProcStatusFootprint(partial);
+        try std.testing.expectEqual(@as(?u64, 1024 * 1024), fp_partial.current_bytes);
+        try std.testing.expectEqual(@as(?u64, null), fp_partial.peak_bytes);
+
+        const bad = "VmRSS:\t1024 MB\nVmHWM:\t999999999999999999999 kB\n";
+        const fp_bad = qs.diag.parseProcStatusFootprint(bad);
+        try std.testing.expectEqual(@as(?u64, null), fp_bad.current_bytes);
+        try std.testing.expectEqual(@as(?u64, null), fp_bad.peak_bytes);
+
+        const empty = qs.diag.parseProcStatusFootprint("");
+        try std.testing.expectEqual(@as(?u64, null), empty.current_bytes);
+        try std.testing.expectEqual(@as(?u64, null), empty.peak_bytes);
     }
 }
 

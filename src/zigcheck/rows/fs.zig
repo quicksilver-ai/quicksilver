@@ -1252,6 +1252,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/diag.zig", .decl = "readLinuxProcStatusFootprint" },
+                .name = "typed",
+                .count = 1,
+                .reason = "fixed Linux /proc/self/status process footprint telemetry (VmRSS/VmHWM)",
+                .remover = "none: audited fixed system path",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "loadWorkloads" },
                 .name = "typed",
                 .count = 1,
