@@ -803,5 +803,65 @@ else
     note_fail "update-syncs-bins-setup" "initial install of upd-bin-pkg v1 failed"
 fi
 
+# 24. #1624: `qpk update -g` on a package whose `bin:` target is a build output must build
+#     the updated version before checking/linking commands (never fail with BinTargetNotFound
+#     or link an unbuilt version).
+upd_built_pkg="$work/upd-built-pkg"
+mkdir -p "$upd_built_pkg"
+cat >"$upd_built_pkg/quickpack.yaml" <<'EOF'
+package:
+  name: upd-built-pkg
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+entrypoints:
+  default:
+    library: built/demo-cli
+    symbol: demo_entry
+    build: sh build.sh
+bin:
+  demo-cli: built/demo-cli
+EOF
+cat >"$upd_built_pkg/build.sh" <<'EOF'
+#!/bin/sh
+set -eu
+mkdir -p built
+ver=$(cat version.txt)
+printf '#!/bin/sh\necho "built-%s"\n' "$ver" > built/demo-cli
+chmod 0755 built/demo-cli
+EOF
+chmod 0755 "$upd_built_pkg/build.sh"
+printf 'v1\n' >"$upd_built_pkg/version.txt"
+cat >"$upd_built_pkg/LICENSE" <<'EOF'
+Apache License, Version 2.0
+EOF
+ub_home="$work/upd-built-home"
+ub_qh="$work/upd-built-qh"
+ub_bin="$work/upd-built-dir"
+mkdir -p "$ub_home" "$ub_qh" "$ub_bin"
+if (cd "$empty_cwd" && HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
+    "$qpk" add "path:$upd_built_pkg" >"$work/out.log" 2>&1) \
+    && (cd "$empty_cwd" && HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
+        "$qpk" approve -g upd-built-pkg >"$work/out.log" 2>&1) \
+    && (cd "$empty_cwd" && HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
+        "$qpk" install -g --allow-builds >"$work/out.log" 2>&1) \
+    && [ -L "$ub_bin/demo-cli" ] \
+    && [ "$("$ub_bin/demo-cli")" = "built-v1" ]; then
+    sed -i.bak 's/version: 0.1.0/version: 0.2.0/' "$upd_built_pkg/quickpack.yaml" && rm -f "$upd_built_pkg/quickpack.yaml.bak"
+    printf 'v2\n' >"$upd_built_pkg/version.txt"
+    if (cd "$empty_cwd" && HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
+        "$qpk" approve -g upd-built-pkg >"$work/out.log" 2>&1) \
+        && (cd "$empty_cwd" && HOME="$ub_home" QUICKPACK_HOME="$ub_qh" QPK_INSTALL_DIR="$ub_bin" \
+            "$qpk" update -g upd-built-pkg >"$work/out.log" 2>&1) \
+        && [ -L "$ub_bin/demo-cli" ] \
+        && [ "$("$ub_bin/demo-cli")" = "built-v2" ]; then
+        note_pass
+    else
+        note_fail "update-builds-bin-target" "qpk update -g failed on built bin: target (log: $(tr '\n' ' ' <"$work/out.log"))"
+    fi
+else
+    note_fail "update-builds-bin-target-setup" "initial built install of upd-built-pkg v1 failed (log: $(tr '\n' ' ' <"$work/out.log"))"
+fi
+
 echo "test-qpk-bin-and-user-install: $pass_count passed, $fail_count failed"
 [ "$fail_count" -eq 0 ]
