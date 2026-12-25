@@ -61,6 +61,7 @@ pub const AgentInfo = enum(u32) {
     name = 0,
     wavefront_size = 6,
     workgroup_max_size = 8,
+    queue_max_size = 14,
     device = 17,
     // AMD extensions (hsa_amd_agent_info_t in hsa_ext_amd.h)
     amd_chip_id = 0xA000,
