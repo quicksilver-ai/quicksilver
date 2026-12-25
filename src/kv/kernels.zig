@@ -813,9 +813,9 @@ pub fn dispatchPagedGqaAttention(
 }
 
 /// Checks that `op_contract.LEDGER_GOVERNED_KERNELS` has every kernel of `contract` with exactly the
-/// ledger table slots `slots`. Returns the kernel count.
-fn checkLedgerTable(comptime contract: anytype, comptime slots: []const op_contract.LedgerSlot) usize {
-    var n: usize = 0;
+/// ledger table slots `slots`. Returns the kernel names.
+fn checkLedgerTable(comptime contract: anytype, comptime slots: []const op_contract.LedgerSlot) []const [:0]const u8 {
+    var names: []const [:0]const u8 = &.{};
     for (std.enums.values(MetalOnlyRoute)) |route| {
         for (contract.kernels.get(route)) |name| {
             const entry = op_contract.ledgerGovernedKernel(op_contract.kernelId(name)) orelse
@@ -828,27 +828,29 @@ fn checkLedgerTable(comptime contract: anytype, comptime slots: []const op_contr
                     @compileError("op_contract.LEDGER_GOVERNED_KERNELS has another slot for '" ++ @tagName(s.role) ++ "' of '" ++ name ++ "'");
                 }
             }
-            n += 1;
+            names = names ++ &[_][:0]const u8{name};
         }
     }
-    return n;
+    return names;
 }
 
 comptime {
     @setEvalBranchQuota(100_000);
-    const n = checkLedgerTable(kv_cow_copy_contract, &.{}) +
+    const owned = checkLedgerTable(kv_cow_copy_contract, &.{}) ++
         checkLedgerTable(paged_append_contract, &.{
             .{ .slot = @backingInt(PagedAppendArg.slot_mapping), .role = .slot_mapping },
-        }) +
+        }) ++
         checkLedgerTable(rope_paged_kv_contract, &.{
             .{ .slot = @backingInt(RopePagedKvArg.slot_mapping), .role = .slot_mapping },
-        }) +
+        }) ++
         checkLedgerTable(paged_gqa_attn_contract, &.{
             .{ .slot = @backingInt(PagedGqaAttnArg.block_tables), .role = .block_tables },
             .{ .slot = @backingInt(PagedGqaAttnArg.seq_lens), .role = .seq_lens },
         });
-    if (n != op_contract.LEDGER_GOVERNED_KERNELS.len) {
-        @compileError("op_contract.LEDGER_GOVERNED_KERNELS has a kernel that src/kv/kernels.zig does not own");
+    for (op_contract.LEDGER_GOVERNED_KERNELS) |k| {
+        for (owned) |name| {
+            if (std.mem.eql(u8, k.name, name)) break;
+        } else @compileError("op_contract.LEDGER_GOVERNED_KERNELS has '" ++ k.name ++ "', which src/kv/kernels.zig does not own");
     }
 }
 

@@ -84,7 +84,7 @@ This section owns what has landed and what is not built. These items have landed
   - `Step.bindKv(pool, items)` runs Phase 1 first: `ledger.bind` and the upload of the lease tables into lease-owned buffers, with no encoding and full rollback on error. Phase 2 encodes the copy-on-write page copies. An encode error aborts the `Step`, cancels the lease and frees the table buffers.
   - `Step.pagedAppend`, `Step.ropePagedAppend` and `Step.pagedAttention` take `(lease, layer, ...)`. They dispatch through `src/kv/kernels.zig`, which `src/kv/root.zig` does not re-export.
   - Contiguous KV (`LedgerConfig.contiguous_mode = true`, one page per sequence) uses the same `KvPool` and `Step` path.
-  - `DoubleBufferedScheduler.submitAsync` takes `*llm.Step` (`src/ext/scheduler.zig`), and `waitSlot` calls `step.wait`. A call from another thread returns `Error.Busy` and keeps `inflight[slot]` and its KV leases.
+  - `DoubleBufferedScheduler(Job).submitAsync` takes `*Job` (`src/ext/scheduler.zig`; the LLM code uses `llm.Step`), and `waitSlot` calls `step.wait`. A call from another thread returns `Error.Busy` and keeps `inflight[slot]` and its KV leases.
   - Zig has no private fields, so `zigcheck` rows `KV-1` and `KV-2` keep `Step.step_cmd` and the internal encode, table and buffer members of `KvPool` out of other code.
   - The public `ext.llm.ropePagedKvAppendForTest` and `ext.llm.pagedGqaAttentionForTest` helpers and their contracts are deleted. Metal preflight advertises `.paged_kv` on `.attention` and `.append_kv` through the ledger-backed path.
 
@@ -133,7 +133,7 @@ Every row below rests on landed code: the `Ledger` and the lanes in [section 5](
 | `B07` | `end(h, 0, null)` transitions live sequence to `ending` and pages to `draining` until pins reach 0. |
 | `B10` | One shared `*Ledger` across `KvPool`, `Scheduler`, and `SlotPool`. Landed: `Scheduler`/`SlotPool` (`#409` step 3), `KvPool` (`#225` Lane A), and C-ABI `qb_ledger_create` / `qb_slot_pool_create_with_ledger` / `qb_scheduler_create_with_ledger` (`#225` Lane C). |
 | `B11` | Ledger page records count radix holders in `radix_refs`; radix entries hold page IDs. `RadixPrefixCache` makes no ledger calls: `Scheduler` retains pages through `retainCommittedPages` and releases them on eviction through `releaseRadixPage` (`#409` step 3). C-ABI `qb_radix_trim` returns only `QbTrimResult` without page IDs (`#225` Lane C, `QB_ABI_VERSION = 4`). |
-| `D01` | `Step.step_cmd` private (`zigcheck` `KV-1`); `DoubleBufferedScheduler` takes `*Step` and completes via `step.wait` (with fail-closed `finish()`/`deinit()` on `Error.Busy`). |
+| `D01` | `Step.step_cmd` private (`zigcheck` `KV-1`); `DoubleBufferedScheduler(llm.Step)` takes `*Step` and completes via `step.wait` (with fail-closed `finish()`/`deinit()` on `Error.Busy`). |
 | `D02` | Bind-ordered `len` advance; writing lease failure transitions sequence to `.failed` so later leases add nothing. |
 | `T01` | Owner-thread check on ledger mutations; worker-inbox `trim`; lock-free `statsAtomic()`. |
 
