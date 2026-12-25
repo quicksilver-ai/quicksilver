@@ -24,7 +24,7 @@ Not built from the KGDAG, so no slots. Group sizes 32, 64, 128; bits 2, 3, 4, 5,
 
 ## Dispatch
 - `stock_gather_qmm.plan`: grid `(ceilDiv(c.n, 64), @min(c.b, ceilDiv(c.b, bm) + c.e - 1), 1)`, threadgroup `(32, 2, 2)`; function constants 201 `align_n = c.n % 64 == 0`, 202 `align_k = c.k % 64 == 0`.
-- Chips: Metal 4.0 NAX. Zig: `stock_gather_qmm.plan`/`encode` compile affine calls from `kg_ops_mlx_all_quantized_nax` (`Plan.unit`); no Zig caller of this unit id `kg_gather_quantized_nax` was found.
+- Chips: Metal 4.0 NAX. Zig: `stock_gather_qmm.plan`/`encode` compile affine calls from `kg_ops_mlx_all_quantized_nax` (`Plan.unit()`); no Zig caller of this unit id `kg_gather_quantized_nax` was found.
 
 ## Exactness
 - Math mode `mlx_safe` (`qs_mlx_quantized_gather_nax.metal.unit`). Stock MLX body unchanged.

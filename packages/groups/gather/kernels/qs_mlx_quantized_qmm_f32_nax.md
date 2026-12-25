@@ -31,7 +31,9 @@ Not built from the KGDAG, so no slots. Picked by `stock_route.zig` (`qmmNaxPlanF
 - Math mode `mlx_safe` (`qs_mlx_quantized_qmm_f32_nax.metal.unit`). Stock MLX body unchanged.
 
 ## Tests
-- `stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)` (`src/tests.zig`).
+- `stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)` (`src/tests.zig`). It checks which kernel is picked, and needs no GPU.
+- `scripts/abi/parity.py` compares the results with stock MLX on a GPU. The rows are in `scripts/abi/cases/quant.tsv` and start with `qmm_f32.`.
+- `gpu: #1369 MLX_ENABLE_TF32=0 switches f32 matmul, qmm, and sdpa from NAX TF32 to full IEEE-754 f32` (`src/gpu_tests/mlx_compat.zig`). On a GPU with NAX, it checks the first output value of one 8-bit call with `enable_tf32` on.
 
 ## Limits
 - Instantiated for float32, `batched = 0`, NAX only. `qmmNaxPlanFromChoice` and `qmmNNaxPlan` send `use_all = batched or call.bits == 1` to `kg_ops_mlx_all_quantized_nax`.

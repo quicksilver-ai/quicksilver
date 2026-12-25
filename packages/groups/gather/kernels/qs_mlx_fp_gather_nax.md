@@ -16,7 +16,7 @@ flowchart LR
 | Buffer | Type | Shape | Layout |
 |---|---|---|---|
 | `x`, `y` | bf16 | `[b, k]`, `[b, n]` | Row-major |
-| `w`, `scales` | u8; u8 e8m0 | `[e, n, k]` (mxfp8) or `[e, n, k/2]`; `[e, n, k/32]` | Row-major |
+| `w`, `scales` | uint32; u8 e8m0 | `[e, n, k/4]` words (mxfp8) or `[e, n, k/8]` (mxfp4); `[e, n, k/32]` | Row-major |
 | `offsets` | int32 | `[e]` | Bounds from `gather_mm_offsets` |
 
 ## Parts that can be swapped
@@ -24,7 +24,7 @@ Not built from the KGDAG, so no slots. Four entries: mxfp8/mxfp4 x `bm 32`/`bm 6
 
 ## Dispatch
 - `stock_gather_qmm.plan`: grid `(ceilDiv(c.n, 64), @min(c.b, ceilDiv(c.b, bm) + c.e - 1), 1)`, threadgroup `(32, 2, 2)`; function constants 201 `align_n = c.n % 64 == 0`, 202 `align_k = c.k % 64 == 0`.
-- Chips: Metal 4.0 NAX. Zig: `stock_gather_qmm.plan`/`encode` compile from `kg_ops_mlx_all_fp_quantized_nax` (`Plan.unit`), not this unit id `kg_gather_fp_quantized_nax`.
+- Chips: Metal 4.0 NAX. Zig: `stock_gather_qmm.plan`/`encode` compile from `kg_ops_mlx_all_fp_quantized_nax` (`Plan.unit()`), not this unit id `kg_gather_fp_quantized_nax`.
 
 ## Exactness
 - Math mode `mlx_safe` (`qs_mlx_fp_gather_nax.metal.unit`). Stock MLX body unchanged.

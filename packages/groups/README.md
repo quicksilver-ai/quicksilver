@@ -18,7 +18,7 @@ Use a group directly in these cases:
 
 - You want the source of a kernel, to compile or study it yourself.
 - You add a kernel to Quicksilver.
-- You want a kernel that the runtime does not use yet. Your program can import three such groups: [fusion](fusion/README.md), [nax_bf16](nax_bf16/README.md) and [nax_int8](nax_int8/README.md).
+- You want a combination of steps in one kernel that the runtime does not offer. Your program can import three groups for this: [fusion](fusion/README.md), [nax_bf16](nax_bf16/README.md) and [nax_int8](nax_int8/README.md).
 
 ## Run a kernel through the runtime
 
@@ -101,11 +101,11 @@ qs_llm_kv_cow_copy_bf16
 | [nax](nax/README.md) | Matrix multiply and attention on NAX. | The runtime |
 | [elem](elem/README.md) | Matrix multiply with a different weight matrix for each row. | The runtime |
 | [gather](gather/README.md) | Matrix multiply with quantized weights, from MLX. | The runtime, for `mlx_quantized_matmul` |
-| [formats](formats/README.md) | Convert GGUF and FP8 numbers. | Tests, and a test program for AMD |
+| [formats](formats/README.md) | Convert 32-bit floats to `q8_1_f32`, an 8-bit format. | Tests, and a test program for AMD |
 | [attn](attn/README.md) | Attention on NAX, with several memory layouts. | Tests only |
-| [fusion](fusion/README.md) | Build one kernel from several parts. | Tests only |
-| [nax_bf16](nax_bf16/README.md) | Matrix multiply in BF16, built with fusion. | Tests only |
-| [nax_int8](nax_int8/README.md) | Matrix multiply with 8-bit and 4-bit weights, built with fusion. | Tests only |
+| [fusion](fusion/README.md) | Build one kernel from several parts. | The runtime, for functions that MLX programs compile with `mlx_compile`. Only tests run the others. |
+| [nax_bf16](nax_bf16/README.md) | Matrix multiply in BF16, built with fusion. | The runtime runs some of them, for `linear` of `Step` with options. |
+| [nax_int8](nax_int8/README.md) | Matrix multiply with 8-bit and 4-bit weights, built with fusion. | The runtime runs some of them, for `linear` of `Step` with weights in the formats `int8_b256f` and `hint4l_g16_h256`. |
 | [rdna_attn](rdna_attn/README.md) | Attention, and picking the blocks for it, in AMD assembly. | A test program for AMD |
 | [rdna_sampling](rdna_sampling/README.md) | Pick the 512 most likely tokens, in AMD assembly. | A test program for AMD |
 | [rdna_recurrent](rdna_recurrent/README.md) | Update a state that sums up earlier tokens, in AMD assembly. | A test program for AMD runs one of the four |
@@ -120,6 +120,7 @@ Only the Metal kernels run through Quicksilver today. Sources for CUDA and AMD c
 ## How a group is organized
 
 - `kernels/` holds the kernels. Files that end in `.metal` are for Apple GPUs, and `.s` for AMD. Files that end in `.qk.hpp` use the shared header of [common](common/README.md). Some compile for several GPU types, others only for Apple GPUs. Files that end in `.qkh.hpp` are parts for [fusion](fusion/README.md).
+- A `.md` file next to a kernel is its page: inputs and outputs, how it is started, which tests cover it, and its limits. The AMD groups have no such pages; their README describes the kernels.
 - A `.unit` file next to a kernel names its GPU types and its math modes. A math mode tells the compiler how freely it may reorder and round calculations. The build fails if it is missing. Parts for fusion have none.
 - A file named `qs_<name>_abi.zig` declares the parameters of the kernels, and the text for the kernels is generated from it. Some groups also keep this text as a `.h` file with the same name in `kernels/`. Do not change the `.h` file alone: a test compares it with the Zig file.
 - `quickpack.yaml` describes the package.

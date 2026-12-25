@@ -31,7 +31,9 @@ Not built from the KGDAG, so no slots. `chooseQmv` (`stock_route.zig`) picks, in
 - Math mode `mlx_safe` (`qs_mlx_quantized_qmv_f32.metal.unit`). Stock MLX body unchanged.
 
 ## Tests
-- `stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)` (`src/tests.zig`).
+- `stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)` (`src/tests.zig`). It checks which kernel is picked, and needs no GPU.
+- `scripts/abi/parity.py` compares the results with stock MLX on a GPU. The rows are in `scripts/abi/cases/quant.tsv` and start with `qmm_f32.`.
+- `gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, not bf16` (`src/gpu_tests/mlx_compat.zig`). It compares every output of three 4-bit calls with K = 32 with a known value.
 
 ## Limits
 - Instantiated for float32, `batched = 0` only. `mapQmmChoice` sends `use_all_unit = batched or call.bits == 1` to `kg_ops_mlx_all_quantized`. `qmv_quad` is instantiated for bits 2, 4, 8 with d 64 (group sizes 32, 64) and d 128 (32, 64, 128).

@@ -35,7 +35,7 @@ flowchart LR
 | `src` | float32 | `[num_elems]` | Row-major contiguous, `num_elems % 32 == 0`. |
 | `out` | uint8 | `(num_elems / 32) * 40` bytes | 40-byte blocks, each 8-byte aligned: `f32 d` at byte 0, `f32 s` at byte 4, 32 `i8` at byte 8. |
 
-`QsQ8_1F32QuantParams`: `num_elems` (u32, 4 bytes); Zig mirror `Q8_1F32QuantParams` in `packages/groups/formats/src/root.zig`.
+`QsQ8_1F32QuantParams`: `num_elems` (u32, 4 bytes). `Q8_1F32QuantParams` in `packages/groups/formats/qs_formats_abi.zig` defines it and generates `kernels/qs_formats_abi.h`.
 
 ## Parts that can be swapped
 
@@ -47,7 +47,7 @@ None. The single entry is listed in `QUANT_ENTRIES` in `packages/groups/formats/
 - Threadgroup memory: `QS_SHARED(float, smax, 32)` and `QS_SHARED(float, ssum, 32)` (256 bytes total).
 - Preconditions: `launchGeometryQ8_1F32` calls `std.debug.assert(num_elems % 32 == 0)` (a run-time check in safe builds only). That `out` is at least 4-byte aligned is a comment in the kernel file; no code checks it.
 - Chips: no requirement. The unit `kg_formats_quant` declares `backends = metal,cuda,hip,rdna4_hsa`, `modes = precise`, `metal_std = metal3_2`.
-- Zig: ABI and launch geometry in `packages/groups/formats/src/root.zig` and `msl.zig`. No runtime dispatcher in `src/` launches it; the GPU test in `src/gpu_tests/kernels.zig` and the AMD HSA parity harness (`packages/groups/rdna_hsa_parity_main.zig`, `--kernel qs_fmt_quant_q8_1_f32`) run it.
+- Zig: the launch size is in `packages/groups/formats/src/root.zig`. No runtime dispatcher in `src/` launches it; the GPU test in `src/gpu_tests/kernels.zig` and the AMD HSA parity harness (`packages/groups/rdna_hsa_parity_main.zig`, `--kernel qs_fmt_quant_q8_1_f32`) run it.
 
 ## Exactness
 
@@ -58,7 +58,7 @@ None. The single entry is listed in `QUANT_ENTRIES` in `packages/groups/formats/
 
 ## Tests
 
-- `gpu: quickgroup-formats Metal bit-exact parity on served shapes against quickformats CPU reference` in `src/gpu_tests/kernels.zig` (section 6, Q8_1 F32 activation quantize).
+- `gpu: quickgroup-formats Metal bit-exact parity on served shapes against quickformats CPU reference` in `src/gpu_tests/kernels.zig`. It asks for equal bytes, also for NaN, infinity, subnormal and very large inputs.
 - `gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)` in `src/gpu_tests/kernels.zig` (checks the precompiled entry for `qs_fmt_quant_q8_1_f32`).
 - `quickgroup-formats: support matrix, exact Metal attrs, and launch geometry invariants` in `packages/groups/formats/src/root.zig`.
 - `rdna_hsa_parity: qs_fmt_quant_q8_1_f32 green path, 1-byte mismatch failure, planted wrong kernel, and missing ROCr fails closed` in `packages/groups/rdna_hsa_parity_main.zig`.

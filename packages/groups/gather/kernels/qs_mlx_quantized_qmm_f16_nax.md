@@ -31,7 +31,8 @@ Not built from the KGDAG, so no slots. Picked by `stock_route.zig` (`qmmNaxPlanF
 - Math mode `mlx_safe` (`qs_mlx_quantized_qmm_f16_nax.metal.unit`). Stock MLX body unchanged.
 
 ## Tests
-- `stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)` (`src/tests.zig`).
+- `stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)` (`src/tests.zig`). It checks which kernel is picked, and needs no GPU.
+- `scripts/abi/parity.py` compares the results with stock MLX on a GPU. The rows are in `scripts/abi/cases/quant.tsv` and start with `qmm_f16.`.
 
 ## Limits
 - Instantiated for float16, `batched = 0`, NAX only. `qmmNaxPlanFromChoice` and `qmmNNaxPlan` send `use_all = batched or call.bits == 1` to `kg_ops_mlx_all_quantized_nax`.

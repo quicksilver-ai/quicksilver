@@ -24,7 +24,7 @@ Not built from the KGDAG, so no slots. Kernel names (`affine_gather_qmm_rhs_bflo
 ## Dispatch
 - `gather_qmm_rhs` (non-NAX BM 16, BN 32, BK 32, WM 1, WN 2), picked by `stock_gather_qmm.plan` when `c.m == 1 and c.b >= 16 and c.right_sorted and c.b / c.e >= 4` and NAX is off: grid `(ceilDiv(c.n, 32), @min(c.b, ceilDiv(c.b, 16) + c.e - 1), 1)`, threadgroup `(32, 2, 1)`; function constants 201 `align_n = c.n % 32 == 0`, 202 `align_k = c.k % 32 == 0`.
 - `gather_qmv*`, when `c.transpose` and `c.m < vector_limit`: grid `(c.m, ceilDiv(c.n, 8), c.b)`, threadgroup `(32, 2, 1)`; `_fast` when `c.n % 8 == 0 and c.k % stock_route.qmvFastKAlignment(c.bits) == 0`.
-- Chips: Metal 3.2. Zig: `stock_gather_qmm.plan`/`encode` compile affine calls from `kg_ops_mlx_all_quantized` (`Plan.unit`); no Zig caller of this unit id `kg_gather_quantized` was found.
+- Chips: Metal 3.2. Zig: `stock_gather_qmm.plan`/`encode` compile affine calls from `kg_ops_mlx_all_quantized` (`Plan.unit()`); no Zig caller of this unit id `kg_gather_quantized` was found.
 
 ## Exactness
 - Math mode `mlx_safe` (`qs_mlx_quantized_gather.metal.unit`). Stock MLX body unchanged.

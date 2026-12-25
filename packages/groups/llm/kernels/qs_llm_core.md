@@ -59,7 +59,7 @@ flowchart LR
 | `qs_llm_paged_kv_append_bf16` | `k_in` (0), `v_in` (1), `slot_mapping` (2) i32, `k_cache` (3), `v_cache` (4) | `k_in/v_in [M, HKV, D]`, caches `[num_pages, page_size, HKV, D]` (`total_slots` flattened) |
 | `qs_llm_kv_cow_copy_bf16` | `k_cache` (0), `v_cache` (1) rw | caches `[num_pages, page_size, HKV, D]` |
 
-Params structs (all mirrored in `packages/groups/llm/root.zig` with comptime size/offset assertions): `QsArgmaxParams {B, V}`, `QsGdnStepParams {B, H, DK, DV}`, `QsPagedAppendParams {M, HKV, D, total_slots}`, `QsKvCowCopyParams {src_page, dst_page, copy_tokens, page_size, HKV, D, num_pages, _pad}`.
+Params structs (defined in `packages/groups/llm/qs_llm_abi.zig`, which generates `kernels/qs_llm_abi.h`): `QsArgmaxParams {B, V}`, `QsGdnStepParams {B, H, DK, DV}`, `QsPagedAppendParams {M, HKV, D, total_slots}`, `QsKvCowCopyParams {src_page, dst_page, copy_tokens, page_size, HKV, D, num_pages, _pad}`.
 
 ## Parts that can be swapped
 
@@ -69,7 +69,7 @@ None. The six entries are listed in `CORE_ENTRIES` in `packages/groups/llm/root.
 
 | Kernel | Grid | Threadgroup | Threadgroup memory |
 |---|---|---|---|
-| `qs_llm_greedy_argmax_bf16/_f32` | `.{ v.dims.B, 1, 1 }` threadgroups | `.{ 256, 1, 1 }` | `QS_SHARED(float, tg_val, 256)` + `QS_SHARED(qs_u32, tg_idx, 256)` |
+| `qs_llm_greedy_argmax_bf16/_f32` | `.{ v.dims.B, 1, 1 }` threadgroups | `.{ kg_llm.TG_WIDTH, 1, 1 }` (256 threads) | `QS_SHARED(float, tg_val, QS_LLM_TG_WIDTH)` + `QS_SHARED(qs_u32, tg_idx, QS_LLM_TG_WIDTH)` |
 | `qs_llm_gdn_step_bf16` | `.{ v.dims.DV, v.dims.H, v.dims.B }` threadgroups | `.{ 32, 1, 1 }` | none |
 | `qs_llm_combine_bf16` | `launchThreads` `.{ dims[2], dims[0], 1 }` (width, tokens) | `.{ @min(256, dims[2]), 1, 1 }` | none |
 | `qs_llm_paged_kv_append_bf16` | `.{ v.dims.hkv, v.dims.M, 1 }` threadgroups | `.{ 32, 1, 1 }` | none |
@@ -81,12 +81,12 @@ None. The six entries are listed in `CORE_ENTRIES` in `packages/groups/llm/root.
 
 ## Exactness
 
-- Math mode: `precise`, from the `modes` line of the kernel's sidecar `qs_llm_core.qk.hpp.unit`. The build (`scripts/metal_flatten.zig`) generates the group's `backends.tsv` from the sidecars; `packages/groups/llm/root.zig` reads it into `CORE_MATH_MODE`.
+- Math mode: `precise`, from the `modes` line of the kernel's sidecar `qs_llm_core.qk.hpp.unit`. The build (`scripts/metal_flatten.zig`) generates a table from the sidecars, and `packages/groups/llm/root.zig` reads the mode into `CORE_MATH_MODE`.
 - `greedy_argmax`: one pass finds the max magnitude and the first `fv > best_v`; if any magnitude is above `0x7F800000` (a NaN) it re-runs with `qs_argmax_better_mlx`. The final reduction is `QS_GREEDY_ARGMAX_REDUCE_TG256`; ties break to the lowest index.
 - `gdn_step`: fp32 state; with contraction off in `precise`, the loop is `pred = qs_fma(s_dec, k, pred)` and `out_v = qs_fma(s_new, q, out_v)` then `qs_simd_sum_fast`; `out` is rounded once with `qs_f32_to_nbf16`.
 - `combine`: route order with `qs_fma`, zero atomics, one `qs_f32_to_nbf16` at the end.
 - `paged_kv_append` and `kv_cow_copy` copy raw BF16 bits one scalar per lane per stride step (`for (qs_u32 d = lane; d < p.D; d += 32u) { kd[d] = ks[d]; vd[d] = vs[d]; }` at the end of both kernels).
-- GPU tests compare against `llm_ref` bit for bit.
+- The GPU tests compare with the CPU reference in `src/llm_ref.zig`. They ask for equal bits for `greedy_argmax`, `paged_kv_append` and `kv_cow_copy`. For `gdn_step` they allow an error bound. `combine` has a test with equal bits (Slice 1) and one with an error bound (L1.4).
 
 ## Tests
 

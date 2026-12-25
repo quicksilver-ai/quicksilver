@@ -1,6 +1,11 @@
 # qs_elem_index_sort_quant.qk.hpp
 
-This file holds the three deterministic grouped matmul kernels for the MoE reference and fallback path: a dense BF16 grouped matmul over an expert bank (`qs_gather_mm_bf16`), the same with MLX-affine quantized weights (`qs_gather_qmm_affine_bf16`), and a general affine quantized matmul (`qs_qmm_affine_gen_bf16`). Each thread computes one output element by splitting K across 8 lanes and adding the partial products with three `simd_shuffle_xor` steps. Only these three kernels remain in the file; the earlier take, sort and quant kernels moved to Stock MLX v0.33.0.
+This file holds two Metal kernels for grouped matrix multiply, the step of a mixture-of-experts model in which each row uses the weights of its own expert:
+
+- `qs_gather_mm_bf16` reads BF16 weights.
+- `qs_gather_qmm_affine_bf16` reads MLX-affine quantized weights.
+
+Both add up in a fixed order, so repeated runs give the same bits. The file name is older than its content: it no longer holds sort or quantize kernels.
 
 ## Graph
 
@@ -8,80 +13,57 @@ Not built from the KGDAG yet.
 
 ```mermaid
 flowchart LR
-  caller["caller: dispatchGroupedMetal<br/>(src/ext/llm.zig) or a GPU test"] --> unit["unit kg_elem_index_sort_quant<br/>INDEX_SORT_QUANT_MSL"]
-  unit --> mm["qs_gather_mm_bf16<br/>dense BF16 expert bank"]
-  unit --> qmm["qs_gather_qmm_affine_bf16<br/>affine Q4-G64 expert bank"]
-  unit --> gen["qs_qmm_affine_gen_bf16<br/>general affine, no ids"]
+  caller["Step.groupedLinear<br/>or ext.llm.dispatchGrouped"] --> route{"weight format"}
+  route -->|"bf16_nt, bf16_nn"| mm["qs_gather_mm_bf16"]
+  route -->|"q4_g64_affine"| qmm["qs_gather_qmm_affine_bf16"]
   mm --> out["out bf16 [M, N]"]
   qmm --> out
-  gen --> out
-```
-
-`As a KGDAG`: the core is a `GemvCore` or `MatmulCore` kind. A gather-loader in the `act` slot would read `x[lhs_idx[m]]`, a weight loader in the `weight` slot would read `w[rhs_idx[m]]` and decode affine bits, and a plain BF16 store hook would write `out`. Neither kind has a slot or operand kind for the two index lists, so the gather stays inside the kernel body today.
-
-```mermaid
-flowchart LR
-  subgraph AG["as a KGDAG: GemvCore or MatmulCore"]
-    act["act slot<br/>gather loader (x[lhs_idx[m]])"]
-    w["weight slot<br/>gather weight loader<br/>or affine decode"]
-    kf["k_fold slot<br/>(empty)"]
-    core["GemvCore / MatmulCore<br/>(gather would live here)"]
-    st["store slot<br/>plain BF16 store"]
-    act --> core
-    w --> core
-    kf -.-> core
-    core --> st
-  end
 ```
 
 ## Inputs and outputs
 
+`M` is the number of output rows (tokens times routes), `N` the output width, `K` the input width, and `E` the number of experts.
+
 | Buffer | Type | Shape | Layout |
 |---|---|---|---|
-| `x` | bfloat16 | `[lhs_rows, K]` | Row-major; row `xr` picked by `has_lhs_idx` (`0` cyclic, `1` `lhs_idx`, `2` repeat each token for its routes). |
-| `w` (dense) | bfloat16 | `[E, K, N]`, or `[E, N, K]` when `transpose_w != 0` | Row-major, stride 1 along the innermost dim. |
-| `w_q` (QMM) | uint32 | `[E, N, K * bits / 32]` words | Packed affine bits, one `uint32` holds `32 / bits` weights. |
-| `scales`, `biases` | bfloat16 | `[E, N, K / group_size]` | One pair per group per output column. |
-| `lhs_idx`, `rhs_idx` | int32 (bound as one buffer by `dispatchGroupedMetal`) | `[M]` | One `ids [tokens, routes]` buffer of `int32` (the `ids` arg of `grouped_contract` in `src/ext/llm.zig`) is bound to both index slots by `dispatchGroupedMetal`, which sets `lhs_is_u32 = 0` and `rhs_is_u32 = 0`. Negative indices wrap; in general the kernels read the slots as `uint32` when the flag is 1 or as signed `int32` with negative wrap when it is 0. |
+| `x` | bfloat16 | `[lhs_rows, K]` | Row-major. `has_lhs_idx` picks the row: `0` is `m % lhs_rows`, `1` reads `lhs_idx`, `2` repeats each token for its routes. |
+| `w` | bfloat16 | `[E, N, K]` when `transpose_w` is not 0, else `[E, K, N]` | Row-major. Only in `qs_gather_mm_bf16`. |
+| `w_q` | uint32 | `[E, N, K * bits / 32]` | Packed codes. Only in `qs_gather_qmm_affine_bf16`. |
+| `scales`, `biases` | bfloat16 | `[E, N, K / group_size]` | Only in `qs_gather_qmm_affine_bf16`. |
+| `lhs_idx`, `rhs_idx` | 32-bit integer | `[M]` | Row and expert for each output row. The runtime binds its one `ids` buffer (int32) to both. |
 | `out` | bfloat16 | `[M, N]` | Row-major. |
 
-`QsGatherMmParams` (48 bytes) holds `M`, `N`, `K`, `E`, `lhs_rows`, `has_lhs_idx`, `has_rhs_idx`, `transpose_w`, `group_size`, `bits`, `lhs_is_u32`, `rhs_is_u32`. `qs_gather_mm_bf16` and `qs_gather_qmm_affine_bf16` read every field, except that only the dense kernel reads `transpose_w`. `qs_qmm_affine_gen_bf16` reads `M`, `N`, `K`, `group_size`, `bits`. `dispatchGroupedMetal` in `src/ext/llm.zig` sets both `lhs_is_u32` and `rhs_is_u32` to 0, `has_rhs_idx` to 1, `group_size` to 64 and `bits` to 4.
+The parameters are `QsGatherMmParams` (48 bytes). `packages/groups/elem/qs_elem_abi.zig` defines them, and `kernels/qs_elem_abi.h` is generated from it. `qs_gather_mm_bf16` does not read `group_size` and `bits`. `qs_gather_qmm_affine_bf16` does not read `transpose_w`.
 
 ## Parts that can be swapped
 
-None. The kernels are fixed entry points listed in `packages/groups/elem/root.zig` (`INDEX_SORT_QUANT_ENTRIES`) and `src/zigcheck/kernel_gpu_coverage.tsv`.
+None. `INDEX_SORT_QUANT_ENTRIES` in `packages/groups/elem/root.zig` lists the two kernels.
 
 ## Dispatch
 
-- Grid: `.{ p.M, (p.N + 7) / 8, 1 }` threadgroups of `.{ 64, 1, 1 }` threads, in `dispatchGroupedMetal` (`src/ext/llm.zig`) and in the `qs_qmm_affine_gen_bf16` GPU test in `src/gpu_tests/matmul.zig`. `dispatchGroupedMetal` returns without a launch when `v.dims.M == 0 or v.dims.N == 0`.
-- Thread mapping: `n = tgid.y * 8 + sgi * 4 + (lane >> 3)` and `lk = lane & 7`. Each thread computes 8 K columns (`k = lk; k < K; k += 8`) and reduces with `simd_shuffle_xor(acc, 4)`, `(2)`, `(1)`; `lk == 0` stores.
-- Threadgroup memory: none.
-- Template arguments or function constants: none.
-- Chips: Metal, any Apple family. The unit declares `backends = metal` and `modes = mlx_safe, mlx_stock`.
-- Zig dispatch: `dispatchGroupedMetal` in `src/ext/llm.zig` for `qs_gather_mm_bf16` (`.metal_bf16`) and `qs_gather_qmm_affine_bf16` (`.metal_q4`), reached from `ext.llm.dispatchGrouped` (`src/ext/llm.zig`) and `qs.llm.Step.groupedLinear`. `qs_qmm_affine_gen_bf16` has no runtime caller in `src/ops.zig`; a GPU test compiles it directly as a general affine reference.
+- Zig: `dispatchGroupedMetal` in `src/ext/llm.zig`. `groupedRoute` picks the kernel from the weight format. `qs.llm.Step.groupedLinear` and `ext.llm.dispatchGrouped` lead there.
+- Values the runtime always sets: `has_rhs_idx = 1`, `group_size = 64`, `bits = 4`, `lhs_is_u32 = 0`, `rhs_is_u32 = 0`. `has_lhs_idx` is 2 for a 2-D `x` and 0 for a 3-D `x`.
+- Grid: `.{ p.M, (p.N + 7) / 8, 1 }` threadgroups of `.{ 64, 1, 1 }` threads. With `M == 0` or `N == 0` nothing is launched.
+- Threads: one threadgroup computes 8 output columns of one row. 8 threads share a column: each adds up every eighth `k`, and three `simd_shuffle_xor` steps (4, 2, 1) join the 8 partial sums.
+- Threadgroup memory: none. Function constants: none.
+- Chips: any Apple GPU with Metal 3.2.
 
 ## Exactness
 
-- Math mode: the first declared mode is `mlx_safe` (`kg_elem_index_sort_quant.qk.hpp.unit`); `dispatchGroupedMetal` compiles at `metal_units.primaryMode(.kg_elem_index_sort_quant)`, which is `mlx_safe`. The unit also lists `mlx_stock`.
-- Accumulation is fp32: `acc = float(x) * float(w) + acc` per K element (contraction on in `mlx_safe`), then the 4/2/1 butterfly reduction, then one BF16 conversion `bfloat16_t(acc)` at the store.
-- For the affine kernels the weight is `q * scale + bias` in fp32 (`qs_affine_dequant_f32`); the comment above the general kernel names bits in `{2, 3, 4, 5, 6, 8}` and `group_size` in `{32, 64, 128}`, but the kernel does not check either value.
-- The unit's `.unit` sidecar lists the Stock MLX kernels whose rounding it reproduces (`bf16_allow` rows: `gemv_gather_bfloat16_bm8_bn1_sm1_sn32_tm4_tn4`, `affine_gather_qmm_rhs_bfloat16_t_gs_64_b_4_hgs_0_t_1`, `affine_qmm_t_bfloat16_t_gs_32_b_1_hgs_0_alN_0_batch_0_bm_32_bn_32`).
-- The GPU tests require 0-ULP equality against the CPU references and row invariance across M.
+- Math mode: `mlx_safe`, the first mode in `qs_elem_index_sort_quant.qk.hpp.unit`. The unit is also compiled for `mlx_stock`.
+- The sum is fp32. It is rounded to BF16 once, at the store.
+- A quantized weight is decoded in fp32 with `qs_affine_dequant_f32`.
+- The GPU tests compare with the CPU reference in `src/llm_ref.zig` and allow an error bound: the rounding error of an fp32 sum of `K` terms, plus 1 or 2 BF16 ULP. They do not ask for equal bits, because the CPU adds in another order.
 
 ## Tests
 
-- `gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & strict M=1/4/7/8 0-ULP row invariance` in `src/gpu_tests/matmul.zig` (compiles and runs `qs_qmm_affine_gen_bf16`).
 - `native llm: grouped projections preserve token-major route order` in `src/gpu_tests/llm_native.zig`.
 - `gpu: L1.4 qs.llm.Step.groupedLinear, combine, topK, recurrent parity vs llm_ref` in `src/gpu_tests/llm_ext.zig`.
-- `gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)` in `src/gpu_tests/kernels.zig` (checks `kg_elem_index_sort_quant` across its modes).
-- `quickgroup-elem: manifests, unit-file set bijection, uniqueness, and sourceFor routing` in `packages/groups/elem/test/conformance_tests.zig`.
+- `quickgroup-elem: manifests, unit-file set bijection, uniqueness, and sourceFor routing` in `packages/groups/elem/test/conformance_tests.zig`. It needs no GPU.
 
 ## Limits
 
-- Every kernel returns at run time when `m >= p.M || n >= p.N`, so partial column groups are masked.
-- `has_lhs_idx == 2` computes `xr = m / (p.M / p.lhs_rows)`; `M` must be a multiple of `lhs_rows` to give correct repeats. No check in the kernel or in `groupedDims` enforces this; `groupedDims` sets `has_lhs_idx = 2` only for 2-D `x` and refuses `xf.shape[0] != idf.shape[0]`.
-- Index lists are clamped, not refused: `qs_read_idx` adds `axis_len` to a negative `int32` index once, then returns 0 for any index that is still out of `[0, axis_len)`.
-- The affine kernels compute `words_per_row = (p.K * p.bits) >> 5` and `ng = p.K / p.group_size` with no check inside the kernel. On the Q4 route the caller refuses at run time: `groupedDims` returns `InvalidShape` when `K == 0 or (K % 64) != 0` and checks the `w_q`, `scales` and `biases` shapes against `K / 8` and `K / 64`.
-- `qs_gather_mm_bf16` handles K as `k = lk; k < K; k += 8` with no vectorization, and the kernels read one scalar per loop step.
-- `qs_qmm_affine_gen_bf16` implements the `transpose_w = true` layout only; it ignores `transpose_w`, `E`, `rhs_idx` and `has_rhs_idx`.
-- Donation, alias and bounds checks belong to the caller's `op_contract` in `src/ext/llm.zig`, not to these kernels.
+- The kernels do not check shapes. `groupedDims` in `src/ext/llm.zig` does, before the launch, and returns `InvalidShape` or `InvalidDType`.
+- For `q4_g64_affine`, `K` must be a multiple of 64 and not 0.
+- The formats `int8_b256f` and `hint4l_g16_h256` return `UnsupportedOperation`, and so does every backend other than Metal.
+- An index out of range is not an error. `qs_read_idx` adds the axis length once to a negative index. If the index is still out of range, it reads entry 0.

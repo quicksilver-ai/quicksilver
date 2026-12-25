@@ -31,7 +31,8 @@ Not built from the KGDAG, so no slots. Picked by `stock_route.zig` (`qmmPlainPla
 - Math mode `mlx_safe` (`qs_mlx_quantized_qmm.metal.unit`). Stock MLX body unchanged.
 
 ## Tests
-- `stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 6 and 8 bits` (`src/tests.zig`); `gpu: #579 quantized_matmul 2/4/8-bit known answers on the gs64 fast path and the generic path` (`src/gpu_tests/mlx_compat.zig`).
+- `stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 6 and 8 bits` (`src/tests.zig`). It checks which kernel is picked, and needs no GPU.
+- `scripts/abi/parity.py` compares the results with stock MLX on a GPU. The rows for BF16 are in `scripts/abi/cases/quant.tsv` and start with `omlx.qmm_`.
 
 ## Limits
 - Instantiated for BF16, `batched = 0`, non-NAX only. The plan functions send `use_all = batched or call.bits == 1` (`batched = call.b > 1`) to `kg_ops_mlx_all_quantized`; `qmmSplitKPlan` uses `use_all = call.bits == 1`.
