@@ -30,8 +30,8 @@ None. Kernel names `block_softmax_<type>`, `looped_softmax_<type>`, and `_precis
 - Body MLX 0.33.0 verbatim. Exponent is `fast::exp(x - max)`; float32 accumulates in float32, non-precise float16 and bfloat16 in `T`.
 ## Tests
 
-- `gpu: #667 ops_norm_reduce softmaxAxis mlx looped fallback at 512-thread limit` (`src/gpu_tests/norm_reduce.zig`).
-- `gpu: #547 complex64 floor_divide, logsumexp, softmax, 27 astype pairs, and dtype refusals` and `gpu: #1295 float64 CPU reductions, scans, sort, logsumexp, and non-last-axis softmax` (`src/gpu_tests/mlx_compat.zig`).
+- The looped-fallback test at a 512-thread limit (`src/gpu_tests/norm_reduce.zig`) calls `ops.softmaxAxisPrecise` with the `mlx` order on rows of 3000 and 4096 (bfloat16 precise and non-precise, float32). It caps the cached block pipelines at 512 threads, so the block plan falls back to the looped kernel. It checks every element against an f64 host reference within a tolerance.
+- Parity rows `softmax_mlx.*` (`scripts/abi/cases/norm.tsv`): block and looped rows for float32, float16 and bfloat16, precise and fast. `parity.py` compares them bit for bit with stock MLX on the same device.
 ## Limits
 
 - `softmaxAxisRoute` (runtime) picks `.mlx_row` only when `order == .mlx and inner_u == 1 and src.dtype == dst.dtype` and the dtype is bfloat16, float16 or float32; other cases take `qs_softmax_axis_*`. `float64` goes to `runSoftmaxHostF64` (`src/mlx_compat/mlx.zig`), which refuses a GPU stream.

@@ -48,7 +48,7 @@ Output of each loader is a BF16 tile. All loaders are TGP-staged (`uses_tgp_stag
 
 | Slot | What a part must provide | Owner of the list |
 |---|---|---|
-| `weight` | `is_direct_tensor = false`, `uses_tgp_staging = true`, `k_quantum`, `tgp_stride(bk)`, `apply`, `init<BM, BN, BK, NT>`, `fetch`, `store_tgp<BM, BN, BK, SMB_STRIDE, NT>` | `packages/groups/nax_bf16/src/graphs.zig` (`NAX_BF16_MATMUL_SLOT_CONTRACTS.weight`, `node_fp8_e4m3_weight_loader`, `node_gguf_q4_0_weight_loader`, `node_gguf_q8_0_weight_loader`, `node_mxfp4_weight_loader`, `node_mxfp4_split_weight_loader`) |
+| `weight` | `is_direct_tensor = false`, `uses_tgp_staging = true`, `k_quantum`, `tgp_stride(bk)`, `init<BM, BN, BK, NT>`, `fetch`, `store_tgp<BM, BN, BK, SMB_STRIDE, NT>` | `packages/groups/nax_bf16/src/graphs.zig` (`NAX_BF16_MATMUL_SLOT_CONTRACTS.weight`, `node_fp8_e4m3_weight_loader`, `node_gguf_q4_0_weight_loader`, `node_gguf_q8_0_weight_loader`, `node_mxfp4_weight_loader`, `node_mxfp4_split_weight_loader`) |
 
 ## Dispatch
 
@@ -67,11 +67,11 @@ Output of each loader is a BF16 tile. All loaders are TGP-staged (`uses_tgp_stag
 
 ## Tests
 
-- `nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 + e8m0=0 FTZ) GPU parity` in `src/gpu_tests/fusion_nax_bf16.zig`.
-- `gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact parity vs interleaved across dense, narrow, and skewed MoE` in the same file.
-- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs` in the same file.
-- `quickgroup-nax-bf16: swappable format loader graphs validate Metal-only and derive exact ABI layouts` and `quickgroup-nax-bf16: launchGeometry and embedded kernel hygiene` in `packages/groups/nax_bf16/src/root.zig`.
-- `nax_bf16 dispatch: selectGraph covers all 31 supported compositions with exact kernel symbols and contracts` in `packages/groups/nax_bf16/src/dispatch.zig`.
+All in `src/gpu_tests/fusion_nax_bf16.zig`.
+- `nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 + e8m0=0 FTZ) GPU parity`: runs `gemm_fp8_e4m3`, `gemm_q4_0`, `gemm_q8_0` and `gemm_mxfp4`. Each output must be within `0.015 * |ref| + 0.006 * sum|x*w| + 1e-3` of an f64 reference with f32-dequantized weights, and within `0.012 * |ref| + 1e-3` of one with BF16-rounded weights. An MXFP4 part runs `e8m0` values 0, 1, 253, 254 and 255 (0 flushes to zero, 255 gives NaN).
+- `gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact parity vs interleaved across dense, narrow, and skewed MoE`: `Mxfp4SplitWeightLoader` (u8 and u32 nibbles) must give the same bits as `Mxfp4WeightLoader` in dense, narrow and MoE graphs, including `e8m0` values 0, 127, 254 and 255.
+- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs`: runs dense GGUF Q4_0 and MXFP4 through `encode` and MoE MXFP4 (grouped and scatter) through `encodeMoe`, against f64 references.
+- `nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,16,17 and all 6 graphs` runs `narrow_mxfp4`, and `nax_bf16: MoE grouped-GEMM and weighted scatter-add GPU parity across empty, partial, and multi-tile experts` runs `moe_mxfp4` and `moe_mxfp4_scatter`, each within `0.015 * |ref| + 0.08` of an f64 reference.
 
 ## Limits
 

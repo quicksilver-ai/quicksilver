@@ -42,8 +42,8 @@ Thread `tid` copies vector `tid` of the source. Its destination vector is `(bh *
 
 ## Tests
 
-- `qwen4_fus: KIT-02 cacheOpsAppend` in `packages/groups/qwen4/src/tests_parity.zig`. It runs `runKit02` in `packages/groups/qwen4/src/rows.zig`, which compares the cache bytes of `launchDagKit02` with two `launchKvAppend4D` control launches.
-- `packages/groups/attn/test/conformance_tests.zig` validates the graph and counts it as one of the two `qwen4` graphs.
+- `qwen4_fus: KIT-02 cacheOpsAppend` in `packages/groups/qwen4/src/tests_parity.zig`. It runs `runKit02` in `packages/groups/qwen4/src/rows.zig`. `FUS2_PR2_OWNERSHIP` in `packages/groups/qwen4/src/candidates_pr2.zig` marks all three KIT-02 shapes `.fused_dag`, so the candidate arm calls `launchDagKit02`. The control arm calls `launchKvAppend4D` twice (K, then V). Shapes: `HKV = 2`, `cap = 320`, a 64-row prefix, and 1, 8 or 16 new rows. Rows `[0, 64 + new_len)` of each head of `k_cache` and `v_cache` must match the control bit for bit.
+- `packages/groups/attn/test/conformance_tests.zig` (host only) validates the graph and counts it as one of the two `qwen4` graphs.
 
 ## Limits
 

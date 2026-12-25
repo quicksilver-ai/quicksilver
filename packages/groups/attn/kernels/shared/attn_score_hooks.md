@@ -49,8 +49,13 @@ The score hook is the epilogue of the loader chain. A replacement must give a pa
 
 ## Tests
 
-- `src/gpu_tests/attn.zig`: `gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL` (mask), `gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance` (resolver), and the 256-Q8 SDPA parity test (INT8 mask).
-- No test of the header alone.
+No test of the header alone. These GPU tests in `src/gpu_tests/attn.zig` reach the helpers through a core and check only the core's output:
+
+- `CausalWindowScoreHook::mask_score`: the dense test (`gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL`). Its `dk128_dv128_wn1_win_sinks` case (causal, window 128), `dk128_dv128_wn2_sinks` and `dk192_dv128_wn1` (causal) cases run the KGDAG graphs that call it. The `dk128_dv128_noncausal_kl_lt_ql` case runs the same graph with causal off, where the core does not call the mask. Output must be within `1.5 * bound + 1e-3` of `refDenseSdpaF64`. The dense `dk192_dv128_wn2` and `dk256_dv256_wn2` cases use the copy in `attn_score_hooks.h` instead.
+- `CausalWindowScoreI8Hook::mask_score`: part A of the NAX INT8 test runs both 256-Q8 graphs causal, the `WM = 2` case with window 64. Output must be within `1.5e-2 * |ref| + 4e-3` of `refDense256Q8F64`.
+- `TreePathResolverHook::resolve`: the lane test (`gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance`) runs the lane tail with a branching tree of 16 nodes. Output must be within `1.5 * bound + 1e-3` of `refLaneRowF64` over each node's tree path. Its planted control changes V at node 0's resolved tree slot and requires node 0's output to change.
+
+All three tests need NAX.
 
 ## Limits
 

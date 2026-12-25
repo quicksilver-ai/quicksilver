@@ -30,9 +30,9 @@ flowchart LR
 - Selection (`routeMatmul`, case 3, runtime): `use_nax and call.batch_size_out == 1` and `k64 >= 3 * max_mn or (max_mn <= 1024 and k64 > 2 * max_mn)`. Tiles: `128x128x512 wm4 wn4`; on `'d'` with `m <= 2048 and n <= 2048`, `64x64x256 wm2 wn2` and `part_size = 2048`; then `64x64x256 wm2 wn2` whenever `(m + n) / 2 < 512 or call.k <= 4096`. `part_size` starts at 4096, then `k / 2` when `k <= 1024`, 1024 when `k <= 2048`, 2048 when `k <= 4096`; `split_k_partitions = ceil(k / part_size)`.
 - Grid `{(tn << swizzle_log) * ceil(tm / (1 << swizzle_log)) * split_k_partitions, 1, 1}` (`swizzle_log` on `'d'`: 0 when `m > n` else 1; else 0 when `tm <= 3` else 1); threadgroup `{32, wn, wm}`. Metal 4.0, unit `kg_ops_steel_gemm_splitk_bf16_nax`.
 ## Exactness
-Math mode `mlx_safe`, prewarmed in `mlx_safe` (`qs_mlx_steel_gemm_splitk_bf16_nax.metal.unit`); float32 partials, partitions summed in order by pass 2. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_bf16.mn_splitk_*`, `scripts/abi/cases/matmul.tsv`).
+Math mode `mlx_safe`, prewarmed in `mlx_safe` (`qs_mlx_steel_gemm_splitk_bf16_nax.metal.unit`); the prewarm schedule in `src/mlx_compat/prewarm.zig` compiles `steel_gemm_splitk_nax_nt_bfloat16_float32_bm64_bn64_bk256_wm2_wn2`. Float32 partials, partitions summed in order by pass 2. Must match stock MLX 0.33.0 bit for bit.
 ## Tests
-- `stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)` in `src/tests.zig` (bfloat16 shapes that route to `.splitk_nax`).
-- `#1477 prewarm: build-generated manifest, SCHEDULE ordering, device filtering, and QS_NO_PREWARM opt-out` in `src/tests.zig` covers the prewarm `SCHEDULE` in `src/mlx_compat/prewarm.zig`, which lists `steel_gemm_splitk_nax_nt_bfloat16_float32_bm64_bn64_bk256_wm2_wn2`.
+- The host-only route test for float16 and bfloat16 in `src/tests.zig`: on a NAX device of class `'s'`, a bfloat16 73x275x33 matmul with A transposed, and the same matmul with an `ldb` too large for the thin route, must take the NAX split-K route. It checks the route kind only, not the kernel name, and runs no kernel.
+- ABI parity rows `matmul_bf16.mn_splitk_*` in `scripts/abi/cases/matmul.tsv`: `scripts/abi/parity.py` compares the output bit for bit with stock MLX on the same device. They reach this unit only on a NAX device.
 ## Limits
 NAX only; non-NAX split-K uses `qs_mlx_steel_gemm_bf16.metal`. `routeMatmul` returns `.invalid` when `part_size <= 0` or when `std.math.mul(i32, split_k_partitions, m * n)` overflows.

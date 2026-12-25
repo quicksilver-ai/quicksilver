@@ -57,12 +57,16 @@ Params: `AttnLaneTailParams`, derived by `HostParamsType` from the graph: `P` (c
 - Math mode: `mlx_safe` (group tag `attn`). The conformance test checks the generated math mode.
 - Scores are `S * scale`; keys at or past the node's limit `P + depth + 1` score `-INFINITY`. Rescale uses `qs_softmax_rescale_tile_fast_f32` and probabilities use `qs_softmax_prob_fast_f32`. Probabilities go to `myP` as half; P @ V accumulates in fp32 with `multiply_accumulate`.
 - Unresolved key slots (`resolve` returns a negative slot) stage as zero.
-- The GPU test requires the strided chain and the verify tree within the f64 row bound (`refLaneRowF64`), and `W = 16` against `W = 1` row invariance bit for bit.
+- The GPU test checks the output of the whole chain (partial, tail, merge) against the f64 row reference `refLaneRowF64` inside a per-element bound, and `W = 16` against `W = 1` row invariance bit for bit.
 
 ## Tests
 
-- `gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance` in `src/gpu_tests/attn.zig`.
-- In `packages/groups/attn/test/conformance_tests.zig`: the manifest and KGDAG header test checks that the core calls `opS.run(qT, tK16, S)` and not `opS.run(tQ, tK16`; the generated-unit test pins `smem_bytes` at 10,240 and the `mlx_safe` math mode, and rejects an over-budget lane mutant; `quickgroup-attn: launch geometry and multi-pass edge partitioning` covers `computeLaneGeometry`; `quickgroup-attn: host shape, dtype, stride, and scratch validation (dense, lane, qkv_packed)` covers `validateLaneMeta`.
+- The lane test in `src/gpu_tests/attn.zig` (`gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance`). It calls `laneAttnSdpaD256`, which records the hand-written partial, this tail and the lane merge. It checks only the final BF16 output, so it checks the three kernels together. It needs NAX.
+  - Shape: `H = 8`, `HKV = 2`, `committed = 580` (so `pt = 576`, `ca = 2`, `ncb = 1`), `W = 16`, `max_depth = 7`, a branching verify tree, and K and V with row stride `256 + 64` and NaN in the gaps.
+  - Every output row must be within `1.5 * bound + 1e-3` of `refLaneRowF64` in `packages/groups/attn/src/shared.zig`, over the committed keys plus the node's tree path. The reference gives the per-element bound.
+  - A `W = 1` run of node 0 must match row 0 of the `W = 16` run bit for bit.
+  - Planted control: it flips one value of V at node 0's tree slot (a key that only this tail reads) and requires node 0's output to change.
+- In `packages/groups/attn/test/conformance_tests.zig` (host only, no GPU): the manifest and KGDAG header test checks the core source text for `opS.run(qT, tK16, S)` and the absence of `opS.run(tQ, tK16`; the generated-unit test pins `smem_bytes` at 10,240 and the `mlx_safe` math mode; `quickgroup-attn: launch geometry and multi-pass edge partitioning` checks `computeLaneGeometry` results and refusals; `quickgroup-attn: host shape, dtype, stride, and scratch validation (dense, lane, qkv_packed)` checks that `validateLaneMeta` refuses a short `k`, mismatched `v` and `out`, bad `paths` and `depths` shapes, and short or wrong-dtype scratch.
 
 ## Limits
 

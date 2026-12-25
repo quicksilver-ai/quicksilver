@@ -1,6 +1,6 @@
 # qs_mlx_indexing_scatter_none.metal
 
-Writes `out[indices] = updates`, backing `mlx_scatter` (`Scatter` with op `None`). It includes the vendored MLX 0.33.0 header `indexing/scatter.h`, uses code copied from the MLX JIT indexing header (jit/indexing.h, not vendored here), and instantiates `scatter_impl` for 10 data dtypes, 0 to 2 index arrays, `updc` true or false, and `nwork` 1 or 4.
+Writes `out[indices] = updates`, backing `mlx_scatter` (`Scatter` with op `None`). It includes the vendored MLX 0.33.0 headers `utils.h`, `reduce_utils.h` and `indexing/scatter.h`. The kernel macros are the wrapper's own. Its header comment says they follow the MLX JIT indexing header (jit/indexing.h), which is not vendored here, so that claim is not checked against a file. It instantiates `scatter_impl` for 10 data dtypes, 0 to 2 index arrays, `updc` true or false, and `nwork` 1 or 4.
 ## Graph
 
 Stock MLX, kept as it is on purpose.
@@ -28,10 +28,12 @@ None. Kernel names `scatter<type><idx>_none_<nidx>_updc_<true|false>_nwork<nwork
 - `isScatterPrecompiled`: false when `large`; `nidx == 0` needs `nwork == 1`; `nidx == 1` needs an int32, uint32 or int64 index and `nwork == 1 or nwork == 4`; `nidx == 2` needs one of those index dtypes and `nwork == 1`; otherwise JIT. Unit `kg_ops_mlx_indexing_scatter_none`: Metal 3.2, `mlx_stock`, flattened source.
 ## Exactness
 
-- Math mode `mlx_stock` only; body MLX 0.33.0 verbatim. Negative signed indices add the axis size (`offset_neg_idx`).
+- Math mode `mlx_stock` only (`qs_mlx_indexing_scatter_none.metal.unit`). The kernel body `scatter_impl` comes unchanged from the vendored `indexing/scatter.h`. Negative signed indices add the axis size (`offset_neg_idx`).
+- No test runs stock MLX beside this unit.
 ## Tests
 
-- `gpu: #1369 stock scatter_add_axis (f32, bf16, i32) + scatter* + masked_scatter + JIT tail counter` (`src/gpu_tests/mlx_compat.zig`); `gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views` (`src/gpu_tests/mlx_compat.zig`, item 11); `stock_indexing (#1369): decideGather, decideGatherAxis, decideScatterAxis, decideScatter, decideMaskedScatter` (`src/tests.zig`).
+- The `port-1369-part2 ... match MLX kernels and views` test (`src/gpu_tests/mlx_compat.zig`), `mlx_unique` part. `mlx_unique` runs `mlx_scatter` with a 1-D uint32 index array, which takes this unit. The test checks the unique values, first indices, inverse and counts exactly against hand-written values, and checks that three scatter dispatches ran and no scatter-axis dispatch.
+- `stock_indexing (#1369): ..., decideScatter, ...` (`src/tests.zig`): host check, no GPU run. It asserts a `scatter..._none_..._nwork4_int` kernel name, that it picks this unit, and that a uint64 output is refused.
 ## Limits
 
 - Run-time checks in `decideScatter`: `out.dtype.byteSize() == 8`, `nidx > METAL_MAX_INDEX_ARRAYS` (20) or a non-integer index dtype returns `UnsupportedOperation`; `indices.len != nidx` or `upd.ndim < idx_ndim` returns `InvalidShape`. The caller copies `src` to `out_t` before `encodeScatter`.

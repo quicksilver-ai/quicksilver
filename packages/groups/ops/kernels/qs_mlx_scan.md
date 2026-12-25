@@ -27,11 +27,12 @@ None. Kernel names `contig_scan_<reverse_><inclusive_|exclusive_><op>_<in>_<out>
 - Unit `kg_ops_mlx_scan`: Metal 3.2, `modes = mlx_stock`, flattened source. Caller `runScan` (`src/mlx_compat/mlx.zig`).
 ## Exactness
 
-- Math mode `mlx_stock` only; bodies MLX 0.33.0 verbatim; the reduction order is the scan's prefix order. `CumMax`/`CumMin` propagate NaN; on a tie the current value wins (checked in the `cum_axis_f32` test below).
+- Math mode `mlx_stock` only; bodies MLX 0.33.0 verbatim; the reduction order is the scan's prefix order. `CumMax`/`CumMin` propagate NaN; on a tie the current value wins (checked by the first test below).
 ## Tests
 
-- `gpu: #667 qs_elem_tail cum_axis_f32 (cumsum + cummax, all 4 reverse/inclusive modes, NaN/+-0 bits) exact` (`src/gpu_tests/copy_elem.zig`).
-- `gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views` and `gpu: #1484 complex64 unary math, predicates, where, reductions, scans, sort, random, io, indexing, matmul (GPU + CPU)` (`src/gpu_tests/mlx_compat.zig`).
+- `src/gpu_tests/copy_elem.zig`: the `cum_axis_f32` test runs `mlx_cumsum_axis` and `mlx_cummax_axis` on a middle axis (strided scan) in all four reverse and inclusive modes. It checks the bits against a host model of the stock prefix order and of stock `CumMax`, with NaN and signed-zero lanes.
+- `src/gpu_tests/mlx_compat.zig`: the test that `mlx_masked_scatter` and a strided bool `mlx_cumsum_axis` pick the stock kernel names `contig_scan_exclusive_sum_bool__uint32` and `contig_scan_inclusive_sum_int32_int32`, with exact integer results.
+- `src/gpu_tests/mlx_compat.zig`: the complex64 coverage test runs cumsum, cumprod, cummin, cummax and logcumsumexp on complex64 on the GPU and compares them with the host CPU path within `1e-4`.
 ## Limits
 
 - `runScan` (runtime) scans in place only when the input is contiguous and `strides[ax] != 0`; otherwise it copies to an `out_dt` output first. `float64` is refused on a GPU stream. Bool `sum` outputs int32.

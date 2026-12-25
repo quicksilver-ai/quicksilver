@@ -30,9 +30,9 @@ flowchart LR
 - Selection (`routeMatmul`, case 3, runtime), the same rules as `qs_mlx_steel_gemm_splitk_bf16_nax.md`: `use_nax and call.batch_size_out == 1` and `k64 >= 3 * max_mn or (max_mn <= 1024 and k64 > 2 * max_mn)`; tile and `part_size` from `m`, `n`, `k` and the device class; `split_k_partitions = ceil(k / part_size)`.
 - Grid `{(tn << swizzle_log) * ceil(tm / (1 << swizzle_log)) * split_k_partitions, 1, 1}`; threadgroup `{32, wn, wm}`. Metal 4.0, unit `kg_ops_steel_gemm_splitk_f16_nax`.
 ## Exactness
-Math mode `mlx_safe`, prewarmed in `mlx_safe` (`qs_mlx_steel_gemm_splitk_f16_nax.metal.unit`); float32 partials, partitions summed in order by pass 2. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f16.mn_splitk_*`, `scripts/abi/cases/matmul.tsv`).
+Math mode `mlx_safe`, prewarmed in `mlx_safe` (`qs_mlx_steel_gemm_splitk_f16_nax.metal.unit`); the prewarm schedule in `src/mlx_compat/prewarm.zig` compiles `steel_gemm_splitk_nax_nt_float16_float32_bm64_bn64_bk256_wm2_wn2`. Float32 partials, partitions summed in order by pass 2. Must match stock MLX 0.33.0 bit for bit.
 ## Tests
-- `stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)` in `src/tests.zig` (route classes; its `.splitk_nax` cases use bfloat16).
-- `#1477 prewarm: build-generated manifest, SCHEDULE ordering, device filtering, and QS_NO_PREWARM opt-out` in `src/tests.zig` covers the prewarm `SCHEDULE` in `src/mlx_compat/prewarm.zig`, which lists `steel_gemm_splitk_nax_nt_float16_float32_bm64_bn64_bk256_wm2_wn2`; parity rows `matmul_f16.mn_splitk_*`.
+- No unit test or GPU test in `src/` checks this unit. The host-only route tests in `src/tests.zig` check NAX split-K only for float32 and bfloat16.
+- ABI parity rows `matmul_f16.mn_splitk_*` in `scripts/abi/cases/matmul.tsv`: `scripts/abi/parity.py` compares the output bit for bit with stock MLX on the same device. They reach this unit only on a NAX device.
 ## Limits
 NAX only; non-NAX split-K uses `qs_mlx_steel_gemm_f16.metal`. `routeMatmul` returns `.invalid` when `part_size <= 0` or when `std.math.mul(i32, split_k_partitions, m * n)` overflows.

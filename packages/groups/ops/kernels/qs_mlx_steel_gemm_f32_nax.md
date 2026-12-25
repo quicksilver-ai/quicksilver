@@ -30,9 +30,10 @@ flowchart LR
 - Selection (`routeMatmul`, runtime): `use_nax = !call.is_complex64 and !call.force_regular_non_nax and call.supports_nax and (call.enable_tf32 or call.dtype != .float32)`; float32 takes this route only with `enable_tf32` true. Tile choice by device class as for 16-bit.
 - Grid `{tn << swizzle_log, ceil(tm / (1 << swizzle_log)), batch_size_out}` (`swizzle_log` 2 on `'s'`/`'c'`; on `'d'`, 0 when `m > n` else 2; else 0 when `tm <= 3` else 1); threadgroup `{32, wn, wm}`. Metal 4.0, unit `kg_ops_steel_gemm_f32_nax`.
 ## Exactness
-Math mode `mlx_safe` (`qs_mlx_steel_gemm_f32_nax.metal.unit`); TF32 tensor math. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f32.mn_*`); `gpu: #1369 MLX_ENABLE_TF32=0 switches f32 matmul, qmm, and sdpa from NAX TF32 to full IEEE-754 f32` covers both modes.
+Math mode `mlx_safe` (`qs_mlx_steel_gemm_f32_nax.metal.unit`); TF32 tensor math. Must match stock MLX 0.33.0 bit for bit.
 ## Tests
-- `stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)` in `src/tests.zig` (`steel_gemm_fused_nax_*_float32_float32_*` names, swizzle and grid).
-- `gpu: #1369 MLX_ENABLE_TF32=0 switches f32 matmul, qmm, and sdpa from NAX TF32 to full IEEE-754 f32` in `src/gpu_tests/mlx_compat.zig`; parity rows `matmul_f32.mn_*`.
+- The host-only route test for the NAX and non-NAX rules in `src/tests.zig`, float32 cases: on NAX devices of class `'s'`, `'d'` and `'g'` it checks the `steel_gemm_fused_nax_*_float32_float32_*` kernel names, `bm`, `bn`, `bk`, `swizzle_log` and alignment flags, the `bk = 64` case for large K on `'s'`, and that a batch of 3 takes the fused NAX route. It runs no kernel.
+- The GPU test in `src/gpu_tests/mlx_compat.zig` that turns `MLX_ENABLE_TF32` off and on: on a NAX device with TF32 on, a 64x64x64 float32 matmul of values `1 + 2^-15` takes this unit and must give `64.0` within `1e-5` (TF32 rounds `1 + 2^-15` to 1), unlike the TF32-off result. It is a value check, not a comparison with stock MLX.
+- ABI parity rows `matmul_f32.mn_*` in `scripts/abi/cases/matmul.tsv`: `scripts/abi/parity.py` compares the output bit for bit with stock MLX on the same device. On a NAX device, the rows that do not take the split-K route reach this unit.
 ## Limits
 Metal 4.0 NAX with TF32 only; when `use_nax` is false (no NAX, `enable_tf32` false, complex64, or `force_regular_non_nax`), float32 uses `qs_mlx_steel_gemm_f32.metal`. `routeMatmul` returns `.invalid` when `call.m < min_m or call.n < min_n or call.k <= 0` (`min_m`, `min_n` are 1 only for `allow_unit_mn`/`allow_m1` callers, else 2). The thin route excludes float32 (`call.dtype != .float32`); with `batch_size_out == 1` the NAX split-K route (case 3) is tried first.

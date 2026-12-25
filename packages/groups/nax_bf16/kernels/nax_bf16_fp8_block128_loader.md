@@ -44,7 +44,7 @@ Output is a BF16 tile. The loader sets `uses_tgp_staging = true`, `k_quantum = 3
 
 | Slot | What a part must provide | Owner of the list |
 |---|---|---|
-| `weight` | `is_direct_tensor = false`, `uses_tgp_staging = true`, `k_quantum`, `tgp_stride(bk)`, `apply`, `init<BM, BN, BK, NT>`, `fetch`, `store_tgp<BM, BN, BK, SMB_STRIDE, NT>` | `packages/groups/nax_bf16/src/graphs.zig` (`NAX_BF16_MATMUL_SLOT_CONTRACTS.weight`, `node_fp8_block128_bf16_loader`) |
+| `weight` | `is_direct_tensor = false`, `uses_tgp_staging = true`, `k_quantum`, `tgp_stride(bk)`, `init<BM, BN, BK, NT>`, `fetch`, `store_tgp<BM, BN, BK, SMB_STRIDE, NT>` | `packages/groups/nax_bf16/src/graphs.zig` (`NAX_BF16_MATMUL_SLOT_CONTRACTS.weight`, `node_fp8_block128_bf16_loader`) |
 
 ## Dispatch
 
@@ -62,11 +62,11 @@ Output is a BF16 tile. The loader sets `uses_tgp_staging = true`, `k_quantum = 3
 
 ## Tests
 
-- `nax_bf16: FP8-Block128 (2D 128x128 scales) GPU parity across M>64 non-aligned and multi-block scales` in `src/gpu_tests/fusion_nax_bf16.zig`.
-- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs` in the same file.
-- `quickgroup-nax-bf16: FP8-Block128, narrow BM=16 decode, and MoE grouped-GEMM graphs validate Metal-only with exact ABI` in `packages/groups/nax_bf16/src/root.zig`.
-- `nax_bf16 dispatch: selectGraph covers all 31 supported compositions with exact kernel symbols and contracts` and `nax_bf16 dispatch: op_contract validates dense, narrow, FP8-B128, and MoE contracts headlessly` in `packages/groups/nax_bf16/src/dispatch.zig`.
-- Zero-overhead proof `metal4-air-nax-bf16-fp8-b128` in `packages/groups/nax_bf16/air_proofs.zig`.
+All in `src/gpu_tests/fusion_nax_bf16.zig`. The references are f64 sums over the decoded FP8 weights times the block scale.
+- `nax_bf16: FP8-Block128 (2D 128x128 scales) GPU parity across M>64 non-aligned and multi-block scales`: runs `gemm_fp8_b128` twice per shape; the two outputs must be bit-identical and within `0.015 * |acc| + 0.08` of the reference.
+- `nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,16,17 and all 6 graphs`: runs `narrow_fp8_b128`, including odd K step counts (`K = 160`, `K = 32`), within `0.015 * |acc| + 0.08`.
+- `nax_bf16: MoE grouped-GEMM and weighted scatter-add GPU parity across empty, partial, and multi-tile experts`: runs `moe_fp8_b128` within `0.015 * |acc| + 0.08`.
+- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs`: runs dense FP8-B128 through `encode` (within `0.012 * |ref| + 1.5e-3` of a reference with BF16-rounded weights) and narrow FP8-B128 (within `0.015 * |acc| + 0.08`).
 
 ## Limits
 

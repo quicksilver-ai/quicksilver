@@ -54,9 +54,12 @@ The two prologues sit first in each NAX loader chain, for example `QsChain<AttnN
 
 ## Tests
 
-- `packages/groups/attn/test/conformance_tests.zig`: the KGDAG validation test checks that every graph's headers start with `attn/` and that every unit starts with the SPDX line and has no `#define QS_FP_CONTRACT_ON`. The SMEM-budget test audits the standalone units that embed `attn_tiles.h`.
-- The dense, lane, QKV packed, 256-Q8 and flash INT8 GPU tests in `src/gpu_tests/attn.zig` exercise the tiles through the cores.
-- No test of the header alone.
+No test of the header alone. Only three kinds of kernel use the tile types (`NAXTile`, `load_rows`, `store_rows`, `row_reduce`, `Exp2SubOp`): the dense KGDAG core, the hand-written `attn_dense_nax_bf16.metal` (through `attn_tiles.h`), and the 256-Q8 core. The lane tail and QKV packed cores take only `unpack_i64` from the prologue. The QKV packed core also uses the `QS_ATTN_FOR_HELD` macros, and defines its own copy when they are not yet defined. The Flash-INT8 core has the INT8 prologue in its chain but uses none of its members. `attn_lane_bf16.metal` uses nothing from `attn_tiles.h`.
+
+- The dense test in `src/gpu_tests/attn.zig` (`gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL`) runs all three graph variants and both hand-written entries. Several cases have `qL` or `kL` that are not multiples of the tile, so `load_rows` and `store_rows` run on partial tiles. Output must be within `1.5 * bound + 1e-3` of `refDenseSdpaF64`. Needs NAX.
+- Part A of the NAX INT8 test runs both 256-Q8 graphs with `qL = 80` and `50`, `kL = 192` and `140`. Output must be within `1.5e-2 * |ref| + 4e-3` of `refDense256Q8F64`. Needs NAX.
+- The lane and QKV packed tests reach only `unpack_i64` (and, for QKV packed, the `QS_ATTN_FOR_HELD` macros).
+- `packages/groups/attn/test/conformance_tests.zig` (host only): the manifest test checks that every graph's headers start with `attn/`, and that every `.qkh.hpp` unit in `KERNEL_UNITS` (this file included) starts with the SPDX line and has no `#define QS_FP_CONTRACT_ON`.
 
 ## Limits
 

@@ -26,12 +26,12 @@ None. Names `gemv_<t_><type>_bm{bm}_bn{bn}_sm{sm}_sn{sn}_tm{tm}_tn{tn}_nc{nc}_ax
 
 ## Dispatch and exactness
 - Routes, grids and function constants: `src/mlx_compat/stock_route.zig` (`routeGemv`, `GemvPlan`, `encodeGemv`) and `src/mlx_compat/stock_matmul_ext.zig` (`planGatherMv`, `encodeGatherMv`, `planGatherMmWide`, `encodeGatherMmWide`). `routeGemv` sets grid `{ceilDiv(out_vec_len, n_out_per_tgp), 1, batch_size}` and threadgroup `{32, bn, bm}`; `planGatherMv` uses the same form.
-- Unit `kg_ops_mlx_all_gemv`: `routeGemv` picks it only when `call.is_complex64`, with `math_mode = .mlx_stock`; other dtypes take `gemvUnit(call.dtype)`. Metal 3.2 (`qs_mlx_all_gemv.metal.unit`). `gemv.metal` is MLX v0.33.0 verbatim; GPU tests require bit-exact output against Stock MLX 0.33.0.
+- Unit `kg_ops_mlx_all_gemv`: `routeGemv` picks it only when `call.is_complex64`, with `math_mode = .mlx_stock`; other dtypes take `gemvUnit(call.dtype)`. `mlx_stock` only, Metal 3.2, no prewarm (`qs_mlx_all_gemv.metal.unit`). The wrapper header says the file is all of `gemv.metal`, verbatim: it only includes the vendored file.
 
 ## Tests
-- `stock_route: #1484 complex64 matmul and gemv routing (non-NAX, small-dev tile, split-K complex64 partials)` (`src/tests.zig`).
-- `stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)` (`src/tests.zig`).
-- `stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gather_mm routing` (`src/tests.zig`).
+- The complex64 GPU and CPU test (`src/gpu_tests/mlx_compat.zig`). Its matmul part runs `mlx_matmul` and `mlx_addmm` on complex64 with M or N equal to 1 (shapes 1x1x17, 1x13x29, 13x1x29), which takes the complex64 GEMV route. It compares the GPU output to the CPU output within an absolute 1e-3 on each real and imaginary part; this is not a bit-for-bit comparison with stock MLX.
+- The `stock_route` complex64 matmul and gemv routing test (`src/tests.zig`). Host check only, no GPU run: it asserts that the complex64 GEMV route picks `kg_ops_mlx_all_gemv` with a `gemv_t_complex64_*` name.
+- The `stock_matmul_ext` segmented, block-masked and gather routing test (`src/tests.zig`). Host check only, no GPU run: its gather part asserts the `gemv_gather_*` name from `planGatherMv` and the `gemv_wide_gather_*` name from `planGatherMmWide`.
 
 ## Limits
 - Run-time route checks, each returning `null` (no route): `routeGemv` needs `@min(call.m, call.n) == 1`, `call.k > 0` and `call.batch_size != 0`. `routeGemvWide`, which `planGatherMmWide` calls, needs `call.arch_gen >= 15`, `m > 1`, `n > 1`, `@rem(call.k, 4) == 0`, 4-element-aligned offsets, `lda`, `ldb` and batch strides, and `passes = ceilDiv(m, tile_cap) <= 3` with `tile_cap = 4` for float32 and 5 otherwise. Per-dtype units `kg_ops_gemv_{f16,bf16,f32}` serve the plain routes; this unit serves complex64 and gathered variants.

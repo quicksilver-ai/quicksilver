@@ -23,12 +23,12 @@ None. One op (`DivMod`) per dtype and layout class; names by `stock_binary.get_k
 
 ## Dispatch and exactness
 - Zig dispatch: `decideDivMod` and `encodeDivMod` (`src/mlx_compat/stock_binary_two.zig`). General case: grid `{dim0, dim1, rest}` with `get_block_dims_common(grid[0], grid[1], grid[2], 10)`; otherwise grid `{nthreads, 1, 1}` with threadgroup `@min(bound.max_threads, nthreads)`; when `large` is set, the grid is 2-D from `sk.get_2d_grid_dims_divisor`. In the general case `encodeDivMod` returns `ThreadgroupSizeExceeded` at run time if `bound.max_threads != 1024`.
-- Unit `kg_ops_mlx_binary_two`: `mlx_stock` (`stock_kernel.zig` binds every `sk.Kernels` unit with `.mlx_stock`), Metal 3.2 (`qs_mlx_binary_two.metal.unit`). `binary_two.metal` is MLX v0.33.0 verbatim; kernel names match stock's routing (kernel-name test below).
+- Unit `kg_ops_mlx_binary_two`: `mlx_stock` (`stock_kernel.zig` binds every `sk.Kernels` unit with `.mlx_stock`), Metal 3.2 (`qs_mlx_binary_two.metal.unit`). The wrapper only includes `binary_two.metal`, which is MLX v0.33.0 verbatim.
 
 ## Tests
-- `stock_binary_two, logsumexp, searchsorted, cross_entropy, random (#1369): kernel names` (`src/tests.zig`).
-- `gpu: #1295 compiled float64 CPU ops match stock with no host work during tracing` (`src/gpu_tests/mlx_compile.zig`) covers `mlx_divmod` on the CPU stream and compiled.
-- No GPU test runs a DivMod kernel; only the kernel-name test checks this unit.
+- `src/tests.zig` checks the names `decideDivMod` picks for scalar, row, column, permuted and large operands (`ss_`, `sv_`, `vs_`, `vv_`, `g2_`, `vvn_`). This is a host check of names and output layout; it does not run the kernel.
+- A compiled-elementwise test in `src/gpu_tests/mlx_compile.zig` runs `mlx_divmod` on the GPU on two `int32` `[4, 6]` arrays, directly and through `mlx_compile`. It checks that the compiled outputs equal the direct ones. It does not compare with stock MLX or with a host reference.
+- No GPU test checks DivMod results for other dtypes.
 
 ## Limits
 - Only `DivMod` is here; single-output binary ops are in `qs_mlx_all_binary.metal`. In `mlx_divmod` (`src/mlx_compat/mlx.zig`), a `float64` operand takes the host path, which fails unless `isCpuStream(s)` and refuses a complex64 partner. 8-byte dtypes have no narrow (`svn_`/`vsn_`/`vvn_`) kernels: `KernelsFor` adds `narrow_prefixes` only when `dt.byteSize() < 8` (compile time).

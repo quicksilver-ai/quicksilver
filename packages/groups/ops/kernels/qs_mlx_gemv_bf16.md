@@ -1,10 +1,10 @@
 # qs_mlx_gemv_bf16.metal
 
-Instantiation wrapper over vendored MLX source: `packages/mlx_stock_metal/mlx/backend/metal/kernels/gemv.h` (MLX v0.33.0). It instantiates the stock `gemv`, `gemv_t` and `gemv_wide` templates for bfloat16 for `min(M, N) == 1` matmuls: `out_vec = mat * in_vec`, with optional `alpha * out + beta * bias`.
+Instantiation wrapper over vendored MLX source: `packages/mlx_stock_metal/mlx/backend/metal/kernels/gemv.h` (MLX v0.33.0). It instantiates the stock `gemv`, `gemv_t` and `gemv_wide` templates for bfloat16. `gemv` and `gemv_t` serve `min(M, N) == 1` matmuls: `out_vec = mat * in_vec`, with optional `alpha * out + beta * bias`. `gemv_wide` serves `2 <= M <= 15` with `b` transposed.
 
 ## Graph
 
-Stock MLX, kept as it is on purpose.
+The kernel bodies come unchanged from vendored `gemv.h`. The wrapper is a subset of stock `gemv.metal` for bfloat16: the same 7 `gemv` and 7 `gemv_t` tiles, and `gemv_wide` for `nv` 2 to 5 with `kl32` and `nv` 3 to 5 with `kl16`. Stock also has `nv2_kl16` and the `gemv_gather`, `gemv_t_gather` and `gemv_wide_gather` kernels; the wrapper leaves them out.
 
 ```mermaid
 flowchart LR
@@ -23,13 +23,12 @@ Not built from the KGDAG; no slots. Route and grid: `src/mlx_compat/stock_route.
 - Unit `kg_ops_gemv_bf16`: Metal 3.2, `mlx_safe`, flattened source. Zig dispatch: `stock_route.encodeGemv`, `encodeGemvWide`.
 
 ## Exactness
-`mlx_safe` (`.math_mode` in `routeGemv` and `routeGemvWide`). MLX v0.33.0 verbatim; `GemvWide` accumulates in `DefaultAccT<T>` (`gemv.h`).
+`mlx_safe`, the only mode in the unit; `routeGemv` and `routeGemvWide` set `.math_mode = .mlx_safe` for bfloat16. `GemvWide` accumulates in `DefaultAccT<T>` (`gemv.h`).
 
 ## Tests
-- Parity row `gemv.bf16` in `scripts/abi/cases/matmul.tsv` (`mlx_transpose+mlx_matmul`, bfloat16, shape `1x64`).
-- Route test `stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)` (`src/tests.zig`); its 16-bit `gemv_wide` rows expect `gemv_wide_bfloat16_nv5_kl32`.
-- `gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a wider array` (`src/gpu_tests/matmul.zig`). The `ops_matmul_mlx_parity.zig` GEMV tests call the separate `qs_ops_matmul_mlx` kernels and use `mlx_matmul` only as a reference.
-- No bit-exact GPU test of this unit found in `src/gpu_tests`.
+- Parity rows in `scripts/abi/cases/matmul.tsv`, run by `scripts/abi/parity.py` on a Metal host: bit for bit against stock MLX on the same device. `gemv.bf16` (`1x64` against a transposed `32x64`) runs `gemv`. The `matmul_mlx.bf16.gemv_*` and `addmm_bf16.gemv_*` rows run `gemv` and `gemv_t` (the `addmm` rows with axpby). The `matmul_mlx.bf16.wide_*`, `matmul_bf16.wide_*` and `addmm_bf16.wide_nv5_kl32_nt` rows run `gemv_wide`, but only on a host with `arch_gen >= 15`; on older hosts `routeGemvWide` returns null and another kernel runs.
+- `gpu: ... mlx_addmm adds the right elements of a column c sliced from a wider array` (`src/gpu_tests/matmul.zig`). For bfloat16 it runs `mlx_addmm` with `M = 5`, `N = 1`, `K = 7`, `beta = 1`, which takes `gemv` with axpby. The reference is computed on the CPU from small integers; bfloat16 must be within a relative 1/128. It does not compare with stock MLX.
+- The `stock_route` AddMM route test in `src/tests.zig` (`... float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)`). A host check with no GPU run: for bfloat16 it expects `gemv_wide_bfloat16_nv5_kl32` at `M = 5` and no `gemv_wide` at `M = 16`.
 
 ## Limits
 bfloat16 only here; f16 and f32 have their own units. `routeGemvWide` returns null (run time, falls back to another route) when `arch_gen < 15`, when `m <= 1 or n <= 1 or k <= 0 or batch_size == 0 or k % 4 != 0`, when `b_offset` or `a_offset` is not a multiple of `4 * dtype.byteSize()` (8 bytes for bfloat16), when `ldb`, `lda` or a batch stride is not a multiple of 4, or when `passes > 3`. No KGDAG core or slots.

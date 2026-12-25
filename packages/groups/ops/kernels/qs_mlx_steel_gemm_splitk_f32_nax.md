@@ -32,6 +32,7 @@ flowchart LR
 ## Exactness
 Math mode `mlx_safe` (`qs_mlx_steel_gemm_splitk_f32_nax.metal.unit`); TF32 active because the NAX route requires `enable_tf32` for float32. Float32 partials, partitions summed in order by pass 2. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_f32.mn_splitk_*`, `scripts/abi/cases/matmul.tsv`).
 ## Tests
-- `stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)` in `src/tests.zig` (`steel_gemm_splitk_nax_*_float32_float32_*` name for `arch_size 's'`); parity rows `matmul_f32.mn_splitk_*`.
+- The host-only route test for the NAX and non-NAX rules in `src/tests.zig`, float32 cases: on a NAX device of class `'s'`, a 20x520x24 matmul must take this unit's `steel_gemm_splitk_nax_nn_float32_float32_bm64_bn64_bk256_wm2_wn2` with 2 partitions of 260; the same matmul with a batch of 3 must not take split-K. It runs no kernel.
+- ABI parity rows `matmul_f32.mn_splitk_*` in `scripts/abi/cases/matmul.tsv`: `scripts/abi/parity.py` compares the output bit for bit with stock MLX on the same device. A row reaches this unit only on a NAX device with TF32 on, and only when its shape meets the NAX split-K rule above.
 ## Limits
 NAX with TF32 only; float32 split-K without NAX uses the non-NAX split-K kernels in `qs_mlx_steel_gemm_f32.metal`. `routeMatmul` returns `.invalid` when `part_size <= 0` or when `std.math.mul(i32, split_k_partitions, m * n)` overflows.

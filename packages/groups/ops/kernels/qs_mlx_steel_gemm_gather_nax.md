@@ -30,9 +30,10 @@ None. One template `gather_mm_rhs_nax<T, BM, BN, BK, WM, WN, false, transpose_b>
 - Grid `{ceilDiv(n, 128), @min(m_total, ceilDiv(m_total, bm) + num_groups - 1), 1}`; threadgroup `{32, 4, wm}`. Function constants `align_N` 201 (`n % 128 == 0`), `align_K` 202 (`k % 128 == 0`).
 - Metal 4.0, unit `kg_ops_mlx_steel_gemm_gather_nax`; `planGatherMmRhs`, `encodeGatherMmRhs` in `stock_matmul_ext.zig`.
 ## Exactness
-Math mode `mlx_stock` (`qs_mlx_steel_gemm_gather_nax.metal.unit`); float32 accumulation. Must match stock MLX 0.33.0 bit for bit (parity rows `gather_mm.*`, `scripts/abi/cases/matmul.tsv`).
+Math mode `mlx_stock` (`qs_mlx_steel_gemm_gather_nax.metal.unit`); float32 accumulation. Must match stock MLX 0.33.0 bit for bit.
 ## Tests
-- `stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gather_mm routing` in `src/tests.zig`.
-- `gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock does` and `gpu: #1468 gather_mm takes 1-D operands and drops the dimension it adds` in `src/gpu_tests/mlx_compat.zig`.
+- No GPU test reaches this unit. `mlx_gather_mm` takes `gather_mm_rhs` only when `M == 1`, `sorted_indices` is true, and only right indices are given; every `mlx_gather_mm` GPU test in `src/gpu_tests/mlx_compat.zig` passes `sorted_indices = false`.
+- Parity rows `gather_mm.rhs_*` in `scripts/abi/cases/matmul.tsv` are named for the `gather_mm_rhs` route and compare with stock MLX 0.33.0; on a NAX device that route is this unit.
+- Host only: the `stock_matmul_ext` routing test in `src/tests.zig` checks `planGatherMmRhs` NAX tile choice and kernel names. It launches no kernel.
 ## Limits
 `transpose_a = false` only (nn/nt). NAX only: `planGatherMmRhs` sets `use_nax = supports_nax and (enable_tf32 or dtype != .float32)`; otherwise `qs_mlx_steel_gemm_gather.metal`. Needs the pass-1 offsets table. `gatherRhsDims` (runtime) returns `error.InvalidShape` when `d.m == 0 or d.n == 0 or d.k == 0 or d.e == 0`.

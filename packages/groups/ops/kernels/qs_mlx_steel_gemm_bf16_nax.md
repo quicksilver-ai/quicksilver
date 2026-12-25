@@ -30,9 +30,9 @@ flowchart LR
 - Tile choice (`routeMatmul`): base `128x128x512 wm4 wn4`; `'s'`/`'c'`: `bm=64, wm=2`, `bk = if (call.k >= 8192 and k > m + n) 64 else 256`; `'d'`: `bn=64, wn=2` when `call.n > call.m`, else `bm=64, wm=2`.
 - Grid `{tn << swizzle_log, ceil(tm / (1 << swizzle_log)), batch_size_out}` (`swizzle_log` 2 on `'s'`/`'c'`; on `'d'`, 0 when `m > n` else 2; else 0 when `tm <= 3` else 1); threadgroup `{32, wn, wm}`. Metal 4.0, unit `kg_ops_steel_gemm_bf16_nax`.
 ## Exactness
-Math mode `mlx_safe`, prewarmed in `mlx_safe` (`qs_mlx_steel_gemm_bf16_nax.metal.unit`); float32 accumulation. Must match stock MLX 0.33.0 bit for bit (parity rows `matmul_bf16.mn_*` in `scripts/abi/cases/matmul.tsv`).
+Math mode `mlx_safe`, prewarmed in `mlx_safe` (`qs_mlx_steel_gemm_bf16_nax.metal.unit`); the prewarm schedule in `src/mlx_compat/prewarm.zig` compiles `steel_gemm_fused_nax_nt_bfloat16_bfloat16_bm64_bn128_bk256_wm2_wn4`. Float32 accumulation. Must match stock MLX 0.33.0 bit for bit.
 ## Tests
-- `stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)` and `stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)` in `src/tests.zig`.
-- `#1477 prewarm: build-generated manifest, SCHEDULE ordering, device filtering, and QS_NO_PREWARM opt-out` in `src/tests.zig` covers the prewarm `SCHEDULE` in `src/mlx_compat/prewarm.zig`, which lists `steel_gemm_fused_nax_nt_bfloat16_bfloat16_bm64_bn128_bk256_wm2_wn4`.
+- The host-only route test for float16 and bfloat16 in `src/tests.zig`: on a NAX device of class `'s'`, a bfloat16 matmul with B not transposed and `N = 300`, and one with a batch of 2, must take the fused NAX route. It checks the route kind only, not the kernel name, and runs no kernel.
+- ABI parity rows `matmul_bf16.mn_*` in `scripts/abi/cases/matmul.tsv`: `scripts/abi/parity.py` compares the output bit for bit with stock MLX on the same device. On a NAX device, the rows that do not take the thin or split-K route reach this unit.
 ## Limits
 Metal 4.0 NAX only: `use_nax = !call.is_complex64 and !call.force_regular_non_nax and call.supports_nax and (call.enable_tf32 or call.dtype != .float32)`; otherwise `qs_mlx_steel_gemm_bf16.metal`. `routeMatmul` returns `.invalid` when `call.m < min_m or call.n < min_n or call.k <= 0` (`min_m`, `min_n` are 1 only for `allow_unit_mn`/`allow_m1` callers, else 2). With `batch_size_out == 1`, the thin route (case 2) and the NAX split-K route (case 3) are tried first.

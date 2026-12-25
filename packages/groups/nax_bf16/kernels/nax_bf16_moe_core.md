@@ -12,7 +12,7 @@ Example graph: `nax_bf16_moe_q4_g64_scatter_f32` (MLX affine Q4_G64 weights, wei
 flowchart LR
   subgraph G["graph nax_bf16_moe_q4_g64_scatter_f32"]
     pre["act_prepass slot<br/>(empty)"]
-    act["act slot<br/>NaxBf16ActLoader<br/>(unused by this core)"]
+    act["act slot<br/>NaxBf16ActLoader<br/>(declares x_in; make_tensor unused)"]
     w["weight slot<br/>MlxAffineQ4G64WeightLoader"]
     kf["k_fold slot<br/>(empty)"]
     core["NaxBf16MoeCore<br/>NAX BF16, BM 32, BN 64, BK 32"]
@@ -25,13 +25,13 @@ flowchart LR
   end
   off["expert_offsets u32"] --> core
   tok["token_indices u32"] --> core
-  x["x_in bf16 [tokens, K]"] --> core
+  x["x_in bf16 [tokens, K]"] --> act
   wq["w_q u32, w_scales bf16, w_biases bf16"] --> w
   sc["scatter_indices u32, route_weights f32"] --> st
   st --> y["y_out f32 [num_tokens, N]"]
 ```
 
-The core takes the routing buffers from its own contract (`expert_offsets`, `token_indices`) and gathers `x_in` by `token_indices`, so the `act` slot is required by the node table but not read by this core. Swap the weight loader or the store hook; all nine MoE graphs are listed in `packages/groups/nax_bf16/src/graphs.zig` and in `SUPPORTED_COMPOSITIONS` in `packages/groups/nax_bf16/src/dispatch.zig`.
+The core takes the routing buffers from its own contract (`expert_offsets`, `token_indices`). It reads `b.qs__op_x_in` itself and gathers its rows by `token_indices`. `x_in` is the buffer that the `act` node (`NaxBf16ActLoader`) declares, so the `act` slot supplies the activation buffer; only `NaxBf16ActLoader::make_tensor` is unused by this core. Swap the weight loader or the store hook; all nine MoE graphs are listed in `packages/groups/nax_bf16/src/graphs.zig` and in `SUPPORTED_COMPOSITIONS` in `packages/groups/nax_bf16/src/dispatch.zig`.
 
 ## Inputs and outputs
 
@@ -54,7 +54,8 @@ The core takes the routing buffers from its own contract (`expert_offsets`, `tok
 |---|---|---|
 | `weight` | A BF16 weight loader compatible with `BM = 32, BK = 32, NT = 128`; direct BF16 NT (`make_tensor`) or TGP-staged quantized (`k_quantum`, `tgp_stride`, `init`, `fetch`, `store_tgp`) | `packages/groups/nax_bf16/src/graphs.zig` (`NAX_BF16_MOE_SLOT_CONTRACTS.weight` and the loader nodes) |
 | `store` | `store_coop_tile<BM, BN, ALIGN_M, ALIGN_N>(...)` from f32 accumulators, to BF16 rows or to f32 scatter-add | Same file (`NAX_BF16_MOE_SLOT_CONTRACTS.store`, `node_nax_bf16_moe_weighted_scatter_store`) |
-| `act`, `k_fold`, `act_prepass` | Unused by this core; graphs pass the shared `NaxBf16ActLoader` and `null` | Same file |
+| `act` | `NaxBf16ActLoader`, which declares `x_in`; the core reads `b.qs__op_x_in` directly and does not call `make_tensor` | Same file |
+| `k_fold`, `act_prepass` | Unused; graphs pass `null` | Same file |
 
 ## Dispatch
 
@@ -73,11 +74,10 @@ The core takes the routing buffers from its own contract (`expert_offsets`, `tok
 
 ## Tests
 
-- `nax_bf16: MoE grouped-GEMM and weighted scatter-add GPU parity across empty, partial, and multi-tile experts` in `src/gpu_tests/fusion_nax_bf16.zig`.
-- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs` in the same file.
-- `nax_bf16 dispatch: selectGraph covers all 31 supported compositions with exact kernel symbols and contracts`, `nax_bf16 dispatch: planDispatch and planMoeDispatch grid math edge cases and refusals` in `packages/groups/nax_bf16/src/dispatch.zig`.
-- `quickgroup-nax-bf16: FP8-Block128, narrow BM=16 decode, and MoE grouped-GEMM graphs validate Metal-only with exact ABI` in `packages/groups/nax_bf16/src/root.zig`.
-- Zero-overhead proofs in `packages/groups/nax_bf16/air_proofs.zig` listed above.
+All in `src/gpu_tests/fusion_nax_bf16.zig`.
+- `nax_bf16: MoE grouped-GEMM and weighted scatter-add GPU parity across empty, partial, and multi-tile experts`: runs seven of the nine MoE graphs (`moe_nt`, `moe_nt_scatter`, `moe_q4_g64`, `moe_q4_g64_scatter`, `moe_fp8_b128`, `moe_mxfp4`, `moe_mxfp4_scatter`). Grouped and scatter outputs must be within `0.015 * |ref| + 0.08` of f64 references. Only `moe_nt` is run twice and checked bit-identical.
+- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs`: compiles all nine MoE PSOs and checks their static threadgroup memory (5,120 bytes direct, 15,360 TGP-staged). Through `encodeMoe` it runs `moe_mxfp4` grouped and with the scatter store, both within `0.015 * |ref| + 0.08` of f64 references.
+- `gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact parity vs interleaved across dense, narrow, and skewed MoE`, skewed MoE part: runs `moe_mxfp4_split` (u8 and u32 nibbles) and `moe_mxfp4_split_scatter` (u32) and requires them to equal `moe_mxfp4` and `moe_mxfp4_scatter` bit for bit. It uses one token per assignment, so the scatter adds do not race.
 
 ## Limits
 

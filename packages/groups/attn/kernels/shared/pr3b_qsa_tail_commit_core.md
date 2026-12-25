@@ -47,11 +47,12 @@ For lane `bi` and row `r < old_tail_len + l_c`: the core reads row `r` of the ol
 
 ## Tests
 
-- `qwen4_fus: ATT-17 qsaTailCommitBatch` in `packages/groups/qwen4/src/tests_parity.zig`. It runs `runAtt17` in `packages/groups/qwen4/src/rows.zig`, which compares `full_k_out` and the written tail rows of `launchDagAtt17` with the control `launchQsaTailCommitBatch` in `packages/groups/qwen4/src/controls.zig`.
-- `packages/groups/attn/test/conformance_tests.zig` validates the graph and counts it as one of the two `qwen4` graphs.
+- `qwen4_fus: #667 bespoke-owned and remaining candidate KGDAG dispatch coverage` in `packages/groups/qwen4/src/tests_parity.zig`, part 4. It builds 8 lanes with old tails of 0 to 3 rows and 1 to 5 new rows, then runs the control `launchQsaTailCommitBatch` (`packages/groups/qwen4/src/controls.zig`) and `launchDagAtt17` in one command buffer. `full_k_out` must match bit for bit, and so must the written rows `[0, new_tail_len)` of each lane's new tail.
+- The row test `qwen4_fus: ATT-17 qsaTailCommitBatch` (`runAtt17` in `packages/groups/qwen4/src/rows.zig`) does not run this kernel. `FUS2_PR3B_OWNERSHIP` in `packages/groups/qwen4/src/candidates_pr3b.zig` marks both ATT-17 shapes `.bespoke`, so both arms of that test call the control.
+- `packages/groups/attn/test/conformance_tests.zig` (host only) validates the graph and counts it as one of the two `qwen4` graphs.
 
 ## Limits
 
 - Fixed `D = 128`, `RATIO = 4`, at most 24 lanes (`QSA_TAIL_COMMIT_MAX_SLOTS` in `packages/groups/qwen4/src/controls.zig`). Lanes 23 and above all read `tail23`.
-- The grid's y size must be at least `max(max cat_len, 3)` so that every tail row gets zeroed. `launchDagAtt17` does not enforce this; `runAtt17` starts `max_cat_len` at the tail capacity.
+- The grid's y size must be at least `max(max cat_len, 3)` so that every tail row gets zeroed. `launchDagAtt17` does not enforce this; the dispatch coverage test starts `max_cat_len` at the tail capacity.
 - The core trusts `meta`. It does no bounds check on any offset.

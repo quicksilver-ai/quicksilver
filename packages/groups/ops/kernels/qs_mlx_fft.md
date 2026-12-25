@@ -29,7 +29,9 @@ Not built from the KGDAG; no slots. Names and function constants: `src/mlx_compa
 `mlx_stock` (`MTLMathModeSafe`, precise FP32, contraction on). Stock limits (`stock_fft.zig` constants): `MAX_STOCKHAM_FFT_SIZE = 4096`, `MAX_RADER_FFT_SIZE = 2048`, `MAX_BLUESTEIN_FFT_SIZE = 2048`; `SUPPORTED_RADICES = { 13, 11, 8, 7, 6, 5, 4, 3, 2 }`.
 
 ## Tests
-`stock_fft: planFft covers Stockham, Rader, Bluestein, four-step pow2, and multi-upload Bluestein` (`src/tests.zig`); `gpu: port-1369-part2 #6/#7/#8/#11 match MLX kernels and views` (`src/gpu_tests/mlx_compat.zig`, item 6). No other GPU value test found.
+- `stock_fft: planFft covers Stockham, Rader, Bluestein, four-step pow2, and multi-upload Bluestein` (`src/tests.zig`). It checks the radix steps, Rader and Bluestein sizes and the four-step choice that become this unit's function constants. This is a host check of the plan; it does not run the kernel.
+- A stock-port test in `src/gpu_tests/mlx_compat.zig` runs `mlx_fft_rfftn` on a `float32` `[2, 4099]` input on the GPU, which takes the multi-upload Bluestein path. It checks the output strides, the DC terms of the ortho transform within 1e-2 of a host sum, and an `mlx_fft_irfftn` round trip within 1e-3 of the input. These are tolerance checks, not a bit-for-bit comparison with stock MLX. The other cases in that test do not target this unit.
+- No other GPU value test found.
 
 ## Limits
 Sizes above the limits use auxiliary kernels, not one kernel. No KGDAG core or slots.

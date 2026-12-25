@@ -31,8 +31,8 @@ None. Names `searchsorted_<type>_left` / `_right` (`kernelName`), and `searchsor
 - Math mode `mlx_stock` only; body MLX 0.33.0 verbatim. `LessThan<T>` comparison: `left` finds the first `m >= v`, `right` the first `m > v` (`searchsorted.h`); NaN and ties follow stock MLX.
 ## Tests
 
-- `stock_binary_two, logsumexp, searchsorted, cross_entropy, random (#1369): kernel names` (`src/tests.zig`).
-- `gpu: #547 remaining f64 mlx_empty and complex64 ops (diff, tri, searchsorted, slice_update*, dynamic slice, CPU inverse hyp/arange/argreduce)` (`src/gpu_tests/mlx_compat.zig`).
+- `src/tests.zig`: a host test (no GPU) checks that `kernelName` gives the stock name `searchsorted_bool__right`.
+- `src/gpu_tests/mlx_compat.zig`: the test of the remaining float64 and complex64 ops runs `mlx_searchsorted` on complex64 on the GPU (`encodeSearchSortedComplex64`) and on the CPU, `left` and `right`, with a NaN that sorts last. It checks exact indices from a hand-written list.
 ## Limits
 
 - Runtime checks in `mlx_searchsorted` (`src/mlx_compat/mlx.zig`): `side` must be `"left"` or `"right"`; the sequence needs `ndim == 1` and `elemCount() <= maxInt(u32)`. An empty `values` returns an empty output and an empty sequence returns zeros, with no launch. Both inputs are cast to the promoted dtype and `values` is made contiguous. `float64` is refused on a GPU stream.

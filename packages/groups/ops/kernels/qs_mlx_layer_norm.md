@@ -31,8 +31,10 @@ None. Kernel names `layer_norm<type>` and `layer_norm_looped<type>` (`stockLayer
 - Body MLX 0.33.0 verbatim. Normalizer `metal::precise::rsqrt(normalizer / axis_size + eps)`; two-stage `simd_sum`; output cast to `T` before the weight and bias multiply (`layer_norm.metal`).
 ## Tests
 
-- `gpu: #1356 f16 mlx_fast_rms_norm and mlx_fast_layer_norm zero-cast single-dispatch (stock MLX rms_norm.metal + layer_norm.metal)` (`src/gpu_tests/norm_reduce.zig`); `chooseStockRmsNorm and chooseStockLayerNorm match Stock MLX 0.33.0 cutoffs and threadgroup sizing (#1356/#1369)` (`src/tests.zig`).
-- `gpu: #1484 signed shiftBytes reversed views, lazy/loaded/f64 slices, and compiled non-contiguous layouts` and `gpu: #397 mlx_fast_* optional array shape and bounds validation` (`src/gpu_tests/mlx_compat.zig`).
+- The f16 zero-cast test of `mlx_fast_rms_norm` and `mlx_fast_layer_norm` (`src/gpu_tests/norm_reduce.zig`) runs float16 layer norm single-row and looped (`axis_size` 6657), affine, with no weight and bias, and with a strided weight. It checks one dispatch per call and a float16 output. It does not check values.
+- The reversed-views test (`src/gpu_tests/mlx_compat.zig`) runs float32 layer norm on reversed `x`, `w` and `b`. It checks the result bit for bit against the same call on contiguous copies, and one case within 1e-4 of an f64 host reference.
+- Parity rows `mlx_fast_layer_norm` and `layer_norm.*` (`scripts/abi/cases/norm.tsv`): `parity.py` compares them bit for bit with stock MLX on the same device.
+- Host test (no GPU) in `src/tests.zig`: checks the kernel names and threadgroup sizes that `chooseStockLayerNorm` picks against the stock MLX 0.33.0 cutoffs.
 ## Limits
 
 - Runtime checks in `mlx_fast_layer_norm` (`mlx.zig`): `x` with `ndim == 0` refused; `weight` and `bias` each need `ndim == 1` and `shape[0] == x.shape[-1]`; the promoted dtype must be floating; `axis_size` must fit `u32`. Empty `x` returns `mlx_astype` to the promoted dtype. `chooseStockLayerNorm` returns `InvalidShape` on `axis_size == 0 or max_tg_threads < simd_size` and on a single-row threadgroup above `max_tg_threads`.

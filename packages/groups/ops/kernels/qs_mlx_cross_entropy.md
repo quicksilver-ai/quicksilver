@@ -1,6 +1,6 @@
 # qs_mlx_cross_entropy.metal
 
-Wrapper that only instantiates vendored MLX source: `packages/mlx_stock_metal/mlx/backend/metal/kernels/cross_entropy.metal` (MLX v0.33.0, unmodified). It instantiates `cross_entropy` and `cross_entropy_vjp` for float32, float16 and bfloat16. The forward kernel computes max-shifted `log(sum(exp(logits - max))) + max - logits[target]` in float32, one value per row. No Zig dispatcher for `cross_entropy_vjp` was found.
+Wrapper that only instantiates vendored MLX source: `packages/mlx_stock_metal/mlx/backend/metal/kernels/cross_entropy.metal` (MLX v0.33.0, unmodified). It instantiates `cross_entropy` and `cross_entropy_vjp` for float32, float16 and bfloat16. The forward kernel works in float32, one value per row. It first takes `gap = max - logits[target]`, then writes `log(sum(exp(logits - max))) + gap`, or `gap` alone when `max` is infinite. No Zig dispatcher for `cross_entropy_vjp` was found.
 
 ## Graph
 
@@ -28,8 +28,8 @@ Not built from the KGDAG; no slots. Kernel name: `stock_cross_entropy.kernelName
 `mlx_stock` (`MTLMathModeSafe`, precise FP32, contraction on), MLX v0.33.0 verbatim.
 
 ## Tests
-- Parity rows: `cross_entropy.*` and `cross_entropy_refusals` in `scripts/abi/cases/norm.tsv` (float32, float16 and bfloat16; sizes n5 to n5003, rows, negative, u8 and i64 targets, transposed, broadcast and vector inputs, and refusals), and `glayout.fast_cross_entropy.*` in `scripts/abi/cases/layout_reduce.tsv` (direct and compiled forms of sliced, transposed, reversed, offset, empty and broadcast layouts).
-- `stock_binary_two, logsumexp, searchsorted, cross_entropy, random (#1369): kernel names` (`src/tests.zig`).
+- Parity rows: `cross_entropy.*` and `cross_entropy_refusals` in `scripts/abi/cases/norm.tsv` (float32, float16 and bfloat16; sizes n5 to n5003, rows, negative, u8 and i64 targets, transposed, broadcast and vector inputs, and refusals), and `glayout.fast_cross_entropy.*` in `scripts/abi/cases/layout_reduce.tsv` (direct and compiled forms of sliced, transposed, reversed, offset, empty and broadcast layouts). `scripts/abi/parity.py` runs each row through `mlx_fast_cross_entropy` and through stock MLX on the same device and compares the outputs bit for bit.
+- `src/tests.zig` checks that `stock_cross_entropy.kernelName(.float32)` is `cross_entropy_float32`. This is a host check of the name; it does not run the kernel.
 - No GPU value test found in `src/gpu_tests`.
 
 ## Limits

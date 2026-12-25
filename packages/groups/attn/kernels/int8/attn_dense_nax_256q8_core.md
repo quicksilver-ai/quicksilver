@@ -61,12 +61,16 @@ flowchart LR
 - The online softmax runs in float32 with base-2 exponentials. The rescale factor uses `qs_fast_exp2_f32`. A row whose new max is at most `-1e30` keeps factor 1.
 - The final pass multiplies by `1 / sum`, or by 0 when the sum is 0.
 - The cross-simdgroup score exchange has a fixed order. No float atomics.
-- The GPU test allows `1.5e-2 * |ref| + 4e-3` against an f64 reference, and requires a 2-pass run to match a 1-pass run bit for bit.
+- The GPU test allows `1.5e-2 * |ref| + 4e-3` against an f64 reference. For `WM = 4` only, it requires a 2-pass run to match a 1-pass run bit for bit.
 
 ## Tests
 
-- `src/gpu_tests/attn.zig`: the NAX 256-Q8 case runs `WM = 4` (`qL = 80`, `kL = 192`, sinks, plus a 2-pass bit-exact check) and `WM = 2` (`qL = 50`, `kL = 140`, window 64, sinks) against `refDense256Q8F64` in `packages/groups/attn/src/shared.zig`. It needs a NAX device.
-- `packages/groups/attn/test/conformance_tests.zig`: `validateDenseNax256Q8Meta` returns 256 and 128 threads and the right `NQ`, and refuses `wm = 1` and a window without causal. It also pins 16,384 B and 8,192 B threadgroup memory and math mode `mlx_safe` for both graphs.
+- `src/gpu_tests/attn.zig`: part A of the NAX INT8 test calls `denseNax256Q8SdpaPass`, causal, `H = 8`, `HKV = 2`. Q and K are quantized on the host with `refInt8Quant`. It needs a NAX device.
+  - `WM = 4` (`qL = 80`, `kL = 192`, sinks) runs the `wm4` graph. Then it runs two passes (key blocks `[0, nk/2)` and `[nk/2, nk)`) through `state_out`/`state_in`; the output must equal the single-pass output bit for bit.
+  - `WM = 2` (`qL = 50`, `kL = 140`, window 64, sinks) runs the `wm2` graph.
+  - Each output element must be within `1.5e-2 * |ref| + 4e-3` of `refDense256Q8F64` in `packages/groups/attn/src/shared.zig`.
+  - Part A has no planted control. The planted control in the same test belongs to the Flash-INT8 part.
+- `packages/groups/attn/test/conformance_tests.zig` (host only): `validateDenseNax256Q8Meta` returns 256 and 128 threads and the right `NQ`, and refuses `wm = 1` and a window without causal. It also pins 16,384 B and 8,192 B threadgroup memory and math mode `mlx_safe` for both graphs.
 - `src/zigcheck/kernel_gpu_coverage.tsv`: one `gpu-test` row per graph, marked `nax`.
 
 ## Limits

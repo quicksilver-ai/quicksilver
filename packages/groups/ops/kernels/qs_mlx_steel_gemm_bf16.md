@@ -29,7 +29,7 @@ None at dispatch: closed lists `fused_names`, `splitk_names` in `MatmulContracts
 ## Exactness
 Math mode `mlx_safe` (`modes` in `qs_mlx_steel_gemm_bf16.metal.unit`); float32 accumulation, bfloat16 store; split-K partitions summed in order. Must match stock MLX 0.33.0 (parity rows `matmul_bf16.mn_*`, `scripts/abi/cases/matmul.tsv`).
 ## Tests
-- `stock_route.routeMatmul matches stock MLX 0.33.0 NAX and non-NAX rules (#579)` and `stock_route.routeMatmul follows MLX 0.33.0's rules for float16 and bfloat16 (#1369)` in `src/tests.zig`.
-- `gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a wider array` in `src/gpu_tests/matmul.zig`. No test names this file directly.
+- No unit test or GPU test in `src/` checks this unit by name. The host-only route tests in `src/tests.zig` give bfloat16 only NAX routes, and their non-NAX cases are float32 and float16.
+- ABI parity rows `matmul_bf16.mn_*` in `scripts/abi/cases/matmul.tsv`: `scripts/abi/parity.py` compares the output bit for bit with stock MLX on the same device. These rows reach this unit only on a device without NAX.
 ## Limits
 bfloat16 non-NAX only. `routeMatmul` (runtime) returns `.invalid` when `call.m < min_m or call.n < min_n or call.k <= 0`, with `min_m = 1` if `allow_unit_mn or allow_m1`, `min_n = 1` if `allow_unit_mn`, else 2. Split-K (case 1) needs `batch_size_out == 1`, no NAX, and `tm16 * tn16 <= min_tmn_threshold and tk16 >= 8 and call.k >= @max(call.m, call.n)` (16-wide tile counts; threshold 2048 on `'s'`/`'d'`, else 1024); partitions `splitKPartitionsNonNax(min(tk16 / (tm32 * tn32), 32))`, a power of two in 2..32; `.invalid` when `split_k_partitions * m * n` overflows `i32`.

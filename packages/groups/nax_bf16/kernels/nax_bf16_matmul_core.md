@@ -45,10 +45,10 @@ Swap the loader or the store hook for a quantized loader or a fused output; `nax
 
 | Slot | What a part must provide | Owner of the list |
 |---|---|---|
-| `act` | `make_tensor(b, m0, k0, m_len, k_len, K)` returning a BF16 tile view, plus `apply` | `packages/groups/nax_bf16/src/graphs.zig` (`NAX_BF16_MATMUL_SLOT_CONTRACTS.act`) |
+| `act` | `make_tensor(b, m0, k0, m_len, k_len, K)` returning a BF16 tile view (`NaxBf16ActLoader` has only this function) | `packages/groups/nax_bf16/src/graphs.zig` (`NAX_BF16_MATMUL_SLOT_CONTRACTS.act`) |
 | `weight` | Direct tensor: `is_direct_tensor = true` and `make_tensor<TRANSPOSE_B>`. Quantized: `uses_tgp_staging = true`, `k_quantum`, `tgp_stride(bk)`, `init`, `fetch`, `store_tgp` filling BF16 threadgroup tiles. | Same file (`NAX_BF16_MATMUL_SLOT_CONTRACTS.weight`, the `node_*_weight_loader` nodes) |
 | `k_fold` | Must be identity: the core refuses any other `k_fold`. | Same file (`NAX_BF16_MATMUL_SLOT_CONTRACTS.k_fold`) |
-| `store` | `apply(v, ctx)` and `store_coop_tile<BM, BN, ALIGN_M, ALIGN_N>(...)` from f32 accumulators to the output buffer. | Same file (`NAX_BF16_MATMUL_SLOT_CONTRACTS.store`, the `node_nax_bf16_*_store` nodes) |
+| `store` | `store_coop_tile<BM, BN, ALIGN_M, ALIGN_N>(...)` from f32 accumulators to the output buffer (the store hooks have no other function). | Same file (`NAX_BF16_MATMUL_SLOT_CONTRACTS.store`, the `node_nax_bf16_*_store` nodes) |
 
 ## Dispatch
 
@@ -63,15 +63,17 @@ Swap the loader or the store hook for a quantized loader or a fused output; `nax
 
 - Math mode: the `nax_bf16` tag has no override, so `math_mode.pipelineMathMode` maps `MathOrder.fast_lossless` to `fast` (every matrix entry uses `fast_lossless`).
 - Accumulation is fp32 in the NAX cooperative tensor; the store hook rounds once to BF16 with `qs_f32_to_nbf16`.
-- The GPU tests require NT and NN to match the direct `qs_bf16_gemm_nax` kernels bit for bit (0-ULP); quantized graphs are checked against an f64 reference within a tight BF16 tolerance. The zero-overhead check compares generated and hand-written AIR and must be equal; a planted mutant must differ.
+- The zero-overhead proofs `metal4-air-nax-bf16-nt`, `metal4-air-nax-bf16-q4-g64` and `metal4-air-nax-bf16-q4-g64-residual` in `packages/groups/nax_bf16/air_proofs.zig` compare generated and hand-written AIR, which must be equal; a planted mutant must differ.
 
 ## Tests
 
-- `nax_bf16: composable NaxBf16MatmulCore NT and NN parity vs qs_bf16_gemm_nax and f64 reference` in `src/gpu_tests/fusion_nax_bf16.zig`.
-- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs` in the same file.
-- `nax_bf16 dispatch: selectGraph covers all 31 supported compositions with exact kernel symbols and contracts` and the grid and occupancy tests in `packages/groups/nax_bf16/src/dispatch.zig`.
-- `quickgroup-nax-bf16: launchGeometry and embedded kernel hygiene` in `packages/groups/nax_bf16/src/root.zig`.
-- Zero-overhead proofs `metal4-air-nax-bf16-nt`, `metal4-air-nax-bf16-q4-g64`, `metal4-air-nax-bf16-q4-g64-residual` in `packages/groups/nax_bf16/air_proofs.zig`.
+All in `src/gpu_tests/fusion_nax_bf16.zig`. Every `nax_bf16_gemm_*` graph runs this core.
+- `nax_bf16: composable NaxBf16MatmulCore NT and NN parity vs qs_bf16_gemm_nax and f64 reference`: runs `gemm_nt_bf16` and `gemm_nn_bf16`. Each must equal `qs_bf16_gemm_nt_nax` or `qs_bf16_gemm_nn_nax` (in `packages/groups/nax/kernels/qs_nax_ops.metal`) bit for bit, NT must equal NN, and each output must be within `0.012 * |ref| + 1e-3` of an f64 reference.
+- `nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 reference and qs_q4_g64_gemm_nax_bf16`: Q4_G64 must equal `qs_q4_g64_gemm_nax_bf16` bit for bit; all three formats are checked against f64 references (see `nax_bf16_mlx_affine_loaders.md`).
+- `nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and MLX Q4_G64 vs f64 reference`, `nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 + e8m0=0 FTZ) GPU parity` and `nax_bf16: FP8-Block128 (2D 128x128 scales) GPU parity across M>64 non-aligned and multi-block scales`: run this core with the other loaders and store hooks (see their pages).
+- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs`: compiles all 15 matmul PSOs and checks static threadgroup memory (0 bytes direct, 10,240 TGP-staged). Through `encode(.matmul_bm64, ...)` it runs dense NT with bias twice (bit-identical, within `0.012 * |ref| + 1.5e-3` of f64), Q4_G64 with residual (bit-identical to a direct dispatch of the same graph), FP8-B128, GGUF Q4_0 and MXFP4.
+- `gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact parity vs interleaved across dense, narrow, and skewed MoE`: `gemm_mxfp4_split` must equal `gemm_mxfp4` bit for bit.
+- `gpu: #922 PR 4 NaxBf16SiluStore interior tile on unaligned shape matches edge tile and MLX bf16 silu bit-for-bit`: `gemm_q4_g64_silu` with `M = 65`; the interior row must equal the edge row and a host model of MLX's BF16 SiLU bit for bit.
 
 ## Limits
 

@@ -4,7 +4,7 @@ Instantiation wrapper over vendored MLX source. It defines the three `hadamard_r
 
 ## Graph
 
-Stock MLX, kept as it is on purpose.
+The kernel bodies come unchanged from vendored `hadamard.h`. The rest of the file is the wrapper's own: stock MLX writes the `hadamard_radix_m` codelet and the one instantiation it needs at run time, one library per size. The wrapper holds the three codelets as overloads and instantiates all sizes in one library.
 
 ```mermaid
 flowchart LR
@@ -22,12 +22,11 @@ Not built from the KGDAG; no slots. Names, decomposition and stages: `src/mlx_co
 - Threadgroup memory: `threadgroup float buf[N]` in `hadamard_n` (`hadamard.h`). Function constants: none. Unit `kg_ops_mlx_hadamard`: Metal 3.2, `mlx_stock`, flattened source. Zig dispatch: `stock_hadamard.encode` from `mlx_hadamard_transform` (`mlx.zig`).
 
 ## Exactness
-`mlx_stock` (`MTLMathModeSafe`, precise FP32, contraction on). Both kernels compute in float32 and round to `T` on the final store (`hadamard.h`).
+`mlx_stock` (`MTLMathModeSafe`, precise FP32, contraction on), the only mode in the unit. Both kernels compute in float32. The final store is `T(x * scale)`: the scale is multiplied in float32, then the result is cast to `T` (`hadamard.h`). Integer and bool inputs are cast to float32 first (`mlx_hadamard_transform`).
 
 ## Tests
-- Parity rows: the 188 `hadamard.*` rows in `scripts/abi/cases/fft.tsv` (default, half, one, transposed, sliced, scalar and int/bool/uint8/int64 dtypes, and the CPU rows `hadamard.cpu_*`), the `fft_hadamard.refusals` row, and the 12 `glayout.hadamard_transform.*` rows (direct and compiled) in `scripts/abi/cases/layout_fft_linalg.tsv`.
-- `gpu: #1484 hadamard CPU f32 accumulation, put_along empty/i64, f64 CPU ops + GPU refusals` (`src/gpu_tests/mlx_compat.zig`, CPU stream).
-- No GPU value test found in `src/gpu_tests`.
+- Parity rows, run by `scripts/abi/parity.py` on a Metal host: bit for bit against stock MLX on the same device. The 181 `hadamard.*` rows in `scripts/abi/cases/fft.tsv` that use the `hadamard` form run on the GPU stream (default, half, one, transposed, sliced and reshaped inputs; float and integer dtypes). Rows whose last axis is 1 are a scale multiply and do not run this kernel. The `glayout.hadamard_transform.*` rows in `scripts/abi/cases/layout_fft_linalg.tsv` run it on strided, offset and broadcast `4x8` inputs, direct and compiled; their two `.empty.*` rows are refusals.
+- The `hadamard.cpu_*` rows and the CPU-stream GPU test in `src/gpu_tests/mlx_compat.zig` use `stock_hadamard.evalCpu`, not this kernel. No test in `src/gpu_tests` runs this kernel.
 
 ## Limits
 Run-time checks in `mlx_hadamard_transform`: `size == 0` is refused; `stock_hadamard.decompose` returns null (refused) unless `n` is a power of two or `m * 2^k` for `m` in 12, 20, 28, and when `n > 1 << 26` after removing `m`. A last axis of 1 is a scale multiply, not a kernel. No KGDAG core or slots.

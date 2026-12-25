@@ -45,7 +45,7 @@ Output is a BF16 tile. In MoE graphs the rows are stacked per expert (`[E, N, ..
 
 | Slot | What a part must provide | Owner of the list |
 |---|---|---|
-| `weight` | `is_direct_tensor = false`, `uses_tgp_staging = true`, `k_quantum = 64`, `tgp_stride(bk) = bk + 8`, `apply`, `init<BM, BN, BK, NT>`, `fetch`, `store_tgp<BM, BN, BK, SMB_STRIDE, NT>` | `packages/groups/nax_bf16/src/graphs.zig` (`NAX_BF16_MATMUL_SLOT_CONTRACTS.weight`, `node_mlx_affine_q4_g64_weight_loader`, `node_mlx_affine_q8_g64_weight_loader`, `node_mlx_affine_q2_g64_weight_loader`) |
+| `weight` | `is_direct_tensor = false`, `uses_tgp_staging = true`, `k_quantum = 64`, `tgp_stride(bk) = bk + 8`, `init<BM, BN, BK, NT>`, `fetch`, `store_tgp<BM, BN, BK, SMB_STRIDE, NT>` | `packages/groups/nax_bf16/src/graphs.zig` (`NAX_BF16_MATMUL_SLOT_CONTRACTS.weight`, `node_mlx_affine_q4_g64_weight_loader`, `node_mlx_affine_q8_g64_weight_loader`, `node_mlx_affine_q2_g64_weight_loader`) |
 
 ## Dispatch
 
@@ -58,16 +58,17 @@ Output is a BF16 tile. In MoE graphs the rows are stacked per expert (`[E, N, ..
 ## Exactness
 
 - Math mode: `nax_bf16` tag with `fast_lossless`, so `fast`.
-- `store_tgp` dequantizes with `metal::fma(q, ws, wb)` in `qs_affine_q4_u32_to_bf16_u4`, `qs_affine_q8_u32x2_to_bf16_u4` and `qs_affine_q2_u32_to_bf16_u4x2` (`packages/groups/common/include/qs_kernel.h`) and rounds once to BF16 with `vec<bfloat, 4>(...)`, that is `w_bf16 = bfloat(fma(float(q), float(scale), float(bias)))`. The scalar `apply` hook uses `qs_affine_dequant_f32` (`scale * (float)q + bias`).
-- The GPU test `nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 reference and qs_q4_g64_gemm_nax_bf16` requires Q4_G64 to match the production `qs_q4_g64_gemm_nax_bf16` kernel bit for bit (`prod_bit_diffs == 0`), and checks every format within `0.012 * |ref| + 1.5e-3` of an f64 reference built from BF16-rounded weights. Zero-overhead proofs `metal4-air-nax-bf16-q4-g64`, `metal4-air-nax-bf16-q4-g64-residual`, `metal4-air-nax-bf16-narrow-q4-g64`, `metal4-air-nax-bf16-moe-q4-g64` compare generated and hand-written AIR, with a mutant required to differ.
+- `store_tgp` dequantizes with `metal::fma(q, ws, wb)` in `qs_affine_q4_u32_to_bf16_u4`, `qs_affine_q8_u32x2_to_bf16_u4` and `qs_affine_q2_u32_to_bf16_u4x2` (`packages/groups/common/include/qs_kernel.h`) and rounds once to BF16 with `vec<bfloat, 4>(...)`, that is `w_bf16 = bfloat(fma(float(q), float(scale), float(bias)))`.- The GPU test `nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 reference and qs_q4_g64_gemm_nax_bf16` requires Q4_G64 to match the production `qs_q4_g64_gemm_nax_bf16` kernel bit for bit (`prod_bit_diffs == 0`), and checks every format within `0.012 * |ref| + 1.5e-3` of an f64 reference built from BF16-rounded weights. Zero-overhead proofs `metal4-air-nax-bf16-q4-g64`, `metal4-air-nax-bf16-q4-g64-residual`, `metal4-air-nax-bf16-narrow-q4-g64`, `metal4-air-nax-bf16-moe-q4-g64` compare generated and hand-written AIR, with a mutant required to differ.
 
 ## Tests
 
-- `nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 reference and qs_q4_g64_gemm_nax_bf16` in `src/gpu_tests/fusion_nax_bf16.zig`.
-- `nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and MLX Q4_G64 vs f64 reference` in the same file.
-- `nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,16,17 and all 6 graphs` and `nax_bf16: MoE grouped-GEMM and weighted scatter-add GPU parity across empty, partial, and multi-tile experts` in the same file.
-- `quickgroup-nax-bf16: swappable MLX affine Q4/Q8/Q2 weight loaders validate, share ABI, and emit Tile FG=32` in `packages/groups/nax_bf16/src/root.zig`.
-- `nax_bf16 dispatch: selectGraph covers all 31 supported compositions with exact kernel symbols and contracts` in `packages/groups/nax_bf16/src/dispatch.zig`.
+All in `src/gpu_tests/fusion_nax_bf16.zig`.
+- `nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 reference and qs_q4_g64_gemm_nax_bf16`: runs `gemm_q4_g64`, `gemm_q8_g64` and `gemm_q2_g64`. Q4_G64 must equal `qs_q4_g64_gemm_nax_bf16` bit for bit; every output must be within `0.012 * |ref| + 1.5e-3` of an f64 reference with BF16-rounded weights. This is the only GPU run of the Q8 and Q2 loaders.
+- `nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and MLX Q4_G64 vs f64 reference`: runs `gemm_q4_g64_residual` and `gemm_q4_g64_silu` against f64 references.
+- `nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,16,17 and all 6 graphs`: runs `narrow_q4_g64` (twice, bit-identical) and `narrow_q4_g64_silu`, within `0.015 * |ref| + 0.08` of f64 references.
+- `nax_bf16: MoE grouped-GEMM and weighted scatter-add GPU parity across empty, partial, and multi-tile experts`: runs `moe_q4_g64` and `moe_q4_g64_scatter` within `0.015 * |ref| + 0.08`.
+- `nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate across all 31 graphs`: Q4_G64 with residual through `encode` must equal a direct dispatch of the same graph bit for bit; narrow Q4_G64 with SiLU runs twice, bit-identical.
+- `gpu: #922 PR 4 NaxBf16SiluStore interior tile on unaligned shape matches edge tile and MLX bf16 silu bit-for-bit`: dense and narrow Q4_G64 SiLU with zero scales, so each accumulator equals the group bias; outputs must match a host model of MLX's BF16 SiLU bit for bit.
 
 ## Limits
 

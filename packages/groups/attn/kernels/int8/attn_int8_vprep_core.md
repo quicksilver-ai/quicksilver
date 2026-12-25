@@ -38,8 +38,8 @@ Built from the KGDAG. The graph file is `packages/groups/attn/src/graphs.zig`. T
 
 ## Tests
 
-- `src/gpu_tests/attn.zig`: the INT8 V-prep case (`KVH = 3`, `L = 45`) checks `vi` for exact equality with `refInt8Vprep`. A planted control flips the sign of `v[0]` and requires the first row to change.
-- `packages/groups/attn/test/conformance_tests.zig`: `validateInt8VprepMeta` returns `grid_x = 9` for `KVH = 2`, `L = 33`, and refuses head dimension 256. It also pins 0 B threadgroup memory and math mode `mlx_safe`.
+- `src/gpu_tests/attn.zig`: the V-prep part of the INT8 block quant test calls `int8VprepD128` with `KVH = 3`, `L = 45` and `vm` set to the true per-channel absolute maximum. `vi` must equal `refInt8Vprep` exactly. A planted control flips the sign of `v[0]`, reruns the kernel, and requires the first row of `vi` to differ from the reference. The test does not need NAX.
+- `packages/groups/attn/test/conformance_tests.zig` (host only): `validateInt8VprepMeta` returns `grid_x = 9` for `KVH = 2`, `L = 33`, and refuses head dimension 256. It also pins 0 B threadgroup memory and math mode `mlx_safe`.
 - `src/zigcheck/kernel_gpu_coverage.tsv`: one `gpu-test` row.
 
 ## Limits
