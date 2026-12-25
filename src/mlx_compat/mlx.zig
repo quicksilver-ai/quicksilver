@@ -17883,6 +17883,11 @@ fn arangeScalars(dt: ext.DType, start: f64, step: f64) [2]u64 {
     };
 }
 
+/// The bits of stock's host scalar `array(v, dtype)`, zero-extended to 8 bytes.
+fn stockScalarBits(dt: ext.DType, v: f64) u64 {
+    return if (dt == .bool_) @intFromBool(v != 0) else arangeScalars(dt, v, 0)[0];
+}
+
 /// static_cast<T>(double) as stock's arm64 build runs it: int64 and uint64 saturate in 64 bits,
 /// uint32 saturates as unsigned, and the narrower types and int32 saturate to int32 and keep the
 /// low bytes. Returns the bits zero-extended to 8 bytes.
@@ -34017,12 +34022,16 @@ pub fn mlx_fast_metal_kernel_apply(
             var out_ts: [16]ext.Tensor = undefined;
             for (out_bs, 0..) |ob, i| out_ts[i] = ob.outputTensor();
             const outs = out_ts[0..out_bs.len];
-            if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) {
-                if (init_v) |v| for (outs) |o| {
-                    if (o.elemCount() > 0) try root.ops.fillAny(ctx.dev, &ctx.pipelines, enc, o, v);
-                };
-                return;
-            }
+            // Stock casts the init value to the output dtype on the host, then fills with the copy kernel of that dtype
+            // (`metal/custom_kernel.cpp:24-28`).
+            if (init_v) |v| for (outs) |o| {
+                const total = o.elemCount();
+                if (total == 0) continue;
+                const plan = try stock_copy.planCopy(o.dtype, o.dtype, o.shape[0..o.ndim], &.{}, &.{}, 1, total, .Scalar, false);
+                try stock_copy.encodeFillScalar(ctx, enc, stockScalarBits(o.dtype, v), o, &plan);
+            };
+            if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) return;
+            if (init_v != null and enc.raw != null) enc.memoryBarrierBuffers();
             return ext.custom_kernel.dispatchPsoRwNamed(
                 ctx.dev,
                 &ctx.pipelines,
@@ -34033,7 +34042,7 @@ pub fn mlx_fast_metal_kernel_apply(
                 outs,
                 grid,
                 tg,
-                init_v,
+                null,
                 in_names,
             );
         }
