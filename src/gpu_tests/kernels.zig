@@ -2519,13 +2519,14 @@ test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO clean
                 item.unit_id == .kg_ops_mlx_compiled_act;
             if (!is_fast_subset) continue;
         }
+        const resolved = pw.resolveItemForDevice(item, ctx.dev.info);
         const pso = try ctx.pipelines.getOrCompileStaticFcBackground(
             ctx.dev,
             .msl,
-            item.source,
-            item.fn_name,
-            item.math_mode,
-            &item.fc,
+            resolved.source,
+            resolved.fn_name,
+            resolved.math_mode,
+            &resolved.fc,
         );
         try std.testing.expect(pso.maxTotalThreadsPerThreadgroup() > 0);
         compiled_count += 1;
@@ -2625,12 +2626,21 @@ test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; 
     try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
     try std.testing.expectEqual(gen_before, pw.generation());
 
-    // 2. Warm the hot bf16 rms_norm & rope PSOs through the exact prewarm schedule entries, then
-    //    execute bf16 rms_norm + rope on the GPU and assert 0 new PipelineCache entries were compiled.
+    // 2. Warm the hot rms_norm, rope, SDPA (causal steel + 2-pass vector), and batched affine
+    //    quantized PSOs through the exact prewarm schedule entries (with device-tier resolution),
+    //    then execute each op on the GPU and assert 0 new PipelineCache entries were compiled.
     const supports_nax = ctx.dev.info.supportsNax();
-    for (pw.SCHEDULE) |item| {
-        if (!pw.itemEligibleForDevice(item, supports_nax)) continue;
-        if (item.unit_id != .kg_ops_rms_norm_mlx and item.unit_id != .kg_ops_rope_mlx) continue;
+    for (pw.SCHEDULE) |raw_item| {
+        if (!pw.itemEligibleForDevice(raw_item, supports_nax)) continue;
+        const warm_target = raw_item.unit_id == .kg_ops_rms_norm_mlx or
+            raw_item.unit_id == .kg_ops_rope_mlx or
+            raw_item.unit_id == .kg_ops_mlx_steel_attention_nax or
+            raw_item.unit_id == .kg_ops_mlx_steel_attention or
+            raw_item.unit_id == .kg_ops_mlx_scaled_dot_product_attention or
+            raw_item.unit_id == .kg_ops_mlx_all_quantized_nax or
+            raw_item.unit_id == .kg_ops_mlx_all_quantized;
+        if (!warm_target) continue;
+        const item = pw.resolveItemForDevice(raw_item, ctx.dev.info);
         _ = try ctx.pipelines.getOrCompileStaticFcBackground(
             ctx.dev,
             .msl,
@@ -2640,12 +2650,22 @@ test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; 
             &item.fc,
         );
     }
+    // Pre-seed pass-2 (`sdpa_vector_2pass_2_bfloat16_t_128`, not in prewarm SCHEDULE) before
+    // snapshotting `pipelines.count()` so pass-1 cache hit is verified strictly at 0 new compiles.
+    const sdpa_vec_unit = qs.metal_units.get(.kg_ops_mlx_scaled_dot_product_attention);
+    _ = try ctx.pipelines.getOrCompileStaticFcBackground(
+        ctx.dev,
+        .msl,
+        sdpa_vec_unit.source,
+        "sdpa_vector_2pass_2_bfloat16_t_128",
+        qs.metal_units.primaryMode(.kg_ops_mlx_scaled_dot_product_attention),
+        &.none,
+    );
 
     const gs = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(gs);
 
-    // Prepare bf16 inputs [1, 1, 1, 128] and weight [128] (single-token decode shape) BEFORE
-    // snapshotting `pipelines.count()` so arange/reshape setup compiles are excluded.
+    // Prepare inputs BEFORE snapshotting `pipelines.count()` so setup/quantize compiles are excluded.
     var x_f32: m.mlx_array = .{};
     defer _ = m.mlx_array_free(x_f32);
     var x_bf16: m.mlx_array = .{};
@@ -2665,8 +2685,73 @@ test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; 
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(x_4d));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(w_bf16));
 
+    // Causal no-mask steel attention inputs: float16 [1, 4, 64, 128] (hits prewarm on both NAX & non-NAX).
+    var q_steel: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(q_steel);
+    var k_steel: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(k_steel);
+    var v_steel: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(v_steel);
+    const steel_shape = [_]c_int{ 1, 4, 64, 128 };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&q_steel, &steel_shape, steel_shape.len, .float16, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&k_steel, &steel_shape, steel_shape.len, .float16, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&v_steel, &steel_shape, steel_shape.len, .float16, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(q_steel));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(k_steel));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(v_steel));
+
+    // 2-pass decode SDPA inputs: bfloat16 q [1, 4, 1, 128], k/v [1, 1, 4096, 128] (gqa=4, kL=4096
+    // activates 2-pass on every Apple Silicon tier including base/Pro/Paravirtual).
+    var q_2p: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(q_2p);
+    var k_2p: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(k_2p);
+    var v_2p: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(v_2p);
+    const q2p_shape = [_]c_int{ 1, 4, 1, 128 };
+    const kv2p_shape = [_]c_int{ 1, 1, 4096, 128 };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&q_2p, &q2p_shape, q2p_shape.len, .bfloat16, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&k_2p, &kv2p_shape, kv2p_shape.len, .bfloat16, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&v_2p, &kv2p_shape, kv2p_shape.len, .bfloat16, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(q_2p));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(k_2p));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(v_2p));
+
+    // Batched affine quantized inputs: w_raw [2, 64, 512] bf16 -> 4-bit gs=64; x_qmm [2, 64, 512], x_qmv [2, 1, 512].
+    var qw_src: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(qw_src);
+    var q_vec = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(q_vec);
+    var qw_packed: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(qw_packed);
+    var qw_scales: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(qw_scales);
+    var qw_biases: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(qw_biases);
+    var x_qmm: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(x_qmm);
+    var x_qmv: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(x_qmv);
+    const qw_shape = [_]c_int{ 2, 64, 512 };
+    const x_qmm_shape = [_]c_int{ 2, 64, 512 };
+    const x_qmv_shape = [_]c_int{ 2, 1, 512 };
+    const opt_gs: m.mlx_optional_int = .{ .value = 64, .has_value = true };
+    const opt_bits: m.mlx_optional_int = .{ .value = 4, .has_value = true };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&qw_src, &qw_shape, qw_shape.len, .bfloat16, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(&q_vec, qw_src, opt_gs, opt_bits, "affine", .{}, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&qw_packed, q_vec, 0));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&qw_scales, q_vec, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&qw_biases, q_vec, 2));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&x_qmm, &x_qmm_shape, x_qmm_shape.len, .bfloat16, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&x_qmv, &x_qmv_shape, x_qmv_shape.len, .bfloat16, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(qw_packed));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(qw_scales));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(qw_biases));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(x_qmm));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(x_qmv));
+
     // Stop any background worker triggered by the setup GPU eval so `pipelines.count()` measures
-    // strictly the foreground bf16 rms_norm + rope calls.
+    // strictly the foreground ops below.
     pw.stop();
     waitPrewarmWorkersQuiesced();
     const count_before = ctx.pipelines.count();
@@ -2681,7 +2766,35 @@ test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; 
     const rope_base: m.mlx_optional_float = .{ .value = 10000.0, .has_value = true };
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rope(&y_rope, y_norm, 128, false, rope_base, 1.0, 0, no_freqs, gs));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_rope));
-
-    // Both bf16 rms_norm and bf16 rope MUST hit the pre-warmed PSOs with 0 new PipelineCache compiles.
     try std.testing.expectEqual(count_before, ctx.pipelines.count());
+
+    // Causal no-mask steel_attention (NAX or non-NAX) MUST hit pre-warmed PSO with 0 new compiles.
+    var y_steel: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(y_steel);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&y_steel, q_steel, k_steel, v_steel, 0.08838835, "causal", .{}, .{}, true, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_steel));
+    try std.testing.expectEqual(count_before, ctx.pipelines.count());
+
+    // 2-pass decode SDPA MUST hit device-tier-resolved pass-1 PSO with 0 new compiles.
+    var y_2p: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(y_2p);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&y_2p, q_2p, k_2p, v_2p, 0.08838835, "", .{}, .{}, true, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_2p));
+    try std.testing.expectEqual(count_before, ctx.pipelines.count());
+
+    // Batched affine QMV (`_batch_1`) MUST hit pre-warmed PSO with 0 new compiles.
+    var y_qmv: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(y_qmv);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&y_qmv, x_qmv, qw_packed, qw_scales, qw_biases, true, opt_gs, opt_bits, "affine", gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_qmv));
+    try std.testing.expectEqual(count_before, ctx.pipelines.count());
+
+    // Batched affine NAX QMM (`_batch_1`, `wm_4_wn_1`) MUST hit pre-warmed PSO with 0 new compiles on NAX.
+    if (supports_nax) {
+        var y_qmm: m.mlx_array = .{};
+        defer _ = m.mlx_array_free(y_qmm);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(&y_qmm, x_qmm, qw_packed, qw_scales, qw_biases, true, opt_gs, opt_bits, "affine", gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_qmm));
+        try std.testing.expectEqual(count_before, ctx.pipelines.count());
+    }
 }

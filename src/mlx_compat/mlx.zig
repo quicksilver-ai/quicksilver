@@ -2814,7 +2814,7 @@ const Runtime = struct {
         prewarm.startIfEligible(
             self.ctx.id,
             self.ctx.dev.vt.kind,
-            self.ctx.dev.info.supportsNax(),
+            self.ctx.dev.info,
             self.ctx.dev.env.no_prewarm,
             &compilePrewarmItem,
         );
@@ -3411,11 +3411,12 @@ fn activeContext() ext.Error!ActiveCtx {
 }
 
 /// Background pre-warm item runner (`#1477`): holds a short `RuntimeLease` for a single item,
-/// never blocks on `lifecycle_mu`, and returns `false` if the target runtime was torn down.
-fn compilePrewarmItem(target_ctx_id: u64, item: *const prewarm.PrewarmItem) bool {
-    const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return false;
+/// never blocks on `lifecycle_mu`, returns `.stop` if the target runtime was torn down or on OOM,
+/// and returns `.failed` on pipeline compile errors so `prewarm.failedItemCount()` records them.
+fn compilePrewarmItem(target_ctx_id: u64, item: *const prewarm.PrewarmItem) prewarm.CompileItemResult {
+    const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return .stop;
     defer lease.release();
-    if (lease.rt.ctx.id != target_ctx_id) return false;
+    if (lease.rt.ctx.id != target_ctx_id) return .stop;
     const ctx = &lease.rt.ctx;
     _ = ctx.pipelines.getOrCompileStaticFcBackground(
         ctx.dev,
@@ -3424,8 +3425,11 @@ fn compilePrewarmItem(target_ctx_id: u64, item: *const prewarm.PrewarmItem) bool
         item.fn_name,
         item.math_mode,
         &item.fc,
-    ) catch {};
-    return true;
+    ) catch |err| {
+        if (err == error.OutOfMemory) return .stop;
+        return .failed;
+    };
+    return .ok;
 }
 
 /// Compiles a pipeline of the shared runtime on another thread. A caller that finds no pipeline later uses other kernels, so
