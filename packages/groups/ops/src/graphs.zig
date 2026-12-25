@@ -530,6 +530,28 @@ pub const graph_ops_bf16_gemm_nn_tiled: tree.Graph = makeOpsGemvGraph(
     &node_ops_bf16_nn_weight_loader,
 );
 
+const MODES_PRECISE_AND_MLX_STOCK = [_]c.MathMode{ .precise, .mlx_stock };
+const MODES_MLX_SAFE_AND_MLX_STOCK = [_]c.MathMode{ .mlx_safe, .mlx_stock };
+
+const META_OPS_MATMUL: fusion.gen_table.GraphMeta = .{
+    .group = .native_precise,
+    .modes = &MODES_PRECISE_AND_MLX_STOCK,
+};
+
+pub const meta_ops_bf16_gemm_nt = META_OPS_MATMUL;
+pub const meta_ops_bf16_gemm_nt_bm8 = META_OPS_MATMUL;
+pub const meta_ops_bf16_gemm_nt_small_n_bm8 = META_OPS_MATMUL;
+pub const meta_ops_bf16_gemm_nn = META_OPS_MATMUL;
+pub const meta_ops_bf16_gemm_nn_bm8 = META_OPS_MATMUL;
+pub const meta_ops_bf16_gemm_nn_small_n_bm8 = META_OPS_MATMUL;
+pub const meta_ops_bf16_gemv_n1 = META_OPS_MATMUL;
+pub const meta_ops_q4_g64_gemm_bf16 = META_OPS_MATMUL;
+pub const meta_ops_q4_g64_gemm_bm4_bf16 = META_OPS_MATMUL;
+pub const meta_ops_q4_g64_gemm_bm8_bf16 = META_OPS_MATMUL;
+pub const meta_ops_q2_g64_gemm_bm4_bf16 = META_OPS_MATMUL;
+pub const meta_ops_q2_g64_gemm_bm8_bf16 = META_OPS_MATMUL;
+pub const meta_ops_bf16_gemm_nn_tiled = META_OPS_MATMUL;
+
 // ── Deterministic RMSNorm / RoPE / Axis-Reduce / Axis-Softmax Graphs ─────────
 
 const TILE_OPS_NORM_REDUCE = [_]c.TileShape{
@@ -881,53 +903,13 @@ pub const graph_ops_softmax_axis_bf16: tree.Graph = makeOpsMapGraph("ops_softmax
 pub const graph_ops_softmax_axis_bf16_to_f32: tree.Graph = makeOpsMapGraph("ops_softmax_axis_bf16_to_f32", "OpsSoftmaxTreeBf16ToF32Core", VT_BF16, VT_F32, &OPS_REDUCE_SCALARS, &SMEM_SG_BUF_F32_8, .minimal_tidx, null, &node_ops_norm_bf16_in, &node_ops_direct_f32_store);
 pub const graph_ops_softmax_axis_f32: tree.Graph = makeOpsMapGraph("ops_softmax_axis_f32", "OpsSoftmaxTreeF32Core", VT_F32, VT_F32, &OPS_REDUCE_SCALARS, &SMEM_SG_BUF_F32_8, .minimal_tidx, null, &node_ops_norm_f32_in, &node_ops_direct_f32_store);
 
-pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
-    .{ .graph = graph_ops_bf16_gemm_nt, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_bf16_gemm_nt_bm8, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_bf16_gemm_nt_small_n_bm8, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_bf16_gemm_nn, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_bf16_gemm_nn_bm8, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_bf16_gemm_nn_small_n_bm8, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_bf16_gemv_n1, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_q4_g64_gemm_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_q4_g64_gemm_bm4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_q4_g64_gemm_bm8_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_q2_g64_gemm_bm4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_q2_g64_gemm_bm8_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_bf16_gemm_nn_tiled, .math_order = .fast_lossless, .backend = .metal, .group = .native_precise },
-    .{ .graph = graph_ops_rms_norm_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rms_norm_mlx_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rms_norm_f16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rms_norm_mlx_f16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rms_norm_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rms_norm_mlx_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rope_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rope_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rope_dynamic_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rope_dynamic_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rope_mlx_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rope_mlx_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rope_dynamic_mlx_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_rope_dynamic_mlx_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_reduce_axis_small_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_reduce_axis_small_minmax_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_reduce_axis_small_bf16_to_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_reduce_axis_small_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_reduce_axis_small_i32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_reduce_axis_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_reduce_axis_minmax_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_reduce_axis_bf16_to_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_reduce_axis_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_reduce_axis_i32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_softmax_axis_small_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_softmax_axis_small_bf16_to_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_softmax_axis_small_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_softmax_axis_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_softmax_axis_bf16_to_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
-    .{ .graph = graph_ops_softmax_axis_f32, .math_order = .fast_lossless, .backend = .metal, .group = .mlx_abi },
+const GROUP_DEFAULTS: fusion.gen_table.GroupDefaults = .{
+    .group = .mlx_abi,
+    .modes = &MODES_MLX_SAFE_AND_MLX_STOCK,
 };
 
-pub const PHASE1_AOT_MATRIX = DEVICE_SMOKE_GRAPHS;
+pub const DEVICE_SMOKE_GRAPHS = fusion.gen_table.collectDeviceGraphs(@This(), GROUP_DEFAULTS);
+pub const PHASE1_AOT_MATRIX = fusion.gen_table.collectAotMatrix(@This(), GROUP_DEFAULTS);
 
 pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
     return fus_graphs.graphGroupIn(&DEVICE_SMOKE_GRAPHS, root_id);

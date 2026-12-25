@@ -11,6 +11,7 @@
 const std = @import("std");
 const op_contract = @import("op_contract");
 const metal_units = @import("metal_units");
+const llm_linear_kernels = metal_units.llm_linear_kernels;
 const qs = @import("root.zig");
 const fusion = @import("llm_fusion.zig");
 const fused = qs.ext.llm;
@@ -304,9 +305,15 @@ comptime {
     if (std.enums.values(KgdagLinearId).len != KGDAG_LINEAR_KERNELS.len) {
         @compileError("KgdagLinearId enum and KGDAG_LINEAR_KERNELS length mismatch");
     }
+    if (llm_linear_kernels.USED_KERNELS.len != KGDAG_LINEAR_KERNELS.len) {
+        @compileError("llm_linear_kernels.USED_KERNELS and KGDAG_LINEAR_KERNELS length mismatch");
+    }
     for (KGDAG_LINEAR_KERNELS, 0..) |entry, idx| {
         if (@intFromEnum(entry.id) != idx) {
             @compileError("KGDAG_LINEAR_KERNELS index must match @intFromEnum(entry.id)");
+        }
+        if (!std.mem.eql(u8, entry.fn_name, llm_linear_kernels.USED_KERNELS[idx])) {
+            @compileError("llm_linear_kernels.USED_KERNELS mismatch with KGDAG_LINEAR_KERNELS: " ++ entry.fn_name);
         }
     }
 }
@@ -840,10 +847,10 @@ fn encodeKernel(
     y_2d: Tensor,
 ) Error!void {
     const meta = KGDAG_LINEAR_KERNELS[@intFromEnum(id)];
-    const maybe_unit = comptime metal_units.findGeneratedUnit(meta.fn_name);
-    const unit = comptime maybe_unit orelse {
+    const unit = comptime metal_units.declaredUnitBootstrapSafe(&llm_linear_kernels.USED_KERNELS, meta.fn_name) orelse {
         return error.UnsupportedOperation;
     };
+    metal_units.recordDeclaredDispatch(meta.fn_name);
     const params_slot = comptime unit.params_buffer_index orelse @compileError("KGDAG linear kernel missing params_buffer_index: " ++ meta.fn_name);
 
     const w1_tensor: ?Tensor = switch (meta.format) {

@@ -231,21 +231,4 @@ pub fn namesWithSuffix(comptime prefixes: []const []const u8, comptime suffix: [
     }
 }
 
-/// `dispatch_threadgroups_in_slices` (mlx/backend/metal/utils.h:33-52) over rows: Metal truncates a
-/// grid past UINT32_MAX threads, so stock launches at most this many threadgroups at a time and
-/// moves the buffer offsets.
-pub const RowSlices = struct {
-    n_rows: u64,
-    group_size: u32,
-    start: u64 = 0,
-
-    pub const Slice = struct { start: u64, rows: u32 };
-
-    pub fn next(self: *RowSlices) ?Slice {
-        if (self.start >= self.n_rows) return null;
-        const max_groups: u64 = (std.math.maxInt(u32) / self.group_size) & ~@as(u32, 15);
-        const n = @min(max_groups, self.n_rows - self.start);
-        defer self.start += n;
-        return .{ .start = self.start, .rows = @intCast(n) };
-    }
-};
+pub const RowSlices = root.encoder.RowSlices;

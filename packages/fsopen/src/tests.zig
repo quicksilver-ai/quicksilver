@@ -1160,6 +1160,45 @@ test "preadExact reads exact offsets, zero-length, and rejects short EOF (#1422)
     try std.testing.expectError(fsopen.Error.Io, fsopen.preadExact(f.fd, 16, too_long[0..1]));
 }
 
+test "replaceFile writes more than 2 GiB from one buffer (#1669)" {
+    // Only macOS refuses a longer write. Linux writes a part, which the loop always continued.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root_rel);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_rel, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    // A sparse source: its zeros take neither disk nor memory. Marks at both ends and around the limit.
+    const limit: usize = std.math.maxInt(i32);
+    const len = limit + 4096;
+    const marks = [_]usize{ 0, limit - 1, limit, limit + 1, len - 1 };
+    {
+        const fd = try std.posix.openat(root_dir.fd, "source.bin", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+        defer _ = std.c.close(fd);
+        for (marks, "abcde") |at, byte| {
+            try std.testing.expectEqual(@as(isize, 1), std.c.pwrite(fd, &[_]u8{byte}, 1, @intCast(at)));
+        }
+    }
+    const policy: fsopen.Policy = .{ .source = .project, .max_bytes = len };
+    var source = try fsopen.mapReadOnly(a, root_dir.fd, "source.bin", policy);
+    defer source.close();
+    try std.testing.expectEqual(len, source.data.len);
+
+    try fsopen.replaceFile(a, root_dir.fd, "copy.bin", source.data, policy);
+
+    var copy = try fsopen.openFile(a, root_dir.fd, "copy.bin", policy);
+    defer copy.close();
+    try std.testing.expectEqual(@as(u64, len), copy.size);
+    for (marks, "abcde") |at, byte| {
+        var got: [1]u8 = undefined;
+        try fsopen.preadExact(copy.fd, at, &got);
+        try std.testing.expectEqual(byte, got[0]);
+    }
+}
+
 test "openLockFileAt, flockTry, pid line, openDirOptional, and existsNoFollowAt (#1522)" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

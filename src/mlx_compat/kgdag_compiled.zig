@@ -7,7 +7,9 @@
 //! Covers all 214 compiled elementwise + GDN graphs (contiguous, strided 1D..8D, and broadcast).
 
 const std = @import("std");
+const qs_image_opts = @import("qs_image_opts");
 const metal_units = @import("metal_units");
+const compiled_kernels = metal_units.compiled_kernels;
 const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
@@ -163,12 +165,18 @@ fn gdnGBetaFnName(comptime a_dt: ext.DType, comptime a_log_dt: ext.DType) [:0]co
     return "qs_fus__mlx_gdn_g_beta_" ++ dtSuffix(a_dt) ++ "_" ++ dtSuffix(a_log_dt);
 }
 
-fn requireFusionUnit(comptime fn_name: [:0]const u8) metal_units.Unit {
-    comptime {
-        @setEvalBranchQuota(300_000);
-        return metal_units.fusionUnitFor(fn_name) orelse
-            @compileError("kgdag_compiled: missing AOT fusion unit for '" ++ fn_name ++ "'");
+fn lookupDeclaredUnit(comptime fn_name: [:0]const u8) ?metal_units.Unit {
+    if (comptime compiled_kernels.isDeclared(fn_name)) {
+        if (comptime !qs_image_opts.include_mlx_fusions) return null;
+        return metal_units.getDeclared(&compiled_kernels.USED_KERNELS, fn_name);
     }
+    // Non-declared variants are omitted from production builds (falling through to
+    // `compile_kernel.zig` single-flight JIT), while full test builds keep all 214 graphs
+    // available for exhaustive `fusion_mlx` parity tests.
+    if (comptime qs_image_opts.include_all_test_fusions) {
+        return metal_units.getFusion(fn_name);
+    }
+    return null;
 }
 
 /// Launch parameter structs generated directly at build time by `qs-fusion-gen` from
@@ -452,7 +460,7 @@ fn encodeUnaryContigTyped(
     const v = try op_contract.validate(&contract, .kgdag, &facts, .{ .total = total });
     const ticket = v.ticket();
 
-    const unit = comptime requireFusionUnit(fn_name);
+    const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
     const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(in_t, 0);
@@ -505,7 +513,7 @@ fn encodeUnaryStridedTyped(
     const v = try op_contract.validate(&contract, .kgdag, &facts, .{ .total = plan.total });
     const ticket = v.ticket();
 
-    const unit = comptime requireFusionUnit(fn_name);
+    const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
     const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(in_t, 0);
@@ -608,7 +616,7 @@ fn encodeBinaryContigTyped(
     const v = try op_contract.validate(&contract, .kgdag, &facts, .{ .total = total });
     const ticket = v.ticket();
 
-    const unit = comptime requireFusionUnit(fn_name);
+    const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
     const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_t, 0);
@@ -677,7 +685,7 @@ fn encodeBinaryStridedTyped(
     const v = try op_contract.validate(&contract, .kgdag, &facts, .{ .total = plan.total });
     const ticket = v.ticket();
 
-    const unit = comptime requireFusionUnit(fn_name);
+    const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
     const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_t, 0);
@@ -757,11 +765,11 @@ pub fn pipelineKeyGeglu(dt: ext.DType, total: u32) ?root.PipelineCache.StaticKey
         inline .bfloat16, .float16 => |d| blk: {
             if (wide) {
                 const fn_name = comptime binaryFnName(.geglu, true, d);
-                const unit = comptime requireFusionUnit(fn_name);
+                const unit = lookupDeclaredUnit(fn_name) orelse break :blk null;
                 break :blk .{ .source = unit.source, .name = fn_name, .math_mode = .mlx_safe };
             } else {
                 const fn_name = comptime binaryFnName(.geglu, false, d);
-                const unit = comptime requireFusionUnit(fn_name);
+                const unit = lookupDeclaredUnit(fn_name) orelse break :blk null;
                 break :blk .{ .source = unit.source, .name = fn_name, .math_mode = .mlx_safe };
             }
         },
@@ -861,7 +869,7 @@ fn encodeGdnGTyped(
     const ticket = v.ticket();
 
     const fn_name = comptime gdnGFnName(a_dt, a_log_dt);
-    const unit = comptime requireFusionUnit(fn_name);
+    const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
     const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_log_t, 0);
@@ -983,7 +991,7 @@ fn encodeGdnGBetaTyped(
     const ticket = v.ticket();
 
     const fn_name = comptime gdnGBetaFnName(a_dt, a_log_dt);
-    const unit = comptime requireFusionUnit(fn_name);
+    const unit = lookupDeclaredUnit(fn_name) orelse return ext.Error.UnsupportedOperation;
     const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, unit.source, fn_name, .mlx_safe);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a_log_t, 0);
