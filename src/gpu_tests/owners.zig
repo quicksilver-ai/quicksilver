@@ -11,10 +11,7 @@ const kg_common = @import("quickgroup_common");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 
-const OwnerProbeParams = extern struct {
-    count: u32,
-    _pad: u32 = 0,
-};
+const OwnerProbeParams = kg_common.OwnerProbeParams;
 
 fn f32ToOrdRef(bits: u32, fp32_mode: common.Fp32SubnormalMode) u32 {
     // Metal `qs_f32_to_ord` checks `if (x == 0.0f) x = 0.0f;`, which matches subnormals on `.ftz`

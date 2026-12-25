@@ -110,3 +110,38 @@ test "quickgroup-nax: qs_mxfp launch ABI is single-owner Zig-generated into MXFP
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.MXFP_MSL, "__attribute__((unused)) constant constexpr uint QS_MXFP_DTYPE_F16 = 2u;") != null);
     try std.testing.expectEqualStrings(kg_nax.MXFP_MSL, qs.metal_units.get(.qs_mxfp).source);
 }
+
+test "quickgroup-nax: all NAX launch ABI structs are single-owner Zig-generated (#519 D1)" {
+    try std.testing.expect(qs.ops.QsGemmParams == kg_nax.QsGemmParams);
+    try std.testing.expect(qs.mlx_nax_qmm.QsGemmParams == kg_nax.QsGemmParams);
+    try std.testing.expect(qs.mlx_nax_gemm.QsMlxGemmParams == kg_nax.gemm_abi.QsMlxGemmParams);
+    try std.testing.expect(qs.mlx_nax_gemm.QsMlxSplitKParams == kg_nax.gemm_abi.QsMlxSplitKParams);
+    try std.testing.expect(qs.mlx_nax_gemm.QsMlxSplitKAccumParams == kg_nax.gemm_abi.QsMlxSplitKAccumParams);
+    try std.testing.expect(qs.mlx_nax_qmm.QsMlxQmmParams == kg_nax.qmm_abi.QsMlxQmmParams);
+    try std.testing.expect(qs.mlx_nax_qmm.QsMlxQmmSplitKAccumParams == kg_nax.qmm_abi.QsMlxQmmSplitKAccumParams);
+    try std.testing.expect(qs.mlx_nax_qmm.QsMlxQuantizeRowsParams == kg_nax.qmm_abi.QsMlxQuantizeRowsParams);
+    try std.testing.expect(qs.mlx_nax_qmm.QsMlxQmvParams == kg_nax.qmm_abi.QsMlxQmvParams);
+    try std.testing.expect(qs.mlx_nax_qmm.QsMlxCopyParams == kg_nax.qmm_abi.QsMlxCopyParams);
+    try std.testing.expect(qs.mlx_nax_sdpa.QsMlxAttnParams == kg_nax.sdpa_abi.QsMlxAttnParams);
+    try std.testing.expect(qs.mlx_nax_sdpa.QsMlxSplitReduceParams == kg_nax.sdpa_abi.QsMlxSplitReduceParams);
+
+    // Raw `.metal` sources contain zero hand-copied parameter struct definitions.
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.NAX_OPS_SOURCE, "struct QsGemmParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_SOURCE, "struct QsMlxGemmParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_SOURCE, "struct QsMlxSplitKParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_SOURCE, "struct QsMlxSplitKAccumParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_THIN_SOURCE, "struct QsMlxGemmParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.SPLITK_ACCUM_SOURCE, "struct QsMlxSplitKAccumParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.QMM_SOURCE, "struct QsMlxQmmParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.QMM_SOURCE, "struct QsMlxQmvParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.SDPA_SOURCE, "struct QsMlxAttnParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.SDPA_SOURCE, "struct QsMlxSplitReduceParams") == null);
+
+    // Assembled MSL carries the generated headers inside the exact required namespaces.
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.NAX_OPS_MSL, kg_nax.shared_abi.MSL_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_MSL, kg_nax.gemm_abi.COMMON_MSL_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_THIN_MSL, kg_nax.gemm_abi.THIN_MSL_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.SPLITK_ACCUM_MSL, kg_nax.gemm_abi.SPLITK_ACCUM_MSL_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.QMM_MSL, kg_nax.qmm_abi.MSL_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.SDPA_MSL, kg_nax.sdpa_abi.MSL_HEADER) != null);
+}

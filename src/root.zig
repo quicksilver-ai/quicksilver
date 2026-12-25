@@ -37,6 +37,7 @@ pub const kernel_groups = struct {
 };
 pub const mlx = @import("mlx_compat/api.zig");
 pub const math_mode = @import("math_mode");
+pub const kernel_abi = @import("quickgroup_common_header").kernel_abi;
 pub const metal_units = @import("metal_units");
 pub const op_contract = @import("op_contract");
 pub const plugin_boundary = @import("plugin_boundary.zig");

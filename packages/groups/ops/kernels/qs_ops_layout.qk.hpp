@@ -2,6 +2,7 @@
 // Single-owner foundation elementwise/sigmoid/slice-update/kv-append/concat-place/strided-copy kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
 #include "qs_kernel.h"
+#include "qs_ops_abi.h"
 #include <metal_stdlib>
 #include <metal_math>
 
@@ -13,12 +14,7 @@ typedef half float16_t;
 // ---------------------------------------------------------------------------
 // 7. Elementwise & Buffer Utility Kernels (add, mul, silu_mul, fill)
 // ---------------------------------------------------------------------------
-struct QsElemParams {
-    uint count;
-    uint op;     // 0=add, 1=mul, 2=silu_mul
-    float val_f;
-    uint val_u;
-};
+// `QsElemParams` and `QS_ELEM_OP_*` are generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 // Native bfloat contiguous add/mul (0 runtime float->bfloat fptrunc, matching Stock MLX vv_Add/vv_Multiply).
 kernel void qs_elemwise_bf16(
@@ -30,7 +26,7 @@ kernel void qs_elemwise_bf16(
     if (tid >= p.count) return;
     const bfloat16_t va = a[tid];
     const bfloat16_t vb = b[tid];
-    out[tid] = (p.op == 0u) ? (va + vb) : (va * vb);
+    out[tid] = (p.op == QS_ELEM_OP_ADD) ? (va + vb) : (va * vb);
 }
 
 // Native-only fused silu_mul (scalar fallback; single-owner MLX op chain).
@@ -58,15 +54,15 @@ kernel void qs_elemwise_bf16_v8(
         const vec<bfloat16_t, 4> a1 = *(const device vec<bfloat16_t, 4>*)(a + base + 4u);
         const vec<bfloat16_t, 4> b0 = *(const device vec<bfloat16_t, 4>*)(b + base);
         const vec<bfloat16_t, 4> b1 = *(const device vec<bfloat16_t, 4>*)(b + base + 4u);
-        const vec<bfloat16_t, 4> r0 = (p.op == 0u) ? (a0 + b0) : (a0 * b0);
-        const vec<bfloat16_t, 4> r1 = (p.op == 0u) ? (a1 + b1) : (a1 * b1);
+        const vec<bfloat16_t, 4> r0 = (p.op == QS_ELEM_OP_ADD) ? (a0 + b0) : (a0 * b0);
+        const vec<bfloat16_t, 4> r1 = (p.op == QS_ELEM_OP_ADD) ? (a1 + b1) : (a1 * b1);
         *(device vec<bfloat16_t, 4>*)(out + base) = r0;
         *(device vec<bfloat16_t, 4>*)(out + base + 4u) = r1;
     } else {
         for (uint idx = base; idx < p.count; ++idx) {
             const bfloat16_t va = a[idx];
             const bfloat16_t vb = b[idx];
-            out[idx] = (p.op == 0u) ? (va + vb) : (va * vb);
+            out[idx] = (p.op == QS_ELEM_OP_ADD) ? (va + vb) : (va * vb);
         }
     }
 }
@@ -137,28 +133,13 @@ kernel void qs_sigmoid_mlx_f32(
     dst[tid] = qs_sigmoid_mlx_f32(src[tid]);
 }
 
-struct QsStridedCopyParams {
-    uint total;
-    uint ndim;
-    int shape[8];
-    int64_t strides[8];
-};
-
-struct QsBcastElemParams {
-    uint total;
-    uint ndim;
-    uint op; // 0=add, 1=mul, 2=silu_mul, 3=sub, 4=div
-    uint _pad;
-    int shape[8];
-    int64_t a_strides[8];
-    int64_t b_strides[8];
-};
+// `QsStridedCopyParams` and `QsBcastElemParams` are generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 inline float qs_apply_elem(float fa, float fb, uint op) {
-    if (op == 0u) return fa + fb;
-    if (op == 1u) return fa * fb;
-    if (op == 2u) return qs_silu_mul_mlx_f32(fa, fb);
-    if (op == 3u) return fa - fb;
+    if (op == QS_ELEM_OP_ADD) return fa + fb;
+    if (op == QS_ELEM_OP_MUL) return fa * fb;
+    if (op == QS_ELEM_OP_SILU_MUL) return qs_silu_mul_mlx_f32(fa, fb);
+    if (op == QS_ELEM_OP_SUB) return fa - fb;
     return fa / fb;
 }
 
@@ -182,9 +163,9 @@ kernel void qs_elemwise_bcast_bf16(
     }
     const bfloat16_t va = a[oa];
     const bfloat16_t vb = b[ob];
-    if (p.op == 0u) out[tid] = va + vb;
-    else if (p.op == 1u) out[tid] = va * vb;
-    else if (p.op == 3u) out[tid] = va - vb;
+    if (p.op == QS_ELEM_OP_ADD) out[tid] = va + vb;
+    else if (p.op == QS_ELEM_OP_MUL) out[tid] = va * vb;
+    else if (p.op == QS_ELEM_OP_SUB) out[tid] = va - vb;
     else out[tid] = va / vb;
 }
 
@@ -233,16 +214,7 @@ kernel void qs_elemwise_bcast_f32(
 // 12. In-Place Slice Update (`qs_slice_update_*`) & KV Append (`qs_kv_append_bf16`)
 //     Vectorized 128-bit `uint4` fast path when inner bytes and row strides are 16B-aligned.
 // ---------------------------------------------------------------------------
-struct QsSliceUpdateParams {
-    uint total;
-    uint ndim;
-    uint inner_len;
-    uint outer_rows;
-    int upd_shape[8];
-    int starts[8];
-    int64_t upd_strides[8];
-    int64_t dst_strides[8];
-};
+// `QsSliceUpdateParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 kernel void qs_slice_update_vec16(
     const device uint4* update       [[buffer(0)]],
@@ -310,20 +282,7 @@ kernel void qs_slice_update_u32(
     qs_slice_update_scalar_impl(update, dst, p, tid);
 }
 
-struct QsKvAppendParams {
-    uint B;
-    uint HKV;
-    uint S_new;
-    uint D;
-    uint step;
-    uint _pad;
-    ulong src_sb;
-    ulong src_sh;
-    ulong src_ss;
-    ulong dst_sb;
-    ulong dst_sh;
-    ulong dst_ss;
-};
+// `QsKvAppendParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 // Shape-optimized in-place KV append: [B, HKV, S_new, D] -> [B, HKV, Cap, D] at step offset.
 // Grid: (ceil(D/8), S_new, B * HKV) — eliminates 4x per-thread integer div/mod on S_new and HKV.
@@ -398,14 +357,7 @@ kernel void qs_kv_append_pair_bf16(
 // ---------------------------------------------------------------------------
 // 13. N-Way Concat (`u8`/`u16`/`u32` + `vec16`) & Vectorized Strided Copy (`bf16x4`)
 // ---------------------------------------------------------------------------
-struct QsConcatPlaceParams {
-    uint outer;
-    uint src_dim;
-    uint dst_dim;
-    uint dst_off;
-    uint inner;
-    uint _pad;
-};
+// `QsConcatPlaceParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 template <typename T>
 inline void qs_concat_place_impl(
@@ -456,13 +408,7 @@ kernel void qs_concat_place_vec16(
     qs_concat_place_impl(src, dst, p, gid);
 }
 
-struct QsCopyStrided2dParams {
-    uint rows;
-    uint cols_v4; // cols / 4
-    uint _pad0;
-    uint _pad1;
-    int64_t src_row_stride; // in 2-byte elements
-};
+// `QsCopyStrided2dParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 // Vectorized 2D strided slice copy: 4 x bf16 (64-bit uint2) per thread, zero division/modulo.
 // Hits ~750+ GB/s on Attn QKVI slicing `[S, 14464]` -> `[S, 4096]`.
@@ -593,14 +539,7 @@ kernel void qs_copy_strided_nd_vec16(
     }
 }
 
-struct QsTransposeTiledU16Params {
-    uint B;
-    uint R;
-    uint C;
-    uint _pad0;
-    int64_t stride_b;
-    int64_t stride_c;
-};
+// `QsTransposeTiledU16Params` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 // Bank-conflict-free 32x32 shared-memory tiled 2D/batched transpose for u16/bf16/f16.
 // dst[b, r, c] = src[b * stride_b + r + c * stride_c]. Coalesced reads & coalesced writes.
@@ -638,12 +577,7 @@ kernel void qs_transpose_tiled_u16(
     }
 }
 
-struct QsCopyStrided2dGenParams {
-    uint rows;
-    uint cols;
-    int64_t stride0;
-    int64_t stride1;
-};
+// `QsCopyStrided2dGenParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 // Division-free 2D strided copy for arbitrary strides (u16/bf16/f16).
 kernel void qs_copy_strided_2d_u16(
@@ -656,15 +590,7 @@ kernel void qs_copy_strided_2d_u16(
         src[int64_t(gid.y) * p.stride0 + int64_t(gid.x) * p.stride1];
 }
 
-struct QsCopyStrided3dGenParams {
-    uint d0;
-    uint d1;
-    uint d2;
-    uint _pad0;
-    int64_t stride0;
-    int64_t stride1;
-    int64_t stride2;
-};
+// `QsCopyStrided3dGenParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 // Division-free 3D strided copy for arbitrary strides (u16/bf16/f16).
 kernel void qs_copy_strided_3d_u16(

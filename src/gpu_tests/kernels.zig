@@ -84,9 +84,7 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
     var pipe = try ctx.dev.compileBundle(bundle);
     defer pipe.deinit();
 
-    const CopyParams = extern struct {
-        count: u64,
-    };
+    const CopyParams = qs.mlx_nax_qmm.QsMlxCopyParams;
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x4b42_0001 });
     defer case.deinit();
 
@@ -2144,8 +2142,8 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     const out_aot_op = try case.scratch("out_aot", .bfloat16, &.{ d.rows, d.cols }, .{ .layout = .packed_no_contract });
     const out_jit_op = try case.scratch("out_jit", .bfloat16, &.{ d.rows, d.cols }, .{ .layout = .packed_no_contract });
 
-    const RmsParams = extern struct { m: u32, h: u32, eps: f32, has_weight: u32 };
-    const params: RmsParams = .{ .m = @intCast(d.rows), .h = @intCast(d.cols), .eps = 1e-6, .has_weight = 1 };
+    const RmsParams = qs.ops.QsRmsNormParams;
+    const params: RmsParams = .{ .M = @intCast(d.rows), .H = @intCast(d.cols), .eps = 1e-6, .has_weight = 1 };
     const tt = qs.op_contract.mintTestTicket();
 
     inline for (.{ .{ pso_aot, out_aot_op }, .{ pso_jit, out_jit_op } }) |run| {
@@ -2198,7 +2196,7 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     const sig_jit_op = try case.scratch("sig_jit", .float32, &.{d.sig_n}, .{ .layout = .packed_no_contract });
     const sig_fast_op = try case.scratch("sig_fast", .float32, &.{d.sig_n}, .{ .layout = .packed_no_contract });
 
-    const ElemParams = extern struct { count: u32, op: u32, val_f: f32, val_u: u32 };
+    const ElemParams = qs.ops.QsElemParams;
     const ep: ElemParams = .{ .count = @intCast(d.sig_n), .op = 0, .val_f = 0.0, .val_u = 0 };
     inline for (.{ .{ pso_lay_aot, sig_aot_op }, .{ pso_lay_jit, sig_jit_op }, .{ pso_lay_fast, sig_fast_op } }) |run| {
         var cb = try ctx.beginCommandBuffer(false);

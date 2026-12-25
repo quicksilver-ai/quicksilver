@@ -2,6 +2,7 @@
 // Single-owner MathOrder.mlx BF16 GEMV / dot kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
 #include "qs_kernel.h"
+#include "qs_ops_abi.h"
 #include <metal_stdlib>
 #include <metal_math>
 #include <metal_simdgroup>
@@ -11,12 +12,7 @@ using namespace metal;
 typedef bfloat bfloat16_t;
 typedef half float16_t;
 
-struct QsGemmParams {
-    uint M;
-    uint N;
-    uint K;
-    uint _pad;
-};
+// `QsGemmParams` is generated from `packages/groups/common/shared_abi.zig` via `qs_ops_abi.h`.
 
 // ---------------------------------------------------------------------------
 // 3d. Exact MathOrder.mlx BF16 GEMV/GEMM (`qs_bf16_mlx_gemv_nt_*`, `qs_bf16_mlx_gemv_nn_bf16`)
@@ -192,10 +188,7 @@ kernel void qs_bf16_mlx_gemv_nn_bf16(
 #define QS_OPS_INSTANTIATE(name, func, ...) \
     template [[host_name(name)]] [[kernel]] decltype(func<__VA_ARGS__>) func<__VA_ARGS__>;
 
-struct QsMlxDotParams {
-    int K;
-    int _pad;
-};
+// `QsMlxDotParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 // Exact port of Stock MLX `dot_product_bfloat16_it32_tg512_sg16` (`kernels/dot.h:14-68`).
 // Grid: (1, 1, 1), TG: (512, 1, 1).
@@ -280,17 +273,7 @@ kernel void qs_bf16_mlx_dot_product_bf16(
     }
 }
 
-struct QsMlxGemvWideParams {
-    int M;
-    int N;
-    int K;
-    int mat_ld;
-    int vec_ld;
-    int _pad;
-    int64_t vec_batch_stride;
-    int64_t mat_batch_stride;
-    int64_t out_batch_stride;
-};
+// `QsMlxGemvWideParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 // Exact port of Stock MLX `gemv_wide` (`kernels/gemv.h:782-965`) with full batching support.
 template <typename T, int VECS_PER_TG, int K_LANES>
@@ -402,15 +385,7 @@ QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv2_kl32_f32", qs_mlx_gemv_wide_impl, f
 QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv3_kl32_f32", qs_mlx_gemv_wide_impl, float, 3, 32)
 QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_wide_nv4_kl32_f32", qs_mlx_gemv_wide_impl, float, 4, 32)
 
-struct QsMlxGemvParams {
-    int in_vec_size;
-    int out_vec_size;
-    int mat_ld;
-    int _pad;
-    int64_t vec_batch_stride;
-    int64_t mat_batch_stride;
-    int64_t out_batch_stride;
-};
+// `QsMlxGemvParams` is generated from `packages/groups/ops/qs_ops_abi.zig`.
 
 // Exact port of Stock MLX `GEMVKernel` (`kernels/gemv.h:29-248`), with uniform TG barrier.
 template <int BM, int BN, int SM, int SN, int TM, int TN>

@@ -8,34 +8,7 @@
 #ifndef QS_ATTN_DENSE_NAX_BF16_METAL
 #define QS_ATTN_DENSE_NAX_BF16_METAL
 
-struct QsAttnDenseNaxParams {
-  int B;
-  int H;
-  int DK;
-  int DV;
-  int qL;
-  int kL;
-  int gqa_factor;
-  float scale;
-  int NQ;
-  int NK;
-  int NQ_aligned;
-  int NK_aligned;
-  int qL_rem;
-  int kL_rem;
-  int qL_off;
-  int kb_begin;
-  int kb_end;
-  int window;       // 0 = full range, >0 = sliding window width
-  uint flags;       // bit 0: causal, bit 1: has_sinks, bit 2: first_pass, bit 3: last_pass, bit 4: align_Q, bit 5: align_K
-  int _pad;
-  int64_t q_str[3]; // batch, head, seq strides (elements)
-  int64_t k_str[3];
-  int64_t v_str[3];
-  int64_t o_str[3];
-};
-static_assert(sizeof(QsAttnDenseNaxParams) == 176, "QsAttnDenseNaxParams size mismatch");
-static_assert(__builtin_offsetof(QsAttnDenseNaxParams, q_str) == 80, "QsAttnDenseNaxParams q_str offset mismatch");
+// `QsAttnDenseNaxParams` is generated from `packages/groups/attn/qs_attn_abi.zig` (`#519 D1`).
 
 namespace qs_attn {
 

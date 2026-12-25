@@ -28,6 +28,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const kg_nax = @import("quickgroup_nax");
 
 pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_qmm).source;
 const NAX_OPS_SOURCE: []const u8 = metal_units.get(.qs_nax_ops).source;
@@ -57,15 +58,12 @@ pub const DispatchPlanDetails = struct {
     copy_x: bool = false,
 };
 
-const QsMlxQmmParams = extern struct {
-    K: i32,
-    N: i32,
-    M: i32,
-    k_partition_size: i32 = 0,
-    split_k_partition_stride: i64 = 0,
-    swizzle_log: i32 = 0,
-    tiles_n: i32 = 0,
-};
+pub const QsGemmParams = kg_nax.QsGemmParams;
+pub const QsMlxQmmParams = kg_nax.qmm_abi.QsMlxQmmParams;
+pub const QsMlxQmmSplitKAccumParams = kg_nax.qmm_abi.QsMlxQmmSplitKAccumParams;
+pub const QsMlxQuantizeRowsParams = kg_nax.qmm_abi.QsMlxQuantizeRowsParams;
+pub const QsMlxQmvParams = kg_nax.qmm_abi.QsMlxQmvParams;
+pub const QsMlxCopyParams = kg_nax.qmm_abi.QsMlxCopyParams;
 
 /// Explicit activation and tile dispatch mode for `q4G64Mlx`.
 /// - `.bf16`: default production mode; never selects `qmm_int_nax`.
@@ -86,40 +84,6 @@ pub const QmmDispatchMode = enum {
 /// Disabled by default (no environment knob) to match the FP activation contract until
 /// INT8 QMM numerical parity is proven.
 pub const DEFAULT_DISPATCH_MODE: QmmDispatchMode = .bf16;
-
-const QsMlxQmmSplitKAccumParams = extern struct {
-    k_partitions: i32,
-    ldd: i32,
-    M: i32,
-    _pad: i32 = 0,
-    partition_stride: i64,
-};
-
-const QsMlxQuantizeRowsParams = extern struct {
-    K: i32,
-    M: i32,
-};
-
-const QsMlxQmvParams = extern struct {
-    M: u32,
-    N: u32,
-    K: u32,
-    vecs_per_tg: u32 = 0,
-};
-
-const QsMlxCopyParams = extern struct {
-    count: u64,
-};
-
-comptime {
-    if (@sizeOf(QsMlxQmmParams) != 32) @compileError("QsMlxQmmParams ABI size mismatch");
-    if (@offsetOf(QsMlxQmmParams, "split_k_partition_stride") != 16) @compileError("QsMlxQmmParams alignment mismatch");
-    if (@sizeOf(QsMlxQmmSplitKAccumParams) != 24) @compileError("QsMlxQmmSplitKAccumParams ABI size mismatch");
-    if (@offsetOf(QsMlxQmmSplitKAccumParams, "partition_stride") != 16) @compileError("QsMlxQmmSplitKAccumParams alignment mismatch");
-    if (@sizeOf(QsMlxQuantizeRowsParams) != 8) @compileError("QsMlxQuantizeRowsParams ABI size mismatch");
-    if (@sizeOf(QsMlxQmvParams) != 16) @compileError("QsMlxQmvParams ABI size mismatch");
-    if (@sizeOf(QsMlxCopyParams) != 8) @compileError("QsMlxCopyParams ABI size mismatch");
-}
 
 const ceilDiv = types.ceilDiv;
 
@@ -1218,14 +1182,14 @@ fn dispatchQ4QmvNax(
     const ticket = v.ticket();
     const fn_name: [:0]const u8 = if (M <= 8) "qs_q4_g64_mlx_qmv_nax_m8_bf16" else "qs_q4_g64_mlx_qmv_nax_bf16";
     const pso = try getNaxOpsPso(dev, cache, fn_name, order, caller);
-    const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
+    const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_q, 1);
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
-    try enc.setValue(QsMlxQmvParams, &params, 5);
+    try enc.setValue(QsGemmParams, &params, 5);
     try enc.launchThreadgroups(ticket, .{ N / 32, 1, 1 }, .{ 32, 8, 1 });
 }
 

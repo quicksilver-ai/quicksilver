@@ -3,12 +3,7 @@
 // Bits in, bits out; compiled across all caller math modes (precise, mlx_safe, fast)
 // to verify exact device-vs-CPU-twin parity and mode invariance.
 #include "qs_kernel.h"
-
-struct QsOwnerProbeParams {
-    qs_u32 count;
-    qs_u32 _pad;
-};
-QS_STATIC_ASSERT(sizeof(QsOwnerProbeParams) == 8, "QsOwnerProbeParams ABI size");
+#include "qs_smoke_abi.h"
 
 QS_KERNEL qs_probe_fp8_e4m3_decode(
     QS_BUF_IN(qs_u8, in_codes, 0),

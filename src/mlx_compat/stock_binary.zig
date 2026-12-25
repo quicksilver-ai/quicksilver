@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const metal_units = @import("metal_units");
+const kg_ops = @import("quickgroup_ops");
 const op_contract = @import("op_contract");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
@@ -390,11 +391,7 @@ pub fn get_kernel_name(
 // Stage 2: Mapping Stock MLX's choice to vendored Quicksilver Metal units
 // ---------------------------------------------------------------------------
 
-pub const BinaryExtraParams = extern struct {
-    p0: u32 = 0,
-    p1: u32 = 0,
-    p2: u32 = 0,
-};
+pub const BinaryExtraParams = kg_ops.ops_abi.SwigluOaiParams;
 
 pub const BinaryPlan = struct {
     op: BinaryOp,

@@ -10,41 +10,7 @@
 
 using namespace metal;
 
-struct QsAttnLanePartialParams {
-  int L;
-  int nch;
-  int nq;
-  int sga;
-  int gqa;
-  int sg;
-  float scale;
-  int _pad;
-  int64_t k_sh;
-  int64_t k_ss;
-  int64_t v_sh;
-  int64_t v_ss;
-};
-static_assert(sizeof(QsAttnLanePartialParams) == 64, "QsAttnLanePartialParams size mismatch");
-static_assert(__builtin_offsetof(QsAttnLanePartialParams, k_sh) == 32, "QsAttnLanePartialParams k_sh offset mismatch");
-
-struct QsAttnLaneTailParams {
-  int P;
-  int PT;
-  int W;
-  int ncb;
-  int ca;
-  int rpa;
-  int gqa;
-  int maxd;
-  int tsg;
-  float scale;
-  int64_t k_sh;
-  int64_t k_ss;
-  int64_t v_sh;
-  int64_t v_ss;
-};
-static_assert(sizeof(QsAttnLaneTailParams) == 72, "QsAttnLaneTailParams size mismatch");
-static_assert(__builtin_offsetof(QsAttnLaneTailParams, k_sh) == 40, "QsAttnLaneTailParams k_sh offset mismatch");
+// `QsAttnLanePartialParams` and `QsAttnLaneTailParams` are generated from `packages/groups/attn/qs_attn_abi.zig` (`#519 D1`).
 
 kernel void qs_attn_lane_partial_d256_bf16(
     const device bfloat* Qp [[buffer(0)]],

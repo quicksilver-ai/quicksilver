@@ -977,6 +977,8 @@ pub fn scratch(p: StockSdpaPlan, shape: StockSdpaShape) Error!?[3]ScratchSpec {
 
 /// Exact binary layout of Stock MLX `mlx::steel::AttnParams` (`steel/attn/params.h`).
 const SteelAttnParams = extern struct {
+    pub const qs_kernel_abi: @import("quickgroup_common_header").kernel_abi.ParamsTag = .stock_mlx;
+
     B: i32,
     H: i32,
     D: i32,
@@ -999,6 +1001,8 @@ const SteelAttnParams = extern struct {
 
 /// Exact binary layout of Stock MLX `mlx::steel::AttnMaskParams` (`steel/attn/params.h`).
 const SteelAttnMaskParams = extern struct {
+    pub const qs_kernel_abi: @import("quickgroup_common_header").kernel_abi.ParamsTag = .stock_mlx;
+
     M_strides: [3]i64,
 };
 

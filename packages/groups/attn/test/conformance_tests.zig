@@ -802,3 +802,18 @@ test "quickgroup-attn (#922 PR 1a): attn getPso forwards each unit's declared ma
     try std.testing.expect(b_lane.math_mode == .mlx_safe);
     try std.testing.expect(b_qkv.math_mode == .mlx_safe);
 }
+
+test "quickgroup-attn (#519 D1): launch ABI structs and qs_attn_abi.h are single-owner Zig-generated" {
+    const msl = attn.msl;
+    try std.testing.expectEqualStrings(msl.attn_abi.PORTABLE_HEADER, msl.ATTN_ABI_HEADER_DISK);
+    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_MERGE_SOURCE, "struct QsAttnLaneMergeParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_MERGE_SOURCE, "struct QsAttnSplitMergeParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_DENSE_NAX_BF16_SOURCE, "struct QsAttnDenseNaxParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_LANE_BF16_SOURCE, "struct QsAttnLanePartialParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_LANE_BF16_SOURCE, "struct QsAttnLaneTailParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.ATTN_QKV_PACKED_BF16_SOURCE, "struct QsAttnQkvPackedParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.MERGE_UNIT_MSL, msl.attn_abi.PORTABLE_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.DENSE_NAX_UNIT_MSL, msl.attn_abi.DENSE_NAX_MSL_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.LANE_UNIT_MSL, msl.attn_abi.LANE_MSL_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.QKV_PACKED_UNIT_MSL, msl.attn_abi.QKV_PACKED_MSL_HEADER) != null);
+}

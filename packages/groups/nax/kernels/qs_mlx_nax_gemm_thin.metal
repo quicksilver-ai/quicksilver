@@ -27,28 +27,7 @@ using namespace metal;
 #define QS_INSTANTIATE_KERNEL(name, func, ...) \
   template [[host_name(name)]] [[kernel]] decltype(func<__VA_ARGS__>) func<__VA_ARGS__>;
 
-struct QsMlxGemmParams {
-  int M;
-  int N;
-  int K;
-
-  int lda;
-  int ldb;
-  int ldd;
-
-  int tiles_n;
-  int tiles_m;
-
-  int64_t batch_stride_a;
-  int64_t batch_stride_b;
-  int64_t batch_stride_d;
-
-  int swizzle_log;
-  int gemm_k_iterations_aligned;
-
-  int batch_ndim;
-  int _pad;
-};
+// `QsMlxGemmParams` is generated from `packages/groups/nax/qs_nax_gemm_abi.zig` (`#519 D1`).
 
 template <
     typename T,

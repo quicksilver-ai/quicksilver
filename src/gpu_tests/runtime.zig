@@ -895,10 +895,14 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
     const baked_t = baked_op.tensor;
     const mid_t = mid_op.tensor;
 
-    const src =
-        \\#include <metal_stdlib>
-        \\using namespace metal;
-        \\struct ScaleParams { uint count; float scale; float bias; };
+    const Params = extern struct {
+        pub const qs_kernel_abi: qs.kernel_abi.ParamsTag = .generated;
+        count: u32,
+        scale: f32,
+        bias: f32,
+    };
+    const src = comptime "#include <metal_stdlib>\nusing namespace metal;\n" ++
+        qs.kernel_abi.mslStructNamed(Params, "ScaleParams") ++
         \\kernel void qs_test_scale_bias(
         \\    const device bfloat* x [[buffer(0)]],
         \\    device bfloat* y       [[buffer(1)]],
@@ -909,7 +913,6 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
         \\}
     ;
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, src, "qs_test_scale_bias", .fast);
-    const Params = extern struct { count: u32, scale: f32, bias: f32 };
     const p0: Params = .{ .count = @intCast(n_elems), .scale = 1.5, .bias = 0.25 };
     const p1: Params = .{ .count = @intCast(n_elems), .scale = -0.75, .bias = 1.0 };
 

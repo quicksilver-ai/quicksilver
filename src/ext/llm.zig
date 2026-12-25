@@ -211,7 +211,7 @@ fn dispatchRmsNormResidualMetal(
     try enc.setTensor(x_out, 3);
     try enc.setTensor(normed, 4);
     try enc.setValue(kg_llm.RmsResParams, &params, 5);
-    try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ kg_llm.TG_WIDTH, 1, 1 });
 }
 
 /// Fused residual add + RMSNorm: `x_out = x + residual; normed = rms_norm(x_out, weight, eps)`.
@@ -682,7 +682,7 @@ fn dispatchGreedyArgmaxMetal(
     try enc.setTensor(out_ids, 1);
     try enc.setTensor(out_vals, 2);
     try enc.setValue(kg_llm.ArgmaxParams, &params, 3);
-    try enc.launchThreadgroups(ticket, .{ v.dims.B, 1, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ v.dims.B, 1, 1 }, .{ kg_llm.TG_WIDTH, 1, 1 });
 }
 
 /// Deterministic Parallel Greedy Argmax (`logits [B, V]` -> `out_ids [B] i32`, `out_vals [B] f32`).
@@ -1099,20 +1099,7 @@ pub fn quantLinear(
     }
 }
 
-pub const QsGatherMmParams = extern struct {
-    M: u32,
-    N: u32,
-    K: u32,
-    E: u32,
-    lhs_rows: u32,
-    has_lhs_idx: u32,
-    has_rhs_idx: u32,
-    transpose_w: u32,
-    group_size: u32,
-    bits: u32,
-    lhs_is_u32: u32,
-    rhs_is_u32: u32,
-};
+pub const QsGatherMmParams = kg_elem.QsGatherMmParams;
 
 pub const GroupedArg = enum(u8) {
     x = 0,

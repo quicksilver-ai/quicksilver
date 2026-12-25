@@ -142,11 +142,7 @@ struct FusedSwigluF32 {
 };
 
 // Captured target-dtype scalar bits for parameterized compiled binary chains.
-struct SwigluOaiParams {
-  uint32_t alpha_bits;
-  uint32_t limit_bits;
-  uint32_t neg_limit_bits;
-};
+// `SwigluOaiParams` is generated from `packages/groups/ops/qs_ops_abi.zig` (`#519 D1`).
 
 template <typename T>
 inline T swiglu_oai_bits(uint32_t bits);

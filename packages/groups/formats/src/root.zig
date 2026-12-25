@@ -26,31 +26,10 @@ pub const QUANT_ENTRIES = [_][]const u8{
     "qs_fmt_quant_q8_1_f32",
 };
 
-/// Minimal ABI parameter block for `qs_fmt_decode_fp8_e5m2_bf16` (zero dead fields).
-pub const Fp8E5M2DecodeParams = extern struct {
-    num_elems: u32,
-    group_size: u32,
-};
-
-/// Minimal ABI parameter block for GGUF Q4_0 / Q8_0 / Q4_K decode kernels (zero dead fields).
-pub const GgufDecodeParams = extern struct {
-    num_elems: u32,
-};
-
-/// Minimal ABI parameter block for `qs_fmt_quant_q8_1_f32` (zero dead fields).
-pub const Q8_1F32QuantParams = extern struct {
-    num_elems: u32,
-};
-
-comptime {
-    if (@sizeOf(Fp8E5M2DecodeParams) != 8) @compileError("Fp8E5M2DecodeParams ABI size mismatch");
-    if (@offsetOf(Fp8E5M2DecodeParams, "num_elems") != 0) @compileError("Fp8E5M2DecodeParams.num_elems offset mismatch");
-    if (@offsetOf(Fp8E5M2DecodeParams, "group_size") != 4) @compileError("Fp8E5M2DecodeParams.group_size offset mismatch");
-    if (@sizeOf(GgufDecodeParams) != 4) @compileError("GgufDecodeParams ABI size mismatch");
-    if (@offsetOf(GgufDecodeParams, "num_elems") != 0) @compileError("GgufDecodeParams.num_elems offset mismatch");
-    if (@sizeOf(Q8_1F32QuantParams) != 4) @compileError("Q8_1F32QuantParams ABI size mismatch");
-    if (@offsetOf(Q8_1F32QuantParams, "num_elems") != 0) @compileError("Q8_1F32QuantParams.num_elems offset mismatch");
-}
+pub const formats_abi = formats_msl.formats_abi;
+pub const Fp8E5M2DecodeParams = formats_abi.Fp8E5M2DecodeParams;
+pub const GgufDecodeParams = formats_abi.GgufDecodeParams;
+pub const Q8_1F32QuantParams = formats_abi.Q8_1F32QuantParams;
 
 pub const BackendStatus = enum {
     supported,
@@ -233,4 +212,11 @@ test "quickgroup-formats: support matrix, exact Metal attrs, and launch geometry
     const g_q8_1 = launchGeometryQ8_1F32(8192);
     try std.testing.expectEqual(@as(u32, 256), g_q8_1.grid_x);
     try std.testing.expectEqual(@as(u32, 32), g_q8_1.tg_x);
+
+    try std.testing.expectEqualStrings(formats_abi.PORTABLE_HEADER, formats_msl.FORMATS_ABI_HEADER_DISK);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_DECODE_SOURCE, "struct QsFp8E5M2DecodeParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_DECODE_SOURCE, "struct QsGgufDecodeParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "struct QsQ8_1F32QuantParams") == null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_MSL, formats_abi.PORTABLE_HEADER) != null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_MSL, formats_abi.PORTABLE_HEADER) != null);
 }

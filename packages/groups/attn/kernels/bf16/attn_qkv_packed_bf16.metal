@@ -10,24 +10,7 @@
 
 using namespace metal;
 
-struct QsAttnQkvPackedParams {
-  int hkv;
-  int gqa;
-  int tq;
-  int tk;
-  int nsplit;
-  float scale;
-  int64_t kq_sh;
-  int64_t kq_ss;
-  int64_t ks_sh;
-  int64_t ks_ss;
-  int64_t vq_sh;
-  int64_t vq_ss;
-  int64_t vs_sh;
-  int64_t vs_ss;
-};
-static_assert(sizeof(QsAttnQkvPackedParams) == 88, "QsAttnQkvPackedParams size mismatch");
-static_assert(__builtin_offsetof(QsAttnQkvPackedParams, kq_sh) == 24, "QsAttnQkvPackedParams kq_sh offset mismatch");
+// `QsAttnQkvPackedParams` is generated from `packages/groups/attn/qs_attn_abi.zig` (`#519 D1`).
 
 namespace qs_attn {
 
