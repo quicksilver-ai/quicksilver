@@ -1,5 +1,5 @@
 //! Fake backend of the residency tests: it records command buffers, residency calls and buffer releases, and can fail or delay
-//! each step. src/residency_hold_tests.zig and packages/quickmlx/test/residency_hold_tests.zig use it.
+//! each step. The residency_hold_tests.zig files of src, packages/quickllm/src and packages/quickmlx/test use it.
 //! It is its own build module, because the core tests must not import quickmlx through `root.zig`.
 
 const std = @import("std");
@@ -419,3 +419,23 @@ pub fn sharedFakeFacts() !*qs.DeviceFacts {
     g_fake_facts = f;
     return f;
 }
+
+pub const StepKvTestEnv = struct {
+    facts: *qs.DeviceFacts,
+    ctx: qs.Context,
+    vt: hal.VTable,
+
+    pub fn initInPlace(self: *StepKvTestEnv, allocator: std.mem.Allocator) !void {
+        const facts = try sharedFakeFacts();
+        self.* = .{
+            .facts = facts,
+            .ctx = undefined,
+            .vt = FakeBackend.vt_with_handler,
+        };
+        self.ctx = try qs.Context.initForTest(allocator, &self.vt, self.facts);
+    }
+
+    pub fn deinit(self: *StepKvTestEnv, _: std.mem.Allocator) void {
+        self.ctx.deinit();
+    }
+};
