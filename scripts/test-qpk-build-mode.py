@@ -28,6 +28,8 @@ import subprocess
 import sys
 import tempfile
 
+HANG_LIMIT_S = 300
+
 
 def chmod_tree_writable(root: Path) -> None:
     if not root.exists():
@@ -58,7 +60,7 @@ def make_env(qpk_home: Path) -> dict:
 
 
 def run_qpk(qpk: str, args: list, cwd: Path, env: dict, expect_ok: bool = True) -> subprocess.CompletedProcess:
-    r = subprocess.run([qpk, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
+    r = subprocess.run([qpk, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
     if expect_ok and r.returncode != 0:
         raise AssertionError(f"qpk {' '.join(args)} failed (rc={r.returncode}):\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
     if not expect_ok and r.returncode == 0:

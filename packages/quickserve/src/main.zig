@@ -82,7 +82,7 @@ fn handleSignal(sig: std.posix.SIG) callconv(.c) void {
         }
     } else {
         // Second SIGINT/SIGTERM during graceful drain forces immediate exit (POSIX 128 + signo).
-        const code: c_int = 128 + @as(c_int, @intCast(@intFromEnum(sig)));
+        const code: c_int = 128 + @as(c_int, @intCast(@backingInt(sig)));
         std.c._exit(code);
     }
 }
@@ -122,6 +122,11 @@ pub fn main(init: std.process.Init) !void {
 
     const argv0: ?[]const u8 = if (arg_list.items.len > 0) arg_list.items[0] else null;
     g_argv0 = argv0;
+
+    // Ask the OS once for the running executable path (used by `qsrv bench` and the
+    // builtin engine startup SHA-256 without searching `PATH` or CWD, #1821).
+    const self_exe_res = std.process.executablePathAlloc(io, gpa);
+    defer if (self_exe_res) |p| gpa.free(p) else |_| {};
 
     var env_diag: qsenv.ParseDiagnostic = .{};
     const env_cfg = qsenv.Config.initForImageFromEnv(.qsrv, &env_diag) catch {
@@ -339,11 +344,10 @@ pub fn main(init: std.process.Init) !void {
             };
             defer workloads.deinit(gpa);
 
-            const self_exe = std.process.executablePathAlloc(io, gpa) catch |err| {
+            const self_exe = self_exe_res catch |err| {
                 std.debug.print("qsrv bench: cannot find the qsrv executable ({s})\n", .{@errorName(err)});
                 std.process.exit(1);
             };
-            defer gpa.free(self_exe);
             const flags = try qs.cli.benchServerFlags(gpa, cli_args[1..]);
             defer gpa.free(flags);
             const server_argv = try gpa.alloc([]const u8, flags.len + 1);
@@ -678,11 +682,13 @@ pub fn main(init: std.process.Init) !void {
             }
 
             // Compute engine/binary SHA-256 after the load timer stops.
+            // For the built-in engine, hash the running executable path from the OS (#1821)
+            // instead of searching `PATH` or falling back to CWD.
             const sha_opt: ?[64]u8 = if (engine_lib_path) |lib_p|
                 qs.diag.hashBinaryFileSha256Hex(gpa, lib_p)
-            else if (argv0) |exe|
-                qs.diag.hashExecutableSha256Hex(gpa, exe, env_cfg.get(.path))
-            else
+            else if (self_exe_res) |self_p|
+                qs.diag.hashBinaryFileSha256Hex(gpa, self_p)
+            else |_|
                 null;
             const fp_after_load = qs.diag.readFootprint();
             const t_after_sha = diag_clock.nowNs(io);
