@@ -166,13 +166,12 @@ pub fn isSafeReleaseVersion(ver: []const u8) bool {
     return isSafeName(ver);
 }
 
-/// Single publish-time validator ensuring package version, derived tag, and derived source
-/// archive filename all satisfy the exact same grammar the release reader enforces (#1810).
+/// Single publish-time validator ensuring package version and derived source archive
+/// filename satisfy the exact same grammar the release reader enforces (#1810).
 pub fn validatePublishReleaseNames(
     a: Allocator,
     pkg_name: []const u8,
     canonical_ver: []const u8,
-    git_tag: []const u8,
     supplied_source_archive: ?[]const u8,
 ) error{ InvalidVersion, InvalidAsset, OutOfMemory }!void {
     if (!isSafeReleaseVersion(canonical_ver)) {
@@ -181,13 +180,6 @@ pub fn validatePublishReleaseNames(
             .{ canonical_ver, pkg_name, PACKAGE_NAME_RULES },
         );
         return error.InvalidVersion;
-    }
-    if (!isSafeName(git_tag)) {
-        std.debug.print(
-            "qpk publish: derived release tag '{s}' for '{s}' is not a safe release name ({s})\n",
-            .{ git_tag, pkg_name, PACKAGE_NAME_RULES },
-        );
-        return error.InvalidAsset;
     }
     const src_name = if (supplied_source_archive) |supplied|
         try a.dupe(u8, std.fs.path.basename(supplied))
@@ -5265,31 +5257,23 @@ test "error-path: parsePinnedFilesMap, PinnedFile.clone" {
 test "error-path: validatePublishReleaseNames" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
-    try validatePublishReleaseNames(gpa, "demo", "0.1.0", "demo-v0.1.0", null);
-    try validatePublishReleaseNames(gpa, "demo", "0.1.0-rc.1", "demo-v0.1.0-rc.1", null);
+    try validatePublishReleaseNames(gpa, "demo", "0.1.0", null);
+    try validatePublishReleaseNames(gpa, "demo", "0.1.0-rc.1", null);
     try std.testing.expectError(
         error.InvalidVersion,
-        validatePublishReleaseNames(gpa, "demo", "0.1.0+build.1", "demo-v0.1.0+build.1", null),
+        validatePublishReleaseNames(gpa, "demo", "0.1.0+build.1", null),
     );
     const long_name_buf: [115]u8 = @splat('p');
     const long_name: []const u8 = &long_name_buf;
     try std.testing.expect(isSafeName(long_name));
-    const long_ver_tag = try std.fmt.allocPrint(gpa, "{s}-v0.1.0", .{long_name});
-    defer gpa.free(long_ver_tag);
     try std.testing.expectError(
         error.InvalidAsset,
-        validatePublishReleaseNames(gpa, long_name, "0.1.0", long_ver_tag, null),
-    );
-    const long_tag_buf: [129]u8 = @splat('t');
-    const long_tag: []const u8 = &long_tag_buf;
-    try std.testing.expectError(
-        error.InvalidAsset,
-        validatePublishReleaseNames(gpa, "demo", "0.1.0", long_tag, null),
+        validatePublishReleaseNames(gpa, long_name, "0.1.0", null),
     );
     const runs = try qsgate.run(struct {
         fn body(a: Allocator) !void {
-            try validatePublishReleaseNames(a, "demo", "0.1.0", "demo-v0.1.0", null);
-            try validatePublishReleaseNames(a, "demo", "0.1.0", "demo-v0.1.0", "/tmp/demo-0.1.0-source.tar.gz");
+            try validatePublishReleaseNames(a, "demo", "0.1.0", null);
+            try validatePublishReleaseNames(a, "demo", "0.1.0", "/tmp/demo-0.1.0-source.tar.gz");
         }
     }.body, .{});
     try std.testing.expect(runs >= 2);

@@ -1952,7 +1952,7 @@ fn stageAndValidateExtraAssets(
         const spec = splitAssetArg(raw_arg);
         if (spec.archive.len == 0) return error.InvalidAsset;
         const base = std.fs.path.basename(spec.archive);
-        if (!manifest.isSafeName(base)) return error.InvalidAsset;
+        if (!manifest.isSafeReleaseAssetName(base)) return error.InvalidAsset;
         for (assets.items) |prev| {
             if (std.mem.eql(u8, prev.name, base)) return error.InvalidAsset;
         }
