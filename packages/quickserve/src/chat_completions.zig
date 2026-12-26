@@ -1001,47 +1001,43 @@ pub fn handleChatCompletions(
             else
                 null;
 
+            var forced_tool_unfulfilled = false;
             if (!engine_aborted) {
                 if (chat_req.forced_tool) |ft| {
                     if (!std.mem.eql(u8, summary.finish_reason, "length") and !forcedToolSatisfied(ft, calls_opt)) {
                         // Follow quickserve's single stream-failure contract (README):
-                        // emit final chunk with `finish_reason: "error"` and close connection without [DONE].
+                        // fall through to the shared `finish_reason: "error"` closing sequence below.
                         gen.finish = .failed;
-                        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, null, chat_req.top_logprobs, "error") catch {
-                            gen.finish = .disconnected;
-                            return;
-                        };
-                        bw.end() catch {
-                            gen.finish = .disconnected;
-                            return;
-                        };
-                        return;
+                        final_finish_reason = "error";
+                        forced_tool_unfulfilled = true;
                     }
                 }
             }
 
-            if (calls_opt) |calls| {
-                const preamble = tokenizer.visibleToolPreamble(tool_emitter.pending.items);
-                if (preamble.len > 0) {
-                    writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, preamble, null, chat_req.top_logprobs, null) catch {
+            if (!forced_tool_unfulfilled) {
+                if (calls_opt) |calls| {
+                    const preamble = tokenizer.visibleToolPreamble(tool_emitter.pending.items);
+                    if (preamble.len > 0) {
+                        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, preamble, null, chat_req.top_logprobs, null) catch {
+                            gen.finish = .disconnected;
+                            return;
+                        };
+                    }
+                    for (calls, 0..) |tc, idx| {
+                        var call_id_buf: [48]u8 = undefined;
+                        const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
+                        writeChatToolCallSseChunk(&bw, chat_id, created, chat_req.model, idx, call_id, tc) catch {
+                            gen.finish = .disconnected;
+                            return;
+                        };
+                    }
+                    final_finish_reason = tokenizer.toolCallFinishReason(summary.finish_reason);
+                } else if (!engine_aborted and tool_emitter.held.items.len > 0) {
+                    tool_emitter.flushHeldAtEof() catch {
                         gen.finish = .disconnected;
                         return;
                     };
                 }
-                for (calls, 0..) |tc, idx| {
-                    var call_id_buf: [48]u8 = undefined;
-                    const call_id = std.fmt.bufPrint(&call_id_buf, "call_{d}_{d}", .{ gen.req_id, idx }) catch "call_0_0";
-                    writeChatToolCallSseChunk(&bw, chat_id, created, chat_req.model, idx, call_id, tc) catch {
-                        gen.finish = .disconnected;
-                        return;
-                    };
-                }
-                final_finish_reason = tokenizer.toolCallFinishReason(summary.finish_reason);
-            } else if (!engine_aborted and tool_emitter.held.items.len > 0) {
-                tool_emitter.flushHeldAtEof() catch {
-                    gen.finish = .disconnected;
-                    return;
-                };
             }
         }
 
@@ -1049,6 +1045,10 @@ pub fn handleChatCompletions(
             gen.finish = .disconnected;
             return;
         };
+        if (std.mem.eql(u8, final_finish_reason, "error")) {
+            openai.endFailedSseStream(req, &bw, &gen);
+            return;
+        }
         if (chat_req.include_usage) {
             writeChatUsageSseChunk(&bw, chat_id, created, chat_req.model, summary.prompt_tokens, summary.completion_tokens) catch {
                 gen.finish = .disconnected;
