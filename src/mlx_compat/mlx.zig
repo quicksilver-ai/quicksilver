@@ -30465,7 +30465,7 @@ fn runRopeImpl(
                 &d.fc,
             );
             const ticket = root.op_contract.mintMlxCompatTicket();
-            try enc.bindPipeline(ticket, pso);
+            try enc.bindSpecializedPipeline(ticket, pso, &d.fc);
             try enc.setTensorReadOnly(d.xt, 0);
             try enc.setTensor(out_t, 1);
             if (d.off_t) |ot| {
@@ -31568,11 +31568,11 @@ fn runStockSdpaF16F32(
             if (resolved_1p) |r1p| {
                 if (r1p.fits_1024) {
                     const RunnerVec1P = struct {
-                        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, pso: ext.Pipeline, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, m_t: ?ext.Tensor, s_t: ?ext.Tensor, sc: f32, ms: stock.VectorMaskStrides) ext.Error!void {
-                            return stock.dispatchVector1PassWithPso(ctx.dev, enc, pso, q_t, k_t, v_t, m_t, s_t, outs[0].outputTensor(), sc, ms);
+                        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, resolved: stock.ResolvedVector1PassPso, q_t: ext.Tensor, k_t: ext.Tensor, v_t: ext.Tensor, m_t: ?ext.Tensor, s_t: ?ext.Tensor, sc: f32, ms: stock.VectorMaskStrides) ext.Error!void {
+                            return stock.dispatchVector1PassWithPso(ctx.dev, enc, resolved, q_t, k_t, v_t, m_t, s_t, outs[0].outputTensor(), sc, ms);
                         }
                     };
-                    const out = encodeOpAlloc1(ins[0..n_ins], sdpa_spec, RunnerVec1P.run, .{ r1p.pso, qt, kt, vt, mt_opt, st_opt, scale, vm_strides }) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
+                    const out = encodeOpAlloc1(ins[0..n_ins], sdpa_spec, RunnerVec1P.run, .{ r1p, qt, kt, vt, mt_opt, st_opt, scale, vm_strides }) catch |err_val| return failOpErr("runStockSdpaF16F32", err_val, &.{});
                     defer out.release();
                     assignRetained(res, out);
                     return 0;

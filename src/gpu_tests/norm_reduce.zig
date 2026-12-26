@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickllm = @import("quickllm");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const handleMissingDevice = common.handleMissingDevice;
@@ -270,7 +271,7 @@ test "gpu: RMSNorm paired Zig and Metal BF16 rounding order" {
             .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
         });
 
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        var step = try quickllm.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
         const out_step = try step.rmsNorm(x.tensor, w.tensor, 16);
         try step.submit();

@@ -24,11 +24,12 @@ Use a group directly in these cases:
 
 This program adds two rows of numbers on the GPU. `step.add` runs a kernel of the group [ops](ops/README.md). It needs a Mac with Apple silicon.
 
-Make `build.zig.zon` and `build.zig` as the [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows. Write `quicksilver` in place of `quickformats`, in both places. Keep `precompile-metal = false`: the program then compiles its kernels when it first uses them.
+Make `build.zig.zon` and `build.zig` as the [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows. Write `quicksilver` in place of `quickformats`, in both places, and add a second import for the module `quickllm`. Keep `precompile-metal = false`: the program then compiles its kernels when it first uses them.
 
 ```zig
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickllm = @import("quickllm");
 
 pub fn main(init: std.process.Init) !void {
     // Open the GPU, and reserve 1 MiB of GPU memory for the tensors.
@@ -46,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Record the operation, send it to the GPU and wait for the result.
-    var step = try qs.llm.Step.begin(&gpu, &memory);
+    var step = try quickllm.llm.Step.begin(&gpu, &memory);
     defer step.deinit();
     const sum = try step.add(a, b);
     try step.submit();

@@ -4,7 +4,7 @@ This group holds two Metal kernels that multiply by weights. They can use a diff
 
 ## When to use it
 
-You do not call it directly. Call `groupedLinear` of `quicksilver.llm.Step` ([src/llm.zig](../../../src/llm.zig)). It runs the kernels for BF16 and for 4-bit weights. The [group overview](../README.md#run-a-kernel-through-the-runtime) shows how to run a `Step`.
+You do not call it directly. Call `groupedLinear` of `quickllm.llm.Step` ([quickllm](../../quickllm/README.md)). It runs the kernels for BF16 and for 4-bit weights. The [group overview](../README.md#run-a-kernel-through-the-runtime) shows how to run a `Step`.
 
 To read the source, import the module `quickgroup_elem`. `sourceFor(name)` in [root.zig](root.zig) returns the Metal source for the name of a kernel, or `null` for an unknown name.
 

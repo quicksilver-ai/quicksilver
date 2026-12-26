@@ -27,6 +27,7 @@ var g_model_slot: ModelSlot = .{};
 
 pub const io = std.Io.Threaded.global_single_threaded.io();
 pub const max_draft_cap: usize = 64;
+pub const max_tool_gate_opener: usize = 256;
 pub const default_context_window: u32 = 8192;
 
 pub fn nowNs() u64 {
@@ -206,6 +207,8 @@ const Req = struct {
     prompt: []u32,
     eos: []u32,
     bias: []abi.Bias,
+    tool_gate_opener: []u32 = &.{},
+    tool_gate_think_end: u32 = abi.no_token,
     sampling: abi.Sampling,
     cache: abi.CacheHint,
     max_tokens: u32,
@@ -343,6 +346,7 @@ const RequestInbox = struct {
     fn submit(
         self: *RequestInbox,
         caps: abi.Caps,
+        vocab_size: u32,
         context_window: u32,
         id: u64,
         r: *const abi.Request,
@@ -359,6 +363,29 @@ const RequestInbox = struct {
         }
         if (prompt_slice.len > context_window) {
             return abi.Verdict.refuse(.too_large, "prompt exceeds engine context_window");
+        }
+
+        if (r.tool_gate) |tg| {
+            if (tg.size < @sizeOf(abi.ToolGate)) {
+                return abi.Verdict.refuse(.unsupported, "tool_gate struct size is smaller than ToolGate");
+            }
+            if (tg.names.len > 0) {
+                return abi.Verdict.refuse(.unsupported, "tool_gate names is not supported; encode named function in opener");
+            }
+            if (tg.opener.len == 0 or tg.opener.ptr == null) {
+                return abi.Verdict.refuse(.unsupported, "tool_gate opener must be non-empty");
+            }
+            if (tg.opener.len > max_tool_gate_opener) {
+                return abi.Verdict.refuse(.unsupported, "tool_gate opener exceeds maximum length");
+            }
+            for (abi.items(u32, tg.opener)) |tid| {
+                if (tid >= vocab_size) {
+                    return abi.Verdict.refuse(.unsupported, "tool_gate opener token out of vocab range");
+                }
+            }
+            if (tg.think_end != abi.no_token and tg.think_end >= vocab_size) {
+                return abi.Verdict.refuse(.unsupported, "tool_gate think_end token out of vocab range");
+            }
         }
 
         const req = self.copyReq(id, r, sink) catch {
@@ -401,6 +428,13 @@ const RequestInbox = struct {
         const bias = try self.gpa.dupe(abi.Bias, abi.items(abi.Bias, r.sampling.logit_bias));
         errdefer self.gpa.free(bias);
 
+        const tool_gate_opener: []u32 = if (r.tool_gate) |tg|
+            try self.gpa.dupe(u32, abi.items(u32, tg.opener))
+        else
+            &.{};
+        errdefer if (tool_gate_opener.len > 0) self.gpa.free(tool_gate_opener);
+        const tool_gate_think_end: u32 = if (r.tool_gate) |tg| tg.think_end else abi.no_token;
+
         var sampling_cfg = r.sampling;
         sampling_cfg.logit_bias = abi.span(abi.Bias, bias);
 
@@ -412,6 +446,8 @@ const RequestInbox = struct {
             .prompt = prompt,
             .eos = eos,
             .bias = bias,
+            .tool_gate_opener = tool_gate_opener,
+            .tool_gate_think_end = tool_gate_think_end,
             .sampling = sampling_cfg,
             .cache = r.cache,
             .max_tokens = r.max_tokens,
@@ -432,6 +468,7 @@ const RequestInbox = struct {
     }
 
     fn freeReq(self: *RequestInbox, req: *Req) void {
+        if (req.tool_gate_opener.len > 0) self.gpa.free(req.tool_gate_opener);
         self.gpa.free(req.prompt);
         self.gpa.free(req.eos);
         self.gpa.free(req.bias);
@@ -544,6 +581,29 @@ const ActiveLane = struct {
     dump_active: bool = false,
     dump_start_size: u64 = 0,
     dump_complete: bool = false,
+    tool_gate_pos: usize = 0,
+    tool_gate_armed: bool = false,
+
+    fn isForcingToolOpener(self: *const ActiveLane) bool {
+        return self.tool_gate_armed and self.tool_gate_pos < self.req.tool_gate_opener.len;
+    }
+
+    fn nextForcedToolToken(self: *ActiveLane) ?u32 {
+        const opener = self.req.tool_gate_opener;
+        if (opener.len == 0 or !self.tool_gate_armed or self.tool_gate_pos >= opener.len) return null;
+        const tok = opener[self.tool_gate_pos];
+        self.tool_gate_pos += 1;
+        if (self.tool_gate_pos >= opener.len) self.tool_gate_armed = false;
+        return tok;
+    }
+
+    fn observeToolGateToken(self: *ActiveLane, tok: u32) void {
+        const opener = self.req.tool_gate_opener;
+        if (opener.len == 0 or self.tool_gate_armed or self.tool_gate_pos >= opener.len) return;
+        if (self.req.tool_gate_think_end != abi.no_token and tok == self.req.tool_gate_think_end) {
+            self.tool_gate_armed = true;
+        }
+    }
 
     fn deinit(self: *ActiveLane, gpa: Allocator) void {
         self.history.deinit(gpa);
@@ -836,6 +896,7 @@ pub const EngineRuntime = struct {
             .penalties = true,
             .logit_bias = true,
             .logprobs = true,
+            .tool_gate = true,
             .owns_tokenizer = m_info.ownsTokenizer() and self.vtable.tokenize != null and self.vtable.token_bytes != null,
             .owns_template = false, // `Engine.render` is null; template still exposed via `chat_template`
             .batches = eff_conc > 1,
@@ -949,7 +1010,7 @@ pub const EngineRuntime = struct {
     }
 
     pub fn submit(self: *EngineRuntime, id: u64, r: *const abi.Request, sink: abi.Sink) abi.Verdict {
-        return self.inbox.submit(self.caps, self.context_window, id, r, sink);
+        return self.inbox.submit(self.caps, self.vocab_size, self.context_window, id, r, sink);
     }
 
     pub fn cancel(self: *EngineRuntime, id: u64) void {
@@ -1353,6 +1414,7 @@ pub const EngineRuntime = struct {
             .progress_todo = todo,
             .dump_active = dump_active,
             .dump_start_size = dump_start_size,
+            .tool_gate_armed = req.tool_gate_opener.len > 0 and req.tool_gate_think_end == abi.no_token,
         };
         if (todo > 0) {
             self.reportProgress(.prefill_todo, @intCast(todo));
@@ -1517,9 +1579,15 @@ pub const EngineRuntime = struct {
             break :blk raw_logits_work[0..row.len];
         } else row;
 
-        const tok = sampler.sampleShaped(self.gpa, row, req.sampling, &lane.history, &lane.rng, scratch) catch {
-            self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "sampling failed"));
-            return true;
+        const tok = if (lane.nextForcedToolToken()) |forced_tok|
+            forced_tok
+        else blk: {
+            const sampled = sampler.sampleShaped(self.gpa, row, req.sampling, &lane.history, &lane.rng, scratch) catch {
+                self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "sampling failed"));
+                return true;
+            };
+            lane.observeToolGateToken(sampled);
+            break :blk sampled;
         };
 
         var lp_arr: [1]abi.Logprob = undefined;
@@ -1573,7 +1641,9 @@ pub const EngineRuntime = struct {
             const lane = &lanes.items[idx];
             const req = lane.req;
             const rem = req.max_tokens - req.emitted;
-            if (!req.no_drafts and req.logprobs == 0 and rem > 1) {
+            // Pause speculative drafting strictly while forcing the tool opener tokens;
+            // drafting resumes immediately on the next step once the opener completes.
+            if (!req.no_drafts and req.logprobs == 0 and rem > 1 and !lane.isForcingToolOpener()) {
                 if (self.applyVerdict(lanes, idx, rem, verify_logits_flat, scratch)) {
                     return;
                 }
@@ -1637,12 +1707,18 @@ pub const EngineRuntime = struct {
                 break :blk raw_logits_work[0..row.len];
             } else row;
 
-            const tok = sampler.sampleShaped(self.gpa, row, req.sampling, &lane.history, &lane.rng, scratch) catch {
-                to_finish_idx[n_finish] = idx;
-                to_finish_reason[n_finish] = .failed;
-                to_finish_verdict[n_finish] = abi.Verdict.refuse(.failed, "sampling failed");
-                n_finish += 1;
-                continue;
+            const tok = if (lane.nextForcedToolToken()) |forced_tok|
+                forced_tok
+            else blk: {
+                const sampled = sampler.sampleShaped(self.gpa, row, req.sampling, &lane.history, &lane.rng, scratch) catch {
+                    to_finish_idx[n_finish] = idx;
+                    to_finish_reason[n_finish] = .failed;
+                    to_finish_verdict[n_finish] = abi.Verdict.refuse(.failed, "sampling failed");
+                    n_finish += 1;
+                    continue;
+                };
+                lane.observeToolGateToken(sampled);
+                break :blk sampled;
             };
 
             var lp_arr: [1]abi.Logprob = undefined;
@@ -1757,9 +1833,25 @@ pub const EngineRuntime = struct {
             return true;
         };
 
-        // Rewind KV cache if any draft token was rejected.
-        const new_kv_len: u32 = lane.kv_len + 1 + @as(u32, @intCast(outcome.accepted));
-        if (outcome.accepted < k) {
+        // If waiting for `tool_gate_think_end` during a speculative round and the verified
+        // batch emits `think_end`, commit up through `think_end`, rewind any trailing accepted
+        // tokens, and arm the forced opener for the very next step.
+        var emit_count: usize = outcome.emitted;
+        var accepted_count: usize = outcome.accepted;
+        if (req.tool_gate_opener.len > 0 and !lane.tool_gate_armed and lane.tool_gate_pos == 0 and req.tool_gate_think_end != abi.no_token) {
+            for (out_toks[0..emit_count], 0..) |t, ti| {
+                if (t == req.tool_gate_think_end) {
+                    emit_count = ti + 1;
+                    accepted_count = @min(accepted_count, ti + 1);
+                    lane.tool_gate_armed = true;
+                    break;
+                }
+            }
+        }
+
+        // Rewind KV cache if any draft token was rejected or truncated at `think_end`.
+        const new_kv_len: u32 = lane.kv_len + @as(u32, @intCast(emit_count));
+        if (emit_count < k + 1) {
             const rw_v = abi.Verdict.accept(self.vtable.rewind_slot.?(self.model_handle, lane.slot, new_kv_len));
             if (!rw_v.isOk()) {
                 self.finishLane(lanes, idx, .failed, rw_v);
@@ -1771,10 +1863,10 @@ pub const EngineRuntime = struct {
 
         req.stats.rounds += 1;
         req.stats.drafted += k;
-        req.stats.accepted += outcome.accepted;
+        req.stats.accepted += accepted_count;
         req.stats.spec_mode = abi.encodeStrTrunc(abi.MAX_SPEC_MODE_BYTES, "speculative");
 
-        const maybe_reason = self.commitTokens(lane, out_toks[0..outcome.emitted], &.{}) catch {
+        const maybe_reason = self.commitTokens(lane, out_toks[0..emit_count], &.{}) catch {
             self.finishLane(lanes, idx, .failed, abi.Verdict.refuse(.failed, "out of memory"));
             return true;
         };

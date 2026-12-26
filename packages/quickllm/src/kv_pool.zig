@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `quicksilver.kv.KvPool` — Single GPU Owner of K/V Device Buffers & Lease-Bound Encode Path (`#225` Lane A).
+//! `quickllm.kv_pool.KvPool` — Single GPU Owner of K/V Device Buffers & Lease-Bound Encode Path (`#225` Lane A).
 //!
 //! Borrows a single `*quickcache.Ledger` (pure host state machine), binds it to one `Context`
 //! queue (`Context.queueId()`), allocates per-layer K and V device buffers via `Context.allocBuffer`
@@ -13,11 +13,12 @@
 const std = @import("std");
 const quickcache = @import("quickcache");
 const kg_llm = @import("quickgroup_llm");
-const qs = @import("../root.zig");
-const types = @import("../types.zig");
-const buffer_mod = @import("../buffer.zig");
-const encoder_mod = @import("../encoder.zig");
-const kernels = @import("kernels.zig");
+const qs = @import("quicksilver");
+const llm = @import("llm.zig");
+const types = qs.types;
+const buffer_mod = qs.buffer;
+const encoder_mod = qs.encoder;
+const kernels = qs.kv.kernels;
 
 const Allocator = std.mem.Allocator;
 const Error = types.Error;
@@ -104,7 +105,7 @@ pub const KvPool = struct {
     k_layers: []Buffer,
     v_layers: []Buffer,
     /// Number of live `llm.Step` instances holding a `StepKvLease` (live lease or capture binding)
-    /// pointing at this `KvPool` (`#409` K12; confined to `src/llm.zig` and `src/kv/pool.zig` by `KV-2`).
+    /// pointing at this `KvPool` (`#409` K12; confined to `llm.zig` and `kv_pool.zig` by `KV-2`).
     active_step_bindings: u32 = 0,
     closed: bool = false,
     freed: bool = false,
@@ -139,8 +140,8 @@ pub const KvPool = struct {
 
         // Refuse unsupported backends/state modes BEFORE allocating persistent K/V device buffers
         // or binding the ledger (#111).
-        const sm: qs.llm.StateMode = if (ledger.cfg.contiguous_mode) .contiguous_kv else .paged_kv;
-        if (qs.llm.preflight(ctx.dev.vt.kind, .fast_lossless, &.{
+        const sm: llm.StateMode = if (ledger.cfg.contiguous_mode) .contiguous_kv else .paged_kv;
+        if (llm.preflight(ctx.dev.vt.kind, .fast_lossless, &.{
             .{ .op = .append_kv, .dtype = cfg.dtype, .state_mode = sm },
             .{ .op = .attention, .dtype = cfg.dtype, .state_mode = sm },
         }) != null) {
@@ -410,7 +411,7 @@ pub const KvPool = struct {
     /// decode graph so causal attention masks match each row's appended tokens).
     pub fn replay(
         self: *KvPool,
-        step: *qs.llm.Step,
+        step: *llm.Step,
         graph: *const qs.ReplayGraph,
         items: []const quickcache.BindItem,
         patches: []const Tensor,
@@ -422,7 +423,7 @@ pub const KvPool = struct {
     /// See `KvPool.replay` for the per-row append/query layout contract.
     pub fn replayWithMode(
         self: *KvPool,
-        step: *qs.llm.Step,
+        step: *llm.Step,
         graph: *const qs.ReplayGraph,
         items: []const quickcache.BindItem,
         patches: []const Tensor,

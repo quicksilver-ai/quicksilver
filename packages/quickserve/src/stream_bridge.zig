@@ -84,6 +84,12 @@ pub const TerminalState = struct {
     cached_tokens: u32 = 0,
     overflowed: bool = false,
     stats: diag.CapturedStats = .{},
+    finish_details: [qe.MAX_FINISH_DETAILS_BYTES]u8 = @splat(0),
+
+    pub fn finishDetailsSlice(self: *const TerminalState) ?[]const u8 {
+        const s = std.mem.sliceTo(&self.finish_details, 0);
+        return if (s.len > 0) s else null;
+    }
 };
 
 pub const RequestBridge = struct {
@@ -107,6 +113,7 @@ pub const RequestBridge = struct {
     finish_reason: qe.Reason = .stop,
     finish_verdict: qe.Verdict = .{},
     finish_stats: diag.CapturedStats = .{},
+    finish_details: [qe.MAX_FINISH_DETAILS_BYTES]u8 = @splat(0),
 
     pub fn init(io: std.Io, logprob_ring: ?*SpscLogprobRing(RING_CAPACITY)) RequestBridge {
         return .{
@@ -272,6 +279,7 @@ pub const RequestBridge = struct {
                     self.finish_reason = ev.reason;
                     self.finish_verdict = ev.verdict;
                     self.finish_stats = if (ev.hasStats()) diag.CapturedStats.capture(ev.stats) else .{};
+                    self.finish_details = ev.finish_details;
                 }
                 self.finished_atomic.store(true, .release);
                 self.has_update = true;
@@ -313,6 +321,7 @@ pub const RequestBridge = struct {
                     .cached_tokens = self.cached_tokens,
                     .overflowed = self.overflowed.load(.acquire),
                     .stats = self.finish_stats,
+                    .finish_details = self.finish_details,
                 };
                 self.mu.unlock(self.io);
                 return .{ .finished = term };

@@ -49,7 +49,7 @@ None. `CORE_ENTRIES` in `packages/groups/llm/root.zig` lists the kernels.
 | `qs_llm_paged_kv_append_bf16` | `dispatchPagedAppend` | `(HKV, M)` threadgroups | 32 |
 | `qs_llm_kv_cow_copy_bf16` | `dispatchCowCopy` | `(HKV, copy_tokens)` threadgroups | 32 |
 
-- The first three functions are in `src/ext/llm.zig`, the last two in `src/kv/kernels.zig`. `src/kv/pool.zig` calls those two.
+- The first three functions are in `src/ext/llm.zig`, the last two in `src/kv/kernels.zig`. `packages/quickllm/src/kv_pool.zig` calls those two.
 - Only the argmax kernels use threadgroup memory: 256 floats and 256 `u32`.
 - An empty input starts no kernel.
 - The unit declares `metal`, `cuda`, `hip` and `rdna4_hsa`. The Zig functions accept Metal only and return `UnsupportedOperation` for the others.
