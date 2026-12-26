@@ -7723,3 +7723,117 @@ test "sse (#1826): rows 11, 13, 14 tool holdback, post-drain tool parse, and flu
         try std.testing.expect(saw_failed_sse >= 4);
     }
 }
+
+test "sse (#1826): row 4 engine cancel during stream emits cancelled finish_reason, usage, DONE, and end mark" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const cases = [_]struct {
+        path: []const u8,
+        body: []const u8,
+        template_src: ?[]const u8,
+    }{
+        .{
+            .path = "/v1/completions",
+            .body = "{\"model\":\"cancel-model\",\"prompt\":\"hi\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":16}",
+            .template_src = null,
+        },
+        .{
+            .path = "/v1/chat/completions",
+            .body = "{\"model\":\"cancel-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":16}",
+            .template_src = null,
+        },
+        .{
+            .path = "/v1/chat/completions",
+            .body = "{\"model\":\"cancel-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"parameters\":{\"type\":\"object\"}}}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":16}",
+            .template_src = "<tool_call>",
+        },
+    };
+
+    for (cases) |c| {
+        var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .cancel_finish };
+        g_fake_state = &fake;
+        defer g_fake_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "cancel-model",
+        }, 1700000000, null);
+        defer host.close();
+
+        var tok = makeMockTokenizerFor(&fake);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initMock(.{
+            .ctx = @ptrCast(&fake),
+            .render_fn = mockChatRender,
+            .source_bytes = c.template_src,
+        });
+
+        var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+        defer log_buf.deinit();
+        var log_sink = log_buf.sink();
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &log_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(gpa);
+
+        {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+            const conn = try addr.connect(io, .{ .mode = .stream });
+            defer conn.close(io);
+
+            var wbuf: [1024]u8 = undefined;
+            var sw = conn.writer(io, &wbuf);
+            try sw.interface.print(
+                "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ c.path, port, c.body.len, c.body },
+            );
+            try sw.interface.flush();
+
+            var rbuf: [2048]u8 = undefined;
+            var sr = conn.reader(io, &rbuf);
+            while (true) {
+                const chunk = sr.interface.peekGreedy(1) catch break;
+                try raw.appendSlice(gpa, chunk);
+                sr.interface.toss(chunk.len);
+            }
+        }
+
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+
+        try fake.expectNoWaitTimeout();
+        try std.testing.expect(std.mem.startsWith(u8, raw.items, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.endsWith(u8, raw.items, "0\r\n\r\n"));
+
+        const hdr_end = std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        const decoded = try decodeChunkedBody(gpa, raw.items[hdr_end + 4 ..]);
+        defer gpa.free(decoded);
+
+        const pos_cancel = std.mem.indexOf(u8, decoded, "\"finish_reason\":\"cancelled\"") orelse return error.TestUnexpectedResult;
+        const pos_usage = std.mem.indexOf(u8, decoded, "\"usage\":") orelse return error.TestUnexpectedResult;
+        const pos_done = std.mem.indexOf(u8, decoded, "data: [DONE]\n\n") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(pos_cancel < pos_usage);
+        try std.testing.expect(pos_usage < pos_done);
+
+        var lines = std.mem.splitScalar(u8, decoded, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "data: ")) continue;
+            const payload = line["data: ".len..];
+            if (std.mem.eql(u8, payload, "[DONE]")) continue;
+            var parsed = try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+            parsed.deinit();
+        }
+
+        try std.testing.expect(std.mem.indexOf(u8, log_buf.buf.items, "finish=cancelled") != null);
+    }
+}
