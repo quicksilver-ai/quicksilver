@@ -562,10 +562,11 @@ const ValidateWitness = struct {
 ///
 /// Required fields have no default values so `.{}` literals fail to compile. Runtime provenance
 /// (`dispatch_ticket_origin`) carries a file-private keyed tag over `(kernels.ptr, kernels.len)`
-/// so zeroed (`std.mem.zeroes`), caller-forged, or kernel-list-swapped tickets fail closed in all
-/// build modes (`#1747`). `zigcheck` confines the field names (`OA-V1-W`), the type name
-/// (`OA-V1-T`), and exemption mints (`OA-V1-TM`, `OA-V1-TR`, `OA-V1-TU`, `OA-V1-W`) to their
-/// declared owners.
+/// that protects against zeroed (`std.mem.zeroes`) or unvalidated tickets and edited or copied
+/// fields in all build modes (`#1747`); it is not cryptographic protection against same-process
+/// code that deliberately recovers the key by inverting the finalizer. `zigcheck` confines the
+/// field names (`OA-V1-W`), the type name (`OA-V1-T`), and exemption mints (`OA-V1-TM`,
+/// `OA-V1-TR`, `OA-V1-TU`, `OA-V1-W`) to their declared owners.
 pub const DispatchTicket = struct {
     dispatch_ticket_kernels: ?[]const u64,
     dispatch_ticket_origin: u64,
@@ -592,7 +593,8 @@ pub fn Validated(comptime Route: type, comptime Dims: type) type {
 
 /// Verifies `ticket` keyed provenance tag and `kernel_id` against `ticket`'s authorized sorted
 /// kernel-ID slice in all build modes (including `ReleaseFast`).
-/// Zeroed, caller-forged, or kernel-swapped tickets always fail closed with `UnvalidatedDispatch`.
+/// Protects against mistakes, zeroed/unvalidated tickets, and edited or copied fields (returning
+/// `UnvalidatedDispatch`); not cryptographic protection against same-process key recovery.
 pub fn checkBind(t: DispatchTicket, kernel_id: u64) DispatchError!void {
     if (t.dispatch_ticket_kernels) |allowed| {
         if (t.dispatch_ticket_origin != sealValidatedTag(allowed)) {
