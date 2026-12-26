@@ -1602,10 +1602,23 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
             const resolved = try qs.mlx_sdpa_stock.resolveVector1PassPso(dev, &fresh_cache, .bfloat16, 128, 128, false, false, false, false, -1, .mlx_abi);
             try std.testing.expect(resolved.fits_1024);
             try std.testing.expectEqual(@as(usize, 1), CountingMock.compile_calls);
-            try qs.mlx_sdpa_stock.dispatchVector1PassWithPso(dev, &enc, resolved.pso, q, k, v, null, null, o, 0.125, .{});
+            try qs.mlx_sdpa_stock.dispatchVector1PassWithPso(dev, &enc, resolved, q, k, v, null, null, o, 0.125, .{});
             try std.testing.expectEqual(@as(usize, 1), CountingMock.compile_calls);
             try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
             try std.testing.expectEqualStrings("sdpa_vector_bfloat16_t_128_128", CountingMock.dispatchedPipelines()[0]);
+            // Mismatched FC (compiled for has_mask=true, dispatched with mask_opt=null) MUST fail closed.
+            const resolved_masked = try qs.mlx_sdpa_stock.resolveVector1PassPso(dev, &fresh_cache, .bfloat16, 128, 128, false, true, true, false, -1, .mlx_abi);
+            try std.testing.expectError(
+                qs.Error.FnConstParamMismatch,
+                qs.mlx_sdpa_stock.dispatchVector1PassWithPso(dev, &enc, resolved_masked, q, k, v, null, null, o, 0.125, .{}),
+            );
+            // Tampered resolved.fc (mismatching resolved.pso's compiled constants) MUST fail closed in bindSpecializedPipeline.
+            var tampered = resolved;
+            tampered.fc = qs.mlx_sdpa_stock.buildVectorFc(false, false, true, false, null, -1);
+            try std.testing.expectError(
+                qs.Error.FnConstParamMismatch,
+                qs.mlx_sdpa_stock.dispatchVector1PassWithPso(dev, &enc, tampered, q, k, v, null, null, o, 0.125, .{}),
+            );
         }
 
         // Stock MLX 2-pass head sizes 64, 96, 128, 256 + gqa8/gqa12/gqa16 (including SK=8191 vs 8192 boundary).

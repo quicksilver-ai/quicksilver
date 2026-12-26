@@ -725,7 +725,12 @@ pub fn scanZigSource(
             defer a.free(mod_name);
             switch (resolveZigImportPackage(packages, kernel_groups, pkg.dir_name, mod_name, allowlist, hits)) {
                 .ignore => {},
-                .package => |target_pkg| try pkg.addRef(a, target_pkg, .zig_import, rel_file, mod_name),
+                // Match package_deps_check A1's asymmetric test-ness rule: unknown imports still
+                // fail closed inside `test { ... }`, while known test-only leaves without a
+                // quickpack.yaml (e.g. `qsgate` for EP-1-groups) do not require a manifest dep.
+                .package => |target_pkg| if (!inSpans(test_spans.items, tok)) {
+                    try pkg.addRef(a, target_pkg, .zig_import, rel_file, mod_name);
+                },
                 .unknown => {
                     logFail(
                         allowlist.quiet,
@@ -3520,6 +3525,24 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
             error.UnknownZigImport,
             scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[0], "formats/src/root.zig",
                 \\const u = @import("units");
+            , cfg, null),
+        );
+        // Test-only import of a known package does not require a manifest dep (asymmetric
+        // test-ness rule, matching package_deps_check A1 for test leaves like `qsgate`),
+        // while an unknown import inside a test block still fails closed.
+        var pkgs_t = [_]PackageInfo{
+            try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+            try parseManifestSummary(a, "formats", "package:\n  name: quickgroup-formats\n"),
+        };
+        defer for (&pkgs_t) |*p| p.deinit(a);
+        try scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "formats/src/root.zig",
+            \\test "only-in-test" { _ = @import("qs_fusion_generated"); }
+        , cfg, null);
+        try validatePackages(a, &pkgs_t, &.{}, true);
+        try std.testing.expectError(
+            error.UnknownZigImport,
+            scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "formats/src/root.zig",
+                \\test "bad-in-test" { _ = @import("unknown_test_mod"); }
             , cfg, null),
         );
     }
