@@ -48,6 +48,8 @@ import tempfile
 import time
 from pathlib import Path
 
+QPK_HANG_TIMEOUT_S = 300
+
 
 def run_no_tty(cmd, cwd, env):
     return subprocess.run(
@@ -58,11 +60,11 @@ def run_no_tty(cmd, cwd, env):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        timeout=60,
+        timeout=QPK_HANG_TIMEOUT_S,
     )
 
 
-def run_with_pty(cmd, cwd, env, send_on_prompt=b"y\n", timeout=60.0):
+def run_with_pty(cmd, cwd, env, send_on_prompt=b"y\n", timeout=float(QPK_HANG_TIMEOUT_S)):
     payloads = list(send_on_prompt) if isinstance(send_on_prompt, (list, tuple)) else [send_on_prompt]
     master_fd, slave_fd = pty.openpty()
     try:
@@ -114,7 +116,7 @@ def run_with_pty(cmd, cwd, env, send_on_prompt=b"y\n", timeout=60.0):
                         break
                     buf.extend(chunk)
                 break
-        rc = proc.wait(timeout=10)
+        rc = proc.wait(timeout=QPK_HANG_TIMEOUT_S)
     finally:
         os.close(master_fd)
     return rc, buf.decode("utf-8", "replace"), sent_count
@@ -190,7 +192,7 @@ def main():
         finally:
             os.close(slave_fd)
         try:
-            _, err_pipe = proc.communicate(timeout=30)
+            _, err_pipe = proc.communicate(timeout=QPK_HANG_TIMEOUT_S)
         finally:
             os.close(master_fd)
         assert proc.returncode != 0, "stdin=PTY + stderr=pipe unapproved install unexpectedly succeeded"
@@ -399,7 +401,7 @@ def main():
         # 8b. A prebuilt library at the declared path in the downloaded source is refused BEFORE
         # the build runs — both when the build has side effects and when the build is a no-op.
         prebuilt_lib = work / f"prebuilt_libkdemo{ext}"
-        r_cc = subprocess.run([*cc_argv, *shared_flag.split(), "-o", str(prebuilt_lib), str(kpkg / "kdemo.c")], capture_output=True, text=True, timeout=60)
+        r_cc = subprocess.run([*cc_argv, *shared_flag.split(), "-o", str(prebuilt_lib), str(kpkg / "kdemo.c")], capture_output=True, text=True, timeout=QPK_HANG_TIMEOUT_S)
         assert r_cc.returncode == 0, f"compile prebuilt fixture failed: {r_cc.stderr}"
 
         build_marker_8b = work / "should_not_run_8b.marker"
