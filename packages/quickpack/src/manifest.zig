@@ -843,12 +843,19 @@ pub fn resolveBuildCommand(input: BuildResolveInput) ?BuildCommandView {
                 if (dep.build_cmd) |*bc| bc.resolveForOs(input.target_os) else null
             else
                 null;
+            const bin_build_cmd: ?BuildCommandView = if (input.pkg) |pkg|
+                if (pkg.bin.count() > 0)
+                    if (pkg.build_script) |*bs| bs.resolveForOs(input.target_os) else null
+                else
+                    null
+            else
+                null;
             const resolved = resolveDepEntrypointPtrWithSource(input.dep, input.pkg, input.endpoint) orelse
-                return dep_cmd;
+                return dep_cmd orelse bin_build_cmd;
             const ep_cmd: ?BuildCommandView = if (resolved.spec.build) |*b| b.resolveForOs(input.target_os) else null;
             return switch (resolved.source) {
-                .consumer_specific, .package_specific, .consumer_default => ep_cmd orelse dep_cmd,
-                .package_default => dep_cmd orelse ep_cmd,
+                .consumer_specific, .package_specific, .consumer_default => ep_cmd orelse dep_cmd orelse bin_build_cmd,
+                .package_default => dep_cmd orelse ep_cmd orelse bin_build_cmd,
             };
         },
         .local => {
