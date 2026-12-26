@@ -2770,6 +2770,119 @@ test "quickserve+quicktok (#1668): structured tool_calls (non-stream + SSE parit
     }
 }
 
+test "quickserve+quicktok (#1796): a cut tool call goes out as text, a finished one stays a call" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, TOOL_CALLS_TOKENIZER_JSON);
+    defer qt_tok.deinit();
+    var qt_tpl = try qt.Template.open(gpa, QWEN_XML_TOOL_TEMPLATE, null);
+    defer qt_tpl.deinit();
+
+    var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = &.{}, .caps_tool_gate = true };
+    defer st.deinit();
+    g_think_state = &st;
+    defer g_think_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "qwen4-test",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    var quiet_sink = qs.diag.LogSink.discard();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const paris = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
+    const xml_open = "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n";
+    const Row = struct {
+        name: []const u8,
+        reply: []const u8,
+        reason: qe.Reason = .stop,
+        /// The request's stop string; empty: none.
+        stop: []const u8 = "",
+        calls: usize,
+        finish: []const u8,
+        /// Text of a cut call that must be in the content.
+        content: []const u8 = "",
+    };
+    const rows = [_]Row{
+        .{ .name = "the model ends inside the arguments", .reply = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Pa", .calls = 0, .finish = "stop", .content = "\"city\":\"Pa" },
+        .{ .name = "max_tokens inside the arguments", .reply = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Pa", .reason = .length, .calls = 0, .finish = "length", .content = "\"city\":\"Pa" },
+        .{ .name = "a stop string inside the arguments", .reply = paris, .stop = "ris", .calls = 0, .finish = "stop", .content = "\"city\":\"Pa" },
+        .{ .name = "the closing tag as stop string", .reply = paris, .stop = "</tool_call>", .calls = 1, .finish = "tool_calls" },
+        .{ .name = "a whole call, then a cut one", .reply = paris ++ "\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Tok", .reason = .length, .calls = 1, .finish = "length", .content = "\"city\":\"Tok" },
+        .{ .name = "the model ends after a complete parameter", .reply = xml_open, .calls = 1, .finish = "tool_calls" },
+        .{ .name = "a stop string after a complete parameter", .reply = xml_open ++ "</function>\n</tool_call>", .stop = "</function>", .calls = 0, .finish = "stop", .content = "<parameter=city>Paris" },
+        .{ .name = "max_tokens after a complete parameter", .reply = xml_open, .reason = .length, .calls = 0, .finish = "length", .content = "<parameter=city>Paris" },
+    };
+
+    var bad: usize = 0;
+    for (rows) |row| {
+        const full = try std.fmt.allocPrint(gpa, "</think>\n{s}", .{row.reply});
+        defer gpa.free(full);
+        const ids = try qt_tok.encodeAlloc(gpa, full, .{ .add_special_tokens = false, .encode_special_tokens = false });
+        defer gpa.free(ids);
+        const batches = try singleTokenBatchesAlloc(gpa, ids);
+        defer gpa.free(batches);
+        st.emit_batches = batches;
+        st.finish_reason = row.reason;
+
+        for ([_]bool{ false, true }) |stream| {
+            const body = try std.fmt.allocPrint(
+                gpa,
+                "{{\"model\":\"qwen4-test\",\"stream\":{},\"stop\":[{s}{s}{s}],\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":[{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"city\":{{\"type\":\"string\"}}}}}}}}}}]}}",
+                .{ stream, if (row.stop.len > 0) "\"" else "", row.stop, if (row.stop.len > 0) "\"" else "" },
+            );
+            defer gpa.free(body);
+            var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r.status);
+
+            var calls: usize = 0;
+            var finish: []const u8 = "";
+            var content: []const u8 = "";
+            var sse: ?CollectedToolSse = null;
+            defer if (sse) |*s| s.deinit(gpa);
+            var parsed: ?std.json.Parsed(std.json.Value) = null;
+            defer if (parsed) |p| p.deinit();
+            if (stream) {
+                sse = try collectToolChatSse(gpa, r.body);
+                calls = sse.?.tool_call_chunks;
+                finish = sse.?.finish_reason;
+                content = sse.?.content;
+            } else {
+                parsed = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+                const c0 = parsed.?.value.object.get("choices").?.array.items[0].object;
+                const msg = c0.get("message").?.object;
+                if (msg.get("tool_calls")) |tcs| calls = tcs.array.items.len;
+                if (msg.get("content").? == .string) content = msg.get("content").?.string;
+                finish = c0.get("finish_reason").?.string;
+            }
+            if (calls == row.calls and std.mem.eql(u8, finish, row.finish) and std.mem.indexOf(u8, content, row.content) != null) continue;
+            std.debug.print("{s} (stream {}): {d} calls, finish '{s}', content '{s}'\n", .{ row.name, stream, calls, finish, content });
+            bad += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
 test "quickserve+quicktok (#1668): tool_choice required and named function fail-closed without Caps.tool_gate, forward Request.tool_gate when supported, and allow auto everywhere" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
