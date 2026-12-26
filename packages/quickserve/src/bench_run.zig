@@ -2,7 +2,7 @@
 
 //! One `qsrv bench` run, ported from the shared harness's run1: a fresh `qsrv` server child, one request.
 //!
-//! 1. Start the child (this same executable, with the bench's server flags, `--host 127.0.0.1 --port 0`) and read
+//! 1. Start the child (this same executable, with the bench's server flags, `--served-model-name qsrv --host 127.0.0.1 --port 0`) and read
 //!    its log from a pipe.
 //! 2. Take the port from its `qsrv: start listening=` line, then poll `GET /health` until it answers `"status":"ok"`
 //!    (at most `HEALTH_POLLS` polls, one every `HEALTH_POLL_MS`).
@@ -164,7 +164,7 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
     try argv.appendSlice(gpa, spec.server_argv);
-    try argv.appendSlice(gpa, &.{ "--host", "127.0.0.1", "--port", "0" });
+    try argv.appendSlice(gpa, &.{ "--served-model-name", bench_stream.SERVED_MODEL, "--host", "127.0.0.1", "--port", "0" });
 
     const t_spawn = nowNs(io);
     var child = std.process.spawn(io, .{

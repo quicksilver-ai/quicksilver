@@ -287,6 +287,8 @@ pub const Options = struct {
     /// argv[0] = this executable, then the server flags every run gets.
     server_argv: []const []const u8,
     sampling_json: []const u8 = GREEDY_SAMPLING,
+    /// The harness's SETTINGS (bench_stream.mapSettings), merged into each request's chat_template_kwargs.
+    settings_json: ?[]const u8 = null,
     json_path: ?[]const u8 = null,
     cool_gate: bool = true,
 };
@@ -375,8 +377,12 @@ pub fn runCell(
             const label = std.fmt.bufPrint(&label_buf, "run {d}/{d} {s} {s}", .{ k, total, item.prompt_id, if (measured) "measured" else "pre-warm (unmeasured)" }) catch "run";
             const progress: Progress = .{ .w = err_w, .label = label };
             progress.state("loading");
-            const body = bench_stream.buildRequestBody(gpa, item.body, opts.sampling_json, SEED) catch {
-                progress.state("the prompt is not a JSON object, or --sampling is not one");
+            const body = bench_stream.buildRequestBody(gpa, item.body, opts.sampling_json, opts.settings_json, SEED) catch |err| {
+                progress.state(switch (err) {
+                    error.UnsupportedSettingsKey => "--settings takes only thinking, enable_thinking and chat_template_kwargs",
+                    error.InvalidSettings => "--settings must be a JSON object: thinking / enable_thinking booleans, chat_template_kwargs an object",
+                    else => "the prompt is not a JSON object, or --sampling is not one",
+                });
                 return error.CellStopped;
             };
             defer gpa.free(body);

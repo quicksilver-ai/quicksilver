@@ -10,7 +10,7 @@ pub const USAGE = std.fmt.comptimePrint(
     \\
     \\Usage:
     \\  qsrv [--model <dir|pkg>] [options]
-    \\  qsrv bench [--model <dir|pkg>] [--prompts <dir>] [--json <file>] [--sampling <json>] [server options]
+    \\  qsrv bench [--model <dir|pkg>] [--prompts <dir>] [--json <file>] [--sampling <json>] [--settings <json>] [server options]
     \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <{s}|pkg|path>]
     \\  qsrv recipe help [same options as recipe show]   (lists the engine's own options)
     \\
@@ -19,6 +19,10 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  --prompts <dir>             Prompt folder (order.txt, SHA256SUMS, one JSON body each; default: the built-in three)
     \\  --json <file>               File for every run's record (default: bench.json)
     \\  --sampling <json>           Sampling merged into each request (default: {{"temperature":0}}, greedy)
+    \\  --settings <json>           Template settings, e.g. {{"enable_thinking":true}} (into chat_template_kwargs)
+    \\  bench takes every option below but --host, --port, --served-model-name, --api-key, --max-connections and
+    \\  --prompt-logits-dump:
+    \\  each run's server listens on 127.0.0.1 and serves the model as "qsrv", the name each request gives.
     \\
     \\Options:
     \\  --model <dir|pkg>           Model directory or installed qpk weight pack (auto-resolved from .quickpack/weights/ if omitted)
@@ -104,11 +108,13 @@ pub const BenchArgs = struct {
     json_path: ?[]const u8 = null,
     /// `--sampling <json>`; null = greedy (`{"temperature":0}`).
     sampling: ?[]const u8 = null,
+    /// `--settings <json>`: the harness's SETTINGS (e.g. `{"enable_thinking":true}`).
+    settings: ?[]const u8 = null,
     help: bool = false,
 };
 
 /// The bench-only flags; every other flag goes to each run's `qsrv` server child unchanged.
-pub const BENCH_ONLY_FLAGS = [_][]const u8{ "--prompts", "--json", "--sampling" };
+pub const BENCH_ONLY_FLAGS = [_][]const u8{ "--prompts", "--json", "--sampling", "--settings" };
 
 /// The server flags for `qsrv bench`'s children: `args` (after `bench`) less the bench-only flags and their values.
 pub fn benchServerFlags(gpa: std.mem.Allocator, args: []const []const u8) std.mem.Allocator.Error![]const []const u8 {
@@ -329,6 +335,10 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             if (out.sampling != null) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
             out.sampling = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--settings")) {
+            if (out.settings != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.settings = next_val;
         } else if (std.mem.eql(u8, arg, "--engine")) {
             if (seen_engine) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
@@ -344,7 +354,8 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             if (seen_port) return error.DuplicateFlag;
             seen_port = true;
             out.serve.port = std.fmt.parseInt(u16, next_val, 10) catch return error.InvalidValue;
-        } else if (std.mem.eql(u8, arg, "--served-model-name")) {
+        } else if (mode == .serve and std.mem.eql(u8, arg, "--served-model-name")) {
+            // `qsrv bench` serves under bench_stream.SERVED_MODEL, as the harness does; it takes no name of its own.
             if (seen_name) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
             seen_name = true;

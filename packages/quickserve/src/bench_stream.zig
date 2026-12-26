@@ -229,10 +229,38 @@ fn intField(o: std.json.ObjectMap, key: []const u8) ?u64 {
     };
 }
 
+/// The harness's SETTINGS for a qsrv arm (run1 `map_qsrv_settings`): `thinking` / `enable_thinking` (a boolean) become
+/// `enable_thinking`, a `chat_template_kwargs` object is merged as it is, and any other key is refused, so that no
+/// engine setting is dropped without a word.
+pub fn mapSettings(arena: Allocator, settings_json: []const u8) !std.json.ObjectMap {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, settings_json, .{}) catch return error.InvalidSettings;
+    if (v != .object) return error.InvalidSettings;
+    var out: std.json.ObjectMap = .empty;
+    var it = v.object.iterator();
+    while (it.next()) |kv| {
+        const k = kv.key_ptr.*;
+        if (std.mem.eql(u8, k, "thinking") or std.mem.eql(u8, k, "enable_thinking")) {
+            if (kv.value_ptr.* != .bool) return error.InvalidSettings;
+            try out.put(arena, "enable_thinking", kv.value_ptr.*);
+        } else if (std.mem.eql(u8, k, "chat_template_kwargs")) {
+            if (kv.value_ptr.* != .object) return error.InvalidSettings;
+            var kit = kv.value_ptr.object.iterator();
+            while (kit.next()) |e| try out.put(arena, e.key_ptr.*, e.value_ptr.*);
+        } else {
+            return error.UnsupportedSettingsKey;
+        }
+    }
+    return out;
+}
+
+/// The name each run's server serves the model under (`--served-model-name`) and each request names, as the
+/// harness does: the server refuses a request without a `model` that matches it.
+pub const SERVED_MODEL = "qsrv";
+
 /// Rewrite one workload body as the harness does: drop the workload's own temperature, top_p, top_k and min_p,
-/// merge the arm's sampling object and set the seed. Everything else (`stream`, `stream_options`, `max_tokens`,
-/// `chat_template_kwargs`) stays as the workload has it.
-pub fn buildRequestBody(gpa: Allocator, workload: []const u8, sampling_json: []const u8, seed: u64) ![]u8 {
+/// merge the arm's sampling object, set the seed and `model`, and merge the mapped settings into `chat_template_kwargs`.
+/// Everything else (`stream`, `stream_options`, `max_tokens`) stays as the workload has it.
+pub fn buildRequestBody(gpa: Allocator, workload: []const u8, sampling_json: []const u8, settings_json: ?[]const u8, seed: u64) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -244,5 +272,21 @@ pub fn buildRequestBody(gpa: Allocator, workload: []const u8, sampling_json: []c
     var it = sampling.object.iterator();
     while (it.next()) |kv| try body.object.put(arena, kv.key_ptr.*, kv.value_ptr.*);
     try body.object.put(arena, "seed", .{ .integer = @intCast(seed) });
+    try body.object.put(arena, "model", .{ .string = SERVED_MODEL });
+    if (settings_json) |sj| {
+        const mapped = try mapSettings(arena, sj);
+        if (mapped.count() > 0) {
+            var merged: std.json.ObjectMap = .empty;
+            if (body.object.get("chat_template_kwargs")) |old| {
+                if (old == .object) {
+                    var oit = old.object.iterator();
+                    while (oit.next()) |kv| try merged.put(arena, kv.key_ptr.*, kv.value_ptr.*);
+                }
+            }
+            var mit = mapped.iterator();
+            while (mit.next()) |kv| try merged.put(arena, kv.key_ptr.*, kv.value_ptr.*);
+            try body.object.put(arena, "chat_template_kwargs", .{ .object = merged });
+        }
+    }
     return std.fmt.allocPrint(gpa, "{f}", .{std.json.fmt(body, .{})});
 }

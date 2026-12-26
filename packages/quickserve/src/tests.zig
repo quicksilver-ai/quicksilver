@@ -4065,8 +4065,6 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
         "{\"temperature\":0.6}",
         "--engine",
         "/engines/libq.dylib",
-        "--served-model-name",
-        "qwen-served",
         "--context",
         "16384",
         "--max-concurrent",
@@ -4093,7 +4091,6 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
     try std.testing.expectEqualStrings("/tmp/out.json", ok.bench.json_path.?);
     try std.testing.expectEqualStrings("{\"temperature\":0.6}", ok.bench.sampling.?);
     try std.testing.expectEqualStrings("/engines/libq.dylib", ok.bench.serve.engine);
-    try std.testing.expectEqualStrings("qwen-served", ok.bench.serve.served_model_name.?);
     try std.testing.expectEqual(@as(u32, 16384), ok.bench.serve.context);
     try std.testing.expect(ok.bench.serve.context_set);
     try std.testing.expectEqual(@as(u32, 2), ok.bench.serve.max_concurrent);
@@ -4121,14 +4118,12 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
     try std.testing.expectEqualStrings("8192", flags[3]);
     try std.testing.expectEqualStrings("--use-generation-config", flags[4]);
 
-    // Every non-HTTP serve flag parses identically under both serve and `qsrv bench` (single parser).
+    // Every serve flag that `qsrv bench` passes on parses identically under both (single parser).
     const shared_flags = [_][]const u8{
         "--model",
         "/models/qwen",
         "--engine",
         "/engines/libq.dylib",
-        "--served-model-name",
-        "qwen-served",
         "--context",
         "16384",
         "--max-concurrent",
@@ -4172,6 +4167,8 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
     // HTTP-only flags rejected on `qsrv bench`: each run's child gets its own loopback port.
     try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--port", "8080" }));
     try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--host", "0.0.0.0" }));
+    // Each run's server serves under the harness's name "qsrv", which every request names.
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--served-model-name", "x" }));
     try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--api-key", "k" }));
     try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--max-connections", "4" }));
 }
@@ -6013,7 +6010,7 @@ test "cli: --prompt-logits-dump flag, help text, and option merge" {
     }));
     try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--prompt-logits-dump", "" }));
     try std.testing.expectError(error.UnknownFlag, qs.cli.parseBenchArgs(&.{
-        "--workloads", "/tmp/w", "--prompt-logits-dump", "/tmp/a.bin",
+        "--prompts", "/tmp/w", "--prompt-logits-dump", "/tmp/a.bin",
     }));
 
     // Merging into existing options_json preserves existing keys and escapes path.

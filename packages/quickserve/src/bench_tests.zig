@@ -108,7 +108,7 @@ test "bench client timing: TTFT, decode window, wall time, usage count and text 
 test "bench request body: the harness's rewrite drops the prompt's sampling, merges the arm's and sets the seed" {
     const gpa = std.testing.allocator;
     const wl = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":1.0,\"top_p\":0.95,\"top_k\":20,\"min_p\":0.1,\"max_tokens\":1024,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"chat_template_kwargs\":{\"clear_thinking\":true}}";
-    const out = try bs.buildRequestBody(gpa, wl, qs.bench.GREEDY_SAMPLING, 1234);
+    const out = try bs.buildRequestBody(gpa, wl, qs.bench.GREEDY_SAMPLING, "{\"enable_thinking\":true}", 1234);
     defer gpa.free(out);
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out, .{});
     defer parsed.deinit();
@@ -116,11 +116,27 @@ test "bench request body: the harness's rewrite drops the prompt's sampling, mer
     try std.testing.expectEqual(@as(i64, 0), o.get("temperature").?.integer);
     try std.testing.expect(o.get("top_p") == null and o.get("top_k") == null and o.get("min_p") == null);
     try std.testing.expectEqual(@as(i64, 1234), o.get("seed").?.integer);
+    try std.testing.expectEqualStrings("qsrv", o.get("model").?.string);
     try std.testing.expectEqual(@as(i64, 1024), o.get("max_tokens").?.integer);
     try std.testing.expect(o.get("stream").?.bool);
-    try std.testing.expect(o.get("chat_template_kwargs").?.object.get("clear_thinking").?.bool);
-    try std.testing.expectError(error.InvalidSampling, bs.buildRequestBody(gpa, wl, "[1]", 1));
-    try std.testing.expectError(error.InvalidWorkloadJson, bs.buildRequestBody(gpa, "[1]", "{}", 1));
+    // The settings merge over the prompt's own chat_template_kwargs (run1's D5 mapping).
+    const ctk = o.get("chat_template_kwargs").?.object;
+    try std.testing.expect(ctk.get("clear_thinking").?.bool);
+    try std.testing.expect(ctk.get("enable_thinking").?.bool);
+    try std.testing.expectError(error.InvalidSampling, bs.buildRequestBody(gpa, wl, "[1]", null, 1));
+    try std.testing.expectError(error.InvalidWorkloadJson, bs.buildRequestBody(gpa, "[1]", "{}", null, 1));
+    // map_qsrv_settings' refusals: a non-boolean thinking, a non-object chat_template_kwargs, any other key.
+    try std.testing.expectError(error.InvalidSettings, bs.buildRequestBody(gpa, wl, "{}", "{\"thinking\":1}", 1));
+    try std.testing.expectError(error.InvalidSettings, bs.buildRequestBody(gpa, wl, "{}", "{\"chat_template_kwargs\":[]}", 1));
+    try std.testing.expectError(error.UnsupportedSettingsKey, bs.buildRequestBody(gpa, wl, "{}", "{\"max_kv\":1}", 1));
+    // `thinking` is the same key as enable_thinking; chat_template_kwargs entries pass through.
+    const out2 = try bs.buildRequestBody(gpa, "{\"messages\":[]}", "{}", "{\"thinking\":false,\"chat_template_kwargs\":{\"x\":1}}", 1);
+    defer gpa.free(out2);
+    const p2 = try std.json.parseFromSlice(std.json.Value, gpa, out2, .{});
+    defer p2.deinit();
+    const ctk2 = p2.value.object.get("chat_template_kwargs").?.object;
+    try std.testing.expect(!ctk2.get("enable_thinking").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), ctk2.get("x").?.integer);
 }
 
 test "bench server log: listening port, last request line, cached tokens and hit rate" {

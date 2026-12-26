@@ -338,6 +338,7 @@ pub fn main(init: std.process.Init) !void {
             qs.bench.runCell(io, gpa, &workloads, .{
                 .server_argv = server_argv,
                 .sampling_json = b.sampling orelse qs.bench.GREEDY_SAMPLING,
+                .settings_json = b.settings,
                 .json_path = b.json_path orelse "bench.json",
             }, &stdout_writer.interface, &stderr_writer.interface) catch |err| {
                 std.debug.print("qsrv bench: stopped ({s})\n", .{@errorName(err)});
