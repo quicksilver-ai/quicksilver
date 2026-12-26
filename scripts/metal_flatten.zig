@@ -660,6 +660,19 @@ fn run(init: std.process.Init) !void {
         .category = "stock_converts",
         .ref = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
     });
+    // quickgroup-elem KGDAG gather_mm / gather_qmm_affine kernels preserve stock_converts audit coverage (#1756).
+    try bf16_all.append(gpa, .{
+        .unit = "*_metal.metal",
+        .kernel = "qs_fus__elem_gather_mm_bf16",
+        .category = "stock_converts",
+        .ref = "gemv_gather_bfloat16_bm8_bn1_sm1_sn32_tm4_tn4",
+    });
+    try bf16_all.append(gpa, .{
+        .unit = "*_metal.metal",
+        .kernel = "qs_fus__elem_gather_qmm_affine_bf16",
+        .category = "stock_converts",
+        .ref = "affine_gather_qmm_rhs_bfloat16_t_gs_64_b_4_hgs_0_t_1",
+    });
     try bf16_all.append(gpa, .{
         .unit = "qs_mlx_*.metal",
         .kernel = "*",
