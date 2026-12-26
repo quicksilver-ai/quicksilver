@@ -158,6 +158,10 @@ pub const VarId = enum(usize) {
     qpk_github_api_url = 35,
     gh_token = 36,
     github_token = 37,
+
+    // ── qpk ready-built release publisher key verification (#1641) ───────────
+    qpk_release_key = 38,
+    qpk_release_key_sha256 = 39,
 };
 
 pub const VarSpec = struct {
@@ -595,6 +599,26 @@ pub const TABLE = [_]VarSpec{
         .consumer = "packages/quickpack/src/main.zig + tools.zig (GitHub curl stdin & gh child)",
         .doc = "Fallback GitHub bearer token used when `GH_TOKEN` is unset or empty; passed to curl strictly via `-K -` stdin (never argv or child env) for requests to the configured GitHub API base (`QPK_GITHUB_API_URL`, default `https://api.github.com`) and `github.com` release downloads, and forwarded to `gh` during `qpk publish --apply` (#1549).",
     },
+    .{
+        .id = .qpk_release_key,
+        .name = "QPK_RELEASE_KEY",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "path to publisher PEM public key",
+        .consumer = "packages/quickpack/src/release_fetch.zig + scripts/install-qpk.sh",
+        .doc = "Path to a pinned publisher PEM public key used to verify `SHA256SUMS.sig` on ready-built release archives (#1641).",
+    },
+    .{
+        .id = .qpk_release_key_sha256,
+        .name = "QPK_RELEASE_KEY_SHA256",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "64-hex lowercase SHA-256 of publisher public key SPKI DER (loopback test override only)",
+        .consumer = "packages/quickpack/src/release_fetch.zig + scripts/install-qpk.sh",
+        .doc = "Override the pinned publisher public key SPKI DER SHA-256 fingerprint for ready-built signature verification; accepted only with a loopback `QPK_GITHUB_API_URL` or `install-qpk.sh --release-dir` (#1641).",
+    },
 };
 
 comptime {
@@ -829,6 +853,8 @@ pub const Config = struct {
     qpk_github_api_url: ?[]const u8 = defaultValue(.qpk_github_api_url),
     gh_token: ?[]const u8 = defaultValue(.gh_token),
     github_token: ?[]const u8 = defaultValue(.github_token),
+    qpk_release_key: ?[]const u8 = defaultValue(.qpk_release_key),
+    qpk_release_key_sha256: ?[]const u8 = defaultValue(.qpk_release_key_sha256),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -955,6 +981,8 @@ pub const Config = struct {
             .qpk_github_api_url => cfg.qpk_github_api_url = parsed,
             .gh_token => cfg.gh_token = parsed,
             .github_token => cfg.github_token = parsed,
+            .qpk_release_key => cfg.qpk_release_key = parsed,
+            .qpk_release_key_sha256 => cfg.qpk_release_key_sha256 = parsed,
         }
     }
 
@@ -1000,6 +1028,8 @@ pub const Config = struct {
             .qpk_github_api_url => self.qpk_github_api_url,
             .gh_token => self.gh_token,
             .github_token => self.github_token,
+            .qpk_release_key => self.qpk_release_key,
+            .qpk_release_key_sha256 => self.qpk_release_key_sha256,
         };
     }
 
@@ -1046,6 +1076,8 @@ pub const Config = struct {
             .qpk_github_api_url => next.qpk_github_api_url = val,
             .gh_token => next.gh_token = val,
             .github_token => next.github_token = val,
+            .qpk_release_key => next.qpk_release_key = val,
+            .qpk_release_key_sha256 => next.qpk_release_key_sha256 = val,
         }
         return next;
     }

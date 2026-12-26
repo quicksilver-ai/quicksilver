@@ -1051,20 +1051,71 @@ def main():
         assert os.path.isfile(os.path.join(consumer_t13, ".quickpack/libs/pkg-tagonly/tagonly.txt"))
         print("PASS T13: per-package release filter resolves released pkg-b and tags-only pkg-tagonly in same repo")
 
-        # ── T14: Lock records chosen release archive (`--from-source` vs prebuilt, #1651) ──
-        # Publish pkg-prebuilt with BOTH source archive and a host-platform prebuilt archive
-        # containing distinct content so we prove:
-        # 1. `qpk lock --from-source` records `archive_name` + `archive_kind: source`;
-        # 2. plain `qpk install` and `qpk install --frozen` (NO `--from-source` flag) both
-        #    replay the locked source archive cleanly without HashMismatch;
-        # 3. `qpk lock` (plain) relocks to the prebuilt archive (`archive_kind: prebuilt`)
-        #    and plain `qpk install` installs the prebuilt bytes;
-        # 4. `qpk install --from-source` (warm AND cold `--frozen`) against a prebuilt lock
-        #    fails closed with a clear message naming the package and relock commands;
-        # 5. old lockfiles omitting `archive_name`/`archive_kind` keep previous behavior.
+        # ── Helper to build a real host executable (Mach-O arm64 ad-hoc signed / ELF64) for #1641 ──
+        sys_name = os.uname().sysname
+        mach_name = os.uname().machine
+        if sys_name == "Darwin" and mach_name == "arm64":
+            host_plat = "darwin-arm64"
+            host_os = "macos"
+            host_arch = "arm64"
+        elif mach_name in ("aarch64", "arm64"):
+            host_plat = "linux-arm64"
+            host_os = "linux"
+            host_arch = "arm64"
+        else:
+            host_plat = "linux-x86_64"
+            host_os = "linux"
+            host_arch = "x86_64"
+
+        def sha256_file(path: str) -> str:
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            return h.hexdigest()
+
+        def compile_tiny_host_bin(out_bin: str, min_macos: str = "15.0"):
+            os.makedirs(os.path.dirname(out_bin), exist_ok=True)
+            src_c = os.path.join(work, "tiny_main.c")
+            with open(src_c, "w") as f:
+                f.write("int main(void) { return 0; }\n")
+            zig_bin = shutil.which("zig")
+            if host_os == "macos":
+                if zig_bin:
+                    run_cmd([zig_bin, "cc", "-O2", "-target", f"aarch64-macos.{min_macos}", src_c, "-o", out_bin])
+                else:
+                    run_cmd(["cc", "-O2", f"-mmacosx-version-min={min_macos}", src_c, "-o", out_bin])
+            else:
+                if zig_bin:
+                    run_cmd([zig_bin, "cc", "-O2", src_c, "-o", out_bin])
+                else:
+                    run_cmd(["cc", "-O2", src_c, "-o", out_bin])
+            os.chmod(out_bin, 0o755)
+            return sha256_file(out_bin)
+
+        t14_pub_pem = os.path.join(work, "t14-release.pem")
+        shutil.copyfile(sign_pub, t14_pub_pem)
+        t14_pub_der = subprocess.run(
+            ["openssl", "pkey", "-pubin", "-in", t14_pub_pem, "-outform", "DER"],
+            check=True,
+            capture_output=True,
+        ).stdout
+        t14_pub_sha = hashlib.sha256(t14_pub_der).hexdigest()
+
+        # ── T14: Lock records chosen release archive (`--from-source` vs prebuilt, #1651 + #1641) ──
         os.makedirs(os.path.join(repo_dir, "packages/pkg-prebuilt"), exist_ok=True)
         with open(os.path.join(repo_dir, "packages/pkg-prebuilt/quickpack.yaml"), "w") as f:
-            f.write("package:\n  name: pkg-prebuilt\n  version: 0.1.0\n  license: Apache-2.0\n")
+            f.write(
+                "package:\n"
+                "  name: pkg-prebuilt\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "bin:\n"
+                "  pkg-prebuilt-cli: zig-out/bin/pkg-prebuilt-cli\n"
+            )
         with open(os.path.join(repo_dir, "packages/pkg-prebuilt/LICENSE"), "w") as f:
             f.write("Apache License, Version 2.0\n")
         with open(os.path.join(repo_dir, "packages/pkg-prebuilt/origin.txt"), "w") as f:
@@ -1073,28 +1124,46 @@ def main():
         run_cmd(["git", "commit", "-m", "add pkg-prebuilt 0.1.0"], cwd=repo_dir)
         run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
 
-        sys_name = os.uname().sysname
-        mach_name = os.uname().machine
-        if sys_name == "Darwin" and mach_name == "arm64":
-            host_plat = "darwin-arm64"
-        elif mach_name in ("aarch64", "arm64"):
-            host_plat = "linux-arm64"
-        else:
-            host_plat = "linux-x86_64"
         pb_stage = os.path.join(work, "t14-prebuilt-stage")
         os.makedirs(pb_stage)
         with open(os.path.join(pb_stage, "quickpack.yaml"), "w") as f:
-            f.write("package:\n  name: pkg-prebuilt\n  version: 0.1.0\n  license: Apache-2.0\n")
+            f.write(
+                "package:\n"
+                "  name: pkg-prebuilt\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "bin:\n"
+                "  pkg-prebuilt-cli: zig-out/bin/pkg-prebuilt-cli\n"
+            )
         with open(os.path.join(pb_stage, "LICENSE"), "w") as f:
             f.write("Apache License, Version 2.0\n")
         with open(os.path.join(pb_stage, "origin.txt"), "w") as f:
             f.write("from-prebuilt-archive\n")
+        pb_bin_sha = compile_tiny_host_bin(os.path.join(pb_stage, "zig-out/bin/pkg-prebuilt-cli"))
         pb_tar = os.path.join(work, f"pkg-prebuilt-0.1.0-{host_plat}.tar.gz")
-        run_cmd(["tar", "-C", pb_stage, "-czf", pb_tar, "quickpack.yaml", "LICENSE", "origin.txt"])
+        run_cmd(["tar", "-C", pb_stage, "-czf", pb_tar, "quickpack.yaml", "LICENSE", "origin.txt", "zig-out/bin/pkg-prebuilt-cli"])
+        pb_meta = {
+            "schema": 1,
+            "kind": "prebuilt",
+            "os": host_os,
+            "arch": host_arch,
+            "binaries": [{"path": "zig-out/bin/pkg-prebuilt-cli", "sha256": pb_bin_sha}],
+        }
+        if host_os == "macos":
+            pb_meta["min_os"] = "15.0"
+        with open(pb_tar + ".meta.json", "w") as f:
+            json.dump(pb_meta, f)
+
+        rel_pem_t14 = os.path.join(work, "t14-stage-pem")
+        os.makedirs(rel_pem_t14, exist_ok=True)
+        rel_pem_t14_path = os.path.join(rel_pem_t14, "release.pem")
+        shutil.copyfile(t14_pub_pem, rel_pem_t14_path)
 
         run_cmd([
             qpk, "publish", "--apply", "--yes", "--package", "pkg-prebuilt",
+            "--sign-key", sign_priv,
             "--asset", pb_tar,
+            "--asset", rel_pem_t14_path,
         ], cwd=repo_dir, env=base_env)
 
         consumer_t14 = os.path.join(work, "consumer-t14")
@@ -1114,6 +1183,7 @@ def main():
             )
         t14_env = c_env.copy()
         t14_env["QUICKPACK_HOME"] = os.path.join(work, "t14-qpk-home")
+        t14_env["QPK_RELEASE_KEY_SHA256"] = t14_pub_sha
         os.makedirs(t14_env["QUICKPACK_HOME"], exist_ok=True)
 
         # 14a+14b: lock --from-source -> plain install & cold plain --frozen (fresh QUICKPACK_HOME) replay source archive!
@@ -1137,8 +1207,13 @@ def main():
         assert f"archive_name: pkg-prebuilt-0.1.0-{host_plat}.tar.gz" in t14_lock_pb, t14_lock_pb
         assert "archive_kind: prebuilt" in t14_lock_pb, t14_lock_pb
         shutil.rmtree(os.path.join(consumer_t14, ".quickpack"))
-        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+        r_pb_inst = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+        assert "ready-built for " in r_pb_inst.stderr, r_pb_inst.stderr
         assert open(os.path.join(consumer_t14, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-prebuilt-archive"
+        t14_receipt = open(os.path.join(consumer_t14, ".quickpack/.qpk-receipt")).read()
+        assert "build_mode: prebuilt" in t14_receipt, t14_receipt
+        assert f"prebuilt_asset: pkg-prebuilt-0.1.0-{host_plat}.tar.gz" in t14_receipt, t14_receipt
+        run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
 
         # Warm contradiction
         r_warm_c = run_cmd([qpk, "install", "--from-source", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env, check=False)
@@ -1213,6 +1288,255 @@ def main():
         run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_cold_env)
         assert open(os.path.join(consumer_t14, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-prebuilt-archive"
         print("PASS T14: lock remembers --from-source vs prebuilt, refuses contradicting flags with relock command, and preserves old-lock compatibility")
+
+        # ── T15 (#1641): publish --check negative matrix, zero-Zig empty-HOME install, signature & D2 fallback ──
+        # T15a: publish --check --asset negative checks (missing min_os on macOS, min_os on Linux,
+        #       undeclared extra binary, overlapping prebuilts, tampered binary SHA-256).
+        bad_meta_dir = os.path.join(work, "t15-neg")
+        os.makedirs(bad_meta_dir, exist_ok=True)
+        # 1. Missing min_os on macOS (or min_os on Linux) refused.
+        bad_minos_meta = os.path.join(bad_meta_dir, "bad-minos.meta.json")
+        with open(bad_minos_meta, "w") as f:
+            if host_os == "macos":
+                json.dump({"os": "macos", "arch": "arm64", "binaries": [{"path": "zig-out/bin/pkg-prebuilt-cli", "sha256": pb_bin_sha}]}, f)
+            else:
+                json.dump({"os": "linux", "arch": host_arch, "min_os": "6.0", "binaries": [{"path": "zig-out/bin/pkg-prebuilt-cli", "sha256": pb_bin_sha}]}, f)
+        r_bad_mo = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{pb_tar}={bad_minos_meta}"], cwd=repo_dir, env=base_env, check=False)
+        assert r_bad_mo.returncode != 0, "expected publish --check to refuse invalid min_os"
+
+        # 2. Tampered binary SHA-256 refused.
+        bad_sha_meta = os.path.join(bad_meta_dir, "bad-sha.meta.json")
+        m_bad_sha = dict(pb_meta)
+        m_bad_sha["binaries"] = [{"path": "zig-out/bin/pkg-prebuilt-cli", "sha256": "0" * 64}]
+        with open(bad_sha_meta, "w") as f:
+            json.dump(m_bad_sha, f)
+        r_bad_sha = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{pb_tar}={bad_sha_meta}"], cwd=repo_dir, env=base_env, check=False)
+        assert r_bad_sha.returncode != 0, "expected publish --check to refuse binary sha256 mismatch"
+
+        # 3. Undeclared extra native binary inside tarball refused (`unexpected-native-binary`).
+        sneaky_stage = os.path.join(bad_meta_dir, "sneaky-stage")
+        shutil.copytree(pb_stage, sneaky_stage)
+        shutil.copyfile(os.path.join(sneaky_stage, "zig-out/bin/pkg-prebuilt-cli"), os.path.join(sneaky_stage, "zig-out/bin/sneaky"))
+        sneaky_tar = os.path.join(bad_meta_dir, f"pkg-prebuilt-0.1.0-{host_plat}-sneaky.tar.gz")
+        run_cmd(["tar", "-C", sneaky_stage, "-czf", sneaky_tar, "quickpack.yaml", "LICENSE", "origin.txt", "zig-out/bin/pkg-prebuilt-cli", "zig-out/bin/sneaky"])
+        r_sneaky = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{sneaky_tar}={pb_tar}.meta.json"], cwd=repo_dir, env=base_env, check=False)
+        assert r_sneaky.returncode != 0 and "unexpected-native-binary" in r_sneaky.stderr, r_sneaky.stderr
+
+        # 4. Overlapping prebuilt assets refused by publish --check.
+        pb_tar_dup = os.path.join(bad_meta_dir, f"pkg-prebuilt-0.1.0-{host_plat}-dup.tar.gz")
+        shutil.copyfile(pb_tar, pb_tar_dup)
+        r_ov = run_cmd([
+            qpk, "publish", "--check", "--package", "pkg-prebuilt",
+            "--asset", f"{pb_tar}={pb_tar}.meta.json",
+            "--asset", f"{pb_tar_dup}={pb_tar}.meta.json",
+        ], cwd=repo_dir, env=base_env, check=False)
+        assert r_ov.returncode != 0 and "overlapping prebuilt assets" in r_ov.stderr, r_ov.stderr
+
+        # 4b. On macOS, Mach-O minos > claimed min_os refused by publish --check.
+        if host_os == "macos":
+            hi_stage = os.path.join(bad_meta_dir, "hi-minos-stage")
+            shutil.copytree(pb_stage, hi_stage)
+            hi_bin_sha = compile_tiny_host_bin(os.path.join(hi_stage, "zig-out/bin/pkg-prebuilt-cli"), min_macos="15.2")
+            hi_tar = os.path.join(bad_meta_dir, f"pkg-prebuilt-0.1.0-{host_plat}-himinos.tar.gz")
+            run_cmd(["tar", "-C", hi_stage, "-czf", hi_tar, "quickpack.yaml", "LICENSE", "origin.txt", "zig-out/bin/pkg-prebuilt-cli"])
+            hi_meta = dict(pb_meta)
+            hi_meta["min_os"] = "15.0"
+            hi_meta["binaries"] = [{"path": "zig-out/bin/pkg-prebuilt-cli", "sha256": hi_bin_sha}]
+            hi_meta_path = os.path.join(bad_meta_dir, "hi-minos.meta.json")
+            with open(hi_meta_path, "w") as f:
+                json.dump(hi_meta, f)
+            r_hi = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{hi_tar}={hi_meta_path}"], cwd=repo_dir, env=base_env, check=False)
+            assert r_hi.returncode != 0, "expected publish --check to refuse Mach-O minos 15.2 > min_os 15.0"
+
+        # 5. Valid publish --check --asset passes cleanly.
+        run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", pb_tar], cwd=repo_dir, env=base_env)
+
+        # T15b: Zero-Zig empty-$HOME install of a package with `scripts: build: zig build ...`
+        #       succeeds via signed prebuilt without Zig on PATH and without --allow-builds!
+        os.makedirs(os.path.join(repo_dir, "packages/pkg-zerozig"), exist_ok=True)
+        with open(os.path.join(repo_dir, "packages/pkg-zerozig/quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: pkg-zerozig\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "bin:\n"
+                "  pkg-zerozig: zig-out/bin/pkg-zerozig\n"
+                "scripts:\n"
+                "  build: zig build -Doptimize=ReleaseFast\n"
+            )
+        with open(os.path.join(repo_dir, "packages/pkg-zerozig/LICENSE"), "w") as f:
+            f.write("Apache License, Version 2.0\n")
+        with open(os.path.join(repo_dir, "packages/pkg-zerozig/build.zig"), "w") as f:
+            f.write("const std = @import(\"std\");\npub fn build(_: *std.Build) void {}\n")
+        with open(os.path.join(repo_dir, "packages/pkg-zerozig/src.txt"), "w") as f:
+            f.write("source-needs-zig\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-zerozig 0.1.0"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+
+        zz_stage = os.path.join(work, "t15-zerozig-stage")
+        os.makedirs(zz_stage)
+        shutil.copyfile(os.path.join(repo_dir, "packages/pkg-zerozig/quickpack.yaml"), os.path.join(zz_stage, "quickpack.yaml"))
+        shutil.copyfile(os.path.join(repo_dir, "packages/pkg-zerozig/LICENSE"), os.path.join(zz_stage, "LICENSE"))
+        zz_bin_sha = compile_tiny_host_bin(os.path.join(zz_stage, "zig-out/bin/pkg-zerozig"))
+        zz_tar = os.path.join(work, f"pkg-zerozig-0.1.0-{host_plat}.tar.gz")
+        run_cmd(["tar", "-C", zz_stage, "-czf", zz_tar, "quickpack.yaml", "LICENSE", "zig-out/bin/pkg-zerozig"])
+        zz_meta = {
+            "schema": 1,
+            "kind": "prebuilt",
+            "os": host_os,
+            "arch": host_arch,
+            "binaries": [{"path": "zig-out/bin/pkg-zerozig", "sha256": zz_bin_sha}],
+        }
+        if host_os == "macos":
+            zz_meta["min_os"] = "15.0"
+        with open(zz_tar + ".meta.json", "w") as f:
+            json.dump(zz_meta, f)
+
+        run_cmd([
+            qpk, "publish", "--apply", "--yes", "--package", "pkg-zerozig",
+            "--sign-key", sign_priv,
+            "--asset", zz_tar,
+            "--asset", rel_pem_t14_path,
+        ], cwd=repo_dir, env=base_env)
+
+        # Build a clean PATH containing git/curl/tar/openssl/sh but NO zig anywhere.
+        nozig_bin = os.path.join(work, "t15-nozig-bin")
+        os.makedirs(nozig_bin, exist_ok=True)
+        for tool_name in ("git", "curl", "tar", "gzip", "openssl", "cp", "sh"):
+            tp = shutil.which(tool_name)
+            if tp:
+                os.symlink(tp, os.path.join(nozig_bin, tool_name))
+        empty_home = os.path.join(work, "t15-empty-home")
+        os.makedirs(empty_home, exist_ok=True)
+        consumer_zz = os.path.join(work, "consumer-t15-zz")
+        os.makedirs(consumer_zz, exist_ok=True)
+        with open(os.path.join(consumer_zz, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-zz\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-zerozig:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-zerozig\n"
+                "    version: \"^0.1.0\"\n"
+            )
+        zz_env = c_env.copy()
+        zz_env["HOME"] = empty_home
+        zz_env["QUICKPACK_HOME"] = os.path.join(empty_home, ".quickpack")
+        zz_env["PATH"] = nozig_bin
+        zz_env["QPK_RELEASE_KEY_SHA256"] = t14_pub_sha
+        r_zz_lock = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_zz, env=zz_env)
+        assert "pkg-zerozig: ready-built for " in r_zz_lock.stderr, r_zz_lock.stderr
+        r_zz = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_zz, env=zz_env)
+        assert "pkg-zerozig: ready-built for " in r_zz.stderr, r_zz.stderr
+        assert os.path.isfile(os.path.join(consumer_zz, ".quickpack/libs/pkg-zerozig/zig-out/bin/pkg-zerozig"))
+        run_cmd([os.path.join(consumer_zz, ".quickpack/libs/pkg-zerozig/zig-out/bin/pkg-zerozig")])
+        run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=consumer_zz, env=zz_env)
+
+        # T15c: Third-party release WITHOUT pinned publisher key falls back to source (David's D2).
+        consumer_d2 = os.path.join(work, "consumer-t15-d2")
+        os.makedirs(consumer_d2, exist_ok=True)
+        shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(consumer_d2, "quickpack.yaml"))
+        d2_env = c_env.copy()
+        d2_env["HOME"] = empty_home
+        d2_env["QUICKPACK_HOME"] = os.path.join(work, "t15-d2-qpk-home")
+        d2_env.pop("QPK_RELEASE_KEY_SHA256", None)
+        d2_env.pop("QPK_RELEASE_KEY", None)
+        r_d2 = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_d2, env=d2_env)
+        assert "third-party ready-built package has no trusted publisher key" in r_d2.stderr, r_d2.stderr
+        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_d2, env=d2_env)
+        assert open(os.path.join(consumer_d2, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
+
+        # T15d: Tampered SHA256SUMS.sig on key-pinned release FAILS CLOSED (never silently builds over).
+        consumer_bad_sig = os.path.join(work, "consumer-t15-badsig")
+        os.makedirs(consumer_bad_sig, exist_ok=True)
+        shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(consumer_bad_sig, "quickpack.yaml"))
+        badsig_env = t14_env.copy()
+        badsig_env["QUICKPACK_HOME"] = os.path.join(work, "t15-badsig-qpk-home")
+        sig_file = state.releases["pkg-prebuilt-v0.1.0"]["assets"]["SHA256SUMS.sig"]
+        orig_sig = open(sig_file, "rb").read()
+        try:
+            with open(sig_file, "wb") as f:
+                f.write(bytes([orig_sig[0] ^ 0xff]) + orig_sig[1:])
+            r_bs = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_bad_sig, env=badsig_env, check=False)
+            assert r_bs.returncode != 0, "expected tampered SHA256SUMS.sig to fail closed"
+            assert "SHA256SUMS.sig verification failed" in r_bs.stderr, r_bs.stderr
+        finally:
+            with open(sig_file, "wb") as f:
+                f.write(orig_sig)
+
+        # T15e: Ambiguous release.json (2 matching prebuilts, validly signed) fails closed naming both assets.
+        consumer_amb = os.path.join(work, "consumer-t15-amb")
+        os.makedirs(consumer_amb, exist_ok=True)
+        shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(consumer_amb, "quickpack.yaml"))
+        amb_env = t14_env.copy()
+        amb_env["QUICKPACK_HOME"] = os.path.join(work, "t15-amb-qpk-home")
+        rel_json_file = state.releases["pkg-prebuilt-v0.1.0"]["assets"]["release.json"]
+        sums_file = state.releases["pkg-prebuilt-v0.1.0"]["assets"]["SHA256SUMS"]
+        orig_rel_json = open(rel_json_file, "rb").read()
+        orig_sums = open(sums_file, "rb").read()
+
+        def resign_release_json(obj):
+            raw = (json.dumps(obj, indent=2) + "\n").encode("utf-8")
+            with open(rel_json_file, "wb") as f:
+                f.write(raw)
+            new_rj_sha = hashlib.sha256(raw).hexdigest()
+            new_lines = []
+            for ln in orig_sums.decode("utf-8").splitlines():
+                if ln.endswith("  release.json"):
+                    new_lines.append(f"{new_rj_sha}  release.json")
+                else:
+                    new_lines.append(ln)
+            with open(sums_file, "wb") as f:
+                f.write(("\n".join(new_lines) + "\n").encode("utf-8"))
+            run_cmd(["openssl", "dgst", "-sha256", "-sign", sign_priv, "-out", sig_file, sums_file])
+
+        try:
+            rel_obj = json.loads(orig_rel_json.decode("utf-8"))
+            pb_entries = [a for a in rel_obj["assets"] if a.get("kind") == "prebuilt"]
+            assert len(pb_entries) == 1, rel_obj
+            dup_entry = dict(pb_entries[0])
+            dup_entry["name"] = "pkg-prebuilt-0.1.0-dup-match.tar.gz"
+            rel_obj["assets"].append(dup_entry)
+            resign_release_json(rel_obj)
+            r_amb = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_amb, env=amb_env, check=False)
+            assert r_amb.returncode != 0, "expected ambiguous prebuilts to fail closed"
+            assert pb_entries[0]["name"] in r_amb.stderr and dup_entry["name"] in r_amb.stderr, r_amb.stderr
+
+            # T15f: No matching prebuilt (different os, validly signed) prints one-line fallback note and builds/extracts source.
+            other_os = "linux" if host_os == "macos" else "macos"
+            rel_obj2 = json.loads(orig_rel_json.decode("utf-8"))
+            for a in rel_obj2["assets"]:
+                if a.get("kind") == "prebuilt":
+                    a["os"] = other_os
+                    if other_os == "linux":
+                        a.pop("min_os", None)
+                    else:
+                        a["min_os"] = "15.0"
+            resign_release_json(rel_obj2)
+            consumer_nomatch = os.path.join(work, "consumer-t15-nomatch")
+            os.makedirs(consumer_nomatch, exist_ok=True)
+            shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(consumer_nomatch, "quickpack.yaml"))
+            nm_env = t14_env.copy()
+            nm_env["QUICKPACK_HOME"] = os.path.join(work, "t15-nomatch-qpk-home")
+            r_nm = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_nomatch, env=nm_env)
+            assert "no ready-built package for this machine: building from source" in r_nm.stderr, r_nm.stderr
+            run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_nomatch, env=nm_env)
+            assert open(os.path.join(consumer_nomatch, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
+        finally:
+            with open(rel_json_file, "wb") as f:
+                f.write(orig_rel_json)
+            with open(sums_file, "wb") as f:
+                f.write(orig_sums)
+            with open(sig_file, "wb") as f:
+                f.write(orig_sig)
+
+        print("PASS T15 (#1641): publish --check negative matrix, zero-Zig empty-HOME ready-built install, D2 third-party fallback, tampered-sig & ambiguous fail-closed, and no-match source fallback")
 
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")

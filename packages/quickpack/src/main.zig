@@ -7,6 +7,7 @@ const backend_catalog = @import("backend_catalog");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const qsenv = @import("qsenv");
+const quickdevice = @import("quickdevice");
 const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
@@ -244,9 +245,11 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const effective_spec = expanded_short orelse spec_str;
 
     if (!no_install) {
-        const needs_zig = (short_entry != null and short_entry.?.requires_zig) or
+        const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
+        const is_github_candidate = (short_entry != null or std.mem.startsWith(u8, effective_spec, "github:") or std.mem.startsWith(u8, effective_spec, "backend:")) and !gh_api_off;
+        const needs_zig = ((short_entry != null and short_entry.?.requires_zig) or
             std.mem.startsWith(u8, effective_spec, "backend:") or
-            (explicit_build != null and zig_preflight.commandUsesZig(explicit_build.?));
+            (explicit_build != null and zig_preflight.commandUsesZig(explicit_build.?))) and !is_github_candidate;
         if (needs_zig) {
             const fb_bin = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
             defer if (fb_bin) |b| allocator.free(b);
@@ -470,6 +473,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = ctx.cli_env.buildPath(),
             .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
+            .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile),
             .explicit_global_dir = ctx.global_dir,
             .approval_remedy_global = user_scope_gdir != null,
         });
@@ -606,6 +610,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .home_env = ctx.cli_env.homeEnv(),
         .build_path = ctx.cli_env.buildPath(),
         .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
+        .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile),
     });
 
     if (keep_cache) {
@@ -897,6 +902,7 @@ fn runInstallWithGen(
     var rc = try target_context.resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), m, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
     const triple = rc.triple();
+    const prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile);
     recipe.printDeviceSummaryLine(triple, &rc.probe);
 
     var resolved_weight: ?fetcher.ResolvedDeclaredWeight = null;
@@ -970,8 +976,7 @@ fn runInstallWithGen(
                 allocator,
                 io,
                 fm.section,
-                triple.os,
-                triple.arch,
+                prebuilt_host,
                 opts.from_source,
                 ctx.cli_env.cfg.get(.qpk_github_api_url),
                 ctx.cli_env.toolEnv(),
@@ -1006,11 +1011,18 @@ fn runInstallWithGen(
     const fb_bin_dir = try home_env_mod.commandBinDirOptional(allocator, ctx.cli_env.homeEnv());
     defer if (fb_bin_dir) |b| allocator.free(b);
     if (effective_run_builds and resolved_weight == null) {
+        const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
+        const eager_github_zig = opts.from_source or gh_api_off;
+        if (needs_zig_preflight and !eager_github_zig) {
+            // Short-name `github:` installs may resolve to a ready-built archive that needs no Zig;
+            // `fetcher.zig` runs `ensurePinnedZig` immediately before building if it falls back to source (#1641).
+            needs_zig_preflight = false;
+        }
         if (!needs_zig_preflight) {
             if (filter_names.items.len > 0) {
                 for (filter_names.items) |fname| {
                     if (m.findDepConst(fname)) |dep| {
-                        if (depRequiresZigPreflight(dep)) {
+                        if (depRequiresZigPreflight(dep) and (dep.source != .github or eager_github_zig)) {
                             needs_zig_preflight = true;
                             break;
                         }
@@ -1019,7 +1031,7 @@ fn runInstallWithGen(
             } else {
                 for (m.deps.items) |*dep| {
                     if (!dep.matchesEndpoint(triple.backend)) continue;
-                    if (depRequiresZigPreflight(dep)) {
+                    if (depRequiresZigPreflight(dep) and (dep.source != .github or eager_github_zig)) {
                         needs_zig_preflight = true;
                         break;
                     }
@@ -1105,6 +1117,7 @@ fn runInstallWithGen(
             .build_path = augmented_build_path orelse ctx.cli_env.buildPath(),
             .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
             .from_source = opts.from_source,
+            .prebuilt_host = prebuilt_host,
             .legacy_v1 = lock_policy.legacy_v1,
             .explicit_global_dir = ctx.global_dir,
             .no_modify_path = opts.no_modify_path,
@@ -3242,6 +3255,16 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.debug.print("qpk publish: --asset requires --package <name> when publishing multiple packages\n", .{});
         return error.InvalidArgs;
     }
+    if (extra_assets.len > 0 and (check_only or tag_only)) {
+        try publish_release.validatePublishExtraAssets(
+            allocator,
+            io,
+            packages.items[0].name,
+            stage_dir,
+            extra_assets,
+            ctx.cli_env.toolEnv(),
+        );
+    }
 
     if (!check_only and !tag_only) {
         try publish_release.ensurePublishPreflight(
@@ -4261,6 +4284,20 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .script_shorthand => cmdRun,
         .patch_group, .skill_group, .store_group => unreachable,
     };
+}
+
+fn prebuiltHostFromCtx(
+    ctx: *const Ctx,
+    triple: manifest.TargetTriple,
+    profile: *const quickdevice.DeviceProfile,
+) release_fetch.PrebuiltHost {
+    return release_fetch.PrebuiltHost.fromProfile(
+        triple,
+        profile,
+        ctx.cli_env.cfg.get(.qpk_release_key),
+        ctx.cli_env.cfg.get(.qpk_release_key_sha256),
+        ctx.cli_env.homeEnv(),
+    );
 }
 
 fn depRequiresZigPreflight(dep: *const manifest.DepSpec) bool {

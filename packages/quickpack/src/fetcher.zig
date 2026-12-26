@@ -29,6 +29,7 @@ const tools = @import("tools.zig");
 const global_store = @import("global_store.zig");
 const receipt_mod = @import("receipt.zig");
 const release_fetch = @import("release_fetch.zig");
+const zig_preflight = @import("zig_preflight.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -62,6 +63,10 @@ pub const FetchError = error{
     ReservedEnvKey,
     HashMismatch,
     LockFlagConflict,
+    AmbiguousPrebuiltAsset,
+    InvalidReleaseSignature,
+    ZigToolchainMissing,
+    ZigVersionMismatch,
     UnpinnedDependency,
     UnpinnedLockEntry,
     UnboundEdge,
@@ -1173,6 +1178,8 @@ pub const InstallOptions = struct {
     github_api_url: ?[]const u8 = null,
     /// When true (`--from-source`), skip ready-built release archives and build from source (#1549).
     from_source: bool = false,
+    /// Optional host-match snapshot for `#1641` ready-built release selection & signature checks.
+    prebuilt_host: ?release_fetch.PrebuiltHost = null,
     /// Internal: tag bound during resolution (`bound.tag`) for release archive lookup (#1549).
     bound_tag: ?[]const u8 = null,
     /// Internal: locked release `tag` from snapshot (`LockEntry.tag`, #1549).
@@ -1710,16 +1717,27 @@ pub fn verifyLockedDigest(
         };
     } else blk_no_rec: {
         // Non-built entry (source-only or `no-build` section): `.qpk-receipt` MUST NOT override
-        // `prepared_sha256`. Any forged/unexpected receipt entry for this package fails closed.
+        // `prepared_sha256`. Only an exact matching `.prebuilt` receipt on an `archive_kind == .prebuilt`
+        // entry is accepted; any forged or mismatched receipt entry fails closed (#1272 + #1641).
         if (receipt_opt) |rec| {
             if (rec.find(entry.kind, entry.name)) |re| {
-                return .{
-                    .mismatch = .{
-                        .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
-                        .actual = re.built_tree_sha256,
-                        .section = section,
-                    },
-                };
+                const entry_allows_prebuilt = entry.archive_kind == .prebuilt or
+                    (entry.archive_kind == null and entry.archive_sha256 != null);
+                const valid_prebuilt_rec = entry_allows_prebuilt and
+                    re.build_mode == .prebuilt and
+                    std.ascii.eqlIgnoreCase(&re.prepared_sha256, expected_prepared) and
+                    std.ascii.eqlIgnoreCase(&re.built_tree_sha256, expected_prepared) and
+                    (entry.archive_name == null or (re.prebuilt_asset != null and std.mem.eql(u8, re.prebuilt_asset.?, entry.archive_name.?))) and
+                    (entry.archive_sha256 == null or (re.prebuilt_sha256 != null and std.ascii.eqlIgnoreCase(&re.prebuilt_sha256.?, entry.archive_sha256.?)));
+                if (!valid_prebuilt_rec) {
+                    return .{
+                        .mismatch = .{
+                            .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
+                            .actual = re.built_tree_sha256,
+                            .section = section,
+                        },
+                    };
+                }
             }
         }
         break :blk_no_rec expected_prepared;
@@ -2406,9 +2424,35 @@ fn mapReleaseFetchErr(err: release_fetch.Error) FetchError {
         release_fetch.Error.InsecureUrl => FetchError.InsecureUrl,
         release_fetch.Error.TagMoved => FetchError.RefMoved,
         release_fetch.Error.ArchiveDigestMismatch => FetchError.HashMismatch,
+        release_fetch.Error.AmbiguousPrebuiltAsset => FetchError.AmbiguousPrebuiltAsset,
+        release_fetch.Error.InvalidReleaseSignature => FetchError.InvalidReleaseSignature,
         release_fetch.Error.LockFlagConflict => FetchError.LockFlagConflict,
         release_fetch.Error.IoFailed => FetchError.IoFailed,
         release_fetch.Error.ReleasePageLimitExceeded, release_fetch.Error.InvalidReleaseMetadata, release_fetch.Error.CommandFailed => FetchError.CommandFailed,
+    };
+}
+
+fn effectivePrebuiltHost(options: InstallOptions, kind: manifest.DepKind) release_fetch.PrebuiltHost {
+    if (options.prebuilt_host) |ph| {
+        var next = ph.withPkgKind(kind);
+        if (next.os.len == 0) next.os = options.target_triple.os;
+        if (next.arch.len == 0) next.arch = options.target_triple.arch;
+        if (next.backend.len == 0) next.backend = options.target_triple.backend;
+        return next;
+    }
+    return .{
+        .os = options.target_triple.os,
+        .arch = options.target_triple.arch,
+        .backend = options.target_triple.backend,
+        .pkg_kind = kind,
+        .home_env = options.home_env,
+    };
+}
+
+fn buildCommandUsesZig(bcmd: manifest.BuildCommandView) bool {
+    return switch (bcmd) {
+        .shell => |s| zig_preflight.commandUsesZig(s),
+        .exec => |exec_parts| exec_parts.len > 0 and std.mem.eql(u8, std.fs.path.basename(exec_parts[0]), "zig"),
     };
 }
 
@@ -2419,8 +2463,7 @@ pub fn verifyFrozenSectionReleasePins(
     allocator: Allocator,
     io: std.Io,
     section: *const manifest.LockSection,
-    target_os: []const u8,
-    target_arch: []const u8,
+    prebuilt_host: release_fetch.PrebuiltHost,
     from_source: bool,
     api_base_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
@@ -2442,8 +2485,7 @@ pub fn verifyFrozenSectionReleasePins(
             slug,
             git_url,
             ls_out,
-            target_os,
-            target_arch,
+            prebuilt_host,
             from_source,
             api_base_opt,
             tool_env,
@@ -2459,6 +2501,7 @@ fn extractArchiveRootInStagingWithLimits(
     dep_name: []const u8,
     staging_parent: []const u8,
     limits: ArchiveLimits,
+    skip_paranoid_scan: bool,
 ) FetchError![64]u8 {
     const kind = detectArchiveKind(archive_path) orelse return FetchError.UnsupportedArchive;
 
@@ -2483,7 +2526,9 @@ fn extractArchiveRootInStagingWithLimits(
         .copy_dst = install_rel,
     });
     try admitTree(allocator, install_rel);
-    try runParanoidScan(allocator, install_rel, dep_name);
+    if (!skip_paranoid_scan) {
+        try runParanoidScan(allocator, install_rel, dep_name);
+    }
     return try sha256Path(allocator, install_rel);
 }
 
@@ -3693,6 +3738,9 @@ pub fn installDepWithOptions(
     var resolved_archive_sha256: ?[]u8 = null;
     errdefer if (resolved_archive_sha256) |h| allocator.free(h);
     var skip_build_prebuilt = false;
+    var prebuilt_asset_name: ?[]u8 = null;
+    defer if (prebuilt_asset_name) |s| allocator.free(s);
+    var prebuilt_asset_sha256: ?[64]u8 = null;
 
     var url_dest_file: ?[]u8 = null;
     defer if (url_dest_file) |df| allocator.free(df);
@@ -3765,7 +3813,29 @@ pub fn installDepWithOptions(
                             if (options.locked_archive_name) |lan| resolved_archive_name = try allocator.dupe(u8, lan);
                             resolved_archive_kind = options.locked_archive_kind;
                             if (options.locked_archive_sha256) |la| resolved_archive_sha256 = try allocator.dupe(u8, la);
-                            if (options.locked_archive_kind == .prebuilt) skip_build_prebuilt = true;
+                            if (options.locked_archive_kind == .prebuilt) {
+                                skip_build_prebuilt = true;
+                                if (options.locked_archive_name) |lan| {
+                                    prebuilt_asset_name = try allocator.dupe(u8, lan);
+                                    const os_lbl = if (std.mem.eql(u8, options.target_triple.os, "macos")) "darwin" else options.target_triple.os;
+                                    std.debug.print("qpk: {s}: ready-built for {s}-{s} (cached: {s})\n", .{
+                                        dep.name,
+                                        os_lbl,
+                                        options.target_triple.arch,
+                                        lan,
+                                    });
+                                } else {
+                                    const os_lbl = if (std.mem.eql(u8, options.target_triple.os, "macos")) "darwin" else options.target_triple.os;
+                                    std.debug.print("qpk: {s}: ready-built for {s}-{s} (cached)\n", .{
+                                        dep.name,
+                                        os_lbl,
+                                        options.target_triple.arch,
+                                    });
+                                }
+                                if (options.locked_archive_sha256) |las| {
+                                    if (las.len == 64) prebuilt_asset_sha256 = las[0..64].*;
+                                }
+                            }
                         },
                         .miss => {
                             try deleteRelTreeFsopen(allocator, install_rel);
@@ -3883,6 +3953,7 @@ pub fn installDepWithOptions(
                 const candidate_tag = eff_bound_tag orelse options.locked_tag;
                 if (candidate_tag) |tag_s| {
                     if (dep.repo) |slug| {
+                        const eff_host = effectivePrebuiltHost(options, dep.kind);
                         var sel_opt: ?release_fetch.SelectedReleaseArchive = null;
                         // Locked / replay installs (`!allow_resolution` with a locked tag) resolve
                         // directly from GitHub's release asset download URL with 0 API listing calls (#1549).
@@ -3893,8 +3964,7 @@ pub fn installDepWithOptions(
                                 slug,
                                 tag_s,
                                 expected.slice(),
-                                options.target_triple.os,
-                                options.target_triple.arch,
+                                eff_host,
                                 options.from_source,
                                 options.locked_archive_name,
                                 dep.name,
@@ -3916,11 +3986,12 @@ pub fn installDepWithOptions(
                                     sel_opt = release_fetch.resolveVerifiedArchiveForRelease(
                                         allocator,
                                         io,
+                                        slug,
                                         rel,
                                         expected.slice(),
-                                        options.target_triple.os,
-                                        options.target_triple.arch,
+                                        eff_host,
                                         options.from_source,
+                                        options.github_api_url,
                                         options.tool_env,
                                     ) catch |err| return mapReleaseFetchErr(err);
                                     break;
@@ -3929,6 +4000,9 @@ pub fn installDepWithOptions(
                         }
                         if (sel_opt) |*sel| {
                             defer sel.deinit(allocator);
+                            if (sel.selection_note.len > 0) {
+                                std.debug.print("qpk: {s}: {s}\n", .{ dep.name, sel.selection_note });
+                            }
                             if (!options.allow_resolution) {
                                 if (options.locked_archive_sha256) |locked_ash| {
                                     if (!std.ascii.eqlIgnoreCase(&sel.sha256, locked_ash)) {
@@ -3954,7 +4028,46 @@ pub fn installDepWithOptions(
                                 dep.name,
                                 staging_parent,
                                 archiveLimitsFor(dep),
+                                sel.is_prebuilt,
                             );
+                            if (sel.is_prebuilt) {
+                                // Gate 3 (#1641): manifest-bound binary allowlist + per-binary SHA-256 +
+                                // Mach-O/ELF header checks + full qpk scan with NativeTrust restricted
+                                // strictly to the declared binary set. Any failure refuses (never falls back).
+                                var pb_m = (dep_manifest.loadDepManifestAt(allocator, io, install_rel) catch |err| switch (err) {
+                                    error.OutOfMemory => return FetchError.OutOfMemory,
+                                    else => {
+                                        std.debug.print("qpk: ready-built archive for '{s}' has invalid quickpack.yaml\n", .{dep.name});
+                                        return FetchError.SecurityScanFailed;
+                                    },
+                                }) orelse {
+                                    std.debug.print("qpk: ready-built archive for '{s}' is missing quickpack.yaml\n", .{dep.name});
+                                    return FetchError.SecurityScanFailed;
+                                };
+                                defer pb_m.deinit();
+                                const max_minos_opt: ?[]const u8 = if (eff_host.os_version.len > 0)
+                                    eff_host.os_version
+                                else
+                                    sel.min_os;
+                                release_fetch.verifyPrebuiltTreeAgainstManifest(
+                                    allocator,
+                                    install_rel,
+                                    &pb_m,
+                                    sel.os orelse options.target_triple.os,
+                                    sel.arch orelse options.target_triple.arch,
+                                    sel.backend,
+                                    max_minos_opt,
+                                    sel.binaries,
+                                    dep.name,
+                                ) catch |err| return switch (err) {
+                                    release_fetch.Error.OutOfMemory => FetchError.OutOfMemory,
+                                    release_fetch.Error.ArchiveDigestMismatch => FetchError.HashMismatch,
+                                    release_fetch.Error.IoFailed => FetchError.IoFailed,
+                                    else => FetchError.SecurityScanFailed,
+                                };
+                                prebuilt_asset_name = try allocator.dupe(u8, sel.asset_name);
+                                prebuilt_asset_sha256 = sel.sha256;
+                            }
                             resolved_commit = try lowerHexAlloc(allocator, expected.slice());
                             resolved = try depNormalizedLocationAlloc(allocator, dep);
                             // Write new `tag`/`archive_*` fields only during resolution (`lock`/`update`)
@@ -4221,7 +4334,7 @@ pub fn installDepWithOptions(
     const real_install = try realpathAlloc(allocator, install_rel);
     defer allocator.free(real_install);
     try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
-    if (!cloned_from_src_store) {
+    if (!cloned_from_src_store and !skip_build_prebuilt) {
         try runParanoidScan(allocator, install_rel, dep.name);
     }
 
@@ -4605,6 +4718,15 @@ pub fn installDepWithOptions(
                     }
                     return FetchError.StoreMiss;
                 }
+                if (buildCommandUsesZig(bcmd)) {
+                    const fb_bin = try home_env_mod.commandBinDirOptional(allocator, options.home_env);
+                    defer if (fb_bin) |b| allocator.free(b);
+                    _ = zig_preflight.ensurePinnedZig(allocator, io, options.tool_env, fb_bin) catch |err| return switch (err) {
+                        zig_preflight.Error.OutOfMemory => FetchError.OutOfMemory,
+                        zig_preflight.Error.ZigToolchainMissing => FetchError.ZigToolchainMissing,
+                        zig_preflight.Error.ZigVersionMismatch => FetchError.ZigVersionMismatch,
+                    };
+                }
                 // Isolated scratch build (#1315 item 3 Option A / #1272): run `build_cmd`
                 // inside a disposable `build_work` directory, admit it, copy admitted files
                 // into a fresh `build_clean` directory that the build process (and any detached
@@ -4775,6 +4897,12 @@ pub fn installDepWithOptions(
         };
         if (options.stage_receipt) |rec| {
             try rec.upsert(dep.kind, slot_name, bkey, prepared, built_digest);
+        }
+    } else if (skip_build_prebuilt and prebuilt_asset_name != null and prebuilt_asset_sha256 != null) {
+        if (options.stage_receipt) |rec| {
+            const slot_name = options.store_name orelse dep.name;
+            const pb_sha = prebuilt_asset_sha256.?;
+            try rec.upsertPrebuilt(dep.kind, slot_name, pb_sha, prepared, prepared, prebuilt_asset_name.?, pb_sha);
         }
     } else {
         if (options.stage_receipt) |rec| {
@@ -6049,6 +6177,7 @@ const GraphResolver = struct {
                     .locked_adapter = locked_adapter,
                     .github_api_url = self.options.github_api_url,
                     .from_source = self.options.from_source,
+                    .prebuilt_host = self.options.prebuilt_host,
                     .bound_tag = bound.tag,
                     .locked_tag = locked_tag,
                     .locked_archive_name = locked_archive_name,
@@ -6154,6 +6283,7 @@ const GraphResolver = struct {
                     .locked_adapter = locked_adapter,
                     .github_api_url = self.options.github_api_url,
                     .from_source = self.options.from_source,
+                    .prebuilt_host = self.options.prebuilt_host,
                     .bound_tag = bound.tag,
                     .locked_tag = locked_tag,
                     .locked_archive_name = locked_archive_name,
@@ -9066,7 +9196,17 @@ pub fn installTransactional(
         while (ri > 0) {
             ri -= 1;
             const re = &stage_receipt.entries.items[ri];
-            const still_built = blk_p: {
+            const still_valid = blk_p: {
+                if (re.build_mode == .prebuilt) {
+                    for (working_lock.entries.items) |*we| {
+                        const allows_pb = we.archive_kind == .prebuilt or
+                            (we.archive_kind == null and we.archive_sha256 != null);
+                        if (!we.built and allows_pb and we.kind == re.kind and std.mem.eql(u8, we.name, re.name)) {
+                            break :blk_p true;
+                        }
+                    }
+                    break :blk_p false;
+                }
                 if (!section_mode.allowsBuilds()) break :blk_p false;
                 if (stage_started_clean and !opts.run_builds) break :blk_p false;
                 for (working_lock.entries.items) |*we| {
@@ -9074,7 +9214,7 @@ pub fn installTransactional(
                 }
                 break :blk_p false;
             };
-            if (!still_built) {
+            if (!still_valid) {
                 var removed = stage_receipt.entries.orderedRemove(ri);
                 removed.deinit(allocator);
             }
@@ -11326,7 +11466,7 @@ test "error-path: openGenerationWrite, openGenerationRead, recoverProject, recon
             }
             _ = try recoverProject(a, io_h, .{}, null);
             _ = try reconcileUserScopeFromLiveStore(a, io_h, .{}, null, false);
-            if (extractArchiveRootInStagingWithLimits(a, io_h, "missing.unknown", "out", "demo", ".staging", .{})) |_| {} else |err| {
+            if (extractArchiveRootInStagingWithLimits(a, io_h, "missing.unknown", "out", "demo", ".staging", .{}, false)) |_| {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
             var empty_sec: manifest.LockSection = .{
@@ -11335,7 +11475,7 @@ test "error-path: openGenerationWrite, openGenerationRead, recoverProject, recon
                 .os = @constCast("macos"),
                 .arch = @constCast("arm64"),
             };
-            try verifyFrozenSectionReleasePins(a, io_h, &empty_sec, "macos", "arm64", false, null, .{});
+            try verifyFrozenSectionReleasePins(a, io_h, &empty_sec, .{ .os = "macos", .arch = "arm64", .backend = "cpu" }, false, null, .{});
         }
     }.runAll, .{io});
     try std.testing.expect(runs >= 2);
