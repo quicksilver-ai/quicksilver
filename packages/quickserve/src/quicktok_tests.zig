@@ -676,8 +676,10 @@ const ThinkEngineState = struct {
     finish_reason: qe.Reason = .stop,
     finish_details: ?[]const u8 = null,
     caps_tool_gate: bool = false,
+    caps_prefix_cache: bool = false,
     mu: std.Io.Mutex = .init,
     last_prompt: ?[]u32 = null,
+    last_history_len: u32 = 0,
     saw_tool_gate: bool = false,
     last_tool_gate_opener: ?[]u32 = null,
     last_tool_gate_think_end: u32 = qe.no_token,
@@ -699,7 +701,7 @@ fn thinkOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?
     info.* = .{
         .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, "qwen4-test"),
         .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "0.1"),
-        .caps = .{ .logprobs = true, .tool_gate = st.caps_tool_gate },
+        .caps = .{ .logprobs = true, .tool_gate = st.caps_tool_gate, .prefix_cache = st.caps_prefix_cache },
         .threading = .own_thread,
         .context_window = 512,
         .max_concurrent = 4,
@@ -722,6 +724,7 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
     st.mu.lockUncancelable(st.io);
     if (st.last_prompt) |prev| st.gpa.free(prev);
     st.last_prompt = st.gpa.dupe(u32, prompt) catch null;
+    st.last_history_len = req.cache.history_len;
     if (st.last_tool_gate_opener) |prev| st.gpa.free(prev);
     st.last_tool_gate_opener = null;
     st.last_tool_gate_think_end = qe.no_token;
@@ -2259,6 +2262,138 @@ fn collectToolChatSse(gpa: Allocator, sse_body: []const u8) !CollectedToolSse {
         .data_chunks = data_chunks,
         .saw_done = saw_done,
     };
+}
+
+const HistoryServer = struct {
+    st: ThinkEngineState,
+    qt_tok: qt.Tokenizer,
+    qt_tpl: qt.Template,
+    host: qs.EngineHost,
+    tok: qs.Tokenizer,
+    chat_tpl: qs.ChatTemplate,
+    quiet_sink: qs.diag.LogSink,
+    srv: qs.HttpServer,
+    thread: std.Thread,
+
+    /// The test starts `thread` itself.
+    fn open(self: *HistoryServer, gpa: Allocator, io: std.Io, template: []const u8, prefix_cache: bool) !void {
+        self.qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, TOOL_CALLS_TOKENIZER_JSON);
+        errdefer self.qt_tok.deinit();
+        self.qt_tpl = try qt.Template.open(gpa, template, null);
+        errdefer self.qt_tpl.deinit();
+        // </think> then "H"
+        self.st = .{ .gpa = gpa, .io = io, .emit_batches = &.{&.{ 4, 48 }}, .caps_prefix_cache = prefix_cache };
+        g_think_state = &self.st;
+        errdefer g_think_state = null;
+        self.host = try qs.EngineHost.open(gpa, &think_engine_table, .{ .model_dir = "m", .served_model_name = "qwen4-test" }, 1700000000, null);
+        errdefer self.host.close();
+        self.tok = qs.Tokenizer.initQuicktok(&self.qt_tok);
+        errdefer self.tok.deinit();
+        self.chat_tpl = qs.ChatTemplate.initQuicktok(&self.qt_tpl, null);
+        self.quiet_sink = qs.diag.LogSink.discard();
+        self.srv = try qs.HttpServer.bind(gpa, io, &self.host, &self.tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &self.chat_tpl },
+            .diag_sink = &self.quiet_sink,
+        });
+    }
+
+    fn stop(self: *HistoryServer) void {
+        self.srv.stop();
+        self.thread.join();
+        self.srv.deinit();
+        self.tok.deinit();
+        self.host.close();
+        g_think_state = null;
+        self.st.deinit();
+        self.qt_tpl.deinit();
+        self.qt_tok.deinit();
+    }
+
+    const Seen = struct { prompt: []u32, history_len: u32 };
+
+    /// Posts `body` and returns what the engine received. The caller frees `prompt`.
+    fn post(self: *HistoryServer, path: []const u8, body: []const u8) !Seen {
+        var r = try postJson(self.st.gpa, self.st.io, self.srv.boundPort(), path, body);
+        defer r.deinit(self.st.gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        self.st.mu.lockUncancelable(self.st.io);
+        defer self.st.mu.unlock(self.st.io);
+        return .{
+            .prompt = try self.st.gpa.dupe(u32, self.st.last_prompt orelse return error.TestUnexpectedResult),
+            .history_len = self.st.last_history_len,
+        };
+    }
+};
+
+test "quickserve+quicktok: chat sends the part of the prompt that the next turn repeats as history_len" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The generation prompt opens <think>. The next turn shows the reply without its thinking.
+    var s: HistoryServer = undefined;
+    try s.open(gpa, io, QWEN_XML_TOOL_TEMPLATE, true);
+    s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+    defer s.stop();
+
+    const tools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get\",\"parameters\":{\"type\":\"object\"}}}]";
+    // <|im_start|> a s s i s t a n t \n <think> (`{%- endif` removes the last \n)
+    const generation_prompt_tokens = 12;
+
+    for ([_][]const u8{ "", tools }) |extra| {
+        const b1 = try std.fmt.allocPrint(gpa, "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hi\"}}]{s}}}", .{extra});
+        defer gpa.free(b1);
+        const t1 = try s.post("/v1/chat/completions", b1);
+        defer gpa.free(t1.prompt);
+        try std.testing.expectEqual(t1.prompt.len - generation_prompt_tokens, t1.history_len);
+
+        const b2 = try std.fmt.allocPrint(gpa, "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hi\"}}," ++
+            "{{\"role\":\"assistant\",\"reasoning_content\":\"hm\",\"content\":\"H\"}},{{\"role\":\"user\",\"content\":\"more\"}}]{s}}}", .{extra});
+        defer gpa.free(b2);
+        const t2 = try s.post("/v1/chat/completions", b2);
+        defer gpa.free(t2.prompt);
+        try std.testing.expect(std.mem.startsWith(u32, t2.prompt, t1.prompt[0..t1.history_len]));
+        // The whole first prompt is not repeated: the thinking is gone.
+        try std.testing.expect(!std.mem.startsWith(u32, t2.prompt, t1.prompt));
+        try std.testing.expectEqual(t2.prompt.len - generation_prompt_tokens, t2.history_len);
+    }
+
+    // The client turned the generation prompt off, so there is no second text to compare with.
+    const off = try s.post("/v1/chat/completions", "{\"model\":\"qwen4-test\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"add_generation_prompt\":false}");
+    defer gpa.free(off.prompt);
+    try std.testing.expectEqual(@as(u32, 0), off.history_len);
+
+    const plain = try s.post("/v1/completions", "{\"model\":\"qwen4-test\",\"prompt\":\"Hi\"}");
+    defer gpa.free(plain.prompt);
+    try std.testing.expectEqual(@as(u32, 0), plain.history_len);
+}
+
+test "quickserve+quicktok: history_len stays 0 when the template or the engine gives no shared start" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const body = "{\"model\":\"qwen4-test\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+
+    const cases = [_]struct { template: []const u8, prefix_cache: bool }{
+        // The two texts differ before the last message.
+        .{ .template = "{% if add_generation_prompt %}A{% else %}B{% endif %}" ++ QWEN_XML_TOOL_TEMPLATE, .prefix_cache = true },
+        // The template refuses to run without a generation prompt. The request still works.
+        .{ .template = "{% if not add_generation_prompt %}{{ raise_exception('no') }}{% endif %}" ++ QWEN_XML_TOOL_TEMPLATE, .prefix_cache = true },
+        // The template has no generation prompt.
+        .{ .template = "{% for m in messages %}{{ m.content }}{% endfor %}", .prefix_cache = true },
+        // The engine has no prefix cache.
+        .{ .template = QWEN_XML_TOOL_TEMPLATE, .prefix_cache = false },
+    };
+    for (cases) |c| {
+        var s: HistoryServer = undefined;
+        try s.open(gpa, io, c.template, c.prefix_cache);
+        s.thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&s.srv});
+        defer s.stop();
+        const seen = try s.post("/v1/chat/completions", body);
+        defer gpa.free(seen.prompt);
+        try std.testing.expect(seen.prompt.len > 0);
+        try std.testing.expectEqual(@as(u32, 0), seen.history_len);
+    }
 }
 
 test "quickserve+quicktok (#1668): structured tool_calls (non-stream + SSE parity), schema coercion, parallel_tool_calls, finish_reason, and zero-overhead no-tools fast path" {
