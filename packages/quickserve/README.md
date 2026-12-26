@@ -139,6 +139,7 @@ When a request fails, the body contains an `error` object with a message:
 | 401 | The API key is missing or wrong. |
 | 404 | The `model` field does not name the loaded model, or the route does not exist. |
 | 405 | The route does not accept this HTTP method. |
+| 408 | The request line and headers took more than 30 seconds to arrive, or the body stopped for more than 60 seconds. `qsrv` closes the connection. A new connection that sends nothing for 30 seconds, or a kept-alive connection that sends no next request for 60 seconds, is closed without a response. |
 | 413 | The body is larger than `--max-body-bytes`, by default 4 MiB. |
 | 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
 | 429 | The queue of the engine is full. Send the request again later. |
