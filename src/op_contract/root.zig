@@ -485,6 +485,13 @@ pub fn takeLimitRefusal() ?LimitRefusal {
     return last_limit_refusal;
 }
 
+/// Refuses a count that the kernel cannot index, and keeps both numbers for the message.
+pub fn checkCount(count: u64, limit: u64) error{ElementLimitExceeded}!void {
+    if (count <= limit) return;
+    last_limit_refusal = .{ .count = count, .limit = limit };
+    return error.ElementLimitExceeded;
+}
+
 /// Full declarative contract for one public GPU op (no defaults except `index`).
 pub fn OpContract(comptime Arg: type, comptime Route: type, comptime Scalars: type, comptime Dims: type) type {
     return struct {
@@ -998,11 +1005,7 @@ pub fn validate(
     inline for (arg_vals, 0..) |arg, i| {
         if (facts.get(arg)) |f| {
             const sp = try computeSpanWithLimit(f, std.math.maxInt(u64));
-            const n = rule.count(f, sp.elems);
-            if (n > rule.width.limit()) {
-                last_limit_refusal = .{ .count = n, .limit = rule.width.limit() };
-                return Error.ElementLimitExceeded;
-            }
+            try checkCount(rule.count(f, sp.elems), rule.width.limit());
             spans[i] = sp;
         }
     }
