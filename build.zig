@@ -214,6 +214,7 @@ const CoreModules = struct {
     generated_metal_units: *std.Build.Module,
     metal_flatten: *std.Build.Module,
     math_mode: *std.Build.Module,
+    qs_nonfinite_lint: *std.Build.Module,
     metal_units: *std.Build.Module,
     metal_units_host: ?*std.Build.Module,
     test_quickgroup_fusion_msl: *std.Build.Module,
@@ -278,6 +279,7 @@ const CoreModules = struct {
             self.generated_metal_units,
             self.metal_flatten,
             self.math_mode,
+            self.qs_nonfinite_lint,
             self.metal_units,
             self.qs_metal_c,
             self.precompiled_metallibs,
@@ -560,6 +562,16 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         b.addModule("math_mode", math_mode_create)
     else
         b.createModule(math_mode_create);
+
+    const qs_nonfinite_lint_create: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("src/metal/nonfinite_lint.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    };
+    const qs_nonfinite_lint_mod = if (opts.export_modules)
+        b.addModule("qs_nonfinite_lint", qs_nonfinite_lint_create)
+    else
+        b.createModule(qs_nonfinite_lint_create);
 
     const metal_units_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/metal_units.zig"),
@@ -960,6 +972,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
             .{ .name = "mlx_stock_metal", .module = mlx_stock_metal_mod },
             .{ .name = "math_mode", .module = math_mode_mod },
+            .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
             .{ .name = "metal_units", .module = metal_units_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
             .{ .name = "precompiled_metallibs", .module = precompiled_mod },
@@ -1029,6 +1042,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_nax", .module = kg_nax_mod },
                 .{ .name = "mlx_stock_metal", .module = mlx_stock_metal_mod },
                 .{ .name = "math_mode", .module = math_mode_mod },
+                .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
                 .{ .name = "metal_units", .module = test_metal_units_mod },
                 .{ .name = "qs_metal_c", .module = qs_metal_c_test },
                 .{ .name = "precompiled_metallibs", .module = test_precompiled_mod },
@@ -1086,6 +1100,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .generated_metal_units = generated_metal_units_mod,
         .metal_flatten = metal_flatten_mod,
         .math_mode = math_mode_mod,
+        .qs_nonfinite_lint = qs_nonfinite_lint_mod,
         .metal_units = metal_units_mod,
         .metal_units_host = metal_units_host_opt,
         .test_quickgroup_fusion_msl = test_kg_fusion_msl_mod,
@@ -2166,6 +2181,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug, // it runs for seconds, once: in release mode the compile takes longer than it saves
         .imports = &.{
             .{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod },
+            .{ .name = "qs_nonfinite_lint", .module = core_host.qs_nonfinite_lint },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
@@ -2174,6 +2190,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_ops", .module = core_host.quickgroup_ops },
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
+    });
+    kg_fusion_gen_mod.addAnonymousImport("qs_nonfinite_h", .{
+        .root_source_file = b.path("src/metal/qs_nonfinite.h"),
     });
     kg_fusion_gen_mod.addAnonymousImport("mlx_compiled_prelude", .{
         .root_source_file = kernel_units_gen.out_dir.path(b, "compiled_jit_preamble.metal"),
@@ -3884,6 +3903,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "semver", .module = semver_host_mod },
                 .{ .name = "manifest_schema", .module = manifest_schema_host_mod },
                 .{ .name = "quickgroup_common_header", .module = core.quickgroup_common_header_host.? },
+                .{ .name = "qs_nonfinite_lint", .module = core_host.qs_nonfinite_lint },
                 .{ .name = "metal_units", .module = core.test_metal_units_host.? },
             },
         };
@@ -3924,17 +3944,53 @@ pub fn build(b: *std.Build) void {
         }
         const kg_check_tests = addQsTest(b, "kernel-groups-check-unit-test", kg_check_mod, filters);
         const run_kg_check_tests = b.addRunArtifact(kg_check_tests);
+        const nonfinite_lint_tests = addQsTest(b, "nonfinite-lint-unit-test", core_host.qs_nonfinite_lint, filters);
+        const run_nonfinite_lint_tests = b.addRunArtifact(nonfinite_lint_tests);
+
+        // Host C++14 bit-exact tests for `src/metal/qs_nonfinite.h` under both strict IEEE and aggressive FP flags.
+        const nf_host_safe_mod = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libcpp = true,
+        });
+        nf_host_safe_mod.addIncludePath(b.path("src/metal"));
+        nf_host_safe_mod.addCSourceFile(.{
+            .file = b.path("src/metal/qs_nonfinite_host_test.cpp"),
+            .flags = &.{ "-std=c++14", "-O2", "-Wall", "-Wextra", "-Werror" },
+        });
+        const run_nf_host_safe = b.addRunArtifact(b.addExecutable(.{
+            .name = "qs-nonfinite-host-safe-test",
+            .root_module = nf_host_safe_mod,
+        }));
+
+        const nf_host_fast_mod = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libcpp = true,
+        });
+        nf_host_fast_mod.addIncludePath(b.path("src/metal"));
+        nf_host_fast_mod.addCSourceFile(.{
+            .file = b.path("src/metal/qs_nonfinite_host_test.cpp"),
+            .flags = &.{ "-std=c++14", "-O2", "-fno-honor-nans", "-fno-honor-infinities", "-fassociative-math", "-freciprocal-math", "-Wall", "-Wextra", "-Werror" },
+        });
+        const run_nf_host_fast = b.addRunArtifact(b.addExecutable(.{
+            .name = "qs-nonfinite-host-fast-test",
+            .root_module = nf_host_fast_mod,
+        }));
 
         const pkg_deps_step = b.step(
             "package-deps-check",
-            "Verify repo-wide package-graph invariants (A1-A3) and kernel-group invariants (R1-R5) (#905)",
+            "Verify repo-wide package-graph invariants (A1-A3) and kernel-group invariants (R1-R6) (#905)",
         );
         pkg_deps_step.dependOn(&run_kg_check.step);
         pkg_deps_step.dependOn(&run_kg_check_tests.step);
+        pkg_deps_step.dependOn(&run_nonfinite_lint_tests.step);
+        pkg_deps_step.dependOn(&run_nf_host_safe.step);
+        pkg_deps_step.dependOn(&run_nf_host_fast.step);
 
         const kg_check_step = b.step(
             "kernel-groups-check",
-            "Verify kernel-group unit lists (R1), backends.tsv (R2), metal_units modes (R2b), endpoints (R3), manifest deps/cycles (R4), and package graph (A1-A3)",
+            "Verify kernel-group unit lists (R1), backends.tsv (R2), metal_units modes (R2b), endpoints (R3), manifest deps/cycles (R4), hw trig (R5), non-finite lint (R6), and package graph (A1-A3)",
         );
         kg_check_step.dependOn(pkg_deps_step);
         // The rules that a new file breaks most often are these and zigcheck's: one command before a push runs both.
@@ -3985,6 +4041,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
+    kg_fusion_zo_mod.addAnonymousImport("qs_nonfinite_h", .{
+        .root_source_file = b.path("src/metal/qs_nonfinite.h"),
+    });
     const kg_fusion_zo_exe = b.addExecutable(.{
         .name = "qs-fusion-zero-overhead",
         .root_module = kg_fusion_zo_mod,
@@ -4009,6 +4068,7 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
     });
     kg_fusion_cpp_mod.addIncludePath(b.path("packages/groups/common/include"));
+    kg_fusion_cpp_mod.addIncludePath(b.path("src/metal"));
     kg_fusion_cpp_mod.addIncludePath(gen_hdr_dir);
     inline for (KERNEL_GROUPS) |kg| {
         comptime var umbrella_src: []const u8 = "// SPDX-License-Identifier: Apache-2.0\n// AUTO-GENERATED umbrella header for " ++ kg.name ++ ".\n#pragma once\n";
