@@ -5141,6 +5141,7 @@ test "encoder: commitAsync post-promotion failure retires CmdState so phase is n
             }
             fn streamRelease(_: *anyopaque) void {}
             fn bufAlloc(_: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
+                if (len > fake_buf_mem.len) return Error.OutOfMemory;
                 return .{ .raw = @ptrCast(&fake_buf_mem[0]), .host_ptr = &fake_buf_mem, .len = len, .domain = domain };
             }
             fn bufRelease(_: *anyopaque) void {}

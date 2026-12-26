@@ -10507,6 +10507,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
         var buf_released: usize = 0;
 
         fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            if (len > backing.len) return qs.Error.OutOfMemory;
             return .{
                 .raw = @ptrCast(&backing[0]),
                 .host_ptr = if (domain == .unified_shared) @ptrCast(&backing[0]) else null,
@@ -11674,21 +11675,29 @@ test "residency #554: HoldContext residency budget, MemPool idle unwiring, memor
     //    hold MUST NOT be unwired by idle residency trimming, while a sole-idle slab IS unwired.
     _ = try res_led.setWiredLimit(4 * SLAB);
     hc.syncWiredToLedger();
-    const pb_busy = try pool.acquireExactIdle(SLAB);
+    // Slabs of a size class: the pool keeps them, so their holds live until `pool.deinit()`. Both are
+    // checked out before the first goes back, so the second is not a reuse of the first.
+    const pb_busy = try pool.acquireForGpu(SLAB);
     defer std.heap.c_allocator.free(pb_busy.buf.ptr.?[0..pb_busy.buf.len]);
+    const pb_idle_victim = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb_idle_victim.buf.ptr.?[0..pb_idle_victim.buf.len]);
     try std.testing.expect(pb_busy.buf.isWired());
+    try std.testing.expect(pb_idle_victim.buf.isWired());
     const busy_hold = pb_busy.buf.ownerHold().?;
     var busy_hl: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
     errdefer busy_hl.releaseAllOpen();
     try busy_hl.appendOpen(busy_hold);
     pool.release(pb_busy); // back in bucket, but still has open_holds == 1 (not sole-idle)
-    const pb_idle_victim = try pool.acquireExactIdle(SLAB);
-    defer std.heap.c_allocator.free(pb_idle_victim.buf.ptr.?[0..pb_idle_victim.buf.len]);
-    try std.testing.expect(pb_idle_victim.buf.isWired());
     pool.release(pb_idle_victim); // sole-idle in bucket
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), pool.pooledBytes());
 
+    const removes_before_trim = FakeRes.removes.load(.acquire);
+    const wired_before_trim = hc.wiredBytes();
     pool.trimResidencyToLimit(0);
-    // Only the sole-idle slab unwired; busy pooled slab (`SLAB`) and checked-out `pb4` (`SLAB`) remain resident.
+    // Only the sole-idle slab is unwired; the busy slab and the checked-out ones stay resident.
+    try std.testing.expectEqual(removes_before_trim + 1, FakeRes.removes.load(.acquire));
+    try std.testing.expectEqual(wired_before_trim - SLAB, hc.wiredBytes());
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), pool.pooledBytes());
     try std.testing.expect(pb_busy.buf.isWired());
     try std.testing.expect(!pb_idle_victim.buf.isWired());
     busy_hl.releaseAllOpen();
@@ -19116,7 +19125,7 @@ test "#1477 prewarm: foreground compile backoff, immediate stop cancellation, an
 
         fn waitIdle() void {
             var spins: usize = 0;
-            while (pw.activeWorkerCount() > 0 and spins < 500) : (spins += 1) {
+            while (pw.activeWorkerCount() > 0 and spins < 120_000) : (spins += 1) {
                 var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
                 _ = std.c.nanosleep(&ts, null);
             }
@@ -19124,6 +19133,12 @@ test "#1477 prewarm: foreground compile backoff, immediate stop cancellation, an
     };
 
     const two_items = pw.SCHEDULE[0..2];
+
+    // The count is for the whole process. An earlier test that used the GPU can have a worker left in a
+    // Metal compile, which `stop()` does not interrupt. Under Guard Malloc one took more than 30 s.
+    pw.stop();
+    State.waitIdle();
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
 
     // 1. While foreground compiling > 0, background prewarm pauses and does not invoke compile_fn.
     //    Calling stop() cancels the paused worker immediately without waiting for foreground.
@@ -19646,15 +19661,15 @@ test "#1514 MemPool.acquireExact: page-exact sizing, exact mark, ledger/residenc
 
         fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
             if (fail_alloc.load(.acquire)) return qs.Error.OutOfMemory;
-            // Allocate metadata-only slice capped at 64 KiB backing while reporting logical `len`
-            // so 16+ MiB backpressure tests do not burn host RAM in headless unit tests.
-            const host_len = @min(len, 64 * 1024);
-            const slice = std.heap.c_allocator.alloc(u8, host_len) catch return qs.Error.OutOfMemory;
+            // The full length, because `wideReserveSet` writes to every page. Fresh pages cost memory only
+            // when they are touched, and `rawAlloc` does not fill them as `alloc` does in a safe build.
+            const ptr = std.heap.page_allocator.rawAlloc(len, .@"1", @returnAddress()) orelse return qs.Error.OutOfMemory;
+            const slice = ptr[0..len];
             _ = std.c.pthread_mutex_lock(&alloc_lens_mu);
             defer _ = std.c.pthread_mutex_unlock(&alloc_lens_mu);
             for (&alloc_map) |*slot| {
                 if (slot.ptr == 0) {
-                    slot.* = .{ .ptr = @intFromPtr(slice.ptr), .len = host_len };
+                    slot.* = .{ .ptr = @intFromPtr(slice.ptr), .len = len };
                     break;
                 }
             }
@@ -19677,7 +19692,7 @@ test "#1514 MemPool.acquireExact: page-exact sizing, exact mark, ledger/residenc
             }
             if (host_len > 0) {
                 const p: [*]u8 = @ptrCast(raw);
-                std.heap.c_allocator.free(p[0..host_len]);
+                std.heap.page_allocator.rawFree(p[0..host_len], .@"1", @returnAddress());
                 _ = freed_ptrs.fetchAdd(1, .acq_rel);
             }
         }
