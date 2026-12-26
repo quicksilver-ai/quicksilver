@@ -15017,15 +15017,21 @@ test "stock_kernel (#1369): collapse, 2-D grids and row slices match MLX 0.33.0"
     const g = try sk.get_2d_grid_dims_divisor(&.{ 65537, 65537 }, &.{ 65537, 1 }, 4);
     try std.testing.expect(@as(u64, g[0]) * g[1] * 4 >= 65537 * 65537);
 
-    var slices: sk.RowSlices = .{ .n_rows = 10_000_000, .group_size = 1024 };
-    var next: u64 = 0;
-    while (slices.next()) |s| {
-        try std.testing.expectEqual(next, s.start);
-        try std.testing.expect(@as(u64, s.rows) * 1024 <= std.math.maxInt(u32));
-        next += s.rows;
-        try std.testing.expect(next == 10_000_000 or s.rows % 16 == 0);
+    // Every slice starts at a multiple of 16 rows, so its byte offset keeps the alignment stock gives it.
+    for ([_]u32{ 32, 64, 1024 }) |group| {
+        const n_rows: u64 = 3 * ((1 << 32) / @as(u64, group)) + 5;
+        var slices: sk.RowSlices = .{ .n_rows = n_rows, .group_size = group };
+        var next: u64 = 0;
+        var n: usize = 0;
+        while (slices.next()) |s| : (n += 1) {
+            try std.testing.expectEqual(next, s.start);
+            try std.testing.expectEqual(@as(u64, 0), s.start % 16);
+            try std.testing.expect(@as(u64, s.rows) * group <= std.math.maxInt(u32));
+            next += s.rows;
+        }
+        try std.testing.expectEqual(n_rows, next);
+        try std.testing.expectEqual(@as(usize, 4), n);
     }
-    try std.testing.expectEqual(@as(u64, 10_000_000), next);
 }
 
 test "stock_binary (#1362): routing contract matches Stock MLX v0.33.0" {

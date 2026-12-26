@@ -5837,6 +5837,74 @@ test "gpu: compiled calls and graph replays that only read a loaded array match 
     try case.finish();
 }
 
+test "gpu: #1666 a replay of a norm or softmax that runs in two slices matches the direct call" {
+    const m = qs.mlx;
+    defer m.shutdown();
+    const s = m.gpuStream();
+    // One element per row takes 32 threads, and one launch takes 2^27 - 16 rows of those.
+    const rows = (1 << 27) + 16;
+    const shape = [_]c_int{ rows, 1 };
+    const host = try std.heap.page_allocator.alloc(f16, rows);
+    defer std.heap.page_allocator.free(host);
+    for (host, 0..) |*v, i| v.* = @as(f16, @floatFromInt(1 + i % 251)) / 64;
+    const x = test_operands.mlxElements(f16, host, &shape, .float16);
+    defer _ = m.mlx_array_free(x);
+    const weight = test_operands.mlxElements(f16, &.{3}, &.{1}, .float16);
+    defer _ = m.mlx_array_free(weight);
+    const bias = test_operands.mlxElements(f16, &.{0.5}, &.{1}, .float16);
+    defer _ = m.mlx_array_free(bias);
+
+    const Op = enum {
+        rms_norm,
+        layer_norm,
+        softmax,
+        fn run(op: @This(), in: m.mlx_array, w: m.mlx_array, b: m.mlx_array, st: m.mlx_stream) !m.mlx_array {
+            var y: m.mlx_array = .{};
+            try std.testing.expectEqual(0, switch (op) {
+                .rms_norm => m.mlx_fast_rms_norm(&y, in, w, 1, st),
+                .layer_norm => m.mlx_fast_layer_norm(&y, in, w, b, 1, st),
+                .softmax => m.mlx_softmax_axis(&y, in, 1, true, st),
+            });
+            return y;
+        }
+    };
+    for (std.enums.values(Op)) |op| {
+        errdefer std.debug.print("{t}\n", .{op});
+        const direct = try op.run(x, weight, bias, s);
+        defer _ = m.mlx_array_free(direct);
+        try std.testing.expectEqual(0, m.mlx_array_eval(direct));
+        const want = m.mlx_array_data_uint16(direct).?[0..rows];
+
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCapture(rows * 2 + (1 << 20), 64 * 1024);
+        const in = try ng.bindDynamic(x);
+        defer _ = m.mlx_array_free(in);
+        const y = try op.run(in, weight, bias, s);
+        defer _ = m.mlx_array_free(y);
+        try ng.finalizeCapture(&.{y});
+        // The values cannot show a slot that the second slice leaves out: Metal still has it from the first
+        // slice, until a replay puts another command between them. So compare the recorded slots.
+        const cmds = ng.graph.cmds.items;
+        try std.testing.expectEqual(2, cmds.len);
+        var slots: [2]u32 = @splat(0);
+        for (cmds, &slots) |cmd, *set| {
+            for (ng.graph.bindings.items[cmd.binding_start..][0..cmd.binding_count]) |b| set.* |= @as(u32, 1) << @intCast(b.slot);
+        }
+        try std.testing.expectEqual(slots[0], slots[1]);
+
+        var outs = [_]m.mlx_array{m.mlx_array_new()};
+        defer _ = m.mlx_array_free(outs[0]);
+        _ = try ng.replayAndWait(&.{x}, &outs);
+        const got = m.mlx_array_data_uint16(outs[0]).?[0..rows];
+
+        for (got, want, 0..) |g, w, i| if (g != w or w == 0) {
+            std.debug.print("row {d}: 0x{x}, the direct call gives 0x{x}\n", .{ i, g, w });
+            return error.WrongElement;
+        };
+    }
+}
+
 test "gpu: zero-byte tensors saved by mlx_save_safetensors load back with their shapes" {
     const m = qs.mlx;
     defer m.shutdown();
