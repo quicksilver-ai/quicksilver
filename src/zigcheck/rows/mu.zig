@@ -9,7 +9,7 @@ pub const rows = [_]Row{
     .{
         .id = "MU-1",
         .added_by = "kg-precompile-b2",
-        .scope = &.{ "src/", "packages/quickllm/", "packages/qs_test_support/" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/qs_test_support/" },
         .owners = &.{
             .{ .path = "src/metal_units.zig" },
         },
@@ -48,7 +48,7 @@ test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing n
     // Non-Metal data (`.tsv`) and CUDA (`.cu`) pass outside `metal_units.zig`.
     try zc.rules.checkBytes(
         a,
-        "src/mlx_compat/dtype_rules.zig",
+        "packages/quickmlx/src/dtype_rules.zig",
         "const table = @" ++ "embedFile(\"dtype_rules.tsv\");\n",
         &single,
         NO_ALLOW,

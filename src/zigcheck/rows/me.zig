@@ -9,15 +9,15 @@ pub const rows = [_]Row{
         // One-owner error frame enforcement (#1231):
         // 1. Global error commit (`commitGlobalError`) is confined to `finalizeErrFrame`,
         //    `latchErrorForTest`, and `check`; direct `@import` of `mlx.zig` is confined to
-        //    `src/mlx_compat/api.zig` so every C ABI and Zig caller enters through `ErrFrame`.
-        // 2. Inside `src/mlx_compat/`: no unrecorded `return -1` outside `failErr`,
+        //    `packages/quickmlx/src/api.zig` so every C ABI and Zig caller enters through `ErrFrame`.
+        // 2. Inside `packages/quickmlx/src/`: no unrecorded `return -1` outside `failErr`,
         //    no bare `failErr(@errorName(...))`, and no ignored `_ = f(...)` on any `c_int`
         //    function declared in `mlx.zig` (excluding `*_free` destructors and `fail*` helpers).
         .id = "ME-1",
         .added_by = "mlx-error-context-1231",
-        .scope = &.{ "src/", "packages/quickllm/", "packages/qs_test_support/" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/qs_test_support/" },
         .owners = &.{
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "failErr" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "failErr" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -66,7 +66,7 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
             \\
         ;
         const ok_root =
-            \\pub const mlx = @import("mlx_compat/api.zig");
+            \\pub const mlx = @import("api.zig");
             \\
         ;
         try expectCleanParse(a, ok_mlx);
@@ -76,9 +76,9 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", ok_mlx, &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/mlx_compat/api.zig", ok_api, &single, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/root.zig", ok_root, &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", ok_mlx, &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/api.zig", ok_api, &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/root.zig", ok_root, &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
@@ -90,7 +90,7 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         \\
     ;
 
-    // Planted failures inside src/mlx_compat/mlx.zig (Row 6 + Row 8).
+    // Planted failures inside packages/quickmlx/src/mlx.zig (Row 6 + Row 8).
     const mlx_reds = [_][]const u8{
         "pub fn mlx_bad() c_int { return -1; }\n",
         "pub fn mlx_bad(x: anytype) c_int { _ = x catch return -1; return 0; }\n",
@@ -111,7 +111,7 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", combined, &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", combined, &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
         try std.testing.expectEqualStrings("ME-1", r.findings.items[0].row_id);
@@ -120,8 +120,8 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
 
     // Direct @import of mlx.zig outside api.zig must be rejected (Row 8).
     const import_reds = [_]struct { path: []const u8, src: []const u8 }{
-        .{ .path = "src/root.zig", .src = "pub const mlx = @import(\"mlx_compat/mlx.zig\");\n" },
-        .{ .path = "src/mlx_compat/other.zig", .src = "const raw = @import(\"mlx.zig\");\n" },
+        .{ .path = "src/root.zig", .src = "pub const mlx = @import(\"../packages/quickmlx/src/mlx.zig\");\n" },
+        .{ .path = "packages/quickmlx/src/other.zig", .src = "const raw = @import(\"mlx.zig\");\n" },
     };
     for (import_reds) |case| {
         try expectCleanParse(a, case.src);
@@ -129,7 +129,7 @@ test "live row ME-1: enforces one-owner ErrFrame facade, commitGlobalError, no u
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", owner_mlx, &single, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", owner_mlx, &single, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, case.path, case.src, &single, NO_ALLOW, &st, &r);
         try st.finalize(a, &single, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);

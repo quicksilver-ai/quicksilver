@@ -4,7 +4,7 @@
 
 ## Summary
 
-Quicksilver is a GPU compute runtime for large language model (LLM) inference, written in Zig. It encodes GPU dispatches directly instead of building a lazy operation graph, as MLX does. Engines reach it through a Zig module (`quicksilver.mlx`, `quicksilver.ext`, and `quickllm.llm` of `packages/quickllm`) and through the C ABI of `libquicksilver`, which includes a partial `mlx-c` compatible API. All of them call the same operations, which call a backend through one vtable. Apple Metal is the live backend. CUDA is partial. The direct AMD HSA backend opens a device but runs no operation, and the HIP backend is a stub ([backend status](#backend-status)). The `quick*` packages add a package manager, a device prober and a serving stack around the runtime. The main gaps are the missing non-Metal operations, the partial MLX C ABI and the AMD backends.
+Quicksilver is a GPU compute runtime for large language model (LLM) inference, written in Zig. It encodes GPU dispatches directly instead of building a lazy operation graph, as MLX does. Engines reach it through Zig modules (`quicksilver.ext`, `quickmlx.mlx` of `packages/quickmlx`, and `quickllm.llm` of `packages/quickllm`) and through the C ABI of `libquicksilver`, which includes a partial `mlx-c` compatible API. All of them call the same operations, which call a backend through one vtable. Apple Metal is the live backend. CUDA is partial. The direct AMD HSA backend opens a device but runs no operation, and the HIP backend is a stub ([backend status](#backend-status)). The `quick*` packages add a package manager, a device prober and a serving stack around the runtime. The main gaps are the missing non-Metal operations, the partial MLX C ABI and the AMD backends.
 
 ## 1. Runtime Layers and Abstractions
 
@@ -13,7 +13,7 @@ Quicksilver separates portable LLM code from hardware APIs with three layers und
 ```mermaid
 flowchart TD
     APP["Model engine or plugin<br/>(Zig, C, Swift, Python, quickengine)"]
-    API["Public APIs<br/>quicksilver.mlx | quickllm.llm | quicksilver.ext | libquicksilver C ABI"]
+    API["Public APIs<br/>quickmlx.mlx | quickllm.llm | quicksilver.ext | libquicksilver C ABI"]
     OPS["Layer 3: compute operations<br/>src/ops.zig | src/ext/llm.zig"]
     RT["Layer 2: core execution runtime<br/>Context, Device, Stream, Buffer, MemPool, Arena, Encoder, ReplayGraph"]
     HAL["Layer 1: backend HAL<br/>VTable (src/backend/backend.zig)"]
@@ -75,7 +75,7 @@ The loader never calls `dlclose` on a plugin after `qs_backend_plugin_init_v3` h
 
 An image is one loaded binary, such as a host program that links `libquicksilver`, or `libquickmetal.dylib`. Each image keeps its own copy of the Metal backend's C globals. Code in one image does not know the handles that another image created. So every operation on a backend handle must go through the vtable of the backend that created it. A native object, such as an external `MTLSharedEvent`, may cross images only when a caller passes it explicitly.
 
-Each runtime object that wraps a backend handle stores the vtable that created it, and calls only that vtable. These objects include `Device`, `Stream`, `Event`, `Pipeline`, `Buffer`, `CommandBuffer` and `Encoder`. `GpuHold` and `WrapCache` in `src/buffer.zig` also store the vtable. This holds for the native API and for `src/mlx_compat/mlx.zig`, which the `mlx_*` C exports use.
+Each runtime object that wraps a backend handle stores the vtable that created it, and calls only that vtable. These objects include `Device`, `Stream`, `Event`, `Pipeline`, `Buffer`, `CommandBuffer` and `Encoder`. `GpuHold` and `WrapCache` in `src/buffer.zig` also store the vtable. This holds for the native API and for `packages/quickmlx/src/mlx.zig`, which the `mlx_*` C exports use.
 
 <details>
 <summary>How zigcheck keeps this rule</summary>
@@ -88,7 +88,7 @@ Extension op plugins get opaque handles. `include/quicksilver_ext.h` states that
 
 #### Metal kernels are build outputs
 
-On macOS, the build precompiles the Metal kernels ahead of time (AOT). `-Dprecompile-metal` defaults to `true` on macOS and `false` on other targets. Each standalone kernel file in a group's `kernels/` has a `.unit` sidecar file next to it. The sidecar declares the unit's id, backends, math modes and Metal language version. The build generates the static units from the sidecars (`scripts/metal_flatten.zig`) and fails if a kernel file has no sidecar. `src/metal_units.zig` joins the static units and the generated fusion units into one list ([KERNEL-GROUPS.md](KERNEL-GROUPS.md#the-build-flow)). The precompiler and the runtime both read it. The build embeds the `.metallib` files in the binary, and the Metal backend prefers them to run-time compiles. A sidecar can also list `prewarm` modes. After the first Metal command buffer commits, one background thread builds the pipelines for those modes, so the first request does not wait for them (`src/mlx_compat/prewarm.zig`). `QS_NO_PREWARM=1` turns this off, and builds with `-Dprecompile-metal=false` never prewarm ([ENVIRONMENT.md](ENVIRONMENT.md)).
+On macOS, the build precompiles the Metal kernels ahead of time (AOT). `-Dprecompile-metal` defaults to `true` on macOS and `false` on other targets. Each standalone kernel file in a group's `kernels/` has a `.unit` sidecar file next to it. The sidecar declares the unit's id, backends, math modes and Metal language version. The build generates the static units from the sidecars (`scripts/metal_flatten.zig`) and fails if a kernel file has no sidecar. `src/metal_units.zig` joins the static units and the generated fusion units into one list ([KERNEL-GROUPS.md](KERNEL-GROUPS.md#the-build-flow)). The precompiler and the runtime both read it. The build embeds the `.metallib` files in the binary, and the Metal backend prefers them to run-time compiles. A sidecar can also list `prewarm` modes. After the first Metal command buffer commits, one background thread builds the pipelines for those modes, so the first request does not wait for them (`packages/quickmlx/src/prewarm.zig`). `QS_NO_PREWARM=1` turns this off, and builds with `-Dprecompile-metal=false` never prewarm ([ENVIRONMENT.md](ENVIRONMENT.md)).
 
 <details>
 <summary>The precompiler and the run-time lookup</summary>
@@ -119,7 +119,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 | `Arena` | `src/arena.zig` | A 256-byte-aligned bump allocator (`mark`, `restore`, `reset`) for scratch tensors. |
 | `Encoder`, `CommandBuffer` | `src/encoder.zig` | Encode dispatches, constants, threadgroup memory and barriers. |
 | `ReplayGraph` | `src/replay.zig` | Records dispatches once and replays them with patched input and output pointers. |
-| `custom_kernel` | `src/custom_kernel.zig` | Compiles and caches custom Metal Shading Language (MSL) kernels with MLX template arguments. |
+| `quickmlx.custom_kernel` | `packages/quickmlx/src/custom_kernel.zig` | Compiles and caches custom Metal Shading Language (MSL) kernels with MLX template arguments. |
 | `verify_readonly` | `src/verify_readonly.zig` | With `-Dverify-readonly-inputs`, checks that a custom kernel did not change its read-only inputs. |
 | `KernelBundle` | `src/backend/backend.zig` | Holds the sources for one operation in several kernel languages. |
 | `SafetensorsFile`, `ShardedSafetensors` | `packages/quickweights/src/weights.zig` | Map single-file and sharded `.safetensors` checkpoints with `mmap`. |
@@ -138,7 +138,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 ## 2. MLX-Compatible ABI
 
-Quicksilver gives MLX compatibility at two levels: the Zig module `quicksilver.mlx` and the C ABI of `libquicksilver`. Coverage is partial. [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) owns the measured header and export inventory. An exported symbol does not prove ABI or behavior compatibility.
+Quicksilver gives MLX compatibility at two levels: the Zig namespace `quickmlx.mlx` and the C ABI of `libquicksilver`. Coverage is partial. [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) owns the measured header and export inventory. An exported symbol does not prove ABI or behavior compatibility.
 
 ```sh
 zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
@@ -148,7 +148,7 @@ This command builds `zig-out/lib/libquicksilver.dylib` on macOS or `zig-out/lib/
 
 ### Which kernels the `mlx_*` layer runs
 
-The `mlx_*` layer must run MLX 0.33.0's own Metal kernels, from the vendored source in `packages/mlx_stock_metal`, chosen by MLX's own selection rules. Since #1454, every operation does. The routes in `src/mlx_compat/stock_*.zig` follow MLX's C++ code function by function. [Issue #1369](https://github.com/quicksilver-ai/quicksilver/issues/1369) tracks the known differences that remain.
+The `mlx_*` layer must run MLX 0.33.0's own Metal kernels, from the vendored source in `packages/mlx_stock_metal`, chosen by MLX's own selection rules. Since #1454, every operation does. The routes in `packages/quickmlx/src/stock_*.zig` follow MLX's C++ code function by function. [Issue #1369](https://github.com/quicksilver-ai/quicksilver/issues/1369) tracks the known differences that remain.
 
 - A Quicksilver kernel may stay on this path only when it is measured faster and bit-identical, with a speed table and bit proof for each kernel.
 - A PR that routes an operation to the stock kernel must also delete the Quicksilver kernel it replaces from the `mlx_*` path.
@@ -156,17 +156,17 @@ The `mlx_*` layer must run MLX 0.33.0's own Metal kernels, from the vendored sou
 
 ### Exported Symbols
 
-The library always exports the Quicksilver C ABI. `src/c_abi.zig` owns the core part (`qs_abi_version`, `qs_version_string`, `qs_backend_*`, `qs_ext_*`) and its symbol lists. `src/mlx_compat/c_abi.zig` is the library root. It owns the `qs_mlx_*` exports, adds them to the lists, and gives the core part its process runtime through `ProcessRuntime`. The headers are `include/quicksilver.h` (version), `include/quicksilver_backend.h` (backend loader) and `include/quicksilver_ext.h` (runtime, registry, math order, pool and the `qs_mlx_*` settings of the `mlx_*` layer). Each header gives its call rules. `QUICKSILVER_ABI_VERSION` in `include/quicksilver.h` is the host C ABI version, separate from `QS_BACKEND_ABI_VERSION`.
+The library always exports the Quicksilver C ABI. `src/c_abi.zig` owns the core part (`qs_abi_version`, `qs_version_string`, `qs_backend_*`, `qs_ext_*`) and its symbol lists. `packages/quickmlx/src/c_abi.zig` is the library root. It owns the `qs_mlx_*` exports, adds them to the lists, and gives the core part its process runtime through `ProcessRuntime`. The headers are `include/quicksilver.h` (version), `include/quicksilver_backend.h` (backend loader) and `include/quicksilver_ext.h` (runtime, registry, math order, pool and the `qs_mlx_*` settings of the `mlx_*` layer). Each header gives its call rules. `QUICKSILVER_ABI_VERSION` in `include/quicksilver.h` is the host C ABI version, separate from `QS_BACKEND_ABI_VERSION`.
 
 `zig build cabi-audit` checks these exports. It audits the symbol table of the built library, and checks every `qs_*` prototype in `include/quicksilver_ext.h` against the Zig signature. `zig build test` runs the same audit.
 
-With `-Dexport-mlx-abi=true`, the library also exports a partial `mlx_*` C ABI. The flag defaults to `false`, so a plugin loaded into a `libmlxc` host has no duplicate symbols. `src/mlx_compat/exports.zig` owns the `mlx_*` set. `src/mlx_compat/c_abi.zig` adds local extensions, such as `mlx_slice_update_inplace` and `mlx_empty`. `scripts/check-mlx-abi.sh` checks the set. After you change native functions, run `python3 scripts/abi/generate.py --write` and review the generated exports against the pinned header manifest.
+With `-Dexport-mlx-abi=true`, the library also exports a partial `mlx_*` C ABI. The flag defaults to `false`, so a plugin loaded into a `libmlxc` host has no duplicate symbols. `packages/quickmlx/src/exports.zig` owns the `mlx_*` set. `packages/quickmlx/src/c_abi.zig` adds local extensions, such as `mlx_slice_update_inplace` and `mlx_empty`. `scripts/check-mlx-abi.sh` checks the set. After you change native functions, run `python3 scripts/abi/generate.py --write` and review the generated exports against the pinned header manifest.
 
 `QS_DTYPE_BFLOAT16` is `11` in `include/quicksilver_ext.h`, but `mlx_dtype` gives `bfloat16` the value `12`. The compatibility layer maps between them.
 
 ### Zig and language bindings
 
-Zig consumers import the `quicksilver` module and use `quicksilver.mlx` (`src/mlx_compat/mlx.zig`), with no `libmlxc` link. `src/mlx_compat/c_abi.zig` exports most of these functions under their own names. A few C exports use C adapters whose signatures differ from the Zig functions. [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) names them. Safetensors loading is in `packages/quickweights/src/weights.zig`.
+Zig consumers import the `quickmlx` module and use `quickmlx.mlx` (`packages/quickmlx/src/mlx.zig`), with no `libmlxc` link. `packages/quickmlx/src/c_abi.zig` exports most of these functions under their own names. A few C exports use C adapters whose signatures differ from the Zig functions. [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) names them. Safetensors loading is in `packages/quickweights/src/weights.zig`.
 
 - `bindings/swift/` is a Swift Package Manager wrapper over `include/quicksilver.h`.
 - `bindings/python/` is a Python `ctypes` wrapper over `libquicksilver`.
@@ -181,9 +181,9 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 ### Precision Rules
 
 - `src/backend/math_mode.zig` owns `MathMode` (`fast`, `precise`, `mlx_safe`, `mlx_stock`) and its per-target compiler flag tables (`spec`, `metalCompileOptions`). Each unit's `.unit` sidecar declares its math modes, and `src/metal_units.zig` holds the resulting table.
-- For each unit in `static_units`, the first mode in its `modes` list is its safe mode. That mode is `precise` (`MTLMathModeSafe` with precise FP32 functions and contraction off) or `mlx_safe` (`MTLMathModeSafe` with fast FP32 functions and contraction on). Many stock MLX units list only `mlx_stock`, which is then their first mode. Code reads it through `metal_units.primaryMode` (and `metal_units.elemUnitFor` in `src/mlx_compat/mlx.zig`).
-- The `get*Pso` functions in `src/ops.zig`, `src/mlx_nax_gemm.zig`, `src/mlx_nax_qmm.zig` and `src/mlx_mxfp.zig` read the unit's declared mode from `src/metal_units.zig`. For native callers, most pipelines compile in that mode in both orders (`math_mode.resolvePrimaryMode`). The next item names the exceptions.
-- Among `static_units`, the NAX SDPA unit and the microscaling floating-point (MXFP) unit still declare `fast` as recorded speed exceptions. For native callers, their pipelines compile with `fast` under the default `fast_lossless` order and with the safe mode under `MathOrder.mlx`. The doc comments in `src/mlx_nax_sdpa.zig` and `src/mlx_mxfp.zig` give the measured reason.
+- For each unit in `static_units`, the first mode in its `modes` list is its safe mode. That mode is `precise` (`MTLMathModeSafe` with precise FP32 functions and contraction off) or `mlx_safe` (`MTLMathModeSafe` with fast FP32 functions and contraction on). Many stock MLX units list only `mlx_stock`, which is then their first mode. Code reads it through `metal_units.primaryMode` (and `metal_units.elemUnitFor` in `packages/quickmlx/src/mlx.zig`).
+- The `get*Pso` functions in `src/ops.zig`, `src/mlx_nax_gemm.zig`, `src/mlx_nax_qmm.zig` and `packages/quickmlx/src/mlx_mxfp.zig` read the unit's declared mode from `src/metal_units.zig`. For native callers, most pipelines compile in that mode in both orders (`math_mode.resolvePrimaryMode`). The next item names the exceptions.
+- Among `static_units`, the NAX SDPA unit and the microscaling floating-point (MXFP) unit still declare `fast` as recorded speed exceptions. For native callers, their pipelines compile with `fast` under the default `fast_lossless` order and with the safe mode under `MathOrder.mlx`. The doc comments in `src/mlx_nax_sdpa.zig` and `packages/quickmlx/src/mlx_mxfp.zig` give the measured reason.
 - A unit that the `mlx_*` ABI reaches can declare `mlx_stock` as its last or only mode. `mlx_stock` is `MTLMathModeSafe` with precise FP32 functions and contraction on. It matches stock MLX's `-fno-fast-math` metallib build. `math_mode.resolveMode` picks the mode: `mlx_stock` for the `MathCaller.mlx_abi` caller in every order, and the unit's native modes otherwise.
 - Some operations promote `bfloat16` inputs to `float32` inside the kernel. They include `rmsNorm`, `softmaxAxis` (its default precise path), `sdpa` and `sigmoid`. They also include `q4G64Gemm`, `q2G64Gemm`, `bf16GemmNn` and `bf16GemmNt`. These kernels cast back to `bfloat16` on output.
 - `packages/mlx_stock_metal/jit/utils_preamble.metal` provides verbatim Stock MLX 0.33.0 `metal::utils()` (`bfloat16_t` math overloads, `precise`/`fast` helpers, `complex64_t`) for custom Metal kernels.
@@ -200,7 +200,7 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 Every op takes the order as a parameter (`order: MathOrder`); no op reads a process setting.
 
-- The `mlx_*` ABI always passes `.mlx` (`abi_order` in `src/mlx_compat/mlx.zig`). Calls through the `mlx_abi` entry points pass `MathCaller.mlx_abi` and so compile in `mlx_stock`. Row MO-3 in `src/zigcheck/rows/mo.zig` lists the modules that have them. Some stock MLX units declare only `mlx_safe`, and their `mlx_*` paths compile in that mode. Examples are the matmul and gather kernels that `src/mlx_compat/stock_route.zig` routes, and the fused `mlx_compile` kernels. When `mlx_compile` fuses a group of operations that has no precompiled kernel, it builds one at run time from MLX 0.33.0's kernel text, also in `mlx_safe` (`src/mlx_compat/compile_kernel.zig`). If the group's data types have no such kernel, it runs the operations one by one (`runOnePath` in `src/mlx_compat/compile_trace.zig`). The first call waits for that kernel, as in MLX, so every call gives the same bits. `mlx_fast_metal_kernel_apply` also compiles in `mlx_safe`. So the `mlx_*` ABI gives stock MLX 0.33.0's bits whatever the process default is (#562, #919).
+- The `mlx_*` ABI always passes `.mlx` (`abi_order` in `packages/quickmlx/src/mlx.zig`). Calls through the `mlx_abi` entry points pass `MathCaller.mlx_abi` and so compile in `mlx_stock`. Row MO-3 in `src/zigcheck/rows/mo.zig` lists the modules that have them. Some stock MLX units declare only `mlx_safe`, and their `mlx_*` paths compile in that mode. Examples are the matmul and gather kernels that `packages/quickmlx/src/stock_route.zig` routes, and the fused `mlx_compile` kernels. When `mlx_compile` fuses a group of operations that has no precompiled kernel, it builds one at run time from MLX 0.33.0's kernel text, also in `mlx_safe` (`packages/quickmlx/src/compile_kernel.zig`). If the group's data types have no such kernel, it runs the operations one by one (`runOnePath` in `packages/quickmlx/src/compile_trace.zig`). The first call waits for that kernel, as in MLX, so every call gives the same bits. `mlx_fast_metal_kernel_apply` also compiles in `mlx_safe`. So the `mlx_*` ABI gives stock MLX 0.33.0's bits whatever the process default is (#562, #919).
 - The native API has a process default: `fast_lossless` unless `QUICKSILVER_MATH_ORDER=mlx` is set ([ENVIRONMENT.md](ENVIRONMENT.md)). `setMathOrder` (`qs_ext_set_math_order`) overrides it at run time, and `null` (`-1` in C) restores it. `llm.Step` reads the default once in `Step.begin` and passes it to every op of the step.
 - `zigcheck` rows MO-1 and MO-2 hold this: only the owners read the default, and `mlx.zig` cannot name `fast_lossless` or the `fast` compile mode. Row MO-3 (`src/zigcheck/rows/mo.zig`) requires `mlx.zig` to call the `mlx_abi` entry point when one exists.
 

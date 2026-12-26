@@ -9,7 +9,7 @@ It has two kinds of kernels. The files `qs_ops_*` are Quicksilver's own. The fil
 You do not call it directly. Call an operation of the runtime, and the runtime runs the kernel:
 
 - The functions in [src/ops.zig](../../../src/ops.zig) and `quickllm.llm` mostly use Quicksilver's own kernels. Some, such as softmax and argmax, use the kernels of MLX.
-- The functions in `quicksilver.mlx` and the `mlx_*` C functions calculate with the kernels of MLX. So they give the same bits as MLX. For fills and some lookups they use Quicksilver's own copy kernels.
+- The functions in [`quickmlx.mlx`](../../quickmlx/README.md) and the `mlx_*` C functions calculate with the kernels of MLX. So they give the same bits as MLX. For fills and some lookups they use Quicksilver's own copy kernels.
 
 The [group overview](../README.md#run-a-kernel-through-the-runtime) has a complete example.
 

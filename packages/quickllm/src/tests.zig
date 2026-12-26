@@ -292,7 +292,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         try step.submit();
         _ = try step.wait();
         try std.testing.expectEqual(@as(usize, 1), Mock.dispatched_len);
-        try std.testing.expectEqualStrings("qs_llm_rmsnorm_residual_bf16", Mock.dispatched[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rmsnorm_residual_bf16", Mock.dispatched[0]);
         const st = step.fusionStats();
         try std.testing.expectEqual(@as(u32, 1), st.fusions_applied);
         try std.testing.expectEqual(@as(u32, 2), st.launches_before);
@@ -309,7 +309,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         try step.submit();
         _ = try step.wait();
         try std.testing.expectEqual(@as(usize, 1), Mock.dispatched_len);
-        try std.testing.expectEqualStrings("qs_llm_rmsnorm_residual_bf16", Mock.dispatched[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rmsnorm_residual_bf16", Mock.dispatched[0]);
     }
 
     // 3. Unfused `Step.begin` records 2 separate dispatches (`add`, then `rmsNorm`).
@@ -474,7 +474,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         try step.submit();
         _ = try step.wait();
         try std.testing.expectEqual(@as(usize, 1), Mock.dispatched_len);
-        try std.testing.expectEqualStrings("qs_llm_rmsnorm_residual_bf16", Mock.dispatched[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rmsnorm_residual_bf16", Mock.dispatched[0]);
     }
 }
 

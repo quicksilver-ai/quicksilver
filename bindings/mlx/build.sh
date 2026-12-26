@@ -10,7 +10,7 @@
 # --stock   a stage from scripts/abi/oracle.sh: stock libmlxc over the pinned mlx-metal 0.33.0
 #           wheel. It is the self-check build: the same binding on stock mlx-c.
 # --dtype-rules  an override for Quicksilver's committed dtype facts; default this checkout's
-#           src/mlx_compat/dtype_rules.tsv. The build makes dtype_rules.h from it and fails if
+#           packages/quickmlx/src/dtype_rules.tsv. The build makes dtype_rules.h from it and fails if
 #           it is missing or malformed: the binding carries no dtype table of its own.
 # One extension is built and packaged once per backend given, into
 #   <out>/qs/mlx     (with mlx/lib/libquicksilver.dylib), version <MLX>+quicksilver
@@ -22,7 +22,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-mlxc="" python="" qs="" stock="" out="$here/build" rules="$repo/src/mlx_compat/dtype_rules.tsv" jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+mlxc="" python="" qs="" stock="" out="$here/build" rules="$repo/packages/quickmlx/src/dtype_rules.tsv" jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
 while [[ $# -gt 0 ]]; do
   case $1 in
     --mlx-c) mlxc=$2; shift 2 ;;

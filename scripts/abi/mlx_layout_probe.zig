@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Reflects every public `mlx_*` type in `src/mlx_compat/abi_types.zig` and prints its
+//! Reflects every public `mlx_*` type in `packages/quickmlx/src/abi_types.zig` and prints its
 //! target ABI layout (size, alignment, field offsets/sizes, and enum values) in the exact
 //! canonical format printed by `scripts/abi/mlx-c-layout.c`.
 //!

@@ -7,7 +7,7 @@
 
 The pin is the `rev` in packages/mlx_stock_metal/quickpack.yaml; qpk resolves it into quickpack.lock there. The kernels are
 committed too, so that a plain `zig build` needs neither qpk nor a network. MLX's C++ that chooses the kernels is fetched
-beside them and only compared: our routes in src/mlx_compat/stock_*.zig follow it line by line, so a changed file there means
+beside them and only compared: our routes in packages/quickmlx/src/stock_*.zig follow it line by line, so a changed file there means
 a route to read again. Set QPK to a built qpk (`zig build` in packages/quickpack) if it is not on PATH."""
 import filecmp
 import hashlib

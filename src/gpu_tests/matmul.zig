@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 const kg_elem = @import("quickgroup_elem");
 const common = @import("qs_test_support").gpu_common;
@@ -254,7 +255,7 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     try y_r7.expectBf16Floors(want[7 * N .. 8 * N], fl[7 * N .. 8 * N], test_operands.BF16_1ULP_REL);
 
     // Verify `mlx_quantized_matmul` with group_size=64, bits=2 routes to `q2G64Gemm` 0-ULP identically.
-    const m_api = qs.mlx;
+    const m_api = quickmlx.mlx;
     const s = m_api.mlx_default_gpu_stream_new();
     defer _ = m_api.mlx_stream_free(s);
     const ax = try case.mlxInput("ax", .bfloat16, &.{ d.M, d.K }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = xs } });
@@ -1532,8 +1533,8 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
     }
 }
 
-fn elemSlice5ExpectShape(arr: qs.mlx.mlx_array, expected: []const c_int) !void {
-    const m = qs.mlx;
+fn elemSlice5ExpectShape(arr: quickmlx.mlx.mlx_array, expected: []const c_int) !void {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(expected.len, m.mlx_array_ndim(arr));
     var expected_size: usize = 1;
     for (expected, 0..) |d, i| {
@@ -1552,7 +1553,7 @@ fn elemSlice5ExpectF32Bits(expected: f32, actual: f32) !void {
 }
 
 test "gpu: #667 segmented matmul 0-ULP" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -1672,7 +1673,7 @@ test "gpu: #667 segmented matmul 0-ULP" {
 }
 
 test "gpu: #667 block-masked matmul bs=32/64 0-ULP" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -1853,7 +1854,7 @@ test "gpu: block_masked_mm masks broadcast like MLX broadcast_to: rank < 2 masks
         .{ .one = &.{ .A, .B, .C }, .equal = &.{ .{ .A, .B }, .{ .A, .C }, .{ .B, .C } } },
     );
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -1944,7 +1945,7 @@ test "gpu: block_masked_mm masks broadcast like MLX broadcast_to: rank < 2 masks
 }
 
 test "gpu: #1468 mlx_qqmm and mlx_gather_qqmm on MLX 0.33.0 FP quantized kernels" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const empty = m.mlx_array_new();
@@ -2222,7 +2223,7 @@ test "gpu: #1468 mlx_qqmm and mlx_gather_qqmm on MLX 0.33.0 FP quantized kernels
 }
 
 test "gpu: #1484 mlx_gather_qqmm per-expert global_scale_w (rhs + qmm matrix paths)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const empty = m.mlx_array_new();
@@ -2395,7 +2396,7 @@ test "gpu: #1484 mlx_gather_qqmm per-expert global_scale_w (rhs + qmm matrix pat
 }
 
 test "gpu: #1468 mlx_to_fp8 and mlx_from_fp8 via MLX unary kernels (contiguous, strided, empty)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -2476,7 +2477,7 @@ test "gpu: #1468 mlx_to_fp8 and mlx_from_fp8 via MLX unary kernels (contiguous, 
 test "gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a wider array" {
     // MLX 0.33.0 steps through this c by its last stride, 1 instead of 3 (`matmul.cpp:1408`), so
     // the expected values come from the CPU. All values are small integers: no rounding, no order.
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -2532,7 +2533,7 @@ test "gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a w
 }
 
 test "gpu: #579 f32 mlx_matmul of a strided view of a keeps its batch stride" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 

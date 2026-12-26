@@ -147,8 +147,8 @@ pub const NONFINITE_ALLOWLIST = [_]NonfiniteAllowlistEntry{
         .reason = "existing qs_clamp_f32 / qs_simd_max_fast calls pending qs_nonfinite.h migration",
     },
     .{
-        .rel_path = "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp",
-        .max_calls = 9,
+        .rel_path = "packages/groups/llm/kernels/llm_transcendental_core.qkh.hpp",
+        .max_calls = 7,
         .reason = "existing qs_max_f32 / qs_clamp_f32 / qs_simd_max_fast calls pending qs_nonfinite.h migration",
     },
     .{
@@ -2087,7 +2087,8 @@ fn checkNoRawQsKernelHeaderReads(a: std.mem.Allocator, repo_root_fd: fsopen.Fd, 
     }
 
     const r7_v: RawQsKernelHVisitor = .{ .quiet = quiet, .first_err = first_err };
-    inline for ([_][]const u8{ "scripts", "packages/groups", "src" }) |sub_path| {
+    // All of `packages/`, so a new package needs no entry here.
+    inline for ([_][]const u8{ "scripts", "packages", "src" }) |sub_path| {
         if (fsopen.openDirBeneath(a, repo_root_fd, sub_path)) |sub_dir_val| {
             var sub_dir = sub_dir_val;
             defer sub_dir.close();
@@ -4476,15 +4477,18 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         );
     }
 
-    // 4. Rogue Zig file under `packages/groups/` or `src/` reading raw `include/qs_kernel.h` fails closed.
-    {
+    // 4. Rogue Zig file under `src/` or in a package that no list names reading raw `include/qs_kernel.h` fails closed.
+    for ([_][]const u8{
+        "repo/src/rogue_reader.zig",
+        "repo/packages/unlisted/src/rogue_reader.zig",
+    }) |rogue_path| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/src/rogue_reader.zig",
+            rogue_path,
             "const bad = @embedFile(\"../packages/groups/common/include/qs_kernel.h\");\n",
         );
         try std.testing.expectError(

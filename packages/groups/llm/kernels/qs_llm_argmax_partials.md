@@ -25,7 +25,26 @@ flowchart LR
 | `out_id` (2) | uint32 | `[B]` | The id of the winner. |
 | `out_val` (3) | float32 | `[B]` | The value of the winner, copied by its bits. |
 
-The parameters (slot 4) are `QsArgmaxPartialsParams`: `B` and `N`. `packages/groups/llm/qs_llm_abi.zig` defines them.
+The parameters (slot 4) are `QsArgmaxPartialsParams`. `packages/groups/llm/qs_llm_abi.zig` defines them.
+
+## Signatures
+
+<!-- generated: begin -->
+| Kernel | Slot | Name | Type | Access |
+|---|---|---|---|---|
+| `qs_llm_argmax_partials_f32` | 0 | `pval` | `float` | read |
+|  | 1 | `pid` | `qs_u32` | read |
+|  | 2 | `out_id` | `qs_u32` | read and write |
+|  | 3 | `out_val` | `float` | read and write |
+|  | 4 | `p` | `QsArgmaxPartialsParams` | parameters |
+
+| Parameters | Field | Type |
+|---|---|---|
+| `QsArgmaxPartialsParams` | `B` | `u32` |
+|  | `N` | `u32` |
+
+Unit `kg_llm_argmax_partials`. Backends: metal, cuda, hip, rdna4_hsa. Math modes: `precise`. Metal 3.2.
+<!-- generated: end -->
 
 ## Parts that can be swapped
 
@@ -36,7 +55,6 @@ None. `ARGMAX_PARTIALS_ENTRIES` in `packages/groups/llm/root.zig` lists the kern
 - Grid: `B` threadgroups of 256 threads, one per row.
 - Threadgroup memory: three arrays of 256 `u32`, 3,072 bytes.
 - `groupLlmArgmaxPartialsBundle` in `src/ext/llm.zig` names the source and the math mode for the compiler.
-- The unit declares `metal`, `cuda`, `hip` and `rdna4_hsa`.
 
 ## Exactness
 

@@ -9,28 +9,35 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const kg_common = @import("quickgroup_common");
 const kg_llm = @import("quickgroup_llm");
+const fusion = @import("quickgroup_fusion");
+const llm_graphs = @import("llm_graphs");
 
-test "quickgroup-llm: static MSL units match assemblePortableMsl, export all portable entries, and match quickpack.yaml endpoints" {
+fn expectParamsMatch(comptime HostT: type, comptime GenT: type) !void {
+    try std.testing.expectEqual(@sizeOf(GenT), @sizeOf(HostT));
+    try std.testing.expectEqual(@alignOf(GenT), @alignOf(HostT));
+    const hs = @typeInfo(HostT).@"struct";
+    const gs = @typeInfo(GenT).@"struct";
+    try std.testing.expectEqual(gs.layout, hs.layout);
+    try std.testing.expectEqual(gs.field_names.len, hs.field_names.len);
+    inline for (hs.field_names, gs.field_names, hs.field_types, gs.field_types) |hn, gn, ht, gt| {
+        try std.testing.expectEqualStrings(gn, hn);
+        try std.testing.expectEqual(gt, ht);
+    }
+}
+
+test "quickgroup-llm: static argmax_partials unit, KGDAG entries, ABI layout, and manifest invariants" {
+    try std.testing.expect(!@hasDecl(kg_llm, "CORE_MSL"));
+    try std.testing.expect(!@hasDecl(kg_llm, "TRANSCENDENTAL_MSL"));
+
     // Generated portable header on disk matches the Zig leaf byte-for-byte (#519 D1).
     try std.testing.expectEqualStrings(kg_llm.llm_abi.PORTABLE_HEADER, kg_llm.ABI_HEADER_FILE);
-    try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, "struct QsArgmaxParams") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.ARGMAX_PARTIALS_SOURCE, "struct QsArgmaxPartialsParams") == null);
-    try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "struct QsGateUpParams") == null);
 
     const extra = [_]kg_common.InlineHeader{.{
         .marker = kg_llm.llm_abi.HEADER_MARKER,
         .path = kg_llm.llm_abi.HEADER_PATH,
         .source = kg_llm.llm_abi.PORTABLE_HEADER,
     }};
-    const core_assembled = try kg_common.assemblePortableMslWithHeaders(
-        std.testing.allocator,
-        kg_common.QS_KERNEL_HEADER,
-        kg_llm.CORE_SOURCE,
-        &extra,
-    );
-    defer std.testing.allocator.free(core_assembled);
-    try std.testing.expectEqualStrings(core_assembled, kg_llm.CORE_MSL);
-
     const argmax_partials_assembled = try kg_common.assemblePortableMslWithHeaders(
         std.testing.allocator,
         kg_common.QS_KERNEL_HEADER,
@@ -40,75 +47,75 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
     defer std.testing.allocator.free(argmax_partials_assembled);
     try std.testing.expectEqualStrings(argmax_partials_assembled, kg_llm.ARGMAX_PARTIALS_MSL);
 
-    const trans_assembled = try kg_common.assemblePortableMslWithHeaders(
-        std.testing.allocator,
-        kg_common.QS_KERNEL_HEADER,
-        kg_llm.TRANSCENDENTAL_SOURCE,
-        &extra,
-    );
-    defer std.testing.allocator.free(trans_assembled);
-    try std.testing.expectEqualStrings(trans_assembled, kg_llm.TRANSCENDENTAL_MSL);
-
-    try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, "metal::") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.ARGMAX_PARTIALS_SOURCE, "metal::") == null);
-    try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "metal::") == null);
-    // `KernelBundle.math_mode` and `backends.tsv` are the sole owners of `QS_FP_CONTRACT_ON`.
-    try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, "define QS_FP_CONTRACT_ON") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.ARGMAX_PARTIALS_SOURCE, "define QS_FP_CONTRACT_ON") == null);
-    try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "define QS_FP_CONTRACT_ON") == null);
-    for (kg_llm.CORE_ENTRIES) |entry| {
-        try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, entry) != null);
-        try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_MSL, entry) != null);
-    }
     for (kg_llm.ARGMAX_PARTIALS_ENTRIES) |entry| {
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.ARGMAX_PARTIALS_SOURCE, entry) != null);
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.ARGMAX_PARTIALS_MSL, entry) != null);
     }
+
+    // All 6 core + 9 transcendental KGDAG entries are precompiled in metal_units with exact modes.
+    var sig_buf: [160]u8 = undefined;
+    for (kg_llm.CORE_ENTRIES) |entry| {
+        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        try std.testing.expect(fu.is_generated);
+        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, fu.metal_std);
+        try std.testing.expectEqual(@as(usize, 1), fu.modes.len);
+        try std.testing.expectEqual(qs.MathMode.precise, fu.modes[0]);
+        const sig = try std.fmt.bufPrint(&sig_buf, "QS_KERNEL {s}(", .{entry});
+        try std.testing.expect(std.mem.indexOf(u8, fu.source, sig) != null);
+    }
     for (kg_llm.TRANSCENDENTAL_ENTRIES) |entry| {
-        try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, entry) != null);
-        try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_MSL, entry) != null);
+        const fu = qs.metal_units.findFusion(entry) orelse return error.MissingGeneratedFusionUnit;
+        try std.testing.expect(fu.is_generated);
+        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, fu.metal_std);
+        try std.testing.expectEqual(@as(usize, 1), fu.modes.len);
+        try std.testing.expectEqual(qs.MathMode.mlx_safe, fu.modes[0]);
+        const sig = try std.fmt.bufPrint(&sig_buf, "QS_KERNEL {s}(", .{entry});
+        try std.testing.expect(std.mem.indexOf(u8, fu.source, sig) != null);
     }
 
-    // Verify `backends.tsv` declares all units with explicit math modes via the single-owner parser.
-    // Endpoint union vs `quickpack.yaml` is enforced across all groups by `kernel-groups-check` R3.
-    var seen_core = false;
+    // Pin build-generated KGDAG Params structs and key buffer slot layouts to the graph ABIs.
+    try expectParamsMatch(qs.metal_units.LlmArgmaxParams, llm_graphs.LlmArgmaxParams);
+    try expectParamsMatch(qs.metal_units.LlmGdnStepParams, llm_graphs.LlmGdnStepParams);
+    try expectParamsMatch(qs.metal_units.LlmCombineParams, llm_graphs.LlmCombineParams);
+    try expectParamsMatch(qs.metal_units.LlmPagedAppendParams, llm_graphs.LlmPagedAppendParams);
+    try expectParamsMatch(qs.metal_units.LlmKvCowCopyParams, llm_graphs.LlmKvCowCopyParams);
+    try expectParamsMatch(qs.metal_units.LlmGateUpParams, llm_graphs.LlmGateUpParams);
+    try expectParamsMatch(qs.metal_units.LlmMoeRouteF32Params, llm_graphs.LlmMoeRouteF32Params);
+    try expectParamsMatch(qs.metal_units.LlmMoeRouteBf16Params, llm_graphs.LlmMoeRouteBf16Params);
+    try expectParamsMatch(qs.metal_units.LlmRopePagedKvParams, llm_graphs.LlmRopePagedKvParams);
+    try expectParamsMatch(qs.metal_units.LlmRopePositionsParams, llm_graphs.LlmRopePositionsParams);
+    try expectParamsMatch(qs.metal_units.LlmPagedGqaAttnParams, llm_graphs.LlmPagedGqaAttnParams);
+    try expectParamsMatch(qs.metal_units.LlmDenseGqaAttnParams, llm_graphs.LlmDenseGqaAttnParams);
+    try expectParamsMatch(qs.metal_units.LlmRmsNormResidualParams, llm_graphs.LlmRmsNormResidualParams);
+
+    const pa_abi = comptime fusion.params.deriveRootAbiLayout(llm_graphs.graph_llm_paged_kv_append_bf16.single, .metal);
+    try std.testing.expectEqual(@as(usize, 5), pa_abi.buffers.len);
+    try std.testing.expectEqualStrings("slot_mapping", pa_abi.buffers[0].name);
+    try std.testing.expectEqualStrings("k_in", pa_abi.buffers[1].name);
+    try std.testing.expectEqualStrings("v_in", pa_abi.buffers[2].name);
+    try std.testing.expectEqualStrings("k_cache", pa_abi.buffers[3].name);
+    try std.testing.expectEqualStrings("v_cache", pa_abi.buffers[4].name);
+    try std.testing.expectEqual(@as(u8, 5), pa_abi.params_buffer_index);
+
+    // Verify `backends.tsv` declares the remaining static unit (argmax_partials) with explicit math mode.
     var seen_argmax_partials = false;
-    var seen_trans = false;
     var rows = kg_common.backends_tsv.Iterator.init(kg_llm.BACKENDS_MANIFEST);
     while (try rows.next()) |row| {
-        if (std.mem.eql(u8, row.rel_path, "kernels/qs_llm_core.qk.hpp")) {
-            seen_core = true;
-            try std.testing.expectEqual(kg_llm.UnitMathMode.precise, row.math_mode);
-        }
         if (std.mem.eql(u8, row.rel_path, "kernels/qs_llm_argmax_partials.qk.hpp")) {
             seen_argmax_partials = true;
             try std.testing.expectEqualStrings("metal,cuda,hip,rdna4_hsa", row.backends_raw);
             try std.testing.expectEqual(kg_llm.UnitMathMode.precise, row.math_mode);
         }
-        if (std.mem.eql(u8, row.rel_path, "kernels/qs_llm_transcendental.qk.hpp")) {
-            seen_trans = true;
-            try std.testing.expectEqualStrings("metal", row.backends_raw);
-            try std.testing.expectEqual(kg_llm.UnitMathMode.mlx_safe, row.math_mode);
-        }
     }
-    try std.testing.expect(seen_core);
     try std.testing.expect(seen_argmax_partials);
-    try std.testing.expect(seen_trans);
-    try std.testing.expectEqual(kg_llm.UnitMathMode.precise, kg_llm.CORE_MATH_MODE);
     try std.testing.expectEqual(kg_llm.UnitMathMode.precise, kg_llm.ARGMAX_PARTIALS_MATH_MODE);
-    try std.testing.expectEqual(kg_llm.UnitMathMode.mlx_safe, kg_llm.TRANSCENDENTAL_MATH_MODE);
 
-    // Single-owner header tracking (#1364): `.headers` comes from the same `assembleStaticUnit` value as `.source`.
-    try std.testing.expectEqual(@as(usize, 2), kg_llm.CORE_HEADERS.len);
-    try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_llm.CORE_HEADERS[0].path);
-    try std.testing.expectEqualStrings(kg_llm.llm_abi.HEADER_PATH, kg_llm.CORE_HEADERS[1].path);
+    // Single-owner header tracking (#1364).
     try std.testing.expectEqual(@as(usize, 2), kg_llm.ARGMAX_PARTIALS_HEADERS.len);
     try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_llm.ARGMAX_PARTIALS_HEADERS[0].path);
     try std.testing.expectEqualStrings(kg_llm.llm_abi.HEADER_PATH, kg_llm.ARGMAX_PARTIALS_HEADERS[1].path);
-    try std.testing.expectEqual(@as(usize, 3), kg_llm.TRANSCENDENTAL_HEADERS.len);
-    try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_llm.TRANSCENDENTAL_HEADERS[0].path);
-    try std.testing.expectEqualStrings("packages/groups/common/include/qs_rope_math.h", kg_llm.TRANSCENDENTAL_HEADERS[1].path);
-    try std.testing.expectEqualStrings(kg_llm.llm_abi.HEADER_PATH, kg_llm.TRANSCENDENTAL_HEADERS[2].path);
 
     // Negative manifest checks: parser fails closed on malformed, unknown, duplicate, missing, or non-Metal mlx_safe rows.
     try std.testing.expectError(error.MalformedManifest, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\n", "kernels/a.qk.hpp"));
@@ -120,6 +127,82 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
         kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\tprecise\nkernels/a.qk.hpp\tmetal\tprecise\n", "kernels/a.qk.hpp"),
     );
     try std.testing.expectError(error.MissingManifestEntry, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\tprecise\n", "kernels/b.qk.hpp"));
+}
+
+test "quickgroup-llm: KGDAG MapCores fail closed on unconsumed index and store-chain slots" {
+    const c = fusion.contract;
+    const tree = fusion.tree;
+    const vt_f32: c.ValueType = .{ .dtype = .float32 };
+    const vt_u32: c.ValueType = .{ .dtype = .uint32 };
+    const vt_i32: c.ValueType = .{ .dtype = .int32 };
+
+    const base_m = llm_graphs.graph_llm_combine_bf16.single.map;
+    const idx_node: tree.KernelNode = tree.KernelNode.init("neg_llm_src_idx", .{
+        .role = .index_map,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &.{.{ .m = 1, .n = 64, .k = 16 }},
+        .type_pairs = &.{.{ .in = vt_u32, .out = vt_i32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "NegLlmSrcIdxHook",
+        .cpp_header = "llm/llm_core.qkh.hpp",
+    }, base_m.cpu_ref, base_m.impls, null, null);
+
+    var m_src = base_m;
+    m_src.index_slots.src_index = &idx_node;
+    switch (tree.validateGraph(.{ .single = .{ .map = m_src } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+    }
+
+    var m_dst = base_m;
+    m_dst.index_slots.dst_index = &idx_node;
+    switch (tree.validateGraph(.{ .single = .{ .map = m_dst } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+    }
+
+    const pro_node: tree.KernelNode = tree.KernelNode.init("neg_llm_store_pro", .{
+        .role = .hook_prologue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = base_m.contract.supported_tiles,
+        .type_pairs = &.{.{ .in = vt_f32, .out = vt_f32 }},
+        .width_ratio = .{ .in_width = 1, .out_width = 1 },
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "NegLlmStoreProHook",
+        .cpp_header = "llm/llm_core.qkh.hpp",
+    }, base_m.cpu_ref, base_m.impls, null, null);
+
+    var store_with_pro = base_m.slots.store.*;
+    store_with_pro.prologue = &pro_node;
+    var m_pro = base_m;
+    m_pro.slots.store = &store_with_pro;
+    switch (tree.validateGraph(.{ .single = .{ .map = m_pro } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+    }
+
+    // LlmPagedKvCopyCore consumes dst_index, but refuses unconsumed src_index.
+    var kv_src = llm_graphs.graph_llm_paged_kv_append_bf16.single.map;
+    kv_src.index_slots.src_index = &idx_node;
+    switch (tree.validateGraph(.{ .single = .{ .map = kv_src } }, .fast_lossless, .metal)) {
+        .ok => return error.ExpectedFailure,
+        .err => |e| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, e.rule),
+    }
 }
 
 test "quickgroup-llm: host CPU reference greedyArgmax (bf16 & f32, tie-breaking, negatives, multi-batch)" {

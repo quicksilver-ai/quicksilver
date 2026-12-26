@@ -2958,5 +2958,63 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
             defer gpa.free(nfd_s_on);
             try std.testing.expectEqualSlices(u32, &.{ 10, 11 }, nfd_s_on);
         }
+
+        // 7. Strict scalar GGUF metadata type enforcement (#1761): wrong-typed optional/required
+        //    scalar keys must fail closed with error.LoadFailed naming the key (never silently
+        //    falling back to defaults).
+        {
+            const WrongCase = struct {
+                key: []const u8,
+                model: []const u8,
+            };
+            const cases = [_]WrongCase{
+                .{ .key = "tokenizer.ggml.model", .model = "gpt2" },
+                .{ .key = "tokenizer.ggml.pre", .model = "gpt2" },
+                .{ .key = "tokenizer.ggml.pre", .model = "llama" },
+                .{ .key = "tokenizer.ggml.add_space_prefix", .model = "llama" },
+                .{ .key = "tokenizer.ggml.add_bos_token", .model = "gpt2" },
+                .{ .key = "tokenizer.ggml.add_eos_token", .model = "gpt2" },
+                .{ .key = "tokenizer.ggml.normalizer.nfc", .model = "gpt2" },
+            };
+            for (cases) |c| {
+                var ww = quickformats.GgufWriter.init(gpa);
+                defer ww.deinit();
+                if (std.mem.eql(u8, c.key, "tokenizer.ggml.model")) {
+                    try ww.addMetadataU32("tokenizer.ggml.model", 1);
+                } else {
+                    try ww.addMetadataString("tokenizer.ggml.model", c.model);
+                }
+                if (std.mem.eql(u8, c.key, "tokenizer.ggml.pre")) {
+                    try ww.addMetadataU32("tokenizer.ggml.pre", 7);
+                } else if (std.mem.eql(u8, c.model, "gpt2")) {
+                    try ww.addMetadataString("tokenizer.ggml.pre", "gpt-2");
+                }
+                if (std.mem.eql(u8, c.key, "tokenizer.ggml.add_space_prefix")) {
+                    try ww.addMetadataU32("tokenizer.ggml.add_space_prefix", 0);
+                }
+                if (std.mem.eql(u8, c.key, "tokenizer.ggml.add_bos_token")) {
+                    try ww.addMetadataU32("tokenizer.ggml.add_bos_token", 1);
+                }
+                if (std.mem.eql(u8, c.key, "tokenizer.ggml.add_eos_token")) {
+                    try ww.addMetadataU32("tokenizer.ggml.add_eos_token", 1);
+                }
+                if (std.mem.eql(u8, c.key, "tokenizer.ggml.normalizer.nfc")) {
+                    try ww.addMetadataU32("tokenizer.ggml.normalizer.nfc", 0);
+                }
+                try ww.addMetadataStringArray("tokenizer.ggml.tokens", &.{"a"});
+                if (std.mem.eql(u8, c.model, "gpt2")) {
+                    try ww.addMetadataStringArray("tokenizer.ggml.merges", &.{});
+                } else {
+                    try ww.addMetadataF32Array("tokenizer.ggml.scores", &.{-1.0});
+                }
+                const bad_bytes = try ww.toBytes(gpa);
+                defer gpa.free(bad_bytes);
+                try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openGgufBytes(io, gpa, bad_bytes));
+                const dmsg = try qt.lastErrorAlloc(gpa);
+                defer gpa.free(dmsg);
+                try std.testing.expect(std.mem.indexOf(u8, dmsg, c.key) != null);
+                try std.testing.expect(std.mem.indexOf(u8, dmsg, "uint32") != null);
+            }
+        }
     }
 }

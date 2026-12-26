@@ -1,6 +1,6 @@
 //! `quicksilver.ext` — Modern LLM Serving Extensions beyond the `mlx-c` ABI.
 //!
-//! While `quicksilver.mlx` provides drop-in ABI compatibility with MLX so existing model code
+//! While `quickmlx.mlx` provides drop-in ABI compatibility with MLX so existing model code
 //! swaps in cleanly, `quicksilver.ext` exposes the zero-overhead primitives MLX lacks:
 //!   - Multi-backend GPU selection (`BackendKind`: `.metal`, `.cuda`, `.hip`, `.rdna4_hsa`)
 //!   - Static 256-byte-aligned bump scratch `Arena` (`mark` / `restore` / `reset`)
@@ -20,7 +20,6 @@ pub const device = @import("../device.zig");
 pub const buffer = @import("../buffer.zig");
 pub const arena = @import("../arena.zig");
 pub const encoder = @import("../encoder.zig");
-pub const custom_kernel = @import("../custom_kernel.zig");
 pub const verify_readonly = @import("../verify_readonly.zig");
 pub const ops = @import("../ops.zig");
 pub const mlx_nax_gemm = @import("../mlx_nax_gemm.zig");

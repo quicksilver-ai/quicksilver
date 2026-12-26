@@ -39,6 +39,138 @@ test "quickcache.restore_point: attention_only vs hybrid clamping and zero-handl
     try std.testing.expectEqual(@as(u64, 0), hyb_empty.recurrent_handle);
 }
 
+fn captureTurn(snap: *qc.TurnSnapshot, slot: u32, key: u64, prefix: []const u32) !u64 {
+    const handle = try snap.beginCapture(slot, key, prefix);
+    try snap.finishCapture(handle);
+    return handle;
+}
+
+test "quickcache.turn_snapshot: the capture point leaves at least one token to run" {
+    const at = qc.TurnSnapshot.capturePoint;
+    try std.testing.expectEqual(@as(u32, 7), at(10, 7));
+    try std.testing.expectEqual(@as(u32, 9), at(10, 0));
+    try std.testing.expectEqual(@as(u32, 9), at(10, 10));
+    try std.testing.expectEqual(@as(u32, 9), at(10, 11));
+    try std.testing.expectEqual(@as(u32, 0), at(1, 0));
+    try std.testing.expectEqual(@as(u32, 0), at(0, 0));
+}
+
+test "quickcache.turn_snapshot: only a prompt that continues the kept tokens is a hit" {
+    var snap = qc.TurnSnapshot.init(std.testing.allocator);
+    defer snap.deinit();
+    const history = [_]u32{ 1, 2, 3, 4 };
+    const next = [_]u32{ 1, 2, 3, 4, 9 };
+    try std.testing.expectEqual(null, snap.take(&next, 0));
+
+    const handle = try captureTurn(&snap, 2, 5, &history);
+    // The first turn still runs in the slot.
+    try std.testing.expectEqual(null, snap.take(&next, 5));
+    try std.testing.expectEqual(null, snap.keptSlot());
+    try std.testing.expect(snap.release(2, true));
+    try std.testing.expectEqual(@as(?u32, 2), snap.keptSlot());
+
+    try std.testing.expectEqual(null, snap.take(&next, 6)); // another key
+    try std.testing.expectEqual(null, snap.take(&history, 5)); // no token after the history
+    try std.testing.expectEqual(null, snap.take(history[0..3], 5));
+    try std.testing.expectEqual(null, snap.take(&.{ 1, 2, 3, 5, 9 }, 5));
+    try std.testing.expectEqual(null, snap.take(&.{ 0, 2, 3, 4, 9 }, 5));
+
+    // The misses changed nothing.
+    const hit = snap.take(&next, 5).?;
+    try std.testing.expectEqual(@as(u32, 2), hit.slot);
+    try std.testing.expectEqual(@as(u32, 4), hit.point.token_pos);
+    try std.testing.expectEqual(handle, hit.point.recurrent_handle);
+    // One slot cannot serve two requests.
+    try std.testing.expectEqual(null, snap.take(&next, 5));
+    // The second turn made no copy. The first one is still right for the slot.
+    try std.testing.expect(snap.release(2, true));
+    try std.testing.expect(snap.take(&next, 5) != null);
+}
+
+test "quickcache.turn_snapshot: a second turn moves the restore point" {
+    var snap = qc.TurnSnapshot.init(std.testing.allocator);
+    defer snap.deinit();
+    const first = try captureTurn(&snap, 0, 0, &.{ 1, 2 });
+    try std.testing.expect(snap.release(0, true));
+    try std.testing.expect(snap.take(&.{ 1, 2, 3, 4 }, 0) != null);
+    const second = try captureTurn(&snap, 0, 0, &.{ 1, 2, 3 });
+    try std.testing.expect(second != first);
+    try std.testing.expect(snap.release(0, true));
+    try std.testing.expectEqual(null, snap.take(&.{ 1, 2, 4 }, 0));
+    try std.testing.expectEqual(@as(u32, 3), snap.take(&.{ 1, 2, 3, 5 }, 0).?.point.token_pos);
+}
+
+test "quickcache.turn_snapshot: every failure ends without a snapshot" {
+    const a = std.testing.allocator;
+    var snap = qc.TurnSnapshot.init(a);
+    defer snap.deinit();
+    const history = [_]u32{ 1, 2, 3 };
+    const next = [_]u32{ 1, 2, 3, 4 };
+
+    // Cancelled or failed.
+    _ = try captureTurn(&snap, 0, 0, &history);
+    try std.testing.expect(!snap.release(0, false));
+    try std.testing.expectEqual(null, snap.take(&next, 0));
+
+    // Cancelled after a hit, before a new copy.
+    _ = try captureTurn(&snap, 0, 0, &history);
+    try std.testing.expect(snap.release(0, true));
+    try std.testing.expect(snap.take(&next, 0) != null);
+    try std.testing.expect(!snap.release(0, false));
+    try std.testing.expectEqual(null, snap.take(&next, 0));
+
+    // The copy never finished.
+    const open = try snap.beginCapture(0, 0, &history);
+    try std.testing.expect(!snap.release(0, true));
+    try std.testing.expectEqual(null, snap.take(&next, 0));
+    try std.testing.expectError(qc.Error.InvalidState, snap.finishCapture(open));
+
+    // A late report about an older copy.
+    _ = try snap.beginCapture(0, 0, &history);
+    try std.testing.expectError(qc.Error.StaleHandle, snap.finishCapture(open));
+    try std.testing.expect(!snap.release(0, true));
+
+    // A refused copy also ends the previous snapshot.
+    _ = try captureTurn(&snap, 0, 0, &history);
+    try std.testing.expect(snap.release(0, true));
+    try std.testing.expectError(qc.Error.InvalidArgument, snap.beginCapture(0, 0, &.{}));
+    try std.testing.expectEqual(null, snap.take(&next, 0));
+
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var no_memory = qc.TurnSnapshot.init(failing.allocator());
+    defer no_memory.deinit();
+    try std.testing.expectError(qc.Error.OutOfMemory, no_memory.beginCapture(0, 0, &history));
+    try std.testing.expect(!no_memory.release(0, true));
+}
+
+test "quickcache.turn_snapshot: two slots share the one copy" {
+    var snap = qc.TurnSnapshot.init(std.testing.allocator);
+    defer snap.deinit();
+    _ = try captureTurn(&snap, 0, 0, &.{ 1, 2 });
+    // The copy of slot 1 replaces the one of slot 0, which still runs.
+    _ = try captureTurn(&snap, 1, 0, &.{ 7, 8 });
+    try std.testing.expect(!snap.release(0, true));
+    try std.testing.expect(snap.release(1, true));
+    try std.testing.expectEqual(null, snap.take(&.{ 1, 2, 3 }, 0));
+    // Another slot does not matter, the kept one does.
+    snap.evict(0);
+    try std.testing.expectEqual(@as(?u32, 1), snap.keptSlot());
+    snap.evict(1);
+    try std.testing.expectEqual(null, snap.take(&.{ 7, 8, 9 }, 0));
+}
+
+test "quickcache.turn_snapshot: trim returns the host bytes" {
+    var snap = qc.TurnSnapshot.init(std.testing.allocator);
+    defer snap.deinit();
+    try std.testing.expectEqual(@as(usize, 0), snap.trim());
+    _ = try captureTurn(&snap, 0, 0, &(@as([100]u32, @splat(1))));
+    try std.testing.expect(snap.release(0, true));
+    try std.testing.expectEqual(@as(usize, 400), snap.hostBytes());
+    try std.testing.expectEqual(@as(usize, 400), snap.trim());
+    try std.testing.expectEqual(@as(usize, 0), snap.hostBytes());
+    try std.testing.expectEqual(null, snap.keptSlot());
+}
+
 test "quickcache.ledger: state_kinds has no default (.unset refused) and attention_only refuses checkpoints" {
     const a = std.testing.allocator;
 

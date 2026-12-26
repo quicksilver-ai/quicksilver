@@ -1,4 +1,4 @@
-// Prints stock MLX's dtype facts as the body of src/mlx_compat/dtype_rules.tsv, one tab-separated
+// Prints stock MLX's dtype facts as the body of packages/quickmlx/src/dtype_rules.tsv, one tab-separated
 // section after another, each opened by a header row whose first cell names it. Dtypes are in
 // mlx_dtype order. scripts/abi/dtype-rules.py builds this against an oracle stage
 // (scripts/abi/oracle.sh) and writes or checks the table.

@@ -9,7 +9,7 @@ This history page keeps the original reasons for the design. Do not use it as a 
 | Topic | Owner |
 |---|---|
 | Runtime layers, backend plugins, the C ABI, build targets | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| The exported `mlx_*` symbol set | `src/mlx_compat/exports.zig` and the two local exports in `src/mlx_compat/c_abi.zig`, checked by `scripts/check-mlx-abi.sh` |
+| The exported `mlx_*` symbol set | `packages/quickmlx/src/exports.zig` and the two local exports in `packages/quickmlx/src/c_abi.zig`, checked by `scripts/check-mlx-abi.sh` |
 | Kernel groups, the kernel registry and kernel gaps | [KERNEL-GROUPS.md](KERNEL-GROUPS.md) |
 | Metal milestones and GPU test evidence | [METAL-EPIC.md](METAL-EPIC.md) |
 | The original speed targets and baselines (December 2026) | [METAL-MIGRATION-HISTORY.md](METAL-MIGRATION-HISTORY.md) |
@@ -176,7 +176,7 @@ These changes make parts of this page out of date. Each row names the page or fi
 | hipRTC in the HIP plan | `src/backend/hip.zig` now refuses run-time source compile | `src/backend/hip.zig`; the track is [HIP-COMPAT-EPIC.md](HIP-COMPAT-EPIC.md) |
 | CUDA stub | Later commits added part of the CUDA backend | [CUDA-BACKEND-EPIC.md](CUDA-BACKEND-EPIC.md) |
 | Record while encoding (decode step 3) | Commit 5b6ec437 changed capture to a record-only encoder | [METAL-DESIGN.md](METAL-DESIGN.md) |
-| The `mlx_*` export set | The set grew | `src/mlx_compat/exports.zig`, the two local exports in `src/mlx_compat/c_abi.zig`, `scripts/check-mlx-abi.sh` |
+| The `mlx_*` export set | The set grew | `packages/quickmlx/src/exports.zig`, the two local exports in `packages/quickmlx/src/c_abi.zig`, `scripts/check-mlx-abi.sh` |
 | Swift and Python bindings | Added in `bindings/swift/` and `bindings/python/` | [ARCHITECTURE.md](ARCHITECTURE.md) |
 
 </details>

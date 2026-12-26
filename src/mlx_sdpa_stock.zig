@@ -2567,7 +2567,7 @@ pub const DispatchFusedOpts = struct {
 /// vendored kernels as `mlx_fast_scaled_dot_product_attention`.
 /// Refuses multi-op / non-fused plans (`.unfused`, `.full_blocked_d512`, `.full_nax_pad96`,
 /// `.refuse_force_fused`, `.unavailable`) with `Error.UnsupportedOperation`; the single unfused
-/// and multi-op graph implementations stay in `src/mlx_compat/mlx.zig`.
+/// and multi-op graph implementations stay in `packages/quickmlx/src/mlx.zig`.
 pub fn dispatchFused(
     dev: Device,
     cache: *PipelineCache,

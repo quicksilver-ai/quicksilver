@@ -5,7 +5,7 @@
 
 Reads every MLXC_FN / MLXC_CALL / MLXC_HAS and direct dlsym(..., "mlx_*") name in
 bindings/mlx/src (hand-written and generated) and the export list in
-src/mlx_compat/exports.zig, and writes bindings/mlx/unexported.tsv:
+packages/quickmlx/src/exports.zig, and writes bindings/mlx/unexported.tsv:
   mlx_c      the mlx-c function libquicksilver does not export
   cxx        the MLX C++ functions of the binding that call it
 It reads only files in this repository. With --check, fail if the committed file differs.
@@ -65,7 +65,7 @@ def main():
             print(name)
         return
 
-    exports = set(re.findall(r'"(mlx_\w+)"', (REPO / "src/mlx_compat/exports.zig").read_text()))
+    exports = set(re.findall(r'"(mlx_\w+)"', (REPO / "packages/quickmlx/src/exports.zig").read_text()))
     # Exported beside the generated list (scripts/check-mlx-abi.sh adds the same two).
     exports |= {"mlx_slice_update_inplace", "mlx_empty"}
 

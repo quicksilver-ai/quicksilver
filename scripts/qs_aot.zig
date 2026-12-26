@@ -2915,27 +2915,31 @@ test "qs_aot: writeUnitDump emits assembled LLM sources, compile flags, and entr
     const units_arr = root.get("units").?.array.items;
     try std.testing.expectEqual(metal_units.units.len, units_arr.len);
 
-    var saw_core = false;
     var saw_argmax = false;
-    var saw_trans = false;
+    var saw_llm_core_gen = false;
+    var saw_llm_trans_gen = false;
     for (units_arr) |uval| {
         const uobj = uval.object;
-        const id_val = uobj.get("id").?;
-        if (id_val != .string) continue;
-        const id_str = id_val.string;
-        if (std.mem.eql(u8, id_str, "kg_llm_core")) {
-            saw_core = true;
-            const hdrs_arr = uobj.get("headers").?.array.items;
-            try std.testing.expectEqual(@as(usize, 2), hdrs_arr.len);
-            try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", hdrs_arr[0].object.get("path").?.string);
-            try std.testing.expectEqualStrings("packages/groups/llm/kernels/qs_llm_abi.h", hdrs_arr[1].object.get("path").?.string);
+        const name_str = uobj.get("name").?.string;
+        if (std.mem.eql(u8, name_str, "llm_greedy_argmax_bf16_metal.metal")) {
+            saw_llm_core_gen = true;
+            const expected_unit = metal_units.getFusion("qs_fus__llm_greedy_argmax_bf16");
             const src_file = uobj.get("source_file").?.string;
             const dumped_msl = try tmp.dir.readFileAlloc(io, src_file, allocator, .limited(8 * 1024 * 1024));
             defer allocator.free(dumped_msl);
-            try std.testing.expectEqualStrings(metal_units.get(.kg_llm_core).source, dumped_msl);
-            try std.testing.expect(std.mem.indexOf(u8, dumped_msl, "#include \"qs_kernel.h\"") == null);
-            try std.testing.expect(std.mem.indexOf(u8, dumped_msl, "#include \"qs_llm_abi.h\"") == null);
+            try std.testing.expectEqualStrings(expected_unit.source, dumped_msl);
         }
+        if (std.mem.eql(u8, name_str, "llm_fused_gate_up_bf16_metal.metal")) {
+            saw_llm_trans_gen = true;
+            const expected_unit = metal_units.getFusion("qs_fus__llm_fused_gate_up_bf16");
+            const src_file = uobj.get("source_file").?.string;
+            const dumped_msl = try tmp.dir.readFileAlloc(io, src_file, allocator, .limited(8 * 1024 * 1024));
+            defer allocator.free(dumped_msl);
+            try std.testing.expectEqualStrings(expected_unit.source, dumped_msl);
+        }
+        const id_val = uobj.get("id").?;
+        if (id_val != .string) continue;
+        const id_str = id_val.string;
         if (std.mem.eql(u8, id_str, "kg_llm_argmax_partials")) {
             saw_argmax = true;
             const hdrs_arr = uobj.get("headers").?.array.items;
@@ -2945,24 +2949,9 @@ test "qs_aot: writeUnitDump emits assembled LLM sources, compile flags, and entr
             const src_file = uobj.get("source_file").?.string;
             const dumped_msl = try tmp.dir.readFileAlloc(io, src_file, allocator, .limited(8 * 1024 * 1024));
             defer allocator.free(dumped_msl);
-            try std.testing.expectEqualStrings(metal_units.get(.kg_llm_argmax_partials).source, dumped_msl);
-            try std.testing.expect(std.mem.indexOf(u8, dumped_msl, "#include \"qs_kernel.h\"") == null);
-            try std.testing.expect(std.mem.indexOf(u8, dumped_msl, "#include \"qs_llm_abi.h\"") == null);
-        }
-        if (std.mem.eql(u8, id_str, "kg_llm_transcendental")) {
-            saw_trans = true;
-            const hdrs_arr = uobj.get("headers").?.array.items;
-            try std.testing.expectEqual(@as(usize, 3), hdrs_arr.len);
-            try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", hdrs_arr[0].object.get("path").?.string);
-            try std.testing.expectEqualStrings("packages/groups/common/include/qs_rope_math.h", hdrs_arr[1].object.get("path").?.string);
-            try std.testing.expectEqualStrings("packages/groups/llm/kernels/qs_llm_abi.h", hdrs_arr[2].object.get("path").?.string);
-            const src_file = uobj.get("source_file").?.string;
-            const dumped_msl = try tmp.dir.readFileAlloc(io, src_file, allocator, .limited(8 * 1024 * 1024));
-            defer allocator.free(dumped_msl);
-            const expected_unit = metal_units.get(.kg_llm_transcendental);
+            const expected_unit = metal_units.get(.kg_llm_argmax_partials);
             try std.testing.expectEqualStrings(expected_unit.source, dumped_msl);
             try std.testing.expect(std.mem.indexOf(u8, dumped_msl, "#include \"qs_kernel.h\"") == null);
-            try std.testing.expect(std.mem.indexOf(u8, dumped_msl, "#include \"qs_rope_math.h\"") == null);
             try std.testing.expect(std.mem.indexOf(u8, dumped_msl, "#include \"qs_llm_abi.h\"") == null);
 
             const entries_arr = uobj.get("entries").?.array.items;
@@ -2981,9 +2970,9 @@ test "qs_aot: writeUnitDump emits assembled LLM sources, compile flags, and entr
             }
         }
     }
-    try std.testing.expect(saw_core);
     try std.testing.expect(saw_argmax);
-    try std.testing.expect(saw_trans);
+    try std.testing.expect(saw_llm_core_gen);
+    try std.testing.expect(saw_llm_trans_gen);
 }
 
 test "qs_aot: stableUnitStem and stableLibFilename are index-independent and unique across all metal_units" {

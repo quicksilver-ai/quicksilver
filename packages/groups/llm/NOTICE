@@ -13,7 +13,7 @@ Copyright (c) 2026 David Dalcu
 Licensed under the MIT License (below).
 
 The 4-wide virtual-thread softmax reduction tree in
-`kernels/qs_llm_transcendental.qk.hpp` (`qs_llm_moe_route_topk_bf16_out_bf16`)
+`kernels/llm_transcendental_core.qkh.hpp` (`LlmMoeRouteBf16Store` / `qs_fus__llm_moe_route_topk_bf16_out_bf16`)
 replicates MLX `softmax_single_row` (`mlx/backend/metal/kernels/softmax.h`, also
 carried via mlx-serve `router_softmax_sum.metal`).
 

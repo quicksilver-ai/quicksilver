@@ -153,7 +153,7 @@ ZIG
 cat > "$HARNESS/src/alias_root3.zig" <<ZIG
 const llm = @import("../$REL_QS/packages/groups/llm/root.zig");
 pub fn sneak() usize {
-    return llm.CORE_SOURCE.len;
+    return llm.CORE_ENTRIES.len;
 }
 ZIG
 

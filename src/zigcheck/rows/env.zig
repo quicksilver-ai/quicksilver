@@ -346,7 +346,7 @@ pub const rows = [_]Row{
     .{
         .id = "ENV-4",
         .added_by = "ENV-Z",
-        .scope = &.{ "src/", "packages/quickllm/", "packages/qs_test_support/" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/qs_test_support/" },
         .owners = &.{},
         .include_tests = true,
         .rule = .{

@@ -105,14 +105,14 @@ pub const rows = [_]Row{
                 .remover = "none: zigcheck std-only walker",
             },
             .{
-                .site = .{ .path = "src/quant_admit_rows.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickmlx/test/quant_admit_rows.zig", .decl = "main" },
                 .name = "spawn",
                 .count = 1,
                 .reason = "the quantized admission row runner runs each row in its own process, so a row that aborts on an older build fails alone",
                 .remover = "none: test harness tool outside quickpack",
             },
             .{
-                .site = .{ .path = "src/quant_admit_rows.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickmlx/test/quant_admit_rows.zig", .decl = "main" },
                 .name = "argv",
                 .count = 1,
                 .reason = "the quantized admission row runner re-runs itself with --row <id>",
@@ -182,14 +182,14 @@ pub const rows = [_]Row{
                 .remover = "none: build audit tool outside quickpack",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "inBackground" },
+                .site = .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "inBackground" },
                 .name = "spawn",
                 .count = 1,
                 .reason = "compiles pipelines off the caller's thread via std.Thread.spawn (not a child process)",
                 .remover = "none: std.Thread.spawn worker thread",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/prewarm.zig", .decl = "startWithItems" },
+                .site = .{ .path = "packages/quickmlx/src/prewarm.zig", .decl = "startWithItems" },
                 .name = "spawn",
                 .count = 1,
                 .reason = "spawns one QOS_CLASS_UTILITY background pre-warm worker thread via std.Thread.spawn (not a child process, #1477)",
@@ -273,7 +273,7 @@ pub const rows = [_]Row{
                 .remover = "none: build negative-check tool outside quickpack",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/cabi_audit_tool.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickmlx/src/cabi_audit_tool.zig", .decl = "main" },
                 .name = "argv",
                 .count = 1,
                 .reason = "C-ABI symbol audit build tool runs nm against libquicksilver",
@@ -294,7 +294,7 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper in *_tests.zig",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "FileLoadPool.ensureStartedLocked" },
+                .site = .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "FileLoadPool.ensureStartedLocked" },
                 .name = "spawn",
                 .count = 1,
                 .reason = "std.Thread.spawn for parallel pread file-load worker pool (#1422), not a child process",

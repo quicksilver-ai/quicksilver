@@ -11,8 +11,8 @@ pub const rows = [_]Row{
         .scope = &.{""},
         .owners = &.{
             .{ .path = "src/pool.zig" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "acquireOutput" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "NativeGraph.replayIntoOpenStream" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "acquireOutput" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "NativeGraph.replayIntoOpenStream" },
         },
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{
@@ -31,7 +31,7 @@ pub const rows = [_]Row{
             .{ .path = "src/lifecycle/hold.zig" },
             .{ .path = "src/encoder.zig", .decl = "CommandBuffer.beginTimelineWithHoldContext" },
             .{ .path = "src/encoder.zig", .decl = "CommandBuffer.beginWithHoldContextImpl" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "ActiveStream.openEagerLocked" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "ActiveStream.openEagerLocked" },
         },
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{
@@ -73,7 +73,7 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         var r: zc.Report = .{};
         defer r.deinit(a);
         try zc.rules.checkBytes(a, "src/pool.zig", "pub const ok = 1;\n", &mp1, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", ok_src, &mp1, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", ok_src, &mp1, NO_ALLOW, &st, &r);
         try st.finalize(a, &mp1, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
@@ -90,7 +90,7 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         var r: zc.Report = .{};
         defer r.deinit(a);
         try zc.rules.checkBytes(a, "src/pool.zig", "pub const ok = 1;\n", &mp1, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", bad_src, &mp1, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", bad_src, &mp1, NO_ALLOW, &st, &r);
         try st.finalize(a, &mp1, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MP-1", 4, 37, "allocOutputBox");
     }
@@ -116,7 +116,7 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         defer r.deinit(a);
         try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub const ok = 1;\n", &mp2, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "src/encoder.zig", enc_stub, &mp2, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", ok_src, &mp2, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", ok_src, &mp2, NO_ALLOW, &st, &r);
         try st.finalize(a, &mp2, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
@@ -134,7 +134,7 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         defer r.deinit(a);
         try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub const ok = 1;\n", &mp2, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "src/encoder.zig", enc_stub, &mp2, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", bad_src, &mp2, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", bad_src, &mp2, NO_ALLOW, &st, &r);
         try st.finalize(a, &mp2, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MP-2", 3, 54, "ActiveStream.openExternalLocked");
     }
@@ -153,7 +153,7 @@ test "MP-1 and MP-2 enforce single-caller timeline acquire and timeline CB begin
         defer r.deinit(a);
         try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub const ok = 1;\n", &mp2, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "src/encoder.zig", enc_stub, &mp2, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", mlx_stub, &mp2, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", mlx_stub, &mp2, NO_ALLOW, &st, &r);
         try zc.rules.checkBytes(a, "packages/quickllm/src/llm.zig", bad_field_src, &mp2, NO_ALLOW, &st, &r);
         try st.finalize(a, &mp2, NO_ALLOW, &r);
         try expectSingleFinding(&r, "MP-2", 1, 28, "rogue");

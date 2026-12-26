@@ -78,6 +78,7 @@ A: StaleHandle
 | [`LeaseToken`](src/ledger.zig), [`LeaseView`](src/ledger.zig) | One planned model step: where to write (`slot_mapping`), which pages it uses (`pinned_pages`) and what to copy first (`cow_copies`). |
 | [`RadixPrefixCache`](src/radix_cache.zig) | Finds the longest stored prefix of a prompt. When you ask for space, it removes the entries that were not used for the longest time. |
 | [`RecurrentStateSlot`](src/recurrent_slot.zig) | Keeps a safe copy and a trial copy of recurrent state, for speculative decoding. |
+| [`TurnSnapshot`](src/turn_snapshot.zig) | Remembers the last conversation of an engine with recurrent state, so that the next turn skips the tokens it repeats. |
 | [`restorePoint`](src/restore_point.zig) | Says to which token a sequence can go back. |
 
 ## How it works

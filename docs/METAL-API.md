@@ -8,7 +8,7 @@
 
 ## Symbol tables
 
-[exports.zig](../src/mlx_compat/exports.zig), which `scripts/abi/generate.py` writes, owns the list of names that Quicksilver exports. [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) owns the scope, signatures, tests and parity kind of each upstream name. CI checks MLX-COVERAGE.tsv and the computed per-symbol test map:
+[exports.zig](../packages/quickmlx/src/exports.zig), which `scripts/abi/generate.py` writes, owns the list of names that Quicksilver exports. [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) owns the scope, signatures, tests and parity kind of each upstream name. CI checks MLX-COVERAGE.tsv and the computed per-symbol test map:
 
 | Table | What it holds | CI check |
 |---|---|---|

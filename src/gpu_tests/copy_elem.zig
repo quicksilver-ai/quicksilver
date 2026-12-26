@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const handleMissingDevice = common.handleMissingDevice;
@@ -1203,7 +1204,7 @@ fn mlxLiteral(
     shape: []const i32,
     vals: []const T,
     layout: test_operands.LayoutSpec,
-) !qs.mlx.mlx_array {
+) !quickmlx.mlx.mlx_array {
     const set: test_operands.ValueSet = switch (T) {
         bool => .{ .literal_u8 = std.mem.sliceAsBytes(vals) },
         u8 => .{ .literal_u8 = vals },
@@ -1223,8 +1224,8 @@ fn mlxLiteral(
     return op.mlx_arr.?;
 }
 
-fn elemSlice1EvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
-    const m = qs.mlx;
+fn elemSlice1EvalAndRead(comptime T: type, arr: quickmlx.mlx.mlx_array, n: usize) ![]const T {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     const ptr: ?[*]const T = switch (T) {
         u16 => m.mlx_array_data_bfloat16(arr),
@@ -1243,12 +1244,12 @@ fn elemSlice1EvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]c
 }
 
 fn elemSlice1MakeStridedView(
-    a: qs.mlx.mlx_array,
-    s: qs.mlx.mlx_stream,
-) !qs.mlx.mlx_array {
+    a: quickmlx.mlx.mlx_array,
+    s: quickmlx.mlx.mlx_stream,
+) !quickmlx.mlx.mlx_array {
     // Input backing has shape [2, 7]; slice [0..2, 1..6] -> [2, 5] (padded stride [7, 1],
     // non-zero byte_offset), then transpose axes [1, 0] -> [5, 2] with strides [1, 7].
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const st = [_]c_int{ 0, 1 };
     const sp = [_]c_int{ 2, 6 };
     const sr = [_]c_int{ 1, 1 };
@@ -1267,7 +1268,7 @@ test "gpu: #667 qs_elem_slice1 unary (bf16, f16, i32, u32) contiguous + strided 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6671_0001 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -1453,7 +1454,7 @@ test "gpu: #667 qs_elem_slice1 isfinite (bf16, f16) contiguous + strided exact" 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6671_0002 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -1547,7 +1548,7 @@ test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16,
     defer case.deinit();
     _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -1808,7 +1809,7 @@ test "gpu: #667 qs_elem_slice1 compare (bf16, f16, i32, u32, i64, u64, u8) broad
     defer case.deinit();
     _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -2013,7 +2014,7 @@ test "gpu: #667 qs_elem_slice1 copy_strided_u64 (uint64 + int64) padded 3D trans
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6671_0005 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -2300,8 +2301,8 @@ test "gpu: op_contract stride-capable copyStrided accepts strided inputs bit-exa
 //  mlx_slice_update_dynamic {u8,u16,u32,u64})
 // ============================================================================
 
-fn elemSlice2EvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
-    const m = qs.mlx;
+fn elemSlice2EvalAndRead(comptime T: type, arr: quickmlx.mlx.mlx_array, n: usize) ![]const T {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     try std.testing.expectEqual(n, m.mlx_array_size(arr));
     const ptr: ?[*]const T = switch (T) {
@@ -2325,7 +2326,7 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
     defer case.deinit();
     _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -2411,7 +2412,7 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
 }
 
 test "gpu: arange refuses bool and a length above INT_MAX, and takes an infinite step as stock does" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const inf = std.math.inf(f64);
@@ -2455,7 +2456,7 @@ test "gpu: arange refuses bool and a length above INT_MAX, and takes an infinite
 }
 
 test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -2567,7 +2568,7 @@ test "gpu: #667 qs_elem_slice2 pad (u8, u64) strided constant + edge exact" {
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6672_0003 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -2664,7 +2665,7 @@ test "gpu: #667 qs_elem_slice2 elem_slice_update (u8, u16, u32, u64) stepped + t
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6672_0004 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -2721,7 +2722,7 @@ test "gpu: #667 #1369 dynamic slice & dynamic slice update (Stock MLX route, all
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6672_0005 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -2887,8 +2888,8 @@ test "gpu: #667 #1369 dynamic slice & dynamic slice update (Stock MLX route, all
 // reduce_tile (2), and unary_binary (5) -> 100% quickgroup-elem GPU coverage
 // ============================================================================
 
-fn elemTailRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
-    const m = qs.mlx;
+fn elemTailRead(comptime T: type, arr: quickmlx.mlx.mlx_array, n: usize) ![]const T {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     try std.testing.expectEqual(n, m.mlx_array_size(arr));
     const ptr: ?[*]const T = switch (T) {
@@ -2907,7 +2908,7 @@ fn elemTailRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
 }
 
 test "gpu: #667 qs_elem_tail arange (i8, i16, i64, u8, u16, u64) positive/negative/stepped exact" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -2968,7 +2969,7 @@ test "gpu: #667 qs_elem_tail movement & tile (where_u32, pad_u32, tile_general_u
     defer case.deinit();
     _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -3048,7 +3049,7 @@ test "gpu: #667 qs_elem_tail cum_axis_f32 (cumsum + cummax, all 4 reverse/inclus
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6673_0002 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -3178,7 +3179,7 @@ test "gpu: #667 qs_elem_tail unary_bool, logical_bool, isfinite_f32, cmp_f32, bi
     defer case.deinit();
     _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -3323,8 +3324,8 @@ test "gpu: #667 qs_elem_tail unary_bool, logical_bool, isfinite_f32, cmp_f32, bi
 // strided non-16B-aligned and 16B-aligned contiguous inner dims)
 // ============================================================================
 
-fn elemSlice3bExpectShape(arr: qs.mlx.mlx_array, expected: []const c_int) !void {
-    const m = qs.mlx;
+fn elemSlice3bExpectShape(arr: quickmlx.mlx.mlx_array, expected: []const c_int) !void {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(expected.len, m.mlx_array_ndim(arr));
     for (expected, 0..) |dim, d| {
         try std.testing.expectEqual(dim, m.mlx_array_dim(arr, @intCast(d)));
@@ -3337,7 +3338,7 @@ test "gpu: #667 qs_elem_slice3b copy_into_slice (u8, u64) strided 3-way concat e
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6673_0004 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -3414,7 +3415,7 @@ test "gpu: #667 qs_elem_slice3b tile (general u8/u16/u64 + vec16) padded/strided
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6673_0005 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -3564,7 +3565,7 @@ test "gpu: #556 mlx_sin and mlx_cos accurate for large float and integer argumen
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0556_0001 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -4066,7 +4067,7 @@ test "gpu: #1328 bf16 zero-fptrunc ops.zig kernels (fill, elemwise, elemwise_bca
 
 /// Arrays of more than 2^32 bytes for the tests of #1666.
 const Large = struct {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     /// Bytes that repeat after 251: a part that is written to or read from a wrong place does not match.
     const PERIOD = 251;
 
@@ -4133,7 +4134,7 @@ const Large = struct {
 };
 
 test "gpu: #1666 128 shards are joined into more than 2^32 elements" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     var l = try Large.init(5);
     defer l.deinit();
     const shard = try l.pattern(&.{ 262_400, 128 });
@@ -4153,7 +4154,7 @@ test "gpu: #1666 128 shards are joined into more than 2^32 elements" {
 }
 
 test "gpu: #1666 a table of more than 2^32 elements is sliced, updated, filled and transposed" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     var l = try Large.init(18);
     defer l.deinit();
     const rows = 33_600_000;
@@ -4205,7 +4206,7 @@ test "gpu: #1666 a table of more than 2^32 elements is sliced, updated, filled a
 }
 
 test "gpu: #1666 copy and fill are right around 2^32 elements" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     // The last size of the 32-bit kernels, the first one of the 64-bit kernels, 2^32 - 1, 2^32 and 2^32 + 1.
     for ([_][2]c_int{ .{ 8, 536870911 }, .{ 3, 1431655763 }, .{ 65537, 65535 }, .{ 65536, 65536 }, .{ 641, 6700417 } }, [_]usize{ 0, 1, 7, 8, 9 }) |shape, above| {
         errdefer std.debug.print("shape {any}\n", .{shape});
@@ -4227,7 +4228,7 @@ test "gpu: #1666 copy and fill are right around 2^32 elements" {
 /// Writes 1 through 4 rows of `cols` index entries. Only the last entry of a row points to column 255.
 /// Null when the scatter is refused.
 fn scatterLastColumn(l: *Large, cols: c_int) !?[4]i32 {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const host = try std.heap.page_allocator.alloc(u8, @intCast(cols));
     defer std.heap.page_allocator.free(host);
     for (host, 0..) |*v, i| v.* = @intCast(i % 251);
@@ -4255,7 +4256,7 @@ fn scatterLastColumn(l: *Large, cols: c_int) !?[4]i32 {
 }
 
 test "gpu: #1666 a scatter with more than 2^32 index entries is refused, not half done" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     var l = try Large.init(4);
     defer l.deinit();
     // The last entry is number 2^32 - 1, the last one the kernel can count.
@@ -4272,8 +4273,8 @@ test "gpu: #1666 a scatter with more than 2^32 index entries is refused, not hal
 
 /// Transforms `rows` rows of 1024 that hold a 1 and then zeros, so every result is 1.
 /// The first wrong element, or null when all are right.
-fn hadamardFirstWrong(s: qs.mlx.mlx_stream, rows: c_int) !?usize {
-    const m = qs.mlx;
+fn hadamardFirstWrong(s: quickmlx.mlx.mlx_stream, rows: c_int) !?usize {
+    const m = quickmlx.mlx;
     const n: usize = @as(usize, @intCast(rows)) * 1024;
     var x: m.mlx_array = .{};
     {
@@ -4294,7 +4295,7 @@ fn hadamardFirstWrong(s: qs.mlx.mlx_stream, rows: c_int) !?usize {
 }
 
 test "gpu: #1666 a hadamard transform of more than 2^31 elements is refused, not half done" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     var l = try Large.init(13);
     defer l.deinit();
     try std.testing.expectEqual(null, try hadamardFirstWrong(l.s, 1 << 21));
@@ -4308,8 +4309,108 @@ test "gpu: #1666 a hadamard transform of more than 2^31 elements is refused, not
     try std.testing.expect(std.mem.indexOf(u8, text, "2147491840 elements") != null);
 }
 
+/// A quantized weight of `n` rows x 4096. Element 0 of row i is 1, 2 or 3, and the others are 0.
+const QmmWeight = struct {
+    mode: [:0]const u8,
+    bits: c_int,
+    group_size: c_int,
+    codes: [3]u32,
+
+    const all = [_]QmmWeight{
+        .{ .mode = "affine", .bits = 8, .group_size = 64, .codes = .{ 1, 2, 3 } },
+        .{ .mode = "affine", .bits = 4, .group_size = 64, .codes = .{ 1, 2, 3 } },
+        .{ .mode = "mxfp8", .bits = 8, .group_size = 32, .codes = .{ 0x38, 0x40, 0x44 } },
+        .{ .mode = "mxfp4", .bits = 4, .group_size = 32, .codes = .{ 2, 4, 5 } },
+    };
+    /// The rows that take 2^31 bytes.
+    fn limitRows(q: QmmWeight) usize {
+        return (1 << 31) / (4096 * @as(usize, @intCast(q.bits)) / 8);
+    }
+    fn make(q: QmmWeight, n: usize) !quickmlx.mlx.mlx_array {
+        const words: usize = 4096 / 32 * @as(usize, @intCast(q.bits));
+        const host = try std.heap.page_allocator.alloc(u32, n * words);
+        defer std.heap.page_allocator.free(host);
+        @memset(host, 0);
+        for (0..n) |i| host[i * words] = q.codes[i % 3];
+        return test_operands.mlxElements(u32, host, &.{ @intCast(n), @intCast(words) }, .uint32);
+    }
+};
+
+/// `x @ w.T` for a `QmmWeight`, with every row of x one-hot at 0. Looks at the first and the last 128 columns
+/// of each row. The first wrong column, or null when they are right.
+fn qmmFirstWrong(s: quickmlx.mlx.mlx_stream, q: QmmWeight, w: quickmlx.mlx.mlx_array, n: usize, m_rows: c_int, dt: quickmlx.mlx.mlx_dtype) !?usize {
+    const m = quickmlx.mlx;
+    const K = 4096;
+    const affine = std.mem.eql(u8, q.mode, "affine");
+    var made: [6]m.mlx_array = @splat(.{});
+    defer for (made) |a| {
+        _ = m.mlx_array_free(a);
+    };
+    const host = try std.testing.allocator.alloc(f32, @as(usize, @intCast(m_rows)) * K);
+    defer std.testing.allocator.free(host);
+    for (host, 0..) |*v, i| v.* = @floatFromInt(@intFromBool(i % K == 0));
+    made[0] = test_operands.mlxElements(f32, host, &.{ m_rows, K }, .float32);
+    const groups = [_]c_int{ @intCast(n), @divExact(K, q.group_size) };
+    try std.testing.expectEqual(0, m.mlx_astype(&made[1], made[0], dt, s));
+    if (affine) {
+        try std.testing.expectEqual(0, m.mlx_ones(&made[2], &groups, 2, dt, s));
+        try std.testing.expectEqual(0, m.mlx_zeros(&made[3], &groups, 2, dt, s));
+    } else {
+        // The scale is a power of two with a bias of 127.
+        const one = test_operands.mlxElements(u8, &.{127}, &.{}, .uint8);
+        defer _ = m.mlx_array_free(one);
+        try std.testing.expectEqual(0, m.mlx_full(&made[2], &groups, 2, one, .uint8, s));
+    }
+    if (m.mlx_quantized_matmul(&made[4], made[1], w, made[2], made[3], true, .some(q.group_size), .some(q.bits), q.mode, s) != 0) return error.Refused;
+    try std.testing.expectEqual(0, m.mlx_astype(&made[5], made[4], .float32, s));
+    try std.testing.expectEqual(0, m.mlx_array_eval(made[5]));
+    const got = m.mlx_array_data_float32(made[5]) orelse return error.NoData;
+    for (0..@intCast(m_rows)) |row| for (0..256) |c| {
+        const i = if (c < 128) c else n - 256 + c;
+        if (got[row * n + i] != @as(f32, @floatFromInt(1 + i % 3))) return i;
+    };
+    return null;
+}
+
+test "gpu: #1666 a transposed quantized weight of more than 2^31 bytes gives the right result or is refused" {
+    const m = quickmlx.mlx;
+    var l = try Large.init(5);
+    defer l.deinit();
+    var buf: [1024]u8 = undefined;
+    var want_buf: [128]u8 = undefined;
+    for (QmmWeight.all, 0..) |q, k| {
+        // Exactly 2^31 bytes, and 64 rows more.
+        for ([_]usize{ q.limitRows(), q.limitRows() + 64 }) |n| {
+            const w = try q.make(n);
+            defer _ = m.mlx_array_free(w);
+            for ([_]m.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| for ([_]c_int{ 1, 4, 12, 64, 300 }) |rows| {
+                // The first weight in all three types, the others in one.
+                if (k > 0 and dt != .bfloat16) continue;
+                errdefer std.debug.print("{s} {d} bits, {t}, {d} rows of x, {d} rows of w\n", .{ q.mode, q.bits, dt, rows, n });
+                const over = n > q.limitRows();
+                if (qmmFirstWrong(l.s, q, w, n, rows, dt)) |wrong| {
+                    try std.testing.expectEqual(null, wrong);
+                    // From 64 rows on every chip takes a qmm_t kernel.
+                    try std.testing.expect(!over or rows < 64);
+                } else |err| {
+                    try std.testing.expectEqual(error.Refused, err);
+                    // qmv_fast takes the single row, and qmv_nax or qmv_mma the 12 rows of a 16-bit type.
+                    try std.testing.expect(over and rows != 1 and (rows != 12 or dt == .float32));
+                    const text = m.takeError(&buf) orelse return error.NoMessage;
+                    const bytes = n * 4096 * @as(usize, @intCast(q.bits)) / 8;
+                    const want = try std.fmt.bufPrint(&want_buf, "the weight matrix has {d} bytes, but the kernel can index only 2147483648", .{bytes});
+                    if (std.mem.indexOf(u8, text, want) == null) {
+                        std.debug.print("{s}\n", .{text});
+                        return error.WrongMessage;
+                    }
+                }
+            };
+        }
+    }
+}
+
 test "gpu: #1666 a refusal names the size and the limit" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const one = test_operands.mlxElements(f32, &.{1}, &.{}, .float32);
@@ -4334,7 +4435,7 @@ test "gpu: #1445 cross-dtype mlx_full and mlx_pad convert scalars in Stock GPU c
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1445_0001 });
     defer case.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -4409,7 +4510,7 @@ test "gpu: #1369 part2 #9 slice_update_add broadcasts size-1 axes as stride 0 (n
         .equal = &.{ .{ .u0, .u1 }, .{ .u0, .u2 }, .{ .u1, .u2 } },
     });
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -4451,7 +4552,7 @@ test "gpu: #1369 part2 #10a conv_transpose3d stride-2 writes 8 phases directly" 
     defer case.deinit();
     _ = try case.dimsAllow(.{ .u0 = 1 }, .{ .one = &.{.u0} });
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -4494,7 +4595,7 @@ test "gpu: #1369 part2 #10b conv3d pad_and_slice pads directly from strided inpu
     defer case.deinit();
     _ = try case.dimsAllow(.{ .u0 = 1 }, .{ .one = &.{.u0} });
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -4539,7 +4640,7 @@ test "gpu: #1369 part2 #14 isfinite/pad-edge/tile/sdpa-d48 dispatch 0 quickgroup
     defer case.deinit();
     _ = try case.dimsAllow(.{ .u0 = 1 }, .{ .one = &.{.u0} });
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 

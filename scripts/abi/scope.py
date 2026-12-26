@@ -16,7 +16,7 @@ args = parser.parse_args()
 plugin = args.plugin
 pin = re.search(r'turbonax/archive/([a-f0-9]{40})', (plugin/'build.zig.zon').read_text())[1]
 headers = {row.split('\t')[0] for row in (HERE/'mlx-c.tsv').read_text().splitlines()}
-native = set(re.findall(r'"(mlx_\w+)"', (REPO/'src/mlx_compat/exports.zig').read_text()))
+native = set(re.findall(r'"(mlx_\w+)"', (REPO/'packages/quickmlx/src/exports.zig').read_text()))
 wrapper = (plugin/'src/sdk_mlx_wrap.zig').read_text()
 delegates = set(re.findall(r'\bqs\.mlx\.(mlx_\w+)\(', wrapper))
 rejects = set()
@@ -76,7 +76,7 @@ if len(headers) != 676 or not native <= headers or not qwen or not turbo:
     raise SystemExit('Unexpected inventory inputs')
 plugin_rev = subprocess.check_output(['git', '-C', str(plugin), 'describe', '--always', '--dirty'], text=True).strip()
 print(f'On-demand scope scan ({date.today()}, plugin {plugin_rev}, TurboNAX {pin}); '
-      'src/mlx_compat/exports.zig owns which names Quicksilver exports.', file=sys.stderr)
+      'packages/quickmlx/src/exports.zig owns which names Quicksilver exports.', file=sys.stderr)
 print('symbol\taction\tsdk_direct\tsdk_rejects_zero_mode\tqwen_files\tturbonax_files')
 for name in sorted(headers):
     print(name, action(name), int(name in delegates), int(name in rejects),

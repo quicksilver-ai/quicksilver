@@ -24,13 +24,21 @@ flowchart LR
 | `x` | f32 | `[M, K]` |
 | `y` | f32 | `[M, N]` |
 
+## Signatures
+
+<!-- generated: begin -->
+This file includes code from MLX: `mlx/backend/metal/kernels/utils.h`, `mlx/backend/metal/kernels/steel/gemm/gemm.h`, `mlx/backend/metal/kernels/quantized_utils.h`, `mlx/backend/metal/kernels/quantized.h`. The kernels that it makes from that code are not listed here.
+
+Unit `kg_gather_quantized_qmv_f32`. Backends: metal. Math modes: `mlx_safe`. Metal 3.2.
+<!-- generated: end -->
+
 ## Parts that can be swapped
 
 None. The file compiles the kernels for the group sizes 32, 64 and 128 and for 2, 3, 4, 5, 6 and 8 bits. `affine_qmv_quad` exists only for 2, 4 and 8 bits.
 
 ## Dispatch
 
-`chooseQmm` and `chooseQmv` in `src/mlx_compat/stock_route.zig` pick the kernel, and `encodeQmm` starts it. The unit is `kg_gather_quantized_qmv_f32`. The first row that fits wins:
+`chooseQmm` and `chooseQmv` in `packages/quickmlx/src/stock_route.zig` pick the kernel, and `encodeQmm` starts it. The first row that fits wins:
 
 | Kernel | Used for | Threadgroups | Threads in one |
 |---|---|---|---|
@@ -43,7 +51,7 @@ None. The file compiles the kernels for the group sizes 32, 64 and 128 and for 2
 Divisions are rounded up. `bn` is 16 or 32. `v` is the number of rows that one threadgroup of `affine_qmv_wide` takes, 8 at most.
 
 - `getQmvBatchLimit` says from how many rows on a call goes to the matrix kernels instead.
-- The unit needs Metal 3.2. GPUs with NAX use it too.
+- GPUs with NAX use this file too.
 
 ## Exactness
 

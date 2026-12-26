@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const qf = @import("quickformats");
 const kg_common = @import("quickgroup_common");
 const test_operands = @import("qs_test_support").test_operands;
@@ -467,7 +468,7 @@ test "gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "gpu_tests.owners.test.gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-exact across precise, mlx_safe, and fast",
+        "src.gpu_tests.owners.test.gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-exact across precise, mlx_safe, and fast",
     );
 
     const modes = [_]qs.types.MathMode{ .precise, .mlx_safe, .fast };
@@ -801,7 +802,7 @@ test "gpu: #1190 PR B / #922 K01-K06 owners.zig: qs_f32_sort_key_mlx and qs_argm
     };
     var want_sort_key: [vals.len]u32 = undefined;
     for (vals, 0..) |bits, i| {
-        want_sort_key[i] = qs.mlx.floatToSortKey(@bitCast(bits));
+        want_sort_key[i] = quickmlx.mlx.floatToSortKey(@bitCast(bits));
     }
 
     // All (am_vals x am_vals) x 3 index relations (cand_i <, ==, > best_i), including

@@ -442,7 +442,7 @@ pub const HoldContext = struct {
     /// without contending on `mu` (#1452).
     inflight_handlers_hint: std.atomic.Value(u32) = .init(0),
     /// Per-context bounded spin duration (ns) before `waitForCapacity` falls back to
-    /// `pthread_cond_wait` on macOS (`0` = pure condvar wait, default for non-mlx_compat callers).
+    /// `pthread_cond_wait` on macOS (`0` = pure condvar wait, default for callers other than quickmlx).
     capacity_spin_ns: std.atomic.Value(u64) = .init(0),
     drop_epoch: u64 = 0,
     /// One-way monotonic flag: written ONLY under `mu` in `markFaulted()` (`.release`), read

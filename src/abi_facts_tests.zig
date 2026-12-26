@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const c_abi = @import("c_abi");
 const qb = @import("quickbatch");
 const qdev = @import("quickdevice");
@@ -244,6 +245,10 @@ test "package versions agree with quickpack.yaml" {
         },
         .{
             .manifest_rel = "packages/quickllm/quickpack.yaml",
+            .source = .{ .exempt = "no package semver constant in code" },
+        },
+        .{
+            .manifest_rel = "packages/quickmlx/quickpack.yaml",
             .source = .{ .exempt = "no package semver constant in code" },
         },
         .{
@@ -1047,12 +1052,12 @@ test "abi-facts (#337 C7 #4): root quickpack.yaml owns version across Zig, C hea
     try std.testing.expectEqualStrings(root_ver, c_umbrella.QUICKSILVER_VERSION_STRING);
 
     // 2. `mlx_version` derives `"quicksilver-" ++ version` from `src/version.zig`.
-    var mstr = qs.mlx.mlx_string_new();
-    defer _ = qs.mlx.mlx_string_free(mstr);
-    try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_version(&mstr));
+    var mstr = quickmlx.mlx.mlx_string_new();
+    defer _ = quickmlx.mlx.mlx_string_free(mstr);
+    try std.testing.expectEqual(@as(c_int, 0), quickmlx.mlx.mlx_version(&mstr));
     const expected_mlx = try std.fmt.allocPrint(a, "quicksilver-{s}", .{root_ver});
     defer a.free(expected_mlx);
-    try std.testing.expectEqualStrings(expected_mlx, std.mem.span(qs.mlx.mlx_string_data(mstr)));
+    try std.testing.expectEqualStrings(expected_mlx, std.mem.span(quickmlx.mlx.mlx_string_data(mstr)));
 
     // 3. `bindings/python/pyproject.toml` version matches `quickpack.yaml`.
     const pyproj = try cwd.readFileAlloc(io, "bindings/python/pyproject.toml", a, .limited(256 * 1024));
@@ -1242,15 +1247,14 @@ test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig own
     try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.busy)), @as(c_uint, @intCast(c_qe.QS_VERDICT_BUSY)));
     try std.testing.expectEqual(@as(c_uint, @backingInt(qe.Verdict.Code.failed)), @as(c_uint, @intCast(c_qe.QS_VERDICT_FAILED)));
 
-    // 4. K30: `qs_llm_transcendental.qk.hpp` file-scope `#define QS_LLM_MAX_HEAD_DIM` matches
-    //    `quickgroup_llm.MAX_HEAD_DIM` and sizes the RoPE shared buffer plus both paged and dense
-    //    GQA per-lane register arrays (`q_reg` and `acc`).
+    // 4. K30: `llm_transcendental_core.qkh.hpp` file-scope `#define QS_LLM_MAX_HEAD_DIM` matches
+    //    `quickgroup_llm.MAX_HEAD_DIM` and sizes the shared GQA per-lane register arrays
+    //    (`q_reg` and `acc`).
     var expected_def_buf: [64]u8 = undefined;
     const expected_def = try std.fmt.bufPrint(&expected_def_buf, "#define QS_LLM_MAX_HEAD_DIM {d}u", .{kg_llm.MAX_HEAD_DIM});
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, expected_def));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "QS_SHARED(float, buf, QS_LLM_MAX_HEAD_DIM);"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "float q_reg[QS_LLM_MAX_HEAD_DIM / 32u];"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "float acc[QS_LLM_MAX_HEAD_DIM / 32u];"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "q_reg[8]"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "acc[8]"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_CORE_SOURCE, expected_def));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_CORE_SOURCE, "float q_reg[QS_LLM_MAX_HEAD_DIM / 32u];"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_CORE_SOURCE, "float acc[QS_LLM_MAX_HEAD_DIM / 32u];"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_CORE_SOURCE, "q_reg[8]"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_CORE_SOURCE, "acc[8]"));
 }

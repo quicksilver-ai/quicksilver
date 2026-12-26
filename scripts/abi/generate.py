@@ -4,7 +4,7 @@ import re
 import sys
 
 here = Path(__file__).resolve().parent
-root = here.parents[1] / 'src/mlx_compat'
+root = here.parents[1] / 'packages/quickmlx/src'
 headers = dict(line.split('\t') for line in (here/'mlx-c.tsv').read_text().splitlines())
 source = (root/'mlx.zig').read_text()
 mapping = dict(c_int='int', usize='size_t', isize='intptr_t', f32='float', f64='double',

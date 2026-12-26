@@ -83,6 +83,7 @@ pub fn isAuditedMetalFile(rel_path: []const u8) bool {
 
     const under_kernel_roots =
         std.mem.startsWith(u8, rel_path, "packages/groups/") or
+        std.mem.startsWith(u8, rel_path, "packages/quickmlx/") or
         std.mem.startsWith(u8, rel_path, "src/");
     if (!under_kernel_roots) return false;
 

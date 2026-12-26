@@ -13,7 +13,7 @@ Start with the [roadmap](docs/EPIC.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 
 ## Core Runtime and MLX-Compatible ABI
 
-The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `src/ops.zig`, and the fused LLM operations are in `src/ext/llm.zig`; the `pub fn` declarations in each file give the current set. `quicksilver.mlx` and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
+The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `src/ops.zig`, and the fused LLM operations are in `src/ext/llm.zig`; the `pub fn` declarations in each file give the current set. The module [`quickmlx`](packages/quickmlx/README.md) and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
 
 ## MemPool Warmbuffer
 
@@ -23,7 +23,7 @@ Quicksilver's `MemPool` includes a generic, budgeted **Warmbuffer** pre-allocato
   - `QUICKSILVER_WARM_POOL_MB` sets the startup budget. [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) gives its grammar and default.
 - **Zig API**:
   - `qs.MemPool.warmBufferPool(budget_bytes)` / `qs.MemPool.warmSpecs(specs, budget_bytes)` using `qs.MemPool.WarmSpec` (`{ .bytes, .count }`).
-  - `qs.mlx.prewarmPool(budget_bytes)` / `qs.mlx.prewarmPoolSpecs(specs, budget_bytes)`.
+  - `quickmlx.mlx.prewarmPool(budget_bytes)` / `quickmlx.mlx.prewarmPoolSpecs(specs, budget_bytes)`.
 - **C ABI** (`include/quicksilver_ext.h`):
   - `size_t qs_mlx_prewarm_pool(size_t budget_bytes);` initializes the runtime if needed and returns the total bytes warmed (`0` on error or when `budget_bytes == 0`).
 - **Tuning Guidance**:

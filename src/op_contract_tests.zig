@@ -5,6 +5,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
+const quickmlx = @import("quickmlx");
 const op_contract = @import("op_contract");
 
 const Error = qs.Error;
@@ -657,7 +658,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu, out);
         try qs.ext.llm.fusedGeglu(cuda_dev, &cache, &enc, gu, out);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_fused_gate_up_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_fused_gate_up_bf16", CountingMock.boundPipelines()[0]);
         try std.testing.expectEqualStrings("qs_llm_fused_gate_up_bf16", CountingMock.boundPipelines()[1]);
     }
 
@@ -803,9 +804,9 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
             _ = try st.wait();
         }
         try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_rope_paged_kv_bf16", CountingMock.boundPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_llm_paged_kv_append_bf16", CountingMock.boundPipelines()[1]);
-        try std.testing.expectEqualStrings("qs_llm_paged_gqa_attn_bf16", CountingMock.boundPipelines()[2]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_paged_kv_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_paged_kv_append_bf16", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_paged_gqa_attn_bf16", CountingMock.boundPipelines()[2]);
 
         _ = try pool.end(seq, 0, null);
         try pool.close();
@@ -904,8 +905,8 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_f32, cfg);
         try qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, null, ids, w_bf16, cfg);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_moe_route_topk_bf16", CountingMock.boundPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_llm_moe_route_topk_bf16_out_bf16", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_moe_route_topk_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_moe_route_topk_bf16_out_bf16", CountingMock.boundPipelines()[1]);
     }
 
     // 5. greedyArgmax
@@ -927,8 +928,8 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.greedyArgmax(dev, &cache, &enc, logits_bf, ids, vals);
         try qs.ext.llm.greedyArgmax(dev, &cache, &enc, logits_f32, ids, vals);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_greedy_argmax_bf16", CountingMock.boundPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_llm_greedy_argmax_f32", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_greedy_argmax_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_greedy_argmax_f32", CountingMock.boundPipelines()[1]);
     }
 
     // 6. gdnStep
@@ -953,7 +954,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         CountingMock.resetCounts();
         try qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, beta, state, out);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_gdn_step_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_gdn_step_bf16", CountingMock.boundPipelines()[0]);
     }
 
     // 7. dispatchGrouped
@@ -1014,7 +1015,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         CountingMock.resetCounts();
         try qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, out);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try std.testing.expectEqualStrings("qs_llm_combine_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_combine_bf16", CountingMock.boundPipelines()[0]);
     }
 
     // 9. ropePositions
@@ -1045,14 +1046,14 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.ropePositions(dev, &cache, &enc, x_f32, pos, out_f32, cfg);
         try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
         try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatchedPipelines().len);
-        try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[1]);
-        try std.testing.expectEqualStrings("qs_llm_rope_positions_f32", CountingMock.dispatchedPipelines()[2]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_positions_f32", CountingMock.dispatchedPipelines()[2]);
         // Consecutive identical BF16 PSO binds are deduplicated.
         const rope_binds = CountingMock.boundPipelines();
         try std.testing.expectEqual(@as(usize, 2), rope_binds.len);
-        try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[0]);
-        try std.testing.expectEqualStrings("qs_llm_rope_positions_f32", rope_binds[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_positions_bf16", rope_binds[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_rope_positions_f32", rope_binds[1]);
     }
 
     // 10. denseGqaAttention
@@ -1081,11 +1082,11 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         try qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q_sq1, k, v, out_sq1, .{ .scale = 0.25, .is_causal = false, .window_size = 2 });
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
-        try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[0]);
-        try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_fus__llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[1]);
         const dense_binds = CountingMock.boundPipelines();
         try std.testing.expectEqual(@as(usize, 1), dense_binds.len);
-        try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[0]);
+        try std.testing.expectEqualStrings("qs_fus__llm_dense_gqa_attn_bf16", dense_binds[0]);
     }
 }
 
@@ -1107,7 +1108,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
 
     const in0 = makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float32);
     const out0 = makeBufTensor(0x20000, 0, &.{ 2, 8 }, .float32);
-    const shape_infos = [_]qs.custom_kernel.ShapeInfo{.{}};
+    const shape_infos = [_]quickmlx.custom_kernel.ShapeInfo{.{}};
 
     const pso_ck = try dev.compileKernel(.msl, "", "qs_ck_demo_float_float", .precise);
     try std.testing.expectEqual(op_contract.kernelId(op_contract.CUSTOM_KERNEL_FAMILY_NAME), pso_ck.kernel_id);
@@ -1150,7 +1151,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         CountingMock.resetCounts();
         try std.testing.expectError(
             Error.UnvalidatedDispatch,
-            qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, bad_pso, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0),
+            quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, bad_pso, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0),
         );
         try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -1164,7 +1165,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         CountingMock.resetCounts();
         try std.testing.expectError(
             Error.UnsupportedOperation,
-            qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_no_refl, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0),
+            quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_no_refl, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0),
         );
         try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -1174,19 +1175,19 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     CountingMock.resetCounts();
     try std.testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
+        quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &.{}, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
+        quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &.{}, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 0, 1, 1 }, .{ 16, 1, 1 }, null),
+        quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 0, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectError(
         Error.UnsupportedOperation,
-        qs.custom_kernel.dispatchPsoRw(cuda_dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
+        quickmlx.custom_kernel.dispatchPsoRw(cuda_dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -1197,12 +1198,12 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         CountingMock.resetCounts();
         try std.testing.expectError(
             Error.UnsupportedOperation,
-            qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
+            quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
         );
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     } else {
         CountingMock.resetCounts();
-        try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
+        try quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
@@ -1220,7 +1221,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         const want_repeat_binds: usize = 0;
         CountingMock.resetCounts();
-        try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
+        try quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
         try std.testing.expectEqual(want_repeat_binds, CountingMock.set_kernel_calls);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
@@ -1228,7 +1229,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         // every dimension fits in signed 32-bit `const constant int* <name>_shape`, so it succeeds.
         const max_i32_dim_in = makeBufTensor(0x30000, 0, &.{ std.math.maxInt(i32), 3 }, .uint8);
         CountingMock.resetCounts();
-        try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{max_i32_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
+        try quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{max_i32_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
         try std.testing.expectEqual(want_repeat_binds, CountingMock.set_kernel_calls);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
@@ -1244,7 +1245,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     CountingMock.resetCounts();
     try std.testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
+        quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -1253,14 +1254,14 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     CountingMock.resetCounts();
     try std.testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
+        quickmlx.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         CountingMock.resetCounts();
-        try qs.custom_kernel.dispatch(
+        try quickmlx.custom_kernel.dispatch(
             std.testing.allocator,
             dev,
             &cache,
@@ -1351,10 +1352,10 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
 
     const pso_normal = try dev.compileKernel(.msl, "", "replay_k0", .precise);
     const kv_names = [_][:0]const u8{
-        "qs_llm_kv_cow_copy_bf16",
-        "qs_llm_paged_kv_append_bf16",
-        "qs_llm_rope_paged_kv_bf16",
-        "qs_llm_paged_gqa_attn_bf16",
+        "qs_fus__llm_kv_cow_copy_bf16",
+        "qs_fus__llm_paged_kv_append_bf16",
+        "qs_fus__llm_rope_paged_kv_bf16",
+        "qs_fus__llm_paged_gqa_attn_bf16",
     };
 
     const t0 = try qs.Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{4}, .float32);
@@ -4114,7 +4115,7 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
 
     // Direct `steel_matmul` caller (`allow_m1 = true`) accepts M=1 trailing blocked_d512 tiles,
     // while default `routeMatmul` (`allow_m1 = false`) keeps refusing M <= 1 (#1395).
-    const m1_call: qs.mlx.stock_route.MatmulCall = .{
+    const m1_call: quickmlx.mlx.stock_route.MatmulCall = .{
         .dtype = .bfloat16,
         .m = 1,
         .n = 1025,
@@ -4127,10 +4128,10 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
         .supports_nax = false,
         .arch_size = 's',
     };
-    try std.testing.expectEqual(std.meta.Tag(qs.mlx.stock_route.MatmulRoute).invalid, std.meta.activeTag(qs.mlx.stock_route.routeMatmul(m1_call)));
+    try std.testing.expectEqual(std.meta.Tag(quickmlx.mlx.stock_route.MatmulRoute).invalid, std.meta.activeTag(quickmlx.mlx.stock_route.routeMatmul(m1_call)));
     var m1_direct = m1_call;
     m1_direct.allow_m1 = true;
-    try std.testing.expectEqual(std.meta.Tag(qs.mlx.stock_route.MatmulRoute).fused, std.meta.activeTag(qs.mlx.stock_route.routeMatmul(m1_direct)));
+    try std.testing.expectEqual(std.meta.Tag(quickmlx.mlx.stock_route.MatmulRoute).fused, std.meta.activeTag(quickmlx.mlx.stock_route.routeMatmul(m1_direct)));
 }
 
 test "op_contract mlx_sdpa_stock (#1345 PR 2): f16/f32 vector, 2pass, split (NAX+Steel), full (NAX+Steel) dispatch and contracts" {

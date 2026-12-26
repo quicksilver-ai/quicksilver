@@ -6,6 +6,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "gpu_tests.zig",
         "include",
         "src",
         "packages/backends",
@@ -24,6 +25,7 @@
         "packages/quickengine",
         "packages/quickformats",
         "packages/quickllm",
+        "packages/quickmlx",
         "packages/quickpack",
         "packages/quickquant",
         "packages/quickserve",

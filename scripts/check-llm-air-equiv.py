@@ -291,6 +291,19 @@ def build_baseline_dump_for_rev(repo_root: str, baseline_sha: str, tmpdir: str) 
         shutil.rmtree(wt_dir, ignore_errors=True)
 
 
+def is_llm_unit(unit: dict) -> bool:
+    uid = unit.get("id")
+    if isinstance(uid, str) and uid.startswith("kg_llm_"):
+        return True
+    name = unit.get("name")
+    return (
+        bool(unit.get("is_generated"))
+        and isinstance(name, str)
+        and name.startswith("llm_")
+        and name.endswith("_metal.metal")
+    )
+
+
 def unit_key(unit: dict) -> str:
     uid = unit.get("id")
     if isinstance(uid, str) and uid:
@@ -305,6 +318,8 @@ def unit_aliases(unit: dict) -> set[str]:
         aliases.add(uid)
         if uid.startswith("kg_llm_"):
             aliases.add(uid[len("kg_llm_") :])
+    elif is_llm_unit(unit):
+        aliases.add(str(unit["name"]).removesuffix("_metal.metal"))
     return aliases
 
 
@@ -312,6 +327,8 @@ def unit_display_name(unit: dict) -> str:
     uid = unit.get("id")
     if isinstance(uid, str) and uid.startswith("kg_llm_"):
         return uid[len("kg_llm_") :]
+    if is_llm_unit(unit):
+        return str(unit["name"]).removesuffix("_metal.metal")
     return unit_key(unit)
 
 
@@ -333,7 +350,7 @@ def resolve_unit_spec(spec: str, base_units: dict[str, dict], cand_units: dict[s
                 matches.append(key)
                 seen.add(key)
     if not matches:
-        known = sorted({unit_display_name(u) for u in cand_units.values() if (u.get("id") or "").startswith("kg_llm_")})
+        known = sorted({unit_display_name(u) for u in cand_units.values() if is_llm_unit(u)})
         raise BaselineError(f"unknown unit {spec!r} (known LLM units: {known})")
     if len(matches) > 1:
         raise BaselineError(f"ambiguous unit selector {spec!r}; matched {matches}")
@@ -344,8 +361,7 @@ def default_llm_unit_keys(base_units: dict[str, dict], cand_units: dict[str, dic
     keys: set[str] = set()
     for mapping in (base_units, cand_units):
         for key, u in mapping.items():
-            uid = u.get("id")
-            if isinstance(uid, str) and uid.startswith("kg_llm_"):
+            if is_llm_unit(u):
                 keys.add(key)
     return sorted(keys)
 
@@ -799,7 +815,7 @@ def main() -> int:
         "--unit",
         action="append",
         default=[],
-        help="repeatable unit id/name/alias filter (default: all kg_llm_* units from the build dump)",
+        help="repeatable unit id/name/alias filter (default: all quickgroup-llm static and generated units from the build dump)",
     )
     ap.add_argument("--repo-root", default=".", help="repository root")
     ap.add_argument(

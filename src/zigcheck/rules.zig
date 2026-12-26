@@ -2363,19 +2363,19 @@ const Walker = struct {
     fn evalNoUnrecordedNegOneReturnRules(self: *Walker) !void {
         if (!self.has_no_unrecorded_neg_one_return_rule) return;
 
-        const is_mlx_zig = std.mem.endsWith(u8, self.rel_path, "mlx_compat/mlx.zig");
-        const is_api_zig = std.mem.endsWith(u8, self.rel_path, "mlx_compat/api.zig") or
-            std.mem.endsWith(u8, self.rel_path, "mlx_compat/array_format.zig") or
-            std.mem.endsWith(u8, self.rel_path, "mlx_compat/dtype_rules.zig") or
+        const is_mlx_zig = std.mem.endsWith(u8, self.rel_path, "quickmlx/src/mlx.zig");
+        const is_api_zig = std.mem.endsWith(u8, self.rel_path, "quickmlx/src/api.zig") or
+            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/array_format.zig") or
+            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/dtype_rules.zig") or
             // Bodies of exports that `mlx.zig` forwards to; callers still enter through api.zig.
-            std.mem.endsWith(u8, self.rel_path, "mlx_compat/compile_kernel.zig") or
-            std.mem.endsWith(u8, self.rel_path, "mlx_compat/compile_recipes.zig") or
-            std.mem.endsWith(u8, self.rel_path, "mlx_compat/compile_trace.zig") or
-            std.mem.endsWith(u8, self.rel_path, "mlx_compat/linalg.zig") or
-            std.mem.endsWith(u8, self.rel_path, "mlx_compat/ops_compositions.zig") or
-            std.mem.endsWith(u8, self.rel_path, "mlx_compat/random_ext.zig") or
-            std.mem.endsWith(u8, self.rel_path, "mlx_compat/stock_fft.zig");
-        const in_mlx_compat = std.mem.startsWith(u8, self.rel_path, "src/mlx_compat/");
+            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/compile_kernel.zig") or
+            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/compile_recipes.zig") or
+            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/compile_trace.zig") or
+            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/linalg.zig") or
+            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/ops_compositions.zig") or
+            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/random_ext.zig") or
+            std.mem.endsWith(u8, self.rel_path, "quickmlx/src/stock_fft.zig");
+        const in_quickmlx = std.mem.startsWith(u8, self.rel_path, "packages/quickmlx/src/");
 
         // Collect all `c_int`-returning functions declared in `mlx.zig` by AST return type
         // (zero name-prefix heuristic; excludes `*_free`/`*_free_c` destructors and `fail*` helpers).
@@ -2422,7 +2422,7 @@ const Walker = struct {
                 walker: *Walker,
                 is_mlx_zig: bool,
                 is_api_zig: bool,
-                in_mlx_compat: bool,
+                in_quickmlx: bool,
                 cint_fns: *const std.StringHashMapUnmanaged(void),
                 row_i: usize,
                 include_tests: bool,
@@ -2484,7 +2484,7 @@ const Walker = struct {
                     if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
 
                     switch (tree.nodeTag(node)) {
-                        // Structural check 1b: direct @import of mlx.zig forbidden outside src/mlx_compat/api.zig.
+                        // Structural check 1b: direct @import of mlx.zig forbidden outside packages/quickmlx/src/api.zig.
                         .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
                             if (ctx.is_api_zig) return true;
                             const bname = tree.tokenSlice(main_tok);
@@ -2495,8 +2495,8 @@ const Walker = struct {
                             const raw_lit = tree.tokenSlice(tree.nodeMainToken(params[0]));
                             if (raw_lit.len < 2) return true;
                             const path_str = raw_lit[1 .. raw_lit.len - 1];
-                            const forbidden_import = std.mem.endsWith(u8, path_str, "mlx_compat/mlx.zig") or
-                                (ctx.in_mlx_compat and std.mem.eql(u8, path_str, "mlx.zig"));
+                            const forbidden_import = std.mem.endsWith(u8, path_str, "quickmlx/src/mlx.zig") or
+                                (ctx.in_quickmlx and std.mem.eql(u8, path_str, "mlx.zig"));
                             if (forbidden_import) {
                                 const cur_decl = ctx.walker.tokDecl(main_tok);
                                 try ctx.walker.emitRowHitAtDecl(
@@ -2504,13 +2504,13 @@ const Walker = struct {
                                     main_tok,
                                     cur_decl,
                                     "@import(mlx.zig)",
-                                    "direct @import of mlx.zig bypasses ErrFrame facade; import mlx_compat/api.zig (ME-1)",
+                                    "direct @import of mlx.zig bypasses ErrFrame facade; import quickmlx/src/api.zig (ME-1)",
                                 );
                             }
                         },
-                        // Structural check 2a: no unrecorded `return -1` in src/mlx_compat/.
+                        // Structural check 2a: no unrecorded `return -1` in packages/quickmlx/src/.
                         .@"return" => {
-                            if (!ctx.in_mlx_compat) return true;
+                            if (!ctx.in_quickmlx) return true;
                             const expr = tree.nodeData(node).opt_node.unwrap() orelse return true;
                             if (Ctx.isNegOneExpr(tree, expr)) {
                                 const cur_decl = ctx.walker.tokDecl(main_tok);
@@ -2557,7 +2557,7 @@ const Walker = struct {
                         },
                         // Structural check 1a & 2b: commitGlobalError confined to owners; no bare failErr(@errorName).
                         .call, .call_comma, .call_one, .call_one_comma => {
-                            if (!ctx.in_mlx_compat) return true;
+                            if (!ctx.in_quickmlx) return true;
                             var cbuf: [1]Ast.Node.Index = undefined;
                             const full = tree.fullCall(&cbuf, node) orelse return true;
                             const callee_tok = tree.lastToken(full.ast.fn_expr);
@@ -2605,7 +2605,7 @@ const Walker = struct {
                 .walker = self,
                 .is_mlx_zig = is_mlx_zig,
                 .is_api_zig = is_api_zig,
-                .in_mlx_compat = in_mlx_compat,
+                .in_quickmlx = in_quickmlx,
                 .cint_fns = &cint_fns,
                 .row_i = ri,
                 .include_tests = row.include_tests,
@@ -6356,8 +6356,8 @@ test "error-path: Walker.evalNoOffsetToUnsignedIndexRules" {
     const rows = [_]root.Row{.{
         .id = "HV-1",
         .added_by = "host-view-1457",
-        .scope = &.{"src/mlx_compat/"},
-        .owners = &.{.{ .path = "src/mlx_compat/host_view.zig" }},
+        .scope = &.{"packages/quickmlx/src/"},
+        .owners = &.{.{ .path = "packages/quickmlx/src/host_view.zig" }},
         .allow = &.{},
         .include_tests = false,
         .rule = .no_offset_to_unsigned_index,
@@ -6376,7 +6376,7 @@ test "error-path: Walker.evalNoOffsetToUnsignedIndexRules" {
             var walker: Walker = .{
                 .allocator = a,
                 .scratch = scratch_arena.allocator(),
-                .rel_path = "src/mlx_compat/mlx.zig",
+                .rel_path = "packages/quickmlx/src/mlx.zig",
                 .tree = t,
                 .rows = rs,
                 .computed_allow = &.{},
@@ -6453,7 +6453,7 @@ test "error-path: Walker.evalNoUnrecordedNegOneReturnRules" {
     const rows = [_]root.Row{.{
         .id = "ME-1",
         .added_by = "mlx-error-context-1231",
-        .scope = &.{"src/"},
+        .scope = &.{"packages/quickmlx/"},
         .owners = &.{},
         .allow = &.{},
         .include_tests = false,
@@ -6473,7 +6473,7 @@ test "error-path: Walker.evalNoUnrecordedNegOneReturnRules" {
             var walker: Walker = .{
                 .allocator = a,
                 .scratch = scratch_arena.allocator(),
-                .rel_path = "src/mlx_compat/mlx.zig",
+                .rel_path = "packages/quickmlx/src/mlx.zig",
                 .tree = t,
                 .rows = rs,
                 .computed_allow = &.{},

@@ -12,6 +12,7 @@ const lifecycle_handle = @import("lifecycle_handle");
 const qsenv = @import("qsenv");
 const quickformats = @import("quickformats");
 const quickllm = @import("quickllm");
+const quickmlx = @import("quickmlx");
 const quickweights = @import("quickweights");
 const quickgroup_elem = @import("quickgroup_elem");
 const quickgroup_llm = @import("quickgroup_llm");
@@ -50,6 +51,11 @@ export fn consumerSurfaceCheck() usize {
     // quickllm -> quicksilver, quickcache, quickgroup_llm, op_contract and metal_units (nested leaf import)
     _ = &quickllm.llm.Step.begin;
     _ = &quickllm.kv_pool.KvPool.init;
+
+    // quickmlx -> quicksilver, mlx_stock_metal, quickformats, op_contract and metal_units (nested leaf import)
+    _ = &quickmlx.mlx.mlx_array_new;
+    _ = &quickmlx.custom_kernel.generateSource;
+    _ = &quickmlx.mlx_mxfp.stockQuantizeDims;
 
     // ext + cabi_error
     _ = &qs.ext.Registry.registerKernel;

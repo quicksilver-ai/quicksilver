@@ -61,7 +61,7 @@ tar -C "$ROOT" \
   --exclude='.zig-cache' \
   --exclude='zig-out' \
   --exclude='.git' \
-  -cf - build.zig build.zig.zon LICENSE README.md THIRD-PARTY-MLX.txt docs/ENVIRONMENT.md include scripts src packages tests | tar -xf - -C "$WORK"
+  -cf - build.zig build.zig.zon gpu_tests.zig LICENSE README.md THIRD-PARTY-MLX.txt docs/ENVIRONMENT.md include scripts src packages tests | tar -xf - -C "$WORK"
 
 cp "$WORK/build.zig" "$TMP_REAL/build.zig.orig"
 cp "$WORK/packages/quickpack/src/manifest.zig" "$TMP_REAL/manifest.zig.orig"

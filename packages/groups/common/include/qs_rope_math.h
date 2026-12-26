@@ -14,7 +14,7 @@
 #define QS_ROPE_MATH_H
 
 // Function-scoped contraction and reassociation guards so including `qs_rope_math.h`
-// inside a multi-kernel translation unit (e.g. `qs_llm_transcendental.qk.hpp` under
+// inside a multi-kernel translation unit (e.g. `llm_transcendental_core.qkh.hpp` under
 // `mlx_safe`, `ops_norm_reduce_core.qkh.hpp`, or a `.fast` compile) never alters FP
 // behavior for unrelated kernels and never folds double-float error terms.
 #if defined(__clang__) || defined(__METAL_VERSION__)

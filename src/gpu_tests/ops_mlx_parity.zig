@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 
@@ -603,7 +604,7 @@ test "gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0" {
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0",
+        "src.gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0",
     );
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_0101 });
@@ -637,7 +638,7 @@ test "gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + tra
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + traditional + large offset) bit-exact vs Stock MLX 0.33.0",
+        "src.gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + traditional + large offset) bit-exact vs Stock MLX 0.33.0",
     );
 
     var x_f: [2 * 2 * 3 * 24]f32 = undefined;
@@ -751,7 +752,7 @@ test "gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + tra
 }
 
 test "gpu: #667 qs_ops_mlx12 reduce_axis_mlx (small_bf16 + row_bf16, sum + mean) bit-exact vs Stock MLX 0.33.0" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const ctx = try m.getContext();
@@ -835,7 +836,7 @@ test "gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) 
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) bit-exact vs Stock MLX 0.33.0",
+        "src.gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) bit-exact vs Stock MLX 0.33.0",
     );
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_0401 });
