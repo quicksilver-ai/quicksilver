@@ -3516,6 +3516,19 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
                 try std.testing.expectError(Error.ThreadgroupSizeExceeded, enc_lim.launchThreads(ticket_512, .{ 64, 1, 1 }, .{ 1024, 1, 1 }));
                 try enc_lim.launchThreadgroups(ticket_512, .{ 1, 1, 1 }, .{ 512, 1, 1 });
                 try enc_lim.launchThreads(ticket_512, .{ 64, 1, 1 }, .{ 512, 1, 1 });
+                // #1666: at most 2^32 - 1 threads on each axis; the axes do not add up.
+                for (0..3) |axis| {
+                    var groups: [3]u32 = @splat(1);
+                    var threads: [3]u32 = @splat(1);
+                    threads[axis] = 256;
+                    groups[axis] = 1 << 24;
+                    const launched = enc_lim.dispatch_count;
+                    try std.testing.expectError(Error.DispatchGridExceeded, enc_lim.launchThreadgroups(ticket_512, groups, threads));
+                    try std.testing.expectEqual(launched, enc_lim.dispatch_count);
+                    groups[axis] -= 1;
+                    try enc_lim.launchThreadgroups(ticket_512, groups, threads);
+                }
+                try enc_lim.launchThreadgroups(ticket_512, .{ 1 << 20, 1 << 20, 1 }, .{ 256, 1, 1 });
                 enc_lim.invalidateCachedState();
                 // After invalidateCachedState(), current_max_tg == 0 fails closed.
                 try std.testing.expectError(Error.ThreadgroupSizeExceeded, enc_lim.launchThreadgroups(ticket_512, .{ 1, 1, 1 }, .{ 32, 1, 1 }));

@@ -1106,7 +1106,22 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startWithCache(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, diag_ctx);
+        return startWithToolGate(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, null, diag_ctx);
+    }
+
+    pub fn startWithToolGate(
+        io: std.Io,
+        gpa: Allocator,
+        host: *engine_host.EngineHost,
+        tracker: ?InflightTracker,
+        prompt_tokens: []const u32,
+        max_tokens: u32,
+        sampling: SamplingParams,
+        req_logprobs: u8,
+        tool_gate: ?*const qe.ToolGate,
+        diag_ctx: DiagContext,
+    ) StartResult {
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, .{}, tool_gate, diag_ctx);
     }
 
     pub fn startWithCache(
@@ -1121,19 +1136,7 @@ pub const ActiveGeneration = struct {
         cache: qe.CacheHint,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startWithCacheAndPromptLogprobs(
-            io,
-            gpa,
-            host,
-            tracker,
-            prompt_tokens,
-            max_tokens,
-            sampling,
-            req_logprobs,
-            false,
-            cache,
-            diag_ctx,
-        );
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, null, diag_ctx);
     }
 
     pub fn startWithCacheAndPromptLogprobs(
@@ -1147,6 +1150,23 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         prompt_logprobs: bool,
         cache: qe.CacheHint,
+        diag_ctx: DiagContext,
+    ) StartResult {
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, prompt_logprobs, cache, null, diag_ctx);
+    }
+
+    fn startFull(
+        io: std.Io,
+        gpa: Allocator,
+        host: *engine_host.EngineHost,
+        tracker: ?InflightTracker,
+        prompt_tokens: []const u32,
+        max_tokens: u32,
+        sampling: SamplingParams,
+        req_logprobs: u8,
+        prompt_logprobs: bool,
+        cache: qe.CacheHint,
+        tool_gate: ?*const qe.ToolGate,
         diag_ctx: DiagContext,
     ) StartResult {
         const prompt_len: u32 = std.math.cast(u32, prompt_tokens.len) orelse return .{ .err = .{
@@ -1167,6 +1187,7 @@ pub const ActiveGeneration = struct {
             .sampling = qe_sampling,
             .eos = qe.span(u32, host.info.eosSlice()),
             .logprobs = req_logprobs,
+            .tool_gate = tool_gate,
             .cache = cache,
             .prompt_logprobs = prompt_logprobs,
         };
@@ -1328,6 +1349,7 @@ pub const CollectedGeneration = struct {
     prompt_tokens: u32,
     completion_tokens: u32,
     finish_reason: []const u8,
+    finish_details: ?[]const u8 = null,
 };
 
 pub const CollectResult = union(enum) {
@@ -1472,6 +1494,10 @@ pub fn collectNonStreaming(
     gen.setFinish(finishKindFromTerminal(terminal, stopped_by_seq), terminal);
     const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else gen.prompt_len;
     const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
+    const fd: ?[]const u8 = if (terminal.finishDetailsSlice()) |s|
+        (arena.dupe(u8, s) catch return .{ .err = oom_err })
+    else
+        null;
     return .{ .ok = .{
         .reasoning = out_reasoning.items,
         .text = out_text.items,
@@ -1480,6 +1506,7 @@ pub fn collectNonStreaming(
         .prompt_tokens = pt,
         .completion_tokens = completion_tokens,
         .finish_reason = fr,
+        .finish_details = fd,
     } };
 }
 
@@ -1488,6 +1515,7 @@ pub const StreamSummary = struct {
     completion_tokens: u32,
     emitted_bytes: usize,
     finish_reason: []const u8,
+    finish_details: ?[]const u8 = null,
 };
 
 /// Single-owner SSE streaming drain loop driven by the same `ChatReasoningSplitter` as
@@ -1560,11 +1588,16 @@ pub fn drainStream(
     gen.setFinish(finishKindFromTerminal(terminal, stopped_by_seq), terminal);
     const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else gen.prompt_len;
     const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
+    const fd: ?[]const u8 = if (terminal.finishDetailsSlice()) |s|
+        try arena.dupe(u8, s)
+    else
+        null;
     return .{
         .prompt_tokens = pt,
         .completion_tokens = completion_tokens,
         .emitted_bytes = emitted_bytes,
         .finish_reason = fr,
+        .finish_details = fd,
     };
 }
 
@@ -2055,11 +2088,17 @@ pub fn handleCompletions(
                     .{ .name = "x-accel-buffering", .value = "no" },
                 },
             },
-        }) catch return;
+        }) catch {
+            gen.finish = .disconnected;
+            return;
+        };
 
         var initial_emitted: usize = 0;
         if (comp_req.echo) {
-            writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, echo_text, null, 0, null) catch return;
+            writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, echo_text, null, 0, null) catch {
+                gen.finish = .disconnected;
+                return;
+            };
             initial_emitted += echo_text.len;
         }
 

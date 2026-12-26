@@ -18,6 +18,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const quickweights = @import("quickweights");
 const ext = qs.ext;
 
 comptime {
@@ -2458,7 +2459,7 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
         try std.testing.expect(arena.buf.ownerHold().?.ctx != qs.lifecycle.hold.fallbackContext());
 
         // #776 / #635: AlignedWeightArena slab Buffer must bind to ctx.holdContext(), not fallbackContext().
-        var warena = ctx.createAlignedWeightArena(alloc);
+        var warena = quickweights.AlignedWeightArena.initWithContext(alloc, &ctx);
         const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
         const wt = try warena.copyAligned(std.mem.sliceAsBytes(&vals), &.{ 2, 2 }, .float32);
         try std.testing.expect(wt.owner != null);

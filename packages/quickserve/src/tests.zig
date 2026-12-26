@@ -42,7 +42,7 @@ const FakeJob = struct {
 const FakeEngineState = struct {
     /// Generous deadline for every condition wait in tests: never decides a passing
     /// result, only turns a broken cancel or lost wake into a loud failure naming the wait (#1413).
-    const WAIT_TIMEOUT_MS: i64 = 3_000;
+    const WAIT_TIMEOUT_MS: i64 = 15_000;
     /// Hard upper bound on lockstep tokens emitted during a client-disconnect test (#1413).
     const MAX_DISCONNECT_LOCKSTEP_TOKENS: u32 = 4096;
 
@@ -2458,6 +2458,7 @@ test "http: SSE client disconnect cancels active generation on /v1/completions a
 
     for (cases) |c| {
         const before_cancel = fake.running_cancel_observed.load(.acquire);
+        const before_cancel_calls = fake.cancel_count.load(.acquire);
         const before_fin = fake.finished_count.load(.acquire);
 
         const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
@@ -2470,18 +2471,28 @@ test "http: SSE client disconnect cancels active generation on /v1/completions a
         );
         try sw.interface.flush();
 
-        // Read headers + initial SSE chunk, then abruptly drop the client connection mid-stream.
+        // Read until the first generated token ("Hello", token 200) arrives on the SSE stream.
+        // A single `readSliceShort` can return after only HTTP headers or `/v1/chat/completions`'s
+        // initial `"role":"assistant"` chunk, closing the socket before `FakeEngineState` enters
+        // `.disconnect_stream` (cancelling the job while queued or before `prefilled`).
         var rbuf: [1024]u8 = undefined;
         var sr = st.reader(io, &rbuf);
-        var chunk: [256]u8 = undefined;
-        const n = try sr.interface.readSliceShort(&chunk);
-        try std.testing.expect(n > 0);
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(gpa);
+        while (std.mem.indexOf(u8, seen.items, "Hello") == null) {
+            const avail = try sr.interface.peekGreedy(1);
+            try std.testing.expect(avail.len > 0);
+            try seen.appendSlice(gpa, avail);
+            sr.interface.toss(avail.len);
+            try std.testing.expect(seen.items.len < 16384);
+        }
         st.close(io);
         fake.releaseDisconnect();
 
         // Wait deterministically on `FakeEngineState.cond` (bounded) for the server to detect
         // disconnect, cancel the engine, and drain `finished` (#1413).
         try fake.waitFinishedCount(before_fin + 1);
+        try std.testing.expect(fake.cancel_count.load(.acquire) > before_cancel_calls);
         try std.testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
         try fake.expectNoWaitTimeout();
     }
@@ -6036,20 +6047,55 @@ test "http (#1619): tool_choice validation/honoring and top_logprobs=0 emits emp
             }
         }
 
-        const unsupported_cases = [_][]const u8{
+        // Forced tool_choice without tools (or naming an undeclared tool) returns 400 invalid_request_error (#1668).
+        const missing_tools_cases = [_][]const u8{
             "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"required\"}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"tool_choice\":\"required\"}",
             "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"other\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}",
         };
-        for (unsupported_cases) |body| {
+        for (missing_tools_cases) |body| {
             const res = try qs.chat_completions.parseChatRequest(a, body, "m", 1000, .{});
             switch (res) {
                 .ok => return error.TestUnexpectedResult,
                 .err => |e| {
                     try std.testing.expectEqual(std.http.Status.bad_request, e.status);
                     try std.testing.expectEqualStrings("tool_choice", e.param.?);
-                    try std.testing.expectEqualStrings("unsupported_capability", e.code.?);
                 },
             }
+        }
+
+        // Forced tool_choice with declared tools succeeds and narrows single-tool "required" to that function.
+        const res_req_one = try qs.chat_completions.parseChatRequest(
+            a,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"required\",\"parallel_tool_calls\":false}",
+            "m",
+            1000,
+            .{},
+        );
+        switch (res_req_one) {
+            .ok => |cr| {
+                try std.testing.expect(cr.has_tools);
+                try std.testing.expect(!cr.allow_parallel_tools);
+                try std.testing.expectEqualStrings("f", cr.forced_tool.?.name);
+                try std.testing.expect(cr.tools_json != null);
+            },
+            .err => return error.TestUnexpectedResult,
+        }
+
+        const res_bad_parallel = try qs.chat_completions.parseChatRequest(
+            a,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"parallel_tool_calls\":\"no\"}",
+            "m",
+            1000,
+            .{},
+        );
+        switch (res_bad_parallel) {
+            .ok => return error.TestUnexpectedResult,
+            .err => |e| {
+                try std.testing.expectEqual(std.http.Status.bad_request, e.status);
+                try std.testing.expectEqualStrings("parallel_tool_calls", e.param.?);
+            },
         }
     }
 

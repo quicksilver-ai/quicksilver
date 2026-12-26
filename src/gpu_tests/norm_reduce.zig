@@ -3779,6 +3779,41 @@ test "gpu: #1328 bf16 zero-fptrunc reduce minmax (small & tree) payload NaN, sig
     }
 }
 
+test "gpu: #1666 a reduce with more than 2^32 threads on one axis is refused, not half done" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const LS = test_operands.LayoutSpec;
+    // One threadgroup of 256 threads per column, and more than 32 rows for the tree kernel.
+    const rows = 33;
+    const cols = (1 << 24) + 64;
+    const ones = try std.heap.page_allocator.alloc(u16, rows * cols);
+    defer std.heap.page_allocator.free(ones);
+    @memset(ones, 0x3f80);
+
+    var case = try test_operands.Case.init(&ctx, std.heap.page_allocator, .{ .seed = 0x1666_0001 });
+    defer case.deinit();
+    const d = try case.dims(.{ .R = @as(i32, rows), .C = @as(i32, cols) });
+    const src = try case.input("src", .bfloat16, &.{ d.R, d.C }, .{
+        .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .tree),
+        .set = .{ .literal_u16 = ones },
+    });
+    const dst = try case.output("dst", .bfloat16, &.{d.C}, .{
+        .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .tree),
+    });
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    const reduced = qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor, 0, .sum, .fast_lossless);
+    enc.end();
+    _ = try cb.commitAndWait();
+    if (reduced) |_| {
+        for (try dst.logical(u16), 0..) |v, i| if (v != 0x4204) {
+            std.debug.print("column {d} of {d}: 0x{x}, 33 is 0x4204\n", .{ i, cols, v });
+            return error.WrongElement;
+        };
+        return error.NotRefused;
+    } else |err| try std.testing.expectEqual(error.DispatchGridExceeded, err);
+}
+
 test "gpu: #1356 f16 mlx_fast_rope zero-cast single-dispatch (stock MLX rope.metal)" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
     const m = qs.mlx;

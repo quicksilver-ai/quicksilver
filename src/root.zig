@@ -75,10 +75,6 @@ pub const mlx_nax_sdpa = @import("mlx_nax_sdpa.zig");
 pub const mlx_sdpa_stock = @import("mlx_sdpa_stock.zig");
 pub const mlx_mxfp = @import("mlx_mxfp.zig");
 pub const replay = @import("replay.zig");
-pub const weights = @import("weights.zig");
-pub const SafetensorsFile = weights.SafetensorsFile;
-pub const ShardedSafetensors = weights.ShardedSafetensors;
-pub const AlignedWeightArena = weights.AlignedWeightArena;
 
 pub const BackendKind = backend.BackendKind;
 pub const BackendRegistry = backend.registry;
@@ -274,11 +270,6 @@ pub const Context = struct {
         return Arena.initWithHoldContext(self.dev, capacity_bytes, self.hold_ctx);
     }
 
-    /// Create an `AlignedWeightArena` bound to this `Context` (`#635`, `#1121` P2).
-    pub fn createAlignedWeightArena(self: *Context, allocator: std.mem.Allocator) AlignedWeightArena {
-        return AlignedWeightArena.initWithContext(allocator, self);
-    }
-
     /// Create a refcounted heap `MemPool` bound exclusively to this `Context`'s
     /// device, queue, and `HoldContext` (Teardown Clause 1a & Clause 2).
     pub fn createPool(self: *Context, allocator: std.mem.Allocator) Error!*MemPool {
@@ -350,7 +341,6 @@ test {
     _ = mlx_nax_gemm;
     _ = ops;
     _ = ext.llm;
-    _ = weights;
     _ = custom_kernel;
     _ = @import("cuda/tuning.zig");
     _ = backend.rdna4_hsa;
