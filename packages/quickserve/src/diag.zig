@@ -628,26 +628,6 @@ pub fn hashBinaryFileSha256Hex(allocator: Allocator, path: []const u8) ?[64]u8 {
     return fsopen.sha256StreamHex(&file) catch null;
 }
 
-/// Hash the `qsrv` executable for the built-in engine: if `argv0` contains `/`, hashes it
-/// directly; if `argv0` is a bare command name launched from `PATH`, resolves it along
-/// `path_env` via `hashBinaryFileSha256Hex`.
-pub fn hashExecutableSha256Hex(allocator: Allocator, argv0: []const u8, path_env: ?[]const u8) ?[64]u8 {
-    if (argv0.len == 0) return null;
-    if (std.mem.indexOfScalar(u8, argv0, '/') != null) {
-        return hashBinaryFileSha256Hex(allocator, argv0);
-    }
-    if (path_env) |penv| {
-        var it = std.mem.splitScalar(u8, penv, ':');
-        while (it.next()) |dir| {
-            if (dir.len == 0) continue;
-            const cand = std.fs.path.join(allocator, &.{ dir, argv0 }) catch continue;
-            defer allocator.free(cand);
-            if (hashBinaryFileSha256Hex(allocator, cand)) |hex| return hex;
-        }
-    }
-    return hashBinaryFileSha256Hex(allocator, argv0);
-}
-
 /// Thread-safe, single-write diagnostic line sink (defaults to `STDERR_FILENO`).
 pub const LogSink = struct {
     mu: std.Io.Mutex = .init,
