@@ -14,7 +14,11 @@ comptime {
     _ = @import("src/gpu_tests/matmul.zig");
     _ = @import("src/gpu_tests/sdpa.zig");
     _ = @import("src/gpu_tests/runtime.zig");
+    _ = @import("packages/quickmlx/test/gpu/device_info.zig");
     _ = @import("packages/quickmlx/test/gpu/sdpa.zig");
+    _ = @import("packages/quickmlx/test/gpu/runtime.zig");
+    _ = @import("packages/quickmlx/test/gpu/residency.zig");
+    _ = @import("packages/quickmlx/test/gpu/kernels.zig");
     _ = @import("packages/quickmlx/test/gpu/mlx_compat.zig");
     _ = @import("src/gpu_tests/llm_ext.zig");
     _ = @import("src/gpu_tests/llm_native.zig");

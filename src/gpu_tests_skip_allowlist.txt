@@ -9,7 +9,8 @@
 # Rules:
 # - Exact Zig test names only (one per line; no wildcards or regexes).
 # - Every entry must correspond to a real `test "..."` in the file its prefix names:
-#   `src.gpu_tests.<area>.test.<name>` is in `src/gpu_tests/<area>.zig`.
+#   `src.gpu_tests.<area>.test.<name>` is in `src/gpu_tests/<area>.zig`, and
+#   `packages.quickmlx.test.gpu.<area>.test.<name>` is in `packages/quickmlx/test/gpu/<area>.zig`.
 # - Any skipped test NOT listed here fails the Lane A run.
 
 # Metal 4.0 NAX tests (unsupported on paravirtual / pre-M5 GPUs where supportsNax() == false):
@@ -22,7 +23,7 @@ src.gpu_tests.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F +
 
 # Metal 3 MTLResidencySet tests (unsupported on Apple Paravirtual Apple5 GPU):
 src.gpu_tests.runtime.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits
-src.gpu_tests.residency.test.gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set
+packages.quickmlx.test.gpu.residency.test.gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set
 
 # #667 NAX kernel coverage tests (call requireNax; NAX=false on paravirtual / pre-M5 runners):
 src.gpu_tests.device_nax.test.gpu: #667 quickgroup-nax qs_mlx_nax_qmm all 33 remaining Q4/Q2 kernels vs CPU f64

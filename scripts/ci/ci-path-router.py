@@ -509,6 +509,10 @@ GPU_TEST_FILE_MAP: dict[str, str] = {
     "src/gpu_tests/residency.zig": "src.gpu_tests.residency.test.",
     "src/gpu_tests/runtime.zig": "src.gpu_tests.runtime.test.",
     "src/gpu_tests/sdpa.zig": "src.gpu_tests.sdpa.test.",
+    "packages/quickmlx/test/gpu/device_info.zig": "packages.quickmlx.test.gpu.device_info.test.",
+    "packages/quickmlx/test/gpu/kernels.zig": "packages.quickmlx.test.gpu.kernels.test.",
+    "packages/quickmlx/test/gpu/residency.zig": "packages.quickmlx.test.gpu.residency.test.",
+    "packages/quickmlx/test/gpu/runtime.zig": "packages.quickmlx.test.gpu.runtime.test.",
     "packages/quickmlx/test/gpu/sdpa.zig": "packages.quickmlx.test.gpu.sdpa.test.",
 }
 

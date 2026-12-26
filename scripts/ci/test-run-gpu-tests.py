@@ -568,15 +568,15 @@ class RunGpuTestsUnit(unittest.TestCase):
         self.assertEqual(mac_body.count("QS_TEST_HIDE_NAX"), 1)
 
         expected_required = {
-            "src.gpu_tests.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent",
-            "src.gpu_tests.runtime.test.gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0",
+            "packages.quickmlx.test.gpu.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent",
+            "packages.quickmlx.test.gpu.runtime.test.gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0",
             "src.gpu_tests.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)",
-            "src.gpu_tests.runtime.test.gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs",
-            "src.gpu_tests.runtime.test.gpu: #875 live encoder qs_ck dispatch refused under verify mode",
+            "packages.quickmlx.test.gpu.runtime.test.gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs",
+            "packages.quickmlx.test.gpu.runtime.test.gpu: #875 live encoder qs_ck dispatch refused under verify mode",
             "src.gpu_tests.runtime.test.gpu: #875 MPP tensor<device const half> compile probe",
-            "src.gpu_tests.residency.test.gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared cast escape fails verify mode",
-            "src.gpu_tests.residency.test.gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)",
-            "src.gpu_tests.residency.test.gpu: NativeGraph replay of a verified custom kernel, then eager operations (#1341)",
+            "packages.quickmlx.test.gpu.residency.test.gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared cast escape fails verify mode",
+            "packages.quickmlx.test.gpu.residency.test.gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)",
+            "packages.quickmlx.test.gpu.residency.test.gpu: NativeGraph replay of a verified custom kernel, then eager operations (#1341)",
         }
         self.assertTrue(
             expected_required.issubset(set(req_tests)),

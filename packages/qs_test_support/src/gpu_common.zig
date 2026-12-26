@@ -324,6 +324,21 @@ pub fn fusionParamsSlot(comptime root: anytype) u32 {
     };
 }
 
+/// Fail-closed residency membership assertion (#392, #528):
+/// - When the device supports Metal 3 `MTLResidencySet` (all Apple Silicon macOS 15+ hardware),
+///   `residencyContainsForTest` MUST return a non-null bool equal to `want` (never silently pass).
+/// - When the device does not support residency sets (e.g. paravirtual CI VM or dynamic Metal
+///   plugin without internal test probes), `residencyContainsForTest` MUST return `null`.
+pub fn expectResidencyContains(dev_raw: *anyopaque, queue_raw: *anyopaque, buf_raw: *anyopaque, want: bool) !void {
+    if (qs.backend.metal.supportsResidencySetsForTest(dev_raw)) {
+        const is_res = qs.backend.metal.residencyContainsForTest(queue_raw, buf_raw) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqual(want, is_res);
+    } else {
+        try std.testing.expectEqual(@as(?bool, null), qs.backend.metal.residencyContainsForTest(queue_raw, buf_raw));
+    }
+}
+
 pub const SdpaRef = struct {
     want: []u16,
     floors: []f32,
