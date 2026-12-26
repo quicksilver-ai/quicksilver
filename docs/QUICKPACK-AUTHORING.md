@@ -293,6 +293,38 @@ qpk licenses
 qpk publish --check
 ```
 
+### Signing Third-Party Releases (Git-Style SSH Signing)
+
+Third-party package publishers sign releases using standard OpenSSH keys (`ssh-keygen -Y sign`, namespace `qpk-release`), modeled on Git's `user.signingkey` and `commit.gpgsign`:
+
+```sh
+# Configure once per user (or pass --local for this repo only; stored inside .git/, never committed)
+qpk config set publish.signing_key ~/.ssh/id_ed25519
+qpk config set publish.sign true
+
+# Publish signs SHA256SUMS and attaches release.pub + SHA256SUMS.sig automatically
+qpk publish --apply --asset ./my-pkg-0.1.0-darwin-arm64.tar.gz
+
+# Override for a single publish:
+qpk publish --apply --sign-key ~/.ssh/other_ed25519
+qpk publish --apply --no-sign
+```
+
+Consumers manage trusted third-party publisher keys in `~/.config/qpk/allowed_signers`:
+
+```sh
+qpk trust add <publisher> ./publisher.pub   # or inline "ssh-ed25519 AAAA..."
+qpk trust list
+qpk trust remove <publisher>                # or --fingerprint SHA256:...
+
+# Non-interactive scripts may pass an explicit fingerprint without editing allowed_signers:
+qpk install --trust-publisher <publisher>=SHA256:<base64>
+```
+
+> **Trust warning:** A public key that lives in the same repository or release only proves that the same account uploaded both the key and the archive — it does **not** prove who the publisher is. Compare the `SHA256:...` fingerprint against an independent source (website, key server, or direct channel) before trusting it.
+>
+> **Verification scope:** `SHA256SUMS.sig` authenticates the entire `SHA256SUMS` manifest. Whenever a publisher key is known (the compiled-in official `quicksilver-ai` key, an entry in `~/.config/qpk/allowed_signers`, or `--trust-publisher`), `qpk` verifies `SHA256SUMS.sig` before using **any** archive from the release (ready-built or source, including `--from-source` and `patches:`). Without a known key, `qpk` only uses a `kind: "source"` archive that contains no ready-built binaries.
+
 For consumer apps adding a local or remote package:
 
 ```sh

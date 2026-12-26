@@ -379,6 +379,22 @@ pub fn canonicalBackendName(raw: []const u8) ?[]const u8 {
     return backend_catalog.canonicalBackendName(raw);
 }
 
+/// Canonical env var names re-exported from `qsenv` (single owner inside `quickdevice`).
+pub const endpoint_env_name: []const u8 = qsenv.name(.endpoint);
+pub const quickdevice_file_env_name: []const u8 = qsenv.name(.quickdevice_file);
+
+/// Comma-separated list of all recognized backend shorthands derived from `backend_catalog`.
+pub const valid_backends_list: []const u8 = blk: {
+    var out: []const u8 = "";
+    for (backend_catalog.ENTRIES) |e| {
+        if (out.len > 0) out = out ++ ", ";
+        out = out ++ e.shorthand;
+    }
+    if (out.len > 0) out = out ++ ", ";
+    out = out ++ "cpu";
+    break :blk out;
+};
+
 fn strListContains(list: []const []const u8, needle: []const u8) bool {
     for (list) |item| {
         if (std.ascii.eqlIgnoreCase(item, needle)) return true;
@@ -561,10 +577,16 @@ pub fn resolveBackend(
     }
 
     if (explicit_raw) |raw_ep| {
+        const src_var: []const u8 = if (explicit_rule == .env_var) endpoint_env_name else "";
+        const src_sep: []const u8 = if (explicit_rule == .env_var) ": " else "";
         const canon = canonicalBackendName(raw_ep) orelse {
             if (choice_out) |co| {
                 co.choices = try buildChoiceList(allocator, host, opts);
-                const hdr = try std.fmt.allocPrint(allocator, "unsupported backend '{s}'; available devices/backends:", .{raw_ep});
+                const hdr = try std.fmt.allocPrint(
+                    allocator,
+                    "{s}{s}unsupported backend '{s}'; valid backends: {s}; available devices/backends:",
+                    .{ src_var, src_sep, raw_ep, valid_backends_list },
+                );
                 defer allocator.free(hdr);
                 co.message = try formatChoiceMessage(allocator, hdr, co.choices, false);
             }
@@ -574,7 +596,11 @@ pub fn resolveBackend(
             if (!strListContains(prov, canon)) {
                 if (choice_out) |co| {
                     co.choices = try buildChoiceList(allocator, host, opts);
-                    const hdr = try std.fmt.allocPrint(allocator, "backend '{s}' is not provided by this package or its recipes; available:", .{canon});
+                    const hdr = try std.fmt.allocPrint(
+                        allocator,
+                        "{s}{s}backend '{s}' is not provided by this package or its recipes; available:",
+                        .{ src_var, src_sep, canon },
+                    );
                     defer allocator.free(hdr);
                     co.message = try formatChoiceMessage(allocator, hdr, co.choices, false);
                 }
@@ -585,7 +611,11 @@ pub fn resolveBackend(
             if (dp.endpoints.len > 0 and !dp.hasEndpoint(canon)) {
                 if (choice_out) |co| {
                     co.choices = try buildChoiceList(allocator, host, opts);
-                    const hdr = try std.fmt.allocPrint(allocator, "backend '{s}' is not supported by declared device '{s}'; available:", .{ canon, dp.device_id });
+                    const hdr = try std.fmt.allocPrint(
+                        allocator,
+                        "{s}{s}backend '{s}' is not supported by declared device '{s}'; available:",
+                        .{ src_var, src_sep, canon, dp.device_id },
+                    );
                     defer allocator.free(hdr);
                     co.message = try formatChoiceMessage(allocator, hdr, co.choices, false);
                 }
@@ -616,8 +646,8 @@ pub fn resolveBackend(
             defer allocator.free(host_backends);
             const hdr = try std.fmt.allocPrint(
                 allocator,
-                "endpoint '{s}' is not supported by this host's devices [{s}]; to resolve for another device, pass --device <profile.yaml>",
-                .{ canon, host_backends },
+                "{s}{s}endpoint '{s}' is not supported by this host's devices [{s}]; to resolve for another device, pass --device <profile.yaml>",
+                .{ src_var, src_sep, canon, host_backends },
             );
             defer allocator.free(hdr);
             co.message = try formatChoiceMessage(allocator, hdr, co.choices, false);

@@ -6,8 +6,8 @@
 //! `bundle_compiler_rt = false`, so every `extern "c"` math symbol declared here binds
 //! directly to Apple `libSystem` (never Zig's private `compiler_rt` implementations).
 //! Enforced by:
-//!   - `FS-N5` (`src/zigcheck/rows/fs.zig`): sole `packages/quickmlx/src/` owner of `libm` / `_simd_*` / `__mulsc3` externs.
-//!   - `MLX-MATH-1` / `MLX-MATH-2` (`src/zigcheck/rows/tns.zig`): forbids `@sin`/`@cos`/`@exp`/`@log`/etc.
+//!   - `FS-N5` (`tools/zigcheck/rows/fs.zig`): sole `packages/quickmlx/src/` owner of `libm` / `_simd_*` / `__mulsc3` externs.
+//!   - `MLX-MATH-1` / `MLX-MATH-2` (`tools/zigcheck/rows/tns.zig`): forbids `@sin`/`@cos`/`@exp`/`@log`/etc.
 //!     and `std.math` transcendental calls elsewhere in `packages/quickmlx/src/`.
 //!   - `ext-cabi-audit` (`packages/quickmlx/src/cabi_audit_tool.zig`): runs `nm` on `libquicksilver.dylib`
 //!     and fails closed if any forbidden math symbol is defined inside the dylib.
