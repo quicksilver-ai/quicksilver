@@ -334,6 +334,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .target_triple = .{ .backend = "default", .os = "linux", .arch = "x86_64" },
             .tool_env = ctx.cli_env.toolEnv(),
             .home_env = ctx.cli_env.homeEnv(),
+            .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
         });
         defer probed_entry.deinit(allocator);
         const probed_pkg = try store.packagePath(allocator, probe_root, dep.kind, dep.name);
@@ -468,6 +469,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .tool_env = ctx.cli_env.toolEnv(),
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = ctx.cli_env.buildPath(),
+            .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
             .explicit_global_dir = ctx.global_dir,
             .approval_remedy_global = user_scope_gdir != null,
         });
@@ -603,6 +605,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .tool_env = ctx.cli_env.toolEnv(),
         .home_env = ctx.cli_env.homeEnv(),
         .build_path = ctx.cli_env.buildPath(),
+        .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
     });
 
     if (keep_cache) {
