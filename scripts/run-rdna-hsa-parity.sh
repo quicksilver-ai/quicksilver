@@ -55,7 +55,7 @@ KERNEL_TIMEOUT_SEC="60"
 PREFLIGHT_ONLY=0
 BUILD_BUNDLE_DIR=""
 PREBUILT_DIR=""
-QS_KERNEL_H_PATH=""
+kernel_h_path=""
 
 REQUIRED_BUNDLE_FILES=(
     "run-rdna-hsa-parity.sh"
@@ -182,7 +182,7 @@ parse_args() {
             --kernel-timeout-sec) require_arg "$#" "${2:-}"; KERNEL_TIMEOUT_SEC="$2"; shift 2 ;;
             --out-dir) require_arg "$#" "${2:-}"; OUT_DIR="$2"; shift 2 ;;
             --log-file) require_arg "$#" "${2:-}"; LOG_FILE="$2"; shift 2 ;;
-            --qs-kernel-h) require_arg "$#" "${2:-}"; QS_KERNEL_H_PATH="$2"; shift 2 ;;
+            --qs-kernel-h) require_arg "$#" "${2:-}"; kernel_h_path="$2"; shift 2 ;;
             --preflight-only) PREFLIGHT_ONLY=1; shift ;;
             *) usage ;;
         esac
@@ -515,12 +515,12 @@ build_batch_hsacos() {
 
     # Resolve the single-owner flattened `qs_kernel.h` artifact (never read raw disk `qs_kernel.h`).
     local flat_qs_hdr=""
-    if [ -n "$QS_KERNEL_H_PATH" ]; then
-        if [ ! -r "$QS_KERNEL_H_PATH" ]; then
-            echo "[run-rdna-hsa-parity] ERROR: --qs-kernel-h file missing or unreadable: ${QS_KERNEL_H_PATH}" >&2
+    if [ -n "$kernel_h_path" ]; then
+        if [ ! -r "$kernel_h_path" ]; then
+            echo "[run-rdna-hsa-parity] ERROR: --qs-kernel-h file missing or unreadable: ${kernel_h_path}" >&2
             exit 1
         fi
-        flat_qs_hdr="$QS_KERNEL_H_PATH"
+        flat_qs_hdr="$kernel_h_path"
     elif [ -r "${ROOT_DIR}/zig-out/include/qs_kernel.h" ]; then
         flat_qs_hdr="${ROOT_DIR}/zig-out/include/qs_kernel.h"
     elif [ -f "${ROOT_DIR}/build.zig" ] && command -v "${ZIG_BIN:-zig}" >/dev/null 2>&1; then
