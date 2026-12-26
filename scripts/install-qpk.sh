@@ -34,9 +34,18 @@ raw_install_dir = os.getenv('QPK_INSTALL_DIR')
 if raw_install_dir:
     if not os.path.isabs(raw_install_dir):
         parser.error(f"QPK_INSTALL_DIR must be an absolute path (got '{raw_install_dir}')")
-    dest = Path(raw_install_dir).resolve()
+    raw_dest = Path(raw_install_dir)
 else:
-    dest = (Path.home() / '.local/bin').resolve()
+    raw_dest = Path.home() / '.local/bin'
+try:
+    dest = raw_dest.resolve()
+except OSError as exc:
+    if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+        raise SystemExit(
+            f'install-qpk.sh: cannot write to {raw_dest} ({exc.strerror or exc}); '
+            'set QPK_INSTALL_DIR to a folder that you can write to'
+        ) from None
+    raise SystemExit(f'install-qpk.sh: cannot use install folder {raw_dest}: {exc.strerror or exc}') from None
 repo = 'quicksilver-ai/quicksilver'
 tools = ('qpk', 'quickdevice')
 zig_version = '0.17.1'
@@ -490,10 +499,47 @@ def maybe_fault(point):
     if fault_point == point:
         os._exit(99)
 
+def dest_write_error(exc):
+    reason = exc.strerror or str(exc)
+    return SystemExit(
+        f'install-qpk.sh: cannot write to {dest} ({reason}); '
+        'set QPK_INSTALL_DIR to a folder that you can write to'
+    )
+
+def prepare_dest_dir():
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise dest_write_error(exc) from None
+        raise SystemExit(
+            f'install-qpk.sh: cannot use install folder {dest}: {exc.strerror or exc}'
+        ) from None
+
+def open_install_lock():
+    try:
+        return (dest/'.qpk-install.lock').open('a')
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise dest_write_error(exc) from None
+        raise SystemExit(
+            f'install-qpk.sh: cannot lock install folder {dest}: {exc.strerror or exc}'
+        ) from None
+
+def create_stage_dir():
+    try:
+        return tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise dest_write_error(exc) from None
+        raise SystemExit(
+            f'install-qpk.sh: cannot stage installation in {dest}: {exc.strerror or exc}'
+        ) from None
+
 def activate():
     # Serialize writers under .qpk-install.lock, recover any interrupted journal,
     # and switch (qpk, quickdevice) atomically through .qpk-generations/current.
-    with (dest/'.qpk-install.lock').open('a') as lock:
+    with open_install_lock() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         recover_journal()
         for tool in tools:
@@ -582,13 +628,9 @@ def activate():
             recover_journal()
             raise
 
-def write_text_atomic_if_changed(path, text, mode=0o644):
-    if path.is_file() and not path.is_symlink():
-        try:
-            if path.read_text(encoding='utf-8') == text:
-                return False
-        except OSError:
-            pass
+def write_text_atomic_if_absent(path, text, mode=0o644):
+    if os.path.lexists(path):
+        return False
     tmp = path.with_name(f'.{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp')
     try:
         with open(tmp, 'w', encoding='utf-8') as out:
@@ -596,7 +638,19 @@ def write_text_atomic_if_changed(path, text, mode=0o644):
             out.flush()
             sync_fd(out.fileno())
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        try:
+            os.link(tmp, path)
+            os.unlink(tmp)
+        except FileExistsError:
+            os.unlink(tmp)
+            return False
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+                raise
+            if os.path.lexists(path):
+                os.unlink(tmp)
+                return False
+            os.replace(tmp, path)
         fsync_path(path.parent, is_dir=True)
         return True
     except BaseException:
@@ -639,8 +693,8 @@ def write_env_files():
         f'    set -gx PATH {fish_q} $PATH\n'
         'end\n'
     )
-    write_text_atomic_if_changed(dest/'env', posix_env, 0o644)
-    write_text_atomic_if_changed(dest/'env.fish', fish_env, 0o644)
+    write_text_atomic_if_absent(dest/'env', posix_env, 0o644)
+    write_text_atomic_if_absent(dest/'env.fish', fish_env, 0o644)
 
 def dest_in_path():
     raw_path = os.environ.get('PATH', '')
@@ -666,6 +720,8 @@ def shell_source_commands():
     return posix_cmd, fish_cmd
 
 def ensure_line_in_rc(rc_path, line):
+    if not rc_path.is_absolute():
+        return 'readonly'
     if rc_path.exists():
         if not rc_path.is_file():
             return 'readonly'
@@ -708,13 +764,27 @@ def configure_shell_path():
     active_cmd = fish_cmd if shell_name == 'fish' else posix_cmd
     already_in_path = dest_in_path()
     updated = []
-    readonly = []
+    notes = []
     if not modify_path or already_in_path:
-        return already_in_path, active_cmd, updated, readonly
+        return already_in_path, active_cmd, updated, notes
     home = Path.home()
+    if not home.is_absolute():
+        notes.append(
+            f"Note: skipped shell profile update because HOME is not an absolute path ('{home}'); add manually: {active_cmd}"
+        )
+        return already_in_path, active_cmd, updated, notes
     if shell_name == 'zsh':
-        zdotdir = Path(os.environ['ZDOTDIR']) if os.getenv('ZDOTDIR') else home
-        targets = [(zdotdir/'.zshenv', posix_cmd)]
+        raw_zdotdir = os.getenv('ZDOTDIR')
+        if raw_zdotdir:
+            if not os.path.isabs(raw_zdotdir):
+                notes.append(
+                    f"Note: skipped shell profile update because ZDOTDIR is not an absolute path ('{raw_zdotdir}'); add manually: {posix_cmd}"
+                )
+                targets = []
+            else:
+                targets = [(Path(raw_zdotdir)/'.zshenv', posix_cmd)]
+        else:
+            targets = [(home/'.zshenv', posix_cmd)]
     elif shell_name == 'bash':
         targets = [(home/'.profile', posix_cmd)]
         for name in ('.bash_profile', '.bash_login', '.bashrc'):
@@ -722,8 +792,17 @@ def configure_shell_path():
             if candidate.exists():
                 targets.append((candidate, posix_cmd))
     elif shell_name == 'fish':
-        xdg_cfg = Path(os.environ['XDG_CONFIG_HOME']) if os.getenv('XDG_CONFIG_HOME') else home/'.config'
-        targets = [(xdg_cfg/'fish'/'conf.d'/'qpk.fish', fish_cmd)]
+        raw_xdg = os.getenv('XDG_CONFIG_HOME')
+        if raw_xdg:
+            if not os.path.isabs(raw_xdg):
+                notes.append(
+                    f"Note: skipped shell profile update because XDG_CONFIG_HOME is not an absolute path ('{raw_xdg}'); add manually: {fish_cmd}"
+                )
+                targets = []
+            else:
+                targets = [(Path(raw_xdg)/'fish'/'conf.d'/'qpk.fish', fish_cmd)]
+        else:
+            targets = [(home/'.config'/'fish'/'conf.d'/'qpk.fish', fish_cmd)]
     else:
         targets = [(home/'.profile', posix_cmd)]
     for rc_path, cmd in targets:
@@ -731,8 +810,8 @@ def configure_shell_path():
         if status == 'updated':
             updated.append(rc_path)
         elif status == 'readonly':
-            readonly.append((rc_path, cmd))
-    return already_in_path, active_cmd, updated, readonly
+            notes.append(f'Note: skipped read-only shell profile {rc_path}; add manually: {cmd}')
+    return already_in_path, active_cmd, updated, notes
 
 def check_homebrew_conflict():
     if os.getenv('QPK_INSTALL_DIR'):
@@ -762,16 +841,16 @@ def check_homebrew_conflict():
         )
 
 if args.recover:
-    dest.mkdir(parents=True, exist_ok=True)
-    with (dest/'.qpk-install.lock').open('a') as lock:
+    prepare_dest_dir()
+    with open_install_lock() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         recover_journal()
     print(f'Recovered Quickpack installation state in {dest}')
     raise SystemExit(0)
 
 check_homebrew_conflict()
-dest.mkdir(parents=True, exist_ok=True)
-with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
+prepare_dest_dir()
+with create_stage_dir() as tmp:
     stage = Path(tmp)
     key = explicit_key if explicit_key is not None else fetch('release.pem')
     canonical_pem_sha256 = verify_publisher_key(key)
@@ -865,12 +944,12 @@ with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
         raise SystemExit('invalid device profile')
     activate()
 write_env_files()
-already_in_path, active_cmd, updated_files, readonly_files = configure_shell_path()
+already_in_path, active_cmd, updated_files, profile_notes = configure_shell_path()
 print(f'Installed qpk {version} and quickdevice in {dest}')
 if updated_files:
     print('Updated shell profile: ' + ', '.join(str(p) for p in updated_files))
-for ro_path, ro_cmd in readonly_files:
-    print(f'Note: skipped read-only shell profile {ro_path}; add manually: {ro_cmd}')
+for note in profile_notes:
+    print(note)
 if not already_in_path:
     print('To use qpk in this shell, run:')
     print(f'  {active_cmd}')

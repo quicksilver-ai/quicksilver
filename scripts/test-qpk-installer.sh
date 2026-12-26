@@ -656,6 +656,128 @@ if [[ "$rel_rc" -eq 0 ]]; then
 fi
 grep -Fq "QPK_INSTALL_DIR must be an absolute path" <<< "$rel_err"
 
+# 6j. Existing env and env.fish (e.g. from another tool such as uv) are preserved byte-for-byte
+#     both with and without --no-modify-path (#1819).
+env_keep_home="$work/env-keep-home"
+mkdir -p "$env_keep_home/.local/bin"
+printf '# custom tool posix env\nexport FOO=bar\n' > "$env_keep_home/.local/bin/env"
+printf '# custom tool fish env\nset -gx FOO bar\n' > "$env_keep_home/.local/bin/env.fish"
+cp "$env_keep_home/.local/bin/env" "$work/env-keep-orig"
+cp "$env_keep_home/.local/bin/env.fish" "$work/env-keep-orig.fish"
+env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  HOME="$env_keep_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+  sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" >/dev/null
+cmp "$work/env-keep-orig" "$env_keep_home/.local/bin/env"
+cmp "$work/env-keep-orig.fish" "$env_keep_home/.local/bin/env.fish"
+test ! -e "$env_keep_home/.zshenv"
+env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+  HOME="$env_keep_home" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+  sh -s -- --release-dir "$release" < "$TEST_INSTALLER" >/dev/null
+cmp "$work/env-keep-orig" "$env_keep_home/.local/bin/env"
+cmp "$work/env-keep-orig.fish" "$env_keep_home/.local/bin/env.fish"
+grep -Fxq "$expected_posix_line" "$env_keep_home/.zshenv"
+
+# 6k. Relative ZDOTDIR (zsh) and relative XDG_CONFIG_HOME (fish) do not write into CWD;
+#     install succeeds and output names the line to add (#1819).
+rel_zdot_home="$work/rel-zdot-home"
+rel_zdot_cwd="$work/rel-zdot-cwd"
+mkdir -p "$rel_zdot_home" "$rel_zdot_cwd"
+rel_zdot_out=$(
+  cd "$rel_zdot_cwd"
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+    HOME="$rel_zdot_home" ZDOTDIR="rel" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
+)
+test -z "$(ls -A "$rel_zdot_cwd")"
+test ! -e "$rel_zdot_home/.zshenv"
+grep -Fq "ZDOTDIR" <<< "$rel_zdot_out"
+grep -Fq "$expected_posix_line" <<< "$rel_zdot_out"
+check_tool_versions "$rel_zdot_home/.local/bin"
+
+rel_xdg_home="$work/rel-xdg-home"
+rel_xdg_cwd="$work/rel-xdg-cwd"
+mkdir -p "$rel_xdg_home" "$rel_xdg_cwd"
+rel_xdg_out=$(
+  cd "$rel_xdg_cwd"
+  env -u QPK_INSTALL_DIR -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u QPK_NO_MODIFY_PATH \
+    HOME="$rel_xdg_home" XDG_CONFIG_HOME="rel" SHELL="/usr/bin/fish" PATH="/usr/bin:/bin" \
+    sh -s -- --release-dir "$release" < "$TEST_INSTALLER"
+)
+test -z "$(ls -A "$rel_xdg_cwd")"
+test ! -e "$rel_xdg_home/.config/fish/conf.d/qpk.fish"
+grep -Fq "XDG_CONFIG_HOME" <<< "$rel_xdg_out"
+grep -Fq "$expected_fish_line" <<< "$rel_xdg_out"
+check_tool_versions "$rel_xdg_home/.local/bin"
+
+# 6l. Non-writable install folder fails cleanly without a Python traceback and names the folder (#1820).
+if [[ "$(id -u)" -ne 0 ]]; then
+  ro_dest="$work/ro-install-dir"
+  ro_dest_home="$work/ro-dest-home"
+  mkdir -p "$ro_dest" "$ro_dest_home"
+  chmod 555 "$ro_dest"
+  ro_dest_rc=0
+  ro_dest_err=$(
+    env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+      HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+      QPK_INSTALL_DIR="$ro_dest" \
+      sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
+  ) || ro_dest_rc=$?
+  chmod 755 "$ro_dest"
+  if [[ "$ro_dest_rc" -eq 0 ]]; then
+    echo "expected failure for read-only QPK_INSTALL_DIR" >&2
+    exit 1
+  fi
+  grep -Fq "$ro_dest" <<< "$ro_dest_err"
+  grep -Fq "QPK_INSTALL_DIR" <<< "$ro_dest_err"
+  if grep -Fq "Traceback" <<< "$ro_dest_err"; then
+    echo "read-only QPK_INSTALL_DIR printed a Python traceback: $ro_dest_err" >&2
+    exit 1
+  fi
+
+  ro_parent="$work/ro-install-parent"
+  mkdir -p "$ro_parent"
+  chmod 555 "$ro_parent"
+  ro_nested="$ro_parent/nested/bin"
+  ro_nested_rc=0
+  ro_nested_err=$(
+    env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+      HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+      QPK_INSTALL_DIR="$ro_nested" \
+      sh -s -- --release-dir "$release" --no-modify-path < "$TEST_INSTALLER" 2>&1
+  ) || ro_nested_rc=$?
+  chmod 755 "$ro_parent"
+  if [[ "$ro_nested_rc" -eq 0 ]]; then
+    echo "expected failure for missing install folder under read-only parent" >&2
+    exit 1
+  fi
+  grep -Fq "$ro_nested" <<< "$ro_nested_err"
+  grep -Fq "QPK_INSTALL_DIR" <<< "$ro_nested_err"
+  if grep -Fq "Traceback" <<< "$ro_nested_err"; then
+    echo "missing install folder under read-only parent printed a Python traceback: $ro_nested_err" >&2
+    exit 1
+  fi
+
+  chmod 555 "$ro_dest"
+  ro_rec_rc=0
+  ro_rec_err=$(
+    env -u QPK_RELEASE_KEY -u QPK_RELEASE_KEY_SHA256 -u ZDOTDIR -u XDG_CONFIG_HOME -u QPK_NO_MODIFY_PATH \
+      HOME="$ro_dest_home" SHELL="/bin/sh" PATH="/usr/bin:/bin" \
+      QPK_INSTALL_DIR="$ro_dest" \
+      sh -s -- --recover < "$TEST_INSTALLER" 2>&1
+  ) || ro_rec_rc=$?
+  chmod 755 "$ro_dest"
+  if [[ "$ro_rec_rc" -eq 0 ]]; then
+    echo "expected failure for --recover on read-only QPK_INSTALL_DIR" >&2
+    exit 1
+  fi
+  grep -Fq "$ro_dest" <<< "$ro_rec_err"
+  grep -Fq "QPK_INSTALL_DIR" <<< "$ro_rec_err"
+  if grep -Fq "Traceback" <<< "$ro_rec_err"; then
+    echo "--recover on read-only QPK_INSTALL_DIR printed a Python traceback: $ro_rec_err" >&2
+    exit 1
+  fi
+fi
+
 # 7. Download fault handling (#1595): never passes --retry to curl; 404 (even with curl exit 0)
 #    and cut downloads (curl exit 18) fail with plain download messages (never checksum mismatch);
 #    transient 503 retries in Python and succeeds.

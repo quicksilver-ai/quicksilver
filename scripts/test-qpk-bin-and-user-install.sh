@@ -591,7 +591,9 @@ else
 fi
 
 # 20. Byte-identical parity between scripts/install-qpk.sh and qpk for env, env.fish, and
-#     shell start-file lines across zsh, bash, fish, and sh (default ~/.local/bin).
+#     shell start-file lines across zsh, bash, fish, and sh (default ~/.local/bin), plus
+#     shared edge rules (#1819): preserving pre-existing env/env.fish (with and without
+#     --no-modify-path) and skipping relative ZDOTDIR / XDG_CONFIG_HOME without writing to CWD.
 parity_root="$work/parity"
 mkdir -p "$parity_root"
 parity_ok=1
@@ -616,8 +618,9 @@ m = re.search(r"exec python3 -I - \"\$@\" <<'PY'\n(.*)\nPY\n?$", inst_src, re.S)
 assert m, "could not extract python body from install-qpk.sh"
 py_body = m.group(1)
 end_idx = py_body.index("\ndef check_homebrew_conflict")
-start_idx = py_body.index("def write_text_atomic_if_changed")
-helpers_src = py_body[start_idx:end_idx]
+m_start = re.search(r"(?m)^def write_text_atomic_if_(?:absent|changed)\(", py_body)
+assert m_start, "could not locate env helper in install-qpk.sh"
+helpers_src = py_body[m_start.start():end_idx]
 
 d = (home_dir / ".local" / "bin").resolve()
 d.mkdir(parents=True, exist_ok=True)
@@ -662,10 +665,156 @@ PY
         break
     fi
 done
+
+# 20b. Parity on #1819 edge rules: pre-existing env/env.fish preserved (with and without
+#      --no-modify-path), and relative ZDOTDIR / XDG_CONFIG_HOME leave CWD empty on both.
+if [ "$parity_ok" -eq 1 ]; then
+    for mode in "modify" "nomodify"; do
+        inst_home="$parity_root/keep-inst-$mode"
+        qpk_home="$parity_root/keep-qpk-$mode"
+        qpk_qh="$parity_root/keep-qh-$mode"
+        rm -rf "$inst_home" "$qpk_home" "$qpk_qh"
+        mkdir -p "$inst_home/.local/bin" "$qpk_home/.local/bin" "$qpk_qh"
+        printf '# foreign env %s\n' "$mode" >"$inst_home/.local/bin/env"
+        printf '# foreign fish %s\n' "$mode" >"$inst_home/.local/bin/env.fish"
+        cp "$inst_home/.local/bin/env" "$qpk_home/.local/bin/env"
+        cp "$inst_home/.local/bin/env.fish" "$qpk_home/.local/bin/env.fish"
+        if ! qs_run_python_block python3 - "$repo_root/scripts/install-qpk.sh" "$inst_home" "$mode" <<'PY'
+import errno, os, re, secrets, sys
+from pathlib import Path
+
+inst_src = Path(sys.argv[1]).read_text(encoding="utf-8")
+home_dir = Path(sys.argv[2]).resolve()
+modify = (sys.argv[3] == "modify")
+m = re.search(r"exec python3 -I - \"\$@\" <<'PY'\n(.*)\nPY\n?$", inst_src, re.S)
+py_body = m.group(1)
+end_idx = py_body.index("\ndef check_homebrew_conflict")
+m_start = re.search(r"(?m)^def write_text_atomic_if_(?:absent|changed)\(", py_body)
+helpers_src = py_body[m_start.start():end_idx]
+
+d = (home_dir / ".local" / "bin").resolve()
+ns = {
+    "errno": errno,
+    "os": os,
+    "secrets": secrets,
+    "Path": Path,
+    "dest": d,
+    "modify_path": modify,
+    "sync_fd": lambda fd: None,
+    "fsync_path": lambda p, is_dir=False: None,
+}
+os.environ["HOME"] = str(home_dir)
+os.environ["SHELL"] = "/bin/zsh"
+os.environ["PATH"] = "/usr/bin:/bin"
+for k in ("QPK_INSTALL_DIR", "ZDOTDIR", "XDG_CONFIG_HOME", "QPK_NO_MODIFY_PATH"):
+    os.environ.pop(k, None)
+exec(helpers_src, ns)
+ns["write_env_files"]()
+ns["configure_shell_path"]()
+PY
+        then
+            parity_ok=0
+            break
+        fi
+        if [ "$mode" = "nomodify" ]; then
+            if ! (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+                HOME="$qpk_home" QUICKPACK_HOME="$qpk_qh" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+                "$qpk" install --no-modify-path "path:$pkg_dir" >"$work/out.log" 2>&1); then
+                parity_ok=0
+                break
+            fi
+        else
+            if ! (cd "$empty_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+                HOME="$qpk_home" QUICKPACK_HOME="$qpk_qh" SHELL="/bin/zsh" PATH="/usr/bin:/bin" \
+                "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1); then
+                parity_ok=0
+                break
+            fi
+        fi
+        if [ "$(cat "$inst_home/.local/bin/env")" != "# foreign env $mode" ] \
+            || [ "$(cat "$inst_home/.local/bin/env.fish")" != "# foreign fish $mode" ] \
+            || ! cmp -s "$inst_home/.local/bin/env" "$qpk_home/.local/bin/env" \
+            || ! cmp -s "$inst_home/.local/bin/env.fish" "$qpk_home/.local/bin/env.fish"; then
+            parity_ok=0
+            break
+        fi
+    done
+fi
+if [ "$parity_ok" -eq 1 ]; then
+    for relspec in "ZDOTDIR:/bin/zsh:.zshenv:$env_line" "XDG_CONFIG_HOME:/usr/bin/fish:.config/fish/conf.d/qpk.fish:$fish_env_line"; do
+        rvar="${relspec%%:*}"
+        rest="${relspec#*:}"
+        rshell="${rest%%:*}"
+        rest2="${rest#*:}"
+        rcrel="${rest2%%:*}"
+        rline="${rest2#*:}"
+        inst_home="$parity_root/rel-inst-$rvar"
+        inst_cwd="$parity_root/rel-inst-cwd-$rvar"
+        qpk_home="$parity_root/rel-qpk-$rvar"
+        qpk_cwd="$parity_root/rel-qpk-cwd-$rvar"
+        qpk_qh="$parity_root/rel-qh-$rvar"
+        rm -rf "$inst_home" "$inst_cwd" "$qpk_home" "$qpk_cwd" "$qpk_qh"
+        mkdir -p "$inst_home/.local/bin" "$inst_cwd" "$qpk_home" "$qpk_cwd" "$qpk_qh"
+        if ! (cd "$inst_cwd" && qs_run_python_block python3 - "$repo_root/scripts/install-qpk.sh" "$inst_home" "$rvar" "$rshell" "$rline" <<'PY'
+import errno, os, re, secrets, sys
+from pathlib import Path
+
+inst_src = Path(sys.argv[1]).read_text(encoding="utf-8")
+home_dir = Path(sys.argv[2]).resolve()
+env_var, shell_path, expected_line = sys.argv[3], sys.argv[4], sys.argv[5]
+m = re.search(r"exec python3 -I - \"\$@\" <<'PY'\n(.*)\nPY\n?$", inst_src, re.S)
+py_body = m.group(1)
+end_idx = py_body.index("\ndef check_homebrew_conflict")
+m_start = re.search(r"(?m)^def write_text_atomic_if_(?:absent|changed)\(", py_body)
+helpers_src = py_body[m_start.start():end_idx]
+
+d = (home_dir / ".local" / "bin").resolve()
+ns = {
+    "errno": errno,
+    "os": os,
+    "secrets": secrets,
+    "Path": Path,
+    "dest": d,
+    "modify_path": True,
+    "sync_fd": lambda fd: None,
+    "fsync_path": lambda p, is_dir=False: None,
+}
+os.environ["HOME"] = str(home_dir)
+os.environ["SHELL"] = shell_path
+os.environ["PATH"] = "/usr/bin:/bin"
+for k in ("QPK_INSTALL_DIR", "ZDOTDIR", "XDG_CONFIG_HOME", "QPK_NO_MODIFY_PATH"):
+    os.environ.pop(k, None)
+os.environ[env_var] = "rel"
+exec(helpers_src, ns)
+ns["write_env_files"]()
+_, active_cmd, updated, notes = ns["configure_shell_path"]()
+assert updated == [], f"unexpected updated profiles: {updated}"
+assert active_cmd == expected_line, f"active_cmd mismatch: {active_cmd!r} != {expected_line!r}"
+assert any(env_var in str(n) and expected_line in str(n) for n in notes), f"missing skip note: {notes!r}"
+PY
+        ); then
+            parity_ok=0
+            break
+        fi
+        if ! (cd "$qpk_cwd" && env -u QPK_INSTALL_DIR -u QPK_NO_MODIFY_PATH -u ZDOTDIR -u XDG_CONFIG_HOME \
+            HOME="$qpk_home" QUICKPACK_HOME="$qpk_qh" SHELL="$rshell" PATH="/usr/bin:/bin" \
+            "$rvar=rel" "$qpk" install "path:$pkg_dir" >"$work/out.log" 2>&1); then
+            parity_ok=0
+            break
+        fi
+        if [ -n "$(ls -A "$inst_cwd")" ] || [ -n "$(ls -A "$qpk_cwd")" ] \
+            || [ -e "$inst_home/$rcrel" ] || [ -e "$qpk_home/$rcrel" ] \
+            || ! grep -Fq "$rvar" "$work/out.log" \
+            || ! grep -Fq "$rline" "$work/out.log"; then
+            parity_ok=0
+            break
+        fi
+    done
+fi
 if [ "$parity_ok" -eq 1 ]; then
     note_pass
 else
-    note_fail "env-rc-parity" "qpk and install-qpk.sh env/env.fish/start-file outputs differed"
+    note_fail "env-rc-parity" "qpk and install-qpk.sh env/env.fish/start-file outputs or #1819 edge rules differed"
 fi
 
 # 21. Pre-publish bin validation: ForeignCommandExists and missing bin: targets fail BEFORE
