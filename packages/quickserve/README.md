@@ -106,7 +106,7 @@ flowchart LR
 
 If several of them fit, `qsrv` asks you on a terminal. In a script it stops and lists them.
 
-**Recipe.** A recipe is a YAML file with settings for one kind of device, for example the context length. `qsrv` picks the recipe that fits the computer. Recipes come with `qsrv`, with an engine package and from the folder `recipes/` of your project. A command option replaces the value from a recipe. [RECIPES.md](RECIPES.md) shows how to write one and lists every setting.
+**Recipe.** A recipe is a YAML file with settings for one kind of device, for example the context length. `qsrv` picks the recipe that fits the computer. Recipes come from the engine package and from the folder `recipes/` of your project. A command option replaces the value from a recipe. [RECIPES.md](RECIPES.md) shows how to write one and lists every setting.
 
 `qsrv recipe show` prints each value and where it comes from.
 

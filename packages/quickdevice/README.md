@@ -12,7 +12,7 @@ Use it when a program must behave differently on different GPUs, for example on 
 
 ## Install with qpk
 
-This package needs [fsopen](../fsopen/README.md), [qsgate](../qsgate/README.md), [qsyaml](../qsyaml/README.md) and [qsenv](../qsenv/README.md). Add them too, in this order. Run this in a [`qpk` project](../quickpack/README.md#example):
+This package needs [fsopen](../fsopen/README.md), [qsgate](../qsgate/README.md), [qsyaml](../qsyaml/README.md) and [qsenv](../qsenv/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
@@ -28,7 +28,7 @@ Then use the installed folder in your `build.zig.zon`:
 .quickdevice = .{ .path = ".quickpack/libs/quickdevice" },
 ```
 
-The [package overview](../README.md#install-a-package-with-qpk) shows the rest.
+The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
 
 This gives you the Zig package. To get the command `quickdevice`, build it as [Commands](#commands) shows: `qpk install quickdevice` fails today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)).
 

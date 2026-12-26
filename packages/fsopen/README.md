@@ -22,7 +22,7 @@ Then use the installed folder in your `build.zig.zon`:
 .fsopen = .{ .path = ".quickpack/libs/fsopen" },
 ```
 
-The [package overview](../README.md#install-a-package-with-qpk) shows the rest.
+The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
 
 ## Example
 

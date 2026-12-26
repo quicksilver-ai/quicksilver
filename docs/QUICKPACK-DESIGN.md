@@ -138,7 +138,7 @@ qpk creates the user-global manifest for `add`, and for `install` when an argume
 
 ### Package commands (`bin:`)
 
-**Ships.** A package can declare commands in the root `bin:` map of its `quickpack.yaml` ([QUICKPACK-AUTHORING.md](QUICKPACK-AUTHORING.md#commands-bin)). No first-party package declares `bin:` today. So `qpk install qsrv` links no command and edits no shell start file.
+**Ships.** A package can declare commands in the root `bin:` map of its `quickpack.yaml` ([QUICKPACK-AUTHORING.md](QUICKPACK-AUTHORING.md#commands-bin)). Of the first-party packages, only quickserve declares `bin:` today, for the command `qsrv`.
 
 `qpk install`, `qpk add -g` (without `--no-install`), `qpk update -g`, `qpk rollback -g`, `qpk remove`, `qpk uninstall`, and `qpk clean -g` reconcile commands in the user-global project. `qpk install <name>` and `qpk add <spec>` act there outside a project, and link the commands of every direct dependency of the user-global manifest. A bare `qpk install` needs `-g`. User-scope `qpk add` and `qpk update -g <pkg>` run approved builds (unfiltered `qpk update -g` runs no builds, so a target that only a build makes may be missing, and the check then stops with `BinTargetNotFound`). `qpk install -g` with no names links the commands of every direct dependency of the user-global manifest. It does not link the commands of a dependency's own dependencies. A project install, project `qpk add`, `qpk add --no-install`, `qpk lock`, `qpk approve`, `--no-build`, and `--weight` do not add new command links (a full-walk `--weight` or `remove` preserves existing built commands). Run `qpk install` after `qpk add --no-install` to get the commands.
 

@@ -14,7 +14,7 @@ A process runs one model at a time. While one is open, the next open is refused.
 
 ## Install with qpk
 
-This package needs [fsopen](../fsopen/README.md), [qslifecycle](../qslifecycle/README.md), [qsgate](../qsgate/README.md) and [qsyaml](../qsyaml/README.md). Add them too, in this order. Run this in a [`qpk` project](../quickpack/README.md#example):
+This package needs [fsopen](../fsopen/README.md), [qslifecycle](../qslifecycle/README.md), [qsgate](../qsgate/README.md) and [qsyaml](../qsyaml/README.md). Add them first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
@@ -30,7 +30,7 @@ Then use the installed folder in your `build.zig.zon`:
 .quickengine = .{ .path = ".quickpack/libs/quickengine" },
 ```
 
-The [package overview](../README.md#install-a-package-with-qpk) shows the rest.
+The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
 
 ## Example
 

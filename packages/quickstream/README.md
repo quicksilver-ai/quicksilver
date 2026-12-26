@@ -12,7 +12,7 @@ It has no C interface.
 
 ## Install with qpk
 
-This package needs [fsopen](../fsopen/README.md). Add them too, in this order. Run this in a [`qpk` project](../quickpack/README.md#example):
+This package needs [fsopen](../fsopen/README.md). Add it first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/fsopen
@@ -25,7 +25,7 @@ Then use the installed folder in your `build.zig.zon`:
 .quickstream = .{ .path = ".quickpack/libs/quickstream" },
 ```
 
-The [package overview](../README.md#install-a-package-with-qpk) shows the rest.
+The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
 
 ## Example
 

@@ -10,7 +10,7 @@ Do not use it for arbitrary YAML files. It refuses anchors, aliases, tags, merge
 
 ## Install with qpk
 
-This package needs [qsgate](../qsgate/README.md). Add them too, in this order. Run this in a [`qpk` project](../quickpack/README.md#example):
+This package needs [qsgate](../qsgate/README.md). Add it first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsgate
@@ -23,7 +23,7 @@ Then use the installed folder in your `build.zig.zon`:
 .qsyaml = .{ .path = ".quickpack/libs/qsyaml" },
 ```
 
-The [package overview](../README.md#install-a-package-with-qpk) shows the rest.
+The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
 
 ## Example
 

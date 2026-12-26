@@ -22,7 +22,7 @@ Use a group directly in these cases:
 
 ## Install with qpk
 
-`qpk` cannot install the kernel groups yet, because no versions of them are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as the next section shows.
+`qpk` cannot install the kernel groups yet, because no versions of them are published. It can download [common](common/README.md), but you cannot use that one alone. See [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784). Use a copy of the repository, as the next section shows.
 
 ## Run a kernel through the runtime
 
@@ -108,7 +108,7 @@ qs_fus__llm_kv_cow_copy_bf16
 | [elem](elem/README.md) | Matrix multiply with a different weight matrix for each row. | The runtime |
 | [gather](gather/README.md) | Matrix multiply with quantized weights, from MLX. | The runtime, for `mlx_quantized_matmul` |
 | [formats](formats/README.md) | Convert 32-bit floats to `q8_1_f32`, an 8-bit format. | Tests, and a test program for AMD |
-| [fusion](fusion/README.md) | Build one kernel from several parts. | Tests only |
+| [fusion](fusion/README.md) | Build one kernel from several parts. | The runtime runs some of them |
 | [nax_bf16](nax_bf16/README.md) | Matrix multiply in BF16, built with fusion. | The runtime runs some of them, for `linear` of `Step` with options. |
 | [nax_int8](nax_int8/README.md) | Matrix multiply with 8-bit and 4-bit weights, built with fusion. | The runtime runs some of them, for `linear` of `Step` with weights in the formats `int8_b256f` and `hint4l_g16_h256`. |
 | [rdna_attn](rdna_attn/README.md) | Attention, and picking the blocks for it, in AMD assembly. | A test program for AMD |

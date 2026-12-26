@@ -10,7 +10,7 @@ The ledger and the prefix cache never touch the cache data. They work with page 
 
 ## Install with qpk
 
-This package needs [qslifecycle](../qslifecycle/README.md). Add them too, in this order. Run this in a [`qpk` project](../quickpack/README.md#example):
+This package needs [qslifecycle](../qslifecycle/README.md). Add it first. Run this in a [`qpk` project](../quickpack/README.md#example):
 
 ```sh
 qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qslifecycle
@@ -23,7 +23,7 @@ Then use the installed folder in your `build.zig.zon`:
 .quickcache = .{ .path = ".quickpack/libs/quickcache" },
 ```
 
-The [package overview](../README.md#install-a-package-with-qpk) shows the rest.
+The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
 
 ## Example
 
