@@ -1650,6 +1650,9 @@ def match_whole_set(head: str, run: object, jobs_payload: object) -> bool:
         return False
     if (run.get("event"), run.get("head_sha"), run.get("conclusion")) != ("pull_request", head, "success"):
         return False
+    # GitHub lists the jobs of the last attempt only. A job that was red and got green in a second attempt is no proof.
+    if type(run.get("run_attempt")) is not int or run["run_attempt"] != 1:
+        return False
     jobs = jobs_payload.get("jobs")
     if not isinstance(jobs, list) or jobs_payload.get("total_count") != len(jobs) or not all(isinstance(j, dict) for j in jobs):
         return False

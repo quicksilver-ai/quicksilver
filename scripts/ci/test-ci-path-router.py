@@ -803,7 +803,7 @@ class CiPathRouterTests(unittest.TestCase):
             merge = git("rev-parse", "HEAD")
             self.assertEqual(mod.merged_head_with_this_tree(repo)[0], head)
 
-            run = {"id": 5, "event": "pull_request", "head_sha": head, "conclusion": "success"}
+            run = {"id": 5, "event": "pull_request", "head_sha": head, "conclusion": "success", "run_attempt": 1}
             jobs = [{"name": n, "conclusion": "success"} for n in sorted(mod.WHOLE_SET_JOBS)] + [{"name": "air-equiv", "conclusion": "skipped"}]
             answers: dict[str, object] = {}
             asked: list[str] = []
@@ -821,7 +821,9 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertFalse(tested(ref="refs/heads/ci-batch/x") or tested(name="bad") or tested(token=""))
             # Anything unclear in the answers of GitHub.
             for runs in (None, {}, {"workflow_runs": None}, {"workflow_runs": []}, {"workflow_runs": ["x"]}, {"workflow_runs": [{**run, "id": "5"}]},
-                         *({"workflow_runs": [{**run, k: v}]} for k, v in (("event", "push"), ("head_sha", merge), ("conclusion", "failure"), ("conclusion", None)))):
+                         *({"workflow_runs": [{**run, k: v}]} for k, v in (("event", "push"), ("head_sha", merge), ("conclusion", "failure"), ("conclusion", None),
+                                                                                    ("run_attempt", 2), ("run_attempt", 0), ("run_attempt", None), ("run_attempt", "1"), ("run_attempt", True))),
+                         {"workflow_runs": [{k: v for k, v in run.items() if k != "run_attempt"}]}):
                 answers["runs"] = runs
                 self.assertFalse(tested(), runs)
             answers.update(good)
