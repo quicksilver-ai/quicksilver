@@ -82,6 +82,7 @@ scripts/test-qpk-publish-release.py	ci:ci.yml:quickpack-projects-linux,ci:releas
 scripts/test-qpk-receipts.py	ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-recovery.sh	ci:ci.yml:quickpack-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-release-dry-run.sh	ci:ci.yml:quickpack-release-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-rofs-enospc.sh	ci:ci.yml:macos-ci:cpu	always	quickpack	-
 scripts/test-qpk-s3-no-recipes.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-selection.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-sources.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-

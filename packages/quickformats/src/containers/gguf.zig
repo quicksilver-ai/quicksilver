@@ -526,7 +526,7 @@ pub const GgufFile = struct {
             fsopen.Error.NotRegular => return error.NotRegularFile,
             fsopen.Error.TooLarge => return error.Overflow,
             fsopen.Error.NotFound, fsopen.Error.AccessDenied, fsopen.Error.NotDir, fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.OpenFailed,
-            fsopen.Error.Changed, fsopen.Error.Io => return error.MmapFailed,
+            fsopen.Error.Changed, fsopen.Error.ReadOnlyFs, fsopen.Error.NoSpace, fsopen.Error.Io => return error.MmapFailed,
         };
         errdefer mapped.close();
 

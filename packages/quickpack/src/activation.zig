@@ -662,7 +662,7 @@ fn checkFilePresence(a: Allocator, dir_fd: fsopen.Fd, name: []const u8) FilePres
 fn mapDirOpenErr(err: fsopen.Error) anyerror {
     return switch (err) {
         fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape => error.PathEscape,
-        fsopen.Error.AccessDenied, fsopen.Error.Io => error.IoFailed,
+        fsopen.Error.AccessDenied, fsopen.Error.ReadOnlyFs, fsopen.Error.NoSpace, fsopen.Error.Io => error.IoFailed,
         else => err,
     };
 }

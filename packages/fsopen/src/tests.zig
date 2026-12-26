@@ -1580,6 +1580,53 @@ test "fsopen: minherit failure is reported once and does not stop mapAnonymous o
     }
 }
 
+test "isUnwritableFs, createAndOpenDirAt existing dir, and openAndLockAt AccessDenied fail-closed (#1628)" {
+    // 1. isUnwritableFs / classifyUnwritableFs / classifyStorageResult match ONLY ReadOnlyFs and NoSpace;
+    //    AccessDenied is NEVER classified as an unwritable filesystem.
+    try std.testing.expect(fsopen.isUnwritableFs(fsopen.Error.ReadOnlyFs));
+    try std.testing.expect(fsopen.isUnwritableFs(fsopen.Error.NoSpace));
+    try std.testing.expect(!fsopen.isUnwritableFs(fsopen.Error.AccessDenied));
+    try std.testing.expect(!fsopen.isUnwritableFs(fsopen.Error.Io));
+    try std.testing.expect(!fsopen.isUnwritableFs(fsopen.Error.NotFound));
+    try std.testing.expect(!fsopen.isUnwritableFs(fsopen.Error.OutOfMemory));
+    try std.testing.expectEqual(@as(?fsopen.StorageBlock, .read_only), fsopen.classifyUnwritableFs(fsopen.Error.ReadOnlyFs));
+    try std.testing.expectEqual(@as(?fsopen.StorageBlock, .no_space), fsopen.classifyUnwritableFs(fsopen.Error.NoSpace));
+    try std.testing.expectEqual(@as(?fsopen.StorageBlock, null), fsopen.classifyUnwritableFs(fsopen.Error.AccessDenied));
+    try std.testing.expectEqual(fsopen.StorageOutcome(u8){ .blocked = .read_only }, try fsopen.classifyStorageResult(u8, fsopen.Error.ReadOnlyFs));
+    try std.testing.expectEqual(fsopen.StorageOutcome(u8){ .blocked = .no_space }, try fsopen.classifyStorageResult(u8, fsopen.Error.NoSpace));
+    try std.testing.expectEqual(fsopen.StorageOutcome(u8){ .ok = 7 }, try fsopen.classifyStorageResult(u8, @as(fsopen.Error!u8, 7)));
+    try std.testing.expectError(fsopen.Error.AccessDenied, fsopen.classifyStorageResult(u8, fsopen.Error.AccessDenied));
+
+    // 2. createAndOpenDirAt opens an already-existing dir and rejects a regular file or symlink.
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root_rel);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_rel, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    var d1 = try fsopen.createAndOpenDirAt(a, root_dir.fd, "sub", 0o700);
+    d1.close();
+    var d2 = try fsopen.createAndOpenDirAt(a, root_dir.fd, "sub", 0o700);
+    d2.close();
+    try fsopen.replaceFile(a, root_dir.fd, "reg", "hi", .{ .source = .project, .max_bytes = 0 });
+    try std.testing.expectError(fsopen.Error.NotDir, fsopen.createAndOpenDirAt(a, root_dir.fd, "reg", 0o700));
+    try fsopen.createSymlinkAtZ(root_dir.fd, "sub", "sym-sub");
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.createAndOpenDirAt(a, root_dir.fd, "sym-sub", 0o700));
+
+    // 3. openAndLockAt(.shared) MUST fail closed with AccessDenied when .lock is mode 0000
+    //    (unlocked shared open is permitted ONLY on EROFS, never EACCES).
+    if (std.c.geteuid() != 0) {
+        var lk = (try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .exclusive)).?;
+        lk.release();
+        const rc = std.c.fchmodat(root_dir.fd, ".lock", 0o000, 0);
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        defer _ = std.c.fchmodat(root_dir.fd, ".lock", 0o600, 0);
+        try std.testing.expectError(fsopen.Error.AccessDenied, fsopen.openAndLockAt(a, root_dir.fd, ".lock", .shared));
+    }
+}
+
 test "fsopen: appendChunks creates 0600 regular file, appends across truncation, refuses symlink/dir" {
     const a = std.testing.allocator;
     const io = std.testing.io;
