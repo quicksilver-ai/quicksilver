@@ -120,6 +120,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
@@ -235,6 +236,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = plugin_boundary_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
