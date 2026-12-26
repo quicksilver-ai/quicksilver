@@ -169,6 +169,7 @@ nan_to_num.custom.f32	mlx_nan_to_num	nan_to_num_op	1	float32	2x4	11
 nan_to_num.custom.bf16	mlx_nan_to_num	nan_to_num_op	1	bfloat16	2x4	11
 nan_to_num.custom.f16	mlx_nan_to_num	nan_to_num_op	1	float16	2x4	11
 nan_to_num.nan_is_inf.f32	mlx_nan_to_num	nan_to_num_op	2	float32	2x4	11
+nan_to_num.neg_nan.bf16	mlx_nan_to_num	nan_to_num_op	4	bfloat16	2x4	11
 nan_to_num.i32_passthrough	mlx_nan_to_num	nan_to_num_op	3	int32	2x4	13
 nan_to_num.bool_passthrough	mlx_nan_to_num	nan_to_num_op	3	bool	2x4	17
 elem.tan.bool	mlx_tan	unary	-	bool	2x17	23

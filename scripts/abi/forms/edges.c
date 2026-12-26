@@ -214,9 +214,9 @@ static float bf16_edge_f32(uint16_t bits) {
     return f;
 }
 
-// FORM: bf16_edge_fill seeds=0 rank=1..1 param=0..5
+// FORM: bf16_edge_fill seeds=0 rank=1..1 param=0..4
 static void f_bf16_edge_fill(const row *r) {
-    static const uint16_t vals[4]={0x3fc0u,0x8000u,0x0000u,0x7fc0u};
+    static const uint16_t vals[5]={0x3fc0u,0x8000u,0x0000u,0x7fc0u,0xffc0u};
     note_input(r,r->dt);
     mlx_array v=mlx_array_new_float(bf16_edge_f32(vals[r->param]));
     RUN(mlx_full(&y,r->dims,r->rank,v,r->dt,s));
