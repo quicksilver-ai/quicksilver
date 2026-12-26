@@ -516,18 +516,44 @@ pub fn OpContract(comptime Arg: type, comptime Route: type, comptime Scalars: ty
     };
 }
 
-/// Private in-process provenance sentinels for `DispatchTicket` (#1747).
-/// Each distinct `var` has a unique non-null address known only inside `src/op_contract/root.zig`.
-/// Zeroed (`std.mem.zeroes`), uninitialized, or caller-forged tickets cannot match any sentinel
-/// and fail closed in `checkBind` in all build modes (including `ReleaseFast`).
-var ticket_origin_validated: u8 = 0;
-var ticket_origin_exempt_mlx: u8 = 0;
-var ticket_origin_exempt_replay: u8 = 0;
-var ticket_origin_exempt_test: u8 = 0;
+/// File-private ASLR-randomized provenance key for `DispatchTicket` sealing (#1747).
+/// `ticket_seal_seed` is a private `.bss` byte whose runtime address is never exported.
+/// Every validated ticket binds `(kernels.ptr, kernels.len)` into an odd 64-bit keyed tag (`| 1`);
+/// every exempt ticket carries a distinct even tag (`(... & ~3) | 2`); zeroed (`0`) or tampered
+/// tickets (including copying a real ticket and swapping `dispatch_ticket_kernels`) fail closed
+/// in `checkBind` in all build modes (including `ReleaseFast`).
+var ticket_seal_seed: u8 = 0;
+
+const SEAL_MULT_A: u64 = 0x9E37_79B9_7F4A_7C15;
+const SEAL_MULT_B: u64 = 0xBF58_476D_1CE4_E5B9;
+const SEAL_BASE_DOMAIN: u64 = 0x5153_544b_4559_3101; // "QSTKEY1\x01"
+const EXEMPT_KIND_MLX: u64 = 1;
+const EXEMPT_KIND_REPLAY: u64 = 2;
+const EXEMPT_KIND_TEST: u64 = 3;
+
+inline fn sealKey() u64 {
+    return (@as(u64, @intFromPtr(&ticket_seal_seed)) ^ SEAL_BASE_DOMAIN) *% SEAL_MULT_A;
+}
+
+inline fn sealMix(a: u64, b: u64) u64 {
+    var h: u64 = sealKey() ^ (a *% SEAL_MULT_A) ^ ((b +% 1) *% SEAL_MULT_B);
+    h ^= h >> 30;
+    h *%= SEAL_MULT_B;
+    h ^= h >> 27;
+    return h;
+}
+
+inline fn sealValidatedTag(kernels: []const u64) u64 {
+    return sealMix(@intFromPtr(kernels.ptr), kernels.len) | 1;
+}
+
+inline fn sealExemptTag(comptime kind: u64) u64 {
+    return (sealMix(kind, 0) & ~@as(u64, 3)) | 2;
+}
 
 const ValidateWitness = struct {
     _route_kernels: []const u64,
-    _origin: ?*const u8,
+    _origin: u64,
 };
 
 /// Type-level dispatch authorization token passed to `Encoder.bindPipeline`,
@@ -535,13 +561,14 @@ const ValidateWitness = struct {
 /// and `ReplayGraph.CmdBuilder.finish`.
 ///
 /// Required fields have no default values so `.{}` literals fail to compile. Runtime provenance
-/// (`dispatch_ticket_origin`) refuses zeroed (`std.mem.zeroes`) or caller-forged tickets in all
+/// (`dispatch_ticket_origin`) carries a file-private keyed tag over `(kernels.ptr, kernels.len)`
+/// so zeroed (`std.mem.zeroes`), caller-forged, or kernel-list-swapped tickets fail closed in all
 /// build modes (`#1747`). `zigcheck` confines the field names (`OA-V1-W`), the type name
 /// (`OA-V1-T`), and exemption mints (`OA-V1-TM`, `OA-V1-TR`, `OA-V1-TU`, `OA-V1-W`) to their
 /// declared owners.
 pub const DispatchTicket = struct {
     dispatch_ticket_kernels: ?[]const u64,
-    dispatch_ticket_origin: ?*const u8,
+    dispatch_ticket_origin: u64,
 };
 
 /// Result returned by `validate`, carrying the checked route, dims, and route kernel IDs.
@@ -563,12 +590,14 @@ pub fn Validated(comptime Route: type, comptime Dims: type) type {
     };
 }
 
-/// Verifies `ticket` provenance and `kernel_id` against `ticket`'s authorized sorted kernel-ID
-/// slice in all build modes (including `ReleaseFast`).
-/// Zeroed, caller-forged, or tampered tickets always fail closed with `UnvalidatedDispatch`.
+/// Verifies `ticket` keyed provenance tag and `kernel_id` against `ticket`'s authorized sorted
+/// kernel-ID slice in all build modes (including `ReleaseFast`).
+/// Zeroed, caller-forged, or kernel-swapped tickets always fail closed with `UnvalidatedDispatch`.
 pub fn checkBind(t: DispatchTicket, kernel_id: u64) DispatchError!void {
-    if (t.dispatch_ticket_origin == &ticket_origin_validated) {
-        const allowed = t.dispatch_ticket_kernels orelse return DispatchError.UnvalidatedDispatch;
+    if (t.dispatch_ticket_kernels) |allowed| {
+        if (t.dispatch_ticket_origin != sealValidatedTag(allowed)) {
+            return DispatchError.UnvalidatedDispatch;
+        }
         if (kernel_id == 0) return DispatchError.UnvalidatedDispatch;
         var lo: usize = 0;
         var hi: usize = allowed.len;
@@ -584,15 +613,13 @@ pub fn checkBind(t: DispatchTicket, kernel_id: u64) DispatchError!void {
         }
         return DispatchError.UnvalidatedDispatch;
     }
-    if (t.dispatch_ticket_kernels == null) {
-        if (t.dispatch_ticket_origin == &ticket_origin_exempt_mlx or
-            t.dispatch_ticket_origin == &ticket_origin_exempt_replay)
-        {
-            return;
-        }
-        if (comptime @import("builtin").is_test) {
-            if (t.dispatch_ticket_origin == &ticket_origin_exempt_test) return;
-        }
+    if (t.dispatch_ticket_origin == sealExemptTag(EXEMPT_KIND_MLX) or
+        t.dispatch_ticket_origin == sealExemptTag(EXEMPT_KIND_REPLAY))
+    {
+        return;
+    }
+    if (comptime @import("builtin").is_test) {
+        if (t.dispatch_ticket_origin == sealExemptTag(EXEMPT_KIND_TEST)) return;
     }
     return DispatchError.UnvalidatedDispatch;
 }
@@ -602,7 +629,7 @@ pub fn checkBind(t: DispatchTicket, kernel_id: u64) DispatchError!void {
 pub fn mintMlxCompatTicket() DispatchTicket {
     return .{
         .dispatch_ticket_kernels = null,
-        .dispatch_ticket_origin = &ticket_origin_exempt_mlx,
+        .dispatch_ticket_origin = sealExemptTag(EXEMPT_KIND_MLX),
     };
 }
 
@@ -611,7 +638,7 @@ pub fn mintMlxCompatTicket() DispatchTicket {
 pub fn mintReplayTicket() DispatchTicket {
     return .{
         .dispatch_ticket_kernels = null,
-        .dispatch_ticket_origin = &ticket_origin_exempt_replay,
+        .dispatch_ticket_origin = sealExemptTag(EXEMPT_KIND_REPLAY),
     };
 }
 
@@ -625,7 +652,7 @@ pub fn mintTestTicket() DispatchTicket {
     }
     return .{
         .dispatch_ticket_kernels = null,
-        .dispatch_ticket_origin = &ticket_origin_exempt_test,
+        .dispatch_ticket_origin = sealExemptTag(EXEMPT_KIND_TEST),
     };
 }
 
@@ -1099,12 +1126,13 @@ pub fn validate(
         }
     }
 
+    const rk = route_kernel_ids.get(route);
     return .{
         .route = route,
         .dims = need.dims,
         ._witness = .{
-            ._route_kernels = route_kernel_ids.get(route),
-            ._origin = &ticket_origin_validated,
+            ._route_kernels = rk,
+            ._origin = sealValidatedTag(rk),
         },
     };
 }
@@ -1555,7 +1583,7 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     }
     const t: DispatchTicket = .{
         .dispatch_ticket_kernels = ids,
-        .dispatch_ticket_origin = &ticket_origin_validated,
+        .dispatch_ticket_origin = sealValidatedTag(ids),
     };
     for (names) |name| {
         try checkBind(t, kernelId(name));
@@ -1566,9 +1594,10 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, ids[ids.len - 1] + 1));
 
     // Empty slice in ticket fails closed.
+    const empty_ids: []const u64 = &.{};
     const empty_t: DispatchTicket = .{
-        .dispatch_ticket_kernels = &.{},
-        .dispatch_ticket_origin = &ticket_origin_validated,
+        .dispatch_ticket_kernels = empty_ids,
+        .dispatch_ticket_origin = sealValidatedTag(empty_ids),
     };
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(empty_t, kernelId("gemm_v0")));
 
@@ -1579,41 +1608,46 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     try checkBind(mintReplayTicket(), kernelId("replay_k"));
 }
 
-test "op_contract (#1747): zeroed, forged, and tampered DispatchTicket and Validated are refused" {
+test "op_contract (#1747): zeroed, forged, kernel-swapped, and tampered DispatchTicket and Validated are refused" {
     const zero_ticket = std.mem.zeroes(DispatchTicket);
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(zero_ticket, kernelId("any_kernel")));
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(zero_ticket, 0));
 
-    // Caller-forged origin pointing to an unrelated variable is refused even with null kernels.
-    var fake_origin: u8 = 0;
+    // Caller-forged origin tag is refused even with null kernels or matching kernel ID.
+    const fake_tag: u64 = 0x1234_5678_9ABC_DEF1;
     const forged_exempt: DispatchTicket = .{
         .dispatch_ticket_kernels = null,
-        .dispatch_ticket_origin = &fake_origin,
+        .dispatch_ticket_origin = fake_tag,
     };
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(forged_exempt, kernelId("any_kernel")));
 
     const fake_ids = [_]u64{kernelId("any_kernel")};
     const forged_validated: DispatchTicket = .{
         .dispatch_ticket_kernels = &fake_ids,
-        .dispatch_ticket_origin = &fake_origin,
+        .dispatch_ticket_origin = fake_tag,
     };
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(forged_validated, kernelId("any_kernel")));
 
-    // Tampered validated origin with null kernels is refused.
-    const tampered_validated: DispatchTicket = .{
-        .dispatch_ticket_kernels = null,
-        .dispatch_ticket_origin = &ticket_origin_validated,
+    // Copying a genuine validated ticket and swapping dispatch_ticket_kernels is refused.
+    const real_ids = comptime comptimeKernelIds(&.{"real_kernel"});
+    var copied_and_swapped: DispatchTicket = .{
+        .dispatch_ticket_kernels = real_ids,
+        .dispatch_ticket_origin = sealValidatedTag(real_ids),
     };
-    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(tampered_validated, kernelId("any_kernel")));
+    try checkBind(copied_and_swapped, kernelId("real_kernel"));
+    copied_and_swapped.dispatch_ticket_kernels = &fake_ids;
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(copied_and_swapped, kernelId("any_kernel")));
+    copied_and_swapped.dispatch_ticket_kernels = null;
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(copied_and_swapped, kernelId("any_kernel")));
 
     // Tampered exempt origin with non-null kernels is refused.
     const tampered_exempt: DispatchTicket = .{
         .dispatch_ticket_kernels = &fake_ids,
-        .dispatch_ticket_origin = &ticket_origin_exempt_mlx,
+        .dispatch_ticket_origin = sealExemptTag(EXEMPT_KIND_MLX),
     };
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(tampered_exempt, kernelId("any_kernel")));
 
-    // Zeroed Validated(Route, Dims).ticket() has null origin and is refused.
+    // Zeroed Validated(Route, Dims).ticket() has zero tag and is refused.
     const DummyRoute = enum(u8) { r0 = 0 };
     const zero_validated = std.mem.zeroes(Validated(DummyRoute, void));
     try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(zero_validated.ticket(), kernelId("any_kernel")));

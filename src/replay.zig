@@ -863,8 +863,12 @@ pub const ReplayGraph = struct {
     ) Error!void {
         try enc.checkLive();
         try self.checkLive(patch_tensors, barrier_mode, enc.vt.kind);
-        for (self.cmds.items) |cmd| {
+        const verify_baked_pso = self.baked_valid and self.baked_cmds.items.len == self.cmds.items.len;
+        for (self.cmds.items, 0..) |cmd, ci| {
             op_contract.checkBind(cmd.ticket, cmd.pso.kernel_id) catch return Error.UnvalidatedDispatch;
+            if (verify_baked_pso and self.baked_cmds.items[ci].pso != cmd.pso.raw) {
+                return Error.UnvalidatedDispatch;
+            }
         }
         if (enc.raw != null) {
             for (patch_tensors) |pt| {
