@@ -16,6 +16,7 @@
 //! - Strips non-template OpenAI fields (`model`, `temperature`, `max_tokens`, `stream`, ...).
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const diag = @import("diag.zig");
 const mlx_serve_text = @import("mlx_serve_text");
 
@@ -30,60 +31,31 @@ pub const NormalizeError = error{
 };
 
 /// Maximum JSON container (`{}` / `[]`) nesting depth accepted across `quicktok` and
-/// `quickserve` (#1616). Kept strictly below Zig 0.17.1 `std.json.Stringify`'s fixed
-/// 256-level `BitStack` (`nesting_stack: [32]u8`) so neither `normalizeChatRequestAlloc`
-/// nor `Template.renderAlloc` can ever panic or overflow `BitStack` / the thread stack.
-pub const MAX_JSON_NESTING_DEPTH: usize = 128;
+/// `quickserve` (#1616). Owned by `qsyaml.json` (`JSON-1`, #1708).
+pub const MAX_JSON_NESTING_DEPTH: usize = qsyaml.json.MAX_NESTING_DEPTH;
 
 /// Nesting limit for string-encoded `tool_calls[].function.arguments` JSON parsed and
 /// embedded inside `messages[i].tool_calls[j].function.arguments` (depth 7 after
 /// normalization), keeping the serialized output strictly within `MAX_JSON_NESTING_DEPTH`.
 pub const MAX_TOOL_ARGS_NESTING_DEPTH: usize = MAX_JSON_NESTING_DEPTH - 8;
 
-/// Single-owner O(n), O(1)-stack JSON nesting depth guard over raw JSON bytes.
-/// Tracks `{` / `[` nesting outside string literals (honoring `\"` and `\\` escapes)
-/// and returns `false` if nesting ever exceeds `max_depth`.
-pub fn checkJsonNestingDepth(raw_json: []const u8, max_depth: usize) bool {
-    var depth: usize = 0;
-    var in_string = false;
-    var escape = false;
-    for (raw_json) |b| {
-        if (in_string) {
-            if (escape) {
-                escape = false;
-            } else if (b == '\\') {
-                escape = true;
-            } else if (b == '"') {
-                in_string = false;
-            }
-            continue;
-        }
-        switch (b) {
-            '"' => in_string = true,
-            '{', '[' => {
-                depth += 1;
-                if (depth > max_depth) return false;
-            },
-            '}', ']' => {
-                depth -|= 1;
-            },
-            else => {},
-        }
-    }
-    return true;
-}
+/// Re-export of the single-owner JSON nesting depth guard in `qsyaml.json` (`JSON-1`).
+pub const checkJsonNestingDepth = qsyaml.json.checkNestingDepth;
 
 fn normalizeArguments(aa: Allocator, v: std.json.Value) NormalizeError!std.json.Value {
     return switch (v) {
         .object => v,
         .string => |s| {
-            if (!checkJsonNestingDepth(s, MAX_TOOL_ARGS_NESTING_DEPTH)) {
-                diag.set("tool_call 'arguments' JSON exceeds maximum nesting depth (120)");
-                return error.InvalidArg;
-            }
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, s, .{}) catch {
-                diag.set("tool_call 'arguments' string is not valid JSON");
-                return error.InvalidArg;
+            const parsed = qsyaml.json.parseFromSliceLeakyMaxDepth(std.json.Value, aa, s, .{}, MAX_TOOL_ARGS_NESTING_DEPTH) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NestingTooDeep => {
+                    diag.set("tool_call 'arguments' JSON exceeds maximum nesting depth (120)");
+                    return error.InvalidArg;
+                },
+                else => {
+                    diag.set("tool_call 'arguments' string is not valid JSON");
+                    return error.InvalidArg;
+                },
             };
             if (parsed != .object) {
                 diag.set("tool_call 'arguments' JSON must be an object");
@@ -349,18 +321,20 @@ pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) Nor
         diag.set("request JSON is not valid UTF-8");
         return error.InvalidUtf8;
     }
-    if (!checkJsonNestingDepth(raw_json, MAX_JSON_NESTING_DEPTH)) {
-        diag.set("request JSON exceeds maximum nesting depth (128)");
-        return error.InvalidArg;
-    }
-
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
 
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw_json, .{}) catch {
-        diag.set("malformed JSON request");
-        return error.InvalidArg;
+    const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NestingTooDeep => {
+            diag.set("request JSON exceeds maximum nesting depth (128)");
+            return error.InvalidArg;
+        },
+        else => {
+            diag.set("malformed JSON request");
+            return error.InvalidArg;
+        },
     };
     if (parsed != .object) {
         diag.set("request body must be a JSON object");

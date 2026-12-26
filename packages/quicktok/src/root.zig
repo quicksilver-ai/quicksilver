@@ -16,6 +16,8 @@
 //!   `Template` instances are read-only across concurrent workers.
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
+pub const json = qsyaml.json;
 const fsopen = @import("fsopen");
 const quickformats = @import("quickformats");
 const mlx_serve_text = @import("mlx_serve_text");
@@ -616,8 +618,12 @@ fn parseAndValidateMeta(
         return error.InvalidUtf8;
     }
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
+    var parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.NestingTooDeep => {
+            diag.set("tokenizer.json exceeds maximum JSON nesting depth (128)");
+            return error.LoadFailed;
+        },
         else => {
             diag.set("tokenizer.json is not valid JSON");
             return error.LoadFailed;
@@ -2229,8 +2235,12 @@ fn parseSpecialTokensJson(
         diag.set("special_tokens_json is not valid UTF-8");
         return error.InvalidUtf8;
     }
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch |err| switch (err) {
+    const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.NestingTooDeep => {
+            diag.set("special_tokens_json exceeds maximum JSON nesting depth (128)");
+            return error.InvalidArg;
+        },
         else => {
             diag.set("invalid special_tokens_json");
             return error.InvalidArg;
@@ -2427,14 +2437,18 @@ pub const Template = struct {
 
         var specials: std.json.ObjectMap = .empty;
         if (sp_bytes) |raw| {
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch
-                return error.InvalidTokenizerConfig;
+            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidTokenizerConfig,
+            };
             if (parsed != .object) return error.InvalidTokenizerConfig;
             try copySpecialTokensFromObject(aa, &specials, parsed.object);
         }
         if (cfg_bytes) |raw| {
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch
-                return error.InvalidTokenizerConfig;
+            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidTokenizerConfig,
+            };
             if (parsed != .object) return error.InvalidTokenizerConfig;
             try copySpecialTokensFromObject(aa, &specials, parsed.object);
         }
@@ -2516,16 +2530,20 @@ pub const Template = struct {
         var specials: std.json.ObjectMap = .empty;
 
         if (sp_bytes) |raw| {
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch
-                return error.InvalidTokenizerConfig;
+            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidTokenizerConfig,
+            };
             if (parsed != .object) return error.InvalidTokenizerConfig;
             try copySpecialTokensFromObject(aa, &specials, parsed.object);
         }
 
         var cfg_obj: ?std.json.ObjectMap = null;
         if (cfg_bytes) |raw| {
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch
-                return error.InvalidTokenizerConfig;
+            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidTokenizerConfig,
+            };
             if (parsed != .object) return error.InvalidTokenizerConfig;
             try copySpecialTokensFromObject(aa, &specials, parsed.object);
             cfg_obj = parsed.object;
@@ -2680,12 +2698,12 @@ pub const Template = struct {
         defer arena.deinit();
         const aa = arena.allocator();
 
-        if (!normalize.checkJsonNestingDepth(normalized_json, normalize.MAX_JSON_NESTING_DEPTH)) {
-            diag.set("render input JSON exceeds maximum nesting depth (128)");
-            return error.InvalidArg;
-        }
-        const req_val = std.json.parseFromSliceLeaky(std.json.Value, aa, normalized_json, .{}) catch |err| switch (err) {
+        const req_val = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, normalized_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.NestingTooDeep => {
+                diag.set("render input JSON exceeds maximum nesting depth (128)");
+                return error.InvalidArg;
+            },
             else => {
                 diag.set("invalid normalized render input JSON");
                 return error.InvalidArg;

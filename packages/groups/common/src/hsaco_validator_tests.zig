@@ -13,6 +13,7 @@
 //!   6. Contract parser, provenance verifier, and F1-F7 + 3 still-accepted regression cases.
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const hsaco = @import("hsaco_validator.zig");
 const claims = hsaco.claims;
 const HsacoError = hsaco.HsacoError;
@@ -277,7 +278,7 @@ fn runExhaustiveLeafMutation(
     raw_json: []const u8,
     comptime mode: enum { standalone, combined, cpp_relobj },
 ) !struct { total_leaves: usize, failed_leaves: usize, free_leaves: usize } {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{});
+    var parsed = try qsyaml.json.parseFromSlice(std.json.Value, allocator, raw_json, .{});
     defer parsed.deinit();
 
     const is_relobj = (mode == .cpp_relobj);
@@ -1314,7 +1315,7 @@ test "hsaco_validator: gfx942 (CDNA 3) claim-table admission, standalone + combi
 /// Replaces every `.args:` sequence block inside `AMDGPU Metadata` with `.args: []`
 /// (preserving all other keys, including leading `.agpr_count: 0` on gfx942).
 fn emptyAllMetadataArgsAlloc(allocator: std.mem.Allocator, json_bytes: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try qsyaml.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
     defer parsed.deinit();
 
     const root = &parsed.value.array.items[0].object;

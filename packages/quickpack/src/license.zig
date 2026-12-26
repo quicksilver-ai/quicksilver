@@ -1742,7 +1742,7 @@ fn collectPackageJsonLicense(
     text: []const u8,
     waived: bool,
 ) Allocator.Error!ManifestOutcome {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch |err| switch (err) {
+    var parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             try report.addRefusal(child_path, "package.json could not be parsed for license verification (fail-closed)");

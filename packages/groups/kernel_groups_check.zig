@@ -145,6 +145,7 @@ pub const AllowlistConfig = struct {
     generated_local_headers: []const GeneratedLocalHeader = &GENERATED_LOCAL_HEADERS,
     hw_trig_allowlist: []const HwTrigAllowlistEntry = &HW_TRIG_ALLOWLIST,
     import_map: ?*const pkg_deps.ImportMap = null,
+    top_pkg_manifests: ?*const std.StringHashMapUnmanaged(void) = null,
     backends_dir_fd: ?fsopen.Fd = null,
     check_stale: bool = true,
     quiet: bool = false,
@@ -557,6 +558,9 @@ pub fn resolveZigImportPackage(
                     if (std.mem.startsWith(u8, owner_dir, "packages/")) {
                         const pdir = owner_dir["packages/".len..];
                         if (std.mem.indexOfScalar(u8, pdir, '/') == null) {
+                            if (allowlist.top_pkg_manifests) |tpm| {
+                                if (!tpm.contains(pdir)) return .ignore;
+                            }
                             return .{ .package = pdir };
                         }
                     }
@@ -725,7 +729,12 @@ pub fn scanZigSource(
             defer a.free(mod_name);
             switch (resolveZigImportPackage(packages, kernel_groups, pkg.dir_name, mod_name, allowlist, hits)) {
                 .ignore => {},
-                .package => |target_pkg| try pkg.addRef(a, target_pkg, .zig_import, rel_file, mod_name),
+                // Match package_deps_check A1's asymmetric test-ness rule: unknown imports still
+                // fail closed inside `test { ... }`, while known test-only leaves without a
+                // quickpack.yaml (e.g. `qsgate` for EP-1-groups) do not require a manifest dep.
+                .package => |target_pkg| if (!inSpans(test_spans.items, tok)) {
+                    try pkg.addRef(a, target_pkg, .zig_import, rel_file, mod_name);
+                },
                 .unknown => {
                     logFail(
                         allowlist.quiet,
@@ -1983,7 +1992,34 @@ pub fn checkTree(
     var groups_dir = try fsopen.openDirBeneath(a, pkgs_dir.fd, "groups");
     defer groups_dir.close();
 
-    var hits = try AllowlistHits.init(a, allowlist);
+    var top_pkg_manifests: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var kit = top_pkg_manifests.keyIterator();
+        while (kit.next()) |k| a.free(k.*);
+        top_pkg_manifests.deinit(a);
+    }
+    if (allowlist.top_pkg_manifests == null) {
+        var pit = try fsopen.iterate(a, pkgs_dir.fd);
+        defer pit.deinit();
+        while (try pit.next()) |pent| {
+            if (pent.kind != .directory) continue;
+            var psub = fsopen.openDirBeneath(a, pkgs_dir.fd, pent.name) catch continue;
+            defer psub.close();
+            if (fsopen.openFile(a, psub.fd, "quickpack.yaml", .{ .source = .project, .max_bytes = std.math.maxInt(u64) })) |f| {
+                var mf = f;
+                mf.close();
+                const name_dup = try a.dupe(u8, pent.name);
+                errdefer a.free(name_dup);
+                try top_pkg_manifests.put(a, name_dup, {});
+            } else |_| {}
+        }
+    }
+    var effective_allowlist = allowlist;
+    if (effective_allowlist.top_pkg_manifests == null) {
+        effective_allowlist.top_pkg_manifests = &top_pkg_manifests;
+    }
+
+    var hits = try AllowlistHits.init(a, effective_allowlist);
     defer hits.deinit(a);
 
     var packages: std.ArrayListUnmanaged(PackageInfo) = .empty;
@@ -2548,7 +2584,7 @@ pub fn checkTree(
             .packages = packages.items,
             .kernel_groups = kernel_groups,
             .pkg = pkg,
-            .allowlist = allowlist,
+            .allowlist = effective_allowlist,
             .hits = &hits,
         };
         walkGroupTree(a, gdir.fd, rel, &pkg_v) catch |err| {
@@ -3522,6 +3558,24 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
                 \\const u = @import("units");
             , cfg, null),
         );
+        // Test-only import of a known package does not require a manifest dep (asymmetric
+        // test-ness rule, matching package_deps_check A1 for test leaves like `qsgate`),
+        // while an unknown import inside a test block still fails closed.
+        var pkgs_t = [_]PackageInfo{
+            try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+            try parseManifestSummary(a, "formats", "package:\n  name: quickgroup-formats\n"),
+        };
+        defer for (&pkgs_t) |*p| p.deinit(a);
+        try scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "formats/src/root.zig",
+            \\test "only-in-test" { _ = @import("qs_fusion_generated"); }
+        , cfg, null);
+        try validatePackages(a, &pkgs_t, &.{}, true);
+        try std.testing.expectError(
+            error.UnknownZigImport,
+            scanZigSource(a, &pkgs_t, &FIXTURE_GROUPS, &pkgs_t[1], "formats/src/root.zig",
+                \\test "bad-in-test" { _ = @import("unknown_test_mod"); }
+            , cfg, null),
+        );
     }
 
     // 3. `.cpp_header` resolves via `KERNEL_UNITS` (rejects unlisted header or wrong group prefix).
@@ -3866,4 +3920,26 @@ test "kernel-groups-check (#1424): generated backends_dir passes and checked-in 
         error.ExtraBackendsTsvRow,
         runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cfg),
     );
+}
+
+test "kernel-groups-check (#1708): R4 ignores Zig-only internal packages without quickpack.yaml" {
+    const a = std.testing.allocator;
+    var imap: pkg_deps.ImportMap = .{};
+    defer imap.deinit(a);
+    try imap.entries.put(a, try a.dupe(u8, "qsyaml"), .{ .single_dir = try a.dupe(u8, "packages/qsyaml") });
+    try imap.entries.put(a, try a.dupe(u8, "quickformats"), .{ .single_dir = try a.dupe(u8, "packages/quickformats") });
+
+    var tpm: std.StringHashMapUnmanaged(void) = .empty;
+    defer tpm.deinit(a);
+    try tpm.put(a, "quickformats", {});
+
+    const cfg: AllowlistConfig = .{
+        .import_map = &imap,
+        .top_pkg_manifests = &tpm,
+        .quiet = true,
+    };
+    const r_qsyaml = resolveZigImportPackage(&.{}, &.{}, "common", "qsyaml", cfg, null);
+    try std.testing.expect(r_qsyaml == .ignore);
+    const r_qf = resolveZigImportPackage(&.{}, &.{}, "common", "quickformats", cfg, null);
+    try std.testing.expectEqualStrings("quickformats", r_qf.package);
 }

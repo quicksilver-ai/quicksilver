@@ -61,6 +61,7 @@ if [[ "$1" == "--check-workflow" ]]; then
   else
     for src in \
       "$repo_root/packages/qsyaml/src/qsyaml.zig" \
+      "$repo_root/packages/qsyaml/src/json.zig" \
       "$repo_root/packages/qsyaml/src/json_cli.zig" \
       "$repo_root/packages/qsyaml/build.zig"; do
       if [[ -e "$src" && "$src" -nt "$qsyaml_bin" ]]; then

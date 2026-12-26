@@ -441,7 +441,7 @@ pub fn encodeSegmentedMm(
         .gemm_k_iterations_aligned = 0,
         .batch_ndim = 0,
     };
-    try enc.bindPipeline(v.ticket(), pso);
+    try enc.bindSpecializedPipeline(v.ticket(), pso, &fc);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
     try enc.setTensorReadOnly(segments, 2);
@@ -1523,7 +1523,7 @@ pub fn encodeGatherMmRhs(
         .batch_ndim = 0,
     };
     const e_i32: i32 = @intCast(num_groups);
-    try enc.bindPipeline(rhs_v.ticket(), rhs_pso);
+    try enc.bindSpecializedPipeline(rhs_v.ticket(), rhs_pso, &fc);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
     try enc.setTensorReadOnly(offsets_i32, 2);
@@ -1689,7 +1689,7 @@ pub fn encodeGatherMmSteel(
     const bnd_a: i32 = @intCast(meta.a_ndim -| 2);
     const bnd_b: i32 = @intCast(meta.b_ndim -| 2);
 
-    try enc.bindPipeline(v.ticket(), pso);
+    try enc.bindSpecializedPipeline(v.ticket(), pso, &fc);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
     try enc.setTensorReadOnly(lhs_indices_u32, 2);
@@ -1760,7 +1760,7 @@ pub fn encodeGatherMmWide(
     const bnd_a: i32 = @intCast(meta.a_ndim -| 2);
     const bnd_b: i32 = @intCast(meta.b_ndim -| 2);
 
-    try enc.bindPipeline(v.ticket(), pso);
+    try enc.bindSpecializedPipeline(v.ticket(), pso, &fc);
     try enc.setTensorReadOnly(b, 0);
     try enc.setTensorReadOnly(a, 1);
     try enc.setTensor(out, 3);
