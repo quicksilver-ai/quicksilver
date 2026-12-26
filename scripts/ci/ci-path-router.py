@@ -50,7 +50,6 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "gpu_filters": (
             "gpu_tests.sdpa.test.",
-            "gpu_tests.attn.test.",
             "gpu_tests.ops_mlx_parity.test.",
         ),
     },
@@ -338,8 +337,6 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "gpu_tests.fusion_nax_bf16.test.",
             "gpu_tests.fusion_nax_int8.test.",
             "gpu_tests.fusion_x.test.",
-            "gpu_tests.fusion_wave2.test.",
-            "gpu_tests.fusion_wave2b.test.",
             "gpu_tests.kernels.test.",
             "gpu_tests.owners.test.",
         ),
@@ -440,8 +437,6 @@ KERNEL_PATH_GLOBS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("packages/groups/ops/kernels/qs_mlx_sdpa*.metal", ("sdpa",)),
     ("packages/groups/ops/kernels/qs_mlx_steel_attention*.metal", ("sdpa",)),
     # Quant / QMM / QMV / Gather-QMM / MXFP
-    ("packages/groups/gather/kernels/qs_mlx_fp_gather*.metal", ("quant",)),
-    ("packages/groups/gather/kernels/qs_mlx_gather_offsets*.metal", ("quant",)),
     ("packages/groups/gather/kernels/qs_mlx_quantized_*.metal", ("quant",)),
     ("packages/groups/nax/kernels/qs_mlx_nax_qmm*.metal", ("quant",)),
     ("packages/groups/ops/kernels/qs_mlx_dequantize*.metal", ("quant",)),
@@ -459,14 +454,12 @@ KERNEL_PATH_GLOBS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 # Fusion / NAX-composable kernel globs (explicitly mapped to `fusion` family).
 FUSION_KERNEL_GLOBS: tuple[str, ...] = (
-    "packages/groups/attn/kernels/**/*.qkh.hpp",
     "packages/groups/fusion/kernels/*.qkh.hpp",
     "packages/groups/fusion/kernels/*.qk.hpp",
     "packages/groups/nax/kernels/*.qkh.hpp",
     "packages/groups/nax_bf16/kernels/*.qkh.hpp",
     "packages/groups/nax_int8/kernels/*.qkh.hpp",
     "packages/groups/ops/kernels/*.qkh.hpp",
-    "packages/groups/qwen4/reference/**",
 )
 
 # Op-specific Zig & GPU test files.
@@ -481,7 +474,7 @@ OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
     "src/mlx_compat/host_f64_ops.zig": ("host_f64_io",),
     "src/mlx_compat/host_f64_ops.tsv": ("host_f64_io",),
     "src/mlx_compat/array_format.zig": ("host_f64_io",),
-    "src/weights.zig": ("host_f64_io",),
+    "packages/quickweights/src/weights.zig": ("host_f64_io",),
     "src/llm.zig": ("llm_conv",),
     "src/llm_ref.zig": ("llm_conv",),
     "src/llm_preflight.zig": ("llm_conv",),
@@ -491,7 +484,6 @@ OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
 
 # GPU test files -> direct GPU filter (no extra parity exports beyond smoke).
 GPU_TEST_FILE_MAP: dict[str, str] = {
-    "src/gpu_tests/attn.zig": "gpu_tests.attn.test.",
     "src/gpu_tests/codec_edge_red.zig": "gpu_tests.codec_edge_red.test.",
     "src/gpu_tests/copy_elem.zig": "gpu_tests.copy_elem.test.",
     "src/gpu_tests/device_nax.zig": "gpu_tests.device_nax.test.",
@@ -499,8 +491,6 @@ GPU_TEST_FILE_MAP: dict[str, str] = {
     "src/gpu_tests/fusion_mlx.zig": "gpu_tests.fusion_mlx.test.",
     "src/gpu_tests/fusion_nax_bf16.zig": "gpu_tests.fusion_nax_bf16.test.",
     "src/gpu_tests/fusion_nax_int8.zig": "gpu_tests.fusion_nax_int8.test.",
-    "src/gpu_tests/fusion_wave2.zig": "gpu_tests.fusion_wave2.test.",
-    "src/gpu_tests/fusion_wave2b.zig": "gpu_tests.fusion_wave2b.test.",
     "src/gpu_tests/fusion_x.zig": "gpu_tests.fusion_x.test.",
     "src/gpu_tests/kernels.zig": "gpu_tests.kernels.test.",
     "src/gpu_tests/llm_ext.zig": "gpu_tests.llm_ext.test.",
@@ -521,7 +511,6 @@ GPU_TEST_FILE_MAP: dict[str, str] = {
 # Group registration/scaffold files: inherit families from sibling kernel changes in the same group,
 # or default to that group's families if edited alone.
 GROUP_SCAFFOLD_DEFAULTS: dict[str, tuple[str, ...]] = {
-    "attn": ("sdpa",),
     "elem": ("elem_unary_binary", "reduce", "movement", "index_sort_scan_rand", "sdpa", "norm"),
     "formats": ("quant",),
     "fusion": ("fusion",),
@@ -533,7 +522,7 @@ GROUP_SCAFFOLD_DEFAULTS: dict[str, tuple[str, ...]] = {
     "ops": ("sdpa", "matmul", "quant", "norm", "reduce", "rope", "movement"),
 }
 GROUP_SCAFFOLD_RE = re.compile(
-    r"^packages/groups/(attn|elem|formats|fusion|gather|llm|nax|nax_bf16|nax_int8|ops)/"
+    r"^packages/groups/(elem|formats|fusion|gather|llm|nax|nax_bf16|nax_int8|ops)/"
     r"(backends\.tsv|root\.zig|msl\.zig|quickpack\.yaml|NOTICE|src/.*\.zig|test/.*\.zig)$"
 )
 
@@ -1648,7 +1637,6 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "packages/groups/*/NOTICE",
     "packages/groups/*/src/**",
     "packages/groups/*/test/**",
-    "packages/groups/qwen4/reference/**",
     "packages/groups/fusion_gen_main.zig",
     "packages/mlx_stock_metal/**",
     "packages/backends/quickcuda/**",
@@ -1662,7 +1650,7 @@ LINUX_GPU_OP_ONLY_GLOBS: tuple[str, ...] = (
     "src/rms_reference.zig",
     "src/llm.zig",
     "src/llm_*.zig",
-    "src/weights.zig",
+    "packages/quickweights/src/weights.zig",
     "src/metal_units.zig",
     "src/gpu_tests/**",
     "src/mlx_compat/stock_*.zig",

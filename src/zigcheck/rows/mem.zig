@@ -79,7 +79,7 @@ pub const rows = [_]Row{
         .scope = &.{
             "src/device_facts.zig",
             "src/buffer.zig",
-            "src/weights.zig",
+            "packages/quickweights/src/weights.zig",
             "src/root.zig",
             "src/ext/",
             "src/pool.zig",
@@ -99,10 +99,10 @@ pub const rows = [_]Row{
     },
     .{
         // Retired Phase 1 teardown verb on weight loaders (#1121 D4): forbids re-declaring
-        // `fn close` (`SafetensorsFile.close`, `ShardedSafetensors.close`) in `src/weights.zig`.
+        // `fn close` (`SafetensorsFile.close`, `ShardedSafetensors.close`) in `packages/quickweights/src/weights.zig`.
         .id = "MEM-P1b",
         .added_by = "gpu-memory-class-1121-p1",
-        .scope = &.{"src/weights.zig"},
+        .scope = &.{"packages/quickweights/src/weights.zig"},
         .owners = &.{},
         .allow = &.{},
         .include_tests = false,
@@ -167,7 +167,7 @@ pub const rows = [_]Row{
         .scope = &.{
             "src/buffer.zig",
             "src/arena.zig",
-            "src/weights.zig",
+            "packages/quickweights/src/weights.zig",
             "src/ext/scheduler.zig",
         },
         .owners = &.{},
@@ -240,7 +240,7 @@ pub const rows = [_]Row{
             "src/lifecycle/hold.zig",
             "src/buffer.zig",
             "src/pool.zig",
-            "src/weights.zig",
+            "packages/quickweights/src/weights.zig",
             "src/mlx_compat/mlx.zig",
         },
         .owners = &.{},
@@ -306,19 +306,19 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P
         try std.testing.expectEqual(@as(usize, 0), rep_kv.findings.items.len);
     }
 
-    // 3. MEM-P1b forbids declaring `fn close` in src/weights.zig while allowing `file.close()` calls.
+    // 3. MEM-P1b forbids declaring `fn close` in packages/quickweights/src/weights.zig while allowing `file.close()` calls.
     const p1b_rows = [_]zc.Row{mem_p1b};
     {
         const bad_close = "pub const SafetensorsFile = struct { pub fn close(_: *@This()) void {} };\n";
         try expectCleanParse(a, bad_close);
-        var rep = try zc.checkSource(a, "src/weights.zig", bad_close, &p1b_rows, NO_ALLOW);
+        var rep = try zc.checkSource(a, "packages/quickweights/src/weights.zig", bad_close, &p1b_rows, NO_ALLOW);
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings("MEM-P1b", rep.findings.items[0].row_id);
 
         const ok_call = "pub fn helper(file: anytype) void { file.close(); }\n";
         try expectCleanParse(a, ok_call);
-        var rep_ok = try zc.checkSource(a, "src/weights.zig", ok_call, &p1b_rows, NO_ALLOW);
+        var rep_ok = try zc.checkSource(a, "packages/quickweights/src/weights.zig", ok_call, &p1b_rows, NO_ALLOW);
         defer rep_ok.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
     }
@@ -363,7 +363,7 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P
         .{ .path = "src/buffer.zig", .src = "pub const Buffer = struct { pub fn allocDomain() void {} };\n" },
         .{ .path = "src/buffer.zig", .src = "pub const WrapCache = struct { pub fn initWithVTable() void {} };\n" },
         .{ .path = "src/arena.zig", .src = "pub const Arena = struct { pub fn init() void {} };\n" },
-        .{ .path = "src/weights.zig", .src = "pub const AlignedWeightArena = struct { pub fn init() void {} };\n" },
+        .{ .path = "packages/quickweights/src/weights.zig", .src = "pub const AlignedWeightArena = struct { pub fn init() void {} };\n" },
         .{ .path = "src/ext/scheduler.zig", .src = "pub const DoubleBufferedScheduler = struct { pub fn init() void {} };\n" },
     }) |tc| {
         try expectCleanParse(a, tc.src);

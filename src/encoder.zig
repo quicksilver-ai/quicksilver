@@ -1544,6 +1544,11 @@ pub const Encoder = struct {
         if (grid_tg[0] == 0 or grid_tg[1] == 0 or grid_tg[2] == 0) return Error.InvalidShape;
         const tg_total: u64 = @as(u64, tg_threads[0]) *| @as(u64, tg_threads[1]) *| @as(u64, tg_threads[2]);
         if (tg_total == 0 or tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
+        // Metal keeps the threads of an axis in 32 bits and drops the rest without an error (#1666).
+        // `RowSlices` splits such a launch.
+        for (grid_tg, tg_threads) |groups, threads| {
+            if (@as(u64, groups) * threads > std.math.maxInt(u32)) return Error.DispatchGridExceeded;
+        }
         if (self.raw) |raw| {
             recordLiveDispatchKernelId(self.bound_kernel_id);
             self.vt.encLaunchBlocks(raw, grid_tg, tg_threads);

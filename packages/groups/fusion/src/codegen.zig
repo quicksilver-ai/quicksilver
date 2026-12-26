@@ -1254,8 +1254,14 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
     const graphs = @import("graphs.zig");
 
     // 1. Zero-scalar graph with buffers: elides QS_PARAM and emits qs__empty_params__.
+    const zero_scalar_root = comptime blk: {
+        var r = graphs.graph_smoke_map_identity.single;
+        r.map.id = "smoke_zero_scalar";
+        r.map.contract.operands = &.{};
+        break :blk r;
+    };
     {
-        const root = graphs.graph_qwen4_smp05_bf16_w8_m1.single;
+        const root = zero_scalar_root;
         const abi = comptime params.deriveRootAbiLayout(root, .metal);
         try std.testing.expect(!abi.has_scalars);
         try std.testing.expect(!abi.hasParamsBinding());
@@ -1266,7 +1272,7 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
 
         const body = try emitDeviceKernelBody(std.testing.allocator, root, abi, .fast_lossless, .metal);
         defer std.testing.allocator.free(body);
-        try std.testing.expect(std.mem.indexOf(u8, body, "qs__empty_params__qwen4_smp05_bf16_w8_m1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "qs__empty_params__smoke_zero_scalar") != null);
     }
 
     // 2. Graph with scalars: keeps QS_PARAM and emits no qs__empty_params__.
@@ -1304,7 +1310,7 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
         try std.testing.expect(!zero_buf_abi.has_scalars);
         try std.testing.expect(zero_buf_abi.hasParamsBinding());
 
-        const root = graphs.graph_qwen4_smp05_bf16_w8_m1.single;
+        const root = zero_scalar_root;
         const hdr = try emitRootHeader(std.testing.allocator, root, zero_buf_abi, .fast_lossless, .metal);
         defer std.testing.allocator.free(hdr);
         try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_PARAM(") != null);
@@ -1316,7 +1322,11 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
 
     // 4. MapCore.metal_attrs switches emitted Metal attributes cleanly (full, minimal, minimal_tidx).
     {
-        const min_root = graphs.graph_qwen4_lin01_rotate_k2048.single;
+        const min_root = comptime blk: {
+            var r = graphs.graph_smoke_map_identity.single;
+            r.map.metal_attrs = .minimal;
+            break :blk r;
+        };
         const min_abi = comptime params.deriveRootAbiLayout(min_root, .metal);
         const min_body = try emitDeviceKernelBody(std.testing.allocator, min_root, min_abi, .fast_lossless, .metal);
         defer std.testing.allocator.free(min_body);

@@ -789,10 +789,10 @@ pub const rows = [_]Row{
                 .remover = "none: P16 atomic permit replacement",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "ensureLineInRcFile" },
+                .site = .{ .path = "packages/quickpack/src/bin_links.zig", .decl = "unwrapOptionalRc" },
                 .name = "switch_arm",
-                .count = 1,
-                .reason = "maps read-only shell profile AccessDenied (ReadOnlyRc) to .readonly note while propagating all other errors",
+                .count = 2,
+                .reason = "single optional PATH/rc owner mapping ReadOnlyRc (EROFS/EACCES) and NoSpaceRc (ENOSPC/EDQUOT) to non-fatal notes while propagating all other errors (#1628)",
                 .remover = "none: best-effort shell rc update owner",
             },
             .{

@@ -605,10 +605,16 @@ pub fn handleChatCompletions(
                     .{ .name = "x-accel-buffering", .value = "no" },
                 },
             },
-        }) catch return;
+        }) catch {
+            gen.finish = .disconnected;
+            return;
+        };
 
         // OpenAI chat SSE begins with an assistant role delta chunk.
-        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, "assistant", null, "", null, chat_req.top_logprobs, null) catch return;
+        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, "assistant", null, "", null, chat_req.top_logprobs, null) catch {
+            gen.finish = .disconnected;
+            return;
+        };
 
         const emitter: ChatSseEmitter = .{
             .arena = arena,

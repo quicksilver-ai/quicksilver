@@ -4,6 +4,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qf = @import("quickformats");
+const quickweights = @import("quickweights");
 const gguf = qf.gguf;
 const eval_metrics = @import("metrics.zig");
 const st_writer = @import("safetensors_writer.zig");
@@ -29,7 +30,7 @@ fn isFloatDType(dt: ?qs.DType) bool {
 }
 
 /// Inspects a mapped `SafetensorsFile` and estimates model footprints across all `quickquant` formats.
-pub fn inspectSafetensors(st: *const qs.SafetensorsFile) InspectSummary {
+pub fn inspectSafetensors(st: *const quickweights.SafetensorsFile) InspectSummary {
     var sum: InspectSummary = .{};
     var it = st.entries.valueIterator();
     while (it.next()) |m| {
@@ -51,7 +52,7 @@ pub fn inspectSafetensors(st: *const qs.SafetensorsFile) InspectSummary {
 /// Build a deterministic per-tensor quantization plan for a `SafetensorsFile` under `plan`.
 pub fn buildQuantPlan(
     allocator: Allocator,
-    st: *const qs.SafetensorsFile,
+    st: *const quickweights.SafetensorsFile,
     plan: plans.QuantPlan,
 ) ![]plans.PlanEntry {
     var list: std.ArrayListUnmanaged(plans.PlanEntry) = .empty;
@@ -387,7 +388,7 @@ fn convertFloatBytes(
 /// Fails closed with `InvalidShape` for 0-D or >4-D tensors and `UnsupportedDType` for non-float tensors.
 pub fn convertSafetensorsToGgufBytes(
     allocator: Allocator,
-    st: *const qs.SafetensorsFile,
+    st: *const quickweights.SafetensorsFile,
     target_fmt: qf.QuantFormat,
     model_name: []const u8,
 ) !struct { bytes: []u8, report: ConvertReport } {
@@ -533,7 +534,7 @@ pub fn convertSafetensorsToGgufBytes(
 /// (`[rows, row_bytes]`) with format metadata recorded in `"__metadata__"`.
 pub fn convertSafetensorsBytes(
     allocator: Allocator,
-    st: *const qs.SafetensorsFile,
+    st: *const quickweights.SafetensorsFile,
     plan: ?plans.QuantPlan,
     override_fmt: ?qf.QuantFormat,
 ) !struct { bytes: []u8, report: ConvertReport } {
