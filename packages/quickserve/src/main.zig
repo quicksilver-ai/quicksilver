@@ -460,6 +460,7 @@ pub fn main(init: std.process.Init) !void {
                     defer s.deinit();
                     var odiag: qs.recipes.Diagnostic = .{};
                     qs.recipes.checkEngineOptions(gpa, s, &resolved, &stderr_writer.interface, &odiag) catch |err| {
+                        stderr_writer.interface.flush() catch {};
                         std.debug.print("qsrv: {s} ({s}); `qsrv recipe help` lists the options\n", .{ odiag.message(), @errorName(err) });
                         std.process.exit(1);
                     };

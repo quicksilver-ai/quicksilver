@@ -33,6 +33,7 @@ pub const Error = error{
     SharedEventOpFailed,
     BufferSlotOverflow,
     ThreadgroupSizeExceeded,
+    DispatchGridExceeded,
     ArenaOutOfMemory,
     InvalidShape,
     InvalidDType,

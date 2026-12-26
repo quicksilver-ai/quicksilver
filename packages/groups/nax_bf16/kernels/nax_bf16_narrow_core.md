@@ -4,19 +4,19 @@ A standard BF16 decode GEMM core for small batch sizes on Apple Metal 4.0 NAX ma
 
 ## Graph
 
-Built from the KGDAG (`packages/groups/nax_bf16/src/graphs.zig`). All seven `nax_bf16_narrow_*` graphs have math order `fast_lossless` and tag `nax_bf16` in `PHASE1_AOT_MATRIX`, which gives math mode `fast`.
+Built from the KGDAG (`packages/groups/nax_bf16/src/graphs.zig`). Both `nax_bf16_narrow_*` graphs (`nax_bf16_narrow_nt_residual_bf16` and `nax_bf16_narrow_q4_g64_silu_bf16`) have math order `fast_lossless` and tag `nax_bf16` in `PHASE1_AOT_MATRIX`, which gives math mode `fast`.
 
-Example graph: `nax_bf16_narrow_q4_g64_bf16` (MLX affine Q4_G64 weights, in-threadgroup split-K = 2).
+Example graph: `nax_bf16_narrow_q4_g64_silu_bf16` (MLX affine Q4_G64 weights, SiLU store, in-threadgroup split-K = 2).
 
 ```mermaid
 flowchart LR
-  subgraph G["graph nax_bf16_narrow_q4_g64_bf16"]
+  subgraph G["graph nax_bf16_narrow_q4_g64_silu_bf16"]
     pre["act_prepass slot<br/>(empty)"]
     act["act slot<br/>NaxBf16ActLoader"]
     w["weight slot<br/>MlxAffineQ4G64WeightLoader"]
     kf["k_fold slot<br/>(empty)"]
     core["NaxBf16NarrowDecodeCore<br/>NAX BF16, BM 16, BN 64, BK 32, SPLIT_K 2"]
-    st["store slot<br/>NaxBf16StoreBf16"]
+    st["store slot<br/>NaxBf16SiluStore"]
     act --> core
     pre -.-> core
     w --> core
@@ -28,7 +28,7 @@ flowchart LR
   st --> y["y_out bf16 [M, N]"]
 ```
 
-All seven narrow graphs are listed in `packages/groups/nax_bf16/src/graphs.zig` and in `SUPPORTED_COMPOSITIONS` in `packages/groups/nax_bf16/src/dispatch.zig` (`CoreKind.narrow_bm16`).
+Both narrow graphs are listed in `packages/groups/nax_bf16/src/graphs.zig` and in `SUPPORTED_COMPOSITIONS` in `packages/groups/nax_bf16/src/dispatch.zig` (`CoreKind.narrow_bm16`).
 
 ## Inputs and outputs
 
@@ -62,11 +62,11 @@ All seven narrow graphs are listed in `packages/groups/nax_bf16/src/graphs.zig` 
 
 - Math mode: `nax_bf16` tag with `fast_lossless`, so `fast`.
 - Accumulation is fp32 in the NAX cooperative tensor; with `SPLIT_K == 2` the second K-slice writes its partial to threadgroup memory and the first slice adds it in fixed order (`acc += red[...]` for `r = 1 .. SPLIT_K - 1`, then `cT[i] = acc`), so the result is deterministic for a given tile.
-- The GPU tests check outputs against f64 references within `0.015 * |ref| + 0.08`. Back-to-back runs are checked bit-identical only for `nax_bf16_narrow_nt_bf16` and `nax_bf16_narrow_q4_g64_bf16` in the narrow test, and for `nax_bf16_narrow_q4_g64_silu_bf16` in the dispatch test. The zero-overhead proof `metal4-air-nax-bf16-narrow-q4-g64` in `packages/groups/nax_bf16/air_proofs.zig` compares generated and hand-written AIR for equality.
+- The GPU tests check outputs against f64 references within `0.015 * |ref| + 0.08`, and verify back-to-back determinism for `nax_bf16_narrow_nt_residual_bf16` and `nax_bf16_narrow_q4_g64_silu_bf16`. The zero-overhead proof `metal4-air-nax-bf16-narrow-q4-g64-silu` in `packages/groups/nax_bf16/air_proofs.zig` compares generated and hand-written AIR for equality.
 
 ## Limits
 
 - Compile-time assertions in `NaxBf16NarrowDecodeCore::run` (`QS_STATIC_ASSERT`): identity `k_fold`, `WM == 1u`, `SPLIT_K == 1u || SPLIT_K == 2u`, `WM * WN * SPLIT_K == NSG`, `(BN % WN) == 0u`, `smem_bytes<Binding>() <= 16384u`; on the TGP-staged path also `TRANSPOSE_B` and `SMB_STRIDE >= BK`.
 - Runtime: the core returns if `M <= 0 || N <= 0 || K <= 0` or `m0 >= M || n0 >= N`; the TGP-staged path returns if `(K % (int)WeightLoader::k_quantum) != 0`. `planDispatch` returns `error.InvalidShape` for a zero dimension or `(k % sel.tile.k_quantum) != 0`.
-- Narrow graphs exist only for dense NT, MLX affine Q4_G64, FP8 block 128, MXFP4 and split MXFP4; `selectGraph` refuses dense NN, Q8, Q2, FP8 E4M3 per-row and GGUF for `narrow_bm16`.
+- Narrow graphs exist only for dense NT + residual (`nax_bf16_narrow_nt_residual_bf16`) and MLX affine Q4_G64 + SiLU (`nax_bf16_narrow_q4_g64_silu_bf16`); `selectGraph` refuses other combinations for `narrow_bm16`.
 - Metal 4.0 only.

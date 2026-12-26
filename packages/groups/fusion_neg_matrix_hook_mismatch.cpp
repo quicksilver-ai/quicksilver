@@ -40,8 +40,6 @@ struct AppendKvEpilogue {
 #include "nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"
 #include "fusion/kernels/drf04_hooks.qkh.hpp"
 #include "fusion/kernels/fwht256_core.qkh.hpp"
-#include "fusion/kernels/row_quant_core.qkh.hpp"
 #include "fusion/kernels/head_norm_rope_core.qkh.hpp"
-#include "fusion/kernels/drf07_hooks.qkh.hpp"
 
 bool check_matrix_hooks() { return QS_FUSION_VERIFY_ALL_MATRIX_ROWS(); }

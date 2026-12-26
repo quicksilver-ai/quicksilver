@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Pinned Python dependencies for `convert_hf_to_gguf.py --vocab-only` in `scripts/quicktok/gen_golden.py` (#1718).
+numpy==2.5.5
+PyYAML==6.0.5
+sentencepiece==0.2.3
+protobuf==7.37.1
+safetensors==0.8.0

@@ -5,6 +5,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const test_operands = @import("qs_test_operands");
 const fsopen = @import("fsopen");
+const quickweights = @import("quickweights");
 const common = @import("common.zig");
 const requireResidencySets = common.requireResidencySets;
 
@@ -3746,7 +3747,7 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
     // Map the saved safetensors shard read-only (`mmap(PROT_READ, MAP_PRIVATE)`) under a
     // refcounted owner mirroring `LoadMapping` (one ref per live managed array).
     const ShardOwner = struct {
-        sf: qs.weights.SafetensorsFile,
+        sf: quickweights.SafetensorsFile,
         refs: std.atomic.Value(usize) = .init(1),
         unmapped: std.atomic.Value(bool) = .init(false),
 
@@ -3765,7 +3766,7 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
     };
 
     var owner: ShardOwner = .{
-        .sf = try qs.weights.SafetensorsFile.openHostReadOnly(std.testing.allocator, path_z),
+        .sf = try quickweights.SafetensorsFile.openHostReadOnly(std.testing.allocator, path_z),
     };
     defer if (!owner.unmapped.load(.acquire)) owner.sf.deinit();
 
