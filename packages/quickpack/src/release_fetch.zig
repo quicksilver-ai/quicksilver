@@ -2227,7 +2227,7 @@ pub fn verifyFrozenEntryReleasePin(
             else => return error.IoFailed,
         };
         defer vdir.close();
-        try verifyDownloadedArchive(a, vdir.fd, sel.asset_name, expected_arch_sha);
+        try verifyDownloadedArchive(a, vdir.fd, sel.asset_name, &sel.sha256);
     }
 }
 

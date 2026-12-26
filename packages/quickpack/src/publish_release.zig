@@ -1579,7 +1579,7 @@ pub fn parsePrebuiltMetaJsonAlloc(
     expected_name: []const u8,
     expected_sha256: *const [64]u8,
 ) Error!PrebuiltMeta {
-    var parsed = std.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
+    var parsed = qsyaml.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             std.debug.print("qpk publish: invalid JSON in prebuilt receipt for '{s}'\n", .{expected_name});
