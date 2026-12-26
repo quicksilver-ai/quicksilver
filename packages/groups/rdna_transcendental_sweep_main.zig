@@ -323,7 +323,14 @@ pub fn runSweep(
             );
             for (builder.exp_mismatches, 0..) |cnt, e| {
                 if (cnt > 0) {
-                    std.debug.print("[rdna-sweep] mismatch_exp e={d} count={d}\n", .{ e, cnt });
+                    if (builder.exp_first_mm[e]) |mm| {
+                        std.debug.print(
+                            "[rdna-sweep] mismatch_exp e={d} count={d} first_x=0x{x:0>8} got=0x{x:0>8} pred=0x{x:0>8}\n",
+                            .{ e, cnt, mm.x, mm.got, mm.pred },
+                        );
+                    } else {
+                        std.debug.print("[rdna-sweep] mismatch_exp e={d} count={d}\n", .{ e, cnt });
+                    }
                 }
             }
         }
