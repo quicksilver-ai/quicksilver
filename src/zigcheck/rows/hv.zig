@@ -7,15 +7,15 @@ const Row = root.Row;
 pub const rows = [_]Row{
     .{
         // One owner turns a strided view plus an index into a host element (#1457):
-        // `src/mlx_compat/host_view.zig`. Elsewhere in `src/mlx_compat/`, an `@intCast` / `@bitCast`
+        // `packages/quickmlx/src/host_view.zig`. Elsewhere in `packages/quickmlx/src/`, an `@intCast` / `@bitCast`
         // of an offset- or stride-named operand may not become a slice index, `@as(usize, ...)`, a
         // `usize` local or a `usize` call argument: a reversed view's negative stride panics there or
         // reads out of bounds. Non-host values (GPU byte offsets) convert with `std.math.cast`.
         .id = "HV-1",
         .added_by = "host-view-1457",
-        .scope = &.{"src/mlx_compat/"},
+        .scope = &.{"packages/quickmlx/src/"},
         .owners = &.{
-            .{ .path = "src/mlx_compat/host_view.zig" },
+            .{ .path = "packages/quickmlx/src/host_view.zig" },
         },
         .allow = &.{},
         .include_tests = false,
@@ -65,7 +65,7 @@ test "HV-1: refuses offset and stride casts to unsigned indices outside host_vie
     };
     for (red_cases) |src| {
         try expectCleanParse(a, src);
-        var rep = try zc.checkSource(a, "src/mlx_compat/mlx.zig", src, &single, NO_ALLOW);
+        var rep = try zc.checkSource(a, "packages/quickmlx/src/mlx.zig", src, &single, NO_ALLOW);
         defer rep.deinit(a);
         try std.testing.expect(hasFindingId(&rep, "HV-1"));
     }
@@ -73,7 +73,7 @@ test "HV-1: refuses offset and stride casts to unsigned indices outside host_vie
     // The owner may shift signed offsets itself.
     {
         const owner_src = red_cases[1];
-        var rep = try zc.checkSource(a, "src/mlx_compat/host_view.zig", owner_src, &single, NO_ALLOW);
+        var rep = try zc.checkSource(a, "packages/quickmlx/src/host_view.zig", owner_src, &single, NO_ALLOW);
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), hv1Count(&rep));
     }
@@ -92,11 +92,11 @@ test "HV-1: refuses offset and stride casts to unsigned indices outside host_vie
         \\
     ;
     try expectCleanParse(a, green_src);
-    var rep = try zc.checkSource(a, "src/mlx_compat/mlx.zig", green_src, &single, NO_ALLOW);
+    var rep = try zc.checkSource(a, "packages/quickmlx/src/mlx.zig", green_src, &single, NO_ALLOW);
     defer rep.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), hv1Count(&rep));
 
-    // Outside src/mlx_compat/ the row does not apply.
+    // Outside packages/quickmlx/src/ the row does not apply.
     var rep_out = try zc.checkSource(a, "src/ops.zig", red_cases[0], &single, NO_ALLOW);
     defer rep_out.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), hv1Count(&rep_out));

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
@@ -173,29 +174,29 @@ fn elemSlice5bNdF32(seed: u64, i: usize) f32 {
     return t / @as(f32, 1.3);
 }
 
-fn elemSlice5bReadF32(arr: qs.mlx.mlx_array, n: usize) ![]const f32 {
-    const m = qs.mlx;
+fn elemSlice5bReadF32(arr: quickmlx.mlx.mlx_array, n: usize) ![]const f32 {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     try std.testing.expectEqual(n, m.mlx_array_size(arr));
     return (m.mlx_array_data_float32(arr) orelse return error.TestUnexpectedResult)[0..n];
 }
 
-fn elemSlice5bReadBf16(arr: qs.mlx.mlx_array, n: usize) ![]const u16 {
-    const m = qs.mlx;
+fn elemSlice5bReadBf16(arr: quickmlx.mlx.mlx_array, n: usize) ![]const u16 {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     try std.testing.expectEqual(n, m.mlx_array_size(arr));
     return (m.mlx_array_data_bfloat16(arr) orelse return error.TestUnexpectedResult)[0..n];
 }
 
-fn elemSlice5bReadF16(arr: qs.mlx.mlx_array, n: usize) ![]const f16 {
-    const m = qs.mlx;
+fn elemSlice5bReadF16(arr: quickmlx.mlx.mlx_array, n: usize) ![]const f16 {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     try std.testing.expectEqual(n, m.mlx_array_size(arr));
     return (m.mlx_array_data_float16(arr) orelse return error.TestUnexpectedResult)[0..n];
 }
 
-fn elemSlice5bReadU8(arr: qs.mlx.mlx_array, n: usize) ![]const u8 {
-    const m = qs.mlx;
+fn elemSlice5bReadU8(arr: quickmlx.mlx.mlx_array, n: usize) ![]const u8 {
+    const m = quickmlx.mlx;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
     try std.testing.expectEqual(n, m.mlx_array_size(arr));
     return (m.mlx_array_data_uint8(arr) orelse return error.TestUnexpectedResult)[0..n];
@@ -731,7 +732,7 @@ const elem_slice5b_mlx_sdpa2_bf16_g17d = [_]u16{
 };
 
 test "gpu: #667 qs_elem_slice5b conv1d (bf16 + f32, stride/pad/dilation/groups) bit-exact vs Stock MLX 0.33.0" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -793,7 +794,7 @@ test "gpu: #667 qs_elem_slice5b conv1d (bf16 + f32, stride/pad/dilation/groups) 
 }
 
 test "gpu: #667 qs_elem_slice5b encode_fp8 (E4M3FN ±0, subnormals, RNE ties, max, overflow, ±inf, NaN) bit-exact vs Stock MLX 0.33.0" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -853,7 +854,7 @@ test "gpu: #667 qs_elem_slice5b encode_fp8 (E4M3FN ±0, subnormals, RNE ties, ma
 }
 
 test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask skip, GQA hv>hk) bit-exact vs Stock MLX 0.33.0" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -948,7 +949,7 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
             "gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0",
         );
     }
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
@@ -1059,7 +1060,7 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
             "gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0",
         );
     }
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer {
         m.shutdown();
         qs.types.setMathOrder(null);
@@ -1242,7 +1243,7 @@ test "gpu: #667 masked SDPA fast_lossless bf16 f64 reference" {
     // Runs unconditionally on every Metal GPU (including CI Macs where recorded-M5 tables skip)
     // to verify fast_lossless masked SDPA (additive array mask + -inf tail
     // + attention sinks) against an independent host f64 reference with analytical BF16 floors.
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     m.shutdown();
     qs.types.setMathOrder(.fast_lossless);
     defer {
@@ -1817,7 +1818,7 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
 /// Stock MLX 0.33.0 parity for every branch (including `.unfused`) lives in `scripts/abi/parity-cases.tsv`.
 fn expectSdpaOwnerMatchesMlx(
     ctx: *qs.Context,
-    s: qs.mlx.mlx_stream,
+    s: quickmlx.mlx.mlx_stream,
     case: *test_operands.Case,
     B: i32,
     HQ: i32,
@@ -1828,7 +1829,7 @@ fn expectSdpaOwnerMatchesMlx(
     causal_modes: []const bool,
     expected_tag: std.meta.Tag(qs.mlx_sdpa_stock.StockSdpaPlan),
 ) !void {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const stock = qs.mlx_sdpa_stock;
     const b: u32 = @intCast(B);
     const hq: u32 = @intCast(HQ);
@@ -1887,8 +1888,8 @@ fn expectSdpaOwnerMatchesMlx(
 test "gpu: #562 #1302 mlx_sdpa_stock covers every fused branch and non-NAX routing" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    const s = qs.mlx.mlx_default_gpu_stream_new();
-    defer _ = qs.mlx.mlx_stream_free(s);
+    const s = quickmlx.mlx.mlx_default_gpu_stream_new();
+    defer _ = quickmlx.mlx.mlx_stream_free(s);
     const stock = qs.mlx_sdpa_stock;
     const both = [_]bool{ false, true };
     const causal_only = [_]bool{true};
@@ -2044,7 +2045,7 @@ test "gpu: #562 #1302 mlx_sdpa_stock covers every fused branch and non-NAX routi
 test "gpu: #1345 vendored bf16 sdpa_vector (D=64,96,128,256; 1-pass, 2-pass, gqa) repeatability" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
     defer ctx.deinit();
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -2213,7 +2214,7 @@ test "gpu: #1358 masked BF16 NAX SDPA (D=256 bool/bf16 + D=128/96/64) bit-exact 
     );
     if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const none = m.mlx_array_new();
@@ -2373,7 +2374,7 @@ test "gpu: #1345 PR 2 float16 and float32 SDPA zero-cast proof and mask/sinks dt
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
     defer ctx.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer m.shutdown();
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -2471,7 +2472,7 @@ test "gpu: #1395 SDPA D=512/384 unfused, blocked_d512, and error-handler refusal
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const none = m.mlx_array_new();
@@ -2810,7 +2811,7 @@ test "gpu: #1395 NAX D=512 steel_attention_dsplit bit-exact vs Stock MLX 0.33.0"
     );
     if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const none = m.mlx_array_new();
@@ -2901,7 +2902,7 @@ test "gpu: SDPA set_transposed_output zero-copy transpose+reshape, strided Q, an
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
     defer ctx.deinit();
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const none = m.mlx_array_new();
@@ -3121,7 +3122,7 @@ test "gpu: #1345 gpt-oss 20B D=64 64x8 prefill sinks/window + L1 masked NAX SDPA
     );
     if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const none = m.mlx_array_new();
@@ -3266,7 +3267,7 @@ test "gpu: #1369 gated_delta_fused_chunk C=8 (non-NAX) bit-exact vs Stock MLX 0.
         "gpu_tests.sdpa.test.gpu: #1369 gated_delta_fused_chunk C=8 (non-NAX) bit-exact vs Stock MLX 0.33.0",
     );
 
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const none = m.mlx_array_new();
@@ -3751,7 +3752,7 @@ test "gpu: #1260 non-NAX bf16 full_steel (all head dims + bool/bf16 masks) and s
 
         // End-to-end C-ABI `mlx_fast_scaled_dot_product_attention` on bf16 `.full_steel` (D=80):
         // emits transposed output strides `{HQ*SQ*D, D, HQ*D, 1}` with zero-copy transpose+reshape and strided Q parity.
-        const m = qs.mlx;
+        const m = quickmlx.mlx;
         const s = m.mlx_default_gpu_stream_new();
         defer _ = m.mlx_stream_free(s);
         const none = m.mlx_array_new();
@@ -3822,7 +3823,7 @@ test "gpu: #1420 bf16 sinks dtype promotion refusal and D=256 backing-rows NaN p
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const alloc = std.testing.allocator;
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const none = m.mlx_array_new();
@@ -3930,11 +3931,11 @@ test "gpu: #1420 bf16 sinks dtype promotion refusal and D=256 backing-rows NaN p
     }
 }
 
-fn readFloatAt(dt: qs.mlx.mlx_dtype, arr: qs.mlx.mlx_array, idx: usize) f32 {
+fn readFloatAt(dt: quickmlx.mlx.mlx_dtype, arr: quickmlx.mlx.mlx_array, idx: usize) f32 {
     return switch (dt) {
-        .float32 => qs.mlx.mlx_array_data_float32(arr).?[idx],
-        .float16 => @as(f32, @as(f16, @bitCast(qs.mlx.mlx_array_data_float16(arr).?[idx]))),
-        .bfloat16 => qs.bf16ToF32(qs.mlx.mlx_array_data_bfloat16(arr).?[idx]),
+        .float32 => quickmlx.mlx.mlx_array_data_float32(arr).?[idx],
+        .float16 => @as(f32, @as(f16, @bitCast(quickmlx.mlx.mlx_array_data_float16(arr).?[idx]))),
+        .bfloat16 => qs.bf16ToF32(quickmlx.mlx.mlx_array_data_bfloat16(arr).?[idx]),
         else => unreachable,
     };
 }
@@ -4007,7 +4008,7 @@ fn computeAsymSdpaRefSample(
 }
 
 test "gpu: #1468 SDPA head sizes 72/80/192 and asymmetric (96,64)/(192,128) across bf16/f16/f32" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const alloc = std.testing.allocator;
     const ctx = try m.getContext();
     const s = m.mlx_default_gpu_stream_new();
@@ -4240,7 +4241,7 @@ test "gpu: #1468 SDPA head sizes 72/80/192 and asymmetric (96,64)/(192,128) acro
 }
 
 test "gpu: #1484 SDPA D=512 stock vector/2pass/full_nax across bf16/f16/f32 and fail-closed refusal" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const alloc = std.testing.allocator;
     const ctx = try m.getContext();
     const s = m.mlx_default_gpu_stream_new();
@@ -4482,7 +4483,7 @@ test "gpu: #1484 SDPA D=512 stock vector/2pass/full_nax across bf16/f16/f32 and 
 }
 
 test "gpu: #1484 SDPA unfused preserves non-contiguous Q/K/V strides (sliced, transposed, reversed; direct + compiled)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const alloc = std.testing.allocator;
     const ctx = try m.getContext();
     const s = m.mlx_default_gpu_stream_new();
@@ -4729,7 +4730,7 @@ test "gpu: #1484 SDPA unfused preserves non-contiguous Q/K/V strides (sliced, tr
 }
 
 test "gpu: #1512 SDPA vector 1-pass and 2-pass zero-copy negative-stride mask (D=64, 128) and span check" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const alloc = std.testing.allocator;
     const ctx = try m.getContext();
     const s = m.mlx_default_gpu_stream_new();
@@ -5159,7 +5160,7 @@ test "gpu: #667 quickgroup-nax splitSdpaMlxNax D=64 and D=128 (causal + non-caus
 }
 
 test "gpu: #1302 CPU stream f16/bf16/f32 SDPA routes unfused without Metal fused plan" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();

@@ -13,11 +13,14 @@
 //!   copy-on-write plans, and pinned execution leases.
 //! - `recurrent_slot`: per-lane double-buffered recurrent state owner (`RecurrentStateSlot`) for
 //!   speculative decode accept / reject / partial-accept recompute.
+//! - `turn_snapshot`: owner of the one kept conversation of an engine with recurrent state
+//!   (`TurnSnapshot`), so that its next turn skips the tokens it repeats.
 
 pub const restore_point = @import("restore_point.zig");
 pub const radix_cache = @import("radix_cache.zig");
 pub const ledger = @import("ledger.zig");
 pub const recurrent_slot = @import("recurrent_slot.zig");
+pub const turn_snapshot = @import("turn_snapshot.zig");
 
 pub const StateKinds = restore_point.StateKinds;
 pub const RecurrentCheckpoint = restore_point.RecurrentCheckpoint;
@@ -57,9 +60,12 @@ pub const RecomputeCallback = recurrent_slot.RecomputeCallback;
 pub const LaneState = recurrent_slot.LaneState;
 pub const LaneVerdict = recurrent_slot.LaneVerdict;
 
+pub const TurnSnapshot = turn_snapshot.TurnSnapshot;
+
 comptime {
     _ = restore_point;
     _ = radix_cache;
     _ = ledger;
     _ = recurrent_slot;
+    _ = turn_snapshot;
 }

@@ -19,6 +19,7 @@ These words appear on many pages. A *kernel* is a function that runs on the GPU.
 | [quickbatch](quickbatch/README.md) | Decides which requests run in the next model step. | Zig, C |
 | [quickcache](quickcache/README.md) | Tracks which cache pages each sequence owns and which can be shared. | Zig |
 | [quickllm](quickllm/README.md) | Records the operations of a model step for the GPU, and owns the GPU memory of the key and value cache. | Zig |
+| [quickmlx](quickmlx/README.md) | Runs the functions of the C interface of MLX on Quicksilver, with the same results as MLX. | Zig, C |
 | [quickdraft](quickdraft/README.md) | Guesses several tokens ahead and checks the guesses against the model. | Zig, C |
 | [quicktok](quicktok/README.md) | Turns text into tokens and back, and renders chat templates. | Zig |
 | [quickstream](quickstream/README.md) | Cleans up streamed text, and plans which weights to load next. | Zig |
@@ -89,7 +90,7 @@ If you change `.name`, the build stops and prints a new fingerprint. Copy it int
 
 ### Use a package that has no build.zig.zon
 
-quicktok, quickformats, quickllm, quickquant, quickweights and mlx_stock_metal have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. Start from the two files above.
+quicktok, quickformats, quickllm, quickmlx, quickquant, quickweights and mlx_stock_metal have no `build.zig.zon`. Depend on the whole repository instead and take the module from it. Start from the two files above.
 
 In `build.zig.zon`, replace the `.qsyaml` line with this one:
 

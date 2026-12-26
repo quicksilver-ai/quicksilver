@@ -209,7 +209,7 @@ pub const TABLE = [_]VarSpec{
         .default_uint = 64,
         .min_uint = 0,
         .max_uint = MAX_WARM_POOL_MB,
-        .consumer = "src/mlx_compat/mlx.zig (Runtime.initInPlace, warmBufferPool)",
+        .consumer = "packages/quickmlx/src/mlx.zig (Runtime.initInPlace, warmBufferPool)",
         .doc = "Warmbuffer pool pre-allocation budget in MiB at MLX runtime startup; `0` disables it.",
     },
     .{
@@ -253,7 +253,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/config.zig (mlx_compat custom-kernel write guards)",
+        .consumer = "src/config.zig (quickmlx custom-kernel write guards)",
         .doc = "Fail closed with SharedBufferAlias when an explicit write_in_mask custom-kernel input is aliased by another live CPU owner.",
     },
     .{
@@ -447,7 +447,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = true,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/mlx_compat/mlx.zig (effectiveEnableTf32)",
+        .consumer = "packages/quickmlx/src/mlx.zig (effectiveEnableTf32)",
         .doc = "Allow TF32 (NAX) execution for float32 ops in the `mlx_*` ABI (`1` = enabled, `0` = full IEEE-754 float32). Runtime `qs_mlx_set_enable_tf32` overrides take precedence.",
     },
     .{
@@ -457,7 +457,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/mlx_compat/mlx.zig (mlxCompileEnabled)",
+        .consumer = "packages/quickmlx/src/mlx.zig (mlxCompileEnabled)",
         .doc = "Disable `mlx_compile` graph capture and fusion in the `mlx_*` ABI (`1` = disabled, `0` = enabled). Runtime `mlx_enable_compile` / `mlx_disable_compile` calls take precedence.",
     },
     .{
@@ -467,7 +467,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/mlx_compat/prewarm.zig (background Metal library and hot-PSO pre-warm)",
+        .consumer = "packages/quickmlx/src/prewarm.zig (background Metal library and hot-PSO pre-warm)",
         .doc = "Disable background pre-warming of precompiled Metal libraries and hot LLM pipelines on first MLX GPU runtime init (`1` = disabled, `0` = enabled).",
     },
     .{
@@ -477,7 +477,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/mlx_compat/kv_alloc.zig (note, traceReader)",
+        .consumer = "packages/quickmlx/src/kv_alloc.zig (note, traceReader)",
         .doc = "Write one line to stderr for each buffer the mlx_* layer takes for a KV cache (the rule that found it, its shape, the bytes the pool would have taken), and for each large pool buffer made from a KV cache.",
     },
     .{
@@ -487,7 +487,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = true,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/mlx_compat/mlx.zig (acquireKvOutput)",
+        .consumer = "packages/quickmlx/src/mlx.zig (acquireKvOutput)",
         .doc = "Give the KV caches that the mlx_* layer detects page-exact buffers (`1`), or keep them in the buffer pool (`0`).",
     },
     .{
@@ -499,7 +499,7 @@ pub const TABLE = [_]VarSpec{
         .min_uint = 0,
         .max_uint = 10_000,
         .grammar_hint = "microseconds (`0`..=`10000`)",
-        .consumer = "src/mlx_compat/mlx.zig (Runtime.initInPlace -> HoldContext.setCapacitySpinNs)",
+        .consumer = "packages/quickmlx/src/mlx.zig (Runtime.initInPlace -> HoldContext.setCapacitySpinNs)",
         .doc = "For `mlx_*` contexts only: how long `HoldContext.waitForCapacity` spins on macOS before it sleeps (`0` = no spin; release builds then wait on the condition variable). Other contexts never spin. Added for #1452, to keep the Apple GPU clock and power controller (CLPC) from lowering the GPU clock between decode command buffers.",
     },
     .{
@@ -509,7 +509,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/mlx_compat/mlx.zig (effectiveEnableInt8Qmm)",
+        .consumer = "packages/quickmlx/src/mlx.zig (effectiveEnableInt8Qmm)",
         .doc = "Enable opt-in int8-activation NAX affine `quantized_matmul` (`qmm_int_nax`, matching Stock MLX `MLX_ENABLE_INT8_QMM`; `1` = enabled, `0` = disabled, default `0`). Runtime `qs_mlx_set_enable_int8_qmm` overrides take precedence (#1501).",
     },
     .{

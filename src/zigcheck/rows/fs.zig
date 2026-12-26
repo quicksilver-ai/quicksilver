@@ -845,14 +845,14 @@ pub const rows = [_]Row{
                 .remover = "none: plugin_boundary single owner (#896)",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/cabi_audit_tool.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickmlx/src/cabi_audit_tool.zig", .decl = "main" },
                 .name = "readFileAlloc",
                 .count = 3,
                 .reason = "build-time C-ABI symbol audit tool",
                 .remover = "none: build audit tool",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/cabi_audit_tool.zig", .decl = "readFileZ" },
+                .site = .{ .path = "packages/quickmlx/src/cabi_audit_tool.zig", .decl = "readFileZ" },
                 .name = "readFileAllocOptions",
                 .count = 1,
                 .reason = "build-time C-ABI symbol audit tool",
@@ -1002,7 +1002,7 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/cabi_audit_tool.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickmlx/src/cabi_audit_tool.zig", .decl = "main" },
                 .name = "openDir",
                 .count = 1,
                 .reason = "build-time C-ABI symbol audit tool",
@@ -1481,14 +1481,14 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "openLoadInput" },
+                .site = .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "openLoadInput" },
                 .name = "typed",
                 .count = 1,
                 .reason = "MLX-C caller-supplied .npy/safetensors input file path",
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "SaveTarget.write" },
+                .site = .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "SaveTarget.write" },
                 .name = "typed",
                 .count = 1,
                 .reason = "MLX-C caller-supplied safetensors output file path",
@@ -2816,14 +2816,14 @@ pub const rows = [_]Row{
                 .remover = "none: build negative-check tool",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/cabi_audit_tool.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickmlx/src/cabi_audit_tool.zig", .decl = "main" },
                 .name = "std.Io.Dir.cwd",
                 .count = 4,
                 .reason = "build-time C-ABI symbol audit tool",
                 .remover = "none: build audit tool",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/cabi_audit_tool.zig", .decl = "readFileZ" },
+                .site = .{ .path = "packages/quickmlx/src/cabi_audit_tool.zig", .decl = "readFileZ" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "build-time C-ABI symbol audit tool",
@@ -2958,14 +2958,14 @@ pub const rows = [_]Row{
             .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDServiceClientCopyEvent" }, .name = "IOHIDServiceClientCopyEvent", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
             .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDEventGetFloatValue" }, .name = "IOHIDEventGetFloatValue", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
             .{
-                .site = .{ .path = "src/mlx_compat/compile_groups_test.zig", .decl = "mlx_oracle_primitive" },
+                .site = .{ .path = "packages/quickmlx/src/compile_groups_test.zig", .decl = "mlx_oracle_primitive" },
                 .name = "mlx_oracle_primitive",
                 .count = 1,
                 .reason = "test-only C entry point of MLX's own compile passes, built into the same test",
                 .remover = "none: test file top-level extern decl",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/compile_groups_test.zig", .decl = "mlx_oracle_plan" },
+                .site = .{ .path = "packages/quickmlx/src/compile_groups_test.zig", .decl = "mlx_oracle_plan" },
                 .name = "mlx_oracle_plan",
                 .count = 1,
                 .reason = "test-only C entry point of MLX's own compile passes, built into the same test",
@@ -3007,7 +3007,7 @@ pub const rows = [_]Row{
                 .remover = "none: non-filesystem Darwin libc thread QoS override",
             },
             .{
-                .site = .{ .path = "src/mlx_compat/prewarm.zig", .decl = "darwin_qos.pthread_set_qos_class_self_np" },
+                .site = .{ .path = "packages/quickmlx/src/prewarm.zig", .decl = "darwin_qos.pthread_set_qos_class_self_np" },
                 .name = "pthread_set_qos_class_self_np",
                 .count = 1,
                 .reason = "sets QOS_CLASS_UTILITY on the #1477 background pre-warm worker thread on macOS",
@@ -3150,7 +3150,7 @@ pub const rows = [_]Row{
                     .{ .path = "packages/quickdevice/src/objc_pool.zig", .decl = "raw_pool", .prefixes = &.{"objc_"}, .allow_pub = false, .forbid_pub_container = true },
                     .{ .path = "packages/fsopen/src/plugin_boundary.zig", .plg_row_id = "PLG-DLOPEN", .allow_pub = false },
                     .{
-                        .path = "src/mlx_compat/linalg.zig",
+                        .path = "packages/quickmlx/src/linalg.zig",
                         .decl = "accel",
                         .prefixes = &.{
                             "spotrf$", "dpotrf$",
@@ -3168,7 +3168,7 @@ pub const rows = [_]Row{
                         .forbid_pub_container = true,
                     },
                     .{
-                        .path = "src/mlx_compat/host_libm.zig",
+                        .path = "packages/quickmlx/src/host_libm.zig",
                         .decl = "sys",
                         .prefixes = &.{
                             "sinf", "cosf", "sinhf", "coshf",

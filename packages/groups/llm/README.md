@@ -2,7 +2,7 @@
 
 This group holds GPU kernels for steps of a language model. They pick the most likely token and combine the results of several experts. They also update a recurrent state, a summary of earlier tokens that some models carry from step to step. Others copy pages of the cache, which stores the attention data of earlier tokens.
 
-Two of the three source files compile for Metal, CUDA and AMD. `qs_llm_transcendental.qk.hpp` is for Metal only. Today only the Metal versions run.
+The cores in `llm_core.qkh.hpp` and the kernel in `qs_llm_argmax_partials.qk.hpp` compile for Metal, CUDA and AMD. The cores in `llm_transcendental_core.qkh.hpp` are for Metal only. Today only the Metal versions run.
 
 ## When to use it
 

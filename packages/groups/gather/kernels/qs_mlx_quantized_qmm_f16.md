@@ -26,13 +26,31 @@ flowchart LR
 
 The `splitk` kernels cut `K` into parts and write one result per part. `affine_qmm_t_splitk` writes them as fp32, and `steel_gemm_splitk_accum_float16_float32` adds them up. `affine_qvm_splitk` writes them as F16, and `mlx_quantized_matmul` adds them up.
 
+## Signatures
+
+<!-- generated: begin -->
+| Kernel | Slot | Name | Type | Access |
+|---|---|---|---|---|
+| `gemm_splitk_accum` | 0 | `C_split` | `AccT` | read |
+|  | 1 | `D` | `OutT` | read and write |
+|  | 2 | `k_partitions` | `int` | constant |
+|  | 3 | `partition_stride` | `int` | constant |
+|  | 4 | `ldd` | `int` | constant |
+
+The template `gemm_splitk_accum` makes these kernels: `steel_gemm_splitk_accum_float16_float32`.
+
+This file includes code from MLX: `mlx/backend/metal/kernels/utils.h`, `mlx/backend/metal/kernels/steel/gemm/gemm.h`, `mlx/backend/metal/kernels/quantized_utils.h`, `mlx/backend/metal/kernels/quantized.h`. The kernels that it makes from that code are not listed here.
+
+Unit `kg_gather_quantized_qmm_f16`. Backends: metal. Math modes: `mlx_safe`. Metal 3.2.
+<!-- generated: end -->
+
 ## Parts that can be swapped
 
 None. The file compiles each kernel for the group sizes 32, 64 and 128 and for 2, 3, 4, 5, 6 and 8 bits.
 
 ## Dispatch
 
-`chooseQmm` in `src/mlx_compat/stock_route.zig` picks the kernel, and `encodeQmm` starts it. The unit is `kg_gather_quantized_qmm_f16`.
+`chooseQmm` in `packages/quickmlx/src/stock_route.zig` picks the kernel, and `encodeQmm` starts it.
 
 | Kernel | Used for | Threadgroups | Threads in one |
 |---|---|---|---|
@@ -46,7 +64,6 @@ Divisions are rounded up. `bn` is twice the group size, but at most 64. `affine_
 
 - Transposed weights with few rows go to `qs_mlx_quantized_qmv_f16.metal`.
 - GPUs with NAX use `qs_mlx_quantized_qmm_f16_nax.metal` where it fits, and this file for the other shapes.
-- The unit needs Metal 3.2.
 
 ## Exactness
 

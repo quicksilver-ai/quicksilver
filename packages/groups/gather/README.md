@@ -4,7 +4,7 @@ This group holds kernels of MLX 0.33.0 that multiply by quantized weights.
 
 ## When to use it
 
-You do not call it directly. The function `mlx_quantized_matmul` runs the `qmm` and `qmv` kernels, in `quicksilver.mlx` and in the C interface. It does so for one batch of MLX weights with 2 to 8 bits.
+You do not call it directly. The function `mlx_quantized_matmul` runs the `qmm` and `qmv` kernels, in [`quickmlx.mlx`](../../quickmlx/README.md) and in the C interface. It does so for one batch of MLX weights with 2 to 8 bits.
 
 Most other cases, and `mlx_gather_qmm`, run kernels of [ops](../ops/README.md) or [elem](../elem/README.md).
 

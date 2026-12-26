@@ -15,7 +15,7 @@ pub const mlx_nax_qmm_kernels = @import("mlx_nax_qmm_kernels.zig");
 pub const llm_linear_kernels = @import("llm_linear_kernels.zig");
 pub const ext_llm_kernels = @import("ext/llm_kernels.zig");
 pub const kv_kernels = @import("kv/kv_kernels.zig");
-pub const compiled_kernels = @import("mlx_compat/compiled_kernels.zig");
+pub const compiled_kernels = @import("compiled_kernels.zig");
 const gen_units = @import("generated_metal_units");
 const kg_elem = @import("quickgroup_elem");
 const kg_llm = @import("quickgroup_llm");
@@ -615,7 +615,7 @@ pub const PrewarmEntry = struct {
 
 /// Build-generated list of static Metal `(UnitId, MathMode)` entries marked `prewarm = ...`
 /// in their `.unit` sidecars (`#1477`). Single owner shared by `scripts/qs_aot.zig` and
-/// `src/mlx_compat/prewarm.zig`.
+/// `packages/quickmlx/src/prewarm.zig`.
 pub const prewarm_units: []const PrewarmEntry = blk: {
     @setEvalBranchQuota(2_000_000);
     var count: usize = 0;

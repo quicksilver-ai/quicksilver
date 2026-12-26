@@ -2087,7 +2087,7 @@ fn checkNoRawQsKernelHeaderReads(a: std.mem.Allocator, repo_root_fd: fsopen.Fd, 
     }
 
     const r7_v: RawQsKernelHVisitor = .{ .quiet = quiet, .first_err = first_err };
-    inline for ([_][]const u8{ "scripts", "packages/groups", "src" }) |sub_path| {
+    inline for ([_][]const u8{ "scripts", "packages/groups", "packages/quickllm", "packages/quickmlx", "src" }) |sub_path| {
         if (fsopen.openDirBeneath(a, repo_root_fd, sub_path)) |sub_dir_val| {
             var sub_dir = sub_dir_val;
             defer sub_dir.close();
@@ -4476,15 +4476,19 @@ test "kernel-groups-check: R7 refuses raw disk packages/groups/common/include/qs
         );
     }
 
-    // 4. Rogue Zig file under `packages/groups/` or `src/` reading raw `include/qs_kernel.h` fails closed.
-    {
+    // 4. Rogue Zig file under `src/` or a package moved out of it reading raw `include/qs_kernel.h` fails closed.
+    for ([_][]const u8{
+        "repo/src/rogue_reader.zig",
+        "repo/packages/quickllm/src/rogue_reader.zig",
+        "repo/packages/quickmlx/src/rogue_reader.zig",
+    }) |rogue_path| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/src/rogue_reader.zig",
+            rogue_path,
             "const bad = @embedFile(\"../packages/groups/common/include/qs_kernel.h\");\n",
         );
         try std.testing.expectError(

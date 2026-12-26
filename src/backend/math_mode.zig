@@ -405,7 +405,7 @@ pub fn fromOrder(order: MathOrder) MathMode {
 /// Caller domain for pipeline math-mode resolution (`#562` D1 / `#919`):
 /// - `native`: direct Quicksilver callers (`qs.ops`, `quickllm.llm`, plugins); preserves `main`'s
 ///   compile mode in every `MathOrder` (`.fast_lossless` and `.mlx`).
-/// - `mlx_abi`: `mlx_*` C-ABI exports (`src/mlx_compat/mlx.zig`); compiles `.mlx_stock`
+/// - `mlx_abi`: `mlx_*` C-ABI exports (`packages/quickmlx/src/mlx.zig`); compiles `.mlx_stock`
 ///   (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` + FP contraction ON) so
 ///   Stock MLX 0.33.0 parity holds across chips without changing native callers.
 pub const MathCaller = enum(u8) {

@@ -1,6 +1,6 @@
 MLX v0.33.0 Metal kernels and headers (https://github.com/ml-explore/mlx),
 vendored verbatim in packages/mlx_stock_metal/ (see packages/mlx_stock_metal/NOTICE)
-and adapted in MLX-derived Metal kernels across packages/groups/ and src/mlx_compat/,
+and adapted in MLX-derived Metal kernels across packages/groups/ and packages/quickmlx/,
 as well as compiled into Quicksilver's precompiled Metal libraries.
 
 MIT License

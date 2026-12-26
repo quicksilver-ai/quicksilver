@@ -344,7 +344,7 @@ test "error-path: State.init, collectTwinsFromTree, ScanCtx.recordUse, ScanCtx.e
             const rows = [_]root.Row{.{
                 .id = "MO-3",
                 .added_by = "test",
-                .scope = &.{"src/mlx_compat/mlx.zig"},
+                .scope = &.{"packages/quickmlx/src/mlx.zig"},
                 .include_tests = false,
                 .rule = .{ .require_twin_namespace = .{
                     .twin_namespace = "mlx_abi",
@@ -372,7 +372,7 @@ test "error-path: State.init, collectTwinsFromTree, ScanCtx.recordUse, ScanCtx.e
             var st = try State.init(a, &rows);
             defer st.deinit(a);
             try checkFile(a, a, "src/ops.zig", &ops_tree, &rows, &st);
-            try checkFile(a, a, "src/mlx_compat/mlx.zig", &mlx_tree, &rows, &st);
+            try checkFile(a, a, "packages/quickmlx/src/mlx.zig", &mlx_tree, &rows, &st);
             var rep: root.Report = .{};
             defer rep.deinit(a);
             try finalize(a, &rows, &st, &rep);
@@ -383,7 +383,7 @@ test "error-path: State.init, collectTwinsFromTree, ScanCtx.recordUse, ScanCtx.e
             var ctx: ScanCtx = .{
                 .allocator = a,
                 .scratch = a,
-                .rel_path = "src/mlx_compat/mlx.zig",
+                .rel_path = "packages/quickmlx/src/mlx.zig",
                 .tree = &mlx_tree,
                 .row = rows[0],
                 .spec = rows[0].rule.require_twin_namespace,

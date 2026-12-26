@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `quicksilver.wave_engine.WaveEngine` — Single Dynamic Intra-CB Write/Read Order Owner.
 //!
-//! Extracts the 512-entry `ConcurrentBarrierTracker` out of `src/mlx_compat/mlx.zig` into a
+//! Extracts the 512-entry `ConcurrentBarrierTracker` out of `packages/quickmlx/src/mlx.zig` into a
 //! dedicated single-owner module (Epic #464 P1, #482):
 //! - Computes dynamic intra-CB `memoryBarrierBuffers()` requirements for live eager dispatches and
 //!   at `NativeGraph.replayIntoOpenStream` entry/exit boundaries using bounded linear-scan sets
