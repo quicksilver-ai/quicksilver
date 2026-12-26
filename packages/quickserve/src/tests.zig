@@ -6622,3 +6622,224 @@ test "cli: --version / -V / version subcommand and output formatting" {
     try std.testing.expectEqualStrings("qsrv 0.1.0 (0123456789ab)\n", try qs.cli.formatVersionLine(&buf, "0.1.0", "0123456789ab"));
     try std.testing.expectEqualStrings("qsrv 0.1.0 (unknown)\n", try qs.cli.formatVersionLine(&buf, "0.1.0", "unknown"));
 }
+
+test "http (#1825): malformed request heads return 400 JSON error while incomplete EOF stays silent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Raw = struct {
+        fn send(a: Allocator, io_in: std.Io, p: u16, raw_request: []const u8, close_write: bool) ![]u8 {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(p) };
+            const stream = try addr.connect(io_in, .{ .mode = .stream });
+            defer stream.close(io_in);
+            var wbuf: [4096]u8 = undefined;
+            var sw = stream.writer(io_in, &wbuf);
+            try sw.interface.writeAll(raw_request);
+            try sw.interface.flush();
+            if (close_write) _ = std.c.shutdown(stream.socket.handle, std.posix.SHUT.WR);
+            return readWithPollTimeout(a, stream.socket.handle, 1500);
+        }
+    };
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const bad_heads = [_][]const u8{
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999999999999999999\r\n\r\n",
+        "FOO /health HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /health HTTP/2.0\r\nHost: x\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
+    };
+    for (bad_heads) |head| {
+        const raw = try Raw.send(gpa, io, port, head, false);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // Incomplete head followed by EOF stays silent and keeps the server alive.
+    {
+        const raw = try Raw.send(gpa, io, port, "GET /health HTTP/1.1\r\nHost: x", true);
+        defer gpa.free(raw);
+        try std.testing.expectEqual(@as(usize, 0), raw.len);
+    }
+
+    var ok = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+    defer ok.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), ok.status);
+}
+
+test "http (#1824): bounded request body framing rejects invalid and oversize requests" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Raw = struct {
+        fn send(a: Allocator, io_in: std.Io, p: u16, raw_request: []const u8) ![]u8 {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(p) };
+            const stream = try addr.connect(io_in, .{ .mode = .stream });
+            defer stream.close(io_in);
+            var wbuf: [4096]u8 = undefined;
+            var sw = stream.writer(io_in, &wbuf);
+            try sw.interface.writeAll(raw_request);
+            try sw.interface.flush();
+            return readWithPollTimeout(a, stream.socket.handle, 1500);
+        }
+    };
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    // Use max_body_bytes = 64 so exact limit / limit+1 / multi-chunk boundary tests are crisp.
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .max_body_bytes = 64,
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // 1. Overflowing and oversize chunk sizes must return 413 (never panic or wrap).
+    const oversize_chunks = [_][]const u8{
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffff\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nfffffffffffffffe\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n10000000000000000\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n2ffffffffffffffff\r\n{",
+        // 0x41 == 65 == max_body_bytes + 1
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n41\r\n{",
+        // Multi-chunk sum: 32 + 33 = 65 > 64
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n20\r\n01234567890123456789012345678901\r\n21\r\n012345678901234567890123456789012\r\n0\r\n\r\n",
+        // Content-Length boundaries: 65 and maxInt(u64)
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 65\r\nContent-Type: application/json\r\n\r\n{",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 18446744073709551615\r\nContent-Type: application/json\r\n\r\n{",
+    };
+    for (oversize_chunks) |req_bytes| {
+        const raw = try Raw.send(gpa, io, port, req_bytes);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 413"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // 2. Malformed chunk framing and conflicting TE+CL return 400 (never panic or misparse).
+    const bad_chunks = [_][]const u8{
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\ng\r\n0123456789abcdef\r\n0\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nzzzz\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffffz\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n2\r\n{}XX0\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n{",
+    };
+    for (bad_chunks) |req_bytes| {
+        const raw = try Raw.send(gpa, io, port, req_bytes);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"error\"") != null);
+    }
+
+    // 3. Valid multi-chunk JSON body (with chunk extension) at <= max_body_bytes succeeds and preserves keep-alive.
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var wbuf: [4096]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        const body_p1 = "{\"model\":\"test-model\",";
+        const body_p2 = "\"prompt\":\"hi\",\"max_tokens\":1}";
+        try sw.interface.print(
+            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{x};ext=1\r\n{s}\r\n{x}\r\n{s}\r\n0\r\n\r\n" ++
+                "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            .{ body_p1.len, body_p1, body_p2.len, body_p2 },
+        );
+        try sw.interface.flush();
+        const raw = try readWithPollTimeout(gpa, stream.socket.handle, 2000);
+        defer gpa.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "{\"status\":\"ok\"}") != null);
+    }
+
+    // 4. Server remains healthy after all adversarial requests.
+    var health = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+    defer health.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), health.status);
+}
+
+test "http (#1824): 401 auth refusal with chunked request closes safely" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .initial_mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizerFor(&fake);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .api_key = "secret-key",
+        .diag_sink = &g_quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    try sw.interface.writeAll(
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nffffffffffffffff\r\n{",
+    );
+    try sw.interface.flush();
+    const raw = try readWithPollTimeout(gpa, stream.socket.handle, 1500);
+    defer gpa.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 401"));
+
+    var health = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+    defer health.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), health.status);
+}
