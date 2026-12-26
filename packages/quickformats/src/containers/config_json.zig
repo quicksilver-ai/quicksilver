@@ -11,6 +11,7 @@
 //! return `Error.InvalidConfig`.
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const Allocator = std.mem.Allocator;
 const ObjectMap = std.json.ObjectMap;
 
@@ -240,7 +241,7 @@ pub const Config = struct {
         errdefer cfg.deinit();
         const a = cfg.arena.allocator();
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch |err| switch (err) {
+        var parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return Error.OutOfMemory,
             else => return Error.InvalidConfig,
         };

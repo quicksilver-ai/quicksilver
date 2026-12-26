@@ -164,6 +164,7 @@ def validate_scoped_if_expr(
 
 QSYAML_SOURCES = (
     "packages/qsyaml/src/qsyaml.zig",
+    "packages/qsyaml/src/json.zig",
     "packages/qsyaml/src/json_cli.zig",
     "packages/qsyaml/build.zig",
 )

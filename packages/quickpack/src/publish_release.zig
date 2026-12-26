@@ -13,6 +13,7 @@
 //!    asset and compare every SHA-256 byte-for-byte, and only then flip the draft public.
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 const quickterm = @import("quickterm");
@@ -356,7 +357,7 @@ pub fn parseSha256SumsAlloc(a: Allocator, text: []const u8) Error!std.StringArra
 }
 
 pub fn parseRemoteReleaseJson(a: Allocator, raw_json: []const u8) Error!RemoteReleaseState {
-    var parsed = std.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
+    var parsed = qsyaml.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.CommandFailed,
     };

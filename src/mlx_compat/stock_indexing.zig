@@ -529,6 +529,10 @@ pub const ScatterPlan = struct {
     backing: KernelBacking,
 };
 
+/// `scatter_impl` (kernels/indexing/scatter.h:31) counts the index entries in `uint`, also in its
+/// `int64_t` kernels. Past this it starts again at entry 0 and leaves the last ones out (#1666).
+const SCATTER_MAX_INDEX_ENTRIES: u64 = 1 << 32;
+
 /// Stock MLX v0.33.0 `Scatter::eval_gpu` (`mlx/backend/metal/indexing.cpp:239-425`) for
 /// `complex64` (`Sum` only; `None`/`Prod`/`Max`/`Min` are refused on GPU as in Stock).
 pub fn decideScatterComplex64(
@@ -551,6 +555,7 @@ pub fn decideScatterComplex64(
 
     const idx_ndim: i32 = if (nidx > 0) @intCast(indices[0].ndim) else 0;
     const idx_size: u64 = if (nidx > 0) indices[0].size else 1;
+    try op_contract.checkCount(idx_size, SCATTER_MAX_INDEX_ENTRIES);
     const idx_ndim_u: usize = @intCast(idx_ndim);
     if (upd.ndim < idx_ndim_u) return ext.Error.InvalidShape;
 
@@ -639,6 +644,7 @@ pub fn decideScatter(
 
     const idx_ndim: i32 = if (nidx > 0) @intCast(indices[0].ndim) else 0;
     const idx_size: u64 = if (nidx > 0) indices[0].size else 1;
+    try op_contract.checkCount(idx_size, SCATTER_MAX_INDEX_ENTRIES);
     const idx_ndim_u: usize = @intCast(idx_ndim);
     if (upd.ndim < idx_ndim_u) return ext.Error.InvalidShape;
 

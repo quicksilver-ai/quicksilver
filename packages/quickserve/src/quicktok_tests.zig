@@ -674,12 +674,18 @@ const ThinkEngineState = struct {
     io: std.Io,
     emit_batches: []const []const u32,
     finish_reason: qe.Reason = .stop,
+    finish_details: ?[]const u8 = null,
+    caps_tool_gate: bool = false,
     mu: std.Io.Mutex = .init,
     last_prompt: ?[]u32 = null,
+    saw_tool_gate: bool = false,
+    last_tool_gate_opener: ?[]u32 = null,
+    last_tool_gate_think_end: u32 = qe.no_token,
     cancelled: std.atomic.Value(bool) = .init(false),
 
     fn deinit(self: *ThinkEngineState) void {
         if (self.last_prompt) |p| self.gpa.free(p);
+        if (self.last_tool_gate_opener) |op| self.gpa.free(op);
     }
 };
 
@@ -693,12 +699,12 @@ fn thinkOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?
     info.* = .{
         .name = qe.encodeStrTrunc(qe.MAX_INFO_NAME_BYTES, "qwen4-test"),
         .version = qe.encodeStrTrunc(qe.MAX_INFO_VERSION_BYTES, "0.1"),
-        .caps = .{ .logprobs = true },
+        .caps = .{ .logprobs = true, .tool_gate = st.caps_tool_gate },
         .threading = .own_thread,
         .context_window = 512,
         .max_concurrent = 4,
         .embedding_dims = 0,
-        .vocab_size = 64,
+        .vocab_size = 256,
     };
     out.* = qe.Verdict.ok;
     return @ptrCast(st);
@@ -716,6 +722,14 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
     st.mu.lockUncancelable(st.io);
     if (st.last_prompt) |prev| st.gpa.free(prev);
     st.last_prompt = st.gpa.dupe(u32, prompt) catch null;
+    if (st.last_tool_gate_opener) |prev| st.gpa.free(prev);
+    st.last_tool_gate_opener = null;
+    st.last_tool_gate_think_end = qe.no_token;
+    st.saw_tool_gate = req.tool_gate != null;
+    if (req.tool_gate) |tg| {
+        st.last_tool_gate_opener = st.gpa.dupe(u32, qe.items(u32, tg.opener)) catch null;
+        st.last_tool_gate_think_end = tg.think_end;
+    }
     st.mu.unlock(st.io);
 
     const prompt_len: u32 = @intCast(prompt.len);
@@ -736,7 +750,10 @@ fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) ca
             if (sink.event(sink.ctx, id, &ev) == .stop) break;
         }
     }
-    const fin: qe.Event = .{ .kind = .finished, .reason = st.finish_reason, .prompt_tokens = prompt_len };
+    var fin: qe.Event = .{ .kind = .finished, .reason = st.finish_reason, .prompt_tokens = prompt_len };
+    if (st.finish_details) |d| {
+        fin.finish_details = qe.encodeStrTrunc(qe.MAX_FINISH_DETAILS_BYTES, d);
+    }
     _ = sink.event(sink.ctx, id, &fin);
     return qe.Verdict.ok;
 }
@@ -798,7 +815,7 @@ fn collectChatSse(gpa: Allocator, sse_body: []const u8) !CollectedSseChat {
             saw_done = true;
             continue;
         }
-        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+        const parsed = try qt.json.parseFromSlice(std.json.Value, gpa, payload, .{});
         defer parsed.deinit();
         const obj = parsed.value.object;
         if (obj.get("usage")) |uv| {
@@ -2064,5 +2081,997 @@ test "quickserve+quicktok (#1617): POST /v1/chat/completions blocks all special/
         var txt_chat: qs.tokenizer.RenderedChat = .{ .text = try gpa.dupe(u8, "<|im_start|>hi") };
         defer txt_chat.deinit(gpa);
         try std.testing.expectError(error.InvalidArg, tok.encodeChatAlloc(gpa, &txt_chat, qs.tokenizer.CHAT_ENCODE_OPTS));
+    }
+}
+
+/// Self-contained ByteLevel BPE tokenizer covering printable ASCII + newline/space plus
+/// `<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`, `</tool_call>` for
+/// `#1668` end-to-end tool-calling HTTP tests.
+const TOOL_CALLS_TOKENIZER_JSON =
+    \\{
+    \\  "version": "1.0",
+    \\  "added_tokens": [
+    \\    {"id": 1, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 2, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 3, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 4, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    \\    {"id": 5, "content": "<tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+    \\    {"id": 6, "content": "</tool_call>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}
+    \\  ],
+    \\  "normalizer": null,
+    \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+    \\  "post_processor": null,
+    \\  "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+    \\  "model": {
+    \\    "type": "BPE",
+    \\    "dropout": null,
+    \\    "unk_token": "<unk>",
+    \\    "vocab": {
+    \\      "<unk>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4,
+    \\      "<tool_call>": 5, "</tool_call>": 6,
+    \\      "Ċ": 7, "Ġ": 8, "!": 9, "\"": 10, "#": 11, "$": 12, "%": 13, "&": 14, "'": 15,
+    \\      "(": 16, ")": 17, "*": 18, "+": 19, ",": 20, "-": 21, ".": 22, "/": 23,
+    \\      "0": 24, "1": 25, "2": 26, "3": 27, "4": 28, "5": 29, "6": 30, "7": 31, "8": 32, "9": 33,
+    \\      ":": 34, ";": 35, "<": 36, "=": 37, ">": 38, "?": 39, "@": 40,
+    \\      "A": 41, "B": 42, "C": 43, "D": 44, "E": 45, "F": 46, "G": 47, "H": 48, "I": 49, "J": 50,
+    \\      "K": 51, "L": 52, "M": 53, "N": 54, "O": 55, "P": 56, "Q": 57, "R": 58, "S": 59, "T": 60,
+    \\      "U": 61, "V": 62, "W": 63, "X": 64, "Y": 65, "Z": 66,
+    \\      "[": 67, "\\": 68, "]": 69, "^": 70, "_": 71, "`": 72,
+    \\      "a": 73, "b": 74, "c": 75, "d": 76, "e": 77, "f": 78, "g": 79, "h": 80, "i": 81, "j": 82,
+    \\      "k": 83, "l": 84, "m": 85, "n": 86, "o": 87, "p": 88, "q": 89, "r": 90, "s": 91, "t": 92,
+    \\      "u": 93, "v": 94, "w": 95, "x": 96, "y": 97, "z": 98,
+    \\      "{": 99, "|": 100, "}": 101, "~": 102
+    \\    },
+    \\    "merges": []
+    \\  }
+    \\}
+;
+
+const QWEN_XML_TOOL_TEMPLATE =
+    "{%- if tools is defined and tools -%}" ++
+    "<|im_start|>system\n" ++
+    "Use <tool_call>\n<function=NAME>\n<parameter=KEY>VAL</parameter>\n</function>\n</tool_call>\n" ++
+    "{% for t in tools %}{{ t | tojson }}{% endfor %}<|im_end|>\n" ++
+    "{%- endif -%}" ++
+    "{%- for message in messages -%}" ++
+    "<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n" ++
+    "{%- endfor -%}" ++
+    "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>\n{%- endif -%}";
+
+const GENERIC_TOOL_TEMPLATE =
+    "{%- if tools is defined and tools -%}" ++
+    "<|im_start|>system\nTools: {% for t in tools %}{{ t | tojson }}{% endfor %}<|im_end|>\n" ++
+    "{%- endif -%}" ++
+    "{%- for message in messages -%}" ++
+    "<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n" ++
+    "{%- endfor -%}" ++
+    "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+
+fn singleTokenBatchesAlloc(gpa: Allocator, ids: []const u32) ![][]const u32 {
+    const out = try gpa.alloc([]const u32, ids.len);
+    for (ids, 0..) |_, i| out[i] = ids[i .. i + 1];
+    return out;
+}
+
+const CollectedToolSse = struct {
+    reasoning: []u8,
+    content: []u8,
+    finish_reason: []u8,
+    tool_call_chunks: usize,
+    first_tool_name: []u8,
+    first_tool_args: []u8,
+    first_tool_id: []u8,
+    content_chunks: usize,
+    logprob_count: usize,
+    error_code: []u8,
+    data_chunks: usize,
+    saw_done: bool,
+
+    fn deinit(self: *CollectedToolSse, gpa: Allocator) void {
+        gpa.free(self.reasoning);
+        gpa.free(self.content);
+        gpa.free(self.finish_reason);
+        gpa.free(self.first_tool_name);
+        gpa.free(self.first_tool_args);
+        gpa.free(self.first_tool_id);
+        gpa.free(self.error_code);
+    }
+};
+
+fn collectToolChatSse(gpa: Allocator, sse_body: []const u8) !CollectedToolSse {
+    var reasoning: std.ArrayList(u8) = .empty;
+    errdefer reasoning.deinit(gpa);
+    var content: std.ArrayList(u8) = .empty;
+    errdefer content.deinit(gpa);
+    var finish_reason: std.ArrayList(u8) = .empty;
+    errdefer finish_reason.deinit(gpa);
+    var first_name: std.ArrayList(u8) = .empty;
+    errdefer first_name.deinit(gpa);
+    var first_args: std.ArrayList(u8) = .empty;
+    errdefer first_args.deinit(gpa);
+    var first_id: std.ArrayList(u8) = .empty;
+    errdefer first_id.deinit(gpa);
+    var error_code: std.ArrayList(u8) = .empty;
+    errdefer error_code.deinit(gpa);
+    var tool_call_chunks: usize = 0;
+    var content_chunks: usize = 0;
+    var logprob_count: usize = 0;
+    var data_chunks: usize = 0;
+    var saw_done = false;
+
+    var lines = std.mem.splitScalar(u8, sse_body, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!std.mem.startsWith(u8, line, "data: ")) continue;
+        const payload = line["data: ".len..];
+        if (std.mem.eql(u8, payload, "[DONE]")) {
+            saw_done = true;
+            continue;
+        }
+        data_chunks += 1;
+        const parsed = try qt.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+        defer parsed.deinit();
+        if (parsed.value.object.get("error")) |ev| {
+            if (ev == .object) {
+                if (ev.object.get("code")) |cv| {
+                    if (cv == .string) {
+                        error_code.clearRetainingCapacity();
+                        try error_code.appendSlice(gpa, cv.string);
+                    }
+                }
+            }
+            continue;
+        }
+        const choices = parsed.value.object.get("choices").?.array.items;
+        if (choices.len == 0) continue;
+        const c0 = choices[0].object;
+        if (c0.get("logprobs")) |lpv| {
+            if (lpv == .object) {
+                if (lpv.object.get("content")) |lpc| {
+                    logprob_count += lpc.array.items.len;
+                }
+            }
+        }
+        if (c0.get("finish_reason")) |fr| {
+            if (fr == .string) {
+                finish_reason.clearRetainingCapacity();
+                try finish_reason.appendSlice(gpa, fr.string);
+            }
+        }
+        const delta = c0.get("delta").?.object;
+        if (delta.get("reasoning_content")) |rc| {
+            if (rc == .string) try reasoning.appendSlice(gpa, rc.string);
+        }
+        if (delta.get("content")) |ct| {
+            if (ct == .string) {
+                try content.appendSlice(gpa, ct.string);
+                if (ct.string.len > 0) content_chunks += 1;
+            }
+        }
+        if (delta.get("tool_calls")) |tcv| {
+            if (tcv == .array) {
+                for (tcv.array.items) |item| {
+                    tool_call_chunks += 1;
+                    const obj = item.object;
+                    const idx = obj.get("index").?.integer;
+                    if (idx == 0) {
+                        if (obj.get("id")) |idv| {
+                            if (idv == .string and first_id.items.len == 0) try first_id.appendSlice(gpa, idv.string);
+                        }
+                        if (obj.get("function")) |fnv| {
+                            if (fnv == .object) {
+                                if (fnv.object.get("name")) |nv| {
+                                    if (nv == .string) try first_name.appendSlice(gpa, nv.string);
+                                }
+                                if (fnv.object.get("arguments")) |av| {
+                                    if (av == .string) try first_args.appendSlice(gpa, av.string);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return .{
+        .reasoning = try reasoning.toOwnedSlice(gpa),
+        .content = try content.toOwnedSlice(gpa),
+        .finish_reason = try finish_reason.toOwnedSlice(gpa),
+        .tool_call_chunks = tool_call_chunks,
+        .first_tool_name = try first_name.toOwnedSlice(gpa),
+        .first_tool_args = try first_args.toOwnedSlice(gpa),
+        .first_tool_id = try first_id.toOwnedSlice(gpa),
+        .content_chunks = content_chunks,
+        .logprob_count = logprob_count,
+        .error_code = try error_code.toOwnedSlice(gpa),
+        .data_chunks = data_chunks,
+        .saw_done = saw_done,
+    };
+}
+
+test "quickserve+quicktok (#1668): structured tool_calls (non-stream + SSE parity), schema coercion, parallel_tool_calls, finish_reason, and zero-overhead no-tools fast path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, TOOL_CALLS_TOKENIZER_JSON);
+    defer qt_tok.deinit();
+    var qt_tpl = try qt.Template.open(gpa, QWEN_XML_TOOL_TEMPLATE, null);
+    defer qt_tpl.deinit();
+
+    var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = &.{}, .caps_tool_gate = true };
+    defer st.deinit();
+    g_think_state = &st;
+    defer g_think_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "qwen4-test",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    var quiet_sink = qs.diag.LogSink.discard();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const weather_tools =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"metric":{"type":"boolean"}}}}}]
+    ;
+
+    // 1. Qwen XML tool call + reasoning + schema coercion: non-streaming & streaming parity.
+    {
+        const ids = try qt_tok.encodeAlloc(
+            gpa,
+            "need weather</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n<parameter=days>3</parameter>\n<parameter=metric>true</parameter>\n</function>\n</tool_call>",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(ids);
+        const batches = try singleTokenBatchesAlloc(gpa, ids);
+        defer gpa.free(batches);
+        st.emit_batches = batches;
+        st.finish_reason = .stop;
+        st.finish_details = null;
+
+        const body_ns = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_ns);
+        var r_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_ns);
+        defer r_ns.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_ns.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer parsed.deinit();
+        const c0 = parsed.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("tool_calls", c0.get("finish_reason").?.string);
+        const msg = c0.get("message").?.object;
+        try std.testing.expect(msg.get("content").? == .null);
+        try std.testing.expectEqualStrings("need weather", msg.get("reasoning_content").?.string);
+        const tcs = msg.get("tool_calls").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), tcs.len);
+        const fn_obj = tcs[0].object.get("function").?.object;
+        try std.testing.expectEqualStrings("get_weather", fn_obj.get("name").?.string);
+        const args_str = fn_obj.get("arguments").?.string;
+        const args_val = try std.json.parseFromSlice(std.json.Value, gpa, args_str, .{});
+        defer args_val.deinit();
+        try std.testing.expectEqualStrings("Paris", args_val.value.object.get("city").?.string);
+        try std.testing.expectEqual(@as(i64, 3), args_val.value.object.get("days").?.integer);
+        try std.testing.expectEqual(true, args_val.value.object.get("metric").?.bool);
+
+        // Streaming parity.
+        const body_s = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_s);
+        var r_s = try postJson(gpa, io, port, "/v1/chat/completions", body_s);
+        defer r_s.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_s.status);
+        var sse = try collectToolChatSse(gpa, r_s.body);
+        defer sse.deinit(gpa);
+        try std.testing.expect(sse.saw_done);
+        try std.testing.expectEqualStrings("tool_calls", sse.finish_reason);
+        try std.testing.expectEqualStrings("need weather", sse.reasoning);
+        try std.testing.expectEqualStrings("", sse.content);
+        try std.testing.expectEqual(@as(usize, 1), sse.tool_call_chunks);
+        try std.testing.expect(std.mem.startsWith(u8, sse.first_tool_id, "call_"));
+        try std.testing.expectEqualStrings("get_weather", sse.first_tool_name);
+        try std.testing.expectEqualStrings(args_str, sse.first_tool_args);
+    }
+
+    // 2. Leading prose + multi-call Hermes + `parallel_tool_calls: false` clamping to 1 call.
+    {
+        const ids = try qt_tok.encodeAlloc(
+            gpa,
+            "check</think>\nLet me check.\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Tokyo\"}}</tool_call>",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(ids);
+        const batches = try singleTokenBatchesAlloc(gpa, ids);
+        defer gpa.free(batches);
+        st.emit_batches = batches;
+
+        const body_multi = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_multi);
+        var r_multi = try postJson(gpa, io, port, "/v1/chat/completions", body_multi);
+        defer r_multi.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_multi.status);
+        const pm = try std.json.parseFromSlice(std.json.Value, gpa, r_multi.body, .{});
+        defer pm.deinit();
+        const msg_m = pm.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expectEqualStrings("Let me check.", msg_m.get("content").?.string);
+        try std.testing.expectEqual(@as(usize, 2), msg_m.get("tool_calls").?.array.items.len);
+
+        const body_single = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"parallel_tool_calls\":false,\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_single);
+        var r_single = try postJson(gpa, io, port, "/v1/chat/completions", body_single);
+        defer r_single.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_single.status);
+        const ps = try std.json.parseFromSlice(std.json.Value, gpa, r_single.body, .{});
+        defer ps.deinit();
+        const msg_s = ps.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expectEqual(@as(usize, 1), msg_s.get("tool_calls").?.array.items.len);
+    }
+
+    // 3. Truncated call with `finish_reason = .length` preserves `"length"`.
+    {
+        const ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(ids);
+        const batches = try singleTokenBatchesAlloc(gpa, ids);
+        defer gpa.free(batches);
+        st.emit_batches = batches;
+        st.finish_reason = .length;
+        st.finish_details = null;
+
+        const body = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body);
+        var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+        defer parsed.deinit();
+        const c0 = parsed.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("length", c0.get("finish_reason").?.string);
+        try std.testing.expectEqual(@as(usize, 1), c0.get("message").?.object.get("tool_calls").?.array.items.len);
+    }
+
+    // 4. `repetition_loop` finish_details skips tool-call parsing and keeps raw content.
+    {
+        const ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(ids);
+        const batches = try singleTokenBatchesAlloc(gpa, ids);
+        defer gpa.free(batches);
+        st.emit_batches = batches;
+        st.finish_reason = .stop;
+        st.finish_details = "repetition_loop";
+
+        const body = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body);
+        var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+        defer parsed.deinit();
+        const c0 = parsed.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("stop", c0.get("finish_reason").?.string);
+        try std.testing.expect(c0.get("message").?.object.get("tool_calls") == null);
+        try std.testing.expect(std.mem.indexOf(u8, c0.get("message").?.object.get("content").?.string, "<tool_call>") != null);
+    }
+
+    // 5. No-tools AND `tool_choice: "none"` keep raw `<tool_call>` markup untouched,
+    //    and omitting `tools` streams one SSE delta per token (zero buffering overhead).
+    {
+        st.finish_reason = .stop;
+        st.finish_details = null;
+        const ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{}}</tool_call>",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(ids);
+        const batches = try singleTokenBatchesAlloc(gpa, ids);
+        defer gpa.free(batches);
+        st.emit_batches = batches;
+
+        var r_notools = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"hi"}]}
+        );
+        defer r_notools.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_notools.status);
+        const p_nt = try std.json.parseFromSlice(std.json.Value, gpa, r_notools.body, .{});
+        defer p_nt.deinit();
+        const m_nt = p_nt.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expect(m_nt.get("tool_calls") == null);
+        try std.testing.expect(std.mem.indexOf(u8, m_nt.get("content").?.string, "<tool_call>") != null);
+
+        const body_none = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"tools\":{s},\"tool_choice\":\"none\"}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_none);
+        var r_none = try postJson(gpa, io, port, "/v1/chat/completions", body_none);
+        defer r_none.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_none.status);
+        const p_none = try std.json.parseFromSlice(std.json.Value, gpa, r_none.body, .{});
+        defer p_none.deinit();
+        const m_none = p_none.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expect(m_none.get("tool_calls") == null);
+        try std.testing.expect(std.mem.indexOf(u8, m_none.get("content").?.string, "<tool_call>") != null);
+
+        // Zero-buffering SSE check: 5 single-token prose chunks after </think> stream directly
+        // with identical chunk count between omitted tools and `tool_choice: "none"`.
+        const prose_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\nhello",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(prose_ids);
+        const prose_batches = try singleTokenBatchesAlloc(gpa, prose_ids);
+        defer gpa.free(prose_batches);
+        st.emit_batches = prose_batches;
+
+        var r_s_notools = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","stream":true,"messages":[{"role":"user","content":"hi"}]}
+        );
+        defer r_s_notools.deinit(gpa);
+        var sse_nt = try collectToolChatSse(gpa, r_s_notools.body);
+        defer sse_nt.deinit(gpa);
+        try std.testing.expectEqualStrings("hello", sse_nt.content);
+        // role chunk + 5 token chunks ('h','e','l','l','o') + final stop chunk = 7 data chunks.
+        try std.testing.expectEqual(@as(usize, 7), sse_nt.data_chunks);
+
+        const body_s_none = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"tools\":{s},\"tool_choice\":\"none\"}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_s_none);
+        var r_s_none = try postJson(gpa, io, port, "/v1/chat/completions", body_s_none);
+        defer r_s_none.deinit(gpa);
+        var sse_none = try collectToolChatSse(gpa, r_s_none.body);
+        defer sse_none.deinit(gpa);
+        try std.testing.expectEqualStrings("hello", sse_none.content);
+        try std.testing.expectEqual(sse_nt.data_chunks, sse_none.data_chunks);
+
+        // 6. [fast-path-test] + [hold-forever] + held logprobs + EOF held flush:
+        //    (a) With tools OMITTED (`!has_tools`), a streamed `<tool_call>...` reply MUST pass
+        //        straight through as plain content with zero tool_calls and zero holdback (deleting
+        //        the `!chat_req.has_tools` branch immediately fails this assertion!).
+        const raw_tc_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(raw_tc_ids);
+        const raw_tc_batches = try singleTokenBatchesAlloc(gpa, raw_tc_ids);
+        defer gpa.free(raw_tc_batches);
+        st.emit_batches = raw_tc_batches;
+
+        var r_s_notools_tc = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","stream":true,"messages":[{"role":"user","content":"hi"}]}
+        );
+        defer r_s_notools_tc.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_s_notools_tc.status);
+        var sse_nt_tc = try collectToolChatSse(gpa, r_s_notools_tc.body);
+        defer sse_nt_tc.deinit(gpa);
+        try std.testing.expect(sse_nt_tc.saw_done);
+        try std.testing.expectEqualStrings("stop", sse_nt_tc.finish_reason);
+        try std.testing.expectEqual(@as(usize, 0), sse_nt_tc.tool_call_chunks);
+        try std.testing.expect(std.mem.indexOf(u8, sse_nt_tc.content, "<tool_call>") != null);
+        // Every content token after `</think>\n` streams as its own SSE chunk (no holdback).
+        try std.testing.expectEqual(raw_tc_ids.len - 2, sse_nt_tc.content_chunks);
+
+        //    (b) With tools OMITTED, `"a < b + c"` streams 1 content chunk per token (`9` chunks).
+        //        With tools ACTIVE + `logprobs: true`, `"a < b + c"` releases hold once it diverges
+        //        from every tool-call tag, keeps streaming in multiple chunks, and keeps all logprobs!
+        const lt_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\na < b + c",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(lt_ids);
+        const lt_batches = try singleTokenBatchesAlloc(gpa, lt_ids);
+        defer gpa.free(lt_batches);
+        st.emit_batches = lt_batches;
+
+        var r_s_lt_nt = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","stream":true,"messages":[{"role":"user","content":"hi"}]}
+        );
+        defer r_s_lt_nt.deinit(gpa);
+        var sse_lt_nt = try collectToolChatSse(gpa, r_s_lt_nt.body);
+        defer sse_lt_nt.deinit(gpa);
+        try std.testing.expectEqualStrings("a < b + c", sse_lt_nt.content);
+        try std.testing.expectEqual(@as(usize, 9), sse_lt_nt.content_chunks);
+
+        const body_s_lt_tools = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"stream\":true,\"logprobs\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_s_lt_tools);
+        var r_s_lt = try postJson(gpa, io, port, "/v1/chat/completions", body_s_lt_tools);
+        defer r_s_lt.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_s_lt.status);
+        var sse_lt = try collectToolChatSse(gpa, r_s_lt.body);
+        defer sse_lt.deinit(gpa);
+        try std.testing.expectEqualStrings("a < b + c", sse_lt.content);
+        try std.testing.expect(sse_lt.content_chunks >= 5);
+        try std.testing.expectEqual(lt_ids.len, sse_lt.logprob_count);
+
+        //    (c) EOF flush of held trailing `<` with tools + logprobs preserves content and logprobs.
+        const eof_lt_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\nend <",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(eof_lt_ids);
+        const eof_lt_batches = try singleTokenBatchesAlloc(gpa, eof_lt_ids);
+        defer gpa.free(eof_lt_batches);
+        st.emit_batches = eof_lt_batches;
+
+        var r_s_eof_lt = try postJson(gpa, io, port, "/v1/chat/completions", body_s_lt_tools);
+        defer r_s_eof_lt.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_s_eof_lt.status);
+        var sse_eof_lt = try collectToolChatSse(gpa, r_s_eof_lt.body);
+        defer sse_eof_lt.deinit(gpa);
+        try std.testing.expect(sse_eof_lt.saw_done);
+        try std.testing.expectEqualStrings("stop", sse_eof_lt.finish_reason);
+        try std.testing.expectEqual(@as(usize, 0), sse_eof_lt.tool_call_chunks);
+        try std.testing.expectEqualStrings("end <", sse_eof_lt.content);
+        try std.testing.expectEqual(eof_lt_ids.len, sse_eof_lt.logprob_count);
+    }
+}
+
+test "quickserve+quicktok (#1668): tool_choice required and named function fail-closed without Caps.tool_gate, forward Request.tool_gate when supported, and allow auto everywhere" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, TOOL_CALLS_TOKENIZER_JSON);
+    defer qt_tok.deinit();
+    var qwen_tpl = try qt.Template.open(gpa, QWEN_XML_TOOL_TEMPLATE, null);
+    defer qwen_tpl.deinit();
+    var generic_tpl = try qt.Template.open(gpa, GENERIC_TOOL_TEMPLATE, null);
+    defer generic_tpl.deinit();
+
+    const weather_tools =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+    ;
+    const call_ids = try qt_tok.encodeAlloc(
+        gpa,
+        "</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>",
+        .{ .add_special_tokens = false, .encode_special_tokens = false },
+    );
+    defer gpa.free(call_ids);
+    const call_batches = try singleTokenBatchesAlloc(gpa, call_ids);
+    defer gpa.free(call_batches);
+
+    // Part A: Engine WITHOUT Caps.tool_gate on Qwen XML template:
+    // - tool_choice "required" and named function return 400 unsupported_capability naming tool_gate
+    // - tool_choice "auto" STILL returns 200 on the exact same engine!
+    {
+        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = call_batches, .caps_tool_gate = false };
+        defer st.deinit();
+        g_think_state = &st;
+        defer g_think_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "qwen4-test",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&qwen_tpl, null);
+
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        const body_req = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"required\"}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_req);
+        var r_req = try postJson(gpa, io, port, "/v1/chat/completions", body_req);
+        defer r_req.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_req.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_req.body, "unsupported_capability") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_req.body, "tool_gate") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_req.body, "\"param\":\"tool_choice\"") != null);
+
+        const body_named = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\"}}}}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_named);
+        var r_named = try postJson(gpa, io, port, "/v1/chat/completions", body_named);
+        defer r_named.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_named.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_named.body, "unsupported_capability") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_named.body, "tool_gate") != null);
+
+        const body_auto = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"auto\"}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_auto);
+        var r_auto = try postJson(gpa, io, port, "/v1/chat/completions", body_auto);
+        defer r_auto.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_auto.status);
+        try std.testing.expect(!st.saw_tool_gate);
+    }
+
+    // Part B: Engine WITH Caps.tool_gate on Qwen XML template:
+    // - tool_choice "required" forwards exact `<tool_call>\n<function=` opener + `</think>` think_end
+    // - named function forwards exact `<tool_call>\n<function=get_weather>\n` opener + `</think>` think_end
+    {
+        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = call_batches, .caps_tool_gate = true };
+        defer st.deinit();
+        g_think_state = &st;
+        defer g_think_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "qwen4-test",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&qwen_tpl, null);
+
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        const two_tools =
+            \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},{"type":"function","function":{"name":"get_time","parameters":{"type":"object"}}}]
+        ;
+        const expected_req_opener = try qt_tok.encodeAlloc(gpa, "<tool_call>\n<function", .{
+            .add_special_tokens = false,
+            .encode_special_tokens = false,
+        });
+        defer gpa.free(expected_req_opener);
+
+        // Two declared tools + tool_choice="required" stays `.any` -> `<tool_call>\n<function`.
+        const body_req_two = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"required\"}}",
+            .{two_tools},
+        );
+        defer gpa.free(body_req_two);
+        var r_req_two = try postJson(gpa, io, port, "/v1/chat/completions", body_req_two);
+        defer r_req_two.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_req_two.status);
+        st.mu.lockUncancelable(io);
+        try std.testing.expect(st.saw_tool_gate);
+        try std.testing.expectEqual(@as(u32, 4), st.last_tool_gate_think_end);
+        try std.testing.expectEqualSlices(u32, expected_req_opener, st.last_tool_gate_opener.?);
+        st.mu.unlock(io);
+
+        const expected_named_opener = try qt_tok.encodeAlloc(gpa, "<tool_call>\n<function=get_weather>\n", .{
+            .add_special_tokens = false,
+            .encode_special_tokens = false,
+        });
+        defer gpa.free(expected_named_opener);
+
+        // Single declared tool + tool_choice="required" narrows to named tool (`narrowForced`).
+        const body_req_one = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"required\"}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_req_one);
+        var r_req_one = try postJson(gpa, io, port, "/v1/chat/completions", body_req_one);
+        defer r_req_one.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_req_one.status);
+        st.mu.lockUncancelable(io);
+        try std.testing.expect(st.saw_tool_gate);
+        try std.testing.expectEqual(@as(u32, 4), st.last_tool_gate_think_end);
+        try std.testing.expectEqualSlices(u32, expected_named_opener, st.last_tool_gate_opener.?);
+        st.mu.unlock(io);
+
+        // Named tool_choice over two tools commits `<tool_call>\n<function=get_weather>\n`.
+        const body_named = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\"}}}}}}",
+            .{two_tools},
+        );
+        defer gpa.free(body_named);
+        var r_named = try postJson(gpa, io, port, "/v1/chat/completions", body_named);
+        defer r_named.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_named.status);
+        st.mu.lockUncancelable(io);
+        try std.testing.expect(st.saw_tool_gate);
+        try std.testing.expectEqual(@as(u32, 4), st.last_tool_gate_think_end);
+        try std.testing.expectEqualSlices(u32, expected_named_opener, st.last_tool_gate_opener.?);
+        st.mu.unlock(io);
+
+        // Refusal: undeclared function name and required without tools both return 400.
+        const body_undeclared = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"missing_fn\"}}}}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_undeclared);
+        var r_und = try postJson(gpa, io, port, "/v1/chat/completions", body_undeclared);
+        defer r_und.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_und.status);
+
+        var r_notools_req = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"weather"}],"tool_choice":"required"}
+        );
+        defer r_notools_req.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_notools_req.status);
+
+        // Enforced-path post-parse verification:
+        // - If model replies with prose (no tool call) or wrong function name under `finish_reason="stop"`,
+        //   non-streaming returns 500 `tool_choice_unfulfilled` and streaming follows quickserve's
+        //   single stream-failure contract: final chunk with `finish_reason="error"` and closed
+        //   connection (no `data: [DONE]`, never `finish_reason="stop"`).
+        // - If `finish_reason="length"` (max_tokens cutoff), `"length"` is preserved in both paths.
+        const prose_only_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\nJust prose, no call.",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(prose_only_ids);
+        const prose_only_batches = try singleTokenBatchesAlloc(gpa, prose_only_ids);
+        defer gpa.free(prose_only_batches);
+        st.emit_batches = prose_only_batches;
+        st.finish_reason = .stop;
+
+        var r_unful_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_req_two);
+        defer r_unful_ns.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 500), r_unful_ns.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_unful_ns.body, "tool_choice_unfulfilled") != null);
+
+        const body_req_two_s = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"required\"}}",
+            .{two_tools},
+        );
+        defer gpa.free(body_req_two_s);
+        var r_unful_s = try postJson(gpa, io, port, "/v1/chat/completions", body_req_two_s);
+        defer r_unful_s.deinit(gpa);
+        var sse_unful = try collectToolChatSse(gpa, r_unful_s.body);
+        defer sse_unful.deinit(gpa);
+        try std.testing.expect(!sse_unful.saw_done);
+        try std.testing.expectEqualStrings("error", sse_unful.finish_reason);
+
+        // Wrong function name for named choice -> 500 (non-stream) and `finish_reason="error"` without [DONE] (stream).
+        const wrong_call_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(wrong_call_ids);
+        const wrong_call_batches = try singleTokenBatchesAlloc(gpa, wrong_call_ids);
+        defer gpa.free(wrong_call_batches);
+        st.emit_batches = wrong_call_batches;
+        var r_wrong_fn = try postJson(gpa, io, port, "/v1/chat/completions", body_named);
+        defer r_wrong_fn.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 500), r_wrong_fn.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_wrong_fn.body, "tool_choice_unfulfilled") != null);
+
+        const body_named_s = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\"}}}}}}",
+            .{two_tools},
+        );
+        defer gpa.free(body_named_s);
+        var r_wrong_fn_s = try postJson(gpa, io, port, "/v1/chat/completions", body_named_s);
+        defer r_wrong_fn_s.deinit(gpa);
+        var sse_wrong = try collectToolChatSse(gpa, r_wrong_fn_s.body);
+        defer sse_wrong.deinit(gpa);
+        try std.testing.expect(!sse_wrong.saw_done);
+        try std.testing.expectEqualStrings("error", sse_wrong.finish_reason);
+
+        // Token-limit cutoff (`finish_reason = .length`) preserves `"length"` in both non-streaming & streaming.
+        st.emit_batches = prose_only_batches;
+        st.finish_reason = .length;
+        var r_len_ok = try postJson(gpa, io, port, "/v1/chat/completions", body_req_two);
+        defer r_len_ok.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_len_ok.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_len_ok.body, "\"finish_reason\":\"length\"") != null);
+
+        var r_len_s = try postJson(gpa, io, port, "/v1/chat/completions", body_req_two_s);
+        defer r_len_s.deinit(gpa);
+        var sse_len = try collectToolChatSse(gpa, r_len_s.body);
+        defer sse_len.deinit(gpa);
+        try std.testing.expect(sse_len.saw_done);
+        try std.testing.expectEqualStrings("length", sse_len.finish_reason);
+        st.finish_reason = .stop;
+        st.emit_batches = call_batches;
+    }
+
+    // Part C ([forced-silent] ruling): Generic template without a spelled opener fails closed with
+    // 400 `unsupported_capability` naming opener and `tool_choice="auto"` (even when `Caps.tool_gate == true`),
+    // while `tool_choice="auto"` continues to succeed!
+    {
+        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = call_batches, .caps_tool_gate = true };
+        defer st.deinit();
+        g_think_state = &st;
+        defer g_think_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "qwen4-test",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&generic_tpl, null);
+
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        const body_req = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"required\"}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_req);
+        var r_req = try postJson(gpa, io, port, "/v1/chat/completions", body_req);
+        defer r_req.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_req.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_req.body, "unsupported_capability") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_req.body, "opener") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_req.body, "auto") != null);
+        try std.testing.expect(!st.saw_tool_gate);
+
+        const body_auto = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"auto\"}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_auto);
+        var r_auto = try postJson(gpa, io, port, "/v1/chat/completions", body_auto);
+        defer r_auto.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_auto.status);
+        try std.testing.expect(!st.saw_tool_gate);
+    }
+
+    // Part D: No-think template (`think_end == qe.no_token`) forwards opener at token 0 with `think_end = no_token`.
+    {
+        const qwen_nothink_tpl_src =
+            "{%- if tools is defined and tools -%}" ++
+            "<|im_start|>system\nUse <tool_call>\n<function=NAME>\n</function>\n</tool_call>\n" ++
+            "{% for t in tools %}{{ t | tojson }}{% endfor %}<|im_end|>\n" ++
+            "{%- endif -%}" ++
+            "{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}" ++
+            "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+        var nt_tpl = try qt.Template.open(gpa, qwen_nothink_tpl_src, null);
+        defer nt_tpl.deinit();
+
+        const nt_call_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(nt_call_ids);
+        const nt_batches = try singleTokenBatchesAlloc(gpa, nt_call_ids);
+        defer gpa.free(nt_batches);
+
+        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = nt_batches, .caps_tool_gate = true };
+        defer st.deinit();
+        g_think_state = &st;
+        defer g_think_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "qwen4-test",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&nt_tpl, null);
+
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        const body_req = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"required\"}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_req);
+        var r_req = try postJson(gpa, io, port, "/v1/chat/completions", body_req);
+        defer r_req.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_req.status);
+        st.mu.lockUncancelable(io);
+        try std.testing.expect(st.saw_tool_gate);
+        try std.testing.expectEqual(qe.no_token, st.last_tool_gate_think_end);
+        st.mu.unlock(io);
     }
 }

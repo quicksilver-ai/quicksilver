@@ -541,7 +541,7 @@ fn encodeGatedDeltaWithContract(
         .mlx_stock,
         &fc,
     );
-    try enc.bindPipeline(ticket, pso);
+    try enc.bindSpecializedPipeline(ticket, pso, &fc);
     try enc.setTensorReadOnly(qt, 0);
     try enc.setTensorReadOnly(kt, 1);
     try enc.setTensorReadOnly(vt, 2);

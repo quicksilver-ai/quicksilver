@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! KGDAG fused linear dispatch for `qs.llm.Step.linear`.
+//! KGDAG fused linear dispatch for `llm.Step.linear`.
 //!
 //! Validates option schemas at compile time (`parseLinearOptions`, `comptimeOptionTags`) and
 //! resolves `(QuantFormat, LinearPrologueKind, LinearEpilogueKind, narrow)` against the static
@@ -12,7 +12,7 @@ const std = @import("std");
 const op_contract = @import("op_contract");
 const metal_units = @import("metal_units");
 const llm_linear_kernels = metal_units.llm_linear_kernels;
-const qs = @import("root.zig");
+const qs = @import("quicksilver");
 const fusion = @import("llm_fusion.zig");
 const fused = qs.ext.llm;
 const Tensor = qs.Tensor;
