@@ -125,7 +125,28 @@ pub const HttpServer = struct {
         if (std.c.fcntl(fd, std.posix.F.SETFL, next) < 0) return error.Unexpected;
     }
 
-    fn acceptNonBlocking(listen_fd: std.posix.fd_t) error{AcceptFailed}!?std.Io.net.Stream {
+    pub const AcceptAction = enum {
+        retry_immediate,
+        ignore_connection,
+        backoff_transient,
+        fatal_listener,
+    };
+
+    /// Pure classifier for `accept(2)` errnos (#1822): distinguishes transient resource
+    /// exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`) and per-connection aborts from
+    /// fatal listener errors so the accept loop never terminates permanently on FD exhaustion.
+    pub fn classifyAcceptErrno(e: anytype) AcceptAction {
+        return switch (e) {
+            .INTR => .retry_immediate,
+            .AGAIN, .CONNABORTED, .PROTO => .ignore_connection,
+            .MFILE, .NFILE, .NOBUFS, .NOMEM => .backoff_transient,
+            else => .fatal_listener,
+        };
+    }
+
+    const ACCEPT_BACKOFF_MS: i32 = 50;
+
+    fn acceptNonBlocking(listen_fd: std.posix.fd_t) error{ TransientResourceExhausted, AcceptFailed }!?std.Io.net.Stream {
         while (true) {
             var storage: std.c.sockaddr.storage = std.mem.zeroes(std.c.sockaddr.storage);
             var sa_len: std.c.socklen_t = @sizeOf(std.c.sockaddr.storage);
@@ -163,10 +184,11 @@ pub const HttpServer = struct {
                     .address = peer_addr,
                 } };
             }
-            switch (std.posix.errno(rc)) {
-                .INTR => continue,
-                .AGAIN, .CONNABORTED => return null,
-                else => return error.AcceptFailed,
+            switch (classifyAcceptErrno(std.posix.errno(rc))) {
+                .retry_immediate => continue,
+                .ignore_connection => return null,
+                .backoff_transient => return error.TransientResourceExhausted,
+                .fatal_listener => return error.AcceptFailed,
             }
         }
     }
@@ -363,7 +385,18 @@ pub const HttpServer = struct {
             if ((pfds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) break;
             if ((pfds[0].revents & std.posix.POLL.IN) == 0) continue;
 
-            const stream = (acceptNonBlocking(listen_fd) catch break) orelse continue;
+            const stream = (acceptNonBlocking(listen_fd) catch |err| switch (err) {
+                error.TransientResourceExhausted => {
+                    // Back off briefly while polling only `wake_rfd` so the accept loop does not
+                    // busy-spin on the readable listener socket while still reacting immediately to `stop()`.
+                    var wake_pfd = [_]std.posix.pollfd{
+                        .{ .fd = wake_rfd, .events = std.posix.POLL.IN, .revents = 0 },
+                    };
+                    _ = std.posix.poll(&wake_pfd, ACCEPT_BACKOFF_MS) catch {};
+                    continue;
+                },
+                error.AcceptFailed => break,
+            }) orelse continue;
 
             const max_conn = @max(self.config.max_connections, 1);
             const fd = stream.socket.handle;
