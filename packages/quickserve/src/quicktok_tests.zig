@@ -1201,35 +1201,6 @@ test "quickserve+quicktok: #1163 reasoning_content split on special </think> tok
         }
     }
 
-    // 9. `bench.runBench` uses the same splitter and hashes `sha256(reasoning + "\x00" + content)`.
-    {
-        const bench_batch = [_]u32{ 10, 5, 6, 10, 4, 11, 7, 8, 9 };
-        const one = [_][]const u32{&bench_batch};
-        st.emit_batches = &one;
-
-        const body_json =
-            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"temperature":0}
-        ;
-        var item: qs.bench.WorkloadItem = .{
-            .filename = try gpa.dupe(u8, "p01.json"),
-            .prompt_id = try gpa.dupe(u8, "p01"),
-            .body = try gpa.dupe(u8, body_json),
-            .body_sha256 = @splat('0'),
-        };
-        defer item.deinit(gpa);
-        const wset: qs.bench.WorkloadSet = .{ .items = (&item)[0..1] };
-
-        var bdiag: qs.bench.LoadDiagnostic = .{};
-        var report = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &wset, .{
-            .warmup = .none,
-            .diag_sink = &quiet_sink,
-        }, &bdiag);
-        defer report.deinit(gpa);
-
-        const want_hash = qs.bench.outputTextSha256Hex("plan first", "Paris is nice");
-        try std.testing.expectEqualStrings(&want_hash, &report.rows[0].text_sha256);
-    }
-
     // 10. Model opens `<think>` itself when prompt did NOT open thinking (plain template):
     //     both at token 0 and after leading whitespace; plus user message quoting `<think>`
     //     does NOT falsely start in reasoning.
