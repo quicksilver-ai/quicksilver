@@ -957,6 +957,15 @@ fn verifyRemoteTagOnGithub(
     }
 }
 
+const INJECTED_ROOT_NOTICE_FILES = [_][]const u8{ "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md" };
+
+fn isInjectedRootNoticeFile(name: []const u8) bool {
+    for (INJECTED_ROOT_NOTICE_FILES) |fname| {
+        if (std.mem.eql(u8, name, fname)) return true;
+    }
+    return false;
+}
+
 /// Builds a deterministic `.tar.gz` directly from the committed ODB tree `<commit>[:<rel>]`
 /// under `.git_publish` isolation (`HOME=""`, `GIT_CONFIG_GLOBAL=/dev/null`,
 /// `GIT_CONFIG_NOSYSTEM=1`), injecting root `LICENSE`/`NOTICE`/`THIRD_PARTY_NOTICES.md`
@@ -1020,8 +1029,7 @@ fn buildDeterministicSourceArchive(
     defer rt_res.deinit(a);
     if (!runOk(rt_res)) return error.CommandFailed;
 
-    const notice_files = [_][]const u8{ "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md" };
-    for (notice_files) |fname| {
+    for (INJECTED_ROOT_NOTICE_FILES) |fname| {
         var has_res = tools.run(a, io, .git_publish, .{
             .git_dir = worktree_top,
             .git_args = &.{ "ls-files", "--error-unmatch", "--", fname },
@@ -1081,11 +1089,11 @@ fn buildDeterministicSourceArchive(
     var arch_res = tools.run(a, io, .git_publish, .{
         .git_dir = worktree_top,
         .git_args = &.{
-            "-c",        "core.autocrlf=false",
-            "-c",        "tar.umask=0022",
-            "-c",        "tar.tar.gz.command=gzip -cn",
-            "archive",   "--format=tar.gz",
-            "--output",  out_archive_path,
+            "-c",         "core.autocrlf=false",
+            "-c",         "tar.umask=0022",
+            "-c",         "tar.tar.gz.command=gzip -cn",
+            "archive",    "--format=tar.gz",
+            "--output",   out_archive_path,
             synth_commit,
         },
         .extra_env = &iso_env,
@@ -1106,6 +1114,8 @@ fn compareArchiveTreeToCommitOdb(
     archive_dir_fd: fsopen.Fd,
     odb_root_fd: fsopen.Fd,
     dir_rel: []const u8,
+    fallback_notice_root_fd: ?fsopen.Fd,
+    archive_label: []const u8,
 ) Error!void {
     var it = fsopen.iterate(a, archive_dir_fd) catch |err| return mapFsErr(err);
     defer it.deinit();
@@ -1123,24 +1133,36 @@ fn compareArchiveTreeToCommitOdb(
                     .max_bytes = 0,
                 }) catch |err| return mapFsErr(err);
                 defer sub.close();
-                try compareArchiveTreeToCommitOdb(a, sub.fd, odb_root_fd, child_rel);
+                try compareArchiveTreeToCommitOdb(a, sub.fd, odb_root_fd, child_rel, fallback_notice_root_fd, archive_label);
             },
             .file => {
                 if ((entry.stat.mode & 0o6000) != 0) {
                     std.debug.print(
-                        "qpk publish: --source-archive entry '{s}' has forbidden setuid/setgid mode (0o{o})\n",
-                        .{ child_rel, entry.stat.mode & 0o7777 },
+                        "qpk publish: {s} entry '{s}' has forbidden setuid/setgid mode (0o{o})\n",
+                        .{ archive_label, child_rel, entry.stat.mode & 0o7777 },
                     );
                     return error.InvalidAsset;
                 }
                 const got_sha = try hashFileInDir(a, archive_dir_fd, entry.name);
+                var cmp_root_fd = odb_root_fd;
                 const odb_st = (fsopen.statOptional(a, odb_root_fd, child_rel, .{
                     .source = .project,
                     .max_bytes = 0,
-                }, .file) catch |err| return mapFsErr(err)) orelse {
+                }, .file) catch |err| return mapFsErr(err)) orelse blk_fb: {
+                    if (dir_rel.len == 0 and isInjectedRootNoticeFile(entry.name)) {
+                        if (fallback_notice_root_fd) |fb_fd| {
+                            if (fsopen.statOptional(a, fb_fd, child_rel, .{
+                                .source = .project,
+                                .max_bytes = 0,
+                            }, .file) catch |err| return mapFsErr(err)) |fb_st| {
+                                cmp_root_fd = fb_fd;
+                                break :blk_fb fb_st;
+                            }
+                        }
+                    }
                     std.debug.print(
-                        "qpk publish: --source-archive contains '{s}', which does not exist at the tagged commit\n",
-                        .{child_rel},
+                        "qpk publish: {s} contains '{s}', which does not exist at the tagged commit\n",
+                        .{ archive_label, child_rel },
                     );
                     return error.InvalidAsset;
                 };
@@ -1148,22 +1170,22 @@ fn compareArchiveTreeToCommitOdb(
                 const odb_exec = (odb_st.mode & 0o100) != 0;
                 if (arch_exec != odb_exec) {
                     std.debug.print(
-                        "qpk publish: --source-archive file '{s}' exec mode differs from the tagged commit (archive=0o{o}, commit=0o{o})\n",
-                        .{ child_rel, entry.stat.mode & 0o777, odb_st.mode & 0o777 },
+                        "qpk publish: {s} file '{s}' exec mode differs from the tagged commit (archive=0o{o}, commit=0o{o})\n",
+                        .{ archive_label, child_rel, entry.stat.mode & 0o777, odb_st.mode & 0o777 },
                     );
                     return error.InvalidAsset;
                 }
-                const exp_sha = hashFileInDir(a, odb_root_fd, child_rel) catch |err| return err;
+                const exp_sha = hashFileInDir(a, cmp_root_fd, child_rel) catch |err| return err;
                 if (!std.mem.eql(u8, &got_sha, &exp_sha)) {
                     std.debug.print(
-                        "qpk publish: --source-archive file '{s}' differs from the tagged commit (archive={s}, commit={s})\n",
-                        .{ child_rel, got_sha, exp_sha },
+                        "qpk publish: {s} file '{s}' differs from the tagged commit (archive={s}, commit={s})\n",
+                        .{ archive_label, child_rel, got_sha, exp_sha },
                     );
                     return error.InvalidAsset;
                 }
             },
             else => {
-                std.debug.print("qpk publish: --source-archive contains non-regular entry '{s}'\n", .{child_rel});
+                std.debug.print("qpk publish: {s} contains non-regular entry '{s}'\n", .{ archive_label, child_rel });
                 return error.InvalidAsset;
             },
         }
@@ -1175,6 +1197,7 @@ fn verifyPackageFilesPresentInArchive(
     odb_pkg_fd: fsopen.Fd,
     archive_root_fd: fsopen.Fd,
     dir_rel: []const u8,
+    archive_label: []const u8,
 ) Error!void {
     var it = fsopen.iterate(a, odb_pkg_fd) catch |err| return mapFsErr(err);
     defer it.deinit();
@@ -1192,7 +1215,7 @@ fn verifyPackageFilesPresentInArchive(
                     .max_bytes = 0,
                 }) catch |err| return mapFsErr(err);
                 defer sub.close();
-                try verifyPackageFilesPresentInArchive(a, sub.fd, archive_root_fd, child_rel);
+                try verifyPackageFilesPresentInArchive(a, sub.fd, archive_root_fd, child_rel, archive_label);
             },
             .file => {
                 const got_st = fsopen.statOptional(a, archive_root_fd, child_rel, .{
@@ -1201,8 +1224,8 @@ fn verifyPackageFilesPresentInArchive(
                 }, .file) catch |err| return mapFsErr(err);
                 if (got_st == null) {
                     std.debug.print(
-                        "qpk publish: --source-archive is missing committed package file '{s}'\n",
-                        .{child_rel},
+                        "qpk publish: {s} is missing committed package file '{s}'\n",
+                        .{ archive_label, child_rel },
                     );
                     return error.InvalidAsset;
                 }
@@ -1217,18 +1240,19 @@ fn verifyOdbPathPresentInArchive(
     odb_root_fd: fsopen.Fd,
     archive_root_fd: fsopen.Fd,
     rel_path: []const u8,
+    archive_label: []const u8,
 ) Error!void {
     const clean = std.mem.trim(u8, rel_path, "/");
     if (clean.len == 0 or std.mem.eql(u8, clean, ".")) {
-        return verifyPackageFilesPresentInArchive(a, odb_root_fd, archive_root_fd, "");
+        return verifyPackageFilesPresentInArchive(a, odb_root_fd, archive_root_fd, "", archive_label);
     }
     const st = (fsopen.statAnyOptional(a, odb_root_fd, clean, .{
         .source = .project,
         .max_bytes = 0,
     }) catch |err| return mapFsErr(err)) orelse {
         std.debug.print(
-            "qpk publish: --source-archive closure path '{s}' does not exist at the tagged commit\n",
-            .{clean},
+            "qpk publish: {s} closure path '{s}' does not exist at the tagged commit\n",
+            .{ archive_label, clean },
         );
         return error.InvalidAsset;
     };
@@ -1239,7 +1263,7 @@ fn verifyOdbPathPresentInArchive(
                 .max_bytes = 0,
             }) catch |err| return mapFsErr(err);
             defer odb_sub.close();
-            try verifyPackageFilesPresentInArchive(a, odb_sub.fd, archive_root_fd, clean);
+            try verifyPackageFilesPresentInArchive(a, odb_sub.fd, archive_root_fd, clean, archive_label);
         },
         .file => {
             const got_st = fsopen.statOptional(a, archive_root_fd, clean, .{
@@ -1248,16 +1272,16 @@ fn verifyOdbPathPresentInArchive(
             }, .file) catch |err| return mapFsErr(err);
             if (got_st == null) {
                 std.debug.print(
-                    "qpk publish: --source-archive is missing committed closure file '{s}'\n",
-                    .{clean},
+                    "qpk publish: {s} is missing committed closure file '{s}'\n",
+                    .{ archive_label, clean },
                 );
                 return error.InvalidAsset;
             }
         },
         else => {
             std.debug.print(
-                "qpk publish: --source-archive closure path '{s}' is not a regular file or directory\n",
-                .{clean},
+                "qpk publish: {s} closure path '{s}' is not a regular file or directory\n",
+                .{ archive_label, clean },
             );
             return error.InvalidAsset;
         },
@@ -1314,27 +1338,111 @@ fn verifyQpkPathsClosurePresentInArchive(
     }
     if (!pkg_in_closure) return;
     for (archive_entries.items) |arch_rel| {
-        try verifyOdbPathPresentInArchive(a, odb_root_fd, archive_root_fd, arch_rel);
+        try verifyOdbPathPresentInArchive(a, odb_root_fd, archive_root_fd, arch_rel, "--source-archive");
     }
 }
 
-fn normalizeTarMember(raw_line: []const u8) ?[]const u8 {
-    var s = std.mem.trim(u8, raw_line, " \t\r");
-    if (s.len == 0) return null;
-    while (std.mem.startsWith(u8, s, "./")) {
-        s = s[2..];
+fn printSourceArchiveReject(archive_label: []const u8, archive_path: []const u8, err: fetcher.FetchError, reject: fetcher.ArchiveRejectKind) void {
+    switch (reject) {
+        .forbidden_entry_type => std.debug.print("qpk publish: {s} '{s}' contains forbidden tar entry type\n", .{ archive_label, archive_path }),
+        .forbidden_mode_bits => std.debug.print("qpk publish: {s} '{s}' contains forbidden setuid/setgid/sticky tar member\n", .{ archive_label, archive_path }),
+        .absolute_member => std.debug.print("qpk publish: {s} '{s}' contains absolute member\n", .{ archive_label, archive_path }),
+        .unsafe_member => std.debug.print("qpk publish: {s} '{s}' contains unsafe member\n", .{ archive_label, archive_path }),
+        .duplicate_member => std.debug.print("qpk publish: {s} '{s}' contains duplicate member\n", .{ archive_label, archive_path }),
+        .git_metadata => std.debug.print("qpk publish: {s} '{s}' contains forbidden .git metadata member\n", .{ archive_label, archive_path }),
+        .empty_archive => std.debug.print("qpk publish: {s} '{s}' is empty\n", .{ archive_label, archive_path }),
+        .listing_mismatch => std.debug.print("qpk publish: {s} '{s}' tar listing count mismatch\n", .{ archive_label, archive_path }),
+        .limits_exceeded => std.debug.print("qpk publish: {s} '{s}' exceeds archive entry/byte limits\n", .{ archive_label, archive_path }),
+        .none => if (err == fetcher.FetchError.ArchiveTooLarge) {
+            std.debug.print("qpk publish: {s} '{s}' exceeds archive entry/byte limits\n", .{ archive_label, archive_path });
+        } else {
+            std.debug.print("qpk publish: failed to inspect or extract {s} '{s}' ({s})\n", .{ archive_label, archive_path, @errorName(err) });
+        },
     }
-    s = std.mem.trimEnd(u8, s, "/");
-    if (s.len == 0 or std.mem.eql(u8, s, ".")) return ".";
-    return s;
+}
+
+/// Single verification owner for both caller-supplied (`--source-archive`) and
+/// auto-built (`buildDeterministicSourceArchive`) source archives (#1753, #1808):
+/// 1. Extracts via `fetcher.extractVerifiedTarballToDirWithLimitsAndDiag` (enforcing tar
+///    limits, path safety, no symlinks/hardlinks/devices/setuid/setgid/sticky/`.git`/dupes).
+/// 2. Compares every unpacked file byte-for-byte and in exec mode against `odb_tree_path`
+///    (with optional `fallback_notice_root_path` for root notice files injected into
+///    auto-built subdir archives).
+/// 3. Verifies every committed file under `required_odb_rel` exists in the archive
+///    (catches `.gitattributes` `export-ignore` omissions and incomplete closures).
+/// Caller owns closing the returned unpacked `fsopen.Dir` and removing `unpack_path`.
+fn extractAndVerifySourceArchiveAgainstOdb(
+    a: Allocator,
+    io: std.Io,
+    archive_path: []const u8,
+    archive_label: []const u8,
+    unpack_path: []const u8,
+    stage_dir: []const u8,
+    odb_tree_path: []const u8,
+    fallback_notice_root_path: ?[]const u8,
+    required_odb_rel: []const u8,
+    limits: fetcher.ArchiveLimits,
+    tool_env: tools.EnvLookup,
+    reject_out: ?*fetcher.ArchiveRejectKind,
+) Error!fsopen.Dir {
+    if (reject_out) |out| out.* = .none;
+    const base = std.fs.path.basename(archive_path);
+    if (!manifest.isSafeName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
+        std.debug.print("qpk publish: {s} '{s}' must have a safe .tar.gz filename\n", .{ archive_label, archive_path });
+        return error.InvalidAsset;
+    }
+
+    errdefer fsopen.deleteRelTreeBestEffort(a, unpack_path);
+
+    var reject: fetcher.ArchiveRejectKind = .none;
+    _ = fetcher.extractVerifiedTarballToDirWithLimitsAndDiag(
+        a,
+        io,
+        archive_path,
+        unpack_path,
+        base,
+        stage_dir,
+        limits,
+        tool_env,
+        &reject,
+    ) catch |err| {
+        if (reject_out) |out| out.* = reject;
+        if (err == fetcher.FetchError.OutOfMemory) return error.OutOfMemory;
+        printSourceArchiveReject(archive_label, archive_path, err, reject);
+        return error.InvalidAsset;
+    };
+
+    var unpack_dir = try openTypedDir(a, unpack_path, false);
+    errdefer unpack_dir.close();
+
+    var odb_root = try openTypedDir(a, odb_tree_path, false);
+    defer odb_root.close();
+
+    var fallback_root_opt: ?fsopen.Dir = if (fallback_notice_root_path) |fb_path|
+        try openTypedDir(a, fb_path, false)
+    else
+        null;
+    defer if (fallback_root_opt) |*fb| fb.close();
+
+    try compareArchiveTreeToCommitOdb(
+        a,
+        unpack_dir.fd,
+        odb_root.fd,
+        "",
+        if (fallback_root_opt) |fb| fb.fd else null,
+        archive_label,
+    );
+    try verifyOdbPathPresentInArchive(a, odb_root.fd, unpack_dir.fd, required_odb_rel, archive_label);
+    return unpack_dir;
 }
 
 /// Validates a caller-supplied `--source-archive <tar.gz>` against the tagged commit tree
 /// already extracted to `odb_tree_root`:
-/// 1. Safe `.tar.gz` filename and pre-extract tar listing (refuses `..`, `/abs`, symlinks,
-///    hardlinks, devices/FIFOs, setuid/setgid modes, and duplicate member names).
-/// 2. Unpacks into `stage_dir` and checks every file matches `odb_tree_root` byte-for-byte
-///    and in owner exec mode (and has no setuid/setgid bits).
+/// 1. Safe `.tar.gz` filename and single-owner `fetcher.extractVerifiedTarballToDir` validation
+///    + private-staging extraction (enforces entry/byte limits, refuses `..`, `/abs`, symlinks,
+///    hardlinks, devices/FIFOs, setuid/setgid/sticky modes, `.git` metadata, and duplicate members).
+/// 2. Checks every unpacked file matches `odb_tree_root` byte-for-byte and in owner exec mode
+///    (and has no setuid/setgid bits).
 /// 3. Checks every file of `pkg_rel`, every `../` sibling directory referenced by `build.zig` /
 ///    `build.zig.zon`, and (for `qpk_packages`) every `qpk_archive` closure entry from
 ///    `scripts/qpk-paths.tsv` is present in the archive.
@@ -1354,127 +1462,62 @@ pub fn verifySuppliedSourceArchive(
     archive_path: []const u8,
     tool_env: tools.EnvLookup,
 ) Error!void {
-    const base = std.fs.path.basename(archive_path);
-    if (!manifest.isSafeName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
-        std.debug.print("qpk publish: --source-archive '{s}' must have a safe .tar.gz filename\n", .{archive_path});
-        return error.InvalidAsset;
-    }
+    return verifySuppliedSourceArchiveWithLimits(
+        a,
+        io,
+        odb_tree_root,
+        pkg_rel,
+        pkg_name,
+        pkg_version,
+        expected_tag,
+        is_scoped,
+        stage_dir,
+        archive_path,
+        .{},
+        tool_env,
+        null,
+    );
+}
 
-    // Pre-extract verbose listing: refuse symlinks, hardlinks, devices/FIFOs, and setuid/setgid BEFORE tar -xzf.
-    var verbose_res = tools.run(a, io, .tar_list, .{
-        .archive_path = archive_path,
-        .archive_verbose = true,
-        .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer verbose_res.deinit(a);
-    if (!runOk(verbose_res)) {
-        std.debug.print("qpk publish: failed to inspect --source-archive '{s}'\n", .{archive_path});
-        return error.InvalidAsset;
-    }
-    var verbose_count: usize = 0;
-    var vlines = std.mem.splitScalar(u8, verbose_res.stdout, '\n');
-    while (vlines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0) continue;
-        if (line.len < 10) {
-            std.debug.print("qpk publish: --source-archive contains malformed tar listing line '{s}'\n", .{line});
-            return error.InvalidAsset;
-        }
-        const entry_type = line[0];
-        if (entry_type != '-' and entry_type != 'd') {
-            std.debug.print(
-                "qpk publish: --source-archive contains forbidden tar entry type '{c}' ('{s}')\n",
-                .{ entry_type, line },
-            );
-            return error.InvalidAsset;
-        }
-        if (line[3] == 's' or line[3] == 'S' or line[6] == 's' or line[6] == 'S') {
-            std.debug.print(
-                "qpk publish: --source-archive contains forbidden setuid/setgid tar member ('{s}')\n",
-                .{line},
-            );
-            return error.InvalidAsset;
-        }
-        verbose_count += 1;
-    }
-    if (verbose_count == 0) {
-        std.debug.print("qpk publish: --source-archive '{s}' is empty\n", .{archive_path});
-        return error.InvalidAsset;
-    }
-
-    var list_res = tools.run(a, io, .tar_list, .{
-        .archive_path = archive_path,
-        .archive_verbose = false,
-        .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer list_res.deinit(a);
-    if (!runOk(list_res)) {
-        std.debug.print("qpk publish: failed to inspect --source-archive '{s}'\n", .{archive_path});
-        return error.InvalidAsset;
-    }
-
-    var seen_members: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen_members.deinit(a);
-
-    var name_count: usize = 0;
-    var lines = std.mem.splitScalar(u8, list_res.stdout, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0) continue;
-        name_count += 1;
-        const clean = if (std.mem.startsWith(u8, line, "./")) line[2..] else line;
-        if (clean.len > 0 and clean[0] == '/') {
-            std.debug.print("qpk publish: --source-archive contains absolute member '{s}'\n", .{line});
-            return error.InvalidAsset;
-        }
-        var segs = std.mem.splitScalar(u8, clean, '/');
-        while (segs.next()) |s| {
-            if (std.mem.eql(u8, s, "..")) {
-                std.debug.print("qpk publish: --source-archive contains unsafe member '{s}'\n", .{line});
-                return error.InvalidAsset;
-            }
-        }
-        const norm = normalizeTarMember(line) orelse continue;
-        if (std.mem.eql(u8, norm, ".")) continue;
-        const gop = try seen_members.getOrPut(a, norm);
-        if (gop.found_existing) {
-            std.debug.print("qpk publish: --source-archive contains duplicate member '{s}'\n", .{norm});
-            return error.InvalidAsset;
-        }
-    }
-    if (name_count == 0 or name_count != verbose_count) {
-        std.debug.print(
-            "qpk publish: --source-archive tar listing count mismatch (names={d}, verbose={d})\n",
-            .{ name_count, verbose_count },
-        );
-        return error.InvalidAsset;
-    }
-
+fn verifySuppliedSourceArchiveWithLimits(
+    a: Allocator,
+    io: std.Io,
+    odb_tree_root: []const u8,
+    pkg_rel: []const u8,
+    pkg_name: []const u8,
+    pkg_version: []const u8,
+    expected_tag: []const u8,
+    is_scoped: bool,
+    stage_dir: []const u8,
+    archive_path: []const u8,
+    limits: fetcher.ArchiveLimits,
+    tool_env: tools.EnvLookup,
+    reject_out: ?*fetcher.ArchiveRejectKind,
+) Error!void {
     const unpack_path = try std.fmt.allocPrint(a, "{s}/src-archive-check", .{stage_dir});
     defer a.free(unpack_path);
-    var unpack_dir = try openTypedDir(a, unpack_path, true);
-    defer unpack_dir.close();
+    errdefer fsopen.deleteRelTreeBestEffort(a, unpack_path);
 
-    var ext_res = tools.run(a, io, .tar_extract, .{
-        .archive_path = archive_path,
-        .extract_dir = unpack_path,
-        .tar_extract_kind = .tar_gz,
-        .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer ext_res.deinit(a);
-    if (!runOk(ext_res)) {
-        std.debug.print("qpk publish: failed to extract --source-archive '{s}'\n", .{archive_path});
-        return error.InvalidAsset;
-    }
+    // 1-2. Single verification owner: safe tar extraction + byte/mode parity against commit ODB
+    //      + completeness of every committed file under pkg_rel (#1753, #1808).
+    var unpack_dir = try extractAndVerifySourceArchiveAgainstOdb(
+        a,
+        io,
+        archive_path,
+        "--source-archive",
+        unpack_path,
+        stage_dir,
+        odb_tree_root,
+        null,
+        pkg_rel,
+        limits,
+        tool_env,
+        reject_out,
+    );
+    defer unpack_dir.close();
 
     var odb_root = try openTypedDir(a, odb_tree_root, false);
     defer odb_root.close();
-
-    // 1. Every file in the archive must match the tagged commit ODB tree byte-for-byte and in exec mode.
-    try compareArchiveTreeToCommitOdb(a, unpack_dir.fd, odb_root.fd, "");
-
-    // 2. Every committed file under pkg_rel must be included in the archive.
-    try verifyOdbPathPresentInArchive(a, odb_root.fd, unpack_dir.fd, pkg_rel);
 
     // 3. Manifest inside the unpacked archive must match package name, version, and tag.
     const arch_mpath = if (pkg_rel.len == 0 or std.mem.eql(u8, pkg_rel, "."))
@@ -1526,7 +1569,7 @@ pub fn verifySuppliedSourceArchive(
         else => return error.IoFailed,
     };
     for (ref_paths.items) |rp| {
-        try verifyOdbPathPresentInArchive(a, odb_root.fd, unpack_dir.fd, rp);
+        try verifyOdbPathPresentInArchive(a, odb_root.fd, unpack_dir.fd, rp, "--source-archive");
     }
     try verifyQpkPathsClosurePresentInArchive(a, odb_root.fd, unpack_dir.fd, pkg_rel);
 }
@@ -2270,6 +2313,31 @@ pub fn publishPackageRelease(
                 src_archive_path,
                 opts.tool_env,
             );
+            // Verify auto-built source archive through the same ODB comparison as
+            // `--source-archive` so `.gitattributes` (`export-ignore` / `export-subst`)
+            // or any other git-archive transform cannot drop or rewrite committed files (#1808).
+            const built_unpack_path = try std.fmt.allocPrint(a, "{s}/built-src-check", .{pkg_stage_root});
+            defer a.free(built_unpack_path);
+            defer fsopen.deleteRelTreeBestEffort(a, built_unpack_path);
+            const fallback_notice_root: ?[]const u8 = if (plan.rel.len == 0 or std.mem.eql(u8, plan.rel, "."))
+                null
+            else
+                plan.repo_root_tree;
+            var built_unpack_dir = try extractAndVerifySourceArchiveAgainstOdb(
+                a,
+                io,
+                src_archive_path,
+                "source archive",
+                built_unpack_path,
+                pkg_stage_root,
+                plan.pkg_dir,
+                fallback_notice_root,
+                ".",
+                .{},
+                opts.tool_env,
+                null,
+            );
+            built_unpack_dir.close();
         }
 
         const src_sha = try hashFileInDir(a, dist_dir.fd, src_archive_name);
@@ -2661,7 +2729,7 @@ pub fn publishPackageRelease(
     };
 }
 
-test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, verifySuppliedSourceArchive, ensurePublishPreflight, buildDeterministicSourceArchive, appendGhRepoArgs, publishPackageRelease" {
+test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256SumsAlloc, parseRemoteReleaseJson, parseRemoteTagObjectSha, openTypedDir, hashFileInDir, resolveRemoteRepoSlugAlloc, verifyLocalSignedAnnotatedTagAlloc, deleteRemoteTag, verifyRemoteTagOnGithub, extractAndVerifySourceArchiveAgainstOdb, verifySuppliedSourceArchive, ensurePublishPreflight, buildDeterministicSourceArchive, appendGhRepoArgs, publishPackageRelease" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2801,6 +2869,12 @@ test "error-path: formatReleaseJsonAlloc, formatSha256SumsAlloc, parseSha256Sums
             if (verifyRemoteTagOnGithub(alloc, io_h, ".", "origin", "o/r", p.tag, p.commit, p.commit, false, "off", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
+            if (extractAndVerifySourceArchiveAgainstOdb(alloc, io_h, "/nonexistent/src.tar.gz", "source archive", "/nonexistent/unpack", stage_root, p.pkg_dir, p.repo_root_tree, ".", .{}, .{ .path_override = "/nonexistent" }, null)) |d| {
+                var dir = d;
+                dir.close();
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
             if (verifySuppliedSourceArchive(alloc, io_h, p.repo_root_tree, p.rel, p.name, p.version, p.tag, true, stage_root, "/nonexistent/src.tar.gz", .{ .path_override = "/nonexistent" })) |_| {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
@@ -2918,7 +2992,190 @@ test "verifySuppliedSourceArchive accepts valid closure and rejects manifest mis
     const pkg_sub = try fsopen.openDir(a, sgid_d.fd, "packages", .{ .source = .walk, .max_bytes = 0 });
     defer _ = std.c.close(pkg_sub.fd);
     fsopen.tryChmodFd(pkg_sub.fd, 0o2755);
-    try compareArchiveTreeToCommitOdb(a, sgid_d.fd, odb_d.fd, "");
+    try compareArchiveTreeToCommitOdb(a, sgid_d.fd, odb_d.fd, "", null, "--source-archive");
+}
+
+test "verifySuppliedSourceArchive (#1753): enforces entry/byte limits, sticky/setuid/setgid, and .git refusals" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "odb/packages/demo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "odb/LICENSE", .data = "Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "odb/packages/demo/quickpack.yaml",
+        .data = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n",
+    });
+
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const odb_abs = try std.fmt.allocPrint(a, "{s}/odb", .{tmp_abs});
+    defer a.free(odb_abs);
+    const arc_abs = try std.fmt.allocPrint(a, "{s}/demo-0.1.0-source.tar.gz", .{tmp_abs});
+    defer a.free(arc_abs);
+
+    var mk_arc = try tools.run(a, io, .tar_create, .{
+        .cwd = .{ .path = odb_abs },
+        .tool_args = &.{ "-czf", arc_abs, "LICENSE", "packages/demo/quickpack.yaml" },
+        .env_lookup = .{ .path_override = "/usr/bin:/bin" },
+    });
+    defer mk_arc.deinit(a);
+    try std.testing.expect(runOk(mk_arc));
+
+    // 1. Entry-count limit exceeded -> error.InvalidAsset with .limits_exceeded from extractor.
+    try tmp.dir.createDirPath(io, "stage-entries");
+    const stage_entries = try std.fmt.allocPrint(a, "{s}/stage-entries", .{tmp_abs});
+    defer a.free(stage_entries);
+    var entries_reject: fetcher.ArchiveRejectKind = .none;
+    try std.testing.expectError(
+        error.InvalidAsset,
+        verifySuppliedSourceArchiveWithLimits(
+            a,
+            io,
+            odb_abs,
+            "packages/demo",
+            "demo",
+            "0.1.0",
+            "demo-v0.1.0",
+            true,
+            stage_entries,
+            arc_abs,
+            .{ .max_entries = 1 },
+            .{ .path_override = "/usr/bin:/bin" },
+            &entries_reject,
+        ),
+    );
+    try std.testing.expectEqual(fetcher.ArchiveRejectKind.limits_exceeded, entries_reject);
+
+    // 2. Uncompressed byte-size limit exceeded -> error.InvalidAsset with .limits_exceeded from extractor.
+    try tmp.dir.createDirPath(io, "stage-bytes");
+    const stage_bytes = try std.fmt.allocPrint(a, "{s}/stage-bytes", .{tmp_abs});
+    defer a.free(stage_bytes);
+    var bytes_reject: fetcher.ArchiveRejectKind = .none;
+    try std.testing.expectError(
+        error.InvalidAsset,
+        verifySuppliedSourceArchiveWithLimits(
+            a,
+            io,
+            odb_abs,
+            "packages/demo",
+            "demo",
+            "0.1.0",
+            "demo-v0.1.0",
+            true,
+            stage_bytes,
+            arc_abs,
+            .{ .max_uncompressed_bytes = 5 },
+            .{ .path_override = "/usr/bin:/bin" },
+            &bytes_reject,
+        ),
+    );
+    try std.testing.expectEqual(fetcher.ArchiveRejectKind.limits_exceeded, bytes_reject);
+
+    // 3. Setuid (0o4644), setgid (0o2644), and sticky (0o1644) mode bits on tar members
+    //    (matching odb/LICENSE 0644 non-exec mode so compareArchiveTreeToCommitOdb would not
+    //    refuse on exec-bit mismatch) -> error.InvalidAsset with .forbidden_mode_bits from extractor.
+    inline for (.{
+        .{ "setuid", @as(u32, 0o4644) },
+        .{ "setgid", @as(u32, 0o2644) },
+        .{ "sticky", @as(u32, 0o1644) },
+    }) |tc| {
+        const tree_rel = "mode-" ++ tc[0];
+        try tmp.dir.createDirPath(io, tree_rel ++ "/packages/demo");
+        try tmp.dir.writeFile(io, .{ .sub_path = tree_rel ++ "/LICENSE", .data = "Apache-2.0\n" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = tree_rel ++ "/packages/demo/quickpack.yaml",
+            .data = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n",
+        });
+        const tree_abs = try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp_abs, tree_rel });
+        defer a.free(tree_abs);
+        var td = try openTypedDir(a, tree_abs, false);
+        defer td.close();
+        var lf = try fsopen.openFile(a, td.fd, "LICENSE", .{ .source = .project, .max_bytes = 1024 });
+        fsopen.tryChmodFd(lf.fd, tc[1]);
+        lf.close();
+
+        const mode_arc = try std.fmt.allocPrint(a, "{s}/demo-0.1.0-{s}.tar.gz", .{ tmp_abs, tc[0] });
+        defer a.free(mode_arc);
+        var mk_mode = try tools.run(a, io, .tar_create, .{
+            .cwd = .{ .path = tree_abs },
+            .tool_args = &.{ "-czf", mode_arc, "LICENSE", "packages/demo/quickpack.yaml" },
+            .env_lookup = .{ .path_override = "/usr/bin:/bin" },
+        });
+        defer mk_mode.deinit(a);
+        try std.testing.expect(runOk(mk_mode));
+
+        const stage_rel = "stage-" ++ tc[0];
+        try tmp.dir.createDirPath(io, stage_rel);
+        const stage_abs = try std.fmt.allocPrint(a, "{s}/{s}", .{ tmp_abs, stage_rel });
+        defer a.free(stage_abs);
+        var mode_reject: fetcher.ArchiveRejectKind = .none;
+        try std.testing.expectError(
+            error.InvalidAsset,
+            verifySuppliedSourceArchiveWithLimits(
+                a,
+                io,
+                odb_abs,
+                "packages/demo",
+                "demo",
+                "0.1.0",
+                "demo-v0.1.0",
+                true,
+                stage_abs,
+                mode_arc,
+                .{},
+                .{ .path_override = "/usr/bin:/bin" },
+                &mode_reject,
+            ),
+        );
+        try std.testing.expectEqual(fetcher.ArchiveRejectKind.forbidden_mode_bits, mode_reject);
+    }
+
+    // 4. Embedded `.git` metadata member inside source archive (present in odb tree as well so
+    //    only the extractor can reject it) -> error.InvalidAsset with .git_metadata from extractor.
+    try tmp.dir.createDirPath(io, "git-arc/packages/demo");
+    try tmp.dir.createDirPath(io, "git-arc/.git");
+    try tmp.dir.writeFile(io, .{ .sub_path = "git-arc/LICENSE", .data = "Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "git-arc/packages/demo/quickpack.yaml",
+        .data = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "git-arc/.git/config", .data = "[core]\n" });
+    const git_tree_abs = try std.fmt.allocPrint(a, "{s}/git-arc", .{tmp_abs});
+    defer a.free(git_tree_abs);
+    const git_arc = try std.fmt.allocPrint(a, "{s}/demo-0.1.0-git.tar.gz", .{tmp_abs});
+    defer a.free(git_arc);
+    var mk_git = try tools.run(a, io, .tar_create, .{
+        .cwd = .{ .path = git_tree_abs },
+        .tool_args = &.{ "-czf", git_arc, "LICENSE", "packages/demo/quickpack.yaml", ".git/config" },
+        .env_lookup = .{ .path_override = "/usr/bin:/bin" },
+    });
+    defer mk_git.deinit(a);
+    try std.testing.expect(runOk(mk_git));
+    try tmp.dir.createDirPath(io, "stage-git");
+    const stage_git = try std.fmt.allocPrint(a, "{s}/stage-git", .{tmp_abs});
+    defer a.free(stage_git);
+    var git_reject: fetcher.ArchiveRejectKind = .none;
+    try std.testing.expectError(
+        error.InvalidAsset,
+        verifySuppliedSourceArchiveWithLimits(
+            a,
+            io,
+            git_tree_abs,
+            "packages/demo",
+            "demo",
+            "0.1.0",
+            "demo-v0.1.0",
+            true,
+            stage_git,
+            git_arc,
+            .{},
+            .{ .path_override = "/usr/bin:/bin" },
+            &git_reject,
+        ),
+    );
+    try std.testing.expectEqual(fetcher.ArchiveRejectKind.git_metadata, git_reject);
 }
 
 test "error-path: parseManifestIdentity" {
@@ -3133,4 +3390,88 @@ test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, che
         }
     }.body, .{ io, &dummy_sha, &disjoint, empty_fams });
     try std.testing.expect(runs >= 2);
+}
+
+test "extractAndVerifySourceArchiveAgainstOdb (#1808): accepts injected root notices, rejects dropped and altered files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "odb/packages/demo");
+    try tmp.dir.createDirPath(io, "stage");
+    try tmp.dir.writeFile(io, .{ .sub_path = "odb/LICENSE", .data = "Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "odb/packages/demo/quickpack.yaml", .data = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "odb/packages/demo/needed.txt", .data = "keep-me\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "odb/packages/demo/subst.txt", .data = "commit=$Format:%H$\n" });
+
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const repo_abs = try std.fmt.allocPrint(a, "{s}/odb", .{tmp_abs});
+    defer a.free(repo_abs);
+    const pkg_abs = try std.fmt.allocPrint(a, "{s}/odb/packages/demo", .{tmp_abs});
+    defer a.free(pkg_abs);
+    const stage_abs = try std.fmt.allocPrint(a, "{s}/stage", .{tmp_abs});
+    defer a.free(stage_abs);
+
+    // 1. Valid auto-built subdir archive (package files at root + injected repo-root LICENSE).
+    try tmp.dir.createDirPath(io, "good");
+    try tmp.dir.writeFile(io, .{ .sub_path = "good/LICENSE", .data = "Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "good/quickpack.yaml", .data = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "good/needed.txt", .data = "keep-me\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "good/subst.txt", .data = "commit=$Format:%H$\n" });
+    const good_dir = try std.fmt.allocPrint(a, "{s}/good", .{tmp_abs});
+    defer a.free(good_dir);
+    const good_tar = try std.fmt.allocPrint(a, "{s}/demo-0.1.0-source.tar.gz", .{tmp_abs});
+    defer a.free(good_tar);
+    var mk_good = try tools.run(a, io, .tar_create, .{ .cwd = .{ .path = good_dir }, .tool_args = &.{ "-czf", good_tar, "." } });
+    defer mk_good.deinit(a);
+    try std.testing.expect(runOk(mk_good));
+
+    const u_good = try std.fmt.allocPrint(a, "{s}/u-good", .{stage_abs});
+    defer a.free(u_good);
+    defer fsopen.deleteRelTreeBestEffort(a, u_good);
+    var d_good = try extractAndVerifySourceArchiveAgainstOdb(a, io, good_tar, "source archive", u_good, stage_abs, pkg_abs, repo_abs, ".", .{}, .{}, null);
+    d_good.close();
+
+    // 2. Archive missing committed file (simulating `.gitattributes` `export-ignore`) fails closed.
+    try tmp.dir.createDirPath(io, "missing");
+    try tmp.dir.writeFile(io, .{ .sub_path = "missing/LICENSE", .data = "Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "missing/quickpack.yaml", .data = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "missing/subst.txt", .data = "commit=$Format:%H$\n" });
+    const miss_dir = try std.fmt.allocPrint(a, "{s}/missing", .{tmp_abs});
+    defer a.free(miss_dir);
+    const miss_tar = try std.fmt.allocPrint(a, "{s}/demo-miss-source.tar.gz", .{tmp_abs});
+    defer a.free(miss_tar);
+    var mk_miss = try tools.run(a, io, .tar_create, .{ .cwd = .{ .path = miss_dir }, .tool_args = &.{ "-czf", miss_tar, "." } });
+    defer mk_miss.deinit(a);
+    try std.testing.expect(runOk(mk_miss));
+    const u_miss = try std.fmt.allocPrint(a, "{s}/u-miss", .{stage_abs});
+    defer a.free(u_miss);
+    defer fsopen.deleteRelTreeBestEffort(a, u_miss);
+    try std.testing.expectError(
+        error.InvalidAsset,
+        extractAndVerifySourceArchiveAgainstOdb(a, io, miss_tar, "source archive", u_miss, stage_abs, pkg_abs, repo_abs, ".", .{}, .{}, null),
+    );
+
+    // 3. Archive with rewritten bytes (simulating `.gitattributes` `export-subst`) fails closed.
+    try tmp.dir.createDirPath(io, "rewritten");
+    try tmp.dir.writeFile(io, .{ .sub_path = "rewritten/LICENSE", .data = "Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rewritten/quickpack.yaml", .data = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rewritten/needed.txt", .data = "keep-me\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rewritten/subst.txt", .data = "commit=deadbeef\n" });
+    const rew_dir = try std.fmt.allocPrint(a, "{s}/rewritten", .{tmp_abs});
+    defer a.free(rew_dir);
+    const rew_tar = try std.fmt.allocPrint(a, "{s}/demo-rew-source.tar.gz", .{tmp_abs});
+    defer a.free(rew_tar);
+    var mk_rew = try tools.run(a, io, .tar_create, .{ .cwd = .{ .path = rew_dir }, .tool_args = &.{ "-czf", rew_tar, "." } });
+    defer mk_rew.deinit(a);
+    try std.testing.expect(runOk(mk_rew));
+    const u_rew = try std.fmt.allocPrint(a, "{s}/u-rew", .{stage_abs});
+    defer a.free(u_rew);
+    defer fsopen.deleteRelTreeBestEffort(a, u_rew);
+    try std.testing.expectError(
+        error.InvalidAsset,
+        extractAndVerifySourceArchiveAgainstOdb(a, io, rew_tar, "source archive", u_rew, stage_abs, pkg_abs, repo_abs, ".", .{}, .{}, null),
+    );
 }

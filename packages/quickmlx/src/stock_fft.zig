@@ -161,6 +161,8 @@ pub fn planFft(n: i32) ext.Error!FFTPlan {
         }
         return plan;
     } else if (n > MAX_STOCKHAM_FFT_SIZE) {
+        // The padded length would be a power of two that the branch above refuses.
+        if (n > MAX_STOCKHAM_FFT_SIZE * MAX_STOCKHAM_FFT_SIZE / 2) return ext.Error.UnsupportedOperation;
         plan.four_step = true;
         plan.bluestein_n = nextFastN(2 * n - 1);
         return plan;
@@ -2241,6 +2243,18 @@ fn multiUploadBluesteinFft(
     }
 }
 
+/// The four-step kernels keep the position of an element in `int` (`fft/readwrite.h:261-265`, #1681).
+pub const MAX_FOUR_STEP_ELEMENTS: u64 = 1 << 31;
+
+/// The elements a four-step transform goes through. Bluestein pads each row to `bluestein_n`.
+pub fn fourStepElements(plan: FFTPlan, shape: []const i32, axis: usize) u64 {
+    var count: u64 = @intCast(if (plan.bluestein_n > 0) plan.bluestein_n else plan.n);
+    for (shape, 0..) |d, i| {
+        if (i != axis) count *|= @intCast(d);
+    }
+    return count;
+}
+
 /// Stock `four_step_fft` (`mlx/backend/metal/fft.cpp:498-529`).
 fn fourStepFft(
     in_box: *LogicalBox,
@@ -2252,6 +2266,8 @@ fn fourStepFft(
     plan: FFTPlan,
     reuse_out: ?*LogicalBox,
 ) ext.Error!*LogicalBox {
+    // Before the passes, because each one allocates an array of this size.
+    try op_contract.checkCount(fourStepElements(plan, out_shape, axis), MAX_FOUR_STEP_ELEMENTS);
     if (plan.bluestein_n == -1) {
         const temp_shape = if (real and inverse) out_shape else in_box.meta().shapeSlice();
         const step0 = FourStepParams{ .required = true, .first_step = true, .n1 = plan.n1, .n2 = plan.n2 };
@@ -2445,7 +2461,7 @@ fn fftOpAlloc(
     const threadgroup_mem_size: i32 = nextPowerOf2(threadgroup_batch_size * fft_size);
     std.debug.assert(threadgroup_mem_size <= MAX_STOCKHAM_FFT_SIZE);
 
-    var batch_size: i32 = @divTrunc(total_batch_size + threadgroup_batch_size - 1, threadgroup_batch_size);
+    var batch_size = std.math.divCeil(i32, total_batch_size, threadgroup_batch_size) catch unreachable;
     if (real and !four_step_params.required) {
         batch_size = @divTrunc(batch_size + 1, 2);
     }

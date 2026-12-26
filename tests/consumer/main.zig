@@ -75,7 +75,7 @@ test "B-T4 consumer dep.module embeds all precompiled metal_units entries on mac
     try std.testing.expect(expected >= 11);
     for (qs.metal_units.units) |u| {
         if (u.aot != .precompiled) continue;
-        const bytes = qs.backend.metal.precompiledMetallibBytes(u.name) orelse return error.MissingConsumerPrecompiledMetallib;
+        const bytes = qs.precompiled_catalog.precompiledMetallibBytes(u.name) orelse return error.MissingConsumerPrecompiledMetallib;
         try std.testing.expect(std.mem.startsWith(u8, bytes, "MTLB"));
     }
 }

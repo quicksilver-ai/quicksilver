@@ -593,7 +593,10 @@ pub const ShardedSafetensors = struct {
     /// 2. Otherwise falls back to `<dir_path>/model.safetensors`.
     /// 3. Otherwise scans `<dir_path>` for a single `*.safetensors` file (rejecting ambiguous
     ///    multi-file directories missing an index file with `Error.InvalidShape`).
+    ///
+    /// A missing or damaged weight file is named in `lastWeightError()`.
     pub fn openDir(allocator: Allocator, ctx: *root.Context, dir_path: []const u8) Error!ShardedSafetensors {
+        clearWeightDiag();
         if (dir_path.len == 0 or std.mem.indexOfScalar(u8, dir_path, 0) != null) {
             return Error.InvalidShape;
         }
@@ -817,9 +820,15 @@ pub const ShardedSafetensors = struct {
         for (unique_names.items, 0..) |shard_name, i| {
             const shard_path = try joinDirFile(allocator, dir_path, shard_name);
             defer allocator.free(shard_path);
-            const f = (try openShardFileIfExists(allocator, shard_path)) orelse return Error.BufferWrapFailed;
+            const f = (try openShardFileIfExists(allocator, shard_path)) orelse {
+                setWeightDiag("weight file '{s}' is missing", .{shard_name});
+                return Error.BufferWrapFailed;
+            };
             open_files.appendAssumeCapacity(f);
-            if (f.size < 8) return Error.InvalidShape;
+            if (f.size < 8) {
+                setWeightDiag("weight file '{s}' is not complete", .{shard_name});
+                return Error.InvalidShape;
+            }
             const raw_sz = effectiveShardSize(i, @as(u64, f.size));
             const rounded_sz = types.alignUpChecked(raw_sz, host_page) orelse return Error.MemoryBudgetExceeded;
             sizes.appendAssumeCapacity(rounded_sz);
@@ -846,10 +855,13 @@ pub const ShardedSafetensors = struct {
         defer mapped_slices.deinit(allocator);
         mapped_slices.ensureTotalCapacity(allocator, open_files.items.len) catch return Error.OutOfMemory;
 
-        for (open_files.items) |*f| {
+        for (open_files.items, unique_names.items) |*f, shard_name| {
             var mapped = try mapOpenedShardFile(f, f.size);
             errdefer mapped.close();
-            var sf = try SafetensorsFile.parseBuffer(allocator, mapped.data, true);
+            var sf = SafetensorsFile.parseBuffer(allocator, mapped.data, true) catch |err| {
+                if (err != Error.OutOfMemory) setWeightDiag("weight file '{s}' is not complete or not valid", .{shard_name});
+                return err;
+            };
             mapped.data = &.{};
             sf.admission = .admitted;
             sf.ctx = ctx;
@@ -870,7 +882,10 @@ pub const ShardedSafetensors = struct {
             const tensor_name = kv.key_ptr.*;
             const shard_name = kv.value_ptr.string;
             const shard_idx = shard_name_to_idx.get(shard_name) orelse return Error.InvalidShape;
-            const meta = shards_list.items[shard_idx].getMeta(tensor_name) orelse return Error.InvalidShape;
+            const meta = shards_list.items[shard_idx].getMeta(tensor_name) orelse {
+                setWeightDiag("weight file '{s}' has no tensor '{s}'", .{ shard_name, tensor_name });
+                return Error.InvalidShape;
+            };
 
             const gop = idx.getOrPut(allocator, meta.name) catch return Error.OutOfMemory;
             if (gop.found_existing) return Error.InvalidShape;
@@ -1638,6 +1653,23 @@ test "weights: ShardedSafetensors.openDir (indexed, model.safetensors, single *.
     const empty_dir = try std.fmt.allocPrint(alloc, "{s}/empty_dir", .{root_dir});
     defer alloc.free(empty_dir);
     try std.testing.expectError(Error.BufferWrapFailed, ShardedSafetensors.openDir(alloc, &mock_ctx, empty_dir));
+
+    // 7. #1800: the error names the weight file that is wrong, and the next open forgets it.
+    const shard_2 = "sharded/model-00002-of-00002.safetensors";
+    for ([_]struct { data: ?[]const u8, err: Error, text: []const u8 }{
+        .{ .data = null, .err = Error.BufferWrapFailed, .text = "weight file 'model-00002-of-00002.safetensors' is missing" },
+        .{ .data = buf_b[0..4], .err = Error.InvalidShape, .text = "weight file 'model-00002-of-00002.safetensors' is not complete" },
+        .{ .data = buf_b[0 .. buf_b.len - 1], .err = Error.InvalidShape, .text = "weight file 'model-00002-of-00002.safetensors' is not complete or not valid" },
+        .{ .data = buf_a, .err = Error.InvalidShape, .text = "weight file 'model-00002-of-00002.safetensors' has no tensor 'layer1.w'" },
+    }) |c| {
+        try tmp.dir.deleteFile(std.testing.io, shard_2);
+        if (c.data) |d| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = shard_2, .data = d });
+        try std.testing.expectError(c.err, ShardedSafetensors.openDir(alloc, &mock_ctx, sharded_dir));
+        try std.testing.expectEqualStrings(c.text, lastWeightError());
+        if (c.data == null) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = shard_2, .data = buf_b });
+    }
+    try std.testing.expectError(Error.BufferWrapFailed, ShardedSafetensors.openDir(alloc, &mock_ctx, empty_dir));
+    try std.testing.expectEqualStrings("", lastWeightError());
 }
 
 test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {

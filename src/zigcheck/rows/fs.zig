@@ -1327,17 +1327,17 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.openModelDir" },
+                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "ModelDir.open" },
                 .name = "typed",
                 .count = 1,
-                .reason = "caller-supplied model directory anchor for tokenizer.json",
+                .reason = "caller-supplied model directory anchor for the tokenizer, the chat templates and the special tokens",
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.openModelDir" },
+                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "ModelDir.fillSpecialTokens" },
                 .name = "entry",
                 .count = 1,
-                .reason = "single-component tokenizer.json inside model directory (supports HF Hub snapshot blob symlinks)",
+                .reason = "whether a single-component tokenizer.json exists inside model directory",
                 .remover = "none: audited entry source",
             },
             .{
@@ -1350,15 +1350,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.openFileForModelDir" },
                 .name = "typed",
-                .count = 2,
-                .reason = "caller-supplied --chat-template file and model directory anchor for special tokens (allowlist-verified at load)",
-                .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.openModelDir" },
-                .name = "typed",
                 .count = 1,
-                .reason = "caller-supplied model directory anchor for chat template and tokenizer config",
+                .reason = "caller-supplied --chat-template file (allowlist-verified at load)",
                 .remover = "none: audited typed source",
             },
             .{
@@ -1372,7 +1365,7 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "readOptionalEntry" },
                 .name = "entry",
                 .count = 1,
-                .reason = "single-component chat_template.jinja / tokenizer_config.json / special_tokens_map.json inside model directory (supports HF Hub snapshot blob symlinks)",
+                .reason = "single-component tokenizer.json / chat_template.jinja / tokenizer_config.json / special_tokens_map.json inside model directory (supports HF Hub snapshot blob symlinks)",
                 .remover = "none: audited entry source",
             },
             .{
@@ -3126,6 +3119,13 @@ pub const rows = [_]Row{
                 .remover = "none: test file top-level extern decl",
             },
             .{
+                .site = .{ .path = "packages/quickllm/src/residency_hold_tests.zig", .decl = "usleep" },
+                .name = "usleep",
+                .count = 1,
+                .reason = "test-only extern usleep for concurrency scheduling",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
                 .site = .{ .path = "packages/quickmlx/test/residency_hold_tests.zig", .decl = "usleep" },
                 .name = "usleep",
                 .count = 1,
@@ -3315,12 +3315,12 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // +4 Darwin pthread QoS override externs in PipelineCache for single-flight bg->fg promotion;
     // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351;
     // +1 qs_gpu_test_before_each, the hook of the GPU test runner;
-    // +4 usleep and pthread externs: the residency tests are two files and a shared fake backend, #1644).
+    // +5 usleep and pthread externs: the residency tests are three files and a shared fake backend, #1644).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 45), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 46), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

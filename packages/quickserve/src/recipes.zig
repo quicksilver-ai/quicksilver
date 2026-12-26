@@ -334,7 +334,7 @@ pub fn loadServeRecipeSetWithEmbeddedDetail(
     var failed_path: ?[]u8 = null;
     defer if (failed_path) |fp| allocator.free(fp);
 
-    return qd.loadRecipesLayered(allocator, io, embedded, pkg_slice, proj_slice, "serve", conflict_out, detail_out, &failed_path) catch |err| {
+    var rset = qd.loadRecipesLayered(allocator, io, embedded, pkg_slice, proj_slice, "serve", conflict_out, detail_out, &failed_path) catch |err| {
         if (detail_out) |slot| {
             if (slot.* == null) {
                 slot.* = failed_path;
@@ -343,6 +343,29 @@ pub fn loadServeRecipeSetWithEmbeddedDetail(
         }
         return err;
     };
+    errdefer rset.deinit(allocator);
+
+    if (warn_writer) |w| {
+        if (engine_pkg_dir) |ed| {
+            if (embedded.len == 0) {
+                var has_pkg_recipe = false;
+                for (rset.recipes) |r| {
+                    if (r.source == .package) {
+                        has_pkg_recipe = true;
+                        break;
+                    }
+                }
+                if (!has_pkg_recipe) {
+                    if (rset.recipes.len == 0) {
+                        w.print("qsrv: engine package '{s}' contains no recipes; using engine defaults\n", .{ed}) catch {};
+                    } else {
+                        w.print("qsrv: engine package '{s}' contains no recipes; using project recipes\n", .{ed}) catch {};
+                    }
+                }
+            }
+        }
+    }
+    return rset;
 }
 
 /// Load embedded builtin package recipes (when non-empty), `<engine_pkg_dir>/recipes/<backend>/`,

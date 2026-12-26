@@ -576,15 +576,16 @@ fn checkMetalFpContractPolicy(
     }
     std.debug.print("[zero-overhead] PASS (metal-air-mlx-safe): mlx_safe emits FMA + strict fdiv; precise keeps separate fmul+fadd\n", .{});
 
-    // Compiled Metal 4.0 AIR proof for `src/metal/qs_nonfinite.h` under BOTH `.mlx_safe`
-    // (`MTLMathModeSafe`) and `.fast` (`-fmetal-math-mode=fast`): 0 warnings, 0 allocas,
-    // 0 NaN-dropping `fast_fmax`/`fast_fmin`, and integer/simd_any guards preserved.
+    // Compiled Metal 4.0 AIR proof for `src/metal/qs_nonfinite.h` under `.precise`, `.mlx_safe`
+    // (`MTLMathModeSafe`), and `.fast` (`-fmetal-math-mode=fast`): 0 warnings, 0 allocas,
+    // 0 NaN-dropping `fast_fmax`/`fast_fmin`, and integer/safe-select/simd_any guards preserved.
     const NfCase = struct {
         label: []const u8,
         mode: fusion.contract.MathMode,
         ll_name: []const u8,
     };
     for ([_]NfCase{
+        .{ .label = "precise", .mode = .precise, .ll_name = "zo_nonfinite_precise_air.ll" },
         .{ .label = "mlx_safe", .mode = .mlx_safe, .ll_name = "zo_nonfinite_mlx_safe_air.ll" },
         .{ .label = "fast", .mode = .fast, .ll_name = "zo_nonfinite_fast_air.ll" },
     }) |tc| {
@@ -593,9 +594,9 @@ fn checkMetalFpContractPolicy(
         try compileMetalAir(allocator, io, metal_bin, sdk_path, "metal4.0", tc.mode, true, false, p_nf, ll_nf);
         const ir_nf = try cwd.readFileAlloc(io, ll_nf, allocator, .limited(4 * 1024 * 1024));
         defer allocator.free(ir_nf);
-        try verifyNonfiniteAirIr(ir_nf, tc.label);
+        try verifyNonfiniteAirIr(ir_nf, tc.label, tc.mode != .fast);
     }
-    std.debug.print("[zero-overhead] PASS (metal4-nonfinite-air): qs_nonfinite.h verified under Metal 4.0 mlx_safe & fast (0 allocas, 0 fast_fmax/fast_fmin, bit guards preserved)\n", .{});
+    std.debug.print("[zero-overhead] PASS (metal4-nonfinite-air): qs_nonfinite.h verified under Metal 4.0 precise, mlx_safe & fast (0 allocas, 0 fast_fmax/fast_fmin, guards preserved)\n", .{});
 }
 
 fn findFnBodySlice(ir_full: []const u8, fn_name: []const u8) ![]const u8 {
@@ -615,7 +616,67 @@ fn findFnBodySlice(ir_full: []const u8, fn_name: []const u8) ![]const u8 {
     return error.MissingFunctionInIr;
 }
 
-fn verifyNonfiniteAirIr(ir_full: []const u8, label: []const u8) !void {
+fn isZeroFloatLit(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "0.000000e+00") or std.mem.eql(u8, tok, "0.0");
+}
+
+/// Verifies a Metal safe-math float select ReLU guard in AIR:
+///   - `fcmp` MUST carry NO fast-math flags (`nnan`, `ninf`, `fast`, etc.): the predicate token
+///     appears immediately after `fcmp `.
+///   - Only NaN-preserving ReLU forms against `+0.0` are accepted:
+///       * `%c = fcmp ole float %x, 0.0` paired with `select i1 %c, float 0.0, float %x`
+///         (`ole` is false on NaN, so the false arm preserves `%x` verbatim)
+///       * `%c = fcmp ugt float %x, 0.0` paired with `select i1 %c, float %x, float 0.0`
+///         (`ugt` is true on NaN, so the true arm preserves `%x` verbatim)
+fn hasSafeReluFloatSelectGuard(fn_ir: []const u8) bool {
+    var line_it = std.mem.splitScalar(u8, fn_ir, '\n');
+    while (line_it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        const eq = std.mem.indexOf(u8, line, " = fcmp ") orelse continue;
+        const cmp_ssa = std.mem.trim(u8, line[0..eq], " \t");
+        if (cmp_ssa.len == 0 or cmp_ssa[0] != '%') continue;
+
+        const after_fcmp = line[eq + " = fcmp ".len ..];
+        const PredKind = enum { ole, ugt };
+        const pred: PredKind = if (std.mem.startsWith(u8, after_fcmp, "ole float "))
+            .ole
+        else if (std.mem.startsWith(u8, after_fcmp, "ugt float "))
+            .ugt
+        else
+            continue;
+
+        const ops_str = after_fcmp["ole float ".len..];
+        const comma = std.mem.indexOfScalar(u8, ops_str, ',') orelse continue;
+        const x_ssa = std.mem.trim(u8, ops_str[0..comma], " \t");
+        const rhs_end = std.mem.indexOfAny(u8, ops_str[comma + 1 ..], ",;") orelse (ops_str.len - comma - 1);
+        const rhs_tok = std.mem.trim(u8, ops_str[comma + 1 .. comma + 1 + rhs_end], " \t");
+        if (x_ssa.len == 0 or x_ssa[0] != '%' or !isZeroFloatLit(rhs_tok)) continue;
+
+        var sel_it = std.mem.splitScalar(u8, fn_ir, '\n');
+        while (sel_it.next()) |raw_sel| {
+            const sline = std.mem.trim(u8, raw_sel, " \t\r");
+            const seq = std.mem.indexOf(u8, sline, " = select i1 ") orelse continue;
+            const after_sel = sline[seq + " = select i1 ".len ..];
+            if (!std.mem.startsWith(u8, after_sel, cmp_ssa)) continue;
+            const rest0 = after_sel[cmp_ssa.len..];
+            if (!std.mem.startsWith(u8, rest0, ", float ")) continue;
+            const rest1 = rest0[", float ".len..];
+            const c1 = std.mem.indexOf(u8, rest1, ", float ") orelse continue;
+            const true_val = std.mem.trim(u8, rest1[0..c1], " \t");
+            const rest2 = rest1[c1 + ", float ".len ..];
+            const end2 = std.mem.indexOfAny(u8, rest2, ",;") orelse rest2.len;
+            const false_val = std.mem.trim(u8, rest2[0..end2], " \t");
+            const ok = switch (pred) {
+                .ole => isZeroFloatLit(true_val) and std.mem.eql(u8, false_val, x_ssa),
+                .ugt => std.mem.eql(u8, true_val, x_ssa) and isZeroFloatLit(false_val),
+            };
+            if (ok) return true;
+        }
+    }
+    return false;
+}
+
+fn verifyNonfiniteAirIr(ir_full: []const u8, label: []const u8, is_safe_math: bool) !void {
     if (std.mem.indexOf(u8, ir_full, " alloca ") != null) {
         if (!builtin.is_test) {
             std.debug.print("[zero-overhead] FAIL (metal4-nonfinite-{s}): unexpected alloca in AIR\n", .{label});
@@ -640,9 +701,11 @@ fn verifyNonfiniteAirIr(ir_full: []const u8, label: []const u8) !void {
         "qs_zo_nf_safe_div",
     }) |fn_name| {
         const fn_ir = try findFnBodySlice(ir_full, fn_name);
-        if (std.mem.indexOf(u8, fn_ir, "icmp ") == null) {
+        const has_int_guard = std.mem.indexOf(u8, fn_ir, "icmp ") != null;
+        const has_safe_relu = is_safe_math and std.mem.eql(u8, fn_name, "qs_zo_nf_relu") and hasSafeReluFloatSelectGuard(fn_ir);
+        if (!has_int_guard and !has_safe_relu) {
             if (!builtin.is_test) {
-                std.debug.print("[zero-overhead] FAIL (metal4-nonfinite-{s}): {s} lost integer bit compare:\n{s}\n", .{ label, fn_name, fn_ir });
+                std.debug.print("[zero-overhead] FAIL (metal4-nonfinite-{s}): {s} lost non-finite guard:\n{s}\n", .{ label, fn_name, fn_ir });
             }
             return error.NonfiniteHeaderLostBitGuard;
         }
@@ -1232,27 +1295,68 @@ test "zero-overhead: verifyNonfiniteAirIr catches alloca, fast_fmax folding, and
         \\}
         \\
     ;
-    try verifyNonfiniteAirIr(valid_ir, "unit-valid");
+    try verifyNonfiniteAirIr(valid_ir, "unit-valid-safe", true);
+    try verifyNonfiniteAirIr(valid_ir, "unit-valid-fast", false);
 
     // Mutant 1: private stack alloca fails closed.
     const alloca_ir = try std.mem.replaceOwned(u8, a, valid_ir, "%c = icmp slt i32 0, 1", "%s = alloca i32");
     defer a.free(alloca_ir);
-    try std.testing.expectError(error.UnexpectedAllocaInMetalAir, verifyNonfiniteAirIr(alloca_ir, "unit-alloca"));
+    try std.testing.expectError(error.UnexpectedAllocaInMetalAir, verifyNonfiniteAirIr(alloca_ir, "unit-alloca", true));
 
     // Mutant 2: NaN-dropping @air.fast_fmax fails closed.
     const fmax_ir = try std.mem.replaceOwned(u8, a, valid_ir, "%c = icmp slt i32 0, 1", "%m = call float @air.fast_fmax.f32(float 0.0, float 1.0)");
     defer a.free(fmax_ir);
-    try std.testing.expectError(error.NonfiniteHeaderFoldedToFmax, verifyNonfiniteAirIr(fmax_ir, "unit-fmax"));
+    try std.testing.expectError(error.NonfiniteHeaderFoldedToFmax, verifyNonfiniteAirIr(fmax_ir, "unit-fmax", true));
 
     // Mutant 3: dropped bit compare in scalar helper fails closed.
     const no_icmp_ir = try std.mem.replaceOwned(u8, a, valid_ir, "%c = icmp ult i32 0, 2139095040", "%x = add i32 0, 1");
     defer a.free(no_icmp_ir);
-    try std.testing.expectError(error.NonfiniteHeaderLostBitGuard, verifyNonfiniteAirIr(no_icmp_ir, "unit-no-icmp"));
+    try std.testing.expectError(error.NonfiniteHeaderLostBitGuard, verifyNonfiniteAirIr(no_icmp_ir, "unit-no-icmp", true));
 
     // Mutant 4: dropped @air.simd_any guard fails closed.
     const no_simd_any_ir = try std.mem.replaceOwned(u8, a, valid_ir, "%c = call i1 @air.simd_any(i1 false)", "%x = add i32 0, 1");
     defer a.free(no_simd_any_ir);
-    try std.testing.expectError(error.NonfiniteHeaderLostBitGuard, verifyNonfiniteAirIr(no_simd_any_ir, "unit-no-simd-any"));
+    try std.testing.expectError(error.NonfiniteHeaderLostBitGuard, verifyNonfiniteAirIr(no_simd_any_ir, "unit-no-simd-any", true));
+
+    // Safe-math float select form in qs_zo_nf_relu (`fcmp ole` / `fcmp ugt` with NO fast-math flags):
+    //   - Accepted in safe math (`is_safe_math = true`).
+    //   - Refused in `.fast` (`is_safe_math = false`), where integer bit compare stays required.
+    const safe_relu_ole = try std.mem.replaceOwned(
+        u8,
+        a,
+        valid_ir,
+        "%c = icmp ult i32 0, 2139095040",
+        "%7 = fcmp ole float %6, 0.000000e+00\n  %8 = select i1 %7, float 0.000000e+00, float %6",
+    );
+    defer a.free(safe_relu_ole);
+    try verifyNonfiniteAirIr(safe_relu_ole, "unit-relu-ole-safe", true);
+    try std.testing.expectError(error.NonfiniteHeaderLostBitGuard, verifyNonfiniteAirIr(safe_relu_ole, "unit-relu-ole-fast", false));
+
+    const safe_relu_ugt = try std.mem.replaceOwned(
+        u8,
+        a,
+        valid_ir,
+        "%c = icmp ult i32 0, 2139095040",
+        "%7 = fcmp ugt float %6, 0.000000e+00\n  %8 = select i1 %7, float %6, float 0.000000e+00",
+    );
+    defer a.free(safe_relu_ugt);
+    try verifyNonfiniteAirIr(safe_relu_ugt, "unit-relu-ugt-safe", true);
+    try std.testing.expectError(error.NonfiniteHeaderLostBitGuard, verifyNonfiniteAirIr(safe_relu_ugt, "unit-relu-ugt-fast", false));
+
+    // Negative tests for safe-math float select form:
+    //   - Any fast-math flag (`nnan`, `ninf`, `fast`) MUST be refused even in safe math.
+    //   - Inverted select arms or NaN-dropping predicate (`ogt`) MUST be refused.
+    for ([_][]const u8{
+        "%7 = fcmp nnan ole float %6, 0.000000e+00\n  %8 = select i1 %7, float 0.000000e+00, float %6",
+        "%7 = fcmp ninf ole float %6, 0.000000e+00\n  %8 = select i1 %7, float 0.000000e+00, float %6",
+        "%7 = fcmp fast ole float %6, 0.000000e+00\n  %8 = select i1 %7, float 0.000000e+00, float %6",
+        "%7 = fcmp ole float %6, 0.000000e+00\n  %8 = select i1 %7, float %6, float 0.000000e+00",
+        "%7 = fcmp ogt float %6, 0.000000e+00\n  %8 = select i1 %7, float %6, float 0.000000e+00",
+    }) |bad_relu| {
+        const bad_ir = try std.mem.replaceOwned(u8, a, valid_ir, "%c = icmp ult i32 0, 2139095040", bad_relu);
+        defer a.free(bad_ir);
+        try std.testing.expectError(error.NonfiniteHeaderLostBitGuard, verifyNonfiniteAirIr(bad_ir, "unit-relu-bad", true));
+    }
 }
 
 test "zero-overhead: mutant detector catches identical IR and passes on differing IR" {

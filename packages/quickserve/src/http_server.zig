@@ -26,6 +26,8 @@ pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 32;
 pub const READ_HEADER_BUF_BYTES: usize = 16 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+const MAX_CHUNK_TRAILER_BYTES: usize = READ_HEADER_BUF_BYTES;
 
 pub const ServerConfig = struct {
     host: []const u8 = DEFAULT_HOST,
@@ -483,16 +485,11 @@ pub const HttpServer = struct {
             var req = http_srv.receiveHead() catch |err| switch (err) {
                 error.HttpConnectionClosing => return,
                 error.HttpHeadersOversize => {
-                    const body = "{\"error\":{\"message\":\"headers too large\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}\n";
-                    sw.interface.print(
-                        "HTTP/1.1 431 Request Header Fields Too Large\r\n" ++
-                            "content-type: application/json\r\n" ++
-                            "connection: close\r\n" ++
-                            "content-length: {d}\r\n\r\n{s}",
-                        .{ body.len, body },
-                    ) catch {};
-                    sw.interface.flush() catch {};
-                    gracefulHalfClose(fd);
+                    sendHeadErrorAndClose(&sw.interface, fd, "431 Request Header Fields Too Large", "headers too large");
+                    return;
+                },
+                error.HttpHeadersInvalid => {
+                    sendHeadErrorAndClose(&sw.interface, fd, "400 Bad Request", "malformed HTTP request");
                     return;
                 },
                 else => return,
@@ -661,7 +658,7 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
+            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
             openai.handleTokenize(req, arena, self.tok, body);
             return;
         }
@@ -676,7 +673,7 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
+            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
             var comp_diag = diag_ctx;
             comp_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
             openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(client_fd), comp_diag, self.config.prompt_logits_dump_enabled);
@@ -705,7 +702,7 @@ pub const HttpServer = struct {
                     return;
                 },
             };
-            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
+            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
             var chat_diag = diag_ctx;
             chat_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
             chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(client_fd), chat_diag);
@@ -744,22 +741,47 @@ fn verifyBearerAuth(auth_header: ?[]const u8, expected_key: []const u8) bool {
 
 const BodyReadError = error{
     PayloadTooLarge,
+    BadRequest,
     ExpectationFailed,
     ReadFailed,
     OutOfMemory,
 };
+
+fn sendHeadErrorAndClose(w: *std.Io.Writer, fd: std.posix.fd_t, status_line: []const u8, message: []const u8) void {
+    var body_buf: [256]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_buf,
+        "{{\"error\":{{\"message\":\"{s}\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}}}\n",
+        .{message},
+    ) catch return;
+    w.print(
+        "HTTP/1.1 {s}\r\n" ++
+            "content-type: application/json\r\n" ++
+            "connection: close\r\n" ++
+            "content-length: {d}\r\n\r\n{s}",
+        .{ status_line, body.len, body },
+    ) catch {};
+    w.flush() catch {};
+    gracefulHalfClose(fd);
+}
 
 fn readBodyOrRespond(
     req: *std.http.Server.Request,
     arena: Allocator,
     content_length: ?u64,
     max_body_bytes: usize,
+    client_fd: std.posix.fd_t,
 ) ?[]u8 {
     return readBodyBounded(req, arena, content_length, max_body_bytes) catch |err| {
         switch (err) {
             error.PayloadTooLarge => openai.respondError(req, arena, .{
                 .status = .payload_too_large,
                 .message = "request body exceeds max_body_bytes limit",
+                .err_type = "invalid_request_error",
+            }),
+            error.BadRequest => openai.respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "malformed HTTP request body",
                 .err_type = "invalid_request_error",
             }),
             error.ExpectationFailed => openai.respondError(req, arena, .{
@@ -778,8 +800,163 @@ fn readBodyOrRespond(
                 .err_type = "invalid_request_error",
             }),
         }
+        gracefulHalfClose(client_fd);
         return null;
     };
+}
+
+/// Single-owner bounded hex chunk-size line reader (RFC 9112 §7.1).
+/// Rejects non-hex digits, empty size lines, bare LF, and oversized lines with `BadRequest`,
+/// and checks integer overflow and `max_remaining` before any chunk payload is read (`PayloadTooLarge`).
+fn readBoundedChunkSize(in: *std.Io.Reader, max_remaining: u64) BodyReadError!u64 {
+    const State = enum { digits, ows_or_semi, ext, cr };
+    var state: State = .digits;
+    var saw_digit = false;
+    var overflowed = false;
+    var chunk_len: u64 = 0;
+    var line_len: usize = 0;
+
+    while (true) {
+        const b = in.takeByte() catch |err| switch (err) {
+            error.EndOfStream, error.ReadFailed => return error.ReadFailed,
+        };
+        line_len += 1;
+        if (line_len > MAX_CHUNK_LINE_BYTES) return error.BadRequest;
+
+        switch (state) {
+            .digits => switch (b) {
+                '0'...'9', 'a'...'f', 'A'...'F' => {
+                    const digit: u64 = switch (b) {
+                        '0'...'9' => b - '0',
+                        'a'...'f' => b - 'a' + 10,
+                        'A'...'F' => b - 'A' + 10,
+                        else => unreachable,
+                    };
+                    saw_digit = true;
+                    if (!overflowed) {
+                        if (std.math.mul(u64, chunk_len, 16)) |shifted| {
+                            if (std.math.add(u64, shifted, digit)) |sum| {
+                                chunk_len = sum;
+                            } else |_| overflowed = true;
+                        } else |_| overflowed = true;
+                    }
+                },
+                ' ', '\t' => {
+                    if (!saw_digit) return error.BadRequest;
+                    state = .ows_or_semi;
+                },
+                ';' => {
+                    if (!saw_digit) return error.BadRequest;
+                    state = .ext;
+                },
+                '\r' => {
+                    if (!saw_digit) return error.BadRequest;
+                    state = .cr;
+                },
+                else => return error.BadRequest,
+            },
+            .ows_or_semi => switch (b) {
+                ' ', '\t' => {},
+                ';' => state = .ext,
+                '\r' => state = .cr,
+                else => return error.BadRequest,
+            },
+            .ext => switch (b) {
+                '\r' => state = .cr,
+                '\n' => return error.BadRequest,
+                else => {},
+            },
+            .cr => {
+                if (b != '\n') return error.BadRequest;
+                if (overflowed or chunk_len > max_remaining) return error.PayloadTooLarge;
+                return chunk_len;
+            },
+        }
+    }
+}
+
+fn consumeBoundedTrailers(in: *std.Io.Reader, max_bytes: usize) BodyReadError!void {
+    const State = enum { line_start, line_start_cr, in_header, in_header_cr };
+    var state: State = .line_start;
+    var total: usize = 0;
+
+    while (true) {
+        const b = in.takeByte() catch |err| switch (err) {
+            error.EndOfStream, error.ReadFailed => return error.ReadFailed,
+        };
+        total += 1;
+        if (total > max_bytes) return error.BadRequest;
+
+        switch (state) {
+            .line_start => switch (b) {
+                '\r' => state = .line_start_cr,
+                '\n' => return error.BadRequest,
+                else => state = .in_header,
+            },
+            .line_start_cr => {
+                if (b != '\n') return error.BadRequest;
+                return;
+            },
+            .in_header => switch (b) {
+                '\r' => state = .in_header_cr,
+                '\n' => return error.BadRequest,
+                else => {},
+            },
+            .in_header_cr => {
+                if (b != '\n') return error.BadRequest;
+                state = .line_start;
+            },
+        }
+    }
+}
+
+fn readChunkedBodyBounded(
+    req: *std.http.Server.Request,
+    arena: Allocator,
+    max_body_bytes: usize,
+) BodyReadError![]u8 {
+    errdefer {
+        req.head.keep_alive = false;
+        req.server.reader.state = .closing;
+    }
+
+    const flush_expect = req.head.expect != null;
+    req.writeExpectContinue() catch |err| switch (err) {
+        error.HttpExpectationFailed => {
+            req.head.expect = null;
+            return error.ExpectationFailed;
+        },
+        else => return error.ReadFailed,
+    };
+    if (flush_expect) {
+        req.server.out.flush() catch return error.ReadFailed;
+    }
+
+    const in = req.server.reader.in;
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+
+    while (true) {
+        const remaining_budget: u64 = @intCast(max_body_bytes - out.items.len);
+        const chunk_len = try readBoundedChunkSize(in, remaining_budget);
+        if (chunk_len == 0) {
+            try consumeBoundedTrailers(in, MAX_CHUNK_TRAILER_BYTES);
+            req.server.reader.state = .ready;
+            return out.items;
+        }
+
+        var rem: usize = @intCast(chunk_len);
+        while (rem > 0) {
+            const want = @min(rem, buf.len);
+            const n = in.readSliceShort(buf[0..want]) catch return error.ReadFailed;
+            if (n == 0) return error.ReadFailed;
+            try out.appendSlice(arena, buf[0..n]);
+            rem -= n;
+        }
+
+        const crlf = in.takeArray(2) catch return error.ReadFailed;
+        if (crlf[0] != '\r' or crlf[1] != '\n') return error.BadRequest;
+    }
 }
 
 fn readBodyBounded(
@@ -788,6 +965,21 @@ fn readBodyBounded(
     content_length: ?u64,
     max_body_bytes: usize,
 ) BodyReadError![]u8 {
+    const transfer_encoding = req.head.transfer_encoding;
+    if (transfer_encoding == .chunked) {
+        if (content_length != null) {
+            req.head.keep_alive = false;
+            req.server.reader.state = .closing;
+            return error.BadRequest;
+        }
+        return readChunkedBodyBounded(req, arena, max_body_bytes);
+    }
+    if (transfer_encoding != .none) {
+        req.head.keep_alive = false;
+        req.server.reader.state = .closing;
+        return error.BadRequest;
+    }
+
     if (content_length) |cl| {
         if (cl > max_body_bytes) {
             req.head.keep_alive = false;
@@ -815,7 +1007,7 @@ fn readBodyBounded(
     while (true) {
         const n = body_reader.readSliceShort(&chunk) catch return error.ReadFailed;
         if (n == 0) break;
-        if (out.items.len + n > max_body_bytes) {
+        if (n > max_body_bytes - out.items.len) {
             req.head.keep_alive = false;
             return error.PayloadTooLarge;
         }

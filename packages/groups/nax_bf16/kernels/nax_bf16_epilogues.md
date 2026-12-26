@@ -58,7 +58,7 @@ The input is the fp32 cooperative tensor `cT` in the store slot; the type pair i
 
 - Math mode: follows the `nax_bf16` graph tag (`fast_lossless` -> `fast`).
 - `NaxBf16ResidualAddStore` and `NaxBf16BiasAddStore` add in fp32 (`cT[i] + float(residual)`) and round once to BF16 with `qs_f32_to_nbf16`. On a full tile the residual hook loads `residual` and stores `y_out` with cooperative tensors, and the bias hook stores `y_out` with a cooperative tensor; on an edge tile both write per element.
-- `NaxBf16SiluStore` converts the fp32 accumulator to BF16 first (`qs_f32_to_nbf16`), then applies `qs_silu_mlx_bf16` (the MLX per-operation BF16 SiLU), giving `bf16(silu(bf16(acc)))`. A GPU test in `src/gpu_tests/fusion_nax_bf16.zig` checks the interior path against the edge path and MLX bit for bit.
+- `NaxBf16SiluStore` converts the fp32 accumulator to BF16 first (`qs_f32_to_nbf16`), then applies `qs_silu_mlx_bf16` (the MLX per-operation BF16 SiLU), giving `bf16(silu(bf16(acc)))`. A GPU test in `packages/groups/nax_bf16/test/gpu/fusion_nax_bf16.zig` checks the interior path against the edge path and MLX bit for bit.
 - The zero-overhead proof `metal4-air-nax-bf16-q4-g64-residual` compares generated and hand-written AIR with this store hook.
 
 ## Limits

@@ -33,6 +33,7 @@ scripts/ci/run-test scripts/test-qpk-unknown-device-prompt.py "$qpk"
 scripts/ci/run-test scripts/test-qpk-build-prompt.py "$qpk"
 scripts/ci/run-test scripts/test-qpk-global-store.py "$qpk"
 scripts/ci/run-test scripts/test-qpk-build-mode.py "$qpk"
+scripts/ci/run-test scripts/check-skill-docs.py
 scripts/ci/run-test scripts/test-qpk-sources.py
 scripts/ci/run-test scripts/test-qpk-publish-release.py "$qpk"
 python3 packages/quickpack/src/gc_test.py "$qpk"

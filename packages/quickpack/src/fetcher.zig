@@ -2520,13 +2520,30 @@ fn extractArchiveRootInStagingWithLimits(
         skip_paranoid_scan,
         false,
         .{},
+        null,
     );
 }
 
+/// Fine-grained rejection reason reported by `validateMembersWithLimitsAndPolicy`
+/// so callers (e.g. `publish_release.verifySuppliedSourceArchive`) can emit exact diagnostics
+/// without duplicating tar-listing validation (#1753).
+pub const ArchiveRejectKind = enum {
+    none,
+    forbidden_entry_type,
+    forbidden_mode_bits,
+    absolute_member,
+    unsafe_member,
+    duplicate_member,
+    git_metadata,
+    empty_archive,
+    listing_mismatch,
+    limits_exceeded,
+};
+
 /// Single hardened archive validation + private-staging extraction owner shared by
-/// `qpk install` and `qpk publish --asset`/`--check` (#1641).
+/// `qpk install` and `qpk publish --asset`/`--check`/`--source-archive` (#1641, #1753).
 /// Enforces entry limits, uncompressed byte limits, traversal/duplicate/malformed-line refusal,
-/// setuid/setgid refusal, optional strict symlink refusal (`strict_release`), `.git` stripping,
+/// setuid/setgid/sticky refusal, strict symlink refusal (`strict_release`), `.git` refusal/stripping,
 /// and optional paranoid scan.
 pub fn extractVerifiedTarballToDir(
     allocator: Allocator,
@@ -2537,7 +2554,7 @@ pub fn extractVerifiedTarballToDir(
     staging_parent: []const u8,
     tool_env: tools.EnvLookup,
 ) FetchError![64]u8 {
-    return extractArchiveRootInStagingWithLimitsAndEnv(
+    return extractVerifiedTarballToDirWithLimitsAndDiag(
         allocator,
         io,
         archive_path,
@@ -2545,9 +2562,34 @@ pub fn extractVerifiedTarballToDir(
         pkg_label,
         staging_parent,
         .{},
+        tool_env,
+        null,
+    );
+}
+
+pub fn extractVerifiedTarballToDirWithLimitsAndDiag(
+    allocator: Allocator,
+    io: std.Io,
+    archive_path: []const u8,
+    dest_dir: []const u8,
+    pkg_label: []const u8,
+    staging_parent: []const u8,
+    limits: ArchiveLimits,
+    tool_env: tools.EnvLookup,
+    reject_out: ?*ArchiveRejectKind,
+) FetchError![64]u8 {
+    return extractArchiveRootInStagingWithLimitsAndEnv(
+        allocator,
+        io,
+        archive_path,
+        dest_dir,
+        pkg_label,
+        staging_parent,
+        limits,
         true,
         true,
         tool_env,
+        reject_out,
     );
 }
 
@@ -2562,10 +2604,11 @@ fn extractArchiveRootInStagingWithLimitsAndEnv(
     skip_paranoid_scan: bool,
     strict_release: bool,
     tool_env: tools.EnvLookup,
+    reject_out: ?*ArchiveRejectKind,
 ) FetchError![64]u8 {
     const kind = detectArchiveKind(archive_path) orelse return FetchError.UnsupportedArchive;
 
-    try validateArchiveWithLimitsAndPolicy(allocator, io, archive_path, kind == .zip, limits, strict_release, tool_env);
+    try validateArchiveWithLimitsAndPolicy(allocator, io, archive_path, kind == .zip, limits, strict_release, tool_env, reject_out);
     defer pruneEmptyDir(allocator, staging_parent);
     const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "relarc", dep_name);
     defer allocator.free(stage_dir);
@@ -4096,6 +4139,7 @@ pub fn installDepWithOptions(
                                 sel.is_prebuilt,
                                 sel.is_prebuilt,
                                 options.tool_env,
+                                null,
                             );
                             if (sel.is_prebuilt) {
                                 // Gate 3 (#1641): manifest-bound binary allowlist + archive `package.kind`
@@ -4175,6 +4219,7 @@ pub fn installDepWithOptions(
                                         false,
                                         false,
                                         options.tool_env,
+                                        null,
                                     );
                                 }
                             } else {
@@ -7204,7 +7249,7 @@ pub fn validateArchiveWithLimits(a: Allocator, io: std.Io, path: []const u8, zip
 }
 
 pub fn validateArchiveWithLimitsAndEnv(a: Allocator, io: std.Io, path: []const u8, zip: bool, limits: ArchiveLimits, tool_env: tools.EnvLookup) FetchError!void {
-    return validateArchiveWithLimitsAndPolicy(a, io, path, zip, limits, false, tool_env);
+    return validateArchiveWithLimitsAndPolicy(a, io, path, zip, limits, false, tool_env, null);
 }
 
 fn validateArchiveWithLimitsAndPolicy(
@@ -7215,24 +7260,39 @@ fn validateArchiveWithLimitsAndPolicy(
     limits: ArchiveLimits,
     strict_release: bool,
     tool_env: tools.EnvLookup,
+    reject_out: ?*ArchiveRejectKind,
 ) FetchError!void {
-    if (path.len == 0 or path[0] == '-') return error.PathEscape;
+    if (reject_out) |ro| ro.* = .none;
+    if (path.len == 0 or path[0] == '-') {
+        if (reject_out) |ro| ro.* = .unsafe_member;
+        return error.PathEscape;
+    }
     const purpose: tools.Purpose = if (zip) .zip_list else .tar_list;
-    var names_res = try tools.run(a, io, purpose, .{
+    var names_res = tools.run(a, io, purpose, .{
         .archive_path = path,
         .archive_verbose = false,
         .max_entries = limits.max_entries,
         .env_lookup = tool_env,
-    });
+    }) catch |err| {
+        if (err == error.ArchiveTooLarge) {
+            if (reject_out) |ro| ro.* = .limits_exceeded;
+        }
+        return err;
+    };
     defer names_res.deinit(a);
-    var listing_res = try tools.run(a, io, purpose, .{
+    var listing_res = tools.run(a, io, purpose, .{
         .archive_path = path,
         .archive_verbose = true,
         .max_entries = limits.max_entries,
         .env_lookup = tool_env,
-    });
+    }) catch |err| {
+        if (err == error.ArchiveTooLarge) {
+            if (reject_out) |ro| ro.* = .limits_exceeded;
+        }
+        return err;
+    };
     defer listing_res.deinit(a);
-    try validateMembersWithLimitsAndPolicy(a, names_res.stdout, listing_res.stdout, zip, limits, strict_release);
+    try validateMembersWithLimitsAndPolicyDiag(a, names_res.stdout, listing_res.stdout, zip, limits, strict_release, reject_out);
 }
 
 fn validateMembers(a: Allocator, names: []const u8, listing: []const u8, zip: bool) FetchError!void {
@@ -7398,6 +7458,23 @@ fn validateMembersWithLimitsAndPolicy(
     limits: ArchiveLimits,
     strict_release: bool,
 ) FetchError!void {
+    return validateMembersWithLimitsAndPolicyDiag(a, names, listing, zip, limits, strict_release, null);
+}
+
+fn setArchiveReject(reject_out: ?*ArchiveRejectKind, kind: ArchiveRejectKind) void {
+    if (reject_out) |ro| ro.* = kind;
+}
+
+fn validateMembersWithLimitsAndPolicyDiag(
+    a: Allocator,
+    names: []const u8,
+    listing: []const u8,
+    zip: bool,
+    limits: ArchiveLimits,
+    strict_release: bool,
+    reject_out: ?*ArchiveRejectKind,
+) FetchError!void {
+    setArchiveReject(reject_out, .none);
     var entries: std.StringArrayHashMapUnmanaged(u8) = .empty;
     defer entries.deinit(a);
     var total_bytes: u64 = 0;
@@ -7407,38 +7484,97 @@ fn validateMembersWithLimitsAndPolicy(
     while (lines.next()) |line| {
         if (zip and (std.mem.startsWith(u8, line, "Archive:") or
             std.mem.startsWith(u8, line, "Zip file size:") or std.ascii.isDigit(line[0]))) continue;
+        if (strict_release and !zip and line.len < 10) {
+            setArchiveReject(reject_out, .listing_mismatch);
+            return error.PathEscape;
+        }
         const kind = line[0];
-        if (kind != '-' and kind != 'd' and kind != 'l' and !(zip and kind == '?')) return error.PathEscape;
-        if ((zip or strict_release) and kind == 'l') return error.PathEscape;
+        if (kind != '-' and kind != 'd' and kind != 'l' and !(zip and kind == '?')) {
+            setArchiveReject(reject_out, .forbidden_entry_type);
+            return error.PathEscape;
+        }
+        if ((zip or strict_release) and kind == 'l') {
+            setArchiveReject(reject_out, .forbidden_entry_type);
+            return error.PathEscape;
+        }
         // Refuse setuid / setgid / sticky mode bits on strict release tarballs.
         if (strict_release and !zip and line.len >= 10) {
             for (line[1..10]) |mc| {
-                if (mc == 's' or mc == 'S' or mc == 't' or mc == 'T') return error.PathEscape;
+                if (mc == 's' or mc == 'S' or mc == 't' or mc == 'T') {
+                    setArchiveReject(reject_out, .forbidden_mode_bits);
+                    return error.PathEscape;
+                }
             }
         }
-        const raw_name = paths.next() orelse return error.PathEscape;
-        const size = if (zip)
-            (parseZipSize(line) orelse return error.PathEscape)
-        else
-            (parseTarSize(line, raw_name) orelse return error.PathEscape);
-        entry_count += 1;
-        if (entry_count > limits.max_entries) return error.ArchiveTooLarge;
-        total_bytes = std.math.add(u64, total_bytes, size) catch return error.ArchiveTooLarge;
-        if (total_bytes > limits.max_uncompressed_bytes) return error.ArchiveTooLarge;
+        const raw_name = paths.next() orelse {
+            setArchiveReject(reject_out, .listing_mismatch);
+            return error.PathEscape;
+        };
         var name = raw_name;
         while (std.mem.startsWith(u8, name, "./")) name = name[2..];
+        const is_abs = name.len > 0 and name[0] == '/';
         name = std.mem.trimEnd(u8, name, "/");
-        if (kind == 'd' and (name.len == 0 or std.mem.eql(u8, name, "."))) continue;
-        if (!manifest.isSafeRelPath(name) or entries.contains(name)) return error.PathEscape;
-        if (strict_release and manifest.hasGitMetadataSegment(name)) return error.PathEscape;
+        if (is_abs) {
+            setArchiveReject(reject_out, .absolute_member);
+            return error.PathEscape;
+        }
+        const is_root_dir = (kind == 'd' and (name.len == 0 or std.mem.eql(u8, name, ".")));
+        if (!is_root_dir) {
+            if (!manifest.isSafeRelPath(name)) {
+                setArchiveReject(reject_out, .unsafe_member);
+                return error.PathEscape;
+            }
+            if (entries.contains(name)) {
+                setArchiveReject(reject_out, .duplicate_member);
+                return error.PathEscape;
+            }
+            if (strict_release and manifest.hasGitMetadataSegment(name)) {
+                setArchiveReject(reject_out, .git_metadata);
+                return error.PathEscape;
+            }
+        }
+        const size = if (zip)
+            (parseZipSize(line) orelse {
+                setArchiveReject(reject_out, .listing_mismatch);
+                return error.PathEscape;
+            })
+        else
+            (parseTarSize(line, raw_name) orelse {
+                setArchiveReject(reject_out, .listing_mismatch);
+                return error.PathEscape;
+            });
+        entry_count += 1;
+        if (entry_count > limits.max_entries) {
+            setArchiveReject(reject_out, .limits_exceeded);
+            return error.ArchiveTooLarge;
+        }
+        total_bytes = std.math.add(u64, total_bytes, size) catch {
+            setArchiveReject(reject_out, .limits_exceeded);
+            return error.ArchiveTooLarge;
+        };
+        if (total_bytes > limits.max_uncompressed_bytes) {
+            setArchiveReject(reject_out, .limits_exceeded);
+            return error.ArchiveTooLarge;
+        }
+        if (is_root_dir) continue;
         try entries.put(a, name, kind);
     }
-    if (paths.next() != null or entries.count() == 0) return error.PathEscape;
+    if (paths.next() != null) {
+        setArchiveReject(reject_out, .listing_mismatch);
+        return error.PathEscape;
+    }
+    if (entries.count() == 0) {
+        setArchiveReject(reject_out, .empty_archive);
+        return error.PathEscape;
+    }
     var it = entries.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         for (key, 0..) |c, i| {
-            if (c == '/' and (entries.get(key[0..i]) orelse 'd') != 'd') return error.PathEscape;
+            if (c == '/' and (entries.get(key[0..i]) orelse 'd') != 'd') {
+                setArchiveReject(reject_out, .unsafe_member);
+                return error.PathEscape;
+            }
         }
     }
 }

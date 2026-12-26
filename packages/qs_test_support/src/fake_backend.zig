@@ -1,5 +1,5 @@
 //! Fake backend of the residency tests: it records command buffers, residency calls and buffer releases, and can fail or delay
-//! each step. src/residency_hold_tests.zig and packages/quickmlx/test/residency_hold_tests.zig use it.
+//! each step. The residency_hold_tests.zig files of src, packages/quickllm/src and packages/quickmlx/test use it.
 //! It is its own build module, because the core tests must not import quickmlx through `root.zig`.
 
 const std = @import("std");
@@ -49,17 +49,17 @@ pub const FakeBackend = struct {
     pub var g_handler_status: std.atomic.Value(c_int) = .init(0);
     pub var g_hook_calls: std.atomic.Value(u32) = .init(0);
     pub var g_buf_releases: std.atomic.Value(u32) = .init(0);
-    pub var g_residency_adds: std.atomic.Value(u32) = .init(0);
+    var g_residency_adds: std.atomic.Value(u32) = .init(0);
     pub var g_residency_removes: std.atomic.Value(u32) = .init(0);
     pub var g_residency_commits: std.atomic.Value(u32) = .init(0);
     pub var g_residency_dead_touches: std.atomic.Value(u32) = .init(0);
     pub var g_tracked_queue: std.atomic.Value(?*FakeQueue) = .init(null);
     pub var g_cmd_commits: std.atomic.Value(u32) = .init(0);
     pub var g_cmd_waits: std.atomic.Value(u32) = .init(0);
-    pub var g_cmd_releases: std.atomic.Value(u32) = .init(0);
+    var g_cmd_releases: std.atomic.Value(u32) = .init(0);
     pub var g_last_cb: std.atomic.Value(?*FakeCb) = .init(null);
     pub var g_event_val: std.atomic.Value(u64) = .init(0);
-    pub var g_worker_active: std.atomic.Value(bool) = .init(false);
+    var g_worker_active: std.atomic.Value(bool) = .init(false);
 
     var w_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
     var w_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER;
@@ -419,3 +419,23 @@ pub fn sharedFakeFacts() !*qs.DeviceFacts {
     g_fake_facts = f;
     return f;
 }
+
+pub const StepKvTestEnv = struct {
+    facts: *qs.DeviceFacts,
+    ctx: qs.Context,
+    vt: hal.VTable,
+
+    pub fn initInPlace(self: *StepKvTestEnv, allocator: std.mem.Allocator) !void {
+        const facts = try sharedFakeFacts();
+        self.* = .{
+            .facts = facts,
+            .ctx = undefined,
+            .vt = FakeBackend.vt_with_handler,
+        };
+        self.ctx = try qs.Context.initForTest(allocator, &self.vt, self.facts);
+    }
+
+    pub fn deinit(self: *StepKvTestEnv, _: std.mem.Allocator) void {
+        self.ctx.deinit();
+    }
+};

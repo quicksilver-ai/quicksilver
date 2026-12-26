@@ -59,7 +59,7 @@ Output is a BF16 tile.
 
 - Math mode: `nax_bf16` tag with `fast_lossless`, so `fast`.
 - `store_tgp` dequantizes with `metal::fma(q, ws, wb)` in `qs_affine_q4_u32_to_bf16_u4`, `qs_affine_q8_u32x2_to_bf16_u4` and `qs_affine_q2_u32_to_bf16_u4x2` (`packages/groups/common/include/qs_kernel.h`) and rounds once to BF16 with `vec<bfloat, 4>(...)`, that is `w_bf16 = bfloat(fma(float(q), float(scale), float(bias)))`.
-- The GPU tests in `src/gpu_tests/fusion_nax_bf16.zig` check every Q4_G64 graph against an f64 reference built from BF16-rounded weights. Zero-overhead proofs `metal4-air-nax-bf16-q4-g64-residual` and `metal4-air-nax-bf16-narrow-q4-g64-silu` compare generated and hand-written AIR, with a mutant required to differ.
+- The GPU tests in `packages/groups/nax_bf16/test/gpu/fusion_nax_bf16.zig` check every Q4_G64 graph against an f64 reference built from BF16-rounded weights. Zero-overhead proofs `metal4-air-nax-bf16-q4-g64-residual` and `metal4-air-nax-bf16-narrow-q4-g64-silu` compare generated and hand-written AIR, with a mutant required to differ.
 
 ## Limits
 

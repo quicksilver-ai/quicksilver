@@ -10,7 +10,7 @@
 # - Exact Zig test names only (one per line; no wildcards or regexes).
 # - Every entry must correspond to a real `test "..."` in the file its prefix names:
 #   `src.gpu_tests.<area>.test.<name>` is in `src/gpu_tests/<area>.zig`, and
-#   `packages.quickmlx.test.gpu.<area>.test.<name>` is in `packages/quickmlx/test/gpu/<area>.zig`.
+#   `packages.<package>.test.gpu.<area>.test.<name>` is in `packages/<package>/test/gpu/<area>.zig`.
 # - Any skipped test NOT listed here fails the Lane A run.
 
 # Metal 4.0 NAX tests (unsupported on paravirtual / pre-M5 GPUs where supportsNax() == false):
@@ -19,14 +19,14 @@ src.gpu_tests.device_nax.test.gpu: NAX bf16->fp32 accumulator boundary exactness
 src.gpu_tests.device_nax.test.gpu: NAX int8->int32 Q4-G64 accumulator boundary
 src.gpu_tests.device_nax.test.gpu: NAX QMM bfloat store 0-ULP RNE rounding on exact power-of-two grid
 src.gpu_tests.device_nax.test.gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy
-src.gpu_tests.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F + LIN-03 W8A16)
+packages.groups.fusion.test.gpu.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F + LIN-03 W8A16)
 
 # Metal 3 MTLResidencySet tests (unsupported on Apple Paravirtual Apple5 GPU):
 src.gpu_tests.runtime.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits
 packages.quickmlx.test.gpu.residency.test.gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set
 
 # #667 NAX kernel coverage tests (call requireNax; NAX=false on paravirtual / pre-M5 runners):
-src.gpu_tests.device_nax.test.gpu: #667 quickgroup-nax qs_mlx_nax_qmm all 33 remaining Q4/Q2 kernels vs CPU f64
-src.gpu_tests.device_nax.test.gpu: #667 quickgroup-nax qs_mlx_nax_gemm all 81 thin/fused/splitk kernels vs CPU f64
+packages.groups.nax.test.gpu.nax.test.gpu: #667 quickgroup-nax qs_mlx_nax_qmm all 33 remaining Q4/Q2 kernels vs CPU f64
+packages.groups.nax.test.gpu.nax.test.gpu: #667 quickgroup-nax qs_mlx_nax_gemm all 81 thin/fused/splitk kernels vs CPU f64
 src.gpu_tests.matmul.test.gpu: #667 quickgroup-nax qs_q4_g64_gemm_nax_smallm_bf16 and qs_q4_g64_mlx_qmv_nax_bf16 vs CPU f64
-src.gpu_tests.sdpa.test.gpu: #667 quickgroup-nax splitSdpaMlxNax D=64 and D=128 (causal + non-causal, GQA, ragged SK) vs CPU f64
+packages.groups.nax.test.gpu.nax.test.gpu: #667 quickgroup-nax splitSdpaMlxNax D=64 and D=128 (causal + non-causal, GQA, ragged SK) vs CPU f64
