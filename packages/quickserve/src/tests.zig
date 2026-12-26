@@ -3230,6 +3230,7 @@ test "http: /v1/chat/completions maps tools presence to ChatTemplate has_tools" 
 
 comptime {
     _ = @import("recipe_tests.zig");
+    _ = @import("bench_tests.zig");
 }
 
 // ── qsrv Basic Diagnostics (Startup Report & Per-Request Line) Tests ────────
@@ -4055,8 +4056,12 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
         "bench",
         "--model",
         "/models/qwen",
-        "--workloads",
+        "--prompts",
         "/tmp/wl",
+        "--json",
+        "/tmp/out.json",
+        "--sampling",
+        "{\"temperature\":0.6}",
         "--engine",
         "/engines/libq.dylib",
         "--served-model-name",
@@ -4083,7 +4088,9 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
     });
     try std.testing.expect(ok == .bench);
     try std.testing.expectEqualStrings("/models/qwen", ok.bench.serve.model_dir);
-    try std.testing.expectEqualStrings("/tmp/wl", ok.bench.workloads_dir);
+    try std.testing.expectEqualStrings("/tmp/wl", ok.bench.prompts_dir.?);
+    try std.testing.expectEqualStrings("/tmp/out.json", ok.bench.json_path.?);
+    try std.testing.expectEqualStrings("{\"temperature\":0.6}", ok.bench.sampling.?);
     try std.testing.expectEqualStrings("/engines/libq.dylib", ok.bench.serve.engine);
     try std.testing.expectEqualStrings("qwen-served", ok.bench.serve.served_model_name.?);
     try std.testing.expectEqual(@as(u32, 16384), ok.bench.serve.context);
@@ -4093,21 +4100,25 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
     try std.testing.expectEqual(@as(?u64, 8192), ok.bench.serve.memory_budget_mb);
     try std.testing.expectEqual(@as(usize, 2097152), ok.bench.serve.max_body_bytes);
     try std.testing.expect(ok.bench.serve.use_generation_config);
-    try std.testing.expectEqual(qs.bench.WarmupMode.full, ok.bench.warmup);
 
-    // `--warmup full|short|none` accepted on `qsrv bench`, rejected on serve or invalid/duplicate values.
-    const w_full = try qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "full" });
-    try std.testing.expectEqual(qs.bench.WarmupMode.full, w_full.bench.warmup);
-    const w_short = try qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "short" });
-    try std.testing.expectEqual(qs.bench.WarmupMode.short, w_short.bench.warmup);
-    const w_none = try qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "none" });
-    try std.testing.expectEqual(qs.bench.WarmupMode.none, w_none.bench.warmup);
+    // The bench-only flags: duplicates and empty values refused, unknown on serve; the old flags are gone.
+    try std.testing.expectError(error.DuplicateFlag, qs.cli.parseCommand(&.{ "bench", "--prompts", "/a", "--prompts", "/b" }));
+    try std.testing.expectError(error.DuplicateFlag, qs.cli.parseCommand(&.{ "bench", "--json", "a", "--json", "b" }));
+    try std.testing.expectError(error.InvalidValue, qs.cli.parseCommand(&.{ "bench", "--sampling", "" }));
+    try std.testing.expectError(error.MissingValue, qs.cli.parseCommand(&.{ "bench", "--prompts" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "--model", "/m", "--prompts", "/w" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--workloads", "/w" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--warmup", "full" }));
 
-    try std.testing.expectError(error.InvalidValue, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "bogus" }));
-    try std.testing.expectError(error.InvalidValue, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "" }));
-    try std.testing.expectError(error.MissingValue, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup" }));
-    try std.testing.expectError(error.DuplicateFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "short", "--warmup", "none" }));
-    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "--model", "/m", "--warmup", "short" }));
+    // Each run's server child gets every flag except the bench-only ones, in order.
+    const flags = try qs.cli.benchServerFlags(std.testing.allocator, &.{ "--model", "/m", "--prompts", "/w", "--json", "o.json", "--context", "8192", "--sampling", "{}", "--use-generation-config" });
+    defer std.testing.allocator.free(flags);
+    try std.testing.expectEqual(@as(usize, 5), flags.len);
+    try std.testing.expectEqualStrings("--model", flags[0]);
+    try std.testing.expectEqualStrings("/m", flags[1]);
+    try std.testing.expectEqualStrings("--context", flags[2]);
+    try std.testing.expectEqualStrings("8192", flags[3]);
+    try std.testing.expectEqualStrings("--use-generation-config", flags[4]);
 
     // Every non-HTTP serve flag parses identically under both serve and `qsrv bench` (single parser).
     const shared_flags = [_][]const u8{
@@ -4143,29 +4154,25 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
 
     // Also verify --chat-template-variant parses identically under serve and bench.
     const serve_var = try qs.cli.parseCommand(&.{ "--model", "/m", "--chat-template-variant", "tool_use" });
-    const bench_var = try qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--chat-template-variant", "tool_use" });
+    const bench_var = try qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--chat-template-variant", "tool_use" });
     try std.testing.expectEqualDeep(serve_var.serve, bench_var.bench.serve);
 
-    // --workloads is rejected in serve mode.
-    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "--model", "/m", "--workloads", "/w" }));
-
-    // Help works without required flags.
+    // Help works without any flag.
     const help = try qs.cli.parseCommand(&.{ "bench", "--help" });
     try std.testing.expect(help == .bench and help.bench.help);
 
-    // Required flags enforced (`--model` is optional when resolving from qpk #1455).
-    const bench_no_model = try qs.cli.parseCommand(&.{ "bench", "--workloads", "/tmp/wl" });
-    try std.testing.expect(bench_no_model == .bench and !bench_no_model.bench.serve.model_set);
-    try std.testing.expectError(error.MissingWorkloads, qs.cli.parseCommand(&.{ "bench", "--model", "/m" }));
+    // No flag is required: the built-in prompts, bench.json and greedy are the defaults.
+    const bare = try qs.cli.parseCommand(&.{"bench"});
+    try std.testing.expect(bare == .bench and bare.bench.prompts_dir == null and bare.bench.json_path == null and bare.bench.sampling == null);
     try std.testing.expectError(error.ConflictingFlags, qs.cli.parseCommand(&.{
-        "bench", "--model", "/m", "--workloads", "/w", "--chat-template", "a", "--chat-template-variant", "b",
+        "bench", "--model", "/m", "--chat-template", "a", "--chat-template-variant", "b",
     }));
 
-    // HTTP-only flags rejected on `qsrv bench`.
-    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--port", "8080" }));
-    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--host", "0.0.0.0" }));
-    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--api-key", "k" }));
-    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--max-connections", "4" }));
+    // HTTP-only flags rejected on `qsrv bench`: each run's child gets its own loopback port.
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--port", "8080" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--host", "0.0.0.0" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--api-key", "k" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--max-connections", "4" }));
 }
 
 fn sha256HexForTest(bytes: []const u8) [64]u8 {
@@ -4174,7 +4181,7 @@ fn sha256HexForTest(bytes: []const u8) [64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-test "bench.loadWorkloads: enforces SHA256SUMS, missing files, path safety, and greedy temperature=0" {
+test "bench.loadWorkloads: enforces SHA256SUMS, missing files and path safety" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -4212,13 +4219,11 @@ test "bench.loadWorkloads: enforces SHA256SUMS, missing files, path safety, and 
     try std.testing.expectEqualStrings("p01", ws.items[0].prompt_id);
     try std.testing.expectEqualStrings(body_ok, ws.items[0].body);
 
-    // 2. Non-greedy temperature: 1 is rejected.
-    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "hot.json\n" });
-    try std.testing.expectError(error.NonGreedyWorkload, qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg));
-
-    // 3. Omitted temperature is rejected (cannot silently inherit non-zero default).
-    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "notemp.json\n" });
-    try std.testing.expectError(error.NonGreedyWorkload, qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg));
+    // 2-3. A prompt's own sampling fields are accepted: the request rewrite drops them (bench_stream.buildRequestBody).
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "hot.json\nnotemp.json\n" });
+    var ws_hot = try qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg);
+    defer ws_hot.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), ws_hot.items.len);
 
     // 4. Wrong SHA-256 checksum fails closed.
     const bad_sums = "0000000000000000000000000000000000000000000000000000000000000000  p01.json\n";
@@ -4247,513 +4252,6 @@ test "bench.loadWorkloads: enforces SHA256SUMS, missing files, path safety, and 
     try std.testing.expectError(error.EmptyOrderFile, qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg));
 }
 
-test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token parity, cached_tokens refusal, and harness text_sha256" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var fake: FakeEngineState = .{
-        .gpa = gpa,
-        .io = io,
-        .initial_mode = .normal,
-        .context_window = 256,
-        .vocab_size = 512,
-    };
-    g_fake_state = &fake;
-    defer g_fake_state = null;
-
-    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
-        .model_dir = "m",
-        .served_model_name = "bench-model",
-    }, 1700000000, null);
-    defer host.close();
-
-    const EncodeCapture = struct {
-        last_opts: ?qs.EncodeOptions = null,
-        fn encode(ctx: ?*anyopaque, allocator: Allocator, text: []const u8, opts: qs.EncodeOptions) qs.TokenizerError![]u32 {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            self.last_opts = opts;
-            return mockEncode(null, allocator, text, opts);
-        }
-    };
-    var enc_cap: EncodeCapture = .{};
-    var tok = qs.Tokenizer.initMock(.{
-        .ctx = &enc_cap,
-        .encode_fn = EncodeCapture.encode,
-        .token_bytes_fn = mockTokenBytes,
-    });
-    defer tok.deinit();
-
-    const mockRender = struct {
-        fn render(
-            _: ?*anyopaque,
-            a: Allocator,
-            req_json: []const u8,
-            _: bool,
-        ) qs.tokenizer.TemplateRenderError![]u8 {
-            // Deterministic mock render incorporating user content length/bytes.
-            return std.fmt.allocPrint(a, "<user>{s}</user>", .{req_json[0..@min(req_json.len, 24)]}) catch return error.OutOfMemory;
-        }
-    };
-    var chat_tpl = qs.ChatTemplate.initMock(.{ .render_fn = mockRender.render });
-
-    // Prepare a real workloads dir on disk with one greedy chat body.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(dir_path);
-
-    const body = "{\"model\":\"bench-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hello bench\"}],\"temperature\":0,\"seed\":1234,\"max_tokens\":8,\"stream\":true}\n";
-    const body_sum = sha256HexForTest(body);
-    const sums_txt = try std.fmt.allocPrint(gpa, "{s}  p01.json\n", .{body_sum[0..]});
-    defer gpa.free(sums_txt);
-    try tmp.dir.writeFile(io, .{ .sub_path = "p01.json", .data = body });
-    try tmp.dir.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = sums_txt });
-    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "p01.json\n" });
-
-    var workloads = try qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, null);
-    defer workloads.deinit(gpa);
-
-    // 1. Run the same body through HTTP POST /v1/chat/completions to record exact prompt token IDs.
-    var http_prompt_tokens: []u32 = undefined;
-    {
-        var discard_sink = qs.diag.LogSink.discard();
-        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
-            .host = "127.0.0.1",
-            .port = 0,
-            .chat_template = .{ .available = &chat_tpl },
-            .diag_sink = &discard_sink,
-        });
-        const port = srv.boundPort();
-        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
-        defer {
-            srv.stop();
-            srv_thread.join();
-            srv.deinit();
-        }
-        var resp = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", body, null);
-        defer resp.deinit(gpa);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
-        http_prompt_tokens = try gpa.dupe(u32, fake.last_prompt_tokens.?);
-    }
-    defer gpa.free(http_prompt_tokens);
-
-    // 2. Run `bench.runBench` with warmup=true, deterministic BenchStepClock, and FixedFootprint.
-    fake.submit_count.store(0, .release);
-    const BenchStepClock = struct {
-        times: []const i128,
-        idx: std.atomic.Value(usize) = .init(0),
-        fn nowNs(ctx: ?*anyopaque, _: std.Io) i128 {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            const i = self.idx.fetchAdd(1, .monotonic);
-            return self.times[@min(i, self.times.len - 1)];
-        }
-        fn clock(self: *@This()) qs.diag.Clock {
-            return .{ .ctx = self, .now_ns_fn = nowNs };
-        }
-    };
-    const FixedFootprint = struct {
-        fn read(_: ?*anyopaque) qs.diag.Footprint {
-            return .{ .current_bytes = 1073741824, .peak_bytes = 2147483648 }; // 2.00 GiB
-        }
-    };
-    // Warmup consumes 6 clock ticks (t_start, 4 tokens, t_end); measured consumes:
-    // t_start=0s, tok1=2s, tok2=3s, tok3=4s, tok4=5s, t_end(row)=5s, t_end(deinit)=5s.
-    var step_clock: BenchStepClock = .{
-        .times = &.{
-            0,             0,             0,             0,             0,             0, // warmup
-            0,             2_000_000_000, 3_000_000_000, 4_000_000_000, 5_000_000_000, 5_000_000_000,
-            5_000_000_000,
-        },
-    };
-    var log_buf: CaptureLogBuf = .{ .gpa = gpa };
-    defer log_buf.deinit();
-    var diag_sink = log_buf.sink();
-
-    var report = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-        .warmup = .full,
-        .clock = step_clock.clock(),
-        .footprint = .{ .read_fn = FixedFootprint.read },
-        .diag_sink = &diag_sink,
-    }, null);
-    defer report.deinit(gpa);
-
-    // Warmup + measured = 2 submissions, both with cold=true and keep=false, identical prompt IDs to HTTP!
-    try std.testing.expectEqual(@as(u32, 2), fake.submit_count.load(.acquire));
-    try std.testing.expect(fake.last_cache_cold);
-    try std.testing.expect(!fake.last_cache_keep);
-    try std.testing.expectEqualSlices(u32, http_prompt_tokens, fake.last_prompt_tokens.?);
-
-    // Only the measured run wrote a `qsrv: req` line (warmup is unmeasured).
-    const log_text = log_buf.buf.items;
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log_text, "qsrv: req "));
-    try std.testing.expect(std.mem.indexOf(u8, log_text, "route=bench stream=0 ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, log_text, "cached_tokens=0 completion_tokens=4 finish=stop ttft_s=2.00 ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, log_text, "decode_tok_s=1.00 wall_s=5.00 ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, log_text, "peak_bytes=2147483648") != null);
-
-    // Output hash must match `sha256("\x00Hello, world!")` (harness formula with empty reasoning).
-    try std.testing.expectEqual(qs.tokenizer.CHAT_ENCODE_OPTS, enc_cap.last_opts.?);
-    try std.testing.expectEqual(@as(usize, 1), report.rows.len);
-    const expected_hash = "5b46949aadbedb396264fe3eed80cfe647906f1bab038e49ab9c1ebb85cfff15";
-    try std.testing.expectEqualStrings(expected_hash, &qs.bench.outputTextSha256Hex("", "Hello, world!"));
-    try std.testing.expectEqualStrings(expected_hash, &report.rows[0].text_sha256);
-
-    // Format stdout Markdown table and verify title, columns, GiB, hash, and final_peak_bytes.
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    try qs.bench.formatBenchTable(&aw.writer, &report);
-    const table = aw.written();
-    try std.testing.expect(std.mem.indexOf(u8, table, "qsrv bench, in-process, one process") != null);
-    try std.testing.expect(std.mem.indexOf(u8, table, "| Prompt | Prompt tokens | Completion tokens | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory so far (GiB) | text_sha256 |") != null);
-    try std.testing.expect(std.mem.indexOf(u8, table, "| p01 | ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, table, " | 1.00 | 2.00 | 5.00 | - | 2.00 | " ++ expected_hash ++ " |") != null);
-    try std.testing.expect(std.mem.indexOf(u8, table, "final_peak_bytes=2147483648\n") != null);
-
-    // 3. Non-zero cached_tokens on cold bench must fail closed.
-    fake.forced_cached_tokens = 3;
-    defer fake.forced_cached_tokens = 0;
-    var rdiag: qs.bench.LoadDiagnostic = .{};
-    try std.testing.expectError(
-        error.CacheHitOnColdBench,
-        qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-            .warmup = .none,
-            .clock = qs.diag.Clock.monotonic(),
-            .footprint = .{ .read_fn = FixedFootprint.read },
-        }, &rdiag),
-    );
-    try std.testing.expect(std.mem.indexOf(u8, rdiag.message(), "cached_tokens=3") != null);
-
-    // 4. Engine failure midstream must fail closed.
-    fake.forced_cached_tokens = 0;
-    try fake.setMode(.fail_midstream);
-    try std.testing.expectError(
-        error.GenerationFailed,
-        qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-            .warmup = .none,
-            .clock = qs.diag.Clock.monotonic(),
-            .footprint = .{ .read_fn = FixedFootprint.read },
-        }, &rdiag),
-    );
-
-    // 5. Abnormal finish (`cancelled`) must fail closed with error.AbnormalFinish (kills finish check mutant).
-    try fake.setMode(.cancel_finish);
-    try std.testing.expectError(
-        error.AbnormalFinish,
-        qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-            .warmup = .none,
-            .clock = qs.diag.Clock.monotonic(),
-            .footprint = .{ .read_fn = FixedFootprint.read },
-        }, &rdiag),
-    );
-    try std.testing.expect(std.mem.indexOf(u8, rdiag.message(), "finished with 'cancelled'") != null);
-    try fake.setMode(.normal);
-    try fake.expectNoWaitTimeout();
-}
-
-test "bench.runBench: --warmup full|short|none and incremental streaming row flush with text_sha256" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var fake: FakeEngineState = .{
-        .gpa = gpa,
-        .io = io,
-        .context_window = 512,
-        .caps = .{ .owns_tokenizer = false, .owns_template = false },
-    };
-    g_fake_state = &fake;
-    defer g_fake_state = null;
-
-    var verdict: qe.Verdict = .{};
-    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "/models/fake", .served_model_name = "fake" }, 1_700_000_000, &verdict);
-    defer host.close();
-
-    var tok = qs.Tokenizer.initMock(.{
-        .encode_fn = mockEncode,
-        .token_bytes_fn = mockTokenBytes,
-    });
-    defer tok.deinit();
-
-    const MockTpl = struct {
-        fn render(_: ?*anyopaque, allocator: std.mem.Allocator, chat_json: []const u8, _: bool) qs.tokenizer.TemplateRenderError![]u8 {
-            return std.fmt.allocPrint(allocator, "PROMPT:{s}", .{chat_json}) catch return error.OutOfMemory;
-        }
-    };
-    const chat_tpl = qs.ChatTemplate.initMock(.{ .render_fn = MockTpl.render });
-
-    // Buffered writer that only copies into `flushed` when `drain` runs (via `flush()`),
-    // proving each header, row, and footer is explicitly flushed at the right moment.
-    const FlushCaptureWriter = struct {
-        allocator: std.mem.Allocator,
-        flushed: std.ArrayList(u8) = .empty,
-        flush_calls: usize = 0,
-        fail_writes: bool = false,
-        buf: [4096]u8 = undefined,
-        interface: std.Io.Writer = undefined,
-
-        fn init(self: *@This(), allocator: std.mem.Allocator) void {
-            self.* = .{ .allocator = allocator };
-            self.interface = .{
-                .vtable = &.{ .drain = drain },
-                .buffer = &self.buf,
-            };
-        }
-
-        fn deinit(self: *@This()) void {
-            self.flushed.deinit(self.allocator);
-        }
-
-        fn reset(self: *@This()) void {
-            self.flushed.clearRetainingCapacity();
-            self.flush_calls = 0;
-            self.fail_writes = false;
-            self.interface.end = 0;
-        }
-
-        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-            const self: *@This() = @fieldParentPtr("interface", w);
-            if (self.fail_writes) return error.WriteFailed;
-            self.flush_calls += 1;
-            const buffered = w.buffered();
-            if (buffered.len > 0) {
-                self.flushed.appendSlice(self.allocator, buffered) catch return error.WriteFailed;
-                w.end = 0;
-            }
-            var written: usize = 0;
-            if (data.len > 0) {
-                for (data[0 .. data.len - 1]) |chunk| {
-                    self.flushed.appendSlice(self.allocator, chunk) catch return error.WriteFailed;
-                    written += chunk.len;
-                }
-                const last = data[data.len - 1];
-                for (0..splat) |_| {
-                    self.flushed.appendSlice(self.allocator, last) catch return error.WriteFailed;
-                    written += last.len;
-                }
-            }
-            return written;
-        }
-    };
-
-    const SubmitRecorder = struct {
-        allocator: std.mem.Allocator,
-        max_tokens: std.ArrayList(u32) = .empty,
-        prompt_lens: std.ArrayList(u32) = .empty,
-        writer: ?*FlushCaptureWriter = null,
-        flushed_lens_at_submit: std.ArrayList(usize) = .empty,
-        saw_header_at_submit1: bool = false,
-        saw_p01_row_at_submit2: bool = false,
-        saw_p02_row_at_submit2: bool = false,
-        saw_footer_at_submit2: bool = false,
-        refuse_at_submit: ?u32 = null,
-
-        fn deinit(self: *@This()) void {
-            self.max_tokens.deinit(self.allocator);
-            self.prompt_lens.deinit(self.allocator);
-            self.flushed_lens_at_submit.deinit(self.allocator);
-        }
-
-        fn reset(self: *@This()) void {
-            self.max_tokens.clearRetainingCapacity();
-            self.prompt_lens.clearRetainingCapacity();
-            self.flushed_lens_at_submit.clearRetainingCapacity();
-            self.saw_header_at_submit1 = false;
-            self.saw_p01_row_at_submit2 = false;
-            self.saw_p02_row_at_submit2 = false;
-            self.saw_footer_at_submit2 = false;
-            self.refuse_at_submit = null;
-        }
-
-        fn onSubmit(ctx: *anyopaque, submit_idx: u32, prompt_len: u32, max_tokens: u32) ?qe.Verdict {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.max_tokens.append(self.allocator, max_tokens) catch {};
-            self.prompt_lens.append(self.allocator, prompt_len) catch {};
-            if (self.writer) |w| {
-                const text = w.flushed.items;
-                self.flushed_lens_at_submit.append(self.allocator, text.len) catch {};
-                if (submit_idx == 1) {
-                    self.saw_header_at_submit1 = std.mem.indexOf(u8, text, "| Prompt | Prompt tokens |") != null and
-                        std.mem.indexOf(u8, text, "| p01 |") == null;
-                } else if (submit_idx == 2) {
-                    self.saw_p01_row_at_submit2 = std.mem.indexOf(u8, text, "| p01 |") != null and
-                        std.mem.indexOf(u8, text, "5b46949aadbedb396264fe3eed80cfe647906f1bab038e49ab9c1ebb85cfff15") != null;
-                    self.saw_p02_row_at_submit2 = std.mem.indexOf(u8, text, "| p02 |") != null;
-                    self.saw_footer_at_submit2 = std.mem.indexOf(u8, text, "final_peak_bytes=") != null;
-                }
-            }
-            if (self.refuse_at_submit) |target| {
-                if (submit_idx == target) {
-                    return qe.Verdict.refuse(.failed, "simulated mid-bench failure");
-                }
-            }
-            return null;
-        }
-    };
-
-    const FixedFootprint = struct {
-        fn read(_: ?*anyopaque) qs.diag.Footprint {
-            return .{ .current_bytes = 1073741824, .peak_bytes = 2147483648 };
-        }
-    };
-
-    // Two distinct workloads with different lengths and max_tokens (p01: 64, p02: 32).
-    const body1 = "{\"model\":\"fake\",\"messages\":[{\"role\":\"user\",\"content\":\"first\"}],\"temperature\":0,\"max_tokens\":64}";
-    const body2 = "{\"model\":\"fake\",\"messages\":[{\"role\":\"user\",\"content\":\"second longer prompt\"}],\"temperature\":0,\"max_tokens\":32}";
-    var wl_items = [_]qs.bench.WorkloadItem{
-        .{
-            .filename = try gpa.dupe(u8, "p01.json"),
-            .prompt_id = try gpa.dupe(u8, "p01"),
-            .body = try gpa.dupe(u8, body1),
-            .body_sha256 = @splat('0'),
-        },
-        .{
-            .filename = try gpa.dupe(u8, "p02.json"),
-            .prompt_id = try gpa.dupe(u8, "p02"),
-            .body = try gpa.dupe(u8, body2),
-            .body_sha256 = @splat('1'),
-        },
-    };
-    defer for (&wl_items) |*item| item.deinit(gpa);
-    const workloads: qs.bench.WorkloadSet = .{ .items = &wl_items };
-
-    var cap_writer: FlushCaptureWriter = undefined;
-    cap_writer.init(gpa);
-    defer cap_writer.deinit();
-
-    var rec: SubmitRecorder = .{ .allocator = gpa, .writer = &cap_writer };
-    defer rec.deinit();
-    fake.on_submit_ctx = &rec;
-    fake.on_submit_fn = SubmitRecorder.onSubmit;
-    defer {
-        fake.on_submit_ctx = null;
-        fake.on_submit_fn = null;
-    }
-
-    var discard_sink = qs.diag.LogSink.discard();
-
-    // 1. `--warmup short` + streaming flush:
-    //    - 1 warm-up on p01 capped to SHORT_WARMUP_MAX_TOKENS (16), then measured p01 (64) and p02 (32).
-    //    - Before warm-up (submit 0): flushed stdout is empty (0 bytes).
-    //    - Before measured p01 (submit 1): header already flushed, no p01 row yet.
-    //    - Before measured p02 (submit 2): p01 row (with text_sha256) already flushed, no p02 row or footer yet.
-    //    - Clean exit: streamed stdout is byte-identical to `formatBenchTable(&report)`.
-    fake.submit_count.store(0, .release);
-    var rep_short = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-        .warmup = .short,
-        .footprint = .{ .read_fn = FixedFootprint.read },
-        .diag_sink = &discard_sink,
-        .out_writer = &cap_writer.interface,
-    }, null);
-    defer rep_short.deinit(gpa);
-
-    try std.testing.expectEqual(@as(usize, 3), rec.max_tokens.items.len);
-    try std.testing.expectEqual(qs.bench.SHORT_WARMUP_MAX_TOKENS, rec.max_tokens.items[0]);
-    try std.testing.expectEqual(@as(u32, 64), rec.max_tokens.items[1]);
-    try std.testing.expectEqual(@as(u32, 32), rec.max_tokens.items[2]);
-    // Warm-up ran workloads[0] (p01), matching measured p01 prompt length.
-    try std.testing.expectEqual(rec.prompt_lens.items[1], rec.prompt_lens.items[0]);
-
-    // Incremental flush timeline assertions:
-    try std.testing.expectEqual(@as(usize, 0), rec.flushed_lens_at_submit.items[0]);
-    try std.testing.expect(rec.saw_header_at_submit1);
-    try std.testing.expect(rec.saw_p01_row_at_submit2);
-    try std.testing.expect(!rec.saw_p02_row_at_submit2);
-    try std.testing.expect(!rec.saw_footer_at_submit2);
-    // Header + p01 + p02 + footer = 4 explicit flushes.
-    try std.testing.expectEqual(@as(usize, 4), cap_writer.flush_calls);
-
-    // Byte-for-byte parity between streamed output and `formatBenchTable`.
-    var aw_ref: std.Io.Writer.Allocating = .init(gpa);
-    defer aw_ref.deinit();
-    try qs.bench.formatBenchTable(&aw_ref.writer, &rep_short);
-    try std.testing.expectEqualStrings(aw_ref.written(), cap_writer.flushed.items);
-
-    // 2. `--warmup full`: warms ALL workloads with their full max_tokens (4 submissions: 64, 32, 64, 32).
-    fake.submit_count.store(0, .release);
-    rec.reset();
-    cap_writer.reset();
-    var rep_full = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-        .warmup = .full,
-        .footprint = .{ .read_fn = FixedFootprint.read },
-        .diag_sink = &discard_sink,
-        .out_writer = &cap_writer.interface,
-    }, null);
-    defer rep_full.deinit(gpa);
-    try std.testing.expectEqualSlices(u32, &.{ 64, 32, 64, 32 }, rec.max_tokens.items);
-
-    // 3. `--warmup none`: zero warm-up submissions (only measured p01=64 and p02=32).
-    fake.submit_count.store(0, .release);
-    rec.reset();
-    cap_writer.reset();
-    var rep_none = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-        .warmup = .none,
-        .footprint = .{ .read_fn = FixedFootprint.read },
-        .diag_sink = &discard_sink,
-        .out_writer = &cap_writer.interface,
-    }, null);
-    defer rep_none.deinit(gpa);
-    try std.testing.expectEqualSlices(u32, &.{ 64, 32 }, rec.max_tokens.items);
-
-    // 4. `--warmup short` respects a smaller workload `max_tokens` (4 < 16 stays 4, never raised to 16).
-    const body_tiny = "{\"model\":\"fake\",\"messages\":[{\"role\":\"user\",\"content\":\"tiny\"}],\"temperature\":0,\"max_tokens\":4}";
-    var tiny_items = [_]qs.bench.WorkloadItem{.{
-        .filename = try gpa.dupe(u8, "tiny.json"),
-        .prompt_id = try gpa.dupe(u8, "tiny"),
-        .body = try gpa.dupe(u8, body_tiny),
-        .body_sha256 = @splat('2'),
-    }};
-    defer tiny_items[0].deinit(gpa);
-    const tiny_wl: qs.bench.WorkloadSet = .{ .items = &tiny_items };
-    fake.submit_count.store(0, .release);
-    rec.reset();
-    cap_writer.reset();
-    var rep_tiny = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &tiny_wl, .{
-        .warmup = .short,
-        .footprint = .{ .read_fn = FixedFootprint.read },
-        .diag_sink = &discard_sink,
-    }, null);
-    defer rep_tiny.deinit(gpa);
-    try std.testing.expectEqualSlices(u32, &.{ 4, 4 }, rec.max_tokens.items);
-
-    // 5. Mid-bench failure preserves already-flushed header + completed prompt row (with text_sha256),
-    //    without emitting `final_peak_bytes=`.
-    fake.submit_count.store(0, .release);
-    rec.reset();
-    cap_writer.reset();
-    rec.refuse_at_submit = 1; // p01 succeeds (submit 0), p02 fails (submit 1) under warmup=none.
-    var mid_diag: qs.bench.LoadDiagnostic = .{};
-    try std.testing.expectError(
-        error.SubmitFailed,
-        qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-            .warmup = .none,
-            .footprint = .{ .read_fn = FixedFootprint.read },
-            .diag_sink = &discard_sink,
-            .out_writer = &cap_writer.interface,
-        }, &mid_diag),
-    );
-    try std.testing.expect(std.mem.indexOf(u8, cap_writer.flushed.items, "qsrv bench, in-process, one process") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cap_writer.flushed.items, "| p01 |") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cap_writer.flushed.items, "5b46949aadbedb396264fe3eed80cfe647906f1bab038e49ab9c1ebb85cfff15") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cap_writer.flushed.items, "| p02 |") == null);
-    try std.testing.expect(std.mem.indexOf(u8, cap_writer.flushed.items, "final_peak_bytes=") == null);
-
-    // 6. Write failure on `out_writer` fails closed with `error.WriteFailed`.
-    fake.submit_count.store(0, .release);
-    rec.reset();
-    cap_writer.reset();
-    cap_writer.fail_writes = true;
-    var wfail_diag: qs.bench.LoadDiagnostic = .{};
-    try std.testing.expectError(
-        error.WriteFailed,
-        qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-            .warmup = .none,
-            .footprint = .{ .read_fn = FixedFootprint.read },
-            .diag_sink = &discard_sink,
-            .out_writer = &cap_writer.interface,
-        }, &wfail_diag),
-    );
-    try std.testing.expect(std.mem.indexOf(u8, wfail_diag.message(), "bench header") != null);
-}
-
 test "quickserve.constants: USAGE, defaults, top_logprobs cap, and bound error messages stay in sync with owner constants" {
     const gpa = std.testing.allocator;
 
@@ -4771,7 +4269,7 @@ test "quickserve.constants: USAGE, defaults, top_logprobs cap, and bound error m
     try std.testing.expectEqual(qs.http_server.DEFAULT_MAX_BODY_BYTES, cli_defaults.max_body_bytes);
 
     const expect_snippets = [_][]const u8{
-        std.fmt.comptimePrint("short ({d}-tok first prompt)", .{qs.bench.SHORT_WARMUP_MAX_TOKENS}),
+        std.fmt.comptimePrint("(default: {s}, greedy)", .{qs.bench.GREEDY_SAMPLING}),
         std.fmt.comptimePrint("'{s}' (default)", .{qs.cli.DEFAULT_ENGINE}),
         std.fmt.comptimePrint("(default: {s})", .{qs.http_server.DEFAULT_HOST}),
         std.fmt.comptimePrint("(default: {d})", .{qs.http_server.DEFAULT_PORT}),

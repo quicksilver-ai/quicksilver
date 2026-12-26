@@ -1,7 +1,6 @@
 //! Strict CLI argument parser for `quickserve` (`qsrv`).
 
 const std = @import("std");
-const bench = @import("bench.zig");
 const http_server = @import("http_server.zig");
 
 pub const DEFAULT_ENGINE: []const u8 = "builtin";
@@ -11,13 +10,17 @@ pub const USAGE = std.fmt.comptimePrint(
     \\
     \\Usage:
     \\  qsrv [--model <dir|pkg>] [options]
-    \\  qsrv bench [--model <dir|pkg>] --workloads <dir> [options]
+    \\  qsrv bench [--model <dir|pkg>] [--prompts <dir>] [--json <file>] [--sampling <json>] [server options]
     \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <{s}|pkg|path>]
+    \\
+    \\qsrv bench runs the standard benchmark cell: a fresh server per run, one unmeasured pre-warm per prompt,
+    \\then each prompt once, measured, after the machine cools to 40 C. It prints the six columns and their average.
+    \\  --prompts <dir>             Prompt folder (order.txt, SHA256SUMS, one JSON body each; default: the built-in three)
+    \\  --json <file>               File for every run's record (default: bench.json)
+    \\  --sampling <json>           Sampling merged into each request (default: {{"temperature":0}}, greedy)
     \\
     \\Options:
     \\  --model <dir|pkg>           Model directory or installed qpk weight pack (auto-resolved from .quickpack/weights/ if omitted)
-    \\  --workloads <dir>           Workload directory (order.txt, SHA256SUMS, bodies; required for bench)
-    \\  --warmup <full|short|none>  Bench warm-up mode: full (default), short ({d}-tok first prompt), or none
     \\  --engine <{s}|pkg|path> Engine source: package name, .dylib/.so path, or '{s}' (default) when no qpk model is installed
     \\  --host <addr>               Bind address (default: {s})
     \\  --port <u16>                Bind port (default: {d})
@@ -39,7 +42,6 @@ pub const USAGE = std.fmt.comptimePrint(
     \\
 , .{
     DEFAULT_ENGINE,
-    bench.SHORT_WARMUP_MAX_TOKENS,
     DEFAULT_ENGINE,
     DEFAULT_ENGINE,
     http_server.DEFAULT_HOST,
@@ -93,10 +95,34 @@ pub const CliArgs = struct {
 
 pub const BenchArgs = struct {
     serve: CliArgs = .{},
-    workloads_dir: []const u8 = "",
-    warmup: bench.WarmupMode = .full,
+    /// `--prompts <dir>`; null = the built-in prompts.
+    prompts_dir: ?[]const u8 = null,
+    /// `--json <file>`; null = `bench.json` in the current folder.
+    json_path: ?[]const u8 = null,
+    /// `--sampling <json>`; null = greedy (`{"temperature":0}`).
+    sampling: ?[]const u8 = null,
     help: bool = false,
 };
+
+/// The bench-only flags; every other flag goes to each run's `qsrv` server child unchanged.
+pub const BENCH_ONLY_FLAGS = [_][]const u8{ "--prompts", "--json", "--sampling" };
+
+/// The server flags for `qsrv bench`'s children: `args` (after `bench`) less the bench-only flags and their values.
+pub fn benchServerFlags(gpa: std.mem.Allocator, args: []const []const u8) std.mem.Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        var bench_only = false;
+        for (BENCH_ONLY_FLAGS) |f| bench_only = bench_only or std.mem.eql(u8, args[i], f);
+        if (bench_only) {
+            i += 1;
+            continue;
+        }
+        try out.append(gpa, args[i]);
+    }
+    return out.toOwnedSlice(gpa);
+}
 
 pub const Command = union(enum) {
     serve: CliArgs,
@@ -109,7 +135,6 @@ pub const ParseError = error{
     MissingValue,
     InvalidValue,
     MissingModel,
-    MissingWorkloads,
     UnexpectedPositional,
     DuplicateFlag,
     ConflictingFlags,
@@ -238,8 +263,6 @@ const ServeParseMode = enum { serve, bench };
 fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!BenchArgs {
     var out: BenchArgs = .{};
     var seen_model = false;
-    var seen_workloads = false;
-    var seen_warmup = false;
     var seen_engine = false;
     var seen_host = false;
     var seen_port = false;
@@ -288,15 +311,18 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             seen_model = true;
             out.serve.model_dir = next_val;
             out.serve.model_set = true;
-        } else if (mode == .bench and std.mem.eql(u8, arg, "--workloads")) {
-            if (seen_workloads) return error.DuplicateFlag;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--prompts")) {
+            if (out.prompts_dir != null) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
-            seen_workloads = true;
-            out.workloads_dir = next_val;
-        } else if (mode == .bench and std.mem.eql(u8, arg, "--warmup")) {
-            if (seen_warmup) return error.DuplicateFlag;
-            seen_warmup = true;
-            out.warmup = bench.WarmupMode.parse(next_val) orelse return error.InvalidValue;
+            out.prompts_dir = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--json")) {
+            if (out.json_path != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.json_path = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--sampling")) {
+            if (out.sampling != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.sampling = next_val;
         } else if (std.mem.eql(u8, arg, "--engine")) {
             if (seen_engine) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
@@ -383,7 +409,6 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
         }
     }
 
-    if (mode == .bench and !seen_workloads) return error.MissingWorkloads;
     if (seen_template and seen_template_variant) return error.ConflictingFlags;
     return out;
 }

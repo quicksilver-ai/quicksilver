@@ -72,7 +72,7 @@ Install an engine and a weight pack into a project folder with [`qpk`](../quickp
 | --- | --- |
 | `qsrv` | Starts the server, by default on `127.0.0.1:8080`. |
 | `qsrv recipe show` | Prints the detected device and every setting with its source. It loads no model. `--json` prints JSON. |
-| `qsrv bench --workloads <dir>` | Measures the speed of the model without HTTP. The folder needs one JSON chat request per file, `order.txt` with the file names, and `SHA256SUMS`. Each request must set `temperature` to 0. |
+| `qsrv bench [--prompts <dir>] [--json <file>]` | Runs the shared test harness's standard cell on the model, by the harness's method: a fresh server for each run, one unmeasured run per prompt, then each prompt once after the machine cools to 40 °C. It prints prefill, decode, TTFT, wall time, hit rate and peak memory for each prompt and their average, and writes every run to `bench.json`. The built-in prompts are the harness's three standard prompts (`src/bench_prompts/`). A folder of your own needs `order.txt`, `SHA256SUMS` and one JSON chat request per file. macOS only for now. |
 | `qsrv --help` | Lists every option. |
 
 | Route | What it does |

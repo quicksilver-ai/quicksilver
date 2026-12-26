@@ -4,6 +4,9 @@
 const root = @import("../root.zig");
 const Row = root.Row;
 
+const BENCH_COOL_REASON = "qsrv bench's cool gate reads the SoC temperature sensors through IOHIDEventSystem, as the shared harness does";
+const BENCH_COOL_REMOVER = "none: macOS sensor read without sudo";
+
 /// Single deny-by-default table of allowed `std.*` paths outside `packages/fsopen` (`FS-N`, #755).
 /// Longest matching prefix wins. Every `std.*` path not covered here requires a per-site allow row
 /// (callee-only unless `allow_type = true`). Classified against pinned Zig 0.17.1 `lib/std/`.
@@ -1008,6 +1011,13 @@ pub const rows = [_]Row{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
         .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "runCell" },
+                .name = "output",
+                .count = 1,
+                .reason = "qsrv bench writes its run record to the explicit --json output file",
+                .remover = "none: audited output source",
+            },
             .{
                 .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdDeclare" },
                 .name = "output",
@@ -2477,6 +2487,44 @@ pub const rows = [_]Row{
                 .remover = "none: network socket transport",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/main.zig", .decl = "main" },
+                .name = "std.process.executablePathAlloc",
+                .count = 1,
+                .reason = "qsrv bench starts each run's server child from this same qsrv executable",
+                .remover = "none: child process lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "healthOk" },
+                .name = "std.Io.net.IpAddress",
+                .count = 1,
+                .allow_type = true,
+                .reason = "qsrv bench polls its own server child's /health on loopback (the harness's ready rule)",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "sendChat" },
+                .name = "std.Io.net.IpAddress",
+                .count = 1,
+                .allow_type = true,
+                .reason = "qsrv bench sends the measured request to its own server child on loopback",
+                .remover = "none: network socket transport",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "drainPipe" },
+                .name = "std.Io.File",
+                .count = 1,
+                .allow_type = true,
+                .reason = "qsrv bench reads its server child's stderr pipe (no file path)",
+                .remover = "none: child process pipe",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "finishRun" },
+                .name = "std.posix.kill",
+                .count = 1,
+                .reason = "qsrv bench stops its own server child with SIGTERM so the server drains and logs its request line",
+                .remover = "none: child process lifecycle",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.bind" },
                 .name = "std.Io.net.IpAddress.parse",
                 .count = 1,
@@ -2806,6 +2854,21 @@ pub const rows = [_]Row{
             .{ .path = "packages/fsopen/src/fsopen.zig" },
         },
         .allow = &.{
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFStringCreateWithCString" }, .name = "CFStringCreateWithCString", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFNumberCreate" }, .name = "CFNumberCreate", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFDictionarySetValue" }, .name = "CFDictionarySetValue", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFArrayGetCount" }, .name = "CFArrayGetCount", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFArrayGetValueAtIndex" }, .name = "CFArrayGetValueAtIndex", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFStringGetCString" }, .name = "CFStringGetCString", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFRelease" }, .name = "CFRelease", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOServiceMatching" }, .name = "IOServiceMatching", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "CFDictionaryRemoveAllValues" }, .name = "CFDictionaryRemoveAllValues", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDEventSystemClientCreate" }, .name = "IOHIDEventSystemClientCreate", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDEventSystemClientSetMatching" }, .name = "IOHIDEventSystemClientSetMatching", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDEventSystemClientCopyServices" }, .name = "IOHIDEventSystemClientCopyServices", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDServiceClientCopyProperty" }, .name = "IOHIDServiceClientCopyProperty", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDServiceClientCopyEvent" }, .name = "IOHIDServiceClientCopyEvent", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
+            .{ .site = .{ .path = "packages/quickserve/src/bench_cool.zig", .decl = "IOHIDEventGetFloatValue" }, .name = "IOHIDEventGetFloatValue", .count = 1, .reason = BENCH_COOL_REASON, .remover = BENCH_COOL_REMOVER },
             .{
                 .site = .{ .path = "src/mlx_compat/compile_groups_test.zig", .decl = "mlx_oracle_primitive" },
                 .name = "mlx_oracle_primitive",
@@ -3110,7 +3173,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 22), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 37), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

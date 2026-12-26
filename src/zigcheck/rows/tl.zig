@@ -14,6 +14,27 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "runOne" },
+                .name = "argv",
+                .count = 6,
+                .reason = "qsrv bench starts a fresh qsrv server child per run (this executable and the user's server flags), as the shared harness does",
+                .remover = "none: benchmark harness port outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "runOne" },
+                .name = "spawn",
+                .count = 2,
+                .reason = "qsrv bench starts the server child and a thread that drains its log pipe",
+                .remover = "none: benchmark harness port outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "finishRun" },
+                .name = "Child",
+                .count = 1,
+                .reason = "qsrv bench stops and waits for its own server child",
+                .remover = "none: benchmark harness port outside quickpack",
+            },
+            .{
                 .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "MetalToolchain.resolveWithVerifier" },
                 .name = "argv",
                 .count = 1,
