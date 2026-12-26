@@ -1,5 +1,5 @@
 //! quickgroup-nax-bf16 Metal 4.0 NAX GPU parity tests (6 Step.linear graphs).
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
+//! gpu_tests.zig imports this file.
 
 const std = @import("std");
 const qs = @import("quicksilver");
