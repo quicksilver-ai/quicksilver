@@ -21,6 +21,7 @@ tests/test_m5_gather_qmm_nax.py::test_deepseek_v4_switch_glu_row_map	our graphs 
 tests/test_m5_gather_qmm_nax.py::test_glm_dsa_switch_glu_row_map[quant0]	our graphs differ from MLX's: graph export is not supported
 tests/test_m5_gather_qmm_nax.py::test_glm_dsa_switch_glu_row_map[quant1]	our graphs differ from MLX's: graph export is not supported
 tests/test_m5_gather_qmm_nax.py::test_qwen_regrouped_call_row_map	our graphs differ from MLX's: graph export is not supported
+tests/test_m5_gather_qmm_nax.py::test_qwen_weighted_sum_prefill_row_map	our graphs differ from MLX's: graph export is not supported
 tests/test_mlx0330_compat.py::test_runtime_uses_exact_mlx_0330	reads the version text, which ends in +quicksilver here
 tests/test_mlx_vlm_glm5_next_compat.py::test_kda_affine_fusion_does_not_retain_a_second_weight_bank	checks memory to the byte; the buffer pool rounds arrays below 1 MiB
 tests/test_oq.py::TestCalibrationWalkMatchesNativeForward::test_deepseek_v4_bf16_sensitivity_at_release_head_widths	gradients, vmap and distributed calls are not supported
