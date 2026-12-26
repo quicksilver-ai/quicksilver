@@ -39,24 +39,18 @@ BACKEND_ABI="$(awk '/^#define[[:space:]]+QS_BACKEND_ABI_VERSION[[:space:]]+/ { g
 if [ "$HOST_KEY" != "Darwin-arm64" ]; then
   if [ "$MODE" = "native" ]; then
     echo "SKIP test-package-quickmetal --native (requires Darwin-arm64, got $HOST_KEY)"
-    exit 0
-  fi
-  rc=0
-  out="$(bash "$ROOT/scripts/package-quickmetal.sh" 2>&1)" || rc=$?
-  if [ "$rc" -eq 2 ] && grep -Fq "requires a Darwin-arm64 host" <<< "$out"; then
-    pass "L1 package-quickmetal.sh fails closed on non-Darwin host ($HOST_KEY)"
   else
-    fail "L1 non-Darwin refusal" "rc=$rc out=$out"
+    rc=0
+    out="$(bash "$ROOT/scripts/package-quickmetal.sh" 2>&1)" || rc=$?
+    if [ "$rc" -eq 2 ] && grep -Fq "requires a Darwin-arm64 host" <<< "$out"; then
+      pass "L1 package-quickmetal.sh fails closed on non-Darwin host ($HOST_KEY)"
+    else
+      fail "L1 non-Darwin refusal" "rc=$rc out=$out"
+    fi
   fi
-  echo "package-quickmetal tests: ${PASS} passed, ${FAIL} failed"
-  [ "$FAIL" -eq 0 ]
-  exit 0
-fi
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-quickmetal.XXXXXX")"
-trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
-
-if [ "$MODE" = "native" ]; then
+elif [ "$MODE" = "native" ]; then
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-quickmetal.XXXXXX")"
+  trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
   OUT_DIR="$TMP/out"
   rc=0
   out="$(bash "$ROOT/scripts/package-quickmetal.sh" --out-dir "$OUT_DIR" darwin-arm64-metal 2>&1)" || rc=$?
@@ -103,12 +97,10 @@ PY
   else
     fail "N1 native package-quickmetal.sh" "rc=$rc"
   fi
-  echo "package-quickmetal tests: ${PASS} passed, ${FAIL} failed"
-  [ "$FAIL" -eq 0 ]
-  exit 0
-fi
-
+else
 # Unit mode on Darwin-arm64: isolated sandbox + real compiled arm64 stub dylibs.
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-quickmetal.XXXXXX")"
+trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 SANDBOX="$TMP/repo"
 mkdir -p "$SANDBOX/scripts" "$SANDBOX/packages/backends/quickmetal" "$SANDBOX/include"
 cp "$ROOT/scripts/package-quickmetal.sh" "$SANDBOX/scripts/package-quickmetal.sh"
@@ -553,6 +545,7 @@ if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q11/quickmetal-${VERSION}-darwin-arm64-metal.
   pass "Q11 wrong backend kind refused by standalone C dlopen smoke"
 else
   fail "Q11 wrong backend kind refusal" "rc=$rc out=$out"
+fi
 fi
 
 echo "package-quickmetal tests: ${PASS} passed, ${FAIL} failed"
