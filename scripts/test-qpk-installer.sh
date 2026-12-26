@@ -10,7 +10,7 @@ source "$PWD/scripts/ci/test-lib.sh"
 make_stamped_installer() {
   local out_path="$1"
   local pub_sha="$2"
-  python3 - "$PWD/scripts/install-qpk.sh" "$out_path" "$pub_sha" <<'PY'
+  qs_run_python_block python3 - "$PWD/scripts/install-qpk.sh" "$out_path" "$pub_sha" <<'PY'
 import os, re, sys
 from pathlib import Path
 src = Path(sys.argv[1]).read_text(encoding='utf-8')
