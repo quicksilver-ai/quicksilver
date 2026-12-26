@@ -2396,6 +2396,61 @@ def main():
 
         print("PASS T15k (#1550 follow-up): known publisher refuses missing/bare release git fallback; commit pin & locked replay succeed; unknown publisher prints unsigned git note")
 
+        # ── T16 (#1808): Auto-built source archive passes same ODB comparison as --source-archive ──
+        # In-tree `.gitattributes` `export-ignore` and `export-subst` must fail closed BEFORE
+        # any tag or release is created; a non-mutating `.gitattributes` publishes cleanly.
+        for slug_tag, pkg_name, attr_body, expect_substr in [
+            ("pkg-attr-ignore-v0.1.0", "pkg-attr-ignore", "needed.txt export-ignore\n", "missing committed package file 'needed.txt'"),
+            ("pkg-attr-subst-v0.1.0", "pkg-attr-subst", "subst.txt export-subst\n", "file 'subst.txt' differs from the tagged commit"),
+        ]:
+            pdir = os.path.join(repo_dir, "packages", pkg_name)
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "quickpack.yaml"), "w") as f:
+                f.write(f"package:\n  name: {pkg_name}\n  version: 0.1.0\n  license: Apache-2.0\n")
+            with open(os.path.join(pdir, "needed.txt"), "w") as f:
+                f.write("keep-me\n")
+            with open(os.path.join(pdir, "subst.txt"), "w") as f:
+                f.write("commit=$Format:%H$\n")
+            with open(os.path.join(pdir, ".gitattributes"), "w") as f:
+                f.write(attr_body)
+            run_cmd(["git", "add", "-A"], cwd=repo_dir)
+            run_cmd(["git", "commit", "-m", f"add {pkg_name} for #1808"], cwd=repo_dir)
+            run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+
+            r_bad_attr = run_cmd(
+                [qpk, "publish", "--apply", "--yes", "--package", pkg_name],
+                cwd=repo_dir,
+                env=base_env,
+                check=False,
+            )
+            assert r_bad_attr.returncode != 0, f"expected #1808 refusal for {pkg_name}:\n{r_bad_attr.stdout}\n{r_bad_attr.stderr}"
+            assert expect_substr in r_bad_attr.stderr, (
+                f"expected {expect_substr!r} in stderr for {pkg_name}:\n{r_bad_attr.stderr}"
+            )
+            assert slug_tag not in state.releases, f"refused {pkg_name} must not create release"
+            r_tag_chk = run_cmd(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{slug_tag}"], cwd=repo_dir, check=False)
+            assert r_tag_chk.returncode != 0, f"refused {pkg_name} must not create local tag {slug_tag}"
+
+        # Control: harmless `.gitattributes` that does not alter archive bytes still publishes cleanly.
+        pdir_ok = os.path.join(repo_dir, "packages/pkg-attr-safe")
+        os.makedirs(pdir_ok, exist_ok=True)
+        with open(os.path.join(pdir_ok, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-attr-safe\n  version: 0.1.0\n  license: Apache-2.0\n")
+        with open(os.path.join(pdir_ok, "data.txt"), "w") as f:
+            f.write("exact-bytes\n")
+        with open(os.path.join(pdir_ok, ".gitattributes"), "w") as f:
+            f.write("*.txt diff=default\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-attr-safe for #1808 control"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+        r_ok_attr = run_cmd(
+            [qpk, "publish", "--apply", "--yes", "--package", "pkg-attr-safe"],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        assert "published pkg-attr-safe-v0.1.0" in r_ok_attr.stdout, r_ok_attr.stdout
+        print("PASS T16 (#1808): auto-built source archive rejects .gitattributes export-ignore/export-subst before tag/release and accepts non-mutating .gitattributes")
+
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")
     finally:
