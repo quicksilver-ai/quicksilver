@@ -135,11 +135,12 @@ When a request fails, the body contains an `error` object with a message:
 
 | Status | Cause |
 | --- | --- |
-| 400 | The `model` field is missing, a parameter is wrong, `n` is not 1, the `response_format` of a chat is not text, or the request has more tokens than the context holds. |
+| 400 | The `model` field is missing, a parameter is wrong, `n` is not 1, the `response_format` of a chat is not text, or the request has more tokens than the context holds. Also a malformed request line, header or chunked body; for a malformed request line or header, `qsrv` closes the connection. |
 | 401 | The API key is missing or wrong. |
 | 404 | The `model` field does not name the loaded model, or the route does not exist. |
 | 405 | The route does not accept this HTTP method. |
 | 413 | The body is larger than `--max-body-bytes`, by default 4 MiB. |
+| 431 | The request line and headers do not fit in 16 KiB. `qsrv` closes the connection. |
 | 429 | The queue of the engine is full. Send the request again later. |
 | 500 | The engine failed, or a forced `tool_choice` was not fulfilled (`tool_choice_unfulfilled`). |
 | 501 | The weight pack has no chat template. Pass `--chat-template <file>` or use `/v1/completions`. |
