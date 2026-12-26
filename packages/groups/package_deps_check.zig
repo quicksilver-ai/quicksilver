@@ -973,7 +973,8 @@ fn tokensAre(tree: *const std.zig.Ast, first: usize, want: []const []const u8) b
 }
 
 /// A3: every module options literal whose root is `b.path("../<package>/....zig")`, with the names of its `.imports` literal and
-/// of later `<module>.addImport("name", ...)` calls. An `.imports` that is no literal is refused: nothing could be checked.
+/// of later `<module>.addImport("name", ...)` calls in the same block. What cannot be read from the file is refused: a root or an
+/// `.imports` that is no literal, and a module name that the block declares twice.
 pub fn collectForeignModules(a: std.mem.Allocator, build_bytes: []const u8) !std.ArrayListUnmanaged(ForeignModule) {
     var parsed = try parseZigAst(a, build_bytes);
     defer {
@@ -990,7 +991,7 @@ pub fn collectForeignModules(a: std.mem.Allocator, build_bytes: []const u8) !std
     var ti: usize = 0;
     while (ti < n) : (ti += 1) {
         if (!tokensAre(tree, ti, &.{ ".", "root_source_file", "=", "b", ".", "path", "(" })) continue;
-        if (ti + 7 >= n or tree.tokenTag(@intCast(ti + 7)) != .string_literal) continue;
+        if (!tokensAre(tree, ti + 8, &.{")"}) or tree.tokenTag(@intCast(ti + 7)) != .string_literal) return error.InvalidZigSource;
         const root = std.zig.string_literal.parseAlloc(a, tree.tokenSlice(@intCast(ti + 7))) catch return error.InvalidZigSource;
         if (!std.mem.startsWith(u8, root, "../") or !std.mem.endsWith(u8, root, ".zig")) {
             a.free(root);
@@ -1032,21 +1033,51 @@ pub fn collectForeignModules(a: std.mem.Allocator, build_bytes: []const u8) !std
                 else => {},
             }
         }
-        // `const v = b.createModule(.{`: the name of the module, for v.addImport().
-        if (open >= 7 and tokensAre(tree, open - 6, &.{ "=", "b", "." }) and tree.tokenTag(@intCast(open - 7)) == .identifier) {
-            const v = tree.tokenSlice(@intCast(open - 7));
-            var k: usize = j;
-            while (k + 4 < n) : (k += 1) {
-                if (!tokensAre(tree, k, &.{ v, ".", "addImport", "(" })) continue;
+        // `const v = b.createModule(.{` or `const v = b.addModule("name", .{`: v's own block, for v.addImport().
+        const call = open - @min(open, @as(usize, if (tokensAre(tree, open - @min(open, 2), &.{ ",", "." })) 5 else 3));
+        const makes = tokensAre(tree, call, &.{ "createModule", "(" }) or tokensAre(tree, call, &.{ "addModule", "(" });
+        if (makes and call >= 4 and tokensAre(tree, call - 3, &.{ "=", "b", "." }) and tree.tokenTag(@intCast(call - 4)) == .identifier) {
+            const v = tree.tokenSlice(@intCast(call - 4));
+            const block = blockAround(tree, call - 4);
+            var declared: usize = 0;
+            var k = block.start;
+            while (k < block.end) : (k += 1) {
+                if (tokensAre(tree, k, &.{ "const", v }) or tokensAre(tree, k, &.{ "var", v })) declared += 1;
+                if (k < j or !tokensAre(tree, k, &.{ v, ".", "addImport", "(" })) continue;
                 if (tree.tokenTag(@intCast(k + 4)) != .string_literal) return error.InvalidZigSource;
                 const name = std.zig.string_literal.parseAlloc(a, tree.tokenSlice(@intCast(k + 4))) catch return error.InvalidZigSource;
                 defer a.free(name);
                 try putName(a, &m.imports, name);
             }
+            if (declared != 1) return error.InvalidZigSource;
         }
         try out.append(a, m);
     }
     return out;
+}
+
+/// The tokens of the innermost `{ ... }` around token `at`.
+fn blockAround(tree: *const std.zig.Ast, at: usize) struct { start: usize, end: usize } {
+    var start = at;
+    var depth: usize = 1;
+    while (start > 0 and depth > 0) {
+        start -= 1;
+        switch (tree.tokenTag(@intCast(start))) {
+            .r_brace => depth += 1,
+            .l_brace => depth -= 1,
+            else => {},
+        }
+    }
+    var end = at;
+    depth = 1;
+    while (end < tree.tokens.len and depth > 0) : (end += 1) {
+        switch (tree.tokenTag(@intCast(end))) {
+            .l_brace => depth += 1,
+            .r_brace => depth -= 1,
+            else => {},
+        }
+    }
+    return .{ .start = start, .end = end };
 }
 
 /// `<dir>/<rel>` without `.` and `..`. Null if it leaves the repository.
@@ -2345,8 +2376,25 @@ test "package-deps-check: A3 a module built from another package's source has ex
         try checkForeignModules(a, repo.fd, true, &first);
         try std.testing.expectEqual(c.want, first);
     }
-    // Import lists that nobody can read from the file are refused.
-    try std.testing.expectError(error.InvalidZigSource, collectForeignModules(a, "const m = b.createModule(.{ .root_source_file = b.path(\"../x/src/root.zig\"), .imports = list });\n"));
+    // What nobody can read from the file is refused: a list or a root that is no literal, and a name declared twice in one block.
+    const open = "pub fn build(b: *std.Build) void {\n";
+    const lit = "const mod = b.createModule(.{ .root_source_file = b.path(\"../x/src/root.zig\") });\n";
+    for ([_][]const u8{
+        open ++ "const m = b.createModule(.{ .root_source_file = b.path(\"../x/src/root.zig\"), .imports = list });\n}\n",
+        open ++ "const m = b.createModule(.{ .root_source_file = b.path(dir ++ \"/root.zig\") });\n}\n",
+        open ++ "const m = b.createModule(.{ .root_source_file = b.path(root) });\n}\n",
+        open ++ lit ++ "{\nconst mod = b.createModule(.{});\nmod.addImport(\"fsopen\", f);\n}\n}\n",
+    }) |text| try std.testing.expectError(error.InvalidZigSource, collectForeignModules(a, text));
+
+    // Two functions that both call their module `mod`: the second one's addImport does not count for the first.
+    var mods = try collectForeignModules(a, open ++ lit ++ "}\nfn other(b: *std.Build) void {\nconst mod = b.addModule(\"y\", .{ .root_source_file = b.path(\"../y/src/root.zig\") });\nmod.addImport(\"fsopen\", f);\n}\n");
+    defer {
+        for (mods.items) |*m| m.deinit(a);
+        mods.deinit(a);
+    }
+    try std.testing.expectEqual(@as(usize, 2), mods.items.len);
+    try std.testing.expectEqual(@as(u32, 0), mods.items[0].imports.count());
+    try std.testing.expect(mods.items[1].imports.contains("fsopen"));
 }
 
 const A3_ROOT =
