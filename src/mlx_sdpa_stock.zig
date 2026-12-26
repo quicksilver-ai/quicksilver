@@ -1973,12 +1973,14 @@ pub fn prewarmVector2Pass1Fc(arch_char: u8, gqa: u32) device.FnConstants {
 
 pub const ResolvedVector1PassPso = struct {
     pso: Pipeline,
+    fc: device.FnConstants,
     fits_1024: bool,
 };
 
 /// Resolves the 1-pass `sdpa_vector` pipeline ONCE per call and reports whether it supports
 /// 1024 threads/threadgroup (`scaled_dot_product_attention.cpp:756, 787-789`). Callers pass
-/// `resolved.pso` straight to `dispatchVector1PassWithPso` to avoid a second cache lookup.
+/// `resolved` straight to `dispatchVector1PassWithPso` to avoid a second cache lookup while
+/// keeping `resolved.fc` bound to the pipeline for constant verification.
 pub fn resolveVector1PassPso(
     dev: Device,
     cache: *PipelineCache,
@@ -2000,14 +2002,46 @@ pub fn resolveVector1PassPso(
     const pso = try getUnitPso(dev, cache, unit_id, fn_name, caller, &fc);
     return .{
         .pso = pso,
+        .fc = fc,
         .fits_1024 = pso.maxTotalThreadsPerThreadgroup() >= 1024,
     };
+}
+
+fn verifyVector1PassFcFlags(fc: *const device.FnConstants, has_mask: bool, bool_mask: bool, has_sinks: bool) Error!void {
+    const want_bool_mask = has_mask and bool_mask;
+    const want_float_mask = has_mask and !bool_mask;
+    var saw_mask = false;
+    var saw_bmask = false;
+    var saw_fmask = false;
+    var saw_sinks = false;
+    for (fc.slice()) |entry| {
+        switch (entry.index) {
+            20 => {
+                if (entry.kind != .bool or (entry.value != 0) != has_mask) return Error.FnConstParamMismatch;
+                saw_mask = true;
+            },
+            23 => {
+                if (entry.kind != .bool or (entry.value != 0) != want_bool_mask) return Error.FnConstParamMismatch;
+                saw_bmask = true;
+            },
+            24 => {
+                if (entry.kind != .bool or (entry.value != 0) != want_float_mask) return Error.FnConstParamMismatch;
+                saw_fmask = true;
+            },
+            25 => {
+                if (entry.kind != .bool or (entry.value != 0) != has_sinks) return Error.FnConstParamMismatch;
+                saw_sinks = true;
+            },
+            else => {},
+        }
+    }
+    if (!saw_mask or !saw_bmask or !saw_fmask or !saw_sinks) return Error.FnConstParamMismatch;
 }
 
 pub fn dispatchVector1PassWithPso(
     dev: Device,
     enc: *Encoder,
-    pso: Pipeline,
+    resolved: ResolvedVector1PassPso,
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -2033,8 +2067,9 @@ pub fn dispatchVector1PassWithPso(
     const has_mask = (mask_opt != null);
     const bool_mask = if (mask_opt) |m| (m.dtype == .bool_) else false;
     if (has_mask and !bool_mask and mask_opt.?.dtype != q.dtype) return Error.InvalidDType;
+    try verifyVector1PassFcFlags(&resolved.fc, has_mask, bool_mask, sinks_opt != null);
 
-    const tg_threads = try ops.mlxRequiredThreadgroupThreads(pso, 1024);
+    const tg_threads = try ops.mlxRequiredThreadgroupThreads(resolved.pso, 1024);
 
     const gqa_i32: i32 = @intCast(d.HQ / d.HKV);
     const sk_i32: i32 = std.math.cast(i32, d.SK) orelse return Error.InvalidShape;
@@ -2046,7 +2081,7 @@ pub fn dispatchVector1PassWithPso(
     const bh: u32 = std.math.mul(u32, d.B, d.HQ) catch return Error.InvalidShape;
 
     const ticket = val.ticket();
-    try enc.bindPipeline(ticket, pso);
+    try enc.bindSpecializedPipeline(ticket, resolved.pso, &resolved.fc);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v, 2);
@@ -2105,7 +2140,7 @@ pub fn dispatchVector1Pass(
         window_size,
         caller,
     );
-    return dispatchVector1PassWithPso(dev, enc, resolved.pso, q, k, v, mask_opt, sinks_opt, o, scale, m_strides);
+    return dispatchVector1PassWithPso(dev, enc, resolved, q, k, v, mask_opt, sinks_opt, o, scale, m_strides);
 }
 
 pub fn dispatchVector2Pass(
@@ -2208,7 +2243,7 @@ pub fn dispatchVector2Pass(
     }
     _ = try ops.mlxRequiredThreadgroupThreads(pso1, req_threads);
 
-    try enc.bindPipeline(ticket, pso1);
+    try enc.bindSpecializedPipeline(ticket, pso1, &fc);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v, 2);
@@ -2330,7 +2365,7 @@ pub fn dispatchSplit(
     const o_strides: [3]i64 = .{ o.strides[0], o.strides[1], o.strides[2] };
 
     const ticket = val.ticket();
-    try enc.bindPipeline(ticket, pso1);
+    try enc.bindSpecializedPipeline(ticket, pso1, &fc);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v, 2);
@@ -2495,7 +2530,7 @@ pub fn dispatchFullWithBacking(
     const pso = try getUnitPso(dev, cache, unit_id, fn_name, caller, &fc);
 
     const ticket = val.ticket();
-    try enc.bindPipeline(ticket, pso);
+    try enc.bindSpecializedPipeline(ticket, pso, &fc);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v, 2);
@@ -2566,7 +2601,7 @@ pub fn dispatchFused(
                 opts.caller,
             );
             if (!resolved.fits_1024) return Error.UnsupportedOperation;
-            return dispatchVector1PassWithPso(dev, enc, resolved.pso, q, k, v, opts.mask, opts.sinks, o, scale, opts.vector_mask_strides);
+            return dispatchVector1PassWithPso(dev, enc, resolved, q, k, v, opts.mask, opts.sinks, o, scale, opts.vector_mask_strides);
         },
         .vector_2pass => |v2| {
             const s0 = opts.scratch[0] orelse return Error.InvalidShape;

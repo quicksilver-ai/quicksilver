@@ -1092,9 +1092,12 @@ pub const Encoder = struct {
         return self.bindPipelineInner(ticket, pso);
     }
 
-    /// Bind a pipeline whose Metal function constants have been checked against `expected_fc`.
+    /// Bind a pipeline whose Metal function constants match `expected_fc`.
     /// Enforces exact constant-set equality against `pso` in all build modes (including
     /// `ReleaseFast`) and returns `Error.FnConstParamMismatch` on any discrepancy.
+    /// Note: this checks `expected_fc` against `pso`, NOT KGDAG host `Params` structs directly;
+    /// KGDAG callers must bind via `quickgroup_fusion.params.bindSpecialized` /
+    /// `requireAndBindSpecialized` so every constant is verified against `Params`.
     pub fn bindSpecializedPipeline(
         self: *Encoder,
         ticket: op_contract.DispatchTicket,

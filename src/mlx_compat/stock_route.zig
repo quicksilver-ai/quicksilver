@@ -1203,7 +1203,7 @@ pub fn encodeMatmul(
                 .gemm_k_iterations_aligned = plan.k_iterations,
                 .batch_ndim = if (thin) 0 else @intCast(args.batch.ndim),
             };
-            try enc.bindPipeline(ticket, pso);
+            try enc.bindSpecializedPipeline(ticket, pso, &fc);
             try enc.setTensorReadOnly(a, 0);
             try enc.setTensorReadOnly(b, 1);
             try enc.setTensor(y_out, 3);
@@ -1288,7 +1288,7 @@ pub fn encodeMatmul(
                 .swizzle_log = plan.swizzle_log,
                 .gemm_k_iterations_aligned = plan.gemm_k_iterations_aligned,
             };
-            try enc.bindPipeline(ticket, pso);
+            try enc.bindSpecializedPipeline(ticket, pso, &fc);
             try enc.setTensorReadOnly(a, 0);
             try enc.setTensorReadOnly(b, 1);
             try enc.setTensor(partials, 2);
@@ -1421,7 +1421,7 @@ pub fn encodeGemvWide(
     const fc = plan.fnConstants();
     const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
     const batch_ndim: i32 = @intCast(args.batch.ndim);
-    try enc.bindPipeline(ticket, pso);
+    try enc.bindSpecializedPipeline(ticket, pso, &fc);
     try enc.setTensorReadOnly(b, 0);
     try enc.setTensorReadOnly(a, 1);
     try enc.setTensor(y_out, 3);

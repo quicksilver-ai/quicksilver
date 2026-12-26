@@ -292,7 +292,7 @@ pub fn encode(ctx: *root.Context, enc: *ext.Encoder, p: *const Plan, o: Operands
         try stock_matmul_ext.encodeGatherMmOffsets(ctx, enc, o.rhs_indices, offsets, c.b, c.e);
         const rows: i32 = @intCast(c.b);
         const e: i32 = @intCast(c.e);
-        try enc.bindPipeline(v.ticket(), pso);
+        try enc.bindSpecializedPipeline(v.ticket(), pso, &fc);
         try enc.setTensorReadOnly(o.x, 0);
         try enc.setTensorReadOnly(o.w, 1);
         try enc.setTensorReadOnly(o.scales, 2);
@@ -306,7 +306,7 @@ pub fn encode(ctx: *root.Context, enc: *ext.Encoder, p: *const Plan, o: Operands
         return enc.launchThreadgroups(v.ticket(), p.grid, p.group_dims);
     }
 
-    try enc.bindPipeline(v.ticket(), pso);
+    try enc.bindSpecializedPipeline(v.ticket(), pso, &fc);
     try enc.setTensorReadOnly(o.w, 0);
     try enc.setTensorReadOnly(o.scales, 1);
     if (o.third) |t| try enc.setTensorReadOnly(t, 2);
