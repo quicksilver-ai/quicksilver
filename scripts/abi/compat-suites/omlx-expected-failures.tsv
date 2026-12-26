@@ -2,7 +2,4 @@
 # Tests of the oMLX suite that fail on Quicksilver (M5 Ultra).
 # A failure that is not listed is red. A listed test that passes is red too: delete its line. `failure` is text that every error of the test contains (* = any).
 test_id	issue	failure	reason
-tests/test_glm5_next_mtp.py::test_split_k_batched_decode_matches_rows_alone[lengths0]	#1468	*	fails on MLX 0.33.0 too
-tests/test_glm5_next_mtp.py::test_split_k_batched_decode_matches_rows_alone[lengths1]	#1468	*	fails on MLX 0.33.0 too
-tests/test_hy_v4.py::test_nax_paths_match_their_references	#1468	*	fails on MLX 0.33.0 too
 tests/test_mcp_client.py::TestMCPClientConnect::test_connect_sse_passes_headers	#1468	*	fails on MLX 0.33.0 too
