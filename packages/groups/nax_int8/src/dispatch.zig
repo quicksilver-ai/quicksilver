@@ -603,7 +603,7 @@ pub fn compileAndValidatePipeline(
     if (dev.vt.kind != .metal or !dev.info.supportsNax()) {
         return error.UnsupportedOperation;
     }
-    const pso = try cache.getOrCompileBundle(dev, kernelBundle(selection.graph_id));
+    const pso = try qs.precompiled_catalog.compileUnitBundle(cache, dev, kernelBundle(selection.graph_id));
     const metrics = psoMetrics(pso);
     try validatePsoOccupancy(metrics, selection.occupancy);
     return .{

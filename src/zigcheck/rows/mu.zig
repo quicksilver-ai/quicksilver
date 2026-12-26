@@ -19,7 +19,7 @@ pub const rows = [_]Row{
     .{
         .id = "MU-3",
         .added_by = "1644-pr2",
-        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/qs_test_support/" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "src/precompiled_catalog.zig" },
             .{ .path = "src/device.zig" },

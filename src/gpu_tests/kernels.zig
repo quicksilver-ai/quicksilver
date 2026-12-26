@@ -2329,8 +2329,9 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
         try std.testing.expectEqual(reg_before_dup, mc.C.call(.qs_library_precompiled_count, .{}));
         try std.testing.expectEqual(loaded_before_dup, mc.C.call(.qs_library_precompiled_loaded_count, .{}));
 
-        // D2b (#1644): catalog-free backstop in qs_metal.m counts a JIT compile whose source SHA
-        // matches a registered precompiled entry under a mismatched mode.
+        // D2b (#1644): catalog-free backstop in qs_metal.m counts a JIT compile whose
+        // (source_sha256, math_mode) matches a registered entry under a different lang_ver,
+        // while leaving intentional undeclared-mode compiles uncounted.
         const d2b_src =
             \\#include <metal_stdlib>
             \\using namespace metal;
@@ -2339,11 +2340,17 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
             \\}
         ;
         const d2b_sha = qs.metal_units.sourceSha256(d2b_src);
+        const other_lv: u32 = if (lv == 0x00030002) 0x00040000 else 0x00030002;
         try ctx.dev.registerPrecompiledLibrary(probe_bytes, &.{
-            qs.PrecompiledEntry.init(d2b_sha, lv, .precise),
+            qs.PrecompiledEntry.init(d2b_sha, other_lv, .precise),
         });
         const backstop_before = mc.C.call(.qs_library_precompiled_miss_count, .{});
-        var p_backstop = try ctx.dev.compileKernel(.msl, d2b_src, "qs_1644_d2b_backstop_k", .fast);
+        // Different mode (.fast vs registered .precise): not a miss.
+        var p_undecl_mode = try ctx.dev.compileKernel(.msl, d2b_src, "qs_1644_d2b_backstop_k", .fast);
+        defer p_undecl_mode.deinit();
+        try std.testing.expectEqual(backstop_before, mc.C.call(.qs_library_precompiled_miss_count, .{}));
+        // Same mode (.precise) with mismatched lang_ver (lv vs other_lv): counts as a miss.
+        var p_backstop = try ctx.dev.compileKernel(.msl, d2b_src, "qs_1644_d2b_backstop_k", .precise);
         defer p_backstop.deinit();
         try std.testing.expectEqual(backstop_before + 1, mc.C.call(.qs_library_precompiled_miss_count, .{}));
     }

@@ -40,6 +40,7 @@ const RegKey = struct {
 var g_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_reg_slots: [MAX_REG_SLOTS]RegKey = @splat(.{});
 var g_reg_count: std.atomic.Value(usize) = .init(0);
+var g_reg_slots_full_logged: std.atomic.Value(u8) = .init(0);
 
 var g_miss_count: std.atomic.Value(u64) = .init(0);
 var g_miss_logged: std.atomic.Value(u8) = .init(0);
@@ -96,6 +97,11 @@ pub fn ensureRegisteredVTable(vt: *const hal.VTable, raw_dev: *anyopaque, api_ve
     if (cur_n < MAX_REG_SLOTS) {
         g_reg_slots[cur_n] = .{ .reg_fn_addr = addr, .api_version = api_version };
         g_reg_count.store(cur_n + 1, .release);
+    } else if (g_reg_slots_full_logged.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) {
+        std.debug.print(
+            "[quicksilver] precompiled_catalog registration cache full ({d} slots); repeating idempotent registration\n",
+            .{MAX_REG_SLOTS},
+        );
     }
 }
 
