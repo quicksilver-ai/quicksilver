@@ -195,7 +195,7 @@ If `~/.local/bin` is not on your `PATH`, `qpk` adds a line to the start file of 
 
 `qpk` looks for `quickpack.yaml` only in the current folder, not in the folders above it. So run `qpk add` in the main folder of your project. With `--local`, `qpk add` and `qpk install` never install for your user.
 
-Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `quickserve` and `quickdevice`. All three fail today ([#1783](https://github.com/quicksilver-ai/quicksilver/issues/1783), [#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build these commands from the repository instead: [qsrv](../quickserve/README.md#build-it), [quickdevice](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
+Some packages of Quicksilver have a short name, for example `qsrv` in `qpk install qsrv`. The short names are `qsrv`, `quickserve` and `quickdevice`. All three fail today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Build these commands from the repository instead: [qsrv](../quickserve/README.md#build-it), [quickdevice](../quickdevice/README.md#commands). [QUICKPACK-DESIGN.md](../../docs/QUICKPACK-DESIGN.md#user-installs-and-commands) has all rules.
 
 ### Go back
 
