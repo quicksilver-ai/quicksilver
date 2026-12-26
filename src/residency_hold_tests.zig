@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const quickweights = @import("quickweights");
 const Hold = qs.Hold;
 const HoldContext = qs.HoldContext;
 const hal = qs.backend;
@@ -4877,7 +4878,7 @@ test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and D
         .hold_ctx = hc_a,
     };
 
-    var aligned_a = ctx_a.createAlignedWeightArena(std.testing.allocator);
+    var aligned_a = quickweights.AlignedWeightArena.initWithContext(std.testing.allocator, &ctx_a);
     var src_bytes: [64]u8 = @splat(0x3C);
     const t_aligned_a = try aligned_a.copyAligned(&src_bytes, &.{16}, .float32);
 
@@ -4933,7 +4934,7 @@ test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and D
     };
     defer ctx_b.deinit();
 
-    var aligned_b = ctx_b.createAlignedWeightArena(std.testing.allocator);
+    var aligned_b = quickweights.AlignedWeightArena.initWithContext(std.testing.allocator, &ctx_b);
     defer aligned_b.deinit();
     const t_aligned_b = try aligned_b.copyAligned(&src_bytes, &.{16}, .float32);
 

@@ -114,4 +114,4 @@ The formats themselves come from [quickformats](../quickformats/README.md).
 
 Run `zig build quickquant-test -Dprecompile-metal=false` in the repository root.
 
-quickquant needs [quickformats](../quickformats/README.md), [fsopen](../fsopen/README.md) and the Quicksilver runtime. No other package needs it.
+quickquant needs [quickformats](../quickformats/README.md), [quickweights](../quickweights/README.md), [fsopen](../fsopen/README.md) and the Quicksilver runtime. No other package needs it.

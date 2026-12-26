@@ -5,6 +5,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const test_operands = @import("qs_test_operands");
 const fsopen = @import("fsopen");
+const quickweights = @import("quickweights");
 const common = @import("common.zig");
 
 test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-capture" {
@@ -6290,7 +6291,7 @@ test "gpu: #1059 PR B lazy init ops allocate zero active memory until read and p
         defer std.testing.allocator.free(path_z);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(path_z.ptr, smap, meta));
 
-        var sf = try qs.weights.SafetensorsFile.openHostReadOnly(std.testing.allocator, path_z);
+        var sf = try quickweights.SafetensorsFile.openHostReadOnly(std.testing.allocator, path_z);
         defer sf.deinit();
         const full_bytes = sf.getBytes("full") orelse return error.TestUnexpectedResult;
         const strided_bytes = sf.getBytes("strided") orelse return error.TestUnexpectedResult;
