@@ -25,30 +25,65 @@ pub const Error = error{
     IoFailed,
 };
 
+pub const BuildMode = enum {
+    built,
+    prebuilt,
+
+    pub fn label(self: BuildMode) []const u8 {
+        return switch (self) {
+            .built => "built",
+            .prebuilt => "prebuilt",
+        };
+    }
+
+    pub fn parse(raw: []const u8) ?BuildMode {
+        if (std.mem.eql(u8, raw, "built")) return .built;
+        if (std.mem.eql(u8, raw, "prebuilt")) return .prebuilt;
+        return null;
+    }
+};
+
 pub const Entry = struct {
     kind: manifest.DepKind,
     name: []u8,
     build_key: [64]u8,
     prepared_sha256: [64]u8,
     built_tree_sha256: [64]u8,
+    build_mode: BuildMode = .built,
+    prebuilt_asset: ?[]u8 = null,
+    prebuilt_sha256: ?[64]u8 = null,
 
     pub fn deinit(self: *Entry, a: Allocator) void {
         a.free(self.name);
+        if (self.prebuilt_asset) |pa| a.free(pa);
     }
 
     pub fn clone(self: *const Entry, a: Allocator) Allocator.Error!Entry {
+        const name_dup = try a.dupe(u8, self.name);
+        errdefer a.free(name_dup);
+        const pa_dup = if (self.prebuilt_asset) |pa| try a.dupe(u8, pa) else null;
         return .{
             .kind = self.kind,
-            .name = try a.dupe(u8, self.name),
+            .name = name_dup,
             .build_key = self.build_key,
             .prepared_sha256 = self.prepared_sha256,
             .built_tree_sha256 = self.built_tree_sha256,
+            .build_mode = self.build_mode,
+            .prebuilt_asset = pa_dup,
+            .prebuilt_sha256 = self.prebuilt_sha256,
         };
     }
 };
 
 const ROOT_KEYS = [_][]const u8{ "format", "packages" };
-const ENTRY_KEYS = [_][]const u8{ "build_key", "prepared_sha256", "built_tree_sha256" };
+const ENTRY_KEYS = [_][]const u8{
+    "build_key",
+    "prepared_sha256",
+    "built_tree_sha256",
+    "build_mode",
+    "prebuilt_asset",
+    "prebuilt_sha256",
+};
 
 fn isLowerHex64(s: []const u8) bool {
     if (s.len != 64) return false;
@@ -103,6 +138,12 @@ pub const Receipt = struct {
                 e.build_key = build_key;
                 e.prepared_sha256 = prepared_sha256;
                 e.built_tree_sha256 = built_tree_sha256;
+                e.build_mode = .built;
+                if (e.prebuilt_asset) |old_pa| {
+                    self.allocator.free(old_pa);
+                    e.prebuilt_asset = null;
+                }
+                e.prebuilt_sha256 = null;
                 return;
             }
         }
@@ -114,6 +155,44 @@ pub const Receipt = struct {
             .build_key = build_key,
             .prepared_sha256 = prepared_sha256,
             .built_tree_sha256 = built_tree_sha256,
+        });
+    }
+
+    pub fn upsertPrebuilt(
+        self: *Receipt,
+        kind: manifest.DepKind,
+        name: []const u8,
+        build_key: [64]u8,
+        prepared_sha256: [64]u8,
+        built_tree_sha256: [64]u8,
+        prebuilt_asset: []const u8,
+        prebuilt_sha256: [64]u8,
+    ) Allocator.Error!void {
+        const asset_dup = try self.allocator.dupe(u8, prebuilt_asset);
+        errdefer self.allocator.free(asset_dup);
+        for (self.entries.items) |*e| {
+            if (e.kind == kind and std.mem.eql(u8, e.name, name)) {
+                e.build_key = build_key;
+                e.prepared_sha256 = prepared_sha256;
+                e.built_tree_sha256 = built_tree_sha256;
+                e.build_mode = .prebuilt;
+                if (e.prebuilt_asset) |old_pa| self.allocator.free(old_pa);
+                e.prebuilt_asset = asset_dup;
+                e.prebuilt_sha256 = prebuilt_sha256;
+                return;
+            }
+        }
+        const name_dup = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_dup);
+        try self.entries.append(self.allocator, .{
+            .kind = kind,
+            .name = name_dup,
+            .build_key = build_key,
+            .prepared_sha256 = prepared_sha256,
+            .built_tree_sha256 = built_tree_sha256,
+            .build_mode = .prebuilt,
+            .prebuilt_asset = asset_dup,
+            .prebuilt_sha256 = prebuilt_sha256,
         });
     }
 
@@ -151,6 +230,25 @@ pub const Receipt = struct {
             if (!isLowerHex64(bk) or !isLowerHex64(prep) or !isLowerHex64(built)) {
                 return error.InvalidReceipt;
             }
+            const bm_raw = tbl.getOptionalString("build_mode", null) catch return error.InvalidReceipt;
+            const build_mode: BuildMode = if (bm_raw) |s| (BuildMode.parse(s) orelse return error.InvalidReceipt) else .built;
+            const pa_raw = tbl.getOptionalString("prebuilt_asset", null) catch return error.InvalidReceipt;
+            const ps_raw = tbl.getOptionalString("prebuilt_sha256", null) catch return error.InvalidReceipt;
+            var pa_dup: ?[]u8 = null;
+            errdefer if (pa_dup) |s| allocator.free(s);
+            var ps_arr: ?[64]u8 = null;
+            switch (build_mode) {
+                .built => {
+                    if (pa_raw != null or ps_raw != null) return error.InvalidReceipt;
+                },
+                .prebuilt => {
+                    const pa = pa_raw orelse return error.InvalidReceipt;
+                    const ps = ps_raw orelse return error.InvalidReceipt;
+                    if (!manifest.isSafeName(pa) or !isLowerHex64(ps)) return error.InvalidReceipt;
+                    pa_dup = try allocator.dupe(u8, pa);
+                    ps_arr = ps[0..64].*;
+                },
+            }
             if (out.find(kind, name_s) != null) return error.InvalidReceipt;
             const name_dup = try allocator.dupe(u8, name_s);
             errdefer allocator.free(name_dup);
@@ -160,6 +258,9 @@ pub const Receipt = struct {
                 .build_key = bk[0..64].*,
                 .prepared_sha256 = prep[0..64].*,
                 .built_tree_sha256 = built[0..64].*,
+                .build_mode = build_mode,
+                .prebuilt_asset = pa_dup,
+                .prebuilt_sha256 = ps_arr,
             });
         }
         return out;
@@ -198,6 +299,17 @@ pub const Receipt = struct {
                 ":\n    build_key: \"{s}\"\n    prepared_sha256: \"{s}\"\n    built_tree_sha256: \"{s}\"\n",
                 .{ &e.build_key, &e.prepared_sha256, &e.built_tree_sha256 },
             );
+            if (e.build_mode == .prebuilt) {
+                try w.writeAll("    build_mode: prebuilt\n");
+                if (e.prebuilt_asset) |pa| {
+                    try w.writeAll("    prebuilt_asset: ");
+                    try qsyaml.writeScalar(w, pa);
+                    try w.writeByte('\n');
+                }
+                if (e.prebuilt_sha256) |ps| {
+                    try w.print("    prebuilt_sha256: \"{s}\"\n", .{&ps});
+                }
+            }
         }
         return aw.toOwnedSlice();
     }
@@ -284,8 +396,32 @@ test "error-path: Receipt.upsert" {
             defer r.deinit();
             try Receipt.upsert(&r, .kernel, "kdemo", b, p, bt);
             try Receipt.upsert(&r, .kernel, "kdemo", b, p, bt);
+            try Receipt.upsertPrebuilt(&r, .backend, "quickmetal", b, p, bt, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", p);
+            try Receipt.upsertPrebuilt(&r, .backend, "quickmetal", b, p, bt, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", bt);
         }
     }.runUpsert, .{ bk, prep, built });
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: Receipt.upsertPrebuilt" {
+    const qsgate = @import("qsgate");
+    const bk: [64]u8 = "1111111111111111111111111111111111111111111111111111111111111111".*;
+    const prep: [64]u8 = "2222222222222222222222222222222222222222222222222222222222222222".*;
+    const built: [64]u8 = "3333333333333333333333333333333333333333333333333333333333333333".*;
+    const runs = try qsgate.run(struct {
+        fn runPre(a: Allocator, b: [64]u8, p: [64]u8, bt: [64]u8) !void {
+            var r = Receipt.init(a);
+            defer r.deinit();
+            try Receipt.upsertPrebuilt(&r, .model, "qwen4", b, p, bt, "qwen4-0.1.0-darwin-arm64-metal-apple10.tar.gz", p);
+            const txt = try r.serialize(a);
+            defer a.free(txt);
+            var parsed = try Receipt.parse(a, txt);
+            defer parsed.deinit();
+            const got = parsed.find(.model, "qwen4").?;
+            try std.testing.expectEqual(BuildMode.prebuilt, got.build_mode);
+            try std.testing.expectEqualStrings("qwen4-0.1.0-darwin-arm64-metal-apple10.tar.gz", got.prebuilt_asset.?);
+        }
+    }.runPre, .{ bk, prep, built });
     try std.testing.expect(runs >= 1);
 }
 

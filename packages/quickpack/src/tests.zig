@@ -35,6 +35,7 @@ const home_env_mod = @import("home_env.zig");
 const short_names_mod = @import("short_names.zig");
 const zig_preflight_mod = @import("zig_preflight.zig");
 const bin_links_mod = @import("bin_links.zig");
+const binary_inspect_mod = @import("binary_inspect.zig");
 const publish_release_mod = @import("publish_release.zig");
 const release_fetch_mod = @import("release_fetch.zig");
 
@@ -50,6 +51,7 @@ comptime {
     _ = short_names_mod;
     _ = zig_preflight_mod;
     _ = bin_links_mod;
+    _ = binary_inspect_mod;
     _ = publish_release_mod;
     _ = release_fetch_mod;
 }

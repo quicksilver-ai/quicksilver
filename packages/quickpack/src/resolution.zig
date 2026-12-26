@@ -218,7 +218,7 @@ pub fn checkEntryBuiltMatches(
         .endpoint = triple.backend,
         .target_os = triple.os,
     }) != null;
-    const derived_built = manifest.deriveEntryBuilt(sec.buildMode(), has_eff_build, e.archive_kind == .prebuilt);
+    const derived_built = manifest.deriveEntryBuilt(sec.buildMode(), has_eff_build, false);
     if (e.built != derived_built) {
         std.debug.print(
             "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",

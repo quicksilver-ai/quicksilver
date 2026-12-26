@@ -246,11 +246,20 @@ device_ver=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpac
   exit 1
 }
 
+key_file_pin=$(tr -d '[:space:]' < packages/quickpack/release-key.sha256)
+[[ "$key_file_pin" =~ ^[0-9a-f]{64}$ ]] || {
+  echo "prepare-qpk-release: invalid fingerprint in packages/quickpack/release-key.sha256: '$key_file_pin'" >&2
+  exit 1
+}
 pinned=$(awk -F"'" '/^pinned_key_sha256 = / {print $2; exit}' scripts/install-qpk.sh)
 [[ "$pinned" =~ ^[0-9a-f]{64}$ ]] || {
   echo "prepare-qpk-release: invalid pinned_key_sha256 in scripts/install-qpk.sh: '$pinned'" >&2
   exit 1
 }
+if [[ "$pinned" != "$key_file_pin" ]]; then
+  echo "prepare-qpk-release: scripts/install-qpk.sh ($pinned) disagrees with packages/quickpack/release-key.sha256 ($key_file_pin)" >&2
+  exit 1
+fi
 grep -Fq "$pinned" docs/QUICKPACK-SUPPORT.md || {
   echo "prepare-qpk-release: docs/QUICKPACK-SUPPORT.md does not match pinned_key_sha256 ($pinned)" >&2
   exit 1
@@ -310,6 +319,10 @@ tar -xzf "$host_archive" -C "$bin_dir"
 got_ver=$("$bin_dir/qpk" --version 2>&1)
 if ! grep -Fq "qpk $version" <<<"$got_ver"; then
   echo "prepare-qpk-release: extracted qpk --version ('$got_ver') disagrees with version '$version'" >&2
+  exit 1
+fi
+if [[ "$got_ver" == *"[test-key]"* ]]; then
+  echo "prepare-qpk-release: refusing test-key qpk build ('$got_ver')" >&2
   exit 1
 fi
 

@@ -4019,12 +4019,12 @@ pub const BuildMode = enum {
 };
 
 /// Single owner for deciding whether a Lock v5 entry carries `built: true`.
-/// A lock entry is `built: true` iff the section allows builds, the package has an
-/// effective install-time build command, and it is not satisfied by a prebuilt archive.
-/// Independent of whether the current command actually executed the build (`lock`,
-/// `update`, `install --no-build`, `install`, and `preflight` all share this decider).
-pub fn deriveEntryBuilt(section_mode: BuildMode, has_effective_build: bool, is_prebuilt: bool) bool {
-    return section_mode.allowsBuilds() and has_effective_build and !is_prebuilt;
+/// A lock entry is `built: true` iff the section allows builds and the package has an
+/// effective install-time build command (independent of whether a given machine satisfies
+/// the package via a ready-built archive or builds from source, preserving D3 platform-
+/// independent lockfiles).
+pub fn deriveEntryBuilt(section_mode: BuildMode, has_effective_build: bool, _: bool) bool {
+    return section_mode.allowsBuilds() and has_effective_build;
 }
 
 pub const LockSection = struct {
