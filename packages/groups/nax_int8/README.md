@@ -41,7 +41,7 @@ UnsupportedComposition
 
 *HINT4L* stores 4-bit weights in groups of 16 with per-block scales.
 
-To run the kernel, call `encode` or `encodeGemv`. It does not take `choice`. Pass the input, the weights and the last step, with their tensors. [src/gpu_tests/fusion_nax_int8.zig](../../../src/gpu_tests/fusion_nax_int8.zig) has working calls.
+To run the kernel, call `encode` or `encodeGemv`. It does not take `choice`. Pass the input, the weights and the last step, with their tensors. [test/gpu/fusion_nax_int8.zig](test/gpu/fusion_nax_int8.zig) has working calls.
 
 ## Main types and functions
 

@@ -41,7 +41,7 @@ UnsupportedComposition
 
 `matmul_bm64` is the main loop for many rows. `mlx_q4_g64` means 4-bit MLX weights, where each group of 64 shares a scale.
 
-To run the kernel, call `encode`. It does not take `choice`. Pass the main loop, the weights and the last step again, with their tensors. [src/gpu_tests/fusion_nax_bf16.zig](../../../src/gpu_tests/fusion_nax_bf16.zig) has working calls.
+To run the kernel, call `encode`. It does not take `choice`. Pass the main loop, the weights and the last step again, with their tensors. [test/gpu/fusion_nax_bf16.zig](test/gpu/fusion_nax_bf16.zig) has working calls.
 
 ## Main types and functions
 
