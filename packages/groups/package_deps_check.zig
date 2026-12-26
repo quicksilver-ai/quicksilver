@@ -50,6 +50,24 @@ pub const OWNED_AUX_MODULES = [_]OwnedAuxModule{
 /// D8 cleanups; any stale row fails closed with `error.StaleAllowlistEntry`.
 pub const D8_BUILD_ALLOWLIST = [_]D8AllowEntry{};
 
+/// What the `build.zig` of a package reads from outside its folder although its `build.zig.zon` does not declare the neighbour.
+pub const OutsideRead = struct {
+    build_rel: []const u8,
+    /// The path as `build.zig` writes it.
+    path: []const u8,
+};
+
+/// Known outside reads. Each package here declares other neighbours, so nobody takes it for one that builds alone. Declare a new
+/// neighbour and use it with `b.dependency`; do not add it here. A stale row fails.
+pub const OUTSIDE_READS = [_]OutsideRead{
+    .{ .build_rel = "packages/quickpack/build.zig", .path = "../../scripts/qpk-paths.tsv" },
+    .{ .build_rel = "packages/quickserve/build.zig", .path = "../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text" },
+    .{ .build_rel = "packages/quickserve/build.zig", .path = "../../recipes" },
+    .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickengine/src/root.zig" },
+    .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickformats/src/root.zig" },
+    .{ .build_rel = "packages/quickserve/build.zig", .path = "../quickstream/src/root.zig" },
+};
+
 pub const PackageDepsError = error{
     InvalidImportsTsv,
     ImportNameConflict,
@@ -64,6 +82,7 @@ pub const PackageDepsError = error{
     DepVersionRangeMismatch,
     RootInTreeDep,
     UnusedZonDependency,
+    UndeclaredNeighbour,
     MissingStoreBuildZig,
     UnknownBuildStep,
     BuildListFailed,
@@ -96,6 +115,7 @@ pub const GroupExtraRef = struct {
 pub const CheckOptions = struct {
     owned_aux_modules: []const OwnedAuxModule = &OWNED_AUX_MODULES,
     d8_allowlist: []const D8AllowEntry = &D8_BUILD_ALLOWLIST,
+    outside_reads: []const OutsideRead = &OUTSIDE_READS,
     /// Additional target package names referenced by non-Zig channels (e.g., kernel-group
     /// C++ `#include` / `.cpp_header` refs already verified by R4) so A1's unused check
     /// recognizes them as live dependencies.
@@ -921,6 +941,59 @@ pub fn parseZonDepKeys(a: std.mem.Allocator, zon_bytes: []const u8) ![][]u8 {
     return keys.toOwnedSlice(a);
 }
 
+/// A1: a package with a `build.zig.zon` says there which neighbours it reads. A `"../..."` path in its `build.zig` must lead into a declared
+/// `.path` dependency or stand in `OUTSIDE_READS`. Otherwise the package looks as if it built alone, and `check-package-graph.sh` E2 tries that.
+fn checkOutsideReads(
+    a: std.mem.Allocator,
+    dir_rel: []const u8,
+    build_rel: []const u8,
+    zon_bytes: []const u8,
+    build_bytes: []const u8,
+    opts: CheckOptions,
+    hits: []usize,
+    first_err: *?anyerror,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var declared: std.ArrayListUnmanaged([]const u8) = .empty;
+    const zon = try std.zig.Ast.parse(arena, try std.mem.concatWithSentinel(arena, u8, &.{zon_bytes}, 0), .{ .mode = .zon });
+    if (zon.errors.len != 0) return error.InvalidZigSource;
+    for (0..zon.tokens.len -| 3) |ti| {
+        const tok: u32 = @intCast(ti);
+        if (zon.tokenTag(tok) != .period or zon.tokenTag(tok + 1) != .identifier or zon.tokenTag(tok + 2) != .equal or
+            zon.tokenTag(tok + 3) != .string_literal or !std.mem.eql(u8, zon.tokenSlice(tok + 1), "path")) continue;
+        const path = std.zig.string_literal.parseAlloc(arena, zon.tokenSlice(tok + 3)) catch return error.InvalidZigSource;
+        try declared.append(arena, try std.fs.path.resolvePosix(arena, &.{ "/", dir_rel, path }));
+    }
+
+    const build = try std.zig.Ast.parse(arena, try std.mem.concatWithSentinel(arena, u8, &.{build_bytes}, 0), .{ .mode = .zig });
+    if (build.errors.len != 0) return error.InvalidZigSource;
+    next: for (0..build.tokens.len) |ti| {
+        const tok: u32 = @intCast(ti);
+        if (build.tokenTag(tok) != .string_literal) continue;
+        const path = std.zig.string_literal.parseAlloc(arena, build.tokenSlice(tok)) catch return error.InvalidZigSource;
+        if (!std.mem.startsWith(u8, path, "../")) continue;
+        const target = try std.fs.path.resolvePosix(arena, &.{ "/", dir_rel, path });
+        for (declared.items) |d| {
+            if (std.mem.eql(u8, target, d) or (std.mem.startsWith(u8, target, d) and target[d.len] == '/')) continue :next;
+        }
+        for (opts.outside_reads, hits) |row, *hit| {
+            if (std.mem.eql(u8, row.build_rel, build_rel) and std.mem.eql(u8, row.path, path)) {
+                hit.* += 1;
+                continue :next;
+            }
+        }
+        logFail(
+            opts.quiet,
+            "[package-deps-check] A1 FAIL {s}: reads '{s}', which its build.zig.zon does not declare (declare the neighbour and use b.dependency)\n",
+            .{ build_rel, path },
+        );
+        recordErr(first_err, error.UndeclaredNeighbour);
+    }
+}
+
 /// Scan a `build.zig` file via `std.zig.Ast` for dependency names used in
 /// `*.dependency("name", ...)`, `*.lazyDependency("name", ...)`, or `@import("name")`.
 pub fn collectBuildZigUsedDeps(a: std.mem.Allocator, build_bytes: []const u8) !std.StringHashMapUnmanaged(void) {
@@ -1481,6 +1554,10 @@ pub fn checkRepoPackageDeps(
     defer a.free(d8_hits);
     @memset(d8_hits, 0);
 
+    const outside_hits = try a.alloc(usize, opts.outside_reads.len);
+    defer a.free(outside_hits);
+    @memset(outside_hits, 0);
+
     // 3. A1 scan of Zig sources inside every package under `packages/` that has `quickpack.yaml`.
     for (manifests.items) |*rec| {
         if (std.mem.eql(u8, rec.dir_rel, ".")) continue;
@@ -1599,6 +1676,14 @@ pub fn checkRepoPackageDeps(
 
             const zon_bytes = try fsopen.readAlloc(a, repo_fd, zon_rel, .{ .source = .project, .max_bytes = 1024 * 1024 });
             defer a.free(zon_bytes);
+            if (!std.mem.eql(u8, zdir, ".") and fileExistsBeneath(a, repo_fd, zdir, "build.zig")) {
+                const own_build = try fsopen.readAlloc(a, repo_fd, build_rel, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+                defer a.free(own_build);
+                checkOutsideReads(a, zdir, build_rel, zon_bytes, own_build, opts, outside_hits, &first_err) catch |err| {
+                    logFail(opts.quiet, "[package-deps-check] A1 FAIL {s}: cannot read the paths ({s})\n", .{ build_rel, @errorName(err) });
+                    recordErr(&first_err, err);
+                };
+            }
             const dep_keys = parseZonDepKeys(a, zon_bytes) catch |err| {
                 logFail(opts.quiet, "[package-deps-check] A1 FAIL {s}: invalid zon ({s})\n", .{ zon_rel, @errorName(err) });
                 recordErr(&first_err, err);
@@ -1785,6 +1870,12 @@ pub fn checkRepoPackageDeps(
                 recordErr(&first_err, error.StaleAllowlistEntry);
             }
         }
+        for (opts.outside_reads, outside_hits) |row, n| {
+            if (n == 0) {
+                logFail(opts.quiet, "[package-deps-check] A1 FAIL stale OUTSIDE_READS row '{s}' '{s}'\n", .{ row.build_rel, row.path });
+                recordErr(&first_err, error.StaleAllowlistEntry);
+            }
+        }
         for (opts.d8_allowlist, 0..) |row, i| {
             if (d8_hits[i] == 0) {
                 logFail(
@@ -1949,6 +2040,7 @@ test "package-deps-check: baseline fixture passes (case 17)" {
     try checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, .{
         .owned_aux_modules = &.{},
         .d8_allowlist = &.{},
+        .outside_reads = &.{},
         .step_override = FIXTURE_STEPS,
         .quiet = true,
     });
@@ -1959,6 +2051,7 @@ test "package-deps-check: A1 missing, unused, no-manifest, range, zon-unused (ca
     const base_opts: CheckOptions = .{
         .owned_aux_modules = &.{},
         .d8_allowlist = &.{},
+        .outside_reads = &.{},
         .step_override = FIXTURE_STEPS,
         .quiet = true,
     };
@@ -2090,11 +2183,52 @@ test "package-deps-check: A1 missing, unused, no-manifest, range, zon-unused (ca
     }
 }
 
+test "package-deps-check: A1 a package with a build.zig.zon declares the neighbours that its build.zig reads" {
+    const a = std.testing.allocator;
+    const zon = "packages/quickterm/build.zig.zon";
+    const alone = ".{ .name = .quickterm, .version = \"0.1.0\", .paths = .{\"src\"}, .dependencies = .{} }";
+    const declares = ".{ .name = .quickterm, .version = \"0.1.0\", .dependencies = .{ .fsopen = .{ .path = \"../fsopen\" } } }";
+    const uses = "pub fn build(b: *@import(\"std\").Build) void { _ = b.dependency(\"fsopen\", .{}); _ = b.path(\"src/x.zig\"); }";
+    const reads = "pub fn build(b: *@import(\"std\").Build) void { _ = b.path(\"../fsopen/src/fsopen.zig\"); }";
+    const both = "pub fn build(b: *@import(\"std\").Build) void { _ = b.dependency(\"fsopen\", .{}); _ = b.path(\"../fsopen/src/fsopen.zig\"); }";
+    const similar = "pub fn build(b: *@import(\"std\").Build) void { _ = b.dependency(\"fsopen\", .{}); _ = b.path(\"../fsopen2/a.zig\"); }";
+    const known = [_]OutsideRead{.{ .build_rel = "packages/quickterm/build.zig", .path = "../fsopen/src/fsopen.zig" }};
+    const cases = [_]struct { zon: ?[]const u8, build: []const u8, allow: []const OutsideRead = &.{}, want: ?anyerror = null }{
+        // quicktok, 2026-12-26: a new build.zig.zon without dependencies, beside "../" paths.
+        .{ .zon = alone, .build = reads, .want = error.UndeclaredNeighbour },
+        .{ .zon = declares, .build = similar, .want = error.UndeclaredNeighbour },
+        .{ .zon = declares, .build = uses },
+        .{ .zon = declares, .build = both },
+        .{ .zon = null, .build = reads },
+        .{ .zon = alone, .build = reads, .allow = &known },
+        .{ .zon = declares, .build = uses, .allow = &known, .want = error.StaleAllowlistEntry },
+    };
+    for (cases, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        if (c.zon) |text| try writeFixture(a, tmp.dir.handle, "repo/" ++ zon, text);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/build.zig", c.build);
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        const got = checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, .{
+            .owned_aux_modules = &.{},
+            .d8_allowlist = &.{},
+            .outside_reads = c.allow,
+            .step_override = FIXTURE_STEPS,
+            .quiet = true,
+        });
+        if (c.want) |e| try std.testing.expectError(e, got) else try got;
+    }
+}
+
 test "package-deps-check: A1 root rule, unknown name, conflict, files exemption, test-only import (cases 13, 14, 15, 15b, 16)" {
     const a = std.testing.allocator;
     const base_opts: CheckOptions = .{
         .owned_aux_modules = &.{},
         .d8_allowlist = &.{},
+        .outside_reads = &.{},
         .step_override = FIXTURE_STEPS,
         .quiet = true,
     };
@@ -2194,6 +2328,7 @@ test "package-deps-check: A2 store/scripts lookup and stale allowlists (cases 10
     const base_opts: CheckOptions = .{
         .owned_aux_modules = &.{},
         .d8_allowlist = &.{},
+        .outside_reads = &.{},
         .step_override = FIXTURE_STEPS,
         .quiet = true,
     };
@@ -2263,6 +2398,7 @@ test "package-deps-check: A2 store/scripts lookup and stale allowlists (cases 10
         const opts_stale_aux: CheckOptions = .{
             .owned_aux_modules = &.{.{ .mod = "unused_aux_mod", .pkg = "quickgroup-attn" }},
             .d8_allowlist = &.{},
+            .outside_reads = &.{},
             .step_override = FIXTURE_STEPS,
             .check_stale = true,
             .quiet = true,
@@ -2276,6 +2412,7 @@ test "package-deps-check: qpk schema sections, https repo normalization, and mul
     const base_opts: CheckOptions = .{
         .owned_aux_modules = &.{},
         .d8_allowlist = &.{},
+        .outside_reads = &.{},
         .step_override = FIXTURE_STEPS,
         .quiet = true,
     };
