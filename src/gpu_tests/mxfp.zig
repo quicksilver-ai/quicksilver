@@ -5,7 +5,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickmlx = @import("quickmlx");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 const f32ToBf16 = qs.f32ToBf16;
 const bf16ToF32 = qs.bf16ToF32;
 

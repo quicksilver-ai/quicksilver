@@ -20,6 +20,7 @@ Single planner for `ci-plan`:
    - Fail-closed: any unknown path, any unmapped kernel file, any changed kernel whose
      family has no mapped parity rows, any edit to core runtime/encoder/ABI/harness/CI
      plumbing, or any hub-file hunk outside a recognized op declaration falls back to `full`.
+3. `linux_set` and the `run_linux_*` flags: how much of the Linux set a pull request runs (`linux_set_for`).
 """
 
 from __future__ import annotations
@@ -1616,6 +1617,67 @@ def scheduled_run_is_unchanged(repo: pathlib.Path, repo_name: str, api_url: str,
     )
 
 
+# The jobs that show that a pull request into main had its whole Linux set, by their names in ci.yml. The last one is called so only for a pull
+# request into main, and needs all others and quicktok (`full-linux-set`). The long ones are here too, because a documentation change skips them.
+WHOLE_SET_JOBS = frozenset({
+    "Fast host gate (Linux)", "Host static checks (Linux)", "Portable Zig & package tests (Linux)", "TSan & ReleaseSafe race tests (Linux)",
+    "fsopen & ShellCheck (Linux)", "Quickpack core & recovery (Linux)", "Quickpack project suites (Linux)", "Quickpack release dry run (Linux)",
+    "MG-1 checker self-tests (Linux)", "fsopen Linux tests", "Full Linux set for main",
+})
+
+
+def merged_head_with_this_tree(repo: pathlib.Path) -> tuple[str, str]:
+    """(head of the merged pull request, why): only if HEAD is a merge that changed nothing against that head. Otherwise ("", why not)."""
+
+    def git(*a: str) -> str:
+        p = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=False)
+        return p.stdout.strip() if p.returncode == 0 else ""
+
+    commits = git("rev-list", "--parents", "-n", "1", "HEAD").split()
+    if len(commits) != 3 or not all(SHA40_RE.match(c) for c in commits):
+        return "", "HEAD is not a merge of one pull request"
+    _, base, head = commits
+    # With main's old state in it, the merge that the pull request's run tested has the tree of the head itself.
+    if git("merge-base", base, head) != base:
+        return "", "the pull request did not contain main"
+    tree = git("rev-parse", "HEAD^{tree}")
+    if not SHA40_RE.match(tree) or git("rev-parse", f"{head}^{{tree}}") != tree:
+        return "", "main's tree differs from the pull request's"
+    return head, f"same tree {tree[:12]}"
+
+
+def match_whole_set(head: str, run: object, jobs_payload: object) -> bool:
+    """Pure verifier: this run of a pull request with this head passed the whole Linux set. Fail-closed."""
+    if not isinstance(run, dict) or not isinstance(jobs_payload, dict) or not SHA40_RE.match(head):
+        return False
+    if (run.get("event"), run.get("head_sha"), run.get("conclusion")) != ("pull_request", head, "success"):
+        return False
+    # GitHub lists the jobs of the last attempt only. A job that was red and got green in a second attempt is no proof.
+    if type(run.get("run_attempt")) is not int or run["run_attempt"] != 1:
+        return False
+    jobs = jobs_payload.get("jobs")
+    if not isinstance(jobs, list) or jobs_payload.get("total_count") != len(jobs) or not all(isinstance(j, dict) for j in jobs):
+        return False
+    ends = [(j.get("name"), j.get("conclusion")) for j in jobs]
+    return all([c for n, c in ends if n == name] == ["success"] for name in WHOLE_SET_JOBS)
+
+
+def merge_is_tested(repo: pathlib.Path, repo_name: str, api_url: str, token: str, ref: str) -> tuple[bool, str]:
+    """Fail-closed: may this push to main be skipped, because the merged pull request passed the whole Linux set on the same tree?"""
+    if ref != "refs/heads/main" or not REPO_RE.match(repo_name) or not token:
+        return False, "push without main ref, repository name or GITHUB_TOKEN"
+    head, why = merged_head_with_this_tree(repo)
+    if not head:
+        return False, why
+    api = f"repos/{repo_name}/actions"
+    found = _gh_api_json(api_url, f"{api}/workflows/ci.yml/runs?event=pull_request&head_sha={head}&status=success&per_page=10", token)
+    for run in (found.get("workflow_runs") if isinstance(found, dict) else None) or []:
+        run_id = run.get("id") if isinstance(run, dict) else None
+        if isinstance(run_id, int) and match_whole_set(head, run, _gh_api_json(api_url, f"{api}/runs/{run_id}/jobs?per_page=100", token)):
+            return True, f"{why}: the whole Linux set passed in run {run_id} of the merged pull request"
+    return False, f"{why}, but no run of {head[:12]} with the whole Linux set"
+
+
 # ---- Linux subsystem job scoping on `pull_request` (#1427 follow-up). ----
 # On `push` (including `ci-batch/**` and `main`) or any unrecognized path, ALL 4 Linux subsystem jobs run (fail-closed).
 LINUX_CORE_ALL_GLOBS: tuple[str, ...] = (
@@ -1783,6 +1845,24 @@ def _plan_linux_jobs(files: list[str]) -> tuple[bool, bool, bool, bool, str]:
     return qpk, fsopen, tsan, mg1, f"linux PR jobs: {','.join(active) if active else 'static-only'}"
 
 
+FULL_LINUX_LABEL = "full-linux"
+
+
+def linux_set_for(base_ref: str, draft: str, labels: list[str]) -> str:
+    """How much of the Linux set a pull request runs. Only the base branch can make it less than `complete`, never a label.
+
+    complete  into main, a merge batch included, or anything unclear: every Linux job
+    labeled   into batch/**, with the label full-linux, which asks for the merge: by changed paths, without the release dry run
+    quick     into batch/**, still in review: the same without the TSan, Quickpack project and MG-1 jobs
+    draft     a draft into batch/**: only the fast gate
+    """
+    if not base_ref.startswith("batch/") or draft not in ("true", "false"):
+        return "complete"
+    if draft == "true":
+        return "draft"
+    return "labeled" if FULL_LINUX_LABEL in labels else "quick"
+
+
 def decide(
     repo: pathlib.Path,
     event: str,
@@ -1794,8 +1874,9 @@ def decide(
     already_tested: bool = False,
     already_tested_reason: str = "",
     mac_ci: str = "",
+    linux_set: str = "complete",
 ) -> dict[str, object]:
-    skip = bool(event == "schedule" and already_tested)
+    skip = bool(event in ("schedule", "push") and already_tested)
     run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = False
     linux_reason = ""
     if event != "pull_request":
@@ -1805,8 +1886,7 @@ def decide(
             reason = f"already tested: {already_tested_reason}"
             parity_scope, parity_exports, parity_rows = "full", [], []
             gpu_test_scope, gpu_test_filters = "full", []
-            scope_reason = "skipped: this commit has a green scheduled run"
-            linux_reason = "skipped: this commit has a green scheduled run"
+            scope_reason = linux_reason = "skipped: already tested"
         else:
             docs_only, run_builds, reason = False, True, f"event={event} always runs all builds"
             parity_scope, parity_exports, parity_rows = "full", [], []
@@ -1846,6 +1926,21 @@ def decide(
             )
             run_linux_qpk, run_linux_fsopen, run_linux_tsan, run_linux_mg1, linux_reason = _plan_linux_jobs(files)
 
+    run_linux_projects = run_linux_release = run_linux_qpk
+    if event == "pull_request" and run_builds:
+        linux_reason += f"; Linux set: {linux_set}"
+        if linux_set == "complete":
+            run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = run_linux_projects = run_linux_release = True
+        elif linux_set == "labeled":
+            run_linux_release = False
+        elif linux_set == "quick":
+            run_linux_tsan = run_linux_mg1 = run_linux_projects = run_linux_release = False
+        elif linux_set == "draft":
+            run_builds, reason = False, "draft -> only the fast gate"
+            run_linux_qpk = run_linux_fsopen = run_linux_tsan = run_linux_mg1 = run_linux_projects = run_linux_release = False
+        else:
+            raise ValueError(f"unknown Linux set {linux_set!r}")
+
     # The Mac tests run on our own Macs and report the commit status `quicksilver/mac-tests`. GitHub starts them only while the
     # repository variable MAC_CI is `on`, and never for a pull request.
     run_macos = run_builds and event != "pull_request" and mac_ci == "on"
@@ -1863,6 +1958,9 @@ def decide(
         "run_linux_fsopen": "true" if run_linux_fsopen else "false",
         "run_linux_tsan": "true" if run_linux_tsan else "false",
         "run_linux_mg1": "true" if run_linux_mg1 else "false",
+        "run_linux_projects": "true" if run_linux_projects else "false",
+        "run_linux_release": "true" if run_linux_release else "false",
+        "linux_set": linux_set,
     }
     return {
         "event": event,
@@ -1879,6 +1977,9 @@ def decide(
         "run_linux_fsopen": run_linux_fsopen,
         "run_linux_tsan": run_linux_tsan,
         "run_linux_mg1": run_linux_mg1,
+        "run_linux_projects": run_linux_projects,
+        "run_linux_release": run_linux_release,
+        "linux_set": linux_set,
         "reason": reason,
         "scope_reason": scope_reason,
         "linux_reason": linux_reason,
@@ -1895,8 +1996,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ref", default="")
     ap.add_argument("--repo-name", default="")
     ap.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
-    ap.add_argument("--check-schedule", action="store_true", help="Skip a scheduled run if an earlier one passed on this commit.")
+    ap.add_argument("--check-tested", action="store_true",
+                    help="Skip a scheduled run if an earlier one passed on this commit, and a push to main if the merged pull request passed on this tree.")
     ap.add_argument("--mac-ci", default="", help="Repository variable MAC_CI. Only `on` lets GitHub start Mac jobs.")
+    ap.add_argument("--base-ref", default="", help="Branch that the pull request goes into. Without it the whole Linux set runs.")
+    ap.add_argument("--draft", default="", help="true or false, as in the pull request event.")
+    ap.add_argument("--labels", default="[]", help="Names of the pull request's labels, as a JSON list.")
     ap.add_argument("--changed-files-stdin", action="store_true")
     ap.add_argument("--github-output", default="")
     ap.add_argument("--json", action="store_true")
@@ -1912,10 +2017,18 @@ def main(argv: list[str] | None = None) -> int:
                 changed = git_changed_files(args.repo, args.base, args.head)
                 trees = [args.base, args.head]
                 base_sha, head_sha = args.base, args.head
-        elif args.event == "schedule" and args.check_schedule:
+        elif args.event == "push" and args.check_tested and args.mac_ci != "on":   # no pull request runs the Mac jobs
+            unchanged, unchanged_reason = merge_is_tested(
+                args.repo, args.repo_name, args.api_url, os.environ.get("GITHUB_TOKEN", ""), args.ref
+            )
+            sys.stderr.write(f"ci-path-router: push to main: {unchanged_reason}\n")
+        elif args.event == "schedule" and args.check_tested:
             unchanged, unchanged_reason = scheduled_run_is_unchanged(
                 args.repo, args.repo_name, args.api_url, os.environ.get("GITHUB_TOKEN", ""), args.ref
             )
+        labels = json.loads(args.labels or "null") or []
+        if not isinstance(labels, list):
+            raise ValueError("--labels is not a JSON list")
         plan = decide(
             args.repo,
             args.event,
@@ -1926,6 +2039,7 @@ def main(argv: list[str] | None = None) -> int:
             already_tested=unchanged,
             already_tested_reason=unchanged_reason,
             mac_ci=args.mac_ci,
+            linux_set=linux_set_for(args.base_ref, args.draft, labels) if args.event == "pull_request" else "complete",
         )
     except (ValueError, RuntimeError) as exc:
         sys.stderr.write(f"ci-path-router: ERROR: {exc}\n")

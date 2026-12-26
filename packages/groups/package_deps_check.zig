@@ -109,10 +109,15 @@ pub const CheckOptions = struct {
     zig_cache_dir: ?[]const u8 = null,
     /// Absolute path to repo root (required when running real `zig build -l`).
     repo_abs_path: ?[]const u8 = null,
+    /// The step names of the root `build.zig`, one on each line. The build that starts this check knows them, so it does not have to
+    /// run `zig build -l` on the root a second time. Null: ask `zig`, as for a package.
+    root_steps: ?[]const u8 = null,
     /// Optional deterministic step-list override for unit tests (skips spawning `zig build -l`).
     step_override: ?StepLookupOverride = null,
     check_stale: bool = true,
     quiet: bool = false,
+    /// The import map of `imports_tsv_bytes`, if the caller has parsed it already.
+    import_map: ?*const ImportMap = null,
 };
 
 fn logFail(quiet: bool, comptime fmt: []const u8, args: anytype) void {
@@ -174,23 +179,41 @@ fn isPackageBoundaryDir(a: std.mem.Allocator, repo_fd: fsopen.Fd, dir_rel: []con
         fileExistsBeneath(a, repo_fd, dir_rel, "build.zig");
 }
 
-/// Resolves a repo-relative file or directory path to its nearest owning package directory
-/// (containing `quickpack.yaml`, `build.zig.zon`, or `build.zig`), or `"."` for root-owned files.
-pub fn owningPackageDir(a: std.mem.Allocator, repo_fd: fsopen.Fd, rel_path: []const u8) ![]u8 {
-    if (std.mem.eql(u8, rel_path, ".") or rel_path.len == 0) return a.dupe(u8, ".");
-    var cur: []const u8 = if (isDirBeneath(a, repo_fd, rel_path))
-        rel_path
-    else
-        (std.fs.path.dirname(rel_path) orelse ".");
+/// Finds the package directory that owns a repo-relative path: the nearest one with `quickpack.yaml`, `build.zig.zon` or
+/// `build.zig`, or `"."` for root-owned files. The import map has over a thousand targets in a few hundred directories, and
+/// each question opens every directory on the way, so an answer is kept for the time of one run.
+pub const PackageOwners = struct {
+    owners: std.StringHashMapUnmanaged([]u8) = .empty,
 
-    while (cur.len > 0 and !std.mem.eql(u8, cur, ".")) {
-        if (isPackageBoundaryDir(a, repo_fd, cur)) {
-            return a.dupe(u8, cur);
+    pub fn deinit(self: *PackageOwners, a: std.mem.Allocator) void {
+        var it = self.owners.iterator();
+        while (it.next()) |kv| {
+            a.free(kv.key_ptr.*);
+            a.free(kv.value_ptr.*);
         }
-        cur = std.fs.path.dirname(cur) orelse ".";
+        self.owners.deinit(a);
     }
-    return a.dupe(u8, ".");
-}
+
+    /// The owner of a file or directory. The result lives as long as `self`.
+    pub fn of(self: *PackageOwners, a: std.mem.Allocator, repo_fd: fsopen.Fd, rel_path: []const u8) ![]const u8 {
+        // The targets are source files and a few directories. A name with a dot in it is a file, so only the others are looked up.
+        const is_file = std.mem.indexOfScalar(u8, std.fs.path.basename(rel_path), '.') != null and !std.mem.eql(u8, rel_path, ".");
+        const dir = if (!is_file and isDirBeneath(a, repo_fd, rel_path)) rel_path else (std.fs.path.dirname(rel_path) orelse ".");
+        return self.ofDir(a, repo_fd, dir);
+    }
+
+    fn ofDir(self: *PackageOwners, a: std.mem.Allocator, repo_fd: fsopen.Fd, dir: []const u8) ![]const u8 {
+        if (dir.len == 0 or std.mem.eql(u8, dir, ".")) return ".";
+        if (self.owners.get(dir)) |known| return known;
+        const found = if (isPackageBoundaryDir(a, repo_fd, dir)) dir else try self.ofDir(a, repo_fd, std.fs.path.dirname(dir) orelse ".");
+        const key = try a.dupe(u8, dir);
+        errdefer a.free(key);
+        const value = try a.dupe(u8, found);
+        errdefer a.free(value);
+        try self.owners.put(a, key, value);
+        return value;
+    }
+};
 
 pub const ResolvedImportEntry = union(enum) {
     options,
@@ -249,6 +272,8 @@ pub const ImportMap = struct {
             accums.deinit(a);
         }
 
+        var owners: PackageOwners = .{};
+        defer owners.deinit(a);
         var line_it = std.mem.splitScalar(u8, tsv_bytes, '\n');
         while (line_it.next()) |raw_line| {
             const line = std.mem.trimEnd(u8, raw_line, "\r");
@@ -276,9 +301,7 @@ pub const ImportMap = struct {
             } else if (std.mem.eql(u8, target, "<external>")) {
                 gop.value_ptr.has_external = true;
             } else {
-                const owner_dir = try owningPackageDir(a, repo_fd, target);
-                defer a.free(owner_dir);
-                try gop.value_ptr.addDir(a, owner_dir);
+                try gop.value_ptr.addDir(a, try owners.of(a, repo_fd, target));
             }
         }
 
@@ -641,28 +664,56 @@ fn discoverFiles(
     }
 }
 
-const TokenSpan = struct { start: u32, end: u32 };
+/// The tokens of a Zig file and its `test` blocks. A1, A3 and R4 all read a file through this, so they agree on what only a test
+/// uses.
+pub const ParsedZig = struct {
+    src_z: [:0]u8,
+    tree: std.zig.Ast,
+    /// First and last token of every `test` block.
+    tests: std.ArrayListUnmanaged([2]u32),
 
-fn inSpans(spans: []const TokenSpan, tok: u32) bool {
-    for (spans) |sp| {
-        if (tok >= sp.start and tok <= sp.end) return true;
+    pub fn parse(a: std.mem.Allocator, bytes: []const u8) !ParsedZig {
+        const src_z = try a.allocSentinel(u8, bytes.len, 0);
+        errdefer a.free(src_z);
+        @memcpy(src_z, bytes);
+        var tree = try std.zig.Ast.parse(a, src_z, .{ .mode = .zig });
+        errdefer tree.deinit(a);
+        if (tree.errors.len != 0) return error.InvalidZigSource;
+        return .{ .src_z = src_z, .tree = tree, .tests = try testBlocks(a, &tree) };
     }
-    return false;
-}
 
-fn parseZigAst(a: std.mem.Allocator, bytes: []const u8) !struct { src_z: [:0]u8, tree: std.zig.Ast } {
-    const src_z = try a.allocSentinel(u8, bytes.len, 0);
-    errdefer a.free(src_z);
-    @memcpy(src_z, bytes);
-    var tree = try std.zig.Ast.parse(a, src_z, .{ .mode = .zig });
-    errdefer tree.deinit(a);
-    if (tree.errors.len != 0) return error.InvalidZigSource;
-    return .{ .src_z = src_z, .tree = tree };
-}
+    pub fn deinit(self: *ParsedZig, a: std.mem.Allocator) void {
+        self.tests.deinit(a);
+        self.tree.deinit(a);
+        a.free(self.src_z);
+    }
 
-fn collectTestSpans(a: std.mem.Allocator, tree: *const std.zig.Ast) !std.ArrayListUnmanaged(TokenSpan) {
-    var spans: std.ArrayListUnmanaged(TokenSpan) = .empty;
-    errdefer spans.deinit(a);
+    pub fn inTest(self: *const ParsedZig, tok: usize) bool {
+        for (self.tests.items) |t| {
+            if (tok >= t[0] and tok <= t[1]) return true;
+        }
+        return false;
+    }
+
+    /// `@import("...")` at token `ti`: the name, which the caller frees. Null if there is none.
+    pub fn importAt(self: *const ParsedZig, a: std.mem.Allocator, ti: usize) !?[]u8 {
+        const tree = &self.tree;
+        const n = tree.tokens.len;
+        const tok: u32 = @intCast(ti);
+        if (tree.tokenTag(tok) != .builtin or ti + 3 >= n or !std.mem.eql(u8, tree.tokenSlice(tok), "@import")) return null;
+        if (tree.tokenTag(tok + 1) != .l_paren or tree.tokenTag(tok + 2) != .string_literal) return null;
+        if (tree.tokenTag(tok + 3) != .r_paren and
+            !(ti + 4 < n and tree.tokenTag(tok + 3) == .comma and tree.tokenTag(tok + 4) == .r_paren)) return null;
+        return std.zig.string_literal.parseAlloc(a, tree.tokenSlice(tok + 2)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidZigSource,
+        };
+    }
+};
+
+fn testBlocks(a: std.mem.Allocator, tree: *const std.zig.Ast) !std.ArrayListUnmanaged([2]u32) {
+    var blocks: std.ArrayListUnmanaged([2]u32) = .empty;
+    errdefer blocks.deinit(a);
     const n_toks = tree.tokens.len;
     var ti: usize = 0;
     while (ti < n_toks) : (ti += 1) {
@@ -677,11 +728,11 @@ fn collectTestSpans(a: std.mem.Allocator, tree: *const std.zig.Ast) !std.ArrayLi
             const jt = tree.tokenTag(@intCast(j));
             if (jt == .l_brace) depth += 1 else if (jt == .r_brace) depth -= 1;
         }
-        const end_tok: u32 = @intCast(if (j > 0) j - 1 else ti);
-        try spans.append(a, .{ .start = tok, .end = end_tok });
+        const end_tok: u32 = @intCast(j - 1);
+        try blocks.append(a, .{ tok, end_tok });
         ti = end_tok;
     }
-    return spans;
+    return blocks;
 }
 
 fn scanPackageZigFiles(
@@ -720,39 +771,25 @@ fn scanPackageZigFiles(
         const bytes = try fsopen.readAlloc(a, dir_fd, ent.name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
         defer a.free(bytes);
 
-        var parsed = parseZigAst(a, bytes) catch |err| {
+        var parsed = ParsedZig.parse(a, bytes) catch |err| {
             logFail(opts.quiet, "[package-deps-check] A1 FAIL {s}/{s}: invalid Zig syntax\n", .{ rec.dir_rel, rel });
             recordErr(first_err, err);
             continue;
         };
-        defer {
-            parsed.tree.deinit(a);
-            a.free(parsed.src_z);
-        }
-        const tree = &parsed.tree;
-        var test_spans = try collectTestSpans(a, tree);
-        defer test_spans.deinit(a);
+        defer parsed.deinit(a);
 
         const file_is_test = isTestRelPath(rel);
-        const n_toks = tree.tokens.len;
         var ti: usize = 0;
-        while (ti < n_toks) : (ti += 1) {
-            const tok: u32 = @intCast(ti);
-            if (tree.tokenTag(tok) != .builtin or !std.mem.eql(u8, tree.tokenSlice(tok), "@import")) continue;
-            if (ti + 3 >= n_toks or tree.tokenTag(tok + 1) != .l_paren or tree.tokenTag(tok + 2) != .string_literal) continue;
-            if (!(tree.tokenTag(tok + 3) == .r_paren or
-                (ti + 4 < n_toks and tree.tokenTag(tok + 3) == .comma and tree.tokenTag(tok + 4) == .r_paren)))
-            {
-                continue;
-            }
-            const raw = tree.tokenSlice(tok + 2);
-            const mod_name = std.zig.string_literal.parseAlloc(a, raw) catch {
-                recordErr(first_err, error.InvalidZigSource);
+        while (ti < parsed.tree.tokens.len) : (ti += 1) {
+            const found = parsed.importAt(a, ti) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                recordErr(first_err, err);
                 continue;
             };
+            const mod_name = found orelse continue;
             defer a.free(mod_name);
 
-            const is_test_import = file_is_test or inSpans(test_spans.items, tok);
+            const is_test_import = file_is_test or parsed.inTest(ti);
             const full_rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ rec.dir_rel, rel });
             defer a.free(full_rel);
 
@@ -887,11 +924,8 @@ pub fn parseZonDepKeys(a: std.mem.Allocator, zon_bytes: []const u8) ![][]u8 {
 /// Scan a `build.zig` file via `std.zig.Ast` for dependency names used in
 /// `*.dependency("name", ...)`, `*.lazyDependency("name", ...)`, or `@import("name")`.
 pub fn collectBuildZigUsedDeps(a: std.mem.Allocator, build_bytes: []const u8) !std.StringHashMapUnmanaged(void) {
-    var parsed = try parseZigAst(a, build_bytes);
-    defer {
-        parsed.tree.deinit(a);
-        a.free(parsed.src_z);
-    }
+    var parsed = try ParsedZig.parse(a, build_bytes);
+    defer parsed.deinit(a);
     const tree = &parsed.tree;
     const n_toks = tree.tokens.len;
 
@@ -976,11 +1010,8 @@ fn tokensAre(tree: *const std.zig.Ast, first: usize, want: []const []const u8) b
 /// of later `<module>.addImport("name", ...)` calls in the same block. What cannot be read from the file is refused: a root or an
 /// `.imports` that is no literal, and a module name that the block declares twice.
 pub fn collectForeignModules(a: std.mem.Allocator, build_bytes: []const u8) !std.ArrayListUnmanaged(ForeignModule) {
-    var parsed = try parseZigAst(a, build_bytes);
-    defer {
-        parsed.tree.deinit(a);
-        a.free(parsed.src_z);
-    }
+    var parsed = try ParsedZig.parse(a, build_bytes);
+    defer parsed.deinit(a);
     const tree = &parsed.tree;
     const n = tree.tokens.len;
     var out: std.ArrayListUnmanaged(ForeignModule) = .empty;
@@ -1112,21 +1143,12 @@ fn collectModuleImports(
     try putName(a, mine, file);
     const bytes = try fsopen.readAlloc(a, repo_fd, file, .{ .source = .project, .max_bytes = 16 * 1024 * 1024 });
     defer a.free(bytes);
-    var parsed = try parseZigAst(a, bytes);
-    defer {
-        parsed.tree.deinit(a);
-        a.free(parsed.src_z);
-    }
-    const tree = &parsed.tree;
-    var spans = try collectTestSpans(a, tree);
-    defer spans.deinit(a);
-    var ti: usize = 0;
-    while (ti + 2 < tree.tokens.len) : (ti += 1) {
-        const tok: u32 = @intCast(ti);
-        if (!tokensAre(tree, ti, &.{ "@import", "(" }) or tree.tokenTag(tok + 2) != .string_literal) continue;
-        const name = std.zig.string_literal.parseAlloc(a, tree.tokenSlice(tok + 2)) catch return error.InvalidZigSource;
+    var parsed = try ParsedZig.parse(a, bytes);
+    defer parsed.deinit(a);
+    for (0..parsed.tree.tokens.len) |ti| {
+        const name = try parsed.importAt(a, ti) orelse continue;
         defer a.free(name);
-        const in_test = from_test or inSpans(spans.items, tok);
+        const in_test = from_test or parsed.inTest(ti);
         if (std.mem.endsWith(u8, name, ".zig")) {
             const next = try joinRel(a, std.fs.path.dirname(file) orelse "", name) orelse return error.InvalidZigSource;
             defer a.free(next);
@@ -1291,6 +1313,14 @@ const StepCache = struct {
             return false;
         }
 
+        if (opts.root_steps) |names| if (std.mem.eql(u8, dir_rel, ".")) {
+            var it = std.mem.tokenizeScalar(u8, names, '\n');
+            while (it.next()) |s| {
+                if (std.mem.eql(u8, s, step_name)) return true;
+            }
+            return false;
+        };
+
         const cached = self.map.get(dir_rel) orelse blk: {
             const zig_exe = opts.zig_exe orelse "zig";
             const repo_abs = opts.repo_abs_path orelse ".";
@@ -1380,10 +1410,10 @@ pub fn checkRepoPackageDeps(
     var first_err: ?anyerror = null;
 
     // 1. Parse and validate global import map (including global conflict check).
-    var import_map = ImportMap.parseAndValidate(a, repo_fd, imports_tsv_bytes, opts.quiet) catch |err| {
-        return err;
-    };
-    defer import_map.deinit(a);
+    var own_map: ImportMap = .{};
+    defer own_map.deinit(a);
+    if (opts.import_map == null) own_map = try ImportMap.parseAndValidate(a, repo_fd, imports_tsv_bytes, opts.quiet);
+    const import_map = opts.import_map orelse &own_map;
 
     // 2. Discover root + all `packages/**/quickpack.yaml`.
     var manifest_dirs: std.ArrayListUnmanaged([]u8) = .empty;
@@ -1456,7 +1486,7 @@ pub fn checkRepoPackageDeps(
         if (std.mem.eql(u8, rec.dir_rel, ".")) continue;
         var pdir = try fsopen.openDirBeneath(a, repo_fd, rec.dir_rel);
         defer pdir.close();
-        try scanPackageZigFiles(a, pdir.fd, "", rec, &dir_to_pkg_name, &import_map, opts, aux_hits, &first_err);
+        try scanPackageZigFiles(a, pdir.fd, "", rec, &dir_to_pkg_name, import_map, opts, aux_hits, &first_err);
     }
 
     // 4. A1 manifest edge validation (root rule, no-manifest, semver range, missing, unused).

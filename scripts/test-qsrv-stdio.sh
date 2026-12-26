@@ -396,3 +396,17 @@ if run_with_engine --engine "$tmp/libengine.so" --model "$tmp/empty" --engine-op
 fi
 expect_line "tokenizer"
 echo "PASS test 5: recipe help lists the engine's options and a wrong option is refused before the tokenizer"
+
+# Test 6 (#1641): `qsrv --version`, `-V`, and `version` print `qsrv <ver> (<commit>)` to stdout.
+ver_out="$("$qsrv_bin" --version)"
+ver_v="$("$qsrv_bin" -V)"
+ver_sub="$("$qsrv_bin" version)"
+if ! grep -Eq '^qsrv [0-9]+\.[0-9]+\.[0-9]+ \(([0-9a-fA-F]{7,}|unknown)\)$' <<< "$ver_out"; then
+  echo "FAIL test 6: unexpected qsrv --version output: '$ver_out'" >&2
+  exit 1
+fi
+if [ "$ver_out" != "$ver_v" ] || [ "$ver_out" != "$ver_sub" ]; then
+  echo "FAIL test 6: --version / -V / version disagree: '$ver_out' vs '$ver_v' vs '$ver_sub'" >&2
+  exit 1
+fi
+echo "PASS test 6: qsrv --version / -V / version prints '$ver_out'"

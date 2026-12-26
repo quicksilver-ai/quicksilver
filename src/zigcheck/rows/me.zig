@@ -15,7 +15,7 @@ pub const rows = [_]Row{
         //    function declared in `mlx.zig` (excluding `*_free` destructors and `fail*` helpers).
         .id = "ME-1",
         .added_by = "mlx-error-context-1231",
-        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/qs_test_support/" },
         .owners = &.{
             .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "failErr" },
         },

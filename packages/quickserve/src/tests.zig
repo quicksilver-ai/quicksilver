@@ -3435,12 +3435,14 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
             .caps = .{ .drafts = true, .logprobs = true },
             .load_s = 1.25,
             .footprint_bytes = 4096,
+            .tool_calls = "off (unknown template)",
             .engine_says = "loaded\tok\nnext",
         });
         try qs.diag.formatListeningLine(&aw.writer, "127.0.0.1", 8080);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start engine=/path/libengine.dylib sha256=0123456789abcdef") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start model=/models/my_demo context=32768 max_concurrent=4 caps=logprobs,drafts\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start load_s=1.25 footprint_bytes=4096\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start tool_calls=off (unknown template)\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start engine_says=loaded ok next\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start listening=127.0.0.1:8080\n") != null);
     }
@@ -7003,4 +7005,15 @@ test "http: end-to-end /v1/completions echo+logprobs writes MSLGT001 prompt logi
     const ba_ok = std.mem.eql(u8, std.mem.sliceAsBytes(conc_loaded.logits[0..want_b.len]), std.mem.sliceAsBytes(&want_b)) and
         std.mem.eql(u8, std.mem.sliceAsBytes(conc_loaded.logits[want_b.len..]), std.mem.sliceAsBytes(&want_a));
     try std.testing.expect(ab_ok or ba_ok);
+}
+
+test "cli: --version / -V / version subcommand and output formatting" {
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"--version"}));
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"-V"}));
+    try std.testing.expectEqual(qs.cli.Command.version, try qs.cli.parseCommand(&.{"version"}));
+    try std.testing.expectError(error.UnexpectedPositional, qs.cli.parseCommand(&.{ "--version", "--extra" }));
+
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings("qsrv 0.1.0 (0123456789ab)\n", try qs.cli.formatVersionLine(&buf, "0.1.0", "0123456789ab"));
+    try std.testing.expectEqualStrings("qsrv 0.1.0 (unknown)\n", try qs.cli.formatVersionLine(&buf, "0.1.0", "unknown"));
 }

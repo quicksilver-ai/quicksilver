@@ -4,8 +4,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickmlx = @import("quickmlx");
-const test_operands = @import("qs_test_operands");
-const common = @import("common.zig");
+const test_operands = @import("qs_test_support").test_operands;
+const common = @import("qs_test_support").gpu_common;
 const handleMissingDevice = common.handleMissingDevice;
 
 test "gpu: embedTake & fused embedTakeTile (Qwen4 Seg-0 hc=4) 0-ULP bit-exact" {
@@ -4261,14 +4261,56 @@ test "gpu: #1666 a scatter with more than 2^32 index entries is refused, not hal
     defer l.deinit();
     // The last entry is number 2^32 - 1, the last one the kernel can count.
     try std.testing.expectEqual([4]i32{ 1, 1, 1, 1 }, (try scatterLastColumn(&l, 1 << 30)) orelse return error.Refused);
+    // The first error stays until it is taken, so drop one that an earlier test left.
+    var buf: [1024]u8 = undefined;
+    _ = m.takeError(&buf);
     if (try scatterLastColumn(&l, (1 << 30) + 16)) |got| {
         std.debug.print("the last column of each row: {any}\n", .{got});
         return error.NotRefused;
     }
-    var buf: [1024]u8 = undefined;
     const text = m.takeError(&buf) orelse return error.NoMessage;
     errdefer std.debug.print("{s}\n", .{text});
     try std.testing.expect(std.mem.indexOf(u8, text, "4294967360 elements") != null);
+}
+
+/// Transforms `rows` rows of 1024 that hold a 1 and then zeros, so every result is 1.
+/// The first wrong element, or null when all are right.
+fn hadamardFirstWrong(s: quickmlx.mlx.mlx_stream, rows: c_int) !?usize {
+    const m = quickmlx.mlx;
+    const n: usize = @as(usize, @intCast(rows)) * 1024;
+    var x: m.mlx_array = .{};
+    {
+        const host = try std.heap.page_allocator.alloc(f16, n);
+        defer std.heap.page_allocator.free(host);
+        @memset(host, 0);
+        var i: usize = 0;
+        while (i < n) : (i += 1024) host[i] = 1;
+        x = test_operands.mlxElements(f16, host, &.{ rows, 1024 }, .float16);
+    }
+    defer _ = m.mlx_array_free(x);
+    var y: m.mlx_array = .{};
+    defer _ = m.mlx_array_free(y);
+    if (m.mlx_hadamard_transform(&y, x, .{ .value = 1, .has_value = true }, s) != 0) return error.Refused;
+    try std.testing.expectEqual(0, m.mlx_array_eval(y));
+    const got = (m.mlx_array_data_uint16(y) orelse return error.NoData)[0..n];
+    return std.mem.indexOfNone(u16, got, &.{@as(u16, @bitCast(@as(f16, 1)))});
+}
+
+test "gpu: #1666 a hadamard transform of more than 2^31 elements is refused, not half done" {
+    const m = quickmlx.mlx;
+    var l = try Large.init(13);
+    defer l.deinit();
+    try std.testing.expectEqual(null, try hadamardFirstWrong(l.s, 1 << 21));
+    // The first error stays until it is taken, so drop one that an earlier test left.
+    var buf: [1024]u8 = undefined;
+    _ = m.takeError(&buf);
+    if (hadamardFirstWrong(l.s, (1 << 21) + 8)) |wrong| {
+        std.debug.print("first wrong element: {any}\n", .{wrong});
+        return error.NotRefused;
+    } else |err| try std.testing.expectEqual(error.Refused, err);
+    const text = m.takeError(&buf) orelse return error.NoMessage;
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(std.mem.indexOf(u8, text, "2147491840 elements") != null);
 }
 
 test "gpu: #1666 a refusal names the size and the limit" {

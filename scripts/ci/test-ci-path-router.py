@@ -46,8 +46,12 @@ class CiPathRouterTests(unittest.TestCase):
             check=False,
         )
 
-    def _decide(self, paths: list[str], *extra: str, event: str = "pull_request", repo: pathlib.Path = REPO_ROOT) -> dict:
+    # A pull request into a batch with the label full-linux: there the changed paths decide which jobs run.
+    BY_PATHS = ("--base-ref", "batch/7-open", "--draft", "false", "--labels", '["bug", "full-linux"]')
+
+    def _decide(self, paths: list[str], *extra: str, event: str = "pull_request", repo: pathlib.Path = REPO_ROOT, pr: tuple[str, ...] = BY_PATHS) -> dict:
         res = self._run(
+            *pr,
             "--repo", str(repo),
             "--event", event,
             "--changed-files-stdin",
@@ -282,9 +286,12 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
             "ALREADY_TESTED": "false",
+            "LINUX_SET": "labeled",
             "RUN_LINUX_QPK": "true",
             "RUN_LINUX_FSOPEN": "true",
             "RUN_LINUX_TSAN": "true",
+            "RUN_LINUX_PROJECTS": "true",
+            "RUN_LINUX_RELEASE": "true",
             "RES_STATIC": "success",
             "RES_PORTABLE": "success",
             "RES_TSAN": "success",
@@ -301,6 +308,8 @@ class CiPathRouterTests(unittest.TestCase):
             "RUN_LINUX_QPK": "false",
             "RUN_LINUX_FSOPEN": "false",
             "RUN_LINUX_TSAN": "false",
+            "RUN_LINUX_PROJECTS": "false",
+            "RUN_LINUX_RELEASE": "false",
             "RES_TSAN": "skipped",
             "RES_FSOPEN": "skipped",
             "RES_QPK": "skipped",
@@ -336,12 +345,19 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(run_agg(linux_script, push_lin), 0)
         self.assertEqual(run_agg(linux_script, {**push_lin, "EVENT_NAME": "merge_group", "REF": "refs/heads/gh-readonly-queue/main/x"}), 0)
         self.assertEqual(run_agg(linux_script, unchanged_lin), 0)
-        # Only a scheduled run on main may skip its builds.
-        for other in ({"EVENT_NAME": "push"}, {"REF": "refs/heads/x"}, {"EVENT_NAME": "pull_request", "RES_FAST_GATE": "success", "RUN_E_CHECKS": "true"},
+        self.assertEqual(run_agg(linux_script, {**unchanged_lin, "EVENT_NAME": "push"}), 0)
+        # A pull request into main has quicktok in its set; without builds it has not.
+        into_main = {**base_lin, "LINUX_SET": "complete", "RES_QUICKTOK": "success"}
+        self.assertEqual(run_agg(linux_script, into_main), 0)
+        self.assertEqual(run_agg(linux_script, {**docs_lin, "LINUX_SET": "complete"}), 0)
+        for bad in ("failure", "cancelled", "skipped", ""):
+            self.assertNotEqual(run_agg(linux_script, {**into_main, "RES_QUICKTOK": bad}), 0)
+        # Only a scheduled run on main or a push to it may skip its builds.
+        for other in ({"EVENT_NAME": "push", "REF": "refs/heads/ci-batch/x"}, {"REF": "refs/heads/x"}, {"EVENT_NAME": "pull_request", "RES_FAST_GATE": "success", "RUN_E_CHECKS": "true"},
                       {"EVENT_NAME": "merge_group"}, {"RUN_BUILDS": "true"}, {"ALREADY_TESTED": "false"}, {"ALREADY_TESTED": ""}):
             self.assertNotEqual(run_agg(linux_script, {**unchanged_lin, **other}), 0, other)
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "ALREADY_TESTED": "true"}), 0)
-        # The fast gate must pass on a pull request and run nowhere else; quicktok runs everywhere but on a pull request.
+        # The fast gate must pass on a pull request and run nowhere else; quicktok runs everywhere but on a pull request into a batch.
         for bad in ("failure", "cancelled", "skipped", ""):
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_FAST_GATE": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**docs_lin, "RES_FAST_GATE": bad}), 0)
@@ -354,7 +370,14 @@ class CiPathRouterTests(unittest.TestCase):
         # Non-PR events with run_builds=true must fail closed if any RUN_LINUX_* flag is false.
         self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "EVENT_NAME": "push", "RES_QUICKTOK": "success", "RES_FAST_GATE": "skipped"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "EVENT_NAME": "merge_group", "RES_QUICKTOK": "success", "RES_FAST_GATE": "skipped"}), 0)
-        self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_LINUX_QPK": ""}), 0)
+        for flag in ("RUN_LINUX_QPK", "RUN_LINUX_PROJECTS", "RUN_LINUX_RELEASE"):
+            self.assertNotEqual(run_agg(linux_script, {**base_lin, flag: ""}), 0, flag)
+            self.assertNotEqual(run_agg(linux_script, {**push_lin, flag: "false"}), 0, flag)
+        # A pull request in review: Quickpack core runs, the project suites and the release dry run do not.
+        quick = {**base_lin, "RUN_LINUX_PROJECTS": "false", "RUN_LINUX_RELEASE": "false", "RES_QPK_PROJECTS": "skipped", "RES_QPK_RELEASE": "skipped"}
+        self.assertEqual(run_agg(linux_script, quick), 0)
+        self.assertNotEqual(run_agg(linux_script, {**quick, "RUN_LINUX_PROJECTS": "true"}), 0)
+        self.assertNotEqual(run_agg(linux_script, {**quick, "RUN_LINUX_RELEASE": "true"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**scoped_lin, "RES_QPK": "failure"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "EVENT_NAME": "push", "RES_FAST_GATE": "skipped"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "RES_PLAN": "cancelled"}), 0)
@@ -364,6 +387,60 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_PORTABLE": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_TSAN": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_QPK": bad}), 0)
+
+    def test_07b_only_a_pull_request_into_a_batch_may_have_less_than_the_whole_linux_set(self) -> None:
+        jobs = ("run_linux_quickpack", "run_linux_fsopen", "run_linux_tsan", "run_linux_mg1", "run_linux_projects", "run_linux_release")
+        on = lambda p: {k for k in jobs if p["outputs"][k] == "true"}
+        everything, long = ["build.zig"], {"run_linux_tsan", "run_linux_mg1", "run_linux_projects"}
+
+        def pr(base: str, draft: str = "false", labels: str = "[]") -> tuple[str, ...]:
+            return ("--base-ref", base, "--draft", draft, "--labels", labels)
+
+        quick = self._decide(everything, pr=pr("batch/7-open"))
+        self.assertEqual((quick["linux_set"], on(quick), quick["run_builds"]), ("quick", {"run_linux_quickpack", "run_linux_fsopen"}, True))
+        labeled = self._decide(everything, pr=pr("batch/7-open", labels='["full-linux"]'))
+        self.assertEqual((labeled["linux_set"], on(labeled)), ("labeled", on(quick) | long))
+        draft = self._decide(everything, pr=pr("batch/7-open", "true", '["full-linux"]'))
+        self.assertEqual((draft["linux_set"], on(draft), draft["run_builds"], draft["docs_only"]), ("draft", set(), False, False))
+        # Nothing makes it less elsewhere: into main (a merge batch too), without a base branch or a draft flag, or with a similar name.
+        small = ["packages/groups/elem/kernels/qs_mlx_compiled_extra.metal"]
+        for who in (pr("main"), pr("main", "true"), pr("main", labels='["full-linux"]'), pr(""), pr("batch/7-open", ""), pr("my-batch/x"), pr("batch"), ()):
+            with self.subTest(who=who):
+                p = self._decide(small, pr=who)
+                self.assertEqual((p["linux_set"], on(p), p["run_builds"]), ("complete", set(jobs), True))
+        for event in ("push", "merge_group", "schedule", "workflow_dispatch"):
+            p = self._decide(small, event=event, pr=pr("batch/7-open", "true"))
+            self.assertEqual((p["linux_set"], on(p), p["run_builds"]), ("complete", set(jobs), True), event)
+        self.assertEqual(self._run("--event", "pull_request", "--changed-files-stdin", "--labels", '"full-linux"', stdin_text="build.zig\n").returncode, 2)
+
+    def test_07c_the_check_names_a_missing_linux_set_and_fails_closed(self) -> None:
+        body = re.search(r"(?ms)^  full-linux-set:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", CI_YML.read_text(encoding="utf-8")).group(1)
+        self.assertRegex(body, r"(?m)^    if: \$\{\{ always\(\) \}\}$")
+        self.assertIn("needs: [ci-plan, fsopen-linux, mg1-selftests]", body)
+        self.assertIn("'Full Linux set not run yet' || github.base_ref == 'main' && 'Full Linux set for main' || 'Full Linux set'", body)
+        script = "\n".join(ln[10:] for ln in body.split("        run: |\n", 1)[1].splitlines())
+
+        def rc(**env: str) -> int:
+            base = {"PATH": "/usr/bin:/bin", "EVENT_NAME": "pull_request", "BASE_REF": "batch/7-open", "LINUX_SET": "labeled", "RUN_BUILDS": "true",
+                    "RUN_LINUX_MG1": "true", "RES_PARTS": "success", "RES_MG1": "success"}
+            return subprocess.run(["bash", "-eo", "pipefail", "-c", script], env={**base, **env}, capture_output=True).returncode
+
+        main_pr, push = {"BASE_REF": "main", "LINUX_SET": "complete"}, {"EVENT_NAME": "push", "BASE_REF": "", "LINUX_SET": "complete"}
+        for who in ({}, main_pr, push):
+            self.assertEqual(rc(**who), 0, who)
+            self.assertEqual(rc(**who, RUN_LINUX_MG1="false", RES_MG1="skipped"), 0, who)
+            self.assertEqual(rc(**who, RUN_BUILDS="false", RUN_LINUX_MG1="false", RES_MG1="skipped"), 0, who)
+            for bad in ("failure", "cancelled", "skipped", ""):
+                self.assertNotEqual(rc(**who, RES_PARTS=bad), 0, (who, bad))
+                self.assertNotEqual(rc(**who, RES_MG1=bad), 0, (who, bad))
+            self.assertNotEqual(rc(**who, RUN_LINUX_MG1="", RES_MG1="skipped"), 0, who)
+        for less in ("quick", "draft"):
+            self.assertEqual(rc(LINUX_SET=less, RES_MG1="skipped"), 0)
+            self.assertNotEqual(rc(**{**main_pr, "LINUX_SET": less}), 0)
+            self.assertNotEqual(rc(**{**push, "LINUX_SET": less}), 0)
+        for unknown in ("", "other"):
+            self.assertNotEqual(rc(LINUX_SET=unknown), 0)
+        self.assertNotEqual(rc(**{**main_pr, "LINUX_SET": "labeled"}), 0)
 
     def test_08_ci_yml_wires_all_skippable_jobs_and_pr_fast_gate_docs_only(self) -> None:
         ci_text = CI_YML.read_text(encoding="utf-8")
@@ -683,7 +760,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("quicksilver/gpu-nax-batch", nax_text)
         self.assertIn("--check-batch-tree", nax_text)
 
-    def test_16_only_a_scheduled_run_can_skip_its_builds(self) -> None:
+    def test_16_only_a_scheduled_run_or_a_push_can_skip_its_builds(self) -> None:
         import importlib.util
         spec = importlib.util.spec_from_file_location("ci_path_router", ROUTER)
         assert spec and spec.loader
@@ -693,10 +770,97 @@ class CiPathRouterTests(unittest.TestCase):
         skipped = mod.decide(REPO_ROOT, "schedule", [], ["HEAD"], already_tested=True, already_tested_reason="ok")
         self.assertFalse(skipped["run_builds"])
         self.assertTrue(skipped["already_tested"])
-        for event, files in (("push", []), ("merge_group", []), ("pull_request", ["src/ops.zig"])):
+        self.assertFalse(mod.decide(REPO_ROOT, "push", [], ["HEAD"], already_tested=True, already_tested_reason="ok")["run_builds"])
+        for event, files in (("merge_group", []), ("workflow_dispatch", []), ("pull_request", ["src/ops.zig"])):
             p = mod.decide(REPO_ROOT, event, files, ["HEAD"], already_tested=True, already_tested_reason="ok")
             self.assertTrue(p["run_builds"], p)
             self.assertFalse(p["already_tested"], p)
+
+    def test_16b_a_push_to_main_is_skipped_only_for_the_tree_that_passed(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ci_path_router_mod16b", ROUTER)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertTrue({f"name: {n}" for n in mod.WHOLE_SET_JOBS - {"Full Linux set for main"}} <= {ln.strip() for ln in CI_YML.read_text(encoding="utf-8").splitlines()})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            env = _init_git_repo(repo)
+            git = lambda *a: subprocess.run(["git", "-C", tmp, *a], check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+            def commit(name: str) -> str:
+                (repo / name).write_text(name, encoding="utf-8")
+                return _commit_all(repo, name, env)
+
+            commit("a")
+            git("branch", "-M", "main")
+            git("checkout", "-q", "-b", "batch")
+            head = commit("b")
+            git("checkout", "-q", "main")
+            self.assertEqual(mod.merged_head_with_this_tree(repo)[0], "", "no merge")
+            git("merge", "-q", "--no-ff", "-m", "m", "batch")
+            merge = git("rev-parse", "HEAD")
+            self.assertEqual(mod.merged_head_with_this_tree(repo)[0], head)
+
+            run = {"id": 5, "event": "pull_request", "head_sha": head, "conclusion": "success", "run_attempt": 1}
+            jobs = [{"name": n, "conclusion": "success"} for n in sorted(mod.WHOLE_SET_JOBS)] + [{"name": "air-equiv", "conclusion": "skipped"}]
+            answers: dict[str, object] = {}
+            asked: list[str] = []
+
+            def api(url: str, path: str, token: str) -> object:
+                asked.append(path)
+                return answers["jobs" if "/jobs?" in path else "runs"]
+
+            mod._gh_api_json = api
+            tested = lambda ref="refs/heads/main", name="o/r", token="t": mod.merge_is_tested(repo, name, "https://x", token, ref)[0]
+            good = {"runs": {"workflow_runs": [run]}, "jobs": {"total_count": len(jobs), "jobs": jobs}}
+            answers.update(good)
+            self.assertTrue(tested())
+            self.assertIn(f"head_sha={head}&", asked[0])
+            self.assertFalse(tested(ref="refs/heads/ci-batch/x") or tested(name="bad") or tested(token=""))
+            # Anything unclear in the answers of GitHub.
+            for runs in (None, {}, {"workflow_runs": None}, {"workflow_runs": []}, {"workflow_runs": ["x"]}, {"workflow_runs": [{**run, "id": "5"}]},
+                         *({"workflow_runs": [{**run, k: v}]} for k, v in (("event", "push"), ("head_sha", merge), ("conclusion", "failure"), ("conclusion", None),
+                                                                                    ("run_attempt", 2), ("run_attempt", 0), ("run_attempt", None), ("run_attempt", "1"), ("run_attempt", True))),
+                         {"workflow_runs": [{k: v for k, v in run.items() if k != "run_attempt"}]}):
+                answers["runs"] = runs
+                self.assertFalse(tested(), runs)
+            answers.update(good)
+            for n in sorted(mod.WHOLE_SET_JOBS):
+                for end in ("skipped", "failure", None):
+                    answers["jobs"] = {"total_count": len(jobs), "jobs": [{**j, "conclusion": end} if j["name"] == n else j for j in jobs]}
+                    self.assertFalse(tested(), (n, end))
+                without = [j for j in jobs if j["name"] != n]
+                answers["jobs"] = {"total_count": len(without), "jobs": without}
+                self.assertFalse(tested(), n)
+            for bad in (None, {}, {"total_count": 101, "jobs": jobs}, {"total_count": len(jobs) + 1, "jobs": [*jobs, jobs[0]]}, {"total_count": 1, "jobs": ["x"]}):
+                answers["jobs"] = bad
+                self.assertFalse(tested(), bad)
+            answers.update(good)
+            self.assertTrue(tested())
+            # A merge that changed something, one whose pull request did not contain main, and a direct push.
+            (repo / "b").write_text("changed in the merge", encoding="utf-8")
+            git("commit", "-q", "-a", "--amend", "-m", "m")
+            self.assertFalse(tested())
+            git("reset", "-q", "--hard", merge)
+            self.assertTrue(tested())
+            git("checkout", "-q", "-b", "old", merge + "^1")
+            commit("c")
+            git("checkout", "-q", "main")
+            git("merge", "-q", "--no-ff", "-m", "m2", "old")
+            self.assertFalse(tested())
+            commit("d")
+            self.assertFalse(tested())
+
+    def test_16c_a_push_with_mac_jobs_is_never_skipped(self) -> None:
+        text = ROUTER.read_text(encoding="utf-8")
+        self.assertIn('elif args.event == "push" and args.check_tested and args.mac_ci != "on":', text)
+        wf = (REPO_ROOT / ".github" / "workflows" / "quicktok.yml").read_text(encoding="utf-8")
+        self.assertIn("  pull_request:\n    branches: ['batch/**']\n", wf)
+        self.assertNotRegex(wf, r"(?m)^  push:")
+        self.assertIn("if: ${{ (github.event_name != 'pull_request' || needs.ci-plan.outputs.linux_set == 'complete') && needs.ci-plan.outputs.run_builds == 'true' }}\n"
+                      "    uses: ./.github/workflows/quicktok.yml", CI_YML.read_text(encoding="utf-8"))
 
     def test_17_edited_mlx_exports_go_straight_to_parity_exports_or_fail_closed(self) -> None:
         # Regression test for PR #1436 review finding: editing mlx_maximum, mlx_minimum,

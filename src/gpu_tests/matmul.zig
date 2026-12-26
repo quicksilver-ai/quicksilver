@@ -4,9 +4,9 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickmlx = @import("quickmlx");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 const kg_elem = @import("quickgroup_elem");
-const common = @import("common.zig");
+const common = @import("qs_test_support").gpu_common;
 const handleMissingDevice = common.handleMissingDevice;
 
 fn rngRange(rng: *test_operands.Rng, lo: f32, hi: f32) f32 {

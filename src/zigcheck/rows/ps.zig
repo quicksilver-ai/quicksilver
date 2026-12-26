@@ -69,14 +69,14 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/op_contract_tests.zig", .decl = "CountingMock.bufferWrapHostNoCopy" },
+                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.bufferWrapHostNoCopy" },
                 .name = "bufferWrapHostNoCopy",
                 .count = 1,
                 .reason = "headless test mock VTable definition",
                 .remover = "none: test harness mock",
             },
             .{
-                .site = .{ .path = "src/op_contract_tests.zig", .decl = "CountingMock.makeVTable" },
+                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.makeVTable" },
                 .name = "bufferWrapHostNoCopy",
                 .count = 2,
                 .reason = "headless test mock VTable wiring",
@@ -128,14 +128,14 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/op_contract_tests.zig", .decl = "CountingMock.bufferAlloc" },
+                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.bufferAlloc" },
                 .name = "bufferAlloc",
                 .count = 1,
                 .reason = "headless test mock VTable definition",
                 .remover = "none: test harness mock",
             },
             .{
-                .site = .{ .path = "src/op_contract_tests.zig", .decl = "CountingMock.makeVTable" },
+                .site = .{ .path = "packages/qs_test_support/src/counting_mock.zig", .decl = "CountingMock.makeVTable" },
                 .name = "bufferAlloc",
                 .count = 2,
                 .reason = "headless test mock VTable wiring",

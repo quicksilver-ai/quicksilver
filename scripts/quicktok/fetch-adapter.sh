@@ -63,6 +63,12 @@ cp "$repo_root/packages/quicktok/quickpack.lock" "$staging/quickpack.lock"
 
 (
   cd "$staging"
-  "$qpk" install --frozen
-  "$qpk" verify
+  if ! "$qpk" verify >/dev/null 2>&1; then
+    rm -f .verified.lock
+    "$qpk" clean
+    "$qpk" install --frozen
+    "$qpk" verify
+  fi
+  cp quickpack.lock .verified.lock.tmp
+  mv .verified.lock.tmp .verified.lock
 )

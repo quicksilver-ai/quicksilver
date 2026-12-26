@@ -44,7 +44,7 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/gpu_tests/common.zig", .decl = "requireNaxFromEnv" },
+                .site = .{ .path = "packages/qs_test_support/src/gpu_common.zig", .decl = "requireNaxFromEnv" },
                 .name = "get" ++ "env",
                 .count = 1,
                 .reason = "CI GPU test harness reads QS_REQUIRE_NAX gating knob in gpu-test binary only",
@@ -284,7 +284,7 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/gpu_tests/common.zig", .decl = "parseRequireNaxValue" },
+                .site = .{ .path = "packages/qs_test_support/src/gpu_common.zig", .decl = "parseRequireNaxValue" },
                 .name = "qsenv",
                 .count = 1,
                 .reason = "GPU test harness reuses qsenv.parseBool01 for QS_REQUIRE_NAX",
@@ -346,7 +346,7 @@ pub const rows = [_]Row{
     .{
         .id = "ENV-4",
         .added_by = "ENV-Z",
-        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/" },
+        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/qs_test_support/" },
         .owners = &.{},
         .include_tests = true,
         .rule = .{

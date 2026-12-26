@@ -454,7 +454,7 @@ pub const computed_allow = [_]Allow{
         .remover = "none: one lookup of a function by its C API name",
     },
     .{
-        .site = .{ .path = "src/test_operands.zig", .decl = "Case.dimsAllow" },
+        .site = .{ .path = "packages/qs_test_support/src/test_operands.zig", .decl = "Case.dimsAllow" },
         .name = "@field",
         .count = 1,
         .reason = "comptime named-dim anti-degeneracy validation over caller anonymous dim struct",

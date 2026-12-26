@@ -81,7 +81,8 @@ fi
 SANDBOX="$TMP/repo"
 mkdir -p "$SANDBOX/scripts" "$SANDBOX/packages/quickpack"
 cp "$ROOT/scripts/package-qpk.sh" "$SANDBOX/scripts/package-qpk.sh"
-chmod 755 "$SANDBOX/scripts/package-qpk.sh"
+cp "$ROOT/scripts/package-lib.sh" "$SANDBOX/scripts/package-lib.sh"
+chmod 755 "$SANDBOX/scripts/package-qpk.sh" "$SANDBOX/scripts/package-lib.sh"
 cp "$ROOT/packages/quickpack/quickpack.yaml" "$SANDBOX/packages/quickpack/quickpack.yaml"
 VERSION="$(awk '/^  version: / {print $2; exit}' "$SANDBOX/packages/quickpack/quickpack.yaml")"
 

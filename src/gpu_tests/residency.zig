@@ -4,10 +4,10 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickmlx = @import("quickmlx");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 const fsopen = @import("fsopen");
 const quickweights = @import("quickweights");
-const common = @import("common.zig");
+const common = @import("qs_test_support").gpu_common;
 const requireResidencySets = common.requireResidencySets;
 
 /// Fail-closed residency membership assertion (#392, #528):

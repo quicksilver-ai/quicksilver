@@ -4,10 +4,10 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickmlx = @import("quickmlx");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("qs_test_support").test_operands;
 const fsopen = @import("fsopen");
 const quickweights = @import("quickweights");
-const common = @import("common.zig");
+const common = @import("qs_test_support").gpu_common;
 
 test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-capture" {
     const m = quickmlx.mlx;
