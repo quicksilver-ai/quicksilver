@@ -2161,6 +2161,9 @@ const CollectedToolSse = struct {
     first_tool_name: []u8,
     first_tool_args: []u8,
     first_tool_id: []u8,
+    content_chunks: usize,
+    logprob_count: usize,
+    error_code: []u8,
     data_chunks: usize,
     saw_done: bool,
 
@@ -2171,6 +2174,7 @@ const CollectedToolSse = struct {
         gpa.free(self.first_tool_name);
         gpa.free(self.first_tool_args);
         gpa.free(self.first_tool_id);
+        gpa.free(self.error_code);
     }
 };
 
@@ -2187,7 +2191,11 @@ fn collectToolChatSse(gpa: Allocator, sse_body: []const u8) !CollectedToolSse {
     errdefer first_args.deinit(gpa);
     var first_id: std.ArrayList(u8) = .empty;
     errdefer first_id.deinit(gpa);
+    var error_code: std.ArrayList(u8) = .empty;
+    errdefer error_code.deinit(gpa);
     var tool_call_chunks: usize = 0;
+    var content_chunks: usize = 0;
+    var logprob_count: usize = 0;
     var data_chunks: usize = 0;
     var saw_done = false;
 
@@ -2203,9 +2211,27 @@ fn collectToolChatSse(gpa: Allocator, sse_body: []const u8) !CollectedToolSse {
         data_chunks += 1;
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
         defer parsed.deinit();
+        if (parsed.value.object.get("error")) |ev| {
+            if (ev == .object) {
+                if (ev.object.get("code")) |cv| {
+                    if (cv == .string) {
+                        error_code.clearRetainingCapacity();
+                        try error_code.appendSlice(gpa, cv.string);
+                    }
+                }
+            }
+            continue;
+        }
         const choices = parsed.value.object.get("choices").?.array.items;
         if (choices.len == 0) continue;
         const c0 = choices[0].object;
+        if (c0.get("logprobs")) |lpv| {
+            if (lpv == .object) {
+                if (lpv.object.get("content")) |lpc| {
+                    logprob_count += lpc.array.items.len;
+                }
+            }
+        }
         if (c0.get("finish_reason")) |fr| {
             if (fr == .string) {
                 finish_reason.clearRetainingCapacity();
@@ -2217,7 +2243,10 @@ fn collectToolChatSse(gpa: Allocator, sse_body: []const u8) !CollectedToolSse {
             if (rc == .string) try reasoning.appendSlice(gpa, rc.string);
         }
         if (delta.get("content")) |ct| {
-            if (ct == .string) try content.appendSlice(gpa, ct.string);
+            if (ct == .string) {
+                try content.appendSlice(gpa, ct.string);
+                if (ct.string.len > 0) content_chunks += 1;
+            }
         }
         if (delta.get("tool_calls")) |tcv| {
             if (tcv == .array) {
@@ -2253,6 +2282,9 @@ fn collectToolChatSse(gpa: Allocator, sse_body: []const u8) !CollectedToolSse {
         .first_tool_name = try first_name.toOwnedSlice(gpa),
         .first_tool_args = try first_args.toOwnedSlice(gpa),
         .first_tool_id = try first_id.toOwnedSlice(gpa),
+        .content_chunks = content_chunks,
+        .logprob_count = logprob_count,
+        .error_code = try error_code.toOwnedSlice(gpa),
         .data_chunks = data_chunks,
         .saw_done = saw_done,
     };
@@ -2542,6 +2574,50 @@ test "quickserve+quicktok (#1668): structured tool_calls (non-stream + SSE parit
         defer sse_none.deinit(gpa);
         try std.testing.expectEqualStrings("hello", sse_none.content);
         try std.testing.expectEqual(sse_nt.data_chunks, sse_none.data_chunks);
+
+        // 6. [hold-forever] + held logprobs: with tools active, prose containing `<` (`a < b + c`)
+        //    must release hold once it diverges from every tool-call tag and keep streaming in
+        //    multiple chunks while preserving every token's logprob!
+        const lt_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\na < b + c",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(lt_ids);
+        const lt_batches = try singleTokenBatchesAlloc(gpa, lt_ids);
+        defer gpa.free(lt_batches);
+        st.emit_batches = lt_batches;
+
+        const body_s_lt_tools = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"stream\":true,\"logprobs\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_s_lt_tools);
+        var r_s_lt = try postJson(gpa, io, port, "/v1/chat/completions", body_s_lt_tools);
+        defer r_s_lt.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_s_lt.status);
+        var sse_lt = try collectToolChatSse(gpa, r_s_lt.body);
+        defer sse_lt.deinit(gpa);
+        try std.testing.expectEqualStrings("a < b + c", sse_lt.content);
+        // Must stream in multiple chunks (not held into 1 chunk at EOF) and preserve all logprobs.
+        try std.testing.expect(sse_lt.content_chunks >= 5);
+        try std.testing.expectEqual(lt_ids.len, sse_lt.logprob_count);
+
+        // Compare against tools-active plain prose without `<` (same chunk count as no-tools fast path).
+        st.emit_batches = prose_batches;
+        const body_s_tools_plain = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"tools\":{s}}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_s_tools_plain);
+        var r_s_tp = try postJson(gpa, io, port, "/v1/chat/completions", body_s_tools_plain);
+        defer r_s_tp.deinit(gpa);
+        var sse_tp = try collectToolChatSse(gpa, r_s_tp.body);
+        defer sse_tp.deinit(gpa);
+        try std.testing.expectEqualStrings("hello", sse_tp.content);
+        try std.testing.expectEqual(sse_nt.data_chunks, sse_tp.data_chunks);
     }
 }
 
@@ -2750,12 +2826,72 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
         );
         defer r_notools_req.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 400), r_notools_req.status);
+
+        // Enforced-path post-parse verification:
+        // - If model replies with prose (no tool call) or wrong function name under `finish_reason="stop"`,
+        //   non-streaming returns 500 `tool_choice_unfulfilled` and streaming emits an SSE error event (never 200 "stop").
+        // - If `finish_reason="length"` (max_tokens cutoff), "length" is preserved.
+        const prose_only_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\nJust prose, no call.",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(prose_only_ids);
+        const prose_only_batches = try singleTokenBatchesAlloc(gpa, prose_only_ids);
+        defer gpa.free(prose_only_batches);
+        st.emit_batches = prose_only_batches;
+        st.finish_reason = .stop;
+
+        var r_unful_ns = try postJson(gpa, io, port, "/v1/chat/completions", body_req_two);
+        defer r_unful_ns.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 500), r_unful_ns.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_unful_ns.body, "tool_choice_unfulfilled") != null);
+
+        const body_req_two_s = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"required\"}}",
+            .{two_tools},
+        );
+        defer gpa.free(body_req_two_s);
+        var r_unful_s = try postJson(gpa, io, port, "/v1/chat/completions", body_req_two_s);
+        defer r_unful_s.deinit(gpa);
+        var sse_unful = try collectToolChatSse(gpa, r_unful_s.body);
+        defer sse_unful.deinit(gpa);
+        try std.testing.expect(sse_unful.saw_done);
+        try std.testing.expectEqualStrings("tool_choice_unfulfilled", sse_unful.error_code);
+        try std.testing.expectEqualStrings("", sse_unful.finish_reason);
+
+        // Wrong function name for named choice -> 500 `tool_choice_unfulfilled`.
+        const wrong_call_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "</think>\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(wrong_call_ids);
+        const wrong_call_batches = try singleTokenBatchesAlloc(gpa, wrong_call_ids);
+        defer gpa.free(wrong_call_batches);
+        st.emit_batches = wrong_call_batches;
+        var r_wrong_fn = try postJson(gpa, io, port, "/v1/chat/completions", body_named);
+        defer r_wrong_fn.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 500), r_wrong_fn.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_wrong_fn.body, "tool_choice_unfulfilled") != null);
+
+        // Token-limit cutoff (`finish_reason = .length`) preserves `"length"` without turning into 500.
+        st.emit_batches = prose_only_batches;
+        st.finish_reason = .length;
+        var r_len_ok = try postJson(gpa, io, port, "/v1/chat/completions", body_req_two);
+        defer r_len_ok.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_len_ok.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_len_ok.body, "\"finish_reason\":\"length\"") != null);
+        st.finish_reason = .stop;
+        st.emit_batches = call_batches;
     }
 
-    // Part C: Generic template without a spelled opener succeeds via prompt instruction
-    // even when Caps.tool_gate == false.
+    // Part C ([forced-silent] ruling): Generic template without a spelled opener fails closed with
+    // 400 `unsupported_capability` naming opener and `tool_choice="auto"` (even when `Caps.tool_gate == true`),
+    // while `tool_choice="auto"` continues to succeed!
     {
-        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = call_batches, .caps_tool_gate = false };
+        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = call_batches, .caps_tool_gate = true };
         defer st.deinit();
         g_think_state = &st;
         defer g_think_state = null;
@@ -2792,7 +2928,86 @@ test "quickserve+quicktok (#1668): tool_choice required and named function fail-
         defer gpa.free(body_req);
         var r_req = try postJson(gpa, io, port, "/v1/chat/completions", body_req);
         defer r_req.deinit(gpa);
-        try std.testing.expectEqual(@as(u16, 200), r_req.status);
+        try std.testing.expectEqual(@as(u16, 400), r_req.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_req.body, "unsupported_capability") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_req.body, "opener") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_req.body, "auto") != null);
         try std.testing.expect(!st.saw_tool_gate);
+
+        const body_auto = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"auto\"}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_auto);
+        var r_auto = try postJson(gpa, io, port, "/v1/chat/completions", body_auto);
+        defer r_auto.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_auto.status);
+        try std.testing.expect(!st.saw_tool_gate);
+    }
+
+    // Part D: No-think template (`think_end == qe.no_token`) forwards opener at token 0 with `think_end = no_token`.
+    {
+        const qwen_nothink_tpl_src =
+            "{%- if tools is defined and tools -%}" ++
+            "<|im_start|>system\nUse <tool_call>\n<function=NAME>\n</function>\n</tool_call>\n" ++
+            "{% for t in tools %}{{ t | tojson }}{% endfor %}<|im_end|>\n" ++
+            "{%- endif -%}" ++
+            "{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}" ++
+            "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+        var nt_tpl = try qt.Template.open(gpa, qwen_nothink_tpl_src, null);
+        defer nt_tpl.deinit();
+
+        const nt_call_ids = try qt_tok.encodeAlloc(
+            gpa,
+            "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>",
+            .{ .add_special_tokens = false, .encode_special_tokens = false },
+        );
+        defer gpa.free(nt_call_ids);
+        const nt_batches = try singleTokenBatchesAlloc(gpa, nt_call_ids);
+        defer gpa.free(nt_batches);
+
+        var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = nt_batches, .caps_tool_gate = true };
+        defer st.deinit();
+        g_think_state = &st;
+        defer g_think_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "qwen4-test",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+        defer tok.deinit();
+        const chat_tpl = qs.ChatTemplate.initQuicktok(&nt_tpl, null);
+
+        var quiet_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &quiet_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        const body_req = try std.fmt.allocPrint(
+            gpa,
+            "{{\"model\":\"qwen4-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"weather\"}}],\"tools\":{s},\"tool_choice\":\"required\"}}",
+            .{weather_tools},
+        );
+        defer gpa.free(body_req);
+        var r_req = try postJson(gpa, io, port, "/v1/chat/completions", body_req);
+        defer r_req.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_req.status);
+        st.mu.lockUncancelable(io);
+        try std.testing.expect(st.saw_tool_gate);
+        try std.testing.expectEqual(qe.no_token, st.last_tool_gate_think_end);
+        st.mu.unlock(io);
     }
 }

@@ -366,6 +366,12 @@ const RequestInbox = struct {
         }
 
         if (r.tool_gate) |tg| {
+            if (tg.size < @sizeOf(abi.ToolGate)) {
+                return abi.Verdict.refuse(.unsupported, "tool_gate struct size is smaller than ToolGate");
+            }
+            if (tg.names.len > 0) {
+                return abi.Verdict.refuse(.unsupported, "tool_gate names is not supported; encode named function in opener");
+            }
             if (tg.opener.len == 0 or tg.opener.ptr == null) {
                 return abi.Verdict.refuse(.unsupported, "tool_gate opener must be non-empty");
             }
@@ -1836,7 +1842,7 @@ pub const EngineRuntime = struct {
             for (out_toks[0..emit_count], 0..) |t, ti| {
                 if (t == req.tool_gate_think_end) {
                     emit_count = ti + 1;
-                    accepted_count = @min(accepted_count, ti);
+                    accepted_count = @min(accepted_count, ti + 1);
                     lane.tool_gate_armed = true;
                     break;
                 }
