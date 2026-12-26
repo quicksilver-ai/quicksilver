@@ -41,6 +41,8 @@ const zig_preflight = @import("zig_preflight.zig");
 const bin_links = @import("bin_links.zig");
 const publish_release = @import("publish_release.zig");
 const release_fetch = @import("release_fetch.zig");
+const config = @import("config.zig");
+const trust = @import("trust.zig");
 
 const version = @import("version.zig");
 const SKILL_MD = @embedFile("quickpack_skill");
@@ -473,7 +475,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = ctx.cli_env.buildPath(),
             .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
-            .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile),
+            .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
             .explicit_global_dir = ctx.global_dir,
             .approval_remedy_global = user_scope_gdir != null,
         });
@@ -610,7 +612,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .home_env = ctx.cli_env.homeEnv(),
         .build_path = ctx.cli_env.buildPath(),
         .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
-        .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile),
+        .prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, &.{}, false),
     });
 
     if (keep_cache) {
@@ -653,6 +655,8 @@ const InstallOptions = struct {
     no_modify_path: bool = false,
     allow_builds: bool = false,
     from_source: bool = false,
+    trust_publishers: []const trust.TrustPublisherOverride = &.{},
+    allow_tty_trust_prompt: bool = false,
     local_only: bool = false,
     rebuild: bool = false,
     request: ?@import("approval.zig").Request = null,
@@ -661,7 +665,18 @@ const InstallOptions = struct {
     source_spec: ?[]const u8 = null,
 };
 
+fn parseCliTrustPublishers(ctx: *Ctx, parsed: *const cli_args.Parsed) ![]trust.TrustPublisherOverride {
+    const raw_vals = try parsed.getAllAlloc(ctx.gpa, "--trust-publisher");
+    defer ctx.gpa.free(raw_vals);
+    return trust.parseTrustPublisherOverridesAlloc(ctx.gpa, raw_vals) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidArgs,
+    };
+}
+
 fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
+    defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
     return runInstall(ctx, .{
         .mode = .install,
         .explicit_ep = parsed.get("--endpoint"),
@@ -673,6 +688,8 @@ fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .no_modify_path = parsed.has("--no-modify-path"),
         .allow_builds = parsed.has("--allow-builds"),
         .from_source = parsed.has("--from-source"),
+        .trust_publishers = trust_pubs,
+        .allow_tty_trust_prompt = true,
         .local_only = parsed.has("--local"),
         .rebuild = parsed.has("--rebuild"),
         .positionals = parsed.positionals.items,
@@ -680,17 +697,23 @@ fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn cmdLock(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
+    defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
     return runInstall(ctx, .{
         .mode = .lock,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
         .from_source = parsed.has("--from-source"),
+        .trust_publishers = trust_pubs,
+        .allow_tty_trust_prompt = true,
         .local_only = parsed.has("--local"),
         .positionals = parsed.positionals.items,
     });
 }
 
 fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
+    defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
     return runInstall(ctx, .{
         .mode = .update,
         .explicit_ep = parsed.get("--endpoint"),
@@ -698,6 +721,8 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .no_build = parsed.has("--no-build"),
         .no_modify_path = parsed.has("--no-modify-path"),
         .from_source = parsed.has("--from-source"),
+        .trust_publishers = trust_pubs,
+        .allow_tty_trust_prompt = true,
         .local_only = parsed.has("--local"),
         .positionals = parsed.positionals.items,
     });
@@ -902,7 +927,7 @@ fn runInstallWithGen(
     var rc = try target_context.resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), m, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
     const triple = rc.triple();
-    const prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile);
+    const prebuilt_host = prebuiltHostFromCtx(ctx, triple, &rc.probe.device_profile, opts.trust_publishers, opts.allow_tty_trust_prompt);
     recipe.printDeviceSummaryLine(triple, &rc.probe);
 
     var resolved_weight: ?fetcher.ResolvedDeclaredWeight = null;
@@ -3042,7 +3067,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const filter_pkg = parsed.get("--package");
     const source_archive = parsed.get("--source-archive");
     const remote = parsed.get("--remote") orelse "origin";
-    const sign_key = parsed.get("--sign-key");
+    const cli_sign_key = parsed.get("--sign-key");
+    const no_sign = parsed.has("--no-sign");
     const extra_assets = try parsed.getAllAlloc(allocator, "--asset");
     defer allocator.free(extra_assets);
     const explicit_ep = parsed.get("--endpoint");
@@ -3060,6 +3086,34 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     var wt = try resolvePublishWorktree(allocator, io, env_map);
     defer wt.deinit(allocator);
+
+    var eff_pub_cfg = config.resolveEffectivePublishConfig(allocator, io, ctx.cli_env.homeEnv(), wt.top, ctx.cli_env.toolEnv()) catch |err| {
+        std.debug.print("qpk publish: failed to read signing config ({s})\n", .{@errorName(err)});
+        return err;
+    };
+    defer eff_pub_cfg.deinit(allocator);
+
+    var effective_sign_key_owned: ?[]u8 = null;
+    defer if (effective_sign_key_owned) |sk| allocator.free(sk);
+    if (!no_sign) {
+        if (cli_sign_key) |raw_k| {
+            effective_sign_key_owned = config.expandTildeAlloc(allocator, raw_k, ctx.cli_env.homeEnv()) catch |err| {
+                std.debug.print("qpk publish: cannot resolve --sign-key '{s}' ({s})\n", .{ raw_k, @errorName(err) });
+                return error.InvalidArgs;
+            };
+        } else if (eff_pub_cfg.sign) {
+            if (eff_pub_cfg.signing_key_expanded) |sk| {
+                effective_sign_key_owned = try allocator.dupe(u8, sk);
+            } else {
+                std.debug.print(
+                    "qpk publish: publish.sign is true in config, but publish.signing_key is not set; run `qpk config set publish.signing_key <path>` or pass `--sign-key <path>` / `--no-sign`\n",
+                    .{},
+                );
+                return error.InvalidArgs;
+            }
+        }
+    }
+    const sign_key: ?[]const u8 = effective_sign_key_owned;
 
     const is_monorepo = try commitHasMonorepoPackages(allocator, io, env_map, wt.top, wt.head);
 
@@ -3955,12 +4009,12 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             printed_uncovered = true;
         }
 
-        const trust: scanner.NativeTrust = .{
+        const native_trust: scanner.NativeTrust = .{
             .trusted_files = if (needs_trust and scan_trust.trusted_files.count() > 0) &scan_trust.trusted_files else null,
             .project_root = if (is_project_root) proj.root else null,
         };
 
-        var rep = scanner.scanPathWithTrust(gpa, rt.path, mode, trust) catch |err| {
+        var rep = scanner.scanPathWithTrust(gpa, rt.path, mode, native_trust) catch |err| {
             std.debug.print("qpk scan: failed to scan '{s}': {s}\n", .{ rt.path, @errorName(err) });
             had_error = true;
             if (is_store_root or is_project_root) {
@@ -4262,6 +4316,134 @@ fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (exit_code != 0) std.process.exit(exit_code);
 }
 
+fn cmdConfigGet(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const key_name = parsed.positional(0).?;
+    const key = config.ConfigKey.parse(key_name) orelse {
+        std.debug.print("qpk config: unknown key '{s}' (supported: publish.signing_key, publish.sign)\n", .{key_name});
+        return error.InvalidArgs;
+    };
+    var eff = try config.resolveEffectivePublishConfig(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ".", ctx.cli_env.toolEnv());
+    defer eff.deinit(ctx.gpa);
+    switch (key) {
+        .publish_signing_key => {
+            if (eff.signing_key_raw) |sk| {
+                try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\n", .{sk});
+            } else {
+                std.process.exit(1);
+            }
+        },
+        .publish_sign => {
+            if (eff.sign_explicit) {
+                try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\n", .{if (eff.sign) "true" else "false"});
+            } else {
+                std.process.exit(1);
+            }
+        },
+    }
+}
+
+fn cmdConfigSet(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const scope: config.ConfigScope = if (parsed.has("--local")) .local else .global;
+    const key_name = parsed.positional(0).?;
+    const val = parsed.positional(1).?;
+    config.setKey(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ".", scope, key_name, val, ctx.cli_env.toolEnv()) catch |err| {
+        switch (err) {
+            config.Error.UnknownConfigKey => std.debug.print("qpk config: unknown key '{s}' (supported: publish.signing_key, publish.sign)\n", .{key_name}),
+            config.Error.InvalidConfigValue => std.debug.print("qpk config: invalid value '{s}' for '{s}'\n", .{ val, key_name }),
+            config.Error.NotInGitRepo => std.debug.print("qpk config: --local requires running inside a git repository\n", .{}),
+            config.Error.HomeNotSet => std.debug.print("qpk config: HOME is not set\n", .{}),
+            else => std.debug.print("qpk config: failed to write config ({s})\n", .{@errorName(err)}),
+        }
+        return err;
+    };
+}
+
+fn cmdConfigUnset(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const scope: config.ConfigScope = if (parsed.has("--local")) .local else .global;
+    const key_name = parsed.positional(0).?;
+    _ = config.unsetKey(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ".", scope, key_name, ctx.cli_env.toolEnv()) catch |err| {
+        switch (err) {
+            config.Error.UnknownConfigKey => std.debug.print("qpk config: unknown key '{s}' (supported: publish.signing_key, publish.sign)\n", .{key_name}),
+            config.Error.NotInGitRepo => std.debug.print("qpk config: --local requires running inside a git repository\n", .{}),
+            config.Error.HomeNotSet => std.debug.print("qpk config: HOME is not set\n", .{}),
+            else => std.debug.print("qpk config: failed to update config ({s})\n", .{@errorName(err)}),
+        }
+        return err;
+    };
+}
+
+fn cmdConfigList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    var eff = try config.resolveEffectivePublishConfig(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ".", ctx.cli_env.toolEnv());
+    defer eff.deinit(ctx.gpa);
+    if (eff.signing_key_raw) |sk| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "publish.signing_key={s} ({s})\n", .{ sk, eff.signing_key_scope.?.label() });
+    }
+    if (eff.sign_explicit) {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "publish.sign={s} ({s})\n", .{ if (eff.sign) "true" else "false", eff.sign_scope.?.label() });
+    }
+}
+
+fn cmdTrustAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const publisher = parsed.positional(0).?;
+    const key_arg = parsed.positional(1).?;
+    var res = trust.addTrustedPublisher(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), publisher, key_arg, ctx.cli_env.toolEnv()) catch |err| {
+        switch (err) {
+            trust.Error.OfficialPublisherReserved => std.debug.print(
+                "qpk trust: 'quicksilver-ai' is reserved for official Quicksilver releases, which verify only against the compiled-in fingerprint\n",
+                .{},
+            ),
+            trust.Error.InvalidPublisherName => std.debug.print("qpk trust: invalid publisher name '{s}' (wildcards, patterns, and whitespace are forbidden)\n", .{publisher}),
+            trust.Error.SshKeygenNotFound => std.debug.print("qpk trust: ssh-keygen (OpenSSH >= 8.2) is required; install openssh-client\n", .{}),
+            trust.Error.InvalidSshKey => std.debug.print("qpk trust: invalid SSH public key '{s}'\n", .{key_arg}),
+            else => std.debug.print("qpk trust: failed to add publisher '{s}' ({s})\n", .{ publisher, @errorName(err) }),
+        }
+        return err;
+    };
+    defer res.deinit(ctx.gpa);
+    try writeStdoutFmt(ctx.gpa, ctx.io, "{s} {s} {s} {s}\n", .{
+        if (res.added) "trusted" else "already trusted",
+        res.owner,
+        res.key_type,
+        res.fingerprint,
+    });
+}
+
+fn cmdTrustList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    const entries = trust.listTrustedPublishers(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ctx.cli_env.toolEnv()) catch |err| {
+        if (err == trust.Error.SshKeygenNotFound) {
+            std.debug.print("qpk trust: ssh-keygen (OpenSSH >= 8.2) is required; install openssh-client\n", .{});
+        } else {
+            std.debug.print("qpk trust: failed to read allowed_signers ({s})\n", .{@errorName(err)});
+        }
+        return err;
+    };
+    defer trust.freeListedEntries(ctx.gpa, entries);
+    for (entries) |e| {
+        try writeStdoutFmt(ctx.gpa, ctx.io, "{s}\t{s}\t{s}\n", .{ e.owner, e.key_type, e.fingerprint });
+    }
+}
+
+fn cmdTrustRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const publisher = parsed.positional(0).?;
+    const fp_opt = parsed.get("--fingerprint");
+    const removed = trust.removeTrustedPublisher(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), publisher, fp_opt, ctx.cli_env.toolEnv()) catch |err| {
+        switch (err) {
+            trust.Error.OfficialPublisherReserved => std.debug.print(
+                "qpk trust: 'quicksilver-ai' is reserved for official Quicksilver releases\n",
+                .{},
+            ),
+            trust.Error.InvalidPublisherName => std.debug.print("qpk trust: invalid publisher name '{s}'\n", .{publisher}),
+            trust.Error.InvalidTrustOverride => std.debug.print("qpk trust: invalid --fingerprint (expected SHA256:<base64>)\n", .{}),
+            trust.Error.SshKeygenNotFound => std.debug.print("qpk trust: ssh-keygen (OpenSSH >= 8.2) is required; install openssh-client\n", .{}),
+            else => std.debug.print("qpk trust: failed to remove publisher '{s}' ({s})\n", .{ publisher, @errorName(err) }),
+        }
+        return err;
+    };
+    try writeStdoutFmt(ctx.gpa, ctx.io, "removed {d} key(s) for {s}\n", .{ removed, publisher });
+}
+
 fn handlerFor(id: cli_args.CommandId) Handler {
     return switch (id) {
         .help => cmdHelp,
@@ -4300,8 +4482,15 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .clean => cmdClean,
         .store_gc => cmdStoreGc,
         .store_path => cmdStorePath,
+        .config_get => cmdConfigGet,
+        .config_set => cmdConfigSet,
+        .config_unset => cmdConfigUnset,
+        .config_list => cmdConfigList,
+        .trust_add => cmdTrustAdd,
+        .trust_list => cmdTrustList,
+        .trust_remove => cmdTrustRemove,
         .script_shorthand => cmdRun,
-        .patch_group, .skill_group, .store_group => unreachable,
+        .patch_group, .skill_group, .store_group, .config_group, .trust_group => unreachable,
     };
 }
 
@@ -4309,12 +4498,16 @@ fn prebuiltHostFromCtx(
     ctx: *const Ctx,
     triple: manifest.TargetTriple,
     profile: *const quickdevice.DeviceProfile,
+    trust_publishers: []const trust.TrustPublisherOverride,
+    allow_tty_trust_prompt: bool,
 ) release_fetch.PrebuiltHost {
     return release_fetch.PrebuiltHost.fromProfile(
         triple,
         profile,
         ctx.cli_env.cfg.get(.qpk_release_key),
         ctx.cli_env.cfg.get(.qpk_release_key_sha256),
+        trust_publishers,
+        allow_tty_trust_prompt,
         ctx.cli_env.homeEnv(),
     );
 }

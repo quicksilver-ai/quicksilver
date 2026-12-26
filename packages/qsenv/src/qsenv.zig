@@ -607,7 +607,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "path to publisher PEM public key (test builds of qpk or install-qpk.sh)",
         .consumer = "packages/quickpack/src/release_fetch.zig + scripts/install-qpk.sh",
-        .doc = "Path to a local publisher PEM public key. Rejected in release builds of `qpk` (official `quicksilver-ai/*` releases use the compiled-in fingerprint and third-party publishers use `~/.config/qpk/publishers/<owner>.pem`); honored only in `-Dallow-test-release-key=true` test builds of `qpk` and in `scripts/install-qpk.sh` (still verified against `pinned_key_sha256`) (#1641).",
+        .doc = "Path to a local publisher PEM public key. Rejected in release builds of `qpk` (official `quicksilver-ai/*` releases use the compiled-in fingerprint and third-party publishers use `~/.config/qpk/allowed_signers` via `qpk trust add`); honored only in `-Dallow-test-release-key=true` test builds of `qpk` and in `scripts/install-qpk.sh` (still verified against `pinned_key_sha256`) (#1641).",
     },
     .{
         .id = .qpk_release_key_sha256,
