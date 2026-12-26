@@ -798,7 +798,7 @@ fn collectChatSse(gpa: Allocator, sse_body: []const u8) !CollectedSseChat {
             saw_done = true;
             continue;
         }
-        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+        const parsed = try qt.json.parseFromSlice(std.json.Value, gpa, payload, .{});
         defer parsed.deinit();
         const obj = parsed.value.object;
         if (obj.get("usage")) |uv| {

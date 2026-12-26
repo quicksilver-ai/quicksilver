@@ -1,5 +1,6 @@
 //! Pure `std`-only Safetensors v1 header, dtype-tag, and metadata parser.
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{
@@ -164,7 +165,7 @@ pub fn parseHeaderJson(
     errdefer result.deinit();
     const a = result.arena.allocator();
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, header_json, .{}) catch |err| switch (err) {
+    var parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, header_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return Error.OutOfMemory,
         else => return Error.InvalidHeader,
     };

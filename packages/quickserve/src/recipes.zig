@@ -670,9 +670,16 @@ fn mergeJsonObjectsAlloc(
 
     var merged: std.json.ObjectMap = .empty;
     if (base_json.len > 0) {
-        const bp = std.json.parseFromSliceLeaky(std.json.Value, aa, base_json, .{}) catch {
-            if (diag) |d| d.set("malformed JSON in base engine_options", .{});
-            return error.InvalidEngineOptions;
+        const bp = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, base_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NestingTooDeep => {
+                if (diag) |d| d.set("base engine_options exceeds maximum JSON nesting depth ({d})", .{qsyaml.json.MAX_NESTING_DEPTH});
+                return error.InvalidEngineOptions;
+            },
+            else => {
+                if (diag) |d| d.set("malformed JSON in base engine_options", .{});
+                return error.InvalidEngineOptions;
+            },
         };
         if (bp != .object) {
             if (diag) |d| d.set("engine_options must be a JSON object", .{});
@@ -684,9 +691,16 @@ fn mergeJsonObjectsAlloc(
         }
     }
     if (overlay_json.len > 0) {
-        const op = std.json.parseFromSliceLeaky(std.json.Value, aa, overlay_json, .{}) catch {
-            if (diag) |d| d.set("malformed JSON in --engine-options", .{});
-            return error.InvalidEngineOptions;
+        const op = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, overlay_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NestingTooDeep => {
+                if (diag) |d| d.set("--engine-options exceeds maximum JSON nesting depth ({d})", .{qsyaml.json.MAX_NESTING_DEPTH});
+                return error.InvalidEngineOptions;
+            },
+            else => {
+                if (diag) |d| d.set("malformed JSON in --engine-options", .{});
+                return error.InvalidEngineOptions;
+            },
         };
         if (op != .object) {
             if (diag) |d| d.set("--engine-options must be a JSON object", .{});
@@ -1058,8 +1072,10 @@ pub fn resolveServeConfig(
             if (json_str.len == 0) return;
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json_str, .{}) catch
-                return error.InvalidEngineOptions;
+            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json_str, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidEngineOptions,
+            };
             if (parsed != .object) return error.InvalidEngineOptions;
             var it = parsed.object.iterator();
             while (it.next()) |kv| {
@@ -1232,9 +1248,16 @@ pub fn resolveServeConfig(
     if (input.flags.defaults_json) |dj| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), dj, .{}) catch {
-            if (diag) |d| d.set("malformed JSON in --defaults", .{});
-            return error.InvalidDefaults;
+        const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), dj, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NestingTooDeep => {
+                if (diag) |d| d.set("--defaults exceeds maximum JSON nesting depth ({d})", .{qsyaml.json.MAX_NESTING_DEPTH});
+                return error.InvalidDefaults;
+            },
+            else => {
+                if (diag) |d| d.set("malformed JSON in --defaults", .{});
+                return error.InvalidDefaults;
+            },
         };
         if (parsed != .object) {
             if (diag) |d| d.set("--defaults must be a JSON object", .{});
@@ -1756,7 +1779,7 @@ pub fn checkEngineOptions(
 
 /// JSON strings without quotes, unless they are empty or need escapes. Other values as JSON.
 fn displayJsonValue(aa: Allocator, json: []const u8) Allocator.Error![]const u8 {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, aa, json, .{}) catch |err| switch (err) {
+    const value = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return json,
     };

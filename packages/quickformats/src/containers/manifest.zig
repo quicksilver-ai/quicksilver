@@ -6,6 +6,7 @@
 //! Unknown or malformed fields are rejected rather than ignored.
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const Allocator = std.mem.Allocator;
 const ObjectMap = std.json.ObjectMap;
 const config_json = @import("config_json.zig");
@@ -442,7 +443,7 @@ pub fn parseOverrides(allocator: Allocator, json: []const u8) Error!OverrideMani
     errdefer manifest.deinit();
     const a = manifest.arena.allocator();
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch |err| switch (err) {
+    var parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return Error.OutOfMemory,
         else => return Error.InvalidManifest,
     };
@@ -533,7 +534,7 @@ pub fn parsePleNgramTable(allocator: Allocator, json: []const u8) Error!PleNgram
     errdefer manifest.deinit();
     const a = manifest.arena.allocator();
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch |err| switch (err) {
+    var parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return Error.OutOfMemory,
         else => return Error.InvalidManifest,
     };

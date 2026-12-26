@@ -12,6 +12,7 @@
 //! - Guaranteed `finished` delivery for every admitted and queued request on `close()`
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const pb = @import("plugin_boundary");
 const lifecycle = @import("qslifecycle");
 const abi = @import("engine_abi.zig");
@@ -47,7 +48,7 @@ const RequestOptions = struct {
 
 fn parseRequestOptions(gpa: Allocator, raw: []const u8) RequestOptions {
     if (raw.len == 0) return .{};
-    const parsed = std.json.parseFromSlice(RequestOptions, gpa, raw, .{ .ignore_unknown_fields = true }) catch return .{};
+    const parsed = qsyaml.json.parseFromSlice(RequestOptions, gpa, raw, .{ .ignore_unknown_fields = true }) catch return .{};
     defer parsed.deinit();
     return parsed.value;
 }
@@ -602,8 +603,9 @@ pub const EngineRuntime = struct {
             return .{ .ok = .{} };
         }
         const raw = abi.items(u8, o.options_json);
-        var parsed = std.json.parseFromSlice(std.json.Value, gpa, raw, .{}) catch {
-            return .{ .err = abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.options_json must be a valid JSON object") };
+        var parsed = qsyaml.json.parseFromSlice(std.json.Value, gpa, raw, .{}) catch |err| switch (err) {
+            error.NestingTooDeep => return .{ .err = abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.options_json exceeds maximum JSON nesting depth (128)") },
+            else => return .{ .err = abi.Verdict.refuse(.unsupported, "qs_engine_v2: Open.options_json must be a valid JSON object") },
         };
         defer parsed.deinit();
         if (parsed.value != .object) {

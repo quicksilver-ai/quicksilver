@@ -20,5 +20,6 @@
     },
     .dependencies = .{
         .op_contract = .{ .path = "../../../src/op_contract" },
+        .qsyaml = .{ .path = "../../qsyaml" },
     },
 }

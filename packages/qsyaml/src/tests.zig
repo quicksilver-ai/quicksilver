@@ -721,3 +721,82 @@ test "qsyaml (#701): inline ' #' comments terminate plain map keys and block col
         try std.testing.expectEqualStrings("x\ty", try root.getString("TABVAL", null));
     }
 }
+
+fn buildNestedJsonArrayAlloc(allocator: std.mem.Allocator, depth: usize) ![]u8 {
+    var buf = try allocator.alloc(u8, depth * 2 + 1);
+    @memset(buf[0..depth], '[');
+    buf[depth] = '0';
+    @memset(buf[depth + 1 ..], ']');
+    return buf;
+}
+
+fn buildNestedJsonObjectAlloc(allocator: std.mem.Allocator, depth: usize) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    for (0..depth) |_| try aw.writer.writeAll("{\"a\":");
+    try aw.writer.writeByte('1');
+    for (0..depth) |_| try aw.writer.writeByte('}');
+    return aw.toOwnedSlice();
+}
+
+test "qsyaml.json (#1708): nesting depth 128 accepted, 129 refused, string braces ignored" {
+    // 1. Depth 128 arrays and objects parse cleanly and re-stringify without panic.
+    const arr_128 = try buildNestedJsonArrayAlloc(alloc, qsyaml.json.MAX_NESTING_DEPTH);
+    defer alloc.free(arr_128);
+    try std.testing.expect(qsyaml.json.checkNestingDepth(arr_128, qsyaml.json.MAX_NESTING_DEPTH));
+    {
+        var parsed = try qsyaml.json.parseFromSlice(std.json.Value, alloc, arr_128, .{});
+        defer parsed.deinit();
+        const rendered = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(arr_128, rendered);
+    }
+
+    const obj_128 = try buildNestedJsonObjectAlloc(alloc, qsyaml.json.MAX_NESTING_DEPTH);
+    defer alloc.free(obj_128);
+    {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const val = try qsyaml.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), obj_128, .{});
+        try std.testing.expect(val == .object);
+    }
+
+    // 2. Depth 129 arrays and objects fail closed with error.NestingTooDeep.
+    const arr_129 = try buildNestedJsonArrayAlloc(alloc, qsyaml.json.MAX_NESTING_DEPTH + 1);
+    defer alloc.free(arr_129);
+    try std.testing.expect(!qsyaml.json.checkNestingDepth(arr_129, qsyaml.json.MAX_NESTING_DEPTH));
+    try std.testing.expectError(
+        error.NestingTooDeep,
+        qsyaml.json.parseFromSlice(std.json.Value, alloc, arr_129, .{}),
+    );
+    try std.testing.expectError(
+        error.NestingTooDeep,
+        qsyaml.json.parseFromSliceLeaky(std.json.Value, alloc, arr_129, .{}),
+    );
+
+    const obj_129 = try buildNestedJsonObjectAlloc(alloc, qsyaml.json.MAX_NESTING_DEPTH + 1);
+    defer alloc.free(obj_129);
+    try std.testing.expectError(
+        error.NestingTooDeep,
+        qsyaml.json.parseFromSlice(std.json.Value, alloc, obj_129, .{}),
+    );
+    try std.testing.expectError(
+        error.NestingTooDeep,
+        qsyaml.json.parseFromSliceMaxDepth(std.json.Value, alloc, obj_129, .{}, qsyaml.json.MAX_NESTING_DEPTH),
+    );
+    try std.testing.expectError(
+        error.NestingTooDeep,
+        qsyaml.json.parseFromSliceLeakyMaxDepth(std.json.Value, alloc, obj_129, .{}, qsyaml.json.MAX_NESTING_DEPTH),
+    );
+
+    // 3. String literals containing 300 braces/brackets and escaped quotes do not count as nesting.
+    var str_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer str_aw.deinit();
+    try str_aw.writer.writeAll("{\"s\":\"\\\"\\\\");
+    for (0..300) |_| try str_aw.writer.writeAll("{[");
+    try str_aw.writer.writeAll("\"}");
+    try std.testing.expect(qsyaml.json.checkNestingDepth(str_aw.written(), 2));
+    var parsed_str = try qsyaml.json.parseFromSliceMaxDepth(std.json.Value, alloc, str_aw.written(), .{}, 2);
+    defer parsed_str.deinit();
+    try std.testing.expect(parsed_str.value == .object);
+}

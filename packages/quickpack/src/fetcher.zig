@@ -10,6 +10,7 @@
 //! - Local paths (`path:../foo[//subdir]` validated, scanned, and copied cleanly into `.quickpack/`)
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const backend_catalog = @import("backend_catalog");
@@ -836,7 +837,10 @@ pub const HfRevisionCache = struct {
             return err;
         };
         defer rev_res.deinit(allocator);
-        var rev_parsed = std.json.parseFromSlice(std.json.Value, allocator, rev_res.stdout, .{}) catch return FetchError.IoFailed;
+        var rev_parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, rev_res.stdout, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return FetchError.OutOfMemory,
+            else => return FetchError.IoFailed,
+        };
         defer rev_parsed.deinit();
         if (rev_parsed.value != .object) return FetchError.UnpinnedDependency;
         const sha_val = rev_parsed.value.object.get("sha") orelse return FetchError.UnpinnedDependency;
@@ -4090,7 +4094,10 @@ pub fn installDepWithOptions(
                         });
                         defer tree_res.deinit(allocator);
 
-                        parsed_opt = std.json.parseFromSlice(std.json.Value, allocator, tree_res.stdout, .{}) catch return FetchError.IoFailed;
+                        parsed_opt = qsyaml.json.parseFromSlice(std.json.Value, allocator, tree_res.stdout, .{}) catch |err| switch (err) {
+                            error.OutOfMemory => return FetchError.OutOfMemory,
+                            else => return FetchError.IoFailed,
+                        };
                         if (parsed_opt.?.value != .array) return FetchError.IoFailed;
 
                         for (parsed_opt.?.value.array.items) |item| {
@@ -4166,7 +4173,10 @@ pub fn installDepWithOptions(
                     });
                     defer tree_res.deinit(allocator);
 
-                    var parsed = std.json.parseFromSlice(std.json.Value, allocator, tree_res.stdout, .{}) catch return FetchError.IoFailed;
+                    var parsed = qsyaml.json.parseFromSlice(std.json.Value, allocator, tree_res.stdout, .{}) catch |err| switch (err) {
+                        error.OutOfMemory => return FetchError.OutOfMemory,
+                        else => return FetchError.IoFailed,
+                    };
                     defer parsed.deinit();
                     if (parsed.value != .array) return FetchError.IoFailed;
 

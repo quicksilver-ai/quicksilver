@@ -3,6 +3,7 @@
 //! release-first SemVer tag filtering, and pinned archive digest verification (#1549).
 
 const std = @import("std");
+const qsyaml = @import("qsyaml");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 const manifest = @import("manifest.zig");
@@ -326,7 +327,7 @@ pub fn parsePublicReleasesPageJsonAlloc(
     raw_json: []const u8,
     out: *std.ArrayListUnmanaged(PublicRelease),
 ) Error!usize {
-    var parsed = std.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
+    var parsed = qsyaml.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidReleaseMetadata,
     };
@@ -587,7 +588,7 @@ pub const TagVerificationResult = struct {
 /// Parses `GET /repos/{slug}/git/tags/{tag_obj_sha}` JSON into `(object.type, object.sha,
 /// verification.verified, verification.reason)`.
 pub fn parseGithubTagVerificationJsonAlloc(a: Allocator, raw_json: []const u8) Error!TagVerificationResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
+    var parsed = qsyaml.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidReleaseMetadata,
     };
@@ -766,7 +767,7 @@ pub fn filterListingByPublicReleasesAlloc(
 }
 
 pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!ReleaseMetadata {
-    var parsed = std.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
+    var parsed = qsyaml.json.parseFromSlice(std.json.Value, a, raw_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidReleaseMetadata,
     };
