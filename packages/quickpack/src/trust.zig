@@ -615,11 +615,14 @@ pub fn addTrustedPublisher(
             std.mem.eql(u8, e.key_type, info.key_type) and
             std.mem.eql(u8, e.key_blob, info.key_blob))
         {
+            const kt = try a.dupe(u8, info.key_type);
+            errdefer a.free(kt);
+            const fp = try a.dupe(u8, info.fingerprint);
             return .{
                 .added = false,
                 .owner = owner,
-                .key_type = try a.dupe(u8, info.key_type),
-                .fingerprint = try a.dupe(u8, info.fingerprint),
+                .key_type = kt,
+                .fingerprint = fp,
             };
         }
     }
@@ -635,11 +638,14 @@ pub fn addTrustedPublisher(
     });
     try saveAllowedSigners(a, home_env, next.items);
 
+    const kt = try a.dupe(u8, info.key_type);
+    errdefer a.free(kt);
+    const fp = try a.dupe(u8, info.fingerprint);
     return .{
         .added = true,
         .owner = owner,
-        .key_type = try a.dupe(u8, info.key_type),
-        .fingerprint = try a.dupe(u8, info.fingerprint),
+        .key_type = kt,
+        .fingerprint = fp,
     };
 }
 
@@ -943,7 +949,10 @@ pub fn verifyThirdPartySshRelease(
                 if (sums_map.get("release.pub")) |want_sha| {
                     const got_sha = fsopen.sha256BytesHex(rpub);
                     if (!std.ascii.eqlIgnoreCase(&got_sha, &want_sha)) {
-                        std.debug.print("qpk: refusing release for '{s}': signed release.pub digest mismatch\n", .{repo_slug});
+                        std.debug.print(
+                            "qpk: refusing release for '{s}': signed release.pub digest mismatch (verify out-of-band or run `qpk trust remove {s}`)\n",
+                            .{ repo_slug, owner },
+                        );
                         return .failed_closed;
                     }
                 }
@@ -1245,6 +1254,12 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
     try std.testing.expectEqual(
         ThirdPartyVerifyOutcome.failed_closed,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{}, false, false, sums_body, &empty_sums, sig2_bytes, pub2.canonical_line, tool_env),
+    );
+    // Unknown publisher + matching --trust-publisher (pub1) + release.pub=pub1 + sig signed by DIFFERENT key k2:
+    // MUST fail closed (kills removal of the cryptographic verify against release.pub before --trust-publisher!).
+    try std.testing.expectEqual(
+        ThirdPartyVerifyOutcome.failed_closed,
+        try verifyThirdPartySshRelease(a, io, "OtherOrg", "OtherOrg/pkg", home_env, &.{.{ .owner = @constCast("otherorg"), .fingerprint = pub1.fingerprint }}, true, false, sums_body, &empty_sums, sig2_bytes, pub1.canonical_line, tool_env),
     );
 
     // TTY prompt unit checks (review point 4 exact sentence).

@@ -1215,9 +1215,10 @@ pub fn authorizeReleaseArchive(
     // Ready-built archives are never allowed without a verified signature.
     if (candidate.is_prebuilt) {
         if (locked_archive_name != null) {
+            const owner = slugOwner(repo_slug) orelse repo_slug;
             std.debug.print(
-                "qpk: refusing locked ready-built archive '{s}' for '{s}': no trusted publisher key\n",
-                .{ candidate.name, pkg_name },
+                "qpk: refusing locked ready-built archive '{s}' for '{s}': no trusted publisher key (run `qpk trust add {s} <key>`, pass `--trust-publisher`, or relock with `qpk lock --from-source`)\n",
+                .{ candidate.name, pkg_name, owner },
             );
             return error.InvalidReleaseSignature;
         }
@@ -2568,9 +2569,9 @@ fn isMetalLibMagic(hdr: []const u8) bool {
     return hdr.len >= 4 and std.mem.eql(u8, hdr[0..4], "MTLB");
 }
 
-/// Post-extract enforcement for `kind: "source"` release archives (#1550):
-/// refuses any extracted source archive that carries ready-built native binaries (Mach-O,
-/// ELF, PE/MZ, `ar`, WebAssembly, or Metal `.metallib`), symlinks/special files, or
+/// Post-extract enforcement for `kind: "source"` release archives (#1550) covering what
+/// `scanner.zig` (`unexpected-native-binary`, sole owner for Mach-O/ELF/PE/ar/Wasm) does not:
+/// refuses compiled Metal `.metallib` (`MTLB`) files, symlinks/special files, and
 /// pre-populated `entrypoints:` native libraries / `zig-out/{bin,lib}/*` build outputs.
 pub fn verifySourceReleaseTreeHasNoBinaries(
     a: Allocator,
@@ -2596,7 +2597,7 @@ pub fn verifySourceReleaseTreeHasNoBinaries(
                 .directory => return .descend,
                 .sym_link, .special, .unreadable => {
                     std.debug.print(
-                        "qpk: {s}: source release archive contains disallowed non-regular entry '{s}'\n",
+                        "qpk: {s}: source release archive contains disallowed non-regular entry '{s}' (no waiver exists; remove it from the source archive)\n",
                         .{ self.label, entry.rel_path },
                     );
                     self.found_disallowed = true;
@@ -2625,7 +2626,7 @@ pub fn verifySourceReleaseTreeHasNoBinaries(
 
     for (visitor.files.items) |fe| {
         const read_len: usize = @intCast(@min(fe.size, 16));
-        if (read_len == 0) continue;
+        if (read_len < 4) continue;
         var f = fsopen.openFile(a, dir.fd, fe.rel_path, .{
             .source = .project,
             .max_bytes = std.math.maxInt(usize),
@@ -2636,17 +2637,10 @@ pub fn verifySourceReleaseTreeHasNoBinaries(
         defer f.close();
         var hdr: [16]u8 = undefined;
         fsopen.preadExact(f.fd, 0, hdr[0..read_len]) catch return error.IoFailed;
-        if (scanner.detectNativeBinaryMagic(hdr[0..read_len])) |bin_kind| {
-            std.debug.print(
-                "qpk: {s}: refusing source release archive containing ready-built binary '{s}' ({s}); ship binaries in a signed kind:\"prebuilt\" release asset and trust the publisher with `qpk trust add` or `--trust-publisher`\n",
-                .{ label, fe.rel_path, bin_kind },
-            );
-            return error.InvalidReleaseMetadata;
-        }
         if (isMetalLibMagic(hdr[0..read_len])) {
             std.debug.print(
-                "qpk: {s}: refusing source release archive containing compiled Metal library '{s}'; ship binaries in a signed kind:\"prebuilt\" release asset and trust the publisher with `qpk trust add` or `--trust-publisher`\n",
-                .{ label, fe.rel_path },
+                "qpk: {s}: refusing source release archive containing compiled Metal library '{s}' (no waiver exists; remove '{s}' from the source archive and ship ready-built binaries only in a kind:\"prebuilt\" release asset)\n",
+                .{ label, fe.rel_path, fe.rel_path },
             );
             return error.InvalidReleaseMetadata;
         }
@@ -2680,8 +2674,8 @@ pub fn verifySourceReleaseTreeHasNoBinaries(
                 };
                 if (st_opt != null) {
                     std.debug.print(
-                        "qpk: {s}: refusing source release archive with pre-populated build output '{s}'; ship binaries in a signed kind:\"prebuilt\" release asset\n",
-                        .{ label, rel },
+                        "qpk: {s}: refusing source release archive with pre-populated build output '{s}' (no waiver exists; remove '{s}' from the source archive and ship ready-built binaries only in a kind:\"prebuilt\" release asset)\n",
+                        .{ label, rel, rel },
                     );
                     return error.InvalidReleaseMetadata;
                 }
@@ -2707,8 +2701,8 @@ pub fn verifySourceReleaseTreeHasNoBinaries(
                 };
                 if (st_opt != null) {
                     std.debug.print(
-                        "qpk: {s}: refusing source release archive with pre-populated entrypoint library '{s}'; ship binaries in a signed kind:\"prebuilt\" release asset\n",
-                        .{ label, lib_rel },
+                        "qpk: {s}: refusing source release archive with pre-populated entrypoint library '{s}' (no waiver exists; remove '{s}' from the source archive and ship ready-built binaries only in a kind:\"prebuilt\" release asset)\n",
+                        .{ label, lib_rel, lib_rel },
                     );
                     return error.InvalidReleaseMetadata;
                 }
@@ -2984,16 +2978,8 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
         \\{"schema":1,"package":"demo","version":"0.1.0","tag":"demo-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"demo-src.tar.gz","assets":[{"name":"demo-src.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"source"},{"name":"demo-src.tar.gz","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"prebuilt"}]}
     ));
 
-    // #1550: verifySourceReleaseTreeHasNoBinaries accepts clean source and refuses ELF/MTLB/pre-populated zig-out bin.
+    // #1550: verifySourceReleaseTreeHasNoBinaries accepts clean source and refuses MTLB/pre-populated zig-out bin.
     try verifySourceReleaseTreeHasNoBinaries(a, root_abs, "demo");
-    {
-        var bad_src = std.testing.tmpDir(.{});
-        defer bad_src.cleanup();
-        const bad_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{bad_src.sub_path});
-        defer a.free(bad_root);
-        try bad_src.dir.writeFile(io, .{ .sub_path = "sneaky.bin", .data = "\x7fELF\x02\x01\x01\x00" });
-        try std.testing.expectError(error.InvalidReleaseMetadata, verifySourceReleaseTreeHasNoBinaries(a, bad_root, "demo"));
-    }
     {
         var bad_mtlb = std.testing.tmpDir(.{});
         defer bad_mtlb.cleanup();

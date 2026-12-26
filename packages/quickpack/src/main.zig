@@ -365,11 +365,15 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             std.debug.print("qpk: no project here: added for your user\n", .{});
         }
     } else {
+        const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
+        defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
         const names = [_][]const u8{dep_name};
         try runInstallWithGen(ctx, &gen, &m, proposed, .{
             .mode = .resolve_add,
             .explicit_ep = explicit_ep,
             .no_modify_path = parsed.has("--no-modify-path"),
+            .trust_publishers = trust_pubs,
+            .allow_tty_trust_prompt = true,
             .local_only = parsed.has("--local"),
             .positionals = &names,
             .inline_already_expanded = true,
@@ -731,6 +735,8 @@ fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const arg = parsed.positional(0).?;
     const is_update = parsed.has("--update");
+    const trust_pubs = try parseCliTrustPublishers(ctx, parsed);
+    defer trust.freeTrustOverrides(ctx.gpa, trust_pubs);
     if (is_update) {
         if (!manifest.isSafeName(arg)) {
             std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{arg});
@@ -740,6 +746,8 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .mode = .update,
             .explicit_ep = parsed.get("--endpoint"),
             .explicit_dev = parsed.get("--device"),
+            .trust_publishers = trust_pubs,
+            .allow_tty_trust_prompt = true,
             .request = .{ .name = arg },
         });
     }
@@ -749,6 +757,8 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .mode = .resolve_add,
             .explicit_ep = parsed.get("--endpoint"),
             .explicit_dev = parsed.get("--device"),
+            .trust_publishers = trust_pubs,
+            .allow_tty_trust_prompt = true,
             .request = .{ .name = "", .include_transitive = true },
             .positionals = &specs,
         });
@@ -765,6 +775,8 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 .mode = .resolve_add,
                 .explicit_ep = parsed.get("--endpoint"),
                 .explicit_dev = parsed.get("--device"),
+                .trust_publishers = trust_pubs,
+                .allow_tty_trust_prompt = true,
                 .request = .{ .name = "", .include_transitive = true },
                 .positionals = &specs,
             });
@@ -773,6 +785,8 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .mode = .install,
             .explicit_ep = parsed.get("--endpoint"),
             .explicit_dev = parsed.get("--device"),
+            .trust_publishers = trust_pubs,
+            .allow_tty_trust_prompt = true,
             .request = .{ .name = declared_name.? },
         });
     }
@@ -784,6 +798,8 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .mode = .install,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
+        .trust_publishers = trust_pubs,
+        .allow_tty_trust_prompt = true,
         .request = .{ .name = arg },
     });
 }
@@ -2801,6 +2817,7 @@ fn validatePublishPackage(
     const scan_target_dir = unpacked_archive_path orelse validate_dir;
     const sec_policy_opt: ?*const scanner.SecurityPolicy = if (m.security_policy) |*sp| sp else null;
     try fetcher.runParanoidScanWithWaivers(allocator, scan_target_dir, m.name, sec_policy_opt);
+    try release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, scan_target_dir, m.name);
 
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
     defer allocator.free(lock_path);

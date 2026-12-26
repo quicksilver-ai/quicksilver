@@ -1651,6 +1651,24 @@ def main():
         r_tp_bad = run_cmd([qpk, "lock", "--endpoint", "cpu", "--trust-publisher", f"demo={ssh_other_fp}"], cwd=consumer_tp_flag, env=tp_flag_env, check=False)
         assert r_tp_bad.returncode != 0 and ssh_sign_fp in r_tp_bad.stderr and ssh_other_fp in r_tp_bad.stderr, r_tp_bad.stderr
 
+        # `qpk add --trust-publisher` (Blocking 3): first-contact `add` accepts `--trust-publisher`
+        # and installs ready-built without writing `allowed_signers`.
+        consumer_tp_add = os.path.join(work, "consumer-t15-tp-add")
+        os.makedirs(consumer_tp_add, exist_ok=True)
+        with open(os.path.join(consumer_tp_add, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: consumer-t15-tp-add\n  version: 0.1.0\n  license: Apache-2.0\n")
+        tp_add_env = d2_env.copy()
+        tp_add_env["QUICKPACK_HOME"] = os.path.join(work, "t15-tp-add-qpk-home")
+        r_tp_add = run_cmd([
+            qpk, "add", "--endpoint", "cpu", "--kind", "lib", "--name", "pkg-prebuilt",
+            "--version", "^0.1.0", "--subdir", "packages/pkg-prebuilt",
+            "--trust-publisher", f"demo={ssh_sign_fp}",
+            "github:demo/monorepo",
+        ], cwd=consumer_tp_add, env=tp_add_env)
+        assert "ready-built for " in r_tp_add.stderr, r_tp_add.stderr
+        assert open(os.path.join(consumer_tp_add, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-prebuilt-archive"
+        assert not os.path.exists(os.path.join(empty_home, ".config/qpk/allowed_signers"))
+
         # T15d: Known publisher tampered sig AND wrong-key sig BOTH fail closed for BOTH
         # ready-built AND `--from-source` (naming both fingerprints and `qpk trust remove`).
         consumer_bad_sig = os.path.join(work, "consumer-t15-badsig")
@@ -1683,6 +1701,23 @@ def main():
             r_wrong_k_src = run_cmd([qpk, "lock", "--from-source", "--endpoint", "cpu"], cwd=consumer_bad_sig, env=badsig_env, check=False)
             assert r_wrong_k_src.returncode != 0, "expected wrong SSH key for known publisher to fail closed even with --from-source"
             assert ssh_other_fp in r_wrong_k_src.stderr and ssh_sign_fp in r_wrong_k_src.stderr, r_wrong_k_src.stderr
+
+            # Unknown publisher + MATCHING `--trust-publisher demo=<ssh_sign_fp>` + real `release.pub`
+            # (ssh_sign_pub) + `SHA256SUMS.sig` signed by DIFFERENT key (`ssh_other_priv`):
+            # MUST fail closed (proves signature is verified against `release.pub` BEFORE trusting `--trust-publisher`!).
+            consumer_tp_forged = os.path.join(work, "consumer-t15-tp-forged")
+            os.makedirs(consumer_tp_forged, exist_ok=True)
+            shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(consumer_tp_forged, "quickpack.yaml"))
+            tp_forged_env = d2_env.copy()
+            tp_forged_env["QUICKPACK_HOME"] = os.path.join(work, "t15-tp-forged-qpk-home")
+            r_tp_forged = run_cmd(
+                [qpk, "lock", "--endpoint", "cpu", "--trust-publisher", f"demo={ssh_sign_fp}"],
+                cwd=consumer_tp_forged,
+                env=tp_forged_env,
+                check=False,
+            )
+            assert r_tp_forged.returncode != 0, "matching --trust-publisher MUST refuse SHA256SUMS.sig signed by another key"
+            assert "SHA256SUMS.sig does not match release.pub" in r_tp_forged.stderr, r_tp_forged.stderr
         finally:
             with open(sig_file, "wb") as f:
                 f.write(orig_sig)
@@ -2063,7 +2098,49 @@ def main():
             r_rl = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_rl, env=rl_env, check=False)
             assert r_rl.returncode != 0, f"relabelled prebuilt tarball MUST be refused as source:\n{r_rl.stdout}\n{r_rl.stderr}"
             assert not os.path.exists(os.path.join(consumer_rl, ".quickpack/libs/pkg-prebuilt/origin.txt"))
+
+            # (c) kind:"source" archive with NO Mach-O/ELF binary, ONLY a compiled Metal `.metallib`
+            # (`MTLB` magic) -> MUST be refused by `verifySourceReleaseTreeHasNoBinaries` with exact
+            # filename and working fix ("remove ... from the source archive").
+            mtlb_stage = os.path.join(work, "t15j-mtlb-stage")
+            os.makedirs(mtlb_stage, exist_ok=True)
+            with open(os.path.join(mtlb_stage, "quickpack.yaml"), "w") as f:
+                f.write("package:\n  name: pkg-prebuilt\n  version: 0.1.0\n  license: Apache-2.0\n")
+            with open(os.path.join(mtlb_stage, "LICENSE"), "w") as f:
+                f.write("Apache License, Version 2.0\n")
+            with open(os.path.join(mtlb_stage, "kernels.metallib"), "wb") as f:
+                f.write(b"MTLB\x00\x00\x00\x00\x01\x00\x00\x00")
+            mtlb_name = "pkg-prebuilt-0.1.0-mtlb-source.tar.gz"
+            mtlb_tar = os.path.join(work, mtlb_name)
+            run_cmd(["tar", "-C", mtlb_stage, "-czf", mtlb_tar, "quickpack.yaml", "LICENSE", "kernels.metallib"])
+            mtlb_sha = sha256_file(mtlb_tar)
+            state.releases["pkg-prebuilt-v0.1.0"]["assets"][mtlb_name] = mtlb_tar
+            rel_mtlb = json.loads(orig_rel_json.decode("utf-8"))
+            rel_mtlb["source_archive"] = mtlb_name
+            rel_mtlb["assets"] = [{"name": mtlb_name, "sha256": mtlb_sha, "kind": "source"}]
+            raw_m = (json.dumps(rel_mtlb, indent=2) + "\n").encode("utf-8")
+            with open(rel_json_file, "wb") as f:
+                f.write(raw_m)
+            rj_m_sha = hashlib.sha256(raw_m).hexdigest()
+            sums_m_lines = [f"{rj_m_sha}  release.json", f"{mtlb_sha}  {mtlb_name}"]
+            for ln in orig_sums.decode("utf-8").splitlines():
+                if ln.endswith("  release.pub"):
+                    sums_m_lines.append(ln)
+            with open(sums_file, "wb") as f:
+                f.write(("\n".join(sums_m_lines) + "\n").encode("utf-8"))
+            if os.path.exists(sig_file):
+                os.remove(sig_file)
+            run_cmd(["ssh-keygen", "-Y", "sign", "-f", ssh_sign_priv, "-n", "qpk-release", sums_file])
+            consumer_mtlb = os.path.join(work, "consumer-t15j-mtlb")
+            os.makedirs(consumer_mtlb, exist_ok=True)
+            shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(consumer_mtlb, "quickpack.yaml"))
+            mtlb_env = d2_env.copy()
+            mtlb_env["QUICKPACK_HOME"] = os.path.join(work, "t15j-mtlb-home")
+            r_mtlb = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_mtlb, env=mtlb_env, check=False)
+            assert r_mtlb.returncode != 0, f"source archive with .metallib MUST be refused:\n{r_mtlb.stdout}\n{r_mtlb.stderr}"
+            assert "compiled Metal library" in r_mtlb.stderr and "kernels.metallib" in r_mtlb.stderr and "remove" in r_mtlb.stderr, r_mtlb.stderr
         finally:
+            state.releases["pkg-prebuilt-v0.1.0"]["assets"].pop("pkg-prebuilt-0.1.0-mtlb-source.tar.gz", None)
             with open(rel_json_file, "wb") as f:
                 f.write(orig_rel_json)
             with open(sums_file, "wb") as f:

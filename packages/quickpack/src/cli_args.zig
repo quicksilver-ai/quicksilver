@@ -159,6 +159,7 @@ const LOCK_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
 
 const APPROVE_FLAGS = TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--update", .value = .none },
+    .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
 };
 
 const UPDATE_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
@@ -376,6 +377,7 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--endpoint", .value = .required, .value_hint = "<ep>" },
             .{ .name = "--no-install", .value = .none },
             .{ .name = "--no-modify-path", .value = .none },
+            .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
             .{ .name = "--local", .value = .none },
         }),
         .conflicts = &.{.{ "--local", "--global" }},
