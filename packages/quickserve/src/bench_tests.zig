@@ -485,8 +485,23 @@ fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u
         var cc = c;
         cc.close(io);
     } else |_| {}
+    // Every wait has a limit: a stub that does not finish fails the test instead of hanging it.
+    var done: std.atomic.Value(bool) = .init(false);
+    const limit = try std.Thread.spawn(.{}, stubLimit, .{ io, &done });
     th.join();
+    done.store(true, .release);
+    limit.join();
     return out;
+}
+
+const STUB_LIMIT_MS: i64 = 15_000;
+
+fn stubLimit(io: std.Io, done: *std.atomic.Value(bool)) void {
+    var waited: i64 = 0;
+    while (!done.load(.acquire)) : (waited += 50) {
+        if (waited > STUB_LIMIT_MS) @panic("bench_tests: the stub server did not finish within 15 s after the run");
+        io.sleep(std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+    }
 }
 
 const SERVE_SCRIPT = "echo 'qsrv: start listening=127.0.0.1:{d}' >&2; trap 'echo \"{s}\" >&2; exit 0' TERM; while :; do sleep 0.05; done";

@@ -65,8 +65,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickserve/src/bench_tests.zig", .decl = "stubRun" },
                 .name = "spawn",
-                .count = 1,
-                .reason = "test: the loopback stub server that stands in for a qsrv child's HTTP side",
+                .count = 2,
+                .reason = "test: the loopback stub server that stands in for a qsrv child's HTTP side, and the time limit on it",
                 .remover = "none: benchmark harness port tests",
             },
             .{
