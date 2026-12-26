@@ -49,6 +49,7 @@ const RefusalCase = struct {
 const ModelManifest = struct {
     name: []const u8,
     model_dir: []const u8,
+    gguf_model_dir: ?[]const u8 = null,
     sha256: []const u8,
     now_unix: i64,
     encode_cases: []const EncodeCase,
@@ -146,7 +147,18 @@ test "quicktok golden: full Unicode sweep, D10 refusals, and real HF model repla
 
         const resolved_dir = try resolveModelDirAlloc(gpa, opts.golden_manifest_path, m.model_dir);
         defer gpa.free(resolved_dir);
+        try verifyModelDir(io, gpa, m, resolved_dir);
 
+        // Replay the matching `--vocab-only` GGUF-only directory natively across all targets (#1718).
+        const gguf_rel = m.gguf_model_dir orelse return error.TestUnexpectedResult;
+        const resolved_gguf_dir = try resolveModelDirAlloc(gpa, opts.golden_manifest_path, gguf_rel);
+        defer gpa.free(resolved_gguf_dir);
+        try verifyModelDir(io, gpa, m, resolved_gguf_dir);
+    }
+}
+
+fn verifyModelDir(io: std.Io, gpa: std.mem.Allocator, m: ModelManifest, resolved_dir: []const u8) !void {
+    {
         var tok = try qt.Tokenizer.openModelDir(io, gpa, resolved_dir);
         defer tok.deinit();
 
