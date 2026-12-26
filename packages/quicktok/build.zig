@@ -10,36 +10,130 @@
 
 const std = @import("std");
 
-const MISSING_ADAPTER_MSG = "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh";
+pub const MISSING_ADAPTER_MSG = "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh";
+pub const OUT_OF_DATE_ADAPTER_MSG = "mlx_serve_text adapter is out of date; run scripts/quicktok/fetch-adapter.sh";
 
-fn createMlxServeTextModule(
+pub const VERIFIED_LOCK_STAMP = ".verified.lock";
+const STAGED_LIB_SUFFIX = ".quickpack/libs/mlx_serve_text";
+
+pub const REQUIRED_ADAPTER_FILES = [_][]const u8{
+    "src/sdk/tokenizer/load.zig",
+    "src/sdk/tokenizer/tokenizer.zig",
+    "src/sdk/tokenizer/nfc.zig",
+    "src/sdk/tokenizer/unicode_cat.zig",
+    "src/sdk/util/log.zig",
+    "src/host/chat/template/template.zig",
+    "src/host/chat/tools/parse.zig",
+    "src/host/chat/tools/schema.zig",
+    "src/host/chat/tools/tool_choice.zig",
+    "src/host/chat/tools/json_infer.zig",
+    "src/host/chat/tools/markup_trim.zig",
+    "src/host/chat/reasoning/stream_gate.zig",
+    "src/host/chat/reasoning/think_tags.zig",
+    "src/host/chat/reasoning/muse.zig",
+};
+
+/// Single-owner builder for the `qpk`-materialized `mlx_serve_text` vendor adapter,
+/// shared by root `build.zig`, `packages/quicktok/build.zig`, and `packages/quickserve/build.zig`.
+/// Verifies required source files and (when pointing at a `.quickpack/quicktok` staging tree)
+/// compares `.verified.lock` against `lock_path`, reporting an actionable refresh message when
+/// missing or out of date.
+pub fn createMlxServeTextModule(
     b: *std.Build,
     dir_path: []const u8,
+    lock_path: []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     sanitize_thread: bool,
+    out_err: ?*[]const u8,
 ) ?*std.Build.Module {
-    const sentinel = std.fs.path.join(b.allocator, &.{ dir_path, "src/sdk/tokenizer/load.zig" }) catch return null;
-    const exists = if (std.fs.path.isAbsolute(sentinel)) blk: {
-        std.Io.Dir.accessAbsolute(b.graph.io, sentinel, .{}) catch break :blk false;
-        break :blk true;
-    } else blk: {
-        const joined = b.root.join(b.allocator, sentinel) catch break :blk false;
-        _ = joined.root_dir.handle.statFile(b.graph.io, joined.sub_path, .{}) catch break :blk false;
-        break :blk true;
+    const Helpers = struct {
+        fn lazyPath(builder: anytype, path: []const u8) std.Build.LazyPath {
+            return if (std.fs.path.isAbsolute(path))
+                .{ .cwd_relative = path }
+            else
+                builder.path(path);
+        }
+
+        fn fileExists(builder: anytype, path: []const u8) bool {
+            if (std.fs.path.isAbsolute(path)) {
+                std.Io.Dir.accessAbsolute(builder.graph.io, path, .{}) catch return false;
+                return true;
+            }
+            const joined = builder.root.join(builder.allocator, path) catch return false;
+            _ = joined.root_dir.handle.statFile(builder.graph.io, joined.sub_path, .{}) catch return false;
+            return true;
+        }
+
+        fn loadBytes(builder: anytype, path: []const u8) ?[]u8 {
+            if (std.fs.path.isAbsolute(path)) {
+                return std.Io.Dir.cwd().readFileAlloc(builder.graph.io, path, builder.allocator, .limited(4 * 1024 * 1024)) catch null;
+            }
+            const joined = builder.root.join(builder.allocator, path) catch return null;
+            return joined.root_dir.handle.readFileAlloc(builder.graph.io, joined.sub_path, builder.allocator, .limited(4 * 1024 * 1024)) catch null;
+        }
     };
-    if (!exists) {
+
+    const sentinel = std.fs.path.join(b.allocator, &.{ dir_path, REQUIRED_ADAPTER_FILES[0] }) catch {
         b.graph.poisonCache();
+        if (out_err) |e| e.* = MISSING_ADAPTER_MSG;
+        return null;
+    };
+    if (!Helpers.fileExists(b, sentinel)) {
+        b.graph.poisonCache();
+        if (out_err) |e| e.* = MISSING_ADAPTER_MSG;
         return null;
     }
-    b.dependOnFileMetadata(if (std.fs.path.isAbsolute(sentinel)) .{ .cwd_relative = sentinel } else b.path(sentinel));
+
+    for (REQUIRED_ADAPTER_FILES) |rel| {
+        const full = std.fs.path.join(b.allocator, &.{ dir_path, rel }) catch {
+            b.graph.poisonCache();
+            if (out_err) |e| e.* = OUT_OF_DATE_ADAPTER_MSG;
+            return null;
+        };
+        if (!Helpers.fileExists(b, full)) {
+            b.graph.poisonCache();
+            if (out_err) |e| e.* = OUT_OF_DATE_ADAPTER_MSG;
+            return null;
+        }
+        b.dependOnFileMetadata(Helpers.lazyPath(b, full));
+    }
+
+    const trimmed_dir = std.mem.trimEnd(u8, dir_path, "/\\");
+    if (std.mem.endsWith(u8, trimmed_dir, STAGED_LIB_SUFFIX)) {
+        const prefix_raw = trimmed_dir[0 .. trimmed_dir.len - STAGED_LIB_SUFFIX.len];
+        const staging_dir = std.mem.trimEnd(u8, prefix_raw, "/\\");
+        const stamp_path = if (staging_dir.len == 0)
+            VERIFIED_LOCK_STAMP
+        else
+            std.fs.path.join(b.allocator, &.{ staging_dir, VERIFIED_LOCK_STAMP }) catch {
+                b.graph.poisonCache();
+                if (out_err) |e| e.* = OUT_OF_DATE_ADAPTER_MSG;
+                return null;
+            };
+
+        const expected_lock = Helpers.loadBytes(b, lock_path) orelse {
+            b.graph.poisonCache();
+            if (out_err) |e| e.* = OUT_OF_DATE_ADAPTER_MSG;
+            return null;
+        };
+        b.dependOnFileContents(Helpers.lazyPath(b, lock_path));
+
+        const stamped_lock = Helpers.loadBytes(b, stamp_path) orelse {
+            b.graph.poisonCache();
+            if (out_err) |e| e.* = OUT_OF_DATE_ADAPTER_MSG;
+            return null;
+        };
+        if (!std.mem.eql(u8, expected_lock, stamped_lock)) {
+            b.graph.poisonCache();
+            if (out_err) |e| e.* = OUT_OF_DATE_ADAPTER_MSG;
+            return null;
+        }
+        b.dependOnFileContents(Helpers.lazyPath(b, stamp_path));
+    }
 
     const wf = b.addWriteFiles();
-    const lp: std.Build.LazyPath = if (std.fs.path.isAbsolute(dir_path))
-        .{ .cwd_relative = dir_path }
-    else
-        b.path(dir_path);
-    _ = wf.addCopyDirectory(lp, "mlx_serve", .{});
+    _ = wf.addCopyDirectory(Helpers.lazyPath(b, dir_path), "mlx_serve", .{});
     _ = wf.add(
         "mlx_serve/src/sdk/quant/gguf/claim.zig",
         "// Unused GGUF stub for mlx-serve parseTokenizerContent.\npub fn sidecar(_: anytype, _: anytype, _: []const u8, _: anytype) !?[]u8 { return null; }\n",
@@ -90,15 +184,16 @@ pub fn build(b: *std.Build) void {
     const driver_step = b.step("golden-driver", "Build and install quicktok-golden-driver NDJSON CLI");
     const golden_step = b.step("golden-test", "Replay real-model golden_manifest.json through pure-Zig quicktok (requires -Dquicktok-golden-manifest)");
 
-    const mlx_serve_mod = createMlxServeTextModule(b, adapter_dir, target, optimize, false) orelse {
-        const fail = b.addFail(MISSING_ADAPTER_MSG);
+    var adapter_err: []const u8 = MISSING_ADAPTER_MSG;
+    const mlx_serve_mod = createMlxServeTextModule(b, adapter_dir, "quickpack.lock", target, optimize, false, &adapter_err) orelse {
+        const fail = b.addFail(adapter_err);
         test_step.dependOn(&fail.step);
         tsan_step.dependOn(&fail.step);
         driver_step.dependOn(&fail.step);
         golden_step.dependOn(&fail.step);
         return;
     };
-    const mlx_serve_tsan_mod = createMlxServeTextModule(b, adapter_dir, target, optimize, true).?;
+    const mlx_serve_tsan_mod = createMlxServeTextModule(b, adapter_dir, "quickpack.lock", target, optimize, true, null).?;
 
     const fsopen_mod = b.createModule(.{
         .root_source_file = b.path("../fsopen/src/fsopen.zig"),

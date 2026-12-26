@@ -2033,65 +2033,7 @@ fn hasLocalFile(b: *std.Build, rel_path: []const u8) bool {
     return true;
 }
 
-const MISSING_QUICKTOK_ADAPTER_MSG = "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh";
-
-fn createMlxServeTextModule(
-    b: *std.Build,
-    dir_path: []const u8,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    sanitize_thread: bool,
-) ?*std.Build.Module {
-    const sentinel = std.fs.path.join(b.allocator, &.{ dir_path, "src/sdk/tokenizer/load.zig" }) catch return null;
-    const exists = if (std.fs.path.isAbsolute(sentinel)) blk: {
-        std.Io.Dir.accessAbsolute(b.graph.io, sentinel, .{}) catch break :blk false;
-        break :blk true;
-    } else hasLocalFile(b, sentinel);
-    if (!exists) {
-        b.graph.poisonCache();
-        return null;
-    }
-    b.dependOnFileMetadata(if (std.fs.path.isAbsolute(sentinel)) .{ .cwd_relative = sentinel } else b.path(sentinel));
-    const wf = b.addWriteFiles();
-    const lp: std.Build.LazyPath = if (std.fs.path.isAbsolute(dir_path))
-        .{ .cwd_relative = dir_path }
-    else
-        b.path(dir_path);
-    _ = wf.addCopyDirectory(lp, "mlx_serve", .{});
-    _ = wf.add(
-        "mlx_serve/src/sdk/quant/gguf/claim.zig",
-        "// Unused GGUF stub for mlx-serve parseTokenizerContent.\npub fn sidecar(_: anytype, _: anytype, _: []const u8, _: anytype) !?[]u8 { return null; }\n",
-    );
-    _ = wf.add(
-        "mlx_serve/src/sdk/util/err_name.zig",
-        "// Unused test-only stub for mlx-serve shared.zig.\n",
-    );
-    const entry = wf.add(
-        "mlx_serve_text.zig",
-        \\pub const tokenizer = @import("mlx_serve/src/sdk/tokenizer/tokenizer.zig");
-        \\pub const load = @import("mlx_serve/src/sdk/tokenizer/load.zig");
-        \\pub const nfc = @import("mlx_serve/src/sdk/tokenizer/nfc.zig");
-        \\pub const unicode_cat = @import("mlx_serve/src/sdk/tokenizer/unicode_cat.zig");
-        \\pub const log = @import("mlx_serve/src/sdk/util/log.zig");
-        \\pub const template = @import("mlx_serve/src/host/chat/template/template.zig");
-        \\pub const tools_parse = @import("mlx_serve/src/host/chat/tools/parse.zig");
-        \\pub const tools_schema = @import("mlx_serve/src/host/chat/tools/schema.zig");
-        \\pub const tools_choice = @import("mlx_serve/src/host/chat/tools/tool_choice.zig");
-        \\pub const tools_json_infer = @import("mlx_serve/src/host/chat/tools/json_infer.zig");
-        \\pub const tools_markup_trim = @import("mlx_serve/src/host/chat/tools/markup_trim.zig");
-        \\pub const stream_gate = @import("mlx_serve/src/host/chat/reasoning/stream_gate.zig");
-        \\pub const think_tags = @import("mlx_serve/src/host/chat/reasoning/think_tags.zig");
-        \\pub const muse = @import("mlx_serve/src/host/chat/reasoning/muse.zig");
-        \\
-    );
-    return b.createModule(.{
-        .root_source_file = entry,
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = sanitize_thread,
-    });
-}
+const quicktok_build = @import("packages/quicktok/build.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -2415,9 +2357,26 @@ pub fn build(b: *std.Build) void {
         "quicktok-mlx-serve-dir",
         "Path to materialized mlx_serve_text adapter directory for packages/quicktok",
     ) orelse ".quickpack/quicktok/.quickpack/libs/mlx_serve_text";
-    const mlx_serve_text_mod_opt = createMlxServeTextModule(b, quicktok_mlx_serve_dir, target, optimize, false);
-    const mlx_serve_text_tsan_mod_opt = if (mlx_serve_text_mod_opt != null)
-        createMlxServeTextModule(b, quicktok_mlx_serve_dir, target, optimize, true)
+    var mlx_serve_text_err_msg: []const u8 = quicktok_build.MISSING_ADAPTER_MSG;
+    const mlx_serve_text_mod_opt = quicktok_build.createMlxServeTextModule(
+        b,
+        quicktok_mlx_serve_dir,
+        "packages/quicktok/quickpack.lock",
+        target,
+        optimize,
+        false,
+        &mlx_serve_text_err_msg,
+    );
+    const mlx_serve_text_tsan_mod_opt: ?*std.Build.Module = if (mlx_serve_text_mod_opt != null)
+        quicktok_build.createMlxServeTextModule(
+            b,
+            quicktok_mlx_serve_dir,
+            "packages/quicktok/quickpack.lock",
+            target,
+            optimize,
+            true,
+            null,
+        )
     else
         null;
 
@@ -2493,7 +2452,7 @@ pub fn build(b: *std.Build) void {
         break :blk m;
     } else blk: {
         if (quicktok_mod_opt == null) {
-            const fail = b.addFail(MISSING_QUICKTOK_ADAPTER_MSG);
+            const fail = b.addFail(mlx_serve_text_err_msg);
             qsrv_step.dependOn(&fail.step);
             quickserve_step.dependOn(&fail.step);
         }
@@ -3403,7 +3362,7 @@ pub fn build(b: *std.Build) void {
         const qs_serve_tsan_tests = addQsTest(b, "quickserve-tsan-test", qs_serve_tsan_test_mod, filters);
         qs_serve_tsan_step.dependOn(&b.addRunArtifact(qs_serve_tsan_tests).step);
     } else if (quicktok_mod_opt == null) {
-        const fail = b.addFail(MISSING_QUICKTOK_ADAPTER_MSG);
+        const fail = b.addFail(mlx_serve_text_err_msg);
         qs_serve_test_step.dependOn(&fail.step);
         qs_serve_tsan_step.dependOn(&fail.step);
     }
@@ -3523,7 +3482,7 @@ pub fn build(b: *std.Build) void {
             quicktok_golden_step.dependOn(&b.addFail("-Dquicktok-golden-manifest=<path> is required for quicktok-golden-test").step);
         }
     } else {
-        const fail = b.addFail(MISSING_QUICKTOK_ADAPTER_MSG);
+        const fail = b.addFail(mlx_serve_text_err_msg);
         quicktok_test_step.dependOn(&fail.step);
         quicktok_tsan_step.dependOn(&fail.step);
         quicktok_driver_step.dependOn(&fail.step);
