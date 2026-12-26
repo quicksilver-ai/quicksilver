@@ -509,6 +509,96 @@ test "gpu: MathMode.mlx_safe compiles with MTLMathModeSafe + FMA contraction ON 
     try case.finish();
 }
 
+test "gpu: qs_relu_nan_f32 and qs_floor_nonfinite_f32 bit-exact across all Metal math modes" {
+    const kg_common = @import("quickgroup_common");
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const probe_body =
+        \\QS_KERNEL qs_gpu_nonfinite_relu_floor_probe(
+        \\    QS_BUF_IN(uint, in_bits, 0),
+        \\    QS_BUF_OUT(uint, out_relu, 1),
+        \\    QS_BUF_OUT(uint, out_floor, 2)
+        \\    QS_METAL_ATTRS
+        \\) {
+        \\    const uint i = QS_THREAD_IDX_X();
+        \\    const float x = qs_bits_to_f32(in_bits[i]);
+        \\    out_relu[i] = qs_f32_to_bits(qs_relu_nan_f32(x));
+        \\    out_floor[i] = qs_f32_to_bits(qs_floor_nonfinite_f32(x, 1e-20f));
+        \\}
+        \\
+    ;
+    const src = try kg_common.assemblePortableUnits(std.testing.allocator, &.{
+        .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER },
+        .{ .name = "nonfinite_relu_floor_probe.qk.hpp", .source = probe_body },
+    });
+    defer std.testing.allocator.free(src);
+
+    const inputs = [_]u32{
+        0xFF800000, // -Inf
+        0xFF7FFFFF, // -FLT_MAX
+        0xBF800000, // -1.0
+        0x80800000, // -min_normal
+        0x80000001, // -subnormal
+        0x80000000, // -0.0
+        0x00000000, // +0.0
+        0x00000001, // +subnormal (Apple GPU DAZ/FTZ -> +0.0)
+        0x007FFFFF, // +max_subnormal (Apple GPU DAZ/FTZ -> +0.0)
+        0x00800000, // +min_normal
+        0x3F800000, // +1.0
+        0x7F7FFFFF, // +FLT_MAX
+        0x7F800000, // +Inf
+        0x7FC00000, // +qNaN
+        0xFFC00000, // -qNaN
+        0x7F800001, // +sNaN
+        0x7FC12345, // payload NaN
+    };
+    const want_relu = [_]u32{
+        0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+        0x00000000, 0x00000000, 0x00800000, 0x3F800000, 0x7F7FFFFF, 0x7F800000,
+        0x7FC00000, 0xFFC00000, 0x7F800001, 0x7FC12345,
+    };
+    const lo_bits: u32 = @bitCast(@as(f32, 1e-20));
+    const want_floor = [_]u32{
+        0xFF800000, lo_bits, lo_bits, lo_bits, lo_bits, lo_bits, lo_bits,
+        lo_bits, lo_bits, lo_bits, 0x3F800000, 0x7F7FFFFF, 0x7F800000,
+        0x7FC00000, 0xFFC00000, 0x7F800001, 0x7FC12345,
+    };
+
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6E66_1001 });
+    defer case.deinit();
+    const in_op = try case.input("in_bits", .uint32, &.{inputs.len}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u32 = &inputs },
+    });
+
+    const modes = [_]qs.types.MathMode{ .precise, .mlx_safe, .mlx_stock, .fast };
+    for (modes) |mode| {
+        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
+            .fn_name_z = "qs_gpu_nonfinite_relu_floor_probe",
+            .msl_source = src,
+            .math_mode = mode,
+        });
+        const out_relu = try case.output("out_relu", .uint32, &.{inputs.len}, .{ .layout = .packed_no_contract });
+        const out_floor = try case.output("out_floor", .uint32, &.{inputs.len}, .{ .layout = .packed_no_contract });
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso);
+        try enc.setTensorReadOnly(in_op.tensor, 0);
+        try enc.setTensor(out_relu.tensor, 1);
+        try enc.setTensor(out_floor.tensor, 2);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ inputs.len, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_relu.expectEqual(u32, &want_relu);
+        try out_floor.expectEqual(u32, &want_floor);
+    }
+    try case.finish();
+}
+
 test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against quickformats CPU reference" {
     const kg_fmt = @import("quickgroup_formats");
     const qf = @import("quickformats");

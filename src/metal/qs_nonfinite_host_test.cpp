@@ -193,6 +193,28 @@ int main() {
     CHECK_BITS(qs_relu_nan_f32(neg_snan), 0xFF800001u);
     CHECK_BITS(qs_relu_nan_f32(pay_nan), 0x7FC12345u);
 
+    // 6b. qs_floor_nonfinite_f32 (lets NaN and -Inf pass through instead of clamping -Inf to lo)
+    const float eps_lo = hide(1e-20f);
+    CHECK_BITS(qs_floor_nonfinite_f32(neg_inf, eps_lo), 0xFF800000u);
+    CHECK_BITS(qs_floor_nonfinite_f32(neg_max, eps_lo), f2u(eps_lo));
+    CHECK_BITS(qs_floor_nonfinite_f32(neg_one, eps_lo), f2u(eps_lo));
+    CHECK_BITS(qs_floor_nonfinite_f32(neg_zero, eps_lo), f2u(eps_lo));
+    CHECK_BITS(qs_floor_nonfinite_f32(pos_zero, eps_lo), f2u(eps_lo));
+    CHECK_BITS(qs_floor_nonfinite_f32(pos_sub, eps_lo), f2u(eps_lo));
+    CHECK_BITS(qs_floor_nonfinite_f32(pos_norm, eps_lo), f2u(eps_lo));
+    CHECK_BITS(qs_floor_nonfinite_f32(pos_one, eps_lo), f2u(pos_one));
+    CHECK_BITS(qs_floor_nonfinite_f32(pos_max, eps_lo), 0x7F7FFFFFu);
+    CHECK_BITS(qs_floor_nonfinite_f32(pos_inf, eps_lo), 0x7F800000u);
+    CHECK_BITS(qs_floor_nonfinite_f32(pos_qnan, eps_lo), 0x7FC00000u);
+    CHECK_BITS(qs_floor_nonfinite_f32(neg_qnan, eps_lo), 0xFFC00000u);
+    CHECK_BITS(qs_floor_nonfinite_f32(pos_snan, eps_lo), 0x7F800001u);
+    CHECK_BITS(qs_floor_nonfinite_f32(pay_nan, eps_lo), 0x7FC12345u);
+    CHECK_BITS(qs_floor_nonfinite_f32(neg_inf, pay_nan), 0x7FC12345u);
+    CHECK_BITS(qs_floor_nonfinite_f32(pos_inf, pay_nan), 0x7FC12345u);
+    CHECK_BITS(qs_floor_nonfinite_f32(pos_qnan, pay_nan), 0x7FC00000u);
+    CHECK_BITS(qs_floor_nonfinite_f32(neg_zero, pos_zero), 0x00000000u);
+    CHECK_BITS(qs_floor_nonfinite_f32(pos_sub, pos_zero), 0x00000000u);
+
     // 7. qs_safe_div_or_zero_f32
     //    - Finite num / +/-0.0f -> +0.0f (valid fully masked attention row).
     CHECK_BITS(qs_safe_div_or_zero_f32(pos_two, pos_zero), 0x00000000u);
