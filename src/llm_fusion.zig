@@ -200,7 +200,7 @@ pub fn matchAddRmsNormResidual(
     _ = op_contract.validate(&fused.rms_norm_residual_contract, .metal, &facts, {}) catch |err| {
         const reason: FusionRefusalReason = switch (err) {
             error.InvalidDType => .unsupported_dtype,
-            error.InvalidShape => classifyContractShapeOrAlias(x, residual, weight, x_out, normed),
+            error.InvalidShape, error.ElementLimitExceeded => classifyContractShapeOrAlias(x, residual, weight, x_out, normed),
         };
         return .{ .refused = .{
             .rule = .add_rms_norm_residual,

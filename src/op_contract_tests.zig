@@ -506,7 +506,7 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
         // 3. element count > index_limit (2^32) with dims fn that never calls checkedElemCount
         CountingMock.resetCounts();
         const t_over_lim = makeBufTensor(0x10000, 0, &.{ 65536, 65536 }, .bfloat16);
-        try std.testing.expectError(Error.InvalidShape, runS4(&enc, pso_s4, t_over_lim));
+        try std.testing.expectError(Error.ElementLimitExceeded, runS4(&enc, pso_s4, t_over_lim));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Control: valid tensor passes validate and dispatches once.
@@ -515,7 +515,7 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
 
-    // Step 4 only (element count > index_limit, valid bf16/rank/layout) -> InvalidShape, 0 dispatches.
+    // Step 4 only (element count > index_limit, valid bf16/rank/layout) -> ElementLimitExceeded, 0 dispatches.
     {
         CountingMock.resetCounts();
         const big_x = makeBufTensor(0x10000, 0, &.{ 65536, 65536 }, .bfloat16);
@@ -523,7 +523,7 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
         const big_w = makeBufTensor(0x30000, 0, &.{65536}, .bfloat16);
         const big_xo = makeBufTensor(0x40000, 0, &.{ 65536, 65536 }, .bfloat16);
         const big_n = makeBufTensor(0x50000, 0, &.{ 65536, 65536 }, .bfloat16);
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, big_x, big_res, big_w, big_xo, big_n, 1e-5));
+        try std.testing.expectError(Error.ElementLimitExceeded, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, big_x, big_res, big_w, big_xo, big_n, 1e-5));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 

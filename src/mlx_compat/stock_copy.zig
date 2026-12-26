@@ -148,12 +148,17 @@ pub fn planCopy(
             pfx_len += dyn.len;
         }
     } else {
-        plan.large = out_data_size > std.math.maxInt(u32);
+        // Stock takes `s2`/`v2` only above UINT32_MAX. In `sn`/`vn` the last thread computes `index + N`, which wraps for
+        // the 7 sizes below that, and it then writes past the end.
+        plan.large = out_data_size > op_contract.IndexRule.Width.u32.limit();
         plan.wpt = if (plan.large)
             @max(@as(u32, 1), 8 / @as(u32, @intCast(out_dt.byteSize())))
         else
             get_work_per_thread(out_dt, out_data_size);
-        if (plan.large) {
+        if (plan.large and out_data_size <= std.math.maxInt(u32)) {
+            // One row of threads is enough here, and stock's grid can round up to 2^32.
+            plan.grid_2d = .{ @intCast((out_data_size + plan.wpt - 1) / plan.wpt), 1 };
+        } else if (plan.large) {
             var row_st: [ext.types.MAX_DIMS]i64 = @splat(0);
             const st_slice: []const i64 = if (strides_out.len == data_shape.len)
                 strides_out
@@ -195,7 +200,21 @@ pub fn planCopy(
 // ---------------------------------------------------------------------------
 
 const StockCopyArg = enum { src, dst };
-const StockCopyRoute = enum { stock };
+/// One route per index type of the kernels in `copy.metal`: `int` for `g*`/`gg*`, `uint` for `s`/`v`, `int64_t` for `s2`/`v2`
+/// and everything `large`.
+const StockCopyRoute = enum {
+    int,
+    uint,
+    int64,
+
+    fn of(plan: *const CopyPlan) StockCopyRoute {
+        if (plan.large) return .int64;
+        return switch (plan.ctype) {
+            .Scalar, .Vector => .uint,
+            .General, .GeneralGeneral => .int,
+        };
+    }
+};
 const StockCopyDims = struct { total: u64 };
 
 fn stockCopyDims(
@@ -210,38 +229,80 @@ fn stockCopyDims(
     };
 }
 
-fn comptimeCopyKernelList(comptime in_dt: ext.DType, comptime out_dt: ext.DType) []const [:0]const u8 {
+fn kernelPrefixes(route: StockCopyRoute) []const []const u8 {
+    return switch (route) {
+        .int => &.{
+            "g1_copy",          "g2_copy",          "g3_copy",          "gn2_copy",
+            "gg1_copy",         "gg2_copy",         "gg3_copy",         "ggn2_copy",
+            "gg1_dynamic_copy", "gg2_dynamic_copy", "gg3_dynamic_copy", "ggn2_dynamic_copy",
+        },
+        .uint => &.{ "s_copy", "v_copy", "sn_copy", "vn_copy" },
+        .int64 => &.{
+            "s2_copy",               "v2_copy",               "g1large_copy",          "g2large_copy",
+            "g3large_copy",          "gn4large_copy",         "gg1large_copy",         "gg2large_copy",
+            "gg3large_copy",         "ggn4large_copy",        "gg1large_dynamic_copy", "gg2large_dynamic_copy",
+            "gg3large_dynamic_copy", "ggn4large_dynamic_copy",
+        },
+    };
+}
+
+fn comptimeCopyKernelList(comptime route: StockCopyRoute, comptime in_dt: ext.DType, comptime out_dt: ext.DType) []const [:0]const u8 {
     comptime {
         @setEvalBranchQuota(100_000);
-        const base_prefixes = [_][]const u8{
-            "s_copy",       "v_copy",       "s2_copy",      "v2_copy",
-            "g1_copy",      "g2_copy",      "g3_copy",      "gn2_copy",
-            "g1large_copy", "g2large_copy", "g3large_copy", "gn4large_copy",
-        };
-        const wpt_prefixes = [_][]const u8{ "sn_copy", "vn_copy" };
-        const gg_prefixes = [_][]const u8{
-            "gg1_copy",              "gg2_copy",              "gg3_copy",              "ggn2_copy",
-            "gg1large_copy",         "gg2large_copy",         "gg3large_copy",         "ggn4large_copy",
-            "gg1_dynamic_copy",      "gg2_dynamic_copy",      "gg3_dynamic_copy",      "ggn2_dynamic_copy",
-            "gg1large_dynamic_copy", "gg2large_dynamic_copy", "gg3large_dynamic_copy", "ggn4large_dynamic_copy",
-        };
         const in_s = stock_binary.type_to_name(in_dt);
         const out_s = stock_binary.type_to_name(out_dt);
         var list: []const [:0]const u8 = &.{};
-        for (base_prefixes) |pfx| {
+        for (kernelPrefixes(route)) |pfx| {
+            if (std.mem.startsWith(u8, pfx, "gg") and in_dt != out_dt) continue;
+            if ((std.mem.eql(u8, pfx, "sn_copy") or std.mem.eql(u8, pfx, "vn_copy")) and out_dt.byteSize() >= 8) continue;
             list = list ++ &[_][:0]const u8{comptimeConcat3Z(pfx, in_s, out_s)};
         }
-        if (out_dt.byteSize() < 8) {
-            for (wpt_prefixes) |pfx| {
-                list = list ++ &[_][:0]const u8{comptimeConcat3Z(pfx, in_s, out_s)};
-            }
-        }
-        if (in_dt == out_dt) {
-            for (gg_prefixes) |pfx| {
-                list = list ++ &[_][:0]const u8{comptimeConcat3Z(pfx, in_s, out_s)};
-            }
-        }
         return list;
+    }
+}
+
+test "stock_copy: each route has the index type that copy.metal gives its kernels (#1666)" {
+    const source = metal_units.get(.kg_ops_mlx_copy).source;
+    for (std.enums.values(StockCopyRoute)) |route| for (kernelPrefixes(route)) |pfx| {
+        var name_buf: [40]u8 = undefined;
+        const at = std.mem.indexOf(u8, source, try std.fmt.bufPrint(&name_buf, "\"{s}\" #tname, ", .{pfx})) orelse {
+            std.debug.print("copy.metal has no kernel {s}\n", .{pfx});
+            return error.KernelNotFound;
+        };
+        const line = source[at .. std.mem.indexOfScalarPos(u8, source, at, '\n') orelse source.len];
+        // `copy_s` and `copy_v` index with `uint`. The other templates take the index type last, `int64_t` if it is left out.
+        const real: StockCopyRoute = if (std.mem.indexOf(u8, line, " copy_s,") != null or std.mem.indexOf(u8, line, " copy_v,") != null)
+            .uint
+        else if (std.mem.indexOf(u8, line, ", int)") != null)
+            .int
+        else
+            .int64;
+        errdefer std.debug.print("{s}: {s}\n", .{ pfx, line });
+        try std.testing.expectEqual(real, route);
+    };
+    // The contract states these types too: without `.index` it would say `unread`.
+    const contract = comptime stockCopyContract(.uint8, .uint8);
+    try std.testing.expectEqual(op_contract.IndexRule{ .width = .i32, .counts = .elements_and_reach }, contract.index.get(.int));
+    try std.testing.expectEqual(op_contract.IndexRule{ .width = .u32, .counts = .elements_and_reach }, contract.index.get(.uint));
+    try std.testing.expectEqual(op_contract.IndexRule{ .width = .i64, .counts = .elements_and_reach }, contract.index.get(.int64));
+}
+
+test "stock_copy: the 64-bit kernels start where index + 8 no longer fits in uint (#1666)" {
+    const last: u64 = (1 << 32) - 8;
+    for ([_]struct { shape: [2]i32, size: u64, scalar: []const u8, vector: []const u8, route: StockCopyRoute, grid: [2]u32 }{
+        .{ .shape = .{ 8, 536870911 }, .size = last, .scalar = "sn_copyuint8int8", .vector = "vn_copyuint8int8", .route = .uint, .grid = .{ 0, 0 } },
+        .{ .shape = .{ 3, 1431655763 }, .size = last + 1, .scalar = "s2_copyuint8int8", .vector = "v2_copyuint8int8", .route = .int64, .grid = .{ 1 << 29, 1 } },
+        .{ .shape = .{ 65537, 65535 }, .size = last + 7, .scalar = "s2_copyuint8int8", .vector = "v2_copyuint8int8", .route = .int64, .grid = .{ 1 << 29, 1 } },
+    }) |c| {
+        const strides = [_]i64{ c.shape[1], 1 };
+        const fill = try planCopy(.uint8, .int8, &c.shape, &.{}, &.{}, 1, c.size, .Scalar, false);
+        const copy = try planCopy(.uint8, .int8, &c.shape, &strides, &strides, c.size, c.size, .Vector, false);
+        try std.testing.expectEqualStrings(c.scalar, fill.fnNameZ());
+        try std.testing.expectEqualStrings(c.vector, copy.fnNameZ());
+        for ([_]CopyPlan{ fill, copy }) |plan| {
+            try std.testing.expectEqual(c.route, StockCopyRoute.of(&plan));
+            try std.testing.expectEqual(c.grid, plan.grid_2d);
+        }
     }
 }
 
@@ -271,7 +332,7 @@ fn stockCopyContract(comptime in_dt: ext.DType, comptime out_dt: ext.DType) op_c
                 .rank = op_contract.Rank.any,
                 .dtypes = op_contract.DTypeSet.only(in_dt),
                 .dtype_as = null,
-                .layout = .init(.{ .stock = .strided }),
+                .layout = .initFill(.strided),
                 .extent = .at_least,
                 .in_place_with = null,
             },
@@ -281,12 +342,21 @@ fn stockCopyContract(comptime in_dt: ext.DType, comptime out_dt: ext.DType) op_c
                 .rank = op_contract.Rank.any,
                 .dtypes = op_contract.DTypeSet.only(out_dt),
                 .dtype_as = null,
-                .layout = .init(.{ .stock = .strided }),
+                .layout = .initFill(.strided),
                 .extent = .at_least,
                 .in_place_with = null,
             },
         }),
-        .kernels = .init(.{ .stock = comptimeCopyKernelList(in_dt, out_dt) }),
+        .index = .init(.{
+            .int = .{ .width = .i32, .counts = .elements_and_reach },
+            .uint = .{ .width = .u32, .counts = .elements_and_reach },
+            .int64 = .{ .width = .i64, .counts = .elements_and_reach },
+        }),
+        .kernels = .init(.{
+            .int = comptimeCopyKernelList(.int, in_dt, out_dt),
+            .uint = comptimeCopyKernelList(.uint, in_dt, out_dt),
+            .int64 = comptimeCopyKernelList(.int64, in_dt, out_dt),
+        }),
         .dims = stockCopyDims,
     };
 }
@@ -318,7 +388,7 @@ fn dispatchCopyBody(
         inline else => |c_in| switch (plan.out_dt) {
             inline else => |c_out| {
                 const contract = comptime stockCopyContract(c_in, c_out);
-                const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = plan.total });
+                const v = try op_contract.validate(&contract, .of(plan), &facts, .{ .total = plan.total });
                 return dispatchCopyAuthorized(ctx, enc, plan, src, dst_t, dynamic_i_off, dynamic_o_off, v.ticket());
             },
         },
