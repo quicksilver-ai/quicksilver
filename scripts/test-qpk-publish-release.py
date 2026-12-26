@@ -1148,6 +1148,7 @@ def main():
             "os": host_os,
             "arch": host_arch,
             "binaries": [{"path": "zig-out/bin/pkg-prebuilt-cli", "sha256": pb_bin_sha}],
+            "toolchain": {"zig": "0.17.1"},
         }
         if host_os == "macos":
             pb_meta["min_os"] = "15.0"
@@ -1200,12 +1201,16 @@ def main():
         run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_cold_env)
         assert open(os.path.join(consumer_t14, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
 
-        # 14c+14d: plain `qpk lock` relocks prebuilt -> plain install gets prebuilt,
-        # while `qpk install --from-source` (warm + cold --frozen) refuses with clear relock command!
+        # 14c+14d: plain `qpk lock` relocks prebuilt under D3 (platform-independent lockfile:
+        # `archive_kind: prebuilt`, NO `archive_name:`, `archive_sha256` == source archive SHA-256)
+        # -> plain install gets prebuilt, while `qpk install --from-source` (warm + cold --frozen)
+        # refuses with clear relock command!
         run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
         t14_lock_pb = open(os.path.join(consumer_t14, "quickpack.lock")).read()
-        assert f"archive_name: pkg-prebuilt-0.1.0-{host_plat}.tar.gz" in t14_lock_pb, t14_lock_pb
+        src_tar_sha = sha256_file(state.releases["pkg-prebuilt-v0.1.0"]["assets"]["pkg-prebuilt-0.1.0-source.tar.gz"])
+        assert "archive_name:" not in t14_lock_pb, f"D3 lockfile must not pin machine-specific prebuilt archive_name:\n{t14_lock_pb}"
         assert "archive_kind: prebuilt" in t14_lock_pb, t14_lock_pb
+        assert f'archive_sha256: "{src_tar_sha}"' in t14_lock_pb or f"archive_sha256: {src_tar_sha}" in t14_lock_pb, t14_lock_pb
         shutil.rmtree(os.path.join(consumer_t14, ".quickpack"))
         r_pb_inst = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
         assert "ready-built for " in r_pb_inst.stderr, r_pb_inst.stderr
@@ -1214,6 +1219,10 @@ def main():
         assert "build_mode: prebuilt" in t14_receipt, t14_receipt
         assert f"prebuilt_asset: pkg-prebuilt-0.1.0-{host_plat}.tar.gz" in t14_receipt, t14_receipt
         run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env)
+
+        # Verify `toolchain` was stripped from emitted release.json if present (and verify T15a adds one).
+        pub_rj_text = open(state.releases["pkg-prebuilt-v0.1.0"]["assets"]["release.json"]).read()
+        assert '"toolchain"' not in pub_rj_text, pub_rj_text
 
         # Warm contradiction
         r_warm_c = run_cmd([qpk, "install", "--from-source", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_env, check=False)
@@ -1227,7 +1236,7 @@ def main():
         assert "pkg-prebuilt" in r_cold_c.stderr and "qpk lock --from-source" in r_cold_c.stderr, r_cold_c.stderr
 
         # 14e: tampering + backward compatibility —
-        #   (1) stripping archive_name/archive_kind without updating `resolution:` must fail closed
+        #   (1) stripping archive_kind without updating `resolution:` must fail closed
         #       with resolution drift (proves archive mode is covered by the v5 resolution fingerprint);
         #   (2) a genuine pre-#1651 v5 lockfile (without archive_name/archive_kind AND with its
         #       matching qpk-resolution-v5 digest) replays cleanly on cold --frozen install.
@@ -1287,11 +1296,13 @@ def main():
             f.write("\n".join(old_lock_valid) + "\n")
         run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_t14, env=t14_cold_env)
         assert open(os.path.join(consumer_t14, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-prebuilt-archive"
-        print("PASS T14: lock remembers --from-source vs prebuilt, refuses contradicting flags with relock command, and preserves old-lock compatibility")
+        # Restore D3 prebuilt lock for downstream D3 cross-machine test.
+        with open(os.path.join(consumer_t14, "quickpack.lock"), "w") as f:
+            f.write(live_lock_pb)
+        print("PASS T14: D3 platform-independent lock remembers --from-source vs prebuilt, refuses contradicting flags, and preserves old-lock compatibility")
 
-        # ── T15 (#1641): publish --check negative matrix, zero-Zig empty-HOME install, signature & D2 fallback ──
-        # T15a: publish --check --asset negative checks (missing min_os on macOS, min_os on Linux,
-        #       undeclared extra binary, overlapping prebuilts, tampered binary SHA-256).
+        # ── T15 (#1641): publish --check negative matrix, zero-Zig empty-HOME install, signature & D2/D3 ──
+        # T15a: publish --check --asset negative checks with specific stderr assertions.
         bad_meta_dir = os.path.join(work, "t15-neg")
         os.makedirs(bad_meta_dir, exist_ok=True)
         # 1. Missing min_os on macOS (or min_os on Linux) refused.
@@ -1303,6 +1314,10 @@ def main():
                 json.dump({"os": "linux", "arch": host_arch, "min_os": "6.0", "binaries": [{"path": "zig-out/bin/pkg-prebuilt-cli", "sha256": pb_bin_sha}]}, f)
         r_bad_mo = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{pb_tar}={bad_minos_meta}"], cwd=repo_dir, env=base_env, check=False)
         assert r_bad_mo.returncode != 0, "expected publish --check to refuse invalid min_os"
+        if host_os == "macos":
+            assert "requires 'min_os'" in r_bad_mo.stderr, r_bad_mo.stderr
+        else:
+            assert "cannot set 'min_os'" in r_bad_mo.stderr, r_bad_mo.stderr
 
         # 2. Tampered binary SHA-256 refused.
         bad_sha_meta = os.path.join(bad_meta_dir, "bad-sha.meta.json")
@@ -1311,42 +1326,121 @@ def main():
         with open(bad_sha_meta, "w") as f:
             json.dump(m_bad_sha, f)
         r_bad_sha = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{pb_tar}={bad_sha_meta}"], cwd=repo_dir, env=base_env, check=False)
-        assert r_bad_sha.returncode != 0, "expected publish --check to refuse binary sha256 mismatch"
+        assert r_bad_sha.returncode != 0 and "digest mismatch" in r_bad_sha.stderr, r_bad_sha.stderr
 
         # 3. Undeclared extra native binary inside tarball refused (`unexpected-native-binary`).
-        sneaky_stage = os.path.join(bad_meta_dir, "sneaky-stage")
+        sneaky_dir = os.path.join(bad_meta_dir, "sneaky")
+        sneaky_stage = os.path.join(sneaky_dir, "stage")
         shutil.copytree(pb_stage, sneaky_stage)
         shutil.copyfile(os.path.join(sneaky_stage, "zig-out/bin/pkg-prebuilt-cli"), os.path.join(sneaky_stage, "zig-out/bin/sneaky"))
-        sneaky_tar = os.path.join(bad_meta_dir, f"pkg-prebuilt-0.1.0-{host_plat}-sneaky.tar.gz")
+        sneaky_tar = os.path.join(sneaky_dir, f"pkg-prebuilt-0.1.0-{host_plat}.tar.gz")
         run_cmd(["tar", "-C", sneaky_stage, "-czf", sneaky_tar, "quickpack.yaml", "LICENSE", "origin.txt", "zig-out/bin/pkg-prebuilt-cli", "zig-out/bin/sneaky"])
         r_sneaky = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{sneaky_tar}={pb_tar}.meta.json"], cwd=repo_dir, env=base_env, check=False)
         assert r_sneaky.returncode != 0 and "unexpected-native-binary" in r_sneaky.stderr, r_sneaky.stderr
 
-        # 4. Overlapping prebuilt assets refused by publish --check.
-        pb_tar_dup = os.path.join(bad_meta_dir, f"pkg-prebuilt-0.1.0-{host_plat}-dup.tar.gz")
-        shutil.copyfile(pb_tar, pb_tar_dup)
+        # 4. Overlapping prebuilt assets (valid filenames: wildcard gpu_families + apple10) refused.
+        ov_dir = os.path.join(bad_meta_dir, "ov")
+        os.makedirs(ov_dir, exist_ok=True)
+        pb_tar_gpu = os.path.join(ov_dir, f"pkg-prebuilt-0.1.0-{host_plat}-apple10.tar.gz")
+        shutil.copyfile(pb_tar, pb_tar_gpu)
+        ov_meta = dict(pb_meta)
+        ov_meta["gpu_families"] = ["apple10"]
+        ov_meta_path = os.path.join(ov_dir, "ov.meta.json")
+        with open(ov_meta_path, "w") as f:
+            json.dump(ov_meta, f)
         r_ov = run_cmd([
             qpk, "publish", "--check", "--package", "pkg-prebuilt",
             "--asset", f"{pb_tar}={pb_tar}.meta.json",
-            "--asset", f"{pb_tar_dup}={pb_tar}.meta.json",
+            "--asset", f"{pb_tar_gpu}={ov_meta_path}",
         ], cwd=repo_dir, env=base_env, check=False)
         assert r_ov.returncode != 0 and "overlapping prebuilt assets" in r_ov.stderr, r_ov.stderr
 
         # 4b. On macOS, Mach-O minos > claimed min_os refused by publish --check.
         if host_os == "macos":
-            hi_stage = os.path.join(bad_meta_dir, "hi-minos-stage")
+            hi_dir = os.path.join(bad_meta_dir, "himinos")
+            hi_stage = os.path.join(hi_dir, "stage")
             shutil.copytree(pb_stage, hi_stage)
             hi_bin_sha = compile_tiny_host_bin(os.path.join(hi_stage, "zig-out/bin/pkg-prebuilt-cli"), min_macos="15.2")
-            hi_tar = os.path.join(bad_meta_dir, f"pkg-prebuilt-0.1.0-{host_plat}-himinos.tar.gz")
+            hi_tar = os.path.join(hi_dir, f"pkg-prebuilt-0.1.0-{host_plat}.tar.gz")
             run_cmd(["tar", "-C", hi_stage, "-czf", hi_tar, "quickpack.yaml", "LICENSE", "origin.txt", "zig-out/bin/pkg-prebuilt-cli"])
             hi_meta = dict(pb_meta)
             hi_meta["min_os"] = "15.0"
             hi_meta["binaries"] = [{"path": "zig-out/bin/pkg-prebuilt-cli", "sha256": hi_bin_sha}]
-            hi_meta_path = os.path.join(bad_meta_dir, "hi-minos.meta.json")
+            hi_meta_path = os.path.join(hi_dir, "hi-minos.meta.json")
             with open(hi_meta_path, "w") as f:
                 json.dump(hi_meta, f)
             r_hi = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{hi_tar}={hi_meta_path}"], cwd=repo_dir, env=base_env, check=False)
-            assert r_hi.returncode != 0, "expected publish --check to refuse Mach-O minos 15.2 > min_os 15.0"
+            assert r_hi.returncode != 0 and "failed Mach-O/ELF inspection" in r_hi.stderr, r_hi.stderr
+
+        # 4c. Setuid (mode 04755), symlink, and `..` traversal tarballs refused by single-owner archive validator.
+        def _make_bad_tar(out_path: str, kind_case: str):
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            with tarfile.open(out_path, "w:gz") as tf:
+                for rel in ("quickpack.yaml", "LICENSE", "origin.txt", "zig-out/bin/pkg-prebuilt-cli"):
+                    full = os.path.join(pb_stage, rel)
+                    ti = tf.gettarinfo(full, arcname=rel)
+                    if kind_case == "setuid" and rel == "zig-out/bin/pkg-prebuilt-cli":
+                        ti.mode = 0o4755
+                    with open(full, "rb") as fh:
+                        tf.addfile(ti, fh)
+                if kind_case == "symlink":
+                    li = tarfile.TarInfo("evil-link")
+                    li.type = tarfile.SYMTYPE
+                    li.linkname = "LICENSE"
+                    tf.addfile(li)
+                elif kind_case == "traversal":
+                    ti = tarfile.TarInfo("../escape.txt")
+                    ti.size = 3
+                    import io as pyio
+                    tf.addfile(ti, pyio.BytesIO(b"bad"))
+
+        for bad_case in ("setuid", "symlink", "traversal"):
+            bt_dir = os.path.join(bad_meta_dir, f"bad-{bad_case}")
+            bt_tar = os.path.join(bt_dir, f"pkg-prebuilt-0.1.0-{host_plat}.tar.gz")
+            _make_bad_tar(bt_tar, bad_case)
+            r_bt = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{bt_tar}={pb_tar}.meta.json"], cwd=repo_dir, env=base_env, check=False)
+            assert r_bt.returncode != 0 and "rejected by archive validator" in r_bt.stderr, f"{bad_case}: {r_bt.stderr}"
+
+        # 4d. Filename mismatch vs metadata, archive manifest version/kind mismatch, unexpected abi, and unchecked .tgz refused.
+        other_plat = "linux-x86_64" if host_os == "macos" else "darwin-arm64"
+        bad_fname_tar = os.path.join(bad_meta_dir, f"pkg-prebuilt-0.1.0-{other_plat}.tar.gz")
+        shutil.copyfile(pb_tar, bad_fname_tar)
+        r_bfn = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{bad_fname_tar}={pb_tar}.meta.json"], cwd=repo_dir, env=base_env, check=False)
+        assert r_bfn.returncode != 0 and "does not match expected prefix" in r_bfn.stderr, r_bfn.stderr
+
+        bad_ver_dir = os.path.join(bad_meta_dir, "badver")
+        bad_ver_stage = os.path.join(bad_ver_dir, "stage")
+        shutil.copytree(pb_stage, bad_ver_stage)
+        with open(os.path.join(bad_ver_stage, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-prebuilt\n  version: 9.9.9\n  license: Apache-2.0\nbin:\n  pkg-prebuilt-cli: zig-out/bin/pkg-prebuilt-cli\n")
+        bad_ver_tar = os.path.join(bad_ver_dir, f"pkg-prebuilt-0.1.0-{host_plat}.tar.gz")
+        run_cmd(["tar", "-C", bad_ver_stage, "-czf", bad_ver_tar, "quickpack.yaml", "LICENSE", "origin.txt", "zig-out/bin/pkg-prebuilt-cli"])
+        r_bv = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{bad_ver_tar}={pb_tar}.meta.json"], cwd=repo_dir, env=base_env, check=False)
+        assert r_bv.returncode != 0 and "manifest package.version" in r_bv.stderr, r_bv.stderr
+
+        bad_kind_dir = os.path.join(bad_meta_dir, "badkind")
+        bad_kind_stage = os.path.join(bad_kind_dir, "stage")
+        shutil.copytree(pb_stage, bad_kind_stage)
+        with open(os.path.join(bad_kind_stage, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-prebuilt\n  version: 0.1.0\n  kind: model\n  license: Apache-2.0\nbin:\n  pkg-prebuilt-cli: zig-out/bin/pkg-prebuilt-cli\n")
+        bad_kind_tar = os.path.join(bad_kind_dir, f"pkg-prebuilt-0.1.0-{host_plat}.tar.gz")
+        run_cmd(["tar", "-C", bad_kind_stage, "-czf", bad_kind_tar, "quickpack.yaml", "LICENSE", "origin.txt", "zig-out/bin/pkg-prebuilt-cli"])
+        r_bk = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{bad_kind_tar}={pb_tar}.meta.json"], cwd=repo_dir, env=base_env, check=False)
+        assert r_bk.returncode != 0 and "manifest package.kind" in r_bk.stderr, r_bk.stderr
+
+        bad_abi_meta = os.path.join(bad_meta_dir, "bad-abi.meta.json")
+        m_bad_abi = dict(pb_meta)
+        m_bad_abi["abi"] = {"backend_abi": 8}
+        with open(bad_abi_meta, "w") as f:
+            json.dump(m_bad_abi, f)
+        r_babi = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", f"{pb_tar}={bad_abi_meta}"], cwd=repo_dir, env=base_env, check=False)
+        assert r_babi.returncode != 0 and "abi" in r_babi.stderr, r_babi.stderr
+
+        bad_tgz = os.path.join(bad_meta_dir, "rogue.tgz")
+        with open(bad_tgz, "wb") as f:
+            f.write(b"not-an-allowlisted-auxiliary")
+        r_tgz = run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", bad_tgz], cwd=repo_dir, env=base_env, check=False)
+        assert r_tgz.returncode != 0 and "unsupported extra asset" in r_tgz.stderr, r_tgz.stderr
 
         # 5. Valid publish --check --asset passes cleanly.
         run_cmd([qpk, "publish", "--check", "--package", "pkg-prebuilt", "--asset", pb_tar], cwd=repo_dir, env=base_env)
@@ -1528,7 +1622,66 @@ def main():
             assert "no ready-built package for this machine: building from source" in r_nm.stderr, r_nm.stderr
             run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_nomatch, env=nm_env)
             assert open(os.path.join(consumer_nomatch, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
+
+            # T15g (D3 cross-machine --frozen replay): using the EXACT SAME unmodified quickpack.lock
+            # locked on Device A (which took Prebuilt A), Device C (no matching prebuilt) replays
+            # `qpk install --frozen` cleanly via source fallback AND Device B (different matching
+            # Prebuilt B) replays `qpk install --frozen` cleanly taking Prebuilt B!
+            consumer_d3_c = os.path.join(work, "consumer-t15-d3-device-c")
+            os.makedirs(consumer_d3_c, exist_ok=True)
+            shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(consumer_d3_c, "quickpack.yaml"))
+            shutil.copyfile(os.path.join(consumer_t14, "quickpack.lock"), os.path.join(consumer_d3_c, "quickpack.lock"))
+            d3_c_env = t14_env.copy()
+            d3_c_env["QUICKPACK_HOME"] = os.path.join(work, "t15-d3-c-home")
+            r_d3c = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_d3_c, env=d3_c_env)
+            assert "no ready-built package for this machine: building from source" in r_d3c.stderr, r_d3c.stderr
+            assert open(os.path.join(consumer_d3_c, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
+            run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=consumer_d3_c, env=d3_c_env)
+
+            # Device B: validly signed release.json serves Prebuilt B (distinct content + filename).
+            pb_b_stage = os.path.join(work, "t15-d3-pb-b-stage")
+            shutil.copytree(pb_stage, pb_b_stage)
+            with open(os.path.join(pb_b_stage, "origin.txt"), "w") as f:
+                f.write("from-prebuilt-device-b\n")
+            pb_b_name = f"pkg-prebuilt-0.1.0-{host_plat}-alt.tar.gz"
+            pb_b_tar = os.path.join(work, pb_b_name)
+            run_cmd(["tar", "-C", pb_b_stage, "-czf", pb_b_tar, "quickpack.yaml", "LICENSE", "origin.txt", "zig-out/bin/pkg-prebuilt-cli"])
+            pb_b_sha = sha256_file(pb_b_tar)
+            state.releases["pkg-prebuilt-v0.1.0"]["assets"][pb_b_name] = pb_b_tar
+            rel_obj_b = json.loads(orig_rel_json.decode("utf-8"))
+            for a in rel_obj_b["assets"]:
+                if a.get("kind") == "prebuilt":
+                    a["name"] = pb_b_name
+                    a["sha256"] = pb_b_sha
+            raw_b = (json.dumps(rel_obj_b, indent=2) + "\n").encode("utf-8")
+            with open(rel_json_file, "wb") as f:
+                f.write(raw_b)
+            new_rj_sha_b = hashlib.sha256(raw_b).hexdigest()
+            sums_b_lines = []
+            for ln in orig_sums.decode("utf-8").splitlines():
+                if ln.endswith("  release.json"):
+                    sums_b_lines.append(f"{new_rj_sha_b}  release.json")
+                elif ln.endswith(f"  pkg-prebuilt-0.1.0-{host_plat}.tar.gz"):
+                    sums_b_lines.append(f"{pb_b_sha}  {pb_b_name}")
+                else:
+                    sums_b_lines.append(ln)
+            with open(sums_file, "wb") as f:
+                f.write(("\n".join(sums_b_lines) + "\n").encode("utf-8"))
+            run_cmd(["openssl", "dgst", "-sha256", "-sign", sign_priv, "-out", sig_file, sums_file])
+
+            consumer_d3_b = os.path.join(work, "consumer-t15-d3-device-b")
+            os.makedirs(consumer_d3_b, exist_ok=True)
+            shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(consumer_d3_b, "quickpack.yaml"))
+            shutil.copyfile(os.path.join(consumer_t14, "quickpack.lock"), os.path.join(consumer_d3_b, "quickpack.lock"))
+            d3_b_env = t14_env.copy()
+            d3_b_env["QUICKPACK_HOME"] = os.path.join(work, "t15-d3-b-home")
+            r_d3b = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_d3_b, env=d3_b_env)
+            assert "ready-built for " in r_d3b.stderr, r_d3b.stderr
+            assert open(os.path.join(consumer_d3_b, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-prebuilt-device-b"
+            assert pb_b_name in open(os.path.join(consumer_d3_b, ".quickpack/.qpk-receipt")).read()
+            run_cmd([qpk, "verify", "--endpoint", "cpu"], cwd=consumer_d3_b, env=d3_b_env)
         finally:
+            state.releases["pkg-prebuilt-v0.1.0"]["assets"].pop(f"pkg-prebuilt-0.1.0-{host_plat}-alt.tar.gz", None)
             with open(rel_json_file, "wb") as f:
                 f.write(orig_rel_json)
             with open(sums_file, "wb") as f:

@@ -2579,11 +2579,14 @@ const PublishValidation = struct {
     name: []u8,
     tag: ?[]u8,
     version: ?[]u8 = null,
+    package_kind: ?manifest.DepKind = null,
+    tag_prefix: ?[]u8 = null,
 
     fn deinit(self: *PublishValidation, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         if (self.tag) |s| allocator.free(s);
         if (self.version) |v| allocator.free(v);
+        if (self.tag_prefix) |tp| allocator.free(tp);
     }
 };
 
@@ -2911,12 +2914,16 @@ fn validatePublishPackage(
 
     const ver_dup = try allocator.dupe(u8, target_ver);
     errdefer allocator.free(ver_dup);
+    const tp_dup: ?[]u8 = if (m.tag_prefix) |tp| try allocator.dupe(u8, tp) else null;
+    errdefer if (tp_dup) |s| allocator.free(s);
 
     return .{
         .publishable = true,
         .name = name_dup,
         .tag = git_tag,
         .version = ver_dup,
+        .package_kind = m.package_kind,
+        .tag_prefix = tp_dup,
     };
 }
 
@@ -2935,6 +2942,8 @@ const AllPkgEntry = struct {
     name: []u8,
     tag: []u8,
     version: []u8,
+    package_kind: ?manifest.DepKind = null,
+    tag_prefix: ?[]u8 = null,
     skip_existing: bool = false,
 
     fn deinit(self: *AllPkgEntry, allocator: std.mem.Allocator) void {
@@ -2942,6 +2951,7 @@ const AllPkgEntry = struct {
         allocator.free(self.name);
         allocator.free(self.tag);
         allocator.free(self.version);
+        if (self.tag_prefix) |tp| allocator.free(tp);
     }
 };
 
@@ -3243,6 +3253,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .name = try allocator.dupe(u8, vres.name),
             .tag = try allocator.dupe(u8, vres.tag.?),
             .version = try allocator.dupe(u8, vres.version.?),
+            .package_kind = vres.package_kind,
+            .tag_prefix = if (vres.tag_prefix) |tp| try allocator.dupe(u8, tp) else null,
         });
     }
 
@@ -3260,6 +3272,9 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             allocator,
             io,
             packages.items[0].name,
+            packages.items[0].version,
+            packages.items[0].package_kind,
+            packages.items[0].tag_prefix,
             stage_dir,
             extra_assets,
             ctx.cli_env.toolEnv(),
@@ -3293,6 +3308,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 .commit = wt.head,
                 .pkg_dir = pkg_tree,
                 .repo_root_tree = inspect_root,
+                .package_kind = p.package_kind,
+                .tag_prefix = p.tag_prefix,
             }, .{
                 .worktree_top = wt.top,
                 .stage_dir = stage_dir,

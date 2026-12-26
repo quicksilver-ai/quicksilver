@@ -18,6 +18,7 @@ const qsgate = @import("qsgate");
 const quickdevice = @import("quickdevice");
 const quickterm = @import("quickterm");
 const binary_inspect = @import("binary_inspect.zig");
+const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
 const publish_gate = @import("publish_gate.zig");
 const release_fetch = @import("release_fetch.zig");
@@ -184,6 +185,8 @@ pub const PackagePlan = struct {
     commit: []const u8,
     pkg_dir: []const u8,
     repo_root_tree: []const u8,
+    package_kind: ?manifest.DepKind = null,
+    tag_prefix: ?[]const u8 = null,
 };
 
 pub const PublishPackageOptions = struct {
@@ -1789,39 +1792,66 @@ pub fn parsePrebuiltMetaJsonAlloc(
     };
 }
 
-fn validateAbiForPackageKind(pkg_kind: ?manifest.DepKind, abi_opt: ?release_fetch.AbiSpec, label: []const u8) Error!void {
-    if (pkg_kind) |pk| {
-        switch (pk) {
-            .backend => {
-                const ab = abi_opt orelse {
-                    std.debug.print("qpk publish: prebuilt backend asset '{s}' requires abi.backend_abi\n", .{label});
-                    return error.InvalidAsset;
-                };
-                if (ab.backend_abi == null or ab.engine_abi != null or ab.model_abi != null) {
-                    std.debug.print("qpk publish: prebuilt backend asset '{s}' must set only abi.backend_abi\n", .{label});
-                    return error.InvalidAsset;
-                }
-            },
-            .model => {
-                const ab = abi_opt orelse {
-                    std.debug.print("qpk publish: prebuilt model asset '{s}' requires abi.engine_abi and abi.model_abi\n", .{label});
-                    return error.InvalidAsset;
-                };
-                if (ab.engine_abi == null or ab.model_abi == null or ab.backend_abi != null) {
-                    std.debug.print("qpk publish: prebuilt model asset '{s}' must set only abi.engine_abi and abi.model_abi\n", .{label});
-                    return error.InvalidAsset;
-                }
-            },
-            else => {
-                if (abi_opt != null) {
-                    std.debug.print("qpk publish: prebuilt asset '{s}' (kind={s}) must omit 'abi'\n", .{ label, pk.sectionPrefix() });
-                    return error.InvalidAsset;
-                }
-            },
-        }
-    } else if (abi_opt != null) {
-        std.debug.print("qpk publish: prebuilt asset '{s}' without backend/model package.kind must omit 'abi'\n", .{label});
+/// Verifies that a prebuilt archive filename matches `<prefix>-<version>-<os_label>-<arch>[-<backend>[-<qual>...]].tar.gz`
+/// where `<prefix>` is `tag_prefix` (when set) or `pkg_name`, and `<os_label>` is `"darwin"` for macOS
+/// or `"linux"` for Linux (#1641).
+pub fn validatePrebuiltAssetFilename(
+    a: Allocator,
+    base: []const u8,
+    expected_pkg_name: []const u8,
+    expected_pkg_version: []const u8,
+    expected_tag_prefix: ?[]const u8,
+    meta_os: []const u8,
+    meta_arch: []const u8,
+    meta_backend: ?[]const u8,
+    meta_gpu_families: []const []const u8,
+) Error!void {
+    if (!std.mem.endsWith(u8, base, ".tar.gz")) {
+        std.debug.print("qpk publish: prebuilt asset '{s}' must end with .tar.gz\n", .{base});
         return error.InvalidAsset;
+    }
+    const stem = base[0 .. base.len - ".tar.gz".len];
+    const prefix = if (expected_tag_prefix) |tp| (if (tp.len > 0) tp else expected_pkg_name) else expected_pkg_name;
+    const os_label: []const u8 = if (std.mem.eql(u8, meta_os, "macos")) "darwin" else meta_os;
+    const want_head = try std.fmt.allocPrint(a, "{s}-{s}-{s}-{s}", .{ prefix, expected_pkg_version, os_label, meta_arch });
+    defer a.free(want_head);
+    if (!std.mem.startsWith(u8, stem, want_head)) {
+        std.debug.print(
+            "qpk publish: prebuilt filename '{s}' does not match expected prefix '{s}' (from package/version/os/arch)\n",
+            .{ base, want_head },
+        );
+        return error.InvalidAsset;
+    }
+    const rest = stem[want_head.len..];
+    if (meta_backend) |b| {
+        const want_b = try std.fmt.allocPrint(a, "-{s}", .{b});
+        defer a.free(want_b);
+        if (std.mem.eql(u8, rest, want_b)) return;
+        const want_b_dash = try std.fmt.allocPrint(a, "-{s}-", .{b});
+        defer a.free(want_b_dash);
+        if (!std.mem.startsWith(u8, rest, want_b_dash) or rest.len <= want_b_dash.len) {
+            std.debug.print(
+                "qpk publish: prebuilt filename '{s}' suffix '{s}' does not match declared backend '{s}'\n",
+                .{ base, rest, b },
+            );
+            return error.InvalidAsset;
+        }
+    } else if (meta_gpu_families.len == 0) {
+        if (rest.len != 0) {
+            std.debug.print(
+                "qpk publish: prebuilt filename '{s}' has unexpected suffix '{s}' (receipt sets no backend or gpu_families)\n",
+                .{ base, rest },
+            );
+            return error.InvalidAsset;
+        }
+    } else {
+        if (rest.len < 2 or rest[0] != '-') {
+            std.debug.print(
+                "qpk publish: prebuilt filename '{s}' has invalid gpu suffix '{s}'\n",
+                .{ base, rest },
+            );
+            return error.InvalidAsset;
+        }
     }
 }
 
@@ -1867,83 +1897,6 @@ pub fn checkNoOverlappingPrebuilts(assets: []const AssetSpec) Error!void {
     }
 }
 
-fn safeExtractTarballToDir(
-    a: Allocator,
-    io: std.Io,
-    archive_path: []const u8,
-    unpack_path: []const u8,
-    tool_env: tools.EnvLookup,
-) Error!void {
-    var verb_res = tools.run(a, io, .tar_list, .{
-        .archive_path = archive_path,
-        .archive_verbose = true,
-        .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer verb_res.deinit(a);
-    if (!runOk(verb_res)) {
-        std.debug.print("qpk publish: failed to list prebuilt archive '{s}'\n", .{archive_path});
-        return error.InvalidAsset;
-    }
-
-    var verbose_count: usize = 0;
-    var vlines = std.mem.splitScalar(u8, verb_res.stdout, '\n');
-    while (vlines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0) continue;
-        const kind_ch = line[0];
-        if (kind_ch != '-' and kind_ch != 'd') {
-            std.debug.print("qpk publish: prebuilt archive '{s}' contains disallowed non-regular entry: {s}\n", .{ archive_path, line });
-            return error.InvalidAsset;
-        }
-        verbose_count += 1;
-    }
-    if (verbose_count == 0) return error.InvalidAsset;
-
-    var list_res = tools.run(a, io, .tar_list, .{
-        .archive_path = archive_path,
-        .archive_verbose = false,
-        .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer list_res.deinit(a);
-    if (!runOk(list_res)) return error.InvalidAsset;
-
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(a);
-    var name_count: usize = 0;
-    var lines = std.mem.splitScalar(u8, list_res.stdout, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0) continue;
-        name_count += 1;
-        const clean = if (std.mem.startsWith(u8, line, "./")) line[2..] else line;
-        if (clean.len > 0 and clean[0] == '/') return error.InvalidAsset;
-        var segs = std.mem.splitScalar(u8, clean, '/');
-        while (segs.next()) |s| {
-            if (std.mem.eql(u8, s, "..") or manifest.isGitMetadataSegment(s)) {
-                std.debug.print("qpk publish: prebuilt archive '{s}' contains unsafe member '{s}'\n", .{ archive_path, line });
-                return error.InvalidAsset;
-            }
-        }
-        const norm = normalizeTarMember(line) orelse continue;
-        if (std.mem.eql(u8, norm, ".")) continue;
-        const gop = try seen.getOrPut(a, norm);
-        if (gop.found_existing) return error.InvalidAsset;
-    }
-    if (name_count == 0 or name_count != verbose_count) return error.InvalidAsset;
-
-    var unpack_dir = try openTypedDir(a, unpack_path, true);
-    unpack_dir.close();
-
-    var ext_res = tools.run(a, io, .tar_extract, .{
-        .archive_path = archive_path,
-        .extract_dir = unpack_path,
-        .tar_extract_kind = .tar_gz,
-        .env_lookup = tool_env,
-    }) catch |err| return mapToolsErr(err);
-    defer ext_res.deinit(a);
-    if (!runOk(ext_res)) return error.InvalidAsset;
-}
-
 fn splitAssetArg(raw_arg: []const u8) struct { archive: []const u8, explicit_meta: ?[]const u8 } {
     if (std.mem.indexOfScalar(u8, raw_arg, '=')) |eq| {
         return .{ .archive = raw_arg[0..eq], .explicit_meta = raw_arg[eq + 1 ..] };
@@ -1961,6 +1914,9 @@ fn stageAndValidateExtraAssets(
     a: Allocator,
     io: std.Io,
     expected_pkg_name: []const u8,
+    expected_pkg_version: []const u8,
+    expected_pkg_kind: ?manifest.DepKind,
+    expected_tag_prefix: ?[]const u8,
     dist_dir_path: []const u8,
     dist_dir_fd: fsopen.Fd,
     stage_dir: []const u8,
@@ -2041,10 +1997,26 @@ fn stageAndValidateExtraAssets(
             var pm = try parsePrebuiltMetaJsonAlloc(a, meta_bytes, base, &a_sha);
             errdefer pm.deinit(a);
 
+            try validatePrebuiltAssetFilename(
+                a,
+                base,
+                expected_pkg_name,
+                expected_pkg_version,
+                expected_tag_prefix,
+                pm.os,
+                pm.arch,
+                pm.backend,
+                pm.gpu_families,
+            );
+
             const check_dir = try std.fmt.allocPrint(a, "{s}/prebuilt-check-{d}", .{ stage_dir, idx });
             defer a.free(check_dir);
             defer fsopen.deleteRelTreeBestEffort(a, check_dir);
-            try safeExtractTarballToDir(a, io, dst_path, check_dir, tool_env);
+            _ = fetcher.extractVerifiedTarballToDir(a, io, dst_path, check_dir, base, stage_dir, tool_env) catch |err| {
+                if (err == fetcher.FetchError.OutOfMemory) return error.OutOfMemory;
+                std.debug.print("qpk publish: prebuilt archive '{s}' rejected by archive validator ({s})\n", .{ base, @errorName(err) });
+                return error.InvalidAsset;
+            };
 
             var cdir = try openTypedDir(a, check_dir, false);
             defer cdir.close();
@@ -2074,7 +2046,40 @@ fn stageAndValidateExtraAssets(
                 );
                 return error.InvalidAsset;
             }
-            try validateAbiForPackageKind(pkg_m.package_kind, pm.abi, base);
+            if (expected_pkg_version.len > 0) {
+                const arch_ver_raw = pkg_m.version orelse {
+                    std.debug.print(
+                        "qpk publish: prebuilt archive '{s}' manifest missing package.version (expected '{s}')\n",
+                        .{ base, expected_pkg_version },
+                    );
+                    return error.InvalidAsset;
+                };
+                const arch_pv = semver.Version.parse(arch_ver_raw) catch {
+                    std.debug.print(
+                        "qpk publish: prebuilt archive '{s}' manifest has invalid package.version '{s}'\n",
+                        .{ base, arch_ver_raw },
+                    );
+                    return error.InvalidAsset;
+                };
+                const arch_ver = try arch_pv.formatAlloc(a);
+                defer a.free(arch_ver);
+                if (!std.mem.eql(u8, arch_ver, expected_pkg_version)) {
+                    std.debug.print(
+                        "qpk publish: prebuilt archive '{s}' manifest package.version '{s}' disagrees with '{s}'\n",
+                        .{ base, arch_ver, expected_pkg_version },
+                    );
+                    return error.InvalidAsset;
+                }
+            }
+            if (pkg_m.package_kind != expected_pkg_kind) {
+                const got_k = if (pkg_m.package_kind) |k| k.sectionPrefix() else "none";
+                const exp_k = if (expected_pkg_kind) |k| k.sectionPrefix() else "none";
+                std.debug.print(
+                    "qpk publish: prebuilt archive '{s}' manifest package.kind '{s}' disagrees with '{s}'\n",
+                    .{ base, got_k, exp_k },
+                );
+                return error.InvalidAsset;
+            }
             release_fetch.verifyPrebuiltTreeAgainstManifest(
                 a,
                 check_dir,
@@ -2082,6 +2087,8 @@ fn stageAndValidateExtraAssets(
                 pm.os,
                 pm.arch,
                 pm.backend,
+                pm.abi,
+                null,
                 pm.min_os,
                 pm.binaries,
                 base,
@@ -2110,10 +2117,11 @@ fn stageAndValidateExtraAssets(
             continue;
         }
 
-        // No `.meta.json` receipt: allow non-tarball release helper files (`release.pem`,
-        // `provenance.json`, `install-qpk.sh`) or standalone `qpk` installer tarballs
-        // (containing `bin/qpk` without `quickpack.yaml`, used by `install-qpk.sh`) as `.auxiliary`.
-        // Refuse any package `.tar.gz` missing its `.meta.json` receipt (#1641).
+        // No `.meta.json` receipt: ONLY allow explicit non-tarball release helpers
+        // (`release.pem`, `provenance.json`, `install-qpk.sh`) or standalone `qpk`
+        // installer tarballs (containing `bin/qpk` or root `qpk` for `qpk-*` without
+        // `quickpack.yaml`) as `.auxiliary`. Refuse everything else (including `.tgz`,
+        // raw binaries, or package `.tar.gz` missing its receipt) (#1641).
         if (isAuxiliaryAssetName(base)) {
             const base_dup = try a.dupe(u8, base);
             errdefer a.free(base_dup);
@@ -2130,7 +2138,11 @@ fn stageAndValidateExtraAssets(
             const probe_dir = try std.fmt.allocPrint(a, "{s}/aux-check-{d}", .{ stage_dir, idx });
             defer a.free(probe_dir);
             defer fsopen.deleteRelTreeBestEffort(a, probe_dir);
-            try safeExtractTarballToDir(a, io, dst_path, probe_dir, tool_env);
+            _ = fetcher.extractVerifiedTarballToDir(a, io, dst_path, probe_dir, base, stage_dir, tool_env) catch |err| {
+                if (err == fetcher.FetchError.OutOfMemory) return error.OutOfMemory;
+                std.debug.print("qpk publish: auxiliary archive '{s}' rejected by archive validator ({s})\n", .{ base, @errorName(err) });
+                return error.InvalidAsset;
+            };
             var pdir = try openTypedDir(a, probe_dir, false);
             defer pdir.close();
             const has_manifest = (fsopen.statOptional(a, pdir.fd, manifest.MANIFEST_FILE, .{ .source = .project, .max_bytes = 0 }, .file) catch |err| return mapFsErr(err)) != null;
@@ -2155,26 +2167,27 @@ fn stageAndValidateExtraAssets(
             return error.InvalidAsset;
         }
 
-        const base_dup = try a.dupe(u8, base);
-        errdefer a.free(base_dup);
-        try assets.append(a, .{
-            .name = base_dup,
-            .path = dst_path,
-            .sha256 = a_sha,
-            .kind = .auxiliary,
-        });
+        std.debug.print(
+            "qpk publish: unsupported extra asset '{s}' without build receipt (expected a .tar.gz with .meta.json or an allowed auxiliary file)\n",
+            .{base},
+        );
+        return error.InvalidAsset;
     }
 
     try checkNoOverlappingPrebuilts(assets.items);
 }
 
 /// Validates `--asset <tar.gz>[=<meta.json>]` entries during `qpk publish --check`
-/// (receipt schema, tarball contents, per-binary SHA-256, Mach-O/ELF checks, `qpk scan`,
-/// required `abi` by package kind, macOS `min_os`, and pairwise non-overlap) (#1641).
+/// (receipt schema, filename vs metadata, tarball contents, manifest identity,
+/// per-binary SHA-256, Mach-O/ELF checks, `qpk scan`, required `abi` by package kind,
+/// macOS `min_os`, and pairwise non-overlap) (#1641).
 pub fn validatePublishExtraAssets(
     a: Allocator,
     io: std.Io,
     expected_pkg_name: []const u8,
+    expected_pkg_version: []const u8,
+    expected_pkg_kind: ?manifest.DepKind,
+    expected_tag_prefix: ?[]const u8,
     stage_dir: []const u8,
     extra_assets: []const []const u8,
     tool_env: tools.EnvLookup,
@@ -2191,7 +2204,20 @@ pub fn validatePublishExtraAssets(
         for (assets.items) |*as| as.deinit(a);
         assets.deinit(a);
     }
-    try stageAndValidateExtraAssets(a, io, expected_pkg_name, dist_dir_path, dist_dir.fd, stage_dir, extra_assets, tool_env, &assets);
+    try stageAndValidateExtraAssets(
+        a,
+        io,
+        expected_pkg_name,
+        expected_pkg_version,
+        expected_pkg_kind,
+        expected_tag_prefix,
+        dist_dir_path,
+        dist_dir.fd,
+        stage_dir,
+        extra_assets,
+        tool_env,
+        &assets,
+    );
 }
 
 /// Runs Steps 2-5 for ONE package independently: builds archives + metadata + checksums,
@@ -2275,6 +2301,9 @@ pub fn publishPackageRelease(
         a,
         io,
         plan.name,
+        plan.version,
+        plan.package_kind,
+        plan.tag_prefix,
         dist_dir_path,
         dist_dir.fd,
         opts.stage_dir,
@@ -2969,7 +2998,7 @@ test "error-path: parseManifestIdentity" {
     try std.testing.expect(runs >= 4);
 }
 
-test "error-path: parsePrebuiltMetaJsonAlloc, checkNoOverlappingPrebuilts, validatePublishExtraAssets" {
+test "error-path: parsePrebuiltMetaJsonAlloc, validatePrebuiltAssetFilename, checkNoOverlappingPrebuilts, validatePublishExtraAssets" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const dummy_sha: [64]u8 = "1111111111111111111111111111111111111111111111111111111111111111".*;
@@ -2987,6 +3016,16 @@ test "error-path: parsePrebuiltMetaJsonAlloc, checkNoOverlappingPrebuilts, valid
         \\  "toolchain": {"zig": "0.17.1"}
         \\}
     ;
+
+    // Receipt `name` and `sha256` mismatch refused.
+    const bad_name_meta =
+        \\{"name": "other.tar.gz", "os": "linux", "arch": "x86_64", "binaries": [{"path": "zig-out/bin/qsrv", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    ;
+    try std.testing.expectError(error.InvalidAsset, parsePrebuiltMetaJsonAlloc(a, bad_name_meta, "qsrv-0.1.0-linux-x86_64.tar.gz", &dummy_sha));
+    const bad_sha_meta =
+        \\{"sha256": "0000000000000000000000000000000000000000000000000000000000000000", "os": "linux", "arch": "x86_64", "binaries": [{"path": "zig-out/bin/qsrv", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    ;
+    try std.testing.expectError(error.InvalidAsset, parsePrebuiltMetaJsonAlloc(a, bad_sha_meta, "qsrv-0.1.0-linux-x86_64.tar.gz", &dummy_sha));
 
     // Missing min_os on macOS refused (reviewer sign-off rule).
     const no_minos_mac =
@@ -3006,13 +3045,64 @@ test "error-path: parsePrebuiltMetaJsonAlloc, checkNoOverlappingPrebuilts, valid
     ;
     try std.testing.expectError(error.InvalidAsset, parsePrebuiltMetaJsonAlloc(a, bad_key, "qsrv-0.1.0-linux-x86_64.tar.gz", &dummy_sha));
 
-    // Wildcard overlap detection (omitted gpu_families overlaps apple10 under same os/arch/backend).
+    // Filename vs metadata validation: valid forms + mismatches.
+    const empty_fams: []const []const u8 = &.{};
+    const apple10_fams = [_][]const u8{"apple10"};
+    try validatePrebuiltAssetFilename(a, "qsrv-0.1.0-darwin-arm64.tar.gz", "quickserve", "0.1.0", "qsrv", "macos", "arm64", null, empty_fams);
+    try validatePrebuiltAssetFilename(a, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", "quickmetal", "0.1.0", null, "macos", "arm64", "metal", empty_fams);
+    try validatePrebuiltAssetFilename(a, "qwen4-0.1.0-darwin-arm64-metal-apple10.tar.gz", "qwen4", "0.1.0", null, "macos", "arm64", "metal", &apple10_fams);
+    try std.testing.expectError(error.InvalidAsset, validatePrebuiltAssetFilename(a, "qsrv-0.1.0-linux-arm64.tar.gz", "quickserve", "0.1.0", "qsrv", "macos", "arm64", null, empty_fams));
+    try std.testing.expectError(error.InvalidAsset, validatePrebuiltAssetFilename(a, "qsrv-0.2.0-darwin-arm64.tar.gz", "quickserve", "0.1.0", "qsrv", "macos", "arm64", null, empty_fams));
+    try std.testing.expectError(error.InvalidAsset, validatePrebuiltAssetFilename(a, "qsrv-0.1.0-darwin-arm64-sneaky.tar.gz", "quickserve", "0.1.0", "qsrv", "macos", "arm64", null, empty_fams));
+    try std.testing.expectError(error.InvalidAsset, validatePrebuiltAssetFilename(a, "quickmetal-0.1.0-darwin-arm64-cuda.tar.gz", "quickmetal", "0.1.0", null, "macos", "arm64", "metal", empty_fams));
+
+    // Toolchain is accepted in .meta.json and stripped from emitted release.json.
+    {
+        var pm = try parsePrebuiltMetaJsonAlloc(a, good_meta, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", &dummy_sha);
+        defer pm.deinit(a);
+        const plan: PackagePlan = .{
+            .rel = "packages/quickmetal",
+            .name = "quickmetal",
+            .version = "0.1.0",
+            .tag = "quickmetal-v0.1.0",
+            .commit = "0123456789abcdef0123456789abcdef01234567",
+            .pkg_dir = "/tmp",
+            .repo_root_tree = "/tmp",
+        };
+        const em_assets = [_]AssetSpec{
+            .{ .name = @constCast("quickmetal-0.1.0-source.tar.gz"), .path = @constCast("s"), .sha256 = dummy_sha, .kind = .source },
+            .{
+                .name = @constCast("quickmetal-0.1.0-darwin-arm64-metal.tar.gz"),
+                .path = @constCast("p"),
+                .sha256 = dummy_sha,
+                .kind = .prebuilt,
+                .os = pm.os,
+                .arch = pm.arch,
+                .min_os = pm.min_os,
+                .backend = pm.backend,
+                .min_metal = pm.min_metal,
+                .abi = pm.abi,
+                .binaries = pm.binaries,
+            },
+        };
+        const rj = try formatReleaseJsonAlloc(a, plan, "quickmetal-0.1.0-source.tar.gz", &em_assets);
+        defer a.free(rj);
+        try std.testing.expect(std.mem.indexOf(u8, rj, "\"toolchain\"") == null);
+    }
+
+    // Wildcard overlap detection: omitted gpu_families AND omitted backend both act as wildcards.
     var fam1 = [_][]u8{@constCast("apple10")};
     const overlapping = [_]AssetSpec{
         .{ .name = @constCast("a.tar.gz"), .path = @constCast("a"), .sha256 = dummy_sha, .kind = .prebuilt, .os = @constCast("macos"), .arch = @constCast("arm64"), .backend = @constCast("metal") },
         .{ .name = @constCast("b.tar.gz"), .path = @constCast("b"), .sha256 = dummy_sha, .kind = .prebuilt, .os = @constCast("macos"), .arch = @constCast("arm64"), .backend = @constCast("metal"), .gpu_families = &fam1 },
     };
     try std.testing.expectError(error.InvalidAsset, checkNoOverlappingPrebuilts(&overlapping));
+
+    const overlapping_backend_wildcard = [_]AssetSpec{
+        .{ .name = @constCast("a.tar.gz"), .path = @constCast("a"), .sha256 = dummy_sha, .kind = .prebuilt, .os = @constCast("macos"), .arch = @constCast("arm64") },
+        .{ .name = @constCast("b.tar.gz"), .path = @constCast("b"), .sha256 = dummy_sha, .kind = .prebuilt, .os = @constCast("macos"), .arch = @constCast("arm64"), .backend = @constCast("metal") },
+    };
+    try std.testing.expectError(error.InvalidAsset, checkNoOverlappingPrebuilts(&overlapping_backend_wildcard));
 
     var fam2 = [_][]u8{@constCast("apple9")};
     const disjoint = [_]AssetSpec{
@@ -3021,16 +3111,34 @@ test "error-path: parsePrebuiltMetaJsonAlloc, checkNoOverlappingPrebuilts, valid
     };
     try checkNoOverlappingPrebuilts(&disjoint);
 
+    // Unallowlisted non-.tar.gz extra assets (e.g. .tgz or raw binary) without receipt fail closed.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "sneaky.tgz", .data = "not-allowed" });
+    try tmp.dir.createDirPath(io, "stage");
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const stage_abs = try std.fmt.allocPrint(a, "{s}/stage", .{tmp_abs});
+    defer a.free(stage_abs);
+    const tgz_abs = try std.fmt.allocPrint(a, "{s}/sneaky.tgz", .{tmp_abs});
+    defer a.free(tgz_abs);
+    const bad_extras = [_][]const u8{tgz_abs};
+    try std.testing.expectError(
+        error.InvalidAsset,
+        validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, stage_abs, &bad_extras, .{ .path_override = "/usr/bin:/bin" }),
+    );
+
     // Empty extra_assets passes validatePublishExtraAssets cleanly.
-    try validatePublishExtraAssets(a, io, "demo", "/tmp", &.{}, .{});
+    try validatePublishExtraAssets(a, io, "demo", "0.1.0", null, null, "/tmp", &.{}, .{});
 
     const runs = try qsgate.run(struct {
-        fn body(alloc: Allocator, io_arg: std.Io, sha: *const [64]u8, dj: []const AssetSpec) !void {
+        fn body(alloc: Allocator, io_arg: std.Io, sha: *const [64]u8, dj: []const AssetSpec, ef: []const []const u8) !void {
             var pm = try parsePrebuiltMetaJsonAlloc(alloc, good_meta, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", sha);
             pm.deinit(alloc);
+            try validatePrebuiltAssetFilename(alloc, "quickmetal-0.1.0-darwin-arm64-metal.tar.gz", "quickmetal", "0.1.0", null, "macos", "arm64", "metal", ef);
             try checkNoOverlappingPrebuilts(dj);
-            try validatePublishExtraAssets(alloc, io_arg, "demo", "/tmp", &.{}, .{});
+            try validatePublishExtraAssets(alloc, io_arg, "demo", "0.1.0", null, null, "/tmp", &.{}, .{});
         }
-    }.body, .{ io, &dummy_sha, &disjoint });
+    }.body, .{ io, &dummy_sha, &disjoint, empty_fams });
     try std.testing.expect(runs >= 2);
 }

@@ -326,8 +326,70 @@ pub const SOURCE_FALLBACK_NO_MATCH_NOTE: []const u8 =
     "no ready-built package for this machine: building from source, needs Zig 0.17.1";
 pub const SOURCE_FALLBACK_FROM_SOURCE_NOTE: []const u8 =
     "--from-source: building from source, needs Zig 0.17.1";
+pub const SOURCE_FALLBACK_LOCKED_SOURCE_NOTE: []const u8 =
+    "locked source archive: building from source, needs Zig 0.17.1";
 pub const SOURCE_FALLBACK_UNSIGNED_THIRD_PARTY_NOTE: []const u8 =
     "third-party ready-built package has no trusted publisher key: building from source, needs Zig 0.17.1";
+
+pub const HostAbiExpectation = struct {
+    backend_abi: u32 = HOST_BACKEND_ABI,
+    engine_abi: u32 = HOST_ENGINE_ABI,
+    model_abi: u32 = HOST_MODEL_ABI,
+};
+
+/// Single owner for validating `abi` against a package's own `package.kind` (#1641).
+/// Used by both `qpk publish --asset`/`--check` and `qpk install` Gate 3.
+pub fn validateAbiForPackageKind(
+    pkg_kind: ?manifest.DepKind,
+    abi_opt: ?AbiSpec,
+    label: []const u8,
+) Error!void {
+    if (pkg_kind) |pk| {
+        switch (pk) {
+            .backend => {
+                const ab = abi_opt orelse {
+                    std.debug.print("qpk: prebuilt backend asset '{s}' requires abi.backend_abi\n", .{label});
+                    return error.InvalidReleaseMetadata;
+                };
+                if (ab.backend_abi == null or ab.engine_abi != null or ab.model_abi != null) {
+                    std.debug.print("qpk: prebuilt backend asset '{s}' must set only abi.backend_abi\n", .{label});
+                    return error.InvalidReleaseMetadata;
+                }
+            },
+            .model => {
+                const ab = abi_opt orelse {
+                    std.debug.print("qpk: prebuilt model asset '{s}' requires abi.engine_abi and abi.model_abi\n", .{label});
+                    return error.InvalidReleaseMetadata;
+                };
+                if (ab.engine_abi == null or ab.model_abi == null or ab.backend_abi != null) {
+                    std.debug.print("qpk: prebuilt model asset '{s}' must set only abi.engine_abi and abi.model_abi\n", .{label});
+                    return error.InvalidReleaseMetadata;
+                }
+            },
+            else => {
+                if (abi_opt != null) {
+                    std.debug.print("qpk: prebuilt asset '{s}' (kind={s}) must omit 'abi'\n", .{ label, pk.sectionPrefix() });
+                    return error.InvalidReleaseMetadata;
+                }
+            },
+        }
+    } else if (abi_opt != null) {
+        std.debug.print("qpk: prebuilt asset '{s}' without backend/model package.kind must omit 'abi'\n", .{label});
+        return error.InvalidReleaseMetadata;
+    }
+}
+
+/// Returns the lower of two dotted numeric version strings (or whichever is non-null/valid).
+pub fn minVersionStr(a_opt: ?[]const u8, b_opt: ?[]const u8) ?[]const u8 {
+    const av = if (a_opt) |s| binary_inspect.parseVersion(s) else null;
+    const bv = if (b_opt) |s| binary_inspect.parseVersion(s) else null;
+    if (av != null and bv != null) {
+        return if (binary_inspect.compareVersion(av.?, bv.?) == .gt) b_opt else a_opt;
+    }
+    if (av != null) return a_opt;
+    if (bv != null) return b_opt;
+    return a_opt orelse b_opt;
+}
 
 pub const ReleaseMetadata = struct {
     package: []u8,
@@ -421,16 +483,16 @@ pub const ReleaseMetadata = struct {
                     return error.LockFlagConflict;
                 }
                 if (as.is_prebuilt and !as.matchesHost(host)) {
-                    std.debug.print(
-                        "qpk: locked ready-built archive '{s}' for '{s}' does not match this machine; run `qpk lock` or `qpk lock --from-source` to refresh\n",
-                        .{ lname, pkg_name },
-                    );
-                    return error.ArchiveDigestMismatch;
+                    // Legacy pre-D3 lock pinned a machine-specific prebuilt that does not match
+                    // this machine: re-select for this machine (or fall back to source) per D3.
+                    return self.selectArchiveForHost(a, host, false);
                 }
                 const note = if (as.is_prebuilt)
                     try formatPrebuiltSelectionNoteAlloc(a, as, host)
+                else if (from_source)
+                    try a.dupe(u8, SOURCE_FALLBACK_FROM_SOURCE_NOTE)
                 else
-                    try a.dupe(u8, SOURCE_FALLBACK_FROM_SOURCE_NOTE);
+                    try a.dupe(u8, SOURCE_FALLBACK_LOCKED_SOURCE_NOTE);
                 return .{ .asset = as, .selection_note = note };
             }
             std.debug.print(
@@ -464,11 +526,17 @@ pub const SelectedReleaseArchive = struct {
     asset_name: []u8,
     download_url: []u8,
     sha256: [64]u8,
+    /// Platform-independent source archive identity from the same verified `release.json`
+    /// and `SHA256SUMS` (recorded in `quickpack.lock` under D3).
+    source_asset_name: []u8,
+    source_download_url: []u8,
+    source_sha256: [64]u8,
     is_prebuilt: bool,
     os: ?[]u8 = null,
     arch: ?[]u8 = null,
     min_os: ?[]u8 = null,
     backend: ?[]u8 = null,
+    abi: ?AbiSpec = null,
     binaries: []BinaryEntry = &.{},
     selection_note: []u8 = &.{},
 
@@ -477,6 +545,8 @@ pub const SelectedReleaseArchive = struct {
         a.free(self.commit);
         a.free(self.asset_name);
         a.free(self.download_url);
+        a.free(self.source_asset_name);
+        a.free(self.source_download_url);
         if (self.os) |s| a.free(s);
         if (self.arch) |s| a.free(s);
         if (self.min_os) |s| a.free(s);
@@ -911,10 +981,15 @@ pub fn verifyReleaseSignatureForPrebuilt(
     tool_env: tools.EnvLookup,
 ) Error!SignatureVerdict {
     const is_loopback = isLoopbackApiUrl(api_base_opt);
+    const is_official = isOfficialRepoSlug(repo_slug);
     var pinned_fp: ?[]const u8 = null;
     var explicit_pem_bytes: ?[]u8 = null;
     defer if (explicit_pem_bytes) |b| a.free(b);
 
+    // 1. Fingerprint pin:
+    //    - `QPK_RELEASE_KEY_SHA256` is only permitted against a loopback test API URL.
+    //    - Official `quicksilver-ai/*` slugs ALWAYS enforce `OFFICIAL_RELEASE_KEY_SHA256`
+    //      on non-loopback URLs (no environment variable may ever switch off the official pin).
     if (host.release_key_sha256) |override_fp| {
         if (!is_loopback) {
             std.debug.print(
@@ -928,43 +1003,64 @@ pub fn verifyReleaseSignatureForPrebuilt(
             return error.InvalidReleaseSignature;
         }
         pinned_fp = override_fp;
+    } else if (is_official) {
+        pinned_fp = OFFICIAL_RELEASE_KEY_SHA256;
     }
 
-    if (host.release_key_path) |kp| {
+    // 2. Public-key PEM source:
+    //    - Official slugs: `QPK_RELEASE_KEY` (if set) provides a local PEM that is STILL checked
+    //      against `pinned_fp` (`OFFICIAL_RELEASE_KEY_SHA256` on real API); otherwise use
+    //      the release's `release.pem` (also checked against `pinned_fp`).
+    //    - Third-party slugs on real API: NEVER accept `QPK_RELEASE_KEY` (env vars may only add
+    //      a key for a loopback test API URL); trust only `~/.config/qpk/publishers/<owner>.pem`,
+    //      falling back to source (D2) when absent.
+    //    - Third-party slugs on loopback test API: allow `QPK_RELEASE_KEY` / `QPK_RELEASE_KEY_SHA256`,
+    //      falling back to `~/.config/qpk/publishers/<owner>.pem`, then D2 source fallback.
+    if (is_official) {
+        if (host.release_key_path) |kp| {
+            explicit_pem_bytes = (try readOptionalRegularFileAlloc(a, kp, 64 * 1024)) orelse {
+                std.debug.print("qpk: QPK_RELEASE_KEY file not found: '{s}'\n", .{kp});
+                return error.InvalidReleaseSignature;
+            };
+        }
+    } else if (host.release_key_path) |kp| {
+        if (!is_loopback) {
+            std.debug.print(
+                "qpk: QPK_RELEASE_KEY can only add a publisher key against a loopback QPK_GITHUB_API_URL; for third-party repos place the PEM at ~/.config/qpk/publishers/<owner>.pem\n",
+                .{},
+            );
+            return error.InvalidReleaseSignature;
+        }
         explicit_pem_bytes = (try readOptionalRegularFileAlloc(a, kp, 64 * 1024)) orelse {
             std.debug.print("qpk: QPK_RELEASE_KEY file not found: '{s}'\n", .{kp});
             return error.InvalidReleaseSignature;
         };
     } else if (pinned_fp == null) {
-        if (isOfficialRepoSlug(repo_slug)) {
-            pinned_fp = OFFICIAL_RELEASE_KEY_SHA256;
-        } else {
-            // Third-party repo: look up `~/.config/qpk/publishers/<owner>.pem`.
-            const key_path_opt = try thirdPartyPublisherKeyPathAlloc(a, host.home_env, repo_slug);
-            defer if (key_path_opt) |p| a.free(p);
-            if (key_path_opt) |kp| {
-                const parent = std.fs.path.dirname(kp) orelse ".";
-                const base = std.fs.path.basename(kp);
-                const real_parent_opt = fsopen.canonicalPathOptional(a, parent) catch |err| switch (err) {
+        // Third-party repo without loopback pin: look up `~/.config/qpk/publishers/<owner>.pem`.
+        const key_path_opt = try thirdPartyPublisherKeyPathAlloc(a, host.home_env, repo_slug);
+        defer if (key_path_opt) |p| a.free(p);
+        if (key_path_opt) |kp| {
+            const parent = std.fs.path.dirname(kp) orelse ".";
+            const base = std.fs.path.basename(kp);
+            const real_parent_opt = fsopen.canonicalPathOptional(a, parent) catch |err| switch (err) {
+                fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidReleaseSignature,
+            };
+            defer if (real_parent_opt) |rp| a.free(rp);
+            if (real_parent_opt) |real_parent| {
+                var pdir = store.Dir.openPath(a, real_parent) catch return error.InvalidReleaseSignature;
+                defer pdir.close();
+                explicit_pem_bytes = fsopen.readOptional(a, pdir.fd, base, .{
+                    .source = .project,
+                    .max_bytes = 64 * 1024,
+                }) catch |err| switch (err) {
                     fsopen.Error.OutOfMemory => return error.OutOfMemory,
                     else => return error.InvalidReleaseSignature,
                 };
-                defer if (real_parent_opt) |rp| a.free(rp);
-                if (real_parent_opt) |real_parent| {
-                    var pdir = store.Dir.openPath(a, real_parent) catch return error.InvalidReleaseSignature;
-                    defer pdir.close();
-                    explicit_pem_bytes = fsopen.readOptional(a, pdir.fd, base, .{
-                        .source = .project,
-                        .max_bytes = 64 * 1024,
-                    }) catch |err| switch (err) {
-                        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                        else => return error.InvalidReleaseSignature,
-                    };
-                }
             }
-            if (explicit_pem_bytes == null) {
-                return .untrusted_third_party_fallback;
-            }
+        }
+        if (explicit_pem_bytes == null) {
+            return .untrusted_third_party_fallback;
         }
     }
 
@@ -1432,6 +1528,9 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
         errdefer ma.deinit(a);
 
         if (is_prebuilt) {
+            // Wrong JSON types on known prebuilt constraint keys mark the prebuilt asset
+            // non-matching (`has_unknown_constraint = true`) rather than aborting the whole
+            // `release.json`, so `--from-source` and source fallback keep working cleanly.
             var kit = ao.iterator();
             while (kit.next()) |kv| {
                 const k = kv.key_ptr.*;
@@ -1439,65 +1538,118 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
                 if (std.mem.eql(u8, k, "name") or std.mem.eql(u8, k, "sha256") or std.mem.eql(u8, k, "kind")) {
                     continue;
                 } else if (std.mem.eql(u8, k, "os")) {
-                    if (v != .string or v.string.len == 0) return error.InvalidReleaseMetadata;
+                    if (v != .string or v.string.len == 0) {
+                        ma.has_unknown_constraint = true;
+                        continue;
+                    }
                     ma.os = try a.dupe(u8, v.string);
                 } else if (std.mem.eql(u8, k, "arch")) {
-                    if (v != .string or v.string.len == 0) return error.InvalidReleaseMetadata;
+                    if (v != .string or v.string.len == 0) {
+                        ma.has_unknown_constraint = true;
+                        continue;
+                    }
                     ma.arch = try a.dupe(u8, v.string);
                 } else if (std.mem.eql(u8, k, "min_os")) {
-                    if (v != .string or v.string.len == 0) return error.InvalidReleaseMetadata;
+                    if (v != .string or v.string.len == 0) {
+                        ma.has_unknown_constraint = true;
+                        continue;
+                    }
                     ma.min_os = try a.dupe(u8, v.string);
                 } else if (std.mem.eql(u8, k, "backend")) {
-                    if (v != .string or v.string.len == 0) return error.InvalidReleaseMetadata;
+                    if (v != .string or v.string.len == 0) {
+                        ma.has_unknown_constraint = true;
+                        continue;
+                    }
                     ma.backend = try a.dupe(u8, v.string);
                 } else if (std.mem.eql(u8, k, "min_metal")) {
-                    if (v != .string or v.string.len == 0) return error.InvalidReleaseMetadata;
+                    if (v != .string or v.string.len == 0) {
+                        ma.has_unknown_constraint = true;
+                        continue;
+                    }
                     ma.min_metal = try a.dupe(u8, v.string);
                 } else if (std.mem.eql(u8, k, "gpu_families")) {
                     const arr = switch (v) {
                         .array => |ar| ar,
-                        else => return error.InvalidReleaseMetadata,
+                        else => {
+                            ma.has_unknown_constraint = true;
+                            continue;
+                        },
                     };
-                    if (arr.items.len == 0) return error.InvalidReleaseMetadata;
+                    if (arr.items.len == 0) {
+                        ma.has_unknown_constraint = true;
+                        continue;
+                    }
                     var fams: std.ArrayListUnmanaged([]u8) = .empty;
                     errdefer {
                         for (fams.items) |f| a.free(f);
                         fams.deinit(a);
                     }
+                    var bad_elem = false;
                     for (arr.items) |fi| {
                         const fs = switch (fi) {
                             .string => |s| s,
-                            else => return error.InvalidReleaseMetadata,
+                            else => {
+                                bad_elem = true;
+                                break;
+                            },
                         };
-                        if (fs.len == 0) return error.InvalidReleaseMetadata;
+                        if (fs.len == 0) {
+                            bad_elem = true;
+                            break;
+                        }
                         try fams.ensureUnusedCapacity(a, 1);
                         fams.appendAssumeCapacity(try a.dupe(u8, fs));
+                    }
+                    if (bad_elem) {
+                        for (fams.items) |f| a.free(f);
+                        fams.deinit(a);
+                        ma.has_unknown_constraint = true;
+                        continue;
                     }
                     ma.gpu_families = try fams.toOwnedSlice(a);
                 } else if (std.mem.eql(u8, k, "required_features")) {
                     const arr = switch (v) {
                         .array => |ar| ar,
-                        else => return error.InvalidReleaseMetadata,
+                        else => {
+                            ma.has_unknown_constraint = true;
+                            continue;
+                        },
                     };
                     var feats: std.ArrayListUnmanaged([]u8) = .empty;
                     errdefer {
                         for (feats.items) |f| a.free(f);
                         feats.deinit(a);
                     }
+                    var bad_elem = false;
                     for (arr.items) |fi| {
                         const fs = switch (fi) {
                             .string => |s| s,
-                            else => return error.InvalidReleaseMetadata,
+                            else => {
+                                bad_elem = true;
+                                break;
+                            },
                         };
-                        if (fs.len == 0) return error.InvalidReleaseMetadata;
+                        if (fs.len == 0) {
+                            bad_elem = true;
+                            break;
+                        }
                         try feats.ensureUnusedCapacity(a, 1);
                         feats.appendAssumeCapacity(try a.dupe(u8, fs));
+                    }
+                    if (bad_elem) {
+                        for (feats.items) |f| a.free(f);
+                        feats.deinit(a);
+                        ma.has_unknown_constraint = true;
+                        continue;
                     }
                     ma.required_features = try feats.toOwnedSlice(a);
                 } else if (std.mem.eql(u8, k, "abi")) {
                     const abo = switch (v) {
                         .object => |o| o,
-                        else => return error.InvalidReleaseMetadata,
+                        else => {
+                            ma.has_unknown_constraint = true;
+                            continue;
+                        },
                     };
                     var ab: AbiSpec = .{};
                     var ait = abo.iterator();
@@ -1505,13 +1657,22 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
                         const ak = akv.key_ptr.*;
                         const av = akv.value_ptr.*;
                         if (std.mem.eql(u8, ak, "backend_abi")) {
-                            if (av != .integer or av.integer < 0 or av.integer > std.math.maxInt(u32)) return error.InvalidReleaseMetadata;
+                            if (av != .integer or av.integer < 0 or av.integer > std.math.maxInt(u32)) {
+                                ma.has_unknown_constraint = true;
+                                continue;
+                            }
                             ab.backend_abi = @intCast(av.integer);
                         } else if (std.mem.eql(u8, ak, "engine_abi")) {
-                            if (av != .integer or av.integer < 0 or av.integer > std.math.maxInt(u32)) return error.InvalidReleaseMetadata;
+                            if (av != .integer or av.integer < 0 or av.integer > std.math.maxInt(u32)) {
+                                ma.has_unknown_constraint = true;
+                                continue;
+                            }
                             ab.engine_abi = @intCast(av.integer);
                         } else if (std.mem.eql(u8, ak, "model_abi")) {
-                            if (av != .integer or av.integer < 0 or av.integer > std.math.maxInt(u32)) return error.InvalidReleaseMetadata;
+                            if (av != .integer or av.integer < 0 or av.integer > std.math.maxInt(u32)) {
+                                ma.has_unknown_constraint = true;
+                                continue;
+                            }
                             ab.model_abi = @intCast(av.integer);
                         } else {
                             // Unknown ABI constraint key -> non-matching (forward-compat fail-closed).
@@ -1522,33 +1683,64 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
                 } else if (std.mem.eql(u8, k, "binaries")) {
                     const arr = switch (v) {
                         .array => |ar| ar,
-                        else => return error.InvalidReleaseMetadata,
+                        else => {
+                            ma.has_unknown_constraint = true;
+                            continue;
+                        },
                     };
                     var bins: std.ArrayListUnmanaged(BinaryEntry) = .empty;
                     errdefer {
                         for (bins.items) |*b| b.deinit(a);
                         bins.deinit(a);
                     }
+                    var bad_elem = false;
                     for (arr.items) |bi| {
                         const bo = switch (bi) {
                             .object => |o| o,
-                            else => return error.InvalidReleaseMetadata,
+                            else => {
+                                bad_elem = true;
+                                break;
+                            },
                         };
-                        if (bo.count() != 2) return error.InvalidReleaseMetadata;
-                        const bp = switch (bo.get("path") orelse return error.InvalidReleaseMetadata) {
+                        if (bo.count() != 2) {
+                            bad_elem = true;
+                            break;
+                        }
+                        const bp = switch (bo.get("path") orelse {
+                            bad_elem = true;
+                            break;
+                        }) {
                             .string => |s| s,
-                            else => return error.InvalidReleaseMetadata,
+                            else => {
+                                bad_elem = true;
+                                break;
+                            },
                         };
-                        const bs = switch (bo.get("sha256") orelse return error.InvalidReleaseMetadata) {
+                        const bs = switch (bo.get("sha256") orelse {
+                            bad_elem = true;
+                            break;
+                        }) {
                             .string => |s| s,
-                            else => return error.InvalidReleaseMetadata,
+                            else => {
+                                bad_elem = true;
+                                break;
+                            },
                         };
-                        if (!manifest.isSafeRelPath(bp) or !isLowerHex64(bs)) return error.InvalidReleaseMetadata;
+                        if (!manifest.isSafeRelPath(bp) or !isLowerHex64(bs)) {
+                            bad_elem = true;
+                            break;
+                        }
                         try bins.ensureUnusedCapacity(a, 1);
                         bins.appendAssumeCapacity(.{
                             .path = try a.dupe(u8, bp),
                             .sha256 = bs[0..64].*,
                         });
+                    }
+                    if (bad_elem) {
+                        for (bins.items) |*b| b.deinit(a);
+                        bins.deinit(a);
+                        ma.has_unknown_constraint = true;
+                        continue;
                     }
                     ma.binaries = try bins.toOwnedSlice(a);
                 } else {
@@ -1568,6 +1760,8 @@ fn buildSelectedArchiveAlloc(
     meta: *const ReleaseMetadata,
     chosen: *const MetadataAsset,
     download_url: []const u8,
+    src_asset: *const MetadataAsset,
+    src_download_url: []const u8,
     selection_note: []const u8,
 ) Allocator.Error!SelectedReleaseArchive {
     const tag_d = try a.dupe(u8, meta.tag);
@@ -1578,6 +1772,10 @@ fn buildSelectedArchiveAlloc(
     errdefer a.free(name_d);
     const url_d = try a.dupe(u8, download_url);
     errdefer a.free(url_d);
+    const src_name_d = try a.dupe(u8, src_asset.name);
+    errdefer a.free(src_name_d);
+    const src_url_d = try a.dupe(u8, src_download_url);
+    errdefer a.free(src_url_d);
     const os_d = if (chosen.os) |s| try a.dupe(u8, s) else null;
     errdefer if (os_d) |s| a.free(s);
     const arch_d = if (chosen.arch) |s| try a.dupe(u8, s) else null;
@@ -1595,11 +1793,15 @@ fn buildSelectedArchiveAlloc(
         .asset_name = name_d,
         .download_url = url_d,
         .sha256 = chosen.sha256,
+        .source_asset_name = src_name_d,
+        .source_download_url = src_url_d,
+        .source_sha256 = src_asset.sha256,
         .is_prebuilt = chosen.is_prebuilt,
         .os = os_d,
         .arch = arch_d,
         .min_os = min_os_d,
         .backend = backend_d,
+        .abi = chosen.abi,
         .binaries = bins_d,
         .selection_note = note_d,
     };
@@ -1721,6 +1923,14 @@ pub fn resolveVerifiedArchiveForRelease(
         }
     }
 
+    const src_asset = meta.findSourceArchive() orelse return error.InvalidReleaseMetadata;
+    const sums_src_sha = sums.get(src_asset.name) orelse return error.InvalidReleaseMetadata;
+    if (!std.mem.eql(u8, &sums_src_sha, &src_asset.sha256)) {
+        return error.ArchiveDigestMismatch;
+    }
+    const src_dl_asset = release.findAsset(src_asset.name) orelse return error.InvalidReleaseMetadata;
+    try validateGithubApiBase(src_dl_asset.download_url);
+
     const sums_arch_sha = sums.get(chosen.name) orelse return error.InvalidReleaseMetadata;
     if (!std.mem.eql(u8, &sums_arch_sha, &chosen.sha256)) {
         return error.ArchiveDigestMismatch;
@@ -1728,7 +1938,7 @@ pub fn resolveVerifiedArchiveForRelease(
 
     const dl_asset = release.findAsset(chosen.name) orelse return error.InvalidReleaseMetadata;
     try validateGithubApiBase(dl_asset.download_url);
-    return try buildSelectedArchiveAlloc(a, &meta, chosen, dl_asset.download_url, effective_note);
+    return try buildSelectedArchiveAlloc(a, &meta, chosen, dl_asset.download_url, src_asset, src_dl_asset.download_url, effective_note);
 }
 
 fn directReleaseDownloadBaseAlloc(a: Allocator, slug: []const u8, api_base: []const u8) Allocator.Error![]u8 {
@@ -1856,6 +2066,15 @@ pub fn resolveVerifiedArchiveDirect(
         }
     }
 
+    const src_asset = meta.findSourceArchive() orelse return error.InvalidReleaseMetadata;
+    const sums_src_sha = sums.get(src_asset.name) orelse return error.InvalidReleaseMetadata;
+    if (!std.mem.eql(u8, &sums_src_sha, &src_asset.sha256)) {
+        return error.ArchiveDigestMismatch;
+    }
+    const src_url = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ dl_base, tag, src_asset.name });
+    defer a.free(src_url);
+    try validateGithubApiBase(src_url);
+
     const sums_arch_sha = sums.get(chosen.name) orelse return error.InvalidReleaseMetadata;
     if (!std.mem.eql(u8, &sums_arch_sha, &chosen.sha256)) {
         return error.ArchiveDigestMismatch;
@@ -1864,7 +2083,7 @@ pub fn resolveVerifiedArchiveDirect(
     const arch_url = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ dl_base, tag, chosen.name });
     defer a.free(arch_url);
     try validateGithubApiBase(arch_url);
-    return try buildSelectedArchiveAlloc(a, &meta, chosen, arch_url, effective_note);
+    return try buildSelectedArchiveAlloc(a, &meta, chosen, arch_url, src_asset, src_url, effective_note);
 }
 
 /// Verifies a downloaded release archive against its expected 64-hex SHA-256 digest.
@@ -1966,10 +2185,14 @@ pub fn verifyFrozenEntryReleasePin(
             return error.ArchiveDigestMismatch;
         };
         defer sel.deinit(a);
-        if (!std.ascii.eqlIgnoreCase(&sel.sha256, expected_arch_sha)) {
+        const matches_source = std.ascii.eqlIgnoreCase(&sel.source_sha256, expected_arch_sha);
+        const matches_legacy_named = entry.archive_name != null and
+            std.mem.eql(u8, entry.archive_name.?, sel.asset_name) and
+            std.ascii.eqlIgnoreCase(&sel.sha256, expected_arch_sha);
+        if (!matches_source and !matches_legacy_named) {
             std.debug.print(
-                "qpk: frozen pin failed for '{s}': release '{s}' archive digest changed (locked={s}, remote={s})\n",
-                .{ entry.name, tag, expected_arch_sha, sel.sha256 },
+                "qpk: frozen pin failed for '{s}': release '{s}' archive digest changed (locked={s}, remote_source={s})\n",
+                .{ entry.name, tag, expected_arch_sha, sel.source_sha256 },
             );
             return error.ArchiveDigestMismatch;
         }
@@ -2088,10 +2311,32 @@ pub fn verifyPrebuiltTreeAgainstManifest(
     expected_os: []const u8,
     expected_arch: []const u8,
     asset_backend: ?[]const u8,
+    asset_abi: ?AbiSpec,
+    host_abi_opt: ?HostAbiExpectation,
     max_minos_str: ?[]const u8,
     expected_binaries: []const BinaryEntry,
     label: []const u8,
 ) Error!void {
+    // Enforce package-kind-required `abi` against the archive's OWN `package.kind`
+    // (never just the consumer's dependency section), shared by both publish and install (#1641).
+    try validateAbiForPackageKind(pkg_m.package_kind, asset_abi, label);
+    if (host_abi_opt) |habi| {
+        if (asset_abi) |ab| {
+            if (ab.backend_abi) |v| if (v != habi.backend_abi) {
+                std.debug.print("qpk: {s}: prebuilt backend_abi {d} disagrees with host ABI {d}\n", .{ label, v, habi.backend_abi });
+                return error.InvalidReleaseMetadata;
+            };
+            if (ab.engine_abi) |v| if (v != habi.engine_abi) {
+                std.debug.print("qpk: {s}: prebuilt engine_abi {d} disagrees with host ABI {d}\n", .{ label, v, habi.engine_abi });
+                return error.InvalidReleaseMetadata;
+            };
+            if (ab.model_abi) |v| if (v != habi.model_abi) {
+                std.debug.print("qpk: {s}: prebuilt model_abi {d} disagrees with host ABI {d}\n", .{ label, v, habi.model_abi });
+                return error.InvalidReleaseMetadata;
+            };
+        }
+    }
+
     if (expected_binaries.len == 0) {
         std.debug.print("qpk: {s}: prebuilt archive declares no binaries\n", .{label});
         return error.InvalidReleaseMetadata;
@@ -2217,7 +2462,7 @@ pub fn verifyPrebuiltTreeAgainstManifest(
     }
 }
 
-test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageUrl, parseHttpResponse, parsePublicReleasesPageJsonAlloc, parsePublicReleasesJsonAlloc, collectReleaseTagPrefixesForPackageAlloc, filterListingByPublicReleasesAlloc, parseReleaseMetadataJsonAlloc, BinaryEntry.clone, cloneBinaryEntries, formatPrebuiltSelectionNoteAlloc, ReleaseMetadata.selectArchiveForHost, ReleaseMetadata.selectLockedArchiveForHost, checkSectionArchiveFlags, verifyReleaseSignatureForPrebuilt, fetchPublicReleasesAlloc, ReleaseListingCache.getOrFetch, parseGithubTagVerificationJsonAlloc, fetchGithubTagVerificationAlloc, resolveVerifiedArchiveForRelease, resolveVerifiedArchiveDirect, verifyDownloadedArchive, verifyFrozenEntryReleasePin, collectDeclaredPrebuiltBinariesAlloc, verifyPrebuiltTreeAgainstManifest" {
+test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageUrl, parseHttpResponse, parsePublicReleasesPageJsonAlloc, parsePublicReleasesJsonAlloc, collectReleaseTagPrefixesForPackageAlloc, filterListingByPublicReleasesAlloc, parseReleaseMetadataJsonAlloc, BinaryEntry.clone, cloneBinaryEntries, formatPrebuiltSelectionNoteAlloc, ReleaseMetadata.selectArchiveForHost, ReleaseMetadata.selectLockedArchiveForHost, checkSectionArchiveFlags, verifyReleaseSignatureForPrebuilt, fetchPublicReleasesAlloc, ReleaseListingCache.getOrFetch, parseGithubTagVerificationJsonAlloc, fetchGithubTagVerificationAlloc, resolveVerifiedArchiveForRelease, resolveVerifiedArchiveDirect, verifyDownloadedArchive, verifyFrozenEntryReleasePin, collectDeclaredPrebuiltBinariesAlloc, validateAbiForPackageKind, minVersionStr, verifyPrebuiltTreeAgainstManifest" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2516,7 +2761,9 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
             const decls = try collectDeclaredPrebuiltBinariesAlloc(alloc, pm, "macos", null);
             for (decls) |*d| d.deinit(alloc);
             if (decls.len > 0) alloc.free(decls);
-            verifyPrebuiltTreeAgainstManifest(alloc, root_path, pm, "macos", "arm64", null, "15.0", m.assets.items[1].binaries, "demo") catch |err| {
+            try validateAbiForPackageKind(.lib, null, "demo");
+            _ = minVersionStr("26.2", "15.0");
+            verifyPrebuiltTreeAgainstManifest(alloc, root_path, pm, "macos", "arm64", null, null, null, "15.0", m.assets.items[1].binaries, "demo") catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             };
             _ = try verifyReleaseSignatureForPrebuilt(alloc, io_arg, "thirdparty/repo", "https://api.github.com", mh, "", es, null, null, .{});
@@ -2725,4 +2972,358 @@ test "release_fetch (#1641): prebuilt constraint matrix (min_os, gpu_families, a
         error.AmbiguousPrebuiltAsset,
         ameta.selectArchiveForHost(a, .{ .os = "macos", .arch = "arm64", .os_version = "26.2" }, false),
     );
+}
+
+test "release_fetch (#1641): matchesHost edge cases (min_os, metal4 provenance, abi, bad JSON types, minVersionStr)" {
+    const a = std.testing.allocator;
+
+    // minVersionStr chooses the stricter lower bound.
+    try std.testing.expectEqualStrings("15.0", minVersionStr("26.2", "15.0").?);
+    try std.testing.expectEqualStrings("15.0", minVersionStr("15.0", "15.2").?);
+    try std.testing.expectEqualStrings("15.0", minVersionStr(null, "15.0").?);
+    try std.testing.expectEqualStrings("26.2", minVersionStr("26.2", null).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), minVersionStr(null, null));
+
+    const mac_host: PrebuiltHost = .{ .os = "macos", .arch = "arm64", .os_version = "26.2", .backend = "metal" };
+    const lin_host: PrebuiltHost = .{ .os = "linux", .arch = "x86_64", .backend = "cpu" };
+
+    // 1. min_os missing on macOS -> non-matching (source fallback).
+    {
+        var m = try parseReleaseMetadataJsonAlloc(a,
+            \\{"schema":1,"package":"d","version":"0.1.0","tag":"d-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"d-0.1.0-source.tar.gz","assets":[
+            \\  {"name":"d-0.1.0-source.tar.gz","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","kind":"source"},
+            \\  {"name":"d-0.1.0-darwin-arm64.tar.gz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","kind":"prebuilt","os":"macos","arch":"arm64","binaries":[{"path":"zig-out/bin/d","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            \\]}
+        );
+        defer m.deinit(a);
+        var ch = (try m.selectArchiveForHost(a, mac_host, false)).?;
+        defer ch.deinit(a);
+        try std.testing.expect(!ch.asset.is_prebuilt);
+    }
+
+    // 2. min_os present on Linux -> non-matching (source fallback).
+    {
+        var m = try parseReleaseMetadataJsonAlloc(a,
+            \\{"schema":1,"package":"d","version":"0.1.0","tag":"d-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"d-0.1.0-source.tar.gz","assets":[
+            \\  {"name":"d-0.1.0-source.tar.gz","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","kind":"source"},
+            \\  {"name":"d-0.1.0-linux-x86_64.tar.gz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","kind":"prebuilt","os":"linux","arch":"x86_64","min_os":"6.0","binaries":[{"path":"zig-out/bin/d","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            \\]}
+        );
+        defer m.deinit(a);
+        var ch = (try m.selectArchiveForHost(a, lin_host, false)).?;
+        defer ch.deinit(a);
+        try std.testing.expect(!ch.asset.is_prebuilt);
+    }
+
+    // 3. Unparsable min_os ("abc", "15..0") -> non-matching.
+    for ([_][]const u8{ "abc", "15..0" }) |bad_v| {
+        const j = try std.fmt.allocPrint(a,
+            \\{{"schema":1,"package":"d","version":"0.1.0","tag":"d-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"d-0.1.0-source.tar.gz","assets":[
+            \\  {{"name":"d-0.1.0-source.tar.gz","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","kind":"source"}},
+            \\  {{"name":"d-0.1.0-darwin-arm64.tar.gz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","kind":"prebuilt","os":"macos","arch":"arm64","min_os":"{s}","binaries":[{{"path":"zig-out/bin/d","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}}
+            \\]}}
+        , .{bad_v});
+        defer a.free(j);
+        var m = try parseReleaseMetadataJsonAlloc(a, j);
+        defer m.deinit(a);
+        var ch = (try m.selectArchiveForHost(a, mac_host, false)).?;
+        defer ch.deinit(a);
+        try std.testing.expect(!ch.asset.is_prebuilt);
+    }
+
+    // 4. Both metal4 provenance checks individually: absent vs declared-unprobed vs derived-probed.
+    {
+        var m = try parseReleaseMetadataJsonAlloc(a,
+            \\{"schema":1,"package":"d","version":"0.1.0","tag":"d-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"d-0.1.0-source.tar.gz","assets":[
+            \\  {"name":"d-0.1.0-source.tar.gz","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","kind":"source"},
+            \\  {"name":"d-0.1.0-darwin-arm64-metal.tar.gz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","kind":"prebuilt","os":"macos","arch":"arm64","min_os":"26.2","backend":"metal","min_metal":"4.0","binaries":[{"path":"zig-out/bin/d","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            \\]}
+        );
+        defer m.deinit(a);
+        var prof_empty: quickdevice.DeviceProfile = .{};
+        defer prof_empty.deinit(a);
+        var h_absent = mac_host;
+        h_absent.device_profile = &prof_empty;
+        {
+            var ch = (try m.selectArchiveForHost(a, h_absent, false)).?;
+            defer ch.deinit(a);
+            try std.testing.expect(!ch.asset.is_prebuilt);
+        }
+        var prof_decl: quickdevice.DeviceProfile = .{};
+        defer prof_decl.deinit(a);
+        try prof_decl.addFeatureWithOrigin(a, "metal4", .declared);
+        var h_decl = mac_host;
+        h_decl.device_profile = &prof_decl;
+        {
+            var ch = (try m.selectArchiveForHost(a, h_decl, false)).?;
+            defer ch.deinit(a);
+            try std.testing.expect(!ch.asset.is_prebuilt);
+        }
+        var prof_probed: quickdevice.DeviceProfile = .{};
+        defer prof_probed.deinit(a);
+        try prof_probed.addFeatureWithOrigin(a, "metal4", .derived);
+        var h_probed = mac_host;
+        h_probed.device_profile = &prof_probed;
+        {
+            var ch = (try m.selectArchiveForHost(a, h_probed, false)).?;
+            defer ch.deinit(a);
+            try std.testing.expect(ch.asset.is_prebuilt);
+        }
+    }
+
+    // 5. ABI rules: missing on backend/model, extra unknown abi key, abi present on lib.
+    {
+        var m_no_abi = try parseReleaseMetadataJsonAlloc(a,
+            \\{"schema":1,"package":"d","version":"0.1.0","tag":"d-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"d-0.1.0-source.tar.gz","assets":[
+            \\  {"name":"d-0.1.0-source.tar.gz","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","kind":"source"},
+            \\  {"name":"d-0.1.0-darwin-arm64-metal.tar.gz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","kind":"prebuilt","os":"macos","arch":"arm64","min_os":"15.0","backend":"metal","binaries":[{"path":"zig-out/lib/libd.dylib","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            \\]}
+        );
+        defer m_no_abi.deinit(a);
+        var h_be = mac_host;
+        h_be.pkg_kind = .backend;
+        var ch_be = (try m_no_abi.selectArchiveForHost(a, h_be, false)).?;
+        defer ch_be.deinit(a);
+        try std.testing.expect(!ch_be.asset.is_prebuilt);
+
+        var h_mod = mac_host;
+        h_mod.pkg_kind = .model;
+        var ch_mod = (try m_no_abi.selectArchiveForHost(a, h_mod, false)).?;
+        defer ch_mod.deinit(a);
+        try std.testing.expect(!ch_mod.asset.is_prebuilt);
+    }
+    {
+        var m_extra_abi = try parseReleaseMetadataJsonAlloc(a,
+            \\{"schema":1,"package":"d","version":"0.1.0","tag":"d-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"d-0.1.0-source.tar.gz","assets":[
+            \\  {"name":"d-0.1.0-source.tar.gz","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","kind":"source"},
+            \\  {"name":"d-0.1.0-darwin-arm64-metal.tar.gz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","kind":"prebuilt","os":"macos","arch":"arm64","min_os":"15.0","backend":"metal","abi":{"backend_abi":8,"future_abi":1},"binaries":[{"path":"zig-out/lib/libd.dylib","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            \\]}
+        );
+        defer m_extra_abi.deinit(a);
+        var h_be = mac_host;
+        h_be.pkg_kind = .backend;
+        var ch = (try m_extra_abi.selectArchiveForHost(a, h_be, false)).?;
+        defer ch.deinit(a);
+        try std.testing.expect(!ch.asset.is_prebuilt);
+    }
+    {
+        var m_lib_abi = try parseReleaseMetadataJsonAlloc(a,
+            \\{"schema":1,"package":"d","version":"0.1.0","tag":"d-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"d-0.1.0-source.tar.gz","assets":[
+            \\  {"name":"d-0.1.0-source.tar.gz","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","kind":"source"},
+            \\  {"name":"d-0.1.0-darwin-arm64.tar.gz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","kind":"prebuilt","os":"macos","arch":"arm64","min_os":"15.0","abi":{"backend_abi":8},"binaries":[{"path":"zig-out/bin/d","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            \\]}
+        );
+        defer m_lib_abi.deinit(a);
+        var h_lib = mac_host;
+        h_lib.pkg_kind = .lib;
+        var ch = (try m_lib_abi.selectArchiveForHost(a, h_lib, false)).?;
+        defer ch.deinit(a);
+        try std.testing.expect(!ch.asset.is_prebuilt);
+    }
+
+    // 6. Wrong JSON type on known prebuilt key degrades to source fallback (never breaks `--from-source`).
+    {
+        var m_bad_type = try parseReleaseMetadataJsonAlloc(a,
+            \\{"schema":1,"package":"d","version":"0.1.0","tag":"d-v0.1.0","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"d-0.1.0-source.tar.gz","assets":[
+            \\  {"name":"d-0.1.0-source.tar.gz","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","kind":"source"},
+            \\  {"name":"d-0.1.0-darwin-arm64.tar.gz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","kind":"prebuilt","os":"macos","arch":"arm64","min_os":15,"gpu_families":"apple10","binaries":[{"path":"zig-out/bin/d","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            \\]}
+        );
+        defer m_bad_type.deinit(a);
+        var ch = (try m_bad_type.selectArchiveForHost(a, mac_host, false)).?;
+        defer ch.deinit(a);
+        try std.testing.expect(!ch.asset.is_prebuilt);
+        var ch_src = (try m_bad_type.selectArchiveForHost(a, mac_host, true)).?;
+        defer ch_src.deinit(a);
+        try std.testing.expect(!ch_src.asset.is_prebuilt);
+    }
+}
+
+test "release_fetch (#1641): official QPK_RELEASE_KEY pin and non-loopback key override refusal" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrong.pem", .data = "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n" });
+    const wrong_pem = try std.fmt.allocPrint(a, "{s}/wrong.pem", .{tmp_abs});
+    defer a.free(wrong_pem);
+
+    var empty_sums: std.StringArrayHashMapUnmanaged([64]u8) = .empty;
+    defer empty_sums.deinit(a);
+
+    // 1. Official repo + QPK_RELEASE_KEY on real API -> refused (cannot bypass OFFICIAL_RELEASE_KEY_SHA256).
+    const h_key: PrebuiltHost = .{
+        .os = "macos",
+        .arch = "arm64",
+        .release_key_path = wrong_pem,
+    };
+    try std.testing.expectError(
+        error.InvalidReleaseSignature,
+        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", "https://api.github.com", h_key, "sig", &empty_sums, null, null, .{}),
+    );
+
+    // 2. Official repo + QPK_RELEASE_KEY_SHA256 on real API -> refused (loopback-only override).
+    const h_sha: PrebuiltHost = .{
+        .os = "macos",
+        .arch = "arm64",
+        .release_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+    };
+    try std.testing.expectError(
+        error.InvalidReleaseSignature,
+        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", "https://api.github.com", h_sha, "sig", &empty_sums, null, null, .{}),
+    );
+
+    // 3. Third-party repo + QPK_RELEASE_KEY on real API -> refused (must use ~/.config/qpk/publishers/<owner>.pem).
+    try std.testing.expectError(
+        error.InvalidReleaseSignature,
+        verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", "https://api.github.com", h_key, "sig", &empty_sums, null, null, .{}),
+    );
+
+    // 4. Third-party repo without pinned key on real API -> D2 source fallback.
+    const h_none: PrebuiltHost = .{ .os = "macos", .arch = "arm64" };
+    try std.testing.expectEqual(
+        SignatureVerdict.untrusted_third_party_fallback,
+        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", "https://api.github.com", h_none, "sig", &empty_sums, null, null, .{}),
+    );
+}
+
+test "release_fetch (#1641): install Gate 3 verifyPrebuiltTreeAgainstManifest direct refusal & acceptance" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "zig-out/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "LICENSE", .data = "Apache-2.0\n" });
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    const good_exe = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(
+        a,
+        binary_inspect.CPU_TYPE_ARM64,
+        binary_inspect.MH_EXECUTE,
+        .{ .major = 15, .minor = 0, .patch = 0 },
+        true,
+        null,
+        &.{"/usr/lib/libSystem.B.dylib"},
+        &.{},
+    );
+    defer a.free(good_exe);
+    const good_sha = fsopen.sha256BytesHex(good_exe);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig-out/bin/demo", .data = good_exe });
+
+    var pkg_bin = try manifest.Manifest.parseFromYaml(
+        a,
+        "package:\n  name: demo\n  version: 0.1.0\nbin:\n  demo: zig-out/bin/demo\n",
+    );
+    defer pkg_bin.deinit();
+
+    const bins = [_]BinaryEntry{.{ .path = @constCast("zig-out/bin/demo"), .sha256 = good_sha }};
+
+    // 1. Valid Mach-O arm64 executable passes Gate 3.
+    try verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_bin, "macos", "arm64", null, null, .{}, "15.0", &bins, "demo");
+
+    // 2. Binary digest mismatch fails closed with ArchiveDigestMismatch.
+    const wrong_bins = [_]BinaryEntry{.{ .path = @constCast("zig-out/bin/demo"), .sha256 = "0000000000000000000000000000000000000000000000000000000000000000".* }};
+    try std.testing.expectError(
+        error.ArchiveDigestMismatch,
+        verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_bin, "macos", "arm64", null, null, .{}, "15.0", &wrong_bins, "demo"),
+    );
+
+    // 3. Wrong expected arch fails closed.
+    try std.testing.expectError(
+        error.InvalidReleaseMetadata,
+        verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_bin, "macos", "x86_64", null, null, .{}, "15.0", &bins, "demo"),
+    );
+
+    // 4. minos > max_minos fails closed.
+    try std.testing.expectError(
+        error.InvalidReleaseMetadata,
+        verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_bin, "macos", "arm64", null, null, .{}, "14.5", &bins, "demo"),
+    );
+
+    // 5. Undeclared extra native binary in tree fails closed (qpk scan NativeTrust).
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig-out/bin/sneaky", .data = good_exe });
+    try std.testing.expectError(
+        error.InvalidReleaseMetadata,
+        verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_bin, "macos", "arm64", null, null, .{}, "15.0", &bins, "demo"),
+    );
+    try tmp.dir.deleteFile(io, "zig-out/bin/sneaky");
+
+    // 6. Missing LC_CODE_SIGNATURE on macOS arm64 fails closed.
+    const unsigned_exe = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(
+        a,
+        binary_inspect.CPU_TYPE_ARM64,
+        binary_inspect.MH_EXECUTE,
+        .{ .major = 15, .minor = 0, .patch = 0 },
+        false,
+        null,
+        &.{"/usr/lib/libSystem.B.dylib"},
+        &.{},
+    );
+    defer a.free(unsigned_exe);
+    const unsigned_sha = fsopen.sha256BytesHex(unsigned_exe);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig-out/bin/demo", .data = unsigned_exe });
+    const unsigned_bins = [_]BinaryEntry{.{ .path = @constCast("zig-out/bin/demo"), .sha256 = unsigned_sha }};
+    try std.testing.expectError(
+        error.InvalidReleaseMetadata,
+        verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_bin, "macos", "arm64", null, null, .{}, "15.0", &unsigned_bins, "demo"),
+    );
+
+    // 7. Non-system dylib dependency fails closed.
+    const brew_exe = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(
+        a,
+        binary_inspect.CPU_TYPE_ARM64,
+        binary_inspect.MH_EXECUTE,
+        .{ .major = 15, .minor = 0, .patch = 0 },
+        true,
+        null,
+        &.{"/opt/homebrew/lib/libevil.dylib"},
+        &.{},
+    );
+    defer a.free(brew_exe);
+    const brew_sha = fsopen.sha256BytesHex(brew_exe);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig-out/bin/demo", .data = brew_exe });
+    const brew_bins = [_]BinaryEntry{.{ .path = @constCast("zig-out/bin/demo"), .sha256 = brew_sha }};
+    try std.testing.expectError(
+        error.InvalidReleaseMetadata,
+        verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_bin, "macos", "arm64", null, null, .{}, "15.0", &brew_bins, "demo"),
+    );
+
+    // 8. Archive package.kind: model enforces abi even if consumer placed it under libs:.
+    try tmp.dir.deleteFile(io, "zig-out/bin/demo");
+    try tmp.dir.createDirPath(io, "zig-out/lib");
+    const good_dylib = try binary_inspect.TestBuilders.buildSyntheticMachoAlloc(
+        a,
+        binary_inspect.CPU_TYPE_ARM64,
+        binary_inspect.MH_DYLIB,
+        .{ .major = 15, .minor = 0, .patch = 0 },
+        true,
+        "@rpath/libqwen4.dylib",
+        &.{"/usr/lib/libSystem.B.dylib"},
+        &.{},
+    );
+    defer a.free(good_dylib);
+    const dylib_sha = fsopen.sha256BytesHex(good_dylib);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig-out/lib/libqwen4.dylib", .data = good_dylib });
+    var pkg_model = try manifest.Manifest.parseFromYaml(
+        a,
+        "package:\n  name: qwen4\n  version: 0.1.0\n  kind: model\nentrypoints:\n  metal:\n    library: zig-out/lib/libqwen4.dylib\n",
+    );
+    defer pkg_model.deinit();
+    const mod_bins = [_]BinaryEntry{.{ .path = @constCast("zig-out/lib/libqwen4.dylib"), .sha256 = dylib_sha }};
+    // Missing abi -> refused.
+    try std.testing.expectError(
+        error.InvalidReleaseMetadata,
+        verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_model, "macos", "arm64", "metal", null, .{}, "15.0", &mod_bins, "qwen4"),
+    );
+    // Mismatched host ABI -> refused.
+    try std.testing.expectError(
+        error.InvalidReleaseMetadata,
+        verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_model, "macos", "arm64", "metal", .{ .engine_abi = 2, .model_abi = 99 }, .{ .engine_abi = 2, .model_abi = 3 }, "15.0", &mod_bins, "qwen4"),
+    );
+    // Exact matching model ABI -> passes.
+    try verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_model, "macos", "arm64", "metal", .{ .engine_abi = 2, .model_abi = 3 }, .{ .engine_abi = 2, .model_abi = 3 }, "15.0", &mod_bins, "qwen4");
 }

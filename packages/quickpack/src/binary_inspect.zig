@@ -1,23 +1,81 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single owner for ready-built native binary header & dynamic-link inspection (#1641).
+//! Single owner for Mach-O 64-bit / Fat and ELF32/ELF64 header, load-command,
+//! program-header, and ready-built dynamic-link inspection (#1641).
 //!
-//! Used by both `qpk publish --asset`/`--check` and `qpk install` Gate 3 so publish-time
-//! and install-time Mach-O / ELF checks cannot drift:
-//! - Verifies OS/arch magic (`MH_MAGIC_64` / Fat on macOS, ELF64 LE on Linux).
-//! - Verifies binary role (`MH_EXECUTE` / ELF exec or PIE for `bin:`; `MH_DYLIB` / ELF
-//!   `ET_DYN` without `PT_INTERP` for `entrypoints.*.library`).
-//! - On macOS: checks `LC_BUILD_VERSION` (or `LC_VERSION_MIN_MACOSX`) `minos <= max_minos`,
-//!   requires `LC_CODE_SIGNATURE` on `arm64` (D1), checks `LC_ID_DYLIB` has no non-system
-//!   absolute path, checks every `LC_LOAD*_DYLIB` is strictly under `/usr/lib/` or
-//!   `/System/Library/Frameworks/`, and rejects non-system absolute `LC_RPATH` entries.
-//! - On Linux: parses `PT_DYNAMIC` (`DT_NEEDED`, `DT_RPATH`, `DT_RUNPATH`) via `PT_LOAD`
-//!   address translation and rejects non-system absolute library or rpath entries.
+//! Shared across:
+//! - `inspect.zig` (`qpk inspect`): Mach-O 64 header, load-command iteration, Fat slice decoding,
+//!   and ELF constants.
+//! - `scanner.zig` (`qpk scan`): thin/fat Mach-O `MH_DYLIB` and ELF `ET_DYN` (no `PT_INTERP`)
+//!   shared-library verification.
+//! - `publish_release.zig` & `release_fetch.zig` (Gate 3): bounded ready-built native binary
+//!   inspection (OS/arch, role, macOS `minos`, `LC_CODE_SIGNATURE` on `arm64`, system-only
+//!   dylib dependencies, clean `LC_ID_DYLIB`/`LC_RPATH`, and ELF `PT_DYNAMIC` hygiene).
 
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
 
 const Allocator = std.mem.Allocator;
+
+// =============================================================================
+// Shared Mach-O / Fat / ELF constants (single owner)
+// =============================================================================
+
+pub const MH_MAGIC_32: u32 = 0xfeedface;
+pub const MH_CIGAM_32: u32 = 0xcefaedfe;
+pub const MH_MAGIC_64: u32 = 0xfeedfacf;
+pub const MH_CIGAM_64: u32 = 0xcffaedfe;
+pub const FAT_MAGIC: u32 = 0xcafebabe;
+pub const FAT_MAGIC_64: u32 = 0xcafebabf;
+
+pub const CPU_TYPE_X86_64: u32 = 0x01000007;
+pub const CPU_TYPE_ARM64: u32 = 0x0100000c;
+
+pub const MH_EXECUTE: u32 = 2;
+pub const MH_DYLIB: u32 = 6;
+
+pub const LC_SYMTAB: u32 = 0x00000002;
+pub const LC_LOAD_DYLIB: u32 = 0x0000000c;
+pub const LC_ID_DYLIB: u32 = 0x0000000d;
+pub const LC_SEGMENT_64: u32 = 0x00000019;
+pub const LC_LOAD_WEAK_DYLIB: u32 = 0x80000018;
+pub const LC_RPATH: u32 = 0x8000001c;
+pub const LC_CODE_SIGNATURE: u32 = 0x0000001d;
+pub const LC_REEXPORT_DYLIB: u32 = 0x8000001f;
+pub const LC_LAZY_LOAD_DYLIB: u32 = 0x00000020;
+pub const LC_LOAD_UPWARD_DYLIB: u32 = 0x80000023;
+pub const LC_VERSION_MIN_MACOSX: u32 = 0x00000024;
+pub const LC_BUILD_VER_CMD: u32 = 0x00000032;
+
+pub const ELF_MAGIC = "\x7fELF";
+pub const ELFCLASS32: u8 = 1;
+pub const ELFCLASS64: u8 = 2;
+pub const ELFDATA2LSB: u8 = 1;
+pub const ELFDATA2MSB: u8 = 2;
+pub const ET_EXEC: u16 = 2;
+pub const ET_DYN: u16 = 3;
+pub const EM_X86_64: u16 = 62;
+pub const EM_AARCH64: u16 = 183;
+pub const PT_LOAD: u32 = 1;
+pub const PT_DYNAMIC: u32 = 2;
+pub const PT_INTERP: u32 = 3;
+pub const DT_NULL: i64 = 0;
+pub const DT_NEEDED: i64 = 1;
+pub const DT_STRTAB: i64 = 5;
+pub const DT_STRSZ: i64 = 10;
+pub const DT_RPATH: i64 = 15;
+pub const DT_RUNPATH: i64 = 29;
+
+pub const MAX_HEADER_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ELF_PHDRS: u16 = 256;
+pub const MAX_ELF_DYN_ENTRIES: usize = 4096;
+pub const MAX_ELF_STRTAB_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FAT_ARCHES: u32 = 16;
+const MAX_BINARY_FILE_BYTES: usize = 1024 * 1024 * 1024;
+
+// =============================================================================
+// Public types
+// =============================================================================
 
 pub const BinaryRole = enum {
     executable,
@@ -59,49 +117,291 @@ pub const Error = error{
     DisallowedRpath,
 };
 
-const MAX_HEADER_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ELF_PHDRS: usize = 256;
-const MAX_ELF_DYN_ENTRIES: usize = 4096;
-const MAX_ELF_STRTAB_BYTES: usize = 4 * 1024 * 1024;
-const MAX_FAT_ARCHES: usize = 16;
+/// Single bounded binary reader abstraction over either an open `fsopen.Fd` or an in-memory slice.
+pub const Source = union(enum) {
+    fd: struct { fd: fsopen.Fd, size: u64 },
+    bytes: []const u8,
 
-// Mach-O constants
-const MH_MAGIC_64: u32 = 0xfeedfacf;
-const MH_CIGAM_64: u32 = 0xcffaedfe;
-const FAT_MAGIC: u32 = 0xcafebabe;
-const FAT_MAGIC_64: u32 = 0xcafebabf;
+    pub fn len(self: Source) u64 {
+        return switch (self) {
+            .fd => |f| f.size,
+            .bytes => |b| b.len,
+        };
+    }
 
-const CPU_TYPE_X86_64: u32 = 0x01000007;
-const CPU_TYPE_ARM64: u32 = 0x0100000c;
+    pub fn readExact(self: Source, offset: u64, dst: []u8) Error!void {
+        const end = std.math.add(u64, offset, dst.len) catch return error.InvalidBinaryHeader;
+        if (end > self.len()) return error.InvalidBinaryHeader;
+        switch (self) {
+            .fd => |f| fsopen.preadExact(f.fd, offset, dst) catch |err| return mapFsErr(err),
+            .bytes => |b| {
+                const start: usize = std.math.cast(usize, offset) orelse return error.InvalidBinaryHeader;
+                const stop: usize = std.math.cast(usize, end) orelse return error.InvalidBinaryHeader;
+                @memcpy(dst, b[start..stop]);
+            },
+        }
+    }
+};
 
-const MH_EXECUTE: u32 = 2;
-const MH_DYLIB: u32 = 6;
+// =============================================================================
+// Shared Mach-O / Fat / ELF walkers (used by inspect.zig, scanner.zig, Gate 3)
+// =============================================================================
 
-const LC_LOAD_DYLIB: u32 = 0x0000000c;
-const LC_ID_DYLIB: u32 = 0x0000000d;
-const LC_LOAD_WEAK_DYLIB: u32 = 0x80000018;
-const LC_RPATH: u32 = 0x8000001c;
-const LC_CODE_SIGNATURE: u32 = 0x0000001d;
-const LC_REEXPORT_DYLIB: u32 = 0x8000001f;
-const LC_LAZY_LOAD_DYLIB: u32 = 0x00000020;
-const LC_LOAD_UPWARD_DYLIB: u32 = 0x80000023;
-const LC_VERSION_MIN_MACOSX: u32 = 0x00000024;
-const LC_BUILD_VER_CMD: u32 = 0x00000032;
+pub const FatSlice = struct {
+    cputype: u32,
+    offset: u64,
+    size: u64,
+};
 
-// ELF64 constants
-const ET_EXEC: u16 = 2;
-const ET_DYN: u16 = 3;
-const EM_X86_64: u16 = 62;
-const EM_AARCH64: u16 = 183;
-const PT_LOAD: u32 = 1;
-const PT_DYNAMIC: u32 = 2;
-const PT_INTERP: u32 = 3;
-const DT_NULL: i64 = 0;
-const DT_NEEDED: i64 = 1;
-const DT_STRTAB: i64 = 5;
-const DT_STRSZ: i64 = 10;
-const DT_RPATH: i64 = 15;
-const DT_RUNPATH: i64 = 29;
+pub const FatHeaderInfo = struct {
+    is_fat64: bool,
+    nfat: u32,
+};
+
+pub fn parseFatHeader(lead: []const u8) ?FatHeaderInfo {
+    if (lead.len < 8) return null;
+    const magic_be = std.mem.readInt(u32, lead[0..4], .big);
+    const is_fat64 = switch (magic_be) {
+        FAT_MAGIC => false,
+        FAT_MAGIC_64 => true,
+        else => return null,
+    };
+    const nfat = std.mem.readInt(u32, lead[4..8], .big);
+    return .{ .is_fat64 = is_fat64, .nfat = nfat };
+}
+
+fn decodeFatSliceAt(table: []const u8, is_fat64: bool, i: usize, total_len: u64) ?FatSlice {
+    const entry_sz: usize = if (is_fat64) 32 else 20;
+    const eoff = i * entry_sz;
+    if (eoff + entry_sz > table.len) return null;
+    const cpu = std.mem.readInt(u32, table[eoff..][0..4], .big);
+    const s_off: u64 = if (is_fat64)
+        std.mem.readInt(u64, table[eoff + 8 ..][0..8], .big)
+    else
+        std.mem.readInt(u32, table[eoff + 8 ..][0..4], .big);
+    const s_sz: u64 = if (is_fat64)
+        std.mem.readInt(u64, table[eoff + 16 ..][0..8], .big)
+    else
+        std.mem.readInt(u32, table[eoff + 12 ..][0..4], .big);
+    const s_end, const ov = @addWithOverflow(s_off, s_sz);
+    if (ov != 0 or s_end > total_len) return null;
+    return .{ .cputype = cpu, .offset = s_off, .size = s_sz };
+}
+
+/// Decodes a Universal/Fat Mach-O slice table from `src`, validating every slice's
+/// bounds against `src.len()`. Caller owns the returned slice.
+pub fn decodeFatTableAlloc(a: Allocator, src: Source, max_arches: u32) Error![]FatSlice {
+    if (src.len() < 8) return error.InvalidBinaryHeader;
+    var lead: [8]u8 = undefined;
+    try src.readExact(0, &lead);
+    const fh = parseFatHeader(&lead) orelse return error.WrongOsOrArch;
+    if (fh.nfat == 0 or fh.nfat > max_arches) return error.InvalidBinaryHeader;
+    const entry_sz: usize = if (fh.is_fat64) 32 else 20;
+    const table_len = std.math.mul(usize, fh.nfat, entry_sz) catch return error.InvalidBinaryHeader;
+    const table_end = std.math.add(u64, 8, table_len) catch return error.InvalidBinaryHeader;
+    if (table_end > src.len()) return error.InvalidBinaryHeader;
+
+    const table = try a.alloc(u8, table_len);
+    defer a.free(table);
+    try src.readExact(8, table);
+
+    const out = try a.alloc(FatSlice, fh.nfat);
+    errdefer a.free(out);
+    for (0..fh.nfat) |i| {
+        out[i] = decodeFatSliceAt(table, fh.is_fat64, i, src.len()) orelse return error.InvalidBinaryHeader;
+    }
+    return out;
+}
+
+/// Checks thin Mach-O 32/64 header magic and `filetype == MH_DYLIB`.
+pub fn isThinMachoDylib(hdr: []const u8) bool {
+    if (hdr.len < 16) return false;
+    const magic_be = std.mem.readInt(u32, hdr[0..4], .big);
+    return switch (magic_be) {
+        MH_MAGIC_32, MH_MAGIC_64 => std.mem.readInt(u32, hdr[12..16], .big) == MH_DYLIB,
+        MH_CIGAM_32, MH_CIGAM_64 => std.mem.readInt(u32, hdr[12..16], .little) == MH_DYLIB,
+        else => false,
+    };
+}
+
+/// Checks whether `bytes` is a thin Mach-O `MH_DYLIB` or a Universal/Fat32/Fat64 Mach-O
+/// whose every arch slice is an in-bounds `MH_DYLIB`.
+pub fn isValidMachoSharedLib(bytes: []const u8, max_arches: u32) bool {
+    if (isThinMachoDylib(bytes)) return true;
+    const fh = parseFatHeader(bytes) orelse return false;
+    if (fh.nfat == 0 or fh.nfat > max_arches) return false;
+    const entry_sz: usize = if (fh.is_fat64) 32 else 20;
+    const table_len, const ov1 = @mulWithOverflow(@as(usize, fh.nfat), entry_sz);
+    if (ov1 != 0) return false;
+    const table_end, const ov2 = @addWithOverflow(@as(usize, 8), table_len);
+    if (ov2 != 0 or table_end > bytes.len) return false;
+    const table = bytes[8..table_end];
+    for (0..fh.nfat) |i| {
+        const sl = decodeFatSliceAt(table, fh.is_fat64, i, bytes.len) orelse return false;
+        if (sl.size < 16) return false;
+        const start: usize = std.math.cast(usize, sl.offset) orelse return false;
+        if (start + 16 > bytes.len) return false;
+        if (!isThinMachoDylib(bytes[start .. start + 16])) return false;
+    }
+    return true;
+}
+
+pub const Macho64Header = struct {
+    endian: std.builtin.Endian,
+    cputype: u32,
+    filetype: u32,
+    ncmds: u32,
+    sizeofcmds: u32,
+    cmds_end: usize,
+};
+
+pub fn parseMacho64Header(hdr32: []const u8, slice_size: u64) Error!Macho64Header {
+    if (hdr32.len < 32 or slice_size < 32) return error.InvalidBinaryHeader;
+    const magic_le = std.mem.readInt(u32, hdr32[0..4], .little);
+    const endian: std.builtin.Endian = if (magic_le == MH_MAGIC_64)
+        .little
+    else if (magic_le == MH_CIGAM_64)
+        .big
+    else
+        return error.WrongOsOrArch;
+    const cputype = std.mem.readInt(u32, hdr32[4..8], endian);
+    const filetype = std.mem.readInt(u32, hdr32[12..16], endian);
+    const ncmds = std.mem.readInt(u32, hdr32[16..20], endian);
+    const sizeofcmds = std.mem.readInt(u32, hdr32[20..24], endian);
+    const cmds_end_u64 = std.math.add(u64, 32, sizeofcmds) catch return error.InvalidBinaryHeader;
+    if (cmds_end_u64 > slice_size or cmds_end_u64 > MAX_HEADER_BYTES) return error.InvalidBinaryHeader;
+    const cmds_end: usize = std.math.cast(usize, cmds_end_u64) orelse return error.InvalidBinaryHeader;
+    return .{
+        .endian = endian,
+        .cputype = cputype,
+        .filetype = filetype,
+        .ncmds = ncmds,
+        .sizeofcmds = sizeofcmds,
+        .cmds_end = cmds_end,
+    };
+}
+
+pub const MachoLoadCmd = struct {
+    cmd: u32,
+    offset: usize,
+    size: usize,
+};
+
+pub const MachoLoadCmdIter = struct {
+    bytes: []const u8,
+    endian: std.builtin.Endian,
+    cmds_end: usize,
+    remaining: u32,
+    offset: usize = 32,
+
+    pub fn init(bytes: []const u8, hdr: Macho64Header) Error!MachoLoadCmdIter {
+        if (hdr.cmds_end > bytes.len) return error.InvalidBinaryHeader;
+        return .{
+            .bytes = bytes,
+            .endian = hdr.endian,
+            .cmds_end = hdr.cmds_end,
+            .remaining = hdr.ncmds,
+            .offset = 32,
+        };
+    }
+
+    pub fn next(self: *MachoLoadCmdIter) Error!?MachoLoadCmd {
+        if (self.remaining == 0) return null;
+        if (self.offset + 8 > self.cmds_end) return error.InvalidBinaryHeader;
+        const cmd = std.mem.readInt(u32, self.bytes[self.offset..][0..4], self.endian);
+        const cmdsize = std.mem.readInt(u32, self.bytes[self.offset + 4 ..][0..4], self.endian);
+        if (cmdsize < 8) return error.InvalidBinaryHeader;
+        const next_off = std.math.add(usize, self.offset, cmdsize) catch return error.InvalidBinaryHeader;
+        if (next_off > self.cmds_end) return error.InvalidBinaryHeader;
+        const out: MachoLoadCmd = .{ .cmd = cmd, .offset = self.offset, .size = cmdsize };
+        self.offset = next_off;
+        self.remaining -= 1;
+        return out;
+    }
+};
+
+pub const ElfHeaderInfo = struct {
+    ei_class: u8,
+    endian: std.builtin.Endian,
+    e_type: u16,
+    e_machine: u16,
+    phoff: u64,
+    phentsize: u16,
+    phnum: u16,
+};
+
+fn parseElfHeaderOpt(hdr: []const u8, file_size: u64, max_phnum: u16) ?ElfHeaderInfo {
+    if (hdr.len < 52 or file_size < 52) return null;
+    if (!std.mem.eql(u8, hdr[0..4], ELF_MAGIC)) return null;
+    const ei_class = hdr[4];
+    const endian: std.builtin.Endian = switch (hdr[5]) {
+        ELFDATA2LSB => .little,
+        ELFDATA2MSB => .big,
+        else => return null,
+    };
+    const e_type = std.mem.readInt(u16, hdr[16..18], endian);
+    const e_machine = std.mem.readInt(u16, hdr[18..20], endian);
+
+    var phoff: u64 = 0;
+    var phentsize: u16 = 0;
+    var phnum: u16 = 0;
+    var min_phent: u16 = 0;
+    switch (ei_class) {
+        ELFCLASS32 => {
+            phoff = std.mem.readInt(u32, hdr[28..32], endian);
+            phentsize = std.mem.readInt(u16, hdr[42..44], endian);
+            phnum = std.mem.readInt(u16, hdr[44..46], endian);
+            min_phent = 32;
+        },
+        ELFCLASS64 => {
+            if (hdr.len < 64 or file_size < 64) return null;
+            phoff = std.mem.readInt(u64, hdr[32..40], endian);
+            phentsize = std.mem.readInt(u16, hdr[54..56], endian);
+            phnum = std.mem.readInt(u16, hdr[56..58], endian);
+            min_phent = 56;
+        },
+        else => return null,
+    }
+    if (phnum > 0) {
+        if (phnum > max_phnum or phentsize < min_phent) return null;
+        const ph_total, const ov1 = @mulWithOverflow(@as(u64, phnum), @as(u64, phentsize));
+        if (ov1 != 0) return null;
+        const ph_end, const ov2 = @addWithOverflow(phoff, ph_total);
+        if (ov2 != 0 or ph_end > file_size) return null;
+    }
+    return .{
+        .ei_class = ei_class,
+        .endian = endian,
+        .e_type = e_type,
+        .e_machine = e_machine,
+        .phoff = phoff,
+        .phentsize = phentsize,
+        .phnum = phnum,
+    };
+}
+
+/// Parses ELF32 or ELF64 header and validates program-header table bounds against `file_size`.
+pub fn parseElfHeader(hdr: []const u8, file_size: u64, max_phnum: u16) Error!ElfHeaderInfo {
+    if (hdr.len < 52 or file_size < 52) return error.InvalidBinaryHeader;
+    if (!std.mem.eql(u8, hdr[0..4], ELF_MAGIC)) return error.WrongOsOrArch;
+    return parseElfHeaderOpt(hdr, file_size, max_phnum) orelse error.InvalidBinaryHeader;
+}
+
+/// Checks whether `bytes` is an ELF32/ELF64 `ET_DYN` shared object with no `PT_INTERP` header.
+pub fn isValidElfSharedLib(bytes: []const u8, max_phnum: u16) bool {
+    const info = parseElfHeaderOpt(bytes, bytes.len, max_phnum) orelse return false;
+    if (info.e_type != ET_DYN) return false;
+    for (0..info.phnum) |i| {
+        const off: usize = @intCast(info.phoff + @as(u64, i) * info.phentsize);
+        const p_type = std.mem.readInt(u32, bytes[off..][0..4], info.endian);
+        if (p_type == PT_INTERP) return false;
+    }
+    return true;
+}
+
+// =============================================================================
+// Version parsing & dynamic-link policy helpers
+// =============================================================================
 
 /// Parses a dotted numeric version (`"15"`, `"15.0"`, `"26.2"`, `"26.2.1"`).
 /// Rejects empty strings, empty segments, non-ASCII-digit characters, and >3 segments.
@@ -154,20 +454,15 @@ fn isAllowedMachoIdDylib(path: []const u8) bool {
     if (std.mem.startsWith(u8, path, "@rpath/") or std.mem.startsWith(u8, path, "@loader_path/")) {
         return true;
     }
-    // Reject any absolute install name (e.g. /opt/homebrew/..., /Users/..., /tmp/...).
     return path[0] != '/';
 }
 
 fn isAllowedMachoRpath(path: []const u8) bool {
-    if (path.len == 0) return false;
-    if (std.mem.eql(u8, path, "@loader_path") or
+    if (path.len == 0 or hasDotDotSegment(path)) return false;
+    return std.mem.eql(u8, path, "@loader_path") or
         std.mem.startsWith(u8, path, "@loader_path/") or
         std.mem.eql(u8, path, "@executable_path") or
-        std.mem.startsWith(u8, path, "@executable_path/"))
-    {
-        return true;
-    }
-    return false;
+        std.mem.startsWith(u8, path, "@executable_path/");
 }
 
 fn isAllowedElfNeeded(path: []const u8) bool {
@@ -178,16 +473,13 @@ fn isAllowedElfNeeded(path: []const u8) bool {
         std.mem.startsWith(u8, path, "/usr/lib/");
 }
 
+/// Rejects empty ELF rpath entries (which POSIX ld.so interprets as CWD `.`) and any non-`$ORIGIN` path.
 fn isAllowedElfRpathEntry(entry: []const u8) bool {
-    if (entry.len == 0) return true;
-    if (std.mem.eql(u8, entry, "$ORIGIN") or
+    if (entry.len == 0 or hasDotDotSegment(entry)) return false;
+    return std.mem.eql(u8, entry, "$ORIGIN") or
         std.mem.startsWith(u8, entry, "$ORIGIN/") or
         std.mem.eql(u8, entry, "${ORIGIN}") or
-        std.mem.startsWith(u8, entry, "${ORIGIN}/"))
-    {
-        return true;
-    }
-    return false;
+        std.mem.startsWith(u8, entry, "${ORIGIN}/");
 }
 
 fn expectedMachoCpuType(arch: []const u8) ?u32 {
@@ -217,169 +509,174 @@ fn decodeMachoVersion(packed_ver: u32) VersionTriple {
     };
 }
 
-fn inspectMachoThinHeader(
-    header_bytes: []const u8,
-    slice_file_size: u64,
+// =============================================================================
+// Gate 3 Inspection (single implementation via Source)
+// =============================================================================
+
+fn inspectMachoThinSlice(
+    a: Allocator,
+    src: Source,
+    slice_off: u64,
+    slice_size: u64,
     policy: InspectPolicy,
+    require_exact_arch: bool,
 ) Error!InspectResult {
-    if (header_bytes.len < 32) return error.InvalidBinaryHeader;
-    const magic_le = std.mem.readInt(u32, header_bytes[0..4], .little);
-    const endian: std.builtin.Endian = if (magic_le == MH_MAGIC_64)
-        .little
-    else if (magic_le == MH_CIGAM_64)
-        .big
-    else
-        return error.WrongOsOrArch;
+    var hdr32: [32]u8 = undefined;
+    try src.readExact(slice_off, &hdr32);
+    const hdr = try parseMacho64Header(&hdr32, slice_size);
 
     const want_cpu = expectedMachoCpuType(policy.expected_arch) orelse return error.WrongOsOrArch;
-    const cputype = std.mem.readInt(u32, header_bytes[4..8], endian);
-    if (cputype != want_cpu) return error.WrongOsOrArch;
+    if (require_exact_arch and hdr.cputype != want_cpu) return error.WrongOsOrArch;
 
-    const filetype = std.mem.readInt(u32, header_bytes[12..16], endian);
     const want_ft: u32 = switch (policy.role) {
         .executable => MH_EXECUTE,
         .shared_library => MH_DYLIB,
     };
-    if (filetype != want_ft) return error.WrongBinaryRole;
+    if (hdr.filetype != want_ft) return error.WrongBinaryRole;
 
-    const ncmds = std.mem.readInt(u32, header_bytes[16..20], endian);
-    const sizeofcmds = std.mem.readInt(u32, header_bytes[20..24], endian);
-    const cmds_end: usize = std.math.add(usize, 32, @intCast(sizeofcmds)) catch return error.InvalidBinaryHeader;
-    if (cmds_end > header_bytes.len or cmds_end > slice_file_size) return error.InvalidBinaryHeader;
+    const hdr_buf = try a.alloc(u8, hdr.cmds_end);
+    defer a.free(hdr_buf);
+    try src.readExact(slice_off, hdr_buf);
 
     var res: InspectResult = .{};
-    var off: usize = 32;
-    var i: u32 = 0;
-    while (i < ncmds) : (i += 1) {
-        if (off + 8 > cmds_end) return error.InvalidBinaryHeader;
-        const cmd = std.mem.readInt(u32, header_bytes[off..][0..4], endian);
-        const cmdsize: usize = @intCast(std.mem.readInt(u32, header_bytes[off + 4 ..][0..4], endian));
-        if (cmdsize < 8 or off + cmdsize > cmds_end) return error.InvalidBinaryHeader;
-        const cmd_bytes = header_bytes[off .. off + cmdsize];
-
-        switch (cmd) {
+    var iter = try MachoLoadCmdIter.init(hdr_buf, hdr);
+    while (try iter.next()) |lc| {
+        const off = lc.offset;
+        const cmdsize = lc.size;
+        switch (lc.cmd) {
             LC_BUILD_VER_CMD => {
                 if (cmdsize < 24) return error.InvalidBinaryHeader;
-                const minos = decodeMachoVersion(std.mem.readInt(u32, cmd_bytes[12..16], endian));
-                res.minos = minos;
+                const minos_packed = std.mem.readInt(u32, hdr_buf[off + 12 ..][0..4], hdr.endian);
+                const mv = decodeMachoVersion(minos_packed);
+                res.minos = mv;
                 if (policy.max_minos) |max_v| {
-                    if (compareVersion(minos, max_v) == .gt) return error.MinOsExceeded;
+                    if (compareVersion(mv, max_v) == .gt) return error.MinOsExceeded;
                 }
             },
             LC_VERSION_MIN_MACOSX => {
                 if (cmdsize < 16) return error.InvalidBinaryHeader;
-                const minos = decodeMachoVersion(std.mem.readInt(u32, cmd_bytes[8..12], endian));
-                res.minos = minos;
+                const minos_packed = std.mem.readInt(u32, hdr_buf[off + 8 ..][0..4], hdr.endian);
+                const mv = decodeMachoVersion(minos_packed);
+                if (res.minos == null) res.minos = mv;
                 if (policy.max_minos) |max_v| {
-                    if (compareVersion(minos, max_v) == .gt) return error.MinOsExceeded;
+                    if (compareVersion(mv, max_v) == .gt) return error.MinOsExceeded;
                 }
             },
             LC_CODE_SIGNATURE => {
                 if (cmdsize < 16) return error.InvalidBinaryHeader;
-                const dataoff: u64 = std.mem.readInt(u32, cmd_bytes[8..12], endian);
-                const datasize: u64 = std.mem.readInt(u32, cmd_bytes[12..16], endian);
+                const dataoff = std.mem.readInt(u32, hdr_buf[off + 8 ..][0..4], hdr.endian);
+                const datasize = std.mem.readInt(u32, hdr_buf[off + 12 ..][0..4], hdr.endian);
                 const sig_end = std.math.add(u64, dataoff, datasize) catch return error.InvalidBinaryHeader;
-                if (datasize > 0 and sig_end <= slice_file_size) {
-                    res.has_code_signature = true;
-                }
+                if (datasize == 0 or sig_end > slice_size) return error.InvalidBinaryHeader;
+                res.has_code_signature = true;
             },
             LC_ID_DYLIB => {
                 if (cmdsize < 24) return error.InvalidBinaryHeader;
-                const str_off: usize = @intCast(std.mem.readInt(u32, cmd_bytes[8..12], endian));
-                const name = extractCStringInSlice(cmd_bytes, str_off) orelse return error.InvalidBinaryHeader;
-                if (!isAllowedMachoIdDylib(name)) return error.DisallowedDynamicLibPath;
+                const name_off = std.mem.readInt(u32, hdr_buf[off + 8 ..][0..4], hdr.endian);
+                if (name_off < 24 or name_off >= cmdsize) return error.InvalidBinaryHeader;
+                const path = extractCStringInSlice(hdr_buf[off .. off + cmdsize], name_off) orelse return error.InvalidBinaryHeader;
+                if (!isAllowedMachoIdDylib(path)) return error.DisallowedDynamicLibPath;
             },
             LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB => {
                 if (cmdsize < 24) return error.InvalidBinaryHeader;
-                const str_off: usize = @intCast(std.mem.readInt(u32, cmd_bytes[8..12], endian));
-                const name = extractCStringInSlice(cmd_bytes, str_off) orelse return error.InvalidBinaryHeader;
-                if (!isAllowedMachoLoadDylib(name)) return error.DisallowedDynamicLibPath;
+                const name_off = std.mem.readInt(u32, hdr_buf[off + 8 ..][0..4], hdr.endian);
+                if (name_off < 24 or name_off >= cmdsize) return error.InvalidBinaryHeader;
+                const path = extractCStringInSlice(hdr_buf[off .. off + cmdsize], name_off) orelse return error.InvalidBinaryHeader;
+                if (!isAllowedMachoLoadDylib(path)) return error.DisallowedDynamicLibPath;
             },
             LC_RPATH => {
                 if (cmdsize < 12) return error.InvalidBinaryHeader;
-                const str_off: usize = @intCast(std.mem.readInt(u32, cmd_bytes[8..12], endian));
-                const rpath = extractCStringInSlice(cmd_bytes, str_off) orelse return error.InvalidBinaryHeader;
-                if (!isAllowedMachoRpath(rpath)) return error.DisallowedRpath;
+                const path_off = std.mem.readInt(u32, hdr_buf[off + 8 ..][0..4], hdr.endian);
+                if (path_off < 12 or path_off >= cmdsize) return error.InvalidBinaryHeader;
+                const path = extractCStringInSlice(hdr_buf[off .. off + cmdsize], path_off) orelse return error.InvalidBinaryHeader;
+                if (!isAllowedMachoRpath(path)) return error.DisallowedRpath;
             },
             else => {},
         }
-        off += cmdsize;
     }
 
     if (policy.max_minos != null and res.minos == null) {
         return error.MinOsExceeded;
     }
-    if (policy.require_code_signature_on_macos_arm64 and
-        std.mem.eql(u8, policy.expected_arch, "arm64") and
-        !res.has_code_signature)
-    {
+    if (policy.require_code_signature_on_macos_arm64 and hdr.cputype == CPU_TYPE_ARM64 and !res.has_code_signature) {
         return error.MissingCodeSignature;
     }
     return res;
 }
 
+fn inspectMachoSource(a: Allocator, src: Source, policy: InspectPolicy) Error!InspectResult {
+    if (src.len() < 32) return error.InvalidBinaryHeader;
+    var lead: [8]u8 = undefined;
+    try src.readExact(0, &lead);
+    if (parseFatHeader(&lead) != null) {
+        const slices = try decodeFatTableAlloc(a, src, MAX_FAT_ARCHES);
+        defer a.free(slices);
+        const want_cpu = expectedMachoCpuType(policy.expected_arch) orelse return error.WrongOsOrArch;
+        var matched: ?InspectResult = null;
+        // Inspect EVERY slice in the fat archive so no hidden slice can smuggle
+        // non-system dylibs, bad rpaths, excessive minos, or missing arm64 signatures.
+        for (slices) |sl| {
+            if (sl.size < 32) return error.InvalidBinaryHeader;
+            const r = try inspectMachoThinSlice(a, src, sl.offset, sl.size, policy, false);
+            if (sl.cputype == want_cpu) matched = r;
+        }
+        return matched orelse error.WrongOsOrArch;
+    }
+    return inspectMachoThinSlice(a, src, 0, src.len(), policy, true);
+}
+
 const ElfLoadSeg = struct {
-    vaddr: u64,
-    memsz: u64,
     offset: u64,
+    vaddr: u64,
     filesz: u64,
 };
 
 fn vaddrToFileOffset(loads: []const ElfLoadSeg, vaddr: u64, size: u64) ?u64 {
     for (loads) |seg| {
-        if (vaddr < seg.vaddr) continue;
-        const delta = vaddr - seg.vaddr;
-        if (delta > seg.filesz) continue;
-        if (size > seg.filesz - delta) continue;
-        if (seg.offset > std.math.maxInt(u64) - delta) return null;
-        return seg.offset + delta;
+        if (vaddr >= seg.vaddr and vaddr - seg.vaddr < seg.filesz) {
+            const delta = vaddr - seg.vaddr;
+            if (size <= seg.filesz - delta) {
+                const sum, const ov = @addWithOverflow(seg.offset, delta);
+                if (ov != 0) return null;
+                return sum;
+            }
+        }
     }
     return null;
 }
 
-fn validateElfDynamicSection(
-    dyn_bytes: []const u8,
-    strtab_bytes: []const u8,
-) Error!void {
-    const count = dyn_bytes.len / 16;
+fn validateElfDynamicSection(dyn_bytes: []const u8, strtab: []const u8) Error!void {
+    const count = @min(dyn_bytes.len / 16, MAX_ELF_DYN_ENTRIES);
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        const entry = dyn_bytes[i * 16 ..][0..16];
-        const tag = std.mem.readInt(i64, entry[0..8], .little);
-        const val = std.mem.readInt(u64, entry[8..16], .little);
+        const tag = std.mem.readInt(i64, dyn_bytes[i * 16 ..][0..8], .little);
+        const val = std.mem.readInt(u64, dyn_bytes[i * 16 + 8 ..][0..8], .little);
         if (tag == DT_NULL) break;
-        switch (tag) {
-            DT_NEEDED => {
-                if (val >= strtab_bytes.len) return error.InvalidBinaryHeader;
-                const name = extractCStringInSlice(strtab_bytes, @intCast(val)) orelse return error.InvalidBinaryHeader;
-                if (!isAllowedElfNeeded(name)) return error.DisallowedDynamicLibPath;
-            },
-            DT_RPATH, DT_RUNPATH => {
-                if (val >= strtab_bytes.len) return error.InvalidBinaryHeader;
-                const raw_rpath = extractCStringInSlice(strtab_bytes, @intCast(val)) orelse return error.InvalidBinaryHeader;
-                var it = std.mem.splitScalar(u8, raw_rpath, ':');
-                while (it.next()) |seg| {
-                    if (!isAllowedElfRpathEntry(seg)) return error.DisallowedRpath;
-                }
-            },
-            else => {},
+        if (tag == DT_NEEDED) {
+            const off: usize = std.math.cast(usize, val) orelse return error.InvalidBinaryHeader;
+            const name = extractCStringInSlice(strtab, off) orelse return error.InvalidBinaryHeader;
+            if (!isAllowedElfNeeded(name)) return error.DisallowedDynamicLibPath;
+        } else if (tag == DT_RPATH or tag == DT_RUNPATH) {
+            const off: usize = std.math.cast(usize, val) orelse return error.InvalidBinaryHeader;
+            const raw = extractCStringInSlice(strtab, off) orelse return error.InvalidBinaryHeader;
+            if (raw.len == 0) return error.DisallowedRpath;
+            var it = std.mem.splitScalar(u8, raw, ':');
+            while (it.next()) |ent| {
+                if (!isAllowedElfRpathEntry(ent)) return error.DisallowedRpath;
+            }
         }
     }
 }
 
-fn inspectElfBytes(bytes: []const u8, policy: InspectPolicy) Error!InspectResult {
-    if (bytes.len < 64) return error.InvalidBinaryHeader;
-    if (!std.mem.eql(u8, bytes[0..4], "\x7fELF")) return error.WrongOsOrArch;
-    if (bytes[4] != 2 or bytes[5] != 1) return error.WrongOsOrArch; // ELF64 LE
+fn inspectElfSource(a: Allocator, src: Source, policy: InspectPolicy) Error!InspectResult {
+    if (src.len() < 64) return error.InvalidBinaryHeader;
+    var ehdr: [64]u8 = undefined;
+    try src.readExact(0, &ehdr);
+    const hdr = try parseElfHeader(&ehdr, src.len(), MAX_ELF_PHDRS);
+    if (hdr.ei_class != ELFCLASS64 or hdr.endian != .little) return error.WrongOsOrArch;
 
     const want_machine = expectedElfMachine(policy.expected_arch) orelse return error.WrongOsOrArch;
-    const e_type = std.mem.readInt(u16, bytes[16..18], .little);
-    const e_machine = std.mem.readInt(u16, bytes[18..20], .little);
-    if (e_machine != want_machine) return error.WrongOsOrArch;
-
-    const e_phoff = std.mem.readInt(u64, bytes[32..40], .little);
-    const e_phentsize = std.mem.readInt(u16, bytes[54..56], .little);
-    const e_phnum = std.mem.readInt(u16, bytes[56..58], .little);
+    if (hdr.e_machine != want_machine) return error.WrongOsOrArch;
 
     var has_pt_interp = false;
     var dyn_off: ?u64 = null;
@@ -387,126 +684,90 @@ fn inspectElfBytes(bytes: []const u8, policy: InspectPolicy) Error!InspectResult
     var loads: [MAX_ELF_PHDRS]ElfLoadSeg = undefined;
     var load_count: usize = 0;
 
-    if (e_phnum > 0) {
-        if (e_phentsize < 56 or e_phnum > MAX_ELF_PHDRS) return error.InvalidBinaryHeader;
-        const ph_total = std.math.mul(u64, e_phentsize, e_phnum) catch return error.InvalidBinaryHeader;
-        const ph_end = std.math.add(u64, e_phoff, ph_total) catch return error.InvalidBinaryHeader;
-        if (ph_end > bytes.len) return error.InvalidBinaryHeader;
+    if (hdr.phnum > 0) {
+        const ph_total = std.math.mul(u64, hdr.phentsize, hdr.phnum) catch return error.InvalidBinaryHeader;
+        if (ph_total > MAX_HEADER_BYTES) return error.InvalidBinaryHeader;
+        const ph_buf = try a.alloc(u8, @intCast(ph_total));
+        defer a.free(ph_buf);
+        try src.readExact(hdr.phoff, ph_buf);
 
         var i: usize = 0;
-        while (i < e_phnum) : (i += 1) {
-            const off: usize = @intCast(e_phoff + i * e_phentsize);
-            const ph = bytes[off .. off + 56];
+        while (i < hdr.phnum) : (i += 1) {
+            const ph = ph_buf[i * hdr.phentsize ..][0..56];
             const p_type = std.mem.readInt(u32, ph[0..4], .little);
             const p_offset = std.mem.readInt(u64, ph[8..16], .little);
             const p_vaddr = std.mem.readInt(u64, ph[16..24], .little);
             const p_filesz = std.mem.readInt(u64, ph[32..40], .little);
-            const p_memsz = std.mem.readInt(u64, ph[40..48], .little);
-            switch (p_type) {
-                PT_INTERP => has_pt_interp = true,
-                PT_LOAD => {
-                    loads[load_count] = .{
-                        .vaddr = p_vaddr,
-                        .memsz = p_memsz,
-                        .offset = p_offset,
-                        .filesz = p_filesz,
-                    };
+            if (p_type == PT_INTERP) {
+                has_pt_interp = true;
+            } else if (p_type == PT_LOAD) {
+                if (load_count < loads.len) {
+                    loads[load_count] = .{ .offset = p_offset, .vaddr = p_vaddr, .filesz = p_filesz };
                     load_count += 1;
-                },
-                PT_DYNAMIC => {
-                    dyn_off = p_offset;
-                    dyn_filesz = p_filesz;
-                },
-                else => {},
+                }
+            } else if (p_type == PT_DYNAMIC) {
+                dyn_off = p_offset;
+                dyn_filesz = p_filesz;
             }
         }
     }
 
     switch (policy.role) {
-        .shared_library => {
-            if (e_type != ET_DYN or has_pt_interp) return error.WrongBinaryRole;
-        },
         .executable => {
-            if (e_type != ET_EXEC and !(e_type == ET_DYN and has_pt_interp)) return error.WrongBinaryRole;
+            if (hdr.e_type != ET_EXEC and hdr.e_type != ET_DYN) return error.WrongBinaryRole;
+        },
+        .shared_library => {
+            if (hdr.e_type != ET_DYN or has_pt_interp) return error.WrongBinaryRole;
         },
     }
 
     if (dyn_off) |doff| {
-        const capped = @min(dyn_filesz, @as(u64, MAX_ELF_DYN_ENTRIES * 16));
-        const dend = std.math.add(u64, doff, capped) catch return error.InvalidBinaryHeader;
-        if (dend > bytes.len) return error.InvalidBinaryHeader;
-        const dyn_slice = bytes[@intCast(doff)..@intCast(dend)];
+        const dend = std.math.add(u64, doff, dyn_filesz) catch return error.InvalidBinaryHeader;
+        if (dend > src.len() or dyn_filesz > MAX_HEADER_BYTES) return error.InvalidBinaryHeader;
+        const dyn_buf = try a.alloc(u8, @intCast(dyn_filesz));
+        defer a.free(dyn_buf);
+        try src.readExact(doff, dyn_buf);
+
         var strtab_vaddr: ?u64 = null;
-        var strtab_sz: ?u64 = null;
-        var has_str_refs = false;
-        const count = dyn_slice.len / 16;
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            const entry = dyn_slice[i * 16 ..][0..16];
-            const tag = std.mem.readInt(i64, entry[0..8], .little);
-            const val = std.mem.readInt(u64, entry[8..16], .little);
+        var strsz: ?u64 = null;
+        const dcount = @min(dyn_buf.len / 16, MAX_ELF_DYN_ENTRIES);
+        var di: usize = 0;
+        while (di < dcount) : (di += 1) {
+            const tag = std.mem.readInt(i64, dyn_buf[di * 16 ..][0..8], .little);
+            const val = std.mem.readInt(u64, dyn_buf[di * 16 + 8 ..][0..8], .little);
             if (tag == DT_NULL) break;
-            switch (tag) {
-                DT_STRTAB => strtab_vaddr = val,
-                DT_STRSZ => strtab_sz = val,
-                DT_NEEDED, DT_RPATH, DT_RUNPATH => has_str_refs = true,
-                else => {},
-            }
+            if (tag == DT_STRTAB) strtab_vaddr = val;
+            if (tag == DT_STRSZ) strsz = val;
         }
-        if (has_str_refs) {
-            const sv = strtab_vaddr orelse return error.InvalidBinaryHeader;
-            const ss = strtab_sz orelse return error.InvalidBinaryHeader;
+        if (strtab_vaddr != null and strsz != null) {
+            const sv = strtab_vaddr.?;
+            const ss = strsz.?;
             if (ss == 0 or ss > MAX_ELF_STRTAB_BYTES) return error.InvalidBinaryHeader;
             const soff = vaddrToFileOffset(loads[0..load_count], sv, ss) orelse return error.InvalidBinaryHeader;
             const send = std.math.add(u64, soff, ss) catch return error.InvalidBinaryHeader;
-            if (send > bytes.len) return error.InvalidBinaryHeader;
-            try validateElfDynamicSection(dyn_slice, bytes[@intCast(soff)..@intCast(send)]);
+            if (send > src.len()) return error.InvalidBinaryHeader;
+            const str_buf = try a.alloc(u8, @intCast(ss));
+            defer a.free(str_buf);
+            try src.readExact(soff, str_buf);
+            try validateElfDynamicSection(dyn_buf, str_buf);
         }
     }
 
     return .{};
 }
 
-/// Inspects an in-memory binary buffer (used by unit tests and small buffers).
-pub fn inspectBinaryBytes(bytes: []const u8, policy: InspectPolicy) Error!InspectResult {
+pub fn inspectBinarySource(a: Allocator, src: Source, policy: InspectPolicy) Error!InspectResult {
     if (std.mem.eql(u8, policy.expected_os, "macos")) {
-        if (bytes.len < 8) return error.InvalidBinaryHeader;
-        const magic_be = std.mem.readInt(u32, bytes[0..4], .big);
-        if (magic_be == FAT_MAGIC or magic_be == FAT_MAGIC_64) {
-            const is_fat64 = (magic_be == FAT_MAGIC_64);
-            const nfat = std.mem.readInt(u32, bytes[4..8], .big);
-            if (nfat == 0 or nfat > MAX_FAT_ARCHES) return error.InvalidBinaryHeader;
-            const entry_sz: usize = if (is_fat64) 32 else 20;
-            const table_end = 8 + @as(usize, nfat) * entry_sz;
-            if (table_end > bytes.len) return error.InvalidBinaryHeader;
-            const want_cpu = expectedMachoCpuType(policy.expected_arch) orelse return error.WrongOsOrArch;
-            var matched: ?InspectResult = null;
-            var i: usize = 0;
-            while (i < nfat) : (i += 1) {
-                const eoff = 8 + i * entry_sz;
-                const cpu = std.mem.readInt(u32, bytes[eoff..][0..4], .big);
-                const s_off: u64 = if (is_fat64)
-                    std.mem.readInt(u64, bytes[eoff + 8 ..][0..8], .big)
-                else
-                    std.mem.readInt(u32, bytes[eoff + 8 ..][0..4], .big);
-                const s_size: u64 = if (is_fat64)
-                    std.mem.readInt(u64, bytes[eoff + 16 ..][0..8], .big)
-                else
-                    std.mem.readInt(u32, bytes[eoff + 12 ..][0..4], .big);
-                const s_end = std.math.add(u64, s_off, s_size) catch return error.InvalidBinaryHeader;
-                if (s_end > bytes.len) return error.InvalidBinaryHeader;
-                if (cpu == want_cpu) {
-                    matched = try inspectMachoThinHeader(bytes[@intCast(s_off)..@intCast(s_end)], s_size, policy);
-                }
-            }
-            return matched orelse error.WrongOsOrArch;
-        }
-        return inspectMachoThinHeader(bytes, bytes.len, policy);
+        return inspectMachoSource(a, src, policy);
     }
     if (std.mem.eql(u8, policy.expected_os, "linux")) {
-        return inspectElfBytes(bytes, policy);
+        return inspectElfSource(a, src, policy);
     }
     return error.WrongOsOrArch;
+}
+
+pub fn inspectBinaryBytes(a: Allocator, bytes: []const u8, policy: InspectPolicy) Error!InspectResult {
+    return inspectBinarySource(a, .{ .bytes = bytes }, policy);
 }
 
 fn mapFsErr(err: fsopen.Error) Error {
@@ -518,181 +779,6 @@ fn mapFsErr(err: fsopen.Error) Error {
     };
 }
 
-fn inspectMachoFd(a: Allocator, fd: fsopen.Fd, file_size: u64, policy: InspectPolicy) Error!InspectResult {
-    if (file_size < 32) return error.InvalidBinaryHeader;
-    var lead: [32]u8 = undefined;
-    fsopen.preadExact(fd, 0, &lead) catch |err| return mapFsErr(err);
-    const magic_be = std.mem.readInt(u32, lead[0..4], .big);
-
-    var slice_off: u64 = 0;
-    var slice_size: u64 = file_size;
-    var hdr32: [32]u8 = lead;
-
-    if (magic_be == FAT_MAGIC or magic_be == FAT_MAGIC_64) {
-        const is_fat64 = (magic_be == FAT_MAGIC_64);
-        const nfat = std.mem.readInt(u32, lead[4..8], .big);
-        if (nfat == 0 or nfat > MAX_FAT_ARCHES) return error.InvalidBinaryHeader;
-        const entry_sz: usize = if (is_fat64) 32 else 20;
-        const table_len = @as(usize, nfat) * entry_sz;
-        if (8 + table_len > file_size) return error.InvalidBinaryHeader;
-        const table = try a.alloc(u8, table_len);
-        defer a.free(table);
-        fsopen.preadExact(fd, 8, table) catch |err| return mapFsErr(err);
-
-        const want_cpu = expectedMachoCpuType(policy.expected_arch) orelse return error.WrongOsOrArch;
-        var found = false;
-        var i: usize = 0;
-        while (i < nfat) : (i += 1) {
-            const eoff = i * entry_sz;
-            const cpu = std.mem.readInt(u32, table[eoff..][0..4], .big);
-            const s_off: u64 = if (is_fat64)
-                std.mem.readInt(u64, table[eoff + 8 ..][0..8], .big)
-            else
-                std.mem.readInt(u32, table[eoff + 8 ..][0..4], .big);
-            const s_sz: u64 = if (is_fat64)
-                std.mem.readInt(u64, table[eoff + 16 ..][0..8], .big)
-            else
-                std.mem.readInt(u32, table[eoff + 12 ..][0..4], .big);
-            const s_end = std.math.add(u64, s_off, s_sz) catch return error.InvalidBinaryHeader;
-            if (s_end > file_size or s_sz < 32) return error.InvalidBinaryHeader;
-            if (cpu == want_cpu) {
-                slice_off = s_off;
-                slice_size = s_sz;
-                found = true;
-            }
-        }
-        if (!found) return error.WrongOsOrArch;
-        fsopen.preadExact(fd, slice_off, &hdr32) catch |err| return mapFsErr(err);
-    }
-
-    const magic_le = std.mem.readInt(u32, hdr32[0..4], .little);
-    const endian: std.builtin.Endian = if (magic_le == MH_MAGIC_64)
-        .little
-    else if (magic_le == MH_CIGAM_64)
-        .big
-    else
-        return error.WrongOsOrArch;
-    const sizeofcmds: u64 = std.mem.readInt(u32, hdr32[20..24], endian);
-    const total_hdr = std.math.add(u64, 32, sizeofcmds) catch return error.InvalidBinaryHeader;
-    if (total_hdr > MAX_HEADER_BYTES or total_hdr > slice_size) return error.InvalidBinaryHeader;
-    const hdr_buf = try a.alloc(u8, @intCast(total_hdr));
-    defer a.free(hdr_buf);
-    fsopen.preadExact(fd, slice_off, hdr_buf) catch |err| return mapFsErr(err);
-    return inspectMachoThinHeader(hdr_buf, slice_size, policy);
-}
-
-fn inspectElfFd(a: Allocator, fd: fsopen.Fd, file_size: u64, policy: InspectPolicy) Error!InspectResult {
-    if (file_size < 64) return error.InvalidBinaryHeader;
-    var ehdr: [64]u8 = undefined;
-    fsopen.preadExact(fd, 0, &ehdr) catch |err| return mapFsErr(err);
-    if (!std.mem.eql(u8, ehdr[0..4], "\x7fELF")) return error.WrongOsOrArch;
-    if (ehdr[4] != 2 or ehdr[5] != 1) return error.WrongOsOrArch;
-
-    const want_machine = expectedElfMachine(policy.expected_arch) orelse return error.WrongOsOrArch;
-    const e_type = std.mem.readInt(u16, ehdr[16..18], .little);
-    const e_machine = std.mem.readInt(u16, ehdr[18..20], .little);
-    if (e_machine != want_machine) return error.WrongOsOrArch;
-
-    const e_phoff = std.mem.readInt(u64, ehdr[32..40], .little);
-    const e_phentsize = std.mem.readInt(u16, ehdr[54..56], .little);
-    const e_phnum = std.mem.readInt(u16, ehdr[56..58], .little);
-
-    var has_pt_interp = false;
-    var dyn_off: ?u64 = null;
-    var dyn_filesz: u64 = 0;
-    var loads: [MAX_ELF_PHDRS]ElfLoadSeg = undefined;
-    var load_count: usize = 0;
-
-    if (e_phnum > 0) {
-        if (e_phentsize < 56 or e_phnum > MAX_ELF_PHDRS) return error.InvalidBinaryHeader;
-        const ph_total = std.math.mul(u64, e_phentsize, e_phnum) catch return error.InvalidBinaryHeader;
-        const ph_end = std.math.add(u64, e_phoff, ph_total) catch return error.InvalidBinaryHeader;
-        if (ph_end > file_size or ph_total > MAX_HEADER_BYTES) return error.InvalidBinaryHeader;
-        const ph_buf = try a.alloc(u8, @intCast(ph_total));
-        defer a.free(ph_buf);
-        fsopen.preadExact(fd, e_phoff, ph_buf) catch |err| return mapFsErr(err);
-
-        var i: usize = 0;
-        while (i < e_phnum) : (i += 1) {
-            const ph = ph_buf[i * e_phentsize ..][0..56];
-            const p_type = std.mem.readInt(u32, ph[0..4], .little);
-            const p_offset = std.mem.readInt(u64, ph[8..16], .little);
-            const p_vaddr = std.mem.readInt(u64, ph[16..24], .little);
-            const p_filesz = std.mem.readInt(u64, ph[32..40], .little);
-            const p_memsz = std.mem.readInt(u64, ph[40..48], .little);
-            switch (p_type) {
-                PT_INTERP => has_pt_interp = true,
-                PT_LOAD => {
-                    loads[load_count] = .{
-                        .vaddr = p_vaddr,
-                        .memsz = p_memsz,
-                        .offset = p_offset,
-                        .filesz = p_filesz,
-                    };
-                    load_count += 1;
-                },
-                PT_DYNAMIC => {
-                    dyn_off = p_offset;
-                    dyn_filesz = p_filesz;
-                },
-                else => {},
-            }
-        }
-    }
-
-    switch (policy.role) {
-        .shared_library => {
-            if (e_type != ET_DYN or has_pt_interp) return error.WrongBinaryRole;
-        },
-        .executable => {
-            if (e_type != ET_EXEC and !(e_type == ET_DYN and has_pt_interp)) return error.WrongBinaryRole;
-        },
-    }
-
-    if (dyn_off) |doff| {
-        const capped = @min(dyn_filesz, @as(u64, MAX_ELF_DYN_ENTRIES * 16));
-        const dend = std.math.add(u64, doff, capped) catch return error.InvalidBinaryHeader;
-        if (dend > file_size) return error.InvalidBinaryHeader;
-        const dyn_buf = try a.alloc(u8, @intCast(capped));
-        defer a.free(dyn_buf);
-        fsopen.preadExact(fd, doff, dyn_buf) catch |err| return mapFsErr(err);
-
-        var strtab_vaddr: ?u64 = null;
-        var strtab_sz: ?u64 = null;
-        var has_str_refs = false;
-        const count = dyn_buf.len / 16;
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            const entry = dyn_buf[i * 16 ..][0..16];
-            const tag = std.mem.readInt(i64, entry[0..8], .little);
-            const val = std.mem.readInt(u64, entry[8..16], .little);
-            if (tag == DT_NULL) break;
-            switch (tag) {
-                DT_STRTAB => strtab_vaddr = val,
-                DT_STRSZ => strtab_sz = val,
-                DT_NEEDED, DT_RPATH, DT_RUNPATH => has_str_refs = true,
-                else => {},
-            }
-        }
-        if (has_str_refs) {
-            const sv = strtab_vaddr orelse return error.InvalidBinaryHeader;
-            const ss = strtab_sz orelse return error.InvalidBinaryHeader;
-            if (ss == 0 or ss > MAX_ELF_STRTAB_BYTES) return error.InvalidBinaryHeader;
-            const soff = vaddrToFileOffset(loads[0..load_count], sv, ss) orelse return error.InvalidBinaryHeader;
-            const send = std.math.add(u64, soff, ss) catch return error.InvalidBinaryHeader;
-            if (send > file_size) return error.InvalidBinaryHeader;
-            const str_buf = try a.alloc(u8, @intCast(ss));
-            defer a.free(str_buf);
-            fsopen.preadExact(fd, soff, str_buf) catch |err| return mapFsErr(err);
-            try validateElfDynamicSection(dyn_buf, str_buf);
-        }
-    }
-
-    return .{};
-}
-
-const MAX_BINARY_FILE_BYTES: usize = 1024 * 1024 * 1024;
-
 /// Opens `rel_path` beneath `dir_fd` with `fsopen` (`O_NOFOLLOW`, regular-file verified)
 /// and runs bounded Mach-O / ELF inspection without loading the entire binary into memory.
 pub fn inspectBinaryFile(
@@ -703,22 +789,15 @@ pub fn inspectBinaryFile(
 ) Error!InspectResult {
     var f = fsopen.openFile(a, dir_fd, rel_path, .{ .source = .project, .max_bytes = MAX_BINARY_FILE_BYTES }) catch |err| return mapFsErr(err);
     defer f.close();
-
-    if (std.mem.eql(u8, policy.expected_os, "macos")) {
-        return inspectMachoFd(a, f.fd, f.size, policy);
-    }
-    if (std.mem.eql(u8, policy.expected_os, "linux")) {
-        return inspectElfFd(a, f.fd, f.size, policy);
-    }
-    return error.WrongOsOrArch;
+    return inspectBinarySource(a, .{ .fd = .{ .fd = f.fd, .size = f.size } }, policy);
 }
 
 // =============================================================================
-// Synthetic binary builders & unit tests
+// Synthetic binary builders & unit tests (all reject tests exercise inspectBinaryFile)
 // =============================================================================
 
-const TestBuilders = struct {
-    fn buildSyntheticMachoAlloc(
+pub const TestBuilders = struct {
+    pub fn buildSyntheticMachoAlloc(
         a: Allocator,
         cputype: u32,
         filetype: u32,
@@ -780,8 +859,9 @@ const TestBuilders = struct {
         }
 
         const sig_payload_len: usize = if (include_codesig) 16 else 0;
+        const cmds_len_with_sig = cmds.items.len + (if (include_codesig) @as(usize, 16) else 0);
+        const sig_off: u32 = @intCast(32 + cmds_len_with_sig);
         if (include_codesig) {
-            const sig_off: u32 = @intCast(32 + cmds.items.len + 16);
             var b: [16]u8 = @splat(0);
             std.mem.writeInt(u32, b[0..4], LC_CODE_SIGNATURE, .little);
             std.mem.writeInt(u32, b[4..8], 16, .little);
@@ -803,11 +883,31 @@ const TestBuilders = struct {
         return out;
     }
 
-    fn buildSyntheticElf64Alloc(
+    fn buildSyntheticFatAlloc(a: Allocator, slices: []const struct { cpu: u32, data: []const u8 }) ![]u8 {
+        const hdr_len = 8 + slices.len * 20;
+        var total = hdr_len;
+        for (slices) |s| total += s.data.len;
+        const out = try a.alloc(u8, total);
+        @memset(out, 0);
+        std.mem.writeInt(u32, out[0..4], FAT_MAGIC, .big);
+        std.mem.writeInt(u32, out[4..8], @intCast(slices.len), .big);
+        var cur: usize = hdr_len;
+        for (slices, 0..) |s, i| {
+            const eoff = 8 + i * 20;
+            std.mem.writeInt(u32, out[eoff..][0..4], s.cpu, .big);
+            std.mem.writeInt(u32, out[eoff + 8 ..][0..4], @intCast(cur), .big);
+            std.mem.writeInt(u32, out[eoff + 12 ..][0..4], @intCast(s.data.len), .big);
+            @memcpy(out[cur .. cur + s.data.len], s.data);
+            cur += s.data.len;
+        }
+        return out;
+    }
+
+    fn buildSyntheticElfAlloc(
         a: Allocator,
         e_type: u16,
         e_machine: u16,
-        has_interp: bool,
+        include_interp: bool,
         needed: []const []const u8,
         runpath: ?[]const u8,
     ) ![]u8 {
@@ -815,94 +915,119 @@ const TestBuilders = struct {
         defer strtab.deinit(a);
         try strtab.append(a, 0);
 
-        var needed_offs: std.ArrayListUnmanaged(u64) = .empty;
-        defer needed_offs.deinit(a);
+        var dyn_tags: std.ArrayListUnmanaged(struct { tag: i64, val: u64 }) = .empty;
+        defer dyn_tags.deinit(a);
         for (needed) |n| {
-            try needed_offs.append(a, strtab.items.len);
+            const off = strtab.items.len;
             try strtab.appendSlice(a, n);
             try strtab.append(a, 0);
+            try dyn_tags.append(a, .{ .tag = DT_NEEDED, .val = off });
         }
-        var runpath_off: ?u64 = null;
         if (runpath) |rp| {
-            runpath_off = strtab.items.len;
+            const off = strtab.items.len;
             try strtab.appendSlice(a, rp);
             try strtab.append(a, 0);
+            try dyn_tags.append(a, .{ .tag = DT_RUNPATH, .val = off });
         }
 
-        const phnum: u16 = if (has_interp) 3 else 2;
-        const ph_start: usize = 64;
-        const dyn_start: usize = ph_start + phnum * 56;
-        const dyn_count: usize = needed_offs.items.len + (if (runpath_off != null) @as(usize, 1) else 0) + 3;
-        const dyn_len: usize = dyn_count * 16;
-        const str_start: usize = dyn_start + dyn_len;
-        const total: usize = str_start + strtab.items.len;
+        const phnum: u16 = if (include_interp) 3 else 2;
+        const phoff: u64 = 64;
+        const dyn_off: u64 = phoff + @as(u64, phnum) * 56;
+        const dyn_entries = dyn_tags.items.len + 3; // + STRTAB, STRSZ, NULL
+        const dyn_size: u64 = dyn_entries * 16;
+        const str_off: u64 = dyn_off + dyn_size;
+        const total: usize = @intCast(str_off + strtab.items.len);
 
         const out = try a.alloc(u8, total);
         @memset(out, 0);
-        @memcpy(out[0..4], "\x7fELF");
-        out[4] = 2;
-        out[5] = 1;
+        @memcpy(out[0..4], ELF_MAGIC);
+        out[4] = ELFCLASS64;
+        out[5] = ELFDATA2LSB;
+        out[6] = 1;
         std.mem.writeInt(u16, out[16..18], e_type, .little);
         std.mem.writeInt(u16, out[18..20], e_machine, .little);
-        std.mem.writeInt(u64, out[32..40], ph_start, .little);
+        std.mem.writeInt(u64, out[32..40], phoff, .little);
         std.mem.writeInt(u16, out[54..56], 56, .little);
         std.mem.writeInt(u16, out[56..58], phnum, .little);
 
-        const load_vaddr: u64 = 0x10000;
-        const ph0 = out[ph_start..][0..56];
-        std.mem.writeInt(u32, ph0[0..4], PT_LOAD, .little);
-        std.mem.writeInt(u64, ph0[8..16], 0, .little);
-        std.mem.writeInt(u64, ph0[16..24], load_vaddr, .little);
-        std.mem.writeInt(u64, ph0[32..40], total, .little);
-        std.mem.writeInt(u64, ph0[40..48], total, .little);
-
-        const ph1 = out[ph_start + 56 ..][0..56];
-        std.mem.writeInt(u32, ph1[0..4], PT_DYNAMIC, .little);
-        std.mem.writeInt(u64, ph1[8..16], dyn_start, .little);
-        std.mem.writeInt(u64, ph1[16..24], load_vaddr + dyn_start, .little);
-        std.mem.writeInt(u64, ph1[32..40], dyn_len, .little);
-        std.mem.writeInt(u64, ph1[40..48], dyn_len, .little);
-
-        if (has_interp) {
-            const ph2 = out[ph_start + 112 ..][0..56];
-            std.mem.writeInt(u32, ph2[0..4], PT_INTERP, .little);
+        var pi: usize = 0;
+        {
+            const p = out[@intCast(phoff + pi * 56) ..][0..56];
+            std.mem.writeInt(u32, p[0..4], PT_LOAD, .little);
+            std.mem.writeInt(u64, p[8..16], 0, .little);
+            std.mem.writeInt(u64, p[16..24], 0, .little);
+            std.mem.writeInt(u64, p[32..40], total, .little);
+            std.mem.writeInt(u64, p[40..48], total, .little);
+            pi += 1;
+        }
+        {
+            const p = out[@intCast(phoff + pi * 56) ..][0..56];
+            std.mem.writeInt(u32, p[0..4], PT_DYNAMIC, .little);
+            std.mem.writeInt(u64, p[8..16], dyn_off, .little);
+            std.mem.writeInt(u64, p[16..24], dyn_off, .little);
+            std.mem.writeInt(u64, p[32..40], dyn_size, .little);
+            std.mem.writeInt(u64, p[40..48], dyn_size, .little);
+            pi += 1;
+        }
+        if (include_interp) {
+            const p = out[@intCast(phoff + pi * 56) ..][0..56];
+            std.mem.writeInt(u32, p[0..4], PT_INTERP, .little);
+            std.mem.writeInt(u64, p[8..16], 0, .little);
+            std.mem.writeInt(u64, p[32..40], 1, .little);
         }
 
-        var d_idx: usize = 0;
-        const writeDyn = struct {
-            fn put(buf: []u8, base: usize, idx: *usize, tag: i64, val: u64) void {
-                const p = buf[base + idx.* * 16 ..][0..16];
-                std.mem.writeInt(i64, p[0..8], tag, .little);
-                std.mem.writeInt(u64, p[8..16], val, .little);
-                idx.* += 1;
-            }
-        }.put;
-
-        writeDyn(out, dyn_start, &d_idx, DT_STRTAB, load_vaddr + str_start);
-        writeDyn(out, dyn_start, &d_idx, DT_STRSZ, strtab.items.len);
-        for (needed_offs.items) |no| writeDyn(out, dyn_start, &d_idx, DT_NEEDED, no);
-        if (runpath_off) |ro| writeDyn(out, dyn_start, &d_idx, DT_RUNPATH, ro);
-        writeDyn(out, dyn_start, &d_idx, DT_NULL, 0);
-
-        @memcpy(out[str_start..][0..strtab.items.len], strtab.items);
+        var dpos: usize = @intCast(dyn_off);
+        std.mem.writeInt(i64, out[dpos..][0..8], DT_STRTAB, .little);
+        std.mem.writeInt(u64, out[dpos + 8 ..][0..8], str_off, .little);
+        dpos += 16;
+        std.mem.writeInt(i64, out[dpos..][0..8], DT_STRSZ, .little);
+        std.mem.writeInt(u64, out[dpos + 8 ..][0..8], strtab.items.len, .little);
+        dpos += 16;
+        for (dyn_tags.items) |dt| {
+            std.mem.writeInt(i64, out[dpos..][0..8], dt.tag, .little);
+            std.mem.writeInt(u64, out[dpos + 8 ..][0..8], dt.val, .little);
+            dpos += 16;
+        }
+        std.mem.writeInt(i64, out[dpos..][0..8], DT_NULL, .little);
+        std.mem.writeInt(u64, out[dpos + 8 ..][0..8], 0, .little);
+        @memcpy(out[@intCast(str_off)..], strtab.items);
         return out;
+    }
+
+    fn writeAndInspect(
+        a: Allocator,
+        dir_fd: fsopen.Fd,
+        name: []const u8,
+        data: []const u8,
+        policy: InspectPolicy,
+    ) Error!InspectResult {
+        fsopen.replaceFile(a, dir_fd, name, data, .{ .source = .project, .max_bytes = 0 }) catch |err| return switch (err) {
+            fsopen.Error.OutOfMemory => error.OutOfMemory,
+            else => error.IoFailed,
+        };
+        return inspectBinaryFile(a, dir_fd, name, policy);
     }
 };
 
-test "binary_inspect (#1641): parseVersion and compareVersion numeric ordering" {
-    try std.testing.expectEqual(@as(?VersionTriple, .{ .major = 15, .minor = 0, .patch = 0 }), parseVersion("15.0"));
-    try std.testing.expectEqual(@as(?VersionTriple, .{ .major = 26, .minor = 2, .patch = 1 }), parseVersion("26.2.1"));
-    try std.testing.expectEqual(@as(?VersionTriple, .{ .major = 26, .minor = 0, .patch = 0 }), parseVersion("26"));
-    try std.testing.expectEqual(@as(?VersionTriple, null), parseVersion(""));
-    try std.testing.expectEqual(@as(?VersionTriple, null), parseVersion("26.2.0.1"));
-    try std.testing.expectEqual(@as(?VersionTriple, null), parseVersion("26.x"));
-    try std.testing.expectEqual(@as(?VersionTriple, null), parseVersion("26."));
-    try std.testing.expectEqual(std.math.Order.gt, compareVersion(parseVersion("15.10").?, parseVersion("15.2").?));
-    try std.testing.expectEqual(std.math.Order.lt, compareVersion(parseVersion("15.9").?, parseVersion("26.2").?));
+test "binary_inspect: parseVersion and compareVersion numeric dotted tuples" {
+    const v15 = parseVersion("15.0").?;
+    const v15_2 = parseVersion("15.2").?;
+    const v26_2 = parseVersion("26.2").?;
+    const v26_10 = parseVersion("26.10").?;
+    try std.testing.expectEqual(std.math.Order.lt, compareVersion(v15, v15_2));
+    try std.testing.expectEqual(std.math.Order.lt, compareVersion(v15_2, v26_2));
+    try std.testing.expectEqual(std.math.Order.lt, compareVersion(v26_2, v26_10));
+    try std.testing.expectEqual(std.math.Order.eq, compareVersion(parseVersion("15").?, v15));
+    try std.testing.expect(parseVersion("") == null);
+    try std.testing.expect(parseVersion("15..0") == null);
+    try std.testing.expect(parseVersion("15.0.0.1") == null);
+    try std.testing.expect(parseVersion("15.0-beta") == null);
 }
 
-test "binary_inspect (#1641): Mach-O arm64 dylib & exec validation (minos, LC_CODE_SIGNATURE, dylib paths)" {
+test "binary_inspect: inspectBinaryFile accepts clean Mach-O dylib/exec and rejects every violation" {
     const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
 
     const good_dylib = try TestBuilders.buildSyntheticMachoAlloc(
         a,
@@ -916,32 +1041,33 @@ test "binary_inspect (#1641): Mach-O arm64 dylib & exec validation (minos, LC_CO
     );
     defer a.free(good_dylib);
 
-    const ok_res = try inspectBinaryBytes(good_dylib, .{
+    const dylib_pol: InspectPolicy = .{
         .expected_os = "macos",
         .expected_arch = "arm64",
         .role = .shared_library,
         .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
-    });
-    try std.testing.expect(ok_res.has_code_signature);
-    try std.testing.expectEqual(@as(?VersionTriple, .{ .major = 15, .minor = 0, .patch = 0 }), ok_res.minos);
+    };
+    const r = try TestBuilders.writeAndInspect(a, tmp.dir.handle, "good.dylib", good_dylib, dylib_pol);
+    try std.testing.expect(r.has_code_signature);
+    try std.testing.expectEqual(@as(u32, 15), r.minos.?.major);
 
-    // Wrong role (dylib passed as executable).
-    try std.testing.expectError(error.WrongBinaryRole, inspectBinaryBytes(good_dylib, .{
+    // Wrong role (executable policy against MH_DYLIB)
+    try std.testing.expectError(error.WrongBinaryRole, TestBuilders.writeAndInspect(a, tmp.dir.handle, "role.dylib", good_dylib, .{
         .expected_os = "macos",
         .expected_arch = "arm64",
         .role = .executable,
         .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
     }));
 
-    // Wrong arch (arm64 passed as x86_64).
-    try std.testing.expectError(error.WrongOsOrArch, inspectBinaryBytes(good_dylib, .{
+    // Wrong arch (x86_64 policy against arm64 binary)
+    try std.testing.expectError(error.WrongOsOrArch, TestBuilders.writeAndInspect(a, tmp.dir.handle, "arch.dylib", good_dylib, .{
         .expected_os = "macos",
         .expected_arch = "x86_64",
         .role = .shared_library,
         .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
     }));
 
-    // minos > max_minos refused (26.2 dylib against macOS 15.0 host/min_os).
+    // Excessive minos (26.2 > 15.0)
     const high_minos = try TestBuilders.buildSyntheticMachoAlloc(
         a,
         CPU_TYPE_ARM64,
@@ -953,15 +1079,10 @@ test "binary_inspect (#1641): Mach-O arm64 dylib & exec validation (minos, LC_CO
         &.{},
     );
     defer a.free(high_minos);
-    try std.testing.expectError(error.MinOsExceeded, inspectBinaryBytes(high_minos, .{
-        .expected_os = "macos",
-        .expected_arch = "arm64",
-        .role = .shared_library,
-        .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
-    }));
+    try std.testing.expectError(error.MinOsExceeded, TestBuilders.writeAndInspect(a, tmp.dir.handle, "himinos.dylib", high_minos, dylib_pol));
 
-    // Unsigned arm64 Mach-O refused under D1.
-    const unsigned_arm64 = try TestBuilders.buildSyntheticMachoAlloc(
+    // Missing LC_CODE_SIGNATURE on macOS arm64
+    const unsigned = try TestBuilders.buildSyntheticMachoAlloc(
         a,
         CPU_TYPE_ARM64,
         MH_EXECUTE,
@@ -971,53 +1092,43 @@ test "binary_inspect (#1641): Mach-O arm64 dylib & exec validation (minos, LC_CO
         &.{"/usr/lib/libSystem.B.dylib"},
         &.{},
     );
-    defer a.free(unsigned_arm64);
-    try std.testing.expectError(error.MissingCodeSignature, inspectBinaryBytes(unsigned_arm64, .{
+    defer a.free(unsigned);
+    try std.testing.expectError(error.MissingCodeSignature, TestBuilders.writeAndInspect(a, tmp.dir.handle, "unsigned", unsigned, .{
         .expected_os = "macos",
         .expected_arch = "arm64",
         .role = .executable,
         .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
     }));
 
-    // Non-system /opt/homebrew dylib refused.
-    const brew_dep = try TestBuilders.buildSyntheticMachoAlloc(
+    // Forbidden Homebrew dylib load path
+    const bad_dep = try TestBuilders.buildSyntheticMachoAlloc(
         a,
         CPU_TYPE_ARM64,
-        MH_EXECUTE,
+        MH_DYLIB,
         .{ .major = 15, .minor = 0, .patch = 0 },
         true,
-        null,
-        &.{"/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib"},
+        "@rpath/libfoo.dylib",
+        &.{"/opt/homebrew/lib/libfoo.dylib"},
         &.{},
     );
-    defer a.free(brew_dep);
-    try std.testing.expectError(error.DisallowedDynamicLibPath, inspectBinaryBytes(brew_dep, .{
-        .expected_os = "macos",
-        .expected_arch = "arm64",
-        .role = .executable,
-        .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
-    }));
+    defer a.free(bad_dep);
+    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "baddep.dylib", bad_dep, dylib_pol));
 
-    // Builder home path in LC_ID_DYLIB refused.
+    // Forbidden absolute LC_ID_DYLIB
     const bad_id = try TestBuilders.buildSyntheticMachoAlloc(
         a,
         CPU_TYPE_ARM64,
         MH_DYLIB,
         .{ .major = 15, .minor = 0, .patch = 0 },
         true,
-        "/Users/builder/out/libquickmetal.dylib",
+        "/Users/builder/libfoo.dylib",
         &.{"/usr/lib/libSystem.B.dylib"},
         &.{},
     );
     defer a.free(bad_id);
-    try std.testing.expectError(error.DisallowedDynamicLibPath, inspectBinaryBytes(bad_id, .{
-        .expected_os = "macos",
-        .expected_arch = "arm64",
-        .role = .shared_library,
-        .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
-    }));
+    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "badid.dylib", bad_id, dylib_pol));
 
-    // Absolute LC_RPATH refused.
+    // Forbidden absolute LC_RPATH
     const bad_rpath = try TestBuilders.buildSyntheticMachoAlloc(
         a,
         CPU_TYPE_ARM64,
@@ -1029,7 +1140,7 @@ test "binary_inspect (#1641): Mach-O arm64 dylib & exec validation (minos, LC_CO
         &.{"/opt/homebrew/lib"},
     );
     defer a.free(bad_rpath);
-    try std.testing.expectError(error.DisallowedRpath, inspectBinaryBytes(bad_rpath, .{
+    try std.testing.expectError(error.DisallowedRpath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "badrpath", bad_rpath, .{
         .expected_os = "macos",
         .expected_arch = "arm64",
         .role = .executable,
@@ -1037,57 +1148,143 @@ test "binary_inspect (#1641): Mach-O arm64 dylib & exec validation (minos, LC_CO
     }));
 }
 
-test "binary_inspect (#1641): ELF64 exec/so role and DT_NEEDED/DT_RUNPATH validation" {
+test "binary_inspect: Fat Mach-O checks every slice (accepts clean multi-slice, rejects poisoned non-host slice)" {
     const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
 
-    const good_so = try TestBuilders.buildSyntheticElf64Alloc(a, ET_DYN, EM_X86_64, false, &.{ "libc.so.6", "libm.so.6" }, "$ORIGIN");
-    defer a.free(good_so);
-    _ = try inspectBinaryBytes(good_so, .{ .expected_os = "linux", .expected_arch = "x86_64", .role = .shared_library });
-    try std.testing.expectError(error.WrongBinaryRole, inspectBinaryBytes(good_so, .{ .expected_os = "linux", .expected_arch = "x86_64", .role = .executable }));
-
-    const good_pie = try TestBuilders.buildSyntheticElf64Alloc(a, ET_DYN, EM_AARCH64, true, &.{"libc.so.6"}, null);
-    defer a.free(good_pie);
-    _ = try inspectBinaryBytes(good_pie, .{ .expected_os = "linux", .expected_arch = "arm64", .role = .executable });
-    try std.testing.expectError(error.WrongBinaryRole, inspectBinaryBytes(good_pie, .{ .expected_os = "linux", .expected_arch = "arm64", .role = .shared_library }));
-
-    const bad_needed = try TestBuilders.buildSyntheticElf64Alloc(a, ET_DYN, EM_X86_64, false, &.{"/home/builder/libfoo.so"}, null);
-    defer a.free(bad_needed);
-    try std.testing.expectError(error.DisallowedDynamicLibPath, inspectBinaryBytes(bad_needed, .{ .expected_os = "linux", .expected_arch = "x86_64", .role = .shared_library }));
-
-    const bad_runpath = try TestBuilders.buildSyntheticElf64Alloc(a, ET_DYN, EM_X86_64, false, &.{"libc.so.6"}, "/opt/custom/lib");
-    defer a.free(bad_runpath);
-    try std.testing.expectError(error.DisallowedRpath, inspectBinaryBytes(bad_runpath, .{ .expected_os = "linux", .expected_arch = "x86_64", .role = .shared_library }));
-}
-
-test "error-path: inspectBinaryBytes, inspectBinaryFile, TestBuilders.buildSyntheticMachoAlloc, TestBuilders.buildSyntheticElf64Alloc" {
-    const a = std.testing.allocator;
-    const tmp_dir_z = try fsopen.makeTempDir(a, "/tmp", "qpk-bi-ep-");
-    defer a.free(tmp_dir_z);
-    defer fsopen.deleteRelTreeBestEffort(a, tmp_dir_z);
-
-    var td = try fsopen.openDir(a, fsopen.CWD, tmp_dir_z, .{ .source = .typed, .max_bytes = 0 });
-    defer td.close();
-
-    const good_dylib = try TestBuilders.buildSyntheticMachoAlloc(
+    const arm64_ok = try TestBuilders.buildSyntheticMachoAlloc(
         a,
         CPU_TYPE_ARM64,
         MH_DYLIB,
         .{ .major = 15, .minor = 0, .patch = 0 },
         true,
-        "@rpath/libdemo.dylib",
+        "@rpath/libok.dylib",
         &.{"/usr/lib/libSystem.B.dylib"},
         &.{},
     );
-    defer a.free(good_dylib);
-    try fsopen.replaceFile(a, td.fd, "libdemo.dylib", good_dylib, .{ .source = .project, .max_bytes = 0 });
+    defer a.free(arm64_ok);
+    const x64_ok = try TestBuilders.buildSyntheticMachoAlloc(
+        a,
+        CPU_TYPE_X86_64,
+        MH_DYLIB,
+        .{ .major = 15, .minor = 0, .patch = 0 },
+        false,
+        "@rpath/libok.dylib",
+        &.{"/usr/lib/libSystem.B.dylib"},
+        &.{},
+    );
+    defer a.free(x64_ok);
+    const x64_poison = try TestBuilders.buildSyntheticMachoAlloc(
+        a,
+        CPU_TYPE_X86_64,
+        MH_DYLIB,
+        .{ .major = 15, .minor = 0, .patch = 0 },
+        false,
+        "@rpath/libok.dylib",
+        &.{"/opt/homebrew/lib/libevil.dylib"},
+        &.{},
+    );
+    defer a.free(x64_poison);
 
-    const good_elf = try TestBuilders.buildSyntheticElf64Alloc(a, ET_DYN, EM_X86_64, false, &.{"libc.so.6"}, "$ORIGIN");
+    const fat_ok = try TestBuilders.buildSyntheticFatAlloc(a, &.{
+        .{ .cpu = CPU_TYPE_ARM64, .data = arm64_ok },
+        .{ .cpu = CPU_TYPE_X86_64, .data = x64_ok },
+    });
+    defer a.free(fat_ok);
+
+    const fat_poison = try TestBuilders.buildSyntheticFatAlloc(a, &.{
+        .{ .cpu = CPU_TYPE_ARM64, .data = arm64_ok },
+        .{ .cpu = CPU_TYPE_X86_64, .data = x64_poison },
+    });
+    defer a.free(fat_poison);
+
+    const pol: InspectPolicy = .{
+        .expected_os = "macos",
+        .expected_arch = "arm64",
+        .role = .shared_library,
+        .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
+    };
+    _ = try TestBuilders.writeAndInspect(a, tmp.dir.handle, "fat_ok.dylib", fat_ok, pol);
+    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "fat_poison.dylib", fat_poison, pol));
+
+    // Malformed / truncated fat and Mach-O inputs
+    try std.testing.expectError(error.InvalidBinaryHeader, TestBuilders.writeAndInspect(a, tmp.dir.handle, "trunc", "short", pol));
+    var bad_fat: [32]u8 = @splat(0);
+    std.mem.writeInt(u32, bad_fat[0..4], FAT_MAGIC, .big);
+    std.mem.writeInt(u32, bad_fat[4..8], 99, .big); // > MAX_FAT_ARCHES
+    try std.testing.expectError(error.InvalidBinaryHeader, TestBuilders.writeAndInspect(a, tmp.dir.handle, "badfat", &bad_fat, pol));
+}
+
+test "binary_inspect: inspectBinaryFile validates ELF64 role, DT_NEEDED, DT_RUNPATH (including empty segment), and rejects malformed" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const good_elf = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_X86_64, false, &.{ "libc.so.6", "libm.so.6" }, "$ORIGIN");
     defer a.free(good_elf);
-    try fsopen.replaceFile(a, td.fd, "libdemo.so", good_elf, .{ .source = .project, .max_bytes = 0 });
+    _ = try TestBuilders.writeAndInspect(a, tmp.dir.handle, "good.so", good_elf, .{
+        .expected_os = "linux",
+        .expected_arch = "x86_64",
+        .role = .shared_library,
+    });
+
+    // PIE executable (ET_DYN + PT_INTERP) rejected as shared_library, accepted as executable
+    const pie_exec = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_AARCH64, true, &.{"libc.so.6"}, null);
+    defer a.free(pie_exec);
+    _ = try TestBuilders.writeAndInspect(a, tmp.dir.handle, "pie_ok", pie_exec, .{
+        .expected_os = "linux",
+        .expected_arch = "arm64",
+        .role = .executable,
+    });
+    try std.testing.expectError(error.WrongBinaryRole, TestBuilders.writeAndInspect(a, tmp.dir.handle, "pie_as_so", pie_exec, .{
+        .expected_os = "linux",
+        .expected_arch = "arm64",
+        .role = .shared_library,
+    }));
+
+    // Wrong arch (arm64 policy vs x86_64 binary)
+    try std.testing.expectError(error.WrongOsOrArch, TestBuilders.writeAndInspect(a, tmp.dir.handle, "elf_wrong_arch", good_elf, .{
+        .expected_os = "linux",
+        .expected_arch = "arm64",
+        .role = .shared_library,
+    }));
+
+    // Forbidden DT_NEEDED absolute path
+    const bad_needed = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_X86_64, false, &.{"/home/builder/libfoo.so"}, null);
+    defer a.free(bad_needed);
+    try std.testing.expectError(error.DisallowedDynamicLibPath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "bad_needed.so", bad_needed, .{
+        .expected_os = "linux",
+        .expected_arch = "x86_64",
+        .role = .shared_library,
+    }));
+
+    // Forbidden DT_RUNPATH absolute path
+    const bad_runpath = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_X86_64, false, &.{"libc.so.6"}, "/opt/custom/lib");
+    defer a.free(bad_runpath);
+    try std.testing.expectError(error.DisallowedRpath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "bad_rp.so", bad_runpath, .{
+        .expected_os = "linux",
+        .expected_arch = "x86_64",
+        .role = .shared_library,
+    }));
+
+    // Empty rpath entry (`$ORIGIN:` -> POSIX CWD `.`) must be refused!
+    const empty_seg_rp = try TestBuilders.buildSyntheticElfAlloc(a, ET_DYN, EM_X86_64, false, &.{"libc.so.6"}, "$ORIGIN:");
+    defer a.free(empty_seg_rp);
+    try std.testing.expectError(error.DisallowedRpath, TestBuilders.writeAndInspect(a, tmp.dir.handle, "empty_rp.so", empty_seg_rp, .{
+        .expected_os = "linux",
+        .expected_arch = "x86_64",
+        .role = .shared_library,
+    }));
+}
+
+test "error-path: decodeFatTableAlloc, parseMacho64Header, parseElfHeader, inspectBinarySource, inspectBinaryBytes, inspectBinaryFile, TestBuilders.buildSyntheticMachoAlloc, TestBuilders.buildSyntheticFatAlloc, TestBuilders.buildSyntheticElfAlloc, TestBuilders.writeAndInspect" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
 
     const runs = try qsgate.run(struct {
-        fn body(alloc: Allocator, dir_fd: fsopen.Fd, macho_bytes: []const u8) !void {
-            const m_tmp = try TestBuilders.buildSyntheticMachoAlloc(
+        fn body(alloc: Allocator, dir_fd: fsopen.Fd) !void {
+            const m_bytes = try TestBuilders.buildSyntheticMachoAlloc(
                 alloc,
                 CPU_TYPE_ARM64,
                 MH_DYLIB,
@@ -1097,27 +1294,56 @@ test "error-path: inspectBinaryBytes, inspectBinaryFile, TestBuilders.buildSynth
                 &.{"/usr/lib/libSystem.B.dylib"},
                 &.{"@loader_path"},
             );
-            defer alloc.free(m_tmp);
-            const e_tmp = try TestBuilders.buildSyntheticElf64Alloc(alloc, ET_DYN, EM_X86_64, false, &.{"libc.so.6"}, "$ORIGIN");
-            defer alloc.free(e_tmp);
-            _ = try inspectBinaryBytes(macho_bytes, .{
+            defer alloc.free(m_bytes);
+            const f_bytes = try TestBuilders.buildSyntheticFatAlloc(alloc, &.{
+                .{ .cpu = CPU_TYPE_ARM64, .data = m_bytes },
+            });
+            defer alloc.free(f_bytes);
+            const e_bytes = try TestBuilders.buildSyntheticElfAlloc(alloc, ET_DYN, EM_X86_64, false, &.{"libc.so.6"}, "$ORIGIN");
+            defer alloc.free(e_bytes);
+
+            const slices = try decodeFatTableAlloc(alloc, .{ .bytes = f_bytes }, MAX_FAT_ARCHES);
+            defer alloc.free(slices);
+            _ = try parseMacho64Header(m_bytes, m_bytes.len);
+            _ = try parseElfHeader(e_bytes, e_bytes.len, MAX_ELF_PHDRS);
+            try std.testing.expect(isValidMachoSharedLib(m_bytes, MAX_FAT_ARCHES));
+            try std.testing.expect(isValidMachoSharedLib(f_bytes, MAX_FAT_ARCHES));
+            try std.testing.expect(isValidElfSharedLib(e_bytes, MAX_ELF_PHDRS));
+            _ = try inspectBinaryBytes(alloc, m_bytes, .{
                 .expected_os = "macos",
                 .expected_arch = "arm64",
                 .role = .shared_library,
                 .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
             });
-            _ = try inspectBinaryFile(alloc, dir_fd, "libdemo.dylib", .{
-                .expected_os = "macos",
-                .expected_arch = "arm64",
-                .role = .shared_library,
-                .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
-            });
-            _ = try inspectBinaryFile(alloc, dir_fd, "libdemo.so", .{
+            _ = try inspectBinarySource(alloc, .{ .bytes = e_bytes }, .{
                 .expected_os = "linux",
                 .expected_arch = "x86_64",
                 .role = .shared_library,
             });
+            _ = try TestBuilders.writeAndInspect(alloc, dir_fd, "demo.dylib", m_bytes, .{
+                .expected_os = "macos",
+                .expected_arch = "arm64",
+                .role = .shared_library,
+                .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
+            });
+            _ = try TestBuilders.writeAndInspect(alloc, dir_fd, "demo.fat", f_bytes, .{
+                .expected_os = "macos",
+                .expected_arch = "arm64",
+                .role = .shared_library,
+                .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
+            });
+            _ = try TestBuilders.writeAndInspect(alloc, dir_fd, "demo.so", e_bytes, .{
+                .expected_os = "linux",
+                .expected_arch = "x86_64",
+                .role = .shared_library,
+            });
+            _ = try inspectBinaryFile(alloc, dir_fd, "demo.dylib", .{
+                .expected_os = "macos",
+                .expected_arch = "arm64",
+                .role = .shared_library,
+                .max_minos = .{ .major = 15, .minor = 0, .patch = 0 },
+            });
         }
-    }.body, .{ td.fd, good_dylib });
-    try std.testing.expect(runs >= 2);
+    }.body, .{tmp.dir.handle});
+    try std.testing.expect(runs >= 4);
 }
