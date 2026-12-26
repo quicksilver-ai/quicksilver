@@ -477,7 +477,11 @@ pub const IndexRule = struct {
 };
 
 /// The sizes behind the last `ElementLimitExceeded` on this thread, for the message.
-pub const LimitRefusal = struct { count: u64, limit: u64 };
+pub const LimitRefusal = struct {
+    count: u64,
+    limit: u64,
+    unit: enum { elements, weight_bytes } = .elements,
+};
 threadlocal var last_limit_refusal: ?LimitRefusal = null;
 
 pub fn takeLimitRefusal() ?LimitRefusal {
@@ -487,8 +491,12 @@ pub fn takeLimitRefusal() ?LimitRefusal {
 
 /// Refuses a count that the kernel cannot index, and keeps both numbers for the message.
 pub fn checkCount(count: u64, limit: u64) error{ElementLimitExceeded}!void {
-    if (count <= limit) return;
-    last_limit_refusal = .{ .count = count, .limit = limit };
+    return checkLimit(.{ .count = count, .limit = limit });
+}
+
+pub fn checkLimit(r: LimitRefusal) error{ElementLimitExceeded}!void {
+    if (r.count <= r.limit) return;
+    last_limit_refusal = r;
     return error.ElementLimitExceeded;
 }
 

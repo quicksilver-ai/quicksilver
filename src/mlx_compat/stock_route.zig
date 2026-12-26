@@ -1708,6 +1708,13 @@ pub const QmmPlan = struct {
     /// `qmm_splitk_nax` copies an x whose offset is not a multiple of 8 (`quantized.cpp:1572-1592`, non-f32 only).
     copy_x: bool,
     kernel_name: KernelName,
+    /// The largest weight matrix the kernel can use (`maxWeightBytes`).
+    max_weight_bytes: u64 = std.math.maxInt(u64),
+
+    fn checkWeight(self: QmmPlan, n: i32, k: i32) ext.Error!void {
+        const bytes = @as(u64, @intCast(n)) * @as(u64, @intCast(k)) * self.bits / 8;
+        return op_contract.checkLimit(.{ .count = bytes, .limit = self.max_weight_bytes, .unit = .weight_bytes });
+    }
 
     pub fn isQvmSplitK(self: QmmPlan) bool {
         return !self.transpose and self.split_k > 1;
@@ -2538,7 +2545,27 @@ pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
 /// Stock MLX 0.33.0 `QuantizedMatmul::eval_gpu` route: composes `chooseQmm` (pure MLX decision)
 /// and `mapQmmChoice` (vendored kernel availability).
 pub fn routeQmm(call: QmmCall) QmmRoute {
-    return mapQmmChoice(call, chooseQmm(call));
+    const choice = chooseQmm(call);
+    var route = mapQmmChoice(call, choice);
+    switch (route) {
+        .stock => |*plan| plan.max_weight_bytes = maxWeightBytes(choice),
+        .unavailable => {},
+    }
+    return route;
+}
+
+/// #1666: `qmv_wide` and the `qmm_t` family compute the byte offset of a weight row in `int`
+/// (`quantized.h:939, 1173`, `quantized_nax.h:965, 1144, 2354`, and the same lines of the fp files).
+/// Past 2^31 bytes it is negative, and the kernel reads in front of the weight without an error.
+fn maxWeightBytes(choice: MlxQmmChoice) u64 {
+    return switch (choice) {
+        .qmv_wide, .qmm_t, .qmm_t_nax, .qmm_t_splitk, .qmm_t_nax_splitk, .qmm_int_nax => 1 << 31,
+        // Right past 2^31 bytes in the GPU test. qmv_nax and qmv_mma compute the offset in `int64_t`.
+        .qmv_fast, .qmv_nax, .qmv_mma => std.math.maxInt(u64),
+        // Not measured. qmv_quad (K of 64 or 128) and qmv have the `int` product of qmv_fast, and
+        // the kernels without transpose step through the rows with a pointer.
+        .qmv_quad, .qmv, .qmm_n_nax, .qmm_n, .qvm, .qvm_splitk, .unsupported => std.math.maxInt(u64),
+    };
 }
 
 /// `qmv_mma` with the tensor units (`quantized.cpp:728-809`): wk 8, bn 32 (f16/bf16 only).
@@ -3794,6 +3821,7 @@ pub fn encodeQmmIntNax(
     k: i32,
 ) ext.Error!void {
     if (!plan.is_int_nax or n <= 0 or k <= 0) return ext.Error.InvalidShape;
+    try plan.checkWeight(n, k);
     const m = std.math.cast(i32, m_rows) orelse return ext.Error.InvalidShape;
     const n_u: u32 = @intCast(n);
     const k_u: u32 = @intCast(k);
@@ -3917,6 +3945,7 @@ pub fn encodeQmm(
     k: i32,
 ) ext.Error!void {
     if (n <= 0 or k <= 0) return ext.Error.InvalidShape;
+    try plan.checkWeight(n, k);
     const m = std.math.cast(i32, m_rows) orelse return ext.Error.InvalidShape;
     const split_k: i32 = @intCast(plan.split_k);
     const dst = if (plan.split_k > 1) partials orelse return ext.Error.InvalidShape else y_out;
