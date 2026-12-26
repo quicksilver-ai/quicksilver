@@ -87,7 +87,7 @@ qpk inspect --format md > BINDINGS.md
 qpk inspect zig-out/lib/libquickdevice.dylib --header packages/quickdevice/include/quickdevice.h --format md > QUICKDEVICE_ABI.md
 ```
 
-- `qpk inspect` parses Mach-O 64-bit (including Universal/Fat) and ELF 64-bit symbol tables directly in pure Zig, pairs every exported symbol with its signature and doc comment from `package.header` / `--header` (recursively following local `#include "..."`), recognizes standard Quicksilver entrypoints (`qs_engine_plugin_init_v2`, `qs_engine_register_model`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, `qs_ext_shutdown`), and reports undocumented exports and header-only declarations.
+- `qpk inspect` parses Mach-O 64-bit (including Universal/Fat) and ELF 64-bit symbol tables directly in pure Zig, pairs every exported symbol with its signature and doc comment from `package.header` / `--header` (recursively following local `#include "..."`), recognizes standard Quicksilver entrypoints (`qs_engine_plugin_init_v2`, `qs_engine_options_schema_v1`, `qs_engine_register_model`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, `qs_ext_shutdown`), and reports undocumented exports and header-only declarations.
 - For packages with strict last-error contracts (`libquickdevice`, `libquicksilver`), also run `zig build cabi-audit`.
 
 ## 5. Core Engineering Invariants
