@@ -590,9 +590,10 @@ class CiPathRouterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "repo"
             env = _init_git_repo(repo)
-            (repo / "src" / "mlx_compat").mkdir(parents=True)
+            (repo / "src").mkdir()
+            (repo / "packages" / "quickmlx" / "src").mkdir(parents=True)
             (repo / "scripts" / "abi").mkdir(parents=True)
-            (repo / "src" / "mlx_compat" / "exports.zig").write_text(
+            (repo / "packages" / "quickmlx" / "src" / "exports.zig").write_text(
                 'pub const exports = .{ "mlx_fast_scaled_dot_product_attention", "mlx_softmax_axis" };\n',
                 encoding="utf-8",
             )
@@ -865,14 +866,14 @@ class CiPathRouterTests(unittest.TestCase):
     def test_17_edited_mlx_exports_go_straight_to_parity_exports_or_fail_closed(self) -> None:
         # Regression test for PR #1436 review finding: editing mlx_maximum, mlx_minimum,
         # mlx_cumsum_axis, mlx_cumprod_axis, mlx_linspace_endpoint, or an unmapped mlx_*
-        # helper in src/mlx_compat/mlx.zig MUST either include that exact export in
+        # helper in packages/quickmlx/src/mlx.zig MUST either include that exact export in
         # parity_exports or fail closed to full (never misroute to another family).
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "repo"
             env = _init_git_repo(repo)
-            (repo / "src" / "mlx_compat").mkdir(parents=True)
+            (repo / "packages" / "quickmlx" / "src").mkdir(parents=True)
             (repo / "scripts" / "abi").mkdir(parents=True)
-            (repo / "src" / "mlx_compat" / "exports.zig").write_text(
+            (repo / "packages" / "quickmlx" / "src" / "exports.zig").write_text(
                 'pub const exports = .{\n'
                 '  "mlx_maximum",\n'
                 '  "mlx_minimum",\n'
@@ -901,7 +902,7 @@ class CiPathRouterTests(unittest.TestCase):
                 "pub fn mlx_fast_gated_delta_update() i32 { return 1; }\n"
                 "pub fn mlx_no_rows_export() i32 { return 1; }\n"
             )
-            (repo / "src" / "mlx_compat" / "mlx.zig").write_text(base_mlx, encoding="utf-8")
+            (repo / "packages" / "quickmlx" / "src" / "mlx.zig").write_text(base_mlx, encoding="utf-8")
             base_sha = _commit_all(repo, "base", env)
 
             # 1. Mutant in mlx_maximum (5 -> 6): MUST include mlx_maximum in parity_exports!
@@ -914,7 +915,7 @@ class CiPathRouterTests(unittest.TestCase):
                 ("pub fn mlx_linspace_endpoint() i32 { return 1; }", "pub fn mlx_linspace_endpoint() i32 { return 2; }", "mlx_linspace"),
             ]:
                 with self.subTest(want_exp=want_exp):
-                    (repo / "src" / "mlx_compat" / "mlx.zig").write_text(
+                    (repo / "packages" / "quickmlx" / "src" / "mlx.zig").write_text(
                         base_mlx.replace(old_line, new_line, 1), encoding="utf-8"
                     )
                     head_sha = _commit_all(repo, f"edit {want_exp}", env)
@@ -934,7 +935,7 @@ class CiPathRouterTests(unittest.TestCase):
                 ("pub fn mlx_no_rows_export() i32 { return 1; }", "pub fn mlx_no_rows_export() i32 { return 2; }"),
             ]:
                 with self.subTest(case=old_line):
-                    (repo / "src" / "mlx_compat" / "mlx.zig").write_text(
+                    (repo / "packages" / "quickmlx" / "src" / "mlx.zig").write_text(
                         base_mlx.replace(old_line, new_line, 1), encoding="utf-8"
                     )
                     head_sha = _commit_all(repo, "edit unmapped", env)
@@ -990,16 +991,16 @@ class CiPathRouterTests(unittest.TestCase):
             "packages/groups/ops/kernels/qs_mlx_copy.metal",
             "packages/groups/ops/kernels/qs_mlx_random.metal",
             "packages/groups/ops/kernels/qs_mlx_sort.metal",
-            "src/mlx_compat/stock_binary.zig",
-            "src/mlx_compat/stock_unary.zig",
-            "src/mlx_compat/stock_reduce.zig",
+            "packages/quickmlx/src/stock_binary.zig",
+            "packages/quickmlx/src/stock_unary.zig",
+            "packages/quickmlx/src/stock_reduce.zig",
         ):
             with self.subTest(unmapped_k=unmapped_k):
                 p_unk_k = self._decide([unmapped_k])
                 self.assertEqual(p_unk_k["parity_scope"], "full", p_unk_k)
 
         # Runtime/residency PR -> runs tsan-linux, skips quickpack/fsopen/mg1.
-        p_rt = self._decide(["src/residency_hold_tests.zig", "src/mlx_compat/mlx.zig"])
+        p_rt = self._decide(["src/residency_hold_tests.zig", "packages/quickmlx/src/mlx.zig"])
         self.assertTrue(p_rt["run_linux_tsan"], p_rt)
         self.assertFalse(p_rt["run_linux_quickpack"], p_rt)
         self.assertFalse(p_rt["run_linux_fsopen"], p_rt)

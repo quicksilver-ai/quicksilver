@@ -8,9 +8,9 @@ pub const rows = [_]Row{
     .{
         .id = "RT-1",
         .added_by = "runtime-lifetime-777",
-        .scope = &.{"src/mlx_compat/mlx.zig"},
+        .scope = &.{"packages/quickmlx/src/mlx.zig"},
         .owners = &.{
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "RuntimeOwner" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "RuntimeOwner" },
         },
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{
@@ -31,10 +31,10 @@ pub const rows = [_]Row{
         .added_by = "runtime-epoch-id-1317",
         .scope = &.{ "src/", "packages/" },
         .owners = &.{
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "RuntimeEpoch" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "AtomicRuntimeEpoch" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "ActiveStream" },
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "slice_a_test" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "RuntimeEpoch" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "AtomicRuntimeEpoch" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "ActiveStream" },
+            .{ .path = "packages/quickmlx/src/mlx.zig", .decl = "slice_a_test" },
         },
         .include_tests = false,
         .rule = .{ .names_only_in_owners = .{
@@ -95,7 +95,7 @@ test "RT-1 confines RuntimeOwner gate and TLS lease internals to RuntimeOwner (#
             \\pub fn caller() u64 { return RuntimeOwner.ok(); }
             \\
         ;
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", good, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", good, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
@@ -118,7 +118,7 @@ test "RT-1 confines RuntimeOwner gate and TLS lease internals to RuntimeOwner (#
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", bc.body, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", bc.body, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "RT-1", 2, 22, "leak");
         try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, bc.name) != null);
@@ -132,7 +132,7 @@ test "RT-1 confines RuntimeOwner gate and TLS lease internals to RuntimeOwner (#
         var r: zc.Report = .{};
         defer r.deinit(a);
         const renamed = "const RuntimeOwnerRenamed = struct { var x: u32 = 0; };\n";
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", renamed, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", renamed, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "ZC-SCOPE", 1, 1, null);
         try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "RuntimeOwner") != null);
@@ -173,7 +173,7 @@ test "RT-2 confines RuntimeEpoch opening and raw-u64 epoch stream operations to 
         defer st.deinit(a);
         var r: zc.Report = .{};
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", owner_stubs ++ "pub fn caller(e: RuntimeEpoch) bool { return e.eql(e); }\n", &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", owner_stubs ++ "pub fn caller(e: RuntimeEpoch) bool { return e.eql(e); }\n", &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
@@ -201,7 +201,7 @@ test "RT-2 confines RuntimeEpoch opening and raw-u64 epoch stream operations to 
         defer r.deinit(a);
         const src_code = try std.fmt.allocPrint(a, "{s}fn leak(st: anytype, e: RuntimeEpoch) void {{ {s} }}\n", .{ owner_stubs, bc.stmt });
         defer a.free(src_code);
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", src_code, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", src_code, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
         try std.testing.expectEqualStrings("RT-2", r.findings.items[0].row_id);
@@ -221,7 +221,7 @@ test "RT-2 confines RuntimeEpoch opening and raw-u64 epoch stream operations to 
             \\pub const slice_a_test = struct {};
             \\
         ;
-        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", renamed, &test_rows, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/quickmlx/src/mlx.zig", renamed, &test_rows, NO_ALLOW, &st, &r);
         try st.finalize(a, &test_rows, NO_ALLOW, &r);
         try expectSingleFinding(&r, "ZC-SCOPE", 1, 1, null);
         try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "RuntimeEpoch") != null);

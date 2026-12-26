@@ -34,7 +34,7 @@ None. The file compiles the kernels for the group sizes 32, 64 and 128 and for 2
 
 ## Dispatch
 
-`chooseQmm` in `src/mlx_compat/stock_route.zig` picks the kernel, and `encodeQmm` starts it. The unit is `kg_gather_quantized_qmm_f32_nax`.
+`chooseQmm` in `packages/quickmlx/src/stock_route.zig` picks the kernel, and `encodeQmm` starts it. The unit is `kg_gather_quantized_qmm_f32_nax`.
 
 | Kernel | Used for | Threadgroups | Threads in one |
 |---|---|---|---|

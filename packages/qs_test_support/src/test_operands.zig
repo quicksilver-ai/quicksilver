@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const op_contract = @import("op_contract");
 
 pub const MAX_DIMS: usize = op_contract.MAX_DIMS;
@@ -159,19 +160,19 @@ fn floatBits(dt: qs.DType, vals: []const f32) ![]u16 {
 
 /// A packed `mlx_array` with the given values, for tests whose expected result is written out by hand.
 /// complex64 takes two floats per element.
-pub fn mlxValues(vals: []const f32, shape: []const c_int, dt: qs.mlx.mlx_dtype) qs.mlx.mlx_array {
+pub fn mlxValues(vals: []const f32, shape: []const c_int, dt: quickmlx.mlx.mlx_dtype) quickmlx.mlx.mlx_array {
     std.debug.assert(dt == .float32 or dt == .complex64);
-    return qs.mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), dt);
+    return quickmlx.mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), dt);
 }
 
 /// `mlxValues` for float64, which only CPU streams compute.
-pub fn mlxValuesF64(vals: []const f64, shape: []const c_int) qs.mlx.mlx_array {
-    return qs.mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), .float64);
+pub fn mlxValuesF64(vals: []const f64, shape: []const c_int) quickmlx.mlx.mlx_array {
+    return quickmlx.mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), .float64);
 }
 
 /// A packed `mlx_array` with the given elements of any dtype. An empty shape gives a 0-D array.
-pub fn mlxElements(comptime T: type, vals: []const T, shape: []const c_int, dt: qs.mlx.mlx_dtype) qs.mlx.mlx_array {
-    return qs.mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), dt);
+pub fn mlxElements(comptime T: type, vals: []const T, shape: []const c_int, dt: quickmlx.mlx.mlx_dtype) quickmlx.mlx.mlx_array {
+    return quickmlx.mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), dt);
 }
 
 pub fn allocOut(ctx: *qs.Context, shape: []const i32, dt: qs.DType) !OwnedTensor {
@@ -771,7 +772,7 @@ fn fillInputSentinel(raw: []u8, dt: qs.DType) void {
     }
 }
 
-fn toMlxDType(dt: qs.DType) Error!qs.mlx.mlx_dtype {
+fn toMlxDType(dt: qs.DType) Error!quickmlx.mlx.mlx_dtype {
     return switch (dt) {
         .bool_ => .bool_,
         .uint8 => .uint8,
@@ -1007,7 +1008,7 @@ pub const Operand = struct {
     tensor: qs.Tensor,
     gpu_buf: ?qs.Buffer = null,
     cpu_buf: ?[]align(16) u8 = null,
-    mlx_arr: ?qs.mlx.mlx_array = null,
+    mlx_arr: ?quickmlx.mlx.mlx_array = null,
     pad_expected: []u8,
     is_logical: []bool,
     checked: bool = false,
@@ -1405,7 +1406,7 @@ pub const Operand = struct {
     }
 
     fn deinitInternal(self: *Operand, allocator: std.mem.Allocator) void {
-        if (self.mlx_arr) |arr| _ = qs.mlx.mlx_array_free(arr);
+        if (self.mlx_arr) |arr| _ = quickmlx.mlx.mlx_array_free(arr);
         if (self.gpu_buf) |*b| b.deinit();
         if (self.cpu_buf) |cb| allocator.free(cb);
         allocator.free(self.pad_expected);
@@ -1846,20 +1847,20 @@ pub const Case = struct {
             const total_elems = op.layout.total_bytes / eb;
             const offset_elems = op.layout.byte_offset / eb;
             const flat_shape = [_]c_int{@intCast(total_elems)};
-            const flat = qs.mlx.mlx_array_new_data(op.rawBytes().ptr, &flat_shape, 1, mlx_dt);
+            const flat = quickmlx.mlx.mlx_array_new_data(op.rawBytes().ptr, &flat_shape, 1, mlx_dt);
             if (flat.ctx == null) return Error.MlxCreateFailed;
-            defer _ = qs.mlx.mlx_array_free(flat);
+            defer _ = quickmlx.mlx.mlx_array_free(flat);
 
             var c_shape: [MAX_DIMS]c_int = @splat(0);
             for (0..op.layout.ndim) |i| c_shape[i] = @intCast(op.layout.shape[i]);
-            const stream = qs.mlx.mlx_default_gpu_stream_new();
-            defer _ = qs.mlx.mlx_stream_free(stream);
-            var copy = qs.mlx.mlx_array_new();
-            defer _ = qs.mlx.mlx_array_free(copy);
-            if (opts.gpu_writable and qs.mlx.mlx_copy(&copy, flat, stream) != 0) return Error.MlxCreateFailed;
+            const stream = quickmlx.mlx.mlx_default_gpu_stream_new();
+            defer _ = quickmlx.mlx.mlx_stream_free(stream);
+            var copy = quickmlx.mlx.mlx_array_new();
+            defer _ = quickmlx.mlx.mlx_array_free(copy);
+            if (opts.gpu_writable and quickmlx.mlx.mlx_copy(&copy, flat, stream) != 0) return Error.MlxCreateFailed;
             const root = if (opts.gpu_writable) copy else flat;
-            var view = qs.mlx.mlx_array_new();
-            const rc = qs.mlx.mlx_as_strided(
+            var view = quickmlx.mlx.mlx_array_new();
+            const rc = quickmlx.mlx.mlx_as_strided(
                 &view,
                 root,
                 &c_shape,
@@ -1892,14 +1893,14 @@ pub const Case = struct {
             const total_elems = op.layout.total_bytes / eb;
             const offset_elems = op.layout.byte_offset / eb;
             const flat_shape = [_]c_int{@intCast(total_elems)};
-            const flat = qs.mlx.mlx_array_new_data(op.rawBytes().ptr, &flat_shape, 1, mlx_dt);
+            const flat = quickmlx.mlx.mlx_array_new_data(op.rawBytes().ptr, &flat_shape, 1, mlx_dt);
             if (flat.ctx == null) return Error.MlxCreateFailed;
-            defer _ = qs.mlx.mlx_array_free(flat);
+            defer _ = quickmlx.mlx.mlx_array_free(flat);
 
-            const stream = qs.mlx.mlx_default_gpu_stream_new();
-            defer _ = qs.mlx.mlx_stream_free(stream);
-            var view = qs.mlx.mlx_array_new();
-            const rc = qs.mlx.mlx_as_strided(&view, flat, null, 0, null, 0, offset_elems, stream);
+            const stream = quickmlx.mlx.mlx_default_gpu_stream_new();
+            defer _ = quickmlx.mlx.mlx_stream_free(stream);
+            var view = quickmlx.mlx.mlx_array_new();
+            const rc = quickmlx.mlx.mlx_as_strided(&view, flat, null, 0, null, 0, offset_elems, stream);
             if (rc != 0 or view.ctx == null) return Error.MlxCreateFailed;
             op.mlx_arr = view;
         }
@@ -1926,7 +1927,7 @@ pub const Case = struct {
         const op = try self.allocOperand(name, .mlx_input, dt, &.{1}, .packed_no_contract, 1);
         if (self.ctx != null) {
             const mlx_dt = try toMlxDType(dt);
-            const arr = qs.mlx.mlx_array_new_data(op.rawBytes().ptr, &c_shape, @intCast(shape.len), mlx_dt);
+            const arr = quickmlx.mlx.mlx_array_new_data(op.rawBytes().ptr, &c_shape, @intCast(shape.len), mlx_dt);
             if (arr.ctx == null) return Error.MlxCreateFailed;
             op.mlx_arr = arr;
         }

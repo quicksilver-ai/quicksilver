@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Generate layout parity forms and case tables for every array-taking mlx_* export (#1484).
 
-For every array-taking export in src/mlx_compat/exports.zig, generates 12 parity rows:
+For every array-taking export in packages/quickmlx/src/exports.zig, generates 12 parity rows:
   6 input layouts: sliced (step 2), transposed, reversed (negative stride), offset, empty, broadcast
   x 2 execution modes: direct and compiled (inside mlx_compile / mlx_closure_apply)
 
-Every other export in src/mlx_compat/exports.zig must be explicitly classified in
+Every other export in packages/quickmlx/src/exports.zig must be explicitly classified in
 NON_INPUT_EXPORTS so `--check` fails closed whenever a new mlx_* export is added.
 
 Usage:
@@ -21,7 +21,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-EXPORTS_ZIG = ROOT / 'src/mlx_compat/exports.zig'
+EXPORTS_ZIG = ROOT / 'packages/quickmlx/src/exports.zig'
 CASES_DIR = HERE / 'cases'
 FORMS_DIR = HERE / 'forms'
 
@@ -29,7 +29,7 @@ LAYOUT_NAMES = ('sliced', 'transposed', 'reversed', 'offset', 'empty', 'broadcas
 MODE_NAMES = ('direct', 'compiled')
 
 # Exports that do not take an array operand to transform (or are lifecycle/infra/creation-only).
-# Kept exhaustive against src/mlx_compat/exports.zig so adding any new export requires deciding
+# Kept exhaustive against packages/quickmlx/src/exports.zig so adding any new export requires deciding
 # whether it belongs in OP_SPECS or here.
 NON_INPUT_EXPORTS: dict[str, str] = {
     # Array lifecycle, scalar accessors, metadata, and string formatting.

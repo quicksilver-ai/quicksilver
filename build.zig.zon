@@ -24,6 +24,7 @@
         "packages/quickengine",
         "packages/quickformats",
         "packages/quickllm",
+        "packages/quickmlx",
         "packages/quickpack",
         "packages/quickquant",
         "packages/quickserve",

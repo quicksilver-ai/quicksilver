@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
@@ -2105,7 +2106,7 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
 }
 
 test "gpu: #562 D1 custom kernel compiles .mlx_safe under both fast_lossless and mlx math orders" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     defer qs.types.setMathOrder(null);
 
     const s = m.mlx_default_gpu_stream_new();
@@ -2193,7 +2194,7 @@ test "gpu: #562 D1 custom kernel compiles .mlx_safe under both fast_lossless and
 }
 
 test "gpu: a custom kernel's init_value fills every output dtype, with and without threads (#1484)" {
-    const m = qs.mlx;
+    const m = quickmlx.mlx;
     const s = m.gpuStream();
     const in_names = m.mlx_vector_string_new_data(&[_]?[*:0]const u8{"inp"}, 1);
     defer _ = m.mlx_vector_string_free(in_names);
@@ -2362,7 +2363,7 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
 }
 
 test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO cleanly with zero runtime JIT" {
-    const pw = qs.mlx.prewarm;
+    const pw = quickmlx.mlx.prewarm;
     const precompiled = @import("precompiled_metallibs");
 
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -2409,8 +2410,8 @@ test "gpu: #1477 prewarm schedule compiles every eligible unit and hot PSO clean
 }
 
 test "gpu: #1477 concurrent foreground mlx ops + background prewarm + immediate shutdown race test" {
-    const pw = qs.mlx.prewarm;
-    const m = qs.mlx;
+    const pw = quickmlx.mlx.prewarm;
+    const m = quickmlx.mlx;
 
     // Ensure clean start and cleanup across cycles.
     m.shutdown();
@@ -2452,7 +2453,7 @@ test "gpu: #1477 concurrent foreground mlx ops + background prewarm + immediate 
 /// `Device`, so any worker still counted here has already released its lease and cannot touch the
 /// torn-down runtime (it is strictly between `lease.release()` or `sleepBriefMs(1)` and thread exit).
 fn waitPrewarmWorkersQuiesced() void {
-    const pw = qs.mlx.prewarm;
+    const pw = quickmlx.mlx.prewarm;
     var spins: usize = 0;
     while (pw.activeWorkerCount() > 0 and spins < 500) : (spins += 1) {
         var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
@@ -2461,8 +2462,8 @@ fn waitPrewarmWorkersQuiesced() void {
 }
 
 test "gpu: #1477 runtime lease and CPU-only ops never start background prewarm; warmed bf16 ops hit cache with 0 new compiles" {
-    const pw = qs.mlx.prewarm;
-    const m = qs.mlx;
+    const pw = quickmlx.mlx.prewarm;
+    const m = quickmlx.mlx;
 
     m.shutdown();
     waitPrewarmWorkersQuiesced();
