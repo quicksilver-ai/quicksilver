@@ -2959,7 +2959,7 @@ test "gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs
         defer dev.deinit();
         try common.requireRecordedHostFamily(
             dev.info,
-            "gpu_tests.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0",
+            "src.gpu_tests.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0",
         );
     }
 

@@ -22,6 +22,19 @@ RUNNER = REPO_ROOT / "scripts" / "ci" / "run-gpu-tests.py"
 FIXTURE_ZIG = REPO_ROOT / "scripts" / "ci" / "gpu-test-runner-fixture.zig"
 TEST_RUNNER_ZIG = REPO_ROOT / "scripts" / "ci" / "gpu_test_runner.zig"
 
+# Zig names a test by the path of its file below the test root, gpu_tests.zig at the top of the repository:
+# `src.gpu_tests.<area>.test.<name>` is in src/gpu_tests/<area>.zig.
+GPU_TEST_NAME_RE = re.compile(r"(src\.gpu_tests\.\w+|packages\.(?:\w+\.)+test\.gpu\.\w+)\.test\.(.+)")
+
+
+def gpu_test_source(full_name: str) -> tuple[pathlib.Path, str]:
+    """The file and the name in it of a GPU test."""
+    m = GPU_TEST_NAME_RE.fullmatch(full_name)
+    if m is None:
+        raise AssertionError(f"not a GPU test name: {full_name}")
+    return REPO_ROOT / (m.group(1).replace(".", "/") + ".zig"), m.group(2)
+
+
 MOCK_SERVER_TEMPLATE = """#!/usr/bin/env python3
 import os, struct, sys, time
 
@@ -369,18 +382,13 @@ class RunGpuTestsUnit(unittest.TestCase):
             seen.add(line)
             entries.append(line)
         self.assertGreater(len(entries), 0)
-        # Zig names a test by its file: `gpu_tests.test.<name>` is in src/gpu_tests.zig and
-        # `gpu_tests.<area>.test.<name>` is in src/gpu_tests/<area>.zig.
         for entry in entries:
-            module, sep, test_name = entry.partition(".test.")
-            parts = module.split(".")
-            self.assertTrue(sep and parts[0] == "gpu_tests" and len(parts) <= 2, f"unexpected prefix: {entry}")
-            src_path = REPO_ROOT / "src" / ("/".join(parts) + ".zig")
+            src_path, test_name = gpu_test_source(entry)
             self.assertTrue(src_path.is_file(), f"allow-list entry names no file: {entry}")
             gpu_tests_src = src_path.read_text(encoding="utf-8")
             self.assertIn(f'test "{test_name}"', gpu_tests_src, f"stale allow-list entry: {entry}")
 
-        # Reverse check: every GPU test in src/gpu_tests.zig's imported modules that unconditionally
+        # Reverse check: every GPU test in gpu_tests.zig's imported modules that unconditionally
         # skips on non-NAX hardware (via `try [common.]requireNax(<ctx>.info, ...)` or
         # `if (!<ctx>.supportsNax()) return error.SkipZigTest`) must be registered in either
         # src/gpu_tests_skip_allowlist.txt or scripts/abi/parity-host-dependent.tsv, otherwise
@@ -393,8 +401,9 @@ class RunGpuTestsUnit(unittest.TestCase):
             REPO_ROOT / "scripts" / "abi" / "parity-host-dependent.tsv"
         )
         allowed_all = seen | host_dep_entries
-        gpu_root = (REPO_ROOT / "src" / "gpu_tests.zig").read_text(encoding="utf-8")
-        imported_files = re.findall(r'@import\("gpu_tests/([^"]+)"\)', gpu_root)
+        gpu_root = (REPO_ROOT / "gpu_tests.zig").read_text(encoding="utf-8")
+        imported_files = re.findall(r'@import\("([^"]+\.zig)"\)', gpu_root)
+        self.assertGreater(len(imported_files), 20)
         test_hdr_re = re.compile(r'(?m)^test\s+"([^"]+)"\s*\{')
         nax_skip_re = re.compile(
             r'try\s+(?:common\.)?requireNax\([^,]*\.info\b'
@@ -402,14 +411,14 @@ class RunGpuTestsUnit(unittest.TestCase):
         )
         unlisted_nax_skips: list[str] = []
         for fname in imported_files:
-            area = pathlib.Path(fname).stem
-            src = (REPO_ROOT / "src" / "gpu_tests" / fname).read_text(encoding="utf-8")
+            module = fname.removesuffix(".zig").replace("/", ".")
+            src = (REPO_ROOT / fname).read_text(encoding="utf-8")
             matches = list(test_hdr_re.finditer(src))
             for idx, m in enumerate(matches):
                 end = matches[idx + 1].start() if idx + 1 < len(matches) else len(src)
                 body = src[m.start():end]
                 if nax_skip_re.search(body):
-                    full_name = f"gpu_tests.{area}.test.{m.group(1)}"
+                    full_name = f"{module}.test.{m.group(1)}"
                     if full_name not in allowed_all:
                         unlisted_nax_skips.append(full_name)
         self.assertEqual(
@@ -559,25 +568,22 @@ class RunGpuTestsUnit(unittest.TestCase):
         self.assertEqual(mac_body.count("QS_TEST_HIDE_NAX"), 1)
 
         expected_required = {
-            "gpu_tests.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent",
-            "gpu_tests.runtime.test.gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0",
-            "gpu_tests.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)",
-            "gpu_tests.runtime.test.gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs",
-            "gpu_tests.runtime.test.gpu: #875 live encoder qs_ck dispatch refused under verify mode",
-            "gpu_tests.runtime.test.gpu: #875 MPP tensor<device const half> compile probe",
-            "gpu_tests.residency.test.gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared cast escape fails verify mode",
-            "gpu_tests.residency.test.gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)",
-            "gpu_tests.residency.test.gpu: NativeGraph replay of a verified custom kernel, then eager operations (#1341)",
+            "src.gpu_tests.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent",
+            "src.gpu_tests.runtime.test.gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0",
+            "src.gpu_tests.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)",
+            "src.gpu_tests.runtime.test.gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs",
+            "src.gpu_tests.runtime.test.gpu: #875 live encoder qs_ck dispatch refused under verify mode",
+            "src.gpu_tests.runtime.test.gpu: #875 MPP tensor<device const half> compile probe",
+            "src.gpu_tests.residency.test.gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared cast escape fails verify mode",
+            "src.gpu_tests.residency.test.gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)",
+            "src.gpu_tests.residency.test.gpu: NativeGraph replay of a verified custom kernel, then eager operations (#1341)",
         }
         self.assertTrue(
             expected_required.issubset(set(req_tests)),
             f"ci.yml --require-test missing expected verify tests: {sorted(expected_required - set(req_tests))}",
         )
         for entry in req_tests:
-            module, sep, test_name = entry.partition(".test.")
-            parts = module.split(".")
-            self.assertTrue(sep and parts[0] == "gpu_tests" and len(parts) <= 2, f"unexpected prefix: {entry}")
-            src_path = REPO_ROOT / "src" / ("/".join(parts) + ".zig")
+            src_path, test_name = gpu_test_source(entry)
             self.assertTrue(src_path.is_file(), f"required test names no file: {entry}")
             self.assertIn(f'test "{test_name}"', src_path.read_text(encoding="utf-8"), f"stale required test: {entry}")
 
@@ -669,17 +675,17 @@ class RunGpuTestsUnit(unittest.TestCase):
         mock = write_mock_binary(
             self.td,
             "mock-hd",
-            ["gpu_tests.sdpa.test.a", "gpu_tests.sdpa.test.hd_skip", "gpu_tests.sdpa.test.allow_skip"],
+            ["src.gpu_tests.sdpa.test.a", "src.gpu_tests.sdpa.test.hd_skip", "src.gpu_tests.sdpa.test.allow_skip"],
             [(0, 0, 0), (2, 0, 0), (2, 0, 0)],
         )
         allow = self.td / "allow.txt"
-        allow.write_text("gpu_tests.sdpa.test.allow_skip\n", encoding="utf-8")
+        allow.write_text("src.gpu_tests.sdpa.test.allow_skip\n", encoding="utf-8")
         tsv = self.td / "hd.tsv"
         tsv.write_text(
             "# comment\n"
             "kind\tid\tdevice\tremover\n"
             "parity\tmlx_log2\tApple Paravirtual device\t#919\n"
-            "gpu_test\tgpu_tests.sdpa.test.hd_skip\tM5\t#667\n",
+            "gpu_test\tsrc.gpu_tests.sdpa.test.hd_skip\tM5\t#667\n",
             encoding="utf-8",
         )
         res = self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(tsv))
@@ -697,7 +703,7 @@ class RunGpuTestsUnit(unittest.TestCase):
 
         # Overlap between --allowlist and --host-dependent-tsv must fail closed (rc 2).
         allow_dup = self.td / "allow-dup.txt"
-        allow_dup.write_text("gpu_tests.sdpa.test.hd_skip\n", encoding="utf-8")
+        allow_dup.write_text("src.gpu_tests.sdpa.test.hd_skip\n", encoding="utf-8")
         res_ov = self._run("--binary", str(mock), "--allowlist", str(allow_dup), "--host-dependent-tsv", str(tsv))
         self.assertEqual(res_ov.returncode, 2)
         self.assertIn("duplicate skip entries", res_ov.stderr)
@@ -710,7 +716,7 @@ class RunGpuTestsUnit(unittest.TestCase):
         bad_hdr.write_text("id\tdevice\tremover\n", encoding="utf-8")
         self.assertEqual(self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(bad_hdr)).returncode, 2)
         bad_kind = self.td / "bad-kind.tsv"
-        bad_kind.write_text("kind\tid\tdevice\tremover\nweird\tgpu_tests.sdpa.test.hd_skip\tM5\t#667\n", encoding="utf-8")
+        bad_kind.write_text("kind\tid\tdevice\tremover\nweird\tsrc.gpu_tests.sdpa.test.hd_skip\tM5\t#667\n", encoding="utf-8")
         self.assertEqual(self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(bad_kind)).returncode, 2)
 
     def test_checked_in_host_dependent_tsv_matches_gpu_tests_and_disjoint_from_allowlist(self) -> None:
@@ -731,10 +737,7 @@ class RunGpuTestsUnit(unittest.TestCase):
             self.assertNotIn(rid, allow_entries, f"duplicate across allowlist and host-dependent TSV: {rid}")
             self.assertIn(device, {"M1", "M2", "M3", "M4", "M5"}, f"unexpected chip family: {device}")
             self.assertRegex(remover, r"^#[1-9][0-9]*$")
-            module, sep, test_name = rid.partition(".test.")
-            parts = module.split(".")
-            self.assertTrue(sep and parts[0] == "gpu_tests" and len(parts) <= 2, f"unexpected prefix: {rid}")
-            src_path = REPO_ROOT / "src" / ("/".join(parts) + ".zig")
+            src_path, test_name = gpu_test_source(rid)
             self.assertTrue(src_path.is_file(), f"host-dependent entry names no file: {rid}")
             self.assertIn(f'test "{test_name}"', src_path.read_text(encoding="utf-8"), f"stale host-dependent entry: {rid}")
             gpu_entries.append(rid)

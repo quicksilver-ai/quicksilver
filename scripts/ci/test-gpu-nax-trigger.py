@@ -67,7 +67,7 @@ class GpuNaxTriggerTests(unittest.TestCase):
             "src/types.zig",
             "src/backend/registry.zig",
             "src/c/qs_metal.h",
-            "src/gpu_tests.zig",
+            "gpu_tests.zig",
             "src/gpu_tests_skip_allowlist.txt",
             "packages/quickdevice/src/c/qd_metal.m",
             "packages/fsopen/src/root.zig",

@@ -468,7 +468,7 @@ test "gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
         ctx.dev.info,
-        "gpu_tests.owners.test.gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-exact across precise, mlx_safe, and fast",
+        "src.gpu_tests.owners.test.gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-exact across precise, mlx_safe, and fast",
     );
 
     const modes = [_]qs.types.MathMode{ .precise, .mlx_safe, .fast };

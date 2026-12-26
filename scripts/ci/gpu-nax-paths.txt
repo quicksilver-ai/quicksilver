@@ -11,7 +11,7 @@ docs/**
 # Language bindings (compiled and tested separately from quicksilver-gpu-test):
 bindings/**
 
-# Packaging CLI not imported by src/gpu_tests.zig or the quicksilver core module (verified in build.zig):
+# Packaging CLI not imported by gpu_tests.zig or the quicksilver core module (verified in build.zig):
 packages/quickpack/**
 
 # Non-GPU GitHub workflows (excludes ci.yml, kernel-groups-aot.yml, gpu-nax-trigger.yml):

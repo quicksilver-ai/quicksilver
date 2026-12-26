@@ -4716,7 +4716,7 @@ pub fn build(b: *std.Build) void {
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/gpu_tests.zig"),
+        .root_source_file = b.path("gpu_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
