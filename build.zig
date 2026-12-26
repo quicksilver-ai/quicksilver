@@ -3290,8 +3290,9 @@ pub fn build(b: *std.Build) void {
     });
     const qq_tests = addQsTest(b, "quickquant-test", qq_test_mod, filters);
     const run_quant = b.addRunArtifact(qq_tests);
-    test_step.dependOn(&run_quant.step);
-    b.step("quickquant-test", "Run QuickQuant headless tests").dependOn(&run_quant.step);
+    const qq_test_step = b.step("quickquant-test", "Run QuickQuant headless tests");
+    qq_test_step.dependOn(&run_quant.step);
+    test_step.dependOn(qq_test_step);
 
     const fsopen_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/fsopen/src/tests.zig"),
@@ -5637,6 +5638,10 @@ pub fn build(b: *std.Build) void {
     });
     const qquant_step = b.step("qquant", "Build the Quickquant (`qquant`) quantization & conversion CLI");
     qquant_step.dependOn(&b.addInstallArtifact(qquant_exe, .{}).step);
+    const run_qquant_cli = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qquant-cli.sh" });
+    run_qquant_cli.addArtifactArg(qquant_exe);
+    run_qquant_cli.has_side_effects = true;
+    qq_test_step.dependOn(&run_qquant_cli.step);
 
     // Quickdevice (`quickdevice`) CLI, shared library, and C ABI audit forwarded from `packages/quickdevice`.
     const qdev_cli_step = b.step("quickdevice", "Build the Quickdevice (`quickdevice`) hardware capability probe & recipe matcher CLI");

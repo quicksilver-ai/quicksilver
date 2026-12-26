@@ -418,13 +418,6 @@ pub const rows = [_]Row{
                 .remover = "none: build audit tool",
             },
             .{
-                .site = .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufWriter.writeToFile" },
-                .name = "writeFile",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#369: route GgufWriter.writeToFile via fsopen.replaceFile",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "deleteFileDurable" },
                 .name = "deleteFile",
                 .count = 1,
@@ -759,20 +752,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
-            },
-            .{
-                .site = .{ .path = "packages/quickquant/src/main.zig", .decl = "main" },
-                .name = "writeFile",
-                .count = 2,
-                .reason = "routed in a follow-up",
-                .remover = "#369: route qquant output writes via fsopen.replaceFile",
-            },
-            .{
-                .site = .{ .path = "packages/quickquant/src/safetensors_writer.zig", .decl = "SafetensorsWriter.writeToFile" },
-                .name = "writeFile",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#369: route SafetensorsWriter.writeToFile via fsopen.replaceFile",
             },
             .{
                 .site = .{ .path = "tests/abi_facts_tests.zig", .decl = "readManifestVersion" },
@@ -1143,6 +1122,27 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "single-component .gguf file inside anchored model directory for metadata-only read (supports HF Hub snapshot blob symlinks, #1661)",
                 .remover = "none: audited entry source",
+            },
+            .{
+                .site = .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufWriter.writeToFile" },
+                .name = "output",
+                .count = 1,
+                .reason = "caller-supplied GGUF output path atomically replaced via fsopen.replaceFile (#1815)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickquant/src/main.zig", .decl = "main" },
+                .name = "output",
+                .count = 2,
+                .reason = "CLI qquant convert output path (.gguf / .safetensors) atomically replaced via fsopen.replaceFile (#1815)",
+                .remover = "none: audited output source",
+            },
+            .{
+                .site = .{ .path = "packages/quickquant/src/safetensors_writer.zig", .decl = "SafetensorsWriter.writeToFile" },
+                .name = "output",
+                .count = 1,
+                .reason = "caller-supplied Safetensors output path atomically replaced via fsopen.replaceFile (#1815)",
+                .remover = "none: audited output source",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "setCurrent" },
@@ -2082,13 +2082,6 @@ pub const rows = [_]Row{
                 .remover = "none: runtime internal Io handle",
             },
             .{
-                .site = .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufWriter.writeToFile" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#369: route GgufWriter.writeToFile via fsopen.replaceFile",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/build.zig", .decl = "build" },
                 .name = "std.Build",
                 .count = 1,
@@ -2446,20 +2439,6 @@ pub const rows = [_]Row{
                 .allow_type = true,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
-            },
-            .{
-                .site = .{ .path = "packages/quickquant/src/main.zig", .decl = "main" },
-                .name = "std.Io.Dir.cwd",
-                .count = 2,
-                .reason = "routed in a follow-up",
-                .remover = "#369: route qquant output writes via fsopen.replaceFile",
-            },
-            .{
-                .site = .{ .path = "packages/quickquant/src/safetensors_writer.zig", .decl = "SafetensorsWriter.writeToFile" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#369: route SafetensorsWriter.writeToFile via fsopen.replaceFile",
             },
             .{
                 .site = .{ .path = "packages/quickserve/build.zig", .decl = "build" },
@@ -3308,8 +3287,8 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         }
     }
     // Shrink-only exact pin on temporary `"routed in a follow-up"` entries across FS-1/FS-2/FS-D/FS-N:
-    // 6 OUT-W writer entries (#369); all 6 #909 FS-N raw path-op entries are now routed through fsopen.
-    try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
+    // all 6 #369 writer entries (#1815) and all 6 #909 FS-N raw path-op entries are now routed through fsopen.
+    try std.testing.expectEqual(@as(usize, 0), temp_follow_up_count);
 
     // FS-N5 whole-repo extern gate invariants (25 allow rows, 0 follow-up rows, 6 owner rows:
     // scattered libm allow rows consolidated into single host_libm.zig owner row, #1484;
