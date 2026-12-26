@@ -46,7 +46,7 @@ Every merge batch runs this check and [parity.py](../scripts/abi/parity.py) with
 
 ## M1: Submission safety before asynchronous replay
 
-**Status:** partly met. `DoubleBufferedScheduler` in [scheduler.zig](../src/ext/scheduler.zig) enforces one unsubmitted recording per ordered timeline. The file header lists its invariants. A host test covers single recording, abort, overlap, poison and reset (`ext.scheduler` test in [tests.zig](../src/tests.zig)).
+**Status:** partly met. `DoubleBufferedScheduler` in [scheduler.zig](../src/ext/scheduler.zig) enforces one unsubmitted recording per ordered timeline. The file header lists its invariants. A host test covers single recording, abort, overlap, poison and reset (`ext.scheduler` test in [tests.zig](../packages/quickllm/src/tests.zig)).
 
 **Exit target (not met):** tests exercise simultaneous acquisition, reversed submission, abort and a stale ticket. They also exercise a double commit through a copied handle, GPU failure, timeout and unload while busy. Invalid transitions fail before Metal sees them. Waits are bounded. Resources stay retained until terminal status. Check the design against Apple's [commit contract](https://developer.apple.com/documentation/Metal/MTLCommandBuffer/commit%28%29), [events](https://developer.apple.com/documentation/metal/about-synchronization-events) and [unretained references](https://developer.apple.com/documentation/metal/mtlcommandqueue/makecommandbufferwithunretainedreferences%28%29).
 
