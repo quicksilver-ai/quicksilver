@@ -48,7 +48,6 @@ pub const UnaryOp = enum {
     Tanh,
     ToFP8,
     FromFP8,
-
     /// The dtypes stock instantiates (`mlx/backend/metal/kernels/unary.metal:49-116`).
     pub fn supports(op: UnaryOp, dt: ext.DType) bool {
         const float = dt == .float16 or dt == .bfloat16 or dt == .float32;
@@ -85,7 +84,6 @@ pub const UnaryPlan = struct {
     grid: [3]u32,
     fn_buf: [48]u8 = @splat(0),
     fn_len: u8 = 0,
-
     pub fn fnNameZ(self: *const UnaryPlan) [:0]const u8 {
         return self.fn_buf[0..self.fn_len :0];
     }
@@ -260,7 +258,7 @@ pub fn encodeUnary(ctx: *root.Context, enc: *ext.Encoder, in: ext.Tensor, out: e
 }
 
 fn dispatch(ctx: *root.Context, enc: *ext.Encoder, in: ext.Tensor, out: ext.Tensor, plan: *const UnaryPlan, ticket: anytype) ext.Error!void {
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_unary).source,

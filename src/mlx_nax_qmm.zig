@@ -28,6 +28,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const precompiled_catalog = @import("precompiled_catalog.zig");
 const mlx_nax_qmm_kernels = metal_units.mlx_nax_qmm_kernels;
 const kg_nax = @import("quickgroup_nax");
 
@@ -73,7 +74,6 @@ pub const QmmDispatchMode = enum {
     int8_auto,
     int8_bm64,
     int8_bm128,
-
     pub fn int8Enabled(self: QmmDispatchMode) bool {
         return self != .bf16;
     }
@@ -479,7 +479,7 @@ pub fn bundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Ker
 }
 
 fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, bundle(fn_name_z, order, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, bundle(fn_name_z, order, caller));
 }
 
 pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
@@ -505,7 +505,7 @@ pub fn naxOpsBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCalle
 }
 
 fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, try naxOpsBundle(fn_name_z, order, caller));
+    return precompiled_catalog.compileUnitBundle(cache, dev, try naxOpsBundle(fn_name_z, order, caller));
 }
 
 pub fn getNaxOpsPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {

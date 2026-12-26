@@ -83,7 +83,6 @@ pub const Mode = enum {
     mxfp4,
     mxfp8,
     nvfp4,
-
     pub fn parse(name: []const u8) ?Mode {
         if (std.mem.eql(u8, name, "mxfp4")) return .mxfp4;
         if (std.mem.eql(u8, name, "mxfp8")) return .mxfp8;
@@ -298,7 +297,7 @@ pub fn encodeFpQuantize(
         mode.bits(),
         @intFromBool(has_gs),
     });
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_fp_quantized).source,
@@ -392,7 +391,7 @@ pub fn encodeFpQuantizeDequantize(
         mode.bits(),
         @intFromBool(has_gs),
     });
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(.kg_ops_mlx_all_fp_quantized).source,
@@ -455,7 +454,6 @@ pub const QqmmPlan = struct {
     grid: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
-
     pub fn unit(self: *const QqmmPlan) metal_units.UnitId {
         return if (self.use_nax) .kg_ops_mlx_all_fp_quantized_nax else .kg_ops_mlx_all_fp_quantized;
     }
@@ -878,7 +876,7 @@ pub fn encodeQqmm(ctx: *root.Context, enc: *ext.Encoder, p: *const QqmmPlan, o: 
         .out = dst.facts(),
     });
     const v = try op_contract.validate(&qqmm_contract, p.path, &facts, .{ .plan = p });
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(p.unit()).source,
@@ -902,7 +900,7 @@ pub fn encodeQqmm(ctx: *root.Context, enc: *ext.Encoder, p: *const QqmmPlan, o: 
             .bfloat16 => "steel_gemm_splitk_accum_bfloat16_float32",
             .float32 => "steel_gemm_splitk_accum_float32_float32",
         };
-        break :blk try ctx.pipelines.getOrCompileStaticFc(
+        break :blk try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
             ctx.dev,
             .msl,
             metal_units.get(.kg_ops_mlx_all_steel_gemm_splitk).source,
@@ -984,7 +982,6 @@ pub const GatherQqmmPlan = struct {
     kernel_name: KernelName,
     align_n: bool = false,
     align_k: bool = false,
-
     pub fn unit(self: *const GatherQqmmPlan) metal_units.UnitId {
         return if (self.use_nax) .kg_ops_mlx_all_fp_quantized_nax else .kg_ops_mlx_all_fp_quantized;
     }
@@ -1195,7 +1192,7 @@ pub fn encodeGatherQqmm(ctx: *root.Context, enc: *ext.Encoder, p: *const GatherQ
         fc.putBool(201, p.align_n) catch return ext.Error.InvalidShape;
         fc.putBool(202, p.align_k) catch return ext.Error.InvalidShape;
     }
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         metal_units.get(p.unit()).source,
@@ -1212,7 +1209,7 @@ pub fn encodeGatherQqmm(ctx: *root.Context, enc: *ext.Encoder, p: *const GatherQ
             .offsets = offsets.facts(),
         });
         const off_v = try op_contract.validate(&offsets_contract, .offsets, &off_facts, .{ .m = c.b, .e = c.e });
-        const off_pso = try ctx.pipelines.getOrCompileStaticFc(
+        const off_pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
             ctx.dev,
             .msl,
             metal_units.get(.kg_ops_mlx_gather_mm_offsets).source,

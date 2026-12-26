@@ -24,7 +24,6 @@ fn gpu() m.mlx_stream {
 const Pool = struct {
     all: [256]Array = @splat(.{}),
     n: usize = 0,
-
     fn keep(self: *Pool, a: Array) Array {
         self.all[self.n] = a;
         self.n += 1;
@@ -64,7 +63,6 @@ const Pool = struct {
 const Compiled = struct {
     plain: m.mlx_closure,
     compiled: m.mlx_closure,
-
     fn init(f: Fn, payload: ?*anyopaque, shapeless: bool) !Compiled {
         const plain = m.mlx_closure_new_func_payload(f, payload, null);
         var c: m.mlx_closure = .{};
@@ -169,7 +167,6 @@ fn Body(comptime name: []const u8, comptime n_in: usize, comptime tail: anytype,
 /// Inputs by letter.
 const Inputs = struct {
     pool: Pool = .{},
-
     fn get(self: *Inputs, letter: u8) !Array {
         const p = &self.pool;
         var v: [96]f32 = undefined;
@@ -515,7 +512,6 @@ const Calc = struct {
     made: [1000]Array = @splat(.{}),
     n: usize = 0,
     failed: bool = false,
-
     fn deinit(self: *Calc) void {
         for (self.made[0..self.n]) |a| _ = m.mlx_array_free(a);
     }
@@ -2710,7 +2706,7 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
                 _ = qos.pthread_set_qos_class_self_np(0x11, 0); // QOS_CLASS_UTILITY
             }
             self.started.store(true, .release);
-            self.pipe = self.ctx.pipelines.getOrCompileStaticFcBackground(
+            self.pipe = qs.precompiled_catalog.compileUnitFcBackground(&self.ctx.pipelines,
                 self.ctx.dev,
                 .msl,
                 self.src,
@@ -2734,7 +2730,7 @@ test "gpu: single-flight stampede compiles a missing kernel once across threads 
     var t0: std.c.timespec = undefined;
     var t1: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &t0);
-    const fg_pipe = try ctx.pipelines.getOrCompileStaticFc(
+    const fg_pipe = try qs.precompiled_catalog.compileUnitFc(&ctx.pipelines,
         ctx.dev,
         .msl,
         unique_bg_src,

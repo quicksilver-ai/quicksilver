@@ -47,7 +47,7 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_mlx_nax_qmm.metal") orelse {
+    const metallib = qs.precompiled_catalog.precompiledMetallibBytes("qs_mlx_nax_qmm.metal") orelse {
         return error.MissingPrecompiledMetallib;
     };
     try std.testing.expect(std.mem.startsWith(u8, metallib, "MTLB"));
@@ -432,17 +432,17 @@ test "gpu: MathMode.mlx_safe compiles with MTLMathModeSafe + FMA contraction ON 
     });
     defer std.testing.allocator.free(src);
 
-    const pso_safe = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_safe = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_gpu_mlx_safe_probe",
         .msl_source = src,
         .math_mode = .mlx_safe,
     });
-    const pso_stock = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_stock = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_gpu_mlx_safe_probe",
         .msl_source = src,
         .math_mode = .mlx_stock,
     });
-    const pso_prec = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_prec = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_gpu_mlx_safe_probe",
         .msl_source = src,
         .math_mode = .precise,
@@ -639,7 +639,7 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
 
         const p: kg_fmt.Q8_1F32QuantParams = .{ .num_elems = total_elems };
         const geo = kg_fmt.launchGeometryQ8_1F32(total_elems);
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_fmt_quant_q8_1_f32",
             .msl_source = quant_msl,
             .math_mode = .precise,
@@ -706,22 +706,22 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const pso_group = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_group = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_pf_gemm_moe_group_u32",
         .msl_source = ref.standalone_msl.MOE_GROUP_DEDUP_MSL,
         .math_mode = .precise,
     });
-    const pso_dedup = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_dedup = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_moe_dedup_u32",
         .msl_source = ref.standalone_msl.MOE_GROUP_DEDUP_MSL,
         .math_mode = .precise,
     });
-    const pso_toph = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_toph = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_head_pick_toph_f32",
         .msl_source = ref.standalone_msl.HEAD_PICK_MSL,
         .math_mode = .precise,
     });
-    const pso_top4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_top4 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_head_pick_top4x64_f32",
         .msl_source = ref.standalone_msl.HEAD_PICK_MSL,
         .math_mode = .precise,
@@ -1113,7 +1113,7 @@ test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_llm_argmax_partials_f32",
         .msl_source = kg_llm.ARGMAX_PARTIALS_MSL,
         .math_mode = .precise,
@@ -1281,11 +1281,13 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     // Every declared unit must have non-null embedded metallib bytes (single-owner table walk).
     for (qs.metal_units.units) |u| {
         if (u.aot != .precompiled) continue;
-        try std.testing.expect(qs.backend.metal.precompiledMetallibBytes(u.name) != null);
+        try std.testing.expect(qs.precompiled_catalog.precompiledMetallibBytes(u.name) != null);
     }
 
     const mc = qs.backend.metal.c;
     const misses_before = mc.C.call(.qs_library_precompiled_miss_count, .{});
+    const cat_misses_before = qs.precompiled_catalog.missCount();
+    const dev_lv = ctx.dev.info.api_version;
     var checks_run: usize = 0;
 
     // 1. quickgroup-elem + quickgroup-ops units across all declared modes (including .mlx_stock).
@@ -1296,14 +1298,12 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .{ .id = .kg_ops_matmul_mlx, .src = kg_ops.MATMUL_MLX_MSL, .fn_z = "qs_bf16_mlx_gemv_nt_m1_bf16" },
         .{ .id = .kg_ops_sdpa, .src = kg_ops.SDPA_MSL, .fn_z = "qs_dense_sdpa_mlx_bf16" },
     };
-    const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
-    const m40_lv = qs.metal_units.MetalStd.metal4_0.langVer();
     var expected_checks: usize = 9 + 1;
     for (ops_checks) |chk| {
         const u = qs.metal_units.get(chk.id);
         expected_checks += u.modes.len;
         for (u.modes) |mode| {
-            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
                 .fn_name_z = chk.fn_z,
                 .msl_source = chk.src,
                 .math_mode = mode,
@@ -1312,7 +1312,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                 ctx.dev.raw,
                 chk.src.ptr,
                 chk.src.len,
-                m32_lv,
+                dev_lv,
                 @intFromEnum(mode),
             }));
             checks_run += 1;
@@ -1320,22 +1320,22 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     }
 
     const reg_count = mc.C.call(.qs_library_precompiled_count, .{});
-    try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
+    try std.testing.expectEqual(@as(c_int, @intCast(qs.precompiled_catalog.expectedRegisteredCountForApiVersion(dev_lv))), reg_count);
 
     // 2. Kernel-group LLM units through production bundle helpers (KGDAG core precise, transcendental mlx_safe) and argmax_partials.
     const kg_llm = @import("quickgroup_llm");
     const core_b = try qs.ext.llm.groupLlmCoreBundle(.metal, "qs_fus__llm_greedy_argmax_bf16");
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, core_b);
+    _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, core_b);
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         core_b.msl_source.?.ptr,
         core_b.msl_source.?.len,
-        m32_lv,
+        dev_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
 
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_llm_argmax_partials_f32",
         .msl_source = kg_llm.ARGMAX_PARTIALS_MSL,
         .math_mode = .precise,
@@ -1344,25 +1344,25 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         kg_llm.ARGMAX_PARTIALS_MSL.ptr,
         kg_llm.ARGMAX_PARTIALS_MSL.len,
-        m32_lv,
+        dev_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
 
     const tr_b = try qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_fus__llm_fused_gate_up_bf16");
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, tr_b);
+    _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, tr_b);
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         tr_b.msl_source.?.ptr,
         tr_b.msl_source.?.len,
-        m32_lv,
+        dev_lv,
         @intFromEnum(qs.types.MathMode.mlx_safe),
     }));
     checks_run += 1;
 
     // 3. Kernel-group formats (G03 decode + quant), fusion standalone units, and common smoke (G04).
     const kg_fusion = @import("quickgroup_fusion");
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_pf_gemm_moe_group_u32",
         .msl_source = kg_fusion.rdna_routing_ref.standalone_msl.MOE_GROUP_DEDUP_MSL,
         .math_mode = .precise,
@@ -1371,12 +1371,12 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         kg_fusion.rdna_routing_ref.standalone_msl.MOE_GROUP_DEDUP_MSL.ptr,
         kg_fusion.rdna_routing_ref.standalone_msl.MOE_GROUP_DEDUP_MSL.len,
-        m32_lv,
+        dev_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
 
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_head_pick_toph_f32",
         .msl_source = kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL,
         .math_mode = .precise,
@@ -1385,12 +1385,12 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.ptr,
         kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.len,
-        m32_lv,
+        dev_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
 
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_gdn_norm_gate_q8_f32",
         .msl_source = kg_fusion.rdna_decode_ops_ref.standalone_msl.RDNA_DECODE_OPS_MSL,
         .math_mode = .precise,
@@ -1399,12 +1399,12 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         kg_fusion.rdna_decode_ops_ref.standalone_msl.RDNA_DECODE_OPS_MSL.ptr,
         kg_fusion.rdna_decode_ops_ref.standalone_msl.RDNA_DECODE_OPS_MSL.len,
-        m32_lv,
+        dev_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
 
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_init_hc_f32",
         .msl_source = kg_fusion.rdna_qwen4_aux_ref.standalone_msl.RDNA_QWEN4_AUX_MSL,
         .math_mode = .precise,
@@ -1413,13 +1413,13 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         kg_fusion.rdna_qwen4_aux_ref.standalone_msl.RDNA_QWEN4_AUX_MSL.ptr,
         kg_fusion.rdna_qwen4_aux_ref.standalone_msl.RDNA_QWEN4_AUX_MSL.len,
-        m32_lv,
+        dev_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
     const fmt_quant_msl = try kg_formats.assembleFormatsQuantMsl(allocator);
     defer allocator.free(fmt_quant_msl);
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fmt_quant_q8_1_f32",
         .msl_source = fmt_quant_msl,
         .math_mode = .precise,
@@ -1428,14 +1428,14 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         fmt_quant_msl.ptr,
         fmt_quant_msl.len,
-        m32_lv,
+        dev_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
 
     const smoke_msl = try kg_common.assembleSmokeMsl(allocator);
     defer allocator.free(smoke_msl);
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_common_smoke_bf16",
         .msl_source = smoke_msl,
         .math_mode = .precise,
@@ -1444,7 +1444,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         smoke_msl.ptr,
         smoke_msl.len,
-        m32_lv,
+        dev_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
@@ -1454,7 +1454,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     expected_checks += accum_modes.len;
     for (accum_modes) |mode| {
         const accum_src = qs.mlx_nax_gemm.SPLITK_ACCUM_SOURCE;
-        _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
             .fn_name_z = "qs_mlx_gemm_splitk_accum_bf16_f32",
             .msl_source = accum_src,
             .math_mode = mode,
@@ -1463,7 +1463,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             ctx.dev.raw,
             accum_src.ptr,
             accum_src.len,
-            m32_lv,
+            dev_lv,
             @intFromEnum(mode),
         }));
         checks_run += 1;
@@ -1484,7 +1484,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             const u = qs.metal_units.get(chk.id);
             expected_checks += u.modes.len;
             for (u.modes) |mode| {
-                _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+                _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
                     .fn_name_z = chk.fn_z,
                     .msl_source = chk.src,
                     .math_mode = mode,
@@ -1493,7 +1493,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                     ctx.dev.raw,
                     chk.src.ptr,
                     chk.src.len,
-                    m40_lv,
+                    dev_lv,
                     @intFromEnum(mode),
                 }));
                 checks_run += 1;
@@ -1509,7 +1509,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         if (u.metal_std == .metal4_0 and !has_nax) continue;
         const fn_z = u.fn_name orelse return error.MissingGeneratedFnName;
         for (u.modes) |rt_mode| {
-            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            _ = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
                 .fn_name_z = fn_z,
                 .msl_source = u.source,
                 .math_mode = rt_mode,
@@ -1518,7 +1518,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                 ctx.dev.raw,
                 u.source.ptr,
                 u.source.len,
-                u.metal_std.langVer(),
+                dev_lv,
                 @intFromEnum(rt_mode),
             }));
             checks_run += 1;
@@ -1533,7 +1533,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         fusion_gen.smoke_map_identity_metal_msl.ptr,
         fusion_gen.smoke_map_identity_metal_msl.len,
-        m32_lv,
+        dev_lv,
         @intFromEnum(fusion_gen.smoke_map_identity_metal_math_mode),
     }));
     if (has_nax) {
@@ -1541,41 +1541,42 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             ctx.dev.raw,
             fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.ptr,
             fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.len,
-            m40_lv,
+            dev_lv,
             @intFromEnum(fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_msl.ptr,
             fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_msl.len,
-            m40_lv,
+            dev_lv,
             @intFromEnum(fusion_gen.nax_bf16_gemm_nt_residual_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.ptr,
             fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.len,
-            m40_lv,
+            dev_lv,
             @intFromEnum(fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_msl.ptr,
             fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_msl.len,
-            m40_lv,
+            dev_lv,
             @intFromEnum(fusion_gen.nax_bf16_narrow_q4_g64_silu_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_msl.ptr,
             fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_msl.len,
-            m40_lv,
+            dev_lv,
             @intFromEnum(fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_math_mode),
         }));
     }
 
     // Zero precompiled misses across every declared unit and mode.
     try std.testing.expectEqual(misses_before, mc.C.call(.qs_library_precompiled_miss_count, .{}));
+    try std.testing.expectEqual(cat_misses_before, qs.precompiled_catalog.missCount());
 
     // 5. Negative control: uncataloged inline MSL reports JIT (0) without triggering miss counter.
     const inline_msl =
@@ -1585,20 +1586,17 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         \\    if (i == 0) x[0] = x[0];
         \\}
     ;
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_precompile_neg_ctrl_noop",
-        .msl_source = inline_msl,
-        .math_mode = .precise,
-    });
+    _ = try ctx.pipelines.getOrCompile(ctx.dev, inline_msl, "qs_precompile_neg_ctrl_noop", .precise);
     try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         inline_msl.ptr,
         inline_msl.len,
-        ctx.dev.info.api_version,
+        dev_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
     try std.testing.expectEqual(misses_before, mc.C.call(.qs_library_precompiled_miss_count, .{}));
+    try std.testing.expectEqual(cat_misses_before, qs.precompiled_catalog.missCount());
 
     // Anti-vacuous gate: prove every declared unit + negative control actually executed.
     try std.testing.expectEqual(expected_checks, checks_run);
@@ -1613,10 +1611,10 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
 
     const mc = qs.backend.metal.c;
     const misses_before = mc.C.call(.qs_library_precompiled_miss_count, .{});
+    const cat_misses_before = qs.precompiled_catalog.missCount();
     const has_nax = try checkOptionalNaxSection(ctx.dev.info, "metal_units A1 production getters NAX");
 
-    const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
-    const m40_lv = qs.metal_units.MetalStd.metal4_0.langVer();
+    const dev_lv = ctx.dev.info.api_version;
 
     inline for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |order| {
         const order_mode = qs.math_mode.fromOrder(order);
@@ -1628,7 +1626,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
             ctx.dev.raw,
             mm_u.source.ptr,
             mm_u.source.len,
-            m32_lv,
+            dev_lv,
             @intFromEnum(mm_expected),
         }));
 
@@ -1641,7 +1639,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 ops_nax_u.source.ptr,
                 ops_nax_u.source.len,
-                m40_lv,
+                dev_lv,
                 @intFromEnum(ops_nax_expected),
             }));
 
@@ -1652,7 +1650,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.mlx_nax_gemm.THIN_SOURCE.ptr,
                 qs.mlx_nax_gemm.THIN_SOURCE.len,
-                m40_lv,
+                dev_lv,
                 @intFromEnum(gemm_expected),
             }));
 
@@ -1663,7 +1661,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.mlx_nax_qmm.SOURCE.ptr,
                 qs.mlx_nax_qmm.SOURCE.len,
-                m40_lv,
+                dev_lv,
                 @intFromEnum(qmm_expected),
             }));
 
@@ -1676,7 +1674,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qmm_ops_u.source.ptr,
                 qmm_ops_u.source.len,
-                m40_lv,
+                dev_lv,
                 @intFromEnum(qmm_ops_expected),
             }));
 
@@ -1687,13 +1685,14 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.mlx_nax_sdpa.SOURCE.ptr,
                 qs.mlx_nax_sdpa.SOURCE.len,
-                m40_lv,
+                dev_lv,
                 @intFromEnum(order_mode),
             }));
         }
     }
 
     try std.testing.expectEqual(misses_before, mc.C.call(.qs_library_precompiled_miss_count, .{}));
+    try std.testing.expectEqual(cat_misses_before, qs.precompiled_catalog.missCount());
 }
 
 test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, metallib, and precompiled cache" {
@@ -1753,9 +1752,9 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
     try fc_b.putUint32(2, 7);
 
     const before_cnt = ctx.pipelines.count();
-    const pa = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_shared_a_k", .precise, &fc_a);
-    const pb = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_shared_a_k", .precise, &fc_b);
-    const pa_again = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_shared_a_k", .precise, &fc_a);
+    const pa = try qs.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, fc_probe_msl, "fc_shared_a_k", .precise, &fc_a);
+    const pb = try qs.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, fc_probe_msl, "fc_shared_a_k", .precise, &fc_b);
+    const pa_again = try qs.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, fc_probe_msl, "fc_shared_a_k", .precise, &fc_a);
     try std.testing.expect(pa.raw != pb.raw);
     try std.testing.expectEqual(pa.raw, pa_again.raw);
     try std.testing.expectEqual(before_cnt + 2, ctx.pipelines.count());
@@ -1765,13 +1764,13 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
     // Signed int32 function constant (`fc_signed_k`, MTLDataTypeInt bitcast check).
     var fc_signed: qs.FnConstants = .{};
     try fc_signed.putInt32(3, -7);
-    const p_signed = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_signed_k", .precise, &fc_signed);
+    const p_signed = try qs.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, fc_probe_msl, "fc_signed_k", .precise, &fc_signed);
     try std.testing.expectEqual(@as(u32, 0xFFFF_FFF9), try RunOne.execFc(&ctx, p_signed, &fc_signed, out_op, tt));
 
     // Required constant missing on MSL -> PipelineCompileFailed naming the missing constant.
     try std.testing.expectError(
         qs.Error.PipelineCompileFailed,
-        ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fc_probe_msl, "fc_u_k", .precise),
+        qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, fc_probe_msl, "fc_u_k", .precise),
     );
     try std.testing.expect(std.mem.indexOf(u8, ctx.dev.vt.lastError(), "fc_mul") != null);
 
@@ -1781,19 +1780,19 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
     try fc_undecl.putUint32(1, 5);
     try std.testing.expectError(
         qs.Error.PipelineCompileFailed,
-        ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_shared_b_k", .precise, &fc_undecl),
+        qs.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, fc_probe_msl, "fc_shared_b_k", .precise, &fc_undecl),
     );
     try std.testing.expect(std.mem.indexOf(u8, ctx.dev.vt.lastError(), "index 1") != null);
 
     // T1 (P04): MSL function with ONLY optional constants (`fc_opt_k`), called with NO values:
     // compiles via `newFunctionWithName:constantValues:` (never aborts), `is_function_constant_defined` is false.
-    const p_t1 = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .precise);
+    const p_t1 = try qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .precise);
     try std.testing.expectEqual(@as(u32, 15), try RunOne.exec(&ctx, p_t1, out_op, tt));
 
     // T2: Same `fc_opt_k` with optional value `fc_add = 100`: kernel sees 100 -> 15 + 100 = 115.
     var fc_opt100: qs.FnConstants = .{};
     try fc_opt100.putUint32(5, 100);
-    const p_t2 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .precise, &fc_opt100);
+    const p_t2 = try qs.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .precise, &fc_opt100);
     try std.testing.expectEqual(@as(u32, 115), try RunOne.execFc(&ctx, p_t2, &fc_opt100, out_op, tt));
 
     // T3-T5 require the precompiled `.metallib` fixture built via `qs-aot --test-unit`.
@@ -1849,7 +1848,7 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
         probe_entry.metallib.ptr,
         probe_entry.metallib.len,
     }));
-    const p_mismatch = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, mismatch_msl, "fc_opt_k", .fast);
+    const p_mismatch = try qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, mismatch_msl, "fc_opt_k", .fast);
     try std.testing.expectEqual(@as(u32, 15), try RunOne.exec(&ctx, p_mismatch, out_op, tt));
     try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
@@ -1868,7 +1867,7 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
         probe_entry.metallib.ptr,
         probe_entry.metallib.len,
     }));
-    const p_pre = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .fast);
+    const p_pre = try qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .fast);
     try std.testing.expectEqual(@as(u32, 15), try RunOne.exec(&ctx, p_pre, out_op, tt));
     try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
@@ -1880,7 +1879,7 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
 
     try std.testing.expectError(
         qs.Error.PipelineCompileFailed,
-        ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fc_probe_msl, "fc_nonexistent_in_either_lib", .fast),
+        qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, fc_probe_msl, "fc_nonexistent_in_either_lib", .fast),
     );
     try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
@@ -1902,7 +1901,7 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     defer ctx.deinit();
 
     const mc = qs.backend.metal.c;
-    const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
+    const dev_lv = ctx.dev.info.api_version;
 
     // 1. T4 (design §9.12): compile a cataloged Metal 3.2 unit (`qs_fus__ops_rms_norm_bf16`) as-is
     //    (AOT precompiled hit) and with one trailing newline appended (different SHA -> runtime JIT),
@@ -1912,17 +1911,13 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     const jit_src = try std.mem.concat(allocator, u8, &.{ aot_src, "\n" });
     defer allocator.free(jit_src);
 
-    const pso_aot = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, aot_src, "qs_fus__ops_rms_norm_bf16", .mlx_safe);
-    const pso_jit = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_fus__ops_rms_norm_bf16",
-        .msl_source = jit_src,
-        .math_mode = .mlx_safe,
-    });
+    const pso_aot = try qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, aot_src, "qs_fus__ops_rms_norm_bf16", .mlx_safe);
+    const pso_jit = try ctx.pipelines.getOrCompile(ctx.dev, jit_src, "qs_fus__ops_rms_norm_bf16", .mlx_safe);
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
-        ctx.dev.raw, aot_src.ptr, aot_src.len, m32_lv, @backingInt(qs.MathMode.mlx_safe),
+        ctx.dev.raw, aot_src.ptr, aot_src.len, dev_lv, @backingInt(qs.MathMode.mlx_safe),
     }));
     try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_library_is_precompiled, .{
-        ctx.dev.raw, jit_src.ptr, jit_src.len, ctx.dev.info.api_version, @backingInt(qs.MathMode.mlx_safe),
+        ctx.dev.raw, jit_src.ptr, jit_src.len, dev_lv, @backingInt(qs.MathMode.mlx_safe),
     }));
 
     var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0x5d9a_5204 });
@@ -1961,22 +1956,14 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     const layout_jit_src = try std.mem.concat(allocator, u8, &.{ layout_aot_src, "\n" });
     defer allocator.free(layout_jit_src);
 
-    const pso_lay_aot = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, layout_aot_src, "qs_ops_sigmoid_f32", .precise);
-    const pso_lay_jit = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_ops_sigmoid_f32",
-        .msl_source = layout_jit_src,
-        .math_mode = .precise,
-    });
-    const pso_lay_fast = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_ops_sigmoid_f32",
-        .msl_source = layout_jit_src,
-        .math_mode = .fast,
-    });
+    const pso_lay_aot = try qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, layout_aot_src, "qs_ops_sigmoid_f32", .precise);
+    const pso_lay_jit = try ctx.pipelines.getOrCompile(ctx.dev, layout_jit_src, "qs_ops_sigmoid_f32", .precise);
+    const pso_lay_fast = try ctx.pipelines.getOrCompile(ctx.dev, layout_jit_src, "qs_ops_sigmoid_f32", .fast);
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
-        ctx.dev.raw, layout_aot_src.ptr, layout_aot_src.len, m32_lv, @backingInt(qs.MathMode.precise),
+        ctx.dev.raw, layout_aot_src.ptr, layout_aot_src.len, dev_lv, @backingInt(qs.MathMode.precise),
     }));
     try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_library_is_precompiled, .{
-        ctx.dev.raw, layout_jit_src.ptr, layout_jit_src.len, ctx.dev.info.api_version, @backingInt(qs.MathMode.precise),
+        ctx.dev.raw, layout_jit_src.ptr, layout_jit_src.len, dev_lv, @backingInt(qs.MathMode.precise),
     }));
 
     const sig_inputs = [_]f32{ -14.0, -13.72, -10.5, -1.25, 0.0, 1.25, 10.5, 14.0 };
@@ -2034,9 +2021,9 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
         \\}
         \\
     ;
-    const p_fp_prec = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fp_probe_src, "qs_mm1_fp32_fn_probe", .precise);
-    const p_fp_mlx = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fp_probe_src, "qs_mm1_fp32_fn_probe", .mlx_safe);
-    const p_fp_stock = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fp_probe_src, "qs_mm1_fp32_fn_probe", .mlx_stock);
+    const p_fp_prec = try ctx.pipelines.getOrCompile(ctx.dev, fp_probe_src, "qs_mm1_fp32_fn_probe", .precise);
+    const p_fp_mlx = try ctx.pipelines.getOrCompile(ctx.dev, fp_probe_src, "qs_mm1_fp32_fn_probe", .mlx_safe);
+    const p_fp_stock = try ctx.pipelines.getOrCompile(ctx.dev, fp_probe_src, "qs_mm1_fp32_fn_probe", .mlx_stock);
 
     const inp_op = try case.input("probe_inp", .float32, &.{d.probe_n}, .{
         .layout = .packed_no_contract,
@@ -2179,14 +2166,49 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
             lv,
             @intFromEnum(qs.MathMode.mlx_safe),
         }));
+
+        // B1 (#1644): re-registering identical metallib bytes from a distinct address is a strict
+        // no-op (zero count growth, zero duplicate MTLLibrary load, lookup order preserved).
+        const reg_before_dup = mc.C.call(.qs_library_precompiled_count, .{});
+        const loaded_before_dup = mc.C.call(.qs_library_precompiled_loaded_count, .{});
+        const dup_bytes = try std.testing.allocator.dupe(u8, probe_bytes);
+        defer std.testing.allocator.free(dup_bytes);
+        try ctx.dev.registerPrecompiledLibrary(dup_bytes, &manifest);
+        try std.testing.expectEqual(reg_before_dup, mc.C.call(.qs_library_precompiled_count, .{}));
+        try std.testing.expectEqual(loaded_before_dup, mc.C.call(.qs_library_precompiled_loaded_count, .{}));
+
+        // D2b (#1644): catalog-free backstop in qs_metal.m counts a JIT compile whose
+        // (source_sha256, math_mode) matches a registered entry under a different lang_ver,
+        // while leaving intentional undeclared-mode compiles uncounted.
+        const d2b_src =
+            \\#include <metal_stdlib>
+            \\using namespace metal;
+            \\kernel void qs_1644_d2b_backstop_k(device uint* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+            \\    if (i == 0u) out[0] = 42u;
+            \\}
+        ;
+        const d2b_sha = qs.metal_units.sourceSha256(d2b_src);
+        const other_lv: u32 = if (lv == 0x00030002) 0x00040000 else 0x00030002;
+        try ctx.dev.registerPrecompiledLibrary(probe_bytes, &.{
+            qs.PrecompiledEntry.init(d2b_sha, other_lv, .precise),
+        });
+        const backstop_before = mc.C.call(.qs_library_precompiled_miss_count, .{});
+        // Different mode (.fast vs registered .precise): not a miss.
+        var p_undecl_mode = try ctx.dev.compileKernel(.msl, d2b_src, "qs_1644_d2b_backstop_k", .fast);
+        defer p_undecl_mode.deinit();
+        try std.testing.expectEqual(backstop_before, mc.C.call(.qs_library_precompiled_miss_count, .{}));
+        // Same mode (.precise) with mismatched lang_ver (lv vs other_lv): counts as a miss.
+        var p_backstop = try ctx.dev.compileKernel(.msl, d2b_src, "qs_1644_d2b_backstop_k", .precise);
+        defer p_backstop.deinit();
+        try std.testing.expectEqual(backstop_before + 1, mc.C.call(.qs_library_precompiled_miss_count, .{}));
     }
 
     // 2b. Zero-copy embedded .metallib open + cached static SHA on a large stock unit (all_reduce).
     {
         const ar_src = qs.metal_units.get(.kg_ops_mlx_all_reduce).source;
         const rt_mark_ar = ctx.dev.markRuntimeCompiles();
-        const p_ar1 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, ar_src, "all_reduce_sumfloat16", .mlx_stock, &.none);
-        const p_ar2 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, ar_src, "all_reduce_maxfloat16", .mlx_stock, &.none);
+        const p_ar1 = try qs.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, ar_src, "all_reduce_sumfloat16", .mlx_stock, &.none);
+        const p_ar2 = try qs.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, ar_src, "all_reduce_maxfloat16", .mlx_stock, &.none);
         try std.testing.expect(p_ar1.raw != p_ar2.raw);
         if (comptime @import("precompiled_metallibs").precompile_enabled) {
             try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForNames(rt_mark_ar, &.{ "all_reduce_sumfloat16", "all_reduce_maxfloat16" }));
@@ -2210,6 +2232,18 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
     try std.testing.expectEqual(@as(u64, 1), try ctx.dev.runtimeCompileCountForName(rt_mark_jit, "qs_test_aot_jit_probe_kernel"));
 }
 
+test "gpu: precompiled_catalog staticUnitSha256 matches SHA-256 of u.source for every unit (#1644 D3)" {
+    if (comptime !qs.precompiled_catalog.precompile_enabled) return error.SkipZigTest;
+    var checked: usize = 0;
+    for (qs.metal_units.units) |u| {
+        const hint = qs.precompiled_catalog.staticUnitSha256(u.source) orelse continue;
+        const actual = qs.metal_units.sourceSha256(u.source);
+        try std.testing.expectEqualSlices(u8, &actual, hint);
+        checked += 1;
+    }
+    try std.testing.expect(checked > 0);
+}
+
 test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) parity" {
     const allocator = std.testing.allocator;
     const ref = @import("quickgroup_fusion").rdna_decode_ops_ref;
@@ -2217,17 +2251,17 @@ test "gpu: rdna_decode_ops (gdn_norm_gate_q8, ple_conv_add, hc_comb_norm_q8) par
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const pso_gdn = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_gdn = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_gdn_norm_gate_q8_f32",
         .msl_source = ref.standalone_msl.RDNA_DECODE_OPS_MSL,
         .math_mode = .precise,
     });
-    const pso_ple = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_ple = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_ple_conv_add_f32",
         .msl_source = ref.standalone_msl.RDNA_DECODE_OPS_MSL,
         .math_mode = .precise,
     });
-    const pso_hc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+    const pso_hc = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
         .fn_name_z = "qs_fusion_hc_comb_norm_q8_f32",
         .msl_source = ref.standalone_msl.RDNA_DECODE_OPS_MSL,
         .math_mode = .precise,
@@ -2438,23 +2472,23 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const pso_init_hc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_init_hc_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_hc_norm = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_hc_norm_q8_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_hc_premix = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_hc_pre_mix_q8_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_scale_silu = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_scale_silu_q8_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_conv4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_conv4_silu_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_ple_gate = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_ple_gate_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_qk_rope = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_qk_rope_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_iprep = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_iprep_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_pool = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_pool_f16", .msl_source = msl, .math_mode = .precise });
-    const pso_router = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_moe_router_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_swiglu = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_swiglu_q8_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_rowdot = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_rowdot_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_gemv_bf16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_gemv_bf16_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_gemv_f32 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_gemv_f32_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_rmsnorm = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_rmsnorm_q8_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_df_rope = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_df_qk_norm_rope_f32", .msl_source = msl, .math_mode = .precise });
-    const pso_copy_strided = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "qs_fusion_copy_strided_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_init_hc = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_init_hc_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_hc_norm = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_hc_norm_q8_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_hc_premix = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_hc_pre_mix_q8_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_scale_silu = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_scale_silu_q8_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_conv4 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_conv4_silu_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_ple_gate = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_ple_gate_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_qk_rope = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_qk_rope_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_iprep = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_iprep_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_pool = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_qsa_pool_f16", .msl_source = msl, .math_mode = .precise });
+    const pso_router = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_moe_router_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_swiglu = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_swiglu_q8_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_rowdot = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_rowdot_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_gemv_bf16 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_gemv_bf16_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_gemv_f32 = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_gemv_f32_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_rmsnorm = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_rmsnorm_q8_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_df_rope = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_df_qk_norm_rope_f32", .msl_source = msl, .math_mode = .precise });
+    const pso_copy_strided = try qs.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{ .fn_name_z = "qs_fusion_copy_strided_f32", .msl_source = msl, .math_mode = .precise });
 
     var rng = test_operands.Rng.init(0x5153_4750_5541_5558);
 

@@ -261,7 +261,6 @@ threadlocal var tls_err_frame: ?*ErrFrame = null;
 /// so failing MLX calls made by user code open their own root frame and reach the error handler.
 const SuspendedErrFrame = struct {
     saved: ?*ErrFrame,
-
     fn enter() SuspendedErrFrame {
         const saved = tls_err_frame;
         tls_err_frame = null;
@@ -496,7 +495,6 @@ pub const Lineage = struct {
     /// `TOO_MANY` if there were more, or if one of them had too many.
     n: u8 = 0,
     from: [6]u64 = undefined,
-
     const TOO_MANY = 255;
     const WATCHED = 16;
     var g_watched: std.atomic.Value(u32) = .init(0);
@@ -891,7 +889,6 @@ pub const RuntimeEpoch = struct {
     }
 
     _raw: u64 = 0,
-
     fn init(rt_id: u64, seq: u64) RuntimeEpoch {
         if (seq == EPOCH_NONE) return .none;
         std.debug.assert(rt_id > 0 and rt_id <= MAX_RT_ID);
@@ -922,7 +919,6 @@ pub const RuntimeEpoch = struct {
 
 const AtomicRuntimeEpoch = struct {
     raw: std.atomic.Value(u64) = .init(0),
-
     inline fn init(ep: RuntimeEpoch) AtomicRuntimeEpoch {
         return .{ .raw = .init(ep._raw) };
     }
@@ -968,7 +964,6 @@ pub const ConstRingCore = struct {
     live: usize = 1,
     closed: bool = false,
     slot_in_use: []bool,
-
     fn create(ctx: *root.Context, slot_bytes: usize, num_slots: usize) ?*ConstRingCore {
         std.debug.assert(num_slots > 0 and (num_slots & (num_slots - 1)) == 0);
         std.debug.assert(num_slots <= std.math.maxInt(u16) + 1);
@@ -1122,7 +1117,6 @@ inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.Buff
 const InputWriteAccess = union(enum) {
     read_only,
     custom_reflected: u32,
-
     inline fn isWritten(self: InputWriteAccess, idx: usize) bool {
         return switch (self) {
             .read_only => false,
@@ -1407,7 +1401,6 @@ const ActiveStream = struct {
     synced_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
     reaped_epoch: u64 = EPOCH_NONE,
     synced_through: u64 = EPOCH_NONE,
-
     // Completion handler state (leaf lock `handler_mu`; NEVER acquires `mu`).
     handler_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     handler_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
@@ -1419,7 +1412,6 @@ const ActiveStream = struct {
     /// each paired with its own thread-captured Metal diagnostic (never shared across epochs).
     failed_epochs: std.ArrayListUnmanaged(FailedEpoch) = .empty,
     failed_count: std.atomic.Value(usize) = .init(0),
-
     // Direct-session metadata owned by `ActiveStream` while `open == .external` (`.session`).
     session_early_kick_dispatches: u32 = 0,
     session_early_kicked: bool = false,
@@ -1430,12 +1422,10 @@ const ActiveStream = struct {
     /// Owning `Runtime` (set by `Runtime.initInPlace`; null in standalone unit tests) so the first
     /// real GPU command-buffer commit triggers `#1477` background pre-warm lazily.
     owner_rt: ?*Runtime = null,
-
     const FailedEpoch = struct {
         epoch: u64,
         cause_len: u16 = 0,
         cause: [768]u8 = undefined,
-
         fn fromCause(ep: u64, cause: []const u8) FailedEpoch {
             var out: FailedEpoch = .{ .epoch = ep };
             out.setCause(cause);
@@ -2682,7 +2672,6 @@ const Runtime = struct {
     prewarm_triggered: std.atomic.Value(u8),
     // MLX's allocator memory limit. Wired residency limit lives solely on `DeviceFacts.ledger` (`#1121` P3).
     memory_limit: std.atomic.Value(usize),
-
     fn initInPlace(self: *Runtime, ctx_val: root.Context) ext.Error!void {
         self.ctx = ctx_val;
         if (self.ctx.id == 0) self.ctx.id = root.Context.nextId();
@@ -2863,7 +2852,6 @@ const RuntimeOwner = struct {
     pub const Lease = struct {
         rt: *Runtime,
         is_root: bool,
-
         pub inline fn release(self: Lease) void {
             RuntimeOwner.releaseLease(self);
         }
@@ -3135,7 +3123,6 @@ const StreamToken = struct {
     next: ?*StreamToken = null,
     /// The streams a thread-local handle has given out, one per thread; null for a plain stream.
     per_thread: ?*ThreadStream = null,
-
     const ThreadStream = struct { thread: std.Thread.Id, stream: *StreamToken, next: ?*ThreadStream };
 
     /// Held for `next`, `per_thread` and `count`.
@@ -3258,7 +3245,6 @@ pub const ActiveSession = struct {
     capture_saw_managed_read: bool = false,
     capture_saw_managed_write: bool = false,
     capture_allocator: std.mem.Allocator = std.heap.c_allocator,
-
     /// Reads the active session's epoch through `RuntimeOwner` (zero raw `*ActiveStream` pointer).
     fn currentEpoch(self: *const ActiveSession) RuntimeEpoch {
         if (self.record_only or self.owner_rt_id == 0 or self.direct_token == 0) return .none;
@@ -3276,7 +3262,6 @@ const ResolvedSession = struct {
     wave_engine: ?*root.WaveEngine,
     stream: ?*ActiveStream,
     ep: RuntimeEpoch,
-
     inline fn release(self: ResolvedSession) void {
         if (self.lease) |l| l.release();
     }
@@ -3325,7 +3310,6 @@ const ActiveCtx = struct {
     ctx: *root.Context,
     lease: ?RuntimeLease,
     is_custom_session: bool,
-
     inline fn release(self: ActiveCtx) void {
         if (self.lease) |l| l.release();
     }
@@ -3359,7 +3343,7 @@ fn compilePrewarmItem(target_ctx_id: u64, item: *const prewarm.PrewarmItem) prew
     defer lease.release();
     if (lease.rt.ctx.id != target_ctx_id) return .stop;
     const ctx = &lease.rt.ctx;
-    _ = ctx.pipelines.getOrCompileStaticFcBackground(
+    _ = root.precompiled_catalog.compileUnitFcBackground(&ctx.pipelines,
         ctx.dev,
         .msl,
         item.source,
@@ -3383,7 +3367,7 @@ pub fn compileInBackground(key: root.PipelineCache.StaticKey) void {
             var buf: [161]u8 = @splat(0);
             @memcpy(buf[0..len], name[0..len]);
             const ctx = &lease.rt.ctx;
-            _ = ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, source, buf[0..len :0], math_mode) catch return;
+            _ = root.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, source, buf[0..len :0], math_mode) catch return;
         }
     };
     var name: [160]u8 = undefined;
@@ -3521,7 +3505,6 @@ fn noteFreeBytes(n: usize) void {
 const LazyKey = union(enum) {
     words: [2]u32,
     box: *ArrayBox,
-
     fn deinit(self: LazyKey) void {
         if (self == .box) self.box.release();
     }
@@ -3530,7 +3513,6 @@ const LazyKey = union(enum) {
 const LazyUniformBound = union(enum) {
     scalar_bits: u64,
     box: *ArrayBox,
-
     fn deinit(self: LazyUniformBound) void {
         if (self == .box) self.box.release();
     }
@@ -3554,7 +3536,6 @@ const LazyQuantGroup = struct {
     },
     out_boxes: [3]?*ArrayBox = @splat(null),
     n_outs: u8,
-
     fn release(self: *LazyQuantGroup) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         if (self.input) |inp| inp.release();
@@ -3583,7 +3564,6 @@ const LazySliceUpdate = struct {
 
     src: *ArrayBox,
     items: std.ArrayListUnmanaged(Item) = .empty,
-
     /// Takes a reference on `upd`.
     fn append(self: *LazySliceUpdate, upd: *ArrayBox, start: [*]const c_int, stop: [*]const c_int, strides: [*]const c_int) ext.Error!void {
         const nd: usize = self.src.meta().ndim;
@@ -3625,7 +3605,6 @@ const LazyInitSpec = struct {
         file_cast: *ArrayBox,
         slice_update: LazySliceUpdate,
     },
-
     fn deinit(self: *LazyInitSpec) void {
         self.releaseRefs();
         std.heap.c_allocator.destroy(self);
@@ -3659,7 +3638,6 @@ pub const LayoutFlags = struct {
     contiguous: bool = true,
     row_contiguous: bool = true,
     col_contiguous: bool = true,
-
     pub fn forContiguous(dims: []const i32) LayoutFlags {
         var total: usize = 1;
         var max_dim: usize = 0;
@@ -3684,7 +3662,6 @@ pub const TensorLayout = struct {
     strides: [ext.types.MAX_DIMS]i64,
     data_size: usize,
     flags: LayoutFlags,
-
     pub inline fn shapeSlice(self: *const TensorLayout) []const i32 {
         return self.shape[0..self.ndim];
     }
@@ -3721,7 +3698,6 @@ const TensorMeta = struct {
     ndim: u8,
     shape: [ext.types.MAX_DIMS]i32,
     strides: [ext.types.MAX_DIMS]i64,
-
     inline fn shapeSlice(self: *const TensorMeta) []const i32 {
         return self.shape[0..self.ndim];
     }
@@ -3764,7 +3740,6 @@ pub const LogicalMeta = struct {
     strides: [ext.types.MAX_DIMS]i64,
     data_size: usize,
     flags: LayoutFlags,
-
     pub inline fn shapeSlice(self: *const LogicalMeta) []const i32 {
         return self.shape[0..self.ndim];
     }
@@ -4246,7 +4221,6 @@ pub const ArrayBox = struct {
     /// Id of this array in the order window, if an operation that may be fused away wrote it; else 0. Clearing it rules the
     /// fusion out, because the window then never hears that the array was freed.
     value_id: std.atomic.Value(u32) = .init(0),
-
     inline fn assertDTypeInvariant(self: *const ArrayBox) void {
         if (toQsDType(self.logical_dtype)) |dt| {
             std.debug.assert(self._tensor_raw.dtype == dt or self.storage == .empty);
@@ -5654,7 +5628,6 @@ const LazyFillScope = struct {
     session: ?*ActiveSession,
     trace: ?*compile_trace.Trace,
     shape_only: ?*compile_trace.ShapeOnly,
-
     pub fn enter() LazyFillScope {
         const saved: LazyFillScope = .{ .session = tls_session, .trace = compile_trace.active, .shape_only = compile_trace.shape_only };
         tls_session = null;
@@ -6111,7 +6084,6 @@ const OutputSpec = struct {
     /// Explicit `#1514` KV exact-allocation rule for this output (overrides ambient `kv_alloc` TLS
     /// scope so helper `castBox` temporaries cannot steal or lose exactness).
     kv_rule: ?kv_alloc.Rule = null,
-
     fn apply(self: OutputSpec, box: *ArrayBox) void {
         if (self.logical_dtype) |ldt| {
             std.debug.assert(ldt == .complex64);
@@ -6638,7 +6610,6 @@ pub const NativeDirectSession = struct {
     session: ?*ActiveSession = null,
     last_dispatches: u32 = 0,
     last_barriers: u32 = 0,
-
     pub fn init() NativeDirectSession {
         return .{};
     }
@@ -6786,7 +6757,6 @@ const GraphResources = struct {
     exec_arena: ?ext.Arena = null,
     const_arena: ?ext.Arena = null,
     retained_boxes: std.ArrayListUnmanaged(*ArrayBox) = .empty,
-
     fn dropHold(h: *ext.Hold) void {
         const self: *GraphResources = @fieldParentPtr("hold", h);
         for (self.retained_boxes.items) |rb| rb.release();
@@ -6848,7 +6818,6 @@ pub const NativeGraph = struct {
     /// T13 / G5 can probe `MTLResidencySet` membership directly with `residencyContainsForTest`.
     last_exec_arena_raw_for_test: if (@import("builtin").is_test) ?*anyopaque else void =
         if (@import("builtin").is_test) null else {},
-
     pub fn init(allocator: std.mem.Allocator) NativeGraph {
         return .{
             .allocator = allocator,
@@ -7890,7 +7859,7 @@ fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u
     if (comptime @import("builtin").is_test) {
         _ = g_elem_pso_dispatches_for_test.fetchAdd(1, .monotonic);
     }
-    return cache.getOrCompileBundle(dev, try elemBundle(fn_name_z, abi_order, abi_caller));
+    return root.precompiled_catalog.compileUnitBundle(cache, dev, try elemBundle(fn_name_z, abi_order, abi_caller));
 }
 
 pub fn getElemPsoForTest(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
@@ -9838,7 +9807,6 @@ const ClosureBox = struct {
     compiled_inner: ?*ClosureBox = null,
     shapeless: bool = false,
     cache: compile_trace.Cache = .{},
-
     fn retain(self: *ClosureBox) void {
         _ = self.refcount.fetchAdd(1, .monotonic);
     }
@@ -10437,7 +10405,6 @@ pub const compile_host = struct {
     pub const Shape = struct {
         dims: [ext.types.MAX_DIMS]c_int = @splat(0),
         ndim: usize = 0,
-
         pub fn of(dims: []const c_int) Shape {
             var out: Shape = .{ .ndim = dims.len };
             @memcpy(out.dims[0..dims.len], dims);
@@ -10749,7 +10716,6 @@ const SafetensorsTensorEntry = struct {
     itemsize: usize = 0,
     start: u64 = 0,
     end: u64 = 0,
-
     // Stock packs tensor payloads by descending element size, then ascending key (safetensors.cpp:227-235),
     // keeping each tensor aligned to its element size.
     fn dataOrderLessThan(_: void, a: SafetensorsTensorEntry, b: SafetensorsTensorEntry) bool {
@@ -10761,7 +10727,6 @@ const SafetensorsTensorEntry = struct {
 const SafetensorsMetaEntry = struct {
     key: []const u8,
     val: []const u8,
-
     fn lessThan(_: void, a: SafetensorsMetaEntry, b: SafetensorsMetaEntry) bool {
         return std.mem.lessThan(u8, a.key, b.key);
     }
@@ -10829,7 +10794,6 @@ fn readyIo(ctx: ?*anyopaque, comptime prefix: []const u8) ?*IoBox {
 const SaveTarget = union(enum) {
     file: [*:0]const u8,
     writer: *IoBox,
-
     /// Writes the chunks in order: to a file that replaces `name` + `suffix` when complete, or to the stream.
     fn write(self: SaveTarget, suffix: []const u8, chunks: []const []const u8) !void {
         switch (self) {
@@ -11221,7 +11185,6 @@ fn openLoadInput(file: [*:0]const u8) !fsopen.File {
 const SharedLoadFile = struct {
     file: fsopen.File,
     refs: std.atomic.Value(usize) = .init(1),
-
     /// Open shard file descriptors still held by pending `.file_load` arrays (read by tests).
     var live: std.atomic.Value(usize) = .init(0);
 
@@ -11305,7 +11268,6 @@ const FileLoadPool = struct {
     job: ?*FileLoadJob = null,
     gen: u64 = 0,
     active_workers: usize = 0,
-
     fn workerMain(self: *FileLoadPool) void {
         var seen_gen: u64 = 0;
         _ = std.c.pthread_mutex_lock(&self.mu);
@@ -12236,7 +12198,6 @@ const GgufMetaEntry = union(enum) {
     array: mlx_array,
     string: [:0]u8,
     vector_string: [][:0]u8,
-
     fn deinit(self: *GgufMetaEntry) void {
         const alloc = std.heap.c_allocator;
         switch (self.*) {
@@ -12257,7 +12218,6 @@ const GgufBox = struct {
     array_keys_z: std.ArrayListUnmanaged([:0]u8) = .empty,
     metadata: std.StringHashMapUnmanaged(GgufMetaEntry) = .empty,
     meta_keys_z: std.ArrayListUnmanaged([:0]u8) = .empty,
-
     fn deinit(self: *GgufBox) void {
         const alloc = std.heap.c_allocator;
         var ait = self.arrays.valueIterator();
@@ -19971,7 +19931,6 @@ fn failStockKernel(name: []const u8, e: anyerror) c_int {
 const BroadcastShape = struct {
     ndim: usize = 0,
     dims: [ext.types.MAX_DIMS]i32 = @splat(1),
-
     fn slice(self: *const BroadcastShape) []const i32 {
         return self.dims[0..self.ndim];
     }
@@ -21488,7 +21447,6 @@ const Chain = struct {
     live: [48]mlx_array = @splat(.{}),
     n: usize = 0,
     failed: bool = false,
-
     const Unary = fn (*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int;
     const Binary = fn (*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int;
     const Reduce = fn (*mlx_array, mlx_array, ?[*]const c_int, usize, bool, mlx_stream) callconv(.c) c_int;
@@ -25591,7 +25549,7 @@ const QuantKernel = struct {
         const dims = mlx_mxfp.stockQuantizeDims(qd.w_rows, qd.k_len, qd.group_size);
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, os: []const *ArrayBox, wt: ext.Tensor, rows: u32, nt_total: u64, gx_2d: u32, nm: [:0]const u8, uid: root.metal_units.UnitId) ext.Error!void {
-                const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+                const pso = try root.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
                     .fn_name_z = nm,
                     .msl_source = root.metal_units.get(uid).source,
                     .math_mode = .mlx_stock,
@@ -25635,7 +25593,7 @@ const QuantKernel = struct {
         const dims = mlx_mxfp.stockDequantizeDims(qd.w_rows, qd.k_len, qd.bits);
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, rows: u32, nt_total: u64, gx_2d: u32, nm: [:0]const u8, uid: root.metal_units.UnitId) ext.Error!void {
-                const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+                const pso = try root.precompiled_catalog.compileUnitBundle(&ctx.pipelines, ctx.dev, .{
                     .fn_name_z = nm,
                     .msl_source = root.metal_units.get(uid).source,
                     .math_mode = .mlx_stock,
@@ -26544,7 +26502,6 @@ const MatmulOperand = struct {
     nd: usize,
     shape: [ext.types.MAX_DIMS]i32,
     strides: [ext.types.MAX_DIMS]i64,
-
     fn init(box: *ArrayBox) MatmulOperand {
         const m = box.meta();
         return .{ .box = box, .nd = m.ndim, .shape = m.shape, .strides = m.strides };
@@ -26805,7 +26762,6 @@ const ComplexMatmulOperand = struct {
     nd: usize,
     shape: [ext.types.MAX_DIMS]i32,
     strides: [ext.types.MAX_DIMS]i64,
-
     fn init(box: *LogicalBox) ComplexMatmulOperand {
         const m = box.meta();
         return .{ .box = box, .nd = m.ndim, .shape = m.shape, .strides = m.strides };
@@ -27451,7 +27407,6 @@ const F64GemmOperand = struct {
     trans: bool,
     ld: usize,
     b_strides: [ext.types.MAX_DIMS]i64 = @splat(0),
-
     fn release(self: F64GemmOperand) void {
         if (self.owned_copy) self.box.release();
     }
@@ -27908,7 +27863,6 @@ const GatherIndices = struct {
     shape: [ext.types.MAX_DIMS]i32,
     ndim: usize,
     count: u32,
-
     fn release(self: GatherIndices) void {
         self.lhs.release();
         self.rhs.release();
@@ -30068,7 +30022,7 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
             rows: usize,
         ) ext.Error!void {
             const kernel = try stockRmsNormKernelName(out_dt, ax);
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 root.metal_units.get(.kg_ops_rms_norm_mlx).source,
@@ -30508,10 +30462,9 @@ fn runRopeImpl(
         tail_plan: ?stock_copy.CopyPlan,
         tail_src_off_bytes: usize,
         tail_dst_off_bytes: usize,
-
         fn runAlloc(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, d: @This()) ext.Error!void {
             const out_t = outs[0].outputTensor();
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 root.metal_units.get(.kg_ops_rope_mlx).source,
@@ -34620,7 +34573,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
             rows: usize,
         ) ext.Error!void {
             const kernel = try stockLayerNormKernelName(out_dt, ax);
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
+            const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines,
                 ctx.dev,
                 .msl,
                 root.metal_units.get(.kg_ops_layer_norm_mlx).source,
@@ -35989,7 +35942,6 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
         box: *ArrayBox,
         bstrides: [ext.types.MAX_DIMS]i64,
         mat_strides: [2]i64,
-
         fn deinit(self: @This()) void {
             self.box.release();
         }

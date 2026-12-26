@@ -10,6 +10,7 @@ const types = @import("types.zig");
 const config = @import("config.zig");
 const hal = @import("backend/backend.zig");
 const device_facts = @import("device_facts.zig");
+const precompiled_catalog = @import("precompiled_catalog.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
 
@@ -70,6 +71,10 @@ pub const Device = struct {
         };
         const raw = try vt.deviceInitDefault(backend_cfg, &info);
         errdefer vt.deviceRelease(raw);
+        // Single host registration point (#1644): register embedded AOT metallibs at device
+        // creation so compile order never affects AOT hits (including out-of-tree callers).
+        // Strict no-op on non-Metal / mock vtables and when precompile is disabled.
+        try precompiled_catalog.ensureRegisteredVTable(vt, raw, hal.effectiveMetalLangVer(info.api_version));
         const report: quickdevice.ProbeReport = .{
             .total_memory_bytes = info.memory_size_bytes,
             .max_buffer_bytes = if (info.backend == .metal) info.observation.max_buffer_length else info.max_buffer_bytes,
