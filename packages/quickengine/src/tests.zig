@@ -1613,6 +1613,7 @@ const RegistryRace = struct {
         reader_errors: std.atomic.Value(u32) = .init(0),
         readers_ready: std.atomic.Value(u32) = .init(0),
         reader_iters: std.atomic.Value(u32) = .init(0),
+        opens: std.atomic.Value(u32) = .init(0),
     };
 
     fn refusingProbe(_: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
@@ -1660,7 +1661,8 @@ const RegistryRace = struct {
             var info: abi.Info = undefined;
             if (e.open.?(&o, &info, &v)) |h| {
                 e.close.?(h);
-            } else {
+                _ = st.opens.fetchAdd(1, .monotonic);
+            } else if (!std.mem.eql(u8, v.whySlice(), qe.ModelSlot.refusal)) { // another reader has the one model open
                 _ = st.reader_errors.fetchAdd(1, .monotonic);
             }
             _ = st.reader_iters.fetchAdd(1, .release);
@@ -1711,6 +1713,7 @@ test "quickengine registry R04/R05: probes and engines race register until the r
     try std.testing.expect(state.full_seen.load(.acquire));
     try std.testing.expectEqual(@as(u32, 4), state.readers_ready.load(.acquire));
     try std.testing.expect(state.reader_iters.load(.acquire) > 0);
+    try std.testing.expect(state.opens.load(.acquire) > 0);
     try std.testing.expectEqual(@as(u32, 0), state.reader_errors.load(.acquire));
 
     var v: abi.Verdict = .{};
@@ -2366,6 +2369,61 @@ test "#409 E01: post-close calls, double close, and stale handle after slot reus
     col2.waitFinished();
     try std.testing.expectEqual(abi.Reason.length, col2.reason);
     try std.testing.expectEqual(@as(u32, 0), MockModel.post_close_hook_calls.load(.acquire));
+}
+
+test "one model per process: a second open is refused until the first is closed (#1627)" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.builtin_engine;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://nodraft"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    const Opener = struct {
+        open_args: *const abi.Open,
+        ready: *std.atomic.Value(u32),
+        handle: ?*anyopaque = null,
+        why: abi.Verdict = .{},
+
+        fn run(self: *@This()) void {
+            _ = self.ready.fetchAdd(1, .acq_rel);
+            while (self.ready.load(.acquire) < 2) std.Thread.yield() catch {};
+            var info: abi.Info = undefined;
+            self.handle = eng.open.?(self.open_args, &info, &self.why);
+        }
+    };
+
+    for (0..20) |_| {
+        // A failed open gives the place back.
+        var bad = o;
+        bad.settings_json = abi.Str.of("{}");
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        try std.testing.expect(eng.open.?(&bad, &info, &v) == null);
+
+        // Two threads at once: one of them gets it.
+        var ready: std.atomic.Value(u32) = .init(0);
+        var openers: [2]Opener = @splat(.{ .open_args = &o, .ready = &ready });
+        const t = try std.Thread.spawn(.{}, Opener.run, .{&openers[0]});
+        openers[1].run();
+        t.join();
+        defer for (openers) |x| if (x.handle) |h| eng.close.?(h);
+        try std.testing.expect((openers[0].handle == null) != (openers[1].handle == null));
+        const refused = if (openers[0].handle == null) &openers[0] else &openers[1];
+        try std.testing.expectEqualStrings("this process already runs a model; start another process for the second one", refused.why.whySlice());
+
+        v = .{};
+        try std.testing.expect(eng.open.?(&o, &info, &v) == null);
+    }
 }
 
 test "#409 E01 (TSan): concurrent submit/cancel/status/memory/trim/tokenize/report racing with double close" {
