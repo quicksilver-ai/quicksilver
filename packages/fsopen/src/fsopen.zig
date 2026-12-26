@@ -269,7 +269,7 @@ const DIR_FOLLOW_FLAGS: std.posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, 
 
 /// Validates that `name` is a safe single path component: non-empty, not `.` or `..`,
 /// containing no `..` substring, no `/` or `\` separators, and no embedded NUL bytes.
-/// Single owner for shard filenames (`src/weights.zig`) and `.entry` paths.
+/// Single owner for shard filenames (`packages/quickweights/src/weights.zig`) and `.entry` paths.
 pub fn isSafePathComponent(name: []const u8) bool {
     if (name.len == 0) return false;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;

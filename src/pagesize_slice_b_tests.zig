@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const qs = @import("quicksilver");
+const quickweights = @import("quickweights");
 const qd = qs.quickdevice;
 const hal = qs.backend;
 const Error = qs.Error;
@@ -181,7 +182,7 @@ test "Slice B (P15, P16, P17, P19): 4 KiB-aligned parseFromBuffers under fake 64
     defer ctx.deinit();
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{unaligned_slice};
-    var sharded = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
+    var sharded = try quickweights.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
     defer sharded.deinit();
 
     const n_res = try sharded.wireAll();
@@ -206,9 +207,9 @@ test "Slice B (P15, P16, P17, P19): 4 KiB-aligned parseFromBuffers under fake 64
 
     try std.testing.expectError(
         Error.BufferWrapFailed,
-        qs.SafetensorsFile.parseBufferForContext(alloc, &ctx, bad_slice, false),
+        quickweights.SafetensorsFile.parseBufferForContext(alloc, &ctx, bad_slice, false),
     );
-    try std.testing.expect(std.mem.indexOf(u8, qs.weights.lastWeightError(), "layers.0.huge_straddler") != null);
+    try std.testing.expect(std.mem.indexOf(u8, quickweights.weights.lastWeightError(), "layers.0.huge_straddler") != null);
 }
 
 test "Slice B (P14, D5, D6): unknown facts refuse, and openHostReadOnly returns NotAdmitted on GPU wrap" {
@@ -269,7 +270,7 @@ test "Slice B (P14, D5, D6): unknown facts refuse, and openHostReadOnly returns 
     const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/host_only.safetensors", .{&tmp.sub_path});
     defer alloc.free(path);
 
-    var sf_host = try qs.SafetensorsFile.openHostReadOnly(alloc, path);
+    var sf_host = try quickweights.SafetensorsFile.openHostReadOnly(alloc, path);
     defer sf_host.deinit();
     try std.testing.expectEqualSlices(u8, &pay, sf_host.getBytes("w").?);
     try std.testing.expectError(Error.NotAdmitted, sf_host.wrapTensor("w"));
@@ -340,9 +341,9 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
     defer ctx.deinit();
 
     const led = try dev.ledger();
-    var target = try qs.SafetensorsFile.open(alloc, &ctx, target_path);
+    var target = try quickweights.SafetensorsFile.open(alloc, &ctx, target_path);
     errdefer target.deinit();
-    var draft = try qs.SafetensorsFile.open(alloc, &ctx, draft_path);
+    var draft = try quickweights.SafetensorsFile.open(alloc, &ctx, draft_path);
     errdefer draft.deinit();
     try std.testing.expectEqual(@as(u64, shard_admitted * 2), led.snapshot().reserved);
 
@@ -537,7 +538,7 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
             return fsopen.mapFileReadOnly(file, len);
         }
     };
-    defer qs.weights.resetTestHooks();
+    defer quickweights.weights.resetTestHooks();
 
     // R05 + N10 (refused): tiny budget -> openDir refuses with MemoryBudgetExceeded, 0 map calls, 0 leaked fds.
     {
@@ -549,9 +550,9 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         defer ctx_tiny.deinit();
 
         MapCounter.calls = 0;
-        qs.weights.setTestHooks(.{ .map_fn = MapCounter.mapFn });
+        quickweights.weights.setTestHooks(.{ .map_fn = MapCounter.mapFn });
         const fds_before = try countOpenFds();
-        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, &ctx_tiny, sharded_dir));
+        try std.testing.expectError(Error.MemoryBudgetExceeded, quickweights.ShardedSafetensors.openDir(alloc, &ctx_tiny, sharded_dir));
         const fds_after = try countOpenFds();
         try std.testing.expectEqual(@as(usize, 0), MapCounter.calls);
         try std.testing.expectEqual(fds_before, fds_after);
@@ -577,9 +578,9 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         defer ctx_between.deinit();
 
         MapCounter.calls = 0;
-        qs.weights.setTestHooks(.{ .map_fn = MapCounter.mapFn });
+        quickweights.weights.setTestHooks(.{ .map_fn = MapCounter.mapFn });
         const fds_before = try countOpenFds();
-        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, &ctx_between, sharded_dir));
+        try std.testing.expectError(Error.MemoryBudgetExceeded, quickweights.ShardedSafetensors.openDir(alloc, &ctx_between, sharded_dir));
         const fds_after = try countOpenFds();
         try std.testing.expectEqual(@as(usize, 0), MapCounter.calls);
         try std.testing.expectEqual(fds_before, fds_after);
@@ -594,7 +595,7 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         defer ctx_exact.deinit();
 
         MapCounter.calls = 0;
-        var sharded = try qs.ShardedSafetensors.openDir(alloc, &ctx_exact, sharded_dir);
+        var sharded = try quickweights.ShardedSafetensors.openDir(alloc, &ctx_exact, sharded_dir);
         try std.testing.expectEqual(@as(usize, 2), MapCounter.calls);
         try std.testing.expectEqual(sum_shards, (try ctx_exact.dev.ledger()).snapshot().reserved);
         sharded.deinit();
@@ -605,7 +606,7 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
     {
         try std.testing.expectError(
             Error.MemoryBudgetExceeded,
-            qs.weights.sumShardSizesChecked(&.{ std.math.maxInt(u64) - 8, 16 }),
+            quickweights.weights.sumShardSizesChecked(&.{ std.math.maxInt(u64) - 8, 16 }),
         );
         var prof_ok = try makeProfile(alloc, page, 64 * 1024 * 1024, 64 * 1024 * 1024);
         defer prof_ok.deinit(alloc);
@@ -620,11 +621,11 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
             }
         };
         MapCounter.calls = 0;
-        qs.weights.setTestHooks(.{
+        quickweights.weights.setTestHooks(.{
             .map_fn = MapCounter.mapFn,
             .size_override_fn = OverflowOverride.override,
         });
-        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, &ctx_ok, sharded_dir));
+        try std.testing.expectError(Error.MemoryBudgetExceeded, quickweights.ShardedSafetensors.openDir(alloc, &ctx_ok, sharded_dir));
         try std.testing.expectEqual(@as(usize, 0), MapCounter.calls);
     }
 
@@ -658,13 +659,13 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         defer ctx_ok.deinit();
 
         MapCounter.calls = 0;
-        qs.weights.setTestHooks(.{
+        quickweights.weights.setTestHooks(.{
             .map_fn = MapCounter.mapFn,
             .after_admit_fn = SwapCtx.onAfterAdmit,
             .after_admit_ctx = @ptrCast(&swap_ctx),
         });
         const fds_before = try countOpenFds();
-        var sf = try qs.SafetensorsFile.open(alloc, &ctx_ok, target_z);
+        var sf = try quickweights.SafetensorsFile.open(alloc, &ctx_ok, target_z);
         const fds_after_open = try countOpenFds();
         try std.testing.expect(swap_ctx.swapped);
         try std.testing.expectEqual(@as(usize, 1), MapCounter.calls);
@@ -692,9 +693,9 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         defer ctx_ok.deinit();
 
         MapCounter.calls = 0;
-        qs.weights.setTestHooks(.{ .map_fn = MapCounter.mapFn });
+        quickweights.weights.setTestHooks(.{ .map_fn = MapCounter.mapFn });
         const fds_before = try countOpenFds();
-        try std.testing.expectError(Error.InvalidShape, qs.SafetensorsFile.open(alloc, &ctx_ok, fifo_z));
+        try std.testing.expectError(Error.InvalidShape, quickweights.SafetensorsFile.open(alloc, &ctx_ok, fifo_z));
         const fds_after = try countOpenFds();
         try std.testing.expectEqual(@as(usize, 0), MapCounter.calls);
         try std.testing.expectEqual(fds_before, fds_after);

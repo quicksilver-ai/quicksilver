@@ -1,12 +1,14 @@
 # quickweights
 
-quickweights gives the axes of a weight tensor names, so that the Zig compiler finds a tensor with the wrong axis order. It also describes in one place how each weight changes between the file and the GPU.
+quickweights gives the axes of a weight tensor names, so that the Zig compiler finds a tensor with the wrong axis order. It also describes in one place how each weight changes between the file and the GPU, and it opens Safetensors files.
 
 ## When to use it
 
 Use it when you write a model for the Quicksilver runtime. Two tensors can have the same shape but a different meaning, for example `[in, out]` and `[out, in]` with 128 by 128 numbers. Without names, a mistake there gives wrong text and no error.
 
-It is only for models that use Quicksilver tensors. It does not open files. It has no C interface.
+It is only for models that use Quicksilver tensors. It has no C interface.
+
+`SafetensorsFile` opens one Safetensors file, and `ShardedSafetensors` opens a model directory with several. Both map the files into memory, so the GPU reads the weights without a copy. `AlignedWeightArena` holds copies of weights that do not start at a multiple of 128 bytes in the file.
 
 ## Example: convert a weight
 
@@ -107,4 +109,4 @@ All of them are in [src/root.zig](src/root.zig).
 
 Run `zig build quickweights-test -Dprecompile-metal=false` in the repository root. It also checks that wrong layouts do not compile.
 
-quickweights needs [quickformats](../quickformats/README.md) and the Quicksilver runtime. No other package in this repository uses it.
+quickweights needs [quickformats](../quickformats/README.md), [fsopen](../fsopen/README.md) and the Quicksilver runtime. [quickquant](../quickquant/README.md) uses it.

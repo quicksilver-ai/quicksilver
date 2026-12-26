@@ -1527,6 +1527,30 @@ fn addOpContractNegChecks(
     return step;
 }
 
+/// Module options of `packages/quickweights` on `quicksilver`, which must be a root of `core`: both
+/// share the leaf modules (`fsopen`, `quickformats`), because one file may belong to one module only.
+fn quickweightsOptions(
+    b: *std.Build,
+    core: CoreModules,
+    quicksilver: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    sanitize_thread: ?bool,
+) std.Build.Module.CreateOptions {
+    return .{
+        .root_source_file = b.path("packages/quickweights/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = sanitize_thread,
+        .imports = b.allocator.dupe(std.Build.Module.Import, &.{
+            .{ .name = "quicksilver", .module = quicksilver },
+            .{ .name = "quickformats", .module = core.quickformats },
+            .{ .name = "fsopen", .module = core.fsopen },
+        }) catch @panic("OOM"),
+    };
+}
+
 /// Native Zig compile-failure & positive-control checks for `packages/quickweights`:
 /// proves axis-order mixups, norm-convention mixups, and invalid `WeightSpec`/`TypedTensor`
 /// declarations fail at `zig build` time instead of silently producing wrong logits (#1365).
@@ -2322,6 +2346,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
+    const qw_mod = b.addModule("quickweights", quickweightsOptions(b, core, qs_mod, target, optimize, null));
+    const qw_test_pkg_mod = b.createModule(quickweightsOptions(b, core, qs_test_mod, target, optimize, null));
     const qq_mod = b.addModule("quickquant", .{
         .root_source_file = b.path("packages/quickquant/src/root.zig"),
         .target = target,
@@ -2331,6 +2357,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "quickweights", .module = qw_mod },
         },
     });
     const qq_test_pkg_mod = b.createModule(.{
@@ -2342,6 +2369,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "quickweights", .module = qw_test_pkg_mod },
         },
     });
     const qst_serve_mod = b.addModule("quickstream", .{
@@ -2373,24 +2401,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
         },
     });
-    const qw_mod = b.addModule("quickweights", .{
-        .root_source_file = b.path("packages/quickweights/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = core.root },
-            .{ .name = "quickformats", .module = qf_mod },
-        },
-    });
-    const qw_host_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickweights/src/root.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = core_host.root },
-            .{ .name = "quickformats", .module = core_host.quickformats },
-        },
-    });
+    const qw_host_mod = b.createModule(quickweightsOptions(b, core_host, core_host.root, b.graph.host, optimize, null));
     const quicktok_mlx_serve_dir = b.option(
         []const u8,
         "quicktok-mlx-serve-dir",
@@ -2496,6 +2507,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickweights", .module = qw_test_pkg_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "precompiled_metallibs", .module = core.test_precompiled_metallibs },
             .{ .name = "quickgroup_fusion_msl", .module = core.test_quickgroup_fusion_msl },
@@ -2596,10 +2608,14 @@ pub fn build(b: *std.Build) void {
     const qw_tests = addQsTest(b, "quickweights-test", qw_test_mod, filters);
     const run_qw = b.addRunArtifact(qw_tests);
     test_step.dependOn(&run_qw.step);
+    // The tests inside the package files (the Safetensors loader).
+    const run_qw_unit = b.addRunArtifact(addQsTest(b, "quickweights-unit-test", qw_test_pkg_mod, filters));
+    test_step.dependOn(&run_qw_unit.step);
     const qw_neg_step = addQuickweightsNegChecks(b, qw_host_mod, optimize);
     test_step.dependOn(qw_neg_step);
     const qw_step = b.step("quickweights-test", "Run quickweights typed layout, SafeTensors transform, BufferPlan, and compile-fail tests");
     qw_step.dependOn(&run_qw.step);
+    qw_step.dependOn(&run_qw_unit.step);
     qw_step.dependOn(qw_neg_step);
 
     const objc_no_env_step = b.step("objc-no-env-neg-check", "Verify Objective-C poison header refuses direct env reads under shared OBJC_FLAGS");
@@ -2669,7 +2685,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickweights", .module = qw_mod },
+        },
     });
     const residency_hold_tests = addQsTest(b, "residency-hold-test", residency_hold_mod, filters);
     const run_residency_hold = b.addRunArtifact(residency_hold_tests);
@@ -2721,6 +2740,7 @@ pub fn build(b: *std.Build) void {
     qs_test_step.dependOn(&run_op_contract.step);
     qs_test_step.dependOn(op_contract_neg_step);
     qs_test_step.dependOn(&run_qw.step);
+    qs_test_step.dependOn(&run_qw_unit.step);
     qs_test_step.dependOn(qw_neg_step);
     qs_test_step.dependOn(&run_slice_a.step);
     qs_test_step.dependOn(&run_residency_hold.step);
@@ -2731,7 +2751,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickweights", .module = qw_test_pkg_mod },
+        },
     });
     const registry_tests = addQsTest(b, "registry-lifecycle-test", registry_test_mod, filters);
     const run_registry = b.addRunArtifact(registry_tests);
@@ -2762,13 +2785,17 @@ pub fn build(b: *std.Build) void {
         .verify_readonly_inputs = verify_readonly_inputs,
     });
     const qs_tsan_mod = core_tsan.root;
+    const qw_tsan_mod = b.createModule(quickweightsOptions(b, core_tsan, qs_tsan_mod, target, optimize, true));
     const registry_tsan_mod = b.createModule(.{
         .root_source_file = b.path("src/registry_lifecycle_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .sanitize_thread = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_tsan_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_tsan_mod },
+            .{ .name = "quickweights", .module = qw_tsan_mod },
+        },
     });
     const registry_tsan_tests = addQsTest(b, "registry-lifecycle-tsan-test", registry_tsan_mod, filters);
     const run_registry_tsan = b.addRunArtifact(registry_tsan_tests);
@@ -2794,7 +2821,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .sanitize_thread = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_tsan_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_tsan_mod },
+            .{ .name = "quickweights", .module = qw_tsan_mod },
+        },
     });
     const residency_tsan_tests = addQsTest(b, "residency-hold-tsan-test", residency_tsan_mod, filters);
     const run_residency_tsan = b.addRunArtifact(residency_tsan_tests);
@@ -3021,6 +3051,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "quickweights", .module = qw_test_pkg_mod },
             .{ .name = "quickquant", .module = qq_test_pkg_mod },
         },
     });
@@ -4466,6 +4497,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
+            .{ .name = "quickweights", .module = qw_test_pkg_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
@@ -5251,6 +5283,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "quickweights", .module = qw_mod },
             .{ .name = "quickquant", .module = qq_mod },
         },
     });

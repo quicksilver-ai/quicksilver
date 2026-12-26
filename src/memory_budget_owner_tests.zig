@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const quickweights = @import("quickweights");
 const qd = qs.quickdevice;
 const hal = qs.backend;
 const Error = qs.Error;
@@ -254,7 +255,7 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
     defer if (!ctx_deinited) ctx.deinit();
 
     // 1. Admitted shard rounds to 2 * PG (#1121 N1) and wires both 16 KiB windows without double-count!
-    var sf = try qs.SafetensorsFile.open(alloc, &ctx, path);
+    var sf = try quickweights.SafetensorsFile.open(alloc, &ctx, path);
     var sf_deinited = false;
     defer if (!sf_deinited) sf.deinit();
     const admitted_bytes = facts.ledger.reservedBytes();
@@ -300,7 +301,7 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
     // 4. Starting with wired_limit = 1 page: wire wraps both windows, wires only 1.
     var ctx2 = try qs.Context.initFromDeviceAndStream(alloc, dev, queue);
     defer ctx2.deinit();
-    var sf2 = try qs.SafetensorsFile.open(alloc, &ctx2, path);
+    var sf2 = try quickweights.SafetensorsFile.open(alloc, &ctx2, path);
     defer sf2.deinit();
     const adds_before = spy.adds;
     const n2 = try sf2.wire();
@@ -596,13 +597,13 @@ const WeightsCloseSpy = struct {
 
 test "#395/#1121 P1: comptime API surface locks single-owner deinit() and unified GpuHold/Lease" {
     comptime {
-        if (@hasDecl(qs.SafetensorsFile, "close")) @compileError("SafetensorsFile.close must be renamed to deinit() (#1121 D4)");
-        if (@hasDecl(qs.SafetensorsFile, "parseBufferForDevice")) @compileError("SafetensorsFile.parseBufferForDevice must be replaced by parseBufferForContext()");
-        if (@hasDecl(qs.ShardedSafetensors, "close")) @compileError("ShardedSafetensors.close must be renamed to deinit() (#1121 D4)");
-        if (@hasDecl(qs.ShardedSafetensors, "deinitWithWraps")) @compileError("ShardedSafetensors.deinitWithWraps must be replaced by deinit()");
-        if (@hasDecl(qs.ShardedSafetensors, "parseFromBuffersForDevice")) @compileError("ShardedSafetensors.parseFromBuffersForDevice must be replaced by parseFromBuffersForContext()");
-        if (!@hasDecl(qs.SafetensorsFile, "deinit")) @compileError("SafetensorsFile.deinit must exist");
-        if (!@hasDecl(qs.ShardedSafetensors, "deinit")) @compileError("ShardedSafetensors.deinit must exist");
+        if (@hasDecl(quickweights.SafetensorsFile, "close")) @compileError("SafetensorsFile.close must be renamed to deinit() (#1121 D4)");
+        if (@hasDecl(quickweights.SafetensorsFile, "parseBufferForDevice")) @compileError("SafetensorsFile.parseBufferForDevice must be replaced by parseBufferForContext()");
+        if (@hasDecl(quickweights.ShardedSafetensors, "close")) @compileError("ShardedSafetensors.close must be renamed to deinit() (#1121 D4)");
+        if (@hasDecl(quickweights.ShardedSafetensors, "deinitWithWraps")) @compileError("ShardedSafetensors.deinitWithWraps must be replaced by deinit()");
+        if (@hasDecl(quickweights.ShardedSafetensors, "parseFromBuffersForDevice")) @compileError("ShardedSafetensors.parseFromBuffersForDevice must be replaced by parseFromBuffersForContext()");
+        if (!@hasDecl(quickweights.SafetensorsFile, "deinit")) @compileError("SafetensorsFile.deinit must exist");
+        if (!@hasDecl(quickweights.ShardedSafetensors, "deinit")) @compileError("ShardedSafetensors.deinit must exist");
 
         // #1121 P1 retired names must not exist on public surfaces.
         if (@hasDecl(qs, "Reservation")) @compileError("qs.Reservation must be replaced by qs.Lease");
@@ -671,7 +672,7 @@ test "#395 (W02/W04): Context-bound close() evicts wraps, commits residency befo
     defer alloc.free(buf1);
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{ buf0, buf1 };
-    var sharded = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
+    var sharded = try quickweights.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
 
     // W02: wireAll -> deinit() evicts both wraps and commits residency strictly before release.
     try std.testing.expectEqual(@as(usize, 2), try sharded.wireAll());
@@ -692,7 +693,7 @@ test "#395 (W02/W04): Context-bound close() evicts wraps, commits residency befo
     try std.testing.expect(spy.last_event_was_commit);
 
     // W04: re-mounting a mapping at the EXACT same host addresses must wrap fresh (no stale WrapCache hit).
-    var sharded2 = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
+    var sharded2 = try quickweights.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
     defer sharded2.deinit();
     const wraps_before = spy.wrap_calls;
     _ = try sharded2.wrapTensor("w0");
@@ -747,7 +748,7 @@ test "#395 (W06): partial failure in wireAll and multi-window wire rolls back wr
     defer alloc.free(buf1);
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{ buf0, buf1 };
-    var sharded = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
+    var sharded = try quickweights.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
     defer sharded.deinit();
 
     try std.testing.expectError(Error.BufferWrapFailed, sharded.wireAll());
@@ -777,7 +778,7 @@ test "#395 (W06): partial failure in wireAll and multi-window wire rolls back wr
     spy.release_calls = 0;
     spy.last_event_was_commit = false;
 
-    var sf_multi = try qs.SafetensorsFile.parseBufferForContext(alloc, &ctx, buf_multi, false);
+    var sf_multi = try quickweights.SafetensorsFile.parseBufferForContext(alloc, &ctx, buf_multi, false);
     defer sf_multi.deinit();
 
     try std.testing.expectError(Error.BufferWrapFailed, sf_multi.wire());
@@ -828,7 +829,7 @@ test "#395 (W08): AlignedWeightArena.deinit() automatically evicts residency and
     const shape = [_]i32{2};
 
     // Case A: idle slab is wired+auto-committed on creation and evicted+committed strictly before bufferRelease on arena.deinit().
-    var arena = ctx.createAlignedWeightArena(alloc);
+    var arena = quickweights.AlignedWeightArena.initWithContext(alloc, &ctx);
     arena.next_slab_bytes = PG;
     _ = try arena.copyAligned(&raw_w, &shape, .float32);
     try std.testing.expectEqual(@as(usize, 1), spy.adds);
@@ -844,7 +845,7 @@ test "#395 (W08): AlignedWeightArena.deinit() automatically evicts residency and
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
 
     // Case B: in-flight GPU ref defers eviction+release across arena.deinit(), then evicts before release on drop.
-    var arena2 = ctx.createAlignedWeightArena(alloc);
+    var arena2 = quickweights.AlignedWeightArena.initWithContext(alloc, &ctx);
     arena2.next_slab_bytes = PG;
     const t_aligned = try arena2.copyAligned(&raw_w, &shape, .float32);
     const in_flight = t_aligned.owner.?;
@@ -982,7 +983,7 @@ test "#1121 P1 (M33): MappedBacking defers munmap and Lease release across in-fl
         var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
         defer ctx.deinit();
 
-        var sf = try qs.SafetensorsFile.open(alloc, &ctx, single_path);
+        var sf = try quickweights.SafetensorsFile.open(alloc, &ctx, single_path);
         var sf_closed = false;
         defer if (!sf_closed) sf.deinit();
         try std.testing.expectEqual(@as(u64, PG), facts.ledger.reservedBytes());
@@ -1002,12 +1003,12 @@ test "#1121 P1 (M33): MappedBacking defers munmap and Lease release across in-fl
         try std.testing.expectEqual(@as(u64, PG), facts.ledger.reservedBytes());
         try std.testing.expectEqualSlices(u8, &pay0, @as([*]const u8, @ptrCast(t0.hostPtr().?))[0..pay0.len]);
         // Reload while in-flight refuses cleanly with MemoryBudgetExceeded.
-        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.SafetensorsFile.open(alloc, &ctx, single_path));
+        try std.testing.expectError(Error.MemoryBudgetExceeded, quickweights.SafetensorsFile.open(alloc, &ctx, single_path));
 
         // Dropping the in-flight GPU hold unmaps and releases Lease -> reload succeeds.
         in_flight.release();
         try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
-        var reloaded = try qs.SafetensorsFile.open(alloc, &ctx, single_path);
+        var reloaded = try quickweights.SafetensorsFile.open(alloc, &ctx, single_path);
         defer reloaded.deinit();
         try std.testing.expectEqualSlices(u8, &pay0, reloaded.getBytes("w0").?);
     }
@@ -1029,7 +1030,7 @@ test "#1121 P1 (M33): MappedBacking defers munmap and Lease release across in-fl
         var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
         defer ctx.deinit();
 
-        var sharded = try qs.ShardedSafetensors.openDir(alloc, &ctx, sharded_dir);
+        var sharded = try quickweights.ShardedSafetensors.openDir(alloc, &ctx, sharded_dir);
         try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
         const t0 = try sharded.wrapTensor("w0");
         const h0 = t0.owner.?;
@@ -1038,11 +1039,11 @@ test "#1121 P1 (M33): MappedBacking defers munmap and Lease release across in-fl
         sharded.deinit();
         try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
         try std.testing.expectEqualSlices(u8, &pay0, @as([*]const u8, @ptrCast(t0.hostPtr().?))[0..pay0.len]);
-        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, &ctx, sharded_dir));
+        try std.testing.expectError(Error.MemoryBudgetExceeded, quickweights.ShardedSafetensors.openDir(alloc, &ctx, sharded_dir));
 
         h0.release();
         try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
-        var reloaded = try qs.ShardedSafetensors.openDir(alloc, &ctx, sharded_dir);
+        var reloaded = try quickweights.ShardedSafetensors.openDir(alloc, &ctx, sharded_dir);
         defer reloaded.deinit();
         try std.testing.expectEqualSlices(u8, &pay1, reloaded.getBytes("w1").?);
     }
@@ -1086,10 +1087,10 @@ test "#1121 P1 (N1): page-rounded admission overflow maps to MemoryBudgetExceede
         }
     };
     OvfHooks.map_calls = 0;
-    qs.weights.setTestHooks(.{ .map_fn = OvfHooks.mapFn, .size_override_fn = OvfHooks.sizeOvf });
-    defer qs.weights.resetTestHooks();
+    quickweights.weights.setTestHooks(.{ .map_fn = OvfHooks.mapFn, .size_override_fn = OvfHooks.sizeOvf });
+    defer quickweights.weights.resetTestHooks();
 
-    try std.testing.expectError(Error.MemoryBudgetExceeded, qs.SafetensorsFile.open(alloc, &ctx, path));
+    try std.testing.expectError(Error.MemoryBudgetExceeded, quickweights.SafetensorsFile.open(alloc, &ctx, path));
     try std.testing.expectEqual(@as(usize, 0), OvfHooks.map_calls);
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
 
@@ -1101,10 +1102,10 @@ test "#1121 P1 (N1): page-rounded admission overflow maps to MemoryBudgetExceede
             return PG + 137;
         }
     };
-    qs.weights.setTestHooks(.{ .size_override_fn = NonPageHook.override });
+    quickweights.weights.setTestHooks(.{ .size_override_fn = NonPageHook.override });
 
     {
-        var sf = try qs.SafetensorsFile.open(alloc, &ctx, path);
+        var sf = try quickweights.SafetensorsFile.open(alloc, &ctx, path);
         defer sf.deinit();
         try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
     }
@@ -1136,7 +1137,7 @@ test "#1121 P1 (N1): page-rounded admission overflow maps to MemoryBudgetExceede
     defer alloc.free(sharded_round_dir);
 
     {
-        var sharded = try qs.ShardedSafetensors.openDir(alloc, &ctx, sharded_round_dir);
+        var sharded = try quickweights.ShardedSafetensors.openDir(alloc, &ctx, sharded_round_dir);
         defer sharded.deinit();
         try std.testing.expectEqual(@as(u64, 4 * PG), facts.ledger.reservedBytes());
     }
@@ -1229,14 +1230,14 @@ test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and
     defer alloc.free(sharded_disc_dir);
 
     // 1. SafetensorsFile.open charges host_mapped_reserved ONLY (0 VRAM reserved).
-    var sf = try qs.SafetensorsFile.open(alloc, &ctx, path);
+    var sf = try quickweights.SafetensorsFile.open(alloc, &ctx, path);
     var sf_closed = false;
     defer if (!sf_closed) sf.deinit();
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
     try std.testing.expectEqual(@as(u64, PG), facts.ledger.hostMappedReservedBytes());
 
     // 1b. ShardedSafetensors.openDir also charges host_mapped_reserved ONLY (0 VRAM reserved).
-    var sharded_disc = try qs.ShardedSafetensors.openDir(alloc, &ctx, sharded_disc_dir);
+    var sharded_disc = try quickweights.ShardedSafetensors.openDir(alloc, &ctx, sharded_disc_dir);
     var sharded_disc_closed = false;
     defer if (!sharded_disc_closed) sharded_disc.deinit();
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
@@ -1296,7 +1297,7 @@ test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and
     };
     var ctx_no_host = try qs.Context.initFromDeviceAndStream(alloc, dev_no_host, .{ .vt = &vt, .raw = @ptrCast(&dummy) });
     defer ctx_no_host.deinit();
-    try std.testing.expectError(Error.MemoryBudgetExceeded, qs.SafetensorsFile.open(alloc, &ctx_no_host, path));
+    try std.testing.expectError(Error.MemoryBudgetExceeded, quickweights.SafetensorsFile.open(alloc, &ctx_no_host, path));
 }
 
 test "#1121 P1 (M06/G2): Buffer.evict EvictResult, ResidencyPolicy.never, and ResidencyState.denied_tracked" {
@@ -1533,7 +1534,7 @@ test "#1121 P2 (M24 + discrete AlignedWeightArena): CUDA warmSpecsImpl requests 
     try std.testing.expectEqual(@as(u8, 0), CudaSpy.backing[4096]);
 
     // 2. Discrete AlignedWeightArena allocates `.device_local` and uploads via `copyFromHost` (`host_ptr == null`).
-    var warena = ctx.createAlignedWeightArena(alloc);
+    var warena = quickweights.AlignedWeightArena.initWithContext(alloc, &ctx);
     warena.next_slab_bytes = PG;
     defer warena.deinit();
     const payload = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
