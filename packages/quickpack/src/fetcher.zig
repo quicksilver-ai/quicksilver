@@ -4113,7 +4113,11 @@ pub fn installDepWithOptions(
                                     const matches_legacy_named = options.locked_archive_name != null and
                                         std.mem.eql(u8, options.locked_archive_name.?, sel.asset_name) and
                                         std.ascii.eqlIgnoreCase(&sel.sha256, locked_ash);
-                                    if (!matches_source and !matches_legacy_named) {
+                                    const matches_legacy_fallback = if (sel.legacy_locked_fallback_sha256) |fb_sha|
+                                        std.ascii.eqlIgnoreCase(&fb_sha, locked_ash)
+                                    else
+                                        false;
+                                    if (!matches_source and !matches_legacy_named and !matches_legacy_fallback) {
                                         std.debug.print(
                                             "qpk: locked release archive digest mismatch for '{s}' (locked={s}, remote_source={s})\n",
                                             .{ dep.name, locked_ash, sel.source_sha256 },

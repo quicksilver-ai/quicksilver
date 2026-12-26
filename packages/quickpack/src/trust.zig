@@ -995,11 +995,31 @@ fn formatTrustedFingerprintsAlloc(
     return try buf.toOwnedSlice(a);
 }
 
-fn lookupCliTrustOverride(overrides: []const TrustPublisherOverride, owner: []const u8) ?[]const u8 {
+fn hasCliTrustOverrideForOwner(overrides: []const TrustPublisherOverride, owner: []const u8) bool {
     for (overrides) |ov| {
-        if (std.mem.eql(u8, ov.owner, owner)) return ov.fingerprint;
+        if (std.mem.eql(u8, ov.owner, owner)) return true;
     }
-    return null;
+    return false;
+}
+
+fn matchesCliTrustOverride(overrides: []const TrustPublisherOverride, owner: []const u8, fingerprint: []const u8) bool {
+    for (overrides) |ov| {
+        if (std.mem.eql(u8, ov.owner, owner) and std.mem.eql(u8, ov.fingerprint, fingerprint)) return true;
+    }
+    return false;
+}
+
+fn formatCliTrustOverridesForOwnerAlloc(a: Allocator, overrides: []const TrustPublisherOverride, owner: []const u8) Allocator.Error![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(a);
+    var count: usize = 0;
+    for (overrides) |ov| {
+        if (!std.mem.eql(u8, ov.owner, owner)) continue;
+        if (count > 0) try buf.appendSlice(a, ", ");
+        try buf.appendSlice(a, ov.fingerprint);
+        count += 1;
+    }
+    return try buf.toOwnedSlice(a);
 }
 
 /// Verifies a third-party GitHub release using Git-style SSH signing (`allowed_signers` +
@@ -1046,7 +1066,7 @@ pub fn verifyThirdPartySshRelease(
             try owner_entries.append(a, e);
         }
     }
-    const cli_fp_opt = lookupCliTrustOverride(trust_overrides, owner);
+    const has_cli_override = hasCliTrustOverrideForOwner(trust_overrides, owner);
     const has_ssh_keygen = try tools.isToolAvailable(a, .ssh_keygen_verify, tool_env);
 
     // ── Branch A: KNOWN publisher in allowed_signers -> ALWAYS fail closed (ready-built OR source) ──
@@ -1114,26 +1134,26 @@ pub fn verifyThirdPartySshRelease(
     // ── Branch B: UNKNOWN publisher (not in allowed_signers) ──
     // Without a pinned key or explicit `--trust-publisher`, a source-only selection proceeds
     // directly to the source archive (which must contain no ready-built binaries) with no prompt.
-    if (cli_fp_opt == null and !wants_prebuilt) {
+    if (!has_cli_override and !wants_prebuilt) {
         return .untrusted_fallback;
     }
 
     const sig_bytes = sig_bytes_opt orelse {
-        if (cli_fp_opt != null) {
+        if (has_cli_override) {
             std.debug.print("qpk: refusing release for '{s}': --trust-publisher specified for '{s}' but release has no SHA256SUMS.sig\n", .{ repo_slug, owner });
             return .failed_closed;
         }
         return .untrusted_fallback;
     };
     const rel_pub_bytes = rel_pub_bytes_opt orelse {
-        if (cli_fp_opt != null) {
+        if (has_cli_override) {
             std.debug.print("qpk: refusing release for '{s}': --trust-publisher specified for '{s}' but release has no release.pub\n", .{ repo_slug, owner });
             return .failed_closed;
         }
         return .untrusted_fallback;
     };
     if (!isSshSignatureArmored(sig_bytes)) {
-        if (cli_fp_opt != null) {
+        if (has_cli_override) {
             std.debug.print("qpk: refusing release for '{s}': SHA256SUMS.sig is not an SSH signature\n", .{repo_slug});
             return .failed_closed;
         }
@@ -1144,7 +1164,7 @@ pub fn verifyThirdPartySshRelease(
     if (sums_map.get("release.pub")) |want_sha| {
         const got_sha = fsopen.sha256BytesHex(rel_pub_bytes);
         if (!std.ascii.eqlIgnoreCase(&got_sha, &want_sha)) {
-            if (cli_fp_opt != null) {
+            if (has_cli_override) {
                 std.debug.print("qpk: refusing release for '{s}': release.pub digest mismatch\n", .{repo_slug});
                 return .failed_closed;
             }
@@ -1154,7 +1174,7 @@ pub fn verifyThirdPartySshRelease(
     }
 
     if (!has_ssh_keygen) {
-        if (cli_fp_opt != null) {
+        if (has_cli_override) {
             std.debug.print(
                 "qpk: ssh-keygen (OpenSSH >= 8.2) is required to verify --trust-publisher for '{s}'; install openssh-client\n",
                 .{owner},
@@ -1166,7 +1186,7 @@ pub fn verifyThirdPartySshRelease(
     }
 
     var pub_info = (try tryParseAndFingerprintSshPubKeyAlloc(a, io, rel_pub_bytes, tool_env)) orelse {
-        if (cli_fp_opt != null) {
+        if (has_cli_override) {
             std.debug.print("qpk: refusing release for '{s}': invalid release.pub\n", .{repo_slug});
             return .failed_closed;
         }
@@ -1183,7 +1203,7 @@ pub fn verifyThirdPartySshRelease(
     }};
     const sig_valid = try verifyWithSingleOwnerAllowedSigners(a, io, owner, &single_entry, sums_body, sig_bytes, tool_env);
     if (!sig_valid) {
-        if (cli_fp_opt != null) {
+        if (has_cli_override) {
             std.debug.print("qpk: refusing release for '{s}': SHA256SUMS.sig does not match release.pub ({s})\n", .{ repo_slug, pub_info.fingerprint });
             return .failed_closed;
         }
@@ -1191,14 +1211,16 @@ pub fn verifyThirdPartySshRelease(
         return .untrusted_fallback;
     }
 
-    // Sub-branch B1: explicit --trust-publisher <owner>=SHA256:... (scriptable, no disk write)
-    if (cli_fp_opt) |want_fp| {
-        if (std.mem.eql(u8, pub_info.fingerprint, want_fp)) {
+    // Sub-branch B1: explicit --trust-publisher <owner>=SHA256:... (repeatable for key rotation, no disk write)
+    if (has_cli_override) {
+        if (matchesCliTrustOverride(trust_overrides, owner, pub_info.fingerprint)) {
             return .verified;
         }
+        const want_fps = try formatCliTrustOverridesForOwnerAlloc(a, trust_overrides, owner);
+        defer a.free(want_fps);
         std.debug.print(
             "qpk: refusing release for '{s}': publisher '{s}' key {s} does not match --trust-publisher {s}\n",
-            .{ repo_slug, owner, pub_info.fingerprint, want_fp },
+            .{ repo_slug, owner, pub_info.fingerprint, want_fps },
         );
         return .failed_closed;
     }
@@ -1333,6 +1355,12 @@ test "error-path: AllowedSignerEntry.canonicalKeyAlloc, normalizePublisherAlloc,
     try std.testing.expectEqual(
         ThirdPartyVerifyOutcome.failed_closed,
         try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{ov_bad}, false, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, tool_env),
+    );
+    // Repeatable --trust-publisher for the same owner during key rotation (#1867 item 4):
+    // second override matches even when the first override does not.
+    try std.testing.expectEqual(
+        ThirdPartyVerifyOutcome.verified,
+        try verifyThirdPartySshRelease(a, io, "AliceOrg", "AliceOrg/pkg", home_env, &.{ ov_bad, ov_ok }, true, false, sums_body, &empty_sums, sig1_bytes, pub1.canonical_line, tool_env),
     );
 
     // Add trusted publisher (idempotent) + list + verify match.

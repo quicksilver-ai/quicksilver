@@ -2887,9 +2887,17 @@ fn validatePublishPackage(
         return error.LicenseCheckFailed;
     }
 
-    const lic_s = m.license orelse "";
-    if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
-        std.debug.print("qpk publish: package.license must be Apache-2.0 (found '{s}')\n", .{lic_s});
+    const lic_s = std.mem.trim(u8, m.license orelse "", " \t\r\n");
+    const pub_remote_slug = try publish_release.resolveRemoteRepoSlugAlloc(allocator, io, worktree_top, remote, tools.EnvLookup.fromEnvironMap(env_map));
+    defer if (pub_remote_slug) |s| allocator.free(s);
+    const is_official_repo = if (pub_remote_slug) |s| trust.isOfficialRepoSlug(s) else false;
+    if (is_official_repo) {
+        if (!std.mem.eql(u8, lic_s, "Apache-2.0")) {
+            std.debug.print("qpk publish: package.license must be Apache-2.0 for official quicksilver-ai/* packages (found '{s}')\n", .{lic_s});
+            return error.InvalidLicensePolicy;
+        }
+    } else if (lic_s.len == 0 or license.classifySpdx(lic_s) == .unknown_or_missing) {
+        std.debug.print("qpk publish: package.license must be a valid SPDX license identifier (found '{s}')\n", .{lic_s});
         return error.InvalidLicensePolicy;
     }
 

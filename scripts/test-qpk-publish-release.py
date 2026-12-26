@@ -1691,6 +1691,18 @@ def main():
         # Scriptable --trust-publisher mismatch -> fails closed!
         r_tp_bad = run_cmd([qpk, "lock", "--endpoint", "cpu", "--trust-publisher", f"demo={ssh_other_fp}"], cwd=consumer_tp_flag, env=tp_flag_env, check=False)
         assert r_tp_bad.returncode != 0 and ssh_sign_fp in r_tp_bad.stderr and ssh_other_fp in r_tp_bad.stderr, r_tp_bad.stderr
+        # Repeatable --trust-publisher for the same owner during key rotation (#1867 item 4):
+        # passing old + new fingerprint accepts the release signed by the second key.
+        r_tp_rot = run_cmd(
+            [
+                qpk, "lock", "--endpoint", "cpu",
+                "--trust-publisher", f"demo={ssh_other_fp}",
+                "--trust-publisher", f"demo={ssh_sign_fp}",
+            ],
+            cwd=consumer_tp_flag,
+            env=tp_flag_env,
+        )
+        assert "ready-built for " in r_tp_rot.stderr, r_tp_rot.stderr
 
         # `qpk add --trust-publisher` (Blocking 3): first-contact `add` accepts `--trust-publisher`
         # and installs ready-built without writing `allowed_signers`.
@@ -2301,7 +2313,30 @@ def main():
             r_cor = run_cmd(cmd_args, env=t17_env, check=False)
             assert r_cor.returncode != 0, f"expected undecodable key refusal for {cmd_args}"
             assert "line 7" in r_cor.stderr and "undecodable SSH public key" in r_cor.stderr, r_cor.stderr
-        print("PASS T17 (#1865): concurrent qpk trust writers preserve all entries/removals; undecodable key refused consistently with line number")
+        # Legacy pre-D3 lockfile naming a ready-built archive falls back cleanly to pinned source
+        # on an untrusted machine (#1867 item 5).
+        consumer_legacy_d3 = os.path.join(work, "consumer-t17-legacy-d3")
+        os.makedirs(consumer_legacy_d3, exist_ok=True)
+        shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(consumer_legacy_d3, "quickpack.yaml"))
+        rel_pb_meta = json.loads(open(state.releases["pkg-prebuilt-v0.1.0"]["assets"]["release.json"], "rb").read().decode("utf-8"))
+        pb_asset_obj = [a for a in rel_pb_meta["assets"] if a.get("kind") == "prebuilt"][0]
+        src_asset_obj = [a for a in rel_pb_meta["assets"] if a.get("name") == rel_pb_meta["source_archive"]][0]
+        d3_lock_src = open(os.path.join(consumer_t14, "quickpack.lock"), "r", encoding="utf-8").read()
+        legacy_lock = d3_lock_src.replace(
+            f"archive_sha256: {src_asset_obj['sha256']}",
+            f"archive_name: {pb_asset_obj['name']}\n        archive_sha256: {pb_asset_obj['sha256']}",
+            1,
+        )
+        assert f"archive_name: {pb_asset_obj['name']}" in legacy_lock, legacy_lock
+        with open(os.path.join(consumer_legacy_d3, "quickpack.lock"), "w", encoding="utf-8") as lf:
+            lf.write(legacy_lock)
+        legacy_env = d2_env.copy()
+        legacy_env["QUICKPACK_HOME"] = os.path.join(work, "t17-legacy-d3-qpk-home")
+        r_leg = run_cmd([qpk, "install", "--frozen", "--endpoint", "cpu"], cwd=consumer_legacy_d3, env=legacy_env)
+        assert "not trusted" in r_leg.stderr or "building from source" in r_leg.stderr, r_leg.stderr
+        assert open(os.path.join(consumer_legacy_d3, ".quickpack/libs/pkg-prebuilt/origin.txt")).read().strip() == "from-source-archive"
+
+        print("PASS T17 (#1865 + #1867): concurrent qpk trust writers, undecodable key refusal, legacy pre-D3 untrusted fallback")
 
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")
