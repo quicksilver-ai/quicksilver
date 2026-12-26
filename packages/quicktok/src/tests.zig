@@ -1952,6 +1952,47 @@ test "quicktok (#1619): DecodeStream.flush and decodeTokenRawBytesAlloc on ByteL
     }
 }
 
+test "quicktok: the generation prompt position needs an exact prefix that ends on a token boundary" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const tok_json =
+        \\{"version":"1.0","added_tokens":[],"normalizer":null,
+        \\ "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        \\ "post_processor":null,
+        \\ "decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
+        \\ "model":{"type":"BPE","dropout":null,"unk_token":null,
+        \\  "vocab":{"a":0,"b":1,"c":2,"ab":3},"merges":["a b"]}}
+    ;
+    var tok = try qt.Tokenizer.openJsonBytes(io, gpa, tok_json);
+    defer tok.deinit();
+    const chat_opts: qt.EncodeOptions = .{ .add_special_tokens = false, .encode_special_tokens = false };
+
+    const cases = [_]struct { template: []const u8, content: []const u8, at: usize, tokens: usize }{
+        .{ .template = "{{ messages[0].content }}{% if add_generation_prompt %}c{% endif %}", .content = "aba", .at = 3, .tokens = 2 },
+        // "a" + "b" is one token, so no token starts at the generation prompt.
+        .{ .template = "{{ messages[0].content }}{% if add_generation_prompt %}b{% endif %}", .content = "ca", .at = 2, .tokens = 0 },
+        .{ .template = "{% if add_generation_prompt %}c{% endif %}{{ messages[0].content }}", .content = "ab", .at = 0, .tokens = 0 },
+    };
+    for (cases) |c| {
+        var tpl = try qt.Template.open(gpa, c.template, null);
+        defer tpl.deinit();
+        const req = try std.fmt.allocPrint(gpa, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}]}}", .{c.content});
+        defer gpa.free(req);
+        var spans = try tpl.renderSpansOptionsAlloc(gpa, req, 0, .{ .find_generation_prompt = true });
+        defer spans.deinit(gpa);
+        try std.testing.expectEqual(c.at, spans.generation_prompt_at);
+        const tokens = try tok.encodeSpansAlloc(gpa, &spans, chat_opts);
+        defer gpa.free(tokens);
+        try std.testing.expectEqual(c.tokens, try tok.tokensBeforeGenerationPrompt(gpa, &spans, tokens));
+
+        // Not asked for: same text, position unknown.
+        var plain = try tpl.renderSpansAlloc(gpa, req, 0);
+        defer plain.deinit(gpa);
+        try std.testing.expectEqualStrings(spans.bytes, plain.bytes);
+        try std.testing.expectEqual(@as(usize, 0), plain.generation_prompt_at);
+    }
+}
+
 test "quicktok (#1617): renderSpansAlloc + encodeSpansAlloc isolates all non-whitespace added tokens across roles, tojson, macros, splices, and preserves clean parity" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

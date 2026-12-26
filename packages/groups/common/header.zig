@@ -6,17 +6,32 @@ const std = @import("std");
 
 pub const backends_tsv = @import("backends_tsv.zig");
 pub const kernel_abi = @import("kernel_abi.zig");
+pub const nonfinite_splice = @import("nonfinite_splice.zig");
 pub const shared_abi = @import("shared_abi.zig");
 pub const smoke_abi = @import("qs_smoke_abi.zig");
 
-pub const QS_KERNEL_HEADER: []const u8 = @embedFile("include/qs_kernel.h");
+const QS_KERNEL_HEADER_RAW: []const u8 = @embedFile("include/qs_kernel.h");
+pub const QS_NONFINITE_HEADER: []const u8 = @embedFile("qs_nonfinite_h");
 pub const QS_ROPE_MATH_HEADER: []const u8 = @embedFile("include/qs_rope_math.h");
 
 pub const QS_KERNEL_HEADER_PATH: []const u8 = "packages/groups/common/include/qs_kernel.h";
+pub const QS_NONFINITE_HEADER_PATH: []const u8 = "src/metal/qs_nonfinite.h";
 pub const QS_ROPE_MATH_HEADER_PATH: []const u8 = "packages/groups/common/include/qs_rope_math.h";
 
 pub const INCLUDE_MARKER: []const u8 = "#include \"qs_kernel.h\"";
+pub const NONFINITE_INCLUDE_MARKER: []const u8 = nonfinite_splice.NONFINITE_INCLUDE_MARKER;
+pub const NONFINITE_SPLICE_BEGIN: []const u8 = nonfinite_splice.BEGIN_MARKER;
+pub const NONFINITE_SPLICE_END: []const u8 = nonfinite_splice.END_MARKER;
 pub const ROPE_MATH_INCLUDE_MARKER: []const u8 = "#include \"qs_rope_math.h\"";
+
+/// Single-owner flattened `qs_kernel.h` with the `QS_SPLICE_NONFINITE_BEGIN..END` guard
+/// and `#include "qs_nonfinite.h"` spliced from `src/metal/qs_nonfinite.h` at comptime
+/// (zero `#include "` directives left behind, safe for `assemblePortableUnits` and static
+/// `.rodata` MSL compilation).
+pub const QS_KERNEL_HEADER: []const u8 = nonfinite_splice.flattenComptime(
+    QS_KERNEL_HEADER_RAW,
+    QS_NONFINITE_HEADER,
+);
 
 pub const HeaderInput = struct {
     path: []const u8,
@@ -340,9 +355,23 @@ test "assembleStaticUnit: single-owner source and headers pick up a third shared
     try std.testing.expectEqual(@as(usize, 3), chained_unit.headers.len);
     try std.testing.expectEqualStrings(third_path, chained_unit.headers[2].path);
     try std.testing.expectEqualStrings(third_src, chained_unit.headers[2].source);
+
+    // 5. `QS_KERNEL_HEADER` splices `src/metal/qs_nonfinite.h` cleanly, stripping the raw
+    //    `__has_include` guard and leaving zero `#include "qs_nonfinite.h"`, and is
+    //    byte-identical to `nonfinite_splice.flattenAlloc`.
+    try std.testing.expect(std.mem.indexOf(u8, QS_KERNEL_HEADER, NONFINITE_INCLUDE_MARKER) == null);
+    try std.testing.expect(std.mem.indexOf(u8, QS_KERNEL_HEADER, NONFINITE_SPLICE_BEGIN) == null);
+    try std.testing.expect(std.mem.indexOf(u8, QS_KERNEL_HEADER, NONFINITE_SPLICE_END) == null);
+    try std.testing.expect(std.mem.indexOf(u8, QS_KERNEL_HEADER, "raw packages/groups/common/include/qs_kernel.h") == null);
+    try std.testing.expect(std.mem.indexOf(u8, QS_KERNEL_HEADER, "QS_NONFINITE_H") != null);
+    try std.testing.expect(std.mem.indexOf(u8, QS_KERNEL_HEADER, "qs_safe_div_or_zero_f32") != null);
+    const rt_flat = try nonfinite_splice.flattenAlloc(std.testing.allocator, QS_KERNEL_HEADER_RAW, QS_NONFINITE_HEADER);
+    defer std.testing.allocator.free(rt_flat);
+    try std.testing.expectEqualStrings(QS_KERNEL_HEADER, rt_flat);
 }
 
 test {
     _ = backends_tsv;
     _ = kernel_abi;
+    _ = nonfinite_splice;
 }

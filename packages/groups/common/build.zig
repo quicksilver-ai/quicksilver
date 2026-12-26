@@ -62,12 +62,16 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const fetch_pinned_opt = b.option([]const u8, "fetch_pinned_path", "Path to scripts/ci/fetch-pinned.sh") orelse "";
 
+    const nonfinite_dep = b.dependency("qs_nonfinite", .{});
+
     const ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
     ptx_cmd.setName("quickgroup-common-smoke-ptx");
     ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2" });
     ptx_cmd.addArgs(mm_args.cliFlags("zig_nvptx", "precise"));
     ptx_cmd.addArgs(&.{ "-Wno-unused-command-line-argument", "-S", "-I" });
     ptx_cmd.addDirectoryArg(b.path("include"));
+    ptx_cmd.addArg("-I");
+    ptx_cmd.addDirectoryArg(nonfinite_dep.path("."));
     ptx_cmd.addFileArg(b.path("include/qs_smoke_kernel.qk.hpp"));
     ptx_cmd.addArg("-o");
     const ptx_out = ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
@@ -93,6 +97,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "op_contract", .module = op_contract_dep.module("op_contract") }},
+    });
+    hdr_mod.addAnonymousImport("qs_nonfinite_h", .{
+        .root_source_file = nonfinite_dep.path("qs_nonfinite.h"),
     });
     const metal_verify_mod = b.addModule("metal_verify_record", .{
         .root_source_file = b.path("src/metal_verify_record.zig"),
@@ -147,6 +154,7 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
     });
     w64_precise_mod.addIncludePath(b.path("include"));
+    w64_precise_mod.addIncludePath(nonfinite_dep.path("."));
     w64_precise_mod.addCSourceFile(.{
         .file = b.path("test/wave64_harness.cpp"),
         .flags = &.{ "-std=c++14", nvptx_prec[nvptx_prec.len - 1] },
@@ -162,6 +170,7 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
     });
     w64_fast_mod.addIncludePath(b.path("include"));
+    w64_fast_mod.addIncludePath(nonfinite_dep.path("."));
     w64_fast_mod.addCSourceFile(.{
         .file = b.path("test/wave64_harness.cpp"),
         .flags = &.{ "-std=c++14", nvptx_fast[nvptx_fast.len - 1] },

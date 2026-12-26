@@ -28,6 +28,7 @@ const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
 const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
 const nax_units = @import("packages/groups/nax/units.zig");
 const ops_units = @import("packages/groups/ops/units.zig");
+const nonfinite_splice = @import("packages/groups/common/nonfinite_splice.zig");
 
 const KernelGroupUnits = struct {
     name: []const u8,
@@ -218,6 +219,7 @@ const CoreModules = struct {
     generated_metal_units: *std.Build.Module,
     metal_flatten: *std.Build.Module,
     math_mode: *std.Build.Module,
+    qs_nonfinite_lint: *std.Build.Module,
     metal_units: *std.Build.Module,
     metal_units_host: ?*std.Build.Module,
     test_quickgroup_fusion_msl: *std.Build.Module,
@@ -282,6 +284,7 @@ const CoreModules = struct {
             self.generated_metal_units,
             self.metal_flatten,
             self.math_mode,
+            self.qs_nonfinite_lint,
             self.metal_units,
             self.qs_metal_c,
             self.precompiled_metallibs,
@@ -564,6 +567,16 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         b.addModule("math_mode", math_mode_create)
     else
         b.createModule(math_mode_create);
+
+    const qs_nonfinite_lint_create: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("src/metal/nonfinite_lint.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    };
+    const qs_nonfinite_lint_mod = if (opts.export_modules)
+        b.addModule("qs_nonfinite_lint", qs_nonfinite_lint_create)
+    else
+        b.createModule(qs_nonfinite_lint_create);
 
     const metal_units_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/metal_units.zig"),
@@ -964,6 +977,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
             .{ .name = "mlx_stock_metal", .module = mlx_stock_metal_mod },
             .{ .name = "math_mode", .module = math_mode_mod },
+            .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
             .{ .name = "metal_units", .module = metal_units_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
             .{ .name = "precompiled_metallibs", .module = precompiled_mod },
@@ -1033,6 +1047,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_nax", .module = kg_nax_mod },
                 .{ .name = "mlx_stock_metal", .module = mlx_stock_metal_mod },
                 .{ .name = "math_mode", .module = math_mode_mod },
+                .{ .name = "qs_nonfinite_lint", .module = qs_nonfinite_lint_mod },
                 .{ .name = "metal_units", .module = test_metal_units_mod },
                 .{ .name = "qs_metal_c", .module = qs_metal_c_test },
                 .{ .name = "precompiled_metallibs", .module = test_precompiled_mod },
@@ -1090,6 +1105,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .generated_metal_units = generated_metal_units_mod,
         .metal_flatten = metal_flatten_mod,
         .math_mode = math_mode_mod,
+        .qs_nonfinite_lint = qs_nonfinite_lint_mod,
         .metal_units = metal_units_mod,
         .metal_units_host = metal_units_host_opt,
         .test_quickgroup_fusion_msl = test_kg_fusion_msl_mod,
@@ -2100,6 +2116,19 @@ pub fn build(b: *std.Build) void {
     else
         null;
     if (has_quickpack and qpk_dep_opt == null) return;
+
+    // Export single-owner flattened `qs_kernel.h` (via shared `nonfinite_splice.flattenComptime`)
+    // for downstream fusion generators (`turbonax`, `qwen4`) via `qs_dep.namedLazyPath("qs_kernel_h")`
+    // and for AOT scripts via `zig build qs-kernel-h`.
+    const qs_kernel_h_flat: []const u8 = nonfinite_splice.flattenComptime(
+        @embedFile("packages/groups/common/include/qs_kernel.h"),
+        @embedFile("src/metal/qs_nonfinite.h"),
+    );
+    const qs_kernel_h_wf = b.addWriteFiles();
+    const qs_kernel_h_lp = qs_kernel_h_wf.add("qs_kernel.h", qs_kernel_h_flat);
+    b.addNamedLazyPath("qs_kernel_h", qs_kernel_h_lp);
+    const install_qs_kernel_h = b.addInstallFile(qs_kernel_h_lp, "include/qs_kernel.h");
+    b.step("qs-kernel-h", "Install the single-owner flattened qs_kernel.h artifact to zig-out/include/qs_kernel.h").dependOn(&install_qs_kernel_h.step);
 
     // Single-owner build-time kernel-unit catalog & Stock MLX include flattener (#1424).
     const kernel_units_gen = addKernelUnitsGen(b);
@@ -3711,13 +3740,17 @@ pub fn build(b: *std.Build) void {
     // Kernel Groups (#221) & Zero-Overhead Fusion (#223) shared portable C++14 kernel header.
     const mm_nvptx_prec = math_mode.spec(.precise, .zig_nvptx) catch unreachable;
     const mm_nvptx_fast = math_mode.spec(.fast, .zig_nvptx) catch unreachable;
+    const kg_smoke_wf = b.addWriteFiles();
+    _ = kg_smoke_wf.add("qs_kernel.h", qs_kernel_h_flat);
+    _ = kg_smoke_wf.addCopyFile(b.path("packages/groups/common/include/qs_smoke_abi.h"), "qs_smoke_abi.h");
+    const kg_smoke_src = kg_smoke_wf.addCopyFile(b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"), "qs_smoke_kernel.qk.hpp");
     const kg_ptx_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "c++" });
     kg_ptx_cmd.setName("quickgroup-common-smoke-ptx");
     kg_ptx_cmd.addArgs(&.{ "-x", "c++", "-target", "nvptx64-cuda", "-mcpu=sm_86", "-O2" });
     kg_ptx_cmd.addArgs(mm_nvptx_prec.cli_flags);
     kg_ptx_cmd.addArgs(&.{ "-Wno-unused-command-line-argument", "-S", "-I" });
-    kg_ptx_cmd.addDirectoryArg(b.path("packages/groups/common/include"));
-    kg_ptx_cmd.addFileArg(b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"));
+    kg_ptx_cmd.addDirectoryArg(kg_smoke_wf.getDirectory());
+    kg_ptx_cmd.addFileArg(kg_smoke_src);
     kg_ptx_cmd.addArg("-o");
     const kg_ptx_out = kg_ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
 
@@ -3788,6 +3821,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libcpp = true,
     });
+    w64_precise_mod.addIncludePath(qs_kernel_h_wf.getDirectory());
     w64_precise_mod.addIncludePath(b.path("packages/groups/common/include"));
     w64_precise_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
@@ -3803,6 +3837,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libcpp = true,
     });
+    w64_fast_mod.addIncludePath(qs_kernel_h_wf.getDirectory());
     w64_fast_mod.addIncludePath(b.path("packages/groups/common/include"));
     w64_fast_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
@@ -3813,9 +3848,19 @@ pub fn build(b: *std.Build) void {
         .root_module = w64_fast_mod,
     }));
 
+    const qs_kernel_h_id_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/common/test/qs_kernel_h_identity_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+    });
+    qs_kernel_h_id_mod.addAnonymousImport("exported_qs_kernel_h", .{ .root_source_file = qs_kernel_h_lp });
+    const run_qs_kernel_h_id = b.addRunArtifact(addQsTest(b, "qs-kernel-h-identity-test", qs_kernel_h_id_mod, filters));
+
     const kg_common_step = b.step("quickgroup-common-test", "Run quickgroup-common header, PTX emit, and Wave64 harness tests");
     kg_common_step.dependOn(&run_kg_common.step);
     kg_common_step.dependOn(&run_kg_common_hdr.step);
+    kg_common_step.dependOn(&run_qs_kernel_h_id.step);
     kg_common_step.dependOn(&run_metal_verify.step);
     kg_common_step.dependOn(&run_w64_precise.step);
     kg_common_step.dependOn(&run_w64_fast.step);
@@ -3905,6 +3950,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "semver", .module = semver_host_mod },
                 .{ .name = "manifest_schema", .module = manifest_schema_host_mod },
                 .{ .name = "quickgroup_common_header", .module = core.quickgroup_common_header_host.? },
+                .{ .name = "qs_nonfinite_lint", .module = core_host.qs_nonfinite_lint },
                 .{ .name = "metal_units", .module = core.test_metal_units_host.? },
             },
         };
@@ -3945,17 +3991,53 @@ pub fn build(b: *std.Build) void {
         }
         const kg_check_tests = addQsTest(b, "kernel-groups-check-unit-test", kg_check_mod, filters);
         const run_kg_check_tests = b.addRunArtifact(kg_check_tests);
+        const nonfinite_lint_tests = addQsTest(b, "nonfinite-lint-unit-test", core_host.qs_nonfinite_lint, filters);
+        const run_nonfinite_lint_tests = b.addRunArtifact(nonfinite_lint_tests);
+
+        // Host C++14 bit-exact tests for `src/metal/qs_nonfinite.h` under both strict IEEE and aggressive FP flags.
+        const nf_host_safe_mod = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libcpp = true,
+        });
+        nf_host_safe_mod.addIncludePath(b.path("src/metal"));
+        nf_host_safe_mod.addCSourceFile(.{
+            .file = b.path("src/metal/qs_nonfinite_host_test.cpp"),
+            .flags = &.{ "-std=c++14", "-O2", "-Wall", "-Wextra", "-Werror" },
+        });
+        const run_nf_host_safe = b.addRunArtifact(b.addExecutable(.{
+            .name = "qs-nonfinite-host-safe-test",
+            .root_module = nf_host_safe_mod,
+        }));
+
+        const nf_host_fast_mod = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libcpp = true,
+        });
+        nf_host_fast_mod.addIncludePath(b.path("src/metal"));
+        nf_host_fast_mod.addCSourceFile(.{
+            .file = b.path("src/metal/qs_nonfinite_host_test.cpp"),
+            .flags = &.{ "-std=c++14", "-O2", "-fno-honor-nans", "-fno-honor-infinities", "-fassociative-math", "-freciprocal-math", "-Wall", "-Wextra", "-Werror" },
+        });
+        const run_nf_host_fast = b.addRunArtifact(b.addExecutable(.{
+            .name = "qs-nonfinite-host-fast-test",
+            .root_module = nf_host_fast_mod,
+        }));
 
         const pkg_deps_step = b.step(
             "package-deps-check",
-            "Verify repo-wide package-graph invariants (A1-A3) and kernel-group invariants (R1-R5) (#905)",
+            "Verify repo-wide package-graph invariants (A1-A3) and kernel-group invariants (R1-R6) (#905)",
         );
         pkg_deps_step.dependOn(&run_kg_check.step);
         pkg_deps_step.dependOn(&run_kg_check_tests.step);
+        pkg_deps_step.dependOn(&run_nonfinite_lint_tests.step);
+        pkg_deps_step.dependOn(&run_nf_host_safe.step);
+        pkg_deps_step.dependOn(&run_nf_host_fast.step);
 
         const kg_check_step = b.step(
             "kernel-groups-check",
-            "Verify kernel-group unit lists (R1), backends.tsv (R2), metal_units modes (R2b), endpoints (R3), manifest deps/cycles (R4), and package graph (A1-A3)",
+            "Verify kernel-group unit lists (R1), backends.tsv (R2), metal_units modes (R2b), endpoints (R3), manifest deps/cycles (R4), hw trig (R5), non-finite lint (R6), and package graph (A1-A3)",
         );
         kg_check_step.dependOn(pkg_deps_step);
         // The rules that a new file breaks most often are these and zigcheck's: one command before a push runs both.
@@ -4030,6 +4112,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libcpp = true,
     });
+    kg_fusion_cpp_mod.addIncludePath(qs_kernel_h_wf.getDirectory());
     kg_fusion_cpp_mod.addIncludePath(b.path("packages/groups/common/include"));
     kg_fusion_cpp_mod.addIncludePath(gen_hdr_dir);
     inline for (KERNEL_GROUPS) |kg| {
@@ -4131,6 +4214,7 @@ pub fn build(b: *std.Build) void {
     const run_kg_fusion_neg = b.addRunArtifact(kg_fusion_neg_exe);
     run_kg_fusion_neg.has_side_effects = true;
     run_kg_fusion_neg.addArg(b.graph.zig_exe);
+    run_kg_fusion_neg.addDirectoryArg(qs_kernel_h_wf.getDirectory());
     run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups/common/include"));
     run_kg_fusion_neg.addDirectoryArg(gen_hdr_dir);
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_sig_mismatch.cpp"));

@@ -106,6 +106,8 @@ fn isTty() bool {
     return qterm.stdinIsTty() and qterm.isTty(std.Io.File.stderr().handle);
 }
 
+const builtin = @import("builtin");
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -316,47 +318,63 @@ pub fn main(init: std.process.Init) !void {
             try stdout_writer.interface.flush();
             return;
         },
-        .serve, .bench => {
-            const is_bench = (cmd == .bench);
-            const parsed: qs.cli.CliArgs = switch (cmd) {
-                .serve => |s| s,
-                .bench => |b| b.serve,
-                .recipe_show, .recipe_help, .version => unreachable,
+        .bench => |b| {
+            if (b.help) {
+                std.debug.print("{s}", .{qs.cli.USAGE});
+                return;
+            }
+            if (builtin.os.tag != .macos) {
+                // The cool gate, the empty-box wait, the memory guard and the peak-memory column are the macOS forms
+                // of the harness's; Linux has others, not ported yet.
+                std.debug.print("qsrv bench: runs on macOS only (the Linux forms of the harness's checks are not ported)\n", .{});
+                std.process.exit(1);
+            }
+            var wdiag: qs.bench.LoadDiagnostic = .{};
+            var workloads = (if (b.prompts_dir) |dir|
+                qs.bench.loadWorkloads(gpa, dir, qs.bench.MAX_BODY_BYTES, &wdiag)
+            else
+                qs.bench.loadBuiltinWorkloads(gpa, &wdiag)) catch |err| {
+                std.debug.print("qsrv bench: cannot load the prompts ({s}): {s}\n", .{ @errorName(err), wdiag.message() });
+                std.process.exit(1);
             };
-            const bench_workloads_dir: ?[]const u8 = switch (cmd) {
-                .bench => |b| b.workloads_dir,
-                else => null,
+            defer workloads.deinit(gpa);
+
+            const self_exe = std.process.executablePathAlloc(io, gpa) catch |err| {
+                std.debug.print("qsrv bench: cannot find the qsrv executable ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
             };
-            const bench_warmup: qs.bench.WarmupMode = switch (cmd) {
-                .bench => |b| b.warmup,
-                else => .full,
+            defer gpa.free(self_exe);
+            const flags = try qs.cli.benchServerFlags(gpa, cli_args[1..]);
+            defer gpa.free(flags);
+            const server_argv = try gpa.alloc([]const u8, flags.len + 1);
+            defer gpa.free(server_argv);
+            server_argv[0] = self_exe;
+            @memcpy(server_argv[1..], flags);
+
+            qs.bench.runCell(io, gpa, &workloads, .{
+                .server_argv = server_argv,
+                .sampling_json = b.sampling orelse qs.bench.GREEDY_SAMPLING,
+                .settings_json = b.settings,
+                .json_path = b.json_path orelse "bench.json",
+                .runs_dir = b.runs_dir orelse "bench-runs",
+                .guard_gib = b.guard_gib,
+                .valid_require = b.valid_require,
+                .valid_forbid = b.valid_forbid,
+                .drafter = if (b.drafter) |d| std.meta.stringToEnum(qs.bench_run.Drafter, d).? else .none,
+            }, &stdout_writer.interface, &stderr_writer.interface) catch |err| {
+                std.debug.print("qsrv bench: stopped ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
             };
-            const show_help: bool = switch (cmd) {
-                .serve => |s| s.help,
-                .bench => |b| b.help,
-                .recipe_show, .recipe_help, .version => unreachable,
-            };
-            if (show_help) {
+            return;
+        },
+        .serve => |parsed| {
+            if (parsed.help) {
                 std.debug.print("{s}", .{qs.cli.USAGE});
                 return;
             }
 
             const diag_clock = qs.diag.Clock.monotonic();
             const t_proc_start = diag_clock.nowNs(io);
-
-            // Fail fast on malformed/mismatched/non-greedy workloads before loading the engine.
-            var workloads_opt: ?qs.bench.WorkloadSet = if (bench_workloads_dir) |wdir| blk: {
-                var wdiag: qs.bench.LoadDiagnostic = .{};
-                break :blk qs.bench.loadWorkloads(gpa, wdir, parsed.max_body_bytes, &wdiag) catch |err| {
-                    std.debug.print("qsrv bench: failed to load workloads from '{s}' ({s}): {s}\n", .{
-                        wdir,
-                        @errorName(err),
-                        wdiag.message(),
-                    });
-                    std.process.exit(1);
-                };
-            } else null;
-            defer if (workloads_opt) |*ws| ws.deinit(gpa);
 
             var backend_diag: qs.recipes.Diagnostic = .{};
             const t_device_start = diag_clock.nowNs(io);
@@ -597,11 +615,6 @@ pub fn main(init: std.process.Init) !void {
 
             const t_after_tpl = diag_clock.nowNs(io);
 
-            if (is_bench and template_status != .available) {
-                std.debug.print("qsrv bench: a chat template is required (status={s}); pass --chat-template <path>\n", .{@tagName(template_status)});
-                std.process.exit(1);
-            }
-
             const effective_options_json: []u8 = if (parsed.prompt_logits_dump) |dump_path|
                 qs.recipes.mergeEngineOptionStringAlloc(gpa, resolved.options_json, "prompt_logits_dump", dump_path) catch |err| {
                     std.debug.print("qsrv: failed to encode --prompt-logits-dump option ({s})\n", .{@errorName(err)});
@@ -712,36 +725,6 @@ pub fn main(init: std.process.Init) !void {
             if (qs.openai.checkDefaultsAgainstCaps(host.info.caps, sampling_defaults)) |cap_verdict| {
                 std.debug.print("qsrv: resolved sampling defaults require unsupported engine capability: {s}\n", .{cap_verdict.whySlice()});
                 std.process.exit(1);
-            }
-
-            if (is_bench) {
-                const bench_tpl = switch (template_status) {
-                    .available => |t| t,
-                    else => unreachable,
-                };
-                var run_diag: qs.bench.LoadDiagnostic = .{};
-                var report = qs.bench.runBench(
-                    io,
-                    gpa,
-                    &host,
-                    &tok,
-                    bench_tpl,
-                    &workloads_opt.?,
-                    .{
-                        .sampling_defaults = sampling_defaults,
-                        .warmup = bench_warmup,
-                        .clock = diag_clock,
-                        .footprint = qs.diag.FootprintReader.system(),
-                        .diag_sink = &diag_sink,
-                        .out_writer = &stdout_writer.interface,
-                    },
-                    &run_diag,
-                ) catch |err| {
-                    std.debug.print("qsrv bench: failed ({s}): {s}\n", .{ @errorName(err), run_diag.message() });
-                    std.process.exit(1);
-                };
-                defer report.deinit(gpa);
-                return;
             }
 
             var server = qs.HttpServer.bind(gpa, io, &host, &tok, .{

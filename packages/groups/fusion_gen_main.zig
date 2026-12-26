@@ -1171,6 +1171,16 @@ fn emitDeviceMslBundle(
 
     try appendMetalUnitsOutput(allocator, &outputs, mod_entries.items);
 
+    // Emit the single-owner flattened `qs_kernel.h` alongside the generated units so AOT
+    // scripts (`scripts/check-kernel-groups-aot.sh`) consume the spliced artifact directly.
+    {
+        const flat_hdr_fname = try allocator.dupe(u8, "qs_kernel.h");
+        errdefer allocator.free(flat_hdr_fname);
+        const flat_hdr_data = try allocator.dupe(u8, kg_common.QS_KERNEL_HEADER);
+        errdefer allocator.free(flat_hdr_data);
+        try outputs.append(allocator, .{ .fname = flat_hdr_fname, .data = flat_hdr_data });
+    }
+
     const zig_mod_src = try emitFusionKernelsModule(allocator, mod_entries.items);
     defer allocator.free(zig_mod_src);
 
