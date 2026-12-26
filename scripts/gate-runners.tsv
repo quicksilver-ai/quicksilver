@@ -93,6 +93,7 @@ scripts/test-qpk-standalone-install.sh	ci:ci.yml:quickpack-projects-linux,ci:rel
 scripts/test-qpk-target-lock-v4.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-unknown-device-prompt.py	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-zig-build-cache.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qquant-cli.sh	ci:ci.yml:macos-ci:cpu	always	quickquant	-
 scripts/test-qsrv-stdio.sh	ci:ci.yml:macos-ci:cpu	always	quickserve	-
 scripts/test-tag-qpk-packages.sh	ci:ci.yml:quickpack-projects-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-toolchain-identity.sh	ci:ci.yml:macos-ci:gpu	always	ci	-
