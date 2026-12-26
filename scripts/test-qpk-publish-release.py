@@ -2252,6 +2252,57 @@ def main():
         assert "published pkg-attr-safe-v0.1.0" in r_ok_attr.stdout, r_ok_attr.stdout
         print("PASS T16 (#1808): auto-built source archive rejects .gitattributes export-ignore/export-subst before tag/release and accepts non-mutating .gitattributes")
 
+        # ── T17 (#1865): Concurrent `qpk trust` writers & undecodable-key consistent refusal ──
+        t17_home = os.path.join(work, "t17-trust-home")
+        os.makedirs(t17_home, exist_ok=True)
+        t17_env = base_env.copy()
+        t17_env["HOME"] = t17_home
+        t17_env.pop("XDG_CONFIG_HOME", None)
+        run_cmd([qpk, "trust", "add", "evict-me", ssh_sign_pub], env=t17_env)
+        procs = [
+            subprocess.Popen(
+                [qpk, "trust", "add", f"pub-{i}", ssh_sign_pub if i % 2 == 0 else ssh_other_pub],
+                env=t17_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i in range(6)
+        ]
+        procs.append(
+            subprocess.Popen(
+                [qpk, "trust", "remove", "evict-me"],
+                env=t17_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+        for p in procs:
+            out_s, err_s = p.communicate(timeout=300)
+            assert p.returncode == 0, f"concurrent qpk trust failed (rc={p.returncode}): {out_s}\n{err_s}"
+        listed_t17 = run_cmd([qpk, "trust", "list"], env=t17_env).stdout
+        for i in range(6):
+            assert f"pub-{i}\t" in listed_t17, f"lost concurrent entry pub-{i}:\n{listed_t17}"
+        assert "evict-me\t" not in listed_t17, f"removed entry evict-me reappeared:\n{listed_t17}"
+
+        # Corrupt one line with valid base64 that is not a decodable SSH key:
+        # EVERY reader (`trust list`, `trust remove`, `trust remove --fingerprint`) must refuse with line number.
+        as_t17 = os.path.join(t17_home, ".config/qpk/allowed_signers")
+        with open(as_t17, "a", encoding="utf-8") as af:
+            af.write("corrupt ssh-ed25519 AAAAAAAAAAAAAAAAAAAAAAAA\n")
+        for cmd_args in [
+            [qpk, "trust", "list"],
+            [qpk, "trust", "remove", "pub-0"],
+            [qpk, "trust", "remove", "pub-0", "--fingerprint", ssh_sign_fp],
+        ]:
+            r_cor = run_cmd(cmd_args, env=t17_env, check=False)
+            assert r_cor.returncode != 0, f"expected undecodable key refusal for {cmd_args}"
+            assert "line 7" in r_cor.stderr and "undecodable SSH public key" in r_cor.stderr, r_cor.stderr
+        print("PASS T17 (#1865): concurrent qpk trust writers preserve all entries/removals; undecodable key refused consistently with line number")
+
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")
     finally:
