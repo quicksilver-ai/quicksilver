@@ -34,7 +34,7 @@
         "packages/quicktok",
         "packages/quickweights",
         "scripts",
-        "tools",
+        "tools/zigcheck",
         "tests/abi_facts_tests.zig",
         "docs",
         "LICENSE",
