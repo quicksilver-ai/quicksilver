@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests of `qsrv bench`'s port of the shared harness: the reply rule (the harness's outcome_test cases), the client's
-//! timing of a streamed reply, the request rewrite, the server log lines, the cool gate's loop and the built-in prompts.
+//! Tests of `qsrv bench`'s port of the shared harness: the reply rule (the harness's outcome_test inputs), the ready
+//! rule (health_ready_test's bodies), the client's timing of a streamed reply, the request rewrite, the server log lines
+//! and the drafted-tokens rule (#54), the log-line patterns, the box readings, the cool gate's loop, the built-in
+//! prompts, and whole runs against a stub server child.
 
 const std = @import("std");
 const qs = @import("quickserve");
@@ -9,14 +11,26 @@ const qs = @import("quickserve");
 const bs = qs.bench_stream;
 const br = qs.bench_run;
 const bc = qs.bench_cool;
+const bx = qs.bench_box;
+const rx = qs.bench_regex;
 
 fn ev(comptime json: []const u8) *const [json.len + 8]u8 {
     return "data: " ++ json ++ "\n\n";
 }
 
-/// The harness's outcome_test `stream()` fixture: content words, a finish chunk, a usage chunk, then [DONE].
-fn feedAll(s: *bs.Stream, bytes: []const u8) !void {
-    try s.feed(bytes, 0);
+/// The harness's outcome_test `stream()`: one content chunk per word, an error event if any, a finish chunk, a usage
+/// chunk, then `data: [DONE]` unless `done` is false.
+fn outcomeStream(comptime content: []const u8, comptime finish: []const u8, comptime tokens: []const u8, comptime done: bool, comptime err: ?[]const u8) []const u8 {
+    comptime var s: []const u8 = "";
+    comptime {
+        var it = std.mem.tokenizeScalar(u8, content, ' ');
+        while (it.next()) |w| s = s ++ ev("{\"choices\": [{\"delta\": {\"content\": \"" ++ w ++ "\"}, \"finish_reason\": null}]}");
+        if (err) |e| s = s ++ ev("{\"error\": {\"message\": \"" ++ e ++ "\"}}");
+        s = s ++ ev("{\"choices\": [{\"delta\": {}, \"finish_reason\": \"" ++ finish ++ "\"}]}");
+        s = s ++ ev("{\"choices\": [], \"usage\": {\"prompt_tokens\": 9, \"completion_tokens\": " ++ tokens ++ "}}");
+        if (done) s = s ++ "data: [DONE]\n\n";
+    }
+    return s;
 }
 
 /// The reason outlives the stream: it is formatted into this buffer (or is a literal).
@@ -25,47 +39,30 @@ var why_buf: [320]u8 = undefined;
 fn whyOf(stream_text: []const u8) !?[]const u8 {
     var s = bs.Stream.init(std.testing.allocator, 0);
     defer s.deinit();
-    try feedAll(&s, stream_text);
+    try s.feed(stream_text, 0);
     return s.why(&why_buf);
 }
 
-const GOOD = ev("{\"choices\":[{\"delta\":{\"content\":\"Four.\"},\"finish_reason\":null}]}") ++
-    ev("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}") ++
-    ev("{\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2}}") ++
-    "data: [DONE]\n\n";
-
-test "bench reply rule: the harness's outcome_test cases" {
-    try std.testing.expect(try whyOf(GOOD) == null);
-
-    const err_reply = ev("{\"choices\":[{\"delta\":{\"content\":\"Four.\"},\"finish_reason\":null}]}") ++
-        ev("{\"error\":{\"message\":\"boom\"}}") ++
-        ev("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}") ++ "data: [DONE]\n\n";
-    try std.testing.expect(std.mem.indexOf(u8, (try whyOf(err_reply)).?, "error: boom") != null);
-
-    const zero_tokens = ev("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}") ++
-        ev("{\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":0}}") ++ "data: [DONE]\n\n";
-    try std.testing.expectEqualStrings("0 completion tokens", (try whyOf(zero_tokens)).?);
-
-    const finish_error = ev("{\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"error\"}]}") ++ "data: [DONE]\n\n";
-    try std.testing.expectEqualStrings("finish_reason error", (try whyOf(finish_error)).?);
-
-    const no_done = ev("{\"choices\":[{\"delta\":{\"content\":\"Four.\"},\"finish_reason\":\"stop\"}]}");
-    try std.testing.expectEqualStrings("the stream ended without its final event (data: [DONE])", (try whyOf(no_done)).?);
-
-    const no_finish = ev("{\"choices\":[{\"delta\":{\"content\":\"Four.\"}}]}") ++ "data: [DONE]\n\n";
-    try std.testing.expectEqualStrings("no finish_reason", (try whyOf(no_finish)).?);
-
+test "bench reply rule: the harness's outcome_test inputs and reasons" {
+    // ok-stream, error-event, zero, finish-error, no-final (outcome_test.py, the same bytes).
+    try std.testing.expect(try whyOf(outcomeStream("Four.", "stop", "2", true, null)) == null);
+    try std.testing.expectEqualStrings("error: StreamedCallTooWide", (try whyOf(outcomeStream("", "error", "0", true, "StreamedCallTooWide"))).?);
+    try std.testing.expectEqualStrings("0 completion tokens", (try whyOf(outcomeStream("", "stop", "0", true, null))).?);
+    try std.testing.expectEqualStrings("finish_reason error", (try whyOf(outcomeStream("Four.", "error", "2", true, null))).?);
+    try std.testing.expectEqualStrings("the stream ended without its final event (data: [DONE])", (try whyOf(outcomeStream("Four.", "stop", "2", false, null))).?);
     // Ticket 1906's client row: HTTP 200, finish_reason error, 0 tokens.
-    const t1906 = ev("{\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}") ++
-        ev("{\"choices\":[],\"usage\":{\"completion_tokens\":0}}") ++ "data: [DONE]\n\n";
-    try std.testing.expectEqualStrings("finish_reason error", (try whyOf(t1906)).?);
-
+    try std.testing.expectEqualStrings("finish_reason error", (try whyOf(outcomeStream("", "error", "0", true, null))).?);
+    // No finish at all; the accepted finish reasons.
+    try std.testing.expectEqualStrings("no finish_reason", (try whyOf(ev("{\"choices\":[{\"delta\":{\"content\":\"a\"}}]}") ++ "data: [DONE]\n\n")).?);
     for ([_][]const u8{ "stop", "length", "tool_calls" }) |f| {
         var buf: [64]u8 = undefined;
         try std.testing.expect(bs.replyWhy(.{ .done = true, .finish = f, .tokens = 1 }, &buf) == null);
     }
-    const not_json = "data: {nope\n\n" ++ "data: [DONE]\n\n";
-    try std.testing.expect(std.mem.startsWith(u8, (try whyOf(not_json)).?, "an event that is not JSON"));
+    // An event that is not JSON is recorded (runOne stops the cell on it, as the harness's client exits on it).
+    var s = bs.Stream.init(std.testing.allocator, 0);
+    defer s.deinit();
+    try s.feed("data: {nope\n\ndata: [DONE]\n\n", 0);
+    try std.testing.expect(s.bad_event != null);
 }
 
 test "bench client timing: TTFT, decode window, wall time, usage count and text hash (the harness client's rules)" {
@@ -137,7 +134,15 @@ test "bench request body: the harness's rewrite drops the prompt's sampling, mer
     const ctk2 = p2.value.object.get("chat_template_kwargs").?.object;
     try std.testing.expect(!ctk2.get("enable_thinking").?.bool);
     try std.testing.expectEqual(@as(i64, 1), ctk2.get("x").?.integer);
+    // Greedy is temperature 0.
+    try std.testing.expect(qs.bench.isGreedy(gpa, qs.bench.GREEDY_SAMPLING));
+    try std.testing.expect(qs.bench.isGreedy(gpa, "{\"temperature\":0.0,\"top_p\":1}"));
+    try std.testing.expect(!qs.bench.isGreedy(gpa, "{\"temperature\":0.6}"));
 }
+
+/// The request line of the harness's fixture tests/fixtures/qsrv/oq4e-no-drafter.log (an oQ4e run without a drafter):
+/// rounds 1024, drafted 0.
+const NO_DRAFTER_REQ = "qsrv: req id=1 route=chat stream=1 prompt_tokens=17725 cached_tokens=0 completion_tokens=1024 finish=length ttft_s=2.22 prefill_tok_s=8000.7 decode_tok_s=145.28 wall_s=9.26 spec_mode=none rounds=1024 drafted=0 accepted=0 hit_pct=- peak_bytes=39470311488 body_ms=0.02 parse_ms=0.17 template_ms=0.78 tok_ms=1.15 submit_ms=0.02 engine_ttft_ms=2213.30";
 
 test "bench server log: listening port, last request line, cached tokens and hit rate" {
     const log =
@@ -152,23 +157,50 @@ test "bench server log: listening port, last request line, cached tokens and hit
     try std.testing.expectEqual(@as(?u64, 100), r.drafted);
     try std.testing.expectEqual(@as(?u64, 47), r.accepted);
     try std.testing.expectEqual(@as(?u64, 123456789), r.peak_bytes);
-    try std.testing.expectEqualStrings("speculative", r.spec_mode);
+    try std.testing.expectEqualStrings("speculative", r.spec_mode.?);
     try std.testing.expectApproxEqAbs(@as(f64, 47.0), br.hitPct(r).?, 1e-12);
     const first = br.parseLastReqLine(log[0 .. std.mem.indexOf(u8, log, "qsrv: req id=2").?]).?;
     try std.testing.expectEqual(@as(?u64, 4), first.cached_tokens);
     try std.testing.expect(br.hitPct(first) == null);
     try std.testing.expect(br.parseLastReqLine("no request\n") == null);
+    // parse_run.py's rules: cached_tokens must be a number and 0.
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("the cache served 4 prompt tokens (must be 0)", br.reqLineWhy(first, &buf).?);
+    try std.testing.expect(br.reqLineWhy(br.parseLastReqLine("qsrv: req cached_tokens=x").?, &buf) != null);
+    try std.testing.expect(br.reqLineWhy(r, &buf) == null);
 }
 
-test "bench health: the harness's ready rule accepts only status ok" {
-    try std.testing.expect(br.healthBodyOk("HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\"}"));
-    try std.testing.expect(br.healthBodyOk("{\"status\" : \"ok\"}"));
-    try std.testing.expect(!br.healthBodyOk("{\"status\":\"loading\"}"));
-    try std.testing.expect(!br.healthBodyOk("{\"status\":\"warming\"}"));
-    try std.testing.expect(!br.healthBodyOk("{}"));
+test "bench drafted rule (#54): drafted tokens decide, not rounds" {
+    var buf: [160]u8 = undefined;
+    // The fixture: no drafter, 1024 rounds, 0 drafted: valid.
+    const plain = br.parseLastReqLine(NO_DRAFTER_REQ).?;
+    try std.testing.expectEqual(@as(?u64, 1024), plain.rounds);
+    try std.testing.expect(br.draftedWhy(plain, true, &buf) == null);
+    // A drafter loaded and 0 drafted in a greedy run: stops. Not greedy: no rule.
+    const idle = br.parseLastReqLine("qsrv: req cached_tokens=0 spec_mode=mtp rounds=500 drafted=0 accepted=0").?;
+    try std.testing.expectEqualStrings("a greedy run with a drafter (spec_mode mtp) drafted no token", br.draftedWhy(idle, true, &buf).?);
+    try std.testing.expect(br.draftedWhy(idle, false, &buf) == null);
+    // No drafter but drafted tokens: stops.
+    const odd = br.parseLastReqLine("qsrv: req cached_tokens=0 spec_mode=none rounds=10 drafted=3 accepted=1").?;
+    try std.testing.expectEqualStrings("spec_mode none, but the server drafted 3 tokens", br.draftedWhy(odd, true, &buf).?);
+    // No drafted= at all: stops.
+    const bare = br.parseLastReqLine("qsrv: req cached_tokens=0 spec_mode=none rounds=10").?;
+    try std.testing.expectEqualStrings("the 'qsrv: req' line has no numeric drafted=", br.draftedWhy(bare, true, &buf).?);
+    // A drafter that drafted: valid.
+    const busy = br.parseLastReqLine("qsrv: req cached_tokens=0 spec_mode=mtp rounds=300 drafted=600 accepted=400").?;
+    try std.testing.expect(br.draftedWhy(busy, true, &buf) == null);
 }
 
-test "bench chunked decoder: sizes, extensions and split input" {
+test "bench health: the harness's ready rule (health_ready_test's bodies)" {
+    const gpa = std.testing.allocator;
+    try std.testing.expect(br.healthBodyOk(gpa, "{\"status\":\"ok\"}"));
+    try std.testing.expect(br.healthBodyOk(gpa, "{\"status\" : \"ok\"}"));
+    for ([_][]const u8{ "{\"status\":\"warming\"}", "{\"status\":\"loading\"}", "{\"status\":\"gpu context lost\"}", "ok", "", "[1]", "{}", "{\"status\":1}" }) |body| {
+        try std.testing.expect(!br.healthBodyOk(gpa, body));
+    }
+}
+
+test "bench chunked decoder: sizes, extensions, split input and an overflowing size" {
     const wire = "5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
     var d: br.ChunkedDecoder = .{ .chunked = true };
     var out: [64]u8 = undefined;
@@ -176,13 +208,109 @@ test "bench chunked decoder: sizes, extensions and split input" {
     defer got.deinit(std.testing.allocator);
     // Feed one byte at a time: every state must survive a split.
     for (wire) |b| {
-        const step = d.decode(&.{b}, &out);
+        const step = try d.decode(&.{b}, &out);
         try got.appendSlice(std.testing.allocator, out[0..step.produced]);
     }
     try std.testing.expectEqualStrings("hello world", got.items);
     var plain: br.ChunkedDecoder = .{};
-    const step = plain.decode("abc", &out);
+    const step = try plain.decode("abc", &out);
     try std.testing.expectEqualStrings("abc", out[0..step.produced]);
+    var big: br.ChunkedDecoder = .{ .chunked = true };
+    try std.testing.expectError(error.BadChunk, big.decode("fffffffffffffffffffff\r\n", &out));
+}
+
+fn searchOne(pattern: []const u8, line: []const u8) !bool {
+    const gpa = std.testing.allocator;
+    var diag: rx.Diagnostic = .{};
+    var re = try rx.compile(gpa, pattern, &diag);
+    defer re.deinit(gpa);
+    return re.search(gpa, line);
+}
+
+test "bench log patterns: the qwen4 lane's VALID rules on its fixture lines, and refusals" {
+    const route = "qwen4[route_audit]: route=oq4e prefill_chunk=18432 trunk_moe=q4_g64 mtp_moe=q4_g64_fast_dec dflash2=off lm_head=affine q2_lm_head=off fallback_debug=warn rt_jit=0";
+    // lanes/qwen4-35b/qsrv/arm.env, as bash leaves them.
+    try std.testing.expect(try searchOne("^qwen4\\[route_audit\\]: route=oq4e (.* )?prefill_chunk=18432 .* fallback_debug=(warn|strict) rt_jit=0( |$)", route));
+    try std.testing.expect(!try searchOne("^qwen4\\[route_audit\\]: route=hint8 (.* )?prefill_chunk=18432 .* fallback_debug=(warn|strict) rt_jit=0( |$)", route));
+    try std.testing.expect(try searchOne("^qsrv: start engine=.* sha256=19f2c8ef ", "qsrv: start engine=/x/lib/libqwen4.dylib sha256=19f2c8ef abi=2"));
+    // The no-drafter FORBID rule: a request line that is not "spec_mode=none rounds=N drafted=0 " is forbidden.
+    const forbid = "^qsrv: req (?!.* spec_mode=none rounds=[0-9]+ drafted=0 )";
+    try std.testing.expect(!try searchOne(forbid, NO_DRAFTER_REQ));
+    try std.testing.expect(try searchOne(forbid, "qsrv: req id=1 spec_mode=none rounds=9 drafted=3 accepted=1"));
+    try std.testing.expect(try searchOne("^qwen4\\[route_audit\\]: .* dflash2=dflash2\\(", "qwen4[route_audit]: route=x dflash2=dflash2(on)"));
+    try std.testing.expect(try searchOne("qwen4\\[SLOW_FALLBACK", "warn qwen4[SLOW_FALLBACK op=x"));
+    try std.testing.expect(try searchOne("drafted=[1-9]", "drafted=12"));
+    try std.testing.expect(!try searchOne("drafted=[1-9]", "drafted=0"));
+    // Classes, counts, lazy repeats, \d \s, $ and alternation.
+    try std.testing.expect(try searchOne("^a{2,3}b$", "aab"));
+    try std.testing.expect(!try searchOne("^a{2,3}b$", "aaaab"));
+    try std.testing.expect(try searchOne("x\\d+\\sy", "x12 y"));
+    try std.testing.expect(try searchOne("[^a-c]z", "dz"));
+    try std.testing.expect(!try searchOne("^[^a-c]z", "bz"));
+    try std.testing.expect(try searchOne("(cat|dog)s?$", "hotdogs"));
+    try std.testing.expect(try searchOne("a.*?b", "axxb"));
+    // Python syntax outside the subset is refused, not read another way.
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "\\bword", "(?P<x>a)", "(?<=a)b", "(a)\\1", "(?i)abc", "a**", "[a-", "(ab", "ab)", "\xc3\xa9" }) |p| {
+        var diag: rx.Diagnostic = .{};
+        try std.testing.expectError(error.UnsupportedPattern, rx.compile(gpa, p, &diag));
+        try std.testing.expect(diag.reason.len > 0);
+    }
+    // An empty loop is stopped by the step budget, not run for ever.
+    var diag: rx.Diagnostic = .{};
+    var re = try rx.compile(gpa, "(a*)*b", &diag);
+    defer re.deinit(gpa);
+    const many_a: [200]u8 = @splat('a');
+    try std.testing.expectError(error.TooSlow, re.search(gpa, &many_a));
+}
+
+test "bench log-line rule: outcome.log_lines_why's reasons" {
+    const gpa = std.testing.allocator;
+    var diag: rx.Diagnostic = .{};
+    const req_p: br.Pattern = .{ .source = "^qsrv: start listening=", .re = try rx.compile(gpa, "^qsrv: start listening=", &diag) };
+    var req_re = req_p.re;
+    defer req_re.deinit(gpa);
+    const forb_p: br.Pattern = .{ .source = "SLOW_FALLBACK", .re = try rx.compile(gpa, "SLOW_FALLBACK", &diag) };
+    var forb_re = forb_p.re;
+    defer forb_re.deinit(gpa);
+    const good = "qsrv: start listening=127.0.0.1:1\n" ++ NO_DRAFTER_REQ ++ "\n";
+    try std.testing.expect(try br.logLinesWhy(gpa, good, &.{req_p}, &.{forb_p}) == null);
+    const missing = (try br.logLinesWhy(gpa, NO_DRAFTER_REQ, &.{req_p}, &.{})).?;
+    defer gpa.free(missing);
+    try std.testing.expectEqualStrings("the server log has no line matching the required '^qsrv: start listening='", missing);
+    const hit = (try br.logLinesWhy(gpa, good ++ "  qwen4[SLOW_FALLBACK op=x \n", &.{}, &.{forb_p})).?;
+    defer gpa.free(hit);
+    try std.testing.expectEqualStrings("the server log has a forbidden line ('SLOW_FALLBACK'): qwen4[SLOW_FALLBACK op=x", hit);
+}
+
+test "bench box readings: memory_pressure's free percentage and vm_stat's used GiB" {
+    const mp = "The system has 549755813888 (33554432 pages with a page size of 16384).\n\nStats:\nPages free: 1.\n\nSystem-wide memory free percentage: 85%\n";
+    try std.testing.expectEqual(@as(?u64, 85), bx.parseFreePct(mp));
+    try std.testing.expectEqual(@as(?u64, null), bx.parseFreePct("no number here\n"));
+    const st: bx.BoxState = .{ .server_running = false, .free_pct = 80 };
+    try std.testing.expect(st.empty());
+    try std.testing.expect(!(bx.BoxState{ .server_running = true, .free_pct = 99 }).empty());
+    try std.testing.expect(!(bx.BoxState{ .server_running = false, .free_pct = 79 }).empty());
+    const vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n" ++
+        "Pages free:                               1000.\n" ++
+        "Pages active:                           131072.\n" ++
+        "Pages inactive:                          50000.\n" ++
+        "Pages wired down:                        65536.\n" ++
+        "Pages occupied by compressor:            65536.\n";
+    // (131072 + 65536 + 65536) pages x 16 KiB = 4 GiB.
+    try std.testing.expectEqual(@as(?u64, 4), bx.parseVmStatUsedGib(vm));
+    try std.testing.expectEqual(@as(?u64, null), bx.parseVmStatUsedGib("Pages active: 5.\n"));
+}
+
+test "bench render rule: a qsrv log has no request line, so its runs are unrecorded and alike" {
+    const gpa = std.testing.allocator;
+    var none = try qs.bench.renderOf(gpa, NO_DRAFTER_REQ, 17725);
+    defer none.deinit(gpa);
+    try std.testing.expect(none.thinking == null and none.key == null);
+    var a = try qs.bench.renderOf(gpa, "POST /v1/chat/completions (1 msgs, max_tokens=16384, temp=0.00, thinking=false, sys=0b, user=59285b, tools=0b, tool_msgs=0)\n", 16384);
+    defer a.deinit(gpa);
+    try std.testing.expectEqual(@as(?bool, false), a.thinking);
+    try std.testing.expectEqualStrings("/v1/chat/completions msgs=1 sys=0b user=59285b tools=0b tool_msgs=0 prompt_tokens=16384", a.key.?);
 }
 
 const FakeGate = struct {
@@ -242,7 +370,7 @@ test "bench built-in prompts: the harness's p01, p14 and p21, checked against th
     try std.testing.expectEqualStrings("b40e30740d7e0724423889d895df4750568416d6232d2931e3e6d23203e401f7", &ws.items[0].body_sha256);
 }
 
-test "bench average: the arm's figure is the mean of its runs; a missing value stays missing" {
+test "bench average: a prompt's figure is the mean of its runs; a missing value stays missing" {
     const rows = [_]qs.bench.Columns{
         .{ .prefill_tok_s = 100, .decode_tok_s = 10, .ttft_s = 1, .wall_s = 3, .hit_pct = null, .peak_gib = 2 },
         .{ .prefill_tok_s = 200, .decode_tok_s = 20, .ttft_s = 2, .wall_s = 5, .hit_pct = 50, .peak_gib = 2 },
@@ -253,4 +381,165 @@ test "bench average: the arm's figure is the mean of its runs; a missing value s
     try std.testing.expectApproxEqAbs(@as(f64, 20), a.decode_tok_s.?, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 5), a.wall_s.?, 1e-9);
     try std.testing.expect(a.hit_pct == null);
+}
+
+// ---- whole runs against a stub server child
+
+/// The test's own HTTP server on loopback: /health answers ok; the chat request gets the mode's reply, its events sent
+/// at known delays (so the client's timing can be checked against them).
+const Stub = struct {
+    io: std.Io,
+    server: std.Io.net.Server,
+    mode: Mode,
+
+    const Mode = enum { ok, http500, error_event };
+
+    fn contentLength(head: []const u8) usize {
+        var it = std.mem.splitSequence(u8, head, "\r\n");
+        while (it.next()) |l| {
+            if (std.ascii.startsWithIgnoreCase(l, "content-length:")) return std.fmt.parseInt(usize, std.mem.trim(u8, l["content-length:".len..], " "), 10) catch 0;
+        }
+        return 0;
+    }
+
+    fn send(w: *std.Io.Writer, bytes: []const u8) void {
+        w.writeAll(bytes) catch {};
+        w.flush() catch {};
+    }
+
+    fn serve(self: *Stub) void {
+        const gpa = std.heap.page_allocator;
+        while (true) {
+            const conn = self.server.accept(self.io) catch return;
+            defer conn.close(self.io);
+            var rbuf: [8192]u8 = undefined;
+            var r = conn.reader(self.io, &rbuf);
+            var req: std.ArrayList(u8) = .empty;
+            defer req.deinit(gpa);
+            var need: ?usize = null;
+            while (need == null or req.items.len < need.?) {
+                r.interface.fillMore() catch break;
+                const b = r.interface.buffered();
+                req.appendSlice(gpa, b) catch return;
+                r.interface.toss(b.len);
+                if (need == null) {
+                    if (std.mem.indexOf(u8, req.items, "\r\n\r\n")) |sep| need = sep + 4 + contentLength(req.items[0..sep]);
+                }
+            }
+            // The test's wake-up connection sends nothing: no reply, no write to a closed socket.
+            if (need == null) return;
+            var wbuf: [4096]u8 = undefined;
+            var w = conn.writer(self.io, &wbuf);
+            if (std.mem.startsWith(u8, req.items, "GET /health")) {
+                send(&w.interface, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}");
+                continue;
+            }
+            switch (self.mode) {
+                .http500 => send(&w.interface, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom"),
+                .error_event => send(&w.interface, comptime "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" ++
+                    outcomeStream("", "error", "0", true, "StreamedCallTooWide")),
+                .ok => {
+                    send(&w.interface, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                    self.io.sleep(std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+                    send(&w.interface, ev("{\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}"));
+                    self.io.sleep(std.Io.Duration.fromMilliseconds(300), .awake) catch {};
+                    send(&w.interface, ev("{\"choices\":[{\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}") ++
+                        ev("{\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3}}") ++ "data: [DONE]\n\n");
+                },
+            }
+            return;
+        }
+    }
+};
+
+const Quiet = struct {
+    pub fn state(_: Quiet, _: []const u8) void {}
+};
+
+const STUB_TIMING: br.Timing = .{ .health_polls = 40, .health_sleep_ms = 50, .health_poll_ms = 1000, .request_idle_ms = 5000, .stop_wait_ms = 3000 };
+
+/// One run of `runOne` with a `/bin/sh` child standing in for qsrv: it logs `listen_line` (and the request line when it
+/// gets SIGTERM, if `req_line` is set) and the test's own server answers the requests.
+fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u8, extra: struct { forbid: []const br.Pattern = &.{} }) !br.RunOutcome {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var stub: Stub = .{ .io = io, .server = try addr.listen(io, .{}), .mode = mode };
+    defer stub.server.deinit(io);
+    const port = stub.server.socket.address.getPort();
+    const th = try std.Thread.spawn(.{}, Stub.serve, .{&stub});
+    const script = try std.fmt.allocPrint(gpa, script_fmt, .{ port, req_line });
+    defer gpa.free(script);
+    const out = br.runOne(io, gpa, .{
+        .server_argv = &.{ "/bin/sh", "-c", script },
+        .body = "{\"messages\":[],\"stream\":true}",
+        .measured = true,
+        .cool_gate = false,
+        .box_wait = false,
+        .valid_forbid = extra.forbid,
+        .timing = STUB_TIMING,
+    }, Quiet{});
+    // A run that never sent its request leaves the stub waiting: one connection ends it.
+    const stub_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    if (std.Io.net.IpAddress.connect(&stub_addr, io, .{ .mode = .stream })) |c| {
+        var cc = c;
+        cc.close(io);
+    } else |_| {}
+    th.join();
+    return out;
+}
+
+const SERVE_SCRIPT = "echo 'qsrv: start listening=127.0.0.1:{d}' >&2; trap 'echo \"{s}\" >&2; exit 0' TERM; while :; do sleep 0.05; done";
+const GOOD_REQ = "qsrv: req id=1 cached_tokens=0 prompt_tokens=9 completion_tokens=3 spec_mode=none rounds=3 drafted=0 accepted=0 peak_bytes=1073741824";
+
+test "bench run: a stub child, events at known delays: TTFT and the decode window as sent, the request line read" {
+    const gpa = std.testing.allocator;
+    var out = try stubRun(.ok, SERVE_SCRIPT, GOOD_REQ, .{});
+    defer out.deinit(gpa);
+    if (out.stop) |s| std.debug.print("stop: {s}\nlog: {s}\n", .{ s, out.log });
+    try std.testing.expect(out.stop == null);
+    try std.testing.expect(out.invalid == null);
+    const m = out.measured.?;
+    // Sent at 200 ms and 500 ms after the headers: each read takes what has arrived, so the client sees them then.
+    try std.testing.expect(m.result.ttft_s.? > 0.15 and m.result.ttft_s.? < 0.30);
+    const window = 2.0 / m.result.decode_tok_s.?; // (3 - 1) tokens over the window
+    try std.testing.expect(window > 0.22 and window < 0.40);
+    try std.testing.expectEqual(@as(u64, 3), m.result.completion_tokens);
+    try std.testing.expectEqual(@as(?u64, 1073741824), m.req.peak_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, out.log, "qsrv: req id=1") != null);
+}
+
+test "bench run: an HTTP error stops the cell; an error event marks the run not valid and the cell goes on" {
+    const gpa = std.testing.allocator;
+    var e500 = try stubRun(.http500, SERVE_SCRIPT, GOOD_REQ, .{});
+    defer e500.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, e500.stop.?, "HTTP/1.1 500 Internal Server Error: boom") != null);
+
+    var err_ev = try stubRun(.error_event, SERVE_SCRIPT, GOOD_REQ, .{});
+    defer err_ev.deinit(gpa);
+    try std.testing.expect(err_ev.stop == null);
+    try std.testing.expectEqualStrings("error: StreamedCallTooWide", err_ev.invalid.?);
+}
+
+test "bench run: a server that dies, no request line, a drafter that did not draft, and a forbidden log line" {
+    const gpa = std.testing.allocator;
+    var died = try stubRun(.ok, "echo 'loading {d} {s}' >&2; exit 3", "", .{});
+    defer died.deinit(gpa);
+    try std.testing.expectEqualStrings("server died", died.stop.?);
+
+    var no_req = try stubRun(.ok, "echo 'qsrv: start listening=127.0.0.1:{d}' >&2; trap 'exit 0' TERM; while :; do sleep 0.05; done # {s}", "", .{});
+    defer no_req.deinit(gpa);
+    try std.testing.expectEqualStrings("the server log has no 'qsrv: req' line", no_req.stop.?);
+
+    var idle = try stubRun(.ok, SERVE_SCRIPT, "qsrv: req id=1 cached_tokens=0 spec_mode=mtp rounds=3 drafted=0 accepted=0", .{});
+    defer idle.deinit(gpa);
+    try std.testing.expectEqualStrings("a greedy run with a drafter (spec_mode mtp) drafted no token", idle.stop.?);
+
+    var diag: rx.Diagnostic = .{};
+    var re = try rx.compile(gpa, "^qsrv: req .* peak_bytes=1073741824", &diag);
+    defer re.deinit(gpa);
+    var forbidden = try stubRun(.ok, SERVE_SCRIPT, GOOD_REQ, .{ .forbid = &.{.{ .source = "^qsrv: req .* peak_bytes=1073741824", .re = re }} });
+    defer forbidden.deinit(gpa);
+    try std.testing.expect(forbidden.stop == null);
+    try std.testing.expect(std.mem.startsWith(u8, forbidden.invalid.?, "the server log has a forbidden line"));
 }

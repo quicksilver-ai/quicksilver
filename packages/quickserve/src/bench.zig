@@ -4,18 +4,23 @@
 //!
 //! The prompts are the harness's three standard prompts (embedded from `bench_prompts/`), or a folder of the user's
 //! own (`--prompts <dir>`: `order.txt`, `SHA256SUMS`, one JSON request body per prompt). Every run is a fresh `qsrv`
-//! server child and one request (bench_run.zig). First each prompt runs once unmeasured (the pre-warm, no cool gate),
-//! then each prompt runs once measured. The arm's figure is the average of its measured runs. A run that does not
-//! count stops the cell with its reason, as the harness does.
+//! server child and one request (bench_run.zig), in a folder of its own that is the server's HOME and keeps its log.
+//! First each prompt runs once unmeasured (the pre-warm, no cool gate), then each prompt runs twice measured: the
+//! harness's one-arm record (A A A A A A on p01 p01 p14 p14 p21 p21). Each prompt's figure is the mean of its two runs,
+//! and the arm's figure is the average of the prompts' figures (the average of 3).
 //!
-//! Output: one progress line per run on stderr; at the end the table of the six columns on stdout, and one JSON file
-//! with every run.
+//! As the harness's abba does over run1: a run that run1 would end with a nonzero exit stops the cell; a run that is
+//! not valid (the reply rule, the log-line rule) is marked "no" and the cell goes on, reported "incomplete".
+//!
+//! Output: progress and a `COOL run=<n>` line per run on stderr; the tables, the verdict, its reasons and its flags on
+//! stdout; one JSON file with every run.
 
 const std = @import("std");
 const fsopen = @import("fsopen");
 const bench_stream = @import("bench_stream.zig");
 const bench_run = @import("bench_run.zig");
 const bench_cool = @import("bench_cool.zig");
+const bench_regex = @import("bench_regex.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -283,6 +288,16 @@ fn loadFrom(
 
 // ---- the cell
 
+/// Steps of the harness's run1 that `qsrv bench` does not take. Printed at the start and kept in the JSON file.
+pub const NOT_PORTED = [_][]const u8{
+    "LOCK: qsrv bench takes no box lock",
+    "WIRED_MB / USER_WIRE_B: the wired-memory limits are not checked",
+    "SERVER_CWD: every server starts in this folder",
+};
+
+/// Measured runs of each prompt (the harness's one-arm record: A A A A A A on p01 p01 p14 p14 p21 p21).
+pub const MEASURED_PER_PROMPT: usize = 2;
+
 pub const Options = struct {
     /// argv[0] = this executable, then the server flags every run gets.
     server_argv: []const []const u8,
@@ -290,12 +305,16 @@ pub const Options = struct {
     /// The harness's SETTINGS (bench_stream.mapSettings), merged into each request's chat_template_kwargs.
     settings_json: ?[]const u8 = null,
     json_path: ?[]const u8 = null,
+    /// A new folder for the runs: `<runs_dir>/<run>/` is that server's HOME and keeps its serve.log. Null: no folders,
+    /// and each server keeps the bench's HOME.
+    runs_dir: ?[]const u8 = null,
     cool_gate: bool = true,
-};
-
-pub const Row = struct {
-    prompt_id: []const u8,
-    measured: bench_run.Measured,
+    box_wait: bool = true,
+    guard_gib: ?u64 = null,
+    /// The harness's VALID_REQUIRE / VALID_FORBID: one regular expression a line (bench_regex.zig).
+    valid_require: ?[]const u8 = null,
+    valid_forbid: ?[]const u8 = null,
+    timing: bench_run.Timing = .{},
 };
 
 pub const Columns = struct {
@@ -318,7 +337,7 @@ pub fn columnsOf(m: bench_run.Measured) Columns {
     };
 }
 
-/// The arm's figure: the plain mean of each column over its runs (a column with any missing value is missing).
+/// The plain mean of each column over `rows` (a column with any missing value is missing).
 pub fn averageOf(rows: []const Columns) Columns {
     var sums: [6]?f64 = .{ 0, 0, 0, 0, 0, 0 };
     for (rows) |r| {
@@ -340,6 +359,72 @@ pub fn averageOf(rows: []const Columns) Columns {
     };
 }
 
+/// The sampling is greedy when its temperature is 0 (then a loaded drafter must draft, #54).
+pub fn isGreedy(gpa: Allocator, sampling_json: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, sampling_json, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const t = parsed.value.object.get("temperature") orelse return false;
+    return switch (t) {
+        .integer => |x| x == 0,
+        .float => |x| x == 0,
+        else => false,
+    };
+}
+
+/// What a run's request rendered (the harness's render.py): its thinking setting and its render key, from the last
+/// `POST /v1/... (...)` line of the server log. qsrv logs no such line, so both are unrecorded for a qsrv run and the
+/// rule below never fires on one; it is kept so that a server that does log the line is checked as the harness checks.
+pub const Render = struct {
+    thinking: ?bool = null,
+    key: ?[]u8 = null,
+
+    pub fn deinit(self: *Render, gpa: Allocator) void {
+        if (self.key) |k| gpa.free(k);
+    }
+
+    fn sameAs(a: Render, b: Render) bool {
+        if (a.thinking != b.thinking) return false;
+        if ((a.key == null) != (b.key == null)) return false;
+        if (a.key) |ka| return std.mem.eql(u8, ka, b.key.?);
+        return true;
+    }
+};
+
+pub fn renderOf(gpa: Allocator, log: []const u8, prompt_tokens: ?u64) !Render {
+    var last: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, log, '\n');
+    while (it.next()) |raw| {
+        const l = std.mem.trimEnd(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, l, "POST /v1/") and std.mem.endsWith(u8, l, ")") and std.mem.indexOf(u8, l, " (") != null) last = l;
+    }
+    const line = last orelse return .{};
+    const sp = std.mem.indexOf(u8, line, " (").?;
+    const path = line["POST ".len..sp];
+    const args = line[sp + 2 .. line.len - 1];
+    var key: std.ArrayList(u8) = .empty;
+    errdefer key.deinit(gpa);
+    try key.appendSlice(gpa, path);
+    var msgs_end: usize = 0;
+    while (msgs_end < args.len and std.ascii.isDigit(args[msgs_end])) msgs_end += 1;
+    if (msgs_end > 0 and std.mem.startsWith(u8, args[msgs_end..], " msgs")) try key.print(gpa, " msgs={s}", .{args[0..msgs_end]});
+    var thinking: ?bool = null;
+    for ([_][]const u8{ "sys", "user", "tools", "tool_msgs", "thinking" }) |want| {
+        var parts = std.mem.splitScalar(u8, args, ',');
+        while (parts.next()) |part| {
+            const p = std.mem.trim(u8, part, " ");
+            const eq = std.mem.indexOfScalar(u8, p, '=') orelse continue;
+            if (!std.mem.eql(u8, p[0..eq], want)) continue;
+            const v = p[eq + 1 ..];
+            if (std.mem.eql(u8, want, "thinking")) {
+                thinking = if (std.mem.eql(u8, v, "true")) true else if (std.mem.eql(u8, v, "false")) false else null;
+            } else try key.print(gpa, " {s}={s}", .{ want, v });
+        }
+    }
+    if (prompt_tokens) |pt| try key.print(gpa, " prompt_tokens={d}", .{pt}) else try key.appendSlice(gpa, " prompt_tokens=None");
+    return .{ .thinking = thinking, .key = try key.toOwnedSlice(gpa) };
+}
+
 pub const RunError = error{ CellStopped, OutOfMemory, WriteFailed };
 
 const Progress = struct {
@@ -352,7 +437,84 @@ const Progress = struct {
     }
 };
 
-/// Runs the cell. Progress goes to `err_w`, the table to `out_w`. Returns error.CellStopped after printing why.
+const RunRec = struct {
+    /// 1-based measured run number; 0 for a pre-warm.
+    n: usize,
+    prompt: usize,
+    tag: []u8,
+    invalid: ?[]u8 = null,
+    cool: ?bench_cool.GateResult = null,
+    m: ?bench_run.Measured = null,
+    spec_mode: ?[]u8 = null,
+    render: Render = .{},
+
+    fn deinit(self: *RunRec, gpa: Allocator) void {
+        gpa.free(self.tag);
+        if (self.invalid) |w| gpa.free(w);
+        if (self.spec_mode) |s| gpa.free(s);
+        self.render.deinit(gpa);
+    }
+};
+
+const Cell = struct {
+    gpa: Allocator,
+    runs: std.ArrayList(RunRec) = .empty,
+    stop: ?[]u8 = null,
+
+    fn deinit(self: *Cell) void {
+        for (self.runs.items) |*r| r.deinit(self.gpa);
+        self.runs.deinit(self.gpa);
+        if (self.stop) |s| self.gpa.free(s);
+    }
+};
+
+fn compilePatterns(gpa: Allocator, text: ?[]const u8, flag: []const u8, err_w: *std.Io.Writer, out: *std.ArrayList(bench_run.Pattern)) RunError!void {
+    const t = text orelse return;
+    var lines = std.mem.splitScalar(u8, t, '\n');
+    var n: usize = 0;
+    while (lines.next()) |raw| {
+        n += 1;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.trim(u8, line, " \t").len == 0) continue;
+        var diag: bench_regex.Diagnostic = .{};
+        const re = bench_regex.compile(gpa, line, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                err_w.print("qsrv bench: {s} line {d}: '{s}' is not read ({s} at offset {d})\n", .{ flag, n, line, diag.reason, diag.offset }) catch {};
+                err_w.flush() catch {};
+                return error.CellStopped;
+            },
+        };
+        try out.append(gpa, .{ .source = line, .re = re });
+    }
+}
+
+fn freePatterns(gpa: Allocator, list: *std.ArrayList(bench_run.Pattern)) void {
+    for (list.items) |*p| p.re.deinit(gpa);
+    list.deinit(gpa);
+}
+
+/// Creates `<runs_dir>/<tag>` and returns its absolute path (the server's HOME).
+fn makeRunDir(gpa: Allocator, runs_dir: []const u8, tag: []const u8) ![]u8 {
+    const rel = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ runs_dir, tag });
+    defer gpa.free(rel);
+    var d = try fsopen.makeDirBeneath(gpa, fsopen.CWD, rel, .{ .source = .output, .max_bytes = 0 });
+    d.close();
+    return fsopen.canonicalPath(gpa, rel);
+}
+
+fn writeServeLog(gpa: Allocator, home: []const u8, log: []const u8) !void {
+    const p = try std.fmt.allocPrint(gpa, "{s}/serve.log", .{home});
+    defer gpa.free(p);
+    try fsopen.replaceFile(gpa, fsopen.CWD, p, log, .{ .source = .output, .max_bytes = log.len });
+}
+
+fn writeRecord(gpa: Allocator, path: []const u8, bytes: []const u8) !void {
+    try fsopen.replaceFile(gpa, fsopen.CWD, path, bytes, .{ .source = .output, .max_bytes = bytes.len });
+}
+
+/// Runs the cell. Progress goes to `err_w`, the tables to `out_w`. Returns error.CellStopped after printing why (the
+/// JSON file is written either way).
 pub fn runCell(
     io: std.Io,
     gpa: Allocator,
@@ -361,79 +523,174 @@ pub fn runCell(
     out_w: *std.Io.Writer,
     err_w: *std.Io.Writer,
 ) RunError!void {
-    var rows: std.ArrayList(Row) = .empty;
-    defer rows.deinit(gpa);
-    var json: std.ArrayList(u8) = .empty;
-    defer json.deinit(gpa);
-    try json.appendSlice(gpa, "{\"tool\":\"qsrv bench\",\"seed\":1234,\"runs\":[");
+    var require: std.ArrayList(bench_run.Pattern) = .empty;
+    defer freePatterns(gpa, &require);
+    var forbid: std.ArrayList(bench_run.Pattern) = .empty;
+    defer freePatterns(gpa, &forbid);
+    try compilePatterns(gpa, opts.valid_require, "--valid-require", err_w, &require);
+    try compilePatterns(gpa, opts.valid_forbid, "--valid-forbid", err_w, &forbid);
 
-    const n = workloads.items.len;
-    const total = 2 * n;
-    var k: usize = 0;
-    for ([_]bool{ false, true }) |measured| {
-        for (workloads.items) |*item| {
-            k += 1;
-            var label_buf: [128]u8 = undefined;
-            const label = std.fmt.bufPrint(&label_buf, "run {d}/{d} {s} {s}", .{ k, total, item.prompt_id, if (measured) "measured" else "pre-warm (unmeasured)" }) catch "run";
-            const progress: Progress = .{ .w = err_w, .label = label };
-            progress.state("loading");
-            const body = bench_stream.buildRequestBody(gpa, item.body, opts.sampling_json, opts.settings_json, SEED) catch |err| {
-                progress.state(switch (err) {
-                    error.UnsupportedSettingsKey => "--settings takes only thinking, enable_thinking and chat_template_kwargs",
-                    error.InvalidSettings => "--settings must be a JSON object: thinking / enable_thinking booleans, chat_template_kwargs an object",
-                    else => "the prompt is not a JSON object, or --sampling is not one",
-                });
-                return error.CellStopped;
-            };
-            defer gpa.free(body);
-            var out = bench_run.runOne(io, gpa, .{
-                .server_argv = opts.server_argv,
-                .body = body,
-                .measured = measured,
-                .cool_gate = opts.cool_gate,
-            }, progress) catch return error.OutOfMemory;
-            defer out.deinit(gpa);
-            if (out.why) |why| {
-                var buf: [512]u8 = undefined;
-                progress.state(std.fmt.bufPrint(&buf, "does not count: {s}. The cell stops here.", .{why}) catch why);
-                printLogTail(err_w, out.log);
-                return error.CellStopped;
-            }
-            const m = out.measured.?;
-            if (measured) {
-                try rows.append(gpa, .{ .prompt_id = item.prompt_id, .measured = m });
-                const c = columnsOf(m);
-                var buf: [256]u8 = undefined;
-                progress.state(std.fmt.bufPrint(&buf, "done: prefill {d:.1} tok/s, decode {d:.2} tok/s, TTFT {d:.2} s, wall {d:.2} s", .{
-                    c.prefill_tok_s orelse 0, c.decode_tok_s orelse 0, c.ttft_s orelse 0, c.wall_s orelse 0,
-                }) catch "done");
-            } else {
-                progress.state("done");
-            }
-            if (json.items[json.items.len - 1] != '[') try json.append(gpa, ',');
-            try appendRunJson(gpa, &json, item, measured, m);
+    for (NOT_PORTED) |np| err_w.print("qsrv bench: not ported from the harness: {s}\n", .{np}) catch {};
+    err_w.flush() catch {};
+
+    if (opts.runs_dir) |rd| {
+        const existing = fsopen.openDirOptional(gpa, fsopen.CWD, rd, .{ .source = .output, .max_bytes = 0 }) catch |err| {
+            err_w.print("qsrv bench: cannot check the runs folder '{s}' ({s})\n", .{ rd, @errorName(err) }) catch {};
+            return error.CellStopped;
+        };
+        if (existing) |d_const| {
+            var d = d_const;
+            d.close();
+            err_w.print("qsrv bench: the runs folder '{s}' exists: give another --runs folder\n", .{rd}) catch {};
+            return error.CellStopped;
         }
     }
 
-    var cols: std.ArrayList(Columns) = .empty;
-    defer cols.deinit(gpa);
-    for (rows.items) |r| try cols.append(gpa, columnsOf(r.measured));
-    const avg = averageOf(cols.items);
+    const greedy = isGreedy(gpa, opts.sampling_json);
+    var cell: Cell = .{ .gpa = gpa };
+    defer cell.deinit();
 
-    writeTable(out_w, rows.items, avg) catch return error.WriteFailed;
-    out_w.flush() catch return error.WriteFailed;
+    const n_prompts = workloads.items.len;
+    const total = n_prompts * (1 + MEASURED_PER_PROMPT);
+    var k: usize = 0;
+    var measured_n: usize = 0;
+    // Pre-warm: each prompt once, unmeasured, no cool gate. Then each prompt MEASURED_PER_PROMPT times, in order.
+    outer: for ([_]bool{ false, true }) |measured| {
+        for (workloads.items, 0..) |*item, pi| {
+            const reps: usize = if (measured) MEASURED_PER_PROMPT else 1;
+            for (0..reps) |_| {
+                k += 1;
+                if (measured) measured_n += 1;
+                const stopped = try oneRun(io, gpa, &cell, opts, item, pi, measured, measured_n, k, total, greedy, require.items, forbid.items, err_w);
+                if (stopped) break :outer;
+            }
+        }
+    }
 
-    try json.appendSlice(gpa, "],\"average\":");
-    try appendColumnsJson(gpa, &json, avg);
-    try json.appendSlice(gpa, "}\n");
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(gpa);
+    _ = try report(gpa, &cell, workloads, opts, out_w, &json);
     if (opts.json_path) |p| {
-        fsopen.replaceFile(gpa, fsopen.CWD, p, json.items, .{ .source = .output, .max_bytes = json.items.len }) catch |err| {
+        writeRecord(gpa, p, json.items) catch |err| {
             err_w.print("qsrv bench: could not write '{s}': {s}\n", .{ p, @errorName(err) }) catch {};
             return error.WriteFailed;
         };
         err_w.print("qsrv bench: every run is in {s}\n", .{p}) catch {};
         err_w.flush() catch {};
     }
+    if (cell.stop != null) return error.CellStopped;
+}
+
+/// One run of the cell. Returns true when the cell stops.
+fn oneRun(
+    io: std.Io,
+    gpa: Allocator,
+    cell: *Cell,
+    opts: Options,
+    item: *const WorkloadItem,
+    pi: usize,
+    measured: bool,
+    measured_n: usize,
+    k: usize,
+    total: usize,
+    greedy: bool,
+    require: []const bench_run.Pattern,
+    forbid: []const bench_run.Pattern,
+    err_w: *std.Io.Writer,
+) RunError!bool {
+    const tag = if (measured)
+        try std.fmt.allocPrint(gpa, "run-{d}", .{measured_n})
+    else
+        try std.fmt.allocPrint(gpa, "prewarm-{s}", .{item.prompt_id});
+    try cell.runs.append(gpa, .{ .n = if (measured) measured_n else 0, .prompt = pi, .tag = tag });
+    const rec = &cell.runs.items[cell.runs.items.len - 1];
+
+    var label_buf: [160]u8 = undefined;
+    const label = std.fmt.bufPrint(&label_buf, "{d}/{d} {s} {s}", .{ k, total, tag, if (measured) item.prompt_id else "(unmeasured)" }) catch "run";
+    const progress: Progress = .{ .w = err_w, .label = label };
+    progress.state("starting");
+
+    const body = bench_stream.buildRequestBody(gpa, item.body, opts.sampling_json, opts.settings_json, SEED) catch |err| {
+        cell.stop = try gpa.dupe(u8, switch (err) {
+            error.UnsupportedSettingsKey => "--settings takes only thinking, enable_thinking and chat_template_kwargs",
+            error.InvalidSettings => "--settings must be a JSON object: thinking / enable_thinking booleans, chat_template_kwargs an object",
+            else => "the prompt is not a JSON object, or --sampling is not one",
+        });
+        progress.state(cell.stop.?);
+        return true;
+    };
+    defer gpa.free(body);
+
+    var home: ?[]u8 = null;
+    defer if (home) |h| gpa.free(h);
+    if (opts.runs_dir) |rd| {
+        home = makeRunDir(gpa, rd, tag) catch |err| {
+            cell.stop = try std.fmt.allocPrint(gpa, "cannot make the run folder {s}/{s} ({s})", .{ rd, tag, @errorName(err) });
+            progress.state(cell.stop.?);
+            return true;
+        };
+    }
+
+    var out = bench_run.runOne(io, gpa, .{
+        .server_argv = opts.server_argv,
+        .body = body,
+        .measured = measured,
+        .home = home,
+        .cool_gate = opts.cool_gate,
+        .box_wait = opts.box_wait,
+        .guard_gib = opts.guard_gib,
+        .greedy = greedy,
+        .valid_require = require,
+        .valid_forbid = forbid,
+        .timing = opts.timing,
+    }, progress) catch return error.OutOfMemory;
+    defer out.deinit(gpa);
+
+    if (home) |h| writeServeLog(gpa, h, out.log) catch |err| {
+        var b: [256]u8 = undefined;
+        progress.state(std.fmt.bufPrint(&b, "could not keep the server log in {s} ({s})", .{ h, @errorName(err) }) catch "could not keep the server log");
+    };
+    rec.cool = out.cool;
+    if (out.cool) |g| printCoolLine(err_w, measured_n, g);
+
+    if (out.stop) |why| {
+        cell.stop = try std.fmt.allocPrint(gpa, "{s}: {s}", .{ tag, why });
+        var buf: [600]u8 = undefined;
+        progress.state(std.fmt.bufPrint(&buf, "{s}. The cell stops here.", .{why}) catch why);
+        printLogTail(err_w, out.log);
+        return true;
+    }
+    if (out.invalid) |why| rec.invalid = try gpa.dupe(u8, why);
+    if (out.measured) |m| {
+        rec.m = m;
+        if (m.req.spec_mode) |s| rec.spec_mode = try gpa.dupe(u8, s);
+        rec.m.?.req.spec_mode = rec.spec_mode;
+        rec.render = try renderOf(gpa, out.log, m.result.prompt_tokens);
+    }
+    var buf: [400]u8 = undefined;
+    if (rec.invalid) |why| {
+        progress.state(std.fmt.bufPrint(&buf, "not valid: {s} (the cell goes on)", .{why}) catch "not valid (the cell goes on)");
+    } else if (measured) {
+        const c = columnsOf(rec.m.?);
+        progress.state(std.fmt.bufPrint(&buf, "valid: prefill {d:.1} tok/s, decode {d:.2} tok/s, TTFT {d:.2} s, wall {d:.2} s", .{
+            c.prefill_tok_s orelse 0, c.decode_tok_s orelse 0, c.ttft_s orelse 0, c.wall_s orelse 0,
+        }) catch "valid");
+    } else progress.state("valid");
+    return false;
+}
+
+fn printCoolLine(w: *std.Io.Writer, n: usize, g: bench_cool.GateResult) void {
+    const name = switch (g.outcome) {
+        .pass => "COOL_PASS",
+        .timeout => "COOL_TIMEOUT",
+        .noread => "COOL_NOREAD",
+    };
+    w.print("COOL run={d} {s} start[max=", .{ n, name }) catch {};
+    if (g.start) |s| w.print("{d:.1}C", .{s.max_c}) catch {} else w.writeAll("-") catch {};
+    w.writeAll("] now[max=") catch {};
+    if (g.last) |s| w.print("{d:.1}C", .{s.max_c}) catch {} else w.writeAll("-") catch {};
+    w.print("] waited {d:.0} s\n", .{g.waited_s}) catch {};
+    w.flush() catch {};
 }
 
 fn printLogTail(w: *std.Io.Writer, log: []const u8) void {
@@ -442,21 +699,134 @@ fn printLogTail(w: *std.Io.Writer, log: []const u8) void {
     w.flush() catch {};
 }
 
+fn coolName(c: ?bench_cool.GateResult) []const u8 {
+    const g = c orelse return "-";
+    return switch (g.outcome) {
+        .pass => "pass",
+        .timeout => "COOL_TIMEOUT",
+        .noread => "noread",
+    };
+}
+
+/// The tables (stdout) and the JSON record. The verdict follows the harness's abba_verdict: "ran" when every run ran
+/// and every run and pre-warm is valid, else "incomplete" with one reason each; flags for a COOL_TIMEOUT and for a
+/// prompt whose runs rendered differently ("void, rerun").
+fn report(gpa: Allocator, cell: *Cell, workloads: *const WorkloadSet, opts: Options, w: *std.Io.Writer, json: *std.ArrayList(u8)) RunError!bool {
+    var whys: std.ArrayList([]u8) = .empty;
+    defer {
+        for (whys.items) |s| gpa.free(s);
+        whys.deinit(gpa);
+    }
+    var flags: std.ArrayList([]u8) = .empty;
+    defer {
+        for (flags.items) |s| gpa.free(s);
+        flags.deinit(gpa);
+    }
+    if (cell.stop) |s| try whys.append(gpa, try std.fmt.allocPrint(gpa, "the cell stopped: {s}", .{s}));
+    const n_measured = workloads.items.len * MEASURED_PER_PROMPT;
+    var present: usize = 0;
+    var valid: usize = 0;
+    for (cell.runs.items) |r| {
+        if (r.n > 0 and r.m != null) present += 1;
+        if (r.n > 0 and r.m != null and r.invalid == null) valid += 1;
+        if (r.invalid) |why| try whys.append(gpa, try std.fmt.allocPrint(gpa, "{s} ({s}): not valid: {s}", .{ r.tag, workloads.items[r.prompt].prompt_id, why }));
+        if (r.cool) |g| if (g.outcome == .timeout) try flags.append(gpa, try std.fmt.allocPrint(gpa, "{s}: COOL_TIMEOUT, distrust this run", .{r.tag}));
+    }
+    if (present < n_measured) try whys.append(gpa, try std.fmt.allocPrint(gpa, "{d} of {d} measured runs ran", .{ present, n_measured }));
+
+    // Per prompt: the mean of its measured runs; the render rule; whether its texts agree.
+    const PromptRow = struct { cols: Columns, n: usize, same_text: bool };
+    const prompts = try gpa.alloc(PromptRow, workloads.items.len);
+    defer gpa.free(prompts);
+    var prompt_cols: std.ArrayList(Columns) = .empty;
+    defer prompt_cols.deinit(gpa);
+    for (workloads.items, 0..) |item, pi| {
+        var cols: std.ArrayList(Columns) = .empty;
+        defer cols.deinit(gpa);
+        var first: ?*const RunRec = null;
+        var same_text = true;
+        var render_differs = false;
+        for (cell.runs.items) |*r| {
+            if (r.n == 0 or r.prompt != pi or r.m == null) continue;
+            try cols.append(gpa, columnsOf(r.m.?));
+            if (first) |f| {
+                if (!std.mem.eql(u8, &f.m.?.result.text_sha256, &r.m.?.result.text_sha256)) same_text = false;
+                if (!f.render.sameAs(r.render)) render_differs = true;
+            } else first = r;
+        }
+        prompts[pi] = .{ .cols = averageOf(cols.items), .n = cols.items.len, .same_text = same_text };
+        if (cols.items.len > 0) try prompt_cols.append(gpa, prompts[pi].cols);
+        if (render_differs) try flags.append(gpa, try std.fmt.allocPrint(gpa, "STOP {s}: its runs rendered differently (thinking or render key): void, rerun", .{item.prompt_id}));
+    }
+    const avg = averageOf(prompt_cols.items);
+    const verdict: []const u8 = if (whys.items.len == 0) "ran" else "incomplete";
+
+    // stdout
+    w.writeAll("\nRuns:\n| Run | Prompt | Valid | Cool gate | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | text_sha256 |\n|---|---|---|---|---:|---:|---:|---:|---:|---:|---|\n") catch return error.WriteFailed;
+    for (cell.runs.items) |r| {
+        if (r.n == 0) continue;
+        const m = r.m orelse continue;
+        w.print("| {d} | {s} | {s} | {s} | ", .{ r.n, workloads.items[r.prompt].prompt_id, if (r.invalid == null) "yes" else "no", coolName(r.cool) }) catch return error.WriteFailed;
+        writeCols(w, columnsOf(m)) catch return error.WriteFailed;
+        w.print(" | {s} |\n", .{m.result.text_sha256[0..16]}) catch return error.WriteFailed;
+    }
+    w.print("\nPer prompt (the mean of its {d} runs) and the average of {d}:\n| Prompt | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | Texts |\n|---|---:|---:|---:|---:|---:|---:|---|\n", .{ MEASURED_PER_PROMPT, prompt_cols.items.len }) catch return error.WriteFailed;
+    for (workloads.items, 0..) |item, pi| {
+        if (prompts[pi].n == 0) continue;
+        w.print("| {s} | ", .{item.prompt_id}) catch return error.WriteFailed;
+        writeCols(w, prompts[pi].cols) catch return error.WriteFailed;
+        w.print(" | {s} |\n", .{if (prompts[pi].same_text) "same" else "differ"}) catch return error.WriteFailed;
+    }
+    w.print("| Average of {d} | ", .{prompt_cols.items.len}) catch return error.WriteFailed;
+    writeCols(w, avg) catch return error.WriteFailed;
+    w.writeAll(" | |\n\n") catch return error.WriteFailed;
+    w.print("verdict {s}\nruns {d} of {d}, valid {d}\n", .{ verdict, present, n_measured, valid }) catch return error.WriteFailed;
+    for (whys.items) |s| w.print("why {s}\n", .{s}) catch return error.WriteFailed;
+    for (flags.items) |s| w.print("flag {s}\n", .{s}) catch return error.WriteFailed;
+    w.flush() catch return error.WriteFailed;
+
+    // JSON
+    try json.appendSlice(gpa, "{\"tool\":\"qsrv bench\",\"seed\":1234,\"not_ported\":[");
+    for (NOT_PORTED, 0..) |np, i| {
+        if (i > 0) try json.append(gpa, ',');
+        try json.print(gpa, "{f}", .{std.json.fmt(np, .{})});
+    }
+    try json.print(gpa, "],\"runs_dir\":{f},\"runs\":[", .{std.json.fmt(opts.runs_dir, .{})});
+    for (cell.runs.items, 0..) |r, i| {
+        if (i > 0) try json.append(gpa, ',');
+        try appendRunJson(gpa, json, workloads.items[r.prompt], r);
+    }
+    try json.appendSlice(gpa, "],\"prompts\":[");
+    var first_p = true;
+    for (workloads.items, 0..) |item, pi| {
+        if (prompts[pi].n == 0) continue;
+        if (!first_p) try json.append(gpa, ',');
+        first_p = false;
+        try json.print(gpa, "{{\"prompt\":{f},\"runs\":{d},\"same_text\":{},\"columns\":", .{ std.json.fmt(item.prompt_id, .{}), prompts[pi].n, prompts[pi].same_text });
+        try appendColumnsJson(gpa, json, prompts[pi].cols);
+        try json.append(gpa, '}');
+    }
+    try json.appendSlice(gpa, "],\"average\":");
+    try appendColumnsJson(gpa, json, avg);
+    try json.print(gpa, ",\"verdict\":{f},\"runs_present\":{d},\"runs_expected\":{d},\"runs_valid\":{d},\"why\":[", .{ std.json.fmt(verdict, .{}), present, n_measured, valid });
+    for (whys.items, 0..) |s, i| {
+        if (i > 0) try json.append(gpa, ',');
+        try json.print(gpa, "{f}", .{std.json.fmt(s, .{})});
+    }
+    try json.appendSlice(gpa, "],\"flag\":[");
+    for (flags.items, 0..) |s, i| {
+        if (i > 0) try json.append(gpa, ',');
+        try json.print(gpa, "{f}", .{std.json.fmt(s, .{})});
+    }
+    try json.appendSlice(gpa, "]}\n");
+    return whys.items.len == 0;
+}
+
 fn writeOpt(w: *std.Io.Writer, v: ?f64, comptime fmt: []const u8) !void {
     if (v) |x| try w.print(fmt, .{x}) else try w.writeByte('-');
 }
 
-pub fn writeTable(w: *std.Io.Writer, rows: []const Row, avg: Columns) !void {
-    try w.writeAll("| Prompt | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | text_sha256 |\n");
-    try w.writeAll("|---|---:|---:|---:|---:|---:|---:|---|\n");
-    for (rows) |r| {
-        try writeRow(w, r.prompt_id, columnsOf(r.measured), r.measured.result.text_sha256[0..16]);
-    }
-    try writeRow(w, "Average of 3", avg, "");
-}
-
-fn writeRow(w: *std.Io.Writer, name: []const u8, c: Columns, sha: []const u8) !void {
-    try w.print("| {s} | ", .{name});
+fn writeCols(w: *std.Io.Writer, c: Columns) !void {
     try writeOpt(w, c.prefill_tok_s, "{d:.1}");
     try w.writeAll(" | ");
     try writeOpt(w, c.decode_tok_s, "{d:.2}");
@@ -468,7 +838,6 @@ fn writeRow(w: *std.Io.Writer, name: []const u8, c: Columns, sha: []const u8) !v
     try writeOpt(w, c.hit_pct, "{d:.1}");
     try w.writeAll(" | ");
     try writeOpt(w, c.peak_gib, "{d:.2}");
-    try w.print(" | {s} |\n", .{sha});
 }
 
 fn appendOptJson(gpa: Allocator, j: *std.ArrayList(u8), key: []const u8, v: ?f64) !void {
@@ -495,17 +864,21 @@ fn appendColumnsJson(gpa: Allocator, j: *std.ArrayList(u8), c: Columns) !void {
     try j.append(gpa, '}');
 }
 
-fn appendRunJson(gpa: Allocator, j: *std.ArrayList(u8), item: *const WorkloadItem, measured: bool, m: bench_run.Measured) !void {
-    try j.print(gpa, "{{\"prompt\":{f},\"prompt_sha256\":\"{s}\",\"measured\":{},\"load_s\":{d},", .{ std.json.fmt(item.prompt_id, .{}), item.body_sha256[0..], measured, m.load_s });
-    try j.print(gpa, "\"prompt_tokens\":{?d},\"completion_tokens\":{d},\"text_sha256\":\"{s}\",\"spec_mode\":{f},\"drafted\":{?d},\"accepted\":{?d},\"peak_bytes\":{?d},", .{
-        m.result.prompt_tokens, m.result.completion_tokens, m.result.text_sha256[0..], std.json.fmt(m.req.spec_mode, .{}), m.req.drafted, m.req.accepted, m.req.peak_bytes,
+fn appendRunJson(gpa: Allocator, j: *std.ArrayList(u8), item: WorkloadItem, r: RunRec) !void {
+    try j.print(gpa, "{{\"run\":{d},\"tag\":{f},\"measured\":{},\"prompt\":{f},\"prompt_sha256\":\"{s}\",\"valid\":", .{
+        r.n, std.json.fmt(r.tag, .{}), r.n > 0, std.json.fmt(item.prompt_id, .{}), item.body_sha256[0..],
     });
-    if (m.cool) |g| {
-        try j.print(gpa, "\"cool\":{{\"outcome\":\"{s}\",\"waited_s\":{d}}},", .{ @tagName(g.outcome), g.waited_s });
-    } else {
-        try j.appendSlice(gpa, "\"cool\":null,");
+    if (r.invalid) |why| try j.print(gpa, "{f}", .{std.json.fmt(why, .{})}) else try j.appendSlice(gpa, "\"yes\"");
+    if (r.cool) |g| {
+        try j.print(gpa, ",\"cool\":{{\"outcome\":\"{s}\",\"waited_s\":{d}}}", .{ @tagName(g.outcome), g.waited_s });
+    } else try j.appendSlice(gpa, ",\"cool\":null");
+    if (r.m) |m| {
+        try j.print(gpa, ",\"load_s\":{d},\"prompt_tokens\":{?d},\"completion_tokens\":{d},\"text_sha256\":\"{s}\",\"spec_mode\":{f},\"rounds\":{?d},\"drafted\":{?d},\"accepted\":{?d},\"peak_bytes\":{?d},\"thinking\":{?},\"render_key\":{f},\"columns\":", .{
+            m.load_s,                         m.result.prompt_tokens, m.result.completion_tokens,          m.result.text_sha256[0..],
+            std.json.fmt(m.req.spec_mode, .{}), m.req.rounds,         m.req.drafted,                       m.req.accepted,
+            m.req.peak_bytes,                 r.render.thinking,      std.json.fmt(r.render.key, .{}),
+        });
+        try appendColumnsJson(gpa, j, columnsOf(m));
     }
-    try j.appendSlice(gpa, "\"columns\":");
-    try appendColumnsJson(gpa, j, columnsOf(m));
     try j.append(gpa, '}');
 }

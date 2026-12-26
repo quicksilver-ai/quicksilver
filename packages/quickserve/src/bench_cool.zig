@@ -95,8 +95,9 @@ const SystemCtx = struct { io: std.Io };
 
 fn systemRead(ctx: SystemCtx) ?Reading {
     _ = ctx;
-    var buf: [64]Sample = undefined;
-    var names: [64][128]u8 = undefined;
+    // Room for every temperature service of the largest chips (an Ultra has well over 64).
+    var buf: [256]Sample = undefined;
+    var names: [256][128]u8 = undefined;
     const n = readDarwin(&buf, &names);
     return summarize(buf[0..n]);
 }

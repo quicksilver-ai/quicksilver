@@ -105,6 +105,8 @@ fn isTty() bool {
     return qterm.stdinIsTty() and qterm.isTty(std.Io.File.stderr().handle);
 }
 
+const builtin = @import("builtin");
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -313,6 +315,12 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("{s}", .{qs.cli.USAGE});
                 return;
             }
+            if (builtin.os.tag != .macos) {
+                // The cool gate, the empty-box wait, the memory guard and the peak-memory column are the macOS forms
+                // of the harness's; Linux has others, not ported yet.
+                std.debug.print("qsrv bench: runs on macOS only (the Linux forms of the harness's checks are not ported)\n", .{});
+                std.process.exit(1);
+            }
             var wdiag: qs.bench.LoadDiagnostic = .{};
             var workloads = (if (b.prompts_dir) |dir|
                 qs.bench.loadWorkloads(gpa, dir, qs.bench.MAX_BODY_BYTES, &wdiag)
@@ -340,6 +348,10 @@ pub fn main(init: std.process.Init) !void {
                 .sampling_json = b.sampling orelse qs.bench.GREEDY_SAMPLING,
                 .settings_json = b.settings,
                 .json_path = b.json_path orelse "bench.json",
+                .runs_dir = b.runs_dir orelse "bench-runs",
+                .guard_gib = b.guard_gib,
+                .valid_require = b.valid_require,
+                .valid_forbid = b.valid_forbid,
             }, &stdout_writer.interface, &stderr_writer.interface) catch |err| {
                 std.debug.print("qsrv bench: stopped ({s})\n", .{@errorName(err)});
                 std.process.exit(1);

@@ -10,16 +10,21 @@ pub const USAGE = std.fmt.comptimePrint(
     \\
     \\Usage:
     \\  qsrv [--model <dir|pkg>] [options]
-    \\  qsrv bench [--model <dir|pkg>] [--prompts <dir>] [--json <file>] [--sampling <json>] [--settings <json>] [server options]
+    \\  qsrv bench [--model <dir|pkg>] [--prompts <dir>] [--json <file>] [--runs <dir>] [--sampling <json>] [--settings <json>] [server options]
     \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <{s}|pkg|path>]
     \\  qsrv recipe help [same options as recipe show]   (lists the engine's own options)
     \\
-    \\qsrv bench runs the standard benchmark cell: a fresh server per run, one unmeasured pre-warm per prompt,
-    \\then each prompt once, measured, after the machine cools to 40 C. It prints the six columns and their average.
+    \\qsrv bench runs the standard benchmark cell (macOS): a fresh server per run, one unmeasured pre-warm per prompt,
+    \\then each prompt twice, measured, after the machine cools to 40 C. It prints the six columns per run, per prompt
+    \\and their average, and the verdict (ran or incomplete) with its reasons.
     \\  --prompts <dir>             Prompt folder (order.txt, SHA256SUMS, one JSON body each; default: the built-in three)
     \\  --json <file>               File for every run's record (default: bench.json)
+    \\  --runs <dir>                New folder for the run folders: each is its server's HOME and keeps its serve.log (default: bench-runs)
     \\  --sampling <json>           Sampling merged into each request (default: {{"temperature":0}}, greedy)
     \\  --settings <json>           Template settings, e.g. {{"enable_thinking":true}} (into chat_template_kwargs)
+    \\  --guard-gib <n>             Stop a server once the box uses more than n GiB (vm_stat; default: off)
+    \\  --valid-require <regexes>   Lines the server log must have, one regular expression a line (a run without them is not valid)
+    \\  --valid-forbid <regexes>    Lines the server log must not have, one regular expression a line
     \\  bench takes every option below but --host, --port, --served-model-name, --api-key, --max-connections and
     \\  --prompt-logits-dump:
     \\  each run's server listens on 127.0.0.1 and serves the model as "qsrv", the name each request gives.
@@ -110,11 +115,19 @@ pub const BenchArgs = struct {
     sampling: ?[]const u8 = null,
     /// `--settings <json>`: the harness's SETTINGS (e.g. `{"enable_thinking":true}`).
     settings: ?[]const u8 = null,
+    /// `--runs <dir>`: a new folder for the run folders; null = `bench-runs`.
+    runs_dir: ?[]const u8 = null,
+    /// `--guard-gib <n>`: the harness's GUARD_GIB memory guard; null = off, as in the harness.
+    guard_gib: ?u64 = null,
+    /// `--valid-require <regexes>` / `--valid-forbid <regexes>`: the harness's VALID_REQUIRE / VALID_FORBID, one
+    /// regular expression a line.
+    valid_require: ?[]const u8 = null,
+    valid_forbid: ?[]const u8 = null,
     help: bool = false,
 };
 
 /// The bench-only flags; every other flag goes to each run's `qsrv` server child unchanged.
-pub const BENCH_ONLY_FLAGS = [_][]const u8{ "--prompts", "--json", "--sampling", "--settings" };
+pub const BENCH_ONLY_FLAGS = [_][]const u8{ "--prompts", "--json", "--sampling", "--settings", "--runs", "--guard-gib", "--valid-require", "--valid-forbid" };
 
 /// The server flags for `qsrv bench`'s children: `args` (after `bench`) less the bench-only flags and their values.
 pub fn benchServerFlags(gpa: std.mem.Allocator, args: []const []const u8) std.mem.Allocator.Error![]const []const u8 {
@@ -339,6 +352,23 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             if (out.settings != null) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
             out.settings = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--runs")) {
+            if (out.runs_dir != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.runs_dir = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--guard-gib")) {
+            if (out.guard_gib != null) return error.DuplicateFlag;
+            const g = std.fmt.parseInt(u64, next_val, 10) catch return error.InvalidValue;
+            if (g == 0) return error.InvalidValue;
+            out.guard_gib = g;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--valid-require")) {
+            if (out.valid_require != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.valid_require = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--valid-forbid")) {
+            if (out.valid_forbid != null) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            out.valid_forbid = next_val;
         } else if (std.mem.eql(u8, arg, "--engine")) {
             if (seen_engine) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
