@@ -147,6 +147,13 @@ pub const rows = [_]Row{
                 .remover = "none: std.Thread.spawn worker thread",
             },
             .{
+                .site = .{ .path = "packages/quickengine/src/runtime.zig", .decl = "QosSeen.run" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "test: a thread started by a raised thread, to show it does not inherit the QoS class (std.Thread.spawn, not a child process)",
+                .remover = "none: thread QoS test",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.serve" },
                 .name = "spawn",
                 .count = 1,

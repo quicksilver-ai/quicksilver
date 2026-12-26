@@ -2881,6 +2881,20 @@ pub const rows = [_]Row{
                 .remover = "none: non-filesystem Darwin libc thread QoS override",
             },
             .{
+                .site = .{ .path = "packages/quickengine/src/thread_qos.zig", .decl = "darwin.pthread_set_qos_class_self_np" },
+                .name = "pthread_set_qos_class_self_np",
+                .count = 1,
+                .reason = "the request-serving threads (engine worker, qsrv HTTP connection) run at QOS_CLASS_USER_INTERACTIVE on macOS",
+                .remover = "none: non-filesystem Darwin libc thread QoS setter",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/thread_qos.zig", .decl = "darwin.qos_class_self" },
+                .name = "qos_class_self",
+                .count = 1,
+                .reason = "reads the calling thread's QoS class (the class to put back, and the tests' read-back) on macOS",
+                .remover = "none: non-filesystem Darwin libc thread QoS reader",
+            },
+            .{
                 .site = .{ .path = "src/mlx_compat/prewarm.zig", .decl = "darwin_qos.pthread_set_qos_class_self_np" },
                 .name = "pthread_set_qos_class_self_np",
                 .count = 1,
@@ -3159,12 +3173,13 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // scattered libm allow rows consolidated into single host_libm.zig owner row, #1484;
     // +1 Darwin pthread_set_qos_class_self_np for #1477 QOS_CLASS_UTILITY pre-warm worker;
     // +4 Darwin pthread QoS override externs in PipelineCache for single-flight bg->fg promotion;
-    // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351).
+    // mlx_oracle_{primitive,plan} are the entry points of the mx.compile grouping test, #1351;
+    // +2 Darwin pthread_set_qos_class_self_np / qos_class_self for the request-serving threads, quickengine thread_qos.zig).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 6), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 25), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 27), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

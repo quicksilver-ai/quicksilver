@@ -19,6 +19,8 @@ const mv = @import("model_vtable.zig");
 const sampler = @import("sampler.zig");
 const ModelSlot = @import("model_slot.zig").ModelSlot;
 const logits_dump = @import("logits_dump.zig");
+const thread_qos = @import("thread_qos.zig");
+const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
 
@@ -833,6 +835,9 @@ pub const EngineRuntime = struct {
     }
 
     fn workerEntry(self: *EngineRuntime, handshake: *OpenHandshake) void {
+        // This thread runs the model's open, prefill and decode: it serves at USER_INTERACTIVE (thread_qos.zig). It
+        // lives as long as the runtime, so the class is not put back.
+        _ = thread_qos.raiseOrWarn("engine worker thread");
         self.worker_tid = std.Thread.getCurrentId();
         const o = handshake.open_args;
 
@@ -2155,4 +2160,149 @@ test "quickengine: EngineHandles.closeHandle frees prompt_logits_dump_path and e
     // Closing via the C-ABI handle path (`cClose` -> `EngineHandles.closeHandle`) must release
     // `prompt_logits_dump_path` and `eos_owned` allocated with `std.testing.allocator`.
     cClose(h);
+}
+
+const QosSeen = struct {
+    before: ?c_uint = null,
+    raised: ?c_uint = null,
+    child: ?c_uint = null,
+    restored: ?c_uint = null,
+    err: ?anyerror = null,
+
+    fn readChild(out: *?c_uint) void {
+        out.* = thread_qos.current();
+    }
+
+    /// A fresh thread: raise, read back, start a thread from it, restore, read back.
+    fn run(self: *QosSeen) void {
+        self.before = thread_qos.current();
+        const r = thread_qos.raise() catch |err| {
+            self.err = err;
+            return;
+        };
+        self.raised = thread_qos.current();
+        const t = std.Thread.spawn(.{}, readChild, .{&self.child}) catch |err| {
+            self.err = err;
+            return;
+        };
+        t.join();
+        r.restore() catch |err| {
+            self.err = err;
+            return;
+        };
+        self.restored = thread_qos.current();
+    }
+};
+
+test "thread_qos: a raised thread reads USER_INTERACTIVE, a thread it starts does not inherit it, restore puts it back" {
+    var seen: QosSeen = .{};
+    const t = try std.Thread.spawn(.{}, QosSeen.run, .{&seen});
+    t.join();
+    if (seen.err) |err| return err;
+    if (builtin.os.tag != .macos) {
+        try std.testing.expect(seen.before == null and seen.raised == null and seen.child == null and seen.restored == null);
+        return;
+    }
+    try std.testing.expectEqual(@as(?c_uint, thread_qos.QOS_CLASS_USER_INTERACTIVE), seen.raised);
+    // Not inherited: every thread that serves a request raises itself.
+    try std.testing.expect(seen.child.? != thread_qos.QOS_CLASS_USER_INTERACTIVE);
+    const want: c_uint = if (seen.before.? == thread_qos.QOS_CLASS_UNSPECIFIED) thread_qos.QOS_CLASS_DEFAULT else seen.before.?;
+    try std.testing.expectEqual(@as(?c_uint, want), seen.restored);
+}
+
+test "thread_qos: the engine worker runs the model's open at USER_INTERACTIVE" {
+    const QosModel = struct {
+        var instance: u8 = 0;
+        var open_class: ?c_uint = null;
+
+        fn probe(_: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
+            out.* = abi.Verdict.ok;
+            return true;
+        }
+        fn loadBytes(_: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+            bytes.* = 4096;
+            return abi.Verdict.ok;
+        }
+        fn open(_: *const abi.Open, out_info: *mv.QsModelInfo, out_v: *abi.Verdict) callconv(.c) ?*anyopaque {
+            // The class of the thread the runtime runs the model on.
+            open_class = thread_qos.current();
+            out_info.* = .{
+                .vocab_size = 8,
+                .context_window = 64,
+                .max_concurrent = 1,
+                .prefill_chunk_size = 4,
+                .name = mv.QsModelVtable.encodeName("qos-dummy"),
+                .version = mv.QsModelVtable.encodeVersion("1.0.0"),
+            };
+            out_info.setEos(&[_]u32{7});
+            out_v.* = abi.Verdict.ok;
+            return &instance;
+        }
+        fn close(_: *anyopaque) callconv(.c) void {}
+        fn allocSlot(_: *anyopaque, _: u64, _: abi.Span(u32), _: *const abi.CacheHint, out_slot: *u64, out_cached: *u32) callconv(.c) abi.Verdict {
+            out_slot.* = 1;
+            out_cached.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn freeSlot(_: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {}
+        fn rewindSlot(_: *anyopaque, _: u64, _: u32) callconv(.c) abi.Verdict {
+            return abi.Verdict.ok;
+        }
+        fn prefill(_: *anyopaque, _: u64, _: abi.Span(u32), _: u32, _: bool, _: ?[*]f32, _: usize, out_len: *usize) callconv(.c) abi.Verdict {
+            out_len.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn decodeStep(_: *anyopaque, _: abi.Span(u64), _: abi.Span(u32), _: [*]f32, _: usize, out_len: *usize) callconv(.c) abi.Verdict {
+            out_len.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn memoryStats(_: *anyopaque, out: *abi.Memory) callconv(.c) void {
+            out.* = .{};
+        }
+        fn vtable() mv.QsModelVtable {
+            return .{
+                .name = mv.QsModelVtable.encodeName("qos-dummy"),
+                .model_version = mv.QsModelVtable.encodeVersion("1.0.0"),
+                .probe = probe,
+                .load_bytes = loadBytes,
+                .open = open,
+                .close = close,
+                .alloc_slot = allocSlot,
+                .free_slot = freeSlot,
+                .rewind_slot = rewindSlot,
+                .prefill = prefill,
+                .decode_step = decodeStep,
+                .memory_stats = memoryStats,
+            };
+        }
+    };
+
+    const a = std.testing.allocator;
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const abi.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var host_ctx: u8 = 0;
+    const host: abi.Host = .{ .ctx = &host_ctx, .log = NoopHost.log, .wake = NoopHost.wake };
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("dummy://qos"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 64,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const rt = EngineRuntime.openWithVtable(a, QosModel.vtable(), &o, &info, &v) orelse return error.OpenFailed;
+    const h = try EngineHandles.register(rt);
+    cClose(h);
+    if (builtin.os.tag != .macos) {
+        try std.testing.expect(QosModel.open_class == null);
+        return;
+    }
+    try std.testing.expectEqual(@as(?c_uint, thread_qos.QOS_CLASS_USER_INTERACTIVE), QosModel.open_class);
 }

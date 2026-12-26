@@ -466,6 +466,9 @@ pub const HttpServer = struct {
     }
 
     fn connectionThreadMain(self: *HttpServer, stream: std.Io.net.Stream) void {
+        // This thread parses, templates and tokenizes the request: it serves at USER_INTERACTIVE (quickengine
+        // thread_qos.zig). It ends with the connection, so the class is not put back.
+        _ = qe.thread_qos.raiseOrWarn("HTTP connection thread");
         const fd = stream.socket.handle;
         defer {
             self.unregisterSocket(fd);
