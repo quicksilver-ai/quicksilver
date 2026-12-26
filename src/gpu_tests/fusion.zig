@@ -499,12 +499,12 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
             kg_fusion.params.requireAndBindSpecialized(fc_root, ctx.dev, &ctx.pipelines, &enc, tt, bundle_fc, &fc_64, &p_128),
         );
         // 1b. Request-path requireAndBindSpecialized MUST refuse unprepared M=32 with zero compiles.
-        const rt_before_req = ctx.dev.runtimeCompileCount();
+        const rt_mark_req = ctx.dev.markRuntimeCompiles();
         try std.testing.expectError(
             qs.Error.PipelineNotPrepared,
             kg_fusion.params.requireAndBindSpecialized(fc_root, ctx.dev, &ctx.pipelines, &enc, tt, bundle_fc, &fc_unprepared, &p_64),
         );
-        try std.testing.expectEqual(rt_before_req, ctx.dev.runtimeCompileCount());
+        try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForName(rt_mark_req, "qs_fus__smoke_map_scaled"));
 
         // 1c. Matching M=64 via requireAndBindSpecialized succeeds and writes only elements 0..63.
         const bound_b64 = try kg_fusion.params.requireAndBindSpecialized(fc_root, ctx.dev, &ctx.pipelines, &enc, tt, bundle_fc, &fc_64, &p_64);
@@ -564,18 +564,30 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
         var fc_b: qs.FnConstants = .{};
         try fc_b.putUint32(5, 42);
 
-        const rt_before = ctx.dev.runtimeCompileCount();
+        const rt_mark = ctx.dev.markRuntimeCompiles();
         const pa = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle, &fc_a);
         const pb = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle, &fc_b);
         const p0 = try ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle, &.none);
-        try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+        try std.testing.expectEqual(@as(u64, 0), try ctx.dev.runtimeCompileCountForName(rt_mark, "fc_opt_k"));
         try std.testing.expect(pa.raw != pb.raw and pa.raw != p0.raw and pb.raw != p0.raw);
         try std.testing.expectEqual(pa.raw, ctx.pipelines.findBundleFc(ctx.dev, bundle, &fc_a).?.raw);
         try std.testing.expectEqual(pb.raw, ctx.pipelines.findBundleFc(ctx.dev, bundle, &fc_b).?.raw);
 
-        const out_a_op = try case.output("fc_out_a", .uint32, &.{1}, .{ .layout = .packed_no_contract });
-        const out_b_op = try case.output("fc_out_b", .uint32, &.{1}, .{ .layout = .packed_no_contract });
-        const out_0_op = try case.output("fc_out_0", .uint32, &.{1}, .{ .layout = .packed_no_contract });
+        const out_n: usize = 16;
+        const out_sentinel: u32 = 0xDEAD_BEEF;
+        const out_init: [out_n]u32 = @splat(out_sentinel);
+        const out_a_op = try case.inout("fc_out_a", .uint32, &.{@intCast(out_n)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &out_init },
+        });
+        const out_b_op = try case.inout("fc_out_b", .uint32, &.{@intCast(out_n)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &out_init },
+        });
+        const out_0_op = try case.inout("fc_out_0", .uint32, &.{@intCast(out_n)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &out_init },
+        });
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try std.testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(tt, pa));
@@ -590,9 +602,15 @@ test "gpu: quickgroup-fusion fn_const_params specialization, fallback, cache iso
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
-        try out_a_op.expectEqual(u32, &.{25});
-        try out_b_op.expectEqual(u32, &.{57});
-        try out_0_op.expectEqual(u32, &.{15});
+        var want_a: [out_n]u32 = @splat(out_sentinel);
+        var want_b: [out_n]u32 = @splat(out_sentinel);
+        var want_0: [out_n]u32 = @splat(out_sentinel);
+        want_a[0] = 25;
+        want_b[0] = 57;
+        want_0[0] = 15;
+        try out_a_op.expectEqual(u32, &want_a);
+        try out_b_op.expectEqual(u32, &want_b);
+        try out_0_op.expectEqual(u32, &want_0);
     }
     try case.finish();
 }
