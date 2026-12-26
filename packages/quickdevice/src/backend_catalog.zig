@@ -2,12 +2,12 @@
 //! Single-owner catalog of Quicksilver's modular dynamic GPU backend extensions (#787).
 //!
 //! Imports nothing (not even `std`) so root `build.zig`, `src/backend/registry.zig`,
-//! `src/abi_facts_tests.zig`, `packages/backends/*/src/plugin.zig`, and `packages/quickpack`
+//! `tests/abi_facts_tests.zig`, `packages/backends/*/src/plugin.zig`, and `packages/quickpack`
 //! all share one source of truth without pulling in `quickdevice`'s probe or C runtime.
 
 /// Pure-Zig catalog discriminator for Quicksilver's modular backends.
 /// This is NOT the C ABI enum (`src/backend/registry.zig` and `include/quicksilver_backend.h`
-/// own the C ABI values, cross-checked by `src/abi_facts_tests.zig`).
+/// own the C ABI values, cross-checked by `tests/abi_facts_tests.zig`).
 pub const Kind = enum(u8) {
     metal = 0,
     cuda = 1,

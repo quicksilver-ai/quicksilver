@@ -17,7 +17,7 @@
 #ifndef QS_LLM_TRANSCENDENTAL_CORE_QKH_HPP
 #define QS_LLM_TRANSCENDENTAL_CORE_QKH_HPP
 
-// Single kernel-side mirror of `quickgroup_llm.MAX_HEAD_DIM` (pinned by `src/abi_facts_tests.zig`).
+// Single kernel-side mirror of `quickgroup_llm.MAX_HEAD_DIM` (pinned by `tests/abi_facts_tests.zig`).
 #define QS_LLM_MAX_HEAD_DIM 256u
 QS_STATIC_ASSERT((QS_LLM_MAX_HEAD_DIM % 32u) == 0u, "QS_LLM_MAX_HEAD_DIM must be a multiple of 32");
 
