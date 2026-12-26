@@ -619,8 +619,8 @@ test "quickbatch.c_abi: pinned extern struct sizes and offsets match include/qui
 test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale handles, and qb_last_error" {
     var ver: c_abi.QbVersion = .{};
     try std.testing.expectEqual(c_abi.QB_ABI_VERSION, c_abi.qb_version(&ver));
-    try std.testing.expectEqual(@as(u32, 4), ver.abi_version);
-    try std.testing.expectEqualStrings("0.4.0", std.mem.span(c_abi.qb_version_string()));
+    try std.testing.expectEqual(@as(u32, 5), ver.abi_version);
+    try std.testing.expectEqualStrings("0.5.0", std.mem.span(c_abi.qb_version_string()));
     try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
 
     // Invalid state_kinds (0 or unknown) MUST be refused on radix/slot_pool create with clear diagnostic.
@@ -706,12 +706,12 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale h
     cfg.bytes_per_page = 4096;
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create(&cfg));
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "invalid state_kinds") != null);
-    // Old ABI v3 (or zeroed) caller must be refused with an explicit ABI mismatch diagnostic.
+    // Old ABI v4 (or zeroed) caller must be refused with an explicit ABI mismatch diagnostic.
     cfg.state_kinds = .hybrid;
-    cfg.abi_version = 3;
+    cfg.abi_version = 4;
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create(&cfg));
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "ABI version mismatch") != null);
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "QB_ABI_VERSION=4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "QB_ABI_VERSION=5") != null);
     cfg.abi_version = c_abi.QB_ABI_VERSION;
     // bytes_per_page defaults to 0 and must be explicitly supplied (#306 P60).
     cfg.bytes_per_page = 0;
@@ -1535,7 +1535,7 @@ test "quickbatch.c_abi (#225 Lane C): shared QbLedger, *_create_with_ledger, and
     try std.testing.expectEqual(@as(?*c_abi.QbSlotPool, null), c_abi.qb_slot_pool_create_with_ledger(led, 5));
     try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
 
-    // 3. qb_scheduler_create_with_ledger refuses null ledger, old ABI v3, and mismatched geometry.
+    // 3. qb_scheduler_create_with_ledger refuses null ledger, old ABI v4, and mismatched geometry.
     var cfg: c_abi.QbSchedulerConfig = undefined;
     c_abi.qb_scheduler_config_default(&cfg);
     cfg.max_batch_size = 2;
@@ -1545,9 +1545,9 @@ test "quickbatch.c_abi (#225 Lane C): shared QbLedger, *_create_with_ledger, and
     cfg.state_kinds = .attention_only;
 
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, null));
-    cfg.abi_version = 3;
+    cfg.abi_version = 4;
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, led));
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "QB_ABI_VERSION=4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(c_abi.qb_last_error()), "QB_ABI_VERSION=5") != null);
     cfg.abi_version = c_abi.QB_ABI_VERSION;
     cfg.total_kv_pages = 32; // mismatch vs ledger's 16 pages
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create_with_ledger(&cfg, led));
@@ -1648,11 +1648,47 @@ test "quickbatch.c_abi (#225 Lane C): shared QbLedger, *_create_with_ledger, and
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_trim(rc, 1024, null));
 }
 
+test "quickbatch.scheduler: a budget that is used up admits nothing, and narrowing never widens" {
+    const base: qb.SchedulerConfig = .{ .total_kv_pages = 16, .bytes_per_page = 1024, .state_kinds = .attention_only };
+    const capped = base.withPostWeightBudget(100 * 1024, 80 * 1024, 12 * 1024);
+    const p = [_]i32{ 1, 2, 3, 4 };
+    var bad: usize = 0;
+    // The weights and the scratch memory leave nothing: more than the total, and exactly the total.
+    for ([_]qb.SchedulerConfig{
+        base.withPostWeightBudget(100 * 1024, 90 * 1024, 12 * 1024),
+        base.withPostWeightBudget(100 * 1024, 88 * 1024, 12 * 1024),
+        capped.withPostWeightBudget(100 * 1024, 90 * 1024, 12 * 1024),
+    }, 0..) |cfg, i| {
+        var sched = try qb.Scheduler.init(std.testing.allocator, cfg);
+        defer sched.deinit();
+        const verdict = sched.checkAdmission(&p, 4, false, 0, null);
+        const submitted = if (sched.submit(.{ .request_id = 1, .prompt_tokens = &p, .max_new_tokens = 4 })) true else |_| false;
+        if (verdict == .refuse and !submitted and sched.effectiveMemoryBudget() == 0) continue;
+        std.debug.print("case {d}: {t}, submitted {}, budget {d}\n", .{ i, verdict, submitted, sched.effectiveMemoryBudget() });
+        bad += 1;
+    }
+    // The same through the C interface.
+    var c_cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&c_cfg);
+    c_cfg.total_kv_pages = 16;
+    c_cfg.bytes_per_page = 1024;
+    c_cfg.state_kinds = .attention_only;
+    c_abi.qb_scheduler_config_apply_post_weight_budget(&c_cfg, 100 * 1024, 90 * 1024, 12 * 1024);
+    const sched = c_abi.qb_scheduler_create(&c_cfg) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_scheduler_destroy(sched);
+    var st: c_abi.QbSchedulerStats = .{};
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_stats(sched, &st));
+    if (st.available_memory_bytes != 0) {
+        std.debug.print("C interface: {d} bytes available\n", .{st.available_memory_bytes});
+        bad += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
 test "#1028: SchedulerConfig.withPostWeightBudget narrows KV budget by weights + scratch" {
     const base: qb.SchedulerConfig = .{
         .total_kv_pages = 16,
         .bytes_per_page = 1024,
-        .memory_budget_bytes = 0,
         .state_kinds = .attention_only,
     };
     // 100 KiB total - (80 KiB weights + 12 KiB scratch) = 8 KiB remaining.
