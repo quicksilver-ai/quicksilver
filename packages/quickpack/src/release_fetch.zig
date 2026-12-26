@@ -2159,8 +2159,8 @@ pub fn resolveVerifiedArchiveDirect(
     pkg_name: []const u8,
     api_base_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
-) Error!?SelectedReleaseArchive {
-    const base = (try resolveGithubApiBase(api_base_opt)) orelse return null;
+) Error!ReleaseArchiveOutcome {
+    const base = (try resolveGithubApiBase(api_base_opt)) orelse return .{ .missing = .api_disabled };
     const dl_base = try directReleaseDownloadBaseAlloc(a, slug, base);
     defer a.free(dl_base);
 
@@ -2174,7 +2174,7 @@ pub fn resolveVerifiedArchiveDirect(
     var meta_res = try runGithubApiAlloc(a, io, "GitHub release.json fetch", meta_url, tool_env);
     defer meta_res.deinit(a);
     const meta_http = try parseHttpResponse(meta_res.stdout);
-    if (meta_http.status_code == 404) return null;
+    if (meta_http.status_code == 404) return .{ .missing = .missing_release_json };
     if (meta_http.status_code != 200) {
         reportApiHttpFailure(slug, meta_http);
         return error.CommandFailed;
@@ -2183,6 +2183,7 @@ pub fn resolveVerifiedArchiveDirect(
     var sums_res = try runGithubApiAlloc(a, io, "GitHub SHA256SUMS fetch", sums_url, tool_env);
     defer sums_res.deinit(a);
     const sums_http = try parseHttpResponse(sums_res.stdout);
+    if (sums_http.status_code == 404) return .{ .missing = .missing_sha256sums };
     if (sums_http.status_code != 200) {
         reportApiHttpFailure(slug, sums_http);
         return error.CommandFailed;
@@ -2279,7 +2280,7 @@ pub fn resolveVerifiedArchiveDirect(
     const arch_url = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ dl_base, tag, chosen.name });
     defer a.free(arch_url);
     try validateGithubApiBase(arch_url);
-    return try buildSelectedArchiveAlloc(a, &meta, chosen, arch_url, src_asset, src_url, auth.selection_note, auth.signature_verified);
+    return .{ .selected = try buildSelectedArchiveAlloc(a, &meta, chosen, arch_url, src_asset, src_url, auth.selection_note, auth.signature_verified) };
 }
 
 /// Verifies a downloaded release archive against its expected 64-hex SHA-256 digest.
@@ -2364,7 +2365,7 @@ pub fn verifyFrozenEntryReleasePin(
     }
 
     if (entry.archive_sha256) |expected_arch_sha| {
-        var sel = (try resolveVerifiedArchiveDirect(
+        const direct_outcome = try resolveVerifiedArchiveDirect(
             a,
             io,
             slug,
@@ -2376,9 +2377,16 @@ pub fn verifyFrozenEntryReleasePin(
             entry.name,
             api_base_opt,
             tool_env,
-        )) orelse {
-            std.debug.print("qpk: frozen pin failed for '{s}': public release '{s}' not found\n", .{ entry.name, tag });
-            return error.ArchiveDigestMismatch;
+        );
+        var sel = switch (direct_outcome) {
+            .selected => |s| s,
+            .missing => |reason| {
+                std.debug.print(
+                    "qpk: frozen pin failed for '{s}': public release '{s}' not found ({s})\n",
+                    .{ entry.name, tag, reason.detail() },
+                );
+                return error.ArchiveDigestMismatch;
+            },
         };
         defer sel.deinit(a);
         const matches_source = std.ascii.eqlIgnoreCase(&sel.source_sha256, expected_arch_sha);
@@ -2830,7 +2838,10 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     defer tv.deinit(a);
     try std.testing.expect(tv.verified);
     try std.testing.expectError(error.CommandFailed, fetchGithubTagVerificationAlloc(a, io, "o/r", "1111111111111111111111111111111111111111", "off", .{}));
-    try std.testing.expectEqual(@as(?SelectedReleaseArchive, null), try resolveVerifiedArchiveDirect(a, io, "o/r", "pkg-v0.1.0", "1111111111111111111111111111111111111111", mac_host, false, null, "pkg", "off", .{}));
+    try std.testing.expectEqual(
+        ReleaseArchiveOutcome{ .missing = .api_disabled },
+        try resolveVerifiedArchiveDirect(a, io, "o/r", "pkg-v0.1.0", "1111111111111111111111111111111111111111", mac_host, false, null, "pkg", "off", .{}),
+    );
     var rcache: ReleaseListingCache = .{};
     defer rcache.deinit(a);
     try std.testing.expectEqual(@as(?[]const PublicRelease, null), try rcache.getOrFetch(a, io, "o/r", "off", .{}));
@@ -3177,10 +3188,13 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
-            if (resolveVerifiedArchiveDirect(alloc, io_arg, "demo/repo", "demo-v0.1.0", "0123456789abcdef0123456789abcdef01234567", mh, false, null, "demo", "off", .{ .path_override = "/nonexistent" })) |opt| {
-                if (opt) |s| {
-                    var sc = s;
-                    sc.deinit(alloc);
+            if (resolveVerifiedArchiveDirect(alloc, io_arg, "demo/repo", "demo-v0.1.0", "0123456789abcdef0123456789abcdef01234567", mh, false, null, "demo", "off", .{ .path_override = "/nonexistent" })) |out| {
+                switch (out) {
+                    .selected => |s| {
+                        var sc = s;
+                        sc.deinit(alloc);
+                    },
+                    .missing => {},
                 }
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;

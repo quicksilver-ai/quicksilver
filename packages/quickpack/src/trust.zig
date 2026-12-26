@@ -898,8 +898,9 @@ pub fn isPublisherKeyKnown(
 /// `release.pub` + `SSHSIG` `SHA256SUMS.sig`, namespace `qpk-release`).
 ///
 /// Follows review rules 1–5 strictly:
-/// - Known publisher (in `allowed_signers`): ALWAYS fails closed, naming both trusted and
-///   incoming fingerprints plus recovery paths (`--from-source` or `qpk trust remove/add`).
+/// - Known publisher (in `allowed_signers` or `--trust-publisher`): ALWAYS fails closed,
+///   naming both trusted and incoming fingerprints plus recovery paths (`qpk trust remove/add`
+///   or pinning a full commit SHA with `rev: <40-hex-commit>`).
 /// - Unknown publisher:
 ///   - Unsigned or unverifiable signature -> notice + `.untrusted_fallback` (no prompt;
 ///     fails closed only if `--trust-publisher` was explicitly passed for this owner).

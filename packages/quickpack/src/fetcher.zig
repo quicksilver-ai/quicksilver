@@ -4063,10 +4063,11 @@ pub fn installDepWithOptions(
                     if (dep.repo) |slug| {
                         const eff_host = effectivePrebuiltHost(options, dep.kind);
                         var sel_opt: ?release_fetch.SelectedReleaseArchive = null;
+                        var missing_reason: ?release_fetch.MissingReleaseReason = null;
                         // Locked / replay installs (`!allow_resolution` with a locked tag) resolve
                         // directly from GitHub's release asset download URL with 0 API listing calls (#1549).
                         if (!options.allow_resolution and options.locked_tag != null) {
-                            sel_opt = release_fetch.resolveVerifiedArchiveDirect(
+                            const direct_outcome = release_fetch.resolveVerifiedArchiveDirect(
                                 allocator,
                                 io,
                                 slug,
@@ -4079,9 +4080,13 @@ pub fn installDepWithOptions(
                                 options.github_api_url,
                                 options.tool_env,
                             ) catch |err| return mapReleaseFetchErr(err);
+                            switch (direct_outcome) {
+                                .selected => |s| sel_opt = s,
+                                .missing => |r| missing_reason = r,
+                            }
                         } else {
                             const api_base_opt = release_fetch.resolveGithubApiBase(options.github_api_url) catch |err| return mapReleaseFetchErr(err);
-                            var missing_reason: ?release_fetch.MissingReleaseReason = if (api_base_opt == null) .api_disabled else .no_release;
+                            missing_reason = if (api_base_opt == null) .api_disabled else .no_release;
                             if (api_base_opt != null) {
                                 var owned_rels: ?[]release_fetch.PublicRelease = null;
                                 defer if (owned_rels) |rs| release_fetch.freePublicReleases(allocator, rs);
@@ -4117,15 +4122,42 @@ pub fn installDepWithOptions(
                                     }
                                 }
                             }
-                            if (sel_opt == null and options.allow_resolution) {
+                        }
+                        if (sel_opt == null) {
+                            const eff_reason = missing_reason orelse .no_release;
+                            if (options.allow_resolution) {
                                 release_fetch.authorizeUnsignedGitFallbackForTag(
                                     allocator,
                                     slug,
                                     tag_s,
                                     dep.name,
                                     eff_host,
-                                    missing_reason orelse .no_release,
+                                    eff_reason,
                                 ) catch |err| return mapReleaseFetchErr(err);
+                            } else if (options.locked_tag != null) {
+                                // Locked tag replay: never silently downgrade a release-pinned lock
+                                // (`locked_archive_sha256 != null`) on 404, and never take unsigned
+                                // git fallback for a known publisher (compiled-in quicksilver-ai,
+                                // `allowed_signers`, or `--trust-publisher`) on 404 / missing
+                                // `release.json` / `SHA256SUMS` or `QPK_GITHUB_API_URL=off`.
+                                if (options.locked_archive_sha256 != null and eff_reason != .api_disabled) {
+                                    std.debug.print(
+                                        "qpk: refusing unsigned git fallback for '{s}' ({s}) tag '{s}': locked release archive is missing {s}\n",
+                                        .{ dep.name, slug, tag_s, eff_reason.detail() },
+                                    );
+                                    return FetchError.UntrustedRelease;
+                                }
+                                const known_pub = release_fetch.hasKnownPublisherKey(allocator, slug, eff_host) catch |err| return mapReleaseFetchErr(err);
+                                if (known_pub) {
+                                    release_fetch.authorizeUnsignedGitFallbackForTag(
+                                        allocator,
+                                        slug,
+                                        tag_s,
+                                        dep.name,
+                                        eff_host,
+                                        eff_reason,
+                                    ) catch |err| return mapReleaseFetchErr(err);
+                                }
                             }
                         }
                         if (sel_opt) |*sel| {

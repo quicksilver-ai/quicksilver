@@ -2231,7 +2231,20 @@ def main():
             r_u_nometa = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t15k_unk, env=t15k_unk_env)
             assert "taking unsigned source from git for tag 'pkg-tagonly-v0.1.0'" in r_u_nometa.stderr and "release.json" in r_u_nometa.stderr, r_u_nometa.stderr
 
-            # (c) Known publisher + bare public release with release.json but missing SHA256SUMS -> MUST fail closed.
+            # (b2) `--trust-publisher` (empty allowed_signers) + bare release missing release.json -> MUST fail closed.
+            consumer_t15k_tp = os.path.join(work, "consumer-t15k-tp")
+            os.makedirs(consumer_t15k_tp, exist_ok=True)
+            shutil.copyfile(os.path.join(consumer_t15k_tagonly, "quickpack.yaml"), os.path.join(consumer_t15k_tp, "quickpack.yaml"))
+            r_tp_nometa = run_cmd(
+                [qpk, "lock", "--endpoint", "cpu", "--trust-publisher", f"demo={ssh_sign_fp}"],
+                cwd=consumer_t15k_tp,
+                env=t15k_unk_env,
+                check=False,
+            )
+            assert r_tp_nometa.returncode != 0, f"--trust-publisher bare release missing release.json MUST fail closed:\n{r_tp_nometa.stdout}\n{r_tp_nometa.stderr}"
+            assert "pkg-tagonly-v0.1.0" in r_tp_nometa.stderr and "release.json" in r_tp_nometa.stderr and "rev:" in r_tp_nometa.stderr, r_tp_nometa.stderr
+
+            # (c) Known publisher (`allowed_signers` AND `--trust-publisher`) + bare public release with release.json but missing SHA256SUMS -> MUST fail closed.
             dummy_meta_path = os.path.join(work, "t15k-dummy-release.json")
             with open(dummy_meta_path, "w") as f:
                 f.write("{}\n")
@@ -2239,8 +2252,27 @@ def main():
             r_k_nosums = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_t15k_tagonly, env=t15k_known_env, check=False)
             assert r_k_nosums.returncode != 0, f"known publisher bare release missing SHA256SUMS MUST fail closed:\n{r_k_nosums.stdout}\n{r_k_nosums.stderr}"
             assert "pkg-tagonly-v0.1.0" in r_k_nosums.stderr and "SHA256SUMS" in r_k_nosums.stderr and "rev:" in r_k_nosums.stderr, r_k_nosums.stderr
+
+            r_tp_nosums = run_cmd(
+                [qpk, "lock", "--endpoint", "cpu", "--trust-publisher", f"demo={ssh_sign_fp}"],
+                cwd=consumer_t15k_tp,
+                env=t15k_unk_env,
+                check=False,
+            )
+            assert r_tp_nosums.returncode != 0, f"--trust-publisher bare release missing SHA256SUMS MUST fail closed:\n{r_tp_nosums.stdout}\n{r_tp_nosums.stderr}"
+            assert "pkg-tagonly-v0.1.0" in r_tp_nosums.stderr and "SHA256SUMS" in r_tp_nosums.stderr and "rev:" in r_tp_nosums.stderr, r_tp_nosums.stderr
         finally:
             state.releases.pop("pkg-tagonly-v0.1.0", None)
+
+        # (c2) `--trust-publisher` + tag with NO public release -> MUST fail closed.
+        r_tp_norel = run_cmd(
+            [qpk, "lock", "--endpoint", "cpu", "--trust-publisher", f"demo={ssh_sign_fp}"],
+            cwd=consumer_t15k_tp,
+            env=t15k_unk_env,
+            check=False,
+        )
+        assert r_tp_norel.returncode != 0, f"--trust-publisher missing release MUST fail closed:\n{r_tp_norel.stdout}\n{r_tp_norel.stderr}"
+        assert "pkg-tagonly-v0.1.0" in r_tp_norel.stderr and "no public GitHub release" in r_tp_norel.stderr and "rev:" in r_tp_norel.stderr, r_tp_norel.stderr
 
         # (d) Explicit full commit SHA on known publisher -> SUCCEEDS (user chose exact content).
         consumer_t15k_commit = os.path.join(work, "consumer-t15k-commit")
@@ -2262,14 +2294,38 @@ def main():
         run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t15k_commit, env=t15k_known_env)
         assert os.path.isfile(os.path.join(consumer_t15k_commit, ".quickpack/libs/pkg-tagonly/tagonly.txt"))
 
-        # (e) Locked replay (`qpk install` without re-resolving) on an already-locked project
-        #     whose publisher is now in `allowed_signers` -> SUCCEEDS unchanged.
+        # (e) Locked replay (`qpk install` on empty cache via `resolveVerifiedArchiveDirect`, 404 on release.json):
+        #     - unknown publisher with tags-only lock (no `archive_sha256`) -> SUCCEEDS unchanged.
+        #     - known publisher (`allowed_signers`) -> MUST FAIL CLOSED (cannot fall back to git on 404).
+        #     - known publisher (`--trust-publisher`, empty `allowed_signers`) -> MUST FAIL CLOSED on 404.
         consumer_t15k_replay = os.path.join(work, "consumer-t15k-replay")
         os.makedirs(consumer_t15k_replay, exist_ok=True)
         shutil.copyfile(os.path.join(consumer_t15k_unk, "quickpack.yaml"), os.path.join(consumer_t15k_replay, "quickpack.yaml"))
         shutil.copyfile(os.path.join(consumer_t15k_unk, "quickpack.lock"), os.path.join(consumer_t15k_replay, "quickpack.lock"))
-        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t15k_replay, env=t15k_known_env)
+
+        t15k_unk_fresh_env = t15k_unk_env.copy()
+        t15k_unk_fresh_env["QUICKPACK_HOME"] = os.path.join(work, "t15k-unk-fresh-qpk-home")
+        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t15k_replay, env=t15k_unk_fresh_env)
         assert os.path.isfile(os.path.join(consumer_t15k_replay, ".quickpack/libs/pkg-tagonly/tagonly.txt"))
+
+        consumer_t15k_replay_known = os.path.join(work, "consumer-t15k-replay-known")
+        os.makedirs(consumer_t15k_replay_known, exist_ok=True)
+        shutil.copyfile(os.path.join(consumer_t15k_unk, "quickpack.yaml"), os.path.join(consumer_t15k_replay_known, "quickpack.yaml"))
+        shutil.copyfile(os.path.join(consumer_t15k_unk, "quickpack.lock"), os.path.join(consumer_t15k_replay_known, "quickpack.lock"))
+        t15k_known_fresh_env = t15k_known_env.copy()
+        t15k_known_fresh_env["QUICKPACK_HOME"] = os.path.join(work, "t15k-known-fresh-qpk-home")
+        r_k_replay404 = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t15k_replay_known, env=t15k_known_fresh_env, check=False)
+        assert r_k_replay404.returncode != 0, f"known publisher direct replay 404 MUST fail closed:\n{r_k_replay404.stdout}\n{r_k_replay404.stderr}"
+        assert "pkg-tagonly-v0.1.0" in r_k_replay404.stderr and "release.json" in r_k_replay404.stderr and "rev:" in r_k_replay404.stderr, r_k_replay404.stderr
+
+        r_tp_replay404 = run_cmd(
+            [qpk, "install", "--endpoint", "cpu", "--trust-publisher", f"demo={ssh_sign_fp}"],
+            cwd=consumer_t15k_replay_known,
+            env=t15k_unk_fresh_env,
+            check=False,
+        )
+        assert r_tp_replay404.returncode != 0, f"--trust-publisher direct replay 404 MUST fail closed:\n{r_tp_replay404.stdout}\n{r_tp_replay404.stderr}"
+        assert "pkg-tagonly-v0.1.0" in r_tp_replay404.stderr and "release.json" in r_tp_replay404.stderr and "rev:" in r_tp_replay404.stderr, r_tp_replay404.stderr
 
         # (e2) `qpk update` on an already-locked known-publisher project when a newer bare release
         #      is published -> MUST fail closed instead of silently stepping back to unsigned git.
