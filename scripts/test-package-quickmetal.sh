@@ -3,11 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Regression tests for scripts/package-quickmetal.sh (#1641):
-# - unit mode (default): builds a tiny real arm64 Mach-O stub dylib exporting
-#   qs_backend_plugin_init_v3 and exercises happy path, LC_ID_DYLIB normalization,
-#   deterministic archive layout, locked .meta.json schema, zero-Zig/zero-Xcode
-#   dlopen smoke, and fail-closed negative checks (non-system dylib dep, minos > 15.0,
-#   missing LC_CODE_SIGNATURE, wrong binary header, ABI mismatch).
+# - unit mode (default): compiles tiny real arm64 Mach-O stub dylibs exporting
+#   qs_backend_plugin_init_v3 and exercises happy path, determinism, LC_ID_DYLIB
+#   normalization, locked .meta.json schema, standalone zero-Zig/zero-Xcode C
+#   dlopen smoke, and fail-closed negative checks (non-system / `..` dylib dep,
+#   minos > 15.0, missing LC_CODE_SIGNATURE, failing codesign --verify, bad
+#   LC_ID_DYLIB, bad/good LC_RPATH parity with binary_inspect, wrong binary header,
+#   ABI mismatch, wrong backend kind).
 # - --native mode: runs real scripts/package-quickmetal.sh on Darwin-arm64.
 set -euo pipefail
 
@@ -110,7 +112,8 @@ fi
 SANDBOX="$TMP/repo"
 mkdir -p "$SANDBOX/scripts" "$SANDBOX/packages/backends/quickmetal" "$SANDBOX/include"
 cp "$ROOT/scripts/package-quickmetal.sh" "$SANDBOX/scripts/package-quickmetal.sh"
-chmod 755 "$SANDBOX/scripts/package-quickmetal.sh"
+cp "$ROOT/scripts/package-lib.sh" "$SANDBOX/scripts/package-lib.sh"
+chmod 755 "$SANDBOX/scripts/package-quickmetal.sh" "$SANDBOX/scripts/package-lib.sh"
 cp "$ROOT/packages/backends/quickmetal/quickpack.yaml" "$SANDBOX/packages/backends/quickmetal/quickpack.yaml"
 cp "$ROOT/packages/backends/quickmetal/NOTICE" "$SANDBOX/packages/backends/quickmetal/NOTICE"
 cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
@@ -123,10 +126,23 @@ mkdir -p "$FIXTURES"
 cat > "$FIXTURES/stub_ok.c" <<EOF
 #include <stdint.h>
 #include <string.h>
+typedef struct {
+    uint32_t struct_size;
+    uint8_t kind;
+    char name[64];
+    char version[32];
+    uint64_t pad[4];
+} FakeBackendVTable;
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
-    if (!out_vt || !out_written || !out_abi_version || out_cap < 64u) return -1;
-    memset(out_vt, 0, 64u);
-    *out_written = 64u;
+    if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
+    FakeBackendVTable vt;
+    memset(&vt, 0, sizeof(vt));
+    vt.struct_size = (uint32_t)sizeof(FakeBackendVTable);
+    vt.kind = 0u; /* QS_BACKEND_METAL */
+    memcpy(vt.name, "quickmetal", 11);
+    memcpy(vt.version, "0.1.0", 6);
+    memcpy(out_vt, &vt, sizeof(vt));
+    *out_written = (uint32_t)sizeof(FakeBackendVTable);
     *out_abi_version = ${BACKEND_ABI}u;
     return 0;
 }
@@ -135,11 +151,45 @@ EOF
 cat > "$FIXTURES/stub_bad_abi.c" <<EOF
 #include <stdint.h>
 #include <string.h>
+typedef struct {
+    uint32_t struct_size;
+    uint8_t kind;
+    char name[64];
+    char version[32];
+    uint64_t pad[4];
+} FakeBackendVTable;
 int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
-    if (!out_vt || !out_written || !out_abi_version || out_cap < 64u) return -1;
-    memset(out_vt, 0, 64u);
-    *out_written = 64u;
+    if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
+    FakeBackendVTable vt;
+    memset(&vt, 0, sizeof(vt));
+    vt.struct_size = (uint32_t)sizeof(FakeBackendVTable);
+    vt.kind = 0u;
+    memcpy(out_vt, &vt, sizeof(vt));
+    *out_written = (uint32_t)sizeof(FakeBackendVTable);
     *out_abi_version = 7u;
+    return 0;
+}
+EOF
+
+cat > "$FIXTURES/stub_bad_kind.c" <<EOF
+#include <stdint.h>
+#include <string.h>
+typedef struct {
+    uint32_t struct_size;
+    uint8_t kind;
+    char name[64];
+    char version[32];
+    uint64_t pad[4];
+} FakeBackendVTable;
+int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi_version) {
+    if (!out_vt || !out_written || !out_abi_version || out_cap < sizeof(FakeBackendVTable)) return -1;
+    FakeBackendVTable vt;
+    memset(&vt, 0, sizeof(vt));
+    vt.struct_size = (uint32_t)sizeof(FakeBackendVTable);
+    vt.kind = 1u; /* QS_BACKEND_CUDA */
+    memcpy(out_vt, &vt, sizeof(vt));
+    *out_written = (uint32_t)sizeof(FakeBackendVTable);
+    *out_abi_version = ${BACKEND_ABI}u;
     return 0;
 }
 EOF
@@ -153,6 +203,9 @@ EOF
 /usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
   -install_name @rpath/libquickmetal.dylib \
   -o "$FIXTURES/libquickmetal_bad_abi.dylib" "$FIXTURES/stub_bad_abi.c"
+/usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
+  -install_name @rpath/libquickmetal.dylib \
+  -o "$FIXTURES/libquickmetal_bad_kind.dylib" "$FIXTURES/stub_bad_kind.c"
 
 qs_run_python_block python3 - "$FIXTURES" <<'PY'
 import pathlib, sys
@@ -206,7 +259,7 @@ if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] \
    && cmp "$arc1" "$arc2" \
    && grep -Fqx -- "-Dtarget=aarch64-macos.15.0" "$ARGS_LOG" \
    && grep -Fqx -- "-Dprecompile-metal=true" "$ARGS_LOG" \
-   && grep -Fq "zero-Zig/zero-Xcode dlopen smoke PASS" <<< "$out"; then
+   && grep -Fq "zero-Zig/zero-Xcode dlopen smoke PASS (abi=${BACKEND_ABI}, kind=0," <<< "$out"; then
   qs_run_python_block python3 - "$arc1" "${arc1}.meta.json" "$BACKEND_ABI" <<'PY'
 import hashlib, json, sys, tarfile
 arc, meta_p, want_abi = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -223,7 +276,7 @@ with tarfile.open(arc, "r:gz") as tf:
     dylib_sha = hashlib.sha256(tf.extractfile("zig-out/lib/libquickmetal.dylib").read()).hexdigest()
     assert dylib_sha == meta["binaries"][0]["sha256"]
 PY
-  pass "Q1 happy path: deterministic archive, exact #1641 .meta.json schema, and zero-Zig/zero-Xcode dlopen smoke"
+  pass "Q1 happy path: deterministic archive, exact #1641 .meta.json schema, and standalone C zero-Xcode dlopen smoke"
 else
   fail "Q1 happy path" "rc=$rc rc2=$rc2 out=$out"
 fi
@@ -263,6 +316,32 @@ if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q3/quickmetal-${VERSION}-darwin-arm64-metal.t
   pass "Q3 forbidden non-system otool -L dependency refused"
 else
   fail "Q3 non-system otool -L refusal" "rc=$rc out=$out"
+fi
+
+# Q3b: path-traversal /usr/lib/../../opt/x.dylib dependency fails closed (matches binary_inspect.zig).
+MOCK_TRAV_DEPS="$TMP/mock-trav-deps"
+mkdir -p "$MOCK_TRAV_DEPS"
+cat > "$MOCK_TRAV_DEPS/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-L" ]; then
+  echo "libquickmetal.dylib:"
+  echo "	@rpath/libquickmetal.dylib (compatibility version 0.0.0, current version 0.0.0)"
+  echo "	/usr/lib/../../opt/x.dylib (compatibility version 1.0.0, current version 1.0.0)"
+  echo "	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)"
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_TRAV_DEPS/otool"
+OUT_Q3B="$TMP/out-q3b"
+rc=0
+out="$(PATH="$MOCK_TRAV_DEPS:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_ok.dylib" \
+  bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q3B" darwin-arm64-metal 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q3B/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
+   && grep -Fq "forbidden non-system dylib dependency: /usr/lib/../../opt/x.dylib" <<< "$out"; then
+  pass "Q3b path-traversal /usr/lib/../../opt/x.dylib dependency refused"
+else
+  fail "Q3b path-traversal dependency refusal" "rc=$rc out=$out"
 fi
 
 # Q4: LC_BUILD_VERSION minos > 15.0 fails closed.
@@ -332,7 +411,7 @@ rc=0
 out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_elf.dylib" \
   bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q6" darwin-arm64-metal 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q6/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
-   && grep -Fq "not a Mach-O 64-bit arm64 MH_DYLIB" <<< "$out"; then
+   && grep -Fq "header does not match expected darwin-arm64-dylib" <<< "$out"; then
   pass "Q6 ELF binary masquerading as Mach-O dylib refused"
 else
   fail "Q6 wrong binary header refusal" "rc=$rc out=$out"
@@ -382,6 +461,98 @@ if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q8/quickmetal-${VERSION}-darwin-arm64-metal.t
   pass "Q8 forbidden absolute LC_RPATH entry refused"
 else
   fail "Q8 LC_RPATH refusal" "rc=$rc out=$out"
+fi
+
+# Q8b: @loader_path/../lib in LC_RPATH is accepted (matches binary_inspect.zig isAllowedMachoRpath).
+MOCK_OK_RPATH="$TMP/mock-ok-rpath"
+mkdir -p "$MOCK_OK_RPATH"
+cat > "$MOCK_OK_RPATH/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-l" ]; then
+  cat <<'EOF'
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 15.0
+      sdk 26.2
+   ntools 1
+      cmd LC_RPATH
+  cmdsize 32
+     path @loader_path/../lib (offset 12)
+      cmd LC_CODE_SIGNATURE
+EOF
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_OK_RPATH/otool"
+OUT_Q8B="$TMP/out-q8b"
+rc=0
+out="$(PATH="$MOCK_OK_RPATH:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_ok.dylib" \
+  bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q8B" darwin-arm64-metal 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$OUT_Q8B/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ]; then
+  pass "Q8b @loader_path/../lib LC_RPATH accepted (matches binary_inspect.zig)"
+else
+  fail "Q8b @loader_path/../lib acceptance" "rc=$rc out=$out"
+fi
+
+# Q9: persistent bad LC_ID_DYLIB fails closed.
+MOCK_BAD_ID="$TMP/mock-bad-id"
+mkdir -p "$MOCK_BAD_ID"
+cat > "$MOCK_BAD_ID/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-D" ]; then
+  echo "libquickmetal.dylib:"
+  echo "/tmp/still-wrong/libquickmetal.dylib"
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_BAD_ID/otool"
+OUT_Q9="$TMP/out-q9"
+rc=0
+out="$(PATH="$MOCK_BAD_ID:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_ok.dylib" \
+  bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q9" darwin-arm64-metal 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q9/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
+   && grep -Fq "LC_ID_DYLIB is '/tmp/still-wrong/libquickmetal.dylib', expected '@rpath/libquickmetal.dylib'" <<< "$out"; then
+  pass "Q9 persistent bad LC_ID_DYLIB refused"
+else
+  fail "Q9 LC_ID_DYLIB refusal" "rc=$rc out=$out"
+fi
+
+# Q10: failing codesign --verify fails closed.
+MOCK_BAD_SIGN="$TMP/mock-bad-sign"
+mkdir -p "$MOCK_BAD_SIGN"
+cat > "$MOCK_BAD_SIGN/codesign" <<'SH'
+#!/bin/sh
+if [ "$1" = "--verify" ]; then
+  echo "code object is not signed at all" >&2
+  exit 1
+fi
+exec /usr/bin/codesign "$@"
+SH
+chmod 755 "$MOCK_BAD_SIGN/codesign"
+OUT_Q10="$TMP/out-q10"
+rc=0
+out="$(PATH="$MOCK_BAD_SIGN:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_ok.dylib" \
+  bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q10" darwin-arm64-metal 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q10/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
+   && grep -Fq "code object is not signed at all" <<< "$out"; then
+  pass "Q10 failing codesign --verify refused"
+else
+  fail "Q10 codesign --verify refusal" "rc=$rc out=$out"
+fi
+
+# Q11: wrong backend kind (QS_BACKEND_CUDA != QS_BACKEND_METAL) refused at dlopen smoke.
+OUT_Q11="$TMP/out-q11"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libquickmetal_bad_kind.dylib" \
+  bash "$SANDBOX/scripts/package-quickmetal.sh" --out-dir "$OUT_Q11" darwin-arm64-metal 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_Q11/quickmetal-${VERSION}-darwin-arm64-metal.tar.gz" ] \
+   && grep -Fq "QsBackendVTable.kind=1, expected 0" <<< "$out"; then
+  pass "Q11 wrong backend kind refused by standalone C dlopen smoke"
+else
+  fail "Q11 wrong backend kind refusal" "rc=$rc out=$out"
 fi
 
 echo "package-quickmetal tests: ${PASS} passed, ${FAIL} failed"
