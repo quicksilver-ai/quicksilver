@@ -590,6 +590,7 @@ class CiPathRouterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "repo"
             env = _init_git_repo(repo)
+            (repo / "src").mkdir()
             (repo / "packages" / "quickmlx" / "src").mkdir(parents=True)
             (repo / "scripts" / "abi").mkdir(parents=True)
             (repo / "packages" / "quickmlx" / "src" / "exports.zig").write_text(
