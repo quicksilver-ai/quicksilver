@@ -497,13 +497,13 @@ pub const ReplayGraph = struct {
     }
 
     /// Read-only view of captured KV replay metadata (`kv_capture` itself is confined to
-    /// `src/replay.zig` and `src/llm.zig` by `zigcheck` `KV-3`).
+    /// `src/replay.zig` and `packages/quickllm/src/llm.zig` by `zigcheck` `KV-3`).
     pub fn kvCaptureMeta(self: *const ReplayGraph) ?KvCaptureMeta {
         return self.kv_capture;
     }
 
     /// Records the captured KV shape and reserved patch IDs. Called only by `Step.bindKvForCapture`
-    /// (`src/llm.zig`, `zigcheck` `KV-3`).
+    /// (`packages/quickllm/src/llm.zig`, `zigcheck` `KV-3`).
     pub fn setReservedPatchMeta(self: *ReplayGraph, meta: KvCaptureMeta) void {
         self.kv_capture = meta;
     }
@@ -849,7 +849,7 @@ pub const ReplayGraph = struct {
 
     /// Internal replay path invoked by `replayWithMode` (non-KV graphs) and `KvPool.replay`
     /// (after binding a fresh KV lease and filling reserved KV table patch slots).
-    /// Confined to `src/replay.zig` and `src/llm.zig` by `zigcheck` `KV-3`.
+    /// Confined to `src/replay.zig` and `packages/quickllm/src/llm.zig` by `zigcheck` `KV-3`.
     pub fn replayWithModeForKvPool(
         self: *const ReplayGraph,
         enc: *Encoder,

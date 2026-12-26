@@ -8,8 +8,8 @@ Two of the three source files compile for Metal, CUDA and AMD. `qs_llm_transcend
 
 You do not call it directly. Call the operations of the runtime. They run these kernels:
 
-- `quicksilver.llm.Step` records the steps of a model ([src/llm.zig](../../../src/llm.zig)).
-- `quicksilver.kv` keeps the cache of a model and copies its pages ([src/kv/](../../../src/kv/)).
+- `quickllm.llm.Step` records the steps of a model ([src/llm.zig](../../quickllm/src/llm.zig)).
+- `quickllm.kv_pool.KvPool` keeps the cache of a model and copies its pages ([src/kv_pool.zig](../../quickllm/src/kv_pool.zig)).
 - `quicksilver.ext.llm.greedyArgmax` picks the most likely token ([src/ext/llm.zig](../../../src/ext/llm.zig)).
 
 The [group overview](../README.md#run-a-kernel-through-the-runtime) shows how to run a `Step`.
@@ -36,4 +36,4 @@ On CUDA and AMD, the operations of this group return `UnsupportedOperation`.
 
 Run `zig build quickgroup-llm-test -Dprecompile-metal=false` in the repository root. It needs no GPU. `zig build gpu-test -Dprecompile-metal=false` runs the kernels and compares them with a CPU version.
 
-It needs [common](../common/README.md). The Quicksilver runtime uses it.
+It needs [common](../common/README.md). The Quicksilver runtime and [quickllm](../../quickllm/README.md) use it.

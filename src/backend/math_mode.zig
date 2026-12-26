@@ -403,7 +403,7 @@ pub fn fromOrder(order: MathOrder) MathMode {
 }
 
 /// Caller domain for pipeline math-mode resolution (`#562` D1 / `#919`):
-/// - `native`: direct Quicksilver callers (`qs.ops`, `qs.llm`, plugins); preserves `main`'s
+/// - `native`: direct Quicksilver callers (`qs.ops`, `quickllm.llm`, plugins); preserves `main`'s
 ///   compile mode in every `MathOrder` (`.fast_lossless` and `.mlx`).
 /// - `mlx_abi`: `mlx_*` C-ABI exports (`src/mlx_compat/mlx.zig`); compiles `.mlx_stock`
 ///   (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` + FP contraction ON) so

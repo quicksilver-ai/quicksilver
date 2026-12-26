@@ -6,7 +6,7 @@
 //! - `qquant inspect <model.safetensors|model.gguf>`          Inspect tensors & estimate footprints
 //! - `qquant plan <model.safetensors> [--plan <name>]`        Print JSON mixed-precision quantization plan
 //! - `qquant convert <in.safetensors> <out.safetensors|out.gguf> [--format <f> | --plan <p> (.safetensors only)]`
-//! - `qquant eval-kld <ref.f32> <quant.f32> --vocab <V>`      Evaluate KLD/JSD/top-1/top-5 on logit dumps
+//! - `qquant eval-kld [--method yaqa|llamacpp] --ctx <N> --ids <ids.u32> [--text <file>] <ref.dump> <arm.dump>`
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -24,7 +24,8 @@ const USAGE =
     \\  qquant inspect <model.safetensors|model.gguf>            Inspect tensors & estimate footprints
     \\  qquant plan <model.safetensors> [--plan <name>]          Emit JSON mixed-precision quantization plan
     \\  qquant convert <in.safetensors> <out.safetensors|.gguf>  Convert model (--format <fmt>; --plan <name> for .safetensors)
-    \\  qquant eval-kld <ref_f32.bin> <quant_f32.bin> --vocab V  Compute KLD, JSD, top-1 & top-5 agreement
+    \\  qquant eval-kld [--method yaqa|llamacpp] --ctx N --ids ids.u32 [--text file] <ref.dump> <arm.dump>
+    \\                                                           Score two MSLGT001 prompt-logits dumps (default: yaqa)
     \\  qquant --version                                         Print version
     \\
 ;
@@ -236,53 +237,111 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "eval-kld")) {
-        if (args.len < 6) {
-            std.debug.print("qquant eval-kld: usage: qquant eval-kld <ref_f32.bin> <quant_f32.bin> --vocab <V>\n", .{});
-            std.process.exit(1);
-        }
-        var vocab: usize = 0;
-        var i: usize = 4;
+        const usage =
+            "qquant eval-kld: usage: qquant eval-kld [--method yaqa|llamacpp] --ctx <N> --ids <ids.u32> [--text <file>] <ref.dump> <arm.dump>\n";
+        var method: qq.KldMethod = .yaqa;
+        var n_ctx: usize = 0;
+        var ids_path: ?[]const u8 = null;
+        var text_path: ?[]const u8 = null;
+        var positional: [2][]const u8 = undefined;
+        var pos_count: usize = 0;
+
+        var i: usize = 2;
         while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--vocab") and i + 1 < args.len) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--method")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("qquant eval-kld: missing value for --method (expected yaqa or llamacpp)\n", .{});
+                    std.process.exit(1);
+                }
                 i += 1;
-                vocab = try std.fmt.parseInt(usize, args[i], 10);
+                method = qq.KldMethod.parse(args[i]) orelse {
+                    std.debug.print("qquant eval-kld: unknown --method '{s}' (expected yaqa or llamacpp)\n", .{args[i]});
+                    std.process.exit(1);
+                };
+            } else if (std.mem.eql(u8, arg, "--ctx")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("qquant eval-kld: missing value for --ctx\n", .{});
+                    std.process.exit(1);
+                }
+                i += 1;
+                n_ctx = std.fmt.parseInt(usize, args[i], 10) catch {
+                    std.debug.print("qquant eval-kld: invalid --ctx '{s}'\n", .{args[i]});
+                    std.process.exit(1);
+                };
+            } else if (std.mem.eql(u8, arg, "--ids")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("qquant eval-kld: missing value for --ids\n", .{});
+                    std.process.exit(1);
+                }
+                i += 1;
+                ids_path = args[i];
+            } else if (std.mem.eql(u8, arg, "--text")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("qquant eval-kld: missing value for --text\n", .{});
+                    std.process.exit(1);
+                }
+                i += 1;
+                text_path = args[i];
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                std.debug.print("qquant eval-kld: unknown option '{s}'\n{s}", .{ arg, usage });
+                std.process.exit(1);
+            } else {
+                if (pos_count >= 2) {
+                    std.debug.print("qquant eval-kld: unexpected extra argument '{s}'\n{s}", .{ arg, usage });
+                    std.process.exit(1);
+                }
+                positional[pos_count] = arg;
+                pos_count += 1;
             }
         }
-        if (vocab == 0) {
-            std.debug.print("qquant eval-kld: --vocab must be > 0\n", .{});
+        if (pos_count != 2 or n_ctx == 0 or ids_path == null) {
+            std.debug.print("{s}", .{usage});
             std.process.exit(1);
         }
-        const ref_raw = try fsopen.readAlloc(gpa, fsopen.CWD, args[2], .{
+
+        const ids_raw = try fsopen.readAlloc(gpa, fsopen.CWD, ids_path.?, .{
             .source = .typed,
-            .max_bytes = 512 * 1024 * 1024,
+            .max_bytes = 256 * 1024 * 1024,
         });
-        defer gpa.free(ref_raw);
-        const q_raw = try fsopen.readAlloc(gpa, fsopen.CWD, args[3], .{
-            .source = .typed,
-            .max_bytes = 512 * 1024 * 1024,
-        });
-        defer gpa.free(q_raw);
-        if (ref_raw.len != q_raw.len or (ref_raw.len % 4) != 0) return error.InvalidShape;
-        const n_f32 = ref_raw.len / 4;
-        const ref_f = try gpa.alloc(f32, n_f32);
-        defer gpa.free(ref_f);
-        const q_f = try gpa.alloc(f32, n_f32);
-        defer gpa.free(q_f);
-        for (0..n_f32) |j| {
-            ref_f[j] = @bitCast(std.mem.readInt(u32, ref_raw[j * 4 ..][0..4], .little));
-            q_f[j] = @bitCast(std.mem.readInt(u32, q_raw[j * 4 ..][0..4], .little));
+        defer gpa.free(ids_raw);
+
+        var open_files: [3]?fsopen.File = .{ null, null, null };
+        defer for (&open_files) |*mf| {
+            if (mf.*) |*f| f.close();
+        };
+        const file_paths = [3]?[]const u8{ positional[0], positional[1], text_path };
+        for (file_paths, 0..) |mp, idx| {
+            if (mp) |p| {
+                open_files[idx] = try fsopen.openFile(gpa, fsopen.CWD, p, .{
+                    .source = .typed,
+                    .max_bytes = std.math.maxInt(usize),
+                });
+            }
         }
-        const summary = try qq.evalLogitKld(gpa, ref_f, q_f, vocab);
-        std.debug.print("KLD Eval ({d} tokens, vocab={d}): mean_kld={d:.6} p95_kld={d:.6} max_kld={d:.6} mean_jsd={d:.6} top1={d:.2}% top5={d:.2}%\n", .{
-            summary.num_tokens,
-            vocab,
-            summary.mean_kld,
-            summary.p95_kld,
-            summary.max_kld,
-            summary.mean_jsd,
-            summary.top1_agree * 100.0,
-            summary.top5_agree * 100.0,
-        });
+
+        var text_label: []const u8 = ids_path.?;
+        var text_sha: [64]u8 = fsopen.sha256BytesHex(ids_raw);
+        if (open_files[2]) |*tf| {
+            text_sha = try fsopen.sha256StreamHex(tf);
+            text_label = text_path.?;
+        }
+
+        var err_detail: qq.kld.ErrorDetail = .{};
+        const report = qq.kld.evalFilesWithDiag(gpa, method, n_ctx, ids_raw, open_files[0].?, open_files[1].?, &err_detail) catch |err| {
+            if (err == error.WindowRecordMisaligned) {
+                std.debug.print(
+                    "qquant eval-kld: {s}: {s} dump window {d} records hold {d} rows, expected {d} (n_ctx - 1)\n",
+                    .{ @errorName(err), @tagName(err_detail.side), err_detail.window, err_detail.got_rows, err_detail.expected_rows },
+                );
+            } else {
+                std.debug.print("qquant eval-kld: {s}\n", .{@errorName(err)});
+            }
+            std.process.exit(1);
+        };
+        const formatted = try report.formatReport(gpa, text_label, text_sha);
+        defer gpa.free(formatted);
+        try std.Io.File.stdout().writeStreamingAll(io, formatted);
         return;
     }
 
