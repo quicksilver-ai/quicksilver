@@ -68,18 +68,6 @@ pub const TReachAllow = struct {
 /// Any entry whose file becomes reached fails with `ZC-STALE` until removed.
 pub const DEFAULT_T_REACH_ALLOW = [_]TReachAllow{
     .{
-        .path = "src/cuda_mlx_test.zig",
-        .count = 1,
-        .reason = "CUDA op tests deferred with CUDA backend track (#295)",
-        .remover = "#295: wire cuda-test-build root in build.zig when CUDA backend resumes",
-    },
-    .{
-        .path = "src/cuda_ops_test.zig",
-        .count = 1,
-        .reason = "CUDA op tests deferred with CUDA backend track (#295)",
-        .remover = "#295: wire cuda-test-build root in build.zig when CUDA backend resumes",
-    },
-    .{
         .path = "scripts/ci/gpu-test-runner-fixture.zig",
         .count = 1,
         .reason = "compile-only CI fixture compiled directly by .github/workflows/ci.yml to test scripts/ci/run-gpu-tests.py",
