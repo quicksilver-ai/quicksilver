@@ -3435,12 +3435,14 @@ test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and
             .caps = .{ .drafts = true, .logprobs = true },
             .load_s = 1.25,
             .footprint_bytes = 4096,
+            .tool_calls = "off (unknown template)",
             .engine_says = "loaded\tok\nnext",
         });
         try qs.diag.formatListeningLine(&aw.writer, "127.0.0.1", 8080);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start engine=/path/libengine.dylib sha256=0123456789abcdef") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start model=/models/my_demo context=32768 max_concurrent=4 caps=logprobs,drafts\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start load_s=1.25 footprint_bytes=4096\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start tool_calls=off (unknown template)\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start engine_says=loaded ok next\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start listening=127.0.0.1:8080\n") != null);
     }

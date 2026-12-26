@@ -508,6 +508,7 @@ pub const StartupInfo = struct {
     caps: qe.Caps,
     load_s: f64,
     footprint_bytes: ?u64,
+    tool_calls: ?[]const u8 = null,
     engine_says: []const u8 = "",
 };
 
@@ -570,6 +571,14 @@ pub fn formatStartupReport(w: *std.Io.Writer, info: StartupInfo) !void {
     try w.print("qsrv: start load_s={d:.2} footprint_bytes=", .{info.load_s});
     try writeOptU64(w, info.footprint_bytes);
     try w.writeByte('\n');
+
+    if (info.tool_calls) |tc_label| {
+        try w.writeAll("qsrv: start tool_calls=");
+        for (tc_label) |c| {
+            try w.writeByte(if (c < ' ' or c == 0x7f) ' ' else c);
+        }
+        try w.writeByte('\n');
+    }
 
     if (info.engine_says.len > 0) {
         var says_buf: [4096]u8 = undefined;
