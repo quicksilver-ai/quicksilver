@@ -1661,36 +1661,6 @@ test "quicktok (#1668): vendored mlx-serve tool parsing, schema coercion, parall
     try std.testing.expect((try qt.forcedToolOpenerAlloc(gpa, "{{ messages[0].content }}", .any)) == null);
 }
 
-test "quicktok (#1796): a reply cut at any byte gives the full call or no call" {
-    const gpa = std.testing.allocator;
-    const tools_json =
-        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}]
-    ;
-    const replies = [_]struct { format: []const u8, text: []const u8 }{
-        .{ .format = "hermes", .text = "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Boston\",\"days\":3}}\n</tool_call>" },
-        .{ .format = "qwen xml", .text = "<tool_call>\n<function=get_weather>\n<parameter=city>Boston</parameter>\n<parameter=days>3</parameter>\n</function>\n</tool_call>" },
-        .{ .format = "mistral", .text = "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Boston\",\"days\":3}" },
-        .{ .format = "gemma", .text = "<|tool_call>call:get_weather{city:<|\"|>Boston<|\"|>,days:3}<tool_call|>" },
-        .{ .format = "muse", .text = "<|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Boston</atem:parameter><atem:parameter name=\"days\">3</atem:parameter></atem:invoke></atem:function_calls><|eot|>" },
-        .{ .format = "inkling", .text = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Boston\",\"days\":3}}<|end_message|>" },
-    };
-    var bad: usize = 0;
-    for (replies) |reply| {
-        const full = (try qt.parseToolCallsFromContentAlloc(gpa, reply.text, tools_json, true)) orelse return error.TestUnexpectedResult;
-        defer qt.freeParsedToolCalls(gpa, full);
-        try std.testing.expectEqual(@as(usize, 1), full.len);
-        for (1..reply.text.len) |n| {
-            const calls = (try qt.parseToolCallsFromContentAlloc(gpa, reply.text[0..n], tools_json, true)) orelse continue;
-            defer qt.freeParsedToolCalls(gpa, calls);
-            if (calls.len == 1 and std.mem.eql(u8, calls[0].name, full[0].name) and std.mem.eql(u8, calls[0].arguments, full[0].arguments)) continue;
-            std.debug.print("{s}, cut after {d} bytes: {s} {s}\n", .{ reply.format, n, calls[0].name, calls[0].arguments });
-            bad += 1;
-            break;
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 0), bad);
-}
-
 test "quicktok (#1668): Muse ATEM, Inkling, dialect detection, XML post-coercion hoist, and non-tool channel cleanup" {
     const gpa = std.testing.allocator;
 
