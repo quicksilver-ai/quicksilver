@@ -566,8 +566,8 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .qpk = true },
         .default_path = null,
         .grammar_hint = "absolute path (if relative, qpk skips the start-file edit and prints a note)",
-        .consumer = "packages/quickpack/src/bin_links.zig",
-        .doc = "Optional XDG config directory (`$XDG_CONFIG_HOME/fish/conf.d/qpk.fish`) honored by `qpk` when adding `~/.local/bin` to fish PATH.",
+        .consumer = "packages/quickpack/src/bin_links.zig + home_env.zig",
+        .doc = "Optional XDG config directory honored by `qpk` for `$XDG_CONFIG_HOME/qpk/{config.yaml,allowed_signers}` and `$XDG_CONFIG_HOME/fish/conf.d/qpk.fish`.",
     },
     .{
         .id = .qpk_github_api_url,
@@ -607,7 +607,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "path to publisher PEM public key (test builds of qpk or install-qpk.sh)",
         .consumer = "packages/quickpack/src/release_fetch.zig + scripts/install-qpk.sh",
-        .doc = "Path to a local publisher PEM public key. Rejected in release builds of `qpk` (official `quicksilver-ai/*` releases use the compiled-in fingerprint and third-party publishers use `~/.config/qpk/publishers/<owner>.pem`); honored only in `-Dallow-test-release-key=true` test builds of `qpk` and in `scripts/install-qpk.sh` (still verified against `pinned_key_sha256`) (#1641).",
+        .doc = "Path to a local publisher PEM public key. Rejected in release builds of `qpk` (official `quicksilver-ai/*` releases use the compiled-in fingerprint and third-party publishers use `~/.config/qpk/allowed_signers` via `qpk trust add`); honored only in `-Dallow-test-release-key=true` test builds of `qpk` and in `scripts/install-qpk.sh` (still verified against `pinned_key_sha256`) (#1641).",
     },
     .{
         .id = .qpk_release_key_sha256,

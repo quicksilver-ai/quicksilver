@@ -90,6 +90,15 @@ pub const CommandId = enum {
     store_group,
     store_gc,
     store_path,
+    config_group,
+    config_get,
+    config_set,
+    config_unset,
+    config_list,
+    trust_group,
+    trust_add,
+    trust_list,
+    trust_remove,
     script_shorthand,
 };
 
@@ -132,6 +141,7 @@ const INSTALL_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--no-build", .value = .none },
     .{ .name = "--no-modify-path", .value = .none },
     .{ .name = "--from-source", .value = .none },
+    .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
     .{ .name = "--local", .value = .none },
     .{ .name = "--rebuild", .value = .none },
 };
@@ -143,18 +153,79 @@ const REMOVE_FLAGS = TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
 
 const LOCK_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--from-source", .value = .none },
+    .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
     .{ .name = "--local", .value = .none },
 };
 
 const APPROVE_FLAGS = TARGET_AND_GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--update", .value = .none },
+    .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
 };
 
 const UPDATE_FLAGS = TARGET_FLAGS ++ GLOBAL_FLAGS ++ [_]Flag{
     .{ .name = "--no-build", .value = .none },
     .{ .name = "--no-modify-path", .value = .none },
     .{ .name = "--from-source", .value = .none },
+    .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
     .{ .name = "--local", .value = .none },
+};
+
+const CONFIG_SCOPE_FLAGS = [_]Flag{
+    .{ .name = "--global", .value = .none },
+    .{ .name = "--local", .value = .none },
+};
+
+const CONFIG_SUBS = [_]Spec{
+    .{
+        .id = .config_get,
+        .name = "get",
+        .positionals = .{ .names = &.{"<key>"}, .min = 1, .max = 1 },
+        .summary = "Print the effective value of a config key (publish.signing_key, publish.sign)",
+    },
+    .{
+        .id = .config_set,
+        .name = "set",
+        .flags = &CONFIG_SCOPE_FLAGS,
+        .conflicts = &.{.{ "--local", "--global" }},
+        .positionals = .{ .names = &.{ "<key>", "<value>" }, .min = 2, .max = 2 },
+        .summary = "Set a user-global (default) or repo-local (--local) config key",
+    },
+    .{
+        .id = .config_unset,
+        .name = "unset",
+        .flags = &CONFIG_SCOPE_FLAGS,
+        .conflicts = &.{.{ "--local", "--global" }},
+        .positionals = .{ .names = &.{"<key>"}, .min = 1, .max = 1 },
+        .summary = "Remove a user-global (default) or repo-local (--local) config key",
+    },
+    .{
+        .id = .config_list,
+        .name = "list",
+        .summary = "List effective publisher configuration values and their scope",
+    },
+};
+
+const TRUST_SUBS = [_]Spec{
+    .{
+        .id = .trust_add,
+        .name = "add",
+        .positionals = .{ .names = &.{ "<publisher>", "<key>" }, .min = 2, .max = 2 },
+        .summary = "Trust a third-party publisher SSH public key (file path or ssh-... line)",
+    },
+    .{
+        .id = .trust_list,
+        .name = "list",
+        .summary = "List trusted third-party publishers and key fingerprints in allowed_signers",
+    },
+    .{
+        .id = .trust_remove,
+        .name = "remove",
+        .flags = &.{
+            .{ .name = "--fingerprint", .value = .required, .value_hint = "<SHA256:...>" },
+        },
+        .positionals = .{ .names = &.{"<publisher>"}, .min = 1, .max = 1 },
+        .summary = "Remove a trusted third-party publisher (all keys or one --fingerprint)",
+    },
 };
 
 const STORE_SUBS = [_]Spec{
@@ -306,6 +377,7 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--endpoint", .value = .required, .value_hint = "<ep>" },
             .{ .name = "--no-install", .value = .none },
             .{ .name = "--no-modify-path", .value = .none },
+            .{ .name = "--trust-publisher", .value = .required, .value_hint = "<owner=SHA256:...>", .repeatable = true },
             .{ .name = "--local", .value = .none },
         }),
         .conflicts = &.{.{ "--local", "--global" }},
@@ -436,12 +508,28 @@ pub const COMMANDS = [_]Spec{
             .{ .name = "--yes", .value = .none },
             .{ .name = "--asset", .value = .required, .value_hint = "<path>", .repeatable = true },
             .{ .name = "--source-archive", .value = .required, .value_hint = "<tar.gz>" },
-            .{ .name = "--sign-key", .value = .required, .value_hint = "<pem>" },
+            .{ .name = "--sign-key", .value = .required, .value_hint = "<path>" },
+            .{ .name = "--no-sign", .value = .none },
             .{ .name = "--package", .value = .required, .value_hint = "<name>" },
             .{ .name = "--remote", .value = .required, .value_hint = "<remote>" },
         }),
-        .conflicts = &.{.{ "--check", "--apply" }},
+        .conflicts = &.{
+            .{ "--check", "--apply" },
+            .{ "--sign-key", "--no-sign" },
+        },
         .summary = "Validate and publish pinned GitHub releases (or local tags with --tag-only)",
+    },
+    .{
+        .id = .config_group,
+        .name = "config",
+        .summary = "Manage publisher signing settings (publish.signing_key, publish.sign)",
+        .sub = &CONFIG_SUBS,
+    },
+    .{
+        .id = .trust_group,
+        .name = "trust",
+        .summary = "Manage trusted third-party publisher SSH keys (~/.config/qpk/allowed_signers)",
+        .sub = &TRUST_SUBS,
     },
     .{
         .id = .skill_group,

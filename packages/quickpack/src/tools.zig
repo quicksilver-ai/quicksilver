@@ -78,6 +78,8 @@ pub const Purpose = enum {
     gh_release,
     tar_create,
     openssl_sign,
+    ssh_keygen_sign,
+    ssh_keygen_verify,
     tar_list,
     zip_list,
     tar_extract,
@@ -99,6 +101,8 @@ pub const EnvPolicy = enum {
     git_publish_remote,
     gh_release,
     tar_create,
+    ssh_sign,
+    ssh_verify,
     build,
     /// Caller-built environment for `qpk run` scripts (`runner.zig` is the sole caller).
     script,
@@ -220,6 +224,22 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
     .openssl_sign = .{
         .tool = "openssl",
         .env_policy = .minimal,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = 64 * 1024 },
+        .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
+    .ssh_keygen_sign = .{
+        .tool = "ssh-keygen",
+        .env_policy = .ssh_sign,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = 64 * 1024 },
+        .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
+    .ssh_keygen_verify = .{
+        .tool = "ssh-keygen",
+        .env_policy = .ssh_verify,
         .uses_hf_secret = false,
         .return_nonzero_status = true,
         .stdout_mode = .{ .bytes = 64 * 1024 },
@@ -755,7 +775,7 @@ fn buildChildEnv(
     errdefer env.deinit();
 
     switch (spec.env_policy) {
-        .minimal => {
+        .minimal, .ssh_verify => {
             try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
         },
         .curl => {
@@ -815,6 +835,10 @@ fn buildChildEnv(
         .tar_create => {
             try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
             try env.put("COPYFILE_DISABLE", "1");
+        },
+        .ssh_sign => {
+            try copyAllowlistedKeys(&env, args.env_lookup, &MINIMAL_ALLOW_KEYS);
+            try copyAllowlistedKeys(&env, args.env_lookup, &.{ "SSH_AUTH_SOCK", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "DISPLAY" });
         },
         .build => {
             // Unreachable fallback in production (`main.zig` always binds `path_override = env_cfg.get(.path)`).
@@ -895,6 +919,30 @@ fn resolveExecutableAlloc(allocator: Allocator, tool: []const u8, path_env: []co
         }
     }
     return Error.ToolNotFound;
+}
+
+/// Returns true if the executable for `purpose` exists on `env_lookup`'s PATH
+/// (matching `buildChildEnv` + `resolveExecutableAlloc` without spawning a child).
+pub fn isToolAvailable(allocator: Allocator, purpose: Purpose, env_lookup: EnvLookup) Allocator.Error!bool {
+    const spec = SPEC_TABLE.get(purpose);
+    const tool = spec.tool;
+    if (tool.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, tool, '/') != null) {
+        return fsopen.isExecutableFile(allocator, tool);
+    }
+    const raw_path = env_lookup.get("PATH");
+    const path_env: []const u8 = if (spec.env_policy == .git_publish)
+        (if (raw_path) |p| (if (p.len > 0) p else "/usr/bin:/bin") else "/usr/bin:/bin")
+    else
+        (raw_path orelse "/usr/bin:/bin");
+    var it = std.mem.splitScalar(u8, path_env, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const candidate = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, tool });
+        defer allocator.free(candidate);
+        if (fsopen.isExecutableFile(allocator, candidate)) return true;
+    }
+    return false;
 }
 
 fn setNonBlocking(fd: std.posix.fd_t) void {
@@ -1838,7 +1886,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             }
             try argv.appendSlice(allocator, args.git_args);
         },
-        .gh_release, .tar_create, .openssl_sign => {
+        .gh_release, .tar_create, .openssl_sign, .ssh_keygen_sign, .ssh_keygen_verify => {
             try argv.appendSlice(allocator, args.tool_args);
         },
         .git_publish_batch => unreachable,
@@ -1900,7 +1948,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
     else
         spec.deadline_ms;
 
-    const effective_stdin: ?[]const u8 = auth_cfg orelse (if (purpose == .git_publish) args.stdin_data else null);
+    const effective_stdin: ?[]const u8 = auth_cfg orelse (if (purpose == .git_publish or purpose == .ssh_keygen_sign or purpose == .ssh_keygen_verify) args.stdin_data else null);
     const capture_download_http_code = purpose == .hf_download or purpose == .url_download;
     const effective_stdout_mode: StdoutMode = if (capture_download_http_code)
         .{ .bytes = 32 }
@@ -2082,5 +2130,18 @@ test "error-path: resolveRelativeBuildPathAlloc" {
             alloc.free(p2);
         }
     }.body, .{io});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: isToolAvailable" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    try std.testing.expect(!try isToolAvailable(gpa, .ssh_keygen_verify, .{ .path_override = "/nonexistent" }));
+    try std.testing.expect(!try isToolAvailable(gpa, .ssh_keygen_verify, .{ .path_override = "" }));
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            _ = try isToolAvailable(a, .ssh_keygen_verify, .{ .path_override = "/nonexistent:/bin:/usr/bin" });
+        }
+    }.body, .{});
     try std.testing.expect(runs >= 2);
 }
