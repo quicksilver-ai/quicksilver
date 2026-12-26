@@ -139,16 +139,16 @@ awk '{
 cmp patches/rdemo/src/value.txt upstream/src/value.txt
 
 # ── lockpath PR 2 (#336): patchsrc single owner, L1/L3 closure, FIFO/size/symlink/recipe-dir ──
-QPK_HANG_TIMEOUT_S=300
+HANG_LIMIT_S=300
 
 reject_fast() {
   case_name=${REJECT_FAST_CASE:-unspecified}
   t0=$(perl -MTime::HiRes=time -e 'print time')
   rc=0
-  perl -e 'my $t = shift; alarm $t; exec @ARGV' "$QPK_HANG_TIMEOUT_S" "$@" >unexpected.log 2>&1 || rc=$?
+  perl -e 'my $t = shift; alarm $t; exec @ARGV' "$HANG_LIMIT_S" "$@" >unexpected.log 2>&1 || rc=$?
   elapsed=$(perl -MTime::HiRes=time -e 'printf "%.3fs", time - $ARGV[0]' "$t0")
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 142 ]; then
-    echo "Expected fast refusal [case=$case_name, elapsed=$elapsed, limit=${QPK_HANG_TIMEOUT_S}s] (got rc=$rc): $*" >&2
+    echo "Expected fast refusal [case=$case_name, elapsed=$elapsed, limit=${HANG_LIMIT_S}s] (got rc=$rc): $*" >&2
     cat unexpected.log >&2
     exit 1
   fi
@@ -160,10 +160,10 @@ run_reject_capture() {
   shift 2
   t0=$(perl -MTime::HiRes=time -e 'print time')
   rc=0
-  perl -e 'my $t = shift; alarm $t; exec @ARGV' "$QPK_HANG_TIMEOUT_S" "$@" >"$out_log" 2>&1 || rc=$?
+  perl -e 'my $t = shift; alarm $t; exec @ARGV' "$HANG_LIMIT_S" "$@" >"$out_log" 2>&1 || rc=$?
   elapsed=$(perl -MTime::HiRes=time -e 'printf "%.3fs", time - $ARGV[0]' "$t0")
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 142 ]; then
-    echo "Expected fast refusal [case=$case_name, elapsed=$elapsed, limit=${QPK_HANG_TIMEOUT_S}s] (got rc=$rc): $*" >&2
+    echo "Expected fast refusal [case=$case_name, elapsed=$elapsed, limit=${HANG_LIMIT_S}s] (got rc=$rc): $*" >&2
     cat "$out_log" >&2
     exit 1
   fi

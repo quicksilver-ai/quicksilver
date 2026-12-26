@@ -13,7 +13,7 @@ import unittest
 import zipfile
 
 qpk = Path("zig-out/bin/qpk").resolve()
-QPK_HANG_TIMEOUT_S = 300
+HANG_LIMIT_S = 300
 data = b"SPDX-License-Identifier: MIT\nsample\n"
 digest = hashlib.sha256(data).hexdigest()
 
@@ -31,7 +31,7 @@ class Inputs(unittest.TestCase):
         self.call("init", "demo")
 
     def call(self, *args, reject=False):
-        r = subprocess.run([qpk, *args], cwd=self.project, capture_output=True, text=True, timeout=QPK_HANG_TIMEOUT_S)
+        r = subprocess.run([qpk, *args], cwd=self.project, capture_output=True, text=True, timeout=HANG_LIMIT_S)
         self.assertEqual(r.returncode != 0, reject, r.stderr[:600])
         return r.stdout.strip()
 
@@ -156,7 +156,7 @@ class Inputs(unittest.TestCase):
         self.assertEqual(path.read_bytes(), original)
 
     def test_skill_install_matches_print(self):
-        printed = subprocess.run([qpk, "skill", "print"], cwd=self.project, capture_output=True, timeout=QPK_HANG_TIMEOUT_S)
+        printed = subprocess.run([qpk, "skill", "print"], cwd=self.project, capture_output=True, timeout=HANG_LIMIT_S)
         self.assertEqual(printed.returncode, 0, printed.stderr[:600])
         self.call("skill", "install", "--local")
         installed = self.project/".agents/skills/quickpack/SKILL.md"
@@ -185,7 +185,7 @@ class Inputs(unittest.TestCase):
                 self.assertEqual(requests, [])
                 (self.lib.parent/"invalid.tar.gz").write_bytes(b"invalid archive")
                 bad = subprocess.run([qpk, "install", f"{url}/invalid.tar.gz//nested/math#sha256={'0'*64}"],
-                                     cwd=self.project, capture_output=True, text=True, timeout=QPK_HANG_TIMEOUT_S)
+                                     cwd=self.project, capture_output=True, text=True, timeout=HANG_LIMIT_S)
                 self.assertNotEqual(bad.returncode, 0)
                 self.assertIn("SHA-256 mismatch", bad.stderr)
                 self.call("add", f"{url}/math/data.txt#sha256={digest}", "--name", "text")
@@ -287,7 +287,7 @@ class Inputs(unittest.TestCase):
 
                 # Over the entry limit: fails with ArchiveTooLarge and leaves no residue.
                 (self.project/"quickpack.yaml").write_text(manifest("    limits:\n      entries: 10\n"))
-                r = subprocess.run([qpk, "install"], cwd=self.project, capture_output=True, text=True, timeout=QPK_HANG_TIMEOUT_S)
+                r = subprocess.run([qpk, "install"], cwd=self.project, capture_output=True, text=True, timeout=HANG_LIMIT_S)
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn("ArchiveTooLarge", r.stderr)
                 self.assertEqual(list(self.project.rglob(".staging")), [])
@@ -300,7 +300,7 @@ class Inputs(unittest.TestCase):
                     "package:\n  name: demo\n  version: 0.1.0\nlibs:\n  pkg:\n"
                     f"    source: url\n    url: {url}/bomb.tar.gz//pkg\n    sha256: {bomb_sha}\n"
                     "    limits:\n      bytes: 1048576\n")
-                r = subprocess.run([qpk, "install"], cwd=self.project, capture_output=True, text=True, timeout=QPK_HANG_TIMEOUT_S)
+                r = subprocess.run([qpk, "install"], cwd=self.project, capture_output=True, text=True, timeout=HANG_LIMIT_S)
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn("ArchiveTooLarge", r.stderr)
                 self.assertEqual(list(self.project.rglob(".staging")), [])
@@ -401,7 +401,7 @@ class Inputs(unittest.TestCase):
             env[f"GIT_CONFIG_VALUE_{i}"] = fake
 
         def call_git(*args):
-            r = subprocess.run([qpk, *args], cwd=self.project, env=env, capture_output=True, text=True, timeout=QPK_HANG_TIMEOUT_S)
+            r = subprocess.run([qpk, *args], cwd=self.project, env=env, capture_output=True, text=True, timeout=HANG_LIMIT_S)
             self.assertEqual(r.returncode, 0, r.stderr[:800])
             return r.stdout.strip()
 
@@ -477,7 +477,7 @@ class Inputs(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
-            timeout=QPK_HANG_TIMEOUT_S,
+            timeout=HANG_LIMIT_S,
         )
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("GitHub Releases API", r.stderr)

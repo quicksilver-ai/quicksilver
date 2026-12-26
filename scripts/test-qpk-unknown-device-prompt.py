@@ -24,7 +24,7 @@ import sys
 import tempfile
 import time
 
-QPK_HANG_TIMEOUT_S = 300
+HANG_LIMIT_S = 300
 
 
 def run_no_tty(cmd, cwd, env):
@@ -36,11 +36,11 @@ def run_no_tty(cmd, cwd, env):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        timeout=QPK_HANG_TIMEOUT_S,
+        timeout=HANG_LIMIT_S,
     )
 
 
-def run_with_pty(cmd, cwd, env, send_on_prompt=b"2\n", timeout=float(QPK_HANG_TIMEOUT_S)):
+def run_with_pty(cmd, cwd, env, send_on_prompt=b"2\n", timeout=float(HANG_LIMIT_S)):
     """Run cmd with both stdin and stderr attached to a real PTY.
 
     `send_on_prompt` may be a single `bytes` payload or a list/tuple of `bytes`
@@ -98,13 +98,13 @@ def run_with_pty(cmd, cwd, env, send_on_prompt=b"2\n", timeout=float(QPK_HANG_TI
                         break
                     buf.extend(chunk)
                 break
-        rc = proc.wait(timeout=QPK_HANG_TIMEOUT_S)
+        rc = proc.wait(timeout=HANG_LIMIT_S)
     finally:
         os.close(master_fd)
     return rc, buf.decode("utf-8", "replace"), sent_count
 
 
-def run_pty_stdin_pipe_stderr(cmd, cwd, env, timeout=float(QPK_HANG_TIMEOUT_S)):
+def run_pty_stdin_pipe_stderr(cmd, cwd, env, timeout=float(HANG_LIMIT_S)):
     """Run cmd with stdin on a real PTY and stderr redirected to a pipe (not a TTY)."""
     master_fd, slave_fd = pty.openpty()
     try:
@@ -155,7 +155,7 @@ def resolve_quickdevice(repo, work, explicit_path):
         ["zig", "build", "quickdevice", "--prefix", qd_out],
         cwd=repo,
         check=True,
-        timeout=QPK_HANG_TIMEOUT_S,
+        timeout=HANG_LIMIT_S,
     )
     built = os.path.join(qd_out, "bin", "quickdevice")
     assert os.access(built, os.X_OK), f"missing built quickdevice at {built}"

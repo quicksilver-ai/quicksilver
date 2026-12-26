@@ -8,7 +8,7 @@ qs_run_python_block python3 -I - "$root" "$@" <<'PY'
 import datetime, hashlib, json, os, platform, re, shlex, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
-QPK_HANG_TIMEOUT_S = 300
+HANG_LIMIT_S = 300
 
 if len(sys.argv) not in (2, 3):
     raise SystemExit("usage: test-qpk-acceptance.sh [NEW_EVIDENCE_DIR]")
@@ -45,7 +45,7 @@ def require(condition, message):
 def run(label, tool, *args, reject=False):
     command = [str(tools[tool]), *args]
     result = subprocess.run(command, cwd=work, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=QPK_HANG_TIMEOUT_S)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=HANG_LIMIT_S)
     stdout = result.stdout.decode(errors="replace")
     stderr = result.stderr.decode(errors="replace")
     receipt["steps"].append(dict(label=label, argv=command, expected="reject" if reject else "accept",
