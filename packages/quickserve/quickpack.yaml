@@ -11,7 +11,7 @@ bin:
   qsrv: zig-out/bin/qsrv
 
 scripts:
-  build: zig build -Doptimize=ReleaseFast
+  build: zig build -Doptimize=ReleaseFast -Dquicktok-mlx-serve-dir="${QPK_LIB_MLX_SERVE_TEXT:-../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text}"
   test: zig build test
 
 libs:

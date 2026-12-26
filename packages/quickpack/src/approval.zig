@@ -66,6 +66,11 @@ pub fn digest(
     );
 }
 
+pub const DepBuildDigest = struct {
+    env_key: []const u8,
+    prepared_sha256: []const u8,
+};
+
 pub fn digestCommand(
     build_path: []const u8,
     name: []const u8,
@@ -77,6 +82,34 @@ pub fn digestCommand(
     section_key: []const u8,
     overlay: anytype,
     patches: anytype,
+) [64]u8 {
+    return digestCommandWithDeps(
+        build_path,
+        name,
+        command,
+        source,
+        prepared,
+        identity,
+        endpoint,
+        section_key,
+        overlay,
+        patches,
+        &.{},
+    );
+}
+
+pub fn digestCommandWithDeps(
+    build_path: []const u8,
+    name: []const u8,
+    command: manifest.BuildCommandView,
+    source: []const u8,
+    prepared: []const u8,
+    identity: []const u8,
+    endpoint: []const u8,
+    section_key: []const u8,
+    overlay: anytype,
+    patches: anytype,
+    dep_digests: []const DepBuildDigest,
 ) [64]u8 {
     var hash = Sha.init(.{});
     field(&hash, "qpk-build-v4");
@@ -93,6 +126,13 @@ pub fn digestCommand(
         while (it.next()) |kv| {
             field(&hash, kv.key_ptr.*);
             field(&hash, kv.value_ptr.*);
+        }
+    }
+    if (dep_digests.len > 0) {
+        field(&hash, "qpk-build-deps-v1");
+        for (dep_digests) |dd| {
+            field(&hash, dd.env_key);
+            field(&hash, dd.prepared_sha256);
         }
     }
     var raw: [32]u8 = undefined;

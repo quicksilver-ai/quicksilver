@@ -236,9 +236,9 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const no_install = parsed.has("--no-install");
 
-    const short_entry = short_names.lookup(spec_str);
-    const expanded_short: ?[]u8 = if (short_entry) |se|
-        try short_names.expandSpecAlloc(allocator, se)
+    const short_match = short_names.lookupWithRef(spec_str);
+    const expanded_short: ?[]u8 = if (short_match) |sm|
+        try short_names.expandSpecWithRefAlloc(allocator, sm.entry, sm.explicit_ref)
     else
         null;
     defer if (expanded_short) |es| allocator.free(es);
@@ -246,8 +246,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     if (!no_install) {
         const gh_api_off = if (ctx.cli_env.cfg.get(.qpk_github_api_url)) |u| std.mem.eql(u8, u, "off") else false;
-        const is_github_candidate = (short_entry != null or std.mem.startsWith(u8, effective_spec, "github:") or std.mem.startsWith(u8, effective_spec, "backend:")) and !gh_api_off;
-        const needs_zig = ((short_entry != null and short_entry.?.requires_zig) or
+        const is_github_candidate = (short_match != null or std.mem.startsWith(u8, effective_spec, "github:") or std.mem.startsWith(u8, effective_spec, "backend:")) and !gh_api_off;
+        const needs_zig = ((short_match != null and short_match.?.entry.requires_zig) or
             std.mem.startsWith(u8, effective_spec, "backend:") or
             (explicit_build != null and zig_preflight.commandUsesZig(explicit_build.?))) and !is_github_candidate;
         if (needs_zig) {
@@ -277,6 +277,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
     var dep_owned = true;
     errdefer if (dep_owned) dep.deinit(allocator);
+    try short_names.applyFirstPartyClosure(allocator, &dep, short_match != null);
     if (explicit_subdir) |sd| {
         if (!manifest.isSafeSubdir(sd)) {
             std.debug.print("qpk add: invalid --subdir '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{sd});
@@ -386,8 +387,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 /// (e.g. `qsrv` -> declared `quickserve`).
 fn findDeclaredDepOrAlias(m: *const manifest.Manifest, arg: []const u8) ?[]const u8 {
     if (m.findDepConst(arg) != null) return arg;
-    if (short_names.lookup(arg)) |se| {
-        if (m.findDepConst(se.package_name) != null) return se.package_name;
+    if (short_names.lookupWithRef(arg)) |sm| {
+        if (m.findDepConst(sm.entry.package_name) != null) return sm.entry.package_name;
     }
     return null;
 }
@@ -852,12 +853,12 @@ fn runInstallWithGen(
         errdefer remaining_filters.deinit(allocator);
         for (filter_names.items) |arg| {
             if (m.findDepConst(arg) == null) {
-                if (short_names.lookup(arg)) |entry| {
-                    const expanded = try short_names.expandSpecAlloc(allocator, entry);
+                if (short_names.lookupWithRef(arg)) |sm| {
+                    const expanded = try short_names.expandSpecWithRefAlloc(allocator, sm.entry, sm.explicit_ref);
                     errdefer allocator.free(expanded);
                     try expanded_short_specs.append(allocator, expanded);
                     try inline_specs.append(allocator, expanded);
-                    if (entry.requires_zig) needs_zig_preflight = true;
+                    if (sm.entry.requires_zig) needs_zig_preflight = true;
                     continue;
                 }
             }
@@ -884,6 +885,7 @@ fn runInstallWithGen(
                 return err;
             };
             errdefer dep.deinit(allocator);
+            try short_names.applyFirstPartyClosure(allocator, &dep, true);
             try dep_manifest.applyDeclaredPathKind(allocator, io, &dep);
             if ((try names.getOrPut(allocator, dep.name)).found_existing) return error.DuplicateDependency;
             try filter_names.append(allocator, dep.name);
@@ -1121,6 +1123,7 @@ fn runInstallWithGen(
             .legacy_v1 = lock_policy.legacy_v1,
             .explicit_global_dir = ctx.global_dir,
             .no_modify_path = opts.no_modify_path,
+            .require_standalone_manifest = inline_specs.items.len > 0 or opts.inline_already_expanded,
         },
     );
 
@@ -4402,7 +4405,7 @@ fn enterGlobalProjectIfRequested(
     // inline specs or known first-party short names.
     const auto_init = parsed.spec.id == .add or ((parsed.spec.id == .install or parsed.spec.id == .approve) and blk_in: {
         for (parsed.positionals.items) |pos| {
-            if (manifest.looksLikeShorthandSpec(pos) or short_names.lookup(pos) != null) break :blk_in true;
+            if (manifest.looksLikeShorthandSpec(pos) or short_names.lookupWithRef(pos) != null) break :blk_in true;
         }
         break :blk_in false;
     });

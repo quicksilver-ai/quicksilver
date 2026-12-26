@@ -13,11 +13,13 @@
 const std = @import("std");
 const devmatch = @import("quickdevice").devmatch;
 const fsopen = @import("fsopen");
+const qsgate = @import("qsgate");
 const qsyaml = @import("qsyaml");
 const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const patchsrc = @import("patchsrc.zig");
 const semver = @import("semver.zig");
+const store = @import("store.zig");
 const license = @import("license.zig");
 const toml = @import("toml.zig");
 
@@ -974,6 +976,253 @@ pub const AdaptedPackage = struct {
     }
 };
 
+fn prefixClosureRelPathAlloc(a: Allocator, subdir: []const u8, rel: []const u8) Allocator.Error![]u8 {
+    const clean_sub = std.mem.trimEnd(u8, subdir, "/");
+    const clean_rel = std.mem.trimStart(u8, rel, "./");
+    return try std.fmt.allocPrint(a, "{s}/{s}", .{ clean_sub, clean_rel });
+}
+
+fn wrapBuildCommandInSubdir(a: Allocator, subdir: []const u8, cmd: *const manifest.BuildCommand) Allocator.Error!manifest.BuildCommand {
+    const clean_sub = std.mem.trimEnd(u8, subdir, "/");
+    return switch (cmd.*) {
+        .shell => |sh| .{ .shell = try std.fmt.allocPrint(a, "cd {s} && {s}", .{ clean_sub, sh }) },
+        .exec => |exec_parts| blk_ex: {
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer buf.deinit(a);
+            try buf.appendSlice(a, "cd ");
+            try buf.appendSlice(a, clean_sub);
+            try buf.appendSlice(a, " &&");
+            for (exec_parts) |arg| {
+                try buf.appendSlice(a, " '");
+                for (arg) |c| {
+                    if (c == '\'') {
+                        try buf.appendSlice(a, "'\\''");
+                    } else {
+                        try buf.append(a, c);
+                    }
+                }
+                try buf.append(a, '\'');
+            }
+            break :blk_ex .{ .shell = try buf.toOwnedSlice(a) };
+        },
+    };
+}
+
+fn wrapBuildSpecInSubdir(a: Allocator, subdir: []const u8, bs: *const manifest.BuildSpec) Allocator.Error!manifest.BuildSpec {
+    return switch (bs.*) {
+        .direct => |*bc| .{ .direct = try wrapBuildCommandInSubdir(a, subdir, bc) },
+        .by_os => |*os_map| blk_os: {
+            var out: manifest.BuildSpec = .{ .by_os = .{} };
+            errdefer out.deinit(a);
+            if (os_map.macos) |*c| out.by_os.macos = try wrapBuildCommandInSubdir(a, subdir, c);
+            if (os_map.linux) |*c| out.by_os.linux = try wrapBuildCommandInSubdir(a, subdir, c);
+            if (os_map.default) |*c| out.by_os.default = try wrapBuildCommandInSubdir(a, subdir, c);
+            break :blk_os out;
+        },
+    };
+}
+
+/// Synthesizes `.quickpack-adapted.yaml` at the root of an extracted same-commit monorepo
+/// closure (`dep.files` + `dep.subdir`), rewriting `<subdir>/quickpack.yaml`'s `bin:`,
+/// `entrypoints:`, and `scripts.build` paths to run from `<subdir>`, satisfying bundled
+/// same-repo sibling deps in-tree, and hoisting any external deps declared by `<subdir>`
+/// or its bundled siblings (e.g. `packages/quicktok/quickpack.yaml`'s `mlx_serve_text`).
+/// Returns `null` if `<pkg_dir>/<subdir>/quickpack.yaml` does not exist.
+pub fn synthesizeFromMonorepoClosure(
+    allocator: Allocator,
+    pkg_dir: []const u8,
+    subdir: []const u8,
+    repo_slug_opt: ?[]const u8,
+) !?AdaptedPackage {
+    const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
+    const clean_sub = std.mem.trim(u8, subdir, "/");
+    if (clean_dir.len == 0 or clean_sub.len == 0 or !manifest.isSafeSubdir(clean_sub)) return error.InvalidAdapter;
+
+    var pkg_dir_h = store.Dir.openPath(allocator, clean_dir) catch return error.InvalidAdapter;
+    defer pkg_dir_h.close();
+
+    // Only apply when the closure root itself does not carry a top-level `quickpack.yaml`.
+    if (try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, manifest.MANIFEST_FILE)) {
+        return null;
+    }
+
+    const sub_manifest_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_sub, manifest.MANIFEST_FILE });
+    defer allocator.free(sub_manifest_rel);
+    const sub_yaml = (fsopen.readOptional(allocator, pkg_dir_h.fd, sub_manifest_rel, .{
+        .source = .project,
+        .max_bytes = manifest.manifest_max_bytes,
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+        else => return error.InvalidAdapter,
+    }) orelse return null;
+    defer allocator.free(sub_yaml);
+
+    var sub_m = manifest.Manifest.parseFromYaml(allocator, sub_yaml) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAdapter,
+    };
+    defer sub_m.deinit();
+
+    var out_m = manifest.Manifest.initDefault(allocator, sub_m.name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAdapter,
+    };
+    errdefer out_m.deinit();
+
+    out_m.has_explicit_name = true;
+    if (sub_m.version) |v| {
+        out_m.version = try allocator.dupe(u8, v);
+        out_m.has_explicit_version = true;
+    }
+    if (sub_m.description) |d| out_m.description = try allocator.dupe(u8, d);
+    if (sub_m.license) |l| out_m.license = try allocator.dupe(u8, l);
+    if (sub_m.tag_prefix) |tp| out_m.tag_prefix = try allocator.dupe(u8, tp);
+    out_m.package_kind = sub_m.package_kind;
+    out_m.publishable = sub_m.publishable;
+    out_m.standalone = sub_m.standalone;
+
+    var bit = sub_m.bin.iterator();
+    while (bit.next()) |kv| {
+        const k = try allocator.dupe(u8, kv.key_ptr.*);
+        errdefer allocator.free(k);
+        const v = try prefixClosureRelPathAlloc(allocator, clean_sub, kv.value_ptr.*);
+        errdefer allocator.free(v);
+        try out_m.bin.put(allocator, k, v);
+    }
+
+    var epit = sub_m.entrypoints.iterator();
+    while (epit.next()) |kv| {
+        const k = try allocator.dupe(u8, kv.key_ptr.*);
+        errdefer allocator.free(k);
+        const ep_lib = try prefixClosureRelPathAlloc(allocator, clean_sub, kv.value_ptr.library);
+        errdefer allocator.free(ep_lib);
+        const ep_sym = if (kv.value_ptr.symbol) |s| try allocator.dupe(u8, s) else null;
+        errdefer if (ep_sym) |s| allocator.free(s);
+        const ep_shut = if (kv.value_ptr.shutdown_symbol) |s| try allocator.dupe(u8, s) else null;
+        errdefer if (ep_shut) |s| allocator.free(s);
+        var ep_build = if (kv.value_ptr.build) |*b| try wrapBuildSpecInSubdir(allocator, clean_sub, b) else null;
+        errdefer if (ep_build) |*b| b.deinit(allocator);
+        try out_m.entrypoints.put(allocator, k, .{
+            .library = ep_lib,
+            .symbol = ep_sym,
+            .shutdown_symbol = ep_shut,
+            .build = ep_build,
+        });
+    }
+
+    if (sub_m.build_script) |*bs| {
+        out_m.build_script = try wrapBuildSpecInSubdir(allocator, clean_sub, bs);
+    }
+
+    // Walk `<subdir>` and any bundled same-repo sibling manifests present in `pkg_dir` so
+    // bundled same-commit siblings are satisfied in-tree and their external deps are hoisted.
+    var visited_subdirs: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var vit = visited_subdirs.keyIterator();
+        while (vit.next()) |kp| allocator.free(kp.*);
+        visited_subdirs.deinit(allocator);
+    }
+    var seen_external: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var sit = seen_external.keyIterator();
+        while (sit.next()) |kp| allocator.free(kp.*);
+        seen_external.deinit(allocator);
+    }
+    var queue: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (queue.items) |q| allocator.free(q);
+        queue.deinit(allocator);
+    }
+    {
+        const root_sub_k = try allocator.dupe(u8, clean_sub);
+        errdefer allocator.free(root_sub_k);
+        try visited_subdirs.put(allocator, root_sub_k, {});
+    }
+
+    var qi: usize = 0;
+    while (true) {
+        var loaded_sib: ?manifest.Manifest = null;
+        defer if (loaded_sib) |*lm| lm.deinit();
+        const cur_m: *const manifest.Manifest = if (qi == 0) &sub_m else blk_sib: {
+            const sib_sub = queue.items[qi - 1];
+            const sib_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ sib_sub, manifest.MANIFEST_FILE });
+            defer allocator.free(sib_rel);
+            const sib_yaml_opt = fsopen.readOptional(allocator, pkg_dir_h.fd, sib_rel, .{
+                .source = .project,
+                .max_bytes = manifest.manifest_max_bytes,
+            }) catch |err| switch (err) {
+                fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+                else => return error.InvalidAdapter,
+            };
+            const sib_yaml = sib_yaml_opt orelse {
+                qi += 1;
+                if (qi > queue.items.len) break;
+                continue;
+            };
+            defer allocator.free(sib_yaml);
+            loaded_sib = manifest.Manifest.parseFromYaml(allocator, sib_yaml) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidAdapter,
+            };
+            break :blk_sib &loaded_sib.?;
+        };
+
+        for (cur_m.deps.items) |*d| {
+            const is_bundled_sibling = blk_bs: {
+                if (d.source != .github) break :blk_bs false;
+                const dr = d.repo orelse break :blk_bs false;
+                const rr = repo_slug_opt orelse break :blk_bs false;
+                const ds = d.subdir orelse break :blk_bs false;
+                if (!std.ascii.eqlIgnoreCase(dr, rr)) break :blk_bs false;
+                if (!manifest.isSafeSubdir(ds)) break :blk_bs false;
+                const st_opt = fsopen.statOptional(allocator, pkg_dir_h.fd, ds, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                }, .directory) catch |err| switch (err) {
+                    fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                    fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return error.PathEscape,
+                    else => return error.InvalidAdapter,
+                };
+                break :blk_bs st_opt != null;
+            };
+            if (is_bundled_sibling) {
+                const sib_clean = std.mem.trim(u8, d.subdir.?, "/");
+                if (!visited_subdirs.contains(sib_clean)) {
+                    {
+                        const k_dup = try allocator.dupe(u8, sib_clean);
+                        errdefer allocator.free(k_dup);
+                        try visited_subdirs.put(allocator, k_dup, {});
+                    }
+                    const q_dup = try allocator.dupe(u8, sib_clean);
+                    errdefer allocator.free(q_dup);
+                    try queue.append(allocator, q_dup);
+                }
+            } else if (!seen_external.contains(d.name)) {
+                {
+                    const seen_k = try allocator.dupe(u8, d.name);
+                    errdefer allocator.free(seen_k);
+                    try seen_external.put(allocator, seen_k, {});
+                }
+                var cloned = try d.clone(allocator);
+                errdefer cloned.deinit(allocator);
+                try out_m.deps.append(allocator, cloned);
+            }
+        }
+
+        qi += 1;
+        if (qi > queue.items.len) break;
+    }
+
+    const yaml = try out_m.serialize(allocator);
+    return .{
+        .kind = .overlay,
+        .manifest = out_m,
+        .synthesized_yaml = yaml,
+    };
+}
+
 /// Inspects `pkg_dir`, applies any explicit `AdapterOverlay` (Tier 2) or ecosystem auto-detection
 /// (Tier 3: Cargo, CMake, Zig, Make, HF model, raw asset), and synthesizes a deterministic
 /// `Manifest` + YAML ready to write as `.quickpack-adapted.yaml` or `quickpack.yaml`.
@@ -1469,4 +1718,81 @@ fn acceptsMarker(overlay: ?*const AdapterOverlay, marker: AdapterKind) bool {
     const name = ov.kind orelse return true;
     const kind = AdapterKind.fromString(name) orelse return false;
     return kind == .overlay or kind == marker;
+}
+
+test "error-path: prefixClosureRelPathAlloc, wrapBuildCommandInSubdir, wrapBuildSpecInSubdir, synthesizeFromMonorepoClosure" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    try tmp.dir.createDirPath(io, "packages/app");
+    try tmp.dir.createDirPath(io, "packages/sib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "packages/app/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: demo-app
+        \\  version: 0.1.0
+        \\  license: Apache-2.0
+        \\bin:
+        \\  demo: zig-out/bin/demo
+        \\entrypoints:
+        \\  default:
+        \\    library: zig-out/lib/libdemo{ext}
+        \\    build: zig build -Doptimize=ReleaseFast
+        \\scripts:
+        \\  build: zig build -Doptimize=ReleaseFast
+        \\libs:
+        \\  sib:
+        \\    source: github
+        \\    repo: acme/mono
+        \\    subdir: packages/sib
+        \\    version: "^0.1.0"
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "packages/sib/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: sib
+        \\  version: 0.1.0
+        \\  standalone: false
+        \\  license: Apache-2.0
+        \\libs:
+        \\  extdep:
+        \\    source: github
+        \\    repo: other/ext
+        \\    rev: "1111111111111111111111111111111111111111"
+        \\
+        ,
+    });
+
+    var res_opt = try synthesizeFromMonorepoClosure(a, tmp_abs, "packages/app", "acme/mono");
+    try std.testing.expect(res_opt != null);
+    defer res_opt.?.deinit(a);
+    const m = &res_opt.?.manifest.?;
+    try std.testing.expectEqualStrings("demo-app", m.name);
+    try std.testing.expectEqualStrings("packages/app/zig-out/bin/demo", m.bin.get("demo").?);
+    try std.testing.expectEqual(@as(usize, 1), m.deps.items.len);
+    try std.testing.expectEqualStrings("extdep", m.deps.items[0].name);
+
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, root_dir: []const u8) !void {
+            const pref = try prefixClosureRelPathAlloc(alloc, "packages/app", "zig-out/bin/demo");
+            alloc.free(pref);
+            const raw_bc: manifest.BuildCommand = .{ .shell = @constCast("zig build") };
+            var wrapped_bc = try wrapBuildCommandInSubdir(alloc, "packages/app", &raw_bc);
+            wrapped_bc.deinit(alloc);
+            const raw_bs: manifest.BuildSpec = .{ .direct = raw_bc };
+            var wrapped_bs = try wrapBuildSpecInSubdir(alloc, "packages/app", &raw_bs);
+            wrapped_bs.deinit(alloc);
+            var r = try synthesizeFromMonorepoClosure(alloc, root_dir, "packages/app", "acme/mono");
+            if (r) |*ad| ad.deinit(alloc);
+        }
+    }.body, .{tmp_abs});
+    try std.testing.expect(runs >= 4);
 }

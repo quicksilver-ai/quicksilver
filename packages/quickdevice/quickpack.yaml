@@ -9,6 +9,9 @@ package:
   cli: quickdevice
   description: "Hardware Capability Probe, Device Profile YAML/JSON Schema, Recipe Target Matcher & C11 ABI for Quicksilver"
 
+bin:
+  quickdevice: zig-out/bin/quickdevice
+
 entrypoints:
   default:
     library: zig-out/lib/libquickdevice{ext}
@@ -16,5 +19,6 @@ entrypoints:
     build: zig build -Doptimize=ReleaseFast
 
 scripts:
+  build: zig build -Doptimize=ReleaseFast
   cli: zig build cli -Doptimize=ReleaseFast
   test: zig build test

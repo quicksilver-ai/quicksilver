@@ -28,7 +28,7 @@ pub const MANIFEST_ROOT_KEYS = [_][]const u8{
     "endpoints", "entrypoints", "bin",      "scripts",
 } ++ DepKind.SECTION_KEYS ++ [_][]const u8{"dependencies"};
 pub const PACKAGE_KEYS = [_][]const u8{
-    "name", "version", "description", "license", "publish", "kind", "header", "language", "cli", "tag_prefix",
+    "name", "version", "description", "license", "publish", "standalone", "kind", "header", "language", "cli", "tag_prefix",
 };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
 pub const DEP_KEYS = [_][]const u8{
@@ -1445,6 +1445,7 @@ pub const Manifest = struct {
     package_header: ?[]u8 = null,
     tag_prefix: ?[]u8 = null,
     publishable: bool = true,
+    standalone: bool = true,
     description: ?[]u8 = null,
     license: ?[]u8 = null,
     license_policy: ?license.LicensePolicy = null,
@@ -1659,6 +1660,9 @@ pub const Manifest = struct {
         } else if (root_map.getOptionalBool("publish", null) catch return error.InvalidManifest) |pb| {
             m.publishable = pb;
         }
+        if (pkg_map.getOptionalBool("standalone", null) catch return error.InvalidManifest) |st| {
+            m.standalone = st;
+        }
         if (pkg_map.getOptionalString("description", null) catch return error.InvalidManifest) |d| {
             m.description = try allocator.dupe(u8, d);
         }
@@ -1804,6 +1808,9 @@ pub const Manifest = struct {
             try w.writeAll("  license: ");
             try qsyaml.writeScalar(w, l);
             try w.writeByte('\n');
+        }
+        if (!self.standalone) {
+            try w.writeAll("  standalone: false\n");
         }
 
         if (self.license_policy) |*lp| {
@@ -2416,7 +2423,10 @@ fn isBackendFilesSection(section: []const u8) bool {
 
 fn isKnownQpkPathsSection(section: []const u8) bool {
     if (isBackendFilesSection(section)) return true;
-    return std.mem.eql(u8, section, "qpk_packages") or std.mem.eql(u8, section, "qpk_archive");
+    return std.mem.eql(u8, section, "qpk_packages") or
+        std.mem.eql(u8, section, "qpk_archive") or
+        std.mem.eql(u8, section, "qsrv_files") or
+        std.mem.eql(u8, section, "quickdevice_files");
 }
 
 fn validateQpkPathsSectionCount(raw: []const u8, section: []const u8) ?usize {
@@ -2506,6 +2516,8 @@ pub const metal_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_pat
 pub const cuda_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "cuda_files");
 pub const hip_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "hip_files");
 pub const rdna4_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "rdna4_files");
+pub const qsrv_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "qsrv_files");
+pub const quickdevice_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "quickdevice_files");
 
 pub fn backendFilesForKind(kind: backend_catalog.Kind) []const []const u8 {
     return switch (kind) {

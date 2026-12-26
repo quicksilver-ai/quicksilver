@@ -30,7 +30,13 @@ Then use the installed folder in your `build.zig.zon`:
 
 The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
 
-This gives you the Zig package. To get the command `quickdevice`, build it as [Commands](#commands) shows: `qpk install quickdevice` fails today ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)).
+This gives you the Zig package. To install the `quickdevice` command directly with `qpk`, run:
+
+```sh
+qpk install quickdevice
+```
+
+Or build it from the repository as [Commands](#commands) shows.
 
 ## Commands
 

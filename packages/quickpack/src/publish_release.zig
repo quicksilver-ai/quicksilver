@@ -1304,9 +1304,11 @@ fn verifyQpkPathsClosurePresentInArchive(
         } else if (std.mem.eql(u8, sec, "metal_files") or
             std.mem.eql(u8, sec, "cuda_files") or
             std.mem.eql(u8, sec, "hip_files") or
-            std.mem.eql(u8, sec, "rdna4_files"))
+            std.mem.eql(u8, sec, "rdna4_files") or
+            std.mem.eql(u8, sec, "qsrv_files") or
+            std.mem.eql(u8, sec, "quickdevice_files"))
         {
-            // Valid backend file-list sections ignored by source-archive closure check.
+            // Valid file-list sections ignored by source-archive closure check.
         } else {
             std.debug.print("qpk publish: unknown section '{s}' in scripts/qpk-paths.tsv\n", .{sec});
             return error.InvalidAsset;

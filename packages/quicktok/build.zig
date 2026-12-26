@@ -14,7 +14,7 @@ pub const MISSING_ADAPTER_MSG = "mlx_serve_text adapter not fetched; run scripts
 pub const OUT_OF_DATE_ADAPTER_MSG = "mlx_serve_text adapter is out of date; run scripts/quicktok/fetch-adapter.sh";
 
 pub const VERIFIED_LOCK_STAMP = ".verified.lock";
-const STAGED_LIB_SUFFIX = ".quickpack/libs/mlx_serve_text";
+const STAGED_LIB_SUFFIX = ".quickpack/quicktok/.quickpack/libs/mlx_serve_text";
 
 pub const AdapterExport = struct {
     name: []const u8,

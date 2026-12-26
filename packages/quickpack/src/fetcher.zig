@@ -81,6 +81,7 @@ pub const FetchError = error{
     UnsupportedTargetOs,
     UnsupportedEndpoint,
     ArchiveTooLarge,
+    NotStandalonePackage,
     StoreCorrupted,
     StoreMiss,
     InvalidReceipt,
@@ -1060,6 +1061,12 @@ pub const SelectedWeight = struct {
     is_transitive: bool = false,
 };
 
+pub const DepBuildBinding = struct {
+    env_key: []const u8,
+    abs_path: []const u8,
+    prepared_sha256: []const u8,
+};
+
 pub const InstallOptions = struct {
     /// Store slot name for `installDepWithOptions` (defaults to `dep.name`).
     store_name: ?[]const u8 = null,
@@ -1201,6 +1208,20 @@ pub const InstallOptions = struct {
     /// Internal: optional out-slot populated with the missing 64-hex digest on offline `StoreMiss`
     /// so `GraphResolver` can emit the full forward dependency chain without truncation.
     offline_miss_digest: ?*[64]u8 = null,
+    /// Transitive dependency `QPK_<KIND>_<UPPER>` paths + `prepared_sha256` digests exported to
+    /// `build_dep` and folded into `build_key`/`approval.digest` (#1784).
+    dep_build_env: []const DepBuildBinding = &.{},
+    /// Internal: defer `run_builds` / `request` when the package declares transitive deps so
+    /// `GraphResolver` builds it in post-order after transitive deps are materialized.
+    defer_build_for_transitive_deps: bool = false,
+    /// Internal: set to `true` when `installDepWithOptions` deferred a build for post-order.
+    deferred_build_out: ?*bool = null,
+    /// Internal: reuse `final_install_rel` directly as the already-verified prepared tree when
+    /// executing a deferred post-order build (zero re-fetch in both local and shared-store mode).
+    reuse_existing_prepared_tree: bool = false,
+    /// When true (standalone `qpk install <spec>`), refuse monorepo subdirs that have no
+    /// `quickpack.yaml` instead of auto-adapting them (#1784).
+    require_standalone_manifest: bool = false,
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -3874,7 +3895,24 @@ pub fn installDepWithOptions(
         );
         return FetchError.LockFlagConflict;
     }
-    if (options.global_store) |gs| {
+    if (options.reuse_existing_prepared_tree) {
+        const locked_prep = options.locked_prepared_sha256 orelse return FetchError.IoFailed;
+        const locked_src = options.locked_source_sha256 orelse locked_prep;
+        var src_h = store.Dir.openPath(allocator, final_install_rel) catch |err| return hashMapErr(err);
+        defer src_h.close();
+        var dst_h = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+        defer dst_h.close();
+        _ = fsopen.cloneOrCopyTreeAt(allocator, src_h.fd, dst_h.fd, .{ .preserve_relative_symlinks = true }) catch |err| return hashMapFsErr(err);
+        cloned_from_src_store = true;
+        cloned_prepared_tree = true;
+        computed_pre_digest = locked_src;
+        resolved = try depNormalizedLocationAlloc(allocator, dep);
+        if (options.bound_commit) |bc| resolved_commit = try allocator.dupe(u8, bc);
+        if (options.bound_tag) |bt| resolved_tag = try allocator.dupe(u8, bt);
+        if (options.locked_archive_name) |lan| resolved_archive_name = try allocator.dupe(u8, lan);
+        resolved_archive_kind = options.locked_archive_kind;
+        if (options.locked_archive_sha256) |la| resolved_archive_sha256 = try allocator.dupe(u8, la);
+    } else if (options.global_store) |gs| {
         if (options.locked_prepared_sha256) |locked_prep| {
             if (options.locked_source_sha256) |locked_src| {
                 const archive_mode_changed = options.allow_resolution and dep.source == .github and
@@ -4617,18 +4655,32 @@ pub fn installDepWithOptions(
             resolved_adapter = try allocator.dupe(u8, la);
         }
     } else {
-        adapted_opt = adapter.detectAndSynthesize(
-            allocator,
-            io,
-            install_rel,
-            dep.name,
-            dep.kind,
-            overlay_ptr,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return FetchError.OutOfMemory,
-            error.PathEscape => return FetchError.PathEscape,
-            else => return FetchError.InvalidAdapter,
-        };
+        if (dep.files.items.len > 0 and dep.subdir != null and overlay_ptr == null) {
+            adapted_opt = adapter.synthesizeFromMonorepoClosure(
+                allocator,
+                install_rel,
+                dep.subdir.?,
+                dep.repo,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return FetchError.OutOfMemory,
+                error.PathEscape => return FetchError.PathEscape,
+                else => return FetchError.InvalidAdapter,
+            };
+        }
+        if (adapted_opt == null) {
+            adapted_opt = adapter.detectAndSynthesize(
+                allocator,
+                io,
+                install_rel,
+                dep.name,
+                dep.kind,
+                overlay_ptr,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return FetchError.OutOfMemory,
+                error.PathEscape => return FetchError.PathEscape,
+                else => return FetchError.InvalidAdapter,
+            };
+        }
         const adapted = &adapted_opt.?;
 
         // If the overlay specifies a local ABI shim file, read it from the project dir through
@@ -4690,6 +4742,31 @@ pub fn installDepWithOptions(
         nm
     else
         null;
+
+    // Refuse internal monorepo packages marked `standalone: false` (#1784).
+    if (effective_pkg_manifest) |pm| {
+        if (!pm.standalone) {
+            std.debug.print(
+                "qpk: package '{s}' is an internal monorepo package (standalone: false) and cannot be installed on its own\n",
+                .{pm.name},
+            );
+            return FetchError.NotStandalonePackage;
+        }
+    }
+    // On standalone `qpk install <spec>` for a monorepo subdir with no closure and no explicit
+    // adapter, refuse directories that lack `quickpack.yaml` instead of auto-adapting (#1784).
+    if (options.require_standalone_manifest and
+        dep.subdir != null and
+        dep.files.items.len == 0 and
+        dep.effectiveAdapter() == .none and
+        resolved_adapter != null)
+    {
+        std.debug.print(
+            "qpk: '{s}' has no quickpack.yaml and cannot be installed standalone; for Zig library source use `qpk add --kind lib <spec>` in a project\n",
+            .{dep.name},
+        );
+        return FetchError.NotStandalonePackage;
+    }
 
     // For non-git sources (`hf`, `url`, `path`), a declared `dep.version` range stays a
     // post-fetch check on the package's declared manifest version (M26). It can only refuse.
@@ -4800,11 +4877,22 @@ pub fn installDepWithOptions(
         }
     }
 
-    const effective_run_dep_build = options.run_builds and !skip_build_prebuilt;
+    const defer_build = (options.run_builds or options.request != null) and
+        !skip_build_prebuilt and
+        effective_build != null and
+        options.defer_build_for_transitive_deps and
+        effective_pkg_manifest != null and
+        effective_pkg_manifest.?.deps.items.len > 0;
+    if (defer_build) {
+        if (options.deferred_build_out) |slot| slot.* = true;
+    }
+
+    const effective_run_dep_build = options.run_builds and !skip_build_prebuilt and !defer_build;
     const ran_build = effective_build != null and effective_run_dep_build;
     var computed_build_key: ?[64]u8 = null;
     var built_hit_digest: ?[64]u8 = null;
-    if (effective_build) |bcmd| {
+    const active_build_cmd: ?manifest.BuildCommandView = if (defer_build) null else effective_build;
+    if (active_build_cmd) |bcmd| {
         const slot_name = options.store_name orelse dep.name;
         if (!effective_run_dep_build and !skip_build_prebuilt and options.report_skipped_builds and options.request == null) {
             std.debug.print("qpk: note: skipped build for '{s}' (--no-build); run `qpk install` to build\n", .{dep.name});
@@ -4819,8 +4907,13 @@ pub fn installDepWithOptions(
         );
         defer allocator.free(fallback_sec);
         const sec_key = options.section_key orelse fallback_sec;
-        // Single build-key owner (#1271 + #1272 + #1274): exact `qpk-build-v4` digest.
-        const token = approval.digestCommand(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
+        // Single build-key owner (#1271 + #1272 + #1274 + #1784): exact `qpk-build-v4` digest.
+        var dep_digests: std.ArrayListUnmanaged(approval.DepBuildDigest) = .empty;
+        defer dep_digests.deinit(allocator);
+        for (options.dep_build_env) |db| {
+            try dep_digests.append(allocator, .{ .env_key = db.env_key, .prepared_sha256 = db.prepared_sha256 });
+        }
+        const token = approval.digestCommandWithDeps(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items, dep_digests.items);
         computed_build_key = token;
 
         var cmd_disp_aw: std.Io.Writer.Allocating = .init(allocator);
@@ -4933,6 +5026,9 @@ pub fn installDepWithOptions(
                 if (overlay_ptr) |ov| {
                     var it = ov.env.iterator();
                     while (it.next()) |kv| try extra_env.append(allocator, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
+                }
+                for (options.dep_build_env) |db| {
+                    try extra_env.append(allocator, .{ .key = db.env_key, .value = db.abs_path });
                 }
                 switch (bcmd) {
                     .shell => |cmd_str| try tools.runVoid(allocator, io, .build_dep, .{
@@ -5506,6 +5602,7 @@ const GraphResolver = struct {
     // Per-walk mutable state (cleared on each restart walk):
     walk_lock: manifest.Lockfile,
     frames: std.ArrayListUnmanaged(Frame) = .empty,
+    deferred_builds: std.ArrayListUnmanaged(DeferredBuild) = .empty,
     resolved_nodes: std.StringArrayHashMapUnmanaged(ResolvedNode) = .empty,
     tier_c: CommitMap = .empty,
     live_edges: std.ArrayListUnmanaged(LiveEdge) = .empty,
@@ -5513,6 +5610,38 @@ const GraphResolver = struct {
     conflict_groups: std.StringArrayHashMapUnmanaged(void) = .empty,
     installed_count: usize = 0,
     needs_escalation: bool = false,
+
+    const DeferredChildRef = struct {
+        kind: manifest.DepKind,
+        name: []u8,
+
+        fn deinit(self: *DeferredChildRef, a: Allocator) void {
+            a.free(self.name);
+        }
+    };
+
+    const DeferredBuild = struct {
+        dep: manifest.DepSpec,
+        slot_name: []u8,
+        bound_commit: ?[]u8 = null,
+        bound_fetch_ref: ?[]u8 = null,
+        bound_tag: ?[]u8 = null,
+        prepared_sha256: [64]u8,
+        source_sha256: [64]u8,
+        adapter: ?[]u8 = null,
+        children: std.ArrayListUnmanaged(DeferredChildRef) = .empty,
+
+        fn deinit(self: *DeferredBuild, a: Allocator) void {
+            self.dep.deinit(a);
+            a.free(self.slot_name);
+            if (self.bound_commit) |s| a.free(s);
+            if (self.bound_fetch_ref) |s| a.free(s);
+            if (self.bound_tag) |s| a.free(s);
+            if (self.adapter) |s| a.free(s);
+            for (self.children.items) |*c| c.deinit(a);
+            self.children.deinit(a);
+        }
+    };
 
     fn gitListings(self: *GraphResolver) *GitListingCache {
         return self.options.git_listings orelse &self.owned_git_listings;
@@ -5532,6 +5661,8 @@ const GraphResolver = struct {
         self.walk_lock = manifest.Lockfile.init(a);
         for (self.frames.items) |*frame| frame.project.deinit();
         self.frames.clearRetainingCapacity();
+        for (self.deferred_builds.items) |*db| db.deinit(a);
+        self.deferred_builds.clearRetainingCapacity();
         var nit = self.resolved_nodes.iterator();
         while (nit.next()) |kv| {
             a.free(kv.key_ptr.*);
@@ -5555,6 +5686,7 @@ const GraphResolver = struct {
         self.clearWalkState();
         self.walk_lock.deinit();
         self.frames.deinit(a);
+        self.deferred_builds.deinit(a);
         self.resolved_nodes.deinit(a);
         self.live_edges.deinit(a);
         self.conflicts.deinit(a);
@@ -6304,6 +6436,7 @@ const GraphResolver = struct {
         var manifest_store_root: []const u8 = self.options.store_root;
         var manifest_pkg_name: []const u8 = key;
         var offline_miss_digest: [64]u8 = @splat('0');
+        var deferred_build = false;
 
         if (use_walk_cache) {
             const cache_root = try self.ensureStagedCacheRoot();
@@ -6374,6 +6507,7 @@ const GraphResolver = struct {
                     .section_build_mode = self.options.section_build_mode,
                     .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
+                    .require_standalone_manifest = self.options.require_standalone_manifest and !is_transitive,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
                     return err;
@@ -6480,6 +6614,9 @@ const GraphResolver = struct {
                     .section_build_mode = self.options.section_build_mode,
                     .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
+                    .defer_build_for_transitive_deps = true,
+                    .deferred_build_out = &deferred_build,
+                    .require_standalone_manifest = self.options.require_standalone_manifest and !is_transitive,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
                     return err;
@@ -6608,11 +6745,179 @@ const GraphResolver = struct {
         };
         if (child_manifest_opt) |*child_m| {
             errdefer child_m.deinit();
+            if (deferred_build and child_m.deps.items.len > 0) {
+                const prep_hex = blk_ph: {
+                    if (self.walk_lock.findEntry(key_owned)) |we| {
+                        const raw_dig = we.prepared_sha256 orelse we.sha256;
+                        const td = manifest.parseTreeDigest(raw_dig) catch return FetchError.InvalidTransitiveManifest;
+                        break :blk_ph td.hex[0..64].*;
+                    }
+                    break :blk_ph @as([64]u8, @splat('0'));
+                };
+                const src_hex = blk_sh: {
+                    if (self.walk_lock.findEntry(key_owned)) |we| {
+                        if (we.source_sha256) |ss| {
+                            const td = manifest.parseTreeDigest(ss) catch return FetchError.InvalidTransitiveManifest;
+                            break :blk_sh td.hex[0..64].*;
+                        }
+                    }
+                    break :blk_sh prep_hex;
+                };
+                var db: GraphResolver.DeferredBuild = .{
+                    .dep = try dep.clone(a),
+                    .slot_name = try a.dupe(u8, key_owned),
+                    .bound_commit = if (bound.commit) |bc| try a.dupe(u8, bc) else null,
+                    .bound_fetch_ref = if (bound.fetch_ref) |br| try a.dupe(u8, br) else null,
+                    .bound_tag = if (bound.tag) |bt| try a.dupe(u8, bt) else null,
+                    .prepared_sha256 = prep_hex,
+                    .source_sha256 = src_hex,
+                    .adapter = if (child_adapter_kind) |ak| try a.dupe(u8, ak) else null,
+                };
+                errdefer db.deinit(a);
+                for (child_m.deps.items) |*cd| {
+                    if (!cd.matchesEndpoint(self.active_endpoint)) continue;
+                    try db.children.append(a, .{
+                        .kind = cd.kind,
+                        .name = try a.dupe(u8, cd.name),
+                    });
+                }
+                try self.deferred_builds.append(a, db);
+            }
             try self.frames.append(a, .{
                 .project = child_m.*,
                 .parent = key_owned,
                 .parent_slot_key = slot_key,
             });
+        }
+    }
+
+    fn runDeferredBuilds(self: *GraphResolver) FetchError!void {
+        const a = self.allocator;
+        if (self.deferred_builds.items.len == 0) return;
+
+        // Build in reverse discovery order (leaves before parents) so every transitive dep is
+        // already materialized (and built, if it had its own build) in `self.options.store_root`.
+        var idx = self.deferred_builds.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const db = &self.deferred_builds.items[idx];
+            var owned_keys: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (owned_keys.items) |s| a.free(s);
+                owned_keys.deinit(a);
+            }
+            var owned_paths: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (owned_paths.items) |s| a.free(s);
+                owned_paths.deinit(a);
+            }
+            var bindings: std.ArrayListUnmanaged(DepBuildBinding) = .empty;
+            defer bindings.deinit(a);
+
+            for (db.children.items) |ch| {
+                // Find the winning lock entry for this transitive child (owned by `db.slot_name`).
+                var matched_entry: ?*const manifest.LockEntry = null;
+                for (self.walk_lock.entries.items) |*we| {
+                    if (we.kind != ch.kind) continue;
+                    if (!std.mem.eql(u8, manifest.packageBaseName(we.name), ch.name)) continue;
+                    if (we.hasRequester(db.slot_name)) {
+                        matched_entry = we;
+                        break;
+                    }
+                }
+                if (matched_entry == null) {
+                    matched_entry = self.walk_lock.findEntry(ch.name);
+                }
+                const we = matched_entry orelse continue;
+                const pkg_rel = try store.packagePath(a, self.options.store_root, we.kind, we.name);
+                defer a.free(pkg_rel);
+                const pkg_abs = fsopen.canonicalPath(a, pkg_rel) catch |err| switch (err) {
+                    fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+                    fsopen.Error.IsSymlink, fsopen.Error.PathEscape => return FetchError.PathEscape,
+                    else => return FetchError.IoFailed,
+                };
+                errdefer a.free(pkg_abs);
+                try owned_paths.append(a, pkg_abs);
+
+                const up = try a.alloc(u8, ch.name.len);
+                defer a.free(up);
+                for (ch.name, 0..) |c, ci| {
+                    up[ci] = if (c == '-' or c == '.') '_' else std.ascii.toUpper(c);
+                }
+                const env_key = try std.fmt.allocPrint(a, "{s}{s}", .{ ch.kind.envPrefix(), up });
+                errdefer a.free(env_key);
+                try owned_keys.append(a, env_key);
+
+                const prep_str = we.prepared_sha256 orelse we.sha256;
+                try bindings.append(a, .{
+                    .env_key = env_key,
+                    .abs_path = pkg_abs,
+                    .prepared_sha256 = prep_str,
+                });
+            }
+            std.mem.sort(DepBuildBinding, bindings.items, {}, struct {
+                fn lessThan(_: void, x: DepBuildBinding, y: DepBuildBinding) bool {
+                    return std.mem.lessThan(u8, x.env_key, y.env_key);
+                }
+            }.lessThan);
+
+            var built_ent = try installDepWithOptions(a, self.io, &db.dep, self.active_endpoint, .{
+                .store_name = db.slot_name,
+                .bound_commit = db.bound_commit,
+                .bound_fetch_ref = db.bound_fetch_ref,
+                .bound_tag = db.bound_tag,
+                .allow_update = self.options.allow_update,
+                .allow_resolution = false,
+                .expected_fingerprint = self.options.expected_fingerprint,
+                .hf_api_base = self.options.hf_api_base,
+                .hf_partial_dir = self.options.hf_partial_dir,
+                .lock_fd = self.options.lock_fd,
+                .store_root = self.options.store_root,
+                .run_builds = self.options.run_builds,
+                .report_skipped_builds = self.options.report_skipped_builds,
+                .approval_remedy = self.options.approval_remedy,
+                .approval_remedy_global = self.options.approval_remedy_global,
+                .approval_remedy_update = self.options.approval_remedy_update,
+                .explicit_allow_builds = self.options.explicit_allow_builds,
+                .any_ran_build = self.options.any_ran_build,
+                .prompt_approval = self.options.prompt_approval,
+                .enforce_approval = self.options.enforce_approval,
+                .request = self.options.request,
+                .target_triple = self.options.target_triple,
+                .section_key = self.options.section_key,
+                .sort_lists = self.options.sort_lists,
+                .inputs_digest = self.options.inputs_digest,
+                .tool_env = self.options.tool_env,
+                .home_env = self.options.home_env,
+                .build_path = self.options.build_path,
+                .git_listings = self.gitListings(),
+                .hf_revisions = self.hfRevisions(),
+                .release_listings = self.releaseListings(),
+                .rebuild = self.options.rebuild,
+                .global_store = self.options.global_store,
+                .offline = self.options.offline,
+                .stage_receipt = self.options.stage_receipt,
+                .clone_mode_reported = self.options.clone_mode_reported,
+                .rebuilt_refreshes = self.options.rebuilt_refreshes,
+                .locked_prepared_sha256 = db.prepared_sha256,
+                .locked_source_sha256 = db.source_sha256,
+                .locked_adapter = db.adapter,
+                .github_api_url = self.options.github_api_url,
+                .from_source = self.options.from_source,
+                .prebuilt_host = self.options.prebuilt_host,
+                .section_build_mode = self.options.section_build_mode,
+                .dep_build_env = bindings.items,
+                .defer_build_for_transitive_deps = false,
+                .reuse_existing_prepared_tree = true,
+            });
+            defer built_ent.deinit(a);
+
+            if (self.walk_lock.findEntryMut(db.slot_name)) |existing_le| {
+                const new_sha = try a.dupe(u8, built_ent.sha256);
+                a.free(existing_le.sha256);
+                existing_le.sha256 = new_sha;
+                existing_le.built = built_ent.built;
+            }
         }
     }
 
@@ -6675,6 +6980,7 @@ const GraphResolver = struct {
         }
         std.mem.reverse(Frame, self.frames.items);
         try self.drain();
+        try self.runDeferredBuilds();
     }
 
     /// Checks whether `commit` satisfies EVERY live edge of `group` in the just-completed walk.
@@ -11874,5 +12180,142 @@ test "error-path: openGenerationWrite, openGenerationRead, recoverProject, recon
             try verifyFrozenSectionReleasePins(a, io_h, &empty_sec, .{ .os = "macos", .arch = "arm64", .backend = "cpu" }, false, null, .{});
         }
     }.runAll, .{io});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: GraphResolver.runDeferredBuilds" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(tmp_root);
+
+    // Parent package depends on child library `helper` and uses `$QPK_LIB_HELPER` in its build command.
+    try tmp.dir.createDirPath(io, "child_pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "child_pkg/data.txt", .data = "from-child\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "child_pkg/quickpack.yaml",
+        .data = "package:\n  name: helper\n  version: 0.1.0\n  license: Apache-2.0\n",
+    });
+    const child_rel = try std.fmt.allocPrint(a, "{s}/child_pkg", .{tmp_root});
+    defer a.free(child_rel);
+    const child_abs = try fsopen.canonicalPath(a, child_rel);
+    defer a.free(child_abs);
+    try tmp.dir.createDirPath(io, "parent_pkg");
+    const parent_yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: parent
+        \\  version: 0.1.0
+        \\  license: Apache-2.0
+        \\scripts:
+        \\  build: test -f "$QPK_LIB_HELPER/data.txt"
+        \\libs:
+        \\  helper:
+        \\    source: path
+        \\    path: {s}
+        \\
+    , .{child_abs});
+    defer a.free(parent_yaml);
+    try tmp.dir.writeFile(io, .{ .sub_path = "parent_pkg/quickpack.yaml", .data = parent_yaml });
+
+    const parent_rel = try std.fmt.allocPrint(a, "{s}/parent_pkg", .{tmp_root});
+    defer a.free(parent_rel);
+    const root_yaml = try std.fmt.allocPrint(a,
+        \\package:
+        \\  name: root-app
+        \\  version: 0.1.0
+        \\libs:
+        \\  parent:
+        \\    source: path
+        \\    path: {s}
+        \\
+    , .{parent_rel});
+    defer a.free(root_yaml);
+    var root_m = try manifest.Manifest.parseFromYaml(a, root_yaml);
+    defer root_m.deinit();
+
+    const store_rel = try std.fmt.allocPrint(a, "{s}/store", .{tmp_root});
+    defer a.free(store_rel);
+
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    const res = try runGraphResolution(a, io, &root_m, &lf, &.{}, &.{}, "cpu", .{
+        .store_root = store_rel,
+        .run_builds = true,
+        .explicit_allow_builds = true,
+        .enforce_approval = false,
+        .allow_resolution = true,
+        .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+    });
+    try std.testing.expect(res.installed_count >= 2);
+
+    // OOM check on `GraphResolver.runDeferredBuilds` with one populated deferred build + child binding.
+    const qsgate = @import("qsgate");
+    const runs = try qsgate.run(struct {
+        fn body(alloc: Allocator, io_h: std.Io, rm: *const manifest.Manifest, sr: []const u8) !void {
+            var resolver: GraphResolver = .{
+                .allocator = alloc,
+                .io = io_h,
+                .root_manifest = rm,
+                .active_endpoint = "cpu",
+                .options = .{
+                    .store_root = sr,
+                    .run_builds = false,
+                    .enforce_approval = false,
+                    .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+                },
+                .snapshot = manifest.Lockfile.init(alloc),
+                .walk_filter = &.{},
+                .update_filter = &.{},
+                .walk_lock = manifest.Lockfile.init(alloc),
+            };
+            defer resolver.deinit();
+            {
+                const ce_name = try alloc.dupe(u8, "helper");
+                errdefer alloc.free(ce_name);
+                const ce_res = try alloc.dupe(u8, "path:child");
+                errdefer alloc.free(ce_res);
+                const ce_sha = try alloc.dupe(u8, "sha256-tree-v2:0000000000000000000000000000000000000000000000000000000000000000");
+                errdefer alloc.free(ce_sha);
+                try resolver.walk_lock.entries.append(alloc, .{
+                    .name = ce_name,
+                    .kind = .lib,
+                    .source = .path,
+                    .resolved = ce_res,
+                    .sha256 = ce_sha,
+                });
+            }
+
+            {
+                var db: GraphResolver.DeferredBuild = blk_db: {
+                    var db_dep = try rm.deps.items[0].clone(alloc);
+                    errdefer db_dep.deinit(alloc);
+                    const db_slot = try alloc.dupe(u8, "parent");
+                    errdefer alloc.free(db_slot);
+                    break :blk_db .{
+                        .dep = db_dep,
+                        .slot_name = db_slot,
+                        .prepared_sha256 = @splat('0'),
+                        .source_sha256 = @splat('0'),
+                    };
+                };
+                errdefer db.deinit(alloc);
+                {
+                    const ch_name = try alloc.dupe(u8, "helper");
+                    errdefer alloc.free(ch_name);
+                    try db.children.append(alloc, .{
+                        .kind = .lib,
+                        .name = ch_name,
+                    });
+                }
+                try resolver.deferred_builds.append(alloc, db);
+            }
+            if (resolver.runDeferredBuilds()) {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+        }
+    }.body, .{ io, &root_m, store_rel });
     try std.testing.expect(runs >= 2);
 }

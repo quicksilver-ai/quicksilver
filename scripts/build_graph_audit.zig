@@ -2100,11 +2100,119 @@ const RenderedBackendSection = struct {
     paths: []const []const u8,
 };
 
+fn collapsePackageClosureEntry(col: *QpkPathsCollector, rel: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, rel, "LICENSE") or std.mem.eql(u8, rel, "THIRD-PARTY-MLX.txt")) return rel;
+    if (std.mem.eql(u8, rel, "recipes") or std.mem.startsWith(u8, rel, "recipes/")) return "recipes";
+    if (std.mem.startsWith(u8, rel, "packages/backends/")) {
+        const rest = rel["packages/backends/".len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        if (slash == 0) return null;
+        return rel[0 .. "packages/backends/".len + slash];
+    }
+    if (std.mem.startsWith(u8, rel, "packages/groups/")) {
+        const rest = rel["packages/groups/".len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        if (slash == 0) return null;
+        return rel[0 .. "packages/groups/".len + slash];
+    }
+    if (std.mem.startsWith(u8, rel, "packages/")) {
+        const rest = rel["packages/".len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        if (slash == 0) return null;
+        return rel[0 .. "packages/".len + slash];
+    }
+    if (std.mem.startsWith(u8, rel, "scripts/") and rel.len > "scripts/".len) {
+        return rel;
+    }
+    col.failf("qpk-paths: package closure path '{s}' is outside {{packages, recipes, scripts, LICENSE, THIRD-PARTY-MLX.txt}}", .{rel});
+    return null;
+}
+
+/// Derives the complete same-commit repository file closure for a standalone package
+/// (`packages/<pkg>/build.zig.zon`) by walking its transitive `.zon` path dependencies
+/// AND scanning every visited package's `build.zig` AST for `"../..."` relative sibling
+/// / repo-root paths (excluding runtime `.quickpack/` adapter staging dirs).
+fn collectPackageClosureFiles(
+    col: *QpkPathsCollector,
+    start_zon_rel: []const u8,
+) [][]const u8 {
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    collectZonClosure(col, start_zon_rel, true, false, &set);
+
+    var scanned_builds: std.StringHashMapUnmanaged(void) = .empty;
+    var progress = true;
+    while (progress) {
+        progress = false;
+        const snapshot = sortUniqueStrings(col.arena, &set);
+        for (snapshot) |dir_rel| {
+            if (!std.mem.startsWith(u8, dir_rel, "packages/")) continue;
+            if (scanned_builds.contains(dir_rel)) continue;
+            scanned_builds.put(col.arena, dir_rel, {}) catch @panic("OOM");
+
+            const bz_rel = std.fmt.allocPrint(col.arena, "{s}/build.zig", .{dir_rel}) catch @panic("OOM");
+            const real_bz = col.canonicalizeCachePath(col.b.root, bz_rel) orelse continue;
+            if (!pathIsInside(real_bz, col.repo_root_real)) continue;
+            const bytes = std.Io.Dir.cwd().readFileAlloc(col.io, real_bz, col.arena, .limited(2 * 1024 * 1024)) catch {
+                col.failf("qpk-paths: failed to read '{s}'", .{bz_rel});
+                continue;
+            };
+            const bytes_z = col.arena.dupeSentinel(u8, bytes, 0) catch @panic("OOM");
+            var ast = std.zig.Ast.parse(col.arena, bytes_z, .{ .mode = .zig }) catch @panic("OOM");
+            defer ast.deinit(col.arena);
+            if (ast.errors.len > 0) {
+                col.failf("qpk-paths: AST parse error in '{s}'", .{bz_rel});
+                continue;
+            }
+            const tok_tags = ast.tokens.items(.tag);
+            for (tok_tags, 0..) |tag, ti| {
+                if (tag != .string_literal) continue;
+                const lit_slice = ast.tokenSlice(@intCast(ti));
+                const parsed = std.zig.string_literal.parseAlloc(col.arena, lit_slice) catch continue;
+                if (!std.mem.startsWith(u8, parsed, "../")) continue;
+                const norm = normalizeJoinedRelPath(col.arena, dir_rel, parsed) orelse {
+                    col.failf("qpk-paths: relative path '{s}' in '{s}' escapes repo root", .{ parsed, bz_rel });
+                    continue;
+                };
+                if (std.mem.eql(u8, norm, ".quickpack") or std.mem.startsWith(u8, norm, ".quickpack/")) continue;
+                const real_target = col.canonicalizeCachePath(col.b.root, norm) orelse {
+                    col.failf("qpk-paths: missing relative target '{s}' referenced by '{s}'", .{ norm, bz_rel });
+                    continue;
+                };
+                if (!pathIsInside(real_target, col.repo_root_real)) {
+                    col.failf("qpk-paths: target '{s}' in '{s}' escapes repo root", .{ norm, bz_rel });
+                    continue;
+                }
+                const collapsed = collapsePackageClosureEntry(col, norm) orelse continue;
+                if (!set.contains(collapsed)) {
+                    set.put(col.arena, collapsed, {}) catch @panic("OOM");
+                    progress = true;
+                    if (std.mem.startsWith(u8, collapsed, "packages/")) {
+                        const child_zon = std.fmt.allocPrint(col.arena, "{s}/build.zig.zon", .{collapsed}) catch @panic("OOM");
+                        if (col.canonicalizeCachePath(col.b.root, child_zon) != null) {
+                            collectZonClosure(col, child_zon, false, false, &set);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for ([_][]const u8{ "LICENSE", "THIRD-PARTY-MLX.txt" }) |fixed| {
+        if (col.canonicalizeCachePath(col.b.root, fixed) == null) {
+            col.failf("qpk-paths: missing fixed root license file '{s}'", .{fixed});
+        }
+        set.put(col.arena, fixed, {}) catch @panic("OOM");
+    }
+    return collapseNestedAndSort(col.arena, &set);
+}
+
 fn renderQpkPathsTsv(
     arena: std.mem.Allocator,
     backend_sections: []const RenderedBackendSection,
     qpk_packages: []const []const u8,
     qpk_archive: []const []const u8,
+    qsrv_files: []const []const u8,
+    quickdevice_files: []const []const u8,
 ) []const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     out.appendSlice(arena,
@@ -2128,6 +2236,16 @@ fn renderQpkPathsTsv(
     }
     for (qpk_archive) |p| {
         out.appendSlice(arena, "qpk_archive\t") catch @panic("OOM");
+        out.appendSlice(arena, p) catch @panic("OOM");
+        out.append(arena, '\n') catch @panic("OOM");
+    }
+    for (qsrv_files) |p| {
+        out.appendSlice(arena, "qsrv_files\t") catch @panic("OOM");
+        out.appendSlice(arena, p) catch @panic("OOM");
+        out.append(arena, '\n') catch @panic("OOM");
+    }
+    for (quickdevice_files) |p| {
+        out.appendSlice(arena, "quickdevice_files\t") catch @panic("OOM");
         out.appendSlice(arena, p) catch @panic("OOM");
         out.append(arena, '\n') catch @panic("OOM");
     }
@@ -2342,6 +2460,10 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
     }
     const qpk_archive = collapseNestedAndSort(b.allocator, &qpk_arch_set);
 
+    // Same-commit repository file closures for standalone CLI packages (`qsrv` and `quickdevice`, #1784).
+    const qsrv_files = collectPackageClosureFiles(&col, "packages/quickserve/build.zig.zon");
+    const quickdevice_files = collectPackageClosureFiles(&col, "packages/quickdevice/build.zig.zon");
+
     if (col.errors.items.len > 0) {
         const fail_step = formatErrorsAndFailStep(b, "qpk-paths audit failed:", col.errors.items);
         gen_step.dependOn(fail_step);
@@ -2349,7 +2471,7 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
         return;
     }
 
-    const rendered = renderQpkPathsTsv(b.allocator, backend_sections.items, qpk_packages, qpk_archive);
+    const rendered = renderQpkPathsTsv(b.allocator, backend_sections.items, qpk_packages, qpk_archive, qsrv_files, quickdevice_files);
 
     // Wire `qpk-paths-gen`: writes `scripts/qpk-paths.tsv` only when explicitly invoked.
     const wf = b.addWriteFiles();

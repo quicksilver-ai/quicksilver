@@ -15353,6 +15353,109 @@ test "quickpack.security: runParanoidScanWithWaivers pins text findings only, ne
     }
 }
 
+test "standalone (#1784): package.standalone: false and manifest-less standalone refusal vs lib add" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Parse and serialize `package.standalone: false` (default true omitted on serialize).
+    {
+        var m_def = try manifest.Manifest.parseFromYaml(a, "package:\n  name: ok\n  version: 0.1.0\n");
+        defer m_def.deinit();
+        try std.testing.expect(m_def.standalone);
+        const s_def = try m_def.serialize(a);
+        defer a.free(s_def);
+        try std.testing.expect(std.mem.indexOf(u8, s_def, "standalone:") == null);
+
+        var m_no = try manifest.Manifest.parseFromYaml(a, "package:\n  name: internal\n  version: 0.1.0\n  standalone: false\n");
+        defer m_no.deinit();
+        try std.testing.expect(!m_no.standalone);
+        const s_no = try m_no.serialize(a);
+        defer a.free(s_no);
+        try std.testing.expect(std.mem.indexOf(u8, s_no, "standalone: false") != null);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(tmp_root);
+
+    // 2. Non-standalone package (`standalone: false`) is refused on install.
+    try tmp.dir.createDirPath(io, "internal_pkg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "internal_pkg/quickpack.yaml",
+        .data = "package:\n  name: internal_pkg\n  version: 0.1.0\n  standalone: false\n",
+    });
+    const int_path = try std.fmt.allocPrint(a, "{s}/internal_pkg", .{tmp_root});
+    defer a.free(int_path);
+    const root_int_yaml = try std.fmt.allocPrint(a, "package:\n  name: app\n  version: 0.1.0\nlibs:\n  internal_pkg:\n    source: path\n    path: {s}\n", .{int_path});
+    defer a.free(root_int_yaml);
+    var m_int = try manifest.Manifest.parseFromYaml(a, root_int_yaml);
+    defer m_int.deinit();
+    const store_int = try std.fmt.allocPrint(a, "{s}/store_int", .{tmp_root});
+    defer a.free(store_int);
+    try std.testing.expectError(
+        fetcher.FetchError.NotStandalonePackage,
+        fetcher.installDepWithOptions(a, io, &m_int.deps.items[0], "cpu", .{
+            .store_root = store_int,
+            .run_builds = false,
+            .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+        }),
+    );
+
+    // 3. Manifest-less monorepo subdir is refused when `require_standalone_manifest = true`
+    //    (standalone `qpk install`), but allowed when `require_standalone_manifest = false` (`qpk add --kind lib`).
+    try tmp.dir.createDirPath(io, "zig_lib/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig_lib/build.zig", .data = "pub fn build() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig_lib/src/lib.zig", .data = "pub const x: u32 = 1;\n" });
+    const root_z_yaml = try std.fmt.allocPrint(a, "package:\n  name: app\n  version: 0.1.0\nlibs:\n  zig_lib:\n    source: path\n    path: {s}\n    subdir: zig_lib\n", .{tmp_root});
+    defer a.free(root_z_yaml);
+    var m_z = try manifest.Manifest.parseFromYaml(a, root_z_yaml);
+    defer m_z.deinit();
+    const store_z1 = try std.fmt.allocPrint(a, "{s}/store_z1", .{tmp_root});
+    defer a.free(store_z1);
+    try std.testing.expectError(
+        fetcher.FetchError.NotStandalonePackage,
+        fetcher.installDepWithOptions(a, io, &m_z.deps.items[0], "cpu", .{
+            .store_root = store_z1,
+            .run_builds = false,
+            .require_standalone_manifest = true,
+            .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+        }),
+    );
+    const store_z2 = try std.fmt.allocPrint(a, "{s}/store_z2", .{tmp_root});
+    defer a.free(store_z2);
+    var res_z2 = try fetcher.installDepWithOptions(a, io, &m_z.deps.items[0], "cpu", .{
+        .store_root = store_z2,
+        .run_builds = false,
+        .require_standalone_manifest = false,
+        .target_triple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" },
+    });
+    res_z2.deinit(a);
+
+    // 4. `approval.digestCommandWithDeps` matches `digestCommand` when empty and changes when
+    //    any transitive dep digest changes.
+    const approval = @import("approval.zig");
+    const hex_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const hex_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const hex_1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    const hex_2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    const cmd_v: manifest.BuildCommandView = .{ .shell = "zig build" };
+    const no_ov: ?*const adapter.AdapterOverlay = null;
+    const PatchStub = struct { path: []const u8, sha256: []const u8 };
+    const no_patches: []const PatchStub = &.{};
+    const d_plain = approval.digestCommand("/usr/bin", "quickserve", cmd_v, hex_a, hex_b, "github:a/b", "cpu", "cpu/linux/x86_64", no_ov, no_patches);
+    const d_empty = approval.digestCommandWithDeps("/usr/bin", "quickserve", cmd_v, hex_a, hex_b, "github:a/b", "cpu", "cpu/linux/x86_64", no_ov, no_patches, &.{});
+    try std.testing.expectEqualSlices(u8, &d_plain, &d_empty);
+    const d_dep1 = approval.digestCommandWithDeps("/usr/bin", "quickserve", cmd_v, hex_a, hex_b, "github:a/b", "cpu", "cpu/linux/x86_64", no_ov, no_patches, &.{
+        .{ .env_key = "QPK_LIB_MLX_SERVE_TEXT", .prepared_sha256 = hex_1 },
+    });
+    const d_dep2 = approval.digestCommandWithDeps("/usr/bin", "quickserve", cmd_v, hex_a, hex_b, "github:a/b", "cpu", "cpu/linux/x86_64", no_ov, no_patches, &.{
+        .{ .env_key = "QPK_LIB_MLX_SERVE_TEXT", .prepared_sha256 = hex_2 },
+    });
+    try std.testing.expect(!std.mem.eql(u8, &d_plain, &d_dep1));
+    try std.testing.expect(!std.mem.eql(u8, &d_dep1, &d_dep2));
+}
+
 test {
     _ = short_names_scan;
 }
