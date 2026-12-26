@@ -25,7 +25,6 @@ pub const Mode = enum {
     mxfp8,
     mxfp4,
     nvfp4,
-
     fn scaleDType(self: Mode, dtype: FloatDType) ext.DType {
         return if (self == .affine) dtype.toDType() else .uint8;
     }
@@ -66,7 +65,6 @@ pub const Plan = struct {
     /// `rhs` only: function constants 201 and 202.
     align_n: bool = false,
     align_k: bool = false,
-
     pub fn unit(self: *const Plan) metal_units.UnitId {
         if (self.call.mode == .affine) return if (self.use_nax) .kg_ops_mlx_all_quantized_nax else .kg_ops_mlx_all_quantized;
         return if (self.use_nax) .kg_ops_mlx_all_fp_quantized_nax else .kg_ops_mlx_all_fp_quantized;
@@ -284,7 +282,7 @@ pub fn encode(ctx: *root.Context, enc: *ext.Encoder, p: *const Plan, o: Operands
         fc.putBool(201, p.align_n) catch return ext.Error.InvalidShape;
         fc.putBool(202, p.align_k) catch return ext.Error.InvalidShape;
     }
-    const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(p.unit()).source, p.kernel_name.sliceZ(), .mlx_stock, &fc);
+    const pso = try root.precompiled_catalog.compileUnitFc(&ctx.pipelines, ctx.dev, .msl, metal_units.get(p.unit()).source, p.kernel_name.sliceZ(), .mlx_stock, &fc);
     const k: i32 = @intCast(c.k);
     const n: i32 = @intCast(c.n);
 

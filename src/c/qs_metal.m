@@ -875,6 +875,7 @@ static QsPrecompiledLibEntry* g_precompiled_libs = NULL;
 static int g_precompiled_lib_count = 0;
 static int g_precompiled_lib_cap = 0;
 static _Atomic uint64_t g_precompiled_miss_count = 0;
+static _Atomic uint8_t g_precompiled_miss_logged = 0;
 
 QS_HIDDEN int qs_precompiled_lang_ver_matches(uint32_t entry_lang_ver, uint32_t runtime_lang_ver) {
     return (entry_lang_ver != 0u && entry_lang_ver == runtime_lang_ver) ? 1 : 0;
@@ -903,6 +904,15 @@ QS_HIDDEN int qs_library_register_precompiled(
         if (g_precompiled_libs[i].lang_ver == lang_ver &&
             g_precompiled_libs[i].math_mode == (int32_t)math_mode &&
             memcmp(g_precompiled_libs[i].sha, source_sha256, CC_SHA256_DIGEST_LENGTH) == 0) {
+            // Identical payload re-registration (e.g. plugin init + host ensureRegistered)
+            // is a strict no-op: keep the existing pointer so g_precompiled_data_cache never
+            // loads a duplicate MTLLibrary and lookup order never changes.
+            if (g_precompiled_libs[i].len == metallib_len &&
+                (g_precompiled_libs[i].bytes == metallib_bytes ||
+                 memcmp(g_precompiled_libs[i].bytes, metallib_bytes, metallib_len) == 0)) {
+                pthread_mutex_unlock(&g_precompiled_mu);
+                return 0;
+            }
             g_precompiled_libs[i].bytes = metallib_bytes;
             g_precompiled_libs[i].len = metallib_len;
             pthread_mutex_unlock(&g_precompiled_mu);
@@ -1222,14 +1232,23 @@ QS_HIDDEN void* qs_pipeline_compile_with_sha(
             // BEFORE invoking runtime MSL Clang compilation (zero JIT on static shaders).
             const void* pre_bytes = NULL;
             size_t pre_len = 0;
+            int sha_matched_registered = 0;
+            uint32_t matched_lang_ver = 0;
+            int32_t matched_math_mode = 0;
             pthread_mutex_lock(&g_precompiled_mu);
             for (int i = 0; i < g_precompiled_lib_count; ++i) {
-                if (qs_precompiled_lang_ver_matches(g_precompiled_libs[i].lang_ver, (uint32_t)lang_ver) &&
-                    g_precompiled_libs[i].math_mode == (int32_t)math_mode &&
-                    memcmp(g_precompiled_libs[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
-                    pre_bytes = g_precompiled_libs[i].bytes;
-                    pre_len = g_precompiled_libs[i].len;
-                    break;
+                if (memcmp(g_precompiled_libs[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
+                    if (qs_precompiled_lang_ver_matches(g_precompiled_libs[i].lang_ver, (uint32_t)lang_ver) &&
+                        g_precompiled_libs[i].math_mode == (int32_t)math_mode) {
+                        pre_bytes = g_precompiled_libs[i].bytes;
+                        pre_len = g_precompiled_libs[i].len;
+                        break;
+                    }
+                    if (!sha_matched_registered) {
+                        sha_matched_registered = 1;
+                        matched_lang_ver = g_precompiled_libs[i].lang_ver;
+                        matched_math_mode = g_precompiled_libs[i].math_mode;
+                    }
                 }
             }
             pthread_mutex_unlock(&g_precompiled_mu);
@@ -1241,6 +1260,24 @@ QS_HIDDEN void* qs_pipeline_compile_with_sha(
             }
 
             if (lib == nil) {
+                // Catalog-free AOT miss backstop: if a runtime JIT compile's source SHA
+                // matches a registered precompiled entry (e.g. lang_ver/math_mode mismatch
+                // or a caller that bypassed precompiled_catalog), count and log it once.
+                if (sha_matched_registered) {
+                    uint64_t misses = qs_library_record_precompiled_miss();
+                    uint8_t expected = 0;
+                    if (atomic_compare_exchange_strong_explicit(
+                            &g_precompiled_miss_logged, &expected, 1,
+                            memory_order_acq_rel, memory_order_relaxed)) {
+                        fprintf(stderr,
+                            "[quicksilver] precompiled Metal unit missed AOT registry and fell back to JIT "
+                            "(fn=%s, req_lang=0x%x, req_mode=%d, reg_lang=0x%x, reg_mode=%d, misses=%llu); "
+                            "serving continues\n",
+                            fn_name, (unsigned)lang_ver, math_mode,
+                            (unsigned)matched_lang_ver, (int)matched_math_mode,
+                            (unsigned long long)misses);
+                    }
+                }
                 set_err(NULL);
                 record_runtime_compile(fn_name);
                 lib = compile_library_from_source(

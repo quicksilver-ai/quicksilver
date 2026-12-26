@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `mu` (MU-1) and its tests.
+//! Row family `mu` (MU-1, MU-3) and its tests.
 
 const metal_units = @import("metal_units");
 const root = @import("../root.zig");
@@ -16,7 +16,118 @@ pub const rows = [_]Row{
         .allow = &.{},
         .rule = .{ .no_embed_suffixes = &metal_units.METAL_SOURCE_SUFFIXES },
     },
+    .{
+        .id = "MU-3",
+        .added_by = "1644-pr2",
+        .scope = &.{ "src/", "packages/quickllm/", "packages/quickmlx/", "packages/qs_test_support/" },
+        .owners = &.{
+            .{ .path = "src/precompiled_catalog.zig" },
+            .{ .path = "src/device.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/tests.zig", .decl = "test:PipelineCache: getOrCompileBundleFc isolates distinct model constants and fails red without fc in cache key" },
+                .name = "getOrCompileBundleFc",
+                .count = 4,
+                .reason = "PipelineCache unit test on mock backend exercising getOrCompileBundleFc directly",
+                .remover = "none: PipelineCache self-test",
+            },
+            .{
+                .site = .{ .path = "src/tests.zig", .decl = "test:PipelineCache: getOrCompileBundleFc isolates distinct model constants and fails red without fc in cache key" },
+                .name = "getOrCompileBundle",
+                .count = 1,
+                .reason = "PipelineCache unit test on mock backend exercising getOrCompileBundle directly",
+                .remover = "none: PipelineCache self-test",
+            },
+            .{
+                .site = .{ .path = "src/tests.zig", .decl = "test:PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-on-bg QoS boost, and error-path OOM.BgCtx.run" },
+                .name = "getOrCompileStaticFcBackground",
+                .count = 1,
+                .reason = "PipelineCache single-flight unit test on mock backend",
+                .remover = "none: PipelineCache self-test",
+            },
+            .{
+                .site = .{ .path = "src/tests.zig", .decl = "test:PipelineCache single-flight: stampede, distinct keys, failure wakeup, fg-on-bg QoS boost, and error-path OOM.FgCtx.run" },
+                .name = "getOrCompileStaticFc",
+                .count = 1,
+                .reason = "PipelineCache single-flight unit test on mock backend",
+                .remover = "none: PipelineCache self-test",
+            },
+        },
+        .include_tests = true,
+        .rule = .{ .names_only_in_owners = .{
+            .names = &.{},
+            .method_calls = &.{
+                "getOrCompileStatic",
+                "getOrCompileStaticFc",
+                "getOrCompileStaticFcBackground",
+                "getOrCompileBundle",
+                "getOrCompileBundleFc",
+                "getOrCompileBundleFcBackground",
+            },
+        } },
+    },
 };
+
+test "live row MU-3: rejects direct static/bundle PipelineCache calls outside precompiled_catalog and device" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const expectSingleFinding = th.expectSingleFinding;
+    const findLiveRow = th.findLiveRow;
+    const a = std.testing.allocator;
+    var mu3 = findLiveRow("MU-3") orelse return error.MissingMu3Row;
+    mu3.allow = &.{};
+    const single = [_]zc.Row{mu3};
+
+    var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st.deinit(a);
+    var r: zc.Report = .{};
+    defer r.deinit(a);
+
+    // Owners pass.
+    try zc.rules.checkBytes(
+        a,
+        "src/precompiled_catalog.zig",
+        "fn ok(c: anytype, d: anytype, s: []const u8) !void { _ = try c.getOrCompileStaticFc(d, .msl, s, \"k\", .precise, &.none); }\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try zc.rules.checkBytes(
+        a,
+        "src/device.zig",
+        "fn ok(c: anytype, d: anytype, b: anytype) !void { _ = try c.getOrCompileBundle(d, b); }\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    // Callers using precompiled_catalog pass.
+    try zc.rules.checkBytes(
+        a,
+        "src/ops.zig",
+        "fn ok(c: anytype, d: anytype, b: anytype) !void { _ = try precompiled_catalog.compileUnitBundle(c, d, b); }\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    // Red-first: source passed via struct field `key.source` to `getOrCompileStatic` outside owner fails MU-3.
+    try zc.rules.checkBytes(
+        a,
+        "packages/quickmlx/src/stock_fused_qmm.zig",
+        "fn bad(ctx: anytype, key: anytype) !void { _ = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, key.source, key.name, key.math_mode); }\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try st.finalize(a, &single, NO_ALLOW, &r);
+    try expectSingleFinding(&r, "MU-3", 1, 66, "bad");
+}
 
 test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing non-Metal .tsv/.cu embeds" {
     const std = @import("std");

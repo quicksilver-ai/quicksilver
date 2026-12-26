@@ -693,3 +693,203 @@ pub fn expectsPrecompiled(source: []const u8, mode: MathMode) bool {
 pub fn supportsMode(id: UnitId, mode: MathMode) bool {
     return unitSupportsMode(get(id), mode);
 }
+
+fn isIdentChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+fn skipWsAndComments(src: []const u8, start: usize) usize {
+    var i = start;
+    while (i < src.len) {
+        if (src[i] == ' ' or src[i] == '\t' or src[i] == '\r') {
+            i += 1;
+        } else if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\n') {
+            i += 2;
+        } else if (src[i] == '\\' and i + 2 < src.len and src[i + 1] == '\r' and src[i + 2] == '\n') {
+            i += 3;
+        } else if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
+            if (i + 1 < src.len) i += 2 else i = src.len;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+fn parseDecU32(src: []const u8, start: usize) ?struct { val: u32, end: usize } {
+    var i = start;
+    if (i >= src.len or !std.ascii.isDigit(src[i])) return null;
+    var val: u32 = 0;
+    while (i < src.len and std.ascii.isDigit(src[i])) : (i += 1) {
+        val = std.math.mul(u32, val, 10) catch return null;
+        val = std.math.add(u32, val, @as(u32, src[i] - '0')) catch return null;
+    }
+    // Optional integer suffix (u/U/l/L)
+    while (i < src.len and (src[i] == 'u' or src[i] == 'U' or src[i] == 'l' or src[i] == 'L')) : (i += 1) {}
+    if (i < src.len and isIdentChar(src[i])) return null;
+    return .{ .val = val, .end = i };
+}
+
+fn isPrecededByDefined(expr: []const u8, pos: usize) bool {
+    // Walk backwards over spaces/tabs/comments and an optional '('.
+    var i = pos;
+    while (i > 0 and (expr[i - 1] == ' ' or expr[i - 1] == '\t')) : (i -= 1) {}
+    if (i > 0 and expr[i - 1] == '(') {
+        i -= 1;
+        while (i > 0 and (expr[i - 1] == ' ' or expr[i - 1] == '\t')) : (i -= 1) {}
+    }
+    const kw = "defined";
+    if (i < kw.len) return false;
+    if (!std.mem.eql(u8, expr[i - kw.len .. i], kw)) return false;
+    if (i > kw.len and isIdentChar(expr[i - kw.len - 1])) return false;
+    return true;
+}
+
+/// Returns true iff `expr` (the condition of a `#if` or `#elif` directive) contains any
+/// `__METAL_VERSION__` test that could evaluate differently between Metal 3.2 (`320`) and
+/// Metal 4.0+ (`>= 400`). Fail-closed: only `defined(__METAL_VERSION__)` and monotonic
+/// lower-bound checks satisfied by Metal 3.2 (`>= N` with `N <= 320`, `> N` with `N < 320`,
+/// or the symmetric `N <= __METAL_VERSION__` / `N < __METAL_VERSION__`) are accepted.
+fn directiveExprDiffersAbove320(expr: []const u8) bool {
+    const needle = "__METAL_VERSION__";
+    var scan: usize = 0;
+    while (std.mem.indexOfPos(u8, expr, scan, needle)) |pos| {
+        scan = pos + needle.len;
+        const left_ok = (pos == 0) or !isIdentChar(expr[pos - 1]);
+        const right_ok = (scan == expr.len) or !isIdentChar(expr[scan]);
+        if (!left_ok or !right_ok) continue;
+
+        if (isPrecededByDefined(expr, pos)) continue;
+
+        // Check right-hand form: `__METAL_VERSION__ >= N` (N <= 320) or `> N` (N < 320).
+        const r = skipWsAndComments(expr, scan);
+        if (r + 1 < expr.len and expr[r] == '>' and expr[r + 1] == '=') {
+            const ns = skipWsAndComments(expr, r + 2);
+            if (parseDecU32(expr, ns)) |num| {
+                if (num.val <= 320) continue;
+            }
+            return true;
+        }
+        if (r < expr.len and expr[r] == '>' and (r + 1 >= expr.len or expr[r + 1] != '>')) {
+            const ns = skipWsAndComments(expr, r + 1);
+            if (parseDecU32(expr, ns)) |num| {
+                if (num.val < 320) continue;
+            }
+            return true;
+        }
+
+        // Check left-hand form: `N <= __METAL_VERSION__` (N <= 320) or `N < __METAL_VERSION__` (N < 320).
+        var l = pos;
+        while (l > 0 and (expr[l - 1] == ' ' or expr[l - 1] == '\t')) : (l -= 1) {}
+        var op_strict_lt = false;
+        var op_le = false;
+        if (l >= 2 and expr[l - 2] == '<' and expr[l - 1] == '=') {
+            op_le = true;
+            l -= 2;
+        } else if (l >= 1 and expr[l - 1] == '<' and (l < 2 or expr[l - 2] != '<')) {
+            op_strict_lt = true;
+            l -= 1;
+        }
+        if (op_le or op_strict_lt) {
+            while (l > 0 and (expr[l - 1] == ' ' or expr[l - 1] == '\t')) : (l -= 1) {}
+            var num_end = l;
+            while (num_end > 0 and (expr[num_end - 1] == 'u' or expr[num_end - 1] == 'U' or expr[num_end - 1] == 'l' or expr[num_end - 1] == 'L')) : (num_end -= 1) {}
+            var num_start = num_end;
+            while (num_start > 0 and std.ascii.isDigit(expr[num_start - 1])) : (num_start -= 1) {}
+            if (num_start < num_end and (num_start == 0 or !isIdentChar(expr[num_start - 1]))) {
+                if (parseDecU32(expr, num_start)) |num| {
+                    if ((op_le and num.val <= 320) or (op_strict_lt and num.val < 320)) continue;
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+/// Returns true iff `source` contains any `#if` / `#elif` preprocessor guard on
+/// `__METAL_VERSION__` that evaluates differently between Metal 3.2 (`320`) and Metal 4.0+
+/// (`>= 400`). Used to guarantee that Metal 3.2 units produce identical semantics whether
+/// AOT-compiled at `-std=metal3.2` or JIT-compiled at a Metal 4.x device language version (#1644).
+pub fn hasMetalVersionGuardAbove320(source: []const u8) bool {
+    var i: usize = 0;
+    var at_line_start = true;
+    var in_block_comment = false;
+
+    while (i < source.len) {
+        if (in_block_comment) {
+            if (source[i] == '*' and i + 1 < source.len and source[i + 1] == '/') {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                if (source[i] == '\n') at_line_start = true;
+                i += 1;
+            }
+            continue;
+        }
+        if (source[i] == '/' and i + 1 < source.len and source[i + 1] == '*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if (source[i] == '/' and i + 1 < source.len and source[i + 1] == '/') {
+            while (i < source.len and source[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (source[i] == '\n') {
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        if (at_line_start and (source[i] == ' ' or source[i] == '\t' or source[i] == '\r')) {
+            i += 1;
+            continue;
+        }
+        if (at_line_start and source[i] == '#') {
+            at_line_start = false;
+            var d = skipWsAndComments(source, i + 1);
+            const kw_start = d;
+            while (d < source.len and std.ascii.isAlphabetic(source[d])) : (d += 1) {}
+            const kw = source[kw_start..d];
+            // Advance to end of logical preprocessor line (joining backslash-newline continuations).
+            const expr_start = d;
+            var expr_end = d;
+            var in_line_comment = false;
+            while (d < source.len) {
+                if (in_line_comment) {
+                    if (source[d] == '\n') break;
+                    d += 1;
+                    continue;
+                }
+                if (source[d] == '\\' and d + 1 < source.len and source[d + 1] == '\n') {
+                    d += 2;
+                    expr_end = d;
+                    continue;
+                }
+                if (source[d] == '\\' and d + 2 < source.len and source[d + 1] == '\r' and source[d + 2] == '\n') {
+                    d += 3;
+                    expr_end = d;
+                    continue;
+                }
+                if (source[d] == '/' and d + 1 < source.len and source[d + 1] == '/') {
+                    in_line_comment = true;
+                    d += 2;
+                    continue;
+                }
+                if (source[d] == '\n') break;
+                d += 1;
+                expr_end = d;
+            }
+            if (std.mem.eql(u8, kw, "if") or std.mem.eql(u8, kw, "elif")) {
+                if (directiveExprDiffersAbove320(source[expr_start..expr_end])) return true;
+            }
+            i = d;
+            continue;
+        }
+        at_line_start = false;
+        i += 1;
+    }
+    return false;
+}

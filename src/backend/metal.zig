@@ -10,9 +10,7 @@ const qd_observe = @import("qd_observe");
 const capability = @import("capability");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
-const precompiled_metallibs = @import("precompiled_metallibs");
 const math_mode_mod = @import("math_mode");
-const metal_units = @import("metal_units");
 const Error = types.Error;
 const MathMode = types.MathMode;
 
@@ -243,7 +241,6 @@ const test_c_export = struct {
     pub const CP = root_CP;
     pub const CP_measure = root_CP_measure;
     pub const QsCmdBufCompletedFn = hal.CmdCompletedFn;
-    pub const checkPrecompiledHitOrMissForTest = checkPrecompiledHitOrMiss;
     pub const bufferViewForVerify = verify_c_impl.bufferViewForVerify;
     pub const copyBufferToHostForVerify = verify_c_impl.copyBufferToHostForVerify;
 };
@@ -286,12 +283,6 @@ else if (qs_image_opts.verify_readonly_inputs)
 else
     @compileError("backend.metal.c is test-only; route Metal calls through hal.VTable");
 
-var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
-var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_precompiled_miss_logged: std.atomic.Value(u8) = .init(0);
-var g_static_sha_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_static_unit_shas: [metal_units.units.len][32]u8 = undefined;
-var g_static_unit_sha_ready: [metal_units.units.len]std.atomic.Value(u8) = @splat(.init(0));
 // Cached host Metal language version from the first observed device. Assumes a single
 // Metal device per process (Apple Silicon Macs expose one integrated GPU).
 var g_metal_lang_ver: std.atomic.Value(u32) = .init(0);
@@ -304,84 +295,6 @@ var g_metal_lang_ver: std.atomic.Value(u32) = .init(0);
 // PG-V2b emptied `makeBufferResident`, `evictBufferResident`, and `commitResidency`.
 // #528 emptied `notifySharedEvent`.
 // Temporary migration list is now empty; no legacy `pub` free functions remain.
-
-/// Register all build-time AOT precompiled `.metallib` archives with the Metal C runtime.
-/// Zero Metal API calls; safe before `MTLCreateSystemDefaultDevice()`, thread-safe, and idempotent.
-fn registerPrecompiledLibraries() void {
-    if (comptime !is_macos) return;
-    if (g_precompiled_registered.load(.acquire) != 0) return;
-    _ = std.c.pthread_mutex_lock(&g_precompiled_reg_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_precompiled_reg_mu);
-    if (g_precompiled_registered.load(.monotonic) != 0) return;
-    for (precompiled_metallibs.entries) |entry| {
-        if (entry.metallib.len == 0) continue;
-        const rc = C.call(.qs_library_register_precompiled, .{
-            &entry.source_sha256,
-            entry.lang_ver,
-            entry.math_mode,
-            entry.metallib.ptr,
-            entry.metallib.len,
-        });
-        if (rc != 0) {
-            if (comptime builtin.mode == .debug) {
-                @panic("qs_library_register_precompiled failed");
-            }
-            std.log.err("[quicksilver] failed to register precompiled metallib '{s}' (rc={d})", .{ entry.name, rc });
-        }
-        // Seed the static-unit SHA cache directly from build-time precompiled digests so
-        // AOT-precompiled units never hash their MSL source at runtime.
-        for (metal_units.units, 0..) |u, idx| {
-            if (std.mem.eql(u8, u.name, entry.name)) {
-                if (g_static_unit_sha_ready[idx].load(.acquire) == 0) {
-                    _ = std.c.pthread_mutex_lock(&g_static_sha_mu);
-                    if (g_static_unit_sha_ready[idx].load(.monotonic) == 0) {
-                        g_static_unit_shas[idx] = entry.source_sha256;
-                        g_static_unit_sha_ready[idx].store(1, .release);
-                    }
-                    _ = std.c.pthread_mutex_unlock(&g_static_sha_mu);
-                }
-                break;
-            }
-        }
-    }
-    g_precompiled_registered.store(1, .release);
-}
-
-/// Returns a pointer to the cached SHA-256 digest for an immutable cataloged static unit
-/// matching `source` by exact `(ptr, len)` identity (computed at most once per process, or
-/// seeded at zero runtime cost from build-time `precompiled_metallibs.entries`). Returns `null`
-/// for dynamic / non-cataloged sources so mutable or reused heap buffers are always hashed fresh.
-fn staticUnitSha256(source: []const u8) ?*const [32]u8 {
-    for (metal_units.units, 0..) |u, idx| {
-        if (source.ptr == u.source.ptr and source.len == u.source.len) {
-            if (g_static_unit_sha_ready[idx].load(.acquire) != 0) {
-                return &g_static_unit_shas[idx];
-            }
-            _ = std.c.pthread_mutex_lock(&g_static_sha_mu);
-            defer _ = std.c.pthread_mutex_unlock(&g_static_sha_mu);
-            if (g_static_unit_sha_ready[idx].load(.monotonic) == 0) {
-                g_static_unit_shas[idx] = metal_units.sourceSha256(u.source);
-                g_static_unit_sha_ready[idx].store(1, .release);
-            }
-            return &g_static_unit_shas[idx];
-        }
-    }
-    return null;
-}
-
-/// Test-only lookup of raw build-time AOT `.metallib` bytes by shader filename (e.g. `"qs_ops.metal"`).
-pub fn precompiledMetallibBytes(name: []const u8) ?[]const u8 {
-    comptime {
-        if (!builtin.is_test) @compileError("precompiledMetallibBytes is test-only");
-    }
-    if (comptime !is_macos) return null;
-    for (precompiled_metallibs.entries) |entry| {
-        if (entry.metallib.len > 0 and std.mem.eql(u8, entry.name, name)) {
-            return entry.metallib;
-        }
-    }
-    return null;
-}
 
 /// Pure derivation of Metal `DeviceInfo` from a single `qd_observe.QdObservation` via `capability.zig`.
 /// Delegates to `hal.DeviceInfo.fromMetalObservation` (single owner shared with `registry.zig`).
@@ -694,38 +607,12 @@ fn copyD2H(_: *anyopaque, dst: []u8, _: *anyopaque, src_host_ptr: ?[*]const u8, 
     @memcpy(dst, src_ptr[src_off .. src_off + dst.len]);
 }
 
-/// Records a loud AOT precompile miss when a cataloged `(source, mode)` unit falls back to JIT.
-/// Returns `true` iff a miss was recorded. Debug builds panic when `panic_on_miss` is true;
-/// Release builds record the telemetry counter and log once so serving continues.
-fn checkPrecompiledHitOrMiss(
-    precompile_enabled: bool,
-    source: []const u8,
-    mu_mode: metal_units.MathMode,
-    hit: bool,
-    fn_name_z: [:0]const u8,
-    panic_on_miss: bool,
-) bool {
-    if (!precompile_enabled or hit) return false;
-    if (!metal_units.expectsPrecompiled(source, mu_mode)) return false;
-    const misses = C.call(.qs_library_record_precompiled_miss, .{});
-    if (panic_on_miss) {
-        @panic("precompiled Metal unit missed AOT registry and fell back to JIT");
-    }
-    if (g_precompiled_miss_logged.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) {
-        std.debug.print(
-            "[quicksilver] precompiled Metal unit missed AOT registry and fell back to JIT (fn={s}, mode={s}, misses={d}); serving continues\n",
-            .{ fn_name_z, mu_mode.name(), misses },
-        );
-    }
-    return true;
-}
-
 fn compileMslResolved(
     comptime compile_fn: anytype,
     dev: *anyopaque,
     source: []const u8,
     fn_name_z: [:0]const u8,
-    resolved: ResolvedSourceLangVer,
+    lang_ver: u32,
     math_mode: MathMode,
     constants: []const hal.FnConstant,
     out_max_tg: *u32,
@@ -733,14 +620,14 @@ fn compileMslResolved(
     out_written_slots: *u32,
     out_has_written_slots: *u8,
 ) ?*anyopaque {
-    const co = math_mode_mod.metalCompileOptions(math_mode, resolved.metal_std);
+    const co = math_mode_mod.metalCompileOptions(math_mode, .metal3_2);
     const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
     return compile_fn(
         dev,
         source.ptr,
         source.len,
         fn_name_z.ptr,
-        resolved.lang_ver,
+        lang_ver,
         @intFromEnum(math_mode),
         @intFromEnum(co.metal_api_math_mode),
         @intFromEnum(co.metal_fp_functions),
@@ -752,15 +639,6 @@ fn compileMslResolved(
         out_written_slots,
         out_has_written_slots,
     );
-}
-
-const ResolvedSourceLangVer = struct { lang_ver: u32, metal_std: metal_units.MetalStd };
-
-fn resolveSourceLangVer(dev: *anyopaque, source: []const u8) Error!ResolvedSourceLangVer {
-    if (metal_units.declaredMetalStd(source)) |ms| {
-        return .{ .lang_ver = ms.langVer(), .metal_std = ms };
-    }
-    return .{ .lang_ver = try resolveMetalLangVer(dev), .metal_std = .metal3_2 };
 }
 
 fn compileMslWith(
@@ -775,14 +653,13 @@ fn compileMslWith(
     out_written_slots: *u32,
     out_has_written_slots: *u8,
 ) Error!?*anyopaque {
-    registerPrecompiledLibraries();
-    const resolved = try resolveSourceLangVer(dev, source);
+    const lang_ver = try resolveMetalLangVer(dev);
     return compileMslResolved(
         compile_fn,
         dev,
         source,
         fn_name_z,
-        resolved,
+        lang_ver,
         math_mode,
         constants,
         out_max_tg,
@@ -808,18 +685,14 @@ fn compileWithConstants(
     var has_written_slots: u8 = 0;
     const pso = switch (lang) {
         .msl => blk: {
-            registerPrecompiledLibraries();
-            const resolved = try resolveSourceLangVer(dev, source);
-            const co = math_mode_mod.metalCompileOptions(math_mode, resolved.metal_std);
-            const static_sha = staticUnitSha256(source);
-            var is_precompiled: u8 = 0;
-            const compiled = C.call(.qs_pipeline_compile_with_sha, .{
+            const lang_ver = try resolveMetalLangVer(dev);
+            const co = math_mode_mod.metalCompileOptions(math_mode, .metal3_2);
+            const compiled = C.call(.qs_pipeline_compile, .{
                 dev,
                 source.ptr,
                 source.len,
-                static_sha,
                 fn_name_z.ptr,
-                resolved.lang_ver,
+                lang_ver,
                 @intFromEnum(math_mode),
                 @intFromEnum(co.metal_api_math_mode),
                 @intFromEnum(co.metal_fp_functions),
@@ -830,11 +703,7 @@ fn compileWithConstants(
                 &simd_w,
                 &written_slots,
                 &has_written_slots,
-                &is_precompiled,
             });
-            if (compiled != null and comptime precompiled_metallibs.precompile_enabled) {
-                _ = checkPrecompiledHitOrMiss(true, source, math_mode, is_precompiled == 1, fn_name_z, comptime builtin.mode == .debug);
-            }
             break :blk compiled;
         },
         .metallib => blk: {
@@ -896,7 +765,6 @@ fn kernelRegisterPrecompiled(
         if (entry.lang_ver == 0) return Error.PipelineCompileFailed;
         if (MathMode.fromInt(entry.math_mode) == null) return Error.PipelineCompileFailed;
     }
-    registerPrecompiledLibraries();
     for (entries) |entry| {
         const rc = C.call(.qs_library_register_precompiled, .{
             &entry.source_sha256,
@@ -1376,7 +1244,6 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "vtable",
     "comptimeAssertSameLayout",
     "c",
-    "precompiledMetallibBytes",
     "deviceInfoFromObservation",
     "ResidencyStats",
     "WaitStats",
@@ -1482,7 +1349,7 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
     try std.testing.expect(!info_m4.supportsNax());
 }
 
-test "metal.compileMslWith: forwards declared unit lang_ver (or latched device version for custom kernels) and math_mode spec" {
+test "metal.compileMslWith: forwards latched device lang_ver and math_mode spec without catalog import" {
     const Spy = struct {
         var captured_lang_ver: u32 = 0;
         var captured_math_mode: c_int = -1;
@@ -1529,7 +1396,6 @@ test "metal.compileMslWith: forwards declared unit lang_ver (or latched device v
     var simd_w: u32 = 0;
     var written: u32 = 0;
     var has_written: u8 = 0;
-    // Undeclared custom kernel uses latched device language version and precise fp32 functions.
     const pso = try compileMslWith(
         Spy.compile,
         @ptrCast(&dummy_dev),
@@ -1552,12 +1418,11 @@ test "metal.compileMslWith: forwards declared unit lang_ver (or latched device v
     try std.testing.expectEqual(@as(u32, 32), simd_w);
     try std.testing.expectEqual(@as(u8, 1), has_written);
 
-    // Cataloged Metal 3.2 unit pins to declared 0x00030002 even on a Metal 4.1 device.
     _ = try compileMslWith(
         Spy.compile,
         @ptrCast(&dummy_dev),
-        metal_units.get(.kg_ops_copy).source,
-        "qs_embed_take_bf16",
+        "kernel void noop() {}",
+        "noop",
         .mlx_safe,
         &.{},
         &max_tg,
@@ -1565,17 +1430,16 @@ test "metal.compileMslWith: forwards declared unit lang_ver (or latched device v
         &written,
         &has_written,
     );
-    try std.testing.expectEqual(@as(u32, 0x00030002), Spy.captured_lang_ver);
+    try std.testing.expectEqual(@as(u32, (4 << 16) | 1), Spy.captured_lang_ver);
     try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalApiMathMode.safe)), Spy.captured_mtl_math_mode);
     try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalFpFunctions.fast)), Spy.captured_mtl_fp_fn);
     try std.testing.expectEqual(math_mode_mod.MACRO_REQUIRE_PRECISE | math_mode_mod.MACRO_FP_CONTRACT_ON, Spy.captured_macro_mask);
 
-    // `.mlx_stock` forwards safe math + precise fp32 functions + FP_CONTRACT_ON.
     _ = try compileMslWith(
         Spy.compile,
         @ptrCast(&dummy_dev),
-        metal_units.get(.kg_ops_copy).source,
-        "qs_embed_take_bf16",
+        "kernel void noop() {}",
+        "noop",
         .mlx_stock,
         &.{},
         &max_tg,
@@ -1583,19 +1447,17 @@ test "metal.compileMslWith: forwards declared unit lang_ver (or latched device v
         &written,
         &has_written,
     );
-    try std.testing.expectEqual(@as(u32, 0x00030002), Spy.captured_lang_ver);
+    try std.testing.expectEqual(@as(u32, (4 << 16) | 1), Spy.captured_lang_ver);
     try std.testing.expectEqual(@as(c_int, @intFromEnum(MathMode.mlx_stock)), Spy.captured_math_mode);
     try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalApiMathMode.safe)), Spy.captured_mtl_math_mode);
     try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalFpFunctions.precise)), Spy.captured_mtl_fp_fn);
     try std.testing.expectEqual(math_mode_mod.MACRO_REQUIRE_PRECISE | math_mode_mod.MACRO_FP_CONTRACT_ON, Spy.captured_macro_mask);
 
-    // Cataloged Metal 4.0 unit pins to declared 0x00040000 even when device reports 4.1.
-    const ops_kernels = metal_units.ops_kernels;
     _ = try compileMslWith(
         Spy.compile,
         @ptrCast(&dummy_dev),
-        metal_units.getDeclared(&ops_kernels.NAX_OPS, "qs_fus__nax_bf16_gemm_nt_nax").source,
-        "qs_fus__nax_bf16_gemm_nt_nax",
+        "kernel void noop() {}",
+        "noop",
         .fast,
         &.{},
         &max_tg,
@@ -1603,12 +1465,12 @@ test "metal.compileMslWith: forwards declared unit lang_ver (or latched device v
         &written,
         &has_written,
     );
-    try std.testing.expectEqual(@as(u32, 0x00040000), Spy.captured_lang_ver);
+    try std.testing.expectEqual(@as(u32, (4 << 16) | 1), Spy.captured_lang_ver);
     try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalApiMathMode.fast)), Spy.captured_mtl_math_mode);
     try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalFpFunctions.fast)), Spy.captured_mtl_fp_fn);
     try std.testing.expectEqual(math_mode_mod.MACRO_FAST_MATH, Spy.captured_macro_mask);
 
-    // Also verify a distinct non-4.0 version (Metal 3.2) propagates for undeclared custom kernels.
+    // Also verify a distinct Metal 3.2 latched device version propagates cleanly.
     g_metal_lang_ver.store((3 << 16) | 2, .release);
     _ = try compileMslWith(
         Spy.compile,
@@ -1645,20 +1507,6 @@ test "metal.copyH2D and copyD2H: reuse host_ptr and dst_len with zero qs_buffer_
     try std.testing.expectError(Error.InvalidShape, copyD2H(fake_stream, &readback, fake_buf, &backing, backing.len, 60));
     try std.testing.expectError(Error.BufferAllocFailed, copyH2D(fake_stream, fake_buf, null, backing.len, 0, &payload));
     try std.testing.expectError(Error.BufferAllocFailed, copyD2H(fake_stream, &readback, fake_buf, null, backing.len, 0));
-}
-
-test "metal.staticUnitSha256: caches exact digest for static units and returns null for dynamic copies" {
-    const unit_src = metal_units.get(.kg_ops_mlx_all_reduce).source;
-    const expected = metal_units.sourceSha256(unit_src);
-    const first = staticUnitSha256(unit_src) orelse return error.TestUnexpectedResult;
-    const second = staticUnitSha256(unit_src) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@intFromPtr(first), @intFromPtr(second));
-    try std.testing.expectEqualSlices(u8, &expected, first);
-
-    // Heap copy with identical bytes MUST return null so dynamic/reused buffers are always hashed fresh.
-    const dup = try std.testing.allocator.dupe(u8, unit_src);
-    defer std.testing.allocator.free(dup);
-    try std.testing.expect(staticUnitSha256(dup) == null);
 }
 
 test "metal.streamCreateWith: forwards quickdevice supports_residency_sets and fails closed to 0" {
