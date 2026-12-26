@@ -1859,7 +1859,7 @@ fn addMlxCompileNegChecks(b: *std.Build, qmlx_mod: *std.Build.Module, target: st
     return step;
 }
 
-/// Single helper wiring `src/zigcheck/` (std.zig.Ast owner-rule checker) into `test_step`.
+/// Single helper wiring `tools/zigcheck/` (std.zig.Ast owner-rule checker) into `test_step`.
 /// The runner walks the repo without declared file inputs, so it must NEVER be cached:
 /// leaves `stdio = .infer_from_args` with no output args, sets `has_side_effects = true`,
 /// never calls `expectExitCode` or `addCheck`, and asserts both invariants at configure time.
@@ -2057,7 +2057,7 @@ fn addZigCheckHandles(
     zc_test_opts.addOption(?[]const u8, "zig_std_dir", detected_zig_std_dir);
 
     const test_mod = b.createModule(.{
-        .root_source_file = b.path("src/zigcheck/tests.zig"),
+        .root_source_file = b.path("tools/zigcheck/tests.zig"),
         .target = host,
         .optimize = optimize,
         .imports = &.{
@@ -2072,7 +2072,7 @@ fn addZigCheckHandles(
     test_step.dependOn(&run_unit.step);
 
     const exe_mod = b.createModule(.{
-        .root_source_file = b.path("src/zigcheck/main.zig"),
+        .root_source_file = b.path("tools/zigcheck/main.zig"),
         .target = host,
         .optimize = .ReleaseSafe,
         .imports = &.{
@@ -3183,7 +3183,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const abi_facts_mod = b.createModule(.{
-        .root_source_file = b.path("src/abi_facts_tests.zig"),
+        .root_source_file = b.path("tests/abi_facts_tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -4845,6 +4845,7 @@ pub fn build(b: *std.Build) void {
     });
     gpu_test_mod.addAnonymousImport("fusion_map_core_qkh", .{ .root_source_file = b.path("packages/groups/fusion/kernels/map_core.qkh.hpp") });
     gpu_test_mod.addAnonymousImport("fusion_smoke_bf16_hooks_qkh", .{ .root_source_file = b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp") });
+    gpu_test_mod.addAnonymousImport("kernel_gpu_coverage.tsv", .{ .root_source_file = b.path("tools/zigcheck/kernel_gpu_coverage.tsv") });
     const gpu_tests = addQsTest(b, "quicksilver-gpu-test", gpu_test_mod, filters);
     // All tests share one process: this runner drops the stored `mlx_*` error before each of them.
     gpu_tests.test_runner = .{ .path = b.path("scripts/ci/gpu_test_runner.zig"), .mode = .server };

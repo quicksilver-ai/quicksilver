@@ -26,7 +26,7 @@ tar -C "$ROOT" \
   --exclude='zig-out' \
   --exclude='.git' \
   --exclude='.quickpack' \
-  -cf - build.zig build.zig.zon LICENSE README.md THIRD-PARTY-MLX.txt docs/ENVIRONMENT.md include scripts src packages recipes tests | tar -xf - -C "$WORK"
+  -cf - build.zig build.zig.zon LICENSE README.md THIRD-PARTY-MLX.txt docs/ENVIRONMENT.md include scripts tools src packages recipes tests | tar -xf - -C "$WORK"
 
 # Create the quicktok adapter sentinel files and verified lock stamp so
 # `createMlxServeTextModule` does not call `b.graph.poisonCache()`; this exercises
