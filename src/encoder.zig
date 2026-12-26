@@ -26,6 +26,8 @@ const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const hal = @import("backend/backend.zig");
+const raw_enc = @import("raw_encoder_vtable");
+const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 const replay_mod = @import("replay.zig");
 const handle_mod = @import("lifecycle_handle");
 const hold_mod = @import("lifecycle/hold.zig");
@@ -697,13 +699,13 @@ pub const CommandBuffer = struct {
             .raw = enc,
             .verify_isolated_custom_ok = if (VERIFY_READONLY_INPUTS) (claim == .isolated_verify and !concurrent) else {},
         }) catch {
-            self.vt.encEnd(enc);
+            RawEncVt.unwrap(self.vt._raw_enc_vt).encEnd(enc);
             _ = g_cmd_states.withLocked(self.handle, {}, rollbackBeginEncoding);
             return Error.OutOfMemory;
         };
         const holds_ptr = g_cmd_states.withLocked(self.handle, eh, finishBeginEncoding) orelse {
             _ = g_enc_states.retire(eh);
-            self.vt.encEnd(enc);
+            RawEncVt.unwrap(self.vt._raw_enc_vt).encEnd(enc);
             return Error.UnsupportedOperation;
         };
         return .{
@@ -930,7 +932,7 @@ pub const CommandBuffer = struct {
         st.deinitDebug();
         if (st.phase == .encoding and st.active_enc.isValid()) {
             if (g_enc_states.retireTake(st.active_enc)) |es| {
-                self.vt.encEnd(es.raw);
+                RawEncVt.unwrap(self.vt._raw_enc_vt).encEnd(es.raw);
             }
         }
         if (st.phase != .committed) {
@@ -1029,11 +1031,15 @@ pub const Encoder = struct {
         return Error.EncoderBeginFailed;
     }
 
+    inline fn rawEncVt(self: *const Encoder) *const RawEncVt {
+        return RawEncVt.unwrap(self.vt._raw_enc_vt);
+    }
+
     fn resetStaleTgmem(self: *Encoder, raw: *anyopaque) void {
         var stale = self.bound_tgmem_mask & ~self.dispatch_tgmem_mask;
         while (stale != 0) {
             const idx: u32 = @ctz(stale);
-            self.vt.encSetSharedMem(raw, 0, idx);
+            self.rawEncVt().encSetSharedMem(raw, 0, idx);
             const bit = @as(u32, 1) << @intCast(idx);
             self.bound_tgmem_mask &= ~bit;
             stale &= ~bit;
@@ -1075,7 +1081,7 @@ pub const Encoder = struct {
         if (graph != null and self.raw != null) {
             return Error.UnsupportedOperation;
         }
-        if (graph) |g| g.baked_valid = false;
+        if (graph) |g| g.invalidateBaked();
         self.recorder = graph;
         self.staged_barrier = false;
         self.staged_tgmem_len = 0;
@@ -1126,7 +1132,7 @@ pub const Encoder = struct {
             if (switched) {
                 // Always-on crash fix: clear stale dynamic tgmem slots on PSO switch.
                 self.resetStaleTgmem(raw);
-                self.vt.encSetKernel(raw, pso.raw);
+                self.rawEncVt().encSetKernel(raw, pso.raw);
                 self.last_pso_raw = pso.raw;
             }
             es.pipeline_set.store(true, .release);
@@ -1260,7 +1266,7 @@ pub const Encoder = struct {
                     _ = g_cmd_states.withLocked(self.handle, buf_handle, CommandBuffer.recordUnboundBufLocked);
                 }
             }
-            self.vt.encSetBuffer(raw, buf_handle, offset, index);
+            self.rawEncVt().encSetBuffer(raw, buf_handle, offset, index);
         }
     }
 
@@ -1294,7 +1300,7 @@ pub const Encoder = struct {
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (self.raw) |raw| {
             try self.addHoldFast(owner_hold, buf_handle);
-            self.vt.encSetBuffer(raw, buf_handle, offset, index);
+            self.rawEncVt().encSetBuffer(raw, buf_handle, offset, index);
         }
         self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
     }
@@ -1308,7 +1314,7 @@ pub const Encoder = struct {
             if (comptime DEBUG_VERIFY_HOLDS) {
                 _ = g_cmd_states.withLocked(self.handle, buf_handle, CommandBuffer.recordUnboundBufLocked);
             }
-            self.vt.encSetBuffer(raw, buf_handle, offset, index);
+            self.rawEncVt().encSetBuffer(raw, buf_handle, offset, index);
         }
     }
 
@@ -1318,12 +1324,11 @@ pub const Encoder = struct {
         if (len == 0 or len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
         try self.checkInlineSlotAllowed(index);
         self.bound_inline_mask |= (@as(u32, 1) << @as(u5, @intCast(index)));
-        if (self.raw) |raw| self.vt.encSetBytes(raw, ptr, len, index);
+        if (self.raw) |raw| self.rawEncVt().encSetBytes(raw, ptr, len, index);
         if (self.recorder) |graph| {
             const bytes: [*]const u8 = @ptrCast(ptr);
-            const pool_off: u32 = @intCast(graph.bytes_pool.items.len);
+            const pool_off = try graph.appendRecordedBytes(bytes[0..len]);
             const sb = try replay_mod.SlotBinding.fromInlineBytes(@intCast(index), pool_off, len);
-            graph.bytes_pool.appendSlice(graph.allocator, bytes[0..len]) catch return Error.OutOfMemory;
             self.staged_slots[index] = .{
                 .active = true,
                 .binding = sb,
@@ -1363,15 +1368,14 @@ pub const Encoder = struct {
                 } else if (comptime DEBUG_VERIFY_HOLDS) {
                     _ = g_cmd_states.withLocked(self.handle, b, CommandBuffer.recordUnboundBufLocked);
                 }
-                self.vt.encSetBuffer(raw, b, tensor.byteOffset(), index);
+                self.rawEncVt().encSetBuffer(raw, b, tensor.byteOffset(), index);
             }
             if (self.recorder) |graph| {
                 var sb = try replay_mod.SlotBinding.fromTensor(@intCast(index), is_write, tensor);
                 if (comptime VERIFY_READONLY_INPUTS) {
                     if (verify_name.len > 0) {
                         const clen = @min(verify_name.len, std.math.maxInt(u16));
-                        sb.verify_name_off = @intCast(graph.bytes_pool.items.len);
-                        graph.bytes_pool.appendSlice(graph.allocator, verify_name[0..clen]) catch return Error.OutOfMemory;
+                        sb.verify_name_off = try graph.appendRecordedBytes(verify_name[0..clen]);
                         sb.verify_name_len = @intCast(clen);
                     }
                 }
@@ -1386,7 +1390,7 @@ pub const Encoder = struct {
             if (nb == 0 or nb > types.MAX_INLINE_BYTES or nb > ib.len) return Error.InvalidShape;
             try self.checkInlineSlotAllowed(index);
             self.bound_inline_mask |= (@as(u32, 1) << @as(u5, @intCast(index)));
-            if (self.raw) |raw| self.vt.encSetBytes(raw, ib.ptr, nb, index);
+            if (self.raw) |raw| self.rawEncVt().encSetBytes(raw, ib.ptr, nb, index);
             if (self.recorder) |graph| {
                 if (tensor.patchId() != null) {
                     const sb = try replay_mod.SlotBinding.fromTensor(@intCast(index), is_write, tensor);
@@ -1395,9 +1399,8 @@ pub const Encoder = struct {
                         .binding = sb,
                     };
                 } else {
-                    const pool_off: u32 = @intCast(graph.bytes_pool.items.len);
+                    const pool_off = try graph.appendRecordedBytes(ib[0..nb]);
                     const sb = try replay_mod.SlotBinding.fromInlineBytes(@intCast(index), pool_off, nb);
-                    graph.bytes_pool.appendSlice(graph.allocator, ib[0..nb]) catch return Error.OutOfMemory;
                     self.staged_slots[index] = .{
                         .active = true,
                         .binding = sb,
@@ -1413,7 +1416,7 @@ pub const Encoder = struct {
         try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (self.raw) |raw| {
-            self.vt.encSetSharedMem(raw, len, index);
+            self.rawEncVt().encSetSharedMem(raw, len, index);
             const bit = @as(u32, 1) << @intCast(index);
             if (len > 0) {
                 self.bound_tgmem_mask |= bit;
@@ -1432,7 +1435,7 @@ pub const Encoder = struct {
     pub fn memoryBarrierBuffers(self: *Encoder) void {
         self.verifyLive(false) catch return;
         if (self.raw) |raw| {
-            self.vt.encBarrier(raw);
+            self.rawEncVt().encBarrier(raw);
         }
         if (self.recorder != null) {
             self.staged_barrier = true;
@@ -1454,9 +1457,8 @@ pub const Encoder = struct {
                 if (s.binding.kind == .inline_bytes and reflected_write) return Error.UnsupportedOperation;
             }
         }
-        const binding_start: u32 = @intCast(graph.bindings.items.len);
-        graph.baked_valid = false;
-        var binding_count: u8 = 0;
+        var staged_binds: [types.MAX_METAL_BUFFERS]replay_mod.SlotBinding = undefined;
+        var binding_count: usize = 0;
         for (self.staged_slots, 0..) |s, idx| {
             if (!s.active) continue;
             const reflected_write = if (custom_ws) |ws|
@@ -1465,21 +1467,20 @@ pub const Encoder = struct {
                 false;
             var b = s.binding;
             b.is_write = b.is_write or reflected_write;
-            graph.bindings.append(graph.allocator, b) catch return Error.OutOfMemory;
+            staged_binds[binding_count] = b;
             binding_count += 1;
         }
-        graph.cmds.append(graph.allocator, .{
-            .ticket = ticket,
-            .pso = pso,
-            .binding_start = binding_start,
-            .binding_count = binding_count,
-            .barrier_before = self.staged_barrier,
-            .use_threadgroups = use_threadgroups,
-            .grid = grid,
-            .tg = tg,
-            .tgmem_len = self.staged_tgmem_len,
-            .tgmem_idx = self.staged_tgmem_idx,
-        }) catch return Error.OutOfMemory;
+        try graph.appendRecordedCmd(
+            ticket,
+            pso,
+            staged_binds[0..binding_count],
+            grid,
+            tg,
+            self.staged_tgmem_len,
+            self.staged_tgmem_idx,
+            self.staged_barrier,
+            use_threadgroups,
+        );
 
         self.staged_barrier = false;
         self.staged_tgmem_len = 0;
@@ -1535,7 +1536,7 @@ pub const Encoder = struct {
         const old_enc = self.raw orelse return Error.EncoderBeginFailed;
         const info = (g_cmd_states.withLocked(self.handle, {}, takeVerifyCbLocked) orelse
             return Error.UnsupportedOperation) orelse return Error.UnsupportedOperation;
-        self.vt.encEnd(old_enc);
+        self.rawEncVt().encEnd(old_enc);
         self.raw = null;
         self.invalidateCachedState();
         var tmp_cb = CommandBuffer.adoptRawForVerify(self.vt, info.queue_raw, info.cb_raw, info.hold_ctx, false) catch |e| {
@@ -1587,7 +1588,7 @@ pub const Encoder = struct {
         }
         if (self.raw) |raw| {
             recordLiveDispatchKernelId(self.bound_kernel_id);
-            self.vt.encLaunchBlocks(raw, grid_tg, tg_threads);
+            self.rawEncVt().encLaunchBlocks(raw, grid_tg, tg_threads);
             self.dispatch_tgmem_mask = 0;
         }
         try self.flushRecordedCmd(ticket, grid_tg, tg_threads, true);
@@ -1617,7 +1618,7 @@ pub const Encoder = struct {
         const clamped_tg = [3]u32{ cx, cy, cz };
         if (self.raw) |raw| {
             recordLiveDispatchKernelId(self.bound_kernel_id);
-            self.vt.encLaunchThreads(raw, grid_threads, clamped_tg);
+            self.rawEncVt().encLaunchThreads(raw, grid_threads, clamped_tg);
             self.dispatch_tgmem_mask = 0;
         }
         try self.flushRecordedCmd(ticket, grid_threads, clamped_tg, false);
@@ -1657,6 +1658,6 @@ pub const Encoder = struct {
             return;
         }
         _ = g_enc_states.retire(eh);
-        self.vt.encEnd(raw);
+        self.rawEncVt().encEnd(raw);
     }
 };

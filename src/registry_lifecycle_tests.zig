@@ -18,6 +18,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
+const RawEncVt = raw_enc.Table(qs.Error, qs.backend.ReplayCmd, qs.backend.ReplayBind, qs.backend.ReplayPatchTensor);
 const quickweights = @import("quickweights");
 const ext = qs.ext;
 
@@ -1943,14 +1945,16 @@ test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while si
     vt.cmdCommitAsync = FakeVTable.cmdCommitAsync;
     vt.cmdWait = FakeVTable.cmdWait;
     vt.cmdRelease = FakeVTable.cmdRelease;
-    vt.encSetKernel = FakeVTable.encSetPso;
-    vt.encSetBuffer = FakeVTable.encSetBuffer;
-    vt.encSetBytes = FakeVTable.encSetBytes;
-    vt.encSetSharedMem = FakeVTable.encSetSharedMem;
-    vt.encBarrier = FakeVTable.encBarrier;
-    vt.encLaunchBlocks = FakeVTable.encDispatchTG;
-    vt.encLaunchThreads = FakeVTable.encDispatchT;
-    vt.encEnd = FakeVTable.encEnd;
+    var enc_vt = RawEncVt.unwrap(vt._raw_enc_vt).*;
+    enc_vt.encSetKernel = FakeVTable.encSetPso;
+    enc_vt.encSetBuffer = FakeVTable.encSetBuffer;
+    enc_vt.encSetBytes = FakeVTable.encSetBytes;
+    enc_vt.encSetSharedMem = FakeVTable.encSetSharedMem;
+    enc_vt.encBarrier = FakeVTable.encBarrier;
+    enc_vt.encLaunchBlocks = FakeVTable.encDispatchTG;
+    enc_vt.encLaunchThreads = FakeVTable.encDispatchT;
+    enc_vt.encEnd = FakeVTable.encEnd;
+    vt._raw_enc_vt = enc_vt.erase();
 
     // Initialize Device on the main thread via Device.initForTest BEFORE spawning worker threads.
     const DevMock = struct {

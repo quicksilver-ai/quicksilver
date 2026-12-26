@@ -4,12 +4,14 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
 const op_contract = @import("op_contract");
 
 const Error = qs.Error;
 const Tensor = qs.Tensor;
 const DType = qs.DType;
 const hal = qs.backend;
+const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 
 const counting_mock = @import("qs_test_support").counting_mock;
 const CountingMock = counting_mock.CountingMock;
@@ -257,8 +259,9 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
     };
     BatchSpy.calls = 0;
 
-    var vt = CountingMock.makeVTable(.metal);
-    vt.encReplayBatch = BatchSpy.replayBatch;
+    var enc_vt = CountingMock.default_raw_enc_vt;
+    enc_vt.encReplayBatch = BatchSpy.replayBatch;
+    const vt = CountingMock.makeVTableWithEnc(.metal, enc_vt.erase());
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
@@ -362,7 +365,7 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
     CountingMock.resetCounts();
     BatchSpy.calls = 0;
     try graph.bakeReplayBatch();
-    try std.testing.expect(graph.baked_valid);
+    try std.testing.expect(graph.isBaked());
     try graph.replay(&enc, &.{});
     if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
         try std.testing.expectEqual(@as(usize, 1), BatchSpy.calls);
@@ -376,58 +379,98 @@ test "op_contract (#1747): zeroed and mismatched tickets are refused at bind, la
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
     }
 
-    // 4. Direct cmds.append with a zeroed or wrong-kernel ticket is refused at bakeReplayBatch AND replay.
-    var manual = qs.ReplayGraph.init(std.testing.allocator);
-    defer manual.deinit();
-    try manual.cmds.append(std.testing.allocator, .{
-        .ticket = zero_ticket,
-        .pso = pso_a,
-        .binding_start = 0,
-        .binding_count = 0,
-        .barrier_before = false,
-        .use_threadgroups = true,
-        .grid = .{ 1, 1, 1 },
-        .tg = .{ 32, 1, 1 },
-    });
-    CountingMock.resetCounts();
-    BatchSpy.calls = 0;
-    try std.testing.expectError(Error.UnvalidatedDispatch, manual.bakeReplayBatch());
-    try std.testing.expect(!manual.baked_valid);
-    try std.testing.expectError(Error.UnvalidatedDispatch, manual.replay(&enc, &.{}));
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
-    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+    // 3b. Mutating ANY field of baked_cmds[1] must be refused before any batch or per-cmd dispatch
+    //     in both normal and `-Dverify-readonly-inputs=true` builds.
+    {
+        const baked = graph.bakedCmdsMutForTest();
+        const orig = baked[1];
+        try std.testing.expect(pso_b.raw != orig.pso);
+        const mutations = [_]hal.ReplayCmd{
+            blk: { var m = orig; m.pso = pso_b.raw; break :blk m; },
+            blk: { var m = orig; m.binding_start = orig.binding_start + 1; break :blk m; },
+            blk: { var m = orig; m.binding_count = orig.binding_count + 1; break :blk m; },
+            blk: { var m = orig; m.barrier_before = orig.barrier_before ^ 1; break :blk m; },
+            blk: { var m = orig; m.use_threadgroups = orig.use_threadgroups ^ 1; break :blk m; },
+            blk: { var m = orig; m.grid = .{ orig.grid[0] + 1, orig.grid[1], orig.grid[2] }; break :blk m; },
+            blk: { var m = orig; m.tg = .{ orig.tg[0] + 32, orig.tg[1], orig.tg[2] }; break :blk m; },
+            blk: { var m = orig; m.tgmem_len = orig.tgmem_len + 256; break :blk m; },
+            blk: { var m = orig; m.tgmem_idx = orig.tgmem_idx + 1; break :blk m; },
+        };
+        for (mutations) |mut| {
+            CountingMock.resetCounts();
+            BatchSpy.calls = 0;
+            baked[1] = mut;
+            try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
+            try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+            try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+            try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        }
+        baked[1] = orig;
+        enc.end();
+        var enc_restore = try cb.beginCompute();
+        defer enc_restore.end();
+        CountingMock.resetCounts();
+        BatchSpy.calls = 0;
+        try graph.replay(&enc_restore, &.{});
+        if (comptime !qs.verify_readonly.VERIFY_READONLY_INPUTS) {
+            try std.testing.expectEqual(@as(usize, 1), BatchSpy.calls);
+            try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+            try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
+            try std.testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
+            try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        }
+    }
 
-    // Tampering baked_cmds[1].pso after bakeReplayBatch is caught before any batch or per-cmd dispatch.
-    CountingMock.resetCounts();
-    BatchSpy.calls = 0;
-    const saved_baked_pso = graph.baked_cmds.items[1].pso;
-    graph.baked_cmds.items[1].pso = pso_b.raw;
-    try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
-    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
-    graph.baked_cmds.items[1].pso = saved_baked_pso;
-
-    // Tampering a later cmd's ticket after bakeReplayBatch refuses the entire replay (zero dispatches,
-    // including cmd 0) on both the batch path and the `-Dverify-readonly-inputs=true` per-cmd path.
-    CountingMock.resetCounts();
-    BatchSpy.calls = 0;
-    const saved_ticket_1 = graph.cmds.items[1].ticket;
-    graph.cmds.items[1].ticket = zero_ticket;
-    try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
-    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
-    graph.cmds.items[1].ticket = saved_ticket_1;
-
-    CountingMock.resetCounts();
-    BatchSpy.calls = 0;
-    graph.cmds.items[0].ticket = swapped_ticket;
-    try std.testing.expectError(Error.UnvalidatedDispatch, graph.replay(&enc, &.{}));
-    try std.testing.expectEqual(@as(usize, 0), BatchSpy.calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    // 4. ReplayGraph seals cmds/baked_cmds/baked_valid behind opaque state so external code
+    //    cannot append unvalidated commands, read back exempt tickets, or tamper baked commands.
+    comptime {
+        if (@hasField(qs.ReplayGraph, "cmds") or
+            @hasField(qs.ReplayGraph, "baked_cmds") or
+            @hasField(qs.ReplayGraph, "baked_valid") or
+            @hasField(qs.ReplayGraph, "bindings"))
+        {
+            @compileError("ReplayGraph must not expose mutable cmds/baked_cmds/baked_valid/bindings");
+        }
+        if (@hasField(qs.replay.CmdSummary, "ticket")) {
+            @compileError("CmdSummary must not expose DispatchTicket");
+        }
+    }
+    try std.testing.expectError(Error.UnvalidatedDispatch, graph.appendRecordedCmd(
+        zero_ticket,
+        pso_a,
+        &.{},
+        .{ 1, 1, 1 },
+        .{ 32, 1, 1 },
+        0,
+        0,
+        false,
+        true,
+    ));
+    try std.testing.expectError(Error.UnvalidatedDispatch, graph.appendRecordedCmd(
+        swapped_ticket,
+        pso_b,
+        &.{},
+        .{ 1, 1, 1 },
+        .{ 32, 1, 1 },
+        0,
+        0,
+        false,
+        true,
+    ));
+    try std.testing.expectError(Error.UnvalidatedDispatch, graph.appendRecordedCmd(
+        valid_ticket,
+        pso_b,
+        &.{},
+        .{ 1, 1, 1 },
+        .{ 32, 1, 1 },
+        0,
+        0,
+        false,
+        true,
+    ));
+    try std.testing.expectEqual(@as(usize, 2), graph.cmdCount());
 }
 
 test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV graphs with zero dispatches" {
@@ -451,8 +494,9 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
     };
     BatchSpy.calls = 0;
 
-    var vt = CountingMock.makeVTable(.metal);
-    vt.encReplayBatch = BatchSpy.replayBatch;
+    var enc_vt = CountingMock.default_raw_enc_vt;
+    enc_vt.encReplayBatch = BatchSpy.replayBatch;
+    const vt = CountingMock.makeVTableWithEnc(.metal, enc_vt.erase());
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
@@ -501,7 +545,7 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
 
         // 2. Baked fast path MUST also refuse with zero encReplayBatch calls.
         try graph.bakeReplayBatch();
-        try std.testing.expect(graph.baked_valid);
+        try std.testing.expect(graph.isBaked());
         try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&enc, &.{}));
         try std.testing.expectError(Error.UnsupportedOperation, graph.replayWithMode(&enc, &.{}, .none));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
@@ -516,19 +560,10 @@ test "#225 Lane B (R01/R02): ReplayGraph.replay and replayWithMode refuse KV gra
         try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&rec_enc, &.{}));
         try std.testing.expectEqual(@as(usize, 0), outer.cmdCount());
 
-        // 4. Direct cmds.append bypassing CmdBuilder.finish (has_kv_ops == false) is still caught.
+        // 4. Appending a KV command via appendRecordedCmd (without kv_capture) is still caught.
         var manual = qs.ReplayGraph.init(std.testing.allocator);
         defer manual.deinit();
-        try manual.cmds.append(std.testing.allocator, .{
-            .ticket = tt,
-            .pso = pso_kv,
-            .binding_start = 0,
-            .binding_count = 0,
-            .barrier_before = false,
-            .use_threadgroups = true,
-            .grid = .{ 1, 1, 1 },
-            .tg = .{ 32, 1, 1 },
-        });
+        try manual.appendRecordedCmd(tt, pso_kv, &.{}, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, 0, false, true);
         try std.testing.expect(manual.isKvGraph());
         try std.testing.expectError(Error.UnsupportedOperation, manual.replay(&enc, &.{}));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);

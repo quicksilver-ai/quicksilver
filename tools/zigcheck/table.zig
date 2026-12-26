@@ -338,22 +338,22 @@ pub const computed_allow = [_]Allow{
     .{
         .site = .{ .path = "src/backend/registry.zig", .decl = "" },
         .name = "@field",
-        .count = 2,
-        .reason = "comptime SLOT_MAP full-forwarding proof in file-scope comptime block",
+        .count = 3,
+        .reason = "comptime SLOT_MAP full-forwarding proof in file-scope comptime block (hal.VTable + RawEncoderVTable + QsBackendVTable)",
         .remover = "none: backend vtable single-source SLOT_MAP reflection",
     },
     .{
         .site = .{ .path = "src/backend/registry.zig", .decl = "bindDynamicVTableLocked" },
         .name = "@field",
-        .count = 2,
-        .reason = "comptime SLOT_MAP optional-slot binding from C plugin vtable",
+        .count = 3,
+        .reason = "comptime SLOT_MAP optional-slot binding from C plugin vtable (hal.VTable + RawEncoderVTable)",
         .remover = "none: backend vtable single-source SLOT_MAP reflection",
     },
     .{
         .site = .{ .path = "src/backend/registry.zig", .decl = "dynSlotAdapter" },
         .name = "@FieldType",
-        .count = 2,
-        .reason = "comptime SLOT_MAP hal/C slot type derivation for dynamic trampoline adapter",
+        .count = 1,
+        .reason = "comptime SLOT_MAP C slot type derivation for dynamic trampoline adapter",
         .remover = "none: backend vtable single-source SLOT_MAP reflection",
     },
     .{
@@ -373,8 +373,8 @@ pub const computed_allow = [_]Allow{
     .{
         .site = .{ .path = "src/backend/registry.zig", .decl = "expSlotAdapter" },
         .name = "@field",
-        .count = 1,
-        .reason = "comptime SLOT_MAP hal slot lookup binding each C slot strictly to its paired hal slot",
+        .count = 2,
+        .reason = "comptime SLOT_MAP hal/raw-encoder slot lookup binding each C slot strictly to its paired slot",
         .remover = "none: backend vtable single-source SLOT_MAP reflection",
     },
     .{
@@ -392,10 +392,24 @@ pub const computed_allow = [_]Allow{
         .remover = "none: backend vtable single-source SLOT_MAP reflection",
     },
     .{
-        .site = .{ .path = "src/backend/registry.zig", .decl = "isOptionalHalSlot" },
+        .site = .{ .path = "src/backend/registry.zig", .decl = "HalSlotType" },
         .name = "@FieldType",
+        .count = 2,
+        .reason = "comptime SLOT_MAP slot type lookup across hal.VTable and RawEncoderVTable",
+        .remover = "none: backend vtable single-source SLOT_MAP reflection",
+    },
+    .{
+        .site = .{ .path = "src/backend/registry.zig", .decl = "isRawEncSlot" },
+        .name = "@hasField",
         .count = 1,
-        .reason = "comptime derivation of slot optionality from hal.VTable field type",
+        .reason = "comptime SLOT_MAP partition between hal.VTable and RawEncoderVTable",
+        .remover = "none: backend vtable single-source SLOT_MAP reflection",
+    },
+    .{
+        .site = .{ .path = "src/backend/registry.zig", .decl = "makeDynamicRawEncVTable" },
+        .name = "@field",
+        .count = 1,
+        .reason = "comptime SLOT_MAP population of dynamic RawEncoderVTable",
         .remover = "none: backend vtable single-source SLOT_MAP reflection",
     },
     .{

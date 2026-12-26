@@ -3,10 +3,12 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const raw_enc = @import("raw_encoder_vtable");
 const quickllm = @import("quickllm");
 const test_operands = @import("qs_test_support").test_operands;
 const common = @import("qs_test_support").gpu_common;
 const requireResidencySets = common.requireResidencySets;
+const RawEncVt = raw_enc.Table(qs.Error, qs.backend.ReplayCmd, qs.backend.ReplayBind, qs.backend.ReplayPatchTensor);
 
 test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (scheduled/none/every_cmd + inline_bytes + patch_offset)" {
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -81,7 +83,7 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
         @memset(got_u16[0 .. n_elems * 2], 0x5A5A);
 
         // 1) Unbaked reference path
-        graph.baked_valid = false;
+        graph.invalidateBaked();
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
@@ -96,7 +98,7 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
         }
         // 2) Baked cached-IMP batch replay path
         try graph.bakeReplayBatch();
-        try std.testing.expect(graph.baked_valid);
+        try std.testing.expect(graph.isBaked());
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
@@ -640,7 +642,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         var sched = try graph.scheduleConcurrentGraph(&allocs, cap_arena.buf.raw, 0, true);
         defer sched.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u32, 2), sched.n_waves);
-        try std.testing.expect(graph.cmds.items[1].barrier_before);
+        try std.testing.expect(graph.cmdSummary(1).?.barrier_before);
 
         _ = try graph.compactGraphArena(&out_specs, &allocs, sched.cmd_waves, cap_arena.buf.raw, &exec_arena);
 
@@ -692,8 +694,8 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         var sched = try graph.scheduleConcurrentGraph(&allocs, cap_arena.buf.raw, 0, true);
         defer sched.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u32, 3), sched.n_waves);
-        try std.testing.expect(graph.cmds.items[1].barrier_before);
-        try std.testing.expect(graph.cmds.items[2].barrier_before);
+        try std.testing.expect(graph.cmdSummary(1).?.barrier_before);
+        try std.testing.expect(graph.cmdSummary(2).?.barrier_before);
 
         _ = try graph.compactGraphArena(&out_specs, &allocs, sched.cmd_waves, cap_arena.buf.raw, &exec_arena);
 
@@ -764,7 +766,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         var sched = try graph.scheduleConcurrentGraph(&allocs, cap_arena.buf.raw, 0, true);
         defer sched.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u32, 2), sched.n_waves);
-        try std.testing.expect(graph.cmds.items[1].barrier_before);
+        try std.testing.expect(graph.cmdSummary(1).?.barrier_before);
 
         _ = try graph.compactGraphArena(&out_specs, &allocs, sched.cmd_waves, cap_arena.buf.raw, &exec_arena);
 
@@ -907,12 +909,13 @@ test "gpu: #1155 encReplayBatch mutant-killing non-zero patch+rel offset readbac
         \\}
     ;
     const pso_orig = try ctx.pipelines.getOrCompile(ctx.dev, msl, "qs_1155_copy4_u32", .fast);
-    const orig_replay_batch = ctx.dev.vt.encReplayBatch orelse return;
+    const orig_replay_batch = RawEncVt.unwrap(ctx.dev.vt._raw_enc_vt).encReplayBatch orelse return;
 
     const Wrap = struct {
         var orig_fn: @TypeOf(orig_replay_batch) = undefined;
         var batch_calls: usize = 0;
         var vt: qs.backend.VTable = undefined;
+        var enc_vt: RawEncVt = undefined;
 
         fn encReplayBatch(
             enc: *anyopaque,
@@ -933,7 +936,9 @@ test "gpu: #1155 encReplayBatch mutant-killing non-zero patch+rel offset readbac
     Wrap.orig_fn = orig_replay_batch;
     Wrap.batch_calls = 0;
     Wrap.vt = ctx.dev.vt.*;
-    Wrap.vt.encReplayBatch = Wrap.encReplayBatch;
+    Wrap.enc_vt = RawEncVt.unwrap(ctx.dev.vt._raw_enc_vt).*;
+    Wrap.enc_vt.encReplayBatch = Wrap.encReplayBatch;
+    Wrap.vt._raw_enc_vt = Wrap.enc_vt.erase();
 
     var pso = pso_orig;
     pso.vt = &Wrap.vt;
@@ -966,8 +971,8 @@ test "gpu: #1155 encReplayBatch mutant-killing non-zero patch+rel offset readbac
     try rec_enc.setTensor(out_t, 1);
     try rec_enc.launchThreads(ticket, .{ 4, 1, 1 }, .{ 4, 1, 1 });
     try graph.bakeReplayBatch();
-    try std.testing.expect(graph.baked_valid);
-    try std.testing.expectEqual(@as(usize, 16), graph.bindings.items[0].offset_or_len);
+    try std.testing.expect(graph.isBaked());
+    try std.testing.expectEqual(@as(usize, 16), graph.bindingAt(0).?.offset_or_len);
 
     // 1. Live replay with non-zero pt.byteOffset() == 32 -> combined offset 48 -> must read 0x4444_0000..3.
     const live_pt = try (try in_buf.asTensor(&.{16}, .uint32)).advanceBytes(32);
@@ -1083,7 +1088,8 @@ test "gpu: #484 qs_encoder_replay_batch inline-scalar patching and divisible dis
 
     const Wrap = struct {
         var vt: qs.backend.VTable = undefined;
-        var orig_batch: @TypeOf(qs.backend.metal.vtable.encReplayBatch.?) = undefined;
+        var enc_vt: RawEncVt = undefined;
+        var orig_batch: @TypeOf(RawEncVt.unwrap(qs.backend.metal.vtable._raw_enc_vt).encReplayBatch.?) = undefined;
         var batch_calls: usize = 0;
 
         fn replayBatch(
@@ -1103,8 +1109,10 @@ test "gpu: #484 qs_encoder_replay_batch inline-scalar patching and divisible dis
         }
     };
     Wrap.vt = ctx.dev.vt.*;
-    Wrap.orig_batch = ctx.dev.vt.encReplayBatch.?;
-    Wrap.vt.encReplayBatch = Wrap.replayBatch;
+    Wrap.enc_vt = RawEncVt.unwrap(ctx.dev.vt._raw_enc_vt).*;
+    Wrap.orig_batch = Wrap.enc_vt.encReplayBatch.?;
+    Wrap.enc_vt.encReplayBatch = Wrap.replayBatch;
+    Wrap.vt._raw_enc_vt = Wrap.enc_vt.erase();
     Wrap.batch_calls = 0;
 
     const n: u32 = 64;
@@ -1151,9 +1159,9 @@ test "gpu: #484 qs_encoder_replay_batch inline-scalar patching and divisible dis
 
     // Confirm bakeReplayBatch promoted (64,1,1)/(32,1,1) -> threadgroups (2,1,1)/(32,1,1).
     try graph.bakeReplayBatch();
-    try std.testing.expect(graph.baked_valid);
-    try std.testing.expectEqual(@as(u8, 1), graph.baked_cmds.items[0].use_threadgroups);
-    try std.testing.expectEqual([3]u32{ 2, 1, 1 }, graph.baked_cmds.items[0].grid);
+    try std.testing.expect(graph.isBaked());
+    try std.testing.expectEqual(@as(u8, 1), graph.bakedCmdAt(0).?.use_threadgroups);
+    try std.testing.expectEqual([3]u32{ 2, 1, 1 }, graph.bakedCmdAt(0).?.grid);
 
     // Replay twice with different inline scalar values; verify 0-ULP match against unbaked path
     // and verify every baked replay executes via qs_encoder_replay_batch (zero fallback).
@@ -1164,7 +1172,7 @@ test "gpu: #484 qs_encoder_replay_batch inline-scalar patching and divisible dis
         const alpha_t = try qs.Tensor.initInline(&live_pair, &.{2}, .float32);
 
         // 1) Unbaked reference path
-        graph.baked_valid = false;
+        graph.invalidateBaked();
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
@@ -1218,15 +1226,18 @@ test "gpu: #484 qs_encoder_replay_batch inline-scalar patching and divisible dis
         const dual_patch = [_]qs.backend.ReplayPatchTensor{
             .{ .mtl_buf = x_t.mtlBuf(), .byte_offset = 0, .inline_ptr = &short_bytes, .inline_len = 4 },
         };
-        const replay_batch = qs.backend.metal.vtable.encReplayBatch.?;
+        const replay_batch = RawEncVt.unwrap(qs.backend.metal.vtable._raw_enc_vt).encReplayBatch.?;
+        const baked_cmds_slice = graph.bakedCmdsForTest();
+        const baked_binds_slice = graph.bakedBindsForTest();
+        const pool_slice = graph.bytesPoolSlice();
         try std.testing.expectError(qs.Error.InvalidShape, replay_batch(
             enc.raw.?,
-            graph.baked_cmds.items.ptr,
-            @intCast(graph.baked_cmds.items.len),
-            graph.baked_binds.items.ptr,
-            @intCast(graph.baked_binds.items.len),
-            if (graph.bytes_pool.items.len > 0) graph.bytes_pool.items.ptr else null,
-            graph.bytes_pool.items.len,
+            baked_cmds_slice.ptr,
+            @intCast(baked_cmds_slice.len),
+            baked_binds_slice.ptr,
+            @intCast(baked_binds_slice.len),
+            if (pool_slice.len > 0) pool_slice.ptr else null,
+            pool_slice.len,
             &dual_patch,
             1,
             0,

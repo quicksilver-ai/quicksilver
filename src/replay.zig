@@ -9,6 +9,8 @@ const qs_image_opts = @import("qs_image_opts");
 const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const hal = @import("backend/backend.zig");
+const raw_enc = @import("raw_encoder_vtable");
+const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
 const verify_readonly = @import("verify_readonly.zig");
@@ -319,7 +321,7 @@ pub const AliasConflict = struct {
     b: AliasBindingInfo,
 };
 
-pub const DispatchCmd = struct {
+const DispatchCmd = struct {
     ticket: op_contract.DispatchTicket,
     pso: Pipeline,
     binding_start: u32,
@@ -331,6 +333,123 @@ pub const DispatchCmd = struct {
     tgmem_len: usize = 0,
     tgmem_idx: u32 = 0,
 };
+
+/// Read-only inspection view of a recorded dispatch command (never exposes `DispatchTicket`).
+pub const CmdSummary = struct {
+    pso_raw: *anyopaque,
+    kernel_id: u64,
+    binding_start: u32,
+    binding_count: u8,
+    barrier_before: bool,
+    use_threadgroups: bool,
+    grid: [3]u32,
+    tg: [3]u32,
+    tgmem_len: usize,
+    tgmem_idx: u32,
+};
+
+/// Private sealed backing state for `ReplayGraph` (`#1747` PR 2).
+/// Stored behind an opaque pointer (`ReplayGraph._state`) so external callers cannot read back
+/// `DispatchTicket`s from recorded commands or mutate any recorded/baked command or binding field.
+const SealedState = struct {
+    cmds: std.ArrayListUnmanaged(DispatchCmd) = .empty,
+    bindings: std.ArrayListUnmanaged(SlotBinding) = .empty,
+    bytes_pool: std.ArrayListUnmanaged(u8) = .empty,
+    baked_cmds: std.ArrayListUnmanaged(hal.ReplayCmd) = .empty,
+    baked_binds: std.ArrayListUnmanaged(hal.ReplayBind) = .empty,
+    baked_vt: ?*const hal.VTable = null,
+    baked_valid: bool = false,
+    /// Single-owner alias contract recorded by `scheduleConcurrentGraph*` so `checkLive` /
+    /// `replayWithMode` fails closed if live `patch_tensors` (including post-schedule direct or
+    /// pooled output slots) introduce unmodeled handle/host-range aliasing or Metal dual-handle
+    /// mutable host-range aliasing (`#1022`).
+    sched_alias_active: bool = false,
+    sched_any_patch_written: bool = false,
+    sched_any_ext_written: bool = false,
+    sched_patch_class: std.ArrayListUnmanaged(usize) = .empty,
+    sched_patch_written: std.ArrayListUnmanaged(bool) = .empty,
+    sched_ext_ranged: std.ArrayListUnmanaged(ScheduledExtEntry) = .empty,
+    sched_ext_prefix_max_hi: std.ArrayListUnmanaged(usize) = .empty,
+    sched_ext_by_buf: std.ArrayListUnmanaged(ScheduledExtBuf) = .empty,
+
+    fn deinit(self: *SealedState, allocator: std.mem.Allocator) void {
+        self.cmds.deinit(allocator);
+        self.bindings.deinit(allocator);
+        self.bytes_pool.deinit(allocator);
+        self.baked_cmds.deinit(allocator);
+        self.baked_binds.deinit(allocator);
+        self.sched_patch_class.deinit(allocator);
+        self.sched_patch_written.deinit(allocator);
+        self.sched_ext_ranged.deinit(allocator);
+        self.sched_ext_prefix_max_hi.deinit(allocator);
+        self.sched_ext_by_buf.deinit(allocator);
+    }
+
+    fn clear(self: *SealedState) void {
+        self.cmds.clearRetainingCapacity();
+        self.bindings.clearRetainingCapacity();
+        self.bytes_pool.clearRetainingCapacity();
+        self.baked_cmds.clearRetainingCapacity();
+        self.baked_binds.clearRetainingCapacity();
+        self.baked_vt = null;
+        self.baked_valid = false;
+        self.sched_alias_active = false;
+        self.sched_any_patch_written = false;
+        self.sched_any_ext_written = false;
+        self.sched_patch_class.clearRetainingCapacity();
+        self.sched_patch_written.clearRetainingCapacity();
+        self.sched_ext_ranged.clearRetainingCapacity();
+        self.sched_ext_prefix_max_hi.clearRetainingCapacity();
+        self.sched_ext_by_buf.clearRetainingCapacity();
+    }
+};
+
+/// Single-owner derivation of a baked `hal.ReplayCmd` from a recorded `DispatchCmd` (including
+/// `#484` divisible `dispatchThreads` -> `dispatchThreadgroups` promotion). Shared by
+/// `bakeReplayBatch` and `replayWithModeForKvPool` so every baked command field (`pso`, `grid`,
+/// `tg`, `tgmem_len`, `tgmem_idx`, `binding_start`, `binding_count`, `barrier_before`,
+/// `use_threadgroups`) is verified against the recorded command before `encReplayBatch`.
+fn deriveBakedCmd(cmd: DispatchCmd, total_bindings: usize) ?hal.ReplayCmd {
+    if (@as(u64, cmd.binding_start) + @as(u64, cmd.binding_count) > total_bindings) return null;
+    if (cmd.grid[0] == 0 or cmd.grid[1] == 0 or cmd.grid[2] == 0) return null;
+    const tg: [3]u32 = if (cmd.use_threadgroups)
+        cmd.tg
+    else
+        .{ @min(cmd.tg[0], cmd.grid[0]), @min(cmd.tg[1], cmd.grid[1]), @min(cmd.tg[2], cmd.grid[2]) };
+    const tg_total: u64 = @as(u64, tg[0]) *| @as(u64, tg[1]) *| @as(u64, tg[2]);
+    if (tg_total == 0 or tg_total > cmd.pso.max_tg_threads) return null;
+    const promote_to_tg = !cmd.use_threadgroups and
+        (cmd.grid[0] % tg[0] == 0) and
+        (cmd.grid[1] % tg[1] == 0) and
+        (cmd.grid[2] % tg[2] == 0);
+    const baked_grid: [3]u32 = if (promote_to_tg)
+        .{ cmd.grid[0] / tg[0], cmd.grid[1] / tg[1], cmd.grid[2] / tg[2] }
+    else
+        cmd.grid;
+    return .{
+        .pso = cmd.pso.raw,
+        .binding_start = cmd.binding_start,
+        .binding_count = cmd.binding_count,
+        .barrier_before = if (cmd.barrier_before) 1 else 0,
+        .use_threadgroups = if (cmd.use_threadgroups or promote_to_tg) 1 else 0,
+        .grid = baked_grid,
+        .tg = tg,
+        .tgmem_len = cmd.tgmem_len,
+        .tgmem_idx = cmd.tgmem_idx,
+    };
+}
+
+fn bakedCmdMatches(a: hal.ReplayCmd, b: hal.ReplayCmd) bool {
+    return a.pso == b.pso and
+        a.binding_start == b.binding_start and
+        a.binding_count == b.binding_count and
+        a.barrier_before == b.barrier_before and
+        a.use_threadgroups == b.use_threadgroups and
+        a.grid[0] == b.grid[0] and a.grid[1] == b.grid[1] and a.grid[2] == b.grid[2] and
+        a.tg[0] == b.tg[0] and a.tg[1] == b.tg[1] and a.tg[2] == b.tg[2] and
+        a.tgmem_len == b.tgmem_len and
+        a.tgmem_idx == b.tgmem_idx;
+}
 
 pub const KvCaptureMeta = struct {
     /// Unique `KvPool` identity that owns the captured per-layer K/V buffers.
@@ -356,132 +475,93 @@ pub const KvCaptureMeta = struct {
 /// cleared or destroyed before `Registry.shutdown()` / `qs_ext_shutdown()`. (`NativeGraph` under
 /// `quickmlx` enforces shutdown refusal via `RuntimeOwner`.)
 pub const ReplayGraph = struct {
+    pub const OpaqueState = opaque {};
+
     allocator: std.mem.Allocator,
-    cmds: std.ArrayListUnmanaged(DispatchCmd) = .empty,
-    bindings: std.ArrayListUnmanaged(SlotBinding) = .empty,
-    bytes_pool: std.ArrayListUnmanaged(u8) = .empty,
-    baked_cmds: std.ArrayListUnmanaged(hal.ReplayCmd) = .empty,
-    baked_binds: std.ArrayListUnmanaged(hal.ReplayBind) = .empty,
-    baked_vt: ?*const hal.VTable = null,
-    baked_valid: bool = false,
+    /// Opaque handle to private `SealedState` (`#1747` PR 2): seals `cmds`, `bindings`,
+    /// `bytes_pool`, `baked_cmds`, `baked_binds`, `baked_vt`, `baked_valid`, and scheduler state.
+    _state: ?*OpaqueState = null,
     /// Captured KV shape and reserved patch IDs set by `Step.bindKvForCapture` (`#225` Lane B).
     kv_capture: ?KvCaptureMeta = null,
-    /// Single-owner alias contract recorded by `scheduleConcurrentGraph*` so `checkLive` /
-    /// `replayWithMode` fails closed if live `patch_tensors` (including post-schedule direct or
-    /// pooled output slots) introduce unmodeled handle/host-range aliasing or Metal dual-handle
-    /// mutable host-range aliasing (`#1022`).
-    sched_alias_active: bool = false,
-    sched_any_patch_written: bool = false,
-    sched_any_ext_written: bool = false,
-    sched_patch_class: std.ArrayListUnmanaged(usize) = .empty,
-    sched_patch_written: std.ArrayListUnmanaged(bool) = .empty,
-    sched_ext_ranged: std.ArrayListUnmanaged(ScheduledExtEntry) = .empty,
-    sched_ext_prefix_max_hi: std.ArrayListUnmanaged(usize) = .empty,
-    sched_ext_by_buf: std.ArrayListUnmanaged(ScheduledExtBuf) = .empty,
     /// Populated when `scheduleConcurrentGraph*` refuses a Metal dual-handle mutable
     /// host-range alias (`Error.UnsupportedOperation`), naming both conflicting bindings.
     last_alias_conflict: ?AliasConflict = null,
+
+    inline fn stateConst(self: *const ReplayGraph) ?*const SealedState {
+        const ptr = self._state orelse return null;
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    inline fn stateMut(self: *ReplayGraph) ?*SealedState {
+        const ptr = self._state orelse return null;
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn ensureState(self: *ReplayGraph) Error!*SealedState {
+        if (self.stateMut()) |st| return st;
+        const st = self.allocator.create(SealedState) catch return Error.OutOfMemory;
+        st.* = .{};
+        self._state = @ptrCast(st);
+        return st;
+    }
 
     pub fn init(allocator: std.mem.Allocator) ReplayGraph {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *ReplayGraph) void {
-        self.cmds.deinit(self.allocator);
-        self.bindings.deinit(self.allocator);
-        self.bytes_pool.deinit(self.allocator);
-        self.baked_cmds.deinit(self.allocator);
-        self.baked_binds.deinit(self.allocator);
-        self.sched_patch_class.deinit(self.allocator);
-        self.sched_patch_written.deinit(self.allocator);
-        self.sched_ext_ranged.deinit(self.allocator);
-        self.sched_ext_prefix_max_hi.deinit(self.allocator);
-        self.sched_ext_by_buf.deinit(self.allocator);
+        if (self.stateMut()) |st| {
+            st.deinit(self.allocator);
+            self.allocator.destroy(st);
+            self._state = null;
+        }
     }
 
     pub fn clear(self: *ReplayGraph) void {
-        self.cmds.clearRetainingCapacity();
-        self.bindings.clearRetainingCapacity();
-        self.bytes_pool.clearRetainingCapacity();
-        self.baked_cmds.clearRetainingCapacity();
-        self.baked_binds.clearRetainingCapacity();
-        self.baked_vt = null;
-        self.baked_valid = false;
+        if (self.stateMut()) |st| {
+            st.clear();
+        }
         self.kv_capture = null;
-        self.sched_alias_active = false;
-        self.sched_any_patch_written = false;
-        self.sched_any_ext_written = false;
-        self.sched_patch_class.clearRetainingCapacity();
-        self.sched_patch_written.clearRetainingCapacity();
-        self.sched_ext_ranged.clearRetainingCapacity();
-        self.sched_ext_prefix_max_hi.clearRetainingCapacity();
-        self.sched_ext_by_buf.clearRetainingCapacity();
         self.last_alias_conflict = null;
     }
 
     /// Pre-bake flat C-ABI command & binding tables for single-call `VTable.encReplayBatch`
     /// replay (zero per-dispatch FFI crossings and cached Objective-C IMP calls on Metal).
     pub fn bakeReplayBatch(self: *ReplayGraph) Error!void {
-        self.baked_valid = false;
-        self.baked_cmds.clearRetainingCapacity();
-        self.baked_binds.clearRetainingCapacity();
-        self.baked_vt = null;
-        if (self.cmds.items.len == 0) return;
-        if (self.cmds.items.len > std.math.maxInt(u32) or self.bindings.items.len > std.math.maxInt(u32)) return;
+        const st = self.stateMut() orelse return;
+        st.baked_valid = false;
+        st.baked_cmds.clearRetainingCapacity();
+        st.baked_binds.clearRetainingCapacity();
+        st.baked_vt = null;
+        if (st.cmds.items.len == 0) return;
+        if (st.cmds.items.len > std.math.maxInt(u32) or st.bindings.items.len > std.math.maxInt(u32)) return;
 
-        const vt = self.cmds.items[0].pso.vt;
-        if (vt.encReplayBatch == null) return;
+        const vt = st.cmds.items[0].pso.vt;
+        if (RawEncVt.unwrap(vt._raw_enc_vt).encReplayBatch == null) return;
 
-        self.baked_cmds.ensureTotalCapacity(self.allocator, self.cmds.items.len) catch return Error.OutOfMemory;
-        self.baked_binds.ensureTotalCapacity(self.allocator, self.bindings.items.len) catch return Error.OutOfMemory;
+        st.baked_cmds.ensureTotalCapacity(self.allocator, st.cmds.items.len) catch return Error.OutOfMemory;
+        st.baked_binds.ensureTotalCapacity(self.allocator, st.bindings.items.len) catch return Error.OutOfMemory;
 
-        for (self.cmds.items) |cmd| {
+        for (st.cmds.items) |cmd| {
             op_contract.checkBind(cmd.ticket, cmd.pso.kernel_id) catch return Error.UnvalidatedDispatch;
             if (cmd.pso.vt != vt) return;
-            if (@as(u64, cmd.binding_start) + @as(u64, cmd.binding_count) > self.bindings.items.len) return;
-            if (cmd.grid[0] == 0 or cmd.grid[1] == 0 or cmd.grid[2] == 0) return;
-            const tg: [3]u32 = if (cmd.use_threadgroups)
-                cmd.tg
-            else
-                .{ @min(cmd.tg[0], cmd.grid[0]), @min(cmd.tg[1], cmd.grid[1]), @min(cmd.tg[2], cmd.grid[2]) };
-            const tg_total: u64 = @as(u64, tg[0]) *| @as(u64, tg[1]) *| @as(u64, tg[2]);
-            if (tg_total == 0 or tg_total > cmd.pso.max_tg_threads) return;
-            // Promote divisible `dispatchThreads` -> `dispatchThreadgroups` at bake time (#484),
-            // matching `qs_encoder_dispatch_threads` so replay batches avoid non-uniform threadgroup overhead.
-            const promote_to_tg = !cmd.use_threadgroups and
-                (cmd.grid[0] % tg[0] == 0) and
-                (cmd.grid[1] % tg[1] == 0) and
-                (cmd.grid[2] % tg[2] == 0);
-            const baked_grid: [3]u32 = if (promote_to_tg)
-                .{ cmd.grid[0] / tg[0], cmd.grid[1] / tg[1], cmd.grid[2] / tg[2] }
-            else
-                cmd.grid;
-            self.baked_cmds.appendAssumeCapacity(.{
-                .pso = cmd.pso.raw,
-                .binding_start = cmd.binding_start,
-                .binding_count = cmd.binding_count,
-                .barrier_before = if (cmd.barrier_before) 1 else 0,
-                .use_threadgroups = if (cmd.use_threadgroups or promote_to_tg) 1 else 0,
-                .grid = baked_grid,
-                .tg = tg,
-                .tgmem_len = cmd.tgmem_len,
-                .tgmem_idx = cmd.tgmem_idx,
-            });
+            const baked = deriveBakedCmd(cmd, st.bindings.items.len) orelse return;
+            st.baked_cmds.appendAssumeCapacity(baked);
         }
-        for (self.bindings.items) |b| {
+        for (st.bindings.items) |b| {
             if (b.slot >= types.MAX_METAL_BUFFERS) return;
             if (b.kind == .buffer and b.bind_buf == null) return;
             if (b.kind == .inline_bytes) {
                 if (b.offset_or_len == 0 or b.offset_or_len > types.MAX_INLINE_BYTES) return;
-                if (@as(usize, b.bytes_pool_off) > self.bytes_pool.items.len or
-                    b.offset_or_len > self.bytes_pool.items.len - @as(usize, b.bytes_pool_off)) return;
+                if (@as(usize, b.bytes_pool_off) > st.bytes_pool.items.len or
+                    b.offset_or_len > st.bytes_pool.items.len - @as(usize, b.bytes_pool_off)) return;
             }
             const pool_off_or_span: u32 = switch (b.kind) {
                 .inline_bytes => b.bytes_pool_off,
                 .patch_tensor => @intCast(@min(b.span_len, std.math.maxInt(u32))),
                 .buffer => 0,
             };
-            self.baked_binds.appendAssumeCapacity(.{
+            st.baked_binds.appendAssumeCapacity(.{
                 .mtl_buf = b.bind_buf,
                 .offset_or_len = b.offset_or_len,
                 .bytes_pool_off = pool_off_or_span,
@@ -490,12 +570,262 @@ pub const ReplayGraph = struct {
                 .kind = @intFromEnum(b.kind),
             });
         }
-        self.baked_vt = vt;
-        self.baked_valid = true;
+        st.baked_vt = vt;
+        st.baked_valid = true;
     }
 
     pub fn cmdCount(self: ReplayGraph) usize {
-        return self.cmds.items.len;
+        const st = self.stateConst() orelse return 0;
+        return st.cmds.items.len;
+    }
+
+    pub fn barrierCount(self: ReplayGraph) u32 {
+        const st = self.stateConst() orelse return 0;
+        var count: u32 = 0;
+        for (st.cmds.items) |cmd| {
+            if (cmd.barrier_before) count += 1;
+        }
+        return count;
+    }
+
+    pub fn isBaked(self: ReplayGraph) bool {
+        const st = self.stateConst() orelse return false;
+        return st.baked_valid;
+    }
+
+    pub fn invalidateBaked(self: *ReplayGraph) void {
+        if (self.stateMut()) |st| {
+            st.baked_valid = false;
+        }
+    }
+
+    pub fn bindingCount(self: ReplayGraph) usize {
+        const st = self.stateConst() orelse return 0;
+        return st.bindings.items.len;
+    }
+
+    pub fn cmdSummary(self: ReplayGraph, idx: usize) ?CmdSummary {
+        const st = self.stateConst() orelse return null;
+        if (idx >= st.cmds.items.len) return null;
+        const c = st.cmds.items[idx];
+        return .{
+            .pso_raw = c.pso.raw,
+            .kernel_id = c.pso.kernel_id,
+            .binding_start = c.binding_start,
+            .binding_count = c.binding_count,
+            .barrier_before = c.barrier_before,
+            .use_threadgroups = c.use_threadgroups,
+            .grid = c.grid,
+            .tg = c.tg,
+            .tgmem_len = c.tgmem_len,
+            .tgmem_idx = c.tgmem_idx,
+        };
+    }
+
+    pub fn bindingAt(self: ReplayGraph, idx: usize) ?SlotBinding {
+        const st = self.stateConst() orelse return null;
+        if (idx >= st.bindings.items.len) return null;
+        return st.bindings.items[idx];
+    }
+
+    pub fn bakedCmdCount(self: ReplayGraph) usize {
+        const st = self.stateConst() orelse return 0;
+        return st.baked_cmds.items.len;
+    }
+
+    pub fn bakedCmdAt(self: ReplayGraph, idx: usize) ?hal.ReplayCmd {
+        const st = self.stateConst() orelse return null;
+        if (idx >= st.baked_cmds.items.len) return null;
+        return st.baked_cmds.items[idx];
+    }
+
+    pub fn bakedBindAt(self: ReplayGraph, idx: usize) ?hal.ReplayBind {
+        const st = self.stateConst() orelse return null;
+        if (idx >= st.baked_binds.items.len) return null;
+        return st.baked_binds.items[idx];
+    }
+
+    pub fn bytesPoolLen(self: ReplayGraph) usize {
+        const st = self.stateConst() orelse return 0;
+        return st.bytes_pool.items.len;
+    }
+
+    pub fn bytesPoolSlice(self: ReplayGraph) []const u8 {
+        const st = self.stateConst() orelse return &.{};
+        return st.bytes_pool.items;
+    }
+
+    /// Test-only read-only slices for C-ABI negative-bounds unit/GPU probes.
+    pub fn bakedCmdsForTest(self: *const ReplayGraph) []const hal.ReplayCmd {
+        comptime {
+            if (!@import("builtin").is_test) {
+                @compileError("ReplayGraph.bakedCmdsForTest is test-only");
+            }
+        }
+        const st = self.stateConst() orelse return &.{};
+        return st.baked_cmds.items;
+    }
+
+    pub fn bakedCmdsMutForTest(self: *ReplayGraph) []hal.ReplayCmd {
+        comptime {
+            if (!@import("builtin").is_test) {
+                @compileError("ReplayGraph.bakedCmdsMutForTest is test-only");
+            }
+        }
+        const st = self.stateMut() orelse return &.{};
+        return st.baked_cmds.items;
+    }
+
+    pub fn bakedBindsForTest(self: *const ReplayGraph) []const hal.ReplayBind {
+        comptime {
+            if (!@import("builtin").is_test) {
+                @compileError("ReplayGraph.bakedBindsForTest is test-only");
+            }
+        }
+        const st = self.stateConst() orelse return &.{};
+        return st.baked_binds.items;
+    }
+
+    pub fn bindingsMutForTest(self: *ReplayGraph) []SlotBinding {
+        comptime {
+            if (!@import("builtin").is_test) {
+                @compileError("ReplayGraph.bindingsMutForTest is test-only");
+            }
+        }
+        const st = self.stateMut() orelse return &.{};
+        return st.bindings.items;
+    }
+
+    /// Controlled inline-bytes pool append for `Encoder` capture recording.
+    pub fn appendRecordedBytes(self: *ReplayGraph, bytes: []const u8) Error!u32 {
+        const st = try self.ensureState();
+        const pool_off: u32 = @intCast(st.bytes_pool.items.len);
+        st.bytes_pool.appendSlice(self.allocator, bytes) catch return Error.OutOfMemory;
+        return pool_off;
+    }
+
+    /// Controlled dispatch command append for `Encoder` capture recording (`#1747` PR 2).
+    /// Verifies `op_contract.checkBind(ticket, pso.kernel_id)` before recording and invalidates
+    /// any previously baked batch.
+    pub fn appendRecordedCmd(
+        self: *ReplayGraph,
+        ticket: op_contract.DispatchTicket,
+        pso: Pipeline,
+        staged_bindings: []const SlotBinding,
+        grid: [3]u32,
+        tg: [3]u32,
+        tgmem_len: usize,
+        tgmem_idx: u32,
+        barrier_before: bool,
+        use_threadgroups: bool,
+    ) Error!void {
+        op_contract.checkBind(ticket, pso.kernel_id) catch return Error.UnvalidatedDispatch;
+        if (staged_bindings.len > std.math.maxInt(u8)) return Error.BufferSlotOverflow;
+        const st = try self.ensureState();
+        st.baked_valid = false;
+        const binding_start: u32 = @intCast(st.bindings.items.len);
+        st.bindings.appendSlice(self.allocator, staged_bindings) catch return Error.OutOfMemory;
+        errdefer st.bindings.items.len = binding_start;
+        st.cmds.append(self.allocator, .{
+            .ticket = ticket,
+            .pso = pso,
+            .binding_start = binding_start,
+            .binding_count = @intCast(staged_bindings.len),
+            .barrier_before = barrier_before,
+            .use_threadgroups = use_threadgroups,
+            .grid = grid,
+            .tg = tg,
+            .tgmem_len = tgmem_len,
+            .tgmem_idx = tgmem_idx,
+        }) catch return Error.OutOfMemory;
+    }
+
+    /// Returns `true` if any recorded `.buffer` binding on `cap_raw` writes inside `allocs[alloc_idx]`.
+    pub fn hasWriteBindingInAlloc(
+        self: *const ReplayGraph,
+        cap_raw: *anyopaque,
+        allocs: []const ArenaAlloc,
+        alloc_idx: usize,
+    ) bool {
+        const st = self.stateConst() orelse return false;
+        for (st.bindings.items) |b| {
+            if (b.kind == .buffer and b.bind_buf == cap_raw and b.is_write) {
+                if (findArenaAlloc(allocs, b.offset_or_len) == alloc_idx) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Converts every recorded `.buffer` binding inside `allocs[alloc_idx]` on `cap_raw` into a
+    /// `.patch_tensor` slot (`patch_id`) and invalidates any baked batch.
+    pub fn convertAllocBindingsToPatch(
+        self: *ReplayGraph,
+        cap_raw: *anyopaque,
+        allocs: []const ArenaAlloc,
+        alloc_idx: usize,
+        patch_id: u16,
+        cap_base: SlotBinding.Base,
+    ) void {
+        const st = self.stateMut() orelse return;
+        st.baked_valid = false;
+        for (st.bindings.items) |*b| {
+            if (b.kind == .buffer and b.bind_buf == cap_raw) {
+                if (findArenaAlloc(allocs, b.offset_or_len) == alloc_idx) {
+                    b.toPatch(patch_id, cap_base);
+                }
+            }
+        }
+    }
+
+    /// Relocates every recorded `.buffer` binding anchored at `from.raw` onto `to` and invalidates
+    /// any baked batch.
+    pub fn relocateBufferBindings(self: *ReplayGraph, from: SlotBinding.Base, to: SlotBinding.Base) void {
+        const st = self.stateMut() orelse return;
+        st.baked_valid = false;
+        for (st.bindings.items) |*b| {
+            if (b.kind == .buffer and b.bind_buf == from.raw) {
+                b.relocate(from, to);
+            }
+        }
+    }
+
+    /// Sets `out_written[patch_id] = true` for every recorded written `.patch_tensor` binding
+    /// whose `patch_id < out_written.len`.
+    pub fn markWrittenInputPatches(self: *const ReplayGraph, out_written: []bool) void {
+        const st = self.stateConst() orelse return;
+        for (st.bindings.items) |b| {
+            if (b.kind == .patch_tensor and b.is_write and b.patch_id < out_written.len) {
+                out_written[b.patch_id] = true;
+            }
+        }
+    }
+
+    /// Appends unique written external `.buffer` handles (excluding `exclude_raw`) to `out`.
+    pub fn collectExternalWriteBuffers(
+        self: *const ReplayGraph,
+        allocator: std.mem.Allocator,
+        exclude_raw: ?*anyopaque,
+        out: *std.ArrayListUnmanaged(*anyopaque),
+    ) Error!void {
+        const st = self.stateConst() orelse return;
+        for (st.bindings.items) |b| {
+            if (b.kind == .buffer and b.is_write) {
+                if (b.bind_buf) |mb| {
+                    if (exclude_raw == null or mb != exclude_raw.?) {
+                        var seen = false;
+                        for (out.items) |ex| {
+                            if (ex == mb) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (!seen) {
+                            out.append(allocator, mb) catch return Error.OutOfMemory;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Read-only view of captured KV replay metadata (`kv_capture` itself is confined to
@@ -512,7 +842,8 @@ pub const ReplayGraph = struct {
 
     /// Returns `true` if any recorded `.patch_tensor` binding already uses a patch ID `>= min_patch_id`.
     pub fn hasPatchIdAtOrAbove(self: *const ReplayGraph, min_patch_id: u16) bool {
-        for (self.bindings.items) |b| {
+        const st = self.stateConst() orelse return false;
+        for (st.bindings.items) |b| {
             if (b.kind == .patch_tensor and b.patch_id >= min_patch_id) return true;
         }
         return false;
@@ -531,11 +862,12 @@ pub const ReplayGraph = struct {
         {
             return Error.InvalidShape;
         }
-        for (self.cmds.items) |cmd| {
+        const st = self.stateConst() orelse return;
+        for (st.cmds.items) |cmd| {
             const start: usize = cmd.binding_start;
             const end: usize = start + cmd.binding_count;
-            if (end > self.bindings.items.len) return Error.InvalidShape;
-            for (self.bindings.items[start..end]) |b| {
+            if (end > st.bindings.items.len) return Error.InvalidShape;
+            for (st.bindings.items[start..end]) |b| {
                 if (op_contract.ledgerTableRole(cmd.pso.kernel_id, b.slot)) |role| {
                     const expected_id: u16 = switch (role) {
                         .block_tables => meta.block_tables_patch_id,
@@ -557,7 +889,8 @@ pub const ReplayGraph = struct {
     /// so callers cannot replay stale KV tables without a fresh ledger lease (`#225` Lane B).
     pub fn isKvGraph(self: *const ReplayGraph) bool {
         if (self.kv_capture != null) return true;
-        for (self.cmds.items) |cmd| {
+        const st = self.stateConst() orelse return false;
+        for (st.cmds.items) |cmd| {
             if (op_contract.ledgerGovernedKernel(cmd.pso.kernel_id) != null) return true;
         }
         return false;
@@ -573,10 +906,11 @@ pub const ReplayGraph = struct {
         pub fn bindBytes(self: *CmdBuilder, slot: u8, data: []const u8) Error!void {
             if (self.binding_count == std.math.maxInt(u8)) return Error.BufferSlotOverflow;
             if (data.len == 0 or data.len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
-            const pool_off: u32 = @intCast(self.graph.bytes_pool.items.len);
+            const st = try self.graph.ensureState();
+            const pool_off: u32 = @intCast(st.bytes_pool.items.len);
             const sb = try SlotBinding.fromInlineBytes(slot, pool_off, data.len);
-            self.graph.bytes_pool.appendSlice(self.graph.allocator, data) catch return Error.OutOfMemory;
-            self.graph.bindings.append(self.graph.allocator, sb) catch return Error.OutOfMemory;
+            st.bytes_pool.appendSlice(self.graph.allocator, data) catch return Error.OutOfMemory;
+            st.bindings.append(self.graph.allocator, sb) catch return Error.OutOfMemory;
             self.binding_count += 1;
         }
 
@@ -592,7 +926,8 @@ pub const ReplayGraph = struct {
             if (self.binding_count == std.math.maxInt(u8)) return Error.BufferSlotOverflow;
             if (t.patchId() != null or t.mtlBuf() != null) {
                 const sb = try SlotBinding.fromTensor(slot, is_write, t);
-                self.graph.bindings.append(self.graph.allocator, sb) catch return Error.OutOfMemory;
+                const st = try self.graph.ensureState();
+                st.bindings.append(self.graph.allocator, sb) catch return Error.OutOfMemory;
                 self.binding_count += 1;
                 return;
             }
@@ -607,7 +942,8 @@ pub const ReplayGraph = struct {
         pub fn bindPatchSlotOffset(self: *CmdBuilder, slot: u8, patch_id: u16, rel_offset: usize) Error!void {
             if (slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
             if (self.binding_count == std.math.maxInt(u8)) return Error.BufferSlotOverflow;
-            self.graph.bindings.append(self.graph.allocator, .{
+            const st = try self.graph.ensureState();
+            st.bindings.append(self.graph.allocator, .{
                 .slot = slot,
                 .kind = .patch_tensor,
                 .patch_id = patch_id,
@@ -635,7 +971,9 @@ pub const ReplayGraph = struct {
             barrier_before: bool,
         ) Error!void {
             op_contract.checkBind(ticket, pso.kernel_id) catch return Error.UnvalidatedDispatch;
-            self.graph.cmds.append(self.graph.allocator, .{
+            const st = try self.graph.ensureState();
+            st.baked_valid = false;
+            st.cmds.append(self.graph.allocator, .{
                 .ticket = ticket,
                 .pso = pso,
                 .binding_start = self.binding_start,
@@ -651,10 +989,10 @@ pub const ReplayGraph = struct {
     };
 
     pub fn beginCmd(self: *ReplayGraph) CmdBuilder {
-        self.baked_valid = false;
+        self.invalidateBaked();
         return .{
             .graph = self,
-            .binding_start = @intCast(self.bindings.items.len),
+            .binding_start = @intCast(self.bindingCount()),
         };
     }
 
@@ -673,8 +1011,8 @@ pub const ReplayGraph = struct {
     }
 
     /// Binary search `sched_ext_by_buf` (sorted by `@intFromPtr(bind_buf)`) for `buf`.
-    fn findScheduledExtBuf(self: *const ReplayGraph, buf: *anyopaque) ?ScheduledExtBuf {
-        const items = self.sched_ext_by_buf.items;
+    fn findScheduledExtBuf(st: *const SealedState, buf: *anyopaque) ?ScheduledExtBuf {
+        const items = st.sched_ext_by_buf.items;
         const target = @intFromPtr(buf);
         var lo: usize = 0;
         var hi: usize = items.len;
@@ -694,8 +1032,8 @@ pub const ReplayGraph = struct {
 
     /// Upper-bound index in `sched_ext_ranged` (sorted by `host_lo`): returns the smallest index
     /// `idx` with `sched_ext_ranged[idx].host_lo >= q_hi` (so every overlapping entry has index `< idx`).
-    fn upperBoundExtHostLo(self: *const ReplayGraph, q_hi: usize) usize {
-        const items = self.sched_ext_ranged.items;
+    fn upperBoundExtHostLo(st: *const SealedState, q_hi: usize) usize {
+        const items = st.sched_ext_ranged.items;
         var lo: usize = 0;
         var hi: usize = items.len;
         while (lo < hi) {
@@ -741,13 +1079,14 @@ pub const ReplayGraph = struct {
         vt_kind: hal.BackendKind,
         comptime log_warn: bool,
     ) Error!void {
-        if (!self.sched_alias_active) return;
+        const st = self.stateConst() orelse return;
+        if (!st.sched_alias_active) return;
         const n_live = patch_tensors.len;
         if (n_live == 0) return;
 
-        const n_sched = self.sched_patch_class.items.len;
-        const any_live_written = self.sched_any_patch_written or (n_live > n_sched);
-        if (!any_live_written and !self.sched_any_ext_written) return;
+        const n_sched = st.sched_patch_class.items.len;
+        const any_live_written = st.sched_any_patch_written or (n_live > n_sched);
+        if (!any_live_written and !st.sched_any_ext_written) return;
 
         const check_metal = (vt_kind == .metal);
         const check_scheduled = (barrier_mode == .scheduled);
@@ -757,20 +1096,20 @@ pub const ReplayGraph = struct {
         const n_cached = @min(n_live, cached_spans.len);
         for (0..n_cached) |k| cached_spans[k] = patch_tensors[k].hostByteSpan();
 
-        const ext_ranged = self.sched_ext_ranged.items;
-        const prefix_max_hi = self.sched_ext_prefix_max_hi.items;
+        const ext_ranged = st.sched_ext_ranged.items;
+        const prefix_max_hi = st.sched_ext_prefix_max_hi.items;
 
         for (0..n_live) |i| {
             const bi = patch_tensors[i].mtlBuf();
             const ri = if (i < n_cached) cached_spans[i] else patch_tensors[i].hostByteSpan();
             if (bi == null and ri == null) continue;
 
-            const ci: ?usize = if (i < n_sched) self.sched_patch_class.items[i] else null;
-            const wi: bool = if (i < n_sched) self.sched_patch_written.items[i] else true;
+            const ci: ?usize = if (i < n_sched) st.sched_patch_class.items[i] else null;
+            const wi: bool = if (i < n_sched) st.sched_patch_written.items[i] else true;
 
             // 1. Live patch vs live patch (`j > i`).
             for (i + 1..n_live) |j| {
-                const wj: bool = if (j < n_sched) self.sched_patch_written.items[j] else true;
+                const wj: bool = if (j < n_sched) st.sched_patch_written.items[j] else true;
                 if (!wi and !wj) continue;
                 const bj = patch_tensors[j].mtlBuf();
                 const rj = if (j < n_cached) cached_spans[j] else patch_tensors[j].hostByteSpan();
@@ -791,7 +1130,7 @@ pub const ReplayGraph = struct {
                     }
                 }
                 if (check_scheduled) {
-                    const cj: ?usize = if (j < n_sched) self.sched_patch_class.items[j] else null;
+                    const cj: ?usize = if (j < n_sched) st.sched_patch_class.items[j] else null;
                     if (ci != null and cj != null and ci.? == cj.?) continue;
                     if (externalAccessOverlaps(bi, ri, bj, rj)) {
                         return Error.UnsupportedOperation;
@@ -802,7 +1141,7 @@ pub const ReplayGraph = struct {
             // 2. Live patch vs recorded external `.buffer` handles (O(log N) binary search).
             if (check_scheduled) {
                 if (bi) |b_ptr| {
-                    if (self.findScheduledExtBuf(b_ptr)) |ext_b| {
+                    if (findScheduledExtBuf(st, b_ptr)) |ext_b| {
                         if ((ci == null or ext_b.class_id != ci.?) and (wi or ext_b.is_written)) {
                             return Error.UnsupportedOperation;
                         }
@@ -813,7 +1152,7 @@ pub const ReplayGraph = struct {
             // 3. Live patch vs recorded external ranged `.buffer` entries (O(log N + K) interval search).
             if (ri) |ra| {
                 if (ext_ranged.len > 0) {
-                    var k = self.upperBoundExtHostLo(ra.hi);
+                    var k = upperBoundExtHostLo(st, ra.hi);
                     while (k > 0) {
                         if (prefix_max_hi[k - 1] <= ra.lo) break;
                         k -= 1;
@@ -863,11 +1202,15 @@ pub const ReplayGraph = struct {
     ) Error!void {
         try enc.checkLive();
         try self.checkLive(patch_tensors, barrier_mode, enc.vt.kind);
-        const verify_baked_pso = self.baked_valid and self.baked_cmds.items.len == self.cmds.items.len;
-        for (self.cmds.items, 0..) |cmd, ci| {
+        const st = self.stateConst() orelse return;
+        const verify_baked = st.baked_valid and st.baked_cmds.items.len == st.cmds.items.len;
+        for (st.cmds.items, 0..) |cmd, ci| {
             op_contract.checkBind(cmd.ticket, cmd.pso.kernel_id) catch return Error.UnvalidatedDispatch;
-            if (verify_baked_pso and self.baked_cmds.items[ci].pso != cmd.pso.raw) {
-                return Error.UnvalidatedDispatch;
+            if (verify_baked) {
+                const expected = deriveBakedCmd(cmd, st.bindings.items.len) orelse return Error.UnvalidatedDispatch;
+                if (!bakedCmdMatches(st.baked_cmds.items[ci], expected)) {
+                    return Error.UnvalidatedDispatch;
+                }
             }
         }
         if (enc.raw != null) {
@@ -879,7 +1222,7 @@ pub const ReplayGraph = struct {
                 }
             }
             if (!enc.hasGraphHoldForDebug()) {
-                for (self.bindings.items) |b| {
+                for (st.bindings.items) |b| {
                     if (b.kind == .buffer) {
                         if (b.bind_buf) |mb| enc.recordUnboundBufForDebug(mb);
                     }
@@ -887,13 +1230,14 @@ pub const ReplayGraph = struct {
             }
         }
         if (comptime !VERIFY_READONLY_INPUTS) {
-            if (self.baked_valid and
+            const enc_raw_vt = RawEncVt.unwrap(enc.vt._raw_enc_vt);
+            if (st.baked_valid and
                 enc.raw != null and
                 enc.recorder == null and
-                enc.vt.encReplayBatch != null and
-                self.baked_vt == enc.vt and
-                self.baked_cmds.items.len == self.cmds.items.len and
-                self.baked_binds.items.len == self.bindings.items.len and
+                enc_raw_vt.encReplayBatch != null and
+                st.baked_vt == enc.vt and
+                st.baked_cmds.items.len == st.cmds.items.len and
+                st.baked_binds.items.len == st.bindings.items.len and
                 patch_tensors.len <= 512)
             {
                 var c_patches: [512]hal.ReplayPatchTensor = undefined;
@@ -921,7 +1265,7 @@ pub const ReplayGraph = struct {
                 if (all_supported_patches) {
                     enc.prepareDirectRawEncode();
                     defer enc.invalidateCachedState();
-                    const replay_batch_fn = enc.vt.encReplayBatch.?;
+                    const replay_batch_fn = enc_raw_vt.encReplayBatch.?;
                     const mode_u8: u8 = switch (barrier_mode) {
                         .scheduled => 0,
                         .none => 1,
@@ -929,18 +1273,18 @@ pub const ReplayGraph = struct {
                     };
                     try replay_batch_fn(
                         enc.raw.?,
-                        self.baked_cmds.items.ptr,
-                        @intCast(self.baked_cmds.items.len),
-                        self.baked_binds.items.ptr,
-                        @intCast(self.baked_binds.items.len),
-                        if (self.bytes_pool.items.len > 0) self.bytes_pool.items.ptr else null,
-                        self.bytes_pool.items.len,
+                        st.baked_cmds.items.ptr,
+                        @intCast(st.baked_cmds.items.len),
+                        st.baked_binds.items.ptr,
+                        @intCast(st.baked_binds.items.len),
+                        if (st.bytes_pool.items.len > 0) st.bytes_pool.items.ptr else null,
+                        st.bytes_pool.items.len,
                         if (patch_tensors.len > 0) &c_patches else null,
                         @intCast(patch_tensors.len),
                         mode_u8,
                     );
-                    enc.dispatch_count += @intCast(self.baked_cmds.items.len);
-                    for (self.cmds.items) |cmd| {
+                    enc.dispatch_count += @intCast(st.baked_cmds.items.len);
+                    for (st.cmds.items) |cmd| {
                         encoder.recordLiveDispatchKernelId(cmd.pso.kernel_id);
                     }
                     return;
@@ -950,11 +1294,11 @@ pub const ReplayGraph = struct {
 
         var last_pso_raw: ?*anyopaque = null;
         var last_kernel_id: u64 = 0;
-        for (self.cmds.items, 0..) |cmd, ci| {
+        for (st.cmds.items, 0..) |cmd, ci| {
             if (cmd.pso.vt != enc.vt) return Error.UnsupportedOperation;
             if (comptime VERIFY_READONLY_INPUTS) {
                 if (enc.raw != null and enc.recorder == null and cmd.pso.kernel_id == CUSTOM_KERNEL_ID) {
-                    try self.replayVerifiedCustomCmd(enc, cmd, patch_tensors);
+                    try self.replayVerifiedCustomCmd(st, enc, cmd, patch_tensors);
                     last_pso_raw = null;
                     last_kernel_id = 0;
                     continue;
@@ -976,15 +1320,16 @@ pub const ReplayGraph = struct {
             }
             const start = cmd.binding_start;
             const end = start + cmd.binding_count;
-            if (enc.raw != null and enc.recorder == null and enc.vt.encSetBuffers != null) {
-                const raw_enc = enc.raw.?;
-                const set_bufs_fn = enc.vt.encSetBuffers.?;
+            const enc_raw_vt_slow = RawEncVt.unwrap(enc.vt._raw_enc_vt);
+            if (enc.raw != null and enc.recorder == null and enc_raw_vt_slow.encSetBuffers != null) {
+                const raw_enc_handle = enc.raw.?;
+                const set_bufs_fn = enc_raw_vt_slow.encSetBuffers.?;
                 var run_bufs: [types.MAX_METAL_BUFFERS]*anyopaque = undefined;
                 var run_offs: [types.MAX_METAL_BUFFERS]usize = undefined;
                 var run_start: u32 = 0;
                 var run_len: u32 = 0;
 
-                for (self.bindings.items[start..end]) |b| {
+                for (st.bindings.items[start..end]) |b| {
                     var resolved_buf: ?*anyopaque = null;
                     var resolved_off: usize = 0;
                     switch (b.kind) {
@@ -994,13 +1339,13 @@ pub const ReplayGraph = struct {
                         },
                         .inline_bytes => {
                             if (run_len > 0) {
-                                try set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
+                                try set_bufs_fn(raw_enc_handle, &run_bufs, &run_offs, run_start, run_len);
                                 run_len = 0;
                             }
                             if (b.slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
-                            const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
+                            const slice = st.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
                             if (slice.len == 0 or slice.len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
-                            enc.vt.encSetBytes(raw_enc, slice.ptr, slice.len, b.slot);
+                            enc_raw_vt_slow.encSetBytes(raw_enc_handle, slice.ptr, slice.len, b.slot);
                             continue;
                         },
                         .patch_tensor => {
@@ -1011,7 +1356,7 @@ pub const ReplayGraph = struct {
                                 resolved_off = pt.byteOffset();
                             } else if (pt.inlineBytes()) |ib| {
                                 if (run_len > 0) {
-                                    try set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
+                                    try set_bufs_fn(raw_enc_handle, &run_bufs, &run_offs, run_start, run_len);
                                     run_len = 0;
                                 }
                                 try enc.setBytes(ib.ptr, ib.len, b.slot);
@@ -1028,7 +1373,7 @@ pub const ReplayGraph = struct {
                         run_len += 1;
                     } else {
                         if (run_len > 0) {
-                            try set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
+                            try set_bufs_fn(raw_enc_handle, &run_bufs, &run_offs, run_start, run_len);
                         }
                         run_start = b.slot;
                         run_bufs[0] = resolved_buf.?;
@@ -1037,14 +1382,14 @@ pub const ReplayGraph = struct {
                     }
                 }
                 if (run_len > 0) {
-                    try set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
+                    try set_bufs_fn(raw_enc_handle, &run_bufs, &run_offs, run_start, run_len);
                 }
             } else if (enc.recorder != null) {
-                for (self.bindings.items[start..end]) |b| {
+                for (st.bindings.items[start..end]) |b| {
                     switch (b.kind) {
                         .buffer => try enc.stageSlotBindingFromReplay(b, false),
                         .inline_bytes => {
-                            const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
+                            const slice = st.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
                             try enc.setBytes(slice.ptr, slice.len, b.slot);
                         },
                         .patch_tensor => {
@@ -1068,11 +1413,11 @@ pub const ReplayGraph = struct {
                     }
                 }
             } else {
-                for (self.bindings.items[start..end]) |b| {
+                for (st.bindings.items[start..end]) |b| {
                     switch (b.kind) {
                         .buffer => try enc.setBufferFromReplay(b.bind_buf.?, b.offset_or_len, b.slot),
                         .inline_bytes => {
-                            const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
+                            const slice = st.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
                             try enc.setBytes(slice.ptr, slice.len, b.slot);
                         },
                         .patch_tensor => {
@@ -1518,7 +1863,8 @@ pub const ReplayGraph = struct {
     };
 
     fn replayVerifiedCustomCmd(
-        self: *const ReplayGraph,
+        _: *const ReplayGraph,
+        st: *const SealedState,
         enc: *Encoder,
         cmd: DispatchCmd,
         patch_tensors: []const Tensor,
@@ -1530,12 +1876,12 @@ pub const ReplayGraph = struct {
         var vbinds: [types.MAX_METAL_BUFFERS]verify_readonly.VerifyBinding = undefined;
         var n_vbinds: usize = 0;
 
-        for (self.bindings.items[start..end]) |b| {
+        for (st.bindings.items[start..end]) |b| {
             if (b.slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
             const reflected_write = (ws & (@as(u32, 1) << @as(u5, @intCast(b.slot)))) != 0;
             const eff_write = b.is_write or reflected_write;
             const nm: []const u8 = if (b.verify_name_len > 0)
-                self.bytes_pool.items[b.verify_name_off .. b.verify_name_off + b.verify_name_len]
+                st.bytes_pool.items[b.verify_name_off .. b.verify_name_off + b.verify_name_len]
             else
                 "";
 
@@ -1610,11 +1956,11 @@ pub const ReplayGraph = struct {
         if (cmd.tgmem_len > 0) {
             try iso_enc.setThreadgroupMemory(cmd.tgmem_len, cmd.tgmem_idx);
         }
-        for (self.bindings.items[start..end]) |b| {
+        for (st.bindings.items[start..end]) |b| {
             switch (b.kind) {
                 .buffer => try iso_enc.setBufferFromReplay(b.bind_buf.?, b.offset_or_len, b.slot),
                 .inline_bytes => {
-                    const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
+                    const slice = st.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
                     try iso_enc.setBytes(slice.ptr, slice.len, b.slot);
                 },
                 .patch_tensor => {
@@ -1672,15 +2018,15 @@ pub const ReplayGraph = struct {
         return self.scheduleConcurrentGraphImpl(allocs, cap_raw, patches.len, patches, enable_concurrent);
     }
 
-    fn saveAliasContract(self: *ReplayGraph, a_mem: std.mem.Allocator, alias_map: *const ExternalAliasMap) Error!void {
-        self.sched_patch_class.appendSlice(a_mem, alias_map.patch_class) catch return Error.OutOfMemory;
-        self.sched_patch_written.appendSlice(a_mem, alias_map.patch_written) catch return Error.OutOfMemory;
-        self.sched_ext_ranged.appendSlice(a_mem, alias_map.ext_ranged.items) catch return Error.OutOfMemory;
-        self.sched_ext_prefix_max_hi.appendSlice(a_mem, alias_map.ext_prefix_max_hi.items) catch return Error.OutOfMemory;
-        self.sched_ext_by_buf.appendSlice(a_mem, alias_map.ext_by_buf.items) catch return Error.OutOfMemory;
-        self.sched_any_patch_written = alias_map.any_patch_written;
-        self.sched_any_ext_written = alias_map.any_ext_written;
-        self.sched_alias_active = true;
+    fn saveAliasContract(st: *SealedState, a_mem: std.mem.Allocator, alias_map: *const ExternalAliasMap) Error!void {
+        st.sched_patch_class.appendSlice(a_mem, alias_map.patch_class) catch return Error.OutOfMemory;
+        st.sched_patch_written.appendSlice(a_mem, alias_map.patch_written) catch return Error.OutOfMemory;
+        st.sched_ext_ranged.appendSlice(a_mem, alias_map.ext_ranged.items) catch return Error.OutOfMemory;
+        st.sched_ext_prefix_max_hi.appendSlice(a_mem, alias_map.ext_prefix_max_hi.items) catch return Error.OutOfMemory;
+        st.sched_ext_by_buf.appendSlice(a_mem, alias_map.ext_by_buf.items) catch return Error.OutOfMemory;
+        st.sched_any_patch_written = alias_map.any_patch_written;
+        st.sched_any_ext_written = alias_map.any_ext_written;
+        st.sched_alias_active = true;
     }
 
     fn scheduleConcurrentGraphImpl(
@@ -1692,24 +2038,28 @@ pub const ReplayGraph = struct {
         enable_concurrent: bool,
     ) Error!ScheduleResult {
         const a_mem = self.allocator;
-        self.baked_valid = false;
-        self.sched_alias_active = false;
-        self.sched_any_patch_written = false;
-        self.sched_any_ext_written = false;
-        self.sched_patch_class.clearRetainingCapacity();
-        self.sched_patch_written.clearRetainingCapacity();
-        self.sched_ext_ranged.clearRetainingCapacity();
-        self.sched_ext_prefix_max_hi.clearRetainingCapacity();
-        self.sched_ext_by_buf.clearRetainingCapacity();
         self.last_alias_conflict = null;
+        const st = self.stateMut() orelse {
+            const empty_waves = a_mem.alloc(u32, 0) catch return Error.OutOfMemory;
+            return .{ .cmd_waves = empty_waves, .n_waves = 0 };
+        };
+        st.baked_valid = false;
+        st.sched_alias_active = false;
+        st.sched_any_patch_written = false;
+        st.sched_any_ext_written = false;
+        st.sched_patch_class.clearRetainingCapacity();
+        st.sched_patch_written.clearRetainingCapacity();
+        st.sched_ext_ranged.clearRetainingCapacity();
+        st.sched_ext_prefix_max_hi.clearRetainingCapacity();
+        st.sched_ext_by_buf.clearRetainingCapacity();
 
-        const n_cmds = self.cmds.items.len;
+        const n_cmds = st.cmds.items.len;
         const cmd_waves = a_mem.alloc(u32, n_cmds) catch return Error.OutOfMemory;
         errdefer a_mem.free(cmd_waves);
         if (n_cmds == 0) return .{ .cmd_waves = cmd_waves, .n_waves = 0 };
 
         const is_metal = blk: {
-            for (self.cmds.items) |cmd| {
+            for (st.cmds.items) |cmd| {
                 if (cmd.pso.vt.kind == .metal) break :blk true;
             }
             break :blk false;
@@ -1720,8 +2070,8 @@ pub const ReplayGraph = struct {
         // (probe B proved `MTLDispatchTypeSerial` + barriers still reads stale data across 2 handles).
         var alias_map = try ExternalAliasMap.build(
             a_mem,
-            self.cmds.items,
-            self.bindings.items,
+            st.cmds.items,
+            st.bindings.items,
             cap_raw,
             in_count,
             patches,
@@ -1731,10 +2081,10 @@ pub const ReplayGraph = struct {
         defer alias_map.deinit(a_mem);
 
         if (!enable_concurrent) {
-            try self.saveAliasContract(a_mem, &alias_map);
+            try saveAliasContract(st, a_mem, &alias_map);
             for (0..n_cmds) |ci| {
                 cmd_waves[ci] = @intCast(ci);
-                self.cmds.items[ci].barrier_before = (ci > 0);
+                st.cmds.items[ci].barrier_before = (ci > 0);
             }
             return .{ .cmd_waves = cmd_waves, .n_waves = @intCast(n_cmds) };
         }
@@ -1752,14 +2102,14 @@ pub const ReplayGraph = struct {
         defer a_mem.free(orig_lvl);
 
         var max_lvl_so_far: i32 = -1;
-        for (self.cmds.items, 0..) |cmd, ci| {
+        for (st.cmds.items, 0..) |cmd, ci| {
             var lvl: i32 = 0;
             if (cmd.barrier_before and max_lvl_so_far >= 0) {
                 lvl = @max(lvl, max_lvl_so_far + 1);
             }
             const start = cmd.binding_start;
             const end = start + cmd.binding_count;
-            for (self.bindings.items[start..end], start..) |b, bi| {
+            for (st.bindings.items[start..end], start..) |b, bi| {
                 const res_id: usize = if (b.kind == .buffer and b.bind_buf == cap_raw)
                     findArenaAlloc(allocs, b.offset_or_len) orelse return Error.InvalidShape
                 else if (alias_map.binding_res[bi]) |ext_cls|
@@ -1775,7 +2125,7 @@ pub const ReplayGraph = struct {
             }
             orig_lvl[ci] = lvl;
             if (lvl > max_lvl_so_far) max_lvl_so_far = lvl;
-            for (self.bindings.items[start..end], start..) |b, bi| {
+            for (st.bindings.items[start..end], start..) |b, bi| {
                 const res_id: usize = if (b.kind == .buffer and b.bind_buf == cap_raw)
                     findArenaAlloc(allocs, b.offset_or_len) orelse return Error.InvalidShape
                 else if (alias_map.binding_res[bi]) |ext_cls|
@@ -1792,7 +2142,7 @@ pub const ReplayGraph = struct {
 
         // Persist the scheduled alias contract ALWAYS (even for `in_count == 0`) so `checkLive` /
         // `replayWithMode` validates post-schedule output patch slots against all external bindings.
-        try self.saveAliasContract(a_mem, &alias_map);
+        try saveAliasContract(st, a_mem, &alias_map);
 
         // Stably sort commands by `(orig_lvl[idx], idx)` (BFS level order, 100% deterministic).
         const perm = a_mem.alloc(usize, n_cmds) catch return Error.OutOfMemory;
@@ -1811,14 +2161,14 @@ pub const ReplayGraph = struct {
         defer a_mem.free(sorted_cmds);
         var max_wave: u32 = 0;
         for (perm, 0..) |orig_i, k| {
-            var c = self.cmds.items[orig_i];
+            var c = st.cmds.items[orig_i];
             const w: u32 = @intCast(orig_lvl[orig_i]);
             c.barrier_before = (k > 0 and orig_lvl[orig_i] > orig_lvl[perm[k - 1]]);
             sorted_cmds[k] = c;
             cmd_waves[k] = w;
             if (w > max_wave) max_wave = w;
         }
-        @memcpy(self.cmds.items, sorted_cmds);
+        @memcpy(st.cmds.items, sorted_cmds);
         return .{ .cmd_waves = cmd_waves, .n_waves = max_wave + 1 };
     }
 
@@ -1834,14 +2184,17 @@ pub const ReplayGraph = struct {
         cap_raw: *anyopaque,
         target_arena: *Arena,
     ) Error!usize {
-        if (cmd_waves.len < self.cmds.items.len) return Error.InvalidShape;
+        const st_opt = self.stateMut();
+        const cmds_items: []const DispatchCmd = if (st_opt) |st| st.cmds.items else &.{};
+        const binds_items: []SlotBinding = if (st_opt) |st| st.bindings.items else &.{};
+        if (cmd_waves.len < cmds_items.len) return Error.InvalidShape;
         const a_mem = self.allocator;
         // 1. Compute exact [first_wave, last_wave] liveness interval for every allocation in `cap_raw`.
-        for (self.cmds.items, 0..) |cmd, ci| {
+        for (cmds_items, 0..) |cmd, ci| {
             const w_u32: u32 = cmd_waves[ci];
             const start = cmd.binding_start;
             const end = start + cmd.binding_count;
-            for (self.bindings.items[start..end]) |b| {
+            for (binds_items[start..end]) |b| {
                 if (b.kind == .buffer and b.bind_buf == cap_raw) {
                     const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return Error.InvalidShape;
                     allocs[ai].used = true;
@@ -1924,10 +2277,10 @@ pub const ReplayGraph = struct {
         }
 
         // 3. Remap every ReplayGraph binding + out_spec from `cap_raw` -> `target_arena.buf.raw`.
-        self.baked_valid = false;
+        if (st_opt) |st| st.baked_valid = false;
         const dst_raw = target_arena.buf.raw;
         const dst_ptr = target_arena.buf.ptr;
-        for (self.bindings.items) |*b| {
+        for (binds_items) |*b| {
             if (b.kind == .buffer and b.bind_buf == cap_raw) {
                 const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return Error.InvalidShape;
                 const al = allocs[ai];

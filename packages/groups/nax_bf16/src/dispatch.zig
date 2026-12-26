@@ -1063,14 +1063,6 @@ test "nax_bf16 dispatch: C-plugin compile with unreported static TG memory fails
         fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
             return qs.Error.UnsupportedOperation;
         }
-        fn encSetKernel(_: *anyopaque, _: *anyopaque) void {}
-        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
-        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
-        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
-        fn encBarrier(_: *anyopaque) void {}
-        fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
-        fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
-        fn encEnd(_: *anyopaque) void {}
         fn cmdAddCompletedHandler(_: *anyopaque, _: qs.backend.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
@@ -1120,16 +1112,7 @@ test "nax_bf16 dispatch: C-plugin compile with unreported static TG memory fails
             .cmdSignalEvent = cmdSignalEvent,
             .cmdBeginCompute = cmdBeginCompute,
             .cmdBeginComputeConcurrent = null,
-            .encSetKernel = encSetKernel,
-            .encSetBuffer = encSetBuffer,
-            .encSetBuffers = null,
-            .encReplayBatch = null,
-            .encSetBytes = encSetBytes,
-            .encSetSharedMem = encSetSharedMem,
-            .encBarrier = encBarrier,
-            .encLaunchBlocks = encLaunchBlocks,
-            .encLaunchThreads = encLaunchThreads,
-            .encEnd = encEnd,
+            ._raw_enc_vt = qs.backend.stubVTable(.metal)._raw_enc_vt,
             .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,

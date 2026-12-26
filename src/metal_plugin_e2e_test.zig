@@ -47,8 +47,8 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
 
     // 4. Compile & execute a real MSL kernel through the plugin on a concurrent compute encoder.
     try std.testing.expect(ctx.dev.vt.cmdBeginComputeConcurrent != null);
-    try std.testing.expect(ctx.dev.vt.encReplayBatch != null);
-    try std.testing.expect(ctx.dev.vt.encSetBuffers != null);
+    try std.testing.expect(ctx.dev.vt.hasReplayBatch());
+    try std.testing.expect(ctx.dev.vt.hasSetBuffers());
 
     // Install a zero-production-overhead counting trampoline over the loaded plugin VTable
     // to prove `cmdBeginComputeConcurrent` and `encReplayBatch` actually execute (no fallback).
@@ -149,7 +149,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     }
     try std.testing.expectEqual(@as(usize, 1), graph.cmdCount());
     try graph.bakeReplayBatch();
-    try std.testing.expect(graph.baked_valid);
+    try std.testing.expect(graph.isBaked());
 
     {
         var cb = try ctx.beginCommandBuffer(false);

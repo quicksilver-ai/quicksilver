@@ -12,6 +12,8 @@ const config = @import("../config.zig");
 const types = @import("../types.zig");
 const plugin_boundary = @import("../plugin_boundary.zig");
 const hal = @import("backend.zig");
+const raw_enc = @import("raw_encoder_vtable");
+const RawEncVt = raw_enc.Table(Error, hal.ReplayCmd, hal.ReplayBind, hal.ReplayPatchTensor);
 const qd_observe = @import("qd_observe");
 const capability = @import("capability");
 
@@ -284,8 +286,19 @@ pub const SLOT_MAP = [_]SlotMapping{
     .{ .hal_name = "lastError", .c_name = "last_error", .shape = .last_error },
 };
 
+fn isRawEncSlot(comptime row: SlotMapping) bool {
+    return @hasField(RawEncVt, row.hal_name);
+}
+
+fn HalSlotType(comptime row: SlotMapping) type {
+    return if (comptime isRawEncSlot(row))
+        @FieldType(RawEncVt, row.hal_name)
+    else
+        @FieldType(VTable, row.hal_name);
+}
+
 pub fn isOptionalHalSlot(comptime row: SlotMapping) bool {
-    return @typeInfo(@FieldType(VTable, row.hal_name)) == .optional;
+    return @typeInfo(HalSlotType(row)) == .optional;
 }
 
 /// Returns the first mandatory C field/slot name that is missing/invalid for `kind`, or null
@@ -648,15 +661,23 @@ fn clearKindFailureLocked(kind: BackendKind) void {
 /// optional slot that the loaded C plugin left NULL so callers inspecting `vt.<optionalSlot>`
 /// observe exact backend capability parity (derived from `SLOT_MAP`).
 fn bindDynamicVTableLocked(kind: BackendKind, c_vt: *const QsBackendVTable) *const VTable {
+    @setEvalBranchQuota(10_000);
     const idx = @backingInt(kind);
     var vt = g_dyn_vtable_templates[idx];
+    var enc_vt = g_dyn_raw_enc_templates[idx];
     inline for (SLOT_MAP) |row| {
         if (comptime isOptionalHalSlot(row)) {
             if (@field(c_vt, row.c_name) == null) {
-                @field(vt, row.hal_name) = null;
+                if (comptime isRawEncSlot(row)) {
+                    @field(enc_vt, row.hal_name) = null;
+                } else {
+                    @field(vt, row.hal_name) = null;
+                }
             }
         }
     }
+    g_dyn_raw_enc_vtables[idx] = enc_vt;
+    vt._raw_enc_vt = g_dyn_raw_enc_vtables[idx].erase();
     g_dyn_vtables[idx] = vt;
     return &g_dyn_vtables[idx];
 }
@@ -760,7 +781,7 @@ fn mapReplayErr(err: Error) c_int {
 
 /// Generates the single Zig `hal.VTable` trampoline function for `row`, bound exclusively
 /// to `QsBackendVTable.<row.c_name>` so cross-wiring same-signature slots is impossible.
-fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldType(VTable, row.hal_name) {
+fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) HalSlotType(row) {
     const idx = @backingInt(kind);
     const missing_err = if (comptime isOptionalHalSlot(row)) Error.UnsupportedOperation else Error.PluginAbiMismatch;
     const SlotFn = @FieldType(QsBackendVTable, row.c_name);
@@ -1146,25 +1167,54 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
     };
 }
 
+fn makeDynamicRawEncVTable(comptime kind: BackendKind) RawEncVt {
+    @setEvalBranchQuota(10_000);
+    var out: RawEncVt = undefined;
+    inline for (SLOT_MAP) |row| {
+        if (comptime isRawEncSlot(row)) {
+            @field(out, row.hal_name) = dynSlotAdapter(kind, row);
+        }
+    }
+    return out;
+}
+
+const g_dyn_raw_enc_templates = [NUM_KINDS]RawEncVt{
+    makeDynamicRawEncVTable(.metal),
+    makeDynamicRawEncVTable(.cuda),
+    makeDynamicRawEncVTable(.hip),
+    makeDynamicRawEncVTable(.rdna4_hsa),
+};
+
+var g_dyn_raw_enc_vtables: [NUM_KINDS]RawEncVt = g_dyn_raw_enc_templates;
+
 /// Comptime-generated Zig `hal.VTable` trampoline forwarding directly into the dynamically
 /// loaded C ABI `QsBackendVTable` for backend slot `kind`, derived solely from `SLOT_MAP`.
-fn makeDynamicVTable(comptime kind: BackendKind) VTable {
+fn makeDynamicVTable(comptime kind: BackendKind, raw_enc_vt: *const hal.OpaqueEncoderVTable) VTable {
+    @setEvalBranchQuota(10_000);
     var out: VTable = undefined;
     out.kind = kind;
+    out._raw_enc_vt = raw_enc_vt;
     inline for (SLOT_MAP) |row| {
-        @field(out, row.hal_name) = dynSlotAdapter(kind, row);
+        if (comptime !isRawEncSlot(row)) {
+            @field(out, row.hal_name) = dynSlotAdapter(kind, row);
+        }
     }
     return out;
 }
 
 const g_dyn_vtable_templates = [NUM_KINDS]VTable{
-    makeDynamicVTable(.metal),
-    makeDynamicVTable(.cuda),
-    makeDynamicVTable(.hip),
-    makeDynamicVTable(.rdna4_hsa),
+    makeDynamicVTable(.metal, g_dyn_raw_enc_templates[@backingInt(BackendKind.metal)].erase()),
+    makeDynamicVTable(.cuda, g_dyn_raw_enc_templates[@backingInt(BackendKind.cuda)].erase()),
+    makeDynamicVTable(.hip, g_dyn_raw_enc_templates[@backingInt(BackendKind.hip)].erase()),
+    makeDynamicVTable(.rdna4_hsa, g_dyn_raw_enc_templates[@backingInt(BackendKind.rdna4_hsa)].erase()),
 };
 
-var g_dyn_vtables: [NUM_KINDS]VTable = g_dyn_vtable_templates;
+var g_dyn_vtables: [NUM_KINDS]VTable = .{
+    makeDynamicVTable(.metal, g_dyn_raw_enc_vtables[@backingInt(BackendKind.metal)].erase()),
+    makeDynamicVTable(.cuda, g_dyn_raw_enc_vtables[@backingInt(BackendKind.cuda)].erase()),
+    makeDynamicVTable(.hip, g_dyn_raw_enc_vtables[@backingInt(BackendKind.hip)].erase()),
+    makeDynamicVTable(.rdna4_hsa, g_dyn_raw_enc_vtables[@backingInt(BackendKind.rdna4_hsa)].erase()),
+};
 
 /// Reports whether `vt` is one of the registry's dynamically loaded plugin VTables.
 pub fn isDynamicVTable(vt: *const VTable) bool {
@@ -1178,7 +1228,10 @@ pub fn isDynamicVTable(vt: *const VTable) bool {
 /// Generates the single C ABI exporter function for `row`, bound exclusively to
 /// `hal.VTable.<row.hal_name>` so cross-wiring same-signature slots is impossible.
 fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldType(QsBackendVTable, row.c_name) {
-    const raw_field = @field(vt, row.hal_name);
+    const raw_field = if (comptime isRawEncSlot(row))
+        @field(RawEncVt.unwrap(vt._raw_enc_vt), row.hal_name)
+    else
+        @field(vt, row.hal_name);
     const hal_fn = if (comptime isOptionalHalSlot(row))
         raw_field orelse return null
     else
@@ -1530,6 +1583,7 @@ pub fn exportZigVTable(
     comptime vt: *const VTable,
     comptime pkg_version: [:0]const u8,
 ) QsBackendVTable {
+    @setEvalBranchQuota(10_000);
     var out: QsBackendVTable = undefined;
     out.struct_size = @sizeOf(QsBackendVTable);
     out.kind = @backingInt(vt.kind);
@@ -1556,12 +1610,18 @@ pub fn exportZigVTable(
 comptime {
     @setEvalBranchQuota(100_000);
     const hal_info = @typeInfo(VTable).@"struct";
+    const raw_info = @typeInfo(RawEncVt).@"struct";
     const c_info = @typeInfo(QsBackendVTable).@"struct";
 
-    // 1. Zero default values on `hal.VTable` and `QsBackendVTable` so every literal names every slot.
+    // 1. Zero default values on `hal.VTable`, `RawEncVt`, and `QsBackendVTable` so every literal names every slot.
     for (hal_info.field_names, hal_info.field_attrs) |fname, fattr| {
         if (fattr.default_value_ptr != null) {
             @compileError("hal.VTable." ++ fname ++ " must not have a default value");
+        }
+    }
+    for (raw_info.field_names, raw_info.field_attrs) |fname, fattr| {
+        if (fattr.default_value_ptr != null) {
+            @compileError("RawEncoderVTable." ++ fname ++ " must not have a default value");
         }
     }
     for (c_info.field_names, c_info.field_attrs) |fname, fattr| {
@@ -1570,10 +1630,10 @@ comptime {
         }
     }
 
-    // 2. Exact bijection: hal.VTable (minus `kind`) <-> SLOT_MAP <-> QsBackendVTable (minus 4 header fields).
+    // 2. Exact bijection: (hal.VTable minus `kind`, `_raw_enc_vt`) U RawEncVt <-> SLOT_MAP <-> QsBackendVTable (minus 4 header fields).
     var hal_fn_count: usize = 0;
     for (hal_info.field_names) |fname| {
-        if (std.mem.eql(u8, fname, "kind")) continue;
+        if (std.mem.eql(u8, fname, "kind") or std.mem.eql(u8, fname, "_raw_enc_vt")) continue;
         hal_fn_count += 1;
         var matches: usize = 0;
         for (SLOT_MAP) |m| {
@@ -1583,8 +1643,18 @@ comptime {
             @compileError("hal.VTable." ++ fname ++ " must appear exactly once in SLOT_MAP");
         }
     }
+    for (raw_info.field_names) |fname| {
+        hal_fn_count += 1;
+        var matches: usize = 0;
+        for (SLOT_MAP) |m| {
+            if (std.mem.eql(u8, m.hal_name, fname)) matches += 1;
+        }
+        if (matches != 1) {
+            @compileError("RawEncoderVTable." ++ fname ++ " must appear exactly once in SLOT_MAP");
+        }
+    }
     if (hal_fn_count != SLOT_MAP.len) {
-        @compileError("SLOT_MAP count does not match hal.VTable function slot count");
+        @compileError("SLOT_MAP count does not match hal.VTable + RawEncoderVTable function slot count");
     }
 
     var c_fn_count: usize = 0;
@@ -1609,14 +1679,21 @@ comptime {
         @compileError("SLOT_MAP count does not match QsBackendVTable function slot count");
     }
 
-    // 3. Both `makeDynamicVTable` and `exportZigVTable` must forward every slot in SLOT_MAP.
+    // 3. Both `makeDynamicVTable`/`makeDynamicRawEncVTable` and `exportZigVTable` must forward every slot in SLOT_MAP.
     //    Dropping or nulling any forwarded slot in either trampoline is a compile error (T1).
     const full_dyn = g_dyn_vtable_templates[@backingInt(BackendKind.metal)];
+    const full_dyn_raw = g_dyn_raw_enc_templates[@backingInt(BackendKind.metal)];
     const full_c = exportZigVTable(&g_dyn_vtable_templates[@backingInt(BackendKind.metal)], "0.0.0");
     for (SLOT_MAP) |row| {
         if (isOptionalHalSlot(row)) {
-            if (@field(full_dyn, row.hal_name) == null) {
-                @compileError("makeDynamicVTable dropped slot hal.VTable." ++ row.hal_name);
+            if (isRawEncSlot(row)) {
+                if (@field(full_dyn_raw, row.hal_name) == null) {
+                    @compileError("makeDynamicRawEncVTable dropped slot RawEncoderVTable." ++ row.hal_name);
+                }
+            } else {
+                if (@field(full_dyn, row.hal_name) == null) {
+                    @compileError("makeDynamicVTable dropped slot hal.VTable." ++ row.hal_name);
+                }
             }
         }
         if (@field(full_c, row.c_name) == null) {
