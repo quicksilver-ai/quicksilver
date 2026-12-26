@@ -103,6 +103,51 @@ serve:
     quant: q4
 ```
 
+#### Engine Options Schema Contract (`qs_engine_options_schema_v1`)
+
+Model engines that accept open-time options (`Open.options_json`, set via `serve.engine_options` in recipes or `--engine-options` on the CLI) should declare them once in code as a single `comptime []const qe.OptionSpec` table (`packages/quickengine/src/options_schema.zig`) and export the optional copy-out C ABI symbol `qs_engine_options_schema_v1` alongside `qs_engine_plugin_init_v2` ([packages/quickengine/include/quickengine.h](../packages/quickengine/include/quickengine.h)):
+
+```c
+// Symbol name: "qs_engine_options_schema_v1" (QS_MAX_OPTIONS_SCHEMA_BYTES = 65536)
+// Returns the exact UTF-8 JSON byte length. Copies into out_buf without NUL iff
+// out_buf != NULL && cap >= needed; otherwise writes nothing. Must not open a
+// model, touch weights, or allocate GPU resources.
+size_t qs_engine_options_schema_v1(uint8_t* out_buf, size_t cap);
+```
+
+In Zig, use the single-owner helpers from `quickengine` so help output, `qsrv` pre-load validation, and engine `open()` cannot drift:
+
+```zig
+const qe = @import("quickengine");
+
+pub const ENGINE_OPTIONS = [_]qe.OptionSpec{
+    .{
+        .name = "prefill_chunk",
+        .kind = .integer,
+        .default_json = "512",
+        .min_int = 1,
+        .help = "Prompt tokens processed per chunk.",
+    },
+    .{
+        .name = "route",
+        .kind = .choice,
+        .choices = &.{ "auto", "hint8", "oq4e" },
+        .default_json = "\"auto\"",
+        .help = "Weight/kernel route. 'auto' detects from model files.",
+    },
+};
+
+pub export fn qs_engine_options_schema_v1(out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
+    return qe.copyOutOptionsSchemaJson(&ENGINE_OPTIONS, out_buf, cap);
+}
+```
+
+Contract rules:
+- **Supported option kinds:** `integer`, `number`, `boolean`, `string`, `path`, and `choice` (with optional `min`/`max` bounds on numeric kinds and optional `applies_to` route tags shown in help text). Reuse canonical cross-engine names (`prefill_chunk`, `draft_model`, `route`, `kv_cache` / `kv_quant`) where applicable.
+- **Zero-drift validation:** call `qe.validateOptionsJsonSpecs` against the same `ENGINE_OPTIONS` table inside `open()`, and call `qe.checkOptionSpecs` in your engine's unit tests.
+- **Host behavior:** `qsrv recipe help` queries `qs_engine_options_schema_v1` without loading weights and prints each option's effective value, provenance (`from <recipe|flag>` vs `default`), choices, bounds, `applies_to`, and help text. `qsrv serve` and `qsrv bench` validate merged `serve.engine_options` + `--engine-options` pre-load on the same loaded library handle before loading the tokenizer or weights (unknown schema versions or unknown option kinds skip the early check with a note and defer to `open()`).
+- **Discovery:** `qpk inspect` recognizes `qs_engine_options_schema_v1` as a built-in Quicksilver contract without requiring a custom header and surfaces it in `entrypoint.options_schema_symbol`. See [packages/quickengine/README.md](../packages/quickengine/README.md#engine-options) and [packages/quickserve/README.md](../packages/quickserve/README.md#commands) for usage examples.
+
 ### GPU Backend Plugin (`kind: backend`)
 
 ```yaml
@@ -143,7 +188,7 @@ qpk reconciles commands only for a [user install](QUICKPACK-DESIGN.md#when-qpk-i
 
 ## 3. Inspecting Dylib Binding Points (`qpk inspect`)
 
-`qpk inspect` extracts exported symbols from Mach-O 64-bit (including Universal/Fat) and ELF 64-bit shared libraries directly in pure Zig — without `dlopen` or external `nm` — and joins them with signatures and doc comments parsed from C headers (plus built-in Quicksilver contract summaries for `qs_engine_plugin_init_v2`, `qs_engine_register_model`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, and `qs_ext_shutdown`).
+`qpk inspect` extracts exported symbols from Mach-O 64-bit (including Universal/Fat) and ELF 64-bit shared libraries directly in pure Zig — without `dlopen` or external `nm` — and joins them with signatures and doc comments parsed from C headers (plus built-in Quicksilver contract summaries for `qs_engine_plugin_init_v2`, `qs_engine_options_schema_v1`, `qs_engine_register_model`, `mlx_serve_engine_v1`, `qs_backend_plugin_init_v3`, `qs_ext_init_backend`, and `qs_ext_shutdown`).
 
 ### Usage & Piping
 
@@ -190,7 +235,8 @@ Header-only mode: if a project or installed package declares `package.header` (o
   },
   "entrypoint": {
     "symbol": "qs_ext_init_backend",
-    "shutdown_symbol": "qs_ext_shutdown"
+    "shutdown_symbol": "qs_ext_shutdown",
+    "options_schema_symbol": null
   },
   "headers": ["include/quicksilver.h", "include/quicksilver_backend.h", "include/quicksilver_ext.h"],
   "summary": {
@@ -220,6 +266,7 @@ Header-only mode: if a project or installed package declares `package.header` (o
 ```
 
 Field meanings:
+- `entrypoint.options_schema_symbol`: `"qs_engine_options_schema_v1"` when the binary exports (or header declares) the optional engine option schema contract, else `null`.
 - `symbols[].kind`: `"function"`, `"data"` (e.g. `extern const MlxServeEngine mlx_serve_engine_v1`), or `"other"`.
 - `symbols[].role`: `"entrypoint"`, `"shutdown"`, `"exported"`, or `"header_only"`.
 - `symbols[].doc_source`: `"header"` (matched in parsed C headers), `"builtin_contract"` (well-known Quicksilver ABI symbol), or `"none"` (undocumented export).
@@ -255,4 +302,5 @@ qpk approve my-model --endpoint metal
 qpk install --allow-builds
 qpk inspect my-model
 qsrv recipe show
+qsrv recipe help
 ```

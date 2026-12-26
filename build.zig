@@ -4629,6 +4629,8 @@ pub fn build(b: *std.Build) void {
     gpu_test_mod.addAnonymousImport("fusion_map_core_qkh", .{ .root_source_file = b.path("packages/groups/fusion/kernels/map_core.qkh.hpp") });
     gpu_test_mod.addAnonymousImport("fusion_smoke_bf16_hooks_qkh", .{ .root_source_file = b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp") });
     const gpu_tests = addQsTest(b, "quicksilver-gpu-test", gpu_test_mod, filters);
+    // All tests share one process: this runner drops the stored `mlx_*` error before each of them.
+    gpu_tests.test_runner = .{ .path = b.path("scripts/ci/gpu_test_runner.zig"), .mode = .server };
     const gpu_build_step = b.step("gpu-test-build", "Build the Apple Silicon Metal GPU test binary");
     const install_gpu = b.addInstallArtifact(gpu_tests, .{});
     gpu_build_step.dependOn(&install_gpu.step);
@@ -5863,61 +5865,6 @@ pub fn build(b: *std.Build) void {
             }
             return false;
         }
-
-        fn relRootSource(b_root: *std.Build, lp: std.Build.LazyPath) []const u8 {
-            return switch (lp) {
-                .src_path => |sp| blk: {
-                    if (sp.owner == b_root) break :blk sp.sub_path;
-                    if (sp.owner.root.root_dir.path) |owner_root| {
-                        if (b_root.root.root_dir.path) |root_path| {
-                            if (std.mem.startsWith(u8, owner_root, root_path) and owner_root.len > root_path.len and owner_root[root_path.len] == '/') {
-                                break :blk b_root.fmt("{s}/{s}", .{ owner_root[root_path.len + 1 ..], sp.sub_path });
-                            }
-                        }
-                    }
-                    break :blk sp.sub_path;
-                },
-                else => "<generated>",
-            };
-        }
-
-        fn collectImports(
-            alloc: std.mem.Allocator,
-            mod: *std.Build.Module,
-            seen_mods: *std.AutoHashMapUnmanaged(*std.Build.Module, void),
-            names: *std.StringHashMapUnmanaged(void),
-        ) void {
-            const gop = seen_mods.getOrPut(alloc, mod) catch @panic("OOM");
-            if (gop.found_existing) return;
-            var it = mod.import_table.iterator();
-            while (it.next()) |ent| {
-                names.put(alloc, ent.key_ptr.*, {}) catch @panic("OOM");
-                collectImports(alloc, ent.value_ptr.*, seen_mods, names);
-            }
-        }
-
-        fn formatTransitiveImports(alloc: std.mem.Allocator, mod: *std.Build.Module) []const u8 {
-            var seen_mods: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
-            var names: std.StringHashMapUnmanaged(void) = .empty;
-            collectImports(alloc, mod, &seen_mods, &names);
-            if (names.count() == 0) return "-";
-            var list: std.ArrayListUnmanaged([]const u8) = .empty;
-            var nit = names.keyIterator();
-            while (nit.next()) |kp| {
-                list.append(alloc, kp.*) catch @panic("OOM");
-            }
-            std.mem.sort([]const u8, list.items, {}, struct {
-                fn less(_: void, a: []const u8, c: []const u8) bool {
-                    return std.mem.lessThan(u8, a, c);
-                }
-            }.less);
-            var out: std.ArrayListUnmanaged(u8) = .empty;
-            for (list.items, 0..) |nm, ni| {
-                if (ni > 0) out.append(alloc, ',') catch @panic("OOM");
-                out.appendSlice(alloc, nm) catch @panic("OOM");
-            }
-            return out.items;
-        }
     };
 
     var qs_step_memo: std.AutoHashMapUnmanaged(*std.Build.Step, bool) = .empty;
@@ -5945,121 +5892,6 @@ pub fn build(b: *std.Build) void {
         if (attached_count == 0) {
             verify_ro_headless_step.dependOn(&b.addFail("verify-readonly-headless-test discovered 0 quicksilver-importing test steps").step);
         }
-    }
-
-    // Configure-time CI test inventory (`zig build ci-test-inventory -Dprecompile-metal=false [-Dverify-readonly-inputs=true]`):
-    // writes every reachable execution step from CI top-level build targets into
-    // `zig-out/share/ci-test-inventory.tsv` without compiling any test binaries.
-    {
-        const inv_steps = [_][]const u8{
-            "test",
-            "test-portable",
-            "test-macos",
-            "zigcheck",
-            "verify-readonly-headless-test",
-            "qs-test",
-            "qsenv-test",
-            "registry-test",
-            "env-load-order-test",
-            "gpu-test-build",
-            "metal-plugin-gpu-test-build",
-        };
-        var inv_buf: std.ArrayListUnmanaged(u8) = .empty;
-        inv_buf.appendSlice(b.allocator, "top_step\tstep_name\tstep_kind\tcompile_name\troot_source\tfilter_mode\tfilters\timports_quicksilver\ttransitive_imports\n") catch @panic("OOM");
-        for (inv_steps) |top_name| {
-            const tls = b.top_level_steps.get(top_name) orelse continue;
-            var vis: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
-            var q: std.ArrayListUnmanaged(*std.Build.Step) = .empty;
-            vis.put(b.allocator, &tls.step, {}) catch @panic("OOM");
-            q.append(b.allocator, &tls.step) catch @panic("OOM");
-            var idx: usize = 0;
-            while (idx < q.items.len) : (idx += 1) {
-                const st = q.items[idx];
-                const record = GraphQuery.isLeafExecStep(st) or
-                    ((std.mem.eql(u8, top_name, "gpu-test-build") or std.mem.eql(u8, top_name, "metal-plugin-gpu-test-build")) and st.tag == .compile);
-                if (record) {
-                    var cname: []const u8 = "-";
-                    var rsrc: []const u8 = "-";
-                    var fmode: []const u8 = "none";
-                    var timps: []const u8 = "-";
-                    var fbuf: std.ArrayListUnmanaged(u8) = .empty;
-                    if (st.tag == .compile) {
-                        const c: *std.Build.Step.Compile = @fieldParentPtr("step", st);
-                        cname = c.name;
-                        timps = GraphQuery.formatTransitiveImports(b.allocator, c.root_module);
-                        if (c.root_module.root_source_file) |lp| {
-                            rsrc = GraphQuery.relRootSource(b, lp);
-                        }
-                        if (c.filters.len > 0) {
-                            fmode = "compile";
-                            for (c.filters, 0..) |flt, fi| {
-                                if (fi > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
-                                fbuf.appendSlice(b.allocator, flt) catch @panic("OOM");
-                            }
-                        } else if (c.kind.isTest()) {
-                            fmode = "unfiltered";
-                        }
-                    } else if (st.tag == .run) {
-                        const run: *std.Build.Step.Run = @fieldParentPtr("step", st);
-                        for (run.argv.items) |arg| {
-                            if (arg == .artifact) {
-                                const c = arg.artifact.artifact;
-                                cname = c.name;
-                                timps = GraphQuery.formatTransitiveImports(b.allocator, c.root_module);
-                                if (c.root_module.root_source_file) |lp| {
-                                    rsrc = GraphQuery.relRootSource(b, lp);
-                                }
-                                if (c.filters.len > 0) {
-                                    fmode = "compile";
-                                    for (c.filters, 0..) |flt, fi| {
-                                        if (fi > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
-                                        fbuf.appendSlice(b.allocator, flt) catch @panic("OOM");
-                                    }
-                                } else if (c.kind.isTest()) {
-                                    fmode = "unfiltered";
-                                }
-                                break;
-                            }
-                        }
-                        var ri: usize = 0;
-                        while (ri + 1 < run.argv.items.len) : (ri += 1) {
-                            const a = run.argv.items[ri];
-                            const ba = run.argv.items[ri + 1];
-                            if (a == .bytes and std.mem.eql(u8, a.bytes, "--qs-test-filter") and ba == .bytes) {
-                                fmode = "runtime";
-                                if (fbuf.items.len > 0) fbuf.append(b.allocator, ';') catch @panic("OOM");
-                                fbuf.appendSlice(b.allocator, ba.bytes) catch @panic("OOM");
-                                ri += 1;
-                            }
-                        }
-                    }
-                    const uses_qs = GraphQuery.stepUsesQuicksilver(b.allocator, st, &qs_flag_roots, &qs_step_memo, &qs_step_stack);
-                    const fstr = if (fbuf.items.len > 0) fbuf.items else "-";
-                    const row = b.fmt("{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\n", .{
-                        top_name,
-                        st.name,
-                        @tagName(st.tag),
-                        cname,
-                        rsrc,
-                        fmode,
-                        fstr,
-                        if (uses_qs) "true" else "false",
-                        timps,
-                    });
-                    inv_buf.appendSlice(b.allocator, row) catch @panic("OOM");
-                }
-                for (st.dependencies.items) |dep| {
-                    const gop = vis.getOrPut(b.allocator, dep) catch @panic("OOM");
-                    if (!gop.found_existing) {
-                        q.append(b.allocator, dep) catch @panic("OOM");
-                    }
-                }
-            }
-        }
-        const inv_wf = b.addWriteFiles();
-        const inv_lp = inv_wf.add("ci-test-inventory.tsv", inv_buf.items);
-        const inv_install = b.addInstallFile(inv_lp, "share/ci-test-inventory.tsv");
-        b.step("ci-test-inventory", "Write configure-time CI build-graph test inventory to zig-out/share/ci-test-inventory.tsv").dependOn(&inv_install.step);
     }
 
     // Last, when every step has its name: rule A2 looks the root steps up in this list and need not run `zig build -l` on this file again.

@@ -96,6 +96,7 @@ else
   mkdir -p "$SANDBOX/scripts/quicktok" "$SANDBOX/packages/quickserve" "$SANDBOX/packages/quicktok" \
            "$SANDBOX/.quickpack/quicktok/.quickpack/libs/mlx_serve_text/src/sdk/tokenizer"
   cp "$ROOT/scripts/package-qsrv.sh" "$SANDBOX/scripts/package-qsrv.sh"
+  cp "$ROOT/scripts/package-lib.sh" "$SANDBOX/scripts/package-lib.sh"
   chmod 755 "$SANDBOX/scripts/package-qsrv.sh"
   cp "$ROOT/packages/quickserve/quickpack.yaml" "$SANDBOX/packages/quickserve/quickpack.yaml"
   cp "$ROOT/packages/quicktok/quickpack.lock" "$SANDBOX/packages/quicktok/quickpack.lock"
@@ -279,7 +280,7 @@ PY
     fail "U7c resolve-git-rev.sh fallback/override" "nogit=$(cat "$TMP/opts-nogit.zig") ovr=$(cat "$TMP/opts-ovr.zig")"
   fi
 
-  # U8 (Darwin-arm64): negative tests for macOS dylib, minos > 15.0, and missing LC_CODE_SIGNATURE.
+  # U8 (Darwin-arm64): negative tests for macOS dylib, minos > 15.0, forbidden LC_RPATH, and missing LC_CODE_SIGNATURE.
   if [ "$HOST_KEY" = "Darwin-arm64" ]; then
     FAKE_BIN_DIR="$TMP/fake-mac-tools"
     mkdir -p "$FAKE_BIN_DIR"
@@ -303,6 +304,11 @@ if [[ "${1:-}" == "-l" ]]; then
     echo "    minos 15.0"
   fi
   echo "   ntools 0"
+  if [[ "${FAKE_OTOOL_CASE:-}" == "bad-rpath" ]]; then
+    echo "Load command 1"
+    echo "      cmd LC_RPATH"
+    echo "     path /opt/homebrew/lib (offset 12)"
+  fi
   if [[ "${FAKE_OTOOL_CASE:-}" != "no-sig" ]]; then
     echo "      cmd LC_CODE_SIGNATURE"
   fi
@@ -316,13 +322,14 @@ exit 0
 EOF
     chmod 755 "$FAKE_BIN_DIR/otool" "$FAKE_BIN_DIR/codesign"
 
-    for mac_case in bad-dylib hi-minos no-sig; do
+    for mac_case in bad-dylib hi-minos bad-rpath no-sig; do
       out_m="$TMP/out-u8-$mac_case"
       rc=0
       m_log="$(PATH="$FAKE_BIN_DIR:$PATH" FAKE_OTOOL_CASE="$mac_case" ZIG="$FAKE_ZIG" FAKE_BIN_SRC="$FIXTURES/macho-arm64" bash "$SANDBOX/scripts/package-qsrv.sh" --qpk "$FAKE_QPK" --out-dir "$out_m" darwin-arm64 2>&1)" || rc=$?
       case "$mac_case" in
         bad-dylib) want="forbidden non-system dylib" ;;
         hi-minos) want="exceeds min_os" ;;
+        bad-rpath) want="forbidden LC_RPATH entry" ;;
         no-sig) want="missing LC_CODE_SIGNATURE" ;;
       esac
       if [ "$rc" -ne 0 ] && grep -Fq "$want" <<< "$m_log"; then

@@ -19,10 +19,11 @@ qs_pkg_has_dotdot_segment() {
 }
 
 # Verifies Mach-O / ELF binary header bytes against an expected target kind:
-#   darwin-arm64        Mach-O 64-bit arm64 (any filetype)
-#   darwin-arm64-dylib  Mach-O 64-bit arm64 MH_DYLIB (filetype 6)
-#   linux-arm64         ELF 64-bit LSB aarch64
-#   linux-x86_64        ELF 64-bit LSB x86_64
+#   darwin-arm64          Mach-O 64-bit arm64 (any filetype)
+#   darwin-arm64-execute  Mach-O 64-bit arm64 MH_EXECUTE (filetype 2)
+#   darwin-arm64-dylib    Mach-O 64-bit arm64 MH_DYLIB (filetype 6)
+#   linux-arm64           ELF 64-bit LSB aarch64
+#   linux-x86_64          ELF 64-bit LSB x86_64
 qs_pkg_verify_binary_header() {
   local caller="$1" bin="$2" target="$3" raw=""
   raw="$(od -An -tx1 -N 20 -- "$bin")"
@@ -37,6 +38,14 @@ qs_pkg_verify_binary_header() {
     darwin-arm64)
       if [[ "${b[0]}${b[1]}${b[2]}${b[3]}" == "cffaedfe" ]] && [[ "${b[4]}${b[5]}${b[6]}${b[7]}" == "0c000001" ]]; then
         echo "${bin}: Mach-O 64-bit arm64"
+        return 0
+      fi
+      ;;
+    darwin-arm64-execute)
+      if [[ "${b[0]}${b[1]}${b[2]}${b[3]}" == "cffaedfe" ]] &&
+         [[ "${b[4]}${b[5]}${b[6]}${b[7]}" == "0c000001" ]] &&
+         [[ "${b[12]}${b[13]}${b[14]}${b[15]}" == "02000000" ]]; then
+        echo "${bin}: Mach-O 64-bit arm64 MH_EXECUTE"
         return 0
       fi
       ;;
@@ -116,31 +125,22 @@ qs_pkg_verify_macho_minos() {
   esac
 }
 
-# Verifies Mach-O dylib hygiene matching `#1735` `packages/quickpack/src/binary_inspect.zig`:
-# - `LC_ID_DYLIB` equals `expected_id` (and has no `..` segment)
-# - `otool -L` dependencies (excluding self `expected_id`) have no `..` segment and start
+# Internal single-owner Mach-O hygiene checks shared by dylib and executable packagers:
+# - `otool -L` dependencies (excluding optional `self_id`) have no `..` segment and start
 #   with `/usr/lib/` or `/System/Library/Frameworks/`
 # - `LC_BUILD_VERSION` `minos` satisfies `minos_op` (`eq` or `le`) against `expected_minos`
 # - `LC_RPATH` entries are restricted to `@loader_path`, `@loader_path/*`,
 #   `@executable_path`, or `@executable_path/*` (matching `isAllowedMachoRpath`)
 # - `LC_CODE_SIGNATURE` load command is present and `codesign --verify --strict` passes (D1)
-qs_pkg_verify_macho_dylib_hygiene() {
-  local caller="$1" label="$2" bin="$3" expected_id="$4" minos_op="$5" expected_minos="$6"
-
-  local actual_id=""
-  actual_id="$(otool -D "$bin" | sed -n '2p' | awk '{print $1}')"
-  if [[ "$actual_id" != "$expected_id" ]] || qs_pkg_has_dotdot_segment "$actual_id"; then
-    echo "${caller}: LC_ID_DYLIB is '${actual_id:-missing}', expected '${expected_id}'" >&2
-    return 1
-  fi
-  echo "${label}: LC_ID_DYLIB ${actual_id}"
+_qs_pkg_verify_macho_common_hygiene() {
+  local caller="$1" label="$2" bin="$3" self_id="$4" minos_op="$5" expected_minos="$6" allow_adhoc_sign="$7"
 
   local bad_deps=0 dep_line="" dep=""
   while IFS= read -r dep_line; do
     dep="${dep_line%% (*}"
     dep="$(awk '{$1=$1; print}' <<< "$dep")"
     [[ -z "$dep" ]] && continue
-    if [[ "$dep" == "$expected_id" ]]; then
+    if [[ -n "$self_id" && "$dep" == "$self_id" ]]; then
       continue
     fi
     if qs_pkg_has_dotdot_segment "$dep"; then
@@ -176,12 +176,40 @@ qs_pkg_verify_macho_dylib_hygiene() {
   done < <(awk '/cmd LC_RPATH/,/path / { if ($1 == "path") print $2 }' <<< "$otool_l_out")
   [[ "$bad_rpaths" -eq 0 ]] || return 1
 
+  if [[ "$allow_adhoc_sign" == "1" ]] && ! grep -Fq "cmd LC_CODE_SIGNATURE" <<< "$otool_l_out"; then
+    codesign --force --sign - "$bin"
+    otool_l_out="$(otool -l "$bin")"
+  fi
   if ! grep -Fq "cmd LC_CODE_SIGNATURE" <<< "$otool_l_out"; then
     echo "${caller}: missing LC_CODE_SIGNATURE load command" >&2
     return 1
   fi
   codesign --verify --strict "$bin"
   echo "${label}: LC_CODE_SIGNATURE verified (ad-hoc D1)"
+}
+
+# Verifies Mach-O dylib hygiene matching `#1735` `packages/quickpack/src/binary_inspect.zig`:
+# - `LC_ID_DYLIB` equals `expected_id` (and has no `..` segment)
+# - `otool -L`, `LC_BUILD_VERSION` `minos`, `LC_RPATH`, and `LC_CODE_SIGNATURE`
+qs_pkg_verify_macho_dylib_hygiene() {
+  local caller="$1" label="$2" bin="$3" expected_id="$4" minos_op="$5" expected_minos="$6"
+
+  local actual_id=""
+  actual_id="$(otool -D "$bin" | sed -n '2p' | awk '{print $1}')"
+  if [[ "$actual_id" != "$expected_id" ]] || qs_pkg_has_dotdot_segment "$actual_id"; then
+    echo "${caller}: LC_ID_DYLIB is '${actual_id:-missing}', expected '${expected_id}'" >&2
+    return 1
+  fi
+  echo "${label}: LC_ID_DYLIB ${actual_id}"
+
+  _qs_pkg_verify_macho_common_hygiene "$caller" "$label" "$bin" "$expected_id" "$minos_op" "$expected_minos" 0
+}
+
+# Verifies Mach-O executable hygiene matching `#1735` `packages/quickpack/src/binary_inspect.zig`:
+# - `otool -L`, `LC_BUILD_VERSION` `minos`, `LC_RPATH`, and `LC_CODE_SIGNATURE` (ad-hoc D1)
+qs_pkg_verify_macho_exec_hygiene() {
+  local caller="$1" label="$2" bin="$3" minos_op="$4" expected_minos="$5"
+  _qs_pkg_verify_macho_common_hygiene "$caller" "$label" "$bin" "" "$minos_op" "$expected_minos" 1
 }
 
 # Writes `<archive_name>.sha256` inside `<dir>` using `sha256sum` or `shasum -a 256`.

@@ -1907,14 +1907,6 @@ test "gpu: managed_payload residency is lazy on CPU use and registers > 8 GiB on
 test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)" {
     const m = quickmlx.mlx;
     const gs = m.gpuStream();
-    {
-        var clear_eb: [256]u8 = undefined;
-        _ = m.takeError(&clear_eb);
-    }
-    defer {
-        var eb: [256]u8 = undefined;
-        _ = m.takeError(&eb);
-    }
     defer m.shutdown();
     defer qs.types.setStrictCowForCustomWrites(null);
 
