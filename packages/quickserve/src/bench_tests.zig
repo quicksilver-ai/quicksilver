@@ -6,6 +6,7 @@
 //! prompts, and whole runs against a stub server child.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qs = @import("quickserve");
 
 const bs = qs.bench_stream;
@@ -319,6 +320,75 @@ test "bench box readings: memory_pressure's free percentage and vm_stat's used G
     try std.testing.expectEqual(@as(?u64, null), bx.parseVmStatUsedGib("Pages active: 5.\n"));
 }
 
+test "bench memory timeline: swapusage, vm_stat, ioreg parsing, formulas, TSV formatting and summary" {
+    // sysctl -n vm.swapusage: M / G / K units (matching run1's vm() rule).
+    try std.testing.expectApproxEqAbs(1024.5 * 1048576.0, bx.parseSwapUsageBytes("total = 2048.00M  used = 1024.50M  free = 1023.50M  (encrypted)\n"), 1e-3);
+    try std.testing.expectApproxEqAbs(2.5 * 1073741824.0, bx.parseSwapUsageBytes("total = 4.00G  used = 2.50G  free = 1.50G\n"), 1e-3);
+    try std.testing.expectApproxEqAbs(512.0 * 1024.0, bx.parseSwapUsageBytes("total = 1024.00K  used = 512.00K  free = 512.00K\n"), 1e-3);
+
+    // ioreg -r -d 1 -w 0 -c IOAccelerator: last `"In use system memory"=<digits>` wins.
+    const ioreg =
+        "  |   \"PerformanceStatistics\" = {\"In use system memory\"=123456,\"Alloc system memory\"=999}\n" ++
+        "  |   \"PerformanceStatistics\" = {\"In use system memory\"=38500000000,\"foo\"=1}\n";
+    try std.testing.expectApproxEqAbs(@as(f64, 38_500_000_000.0), bx.parseIoregInUseBytes(ioreg), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), bx.parseIoregInUseBytes("no match here"), 1e-9);
+
+    // vm_stat: full field extraction and run1.py GB (1e9 B) formulas.
+    const vm_text =
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n" ++
+        "Pages free:                             1000000.\n" ++
+        "Pages active:                            500000.\n" ++
+        "Pages inactive:                          250000.\n" ++
+        "Pages speculative:                        10000.\n" ++
+        "Pages wired down:                        300000.\n" ++
+        "Pages purgeable:                          50000.\n" ++
+        "File-backed pages:                       400000.\n" ++
+        "Anonymous pages:                         600000.\n" ++
+        "Pages occupied by compressor:            100000.\n" ++
+        "Pageouts:                                   125.\n";
+    var st = bx.parseVmStat(vm_text);
+    st.swap_bytes = 2_000_000_000.0;
+    st.gpu_in_use_bytes = 38_500_000_000.0;
+    const s = bx.MemSample.fromStats(st, 120.0);
+    const g: f64 = 16384.0 / 1e9;
+    try std.testing.expectApproxEqAbs((300000.0 + 600000.0 - 50000.0 + 100000.0) * g, s.used_gb, 1e-9);
+    try std.testing.expectApproxEqAbs(1000000.0 * g, s.free_gb, 1e-9);
+    try std.testing.expectApproxEqAbs(250000.0 * g, s.inactive_gb, 1e-9);
+    try std.testing.expectApproxEqAbs(100000.0 * g, s.compressor_gb, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), s.swap_gb, 1e-9);
+    try std.testing.expectEqual(@as(i64, 5), s.pageouts);
+    try std.testing.expectApproxEqAbs(@as(f64, 38.5), s.mlx_gb, 1e-9);
+    try std.testing.expectApproxEqAbs((300000.0 + 500000.0 + 250000.0 + 100000.0) * g, s.physical_gb, 1e-9);
+    try std.testing.expectApproxEqAbs(400000.0 * g, s.file_gb, 1e-9);
+
+    // Row format matches run1.py's 12-column TSV (target_gb stays empty).
+    var row_buf: [256]u8 = undefined;
+    const row = try br.formatMemRow(&row_buf, "12:34:56", .decode, s);
+    try std.testing.expect(std.mem.startsWith(u8, row, "12:34:56\tdecode\t"));
+    try std.testing.expect(std.mem.indexOf(u8, row, "\t\t") != null);
+
+    // summarizeMemoryTsv: considers only prompt and decode rows (ignores load and end), matching parse_run.py.
+    const tsv = br.MEM_TSV_HEADER ++
+        "00:00:00\tload\t10.000\t\t1.000\t1.000\t0.100\t0.000\t9\t0.000\t99.000\t2.000\n" ++
+        "00:00:05\tprompt\t40.000\t\t12.500\t1.000\t0.100\t0.000\t0\t36.000\t45.250\t2.000\n" ++
+        "00:00:10\tdecode\t42.000\t\t8.250\t1.000\t0.100\t0.000\t0\t37.000\t47.750\t2.000\n" ++
+        "00:00:15\tend\t5.000\t\t0.500\t1.000\t0.100\t0.000\t4\t0.000\t120.000\t2.000\n";
+    const clean = br.summarizeMemoryTsv(tsv);
+    try std.testing.expectApproxEqAbs(@as(f64, 8.25), clean.free_min_gb.?, 1e-9);
+    try std.testing.expectEqual(@as(?i64, 0), clean.pageouts);
+    try std.testing.expectApproxEqAbs(@as(f64, 47.75), clean.physical_max_gb.?, 1e-9);
+    try std.testing.expect(!clean.distrusted());
+
+    // Distrust rules: free_min_gb < 5 GB or pageouts != 0 during prompt/decode.
+    try std.testing.expect((br.MemSummary{ .free_min_gb = 4.999, .pageouts = 0, .physical_max_gb = 40.0 }).distrusted());
+    try std.testing.expect((br.MemSummary{ .free_min_gb = 50.0, .pageouts = 1, .physical_max_gb = 40.0 }).distrusted());
+    try std.testing.expect(!(br.MemSummary{ .free_min_gb = 5.0, .pageouts = 0, .physical_max_gb = 40.0 }).distrusted());
+    try std.testing.expect(!(br.MemSummary{}).distrusted());
+    for (qs.bench.NOT_PORTED) |np| {
+        try std.testing.expect(!std.mem.startsWith(u8, np, "MEM:"));
+    }
+}
+
 test "bench render rule: a qsrv log has no request line, so its runs are unrecorded and alike" {
     const gpa = std.testing.allocator;
     var none = try qs.bench.renderOf(gpa, NO_DRAFTER_REQ, 17725);
@@ -483,11 +553,18 @@ const Quiet = struct {
     pub fn state(_: Quiet, _: []const u8) void {}
 };
 
-const STUB_TIMING: br.Timing = .{ .health_polls = 40, .health_sleep_ms = 50, .health_poll_ms = 1000, .request_idle_ms = 5000, .stop_wait_ms = 3000 };
+const STUB_TIMING: br.Timing = .{
+    .health_polls = 40,
+    .health_sleep_ms = 50,
+    .health_poll_ms = 1000,
+    .request_idle_ms = 5000,
+    .stop_wait_ms = 3000,
+    .mem_interval_ms = 0,
+};
 
 /// One run of `runOne` with a `/bin/sh` child standing in for qsrv: it logs `listen_line` (and the request line when it
 /// gets SIGTERM, if `req_line` is set) and the test's own server answers the requests.
-fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u8, extra: struct { forbid: []const br.Pattern = &.{} }) !br.RunOutcome {
+fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u8, extra: struct { forbid: []const br.Pattern = &.{}, mem_interval_ms: i64 = 0 }) !br.RunOutcome {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
@@ -497,6 +574,8 @@ fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u
     const th = try std.Thread.spawn(.{}, Stub.serve, .{&stub});
     const script = try std.fmt.allocPrint(gpa, script_fmt, .{ port, req_line });
     defer gpa.free(script);
+    var timing = STUB_TIMING;
+    timing.mem_interval_ms = extra.mem_interval_ms;
     const out = br.runOne(io, gpa, .{
         .server_argv = &.{ "/bin/sh", "-c", script },
         .body = "{\"messages\":[],\"stream\":true}",
@@ -504,7 +583,7 @@ fn stubRun(mode: Stub.Mode, comptime script_fmt: []const u8, req_line: []const u
         .cool_gate = false,
         .box_wait = false,
         .valid_forbid = extra.forbid,
-        .timing = STUB_TIMING,
+        .timing = timing,
     }, Quiet{});
     // A run that never sent its request leaves the stub waiting: one connection ends it.
     const stub_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
@@ -584,4 +663,20 @@ test "bench run: a server that dies, no request line, no drafted count, and a fo
     defer forbidden.deinit(gpa);
     try std.testing.expect(forbidden.stop == null);
     try std.testing.expect(std.mem.startsWith(u8, forbidden.invalid.?, "the server log has a forbidden line"));
+}
+
+test "bench run: macOS memory timeline sampler writes memory.tsv and summarizes prompt/decode rows" {
+    if (builtin.os.tag != .macos) return;
+    const gpa = std.testing.allocator;
+    var out = try stubRun(.ok, SERVE_SCRIPT, GOOD_REQ, .{ .mem_interval_ms = 100 });
+    defer out.deinit(gpa);
+    try std.testing.expect(out.stop == null);
+    try std.testing.expect(out.invalid == null);
+    const tsv = out.memory_tsv orelse return error.TestExpectedMemoryTsv;
+    try std.testing.expect(std.mem.startsWith(u8, tsv, br.MEM_TSV_HEADER));
+    // The stub sleeps 200 ms before token 1 and 300 ms before token 2, so 100 ms sampling captures request rows.
+    try std.testing.expect(out.mem_summary.free_min_gb != null);
+    try std.testing.expect(out.mem_summary.pageouts != null);
+    try std.testing.expect(out.mem_summary.physical_max_gb != null);
+    try std.testing.expect(out.mem_summary.physical_max_gb.? > 0);
 }

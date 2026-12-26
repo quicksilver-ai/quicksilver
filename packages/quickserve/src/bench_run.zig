@@ -18,6 +18,7 @@
 //! and the cell goes on (the reply rule, the VALID_REQUIRE / VALID_FORBID log-line rule).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qsyaml = @import("qsyaml");
 const bench_stream = @import("bench_stream.zig");
 const bench_cool = @import("bench_cool.zig");
@@ -30,6 +31,9 @@ pub const COOL_TARGET_C: f64 = 40;
 pub const COOL_MAX_WAIT_S: f64 = 900;
 pub const COOL_INTERVAL_S: f64 = 10;
 pub const GUARD_INTERVAL_MS: i64 = 2000;
+pub const MEM_INTERVAL_MS: i64 = 5000;
+pub const MEM_FREE_MIN_WARN_GB: f64 = 5.0;
+pub const MEM_TSV_HEADER = "time\tphase\tused_gb\ttarget_gb\tfree_gb\tinactive_gb\tcompressor_gb\tswap_gb\tpageouts\tmlx_gb\tphysical_gb\tfile_gb\n";
 
 /// run1's limits. Tests shorten them.
 pub const Timing = struct {
@@ -38,6 +42,8 @@ pub const Timing = struct {
     health_poll_ms: i64 = 2000,
     request_idle_ms: i64 = 7_200_000,
     stop_wait_ms: i64 = 60_000,
+    /// Memory timeline interval (run1's `MEM`, default 5 s). 0 disables the background sampler (unit tests).
+    mem_interval_ms: i64 = MEM_INTERVAL_MS,
 };
 
 pub const ReqLine = struct {
@@ -173,6 +179,101 @@ pub fn healthBodyOk(gpa: Allocator, body: []const u8) bool {
     return s == .string and std.mem.eql(u8, s.string, "ok");
 }
 
+pub const MemPhase = enum(u8) {
+    load = 0,
+    prompt = 1,
+    decode = 2,
+    end = 3,
+};
+
+/// Summary of `memory.tsv` over the request (`prompt` and `decode` rows), matching the harness's `parse_run.py`.
+pub const MemSummary = struct {
+    free_min_gb: ?f64 = null,
+    pageouts: ?i64 = null,
+    physical_max_gb: ?f64 = null,
+
+    /// The harness's distrust rule (`abba_summary.py`): any pageouts or free RAM below 5 GB during the request.
+    pub fn distrusted(self: MemSummary) bool {
+        if (self.pageouts) |po| if (po > 0) return true;
+        if (self.free_min_gb) |fg| if (fg < MEM_FREE_MIN_WARN_GB) return true;
+        return false;
+    }
+};
+
+pub fn formatMemRow(buf: []u8, time_hms: []const u8, phase: MemPhase, s: bench_box.MemSample) ![]const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "{s}\t{s}\t{d:.3}\t\t{d:.3}\t{d:.3}\t{d:.3}\t{d:.3}\t{d}\t{d:.3}\t{d:.3}\t{d:.3}\n",
+        .{
+            time_hms,
+            @tagName(phase),
+            s.used_gb,
+            s.free_gb,
+            s.inactive_gb,
+            s.compressor_gb,
+            s.swap_gb,
+            s.pageouts,
+            s.mlx_gb,
+            s.physical_gb,
+            s.file_gb,
+        },
+    );
+}
+
+/// Parses `memory.tsv` over `prompt` and `decode` rows, matching `parse_run.py`'s `free_min_gb`, `pageouts`, and
+/// `physical_max_gb`.
+pub fn summarizeMemoryTsv(tsv: []const u8) MemSummary {
+    var lines = std.mem.splitScalar(u8, tsv, '\n');
+    const header_raw = lines.next() orelse return .{};
+    const header = std.mem.trimEnd(u8, header_raw, "\r");
+    if (header.len == 0) return .{};
+
+    var n_cols: usize = 0;
+    var phase_col: ?usize = null;
+    var free_col: ?usize = null;
+    var pageouts_col: ?usize = null;
+    var physical_col: ?usize = null;
+    var h_it = std.mem.splitScalar(u8, header, '\t');
+    while (h_it.next()) |col| : (n_cols += 1) {
+        if (std.mem.eql(u8, col, "phase")) phase_col = n_cols;
+        if (std.mem.eql(u8, col, "free_gb")) free_col = n_cols;
+        if (std.mem.eql(u8, col, "pageouts")) pageouts_col = n_cols;
+        if (std.mem.eql(u8, col, "physical_gb")) physical_col = n_cols;
+    }
+    const p_idx = phase_col orelse return .{};
+    const f_idx = free_col orelse return .{};
+    const po_idx = pageouts_col orelse return .{};
+
+    var out: MemSummary = .{};
+    var fields: [16][]const u8 = undefined;
+    if (n_cols == 0 or n_cols > fields.len) return .{};
+
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) continue;
+        var c: usize = 0;
+        var it = std.mem.splitScalar(u8, line, '\t');
+        while (it.next()) |f| {
+            if (c >= fields.len) break;
+            fields[c] = f;
+            c += 1;
+        }
+        if (c != n_cols) continue;
+        const ph = fields[p_idx];
+        if (!std.mem.eql(u8, ph, "prompt") and !std.mem.eql(u8, ph, "decode")) continue;
+        const fg = std.fmt.parseFloat(f64, fields[f_idx]) catch continue;
+        const po = std.fmt.parseInt(i64, fields[po_idx], 10) catch continue;
+        out.free_min_gb = if (out.free_min_gb) |cur| @min(cur, fg) else fg;
+        out.pageouts = po;
+        if (physical_col) |phys_idx| {
+            if (std.fmt.parseFloat(f64, fields[phys_idx]) catch null) |pg| {
+                out.physical_max_gb = if (out.physical_max_gb) |cur| @max(cur, pg) else pg;
+            }
+        }
+    }
+    return out;
+}
+
 pub const Measured = struct {
     result: bench_stream.Result,
     req: ReqLine,
@@ -186,11 +287,14 @@ pub const RunOutcome = struct {
     invalid: ?[]u8 = null,
     measured: ?Measured = null,
     cool: ?bench_cool.GateResult = null,
+    mem_summary: MemSummary = .{},
+    memory_tsv: ?[]u8 = null,
     log: []u8 = &.{},
 
     pub fn deinit(self: *RunOutcome, gpa: Allocator) void {
         if (self.stop) |w| gpa.free(w);
         if (self.invalid) |w| gpa.free(w);
+        if (self.memory_tsv) |t| gpa.free(t);
         gpa.free(self.log);
     }
 };
@@ -272,6 +376,52 @@ const Watchdog = struct {
     }
 };
 
+/// The memory timeline sampler (run1's `mem()`, default `MEM=5` s): every `interval_ms` while the server lives,
+/// samples `sysctl -n vm.swapusage`, `vm_stat`, and `ioreg -r -d 1 -w 0 -c IOAccelerator` and appends a TSV row.
+const MemSampler = struct {
+    const MAX_TSV_BYTES: usize = 4 << 20;
+
+    io: std.Io,
+    gpa: Allocator,
+    sink: *LogSink,
+    phase: *std.atomic.Value(MemPhase),
+    interval_ms: i64,
+    done: std.atomic.Value(bool) = .init(false),
+    tsv: std.ArrayList(u8) = .empty,
+
+    fn formatUtcHms(io: std.Io, buf: *[8]u8) []const u8 {
+        const secs: i64 = std.Io.Clock.real.now(io).toSeconds();
+        const sod: u64 = @intCast(@mod(secs, 86400));
+        const hh: u64 = sod / 3600;
+        const mm: u64 = (sod % 3600) / 60;
+        const ss: u64 = sod % 60;
+        return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{ hh, mm, ss }) catch "00:00:00";
+    }
+
+    fn run(self: *MemSampler) void {
+        self.tsv.appendSlice(self.gpa, MEM_TSV_HEADER) catch {};
+        const po0 = bench_box.samplePageouts(self.io, self.gpa);
+        while (!self.done.load(.acquire) and !self.sink.isClosed()) {
+            const ph = self.phase.load(.acquire);
+            const s = bench_box.sampleMem(self.io, self.gpa, po0);
+            var tbuf: [8]u8 = undefined;
+            const hms = formatUtcHms(self.io, &tbuf);
+            var rbuf: [256]u8 = undefined;
+            if (formatMemRow(&rbuf, hms, ph, s)) |row| {
+                if (self.tsv.items.len + row.len <= MAX_TSV_BYTES) {
+                    self.tsv.appendSlice(self.gpa, row) catch {};
+                }
+            } else |_| {}
+            var waited: i64 = 0;
+            while (waited < self.interval_ms and !self.done.load(.acquire) and !self.sink.isClosed()) {
+                const step = @min(@as(i64, 100), self.interval_ms - waited);
+                sleepMs(self.io, step);
+                waited += step;
+            }
+        }
+    }
+};
+
 /// The memory guard (run1's `guard`, GUARD_GIB): every 2 s while the server lives, the box's used memory; past the
 /// limit, or with no reading, a GUARD line in the server log and SIGTERM to the server.
 const Guard = struct {
@@ -333,6 +483,8 @@ const Running = struct {
     child: std.process.Child,
     sink: *LogSink,
     threads: [2]std.Thread,
+    mem: ?*MemSampler = null,
+    mem_thread: ?std.Thread = null,
     guard: ?*Guard = null,
     guard_thread: ?std.Thread = null,
     /// finishRun has stopped the child and joined the threads.
@@ -341,9 +493,11 @@ const Running = struct {
     /// On an error of the bench's own (out of memory) before finishRun: kill the child, join every thread.
     fn abandon(self: *Running, io: std.Io) void {
         if (self.finished) return;
+        if (self.mem) |m| m.done.store(true, .release);
         if (self.guard) |g| g.done.store(true, .release);
         self.child.kill(io);
         for (self.threads) |th| th.join();
+        if (self.mem_thread) |mt| mt.join();
         if (self.guard_thread) |gt| gt.join();
         self.finished = true;
     }
@@ -411,9 +565,20 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
             return out;
         };
     }
+    var mem_phase: std.atomic.Value(MemPhase) = .init(.load);
+    defer if (run.mem) |m| {
+        m.tsv.deinit(gpa);
+        gpa.destroy(m);
+    };
     defer if (run.guard) |g| gpa.destroy(g);
     errdefer run.abandon(io);
     const t = spec.timing;
+    if (builtin.os.tag == .macos and t.mem_interval_ms > 0) {
+        const m = try gpa.create(MemSampler);
+        m.* = .{ .io = io, .gpa = gpa, .sink = sink, .phase = &mem_phase, .interval_ms = t.mem_interval_ms };
+        run.mem = m;
+        run.mem_thread = std.Thread.spawn(.{}, MemSampler.run, .{m}) catch null;
+    }
     if (spec.guard_gib) |limit| {
         const g = try gpa.create(Guard);
         g.* = .{ .io = io, .gpa = gpa, .sink = sink, .pid = run.child.id.?, .limit_gib = limit };
@@ -436,6 +601,7 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
             const snap = try sink.snapshot(gpa);
             defer gpa.free(snap);
             port = parseListenPort(snap);
+            if (port != null) mem_phase.store(.prompt, .release);
         }
         const now = nowNs(io);
         if (port) |p| {
@@ -482,7 +648,8 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
     progress.state("measuring");
     var stream = bench_stream.Stream.init(gpa, 0);
     defer stream.deinit();
-    const sent = sendChat(io, gpa, port.?, spec.body, &stream, t.request_idle_ms);
+    const sent = sendChat(io, gpa, port.?, spec.body, &stream, t.request_idle_ms, &mem_phase);
+    mem_phase.store(.end, .release);
     // Wall time ends with the stream's last byte, as the harness's client stops its clock when the stream ends.
     const t_end = stream.last_byte_ns orelse nowNs(io);
     var why_buf: [400]u8 = undefined;
@@ -534,6 +701,7 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
 /// SIGTERM, at most `stop_wait_ms` for the child to close its pipes, then SIGKILL; then reap it and join the threads.
 fn finishRun(io: std.Io, gpa: Allocator, run: *Running, t: Timing, out: RunOutcome) !RunOutcome {
     var o = out;
+    if (run.mem) |m| m.done.store(true, .release);
     if (run.guard) |g| g.done.store(true, .release);
     if (run.child.id) |pid| std.posix.kill(pid, .TERM) catch {};
     var waited: i64 = 0;
@@ -543,8 +711,15 @@ fn finishRun(io: std.Io, gpa: Allocator, run: *Running, t: Timing, out: RunOutco
     }
     _ = run.child.wait(io) catch {};
     for (run.threads) |th| th.join();
+    if (run.mem_thread) |mt| mt.join();
     if (run.guard_thread) |gt| gt.join();
     run.finished = true;
+    if (run.mem) |m| {
+        if (m.tsv.items.len > 0) {
+            o.mem_summary = summarizeMemoryTsv(m.tsv.items);
+            o.memory_tsv = try m.tsv.toOwnedSlice(gpa);
+        }
+    }
     o.log = try run.sink.snapshot(gpa);
     return o;
 }
@@ -596,7 +771,7 @@ pub const SendResult = union(enum) {
 
 /// Sends the chat request and feeds the decoded event stream into `stream`, with arrival times relative to the
 /// moment the request is sent. `idle_ms` without a byte ends it (the harness's client: urllib timeout=7200).
-fn sendChat(io: std.Io, gpa: Allocator, port: u16, body: []const u8, stream: *bench_stream.Stream, idle_ms: i64) SendResult {
+fn sendChat(io: std.Io, gpa: Allocator, port: u16, body: []const u8, stream: *bench_stream.Stream, idle_ms: i64, mem_phase: ?*std.atomic.Value(MemPhase)) SendResult {
     const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
     const s = addr.connect(io, .{ .mode = .stream }) catch |e| return .{ .failed = @errorName(e) };
     defer s.close(io);
@@ -626,6 +801,7 @@ fn sendChat(io: std.Io, gpa: Allocator, port: u16, body: []const u8, stream: *be
     var err_body: std.ArrayList(u8) = .empty;
     defer err_body.deinit(gpa);
     var in_body = false;
+    var marked_decode = false;
     var out_buf: [16384]u8 = undefined;
     while (!stream.done) {
         const arrived = readArrived(&r.interface) orelse break;
@@ -648,6 +824,10 @@ fn sendChat(io: std.Io, gpa: Allocator, port: u16, body: []const u8, stream: *be
             off += step.consumed;
             if (status_ok) {
                 stream.feed(out_buf[0..step.produced], now) catch return .{ .failed = "OutOfMemory" };
+                if (!marked_decode and stream.first_ns != null) {
+                    marked_decode = true;
+                    if (mem_phase) |mp| mp.store(.decode, .release);
+                }
             } else if (err_body.items.len < 2000) {
                 err_body.appendSlice(gpa, out_buf[0..@min(step.produced, 2000 - err_body.items.len)]) catch {};
             }

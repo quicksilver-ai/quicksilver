@@ -1047,10 +1047,10 @@ pub const rows = [_]Row{
                 .remover = "none: audited output source",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "writeServeLog" },
+                .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "writeRunFile" },
                 .name = "output",
                 .count = 1,
-                .reason = "qsrv bench keeps each run's server log in its run folder below --runs",
+                .reason = "qsrv bench keeps each run's server log and memory timeline in its run folder below --runs",
                 .remover = "none: audited output source",
             },
             .{

@@ -19,7 +19,7 @@ pub const USAGE = std.fmt.comptimePrint(
     \\and their average, and the verdict (ran or incomplete) with its reasons.
     \\  --prompts <dir>             Prompt folder (order.txt, SHA256SUMS, one JSON body each; default: the built-in three)
     \\  --json <file>               File for every run's record (default: bench.json)
-    \\  --runs <dir>                New folder for the run folders: each is its server's HOME and keeps its serve.log (default: bench-runs)
+    \\  --runs <dir>                New folder for the run folders: each is its server's HOME and keeps its serve.log and memory.tsv (default: bench-runs)
     \\  --sampling <json>           Sampling merged into each request (default: {{"temperature":0}}, greedy)
     \\  --settings <json>           Template settings, e.g. {{"enable_thinking":true}} (into chat_template_kwargs)
     \\  --guard-gib <n>             Stop a server once the box uses more than n GiB (vm_stat; default: off)

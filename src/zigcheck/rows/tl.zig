@@ -23,8 +23,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickserve/src/bench_run.zig", .decl = "runOne" },
                 .name = "spawn",
-                .count = 3,
-                .reason = "qsrv bench starts the server child, the threads that drain its two log pipes, and the memory guard thread",
+                .count = 4,
+                .reason = "qsrv bench starts the server child, the threads that drain its two log pipes, the memory timeline thread, and the memory guard thread",
                 .remover = "none: benchmark harness port outside quickpack",
             },
             .{
@@ -52,14 +52,14 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickserve/src/bench_box.zig", .decl = "tool" },
                 .name = "argv",
                 .count = 3,
-                .reason = "qsrv bench reads the box as the harness's run1 does: pgrep, memory_pressure and vm_stat",
+                .reason = "qsrv bench reads the box as the harness's run1 does: pgrep, memory_pressure, sysctl, vm_stat and ioreg",
                 .remover = "none: benchmark harness port outside quickpack",
             },
             .{
                 .site = .{ .path = "packages/quickserve/src/bench_box.zig", .decl = "tool" },
                 .name = "spawn",
                 .count = 1,
-                .reason = "qsrv bench reads the box as the harness's run1 does: pgrep, memory_pressure and vm_stat",
+                .reason = "qsrv bench reads the box as the harness's run1 does: pgrep, memory_pressure, sysctl, vm_stat and ioreg",
                 .remover = "none: benchmark harness port outside quickpack",
             },
             .{

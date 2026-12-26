@@ -293,7 +293,6 @@ pub const NOT_PORTED = [_][]const u8{
     "LOCK: qsrv bench takes no box lock",
     "WIRED_MB / USER_WIRE_B: the wired-memory limits are not checked",
     "SERVER_CWD: every server starts in this folder",
-    "MEM: no memory sampler (memory-<n>.tsv), so no pageout, free-RAM or model-memory flags",
     "/usr/bin/time -l: the peak column is the server's own peak memory footprint at the end of its request (peak_bytes), the same macOS counter",
 };
 
@@ -307,8 +306,8 @@ pub const Options = struct {
     /// The harness's SETTINGS (bench_stream.mapSettings), merged into each request's chat_template_kwargs.
     settings_json: ?[]const u8 = null,
     json_path: ?[]const u8 = null,
-    /// A new folder for the runs: `<runs_dir>/<run>/` is that server's HOME and keeps its serve.log. Null: no folders,
-    /// and each server keeps the bench's HOME.
+    /// A new folder for the runs: `<runs_dir>/<run>/` is that server's HOME and keeps its serve.log and memory.tsv. Null:
+    /// no folders, and each server keeps the bench's HOME.
     runs_dir: ?[]const u8 = null,
     cool_gate: bool = true,
     box_wait: bool = true,
@@ -462,6 +461,7 @@ const RunRec = struct {
     tag: []u8,
     invalid: ?[]u8 = null,
     cool: ?bench_cool.GateResult = null,
+    mem: bench_run.MemSummary = .{},
     m: ?bench_run.Measured = null,
     spec_mode: ?[]u8 = null,
     render: Render = .{},
@@ -521,10 +521,10 @@ fn makeRunDir(gpa: Allocator, runs_dir: []const u8, tag: []const u8) ![]u8 {
     return fsopen.canonicalPath(gpa, rel);
 }
 
-fn writeServeLog(gpa: Allocator, home: []const u8, log: []const u8) !void {
-    const p = try std.fmt.allocPrint(gpa, "{s}/serve.log", .{home});
+fn writeRunFile(gpa: Allocator, home: []const u8, name: []const u8, bytes: []const u8) !void {
+    const p = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ home, name });
     defer gpa.free(p);
-    try fsopen.replaceFile(gpa, fsopen.CWD, p, log, .{ .source = .output, .max_bytes = log.len });
+    try fsopen.replaceFile(gpa, fsopen.CWD, p, bytes, .{ .source = .output, .max_bytes = bytes.len });
 }
 
 fn writeRecord(gpa: Allocator, path: []const u8, bytes: []const u8) !void {
@@ -665,11 +665,20 @@ fn oneRun(
     }, progress) catch return error.OutOfMemory;
     defer out.deinit(gpa);
 
-    if (home) |h| writeServeLog(gpa, h, out.log) catch |err| {
-        var b: [256]u8 = undefined;
-        progress.state(std.fmt.bufPrint(&b, "could not keep the server log in {s} ({s})", .{ h, @errorName(err) }) catch "could not keep the server log");
-    };
+    if (home) |h| {
+        writeRunFile(gpa, h, "serve.log", out.log) catch |err| {
+            var b: [256]u8 = undefined;
+            progress.state(std.fmt.bufPrint(&b, "could not keep the server log in {s} ({s})", .{ h, @errorName(err) }) catch "could not keep the server log");
+        };
+        if (out.memory_tsv) |tsv| {
+            writeRunFile(gpa, h, "memory.tsv", tsv) catch |err| {
+                var b: [256]u8 = undefined;
+                progress.state(std.fmt.bufPrint(&b, "could not keep memory.tsv in {s} ({s})", .{ h, @errorName(err) }) catch "could not keep memory.tsv");
+            };
+        }
+    }
     rec.cool = out.cool;
+    rec.mem = out.mem_summary;
     if (out.cool) |g| printCoolLine(err_w, measured_n, g);
 
     if (out.stop) |why| {
@@ -759,6 +768,21 @@ fn report(gpa: Allocator, cell: *Cell, workloads: *const WorkloadSet, opts: Opti
         if (r.n > 0 and r.m != null) present += 1;
         if (r.n > 0 and r.m != null and r.invalid == null) valid += 1;
         if (r.invalid) |why| try whys.append(gpa, try std.fmt.allocPrint(gpa, "{s} ({s}): not valid: {s}", .{ r.tag, workloads.items[r.prompt].prompt_id, why }));
+        if (r.n > 0 and r.mem.distrusted()) {
+            if (r.mem.free_min_gb) |fg| {
+                try flags.append(gpa, try std.fmt.allocPrint(
+                    gpa,
+                    "{s}: the box's free RAM went down to {d:.3} GB ({d} pageouts) during the request: other memory on the box; distrust this run",
+                    .{ r.tag, fg, r.mem.pageouts orelse 0 },
+                ));
+            } else {
+                try flags.append(gpa, try std.fmt.allocPrint(
+                    gpa,
+                    "{s}: {d} pageouts during the request: other memory on the box; distrust this run",
+                    .{ r.tag, r.mem.pageouts orelse 0 },
+                ));
+            }
+        }
         if (r.cool) |g| if (g.outcome == .timeout) try flags.append(gpa, try std.fmt.allocPrint(gpa, "{s}: COOL_TIMEOUT, distrust this run", .{r.tag}));
     }
     if (present < n_measured) try whys.append(gpa, try std.fmt.allocPrint(gpa, "{d} of {d} measured runs ran", .{ present, n_measured }));
@@ -792,12 +816,18 @@ fn report(gpa: Allocator, cell: *Cell, workloads: *const WorkloadSet, opts: Opti
     const verdict: []const u8 = if (whys.items.len == 0) "ran" else "incomplete";
 
     // stdout
-    w.writeAll("\nRuns:\n| Run | Prompt | Valid | Cool gate | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | text_sha256 |\n|---|---|---|---|---:|---:|---:|---:|---:|---:|---|\n") catch return error.WriteFailed;
+    w.writeAll("\nRuns:\n| Run | Prompt | Valid | Cool gate | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | Free min (GB) | Pageouts | Physical max (GB) | text_sha256 |\n|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n") catch return error.WriteFailed;
     for (cell.runs.items) |r| {
         if (r.n == 0) continue;
         const m = r.m orelse continue;
         w.print("| {d} | {s} | {s} | {s} | ", .{ r.n, workloads.items[r.prompt].prompt_id, if (r.invalid == null) "yes" else "no", coolName(r.cool) }) catch return error.WriteFailed;
         writeCols(w, columnsOf(m)) catch return error.WriteFailed;
+        w.writeAll(" | ") catch return error.WriteFailed;
+        writeOpt(w, r.mem.free_min_gb, "{d:.2}") catch return error.WriteFailed;
+        w.writeAll(" | ") catch return error.WriteFailed;
+        if (r.mem.pageouts) |po| w.print("{d}", .{po}) catch return error.WriteFailed else w.writeByte('-') catch return error.WriteFailed;
+        w.writeAll(" | ") catch return error.WriteFailed;
+        writeOpt(w, r.mem.physical_max_gb, "{d:.2}") catch return error.WriteFailed;
         w.print(" | {s} |\n", .{m.result.text_sha256[0..16]}) catch return error.WriteFailed;
     }
     w.print("\nPer prompt (the mean of its {d} runs) and the average of {d}:\n| Prompt | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory (GiB) | Texts |\n|---|---:|---:|---:|---:|---:|---:|---|\n", .{ MEASURED_PER_PROMPT, prompt_cols.items.len }) catch return error.WriteFailed;
@@ -906,6 +936,10 @@ fn appendRunJson(gpa: Allocator, j: *std.ArrayList(u8), item: WorkloadItem, r: R
     if (r.cool) |g| {
         try j.print(gpa, ",\"cool\":{{\"outcome\":\"{s}\",\"waited_s\":{d}}}", .{ @tagName(g.outcome), g.waited_s });
     } else try j.appendSlice(gpa, ",\"cool\":null");
+    try j.append(gpa, ',');
+    try appendOptJson(gpa, j, "free_min_gb", r.mem.free_min_gb);
+    try j.print(gpa, ",\"pageouts\":{?d},", .{r.mem.pageouts});
+    try appendOptJson(gpa, j, "physical_max_gb", r.mem.physical_max_gb);
     if (r.m) |m| {
         try j.print(gpa, ",\"load_s\":{d},\"prompt_tokens\":{?d},\"completion_tokens\":{d},\"text_sha256\":\"{s}\",\"spec_mode\":{f},\"rounds\":{?d},\"drafted\":{?d},\"accepted\":{?d},\"peak_bytes\":{?d},\"thinking\":{?},\"render_key\":{f},\"columns\":", .{
             m.load_s,                         m.result.prompt_tokens, m.result.completion_tokens,          m.result.text_sha256[0..],
