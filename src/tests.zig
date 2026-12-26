@@ -721,115 +721,6 @@ test "mlx_compat: exact mlx-c enum values and optional struct ABI layout" {
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(qs.mlx.mlx_optional_int));
 }
 
-test "weights: SafetensorsFile.parseBuffer valid BF16/F32 and malformed bounds rejection" {
-    const hdr =
-        \\{"__metadata__":{"format":"pt"},"w":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[8,16]}}
-    ;
-    var raw: [512]u8 align(std.heap.page_size_min) = @splat(0);
-    std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
-    @memcpy(raw[8 .. 8 + hdr.len], hdr);
-    const base = 8 + hdr.len;
-    // Write recognizable bytes in w (8 bytes) and b (8 bytes).
-    raw[base + 0] = 0x80;
-    raw[base + 1] = 0x3F;
-    raw[base + 8] = 0x00;
-    raw[base + 11] = 0x40;
-
-    var sf = try qs.weights.SafetensorsFile.parseBuffer(std.testing.allocator, raw[0 .. base + 16], false);
-    defer sf.deinit();
-    try std.testing.expectEqual(@as(usize, 2), sf.tensorCount());
-
-    const w_meta = sf.getMeta("w").?;
-    try std.testing.expectEqual(qs.DType.bfloat16, w_meta.dtype);
-    try std.testing.expectEqual(@as(u8, 2), w_meta.ndim);
-    try std.testing.expectEqual(@as(i32, 2), w_meta.shape[0]);
-    try std.testing.expectEqual(@as(i32, 2), w_meta.shape[1]);
-    const w_bytes = sf.getBytes("w").?;
-    try std.testing.expectEqual(@as(usize, 8), w_bytes.len);
-    try std.testing.expectEqual(@as(u8, 0x80), w_bytes[0]);
-    try std.testing.expectEqual(@as(u8, 0x3F), w_bytes[1]);
-
-    // Truncated payload must be rejected with InvalidShape.
-    try std.testing.expectError(
-        qs.Error.InvalidShape,
-        qs.weights.SafetensorsFile.parseBuffer(std.testing.allocator, raw[0 .. base + 12], false),
-    );
-
-    // Mismatched byte span vs shape*dtype must be rejected.
-    const bad_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}";
-    std.mem.writeInt(u64, raw[0..8], bad_hdr.len, .little);
-    @memcpy(raw[8 .. 8 + bad_hdr.len], bad_hdr);
-    try std.testing.expectError(
-        qs.Error.InvalidShape,
-        qs.weights.SafetensorsFile.parseBuffer(std.testing.allocator, raw[0 .. 8 + bad_hdr.len + 8], false),
-    );
-
-    // `__metadata__` string entries are retained and exposed.
-    try std.testing.expectEqualStrings("pt", sf.getMetadata("format").?);
-    try std.testing.expect(sf.getMetadata("missing") == null);
-}
-
-test "weights: Safetensors __metadata__ validation and F8_E4M3/F8_E5M2/F64 dtypes" {
-    const alloc = std.testing.allocator;
-    const hdr =
-        \\{"__metadata__":{"format":"pt","quant":"hint8"},"a":{"dtype":"F8_E4M3","shape":[2],"data_offsets":[0,2]},"b":{"dtype":"F8_E5M2","shape":[1,2],"data_offsets":[2,4]},"c":{"dtype":"F64","shape":[1],"data_offsets":[4,12]}}
-    ;
-    const buf = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 8 + hdr.len + 12);
-    defer alloc.free(buf);
-    std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
-    @memcpy(buf[8 .. 8 + hdr.len], hdr);
-    @memset(buf[8 + hdr.len ..], 0);
-
-    var sf = try qs.weights.SafetensorsFile.parseBuffer(alloc, buf, false);
-    defer sf.deinit();
-    try std.testing.expectEqual(@as(usize, 3), sf.tensorCount());
-    try std.testing.expectEqualStrings("pt", sf.getMetadata("format").?);
-    try std.testing.expectEqualStrings("hint8", sf.getMetadata("quant").?);
-
-    // FP8 and F64 have no exact qs.DType: `dtype` is null so consumers never
-    // silently treat them as uint8/uint64; `raw_dtype` is the truth.
-    const a = sf.getMeta("a").?;
-    try std.testing.expect(a.dtype == null);
-    try std.testing.expectEqual(qs.weights.DTypeTag.f8_e4m3, a.raw_dtype);
-    try std.testing.expect(a.raw_dtype.isFp8());
-    try std.testing.expect(qs.weights.dtypeTagToDType(a.raw_dtype) == null);
-    try std.testing.expectEqual(@as(usize, 1), a.raw_dtype.byteSize());
-    try std.testing.expectEqual(@as(usize, 2), sf.getBytes("a").?.len);
-
-    const b = sf.getMeta("b").?;
-    try std.testing.expect(b.dtype == null);
-    try std.testing.expectEqual(qs.weights.DTypeTag.f8_e5m2, b.raw_dtype);
-    try std.testing.expect(qs.weights.dtypeTagToDType(b.raw_dtype) == null);
-    try std.testing.expectEqual(@as(usize, 2), sf.getBytes("b").?.len);
-
-    const c = sf.getMeta("c").?;
-    try std.testing.expect(c.dtype == null);
-    try std.testing.expectEqual(qs.weights.DTypeTag.float64, c.raw_dtype);
-    try std.testing.expect(qs.weights.dtypeTagToDType(c.raw_dtype) == null);
-    try std.testing.expectEqual(@as(usize, 8), sf.getBytes("c").?.len);
-
-    // F8 payload length must match one byte per element (not 4 like F32).
-    const bad_f8 = "{\"w\":{\"dtype\":\"F8_E4M3\",\"shape\":[2],\"data_offsets\":[0,4]}}";
-    const buf2 = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 8 + bad_f8.len + 8);
-    defer alloc.free(buf2);
-    std.mem.writeInt(u64, buf2[0..8], bad_f8.len, .little);
-    @memcpy(buf2[8 .. 8 + bad_f8.len], bad_f8);
-    @memset(buf2[8 + bad_f8.len ..], 0);
-    try std.testing.expectError(qs.Error.InvalidShape, qs.weights.SafetensorsFile.parseBuffer(alloc, buf2, false));
-
-    // Non-object `__metadata__` and non-string metadata values are rejected.
-    const bad_meta_1 = "{\"__metadata__\":[\"x\"],\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
-    const bad_meta_2 = "{\"__metadata__\":{\"k\":1},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
-    for ([_][]const u8{ bad_meta_1, bad_meta_2 }) |text| {
-        const b3 = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 8 + text.len + 1);
-        defer alloc.free(b3);
-        std.mem.writeInt(u64, b3[0..8], text.len, .little);
-        @memcpy(b3[8 .. 8 + text.len], text);
-        b3[8 + text.len] = 0;
-        try std.testing.expectError(qs.Error.InvalidShape, qs.weights.SafetensorsFile.parseBuffer(alloc, b3, false));
-    }
-}
-
 test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration" {
     const reg = qs.BackendRegistry;
     const metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
@@ -10507,6 +10398,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
         var buf_released: usize = 0;
 
         fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            if (len > backing.len) return qs.Error.OutOfMemory;
             return .{
                 .raw = @ptrCast(&backing[0]),
                 .host_ptr = if (domain == .unified_shared) @ptrCast(&backing[0]) else null,
@@ -11674,21 +11566,29 @@ test "residency #554: HoldContext residency budget, MemPool idle unwiring, memor
     //    hold MUST NOT be unwired by idle residency trimming, while a sole-idle slab IS unwired.
     _ = try res_led.setWiredLimit(4 * SLAB);
     hc.syncWiredToLedger();
-    const pb_busy = try pool.acquireExactIdle(SLAB);
+    // Slabs of a size class: the pool keeps them, so their holds live until `pool.deinit()`. Both are
+    // checked out before the first goes back, so the second is not a reuse of the first.
+    const pb_busy = try pool.acquireForGpu(SLAB);
     defer std.heap.c_allocator.free(pb_busy.buf.ptr.?[0..pb_busy.buf.len]);
+    const pb_idle_victim = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb_idle_victim.buf.ptr.?[0..pb_idle_victim.buf.len]);
     try std.testing.expect(pb_busy.buf.isWired());
+    try std.testing.expect(pb_idle_victim.buf.isWired());
     const busy_hold = pb_busy.buf.ownerHold().?;
     var busy_hl: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
     errdefer busy_hl.releaseAllOpen();
     try busy_hl.appendOpen(busy_hold);
     pool.release(pb_busy); // back in bucket, but still has open_holds == 1 (not sole-idle)
-    const pb_idle_victim = try pool.acquireExactIdle(SLAB);
-    defer std.heap.c_allocator.free(pb_idle_victim.buf.ptr.?[0..pb_idle_victim.buf.len]);
-    try std.testing.expect(pb_idle_victim.buf.isWired());
     pool.release(pb_idle_victim); // sole-idle in bucket
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), pool.pooledBytes());
 
+    const removes_before_trim = FakeRes.removes.load(.acquire);
+    const wired_before_trim = hc.wiredBytes();
     pool.trimResidencyToLimit(0);
-    // Only the sole-idle slab unwired; busy pooled slab (`SLAB`) and checked-out `pb4` (`SLAB`) remain resident.
+    // Only the sole-idle slab is unwired; the busy slab and the checked-out ones stay resident.
+    try std.testing.expectEqual(removes_before_trim + 1, FakeRes.removes.load(.acquire));
+    try std.testing.expectEqual(wired_before_trim - SLAB, hc.wiredBytes());
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), pool.pooledBytes());
     try std.testing.expect(pb_busy.buf.isWired());
     try std.testing.expect(!pb_idle_victim.buf.isWired());
     busy_hl.releaseAllOpen();
@@ -19245,7 +19145,7 @@ test "#1477 prewarm: foreground compile backoff, immediate stop cancellation, an
 
         fn waitIdle() void {
             var spins: usize = 0;
-            while (pw.activeWorkerCount() > 0 and spins < 500) : (spins += 1) {
+            while (pw.activeWorkerCount() > 0 and spins < 120_000) : (spins += 1) {
                 var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
                 _ = std.c.nanosleep(&ts, null);
             }
@@ -19253,6 +19153,12 @@ test "#1477 prewarm: foreground compile backoff, immediate stop cancellation, an
     };
 
     const two_items = pw.SCHEDULE[0..2];
+
+    // The count is for the whole process. An earlier test that used the GPU can have a worker left in a
+    // Metal compile, which `stop()` does not interrupt. Under Guard Malloc one took more than 30 s.
+    pw.stop();
+    State.waitIdle();
+    try std.testing.expectEqual(@as(u32, 0), pw.activeWorkerCount());
 
     // 1. While foreground compiling > 0, background prewarm pauses and does not invoke compile_fn.
     //    Calling stop() cancels the paused worker immediately without waiting for foreground.
@@ -19775,15 +19681,15 @@ test "#1514 MemPool.acquireExact: page-exact sizing, exact mark, ledger/residenc
 
         fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
             if (fail_alloc.load(.acquire)) return qs.Error.OutOfMemory;
-            // Allocate metadata-only slice capped at 64 KiB backing while reporting logical `len`
-            // so 16+ MiB backpressure tests do not burn host RAM in headless unit tests.
-            const host_len = @min(len, 64 * 1024);
-            const slice = std.heap.c_allocator.alloc(u8, host_len) catch return qs.Error.OutOfMemory;
+            // The full length, because `wideReserveSet` writes to every page. Fresh pages cost memory only
+            // when they are touched, and `rawAlloc` does not fill them as `alloc` does in a safe build.
+            const ptr = std.heap.page_allocator.rawAlloc(len, .@"1", @returnAddress()) orelse return qs.Error.OutOfMemory;
+            const slice = ptr[0..len];
             _ = std.c.pthread_mutex_lock(&alloc_lens_mu);
             defer _ = std.c.pthread_mutex_unlock(&alloc_lens_mu);
             for (&alloc_map) |*slot| {
                 if (slot.ptr == 0) {
-                    slot.* = .{ .ptr = @intFromPtr(slice.ptr), .len = host_len };
+                    slot.* = .{ .ptr = @intFromPtr(slice.ptr), .len = len };
                     break;
                 }
             }
@@ -19806,7 +19712,7 @@ test "#1514 MemPool.acquireExact: page-exact sizing, exact mark, ledger/residenc
             }
             if (host_len > 0) {
                 const p: [*]u8 = @ptrCast(raw);
-                std.heap.c_allocator.free(p[0..host_len]);
+                std.heap.page_allocator.rawFree(p[0..host_len], .@"1", @returnAddress());
                 _ = freed_ptrs.fetchAdd(1, .acq_rel);
             }
         }

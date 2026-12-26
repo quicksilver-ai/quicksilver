@@ -1,7 +1,7 @@
 //! Deterministic Safetensors v1 binary writer for `quick-quant`.
 //!
 //! Produces bit-exact, reproducible `.safetensors` files compatible with HuggingFace Safetensors v1
-//! and `quicksilver.SafetensorsFile.parseBuffer`:
+//! and `quickweights.SafetensorsFile.parseBuffer`:
 //! - Lexicographically sorted `"__metadata__"` and tensor entries (100% deterministic SHA-256)
 //! - RFC 8259 compliant JSON string escaping
 //! - Overflow-checked `prod(shape) * dtype_byte_size == data.len` validation

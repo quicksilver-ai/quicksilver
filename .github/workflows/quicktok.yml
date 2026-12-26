@@ -108,12 +108,31 @@ jobs:
           restore-keys: |
             quicktok-hf-
 
-      - name: Run HF golden parity, 100% template branch coverage, and export bundle
+      - name: Resolve pinned llama.cpp converter cache key
+        id: llama-cpp-pin
+        run: |
+          llama_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 llama-cpp-src)
+          llama_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir llama-cpp-src)
+          echo "llama_sha=${llama_sha}" >> "$GITHUB_OUTPUT"
+          echo "llama_cache_dir=${llama_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned llama.cpp source archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.llama-cpp-pin.outputs.llama_cache_dir }}
+          key: qs-llama-cpp-src-${{ steps.llama-cpp-pin.outputs.llama_sha }}
+
+      - name: Run HF + GGUF golden parity, 100% template branch coverage, and export bundle
         env:
           HF_HOME: ${{ runner.temp }}/hf-cache
         run: |
           VENV="$RUNNER_TEMP/quicktok-venv"
           GOLDEN_DIR="$RUNNER_TEMP/quicktok-golden-bundle"
+          LLAMA_TMP="$(mktemp -d "$RUNNER_TEMP/llama-cpp.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" llama-cpp-src "$LLAMA_TMP/llama-cpp.tar.gz"
+          tar -xzf "$LLAMA_TMP/llama-cpp.tar.gz" -C "$LLAMA_TMP"
+          LLAMA_CPP_DIR="$(find "$LLAMA_TMP" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          test -f "$LLAMA_CPP_DIR/convert_hf_to_gguf.py"
 
           PY_BIN=""
           for cand in python3.12 python3.13 python3.11 python3.10 python3; do
@@ -130,9 +149,11 @@ jobs:
           "$PY_BIN" --version
 
           "$PY_BIN" -m venv "$VENV"
-          "$VENV/bin/python" -m pip install --no-cache-dir -r scripts/quicktok/requirements.txt
+          "$VENV/bin/python" -m pip install --no-cache-dir -r scripts/quicktok/requirements.txt -r scripts/quicktok/requirements-gguf.txt
+          "$VENV/bin/python" -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch==2.16.0+cpu"
           "$VENV/bin/python" scripts/quicktok/gen_golden.py \
             --driver ./zig-out/bin/quicktok-golden-driver \
+            --llama-cpp-dir "$LLAMA_CPP_DIR" \
             --export-zig-dir "$GOLDEN_DIR"
 
       - name: Upload verified golden bundle for native 3-target replay

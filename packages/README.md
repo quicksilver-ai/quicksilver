@@ -23,7 +23,7 @@ These words appear on many pages. A *kernel* is a function that runs on the GPU.
 | [quickstream](quickstream/README.md) | Cleans up streamed text, and plans which weights to load next. | Zig |
 | [quickformats](quickformats/README.md) | Reads GGUF and Safetensors files and converts number formats on the CPU. | Zig |
 | [quickquant](quickquant/README.md) | Makes model weights smaller, and measures the error. | Command line, Zig |
-| [quickweights](quickweights/README.md) | Checks the axis order of weight tensors when you compile. | Zig |
+| [quickweights](quickweights/README.md) | Opens Safetensors files and checks the axis order of weight tensors when you compile. | Zig |
 | [backends](backends/README.md) | Drivers for one GPU interface each: Metal, CUDA, HIP and HSA. `qpk` installs only Metal and CUDA. | `qpk` |
 | [groups](groups/README.md) | GPU kernels, grouped by what they compute. | Zig |
 | [mlx_stock_metal](mlx_stock_metal/README.md) | Unchanged source files from MLX, mostly Metal kernels. | Zig |

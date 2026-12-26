@@ -122,7 +122,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 | `custom_kernel` | `src/custom_kernel.zig` | Compiles and caches custom Metal Shading Language (MSL) kernels with MLX template arguments. |
 | `verify_readonly` | `src/verify_readonly.zig` | With `-Dverify-readonly-inputs`, checks that a custom kernel did not change its read-only inputs. |
 | `KernelBundle` | `src/backend/backend.zig` | Holds the sources for one operation in several kernel languages. |
-| `SafetensorsFile`, `ShardedSafetensors` | `src/weights.zig` | Map single-file and sharded `.safetensors` checkpoints with `mmap`. |
+| `SafetensorsFile`, `ShardedSafetensors` | `packages/quickweights/src/weights.zig` | Map single-file and sharded `.safetensors` checkpoints with `mmap`. |
 
 ### Layer 3: High-Level Compute and Fused LLM Operations
 
@@ -166,7 +166,7 @@ With `-Dexport-mlx-abi=true`, the library also exports a partial `mlx_*` C ABI. 
 
 ### Zig and language bindings
 
-Zig consumers import the `quicksilver` module and use `quicksilver.mlx` (`src/mlx_compat/mlx.zig`), with no `libmlxc` link. `src/mlx_compat/c_abi.zig` exports most of these functions under their own names. A few C exports use C adapters whose signatures differ from the Zig functions. [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) names them. Safetensors loading is in `src/weights.zig`.
+Zig consumers import the `quicksilver` module and use `quicksilver.mlx` (`src/mlx_compat/mlx.zig`), with no `libmlxc` link. `src/mlx_compat/c_abi.zig` exports most of these functions under their own names. A few C exports use C adapters whose signatures differ from the Zig functions. [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) names them. Safetensors loading is in `packages/quickweights/src/weights.zig`.
 
 - `bindings/swift/` is a Swift Package Manager wrapper over `include/quicksilver.h`.
 - `bindings/python/` is a Python `ctypes` wrapper over `libquicksilver`.

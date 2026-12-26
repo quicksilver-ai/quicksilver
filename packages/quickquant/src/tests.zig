@@ -1,7 +1,7 @@
 //! Headless unit tests for format-independent `quickquant` tooling:
 //! - Cross-format `repackRow` with reconstruction `ErrorMetrics`
 //! - Safetensors v1 streaming writer round-trip & conversion to GGUF / Safetensors
-//! - `WeightPlan.fromSafetensors` integration with `quicksilver.SafetensorsFile`
+//! - `WeightPlan.fromSafetensors` integration with `quickweights.SafetensorsFile`
 //! - `ActivationStats`, `HessianAccumulator`, Cholesky inverse, GPTQ vs RTN, AWQ & SmoothQuant
 //! - Logit KLD/JSD/top-1/top-5 & Perplexity evaluators
 //! - All 9 built-in production quantization plans, glob matching, JSON plan export & end-to-end converters
@@ -12,6 +12,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qq = @import("quickquant");
+const quickweights = @import("quickweights");
 
 test "quickquant.repack: cross-format conversion with ErrorMetrics (GGUF Q4_K -> HINT4L, FP8 -> NVFP4, AWQ -> MLX Q4)" {
     var x: [256]f32 = undefined;
@@ -54,7 +55,7 @@ test "quickquant.io: Safetensors v1 writer round-trip + end-to-end GGUF and Safe
     const aligned = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_bytes.len);
     defer std.testing.allocator.free(aligned);
     @memcpy(aligned, st_bytes);
-    var sf = try qs.SafetensorsFile.parseBuffer(std.testing.allocator, aligned, false);
+    var sf = try quickweights.SafetensorsFile.parseBuffer(std.testing.allocator, aligned, false);
     defer sf.deinit();
     try std.testing.expectEqual(@as(usize, 2), sf.tensorCount());
 
@@ -193,7 +194,7 @@ test "quickquant.bit_alloc: upgrades highest marginal loss/byte layer within bud
     try std.testing.expectEqual(@as(usize, 1), choices[1].option_idx);
 }
 
-test "quickquant.decode_integration: WeightPlan.fromSafetensors via quicksilver SafetensorsFile" {
+test "quickquant.decode_integration: WeightPlan.fromSafetensors via quickweights SafetensorsFile" {
     const a = std.testing.allocator;
     var sw = qq.SafetensorsWriter.init(a);
     defer sw.deinit();
@@ -204,7 +205,7 @@ test "quickquant.decode_integration: WeightPlan.fromSafetensors via quicksilver 
     const aligned = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), bytes.len);
     defer a.free(aligned);
     @memcpy(aligned, bytes);
-    var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
+    var sf = try quickweights.SafetensorsFile.parseBuffer(a, aligned, false);
     defer sf.deinit();
     const st = try qq.WeightPlan.fromSafetensors(&sf, "x");
     var scratch: [2]f32 = undefined;
@@ -225,7 +226,7 @@ test "quickquant.converter: FP8 and F64 Safetensors tensors are rejected, never 
     const aligned = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), bytes.len);
     defer a.free(aligned);
     @memcpy(aligned, bytes);
-    var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
+    var sf = try quickweights.SafetensorsFile.parseBuffer(a, aligned, false);
     defer sf.deinit();
     try std.testing.expect(sf.getMeta("fp8.weight").?.dtype == null);
     try std.testing.expect(sf.getMeta("f64.weight").?.dtype == null);
@@ -252,7 +253,7 @@ fn convertSingleTensorToGguf(
     const page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), bytes.len);
     defer a.free(page);
     @memcpy(page, bytes);
-    var sf = try qs.SafetensorsFile.parseBuffer(a, page, false);
+    var sf = try quickweights.SafetensorsFile.parseBuffer(a, page, false);
     defer sf.deinit();
     const conv = try qq.converter.convertSafetensorsToGgufBytes(a, &sf, .gguf_q4_k, "demo");
     defer a.free(conv.bytes);
@@ -368,7 +369,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
     const aligned = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_bytes.len);
     defer a.free(aligned);
     @memcpy(aligned, st_bytes);
-    var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
+    var sf = try quickweights.SafetensorsFile.parseBuffer(a, aligned, false);
     defer sf.deinit();
 
     // 1. --format fp16 converts F32 tensors to F16 while copying non-float I32 unchanged.
@@ -382,7 +383,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         const out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), res.bytes.len);
         defer a.free(out_page);
         @memcpy(out_page, res.bytes);
-        var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
+        var out_sf = try quickweights.SafetensorsFile.parseBuffer(a, out_page, false);
         defer out_sf.deinit();
 
         const wm = out_sf.getMeta("model.layers.0.mlp.experts.0.gate_proj.weight").?;
@@ -420,7 +421,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         const out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), res.bytes.len);
         defer a.free(out_page);
         @memcpy(out_page, res.bytes);
-        var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
+        var out_sf = try quickweights.SafetensorsFile.parseBuffer(a, out_page, false);
         defer out_sf.deinit();
 
         const nm = out_sf.getMeta("model.layers.0.input_layernorm.weight").?;
@@ -447,7 +448,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         const out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), res.bytes.len);
         defer a.free(out_page);
         @memcpy(out_page, res.bytes);
-        var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
+        var out_sf = try quickweights.SafetensorsFile.parseBuffer(a, out_page, false);
         defer out_sf.deinit();
 
         for (entries) |e| {
@@ -469,7 +470,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         const page16 = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st16.len);
         defer a.free(page16);
         @memcpy(page16, st16);
-        var sf16 = try qs.SafetensorsFile.parseBuffer(a, page16, false);
+        var sf16 = try quickweights.SafetensorsFile.parseBuffer(a, page16, false);
         defer sf16.deinit();
 
         const same = try qq.converter.convertSafetensorsBytes(a, &sf16, null, .fp16);
@@ -484,7 +485,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         const cross_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), cross.bytes.len);
         defer a.free(cross_page);
         @memcpy(cross_page, cross.bytes);
-        var cross_sf = try qs.SafetensorsFile.parseBuffer(a, cross_page, false);
+        var cross_sf = try quickweights.SafetensorsFile.parseBuffer(a, cross_page, false);
         defer cross_sf.deinit();
         try std.testing.expectEqual(qs.DType.bfloat16, cross_sf.getMeta("w.f16").?.dtype.?);
     }
@@ -515,7 +516,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         const page_sp = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_sp.len);
         defer a.free(page_sp);
         @memcpy(page_sp, st_sp);
-        var sf_sp = try qs.SafetensorsFile.parseBuffer(a, page_sp, false);
+        var sf_sp = try quickweights.SafetensorsFile.parseBuffer(a, page_sp, false);
         defer sf_sp.deinit();
 
         const conv = try qq.converter.convertSafetensorsBytes(a, &sf_sp, null, .fp16);
@@ -526,7 +527,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         const out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), conv.bytes.len);
         defer a.free(out_page);
         @memcpy(out_page, conv.bytes);
-        var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
+        var out_sf = try quickweights.SafetensorsFile.parseBuffer(a, out_page, false);
         defer out_sf.deinit();
 
         const got_f32 = out_sf.getBytes("sp.f32").?;
@@ -607,7 +608,7 @@ test "quickquant.converter (#1149): GGUF --format fp16 uses IEEE f32->f16 and ke
     const page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_bytes.len);
     defer a.free(page);
     @memcpy(page, st_bytes);
-    var sf = try qs.SafetensorsFile.parseBuffer(a, page, false);
+    var sf = try quickweights.SafetensorsFile.parseBuffer(a, page, false);
     defer sf.deinit();
 
     const gguf_res = try qq.converter.convertSafetensorsToGgufBytes(a, &sf, .fp16, "in.safetensors");
@@ -632,7 +633,7 @@ test "quickquant.converter (#1149): GGUF --format fp16 uses IEEE f32->f16 and ke
     const st_out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_res.bytes.len);
     defer a.free(st_out_page);
     @memcpy(st_out_page, st_res.bytes);
-    var st_out = try qs.SafetensorsFile.parseBuffer(a, st_out_page, false);
+    var st_out = try quickweights.SafetensorsFile.parseBuffer(a, st_out_page, false);
     defer st_out.deinit();
 
     const got_f32 = gf.tensorBytes("w.f32").?;
@@ -740,7 +741,7 @@ test "quickquant.converter (#1149): GGUF --format fp32 full-precision recipe, ro
     const page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_bytes.len);
     defer a.free(page);
     @memcpy(page, st_bytes);
-    var sf = try qs.SafetensorsFile.parseBuffer(a, page, false);
+    var sf = try quickweights.SafetensorsFile.parseBuffer(a, page, false);
     defer sf.deinit();
 
     const gguf_res = try qq.converter.convertSafetensorsToGgufBytes(a, &sf, .fp32, "in.safetensors");
@@ -799,7 +800,7 @@ test "quickquant.converter (#1149): GGUF --format fp32 full-precision recipe, ro
     const st_out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_res.bytes.len);
     defer a.free(st_out_page);
     @memcpy(st_out_page, st_res.bytes);
-    var st_out = try qs.SafetensorsFile.parseBuffer(a, st_out_page, false);
+    var st_out = try quickweights.SafetensorsFile.parseBuffer(a, st_out_page, false);
     defer st_out.deinit();
     try std.testing.expectEqual(qs.DType.float32, st_out.getMeta("w.f16").?.dtype.?);
     try std.testing.expectEqualSlices(u8, st_out.getBytes("w.f16").?, got_f16);
@@ -854,10 +855,10 @@ test "quickquant (#395): safetensors constants and dtype facts match quickformat
 
     try std.testing.expectEqual(meta.MAX_HEADER_BYTES, qq.safetensors_writer.MAX_HEADER_BYTES);
     try std.testing.expectEqual(meta.MAX_DIMS, qq.safetensors_writer.MAX_SHAPE_DIMS);
-    try std.testing.expectEqual(meta.MAX_HEADER_BYTES, qs.weights.MAX_HEADER_BYTES);
-    try std.testing.expectEqual(meta.MAX_INDEX_BYTES, qs.weights.MAX_INDEX_BYTES);
-    try std.testing.expectEqualStrings(meta.INDEX_FILENAME, qs.weights.INDEX_FILENAME);
-    try std.testing.expectEqualStrings(meta.SINGLE_MODEL_FILENAME, qs.weights.SINGLE_MODEL_FILENAME);
+    try std.testing.expectEqual(meta.MAX_HEADER_BYTES, quickweights.weights.MAX_HEADER_BYTES);
+    try std.testing.expectEqual(meta.MAX_INDEX_BYTES, quickweights.weights.MAX_INDEX_BYTES);
+    try std.testing.expectEqualStrings(meta.INDEX_FILENAME, quickweights.weights.INDEX_FILENAME);
+    try std.testing.expectEqualStrings(meta.SINGLE_MODEL_FILENAME, quickweights.weights.SINGLE_MODEL_FILENAME);
     try std.testing.expectEqual(meta.MAX_DIMS, qs.types.MAX_DIMS);
 
     // Every quickformats DTypeTag resolves through SafetensorsWriter.dtypeByteSize with the same size.
@@ -896,7 +897,7 @@ test "quickquant (#395): safetensors constants and dtype facts match quickformat
         }
         try std.testing.expect(matched);
         try std.testing.expectEqual(dt.byteSize(), tag.byteSize());
-        try std.testing.expectEqual(@as(?qs.DType, dt), qs.weights.dtypeTagToDType(tag));
+        try std.testing.expectEqual(@as(?qs.DType, dt), quickweights.weights.dtypeTagToDType(tag));
     }
 
     // Rank > MAX_DIMS is rejected using the shared single-owner bound.
@@ -921,7 +922,7 @@ test "quickquant converter: refuses 5-D safetensors tensor for GGUF output" {
     const page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_bytes.len);
     defer a.free(page);
     @memcpy(page, st_bytes);
-    var sf = try qs.SafetensorsFile.parseBuffer(a, page, false);
+    var sf = try quickweights.SafetensorsFile.parseBuffer(a, page, false);
     defer sf.deinit();
     try std.testing.expectError(
         error.InvalidShape,

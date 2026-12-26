@@ -10,8 +10,8 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
-const qs = @import("quicksilver");
 const qq = @import("quickquant");
+const quickweights = @import("quickweights");
 
 const version = @import("version.zig");
 
@@ -95,7 +95,7 @@ pub fn main(init: std.process.Init) !void {
             }
             return;
         }
-        var st = try qs.SafetensorsFile.openHostReadOnly(gpa, path);
+        var st = try quickweights.SafetensorsFile.openHostReadOnly(gpa, path);
         defer st.deinit();
         const sum = qq.converter.inspectSafetensors(&st);
         std.debug.print("Safetensors File: {s}\n", .{path});
@@ -154,7 +154,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("qquant plan: unknown plan '{s}'\n", .{plan_name});
             std.process.exit(1);
         };
-        var st = try qs.SafetensorsFile.openHostReadOnly(gpa, args[2]);
+        var st = try quickweights.SafetensorsFile.openHostReadOnly(gpa, args[2]);
         defer st.deinit();
         const entries = try qq.converter.buildQuantPlan(gpa, &st, plan);
         defer gpa.free(entries);
@@ -204,7 +204,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("qquant convert: --plan is not supported for .gguf output (use --format <gguf_fmt> or write .safetensors)\n", .{});
             std.process.exit(1);
         };
-        var st = try qs.SafetensorsFile.openHostReadOnly(gpa, in_path);
+        var st = try quickweights.SafetensorsFile.openHostReadOnly(gpa, in_path);
         defer st.deinit();
 
         if (qq.converter.isGgufOutputPath(out_path)) {
