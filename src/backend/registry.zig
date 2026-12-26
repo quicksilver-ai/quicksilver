@@ -1906,6 +1906,11 @@ fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
         @memcpy(path_buf[dir_path.len + 1 .. dir_path.len + 1 + name.len], name);
         path_buf[dir_path.len + 1 + name.len] = 0;
         const full_z: [:0]const u8 = path_buf[0 .. dir_path.len + 1 + name.len :0];
+        // Skip it before `open`: a library whose init has run stays in memory (#1871).
+        if (g_c_vtable_loaded[@backingInt(declared_kind)].load(.acquire)) {
+            std.log.warn("backend discovery skipped '{s}': {t}", .{ full_z, Error.AlreadyLoaded });
+            continue;
+        }
         const check_res = if (is_store)
             fsopen.checkLoadableInDir(allocator, dir.fd, name, .{ .source = .walk, .max_bytes = std.math.maxInt(usize) })
         else
