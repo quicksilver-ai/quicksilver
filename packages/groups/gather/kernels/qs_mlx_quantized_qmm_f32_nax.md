@@ -28,13 +28,21 @@ flowchart LR
 
 `affine_qmm_t_nax_splitk` cuts `K` into parts and writes one result per part. `steel_gemm_splitk_accum_float32_float32` in `qs_mlx_quantized_qmm_f32.metal` adds them up.
 
+## Signatures
+
+<!-- generated: begin -->
+This file includes code from MLX: `mlx/backend/metal/kernels/utils.h`, `mlx/backend/metal/kernels/steel/gemm/gemm.h`, `mlx/backend/metal/kernels/steel/gemm/nax.h`, `mlx/backend/metal/kernels/steel/gemm/loader.h`, `mlx/backend/metal/kernels/quantized_nax.h`. The kernels that it makes from that code are not listed here.
+
+Unit `kg_gather_quantized_qmm_f32_nax`. Backends: metal. Math modes: `mlx_safe`. Metal 4.0.
+<!-- generated: end -->
+
 ## Parts that can be swapped
 
 None. The file compiles the kernels for the group sizes 32, 64 and 128 and for 2, 3, 4, 5, 6 and 8 bits.
 
 ## Dispatch
 
-`chooseQmm` in `src/mlx_compat/stock_route.zig` picks the kernel, and `encodeQmm` starts it. The unit is `kg_gather_quantized_qmm_f32_nax`.
+`chooseQmm` in `src/mlx_compat/stock_route.zig` picks the kernel, and `encodeQmm` starts it.
 
 | Kernel | Used for | Threadgroups | Threads in one |
 |---|---|---|---|
@@ -45,7 +53,6 @@ None. The file compiles the kernels for the group sizes 32, 64 and 128 and for 2
 Divisions are rounded up. `bm` is 32 for up to 32 rows, else 64.
 
 - Other shapes go to `qs_mlx_quantized_qmm_f32.metal` and `qs_mlx_quantized_qmv_f32.metal`, also on GPUs with NAX.
-- The unit needs Metal 4.0.
 
 ## Exactness
 

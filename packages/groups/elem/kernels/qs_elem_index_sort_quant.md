@@ -35,6 +35,44 @@ flowchart LR
 
 The parameters are `QsGatherMmParams` (48 bytes). `packages/groups/elem/qs_elem_abi.zig` defines them, and `packages/groups/elem/kernels/qs_elem_abi.h` is generated from it. `qs_gather_mm_bf16` does not read `group_size` and `bits`. `qs_gather_qmm_affine_bf16` does not read `transpose_w`.
 
+## Signatures
+
+<!-- generated: begin -->
+| Kernel | Slot | Name | Type | Access |
+|---|---|---|---|---|
+| `qs_gather_mm_bf16` | 0 | `x` | `bfloat16_t` | read |
+|  | 1 | `w` | `bfloat16_t` | read |
+|  | 2 | `lhs_idx` | `uint` | read |
+|  | 3 | `rhs_idx` | `uint` | read |
+|  | 4 | `out` | `bfloat16_t` | read and write |
+|  | 5 | `p` | `QsGatherMmParams` | parameters |
+| `qs_gather_qmm_affine_bf16` | 0 | `x` | `bfloat16_t` | read |
+|  | 1 | `w_q` | `uint` | read |
+|  | 2 | `scales` | `bfloat16_t` | read |
+|  | 3 | `biases` | `bfloat16_t` | read |
+|  | 4 | `lhs_idx` | `uint` | read |
+|  | 5 | `rhs_idx` | `uint` | read |
+|  | 6 | `out` | `bfloat16_t` | read and write |
+|  | 7 | `p` | `QsGatherMmParams` | parameters |
+
+| Parameters | Field | Type |
+|---|---|---|
+| `QsGatherMmParams` | `M` | `u32` |
+|  | `N` | `u32` |
+|  | `K` | `u32` |
+|  | `E` | `u32` |
+|  | `lhs_rows` | `u32` |
+|  | `has_lhs_idx` | `u32` |
+|  | `has_rhs_idx` | `u32` |
+|  | `transpose_w` | `u32` |
+|  | `group_size` | `u32` |
+|  | `bits` | `u32` |
+|  | `lhs_is_u32` | `u32` |
+|  | `rhs_is_u32` | `u32` |
+
+Unit `kg_elem_index_sort_quant`. Backends: metal. Math modes: `mlx_safe`, `mlx_stock`. Metal 3.2.
+<!-- generated: end -->
+
 ## Parts that can be swapped
 
 None. `INDEX_SORT_QUANT_ENTRIES` in `packages/groups/elem/root.zig` lists the two kernels.
