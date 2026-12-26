@@ -753,7 +753,7 @@ fn mapReplayRc(rc: c_int) Error!void {
 fn mapReplayErr(err: Error) c_int {
     return switch (err) {
         Error.BufferSlotOverflow => QS_BACKEND_RC_SLOT_OVERFLOW,
-        Error.InvalidShape, Error.ElementLimitExceeded => QS_BACKEND_RC_BAD_SHAPE,
+        Error.InvalidShape, Error.ElementLimitExceeded, Error.DispatchGridExceeded => QS_BACKEND_RC_BAD_SHAPE,
         else => QS_BACKEND_RC_BAD_ARG,
     };
 }

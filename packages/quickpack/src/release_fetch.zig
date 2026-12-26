@@ -485,6 +485,47 @@ fn reportApiHttpFailure(repo_slug: []const u8, resp: HttpResponse) void {
     );
 }
 
+fn printGithubApiProcessFailure(context: []const u8, url: []const u8, status: tools.Status, stderr_bytes: []const u8) void {
+    switch (status) {
+        .exited => |code| std.debug.print("qpk: {s}: curl '{s}' exited with code {d}\n", .{ context, url, code }),
+        .signaled => |sig| std.debug.print("qpk: {s}: curl '{s}' terminated by signal {d}\n", .{ context, url, sig }),
+        .timed_out => std.debug.print("qpk: {s}: curl '{s}' timed out\n", .{ context, url }),
+        .stopped => |sig| std.debug.print("qpk: {s}: curl '{s}' stopped by signal {d}\n", .{ context, url, sig }),
+        .unknown => |raw| std.debug.print("qpk: {s}: curl '{s}' terminated unexpectedly (status {d})\n", .{ context, url, raw }),
+    }
+    const trimmed = std.mem.trim(u8, stderr_bytes, " \t\r\n");
+    if (trimmed.len > 0) {
+        std.debug.print("{s}\n", .{trimmed});
+    }
+}
+
+/// Runs a `.github_api` `curl` request and always reports the context, URL, failure
+/// reason/exit status, and stderr tail before returning `error.CommandFailed`.
+fn runGithubApiAlloc(
+    a: Allocator,
+    io: std.Io,
+    context: []const u8,
+    url: []const u8,
+    tool_env: tools.EnvLookup,
+) Error!tools.RunResult {
+    var res = tools.run(a, io, .github_api, .{
+        .url = url,
+        .env_lookup = tool_env,
+    }) catch |err| switch (err) {
+        tools.Error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.debug.print("qpk: {s}: curl '{s}' failed ({s})\n", .{ context, url, @errorName(err) });
+            return error.CommandFailed;
+        },
+    };
+    if (res.status != .exited or res.status.exited != 0) {
+        printGithubApiProcessFailure(context, url, res.status, res.stderr);
+        res.deinit(a);
+        return error.CommandFailed;
+    }
+    return res;
+}
+
 /// Single Zig owner for listing a `github:<owner>/<repo>` repository's public releases (#1549).
 /// Walks `Link: <...>; rel="next"` pagination pages to completion (filtering drafts and prereleases).
 /// - Returns `null` ONLY on explicit `QPK_GITHUB_API_URL=off` opt-out, HTTP 404 on page 1,
@@ -511,18 +552,8 @@ pub fn fetchPublicReleasesAlloc(
 
     var page: usize = 1;
     while (next_url) |cur_url| : (page += 1) {
-        var res = tools.run(a, io, .github_api, .{
-            .url = cur_url,
-            .env_lookup = tool_env,
-        }) catch |err| switch (err) {
-            tools.Error.OutOfMemory => return error.OutOfMemory,
-            else => return error.CommandFailed,
-        };
+        var res = try runGithubApiAlloc(a, io, "GitHub Releases API", cur_url, tool_env);
         defer res.deinit(a);
-
-        if (res.status != .exited or res.status.exited != 0) {
-            return error.CommandFailed;
-        }
 
         const resp = try parseHttpResponse(res.stdout);
         if (resp.status_code == 404 and page == 1) {
@@ -645,19 +676,18 @@ pub fn fetchGithubTagVerificationAlloc(
     api_base_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!TagVerificationResult {
-    const base = (try resolveGithubApiBase(api_base_opt)) orelse return error.CommandFailed;
+    const base = (try resolveGithubApiBase(api_base_opt)) orelse {
+        std.debug.print(
+            "qpk: cannot verify GitHub tag '{s}' for '{s}': QPK_GITHUB_API_URL is disabled ('off')\n",
+            .{ tag_obj_sha, repo_slug },
+        );
+        return error.CommandFailed;
+    };
     const url = try std.fmt.allocPrint(a, "{s}/repos/{s}/git/tags/{s}", .{ base, repo_slug, tag_obj_sha });
     defer a.free(url);
 
-    var res = tools.run(a, io, .github_api, .{
-        .url = url,
-        .env_lookup = tool_env,
-    }) catch |err| switch (err) {
-        tools.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.CommandFailed,
-    };
+    var res = try runGithubApiAlloc(a, io, "GitHub Git Tags API", url, tool_env);
     defer res.deinit(a);
-    if (res.status != .exited or res.status.exited != 0) return error.CommandFailed;
 
     const resp = try parseHttpResponse(res.stdout);
     if (resp.status_code != 200) {
@@ -891,29 +921,21 @@ pub fn resolveVerifiedArchiveForRelease(
     try validateGithubApiBase(meta_asset.download_url);
     try validateGithubApiBase(sums_asset.download_url);
 
-    var meta_res = tools.run(a, io, .github_api, .{
-        .url = meta_asset.download_url,
-        .env_lookup = tool_env,
-    }) catch |err| switch (err) {
-        tools.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.CommandFailed,
-    };
+    var meta_res = try runGithubApiAlloc(a, io, "GitHub release.json fetch", meta_asset.download_url, tool_env);
     defer meta_res.deinit(a);
-    if (meta_res.status != .exited or meta_res.status.exited != 0) return error.CommandFailed;
     const meta_http = try parseHttpResponse(meta_res.stdout);
-    if (meta_http.status_code != 200) return error.CommandFailed;
+    if (meta_http.status_code != 200) {
+        reportApiHttpFailure(release.tag, meta_http);
+        return error.CommandFailed;
+    }
 
-    var sums_res = tools.run(a, io, .github_api, .{
-        .url = sums_asset.download_url,
-        .env_lookup = tool_env,
-    }) catch |err| switch (err) {
-        tools.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.CommandFailed,
-    };
+    var sums_res = try runGithubApiAlloc(a, io, "GitHub SHA256SUMS fetch", sums_asset.download_url, tool_env);
     defer sums_res.deinit(a);
-    if (sums_res.status != .exited or sums_res.status.exited != 0) return error.CommandFailed;
     const sums_http = try parseHttpResponse(sums_res.stdout);
-    if (sums_http.status_code != 200) return error.CommandFailed;
+    if (sums_http.status_code != 200) {
+        reportApiHttpFailure(release.tag, sums_http);
+        return error.CommandFailed;
+    }
 
     var meta = try parseReleaseMetadataJsonAlloc(a, meta_http.body);
     defer meta.deinit(a);
@@ -1004,15 +1026,8 @@ pub fn resolveVerifiedArchiveDirect(
     try validateGithubApiBase(meta_url);
     try validateGithubApiBase(sums_url);
 
-    var meta_res = tools.run(a, io, .github_api, .{
-        .url = meta_url,
-        .env_lookup = tool_env,
-    }) catch |err| switch (err) {
-        tools.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.CommandFailed,
-    };
+    var meta_res = try runGithubApiAlloc(a, io, "GitHub release.json fetch", meta_url, tool_env);
     defer meta_res.deinit(a);
-    if (meta_res.status != .exited or meta_res.status.exited != 0) return error.CommandFailed;
     const meta_http = try parseHttpResponse(meta_res.stdout);
     if (meta_http.status_code == 404) return null;
     if (meta_http.status_code != 200) {
@@ -1020,15 +1035,8 @@ pub fn resolveVerifiedArchiveDirect(
         return error.CommandFailed;
     }
 
-    var sums_res = tools.run(a, io, .github_api, .{
-        .url = sums_url,
-        .env_lookup = tool_env,
-    }) catch |err| switch (err) {
-        tools.Error.OutOfMemory => return error.OutOfMemory,
-        else => return error.CommandFailed,
-    };
+    var sums_res = try runGithubApiAlloc(a, io, "GitHub SHA256SUMS fetch", sums_url, tool_env);
     defer sums_res.deinit(a);
-    if (sums_res.status != .exited or sums_res.status.exited != 0) return error.CommandFailed;
     const sums_http = try parseHttpResponse(sums_res.stdout);
     if (sums_http.status_code != 200) {
         reportApiHttpFailure(slug, sums_http);
@@ -1219,7 +1227,13 @@ pub fn verifyFrozenEntryReleasePin(
             .env_lookup = tool_env,
         }) catch |err| switch (err) {
             tools.Error.OutOfMemory => return error.OutOfMemory,
-            else => return error.CommandFailed,
+            else => {
+                std.debug.print(
+                    "qpk: frozen pin download failed for '{s}' ({s}): {s}\n",
+                    .{ entry.name, sel.download_url, @errorName(err) },
+                );
+                return error.CommandFailed;
+            },
         };
         var vdir = fsopen.openDir(a, fsopen.CWD, tmp_dir_z, .{ .source = .typed, .max_bytes = 0 }) catch |err| switch (err) {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
@@ -1499,4 +1513,28 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
         }
     }.body, .{ io, td.fd, &good_hex, &rels[0], &pinned_entry });
     try std.testing.expect(runs >= 4);
+}
+
+test "runGithubApiAlloc: non-zero curl exit and missing tool return CommandFailed cleanly" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "curl",
+        .data = "#!/bin/sh\necho 'simulated curl transport error' >&2\nexit 28\n",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o755) },
+    });
+
+    try std.testing.expectError(
+        error.CommandFailed,
+        fetchPublicReleasesAlloc(a, io, "demo/repo", "http://127.0.0.1:1", .{ .path_override = tmp_abs }),
+    );
+    try std.testing.expectError(
+        error.CommandFailed,
+        fetchPublicReleasesAlloc(a, io, "demo/repo", "http://127.0.0.1:1", .{ .path_override = "/nonexistent" }),
+    );
 }
