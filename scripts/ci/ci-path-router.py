@@ -51,6 +51,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "gpu_filters": (
             "src.gpu_tests.sdpa.test.",
+            "packages.quickmlx.test.gpu.sdpa.test.",
             "src.gpu_tests.ops_mlx_parity.test.",
         ),
     },
@@ -82,7 +83,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         "gpu_filters": (
             "packages.quickmlx.test.gpu.mxfp.test.",
             "packages.quickmlx.test.gpu.nax_mxfp_codecs_parity.test.",
-            "src.gpu_tests.codec_edge_red.test.",
+            "packages.quickmlx.test.gpu.codec_edge_red.test.",
             "src.gpu_tests.matmul.test.",
             "packages.quickmlx.test.gpu.mlx_compat.test.",
         ),
@@ -102,6 +103,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
             "src.gpu_tests.norm_reduce.test.",
             "src.gpu_tests.ops_mlx_parity.test.",
             "src.gpu_tests.sdpa.test.",
+            "packages.quickmlx.test.gpu.sdpa.test.",
         ),
     },
     "reduce": {
@@ -214,7 +216,7 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
         "gpu_filters": (
             "src.gpu_tests.copy_elem.test.",
             "src.gpu_tests.ops_mlx_parity.test.",
-            "src.gpu_tests.codec_edge_red.test.",
+            "packages.quickmlx.test.gpu.codec_edge_red.test.",
         ),
     },
     "movement": {
@@ -485,7 +487,7 @@ OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
 
 # GPU test files -> direct GPU filter (no extra parity exports beyond smoke).
 GPU_TEST_FILE_MAP: dict[str, str] = {
-    "src/gpu_tests/codec_edge_red.zig": "src.gpu_tests.codec_edge_red.test.",
+    "packages/quickmlx/test/gpu/codec_edge_red.zig": "packages.quickmlx.test.gpu.codec_edge_red.test.",
     "src/gpu_tests/copy_elem.zig": "src.gpu_tests.copy_elem.test.",
     "src/gpu_tests/device_nax.zig": "src.gpu_tests.device_nax.test.",
     "src/gpu_tests/fusion.zig": "src.gpu_tests.fusion.test.",
@@ -507,6 +509,11 @@ GPU_TEST_FILE_MAP: dict[str, str] = {
     "src/gpu_tests/residency.zig": "src.gpu_tests.residency.test.",
     "src/gpu_tests/runtime.zig": "src.gpu_tests.runtime.test.",
     "src/gpu_tests/sdpa.zig": "src.gpu_tests.sdpa.test.",
+    "packages/quickmlx/test/gpu/device_info.zig": "packages.quickmlx.test.gpu.device_info.test.",
+    "packages/quickmlx/test/gpu/kernels.zig": "packages.quickmlx.test.gpu.kernels.test.",
+    "packages/quickmlx/test/gpu/residency.zig": "packages.quickmlx.test.gpu.residency.test.",
+    "packages/quickmlx/test/gpu/runtime.zig": "packages.quickmlx.test.gpu.runtime.test.",
+    "packages/quickmlx/test/gpu/sdpa.zig": "packages.quickmlx.test.gpu.sdpa.test.",
 }
 
 # Group registration/scaffold files: inherit families from sibling kernel changes in the same group,
@@ -578,7 +585,10 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "src/pagesize_slice_b_tests.zig",
     "src/registry_lifecycle_tests.zig",
     "src/residency_hold_tests.zig",
+    "packages/quickmlx/test/op_contract_tests.zig",
+    "packages/quickmlx/test/residency_hold_tests.zig",
     "packages/quickmlx/test/slice_a_epoch_tests.zig",
+    "packages/quickmlx/test/tests.zig",
 )
 
 HUB_FILES = frozenset({

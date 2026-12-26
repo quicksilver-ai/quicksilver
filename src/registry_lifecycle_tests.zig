@@ -18,7 +18,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
-const quickmlx = @import("quickmlx");
 const quickweights = @import("quickweights");
 const ext = qs.ext;
 
@@ -3559,27 +3558,6 @@ test "config.Memo: threads that load it first at the same time share one load an
             const names_formula = std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.cuda_rms_threads)) != null;
             try std.testing.expectEqual(want == null, names_formula);
         }
-    }
-}
-
-test "mlx default device: one thread can set it while another reads it (#1627)" {
-    const m = quickmlx.mlx;
-    const Reader = struct {
-        fn run(stop: *std.atomic.Value(bool)) void {
-            while (!stop.load(.acquire)) {
-                var dev: m.mlx_device = .{ .ctx = null };
-                if (m.mlx_get_default_device(&dev) != 0) @panic("mlx_get_default_device failed");
-            }
-        }
-    };
-    var stop: std.atomic.Value(bool) = .init(false);
-    const t = try std.Thread.spawn(.{}, Reader.run, .{&stop});
-    defer _ = m.mlx_set_default_device(m.mlx_device_new_type(.gpu, 0));
-    defer t.join();
-    defer stop.store(true, .release);
-    for (0..1000) |i| {
-        const kind: m.mlx_device_type = if (i % 2 == 0) .cpu else .gpu;
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_default_device(m.mlx_device_new_type(kind, 0)));
     }
 }
 
