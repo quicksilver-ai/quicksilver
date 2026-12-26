@@ -97,6 +97,8 @@ Add `//folder` for a package inside a larger repository. Add `@version` for one 
 | `qpk scan`, `qpk licenses` | Look for suspicious code, and check the licenses. |
 | `qpk inspect <library>` | Lists the functions of a shared library, with their documentation. |
 | `qpk publish --check`, `qpk publish --apply` | Checks your own package, or publishes it as a [GitHub release](#packages-with-a-github-release). |
+| `qpk config get\|set\|unset\|list` | Sets the SSH key that signs your releases (`publish.signing_key`) and whether to sign by default (`publish.sign`). [Signing](../../docs/QUICKPACK-AUTHORING.md#signing-third-party-releases-git-style-ssh-signing) has the steps. |
+| `qpk trust add\|list\|remove` | Manages the SSH keys of other publishers that you trust. Compare a key's `SHA256:` fingerprint with one from another source before you add it. |
 | `qpk rollback` | Goes back to the previous install, without a network. |
 
 Zig programs can read an installed project with the module `quickpack_lookup` ([src/lookup.zig](src/lookup.zig)). It only reads. `qsrv` uses it.
