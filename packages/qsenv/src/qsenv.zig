@@ -820,6 +820,7 @@ pub fn parseMathOrder(raw: []const u8) Error!MathOrder {
 
 /// Immutable runtime configuration resolved once per image from `TABLE`.
 pub const Config = struct {
+    loaded_image: ?Image = null,
     math_order: MathOrder = defaultValue(.math_order),
     warm_pool_mb: u64 = defaultValue(.warm_pool_mb),
     backend_path: ?[]const u8 = defaultValue(.backend_path),
@@ -911,6 +912,7 @@ pub const Config = struct {
     ) Error!Config {
         if (diag) |d| d.* = .{};
         var cfg: Config = defaults;
+        cfg.loaded_image = img;
         inline for (TABLE) |row| {
             if (comptime (row.direction.isReadable() and row.images.contains(img))) {
                 if (lookupFn(ctx, row.name)) |raw| {
@@ -986,11 +988,27 @@ pub const Config = struct {
         }
     }
 
+    /// Returns true if `id` is owned by the image this `Config` was loaded for (or for `Config.defaults`).
+    pub fn isOwnedByLoadedImage(self: Config, comptime id: VarId) bool {
+        const img = self.loaded_image orelse return true;
+        return specFor(id).images.contains(img);
+    }
+
     /// Type-safe table getter for readable rows. Callers never pass variable names or fallback defaults.
+    /// Fails loudly if called on an image-scoped `Config` for a variable not owned by that image (#1821).
     pub fn get(self: Config, comptime id: VarId) ValueType(id) {
         comptime {
             if (!specFor(id).direction.isReadable()) {
                 @compileError("qsenv.Config.get called on export-only VarId");
+            }
+        }
+        if (self.loaded_image) |img| {
+            if (!specFor(id).images.contains(img)) {
+                std.debug.panic("qsenv.Config.get(.{s}) called on .{s} config which does not load {s}", .{
+                    @tagName(id),
+                    @tagName(img),
+                    specFor(id).name,
+                });
             }
         }
         return switch (id) {
