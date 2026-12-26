@@ -586,6 +586,7 @@ NON_GPU_GLOBS: tuple[str, ...] = (
     "src/registry_lifecycle_tests.zig",
     "src/residency_hold_tests.zig",
     "packages/quickmlx/test/op_contract_tests.zig",
+    "packages/quickmlx/test/residency_hold_tests.zig",
     "packages/quickmlx/test/slice_a_epoch_tests.zig",
     "packages/quickmlx/test/tests.zig",
 )

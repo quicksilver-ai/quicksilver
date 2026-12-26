@@ -2825,6 +2825,13 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_slice_a.step);
     b.step("slice-a-epoch-test", "Run Area 4 Slice A open-slot, wait-table, and completion-handler unit tests").dependOn(&run_slice_a.step);
 
+    const fake_backend_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qs_test_support/src/fake_backend.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
     const residency_hold_mod = b.createModule(.{
         .root_source_file = b.path("src/residency_hold_tests.zig"),
         .target = target,
@@ -2833,14 +2840,28 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickllm", .module = qllm_mod },
-            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "quickweights", .module = qw_mod },
+            .{ .name = "fake_backend", .module = fake_backend_mod },
         },
     });
     const residency_hold_tests = addQsTest(b, "residency-hold-test", residency_hold_mod, filters);
     const run_residency_hold = b.addRunArtifact(residency_hold_tests);
-    test_step.dependOn(&run_residency_hold.step);
-    b.step("residency-hold-test", "Run residency hold-list, reuse-gate, and completion-handler unit tests").dependOn(&run_residency_hold.step);
+    const mlx_residency_hold_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickmlx/test/residency_hold_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "fake_backend", .module = fake_backend_mod },
+        },
+    });
+    const run_mlx_residency_hold = b.addRunArtifact(addQsTest(b, "mlx-residency-hold-test", mlx_residency_hold_mod, filters));
+    const residency_hold_step = b.step("residency-hold-test", "Run residency hold-list, reuse-gate, and completion-handler unit tests");
+    residency_hold_step.dependOn(&run_residency_hold.step);
+    residency_hold_step.dependOn(&run_mlx_residency_hold.step);
+    test_step.dependOn(residency_hold_step);
 
     const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
 
@@ -2893,7 +2914,7 @@ pub fn build(b: *std.Build) void {
     qs_test_step.dependOn(&run_qmlx.step);
     qs_test_step.dependOn(&run_qmlx_suite.step);
     qs_test_step.dependOn(&run_slice_a.step);
-    qs_test_step.dependOn(&run_residency_hold.step);
+    qs_test_step.dependOn(residency_hold_step);
     qs_test_step.dependOn(zc_step);
 
     const registry_test_mod = b.createModule(.{
@@ -2971,6 +2992,14 @@ pub fn build(b: *std.Build) void {
     run_slice_a_tsan.has_side_effects = true;
     b.step("slice-a-tsan-test", "Run Area 4 Slice A epoch & teardown-under-handler tests under ThreadSanitizer").dependOn(&run_slice_a_tsan.step);
 
+    const fake_backend_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qs_test_support/src/fake_backend.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_tsan_mod }},
+    });
     const residency_tsan_mod = b.createModule(.{
         .root_source_file = b.path("src/residency_hold_tests.zig"),
         .target = target,
@@ -2980,14 +3009,30 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_tsan_mod },
             .{ .name = "quickllm", .module = b.createModule(quickllmOptions(b, core_tsan, qs_tsan_mod, target, optimize, true)) },
-            .{ .name = "quickmlx", .module = qmlx_tsan_mod },
             .{ .name = "quickweights", .module = qw_tsan_mod },
+            .{ .name = "fake_backend", .module = fake_backend_tsan_mod },
         },
     });
     const residency_tsan_tests = addQsTest(b, "residency-hold-tsan-test", residency_tsan_mod, filters);
     const run_residency_tsan = b.addRunArtifact(residency_tsan_tests);
     run_residency_tsan.has_side_effects = true;
-    b.step("residency-tsan-test", "Run residency hold-list & handler teardown tests under ThreadSanitizer").dependOn(&run_residency_tsan.step);
+    const mlx_residency_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickmlx/test/residency_hold_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_tsan_mod },
+            .{ .name = "quickmlx", .module = qmlx_tsan_mod },
+            .{ .name = "fake_backend", .module = fake_backend_tsan_mod },
+        },
+    });
+    const run_mlx_residency_tsan = b.addRunArtifact(addQsTest(b, "mlx-residency-hold-tsan-test", mlx_residency_tsan_mod, filters));
+    run_mlx_residency_tsan.has_side_effects = true;
+    const residency_tsan_step = b.step("residency-tsan-test", "Run residency hold-list & handler teardown tests under ThreadSanitizer");
+    residency_tsan_step.dependOn(&run_residency_tsan.step);
+    residency_tsan_step.dependOn(&run_mlx_residency_tsan.step);
 
     const qd_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdraft/src/tests.zig"),
