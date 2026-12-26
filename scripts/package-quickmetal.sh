@@ -65,7 +65,6 @@ esac
 
 manifest_path="packages/backends/quickmetal/quickpack.yaml"
 [[ -f "$manifest_path" ]] || { echo "package-quickmetal: missing $manifest_path" >&2; exit 1; }
-qs_pkg_verify_prebuilt_manifest_deps package-quickmetal "$manifest_path" "$repo_root"
 version="$(awk '/^  version: / {print $2; exit}' "$manifest_path")"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
   echo "package-quickmetal: invalid version '$version' in $manifest_path" >&2

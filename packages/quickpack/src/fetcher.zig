@@ -1201,9 +1201,9 @@ pub const InstallOptions = struct {
     /// Internal: optional out-slot populated with the missing 64-hex digest on offline `StoreMiss`
     /// so `GraphResolver` can emit the full forward dependency chain without truncation.
     offline_miss_digest: ?*[64]u8 = null,
-    /// Internal: optional out-slot set to `true` when the dependency was satisfied by a ready-built
-    /// release archive (`skip_build_prebuilt`), so `GraphResolver` skips its `source_only` children (#1784).
-    installed_prebuilt_out: ?*bool = null,
+    /// Internal: optional out-slot set to `true` when a `github:` release under `.prebuilt` lock
+    /// policy fell back to `source_archive` because no ready-built asset matched this host (#1784 PR B).
+    fell_back_from_prebuilt_out: ?*bool = null,
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -3864,6 +3864,7 @@ pub fn installDepWithOptions(
     //   If absent from the shared store, fail closed immediately with `StoreMiss` (zero network).
     var cloned_from_src_store = false;
     var cloned_prepared_tree = false;
+    var fetched_from_release = false;
     // Dependencies with local patches or an adapter overlay must always build from source so
     // mutations are applied to the source tree and `prepared_sha256` is platform-independent
     // across machines (never hashing a patched prebuilt tree).
@@ -4053,7 +4054,6 @@ pub fn installDepWithOptions(
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
             const expected = try Expected.parse(bound_sha);
 
-            var fetched_from_release = false;
             if (dep.source == .github and dep.files.items.len == 0) {
                 const candidate_tag = eff_bound_tag orelse options.locked_tag;
                 if (candidate_tag) |tag_s| {
@@ -5115,7 +5115,9 @@ pub fn installDepWithOptions(
     if (commit_outcome == .moved) {
         keep_staged_dir = true;
     }
-    if (options.installed_prebuilt_out) |out| out.* = skip_build_prebuilt;
+    if (options.fell_back_from_prebuilt_out) |out| {
+        out.* = fetched_from_release and !force_source and !skip_build_prebuilt;
+    }
 
     return .{
         .name = name_dup,
@@ -5448,10 +5450,23 @@ const ConflictRecord = struct {
     }
 };
 
+/// Single owner (#1784 PR B + #1641 D3): returns true when `child` is a `source_only`
+/// dependency skipped under the parent's platform-independent lock policy (`.prebuilt`, or
+/// legacy pre-D3 release lock entry with `archive_kind == null and has_archive_sha`).
+/// Used identically by `GraphResolver.drain`, `GraphResolver.collectPeersAlloc`, and
+/// `resolution.preflight`.
+pub fn skipsSourceOnlyChild(
+    parent_archive_kind: ?manifest.ArchiveKind,
+    parent_has_archive_sha: bool,
+    child: *const manifest.DepSpec,
+) bool {
+    if (!child.source_only) return false;
+    return parent_archive_kind == .prebuilt or (parent_archive_kind == null and parent_has_archive_sha);
+}
+
 const CachedSlot = struct {
     entry: manifest.LockEntry,
     non_git_declared_version: ?[]u8 = null,
-    installed_prebuilt: bool = false,
 
     fn deinit(self: *CachedSlot, a: Allocator) void {
         self.entry.deinit(a);
@@ -5471,8 +5486,15 @@ const GraphResolver = struct {
         project: manifest.Manifest,
         parent: []const u8,
         parent_slot_key: [32]u8,
-        parent_is_prebuilt: bool = false,
+        parent_archive_kind: ?manifest.ArchiveKind = null,
+        parent_has_archive_sha: bool = false,
+        parent_tag: ?[]u8 = null,
         next: usize = 0,
+
+        fn deinit(self: *Frame, a: Allocator) void {
+            self.project.deinit();
+            if (self.parent_tag) |t| a.free(t);
+        }
     };
 
     allocator: Allocator,
@@ -5536,7 +5558,7 @@ const GraphResolver = struct {
         const a = self.allocator;
         self.walk_lock.deinit();
         self.walk_lock = manifest.Lockfile.init(a);
-        for (self.frames.items) |*frame| frame.project.deinit();
+        for (self.frames.items) |*frame| frame.deinit(a);
         self.frames.clearRetainingCapacity();
         var nit = self.resolved_nodes.iterator();
         while (nit.next()) |kv| {
@@ -6067,7 +6089,7 @@ const GraphResolver = struct {
         if (dep.version == null or (dep.source != .git and dep.source != .github)) return peers;
         for (self.frames.items) |frame| {
             for (frame.project.deps.items[frame.next..]) |*other| {
-                if (frame.parent_is_prebuilt and other.source_only) continue;
+                if (skipsSourceOnlyChild(frame.parent_archive_kind, frame.parent_has_archive_sha, other)) continue;
                 if (!std.mem.eql(u8, dep.name, other.name) or !other.matchesEndpoint(self.active_endpoint)) continue;
                 const range = other.version orelse continue;
                 const other_base = try manifest.baseIdentitySha256(a, other);
@@ -6100,16 +6122,18 @@ const GraphResolver = struct {
             if (self.needs_escalation) return;
             const frame = &self.frames.items[self.frames.items.len - 1];
             if (frame.next == frame.project.deps.items.len) {
-                frame.project.deinit();
+                frame.deinit(self.allocator);
                 _ = self.frames.pop();
                 continue;
             }
             const child = &frame.project.deps.items[frame.next];
             const parent = frame.parent;
             const parent_sk = frame.parent_slot_key;
-            const parent_is_prebuilt = frame.parent_is_prebuilt;
+            const parent_ak = frame.parent_archive_kind;
+            const parent_has_asha = frame.parent_has_archive_sha;
+            const parent_tag = frame.parent_tag;
             frame.next += 1;
-            if (parent_is_prebuilt and child.source_only) continue;
+            if (skipsSourceOnlyChild(parent_ak, parent_has_asha, child)) continue;
             if (child.optional) {
                 const explicitly_selected = if (self.options.install_weight) |sw|
                     sw.is_transitive and std.mem.eql(u8, sw.requester_from, parent) and std.mem.eql(u8, sw.dep.name, child.name)
@@ -6117,7 +6141,8 @@ const GraphResolver = struct {
                     false;
                 if (!explicitly_selected and !self.snapshotHasOptionalDep(child, parent)) continue;
             }
-            try self.visitDep(child, parent, parent_sk, true);
+            const parent_policy_prebuilt = parent_ak == .prebuilt or (parent_ak == null and parent_has_asha);
+            try self.visitDep(child, parent, parent_sk, true, parent_policy_prebuilt, parent_tag);
         }
     }
 
@@ -6127,6 +6152,8 @@ const GraphResolver = struct {
         requester_from: []const u8,
         requester_slot_key: [32]u8,
         is_transitive: bool,
+        parent_policy_prebuilt: bool,
+        parent_tag: ?[]const u8,
     ) FetchError!void {
         const a = self.allocator;
         if (!manifest.isSafeName(dep.name)) return FetchError.MissingSourceField;
@@ -6167,7 +6194,7 @@ const GraphResolver = struct {
             peers.deinit(a);
         }
 
-        var bound = try bindEdge(
+        var bound = bindEdge(
             a,
             self.io,
             &self.snapshot,
@@ -6188,7 +6215,22 @@ const GraphResolver = struct {
             self.hfRevisions(),
             self.options.hf_api_base,
             self.options.tool_env,
-        );
+        ) catch |err| {
+            if (err == FetchError.VersionResolutionFailed and is_transitive and parent_policy_prebuilt) {
+                if (parent_tag) |pt| {
+                    std.debug.print(
+                        "qpk: ready-built package '{s}' ({s}) declares dependency '{s}' which cannot be resolved by an end user; the publisher must mark '{s}' with `source_only: true` in quickpack.yaml or publish a matching release\n",
+                        .{ requester_from, pt, dep.name, dep.name },
+                    );
+                } else {
+                    std.debug.print(
+                        "qpk: ready-built package '{s}' declares dependency '{s}' which cannot be resolved by an end user; the publisher must mark '{s}' with `source_only: true` in quickpack.yaml or publish a matching release\n",
+                        .{ requester_from, dep.name, dep.name },
+                    );
+                }
+            }
+            return err;
+        };
         defer bound.deinit(a);
 
         // Record this edge as live for the current walk (even if `slot()` records a singleton conflict).
@@ -6313,7 +6355,7 @@ const GraphResolver = struct {
         var manifest_store_root: []const u8 = self.options.store_root;
         var manifest_pkg_name: []const u8 = key;
         var offline_miss_digest: [64]u8 = @splat('0');
-        var installed_prebuilt = false;
+        var fell_back_from_prebuilt = false;
 
         if (use_walk_cache) {
             const cache_root = try self.ensureStagedCacheRoot();
@@ -6323,7 +6365,6 @@ const GraphResolver = struct {
                 // Reuse staged tree across restart walks (0 extra fetches/scans/hashes)!
                 lock_ent = try cached.entry.clone(a);
                 lock_owned = true;
-                installed_prebuilt = cached.installed_prebuilt;
                 const new_name = try a.dupe(u8, key);
                 a.free(lock_ent.name);
                 lock_ent.name = new_name;
@@ -6385,7 +6426,7 @@ const GraphResolver = struct {
                     .section_build_mode = self.options.section_build_mode,
                     .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
-                    .installed_prebuilt_out = &installed_prebuilt,
+                    .fell_back_from_prebuilt_out = &fell_back_from_prebuilt,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
                     return err;
@@ -6415,7 +6456,6 @@ const GraphResolver = struct {
                 try self.staged_cache.put(a, ck, .{
                     .entry = staged,
                     .non_git_declared_version = ngv,
-                    .installed_prebuilt = installed_prebuilt,
                 });
             }
         } else {
@@ -6434,7 +6474,6 @@ const GraphResolver = struct {
                 const cached = self.staged_cache.getPtr(direct_cache_key.?).?;
                 lock_ent = try cached.entry.clone(a);
                 lock_owned = true;
-                installed_prebuilt = cached.installed_prebuilt;
                 if (cached.non_git_declared_version) |v| non_git_ver = try a.dupe(u8, v);
                 if (dep.version != null and dep.source != .github and dep.source != .git) {
                     const got_ver = non_git_ver orelse return FetchError.VersionResolutionFailed;
@@ -6494,7 +6533,7 @@ const GraphResolver = struct {
                     .section_build_mode = self.options.section_build_mode,
                     .locked_built = locked_built,
                     .offline_miss_digest = &offline_miss_digest,
-                    .installed_prebuilt_out = &installed_prebuilt,
+                    .fell_back_from_prebuilt_out = &fell_back_from_prebuilt,
                 }) catch |err| {
                     if (err == FetchError.StoreMiss) self.reportOfflineStoreMiss(&offline_miss_digest, requester_from, key);
                     return err;
@@ -6518,7 +6557,6 @@ const GraphResolver = struct {
                     try self.staged_cache.put(a, ck, .{
                         .entry = ent_copy,
                         .non_git_declared_version = ngv_copy,
-                        .installed_prebuilt = installed_prebuilt,
                     });
                 }
             }
@@ -6590,6 +6628,12 @@ const GraphResolver = struct {
             });
         }
 
+        const child_archive_kind = lock_ent.archive_kind;
+        const child_has_archive_sha = lock_ent.archive_sha256 != null;
+        const child_tag_copy: ?[]u8 = if (lock_ent.tag) |t| try a.dupe(u8, t) else null;
+        var child_tag_transferred = false;
+        errdefer if (!child_tag_transferred) if (child_tag_copy) |t| a.free(t);
+
         try self.walk_lock.upsert(lock_ent);
         lock_owned = false;
 
@@ -6624,12 +6668,48 @@ const GraphResolver = struct {
         };
         if (child_manifest_opt) |*child_m| {
             errdefer child_m.deinit();
+            // B1 (#1784 PR B + #1641 D3): on an install/frozen replay where a `.prebuilt`-locked
+            // package fell back to source because no ready-built asset matched this host, refuse
+            // cleanly if its source build depends on `source_only: true` packages omitted from
+            // the ready-built lock (instead of falling into raw `UnboundEdge` or building without them).
+            if (fell_back_from_prebuilt and !use_walk_cache) {
+                var missing_so: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer missing_so.deinit(a);
+                for (child_m.deps.items) |*cd| {
+                    if (cd.optional or !cd.matchesEndpoint(self.active_endpoint)) continue;
+                    if (skipsSourceOnlyChild(child_archive_kind, child_has_archive_sha, cd)) {
+                        try missing_so.append(a, cd.name);
+                    }
+                }
+                if (missing_so.items.len > 0) {
+                    const eff_host = effectivePrebuiltHost(self.options, dep.kind);
+                    std.debug.print(
+                        "qpk: '{s}' has no ready-built release asset for {s}/{s}, and its source build requires source_only dependencies (",
+                        .{ key_owned, eff_host.os, eff_host.arch },
+                    );
+                    for (missing_so.items, 0..) |mname, mi| {
+                        if (mi > 0) std.debug.print(", ", .{});
+                        std.debug.print("{s}", .{mname});
+                    }
+                    std.debug.print(
+                        ") omitted from a ready-built lock; run `qpk lock --from-source` or `qpk install --from-source` to lock and build from source\n",
+                        .{},
+                    );
+                    return FetchError.LockFlagConflict;
+                }
+            }
             try self.frames.append(a, .{
                 .project = child_m.*,
                 .parent = key_owned,
                 .parent_slot_key = slot_key,
-                .parent_is_prebuilt = installed_prebuilt,
+                .parent_archive_kind = child_archive_kind,
+                .parent_has_archive_sha = child_has_archive_sha,
+                .parent_tag = child_tag_copy,
             });
+            child_tag_transferred = true;
+        } else if (child_tag_copy) |t| {
+            a.free(t);
+            child_tag_transferred = true;
         }
     }
 
@@ -6647,7 +6727,7 @@ const GraphResolver = struct {
                 reportUnsupportedEndpointHint();
                 return FetchError.UnsupportedEndpoint;
             }
-            try self.visitDep(sw.dep, sw.requester_from, sw.requester_slot_key, sw.is_transitive);
+            try self.visitDep(sw.dep, sw.requester_from, sw.requester_slot_key, sw.is_transitive, false, null);
             if (self.needs_escalation) return;
             std.mem.reverse(Frame, self.frames.items);
             try self.drain();
@@ -6678,7 +6758,7 @@ const GraphResolver = struct {
                 continue;
             }
             endpoint_matched += 1;
-            try self.visitDep(d, root_from, ROOT_SLOT_KEY, false);
+            try self.visitDep(d, root_from, ROOT_SLOT_KEY, false, false, null);
             if (self.needs_escalation) return;
         }
         if (self.walk_filter.len == 0 and self.options.remove_root == null and self.options.remove_weight == null and
@@ -10482,13 +10562,13 @@ test "#962: fetcher visitDep lock_ent.name replacement is OOM-safe (uncached and
             defer resolver.deinit();
             const dep = &m.deps.items[0];
             // First visit hits the uncached staged_cache branch.
-            resolver.visitDep(dep, "root:app", ROOT_SLOT_KEY, false) catch |err| switch (err) {
+            resolver.visitDep(dep, "root:app", ROOT_SLOT_KEY, false, false, null) catch |err| switch (err) {
                 FetchError.OutOfMemory => return error.OutOfMemory,
                 else => return err,
             };
             // Reset per-walk state while keeping staged_cache, then revisit to hit the cached branch.
             resolver.clearWalkState();
-            resolver.visitDep(dep, "root:app", ROOT_SLOT_KEY, false) catch |err| switch (err) {
+            resolver.visitDep(dep, "root:app", ROOT_SLOT_KEY, false, false, null) catch |err| switch (err) {
                 FetchError.OutOfMemory => return error.OutOfMemory,
                 else => return err,
             };
