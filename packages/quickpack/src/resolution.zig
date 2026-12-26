@@ -220,10 +220,7 @@ pub fn checkEntryBuiltMatches(
     }) != null;
     const derived_built = manifest.deriveEntryBuilt(sec.buildMode(), has_eff_build, e.archive_kind == .prebuilt);
     if (e.built != derived_built) {
-        std.debug.print(
-            "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",
-            .{ sec.key, e.name, e.built, derived_built, manifest.LOCK_FILE },
-        );
+        manifest.reportOutdatedLockBuiltFlag(sec.key, e.name, e.built, derived_built);
         return error.ResolutionDrift;
     }
     return derived_built;

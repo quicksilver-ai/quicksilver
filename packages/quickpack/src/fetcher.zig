@@ -4498,10 +4498,7 @@ pub fn installDepWithOptions(
             if (lb != derived_built) {
                 const sec_disp = options.section_key orelse options.target_triple.backend;
                 const sname = options.store_name orelse dep.name;
-                std.debug.print(
-                    "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",
-                    .{ sec_disp, sname, lb, derived_built, manifest.LOCK_FILE },
-                );
+                manifest.reportOutdatedLockBuiltFlag(sec_disp, sname, lb, derived_built);
                 return FetchError.ResolutionDrift;
             }
         }
@@ -9169,10 +9166,7 @@ pub fn installTransactional(
                 for (new_section.entries.items) |*ne| {
                     if (ps.findEntry(ne.name)) |oe| {
                         if (oe.built != ne.built) {
-                            std.debug.print(
-                                "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",
-                                .{ new_section.key, ne.name, oe.built, ne.built, manifest.LOCK_FILE },
-                            );
+                            manifest.reportOutdatedLockBuiltFlag(new_section.key, ne.name, oe.built, ne.built);
                             return error.ResolutionDrift;
                         }
                     }

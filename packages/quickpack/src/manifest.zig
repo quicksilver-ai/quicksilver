@@ -4027,6 +4027,20 @@ pub fn deriveEntryBuilt(section_mode: BuildMode, has_effective_build: bool, is_p
     return section_mode.allowsBuilds() and has_effective_build and !is_prebuilt;
 }
 
+/// Single diagnostic owner when a locked entry's `built:` flag disagrees with the
+/// derived expectation for its section (shared by preflight, install, and transactional commit).
+pub fn reportOutdatedLockBuiltFlag(
+    section_key: []const u8,
+    entry_name: []const u8,
+    locked_built: bool,
+    expected_built: bool,
+) void {
+    std.debug.print(
+        "qpk: lockfile section '{s}' is out of date for '{s}' (built={}, expected built={}); run `qpk lock` to refresh {s}\n",
+        .{ section_key, entry_name, locked_built, expected_built, LOCK_FILE },
+    );
+}
+
 pub const LockSection = struct {
     key: []u8,
     backend: []u8,

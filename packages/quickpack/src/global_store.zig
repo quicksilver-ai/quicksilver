@@ -693,7 +693,7 @@ pub const GlobalStore = struct {
             .blocked => |sb| return .{ .blocked = sb },
         };
         var stg_tree_open = true;
-        errdefer if (stg_tree_open) stg_tree.close();
+        defer if (stg_tree_open) stg_tree.close();
 
         const clone_res = fsopen.classifyStorageResult(
             fsopen.CloneMode,
@@ -924,7 +924,7 @@ pub const GlobalStore = struct {
             },
         };
         var stg_tree_open = true;
-        errdefer if (stg_tree_open) stg_tree.close();
+        defer if (stg_tree_open) stg_tree.close();
 
         switch (fsopen.classifyStorageResult(
             fsopen.CloneMode,
