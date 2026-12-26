@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const qe = @import("quickengine");
 const qst = @import("quickstream");
+const qd = @import("quickdevice");
 const qs = @import("quickserve");
 
 const Allocator = std.mem.Allocator;
@@ -4805,6 +4806,51 @@ test "recipes.resolveProjectBackend: LegacyLockfile diagnostic names quickpack.l
     const msg = diag_out.message();
     try std.testing.expect(std.mem.indexOf(u8, msg, "quickpack.lock") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "qpk lock") != null);
+}
+
+test "recipes.resolveProjectBackend: bad env endpoint and overlay file name variable and value (#1817)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(proj_path);
+
+    {
+        var diag_out: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.UnsupportedEndpoint,
+            qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_path,
+                .env_endpoint = "bogus",
+                .probe_options = .{ .load_overlays = false, .query_metal = false },
+                .diag = &diag_out,
+            }),
+        );
+        const msg = diag_out.message();
+        try std.testing.expect(std.mem.indexOf(u8, msg, qd.devmatch.endpoint_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "bogus") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "metal") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "cuda") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "cpu") != null);
+    }
+
+    {
+        var diag_out: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.FileNotFound,
+            qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj_path,
+                .probe_options = .{ .overlay_path = "/nope.yaml", .query_metal = false },
+                .diag = &diag_out,
+            }),
+        );
+        const msg = diag_out.message();
+        try std.testing.expect(std.mem.indexOf(u8, msg, qd.devmatch.quickdevice_file_env_name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "/nope.yaml") != null);
+    }
 }
 
 test "diag.findSiblingExeAlloc: resolves symlinked Homebrew-style bin dirs and symlinked argv0" {
