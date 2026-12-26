@@ -591,7 +591,9 @@ pub fn main(init: std.process.Init) !void {
                     } else |tu_err| switch (tu_err) {
                         error.TemplateNotFound => {},
                         else => {
-                            std.debug.print("qsrv: failed to load tool_use chat template from '{s}' ({s})\n", .{ resolved_model_dir, @errorName(tu_err) });
+                            const detail = qt.lastErrorAlloc(gpa) catch "";
+                            defer if (detail.len > 0) gpa.free(detail);
+                            std.debug.print("qsrv: failed to load tool_use chat template from '{s}' ({s}): {s}\n", .{ resolved_model_dir, @errorName(tu_err), detail });
                             std.process.exit(1);
                         },
                     }
@@ -612,6 +614,9 @@ pub fn main(init: std.process.Init) !void {
                     },
                 }
             }
+
+            if (default_tpl) |t| if (t.notice.len > 0) std.debug.print("qsrv: {s}\n", .{t.notice});
+            if (tool_use_tpl) |t| if (t.notice.len > 0) std.debug.print("qsrv: tool_use template: {s}\n", .{t.notice});
 
             const t_after_tpl = diag_clock.nowNs(io);
 
