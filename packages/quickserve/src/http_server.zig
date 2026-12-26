@@ -25,13 +25,21 @@ pub const DEFAULT_HOST: []const u8 = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 32;
+pub const DEFAULT_HEAD_READ_TIMEOUT_MS: u32 = 30_000;
+pub const DEFAULT_BODY_IDLE_TIMEOUT_MS: u32 = 60_000;
+pub const DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS: u32 = 60_000;
 pub const READ_HEADER_BUF_BYTES: usize = 16 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+const MAX_CHUNK_TRAILER_BYTES: usize = READ_HEADER_BUF_BYTES;
 
 pub const ServerConfig = struct {
     host: []const u8 = DEFAULT_HOST,
     port: u16 = DEFAULT_PORT,
     max_connections: u32 = DEFAULT_MAX_CONNECTIONS,
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
+    head_read_timeout_ms: u32 = DEFAULT_HEAD_READ_TIMEOUT_MS,
+    body_idle_timeout_ms: u32 = DEFAULT_BODY_IDLE_TIMEOUT_MS,
+    keep_alive_idle_timeout_ms: u32 = DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS,
     api_key: ?[]const u8 = null,
     sampling_defaults: qe.Sampling = .{},
     chat_template: tokenizer.TemplateStatus = .unavailable,
@@ -475,35 +483,56 @@ pub const HttpServer = struct {
 
         var read_buf: [READ_HEADER_BUF_BYTES]u8 = undefined;
         var write_buf: [16 * 1024]u8 = undefined;
-        var sr = stream.reader(self.io, &read_buf);
+        var deadline_reader = ConnectionReadDeadline.init(
+            fd,
+            self.io,
+            &read_buf,
+            self.config.head_read_timeout_ms,
+            self.config.body_idle_timeout_ms,
+            self.config.keep_alive_idle_timeout_ms,
+        );
         var sw = stream.writer(self.io, &write_buf);
-        var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
+        var http_srv = std.http.Server.init(&deadline_reader.interface, &sw.interface);
 
+        var is_keep_alive = false;
         while (!self.shutting_down.load(.acquire)) {
-            var req = http_srv.receiveHead() catch |err| switch (err) {
-                error.HttpConnectionClosing => return,
-                error.HttpHeadersOversize => {
-                    const body = "{\"error\":{\"message\":\"headers too large\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}\n";
-                    sw.interface.print(
-                        "HTTP/1.1 431 Request Header Fields Too Large\r\n" ++
-                            "content-type: application/json\r\n" ++
-                            "connection: close\r\n" ++
-                            "content-length: {d}\r\n\r\n{s}",
-                        .{ body.len, body },
-                    ) catch {};
-                    sw.interface.flush() catch {};
-                    gracefulHalfClose(fd);
-                    return;
-                },
-                else => return,
+            deadline_reader.beginRequestHead(is_keep_alive);
+            var req = http_srv.receiveHead() catch |err| {
+                deadline_reader.endRequestRead();
+                switch (err) {
+                    error.HttpConnectionClosing => return,
+                    error.HttpHeadersOversize => {
+                        sendHeadErrorAndClose(&sw.interface, fd, "431 Request Header Fields Too Large", "headers too large");
+                        return;
+                    },
+                    error.HttpHeadersInvalid => {
+                        sendHeadErrorAndClose(&sw.interface, fd, "400 Bad Request", "malformed HTTP request");
+                        return;
+                    },
+                    else => {
+                        if (deadline_reader.timeout_kind == .head) {
+                            sendHeadErrorAndClose(&sw.interface, fd, "408 Request Timeout", "request header read timed out");
+                        }
+                        return;
+                    },
+                }
             };
+            // Head complete: disarm the head deadline immediately so bodyless requests
+            // and downstream prefill/decode/streaming run without a read timeout.
+            deadline_reader.endRequestRead();
 
-            self.handleRequest(&req, fd);
+            self.handleRequest(&req, &deadline_reader, fd);
             if (!req.head.keep_alive) return;
+            is_keep_alive = true;
         }
     }
 
-    fn handleRequest(self: *HttpServer, req: *std.http.Server.Request, client_fd: std.posix.fd_t) void {
+    fn handleRequest(
+        self: *HttpServer,
+        req: *std.http.Server.Request,
+        deadline_reader: *ConnectionReadDeadline,
+        client_fd: std.posix.fd_t,
+    ) void {
         const t_start_ns = self.config.diag_clock.nowNs(self.io);
         const t_start_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
         var arena_impl = std.heap.ArenaAllocator.init(self.allocator);
@@ -661,7 +690,7 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
+            const body = readBodyOrRespond(req, deadline_reader, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
             openai.handleTokenize(req, arena, self.tok, body);
             return;
         }
@@ -676,7 +705,7 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
+            const body = readBodyOrRespond(req, deadline_reader, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
             var comp_diag = diag_ctx;
             comp_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
             openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(client_fd), comp_diag, self.config.prompt_logits_dump_enabled);
@@ -705,7 +734,7 @@ pub const HttpServer = struct {
                     return;
                 },
             };
-            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
+            const body = readBodyOrRespond(req, deadline_reader, arena, content_length, self.config.max_body_bytes, client_fd) orelse return;
             var chat_diag = diag_ctx;
             chat_diag.t_after_body_wall_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
             chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(client_fd), chat_diag);
@@ -744,22 +773,187 @@ fn verifyBearerAuth(auth_header: ?[]const u8, expected_key: []const u8) bool {
 
 const BodyReadError = error{
     PayloadTooLarge,
+    BadRequest,
     ExpectationFailed,
     ReadFailed,
     OutOfMemory,
 };
 
+fn sendHeadErrorAndClose(w: *std.Io.Writer, fd: std.posix.fd_t, status_line: []const u8, message: []const u8) void {
+    var body_buf: [256]u8 = undefined;
+    const body = std.fmt.bufPrint(
+        &body_buf,
+        "{{\"error\":{{\"message\":\"{s}\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}}}\n",
+        .{message},
+    ) catch return;
+    w.print(
+        "HTTP/1.1 {s}\r\n" ++
+            "content-type: application/json\r\n" ++
+            "connection: close\r\n" ++
+            "content-length: {d}\r\n\r\n{s}",
+        .{ status_line, body.len, body },
+    ) catch {};
+    w.flush() catch {};
+    gracefulHalfClose(fd);
+}
+
+const ReaderLimit = @FieldType(std.Io.Reader.Limited, "remaining");
+
+/// Single owner for per-connection HTTP read time limits (#1839):
+/// - `awaiting_first_byte`: waits for the first byte of a fresh or idle keep-alive request;
+///   timing out before any byte arrives closes silently (`timeout_kind = .idle`).
+/// - `head_total`: once >= 1 byte of a request arrives, bounds total time to finish the
+///   request head (`DEFAULT_HEAD_READ_TIMEOUT_MS`); timing out sends `408` and closes.
+/// - `body_idle`: bounds idle pauses between body bytes (`DEFAULT_BODY_IDLE_TIMEOUT_MS`)
+///   for both chunked and `Content-Length` bodies; timing out sends `408` and closes.
+/// - `unlimited`: active once the request is completely read so long prefills or slow
+///   streaming responses are never interrupted.
+const ConnectionReadDeadline = struct {
+    const Phase = union(enum) {
+        awaiting_first_byte: u32,
+        head_total: i128,
+        body_idle: u32,
+        unlimited,
+    };
+
+    const TimeoutKind = enum { none, idle, head, body };
+
+    fd: std.posix.fd_t,
+    io: std.Io,
+    head_timeout_ms: u32,
+    body_idle_timeout_ms: u32,
+    keep_alive_idle_timeout_ms: u32,
+    phase: Phase = .unlimited,
+    timeout_kind: TimeoutKind = .none,
+    interface: std.Io.Reader,
+
+    fn init(
+        fd: std.posix.fd_t,
+        io: std.Io,
+        buffer: []u8,
+        head_timeout_ms: u32,
+        body_idle_timeout_ms: u32,
+        keep_alive_idle_timeout_ms: u32,
+    ) ConnectionReadDeadline {
+        return .{
+            .fd = fd,
+            .io = io,
+            .head_timeout_ms = head_timeout_ms,
+            .body_idle_timeout_ms = body_idle_timeout_ms,
+            .keep_alive_idle_timeout_ms = keep_alive_idle_timeout_ms,
+            .phase = .unlimited,
+            .timeout_kind = .none,
+            .interface = .{
+                .vtable = &.{ .stream = stream },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn nowNs(self: *const ConnectionReadDeadline) i128 {
+        return std.Io.Clock.awake.now(self.io).nanoseconds;
+    }
+
+    fn beginRequestHead(self: *ConnectionReadDeadline, is_keep_alive: bool) void {
+        self.timeout_kind = .none;
+        if (self.interface.bufferedLen() > 0) {
+            self.phase = .{ .head_total = self.nowNs() + @as(i128, self.head_timeout_ms) * std.time.ns_per_ms };
+        } else {
+            self.phase = .{ .awaiting_first_byte = if (is_keep_alive) self.keep_alive_idle_timeout_ms else self.head_timeout_ms };
+        }
+    }
+
+    fn beginRequestBody(self: *ConnectionReadDeadline) void {
+        self.timeout_kind = .none;
+        self.phase = .{ .body_idle = self.body_idle_timeout_ms };
+    }
+
+    fn endRequestRead(self: *ConnectionReadDeadline) void {
+        self.phase = .unlimited;
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: ReaderLimit) std.Io.Reader.StreamError!usize {
+        const self: *ConnectionReadDeadline = @alignCast(@fieldParentPtr("interface", r));
+        const dst = limit.slice(try w.writableSliceGreedy(1));
+        if (dst.len == 0) return 0;
+
+        while (true) {
+            const poll_ms: i32 = switch (self.phase) {
+                .unlimited => -1,
+                .awaiting_first_byte => |ms| @intCast(@min(ms, @as(u32, std.math.maxInt(i32)))),
+                .body_idle => |ms| @intCast(@min(ms, @as(u32, std.math.maxInt(i32)))),
+                .head_total => |deadline_ns| blk: {
+                    const rem_ns = deadline_ns - self.nowNs();
+                    if (rem_ns <= 0) {
+                        self.timeout_kind = .head;
+                        return error.ReadFailed;
+                    }
+                    const rem_ms = @divFloor(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+                    break :blk @intCast(@min(rem_ms, @as(i128, std.math.maxInt(i32))));
+                },
+            };
+
+            var pfd = [_]std.posix.pollfd{
+                .{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const ready = std.posix.poll(&pfd, poll_ms) catch return error.ReadFailed;
+            if (ready == 0) {
+                self.timeout_kind = switch (self.phase) {
+                    .awaiting_first_byte => .idle,
+                    .head_total => .head,
+                    .body_idle => .body,
+                    .unlimited => continue,
+                };
+                return error.ReadFailed;
+            }
+
+            const rc = std.c.read(self.fd, dst.ptr, dst.len);
+            if (rc > 0) {
+                const n: usize = @intCast(rc);
+                w.advance(n);
+                if (self.phase == .awaiting_first_byte) {
+                    self.phase = .{ .head_total = self.nowNs() + @as(i128, self.head_timeout_ms) * std.time.ns_per_ms };
+                }
+                return n;
+            }
+            if (rc == 0) return error.EndOfStream;
+            if (std.posix.errno(rc) == .INTR) continue;
+            return error.ReadFailed;
+        }
+    }
+};
+
 fn readBodyOrRespond(
     req: *std.http.Server.Request,
+    deadline_reader: *ConnectionReadDeadline,
     arena: Allocator,
     content_length: ?u64,
     max_body_bytes: usize,
+    client_fd: std.posix.fd_t,
 ) ?[]u8 {
+    deadline_reader.beginRequestBody();
+    defer deadline_reader.endRequestRead();
     return readBodyBounded(req, arena, content_length, max_body_bytes) catch |err| {
+        if (err == error.ReadFailed and deadline_reader.timeout_kind == .body) {
+            openai.respondError(req, arena, .{
+                .status = .request_timeout,
+                .message = "request body read timed out",
+                .err_type = "invalid_request_error",
+            });
+            gracefulHalfClose(client_fd);
+            return null;
+        }
         switch (err) {
             error.PayloadTooLarge => openai.respondError(req, arena, .{
                 .status = .payload_too_large,
                 .message = "request body exceeds max_body_bytes limit",
+                .err_type = "invalid_request_error",
+            }),
+            error.BadRequest => openai.respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "malformed HTTP request body",
                 .err_type = "invalid_request_error",
             }),
             error.ExpectationFailed => openai.respondError(req, arena, .{
@@ -778,8 +972,163 @@ fn readBodyOrRespond(
                 .err_type = "invalid_request_error",
             }),
         }
+        gracefulHalfClose(client_fd);
         return null;
     };
+}
+
+/// Single-owner bounded hex chunk-size line reader (RFC 9112 §7.1).
+/// Rejects non-hex digits, empty size lines, bare LF, and oversized lines with `BadRequest`,
+/// and checks integer overflow and `max_remaining` before any chunk payload is read (`PayloadTooLarge`).
+fn readBoundedChunkSize(in: *std.Io.Reader, max_remaining: u64) BodyReadError!u64 {
+    const State = enum { digits, ows_or_semi, ext, cr };
+    var state: State = .digits;
+    var saw_digit = false;
+    var overflowed = false;
+    var chunk_len: u64 = 0;
+    var line_len: usize = 0;
+
+    while (true) {
+        const b = in.takeByte() catch |err| switch (err) {
+            error.EndOfStream, error.ReadFailed => return error.ReadFailed,
+        };
+        line_len += 1;
+        if (line_len > MAX_CHUNK_LINE_BYTES) return error.BadRequest;
+
+        switch (state) {
+            .digits => switch (b) {
+                '0'...'9', 'a'...'f', 'A'...'F' => {
+                    const digit: u64 = switch (b) {
+                        '0'...'9' => b - '0',
+                        'a'...'f' => b - 'a' + 10,
+                        'A'...'F' => b - 'A' + 10,
+                        else => unreachable,
+                    };
+                    saw_digit = true;
+                    if (!overflowed) {
+                        if (std.math.mul(u64, chunk_len, 16)) |shifted| {
+                            if (std.math.add(u64, shifted, digit)) |sum| {
+                                chunk_len = sum;
+                            } else |_| overflowed = true;
+                        } else |_| overflowed = true;
+                    }
+                },
+                ' ', '\t' => {
+                    if (!saw_digit) return error.BadRequest;
+                    state = .ows_or_semi;
+                },
+                ';' => {
+                    if (!saw_digit) return error.BadRequest;
+                    state = .ext;
+                },
+                '\r' => {
+                    if (!saw_digit) return error.BadRequest;
+                    state = .cr;
+                },
+                else => return error.BadRequest,
+            },
+            .ows_or_semi => switch (b) {
+                ' ', '\t' => {},
+                ';' => state = .ext,
+                '\r' => state = .cr,
+                else => return error.BadRequest,
+            },
+            .ext => switch (b) {
+                '\r' => state = .cr,
+                '\n' => return error.BadRequest,
+                else => {},
+            },
+            .cr => {
+                if (b != '\n') return error.BadRequest;
+                if (overflowed or chunk_len > max_remaining) return error.PayloadTooLarge;
+                return chunk_len;
+            },
+        }
+    }
+}
+
+fn consumeBoundedTrailers(in: *std.Io.Reader, max_bytes: usize) BodyReadError!void {
+    const State = enum { line_start, line_start_cr, in_header, in_header_cr };
+    var state: State = .line_start;
+    var total: usize = 0;
+
+    while (true) {
+        const b = in.takeByte() catch |err| switch (err) {
+            error.EndOfStream, error.ReadFailed => return error.ReadFailed,
+        };
+        total += 1;
+        if (total > max_bytes) return error.BadRequest;
+
+        switch (state) {
+            .line_start => switch (b) {
+                '\r' => state = .line_start_cr,
+                '\n' => return error.BadRequest,
+                else => state = .in_header,
+            },
+            .line_start_cr => {
+                if (b != '\n') return error.BadRequest;
+                return;
+            },
+            .in_header => switch (b) {
+                '\r' => state = .in_header_cr,
+                '\n' => return error.BadRequest,
+                else => {},
+            },
+            .in_header_cr => {
+                if (b != '\n') return error.BadRequest;
+                state = .line_start;
+            },
+        }
+    }
+}
+
+fn readChunkedBodyBounded(
+    req: *std.http.Server.Request,
+    arena: Allocator,
+    max_body_bytes: usize,
+) BodyReadError![]u8 {
+    errdefer {
+        req.head.keep_alive = false;
+        req.server.reader.state = .closing;
+    }
+
+    const flush_expect = req.head.expect != null;
+    req.writeExpectContinue() catch |err| switch (err) {
+        error.HttpExpectationFailed => {
+            req.head.expect = null;
+            return error.ExpectationFailed;
+        },
+        else => return error.ReadFailed,
+    };
+    if (flush_expect) {
+        req.server.out.flush() catch return error.ReadFailed;
+    }
+
+    const in = req.server.reader.in;
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+
+    while (true) {
+        const remaining_budget: u64 = @intCast(max_body_bytes - out.items.len);
+        const chunk_len = try readBoundedChunkSize(in, remaining_budget);
+        if (chunk_len == 0) {
+            try consumeBoundedTrailers(in, MAX_CHUNK_TRAILER_BYTES);
+            req.server.reader.state = .ready;
+            return out.items;
+        }
+
+        var rem: usize = @intCast(chunk_len);
+        while (rem > 0) {
+            const want = @min(rem, buf.len);
+            const n = in.readSliceShort(buf[0..want]) catch return error.ReadFailed;
+            if (n == 0) return error.ReadFailed;
+            try out.appendSlice(arena, buf[0..n]);
+            rem -= n;
+        }
+
+        const crlf = in.takeArray(2) catch return error.ReadFailed;
+        if (crlf[0] != '\r' or crlf[1] != '\n') return error.BadRequest;
+    }
 }
 
 fn readBodyBounded(
@@ -788,6 +1137,21 @@ fn readBodyBounded(
     content_length: ?u64,
     max_body_bytes: usize,
 ) BodyReadError![]u8 {
+    const transfer_encoding = req.head.transfer_encoding;
+    if (transfer_encoding == .chunked) {
+        if (content_length != null) {
+            req.head.keep_alive = false;
+            req.server.reader.state = .closing;
+            return error.BadRequest;
+        }
+        return readChunkedBodyBounded(req, arena, max_body_bytes);
+    }
+    if (transfer_encoding != .none) {
+        req.head.keep_alive = false;
+        req.server.reader.state = .closing;
+        return error.BadRequest;
+    }
+
     if (content_length) |cl| {
         if (cl > max_body_bytes) {
             req.head.keep_alive = false;
@@ -815,7 +1179,7 @@ fn readBodyBounded(
     while (true) {
         const n = body_reader.readSliceShort(&chunk) catch return error.ReadFailed;
         if (n == 0) break;
-        if (out.items.len + n > max_body_bytes) {
+        if (n > max_body_bytes - out.items.len) {
             req.head.keep_alive = false;
             return error.PayloadTooLarge;
         }

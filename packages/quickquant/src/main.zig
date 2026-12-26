@@ -85,12 +85,15 @@ pub fn main(init: std.process.Init) !void {
         const path = args[2];
         const gib: f64 = 1024.0 * 1024.0 * 1024.0;
         if (std.mem.endsWith(u8, path, ".gguf")) {
-            var gf = try qq.GgufFile.open(gpa, path);
+            var gf = qq.GgufFile.openMetadata(gpa, path, .{}) catch |err| {
+                std.debug.print("qquant inspect: failed to open '{s}': {s}\n", .{ path, @errorName(err) });
+                std.process.exit(1);
+            };
             defer gf.deinit();
             std.debug.print("GGUF File: {s}\n", .{path});
             std.debug.print("  Version:         v{d}\n", .{gf.version});
             std.debug.print("  Metadata KVs:    {d}\n", .{gf.metadataCount()});
-            std.debug.print("  Tensors:         {d}\n", .{gf.tensorCount()});
+            std.debug.print("  Tensors:         {d}\n", .{gf.headerTensorCount()});
             if (gf.getMetadataString("general.name")) |gn| {
                 std.debug.print("  Model Name:      {s}\n", .{gn});
             }
@@ -208,11 +211,26 @@ pub fn main(init: std.process.Init) !void {
         var st = try quickweights.SafetensorsFile.openHostReadOnly(gpa, in_path);
         defer st.deinit();
 
+        if (comptime @hasDecl(std.posix, "sigaction") and @hasField(std.posix.SIG, "XFSZ")) {
+            const ign_act: std.posix.Sigaction = .{
+                .handler = .{ .handler = std.posix.SIG.IGN },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            std.posix.sigaction(.XFSZ, &ign_act, null);
+        }
+
         if (qq.converter.isGgufOutputPath(out_path)) {
             const target_fmt = fmt_opt orelse .gguf_q4_k;
             const res = try qq.converter.convertSafetensorsToGgufBytes(gpa, &st, target_fmt, in_path);
             defer gpa.free(res.bytes);
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = res.bytes });
+            fsopen.replaceFile(gpa, fsopen.CWD, out_path, res.bytes, .{
+                .source = .output,
+                .max_bytes = 0,
+            }) catch |err| {
+                std.debug.print("qquant convert: failed to write '{s}': {s}\n", .{ out_path, @errorName(err) });
+                std.process.exit(1);
+            };
             std.debug.print("qquant convert (GGUF {s}): {d} quantized, {d} copied, {d} -> {d} bytes, avg SNR={d:.2} dB\n", .{
                 target_fmt.name(),
                 res.report.tensors_converted,
@@ -224,7 +242,13 @@ pub fn main(init: std.process.Init) !void {
         } else {
             const res = try qq.converter.convertSafetensorsBytes(gpa, &st, plan_opt, fmt_opt);
             defer gpa.free(res.bytes);
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = res.bytes });
+            fsopen.replaceFile(gpa, fsopen.CWD, out_path, res.bytes, .{
+                .source = .output,
+                .max_bytes = 0,
+            }) catch |err| {
+                std.debug.print("qquant convert: failed to write '{s}': {s}\n", .{ out_path, @errorName(err) });
+                std.process.exit(1);
+            };
             std.debug.print("qquant convert (Safetensors): {d} quantized, {d} copied, {d} -> {d} bytes, avg SNR={d:.2} dB\n", .{
                 res.report.tensors_converted,
                 res.report.tensors_copied,
