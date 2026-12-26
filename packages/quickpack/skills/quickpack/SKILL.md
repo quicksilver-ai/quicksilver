@@ -51,7 +51,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 `qpk` supports first-class monorepo package extraction and npm-style SemVer 2.0 version ranges across `qpk add`, `qpk install`, `qpk update`, `qpk list`/`qpk status`, `quickpack.yaml`, and `quickpack.lock`:
 
 - **Monorepo `//` shorthand & `--subdir` / `subdir:`**:
-  - `qpk add github:davidtai/plugins//plugins/qwen4_hint8@feat/quicksilver-metal`
+  - `qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml@main`
   - `qpk add git:https://host/org/repo.git//sub/pkg@v1.0`
   - `qpk add https://releases.example/monorepo.tar.gz//packages/pkg#sha256=<hex>`
   - Or pass explicit `--subdir <path>` and `--version <range>` flags to `qpk add`.
@@ -138,7 +138,7 @@ Environment variables automatically injected by `qpk run`:
 An agent MUST NEVER blindly download, compile (`build: ...`), `dlopen`, or execute any third-party package, model weight, kernel plugin, or script. Follow ALL 7 gates in strict order:
 
 ### Gate 1 — Pin Before Fetching (Zero Floating Refs on Untrusted Sources)
-- **Pin exact commit SHAs** (`@<40-char-hex>`) or immutable tags, plus `#sha256=<64-hex>` wherever known (e.g. `qpk add github:davidtai/turbonax@f509461016512ab5a7fcf97e78a4c15b1a700819`).
+- **Pin exact commit SHAs** (`@<40-char-hex>`) or immutable tags, plus `#sha256=<64-hex>` wherever known (e.g. `qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsyaml@f9432b59bb306b88a3ab330bf34d1c1e9d85afea`).
 - Reject unpinned `@main` / `@HEAD` on third-party repos unless the user explicitly approves fetching HEAD for inspection first.
 - **Inspect `quickpack.yaml` BEFORE running `qpk install`**: check every `build:` command (both top-level dependency `build:` and every `entrypoints.<ep>.build:`) and `scripts:` entry for shell injection, piped downloads (`curl ... | sh`), or arbitrary code execution. Also check every `bin:` entry: a user install puts those commands on the user's `PATH`.
 - **Builds require per-version approval**: project `qpk add`, `qpk lock`, and unfiltered/project `qpk update` stage sources and never execute builds (user-scope `qpk add` without `--no-install` and `qpk update -g <pkg>` run approved builds). `qpk install` runs approved builds by default (`--no-build` skips builds; `--allow-builds` remains supported). On an interactive TTY, unapproved builds prompt once `[y/N]` after displaying the package details and the build command ([QUICKPACK-SUPPORT.md](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the exact fields); on non-TTY (agents/CI), unapproved builds fail closed with `BuildApprovalRequired`. Complete Gates 2–5 with `qpk install --no-build` first, then run `qpk approve <slot>` with the same `--endpoint` and `--device` inputs to record a user-global `qpk-build-v4` permit (stages inputs, runs no build), and only then run `qpk install` (or `qpk install --allow-builds`) with the same target. Direct and transitive packages each require their own permit (approving an inline spec or `--update <pkg>` approves builds in that target's dependency closure); any change to the build command, source, patch, prepared files, target, or `PATH` requires fresh approval. A downloaded lockfile cannot grant permission. The post-build scan catches leftovers and mistakes; it is not a sandbox, because the user approved the command and it runs with the user's permissions.
