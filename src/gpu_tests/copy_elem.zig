@@ -4309,6 +4309,42 @@ test "gpu: #1666 a hadamard transform of more than 2^31 elements is refused, not
     try std.testing.expect(std.mem.indexOf(u8, text, "2147491840 elements") != null);
 }
 
+test "gpu: #1681 a four-step fft of more than 2^31 elements is refused before it allocates" {
+    const m = quickmlx.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const Case = struct { fft: enum { c2c, r2c, c2r }, shape: [2]c_int, n: c_int, elements: []const u8 };
+    for ([_]Case{
+        .{ .fft = .c2c, .shape = .{ 2064, 1 << 20 }, .n = 1 << 20, .elements = "2164260864 elements" },
+        .{ .fft = .r2c, .shape = .{ 2064, 1 << 20 }, .n = 1 << 20, .elements = "2164260864 elements" },
+        .{ .fft = .c2r, .shape = .{ 2064, (1 << 19) + 1 }, .n = 1 << 20, .elements = "2164260864 elements" },
+        // 5000 is not a power of two, so each row is padded to 16384.
+        .{ .fft = .c2c, .shape = .{ 131088, 5000 }, .n = 5000, .elements = "2147745792 elements" },
+    }) |c| {
+        errdefer std.debug.print("{t} {any}, n {d}\n", .{ c.fft, c.shape, c.n });
+        var made: [3]m.mlx_array = @splat(.{});
+        defer for (made) |a| {
+            _ = m.mlx_array_free(a);
+        };
+        // One element in memory, so only the transform itself could need much.
+        try std.testing.expectEqual(0, m.mlx_zeros(&made[0], &[_]c_int{ 1, 1 }, 2, if (c.fft == .r2c) .float32 else .complex64, s));
+        try std.testing.expectEqual(0, m.mlx_broadcast_to(&made[1], made[0], &c.shape, 2, s));
+        const n = [_]c_int{c.n};
+        const axis = [_]c_int{1};
+        const rc = switch (c.fft) {
+            .c2c => m.mlx_fft_fftn(&made[2], made[1], &n, 1, &axis, 1, .backward, s),
+            .r2c => m.mlx_fft_rfftn(&made[2], made[1], &n, 1, &axis, 1, .backward, s),
+            .c2r => m.mlx_fft_irfftn(&made[2], made[1], &n, 1, &axis, 1, .backward, s),
+        };
+        try std.testing.expect(rc != 0);
+        var buf: [1024]u8 = undefined;
+        const text = m.takeError(&buf) orelse return error.NoMessage;
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expect(std.mem.indexOf(u8, text, c.elements) != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "2147483648") != null);
+    }
+}
+
 /// A quantized weight of `n` rows x 4096. Element 0 of row i is 1, 2 or 3, and the others are 0.
 const QmmWeight = struct {
     mode: [:0]const u8,
@@ -4390,12 +4426,12 @@ test "gpu: #1666 a transposed quantized weight of more than 2^31 bytes gives the
                 const over = n > q.limitRows();
                 if (qmmFirstWrong(l.s, q, w, n, rows, dt)) |wrong| {
                     try std.testing.expectEqual(null, wrong);
-                    // From 64 rows on every chip takes a qmm_t kernel.
-                    try std.testing.expect(!over or rows < 64);
+                    // Only qmv_nax and qmv_mma have 64-bit offsets, and they take 3 to 16 rows.
+                    try std.testing.expect(!over or rows == 4 or rows == 12);
                 } else |err| {
                     try std.testing.expectEqual(error.Refused, err);
-                    // qmv_fast takes the single row, and qmv_nax or qmv_mma the 12 rows of a 16-bit type.
-                    try std.testing.expect(over and rows != 1 and (rows != 12 or dt == .float32));
+                    // qmv_nax or qmv_mma takes the 12 rows of a 16-bit type.
+                    try std.testing.expect(over and (rows != 12 or dt == .float32));
                     const text = m.takeError(&buf) orelse return error.NoMessage;
                     const bytes = n * 4096 * @as(usize, @intCast(q.bits)) / 8;
                     const want = try std.fmt.bufPrint(&want_buf, "the weight matrix has {d} bytes, but the kernel can index only 2147483648", .{bytes});

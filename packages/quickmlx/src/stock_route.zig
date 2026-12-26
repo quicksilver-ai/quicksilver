@@ -2545,17 +2545,18 @@ pub fn routeQmm(call: QmmCall) QmmRoute {
     return route;
 }
 
-/// #1666: `qmv_wide` and the `qmm_t` family compute the byte offset of a weight row in `int`
-/// (`quantized.h:939, 1173`, `quantized_nax.h:965, 1144, 2354`, and the same lines of the fp files).
-/// Past 2^31 bytes it is negative, and the kernel reads in front of the weight without an error.
+/// Most transposed kernels compute the offset of a weight row in `int` (#1666, #1681; `quantized.h:607, 682, 872, 938,
+/// 1173`, `quantized_nax.h:965, 1144, 2354`, and the same lines of the fp files). An overflow there is undefined:
+/// `qmv_wide` and `qmm_t` read in front of the weight, and `qmv_fast` is right only as the compiler builds it today.
 fn maxWeightBytes(choice: MlxQmmChoice) u64 {
     return switch (choice) {
-        .qmv_wide, .qmm_t, .qmm_t_nax, .qmm_t_splitk, .qmm_t_nax_splitk, .qmm_int_nax => 1 << 31,
-        // Right past 2^31 bytes in the GPU test. qmv_nax and qmv_mma compute the offset in `int64_t`.
-        .qmv_fast, .qmv_nax, .qmv_mma => std.math.maxInt(u64),
-        // Not measured. qmv_quad (K of 64 or 128) and qmv have the `int` product of qmv_fast, and
-        // the kernels without transpose step through the rows with a pointer.
-        .qmv_quad, .qmv, .qmm_n_nax, .qmm_n, .qvm, .qvm_splitk, .unsupported => std.math.maxInt(u64),
+        .qmv_fast, .qmv, .qmv_wide, .qmm_t, .qmm_t_nax, .qmm_t_splitk, .qmm_t_nax_splitk, .qmm_int_nax => 1 << 31,
+        // The offset counts words of 4 bytes.
+        .qmv_quad => 1 << 33,
+        // The offset is an `int64_t`.
+        .qmv_nax, .qmv_mma => std.math.maxInt(u64),
+        // Without transpose the kernels step through the rows with a pointer.
+        .qmm_n_nax, .qmm_n, .qvm, .qvm_splitk, .unsupported => std.math.maxInt(u64),
     };
 }
 
