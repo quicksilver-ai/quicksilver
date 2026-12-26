@@ -19,6 +19,7 @@ pub const restorePoint = quickcache.restorePoint;
 
 pub const Ledger = quickcache.Ledger;
 pub const RecurrentStateSlot = quickcache.RecurrentStateSlot;
+pub const TurnSnapshot = quickcache.TurnSnapshot;
 pub const StateBuffer = quickcache.StateBuffer;
 pub const CopyCallback = quickcache.CopyCallback;
 pub const RecomputeCallback = quickcache.RecomputeCallback;
