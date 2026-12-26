@@ -4034,9 +4034,11 @@ fn cmdHelp(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    std.debug.print("qpk {s} ({s}) (quickpack for Quicksilver)\n", .{
+    const key_tag: []const u8 = if (release_fetch.ALLOW_TEST_RELEASE_KEY) " [test-key]" else "";
+    std.debug.print("qpk {s} ({s}){s} (quickpack for Quicksilver)\n", .{
         version.VERSION,
         manifest.defaultHostRev(),
+        key_tag,
     });
     try bin_links.warnIfDualInstall(ctx.gpa, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath());
 }

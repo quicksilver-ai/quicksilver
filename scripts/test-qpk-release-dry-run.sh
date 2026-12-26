@@ -109,7 +109,42 @@ grep -Fq "qpk-$version-source.tar.gz" "$summary"
 grep -Fq "provenance.json" "$summary"
 grep -Fq "install-qpk.sh" "$summary"
 test -x "$work/extract-bin/qpk"
-echo "PASS 2: prepare-qpk-release.sh assembled assets, verified versions, and wrote checksums summary"
+key_file_pin=$(tr -d '[:space:]' < packages/quickpack/release-key.sha256)
+inst_pin=$(awk -F"'" '/^pinned_key_sha256 = / {print $2; exit}' scripts/install-qpk.sh)
+[[ "$key_file_pin" =~ ^[0-9a-f]{64}$ && "$key_file_pin" == "$inst_pin" ]] || {
+  echo "FAIL: release-key.sha256 ($key_file_pin) disagrees with install-qpk.sh ($inst_pin)" >&2
+  exit 1
+}
+grep -Fq "$key_file_pin" docs/QUICKPACK-SUPPORT.md || {
+  echo "FAIL: docs/QUICKPACK-SUPPORT.md missing pinned fingerprint $key_file_pin" >&2
+  exit 1
+}
+qpk_ver_out=$("$work/extract-bin/qpk" --version 2>&1)
+if [[ "$qpk_ver_out" == *"[test-key]"* ]]; then
+  echo "FAIL: release qpk binary carries [test-key]: $qpk_ver_out" >&2
+  exit 1
+fi
+echo "PASS 2: prepare-qpk-release.sh assembled assets, verified single-source key pin and versions, and wrote checksums summary"
+
+# 2b. Verify prepare-qpk-release.sh refuses a [test-key] qpk build.
+mkdir -p "$work/test-key-bin" "$work/test-key-dist"
+cp "$dist"/* "$work/test-key-dist/"
+cat > "$work/test-key-bin/qpk" <<SH
+#!/bin/sh
+echo "qpk $version (deadbeef) [test-key] (quickpack for Quicksilver)"
+SH
+chmod +x "$work/test-key-bin/qpk"
+cp "$quickdevice" "$work/test-key-bin/quickdevice"
+tar -C "$work/test-key-bin" -czf "$work/test-key-dist/qpk-$version-$host_target.tar.gz" qpk quickdevice
+if scripts/prepare-qpk-release.sh \
+    --dist "$work/test-key-dist" \
+    --native-json "$work/native.json" \
+    --bin-dir "$work/extract-bin-test-key" \
+    --host-target "$host_target" >/dev/null 2>&1; then
+  echo "FAIL: prepare-qpk-release.sh unexpectedly accepted [test-key] qpk binary" >&2
+  exit 1
+fi
+echo "PASS 2b: prepare-qpk-release.sh fails closed on [test-key] qpk build"
 
 # 3. Negative checks: mismatched tag, removed --no-verify-bin, and mismatched QPK_RELEASE_PUBLIC_PEM MUST fail closed.
 if scripts/prepare-qpk-release.sh --no-verify-bin >/dev/null 2>&1; then

@@ -2,9 +2,10 @@
 # Usage: curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
 #        scripts/install-qpk.sh [--version X.Y.Z] [--from-source] [--no-modify-path]
 #        scripts/install-qpk.sh --recover
-# The installer pins the publisher public key SPKI SHA-256 in-repo.
+# The installer pins the publisher public key SPKI SHA-256 in-repo (matching
+# packages/quickpack/release-key.sha256). No runtime environment variable may
+# override the pinned fingerprint.
 # --release-dir DIR uses an offline copy of the same signed release.
-# QPK_RELEASE_KEY_SHA256 overrides the pinned fingerprint only with --release-dir.
 set -eu
 if ! command -v python3 >/dev/null 2>&1 || { [ "$(uname -s)" = "Darwin" ] && [ "$(command -v python3)" = "/usr/bin/python3" ] && ! xcode-select -p >/dev/null 2>&1; }; then
   printf 'install-qpk.sh: python3 is required. On macOS run: xcode-select --install (or install Python 3) and re-run.\n' >&2
@@ -220,13 +221,8 @@ tag = None
 explicit_key = None
 expected_key_sha256 = pinned_key_sha256
 if not args.recover:
-    key_pin_override = os.getenv('QPK_RELEASE_KEY_SHA256')
-    if key_pin_override is not None:
-        if not re.fullmatch(r'[0-9a-f]{64}', key_pin_override):
-            parser.error('QPK_RELEASE_KEY_SHA256 must be a 64-character lowercase SHA-256 hex digest')
-        if key_pin_override != pinned_key_sha256 and not args.release_dir:
-            parser.error('QPK_RELEASE_KEY_SHA256 override is only permitted with --release-dir')
-        expected_key_sha256 = key_pin_override
+    if os.getenv('QPK_RELEASE_KEY_SHA256') is not None:
+        parser.error('QPK_RELEASE_KEY_SHA256 is not supported; install-qpk.sh verifies only against its built-in pinned_key_sha256')
     env_key = os.getenv('QPK_RELEASE_KEY')
     if env_key:
         explicit_key = Path(env_key)
@@ -858,6 +854,8 @@ with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
         expected = version if tool == 'qpk' else proof['quickdevice']
         if result.split()[:2] != [tool, expected]:
             raise SystemExit('wrong version for ' + tool)
+        if tool == 'qpk' and '[test-key]' in result:
+            raise SystemExit('refusing test-key qpk build')
     profile = subprocess.check_output([binaries/'quickdevice','probe','--no-overlay','--no-metal','--json'])
     data = json.loads(profile)
     host_os, arch = target.split('-')

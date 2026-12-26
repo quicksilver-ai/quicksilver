@@ -2,7 +2,9 @@
 //! Single owner of consumer-side GitHub Release discovery, `release.json` parsing,
 //! release-first SemVer tag filtering, and pinned archive digest verification (#1549).
 
+const builtin = @import("builtin");
 const std = @import("std");
+const qpk_trust_opts = @import("qpk_trust_opts");
 const qsyaml = @import("qsyaml");
 const fsopen = @import("fsopen");
 const qsgate = @import("qsgate");
@@ -29,9 +31,27 @@ pub const HOST_BACKEND_ABI: u32 = 8;
 pub const HOST_ENGINE_ABI: u32 = 2;
 pub const HOST_MODEL_ABI: u32 = 3;
 
+/// True only in dedicated `-Dallow-test-release-key=true` test builds.
+/// All normal and release builds compile this to `false` so runtime environment variables
+/// can never override or weaken the compiled-in official Quicksilver release key pin.
+pub const ALLOW_TEST_RELEASE_KEY: bool = qpk_trust_opts.allow_test_release_key;
+
 /// Official Quicksilver publisher public key SPKI DER SHA-256 fingerprint
-/// (`openssl pkey -pubin -in release.pem -outform DER | shasum -a 256`, shared with `scripts/install-qpk.sh`).
-pub const OFFICIAL_RELEASE_KEY_SHA256: []const u8 = "7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f";
+/// (`openssl pkey -pubin -in release.pem -outform DER | shasum -a 256`), embedded at
+/// comptime from `packages/quickpack/release-key.sha256` (checked against `scripts/install-qpk.sh`
+/// and `docs/QUICKPACK-SUPPORT.md`).
+pub const OFFICIAL_RELEASE_KEY_SHA256: []const u8 = blk: {
+    const trimmed = std.mem.trim(u8, @embedFile("official_release_key_sha256"), " \t\r\n");
+    if (trimmed.len != 64) {
+        @compileError("packages/quickpack/release-key.sha256 must contain a 64-character lowercase hex SHA-256");
+    }
+    for (trimmed) |c| {
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) {
+            @compileError("packages/quickpack/release-key.sha256 must contain lowercase hex");
+        }
+    }
+    break :blk trimmed;
+};
 
 pub const Error = error{
     OutOfMemory,
@@ -134,6 +154,8 @@ pub const PrebuiltHost = struct {
     device_profile: ?*const quickdevice.DeviceProfile = null,
     release_key_path: ?[]const u8 = null,
     release_key_sha256: ?[]const u8 = null,
+    /// Unit-test-only official pin override (honored solely when `comptime builtin.is_test`).
+    unit_test_official_pin: ?[]const u8 = null,
     home_env: home_env_mod.HomeEnv = .{},
     host_backend_abi: u32 = HOST_BACKEND_ABI,
     host_engine_abi: u32 = HOST_ENGINE_ABI,
@@ -886,16 +908,6 @@ fn runGithubApiAlloc(
     return res;
 }
 
-fn isLoopbackApiUrl(url_opt: ?[]const u8) bool {
-    const raw = url_opt orelse return false;
-    return std.mem.startsWith(u8, raw, "http://127.0.0.1:") or
-        std.mem.startsWith(u8, raw, "http://127.0.0.1/") or
-        std.mem.eql(u8, raw, "http://127.0.0.1") or
-        std.mem.startsWith(u8, raw, "http://localhost:") or
-        std.mem.startsWith(u8, raw, "http://localhost/") or
-        std.mem.startsWith(u8, raw, "http://[::1]:");
-}
-
 fn isOfficialRepoSlug(slug: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(slug, "quicksilver-ai/");
 }
@@ -946,17 +958,20 @@ fn readOptionalRegularFileAlloc(a: Allocator, abs_path: []const u8, max_bytes: u
 
 /// Verifies `SHA256SUMS.sig` against a pinned publisher public key for a candidate
 /// prebuilt archive (#1641, D2):
-/// - `quicksilver-ai/*` uses `OFFICIAL_RELEASE_KEY_SHA256` (overridable ONLY with a
-///   loopback `QPK_GITHUB_API_URL` via `QPK_RELEASE_KEY_SHA256`, matching `install-qpk.sh`).
-///   Missing or invalid signature on an official or key-pinned repo FAILS CLOSED.
-/// - Third-party repos check `QPK_RELEASE_KEY` or `~/.config/qpk/publishers/<owner>.pem`;
-///   when no pinned key is configured, returns `.untrusted_third_party_fallback` so the
-///   caller builds from source per David's D2 ruling.
+/// - Official `quicksilver-ai/*` releases ALWAYS verify against the compiled-in
+///   `OFFICIAL_RELEASE_KEY_SHA256` fingerprint (embedded from `packages/quickpack/release-key.sha256`).
+///   In all normal/release builds (`ALLOW_TEST_RELEASE_KEY == false`), both `QPK_RELEASE_KEY_SHA256`
+///   and `QPK_RELEASE_KEY` are hard-refused regardless of API URL, and `~/.config/qpk/publishers/`
+///   is never consulted for `quicksilver-ai/*`. Missing or invalid signatures FAIL CLOSED.
+/// - Third-party repos verify against `~/.config/qpk/publishers/<owner>.pem` (or
+///   `$XDG_CONFIG_HOME/qpk/publishers/<owner>.pem`); when no pinned key exists locally, returns
+///   `.untrusted_third_party_fallback` so the caller builds from source per D2.
+/// - Only dedicated `-Dallow-test-release-key=true` test builds honor `QPK_RELEASE_KEY_SHA256`
+///   and `QPK_RELEASE_KEY`.
 pub fn verifyReleaseSignatureForPrebuilt(
     a: Allocator,
     io: std.Io,
     repo_slug: []const u8,
-    api_base_opt: ?[]const u8,
     host: PrebuiltHost,
     sums_body: []const u8,
     sums_map: *const std.StringArrayHashMapUnmanaged([64]u8),
@@ -964,63 +979,54 @@ pub fn verifyReleaseSignatureForPrebuilt(
     rel_pem_bytes_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!SignatureVerdict {
-    const is_loopback = isLoopbackApiUrl(api_base_opt);
     const is_official = isOfficialRepoSlug(repo_slug);
+    const official_pin: []const u8 = if (comptime builtin.is_test)
+        (host.unit_test_official_pin orelse OFFICIAL_RELEASE_KEY_SHA256)
+    else
+        OFFICIAL_RELEASE_KEY_SHA256;
+
     var pinned_fp: ?[]const u8 = null;
     var explicit_pem_bytes: ?[]u8 = null;
     defer if (explicit_pem_bytes) |b| a.free(b);
 
-    // 1. Fingerprint pin:
-    //    - `QPK_RELEASE_KEY_SHA256` is only permitted against a loopback test API URL.
-    //    - Official `quicksilver-ai/*` slugs ALWAYS enforce `OFFICIAL_RELEASE_KEY_SHA256`
-    //      on non-loopback URLs (no environment variable may ever switch off the official pin).
-    if (host.release_key_sha256) |override_fp| {
-        if (!is_loopback) {
+    if (comptime !ALLOW_TEST_RELEASE_KEY) {
+        if (host.release_key_sha256 != null) {
             std.debug.print(
-                "qpk: QPK_RELEASE_KEY_SHA256 override is only permitted with a loopback QPK_GITHUB_API_URL\n",
+                "qpk: QPK_RELEASE_KEY_SHA256 is disabled in release builds; official quicksilver-ai/* releases verify only against the compiled-in publisher fingerprint\n",
                 .{},
             );
             return error.InvalidReleaseSignature;
         }
-        if (!isLowerHex64(override_fp)) {
-            std.debug.print("qpk: QPK_RELEASE_KEY_SHA256 must be a 64-character lowercase hex SHA-256\n", .{});
+        if (host.release_key_path != null) {
+            std.debug.print(
+                "qpk: QPK_RELEASE_KEY is disabled in release builds; official quicksilver-ai/* releases use the compiled-in fingerprint and third-party publishers use ~/.config/qpk/publishers/<owner>.pem\n",
+                .{},
+            );
             return error.InvalidReleaseSignature;
         }
-        pinned_fp = override_fp;
-    } else if (is_official) {
-        pinned_fp = OFFICIAL_RELEASE_KEY_SHA256;
-    }
-
-    // 2. Public-key PEM source:
-    //    - Official slugs: `QPK_RELEASE_KEY` (if set) provides a local PEM that is STILL checked
-    //      against `pinned_fp` (`OFFICIAL_RELEASE_KEY_SHA256` on real API); otherwise use
-    //      the release's `release.pem` (also checked against `pinned_fp`).
-    //    - Third-party slugs on real API: NEVER accept `QPK_RELEASE_KEY` (env vars may only add
-    //      a key for a loopback test API URL); trust only `~/.config/qpk/publishers/<owner>.pem`,
-    //      falling back to source (D2) when absent.
-    //    - Third-party slugs on loopback test API: allow `QPK_RELEASE_KEY` / `QPK_RELEASE_KEY_SHA256`,
-    //      falling back to `~/.config/qpk/publishers/<owner>.pem`, then D2 source fallback.
-    if (is_official) {
+        if (is_official) {
+            pinned_fp = official_pin;
+        }
+    } else {
+        if (host.release_key_sha256) |override_fp| {
+            if (!isLowerHex64(override_fp)) {
+                std.debug.print("qpk: QPK_RELEASE_KEY_SHA256 must be a 64-character lowercase hex SHA-256\n", .{});
+                return error.InvalidReleaseSignature;
+            }
+            pinned_fp = override_fp;
+        } else if (is_official) {
+            pinned_fp = official_pin;
+        }
         if (host.release_key_path) |kp| {
             explicit_pem_bytes = (try readOptionalRegularFileAlloc(a, kp, 64 * 1024)) orelse {
                 std.debug.print("qpk: QPK_RELEASE_KEY file not found: '{s}'\n", .{kp});
                 return error.InvalidReleaseSignature;
             };
         }
-    } else if (host.release_key_path) |kp| {
-        if (!is_loopback) {
-            std.debug.print(
-                "qpk: QPK_RELEASE_KEY can only add a publisher key against a loopback QPK_GITHUB_API_URL; for third-party repos place the PEM at ~/.config/qpk/publishers/<owner>.pem\n",
-                .{},
-            );
-            return error.InvalidReleaseSignature;
-        }
-        explicit_pem_bytes = (try readOptionalRegularFileAlloc(a, kp, 64 * 1024)) orelse {
-            std.debug.print("qpk: QPK_RELEASE_KEY file not found: '{s}'\n", .{kp});
-            return error.InvalidReleaseSignature;
-        };
-    } else if (pinned_fp == null) {
-        // Third-party repo without loopback pin: look up `~/.config/qpk/publishers/<owner>.pem`.
+    }
+
+    if (!is_official and explicit_pem_bytes == null and pinned_fp == null) {
+        // Third-party repo: look up `~/.config/qpk/publishers/<owner>.pem`.
         const key_path_opt = try thirdPartyPublisherKeyPathAlloc(a, host.home_env, repo_slug);
         defer if (key_path_opt) |p| a.free(p);
         if (key_path_opt) |kp| {
@@ -1821,7 +1827,6 @@ pub fn resolveVerifiedArchiveForRelease(
     expected_commit: []const u8,
     host: PrebuiltHost,
     from_source: bool,
-    api_base_opt: ?[]const u8,
     tool_env: tools.EnvLookup,
 ) Error!?SelectedReleaseArchive {
     const meta_asset = release.findAsset("release.json") orelse return null;
@@ -1893,7 +1898,6 @@ pub fn resolveVerifiedArchiveForRelease(
             a,
             io,
             repo_slug,
-            api_base_opt,
             host,
             sums_http.body,
             &sums,
@@ -2029,7 +2033,6 @@ pub fn resolveVerifiedArchiveDirect(
             a,
             io,
             slug,
-            base,
             host,
             sums_http.body,
             &sums,
@@ -2651,7 +2654,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     );
     try std.testing.expectError(
         error.CommandFailed,
-        resolveVerifiedArchiveForRelease(a, io, "demo/repo", &rels[0], "0123456789abcdef0123456789abcdef01234567", mac_host, false, null, .{ .path_override = "/nonexistent" }),
+        resolveVerifiedArchiveForRelease(a, io, "demo/repo", &rels[0], "0123456789abcdef0123456789abcdef01234567", mac_host, false, .{ .path_override = "/nonexistent" }),
     );
 
     // verifyDownloadedArchive error-path + happy-path
@@ -2690,11 +2693,11 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
     defer empty_sums.deinit(a);
     try std.testing.expectEqual(
         SignatureVerdict.untrusted_third_party_fallback,
-        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", "https://api.github.com", mac_host, "", &empty_sums, null, null, .{}),
+        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", mac_host, "", &empty_sums, null, null, .{}),
     );
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", "https://api.github.com", mac_host, "", &empty_sums, null, null, .{}),
+        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", mac_host, "", &empty_sums, null, null, .{}),
     );
 
     const runs = try qsgate.run(struct {
@@ -2750,7 +2753,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
             verifyPrebuiltTreeAgainstManifest(alloc, root_path, pm, "macos", "arm64", null, null, null, "15.0", m.assets.items[1].binaries, "demo") catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             };
-            _ = try verifyReleaseSignatureForPrebuilt(alloc, io_arg, "thirdparty/repo", "https://api.github.com", mh, "", es, null, null, .{});
+            _ = try verifyReleaseSignatureForPrebuilt(alloc, io_arg, "thirdparty/repo", mh, "", es, null, null, .{});
             var empty_sec: manifest.LockSection = .{
                 .key = @constCast("cpu/macos/arm64"),
                 .backend = @constCast("cpu"),
@@ -2782,7 +2785,7 @@ test "error-path: validateGithubApiBase, resolveGithubApiBase, validateNextPageU
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
-            if (resolveVerifiedArchiveForRelease(alloc, io_arg, "demo/repo", r0, "0123456789abcdef0123456789abcdef01234567", mh, false, null, .{ .path_override = "/nonexistent" })) |opt| {
+            if (resolveVerifiedArchiveForRelease(alloc, io_arg, "demo/repo", r0, "0123456789abcdef0123456789abcdef01234567", mh, false, .{ .path_override = "/nonexistent" })) |opt| {
                 if (opt) |s| {
                     var sc = s;
                     sc.deinit(alloc);
@@ -3123,17 +3126,26 @@ test "release_fetch (#1641): matchesHost edge cases (min_os, metal4 provenance, 
     }
 }
 
-test "release_fetch (#1641): official QPK_RELEASE_KEY pin and non-loopback key override refusal" {
+test "release_fetch (#1641): immutable official fingerprint pin and release-build override refusal" {
     const a = std.testing.allocator;
     const io = std.testing.io;
+
+    // Default test build must compile with ALLOW_TEST_RELEASE_KEY == false and embed
+    // the tracked official key fingerprint from packages/quickpack/release-key.sha256.
+    try std.testing.expect(!ALLOW_TEST_RELEASE_KEY);
+    try std.testing.expectEqualStrings(
+        "7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f",
+        OFFICIAL_RELEASE_KEY_SHA256,
+    );
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(tmp_abs);
 
     // Generate a REAL valid RSA keypair + valid OpenSSL SHA256SUMS signature so this test
-    // genuinely proves the official fingerprint pin rejects a valid non-official key (and
-    // does not merely pass due to an unparseable PEM or missing signature).
+    // genuinely proves the official fingerprint pin accepts the pinned key and rejects a
+    // valid non-official key (and does not merely pass due to an unparseable PEM or missing sig).
     const priv_path = try std.fmt.allocPrint(a, "{s}/priv.pem", .{tmp_abs});
     defer a.free(priv_path);
     const pub_path = try std.fmt.allocPrint(a, "{s}/pub.pem", .{tmp_abs});
@@ -3158,6 +3170,14 @@ test "release_fetch (#1641): official QPK_RELEASE_KEY pin and non-loopback key o
     defer g2.deinit(a);
     try std.testing.expect(g2.status == .exited and g2.status.exited == 0);
 
+    var g_der = try tools.run(a, io, .openssl_sign, .{
+        .tool_args = &.{ "pkey", "-pubin", "-in", pub_path, "-outform", "DER" },
+        .env_lookup = tool_env,
+    });
+    defer g_der.deinit(a);
+    try std.testing.expect(g_der.status == .exited and g_der.status.exited == 0 and g_der.stdout.len > 0);
+    const pub_spki_fp = fsopen.sha256BytesHex(g_der.stdout);
+
     const sums_body = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  demo.tar.gz\n";
     try tmp.dir.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = sums_body });
 
@@ -3176,10 +3196,11 @@ test "release_fetch (#1641): official QPK_RELEASE_KEY pin and non-loopback key o
     var empty_sums: std.StringArrayHashMapUnmanaged([64]u8) = .empty;
     defer empty_sums.deinit(a);
 
-    // Control: the generated key + signature is cryptographically valid when pinned as a
-    // third-party publisher key at ~/.config/qpk/publishers/thirdparty.pem.
+    // Control 1: third-party publisher key at ~/.config/qpk/publishers/thirdparty.pem verifies.
     try tmp.dir.createDirPath(io, "home/.config/qpk/publishers");
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.config/qpk/publishers/thirdparty.pem", .data = pub_bytes });
+    // Also place a decoy quicksilver-ai.pem in publishers/ to prove official slugs ignore it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.config/qpk/publishers/quicksilver-ai.pem", .data = pub_bytes });
     const home_abs = try std.fmt.allocPrint(a, "{s}/home", .{tmp_abs});
     defer a.free(home_abs);
     const h_tp_pinned: PrebuiltHost = .{
@@ -3189,17 +3210,34 @@ test "release_fetch (#1641): official QPK_RELEASE_KEY pin and non-loopback key o
     };
     try std.testing.expectEqual(
         SignatureVerdict.verified,
-        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", "https://api.github.com", h_tp_pinned, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", h_tp_pinned, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+    );
+
+    // Control 2: official repo happy path when the compiled-in pin matches release.pem.
+    const h_official_match: PrebuiltHost = .{
+        .os = "macos",
+        .arch = "arm64",
+        .unit_test_official_pin = &pub_spki_fp,
+    };
+    try std.testing.expectEqual(
+        SignatureVerdict.verified,
+        try verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", h_official_match, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
     );
 
     // 1. Official repo + valid non-official key/sig via release.pem -> refused by OFFICIAL_RELEASE_KEY_SHA256 pin.
     const h_none: PrebuiltHost = .{ .os = "macos", .arch = "arm64" };
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", "https://api.github.com", h_none, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", h_none, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
     );
 
-    // 2. Official repo + QPK_RELEASE_KEY pointing to valid non-official key on real API -> refused by OFFICIAL_RELEASE_KEY_SHA256 pin.
+    // 2. Official repo + ~/.config/qpk/publishers/quicksilver-ai.pem -> ignored, still refused.
+    try std.testing.expectError(
+        error.InvalidReleaseSignature,
+        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", h_tp_pinned, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+    );
+
+    // 3. Official repo + QPK_RELEASE_KEY -> hard-refused in release builds.
     const h_key: PrebuiltHost = .{
         .os = "macos",
         .arch = "arm64",
@@ -3207,30 +3245,34 @@ test "release_fetch (#1641): official QPK_RELEASE_KEY pin and non-loopback key o
     };
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", "https://api.github.com", h_key, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", h_key, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
     );
 
-    // 3. Official repo + QPK_RELEASE_KEY_SHA256 on real API -> refused.
+    // 4. Official repo + QPK_RELEASE_KEY_SHA256 (even matching the valid key!) -> hard-refused in release builds.
     const h_sha: PrebuiltHost = .{
         .os = "macos",
         .arch = "arm64",
-        .release_key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+        .release_key_sha256 = &pub_spki_fp,
     };
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", "https://api.github.com", h_sha, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        verifyReleaseSignatureForPrebuilt(a, io, "quicksilver-ai/quicksilver", h_sha, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
     );
 
-    // 4. Third-party repo + QPK_RELEASE_KEY on real API -> refused (must use ~/.config/qpk/publishers/<owner>.pem).
+    // 5. Third-party repo + QPK_RELEASE_KEY or QPK_RELEASE_KEY_SHA256 -> hard-refused in release builds.
     try std.testing.expectError(
         error.InvalidReleaseSignature,
-        verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", "https://api.github.com", h_key, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", h_key, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+    );
+    try std.testing.expectError(
+        error.InvalidReleaseSignature,
+        verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", h_sha, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
     );
 
-    // 5. Third-party repo without pinned key on real API -> D2 source fallback.
+    // 6. Third-party repo without pinned key -> D2 source fallback.
     try std.testing.expectEqual(
         SignatureVerdict.untrusted_third_party_fallback,
-        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", "https://api.github.com", h_none, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
+        try verifyReleaseSignatureForPrebuilt(a, io, "thirdparty/repo", h_none, sums_body, &empty_sums, sig_bytes, pub_bytes, tool_env),
     );
 }
 

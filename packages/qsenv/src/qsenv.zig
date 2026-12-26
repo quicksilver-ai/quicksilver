@@ -605,9 +605,9 @@ pub const TABLE = [_]VarSpec{
         .kind = .path,
         .images = .{ .qpk = true },
         .default_path = null,
-        .grammar_hint = "path to publisher PEM public key",
+        .grammar_hint = "path to publisher PEM public key (test builds of qpk or install-qpk.sh)",
         .consumer = "packages/quickpack/src/release_fetch.zig + scripts/install-qpk.sh",
-        .doc = "Path to a pinned publisher PEM public key used to verify `SHA256SUMS.sig` on ready-built release archives (#1641).",
+        .doc = "Path to a local publisher PEM public key. Rejected in release builds of `qpk` (official `quicksilver-ai/*` releases use the compiled-in fingerprint and third-party publishers use `~/.config/qpk/publishers/<owner>.pem`); honored only in `-Dallow-test-release-key=true` test builds of `qpk` and in `scripts/install-qpk.sh` (still verified against `pinned_key_sha256`) (#1641).",
     },
     .{
         .id = .qpk_release_key_sha256,
@@ -615,9 +615,9 @@ pub const TABLE = [_]VarSpec{
         .kind = .path,
         .images = .{ .qpk = true },
         .default_path = null,
-        .grammar_hint = "64-hex lowercase SHA-256 of publisher public key SPKI DER (loopback test override only)",
-        .consumer = "packages/quickpack/src/release_fetch.zig + scripts/install-qpk.sh",
-        .doc = "Override the pinned publisher public key SPKI DER SHA-256 fingerprint for ready-built signature verification; accepted only with a loopback `QPK_GITHUB_API_URL` or `install-qpk.sh --release-dir` (#1641).",
+        .grammar_hint = "64-hex lowercase SHA-256 of publisher public key SPKI DER (test builds of qpk only)",
+        .consumer = "packages/quickpack/src/release_fetch.zig",
+        .doc = "Override the pinned publisher public key SPKI DER SHA-256 fingerprint for ready-built signature verification; rejected in all release builds of `qpk` and in `scripts/install-qpk.sh`, and honored only in `-Dallow-test-release-key=true` test builds of `qpk` (#1641).",
     },
 };
 

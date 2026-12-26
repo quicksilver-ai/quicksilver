@@ -4050,7 +4050,6 @@ pub fn installDepWithOptions(
                                         expected.slice(),
                                         eff_host,
                                         force_source,
-                                        options.github_api_url,
                                         options.tool_env,
                                     ) catch |err| return mapReleaseFetchErr(err);
                                     break;

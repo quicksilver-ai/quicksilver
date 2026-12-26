@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import struct
@@ -991,10 +992,33 @@ def main():
             inst_env = os.environ.copy()
             inst_env["HOME"] = t12_home
             inst_env["QPK_INSTALL_DIR"] = t12_dest
-            inst_env["QPK_RELEASE_KEY_SHA256"] = pub_sha
+            inst_env.pop("QPK_RELEASE_KEY_SHA256", None)
             inst_env.pop("QPK_RELEASE_KEY", None)
+            unmod_inst_path = os.path.join(repo_root, "scripts/install-qpk.sh")
+            # Unmodified install-qpk.sh must refuse the ephemeral key (both bare and with QPK_RELEASE_KEY_SHA256).
+            r_unmod_t12 = run_cmd([
+                "sh", unmod_inst_path, "--release-dir", pub_rel_dir, "--no-modify-path",
+            ], env=inst_env, check=False)
+            assert r_unmod_t12.returncode != 0, "unmodified install-qpk.sh must refuse ephemeral test key"
+            ov_env = inst_env.copy()
+            ov_env["QPK_RELEASE_KEY_SHA256"] = pub_sha
+            r_ov_t12 = run_cmd([
+                "sh", unmod_inst_path, "--release-dir", pub_rel_dir, "--no-modify-path",
+            ], env=ov_env, check=False)
+            assert r_ov_t12.returncode != 0, "unmodified install-qpk.sh must refuse QPK_RELEASE_KEY_SHA256 override"
+            stamped_t12 = os.path.join(work, "install-qpk-t12.sh")
+            stamped_src, n_sub = re.subn(
+                r"(?m)^pinned_key_sha256 = '[0-9a-f]{64}'$",
+                f"pinned_key_sha256 = '{pub_sha}'",
+                open(unmod_inst_path, "r", encoding="utf-8").read(),
+                count=1,
+            )
+            assert n_sub == 1, "failed to stamp pinned_key_sha256 for T12"
+            with open(stamped_t12, "w", encoding="utf-8") as sf:
+                sf.write(stamped_src)
+            os.chmod(stamped_t12, 0o755)
             run_cmd([
-                "sh", os.path.join(repo_root, "scripts/install-qpk.sh"),
+                "sh", stamped_t12,
                 "--release-dir", pub_rel_dir,
                 "--no-modify-path",
             ], env=inst_env)
@@ -1182,9 +1206,15 @@ def main():
                 "    subdir: packages/pkg-prebuilt\n"
                 "    version: \"^0.1.0\"\n"
             )
+        t14_home = os.path.join(work, "t14-user-home")
+        os.makedirs(os.path.join(t14_home, ".config/qpk/publishers"), exist_ok=True)
+        shutil.copyfile(t14_pub_pem, os.path.join(t14_home, ".config/qpk/publishers/demo.pem"))
         t14_env = c_env.copy()
+        t14_env["HOME"] = t14_home
+        t14_env.pop("XDG_CONFIG_HOME", None)
+        t14_env.pop("QPK_RELEASE_KEY_SHA256", None)
+        t14_env.pop("QPK_RELEASE_KEY", None)
         t14_env["QUICKPACK_HOME"] = os.path.join(work, "t14-qpk-home")
-        t14_env["QPK_RELEASE_KEY_SHA256"] = t14_pub_sha
         os.makedirs(t14_env["QUICKPACK_HOME"], exist_ok=True)
 
         # 14a+14b: lock --from-source -> plain install & cold plain --frozen (fresh QUICKPACK_HOME) replay source archive!
@@ -1542,11 +1572,16 @@ def main():
                 "    subdir: packages/pkg-zerozig\n"
                 "    version: \"^0.1.0\"\n"
             )
+        zz_home = os.path.join(work, "t15-zz-home")
+        os.makedirs(os.path.join(zz_home, ".config/qpk/publishers"), exist_ok=True)
+        shutil.copyfile(t14_pub_pem, os.path.join(zz_home, ".config/qpk/publishers/demo.pem"))
         zz_env = c_env.copy()
-        zz_env["HOME"] = empty_home
-        zz_env["QUICKPACK_HOME"] = os.path.join(empty_home, ".quickpack")
+        zz_env["HOME"] = zz_home
+        zz_env.pop("XDG_CONFIG_HOME", None)
+        zz_env.pop("QPK_RELEASE_KEY_SHA256", None)
+        zz_env.pop("QPK_RELEASE_KEY", None)
+        zz_env["QUICKPACK_HOME"] = os.path.join(zz_home, ".quickpack")
         zz_env["PATH"] = nozig_bin
-        zz_env["QPK_RELEASE_KEY_SHA256"] = t14_pub_sha
         r_zz_lock = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_zz, env=zz_env)
         assert "pkg-zerozig: ready-built for " in r_zz_lock.stderr, r_zz_lock.stderr
         r_zz = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_zz, env=zz_env)
@@ -1779,6 +1814,84 @@ def main():
                 f.write(orig_sig)
 
         print("PASS T15 (#1641): publish --check negative matrix, zero-Zig empty-HOME ready-built install, D2 third-party fallback, tampered-sig & ambiguous fail-closed, and no-match source fallback")
+
+        # ── T15i (#1641 item 1): Released qpk enforces immutable compiled-in official key pin ──
+        # Serve the validly signed ephemeral-key release under an official `quicksilver-ai/*` slug
+        # on the loopback API and prove the real released `qpk` refuses it under EVERY attempted
+        # override (bare, QPK_RELEASE_KEY_SHA256, QPK_RELEASE_KEY, publishers/quicksilver-ai.pem,
+        # and spoofed loopback userinfo URL), and also refuses env overrides on third-party repos.
+        orig_slug = state.repo_slug
+        try:
+            state.repo_slug = "quicksilver-ai/monorepo"
+            consumer_off = os.path.join(work, "consumer-t15i-official")
+            os.makedirs(consumer_off, exist_ok=True)
+            with open(os.path.join(consumer_off, "quickpack.yaml"), "w") as f:
+                f.write(
+                    "package:\n"
+                    "  name: consumer-t15i-official\n"
+                    "  version: 0.1.0\n"
+                    "  license: Apache-2.0\n"
+                    "libs:\n"
+                    "  pkg-prebuilt:\n"
+                    "    source: github\n"
+                    "    repo: quicksilver-ai/monorepo\n"
+                    "    subdir: packages/pkg-prebuilt\n"
+                    "    version: \"^0.1.0\"\n"
+                )
+            off_home = os.path.join(work, "t15i-official-home")
+            os.makedirs(os.path.join(off_home, ".config/qpk/publishers"), exist_ok=True)
+            # Populate decoy publishers/quicksilver-ai.pem to prove official slugs ignore it.
+            shutil.copyfile(t14_pub_pem, os.path.join(off_home, ".config/qpk/publishers/quicksilver-ai.pem"))
+            off_env = base_env.copy()
+            off_env["HOME"] = off_home
+            off_env.pop("XDG_CONFIG_HOME", None)
+            off_env.pop("QPK_RELEASE_KEY_SHA256", None)
+            off_env.pop("QPK_RELEASE_KEY", None)
+            off_env["QUICKPACK_HOME"] = os.path.join(work, "t15i-qpk-home")
+            off_env["GIT_CONFIG_COUNT"] = "1"
+            off_env["GIT_CONFIG_KEY_0"] = f"url.file://{remote_dir}.insteadOf"
+            off_env["GIT_CONFIG_VALUE_0"] = "https://github.com/quicksilver-ai/monorepo.git"
+
+            # 1. Bare + decoy publishers/quicksilver-ai.pem -> refused by compiled-in pin.
+            r_off_bare = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_off, env=off_env, check=False)
+            assert r_off_bare.returncode != 0, r_off_bare.stdout + r_off_bare.stderr
+            assert "does not match pinned" in r_off_bare.stderr, r_off_bare.stderr
+
+            # 2. QPK_RELEASE_KEY_SHA256 on loopback API -> hard-refused in release build.
+            off_env_sha = off_env.copy()
+            off_env_sha["QPK_RELEASE_KEY_SHA256"] = t14_pub_sha
+            r_off_sha = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_off, env=off_env_sha, check=False)
+            assert r_off_sha.returncode != 0, r_off_sha.stdout + r_off_sha.stderr
+            assert "QPK_RELEASE_KEY_SHA256 is disabled in release builds" in r_off_sha.stderr, r_off_sha.stderr
+
+            # 3. QPK_RELEASE_KEY on loopback API -> hard-refused in release build.
+            off_env_key = off_env.copy()
+            off_env_key["QPK_RELEASE_KEY"] = t14_pub_pem
+            r_off_key = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_off, env=off_env_key, check=False)
+            assert r_off_key.returncode != 0, r_off_key.stdout + r_off_key.stderr
+            assert "QPK_RELEASE_KEY is disabled in release builds" in r_off_key.stderr, r_off_key.stderr
+
+            # 4. Spoofed userinfo URL + QPK_RELEASE_KEY_SHA256 -> refused.
+            off_env_spoof = off_env_sha.copy()
+            off_env_spoof["QPK_GITHUB_API_URL"] = f"http://localhost:@127.0.0.1:{port}"
+            r_off_spoof = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=consumer_off, env=off_env_spoof, check=False)
+            assert r_off_spoof.returncode != 0, r_off_spoof.stdout + r_off_spoof.stderr
+        finally:
+            state.repo_slug = orig_slug
+
+        # 5. Third-party repo with QPK_RELEASE_KEY_SHA256 or QPK_RELEASE_KEY -> hard-refused in release build.
+        tp_ov_dir = os.path.join(work, "consumer-t15i-tp-ov")
+        os.makedirs(tp_ov_dir, exist_ok=True)
+        shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(tp_ov_dir, "quickpack.yaml"))
+        tp_ov_sha = t14_env.copy()
+        tp_ov_sha["QPK_RELEASE_KEY_SHA256"] = t14_pub_sha
+        r_tp_sha = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=tp_ov_dir, env=tp_ov_sha, check=False)
+        assert r_tp_sha.returncode != 0 and "QPK_RELEASE_KEY_SHA256 is disabled in release builds" in r_tp_sha.stderr, r_tp_sha.stderr
+        tp_ov_key = t14_env.copy()
+        tp_ov_key["QPK_RELEASE_KEY"] = t14_pub_pem
+        r_tp_key = run_cmd([qpk, "lock", "--endpoint", "cpu"], cwd=tp_ov_dir, env=tp_ov_key, check=False)
+        assert r_tp_key.returncode != 0 and "QPK_RELEASE_KEY is disabled in release builds" in r_tp_key.stderr, r_tp_key.stderr
+        print("PASS T15i (#1641 item 1): released qpk refuses official key bypasses, publishers/quicksilver-ai.pem, and env overrides")
 
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")

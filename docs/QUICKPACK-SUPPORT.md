@@ -50,7 +50,7 @@ The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), a
 
 Verify `release.pem` independently against the pinned `quicksilver-ai/quicksilver` release public key before you trust release assets:
 
-- Public key SPKI DER SHA-256 (pinned in `scripts/install-qpk.sh`): `7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f`
+- Public key SPKI DER SHA-256 (pinned in `packages/quickpack/release-key.sha256` and `scripts/install-qpk.sh`): `7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f`
 - Canonical `release.pem` file SHA-256 (the release asset digest; the 0.6.0 `SHA256SUMS` does not list `release.pem`): `6ea72ddc5dfa88e57007b3ec12f7fa9751f3f1d477056748c5b85249824fcf57`
 
 ```sh
@@ -73,8 +73,7 @@ QPK_RELEASE_KEY=./release.pem bash ./install-qpk.sh --version "$VERSION"
 
 - It checks the SPKI DER SHA-256 of `QPK_RELEASE_KEY` (default `~/.config/qpk/release.pem`) against its pinned fingerprint. Then it verifies `SHA256SUMS.sig`.
 - When `SHA256SUMS` lists `release.pem`, it checks that digest against the trusted key.
-- It verifies the signature and the archive digest before it unpacks anything.
-- `QPK_RELEASE_KEY_SHA256` replaces the pinned fingerprint, but only with `--release-dir` for offline staging rehearsals.
+- It verifies the signature and the archive digest before it unpacks anything, and refuses any runtime `QPK_RELEASE_KEY_SHA256` override or `[test-key]` build of `qpk`.
 - `QPK_INSTALL_DIR` replaces the default install directory, `~/.local/bin`. It must be an absolute path. `qpk` links package commands into the same folder.
 - It adds a line that sources `<install directory>/env` to a shell start file, as `qpk` does for a user install ([PATH and shell start files](QUICKPACK-DESIGN.md#path-and-shell-start-files)). `--no-modify-path` stops this. So does `QPK_NO_MODIFY_PATH` set to any non-empty value except `0`, `false` or `no`.
 - `--from-source` builds from `packages/quickpack` inside the unpacked source archive. It needs the Zig version that the installer names (`zig_version`).
