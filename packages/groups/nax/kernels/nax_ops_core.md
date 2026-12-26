@@ -65,7 +65,7 @@ Params: derived from `HostParamsType` (`m_dim`, `n_dim`, `k_dim`, `swizzle_log`,
 ## Tests
 
 - `packages/groups/nax/test/conformance_tests.zig`: single-owner KGDAG entry presence, `NaxOpsGemmParams` ABI pin, and that no standalone NAX ops Metal file is listed.
-- `src/gpu_tests/fusion_nax_bf16.zig`: 0-ULP parity vs `quickgroup-nax-bf16` and f64 reference.
+- `packages/groups/nax_bf16/test/gpu/fusion_nax_bf16.zig`: 0-ULP parity vs `quickgroup-nax-bf16` and f64 reference.
 - `src/gpu_tests/matmul.zig`: `qs_q4_g64_gemm_nax_smallm_bf16` and `qs_q4_g64_mlx_qmv_nax_bf16` parity vs CPU f64.
 - `src/gpu_tests/kernels.zig`: precompiled Metal 4.0 metallib verification across all modes.
 

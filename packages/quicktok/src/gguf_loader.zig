@@ -75,33 +75,44 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// If `name` matches `<stem>-<5 digits>-of-<5 digits>.gguf` (case-insensitive `.gguf`),
-/// returns the `<stem>` slice; otherwise returns `null`.
-fn ggufShardStem(name: []const u8) ?[]const u8 {
-    // Suffix format: "-00001-of-00004.gguf" -> 20 bytes
-    if (name.len <= 20) return null;
-    const suf = name[name.len - 20 ..];
-    if (suf[0] != '-' or !std.mem.eql(u8, suf[6..10], "-of-")) return null;
-    if (!std.ascii.eqlIgnoreCase(suf[15..20], ".gguf")) return null;
-    for (suf[1..6]) |c| if (!std.ascii.isDigit(c)) return null;
-    for (suf[10..15]) |c| if (!std.ascii.isDigit(c)) return null;
-    return name[0 .. name.len - 20];
-}
+/// The parts of `<stem>-<number>-of-<total>.gguf` (5 digits each, case-insensitive `.gguf`).
+const GgufShard = struct {
+    stem: []const u8,
+    number: []const u8,
+    total: []const u8,
+
+    fn parse(name: []const u8) ?GgufShard {
+        // Suffix format: "-00001-of-00004.gguf" -> 20 bytes
+        if (name.len <= 20) return null;
+        const suf = name[name.len - 20 ..];
+        if (suf[0] != '-' or !std.mem.eql(u8, suf[6..10], "-of-")) return null;
+        if (!std.ascii.eqlIgnoreCase(suf[15..20], ".gguf")) return null;
+        for (suf[1..6]) |c| if (!std.ascii.isDigit(c)) return null;
+        for (suf[10..15]) |c| if (!std.ascii.isDigit(c)) return null;
+        return .{ .stem = name[0 .. name.len - 20], .number = suf[1..6], .total = suf[10..15] };
+    }
+
+    fn sameSplit(a: ?GgufShard, b: ?GgufShard) bool {
+        const x = a orelse return false;
+        const y = b orelse return false;
+        return std.mem.eql(u8, x.stem, y.stem) and std.mem.eql(u8, x.total, y.total);
+    }
+};
 
 /// Deterministically locate the GGUF entry in an anchored model directory.
 /// - Skips directories, hidden dotfiles, and multimodal projector files containing `mmproj`
 ///   anywhere in the name (case-insensitive, e.g. `mmproj-f16.gguf` or `<model>-mmproj-f16.gguf`).
 /// - Accepts `.file`, `.symlink`, and `.other` entries so HF Hub snapshot blob symlinks work.
 /// - When multiple `.gguf` files exist: if they are shards of one split (`<stem>-NNNNN-of-MMMMM.gguf`),
-///   deterministically picks the lexicographically first shard (shard `00001`); otherwise fails closed
-///   with `error.LoadFailed` rather than silently guessing among unrelated `.gguf` files.
+///   picks shard `00001`, which holds the metadata; otherwise fails closed with `error.LoadFailed`
+///   rather than silently guessing among unrelated `.gguf` files.
+/// - A split without shard `00001` is `error.LoadFailed`, and the error names that file.
 pub fn findGgufEntryAlloc(allocator: Allocator, dir_fd: fsopen.Fd) !?[]u8 {
     var it = try fsopen.iterate(allocator, dir_fd);
     defer it.deinit();
 
     var best: ?[]u8 = null;
     errdefer if (best) |b| allocator.free(b);
-    var best_stem: ?[]const u8 = null;
 
     while (try it.next()) |ent| {
         switch (ent.kind) {
@@ -113,10 +124,8 @@ pub fn findGgufEntryAlloc(allocator: Allocator, dir_fd: fsopen.Fd) !?[]u8 {
         if (!std.ascii.eqlIgnoreCase(name[name.len - 5 ..], ".gguf")) continue;
         if (containsIgnoreCase(name, "mmproj")) continue;
 
-        const stem = ggufShardStem(name);
         if (best) |cur| {
-            const same_shard_set = best_stem != null and stem != null and std.mem.eql(u8, best_stem.?, stem.?);
-            if (!same_shard_set) {
+            if (!GgufShard.sameSplit(.parse(cur), .parse(name))) {
                 diag.setFmt("ambiguous model directory: multiple unrelated .gguf files found ('{s}' and '{s}')", .{ cur, name });
                 return error.LoadFailed;
             }
@@ -124,12 +133,15 @@ pub fn findGgufEntryAlloc(allocator: Allocator, dir_fd: fsopen.Fd) !?[]u8 {
                 const dup = try allocator.dupe(u8, name);
                 allocator.free(cur);
                 best = dup;
-                best_stem = ggufShardStem(dup);
             }
         } else {
-            const dup = try allocator.dupe(u8, name);
-            best = dup;
-            best_stem = ggufShardStem(dup);
+            best = try allocator.dupe(u8, name);
+        }
+    }
+    if (GgufShard.parse(best orelse return null)) |shard| {
+        if (!std.mem.eql(u8, shard.number, "00001")) {
+            diag.setFmt("incomplete model: '{s}-00001-of-{s}.gguf' is missing", .{ shard.stem, shard.total });
+            return error.LoadFailed;
         }
     }
     return best;

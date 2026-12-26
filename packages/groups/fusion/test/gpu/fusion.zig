@@ -1,5 +1,5 @@
 //! quickgroup-fusion device-mode smoke and kept NAX fused GEMMs.
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
+//! gpu_tests.zig imports this file.
 
 const std = @import("std");
 const qs = @import("quicksilver");

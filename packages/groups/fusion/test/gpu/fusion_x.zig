@@ -1,5 +1,5 @@
 //! quickgroup-fusion X1-X5 and X8-X16 Metal parity.
-//! New tests go in the matching src/gpu_tests/<area>.zig file.
+//! gpu_tests.zig imports this file.
 
 const std = @import("std");
 const qs = @import("quicksilver");
