@@ -1893,6 +1893,51 @@ def main():
         assert r_tp_key.returncode != 0 and "QPK_RELEASE_KEY is disabled in release builds" in r_tp_key.stderr, r_tp_key.stderr
         print("PASS T15i (#1641 item 1): released qpk refuses official key bypasses, publishers/quicksilver-ai.pem, and env overrides")
 
+        # ── T17 (#1807): GitHub release install honors dep.subdir on supplied closure archives ──
+        pdir_sub = os.path.join(repo_dir, "packages/pkg-sub-closure")
+        pdir_sib = os.path.join(repo_dir, "packages/pkg-sub-sibling")
+        os.makedirs(pdir_sub, exist_ok=True)
+        os.makedirs(pdir_sib, exist_ok=True)
+        with open(os.path.join(pdir_sub, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: pkg-sub-closure\n  version: 0.1.0\n  kind: lib\n  license: Apache-2.0\n")
+        with open(os.path.join(pdir_sub, "sub_data.txt"), "w") as f:
+            f.write("only-pkg-sub-closure\n")
+        with open(os.path.join(pdir_sib, "README.md"), "w") as f:
+            f.write("sibling-must-not-leak\n")
+        run_cmd(["git", "add", "-A"], cwd=repo_dir)
+        run_cmd(["git", "commit", "-m", "add pkg-sub-closure for #1807"], cwd=repo_dir)
+        run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+
+        closure_tar = os.path.join(work, "pkg-sub-closure-0.1.0-source.tar.gz")
+        run_cmd(["git", "archive", "--format=tar.gz", "-o", closure_tar, "HEAD"], cwd=repo_dir)
+        r_pub_sub = run_cmd(
+            [qpk, "publish", "--apply", "--yes", "--package", "pkg-sub-closure", "--source-archive", closure_tar],
+            cwd=repo_dir,
+            env=base_env,
+        )
+        assert "published pkg-sub-closure-v0.1.0" in r_pub_sub.stdout, r_pub_sub.stdout
+
+        c_sub = os.path.join(work, "consumer-t17-subdir")
+        os.makedirs(c_sub, exist_ok=True)
+        with open(os.path.join(c_sub, "quickpack.yaml"), "w") as f:
+            f.write("package:\n  name: consumer-t17\n  version: 0.1.0\n  license: Apache-2.0\n")
+        sub_env = base_env.copy()
+        sub_env["GIT_CONFIG_COUNT"] = "1"
+        sub_env["GIT_CONFIG_KEY_0"] = f"url.file://{remote_dir}.insteadOf"
+        sub_env["GIT_CONFIG_VALUE_0"] = "https://github.com/demo/monorepo.git"
+        r_add_sub = run_cmd(
+            [qpk, "add", "--local", "--endpoint", "cpu", "github:demo/monorepo//packages/pkg-sub-closure@^0.1.0"],
+            cwd=c_sub,
+            env=sub_env,
+        )
+        slot_lib = os.path.join(c_sub, ".quickpack/libs/pkg-sub-closure")
+        assert os.path.isfile(os.path.join(slot_lib, "quickpack.yaml")), f"missing slot quickpack.yaml: {r_add_sub.stderr}"
+        assert os.path.isfile(os.path.join(slot_lib, "sub_data.txt")), "missing sub_data.txt at slot root"
+        assert os.path.isfile(os.path.join(slot_lib, "LICENSE")), "missing preserved root LICENSE"
+        assert not os.path.exists(os.path.join(slot_lib, "packages")), "whole closure root leaked into subdir slot!"
+        assert not os.path.exists(os.path.join(c_sub, ".quickpack/kernels/pkg-sub-closure")), "mis-inferred kind=kernels from repo root!"
+        print("PASS T17 (#1807): GitHub release closure archive honors dep.subdir (extracts subtree, infers kind: lib, strips siblings)")
+
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")
     finally:

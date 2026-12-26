@@ -2399,28 +2399,21 @@ pub fn extractArchiveSubdirInStagingWithLimits(
     staging_parent: []const u8,
     limits: ArchiveLimits,
 ) FetchError![64]u8 {
-    if (!manifest.isSafeSubdir(subdir)) return FetchError.InvalidSubdir;
-    const kind = detectArchiveKind(archive_path) orelse return FetchError.UnsupportedArchive;
-
-    const cwd = std.Io.Dir.cwd();
-
-    // Validate the entire archive before any staging or extraction. A link in
-    // another package may exist, but no member may write through it.
-    try validateArchiveWithLimits(allocator, io, archive_path, kind == .zip, limits);
-    defer pruneEmptyDir(allocator, staging_parent);
-    const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "arc", dep_name);
-    defer allocator.free(stage_dir);
-    defer cwd.deleteTree(io, stage_dir) catch {};
-
-    switch (kind) {
-        .tar_gz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_gz }),
-        .tar_xz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_xz }),
-        .tar_bz2 => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_bz2 }),
-        .tar => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar }),
-        .zip => try tools.runVoid(allocator, io, .zip_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir }),
-    }
-
-    return try extractSubdirClean(allocator, io, stage_dir, subdir, install_rel, dep_name);
+    return extractArchiveInStagingWithLimitsAndEnv(
+        allocator,
+        io,
+        archive_path,
+        subdir,
+        false,
+        install_rel,
+        dep_name,
+        staging_parent,
+        limits,
+        false,
+        false,
+        .{},
+        null,
+    );
 }
 
 fn mapReleaseFetchErr(err: release_fetch.Error) FetchError {
@@ -2509,10 +2502,12 @@ fn extractArchiveRootInStagingWithLimits(
     limits: ArchiveLimits,
     skip_paranoid_scan: bool,
 ) FetchError![64]u8 {
-    return extractArchiveRootInStagingWithLimitsAndEnv(
+    return extractArchiveInStagingWithLimitsAndEnv(
         allocator,
         io,
         archive_path,
+        null,
+        false,
         install_rel,
         dep_name,
         staging_parent,
@@ -2578,10 +2573,12 @@ pub fn extractVerifiedTarballToDirWithLimitsAndDiag(
     tool_env: tools.EnvLookup,
     reject_out: ?*ArchiveRejectKind,
 ) FetchError![64]u8 {
-    return extractArchiveRootInStagingWithLimitsAndEnv(
+    return extractArchiveInStagingWithLimitsAndEnv(
         allocator,
         io,
         archive_path,
+        null,
+        false,
         dest_dir,
         pkg_label,
         staging_parent,
@@ -2593,10 +2590,22 @@ pub fn extractVerifiedTarballToDirWithLimitsAndDiag(
     );
 }
 
-fn extractArchiveRootInStagingWithLimitsAndEnv(
+/// Single archive validation + private-staging extraction owner shared by `url`+`subdir`,
+/// GitHub release installs (both closure archives and package-root archives), D3 `H_src`
+/// hashing, and `qpk publish` verification (#1753, #1807).
+/// When `subdir_opt` is set:
+/// - `allow_package_root_fallback == false` (`url`+`subdir`): strictly requires `<stage>/<subdir>`.
+/// - `allow_package_root_fallback == true` (GitHub release source archive): extracts `<stage>/<subdir>`
+///   via `extractSubdirCleanWithOptions` when present (closure archives like `qpk-source-archive.sh`),
+///   or falls back to archive root only when `<stage>/<subdir>` is absent AND `<stage>/quickpack.yaml`
+///   is a regular file at archive root (auto-built `<commit>:<rel>` source archives); otherwise fails
+///   closed with `SubdirNotFound`.
+pub fn extractArchiveInStagingWithLimitsAndEnv(
     allocator: Allocator,
     io: std.Io,
     archive_path: []const u8,
+    subdir_opt: ?[]const u8,
+    allow_package_root_fallback: bool,
     install_rel: []const u8,
     dep_name: []const u8,
     staging_parent: []const u8,
@@ -2606,11 +2615,14 @@ fn extractArchiveRootInStagingWithLimitsAndEnv(
     tool_env: tools.EnvLookup,
     reject_out: ?*ArchiveRejectKind,
 ) FetchError![64]u8 {
+    if (subdir_opt) |subdir| {
+        if (!manifest.isSafeSubdir(subdir)) return FetchError.InvalidSubdir;
+    }
     const kind = detectArchiveKind(archive_path) orelse return FetchError.UnsupportedArchive;
 
     try validateArchiveWithLimitsAndPolicy(allocator, io, archive_path, kind == .zip, limits, strict_release, tool_env, reject_out);
     defer pruneEmptyDir(allocator, staging_parent);
-    const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "relarc", dep_name);
+    const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, if (subdir_opt != null) "arc" else "relarc", dep_name);
     defer allocator.free(stage_dir);
     defer fsopen.deleteRelTreeBestEffort(allocator, stage_dir);
 
@@ -2620,6 +2632,20 @@ fn extractArchiveRootInStagingWithLimitsAndEnv(
         .tar_bz2 => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_bz2, .env_lookup = tool_env }),
         .tar => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar, .env_lookup = tool_env }),
         .zip => try tools.runVoid(allocator, io, .zip_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .env_lookup = tool_env }),
+    }
+
+    if (subdir_opt) |subdir| {
+        const sub_path = try childPath(allocator, stage_dir, subdir);
+        defer allocator.free(sub_path);
+        const has_subdir = statKindNoFollow(allocator, sub_path) != null;
+        if (has_subdir or !allow_package_root_fallback) {
+            return try extractSubdirClean(allocator, io, stage_dir, subdir, install_rel, dep_name);
+        }
+        const root_manifest = try childPath(allocator, stage_dir, manifest.MANIFEST_FILE);
+        defer allocator.free(root_manifest);
+        if (statKindNoFollow(allocator, root_manifest) != .file) {
+            return FetchError.SubdirNotFound;
+        }
     }
 
     try deleteRelTreeFsopen(allocator, install_rel);
@@ -4128,10 +4154,12 @@ pub fn installDepWithOptions(
                             const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, sel.asset_name });
                             defer allocator.free(archive_file);
                             try downloadVerified(allocator, io, sel.download_url, archive_file, &sel.sha256, options.tool_env);
-                            const extracted_digest = try extractArchiveRootInStagingWithLimitsAndEnv(
+                            const extracted_digest = try extractArchiveInStagingWithLimitsAndEnv(
                                 allocator,
                                 io,
                                 archive_file,
+                                if (sel.is_prebuilt) null else dep.subdir,
+                                !sel.is_prebuilt,
                                 install_rel,
                                 dep.name,
                                 staging_parent,
@@ -4208,10 +4236,12 @@ pub fn installDepWithOptions(
                                     const src_extract = try makeUniqueStagingDirIn(allocator, io, staging_parent, "relsrc", dep.name);
                                     defer allocator.free(src_extract);
                                     defer fsopen.deleteRelTreeBestEffort(allocator, src_extract);
-                                    computed_pre_digest = try extractArchiveRootInStagingWithLimitsAndEnv(
+                                    computed_pre_digest = try extractArchiveInStagingWithLimitsAndEnv(
                                         allocator,
                                         io,
                                         src_file,
+                                        dep.subdir,
+                                        true,
                                         src_extract,
                                         dep.name,
                                         staging_parent,
@@ -11806,7 +11836,7 @@ test "GraphResolver: Bug 4 companion — SemVer range edge whose group tier (a) 
     try std.testing.expectEqualStrings(c1, picked.commit.?);
 }
 
-test "error-path: openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, extractArchiveRootInStagingWithLimits, extractVerifiedTarballToDir, validateArchiveWithLimits, validateArchiveWithLimitsAndEnv, validateMembersWithLimits, verifyFrozenSectionReleasePins" {
+test "error-path: openGenerationWrite, openGenerationRead, recoverProject, reconcileUserScopeFromLiveStore, publishGeneration, runPostPublishStoreMaintenance, extractArchiveInStagingWithLimitsAndEnv, extractArchiveRootInStagingWithLimits, extractVerifiedTarballToDir, validateArchiveWithLimits, validateArchiveWithLimitsAndEnv, validateMembersWithLimits, verifyFrozenSectionReleasePins" {
     const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -11852,6 +11882,9 @@ test "error-path: openGenerationWrite, openGenerationRead, recoverProject, recon
             }
             _ = try recoverProject(a, io_h, .{}, null);
             _ = try reconcileUserScopeFromLiveStore(a, io_h, .{}, null, false);
+            if (extractArchiveInStagingWithLimitsAndEnv(a, io_h, "missing.unknown", "packages/demo", true, "out", "demo", ".staging", .{}, false, false, .{}, null)) |_| {} else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
             if (extractArchiveRootInStagingWithLimits(a, io_h, "missing.unknown", "out", "demo", ".staging", .{}, false)) |_| {} else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }

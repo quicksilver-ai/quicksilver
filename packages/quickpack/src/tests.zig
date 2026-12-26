@@ -1223,6 +1223,130 @@ test "quickpack.monorepo: default archive limits install repositories above 4096
     );
     _ = try tmp.dir.statFile(std.testing.io, "dest/f4199", .{});
 
+    // #1807: unified extractArchiveInStagingWithLimitsAndEnv extracts <subdir> from a
+    // closure archive (preserving root LICENSE, stripping siblings), falls back to archive
+    // root only for package-root auto-built archives, and fails closed when neither exists.
+    {
+        try tmp.dir.createDirPath(std.testing.io, "rel-closure/packages/pkg-a");
+        try tmp.dir.createDirPath(std.testing.io, "rel-closure/packages/other");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rel-closure/LICENSE", .data = "Apache-2.0\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rel-closure/quickpack.yaml", .data = "package:\n  name: repo-root\n  version: 0.1.0\n  license: Apache-2.0\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rel-closure/packages/pkg-a/quickpack.yaml", .data = "package:\n  name: pkg-a\n  version: 1.0.0\n  kind: lib\n  license: Apache-2.0\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rel-closure/packages/pkg-a/data.txt", .data = "hello-a\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rel-closure/packages/other/secret.txt", .data = "sibling\n" });
+        const closure_arc = try std.fmt.allocPrint(alloc, "{s}/rel-closure.tar.gz", .{root});
+        defer alloc.free(closure_arc);
+        const closure_src = try std.fmt.allocPrint(alloc, "{s}/rel-closure", .{root});
+        defer alloc.free(closure_src);
+        var tc = try std.process.spawn(std.testing.io, .{
+            .argv = &.{ "tar", "-czf", closure_arc, "-C", closure_src, "." },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        try std.testing.expect(switch (try tc.wait(std.testing.io)) {
+            .exited => |c| c == 0,
+            else => false,
+        });
+        const closure_dest = try std.fmt.allocPrint(alloc, "{s}/rel-closure-dest", .{root});
+        defer alloc.free(closure_dest);
+        _ = try fetcher.extractArchiveInStagingWithLimitsAndEnv(
+            alloc,
+            std.testing.io,
+            closure_arc,
+            "packages/pkg-a",
+            true,
+            closure_dest,
+            "pkg-a",
+            staged_parent,
+            .{},
+            false,
+            false,
+            .{},
+            null,
+        );
+        _ = try tmp.dir.statFile(std.testing.io, "rel-closure-dest/quickpack.yaml", .{});
+        _ = try tmp.dir.statFile(std.testing.io, "rel-closure-dest/data.txt", .{});
+        _ = try tmp.dir.statFile(std.testing.io, "rel-closure-dest/LICENSE", .{});
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "rel-closure-dest/packages/other/secret.txt", .{}));
+
+        // Auto-built package-root archive (quickpack.yaml at root, no nested packages/pkg-a/) succeeds.
+        try tmp.dir.createDirPath(std.testing.io, "rel-root");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rel-root/LICENSE", .data = "Apache-2.0\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rel-root/quickpack.yaml", .data = "package:\n  name: pkg-a\n  version: 1.0.0\n  kind: lib\n  license: Apache-2.0\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rel-root/data.txt", .data = "hello-a\n" });
+        const root_arc = try std.fmt.allocPrint(alloc, "{s}/rel-root.tar.gz", .{root});
+        defer alloc.free(root_arc);
+        const root_src = try std.fmt.allocPrint(alloc, "{s}/rel-root", .{root});
+        defer alloc.free(root_src);
+        var tr = try std.process.spawn(std.testing.io, .{
+            .argv = &.{ "tar", "-czf", root_arc, "-C", root_src, "." },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        try std.testing.expect(switch (try tr.wait(std.testing.io)) {
+            .exited => |c| c == 0,
+            else => false,
+        });
+        const root_dest = try std.fmt.allocPrint(alloc, "{s}/rel-root-dest", .{root});
+        defer alloc.free(root_dest);
+        _ = try fetcher.extractArchiveInStagingWithLimitsAndEnv(
+            alloc,
+            std.testing.io,
+            root_arc,
+            "packages/pkg-a",
+            true,
+            root_dest,
+            "pkg-a",
+            staged_parent,
+            .{},
+            false,
+            false,
+            .{},
+            null,
+        );
+        _ = try tmp.dir.statFile(std.testing.io, "rel-root-dest/data.txt", .{});
+
+        // Archive with neither <subdir> nor root quickpack.yaml fails closed with SubdirNotFound.
+        try tmp.dir.createDirPath(std.testing.io, "rel-empty");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rel-empty/README.md", .data = "no manifest\n" });
+        const bad_arc = try std.fmt.allocPrint(alloc, "{s}/rel-empty.tar.gz", .{root});
+        defer alloc.free(bad_arc);
+        const bad_src = try std.fmt.allocPrint(alloc, "{s}/rel-empty", .{root});
+        defer alloc.free(bad_src);
+        var tb = try std.process.spawn(std.testing.io, .{
+            .argv = &.{ "tar", "-czf", bad_arc, "-C", bad_src, "." },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        try std.testing.expect(switch (try tb.wait(std.testing.io)) {
+            .exited => |c| c == 0,
+            else => false,
+        });
+        const bad_dest = try std.fmt.allocPrint(alloc, "{s}/rel-empty-dest", .{root});
+        defer alloc.free(bad_dest);
+        try std.testing.expectError(
+            fetcher.FetchError.SubdirNotFound,
+            fetcher.extractArchiveInStagingWithLimitsAndEnv(
+                alloc,
+                std.testing.io,
+                bad_arc,
+                "packages/pkg-a",
+                true,
+                bad_dest,
+                "pkg-a",
+                staged_parent,
+                .{},
+                false,
+                false,
+                .{},
+                null,
+            ),
+        );
+    }
+
     // An explicit manifest override of the defaults is validated and recorded in the lock.
     const digest = try fetcher.sha256Path(alloc, dest);
     var lf = manifest.Lockfile.init(alloc);
