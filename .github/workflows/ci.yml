@@ -626,6 +626,8 @@ jobs:
         run: |
           scripts/ci/run-test scripts/test-package-qpk.sh
           scripts/ci/run-test scripts/test-package-qpk.sh --native
+          scripts/ci/run-test scripts/test-package-quickmetal.sh
+          scripts/ci/run-test scripts/test-package-quickmetal.sh --native
           (cd packages/quickdevice && zig build test cli --cache-dir "$RUNNER_TEMP/quickdevice-zig-cache" --test-timeout 30m && python3 test-selection.py)
           scripts/ci/run-test scripts/test-qpk-device-profile.sh
           scripts/ci/run-test packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"
