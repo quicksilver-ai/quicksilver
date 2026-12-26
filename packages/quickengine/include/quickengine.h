@@ -380,7 +380,10 @@ typedef struct QsEngine {
     uint32_t size;
     uint32_t version;
 
-    /* required lifecycle */
+    /* required lifecycle
+       A process runs one model at a time (#1627). While a model is open, `open` returns NULL with a refusal in `out` and
+       changes nothing; after `close` returns, the next one can open. A drafter that `open` loads is part of the model.
+       An engine library sees only its own models, so a program must not open models in two of them at once. */
     bool (*probe)(QsStr model_dir, QsStr config_json, QsVerdict* out);
     QsVerdict (*load_bytes)(const QsOpen* o, uint64_t* bytes);
     void* (*open)(const QsOpen* o, QsInfo* info, QsVerdict* out);

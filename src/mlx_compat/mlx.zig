@@ -684,6 +684,8 @@ pub fn failOpErr(op: []const u8, err: anyerror, arrs: []const mlx_array) c_int {
         }
         return failOp(op, cause, arrs);
     }
+    if (err == error.ElementLimitExceeded) if (root.op_contract.takeLimitRefusal()) |r|
+        return failOpFmt(op, arrs, "an array has {d} elements or reaches that far, but the kernel can index only {d}", .{ r.count, r.limit });
     return failOp(op, @errorName(err), arrs);
 }
 
@@ -6020,7 +6022,7 @@ fn writeElemFromF64(dst_ptr: [*]u8, idx: usize, dt: ext.DType, v: f64) void {
         .uint64 => std.mem.writeInt(u64, dst_ptr[idx * 8 ..][0..8], safeFloatToInt(u64, v), .little),
         .int64 => std.mem.writeInt(i64, dst_ptr[idx * 8 ..][0..8], @bitCast(i64_bits), .little),
         .float16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little),
-        .bfloat16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], ext.types.f32ToBf16(@floatCast(v)), .little),
+        .bfloat16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], stockHostBf16(@floatCast(v)), .little),
         .float32 => std.mem.writeInt(u32, dst_ptr[idx * 4 ..][0..4], @bitCast(@as(f32, @floatCast(v))), .little),
     }
 }
@@ -14619,9 +14621,7 @@ pub fn mlx_slice_update_inplace(
         }
     };
     const est_threads: u32 = @intCast(@min(total_elems, std.math.maxInt(u32)));
-    encodeOpImpl(false, false, &.{upd}, &.{dst_box}, &.{}, &.{}, est_threads, RunnerInplace.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), (dst_box.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), out_byte_off, slice_dims, slice_out_strides, plan }) catch {
-        return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
-    };
+    encodeOpImpl(false, false, &.{upd}, &.{dst_box}, &.{}, &.{}, est_threads, RunnerInplace.run, .{ (upd.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), (dst_box.gpuTensor() catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update })), out_byte_off, slice_dims, slice_out_strides, plan }) catch |err_val| return failOpErr("mlx_slice_update_inplace", err_val, &.{ dst, update });
     return 0;
 }
 
@@ -15665,9 +15665,9 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                 }
             };
             const out = allocExactGpuBox(out_dims[0..nd], out_dt) catch |err_val| return failOpErr("mlx_concatenate_axis", err_val, &.{});
-            encodeOp(in_boxes[0..n_active], &.{out}, RunnerExact.run, .{ in_tensors[0..n_active], out.outputTensor(), nd, ax }) catch {
+            encodeOp(in_boxes[0..n_active], &.{out}, RunnerExact.run, .{ in_tensors[0..n_active], out.outputTensor(), nd, ax }) catch |err_val| {
                 out.release();
-                return failOp("mlx_concatenate_axis", "invalid argument", &.{});
+                return failOpErr("mlx_concatenate_axis", err_val, &.{});
             };
             assignResult(res, out);
             return 0;
@@ -16405,8 +16405,6 @@ fn fillBitsFromF64(dt: ext.DType, val_f64: f64) u64 {
 }
 
 fn makeLazyFillBoxScalar(dims: []const i32, src_dt: ext.DType, dt: ext.DType, bits: u64) ext.Error!*ArrayBox {
-    const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
-    _ = std.math.cast(u32, tmp_t.elemCount()) orelse return ext.Error.InvalidShape;
     const spec = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
     errdefer std.heap.c_allocator.destroy(spec);
     spec.* = .{ .op = .{ .fill = .{ .src_dt = src_dt, .bits = bits } } };
@@ -17870,9 +17868,9 @@ fn arangeScalars(dt: ext.DType, start: f64, step: f64) [2]u64 {
         },
         .bfloat16 => blk: {
             // MLX's host bfloat16_t converts from float and subtracts in float.
-            const s = ext.bf16ToF32(ext.f32ToBf16(@floatCast(start)));
-            const n = ext.bf16ToF32(ext.f32ToBf16(@floatCast(next)));
-            break :blk .{ ext.f32ToBf16(s), ext.f32ToBf16(n - s) };
+            const s = ext.bf16ToF32(stockHostBf16(@floatCast(start)));
+            const n = ext.bf16ToF32(stockHostBf16(@floatCast(next)));
+            break :blk .{ stockHostBf16(s), stockHostBf16(n - s) };
         },
         // The integer kernels read the low bytes, so wrapping in 64 bits matches the
         // subtraction in the output dtype.
@@ -17881,6 +17879,21 @@ fn arangeScalars(dt: ext.DType, start: f64, step: f64) [2]u64 {
             break :blk .{ s, stockIntCast(dt, next) -% s };
         },
     };
+}
+
+/// The bits of stock's host scalar `array(v, dtype)`, zero-extended to 8 bytes.
+fn stockScalarBits(dt: ext.DType, v: f32) u64 {
+    return switch (dt) {
+        .bool_ => @intFromBool(v != 0),
+        .float32 => @as(u32, @bitCast(v)), // no f64 step: it would quiet a signaling NaN
+        else => arangeScalars(dt, v, 0)[0],
+    };
+}
+
+/// Stock's host `bfloat16_t(float)` (types/bf16.h): every NaN becomes 0x7FC0. Metal's cast, `f32ToBf16`, keeps the sign
+/// and the high payload bits.
+fn stockHostBf16(v: f32) u16 {
+    return if (std.math.isNan(v)) 0x7fc0 else ext.f32ToBf16(v);
 }
 
 /// static_cast<T>(double) as stock's arm64 build runs it: int64 and uint64 saturate in 64 bits,
@@ -32368,7 +32381,7 @@ fn floatScalar(v: f64, dt: ext.DType) mlx_array {
     const empty_sh = [_]c_int{};
     return switch (dt) {
         .bfloat16 => blk: {
-            const bits: u16 = ext.types.f32ToBf16(@floatCast(v));
+            const bits: u16 = stockHostBf16(@floatCast(v));
             break :blk mlx_array_new_data(@ptrCast(&bits), &empty_sh, 0, .bfloat16);
         },
         .float16 => blk: {
@@ -34015,12 +34028,16 @@ pub fn mlx_fast_metal_kernel_apply(
             var out_ts: [16]ext.Tensor = undefined;
             for (out_bs, 0..) |ob, i| out_ts[i] = ob.outputTensor();
             const outs = out_ts[0..out_bs.len];
-            if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) {
-                if (init_v) |v| for (outs) |o| {
-                    if (o.elemCount() > 0) try root.ops.fillAny(ctx.dev, &ctx.pipelines, enc, o, v);
-                };
-                return;
-            }
+            // Stock casts the init value to the output dtype on the host, then fills with the copy kernel of that dtype
+            // (`metal/custom_kernel.cpp:24-28`).
+            if (init_v) |v| for (outs) |o| {
+                const total = o.elemCount();
+                if (total == 0) continue;
+                const plan = try stock_copy.planCopy(o.dtype, o.dtype, o.shape[0..o.ndim], &.{}, &.{}, 1, total, .Scalar, false);
+                try stock_copy.encodeFillScalar(ctx, enc, stockScalarBits(o.dtype, v), o, &plan);
+            };
+            if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) return;
+            if (init_v != null and enc.raw != null) enc.memoryBarrierBuffers();
             return ext.custom_kernel.dispatchPsoRwNamed(
                 ctx.dev,
                 &ctx.pipelines,
@@ -34031,7 +34048,7 @@ pub fn mlx_fast_metal_kernel_apply(
                 outs,
                 grid,
                 tg,
-                init_v,
+                null,
                 in_names,
             );
         }
