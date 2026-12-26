@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Test runner of the GPU suite: Zig 0.17.1's `lib/compiler/test_runner.zig` without fuzzing, and
 //! with one call before each test. All GPU tests run in one process, so what an earlier test left
-//! there is dropped first (`qs_gpu_test_before_each` in `src/gpu_tests/common.zig`).
+//! there is dropped first (`qs_gpu_test_before_each` in `src/gpu_tests/runtime.zig`).
 //!
 //! `zig build` drives it with `--listen=-`; started by hand it runs every test and prints the names.
 

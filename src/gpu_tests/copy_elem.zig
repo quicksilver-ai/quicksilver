@@ -4298,9 +4298,7 @@ test "gpu: #1666 a hadamard transform of more than 2^31 elements is refused, not
     var l = try Large.init(13);
     defer l.deinit();
     try std.testing.expectEqual(null, try hadamardFirstWrong(l.s, 1 << 21));
-    // The first error stays until it is taken, so drop one that an earlier test left.
     var buf: [1024]u8 = undefined;
-    _ = m.takeError(&buf);
     if (hadamardFirstWrong(l.s, (1 << 21) + 8)) |wrong| {
         std.debug.print("first wrong element: {any}\n", .{wrong});
         return error.NotRefused;
