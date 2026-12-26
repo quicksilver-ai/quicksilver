@@ -11,6 +11,7 @@
         "kernel_abi.zig",
         "math_mode_args.zig",
         "math-mode-args.tsv",
+        "nonfinite_splice.zig",
         "qs_smoke_abi.zig",
         "shared_abi.zig",
         "smoke_msl.zig",
@@ -21,5 +22,6 @@
     .dependencies = .{
         .op_contract = .{ .path = "../../../src/op_contract" },
         .qsyaml = .{ .path = "../../qsyaml" },
+        .qs_nonfinite = .{ .path = "../../../src/metal" },
     },
 }

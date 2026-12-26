@@ -55,6 +55,7 @@ KERNEL_TIMEOUT_SEC="60"
 PREFLIGHT_ONLY=0
 BUILD_BUNDLE_DIR=""
 PREBUILT_DIR=""
+kernel_h_path=""
 
 REQUIRED_BUNDLE_FILES=(
     "run-rdna-hsa-parity.sh"
@@ -181,6 +182,7 @@ parse_args() {
             --kernel-timeout-sec) require_arg "$#" "${2:-}"; KERNEL_TIMEOUT_SEC="$2"; shift 2 ;;
             --out-dir) require_arg "$#" "${2:-}"; OUT_DIR="$2"; shift 2 ;;
             --log-file) require_arg "$#" "${2:-}"; LOG_FILE="$2"; shift 2 ;;
+            --qs-kernel-h) require_arg "$#" "${2:-}"; kernel_h_path="$2"; shift 2 ;;
             --preflight-only) PREFLIGHT_ONLY=1; shift ;;
             *) usage ;;
         esac
@@ -254,7 +256,7 @@ parse_args() {
     PREFLIGHT_FILE="${OUT_DIR}/preflight.txt"
     SUMMARY_LOG="${OUT_DIR}/summary.log"
 
-    INC_DIR="${ROOT_DIR}/packages/groups/common/include"
+    RAW_COMMON_INC_DIR="${ROOT_DIR}/packages/groups/common/include"
     SAMP_TOPK_SRC="${ROOT_DIR}/packages/groups/rdna_sampling/kernels/${CHIP}/qsa_samp_topk.s"
     Q8_SRC="${ROOT_DIR}/packages/groups/formats/kernels/qs_formats_quant.qk.hpp"
     ATTN_TOPK_SRC="${ROOT_DIR}/packages/groups/rdna_attn/kernels/${CHIP}/qsa_topk.s"
@@ -511,11 +513,43 @@ build_batch_hsacos() {
     # shellcheck disable=SC2206
     precise_mm_flags=($mm_raw)
 
+    # Resolve the single-owner flattened `qs_kernel.h` artifact (never read raw disk `qs_kernel.h`).
+    local flat_qs_hdr=""
+    if [ -n "$kernel_h_path" ]; then
+        if [ ! -r "$kernel_h_path" ]; then
+            echo "[run-rdna-hsa-parity] ERROR: --qs-kernel-h file missing or unreadable: ${kernel_h_path}" >&2
+            exit 1
+        fi
+        flat_qs_hdr="$kernel_h_path"
+    elif [ -r "${ROOT_DIR}/zig-out/include/qs_kernel.h" ]; then
+        flat_qs_hdr="${ROOT_DIR}/zig-out/include/qs_kernel.h"
+    elif [ -f "${ROOT_DIR}/build.zig" ] && command -v "${ZIG_BIN:-zig}" >/dev/null 2>&1; then
+        (cd "$ROOT_DIR" && "${ZIG_BIN:-zig}" build qs-kernel-h -Dprecompile-metal=false)
+        flat_qs_hdr="${ROOT_DIR}/zig-out/include/qs_kernel.h"
+    else
+        echo "[run-rdna-hsa-parity] ERROR: flattened qs_kernel.h artifact missing; pass --qs-kernel-h <path> or run 'zig build qs-kernel-h'" >&2
+        exit 1
+    fi
+    if grep -Fq '#include "qs_nonfinite.h"' "$flat_qs_hdr"; then
+        echo "[run-rdna-hsa-parity] ERROR: qs_kernel.h artifact is unflattened: ${flat_qs_hdr}" >&2
+        exit 1
+    fi
+    local staged_inc_dir="${target_dir}/inc"
+    mkdir -p "$staged_inc_dir"
+    local aux aux_base
+    for aux in "${RAW_COMMON_INC_DIR}"/*; do
+        [ -f "$aux" ] || continue
+        aux_base="$(basename "$aux")"
+        [ "$aux_base" = "qs_kernel.h" ] && continue
+        cp "$aux" "${staged_inc_dir}/${aux_base}"
+    done
+    cp "$flat_qs_hdr" "${staged_inc_dir}/qs_kernel.h"
+
     "$CLANG_CXX" -x hip --offload-arch="$CHIP" -mcode-object-version=6 \
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
         -cuid=0000000000000000 \
         -std=c++14 -O2 "${precise_mm_flags[@]}" \
-        -I"$INC_DIR" "$Q8_SRC" -o "${target_dir}/q8.hsaco"
+        -I"$staged_inc_dir" "$Q8_SRC" -o "${target_dir}/q8.hsaco"
 
     Q8_WRONG_SRC="${target_dir}/qs_formats_quant_wrong.qk.hpp"
     sed 's/hdr\[1\] = qs_q8_1_f32_compute_sum(sc\.d, ssum\[0\]);/hdr[1] = 0.0f;/' "$Q8_SRC" > "$Q8_WRONG_SRC"
@@ -527,7 +561,7 @@ build_batch_hsacos() {
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
         -cuid=0000000000000000 \
         -std=c++14 -O2 "${precise_mm_flags[@]}" \
-        -I"$INC_DIR" -I"${ROOT_DIR}/packages/groups/formats/kernels" "$Q8_WRONG_SRC" -o "${target_dir}/q8_wrong.hsaco"
+        -I"$staged_inc_dir" -I"${ROOT_DIR}/packages/groups/formats/kernels" "$Q8_WRONG_SRC" -o "${target_dir}/q8_wrong.hsaco"
     Q8_WRONG_SHA="$(file_sha256 "${target_dir}/q8_wrong.hsaco")"
 
     # 3. Assemble k_qsa_topk (real + 1-instruction planted wrong copy omitting OKEY negative-float inversion).

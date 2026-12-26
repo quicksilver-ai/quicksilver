@@ -1,0 +1,13 @@
+.{
+    .name = .qs_nonfinite,
+    .version = "0.1.0",
+    .fingerprint = 0xdfd9d9b9627594c,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig.zon",
+        "nonfinite_lint.zig",
+        "qs_nonfinite.h",
+        "qs_nonfinite_host_test.cpp",
+    },
+    .dependencies = .{},
+}

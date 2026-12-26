@@ -1348,10 +1348,16 @@ SH
     fi
   fi
   KG_FIX="$TMP/kg-aot-verify-owner"
-  mkdir -p "$KG_FIX/scripts/ci" "$KG_FIX/packages/groups/common"
+  mkdir -p "$KG_FIX/scripts/ci" "$KG_FIX/packages/groups/common/include"
   cp "$ROOT/scripts/check-kernel-groups-aot.sh" "$KG_FIX/scripts/check-kernel-groups-aot.sh"
   cp "$ROOT/scripts/ci/test-lib.sh" "$KG_FIX/scripts/ci/test-lib.sh"
-  cp -R "$ROOT/packages/groups/common/include" "$KG_FIX/packages/groups/common/include"
+  for aux in "$ROOT"/packages/groups/common/include/*; do
+    [ -f "$aux" ] || continue
+    [ "$(basename "$aux")" = "qs_kernel.h" ] && continue
+    cp "$aux" "$KG_FIX/packages/groups/common/include/"
+  done
+  KG_FLAT_HDR="$TMP/kg-flat-qs_kernel.h"
+  printf '// mock flattened qs_kernel.h for F07n\n' > "$KG_FLAT_HDR"
   cp "$ROOT/packages/groups/common/math-mode-args.tsv" "$KG_FIX/packages/groups/common/math-mode-args.tsv"
   KG_VTOOLS="$TMP/kg-verify-tools"
   KG_DEV="$TMP/kg-verify-dev"
@@ -1433,7 +1439,7 @@ exit 99
 SH
   chmod 755 "$KG_VTOOLS/metal" "$KG_VTOOLS/metallib" "$KG_FIX/scripts/ci/fetch-pinned.sh" "$KG_POISON/xcrun"
   rc7n=0
-  out7n="$(PATH="$KG_POISON:/usr/bin:/bin" /bin/bash "$ROOT/scripts/ci/run-test" "$KG_FIX/scripts/check-kernel-groups-aot.sh" --metal --validator "$KG_VAL_BIN" 2>&1)" || rc7n=$?
+  out7n="$(PATH="$KG_POISON:/usr/bin:/bin" /bin/bash "$ROOT/scripts/ci/run-test" "$KG_FIX/scripts/check-kernel-groups-aot.sh" --metal --validator "$KG_VAL_BIN" --qs-kernel-h "$KG_FLAT_HDR" 2>&1)" || rc7n=$?
   if [ "$rc7n" -eq 0 ] && [ -f "$KG_V_USED" ] && [ ! -e "$KG_X_USED" ] && grep -Fq -- "-isysroot $KG_SDK" "$KG_V_ARGV"; then
     pass "F07n check-kernel-groups-aot.sh --metal uses tools from fetch-pinned.sh --verify via qs-kg-validate, passes -isysroot, and never calls PATH xcrun"
   else
@@ -1449,7 +1455,7 @@ SH
     rm -f "$KG_V_USED"
     rc_bad=0
     out_bad="$(MOCK_VERIFY_RAW="$b_raw" PATH="$KG_POISON:/usr/bin:/bin" \
-      /bin/bash "$ROOT/scripts/ci/run-test" "$KG_FIX/scripts/check-kernel-groups-aot.sh" --metal --validator "$KG_VAL_BIN" 2>&1)" || rc_bad=$?
+      /bin/bash "$ROOT/scripts/ci/run-test" "$KG_FIX/scripts/check-kernel-groups-aot.sh" --metal --validator "$KG_VAL_BIN" --qs-kernel-h "$KG_FLAT_HDR" 2>&1)" || rc_bad=$?
     if [ "$rc_bad" -eq 0 ] || [ -e "$KG_V_USED" ] || ! grep -Fq "mode=parse-verify error=${b_err}" <<< "$out_bad"; then
       kg_bad_failed="${kg_bad_failed}${b_label}(rc=${rc_bad},want=${b_err}) "
     fi
