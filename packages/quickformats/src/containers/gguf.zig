@@ -492,7 +492,9 @@ pub const GgufFile = struct {
         if (kv_count_u64 > reader.remaining() / 12) {
             return if (capped_by_limit) error.MetadataLimitExceeded else error.TruncatedFile;
         }
-        if (check_tensors and tensor_count_u64 > buf.len / 24) return error.TruncatedFile;
+        // Use the uncapped full-buffer remaining length so metadata byte caps do not falsely
+        // reject tensor tables that live past `max_metadata_bytes`.
+        if (check_tensors and tensor_count_u64 > (buf.len - reader.pos) / 24) return error.TruncatedFile;
         const tensor_count: usize = if (check_tensors) @intCast(tensor_count_u64) else 0;
         const kv_count: usize = @intCast(kv_count_u64);
 

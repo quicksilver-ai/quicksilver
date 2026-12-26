@@ -2517,28 +2517,48 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
         // 6. Known GGUF converter behavior: CONTROL (3) tokens (such as Qwen FIM tokens upgraded by
         //    convert_hf_to_gguf.py) map to special=true (blocked in .assistant spans and omitted by
         //    skip_special_tokens=true), while USER_DEFINED (4) tokens (e.g. <think>) stay special=false.
-        //    Also verify explicit `tokenizer.ggml.normalizer.nfc = false` is honored.
+        //    Also verify explicit `tokenizer.ggml.normalizer.nfc` (emitted by llama.cpp gguf-py)
+        //    changes NFC encoding of NFD "e\u{0301}" vs NFC "\u{00E9}" in both directions.
         {
-            var wf = quickformats.GgufWriter.init(gpa);
-            defer wf.deinit();
-            try wf.addMetadataString("tokenizer.ggml.model", "gpt2");
-            try wf.addMetadataString("tokenizer.ggml.pre", "qwen2");
-            try wf.addMetadataBool("tokenizer.ggml.normalizer.nfc", false);
-            try wf.addMetadataStringArray("tokenizer.ggml.tokens", &.{
+            const nfc_tokens = [_][]const u8{
                 "<", "|", "f", "i", "m", ">", "h", "e",
                 "<|fim_prefix|>", "<think>",
-            });
-            try wf.addMetadataI32Array("tokenizer.ggml.token_type", &.{
+                // ByteLevel single-byte tokens for UTF-8 of U+00E9 (0xC3 0xA9) and U+0301 (0xCC 0x81).
+                "\u{00C3}", "\u{00A9}", "\u{00CC}", "\u{0123}",
+            };
+            const nfc_types = [_]i32{
                 1, 1, 1, 1, 1, 1, 1, 1,
                 3, 4,
-            });
-            try wf.addMetadataStringArray("tokenizer.ggml.merges", &.{});
-            try wf.addMetadataString("tokenizer.chat_template", "{% for m in messages %}{{ m.content }}{% endfor %}");
-            const fim_bytes = try wf.toBytes(gpa);
+                1, 1, 1, 1,
+            };
+            const buildNfcGguf = struct {
+                fn run(a: std.mem.Allocator, pre: []const u8, nfc_opt: ?bool) ![]u8 {
+                    var wf = quickformats.GgufWriter.init(a);
+                    defer wf.deinit();
+                    try wf.addMetadataString("tokenizer.ggml.model", "gpt2");
+                    try wf.addMetadataString("tokenizer.ggml.pre", pre);
+                    if (nfc_opt) |v| try wf.addMetadataBool("tokenizer.ggml.normalizer.nfc", v);
+                    try wf.addMetadataStringArray("tokenizer.ggml.tokens", &nfc_tokens);
+                    try wf.addMetadataI32Array("tokenizer.ggml.token_type", &nfc_types);
+                    try wf.addMetadataStringArray("tokenizer.ggml.merges", &.{});
+                    try wf.addMetadataString("tokenizer.chat_template", "{% for m in messages %}{{ m.content }}{% endfor %}");
+                    return wf.toBytes(a);
+                }
+            }.run;
+
+            const fim_bytes = try buildNfcGguf(gpa, "qwen2", false);
             defer gpa.free(fim_bytes);
+            const qwen_default_bytes = try buildNfcGguf(gpa, "qwen2", null);
+            defer gpa.free(qwen_default_bytes);
+            const smollm_nfc_bytes = try buildNfcGguf(gpa, "smollm", true);
+            defer gpa.free(smollm_nfc_bytes);
 
             var tok_f = try qt.Tokenizer.openGgufBytes(io, gpa, fim_bytes);
             defer tok_f.deinit();
+            var tok_q_def = try qt.Tokenizer.openGgufBytes(io, gpa, qwen_default_bytes);
+            defer tok_q_def.deinit();
+            var tok_s_nfc = try qt.Tokenizer.openGgufBytes(io, gpa, smollm_nfc_bytes);
+            defer tok_s_nfc.deinit();
             var tpl_f = try qt.Template.openGgufBytes(gpa, fim_bytes, null);
             defer tpl_f.deinit();
 
@@ -2561,6 +2581,30 @@ test "quicktok (#1661): openModelDir GGUF discovery, HF precedence, and fail-clo
             const dec_keep = try tok_f.decodeAlloc(gpa, &.{ 9, 6, 3, 8 }, false);
             defer gpa.free(dec_keep);
             try std.testing.expectEqualStrings("<think>hi<|fim_prefix|>", dec_keep);
+
+            // Behavioral NFC assertion: NFD "e\u{0301}" (0x65 0xCC 0x81 -> [7, 12, 13]) vs
+            // NFC "\u{00E9}" (0xC3 0xA9 -> [10, 11]).
+            const enc_opts: qt.EncodeOptions = .{ .add_special_tokens = false, .encode_special_tokens = false };
+            const nfd_q_def = try tok_q_def.encodeAlloc(gpa, "e\u{0301}", enc_opts);
+            defer gpa.free(nfd_q_def);
+            const nfc_q_def = try tok_q_def.encodeAlloc(gpa, "\u{00E9}", enc_opts);
+            defer gpa.free(nfc_q_def);
+            // Default qwen2 enables NFC -> NFD collapses to NFC [10, 11].
+            try std.testing.expectEqualSlices(u32, &.{ 10, 11 }, nfc_q_def);
+            try std.testing.expectEqualSlices(u32, nfc_q_def, nfd_q_def);
+
+            // Explicit normalizer.nfc = false disables NFC on qwen2 -> NFD stays [7, 12, 13].
+            const nfd_q_off = try tok_f.encodeAlloc(gpa, "e\u{0301}", enc_opts);
+            defer gpa.free(nfd_q_off);
+            const nfc_q_off = try tok_f.encodeAlloc(gpa, "\u{00E9}", enc_opts);
+            defer gpa.free(nfc_q_off);
+            try std.testing.expectEqualSlices(u32, &.{ 10, 11 }, nfc_q_off);
+            try std.testing.expectEqualSlices(u32, &.{ 7, 12, 13 }, nfd_q_off);
+
+            // Explicit normalizer.nfc = true enables NFC on smollm (whose default is false).
+            const nfd_s_on = try tok_s_nfc.encodeAlloc(gpa, "e\u{0301}", enc_opts);
+            defer gpa.free(nfd_s_on);
+            try std.testing.expectEqualSlices(u32, &.{ 10, 11 }, nfd_s_on);
         }
     }
 }
