@@ -11,7 +11,6 @@ pub const rows = [_]Row{
         .added_by = "#856",
         .scope = &.{
             "src/gpu_tests/",
-            "packages/groups/qwen4/src/",
             "src/metal_plugin_e2e_test.zig",
         },
         .owners = &.{
@@ -191,7 +190,7 @@ test "live row TO-1: bans raw operand constructors, aliases, and ad-hoc RNGs in 
         .{ .path = "src/gpu_tests/runtime.zig", .name = "mlx_array_new_data", .src = "test \"unallowlisted new runtime test\" { _ = m.mlx_array_new_data(); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_new_data_managed", .src = "test \"k\" { _ = m.mlx_array_new_data_managed(); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_new_data_managed_payload", .src = "test \"k\" { _ = m.mlx_array_new_data_managed_payload(); }\n" },
-        .{ .path = "packages/groups/qwen4/src/tests_parity.zig", .name = "mlx_array_new_float", .src = "test \"k\" { _ = m.mlx_array_new_float(1.0); }\n" },
+        .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_new_float", .src = "test \"k\" { _ = m.mlx_array_new_float(1.0); }\n" },
         .{ .path = "src/gpu_tests/sdpa.zig", .name = "mlx_array_new_float32", .src = "test \"k\" { _ = m.mlx_array_new_float32(1.0); }\n" },
         .{ .path = "src/metal_plugin_e2e_test.zig", .name = "mlx_array_new_int", .src = "test \"k\" { _ = m.mlx_array_new_int(1); }\n" },
         .{ .path = "src/gpu_tests/sample.zig", .name = "mlx_array_new_bool", .src = "test \"k\" { _ = m.mlx_array_new_bool(true); }\n" },

@@ -32,9 +32,50 @@ pub const Error = error{
     Changed,
     TooLarge,
     AccessDenied,
+    ReadOnlyFs,
+    NoSpace,
     Io,
     OutOfMemory,
 };
+
+pub const StorageBlock = enum {
+    read_only,
+    no_space,
+};
+
+pub fn StorageOutcome(comptime T: type) type {
+    return union(enum) {
+        ok: T,
+        blocked: StorageBlock,
+    };
+}
+
+/// Classifies ONLY read-only (`EROFS`) or out-of-space/quota (`ENOSPC`/`EDQUOT`)
+/// filesystem errors. Never matches `Error.AccessDenied` — permission errors on a
+/// writable disk are user errors, not an unwritable filesystem (#1628).
+pub fn classifyUnwritableFs(err: Error) ?StorageBlock {
+    return switch (err) {
+        Error.ReadOnlyFs => .read_only,
+        Error.NoSpace => .no_space,
+        else => null,
+    };
+}
+
+/// Returns true ONLY for read-only (`EROFS`) or out-of-space/quota (`ENOSPC`/`EDQUOT`)
+/// filesystem errors. Never matches `Error.AccessDenied` (#1628).
+pub fn isUnwritableFs(err: Error) bool {
+    return classifyUnwritableFs(err) != null;
+}
+
+/// Single owner for optional/best-effort filesystem operations (#1628): converts
+/// `Error.ReadOnlyFs` / `Error.NoSpace` into `.blocked` while propagating every other
+/// error (`AccessDenied`, `OutOfMemory`, `PathEscape`, `Io`, etc.) unchanged.
+pub fn classifyStorageResult(comptime T: type, res: Error!T) Error!StorageOutcome(T) {
+    if (res) |val| return .{ .ok = val } else |err| {
+        if (classifyUnwritableFs(err)) |sb| return .{ .blocked = sb };
+        return err;
+    }
+}
 
 pub const Source = enum {
     /// CLI argument, environment variable, or C ABI argument.
@@ -228,7 +269,7 @@ const DIR_FOLLOW_FLAGS: std.posix.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, 
 
 /// Validates that `name` is a safe single path component: non-empty, not `.` or `..`,
 /// containing no `..` substring, no `/` or `\` separators, and no embedded NUL bytes.
-/// Single owner for shard filenames (`src/weights.zig`) and `.entry` paths.
+/// Single owner for shard filenames (`packages/quickweights/src/weights.zig`) and `.entry` paths.
 pub fn isSafePathComponent(name: []const u8) bool {
     if (name.len == 0) return false;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
@@ -255,6 +296,8 @@ fn mapErrno(err: anytype) Error {
         .LOOP => Error.IsSymlink,
         .ISDIR => Error.NotRegular,
         .ACCES, .PERM => Error.AccessDenied,
+        .ROFS => Error.ReadOnlyFs,
+        .NOSPC, .DQUOT => Error.NoSpace,
         .NAMETOOLONG => Error.PathEscape,
         .AGAIN => Error.Io,
         else => Error.Io,
@@ -267,11 +310,44 @@ fn mapPosixOpenErr(err: anyerror) Error {
         error.NotDir => Error.NotDir,
         error.SymLinkLoop => Error.IsSymlink,
         error.IsDir => Error.NotRegular,
-        error.AccessDenied => Error.AccessDenied,
+        error.AccessDenied, error.PermissionDenied => Error.AccessDenied,
+        error.NoSpaceLeft, error.DiskQuota => Error.NoSpace,
         error.NameTooLong => Error.PathEscape,
         error.WouldBlock => Error.Io,
         else => Error.Io,
     };
+}
+
+/// Calls OS `openat` directly so `EROFS`, `ENOSPC`, `EDQUOT`, `EACCES`, and `EPERM`
+/// always map deterministically via `mapErrno` without collapsing into `error.Unexpected`.
+fn openatRaw(dir_fd: Fd, file_path: [*:0]const u8, flags: std.posix.O, mode: std.posix.mode_t) Error!Fd {
+    const openat_sym = if (builtin.os.tag == .linux and builtin.link_libc and @hasDecl(std.posix.system, "openat64"))
+        std.posix.system.openat64
+    else
+        std.posix.system.openat;
+    while (true) {
+        const rc = openat_sym(dir_fd, file_path, flags, mode);
+        const e = std.posix.errno(rc);
+        if (e == .SUCCESS) return @intCast(rc);
+        if (e == .INTR) continue;
+        return mapErrno(e);
+    }
+}
+
+/// Like `openatRaw` with `O_CREAT | O_EXCL`, returning `null` ONLY on `EEXIST`.
+fn openatRawExcl(dir_fd: Fd, file_path: [*:0]const u8, flags: std.posix.O, mode: std.posix.mode_t) Error!?Fd {
+    const openat_sym = if (builtin.os.tag == .linux and builtin.link_libc and @hasDecl(std.posix.system, "openat64"))
+        std.posix.system.openat64
+    else
+        std.posix.system.openat;
+    while (true) {
+        const rc = openat_sym(dir_fd, file_path, flags, mode);
+        const e = std.posix.errno(rc);
+        if (e == .SUCCESS) return @intCast(rc);
+        if (e == .INTR) continue;
+        if (e == .EXIST) return null;
+        return mapErrno(e);
+    }
 }
 
 fn statAtZ(dir_fd: Fd, name_z: [*:0]const u8, follow: bool) Error!Stat {
@@ -1143,13 +1219,13 @@ pub fn syncFd(fd: Fd) Error!SyncMethod {
         const frc = c_sys.fcntl(fd, DARWIN_F_FULLFSYNC);
         if (frc == 0) return .fullfsync;
         const ferr = std.posix.errno(frc);
-        if (!isUnsupportedSyncErr(ferr)) return Error.Io;
+        if (!isUnsupportedSyncErr(ferr)) return mapErrno(ferr);
     }
     const rc = c_sys.fsync(fd);
     if (rc == 0) return .fsync;
     const err = std.posix.errno(rc);
     if (isUnsupportedSyncErr(err)) return .fsync;
-    return Error.Io;
+    return mapErrno(err);
 }
 
 fn writeAllFd(fd: Fd, bytes: []const u8) Error!void {
@@ -1201,22 +1277,25 @@ fn replaceInParent(
             .{ leaf_prefix, tag },
             0,
         );
-        const open_res = std.posix.openatZ(parent_fd, candidate.ptr, .{
+        const open_res = openatRawExcl(parent_fd, candidate.ptr, .{
             .ACCMODE = .WRONLY,
             .CREAT = true,
             .EXCL = true,
             .NOFOLLOW = true,
             .CLOEXEC = true,
         }, 0o600);
-        if (open_res) |fd| {
-            tmp_fd = fd;
-            tmp_name_z = candidate;
-            created = true;
-            break;
+        if (open_res) |fd_opt| {
+            if (fd_opt) |fd| {
+                tmp_fd = fd;
+                tmp_name_z = candidate;
+                created = true;
+                break;
+            }
+            allocator.free(candidate);
+            continue;
         } else |err| {
             allocator.free(candidate);
-            if (err == error.PathAlreadyExists) continue;
-            return mapPosixOpenErr(err);
+            return err;
         }
     }
     if (!created) return Error.Io;
@@ -1860,22 +1939,22 @@ pub fn openLockFileAt(allocator: Allocator, dir_fd: Fd, name: []const u8, create
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
     const fd = if (create_rw)
-        std.posix.openatZ(dir_fd, name_z.ptr, .{
+        try openatRaw(dir_fd, name_z.ptr, .{
             .ACCMODE = .RDWR,
             .CREAT = true,
             .NOFOLLOW = true,
             .CLOEXEC = true,
             .NONBLOCK = true,
-        }, 0o600) catch |err| return mapPosixOpenErr(err)
+        }, 0o600)
     else
-        std.posix.openatZ(dir_fd, name_z.ptr, .{
+        openatRaw(dir_fd, name_z.ptr, .{
             .ACCMODE = .RDONLY,
             .NOFOLLOW = true,
             .CLOEXEC = true,
             .NONBLOCK = true,
         }, 0) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return mapPosixOpenErr(err),
+            Error.NotFound => return null,
+            else => return err,
         };
     errdefer _ = std.c.close(fd);
 
@@ -1959,17 +2038,30 @@ pub fn existsNoFollowAt(allocator: Allocator, dir_fd: Fd, name: []const u8) Erro
 
 /// Opens (or creates `0o600`) single-component lock file `name` under `dir_fd` with
 /// `O_NOFOLLOW | O_CLOEXEC` and acquires an advisory `flock(2)`.
-/// Returns `null` ONLY for `.try_exclusive` when another holder holds a conflicting lock.
+///
+/// For `mode == .shared` ONLY, if `O_RDWR | O_CREAT` fails with `Error.ReadOnlyFs` (`EROFS`),
+/// falls back to `O_RDONLY` without creating the file (returning `null` if the lock file is
+/// absent on the read-only mount). NEVER falls back on `Error.AccessDenied` (`EACCES`):
+/// on `EACCES` another process may still write, so failing closed is required (#1628).
+///
+/// Returns `null` ONLY for `.try_exclusive` when contended, or `.shared` on a read-only mount
+/// when `name` does not exist.
 pub fn openAndLockAt(allocator: Allocator, dir_fd: Fd, name: []const u8, mode: LockMode) Error!?FileLock {
     if (!isSafePathComponent(name)) return Error.PathEscape;
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
-    const fd = std.posix.openatZ(dir_fd, name_z.ptr, .{
+    const fd = openatRaw(dir_fd, name_z.ptr, .{
         .ACCMODE = .RDWR,
         .CREAT = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
-    }, 0o600) catch |err| return mapPosixOpenErr(err);
+    }, 0o600) catch |err| blk_ro: {
+        if (mode == .shared and err == Error.ReadOnlyFs) {
+            const ro_fd = (try openLockFileAt(allocator, dir_fd, name, false)) orelse return null;
+            break :blk_ro ro_fd;
+        }
+        return err;
+    };
     errdefer _ = std.c.close(fd);
 
     const st = try fstatFd(fd);
@@ -2038,17 +2130,27 @@ pub fn renameExclusiveAtZ(
     }
 }
 
-/// Creates a single-component child directory under `dir_fd` with `mode` and opens it with `O_NOFOLLOW`.
+/// Creates a single-component child directory under `dir_fd` with `mode` (if absent)
+/// and opens it with `O_NOFOLLOW`. Checks existence before `mkdirat` (matching
+/// `makeDirBeneath`) so already-existing directories on read-only mounts open cleanly (#1628).
 pub fn createAndOpenDirAt(allocator: Allocator, dir_fd: Fd, name: []const u8, mode: u32) Error!Dir {
     if (!isSafePathComponent(name)) return Error.PathEscape;
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
-    const rc = c_sys.mkdirat(dir_fd, name_z.ptr, @intCast(mode));
-    if (rc != 0) {
-        const e = std.posix.errno(rc);
-        if (e != .EXIST) return mapErrno(e);
+    if (statAtZ(dir_fd, name_z.ptr, false)) |st| {
+        if (st.kind == .symlink) return Error.IsSymlink;
+        if (st.kind != .directory) return Error.NotDir;
+    } else |err| switch (err) {
+        Error.NotFound => {
+            const rc = c_sys.mkdirat(dir_fd, name_z.ptr, @intCast(mode));
+            if (rc != 0) {
+                const e = std.posix.errno(rc);
+                if (e != .EXIST) return mapErrno(e);
+            }
+        },
+        else => return err,
     }
-    const fd = std.posix.openatZ(dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+    const fd = try openatRaw(dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0);
     return Dir{ .fd = fd };
 }
 
@@ -2125,13 +2227,13 @@ fn cloneOrCopyFileAt(
     const st = try fstatFd(src_fd);
     if (st.kind != .file) return Error.NotRegular;
 
-    const dst_fd = std.posix.openatZ(dst_dir_fd, name_z.ptr, .{
+    const dst_fd = try openatRaw(dst_dir_fd, name_z.ptr, .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .EXCL = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
-    }, @intCast(writable_mode)) catch |err| return mapPosixOpenErr(err);
+    }, @intCast(writable_mode));
     defer _ = std.c.close(dst_fd);
 
     if (!opts.force_copy_fallback and builtin.os.tag == .linux) {

@@ -18,26 +18,11 @@ gpu_tests.device_nax.test.gpu: NAX bf16->fp32 accumulator boundary exactness (+-
 gpu_tests.device_nax.test.gpu: NAX int8->int32 Q4-G64 accumulator boundary
 gpu_tests.device_nax.test.gpu: NAX QMM bfloat store 0-ULP RNE rounding on exact power-of-two grid
 gpu_tests.device_nax.test.gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy
-gpu_tests.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE-11 SwiGLU/FWHT256/Quant)
-gpu_tests.attn.test.gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL
-gpu_tests.attn.test.gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance
-gpu_tests.attn.test.gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + planted control
-gpu_tests.attn.test.gpu: quickgroup-attn PR-11 NAX 256-Q8 SDPA (WM=4/2 + 2-pass) and Flash-INT8 D=128 (BF16/F16) parity + planted control
+gpu_tests.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F + LIN-03 W8A16)
 
 # Metal 3 MTLResidencySet tests (unsupported on Apple Paravirtual Apple5 GPU):
 gpu_tests.runtime.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits
 gpu_tests.residency.test.gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set
-
-# #1009 Wave 2 KGDAG model ops: every test calls requireNax (NAX=false on the paravirtual runner).
-gpu_tests.fusion_wave2.test.gpu: wave2 family1 elementwise/gating MapCore parity (9 KGDAG graphs, 10 legacy helpers)
-gpu_tests.fusion_wave2.test.gpu: wave2 family2 StridedLayoutCore ND layout/transpose/ring-write parity (11 KGDAG graphs, 13 legacy helpers)
-gpu_tests.fusion_wave2.test.gpu: wave2 family3 RowNormQuantCore norm/FWHT/quant/HC parity (7 KGDAG graphs, 7 legacy helpers)
-gpu_tests.fusion_wave2.test.gpu: wave2 families 1-3 fail-closed InvalidShape probes (MapCore, StridedLayoutCore, RowNormQuantCore)
-gpu_tests.fusion_wave2b.test.gpu: wave2 family4 Split/Norm/RoPE/MLA-Pack parity (11 KGDAG graphs)
-gpu_tests.fusion_wave2b.test.gpu: wave2 family5 MoeRouterScatterCore parity (5 KGDAG graphs + 20/20 zero-atomic determinism)
-gpu_tests.fusion_wave2b.test.gpu: wave2 family6 SeqPoolConvAttnCore parity (6 KGDAG graphs)
-gpu_tests.fusion_wave2b.test.gpu: wave2 family7 TableLookupGateCore HINT4XL lookup+gate parity (1 KGDAG graph)
-gpu_tests.fusion_wave2b.test.gpu: wave2b families 4-7 fail-closed InvalidShape probes (PROBE-A, PROBE-B, all kernel family limits)
 
 # #667 NAX kernel coverage tests (call requireNax; NAX=false on paravirtual / pre-M5 runners):
 gpu_tests.device_nax.test.gpu: #667 quickgroup-nax qs_mlx_nax_qmm all 33 remaining Q4/Q2 kernels vs CPU f64

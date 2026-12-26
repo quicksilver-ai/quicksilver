@@ -16,12 +16,12 @@ const qsyaml = @import("qsyaml");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const qf = @import("quickformats");
-const types = @import("types.zig");
-const device = @import("device.zig");
-const device_facts = @import("device_facts.zig");
-const buffer = @import("buffer.zig");
-const hold_mod = @import("lifecycle/hold.zig");
-const root = @import("root.zig");
+const root = @import("quicksilver");
+const types = root.types;
+const device = root.device;
+const device_facts = root.device_facts;
+const buffer = root.buffer;
+const hold_mod = root.lifecycle.hold;
 const HoldContext = hold_mod.HoldContext;
 
 const Allocator = std.mem.Allocator;
@@ -1371,7 +1371,7 @@ test "weights: ShardedSafetensors in-memory index, 0-element & 0-D scalar tensor
 
 test "weights: ShardedSafetensors wrapTensor & wireAll with mock HAL and chunking" {
     const alloc = std.testing.allocator;
-    const hal = @import("backend/backend.zig");
+    const hal = root.backend;
 
     const MockState = struct {
         wrap_calls: usize = 0,
@@ -1408,7 +1408,7 @@ test "weights: ShardedSafetensors wrapTensor & wireAll with mock HAL and chunkin
         }
     };
 
-    const qd = @import("quickdevice");
+    const qd = root.quickdevice;
     var prof_big: qd.DeviceProfile = .{};
     defer prof_big.deinit(alloc);
     try prof_big.setField(alloc, .page_size, 16384, .host);
@@ -1433,7 +1433,7 @@ test "weights: ShardedSafetensors wrapTensor & wireAll with mock HAL and chunkin
             .max_buffer_bytes = 256 * 1024 * 1024 * 1024,
             .has_unified_memory = true,
         },
-        .env = try @import("config.zig").snapshot(),
+        .env = try root.config.snapshot(),
         .facts = facts_big,
     };
     const stream: device.Stream = .{ .vt = &mock_vt, .raw = @ptrCast(&st) };
@@ -1518,7 +1518,7 @@ test "weights: ShardedSafetensors wrapTensor & wireAll with mock HAL and chunkin
             .max_buffer_bytes = 32768,
             .has_unified_memory = true,
         },
-        .env = try @import("config.zig").snapshot(),
+        .env = try root.config.snapshot(),
         .facts = facts_small,
     };
     const small_stream: device.Stream = .{ .vt = &mock_vt, .raw = @ptrCast(&small_st) };
@@ -1544,8 +1544,8 @@ test "weights: ShardedSafetensors wrapTensor & wireAll with mock HAL and chunkin
 
 test "weights: ShardedSafetensors.openDir (indexed, model.safetensors, single *.safetensors, ambiguous) & openSingleFile" {
     const alloc = std.testing.allocator;
-    const hal = @import("backend/backend.zig");
-    const qd = @import("quickdevice");
+    const hal = root.backend;
+    const qd = root.quickdevice;
 
     var prof: qd.DeviceProfile = .{};
     defer prof.deinit(alloc);
@@ -1653,7 +1653,7 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
     try std.testing.expect(!AlignedWeightArena.needsAlignment(8, 32 * 1024 * 1024, 16 * 1024 * 1024));
 
     // 2. Slab bump allocation, 128-byte offset alignment, and rollover using a mock unified backend.
-    const hal = @import("backend/backend.zig");
+    const hal = root.backend;
     const MockBuf = struct {
         bytes: []align(128) u8,
     };
@@ -1693,7 +1693,7 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
     Mock.res_evicts = 0;
     Mock.res_commits = 0;
 
-    const qd = @import("quickdevice");
+    const qd = root.quickdevice;
     var prof_a: qd.DeviceProfile = .{};
     defer prof_a.deinit(alloc);
     try prof_a.setField(alloc, .page_size, 16384, .host);
@@ -1712,7 +1712,7 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
     var ctx = try root.Context.initForTest(alloc, &mock_vt, facts_a);
     defer ctx.deinit();
 
-    var arena = ctx.createAlignedWeightArena(alloc);
+    var arena = AlignedWeightArena.initWithContext(alloc, &ctx);
     arena.next_slab_bytes = 16384;
     arena.max_slab_bytes = 16384;
     {

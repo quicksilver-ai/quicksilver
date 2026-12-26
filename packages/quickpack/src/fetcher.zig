@@ -89,7 +89,7 @@ fn mapGlobalStoreErr(err: global_store.Error) FetchError {
         error.OutOfMemory => FetchError.OutOfMemory,
         error.PathEscape => FetchError.PathEscape,
         error.StoreCorrupted => FetchError.StoreCorrupted,
-        error.InvalidHome, error.IoFailed => FetchError.IoFailed,
+        error.InvalidHome, error.ReadOnlyStore, error.NoSpace, error.AccessDenied, error.IoFailed => FetchError.IoFailed,
     };
 }
 
@@ -4481,12 +4481,21 @@ pub fn installDepWithOptions(
                 .miss => {
                     var prep_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
                     defer prep_dir.close();
-                    gs.publishSrc(&prepared, prep_dir.fd) catch |err| {
+                    const pub_out = gs.tryPublishSrc(&prepared, prep_dir.fd) catch |err| {
                         if (err == error.StoreCorrupted) {
                             std.debug.print("qpk: shared store entry src/{s} is corrupted; run `qpk store gc`\n", .{&prepared});
                         }
                         return mapGlobalStoreErr(err);
                     };
+                    switch (pub_out) {
+                        .published => {},
+                        .blocked => |sb| {
+                            std.debug.print(
+                                "qpk: note: skipped shared-store source cache write for '{s}' ({s}); continuing with verified project install\n",
+                                .{ dep.name, if (sb == .read_only) "read-only store" else "no space left on device" },
+                            );
+                        },
+                    }
                 },
             }
         }
@@ -4720,11 +4729,21 @@ pub fn installDepWithOptions(
                 if (!options.rebuild) {
                     var built_dir = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
                     defer built_dir.close();
-                    const winner_digest = gs.publishBuilt(&bkey, &prepared, built_dir.fd) catch |err| {
+                    const pub_out = gs.tryPublishBuilt(&bkey, &prepared, built_dir.fd) catch |err| {
                         if (err == error.StoreCorrupted) {
                             std.debug.print("qpk: shared store entry built/{s} is corrupted; run `qpk store gc`\n", .{&bkey});
                         }
                         return mapGlobalStoreErr(err);
+                    };
+                    const winner_digest: [64]u8 = switch (pub_out) {
+                        .published => |d| d,
+                        .blocked => |sb| blk_pb: {
+                            std.debug.print(
+                                "qpk: note: skipped shared-store build cache write for '{s}' ({s}); continuing with verified project install\n",
+                                .{ dep.name, if (sb == .read_only) "read-only store" else "no space left on device" },
+                            );
+                            break :blk_pb local_digest;
+                        },
                     };
                     if (!std.mem.eql(u8, &winner_digest, &local_digest)) {
                         // Another concurrent installer won the `EEXIST` race with a distinct
@@ -8883,10 +8902,24 @@ pub fn installTransactional(
     defer shared_releases.deinit(allocator);
 
     // Open per-user shared store under a single `LOCK_SH` for the entire transaction (#1272).
-    var gs_opt: ?global_store.GlobalStore = if (options.use_shared_store and options.request == null)
-        global_store.GlobalStore.open(allocator, options.home_env, .shared) catch |err| return mapGlobalStoreErr(err)
-    else
-        null;
+    // On online installs where `$QUICKPACK_HOME` cannot be created due to EROFS/ENOSPC, warn
+    // and continue without the shared cache (always fail closed on `AccessDenied` or `--offline`).
+    var gs_opt: ?global_store.GlobalStore = if (options.use_shared_store and options.request == null) blk_gs: {
+        if (options.offline) {
+            break :blk_gs global_store.GlobalStore.open(allocator, options.home_env, .shared) catch |err| return mapGlobalStoreErr(err);
+        }
+        const open_out = global_store.GlobalStore.openOptionalOnStorageBlock(allocator, options.home_env, .shared) catch |err| return mapGlobalStoreErr(err);
+        break :blk_gs switch (open_out) {
+            .opened => |gs| gs,
+            .blocked => |sb| blk_blk: {
+                std.debug.print(
+                    "qpk: note: shared store unavailable ({s}); continuing without shared cache\n",
+                    .{if (sb == .read_only) "read-only filesystem" else "no space left on device"},
+                );
+                break :blk_blk null;
+            },
+        };
+    } else null;
     defer if (gs_opt) |*gs| gs.close();
 
     var clone_mode_reported: ?fsopen.CloneMode = null;

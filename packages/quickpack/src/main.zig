@@ -334,6 +334,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .target_triple = .{ .backend = "default", .os = "linux", .arch = "x86_64" },
             .tool_env = ctx.cli_env.toolEnv(),
             .home_env = ctx.cli_env.homeEnv(),
+            .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
         });
         defer probed_entry.deinit(allocator);
         const probed_pkg = try store.packagePath(allocator, probe_root, dep.kind, dep.name);
@@ -468,6 +469,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .tool_env = ctx.cli_env.toolEnv(),
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = ctx.cli_env.buildPath(),
+            .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
             .explicit_global_dir = ctx.global_dir,
             .approval_remedy_global = user_scope_gdir != null,
         });
@@ -603,6 +605,7 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .tool_env = ctx.cli_env.toolEnv(),
         .home_env = ctx.cli_env.homeEnv(),
         .build_path = ctx.cli_env.buildPath(),
+        .github_api_url = ctx.cli_env.cfg.get(.qpk_github_api_url),
     });
 
     if (keep_cache) {
@@ -619,6 +622,8 @@ fn cmdUninstallWeight(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .still_referenced => std.debug.print("qpk: uninstalled weight '{s}' (shared-store entry {s} still referenced; kept)\n", .{ weight_name, hex[0..12] }),
             .store_busy => std.debug.print("qpk: uninstalled weight '{s}' (shared store busy; run `qpk store gc` to reclaim disk space)\n", .{weight_name}),
             .absent => std.debug.print("qpk: uninstalled weight '{s}'\n", .{weight_name}),
+            .skipped_read_only => std.debug.print("qpk: uninstalled weight '{s}' (skipped shared-store reclaim: read-only store)\n", .{weight_name}),
+            .skipped_no_space => std.debug.print("qpk: uninstalled weight '{s}' (skipped shared-store reclaim: no space left on device)\n", .{weight_name}),
         }
     } else {
         std.debug.print("qpk: uninstalled weight '{s}'\n", .{weight_name});
@@ -4041,7 +4046,12 @@ fn cmdStorePath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdStoreGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dry_run = parsed.has("--dry-run");
     const remove_all = parsed.has("--all");
-    const rep = try global_store.gcStore(ctx.gpa, ctx.cli_env.homeEnv(), dry_run, remove_all);
+    const rep = global_store.gcStore(ctx.gpa, ctx.cli_env.homeEnv(), dry_run, remove_all) catch |err| {
+        if (err == error.ReadOnlyStore) {
+            std.debug.print("qpk store gc: shared store is on a read-only filesystem (use --dry-run to inspect)\n", .{});
+        }
+        return err;
+    };
     const verb = if (dry_run) "would remove" else "removed";
     std.debug.print(
         "qpk store gc: {s} {d} staging, {d} corrupted, {d} src (kept {d}), {d} built (kept {d})\n",

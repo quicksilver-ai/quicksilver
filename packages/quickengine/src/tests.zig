@@ -3340,3 +3340,313 @@ test "quickengine: prompt_logits_dump bit-for-bit across chunk border, 0600, sym
         try std.testing.expect(ab_match or ba_match);
     }
 }
+
+test "quickengine (#1668): Request.tool_gate forces opener at token 0 and after think_end with speculative resume" {
+    const ToolGateSpecModel = struct {
+        const vocab_size: u32 = 32;
+        const eos_tok: u32 = 31;
+        const think_end_tok: u32 = 4;
+        const opener_toks = [_]u32{ 5, 6, 7 };
+
+        var g_draft_calls: std.atomic.Value(u32) = .init(0);
+        var g_emit_think_end_on_step: std.atomic.Value(u32) = .init(99);
+        var g_last_rewind_kv_len: std.atomic.Value(u32) = .init(0);
+
+        step_count: u32 = 0,
+        kv_len: u32 = 0,
+
+        fn probe(_: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
+            out.* = abi.Verdict.ok;
+            return true;
+        }
+        fn loadBytes(_: *const abi.Open, out_bytes: *u64) callconv(.c) abi.Verdict {
+            out_bytes.* = 4096;
+            return abi.Verdict.ok;
+        }
+        fn open(_: *const abi.Open, out_info: *mv.QsModelInfo, out_v: *abi.Verdict) callconv(.c) ?*anyopaque {
+            const m = std.heap.smp_allocator.create(@This()) catch {
+                out_v.* = abi.Verdict.refuse(.failed, "oom");
+                return null;
+            };
+            m.* = .{};
+            out_info.* = .{
+                .vocab_size = vocab_size,
+                .context_window = 128,
+                .max_concurrent = 1,
+                .prefill_chunk_size = 16,
+                .max_draft_tokens = 2,
+                .name = mv.QsModelVtable.encodeName("tool-gate-spec-model"),
+                .version = mv.QsModelVtable.encodeVersion("1.0.0"),
+            };
+            out_info.setEos(&[_]u32{eos_tok});
+            out_v.* = abi.Verdict.ok;
+            return @ptrCast(m);
+        }
+        fn close(raw: *anyopaque) callconv(.c) void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            std.heap.smp_allocator.destroy(m);
+        }
+        fn allocSlot(raw: *anyopaque, _: u64, _: abi.Span(u32), _: *const abi.CacheHint, out_slot: *u64, out_cached: *u32) callconv(.c) abi.Verdict {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.step_count = 0;
+            m.kv_len = 0;
+            out_slot.* = 1;
+            out_cached.* = 0;
+            return abi.Verdict.ok;
+        }
+        fn freeSlot(_: *anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {}
+        fn rewindSlot(raw: *anyopaque, _: u64, new_len: u32) callconv(.c) abi.Verdict {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            if (new_len < m.kv_len) {
+                const dropped = m.kv_len - new_len;
+                m.step_count -|= dropped;
+            }
+            m.kv_len = new_len;
+            g_last_rewind_kv_len.store(new_len, .release);
+            return abi.Verdict.ok;
+        }
+        fn preferredTok(step: u32) u32 {
+            const te_step = g_emit_think_end_on_step.load(.acquire);
+            if (step == te_step) return think_end_tok;
+            return 10 + (step % 8);
+        }
+        fn fillLogits(dst: []f32, winner: u32) void {
+            @memset(dst, -5.0);
+            dst[winner] = 10.0;
+        }
+        fn prefill(raw: *anyopaque, _: u64, tokens: abi.Span(u32), _: u32, is_last: bool, out_logits: ?[*]f32, out_cap: usize, out_len: *usize) callconv(.c) abi.Verdict {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.kv_len += @intCast(tokens.len);
+            if (is_last and out_logits != null and out_cap >= vocab_size) {
+                fillLogits(out_logits.?[0..vocab_size], preferredTok(m.step_count));
+                m.step_count += 1;
+                out_len.* = vocab_size;
+            } else {
+                out_len.* = 0;
+            }
+            return abi.Verdict.ok;
+        }
+        fn decodeStep(raw: *anyopaque, _: abi.Span(u64), _: abi.Span(u32), out_logits: [*]f32, out_cap: usize, out_len: *usize) callconv(.c) abi.Verdict {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            if (out_cap < vocab_size) return abi.Verdict.refuse(.failed, "cap");
+            m.kv_len += 1;
+            fillLogits(out_logits[0..vocab_size], preferredTok(m.step_count));
+            m.step_count += 1;
+            out_len.* = vocab_size;
+            return abi.Verdict.ok;
+        }
+        fn draftStep(raw: *anyopaque, _: u64, _: u32, budget: u32, out_drafts: [*]u32, _: ?[*]f32, out_n: *u32) callconv(.c) abi.Verdict {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            _ = g_draft_calls.fetchAdd(1, .acq_rel);
+            const k = @min(budget, 2);
+            for (0..k) |i| {
+                out_drafts[i] = preferredTok(m.step_count + @as(u32, @intCast(i)));
+            }
+            out_n.* = k;
+            return abi.Verdict.ok;
+        }
+        fn verifyStep(raw: *anyopaque, _: u64, _: u32, drafts: abi.Span(u32), out_logits: [*]f32, out_cap: usize, out_len: *usize) callconv(.c) abi.Verdict {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            const k = drafts.len;
+            if (out_cap < (k + 1) * vocab_size) return abi.Verdict.refuse(.failed, "cap");
+            m.kv_len += @intCast(1 + k);
+            for (0..k + 1) |ri| {
+                fillLogits(out_logits[ri * vocab_size .. (ri + 1) * vocab_size], preferredTok(m.step_count));
+                m.step_count += 1;
+            }
+            out_len.* = (k + 1) * vocab_size;
+            return abi.Verdict.ok;
+        }
+        fn memoryStats(_: *anyopaque, out: *abi.Memory) callconv(.c) void {
+            out.* = .{};
+        }
+        fn vtable() mv.QsModelVtable {
+            return .{
+                .name = mv.QsModelVtable.encodeName("tool-gate-spec-model"),
+                .model_version = mv.QsModelVtable.encodeVersion("1.0.0"),
+                .probe = probe,
+                .load_bytes = loadBytes,
+                .open = open,
+                .close = close,
+                .alloc_slot = allocSlot,
+                .free_slot = freeSlot,
+                .rewind_slot = rewindSlot,
+                .prefill = prefill,
+                .decode_step = decodeStep,
+                .draft_step = draftStep,
+                .verify_step = verifyStep,
+                .memory_stats = memoryStats,
+            };
+        }
+    };
+
+    const a = std.testing.allocator;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("tool-gate://test"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const rt = runtime.EngineRuntime.openWithVtable(a, ToolGateSpecModel.vtable(), &o, &info, &v) orelse return error.OpenFailed;
+    defer rt.close();
+    try std.testing.expect(info.caps.tool_gate);
+    try std.testing.expect(info.caps.drafts);
+
+    const prompt = [_]u32{ 1, 2 };
+
+    // 1. Invalid tool_gate (empty, names, undersized, >256, out-of-vocab opener/think_end) refused on submit.
+    {
+        var sink = CollectedReq{};
+        const empty_tg: abi.ToolGate = .{ .opener = .{}, .names = .{} };
+        const bad_req: abi.Request = .{ .prompt = abi.span(u32, &prompt), .max_tokens = 4, .tool_gate = &empty_tg };
+        try std.testing.expect(!rt.submit(100, &bad_req, sink.sink()).isOk());
+
+        const oob = [_]u32{ToolGateSpecModel.vocab_size};
+        const oob_tg: abi.ToolGate = .{ .opener = abi.span(u32, &oob), .names = .{} };
+        const oob_req: abi.Request = .{ .prompt = abi.span(u32, &prompt), .max_tokens = 4, .tool_gate = &oob_tg };
+        try std.testing.expect(!rt.submit(101, &oob_req, sink.sink()).isOk());
+
+        const fn_names = [_]abi.Str{abi.Str.of("get_weather")};
+        const names_tg: abi.ToolGate = .{ .opener = abi.span(u32, &ToolGateSpecModel.opener_toks), .names = abi.span(abi.Str, &fn_names) };
+        const names_v = rt.submit(104, &.{ .prompt = abi.span(u32, &prompt), .max_tokens = 4, .tool_gate = &names_tg }, sink.sink());
+        try std.testing.expectEqual(abi.Verdict.Code.unsupported, names_v.code);
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&names_v.why, 0), "names") != null);
+
+        const small_tg: abi.ToolGate = .{ .size = @sizeOf(abi.ToolGate) - 1, .opener = abi.span(u32, &ToolGateSpecModel.opener_toks), .names = .{} };
+        try std.testing.expectEqual(
+            abi.Verdict.Code.unsupported,
+            rt.submit(105, &.{ .prompt = abi.span(u32, &prompt), .max_tokens = 4, .tool_gate = &small_tg }, sink.sink()).code,
+        );
+
+        var too_long: [runtime.max_tool_gate_opener + 1]u32 = @splat(5);
+        const long_tg: abi.ToolGate = .{ .opener = abi.span(u32, &too_long), .names = .{} };
+        try std.testing.expectEqual(
+            abi.Verdict.Code.unsupported,
+            rt.submit(106, &.{ .prompt = abi.span(u32, &prompt), .max_tokens = 4, .tool_gate = &long_tg }, sink.sink()).code,
+        );
+
+        const oob_te_tg: abi.ToolGate = .{ .opener = abi.span(u32, &ToolGateSpecModel.opener_toks), .names = .{}, .think_end = ToolGateSpecModel.vocab_size };
+        try std.testing.expectEqual(
+            abi.Verdict.Code.unsupported,
+            rt.submit(107, &.{ .prompt = abi.span(u32, &prompt), .max_tokens = 4, .tool_gate = &oob_te_tg }, sink.sink()).code,
+        );
+    }
+
+    // 2. Immediate opener forcing (think_end == no_token): opener[0..3] forced at tokens 0..2,
+    //    then speculative drafting immediately resumes for remaining tokens!
+    {
+        ToolGateSpecModel.g_draft_calls.store(0, .release);
+        ToolGateSpecModel.g_emit_think_end_on_step.store(99, .release);
+        var sink = CollectedReq{};
+        const tg: abi.ToolGate = .{
+            .opener = abi.span(u32, &ToolGateSpecModel.opener_toks),
+            .names = .{},
+            .think_end = abi.no_token,
+        };
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt),
+            .max_tokens = 8,
+            .sampling = .{ .temperature = 0 },
+            .tool_gate = &tg,
+        };
+        try std.testing.expect(rt.submit(102, &req, sink.sink()).isOk());
+        sink.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, sink.reason);
+        try std.testing.expectEqual(@as(usize, 8), sink.n_tokens);
+        // First 3 tokens are exact forced opener [5, 6, 7].
+        try std.testing.expectEqualSlices(u32, &ToolGateSpecModel.opener_toks, sink.tokens[0..3]);
+        // Speculative drafting resumed right after opener completed!
+        try std.testing.expect(ToolGateSpecModel.g_draft_calls.load(.acquire) >= 1);
+    }
+
+    // 3. Deferred opener forcing after think_end during speculative decoding:
+    //    model emits tokens until step 2 == think_end (4), speculative verify truncates/rewinds
+    //    right after think_end, forces opener [5, 6, 7], then resumes speculative drafting!
+    {
+        ToolGateSpecModel.g_draft_calls.store(0, .release);
+        ToolGateSpecModel.g_emit_think_end_on_step.store(2, .release);
+        var sink = CollectedReq{};
+        const tg: abi.ToolGate = .{
+            .opener = abi.span(u32, &ToolGateSpecModel.opener_toks),
+            .names = .{},
+            .think_end = ToolGateSpecModel.think_end_tok,
+        };
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt),
+            .max_tokens = 9,
+            .sampling = .{ .temperature = 0 },
+            .tool_gate = &tg,
+        };
+        try std.testing.expect(rt.submit(103, &req, sink.sink()).isOk());
+        sink.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, sink.reason);
+        try std.testing.expectEqual(@as(usize, 9), sink.n_tokens);
+        // Tokens 0..1 are reasoning (10, 11), token 2 is think_end (4), tokens 3..5 are forced opener (5, 6, 7).
+        try std.testing.expectEqualSlices(u32, &[_]u32{ 10, 11, 4, 5, 6, 7 }, sink.tokens[0..6]);
+        try std.testing.expect(ToolGateSpecModel.g_draft_calls.load(.acquire) >= 2);
+        // Rewind placed KV at prompt(2) + verify-committed(token0 + 11 = 2) = 4; `think_end` (4) is fed next.
+        try std.testing.expectEqual(@as(u32, 4), ToolGateSpecModel.g_last_rewind_kv_len.load(.acquire));
+        // Both accepted drafts up to think_end (11 and 4) plus post-opener accepted drafts are counted.
+        try std.testing.expect(sink.stats.accepted >= 2);
+    }
+
+    // 4. max_tokens shorter than opener: emits exactly opener[0..max_tokens] and finishes with .length.
+    {
+        ToolGateSpecModel.g_draft_calls.store(0, .release);
+        ToolGateSpecModel.g_emit_think_end_on_step.store(99, .release);
+        var sink = CollectedReq{};
+        const tg: abi.ToolGate = .{
+            .opener = abi.span(u32, &ToolGateSpecModel.opener_toks),
+            .names = .{},
+            .think_end = abi.no_token,
+        };
+        try std.testing.expect(rt.submit(108, &.{
+            .prompt = abi.span(u32, &prompt),
+            .max_tokens = 2,
+            .sampling = .{ .temperature = 0 },
+            .tool_gate = &tg,
+        }, sink.sink()).isOk());
+        sink.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, sink.reason);
+        try std.testing.expectEqual(@as(usize, 2), sink.n_tokens);
+        try std.testing.expectEqualSlices(u32, ToolGateSpecModel.opener_toks[0..2], sink.tokens[0..2]);
+        try std.testing.expectEqual(@as(u32, 0), ToolGateSpecModel.g_draft_calls.load(.acquire));
+    }
+
+    // 5. Real `rt.cancel(id)` during opener forcing stops immediately without emitting remaining opener tokens.
+    {
+        ToolGateSpecModel.g_draft_calls.store(0, .release);
+        ToolGateSpecModel.g_emit_think_end_on_step.store(99, .release);
+        var sink = CollectedReq{ .gate_callback = true };
+        const tg: abi.ToolGate = .{
+            .opener = abi.span(u32, &ToolGateSpecModel.opener_toks),
+            .names = .{},
+            .think_end = abi.no_token,
+        };
+        try std.testing.expect(rt.submit(109, &.{
+            .prompt = abi.span(u32, &prompt),
+            .max_tokens = 8,
+            .sampling = .{ .temperature = 0 },
+            .tool_gate = &tg,
+        }, sink.sink()).isOk());
+        while (!sink.gate_hit.load(.acquire)) {
+            std.Thread.yield() catch {};
+        }
+        rt.cancel(109);
+        sink.gate_release.store(true, .release);
+        sink.waitFinished();
+        try std.testing.expectEqual(abi.Reason.cancelled, sink.reason);
+        try std.testing.expectEqual(@as(usize, 1), sink.n_tokens);
+        try std.testing.expectEqual(@as(u32, 5), sink.tokens[0]);
+        try std.testing.expectEqual(@as(u32, 0), ToolGateSpecModel.g_draft_calls.load(.acquire));
+    }
+}

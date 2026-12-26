@@ -21,6 +21,16 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const qf = @import("quickformats");
 
+/// Zero-copy Safetensors loader and the aligned weight arena.
+pub const weights = @import("weights.zig");
+pub const SafetensorsFile = weights.SafetensorsFile;
+pub const ShardedSafetensors = weights.ShardedSafetensors;
+pub const AlignedWeightArena = weights.AlignedWeightArena;
+
+test {
+    _ = weights;
+}
+
 pub const MAX_DIMS: usize = qs.types.MAX_DIMS;
 
 comptime {

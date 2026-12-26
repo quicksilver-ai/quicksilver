@@ -58,6 +58,25 @@ MODELS = [
         "repo_id": "Qwen/Qwen3-0.6B",
         "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
         "files": ["tokenizer.json", "tokenizer_config.json"],
+        "gguf_extra_files": ["config.json"],
+        "gguf_expected_vocab_no_added": 151643,
+        "gguf_extra_added_tokens": 0,
+        "gguf_upgraded_control_tokens": (
+            "<|fim_prefix|>",
+            "<|fim_middle|>",
+            "<|fim_suffix|>",
+            "<|fim_pad|>",
+            "<|repo_name|>",
+            "<|file_sep|>",
+        ),
+        "gguf_preserved_user_defined_tokens": (
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+        ),
         "template_file": None,
         "sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
         "injection_token": "<|im_end|>",
@@ -108,6 +127,32 @@ MODELS = [
         "repo_id": "Qwen/Qwen3.5-0.8B",
         "revision": "2fc06364715b967f1860aea9cf38778875588b17",
         "files": ["tokenizer.json", "tokenizer_config.json", "chat_template.jinja"],
+        "gguf_extra_files": ["config.json"],
+        "gguf_expected_vocab_no_added": 248044,
+        "gguf_extra_added_tokens": 7,
+        "gguf_upgraded_control_tokens": (
+            "<|fim_prefix|>",
+            "<|fim_middle|>",
+            "<|fim_suffix|>",
+            "<|fim_pad|>",
+            "<|repo_name|>",
+            "<|file_sep|>",
+            "<|audio_start|>",
+            "<|audio_end|>",
+            "<tts_pad>",
+            "<tts_text_bos>",
+            "<tts_text_eod>",
+            "<tts_text_bos_single>",
+            "<|audio_pad|>",
+        ),
+        "gguf_preserved_user_defined_tokens": (
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+        ),
         "template_file": "chat_template.jinja",
         "sha256": "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80",
         "injection_token": "<|im_end|>",
@@ -254,6 +299,11 @@ MODELS = [
         "repo_id": "HuggingFaceTB/SmolLM2-135M-Instruct",
         "revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
         "files": ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"],
+        "gguf_extra_files": ["config.json"],
+        "gguf_expected_vocab_no_added": 49135,
+        "gguf_extra_added_tokens": 0,
+        "gguf_upgraded_control_tokens": (),
+        "gguf_preserved_user_defined_tokens": (),
         "template_file": None,
         "sha256": "872be49dbb638044ad01b60388f48d469ff2980e5f0dccdc22ec907db54d0788",
         "injection_token": "<|im_end|>",
@@ -267,6 +317,11 @@ MODELS = [
         "repo_id": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
         "revision": "fe8a4ea1ffedaf415f4da2f062534de366a451e6",
         "files": ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"],
+        "gguf_extra_files": ["config.json", "tokenizer.model"],
+        "gguf_expected_vocab_no_added": 32000,
+        "gguf_extra_added_tokens": 0,
+        "gguf_upgraded_control_tokens": (),
+        "gguf_preserved_user_defined_tokens": (),
         "template_file": None,
         "sha256": "66291cf0045c2425a3a667cf3cbb7af2b11f09e025c02f97245323ab79119362",
         "injection_token": "</s>",
@@ -330,6 +385,12 @@ class QtDriver:
         if not resp.get("ok"):
             raise RuntimeError(f"open_tokenizer({model_dir}) failed: {resp}")
 
+    def vocab_size(self, with_added: bool = True) -> int:
+        resp = self._call({"op": "vocab_size", "with_added": with_added})
+        if not resp.get("ok"):
+            raise RuntimeError(f"vocab_size({with_added}) failed: {resp}")
+        return int(resp["vocab_size"])
+
     def encode(self, text: str, add_special: bool, encode_special: bool) -> list[int]:
         resp = self._call({
             "op": "encode",
@@ -340,6 +401,32 @@ class QtDriver:
         if not resp.get("ok"):
             raise RuntimeError(f"encode failed: {resp}")
         return resp["ids"]
+
+    def decode(self, ids: list[int], skip_special: bool) -> str:
+        resp = self._call({
+            "op": "decode",
+            "ids": ids,
+            "skip_special_tokens": skip_special,
+        })
+        if not resp.get("ok"):
+            raise RuntimeError(f"decode failed: {resp}")
+        return resp["text"]
+
+    def render_encode_spans(
+        self,
+        norm_json: str,
+        now_unix: int | None = FIXED_NOW_UNIX,
+        add_special: bool = False,
+    ) -> tuple[str | None, str, list[int]]:
+        resp = self._call({
+            "op": "render_encode_spans",
+            "normalized_request": norm_json,
+            "now_unix": now_unix,
+            "add_special_tokens": add_special,
+        })
+        if resp.get("ok"):
+            return None, resp["rendered"], resp["ids"]
+        return resp.get("error", "UnknownError"), resp.get("detail", ""), []
 
     def decode_stream_steps(self, ids: list[int], skip_special: bool) -> list[str]:
         resp = self._call({
@@ -429,9 +516,9 @@ def verify_d10_request_refusals(qt: QtDriver) -> list[dict]:
     return exported
 
 
-def fetch_model_dir(m: dict, cache_dir: str | None, offline: bool) -> str:
+def fetch_model_dir(m: dict, cache_dir: str | None, offline: bool, extra_files: list[str] | None = None) -> str:
     paths = {}
-    for fname in m["files"]:
+    for fname in list(m["files"]) + list(extra_files or []):
         p = huggingface_hub.hf_hub_download(
             repo_id=m["repo_id"],
             filename=fname,
@@ -441,6 +528,140 @@ def fetch_model_dir(m: dict, cache_dir: str | None, offline: bool) -> str:
         )
         paths[fname] = p
     return os.path.dirname(paths["tokenizer.json"])
+
+
+def convert_vocab_only_gguf(llama_cpp_dir: str, hf_dir: str, out_gguf: str) -> None:
+    conv = os.path.join(llama_cpp_dir, "convert_hf_to_gguf.py")
+    if not os.path.isfile(conv):
+        raise FileNotFoundError(f"convert_hf_to_gguf.py not found in --llama-cpp-dir: {llama_cpp_dir}")
+    cmd = [sys.executable, conv, "--vocab-only", "--outfile", out_gguf, hf_dir]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0 or not os.path.isfile(out_gguf):
+        raise RuntimeError(
+            f"convert_hf_to_gguf.py --vocab-only failed (rc={proc.returncode}) for {hf_dir}:\n"
+            f"stdout:\n{proc.stdout[-2000:]}\nstderr:\n{proc.stderr[-2000:]}"
+        )
+
+
+def verify_gguf_parity(
+    qt: QtDriver,
+    m: dict,
+    hf_dir: str,
+    gguf_dir: str,
+    unicode_chunks: list[str],
+    unicode_chunk_shas: list[str],
+    encode_goldens: list[dict],
+    stream_goldens: list[dict],
+    chat_goldens: list[dict],
+    hf_vocab_with_added: int,
+) -> None:
+    """Verify GGUF-only model directory matches HF goldens and README known-differences contract."""
+    qt.open_tokenizer(hf_dir)
+    qt.open_template(hf_dir, None)
+    hf_span_goldens: list[tuple[str, bool, str | None, list[int]]] = []
+    for cc in chat_goldens:
+        norm_json = qt.normalize(json.loads(cc["raw_request"]))
+        err, rendered, ids = qt.render_encode_spans(norm_json, FIXED_NOW_UNIX, False)
+        hf_span_goldens.append((cc["name"], cc["expect_error"], err, ids))
+
+    qt.open_tokenizer(gguf_dir)
+    qt.open_template(gguf_dir, None)
+
+    gguf_vocab_all = qt.vocab_size(True)
+    expected_vocab_all = hf_vocab_with_added + m["gguf_extra_added_tokens"]
+    if gguf_vocab_all != expected_vocab_all:
+        raise AssertionError(
+            f"{m['name']} GGUF vocabSize(true)={gguf_vocab_all} != expected {expected_vocab_all} "
+            f"(HF {hf_vocab_with_added} + {m['gguf_extra_added_tokens']} converter-added tokens)"
+        )
+    gguf_vocab_base = qt.vocab_size(False)
+    if gguf_vocab_base != m["gguf_expected_vocab_no_added"]:
+        raise AssertionError(
+            f"{m['name']} GGUF vocabSize(false)={gguf_vocab_base} != expected {m['gguf_expected_vocab_no_added']}"
+        )
+
+    # 1. All 1,112,064 Unicode scalar values must match HF chunk SHA-256 digests bit-for-bit.
+    for idx, (chunk, expected_sha) in enumerate(zip(unicode_chunks, unicode_chunk_shas)):
+        got_sha = hash_u32_le_hex(qt.encode(chunk, False, False))
+        if got_sha != expected_sha:
+            raise AssertionError(f"{m['name']} GGUF unicode chunk {idx} sha mismatch: {got_sha} != {expected_sha}")
+
+    # 2. All 4-mode encode goldens.
+    for ec in encode_goldens:
+        got_ids = qt.encode(ec["text"], ec["add_special_tokens"], ec["encode_special_tokens"])
+        if got_ids != ec["ids"]:
+            raise AssertionError(
+                f"{m['name']} GGUF encode ({ec['add_special_tokens']},{ec['encode_special_tokens']}) "
+                f"mismatch on {ec['text']!r}: gguf={got_ids} hf={ec['ids']}"
+            )
+
+    # 3. All DecodeStream step-by-step goldens.
+    for dc in stream_goldens:
+        got_deltas = qt.decode_stream_steps(dc["ids"], dc["skip_special_tokens"])
+        if got_deltas != dc["deltas"]:
+            raise AssertionError(
+                f"{m['name']} GGUF DecodeStream(skip={dc['skip_special_tokens']}) mismatch: "
+                f"gguf={got_deltas} hf={dc['deltas']}"
+            )
+
+    # 4. All 22 chat template cases (render, flat encode, and origin-tagged render_encode_spans).
+    for cc, (_, expect_err, hf_err, hf_span_ids) in zip(chat_goldens, hf_span_goldens):
+        norm_json = qt.normalize(json.loads(cc["raw_request"]))
+        gguf_err, gguf_rendered, gguf_span_ids = qt.render_encode_spans(norm_json, FIXED_NOW_UNIX, False)
+        if expect_err:
+            if gguf_err != "TemplateError" or hf_err != "TemplateError":
+                raise AssertionError(
+                    f"{m['name']} GGUF chat error case {cc['name']}: gguf_err={gguf_err!r} hf_err={hf_err!r}"
+                )
+        else:
+            if gguf_err is not None:
+                raise AssertionError(f"{m['name']} GGUF chat case {cc['name']} failed: {gguf_err}")
+            if gguf_rendered != cc["rendered"]:
+                raise AssertionError(f"{m['name']} GGUF chat case {cc['name']} render mismatch")
+            flat_ids = qt.encode(gguf_rendered, False, False)
+            if flat_ids != cc["token_ids"]:
+                raise AssertionError(f"{m['name']} GGUF chat case {cc['name']} flat token_ids mismatch")
+            if gguf_span_ids != hf_span_ids:
+                raise AssertionError(
+                    f"{m['name']} GGUF chat case {cc['name']} render_encode_spans mismatch: "
+                    f"gguf={gguf_span_ids} hf={hf_span_ids}"
+                )
+
+    # 5. Documented GGUF converter CONTROL vs USER_DEFINED contract (packages/quicktok/README.md).
+    for tok_text in m["gguf_upgraded_control_tokens"]:
+        ids = qt.encode(tok_text, False, False)
+        if len(ids) != 1:
+            raise AssertionError(f"{m['name']} GGUF expected single CONTROL token for {tok_text!r}, got {ids}")
+        if qt.decode(ids, True) != "":
+            raise AssertionError(
+                f"{m['name']} GGUF converter change: {tok_text!r} is no longer skipped by skip_special_tokens=True"
+            )
+        if qt.decode(ids, False) != tok_text:
+            raise AssertionError(f"{m['name']} GGUF decode(skip=False) mismatch for {tok_text!r}")
+        if len(qt.encode(tok_text, False, True)) <= 1:
+            raise AssertionError(
+                f"{m['name']} GGUF converter change: {tok_text!r} was not blocked by encode_special_tokens=True"
+            )
+    for tok_text in m["gguf_preserved_user_defined_tokens"]:
+        ids = qt.encode(tok_text, False, False)
+        if len(ids) != 1:
+            raise AssertionError(f"{m['name']} GGUF expected single USER_DEFINED token for {tok_text!r}, got {ids}")
+        if qt.decode(ids, True) != tok_text:
+            raise AssertionError(
+                f"{m['name']} GGUF regression: {tok_text!r} dropped by skip_special_tokens=True (must stay USER_DEFINED)"
+            )
+        if qt.encode(tok_text, False, True) != ids:
+            raise AssertionError(
+                f"{m['name']} GGUF regression: {tok_text!r} changed under encode_special_tokens=True"
+            )
+
+    print(
+        f"  [PASS] GGUF-only parity: vocab={gguf_vocab_all} (base={gguf_vocab_base}), "
+        f"1,112,064 Unicode scalars (0 diffs), {len(encode_goldens)} 4-mode encode, "
+        f"{len(stream_goldens)} DecodeStream, {len(chat_goldens)} chat + render_encode_spans, "
+        f"{len(m['gguf_upgraded_control_tokens'])} documented CONTROL / "
+        f"{len(m['gguf_preserved_user_defined_tokens'])} USER_DEFINED tokens verified"
+    )
 
 
 def build_unicode_chunks(chunk_size: int = 2048) -> list[str]:
@@ -599,6 +820,7 @@ def main() -> int:
     ap.add_argument("--cache-dir", default=None, help="Optional HuggingFace cache directory")
     ap.add_argument("--offline", action="store_true", help="Require all HF files to already exist in cache")
     ap.add_argument("--export-zig-dir", default=None, help="Write self-contained golden bundle for Zig quicktok-golden-test replay")
+    ap.add_argument("--llama-cpp-dir", default=None, help="Path to pinned llama.cpp checkout containing convert_hf_to_gguf.py for --vocab-only GGUF parity")
     args = ap.parse_args()
 
     verify_python_versions()
@@ -612,13 +834,15 @@ def main() -> int:
 
         for m in MODELS:
             print(f"\n=== {m['name']} ({m['repo_id']}@{m['revision'][:12]}) ===")
-            model_dir = fetch_model_dir(m, args.cache_dir, args.offline)
+            extra_files = m["gguf_extra_files"] if args.llama_cpp_dir else None
+            model_dir = fetch_model_dir(m, args.cache_dir, args.offline, extra_files=extra_files)
             tok_path = os.path.join(model_dir, "tokenizer.json")
 
             py_tok = tokenizers.Tokenizer.from_file(tok_path)
             py_tok.no_truncation()
             py_tok.no_padding()
             qt.open_tokenizer(model_dir)
+            hf_vocab_with_added = qt.vocab_size(True)
             encode_goldens = []
             stream_goldens = []
             chat_goldens = []
@@ -885,6 +1109,32 @@ def main() -> int:
                     f"({len(observed_missing_branches)} exact branch guards, {len(observed_missing_lines)} exact line guards)"
                 )
 
+            exported_gguf_dir: str | None = None
+            if args.llama_cpp_dir:
+                with tempfile.TemporaryDirectory() as gtmp:
+                    gguf_only_dir = os.path.join(gtmp, m["name"])
+                    os.makedirs(gguf_only_dir, exist_ok=True)
+                    gguf_path = os.path.join(gguf_only_dir, "model.gguf")
+                    convert_vocab_only_gguf(args.llama_cpp_dir, model_dir, gguf_path)
+                    verify_gguf_parity(
+                        qt=qt,
+                        m=m,
+                        hf_dir=model_dir,
+                        gguf_dir=gguf_only_dir,
+                        unicode_chunks=unicode_chunks,
+                        unicode_chunk_shas=unicode_chunk_shas,
+                        encode_goldens=encode_goldens,
+                        stream_goldens=stream_goldens,
+                        chat_goldens=chat_goldens,
+                        hf_vocab_with_added=hf_vocab_with_added,
+                    )
+                    if args.export_zig_dir:
+                        rel_gguf = os.path.join("gguf_models", m["name"])
+                        dst_gguf_dir = os.path.join(args.export_zig_dir, rel_gguf)
+                        os.makedirs(dst_gguf_dir, exist_ok=True)
+                        shutil.copy2(gguf_path, os.path.join(dst_gguf_dir, "model.gguf"))
+                        exported_gguf_dir = rel_gguf
+
             exported_model_dir = model_dir
             if args.export_zig_dir:
                 rel_dir = os.path.join("models", m["name"])
@@ -894,7 +1144,7 @@ def main() -> int:
                     shutil.copy2(os.path.join(model_dir, fname), os.path.join(dst_dir, fname))
                 exported_model_dir = rel_dir
 
-            manifest_models.append({
+            model_entry = {
                 "name": m["name"],
                 "model_dir": exported_model_dir,
                 "sha256": m["sha256"],
@@ -903,7 +1153,10 @@ def main() -> int:
                 "decode_stream_cases": stream_goldens,
                 "chat_cases": chat_goldens,
                 "unicode_chunk_sha256s": unicode_chunk_shas,
-            })
+            }
+            if exported_gguf_dir is not None:
+                model_entry["gguf_model_dir"] = exported_gguf_dir
+            manifest_models.append(model_entry)
 
         if args.export_zig_dir:
             os.makedirs(args.export_zig_dir, exist_ok=True)

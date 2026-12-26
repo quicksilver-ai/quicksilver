@@ -345,7 +345,8 @@ cat > "$tmp/engine.c" <<'EOF'
 size_t qs_engine_options_schema_v1(uint8_t *out, size_t cap) {
   static const char list[] =
       "{\"schema\":1,\"options\":[{\"name\":\"prefill_chunk\",\"type\":\"integer\","
-      "\"default\":512,\"min\":1,\"help\":\"Prompt tokens per chunk.\"}]}";
+      "\"default\":512,\"min\":1,\"help\":\"Prompt tokens per chunk.\"},"
+      "{\"name\":\"cache\",\"type\":\"size\",\"default\":\"1K\",\"help\":\"Newer type.\"}]}";
   if (out && cap >= sizeof(list) - 1) memcpy(out, list, sizeof(list) - 1);
   return sizeof(list) - 1;
 }
@@ -377,11 +378,12 @@ expect_line "Default: 512 (min: 1)"
 run_with_engine recipe help --engine "$tmp/missing.so"
 expect_line "missing or cannot be loaded"
 
-if run_with_engine --engine "$tmp/libengine.so" --model "$tmp/empty" --engine-options '{"prefil_chunk":1}'; then
+if run_with_engine --engine "$tmp/libengine.so" --model "$tmp/empty" --engine-options '{"cache":"2K","prefil_chunk":1}'; then
   echo "FAIL test 5: qsrv accepted an unknown engine option" >&2
   exit 1
 fi
-expect_line 'unknown engine option "prefil_chunk"; the engine accepts: prefill_chunk (set in --engine-options)'
+expect_line 'unknown engine option "prefil_chunk"; the engine accepts: prefill_chunk, cache (set in --engine-options)'
+expect_line "does not know how to check engine option 'cache'"
 if grep -Fq "tokenizer" "$tmp/engine.log"; then
   echo "FAIL test 5: qsrv opened the tokenizer before it refused the option:" >&2
   cat "$tmp/engine.log" >&2

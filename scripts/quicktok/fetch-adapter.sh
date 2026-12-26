@@ -22,7 +22,43 @@ esac
 
 staging="$repo_root/.quickpack/quicktok"
 mkdir -p "$staging"
-cp "$repo_root/packages/quicktok/quickpack.yaml" "$staging/quickpack.yaml"
+# Stage only the external `mlx_serve_text` vendor adapter for frozen `qpk`
+# verification: in-tree sibling `quicksilver-ai/quicksilver` entries (e.g.
+# `quickformats`) are wired directly by Zig from the monorepo checkout and are
+# intentionally absent from the external adapter lockfile.
+awk '
+  /^libs:[[:space:]]*$/ { in_libs = 1; print; next }
+  in_libs && /^[^[:space:]]/ { in_libs = 0; skip = 0; print; next }
+  in_libs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+    if ($1 == "mlx_serve_text:") {
+      skip = 0
+      saw_mlx = 1
+      print
+    } else {
+      skip = 1
+      skipped_name = $1
+      saw_in_tree_repo = 0
+    }
+    next
+  }
+  in_libs && skip {
+    if ($0 ~ /^[[:space:]]+repo:[[:space:]]*quicksilver-ai\/quicksilver[[:space:]]*$/) {
+      saw_in_tree_repo = 1
+    }
+    next
+  }
+  { print }
+  END {
+    if (!saw_mlx) {
+      print "fetch-adapter.sh: mlx_serve_text entry missing from packages/quicktok/quickpack.yaml" > "/dev/stderr"
+      exit 1
+    }
+    if (skipped_name != "" && !saw_in_tree_repo) {
+      print "fetch-adapter.sh: unexpected non-monorepo lib entry " skipped_name " in packages/quicktok/quickpack.yaml" > "/dev/stderr"
+      exit 1
+    }
+  }
+' "$repo_root/packages/quicktok/quickpack.yaml" > "$staging/quickpack.yaml"
 cp "$repo_root/packages/quicktok/quickpack.lock" "$staging/quickpack.lock"
 
 (

@@ -6,17 +6,17 @@ The standard BF16 matrix core for Apple Metal 4.0 NAX matrix units. It multiplie
 
 Built from the KGDAG. The graphs are in `packages/groups/nax_bf16/src/graphs.zig`; every entry of `PHASE1_AOT_MATRIX` uses math order `fast_lossless`, backend `metal` and tag `nax_bf16`, which gives math mode `fast`.
 
-Example graph: `nax_bf16_gemm_nt_bf16` in `packages/groups/nax_bf16/src/graphs.zig` (`Y[M, N] = X[M, K] @ W[N, K]^T`, `k_fold = null`).
+Example graph: `nax_bf16_gemm_nt_residual_bf16` in `packages/groups/nax_bf16/src/graphs.zig` (`Y[M, N] = X[M, K] @ W[N, K]^T + residual[M, N]`, `k_fold = null`).
 
 ```mermaid
 flowchart LR
-  subgraph G["graph nax_bf16_gemm_nt_bf16"]
+  subgraph G["graph nax_bf16_gemm_nt_residual_bf16"]
     pre["act_prepass slot<br/>(empty)"]
     act["act slot<br/>NaxBf16ActLoader"]
     w["weight slot<br/>Bf16DenseWeightLoader"]
     kf["k_fold slot<br/>(empty)"]
     core["NaxBf16MatmulCore<br/>NAX BF16, BM 64, BN 64, BK 32"]
-    st["store slot<br/>NaxBf16StoreBf16"]
+    st["store slot<br/>NaxBf16ResidualAddStore"]
     act --> core
     pre -.-> core
     w --> core
@@ -25,10 +25,11 @@ flowchart LR
   end
   x["x_in bf16 [M, K]"] --> act
   wt["w_in bf16 [N, K]"] --> w
+  res["residual bf16 [M, N]"] --> st
   st --> y["y_out bf16 [M, N]"]
 ```
 
-Swap the loader or the store hook for a quantized loader or a fused output; `nax_bf16_gemm_q4_g64_residual_bf16` is one such graph. The other graphs are listed in `packages/groups/nax_bf16/src/graphs.zig` and selected by `SUPPORTED_COMPOSITIONS` in `packages/groups/nax_bf16/src/dispatch.zig`.
+Swap the loader or the store hook for a quantized loader or a different epilogue; `nax_bf16_gemm_nt_bias_bf16`, `nax_bf16_gemm_q4_g64_residual_bf16`, and `nax_bf16_gemm_q4_g64_silu_bf16` are the other `NaxBf16MatmulCore` graphs in `packages/groups/nax_bf16/src/graphs.zig` selected by `SUPPORTED_COMPOSITIONS` in `packages/groups/nax_bf16/src/dispatch.zig`.
 
 ## Inputs and outputs
 
@@ -52,7 +53,7 @@ Swap the loader or the store hook for a quantized loader or a fused output; `nax
 
 ## Dispatch
 
-- Grid: `planDispatch` returns `.{ ceilDivPos(n, sel.tile.bn), ceilDivPos(m, sel.tile.bm), 1 }`. `launchGeometry` in `packages/groups/nax_bf16/src/root.zig` returns `(tn, tm, tile.split_k)` for `tile.swz == 0`, and a flat `grid_x = tm * tn * tile.split_k` for `tile.swz > 0`, which the core un-swizzles from `QS_BLOCK_IDX_X()`. All 15 `nax_bf16_gemm_*` (`NaxBf16MatmulCore`) graphs use `swz = 0`, `split_k = 1`, `BM = 64, BN = 64, BK = 32, NSG = 4, WM = 2, WN = 2`; a `comptime` block in `packages/groups/nax_bf16/src/dispatch.zig` fails the build if a `SUPPORTED_COMPOSITIONS` entry drifts in `bm`, `bn`, `bk`, `nsg` or `split_k`, or in its occupancy contract. It does not check `swz`, `WM` or `WN`.
+- Grid: `planDispatch` returns `.{ ceilDivPos(n, sel.tile.bn), ceilDivPos(m, sel.tile.bm), 1 }`. `launchGeometry` in `packages/groups/nax_bf16/src/root.zig` returns `(tn, tm, tile.split_k)` for `tile.swz == 0`, and a flat `grid_x = tm * tn * tile.split_k` for `tile.swz > 0`, which the core un-swizzles from `QS_BLOCK_IDX_X()`. All 4 `nax_bf16_gemm_*` (`NaxBf16MatmulCore`) graphs use `swz = 0`, `split_k = 1`, `BM = 64, BN = 64, BK = 32, NSG = 4, WM = 2, WN = 2`; a `comptime` block in `packages/groups/nax_bf16/src/dispatch.zig` fails the build if a `SUPPORTED_COMPOSITIONS` entry drifts in `bm`, `bn`, `bk`, `nsg` or `split_k`, or in its occupancy contract. It does not check `swz`, `WM` or `WN`.
 - Threadgroup: `planDispatch` returns `tg = .{ SIMD_WIDTH, sel.tile.nsg, 1 }`, that is `(32, 4, 1)`, 128 threads. `launchGeometry` gives `tg_x = tile.nsg * 32`.
 - Threadgroup memory: `smem_bytes<Binding>()` is `16u` on the direct-tensor path and `(2u * BN * tgp_stride(FG) * 2u + 15u) & ~15u` on the TGP-staged path. Only the TGP-staged path has `QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u, ...)` (compile time); `validatePsoOccupancy` returns `error.ThreadgroupSramExceeded` at runtime when the PSO's static threadgroup memory is above `MAX_STATIC_TG_SRAM_BYTES` (16,384).
 - Template arguments: `Tile` fields from the graph (`BM`, `BN`, `FG`, `NSG`, `WM`, `WN`, `TRANSPOSE_B`, `ALIGN_M/N/K`, `SWZ`, `COMPTIME_N/K`); no function constants.
@@ -63,11 +64,11 @@ Swap the loader or the store hook for a quantized loader or a fused output; `nax
 
 - Math mode: the `nax_bf16` tag has no override, so `math_mode.pipelineMathMode` maps `MathOrder.fast_lossless` to `fast` (every matrix entry uses `fast_lossless`).
 - Accumulation is fp32 in the NAX cooperative tensor; the store hook rounds once to BF16 with `qs_f32_to_nbf16`.
-- The zero-overhead proofs `metal4-air-nax-bf16-nt`, `metal4-air-nax-bf16-q4-g64`, `metal4-air-nax-bf16-q4-g64-residual`, `metal4-air-nax-bf16-q4-0` and `metal4-air-nax-bf16-fp8-b128` in `packages/groups/nax_bf16/air_proofs.zig` compare generated and hand-written AIR, which must be equal; a planted mutant must differ.
+- The zero-overhead proof `metal4-air-nax-bf16-q4-g64-residual` in `packages/groups/nax_bf16/air_proofs.zig` compares generated and hand-written AIR, which must be equal; a planted mutant must differ.
 
 ## Limits
 
 - Compile-time assertions in `NaxBf16MatmulCore::run` (`QS_STATIC_ASSERT`): `IS_IDENTITY_KFOLD` (`k_fold == null`), `WeightLoader::is_direct_tensor != WeightLoader::uses_tgp_staging`, `WM * WN == NSG`, `(BM % WM) == 0u && (BN % WN) == 0u`. The TGP-staged path adds `TRANSPOSE_B`, `smem_bytes<Binding>() <= 16384u` and `SMB_STRIDE >= BK`.
-- Runtime: the core returns if `M <= 0 || N <= 0 || K <= 0` or `m0 >= M || n0 >= N`, and the TGP-staged path returns if `(K % (int)WeightLoader::k_quantum) != 0`. `planDispatch` returns `error.InvalidShape` when `m == 0 or n == 0 or k == 0` or `(k % sel.tile.k_quantum) != 0` (the table's `k_quantum` is 1 for dense BF16, 64 for MLX affine G64, 32 for the other formats), and `error.UnsupportedComposition` for `.moe_bm32`.
+- Runtime: the core returns if `M <= 0 || N <= 0 || K <= 0` or `m0 >= M || n0 >= N`, and the TGP-staged path returns if `(K % (int)WeightLoader::k_quantum) != 0`. `planDispatch` returns `error.InvalidShape` when `m == 0 or n == 0 or k == 0` or `(k % sel.tile.k_quantum) != 0` (the table's `k_quantum` is 1 for dense BF16, 64 for MLX affine Q4_G64).
 - Partial tiles: `m_len` and `n_len` are clamped to `M - m0` and `N - n0` unless `ALIGN_M`/`ALIGN_N`, and `k_len` to `K - k0` unless `ALIGN_K`; `make_tensor` and the store hook use those lengths.
 - Metal 4.0 only; there is no fallback path on other backends or without NAX.

@@ -6,9 +6,8 @@
 //! `source = flatten` units such as `qs_mlx_compiled_act.metal` and `qs_mlx_compiled_extra.metal`,
 //! plus all generated KGDAG fusion units) against `src/zigcheck/kernel_gpu_coverage.tsv`.
 //!
-//! Actual GPU dispatch proof is enforced at runtime by the live GPU test binaries
-//! (`src/gpu_tests/kernel_coverage_gate.zig` for `gpu-test` rows and
-//! `packages/groups/qwen4/src/tests_parity.zig` for `qwen4-fus-parity` rows) via the
+//! Actual GPU dispatch proof is enforced at runtime by the live GPU test binary
+//! (`src/gpu_tests/kernel_coverage_gate.zig` for `gpu-test` rows) via the
 //! zero-product-cost `builtin.is_test` dispatch recorder in `src/encoder.zig` / `src/replay.zig`.
 //!
 //! Fails closed with row ID `MU-2` on:
@@ -16,8 +15,7 @@
 //!    (or whose recorded unit name disagrees with `metal_units.units`).
 //! 2. Any stale or duplicate entry in `kernel_gpu_coverage.tsv` that no longer exists in
 //!    `metal_units.units`.
-//! 3. Any coverage row whose suite column is not an admitted live GPU suite (`gpu-test` or
-//!    `qwen4-fus-parity`).
+//! 3. Any coverage row whose suite column is not the admitted live GPU suite (`gpu-test`).
 
 const std = @import("std");
 const metal_units = @import("metal_units");
@@ -389,8 +387,7 @@ pub fn extractKernelsFromSource(
 }
 
 fn isAllowedSuite(suite: []const u8) bool {
-    return std.mem.eql(u8, suite, "gpu-test") or
-        std.mem.eql(u8, suite, "qwen4-fus-parity");
+    return std.mem.eql(u8, suite, "gpu-test");
 }
 
 fn isAllowedCap(cap: []const u8) bool {
@@ -466,23 +463,23 @@ pub fn checkUnitsAndTsv(
 
         var cols = std.mem.splitScalar(u8, line, '\t');
         const kname = cols.next() orelse {
-            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (expected: <kernel>\\t<unit>\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)", "");
+            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (expected: <kernel>\\t<unit>\\tgpu-test\\t<any|nax|m5>)", "");
             continue;
         };
         const uname = cols.next() orelse {
-            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing unit; expected: <kernel>\\t<unit>\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)", kname);
+            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing unit; expected: <kernel>\\t<unit>\\tgpu-test\\t<any|nax|m5>)", kname);
             continue;
         };
         const suite = cols.next() orelse {
-            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing suite; expected: <kernel>\\t<unit>\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)", kname);
+            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing suite; expected: <kernel>\\t<unit>\\tgpu-test\\t<any|nax|m5>)", kname);
             continue;
         };
         const cap = cols.next() orelse {
-            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing host capability; expected: <kernel>\\t<unit>\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)", kname);
+            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (missing host capability; expected: <kernel>\\t<unit>\\tgpu-test\\t<any|nax|m5>)", kname);
             continue;
         };
         if (cols.next() != null) {
-            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (extra column; expected: <kernel>\\t<unit>\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)", kname);
+            try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", "malformed coverage row (extra column; expected: <kernel>\\t<unit>\\tgpu-test\\t<any|nax|m5>)", kname);
             continue;
         }
 
@@ -506,7 +503,7 @@ pub fn checkUnitsAndTsv(
         }
 
         if (!isAllowedSuite(suite)) {
-            const msg = try std.fmt.allocPrint(allocator, "invalid GPU suite '{s}' for kernel '{s}' (expected 'gpu-test' or 'qwen4-fus-parity')", .{ suite, kname });
+            const msg = try std.fmt.allocPrint(allocator, "invalid GPU suite '{s}' for kernel '{s}' (expected 'gpu-test')", .{ suite, kname });
             defer allocator.free(msg);
             try report.addFinding(allocator, COVERAGE_TSV_PATH, line_no, 1, "MU-2", msg, kname);
         }
@@ -526,7 +523,7 @@ pub fn checkUnitsAndTsv(
         if (!covered.contains(entry.key_ptr.*)) {
             const msg = try std.fmt.allocPrint(
                 allocator,
-                "precompiled Metal kernel '{s}' in unit '{s}' has no coverage row in {s} (add: {s}\\t{s}\\t<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>)",
+                "precompiled Metal kernel '{s}' in unit '{s}' has no coverage row in {s} (add: {s}\\t{s}\\tgpu-test\\t<any|nax|m5>)",
                 .{ entry.key_ptr.*, entry.value_ptr.*, COVERAGE_TSV_PATH, entry.key_ptr.*, entry.value_ptr.* },
             );
             defer allocator.free(msg);
@@ -621,7 +618,7 @@ test "MU-2: catches uncovered kernel (with row format hint), stale row, and inva
         const good_tsv =
             "qs_demo_a\tqs_demo.qk.hpp\tgpu-test\tany\n" ++
             "qs_demo_b\tqs_demo.qk.hpp\tgpu-test\tunreached:#1302-native-only\n" ++
-            "qs_fus__gen_demo\tgen_demo.metal\tqwen4-fus-parity\tm5\n";
+            "qs_fus__gen_demo\tgen_demo.metal\tgpu-test\tm5\n";
         var rep: root.Report = .{};
         defer rep.deinit(a);
         try checkUnitsAndTsv(a, &units, good_tsv, &rep);
@@ -632,17 +629,17 @@ test "MU-2: catches uncovered kernel (with row format hint), stale row, and inva
     {
         const missing_tsv =
             "qs_demo_a\tqs_demo.qk.hpp\tgpu-test\tany\n" ++
-            "qs_fus__gen_demo\tgen_demo.metal\tqwen4-fus-parity\tnax\n";
+            "qs_fus__gen_demo\tgen_demo.metal\tgpu-test\tnax\n";
         var rep: root.Report = .{};
         defer rep.deinit(a);
         try checkUnitsAndTsv(a, &units, missing_tsv, &rep);
         try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
         try std.testing.expectEqualStrings("MU-2", rep.findings.items[0].row_id);
         try std.testing.expectEqualStrings("qs_demo_b", rep.findings.items[0].decl);
-        try std.testing.expect(std.mem.indexOf(u8, rep.findings.items[0].message, "<gpu-test|qwen4-fus-parity>\\t<any|nax|m5>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rep.findings.items[0].message, "gpu-test\\t<any|nax|m5>") != null);
     }
 
-    // 3. Stale row (`qs_deleted_k`) + invalid suite (`token::fake`) + bare `unreached:` -> fails MU-2
+    // 3. Stale row (`qs_deleted_k`) + invalid suites (`token::fake` and retired `qwen4-fus-parity`) + bare `unreached:` -> fails MU-2
     {
         const bad_tsv =
             "qs_demo_a\tqs_demo.qk.hpp\tsrc/gpu_tests/demo.zig::fake_token\tany\n" ++
@@ -652,7 +649,7 @@ test "MU-2: catches uncovered kernel (with row format hint), stale row, and inva
         var rep: root.Report = .{};
         defer rep.deinit(a);
         try checkUnitsAndTsv(a, &units, bad_tsv, &rep);
-        try std.testing.expectEqual(@as(usize, 3), rep.findings.items.len);
+        try std.testing.expectEqual(@as(usize, 4), rep.findings.items.len);
     }
 }
 

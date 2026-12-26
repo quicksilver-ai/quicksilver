@@ -16,3 +16,8 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickformats
     version: "^0.1.0"
+  quickweights:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickweights
+    version: "^0.1.0"

@@ -87,15 +87,22 @@ pub const OptionsDiagnostic = struct {
     buf: [1024]u8 = undefined,
     len: usize = 0,
     key_buf: [128]u8 = undefined,
+    /// Length of the whole name, which can be more than `key_buf` holds.
     key_len: usize = 0,
 
     pub fn message(self: *const OptionsDiagnostic) []const u8 {
         return self.buf[0..self.len];
     }
 
-    /// Name of the refused option. Empty if the refusal is not about one option.
+    /// Name of the refused option, cut to the size of `key_buf`. Empty if the refusal is not about
+    /// one option.
     pub fn key(self: *const OptionsDiagnostic) []const u8 {
-        return self.key_buf[0..self.key_len];
+        return self.key_buf[0..@min(self.key_len, self.key_buf.len)];
+    }
+
+    /// True if the refusal is about the option `name`. Works for names of any length.
+    pub fn isAbout(self: *const OptionsDiagnostic, name: []const u8) bool {
+        return name.len > 0 and name.len == self.key_len and std.mem.startsWith(u8, name, self.key());
     }
 
     pub fn set(self: *OptionsDiagnostic, comptime fmt: []const u8, args: anytype) void {
@@ -112,8 +119,9 @@ pub const OptionsDiagnostic = struct {
 
     fn setForKey(self: *OptionsDiagnostic, name: []const u8, comptime fmt: []const u8, args: anytype) void {
         self.set(fmt, args);
-        self.key_len = @min(name.len, self.key_buf.len);
-        @memcpy(self.key_buf[0..self.key_len], name[0..self.key_len]);
+        self.key_len = name.len;
+        const kept = @min(name.len, self.key_buf.len);
+        @memcpy(self.key_buf[0..kept], name[0..kept]);
     }
 };
 
@@ -225,6 +233,12 @@ pub fn checkOptionSpecs(
     specs: []const OptionSpec,
     diag: *OptionsDiagnostic,
 ) SchemaError!void {
+    // The list has one "min" and one "max", so a host would enforce a bound that `accepts` ignores.
+    for (specs) |*spec| {
+        const wrong_int = spec.kind != .integer and (spec.min_int != null or spec.max_int != null);
+        const wrong_num = spec.kind != .number and (spec.min_num != null or spec.max_num != null);
+        if (wrong_int or wrong_num) return malformed(diag, spec.name, "has a bound for another type");
+    }
     const json = try formatOptionsSchemaJsonAlloc(allocator, specs);
     defer allocator.free(json);
     if (json.len > MAX_OPTIONS_SCHEMA_BYTES) {
@@ -309,11 +323,22 @@ fn isOptionName(s: []const u8) bool {
     return true;
 }
 
+/// True for a character that can control a terminal or start a new line there: C0, DEL, C1 and the
+/// Unicode line and paragraph separators.
+pub fn isTerminalControl(cp: u21) bool {
+    return switch (cp) {
+        0...0x1f, 0x7f...0x9f, 0x2028, 0x2029 => true,
+        else => false,
+    };
+}
+
 /// The host prints these texts on a terminal.
-fn isOneLineText(s: []const u8) bool {
+pub fn isOneLineText(s: []const u8) bool {
     if (s.len == 0) return false;
-    for (s) |c| {
-        if (std.ascii.isControl(c)) return false;
+    const view = std.unicode.Utf8View.init(s) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (isTerminalControl(cp)) return false;
     }
     return true;
 }
@@ -531,7 +556,7 @@ test "#1656: an engine table survives the copy-out and parse unchanged" {
     try std.testing.expectEqual(needed, copyOutOptionsSchemaJson(&TEST_SPECS, buf.ptr, needed - 1));
     for (buf) |b| try std.testing.expectEqual(@as(u8, 0xaa), b);
 
-    try std.testing.expectEqual(needed, copyOutOptionsSchemaJson(&TEST_SPECS, buf.ptr, buf.len));
+    try std.testing.expectEqual(needed, copyOutOptionsSchemaJson(&TEST_SPECS, buf.ptr, needed));
     try std.testing.expectEqual(@as(u8, 0xaa), buf[needed]);
 
     var schema = try parseOptionsSchemaJson(std.testing.allocator, buf[0..needed], &diag);
@@ -612,6 +637,13 @@ test "#1656: a malformed list is refused" {
         .{ .json = "{\"schema\":1,\"options\":[{\"name\":\"a\",\"type\":\"string\",\"choices\":[\"x\"],\"default\":\"x\",\"help\":\"h\"}]}", .want = "\"choices\"" },
         .{ .json = "{\"schema\":1,\"options\":[{\"name\":\"a\",\"type\":\"string\",\"default\":\"\",\"applies_to\":[],\"help\":\"h\"}]}", .want = "\"applies_to\"" },
         .{ .json = "{\"schema\":1,\"options\":[{\"name\":\"a\",\"type\":\"string\",\"default\":\"\",\"help\":\"two\\nlines\"}]}", .want = "\"help\"" },
+        .{ .json = "{\"schema\":1,\"options\":[{\"name\":\"aB\",\"type\":\"string\",\"default\":\"\",\"help\":\"h\"}]}", .want = "\"name\"" },
+        .{ .json = "{\"schema\":1,\"options\":[{\"name\":\"a\",\"type\":\"x\\u0085\",\"default\":1,\"help\":\"h\"}]}", .want = "\"type\"" },
+        .{ .json = "{\"schema\":1,\"options\":[{\"name\":\"a\",\"type\":\"string\",\"default\":\"\",\"help\":\"red \\u009b31m\"}]}", .want = "\"help\"" },
+        .{ .json = "{\"schema\":1,\"options\":[{\"name\":\"a\",\"type\":\"choice\",\"choices\":[\"x\",\"y\\u2028\"],\"default\":\"x\",\"help\":\"h\"}]}", .want = "\"choices\"" },
+        .{ .json = "{\"schema\":1,\"options\":[{\"name\":\"a\",\"type\":\"string\",\"default\":\"\",\"applies_to\":[\"\\u2029\"],\"help\":\"h\"}]}", .want = "\"applies_to\"" },
+        .{ .json = "{\"schema\":1,\"options\":[{\"name\":\"a\",\"type\":\"number\",\"default\":1e999,\"help\":\"h\"}]}", .want = "\"default\"" },
+        .{ .json = "{\"schema\":1,\"options\":[{\"name\":\"a\",\"type\":\"number\",\"default\":1,\"max\":1e999,\"help\":\"h\"}]}", .want = "\"max\"" },
         .{ .json = "{\"schema\":1,\"options\":[{\"name\":\"a\",\"type\":\"boolean\",\"default\":true,\"help\":\"h\"},{\"name\":\"a\",\"type\":\"boolean\",\"default\":true,\"help\":\"h\"}]}", .want = "twice" },
     };
     for (cases) |c| {
@@ -622,10 +654,32 @@ test "#1656: a malformed list is refused" {
     }
 
     var diag: OptionsDiagnostic = .{};
-    const both_bounds = [_]OptionSpec{.{ .name = "a", .kind = .integer, .default_json = "1", .min_int = 0, .min_num = 0, .help = "h" }};
-    try std.testing.expectError(error.InvalidOptionsSchema, checkOptionSpecs(std.testing.allocator, &both_bounds, &diag));
+    // The engine's own check ignores a bound of the other type, but the host would enforce it.
+    for ([_]OptionSpec{
+        .{ .name = "a", .kind = .integer, .default_json = "1", .min_int = 0, .min_num = 0, .help = "h" },
+        .{ .name = "a", .kind = .integer, .default_json = "1", .max_num = 2, .help = "h" },
+        .{ .name = "a", .kind = .number, .default_json = "1", .min_int = 0, .help = "h" },
+        .{ .name = "a", .kind = .number, .default_json = "1", .max_int = 2, .help = "h" },
+    }) |spec| {
+        try std.testing.expectError(error.InvalidOptionsSchema, checkOptionSpecs(std.testing.allocator, &.{spec}, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "option \"a\"") != null);
+    }
     const unknown = [_]OptionSpec{.{ .name = "a", .kind = .unknown, .unknown_type = "new", .default_json = "1", .help = "h" }};
     try std.testing.expectError(error.InvalidOptionsSchema, checkOptionSpecs(std.testing.allocator, &unknown, &diag));
+}
+
+test "#1709: a list of exactly the size limit is accepted, one byte more is not" {
+    const allocator = std.testing.allocator;
+    var diag: OptionsDiagnostic = .{};
+    var specs = [_]OptionSpec{.{ .name = "a", .kind = .boolean, .default_json = "true", .help = "h" }};
+    const without_help = copyOutOptionsSchemaJson(&specs, null, 0) - 1;
+    const help = try allocator.alloc(u8, MAX_OPTIONS_SCHEMA_BYTES - without_help + 1);
+    defer allocator.free(help);
+    @memset(help, 'h');
+    specs[0].help = help[0 .. help.len - 1];
+    try checkOptionSpecs(allocator, &specs, &diag);
+    specs[0].help = help;
+    try std.testing.expectError(error.InvalidOptionsSchema, checkOptionSpecs(allocator, &specs, &diag));
 }
 
 test "#1656: parsing and checking free everything when memory runs out" {
