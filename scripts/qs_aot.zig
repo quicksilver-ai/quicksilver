@@ -1430,11 +1430,17 @@ fn runProbeMode(
         rejects.deinit(gpa);
     }
 
-    // Write probe32.metal
+    // Single owner for std and min-OS flags (S3: metal_units.MetalStd).
+    const m32_std = metal_units.MetalStd.metal3_2.stdFlag();
+    const m32_min_os = metal_units.MetalStd.metal3_2.minOsFlag();
+    const m40_std = metal_units.MetalStd.metal4_0.stdFlag();
+    const m40_min_os = metal_units.MetalStd.metal4_0.minOsFlag();
+
+    // Write probe32.metal using single-owner metal_cli probe source.
     {
         var f = try tmp_dir.createFile(io, "probe32.metal", .{});
         defer f.close(io);
-        try f.writeStreamingAll(io, "kernel void _qs_probe32(device int* p [[buffer(0)]]) { p[0] = 1; }\n");
+        try f.writeStreamingAll(io, metal_verify_record.cli.defaultProbeSource(m32_std));
     }
     const p32_src = try std.fs.path.join(gpa, &.{ tmp_abs, "probe32.metal" });
     defer gpa.free(p32_src);
@@ -1442,12 +1448,6 @@ fn runProbeMode(
     defer gpa.free(p32_air);
     const p32_lib = try std.fs.path.join(gpa, &.{ tmp_abs, "probe32.metallib" });
     defer gpa.free(p32_lib);
-
-    // Single owner for std and min-OS flags (S3: metal_units.MetalStd).
-    const m32_std = metal_units.MetalStd.metal3_2.stdFlag();
-    const m32_min_os = metal_units.MetalStd.metal3_2.minOsFlag();
-    const m40_std = metal_units.MetalStd.metal4_0.stdFlag();
-    const m40_min_os = metal_units.MetalStd.metal4_0.minOsFlag();
 
     // Probe 1: metal3.2 — probe bare `-std=metal3.2` (with `-isysroot <sdk>`) FIRST and omit
     // `-mmacosx-version-min=15.0` whenever accepted so every precompiled unit's AIR target triple
@@ -1577,13 +1577,7 @@ fn runProbeMode(
         {
             var f = try tmp_dir.createFile(io, "probe40.metal", .{});
             defer f.close(io);
-            try f.writeStreamingAll(io,
-                \\#include <metal_stdlib>
-                \\#include <metal_tensor>
-                \\using namespace metal;
-                \\kernel void _qs_probe40(device int* p [[buffer(0)]]) { p[0] = 1; }
-                \\
-            );
+            try f.writeStreamingAll(io, metal_verify_record.cli.defaultProbeSource(m40_std));
         }
         const p40_src = try std.fs.path.join(gpa, &.{ tmp_abs, "probe40.metal" });
         defer gpa.free(p40_src);
@@ -1744,10 +1738,10 @@ fn buildMetalCompileFlags(
     out_flags: *std.ArrayListUnmanaged([]const u8),
     err_msg_out: *?[]const u8,
 ) bool {
-    const min_os_flag: ?[]const u8 = switch (metal_std) {
-        .metal3_2 => if (probe.metal32_needs_min_os) opts.min_os_flag else null,
-        .metal4_0 => if (probe.metal4_needs_min_os) opts.min_os_flag else null,
-    };
+    const min_os_flag = metal_verify_record.cli.resolveMinOsFlag(switch (metal_std) {
+        .metal3_2 => probe.metal32_needs_min_os,
+        .metal4_0 => probe.metal4_needs_min_os,
+    }, opts.min_os_flag);
     var math_buf: [2][]const u8 = undefined;
     var math_len: usize = 0;
     switch (probe.math_flag_kind) {

@@ -15,9 +15,16 @@ pub const MetalCliError = error{
     InvalidDeveloperDir,
     InvalidSdkPath,
     InvalidStdFlag,
+    InvalidMinOsFlag,
     InvalidPath,
     XcrunQueryFailed,
     MetalSpawnFailed,
+    MetalProbeFailed,
+    InvalidSdkVersion,
+    InvalidMetallib,
+    UnsupportedMetallibPlatform,
+    MetallibVersionBelowSdk,
+    MetallibMixedAirVersion,
     OutOfMemory,
 };
 
@@ -166,6 +173,11 @@ pub fn appendMetalCompileFlags(
             return MetalCliError.InvalidStdFlag;
         }
     }
+    if (spec.min_os_flag) |mf| {
+        if (!std.mem.startsWith(u8, mf, "-mmacosx-version-min=") or mf.len <= "-mmacosx-version-min=".len) {
+            return MetalCliError.InvalidMinOsFlag;
+        }
+    }
 
     out_flags.appendSlice(allocator, &.{ "-isysroot", spec.sdk_path }) catch return MetalCliError.OutOfMemory;
     if (spec.lang_flag) |lf| {
@@ -244,6 +256,293 @@ pub fn runMetalCompile(
         .stdout = raw.stdout,
         .stderr = raw.stderr,
     };
+}
+
+/// Canonical minimal MSL probe source for testing whether a `metal` compiler accepts `std_flag`
+/// without `-mmacosx-version-min`. Metal 4 standards include `<metal_tensor>`.
+pub fn defaultProbeSource(std_flag: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, std_flag, "-std=metal4")) {
+        return "#include <metal_stdlib>\n" ++
+            "#include <metal_tensor>\n" ++
+            "using namespace metal;\n" ++
+            "kernel void _qs_probe40(device int* p [[buffer(0)]]) { p[0] = 1; }\n";
+    }
+    return "kernel void _qs_probe32(device int* p [[buffer(0)]]) { p[0] = 1; }\n";
+}
+
+/// Single-owner min-OS flag rule: omit `-mmacosx-version-min` whenever the compiler accepts
+/// `-std=<std>` + `-isysroot <sdk>` without it so AIR and `.metallib` versions match the SDK
+/// instead of silently downgrading (e.g. AIR 2.9 -> 2.8 / `matmul2d` v2 -> v1).
+pub fn resolveMinOsFlag(needs_min_os: bool, fallback_min_os_flag: []const u8) ?[]const u8 {
+    return if (needs_min_os) fallback_min_os_flag else null;
+}
+
+pub const MinOsProbeSpec = struct {
+    metal_bin: []const u8,
+    sdk_path: []const u8,
+    std_flag: []const u8,
+    fallback_min_os_flag: []const u8,
+    /// Optional verified `DEVELOPER_DIR` (absolute path). When set, probe compiles run under
+    /// `buildAllowListedEnv(allocator, developer_dir, tmp_dir, tmp_dir)`.
+    developer_dir: ?[]const u8 = null,
+    /// Directory passed as `TMPDIR`/`HOME` when `developer_dir` is set.
+    tmp_dir: []const u8 = "/tmp",
+    /// Pre-written minimal `.metal` probe source file (e.g. `defaultProbeSource(std_flag)`).
+    src_path: []const u8,
+    /// Output `.air` path written by the probe compile.
+    out_path: []const u8,
+};
+
+pub const MinOsProbeResult = struct {
+    /// `null` when bare `-std=<std>` + `-isysroot <sdk>` succeeded; `fallback_min_os_flag` only
+    /// when bare compilation failed and retrying with `fallback_min_os_flag` succeeded.
+    min_os_flag: ?[]const u8,
+    bare_accepted: bool,
+};
+
+/// Single-owner probe implementing the canonical `-mmacosx-version-min` rule:
+/// tries `-isysroot <sdk> <std_flag> -c <src> -o <out>` FIRST and omits `-mmacosx-version-min`
+/// whenever accepted; falls back to `fallback_min_os_flag` only when the bare compile fails.
+pub fn probeMinOsFlag(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    spec: MinOsProbeSpec,
+) MetalCliError!MinOsProbeResult {
+    if (!std.mem.startsWith(u8, spec.std_flag, "-std=") or spec.std_flag.len <= "-std=".len) {
+        return MetalCliError.InvalidStdFlag;
+    }
+    if (!std.mem.startsWith(u8, spec.fallback_min_os_flag, "-mmacosx-version-min=") or
+        spec.fallback_min_os_flag.len <= "-mmacosx-version-min=".len)
+    {
+        return MetalCliError.InvalidMinOsFlag;
+    }
+
+    var clean_env_opt = if (spec.developer_dir) |dev_dir|
+        try buildAllowListedEnv(allocator, dev_dir, spec.tmp_dir, spec.tmp_dir)
+    else
+        null;
+    defer if (clean_env_opt) |*e| e.deinit();
+    const env_ptr = if (clean_env_opt) |*e| e else null;
+
+    const bare = try runMetalCompile(allocator, io, .{
+        .metal_bin = spec.metal_bin,
+        .flags = .{
+            .sdk_path = spec.sdk_path,
+            .std_flag = spec.std_flag,
+            .min_os_flag = null,
+            .opt_flag = null,
+        },
+        .output_kind = .air_object,
+        .src_path = spec.src_path,
+        .out_path = spec.out_path,
+    }, env_ptr);
+    defer bare.deinit(allocator);
+    if (bare.exit_code != null and bare.exit_code.? == 0) {
+        return .{ .min_os_flag = null, .bare_accepted = true };
+    }
+
+    const with_min_os = try runMetalCompile(allocator, io, .{
+        .metal_bin = spec.metal_bin,
+        .flags = .{
+            .sdk_path = spec.sdk_path,
+            .std_flag = spec.std_flag,
+            .min_os_flag = spec.fallback_min_os_flag,
+            .opt_flag = null,
+        },
+        .output_kind = .air_object,
+        .src_path = spec.src_path,
+        .out_path = spec.out_path,
+    }, env_ptr);
+    defer with_min_os.deinit(allocator);
+    if (with_min_os.exit_code != null and with_min_os.exit_code.? == 0) {
+        return .{ .min_os_flag = spec.fallback_min_os_flag, .bare_accepted = false };
+    }
+
+    return MetalCliError.MetalProbeFailed;
+}
+
+pub const METALLIB_MAGIC = "MTLB";
+pub const METALLIB_HEADER_SIZE: usize = 88;
+pub const METALLIB_PLATFORM_MACOS: u8 = 1;
+
+pub const SemVer3 = struct {
+    major: u16,
+    minor: u8,
+    patch: u8 = 0,
+
+    pub fn order(self: SemVer3, other: SemVer3) std.math.Order {
+        if (self.major != other.major) return std.math.order(self.major, other.major);
+        if (self.minor != other.minor) return std.math.order(self.minor, other.minor);
+        return std.math.order(self.patch, other.patch);
+    }
+
+    pub fn lessThan(self: SemVer3, other: SemVer3) bool {
+        return self.order(other) == .lt;
+    }
+
+    pub fn formatBuf(self: SemVer3, buf: *[16]u8) []const u8 {
+        if (self.patch == 0) {
+            return std.fmt.bufPrint(buf, "{d}.{d}", .{ self.major, self.minor }) catch unreachable;
+        }
+        return std.fmt.bufPrint(buf, "{d}.{d}.{d}", .{ self.major, self.minor, self.patch }) catch unreachable;
+    }
+};
+
+pub const AirVersion = struct {
+    major: u16,
+    minor: u16,
+
+    pub fn order(self: AirVersion, other: AirVersion) std.math.Order {
+        if (self.major != other.major) return std.math.order(self.major, other.major);
+        return std.math.order(self.minor, other.minor);
+    }
+
+    pub fn lessThan(self: AirVersion, other: AirVersion) bool {
+        return self.order(other) == .lt;
+    }
+
+    pub fn formatBuf(self: AirVersion, buf: *[16]u8) []const u8 {
+        return std.fmt.bufPrint(buf, "{d}.{d}", .{ self.major, self.minor }) catch unreachable;
+    }
+};
+
+pub const MetallibVersionInfo = struct {
+    file_major: u16,
+    file_minor: u16,
+    file_bugfix: u16,
+    macos_target: bool,
+    arch_64bit: bool,
+    platform: u8,
+    platform_version: SemVer3,
+    function_count: u32,
+    min_air_version: ?AirVersion,
+    max_air_version: ?AirVersion,
+};
+
+/// Parse a macOS SDK version string (`"MAJOR.MINOR"` or `"MAJOR.MINOR.PATCH"`, e.g. `"27.2"`).
+pub fn parseSdkVersion(raw: []const u8) MetalCliError!SemVer3 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return MetalCliError.InvalidSdkVersion;
+    var it = std.mem.splitScalar(u8, s, '.');
+    const maj_s = it.next() orelse return MetalCliError.InvalidSdkVersion;
+    const min_s = it.next() orelse return MetalCliError.InvalidSdkVersion;
+    const pat_s = it.next();
+    if (it.next() != null) return MetalCliError.InvalidSdkVersion;
+    if (maj_s.len == 0 or min_s.len == 0) return MetalCliError.InvalidSdkVersion;
+    const major = std.fmt.parseInt(u16, maj_s, 10) catch return MetalCliError.InvalidSdkVersion;
+    const minor = std.fmt.parseInt(u8, min_s, 10) catch return MetalCliError.InvalidSdkVersion;
+    const patch: u8 = if (pat_s) |ps| blk: {
+        if (ps.len == 0) return MetalCliError.InvalidSdkVersion;
+        break :blk std.fmt.parseInt(u8, ps, 10) catch return MetalCliError.InvalidSdkVersion;
+    } else 0;
+    return .{ .major = major, .minor = minor, .patch = patch };
+}
+
+/// Parse Apple `.metallib` (`MTLB`) header platform version and scan `FUNCTION_LIST` `VERS` tags
+/// for per-function AIR version range (`min_air_version`..`max_air_version`).
+pub fn parseMetallibVersionInfo(bytes: []const u8) MetalCliError!MetallibVersionInfo {
+    if (bytes.len < METALLIB_HEADER_SIZE or !std.mem.eql(u8, bytes[0..4], METALLIB_MAGIC)) {
+        return MetalCliError.InvalidMetallib;
+    }
+    const raw_maj = std.mem.readInt(u16, bytes[4..6], .little);
+    const file_major: u16 = raw_maj & 0x7fff;
+    const macos_target: bool = (raw_maj & 0x8000) != 0;
+    const file_minor = std.mem.readInt(u16, bytes[6..8], .little);
+    const file_bugfix = std.mem.readInt(u16, bytes[8..10], .little);
+    const raw_plat = bytes[11];
+    const arch_64bit: bool = (raw_plat & 0x80) != 0;
+    const platform: u8 = raw_plat & 0x7f;
+    const platform_version: SemVer3 = .{
+        .major = std.mem.readInt(u16, bytes[12..14], .little),
+        .minor = bytes[14],
+        .patch = bytes[15],
+    };
+
+    const file_size_u64 = std.mem.readInt(u64, bytes[16..24], .little);
+    const file_size = std.math.cast(usize, file_size_u64) orelse return MetalCliError.InvalidMetallib;
+    if (file_size < METALLIB_HEADER_SIZE or file_size > bytes.len) return MetalCliError.InvalidMetallib;
+
+    const fn_list_off_u64 = std.mem.readInt(u64, bytes[24..32], .little);
+    const fn_list_size_u64 = std.mem.readInt(u64, bytes[32..40], .little);
+    const fn_list_off = std.math.cast(usize, fn_list_off_u64) orelse return MetalCliError.InvalidMetallib;
+    const fn_list_size = std.math.cast(usize, fn_list_size_u64) orelse return MetalCliError.InvalidMetallib;
+    if (fn_list_off < METALLIB_HEADER_SIZE) return MetalCliError.InvalidMetallib;
+
+    const entries_start = std.math.add(usize, fn_list_off, 4) catch return MetalCliError.InvalidMetallib;
+    const entries_end = std.math.add(usize, entries_start, fn_list_size) catch return MetalCliError.InvalidMetallib;
+    if (entries_end > file_size) return MetalCliError.InvalidMetallib;
+
+    const fn_count = std.mem.readInt(u32, bytes[fn_list_off..][0..4], .little);
+    var min_air: ?AirVersion = null;
+    var max_air: ?AirVersion = null;
+    var cursor: usize = entries_start;
+    var idx: u32 = 0;
+    while (idx < fn_count) : (idx += 1) {
+        if (cursor + 4 > entries_end) return MetalCliError.InvalidMetallib;
+        const rec_size = std.mem.readInt(u32, bytes[cursor..][0..4], .little);
+        if (rec_size < 4) return MetalCliError.InvalidMetallib;
+        const rec_end = std.math.add(usize, cursor, rec_size) catch return MetalCliError.InvalidMetallib;
+        if (rec_end > entries_end) return MetalCliError.InvalidMetallib;
+
+        var seen_vers = false;
+        var pos = cursor + 4;
+        while (pos + 4 <= rec_end) {
+            const tag = bytes[pos..][0..4];
+            pos += 4;
+            if (std.mem.eql(u8, tag, "ENDT")) break;
+            if (pos + 2 > rec_end) return MetalCliError.InvalidMetallib;
+            const val_len = std.mem.readInt(u16, bytes[pos..][0..2], .little);
+            pos += 2;
+            const val_end = std.math.add(usize, pos, val_len) catch return MetalCliError.InvalidMetallib;
+            if (val_end > rec_end) return MetalCliError.InvalidMetallib;
+            if (std.mem.eql(u8, tag, "VERS")) {
+                if (val_len < 4) return MetalCliError.InvalidMetallib;
+                const ver: AirVersion = .{
+                    .major = std.mem.readInt(u16, bytes[pos..][0..2], .little),
+                    .minor = std.mem.readInt(u16, bytes[pos + 2 ..][0..2], .little),
+                };
+                min_air = if (min_air) |lo| (if (ver.lessThan(lo)) ver else lo) else ver;
+                max_air = if (max_air) |hi| (if (hi.lessThan(ver)) ver else hi) else ver;
+                seen_vers = true;
+            }
+            pos = val_end;
+        }
+        if (!seen_vers) return MetalCliError.InvalidMetallib;
+        cursor = rec_end;
+    }
+
+    return .{
+        .file_major = file_major,
+        .file_minor = file_minor,
+        .file_bugfix = file_bugfix,
+        .macos_target = macos_target,
+        .arch_64bit = arch_64bit,
+        .platform = platform,
+        .platform_version = platform_version,
+        .function_count = fn_count,
+        .min_air_version = min_air,
+        .max_air_version = max_air,
+    };
+}
+
+/// Fail-closed check ensuring a macOS `.metallib` targets at least `sdk_version` and does not
+/// mix downgraded AIR units (e.g. from a stray `-mmacosx-version-min=26.2` on Xcode 27.2).
+pub fn verifyMetallibMatchesSdk(bytes: []const u8, sdk_version: []const u8) MetalCliError!MetallibVersionInfo {
+    const sdk_ver = try parseSdkVersion(sdk_version);
+    const info = try parseMetallibVersionInfo(bytes);
+    if (info.platform != METALLIB_PLATFORM_MACOS) {
+        return MetalCliError.UnsupportedMetallibPlatform;
+    }
+    if (info.function_count == 0 or info.min_air_version == null or info.max_air_version == null) {
+        return MetalCliError.InvalidMetallib;
+    }
+    if (info.platform_version.lessThan(sdk_ver)) {
+        return MetalCliError.MetallibVersionBelowSdk;
+    }
+    if (info.min_air_version.?.lessThan(info.max_air_version.?)) {
+        return MetalCliError.MetallibMixedAirVersion;
+    }
+    return info;
 }
 
 test "metal_cli: appendMetalCompileArgs enforces -isysroot and canonical flag order" {
@@ -335,6 +634,14 @@ test "metal_cli: appendMetalCompileArgs enforces -isysroot and canonical flag or
         .sdk_path = "/sdk",
         .std_flag = "metal3.2",
     }));
+    try std.testing.expectError(MetalCliError.InvalidMinOsFlag, appendMetalCompileFlags(a, &bad, .{
+        .sdk_path = "/sdk",
+        .min_os_flag = "26.0",
+    }));
+    try std.testing.expectError(MetalCliError.InvalidMinOsFlag, appendMetalCompileFlags(a, &bad, .{
+        .sdk_path = "/sdk",
+        .min_os_flag = "-mmacosx-version-min=",
+    }));
     try std.testing.expectError(MetalCliError.InvalidMetalBin, appendMetalCompileArgs(a, &bad, .{
         .metal_bin = "metal",
         .flags = .{ .sdk_path = "/sdk" },
@@ -413,4 +720,194 @@ test "metal_cli: resolveSdkPath and runMetalCompile use verified developer_dir x
     defer res.deinit(a);
     try std.testing.expectEqual(@as(?u8, 0), res.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, res.stdout, "-isysroot\n/mock/MacOSX.sdk\n-std=metal4.0\n-O2\n-S\n-emit-llvm\na.metal\n-o\na.ll\n") != null);
+}
+
+test "metal_cli: probeMinOsFlag omits -mmacosx-version-min when bare -std succeeds and falls back only when rejected" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expect(std.mem.indexOf(u8, defaultProbeSource("-std=metal4.0"), "<metal_tensor>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, defaultProbeSource("-std=metal3.2"), "<metal_tensor>") == null);
+    try std.testing.expectEqual(@as(?[]const u8, null), resolveMinOsFlag(false, "-mmacosx-version-min=26.0"));
+    try std.testing.expectEqualStrings("-mmacosx-version-min=26.0", resolveMinOsFlag(true, "-mmacosx-version-min=26.0").?);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "probe.metal", .data = defaultProbeSource("-std=metal4.0") });
+    const probe_src = try std.fs.path.join(a, &.{ tmp_abs, "probe.metal" });
+    defer a.free(probe_src);
+    const probe_air = try std.fs.path.join(a, &.{ tmp_abs, "probe.air" });
+    defer a.free(probe_air);
+
+    // 1. Compiler accepts bare -std=metal4.0 -> probe omits -mmacosx-version-min.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "metal_bare_ok",
+        .data = "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in -mmacosx-version-min=*) exit 9 ;; esac\ndone\nexit 0\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const metal_bare_ok = try std.fs.path.join(a, &.{ tmp_abs, "metal_bare_ok" });
+    defer a.free(metal_bare_ok);
+    const r_bare = try probeMinOsFlag(a, io, .{
+        .metal_bin = metal_bare_ok,
+        .sdk_path = "/mock/MacOSX.sdk",
+        .std_flag = "-std=metal4.0",
+        .fallback_min_os_flag = "-mmacosx-version-min=26.0",
+        .src_path = probe_src,
+        .out_path = probe_air,
+    });
+    try std.testing.expect(r_bare.bare_accepted);
+    try std.testing.expectEqual(@as(?[]const u8, null), r_bare.min_os_flag);
+
+    // 2. Compiler rejects bare -std=metal4.0 and requires fallback min-os flag.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "metal_needs_minos",
+        .data = "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-mmacosx-version-min=26.0\" ]; then exit 0; fi\ndone\nexit 1\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const metal_needs_minos = try std.fs.path.join(a, &.{ tmp_abs, "metal_needs_minos" });
+    defer a.free(metal_needs_minos);
+    const r_fb = try probeMinOsFlag(a, io, .{
+        .metal_bin = metal_needs_minos,
+        .sdk_path = "/mock/MacOSX.sdk",
+        .std_flag = "-std=metal4.0",
+        .fallback_min_os_flag = "-mmacosx-version-min=26.0",
+        .src_path = probe_src,
+        .out_path = probe_air,
+    });
+    try std.testing.expect(!r_fb.bare_accepted);
+    try std.testing.expectEqualStrings("-mmacosx-version-min=26.0", r_fb.min_os_flag.?);
+
+    // 3. Compiler rejects both -> fails closed with MetalProbeFailed.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "metal_fail",
+        .data = "#!/bin/sh\nexit 1\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const metal_fail = try std.fs.path.join(a, &.{ tmp_abs, "metal_fail" });
+    defer a.free(metal_fail);
+    try std.testing.expectError(MetalCliError.MetalProbeFailed, probeMinOsFlag(a, io, .{
+        .metal_bin = metal_fail,
+        .sdk_path = "/mock/MacOSX.sdk",
+        .std_flag = "-std=metal4.0",
+        .fallback_min_os_flag = "-mmacosx-version-min=26.0",
+        .src_path = probe_src,
+        .out_path = probe_air,
+    }));
+}
+
+fn buildSyntheticMetallibForTest(
+    allocator: std.mem.Allocator,
+    platform: u8,
+    plat_ver: SemVer3,
+    air_versions: []const AirVersion,
+) ![]u8 {
+    var fn_list: std.ArrayListUnmanaged(u8) = .empty;
+    defer fn_list.deinit(allocator);
+
+    for (air_versions) |av| {
+        // Record: u32 rec_size (22) + "VERS"(4) + u16 len(8) + air_maj(2) + air_min(2) + mtl_maj(2) + mtl_min(2) + "ENDT"(4)
+        var rec: [22]u8 = undefined;
+        std.mem.writeInt(u32, rec[0..4], 22, .little);
+        @memcpy(rec[4..8], "VERS");
+        std.mem.writeInt(u16, rec[8..10], 8, .little);
+        std.mem.writeInt(u16, rec[10..12], av.major, .little);
+        std.mem.writeInt(u16, rec[12..14], av.minor, .little);
+        std.mem.writeInt(u16, rec[14..16], 4, .little);
+        std.mem.writeInt(u16, rec[16..18], 0, .little);
+        @memcpy(rec[18..22], "ENDT");
+        try fn_list.appendSlice(allocator, &rec);
+    }
+
+    const total = METALLIB_HEADER_SIZE + 4 + fn_list.items.len;
+    const buf = try allocator.alloc(u8, total);
+    @memset(buf, 0);
+    @memcpy(buf[0..4], METALLIB_MAGIC);
+    std.mem.writeInt(u16, buf[4..6], 0x8001, .little);
+    std.mem.writeInt(u16, buf[6..8], 2, .little);
+    std.mem.writeInt(u16, buf[8..10], 9, .little);
+    buf[11] = 0x80 | (platform & 0x7f);
+    std.mem.writeInt(u16, buf[12..14], plat_ver.major, .little);
+    buf[14] = plat_ver.minor;
+    buf[15] = plat_ver.patch;
+    std.mem.writeInt(u64, buf[16..24], total, .little);
+    std.mem.writeInt(u64, buf[24..32], METALLIB_HEADER_SIZE, .little);
+    std.mem.writeInt(u64, buf[32..40], fn_list.items.len, .little);
+    std.mem.writeInt(u32, buf[METALLIB_HEADER_SIZE..][0..4], @intCast(air_versions.len), .little);
+    @memcpy(buf[METALLIB_HEADER_SIZE + 4 ..], fn_list.items);
+    return buf;
+}
+
+test "metal_cli: parseSdkVersion and verifyMetallibMatchesSdk fail closed on downgraded or mixed MTLB" {
+    const a = std.testing.allocator;
+
+    const v27_2 = try parseSdkVersion("27.2");
+    try std.testing.expectEqual(@as(u16, 27), v27_2.major);
+    try std.testing.expectEqual(@as(u8, 2), v27_2.minor);
+    try std.testing.expectEqual(@as(u8, 0), v27_2.patch);
+    const v26_3_4 = try parseSdkVersion("26.3.4\n");
+    try std.testing.expectEqual(@as(u16, 26), v26_3_4.major);
+    try std.testing.expectEqual(@as(u8, 3), v26_3_4.minor);
+    try std.testing.expectEqual(@as(u8, 4), v26_3_4.patch);
+
+    try std.testing.expectError(MetalCliError.InvalidSdkVersion, parseSdkVersion(""));
+    try std.testing.expectError(MetalCliError.InvalidSdkVersion, parseSdkVersion("27"));
+    try std.testing.expectError(MetalCliError.InvalidSdkVersion, parseSdkVersion("27.2.0.1"));
+    try std.testing.expectError(MetalCliError.InvalidSdkVersion, parseSdkVersion("27.abc"));
+    try std.testing.expectError(MetalCliError.InvalidSdkVersion, parseSdkVersion("27.256"));
+
+    // 1. Valid macOS 27.2 metallib with uniform AIR 2.9 passes against SDK 27.2.
+    const ok_lib = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 27, .minor = 2 }, &.{
+        .{ .major = 2, .minor = 9 },
+        .{ .major = 2, .minor = 9 },
+    });
+    defer a.free(ok_lib);
+    const info = try verifyMetallibMatchesSdk(ok_lib, "27.2");
+    try std.testing.expectEqual(@as(u32, 2), info.function_count);
+    try std.testing.expectEqual(@as(u16, 27), info.platform_version.major);
+    try std.testing.expectEqual(@as(u8, 2), info.platform_version.minor);
+    try std.testing.expectEqual(@as(u16, 2), info.min_air_version.?.major);
+    try std.testing.expectEqual(@as(u16, 9), info.min_air_version.?.minor);
+
+    // 2. Downgraded 26.2 metallib fails closed against SDK 27.2.
+    const down_lib = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 26, .minor = 2 }, &.{
+        .{ .major = 2, .minor = 8 },
+    });
+    defer a.free(down_lib);
+    try std.testing.expectError(MetalCliError.MetallibVersionBelowSdk, verifyMetallibMatchesSdk(down_lib, "27.2"));
+
+    // 3. Mixed AIR (2.9 + 2.8) inside a 27.2 header fails closed with MetallibMixedAirVersion.
+    const mixed_lib = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 27, .minor = 2 }, &.{
+        .{ .major = 2, .minor = 9 },
+        .{ .major = 2, .minor = 8 },
+    });
+    defer a.free(mixed_lib);
+    try std.testing.expectError(MetalCliError.MetallibMixedAirVersion, verifyMetallibMatchesSdk(mixed_lib, "27.2"));
+
+    // 4. Non-macOS platform, empty archive, truncated file_size, missing VERS, and bad magic fail closed.
+    const ios_lib = try buildSyntheticMetallibForTest(a, 2, .{ .major = 27, .minor = 2 }, &.{
+        .{ .major = 2, .minor = 9 },
+    });
+    defer a.free(ios_lib);
+    try std.testing.expectError(MetalCliError.UnsupportedMetallibPlatform, verifyMetallibMatchesSdk(ios_lib, "27.2"));
+
+    const empty_lib = try buildSyntheticMetallibForTest(a, METALLIB_PLATFORM_MACOS, .{ .major = 27, .minor = 2 }, &.{});
+    defer a.free(empty_lib);
+    try std.testing.expectError(MetalCliError.InvalidMetallib, verifyMetallibMatchesSdk(empty_lib, "27.2"));
+
+    // Truncated file (header file_size exceeds slice length).
+    try std.testing.expectError(MetalCliError.InvalidMetallib, verifyMetallibMatchesSdk(ok_lib[0 .. ok_lib.len - 1], "27.2"));
+
+    // Function record missing VERS tag fails closed.
+    const no_vers = try a.dupe(u8, ok_lib);
+    defer a.free(no_vers);
+    @memcpy(no_vers[METALLIB_HEADER_SIZE + 8 ..][0..4], "XXXX");
+    try std.testing.expectError(MetalCliError.InvalidMetallib, verifyMetallibMatchesSdk(no_vers, "27.2"));
+
+    try std.testing.expectError(MetalCliError.InvalidMetallib, verifyMetallibMatchesSdk("MTLBshort", "27.2"));
+    var bad_magic: [100]u8 = @splat(0);
+    @memcpy(bad_magic[0..4], "NOPE");
+    try std.testing.expectError(MetalCliError.InvalidMetallib, verifyMetallibMatchesSdk(&bad_magic, "27.2"));
 }

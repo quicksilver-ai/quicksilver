@@ -179,7 +179,8 @@ const CoreModulesOpts = struct {
     /// (`-Dverify-readonly-inputs`, #875).
     verify_readonly_inputs: bool = false,
     /// When true, registers public named modules (`quicksilver`, `op_contract`, `qsenv`,
-    /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`, `quickgroup_nax`, `metal_units`) via `b.addModule` for R0 and dependency consumers.
+    /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`, `quickgroup_nax`,
+    /// `metal_units`, `metal_cli`, `metal_verify_record`) via `b.addModule` for R0 and dependency consumers.
     export_modules: bool = false,
 };
 
@@ -207,6 +208,7 @@ const CoreModules = struct {
     quickdevice_dep: *std.Build.Dependency,
     quickgroup_common_header: *std.Build.Module,
     quickgroup_common_smoke_msl: *std.Build.Module,
+    metal_cli: *std.Build.Module,
     metal_verify_record: *std.Build.Module,
     quickgroup_formats_msl: *std.Build.Module,
     quickgroup_fusion_msl: *std.Build.Module,
@@ -272,6 +274,7 @@ const CoreModules = struct {
             self.quickdevice,
             self.quickgroup_common_header,
             self.quickgroup_common_smoke_msl,
+            self.metal_cli,
             self.metal_verify_record,
             self.quickgroup_formats_msl,
             self.quickgroup_fusion_msl,
@@ -412,7 +415,12 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     });
     const kg_common_hdr_mod = kg_common_dep.module("quickgroup_common_header");
     const kg_common_smoke_msl_mod = kg_common_dep.module("quickgroup_common_smoke_msl");
+    const metal_cli_mod = kg_common_dep.module("metal_cli");
     const metal_verify_record_mod = kg_common_dep.module("metal_verify_record");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("metal_cli"), metal_cli_mod) catch @panic("OOM");
+        b.modules.put(b.allocator, b.dupe("metal_verify_record"), metal_verify_record_mod) catch @panic("OOM");
+    }
     const kg_formats_msl_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/formats/msl.zig"),
         .target = opts.target,
@@ -1091,6 +1099,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickdevice_dep = qdev_dep,
         .quickgroup_common_header = kg_common_hdr_mod,
         .quickgroup_common_smoke_msl = kg_common_smoke_msl_mod,
+        .metal_cli = metal_cli_mod,
         .metal_verify_record = metal_verify_record_mod,
         .quickgroup_formats_msl = kg_formats_msl_mod,
         .quickgroup_fusion_msl = kg_fusion_msl_mod,
@@ -3966,6 +3975,8 @@ pub fn build(b: *std.Build) void {
     const run_kg_common = b.addRunArtifact(kg_common_tests);
     const kg_common_hdr_tests = addQsTest(b, "quickgroup-common-header-test", kg_common_hdr_mod, filters);
     const run_kg_common_hdr = b.addRunArtifact(kg_common_hdr_tests);
+    const metal_cli_tests = addQsTest(b, "metal-cli-test", core.metal_cli, filters);
+    const run_metal_cli = b.addRunArtifact(metal_cli_tests);
     const metal_verify_tests = addQsTest(b, "metal-verify-record-test", core.metal_verify_record, filters);
     const run_metal_verify = b.addRunArtifact(metal_verify_tests);
 
@@ -4014,6 +4025,7 @@ pub fn build(b: *std.Build) void {
     kg_common_step.dependOn(&run_kg_common.step);
     kg_common_step.dependOn(&run_kg_common_hdr.step);
     kg_common_step.dependOn(&run_qs_kernel_h_id.step);
+    kg_common_step.dependOn(&run_metal_cli.step);
     kg_common_step.dependOn(&run_metal_verify.step);
     kg_common_step.dependOn(&run_w64_precise.step);
     kg_common_step.dependOn(&run_w64_fast.step);
