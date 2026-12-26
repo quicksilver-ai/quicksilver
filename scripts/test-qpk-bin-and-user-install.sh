@@ -680,7 +680,9 @@ if [ "$parity_ok" -eq 1 ]; then
         qpk_qh="$parity_root/keep-qh-$mode"
         rm -rf "$inst_home" "$qpk_home" "$qpk_qh"
         mkdir -p "$inst_home/.local/bin" "$qpk_home/.local/bin" "$qpk_qh"
+        # shellcheck disable=SC2016  # literal $HOME and $PATH in uv-style env fixture
         printf '#!/bin/sh\n# uv env %s\nexport PATH="$HOME/.local/bin:$PATH"\n' "$mode" >"$inst_home/.local/bin/env"
+        # shellcheck disable=SC2016  # literal $HOME and $PATH in uv-style fish env fixture
         printf '# uv fish %s\nset -x PATH "$HOME/.local/bin" $PATH\n' "$mode" >"$inst_home/.local/bin/env.fish"
         cp "$inst_home/.local/bin/env" "$qpk_home/.local/bin/env"
         cp "$inst_home/.local/bin/env.fish" "$qpk_home/.local/bin/env.fish"
@@ -772,6 +774,7 @@ if [ "$parity_ok" -eq 1 ]; then
                 cp "$inst_home/.local/bin/env" "$qpk_home/.local/bin/env"
                 ;;
             moved)
+                # shellcheck disable=SC2016  # literal $PATH in stale env fixture
                 printf '#!/bin/sh\nexport PATH="/old/moved/home/.local/bin:$PATH"\n' >"$inst_home/.local/bin/env"
                 cp "$inst_home/.local/bin/env" "$qpk_home/.local/bin/env"
                 ;;

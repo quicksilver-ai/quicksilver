@@ -665,7 +665,9 @@ grep -Fq "QPK_INSTALL_DIR must be an absolute path" <<< "$rel_err"
 #         the file and the manual PATH command.
 env_keep_home="$work/env-keep-home"
 mkdir -p "$env_keep_home/.local/bin"
+# shellcheck disable=SC2016  # literal $HOME and $PATH in uv-style env fixture
 printf '#!/bin/sh\n# custom uv env\nexport PATH="$HOME/.local/bin:$PATH"\n' > "$env_keep_home/.local/bin/env"
+# shellcheck disable=SC2016  # literal $HOME and $PATH in uv-style fish env fixture
 printf '# custom uv fish env\nset -x PATH "$HOME/.local/bin" $PATH\n' > "$env_keep_home/.local/bin/env.fish"
 cp "$env_keep_home/.local/bin/env" "$work/env-keep-orig"
 cp "$env_keep_home/.local/bin/env.fish" "$work/env-keep-orig.fish"
