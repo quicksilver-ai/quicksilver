@@ -2711,6 +2711,95 @@ def main():
 
         print("PASS T18 (#1784 PR B): lock/install/warm+cold --frozen/--offline/update/no-match/from-source/depth-2 + B2 publish & B3 diagnostics")
 
+        # ── T19 (#1810): single-owner validator rejects +build and >128-char derived names in --check and --apply ──
+        long_pkg_name = "p" * 115
+        for pkg_dir_name, pkg_name, pkg_ver, expect_substr in [
+            ("pkg-build-meta", "pkg-build-meta", "0.1.0+build.1", "SemVer +build metadata is not allowed"),
+            ("pkg-long-name", long_pkg_name, "0.1.0", "is too long (135 bytes; max 128 bytes)"),
+        ]:
+            pdir = os.path.join(repo_dir, "packages", pkg_dir_name)
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "quickpack.yaml"), "w") as f:
+                f.write(f"package:\n  name: {pkg_name}\n  version: {pkg_ver}\n  license: Apache-2.0\n")
+            run_cmd(["git", "add", "-A"], cwd=repo_dir)
+            run_cmd(["git", "commit", "-m", f"add {pkg_dir_name} for #1810"], cwd=repo_dir)
+            run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+            for mode_args in (["--check"], ["--apply", "--yes"]):
+                r_ref = run_cmd(
+                    [qpk, "publish", *mode_args, "--package", pkg_name],
+                    cwd=repo_dir,
+                    env=base_env,
+                    check=False,
+                )
+                assert r_ref.returncode != 0 and expect_substr in r_ref.stderr, (
+                    f"expected #1810 refusal for {pkg_name} {mode_args}: rc={r_ref.returncode}\n{r_ref.stderr}"
+                )
+            tag_name = f"{pkg_name}-v{pkg_ver}"
+            assert tag_name not in state.releases, f"refused {pkg_name} must not create release"
+            r_tag_chk = run_cmd(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag_name}"], cwd=repo_dir, check=False)
+            assert r_tag_chk.returncode != 0, f"refused {pkg_name} must not create local tag"
+
+        # B1+B3: already-published release with +build version (safe source_archive) or >128-char
+        # source_archive refuses at install with a clear diagnostic naming tag, field, bad value,
+        # rule, and republish guidance (never bare `error: CommandFailed`).
+        pb_rel_json_p = state.asset_path("pkg-prebuilt-v0.1.0", "release.json")
+        pb_sums_p = state.asset_path("pkg-prebuilt-v0.1.0", "SHA256SUMS")
+        pb_sig_p = state.asset_path("pkg-prebuilt-v0.1.0", "SHA256SUMS.sig")
+        orig_pb_rel = open(pb_rel_json_p, "rb").read()
+        orig_pb_sums = open(pb_sums_p, "rb").read()
+        orig_pb_sig = open(pb_sig_p, "rb").read()
+        try:
+            t19_c = os.path.join(work, "consumer-t19-diag")
+            os.makedirs(t19_c, exist_ok=True)
+            shutil.copyfile(os.path.join(consumer_t14, "quickpack.yaml"), os.path.join(t19_c, "quickpack.yaml"))
+            t19_env = t14_env.copy()
+            t19_env["QUICKPACK_HOME"] = os.path.join(work, "t19-qpk-home")
+            os.makedirs(t19_env["QUICKPACK_HOME"], exist_ok=True)
+
+            for mut_kind, mut_fn, expect_fields in [
+                (
+                    "plus-build-version",
+                    lambda obj: obj.update({"version": "0.1.0+build.1"}),
+                    ("pkg-prebuilt-v0.1.0", "invalid version '0.1.0+build.1'", "1..128 ASCII", "republish without +build"),
+                ),
+                (
+                    "long-source-archive",
+                    lambda obj: obj.update({"source_archive": ("x" * 125) + ".tar.gz"}),
+                    ("pkg-prebuilt-v0.1.0", "invalid source_archive", "1..128 ASCII", "republish with a shorter"),
+                ),
+            ]:
+                mut_obj = json.loads(orig_pb_rel.decode("utf-8"))
+                mut_fn(mut_obj)
+                mut_b = (json.dumps(mut_obj, indent=2) + "\n").encode("utf-8")
+                with open(pb_rel_json_p, "wb") as f:
+                    f.write(mut_b)
+                mut_sha = hashlib.sha256(mut_b).hexdigest()
+                sums_lines = [
+                    f"{mut_sha}  release.json" if ln.endswith("  release.json") else ln
+                    for ln in orig_pb_sums.decode("utf-8").splitlines()
+                ]
+                with open(pb_sums_p, "wb") as f:
+                    f.write(("\n".join(sums_lines) + "\n").encode("utf-8"))
+                if os.path.exists(pb_sig_p):
+                    os.remove(pb_sig_p)
+                run_cmd(["ssh-keygen", "-Y", "sign", "-f", ssh_sign_priv, "-n", "qpk-release", pb_sums_p])
+
+                r_inst_bad = run_cmd([qpk, "lock", "--local", "--endpoint", "cpu"], cwd=t19_c, env=t19_env, check=False)
+                assert r_inst_bad.returncode != 0, f"expected install refusal for {mut_kind}"
+                for needle in expect_fields:
+                    assert needle in r_inst_bad.stderr, (
+                        f"missing {needle!r} in stderr for {mut_kind}:\n{r_inst_bad.stderr}"
+                    )
+        finally:
+            with open(pb_rel_json_p, "wb") as f:
+                f.write(orig_pb_rel)
+            with open(pb_sums_p, "wb") as f:
+                f.write(orig_pb_sums)
+            with open(pb_sig_p, "wb") as f:
+                f.write(orig_pb_sig)
+
+        print("PASS T19 (#1810): publish --check/--apply and install share single-owner version/asset validation with clear diagnostics")
+
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")
     finally:

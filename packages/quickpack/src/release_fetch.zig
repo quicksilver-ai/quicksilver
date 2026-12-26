@@ -1542,7 +1542,21 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
         .string => |s| s,
         else => return error.InvalidReleaseMetadata,
     };
-    if (pkg_s.len == 0 or ver_s.len == 0 or tag_s.len == 0 or !manifest.isFullCommitSha(commit_s) or !manifest.isSafeName(src_s)) {
+    if (pkg_s.len == 0 or tag_s.len == 0 or !manifest.isFullCommitSha(commit_s)) {
+        return error.InvalidReleaseMetadata;
+    }
+    if (!manifest.isSafeReleaseVersion(ver_s)) {
+        std.debug.print(
+            "qpk: release '{s}' has invalid version '{s}' ({s}); republish without +build metadata and within 128 characters\n",
+            .{ tag_s, ver_s, manifest.PACKAGE_NAME_RULES },
+        );
+        return error.InvalidReleaseMetadata;
+    }
+    if (!manifest.isSafeReleaseAssetName(src_s)) {
+        std.debug.print(
+            "qpk: release '{s}' has invalid source_archive '{s}' ({s}); republish with a shorter safe filename\n",
+            .{ tag_s, src_s, manifest.PACKAGE_NAME_RULES },
+        );
         return error.InvalidReleaseMetadata;
     }
 
@@ -1592,7 +1606,14 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
             .string => |s| s,
             else => return error.InvalidReleaseMetadata,
         };
-        if (!manifest.isSafeName(name_s) or !isLowerHex64(sha_s)) return error.InvalidReleaseMetadata;
+        if (!manifest.isSafeReleaseAssetName(name_s)) {
+            std.debug.print(
+                "qpk: release '{s}' has invalid asset name '{s}' ({s}); republish with a shorter safe filename\n",
+                .{ tag_s, name_s, manifest.PACKAGE_NAME_RULES },
+            );
+            return error.InvalidReleaseMetadata;
+        }
+        if (!isLowerHex64(sha_s)) return error.InvalidReleaseMetadata;
         const is_prebuilt = std.mem.eql(u8, kind_s, "prebuilt");
         if (!is_prebuilt and !std.mem.eql(u8, kind_s, "source")) return error.InvalidReleaseMetadata;
         for (meta.assets.items) |prev| {
@@ -3747,4 +3768,30 @@ test "release_fetch (#1641): install Gate 3 verifyPrebuiltTreeAgainstManifest di
     );
     // Exact matching model ABI -> passes.
     try verifyPrebuiltTreeAgainstManifest(a, root_abs, &pkg_model, "macos", "arm64", "metal", .{ .engine_abi = 2, .model_abi = 3 }, .{ .engine_abi = 2, .model_abi = 3 }, "15.0", &mod_bins, "qwen4");
+}
+
+test "parseReleaseMetadataJsonAlloc (#1810): refuses +build and >128-char version or asset names" {
+    const a = std.testing.allocator;
+    const build_meta_json =
+        \\{"schema":1,"package":"d","version":"0.1.0+build.1","tag":"d-v0.1.0+build.1","commit":"0123456789abcdef0123456789abcdef01234567","source_archive":"d-0.1.0-source.tar.gz","assets":[{"name":"d-0.1.0-source.tar.gz","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","kind":"source"}]}
+    ;
+    try std.testing.expectError(error.InvalidReleaseMetadata, parseReleaseMetadataJsonAlloc(a, build_meta_json));
+
+    const long_ver_buf: [129]u8 = @splat('1');
+    const long_ver_json = try std.fmt.allocPrint(
+        a,
+        "{{\"schema\":1,\"package\":\"d\",\"version\":\"{s}\",\"tag\":\"d-v1\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\",\"source_archive\":\"d-0.1.0-source.tar.gz\",\"assets\":[{{\"name\":\"d-0.1.0-source.tar.gz\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"kind\":\"source\"}}]}}",
+        .{&long_ver_buf},
+    );
+    defer a.free(long_ver_json);
+    try std.testing.expectError(error.InvalidReleaseMetadata, parseReleaseMetadataJsonAlloc(a, long_ver_json));
+
+    const long_src_buf: [129]u8 = @splat('a');
+    const long_src_json = try std.fmt.allocPrint(
+        a,
+        "{{\"schema\":1,\"package\":\"d\",\"version\":\"0.1.0\",\"tag\":\"d-v0.1.0\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\",\"source_archive\":\"{s}.tar.gz\",\"assets\":[{{\"name\":\"{s}.tar.gz\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"kind\":\"source\"}}]}}",
+        .{ &long_src_buf, &long_src_buf },
+    );
+    defer a.free(long_src_json);
+    try std.testing.expectError(error.InvalidReleaseMetadata, parseReleaseMetadataJsonAlloc(a, long_src_json));
 }

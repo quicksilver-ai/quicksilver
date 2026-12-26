@@ -437,7 +437,7 @@ pub fn parseSha256SumsAlloc(a: Allocator, text: []const u8) Error!std.StringArra
         if (line.len < 67 or line[64] != ' ' or line[65] != ' ') return error.InvalidChecksums;
         const hex = line[0..64];
         const name = line[66..];
-        if (!isLowerHex64(hex) or !manifest.isSafeName(name)) return error.InvalidChecksums;
+        if (!isLowerHex64(hex) or !manifest.isSafeReleaseAssetName(name)) return error.InvalidChecksums;
         if (out.get(name) != null) return error.InvalidChecksums;
         const key_dup = try a.dupe(u8, name);
         errdefer a.free(key_dup);
@@ -1388,7 +1388,7 @@ fn extractAndVerifySourceArchiveAgainstOdb(
 ) Error!fsopen.Dir {
     if (reject_out) |out| out.* = .none;
     const base = std.fs.path.basename(archive_path);
-    if (!manifest.isSafeName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
+    if (!manifest.isSafeReleaseAssetName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) {
         std.debug.print("qpk publish: {s} '{s}' must have a safe .tar.gz filename\n", .{ archive_label, archive_path });
         return error.InvalidAsset;
     }
@@ -1956,7 +1956,7 @@ fn stageAndValidateExtraAssets(
         const spec = splitAssetArg(raw_arg);
         if (spec.archive.len == 0) return error.InvalidAsset;
         const base = std.fs.path.basename(spec.archive);
-        if (!manifest.isSafeName(base)) return error.InvalidAsset;
+        if (!manifest.isSafeReleaseAssetName(base)) return error.InvalidAsset;
         for (assets.items) |prev| {
             if (std.mem.eql(u8, prev.name, base)) return error.InvalidAsset;
         }
@@ -2327,9 +2327,14 @@ pub fn publishPackageRelease(
     {
         const src_archive_name = if (opts.source_archive_path) |supplied| blk_s: {
             const base = std.fs.path.basename(supplied);
-            if (!manifest.isSafeName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) return error.InvalidAsset;
+            if (!manifest.isSafeReleaseAssetName(base) or !std.mem.endsWith(u8, base, ".tar.gz")) return error.InvalidAsset;
             break :blk_s try a.dupe(u8, base);
-        } else try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ plan.name, plan.version });
+        } else blk_auto: {
+            const auto_name = try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ plan.name, plan.version });
+            errdefer a.free(auto_name);
+            if (!manifest.isSafeReleaseAssetName(auto_name)) return error.InvalidAsset;
+            break :blk_auto auto_name;
+        };
         errdefer a.free(src_archive_name);
         const src_archive_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dist_dir_path, src_archive_name });
         errdefer a.free(src_archive_path);
