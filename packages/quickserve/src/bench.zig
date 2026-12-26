@@ -293,6 +293,8 @@ pub const NOT_PORTED = [_][]const u8{
     "LOCK: qsrv bench takes no box lock",
     "WIRED_MB / USER_WIRE_B: the wired-memory limits are not checked",
     "SERVER_CWD: every server starts in this folder",
+    "MEM: no memory sampler (memory-<n>.tsv), so no pageout, free-RAM or model-memory flags",
+    "/usr/bin/time -l: the peak column is the server's own peak memory footprint at the end of its request (peak_bytes), the same macOS counter",
 };
 
 /// Measured runs of each prompt (the harness's one-arm record: A A A A A A on p01 p01 p14 p14 p21 p21).
@@ -314,6 +316,8 @@ pub const Options = struct {
     /// The harness's VALID_REQUIRE / VALID_FORBID: one regular expression a line (bench_regex.zig).
     valid_require: ?[]const u8 = null,
     valid_forbid: ?[]const u8 = null,
+    /// The arm's declared drafter (arm.env Q4_DRAFTER): its #54 rule joins the log-line rules.
+    drafter: bench_run.Drafter = .none,
     timing: bench_run.Timing = .{},
 };
 
@@ -337,39 +341,53 @@ pub fn columnsOf(m: bench_run.Measured) Columns {
     };
 }
 
-/// The plain mean of each column over `rows` (a column with any missing value is missing).
-pub fn averageOf(rows: []const Columns) Columns {
-    var sums: [6]?f64 = .{ 0, 0, 0, 0, 0, 0 };
-    for (rows) |r| {
-        const vals = [6]?f64{ r.prefill_tok_s, r.decode_tok_s, r.ttft_s, r.wall_s, r.hit_pct, r.peak_gib };
-        for (vals, 0..) |v, i| {
-            sums[i] = if (sums[i]) |s| (if (v) |x| s + x else null) else null;
-        }
-    }
-    const n: f64 = @floatFromInt(rows.len);
-    var means: [6]?f64 = undefined;
-    for (sums, 0..) |s, i| means[i] = if (rows.len == 0) null else if (s) |x| x / n else null;
-    return .{
-        .prefill_tok_s = means[0],
-        .decode_tok_s = means[1],
-        .ttft_s = means[2],
-        .wall_s = means[3],
-        .hit_pct = means[4],
-        .peak_gib = means[5],
-    };
+fn toArray(c: Columns) [6]?f64 {
+    return .{ c.prefill_tok_s, c.decode_tok_s, c.ttft_s, c.wall_s, c.hit_pct, c.peak_gib };
 }
 
-/// The sampling is greedy when its temperature is 0 (then a loaded drafter must draft, #54).
-pub fn isGreedy(gpa: Allocator, sampling_json: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, sampling_json, .{}) catch return false;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const t = parsed.value.object.get("temperature") orelse return false;
-    return switch (t) {
-        .integer => |x| x == 0,
-        .float => |x| x == 0,
-        else => false,
-    };
+fn fromArray(v: [6]?f64) Columns {
+    return .{ .prefill_tok_s = v[0], .decode_tok_s = v[1], .ttft_s = v[2], .wall_s = v[3], .hit_pct = v[4], .peak_gib = v[5] };
+}
+
+/// A prompt's figure (abba_summary's m()): each column's mean over the runs that have a value; missing when none has.
+pub fn promptMean(rows: []const Columns) Columns {
+    var out: [6]?f64 = @splat(null);
+    for (0..6) |i| {
+        var sum: f64 = 0;
+        var n: usize = 0;
+        for (rows) |r| {
+            if (toArray(r)[i]) |x| {
+                sum += x;
+                n += 1;
+            }
+        }
+        if (n > 0) out[i] = sum / @as(f64, @floatFromInt(n));
+    }
+    return fromArray(out);
+}
+
+/// The average of the prompts' figures (abba_summary's average of 3): a column's mean when every prompt has it, else
+/// missing.
+pub fn averageOfPrompts(prompts: []const Columns) Columns {
+    var out: [6]?f64 = @splat(null);
+    if (prompts.len == 0) return fromArray(out);
+    for (0..6) |i| {
+        var sum: f64 = 0;
+        var all = true;
+        for (prompts) |p| {
+            if (toArray(p)[i]) |x| sum += x else all = false;
+        }
+        if (all) out[i] = sum / @as(f64, @floatFromInt(prompts.len));
+    }
+    return fromArray(out);
+}
+
+/// abba_summary prints the average only when every measured run is there and every prompt has a decode figure; else
+/// "INCOMPLETE ... no average". A run marked "no" is there.
+pub fn averageShown(runs_present: usize, runs_expected: usize, prompts: []const Columns) bool {
+    if (runs_present != runs_expected) return false;
+    for (prompts) |p| if (p.decode_tok_s == null) return false;
+    return true;
 }
 
 /// What a run's request rendered (the harness's render.py): its thinking setting and its render key, from the last
@@ -529,6 +547,10 @@ pub fn runCell(
     defer freePatterns(gpa, &forbid);
     try compilePatterns(gpa, opts.valid_require, "--valid-require", err_w, &require);
     try compilePatterns(gpa, opts.valid_forbid, "--valid-forbid", err_w, &forbid);
+    // The declared drafter's #54 rule (arm.env): a run that breaks it is marked "no".
+    const dp = bench_run.drafterPatterns(opts.drafter);
+    try compilePatterns(gpa, dp.require, "--drafter", err_w, &require);
+    try compilePatterns(gpa, dp.forbid, "--drafter", err_w, &forbid);
 
     for (NOT_PORTED) |np| err_w.print("qsrv bench: not ported from the harness: {s}\n", .{np}) catch {};
     err_w.flush() catch {};
@@ -546,7 +568,6 @@ pub fn runCell(
         }
     }
 
-    const greedy = isGreedy(gpa, opts.sampling_json);
     var cell: Cell = .{ .gpa = gpa };
     defer cell.deinit();
 
@@ -561,7 +582,7 @@ pub fn runCell(
             for (0..reps) |_| {
                 k += 1;
                 if (measured) measured_n += 1;
-                const stopped = try oneRun(io, gpa, &cell, opts, item, pi, measured, measured_n, k, total, greedy, require.items, forbid.items, err_w);
+                const stopped = try oneRun(io, gpa, &cell, opts, item, pi, measured, measured_n, k, total, require.items, forbid.items, err_w);
                 if (stopped) break :outer;
             }
         }
@@ -593,7 +614,6 @@ fn oneRun(
     measured_n: usize,
     k: usize,
     total: usize,
-    greedy: bool,
     require: []const bench_run.Pattern,
     forbid: []const bench_run.Pattern,
     err_w: *std.Io.Writer,
@@ -639,7 +659,6 @@ fn oneRun(
         .cool_gate = opts.cool_gate,
         .box_wait = opts.box_wait,
         .guard_gib = opts.guard_gib,
-        .greedy = greedy,
         .valid_require = require,
         .valid_forbid = forbid,
         .timing = opts.timing,
@@ -685,12 +704,22 @@ fn printCoolLine(w: *std.Io.Writer, n: usize, g: bench_cool.GateResult) void {
         .timeout => "COOL_TIMEOUT",
         .noread => "COOL_NOREAD",
     };
-    w.print("COOL run={d} {s} start[max=", .{ n, name }) catch {};
-    if (g.start) |s| w.print("{d:.1}C", .{s.max_c}) catch {} else w.writeAll("-") catch {};
-    w.writeAll("] now[max=") catch {};
-    if (g.last) |s| w.print("{d:.1}C", .{s.max_c}) catch {} else w.writeAll("-") catch {};
-    w.print("] waited {d:.0} s\n", .{g.waited_s}) catch {};
+    // soc_temp.py's line, so that a reader of the harness's cool lines can read it: the outcome, the target, the wait,
+    // then the first and the last reading (max, mean, sensor count and kind).
+    w.print("COOL run={d} {s} target={d:.0}C waited={d:.0}s start", .{ n, name, bench_run.COOL_TARGET_C, g.waited_s }) catch {};
+    printReading(w, g.start);
+    w.writeAll(" now") catch {};
+    printReading(w, g.last);
+    w.writeAll("\n") catch {};
     w.flush() catch {};
+}
+
+fn printReading(w: *std.Io.Writer, r: ?bench_cool.Reading) void {
+    const x = r orelse {
+        w.writeAll("[none]") catch {};
+        return;
+    };
+    w.print("[max={d:.1}C mean={d:.1}C n={d} ({s})]", .{ x.max_c, x.mean_c, x.count, x.kind }) catch {};
 }
 
 fn printLogTail(w: *std.Io.Writer, log: []const u8) void {
@@ -754,11 +783,12 @@ fn report(gpa: Allocator, cell: *Cell, workloads: *const WorkloadSet, opts: Opti
                 if (!f.render.sameAs(r.render)) render_differs = true;
             } else first = r;
         }
-        prompts[pi] = .{ .cols = averageOf(cols.items), .n = cols.items.len, .same_text = same_text };
-        if (cols.items.len > 0) try prompt_cols.append(gpa, prompts[pi].cols);
+        prompts[pi] = .{ .cols = promptMean(cols.items), .n = cols.items.len, .same_text = same_text };
+        try prompt_cols.append(gpa, prompts[pi].cols);
         if (render_differs) try flags.append(gpa, try std.fmt.allocPrint(gpa, "STOP {s}: its runs rendered differently (thinking or render key): void, rerun", .{item.prompt_id}));
     }
-    const avg = averageOf(prompt_cols.items);
+    // abba_summary's rule: the average only with every run there and a decode figure for every prompt.
+    const avg: ?Columns = if (averageShown(present, n_measured, prompt_cols.items)) averageOfPrompts(prompt_cols.items) else null;
     const verdict: []const u8 = if (whys.items.len == 0) "ran" else "incomplete";
 
     // stdout
@@ -777,9 +807,13 @@ fn report(gpa: Allocator, cell: *Cell, workloads: *const WorkloadSet, opts: Opti
         writeCols(w, prompts[pi].cols) catch return error.WriteFailed;
         w.print(" | {s} |\n", .{if (prompts[pi].same_text) "same" else "differ"}) catch return error.WriteFailed;
     }
-    w.print("| Average of {d} | ", .{prompt_cols.items.len}) catch return error.WriteFailed;
-    writeCols(w, avg) catch return error.WriteFailed;
-    w.writeAll(" | |\n\n") catch return error.WriteFailed;
+    if (avg) |a| {
+        w.print("| Average of {d} | ", .{prompt_cols.items.len}) catch return error.WriteFailed;
+        writeCols(w, a) catch return error.WriteFailed;
+        w.writeAll(" | |\n\n") catch return error.WriteFailed;
+    } else {
+        w.print("\nINCOMPLETE: {d} of {d} runs (or a prompt without decode numbers): no average\n\n", .{ present, n_measured }) catch return error.WriteFailed;
+    }
     w.print("verdict {s}\nruns {d} of {d}, valid {d}\n", .{ verdict, present, n_measured, valid }) catch return error.WriteFailed;
     for (whys.items) |s| w.print("why {s}\n", .{s}) catch return error.WriteFailed;
     for (flags.items) |s| w.print("flag {s}\n", .{s}) catch return error.WriteFailed;
@@ -807,7 +841,7 @@ fn report(gpa: Allocator, cell: *Cell, workloads: *const WorkloadSet, opts: Opti
         try json.append(gpa, '}');
     }
     try json.appendSlice(gpa, "],\"average\":");
-    try appendColumnsJson(gpa, json, avg);
+    if (avg) |a| try appendColumnsJson(gpa, json, a) else try json.appendSlice(gpa, "null");
     try json.print(gpa, ",\"verdict\":{f},\"runs_present\":{d},\"runs_expected\":{d},\"runs_valid\":{d},\"why\":[", .{ std.json.fmt(verdict, .{}), present, n_measured, valid });
     for (whys.items, 0..) |s, i| {
         if (i > 0) try json.append(gpa, ',');

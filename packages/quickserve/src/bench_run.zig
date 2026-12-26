@@ -99,16 +99,26 @@ pub fn reqLineWhy(req: ReqLine, buf: []u8) ?[]const u8 {
     return null;
 }
 
-/// The plain-run rule of llm-test-infra #54 (sweep.sh ARCH=qsrv): drafted tokens decide whether a run drafted, not
-/// rounds (rounds counts every decode step). No `drafted=` stops; spec_mode none must have drafted 0; a greedy run
-/// with a drafter (spec_mode other than none) must have drafted at least one token.
-pub fn draftedWhy(req: ReqLine, greedy: bool, buf: []u8) ?[]const u8 {
-    const d = req.drafted orelse return "the 'qsrv: req' line has no numeric drafted=";
-    const mode = req.spec_mode orelse return "the 'qsrv: req' line has no spec_mode=";
-    const none = std.mem.eql(u8, mode, "none");
-    if (none and d != 0) return std.fmt.bufPrint(buf, "spec_mode none, but the server drafted {d} tokens", .{d}) catch "spec_mode none, but the server drafted";
-    if (!none and greedy and d == 0) return std.fmt.bufPrint(buf, "a greedy run with a drafter (spec_mode {s}) drafted no token", .{mode}) catch "a greedy run with a drafter drafted no token";
+/// The request line must say how many tokens the server drafted (llm-test-infra #54: drafted tokens decide whether a
+/// run drafted, not rounds). Whether it should have drafted is the arm's declaration, checked as log-line rules
+/// (`drafterPatterns`); a line without a numeric `drafted=` cannot be judged and stops the cell, as sweep.sh does.
+pub fn draftedLineWhy(req: ReqLine) ?[]const u8 {
+    if (req.drafted == null) return "the 'qsrv: req' line has no numeric drafted=";
     return null;
+}
+
+/// What the arm declares about drafting (the lane's arm.env Q4_DRAFTER): none by default.
+pub const Drafter = enum { none, mtp, dflash2 };
+
+/// arm.env's two #54 rules for a declared drafter, as log-line patterns: with none, a request line other than
+/// "spec_mode=none rounds=N drafted=0 " is forbidden; with a drafter, a request line with that spec_mode and at least
+/// one drafted token is required. A run that breaks them is marked "no" (the standard cell's VALID rules).
+pub fn drafterPatterns(d: Drafter) struct { require: ?[]const u8, forbid: ?[]const u8 } {
+    return switch (d) {
+        .none => .{ .require = null, .forbid = "^qsrv: req (?!.* spec_mode=none rounds=[0-9]+ drafted=0 )" },
+        .mtp => .{ .require = "^qsrv: req .* spec_mode=mtp rounds=[0-9]+ drafted=[1-9]", .forbid = null },
+        .dflash2 => .{ .require = "^qsrv: req .* spec_mode=dflash2 rounds=[0-9]+ drafted=[1-9]", .forbid = null },
+    };
 }
 
 /// outcome.log_lines_why: every required pattern matches some log line and no forbidden pattern matches any.
@@ -116,8 +126,8 @@ pub fn logLinesWhy(gpa: Allocator, log: []const u8, require: []const Pattern, fo
     for (require) |p| {
         var hit = false;
         var it = std.mem.splitScalar(u8, log, '\n');
-        while (it.next()) |line| {
-            if (try p.re.search(gpa, line)) {
+        while (it.next()) |raw| {
+            if (try p.re.search(gpa, std.mem.trimEnd(u8, raw, "\r"))) {
                 hit = true;
                 break;
             }
@@ -126,7 +136,8 @@ pub fn logLinesWhy(gpa: Allocator, log: []const u8, require: []const Pattern, fo
     }
     for (forbid) |p| {
         var it = std.mem.splitScalar(u8, log, '\n');
-        while (it.next()) |line| {
+        while (it.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
             if (try p.re.search(gpa, line)) {
                 const shown = std.mem.trim(u8, line, " \t\r");
                 return try std.fmt.allocPrint(gpa, "the server log has a forbidden line ('{s}'): {s}", .{ p.source, shown[0..@min(shown.len, 160)] });
@@ -311,8 +322,7 @@ pub const RunSpec = struct {
     cool_gate: bool = true,
     box_wait: bool = true,
     guard_gib: ?u64 = null,
-    /// The request's sampling is greedy (temperature 0): a drafter must then draft (#54).
-    greedy: bool = true,
+    /// The log-line rules, the arm's declared drafter's (drafterPatterns) among them.
     valid_require: []const Pattern = &.{},
     valid_forbid: []const Pattern = &.{},
     timing: Timing = .{},
@@ -324,6 +334,18 @@ const Running = struct {
     threads: [2]std.Thread,
     guard: ?*Guard = null,
     guard_thread: ?std.Thread = null,
+    /// finishRun has stopped the child and joined the threads.
+    finished: bool = false,
+
+    /// On an error of the bench's own (out of memory) before finishRun: kill the child, join every thread.
+    fn abandon(self: *Running, io: std.Io) void {
+        if (self.finished) return;
+        if (self.guard) |g| g.done.store(true, .release);
+        self.child.kill(io);
+        for (self.threads) |th| th.join();
+        if (self.guard_thread) |gt| gt.join();
+        self.finished = true;
+    }
 };
 
 /// Runs one fresh server and one request. A run that stops the cell or does not count is `stop` / `invalid`, not an
@@ -388,17 +410,22 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
             return out;
         };
     }
+    defer if (run.guard) |g| gpa.destroy(g);
+    errdefer run.abandon(io);
+    const t = spec.timing;
     if (spec.guard_gib) |limit| {
         const g = try gpa.create(Guard);
         g.* = .{ .io = io, .gpa = gpa, .sink = sink, .pid = run.child.id.?, .limit_gib = limit };
         run.guard = g;
-        run.guard_thread = std.Thread.spawn(.{}, Guard.run, .{g}) catch null;
+        run.guard_thread = std.Thread.spawn(.{}, Guard.run, .{g}) catch |err| {
+            // A guard that was asked for and is not there: the run does not go on without it.
+            out.stop = try fail(gpa, "the memory guard could not start ({s})", .{@errorName(err)});
+            return finishRun(io, gpa, &run, t, out);
+        };
     }
-    defer if (run.guard) |g| gpa.destroy(g);
 
-    // 2. Readiness: the listening line, then /health.
+    // 2. Readiness: the listening line, then /health, all within run1's budget counted from the spawn.
     progress.state("waiting for /health");
-    const t = spec.timing;
     const budget_ns: u64 = @as(u64, t.health_polls) * @as(u64, @intCast(t.health_sleep_ms + t.health_poll_ms)) * std.time.ns_per_ms;
     var port: ?u16 = null;
     var polls: u32 = 0;
@@ -420,8 +447,12 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
                 }
                 next_poll = nowNs(io) + @as(u64, @intCast(t.health_sleep_ms)) * std.time.ns_per_ms;
             }
-        } else if (now - t_spawn > budget_ns) {
-            out.stop = try fail(gpa, "the server logged no 'qsrv: start listening=' line", .{});
+        }
+        if (now - t_spawn > budget_ns) {
+            out.stop = if (port == null)
+                try fail(gpa, "the server logged no 'qsrv: start listening=' line", .{})
+            else
+                try fail(gpa, "/health never answered ok ({d} polls)", .{polls});
             return finishRun(io, gpa, &run, t, out);
         }
         if (sink.isClosed()) {
@@ -451,7 +482,8 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
     var stream = bench_stream.Stream.init(gpa, 0);
     defer stream.deinit();
     const sent = sendChat(io, gpa, port.?, spec.body, &stream, t.request_idle_ms);
-    const t_end = nowNs(io);
+    // Wall time ends with the stream's last byte, as the harness's client stops its clock when the stream ends.
+    const t_end = stream.last_byte_ns orelse nowNs(io);
     var why_buf: [400]u8 = undefined;
     switch (sent) {
         .ok => {},
@@ -484,7 +516,7 @@ pub fn runOne(io: std.Io, gpa: Allocator, spec: RunSpec, progress: anytype) !Run
         finished.stop = try gpa.dupe(u8, w);
         return finished;
     }
-    if (draftedWhy(req, spec.greedy, &why_buf)) |w| {
+    if (draftedLineWhy(req)) |w| {
         finished.stop = try gpa.dupe(u8, w);
         return finished;
     }
@@ -511,6 +543,7 @@ fn finishRun(io: std.Io, gpa: Allocator, run: *Running, t: Timing, out: RunOutco
     _ = run.child.wait(io) catch {};
     for (run.threads) |th| th.join();
     if (run.guard_thread) |gt| gt.join();
+    run.finished = true;
     o.log = try run.sink.snapshot(gpa);
     return o;
 }
@@ -596,6 +629,7 @@ fn sendChat(io: std.Io, gpa: Allocator, port: u16, body: []const u8, stream: *be
     while (!stream.done) {
         const arrived = readArrived(&r.interface) orelse break;
         const now = nowNs(io);
+        if (arrived.len > 0) stream.last_byte_ns = now;
         wd.bump();
         var chunk = arrived;
         if (!in_body) {

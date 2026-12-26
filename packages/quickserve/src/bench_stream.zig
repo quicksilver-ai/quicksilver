@@ -33,6 +33,8 @@ pub const Stream = struct {
     error_message: ?[]u8 = null,
     done: bool = false,
     bad_event: ?[]u8 = null,
+    /// When the last byte of the response arrived (the client's end of the stream, for wall time).
+    last_byte_ns: ?u64 = null,
 
     pub fn init(gpa: Allocator, t0_ns: u64) Stream {
         return .{ .gpa = gpa, .t0_ns = t0_ns };

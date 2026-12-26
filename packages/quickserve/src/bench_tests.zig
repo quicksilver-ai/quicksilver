@@ -134,10 +134,6 @@ test "bench request body: the harness's rewrite drops the prompt's sampling, mer
     const ctk2 = p2.value.object.get("chat_template_kwargs").?.object;
     try std.testing.expect(!ctk2.get("enable_thinking").?.bool);
     try std.testing.expectEqual(@as(i64, 1), ctk2.get("x").?.integer);
-    // Greedy is temperature 0.
-    try std.testing.expect(qs.bench.isGreedy(gpa, qs.bench.GREEDY_SAMPLING));
-    try std.testing.expect(qs.bench.isGreedy(gpa, "{\"temperature\":0.0,\"top_p\":1}"));
-    try std.testing.expect(!qs.bench.isGreedy(gpa, "{\"temperature\":0.6}"));
 }
 
 /// The request line of the harness's fixture tests/fixtures/qsrv/oq4e-no-drafter.log (an oQ4e run without a drafter):
@@ -170,25 +166,46 @@ test "bench server log: listening port, last request line, cached tokens and hit
     try std.testing.expect(br.reqLineWhy(r, &buf) == null);
 }
 
-test "bench drafted rule (#54): drafted tokens decide, not rounds" {
-    var buf: [160]u8 = undefined;
-    // The fixture: no drafter, 1024 rounds, 0 drafted: valid.
-    const plain = br.parseLastReqLine(NO_DRAFTER_REQ).?;
-    try std.testing.expectEqual(@as(?u64, 1024), plain.rounds);
-    try std.testing.expect(br.draftedWhy(plain, true, &buf) == null);
-    // A drafter loaded and 0 drafted in a greedy run: stops. Not greedy: no rule.
-    const idle = br.parseLastReqLine("qsrv: req cached_tokens=0 spec_mode=mtp rounds=500 drafted=0 accepted=0").?;
-    try std.testing.expectEqualStrings("a greedy run with a drafter (spec_mode mtp) drafted no token", br.draftedWhy(idle, true, &buf).?);
-    try std.testing.expect(br.draftedWhy(idle, false, &buf) == null);
-    // No drafter but drafted tokens: stops.
-    const odd = br.parseLastReqLine("qsrv: req cached_tokens=0 spec_mode=none rounds=10 drafted=3 accepted=1").?;
-    try std.testing.expectEqualStrings("spec_mode none, but the server drafted 3 tokens", br.draftedWhy(odd, true, &buf).?);
-    // No drafted= at all: stops.
-    const bare = br.parseLastReqLine("qsrv: req cached_tokens=0 spec_mode=none rounds=10").?;
-    try std.testing.expectEqualStrings("the 'qsrv: req' line has no numeric drafted=", br.draftedWhy(bare, true, &buf).?);
-    // A drafter that drafted: valid.
-    const busy = br.parseLastReqLine("qsrv: req cached_tokens=0 spec_mode=mtp rounds=300 drafted=600 accepted=400").?;
-    try std.testing.expect(br.draftedWhy(busy, true, &buf) == null);
+/// The declared drafter's #54 rule on one log: null when the run is valid, else why it is not (arm.env's patterns).
+fn drafterWhy(d: br.Drafter, log: []const u8) !?[]u8 {
+    const gpa = std.testing.allocator;
+    const dp = br.drafterPatterns(d);
+    var diag: rx.Diagnostic = .{};
+    var req: [1]br.Pattern = undefined;
+    var forb: [1]br.Pattern = undefined;
+    var n_req: usize = 0;
+    var n_forb: usize = 0;
+    if (dp.require) |p| {
+        req[0] = .{ .source = p, .re = try rx.compile(gpa, p, &diag) };
+        n_req = 1;
+    }
+    defer if (n_req == 1) req[0].re.deinit(gpa);
+    if (dp.forbid) |p| {
+        forb[0] = .{ .source = p, .re = try rx.compile(gpa, p, &diag) };
+        n_forb = 1;
+    }
+    defer if (n_forb == 1) forb[0].re.deinit(gpa);
+    return br.logLinesWhy(gpa, log, req[0..n_req], forb[0..n_forb]);
+}
+
+test "bench drafted rule (#54): the arm's declared drafter decides, by drafted tokens, not rounds" {
+    const gpa = std.testing.allocator;
+    // The fixture (no drafter, 1024 rounds, 0 drafted) is valid with the default declaration.
+    try std.testing.expect(try drafterWhy(.none, NO_DRAFTER_REQ) == null);
+    // The same line when the arm declares mtp: a drafter that did not load or draft is "no".
+    const no_mtp = (try drafterWhy(.mtp, NO_DRAFTER_REQ)).?;
+    defer gpa.free(no_mtp);
+    try std.testing.expect(std.mem.startsWith(u8, no_mtp, "the server log has no line matching the required '^qsrv: req .* spec_mode=mtp"));
+    // Drafted tokens with no drafter declared: "no".
+    const drafted = (try drafterWhy(.none, "qsrv: req id=1 cached_tokens=0 spec_mode=none rounds=10 drafted=3 accepted=1")).?;
+    defer gpa.free(drafted);
+    try std.testing.expect(std.mem.startsWith(u8, drafted, "the server log has a forbidden line"));
+    // A declared drafter that drafted: valid; rounds alone never makes a run "drafted".
+    try std.testing.expect(try drafterWhy(.mtp, "qsrv: req id=1 cached_tokens=0 spec_mode=mtp rounds=300 drafted=600 accepted=400") == null);
+    try std.testing.expect(try drafterWhy(.dflash2, "qsrv: req id=1 cached_tokens=0 spec_mode=dflash2 rounds=9 drafted=1 accepted=1") == null);
+    // A request line without a numeric drafted= cannot be judged: it stops the cell.
+    try std.testing.expectEqualStrings("the 'qsrv: req' line has no numeric drafted=", br.draftedLineWhy(br.parseLastReqLine("qsrv: req cached_tokens=0 spec_mode=none rounds=10").?).?);
+    try std.testing.expect(br.draftedLineWhy(br.parseLastReqLine(NO_DRAFTER_REQ).?) == null);
 }
 
 test "bench health: the harness's ready rule (health_ready_test's bodies)" {
@@ -370,17 +387,27 @@ test "bench built-in prompts: the harness's p01, p14 and p21, checked against th
     try std.testing.expectEqualStrings("b40e30740d7e0724423889d895df4750568416d6232d2931e3e6d23203e401f7", &ws.items[0].body_sha256);
 }
 
-test "bench average: a prompt's figure is the mean of its runs; a missing value stays missing" {
-    const rows = [_]qs.bench.Columns{
+test "bench average: abba_summary's rule (prompt means skip a missing value; the average needs every run and every prompt's decode)" {
+    const B = qs.bench;
+    // A prompt's figure: each column's mean over the runs that have it (m()).
+    const p01 = B.promptMean(&.{
         .{ .prefill_tok_s = 100, .decode_tok_s = 10, .ttft_s = 1, .wall_s = 3, .hit_pct = null, .peak_gib = 2 },
-        .{ .prefill_tok_s = 200, .decode_tok_s = 20, .ttft_s = 2, .wall_s = 5, .hit_pct = 50, .peak_gib = 2 },
-        .{ .prefill_tok_s = 300, .decode_tok_s = 30, .ttft_s = 3, .wall_s = 7, .hit_pct = 70, .peak_gib = 2 },
-    };
-    const a = qs.bench.averageOf(&rows);
-    try std.testing.expectApproxEqAbs(@as(f64, 200), a.prefill_tok_s.?, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 20), a.decode_tok_s.?, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 5), a.wall_s.?, 1e-9);
-    try std.testing.expect(a.hit_pct == null);
+        .{ .prefill_tok_s = 300, .decode_tok_s = 30, .ttft_s = 3, .wall_s = 7, .hit_pct = 50, .peak_gib = 4 },
+    });
+    try std.testing.expectApproxEqAbs(@as(f64, 200), p01.prefill_tok_s.?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 50), p01.hit_pct.?, 1e-9); // the one run that has it
+    const none = B.promptMean(&.{.{ .prefill_tok_s = 1, .decode_tok_s = null, .ttft_s = 1, .wall_s = 1, .hit_pct = null, .peak_gib = 1 }});
+    try std.testing.expect(none.hit_pct == null and none.decode_tok_s == null);
+    // The average of the prompts: a column only when every prompt has it.
+    const p14: B.Columns = .{ .prefill_tok_s = 400, .decode_tok_s = 40, .ttft_s = 2, .wall_s = 6, .hit_pct = null, .peak_gib = 4 };
+    const avg = B.averageOfPrompts(&.{ p01, p14 });
+    try std.testing.expectApproxEqAbs(@as(f64, 300), avg.prefill_tok_s.?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 30), avg.decode_tok_s.?, 1e-9);
+    try std.testing.expect(avg.hit_pct == null);
+    // Shown only with every run there (a run marked "no" is there) and a decode figure for every prompt.
+    try std.testing.expect(B.averageShown(4, 4, &.{ p01, p14 }));
+    try std.testing.expect(!B.averageShown(3, 4, &.{ p01, p14 }));
+    try std.testing.expect(!B.averageShown(4, 4, &.{ p01, none }));
 }
 
 // ---- whole runs against a stub server child
@@ -536,7 +563,7 @@ test "bench run: an HTTP error stops the cell; an error event marks the run not 
     try std.testing.expectEqualStrings("error: StreamedCallTooWide", err_ev.invalid.?);
 }
 
-test "bench run: a server that dies, no request line, a drafter that did not draft, and a forbidden log line" {
+test "bench run: a server that dies, no request line, no drafted count, and a forbidden log line" {
     const gpa = std.testing.allocator;
     var died = try stubRun(.ok, "echo 'loading {d} {s}' >&2; exit 3", "", .{});
     defer died.deinit(gpa);
@@ -546,9 +573,9 @@ test "bench run: a server that dies, no request line, a drafter that did not dra
     defer no_req.deinit(gpa);
     try std.testing.expectEqualStrings("the server log has no 'qsrv: req' line", no_req.stop.?);
 
-    var idle = try stubRun(.ok, SERVE_SCRIPT, "qsrv: req id=1 cached_tokens=0 spec_mode=mtp rounds=3 drafted=0 accepted=0", .{});
-    defer idle.deinit(gpa);
-    try std.testing.expectEqualStrings("a greedy run with a drafter (spec_mode mtp) drafted no token", idle.stop.?);
+    var bare = try stubRun(.ok, SERVE_SCRIPT, "qsrv: req id=1 cached_tokens=0 spec_mode=none rounds=3", .{});
+    defer bare.deinit(gpa);
+    try std.testing.expectEqualStrings("the 'qsrv: req' line has no numeric drafted=", bare.stop.?);
 
     var diag: rx.Diagnostic = .{};
     var re = try rx.compile(gpa, "^qsrv: req .* peak_bytes=1073741824", &diag);

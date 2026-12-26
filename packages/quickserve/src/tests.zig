@@ -4106,6 +4106,20 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
     try std.testing.expectError(error.MissingValue, qs.cli.parseCommand(&.{ "bench", "--prompts" }));
     try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "--model", "/m", "--prompts", "/w" }));
     try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--workloads", "/w" }));
+    // The harness ports: --runs, --guard-gib, --valid-require, --valid-forbid, --drafter (bench only, each once).
+    const ported = try qs.cli.parseCommand(&.{ "bench", "--runs", "r", "--guard-gib", "400", "--valid-require", "^a", "--valid-forbid", "b$", "--drafter", "mtp" });
+    try std.testing.expectEqualStrings("r", ported.bench.runs_dir.?);
+    try std.testing.expectEqual(@as(?u64, 400), ported.bench.guard_gib);
+    try std.testing.expectEqualStrings("^a", ported.bench.valid_require.?);
+    try std.testing.expectEqualStrings("b$", ported.bench.valid_forbid.?);
+    try std.testing.expectEqualStrings("mtp", ported.bench.drafter.?);
+    try std.testing.expectError(error.InvalidValue, qs.cli.parseCommand(&.{ "bench", "--drafter", "eagle" }));
+    try std.testing.expectError(error.InvalidValue, qs.cli.parseCommand(&.{ "bench", "--guard-gib", "0" }));
+    try std.testing.expectError(error.DuplicateFlag, qs.cli.parseCommand(&.{ "bench", "--drafter", "none", "--drafter", "mtp" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "--model", "/m", "--drafter", "mtp" }));
+    const flags_only = try qs.cli.benchServerFlags(std.testing.allocator, &.{ "--model", "/m", "--drafter", "mtp", "--runs", "r", "--guard-gib", "4" });
+    defer std.testing.allocator.free(flags_only);
+    try std.testing.expectEqual(@as(usize, 2), flags_only.len);
     try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--warmup", "full" }));
 
     // Each run's server child gets every flag except the bench-only ones, in order.
