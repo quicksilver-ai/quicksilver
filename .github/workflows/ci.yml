@@ -6,7 +6,8 @@ name: Quicksilver CI
   pull_request:
     # batch/**: a pull request into an open merge batch gets the same Linux checks. Pull requests never start Mac jobs (ci-path-router.py).
     branches: [main, 'batch/**']
-    types: [opened, synchronize, reopened, ready_for_review]
+    # labeled: the label full-linux starts the long Linux jobs of a pull request into a batch (linux_set_for in ci-path-router.py).
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled]
   merge_group:
     types: [checks_requested]
   schedule:
@@ -51,6 +52,9 @@ jobs:
       run_linux_fsopen: ${{ steps.plan.outputs.run_linux_fsopen }}
       run_linux_tsan: ${{ steps.plan.outputs.run_linux_tsan }}
       run_linux_mg1: ${{ steps.plan.outputs.run_linux_mg1 }}
+      run_linux_projects: ${{ steps.plan.outputs.run_linux_projects }}
+      run_linux_release: ${{ steps.plan.outputs.run_linux_release }}
+      linux_set: ${{ steps.plan.outputs.linux_set }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -62,8 +66,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_API_URL: ${{ github.api_url }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           python3 -I scripts/ci/ci-path-router.py \
+            --base-ref "$PR_BASE_REF" \
+            --draft "$PR_DRAFT" \
+            --labels "$PR_LABELS" \
             --event "${{ github.event_name }}" \
             --base "${{ github.event.pull_request.base.sha }}" \
             --head "${{ github.event.pull_request.head.sha }}" \
@@ -932,7 +942,7 @@ jobs:
   quickpack-projects-linux:
     name: Quickpack project suites (Linux)
     needs: [ci-plan]
-    if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_quickpack == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_projects == 'true' }}
     timeout-minutes: 30
     runs-on: ubuntu-24.04-arm
     env:
@@ -979,7 +989,7 @@ jobs:
   quickpack-release-linux:
     name: Quickpack release dry run (Linux)
     needs: [ci-plan]
-    if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_quickpack == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' && needs.ci-plan.outputs.run_linux_release == 'true' }}
     timeout-minutes: 30
     runs-on: ubuntu-24.04-arm
     env:
@@ -1099,6 +1109,8 @@ jobs:
           RUN_LINUX_QPK: ${{ needs.ci-plan.outputs.run_linux_quickpack }}
           RUN_LINUX_FSOPEN: ${{ needs.ci-plan.outputs.run_linux_fsopen }}
           RUN_LINUX_TSAN: ${{ needs.ci-plan.outputs.run_linux_tsan }}
+          RUN_LINUX_PROJECTS: ${{ needs.ci-plan.outputs.run_linux_projects }}
+          RUN_LINUX_RELEASE: ${{ needs.ci-plan.outputs.run_linux_release }}
           RES_STATIC: ${{ needs.static-checks-linux.result }}
           RES_PORTABLE: ${{ needs.portable-tests-linux.result }}
           RES_TSAN: ${{ needs.tsan-linux.result }}
@@ -1135,7 +1147,9 @@ jobs:
           for flag_entry in \
             "run_linux_quickpack:${RUN_LINUX_QPK}" \
             "run_linux_fsopen:${RUN_LINUX_FSOPEN}" \
-            "run_linux_tsan:${RUN_LINUX_TSAN}"; do
+            "run_linux_tsan:${RUN_LINUX_TSAN}" \
+            "run_linux_projects:${RUN_LINUX_PROJECTS}" \
+            "run_linux_release:${RUN_LINUX_RELEASE}"; do
             fname="${flag_entry%%:*}"
             fval="${flag_entry#*:}"
             if [ "$fval" != "true" ] && [ "$fval" != "false" ]; then
@@ -1153,8 +1167,8 @@ jobs:
             "tsan-linux:${RUN_LINUX_TSAN}:${RES_TSAN}" \
             "fsopen-core-linux:${RUN_LINUX_FSOPEN}:${RES_FSOPEN}" \
             "quickpack-linux:${RUN_LINUX_QPK}:${RES_QPK}" \
-            "quickpack-projects-linux:${RUN_LINUX_QPK}:${RES_QPK_PROJECTS}" \
-            "quickpack-release-linux:${RUN_LINUX_QPK}:${RES_QPK_RELEASE}"; do
+            "quickpack-projects-linux:${RUN_LINUX_PROJECTS}:${RES_QPK_PROJECTS}" \
+            "quickpack-release-linux:${RUN_LINUX_RELEASE}:${RES_QPK_RELEASE}"; do
             name="${entry%%:*}"
             rest="${entry#*:}"
             want="${rest%%:*}"
@@ -1193,6 +1207,38 @@ jobs:
             fi
           done
           exit "$failed"
+
+  # Says whether a pull request had its whole Linux set. Only a pull request into batch/** may have less, while nobody has asked for its merge
+  # with the label full-linux. Then the name of this check says so, and the check does not fail.
+  full-linux-set:
+    name: ${{ (needs.ci-plan.outputs.linux_set == 'quick' || needs.ci-plan.outputs.linux_set == 'draft') && 'Full Linux set not run yet' || 'Full Linux set' }}
+    needs: [ci-plan, fsopen-linux, mg1-selftests]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require the whole Linux set, or say that it has not run (fail-closed)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          LINUX_SET: ${{ needs.ci-plan.outputs.linux_set }}
+          RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
+          RUN_LINUX_MG1: ${{ needs.ci-plan.outputs.run_linux_mg1 }}
+          RES_PARTS: ${{ needs.fsopen-linux.result }}
+          RES_MG1: ${{ needs.mg1-selftests.result }}
+        run: |
+          echo "event=${EVENT_NAME} base=${BASE_REF:-none} set=${LINUX_SET:-missing} parts=${RES_PARTS:-missing} mg1=${RUN_LINUX_MG1:-missing}:${RES_MG1:-missing}"
+          case "${EVENT_NAME}:${BASE_REF}:${LINUX_SET}" in
+            pull_request:batch/*:quick | pull_request:batch/*:draft)
+              echo "::notice::Full Linux set not run yet. The label full-linux asks for the merge and starts it."
+              exit 0 ;;
+            pull_request:batch/*:labeled | *:complete) ;;
+            *) echo "::error::The Linux set '${LINUX_SET:-missing}' is not allowed for ${EVENT_NAME} into '${BASE_REF:-none}'"; exit 1 ;;
+          esac
+          want_mg1=skipped
+          if [ "$RUN_BUILDS" = "true" ] && [ "$RUN_LINUX_MG1" != "false" ]; then want_mg1=success; fi
+          if [ "$RES_PARTS" != "success" ]; then echo "::error::fsopen Linux tests: ${RES_PARTS:-missing}"; exit 1; fi
+          if [ "$RES_MG1" != "$want_mg1" ]; then echo "::error::MG-1 checker self-tests: ${RES_MG1:-missing}, wanted ${want_mg1}"; exit 1; fi
 
   mg1-selftests:
     name: MG-1 checker self-tests (Linux)
