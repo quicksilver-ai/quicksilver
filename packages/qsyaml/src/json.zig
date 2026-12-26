@@ -99,7 +99,7 @@ pub fn parseFromSliceLeaky(
 
 test "error-path: parseFromSlice, parseFromSliceMaxDepth, parseFromSliceLeaky, parseFromSliceLeakyMaxDepth" {
     const qsgate = @import("qsgate");
-    try qsgate.run(struct {
+    _ = try qsgate.run(struct {
         fn run(a: Allocator) !void {
             var p1 = try parseFromSlice(std.json.Value, a, "{\"k\":[1,{\"x\":\"y\"}]}", .{});
             defer p1.deinit();

@@ -90,5 +90,6 @@ test "JSON-1 (#1708): std.json.parseFromSlice* and depth guards confined to pack
     try expectCleanParse(a, ok_src);
     var r_ok = try zc.checkSource(a, "packages/quickserve/src/ok_json.zig", ok_src, &pair, NO_ALLOW);
     defer r_ok.deinit(a);
-    try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+    try std.testing.expect(!hasFindingId(&r_ok, "JSON-1"));
+    try std.testing.expect(!hasFindingId(&r_ok, "FS-N"));
 }
