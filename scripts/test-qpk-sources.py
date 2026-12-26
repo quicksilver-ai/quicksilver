@@ -351,10 +351,22 @@ class Inputs(unittest.TestCase):
                 p.write_text(body)
             subprocess.run(["git", "add", "-A"], cwd=rdir, check=True)
             subprocess.run(
-                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", tag],
-                cwd=rdir, check=True,
+                [
+                    "git",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    tag,
+                ],
+                cwd=rdir,
+                check=True,
             )
-            subprocess.run(["git", "tag", tag], cwd=rdir, check=True)
+            subprocess.run(["git", "-c", "tag.gpgsign=false", "tag", tag], cwd=rdir, check=True)
             return rdir
 
         lib_repo = make_git_repo("libpkg", {
@@ -379,7 +391,20 @@ class Inputs(unittest.TestCase):
             "packages/sublib/src/s.txt": "sublib\n",
         }, tag="sublib@1.0.0")
 
+        # Put a poison curl on PATH and set QPK_GITHUB_API_URL=off so any code path
+        # (including cmdAdd's package.kind probe or cmdRemove) that drops github_api_url
+        # fails immediately instead of hitting live https://api.github.com.
+        poison_bin = repos / "poison-bin"
+        poison_bin.mkdir()
+        poison_curl = poison_bin / "curl"
+        poison_curl.write_text(
+            "#!/bin/sh\necho 'POISON_CURL_DIAGNOSTIC: unexpected curl invocation' >&2\nexit 99\n"
+        )
+        poison_curl.chmod(0o755)
+
         env = os.environ.copy()
+        env["PATH"] = f"{poison_bin}:{env.get('PATH', '')}"
+        env["QPK_GITHUB_API_URL"] = "off"
         env["GIT_ALLOW_PROTOCOL"] = "file"
         mappings = [
             ("https://fixture.local/libpkg.git", lib_repo),
@@ -416,6 +441,66 @@ class Inputs(unittest.TestCase):
         self.assertTrue((self.project / ".quickpack/libs/sublib/src/s.txt").is_file())
 
         call_git("verify")
+        call_git("remove", "sublib")
+
+    def test_github_api_curl_failure_prints_diagnostic(self):
+        """Non-zero curl exit from .github_api prints context, URL, exit code, and stderr (never bare CommandFailed)."""
+        repo_dir = self.project.parent / "diag-monorepo"
+        (repo_dir / "packages" / "sublib" / "src").mkdir(parents=True)
+        (repo_dir / "LICENSE").write_text("MIT License\n")
+        (repo_dir / "packages" / "sublib" / "LICENSE").write_text("MIT License\n")
+        (repo_dir / "packages" / "sublib" / "quickpack.yaml").write_text(
+            "package:\n  name: sublib\n  version: 1.0.0\n  kind: lib\n  license: MIT\n"
+        )
+        (repo_dir / "packages" / "sublib" / "src" / "s.txt").write_text("sublib\n")
+        subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "sublib@1.0.0",
+            ],
+            cwd=repo_dir,
+            check=True,
+        )
+        subprocess.run(["git", "-c", "tag.gpgsign=false", "tag", "sublib@1.0.0"], cwd=repo_dir, check=True)
+
+        poison_bin = self.project.parent / "poison-curl-bin"
+        poison_bin.mkdir()
+        poison_curl = poison_bin / "curl"
+        poison_curl.write_text(
+            "#!/bin/sh\necho 'POISON_CURL_DIAGNOSTIC: simulated connect failure' >&2\nexit 99\n"
+        )
+        poison_curl.chmod(0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{poison_bin}:{env.get('PATH', '')}"
+        env["QPK_GITHUB_API_URL"] = "http://127.0.0.1:1"
+        env["GIT_ALLOW_PROTOCOL"] = "file"
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = f"url.file://{repo_dir}.insteadOf"
+        env["GIT_CONFIG_VALUE_0"] = "https://github.com/fixture/monorepo.git"
+        r = subprocess.run(
+            [qpk, "add", "github:fixture/monorepo//packages/sublib@^1.0.0", "--name", "sublib"],
+            cwd=self.project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("GitHub Releases API", r.stderr)
+        self.assertIn("http://127.0.0.1:1/repos/fixture/monorepo/releases", r.stderr)
+        self.assertIn("exited with code 99", r.stderr)
+        self.assertIn("POISON_CURL_DIAGNOSTIC: simulated connect failure", r.stderr)
 
     def test_add_path_reads_package_kind_from_manifest(self):
         """qpk add on a local path reads package.kind from its quickpack.yaml (with/without --no-install and --subdir)."""
