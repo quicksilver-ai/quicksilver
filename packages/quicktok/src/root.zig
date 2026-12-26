@@ -1672,37 +1672,13 @@ pub const Tokenizer = struct {
     /// When `tokenizer.json` is absent, falls back to loading tokenizer metadata directly from
     /// the `.gguf` file in `<model_dir>` via `quickformats.GgufFile` (#1661).
     pub fn openModelDir(io: std.Io, allocator: Allocator, model_dir: []const u8) !Tokenizer {
-        var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
-            .source = .typed,
-            .max_bytes = 0,
-        });
-        defer dir.close();
-
-        const raw_opt: ?[]u8 = fsopen.readAlloc(allocator, dir.fd, "tokenizer.json", .{
-            .source = .entry,
-            .max_bytes = MAX_TOKENIZER_JSON_BYTES,
-        }) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        if (raw_opt) |raw| {
+        var md = try ModelDir.open(allocator, model_dir);
+        defer md.deinit();
+        if (try readOptionalEntry(allocator, md.dir.fd, "tokenizer.json", MAX_TOKENIZER_JSON_BYTES)) |raw| {
             defer allocator.free(raw);
             return openJsonBytes(io, allocator, raw);
         }
-
-        const gguf_name = (try gguf_loader.findGgufEntryAlloc(allocator, dir.fd)) orelse
-            return error.NotFound;
-        defer allocator.free(gguf_name);
-
-        var gf = quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, gguf_loader.GGUF_METADATA_PARSE_OPTS) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                diag.setFmt("failed to open GGUF metadata '{s}' ({s})", .{ gguf_name, @errorName(err) });
-                return error.LoadFailed;
-            },
-        };
-        defer gf.deinit();
-        return openFromParsedGguf(io, allocator, &gf);
+        return openFromParsedGguf(io, allocator, (try md.openGguf()) orelse return error.NotFound);
     }
 
     pub fn deinit(self: *Tokenizer) void {
@@ -2321,12 +2297,150 @@ fn parseSpecialTokensJson(
     return out;
 }
 
+/// The one place that decides whether a fact about a model comes from its Hugging Face files or from its GGUF (#1799).
+/// - Tokenizer: `tokenizer.json`, else the GGUF.
+/// - Chat templates: all from the Hugging Face files if they have any, else all from the GGUF.
+/// - Special tokens: from the JSON files. The GGUF fills in what is missing if the template came from it, or if the
+///   JSON files give none.
+/// The GGUF is opened at most once, and only when one of these needs it.
+const ModelDir = struct {
+    allocator: Allocator,
+    arena: std.heap.ArenaAllocator,
+    dir: fsopen.Dir,
+    config: ?std.json.ObjectMap = null,
+    specials: std.json.ObjectMap = .empty,
+    gguf: ?quickformats.GgufFile = null,
+    template_from_gguf: bool = false,
+    notice: []const u8 = "",
+
+    fn open(allocator: Allocator, model_dir: []const u8) !ModelDir {
+        diag.clear();
+        const dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{ .source = .typed, .max_bytes = 0 });
+        return .{ .allocator = allocator, .arena = .init(allocator), .dir = dir };
+    }
+
+    fn deinit(self: *ModelDir) void {
+        if (self.gguf) |*gf| gf.deinit();
+        self.arena.deinit();
+        self.dir.close();
+    }
+
+    fn readJson(self: *ModelDir) !void {
+        const aa = self.arena.allocator();
+        for ([_][]const u8{ "special_tokens_map.json", "tokenizer_config.json" }) |name| {
+            const raw = (try readOptionalEntry(aa, self.dir.fd, name, MAX_CONFIG_JSON_BYTES)) orelse continue;
+            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidTokenizerConfig,
+            };
+            if (parsed != .object) return error.InvalidTokenizerConfig;
+            try copySpecialTokensFromObject(aa, &self.specials, parsed.object);
+            // The last file is the config, which also overrides the tokens of the first.
+            if (std.mem.eql(u8, name, "tokenizer_config.json")) self.config = parsed.object;
+        }
+    }
+
+    fn openGguf(self: *ModelDir) !?*const quickformats.GgufFile {
+        if (self.gguf == null) {
+            const name = (try gguf_loader.findGgufEntryAlloc(self.allocator, self.dir.fd)) orelse return null;
+            defer self.allocator.free(name);
+            self.gguf = quickformats.GgufFile.openMetadataAt(self.allocator, self.dir.fd, name, gguf_loader.GGUF_METADATA_PARSE_OPTS) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    diag.setFmt("failed to open GGUF metadata '{s}' ({s})", .{ name, @errorName(err) });
+                    return error.LoadFailed;
+                },
+            };
+        }
+        return &self.gguf.?;
+    }
+
+    fn hfTemplate(self: *ModelDir, name: []const u8) !?[]const u8 {
+        const aa = self.arena.allocator();
+        if (std.mem.eql(u8, name, "default")) {
+            if (try readOptionalEntry(aa, self.dir.fd, "chat_template.jinja", MAX_TEMPLATE_BYTES)) |t| return t;
+        } else if (try openOptionalSubdir(self.allocator, self.dir.fd, "additional_chat_templates")) |sub_const| {
+            var sub = sub_const;
+            defer sub.close();
+            const file = try std.fmt.allocPrint(aa, "{s}.jinja", .{name});
+            if (try readOptionalEntry(aa, sub.fd, file, MAX_TEMPLATE_BYTES)) |t| return t;
+        }
+        return extractTemplateFromConfig(self.config orelse return null, name) catch |err| switch (err) {
+            error.TemplateNotFound => null,
+            else => err,
+        };
+    }
+
+    /// The names of all Hugging Face templates, for the error text.
+    fn hfTemplateNames(self: *ModelDir) ![]const u8 {
+        const aa = self.arena.allocator();
+        var names: std.ArrayList(u8) = .empty;
+        if (try self.hfTemplate("default") != null) try names.appendSlice(aa, "default");
+        if (try openOptionalSubdir(self.allocator, self.dir.fd, "additional_chat_templates")) |sub_const| {
+            var sub = sub_const;
+            defer sub.close();
+            var it = try fsopen.iterate(self.allocator, sub.fd);
+            defer it.deinit();
+            while (try it.next()) |ent| {
+                if (ent.kind == .directory or !std.mem.endsWith(u8, ent.name, ".jinja")) continue;
+                try names.print(aa, "{s}{s}", .{ if (names.items.len > 0) ", " else "", ent.name[0 .. ent.name.len - ".jinja".len] });
+            }
+        }
+        const field = (self.config orelse return names.items).get("chat_template") orelse return names.items;
+        if (field == .array) for (field.array.items) |item| {
+            const n = if (item == .object) item.object.get("name") orelse continue else continue;
+            if (n != .string or std.mem.eql(u8, n.string, "default")) continue;
+            try names.print(aa, "{s}{s}", .{ if (names.items.len > 0) ", " else "", n.string });
+        };
+        return names.items;
+    }
+
+    /// Valid until `deinit`.
+    fn template(self: *ModelDir, name: []const u8) ![]const u8 {
+        if (try self.hfTemplate(name)) |t| return t;
+        const names = try self.hfTemplateNames();
+        if (names.len > 0) {
+            diag.setFmt("no chat template '{s}'; the model directory has: {s}", .{ name, names });
+            return error.TemplateNotFound;
+        }
+        const gf = (try self.openGguf()) orelse return error.TemplateNotFound;
+        self.template_from_gguf = true;
+        return gguf_loader.extractChatTemplateFromGguf(self.allocator, gf, name);
+    }
+
+    fn fillSpecialTokens(self: *ModelDir, tpl: []const u8) !void {
+        if (!self.template_from_gguf and self.specials.count() > 0) return;
+        self.fillFromGguf() catch |err| {
+            if (err == error.OutOfMemory or self.template_from_gguf) return err;
+            // Without `tokenizer.json` the GGUF is the model, so a bad one is an error.
+            var f = fsopen.openFile(self.allocator, self.dir.fd, "tokenizer.json", .{ .source = .entry, .max_bytes = MAX_TOKENIZER_JSON_BYTES }) catch return err;
+            f.close();
+            const aa = self.arena.allocator();
+            var missing: std.ArrayList(u8) = .empty;
+            for ([_][]const u8{ "bos_token", "eos_token" }) |key| {
+                // The GGUF can fail after it gave a token.
+                if (self.specials.contains(key) or std.mem.indexOf(u8, tpl, key) == null) continue;
+                try missing.print(aa, "{s}{s}", .{ if (missing.items.len > 0) ", " else "", key });
+            }
+            if (missing.items.len == 0) return;
+            self.notice = try std.fmt.allocPrint(aa, "no {s}: chat requests with this template can fail ({s})", .{ missing.items, diag.slice() });
+        };
+    }
+
+    fn fillFromGguf(self: *ModelDir) !void {
+        const gf = (try self.openGguf()) orelse return;
+        try gguf_loader.fillSpecialTokensFromGguf(self.arena.allocator(), gf, &self.specials);
+    }
+};
+
 pub const Template = struct {
     allocator: Allocator,
     compiled: UpstreamTemplate.Template,
     specials_arena: std.heap.ArenaAllocator,
     special_tokens: std.json.ObjectMap,
     source_bytes: []const u8,
+    /// What will not work with this template, for the user at the start. Empty if nothing.
+    notice: []const u8 = "",
 
     /// Raw Jinja2 template source owned by `Template` (used by `forcedToolOpenerAlloc`).
     pub fn sourceBytes(self: *const Template) []const u8 {
@@ -2463,173 +2577,42 @@ pub const Template = struct {
         template_path: []const u8,
         model_dir: []const u8,
     ) !Template {
-        var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
-            .source = .typed,
-            .max_bytes = 0,
-        });
-        defer dir.close();
-
-        const cfg_bytes = try readOptionalEntry(allocator, dir.fd, "tokenizer_config.json", MAX_CONFIG_JSON_BYTES);
-        defer if (cfg_bytes) |b| allocator.free(b);
-
-        const sp_bytes = try readOptionalEntry(allocator, dir.fd, "special_tokens_map.json", MAX_CONFIG_JSON_BYTES);
-        defer if (sp_bytes) |b| allocator.free(b);
-
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const aa = arena.allocator();
-
-        var specials: std.json.ObjectMap = .empty;
-        if (sp_bytes) |raw| {
-            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidTokenizerConfig,
-            };
-            if (parsed != .object) return error.InvalidTokenizerConfig;
-            try copySpecialTokensFromObject(aa, &specials, parsed.object);
-        }
-        if (cfg_bytes) |raw| {
-            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidTokenizerConfig,
-            };
-            if (parsed != .object) return error.InvalidTokenizerConfig;
-            try copySpecialTokensFromObject(aa, &specials, parsed.object);
-        }
-        if (cfg_bytes == null and sp_bytes == null) {
-            if (try gguf_loader.findGgufEntryAlloc(allocator, dir.fd)) |gguf_name| {
-                defer allocator.free(gguf_name);
-                var gf = quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, gguf_loader.GGUF_METADATA_PARSE_OPTS) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        diag.setFmt("failed to open GGUF metadata '{s}' ({s})", .{ gguf_name, @errorName(err) });
-                        return error.LoadFailed;
-                    },
-                };
-                defer gf.deinit();
-                try gguf_loader.fillSpecialTokensFromGguf(aa, &gf, &specials);
-            }
-        }
-
-        const sp_json: ?[]u8 = if (specials.count() > 0)
-            try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = specials }, .{})
-        else
-            null;
-        defer if (sp_json) |j| allocator.free(j);
-
+        var md = try ModelDir.open(allocator, model_dir);
+        defer md.deinit();
+        try md.readJson();
         const tpl_bytes = try fsopen.readAlloc(allocator, fsopen.CWD, template_path, .{
             .source = .typed,
             .max_bytes = MAX_TEMPLATE_BYTES,
         });
         defer allocator.free(tpl_bytes);
-
-        return open(allocator, tpl_bytes, sp_json);
+        return openWithSpecialTokens(allocator, &md, tpl_bytes);
     }
 
-    /// Discover and open a model directory's chat template via `fsopen` (`.typed` dir anchor
-    /// + `.entry` single-component reads). Falls back to `tokenizer.chat_template` (or
-    /// `tokenizer.chat_template.<variant_name>`) inside the directory's `.gguf` metadata when
-    /// no HF template file or `tokenizer_config.json` template is present (#1661).
+    fn openWithSpecialTokens(allocator: Allocator, md: *ModelDir, tpl_bytes: []const u8) !Template {
+        try md.fillSpecialTokens(tpl_bytes);
+        const sp_json: ?[]u8 = if (md.specials.count() > 0)
+            try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = md.specials }, .{})
+        else
+            null;
+        defer if (sp_json) |j| allocator.free(j);
+        var tpl = try open(allocator, tpl_bytes, sp_json);
+        errdefer tpl.deinit();
+        tpl.notice = try tpl.specials_arena.allocator().dupe(u8, md.notice);
+        return tpl;
+    }
+
+    /// Discover and open a model directory's chat template. `ModelDir` decides where it comes from.
     pub fn openModelDir(
         allocator: Allocator,
         model_dir: []const u8,
         variant_name: ?[]const u8,
     ) !Template {
-        const is_default = variant_name == null or std.mem.eql(u8, variant_name.?, "default");
-        if (variant_name) |v| {
-            if (!isSafeVariantName(v)) return error.InvalidArg;
-        }
-
-        var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
-            .source = .typed,
-            .max_bytes = 0,
-        });
-        defer dir.close();
-
-        var file_tpl: ?[]u8 = null;
-        defer if (file_tpl) |b| allocator.free(b);
-
-        if (is_default) {
-            file_tpl = try readOptionalEntry(allocator, dir.fd, "chat_template.jinja", MAX_TEMPLATE_BYTES);
-        } else if (variant_name) |v| {
-            if (try openOptionalSubdir(allocator, dir.fd, "additional_chat_templates")) |sub_const| {
-                var sub = sub_const;
-                defer sub.close();
-                const fname = try std.fmt.allocPrint(allocator, "{s}.jinja", .{v});
-                defer allocator.free(fname);
-                file_tpl = try readOptionalEntry(allocator, sub.fd, fname, MAX_TEMPLATE_BYTES);
-            }
-        }
-
-        const cfg_bytes = try readOptionalEntry(allocator, dir.fd, "tokenizer_config.json", MAX_CONFIG_JSON_BYTES);
-        defer if (cfg_bytes) |b| allocator.free(b);
-
-        const sp_bytes = try readOptionalEntry(allocator, dir.fd, "special_tokens_map.json", MAX_CONFIG_JSON_BYTES);
-        defer if (sp_bytes) |b| allocator.free(b);
-
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const aa = arena.allocator();
-
-        var specials: std.json.ObjectMap = .empty;
-
-        if (sp_bytes) |raw| {
-            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidTokenizerConfig,
-            };
-            if (parsed != .object) return error.InvalidTokenizerConfig;
-            try copySpecialTokensFromObject(aa, &specials, parsed.object);
-        }
-
-        var cfg_obj: ?std.json.ObjectMap = null;
-        if (cfg_bytes) |raw| {
-            const parsed = qsyaml.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidTokenizerConfig,
-            };
-            if (parsed != .object) return error.InvalidTokenizerConfig;
-            try copySpecialTokensFromObject(aa, &specials, parsed.object);
-            cfg_obj = parsed.object;
-        }
-
-        var gguf_file: ?quickformats.GgufFile = null;
-        defer if (gguf_file) |*gf| gf.deinit();
-
-        const tpl_bytes: []const u8 = if (file_tpl) |ft|
-            ft
-        else blk: {
-            if (cfg_obj) |obj| {
-                if (extractTemplateFromConfig(obj, variant_name)) |ct| {
-                    break :blk ct;
-                } else |err| switch (err) {
-                    error.TemplateNotFound => {},
-                    else => return err,
-                }
-            }
-            const gguf_name = (try gguf_loader.findGgufEntryAlloc(allocator, dir.fd)) orelse
-                return error.TemplateNotFound;
-            defer allocator.free(gguf_name);
-
-            gguf_file = quickformats.GgufFile.openMetadataAt(allocator, dir.fd, gguf_name, gguf_loader.GGUF_METADATA_PARSE_OPTS) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    diag.setFmt("failed to open GGUF metadata '{s}' ({s})", .{ gguf_name, @errorName(err) });
-                    return error.LoadFailed;
-                },
-            };
-            const gt = try gguf_loader.extractChatTemplateFromGguf(allocator, &gguf_file.?, variant_name);
-            try gguf_loader.fillSpecialTokensFromGguf(aa, &gguf_file.?, &specials);
-            break :blk gt;
-        };
-
-        const sp_json: ?[]u8 = if (specials.count() > 0)
-            try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = specials }, .{})
-        else
-            null;
-        defer if (sp_json) |j| allocator.free(j);
-
-        return open(allocator, tpl_bytes, sp_json);
+        const name = variant_name orelse "default";
+        if (!isSafeVariantName(name)) return error.InvalidArg;
+        var md = try ModelDir.open(allocator, model_dir);
+        defer md.deinit();
+        try md.readJson();
+        return openWithSpecialTokens(allocator, &md, try md.template(name));
     }
 
     const OriginContext = struct {
