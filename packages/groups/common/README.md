@@ -27,17 +27,22 @@ QS_KERNEL double_all(
 
 There is no comma before `QS_METAL_ATTRS`, because the macro adds it. The GPU starts threads in blocks. The line with `i` calculates the number of this thread across all blocks.
 
+`qs_kernel.h` includes `src/metal/qs_nonfinite.h`, so the commands below put both folders on the include path. `zig build qs-kernel-h` writes a single file with both headers joined, `zig-out/include/qs_kernel.h`, if you want one folder instead.
+
 Zig can compile it for an NVIDIA GPU, on any computer. Ignore the warnings about unused arguments:
 
 ```sh
 zig c++ -x c++ -std=c++14 -target nvptx64-cuda -mcpu=sm_86 -O2 -S \
-    -I quicksilver/packages/groups/common/include double_all.qk.hpp -o double_all.ptx
+    -I quicksilver/packages/groups/common/include -I quicksilver/src/metal \
+    double_all.qk.hpp -o double_all.ptx
 ```
 
 On a Mac with Apple's Metal compiler, the same file compiles for an Apple GPU:
 
 ```sh
-xcrun metal -x metal -std=metal3.2 -I quicksilver/packages/groups/common/include -c double_all.qk.hpp -o double_all.air
+xcrun metal -x metal -std=metal3.2 \
+    -I quicksilver/packages/groups/common/include -I quicksilver/src/metal \
+    -c double_all.qk.hpp -o double_all.air
 ```
 
 These commands only compile the kernel. CUDA can load the `.ptx` file. For Metal, first make a library: `xcrun metallib double_all.air -o double_all.metallib`.
