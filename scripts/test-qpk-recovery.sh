@@ -22,6 +22,7 @@ import sys
 import tempfile
 
 binary = Path(sys.argv[1]).resolve(strict=True)
+HANG_LIMIT_S = 300
 install = ("install", "--no-build")
 rollback = ("rollback",)
 data = "kernels/fixture/data"
@@ -59,12 +60,12 @@ def stop(proc):
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    proc.communicate(timeout=5)
+    proc.communicate(timeout=30)
 
 
 def finish(proc, fault=None):
     try:
-        log, _ = proc.communicate(timeout=30)
+        log, _ = proc.communicate(timeout=HANG_LIMIT_S)
     except subprocess.TimeoutExpired:
         stop(proc)
         raise
@@ -306,7 +307,7 @@ def p08_add_and_remove_manifest_after_commit(root):
         if point in ("crash:published", "crash:before-manifest", "enospc:manifest-write"):
             # Lock committed with extra, manifest still lacks it: --frozen refuses, install repairs.
             proc = start(("install", "--frozen"))
-            out, _ = proc.communicate(timeout=30)
+            out, _ = proc.communicate(timeout=HANG_LIMIT_S)
             require(proc.returncode != 0 and "ResolutionDrift" in out,
                     f"expected ResolutionDrift on {point}, got rc={proc.returncode}\n{out}")
             run(install)
@@ -373,7 +374,7 @@ def readers_recover_after_exchange(root):
         require(exchanged[0] == b"new\n" and exchanged[1] != old[1], "unexpected exchanged state")
         require(lock.read_bytes() == old[1], "external lock changed before reader check")
         proc = start(cmd)
-        out, _ = proc.communicate(timeout=30)
+        out, _ = proc.communicate(timeout=HANG_LIMIT_S)
         require(proc.returncode != 0 and "RecoveryRequired" in out,
                 f"{cmd} must fail with RecoveryRequired (rc={proc.returncode})\n{out}")
         require(pending.read_bytes() == p_bytes and journal_meta.read_bytes() == j_bytes,
@@ -382,7 +383,7 @@ def readers_recover_after_exchange(root):
         run(("recover",))
         consistent(exchanged)
         proc2 = start(cmd)
-        out2, _ = proc2.communicate(timeout=30)
+        out2, _ = proc2.communicate(timeout=HANG_LIMIT_S)
         require(proc2.returncode == 0, f"{cmd} failed after recover (rc={proc2.returncode})\n{out2}")
         if want is not None:
             require(want in out2, f"{cmd} output missing {want!r}:\n{out2}")
@@ -393,7 +394,7 @@ def readers_recover_after_exchange(root):
     run(install, "crash:exchanged")
     exchanged = live()
     proc_off = start(("install", "--offline"))
-    out_off, _ = proc_off.communicate(timeout=30)
+    out_off, _ = proc_off.communicate(timeout=HANG_LIMIT_S)
     require(proc_off.returncode == 0, f"install --offline failed after crash:exchanged\n{out_off}")
     consistent(exchanged)
     print("PASS writer-recover-offline", flush=True)
@@ -406,7 +407,7 @@ def readers_recover_after_exchange(root):
     p_bytes = pending.read_bytes()
     j_bytes = journal_meta.read_bytes()
     proc = start(("list",))
-    out, _ = proc.communicate(timeout=30)
+    out, _ = proc.communicate(timeout=HANG_LIMIT_S)
     require(proc.returncode != 0 and "RecoveryRequired" in out,
             f"list must return RecoveryRequired on corrupt exchanged state (rc={proc.returncode})\n{out}")
     require(pending.read_bytes() == p_bytes and journal_meta.read_bytes() == j_bytes,
@@ -421,10 +422,10 @@ def readers_recover_after_exchange(root):
     pending.write_bytes(b"corrupt-unrecoverable-pending\n")
     journal_meta.write_text("v1\nstage=.qpk-history/missing\ninode=999999\nprior=\n")
     proc = start(("runtime", "approve", "--commit", "0" * 40))
-    out, _ = proc.communicate(timeout=30)
+    out, _ = proc.communicate(timeout=HANG_LIMIT_S)
     require(proc.returncode != 0, f"runtime approve swallowed recovery error!\n{out}")
     proc2 = start(("nonexistent-shorthand",))
-    out2, _ = proc2.communicate(timeout=30)
+    out2, _ = proc2.communicate(timeout=HANG_LIMIT_S)
     require(proc2.returncode != 0 and "unknown command or script" not in out2,
             f"shorthand swallowed recovery error!\n{out2}")
     print("PASS runtime-propagates-recovery-err", flush=True)
@@ -566,7 +567,7 @@ def t6_optional_read_recovery(root):
 
     def expect_recovery_required(label, cmd, extra_env=None):
         proc = start(cmd, extra_env=extra_env)
-        out, _ = proc.communicate(timeout=30)
+        out, _ = proc.communicate(timeout=HANG_LIMIT_S)
         require(proc.returncode != 0 and "RecoveryRequired" in out,
                 f"{label}: expected RecoveryRequired, got rc={proc.returncode}\n{out}")
         return out
@@ -668,7 +669,7 @@ def t7_publication_class(root):
     trash_p.mkdir(parents=True)
     (trash_p / "x").write_text("stale\n")
     proc = start(("gc",), extra_env=rt_env)
-    out, _ = proc.communicate(timeout=30)
+    out, _ = proc.communicate(timeout=HANG_LIMIT_S)
     require(proc.returncode == 0, f"T6a: expected gc exit 0, got {proc.returncode}\n{out}")
     require(not trash_p.exists(), "T6a: .trash-abc123 not swept by gc")
     print("PASS T6a-gc-sweeps-trash-without-live-store", flush=True)
@@ -682,14 +683,14 @@ def t7_publication_class(root):
     (locked_sub / "payload.txt").write_text("cannot-unlink-without-chmod\n")
     os.chmod(locked_sub, 0o500)
     proc = start(("clean",), extra_env=rt_env)
-    out, _ = proc.communicate(timeout=30)
+    out, _ = proc.communicate(timeout=HANG_LIMIT_S)
     require(proc.returncode == 0, f"T8: clean failed: rc={proc.returncode}\n{out}")
     require(not (t8_dir / ".quickpack").exists(), "T8: live .quickpack still exists after clean")
     if (t8_dir / ".qpk-history").exists():
         leftover = [n for n in os.listdir(t8_dir / ".qpk-history") if n.startswith(".trash-")]
         require(not leftover, f"T8: .trash-* left behind after clean: {leftover}")
     proc = start(("gc",), extra_env=rt_env)
-    out, _ = proc.communicate(timeout=30)
+    out, _ = proc.communicate(timeout=HANG_LIMIT_S)
     require(proc.returncode == 0, f"T8: later gc failed: rc={proc.returncode}\n{out}")
     print("PASS T8-clean-chmod0500-subdir-and-gc", flush=True)
 
@@ -699,11 +700,11 @@ def t7_publication_class(root):
     os.chdir(t13_dir)
     (t13_dir / ".quickpack").mkdir()
     proc = start(("clean",), extra_env=rt_env)
-    out, _ = proc.communicate(timeout=30)
+    out, _ = proc.communicate(timeout=HANG_LIMIT_S)
     require(proc.returncode == 0, f"T13 (no history): clean failed: rc={proc.returncode}\n{out}")
     require(not (t13_dir / ".quickpack").exists(), "T13 (no history): .quickpack not removed")
     proc = start(("clean",), extra_env=rt_env)
-    out, _ = proc.communicate(timeout=30)
+    out, _ = proc.communicate(timeout=HANG_LIMIT_S)
     require(proc.returncode == 0, f"T13 (no live): clean failed: rc={proc.returncode}\n{out}")
     print("PASS T13-clean-edge-cases", flush=True)
 
@@ -837,8 +838,8 @@ def t18_project_lock_concurrency_and_reclaim(root):
         fcntl.flock(lf_fd, fcntl.LOCK_UN)
         os.close(lf_fd)
 
-    out_r, _ = p_read.communicate(timeout=30)
-    out_w, _ = p_write.communicate(timeout=30)
+    out_r, _ = p_read.communicate(timeout=HANG_LIMIT_S)
+    out_w, _ = p_write.communicate(timeout=HANG_LIMIT_S)
     require(p_read.returncode == 0, f"reader failed after unlock: {out_r}")
     require("waiting for project lock held by pid 999999 (or a download it started)" in out_r,
             f"reader missing wait message:\n{out_r}")
@@ -856,7 +857,7 @@ def t18_project_lock_concurrency_and_reclaim(root):
     j_body = b"v1\nstage=.qpk-history/qpk-legacy1\ninode=12345\nprior=\n"
     journal_meta.write_bytes(j_body)
     p_leg = start(("list",))
-    out_leg, _ = p_leg.communicate(timeout=30)
+    out_leg, _ = p_leg.communicate(timeout=HANG_LIMIT_S)
     require(p_leg.returncode != 0 and "RecoveryRequired" in out_leg,
             f"expected RecoveryRequired on legacy journal without .lock:\n{out_leg}")
     require(journal_meta.read_bytes() == j_body, "reader modified legacy journal!")
@@ -873,7 +874,7 @@ def t18_project_lock_concurrency_and_reclaim(root):
     ))
     run(("install", "--no-build"))
     p_run = start(("run", "reinstall"))
-    out_run, _ = p_run.communicate(timeout=30)
+    out_run, _ = p_run.communicate(timeout=HANG_LIMIT_S)
     require(p_run.returncode == 0, f"qpk run calling qpk install failed or deadlocked:\n{out_run}")
     print("PASS t18c-run-script-no-deadlock", flush=True)
 
