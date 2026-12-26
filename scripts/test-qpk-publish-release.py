@@ -1948,6 +1948,35 @@ def main():
         assert "published pkg-attr-safe-v0.1.0" in r_ok_attr.stdout, r_ok_attr.stdout
         print("PASS T16 (#1808): auto-built source archive rejects .gitattributes export-ignore/export-subst before tag/release and accepts non-mutating .gitattributes")
 
+        # ── T19 (#1810): single-owner validator rejects +build and >128-char derived names in --check and --apply ──
+        long_pkg_name = "p" * 115
+        for pkg_dir_name, pkg_name, pkg_ver, expect_substr in [
+            ("pkg-build-meta", "pkg-build-meta", "0.1.0+build.1", "SemVer +build metadata is not allowed"),
+            ("pkg-long-name", long_pkg_name, "0.1.0", "is not a safe release asset name"),
+        ]:
+            pdir = os.path.join(repo_dir, "packages", pkg_dir_name)
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "quickpack.yaml"), "w") as f:
+                f.write(f"package:\n  name: {pkg_name}\n  version: {pkg_ver}\n  license: Apache-2.0\n")
+            run_cmd(["git", "add", "-A"], cwd=repo_dir)
+            run_cmd(["git", "commit", "-m", f"add {pkg_dir_name} for #1810"], cwd=repo_dir)
+            run_cmd(["git", "push", "origin", "main"], cwd=repo_dir)
+            for mode_args in (["--check"], ["--apply", "--yes"]):
+                r_ref = run_cmd(
+                    [qpk, "publish", *mode_args, "--package", pkg_name],
+                    cwd=repo_dir,
+                    env=base_env,
+                    check=False,
+                )
+                assert r_ref.returncode != 0 and expect_substr in r_ref.stderr, (
+                    f"expected #1810 refusal for {pkg_name} {mode_args}: rc={r_ref.returncode}\n{r_ref.stderr}"
+                )
+            tag_name = f"{pkg_name}-v{pkg_ver}"
+            assert tag_name not in state.releases, f"refused {pkg_name} must not create release"
+            r_tag_chk = run_cmd(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag_name}"], cwd=repo_dir, check=False)
+            assert r_tag_chk.returncode != 0, f"refused {pkg_name} must not create local tag"
+        print("PASS T19 (#1810): publish --check and --apply refuse +build metadata and >128-char derived asset names before tagging")
+
         srv.shutdown()
         print("test-qpk-publish-release: ALL CHECKS PASSED")
     finally:

@@ -78,10 +78,10 @@ pub const LOCK_V4_ENTRY_KEYS = [_][]const u8{
 /// machine-local post-build `sha256:` (built outputs are verified via `.quickpack/.qpk-receipt`),
 /// requiring `prepared_sha256` on every entry, and recording `built: true` when a build ran.
 pub const LOCK_V5_ENTRY_KEYS = [_][]const u8{
-    "kind",                 "source",          "resolved",      "subdir",
-    "base_identity_sha256", "commit",          "tag",           "archive_name",
-    "archive_kind",         "archive_sha256",  "adapter",       "patches",
-    "limits",               "install_path",    "source_sha256", "prepared_sha256",
+    "kind",                 "source",         "resolved",      "subdir",
+    "base_identity_sha256", "commit",         "tag",           "archive_name",
+    "archive_kind",         "archive_sha256", "adapter",       "patches",
+    "limits",               "install_path",   "source_sha256", "prepared_sha256",
     "built",                "edges",
 };
 pub const LOCK_EDGE_KEYS = [_][]const u8{ "from", "want", "tag", "request_sha256" };
@@ -150,6 +150,56 @@ pub fn validatePackageName(name: []const u8) error{InvalidName}!void {
     if (!isSafeName(name)) {
         std.debug.print("qpk: invalid package.name '{s}' ({s})\n", .{ name, PACKAGE_NAME_RULES });
         return error.InvalidName;
+    }
+}
+
+/// Single owner for validating release asset filenames (`release.json`, `SHA256SUMS`,
+/// `qpk publish`, and consumer `release_fetch`) (#1810).
+pub fn isSafeReleaseAssetName(name: []const u8) bool {
+    return isSafeName(name);
+}
+
+/// Single owner for validating published release version strings (`qpk publish` and
+/// consumer `release_fetch`): forbids SemVer `+build` metadata and `>128`-char strings
+/// so every published version can be named and consumed deterministically (#1810).
+pub fn isSafeReleaseVersion(ver: []const u8) bool {
+    return isSafeName(ver);
+}
+
+/// Single publish-time validator ensuring package version, derived tag, and derived source
+/// archive filename all satisfy the exact same grammar the release reader enforces (#1810).
+pub fn validatePublishReleaseNames(
+    a: Allocator,
+    pkg_name: []const u8,
+    canonical_ver: []const u8,
+    git_tag: []const u8,
+    supplied_source_archive: ?[]const u8,
+) error{ InvalidVersion, InvalidAsset, OutOfMemory }!void {
+    if (!isSafeReleaseVersion(canonical_ver)) {
+        std.debug.print(
+            "qpk publish: release version '{s}' for '{s}' is not a safe release version (SemVer +build metadata is not allowed; {s})\n",
+            .{ canonical_ver, pkg_name, PACKAGE_NAME_RULES },
+        );
+        return error.InvalidVersion;
+    }
+    if (!isSafeName(git_tag)) {
+        std.debug.print(
+            "qpk publish: derived release tag '{s}' for '{s}' is not a safe release name ({s})\n",
+            .{ git_tag, pkg_name, PACKAGE_NAME_RULES },
+        );
+        return error.InvalidAsset;
+    }
+    const src_name = if (supplied_source_archive) |supplied|
+        try a.dupe(u8, std.fs.path.basename(supplied))
+    else
+        try std.fmt.allocPrint(a, "{s}-{s}-source.tar.gz", .{ pkg_name, canonical_ver });
+    defer a.free(src_name);
+    if (!isSafeReleaseAssetName(src_name) or !std.mem.endsWith(u8, src_name, ".tar.gz")) {
+        std.debug.print(
+            "qpk publish: derived source archive name '{s}' for '{s}' is not a safe release asset name ({s})\n",
+            .{ src_name, pkg_name, PACKAGE_NAME_RULES },
+        );
+        return error.InvalidAsset;
     }
 }
 
@@ -5209,5 +5259,38 @@ test "error-path: parsePinnedFilesMap, PinnedFile.clone" {
             cloned.deinit(a);
         }
     }.runCheck, .{fmap});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: validatePublishReleaseNames" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    try validatePublishReleaseNames(gpa, "demo", "0.1.0", "demo-v0.1.0", null);
+    try validatePublishReleaseNames(gpa, "demo", "0.1.0-rc.1", "demo-v0.1.0-rc.1", null);
+    try std.testing.expectError(
+        error.InvalidVersion,
+        validatePublishReleaseNames(gpa, "demo", "0.1.0+build.1", "demo-v0.1.0+build.1", null),
+    );
+    const long_name_buf: [115]u8 = @splat('p');
+    const long_name: []const u8 = &long_name_buf;
+    try std.testing.expect(isSafeName(long_name));
+    const long_ver_tag = try std.fmt.allocPrint(gpa, "{s}-v0.1.0", .{long_name});
+    defer gpa.free(long_ver_tag);
+    try std.testing.expectError(
+        error.InvalidAsset,
+        validatePublishReleaseNames(gpa, long_name, "0.1.0", long_ver_tag, null),
+    );
+    const long_tag_buf: [129]u8 = @splat('t');
+    const long_tag: []const u8 = &long_tag_buf;
+    try std.testing.expectError(
+        error.InvalidAsset,
+        validatePublishReleaseNames(gpa, "demo", "0.1.0", long_tag, null),
+    );
+    const runs = try qsgate.run(struct {
+        fn body(a: Allocator) !void {
+            try validatePublishReleaseNames(a, "demo", "0.1.0", "demo-v0.1.0", null);
+            try validatePublishReleaseNames(a, "demo", "0.1.0", "demo-v0.1.0", "/tmp/demo-0.1.0-source.tar.gz");
+        }
+    }.body, .{});
     try std.testing.expect(runs >= 2);
 }

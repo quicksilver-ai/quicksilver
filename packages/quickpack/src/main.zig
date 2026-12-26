@@ -2684,6 +2684,9 @@ fn validatePublishPackage(
     const is_scoped = is_subdir or is_monorepo_root;
     const git_tag = try semver.formatPublishTagAlloc(allocator, m.name, m.tag_prefix, target_ver, is_scoped);
     errdefer allocator.free(git_tag);
+    // Single owner (#1810): refuse +build metadata and >128-char derived tags/archive names
+    // up front in both `--check` and `--apply` so publish never emits unreadable releases.
+    try manifest.validatePublishReleaseNames(allocator, m.name, target_ver, git_tag, source_archive_path);
 
     var all_deps_bundled_in_archive = false;
     var unpacked_archive_dir: ?fsopen.Dir = null;

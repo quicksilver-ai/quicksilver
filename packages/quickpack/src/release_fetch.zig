@@ -1456,7 +1456,7 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
         .string => |s| s,
         else => return error.InvalidReleaseMetadata,
     };
-    if (pkg_s.len == 0 or ver_s.len == 0 or tag_s.len == 0 or !manifest.isFullCommitSha(commit_s) or !manifest.isSafeName(src_s)) {
+    if (pkg_s.len == 0 or !manifest.isSafeReleaseVersion(ver_s) or tag_s.len == 0 or !manifest.isFullCommitSha(commit_s) or !manifest.isSafeReleaseAssetName(src_s)) {
         return error.InvalidReleaseMetadata;
     }
 
@@ -1506,7 +1506,7 @@ pub fn parseReleaseMetadataJsonAlloc(a: Allocator, raw_json: []const u8) Error!R
             .string => |s| s,
             else => return error.InvalidReleaseMetadata,
         };
-        if (!manifest.isSafeName(name_s) or !isLowerHex64(sha_s)) return error.InvalidReleaseMetadata;
+        if (!manifest.isSafeReleaseAssetName(name_s) or !isLowerHex64(sha_s)) return error.InvalidReleaseMetadata;
         const is_prebuilt = std.mem.eql(u8, kind_s, "prebuilt");
         if (!is_prebuilt and !std.mem.eql(u8, kind_s, "source")) return error.InvalidReleaseMetadata;
 
