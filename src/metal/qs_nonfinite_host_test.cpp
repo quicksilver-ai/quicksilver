@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Host C++14 bit-exact unit tests for `src/metal/qs_nonfinite.h`.
-// Compiled and run under BOTH `-O2` (precise) and `-O2 -ffast-math` to prove
-// zero NaN-dropping or fast-math folding on every helper.
+// Compiled and run under BOTH strict IEEE (`-O2`) and aggressive FP (`-fno-honor-nans` /
+// `-ffast-math`) modes to prove zero NaN-dropping or fast-math folding on every helper.
 
 #include "qs_nonfinite.h"
 
@@ -30,6 +30,13 @@ static void fail_at(const char* expr, int line, uint32_t got, uint32_t want) {
         if (_g != _w) fail_at(#expr, __LINE__, _g ? 1u : 0u, _w ? 1u : 0u); \
     } while (0)
 
+#define CHECK_U32(expr, want) \
+    do { \
+        const uint32_t _g = (expr); \
+        const uint32_t _w = (want); \
+        if (_g != _w) fail_at(#expr, __LINE__, _g, _w); \
+    } while (0)
+
 #define CHECK_BITS(expr, want_bits) \
     do { \
         const uint32_t _g = f2u((expr)); \
@@ -40,11 +47,11 @@ static void fail_at(const char* expr, int line, uint32_t got, uint32_t want) {
 #define CHECK_IS_NAN(expr) \
     do { \
         const float _v = (expr); \
-        if (!qs_is_nan_f32(_v)) fail_at(#expr, __LINE__, f2u(_v), QS_NF_QNAN_BITS_F32); \
+        if (!qs_isnan_f32(_v)) fail_at(#expr, __LINE__, f2u(_v), QS_NF_QNAN_BITS_F32); \
     } while (0)
 
 // Volatile barrier prevents constant-folding inputs at compile time so the
-// compiled helper code itself executes under both `-O2` and `-O2 -ffast-math`.
+// compiled helper code itself executes under both strict and fast-math flags.
 static float hide(float x) {
     volatile float v = x;
     return v;
@@ -55,6 +62,8 @@ int main() {
     const float neg_zero = hide(u2f(0x80000000u));
     const float pos_sub  = hide(u2f(0x00000001u));
     const float neg_sub  = hide(u2f(0x80000001u));
+    const float pos_norm = hide(u2f(0x00800000u));
+    const float neg_norm = hide(u2f(0x80800000u));
     const float pos_one  = hide(1.0f);
     const float neg_one  = hide(-1.0f);
     const float pos_two  = hide(2.0f);
@@ -69,15 +78,21 @@ int main() {
     const float neg_snan = hide(u2f(0xFF800001u));
     const float pay_nan  = hide(u2f(0x7FC12345u));
 
-    // 1. Predicates: qs_is_nan_f32 / qs_is_nonfinite_f32 / qs_is_inf_f32
-    const float finites[] = { pos_zero, neg_zero, pos_sub, neg_sub, pos_one, neg_one, pos_max, neg_max };
+    // 1. Single-owner predicates & canonical qNaN
+    CHECK_BITS(qs_qnan_f32(), 0x7FC00000u);
+    const float finites[] = { pos_zero, neg_zero, pos_sub, neg_sub, pos_norm, neg_norm, pos_one, neg_one, pos_max, neg_max };
     for (size_t i = 0; i < sizeof(finites) / sizeof(finites[0]); ++i) {
+        CHECK_BOOL(qs_isnan_f32_bits(f2u(finites[i])), false);
+        CHECK_BOOL(qs_isnan_f32(finites[i]), false);
         CHECK_BOOL(qs_is_nan_f32(finites[i]), false);
+        CHECK_BOOL(qs_isfinite(finites[i]), true);
         CHECK_BOOL(qs_is_nonfinite_f32(finites[i]), false);
         CHECK_BOOL(qs_is_inf_f32(finites[i]), false);
     }
-    CHECK_BOOL(qs_is_nan_f32(pos_inf), false);
-    CHECK_BOOL(qs_is_nan_f32(neg_inf), false);
+    CHECK_BOOL(qs_isnan_f32(pos_inf), false);
+    CHECK_BOOL(qs_isnan_f32(neg_inf), false);
+    CHECK_BOOL(qs_isfinite(pos_inf), false);
+    CHECK_BOOL(qs_isfinite(neg_inf), false);
     CHECK_BOOL(qs_is_nonfinite_f32(pos_inf), true);
     CHECK_BOOL(qs_is_nonfinite_f32(neg_inf), true);
     CHECK_BOOL(qs_is_inf_f32(pos_inf), true);
@@ -85,17 +100,49 @@ int main() {
 
     const float nans[] = { pos_qnan, neg_qnan, pos_snan, neg_snan, pay_nan };
     for (size_t i = 0; i < sizeof(nans) / sizeof(nans[0]); ++i) {
+        CHECK_BOOL(qs_isnan_f32_bits(f2u(nans[i])), true);
+        CHECK_BOOL(qs_isnan_f32(nans[i]), true);
         CHECK_BOOL(qs_is_nan_f32(nans[i]), true);
+        CHECK_BOOL(qs_isfinite(nans[i]), false);
         CHECK_BOOL(qs_is_nonfinite_f32(nans[i]), true);
         CHECK_BOOL(qs_is_inf_f32(nans[i]), false);
     }
 
-    // 2. qs_max_nan_f32 / qs_min_nan_f32
+    // 2. Single-owner MLX order key (DAZ/FTZ: +/-0 and all f32 subnormals collapse to 0x80000000u)
+    CHECK_U32(qs_f32_bits_to_order_key(0x00000000u), 0x80000000u);
+    CHECK_U32(qs_f32_bits_to_order_key(0x80000000u), 0x80000000u);
+    CHECK_U32(qs_f32_bits_to_order_key(0x00000001u), 0x80000000u);
+    CHECK_U32(qs_f32_bits_to_order_key(0x80000001u), 0x80000000u);
+    CHECK_U32(qs_f32_bits_to_order_key(0x007FFFFFu), 0x80000000u);
+    CHECK_U32(qs_f32_bits_to_order_key(0x807FFFFFu), 0x80000000u);
+    CHECK_BOOL(qs_f32_bits_to_order_key(0xFF800000u) < qs_f32_bits_to_order_key(0x80800000u), true);
+    CHECK_BOOL(qs_f32_bits_to_order_key(0x80800000u) < 0x80000000u, true);
+    CHECK_BOOL(0x80000000u < qs_f32_bits_to_order_key(0x00800000u), true);
+    CHECK_BOOL(qs_f32_bits_to_order_key(0x00800000u) < qs_f32_bits_to_order_key(0x7F800000u), true);
+
+    // 3. MLX Reduce/CumMax/CumMin helpers: qs_fmax_mlx_ge / qs_fmin_mlx_le
+    //    (canonical 0x7FC00000u qNaN; ties including +/-0 and subnormals select first arg `a`).
+    CHECK_BITS(qs_fmax_mlx_ge(pos_one, neg_two), f2u(pos_one));
+    CHECK_BITS(qs_fmax_mlx_ge(neg_zero, pos_zero), 0x80000000u);
+    CHECK_BITS(qs_fmax_mlx_ge(pos_zero, neg_zero), 0x00000000u);
+    CHECK_BITS(qs_fmax_mlx_ge(neg_sub, pos_zero), 0x80000001u);
+    CHECK_BITS(qs_fmax_mlx_ge(pay_nan, pos_inf), 0x7FC00000u);
+    CHECK_BITS(qs_fmax_mlx_ge(pos_inf, pay_nan), 0x7FC00000u);
+
+    CHECK_BITS(qs_fmin_mlx_le(pos_one, neg_two), f2u(neg_two));
+    CHECK_BITS(qs_fmin_mlx_le(pos_zero, neg_zero), 0x00000000u);
+    CHECK_BITS(qs_fmin_mlx_le(neg_zero, pos_zero), 0x80000000u);
+    CHECK_BITS(qs_fmin_mlx_le(pay_nan, neg_inf), 0x7FC00000u);
+    CHECK_BITS(qs_fmin_mlx_le(neg_inf, pay_nan), 0x7FC00000u);
+
+    // 4. MLX binary Maximum/Minimum helpers: qs_fmax_mlx_gt / qs_fmin_mlx_lt & qs_max_nan_f32 / qs_min_nan_f32
+    //    (preserves `a` then `b` NaN payload; ties including +/-0 and subnormals select second arg `b`).
     CHECK_BITS(qs_max_nan_f32(pos_one, neg_two), f2u(pos_one));
     CHECK_BITS(qs_max_nan_f32(neg_two, pos_one), f2u(pos_one));
     CHECK_BITS(qs_max_nan_f32(neg_one, neg_two), f2u(neg_one));
-    CHECK_BITS(qs_max_nan_f32(pos_zero, neg_zero), 0x00000000u);
     CHECK_BITS(qs_max_nan_f32(neg_zero, pos_zero), 0x00000000u);
+    CHECK_BITS(qs_max_nan_f32(pos_zero, neg_zero), 0x80000000u);
+    CHECK_BITS(qs_max_nan_f32(pos_sub, pos_zero), 0x00000000u);
     CHECK_BITS(qs_max_nan_f32(pos_inf, neg_inf), 0x7F800000u);
     CHECK_BITS(qs_max_nan_f32(pay_nan, pos_inf), 0x7FC12345u);
     CHECK_BITS(qs_max_nan_f32(pos_inf, pay_nan), 0x7FC12345u);
@@ -107,15 +154,16 @@ int main() {
     CHECK_BITS(qs_min_nan_f32(neg_two, pos_one), f2u(neg_two));
     CHECK_BITS(qs_min_nan_f32(neg_one, neg_two), f2u(neg_two));
     CHECK_BITS(qs_min_nan_f32(pos_zero, neg_zero), 0x80000000u);
-    CHECK_BITS(qs_min_nan_f32(neg_zero, pos_zero), 0x80000000u);
+    CHECK_BITS(qs_min_nan_f32(neg_zero, pos_zero), 0x00000000u);
     CHECK_BITS(qs_min_nan_f32(pos_inf, neg_inf), 0xFF800000u);
     CHECK_BITS(qs_min_nan_f32(pay_nan, neg_inf), 0x7FC12345u);
     CHECK_BITS(qs_min_nan_f32(neg_inf, pay_nan), 0x7FC12345u);
     CHECK_BITS(qs_min_nan_f32(neg_qnan, pos_one), 0xFFC00000u);
     CHECK_BITS(qs_min_nan_f32(pos_one, pos_snan), 0x7F800001u);
 
-    // 3. qs_clamp_nan_f32
+    // 5. qs_clamp_nan_f32 (MLX clip = Minimum(Maximum(x, lo), hi))
     CHECK_BITS(qs_clamp_nan_f32(pos_zero, neg_one, pos_one), 0x00000000u);
+    CHECK_BITS(qs_clamp_nan_f32(neg_zero, pos_zero, pos_one), 0x00000000u);
     CHECK_BITS(qs_clamp_nan_f32(neg_two, neg_one, pos_one), f2u(neg_one));
     CHECK_BITS(qs_clamp_nan_f32(pos_two, neg_one, pos_one), f2u(pos_one));
     CHECK_BITS(qs_clamp_nan_f32(neg_inf, neg_one, pos_one), f2u(neg_one));
@@ -126,14 +174,16 @@ int main() {
     CHECK_BITS(qs_clamp_nan_f32(pos_zero, pay_nan, pos_one), 0x7FC12345u);
     CHECK_BITS(qs_clamp_nan_f32(pos_zero, neg_one, neg_qnan), 0xFFC00000u);
 
-    // 4. qs_relu_nan_f32
+    // 6. qs_relu_nan_f32 (MLX nn.relu = Maximum(x, 0.0f))
     CHECK_BITS(qs_relu_nan_f32(neg_inf), 0x00000000u);
     CHECK_BITS(qs_relu_nan_f32(neg_max), 0x00000000u);
     CHECK_BITS(qs_relu_nan_f32(neg_one), 0x00000000u);
+    CHECK_BITS(qs_relu_nan_f32(neg_norm), 0x00000000u);
     CHECK_BITS(qs_relu_nan_f32(neg_sub), 0x00000000u);
-    CHECK_BITS(qs_relu_nan_f32(neg_zero), 0x80000000u);
+    CHECK_BITS(qs_relu_nan_f32(neg_zero), 0x00000000u);
     CHECK_BITS(qs_relu_nan_f32(pos_zero), 0x00000000u);
-    CHECK_BITS(qs_relu_nan_f32(pos_sub), 0x00000001u);
+    CHECK_BITS(qs_relu_nan_f32(pos_sub), 0x00000000u);
+    CHECK_BITS(qs_relu_nan_f32(pos_norm), 0x00800000u);
     CHECK_BITS(qs_relu_nan_f32(pos_one), f2u(pos_one));
     CHECK_BITS(qs_relu_nan_f32(pos_max), 0x7F7FFFFFu);
     CHECK_BITS(qs_relu_nan_f32(pos_inf), 0x7F800000u);
@@ -143,17 +193,30 @@ int main() {
     CHECK_BITS(qs_relu_nan_f32(neg_snan), 0xFF800001u);
     CHECK_BITS(qs_relu_nan_f32(pay_nan), 0x7FC12345u);
 
-    // 5. qs_safe_div_or_zero_f32
+    // 7. qs_safe_div_or_zero_f32
+    //    - Finite num / +/-0.0f -> +0.0f (valid fully masked attention row).
     CHECK_BITS(qs_safe_div_or_zero_f32(pos_two, pos_zero), 0x00000000u);
     CHECK_BITS(qs_safe_div_or_zero_f32(pos_zero, pos_zero), 0x00000000u);
     CHECK_BITS(qs_safe_div_or_zero_f32(pos_two, neg_zero), 0x00000000u);
+    CHECK_BITS(qs_safe_div_or_zero_f32(neg_zero, neg_zero), 0x00000000u);
+    //    - Fully masked row (`denom = +/-0.0f`) with NaN numerator from `V`: MUST preserve NaN!
+    CHECK_BITS(qs_safe_div_or_zero_f32(pay_nan, pos_zero), 0x7FC12345u);
+    CHECK_BITS(qs_safe_div_or_zero_f32(pay_nan, neg_zero), 0x7FC12345u);
+    CHECK_BITS(qs_safe_div_or_zero_f32(neg_qnan, pos_zero), 0xFFC00000u);
+    CHECK_BITS(qs_safe_div_or_zero_f32(pos_snan, neg_zero), 0x7F800001u);
+    //    - Non-finite +/-Inf numerator with +/-0.0f denominator: MUST stay non-finite (+/-Inf), never 0.0f!
+    CHECK_BOOL(qs_is_inf_f32(qs_safe_div_or_zero_f32(pos_inf, pos_zero)), true);
+    CHECK_BOOL(qs_is_inf_f32(qs_safe_div_or_zero_f32(neg_inf, pos_zero)), true);
+    CHECK_BOOL(qs_is_inf_f32(qs_safe_div_or_zero_f32(pos_inf, neg_zero)), true);
+    CHECK_BOOL(qs_is_inf_f32(qs_safe_div_or_zero_f32(neg_inf, neg_zero)), true);
+    //    - Standard divisions and NaN/Inf propagation.
     CHECK_BITS(qs_safe_div_or_zero_f32(pos_two, pos_two), f2u(pos_one));
     CHECK_BITS(qs_safe_div_or_zero_f32(pos_one, pos_inf), 0x00000000u);
     CHECK_IS_NAN(qs_safe_div_or_zero_f32(pos_one, pos_qnan));
     CHECK_IS_NAN(qs_safe_div_or_zero_f32(pay_nan, pos_one));
     CHECK_IS_NAN(qs_safe_div_or_zero_f32(pos_inf, hide(u2f(0x7F800000u))));
 
-    // 6. DET2 poison bit helper
+    // 8. DET2 poison bit helper
     qs_nf_u32 ovf = QS_DET2_OVERFLOW_BIT;
     qs_det2_mark_poison(&ovf);
     if (ovf != (QS_DET2_OVERFLOW_BIT | QS_DET2_POISON_BIT) || QS_DET2_POISON_BIT != 2u) {

@@ -2181,7 +2181,6 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug, // it runs for seconds, once: in release mode the compile takes longer than it saves
         .imports = &.{
             .{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod },
-            .{ .name = "qs_nonfinite_lint", .module = core_host.qs_nonfinite_lint },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
@@ -2190,9 +2189,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_ops", .module = core_host.quickgroup_ops },
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
-    });
-    kg_fusion_gen_mod.addAnonymousImport("qs_nonfinite_h", .{
-        .root_source_file = b.path("src/metal/qs_nonfinite.h"),
     });
     kg_fusion_gen_mod.addAnonymousImport("mlx_compiled_prelude", .{
         .root_source_file = kernel_units_gen.out_dir.path(b, "compiled_jit_preamble.metal"),
@@ -3715,6 +3711,8 @@ pub fn build(b: *std.Build) void {
     kg_ptx_cmd.addArgs(mm_nvptx_prec.cli_flags);
     kg_ptx_cmd.addArgs(&.{ "-Wno-unused-command-line-argument", "-S", "-I" });
     kg_ptx_cmd.addDirectoryArg(b.path("packages/groups/common/include"));
+    kg_ptx_cmd.addArg("-I");
+    kg_ptx_cmd.addDirectoryArg(b.path("src/metal"));
     kg_ptx_cmd.addFileArg(b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp"));
     kg_ptx_cmd.addArg("-o");
     const kg_ptx_out = kg_ptx_cmd.addOutputFileArg("qs_smoke_sm86.ptx");
@@ -3787,6 +3785,7 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
     });
     w64_precise_mod.addIncludePath(b.path("packages/groups/common/include"));
+    w64_precise_mod.addIncludePath(b.path("src/metal"));
     w64_precise_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
         .flags = &.{ "-std=c++14", mm_nvptx_prec.macros[0] },
@@ -3802,6 +3801,7 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
     });
     w64_fast_mod.addIncludePath(b.path("packages/groups/common/include"));
+    w64_fast_mod.addIncludePath(b.path("src/metal"));
     w64_fast_mod.addCSourceFile(.{
         .file = b.path("packages/groups/common/test/wave64_harness.cpp"),
         .flags = &.{ "-std=c++14", mm_nvptx_fast.macros[0] },
@@ -4041,9 +4041,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
-    kg_fusion_zo_mod.addAnonymousImport("qs_nonfinite_h", .{
-        .root_source_file = b.path("src/metal/qs_nonfinite.h"),
-    });
     const kg_fusion_zo_exe = b.addExecutable(.{
         .name = "qs-fusion-zero-overhead",
         .root_module = kg_fusion_zo_mod,
@@ -4170,6 +4167,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_neg.has_side_effects = true;
     run_kg_fusion_neg.addArg(b.graph.zig_exe);
     run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups/common/include"));
+    run_kg_fusion_neg.addDirectoryArg(b.path("src/metal"));
     run_kg_fusion_neg.addDirectoryArg(gen_hdr_dir);
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_sig_mismatch.cpp"));
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion_neg_matrix_hook_mismatch.cpp"));

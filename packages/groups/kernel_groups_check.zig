@@ -122,8 +122,28 @@ pub const NonfiniteAllowlistEntry = nonfinite_lint.AllowlistEntry;
 pub const NONFINITE_ALLOWLIST = [_]NonfiniteAllowlistEntry{
     .{
         .rel_path = "packages/groups/common/include/qs_kernel.h",
-        .max_calls = 18,
-        .reason = "portable backend wrapper definitions (qs_fmax/max/min/clamp/isfinite/simd_max) pending migration",
+        .max_calls = 32,
+        .reason = "portable backend wrapper definitions (qs_fmax/max/min/clamp/simd_max/isfinite_f32) pending migration",
+    },
+    .{
+        .rel_path = "packages/groups/common/include/qs_smoke_kernel.qk.hpp",
+        .max_calls = 3,
+        .reason = "existing smoke kernel qs_fmax / QS_SIMD_MAX calls pending qs_nonfinite.h migration",
+    },
+    .{
+        .rel_path = "packages/groups/fusion/kernels/fwht256_core.qkh.hpp",
+        .max_calls = 1,
+        .reason = "existing qs_fwht::isfinite_f32 call pending qs_isfinite migration",
+    },
+    .{
+        .rel_path = "packages/groups/fusion/kernels/x8_x17_extensions.qkh.hpp",
+        .max_calls = 2,
+        .reason = "existing qs_clamp_f32 / qs_simd_max_fast calls pending qs_nonfinite.h migration",
+    },
+    .{
+        .rel_path = "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp",
+        .max_calls = 9,
+        .reason = "existing qs_max_f32 / qs_clamp_f32 / qs_simd_max_fast calls pending qs_nonfinite.h migration",
     },
     .{
         .rel_path = "packages/groups/nax/kernels/nax_ops_core.qkh.hpp",
@@ -1015,6 +1035,11 @@ pub fn scanCppIncludes(
 
         if (std.mem.eql(u8, inc, "qs_kernel.h")) {
             try pkg.addRef(a, "quickgroup-common", .c_include, rel_file, inc);
+            continue;
+        }
+
+        if (std.mem.eql(u8, inc, "qs_nonfinite.h")) {
+            // Root-owned single-owner non-finite header (`src/metal/qs_nonfinite.h`).
             continue;
         }
 
@@ -4034,6 +4059,14 @@ test "kernel-groups-check: R6 rejects unsafe non-finite calls and enforces shrin
         "kernel void k() { float y = clamp(x, 0.0f, 1.0f); }\n",
         "kernel void k() { bool b = isnan(x); }\n",
         "kernel void k() { bool b = isfinite(x); }\n",
+        "kernel void k() { float y = qs_fmax(a, b); }\n",
+        "kernel void k() { float y = qs_max_f32(a, b); }\n",
+        "kernel void k() { float y = qs_min_f32(a, b); }\n",
+        "kernel void k() { float y = qs_clamp_f32(x, 0.0f, 1.0f); }\n",
+        "kernel void k() { float y = qs_simd_max_fast(x); }\n",
+        "kernel void k() { float y = QS_SIMD_MAX(x); }\n",
+        "kernel void k() { float y = qs_simd32_max_precise(x); }\n",
+        "kernel void k() { bool b = qs_fwht::isfinite_f32(x); }\n",
     }) |bad_src| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

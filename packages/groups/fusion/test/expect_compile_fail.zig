@@ -56,7 +56,7 @@ fn compileSyntheticCppExpectFail(
     allocator: std.mem.Allocator,
     io: std.Io,
     zig_exe: []const u8,
-    common_inc: []const u8,
+    common_inc: [2][]const u8,
     extra_inc: []const u8,
     work_dir: []const u8,
     name: []const u8,
@@ -85,7 +85,9 @@ fn compileSyntheticCppExpectFail(
             "-Wextra",
             "-Werror",
             "-I",
-            common_inc,
+            common_inc[0],
+            "-I",
+            common_inc[1],
             "-I",
             extra_inc,
             cpp_path,
@@ -103,7 +105,7 @@ fn emitMutatedHeaderExpectFail(
     allocator: std.mem.Allocator,
     io: std.Io,
     zig_exe: []const u8,
-    common_inc: []const u8,
+    common_inc: [2][]const u8,
     work_dir: []const u8,
     name: []const u8,
     root: fusion.tree.Root,
@@ -145,20 +147,20 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len != 7) {
+    if (args.len != 8) {
         std.debug.print(
-            "usage: qs-fusion-neg-check <zig_exe> <common_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out>\n",
+            "usage: qs-fusion-neg-check <zig_exe> <common_inc> <metal_inc> <gen_dir> <neg_cpp> <neg_matrix_cpp> <stamp_out>\n",
             .{},
         );
         std.process.exit(2);
     }
 
     const zig_exe = args[1];
-    const common_inc = args[2];
-    const gen_dir = args[3];
-    const neg_cpp = args[4];
-    const neg_matrix_cpp = args[5];
-    const stamp_out = args[6];
+    const common_inc: [2][]const u8 = .{ args[2], args[3] };
+    const gen_dir = args[4];
+    const neg_cpp = args[5];
+    const neg_matrix_cpp = args[6];
+    const stamp_out = args[7];
 
     const work_dir = try std.fmt.allocPrint(allocator, "{s}.work", .{stamp_out});
     defer allocator.free(work_dir);
@@ -186,7 +188,9 @@ pub fn main(init: std.process.Init) !void {
             "-Wextra",
             "-Werror",
             "-I",
-            common_inc,
+            common_inc[0],
+            "-I",
+            common_inc[1],
             "-I",
             gen_dir,
             neg_cpp,
@@ -210,7 +214,9 @@ pub fn main(init: std.process.Init) !void {
             "-Wextra",
             "-Werror",
             "-I",
-            common_inc,
+            common_inc[0],
+            "-I",
+            common_inc[1],
             "-I",
             gen_dir,
             neg_matrix_cpp,
@@ -484,7 +490,9 @@ pub fn main(init: std.process.Init) !void {
                 "-Wextra",
                 "-Werror",
                 "-I",
-                common_inc,
+                common_inc[0],
+                "-I",
+                common_inc[1],
                 "-I",
                 gen_dir,
                 "-I",

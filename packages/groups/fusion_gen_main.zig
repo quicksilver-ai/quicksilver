@@ -17,7 +17,6 @@
 
 const std = @import("std");
 const kg_common = @import("quickgroup_common_header");
-const nonfinite_lint = @import("qs_nonfinite_lint");
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
 const tree = fusion.tree;
@@ -271,8 +270,6 @@ const MLX_STOCK_ALLOWLIST = [_][]const u8{
 };
 
 const ROPE_MATH_REQUIRE_MARKER = "// QS_REQUIRES: qs_rope_math.h";
-const NONFINITE_REQUIRE_MARKER = nonfinite_lint.REQUIRE_MARKER;
-const QS_NONFINITE_HEADER: []const u8 = @embedFile("qs_nonfinite_h");
 const OPS_ABI_CONSTS_REQUIRE_MARKER = "// QS_REQUIRES: qs_ops_abi.h";
 
 fn isMlxStockAllowlisted(rid: []const u8, allowlist: []const []const u8) bool {
@@ -769,15 +766,11 @@ fn emitDeviceRootMsl(
     defer allocator.free(dev_body);
 
     var needs_rope_math = false;
-    var needs_nonfinite = false;
     var needs_ops_abi_consts = false;
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
             needs_rope_math = true;
-        }
-        if (std.mem.indexOf(u8, disk_unit.source, NONFINITE_REQUIRE_MARKER) != null) {
-            needs_nonfinite = true;
         }
         if (std.mem.indexOf(u8, disk_unit.source, OPS_ABI_CONSTS_REQUIRE_MARKER) != null) {
             needs_ops_abi_consts = true;
@@ -790,9 +783,6 @@ fn emitDeviceRootMsl(
         try units.append(allocator, lookupDiskUnit(disk_units, ref.prelude.unitName()) orelse embeddedMlxPrelude(ref.prelude));
     }
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
-    if (needs_nonfinite) {
-        try units.append(allocator, .{ .name = "qs_nonfinite.h", .source = QS_NONFINITE_HEADER });
-    }
     if (needs_rope_math) {
         try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
     }
@@ -871,15 +861,11 @@ fn emitDeviceHorizontalMsl(
     defer allocator.free(req_headers);
 
     var needs_rope_math = false;
-    var needs_nonfinite = false;
     var needs_ops_abi_consts = false;
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         if (std.mem.indexOf(u8, disk_unit.source, ROPE_MATH_REQUIRE_MARKER) != null) {
             needs_rope_math = true;
-        }
-        if (std.mem.indexOf(u8, disk_unit.source, NONFINITE_REQUIRE_MARKER) != null) {
-            needs_nonfinite = true;
         }
         if (std.mem.indexOf(u8, disk_unit.source, OPS_ABI_CONSTS_REQUIRE_MARKER) != null) {
             needs_ops_abi_consts = true;
@@ -887,9 +873,6 @@ fn emitDeviceHorizontalMsl(
     }
 
     try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
-    if (needs_nonfinite) {
-        try units.append(allocator, .{ .name = "qs_nonfinite.h", .source = QS_NONFINITE_HEADER });
-    }
     if (needs_rope_math) {
         try units.append(allocator, .{ .name = "qs_rope_math.h", .source = kg_common.QS_ROPE_MATH_HEADER });
     }

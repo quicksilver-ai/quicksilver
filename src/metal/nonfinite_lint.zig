@@ -112,15 +112,56 @@ fn isIdentCont(c: u8) bool {
 }
 
 pub fn classifyUnsafeIdent(ident: []const u8) ?UnsafeKind {
-    if (std.mem.eql(u8, ident, "max")) return .max;
-    if (std.mem.eql(u8, ident, "min")) return .min;
-    if (std.mem.eql(u8, ident, "fmax") or std.mem.eql(u8, ident, "fmaxf")) return .fmax;
-    if (std.mem.eql(u8, ident, "fmin") or std.mem.eql(u8, ident, "fminf")) return .fmin;
-    if (std.mem.eql(u8, ident, "clamp")) return .clamp;
+    // Raw Metal / C / C++ primitives and NaN-dropping `qs_kernel.h` wrappers.
+    if (std.mem.eql(u8, ident, "max") or
+        std.mem.eql(u8, ident, "qs_max_f32"))
+    {
+        return .max;
+    }
+    if (std.mem.eql(u8, ident, "min") or
+        std.mem.eql(u8, ident, "qs_min_f32"))
+    {
+        return .min;
+    }
+    if (std.mem.eql(u8, ident, "fmax") or
+        std.mem.eql(u8, ident, "fmaxf") or
+        std.mem.eql(u8, ident, "qs_fmax"))
+    {
+        return .fmax;
+    }
+    if (std.mem.eql(u8, ident, "fmin") or
+        std.mem.eql(u8, ident, "fminf") or
+        std.mem.eql(u8, ident, "qs_fmin"))
+    {
+        return .fmin;
+    }
+    if (std.mem.eql(u8, ident, "clamp") or
+        std.mem.eql(u8, ident, "qs_clamp_f32"))
+    {
+        return .clamp;
+    }
     if (std.mem.eql(u8, ident, "isnan")) return .isnan;
-    if (std.mem.eql(u8, ident, "isfinite")) return .isfinite;
-    if (std.mem.eql(u8, ident, "simd_max")) return .simd_max;
-    if (std.mem.eql(u8, ident, "simd_min")) return .simd_min;
+    if (std.mem.eql(u8, ident, "isfinite") or
+        std.mem.eql(u8, ident, "isfinite_f32"))
+    {
+        return .isfinite;
+    }
+    if (std.mem.eql(u8, ident, "simd_max") or
+        std.mem.eql(u8, ident, "qs_simd_max_fast") or
+        std.mem.eql(u8, ident, "QS_SIMD_MAX") or
+        std.mem.eql(u8, ident, "qs_simd32_max_precise") or
+        std.mem.eql(u8, ident, "qs_simd_max_wave"))
+    {
+        return .simd_max;
+    }
+    if (std.mem.eql(u8, ident, "simd_min") or
+        std.mem.eql(u8, ident, "qs_simd_min_fast") or
+        std.mem.eql(u8, ident, "QS_SIMD_MIN") or
+        std.mem.eql(u8, ident, "qs_simd32_min_precise") or
+        std.mem.eql(u8, ident, "qs_simd_min_wave"))
+    {
+        return .simd_min;
+    }
     return null;
 }
 
@@ -539,6 +580,21 @@ test "nonfinite_lint: rejects every banned primitive (qualified, bare, macro, sp
         .{ .src = "#define CLAMP_X(x) clamp(x, 0.0f, 1.0f)\nkernel void k() { float y = CLAMP_X(v); }\n", .kind = .clamp },
         .{ .src = "kernel void k() { float y = metal::max /* split */ (a, b); }\n", .kind = .max },
         .{ .src = "kernel void k() { float y = ma\\\nx(a, b); }\n", .kind = .max },
+        // One negative case per banned NaN-dropping `qs_kernel.h` wrapper:
+        .{ .src = "kernel void k() { float y = qs_fmax(a, b); }\n", .kind = .fmax },
+        .{ .src = "kernel void k() { float y = qs_fmin(a, b); }\n", .kind = .fmin },
+        .{ .src = "kernel void k() { float y = qs_max_f32(a, b); }\n", .kind = .max },
+        .{ .src = "kernel void k() { float y = qs_min_f32(a, b); }\n", .kind = .min },
+        .{ .src = "kernel void k() { float y = qs_clamp_f32(x, 0.0f, 1.0f); }\n", .kind = .clamp },
+        .{ .src = "kernel void k() { float y = qs_simd_max_fast(x); }\n", .kind = .simd_max },
+        .{ .src = "kernel void k() { float y = qs_simd_min_fast(x); }\n", .kind = .simd_min },
+        .{ .src = "kernel void k() { float y = QS_SIMD_MAX(x); }\n", .kind = .simd_max },
+        .{ .src = "kernel void k() { float y = QS_SIMD_MIN(x); }\n", .kind = .simd_min },
+        .{ .src = "kernel void k() { float y = qs_simd32_max_precise(x); }\n", .kind = .simd_max },
+        .{ .src = "kernel void k() { float y = qs_simd32_min_precise(x); }\n", .kind = .simd_min },
+        .{ .src = "kernel void k() { float y = qs_simd_max_wave(x); }\n", .kind = .simd_max },
+        .{ .src = "kernel void k() { float y = qs_simd_min_wave(x); }\n", .kind = .simd_min },
+        .{ .src = "kernel void k() { bool b = qs_fwht::isfinite_f32(x); }\n", .kind = .isfinite },
     };
 
     for (cases) |tc| {
@@ -567,14 +623,15 @@ test "nonfinite_lint: ignores comments, strings, member ops, declarations, numer
         \\    int lo_i = std::numeric_limits<int>::min();
         \\    float v = obj.max(x, y) + ptr->min(x, y) + TEMP_MAX(x, y);
         \\    uint idx = qs_min_u32(i, n);
-        \\    bool nan_flag = qs_is_nan_f32(x) || qs_is_nonfinite_f32(y);
-        \\    float m = qs_max_nan_f32(x, y);
-        \\    float mn = qs_min_nan_f32(x, y);
+        \\    bool nan_flag = qs_isnan_f32(x) || qs_is_nan_f32(x) || !qs_isfinite(y) || qs_is_nonfinite_f32(y);
+        \\    float m = qs_fmax_mlx_ge(qs_fmax_mlx_gt(x, y), qs_max_nan_f32(x, y));
+        \\    float mn = qs_fmin_mlx_le(qs_fmin_mlx_lt(x, y), qs_min_nan_f32(x, y));
         \\    float c = qs_clamp_nan_f32(m, -1.0f, 1.0f);
         \\    float r = qs_relu_nan_f32(c);
         \\    float d = qs_safe_div_or_zero_f32(r, mn);
-        \\    float sm = qs_simd_max_nan_f32(d);
-        \\    out[idx] = nan_flag ? neg_inf : sm + float(lo_i) + v;
+        \\    float sm = qs_simd_max_nan_f32(qs_simd_min_nan_f32(d));
+        \\    float sm2 = qs_simd32_max_mlx_f32(qs_simd32_min_mlx_f32(sm));
+        \\    out[idx] = nan_flag ? neg_inf : sm2 + float(lo_i) + v;
         \\}
         \\
     ;

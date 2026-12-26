@@ -22,7 +22,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const math_mode_mod = @import("math_mode");
 const fusion = @import("quickgroup_fusion");
-const QS_NONFINITE_HEADER: []const u8 = @embedFile("qs_nonfinite_h");
 const kg_common = @import("quickgroup_common");
 const nax_int8_graphs = @import("nax_int8_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
@@ -481,15 +480,15 @@ fn checkMetalFpContractPolicy(
         \\}
         \\QS_KERNEL qs_zo_nf_is_nonfinite(QS_BUF_IN(float, x, 0), QS_BUF_OUT(qs_u32, out, 1) QS_METAL_GRID1_ATTRS) {
         \\    const qs_u32 i = QS_GRID1_X();
-        \\    out[i] = qs_is_nonfinite_f32(x[i]) ? 1u : 0u;
+        \\    out[i] = (qs_is_nonfinite_f32(x[i]) || !qs_isfinite(x[i])) ? 1u : 0u;
         \\}
         \\QS_KERNEL qs_zo_nf_max(QS_BUF_IN(float, a, 0), QS_BUF_IN(float, b, 1), QS_BUF_OUT(float, out, 2) QS_METAL_GRID1_ATTRS) {
         \\    const qs_u32 i = QS_GRID1_X();
-        \\    out[i] = qs_max_nan_f32(a[i], b[i]);
+        \\    out[i] = qs_fmax_mlx_ge(qs_max_nan_f32(a[i], b[i]), b[i]);
         \\}
         \\QS_KERNEL qs_zo_nf_min(QS_BUF_IN(float, a, 0), QS_BUF_IN(float, b, 1), QS_BUF_OUT(float, out, 2) QS_METAL_GRID1_ATTRS) {
         \\    const qs_u32 i = QS_GRID1_X();
-        \\    out[i] = qs_min_nan_f32(a[i], b[i]);
+        \\    out[i] = qs_fmin_mlx_le(qs_min_nan_f32(a[i], b[i]), b[i]);
         \\}
         \\QS_KERNEL qs_zo_nf_clamp(QS_BUF_IN(float, x, 0), QS_BUF_IN(float, lo, 1), QS_BUF_IN(float, hi, 2), QS_BUF_OUT(float, out, 3) QS_METAL_GRID1_ATTRS) {
         \\    const qs_u32 i = QS_GRID1_X();
@@ -518,7 +517,6 @@ fn checkMetalFpContractPolicy(
     ;
     const nf_src = try kg_common.assemblePortableUnits(allocator, &.{
         .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER },
-        .{ .name = "qs_nonfinite.h", .source = QS_NONFINITE_HEADER },
         .{ .name = "nonfinite_probe.qk.hpp", .source = nf_probe_body },
     });
     defer allocator.free(nf_src);

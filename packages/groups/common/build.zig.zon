@@ -21,5 +21,6 @@
     .dependencies = .{
         .op_contract = .{ .path = "../../../src/op_contract" },
         .qsyaml = .{ .path = "../../qsyaml" },
+        .qs_nonfinite = .{ .path = "../../../src/metal" },
     },
 }
