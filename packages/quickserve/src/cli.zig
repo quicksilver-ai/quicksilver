@@ -12,6 +12,7 @@ pub const USAGE = std.fmt.comptimePrint(
     \\  qsrv [--model <dir|pkg>] [options]
     \\  qsrv bench [--model <dir|pkg>] [--prompts <dir>] [--json <file>] [--sampling <json>] [server options]
     \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <{s}|pkg|path>]
+    \\  qsrv recipe help [same options as recipe show]   (lists the engine's own options)
     \\
     \\qsrv bench runs the standard benchmark cell: a fresh server per run, one unmeasured pre-warm per prompt,
     \\then each prompt once, measured, after the machine cools to 40 C. It prints the six columns and their average.
@@ -128,6 +129,7 @@ pub const Command = union(enum) {
     serve: CliArgs,
     bench: BenchArgs,
     recipe_show: RecipeShowArgs,
+    recipe_help: RecipeShowArgs,
 };
 
 pub const ParseError = error{
@@ -141,15 +143,16 @@ pub const ParseError = error{
     UnknownSubcommand,
 };
 
-/// Dispatch `qsrv recipe show` and `qsrv bench` BEFORE regular serve flag parsing (#824).
+/// Dispatch `qsrv recipe show`, `qsrv recipe help` and `qsrv bench` BEFORE regular serve flag parsing (#824).
 pub fn parseCommand(args: []const []const u8) ParseError!Command {
     if (args.len >= 1 and std.mem.eql(u8, args[0], "recipe")) {
         if (args.len < 2) return error.UnknownSubcommand;
         if (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
             return .{ .recipe_show = .{ .help = true } };
         }
-        if (!std.mem.eql(u8, args[1], "show")) return error.UnknownSubcommand;
-        return .{ .recipe_show = try parseRecipeShowArgs(args[2..]) };
+        if (std.mem.eql(u8, args[1], "show")) return .{ .recipe_show = try parseRecipeShowArgs(args[2..]) };
+        if (std.mem.eql(u8, args[1], "help")) return .{ .recipe_help = try parseRecipeShowArgs(args[2..]) };
+        return error.UnknownSubcommand;
     }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "bench")) {
         return .{ .bench = try parseBenchArgs(args[1..]) };

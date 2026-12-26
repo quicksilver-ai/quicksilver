@@ -1738,6 +1738,8 @@ test "quickengine header: quickengine.h compiles cleanly and QS_ENGINE_* codes m
         \\_Static_assert(QS_ENGINE_ERR_REGISTRY_FULL == {d}, "QS_ENGINE_ERR_REGISTRY_FULL mismatch");
         \\_Static_assert(QS_MODEL_ABI_VERSION == {d}, "QS_MODEL_ABI_VERSION mismatch");
         \\_Static_assert(QS_ENGINE_ABI_VERSION == {d}, "QS_ENGINE_ABI_VERSION mismatch");
+        \\_Static_assert(QS_MAX_OPTIONS_SCHEMA_BYTES == {d}, "QS_MAX_OPTIONS_SCHEMA_BYTES mismatch");
+        \\_Static_assert(__builtin_strcmp(QS_ENGINE_OPTIONS_SCHEMA_SYMBOL, "{s}") == 0, "QS_ENGINE_OPTIONS_SCHEMA_SYMBOL mismatch");
         \\
     , .{
         qe.QS_ENGINE_OK,
@@ -1746,6 +1748,8 @@ test "quickengine header: quickengine.h compiles cleanly and QS_ENGINE_* codes m
         qe.QS_ENGINE_ERR_REGISTRY_FULL,
         qe.model_abi_version,
         qe.version,
+        qe.MAX_OPTIONS_SCHEMA_BYTES,
+        qe.OPTIONS_SCHEMA_SYMBOL,
     });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "check_codes.c", .data = checks });
 

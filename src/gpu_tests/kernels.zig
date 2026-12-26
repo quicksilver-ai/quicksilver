@@ -1682,14 +1682,16 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
             }));
 
             // Site 6 (`mlx_nax_qmm.naxOpsBundle`) moved to `.mlx_safe` (#520 MM-2b, M5 Ultra confirmed).
-            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_bf16_gemm_nt_nax", order);
-            try std.testing.expectEqual(ops_nax_expected, p_qmm_ops.math_mode);
+            const qmm_ops_u = qs.metal_units.getFusion("qs_fus__nax_q4_g64_mlx_qmv_nax_bf16");
+            const qmm_ops_expected = qmm_ops_u.modes[0];
+            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_fus__nax_q4_g64_mlx_qmv_nax_bf16", order);
+            try std.testing.expectEqual(qmm_ops_expected, p_qmm_ops.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
-                ops_nax_u.source.ptr,
-                ops_nax_u.source.len,
+                qmm_ops_u.source.ptr,
+                qmm_ops_u.source.len,
                 m40_lv,
-                @intFromEnum(ops_nax_expected),
+                @intFromEnum(qmm_ops_expected),
             }));
 
             // Site 7 (`mlx_nax_sdpa`) stays order-dependent (#520 D5 exception).
@@ -3426,4 +3428,11 @@ test "gpu: rdna_qwen4_aux (all 16 portable Qwen4 Form A ops) parity" {
         try op_dfvr.expectEqual(f32, exp_df_vr);
         try case.finish();
     }
+}
+
+test "gpu: report declared runtime kernels not dispatched during GPU suite" {
+    const summary = qs.metal_units.declaredDispatchSummary();
+    try std.testing.expectEqual(@as(usize, 62), summary.declared_core);
+    try std.testing.expectEqual(@as(usize, 13), summary.declared_mlx);
+    qs.metal_units.logUntestedDeclaredKernels();
 }
