@@ -4,8 +4,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const quickllm = @import("quickllm");
-const test_operands = @import("qs_test_operands");
-const common = @import("common.zig");
+const test_operands = @import("qs_test_support").test_operands;
+const common = @import("qs_test_support").gpu_common;
 
 test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + pagedGqa, moeRouteTopK, greedyArgmax, gdnStep, DoubleBufferedScheduler)" {
     const ext = qs.ext;

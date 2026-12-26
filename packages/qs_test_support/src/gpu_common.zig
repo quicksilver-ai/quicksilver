@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const test_operands = @import("qs_test_operands");
+const test_operands = @import("test_operands.zig");
 
 /// `scripts/ci/gpu_test_runner.zig` calls this before each test. The first `mlx_*` error of the process
 /// stays until it is taken, so without this a test can read the message of an earlier one.

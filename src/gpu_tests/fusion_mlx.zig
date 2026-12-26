@@ -5,8 +5,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
-const test_operands = @import("qs_test_operands");
-const common = @import("common.zig");
+const test_operands = @import("qs_test_support").test_operands;
+const common = @import("qs_test_support").gpu_common;
 
 const route = qs.mlx.stock_route;
 const binary = qs.mlx.stock_binary;

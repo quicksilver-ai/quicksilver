@@ -75,9 +75,14 @@ pub const lastErrorAlloc = diag.lastErrorAlloc;
 pub const MAX_JSON_NESTING_DEPTH = normalize.MAX_JSON_NESTING_DEPTH;
 pub const checkJsonNestingDepth = normalize.checkJsonNestingDepth;
 pub const ToolChoice = normalize.ToolChoice;
+pub const ToolDialect = tools.ToolDialect;
 pub const ParsedToolCall = tools.ParsedToolCall;
 pub const ForcedTool = tools.ForcedTool;
 pub const ToolScan = tools.ToolScan;
+pub const detectToolDialect = tools.detectToolDialect;
+pub const dialectPassthroughMarkers = tools.dialectPassthroughMarkers;
+pub const stripMarkersAlloc = tools.stripMarkersAlloc;
+pub const cleanNonToolTextAlloc = tools.cleanNonToolTextAlloc;
 pub const freeParsedToolCalls = tools.freeParsedToolCalls;
 pub const parseToolCallsFromContentAlloc = tools.parseToolCallsFromContentAlloc;
 pub const visibleToolPreamble = tools.visibleToolPreamble;
@@ -2102,6 +2107,11 @@ pub const Tokenizer = struct {
     pub fn tokenToId(self: *const Tokenizer, text: []const u8) ?u32 {
         if (self.inner.special_tokens.get(text)) |id| return id;
         return self.inner.vocab.get(text);
+    }
+
+    /// Return `true` iff `id` is flagged `special: true` in `tokenizer.json`.
+    pub fn isSpecialToken(self: *const Tokenizer, id: u32) bool {
+        return self.flagged_special_ids.contains(id);
     }
 
     pub fn newDecodeStream(
