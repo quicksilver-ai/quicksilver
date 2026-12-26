@@ -8,7 +8,11 @@ Without it, every combination of a weight format and an output step needs its ow
 
 Use it when you add a kernel that shares its main loop with other kernels. If a kernel stands alone, write it directly in a group such as [ops](../ops/README.md).
 
-The runtime does not run the generated kernels yet. Tests run them. The Zig module is `quickgroup_fusion`.
+The runtime runs some of the generated kernels. Only tests run the others. The Zig module is `quickgroup_fusion`.
+
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
 
 ## How it works
 
@@ -23,7 +27,7 @@ flowchart LR
 
 - A main loop is called a *core*. It has *slots*, for example `weight` and `store`.
 - A part is called a *node*. It has a Zig description and C++ code in a `.qkh.hpp` file.
-- A core with its nodes is called a *graph*. The Zig compiler checks each graph and stops the build if two parts do not fit.
+- A core with its nodes is called a *fusion graph*. Quicksilver's implementation of fusion graphs is called *KGDAG*. The Zig compiler checks each graph and stops the build if two parts do not fit.
 
 [KERNEL-GROUPS.md](../../../docs/KERNEL-GROUPS.md#the-fusion-graph-model) explains the model and its rules.
 

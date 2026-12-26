@@ -8,6 +8,22 @@ Use it when you change a Quicksilver program and need a variable. Also use it wh
 
 Do not use it for the variables of your own program. The table is fixed when qsenv is compiled, and a caller cannot add a row. To look up what a variable does, read [docs/ENVIRONMENT.md](../../docs/ENVIRONMENT.md), which is generated from the table.
 
+## Install with qpk
+
+Run this in a [`qpk` project](../quickpack/README.md#example):
+
+```sh
+qpk add --kind lib github:quicksilver-ai/quicksilver//packages/qsenv
+```
+
+Then use the installed folder in your `build.zig.zon`:
+
+```zig
+.qsenv = .{ .path = ".quickpack/libs/qsenv" },
+```
+
+The [package overview](../README.md#install-a-package-with-qpk) shows how to choose a version, and how to install on another computer.
+
 ## Example
 
 Add the package to `build.zig.zon`, then import its module in `build.zig`. The [package overview](../README.md) shows both files in full.

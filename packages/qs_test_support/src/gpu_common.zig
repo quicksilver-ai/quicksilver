@@ -324,6 +324,117 @@ pub fn fusionParamsSlot(comptime root: anytype) u32 {
     };
 }
 
+/// Fail-closed residency membership assertion (#392, #528):
+/// - When the device supports Metal 3 `MTLResidencySet` (all Apple Silicon macOS 15+ hardware),
+///   `residencyContainsForTest` MUST return a non-null bool equal to `want` (never silently pass).
+/// - When the device does not support residency sets (e.g. paravirtual CI VM or dynamic Metal
+///   plugin without internal test probes), `residencyContainsForTest` MUST return `null`.
+pub fn expectResidencyContains(dev_raw: *anyopaque, queue_raw: *anyopaque, buf_raw: *anyopaque, want: bool) !void {
+    if (qs.backend.metal.supportsResidencySetsForTest(dev_raw)) {
+        const is_res = qs.backend.metal.residencyContainsForTest(queue_raw, buf_raw) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqual(want, is_res);
+    } else {
+        try std.testing.expectEqual(@as(?bool, null), qs.backend.metal.residencyContainsForTest(queue_raw, buf_raw));
+    }
+}
+
+pub const SdpaRef = struct {
+    want: []u16,
+    floors: []f32,
+
+    pub fn deinit(self: SdpaRef, allocator: std.mem.Allocator) void {
+        allocator.free(self.want);
+        allocator.free(self.floors);
+    }
+};
+
+/// Independent f64 host reference + analytical per-element BF16 error floors (`denseAttentionFloor`)
+/// for 4D GQA SDPA `[B, HQ, SQ, D] x [B, HKV, SK, D] -> [B, HQ, SQ, D]`.
+pub fn computeSdpaRefBf16(
+    allocator: std.mem.Allocator,
+    q_s: []const u16,
+    k_s: []const u16,
+    v_s: []const u16,
+    B: usize,
+    HQ: usize,
+    HKV: usize,
+    SQ: usize,
+    SK: usize,
+    D: usize,
+    scale: f32,
+    is_causal: bool,
+    causal_off: u32,
+    bf16_weights: bool,
+) !SdpaRef {
+    const total = B * HQ * SQ * D;
+    const out = try allocator.alloc(u16, total);
+    errdefer allocator.free(out);
+    const floors = try allocator.alloc(f32, total);
+    errdefer allocator.free(floors);
+    const scores = try allocator.alloc(f64, SK);
+    defer allocator.free(scores);
+    const gqa = HQ / HKV;
+    const scale_f64: f64 = scale;
+
+    for (0..B) |b| {
+        for (0..HQ) |hq| {
+            const hkv = hq / gqa;
+            for (0..SQ) |sq| {
+                const max_k = if (is_causal) @min(SK, @as(usize, causal_off) + sq + 1) else SK;
+                var m_max: f64 = -std.math.inf(f64);
+                var dot_sum_max: f64 = 0.0;
+                for (0..max_k) |sk| {
+                    var dot: f64 = 0.0;
+                    var dot_abs: f64 = 0.0;
+                    const q_base = ((b * HQ + hq) * SQ + sq) * D;
+                    const k_base = ((b * HKV + hkv) * SK + sk) * D;
+                    for (0..D) |di| {
+                        const qv: f64 = qs.bf16ToF32(q_s[q_base + di]);
+                        const kv: f64 = qs.bf16ToF32(k_s[k_base + di]);
+                        dot += qv * kv;
+                        dot_abs += @abs(qv * kv);
+                    }
+                    if (dot_abs > dot_sum_max) dot_sum_max = dot_abs;
+                    scores[sk] = dot * scale_f64;
+                    if (scores[sk] > m_max) m_max = scores[sk];
+                }
+                var l_sum: f64 = 0.0;
+                for (0..max_k) |sk| {
+                    scores[sk] = @exp(scores[sk] - m_max);
+                    l_sum += scores[sk];
+                }
+                const o_base = ((b * HQ + hq) * SQ + sq) * D;
+                for (0..D) |di| {
+                    var acc: f64 = 0.0;
+                    var sum_abs_v: f64 = 0.0;
+                    var max_abs_v: f64 = 0.0;
+                    for (0..max_k) |sk| {
+                        const v_base = ((b * HKV + hkv) * SK + sk) * D;
+                        const vv: f64 = qs.bf16ToF32(v_s[v_base + di]);
+                        acc += (scores[sk] / l_sum) * vv;
+                        const av = @abs(vv);
+                        sum_abs_v += av;
+                        if (av > max_abs_v) max_abs_v = av;
+                    }
+                    out[o_base + di] = qs.f32ToBf16(@floatCast(acc));
+                    floors[o_base + di] = test_operands.attentionWeightsFloor(
+                        max_k,
+                        D,
+                        scale,
+                        dot_sum_max,
+                        sum_abs_v,
+                        0.0,
+                        max_abs_v,
+                        bf16_weights,
+                    );
+                }
+            }
+        }
+    }
+    return .{ .want = out, .floors = floors };
+}
+
 test "requireRecordedHostFamily runs only on recorded chip family and skips all others" {
     const makeInfo = struct {
         fn call(name: []const u8, arch: []const u8) qs.backend.DeviceInfo {
@@ -335,8 +446,8 @@ test "requireRecordedHostFamily runs only on recorded chip family and skips all 
     }.call;
 
     const listed_tests = [_][]const u8{
-        "src.gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0",
-        "src.gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0",
+        "packages.quickmlx.test.gpu.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0",
+        "packages.quickmlx.test.gpu.sdpa.test.gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0",
         "packages.quickmlx.test.gpu.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0",
     };
     const m5_max = makeInfo("Apple M5 Max", "applegpu_g17s");

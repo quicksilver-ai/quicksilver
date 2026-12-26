@@ -8,6 +8,10 @@ Use it when you write your own serving loop. You ask for a plan, run the plan on
 
 Do not use it if you want a finished server. [quickserve](../quickserve/README.md) has one, and its engine [quickengine](../quickengine/README.md) does its own batching without this package. quickbatch runs no model and does not use the GPU.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as this page shows.
+
 ## Example
 
 Add the package to `build.zig.zon`, then import its module in `build.zig`. The [package overview](../README.md#use-a-package-from-your-project) shows both files in full.

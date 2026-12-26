@@ -10,6 +10,10 @@ It is only for models that use Quicksilver tensors. It has no C interface.
 
 `SafetensorsFile` opens one Safetensors file, and `ShardedSafetensors` opens a model directory with several. Both map the files into memory, so the GPU reads the weights without a copy. `AlignedWeightArena` holds copies of weights that do not start at a multiple of 128 bytes in the file.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as this page shows.
+
 ## Example: convert a weight
 
 quickweights has no `build.zig.zon`, so depend on the whole repository. The [package overview](../README.md#use-a-package-that-has-no-buildzigzon) shows how. The module name is `quickweights`.

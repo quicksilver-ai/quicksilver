@@ -217,7 +217,7 @@ Most directories under `packages/` are one package. A package that has a `quickp
 | `quickserve` (`qsrv`) | OpenAI-compatible HTTP server. It uses the serving recipe that `quickdevice` selects, and `qsrv recipe show` prints it. |
 | `quickengine` | A C ABI engine (`qs_engine_plugin_init_v2`) with no `libmlx` dependency. Model backends implement `QsModelVtable` (`packages/quickengine/src/model_vtable.zig`). The Qwen4 model vtable is bound outside this repository, in the `qwen4_hint8` plugin ([CommunityServe/plugins](https://github.com/CommunityServe/plugins)) and in the standalone [`quicksilver-ai/qwen4`](https://github.com/quicksilver-ai/qwen4) repository. |
 
-Serving recipes live under `recipes/<backend>/*.yaml`. The [Quickdevice README](../packages/quickdevice/README.md#decisions) gives their identity and inheritance rules. `qpk` does not apply recipes. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#plan-before-changing-files) says when it reads them.
+Serving recipes live under `recipes/<backend>/*.yaml`. [RECIPES.md](../packages/quickserve/RECIPES.md) gives their identity and inheritance rules. `qpk` does not apply recipes. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#plan-before-changing-files) says when it reads them.
 
 [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) owns the manifest and lock design. [QUICKPACK-ADAPTERS.md](QUICKPACK-ADAPTERS.md) explains adapters for repositories that have no `quickpack.yaml`. `qpk notices --write` writes `THIRD_PARTY_NOTICES.md` (`generateNotices` in `packages/quickpack/src/license.zig`). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) owns which packages it lists and which commands apply the license policy (the root `licenses:` block). `packages/quickpack/src/patcher.zig` applies `.patch` files and file replacements before a build, and `quickpack.lock` records their SHA-256 digests.
 
@@ -318,6 +318,7 @@ zig build quickdevice-lib -Doptimize=ReleaseFast # Build libquickdevice and zig-
 
 - [EPIC.md](EPIC.md) is the roadmap. [ENGINE-WORKFLOWS.md](ENGINE-WORKFLOWS.md) explains the two ways to bring an engine.
 - [QWEN4-PORT.md](QWEN4-PORT.md) covers the Qwen4 plugin and its Metal fallback scope.
-- [KERNEL-GROUPS.md](KERNEL-GROUPS.md) covers the kernel groups and generated fusion kernels.
+- [KERNEL-GROUPS.md](KERNEL-GROUPS.md) covers the kernel groups, fusion graphs and KGDAG, their implementation.
+- [RECIPES.md](../packages/quickserve/RECIPES.md) is the guide to serving recipes.
 - [ENVIRONMENT.md](ENVIRONMENT.md) is the environment variable table.
 - [DESIGN.md](DESIGN.md) is the original design of 2026-12-14 and its reasons. It does not describe main today.

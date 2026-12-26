@@ -8,6 +8,10 @@ Use it to study or to test the kernel on an AMD GPU. The runtime of Quicksilver 
 
 The group has no public Zig module. Only the tests and the test program in this repository import it.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+
 ## The kernel
 
 `k_qsa_samp_topk` has two chip targets:

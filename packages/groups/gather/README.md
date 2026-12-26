@@ -12,6 +12,10 @@ For native Quicksilver code, use the operations in [`quickllm.llm`](../../quickl
 
 This group has no Zig module. Its files are in [kernels/](kernels/).
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+
 ## Kernels
 
 The names say what a file is for: `qmm` multiplies matrices and `qmv` multiplies a matrix and a vector. `f16`, `f32` and `bf16` are number formats. `nax` is for GPUs with [NAX](../README.md#the-groups).

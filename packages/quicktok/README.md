@@ -10,6 +10,10 @@ Use it in a Zig program that works with a model directly. If you use [`qsrv`](..
 
 It supports only BPE tokenizers, and only the variants that its tests cover, for example those of the Qwen models. It has no C interface.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository, as this page shows.
+
 ## Example
 
 1. quicktok uses tokenizer code from another project. Download it once. Run these commands in the Quicksilver repository. The second one needs a network connection.

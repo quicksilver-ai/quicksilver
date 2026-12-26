@@ -15,6 +15,10 @@ The [group overview](../README.md#run-a-kernel-through-the-runtime) has a comple
 
 To read the source of Quicksilver's own kernels, import the module `quickgroup_ops`. For example, `COPY_MSL` is a complete Metal source, and `COPY_ENTRIES` lists its kernels. [root.zig](root.zig) has all names.
 
+## Install with qpk
+
+`qpk` cannot install this package yet: its `quickpack.yaml` asks for versions of other packages, and none are published ([#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). Use a copy of the repository. The [kernel groups page](../README.md) shows how to run a kernel.
+
 ## Kernels
 
 [kernels/](kernels/) holds one file per kind of operation, for example `ops_matmul_core.qkh.hpp`, `ops_norm_reduce_core.qkh.hpp`, or `qs_mlx_sort.metal`.

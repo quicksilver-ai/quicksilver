@@ -21,7 +21,7 @@ mlx_url=https://github.com/ml-explore/mlx.git
 mlx_commit=e3bfb83227c593f289824ee011d1e13e1f44ceb7 # v0.33.0
 # oMLX v0.8.9 needs MLX 0.32.5; its drafter fails on MLX 0.33.0 itself. This fork of it is moved to MLX 0.33.0.
 omlx_url=https://github.com/davidtai/omlx.git
-omlx_commit=b0b1eb58e81eb8fe44994be83e73f007f00771fb # main, 2026-12-25
+omlx_commit=01571cefc916046291f647a770806410e72330c6 # main, 2026-12-26
 mlx_c_url=https://github.com/ml-explore/mlx-c.git
 
 ci=$(cd "$(dirname "$0")" && pwd -P)
