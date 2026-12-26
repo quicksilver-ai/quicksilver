@@ -6036,20 +6036,55 @@ test "http (#1619): tool_choice validation/honoring and top_logprobs=0 emits emp
             }
         }
 
-        const unsupported_cases = [_][]const u8{
+        // Forced tool_choice without tools (or naming an undeclared tool) returns 400 invalid_request_error (#1668).
+        const missing_tools_cases = [_][]const u8{
             "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"required\"}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"tool_choice\":\"required\"}",
             "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}",
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"other\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}",
         };
-        for (unsupported_cases) |body| {
+        for (missing_tools_cases) |body| {
             const res = try qs.chat_completions.parseChatRequest(a, body, "m", 1000, .{});
             switch (res) {
                 .ok => return error.TestUnexpectedResult,
                 .err => |e| {
                     try std.testing.expectEqual(std.http.Status.bad_request, e.status);
                     try std.testing.expectEqualStrings("tool_choice", e.param.?);
-                    try std.testing.expectEqualStrings("unsupported_capability", e.code.?);
                 },
             }
+        }
+
+        // Forced tool_choice with declared tools succeeds and narrows single-tool "required" to that function.
+        const res_req_one = try qs.chat_completions.parseChatRequest(
+            a,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"required\",\"parallel_tool_calls\":false}",
+            "m",
+            1000,
+            .{},
+        );
+        switch (res_req_one) {
+            .ok => |cr| {
+                try std.testing.expect(cr.has_tools);
+                try std.testing.expect(!cr.allow_parallel_tools);
+                try std.testing.expectEqualStrings("f", cr.forced_tool.?.name);
+                try std.testing.expect(cr.tools_json != null);
+            },
+            .err => return error.TestUnexpectedResult,
+        }
+
+        const res_bad_parallel = try qs.chat_completions.parseChatRequest(
+            a,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"parallel_tool_calls\":\"no\"}",
+            "m",
+            1000,
+            .{},
+        );
+        switch (res_bad_parallel) {
+            .ok => return error.TestUnexpectedResult,
+            .err => |e| {
+                try std.testing.expectEqual(std.http.Status.bad_request, e.status);
+                try std.testing.expectEqualStrings("parallel_tool_calls", e.param.?);
+            },
         }
     }
 

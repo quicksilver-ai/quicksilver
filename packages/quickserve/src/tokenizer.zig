@@ -247,9 +247,27 @@ pub const Tokenizer = union(enum) {
 };
 
 pub const ToolChoice = qt.ToolChoice;
+pub const ParsedToolCall = qt.ParsedToolCall;
+pub const ForcedTool = qt.ForcedTool;
+pub const freeParsedToolCalls = qt.freeParsedToolCalls;
+pub const parseToolCallsFromContentAlloc = qt.parseToolCallsFromContentAlloc;
+pub const visibleToolPreamble = qt.visibleToolPreamble;
+pub const streamShouldBufferForTools = qt.streamShouldBufferForTools;
+pub const toolCallFinishReason = qt.toolCallFinishReason;
+pub const shouldParseToolCalls = qt.shouldParseToolCalls;
+pub const forcedToolOpenerAlloc = qt.forcedToolOpenerAlloc;
 
 pub fn validateToolChoice(val: std.json.Value) TemplateRenderError!ToolChoice {
     return qt.validateToolChoice(val) catch |err| switch (err) {
+        error.UnsupportedFeature => error.UnsupportedFeature,
+        error.UnsupportedContentPart => error.UnsupportedContentPart,
+        error.InvalidUtf8 => error.InvalidUtf8,
+        else => error.InvalidArg,
+    };
+}
+
+pub fn resolveForcedTool(choice: ToolChoice, tools_val: ?std.json.Value) TemplateRenderError!?ForcedTool {
+    return qt.resolveForcedTool(choice, tools_val) catch |err| switch (err) {
         error.UnsupportedFeature => error.UnsupportedFeature,
         error.UnsupportedContentPart => error.UnsupportedContentPart,
         error.InvalidUtf8 => error.InvalidUtf8,
@@ -301,6 +319,8 @@ pub const MockChatTemplate = struct {
     ctx: ?*anyopaque = null,
     /// Render normalized or raw chat request JSON into prompt text (encoded with `CHAT_ENCODE_OPTS`).
     render_fn: *const fn (ctx: ?*anyopaque, allocator: Allocator, raw_json: []const u8, has_tools: bool) TemplateRenderError![]u8,
+    /// Optional raw Jinja2 source for `forcedToolOpenerAlloc` in mock HTTP tests.
+    source_bytes: ?[]const u8 = null,
 };
 
 pub const QuicktokTemplateSet = struct {
@@ -366,6 +386,17 @@ pub const ChatTemplate = union(enum) {
                 break :blk .{ .spans = sp };
             },
             .mock => |m| .{ .text = try m.render_fn(m.ctx, allocator, raw_req_json, has_tools) },
+        };
+    }
+
+    /// Return the active template's raw Jinja2 source (used by `forcedToolOpenerAlloc`).
+    pub fn sourceBytes(self: *const ChatTemplate, has_tools: bool) ?[]const u8 {
+        return switch (self.*) {
+            .quicktok => |set| blk: {
+                const tpl = if (has_tools and set.tool_use_tpl != null) set.tool_use_tpl.? else set.default_tpl;
+                break :blk tpl.sourceBytes();
+            },
+            .mock => |m| m.source_bytes,
         };
     }
 

@@ -15,9 +15,11 @@ libs:
   mlx_serve_text:
     source: github
     repo: ddalcu/mlx-serve
-    rev: "7b4bd099f562e6b35332092d5441f385da0b3f57"
+    rev: "22aff56d1b93977a0e9df19c7b7681f4598f1280"
     files:
       - src/sdk/tokenizer
+      - src/sdk/grammar
+      - src/sdk/util/json_text.zig
       - src/sdk/util/log.zig
       - src/sdk/util/os_mutex.zig
       - src/sdk/util/crt.zig
@@ -28,6 +30,29 @@ libs:
       - src/sdk/util/io_util.zig
       - src/env.zig
       - src/host/chat/template
+      - src/host/chat/reasoning/harmony.zig
+      - src/host/chat/reasoning/inkling.zig
+      - src/host/chat/reasoning/muse.zig
+      - src/host/chat/reasoning/split.zig
+      - src/host/chat/reasoning/stream_gate.zig
+      - src/host/chat/reasoning/think_tags.zig
+      - src/host/chat/tools/ctrl_tags.zig
+      - src/host/chat/tools/dsml.zig
+      - src/host/chat/tools/gemma4.zig
+      - src/host/chat/tools/hermes.zig
+      - src/host/chat/tools/hy3.zig
+      - src/host/chat/tools/inkling.zig
+      - src/host/chat/tools/invoke.zig
+      - src/host/chat/tools/json_infer.zig
+      - src/host/chat/tools/json_repair.zig
+      - src/host/chat/tools/markup_trim.zig
+      - src/host/chat/tools/minicpm5.zig
+      - src/host/chat/tools/mistral_args.zig
+      - src/host/chat/tools/parse.zig
+      - src/host/chat/tools/pythonic.zig
+      - src/host/chat/tools/schema.zig
+      - src/host/chat/tools/tool_choice.zig
+      - src/host/chat/tools/xml_element.zig
     adapter:
       kind: raw_asset
       language: zig
