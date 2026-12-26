@@ -1105,7 +1105,7 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startWithToolGate(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, null, diag_ctx);
+        return startWithToolGate(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, null, diag_ctx);
     }
 
     pub fn startWithToolGate(
@@ -1117,10 +1117,11 @@ pub const ActiveGeneration = struct {
         max_tokens: u32,
         sampling: SamplingParams,
         req_logprobs: u8,
+        cache: qe.CacheHint,
         tool_gate: ?*const qe.ToolGate,
         diag_ctx: DiagContext,
     ) StartResult {
-        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, .{}, tool_gate, diag_ctx);
+        return startFull(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, false, cache, tool_gate, diag_ctx);
     }
 
     pub fn startWithCache(
