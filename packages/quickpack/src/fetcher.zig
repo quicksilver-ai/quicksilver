@@ -4137,7 +4137,7 @@ pub fn installDepWithOptions(
                                 staging_parent,
                                 archiveLimitsFor(dep),
                                 sel.is_prebuilt,
-                                sel.is_prebuilt,
+                                true,
                                 options.tool_env,
                                 null,
                             );
@@ -4217,12 +4217,22 @@ pub fn installDepWithOptions(
                                         staging_parent,
                                         archiveLimitsFor(dep),
                                         false,
-                                        false,
+                                        true,
                                         options.tool_env,
                                         null,
                                     );
+                                    release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, src_extract, dep.name) catch |err| return switch (err) {
+                                        release_fetch.Error.OutOfMemory => FetchError.OutOfMemory,
+                                        release_fetch.Error.IoFailed => FetchError.IoFailed,
+                                        else => FetchError.SecurityScanFailed,
+                                    };
                                 }
                             } else {
+                                release_fetch.verifySourceReleaseTreeHasNoBinaries(allocator, install_rel, dep.name) catch |err| return switch (err) {
+                                    release_fetch.Error.OutOfMemory => FetchError.OutOfMemory,
+                                    release_fetch.Error.IoFailed => FetchError.IoFailed,
+                                    else => FetchError.SecurityScanFailed,
+                                };
                                 computed_pre_digest = extracted_digest;
                             }
                             resolved_commit = try lowerHexAlloc(allocator, expected.slice());
