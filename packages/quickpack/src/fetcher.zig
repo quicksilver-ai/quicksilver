@@ -4058,7 +4058,7 @@ pub fn installDepWithOptions(
 
             var fetched_from_release = false;
             if (dep.source == .github and dep.files.items.len == 0) {
-                const candidate_tag = eff_bound_tag orelse options.locked_tag;
+                const candidate_tag = if (options.allow_resolution) (eff_bound_tag orelse options.locked_tag) else options.locked_tag;
                 if (candidate_tag) |tag_s| {
                     if (dep.repo) |slug| {
                         const eff_host = effectivePrebuiltHost(options, dep.kind);
@@ -4066,7 +4066,7 @@ pub fn installDepWithOptions(
                         var missing_reason: ?release_fetch.MissingReleaseReason = null;
                         // Locked / replay installs (`!allow_resolution` with a locked tag) resolve
                         // directly from GitHub's release asset download URL with 0 API listing calls (#1549).
-                        if (!options.allow_resolution and options.locked_tag != null) {
+                        if (!options.allow_resolution) {
                             const direct_outcome = release_fetch.resolveVerifiedArchiveDirect(
                                 allocator,
                                 io,
@@ -4134,12 +4134,12 @@ pub fn installDepWithOptions(
                                     eff_host,
                                     eff_reason,
                                 ) catch |err| return mapReleaseFetchErr(err);
-                            } else if (options.locked_tag != null) {
-                                // Locked tag replay: never silently downgrade a release-pinned lock
-                                // (`locked_archive_sha256 != null`) on 404, and never take unsigned
-                                // git fallback for a known publisher (compiled-in quicksilver-ai,
-                                // `allowed_signers`, or `--trust-publisher`) on 404 / missing
-                                // `release.json` / `SHA256SUMS` or `QPK_GITHUB_API_URL=off`.
+                            } else {
+                                // Locked release tag replay (`options.locked_tag != null`): never silently
+                                // downgrade a release-pinned lock (`locked_archive_sha256 != null`) on 404,
+                                // and never take unsigned git fallback for a known publisher (compiled-in
+                                // quicksilver-ai, `allowed_signers`, or `--trust-publisher`) on 404 /
+                                // missing `release.json` / `SHA256SUMS` or `QPK_GITHUB_API_URL=off`.
                                 if (options.locked_archive_sha256 != null and eff_reason != .api_disabled) {
                                     std.debug.print(
                                         "qpk: refusing unsigned git fallback for '{s}' ({s}) tag '{s}': locked release archive cannot be verified ({s})\n",

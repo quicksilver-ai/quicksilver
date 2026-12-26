@@ -2294,40 +2294,83 @@ def main():
         run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t15k_commit, env=t15k_known_env)
         assert os.path.isfile(os.path.join(consumer_t15k_commit, ".quickpack/libs/pkg-tagonly/tagonly.txt"))
 
-        # (e) Locked replay (`qpk install` on empty cache via `resolveVerifiedArchiveDirect`, 404 on release.json):
-        #     - unknown publisher with tags-only lock (no `archive_sha256`) -> SUCCEEDS unchanged.
-        #     - known publisher (`allowed_signers`) -> MUST FAIL CLOSED (cannot fall back to git on 404).
-        #     - known publisher (`--trust-publisher`, empty `allowed_signers`) -> MUST FAIL CLOSED on 404.
+        # (e) Locked replay:
+        #     - (e1) Pre-existing non-release lock (`tag: null`, pinned by commit + tree sha256)
+        #            replays unchanged even after the publisher is added to `allowed_signers`.
+        #     - (e2) Release-tagged lock (`tag: pkg-prebuilt-v0.1.0`) replayed on empty cache via
+        #            `resolveVerifiedArchiveDirect` when `release.json` returns 404 MUST fail
+        #            closed (never silently taken from git) for `allowed_signers`, `--trust-publisher`,
+        #            and any lock carrying `archive_sha256`.
         consumer_t15k_replay = os.path.join(work, "consumer-t15k-replay")
         os.makedirs(consumer_t15k_replay, exist_ok=True)
         shutil.copyfile(os.path.join(consumer_t15k_unk, "quickpack.yaml"), os.path.join(consumer_t15k_replay, "quickpack.yaml"))
         shutil.copyfile(os.path.join(consumer_t15k_unk, "quickpack.lock"), os.path.join(consumer_t15k_replay, "quickpack.lock"))
-
-        t15k_unk_fresh_env = t15k_unk_env.copy()
-        t15k_unk_fresh_env["QUICKPACK_HOME"] = os.path.join(work, "t15k-unk-fresh-qpk-home")
-        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t15k_replay, env=t15k_unk_fresh_env)
-        assert os.path.isfile(os.path.join(consumer_t15k_replay, ".quickpack/libs/pkg-tagonly/tagonly.txt"))
-
-        consumer_t15k_replay_known = os.path.join(work, "consumer-t15k-replay-known")
-        os.makedirs(consumer_t15k_replay_known, exist_ok=True)
-        shutil.copyfile(os.path.join(consumer_t15k_unk, "quickpack.yaml"), os.path.join(consumer_t15k_replay_known, "quickpack.yaml"))
-        shutil.copyfile(os.path.join(consumer_t15k_unk, "quickpack.lock"), os.path.join(consumer_t15k_replay_known, "quickpack.lock"))
         t15k_known_fresh_env = t15k_known_env.copy()
         t15k_known_fresh_env["QUICKPACK_HOME"] = os.path.join(work, "t15k-known-fresh-qpk-home")
-        r_k_replay404 = run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t15k_replay_known, env=t15k_known_fresh_env, check=False)
-        assert r_k_replay404.returncode != 0, f"known publisher direct replay 404 MUST fail closed:\n{r_k_replay404.stdout}\n{r_k_replay404.stderr}"
-        assert "pkg-tagonly-v0.1.0" in r_k_replay404.stderr and "release.json" in r_k_replay404.stderr and "rev:" in r_k_replay404.stderr, r_k_replay404.stderr
+        run_cmd([qpk, "install", "--endpoint", "cpu"], cwd=consumer_t15k_replay, env=t15k_known_fresh_env)
+        assert os.path.isfile(os.path.join(consumer_t15k_replay, ".quickpack/libs/pkg-tagonly/tagonly.txt"))
 
-        r_tp_replay404 = run_cmd(
-            [qpk, "install", "--endpoint", "cpu", "--trust-publisher", f"demo={ssh_sign_fp}"],
-            cwd=consumer_t15k_replay_known,
-            env=t15k_unk_fresh_env,
-            check=False,
-        )
-        assert r_tp_replay404.returncode != 0, f"--trust-publisher direct replay 404 MUST fail closed:\n{r_tp_replay404.stdout}\n{r_tp_replay404.stderr}"
-        assert "pkg-tagonly-v0.1.0" in r_tp_replay404.stderr and "release.json" in r_tp_replay404.stderr and "rev:" in r_tp_replay404.stderr, r_tp_replay404.stderr
+        consumer_t15k_direct404 = os.path.join(work, "consumer-t15k-direct404")
+        os.makedirs(consumer_t15k_direct404, exist_ok=True)
+        with open(os.path.join(consumer_t15k_direct404, "quickpack.yaml"), "w") as f:
+            f.write(
+                "package:\n"
+                "  name: consumer-t15k-direct404\n"
+                "  version: 0.1.0\n"
+                "  license: Apache-2.0\n"
+                "libs:\n"
+                "  pkg-prebuilt:\n"
+                "    source: github\n"
+                "    repo: demo/monorepo\n"
+                "    subdir: packages/pkg-prebuilt\n"
+                "    version: \"^0.1.0\"\n"
+            )
+        run_cmd([qpk, "lock", "--endpoint", "cpu", "--from-source"], cwd=consumer_t15k_direct404, env=t15k_known_env)
+        direct404_lock = open(os.path.join(consumer_t15k_direct404, "quickpack.lock")).read()
+        assert "tag: pkg-prebuilt-v0.1.0" in direct404_lock and "archive_sha256:" in direct404_lock, direct404_lock
+        direct404_lock_no_ash = "\n".join(
+            line for line in direct404_lock.splitlines()
+            if not line.strip().startswith("archive_sha256:")
+            and not line.strip().startswith("archive_name:")
+            and not line.strip().startswith("archive_kind:")
+        ) + "\n"
 
-        # (e2) `qpk update` on an already-locked known-publisher project when a newer bare release
+        orig_pb_rj = state.releases["pkg-prebuilt-v0.1.0"]["assets"].pop("release.json")
+        try:
+            # With `archive_sha256` present, 404 on release.json refuses both known and unknown publishers.
+            t15k_d404_known_env = t15k_known_env.copy()
+            t15k_d404_known_env["QUICKPACK_HOME"] = os.path.join(work, "t15k-d404-known-qpk-home")
+            r_d404_known = run_cmd([qpk, "install", "--endpoint", "cpu", "--from-source"], cwd=consumer_t15k_direct404, env=t15k_d404_known_env, check=False)
+            assert r_d404_known.returncode != 0, f"direct replay 404 with archive_sha256 MUST fail closed:\n{r_d404_known.stdout}\n{r_d404_known.stderr}"
+            assert "pkg-prebuilt-v0.1.0" in r_d404_known.stderr and "release.json" in r_d404_known.stderr, r_d404_known.stderr
+
+            t15k_d404_unk_env = t15k_unk_env.copy()
+            t15k_d404_unk_env["QUICKPACK_HOME"] = os.path.join(work, "t15k-d404-unk-qpk-home")
+            r_d404_unk = run_cmd([qpk, "install", "--endpoint", "cpu", "--from-source"], cwd=consumer_t15k_direct404, env=t15k_d404_unk_env, check=False)
+            assert r_d404_unk.returncode != 0, f"direct replay 404 with archive_sha256 MUST fail closed even for unknown publisher:\n{r_d404_unk.stdout}\n{r_d404_unk.stderr}"
+            assert "pkg-prebuilt-v0.1.0" in r_d404_unk.stderr and "release.json" in r_d404_unk.stderr, r_d404_unk.stderr
+
+            # Even without `archive_sha256` (only `tag:` present), 404 on release.json refuses
+            # both `allowed_signers` and `--trust-publisher` (empty `allowed_signers`).
+            with open(os.path.join(consumer_t15k_direct404, "quickpack.lock"), "w") as f:
+                f.write(direct404_lock_no_ash)
+
+            r_d404_tag_known = run_cmd([qpk, "install", "--endpoint", "cpu", "--from-source"], cwd=consumer_t15k_direct404, env=t15k_d404_known_env, check=False)
+            assert r_d404_tag_known.returncode != 0, f"known publisher direct replay 404 (tag-only lock) MUST fail closed:\n{r_d404_tag_known.stdout}\n{r_d404_tag_known.stderr}"
+            assert "pkg-prebuilt-v0.1.0" in r_d404_tag_known.stderr and "release.json" in r_d404_tag_known.stderr and "rev:" in r_d404_tag_known.stderr, r_d404_tag_known.stderr
+
+            r_d404_tag_tp = run_cmd(
+                [qpk, "install", "--endpoint", "cpu", "--from-source", "--trust-publisher", f"demo={ssh_sign_fp}"],
+                cwd=consumer_t15k_direct404,
+                env=t15k_d404_unk_env,
+                check=False,
+            )
+            assert r_d404_tag_tp.returncode != 0, f"--trust-publisher direct replay 404 (tag-only lock) MUST fail closed:\n{r_d404_tag_tp.stdout}\n{r_d404_tag_tp.stderr}"
+            assert "pkg-prebuilt-v0.1.0" in r_d404_tag_tp.stderr and "release.json" in r_d404_tag_tp.stderr and "rev:" in r_d404_tag_tp.stderr, r_d404_tag_tp.stderr
+        finally:
+            state.releases["pkg-prebuilt-v0.1.0"]["assets"]["release.json"] = orig_pb_rj
+
+        # (e3) `qpk update` on an already-locked known-publisher project when a newer bare release
         #      is published -> MUST fail closed instead of silently stepping back to unsigned git.
         try:
             state.releases["pkg-tagonly-v0.1.0"] = {
