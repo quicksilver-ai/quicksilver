@@ -4377,7 +4377,6 @@ test "gpu: #1666 a transposed quantized weight of more than 2^31 bytes gives the
     defer l.deinit();
     var buf: [1024]u8 = undefined;
     var want_buf: [128]u8 = undefined;
-    _ = m.takeError(&buf);
     for (QmmWeight.all, 0..) |q, k| {
         // Exactly 2^31 bytes, and 64 rows more.
         for ([_]usize{ q.limitRows(), q.limitRows() + 64 }) |n| {
